@@ -34,6 +34,13 @@ const BLOCK_IQ4_K: usize = 144;
 const BLOCK_IQ5_K: usize = 176;
 const BLOCK_IQ6_K: usize = 212;
 const BLOCK_IQ5_KS: usize = 168;
+const BLOCK_IQ2_XXS: usize = 66;
+const BLOCK_IQ2_XS: usize = 74;
+const BLOCK_IQ2_S: usize = 82;
+const BLOCK_IQ3_XXS: usize = 98;
+const BLOCK_IQ3_S: usize = 110;
+const BLOCK_IQ1_S: usize = 50;
+const BLOCK_IQ1_M: usize = 56;
 const F16_ROW_HEADER: usize = 2;
 const BLOCK_IQ3_KS: usize = 102;
 const BLOCK_Q6K: usize = 210;
@@ -134,6 +141,28 @@ inference_tensor::kernel_library! {
         fn launch_iq5_ks_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
             rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
             row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq2_xxs_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
+            rows_per_imatrix: i64, rows: i64, cols: i32, g: *const i8, map: *const i32, neighbours: *const u16,
+            out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq2_xs_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
+            rows_per_imatrix: i64, rows: i64, cols: i32, g: *const i8, map: *const i32, neighbours: *const u16,
+            iq2xs_dequant: *const u8, ksigns: *const u8, out: *mut u8,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq2_s_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
+            rows_per_imatrix: i64, rows: i64, cols: i32, g: *const i8, map: *const i32, neighbours: *const u16,
+            out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq3_xxs_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
+            rows_per_imatrix: i64, rows: i64, cols: i32, g: *const i8, map: *const i32, neighbours: *const u16,
+            out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq3_s_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
+            rows_per_imatrix: i64, rows: i64, cols: i32, g: *const i8, map: *const i32, neighbours: *const u16,
+            out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq1_s_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
+            rows_per_imatrix: i64, rows: i64, cols: i32, g: *const i8, map: *const i32, neighbours: *const u16,
+            out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq1_m_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
+            rows_per_imatrix: i64, rows: i64, cols: i32, g: *const i8, map: *const i32, neighbours: *const u16,
+            out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
         /// As `launch_iq4_nl_quantize`, for Q4_0, Q5_0, Q4_1 and Q5_1 (`row_d` holds each row's sigma2).
         fn launch_q4_1_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
             rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
@@ -882,7 +911,231 @@ fn encode_row_blocks(
 
 /// Whether [`quantize_rows`] writes `ty` on the GPU.
 pub fn can_quantize(ty: GgufType) -> bool {
-    kernels(ty, QK_K).is_some() || blocks_supported(ty)
+    kernels(ty, QK_K).is_some() || blocks_supported(ty) || grid_block_bytes(ty).is_some()
+}
+
+fn grid_block_bytes(ty: GgufType) -> Option<usize> {
+    Some(match ty {
+        GgufType::Iq2Xxs => BLOCK_IQ2_XXS,
+        GgufType::Iq2Xs => BLOCK_IQ2_XS,
+        GgufType::Iq2S => BLOCK_IQ2_S,
+        GgufType::Iq3Xxs => BLOCK_IQ3_XXS,
+        GgufType::Iq3S => BLOCK_IQ3_S,
+        GgufType::Iq1S => BLOCK_IQ1_S,
+        GgufType::Iq1M => BLOCK_IQ1_M,
+        _ => return None,
+    })
+}
+
+struct DeviceGridTables {
+    grid: CudaSlice<i8>,
+    map: CudaSlice<i32>,
+    neighbours: CudaSlice<u16>,
+    iq2xs_dequant: Option<CudaSlice<u8>>,
+    ksigns: Option<CudaSlice<u8>>,
+}
+
+fn upload_grid_tables(dev: &CudaDevice, ty: GgufType) -> Result<DeviceGridTables> {
+    let t = super::iq_grid_quantize::tables(ty);
+    let flat_grid: Vec<i8> = t.grid.iter().flat_map(|g| *g).collect();
+    let grid = dev.clone_htod(&flat_grid)?;
+    let map = dev.clone_htod(&t.map)?;
+    let neighbours = dev.clone_htod(&t.neighbours)?;
+    let (iq2xs_dequant, ksigns) = if ty == GgufType::Iq2Xs {
+        let dg: Vec<u8> = super::iq_tables::IQ2XS_GRID
+            .iter()
+            .flat_map(|g| g.to_le_bytes())
+            .collect();
+        (
+            Some(dev.clone_htod(&dg)?),
+            Some(dev.clone_htod(&super::iq_tables::KSIGNS_IQ2XS)?),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(DeviceGridTables {
+        grid,
+        map,
+        neighbours,
+        iq2xs_dequant,
+        ksigns,
+    })
+}
+
+fn quantize_grid_rows(
+    dev: &CudaDevice,
+    ty: GgufType,
+    cols: usize,
+    dtype: u32,
+    source: &[u8],
+    imatrix: Option<&[f32]>,
+    rows_per_imatrix: usize,
+) -> Result<Vec<u8>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    let block_bytes = grid_block_bytes(ty).expect("grid type");
+    let width = if dtype == GGML_F32 { 4 } else { 2 };
+    let values = source.len() / width;
+    if !cols.is_multiple_of(QK_K)
+        || !values.is_multiple_of(cols)
+        || !source.len().is_multiple_of(width)
+    {
+        inference_tensor::bail!("{ty:?} rows of {cols} values are not whole blocks of {QK_K}");
+    }
+    let rows = values / cols;
+    if super::iq_quantize::requires_imatrix(ty) && imatrix.is_none() {
+        inference_tensor::bail!("{ty:?} needs an imatrix to quantize");
+    }
+    if let Some(w) = imatrix
+        && (rows_per_imatrix == 0 || w.len() != rows.div_ceil(rows_per_imatrix) * cols)
+    {
+        inference_tensor::bail!(
+            "an imatrix of {} for {rows} rows of {cols}, {rows_per_imatrix} a slice",
+            w.len()
+        );
+    }
+    ensure_loaded().map_err(inference_tensor::Error::msg)?;
+    static CACHE: OnceLock<Mutex<HashMap<(usize, u32), DeviceGridTables>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (dev.cuda_stream().context().ordinal(), ty as u32);
+    let mut guard = cache.lock().expect("grid table cache lock");
+    if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(key) {
+        e.insert(upload_grid_tables(dev, ty)?);
+    }
+    let tables = &guard[&key];
+    let src = dev.clone_htod(source)?;
+    // SAFETY: conversion kernel writes every value before the grid kernel reads it
+    let x = unsafe { dev.alloc::<f32>(values)? };
+    let w = imatrix.map(|w| dev.clone_htod(w)).transpose()?;
+    // SAFETY: the grid kernel writes every output byte
+    let out = unsafe { dev.alloc::<u8>(rows * (cols / QK_K) * block_bytes)? };
+    let (srcp, _s) = slice_ptr(&src, 0);
+    let (xp, _x) = slice_ptr(&x, 0);
+    let w_ptr = w.as_ref().map(|w| slice_ptr(w, 0));
+    let (gp, _g) = slice_ptr(&tables.grid, 0);
+    let (mp, _m) = slice_ptr(&tables.map, 0);
+    let (np, _n) = slice_ptr(&tables.neighbours, 0);
+    let (op, _o) = slice_ptr(&out, 0);
+    let wp = w_ptr
+        .as_ref()
+        .map_or(std::ptr::null(), |(p, _)| *p as *const f32);
+    let stream = dev.cuda_stream().cu_stream();
+    // SAFETY: live device buffers sized as the kernels index them, on this stream
+    let status = unsafe {
+        match ty {
+            GgufType::Iq2Xxs => launch_iq2_xxs_quantize(
+                srcp as *const u8,
+                dtype as i32,
+                xp as *mut f32,
+                wp,
+                rows_per_imatrix as i64,
+                rows as i64,
+                cols as i32,
+                gp as *const i8,
+                mp as *const i32,
+                np as *const u16,
+                op as *mut u8,
+                stream,
+            ),
+            GgufType::Iq2Xs => {
+                let (dp, _d) = slice_ptr(tables.iq2xs_dequant.as_ref().expect("iq2xs grid"), 0);
+                let (kp, _k) = slice_ptr(tables.ksigns.as_ref().expect("iq2xs ksigns"), 0);
+                launch_iq2_xs_quantize(
+                    srcp as *const u8,
+                    dtype as i32,
+                    xp as *mut f32,
+                    wp,
+                    rows_per_imatrix as i64,
+                    rows as i64,
+                    cols as i32,
+                    gp as *const i8,
+                    mp as *const i32,
+                    np as *const u16,
+                    dp as *const u8,
+                    kp as *const u8,
+                    op as *mut u8,
+                    stream,
+                )
+            }
+            GgufType::Iq2S => launch_iq2_s_quantize(
+                srcp as *const u8,
+                dtype as i32,
+                xp as *mut f32,
+                wp,
+                rows_per_imatrix as i64,
+                rows as i64,
+                cols as i32,
+                gp as *const i8,
+                mp as *const i32,
+                np as *const u16,
+                op as *mut u8,
+                stream,
+            ),
+            GgufType::Iq3Xxs => launch_iq3_xxs_quantize(
+                srcp as *const u8,
+                dtype as i32,
+                xp as *mut f32,
+                wp,
+                rows_per_imatrix as i64,
+                rows as i64,
+                cols as i32,
+                gp as *const i8,
+                mp as *const i32,
+                np as *const u16,
+                op as *mut u8,
+                stream,
+            ),
+            GgufType::Iq3S => launch_iq3_s_quantize(
+                srcp as *const u8,
+                dtype as i32,
+                xp as *mut f32,
+                wp,
+                rows_per_imatrix as i64,
+                rows as i64,
+                cols as i32,
+                gp as *const i8,
+                mp as *const i32,
+                np as *const u16,
+                op as *mut u8,
+                stream,
+            ),
+            GgufType::Iq1S => launch_iq1_s_quantize(
+                srcp as *const u8,
+                dtype as i32,
+                xp as *mut f32,
+                wp,
+                rows_per_imatrix as i64,
+                rows as i64,
+                cols as i32,
+                gp as *const i8,
+                mp as *const i32,
+                np as *const u16,
+                op as *mut u8,
+                stream,
+            ),
+            GgufType::Iq1M => launch_iq1_m_quantize(
+                srcp as *const u8,
+                dtype as i32,
+                xp as *mut f32,
+                wp,
+                rows_per_imatrix as i64,
+                rows as i64,
+                cols as i32,
+                gp as *const i8,
+                mp as *const i32,
+                np as *const u16,
+                op as *mut u8,
+                stream,
+            ),
+            _ => unreachable!(),
+        }
+    };
+    if status != 0 {
+        inference_tensor::bail!(
+            "the {ty:?} grid quantize kernels failed to launch (CUDA error {status})"
+        );
+    }
+    dev.clone_dtoh(&out)
 }
 
 /// Rows of `cols` values (`source`, little-endian of ggml type `dtype`: f32, f16 or bf16) as `ty` on `dev`, the bytes
@@ -915,6 +1168,9 @@ pub fn quantize_rows(
         let device = inference_tensor::Device::Cuda(dev.clone());
         let x = Tensor::from_raw_buffer(source, dtype, &shape, &device)?;
         return Ok(encode_blocks(dev, ty, &x, imatrix, rows_per_imatrix)?.0);
+    }
+    if grid_block_bytes(ty).is_some() {
+        return quantize_grid_rows(dev, ty, cols, dtype, source, imatrix, rows_per_imatrix);
     }
     let Some((launch, row_bytes, block)) = kernels(ty, cols) else {
         inference_tensor::bail!("{ty:?} has no GPU quantizer");
@@ -1346,6 +1602,92 @@ mod tests {
         Ok(())
     }
 
+    fn grid_types_match_the_cpu() -> Result<()> {
+        let Device::Cuda(dev) = Device::new_cuda(0)? else {
+            unreachable!("a CUDA device")
+        };
+        let grid_types = [
+            GgufType::Iq2Xxs,
+            GgufType::Iq2Xs,
+            GgufType::Iq2S,
+            GgufType::Iq3Xxs,
+            GgufType::Iq3S,
+            GgufType::Iq1S,
+            GgufType::Iq1M,
+        ];
+        for ty in grid_types {
+            assert!(can_quantize(ty), "{ty:?}");
+            for (rows, cols, seed) in [(64, 4096, 1), (3, 256, 2), (17, 2048, 3)] {
+                let (values, imatrix) = layer(rows, cols, seed);
+                let weights: &[Option<&[f32]>] = if crate::gguf::iq_quantize::requires_imatrix(ty) {
+                    &[Some(imatrix.as_slice())]
+                } else {
+                    &[None, Some(imatrix.as_slice())]
+                };
+                for &w in weights {
+                    let cpu = iq_quantize::quantize_rows(ty, cols, &values, w, Quantizer::IkLlama)?;
+                    let gpu = quantize_rows(&dev, ty, cols, GGML_F32, &bytes(&values), w, rows)?;
+                    let differing = cpu.iter().zip(&gpu).filter(|(a, b)| a != b).count();
+                    assert_eq!(
+                        (gpu.len(), differing),
+                        (cpu.len(), 0),
+                        "{ty:?} {rows}x{cols}, imatrix {}",
+                        w.is_some()
+                    );
+                }
+            }
+            let (rows, cols, experts) = (4, 512, 3);
+            let (values, _) = layer(rows * experts, cols, 7);
+            let imatrix: Vec<f32> = (0..experts)
+                .flat_map(|e| layer(1, cols, 20 + e as u32).1)
+                .collect();
+            let mut cpu = Vec::new();
+            for e in 0..experts {
+                cpu.extend(iq_quantize::quantize_rows(
+                    ty,
+                    cols,
+                    &values[e * rows * cols..(e + 1) * rows * cols],
+                    Some(&imatrix[e * cols..(e + 1) * cols]),
+                    Quantizer::IkLlama,
+                )?);
+            }
+            let gpu = quantize_rows(
+                &dev,
+                ty,
+                cols,
+                GGML_F32,
+                &bytes(&values),
+                Some(&imatrix),
+                rows,
+            )?;
+            assert!(cpu == gpu, "{ty:?} expert slices");
+            let halves: Vec<half::bf16> = values[..rows * cols]
+                .iter()
+                .map(|&v| half::bf16::from_f32(v))
+                .collect();
+            let widened: Vec<f32> = halves.iter().map(|h| h.to_f32()).collect();
+            let source: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+            let cpu = iq_quantize::quantize_rows(
+                ty,
+                cols,
+                &widened,
+                Some(&imatrix[..cols]),
+                Quantizer::IkLlama,
+            )?;
+            let gpu = quantize_rows(
+                &dev,
+                ty,
+                cols,
+                GGML_BF16,
+                &source,
+                Some(&imatrix[..cols]),
+                rows,
+            )?;
+            assert!(cpu == gpu, "{ty:?} bf16 rows");
+        }
+        Ok(())
+    }
+
     inference_tensor::gpu_cases!(
         cuda_cases,
         [
@@ -1355,7 +1697,8 @@ mod tests {
             reads_bf16_rows,
             blocks_match_the_cpu,
             iq_and_fp4_blocks_match_the_cpu,
-            mxfp4_layer_matches_the_cpu
+            mxfp4_layer_matches_the_cpu,
+            grid_types_match_the_cpu
         ]
     );
 }
