@@ -1273,6 +1273,11 @@ impl SupportedArch for SpeechLoaderType {
                 modalities: &[Text, Audio],
                 examples: &[ex!("k2-fsa/OmniVoice")],
             },
+            Self::Chatterbox => ArchMetadata {
+                families: &["Chatterbox"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("ResembleAI/chatterbox")],
+            },
         }
     }
 }
