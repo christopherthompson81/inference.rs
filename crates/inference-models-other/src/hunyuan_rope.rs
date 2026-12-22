@@ -17,6 +17,8 @@ pub struct RopeScalingConfig {
     pub mscale: Option<f64>,
     #[serde(default)]
     pub mscale_all_dim: Option<f64>,
+    #[serde(default)]
+    pub xdrope_section: Option<Vec<usize>>,
     #[serde(rename = "type", alias = "rope_type")]
     pub rope_type: String,
 }
@@ -25,9 +27,12 @@ impl RopeScalingConfig {
     pub fn effective_theta(&self, base_theta: f64, head_dim: usize) -> Result<f64> {
         match self.rope_type.as_str() {
             "default" => Ok(base_theta),
-            "dynamic" => {
+            "dynamic" | "xdrope" => {
                 let Some(alpha) = self.alpha.filter(|alpha| alpha.is_finite() && *alpha > 0.0)
                 else {
+                    if self.rope_type == "xdrope" {
+                        return Ok(base_theta);
+                    }
                     inference_tensor::bail!(
                         "HunYuan dynamic RoPE scaling without a positive alpha is not implemented"
                     )
@@ -73,8 +78,19 @@ mod tests {
             factor,
             mscale: None,
             mscale_all_dim: None,
+            xdrope_section: None,
             rope_type: rope_type.to_string(),
         }
+    }
+
+    #[test]
+    fn xdrope_alpha_matches_hunyuan_theta() -> Result<()> {
+        let mut cfg = scaling("xdrope", Some(1_000.0), None);
+        cfg.xdrope_section = Some(vec![16, 16, 16, 16]);
+        let theta = cfg.effective_theta(10_000.0, 128)?;
+        let expected = 10_000.0 * 1_000.0f64.powf(128.0 / 126.0);
+        assert!((theta - expected).abs() <= expected * f64::EPSILON);
+        Ok(())
     }
 
     #[test]

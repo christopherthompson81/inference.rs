@@ -765,6 +765,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision, Video],
                 examples: &[ex!("zai-org/GLM-5.3-Flash")],
             },
+            Self::HunYuanVL => ArchMetadata {
+                families: &["HunyuanVL", "HunyuanOCR"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("tencent/HunyuanOCR")],
+            },
             Self::MinimaxM3Vl => ArchMetadata {
                 families: &["MiniMax-M3"],
                 modalities: &[Text, Vision, Video],
