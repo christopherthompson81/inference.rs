@@ -43,7 +43,7 @@ use super::{
         synthesize_audio_flamingo3_config, synthesize_qwen2_audio_config,
     },
     ultravox_bindings::{self, build_ultravox_bindings, synthesize_ultravox_config},
-    vlm_590_bindings,
+    vlm_bindings,
     voxtral_bindings::{self, build_voxtral_bindings, synthesize_voxtral_config},
 };
 #[cfg(any(test, feature = "models-gemma"))]
@@ -312,7 +312,7 @@ impl NativeMultimodalGgufFamily {
             | Self::LightOnOcr
             | Self::Sarashina2Vision
             | Self::SenseNovaU1
-            | Self::YoutuVl => vlm_590_bindings::build_passthrough_bindings(archive),
+            | Self::YoutuVl => vlm_bindings::build_passthrough_bindings(archive),
         }
     }
 }
@@ -457,33 +457,33 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 39] = [
         NativeMultimodalGgufFamily::VoxtralChat,
     ),
     (
-        vlm_590_bindings::LIGHTON_OCR_PROJECTOR,
-        vlm_590_bindings::LIGHTON_OCR_TEXT_ARCH,
+        vlm_bindings::LIGHTON_OCR_PROJECTOR,
+        vlm_bindings::LIGHTON_OCR_TEXT_ARCH,
         NativeMultimodalGgufFamily::LightOnOcr,
     ),
     (
-        vlm_590_bindings::YOUTU_VL_PROJECTOR,
-        vlm_590_bindings::YOUTU_VL_TEXT_ARCH,
+        vlm_bindings::YOUTU_VL_PROJECTOR,
+        vlm_bindings::YOUTU_VL_TEXT_ARCH,
         NativeMultimodalGgufFamily::YoutuVl,
     ),
     (
-        vlm_590_bindings::JANUS_PRO_PROJECTOR,
-        vlm_590_bindings::JANUS_PRO_TEXT_ARCH,
+        vlm_bindings::JANUS_PRO_PROJECTOR,
+        vlm_bindings::JANUS_PRO_TEXT_ARCH,
         NativeMultimodalGgufFamily::JanusPro,
     ),
     (
-        vlm_590_bindings::SARASHINA2_VISION_PROJECTOR,
-        vlm_590_bindings::SARASHINA2_VISION_TEXT_ARCH,
+        vlm_bindings::SARASHINA2_VISION_PROJECTOR,
+        vlm_bindings::SARASHINA2_VISION_TEXT_ARCH,
         NativeMultimodalGgufFamily::Sarashina2Vision,
     ),
     (
-        vlm_590_bindings::COGVLM_PROJECTOR,
-        vlm_590_bindings::COGVLM_TEXT_ARCH,
+        vlm_bindings::COGVLM_PROJECTOR,
+        vlm_bindings::COGVLM_TEXT_ARCH,
         NativeMultimodalGgufFamily::CogVlm,
     ),
     (
-        vlm_590_bindings::SENSENOVA_U1_PROJECTOR,
-        vlm_590_bindings::SENSENOVA_U1_TEXT_ARCH,
+        vlm_bindings::SENSENOVA_U1_PROJECTOR,
+        vlm_bindings::SENSENOVA_U1_TEXT_ARCH,
         NativeMultimodalGgufFamily::SenseNovaU1,
     ),
 ];

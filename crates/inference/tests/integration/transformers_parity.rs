@@ -1,29 +1,15 @@
+use crate::tiny_harness::loading_meta;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use inference_models_llama::loaders::{ApertusLoader, ArceeLoader};
 use inference_models_other::loaders::{AfmoeLoader, BitNetLoader, Jais2Loader};
 use inference_nn::attention::FlashParams;
-use inference_nn::device_map::DummyDeviceMapper;
 use inference_nn::loaders::NormalModelLoader;
-use inference_nn::model::{ModelForwardContext, NormalLoadingMetadata};
+use inference_nn::model::ModelForwardContext;
 use inference_nn::paged_attention::AttentionImplementation;
 use inference_quant::ShardedSafeTensors;
 use inference_tensor::{DType, Device, Tensor};
-
-fn loading_meta(device: &Device) -> NormalLoadingMetadata {
-    NormalLoadingMetadata {
-        paged_kv: None,
-        mapper: Box::new(DummyDeviceMapper {
-            nm_device: device.clone(),
-        }),
-        loading_isq: false,
-        real_device: device.clone(),
-        multi_progress: Arc::new(indicatif::MultiProgress::new()),
-        matformer_slicing_config: None,
-        rope_pairing: None,
-    }
-}
 
 fn fixture_root() -> PathBuf {
     if let Ok(dir) = std::env::var("PARITY_FIXTURES_DIR") {
