@@ -596,6 +596,7 @@ impl NormalModel for AfmoeModel {
             xs = layer.forward(&xs, &mut cache[i], ctx)?;
         }
         let h = self.norm.forward(&xs)?;
+        let h = ctx.logits(&h)?;
         self.lm_head.forward(&h)
     }
 

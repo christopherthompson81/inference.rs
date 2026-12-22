@@ -553,6 +553,7 @@ impl MultimodalModel for CogVlmModel {
             xs = layer.forward(&xs, use_vision, &mut cache[i], ctx)?;
         }
         let h = self.norm.forward(&xs)?;
+        let h = ctx.logits(&h)?;
         self.lm_head.forward(&h)
     }
 

@@ -278,13 +278,14 @@ impl IsqModel for JaisModel {
 }
 
 impl NormalModel for JaisModel {
-    fn forward(&self, input_ids: &Tensor, _ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+    fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
         let mut xs = (self.wte.forward(input_ids)? * self.embed_scale)?;
         let cache = &mut self.kv_cache.normal().0;
         for (i, layer) in self.layers.iter().enumerate() {
             xs = layer.forward(&xs, &mut cache[i])?;
         }
         let xs = self.ln_f.forward(&xs)?;
+        let xs = ctx.logits(&xs)?;
         self.lm_head.forward(&xs)? * self.output_scale
     }
 

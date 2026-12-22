@@ -162,15 +162,53 @@ impl MapleLayer {
         let qcfg = &cfg.quantization_config;
         let attn = vb.pp("self_attn");
         let mlp = vb.pp("mlp");
+        let inter = cfg.moe_inter();
+        let experts_vb = mlp.pp("experts");
         let mut experts = Vec::with_capacity(cfg.num_experts);
-        for e in 0..cfg.num_experts {
-            experts.push(ClampedSwiGlu::load(
-                cfg.hidden_size,
-                cfg.moe_inter(),
-                cfg.swiglu_limit,
-                qcfg,
-                mlp.pp("experts").pp(e),
-            )?);
+        if let (Ok(g_all), Ok(u_all), Ok(d_all)) = (
+            experts_vb
+                .pp("gate_proj")
+                .get((cfg.num_experts, inter, cfg.hidden_size), "weight"),
+            experts_vb
+                .pp("up_proj")
+                .get((cfg.num_experts, inter, cfg.hidden_size), "weight"),
+            experts_vb
+                .pp("down_proj")
+                .get((cfg.num_experts, cfg.hidden_size, inter), "weight"),
+        ) {
+            for e in 0..cfg.num_experts {
+                let g_w = g_all.narrow(0, e, 1)?.squeeze(0)?.contiguous()?;
+                let u_w = u_all.narrow(0, e, 1)?.squeeze(0)?.contiguous()?;
+                let d_w = d_all.narrow(0, e, 1)?.squeeze(0)?.contiguous()?;
+                experts.push(ClampedSwiGlu {
+                    gate: Arc::new(inference_quant::UnquantLinear::new(
+                        inference_quant::QuantMethodConfig::Unquantized(
+                            inference_tensor::nn::Linear::new(g_w, None),
+                        ),
+                    )?),
+                    up: Arc::new(inference_quant::UnquantLinear::new(
+                        inference_quant::QuantMethodConfig::Unquantized(
+                            inference_tensor::nn::Linear::new(u_w, None),
+                        ),
+                    )?),
+                    down: Arc::new(inference_quant::UnquantLinear::new(
+                        inference_quant::QuantMethodConfig::Unquantized(
+                            inference_tensor::nn::Linear::new(d_w, None),
+                        ),
+                    )?),
+                    limit: cfg.swiglu_limit,
+                });
+            }
+        } else {
+            for e in 0..cfg.num_experts {
+                experts.push(ClampedSwiGlu::load(
+                    cfg.hidden_size,
+                    inter,
+                    cfg.swiglu_limit,
+                    qcfg,
+                    experts_vb.pp(e),
+                )?);
+            }
         }
         let is_full_nope = cfg.is_full_nope(layer_idx);
         Ok(Self {
@@ -406,6 +444,7 @@ impl NormalModel for MapleModel {
             xs = layer.forward(&xs, &mut cache[i], ctx)?;
         }
         let xs = self.norm.forward(&xs)?;
+        let xs = ctx.logits(&xs)?;
         self.lm_head.forward(&xs)
     }
 
