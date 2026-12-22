@@ -32,6 +32,7 @@ pub mod kimi_k3_vl;
 pub mod kimi_linear;
 pub mod kimi_vl;
 pub mod loaders;
+pub mod mistral4;
 mod moonvit_inputs;
 
 inference_nn::json_config!(
@@ -45,4 +46,5 @@ inference_nn::json_config!(
     glm_moe_dsa::GlmMoeDsaConfig,
     kimi_linear::Config,
     kimi_vl::config::Config,
+    mistral4::Mistral4Config,
 );

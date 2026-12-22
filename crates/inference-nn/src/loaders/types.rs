@@ -157,6 +157,13 @@ macro_rules! normal_loader_table {
                 model_type: "deepseek_v2",
                 loader: DeepSeekV2Loader, feature: "models-deepseek",
             },
+            Mistral4 {
+                cli: "mistral4",
+                hf: "Mistral4ForCausalLM",
+                model_type: "mistral4",
+                loader: Mistral4Loader,
+                feature: "models-deepseek",
+            },
             DeepSeekV3 {
                 cli: "deepseekv3",
                 hf: "DeepseekV3ForCausalLM",

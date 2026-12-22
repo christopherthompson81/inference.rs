@@ -255,6 +255,7 @@ impl DeepSeekConfig {
                 dsa: self.effective_dsa(version),
                 dsa_full_layers: Vec::new(),
                 output_gate: false,
+                attention_temperature: None,
                 label: "DeepSeek",
             },
         }

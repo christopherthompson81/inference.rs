@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 66;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 67;
 pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 59;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -162,7 +162,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "qwen35moe" => Ok(Self::Qwen35Moe),
             "qwen4exp" => Ok(Self::Qwen4Exp),
             "starcoder2" => Ok(Self::Starcoder2),
-            "deepseek2" => Ok(Self::DeepSeek2),
+            "deepseek2" | "mistral4" => Ok(Self::DeepSeek2),
             "deepseek32" => Ok(Self::DeepSeek32),
             "deepseek4" => Ok(Self::DeepSeek4),
             "glm4" => Ok(Self::Glm4),
@@ -587,6 +587,7 @@ const DEEPSEEK2_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::DeepSeekV2,
     NormalLoaderType::DeepSeekV3,
     NormalLoaderType::GLM4MoeLite,
+    NormalLoaderType::Mistral4,
 ];
 const DEEPSEEK32_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV32];
 const DEEPSEEK4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV4];
@@ -1212,6 +1213,15 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     },
     NativeModelAdapter {
         loader: NormalLoaderType::DeepSeekV2,
+        architectures: &[CanonicalGgufArchitecture::DeepSeek2],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::SplitMlaKvB,
+            GgufLayout::StackedExperts,
+        ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Mistral4,
         architectures: &[CanonicalGgufArchitecture::DeepSeek2],
         layouts: &[
             GgufLayout::Direct,
