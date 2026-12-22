@@ -16,6 +16,7 @@ pub mod deepseek_ocr;
 pub mod deepseek_v4;
 pub mod deepseek_v4_mtp;
 pub mod deepseek_v4_vl;
+pub mod dots3_note;
 pub mod glm4;
 pub mod glm4_moe;
 pub mod glm4_moe_lite;
@@ -43,6 +44,7 @@ inference_nn::json_config!(
     deepseek::DeepSeekConfig,
     deepseek_ocr::config::Config,
     deepseek_v4::DeepseekV4Config,
+    dots3_note::Dots3NoteConfig,
     glm4::Config,
     glm4_moe::Glm4MoeConfig,
     glm4_moe_lite::Glm4MoeLiteConfig,

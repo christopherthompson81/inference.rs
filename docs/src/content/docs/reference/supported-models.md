@@ -39,6 +39,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Starcoder2ForCausalLM` | Starcoder2 | <details><summary><code>bigcode/starcoder2-7b</code></summary><code>inference run -m bigcode/starcoder2-7b</code></details> |
 | `PhiMoEForCausalLM` | Phi-3.5-MoE | <details><summary><code>microsoft/Phi-3.5-MoE-instruct</code></summary><code>inference run -m microsoft/Phi-3.5-MoE-instruct</code></details> |
 | `BailingMoeV3ForCausalLM` | Ling 3.0 | <details><summary><code>inclusionAI/Ling-3.0-flash</code></summary><code>inference run -m inclusionAI/Ling-3.0-flash</code></details> |
+| `Dots3NoteForCausalLM` | dots3-note | <details><summary><code>dots-studio/dots3-note-prev</code></summary><code>inference run -m dots-studio/dots3-note-prev</code></details> |
 | `DeepseekV2ForCausalLM` | DeepSeek-V2 | <details><summary><code>deepseek-ai/DeepSeek-V2-Chat</code></summary><code>inference run -m deepseek-ai/DeepSeek-V2-Chat</code></details> |
 | `Mistral4ForCausalLM` | Mistral 4, Mistral Small 4 | <details><summary><code>mistralai/Mistral-Small-4-119B-2603</code></summary><code>inference run -m mistralai/Mistral-Small-4-119B-2603</code></details> |
 | `DeepseekV3ForCausalLM` | DeepSeek-V3, DeepSeek-R1 | <details><summary><code>deepseek-ai/DeepSeek-V3</code> (V3), <code>deepseek-ai/DeepSeek-R1</code> (R1)</summary><code>inference run -m deepseek-ai/DeepSeek-V3</code><br><code>inference run -m deepseek-ai/DeepSeek-R1</code></details> |
