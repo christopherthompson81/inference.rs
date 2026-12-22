@@ -361,6 +361,34 @@ impl VisionBlock {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MergerNames {
+    norm: &'static str,
+    fc1: &'static str,
+    fc2: &'static str,
+}
+
+impl MergerNames {
+    const STANDARD: Self = Self {
+        norm: "norm",
+        fc1: "linear_fc1",
+        fc2: "linear_fc2",
+    };
+    const OMNI: Self = Self {
+        norm: "ln_q",
+        fc1: "mlp.0",
+        fc2: "mlp.2",
+    };
+
+    fn detect(vb: &ShardedVarBuilder) -> Self {
+        if vb.contains_tensor("ln_q.weight") {
+            Self::OMNI
+        } else {
+            Self::STANDARD
+        }
+    }
+}
+
 struct PatchMerger {
     norm: LayerNorm,
     use_postshuffle_norm: bool,
@@ -368,10 +396,12 @@ struct PatchMerger {
     merged_hidden_size: usize,
     fc1: Linear,
     fc2: Linear,
+    names: MergerNames,
 }
 
 impl PatchMerger {
     fn new(cfg: &VisionConfig, use_postshuffle_norm: bool, vb: ShardedVarBuilder) -> Result<Self> {
+        let names = MergerNames::detect(&vb);
         let merged_hidden_size = cfg.hidden_size * cfg.spatial_merge_size.pow(2);
         let norm_dim = if use_postshuffle_norm {
             merged_hidden_size
@@ -383,12 +413,13 @@ impl PatchMerger {
             ..Default::default()
         };
         Ok(Self {
-            norm: layers::layer_norm(norm_dim, norm_cfg, vb.pp("norm"))?,
+            norm: layers::layer_norm(norm_dim, norm_cfg, vb.pp(names.norm))?,
             use_postshuffle_norm,
             spatial_merge_unit: cfg.spatial_merge_size.pow(2),
             merged_hidden_size,
-            fc1: layers::linear(merged_hidden_size, merged_hidden_size, vb.pp("linear_fc1"))?,
-            fc2: layers::linear(merged_hidden_size, cfg.out_hidden_size, vb.pp("linear_fc2"))?,
+            fc1: layers::linear(merged_hidden_size, merged_hidden_size, vb.pp(names.fc1))?,
+            fc2: layers::linear(merged_hidden_size, cfg.out_hidden_size, vb.pp(names.fc2))?,
+            names,
         })
     }
 
@@ -420,9 +451,9 @@ impl PatchMerger {
 
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        uvb.pp("norm").add(&self.norm);
-        uvb.pp("linear_fc1").add(&self.fc1);
-        uvb.pp("linear_fc2").add(&self.fc2);
+        uvb.pp(self.names.norm).add(&self.norm);
+        uvb.pp(self.names.fc1).add(&self.fc1);
+        uvb.pp(self.names.fc2).add(&self.fc2);
         uvb.to_safetensors()
     }
 }
@@ -458,6 +489,7 @@ pub struct Qwen3VLVisionModel {
     blocks: Vec<VisionBlock>,
     merger: PatchMerger,
     deepstack_mergers: Vec<PatchMerger>,
+    deepstack_prefix: &'static str,
     deepstack_lookup: Vec<Option<usize>>,
     rotary_pos_emb: VisionRotaryEmbedding,
     spatial_merge_size: usize,
@@ -497,11 +529,18 @@ impl Qwen3VLVisionModel {
         }
 
         let merger = PatchMerger::new(cfg, false, vb.pp("merger"))?;
+        let deepstack_prefix = if vb.contains_tensor("merger_list.0.ln_q.weight")
+            || vb.contains_tensor("merger_list.0.norm.weight")
+        {
+            "merger_list"
+        } else {
+            "deepstack_merger_list"
+        };
         let deepstack_mergers = cfg
             .deepstack_visual_indexes
             .iter()
             .enumerate()
-            .map(|(i, _)| PatchMerger::new(cfg, true, vb.pp(format!("deepstack_merger_list.{i}"))))
+            .map(|(i, _)| PatchMerger::new(cfg, true, vb.pp(format!("{deepstack_prefix}.{i}"))))
             .collect::<Result<Vec<_>>>()?;
 
         let mut deepstack_lookup = vec![None; cfg.depth];
@@ -528,6 +567,7 @@ impl Qwen3VLVisionModel {
             blocks,
             merger,
             deepstack_mergers,
+            deepstack_prefix,
             deepstack_lookup,
             rotary_pos_emb,
             spatial_merge_size: cfg.spatial_merge_size,
@@ -760,7 +800,12 @@ impl Qwen3VLVisionModel {
     pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         let uvb_visual = uvb.pp("model").pp("visual");
+        self.fill_residual_tensors(&uvb_visual);
+        uvb.to_safetensors()
+    }
 
+    /// Writes the vision tower's residual tensors under `uvb_visual`.
+    pub fn fill_residual_tensors(&self, uvb_visual: &UnVarBuilder) {
         uvb_visual
             .pp("patch_embed")
             .extend(self.patch_embed.residual_tensors());
@@ -775,12 +820,10 @@ impl Qwen3VLVisionModel {
             .pp("merger")
             .extend(self.merger.residual_tensors());
 
-        let uvb_deepstack = uvb_visual.pp("deepstack_merger_list");
+        let uvb_deepstack = uvb_visual.pp(self.deepstack_prefix);
         for (i, merger) in self.deepstack_mergers.iter().enumerate() {
             uvb_deepstack.pp(i).extend(merger.residual_tensors());
         }
-
-        uvb.to_safetensors()
     }
 }
 
