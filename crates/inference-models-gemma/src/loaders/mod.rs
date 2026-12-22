@@ -27,6 +27,7 @@ use crate::gemma4::config::Gemma4Config;
 
 mod diffusion_gemma;
 mod embedding_gemma;
+mod embedding_gemma2;
 mod gemma;
 mod gemma2;
 mod gemma3;
@@ -38,6 +39,7 @@ mod sizing_tests;
 
 pub use diffusion_gemma::*;
 pub use embedding_gemma::*;
+pub use embedding_gemma2::*;
 pub use gemma::*;
 pub use gemma2::*;
 pub use gemma3::*;
@@ -67,4 +69,4 @@ inference_nn::boxed_loaders!(
     Gemma4Loader,
     MERaLiON2Loader,
 );
-inference_nn::boxed_loaders!(EmbeddingModelLoader: EmbeddingGemmaLoader);
+inference_nn::boxed_loaders!(EmbeddingModelLoader: EmbeddingGemmaLoader, EmbeddingGemma2Loader);

@@ -30,6 +30,8 @@ pub use inference_nn::loaders::EmbeddingModelLoader;
 pub enum EmbeddingLoaderType {
     #[serde(rename = "embeddinggemma")]
     EmbeddingGemma,
+    #[serde(rename = "embeddinggemma2")]
+    EmbeddingGemma2,
     #[serde(rename = "qwen3embedding")]
     Qwen3Embedding,
     #[serde(rename = "bert")]
@@ -54,6 +56,7 @@ pub enum EmbeddingLoaderType {
 pub const MODERN_BERT_DECISION_CLASS: &str = "ModernBertDecisionModel";
 /// The class d1-omni's synthesized config names (it loads from llama.cpp's GGUF only).
 pub const LFM2_DECISION_CLASS: &str = "Lfm2DecisionModel";
+const EMBEDDING_GEMMA2_CLASSES: &[&str] = &["EmbeddingGemma2Model"];
 const LFM2_BIDIRECTIONAL_CLASSES: &[&str] =
     &["Lfm2BidirectionalModel", "Lfm2BidirectionalForMaskedLM"];
 
@@ -136,6 +139,7 @@ impl EmbeddingLoaderType {
             (LLAMA_EMBEDDING_CLASSES, Self::LlamaEmbedding),
             (&[MODERN_BERT_DECISION_CLASS], Self::ModernBertDecision),
             (&[LFM2_DECISION_CLASS], Self::Lfm2Decision),
+            (EMBEDDING_GEMMA2_CLASSES, Self::EmbeddingGemma2),
             (LFM2_BIDIRECTIONAL_CLASSES, Self::Lfm2Bidirectional),
         ]
         .into_iter()
@@ -146,6 +150,7 @@ impl EmbeddingLoaderType {
     pub fn config_arch(&self) -> &'static str {
         match self {
             Self::EmbeddingGemma => "Gemma3TextModel",
+            Self::EmbeddingGemma2 => "EmbeddingGemma2Model",
             Self::Qwen3Embedding => "Qwen3ForCausalLM",
             Self::Bert => "BertModel",
             Self::NomicBert => "NomicBertModel",
@@ -164,8 +169,10 @@ impl EmbeddingLoaderType {
         match self {
             #[cfg(feature = "models-gemma")]
             Self::EmbeddingGemma => Ok(EmbeddingGemmaLoader::boxed()),
+            #[cfg(feature = "models-gemma")]
+            Self::EmbeddingGemma2 => Ok(EmbeddingGemma2Loader::boxed()),
             #[cfg(not(feature = "models-gemma"))]
-            Self::EmbeddingGemma => {
+            Self::EmbeddingGemma | Self::EmbeddingGemma2 => {
                 anyhow::bail!(
                     "architecture `{self}` is not built in; enable the `models-gemma` feature"
                 )
@@ -225,6 +232,7 @@ impl FromStr for EmbeddingLoaderType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "embeddinggemma" => Ok(Self::EmbeddingGemma),
+            "embeddinggemma2" => Ok(Self::EmbeddingGemma2),
             "qwen3embedding" => Ok(Self::Qwen3Embedding),
             "bert" => Ok(Self::Bert),
             "nomicbert" => Ok(Self::NomicBert),
@@ -245,6 +253,7 @@ impl Display for EmbeddingLoaderType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EmbeddingGemma => write!(f, "embeddinggemma"),
+            Self::EmbeddingGemma2 => write!(f, "embeddinggemma2"),
             Self::Qwen3Embedding => write!(f, "qwen3embedding"),
             Self::Bert => write!(f, "bert"),
             Self::NomicBert => write!(f, "nomicbert"),
@@ -375,7 +384,7 @@ where
 }
 
 #[cfg(feature = "models-gemma")]
-pub use inference_models_gemma::loaders::EmbeddingGemmaLoader;
+pub use inference_models_gemma::loaders::{EmbeddingGemma2Loader, EmbeddingGemmaLoader};
 #[cfg(feature = "models-llama")]
 pub use inference_models_llama::loaders::LlamaEmbeddingLoader;
 #[cfg(feature = "models-other")]

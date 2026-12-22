@@ -940,6 +940,11 @@ impl SupportedArch for EmbeddingLoaderType {
                 modalities: &[Embedding],
                 examples: &[ex!("google/embeddinggemma-300m")],
             },
+            Self::EmbeddingGemma2 => ArchMetadata {
+                families: &["EmbeddingGemma 2"],
+                modalities: &[Embedding],
+                examples: &[ex!("google/embeddinggemma-2")],
+            },
             Self::Qwen3Embedding => ArchMetadata {
                 families: &["Qwen3 Embedding", "Jina Embeddings v5"],
                 modalities: &[Embedding],

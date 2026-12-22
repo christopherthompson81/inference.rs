@@ -10,6 +10,7 @@ use inference_nn::{
 mod audio_attention;
 pub mod diffusion_gemma;
 pub mod embedding_gemma;
+pub mod embedding_gemma2;
 pub mod gemma;
 pub mod gemma2;
 pub mod gemma3;
@@ -27,6 +28,7 @@ inference_nn::json_config!(
     gemma3n::config::Gemma3nConfig,
     gemma4::config::Gemma4Config,
     diffusion_gemma::config::DiffusionGemmaConfig,
+    embedding_gemma2::EmbeddingGemma2Config,
     gemma3::config::Gemma3TextConfig,
     meralion2::MERaLiON2Config,
 );
