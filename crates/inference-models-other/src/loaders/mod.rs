@@ -22,6 +22,7 @@ use crate::paddleocr_vl::{PaddleOcrVlModel, config::Config as PaddleOcrVlConfig}
 
 mod afmoe;
 mod bailing_moe;
+mod beam;
 mod bert;
 mod cohere;
 mod cohere_vision;
@@ -33,6 +34,7 @@ mod gpt_oss;
 mod hunyuan_v1_dense;
 mod hunyuan_v1_moe;
 mod hunyuan_vl;
+mod jais;
 mod jais2;
 mod k2_horizon;
 mod mimo_v2;
@@ -47,6 +49,9 @@ mod neo_bert;
 mod nomic_bert;
 mod olmo;
 mod paddleocr_vl;
+mod plamo;
+mod plamo2;
+mod plamo3;
 mod seed_oss;
 mod smallthinker;
 mod spark2_5;
@@ -60,6 +65,7 @@ mod sizing_tests;
 
 pub use afmoe::*;
 pub use bailing_moe::*;
+pub use beam::*;
 pub use bert::*;
 pub use cohere::*;
 pub use cohere_vision::*;
@@ -71,6 +77,7 @@ pub use gpt_oss::*;
 pub use hunyuan_v1_dense::*;
 pub use hunyuan_v1_moe::*;
 pub use hunyuan_vl::*;
+pub use jais::*;
 pub use jais2::*;
 pub use k2_horizon::*;
 pub use mimo_v2::*;
@@ -85,6 +92,9 @@ pub use neo_bert::*;
 pub use nomic_bert::*;
 pub use olmo::*;
 pub use paddleocr_vl::*;
+pub use plamo::*;
+pub use plamo2::*;
+pub use plamo3::*;
 pub use seed_oss::*;
 pub use smallthinker::*;
 pub use spark2_5::*;
@@ -98,6 +108,7 @@ inference_nn::boxed_loaders!(
     AfmoeLoader,
     BailingMoeLoader,
     BailingMoeV2Loader,
+    BeamLoader,
     Cohere2Loader,
     CohereLoader,
     Ernie4_5Loader,
@@ -109,6 +120,7 @@ inference_nn::boxed_loaders!(
     HunYuanDenseV1Loader,
     HunYuanMoEV1Loader,
     Jais2Loader,
+    JaisLoader,
     K2HorizonLoader,
     MimoV2Loader,
     Minimax01Loader,
@@ -117,6 +129,9 @@ inference_nn::boxed_loaders!(
     Olmo2Loader,
     OlmoLoader,
     OlmoeLoader,
+    Plamo2Loader,
+    Plamo3Loader,
+    PlamoLoader,
     SarvamMoeLoader,
     SeedOssLoader,
     SmallThinkerLoader,

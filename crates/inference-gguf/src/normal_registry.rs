@@ -2,8 +2,8 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 99;
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 75;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 104;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -82,6 +82,11 @@ pub enum CanonicalGgufArchitecture {
     Apertus,
     Nanbeige,
     Jais2,
+    Plamo,
+    Plamo2,
+    Plamo3,
+    Jais,
+    Beam,
 }
 
 impl CanonicalGgufArchitecture {
@@ -162,6 +167,11 @@ impl CanonicalGgufArchitecture {
             Self::Apertus => "apertus",
             Self::Nanbeige => "nanbeige",
             Self::Jais2 => "jais2",
+            Self::Plamo => "plamo",
+            Self::Plamo2 => "plamo2",
+            Self::Plamo3 => "plamo3",
+            Self::Jais => "jais",
+            Self::Beam => "beam",
         }
     }
 }
@@ -252,6 +262,11 @@ impl FromStr for CanonicalGgufArchitecture {
             "apertus" => Ok(Self::Apertus),
             "nanbeige" => Ok(Self::Nanbeige),
             "jais2" => Ok(Self::Jais2),
+            "plamo" => Ok(Self::Plamo),
+            "plamo2" => Ok(Self::Plamo2),
+            "plamo3" => Ok(Self::Plamo3),
+            "jais" => Ok(Self::Jais),
+            "beam" => Ok(Self::Beam),
             _ => Err(NormalGgufRegistryError::UnknownArchitecture(
                 value.to_string(),
             )),
@@ -725,6 +740,11 @@ const ARCEE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Arcee];
 const APERTUS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Apertus];
 const NANBEIGE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Nanbeige];
 const JAIS2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Jais2];
+const PLAMO_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Plamo];
+const PLAMO2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Plamo2];
+const PLAMO3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Plamo3];
+const JAIS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Jais];
+const BEAM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Beam];
 const EXAONE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone];
 const EXAONE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone4];
 const EXAONE_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ExaoneMoe];
@@ -1293,6 +1313,46 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Plamo,
+        compatible_loaders: PLAMO_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Plamo2,
+        compatible_loaders: PLAMO2_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Plamo3,
+        compatible_loaders: PLAMO3_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Jais,
+        compatible_loaders: JAIS_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Beam,
+        compatible_loaders: BEAM_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -1964,6 +2024,31 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     NativeModelAdapter {
         loader: NormalLoaderType::Jais2,
         architectures: &[CanonicalGgufArchitecture::Jais2],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Plamo,
+        architectures: &[CanonicalGgufArchitecture::Plamo],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Plamo2,
+        architectures: &[CanonicalGgufArchitecture::Plamo2],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Plamo3,
+        architectures: &[CanonicalGgufArchitecture::Plamo3],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Jais,
+        architectures: &[CanonicalGgufArchitecture::Jais],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Beam,
+        architectures: &[CanonicalGgufArchitecture::Beam],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {

@@ -119,6 +119,11 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `SmallThinkerForCausalLM` | SmallThinker | <details><summary><code>Tiiny/SmallThinker-21BA3B-Instruct</code></summary><code>inference run -m Tiiny/SmallThinker-21BA3B-Instruct</code></details> |
 | `GroveMoeForCausalLM` | GroveMoE | <details><summary><code>inclusionAI/GroveMoE-Inst</code></summary><code>inference run -m inclusionAI/GroveMoE-Inst</code></details> |
 | `K2HorizonForCausalLM` | K2 Horizon | <details><summary><code>IFM/K2-Horizon-7B</code></summary><code>inference run -m IFM/K2-Horizon-7B</code></details> |
+| `PlamoForCausalLM` | PLaMo 1 | <details><summary><code>pfnet/plamo-13b</code></summary><code>inference run -m pfnet/plamo-13b</code></details> |
+| `Plamo2ForCausalLM` | PLaMo 2 | <details><summary><code>pfnet/plamo-2-1b</code></summary><code>inference run -m pfnet/plamo-2-1b</code></details> |
+| `Plamo3ForCausalLM` | PLaMo 3 | <details><summary><code>pfnet/plamo-3-nict-2b-base</code></summary><code>inference run -m pfnet/plamo-3-nict-2b-base</code></details> |
+| `JAISLMHeadModel` | Jais 1 | <details><summary><code>inception42/jais-family-590m</code></summary><code>inference run -m inception42/jais-family-590m</code></details> |
+| `BeamForCausalLM` | Beam | <details><summary><code>reflection/Beam-1.0-501B-A23B</code></summary><code>inference run -m reflection/Beam-1.0-501B-A23B</code></details> |
 | `DreamModel` | Dream | <details><summary><code>Dream-org/Dream-v0-Instruct-7B</code></summary><code>inference run -m Dream-org/Dream-v0-Instruct-7B</code></details> |
 | `LLaDAMoEModel` | LLaDA-MoE | <details><summary><code>inclusionAI/LLaDA-MoE-7B-A1B-Instruct</code></summary><code>inference run -m inclusionAI/LLaDA-MoE-7B-A1B-Instruct</code></details> |
 | `RND1` | RND1 | <details><summary><code>radicalnumerics/RND1-Base-0910</code></summary><code>inference run -m radicalnumerics/RND1-Base-0910</code></details> |

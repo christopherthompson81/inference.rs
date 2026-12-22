@@ -601,6 +601,31 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("IFM/K2-Horizon-7B")],
             },
+            Self::Plamo => ArchMetadata {
+                families: &["PLaMo 1"],
+                modalities: m,
+                examples: &[ex!("pfnet/plamo-13b")],
+            },
+            Self::Plamo2 => ArchMetadata {
+                families: &["PLaMo 2"],
+                modalities: m,
+                examples: &[ex!("pfnet/plamo-2-1b")],
+            },
+            Self::Plamo3 => ArchMetadata {
+                families: &["PLaMo 3"],
+                modalities: m,
+                examples: &[ex!("pfnet/plamo-3-nict-2b-base")],
+            },
+            Self::Jais => ArchMetadata {
+                families: &["Jais 1"],
+                modalities: m,
+                examples: &[ex!("inception42/jais-family-590m")],
+            },
+            Self::Beam => ArchMetadata {
+                families: &["Beam"],
+                modalities: m,
+                examples: &[ex!("reflection/Beam-1.0-501B-A23B")],
+            },
             Self::MiniCpm => ArchMetadata {
                 families: &["MiniCPM 1", "MiniCPM 4"],
                 modalities: m,
