@@ -344,9 +344,7 @@ impl MXFP4Layer {
         bias: Option<Tensor>,
         device: &Device,
     ) -> Result<Arc<dyn QuantMethod>> {
-        // widened on the host: the device would dispatch a conversion only to read it back
-        let weight_f32 = weight.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
-        let dims = weight_f32.dims2()?;
+        let dims = weight.dims2()?;
         let (n, k) = (dims.0, dims.1);
 
         if k % MXFP4_BLOCK_SIZE != 0 {
@@ -354,6 +352,18 @@ impl MXFP4Layer {
                 "MXFP4 quantization requires K ({k}) divisible by block size ({MXFP4_BLOCK_SIZE})"
             );
         }
+
+        #[cfg(feature = "cuda")]
+        if let Device::Cuda(dev) = device {
+            let weight_gpu = weight.to_device(device)?;
+            let (blocks, scales) =
+                crate::gguf::quantize_cuda::quantize_mxfp4_layer(dev, &weight_gpu)?;
+            let bias = bias.map(|b| b.to_device(device)).transpose()?;
+            return Ok(Arc::new(Self::from_parts(blocks, scales, bias)));
+        }
+
+        // widened on the host: the device would dispatch a conversion only to read it back
+        let weight_f32 = weight.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
 
         let weight_data: Vec<f32> = weight_f32.flatten_all()?.to_vec1()?;
         let num_blocks_per_row = k / MXFP4_BLOCK_SIZE;

@@ -698,7 +698,8 @@ type GpuDevice = std::convert::Infallible;
 fn gpu_for(plan: &RequantizePlan, ty: GgufType) -> Option<&GpuDevice> {
     #[cfg(feature = "cuda")]
     if let Some(Device::Cuda(dev)) = &plan.gpu
-        && plan.quantizer == Quantizer::IkLlama
+        && (plan.quantizer == Quantizer::IkLlama
+            || matches!(ty, GgufType::Q8_0 | GgufType::Mxfp4 | GgufType::Nvfp4))
         && super::quantize_cuda::can_quantize(ty)
     {
         return Some(dev);

@@ -20,6 +20,12 @@ const BLOCK_Q4_1: usize = 2 + 2 + BLOCK / 2;
 const BLOCK_Q5_1: usize = 2 + 2 + 4 + BLOCK / 2;
 const BLOCK_Q4_K: usize = 2 + 2 + 12 + QK_K / 2;
 const BLOCK_Q5_K: usize = 2 + 2 + 12 + QK_K / 8 + QK_K / 2;
+const BLOCK_Q2_K: usize = QK_K / 16 + QK_K / 4 + 4;
+const BLOCK_Q3_K: usize = QK_K / 8 + QK_K / 4 + 12 + 2;
+const QK_MXFP4: usize = 32;
+const BLOCK_MXFP4: usize = 17;
+const QK_NVFP4: usize = 64;
+const BLOCK_NVFP4: usize = 36;
 const F16_ROW_HEADER: usize = 2;
 const BLOCK_IQ3_KS: usize = 102;
 const BLOCK_Q6K: usize = 210;
@@ -79,6 +85,21 @@ inference_tensor::kernel_library! {
             rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
             row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
         fn launch_q5_k_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_q2_k_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_q3_k_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_mxfp4_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_nvfp4_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_q8_0_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
             rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
             row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
         /// As `launch_iq4_nl_quantize`, for Q4_0, Q5_0, Q4_1 and Q5_1 (`row_d` holds each row's sigma2).
@@ -186,6 +207,19 @@ inference_tensor::kernel_library! {
         fn launch_iq4_nl_encode(x: *const f32, importance: *const f32, rows: i64, rows_per_importance: i64,
             cols: i32, out: *mut u8, decoded: *mut f32,
             stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        /// As `launch_q6_k_encode`, for IQ4_XS (`cols` a multiple of 256; `scales` a float per 32).
+        fn launch_iq4_xs_encode(x: *const f32, importance: *const f32, rows: i64, rows_per_importance: i64,
+            cols: i32, scales: *mut f32, out: *mut u8, decoded: *mut f32,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        /// As `launch_q8_0_encode`, for MXFP4 (`cols` a multiple of 32; no importance).
+        fn launch_mxfp4_encode(x: *const f32, rows: i64, cols: i32, out: *mut u8, decoded: *mut f32,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        /// As `launch_q8_0_encode`, for NVFP4 (`cols` a multiple of 64; no importance).
+        fn launch_nvfp4_encode(x: *const f32, rows: i64, cols: i32, out: *mut u8, decoded: *mut f32,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        /// Pairwise-packed MXFP4 matching `MXFP4Layer::quantize` (`cols` a multiple of 32).
+        fn launch_mxfp4_layer_quantize(x: *const f32, rows: i64, cols: i32, packed: *mut u8, scales: *mut u8,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
     }
 }
 
@@ -227,6 +261,23 @@ fn kernels(ty: GgufType, cols: usize) -> Option<(Launch, usize, usize)> {
         GgufType::Q5_1 => (launch_q5_1_quantize, cols / BLOCK * BLOCK_Q5_1, BLOCK),
         GgufType::Q4K => (launch_q4_k_quantize, cols / QK_K * BLOCK_Q4_K, QK_K),
         GgufType::Q5K => (launch_q5_k_quantize, cols / QK_K * BLOCK_Q5_K, QK_K),
+        GgufType::Q2K => (launch_q2_k_quantize, cols / QK_K * BLOCK_Q2_K, QK_K),
+        GgufType::Q3K => (launch_q3_k_quantize, cols / QK_K * BLOCK_Q3_K, QK_K),
+        GgufType::Mxfp4 => (
+            launch_mxfp4_quantize,
+            cols / QK_MXFP4 * BLOCK_MXFP4,
+            QK_MXFP4,
+        ),
+        GgufType::Nvfp4 => (
+            launch_nvfp4_quantize,
+            cols / QK_NVFP4 * BLOCK_NVFP4,
+            QK_NVFP4,
+        ),
+        GgufType::Q8_0 => (
+            launch_q8_0_quantize,
+            cols / Q8_0_BLOCK * BLOCK_Q8_0,
+            Q8_0_BLOCK,
+        ),
         GgufType::Iq3Ks => (
             launch_iq3_ks_quantize,
             F16_ROW_HEADER + cols / QK_K * BLOCK_IQ3_KS,
@@ -456,7 +507,15 @@ pub fn super_block_fixed(
 
 /// Whether [`encode_blocks`] writes `ty` (with an importance where it takes one) on the GPU.
 pub fn blocks_supported(ty: GgufType) -> bool {
-    matches!(ty, GgufType::Q6K | GgufType::Q8_0 | GgufType::Iq4Nl) || row_block_type(ty).is_some()
+    matches!(
+        ty,
+        GgufType::Q6K
+            | GgufType::Q8_0
+            | GgufType::Iq4Nl
+            | GgufType::Iq4Xs
+            | GgufType::Mxfp4
+            | GgufType::Nvfp4
+    ) || row_block_type(ty).is_some()
 }
 
 // a type whose row quantizer encodes each block alone (no row header), with the Candle type that decodes it
@@ -467,6 +526,8 @@ fn row_block_type(ty: GgufType) -> Option<inference_tensor::quantized::GgmlDType
         GgufType::Q5_0 => GgmlDType::Q5_0,
         GgufType::Q4_1 => GgmlDType::Q4_1,
         GgufType::Q5_1 => GgmlDType::Q5_1,
+        GgufType::Q2K => GgmlDType::Q2K,
+        GgufType::Q3K => GgmlDType::Q3K,
         GgufType::Q4K => GgmlDType::Q4K,
         GgufType::Q5K => GgmlDType::Q5K,
         _ => return None,
@@ -505,6 +566,9 @@ pub fn encode_blocks_on(
         GgufType::Q6K => (QK_K, BLOCK_Q6K),
         GgufType::Q8_0 => (Q8_0_BLOCK, BLOCK_Q8_0),
         GgufType::Iq4Nl => (BLOCK, BLOCK_IQ4_NL),
+        GgufType::Iq4Xs => (QK_K, BLOCK_IQ4_XS),
+        GgufType::Mxfp4 => (QK_MXFP4, BLOCK_MXFP4),
+        GgufType::Nvfp4 => (QK_NVFP4, BLOCK_NVFP4),
         _ => inference_tensor::bail!("{ty:?} has no GPU block encoder"),
     };
     if !cols.is_multiple_of(block)
@@ -572,6 +636,48 @@ pub fn encode_blocks_on(
                     )
                 }
             }
+            GgufType::Iq4Xs => {
+                let w = importance.map(|w| dev.clone_htod(w)).transpose()?;
+                // SAFETY: the search kernel writes every scale before the super-block kernel reads it
+                let scales = unsafe { dev.alloc::<f32>(rows * cols / BLOCK)? };
+                let w_ptr = w.as_ref().map(|w| slice_ptr(w, 0));
+                let (sp, _s) = slice_ptr(&scales, 0);
+                unsafe {
+                    launch_iq4_xs_encode(
+                        xp as *const f32,
+                        w_ptr
+                            .as_ref()
+                            .map_or(std::ptr::null(), |(p, _)| *p as *const f32),
+                        rows as i64,
+                        rows_per_importance as i64,
+                        cols as i32,
+                        sp as *mut f32,
+                        op as *mut u8,
+                        dp as *mut f32,
+                        stream,
+                    )
+                }
+            }
+            GgufType::Mxfp4 => unsafe {
+                launch_mxfp4_encode(
+                    xp as *const f32,
+                    rows as i64,
+                    cols as i32,
+                    op as *mut u8,
+                    dp as *mut f32,
+                    stream,
+                )
+            },
+            GgufType::Nvfp4 => unsafe {
+                launch_nvfp4_encode(
+                    xp as *const f32,
+                    rows as i64,
+                    cols as i32,
+                    op as *mut u8,
+                    dp as *mut f32,
+                    stream,
+                )
+            },
             _ => unsafe {
                 launch_q8_0_encode(
                     xp as *const f32,
@@ -604,6 +710,58 @@ pub fn encode_blocks_on(
         inference_tensor::Shape::from((rows, cols)),
     ));
     Ok((bytes, decoded))
+}
+
+/// Pairwise-packed MXFP4 `(blocks, scales)` on `dev`, matching `MXFP4Layer::quantize`.
+pub(crate) fn quantize_mxfp4_layer(dev: &CudaDevice, x: &Tensor) -> Result<(Tensor, Tensor)> {
+    ensure_loaded().map_err(inference_tensor::Error::msg)?;
+    let x = x.to_dtype(DType::F32)?.contiguous()?;
+    let (rows, cols) = x.dims2()?;
+    if !cols.is_multiple_of(QK_MXFP4) {
+        inference_tensor::bail!(
+            "MXFP4 quantization requires K ({cols}) divisible by block size ({QK_MXFP4})"
+        );
+    }
+    let blocks_len = rows * cols / 2;
+    let scales_len = rows * cols / QK_MXFP4;
+    // SAFETY: the kernel writes every packed byte and scale byte
+    let packed = unsafe { dev.alloc::<u8>(blocks_len)? };
+    // SAFETY: as above
+    let scales = unsafe { dev.alloc::<u8>(scales_len)? };
+    {
+        let xp = tensor_ptr(&x)?;
+        let (pp, _p) = slice_ptr(&packed, 0);
+        let (sp, _s) = slice_ptr(&scales, 0);
+        // SAFETY: live device buffers sized as the kernel indexes them, on this device's stream
+        let status = unsafe {
+            launch_mxfp4_layer_quantize(
+                xp as *const f32,
+                rows as i64,
+                cols as i32,
+                pp as *mut u8,
+                sp as *mut u8,
+                dev.cuda_stream().cu_stream(),
+            )
+        };
+        if status != 0 {
+            inference_tensor::bail!("launch_mxfp4_layer_quantize failed (CUDA error {status})");
+        }
+    }
+    let blocks = Tensor::from((
+        inference_tensor::Storage::Cuda(inference_tensor::CudaStorage::wrap_cuda_slice(
+            packed,
+            dev.clone(),
+        )),
+        inference_tensor::Shape::from((rows, cols / 2)),
+    ));
+    let scales = Tensor::from((
+        inference_tensor::Storage::Cuda(inference_tensor::CudaStorage::wrap_cuda_slice(
+            scales,
+            dev.clone(),
+        )),
+        inference_tensor::Shape::from((rows, cols / QK_MXFP4)),
+    ));
+    Ok((blocks, scales))
 }
 
 // `encode_blocks_on` for a row-quantized type: its row kernels over the rows as they are, the bytes decoded by Candle's
@@ -695,7 +853,7 @@ pub fn quantize_rows(
         ),
     };
     let values = source.len() / width;
-    if matches!(ty, GgufType::Q6K | GgufType::Q8_0) {
+    if ty == GgufType::Q6K {
         let dtype = match dtype {
             GGML_F32 => DType::F32,
             GGML_F16 => DType::F16,
@@ -763,23 +921,37 @@ fn launch_rows(dev: &CudaDevice, job: &RowJob<'_>, out: &CudaSlice<u8>) -> Resul
     // SAFETY: the conversion kernel writes every value before the others read them
     let x = unsafe { dev.alloc::<f32>(values)? };
     let w = job.imatrix.map(|w| dev.clone_htod(w)).transpose()?;
+    let needs_scratch = !matches!(
+        job.ty,
+        GgufType::Q8_0 | GgufType::Mxfp4 | GgufType::Nvfp4 | GgufType::Iq4Nl
+    );
     // SAFETY: each scratch buffer is written by one kernel before a later one reads it
-    let weights = unsafe { dev.alloc::<f32>(values)? };
+    let weights = needs_scratch
+        .then(|| unsafe { dev.alloc::<f32>(values) })
+        .transpose()?;
     // SAFETY: as above
-    let terms = unsafe { dev.alloc::<f32>(values)? };
+    let terms = needs_scratch
+        .then(|| unsafe { dev.alloc::<f32>(values) })
+        .transpose()?;
     // SAFETY: as above
-    let row_d = unsafe { dev.alloc::<f32>(job.rows)? };
+    let row_d = needs_scratch
+        .then(|| unsafe { dev.alloc::<f32>(job.rows) })
+        .transpose()?;
     // SAFETY: as above
-    let scales = unsafe { dev.alloc::<f32>(values / BLOCK)? };
+    let scales = needs_scratch
+        .then(|| unsafe { dev.alloc::<f32>(values / BLOCK) })
+        .transpose()?;
     // SAFETY: as above
-    let shifted = unsafe { dev.alloc::<u8>(values / BLOCK)? };
+    let shifted = needs_scratch
+        .then(|| unsafe { dev.alloc::<u8>(values / BLOCK) })
+        .transpose()?;
     let (xp, _x) = slice_ptr(&x, 0);
     let w_ptr = w.as_ref().map(|w| slice_ptr(w, 0));
-    let (wp, _w) = slice_ptr(&weights, 0);
-    let (tp, _t) = slice_ptr(&terms, 0);
-    let (dp, _d) = slice_ptr(&row_d, 0);
-    let (sp, _s) = slice_ptr(&scales, 0);
-    let (fp, _f) = slice_ptr(&shifted, 0);
+    let wp = weights.as_ref().map(|b| slice_ptr(b, 0));
+    let tp = terms.as_ref().map(|b| slice_ptr(b, 0));
+    let dp = row_d.as_ref().map(|b| slice_ptr(b, 0));
+    let sp = scales.as_ref().map(|b| slice_ptr(b, 0));
+    let fp = shifted.as_ref().map(|b| slice_ptr(b, 0));
     let (op, _o) = slice_ptr(out, 0);
     // SAFETY: the pointers are live device buffers sized as the kernels index them, on this stream
     let status = unsafe {
@@ -793,11 +965,16 @@ fn launch_rows(dev: &CudaDevice, job: &RowJob<'_>, out: &CudaSlice<u8>) -> Resul
             job.rows_per_imatrix as i64,
             job.rows as i64,
             job.cols as i32,
-            wp as *mut f32,
-            tp as *mut f32,
-            sp as *mut f32,
-            fp as *mut u8,
-            dp as *mut f32,
+            wp.as_ref()
+                .map_or(std::ptr::null_mut(), |(p, _)| *p as *mut f32),
+            tp.as_ref()
+                .map_or(std::ptr::null_mut(), |(p, _)| *p as *mut f32),
+            sp.as_ref()
+                .map_or(std::ptr::null_mut(), |(p, _)| *p as *mut f32),
+            fp.as_ref()
+                .map_or(std::ptr::null_mut(), |(p, _)| *p as *mut u8),
+            dp.as_ref()
+                .map_or(std::ptr::null_mut(), |(p, _)| *p as *mut f32),
             op as *mut u8,
             dev.cuda_stream().cu_stream(),
         )
@@ -819,12 +996,14 @@ mod tests {
     use super::*;
     use crate::gguf::iq_quantize;
 
-    const GPU_TYPES: [GgufType; 5] = [
+    const GPU_TYPES: [GgufType; 7] = [
         GgufType::Iq4Ks,
         GgufType::Iq4Kss,
         GgufType::Iq4Xs,
         GgufType::Iq3Ks,
         GgufType::Iq4Nl,
+        GgufType::Mxfp4,
+        GgufType::Nvfp4,
     ];
     // a row of whole 32-value blocks but not of 256 (Qwen4's n-gram table rows)
     const NARROW_COLS: usize = 128;
@@ -957,6 +1136,8 @@ mod tests {
             (GgufType::Q5_0, GgmlDType::Q5_0),
             (GgufType::Q4_1, GgmlDType::Q4_1),
             (GgufType::Q5_1, GgmlDType::Q5_1),
+            (GgufType::Q2K, GgmlDType::Q2K),
+            (GgufType::Q3K, GgmlDType::Q3K),
             (GgufType::Q4K, GgmlDType::Q4K),
             (GgufType::Q5K, GgmlDType::Q5K),
         ] {
@@ -1006,6 +1187,8 @@ mod tests {
             (GgufType::Q5_0, GgmlDType::Q5_0),
             (GgufType::Q4_1, GgmlDType::Q4_1),
             (GgufType::Q5_1, GgmlDType::Q5_1),
+            (GgufType::Q2K, GgmlDType::Q2K),
+            (GgufType::Q3K, GgmlDType::Q3K),
             (GgufType::Q4K, GgmlDType::Q4K),
             (GgufType::Q5K, GgmlDType::Q5K),
         ] {
@@ -1040,6 +1223,61 @@ mod tests {
         Ok(())
     }
 
+    fn iq_and_fp4_blocks_match_the_cpu() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let Device::Cuda(dev) = &device else {
+            unreachable!("a CUDA device")
+        };
+        for ty in [GgufType::Iq4Xs, GgufType::Mxfp4, GgufType::Nvfp4] {
+            assert!(blocks_supported(ty), "{ty:?}");
+            for (rows, cols, seed) in [(64, 4096, 1), (3, 256, 2), (17, 2048, 3)] {
+                let (values, imatrix) = layer(rows, cols, seed);
+                let imp = if ty == GgufType::Iq4Xs {
+                    Some(imatrix.as_slice())
+                } else {
+                    None
+                };
+                let cpu = iq_quantize::quantize_rows(ty, cols, &values, imp, Quantizer::IkLlama)?;
+                let x = Tensor::from_slice(&values, (rows, cols), &device)?;
+                let (gpu, decoded) = encode_blocks(dev, ty, &x, imp, rows)?;
+                let differing = cpu.iter().zip(&gpu).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    (gpu.len(), differing),
+                    (cpu.len(), 0),
+                    "{ty:?} {rows}x{cols}"
+                );
+                let expected = crate::gguf::raw::dequantize_rows(ty, cols, &cpu)?;
+                let got = decoded.flatten_all()?.to_vec1::<f32>()?;
+                assert!(expected == got, "{ty:?} {rows}x{cols}: decoded values");
+            }
+        }
+        Ok(())
+    }
+
+    fn mxfp4_layer_matches_the_cpu() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        for (rows, cols, seed) in [(64, 4096, 1), (3, 256, 2), (17, 128, 3)] {
+            let (values, _) = layer(rows, cols, seed);
+            let cpu_w = Tensor::from_slice(&values, (rows, cols), &Device::Cpu)?;
+            let gpu_w = Tensor::from_slice(&values, (rows, cols), &device)?;
+            let cpu = crate::MXFP4Layer::quantize(&cpu_w, None, &Device::Cpu)?;
+            let gpu = crate::MXFP4Layer::quantize(&gpu_w, None, &device)?;
+            let cpu_d = cpu
+                .dequantize_w()?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let gpu_d = gpu
+                .dequantize_w()?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(cpu_d, gpu_d, "MXFP4Layer {rows}x{cols}");
+        }
+        Ok(())
+    }
+
     inference_tensor::gpu_cases!(
         cuda_cases,
         [
@@ -1047,7 +1285,9 @@ mod tests {
             matches_the_cpu_port,
             weighs_each_expert_by_its_slice,
             reads_bf16_rows,
-            blocks_match_the_cpu
+            blocks_match_the_cpu,
+            iq_and_fp4_blocks_match_the_cpu,
+            mxfp4_layer_matches_the_cpu
         ]
     );
 }

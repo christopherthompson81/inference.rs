@@ -33,8 +33,10 @@ static __global__ void iq4_xs_search(const float* x, const float* imatrix, int64
     scales[b] = iq4nl_block_scale(t, xb, w, lb);
 }
 
-// a thread per super-block: the f16 scale from its largest block scale, the 6-bit block scales and the indices
-static __global__ void iq4_xs_super(const float* x, int64_t supers, const float* scales, uint8_t* out) {
+// a thread per super-block: the f16 scale from its largest block scale, the 6-bit block scales and the indices;
+// writes decoded f32 values into `decoded` when non-null (GPTQ's error carry)
+static __global__ void iq4_xs_super(const float* x, int64_t supers, const float* scales, uint8_t* out,
+                                    float* decoded) {
     __shared__ Tables t;
     load_tables(&t);
     const int64_t sb = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -50,6 +52,8 @@ static __global__ void iq4_xs_super(const float* x, int64_t supers, const float*
         }
     }
     const float d = __fdiv_rn(-max_scale, (float)SCALE_OFFSET);
+    const uint16_t dh = to_f16_bits(d);
+    const float dq = __half2float(__ushort_as_half(dh));
     const float inverse = d != 0.0f ? __fdiv_rn(1.0f, d) : 0.0f;
     uint16_t scales_h = 0;
     uint8_t scales_l[QK_K / 64] = {0, 0, 0, 0};
@@ -58,18 +62,22 @@ static __global__ void iq4_xs_super(const float* x, int64_t supers, const float*
         l = l < -SCALE_OFFSET ? -SCALE_OFFSET : (l > SCALE_OFFSET - 1 ? SCALE_OFFSET - 1 : l);
         const float dl = __fmul_rn(d, (float)l);
         const float idl = dl != 0.0f ? __fdiv_rn(1.0f, dl) : 0.0f;
+        const float dl_q = __fmul_rn(dq, (float)l);
         const float* xb = xs + ib * BLOCK;
         uint8_t* qs = o + 8 + ib * (BLOCK / 2);
         for (int j = 0; j < BLOCK / 2; ++j) {
             const int lo = simple_index(t.simple, t.values, __fmul_rn(idl, xb[j]));
             const int hi = simple_index(t.simple, t.values, __fmul_rn(idl, xb[j + BLOCK / 2]));
             qs[j] = (uint8_t)(lo | (hi << 4));
+            if (decoded) {
+                decoded[sb * QK_K + ib * BLOCK + j] = __fmul_rn(dl_q, (float)t.values[lo]);
+                decoded[sb * QK_K + ib * BLOCK + j + BLOCK / 2] = __fmul_rn(dl_q, (float)t.values[hi]);
+            }
         }
         const uint8_t code = (uint8_t)(l + SCALE_OFFSET);
         scales_l[ib / 2] |= (code & 0x0f) << (4 * (ib % 2));
         scales_h |= (uint16_t)(code >> 4) << (2 * ib);
     }
-    const uint16_t dh = to_f16_bits(d);
     o[0] = (uint8_t)dh;
     o[1] = (uint8_t)(dh >> 8);
     o[2] = (uint8_t)scales_h;
@@ -89,6 +97,18 @@ extern "C" int launch_iq4_xs_quantize(const void* source, int dtype, float* x, c
     const int64_t blocks = rows * (cols / BLOCK);
     to_f32<<<grid(rows * cols), THREADS, 0, stream>>>(source, dtype, rows * cols, x);
     iq4_xs_search<<<grid(blocks), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, blocks, cols, scales);
-    iq4_xs_super<<<grid(rows * (cols / QK_K)), THREADS, 0, stream>>>(x, rows * (cols / QK_K), scales, out);
+    iq4_xs_super<<<grid(rows * (cols / QK_K)), THREADS, 0, stream>>>(x, rows * (cols / QK_K), scales, out, nullptr);
+    return (int)cudaGetLastError();
+}
+
+// `rows` rows of `cols` f32 (a multiple of 256) as IQ4_XS into `out`, each `rows_per_importance` rows weighed by the
+// next `cols` of `importance`, the decoded values into `decoded`
+extern "C" int launch_iq4_xs_encode(const float* x, const float* importance, int64_t rows,
+                                    int64_t rows_per_importance, int cols, float* scales, uint8_t* out,
+                                    float* decoded, cudaStream_t stream) {
+    const int64_t blocks = rows * (cols / BLOCK);
+    const int64_t supers = rows * (cols / QK_K);
+    iq4_xs_search<<<grid(blocks), THREADS, 0, stream>>>(x, importance, rows_per_importance, blocks, cols, scales);
+    iq4_xs_super<<<grid(supers), THREADS, 0, stream>>>(x, supers, scales, out, decoded);
     return (int)cudaGetLastError();
 }

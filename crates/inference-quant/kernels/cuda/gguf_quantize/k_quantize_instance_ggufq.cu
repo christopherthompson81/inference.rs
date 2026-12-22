@@ -117,7 +117,7 @@ static __global__ void q8_0_block(const float* x, int64_t blocks, uint8_t* out, 
         // through the integer level, as the CPU decodes it (roundf keeps -0's sign)
         const int q = (int)r;
         o[2 + j] = (uint8_t)(int8_t)q;
-        decoded[b * Q8_0_BLOCK + j] = __fmul_rn((float)q, dd);
+        if (decoded) decoded[b * Q8_0_BLOCK + j] = __fmul_rn((float)q, dd);
     }
 }
 
@@ -126,5 +126,15 @@ extern "C" int launch_q8_0_encode(const float* x, int64_t rows, int cols, uint8_
                                   cudaStream_t stream) {
     const int64_t blocks = rows * (cols / Q8_0_BLOCK);
     q8_0_block<<<grid(blocks), THREADS, 0, stream>>>(x, blocks, out, decoded);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_q8_0_quantize(const void* source, int dtype, float* x, const float* imatrix,
+                                    int64_t rows_per_imatrix, int64_t rows, int cols, float* weights, float* terms,
+                                    float* scales, uint8_t* shifted, float* row_d, uint8_t* out, cudaStream_t stream) {
+    (void)imatrix; (void)rows_per_imatrix; (void)weights; (void)terms; (void)scales; (void)shifted; (void)row_d;
+    const int64_t blocks = rows * (cols / Q8_0_BLOCK);
+    to_f32<<<grid(rows * cols), THREADS, 0, stream>>>(source, dtype, rows * cols, x);
+    q8_0_block<<<grid(blocks), THREADS, 0, stream>>>(x, blocks, out, nullptr);
     return (int)cudaGetLastError();
 }
