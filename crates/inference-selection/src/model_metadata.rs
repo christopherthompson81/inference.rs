@@ -547,6 +547,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("radicalnumerics/RND1-Base-0910")],
             },
+            Self::Chameleon => ArchMetadata {
+                families: &["Chameleon"],
+                modalities: m,
+                examples: &[ex!("facebook/chameleon-7b")],
+            },
             Self::MiniCpm => ArchMetadata {
                 families: &["MiniCPM 1", "MiniCPM 4"],
                 modalities: m,
@@ -672,6 +677,22 @@ impl SupportedArch for MultimodalLoaderType {
                 families: &["InternVL 2.5", "InternVL 3", "InternVL 3.5"],
                 modalities: &[Text, Vision],
                 examples: &[ex!("OpenGVLab/InternVL3_5-8B")],
+            },
+            Self::JanusPro => ArchMetadata {
+                families: &["Janus Pro"],
+                modalities: &[Text, Vision],
+                examples: &[
+                    ex!("deepseek-community/Janus-Pro-1B"),
+                    ex!("deepseek-ai/Janus-Pro-7B"),
+                ],
+            },
+            Self::LightOnOcr => ArchMetadata {
+                families: &["LightOnOCR"],
+                modalities: &[Text, Vision],
+                examples: &[
+                    ex!("lightonai/LightOnOCR-2-1B"),
+                    ex!("lightonai/LightOnOCR-3-4B"),
+                ],
             },
             Self::MiniCpmO => ArchMetadata {
                 families: &["MiniCPM-o"],

@@ -7,6 +7,7 @@ use inference_nn::{
     masked_diffusion, media_inputs, model, moe, ops, paged_attention, speculative, utils, vision,
 };
 
+pub mod chameleon;
 #[cfg(test)]
 mod dense_decoder_tests;
 pub mod glm_asr;
@@ -17,6 +18,7 @@ mod idefics_common;
 mod idefics_vision_tests;
 pub mod internlm;
 pub mod internvl;
+pub mod janus_pro;
 pub mod llada;
 pub mod llama;
 pub mod llama4;
@@ -39,11 +41,13 @@ pub mod voxtral;
 pub mod voxtral_chat;
 
 inference_nn::json_config!(
+    chameleon::ChameleonConfig,
     glm_asr::GlmAsrConfig,
     idefics2::Config,
     idefics3::config::Idefics3Config,
     internlm::InternLmConfig,
     internvl::InternVlConfig,
+    janus_pro::JanusProConfig,
     llama4::config::Llama4Config,
     llama::Config,
     llada::LladaConfig,

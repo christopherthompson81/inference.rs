@@ -60,6 +60,8 @@ pub(crate) mod idefics3;
 pub(crate) mod inkling2;
 #[cfg(feature = "models-llama")]
 pub(crate) mod internvl;
+#[cfg(feature = "models-llama")]
+pub(crate) mod janus_pro;
 #[cfg(feature = "models-deepseek")]
 pub(crate) mod kimi_k3;
 #[cfg(feature = "models-deepseek")]
@@ -68,6 +70,8 @@ pub(crate) mod kimi_vl;
 pub(crate) mod lfm2_audio;
 #[cfg(feature = "models-ssm")]
 pub(crate) mod lfm2_vl;
+#[cfg(feature = "models-qwen")]
+pub(crate) mod lighton_ocr;
 #[cfg(feature = "models-llama")]
 pub(crate) mod llama4;
 #[cfg(feature = "models-llama")]

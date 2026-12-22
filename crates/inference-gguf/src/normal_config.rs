@@ -368,6 +368,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_rnd1,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Chameleon,
+        build: build_chameleon,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::MiniCpm,
         build: build_seed_oss,
     },
@@ -1547,6 +1551,18 @@ fn build_rnd1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         insert_diffusion_fields(config, metadata, 151_669, false)?;
     }
     Ok(value)
+}
+
+fn build_chameleon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.insert("hidden_act".into(), json!("silu"));
+    config.insert(
+        "qk_norm".into(),
+        json!(metadata.has_tensor_marker(".attn_q_norm.weight")),
+    );
+    config.insert("swin_norm".into(), json!(false));
+    Ok(JsonValue::Object(config))
 }
 
 // llama.cpp's converter writes no bias flags; the tensors say which projections carry one
@@ -5056,7 +5072,7 @@ mod tests {
         };
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{
-            internlm, llada, llama, minicpm, mistral, mixtral, smollm3,
+            chameleon, internlm, llada, llama, minicpm, mistral, mixtral, smollm3,
         };
         pub use inference_models_other::{
             bailing_moe, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss, hunyuan_v1_dense,
@@ -5922,6 +5938,11 @@ mod tests {
             NormalLoaderType::Rnd1 => {
                 assert_deserializes(loader, config, models::rnd1::Rnd1Config::from_json)
             }
+            NormalLoaderType::Chameleon => assert_deserializes(
+                loader,
+                config,
+                models::chameleon::ChameleonConfig::from_json,
+            ),
             NormalLoaderType::MiniCpm | NormalLoaderType::MiniCpm3 => {
                 assert_deserializes(loader, config, models::minicpm::MiniCpmConfig::from_json)
             }
