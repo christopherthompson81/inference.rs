@@ -81,9 +81,9 @@ impl XIelu {
     }
 
     fn load(vb: ShardedVarBuilder) -> Self {
-        let ap = Self::softplus(Self::scalar(&vb, "alpha_p", 0.8));
-        let an = Self::softplus(Self::scalar(&vb, "alpha_n", 0.8));
         let beta = Self::scalar(&vb, "beta", 0.5);
+        let ap = Self::softplus(Self::scalar(&vb, "alpha_p", 0.8));
+        let an = beta + Self::softplus(Self::scalar(&vb, "alpha_n", 0.8));
         let eps = Self::scalar(&vb, "eps", -1e-6);
         Self {
             alpha_p: ap,
