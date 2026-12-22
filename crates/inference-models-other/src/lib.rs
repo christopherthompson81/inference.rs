@@ -7,6 +7,7 @@ use inference_nn::{
     media_inputs, model, moe, ops, paged_attention, speculative, utils,
 };
 
+pub mod afmoe;
 pub mod bailing_moe;
 pub mod bert;
 pub mod classifier;
@@ -42,6 +43,7 @@ pub mod paddleocr_vl;
 mod paddleocr_vl_tests;
 mod rope_encoder;
 pub mod seed_oss;
+pub mod spark2_5;
 pub mod starcoder2;
 #[cfg(test)]
 mod starcoder2_tests;
@@ -49,6 +51,7 @@ pub mod step3p5;
 pub mod t5;
 
 inference_nn::json_config!(
+    afmoe::AfmoeConfig,
     bailing_moe::BailingMoeConfig,
     bert::Config,
     cohere::CohereConfig,
@@ -76,6 +79,7 @@ inference_nn::json_config!(
     olmo::OlmoeConfig,
     paddleocr_vl::config::Config,
     seed_oss::Config,
+    spark2_5::Spark2_5Config,
     starcoder2::Config,
     step3p5::Step3p5Config,
     step3p5::vision::Step3p7Config,

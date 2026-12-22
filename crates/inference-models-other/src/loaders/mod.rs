@@ -20,6 +20,7 @@ use regex::Regex;
 
 use crate::paddleocr_vl::{PaddleOcrVlModel, config::Config as PaddleOcrVlConfig};
 
+mod afmoe;
 mod bailing_moe;
 mod bert;
 mod cohere;
@@ -45,6 +46,7 @@ mod nomic_bert;
 mod olmo;
 mod paddleocr_vl;
 mod seed_oss;
+mod spark2_5;
 mod starcoder2;
 mod step3p5;
 mod step3p7;
@@ -53,6 +55,7 @@ mod t5;
 #[cfg(test)]
 mod sizing_tests;
 
+pub use afmoe::*;
 pub use bailing_moe::*;
 pub use bert::*;
 pub use cohere::*;
@@ -78,6 +81,7 @@ pub use nomic_bert::*;
 pub use olmo::*;
 pub use paddleocr_vl::*;
 pub use seed_oss::*;
+pub use spark2_5::*;
 pub use starcoder2::*;
 pub use step3p5::*;
 pub use step3p7::*;
@@ -85,6 +89,7 @@ pub use t5::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
+    AfmoeLoader,
     BailingMoeLoader,
     BailingMoeV2Loader,
     Cohere2Loader,
@@ -106,6 +111,7 @@ inference_nn::boxed_loaders!(
     OlmoeLoader,
     SarvamMoeLoader,
     SeedOssLoader,
+    Spark2_5Loader,
     Starcoder2Loader,
     Step3p5Loader,
     T5Loader,
