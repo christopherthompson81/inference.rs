@@ -296,6 +296,20 @@ macro_rules! normal_loader_table {
             Minimax01 { cli: "minimax_01", hf: "MiniMaxText01ForCausalLM" | "MiniMaxM1ForCausalLM" | "MiniMaxForCausalLM", model_type: "minimax_text_01" | "minimax_m1" | "minimax", loader: Minimax01Loader, feature: "models-other" },
             MinimaxM2 { cli: "minimax_m2", hf: "MiniMaxM2ForCausalLM", model_type: "minimax_m2", loader: MinimaxM2Loader, feature: "models-other" },
             MinimaxM3 { cli: "minimax_m3", hf: "MiniMaxM3SparseForCausalLM" | "MiniMaxM3VLForCausalLM", model_type: "minimax_m3" | "minimax_m3_vl_text", loader: MinimaxM3Loader, feature: "models-other" },
+            Cohere {
+                cli: "cohere",
+                hf: "CohereForCausalLM",
+                model_type: "cohere",
+                loader: CohereLoader,
+                feature: "models-other",
+            },
+            Cohere2 {
+                cli: "cohere2",
+                hf: "Cohere2ForCausalLM",
+                model_type: "cohere2",
+                loader: Cohere2Loader,
+                feature: "models-other",
+            },
             SeedOss { cli: "seed_oss", hf: "SeedOssForCausalLM", model_type: "seed_oss", loader: SeedOssLoader, feature: "models-other" },
         }
     };

@@ -21,6 +21,7 @@ use regex::Regex;
 use crate::paddleocr_vl::{PaddleOcrVlModel, config::Config as PaddleOcrVlConfig};
 
 mod bert;
+mod cohere;
 mod ernie4_5;
 mod exaone;
 mod exaone4;
@@ -46,6 +47,7 @@ mod starcoder2;
 mod sizing_tests;
 
 pub use bert::*;
+pub use cohere::*;
 pub use ernie4_5::*;
 pub use exaone::*;
 pub use exaone_moe::*;
@@ -69,6 +71,8 @@ pub use starcoder2::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
+    Cohere2Loader,
+    CohereLoader,
     Ernie4_5Loader,
     Ernie4_5MoeLoader,
     ExaoneLoader,
