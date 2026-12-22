@@ -1,5 +1,6 @@
-//! Ternary quantization block codecs matching llama.cpp's `TQ1_0` (type 34, base-3 packed,
-//! 54 bytes / 256 values) and `TQ2_0` (type 35, 2-bit packed, 66 bytes / 256 values).
+//! Ternary quantization block codecs matching llama.cpp's `ggml-quants.c`:
+//! - `TQ1_0` (type 34, base-3 fixed-point packed, 54 bytes / 256 values)
+//! - `TQ2_0` (type 35, 2-bit interleaved packed, 66 bytes / 256 values)
 
 use half::f16;
 
@@ -7,7 +8,7 @@ pub const QK_TQ: usize = 256;
 pub const TQ1_0_BLOCK_BYTES: usize = 54;
 pub const TQ2_0_BLOCK_BYTES: usize = 66;
 
-const POW3_5: [u8; 5] = [1, 3, 9, 27, 81];
+const POW3: [u8; 6] = [1, 3, 9, 27, 81, 243];
 
 /// One `TQ1_0` block: 240 values in `qs` (5 trits/byte) + 16 values in `qh` (4 trits/byte) + `f16` scale.
 #[repr(C)]
@@ -31,58 +32,90 @@ fn block_scale(xs: &[f32; QK_TQ]) -> f16 {
     f16::from_f32(amax)
 }
 
-fn to_trit(v: f32, inv_d: f32) -> u8 {
+fn to_trit(v: f32, inv_d: f32) -> u16 {
     let q = (v * inv_d).round().clamp(-1.0, 1.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let out = (q + 1.0) as u8;
+    let out = (q + 1.0) as u16;
     out
 }
 
-/// Quantizes 256 `f32` values into a `TQ1_0` block.
+/// Quantizes 256 `f32` values into a `TQ1_0` block matching `quantize_row_tq1_0_ref`.
 pub fn quantize_tq1_0(xs: &[f32; QK_TQ]) -> BlockTq1_0 {
     let d = block_scale(xs);
     let d_f32 = d.to_f32();
     let inv_d = if d_f32 > 0.0 { 1.0 / d_f32 } else { 0.0 };
     let mut qs = [0u8; 48];
-    for (i, byte) in qs.iter_mut().enumerate() {
-        let base = i * 5;
-        let mut acc = 0u8;
-        for (j, &p) in POW3_5.iter().enumerate() {
-            acc += to_trit(xs[base + j], inv_d) * p;
+    let mut offset = 0usize;
+
+    // 5 elements per byte along first 32 bytes (160 values).
+    for m in 0..32 {
+        let mut q = 0u16;
+        for n in 0..5 {
+            q = q * 3 + to_trit(xs[offset + m + n * 32], inv_d);
         }
-        *byte = acc;
+        q = (q * 256).div_ceil(243);
+        #[allow(clippy::cast_possible_truncation)]
+        let b = q as u8;
+        qs[m] = b;
     }
+    offset += 5 * 32;
+
+    // 5 elements per byte along remaining 16 bytes (80 values).
+    for m in 0..16 {
+        let mut q = 0u16;
+        for n in 0..5 {
+            q = q * 3 + to_trit(xs[offset + m + n * 16], inv_d);
+        }
+        q = (q * 256).div_ceil(243);
+        #[allow(clippy::cast_possible_truncation)]
+        let b = q as u8;
+        qs[32 + m] = b;
+    }
+    offset += 5 * 16;
+
+    // 4 elements per byte along 4 bytes in `qh` (16 values).
     let mut qh = [0u8; 4];
-    for (i, byte) in qh.iter_mut().enumerate() {
-        let base = 240 + i * 4;
-        let mut acc = 0u8;
-        for (j, &p) in POW3_5[..4].iter().enumerate() {
-            acc += to_trit(xs[base + j], inv_d) * p;
+    for (j, slot) in qh.iter_mut().enumerate() {
+        let mut q = 0u16;
+        for n in 0..4 {
+            q = q * 3 + to_trit(xs[offset + j + n * 4], inv_d);
         }
-        *byte = acc;
+        q = (q * 256).div_ceil(81);
+        #[allow(clippy::cast_possible_truncation)]
+        let b = q as u8;
+        *slot = b;
     }
+
     BlockTq1_0 { qs, qh, d }
 }
 
-/// Dequantizes a `TQ1_0` block into 256 `f32` values.
+/// Dequantizes a `TQ1_0` block into 256 `f32` values matching `dequantize_row_tq1_0`.
 pub fn dequantize_tq1_0(blk: &BlockTq1_0, out: &mut [f32; QK_TQ]) {
     let d = blk.d.to_f32();
-    for (i, &byte) in blk.qs.iter().enumerate() {
-        let base = i * 5;
-        let mut rem = byte;
-        for j in 0..5 {
-            let trit = i8::try_from(rem % 3).unwrap_or(1) - 1;
-            out[base + j] = f32::from(trit) * d;
-            rem /= 3;
+    let mut y = 0usize;
+
+    for &p in &POW3[..5] {
+        for &byte in &blk.qs[..32] {
+            let q = byte.wrapping_mul(p);
+            let xi = i8::try_from((u16::from(q) * 3) >> 8).unwrap_or(1) - 1;
+            out[y] = f32::from(xi) * d;
+            y += 1;
         }
     }
-    for (i, &byte) in blk.qh.iter().enumerate() {
-        let base = 240 + i * 4;
-        let mut rem = byte;
-        for j in 0..4 {
-            let trit = i8::try_from(rem % 3).unwrap_or(1) - 1;
-            out[base + j] = f32::from(trit) * d;
-            rem /= 3;
+    for &p in &POW3[..5] {
+        for &byte in &blk.qs[32..48] {
+            let q = byte.wrapping_mul(p);
+            let xi = i8::try_from((u16::from(q) * 3) >> 8).unwrap_or(1) - 1;
+            out[y] = f32::from(xi) * d;
+            y += 1;
+        }
+    }
+    for &p in &POW3[..4] {
+        for &byte in &blk.qh {
+            let q = byte.wrapping_mul(p);
+            let xi = i8::try_from((u16::from(q) * 3) >> 8).unwrap_or(1) - 1;
+            out[y] = f32::from(xi) * d;
+            y += 1;
         }
     }
 }
@@ -94,32 +127,39 @@ pub fn dot_tq1_0_f32(blk: &BlockTq1_0, ys: &[f32; QK_TQ]) -> f32 {
     deq.iter().zip(ys.iter()).map(|(&a, &b)| a * b).sum()
 }
 
-/// Quantizes 256 `f32` values into a `TQ2_0` block.
+/// Quantizes 256 `f32` values into a `TQ2_0` block matching `quantize_row_tq2_0_ref`.
 pub fn quantize_tq2_0(xs: &[f32; QK_TQ]) -> BlockTq2_0 {
     let d = block_scale(xs);
     let d_f32 = d.to_f32();
     let inv_d = if d_f32 > 0.0 { 1.0 / d_f32 } else { 0.0 };
     let mut qs = [0u8; 64];
-    for (i, byte) in qs.iter_mut().enumerate() {
-        let base = i * 4;
-        let mut acc = 0u8;
-        for j in 0..4 {
-            acc |= to_trit(xs[base + j], inv_d) << (j * 2);
+    for j in (0..64).step_by(32) {
+        let base = j * 4;
+        for m in 0..32 {
+            let mut byte = 0u8;
+            for l in 0..4 {
+                #[allow(clippy::cast_possible_truncation)]
+                let q = to_trit(xs[base + l * 32 + m], inv_d) as u8;
+                byte |= q << (l * 2);
+            }
+            qs[j + m] = byte;
         }
-        *byte = acc;
     }
     BlockTq2_0 { qs, d }
 }
 
-/// Dequantizes a `TQ2_0` block into 256 `f32` values.
+/// Dequantizes a `TQ2_0` block into 256 `f32` values matching `dequantize_row_tq2_0`.
 pub fn dequantize_tq2_0(blk: &BlockTq2_0, out: &mut [f32; QK_TQ]) {
     let d = blk.d.to_f32();
-    for (i, &byte) in blk.qs.iter().enumerate() {
-        let base = i * 4;
-        for j in 0..4 {
-            let code = (byte >> (j * 2)) & 0x03;
-            let trit = i8::try_from(code).unwrap_or(1) - 1;
-            out[base + j] = f32::from(trit) * d;
+    let mut y = 0usize;
+    for j in (0..64).step_by(32) {
+        for l in 0..4 {
+            for m in 0..32 {
+                let code = (blk.qs[j + m] >> (l * 2)) & 0x03;
+                let xi = i8::try_from(code).unwrap_or(1) - 1;
+                out[y] = f32::from(xi) * d;
+                y += 1;
+            }
         }
     }
 }

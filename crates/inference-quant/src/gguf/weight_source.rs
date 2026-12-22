@@ -1844,7 +1844,7 @@ mod tests {
         bytes.extend_from_slice(&2u32.to_le_bytes());
         bytes.extend_from_slice(&256u64.to_le_bytes());
         bytes.extend_from_slice(&1u64.to_le_bytes());
-        bytes.extend_from_slice(&35u32.to_le_bytes());
+        bytes.extend_from_slice(&161u32.to_le_bytes());
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.resize(align(bytes.len(), 32), 0);
         bytes.extend_from_slice(&[0; 66]);
@@ -2770,10 +2770,10 @@ mod tests {
             GgufTensorBinding::tensor("unsupported.weight"),
         );
         let error = GgufWeightSource::new(archive, &bindings, DType::F32)
-            .expect_err("TQ2_0 must be rejected before model construction")
+            .expect_err("PTQ1_0_R8 must be rejected before model construction")
             .to_string();
         assert!(error.contains("unsupported.weight"));
-        assert!(error.contains("TQ2_0 (35)"));
+        assert!(error.contains("PTQ1_0_R8 (161)"));
         assert!(error.contains("Q2_K through Q8_K"));
         Ok(())
     }

@@ -734,6 +734,8 @@ fn metal_tag(ty: GgufType) -> Result<&'static str> {
         GgufType::Iq2Kl => "iq2_kl",
         GgufType::Nvfp4 => inference_tensor::bail!("NVFP4 GGUF tensors have no Metal kernel"),
         GgufType::Mxfp4 => inference_tensor::bail!("MXFP4 GGUF tensors have no Metal kernel"),
+        GgufType::Tq1_0 => inference_tensor::bail!("TQ1_0 GGUF tensors have no Metal kernel"),
+        GgufType::Tq2_0 => inference_tensor::bail!("TQ2_0 GGUF tensors have no Metal kernel"),
         other => inference_tensor::bail!("{other:?} is held by Candle, not as raw GGUF blocks"),
     })
 }
@@ -806,6 +808,8 @@ pub fn dequantize_rows(ty: GgufType, cols: usize, bytes: &[u8]) -> Result<Vec<f3
         GgufType::Iq1M => super::iq_dequant::iq1_m,
         GgufType::Nvfp4 => dequantize_nvfp4,
         GgufType::Mxfp4 => dequantize_mxfp4,
+        GgufType::Tq1_0 => dequantize_tq1_0_block,
+        GgufType::Tq2_0 => dequantize_tq2_0_block,
         other => return dequantize_candle_rows(other, cols, bytes),
     };
     let mut out = vec![0f32; bytes.len() / size * block];
@@ -861,6 +865,28 @@ fn dequantize_mxfp4(block: &[u8], values: &mut [f32]) {
         *lo = d * f32::from(KVALUES_FP4[usize::from(q & 0x0F)]);
         *hi = d * f32::from(KVALUES_FP4[usize::from(q >> 4)]);
     }
+}
+
+fn dequantize_tq1_0_block(block: &[u8], values: &mut [f32]) {
+    use inference_tensor::quantized::tq::{BlockTq1_0, QK_TQ, dequantize_tq1_0};
+    let mut qs = [0u8; 48];
+    qs.copy_from_slice(&block[..48]);
+    let mut qh = [0u8; 4];
+    qh.copy_from_slice(&block[48..52]);
+    let d = half::f16::from_le_bytes([block[52], block[53]]);
+    let blk = BlockTq1_0 { qs, qh, d };
+    let out: &mut [f32; QK_TQ] = values.try_into().expect("a whole TQ1_0 output block");
+    dequantize_tq1_0(&blk, out);
+}
+
+fn dequantize_tq2_0_block(block: &[u8], values: &mut [f32]) {
+    use inference_tensor::quantized::tq::{BlockTq2_0, QK_TQ, dequantize_tq2_0};
+    let mut qs = [0u8; 64];
+    qs.copy_from_slice(&block[..64]);
+    let d = half::f16::from_le_bytes([block[64], block[65]]);
+    let blk = BlockTq2_0 { qs, d };
+    let out: &mut [f32; QK_TQ] = values.try_into().expect("a whole TQ2_0 output block");
+    dequantize_tq2_0(&blk, out);
 }
 
 // ggml_e8m0_to_fp32_half: 2^(e - 127), halved for the doubled E2M1 table
@@ -2686,5 +2712,51 @@ mod tests {
             .to_scalar::<f32>()?;
         assert_eq!(diff, 0.0);
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires downloaded real GGUF weights under /mnt/data/models"]
+    fn real_tq_gguf_dequant_smoke() {
+        let cases = [
+            (
+                "/mnt/data/models/bitnet-b1.58-2B-4T-tq2_0/bitnet-2b4t-tq2_0.gguf",
+                "bitnet",
+                "blk.0.attn_q.weight",
+                GgufType::Tq2_0,
+                2560usize,
+            ),
+            (
+                "/mnt/data/models/maple-preview-GGUF/maple-preview-TQ1_0-head-Q4_K.gguf",
+                "maple",
+                "blk.0.attn_q.weight",
+                GgufType::Tq1_0,
+                2048usize,
+            ),
+        ];
+
+        for (path, arch, tensor_name, expect_ty, cols) in cases {
+            let archive = super::super::archive::GgufArchive::open_file(std::path::Path::new(path))
+                .expect("open real GGUF");
+            let meta_arch = archive
+                .metadata_value("general.architecture")
+                .expect("general.architecture")
+                .to_string()
+                .expect("string metadata");
+            assert_eq!(meta_arch, arch);
+            let entry = archive.tensor_info(tensor_name).expect("tensor info");
+            assert_eq!(entry.dtype().gguf_type(), Some(expect_ty));
+            let data = archive.tensor_data(tensor_name).expect("tensor data");
+            let values = dequantize_rows(expect_ty, cols, data.bytes()).expect("dequantize_rows");
+            assert_eq!(values.len(), cols * cols);
+            assert!(values.iter().all(|v| v.is_finite()));
+            let nonzero = values.iter().filter(|&&v| v != 0.0).count();
+            assert!(nonzero > 0, "{path}: expected non-zero ternary weights");
+            let max_abs = values.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+            assert!(max_abs > 0.0 && max_abs < 10.0, "{path}: max_abs={max_abs}");
+            println!(
+                "{arch}: dequantized {tensor_name} ({expect_ty:?}) -> {} values, {nonzero} nonzero, max_abs={max_abs:.6}",
+                values.len()
+            );
+        }
     }
 }
