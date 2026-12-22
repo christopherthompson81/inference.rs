@@ -862,6 +862,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("stepfun-ai/Step-3.7-Flash")],
             },
+            Self::MimoV2Mm => ArchMetadata {
+                families: &["MiMo-V2.5 VL", "MiMo-V2.5 Omni"],
+                modalities: &[Text, Vision, Audio],
+                examples: &[ex!("XiaomiMiMo/MiMo-V2.5")],
+            },
             Self::HunYuanVL => ArchMetadata {
                 families: &["HunyuanVL", "HunyuanOCR"],
                 modalities: &[Text, Vision],

@@ -62,6 +62,7 @@ inference_nn::json_config!(
     hunyuan_vl::HunYuanVLConfig,
     jina_v3::Config,
     mimo_v2::MimoV2Config,
+    mimo_v2::multimodal::MimoV2MmConfig,
     minimax_01::Config,
     minimax_m2::Config,
     minimax_m3::Config,
