@@ -488,6 +488,7 @@ impl NormalModel for BeamModel {
             xs = layer.forward(&xs, &mut cache[i], ctx)?;
         }
         let xs = self.norm.forward(&xs)?;
+        let xs = ctx.logits(&xs)?;
         let mut logits = self.lm_head.forward(&xs)?;
         if let Some(cap) = self.final_logit_softcap
             && cap > 0.0

@@ -1349,6 +1349,8 @@ fn bind_block_tensor(
         )),
         "attn_q_norm" => Some(format!("{p}.self_attn.{}.{suffix}", q_norm_name(loader))),
         "attn_k_norm" => Some(format!("{p}.self_attn.{}.{suffix}", k_norm_name(loader))),
+        "attn_sub_norm" => Some(format!("{p}.self_attn.attn_sub_norm.{suffix}")),
+        "ffn_sub_norm" => Some(format!("{p}.mlp.ffn_sub_norm.{suffix}")),
         "attn_sinks" => Some(format!("{p}.self_attn.sinks")),
         "ffn_gate" if !is_granite(loader) => dense_mlp_target(loader, &p, "gate", suffix),
         "ffn_up" if !is_granite(loader) => dense_mlp_target(loader, &p, "up", suffix),

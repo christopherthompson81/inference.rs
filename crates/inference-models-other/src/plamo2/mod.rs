@@ -430,6 +430,7 @@ impl NormalModel for Plamo2Model {
             xs = layer.forward(&xs, &mut cache[i], ctx)?;
         }
         let xs = self.norm.forward(&xs)?;
+        let xs = ctx.logits(&xs)?;
         self.lm_head.forward(&xs)
     }
 

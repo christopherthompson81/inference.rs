@@ -295,6 +295,7 @@ impl NormalModel for NanbeigeModel {
             }
         }
         let h = self.norm.forward(&xs)?;
+        let h = ctx.logits(&h)?;
         self.lm_head.forward(&h)
     }
 
