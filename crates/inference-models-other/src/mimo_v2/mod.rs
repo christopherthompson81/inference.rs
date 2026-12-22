@@ -4,7 +4,10 @@
 //! or split `q_proj`/`k_proj`/`v_proj` (V2-Flash), learned per-head attention sinks on SWA
 //! layers, and sigmoid `noaux_tc` MoE.
 
+pub mod audio;
 pub mod config;
+pub mod multimodal;
+pub mod vision;
 
 use std::sync::Arc;
 
@@ -496,11 +499,57 @@ impl MimoV2Layer {
     }
 }
 
+struct MimoV2MtpLayer {
+    enorm: RmsNorm,
+    hnorm: RmsNorm,
+    eh_proj: Arc<dyn QuantMethod>,
+    layer: MimoV2Layer,
+    shared_head_norm: RmsNorm,
+}
+
+impl MimoV2MtpLayer {
+    fn new(cfg: &MimoV2Config, layer_idx: usize, vb: ShardedVarBuilder) -> Result<Self> {
+        Ok(Self {
+            enorm: RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("enorm"))?,
+            hnorm: RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("hnorm"))?,
+            eh_proj: ReplicatedLayer::new(
+                cfg.hidden_size * 2,
+                cfg.hidden_size,
+                &cfg.quantization_config,
+                false,
+                vb.pp("eh_proj"),
+            )?,
+            layer: MimoV2Layer::new(cfg, layer_idx, vb.pp("mtp_block"))?,
+            shared_head_norm: RmsNorm::new(
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+                vb.pp("shared_head").pp("norm"),
+            )?,
+        })
+    }
+
+    fn forward(&self, token_embeds: &Tensor, hidden: &Tensor) -> Result<Tensor> {
+        let e = self.enorm.forward(token_embeds)?;
+        let h = self.hnorm.forward(hidden)?;
+        let fused = self.eh_proj.forward(&Tensor::cat(&[e, h], D::Minus1)?)?;
+        let out = self.layer.forward(&fused)?;
+        self.shared_head_norm.forward(&out)
+    }
+
+    fn residual_tensors(&self, uvb: UnVarBuilder) {
+        uvb.pp("enorm").add(&self.enorm);
+        uvb.pp("hnorm").add(&self.hnorm);
+        self.layer.residual_tensors(uvb.pp("mtp_block"));
+        uvb.pp("shared_head").pp("norm").add(&self.shared_head_norm);
+    }
+}
+
 pub struct MimoV2Model {
     embed_tokens: Arc<dyn QuantMethod>,
     layers: Vec<MimoV2Layer>,
     norm: RmsNorm,
     lm_head: Arc<dyn QuantMethod>,
+    mtp_layers: Vec<MimoV2MtpLayer>,
     dtype: DType,
     device: Device,
     cache: EitherCache,
@@ -539,11 +588,23 @@ impl MimoV2Model {
                 vb.pp("lm_head"),
             )?
         };
+        // Discover MTP layers under model.mtp.layers.{0,1,2,...} even when undeclared in config.
+        let mut mtp_layers = Vec::new();
+        let vb_mtp = vb_m.pp("mtp").pp("layers");
+        let max_probe = cfg.num_nextn_predict_layers.max(8);
+        for i in 0..max_probe {
+            let vb_i = vb_mtp.pp(i);
+            if !crate::layers::contains_tensor_or_weight_source(&vb_i.pp("eh_proj"), "weight") {
+                break;
+            }
+            mtp_layers.push(MimoV2MtpLayer::new(cfg, cfg.num_hidden_layers + i, vb_i)?);
+        }
         Ok(Self {
             embed_tokens,
             layers,
             norm,
             lm_head,
+            mtp_layers,
             dtype: vb.dtype(),
             device: normal_loading_metadata.real_device,
             cache: EitherCache::Normal(NormalCache::new(
@@ -565,14 +626,44 @@ impl MimoV2Model {
         })
     }
 
-    pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        let mut xs = self.embed_tokens.embedding_forward(input_ids, self.dtype)?;
+    pub fn num_mtp_layers(&self) -> usize {
+        self.mtp_layers.len()
+    }
+
+    pub fn get_input_embeddings(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.embed_tokens.embedding_forward(input_ids, self.dtype)
+    }
+
+    pub fn forward_embeds(
+        &self,
+        mut xs: Tensor,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
         for layer in &self.layers {
             xs = layer.forward(&xs)?;
         }
         let xs = self.norm.forward(&xs)?;
         let xs = ctx.logits(&xs)?;
         ctx.lm_head(&*self.lm_head, &xs)
+    }
+
+    pub fn forward_mtp(
+        &self,
+        layer_idx: usize,
+        token_ids: &Tensor,
+        hidden: &Tensor,
+    ) -> Result<Tensor> {
+        let mtp = self.mtp_layers.get(layer_idx).ok_or_else(|| {
+            inference_tensor::Error::msg(format!("MTP layer {layer_idx} missing"))
+        })?;
+        let embeds = self.get_input_embeddings(token_ids)?;
+        let h = mtp.forward(&embeds, hidden)?;
+        self.lm_head.forward(&h)
+    }
+
+    pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        let xs = self.get_input_embeddings(input_ids)?;
+        self.forward_embeds(xs, ctx)
     }
 }
 
@@ -609,6 +700,9 @@ impl IsqModel for MimoV2Model {
         uvb_m.pp("norm").add(&self.norm);
         for (i, layer) in self.layers.iter().enumerate() {
             layer.residual_tensors(uvb_m.pp("layers").pp(i));
+        }
+        for (i, mtp) in self.mtp_layers.iter().enumerate() {
+            mtp.residual_tensors(uvb_m.pp("mtp").pp("layers").pp(i));
         }
         uvb.to_safetensors()
     }

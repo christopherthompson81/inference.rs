@@ -33,6 +33,7 @@ mod hunyuan_v1_dense;
 mod hunyuan_v1_moe;
 mod hunyuan_vl;
 mod mimo_v2;
+mod mimo_v2_mm;
 mod minimax_01;
 mod minimax_m2;
 mod minimax_m3;
@@ -64,6 +65,7 @@ pub use hunyuan_v1_dense::*;
 pub use hunyuan_v1_moe::*;
 pub use hunyuan_vl::*;
 pub use mimo_v2::*;
+pub use mimo_v2_mm::*;
 pub use minimax_01::*;
 pub use minimax_m2::*;
 pub use minimax_m3::*;
@@ -109,6 +111,7 @@ inference_nn::boxed_loaders!(
     MultimodalModelLoader:
     Cohere2VisionLoader,
     HunYuanVLLoader,
+    MimoV2MmLoader,
     MinimaxM3VlLoader,
     PaddleOcrVlLoader,
     Step3p7Loader,

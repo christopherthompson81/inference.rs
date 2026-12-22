@@ -527,6 +527,12 @@ macro_rules! multimodal_loader_table {
                 loader: Step3p7Loader,
                 feature: "models-other",
             },
+            MimoV2Mm {
+                cli: "mimo_v2_mm",
+                hf: "MiMoV2VLForConditionalGeneration" | "MiMoV2OmniForConditionalGeneration",
+                loader: MimoV2MmLoader,
+                feature: "models-other",
+            },
             HunYuanVL {
                 cli: "hunyuan_vl",
                 hf: "HunYuanVLForConditionalGeneration",

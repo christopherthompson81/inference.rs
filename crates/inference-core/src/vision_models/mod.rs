@@ -70,6 +70,8 @@ pub(crate) mod llama4;
 pub(crate) mod llava;
 #[cfg(feature = "models-gemma")]
 pub(crate) mod meralion2;
+#[cfg(feature = "models-other")]
+pub(crate) mod mimo_v2_mm;
 #[cfg(feature = "models-qwen")]
 pub(crate) mod minicpmo;
 #[cfg(feature = "models-other")]

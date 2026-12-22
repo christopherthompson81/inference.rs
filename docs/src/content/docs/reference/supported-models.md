@@ -166,6 +166,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | <details><summary><code>zai-org/GLM-5.3-Flash</code></summary><code>inference run -m zai-org/GLM-5.3-Flash</code></details> |
 | `Cohere2VisionForConditionalGeneration` | Command A Vision | <details><summary><code>CohereLabs/command-a-vision-07-2025</code></summary><code>inference run -m CohereLabs/command-a-vision-07-2025</code></details> |
 | `Step3p7ForConditionalGeneration` | Step-3.7-Flash | <details><summary><code>stepfun-ai/Step-3.7-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.7-Flash</code></details> |
+| `MiMoV2VLForConditionalGeneration` | MiMo-V2.5 VL, MiMo-V2.5 Omni | <details><summary><code>XiaomiMiMo/MiMo-V2.5</code></summary><code>inference run -m XiaomiMiMo/MiMo-V2.5</code></details> |
 | `HunYuanVLForConditionalGeneration` | HunyuanVL, HunyuanOCR | <details><summary><code>tencent/HunyuanOCR</code></summary><code>inference run -m tencent/HunyuanOCR</code></details> |
 | `MiniMaxM3SparseForConditionalGeneration` | MiniMax-M3 | <details><summary><code>MiniMaxAI/MiniMax-M3</code></summary><code>inference run -m MiniMaxAI/MiniMax-M3</code></details> |
 
