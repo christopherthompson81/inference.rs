@@ -704,6 +704,19 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("tencent/Youtu-VL-4B-Instruct")],
             },
+            Self::CogVlm => ArchMetadata {
+                families: &["CogVLM", "CogVLM2"],
+                modalities: &[Text, Vision],
+                examples: &[
+                    ex!("zai-org/cogvlm-chat-hf", "CogVLM"),
+                    ex!("zai-org/cogvlm2-llama3-chat-19B", "CogVLM2"),
+                ],
+            },
+            Self::SenseNovaU1 => ArchMetadata {
+                families: &["SenseNova U1"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("sensenova/SenseNova-U1.5-8B-MoT")],
+            },
             Self::MiniCpmO => ArchMetadata {
                 families: &["MiniCPM-o"],
                 modalities: &[Text, Vision, Audio],

@@ -8,6 +8,7 @@ use inference_nn::{
 };
 
 pub mod chameleon;
+pub mod cogvlm;
 #[cfg(test)]
 mod dense_decoder_tests;
 pub mod glm_asr;
@@ -43,6 +44,7 @@ pub mod voxtral_chat;
 
 inference_nn::json_config!(
     chameleon::ChameleonConfig,
+    cogvlm::CogVlmConfig,
     glm_asr::GlmAsrConfig,
     idefics2::Config,
     idefics3::config::Idefics3Config,

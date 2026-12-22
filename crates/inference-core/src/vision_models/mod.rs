@@ -24,6 +24,8 @@ macro_rules! processor_factory {
 
 #[cfg(feature = "models-deepseek")]
 pub(crate) mod bailing_moe_v3_vl;
+#[cfg(feature = "models-llama")]
+pub(crate) mod cogvlm;
 #[cfg(feature = "models-other")]
 pub(crate) mod cohere2_vision;
 #[cfg(feature = "models-deepseek")]
@@ -120,6 +122,8 @@ pub(crate) mod qwen3_omni;
 pub(crate) mod qwen3_vl;
 #[cfg(feature = "models-llama")]
 pub(crate) mod sarashina2_vision;
+#[cfg(feature = "models-qwen")]
+pub(crate) mod sensenova_u1;
 #[cfg(feature = "models-other")]
 pub(crate) mod step3p7;
 #[cfg(feature = "models-llama")]
