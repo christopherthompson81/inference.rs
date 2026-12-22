@@ -798,6 +798,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision, Video],
                 examples: &[ex!("meta-models/Muse-Glimmer-30B")],
             },
+            Self::MuseSpark => ArchMetadata {
+                families: &["Muse Spark"],
+                modalities: &[Text, Vision, Audio],
+                examples: &[ex!("meta-models/Muse-Spark-Open-816B-A42B")],
+            },
             Self::DiffusionGemma => ArchMetadata {
                 families: &["DiffusionGemma"],
                 modalities: &[Text, Vision],

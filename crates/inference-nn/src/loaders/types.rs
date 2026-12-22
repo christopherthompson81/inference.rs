@@ -480,6 +480,12 @@ macro_rules! multimodal_loader_table {
                 loader: MuseGlimmerLoader,
                 feature: "models-qwen",
             },
+            MuseSpark {
+                cli: "muse_spark",
+                hf: "MuseSparkForConditionalGeneration",
+                loader: MuseSparkLoader,
+                feature: "models-qwen",
+            },
             DiffusionGemma { cli: "diffusiongemma", hf: "DiffusionGemmaForBlockDiffusion", loader: DiffusionGemmaLoader, feature: "models-gemma" },
             PaddleOcrVl { cli: "paddleocr_vl", hf: "PaddleOCRVLForConditionalGeneration", loader: PaddleOcrVlLoader, feature: "models-other" },
             KimiVl { cli: "kimi_vl", hf: "KimiVLForConditionalGeneration", loader: KimiVlLoader, feature: "models-deepseek" },

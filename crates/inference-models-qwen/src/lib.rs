@@ -13,6 +13,7 @@ pub mod exaone4_5;
 pub mod loaders;
 pub mod minicpmo;
 pub mod muse_glimmer;
+pub mod muse_spark;
 pub mod qwen1;
 #[cfg(test)]
 mod qwen1_tests;
@@ -52,6 +53,7 @@ inference_nn::json_config!(
     dots::ocr::DotsOcrConfig,
     minicpmo::config::MiniCpmOConfig,
     muse_glimmer::config::Config,
+    muse_spark::config::MuseSparkConfig,
     qwen1::Config,
     qwen2::Config,
     qwen2_5_omni::config::Config,

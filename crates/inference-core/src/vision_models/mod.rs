@@ -82,6 +82,8 @@ pub(crate) mod mistral3;
 pub(crate) mod mllama;
 #[cfg(feature = "models-qwen")]
 pub(crate) mod muse_glimmer;
+#[cfg(feature = "models-qwen")]
+pub(crate) mod muse_spark;
 #[cfg(feature = "models-ssm")]
 pub(crate) mod nemotron_omni;
 #[cfg(feature = "models-ssm")]
