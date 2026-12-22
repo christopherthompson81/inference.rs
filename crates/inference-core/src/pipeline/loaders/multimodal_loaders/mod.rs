@@ -155,8 +155,8 @@ pub use inference_models_qwen::loaders::{
 };
 #[cfg(feature = "models-ssm")]
 pub use inference_models_ssm::loaders::{
-    Granite4VisionLoader, GraniteSpeechLoader, Inkling2VlLoader, Lfm2VlLoader, NemotronOmniLoader,
-    NemotronTranscribeLoader,
+    Granite4VisionLoader, GraniteSpeechLoader, Inkling2VlLoader, Lfm2AudioLoader, Lfm2VlLoader,
+    NemotronOmniLoader, NemotronTranscribeLoader,
 };
 
 #[cfg(all(

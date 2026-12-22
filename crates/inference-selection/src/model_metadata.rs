@@ -611,6 +611,14 @@ impl SupportedArch for MultimodalLoaderType {
                     ex!("LiquidAI/LFM2.5-VL-450M", "450M"),
                 ],
             },
+            Self::Lfm2Audio => ArchMetadata {
+                families: &["LFM2-Audio", "LFM2.5-Audio"],
+                modalities: &[Text, Audio],
+                examples: &[
+                    ex!("LiquidAI/LFM2.5-Audio-1.5B", "LFM2.5-Audio-1.5B"),
+                    ex!("LiquidAI/LFM2-Audio-1.5B", "LFM2-Audio-1.5B"),
+                ],
+            },
             Self::VLlama => ArchMetadata {
                 families: &["Llama 3.2 Vision"],
                 modalities: &[Text, Vision],
