@@ -45,6 +45,10 @@ pub enum SpeechGenerationConfig {
     Qwen3Tts {
         sampling: qwen3_tts::Sampling,
     },
+    PocketTts {
+        max_frames: usize,
+        lsd_steps: usize,
+    },
 }
 
 impl SpeechGenerationConfig {
@@ -60,6 +64,13 @@ impl SpeechGenerationConfig {
 
     pub fn kokoro_default() -> Self {
         Self::Kokoro { speed: 1. }
+    }
+
+    pub fn pocket_tts_default() -> Self {
+        Self::PocketTts {
+            max_frames: 100,
+            lsd_steps: 4,
+        }
     }
 
     pub fn qwen3_tts_default() -> Self {

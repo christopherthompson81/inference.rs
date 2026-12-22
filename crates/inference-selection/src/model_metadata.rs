@@ -1189,6 +1189,11 @@ impl SupportedArch for SpeechLoaderType {
                 modalities: &[Text, Audio],
                 examples: &[ex!("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice")],
             },
+            Self::PocketTts => ArchMetadata {
+                families: &["Pocket TTS"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("kyutai/pocket-tts")],
+            },
         }
     }
 }

@@ -357,6 +357,7 @@ impl MimiDecoder {
 
 pub struct PocketTtsModel {
     cfg: PocketTtsConfig,
+    device: Device,
     bos_emb: Tensor,
     layers: Vec<CalmLayer>,
     out_norm: LayerNorm,
@@ -378,6 +379,7 @@ impl PocketTtsModel {
         let mimi_decoder = MimiDecoder::load(cfg, vb.pp("mimi").pp("decoder"))?;
         Ok(Self {
             cfg: cfg.clone(),
+            device: device.clone(),
             bos_emb,
             layers,
             out_norm,
@@ -389,6 +391,10 @@ impl PocketTtsModel {
 
     pub fn config(&self) -> &PocketTtsConfig {
         &self.cfg
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
     }
 
     /// Generate `num_frames` latents and decode to 24 kHz mono PCM, stopping early if EOS fires.
