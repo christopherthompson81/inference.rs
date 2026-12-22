@@ -19,6 +19,7 @@ mod deepseek_v4_vl_tiny;
 mod dots3_note_tiny;
 mod dots_tiny;
 mod eagle3_tiny;
+mod embedding_gemma2_tiny;
 mod embedding_tiny;
 mod ernie4_5_tiny;
 mod exaone_tiny;
