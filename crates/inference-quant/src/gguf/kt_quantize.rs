@@ -109,10 +109,10 @@ fn hsum8(v: &V) -> f32 {
 /// `QuantizerIQKT` with 256 clusters: every code's 8 values, each coordinate's split point, and per cluster the codes
 /// a search there tries (with their values in that order).
 pub(super) struct KtQuantizer {
-    values: Vec<f32>,
-    mid: V,
-    in_cluster: Vec<Vec<u32>>,
-    c_values: Vec<Vec<f32>>,
+    pub(super) values: Vec<f32>,
+    pub(super) mid: V,
+    pub(super) in_cluster: Vec<Vec<u32>>,
+    pub(super) c_values: Vec<Vec<f32>>,
 }
 
 impl KtQuantizer {
@@ -350,26 +350,26 @@ fn split_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     })
 }
 
-fn iq2_kt() -> &'static KtQuantizer {
+pub(super) fn iq2_kt() -> &'static KtQuantizer {
     static Q: OnceLock<KtQuantizer> = OnceLock::new();
     Q.get_or_init(|| KtQuantizer::new(16, false, IQ2_KT_NEIGHBOURS))
 }
 
-fn iq1_kt() -> &'static KtQuantizer {
+pub(super) fn iq1_kt() -> &'static KtQuantizer {
     static Q: OnceLock<KtQuantizer> = OnceLock::new();
     Q.get_or_init(|| KtQuantizer::new(13, false, IQ1_KT_NEIGHBOURS))
 }
 
-fn iq3_kt() -> &'static KtQuantizer {
+pub(super) fn iq3_kt() -> &'static KtQuantizer {
     static Q: OnceLock<KtQuantizer> = OnceLock::new();
     Q.get_or_init(|| KtQuantizer::new(16, true, IQ3_KT_NEIGHBOURS))
 }
 
 // `QuantizerIQKT<32, 4, 15, false, true>`: 5-way binning per coordinate into 625 clusters
-struct Kt4Quantizer {
-    values: Vec<f32>,
-    in_cluster: Vec<Vec<u32>>,
-    c_values: Vec<Vec<f32>>,
+pub(super) struct Kt4Quantizer {
+    pub(super) values: Vec<f32>,
+    pub(super) in_cluster: Vec<Vec<u32>>,
+    pub(super) c_values: Vec<Vec<f32>>,
 }
 
 fn bin5(x: f32) -> usize {
@@ -505,7 +505,7 @@ impl Kt4Quantizer {
     }
 }
 
-fn iq4_kt(with_offset: bool) -> &'static Kt4Quantizer {
+pub(super) fn iq4_kt(with_offset: bool) -> &'static Kt4Quantizer {
     static Q1: OnceLock<Kt4Quantizer> = OnceLock::new();
     static Q2: OnceLock<Kt4Quantizer> = OnceLock::new();
     if with_offset {

@@ -41,6 +41,10 @@ const BLOCK_IQ3_XXS: usize = 98;
 const BLOCK_IQ3_S: usize = 110;
 const BLOCK_IQ1_S: usize = 50;
 const BLOCK_IQ1_M: usize = 56;
+const BLOCK_IQ1_KT: usize = 56;
+const BLOCK_IQ2_KT: usize = 68;
+const BLOCK_IQ3_KT: usize = 100;
+const BLOCK_IQ4_KT: usize = 128;
 const F16_ROW_HEADER: usize = 2;
 const BLOCK_IQ3_KS: usize = 102;
 const BLOCK_Q6K: usize = 210;
@@ -163,6 +167,26 @@ inference_tensor::kernel_library! {
         fn launch_iq1_m_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
             rows_per_imatrix: i64, rows: i64, cols: i32, g: *const i8, map: *const i32, neighbours: *const u16,
             out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq1_kt_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
+            rows_per_imatrix: i64, rows: i64, cols: i32, values: *const f32, mid: *const f32,
+            in_cluster: *const u32, c_values: *const f32, cluster_off: *const u32, cluster_len: *const u32,
+            ncodes: u32, weights: *mut f32, scales: *mut f32, idx_buf: *mut u32, out: *mut u8,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq2_kt_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
+            rows_per_imatrix: i64, rows: i64, cols: i32, values: *const f32, mid: *const f32,
+            in_cluster: *const u32, c_values: *const f32, cluster_off: *const u32, cluster_len: *const u32,
+            ncodes: u32, weights: *mut f32, scales: *mut f32, idx_buf: *mut u32, out: *mut u8,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq3_kt_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
+            rows_per_imatrix: i64, rows: i64, cols: i32, values: *const f32, mid: *const f32,
+            in_cluster: *const u32, c_values: *const f32, cluster_off: *const u32, cluster_len: *const u32,
+            ncodes: u32, weights: *mut f32, scales: *mut f32, qtmp_buf: *mut f32, out: *mut u8,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq4_kt_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32,
+            rows_per_imatrix: i64, rows: i64, cols: i32, v1: *const f32, ic1: *const u32, cv1: *const f32,
+            off1: *const u32, v2: *const f32, ic2: *const u32, cv2: *const f32, off2: *const u32,
+            weights: *mut f32, scales: *mut f32, bank_buf: *mut u32, idx_buf: *mut u32, out: *mut u8,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
         /// As `launch_iq4_nl_quantize`, for Q4_0, Q5_0, Q4_1 and Q5_1 (`row_d` holds each row's sigma2).
         fn launch_q4_1_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
             rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
@@ -911,7 +935,273 @@ fn encode_row_blocks(
 
 /// Whether [`quantize_rows`] writes `ty` on the GPU.
 pub fn can_quantize(ty: GgufType) -> bool {
-    kernels(ty, QK_K).is_some() || blocks_supported(ty) || grid_block_bytes(ty).is_some()
+    kernels(ty, QK_K).is_some()
+        || blocks_supported(ty)
+        || grid_block_bytes(ty).is_some()
+        || kt_block_bytes(ty).is_some()
+}
+
+fn kt_block_bytes(ty: GgufType) -> Option<usize> {
+    Some(match ty {
+        GgufType::Iq1Kt => BLOCK_IQ1_KT,
+        GgufType::Iq2Kt => BLOCK_IQ2_KT,
+        GgufType::Iq3Kt => BLOCK_IQ3_KT,
+        GgufType::Iq4Kt => BLOCK_IQ4_KT,
+        _ => return None,
+    })
+}
+
+struct DeviceKtTable {
+    values: CudaSlice<f32>,
+    mid: CudaSlice<f32>,
+    in_cluster: CudaSlice<u32>,
+    c_values: CudaSlice<f32>,
+    cluster_off: CudaSlice<u32>,
+    cluster_len: CudaSlice<u32>,
+    ncodes: u32,
+}
+
+struct DeviceKt4Table {
+    values: CudaSlice<f32>,
+    in_cluster: CudaSlice<u32>,
+    c_values: CudaSlice<f32>,
+    cluster_off: CudaSlice<u32>,
+}
+
+fn flatten_kt(
+    in_cluster: &[Vec<u32>],
+    c_values: &[Vec<f32>],
+) -> (Vec<u32>, Vec<f32>, Vec<u32>, Vec<u32>) {
+    let mut flat_ic = Vec::new();
+    let mut flat_cv = Vec::new();
+    let mut off = Vec::with_capacity(in_cluster.len() + 1);
+    let mut len = Vec::with_capacity(in_cluster.len());
+    for (ic, cv) in in_cluster.iter().zip(c_values) {
+        off.push(flat_ic.len() as u32);
+        len.push(ic.len() as u32);
+        flat_ic.extend_from_slice(ic);
+        flat_cv.extend_from_slice(cv);
+    }
+    off.push(flat_ic.len() as u32);
+    (flat_ic, flat_cv, off, len)
+}
+
+fn upload_kt_table(dev: &CudaDevice, ty: GgufType) -> Result<DeviceKtTable> {
+    let q = match ty {
+        GgufType::Iq1Kt => super::kt_quantize::iq1_kt(),
+        GgufType::Iq2Kt => super::kt_quantize::iq2_kt(),
+        GgufType::Iq3Kt => super::kt_quantize::iq3_kt(),
+        _ => unreachable!(),
+    };
+    let (flat_ic, flat_cv, off, len) = flatten_kt(&q.in_cluster, &q.c_values);
+    Ok(DeviceKtTable {
+        values: dev.clone_htod(&q.values)?,
+        mid: dev.clone_htod(&q.mid)?,
+        in_cluster: dev.clone_htod(&flat_ic)?,
+        c_values: dev.clone_htod(&flat_cv)?,
+        cluster_off: dev.clone_htod(&off[..q.in_cluster.len()])?,
+        cluster_len: dev.clone_htod(&len)?,
+        ncodes: (q.values.len() / 8) as u32,
+    })
+}
+
+fn upload_kt4_table(dev: &CudaDevice, with_offset: bool) -> Result<DeviceKt4Table> {
+    let q = super::kt_quantize::iq4_kt(with_offset);
+    let (flat_ic, flat_cv, off, _) = flatten_kt(&q.in_cluster, &q.c_values);
+    Ok(DeviceKt4Table {
+        values: dev.clone_htod(&q.values)?,
+        in_cluster: dev.clone_htod(&flat_ic)?,
+        c_values: dev.clone_htod(&flat_cv)?,
+        cluster_off: dev.clone_htod(&off)?,
+    })
+}
+
+fn quantize_kt_rows(
+    dev: &CudaDevice,
+    ty: GgufType,
+    cols: usize,
+    dtype: u32,
+    source: &[u8],
+    imatrix: Option<&[f32]>,
+    rows_per_imatrix: usize,
+) -> Result<Vec<u8>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    let block_bytes = kt_block_bytes(ty).expect("kt type");
+    let width = if dtype == GGML_F32 { 4 } else { 2 };
+    let values = source.len() / width;
+    if !cols.is_multiple_of(QK_K)
+        || !values.is_multiple_of(cols)
+        || !source.len().is_multiple_of(width)
+    {
+        inference_tensor::bail!("{ty:?} rows of {cols} values are not whole blocks of {QK_K}");
+    }
+    let rows = values / cols;
+    if let Some(w) = imatrix
+        && (rows_per_imatrix == 0 || w.len() != rows.div_ceil(rows_per_imatrix) * cols)
+    {
+        inference_tensor::bail!(
+            "an imatrix of {} for {rows} rows of {cols}, {rows_per_imatrix} a slice",
+            w.len()
+        );
+    }
+    ensure_loaded().map_err(inference_tensor::Error::msg)?;
+    let src = dev.clone_htod(source)?;
+    // SAFETY: conversion kernel writes every value before the trellis kernel reads it
+    let x = unsafe { dev.alloc::<f32>(values)? };
+    let w = imatrix.map(|w| dev.clone_htod(w)).transpose()?;
+    // SAFETY: scratch buffers written before read inside each row thread
+    let weights_buf = unsafe { dev.alloc::<f32>(values)? };
+    // SAFETY: as above
+    let scales_buf = unsafe { dev.alloc::<f32>(values / BLOCK)? };
+    // SAFETY: the trellis kernel writes every output byte
+    let out = unsafe { dev.alloc::<u8>(rows * (IQ4_KS_ROW_HEADER + cols / QK_K * block_bytes))? };
+    let (srcp, _s) = slice_ptr(&src, 0);
+    let (xp, _x) = slice_ptr(&x, 0);
+    let w_ptr = w.as_ref().map(|w| slice_ptr(w, 0));
+    let wp = w_ptr
+        .as_ref()
+        .map_or(std::ptr::null(), |(p, _)| *p as *const f32);
+    let (wbp, _wb) = slice_ptr(&weights_buf, 0);
+    let (sbp, _sb) = slice_ptr(&scales_buf, 0);
+    let (op, _o) = slice_ptr(&out, 0);
+    let stream = dev.cuda_stream().cu_stream();
+    let ord = dev.cuda_stream().context().ordinal();
+
+    let status = if ty == GgufType::Iq4Kt {
+        static CACHE4: OnceLock<Mutex<HashMap<(usize, bool), DeviceKt4Table>>> = OnceLock::new();
+        let cache = CACHE4.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().expect("kt4 cache lock");
+        for off in [false, true] {
+            if let std::collections::hash_map::Entry::Vacant(e) = guard.entry((ord, off)) {
+                e.insert(upload_kt4_table(dev, off)?);
+            }
+        }
+        let q1 = &guard[&(ord, false)];
+        let q2 = &guard[&(ord, true)];
+        // SAFETY: scratch buffers written before read inside each block/row thread
+        let bank_buf = unsafe { dev.alloc::<u32>(values / BLOCK)? };
+        // SAFETY: as above
+        let idx_buf = unsafe { dev.alloc::<u32>(values / 4)? };
+        let (v1, _a) = slice_ptr(&q1.values, 0);
+        let (ic1, _b) = slice_ptr(&q1.in_cluster, 0);
+        let (cv1, _c) = slice_ptr(&q1.c_values, 0);
+        let (o1, _d) = slice_ptr(&q1.cluster_off, 0);
+        let (v2, _e) = slice_ptr(&q2.values, 0);
+        let (ic2, _f) = slice_ptr(&q2.in_cluster, 0);
+        let (cv2, _g) = slice_ptr(&q2.c_values, 0);
+        let (o2, _h) = slice_ptr(&q2.cluster_off, 0);
+        let (bp, _i) = slice_ptr(&bank_buf, 0);
+        let (ip, _j) = slice_ptr(&idx_buf, 0);
+        // SAFETY: live device buffers sized as the kernel indexes them
+        unsafe {
+            launch_iq4_kt_quantize(
+                srcp as *const u8,
+                dtype as i32,
+                xp as *mut f32,
+                wp,
+                rows_per_imatrix as i64,
+                rows as i64,
+                cols as i32,
+                v1 as *const f32,
+                ic1 as *const u32,
+                cv1 as *const f32,
+                o1 as *const u32,
+                v2 as *const f32,
+                ic2 as *const u32,
+                cv2 as *const f32,
+                o2 as *const u32,
+                wbp as *mut f32,
+                sbp as *mut f32,
+                bp as *mut u32,
+                ip as *mut u32,
+                op as *mut u8,
+                stream,
+            )
+        }
+    } else {
+        static CACHE: OnceLock<Mutex<HashMap<(usize, u32), DeviceKtTable>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().expect("kt cache lock");
+        if let std::collections::hash_map::Entry::Vacant(e) = guard.entry((ord, ty as u32)) {
+            e.insert(upload_kt_table(dev, ty)?);
+        }
+        let t = &guard[&(ord, ty as u32)];
+        let (vp, _a) = slice_ptr(&t.values, 0);
+        let (mp, _b) = slice_ptr(&t.mid, 0);
+        let (icp, _c) = slice_ptr(&t.in_cluster, 0);
+        let (cvp, _d) = slice_ptr(&t.c_values, 0);
+        let (cop, _e) = slice_ptr(&t.cluster_off, 0);
+        let (clp, _f) = slice_ptr(&t.cluster_len, 0);
+        if ty == GgufType::Iq3Kt {
+            // SAFETY: scratch buffer written before read inside each row thread
+            let qtmp_buf = unsafe { dev.alloc::<f32>(values)? };
+            let (qp, _q) = slice_ptr(&qtmp_buf, 0);
+            // SAFETY: live device buffers sized as the kernel indexes them
+            unsafe {
+                launch_iq3_kt_quantize(
+                    srcp as *const u8,
+                    dtype as i32,
+                    xp as *mut f32,
+                    wp,
+                    rows_per_imatrix as i64,
+                    rows as i64,
+                    cols as i32,
+                    vp as *const f32,
+                    mp as *const f32,
+                    icp as *const u32,
+                    cvp as *const f32,
+                    cop as *const u32,
+                    clp as *const u32,
+                    t.ncodes,
+                    wbp as *mut f32,
+                    sbp as *mut f32,
+                    qp as *mut f32,
+                    op as *mut u8,
+                    stream,
+                )
+            }
+        } else {
+            // SAFETY: scratch buffer written before read inside each row thread
+            let idx_buf = unsafe { dev.alloc::<u32>(values / 8)? };
+            let (ip, _i) = slice_ptr(&idx_buf, 0);
+            let launch = if ty == GgufType::Iq2Kt {
+                launch_iq2_kt_quantize
+            } else {
+                launch_iq1_kt_quantize
+            };
+            // SAFETY: live device buffers sized as the kernel indexes them
+            unsafe {
+                launch(
+                    srcp as *const u8,
+                    dtype as i32,
+                    xp as *mut f32,
+                    wp,
+                    rows_per_imatrix as i64,
+                    rows as i64,
+                    cols as i32,
+                    vp as *const f32,
+                    mp as *const f32,
+                    icp as *const u32,
+                    cvp as *const f32,
+                    cop as *const u32,
+                    clp as *const u32,
+                    t.ncodes,
+                    wbp as *mut f32,
+                    sbp as *mut f32,
+                    ip as *mut u32,
+                    op as *mut u8,
+                    stream,
+                )
+            }
+        }
+    };
+    if status != 0 {
+        inference_tensor::bail!(
+            "the {ty:?} trellis quantize kernels failed to launch (CUDA error {status})"
+        );
+    }
+    dev.clone_dtoh(&out)
 }
 
 fn grid_block_bytes(ty: GgufType) -> Option<usize> {
@@ -1171,6 +1461,9 @@ pub fn quantize_rows(
     }
     if grid_block_bytes(ty).is_some() {
         return quantize_grid_rows(dev, ty, cols, dtype, source, imatrix, rows_per_imatrix);
+    }
+    if kt_block_bytes(ty).is_some() {
+        return quantize_kt_rows(dev, ty, cols, dtype, source, imatrix, rows_per_imatrix);
     }
     let Some((launch, row_bytes, block)) = kernels(ty, cols) else {
         inference_tensor::bail!("{ty:?} has no GPU quantizer");
@@ -1688,6 +1981,83 @@ mod tests {
         Ok(())
     }
 
+    fn kt_types_match_the_cpu() -> Result<()> {
+        let Device::Cuda(dev) = Device::new_cuda(0)? else {
+            unreachable!("a CUDA device")
+        };
+        for ty in [
+            GgufType::Iq1Kt,
+            GgufType::Iq2Kt,
+            GgufType::Iq3Kt,
+            GgufType::Iq4Kt,
+        ] {
+            assert!(can_quantize(ty), "{ty:?}");
+            for (rows, cols, seed) in [(8, 1024, 1), (3, 256, 2)] {
+                let (values, imatrix) = layer(rows, cols, seed);
+                for w in [None, Some(imatrix.as_slice())] {
+                    let cpu = iq_quantize::quantize_rows(ty, cols, &values, w, Quantizer::IkLlama)?;
+                    let gpu = quantize_rows(&dev, ty, cols, GGML_F32, &bytes(&values), w, rows)?;
+                    let differing = cpu.iter().zip(&gpu).filter(|(a, b)| a != b).count();
+                    assert_eq!(
+                        (gpu.len(), differing),
+                        (cpu.len(), 0),
+                        "{ty:?} {rows}x{cols}, imatrix {}",
+                        w.is_some()
+                    );
+                }
+            }
+            let (rows, cols, experts) = (2, 512, 3);
+            let (values, _) = layer(rows * experts, cols, 9);
+            let imatrix: Vec<f32> = (0..experts)
+                .flat_map(|e| layer(1, cols, 30 + e as u32).1)
+                .collect();
+            let mut cpu = Vec::new();
+            for e in 0..experts {
+                cpu.extend(iq_quantize::quantize_rows(
+                    ty,
+                    cols,
+                    &values[e * rows * cols..(e + 1) * rows * cols],
+                    Some(&imatrix[e * cols..(e + 1) * cols]),
+                    Quantizer::IkLlama,
+                )?);
+            }
+            let gpu = quantize_rows(
+                &dev,
+                ty,
+                cols,
+                GGML_F32,
+                &bytes(&values),
+                Some(&imatrix),
+                rows,
+            )?;
+            assert!(cpu == gpu, "{ty:?} expert slices");
+            let halves: Vec<half::bf16> = values[..rows * cols]
+                .iter()
+                .map(|&v| half::bf16::from_f32(v))
+                .collect();
+            let widened: Vec<f32> = halves.iter().map(|h| h.to_f32()).collect();
+            let source: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+            let cpu = iq_quantize::quantize_rows(
+                ty,
+                cols,
+                &widened,
+                Some(&imatrix[..cols]),
+                Quantizer::IkLlama,
+            )?;
+            let gpu = quantize_rows(
+                &dev,
+                ty,
+                cols,
+                GGML_BF16,
+                &source,
+                Some(&imatrix[..cols]),
+                rows,
+            )?;
+            assert!(cpu == gpu, "{ty:?} bf16 rows");
+        }
+        Ok(())
+    }
+
     inference_tensor::gpu_cases!(
         cuda_cases,
         [
@@ -1698,7 +2068,8 @@ mod tests {
             blocks_match_the_cpu,
             iq_and_fp4_blocks_match_the_cpu,
             mxfp4_layer_matches_the_cpu,
-            grid_types_match_the_cpu
+            grid_types_match_the_cpu,
+            kt_types_match_the_cpu
         ]
     );
 }
