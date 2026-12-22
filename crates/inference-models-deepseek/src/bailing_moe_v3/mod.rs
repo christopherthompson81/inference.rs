@@ -31,14 +31,16 @@ pub use config::{BailingMoeV3Config, BailingMoeV3VlConfig};
 const MODEL_VL: &str = "Ling3VL";
 const ENCODER_CACHE_ENTRIES: usize = 32;
 
-fn causal_mask(seq_len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
-    let mut data = vec![f32::NEG_INFINITY; seq_len * seq_len];
-    for r in 0..seq_len {
-        for c in 0..=r {
-            data[r * seq_len + c] = 0.0;
+fn causal_mask(q_len: usize, k_len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
+    let offset = k_len.saturating_sub(q_len);
+    let mut data = vec![f32::NEG_INFINITY; q_len * k_len];
+    for r in 0..q_len {
+        let q_pos = offset + r;
+        for c in 0..=q_pos.min(k_len.saturating_sub(1)) {
+            data[r * k_len + c] = 0.0;
         }
     }
-    Tensor::from_vec(data, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)
+    Tensor::from_vec(data, (1, 1, q_len, k_len), device)?.to_dtype(dtype)
 }
 
 /// Gated MLA full attention with a head-wise sigmoid output gate (`o_gate_proj`).
@@ -130,7 +132,7 @@ impl GatedMla {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    fn forward(&self, xs: &Tensor, kv_cache: &mut crate::kv_cache::KvCache) -> Result<Tensor> {
         let (b, s, _) = xs.dims3()?;
         let q = self
             .q_b_proj
@@ -161,7 +163,9 @@ impl GatedMla {
             .narrow(D::Minus1, self.qk_nope_head_dim, self.v_head_dim)?
             .contiguous()?;
         let k = Tensor::cat(&[k_nope, k_rope], D::Minus1)?.contiguous()?;
-        let mask = AttentionMask::Custom(causal_mask(s, q.dtype(), q.device())?);
+        let (k, v) = kv_cache.append(&k, &v)?;
+        let k_len = k.dim(2)?;
+        let mask = AttentionMask::Custom(causal_mask(s, k_len, q.dtype(), q.device())?);
         let sdpa_params = SdpaParams {
             n_kv_groups: 1,
             softcap: None,
@@ -289,9 +293,9 @@ enum V3Mixer {
 }
 
 impl V3Mixer {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    fn forward(&self, xs: &Tensor, kv_cache: &mut crate::kv_cache::KvCache) -> Result<Tensor> {
         match self {
-            Self::Mla(m) => m.forward(xs),
+            Self::Mla(m) => m.forward(xs, kv_cache),
             Self::Kda(k) => k.forward(xs),
         }
     }
@@ -503,8 +507,11 @@ impl V3Layer {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let h = (xs + self.mixer.forward(&self.input_layernorm.forward(xs)?)?)?;
+    fn forward(&self, xs: &Tensor, kv_cache: &mut crate::kv_cache::KvCache) -> Result<Tensor> {
+        let h = (xs
+            + self
+                .mixer
+                .forward(&self.input_layernorm.forward(xs)?, kv_cache)?)?;
         &h + self
             .mlp
             .forward(&self.post_attention_layernorm.forward(&h)?)?
@@ -596,9 +603,10 @@ impl BailingMoeV3Model {
         embeds: Tensor,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
+        let cache = &mut self.cache.normal().0;
         let mut xs = embeds;
-        for layer in &self.layers {
-            xs = layer.forward(&xs)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            xs = layer.forward(&xs, &mut cache[i])?;
         }
         let xs = self.norm.forward(&xs)?;
         let xs = ctx.logits(&xs)?;
