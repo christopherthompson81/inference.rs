@@ -75,6 +75,8 @@ pub(crate) mod meralion2;
 #[cfg(feature = "models-other")]
 pub(crate) mod mimo_v2_mm;
 #[cfg(feature = "models-qwen")]
+pub(crate) mod minicpm_v;
+#[cfg(feature = "models-qwen")]
 pub(crate) mod minicpmo;
 #[cfg(feature = "models-other")]
 pub(crate) mod minimax_m3_vl;

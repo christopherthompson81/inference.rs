@@ -11,6 +11,7 @@ use inference_nn::{get_mut_arcmutex, serde_default_fn};
 pub mod dots;
 pub mod exaone4_5;
 pub mod loaders;
+pub mod minicpm_v;
 pub mod minicpmo;
 pub mod muse_glimmer;
 pub mod muse_spark;
@@ -52,6 +53,7 @@ inference_nn::json_config!(
     dots::Dots1Config,
     dots::ocr::DotsOcrConfig,
     minicpmo::config::MiniCpmOConfig,
+    minicpm_v::config::MiniCpmVConfig,
     muse_glimmer::config::Config,
     muse_spark::config::MuseSparkConfig,
     qwen1::Config,
