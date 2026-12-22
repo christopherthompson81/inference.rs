@@ -35,6 +35,7 @@ pub mod mixtral;
 mod mixtral_tests;
 pub mod mllama;
 pub mod quantized_llama;
+pub mod sarashina2_vision;
 pub mod smollm3;
 pub mod ultravox;
 pub mod voxtral;
@@ -57,6 +58,7 @@ inference_nn::json_config!(
     mistral::Config,
     mixtral::Config,
     mllama::config::MLlamaConfig,
+    sarashina2_vision::Sarashina2VisionConfig,
     smollm3::Config,
     ultravox::UltravoxConfig,
     voxtral::config::VoxtralConfig,

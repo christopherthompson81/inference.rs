@@ -47,6 +47,7 @@ mod minicpm;
 mod mistral;
 mod mistral3;
 mod mixtral;
+mod sarashina2_vision;
 #[cfg(test)]
 mod sizing_tests;
 mod smollm3;
@@ -71,6 +72,7 @@ pub use minicpm::*;
 pub use mistral::*;
 pub use mistral3::*;
 pub use mixtral::*;
+pub use sarashina2_vision::*;
 pub use smollm3::*;
 pub use ultravox::*;
 pub use vllama::*;
@@ -101,6 +103,7 @@ inference_nn::boxed_loaders!(
     LLaVALoader,
     LLaVANextLoader,
     Mistral3Loader,
+    Sarashina2VisionLoader,
     VLlama4Loader,
     VLlamaLoader,
     VoxtralLoader,

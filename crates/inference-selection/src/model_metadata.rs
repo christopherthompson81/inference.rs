@@ -694,6 +694,16 @@ impl SupportedArch for MultimodalLoaderType {
                     ex!("lightonai/LightOnOCR-3-4B"),
                 ],
             },
+            Self::Sarashina2Vision => ArchMetadata {
+                families: &["Sarashina2-Vision"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("sbintuitions/sarashina2.2-vision-3b")],
+            },
+            Self::YoutuVl => ArchMetadata {
+                families: &["Youtu-VL"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("tencent/Youtu-VL-4B-Instruct")],
+            },
             Self::MiniCpmO => ArchMetadata {
                 families: &["MiniCPM-o"],
                 modalities: &[Text, Vision, Audio],

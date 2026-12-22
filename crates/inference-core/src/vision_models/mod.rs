@@ -118,6 +118,8 @@ pub(crate) mod qwen3_asr;
 pub(crate) mod qwen3_omni;
 #[cfg(feature = "models-qwen")]
 pub(crate) mod qwen3_vl;
+#[cfg(feature = "models-llama")]
+pub(crate) mod sarashina2_vision;
 #[cfg(feature = "models-other")]
 pub(crate) mod step3p7;
 #[cfg(feature = "models-llama")]
@@ -128,6 +130,8 @@ pub(crate) mod vibevoice_asr;
 pub(crate) mod voxtral;
 #[cfg(feature = "models-llama")]
 pub(crate) mod voxtral_chat;
+#[cfg(feature = "models-deepseek")]
+pub(crate) mod youtu_vl;
 
 pub(crate) mod media_host;
 pub(crate) use inference_nn::media_inputs::{preprocessor_config, processor_config};

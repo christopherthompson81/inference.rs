@@ -128,7 +128,7 @@ pub use auto::*;
 pub use inference_models_deepseek::loaders::{
     BailingMoeV3VlLoader, DeepSeekV4VlLoader, DeepseekOcrLoader, Glm4vLoader, Glm4vMoeLoader,
     Glm5NextVlLoader, Glm5vLoader, KimiK3VlLoader, KimiK25Loader, KimiVlLoader,
-    MistralSmall4Loader,
+    MistralSmall4Loader, YoutuVlLoader,
 };
 #[cfg(feature = "models-gemma")]
 pub use inference_models_gemma::loaders::{
@@ -137,8 +137,8 @@ pub use inference_models_gemma::loaders::{
 #[cfg(feature = "models-llama")]
 pub use inference_models_llama::loaders::{
     GlmAsrLoader, Idefics2Loader, Idefics3Loader, InternVlLoader, JanusProLoader, LLaVALoader,
-    LLaVANextLoader, Mistral3Loader, UltravoxLoader, VLlama4Loader, VLlamaLoader,
-    VoxtralChatLoader, VoxtralLoader,
+    LLaVANextLoader, Mistral3Loader, Sarashina2VisionLoader, UltravoxLoader, VLlama4Loader,
+    VLlamaLoader, VoxtralChatLoader, VoxtralLoader,
 };
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
