@@ -509,6 +509,14 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("stepfun-ai/Step-3.5-Flash")],
             },
+            Self::MimoV2 => ArchMetadata {
+                families: &["MiMo-V2-Flash", "MiMo-V2.5"],
+                modalities: m,
+                examples: &[
+                    ex!("XiaomiMiMo/MiMo-V2-Flash", "MiMo-V2-Flash"),
+                    ex!("XiaomiMiMo/MiMo-V2.5", "MiMo-V2.5"),
+                ],
+            },
         }
     }
 }

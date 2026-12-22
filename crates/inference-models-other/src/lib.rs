@@ -26,6 +26,7 @@ pub mod hunyuan_v1_moe;
 pub mod hunyuan_vl;
 pub mod jina_v3;
 pub mod loaders;
+pub mod mimo_v2;
 pub mod minimax_01;
 mod minimax_common;
 pub mod minimax_m2;
@@ -60,6 +61,7 @@ inference_nn::json_config!(
     hunyuan_v1_moe::Config,
     hunyuan_vl::HunYuanVLConfig,
     jina_v3::Config,
+    mimo_v2::MimoV2Config,
     minimax_01::Config,
     minimax_m2::Config,
     minimax_m3::Config,
