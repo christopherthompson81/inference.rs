@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 67;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 68;
 pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 59;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -638,7 +638,8 @@ const GRANITE_SWA_METADATA: &[&str] = &[
 ];
 const GPT_OSS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GptOss];
 const HUNYUAN_DENSE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::HunYuanDenseV1];
-const HUNYUAN_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::HunYuanMoEV1];
+const HUNYUAN_MOE_LOADERS: &[NormalLoaderType] =
+    &[NormalLoaderType::HunYuanMoEV1, NormalLoaderType::Hy3];
 const LFM2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Lfm2];
 const LFM2_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Lfm2Moe];
 const INKLING2_LOOP_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Inkling2Loop];
@@ -1437,6 +1438,11 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     },
     NativeModelAdapter {
         loader: NormalLoaderType::HunYuanMoEV1,
+        architectures: &[CanonicalGgufArchitecture::HunYuanMoe],
+        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Hy3,
         architectures: &[CanonicalGgufArchitecture::HunYuanMoe],
         layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
     },
