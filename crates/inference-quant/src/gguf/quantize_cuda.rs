@@ -26,6 +26,14 @@ const QK_MXFP4: usize = 32;
 const BLOCK_MXFP4: usize = 17;
 const QK_NVFP4: usize = 64;
 const BLOCK_NVFP4: usize = 36;
+const BLOCK_IQ2_K: usize = 76;
+const BLOCK_IQ2_KS: usize = 70;
+const BLOCK_IQ2_KL: usize = 86;
+const BLOCK_IQ3_K: usize = 110;
+const BLOCK_IQ4_K: usize = 144;
+const BLOCK_IQ5_K: usize = 176;
+const BLOCK_IQ6_K: usize = 212;
+const BLOCK_IQ5_KS: usize = 168;
 const F16_ROW_HEADER: usize = 2;
 const BLOCK_IQ3_KS: usize = 102;
 const BLOCK_Q6K: usize = 210;
@@ -100,6 +108,30 @@ inference_tensor::kernel_library! {
             rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
             row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
         fn launch_q8_0_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq2_k_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq2_ks_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq2_kl_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq3_k_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq4_k_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq5_k_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq6_k_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq5_ks_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
             rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
             row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
         /// As `launch_iq4_nl_quantize`, for Q4_0, Q5_0, Q4_1 and Q5_1 (`row_d` holds each row's sigma2).
@@ -281,6 +313,26 @@ fn kernels(ty: GgufType, cols: usize) -> Option<(Launch, usize, usize)> {
         GgufType::Iq3Ks => (
             launch_iq3_ks_quantize,
             F16_ROW_HEADER + cols / QK_K * BLOCK_IQ3_KS,
+            QK_K,
+        ),
+        GgufType::Iq2K => (launch_iq2_k_quantize, cols / QK_K * BLOCK_IQ2_K, QK_K),
+        GgufType::Iq2Ks => (
+            launch_iq2_ks_quantize,
+            F16_ROW_HEADER + cols / QK_K * BLOCK_IQ2_KS,
+            QK_K,
+        ),
+        GgufType::Iq2Kl => (
+            launch_iq2_kl_quantize,
+            F16_ROW_HEADER + cols / QK_K * BLOCK_IQ2_KL,
+            QK_K,
+        ),
+        GgufType::Iq3K => (launch_iq3_k_quantize, cols / QK_K * BLOCK_IQ3_K, QK_K),
+        GgufType::Iq4K => (launch_iq4_k_quantize, cols / QK_K * BLOCK_IQ4_K, QK_K),
+        GgufType::Iq5K => (launch_iq5_k_quantize, cols / QK_K * BLOCK_IQ5_K, QK_K),
+        GgufType::Iq6K => (launch_iq6_k_quantize, cols / QK_K * BLOCK_IQ6_K, QK_K),
+        GgufType::Iq5Ks => (
+            launch_iq5_ks_quantize,
+            IQ4_KS_ROW_HEADER + cols / QK_K * BLOCK_IQ5_KS,
             QK_K,
         ),
         _ => return None,
@@ -923,7 +975,15 @@ fn launch_rows(dev: &CudaDevice, job: &RowJob<'_>, out: &CudaSlice<u8>) -> Resul
     let w = job.imatrix.map(|w| dev.clone_htod(w)).transpose()?;
     let needs_scratch = !matches!(
         job.ty,
-        GgufType::Q8_0 | GgufType::Mxfp4 | GgufType::Nvfp4 | GgufType::Iq4Nl
+        GgufType::Q8_0
+            | GgufType::Mxfp4
+            | GgufType::Nvfp4
+            | GgufType::Iq4Nl
+            | GgufType::Iq2K
+            | GgufType::Iq3K
+            | GgufType::Iq4K
+            | GgufType::Iq5K
+            | GgufType::Iq6K
     );
     // SAFETY: each scratch buffer is written by one kernel before a later one reads it
     let weights = needs_scratch
@@ -996,7 +1056,7 @@ mod tests {
     use super::*;
     use crate::gguf::iq_quantize;
 
-    const GPU_TYPES: [GgufType; 7] = [
+    const GPU_TYPES: [GgufType; 15] = [
         GgufType::Iq4Ks,
         GgufType::Iq4Kss,
         GgufType::Iq4Xs,
@@ -1004,6 +1064,14 @@ mod tests {
         GgufType::Iq4Nl,
         GgufType::Mxfp4,
         GgufType::Nvfp4,
+        GgufType::Iq2K,
+        GgufType::Iq2Ks,
+        GgufType::Iq2Kl,
+        GgufType::Iq3K,
+        GgufType::Iq4K,
+        GgufType::Iq5K,
+        GgufType::Iq6K,
+        GgufType::Iq5Ks,
     ];
     // a row of whole 32-value blocks but not of 256 (Qwen4's n-gram table rows)
     const NARROW_COLS: usize = 128;
