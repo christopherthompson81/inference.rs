@@ -131,6 +131,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Idefics3ForConditionalGeneration` | Idefics3, SmolVLM | <details><summary><code>HuggingFaceM4/Idefics3-8B-Llama3</code></summary><code>inference run -m HuggingFaceM4/Idefics3-8B-Llama3</code></details> |
 | `MiniCPMO` | MiniCPM-o | <details><summary><code>openbmb/MiniCPM-o-2_6</code></summary><code>inference run -m openbmb/MiniCPM-o-2_6</code></details> |
 | `Phi4MMForCausalLM` | Phi-4-multimodal | <details><summary><code>microsoft/Phi-4-multimodal-instruct</code></summary><code>inference run -m microsoft/Phi-4-multimodal-instruct</code></details> |
+| `Phi4ForCausalLMV` | Phi-4 Reasoning Vision | <details><summary><code>microsoft/Phi-4-reasoning-vision-15B</code></summary><code>inference run -m microsoft/Phi-4-reasoning-vision-15B</code></details> |
 | `Qwen2_5_VLForConditionalGeneration` | Qwen2.5-VL | <details><summary><code>Qwen/Qwen2.5-VL-7B-Instruct</code></summary><code>inference run -m Qwen/Qwen2.5-VL-7B-Instruct</code></details> |
 | `Qwen2_5OmniForConditionalGeneration` | Qwen2.5-Omni | <details><summary><code>Qwen/Qwen2.5-Omni-7B</code></summary><code>inference run -m Qwen/Qwen2.5-Omni-7B</code></details> |
 | `Exaone4_5_ForConditionalGeneration` | EXAONE 4.5 | <details><summary><code>LGAI-EXAONE/EXAONE-4.5-33B</code></summary><code>inference run -m LGAI-EXAONE/EXAONE-4.5-33B</code></details> |

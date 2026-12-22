@@ -2501,6 +2501,7 @@ dependencies = [
  "inference-models-gemma",
  "inference-models-llama",
  "inference-models-other",
+ "inference-models-phi",
  "inference-models-qwen",
  "inference-models-speech",
  "inference-models-ssm",
