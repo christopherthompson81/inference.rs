@@ -369,6 +369,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("tencent/Hy3")],
             },
+            Self::Hy4 => ArchMetadata {
+                families: &["Hy4"],
+                modalities: m,
+                examples: &[ex!("tencent/Hy4-preview")],
+            },
             Self::Qwen3Next => ArchMetadata {
                 families: &["Qwen3-Next", "Qwen3-Coder-Next"],
                 modalities: m,

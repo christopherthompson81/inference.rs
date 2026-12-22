@@ -264,6 +264,13 @@ macro_rules! normal_loader_table {
                 loader: HunYuanMoEV1Loader,
                 feature: "models-other",
             },
+            Hy4 {
+                cli: "hy_v4",
+                hf: "HYV4ForCausalLM",
+                model_type: "hy_v4",
+                loader: Hy4Loader,
+                feature: "models-deepseek",
+            },
             Qwen3Next { cli: "qwen3next", hf: "Qwen3NextForCausalLM", model_type: "qwen3_next", loader: Qwen3NextLoader, feature: "models-qwen" },
             Qwen3_5 { cli: "qwen3_5", hf: "Qwen3_5ForCausalLM", model_type: "qwen3_5_text", loader: Qwen3_5TextLoader, feature: "models-qwen" },
             Qwen3_5Moe { cli: "qwen3_5moe", hf: "Qwen3_5MoeForCausalLM", model_type: "qwen3_5_moe_text", loader: Qwen3_5MoeTextLoader, feature: "models-qwen" },

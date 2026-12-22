@@ -108,6 +108,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_deepseek_v2,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Hy4,
+        build: build_deepseek_v2,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::DeepSeekV3,
         build: build_deepseek_v3,
     },
@@ -4885,7 +4889,7 @@ mod tests {
     use super::*;
     mod models {
         pub use inference_models_deepseek::{
-            deepseek, deepseek_v4, glm_moe_dsa, glm4, glm4_moe, glm4_moe_lite, kimi_k3,
+            deepseek, deepseek_v4, glm_moe_dsa, glm4, glm4_moe, glm4_moe_lite, hy4, kimi_k3,
             kimi_linear, mistral4,
         };
         pub use inference_models_gemma::{gemma, gemma2};
@@ -4973,6 +4977,7 @@ mod tests {
                 | NormalLoaderType::Phi3_5MoE
                 | NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::Mistral4
+                | NormalLoaderType::Hy4
                 | NormalLoaderType::DeepSeekV3
                 | NormalLoaderType::DeepSeekV32
                 | NormalLoaderType::DeepSeekV4
@@ -5178,6 +5183,7 @@ mod tests {
             loader,
             NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::Mistral4
+                | NormalLoaderType::Hy4
                 | NormalLoaderType::DeepSeekV3
                 | NormalLoaderType::DeepSeekV32
                 | NormalLoaderType::DeepSeekV4
@@ -5575,6 +5581,9 @@ mod tests {
             }
             NormalLoaderType::Mistral4 => {
                 assert_deserializes(loader, config, models::mistral4::Mistral4Config::from_json)
+            }
+            NormalLoaderType::Hy4 => {
+                assert_deserializes(loader, config, models::hy4::Hy4Config::from_json)
             }
             NormalLoaderType::DeepSeekV4 => assert_deserializes(
                 loader,
