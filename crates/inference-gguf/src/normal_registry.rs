@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 82;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 84;
 pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 59;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -656,6 +656,8 @@ const SEED_OSS_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::MimoV2,
     NormalLoaderType::InternLm2,
     NormalLoaderType::InternLm3,
+    NormalLoaderType::MiniCpm,
+    NormalLoaderType::MiniCpm3,
     NormalLoaderType::BailingMoe,
     NormalLoaderType::BailingMoeV2,
     NormalLoaderType::SarvamMoe,
@@ -1696,6 +1698,16 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     },
     NativeModelAdapter {
         loader: NormalLoaderType::InternLm3,
+        architectures: &[CanonicalGgufArchitecture::SeedOss],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::MiniCpm,
+        architectures: &[CanonicalGgufArchitecture::SeedOss],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::MiniCpm3,
         architectures: &[CanonicalGgufArchitecture::SeedOss],
         layouts: &[GgufLayout::Direct],
     },

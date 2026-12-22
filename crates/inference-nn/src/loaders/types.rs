@@ -388,6 +388,20 @@ macro_rules! normal_loader_table {
                 loader: InternLm3Loader,
                 feature: "models-llama",
             },
+            MiniCpm {
+                cli: "minicpm",
+                hf: "MiniCPMForCausalLM",
+                model_type: "minicpm",
+                loader: MiniCpmLoader,
+                feature: "models-llama",
+            },
+            MiniCpm3 {
+                cli: "minicpm3",
+                hf: "MiniCPM3ForCausalLM",
+                model_type: "minicpm3",
+                loader: MiniCpm3Loader,
+                feature: "models-llama",
+            },
         }
     };
 }

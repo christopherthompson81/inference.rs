@@ -108,6 +108,8 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `MiMoV2ForCausalLM` | MiMo-V2-Flash, MiMo-V2.5 | <details><summary><code>XiaomiMiMo/MiMo-V2-Flash</code> (MiMo-V2-Flash), <code>XiaomiMiMo/MiMo-V2.5</code> (MiMo-V2.5)</summary><code>inference run -m XiaomiMiMo/MiMo-V2-Flash</code><br><code>inference run -m XiaomiMiMo/MiMo-V2.5</code></details> |
 | `InternLM2ForCausalLM` | InternLM 2, InternLM 2.5 | <details><summary><code>internlm/internlm2_5-7b-chat</code></summary><code>inference run -m internlm/internlm2_5-7b-chat</code></details> |
 | `InternLM3ForCausalLM` | InternLM 3 | <details><summary><code>internlm/internlm3-8b-instruct</code></summary><code>inference run -m internlm/internlm3-8b-instruct</code></details> |
+| `MiniCPMForCausalLM` | MiniCPM 1, MiniCPM 4 | <details><summary><code>openbmb/MiniCPM4.1-8B</code></summary><code>inference run -m openbmb/MiniCPM4.1-8B</code></details> |
+| `MiniCPM3ForCausalLM` | MiniCPM 3 | <details><summary><code>openbmb/MiniCPM3-4B</code></summary><code>inference run -m openbmb/MiniCPM3-4B</code></details> |
 
 ## Multimodal models
 

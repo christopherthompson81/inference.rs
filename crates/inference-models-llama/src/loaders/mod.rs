@@ -40,6 +40,7 @@ mod internvl;
 mod llama;
 mod llama_embedding;
 mod llava;
+mod minicpm;
 mod mistral;
 mod mistral3;
 mod mixtral;
@@ -60,6 +61,7 @@ pub use internvl::*;
 pub use llama::*;
 pub use llama_embedding::*;
 pub use llava::*;
+pub use minicpm::*;
 pub use mistral::*;
 pub use mistral3::*;
 pub use mixtral::*;
@@ -75,6 +77,8 @@ inference_nn::boxed_loaders!(
     InternLm2Loader,
     InternLm3Loader,
     LlamaLoader,
+    MiniCpm3Loader,
+    MiniCpmLoader,
     MistralLoader,
     MixtralLoader,
     SmolLm3Loader,

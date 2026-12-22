@@ -527,6 +527,16 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("internlm/internlm3-8b-instruct")],
             },
+            Self::MiniCpm => ArchMetadata {
+                families: &["MiniCPM 1", "MiniCPM 4"],
+                modalities: m,
+                examples: &[ex!("openbmb/MiniCPM4.1-8B")],
+            },
+            Self::MiniCpm3 => ArchMetadata {
+                families: &["MiniCPM 3"],
+                modalities: m,
+                examples: &[ex!("openbmb/MiniCPM3-4B")],
+            },
         }
     }
 }
