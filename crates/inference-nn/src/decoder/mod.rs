@@ -2206,6 +2206,11 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         &self.stack.embed_tokens
     }
 
+    /// Looks up `input_ids` in the token embedding table.
+    pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.stack.embed(input_ids)
+    }
+
     /// The device mapper a model maps the masks it builds itself with.
     pub fn stack_mapper(&self) -> &(dyn DeviceMapper + Send + Sync) {
         &*self.stack.mapper

@@ -32,11 +32,13 @@ use crate::mllama::{MLlamaConfig, MLlamaModel};
 use crate::voxtral::VoxtralModel;
 use crate::voxtral::config::VoxtralConfig;
 
+mod chameleon;
 mod glm_asr;
 mod idefics2;
 mod idefics3;
 mod internlm;
 mod internvl;
+mod janus_pro;
 mod llada;
 mod llama;
 mod llama_embedding;
@@ -54,11 +56,13 @@ mod vllama4;
 mod voxtral;
 mod voxtral_chat;
 
+pub use chameleon::*;
 pub use glm_asr::*;
 pub use idefics2::*;
 pub use idefics3::*;
 pub use internlm::*;
 pub use internvl::*;
+pub use janus_pro::*;
 pub use llada::*;
 pub use llama::*;
 pub use llama_embedding::*;
@@ -76,6 +80,7 @@ pub use voxtral_chat::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
+    ChameleonLoader,
     InternLm2Loader,
     InternLm3Loader,
     LlamaLoader,
@@ -92,6 +97,7 @@ inference_nn::boxed_loaders!(
     Idefics2Loader,
     Idefics3Loader,
     InternVlLoader,
+    JanusProLoader,
     LLaVALoader,
     LLaVANextLoader,
     Mistral3Loader,

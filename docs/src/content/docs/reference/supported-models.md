@@ -109,6 +109,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `InternLM2ForCausalLM` | InternLM 2, InternLM 2.5 | <details><summary><code>internlm/internlm2_5-7b-chat</code></summary><code>inference run -m internlm/internlm2_5-7b-chat</code></details> |
 | `InternLM3ForCausalLM` | InternLM 3 | <details><summary><code>internlm/internlm3-8b-instruct</code></summary><code>inference run -m internlm/internlm3-8b-instruct</code></details> |
 | `LLaDAModelLM` | LLaDA | <details><summary><code>GSAI-ML/LLaDA-8B-Instruct</code></summary><code>inference run -m GSAI-ML/LLaDA-8B-Instruct</code></details> |
+| `ChameleonForCausalLM` | Chameleon | <details><summary><code>facebook/chameleon-7b</code></summary><code>inference run -m facebook/chameleon-7b</code></details> |
 | `DreamModel` | Dream | <details><summary><code>Dream-org/Dream-v0-Instruct-7B</code></summary><code>inference run -m Dream-org/Dream-v0-Instruct-7B</code></details> |
 | `LLaDAMoEModel` | LLaDA-MoE | <details><summary><code>inclusionAI/LLaDA-MoE-7B-A1B-Instruct</code></summary><code>inference run -m inclusionAI/LLaDA-MoE-7B-A1B-Instruct</code></details> |
 | `RND1` | RND1 | <details><summary><code>radicalnumerics/RND1-Base-0910</code></summary><code>inference run -m radicalnumerics/RND1-Base-0910</code></details> |
@@ -142,6 +143,8 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Idefics3ForConditionalGeneration` | Idefics3, SmolVLM | <details><summary><code>HuggingFaceM4/Idefics3-8B-Llama3</code></summary><code>inference run -m HuggingFaceM4/Idefics3-8B-Llama3</code></details> |
 | `MiniCPMO` | MiniCPM-o | <details><summary><code>openbmb/MiniCPM-o-2_6</code></summary><code>inference run -m openbmb/MiniCPM-o-2_6</code></details> |
 | `MiniCPMV4_6ForConditionalGeneration` | MiniCPM-V 4.6, MiniCPM-V 4.7, MiniCPM-OCR 1.0 | <details><summary><code>openbmb/MiniCPM-V-4.7-35B-A3B</code> (MiniCPM-V-4.7-35B-A3B), <code>openbmb/MiniCPM-V-4.7-1B</code> (MiniCPM-V-4.7-1B)</summary><code>inference run -m openbmb/MiniCPM-V-4.7-35B-A3B</code><br><code>inference run -m openbmb/MiniCPM-V-4.7-1B</code></details> |
+| `LightOnOCRForConditionalGeneration` | LightOnOCR | <details><summary><code>lightonai/LightOnOCR-2-1B</code>, <code>lightonai/LightOnOCR-3-4B</code></summary><code>inference run -m lightonai/LightOnOCR-2-1B</code><br><code>inference run -m lightonai/LightOnOCR-3-4B</code></details> |
+| `JanusForConditionalGeneration` | Janus Pro | <details><summary><code>deepseek-community/Janus-Pro-1B</code>, <code>deepseek-ai/Janus-Pro-7B</code></summary><code>inference run -m deepseek-community/Janus-Pro-1B</code><br><code>inference run -m deepseek-ai/Janus-Pro-7B</code></details> |
 | `Phi4MMForCausalLM` | Phi-4-multimodal | <details><summary><code>microsoft/Phi-4-multimodal-instruct</code></summary><code>inference run -m microsoft/Phi-4-multimodal-instruct</code></details> |
 | `Phi4ForCausalLMV` | Phi-4 Reasoning Vision | <details><summary><code>microsoft/Phi-4-reasoning-vision-15B</code></summary><code>inference run -m microsoft/Phi-4-reasoning-vision-15B</code></details> |
 | `Qwen2_5_VLForConditionalGeneration` | Qwen2.5-VL | <details><summary><code>Qwen/Qwen2.5-VL-7B-Instruct</code></summary><code>inference run -m Qwen/Qwen2.5-VL-7B-Instruct</code></details> |

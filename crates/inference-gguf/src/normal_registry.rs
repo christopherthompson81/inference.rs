@@ -2,8 +2,8 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 89;
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 63;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 90;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -70,6 +70,7 @@ pub enum CanonicalGgufArchitecture {
     LladaMoe,
     Dream,
     Rnd1,
+    Chameleon,
 }
 
 impl CanonicalGgufArchitecture {
@@ -138,6 +139,7 @@ impl CanonicalGgufArchitecture {
             Self::LladaMoe => "llada-moe",
             Self::Dream => "dream",
             Self::Rnd1 => "rnd1",
+            Self::Chameleon => "chameleon",
         }
     }
 }
@@ -216,6 +218,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "llada-moe" => Ok(Self::LladaMoe),
             "dream" => Ok(Self::Dream),
             "rnd1" => Ok(Self::Rnd1),
+            "chameleon" => Ok(Self::Chameleon),
             _ => Err(NormalGgufRegistryError::UnknownArchitecture(
                 value.to_string(),
             )),
@@ -679,6 +682,7 @@ const LLADA_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Llada];
 const LLADA_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::LladaMoe];
 const DREAM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Dream];
 const RND1_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Rnd1];
+const CHAMELEON_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Chameleon];
 const EXAONE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone];
 const EXAONE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone4];
 const EXAONE_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ExaoneMoe];
@@ -1151,6 +1155,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: MOE_METADATA,
         required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Chameleon,
+        compatible_loaders: CHAMELEON_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -1768,6 +1780,11 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     NativeModelAdapter {
         loader: NormalLoaderType::Rnd1,
         architectures: &[CanonicalGgufArchitecture::Rnd1],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Chameleon,
+        architectures: &[CanonicalGgufArchitecture::Chameleon],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {

@@ -39,6 +39,7 @@ const QWEN3_VIDEO_SAMPLING: VideoFrameSampling = VideoFrameSampling::Fps {
 mod dots;
 mod dream;
 mod exaone4_5;
+mod lighton_ocr;
 mod llada_moe;
 mod minicpm_o;
 mod minicpm_v;
@@ -68,6 +69,7 @@ mod vibevoice_asr;
 pub use dots::*;
 pub use dream::*;
 pub use exaone4_5::*;
+pub use lighton_ocr::*;
 pub use llada_moe::*;
 pub use minicpm_o::*;
 pub use minicpm_v::*;
@@ -111,6 +113,7 @@ inference_nn::boxed_loaders!(
     MultimodalModelLoader:
     DotsOcrLoader,
     Exaone4_5Loader,
+    LightOnOcrLoader,
     MiniCpmOLoader,
     MiniCpmVLoader,
     MuseGlimmerLoader,

@@ -104,6 +104,7 @@ mod tiny_harness;
 mod ultravox_tiny;
 mod vibevoice_asr_tiny;
 mod vibevoice_streaming_tiny;
+mod vlm_part1_tiny;
 mod voxlingua_tiny;
 mod voxtral_chat_tiny;
 mod voxtral_tiny;

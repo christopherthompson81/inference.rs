@@ -395,6 +395,13 @@ macro_rules! normal_loader_table {
                 loader: LladaLoader,
                 feature: "models-llama",
             },
+            Chameleon {
+                cli: "chameleon",
+                hf: "ChameleonForCausalLM" | "ChameleonForConditionalGeneration",
+                model_type: "chameleon",
+                loader: ChameleonLoader,
+                feature: "models-llama",
+            },
             Dream {
                 cli: "dream",
                 hf: "DreamModel",
@@ -501,6 +508,18 @@ macro_rules! multimodal_loader_table {
                     | "MiniCPMOcrForConditionalGeneration",
                 loader: MiniCpmVLoader,
                 feature: "models-qwen",
+            },
+            LightOnOcr {
+                cli: "lighton_ocr",
+                hf: "LightOnOCRForConditionalGeneration",
+                loader: LightOnOcrLoader,
+                feature: "models-qwen",
+            },
+            JanusPro {
+                cli: "janus_pro",
+                hf: "JanusForConditionalGeneration",
+                loader: JanusProLoader,
+                feature: "models-llama",
             },
             Phi4MM { cli: "phi4mm", hf: "Phi4MMForCausalLM", loader: Phi4MMLoader, feature: "models-phi" },
             Phi4Vision { cli: "phi4_vision", hf: "Phi4ForCausalLMV", loader: Phi4VisionLoader, feature: "models-phi" },
