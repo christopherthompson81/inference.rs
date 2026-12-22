@@ -35,6 +35,7 @@ pub mod qwen3_moe;
 #[cfg(test)]
 mod qwen3_moe_tests;
 pub mod qwen3_next;
+pub mod qwen3_omni;
 #[cfg(test)]
 mod qwen3_tests;
 pub mod qwen3_vl;
@@ -61,5 +62,6 @@ inference_nn::json_config!(
     qwen3_5::config::TextConfig,
     qwen3_moe::Config,
     qwen3_next::Config,
+    qwen3_omni::config::Config,
     qwen3_vl::config::Config,
 );

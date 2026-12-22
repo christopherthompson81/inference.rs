@@ -66,6 +66,7 @@ mod qwen3_5_mtp;
 mod qwen3_5_text_tiny;
 mod qwen3_5_tool_call;
 mod qwen3_asr_tiny;
+mod qwen3_omni_tiny;
 mod qwen3_sliding_window_tiny;
 mod qwen3_tts_tiny;
 mod qwen4exp_text_tiny;

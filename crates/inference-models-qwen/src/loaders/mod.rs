@@ -52,6 +52,7 @@ mod qwen3_asr;
 mod qwen3_embedding;
 mod qwen3_moe;
 mod qwen3_next;
+mod qwen3_omni;
 mod qwen3vl;
 #[cfg(test)]
 mod sizing_tests;
@@ -73,6 +74,7 @@ pub use qwen3_asr::*;
 pub use qwen3_embedding::*;
 pub use qwen3_moe::*;
 pub use qwen3_next::*;
+pub use qwen3_omni::*;
 pub use qwen3vl::*;
 pub use vibevoice_asr::*;
 
@@ -96,6 +98,7 @@ inference_nn::boxed_loaders!(
     Qwen2_5VLLoader,
     Qwen3VLLoader,
     Qwen3VLMoELoader,
+    Qwen3OmniMoeLoader,
     Qwen3_5Loader,
     Qwen3_5MoeLoader,
     Qwen3AsrLoader,

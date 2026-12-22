@@ -319,6 +319,7 @@ macro_rules! multimodal_loader_table {
             Gemma3n { cli: "gemma3n", hf: "Gemma3nForConditionalGeneration", loader: Gemma3nLoader, feature: "models-gemma" },
             Qwen3VL { cli: "qwen3vl", hf: "Qwen3VLForConditionalGeneration", loader: Qwen3VLLoader, feature: "models-qwen" },
             Qwen3VLMoE { cli: "qwen3vlmoe", hf: "Qwen3VLMoeForConditionalGeneration", loader: Qwen3VLMoELoader, feature: "models-qwen" },
+            Qwen3OmniMoe { cli: "qwen3_omni_moe", hf: "Qwen3OmniMoeForConditionalGeneration", loader: Qwen3OmniMoeLoader, feature: "models-qwen" },
             Qwen3Asr {
                 cli: "qwen3_asr",
                 hf: "Qwen3ASRForConditionalGeneration" | "Qwen3ASRForTokenClassification",
