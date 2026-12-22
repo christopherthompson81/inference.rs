@@ -392,6 +392,22 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_k2_horizon,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Arcee,
+        build: build_dense_rms,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Apertus,
+        build: build_dense_rms,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Nanbeige,
+        build: build_dense_rms,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Jais2,
+        build: build_dense_rms,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::MiniCpm,
         build: build_seed_oss,
     },
@@ -1637,6 +1653,11 @@ fn build_k2_horizon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
     );
     Ok(JsonValue::Object(config))
+}
+
+fn build_dense_rms(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    Ok(JsonValue::Object(fields.rms_json()))
 }
 
 // llama.cpp's converter writes no bias flags; the tensors say which projections carry one
@@ -5146,11 +5167,12 @@ mod tests {
         };
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{
-            chameleon, internlm, llada, llama, minicpm, mistral, mixtral, smollm3,
+            apertus, arcee, chameleon, internlm, llada, llama, minicpm, mistral, mixtral, nanbeige,
+            smollm3,
         };
         pub use inference_models_other::{
             afmoe, bailing_moe, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss,
-            hunyuan_v1_dense, hunyuan_v1_moe, k2_horizon, mimo_v2, minimax_01, minimax_m2,
+            hunyuan_v1_dense, hunyuan_v1_moe, jais2, k2_horizon, mimo_v2, minimax_01, minimax_m2,
             minimax_m3, olmo, seed_oss, smallthinker, spark2_5, starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
@@ -6038,6 +6060,18 @@ mod tests {
                 config,
                 models::k2_horizon::K2HorizonConfig::from_json,
             ),
+            NormalLoaderType::Arcee => {
+                assert_deserializes(loader, config, models::arcee::ArceeConfig::from_json)
+            }
+            NormalLoaderType::Apertus => {
+                assert_deserializes(loader, config, models::apertus::ApertusConfig::from_json)
+            }
+            NormalLoaderType::Nanbeige => {
+                assert_deserializes(loader, config, models::nanbeige::NanbeigeConfig::from_json)
+            }
+            NormalLoaderType::Jais2 => {
+                assert_deserializes(loader, config, models::jais2::Jais2Config::from_json)
+            }
             NormalLoaderType::MiniCpm | NormalLoaderType::MiniCpm3 => {
                 assert_deserializes(loader, config, models::minicpm::MiniCpmConfig::from_json)
             }

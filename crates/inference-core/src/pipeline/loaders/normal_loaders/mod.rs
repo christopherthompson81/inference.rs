@@ -69,16 +69,18 @@ pub use inference_models_deepseek::loaders::{
 pub use inference_models_gemma::loaders::{Gemma2Loader, GemmaLoader};
 #[cfg(feature = "models-llama")]
 pub use inference_models_llama::loaders::{
-    ChameleonLoader, InternLm2Loader, InternLm3Loader, LladaLoader, LlamaLoader, MiniCpm3Loader,
-    MiniCpmLoader, MistralLoader, MixtralLoader, SmolLm3Loader,
+    ApertusLoader, ArceeLoader, ChameleonLoader, InternLm2Loader, InternLm3Loader, LladaLoader,
+    LlamaLoader, MiniCpm3Loader, MiniCpmLoader, MistralLoader, MixtralLoader, NanbeigeLoader,
+    SmolLm3Loader,
 };
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
     AfmoeLoader, BailingMoeLoader, BailingMoeV2Loader, Cohere2Loader, CohereLoader, Ernie4_5Loader,
     Ernie4_5MoeLoader, Exaone4Loader, ExaoneLoader, ExaoneMoeLoader, GptOssLoader,
-    HunYuanDenseV1Loader, HunYuanMoEV1Loader, K2HorizonLoader, MimoV2Loader, Minimax01Loader,
-    MinimaxM2Loader, MinimaxM3Loader, Olmo2Loader, OlmoLoader, OlmoeLoader, SarvamMoeLoader,
-    SeedOssLoader, SmallThinkerLoader, Spark2_5Loader, Starcoder2Loader, Step3p5Loader, T5Loader,
+    HunYuanDenseV1Loader, HunYuanMoEV1Loader, Jais2Loader, K2HorizonLoader, MimoV2Loader,
+    Minimax01Loader, MinimaxM2Loader, MinimaxM3Loader, Olmo2Loader, OlmoLoader, OlmoeLoader,
+    SarvamMoeLoader, SeedOssLoader, SmallThinkerLoader, Spark2_5Loader, Starcoder2Loader,
+    Step3p5Loader, T5Loader,
 };
 #[cfg(feature = "models-phi")]
 pub use inference_models_phi::loaders::{Phi2Loader, Phi3_5MoELoader, Phi3Loader};

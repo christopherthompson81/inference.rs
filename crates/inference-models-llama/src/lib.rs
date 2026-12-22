@@ -7,6 +7,8 @@ use inference_nn::{
     masked_diffusion, media_inputs, model, moe, ops, paged_attention, speculative, utils, vision,
 };
 
+pub mod apertus;
+pub mod arcee;
 pub mod chameleon;
 pub mod cogvlm;
 #[cfg(test)]
@@ -35,6 +37,7 @@ pub mod mixtral;
 #[cfg(test)]
 mod mixtral_tests;
 pub mod mllama;
+pub mod nanbeige;
 pub mod quantized_llama;
 pub mod sarashina2_vision;
 pub mod smollm3;
@@ -43,6 +46,8 @@ pub mod voxtral;
 pub mod voxtral_chat;
 
 inference_nn::json_config!(
+    apertus::ApertusConfig,
+    arcee::ArceeConfig,
     chameleon::ChameleonConfig,
     cogvlm::CogVlmConfig,
     glm_asr::GlmAsrConfig,
@@ -60,6 +65,7 @@ inference_nn::json_config!(
     mistral::Config,
     mixtral::Config,
     mllama::config::MLlamaConfig,
+    nanbeige::NanbeigeConfig,
     sarashina2_vision::Sarashina2VisionConfig,
     smollm3::Config,
     ultravox::UltravoxConfig,

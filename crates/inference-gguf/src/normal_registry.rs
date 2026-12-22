@@ -2,8 +2,8 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 95;
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 71;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 99;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 75;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -78,6 +78,10 @@ pub enum CanonicalGgufArchitecture {
     SmallThinker,
     GroveMoe,
     K2Horizon,
+    Arcee,
+    Apertus,
+    Nanbeige,
+    Jais2,
 }
 
 impl CanonicalGgufArchitecture {
@@ -154,6 +158,10 @@ impl CanonicalGgufArchitecture {
             Self::SmallThinker => "smallthinker",
             Self::GroveMoe => "grovemoe",
             Self::K2Horizon => "k2-horizon",
+            Self::Arcee => "arcee",
+            Self::Apertus => "apertus",
+            Self::Nanbeige => "nanbeige",
+            Self::Jais2 => "jais2",
         }
     }
 }
@@ -240,6 +248,10 @@ impl FromStr for CanonicalGgufArchitecture {
             "smallthinker" => Ok(Self::SmallThinker),
             "grovemoe" => Ok(Self::GroveMoe),
             "k2-horizon" => Ok(Self::K2Horizon),
+            "arcee" => Ok(Self::Arcee),
+            "apertus" => Ok(Self::Apertus),
+            "nanbeige" => Ok(Self::Nanbeige),
+            "jais2" => Ok(Self::Jais2),
             _ => Err(NormalGgufRegistryError::UnknownArchitecture(
                 value.to_string(),
             )),
@@ -709,6 +721,10 @@ const SPARK2_5_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Spark2_5];
 const SMALLTHINKER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SmallThinker];
 const GROVEMOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GroveMoe];
 const K2_HORIZON_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::K2Horizon];
+const ARCEE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Arcee];
+const APERTUS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Apertus];
+const NANBEIGE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Nanbeige];
+const JAIS2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Jais2];
 const EXAONE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone];
 const EXAONE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone4];
 const EXAONE_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ExaoneMoe];
@@ -1245,6 +1261,38 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: MOE_METADATA,
         required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Arcee,
+        compatible_loaders: ARCEE_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Apertus,
+        compatible_loaders: APERTUS_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Nanbeige,
+        compatible_loaders: NANBEIGE_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Jais2,
+        compatible_loaders: JAIS2_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -1896,6 +1944,26 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     NativeModelAdapter {
         loader: NormalLoaderType::K2Horizon,
         architectures: &[CanonicalGgufArchitecture::K2Horizon],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Arcee,
+        architectures: &[CanonicalGgufArchitecture::Arcee],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Apertus,
+        architectures: &[CanonicalGgufArchitecture::Apertus],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Nanbeige,
+        architectures: &[CanonicalGgufArchitecture::Nanbeige],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Jais2,
+        architectures: &[CanonicalGgufArchitecture::Jais2],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {

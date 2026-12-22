@@ -25,6 +25,7 @@ mod hunyuan_rope;
 pub mod hunyuan_v1_dense;
 pub mod hunyuan_v1_moe;
 pub mod hunyuan_vl;
+pub mod jais2;
 pub mod jina_v3;
 pub mod k2_horizon;
 pub mod loaders;
@@ -66,6 +67,7 @@ inference_nn::json_config!(
     hunyuan_v1_dense::Config,
     hunyuan_v1_moe::Config,
     hunyuan_vl::HunYuanVLConfig,
+    jais2::Jais2Config,
     jina_v3::Config,
     k2_horizon::K2HorizonConfig,
     mimo_v2::MimoV2Config,
