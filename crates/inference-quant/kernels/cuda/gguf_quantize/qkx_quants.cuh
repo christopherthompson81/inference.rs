@@ -25,14 +25,14 @@ static __device__ __forceinline__ double qkx_gain(double s, double m, double sum
 
 // ik_llama.cpp's make_qkx3_quants(NMAX, x, w): a min and scale over levels 0..NMAX, searched over QKX3's scales, then
 // single levels moved while the fit gains; returns the scale, the min into `min_out` (as the CPU's negated second)
-template <int NMAX>
+template <int NMAX, int N = BLOCK>
 static __device__ float qkx3(const float* x, const float* w, uint8_t* l, float* min_out) {
-    uint8_t laux[BLOCK];
+    uint8_t laux[N];
     float min = x[0], max = x[0];
     double sum_w = (double)w[0];
     double sum_x = __dmul_rn(sum_w, (double)x[0]);
     double sum_x2 = __dmul_rn(__dmul_rn(sum_w, (double)x[0]), (double)x[0]);
-    for (int i = 1; i < BLOCK; ++i) {
+    for (int i = 1; i < N; ++i) {
         min = fminf(min, x[i]);
         max = fmaxf(max, x[i]);
         const double wi = (double)w[i];
@@ -43,14 +43,14 @@ static __device__ float qkx3(const float* x, const float* w, uint8_t* l, float* 
     }
     if (min > 0.0f) min = 0.0f;
     if (__fsub_rn(max, min) < QKX_FLAT_RANGE) {
-        for (int i = 0; i < BLOCK; ++i) l[i] = 0;
+        for (int i = 0; i < N; ++i) l[i] = 0;
         *min_out = min;
         return 0.0f;
     }
     float iscale = __fdiv_rn((float)NMAX, __fsub_rn(max, min));
     float scale = __fdiv_rn(1.0f, iscale);
     double best_mad = 0.0;
-    for (int i = 0; i < BLOCK; ++i) {
+    for (int i = 0; i < N; ++i) {
         int li = nearest_int_fma(iscale, __fsub_rn(x[i], min));
         li = li < 0 ? 0 : (li > NMAX ? NMAX : li);
         l[i] = (uint8_t)li;
@@ -60,7 +60,7 @@ static __device__ float qkx3(const float* x, const float* w, uint8_t* l, float* 
     for (int is = 0; is <= QKX3_NSTEP; ++is) {
         iscale = __fdiv_rn(__fadd_rn(__fmaf_rn(QKX3_RDELTA, (float)is, QKX3_RMIN), (float)NMAX), __fsub_rn(max, min));
         double sum_l = 0.0, sum_l2 = 0.0, sum_xl = 0.0;
-        for (int i = 0; i < BLOCK; ++i) {
+        for (int i = 0; i < N; ++i) {
             int li = nearest_int_fma(iscale, __fsub_rn(x[i], min));
             li = li < 0 ? 0 : (li > NMAX ? NMAX : li);
             laux[i] = (uint8_t)li;
@@ -83,7 +83,7 @@ static __device__ float qkx3(const float* x, const float* w, uint8_t* l, float* 
             m = __fma_rn(__dmul_rn(this_scale, this_scale), sum_l2, m);
             m = __fma_rn(__dmul_rn(this_min, this_min), sum_w, m);
             if (m < best_mad) {
-                for (int i = 0; i < BLOCK; ++i) l[i] = laux[i];
+                for (int i = 0; i < N; ++i) l[i] = laux[i];
                 best_mad = m;
                 scale = (float)this_scale;
                 min = (float)this_min;
@@ -91,7 +91,7 @@ static __device__ float qkx3(const float* x, const float* w, uint8_t* l, float* 
         }
     }
     double sum_l = 0.0, sum_l2 = 0.0, sum_xl = 0.0;
-    for (int i = 0; i < BLOCK; ++i) {
+    for (int i = 0; i < N; ++i) {
         const double li = (double)l[i];
         const double wl = __dmul_rn((double)w[i], li);
         sum_l = __dadd_rn(sum_l, wl);
@@ -100,10 +100,10 @@ static __device__ float qkx3(const float* x, const float* w, uint8_t* l, float* 
     }
     double best = qkx_gain((double)scale, (double)min, sum_l, sum_l2, sum_xl, sum_x, sum_w);
     int last_j = -1, last_dir = 0;
-    for (int step = 0; step < NMAX * BLOCK; ++step) {
+    for (int step = 0; step < NMAX * N; ++step) {
         float gmax = 0.0f;
         int best_j = -1, dir = 0;
-        for (int j = 0; j < BLOCK; ++j) {
+        for (int j = 0; j < N; ++j) {
             const float g = __fsub_rn(__fmaf_rn(-scale, (float)l[j], x[j]), min);
             if (g > 0.0f && (int)l[j] < NMAX && g > gmax) {
                 gmax = g;
