@@ -1228,3 +1228,30 @@ pub(crate) fn run_transformers_reference<T: serde::de::DeserializeOwned>(
     );
     Ok(serde_json::from_slice(&output.stdout)?)
 }
+
+pub(crate) fn zeros(
+    shape: &[usize],
+    device: &inference_tensor::Device,
+) -> inference_tensor::Tensor {
+    inference_tensor::Tensor::zeros(shape, inference_tensor::DType::F32, device).unwrap()
+}
+
+pub(crate) fn ones(shape: &[usize], device: &inference_tensor::Device) -> inference_tensor::Tensor {
+    inference_tensor::Tensor::ones(shape, inference_tensor::DType::F32, device).unwrap()
+}
+
+pub(crate) fn loading_meta(
+    device: &inference_tensor::Device,
+) -> inference_nn::model::NormalLoadingMetadata {
+    inference_nn::model::NormalLoadingMetadata {
+        paged_kv: None,
+        mapper: Box::new(inference_nn::device_map::DummyDeviceMapper {
+            nm_device: device.clone(),
+        }),
+        loading_isq: false,
+        real_device: device.clone(),
+        multi_progress: std::sync::Arc::new(indicatif::MultiProgress::new()),
+        matformer_slicing_config: None,
+        rope_pairing: None,
+    }
+}
