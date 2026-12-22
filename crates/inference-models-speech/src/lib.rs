@@ -12,6 +12,7 @@ pub mod diarization;
 pub mod ecapa;
 pub mod kokoro;
 pub mod nemo;
+pub mod omnivoice;
 pub mod parakeet;
 pub mod pocket_tts;
 pub mod qwen3_tts;
@@ -49,6 +50,9 @@ pub enum SpeechGenerationConfig {
         max_frames: usize,
         lsd_steps: usize,
     },
+    OmniVoice {
+        sampling: omnivoice::OmniVoiceSampling,
+    },
 }
 
 impl SpeechGenerationConfig {
@@ -70,6 +74,12 @@ impl SpeechGenerationConfig {
         Self::PocketTts {
             max_frames: 100,
             lsd_steps: 4,
+        }
+    }
+
+    pub fn omnivoice_default() -> Self {
+        Self::OmniVoice {
+            sampling: omnivoice::OmniVoiceSampling::default(),
         }
     }
 
