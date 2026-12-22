@@ -441,6 +441,7 @@ macro_rules! multimodal_loader_table {
                 loader: GraniteSpeechLoader, feature: "models-ssm",
             },
             Lfm2Vl { cli: "lfm2vl" | "lfm2_vl", hf: "Lfm2VlForConditionalGeneration", loader: Lfm2VlLoader, feature: "models-ssm" },
+            Lfm2Audio { cli: "lfm2_audio", hf: "Lfm2AudioForConditionalGeneration", loader: Lfm2AudioLoader, feature: "models-ssm" },
             DeepSeekV4Vl { cli: "deepseek_v4_vl", hf: "DeepseekV4ForCausalLM", loader: DeepSeekV4VlLoader, feature: "models-deepseek" },
             KimiK3Vl { cli: "kimi_k3_vl", hf: "KimiK3ForConditionalGeneration", loader: KimiK3VlLoader, feature: "models-deepseek" },
             Inkling2Vl { cli: "inkling2_vl", hf: "Inkling2LoopForConditionalGeneration", loader: Inkling2VlLoader, feature: "models-ssm" },

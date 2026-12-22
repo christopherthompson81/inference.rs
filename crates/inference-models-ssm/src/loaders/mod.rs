@@ -28,6 +28,7 @@ mod inkling2;
 mod inkling2_vl;
 mod jamba;
 mod lfm2;
+mod lfm2_audio;
 mod lfm2_bidirectional;
 mod lfm2_decision;
 mod lfm2vl;
@@ -48,6 +49,7 @@ pub use inkling2::*;
 pub use inkling2_vl::*;
 pub use jamba::*;
 pub use lfm2::*;
+pub use lfm2_audio::*;
 pub use lfm2_bidirectional::*;
 pub use lfm2_decision::*;
 pub use lfm2vl::*;
@@ -80,6 +82,7 @@ inference_nn::boxed_loaders!(
     Granite4VisionLoader,
     GraniteSpeechLoader,
     Inkling2VlLoader,
+    Lfm2AudioLoader,
     Lfm2VlLoader,
     NemotronOmniLoader,
     NemotronTranscribeLoader,

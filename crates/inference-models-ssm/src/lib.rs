@@ -19,6 +19,7 @@ pub mod inkling2_vl;
 pub use inkling2_official::OfficialTensors as Inkling2OfficialTensors;
 pub mod jamba;
 pub mod lfm2;
+pub mod lfm2_audio;
 pub mod lfm2_bidirectional;
 pub mod lfm2_decision;
 pub mod lfm2_vl;
@@ -41,6 +42,7 @@ inference_nn::json_config!(
     inkling2::Config,
     jamba::Config,
     lfm2::Config,
+    lfm2_audio::Lfm2AudioConfig,
     lfm2_bidirectional::Lfm2BidirectionalConfig,
     lfm2_vl::config::Config,
     mamba::Config,

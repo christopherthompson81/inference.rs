@@ -65,6 +65,8 @@ pub(crate) mod kimi_k3;
 #[cfg(feature = "models-deepseek")]
 pub(crate) mod kimi_vl;
 #[cfg(feature = "models-ssm")]
+pub(crate) mod lfm2_audio;
+#[cfg(feature = "models-ssm")]
 pub(crate) mod lfm2_vl;
 #[cfg(feature = "models-llama")]
 pub(crate) mod llama4;

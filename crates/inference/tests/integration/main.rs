@@ -52,6 +52,7 @@ mod kimi_k3_vl_tiny;
 mod kimi_linear_tiny;
 mod kimi_vl_tiny;
 mod kokoro_tiny;
+mod lfm2_audio_tiny;
 mod lfm2_bidirectional_tiny;
 mod llama_head_dim_tiny;
 mod llama_tiny;
