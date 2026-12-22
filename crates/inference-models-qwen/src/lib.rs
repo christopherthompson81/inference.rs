@@ -4,11 +4,12 @@
 
 use inference_nn::{
     amoe, attention, audio, cuda, decoder, device_map, embedding, gdn, kv_cache, layers,
-    media_inputs, model, moe, ops, paged_attention, speculative, utils, vision,
+    masked_diffusion, media_inputs, model, moe, ops, paged_attention, speculative, utils, vision,
 };
 use inference_nn::{get_mut_arcmutex, serde_default_fn};
 
 pub mod dots;
+pub mod dream;
 pub mod exaone4_5;
 pub mod loaders;
 pub mod minicpm_v;
@@ -52,6 +53,7 @@ pub mod vibevoice_asr;
 inference_nn::json_config!(
     dots::Dots1Config,
     dots::ocr::DotsOcrConfig,
+    dream::DreamConfig,
     minicpmo::config::MiniCpmOConfig,
     minicpm_v::config::MiniCpmVConfig,
     muse_glimmer::config::Config,

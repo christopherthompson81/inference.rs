@@ -2320,6 +2320,32 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         }
     }
 
+    /// Bidirectional uncached full-sequence logits `[bs, seq_len, vocab]` for masked-diffusion denoising.
+    pub fn forward_bidirectional(&self, input_ids: &Tensor) -> Result<Tensor> {
+        let xs = self.stack.embed(input_ids)?;
+        let (b_sz, seq_len) = input_ids.dims2()?;
+        let offsets = vec![0usize; b_sz];
+        let context_lens = vec![(0usize, seq_len); b_sz];
+        let position_ids = vec![seq_len; b_sz];
+        let flash = FlashParams::empty(false);
+        let masks = LayerMasks::new(
+            Some(DeviceMappedMask::new(
+                AttentionMask::None,
+                &*self.stack.mapper,
+            )?),
+            None,
+            Some(flash.clone()),
+        );
+        let mut ctx =
+            ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash);
+        let hidden = self.stack.forward(xs, &masks, None, &mut ctx)?;
+        let logits = self.lm_head.forward(&hidden)?;
+        match self.final_logit_softcap {
+            Some(cap) => inference_quant::softcap(&logits, cap)?.to_dtype(logits.dtype()),
+            None => Ok(logits),
+        }
+    }
+
     /// The tensors ISQ leaves alone, under `uvb_m`, the stack's prefix.
     pub fn residual_tensors_m(&self, uvb_m: UnVarBuilder) -> Vec<(String, Tensor)> {
         self.stack.residual_uvb(&uvb_m, false);

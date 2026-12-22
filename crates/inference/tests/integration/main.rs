@@ -60,6 +60,7 @@ mod llama_tiny;
 mod llava_tiny;
 mod local_attention_tiny;
 mod mamba_tiny;
+mod masked_diffusion_tiny;
 mod meralion2_tiny;
 mod mimo_v2_tiny;
 mod minicpm_tiny;

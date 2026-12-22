@@ -430,6 +430,14 @@ impl NormalLoader {
             paths.get_weight_filenames(),
         );
 
+        if model.is_block_diffusion()
+            && let Some(raw) = paths
+                .get_gen_conf_filename()
+                .and_then(|f| std::fs::read_to_string(f).ok())
+        {
+            model.configure_block_diffusion(&raw);
+        }
+
         let core = DecoderCore::new(DecoderCoreArgs {
             config_overrides: self.config.hf_config_overrides.clone(),
             model: LoadedModelView {
@@ -442,7 +450,7 @@ impl NormalLoader {
                 max_seq_len: model.max_seq_len(),
                 sliding_window: model.config().sliding_window,
                 window_keeps_prompt: false,
-                block_diffusion: false,
+                block_diffusion: model.is_block_diffusion(),
             },
             tokenizer,
             chat_template,

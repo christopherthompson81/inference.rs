@@ -171,6 +171,19 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn bidirectional_prompt(&self) -> bool {
         false
     }
+    /// When true, `forward` returns committed block token ids as a u32 tensor
+    /// `[bs, block_len]` rather than logits.
+    fn is_block_diffusion(&self) -> bool {
+        false
+    }
+    /// Hand the model the checkpoint's raw `generation_config.json` (the source of truth
+    /// for denoising parameters). No-op for other models.
+    fn configure_block_diffusion(&self, _generation_config_json: &str) {}
+    /// Time the last forward spent in the denoising loop (vs encoding); lets the engine
+    /// book that share as completion time rather than prompt time.
+    fn take_block_denoise_time(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// A joint decision head's option scores over a prompt's normed hidden states (clef).
     fn joint_decision(
         &self,

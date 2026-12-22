@@ -256,6 +256,20 @@ impl DecoderModel {
         }
     }
 
+    fn is_block_diffusion(&self) -> bool {
+        match self {
+            Self::Text(model) => model.is_block_diffusion(),
+            Self::Multimodal(model) => model.is_block_diffusion(),
+        }
+    }
+
+    fn take_block_denoise_time(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Text(model) => model.take_block_denoise_time(),
+            Self::Multimodal(model) => model.take_block_denoise_time(),
+        }
+    }
+
     fn amoe(&self) -> &dyn AnyMoeBaseModelMixin {
         match self {
             Self::Text(model) => &**model,
@@ -1945,16 +1959,13 @@ impl Pipeline for DecoderPipeline {
                 graph_event.success();
             }
             let logits = eager_result?;
-            if let Some(model) = self.model.multimodal()
-                && model.is_block_diffusion()
-                && !return_raw_logits
-            {
+            if self.model.is_block_diffusion() && !return_raw_logits {
                 return Ok(ForwardStepResult::eager(
                     ForwardInputsResult::BlockGeneration {
                         token_blocks: logits
                             .to_dtype(inference_tensor::DType::U32)?
                             .to_vec2::<u32>()?,
-                        denoise_time: model.take_block_denoise_time().unwrap_or_default(),
+                        denoise_time: self.model.take_block_denoise_time().unwrap_or_default(),
                     },
                 ));
             }
