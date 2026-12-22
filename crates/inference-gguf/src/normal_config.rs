@@ -397,7 +397,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Apertus,
-        build: build_dense_rms,
+        build: build_apertus,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Nanbeige,
@@ -998,6 +998,19 @@ impl<'a> MetadataView<'a> {
             .transpose()
     }
 
+    fn optional_raw_f64_values(&self, key: &str) -> SynthesisResult<Option<Vec<f64>>> {
+        self.metadata
+            .get(key)
+            .map(|value| {
+                values_f64(value).ok_or_else(|| {
+                    NormalConfigSynthesisError::new(format!(
+                        "GGUF metadata `{key}` must be a floating-point number or array"
+                    ))
+                })
+            })
+            .transpose()
+    }
+
     fn optional_string(&self, suffix: &str) -> SynthesisResult<Option<&str>> {
         let key = self.key(suffix);
         self.value(suffix)
@@ -1397,6 +1410,13 @@ fn value_f64(value: &GgufValue) -> Option<f64> {
     }
 }
 
+fn values_f64(value: &GgufValue) -> Option<Vec<f64>> {
+    match value {
+        GgufValue::Array(values) => values.iter().map(value_f64).collect(),
+        _ => value_f64(value).map(|value| vec![value]),
+    }
+}
+
 fn usize_to_u32(value: usize) -> Result<u32, TryFromIntError> {
     u32::try_from(value)
 }
@@ -1686,6 +1706,22 @@ fn build_k2_horizon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_dense_rms(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     Ok(JsonValue::Object(fields.rms_json()))
+}
+
+fn build_apertus(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    for (gguf_key, cfg_key) in [
+        ("xielu.alpha_n", "xielu_alpha_n"),
+        ("xielu.alpha_p", "xielu_alpha_p"),
+        ("xielu.beta", "xielu_beta"),
+        ("xielu.eps", "xielu_eps"),
+    ] {
+        if let Some(vals) = metadata.optional_raw_f64_values(gguf_key)? {
+            config.insert(cfg_key.into(), json!(vals));
+        }
+    }
+    Ok(JsonValue::Object(config))
 }
 
 fn build_nanbeige(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -7062,5 +7098,54 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("text_config"));
+    }
+
+    #[test]
+    fn apertus_gguf_reads_top_level_xielu_arrays() {
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "general.architecture".into(),
+            GgufValue::String("apertus".into()),
+        );
+        metadata.insert("apertus.block_count".into(), GgufValue::U32(2));
+        metadata.insert("apertus.context_length".into(), GgufValue::U32(64));
+        metadata.insert("apertus.embedding_length".into(), GgufValue::U32(16));
+        metadata.insert("apertus.feed_forward_length".into(), GgufValue::U32(32));
+        metadata.insert("apertus.attention.head_count".into(), GgufValue::U32(2));
+        metadata.insert("apertus.attention.head_count_kv".into(), GgufValue::U32(1));
+        metadata.insert("apertus.vocab_size".into(), GgufValue::U32(64));
+        metadata.insert(
+            "apertus.attention.layer_norm_rms_epsilon".into(),
+            GgufValue::F32(1e-5),
+        );
+        metadata.insert(
+            "apertus.rope.freq_base".into(),
+            GgufValue::F32(12_000_000.0),
+        );
+        metadata.insert(
+            "xielu.alpha_n".into(),
+            GgufValue::Array(vec![GgufValue::F32(-0.5), GgufValue::F32(1.25)]),
+        );
+        metadata.insert(
+            "xielu.alpha_p".into(),
+            GgufValue::Array(vec![GgufValue::F32(0.75), GgufValue::F32(2.0)]),
+        );
+        metadata.insert(
+            "xielu.beta".into(),
+            GgufValue::Array(vec![GgufValue::F32(0.5), GgufValue::F32(0.5)]),
+        );
+        metadata.insert(
+            "xielu.eps".into(),
+            GgufValue::Array(vec![GgufValue::F32(-1e-6), GgufValue::F32(-1e-6)]),
+        );
+
+        let tensors = vec!["token_embd.weight".to_string(), "output.weight".to_string()];
+        let synthesized =
+            synthesize_normal_config(&NormalLoaderType::Apertus, &metadata, &tensors).unwrap();
+        let cfg = models::apertus::ApertusConfig::from_json(&synthesized).unwrap();
+        assert_eq!(cfg.xielu_alpha_n.as_deref(), Some(&[-0.5, 1.25][..]));
+        assert_eq!(cfg.xielu_alpha_p.as_deref(), Some(&[0.75, 2.0][..]));
+        assert_eq!(cfg.xielu_beta.as_deref(), Some(&[0.5, 0.5][..]));
+        assert_eq!(cfg.xielu_eps.as_deref().map(<[_]>::len), Some(2));
     }
 }
