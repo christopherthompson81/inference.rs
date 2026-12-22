@@ -6,6 +6,7 @@ use std::sync::Arc;
 use inference_nn::{attention, layers, ops, utils as nn_utils};
 
 mod bs1770;
+pub mod chatterbox;
 pub mod cohere_asr;
 mod dia;
 pub mod diarization;
@@ -53,6 +54,9 @@ pub enum SpeechGenerationConfig {
     OmniVoice {
         sampling: omnivoice::OmniVoiceSampling,
     },
+    Chatterbox {
+        sampling: chatterbox::ChatterboxSampling,
+    },
 }
 
 impl SpeechGenerationConfig {
@@ -80,6 +84,12 @@ impl SpeechGenerationConfig {
     pub fn omnivoice_default() -> Self {
         Self::OmniVoice {
             sampling: omnivoice::OmniVoiceSampling::default(),
+        }
+    }
+
+    pub fn chatterbox_default() -> Self {
+        Self::Chatterbox {
+            sampling: chatterbox::ChatterboxSampling::default(),
         }
     }
 

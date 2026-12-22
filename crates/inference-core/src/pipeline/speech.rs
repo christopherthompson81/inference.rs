@@ -20,6 +20,7 @@ use futures::future::BoxFuture;
 use hf_hub::{Repo, RepoType};
 use indexmap::IndexMap;
 use inference_gguf::audiocpp::AudioCppGguf;
+use inference_models_speech::chatterbox::{ChatterboxConfig, ChatterboxModel};
 use inference_models_speech::kokoro::{GGUF_EXTENSION, KokoroConfig, KokoroTts, is_kokoro_gguf};
 use inference_models_speech::omnivoice::{
     OmniVoiceConfig, OmniVoiceModel, OmniVoiceRequest, rms as omnivoice_rms,
@@ -66,6 +67,8 @@ pub enum SpeechLoaderType {
     PocketTts,
     #[serde(rename = "omnivoice")]
     OmniVoice,
+    #[serde(rename = "chatterbox")]
+    Chatterbox,
 }
 
 impl FromStr for SpeechLoaderType {
@@ -77,8 +80,9 @@ impl FromStr for SpeechLoaderType {
             "qwen3_tts" => Ok(Self::Qwen3Tts),
             "pocket_tts" | "pockettts" => Ok(Self::PocketTts),
             "omnivoice" => Ok(Self::OmniVoice),
+            "chatterbox" => Ok(Self::Chatterbox),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`."
+                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`."
             )),
         }
     }
@@ -219,6 +223,7 @@ enum SpeechModel {
     Qwen3Tts(Box<Qwen3Tts>),
     PocketTts(Box<PocketTtsModel>),
     OmniVoice(Box<OmniVoiceModel>),
+    Chatterbox(Box<ChatterboxModel>),
 }
 
 pub struct SpeechPipeline {
@@ -586,6 +591,32 @@ impl Loader for SpeechLoader {
             ))));
         }
 
+        if arch == SpeechLoaderType::Chatterbox {
+            let config_str = std::fs::read_to_string(&paths.config)?;
+            let cfg: ChatterboxConfig = serde_json::from_str(&config_str)?;
+            let vb = from_mmaped_safetensors(
+                paths.get_weight_filenames().to_vec(),
+                Some(inference_tensor::DType::F32),
+                device,
+                Vec::new(),
+                false,
+                None,
+                |_| false,
+                Arc::new(|_| DeviceForLoadTensor::Base),
+            )?;
+            let model = ChatterboxModel::load(&cfg, vb, device)?;
+            return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
+                self.model_id.clone(),
+                SpeechModel::Chatterbox(Box::new(model)),
+                inference_tensor::DType::F32,
+                match self.cfg {
+                    None => SpeechGenerationConfig::chatterbox_default(),
+                    Some(cfg @ SpeechGenerationConfig::Chatterbox { .. }) => cfg,
+                    Some(cfg) => anyhow::bail!("a Chatterbox model was given {cfg:?}"),
+                },
+            ))));
+        }
+
         inference_quant::set_immediate_isq(
             in_situ_quant,
             vec![Regex::new(".*")?],
@@ -824,6 +855,7 @@ impl MetadataMixin for SpeechPipeline {
             SpeechModel::Qwen3Tts(model) => model.device().clone(),
             SpeechModel::PocketTts(model) => model.device().clone(),
             SpeechModel::OmniVoice(model) => model.device().clone(),
+            SpeechModel::Chatterbox(model) => model.device().clone(),
         }
     }
     fn get_metadata(&self) -> Arc<GeneralMetadata> {
@@ -925,6 +957,28 @@ impl Pipeline for SpeechPipeline {
                 (SpeechModel::OmniVoice(_), _) => {
                     inference_tensor::bail!("OmniVoice was given another model's speech config")
                 }
+                (
+                    SpeechModel::Chatterbox(model),
+                    SpeechGenerationConfig::Chatterbox { sampling },
+                ) => {
+                    let pcm = model.synthesize(
+                        prompt,
+                        None,
+                        None,
+                        None,
+                        &sampling,
+                        options.seed.unwrap_or_else(rand::random),
+                    )?;
+                    inference_models_speech::SpeechGenerationOutput {
+                        pcm: Arc::new(pcm),
+                        rate: model.config().s3gen.sample_rate,
+                        channels: 1,
+                        words: None,
+                    }
+                }
+                (SpeechModel::Chatterbox(_), _) => {
+                    inference_tensor::bail!("Chatterbox was given another model's speech config")
+                }
             });
         }
 
@@ -960,6 +1014,7 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::Qwen3Tts(model) => model.validate(options).map_err(|err| err.to_string()),
             SpeechModel::PocketTts(_) => Ok(()),
             SpeechModel::OmniVoice(_) => Ok(()),
+            SpeechModel::Chatterbox(_) => Ok(()),
         }
     }
 
