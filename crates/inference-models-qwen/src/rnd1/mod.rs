@@ -24,6 +24,8 @@ pub struct Rnd1Config {
     pub qwen3_moe: qwen3_moe::Config,
     #[serde(default = "default_mask_token_id")]
     pub mask_token_id: u32,
+    #[serde(default)]
+    pub shift_logits: Option<bool>,
 }
 
 impl Rnd1Config {
@@ -59,7 +61,7 @@ impl Rnd1Model {
             lm,
             MaskedDiffusionSpec {
                 mask_token_id: cfg.mask_token_id,
-                shift_logits: false,
+                shift_logits: cfg.shift_logits.unwrap_or(false),
             },
         )))
     }

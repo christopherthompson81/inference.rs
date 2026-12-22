@@ -24,6 +24,8 @@ pub struct DreamConfig {
     pub qwen2: qwen2::Config,
     #[serde(default = "default_mask_token_id")]
     pub mask_token_id: u32,
+    #[serde(default)]
+    pub shift_logits: Option<bool>,
 }
 
 impl DreamConfig {
@@ -54,7 +56,7 @@ impl DreamModel {
             lm,
             MaskedDiffusionSpec {
                 mask_token_id: cfg.mask_token_id,
-                shift_logits: true,
+                shift_logits: cfg.shift_logits.unwrap_or(true),
             },
         )))
     }
