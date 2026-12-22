@@ -306,16 +306,26 @@ impl InternLm2Model {
         })
     }
 
-    pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        let mut xs = self
-            .tok_embeddings
-            .embedding_forward(input_ids, self.dtype)?;
+    pub fn get_input_embeddings(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.tok_embeddings.embedding_forward(input_ids, self.dtype)
+    }
+
+    pub fn forward_embeds(
+        &self,
+        mut xs: Tensor,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
         for layer in &self.layers {
             xs = layer.forward(&xs)?;
         }
         let xs = self.norm.forward(&xs)?;
         let xs = ctx.logits(&xs)?;
         ctx.lm_head(&*self.output, &xs)
+    }
+
+    pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        let xs = self.get_input_embeddings(input_ids)?;
+        self.forward_embeds(xs, ctx)
     }
 }
 

@@ -58,6 +58,8 @@ pub(crate) mod idefics2;
 pub(crate) mod idefics3;
 #[cfg(feature = "models-ssm")]
 pub(crate) mod inkling2;
+#[cfg(feature = "models-llama")]
+pub(crate) mod internvl;
 #[cfg(feature = "models-deepseek")]
 pub(crate) mod kimi_k3;
 #[cfg(feature = "models-deepseek")]

@@ -621,6 +621,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("HuggingFaceM4/Idefics3-8B-Llama3")],
             },
+            Self::InternVl => ArchMetadata {
+                families: &["InternVL 2.5", "InternVL 3", "InternVL 3.5"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("OpenGVLab/InternVL3_5-8B")],
+            },
             Self::MiniCpmO => ArchMetadata {
                 families: &["MiniCPM-o"],
                 modalities: &[Text, Vision, Audio],
