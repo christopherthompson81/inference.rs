@@ -213,4 +213,47 @@ mod tests {
         ];
         assert_eq!(unpacked, expected);
     }
+
+    #[test]
+    fn bitnet_linear_forward_matches_transformers() -> Result<()> {
+        let device = Device::Cpu;
+        let packed = [146u8, 36, 73, 161, 72, 150, 18, 100];
+        let unpacked = unpack_weights(&packed, 2, 4);
+        let layer = BitnetLinear {
+            weight: Tensor::from_vec(unpacked, (8, 4), &device)?,
+            weight_scale: 3.25,
+            bias: None,
+        };
+        let x = Tensor::from_vec(
+            vec![0.5f32, -1.2, 0.3, 0.8, -0.1, 0.25, -0.75, 0.4],
+            (2, 4),
+            &device,
+        )?;
+        let out = layer.forward(&x)?.to_vec2::<f32>()?;
+        let expected = [
+            [
+                0.523_319f32,
+                -0.677_408,
+                -0.308_177,
+                0.061_054,
+                -0.215_142,
+                0.093_035,
+                0.770_442,
+                -0.462_265,
+            ],
+            [
+                -0.107_208, -0.247_123, -0.323_44, 0.199_879, 0.430_648, 0.154_452, 0.016_354,
+                0.307_087,
+            ],
+        ];
+        for (row_a, row_b) in out.iter().zip(expected.iter()) {
+            for (a, b) in row_a.iter().zip(row_b.iter()) {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "BitnetLinear forward mismatch: got {a}, expected {b}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

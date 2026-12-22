@@ -205,11 +205,15 @@ impl CalmLayer {
             &q,
             &k,
             &v,
-            &AttentionMask::None,
+            &AttentionMask::CausalFlash,
             Some(&flash),
             &self.sdpa_params,
         )?;
-        let xs = (xs + self.out_proj.forward(&attn.reshape((bs, seq_len, d))?)?)?;
+        let attn = attn
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((bs, seq_len, d))?;
+        let xs = (xs + self.out_proj.forward(&attn)?)?;
         let h = self.norm2.forward(&xs)?;
         let ffn = self.linear2.forward(&self.linear1.forward(&h)?.gelu()?)?;
         xs + ffn

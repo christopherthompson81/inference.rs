@@ -189,7 +189,11 @@ impl LladaBlock {
             Some(flash),
             &self.sdpa_params,
         )?;
-        let attn = attn.reshape((bs, seq_len, self.num_heads * self.head_dim))?;
+        let attn = attn.transpose(1, 2)?.contiguous()?.reshape((
+            bs,
+            seq_len,
+            self.num_heads * self.head_dim,
+        ))?;
         let xs = (xs + self.attn_out.forward(&attn)?)?;
 
         let h = self.ff_norm.forward(&xs)?;
