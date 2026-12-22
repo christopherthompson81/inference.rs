@@ -13,12 +13,14 @@ pub mod ecapa;
 pub mod kokoro;
 pub mod nemo;
 pub mod parakeet;
+pub mod pocket_tts;
 pub mod qwen3_tts;
 pub mod silero;
 mod text_decoder;
 mod transcript;
 pub mod utils;
 pub mod voxlingua;
+pub mod wavtokenizer;
 mod weight_norm;
 pub mod whisper;
 
