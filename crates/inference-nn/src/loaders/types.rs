@@ -151,6 +151,13 @@ macro_rules! normal_loader_table {
             Gemma2 { cli: "gemma2", hf: "Gemma2ForCausalLM", model_type: "gemma2", loader: Gemma2Loader, feature: "models-gemma" },
             Starcoder2 { cli: "starcoder2", hf: "Starcoder2ForCausalLM", model_type: "starcoder2", loader: Starcoder2Loader, feature: "models-other" },
             Phi3_5MoE { cli: "phi3.5moe", hf: "PhiMoEForCausalLM", model_type: "phimoe", loader: Phi3_5MoELoader, feature: "models-phi" },
+            BailingMoeV3 {
+                cli: "bailing_moe_v3",
+                hf: "BailingMoeV3ForCausalLM",
+                model_type: "bailing_moe_v3",
+                loader: BailingMoeV3Loader,
+                feature: "models-deepseek",
+            },
             DeepSeekV2 {
                 cli: "deepseekv2",
                 hf: "DeepseekV2ForCausalLM",
@@ -359,6 +366,12 @@ macro_rules! multimodal_loader_table {
             Idefics2 { cli: "idefics2", hf: "Idefics2ForConditionalGeneration", loader: Idefics2Loader, feature: "models-llama" },
             LLaVANext { cli: "llava_next", hf: "LlavaNextForConditionalGeneration", loader: LLaVANextLoader, feature: "models-llama" },
             LLaVA { cli: "llava", hf: "LlavaForConditionalGeneration", loader: LLaVALoader, feature: "models-llama" },
+            BailingMoeV3Vl {
+                cli: "bailing_moe_v3_vl",
+                hf: "BailingMoeV3VLForConditionalGeneration",
+                loader: BailingMoeV3VlLoader,
+                feature: "models-deepseek",
+            },
             DeepseekOcr { cli: "deepseek_ocr", hf: "DeepseekOCRForCausalLM" | "UnlimitedOCRForCausalLM" | "DeepseekOCR2ForCausalLM", loader: DeepseekOcrLoader, feature: "models-deepseek" },
             Granite4Vision { cli: "granite4_vision", hf: "Granite4VisionForConditionalGeneration", loader: Granite4VisionLoader, feature: "models-ssm" },
             NemotronTranscribe { cli: "nemotron_transcribe", hf: "Nemotron3_5TranscribeForConditionalGeneration", loader: NemotronTranscribeLoader, feature: "models-ssm" },

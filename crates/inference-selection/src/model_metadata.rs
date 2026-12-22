@@ -129,6 +129,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("microsoft/Phi-3.5-MoE-instruct")],
             },
+            Self::BailingMoeV3 => ArchMetadata {
+                families: &["Ling 3.0"],
+                modalities: m,
+                examples: &[ex!("inclusionAI/Ling-3.0-flash")],
+            },
             Self::DeepSeekV2 => ArchMetadata {
                 families: &["DeepSeek-V2"],
                 modalities: m,
@@ -525,6 +530,11 @@ impl SupportedArch for MultimodalLoaderType {
                 families: &["Granite Speech", "Granite Speech Plus"],
                 modalities: &[Text, Audio],
                 examples: &[ex!("ibm-granite/granite-speech-4.1-2b")],
+            },
+            Self::BailingMoeV3Vl => ArchMetadata {
+                families: &["Ling 3.0 VL"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("inclusionAI/Ling-3.0-VL")],
             },
             Self::DeepseekOcr => ArchMetadata {
                 families: &["DeepSeek-OCR", "DeepSeek-OCR-2", "Unlimited-OCR"],

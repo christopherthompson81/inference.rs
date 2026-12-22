@@ -7,6 +7,7 @@ use inference_nn::{
     moe, ops, paged_attention, speculative, utils,
 };
 
+pub mod bailing_moe_v3;
 pub mod deepseek;
 pub mod deepseek_family;
 #[cfg(test)]
@@ -37,6 +38,8 @@ pub mod mistral4;
 mod moonvit_inputs;
 
 inference_nn::json_config!(
+    bailing_moe_v3::BailingMoeV3Config,
+    bailing_moe_v3::BailingMoeV3VlConfig,
     deepseek::DeepSeekConfig,
     deepseek_ocr::config::Config,
     deepseek_v4::DeepseekV4Config,

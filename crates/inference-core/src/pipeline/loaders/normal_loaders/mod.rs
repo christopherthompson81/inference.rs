@@ -61,9 +61,9 @@ mod auto;
 pub use auto::*;
 #[cfg(feature = "models-deepseek")]
 pub use inference_models_deepseek::loaders::{
-    DeepSeekV2Loader, DeepSeekV3Loader, DeepSeekV4Loader, DeepSeekV32Loader, GLM4Loader,
-    GLM4MoeLiteLoader, GLM4MoeLoader, Glm5NextLoader, GlmMoeDsaLoader, Hy4Loader, KimiK3Loader,
-    KimiLinearLoader, Mistral4Loader,
+    BailingMoeV3Loader, DeepSeekV2Loader, DeepSeekV3Loader, DeepSeekV4Loader, DeepSeekV32Loader,
+    GLM4Loader, GLM4MoeLiteLoader, GLM4MoeLoader, Glm5NextLoader, GlmMoeDsaLoader, Hy4Loader,
+    KimiK3Loader, KimiLinearLoader, Mistral4Loader,
 };
 #[cfg(feature = "models-gemma")]
 pub use inference_models_gemma::loaders::{Gemma2Loader, GemmaLoader};

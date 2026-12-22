@@ -18,6 +18,7 @@ use inference_quant::ShardedVarBuilder;
 use inference_tensor::DType;
 use regex::Regex;
 
+mod bailing_moe_v3;
 mod deepseek;
 mod deepseek_family;
 mod deepseek_ocr;
@@ -42,6 +43,7 @@ mod mistral4_vl;
 #[cfg(test)]
 mod sizing_tests;
 
+pub use bailing_moe_v3::*;
 pub use deepseek::*;
 pub use deepseek_ocr::*;
 pub use deepseek_v4::*;
@@ -64,6 +66,7 @@ pub use mistral4_vl::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
+    BailingMoeV3Loader,
     DeepSeekV2Loader,
     DeepSeekV3Loader,
     DeepSeekV32Loader,
@@ -80,6 +83,7 @@ inference_nn::boxed_loaders!(
 );
 inference_nn::boxed_loaders!(
     MultimodalModelLoader:
+    BailingMoeV3VlLoader,
     DeepSeekV4VlLoader,
     DeepseekOcrLoader,
     Glm4vLoader,
