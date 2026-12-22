@@ -401,7 +401,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Nanbeige,
-        build: build_dense_rms,
+        build: build_nanbeige,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Jais2,
@@ -417,7 +417,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Plamo3,
-        build: build_dense_rms,
+        build: build_plamo3,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Jais,
@@ -429,7 +429,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Maple,
-        build: build_beam,
+        build: build_maple,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::BitNet,
@@ -1686,6 +1686,63 @@ fn build_k2_horizon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_dense_rms(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     Ok(JsonValue::Object(fields.rms_json()))
+}
+
+fn build_nanbeige(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    if let Some(loops) = metadata.optional_usize("num_loops")? {
+        config.insert("num_loops".into(), json!(loops));
+    }
+    if let Some(skip) = metadata.optional_bool("skip_loop_final_norm")? {
+        config.insert("skip_loop_final_norm".into(), json!(skip));
+    }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_plamo3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    if let Some(swa) = metadata.optional_usize("attention.sliding_window")? {
+        config.insert("sliding_window".into(), json!(swa));
+    }
+    if let Some(pat) = metadata.optional_usize("attention.sliding_window_pattern")? {
+        config.insert("sliding_window_pattern".into(), json!(pat));
+    }
+    if let Some(local_theta) = metadata.optional_f64("rope.freq_base_swa")? {
+        config.insert("local_rope_theta".into(), json!(local_theta));
+    }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_maple(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    config.insert(
+        "num_experts".into(),
+        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
+    );
+    config.insert(
+        "num_experts_per_tok".into(),
+        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
+    );
+    if let Some(moe_inter) = metadata.optional_usize("expert_feed_forward_length")? {
+        config.insert("moe_intermediate_size".into(), json!(moe_inter));
+    }
+    if let Some(swa) = metadata.optional_usize("attention.sliding_window")? {
+        config.insert("sliding_window".into(), json!(swa));
+    }
+    if let Some(rope_dims) = metadata.optional_usize("rope.dimension_count")?
+        && fields.head_dim > 0
+    {
+        #[allow(clippy::cast_precision_loss)]
+        let factor = rope_dims as f32 / fields.head_dim as f32;
+        config.insert("partial_rotary_factor".into(), json!(factor));
+    }
+    Ok(JsonValue::Object(config))
 }
 
 fn build_beam(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {

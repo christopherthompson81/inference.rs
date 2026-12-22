@@ -453,7 +453,7 @@ macro_rules! normal_loader_table {
             },
             GroveMoe {
                 cli: "grovemoe",
-                hf: "GroveMoeForCausalLM",
+                hf: "GroveMoeForCausalLM" | "modeling_grove_moe.GroveMoeForCausalLM",
                 model_type: "grovemoe",
                 loader: GroveMoeLoader,
                 feature: "models-qwen",
