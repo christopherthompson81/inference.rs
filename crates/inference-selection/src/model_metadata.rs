@@ -552,6 +552,20 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("facebook/chameleon-7b")],
             },
+            Self::Afmoe => ArchMetadata {
+                families: &["AFMoE (Trinity)", "Laguna", "Kolibri-1"],
+                modalities: m,
+                examples: &[
+                    ex!("arcee-ai/Trinity-Mini", "Trinity-Mini"),
+                    ex!("poolside/Laguna-XS.2", "Laguna-XS.2"),
+                    ex!("Aleph-Alpha/Kolibri-1", "Kolibri-1"),
+                ],
+            },
+            Self::Spark2_5 => ArchMetadata {
+                families: &["Spark 2.5"],
+                modalities: m,
+                examples: &[ex!("XHToken/Spark-X2.5-4B")],
+            },
             Self::MiniCpm => ArchMetadata {
                 families: &["MiniCPM 1", "MiniCPM 4"],
                 modalities: m,

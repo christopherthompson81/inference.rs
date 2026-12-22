@@ -372,6 +372,14 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_chameleon,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Afmoe,
+        build: build_afmoe,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Spark2_5,
+        build: build_spark2_5,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::MiniCpm,
         build: build_seed_oss,
     },
@@ -1562,6 +1570,27 @@ fn build_chameleon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         json!(metadata.has_tensor_marker(".attn_q_norm.weight")),
     );
     config.insert("swin_norm".into(), json!(false));
+    Ok(JsonValue::Object(config))
+}
+
+fn build_afmoe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.insert("hidden_act".into(), json!("silu"));
+    config.insert(
+        "num_experts".into(),
+        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
+    );
+    config.insert(
+        "num_experts_per_tok".into(),
+        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
+    );
+    Ok(JsonValue::Object(config))
+}
+
+fn build_spark2_5(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let config = fields.rms_json();
     Ok(JsonValue::Object(config))
 }
 
@@ -5075,9 +5104,9 @@ mod tests {
             chameleon, internlm, llada, llama, minicpm, mistral, mixtral, smollm3,
         };
         pub use inference_models_other::{
-            bailing_moe, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss, hunyuan_v1_dense,
-            hunyuan_v1_moe, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, seed_oss,
-            starcoder2, step3p5, t5,
+            afmoe, bailing_moe, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss,
+            hunyuan_v1_dense, hunyuan_v1_moe, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo,
+            seed_oss, spark2_5, starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -5943,6 +5972,12 @@ mod tests {
                 config,
                 models::chameleon::ChameleonConfig::from_json,
             ),
+            NormalLoaderType::Afmoe => {
+                assert_deserializes(loader, config, models::afmoe::AfmoeConfig::from_json)
+            }
+            NormalLoaderType::Spark2_5 => {
+                assert_deserializes(loader, config, models::spark2_5::Spark2_5Config::from_json)
+            }
             NormalLoaderType::MiniCpm | NormalLoaderType::MiniCpm3 => {
                 assert_deserializes(loader, config, models::minicpm::MiniCpmConfig::from_json)
             }

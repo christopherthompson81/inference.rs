@@ -402,6 +402,20 @@ macro_rules! normal_loader_table {
                 loader: ChameleonLoader,
                 feature: "models-llama",
             },
+            Afmoe {
+                cli: "afmoe",
+                hf: "AfmoeForCausalLM" | "LagunaForCausalLM" | "Kolibri1ForCausalLM",
+                model_type: "afmoe",
+                loader: AfmoeLoader,
+                feature: "models-other",
+            },
+            Spark2_5 {
+                cli: "spark2_5",
+                hf: "Spark2_5ForCausalLM",
+                model_type: "spark2_5",
+                loader: Spark2_5Loader,
+                feature: "models-other",
+            },
             Dream {
                 cli: "dream",
                 hf: "DreamModel",
