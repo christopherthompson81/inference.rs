@@ -44,6 +44,7 @@ mod hy3_tiny;
 mod hy4_tiny;
 mod inkling2_dflash2;
 mod inkling2_tiny;
+mod internlm_tiny;
 mod jina_v5_tiny;
 mod kimi_k3_tiny;
 mod kimi_k3_vl_tiny;

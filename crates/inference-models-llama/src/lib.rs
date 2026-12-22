@@ -15,6 +15,7 @@ pub mod idefics3;
 mod idefics_common;
 #[cfg(test)]
 mod idefics_vision_tests;
+pub mod internlm;
 pub mod llama;
 pub mod llama4;
 pub mod llama_embedding;
@@ -38,6 +39,7 @@ inference_nn::json_config!(
     glm_asr::GlmAsrConfig,
     idefics2::Config,
     idefics3::config::Idefics3Config,
+    internlm::InternLmConfig,
     llama4::config::Llama4Config,
     llama::Config,
     llava::config::Config,

@@ -69,7 +69,7 @@ pub use inference_models_deepseek::loaders::{
 pub use inference_models_gemma::loaders::{Gemma2Loader, GemmaLoader};
 #[cfg(feature = "models-llama")]
 pub use inference_models_llama::loaders::{
-    LlamaLoader, MistralLoader, MixtralLoader, SmolLm3Loader,
+    InternLm2Loader, InternLm3Loader, LlamaLoader, MistralLoader, MixtralLoader, SmolLm3Loader,
 };
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
