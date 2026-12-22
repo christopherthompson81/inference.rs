@@ -76,11 +76,11 @@ pub(super) const BLOCK_IQ2_S: usize = 82;
 /// A grid's points (coordinates `2 l + 1`), the map from every 2-bit point to its index (`>= 0`) or to its
 /// neighbour list (`-(offset + 1)`), and the lists: a count, then that many grid indices.
 pub(super) struct GridTables {
+    pub(super) grid: Vec<[i8; 8]>,
+    pub(super) map: Vec<i32>,
+    pub(super) neighbours: Vec<u16>,
     dims: usize,
     bits: usize,
-    grid: Vec<[i8; 8]>,
-    map: Vec<i32>,
-    neighbours: Vec<u16>,
 }
 
 // each coordinate's level is its value's rank among the grid's (8 < 25 < 43 for IQ2, -1 < 0 < 1 for IQ1, 4 < ... < 62
