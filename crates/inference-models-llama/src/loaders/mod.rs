@@ -33,6 +33,7 @@ use crate::voxtral::VoxtralModel;
 use crate::voxtral::config::VoxtralConfig;
 
 mod chameleon;
+mod cogvlm;
 mod glm_asr;
 mod idefics2;
 mod idefics3;
@@ -58,6 +59,7 @@ mod voxtral;
 mod voxtral_chat;
 
 pub use chameleon::*;
+pub use cogvlm::*;
 pub use glm_asr::*;
 pub use idefics2::*;
 pub use idefics3::*;
@@ -96,6 +98,7 @@ inference_nn::boxed_loaders!(
 inference_nn::boxed_loaders!(EmbeddingModelLoader: LlamaEmbeddingLoader);
 inference_nn::boxed_loaders!(
     MultimodalModelLoader:
+    CogVlmLoader,
     Idefics2Loader,
     Idefics3Loader,
     InternVlLoader,

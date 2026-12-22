@@ -62,6 +62,7 @@ mod qwen3_next;
 mod qwen3_omni;
 mod qwen3vl;
 mod rnd1;
+mod sensenova_u1;
 #[cfg(test)]
 mod sizing_tests;
 mod vibevoice_asr;
@@ -92,6 +93,7 @@ pub use qwen3_next::*;
 pub use qwen3_omni::*;
 pub use qwen3vl::*;
 pub use rnd1::*;
+pub use sensenova_u1::*;
 pub use vibevoice_asr::*;
 
 inference_nn::boxed_loaders!(
@@ -129,6 +131,7 @@ inference_nn::boxed_loaders!(
     Qwen3AsrLoader,
     Qwen2AudioLoader,
     AudioFlamingo3Loader,
+    SenseNovaU1Loader,
     VibeVoiceAsrLoader,
 );
 inference_nn::boxed_loaders!(EmbeddingModelLoader: Qwen3EmbeddingLoader);

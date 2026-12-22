@@ -51,6 +51,7 @@ mod qwen_vl_inputs;
 #[cfg(test)]
 mod qwen_vl_tests;
 pub mod rnd1;
+pub mod sensenova_u1;
 pub mod vibevoice_asr;
 
 inference_nn::json_config!(
@@ -81,4 +82,5 @@ inference_nn::json_config!(
     qwen3_omni::config::Config,
     qwen3_vl::config::Config,
     rnd1::Rnd1Config,
+    sensenova_u1::SenseNovaU1Config,
 );
