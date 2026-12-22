@@ -39,6 +39,7 @@ const QWEN3_VIDEO_SAMPLING: VideoFrameSampling = VideoFrameSampling::Fps {
 mod dots;
 mod dream;
 mod exaone4_5;
+mod grove_moe;
 mod lighton_ocr;
 mod llada_moe;
 mod minicpm_o;
@@ -70,6 +71,7 @@ mod vibevoice_asr;
 pub use dots::*;
 pub use dream::*;
 pub use exaone4_5::*;
+pub use grove_moe::*;
 pub use lighton_ocr::*;
 pub use llada_moe::*;
 pub use minicpm_o::*;
@@ -100,6 +102,7 @@ inference_nn::boxed_loaders!(
     NormalModelLoader:
     Dots1Loader,
     DreamLoader,
+    GroveMoeLoader,
     LladaMoeLoader,
     QwenLoader,
     Qwen2Loader,

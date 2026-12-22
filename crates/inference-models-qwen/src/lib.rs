@@ -11,6 +11,7 @@ use inference_nn::{get_mut_arcmutex, serde_default_fn};
 pub mod dots;
 pub mod dream;
 pub mod exaone4_5;
+pub mod grove_moe;
 pub mod lighton_ocr;
 pub mod llada_moe;
 pub mod loaders;
@@ -58,6 +59,7 @@ inference_nn::json_config!(
     dots::Dots1Config,
     dots::ocr::DotsOcrConfig,
     dream::DreamConfig,
+    grove_moe::GroveMoeConfig,
     lighton_ocr::LightOnOcrConfig,
     llada_moe::LladaMoeConfig,
     minicpmo::config::MiniCpmOConfig,

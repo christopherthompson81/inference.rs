@@ -566,6 +566,21 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("XHToken/Spark-X2.5-4B")],
             },
+            Self::SmallThinker => ArchMetadata {
+                families: &["SmallThinker"],
+                modalities: m,
+                examples: &[ex!("Tiiny/SmallThinker-21BA3B-Instruct")],
+            },
+            Self::GroveMoe => ArchMetadata {
+                families: &["GroveMoE"],
+                modalities: m,
+                examples: &[ex!("inclusionAI/GroveMoE-Inst")],
+            },
+            Self::K2Horizon => ArchMetadata {
+                families: &["K2 Horizon"],
+                modalities: m,
+                examples: &[ex!("IFM/K2-Horizon-7B")],
+            },
             Self::MiniCpm => ArchMetadata {
                 families: &["MiniCPM 1", "MiniCPM 4"],
                 modalities: m,

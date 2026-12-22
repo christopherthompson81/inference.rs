@@ -416,6 +416,27 @@ macro_rules! normal_loader_table {
                 loader: Spark2_5Loader,
                 feature: "models-other",
             },
+            SmallThinker {
+                cli: "smallthinker",
+                hf: "SmallThinkerForCausalLM",
+                model_type: "smallthinker",
+                loader: SmallThinkerLoader,
+                feature: "models-other",
+            },
+            GroveMoe {
+                cli: "grovemoe",
+                hf: "GroveMoeForCausalLM",
+                model_type: "grovemoe",
+                loader: GroveMoeLoader,
+                feature: "models-qwen",
+            },
+            K2Horizon {
+                cli: "k2_horizon",
+                hf: "K2HorizonForCausalLM",
+                model_type: "k2_horizon",
+                loader: K2HorizonLoader,
+                feature: "models-other",
+            },
             Dream {
                 cli: "dream",
                 hf: "DreamModel",

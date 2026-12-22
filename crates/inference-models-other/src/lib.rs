@@ -26,6 +26,7 @@ pub mod hunyuan_v1_dense;
 pub mod hunyuan_v1_moe;
 pub mod hunyuan_vl;
 pub mod jina_v3;
+pub mod k2_horizon;
 pub mod loaders;
 pub mod mimo_v2;
 pub mod minimax_01;
@@ -43,6 +44,7 @@ pub mod paddleocr_vl;
 mod paddleocr_vl_tests;
 mod rope_encoder;
 pub mod seed_oss;
+pub mod smallthinker;
 pub mod spark2_5;
 pub mod starcoder2;
 #[cfg(test)]
@@ -65,6 +67,7 @@ inference_nn::json_config!(
     hunyuan_v1_moe::Config,
     hunyuan_vl::HunYuanVLConfig,
     jina_v3::Config,
+    k2_horizon::K2HorizonConfig,
     mimo_v2::MimoV2Config,
     mimo_v2::multimodal::MimoV2MmConfig,
     minimax_01::Config,
@@ -79,6 +82,7 @@ inference_nn::json_config!(
     olmo::OlmoeConfig,
     paddleocr_vl::config::Config,
     seed_oss::Config,
+    smallthinker::SmallThinkerConfig,
     spark2_5::Spark2_5Config,
     starcoder2::Config,
     step3p5::Step3p5Config,

@@ -2,8 +2,8 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 92;
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 68;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 95;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 71;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -75,6 +75,9 @@ pub enum CanonicalGgufArchitecture {
     Laguna,
     Kolibri1,
     Spark2_5,
+    SmallThinker,
+    GroveMoe,
+    K2Horizon,
 }
 
 impl CanonicalGgufArchitecture {
@@ -148,6 +151,9 @@ impl CanonicalGgufArchitecture {
             Self::Laguna => "laguna",
             Self::Kolibri1 => "kolibri1",
             Self::Spark2_5 => "spark2_5",
+            Self::SmallThinker => "smallthinker",
+            Self::GroveMoe => "grovemoe",
+            Self::K2Horizon => "k2-horizon",
         }
     }
 }
@@ -231,6 +237,9 @@ impl FromStr for CanonicalGgufArchitecture {
             "laguna" => Ok(Self::Laguna),
             "kolibri1" => Ok(Self::Kolibri1),
             "spark2_5" => Ok(Self::Spark2_5),
+            "smallthinker" => Ok(Self::SmallThinker),
+            "grovemoe" => Ok(Self::GroveMoe),
+            "k2-horizon" => Ok(Self::K2Horizon),
             _ => Err(NormalGgufRegistryError::UnknownArchitecture(
                 value.to_string(),
             )),
@@ -697,6 +706,9 @@ const RND1_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Rnd1];
 const CHAMELEON_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Chameleon];
 const AFMOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Afmoe];
 const SPARK2_5_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Spark2_5];
+const SMALLTHINKER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SmallThinker];
+const GROVEMOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GroveMoe];
+const K2_HORIZON_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::K2Horizon];
 const EXAONE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone];
 const EXAONE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone4];
 const EXAONE_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ExaoneMoe];
@@ -1209,6 +1221,30 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::SmallThinker,
+        compatible_loaders: SMALLTHINKER_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::GroveMoe,
+        compatible_loaders: GROVEMOE_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::K2Horizon,
+        compatible_loaders: K2_HORIZON_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -1845,6 +1881,21 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     NativeModelAdapter {
         loader: NormalLoaderType::Spark2_5,
         architectures: &[CanonicalGgufArchitecture::Spark2_5],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::SmallThinker,
+        architectures: &[CanonicalGgufArchitecture::SmallThinker],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::GroveMoe,
+        architectures: &[CanonicalGgufArchitecture::GroveMoe],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::K2Horizon,
+        architectures: &[CanonicalGgufArchitecture::K2Horizon],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
