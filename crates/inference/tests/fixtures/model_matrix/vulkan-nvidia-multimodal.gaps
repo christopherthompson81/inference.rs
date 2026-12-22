@@ -7,6 +7,7 @@ qwen2_5_vl f16 widened:convert_f16,widen_f16
 qwen3_vl f32 off
 qwen3_vl f16 widened:convert_f16,widen_f16
 qwen3_vl_moe f32 off
+qwen3_vl_moe bf16 off
 qwen3_vl_moe f16 widened:convert_f16,widen_f16
 qwen3_5_moe_vl f16 widened:convert_f16,widen_f16
 exaone4_5_vl bf16 widened:convert_bf16

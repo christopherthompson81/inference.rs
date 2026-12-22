@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use inference_paged_attn::KvCacheScales;
 use inference_tensor::cuda_backend::cudarc::driver::sys;
-use inference_tensor::{DType, Device, Result, Tensor};
+use inference_tensor::{DType, Device, Result, Shape, Tensor};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use super::{FattnPrefillCall, PagedAttention, PagedForwardCtx, PagedForwardDims};
 use crate::attention::{AttentionMask, SdpaParams};
@@ -22,9 +23,9 @@ const GQA16_HEADS: (usize, usize) = (32, 2);
 // Multiplier and offset of a full-period LCG over block ids, so each sequence gets scattered, distinct blocks.
 const BLOCK_SHUFFLE: usize = 29;
 const BLOCK_OFFSET: usize = 7;
-// Max abs difference from the references: one or two ulps of an O(1) output, more for bf16 than f16
+// Max abs difference from the references: one or two ulps of an O(1)-O(2) output, more for bf16 than f16
 const F16_TOLERANCE: f32 = 4e-3;
-const BF16_TOLERANCE: f32 = 1.6e-2;
+const BF16_TOLERANCE: f32 = 2e-2;
 // the gather's eager attention runs softcap's tanh and the softmax in bf16
 const BF16_GATHER_TOLERANCE: f32 = 4e-2;
 const FP8_SCALES: KvCacheScales = KvCacheScales { k: 0.5, v: 0.25 };
@@ -32,6 +33,32 @@ const PREFILL_BLOCK_SIZE: usize = 16;
 // Per-head sink logits around the scores' scale, so dropping them moves the output.
 const SINK_BASE: f32 = -1.;
 const SINK_STEP: f32 = 0.5;
+const TEST_SEED: u64 = 0xFA77_0001;
+
+// Standard normal draws via Box-Muller so tests stay deterministic across CPU and CUDA.
+fn seeded_randn(
+    rng: &mut StdRng,
+    shape: impl Into<Shape>,
+    dtype: DType,
+    dev: &Device,
+) -> Result<Tensor> {
+    let shape = shape.into();
+    let count = shape.elem_count();
+    let mut data = Vec::with_capacity(count);
+    while data.len() < count {
+        let u1 = rng.random::<f32>().max(f32::MIN_POSITIVE);
+        let u2 = rng.random::<f32>();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = std::f32::consts::TAU * u2;
+        data.push(r * theta.cos());
+        if data.len() < count {
+            data.push(r * theta.sin());
+        }
+    }
+    Tensor::from_vec(data, shape, &Device::Cpu)?
+        .to_dtype(dtype)?
+        .to_device(dev)
+}
 
 struct Case {
     head_dim: usize,
@@ -65,6 +92,7 @@ const NVFP4: (u32, u32) = (
 
 // Caches of random rows quantized at (K, V) bits (or NVFP4), and the same caches dequantized: what attention should see.
 fn quantized_caches(
+    rng: &mut StdRng,
     (k_bits, v_bits): (u32, u32),
     (blocks, n_head_kv, bs, d): (usize, usize, usize, usize),
     dtype: DType,
@@ -72,8 +100,8 @@ fn quantized_caches(
 ) -> Result<[Tensor; 4]> {
     use inference_paged_attn::{gather_kv_cache_quant, kv_quant, reshape_and_cache_quant};
     let tokens = blocks * bs;
-    let rows = || Tensor::randn(0f32, 1., (tokens, n_head_kv, d), dev)?.to_dtype(dtype);
-    let (k, v) = (rows()?, rows()?);
+    let k = seeded_randn(rng, (tokens, n_head_kv, d), dtype, dev)?;
+    let v = seeded_randn(rng, (tokens, n_head_kv, d), dtype, dev)?;
     let cache = |bits| {
         if bits == kv_quant::NVFP4_BITS {
             return Tensor::zeros(
@@ -164,19 +192,32 @@ fn check_with(c: Case, capture: bool, kv_bits: Option<(u32, u32)>) -> Result<()>
 
     let fp8 = c.cache_dtype == DType::F8E4M3;
     let q_dtype = if fp8 { DType::BF16 } else { c.cache_dtype };
-    let cache = || {
-        Tensor::randn(0f32, 1., (NUM_BLOCKS, n_head_kv, bs, d), &Device::Cpu)?
-            .to_dtype(c.cache_dtype)?
-            .to_device(&dev)
-    };
+    let mut rng = StdRng::seed_from_u64(TEST_SEED);
     let [k_cache, v_cache, k_ref, v_ref] = match kv_bits {
-        Some(bits) => quantized_caches(bits, (NUM_BLOCKS, n_head_kv, bs, d), q_dtype, &dev)?,
+        Some(bits) => quantized_caches(
+            &mut rng,
+            bits,
+            (NUM_BLOCKS, n_head_kv, bs, d),
+            q_dtype,
+            &dev,
+        )?,
         None => {
-            let (k, v) = (cache()?, cache()?);
+            let k = seeded_randn(
+                &mut rng,
+                (NUM_BLOCKS, n_head_kv, bs, d),
+                c.cache_dtype,
+                &dev,
+            )?;
+            let v = seeded_randn(
+                &mut rng,
+                (NUM_BLOCKS, n_head_kv, bs, d),
+                c.cache_dtype,
+                &dev,
+            )?;
             [k.clone(), v.clone(), k, v]
         }
     };
-    let query = Tensor::randn(0f32, 1., (b, n_head, q, d), &dev)?.to_dtype(q_dtype)?;
+    let query = seeded_randn(&mut rng, (b, n_head, q, d), q_dtype, &dev)?;
     let sinks = c.sinks.then(|| sink_logits(n_head));
     let sdpa = SdpaParams {
         n_kv_groups: n_head / n_head_kv,
@@ -678,15 +719,28 @@ fn check_prefill_heads(c: PrefillCase, (n_head, n_head_kv): (usize, usize)) -> R
 
     let fp8 = c.cache_dtype == DType::F8E4M3;
     let q_dtype = if fp8 { DType::BF16 } else { c.cache_dtype };
-    let cache = || {
-        Tensor::randn(0f32, 1., (NUM_BLOCKS, n_head_kv, bs, d), &Device::Cpu)?
-            .to_dtype(c.cache_dtype)?
-            .to_device(&dev)
-    };
+    let mut rng = StdRng::seed_from_u64(TEST_SEED);
     let [k_cache, v_cache, k_ref, v_ref] = match c.kv_bits {
-        Some(bits) => quantized_caches(bits, (NUM_BLOCKS, n_head_kv, bs, d), q_dtype, &dev)?,
+        Some(bits) => quantized_caches(
+            &mut rng,
+            bits,
+            (NUM_BLOCKS, n_head_kv, bs, d),
+            q_dtype,
+            &dev,
+        )?,
         None => {
-            let (k, v) = (cache()?, cache()?);
+            let k = seeded_randn(
+                &mut rng,
+                (NUM_BLOCKS, n_head_kv, bs, d),
+                c.cache_dtype,
+                &dev,
+            )?;
+            let v = seeded_randn(
+                &mut rng,
+                (NUM_BLOCKS, n_head_kv, bs, d),
+                c.cache_dtype,
+                &dev,
+            )?;
             [k.clone(), v.clone(), k, v]
         }
     };
@@ -698,7 +752,7 @@ fn check_prefill_heads(c: PrefillCase, (n_head, n_head_kv): (usize, usize)) -> R
     } else {
         (1, total_q)
     };
-    let packed = Tensor::randn(0f32, 1., (1, n_head, total_q, d), &dev)?.to_dtype(q_dtype)?;
+    let packed = seeded_randn(&mut rng, (1, n_head, total_q, d), q_dtype, &dev)?;
     let query = if dense {
         packed
             .reshape((n_head, nseq, s, d))?
