@@ -1694,7 +1694,6 @@ fn build_beam(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(config))
 }
 
-
 // llama.cpp's converter writes no bias flags; the tensors say which projections carry one
 fn build_seed_oss(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     reject_unsupported_rope_scaling(metadata, "SeedOss")?;
