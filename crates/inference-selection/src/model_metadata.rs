@@ -517,6 +517,16 @@ impl SupportedArch for NormalLoaderType {
                     ex!("XiaomiMiMo/MiMo-V2.5", "MiMo-V2.5"),
                 ],
             },
+            Self::InternLm2 => ArchMetadata {
+                families: &["InternLM 2", "InternLM 2.5"],
+                modalities: m,
+                examples: &[ex!("internlm/internlm2_5-7b-chat")],
+            },
+            Self::InternLm3 => ArchMetadata {
+                families: &["InternLM 3"],
+                modalities: m,
+                examples: &[ex!("internlm/internlm3-8b-instruct")],
+            },
         }
     }
 }

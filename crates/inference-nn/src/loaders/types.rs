@@ -374,6 +374,20 @@ macro_rules! normal_loader_table {
                 loader: MimoV2Loader,
                 feature: "models-other",
             },
+            InternLm2 {
+                cli: "internlm2",
+                hf: "InternLM2ForCausalLM",
+                model_type: "internlm2",
+                loader: InternLm2Loader,
+                feature: "models-llama",
+            },
+            InternLm3 {
+                cli: "internlm3",
+                hf: "InternLM3ForCausalLM",
+                model_type: "internlm3",
+                loader: InternLm3Loader,
+                feature: "models-llama",
+            },
         }
     };
 }

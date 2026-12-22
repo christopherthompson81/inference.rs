@@ -106,6 +106,8 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `SarvamMoEForCausalLM` | Sarvam MoE | <details><summary><code>sarvamai/sarvam-30b</code></summary><code>inference run -m sarvamai/sarvam-30b</code></details> |
 | `Step3p5ForCausalLM` | Step-3.5-Flash | <details><summary><code>stepfun-ai/Step-3.5-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.5-Flash</code></details> |
 | `MiMoV2ForCausalLM` | MiMo-V2-Flash, MiMo-V2.5 | <details><summary><code>XiaomiMiMo/MiMo-V2-Flash</code> (MiMo-V2-Flash), <code>XiaomiMiMo/MiMo-V2.5</code> (MiMo-V2.5)</summary><code>inference run -m XiaomiMiMo/MiMo-V2-Flash</code><br><code>inference run -m XiaomiMiMo/MiMo-V2.5</code></details> |
+| `InternLM2ForCausalLM` | InternLM 2, InternLM 2.5 | <details><summary><code>internlm/internlm2_5-7b-chat</code></summary><code>inference run -m internlm/internlm2_5-7b-chat</code></details> |
+| `InternLM3ForCausalLM` | InternLM 3 | <details><summary><code>internlm/internlm3-8b-instruct</code></summary><code>inference run -m internlm/internlm3-8b-instruct</code></details> |
 
 ## Multimodal models
 

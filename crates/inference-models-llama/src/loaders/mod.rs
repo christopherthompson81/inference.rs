@@ -35,6 +35,7 @@ use crate::voxtral::config::VoxtralConfig;
 mod glm_asr;
 mod idefics2;
 mod idefics3;
+mod internlm;
 mod llama;
 mod llama_embedding;
 mod llava;
@@ -53,6 +54,7 @@ mod voxtral_chat;
 pub use glm_asr::*;
 pub use idefics2::*;
 pub use idefics3::*;
+pub use internlm::*;
 pub use llama::*;
 pub use llama_embedding::*;
 pub use llava::*;
@@ -68,6 +70,8 @@ pub use voxtral_chat::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
+    InternLm2Loader,
+    InternLm3Loader,
     LlamaLoader,
     MistralLoader,
     MixtralLoader,
