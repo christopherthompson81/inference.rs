@@ -5,6 +5,7 @@
 //! and optional per-layer SwiGLU clamps (`swiglu_limits`, `swiglu_limits_shared`).
 
 pub mod config;
+pub mod vision;
 
 use std::sync::Arc;
 

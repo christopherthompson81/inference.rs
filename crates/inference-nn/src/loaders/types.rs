@@ -460,6 +460,12 @@ macro_rules! multimodal_loader_table {
                 loader: Cohere2VisionLoader,
                 feature: "models-other",
             },
+            Step3p7 {
+                cli: "step3p7",
+                hf: "Step3p7ForConditionalGeneration",
+                loader: Step3p7Loader,
+                feature: "models-other",
+            },
             HunYuanVL {
                 cli: "hunyuan_vl",
                 hf: "HunYuanVLForConditionalGeneration",

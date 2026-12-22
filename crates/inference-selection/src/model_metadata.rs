@@ -809,6 +809,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("CohereLabs/command-a-vision-07-2025")],
             },
+            Self::Step3p7 => ArchMetadata {
+                families: &["Step-3.7-Flash"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("stepfun-ai/Step-3.7-Flash")],
+            },
             Self::HunYuanVL => ArchMetadata {
                 families: &["HunyuanVL", "HunyuanOCR"],
                 modalities: &[Text, Vision],
