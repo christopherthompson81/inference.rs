@@ -18,7 +18,16 @@ impl AutoMultimodalLoader {
         }
 
         let name = &auto_cfg.architectures[0];
-        let tp = MultimodalLoaderType::from_causal_lm_name(name)?;
+        let mut tp = MultimodalLoaderType::from_causal_lm_name(name)?;
+        if tp == MultimodalLoaderType::Mistral3
+            && auto_cfg
+                .text_config
+                .as_ref()
+                .and_then(|tc| tc.model_type.as_deref())
+                == Some("mistral4")
+        {
+            tp = MultimodalLoaderType::MistralSmall4;
+        }
 
         once_log_debug(format!("Automatic loader type determined to be `{tp}`"));
         Ok(tp)
@@ -246,4 +255,12 @@ struct AutoMultimodalLoaderConfig {
     /// Voxtral params.json uses a `multimodal` key instead of `architectures`.
     #[serde(default)]
     multimodal: Option<serde_json::Value>,
+    #[serde(default)]
+    text_config: Option<AutoTextConfig>,
+}
+
+#[derive(inference_json::FromJson)]
+struct AutoTextConfig {
+    #[serde(default)]
+    model_type: Option<String>,
 }

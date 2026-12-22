@@ -47,4 +47,5 @@ inference_nn::json_config!(
     kimi_linear::Config,
     kimi_vl::config::Config,
     mistral4::Mistral4Config,
+    mistral4::MistralSmall4Config,
 );

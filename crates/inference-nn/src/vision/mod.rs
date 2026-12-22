@@ -1,6 +1,7 @@
 pub mod clip;
 pub mod glm4v;
 pub mod llava_tiling;
+pub mod mistral3;
 pub mod moonvit;
 pub mod mrope;
 pub mod multimodal_layout;

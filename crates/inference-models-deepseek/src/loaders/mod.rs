@@ -36,6 +36,7 @@ mod kimi_k3_vl;
 mod kimi_linear;
 mod kimi_vl;
 mod mistral4;
+mod mistral4_vl;
 
 #[cfg(test)]
 mod sizing_tests;
@@ -57,6 +58,7 @@ pub use kimi_k3_vl::*;
 pub use kimi_linear::*;
 pub use kimi_vl::*;
 pub use mistral4::*;
+pub use mistral4_vl::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
@@ -84,4 +86,5 @@ inference_nn::boxed_loaders!(
     KimiK25Loader,
     KimiK3VlLoader,
     KimiVlLoader,
+    MistralSmall4Loader,
 );

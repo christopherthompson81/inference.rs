@@ -328,6 +328,12 @@ macro_rules! multimodal_loader_table {
             Exaone4_5 { cli: "exaone4_5", hf: "Exaone4_5_ForConditionalGeneration", loader: Exaone4_5Loader, feature: "models-qwen" },
             Gemma3 { cli: "gemma3", hf: "Gemma3ForConditionalGeneration" | "Gemma3ForCausalLM", loader: Gemma3Loader, feature: "models-gemma" },
             Mistral3 { cli: "mistral3", hf: "Mistral3ForConditionalGeneration", loader: Mistral3Loader, feature: "models-llama" },
+            MistralSmall4 {
+                cli: "mistral4_vl",
+                hf: "MistralSmall4ForConditionalGeneration",
+                loader: MistralSmall4Loader,
+                feature: "models-deepseek",
+            },
             Llama4 { cli: "llama4", hf: "Llama4ForConditionalGeneration", loader: VLlama4Loader, feature: "models-llama" },
             Gemma3n { cli: "gemma3n", hf: "Gemma3nForConditionalGeneration", loader: Gemma3nLoader, feature: "models-gemma" },
             Qwen3VL { cli: "qwen3vl", hf: "Qwen3VLForConditionalGeneration", loader: Qwen3VLLoader, feature: "models-qwen" },
