@@ -4,6 +4,7 @@
 //! Cohere2 interleaved sliding-window + global NoPE layers, tied embeddings, and `logit_scale`.
 
 pub mod config;
+pub mod vision;
 
 use std::sync::Arc;
 
@@ -494,8 +495,16 @@ impl CohereModel {
         })
     }
 
-    pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        let mut xs = self.embed_tokens.embedding_forward(input_ids, self.dtype)?;
+    pub fn get_input_embeddings(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.embed_tokens.embedding_forward(input_ids, self.dtype)
+    }
+
+    pub fn forward_embeds(
+        &self,
+        embeds: Tensor,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
+        let mut xs = embeds;
         for layer in &self.layers {
             xs = layer.forward(&xs)?;
         }
@@ -507,6 +516,11 @@ impl CohereModel {
         } else {
             Ok(logits)
         }
+    }
+
+    pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        let xs = self.get_input_embeddings(input_ids)?;
+        self.forward_embeds(xs, ctx)
     }
 }
 

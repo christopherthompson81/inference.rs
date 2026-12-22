@@ -447,6 +447,12 @@ macro_rules! multimodal_loader_table {
                 loader: Glm5NextVlLoader,
                 feature: "models-deepseek",
             },
+            Cohere2Vision {
+                cli: "cohere2_vision",
+                hf: "Cohere2VisionForConditionalGeneration",
+                loader: Cohere2VisionLoader,
+                feature: "models-other",
+            },
             HunYuanVL {
                 cli: "hunyuan_vl",
                 hf: "HunYuanVLForConditionalGeneration",

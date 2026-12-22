@@ -799,6 +799,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision, Video],
                 examples: &[ex!("zai-org/GLM-5.3-Flash")],
             },
+            Self::Cohere2Vision => ArchMetadata {
+                families: &["Command A Vision"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("CohereLabs/command-a-vision-07-2025")],
+            },
             Self::HunYuanVL => ArchMetadata {
                 families: &["HunyuanVL", "HunyuanOCR"],
                 modalities: &[Text, Vision],

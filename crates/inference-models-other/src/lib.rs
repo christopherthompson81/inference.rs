@@ -47,6 +47,7 @@ mod starcoder2_tests;
 inference_nn::json_config!(
     bert::Config,
     cohere::CohereConfig,
+    cohere::vision::Cohere2VisionConfig,
     ernie4_5::Config,
     ernie4_5::MoeConfig,
     exaone::Config,

@@ -373,3 +373,239 @@ fn cohere2_moe_forward_dense_first_and_shared_strategy() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn cohere2_vision_loader_metadata_and_image_sensitivity() -> anyhow::Result<()> {
+    use inference_models_other::cohere::vision::{Cohere2VisionConfig, Cohere2VisionModel};
+    use inference_models_other::loaders::Cohere2VisionLoader;
+    use inference_nn::device_map::AutoDeviceMapParams;
+    use inference_nn::loaders::{MultimodalLoaderType, MultimodalModelLoader};
+
+    let v_hidden = 16usize;
+    let v_inter = 32usize;
+    let v_heads = 2usize;
+    let v_patch = 4usize;
+    let v_img_size = 8usize; // 2x2 patches -> pixel shuffle by 2 => 1 token
+    let downsample = 2usize;
+    let image_token_id = 127u32;
+
+    let vision_config = serde_json::json!({
+        "hidden_size": v_hidden,
+        "intermediate_size": v_inter,
+        "num_hidden_layers": 1,
+        "num_attention_heads": v_heads,
+        "num_channels": 3,
+        "image_size": v_img_size,
+        "patch_size": v_patch,
+        "hidden_act": "gelu_pytorch_tanh",
+        "layer_norm_eps": 1e-6
+    });
+    let text_config = cohere_config(true, 0.25);
+    let cfg_json = serde_json::json!({
+        "architectures": ["Cohere2VisionForConditionalGeneration"],
+        "model_type": "cohere2_vision",
+        "image_token_id": image_token_id,
+        "downsample_factor": downsample,
+        "alignment_intermediate_size": 32,
+        "vision_config": vision_config,
+        "text_config": text_config
+    })
+    .to_string();
+
+    assert_eq!(
+        MultimodalLoaderType::from_causal_lm_name("Cohere2VisionForConditionalGeneration")?,
+        MultimodalLoaderType::Cohere2Vision
+    );
+    let loader = Cohere2VisionLoader;
+    assert_eq!(loader.num_layers(&cfg_json)?, LAYERS);
+    assert!(loader.supports_paged_attention(&cfg_json));
+    assert!(loader.supports_encoder_cache(&cfg_json));
+    let non_mapped =
+        loader.non_mapped_size_in_bytes(&cfg_json, DType::F32, 1.into(), None, None)?;
+    assert!(non_mapped > 0);
+    let max_act = loader.mapped_max_act_size_elems(
+        &cfg_json,
+        &AutoDeviceMapParams::Multimodal {
+            max_seq_len: 16,
+            max_batch_size: 1,
+            max_image_shape: (v_img_size, v_img_size),
+            max_num_images: 1,
+        },
+    )?;
+    assert!(max_act > 0);
+
+    let device = Device::Cpu;
+    let build_vb = || -> anyhow::Result<inference_quant::ShardedVarBuilder> {
+        let mut rng = StdRng::seed_from_u64(WEIGHT_SEED + 19);
+        let mut tensors = HashMap::new();
+        let grid = (v_img_size / v_patch) * (v_img_size / v_patch);
+
+        // SigLIP vision tower (`vision_tower.*`)
+        tensors.insert(
+            "vision_tower.embeddings.patch_embedding.weight".to_string(),
+            rand_tensor(&mut rng, &[v_hidden, 3, v_patch, v_patch], WEIGHT_STD)?,
+        );
+        tensors.insert(
+            "vision_tower.embeddings.patch_embedding.bias".to_string(),
+            rand_tensor(&mut rng, &[v_hidden], WEIGHT_STD)?,
+        );
+        tensors.insert(
+            "vision_tower.embeddings.position_embedding.weight".to_string(),
+            rand_tensor(&mut rng, &[grid, v_hidden], WEIGHT_STD)?,
+        );
+        let vl = "vision_tower.encoder.layers.0";
+        for ln in ["layer_norm1", "layer_norm2"] {
+            tensors.insert(
+                format!("{vl}.{ln}.weight"),
+                Tensor::ones(v_hidden, DType::F32, &device)?,
+            );
+            tensors.insert(
+                format!("{vl}.{ln}.bias"),
+                Tensor::zeros(v_hidden, DType::F32, &device)?,
+            );
+        }
+        for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+            tensors.insert(
+                format!("{vl}.self_attn.{proj}.weight"),
+                rand_tensor(&mut rng, &[v_hidden, v_hidden], WEIGHT_STD)?,
+            );
+            tensors.insert(
+                format!("{vl}.self_attn.{proj}.bias"),
+                rand_tensor(&mut rng, &[v_hidden], WEIGHT_STD)?,
+            );
+        }
+        tensors.insert(
+            format!("{vl}.mlp.fc1.weight"),
+            rand_tensor(&mut rng, &[v_inter, v_hidden], WEIGHT_STD)?,
+        );
+        tensors.insert(
+            format!("{vl}.mlp.fc1.bias"),
+            rand_tensor(&mut rng, &[v_inter], WEIGHT_STD)?,
+        );
+        tensors.insert(
+            format!("{vl}.mlp.fc2.weight"),
+            rand_tensor(&mut rng, &[v_hidden, v_inter], WEIGHT_STD)?,
+        );
+        tensors.insert(
+            format!("{vl}.mlp.fc2.bias"),
+            rand_tensor(&mut rng, &[v_hidden], WEIGHT_STD)?,
+        );
+        tensors.insert(
+            "vision_tower.post_layernorm.weight".to_string(),
+            Tensor::ones(v_hidden, DType::F32, &device)?,
+        );
+        tensors.insert(
+            "vision_tower.post_layernorm.bias".to_string(),
+            Tensor::zeros(v_hidden, DType::F32, &device)?,
+        );
+
+        // SwiGLU pixel-shuffle projector (`multi_modal_projector.*`)
+        let in_dim = v_hidden * downsample * downsample;
+        tensors.insert(
+            "multi_modal_projector.gate_proj.weight".to_string(),
+            rand_tensor(&mut rng, &[32, in_dim], WEIGHT_STD)?,
+        );
+        tensors.insert(
+            "multi_modal_projector.up_proj.weight".to_string(),
+            rand_tensor(&mut rng, &[32, in_dim], WEIGHT_STD)?,
+        );
+        tensors.insert(
+            "multi_modal_projector.down_proj.weight".to_string(),
+            rand_tensor(&mut rng, &[HIDDEN, 32], WEIGHT_STD)?,
+        );
+
+        // Cohere2 text model (`language_model.*`)
+        tensors.insert(
+            "language_model.model.embed_tokens.weight".to_string(),
+            rand_tensor(&mut rng, &[VOCAB, HIDDEN], WEIGHT_STD)?,
+        );
+        tensors.insert(
+            "language_model.model.norm.weight".to_string(),
+            Tensor::ones(HIDDEN, DType::F32, &device)?,
+        );
+        for l in 0..LAYERS {
+            let p = format!("language_model.model.layers.{l}");
+            tensors.insert(
+                format!("{p}.input_layernorm.weight"),
+                Tensor::ones(HIDDEN, DType::F32, &device)?,
+            );
+            for proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                tensors.insert(
+                    format!("{p}.self_attn.{proj}.weight"),
+                    rand_tensor(&mut rng, &[HIDDEN, HIDDEN], WEIGHT_STD)?,
+                );
+            }
+            tensors.insert(
+                format!("{p}.self_attn.q_norm.weight"),
+                Tensor::ones(HEAD_DIM, DType::F32, &device)?,
+            );
+            tensors.insert(
+                format!("{p}.self_attn.k_norm.weight"),
+                Tensor::ones(HEAD_DIM, DType::F32, &device)?,
+            );
+            tensors.insert(
+                format!("{p}.mlp.gate_proj.weight"),
+                rand_tensor(&mut rng, &[INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
+            );
+            tensors.insert(
+                format!("{p}.mlp.up_proj.weight"),
+                rand_tensor(&mut rng, &[INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
+            );
+            tensors.insert(
+                format!("{p}.mlp.down_proj.weight"),
+                rand_tensor(&mut rng, &[HIDDEN, INTERMEDIATE], WEIGHT_STD)?,
+            );
+        }
+        Ok(inference_quant::ShardedSafeTensors::wrap(
+            tensors,
+            DType::F32,
+            device.clone(),
+        ))
+    };
+
+    let cfg: Cohere2VisionConfig = serde_json::from_str(&cfg_json)?;
+    let input_ids = Tensor::new(&[1u32, image_token_id, 2u32], &device)?.unsqueeze(0)?;
+    let run = |pv: Option<Tensor>| -> anyhow::Result<Vec<f32>> {
+        let vb = build_vb()?;
+        let metadata = NormalLoadingMetadata {
+            paged_kv: None,
+            mapper: Box::new(DummyDeviceMapper {
+                nm_device: device.clone(),
+            }),
+            loading_isq: false,
+            real_device: device.clone(),
+            multi_progress: Arc::new(inference_nn::utils::progress::new_multi_progress()),
+            matformer_slicing_config: None,
+            rope_pairing: None,
+        };
+        let model = Cohere2VisionModel::new(&cfg, vb, metadata, AttentionImplementation::Eager)?;
+        let seqlen_offsets = [0usize];
+        let context_lens = [(2usize, 1usize)];
+        let position_ids = [0usize];
+        let flash_params = FlashParams::empty(false);
+        let mut ctx = ModelForwardContext::new(
+            &seqlen_offsets,
+            &context_lens,
+            &position_ids,
+            None,
+            &flash_params,
+        );
+        let logits = model.forward(&input_ids, pv, &mut ctx)?;
+        assert_eq!(logits.dims3()?, (1, 1, VOCAB));
+        Ok(logits.flatten_all()?.to_vec1::<f32>()?)
+    };
+
+    let img_a = Tensor::zeros((1, 3, v_img_size, v_img_size), DType::F32, &device)?;
+    let img_b = Tensor::ones((1, 3, v_img_size, v_img_size), DType::F32, &device)?;
+    let out_text = run(None)?;
+    let out_a = run(Some(img_a))?;
+    let out_b = run(Some(img_b))?;
+    assert!(out_a.iter().all(|v| v.is_finite()));
+    assert!(out_b.iter().all(|v| v.is_finite()));
+    assert_ne!(out_text, out_a, "image features must replace image token");
+    assert_ne!(
+        out_a, out_b,
+        "different images must produce different logits"
+    );
+    Ok(())
+}
