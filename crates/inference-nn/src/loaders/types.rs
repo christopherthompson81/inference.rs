@@ -367,6 +367,13 @@ macro_rules! normal_loader_table {
                 loader: Step3p5Loader,
                 feature: "models-other",
             },
+            MimoV2 {
+                cli: "mimo_v2",
+                hf: "MiMoV2ForCausalLM" | "MiMoV2FlashForCausalLM",
+                model_type: "mimo_v2",
+                loader: MimoV2Loader,
+                feature: "models-other",
+            },
         }
     };
 }

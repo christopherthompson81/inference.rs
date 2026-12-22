@@ -105,6 +105,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `BailingMoeV2ForCausalLM` | Ling 2.0 | <details><summary><code>inclusionAI/Ling-flash-2.0</code></summary><code>inference run -m inclusionAI/Ling-flash-2.0</code></details> |
 | `SarvamMoEForCausalLM` | Sarvam MoE | <details><summary><code>sarvamai/sarvam-30b</code></summary><code>inference run -m sarvamai/sarvam-30b</code></details> |
 | `Step3p5ForCausalLM` | Step-3.5-Flash | <details><summary><code>stepfun-ai/Step-3.5-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.5-Flash</code></details> |
+| `MiMoV2ForCausalLM` | MiMo-V2-Flash, MiMo-V2.5 | <details><summary><code>XiaomiMiMo/MiMo-V2-Flash</code> (MiMo-V2-Flash), <code>XiaomiMiMo/MiMo-V2.5</code> (MiMo-V2.5)</summary><code>inference run -m XiaomiMiMo/MiMo-V2-Flash</code><br><code>inference run -m XiaomiMiMo/MiMo-V2.5</code></details> |
 
 ## Multimodal models
 
