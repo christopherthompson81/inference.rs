@@ -318,6 +318,13 @@ macro_rules! normal_loader_table {
                 feature: "models-other",
             },
             SeedOss { cli: "seed_oss", hf: "SeedOssForCausalLM", model_type: "seed_oss", loader: SeedOssLoader, feature: "models-other" },
+            Step3p5 {
+                cli: "step3p5",
+                hf: "Step3p5ForCausalLM",
+                model_type: "step3p5",
+                loader: Step3p5Loader,
+                feature: "models-other",
+            },
         }
     };
 }

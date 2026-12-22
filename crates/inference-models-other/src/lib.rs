@@ -43,6 +43,7 @@ pub mod seed_oss;
 pub mod starcoder2;
 #[cfg(test)]
 mod starcoder2_tests;
+pub mod step3p5;
 
 inference_nn::json_config!(
     bert::Config,
@@ -70,4 +71,5 @@ inference_nn::json_config!(
     paddleocr_vl::config::Config,
     seed_oss::Config,
     starcoder2::Config,
+    step3p5::Step3p5Config,
 );
