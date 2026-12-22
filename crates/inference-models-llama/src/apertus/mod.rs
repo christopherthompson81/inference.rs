@@ -12,7 +12,7 @@ use crate::{
     attention::{AttentionMask, Sdpa, SdpaParams},
     device_map::DeviceMapper,
     kv_cache::{EitherCache, NormalCache},
-    layers::{RmsNorm, RotaryEmbedding},
+    layers::{Llama3RopeConfig, Llama3RopeSpec, Llama3RotaryEmbedding, RmsNorm, RotaryEmbedding},
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
     paged_attention::{AttentionImplementation, KvCacheLayout, ModelConfigMetadata},
     serde_default_fn,
@@ -41,6 +41,10 @@ pub struct ApertusConfig {
     pub rms_norm_eps: f64,
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f32,
+    #[serde(default)]
+    pub rope_scaling: Option<Llama3RopeConfig>,
+    #[serde(default)]
+    pub rope_parameters: Option<Llama3RopeConfig>,
     #[serde(default = "default_false")]
     pub tie_word_embeddings: bool,
     #[serde(default)]
@@ -266,14 +270,21 @@ impl ApertusModel {
             .get((cfg.vocab_size, cfg.hidden_size), "weight")?;
         let dtype = emb_w.dtype();
         let embed_tokens = Embedding::new(emb_w.clone(), cfg.hidden_size);
-        let rotary_emb = Arc::new(RotaryEmbedding::new(
-            cfg.rope_theta,
-            cfg.head_dim(),
-            cfg.max_position_embeddings,
-            &device,
-            true,
-            dtype,
-        )?);
+        let rotary_emb = Arc::new(
+            Llama3RotaryEmbedding::new(
+                dtype,
+                Llama3RopeSpec {
+                    rope_theta: cfg.rope_theta,
+                    head_dim: cfg.head_dim(),
+                    max_position_embeddings: cfg.max_position_embeddings,
+                    scaling: cfg.rope_scaling.as_ref().or(cfg.rope_parameters.as_ref()),
+                },
+                &device,
+                true,
+                None,
+            )?
+            .into_inner(),
+        );
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             layers.push(ApertusLayer::load(

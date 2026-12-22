@@ -308,7 +308,7 @@ impl Plamo2Layer {
                     &q,
                     &k,
                     &v,
-                    &AttentionMask::None,
+                    &AttentionMask::CausalFlash,
                     Some(ctx.flash_params()),
                     sdpa_params,
                 )?;

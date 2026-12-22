@@ -1154,11 +1154,16 @@ pub enum Llama3RopeType {
 
 #[derive(Debug, Clone, inference_json::FromJson, Serialize, Default)]
 pub struct Llama3RopeConfig {
+    #[serde(default = "default_rope_factor")]
     pub factor: f32,
     pub low_freq_factor: Option<f32>,
     pub high_freq_factor: Option<f32>,
     pub original_max_position_embeddings: Option<usize>,
     pub rope_type: Llama3RopeType,
+}
+
+fn default_rope_factor() -> f32 {
+    1.0
 }
 
 /// RoPE geometry plus optional Llama3/linear scaling, taken from each model's config.
