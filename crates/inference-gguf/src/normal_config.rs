@@ -120,6 +120,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_deepseek_v2,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Dots3Note,
+        build: build_deepseek_v2,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::DeepSeekV3,
         build: build_deepseek_v3,
     },
@@ -4925,8 +4929,8 @@ mod tests {
     use super::*;
     mod models {
         pub use inference_models_deepseek::{
-            bailing_moe_v3, deepseek, deepseek_v4, glm_moe_dsa, glm4, glm4_moe, glm4_moe_lite, hy4,
-            kimi_k3, kimi_linear, mistral4,
+            bailing_moe_v3, deepseek, deepseek_v4, dots3_note, glm_moe_dsa, glm4, glm4_moe,
+            glm4_moe_lite, hy4, kimi_k3, kimi_linear, mistral4,
         };
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{llama, mistral, mixtral, smollm3};
@@ -5019,6 +5023,7 @@ mod tests {
                 | NormalLoaderType::Hy4
                 | NormalLoaderType::BailingMoeV3
                 | NormalLoaderType::Dots1
+                | NormalLoaderType::Dots3Note
                 | NormalLoaderType::DeepSeekV3
                 | NormalLoaderType::DeepSeekV32
                 | NormalLoaderType::DeepSeekV4
@@ -5227,6 +5232,7 @@ mod tests {
                 | NormalLoaderType::Hy4
                 | NormalLoaderType::BailingMoeV3
                 | NormalLoaderType::Dots1
+                | NormalLoaderType::Dots3Note
                 | NormalLoaderType::DeepSeekV3
                 | NormalLoaderType::DeepSeekV32
                 | NormalLoaderType::DeepSeekV4
@@ -5636,6 +5642,11 @@ mod tests {
             NormalLoaderType::Dots1 => {
                 assert_deserializes(loader, config, models::dots::Dots1Config::from_json)
             }
+            NormalLoaderType::Dots3Note => assert_deserializes(
+                loader,
+                config,
+                models::dots3_note::Dots3NoteConfig::from_json,
+            ),
             NormalLoaderType::DeepSeekV4 => assert_deserializes(
                 loader,
                 config,

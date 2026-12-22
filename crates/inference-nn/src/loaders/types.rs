@@ -158,6 +158,13 @@ macro_rules! normal_loader_table {
                 loader: BailingMoeV3Loader,
                 feature: "models-deepseek",
             },
+            Dots3Note {
+                cli: "dots3_note",
+                hf: "Dots3NoteForCausalLM" | "Dots3NoteTextForCausalLM",
+                model_type: "dots3_note",
+                loader: Dots3NoteLoader,
+                feature: "models-deepseek",
+            },
             DeepSeekV2 {
                 cli: "deepseekv2",
                 hf: "DeepseekV2ForCausalLM",

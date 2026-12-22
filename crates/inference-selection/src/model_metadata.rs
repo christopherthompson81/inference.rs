@@ -134,6 +134,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("inclusionAI/Ling-3.0-flash")],
             },
+            Self::Dots3Note => ArchMetadata {
+                families: &["dots3-note"],
+                modalities: m,
+                examples: &[ex!("dots-studio/dots3-note-prev")],
+            },
             Self::DeepSeekV2 => ArchMetadata {
                 families: &["DeepSeek-V2"],
                 modalities: m,
