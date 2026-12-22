@@ -554,6 +554,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("mistralai/Mistral-Small-3.2-24B-Instruct-2506")],
             },
+            Self::MistralSmall4 => ArchMetadata {
+                families: &["Mistral Small 4"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("mistralai/Mistral-Small-4-119B-2603")],
+            },
             Self::Llama4 => ArchMetadata {
                 families: &["Llama 4"],
                 modalities: &[Text, Vision],

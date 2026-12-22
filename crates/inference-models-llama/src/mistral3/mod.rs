@@ -348,12 +348,7 @@ impl IsqModel for Mistral3Model {
     }
 }
 
-#[derive(Default)]
-pub struct Mistral3SpecificArgs {
-    pub image_sizes: Option<Vec<(u32, u32)>>,
-    pub image_hashes: Vec<u64>,
-    pub packed_layout: Option<PackedMultimodalLayout>,
-}
+pub use inference_nn::vision::mistral3::Mistral3SpecificArgs;
 
 impl crate::speculative::SpeculativeTargetMixin for Mistral3Model {}
 
