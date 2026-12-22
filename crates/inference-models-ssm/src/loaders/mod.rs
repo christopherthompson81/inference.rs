@@ -28,6 +28,7 @@ mod inkling2;
 mod inkling2_vl;
 mod jamba;
 mod lfm2;
+mod lfm2_bidirectional;
 mod lfm2_decision;
 mod lfm2vl;
 mod mamba;
@@ -47,6 +48,7 @@ pub use inkling2::*;
 pub use inkling2_vl::*;
 pub use jamba::*;
 pub use lfm2::*;
+pub use lfm2_bidirectional::*;
 pub use lfm2_decision::*;
 pub use lfm2vl::*;
 pub use mamba::*;
@@ -84,5 +86,6 @@ inference_nn::boxed_loaders!(
 );
 inference_nn::boxed_loaders!(
     EmbeddingModelLoader:
+    Lfm2BidirectionalLoader,
     Lfm2DecisionLoader,
 );
