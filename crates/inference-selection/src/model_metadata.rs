@@ -641,6 +641,14 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision, Audio],
                 examples: &[ex!("openbmb/MiniCPM-o-2_6")],
             },
+            Self::MiniCpmV => ArchMetadata {
+                families: &["MiniCPM-V 4.6", "MiniCPM-V 4.7", "MiniCPM-OCR 1.0"],
+                modalities: &[Text, Vision],
+                examples: &[
+                    ex!("openbmb/MiniCPM-V-4.7-35B-A3B", "MiniCPM-V-4.7-35B-A3B"),
+                    ex!("openbmb/MiniCPM-V-4.7-1B", "MiniCPM-V-4.7-1B"),
+                ],
+            },
             Self::Phi4MM => ArchMetadata {
                 families: &["Phi-4-multimodal"],
                 modalities: &[Text, Vision, Audio],
