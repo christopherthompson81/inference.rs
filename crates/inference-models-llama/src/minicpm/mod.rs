@@ -23,17 +23,24 @@ use crate::{
 
 pub use config::MiniCpmConfig;
 
-fn causal_mask(seq_len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
-    let mut data = vec![f32::NEG_INFINITY; seq_len * seq_len];
-    for r in 0..seq_len {
-        for c in 0..=r {
-            data[r * seq_len + c] = 0.0;
+fn causal_mask(q_len: usize, k_len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
+    let offset = k_len.saturating_sub(q_len);
+    let mut data = vec![f32::NEG_INFINITY; q_len * k_len];
+    for r in 0..q_len {
+        let q_pos = offset + r;
+        for c in 0..=q_pos.min(k_len.saturating_sub(1)) {
+            data[r * k_len + c] = 0.0;
         }
     }
-    Tensor::from_vec(data, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)
+    Tensor::from_vec(data, (1, 1, q_len, k_len), device)?.to_dtype(dtype)
 }
 
-fn apply_long_rope(xs: &Tensor, rope_theta: f64, factors: Option<&[f64]>) -> Result<Tensor> {
+fn apply_long_rope(
+    xs: &Tensor,
+    rope_theta: f64,
+    factors: Option<&[f64]>,
+    offset: usize,
+) -> Result<Tensor> {
     let (_, _, s, d) = xs.dims4()?;
     let half = d / 2;
     let d_f64 = f64::from(u32::try_from(d).map_err(inference_tensor::Error::wrap)?);
@@ -49,7 +56,7 @@ fn apply_long_rope(xs: &Tensor, rope_theta: f64, factors: Option<&[f64]>) -> Res
         .collect();
     let mut cos = Vec::with_capacity(s * half);
     let mut sin = Vec::with_capacity(s * half);
-    for pos in 0..s {
+    for pos in offset..(offset + s) {
         let p = f64::from(u32::try_from(pos).map_err(inference_tensor::Error::wrap)?);
         for &f in &inv_freq {
             let angle = p * f64::from(f);
@@ -166,7 +173,13 @@ impl MiniCpmAttn {
         })
     }
 
-    fn forward(&self, xs: &Tensor, factors: Option<&[f64]>) -> Result<Tensor> {
+    fn forward(
+        &self,
+        xs: &Tensor,
+        factors: Option<&[f64]>,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
         let (b, s, _) = xs.dims3()?;
         let q = self
             .q_proj
@@ -184,9 +197,11 @@ impl MiniCpmAttn {
             .reshape((b, s, self.num_kv_heads, self.head_dim))?
             .transpose(1, 2)?
             .contiguous()?;
-        let q = apply_long_rope(&q, self.rope_theta, factors)?.contiguous()?;
-        let k = apply_long_rope(&k, self.rope_theta, factors)?.contiguous()?;
-        let mask = AttentionMask::Custom(causal_mask(s, q.dtype(), q.device())?);
+        let q = apply_long_rope(&q, self.rope_theta, factors, offset)?.contiguous()?;
+        let k = apply_long_rope(&k, self.rope_theta, factors, offset)?.contiguous()?;
+        let (k, v) = kv_cache.append(&k, &v)?;
+        let k_len = k.dim(2)?;
+        let mask = AttentionMask::Custom(causal_mask(s, k_len, q.dtype(), q.device())?);
         let params = SdpaParams {
             n_kv_groups: (self.num_q_heads / self.num_kv_heads).max(1),
             softcap: None,
@@ -231,11 +246,19 @@ impl MiniCpmLayer {
         })
     }
 
-    fn forward(&self, xs: &Tensor, factors: Option<&[f64]>) -> Result<Tensor> {
-        let a = (self
-            .attn
-            .forward(&self.input_layernorm.forward(xs)?, factors)?
-            * self.res_scale)?;
+    fn forward(
+        &self,
+        xs: &Tensor,
+        factors: Option<&[f64]>,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
+        let a = (self.attn.forward(
+            &self.input_layernorm.forward(xs)?,
+            factors,
+            kv_cache,
+            offset,
+        )? * self.res_scale)?;
         let h = (xs + a)?;
         let m = (self
             .mlp
@@ -327,11 +350,13 @@ impl MiniCpmModel {
 
     pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
         let s = input_ids.dim(1)?;
-        let factors = self.cfg_raw.rope_factors(s);
+        let offset = ctx.seqlen_offsets()[0];
+        let factors = self.cfg_raw.rope_factors(offset + s);
+        let cache = &mut self.cache.normal().0;
         let mut xs =
             (self.embed_tokens.embedding_forward(input_ids, self.dtype)? * self.scale_emb)?;
-        for layer in &self.layers {
-            xs = layer.forward(&xs, factors)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            xs = layer.forward(&xs, factors, &mut cache[i], offset)?;
         }
         let xs = self.norm.forward(&xs)?;
         let xs = ctx.logits(&xs)?;
@@ -453,7 +478,13 @@ impl MiniCpm3Mla {
         })
     }
 
-    fn forward(&self, xs: &Tensor, factors: Option<&[f64]>) -> Result<Tensor> {
+    fn forward(
+        &self,
+        xs: &Tensor,
+        factors: Option<&[f64]>,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
         let (b, s, _) = xs.dims3()?;
         let q_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim;
         let q_raw = self
@@ -466,6 +497,7 @@ impl MiniCpm3Mla {
             &q_raw.narrow(D::Minus1, self.qk_nope_head_dim, self.qk_rope_head_dim)?,
             self.rope_theta,
             factors,
+            offset,
         )?;
         let q = Tensor::cat(&[q_nope, q_rope], D::Minus1)?.contiguous()?;
 
@@ -477,7 +509,7 @@ impl MiniCpm3Mla {
             .narrow(D::Minus1, self.kv_lora_rank, self.qk_rope_head_dim)?
             .unsqueeze(1)?
             .expand((b, self.num_heads, s, self.qk_rope_head_dim))?;
-        let k_rope = apply_long_rope(&k_rope, self.rope_theta, factors)?;
+        let k_rope = apply_long_rope(&k_rope, self.rope_theta, factors, offset)?;
         let kv_b = self
             .kv_b_proj
             .forward(&c_kv)?
@@ -493,8 +525,10 @@ impl MiniCpm3Mla {
             .narrow(D::Minus1, self.qk_nope_head_dim, self.v_head_dim)?
             .contiguous()?;
         let k = Tensor::cat(&[k_nope, k_rope], D::Minus1)?.contiguous()?;
+        let (k, v) = kv_cache.append(&k, &v)?;
+        let k_len = k.dim(2)?;
 
-        let mask = AttentionMask::Custom(causal_mask(s, q.dtype(), q.device())?);
+        let mask = AttentionMask::Custom(causal_mask(s, k_len, q.dtype(), q.device())?);
         let params = SdpaParams {
             n_kv_groups: 1,
             softcap: None,
@@ -544,11 +578,19 @@ impl MiniCpm3Layer {
         })
     }
 
-    fn forward(&self, xs: &Tensor, factors: Option<&[f64]>) -> Result<Tensor> {
-        let a = (self
-            .attn
-            .forward(&self.input_layernorm.forward(xs)?, factors)?
-            * self.res_scale)?;
+    fn forward(
+        &self,
+        xs: &Tensor,
+        factors: Option<&[f64]>,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
+        let a = (self.attn.forward(
+            &self.input_layernorm.forward(xs)?,
+            factors,
+            kv_cache,
+            offset,
+        )? * self.res_scale)?;
         let h = (xs + a)?;
         let m = (self
             .mlp
@@ -643,11 +685,13 @@ impl MiniCpm3Model {
 
     pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
         let s = input_ids.dim(1)?;
-        let factors = self.cfg_raw.rope_factors(s);
+        let offset = ctx.seqlen_offsets()[0];
+        let factors = self.cfg_raw.rope_factors(offset + s);
+        let cache = &mut self.cache.normal().0;
         let mut xs =
             (self.embed_tokens.embedding_forward(input_ids, self.dtype)? * self.scale_emb)?;
-        for layer in &self.layers {
-            xs = layer.forward(&xs, factors)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            xs = layer.forward(&xs, factors, &mut cache[i], offset)?;
         }
         let xs = self.norm.forward(&xs)?;
         let xs = ctx.logits(&xs)?;

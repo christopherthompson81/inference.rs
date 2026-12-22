@@ -22,7 +22,12 @@ use crate::{
 
 pub use config::BailingMoeConfig;
 
-fn apply_partial_rope(xs: &Tensor, rope_theta: f64, partial_factor: f64) -> Result<Tensor> {
+fn apply_partial_rope(
+    xs: &Tensor,
+    rope_theta: f64,
+    partial_factor: f64,
+    offset: usize,
+) -> Result<Tensor> {
     let (_, _, s, d) = xs.dims4()?;
     let rotary_dim = {
         let d_f = f64::from(u32::try_from(d).map_err(inference_tensor::Error::wrap)?);
@@ -47,7 +52,7 @@ fn apply_partial_rope(xs: &Tensor, rope_theta: f64, partial_factor: f64) -> Resu
         .collect();
     let mut cos = Vec::with_capacity(s * half);
     let mut sin = Vec::with_capacity(s * half);
-    for pos in 0..s {
+    for pos in offset..(offset + s) {
         let p = f64::from(u32::try_from(pos).map_err(inference_tensor::Error::wrap)?);
         for &f in &inv_freq {
             let angle = p * f64::from(f);
@@ -74,14 +79,16 @@ fn apply_partial_rope(xs: &Tensor, rope_theta: f64, partial_factor: f64) -> Resu
     }
 }
 
-fn causal_mask(seq_len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
-    let mut data = vec![f32::NEG_INFINITY; seq_len * seq_len];
-    for r in 0..seq_len {
-        for c in 0..=r {
-            data[r * seq_len + c] = 0.0;
+fn causal_mask(q_len: usize, k_len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
+    let offset = k_len.saturating_sub(q_len);
+    let mut data = vec![f32::NEG_INFINITY; q_len * k_len];
+    for r in 0..q_len {
+        let q_pos = offset + r;
+        for c in 0..=q_pos.min(k_len.saturating_sub(1)) {
+            data[r * k_len + c] = 0.0;
         }
     }
-    Tensor::from_vec(data, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)
+    Tensor::from_vec(data, (1, 1, q_len, k_len), device)?.to_dtype(dtype)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,7 +171,12 @@ impl BailingAttention {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    fn forward(
+        &self,
+        xs: &Tensor,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
         let (b, s, _) = xs.dims3()?;
         let qkv = self.qkv_proj.forward(xs)?;
         let q_dim = self.num_heads * self.head_dim;
@@ -193,13 +205,17 @@ impl BailingAttention {
             &q.transpose(1, 2)?.contiguous()?,
             self.rope_theta,
             self.partial_rotary_factor,
+            offset,
         )?;
         let k = apply_partial_rope(
             &k.transpose(1, 2)?.contiguous()?,
             self.rope_theta,
             self.partial_rotary_factor,
+            offset,
         )?;
-        let mask = AttentionMask::Custom(causal_mask(s, q.dtype(), q.device())?);
+        let (k, v) = kv_cache.append(&k.contiguous()?, &v.contiguous()?)?;
+        let k_len = k.dim(2)?;
+        let mask = AttentionMask::Custom(causal_mask(s, k_len, q.dtype(), q.device())?);
         let sdpa_params = SdpaParams {
             n_kv_groups: self.num_heads / self.num_kv_heads,
             softcap: None,
@@ -471,8 +487,16 @@ impl BailingLayer {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let h = (xs + self.attn.forward(&self.input_layernorm.forward(xs)?)?)?;
+    fn forward(
+        &self,
+        xs: &Tensor,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
+        let h = (xs
+            + self
+                .attn
+                .forward(&self.input_layernorm.forward(xs)?, kv_cache, offset)?)?;
         &h + self
             .mlp
             .forward(&self.post_attention_layernorm.forward(&h)?)?
@@ -559,9 +583,11 @@ impl BailingMoeModel {
     }
 
     pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        let offset = ctx.seqlen_offsets()[0];
+        let cache = &mut self.cache.normal().0;
         let mut xs = self.embed_tokens.embedding_forward(input_ids, self.dtype)?;
-        for layer in &self.layers {
-            xs = layer.forward(&xs)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            xs = layer.forward(&xs, &mut cache[i], offset)?;
         }
         let mut xs = self.norm.forward(&xs)?;
         if self.norm_head {

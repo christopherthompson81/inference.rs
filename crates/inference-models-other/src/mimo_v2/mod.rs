@@ -27,22 +27,30 @@ use crate::{
 pub use config::MimoV2Config;
 
 fn causal_mask(
-    seq_len: usize,
+    q_len: usize,
+    k_len: usize,
     window: Option<usize>,
     dtype: DType,
     device: &Device,
 ) -> Result<Tensor> {
-    let mut data = vec![f32::NEG_INFINITY; seq_len * seq_len];
-    for r in 0..seq_len {
-        let start = window.map_or(0, |w| (r + 1).saturating_sub(w));
-        for c in start..=r {
-            data[r * seq_len + c] = 0.0;
+    let offset = k_len.saturating_sub(q_len);
+    let mut data = vec![f32::NEG_INFINITY; q_len * k_len];
+    for r in 0..q_len {
+        let q_pos = offset + r;
+        let start = window.map_or(0, |w| (q_pos + 1).saturating_sub(w));
+        for c in start..=q_pos.min(k_len.saturating_sub(1)) {
+            data[r * k_len + c] = 0.0;
         }
     }
-    Tensor::from_vec(data, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)
+    Tensor::from_vec(data, (1, 1, q_len, k_len), device)?.to_dtype(dtype)
 }
 
-fn apply_partial_rope(xs: &Tensor, rotary_dim: usize, rope_theta: f64) -> Result<Tensor> {
+fn apply_partial_rope(
+    xs: &Tensor,
+    rotary_dim: usize,
+    rope_theta: f64,
+    offset: usize,
+) -> Result<Tensor> {
     let (_, _, s, d) = xs.dims4()?;
     if rotary_dim == 0 || rotary_dim > d {
         return Ok(xs.clone());
@@ -60,7 +68,7 @@ fn apply_partial_rope(xs: &Tensor, rotary_dim: usize, rope_theta: f64) -> Result
         .collect();
     let mut cos = Vec::with_capacity(s * half);
     let mut sin = Vec::with_capacity(s * half);
-    for pos in 0..s {
+    for pos in offset..(offset + s) {
         let p = f64::from(u32::try_from(pos).map_err(inference_tensor::Error::wrap)?);
         for &f in &inv_freq {
             let angle = p * f64::from(f);
@@ -195,7 +203,12 @@ impl MimoV2Attention {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    fn forward(
+        &self,
+        xs: &Tensor,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
         let (b, s, _) = xs.dims3()?;
         let q_out = self.num_q_heads * self.qk_head_dim;
         let k_out = self.num_kv_heads * self.qk_head_dim;
@@ -232,10 +245,12 @@ impl MimoV2Attention {
             .transpose(1, 2)?
             .contiguous()?;
 
-        let q = apply_partial_rope(&q, self.rotary_dim, self.rope_theta)?.contiguous()?;
-        let k = apply_partial_rope(&k, self.rotary_dim, self.rope_theta)?.contiguous()?;
+        let q = apply_partial_rope(&q, self.rotary_dim, self.rope_theta, offset)?.contiguous()?;
+        let k = apply_partial_rope(&k, self.rotary_dim, self.rope_theta, offset)?.contiguous()?;
+        let (k, v) = kv_cache.append(&k, &v)?;
+        let k_len = k.dim(2)?;
 
-        let mask_tensor = causal_mask(s, self.window, q.dtype(), q.device())?;
+        let mask_tensor = causal_mask(s, k_len, self.window, q.dtype(), q.device())?;
         let mask = AttentionMask::Custom(mask_tensor);
         let n_kv_groups = (self.num_q_heads / self.num_kv_heads).max(1);
         let sdpa_params = SdpaParams {
@@ -485,8 +500,16 @@ impl MimoV2Layer {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let h = (xs + self.attn.forward(&self.input_layernorm.forward(xs)?)?)?;
+    fn forward(
+        &self,
+        xs: &Tensor,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
+        let h = (xs
+            + self
+                .attn
+                .forward(&self.input_layernorm.forward(xs)?, kv_cache, offset)?)?;
         &h + self
             .mlp
             .forward(&self.post_attention_layernorm.forward(&h)?)?
@@ -532,7 +555,10 @@ impl MimoV2MtpLayer {
         let e = self.enorm.forward(token_embeds)?;
         let h = self.hnorm.forward(hidden)?;
         let fused = self.eh_proj.forward(&Tensor::cat(&[e, h], D::Minus1)?)?;
-        let out = self.layer.forward(&fused)?;
+        let mtp_cache = EitherCache::Normal(NormalCache::new(1, fused.dim(1)?));
+        let out = self
+            .layer
+            .forward(&fused, &mut mtp_cache.normal().0[0], 0)?;
         self.shared_head_norm.forward(&out)
     }
 
@@ -639,8 +665,10 @@ impl MimoV2Model {
         mut xs: Tensor,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        for layer in &self.layers {
-            xs = layer.forward(&xs)?;
+        let offset = ctx.seqlen_offsets()[0];
+        let cache = &mut self.cache.normal().0;
+        for (i, layer) in self.layers.iter().enumerate() {
+            xs = layer.forward(&xs, &mut cache[i], offset)?;
         }
         let xs = self.norm.forward(&xs)?;
         let xs = ctx.logits(&xs)?;
