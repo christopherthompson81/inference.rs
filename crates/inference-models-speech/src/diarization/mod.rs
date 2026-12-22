@@ -2,9 +2,11 @@
 //! cut from them. Streaming Sortformer v2 and Nemotron-3 Diarization, both behind an arrival-order speaker cache.
 
 mod cache;
+pub mod diarizen;
 mod nemotron3;
 mod sortformer;
 
+pub use diarizen::{DiariZenConfig, DiariZenDiarizer};
 pub use nemotron3::{
     NemoLayerProjections, NemoProjection, NemoQkv, NemoTransformer, NemoTransformerConfig,
     Nemotron3Config, Nemotron3Diarizer, Nemotron3Files, release_name,
@@ -15,6 +17,7 @@ pub use sortformer::{SortformerConfig, SortformerDiarizer, is_sortformer};
 pub enum Diarizer {
     Nemotron3(Box<Nemotron3Diarizer>),
     Sortformer(Box<SortformerDiarizer>),
+    DiariZen(Box<DiariZenDiarizer>),
 }
 
 impl Diarizer {
@@ -23,6 +26,7 @@ impl Diarizer {
         match self {
             Self::Nemotron3(d) => d.sample_rate(),
             Self::Sortformer(d) => d.sample_rate(),
+            Self::DiariZen(d) => d.sample_rate(),
         }
     }
 
@@ -30,6 +34,7 @@ impl Diarizer {
         match self {
             Self::Nemotron3(d) => d.device(),
             Self::Sortformer(d) => d.device(),
+            Self::DiariZen(d) => d.device(),
         }
     }
 
@@ -54,6 +59,7 @@ impl Diarizer {
         match self {
             Self::Nemotron3(d) => d.diarize_reporting(pcm, sample_rate, threshold, progress),
             Self::Sortformer(d) => d.diarize_reporting(pcm, sample_rate, threshold, progress),
+            Self::DiariZen(d) => d.diarize_reporting(pcm, sample_rate, threshold, progress),
         }
     }
 }
