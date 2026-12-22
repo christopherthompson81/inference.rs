@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 73;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 76;
 pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 59;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -650,6 +650,9 @@ const SEED_OSS_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::Cohere2,
     NormalLoaderType::Cohere2Moe,
     NormalLoaderType::Step3p5,
+    NormalLoaderType::BailingMoe,
+    NormalLoaderType::BailingMoeV2,
+    NormalLoaderType::SarvamMoe,
 ];
 const EXAONE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone];
 const EXAONE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone4];
@@ -1657,6 +1660,21 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     },
     NativeModelAdapter {
         loader: NormalLoaderType::Step3p5,
+        architectures: &[CanonicalGgufArchitecture::SeedOss],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::BailingMoe,
+        architectures: &[CanonicalGgufArchitecture::SeedOss],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::BailingMoeV2,
+        architectures: &[CanonicalGgufArchitecture::SeedOss],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::SarvamMoe,
         architectures: &[CanonicalGgufArchitecture::SeedOss],
         layouts: &[GgufLayout::Direct],
     },

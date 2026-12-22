@@ -4,6 +4,7 @@
 
 mod audio_clips;
 mod audio_flamingo3_tiny;
+mod bailing_moe_tiny;
 mod bert_embedding_tiny;
 mod cohere_asr_tiny;
 mod cohere_tiny;

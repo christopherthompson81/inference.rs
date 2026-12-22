@@ -73,10 +73,11 @@ pub use inference_models_llama::loaders::{
 };
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
-    Cohere2Loader, CohereLoader, Ernie4_5Loader, Ernie4_5MoeLoader, Exaone4Loader, ExaoneLoader,
-    ExaoneMoeLoader, GptOssLoader, HunYuanDenseV1Loader, HunYuanMoEV1Loader, Minimax01Loader,
-    MinimaxM2Loader, MinimaxM3Loader, Olmo2Loader, OlmoLoader, OlmoeLoader, SeedOssLoader,
-    Starcoder2Loader, Step3p5Loader,
+    BailingMoeLoader, BailingMoeV2Loader, Cohere2Loader, CohereLoader, Ernie4_5Loader,
+    Ernie4_5MoeLoader, Exaone4Loader, ExaoneLoader, ExaoneMoeLoader, GptOssLoader,
+    HunYuanDenseV1Loader, HunYuanMoEV1Loader, Minimax01Loader, MinimaxM2Loader, MinimaxM3Loader,
+    Olmo2Loader, OlmoLoader, OlmoeLoader, SarvamMoeLoader, SeedOssLoader, Starcoder2Loader,
+    Step3p5Loader,
 };
 #[cfg(feature = "models-phi")]
 pub use inference_models_phi::loaders::{Phi2Loader, Phi3_5MoELoader, Phi3Loader};
