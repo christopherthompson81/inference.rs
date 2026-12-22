@@ -116,6 +116,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_deepseek_v2,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Dots1,
+        build: build_deepseek_v2,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::DeepSeekV3,
         build: build_deepseek_v3,
     },
@@ -4932,7 +4936,9 @@ mod tests {
             step3p5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
-        pub use inference_models_qwen::{qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next};
+        pub use inference_models_qwen::{
+            dots, qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next,
+        };
         pub use inference_models_ssm::{
             falcon_h1, granite, inkling2, jamba, lfm2, mamba, mamba2, nemotron_h, rwkv_hybrid,
             rwkv6, rwkv7,
@@ -5012,6 +5018,7 @@ mod tests {
                 | NormalLoaderType::Mistral4
                 | NormalLoaderType::Hy4
                 | NormalLoaderType::BailingMoeV3
+                | NormalLoaderType::Dots1
                 | NormalLoaderType::DeepSeekV3
                 | NormalLoaderType::DeepSeekV32
                 | NormalLoaderType::DeepSeekV4
@@ -5219,6 +5226,7 @@ mod tests {
                 | NormalLoaderType::Mistral4
                 | NormalLoaderType::Hy4
                 | NormalLoaderType::BailingMoeV3
+                | NormalLoaderType::Dots1
                 | NormalLoaderType::DeepSeekV3
                 | NormalLoaderType::DeepSeekV32
                 | NormalLoaderType::DeepSeekV4
@@ -5625,6 +5633,9 @@ mod tests {
                 config,
                 models::bailing_moe_v3::BailingMoeV3Config::from_json,
             ),
+            NormalLoaderType::Dots1 => {
+                assert_deserializes(loader, config, models::dots::Dots1Config::from_json)
+            }
             NormalLoaderType::DeepSeekV4 => assert_deserializes(
                 loader,
                 config,

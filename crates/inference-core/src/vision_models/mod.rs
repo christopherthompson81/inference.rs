@@ -30,6 +30,8 @@ pub(crate) mod cohere2_vision;
 pub(crate) mod deepseek_ocr;
 #[cfg(feature = "models-deepseek")]
 pub(crate) mod deepseek_v4;
+#[cfg(feature = "models-qwen")]
+pub(crate) mod dots_ocr;
 #[cfg(feature = "models-gemma")]
 pub(crate) mod gemma3;
 #[cfg(feature = "models-gemma")]

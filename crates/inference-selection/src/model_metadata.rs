@@ -198,6 +198,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("zai-org/GLM-5.3-Flash")],
             },
+            Self::Dots1 => ArchMetadata {
+                families: &["dots.llm1"],
+                modalities: m,
+                examples: &[ex!("dots-studio/dots.llm1.inst")],
+            },
             Self::Qwen3Moe => ArchMetadata {
                 families: &["Qwen3 MoE"],
                 modalities: m,
@@ -577,6 +582,11 @@ impl SupportedArch for MultimodalLoaderType {
                 families: &["Llama 3.2 Vision"],
                 modalities: &[Text, Vision],
                 examples: &[ex!("meta-llama/Llama-3.2-11B-Vision-Instruct")],
+            },
+            Self::DotsOcr => ArchMetadata {
+                families: &["dots.ocr"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("dots-studio/dots.ocr")],
             },
             Self::Qwen2VL => ArchMetadata {
                 families: &["Qwen2-VL"],

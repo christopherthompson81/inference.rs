@@ -50,6 +50,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Glm4MoeForCausalLM` | GLM-4.7 | <details><summary><code>zai-org/GLM-4.7</code></summary><code>inference run -m zai-org/GLM-4.7</code></details> |
 | `GlmMoeDsaForCausalLM` | GLM-5 | <details><summary><code>zai-org/GLM-5</code> (GLM-5), <code>zai-org/GLM-5.3</code> (GLM-5.3)</summary><code>inference run -m zai-org/GLM-5</code><br><code>inference run -m zai-org/GLM-5.3</code></details> |
 | `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | <details><summary><code>zai-org/GLM-5.3-Flash</code></summary><code>inference run -m zai-org/GLM-5.3-Flash</code></details> |
+| `Dots1ForCausalLM` | dots.llm1 | <details><summary><code>dots-studio/dots.llm1.inst</code></summary><code>inference run -m dots-studio/dots.llm1.inst</code></details> |
 | `Qwen3MoeForCausalLM` | Qwen3 MoE | <details><summary><code>Qwen/Qwen3-30B-A3B</code></summary><code>inference run -m Qwen/Qwen3-30B-A3B</code></details> |
 | `SmolLM3ForCausalLM` | SmolLM3 | <details><summary><code>HuggingFaceTB/SmolLM3-3B</code></summary><code>inference run -m HuggingFaceTB/SmolLM3-3B</code></details> |
 | `GraniteMoeHybridForCausalLM` | Granite 4.0 | <details><summary><code>ibm-granite/granite-4.0-micro</code></summary><code>inference run -m ibm-granite/granite-4.0-micro</code></details> |
@@ -123,6 +124,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `KimiK3ForConditionalGeneration` | Kimi-K3 | <details><summary><code>moonshotai/Kimi-K3</code></summary><code>inference run -m moonshotai/Kimi-K3</code></details> |
 | `Inkling2LoopForConditionalGeneration` | Inkling 2 | <details><summary><code>thinkingmachines/Inkling-2-Mini</code></summary><code>inference run -m thinkingmachines/Inkling-2-Mini</code></details> |
 | `MllamaForConditionalGeneration` | Llama 3.2 Vision | <details><summary><code>meta-llama/Llama-3.2-11B-Vision-Instruct</code></summary><code>inference run -m meta-llama/Llama-3.2-11B-Vision-Instruct</code></details> |
+| `DotsOCRForCausalLM` | dots.ocr | <details><summary><code>dots-studio/dots.ocr</code></summary><code>inference run -m dots-studio/dots.ocr</code></details> |
 | `Qwen2VLForConditionalGeneration` | Qwen2-VL | <details><summary><code>Qwen/Qwen2-VL-7B-Instruct</code></summary><code>inference run -m Qwen/Qwen2-VL-7B-Instruct</code></details> |
 | `Idefics3ForConditionalGeneration` | Idefics3, SmolVLM | <details><summary><code>HuggingFaceM4/Idefics3-8B-Llama3</code></summary><code>inference run -m HuggingFaceM4/Idefics3-8B-Llama3</code></details> |
 | `MiniCPMO` | MiniCPM-o | <details><summary><code>openbmb/MiniCPM-o-2_6</code></summary><code>inference run -m openbmb/MiniCPM-o-2_6</code></details> |
