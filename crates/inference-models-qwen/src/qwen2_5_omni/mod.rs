@@ -53,6 +53,7 @@ pub struct Qwen2_5OmniModel {
     image_token_id: u32,
     video_token_id: u32,
     audio_token_id: u32,
+    tmrope: crate::vision::mrope::TmRopeConfig,
     sliding_window: Option<usize>,
     encoder_cache: Arc<Mutex<EncoderCacheManager>>,
 }
@@ -106,6 +107,14 @@ impl Qwen2_5OmniModel {
             image_token_id: thinker.image_token_id,
             video_token_id: thinker.video_token_id,
             audio_token_id: thinker.audio_token_id,
+            tmrope: crate::vision::mrope::TmRopeConfig {
+                spatial_merge_size: thinker.vision_config.spatial_merge_size,
+                image_token_id: thinker.image_token_id,
+                video_token_id: thinker.video_token_id,
+                audio_token_id: thinker.audio_token_id,
+                position_id_per_seconds: thinker.position_id_per_seconds,
+                seconds_per_chunk: thinker.seconds_per_chunk,
+            },
             sliding_window,
             encoder_cache: Arc::new(Mutex::new(EncoderCacheManager::new(32))),
         })
@@ -232,15 +241,25 @@ impl Qwen2_5OmniModel {
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let (positions, deltas) = compute_rope_index(
-                &input_ids_full,
-                rope_img_grid_thw.as_ref(),
-                rope_vid_grid_thw.as_ref(),
-                &AttentionMask::Custom(Tensor::stack(&rows, 0)?),
-                self.spatial_merge_size,
-                self.image_token_id,
-                self.video_token_id,
-            )?;
+            let (positions, deltas) = if rope_vid_grid_thw.is_some() && !audio.is_empty() {
+                crate::vision::mrope::tmrope_position_ids(
+                    &input_ids_full,
+                    rope_img_grid_thw.as_ref(),
+                    rope_vid_grid_thw.as_ref(),
+                    &AttentionMask::Custom(Tensor::stack(&rows, 0)?),
+                    &self.tmrope,
+                )?
+            } else {
+                compute_rope_index(
+                    &input_ids_full,
+                    rope_img_grid_thw.as_ref(),
+                    rope_vid_grid_thw.as_ref(),
+                    &AttentionMask::Custom(Tensor::stack(&rows, 0)?),
+                    self.spatial_merge_size,
+                    self.image_token_id,
+                    self.video_token_id,
+                )?
+            };
             crate::vision::mrope::mrope_position_ids_for_input(
                 &positions,
                 &deltas,
