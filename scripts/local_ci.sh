@@ -90,6 +90,11 @@ fi
 # Vulkan suite moves on the same GPU, so these never share the machine with another suite.
 ALONE='(package(inference-sandbox) & test(rlimit_nproc_caps_processes))
     | (package(inference) & test(/^llama_tiny::(a_cuda_model_reports_its_memory|a_full_device_evicts_the_idle_model|a_removed_cuda_model_frees_its_memory_before_returning)$/))'
+# Explicitly CPU-only heavy tests skipped from the background CUDA run when --tests is already running them.
+CPU_ONLY='test(/cpu_.*_matrix_matches_its_gap_list$/)
+    | (package(inference) & test(/^whisper_tiny::/))
+    | (package(inference) & test(/^kokoro_tiny::/) & !test(on_the_default_device))
+    | (package(inference-quant) & test(/^gguf::iq_quantize::/))'
 # a suite's own expression narrowed by --filter; a filter matching none of a suite's tests passes it
 narrowed() { if [[ -n $filter ]]; then echo "($1) & ($filter)"; else echo "$1"; fi; }
 NO_TESTS=(--no-tests=pass)
@@ -132,8 +137,10 @@ if [[ $cuda -eq 1 ]]; then
         # The CUDA suite is GPU-bound, so it runs in the background while the CPU lint and tests use the cores.
         cargo nextest run --no-run --features cuda "${TEST_TARGETS[@]}"
         cuda_log=$(mktemp)
+        cuda_exclude="not ($ALONE)"
+        if [[ $tests -eq 1 ]]; then cuda_exclude="not (($ALONE) | ($CPU_ONLY))"; fi
         nextest --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
-            -E "$(narrowed "not ($ALONE)")" > "$cuda_log" 2>&1 &
+            -E "$(narrowed "$cuda_exclude")" > "$cuda_log" 2>&1 &
         cuda_pid=$!
     else
         nextest --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \

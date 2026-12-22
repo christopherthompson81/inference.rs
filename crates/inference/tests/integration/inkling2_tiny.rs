@@ -15,6 +15,9 @@ use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, Normal};
 
+#[macro_use]
+#[path = "../support/concurrent_cases.rs"]
+mod concurrent_cases;
 #[path = "../support/decode_graphs.rs"]
 mod decode_graphs;
 #[path = "../support/traces.rs"]
@@ -407,7 +410,6 @@ async fn a_long_prompt_scores_on_vulkan_as_on_the_cpu() -> anyhow::Result<()> {
     long_prompt_scores_as_on_the_cpu("vulkan:0", VULKAN_LOGPROB_TOLERANCE).await
 }
 
-#[tokio::test]
 async fn a_cuda_decode_scores_as_one_prefill() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
@@ -434,7 +436,6 @@ fn guided(strength: Option<f32>) -> SetControlVectorsRequest {
 }
 
 // loop guidance (LoopCD-Hidden) moves the scores as a load with it does; 0 and clearing it leave the plain model's bits
-#[tokio::test]
 async fn loop_guidance_moves_the_scores_and_clearing_it_restores_them() -> anyhow::Result<()> {
     let dir = checkpoint()?;
     let tokens: Vec<u32> = (0..PROMPT_LEN as u32).collect();
@@ -471,7 +472,6 @@ fn overrides(value: serde_json::Value) -> HfConfigOverrides {
 
 // LoopCD-Logits (its own coda slots for the first pass): at strength 0 the last pass's logits bit for bit, so the extra
 // coda leaves the model's own path alone; a strength moves the scores as a load with it does
-#[tokio::test]
 async fn loop_guidance_on_logits_contrasts_the_passes_and_leaves_strength_zero_plain()
 -> anyhow::Result<()> {
     let dir = checkpoint()?;
@@ -507,7 +507,6 @@ async fn loop_guidance_on_logits_contrasts_the_passes_and_leaves_strength_zero_p
 
 // other pass counts than trained run (and score differently): fewer on any checkpoint, one or more than trained on a
 // varloop one only; the drafter taps the run layout's counterparts of its visits
-#[tokio::test]
 async fn other_loop_pass_counts_run_and_keep_drafting_on_cuda() -> anyhow::Result<()> {
     let dir = checkpoint()?;
     let tokens: Vec<u32> = (0..PROMPT_LEN as u32).collect();
@@ -575,7 +574,6 @@ async fn other_loop_pass_counts_run_and_keep_drafting_on_cuda() -> anyhow::Resul
 }
 
 // a repeat reuses its prefix (KV and the convolution states' checkpoint) under loop guidance as it does without
-#[tokio::test]
 async fn a_repeat_reuses_its_prefix_under_loop_guidance_on_cuda() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
@@ -637,7 +635,6 @@ fn stored_entries(dir: &std::path::Path) -> usize {
 
 // loop guidance keys a prefix, not bars it from the disk store: a restart restores it at the same strength and a new
 // strength finds nothing of it
-#[tokio::test]
 async fn a_prefix_under_loop_guidance_restores_from_the_disk_store_on_cuda() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
@@ -759,7 +756,6 @@ async fn paged_model(dtype: ModelDType) -> anyhow::Result<(tempfile::TempDir, in
     Ok((dir, model))
 }
 
-#[tokio::test]
 async fn a_paged_cuda_decode_scores_as_one_prefill() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
@@ -1363,7 +1359,6 @@ async fn an_official_checkpoint_scores_as_its_decoded_weights() -> anyhow::Resul
 
 // CUDA's NVFP4 kernels quantize their inputs, so they score against the same weights with each expert's scale folded
 // into its block scales (a power of two, exact): the kernels apply the second level as the CPU does
-#[tokio::test]
 async fn official_experts_scales_apply_on_cuda_as_folded_into_their_blocks() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
@@ -1548,7 +1543,6 @@ fn drafter_checkpoint() -> anyhow::Result<tempfile::TempDir> {
 
 // drafting from the checkpoint's own drafter keeps the greedy output: each verify step's rejected rows are cut from
 // every slot's convolution states
-#[tokio::test]
 async fn the_checkpoint_drafter_keeps_greedy_output_on_cuda() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
@@ -1562,7 +1556,6 @@ async fn the_checkpoint_drafter_keeps_greedy_output_on_cuda() -> anyhow::Result<
 
 // on a q8 cache the drafter's paged layers are q8 too (written quantized, read through rotated queries), and drafting
 // still keeps the greedy output
-#[tokio::test]
 async fn the_checkpoint_drafter_keeps_greedy_output_on_a_q8_cache_on_cuda() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
@@ -1577,7 +1570,6 @@ async fn the_checkpoint_drafter_keeps_greedy_output_on_a_q8_cache_on_cuda() -> a
 
 // a packed cache (q4 here) serves plain and drafted decodes alike; K and V at different widths fail the load, not every
 // request after it
-#[tokio::test]
 async fn a_q4_cache_keeps_drafted_output_and_mixed_widths_fail_the_load_on_cuda()
 -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
@@ -1600,7 +1592,6 @@ async fn a_q4_cache_keeps_drafted_output_and_mixed_widths_fail_the_load_on_cuda(
 
 // choosing between drafting and plain decode each step keeps the greedy output: the random drafter's misses switch
 // it to plain steps, whose rows the drafter buffers, and probes draft again from them
-#[tokio::test]
 async fn auto_depth_keeps_greedy_output_through_plain_steps_on_cuda() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
@@ -1782,7 +1773,6 @@ async fn vision_model(dir: &tempfile::TempDir) -> anyhow::Result<(inference::Mod
 }
 
 // a picture takes one pad a cell, its rows steer the reply, and a repeat served from the prefix cache decodes the same
-#[tokio::test]
 async fn a_picture_expands_to_its_cells_steers_the_reply_and_repeats_from_the_cache()
 -> anyhow::Result<()> {
     let dir = checkpoint()?;
@@ -1822,7 +1812,6 @@ async fn a_picture_expands_to_its_cells_steers_the_reply_and_repeats_from_the_ca
 }
 
 // with no prefix cache to reuse, a repeated picture's rows come from the encoder cache and decode the same
-#[tokio::test]
 async fn a_repeated_picture_takes_its_rows_from_the_encoder_cache() -> anyhow::Result<()> {
     let dir = checkpoint()?;
     add_tower(&dir, &weights(&TINY)?, TINY.hidden)?;
@@ -1858,7 +1847,6 @@ async fn a_repeated_picture_takes_its_rows_from_the_encoder_cache() -> anyhow::R
 }
 
 // drafting over a prompt with a picture keeps the greedy output, verify steps rolling the conv states back as without
-#[tokio::test]
 async fn the_checkpoint_drafter_keeps_greedy_output_after_a_picture_on_cuda() -> anyhow::Result<()>
 {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
@@ -1987,3 +1975,24 @@ async fn a_vision_recipe_load_runs_the_asked_pass_count() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+concurrent_cases!(
+    concurrent_cases,
+    [
+        a_cuda_decode_scores_as_one_prefill: 400,
+        loop_guidance_moves_the_scores_and_clearing_it_restores_them: 0,
+        loop_guidance_on_logits_contrasts_the_passes_and_leaves_strength_zero_plain: 0,
+        other_loop_pass_counts_run_and_keep_drafting_on_cuda: 550,
+        a_repeat_reuses_its_prefix_under_loop_guidance_on_cuda: 400,
+        a_prefix_under_loop_guidance_restores_from_the_disk_store_on_cuda: 400,
+        a_paged_cuda_decode_scores_as_one_prefill: 400,
+        official_experts_scales_apply_on_cuda_as_folded_into_their_blocks: 400,
+        the_checkpoint_drafter_keeps_greedy_output_on_cuda: 550,
+        the_checkpoint_drafter_keeps_greedy_output_on_a_q8_cache_on_cuda: 550,
+        a_q4_cache_keeps_drafted_output_and_mixed_widths_fail_the_load_on_cuda: 550,
+        auto_depth_keeps_greedy_output_through_plain_steps_on_cuda: 550,
+        a_picture_expands_to_its_cells_steers_the_reply_and_repeats_from_the_cache: 400,
+        a_repeated_picture_takes_its_rows_from_the_encoder_cache: 0,
+        the_checkpoint_drafter_keeps_greedy_output_after_a_picture_on_cuda: 550,
+    ]
+);

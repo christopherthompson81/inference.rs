@@ -13,6 +13,6 @@
   "num_mel_bins": 80,
   "vocab_size": 1770,
   "max_source_positions": 1500,
-  "max_target_positions": 448,
+  "max_target_positions": 48,
   "activation_function": "gelu"
 }
