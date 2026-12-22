@@ -136,7 +136,11 @@ impl EvaClipLayer {
             Some(&flash),
             &self.sdpa_params,
         )?;
-        let attn = self.proj.forward(&attn.reshape((bs, seq_len, h))?)?;
+        let attn = attn
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((bs, seq_len, h))?;
+        let attn = self.proj.forward(&attn)?;
         let xs = (xs + self.ln1.forward(&attn)?)?;
         let mlp = self
             .fc2
@@ -393,11 +397,15 @@ impl CogVlmLayer {
             &q,
             &k,
             &v,
-            &AttentionMask::None,
+            &AttentionMask::CausalFlash,
             Some(ctx.flash_params()),
             &self.sdpa_params,
         )?;
-        let xs = (xs + expert.o.forward(&attn.reshape((bs, seq_len, h_dim))?)?)?;
+        let attn = attn
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((bs, seq_len, h_dim))?;
+        let xs = (xs + expert.o.forward(&attn)?)?;
 
         let h = self.post_attention_layernorm.forward(&xs)?;
         let gate = self.act.forward(&expert.gate.forward(&h)?)?;

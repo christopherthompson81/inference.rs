@@ -215,13 +215,16 @@ impl ChameleonLayer {
             &q,
             &k,
             &v,
-            &AttentionMask::None,
+            &AttentionMask::CausalFlash,
             Some(ctx.flash_params()),
             &self.sdpa_params,
         )?;
-        let attn =
-            self.o_proj
-                .forward(&attn.reshape((bs, seq_len, self.num_heads * self.head_dim))?)?;
+        let attn = attn.transpose(1, 2)?.contiguous()?.reshape((
+            bs,
+            seq_len,
+            self.num_heads * self.head_dim,
+        ))?;
+        let attn = self.o_proj.forward(&attn)?;
         let xs = if self.swin_norm {
             (residual + self.input_layernorm.forward(&attn)?)?
         } else {

@@ -40,11 +40,11 @@ pub struct JaisConfig {
     pub max_position_embeddings: usize,
     #[serde(default = "default_layer_norm_eps", alias = "layer_norm_epsilon")]
     pub layer_norm_eps: f64,
-    #[serde(default = "default_one_f64")]
+    #[serde(default = "default_one_f64", alias = "embeddings_scale")]
     pub mup_embeddings_scale: f64,
     #[serde(default = "default_one_f64")]
     pub mup_output_alpha: f64,
-    #[serde(default = "default_one_f64")]
+    #[serde(default = "default_one_f64", alias = "width_scale")]
     pub mup_width_scale: f64,
     #[serde(default = "default_false")]
     pub tie_word_embeddings: bool,

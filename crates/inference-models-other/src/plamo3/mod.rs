@@ -42,7 +42,7 @@ pub struct Plamo3Config {
     pub rms_norm_eps: f64,
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f32,
-    #[serde(default = "default_local_rope_theta")]
+    #[serde(default = "default_local_rope_theta", alias = "rope_local_theta")]
     pub local_rope_theta: f32,
     #[serde(default)]
     pub sliding_window: Option<usize>,

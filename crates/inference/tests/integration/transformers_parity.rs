@@ -178,6 +178,12 @@ fn parity_vs_transformers_apertus() {
 
 #[test]
 #[ignore]
+fn parity_vs_transformers_apertus_llama3() {
+    check_model("apertus_llama3", &ApertusLoader, 1e-4);
+}
+
+#[test]
+#[ignore]
 fn parity_vs_transformers_jais2() {
     check_model("jais2", &Jais2Loader, 1e-4);
 }
