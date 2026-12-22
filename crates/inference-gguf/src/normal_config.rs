@@ -352,6 +352,14 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_seed_oss,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::MiniCpm,
+        build: build_seed_oss,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::MiniCpm3,
+        build: build_seed_oss,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::BailingMoe,
         build: build_seed_oss,
     },
@@ -4945,7 +4953,7 @@ mod tests {
             glm4_moe_lite, hy4, kimi_k3, kimi_linear, mistral4,
         };
         pub use inference_models_gemma::{gemma, gemma2};
-        pub use inference_models_llama::{internlm, llama, mistral, mixtral, smollm3};
+        pub use inference_models_llama::{internlm, llama, minicpm, mistral, mixtral, smollm3};
         pub use inference_models_other::{
             bailing_moe, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss, hunyuan_v1_dense,
             hunyuan_v1_moe, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, seed_oss,
@@ -5795,6 +5803,9 @@ mod tests {
             }
             NormalLoaderType::InternLm2 | NormalLoaderType::InternLm3 => {
                 assert_deserializes(loader, config, models::internlm::InternLmConfig::from_json)
+            }
+            NormalLoaderType::MiniCpm | NormalLoaderType::MiniCpm3 => {
+                assert_deserializes(loader, config, models::minicpm::MiniCpmConfig::from_json)
             }
             NormalLoaderType::BailingMoe
             | NormalLoaderType::BailingMoeV2

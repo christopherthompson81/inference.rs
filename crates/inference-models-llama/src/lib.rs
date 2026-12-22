@@ -24,6 +24,7 @@ pub mod llava;
 #[cfg(test)]
 mod llava_tests;
 pub mod loaders;
+pub mod minicpm;
 pub mod mistral;
 pub mod mistral3;
 pub mod mixtral;
@@ -45,6 +46,7 @@ inference_nn::json_config!(
     llama4::config::Llama4Config,
     llama::Config,
     llava::config::Config,
+    minicpm::MiniCpmConfig,
     mistral3::config::Mistral3Config,
     mistral::Config,
     mixtral::Config,
