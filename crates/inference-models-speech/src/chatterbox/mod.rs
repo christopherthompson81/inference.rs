@@ -3,17 +3,23 @@
 //! token-to-mel decoder and HiFT ISTFT vocoder at 24 kHz.
 
 pub mod alignment;
+pub mod campplus;
 pub mod config;
 pub mod s3gen;
+pub mod s3tokenizer;
 pub mod t3;
+pub mod voice_encoder;
 
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::{DType, Device, Result, Tensor};
 
 pub use alignment::AlignmentStreamAnalyzer;
+pub use campplus::{CampPlusConfig, CampPlusEncoder};
 pub use config::{ChatterboxConfig, ChatterboxSampling, S3GenConfig, T3Config};
 pub use s3gen::S3GenModel;
+pub use s3tokenizer::{S3Tokenizer, S3TokenizerConfig};
 pub use t3::T3Model;
+pub use voice_encoder::{VoiceEncoder, VoiceEncoderConfig};
 
 /// Combined Chatterbox synthesis model: T3 + S3Gen.
 pub struct ChatterboxModel {
@@ -302,5 +308,85 @@ mod tests {
             .synthesize("hello", None, Some(&[1, 2, 3]), None, &sampling, 7)
             .unwrap();
         assert!(!pcm.is_empty());
+    }
+
+    #[test]
+    fn voice_encoder_s3tokenizer_and_campplus_tiny() {
+        let device = Device::Cpu;
+
+        // VoiceEncoder
+        let ve_cfg = VoiceEncoderConfig {
+            num_mels: 8,
+            hidden_size: 8,
+            embed_dim: 6,
+            num_layers: 1,
+            partial_frames: 4,
+        };
+        let mut ve_t = HashMap::new();
+        ve_t.insert("lstm.0.ih.weight".to_string(), zeros(&[32, 8], &device));
+        ve_t.insert("lstm.0.ih.bias".to_string(), zeros(&[32], &device));
+        ve_t.insert("lstm.0.hh.weight".to_string(), zeros(&[32, 8], &device));
+        ve_t.insert("lstm.0.hh.bias".to_string(), zeros(&[32], &device));
+        ve_t.insert("proj.weight".to_string(), zeros(&[6, 8], &device));
+        ve_t.insert("proj.bias".to_string(), ones(&[6], &device));
+        let ve = VoiceEncoder::load(
+            &ve_cfg,
+            ShardedSafeTensors::wrap(ve_t, DType::F32, device.clone()),
+            &device,
+        )
+        .unwrap();
+        let emb = ve.encode_mel(&zeros(&[6, 8], &device)).unwrap();
+        assert_eq!(emb.dims(), &[6]);
+        let norm = emb
+            .sqr()
+            .unwrap()
+            .sum_all()
+            .unwrap()
+            .sqrt()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!((norm - 1.0).abs() < 1e-4);
+
+        // S3Tokenizer
+        let s3_cfg = S3TokenizerConfig {
+            n_mels: 8,
+            hidden_size: 12,
+            fsq_dim: 4,
+            fsq_levels: vec![3, 3, 3, 3],
+        };
+        let mut s3_t = HashMap::new();
+        s3_t.insert("in_proj.weight".to_string(), zeros(&[12, 8], &device));
+        s3_t.insert("fsq_proj.weight".to_string(), zeros(&[4, 12], &device));
+        let s3 = S3Tokenizer::load(
+            &s3_cfg,
+            ShardedSafeTensors::wrap(s3_t, DType::F32, device.clone()),
+        )
+        .unwrap();
+        let tokens = s3.tokenize_mel(&zeros(&[5, 8], &device)).unwrap();
+        assert_eq!(tokens.len(), 5);
+        assert!(
+            tokens
+                .iter()
+                .all(|&tok| (tok as usize) < s3_cfg.codebook_size())
+        );
+
+        // CampPlusEncoder
+        let cp_cfg = CampPlusConfig {
+            fbank_dim: 8,
+            hidden_size: 10,
+            xvector_dim: 6,
+        };
+        let mut cp_t = HashMap::new();
+        cp_t.insert("in_proj.weight".to_string(), zeros(&[10, 8], &device));
+        cp_t.insert("norm.weight".to_string(), ones(&[10], &device));
+        cp_t.insert("out_proj.weight".to_string(), zeros(&[6, 20], &device));
+        let cp = CampPlusEncoder::load(
+            &cp_cfg,
+            ShardedSafeTensors::wrap(cp_t, DType::F32, device.clone()),
+        )
+        .unwrap();
+        let xvec = cp.encode_fbank(&zeros(&[5, 8], &device)).unwrap();
+        assert_eq!(xvec.dims(), &[6]);
     }
 }
