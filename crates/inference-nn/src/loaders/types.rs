@@ -399,6 +399,12 @@ macro_rules! multimodal_loader_table {
         $callback! {
             Phi3V { cli: "phi3v", hf: "Phi3VForCausalLM", loader: Phi3VLoader, feature: "models-phi" },
             Idefics2 { cli: "idefics2", hf: "Idefics2ForConditionalGeneration", loader: Idefics2Loader, feature: "models-llama" },
+            InternVl {
+                cli: "internvl",
+                hf: "InternVLChatModel" | "InternVLForConditionalGeneration",
+                loader: InternVlLoader,
+                feature: "models-llama",
+            },
             LLaVANext { cli: "llava_next", hf: "LlavaNextForConditionalGeneration", loader: LLaVANextLoader, feature: "models-llama" },
             LLaVA { cli: "llava", hf: "LlavaForConditionalGeneration", loader: LLaVALoader, feature: "models-llama" },
             BailingMoeV3Vl {

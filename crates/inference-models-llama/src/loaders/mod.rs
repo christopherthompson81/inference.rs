@@ -36,6 +36,7 @@ mod glm_asr;
 mod idefics2;
 mod idefics3;
 mod internlm;
+mod internvl;
 mod llama;
 mod llama_embedding;
 mod llava;
@@ -55,6 +56,7 @@ pub use glm_asr::*;
 pub use idefics2::*;
 pub use idefics3::*;
 pub use internlm::*;
+pub use internvl::*;
 pub use llama::*;
 pub use llama_embedding::*;
 pub use llava::*;
@@ -82,6 +84,7 @@ inference_nn::boxed_loaders!(
     MultimodalModelLoader:
     Idefics2Loader,
     Idefics3Loader,
+    InternVlLoader,
     LLaVALoader,
     LLaVANextLoader,
     Mistral3Loader,
