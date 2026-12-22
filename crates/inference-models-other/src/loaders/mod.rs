@@ -43,6 +43,7 @@ mod olmo;
 mod paddleocr_vl;
 mod seed_oss;
 mod starcoder2;
+mod step3p5;
 
 #[cfg(test)]
 mod sizing_tests;
@@ -70,6 +71,7 @@ pub use olmo::*;
 pub use paddleocr_vl::*;
 pub use seed_oss::*;
 pub use starcoder2::*;
+pub use step3p5::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
@@ -91,6 +93,7 @@ inference_nn::boxed_loaders!(
     OlmoeLoader,
     SeedOssLoader,
     Starcoder2Loader,
+    Step3p5Loader,
 );
 inference_nn::boxed_loaders!(
     MultimodalModelLoader:

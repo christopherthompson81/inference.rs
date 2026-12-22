@@ -474,6 +474,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("ByteDance-Seed/Seed-OSS-36B-Instruct")],
             },
+            Self::Step3p5 => ArchMetadata {
+                families: &["Step-3.5-Flash"],
+                modalities: m,
+                examples: &[ex!("stepfun-ai/Step-3.5-Flash")],
+            },
         }
     }
 }

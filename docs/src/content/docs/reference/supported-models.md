@@ -98,6 +98,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Cohere2ForCausalLM` | Command R7B, Command A | <details><summary><code>CohereLabs/c4ai-command-r7b-12-2024</code> (R7B), <code>CohereLabs/c4ai-command-a-03-2025</code> (Command A)</summary><code>inference run -m CohereLabs/c4ai-command-r7b-12-2024</code><br><code>inference run -m CohereLabs/c4ai-command-a-03-2025</code></details> |
 | `Cohere2MoeForCausalLM` | Cohere2 MoE, North-Mini-Code, Command A Plus | <details><summary><code>CohereLabs/North-Mini-Code-1.0</code> (North-Mini-Code), <code>CohereLabs/command-a-plus-05-2026-bf16</code> (Command A Plus)</summary><code>inference run -m CohereLabs/North-Mini-Code-1.0</code><br><code>inference run -m CohereLabs/command-a-plus-05-2026-bf16</code></details> |
 | `SeedOssForCausalLM` | Seed-OSS | <details><summary><code>ByteDance-Seed/Seed-OSS-36B-Instruct</code></summary><code>inference run -m ByteDance-Seed/Seed-OSS-36B-Instruct</code></details> |
+| `Step3p5ForCausalLM` | Step-3.5-Flash | <details><summary><code>stepfun-ai/Step-3.5-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.5-Flash</code></details> |
 
 ## Multimodal models
 
