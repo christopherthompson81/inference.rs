@@ -380,6 +380,18 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_spark2_5,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::SmallThinker,
+        build: build_smallthinker,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::GroveMoe,
+        build: build_grovemoe,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::K2Horizon,
+        build: build_k2_horizon,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::MiniCpm,
         build: build_seed_oss,
     },
@@ -1591,6 +1603,39 @@ fn build_afmoe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_spark2_5(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     let config = fields.rms_json();
+    Ok(JsonValue::Object(config))
+}
+
+fn build_smallthinker(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.insert(
+        "num_experts".into(),
+        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
+    );
+    config.insert(
+        "num_experts_per_tok".into(),
+        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
+    );
+    Ok(JsonValue::Object(config))
+}
+
+fn build_grovemoe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let value = build_qwen3_moe(metadata)?;
+    Ok(value)
+}
+
+fn build_k2_horizon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.insert(
+        "num_experts".into(),
+        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
+    );
+    config.insert(
+        "num_experts_per_tok".into(),
+        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
+    );
     Ok(JsonValue::Object(config))
 }
 
@@ -5105,12 +5150,13 @@ mod tests {
         };
         pub use inference_models_other::{
             afmoe, bailing_moe, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss,
-            hunyuan_v1_dense, hunyuan_v1_moe, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo,
-            seed_oss, spark2_5, starcoder2, step3p5, t5,
+            hunyuan_v1_dense, hunyuan_v1_moe, k2_horizon, mimo_v2, minimax_01, minimax_m2,
+            minimax_m3, olmo, seed_oss, smallthinker, spark2_5, starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
-            dots, dream, llada_moe, qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next, rnd1,
+            dots, dream, grove_moe, llada_moe, qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe,
+            qwen3_next, rnd1,
         };
         pub use inference_models_ssm::{
             falcon_h1, granite, inkling2, jamba, lfm2, mamba, mamba2, nemotron_h, rwkv_hybrid,
@@ -5204,6 +5250,7 @@ mod tests {
                 | NormalLoaderType::Glm5Next
                 | NormalLoaderType::Qwen2Moe
                 | NormalLoaderType::Qwen3Moe
+                | NormalLoaderType::GroveMoe
                 | NormalLoaderType::LladaMoe
                 | NormalLoaderType::Rnd1
                 | NormalLoaderType::GptOss
@@ -5978,6 +6025,19 @@ mod tests {
             NormalLoaderType::Spark2_5 => {
                 assert_deserializes(loader, config, models::spark2_5::Spark2_5Config::from_json)
             }
+            NormalLoaderType::SmallThinker => assert_deserializes(
+                loader,
+                config,
+                models::smallthinker::SmallThinkerConfig::from_json,
+            ),
+            NormalLoaderType::GroveMoe => {
+                assert_deserializes(loader, config, models::grove_moe::GroveMoeConfig::from_json)
+            }
+            NormalLoaderType::K2Horizon => assert_deserializes(
+                loader,
+                config,
+                models::k2_horizon::K2HorizonConfig::from_json,
+            ),
             NormalLoaderType::MiniCpm | NormalLoaderType::MiniCpm3 => {
                 assert_deserializes(loader, config, models::minicpm::MiniCpmConfig::from_json)
             }

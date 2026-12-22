@@ -76,16 +76,17 @@ pub use inference_models_llama::loaders::{
 pub use inference_models_other::loaders::{
     AfmoeLoader, BailingMoeLoader, BailingMoeV2Loader, Cohere2Loader, CohereLoader, Ernie4_5Loader,
     Ernie4_5MoeLoader, Exaone4Loader, ExaoneLoader, ExaoneMoeLoader, GptOssLoader,
-    HunYuanDenseV1Loader, HunYuanMoEV1Loader, MimoV2Loader, Minimax01Loader, MinimaxM2Loader,
-    MinimaxM3Loader, Olmo2Loader, OlmoLoader, OlmoeLoader, SarvamMoeLoader, SeedOssLoader,
-    Spark2_5Loader, Starcoder2Loader, Step3p5Loader, T5Loader,
+    HunYuanDenseV1Loader, HunYuanMoEV1Loader, K2HorizonLoader, MimoV2Loader, Minimax01Loader,
+    MinimaxM2Loader, MinimaxM3Loader, Olmo2Loader, OlmoLoader, OlmoeLoader, SarvamMoeLoader,
+    SeedOssLoader, SmallThinkerLoader, Spark2_5Loader, Starcoder2Loader, Step3p5Loader, T5Loader,
 };
 #[cfg(feature = "models-phi")]
 pub use inference_models_phi::loaders::{Phi2Loader, Phi3_5MoELoader, Phi3Loader};
 #[cfg(feature = "models-qwen")]
 pub use inference_models_qwen::loaders::{
-    Dots1Loader, DreamLoader, LladaMoeLoader, Qwen2Loader, Qwen2MoeLoader, Qwen3_5MoeTextLoader,
-    Qwen3_5TextLoader, Qwen3Loader, Qwen3MoELoader, Qwen3NextLoader, QwenLoader, Rnd1Loader,
+    Dots1Loader, DreamLoader, GroveMoeLoader, LladaMoeLoader, Qwen2Loader, Qwen2MoeLoader,
+    Qwen3_5MoeTextLoader, Qwen3_5TextLoader, Qwen3Loader, Qwen3MoELoader, Qwen3NextLoader,
+    QwenLoader, Rnd1Loader,
 };
 #[cfg(feature = "models-ssm")]
 pub use inference_models_ssm::loaders::{

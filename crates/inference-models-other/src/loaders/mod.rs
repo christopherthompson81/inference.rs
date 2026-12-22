@@ -33,6 +33,7 @@ mod gpt_oss;
 mod hunyuan_v1_dense;
 mod hunyuan_v1_moe;
 mod hunyuan_vl;
+mod k2_horizon;
 mod mimo_v2;
 mod mimo_v2_mm;
 mod minimax_01;
@@ -46,6 +47,7 @@ mod nomic_bert;
 mod olmo;
 mod paddleocr_vl;
 mod seed_oss;
+mod smallthinker;
 mod spark2_5;
 mod starcoder2;
 mod step3p5;
@@ -68,6 +70,7 @@ pub use gpt_oss::*;
 pub use hunyuan_v1_dense::*;
 pub use hunyuan_v1_moe::*;
 pub use hunyuan_vl::*;
+pub use k2_horizon::*;
 pub use mimo_v2::*;
 pub use mimo_v2_mm::*;
 pub use minimax_01::*;
@@ -81,6 +84,7 @@ pub use nomic_bert::*;
 pub use olmo::*;
 pub use paddleocr_vl::*;
 pub use seed_oss::*;
+pub use smallthinker::*;
 pub use spark2_5::*;
 pub use starcoder2::*;
 pub use step3p5::*;
@@ -102,6 +106,7 @@ inference_nn::boxed_loaders!(
     GptOssLoader,
     HunYuanDenseV1Loader,
     HunYuanMoEV1Loader,
+    K2HorizonLoader,
     MimoV2Loader,
     Minimax01Loader,
     MinimaxM2Loader,
@@ -111,6 +116,7 @@ inference_nn::boxed_loaders!(
     OlmoeLoader,
     SarvamMoeLoader,
     SeedOssLoader,
+    SmallThinkerLoader,
     Spark2_5Loader,
     Starcoder2Loader,
     Step3p5Loader,
