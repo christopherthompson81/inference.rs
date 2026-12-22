@@ -41,6 +41,7 @@ mod minicpm_o;
 mod muse_glimmer;
 mod qwen1;
 mod qwen2;
+mod qwen2_5_omni;
 mod qwen2_5vl;
 mod qwen2_audio;
 mod qwen2_moe;
@@ -63,6 +64,7 @@ pub use minicpm_o::*;
 pub use muse_glimmer::*;
 pub use qwen1::*;
 pub use qwen2::*;
+pub use qwen2_5_omni::*;
 pub use qwen2_5vl::*;
 pub use qwen2_audio::*;
 pub use qwen2_moe::*;
@@ -96,6 +98,7 @@ inference_nn::boxed_loaders!(
     MuseGlimmerLoader,
     Qwen2VLLoader,
     Qwen2_5VLLoader,
+    Qwen2_5OmniLoader,
     Qwen3VLLoader,
     Qwen3VLMoELoader,
     Qwen3OmniMoeLoader,

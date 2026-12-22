@@ -579,6 +579,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision, Video, Audio],
                 examples: &[ex!("Qwen/Qwen3-Omni-30B-A3B-Instruct")],
             },
+            Self::Qwen2_5Omni => ArchMetadata {
+                families: &["Qwen2.5-Omni"],
+                modalities: &[Text, Vision, Video, Audio],
+                examples: &[ex!("Qwen/Qwen2.5-Omni-7B")],
+            },
             Self::Qwen3_5 => ArchMetadata {
                 families: &["Qwen 3.5", "Qwen 3.6"],
                 modalities: &[Text, Vision],
