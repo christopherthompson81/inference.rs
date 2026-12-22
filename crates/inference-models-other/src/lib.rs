@@ -11,6 +11,7 @@ pub mod afmoe;
 pub mod bailing_moe;
 pub mod beam;
 pub mod bert;
+pub mod bitnet;
 pub mod classifier;
 pub mod cohere;
 pub mod ernie4_5;
@@ -31,6 +32,7 @@ pub mod jais2;
 pub mod jina_v3;
 pub mod k2_horizon;
 pub mod loaders;
+pub mod maple;
 pub mod mimo_v2;
 pub mod minimax_01;
 mod minimax_common;
@@ -63,6 +65,7 @@ inference_nn::json_config!(
     bailing_moe::BailingMoeConfig,
     beam::BeamConfig,
     bert::Config,
+    bitnet::BitNetConfig,
     cohere::CohereConfig,
     cohere::vision::Cohere2VisionConfig,
     ernie4_5::Config,
@@ -77,6 +80,7 @@ inference_nn::json_config!(
     jais2::Jais2Config,
     jina_v3::Config,
     k2_horizon::K2HorizonConfig,
+    maple::MapleConfig,
     mimo_v2::MimoV2Config,
     mimo_v2::multimodal::MimoV2MmConfig,
     minimax_01::Config,

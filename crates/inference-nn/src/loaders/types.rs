@@ -500,6 +500,20 @@ macro_rules! normal_loader_table {
                 loader: BeamLoader,
                 feature: "models-other",
             },
+            Maple {
+                cli: "maple",
+                hf: "MapleForCausalLM",
+                model_type: "maple",
+                loader: MapleLoader,
+                feature: "models-other",
+            },
+            BitNet {
+                cli: "bitnet",
+                hf: "BitnetForCausalLM" | "BitNetForCausalLM",
+                model_type: "bitnet",
+                loader: BitNetLoader,
+                feature: "models-other",
+            },
             Dream {
                 cli: "dream",
                 hf: "DreamModel",

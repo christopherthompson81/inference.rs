@@ -24,6 +24,7 @@ mod afmoe;
 mod bailing_moe;
 mod beam;
 mod bert;
+mod bitnet;
 mod cohere;
 mod cohere_vision;
 mod ernie4_5;
@@ -37,6 +38,7 @@ mod hunyuan_vl;
 mod jais;
 mod jais2;
 mod k2_horizon;
+mod maple;
 mod mimo_v2;
 mod mimo_v2_mm;
 mod minimax_01;
@@ -67,6 +69,7 @@ pub use afmoe::*;
 pub use bailing_moe::*;
 pub use beam::*;
 pub use bert::*;
+pub use bitnet::*;
 pub use cohere::*;
 pub use cohere_vision::*;
 pub use ernie4_5::*;
@@ -80,6 +83,7 @@ pub use hunyuan_vl::*;
 pub use jais::*;
 pub use jais2::*;
 pub use k2_horizon::*;
+pub use maple::*;
 pub use mimo_v2::*;
 pub use mimo_v2_mm::*;
 pub use minimax_01::*;
@@ -109,6 +113,7 @@ inference_nn::boxed_loaders!(
     BailingMoeLoader,
     BailingMoeV2Loader,
     BeamLoader,
+    BitNetLoader,
     Cohere2Loader,
     CohereLoader,
     Ernie4_5Loader,
@@ -122,6 +127,7 @@ inference_nn::boxed_loaders!(
     Jais2Loader,
     JaisLoader,
     K2HorizonLoader,
+    MapleLoader,
     MimoV2Loader,
     Minimax01Loader,
     MinimaxM2Loader,
