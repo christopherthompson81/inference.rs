@@ -360,6 +360,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_seed_oss,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::T5,
+        build: build_seed_oss,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::BailingMoe,
         build: build_seed_oss,
     },
@@ -4957,7 +4961,7 @@ mod tests {
         pub use inference_models_other::{
             bailing_moe, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss, hunyuan_v1_dense,
             hunyuan_v1_moe, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, seed_oss,
-            starcoder2, step3p5,
+            starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -5806,6 +5810,9 @@ mod tests {
             }
             NormalLoaderType::MiniCpm | NormalLoaderType::MiniCpm3 => {
                 assert_deserializes(loader, config, models::minicpm::MiniCpmConfig::from_json)
+            }
+            NormalLoaderType::T5 => {
+                assert_deserializes(loader, config, models::t5::T5Config::from_json)
             }
             NormalLoaderType::BailingMoe
             | NormalLoaderType::BailingMoeV2

@@ -46,6 +46,7 @@ pub mod starcoder2;
 #[cfg(test)]
 mod starcoder2_tests;
 pub mod step3p5;
+pub mod t5;
 
 inference_nn::json_config!(
     bailing_moe::BailingMoeConfig,
@@ -78,4 +79,5 @@ inference_nn::json_config!(
     starcoder2::Config,
     step3p5::Step3p5Config,
     step3p5::vision::Step3p7Config,
+    t5::T5Config,
 );

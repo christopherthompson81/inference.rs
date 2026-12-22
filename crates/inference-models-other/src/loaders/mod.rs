@@ -48,6 +48,7 @@ mod seed_oss;
 mod starcoder2;
 mod step3p5;
 mod step3p7;
+mod t5;
 
 #[cfg(test)]
 mod sizing_tests;
@@ -80,6 +81,7 @@ pub use seed_oss::*;
 pub use starcoder2::*;
 pub use step3p5::*;
 pub use step3p7::*;
+pub use t5::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
@@ -106,6 +108,7 @@ inference_nn::boxed_loaders!(
     SeedOssLoader,
     Starcoder2Loader,
     Step3p5Loader,
+    T5Loader,
 );
 inference_nn::boxed_loaders!(
     MultimodalModelLoader:
@@ -123,4 +126,5 @@ inference_nn::boxed_loaders!(
     ModernBertDecisionLoader,
     NeoBertLoader,
     NomicBertLoader,
+    T5EncoderLoader,
 );

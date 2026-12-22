@@ -50,6 +50,8 @@ pub enum EmbeddingLoaderType {
     Lfm2Decision,
     #[serde(rename = "lfm2bidirectional")]
     Lfm2Bidirectional,
+    #[serde(rename = "t5encoder")]
+    T5Encoder,
 }
 
 /// The class a decision checkpoint's merged config names (laya, Julia-1 have no transformers class of their own).
@@ -57,6 +59,7 @@ pub const MODERN_BERT_DECISION_CLASS: &str = "ModernBertDecisionModel";
 /// The class d1-omni's synthesized config names (it loads from llama.cpp's GGUF only).
 pub const LFM2_DECISION_CLASS: &str = "Lfm2DecisionModel";
 const EMBEDDING_GEMMA2_CLASSES: &[&str] = &["EmbeddingGemma2Model"];
+const T5_ENCODER_CLASSES: &[&str] = &["T5EncoderModel"];
 const LFM2_BIDIRECTIONAL_CLASSES: &[&str] =
     &["Lfm2BidirectionalModel", "Lfm2BidirectionalForMaskedLM"];
 
@@ -140,6 +143,7 @@ impl EmbeddingLoaderType {
             (&[MODERN_BERT_DECISION_CLASS], Self::ModernBertDecision),
             (&[LFM2_DECISION_CLASS], Self::Lfm2Decision),
             (EMBEDDING_GEMMA2_CLASSES, Self::EmbeddingGemma2),
+            (T5_ENCODER_CLASSES, Self::T5Encoder),
             (LFM2_BIDIRECTIONAL_CLASSES, Self::Lfm2Bidirectional),
         ]
         .into_iter()
@@ -151,6 +155,7 @@ impl EmbeddingLoaderType {
         match self {
             Self::EmbeddingGemma => "Gemma3TextModel",
             Self::EmbeddingGemma2 => "EmbeddingGemma2Model",
+            Self::T5Encoder => "T5EncoderModel",
             Self::Qwen3Embedding => "Qwen3ForCausalLM",
             Self::Bert => "BertModel",
             Self::NomicBert => "NomicBertModel",
@@ -203,6 +208,8 @@ impl EmbeddingLoaderType {
             Self::NeoBert => Ok(NeoBertLoader::boxed()),
             #[cfg(feature = "models-other")]
             Self::ModernBertDecision => Ok(ModernBertDecisionLoader::boxed()),
+            #[cfg(feature = "models-other")]
+            Self::T5Encoder => Ok(T5EncoderLoader::boxed()),
             #[cfg(feature = "models-ssm")]
             Self::Lfm2Decision => Ok(Lfm2DecisionLoader::boxed()),
             #[cfg(feature = "models-ssm")]
@@ -218,7 +225,8 @@ impl EmbeddingLoaderType {
             | Self::NomicBert
             | Self::ModernBert
             | Self::NeoBert
-            | Self::ModernBertDecision => {
+            | Self::ModernBertDecision
+            | Self::T5Encoder => {
                 anyhow::bail!(
                     "architecture `{self}` is not built in; enable the `models-other` feature"
                 )
@@ -242,8 +250,9 @@ impl FromStr for EmbeddingLoaderType {
             "modernbertdecision" => Ok(Self::ModernBertDecision),
             "lfm2decision" => Ok(Self::Lfm2Decision),
             "lfm2bidirectional" => Ok(Self::Lfm2Bidirectional),
+            "t5encoder" => Ok(Self::T5Encoder),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `embeddinggemma`, `qwen3embedding`, `bert`, `nomicbert`, `modernbert`, `neobert`, `llamaembedding`, `modernbertdecision`, `lfm2decision`, `lfm2bidirectional`."
+                "Unknown architecture `{a}`. Possible architectures: `embeddinggemma`, `qwen3embedding`, `bert`, `nomicbert`, `modernbert`, `neobert`, `llamaembedding`, `modernbertdecision`, `lfm2decision`, `lfm2bidirectional`, `t5encoder`."
             )),
         }
     }
@@ -263,6 +272,7 @@ impl Display for EmbeddingLoaderType {
             Self::ModernBertDecision => write!(f, "modernbertdecision"),
             Self::Lfm2Decision => write!(f, "lfm2decision"),
             Self::Lfm2Bidirectional => write!(f, "lfm2bidirectional"),
+            Self::T5Encoder => write!(f, "t5encoder"),
         }
     }
 }
@@ -390,6 +400,7 @@ pub use inference_models_llama::loaders::LlamaEmbeddingLoader;
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
     BertLoader, ModernBertDecisionLoader, ModernBertLoader, NeoBertLoader, NomicBertLoader,
+    T5EncoderLoader,
 };
 #[cfg(feature = "models-qwen")]
 pub use inference_models_qwen::loaders::Qwen3EmbeddingLoader;

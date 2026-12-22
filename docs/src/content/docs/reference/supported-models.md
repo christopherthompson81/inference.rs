@@ -110,6 +110,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `InternLM3ForCausalLM` | InternLM 3 | <details><summary><code>internlm/internlm3-8b-instruct</code></summary><code>inference run -m internlm/internlm3-8b-instruct</code></details> |
 | `MiniCPMForCausalLM` | MiniCPM 1, MiniCPM 4 | <details><summary><code>openbmb/MiniCPM4.1-8B</code></summary><code>inference run -m openbmb/MiniCPM4.1-8B</code></details> |
 | `MiniCPM3ForCausalLM` | MiniCPM 3 | <details><summary><code>openbmb/MiniCPM3-4B</code></summary><code>inference run -m openbmb/MiniCPM3-4B</code></details> |
+| `T5ForConditionalGeneration` | T5, FLAN-T5, mT5, UMT5 | <details><summary><code>google/flan-t5-xl</code> (FLAN-T5), <code>google/mt5-base</code> (mT5), <code>google/umt5-xxl</code> (UMT5)</summary><code>inference run -m google/flan-t5-xl</code><br><code>inference run -m google/mt5-base</code><br><code>inference run -m google/umt5-xxl</code></details> |
 
 ## Multimodal models
 
@@ -227,6 +228,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `ModernBertDecisionModel` | Laya, Julia-1 | <details><summary><code>convaiinnovations/laya</code></summary><code>inference run -m convaiinnovations/laya</code></details> |
 | `Lfm2DecisionModel` | d1-omni | <details><summary><code>LiquidAI/d1-omni-600M-GGUF</code></summary><code>inference run -m LiquidAI/d1-omni-600M-GGUF</code></details> |
 | `Lfm2BidirectionalModel` | LFM2.5-Embedding, LFM2.5-ColBERT, LFM2.5-Encoder | <details><summary><code>LiquidAI/LFM2.5-Embedding-350M</code> (LFM2.5-Embedding-350M), <code>LiquidAI/LFM2.5-ColBERT-350M</code> (LFM2.5-ColBERT-350M), <code>LiquidAI/LFM2.5-Encoder-350M</code> (LFM2.5-Encoder-350M)</summary><code>inference run -m LiquidAI/LFM2.5-Embedding-350M</code><br><code>inference run -m LiquidAI/LFM2.5-ColBERT-350M</code><br><code>inference run -m LiquidAI/LFM2.5-Encoder-350M</code></details> |
+| `T5EncoderModel` | T5 Encoder, UMT5 Encoder | <details><summary><code>google/umt5-xxl</code></summary><code>inference run -m google/umt5-xxl</code></details> |
 
 ## Format and quantization notes
 
