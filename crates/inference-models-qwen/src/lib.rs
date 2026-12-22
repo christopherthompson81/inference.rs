@@ -8,6 +8,7 @@ use inference_nn::{
 };
 use inference_nn::{get_mut_arcmutex, serde_default_fn};
 
+pub mod dots;
 pub mod exaone4_5;
 pub mod loaders;
 pub mod minicpmo;
@@ -47,6 +48,8 @@ mod qwen_vl_tests;
 pub mod vibevoice_asr;
 
 inference_nn::json_config!(
+    dots::Dots1Config,
+    dots::ocr::DotsOcrConfig,
     minicpmo::config::MiniCpmOConfig,
     muse_glimmer::config::Config,
     qwen1::Config,

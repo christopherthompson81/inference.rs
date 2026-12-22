@@ -210,6 +210,13 @@ macro_rules! normal_loader_table {
                 model_type: "glm5_next" | "glm5_next_text",
                 loader: Glm5NextLoader, feature: "models-deepseek",
             },
+            Dots1 {
+                cli: "dots1",
+                hf: "Dots1ForCausalLM",
+                model_type: "dots1",
+                loader: Dots1Loader,
+                feature: "models-qwen",
+            },
             Qwen3Moe { cli: "qwen3moe", hf: "Qwen3MoeForCausalLM", model_type: "qwen3_moe", loader: Qwen3MoELoader, feature: "models-qwen" },
             SmolLm3 { cli: "smollm3", hf: "SmolLM3ForCausalLM", model_type: "smollm3", loader: SmolLm3Loader, feature: "models-llama" },
             GraniteMoeHybrid {
@@ -390,6 +397,12 @@ macro_rules! multimodal_loader_table {
             KimiK3Vl { cli: "kimi_k3_vl", hf: "KimiK3ForConditionalGeneration", loader: KimiK3VlLoader, feature: "models-deepseek" },
             Inkling2Vl { cli: "inkling2_vl", hf: "Inkling2LoopForConditionalGeneration", loader: Inkling2VlLoader, feature: "models-ssm" },
             VLlama { cli: "vllama", hf: "MllamaForConditionalGeneration", loader: VLlamaLoader, feature: "models-llama" },
+            DotsOcr {
+                cli: "dots_ocr",
+                hf: "DotsOCRForCausalLM",
+                loader: DotsOcrLoader,
+                feature: "models-qwen",
+            },
             Qwen2VL { cli: "qwen2vl", hf: "Qwen2VLForConditionalGeneration", loader: Qwen2VLLoader, feature: "models-qwen" },
             Idefics3 { cli: "idefics3", hf: "Idefics3ForConditionalGeneration", loader: Idefics3Loader, feature: "models-llama" },
             MiniCpmO { cli: "minicpmo", hf: "MiniCPMO", loader: MiniCpmOLoader, feature: "models-qwen" },
