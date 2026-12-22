@@ -46,6 +46,7 @@ pub mod parakeet_audio_bindings;
 pub mod qwen2_audio_bindings;
 pub mod qwen_multimodal_bindings;
 pub mod rwkv_tokenizer;
+pub mod speech_591_bindings;
 pub mod ultravox_bindings;
 pub mod vlm_590_bindings;
 pub mod voxtral_bindings;

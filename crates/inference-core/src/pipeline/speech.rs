@@ -21,6 +21,7 @@ use hf_hub::{Repo, RepoType};
 use indexmap::IndexMap;
 use inference_gguf::audiocpp::AudioCppGguf;
 use inference_models_speech::kokoro::{GGUF_EXTENSION, KokoroConfig, KokoroTts, is_kokoro_gguf};
+use inference_models_speech::pocket_tts::{PocketTtsConfig, PocketTtsModel};
 use inference_models_speech::qwen3_tts::{self, Qwen3Tts, Qwen3TtsConfig};
 use inference_models_speech::{DiaConfig, DiaPipeline, SpeechOptions};
 use inference_quant::IsqType;
@@ -58,6 +59,8 @@ pub enum SpeechLoaderType {
     Kokoro,
     #[serde(rename = "qwen3_tts")]
     Qwen3Tts,
+    #[serde(rename = "pocket_tts")]
+    PocketTts,
 }
 
 impl FromStr for SpeechLoaderType {
@@ -67,8 +70,9 @@ impl FromStr for SpeechLoaderType {
             "dia" => Ok(Self::Dia),
             "kokoro" => Ok(Self::Kokoro),
             "qwen3_tts" => Ok(Self::Qwen3Tts),
+            "pocket_tts" | "pockettts" => Ok(Self::PocketTts),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`."
+                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`."
             )),
         }
     }
@@ -207,6 +211,7 @@ enum SpeechModel {
     Dia(Box<DiaPipeline>),
     Kokoro(Box<KokoroTts>),
     Qwen3Tts(Box<Qwen3Tts>),
+    PocketTts(Box<PocketTtsModel>),
 }
 
 pub struct SpeechPipeline {
@@ -522,6 +527,32 @@ impl Loader for SpeechLoader {
             ))));
         }
 
+        if arch == SpeechLoaderType::PocketTts {
+            let config_str = std::fs::read_to_string(&paths.config)?;
+            let cfg: PocketTtsConfig = serde_json::from_str(&config_str)?;
+            let vb = from_mmaped_safetensors(
+                paths.get_weight_filenames().to_vec(),
+                Some(inference_tensor::DType::F32),
+                device,
+                Vec::new(),
+                false,
+                None,
+                |_| false,
+                Arc::new(|_| DeviceForLoadTensor::Base),
+            )?;
+            let model = PocketTtsModel::load(&cfg, vb, device)?;
+            return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
+                self.model_id.clone(),
+                SpeechModel::PocketTts(Box::new(model)),
+                inference_tensor::DType::F32,
+                match self.cfg {
+                    None => SpeechGenerationConfig::pocket_tts_default(),
+                    Some(cfg @ SpeechGenerationConfig::PocketTts { .. }) => cfg,
+                    Some(cfg) => anyhow::bail!("a Pocket TTS model was given {cfg:?}"),
+                },
+            ))));
+        }
+
         inference_quant::set_immediate_isq(
             in_situ_quant,
             vec![Regex::new(".*")?],
@@ -758,6 +789,7 @@ impl MetadataMixin for SpeechPipeline {
             SpeechModel::Dia(model) => model.device().clone(),
             SpeechModel::Kokoro(model) => model.device().clone(),
             SpeechModel::Qwen3Tts(model) => model.device().clone(),
+            SpeechModel::PocketTts(model) => model.device().clone(),
         }
     }
     fn get_metadata(&self) -> Arc<GeneralMetadata> {
@@ -810,6 +842,24 @@ impl Pipeline for SpeechPipeline {
                 (SpeechModel::Qwen3Tts(_), _) => {
                     inference_tensor::bail!("Qwen3-TTS was given another model's speech config")
                 }
+                (
+                    SpeechModel::PocketTts(model),
+                    SpeechGenerationConfig::PocketTts {
+                        max_frames,
+                        lsd_steps,
+                    },
+                ) => {
+                    let pcm = model.synthesize(max_frames, lsd_steps)?;
+                    inference_models_speech::SpeechGenerationOutput {
+                        pcm: Arc::new(pcm),
+                        rate: model.config().sample_rate,
+                        channels: 1,
+                        words: None,
+                    }
+                }
+                (SpeechModel::PocketTts(_), _) => {
+                    inference_tensor::bail!("Pocket TTS was given another model's speech config")
+                }
             });
         }
 
@@ -843,6 +893,7 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::Dia(_) => Ok(()),
             SpeechModel::Kokoro(model) => model.validate(options).map_err(|err| err.to_string()),
             SpeechModel::Qwen3Tts(model) => model.validate(options).map_err(|err| err.to_string()),
+            SpeechModel::PocketTts(_) => Ok(()),
         }
     }
 
