@@ -65,6 +65,7 @@ mod mistral4_tiny;
 mod mistral4_vl_tiny;
 mod model_matrix;
 mod muse_glimmer_tiny;
+mod muse_spark_tiny;
 mod nemotron3_diarization_tiny;
 mod nemotron_h_tiny;
 mod nemotron_omni_tiny;

@@ -559,7 +559,7 @@ impl VisionAdapter {
     }
 }
 
-pub(super) struct VisionModel {
+pub(crate) struct VisionModel {
     patch_embedder: PatchEmbedder,
     position_embedding: Embedding,
     ln_pre: LayerNorm,
@@ -582,7 +582,7 @@ pub(super) struct VisionModel {
 }
 
 impl VisionModel {
-    pub(super) fn new(
+    pub(crate) fn new(
         cfg: &Config,
         vb: ShardedVarBuilder,
         comm: &Arc<inference_quant::Comm>,
@@ -664,7 +664,7 @@ impl VisionModel {
         self.collapsed_temporal
     }
 
-    pub(super) fn forward(
+    pub(crate) fn forward(
         &self,
         pixel_values: &Tensor,
         grid_thw: &Tensor,
@@ -771,7 +771,7 @@ impl VisionModel {
         Ok(hidden_states)
     }
 
-    pub(super) fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+    pub(crate) fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         let tower = uvb.pp("model").pp("vision_tower");
         tower

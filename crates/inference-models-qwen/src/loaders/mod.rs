@@ -40,6 +40,7 @@ mod dots;
 mod exaone4_5;
 mod minicpm_o;
 mod muse_glimmer;
+mod muse_spark;
 mod qwen1;
 mod qwen2;
 mod qwen2_5_omni;
@@ -64,6 +65,7 @@ pub use dots::*;
 pub use exaone4_5::*;
 pub use minicpm_o::*;
 pub use muse_glimmer::*;
+pub use muse_spark::*;
 pub use qwen1::*;
 pub use qwen2::*;
 pub use qwen2_5_omni::*;
@@ -100,6 +102,7 @@ inference_nn::boxed_loaders!(
     Exaone4_5Loader,
     MiniCpmOLoader,
     MuseGlimmerLoader,
+    MuseSparkLoader,
     Qwen2VLLoader,
     Qwen2_5VLLoader,
     Qwen2_5OmniLoader,
