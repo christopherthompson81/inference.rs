@@ -9,6 +9,7 @@ use inference_nn::{
 
 pub mod afmoe;
 pub mod bailing_moe;
+pub mod beam;
 pub mod bert;
 pub mod classifier;
 pub mod cohere;
@@ -25,6 +26,7 @@ mod hunyuan_rope;
 pub mod hunyuan_v1_dense;
 pub mod hunyuan_v1_moe;
 pub mod hunyuan_vl;
+pub mod jais;
 pub mod jais2;
 pub mod jina_v3;
 pub mod k2_horizon;
@@ -43,6 +45,9 @@ pub mod olmo;
 pub mod paddleocr_vl;
 #[cfg(test)]
 mod paddleocr_vl_tests;
+pub mod plamo;
+pub mod plamo2;
+pub mod plamo3;
 mod rope_encoder;
 pub mod seed_oss;
 pub mod smallthinker;
@@ -56,6 +61,7 @@ pub mod t5;
 inference_nn::json_config!(
     afmoe::AfmoeConfig,
     bailing_moe::BailingMoeConfig,
+    beam::BeamConfig,
     bert::Config,
     cohere::CohereConfig,
     cohere::vision::Cohere2VisionConfig,
@@ -67,6 +73,7 @@ inference_nn::json_config!(
     hunyuan_v1_dense::Config,
     hunyuan_v1_moe::Config,
     hunyuan_vl::HunYuanVLConfig,
+    jais::JaisConfig,
     jais2::Jais2Config,
     jina_v3::Config,
     k2_horizon::K2HorizonConfig,
@@ -83,6 +90,9 @@ inference_nn::json_config!(
     olmo::Olmo2Config,
     olmo::OlmoeConfig,
     paddleocr_vl::config::Config,
+    plamo::PlamoConfig,
+    plamo2::Plamo2Config,
+    plamo3::Plamo3Config,
     seed_oss::Config,
     smallthinker::SmallThinkerConfig,
     spark2_5::Spark2_5Config,

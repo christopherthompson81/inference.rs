@@ -408,6 +408,26 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_dense_rms,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Plamo,
+        build: build_dense_rms,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Plamo2,
+        build: build_dense_rms,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Plamo3,
+        build: build_dense_rms,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Jais,
+        build: build_dense_rms,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Beam,
+        build: build_beam,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::MiniCpm,
         build: build_seed_oss,
     },
@@ -1658,6 +1678,20 @@ fn build_k2_horizon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_dense_rms(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     Ok(JsonValue::Object(fields.rms_json()))
+}
+
+fn build_beam(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.insert(
+        "num_experts".into(),
+        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
+    );
+    config.insert(
+        "num_experts_per_tok".into(),
+        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
+    );
+    Ok(JsonValue::Object(config))
 }
 
 // llama.cpp's converter writes no bias flags; the tensors say which projections carry one
@@ -5171,9 +5205,10 @@ mod tests {
             smollm3,
         };
         pub use inference_models_other::{
-            afmoe, bailing_moe, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss,
-            hunyuan_v1_dense, hunyuan_v1_moe, jais2, k2_horizon, mimo_v2, minimax_01, minimax_m2,
-            minimax_m3, olmo, seed_oss, smallthinker, spark2_5, starcoder2, step3p5, t5,
+            afmoe, bailing_moe, beam, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss,
+            hunyuan_v1_dense, hunyuan_v1_moe, jais, jais2, k2_horizon, mimo_v2, minimax_01,
+            minimax_m2, minimax_m3, olmo, plamo, plamo2, plamo3, seed_oss, smallthinker, spark2_5,
+            starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -6071,6 +6106,21 @@ mod tests {
             }
             NormalLoaderType::Jais2 => {
                 assert_deserializes(loader, config, models::jais2::Jais2Config::from_json)
+            }
+            NormalLoaderType::Plamo => {
+                assert_deserializes(loader, config, models::plamo::PlamoConfig::from_json)
+            }
+            NormalLoaderType::Plamo2 => {
+                assert_deserializes(loader, config, models::plamo2::Plamo2Config::from_json)
+            }
+            NormalLoaderType::Plamo3 => {
+                assert_deserializes(loader, config, models::plamo3::Plamo3Config::from_json)
+            }
+            NormalLoaderType::Jais => {
+                assert_deserializes(loader, config, models::jais::JaisConfig::from_json)
+            }
+            NormalLoaderType::Beam => {
+                assert_deserializes(loader, config, models::beam::BeamConfig::from_json)
             }
             NormalLoaderType::MiniCpm | NormalLoaderType::MiniCpm3 => {
                 assert_deserializes(loader, config, models::minicpm::MiniCpmConfig::from_json)
