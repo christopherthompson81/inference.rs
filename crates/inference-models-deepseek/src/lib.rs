@@ -37,6 +37,7 @@ pub mod kimi_vl;
 pub mod loaders;
 pub mod mistral4;
 mod moonvit_inputs;
+pub mod youtu_vl;
 
 inference_nn::json_config!(
     bailing_moe_v3::BailingMoeV3Config,
@@ -55,4 +56,5 @@ inference_nn::json_config!(
     kimi_vl::config::Config,
     mistral4::Mistral4Config,
     mistral4::MistralSmall4Config,
+    youtu_vl::YoutuVlConfig,
 );
