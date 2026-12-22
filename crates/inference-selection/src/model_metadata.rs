@@ -134,6 +134,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("deepseek-ai/DeepSeek-V2-Chat")],
             },
+            Self::Mistral4 => ArchMetadata {
+                families: &["Mistral 4", "Mistral Small 4"],
+                modalities: m,
+                examples: &[ex!("mistralai/Mistral-Small-4-119B-2603")],
+            },
             Self::DeepSeekV3 => ArchMetadata {
                 families: &["DeepSeek-V3", "DeepSeek-R1"],
                 modalities: m,

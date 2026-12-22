@@ -49,6 +49,8 @@ pub struct MlaConfig {
     pub dsa_full_layers: Vec<bool>,
     /// Kimi-K3 sigmoid output gate applied to attention output before `o_proj` (`self_attn.g_proj`).
     pub output_gate: bool,
+    /// Optional Llama 4 / Mistral 4 position-dependent query scaling.
+    pub attention_temperature: Option<crate::decoder::AttentionTemperature>,
     // names the model in load errors
     pub label: &'static str,
 }
@@ -156,6 +158,7 @@ pub struct MlaAttention {
     dsa: Option<DsaLayer>,
     dims: MlaDims,
     q_head_dim: usize,
+    attention_temperature: Option<crate::decoder::AttentionTemperature>,
     paged_attn: Option<PagedAttention>,
     sdpa_params: SdpaParams,
     num_attention_heads: usize,
@@ -181,7 +184,7 @@ impl LayerAttention for MlaAttention {
         q = q
             .reshape((bs, seq_len, self.num_attention_heads, self.q_head_dim))?
             .transpose(1, 2)?;
-        let (q_nope, mut q_pe) = if self.dims.qk_rope_head_dim > 0 {
+        let (mut q_nope, mut q_pe) = if self.dims.qk_rope_head_dim > 0 {
             let q_split = q.split(
                 &[self.dims.qk_nope_head_dim, self.dims.qk_rope_head_dim],
                 D::Minus1,
@@ -228,6 +231,33 @@ impl LayerAttention for MlaAttention {
             let (qp, kp) = rotary_emb.forward(qp, kp, positions)?;
             q_pe = Some(qp);
             k_pe = Some(kp);
+        }
+
+        if let Some(crate::decoder::AttentionTemperature { scale, floor_scale }) =
+            self.attention_temperature
+        {
+            let positions = match &rope_positions {
+                Some(p) => p.clone(),
+                None => ctx
+                    .text_positions(q_nope.device(), q_nope.dim(2)?)?
+                    .ok_or_else(|| inference_tensor::Error::msg("missing RoPE positions"))?
+                    .clone(),
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let floor = (positions.to_dtype(DType::F32)? / floor_scale as f64)?.floor()?;
+            let scales = ((((floor + 1.)?.log()? * f64::from(scale))? + 1.)?)
+                .reshape((bs, 1, seq_len, 1))?;
+            q_nope = q_nope
+                .to_dtype(DType::F32)?
+                .broadcast_mul(&scales)?
+                .to_dtype(q_nope.dtype())?;
+            if let Some(qp) = q_pe.take() {
+                q_pe = Some(
+                    qp.to_dtype(DType::F32)?
+                        .broadcast_mul(&scales)?
+                        .to_dtype(qp.dtype())?,
+                );
+            }
         }
 
         let dsa_step = if let Some(DsaLayer::Full { indexer, .. }) = &self.dsa {
@@ -995,6 +1025,7 @@ impl MlaAttention {
                 v_head_dim: mla.v_head_dim,
             },
             q_head_dim,
+            attention_temperature: mla.attention_temperature,
             paged_attn,
             num_attention_heads: cfg.num_attention_heads / comm.world_size(),
             sdpa_params: SdpaParams {

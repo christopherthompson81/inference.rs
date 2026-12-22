@@ -255,6 +255,7 @@ impl Config {
                 dsa: None,
                 dsa_full_layers: Vec::new(),
                 output_gate: true,
+                attention_temperature: None,
                 label: "Kimi-K3",
             },
         })

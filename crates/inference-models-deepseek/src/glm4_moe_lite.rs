@@ -119,6 +119,7 @@ impl Glm4MoeLiteConfig {
                 dsa: None,
                 dsa_full_layers: Vec::new(),
                 output_gate: false,
+                attention_temperature: None,
                 label: "GLM4 MoE",
             },
         }

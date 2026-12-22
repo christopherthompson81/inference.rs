@@ -1,0 +1,7 @@
+//! Mistral 4 (`Mistral4ForCausalLM`): DeepSeek-V2 MLA MoE text model with YaRN and Llama 4 query scaling.
+
+pub mod config;
+
+pub use config::Mistral4Config;
+
+pub type Mistral4 = crate::deepseek_family::FamilyModel<crate::deepseek_family::MlaAttention>;

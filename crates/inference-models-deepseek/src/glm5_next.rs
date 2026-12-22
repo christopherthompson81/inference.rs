@@ -361,6 +361,7 @@ impl Config {
                 dsa: Some(self.dsa_config()),
                 dsa_full_layers: self.dsa_full_layers(),
                 output_gate: false,
+                attention_temperature: None,
                 label: "GLM-5.3-Flash",
             },
         })
