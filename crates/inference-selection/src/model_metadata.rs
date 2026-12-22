@@ -552,6 +552,26 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("facebook/chameleon-7b")],
             },
+            Self::Arcee => ArchMetadata {
+                families: &["Arcee AFM"],
+                modalities: m,
+                examples: &[ex!("arcee-ai/AFM-4.5B")],
+            },
+            Self::Apertus => ArchMetadata {
+                families: &["Apertus"],
+                modalities: m,
+                examples: &[ex!("swiss-ai/Apertus-8B-Instruct-2509")],
+            },
+            Self::Nanbeige => ArchMetadata {
+                families: &["Nanbeige 4.2"],
+                modalities: m,
+                examples: &[ex!("Nanbeige/Nanbeige4.2-3B")],
+            },
+            Self::Jais2 => ArchMetadata {
+                families: &["Jais 2"],
+                modalities: m,
+                examples: &[ex!("inception42/Jais-2-8B-Chat")],
+            },
             Self::Afmoe => ArchMetadata {
                 families: &["AFMoE (Trinity)", "Laguna", "Kolibri-1"],
                 modalities: m,

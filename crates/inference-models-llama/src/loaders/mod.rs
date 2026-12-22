@@ -32,6 +32,8 @@ use crate::mllama::{MLlamaConfig, MLlamaModel};
 use crate::voxtral::VoxtralModel;
 use crate::voxtral::config::VoxtralConfig;
 
+mod apertus;
+mod arcee;
 mod chameleon;
 mod cogvlm;
 mod glm_asr;
@@ -48,6 +50,7 @@ mod minicpm;
 mod mistral;
 mod mistral3;
 mod mixtral;
+mod nanbeige;
 mod sarashina2_vision;
 #[cfg(test)]
 mod sizing_tests;
@@ -58,6 +61,8 @@ mod vllama4;
 mod voxtral;
 mod voxtral_chat;
 
+pub use apertus::*;
+pub use arcee::*;
 pub use chameleon::*;
 pub use cogvlm::*;
 pub use glm_asr::*;
@@ -74,6 +79,7 @@ pub use minicpm::*;
 pub use mistral::*;
 pub use mistral3::*;
 pub use mixtral::*;
+pub use nanbeige::*;
 pub use sarashina2_vision::*;
 pub use smollm3::*;
 pub use ultravox::*;
@@ -84,6 +90,8 @@ pub use voxtral_chat::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
+    ApertusLoader,
+    ArceeLoader,
     ChameleonLoader,
     InternLm2Loader,
     InternLm3Loader,
@@ -93,6 +101,7 @@ inference_nn::boxed_loaders!(
     MiniCpmLoader,
     MistralLoader,
     MixtralLoader,
+    NanbeigeLoader,
     SmolLm3Loader,
 );
 inference_nn::boxed_loaders!(EmbeddingModelLoader: LlamaEmbeddingLoader);

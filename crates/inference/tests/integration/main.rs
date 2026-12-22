@@ -16,6 +16,7 @@ mod deepseek_ocr_tiny;
 mod deepseek_v32_tiny;
 mod deepseek_v4_tiny;
 mod deepseek_v4_vl_tiny;
+mod dense_593_part1_tiny;
 mod dots3_note_tiny;
 mod dots_tiny;
 mod eagle3_tiny;
