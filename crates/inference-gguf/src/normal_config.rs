@@ -216,6 +216,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_hunyuan_moe,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Hy3,
+        build: build_hunyuan_moe,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Qwen3Next,
         build: build_qwen3_next,
     },
@@ -4982,6 +4986,7 @@ mod tests {
                 | NormalLoaderType::Qwen3Moe
                 | NormalLoaderType::GptOss
                 | NormalLoaderType::HunYuanMoEV1
+                | NormalLoaderType::Hy3
                 | NormalLoaderType::Qwen3Next
                 | NormalLoaderType::Qwen3_5Moe
                 | NormalLoaderType::Qwen4Exp
@@ -5364,7 +5369,10 @@ mod tests {
             );
         }
 
-        if matches!(loader, NormalLoaderType::HunYuanMoEV1) {
+        if matches!(
+            loader,
+            NormalLoaderType::HunYuanMoEV1 | NormalLoaderType::Hy3
+        ) {
             tensors.push("blk.1.ffn_gate_shexp.weight".to_string());
         }
 
@@ -5656,7 +5664,7 @@ mod tests {
             NormalLoaderType::HunYuanDenseV1 => {
                 assert_deserializes(loader, config, models::hunyuan_v1_dense::Config::from_json)
             }
-            NormalLoaderType::HunYuanMoEV1 => {
+            NormalLoaderType::HunYuanMoEV1 | NormalLoaderType::Hy3 => {
                 assert_deserializes(loader, config, models::hunyuan_v1_moe::Config::from_json)
             }
             NormalLoaderType::Qwen3Next => {

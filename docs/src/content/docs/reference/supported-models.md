@@ -73,6 +73,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `NemotronHPuzzleForCausalLM` | Nemotron-H | <details><summary><code>nvidia/NVIDIA-Nemotron-Labs-3-Puzzle-75B-A9B-BF16</code></summary><code>inference run -m nvidia/NVIDIA-Nemotron-Labs-3-Puzzle-75B-A9B-BF16</code></details> |
 | `HunYuanDenseV1ForCausalLM` | HunYuan | <details><summary><code>tencent/Hunyuan-7B-Instruct</code></summary><code>inference run -m tencent/Hunyuan-7B-Instruct</code></details> |
 | `HunYuanMoEV1ForCausalLM` | HunYuan MoE | <details><summary><code>tencent/Hunyuan-A13B-Instruct</code></summary><code>inference run -m tencent/Hunyuan-A13B-Instruct</code></details> |
+| `HYV3ForCausalLM` | Hy3 | <details><summary><code>tencent/Hy3</code></summary><code>inference run -m tencent/Hy3</code></details> |
 | `Qwen3NextForCausalLM` | Qwen3-Next, Qwen3-Coder-Next | <details><summary><code>Qwen/Qwen3-Next-80B-A3B-Instruct</code></summary><code>inference run -m Qwen/Qwen3-Next-80B-A3B-Instruct</code></details> |
 | `Qwen3_5ForCausalLM` | Qwen3.5 | No published example |
 | `Qwen3_5MoeForCausalLM` | Qwen3.5 MoE | No published example |
