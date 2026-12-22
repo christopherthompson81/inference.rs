@@ -43,6 +43,7 @@ use super::{
         synthesize_audio_flamingo3_config, synthesize_qwen2_audio_config,
     },
     ultravox_bindings::{self, build_ultravox_bindings, synthesize_ultravox_config},
+    vlm_590_bindings,
     voxtral_bindings::{self, build_voxtral_bindings, synthesize_voxtral_config},
 };
 #[cfg(any(test, feature = "models-gemma"))]
@@ -55,6 +56,7 @@ use super::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeMultimodalGgufFamily {
     AudioFlamingo3,
+    CogVlm,
     DeepseekOcr,
     DeepSeekV4Vl,
     Gemma3,
@@ -68,8 +70,10 @@ pub enum NativeMultimodalGgufFamily {
     GraniteSpeech,
     Idefics3,
     Inkling2,
+    JanusPro,
     KimiK25,
     KimiVl,
+    LightOnOcr,
     Mistral3,
     Llama4,
     Lfm2Vl,
@@ -84,8 +88,11 @@ pub enum NativeMultimodalGgufFamily {
     NemotronTranscribe,
     PaddleOcrVl,
     Qwen2Audio,
+    Sarashina2Vision,
+    SenseNovaU1,
     Ultravox,
     VoxtralChat,
+    YoutuVl,
 }
 
 pub struct NativeMultimodalGguf {
@@ -145,6 +152,7 @@ impl NativeMultimodalGgufFamily {
     fn loader_type(self) -> MultimodalLoaderType {
         match self {
             Self::AudioFlamingo3 => MultimodalLoaderType::AudioFlamingo3,
+            Self::CogVlm => MultimodalLoaderType::CogVlm,
             Self::DeepseekOcr => MultimodalLoaderType::DeepseekOcr,
             Self::DeepSeekV4Vl => MultimodalLoaderType::DeepSeekV4Vl,
             Self::Gemma3 => MultimodalLoaderType::Gemma3,
@@ -158,8 +166,10 @@ impl NativeMultimodalGgufFamily {
             Self::GraniteSpeech => MultimodalLoaderType::GraniteSpeech,
             Self::Idefics3 => MultimodalLoaderType::Idefics3,
             Self::Inkling2 => MultimodalLoaderType::Inkling2Vl,
+            Self::JanusPro => MultimodalLoaderType::JanusPro,
             Self::KimiK25 => MultimodalLoaderType::KimiK25,
             Self::KimiVl => MultimodalLoaderType::KimiVl,
+            Self::LightOnOcr => MultimodalLoaderType::LightOnOcr,
             Self::Mistral3 => MultimodalLoaderType::Mistral3,
             Self::Llama4 => MultimodalLoaderType::Llama4,
             Self::Lfm2Vl => MultimodalLoaderType::Lfm2Vl,
@@ -172,8 +182,11 @@ impl NativeMultimodalGgufFamily {
             Self::NemotronTranscribe => MultimodalLoaderType::NemotronTranscribe,
             Self::PaddleOcrVl => MultimodalLoaderType::PaddleOcrVl,
             Self::Qwen2Audio => MultimodalLoaderType::Qwen2Audio,
+            Self::Sarashina2Vision => MultimodalLoaderType::Sarashina2Vision,
+            Self::SenseNovaU1 => MultimodalLoaderType::SenseNovaU1,
             Self::Ultravox => MultimodalLoaderType::Ultravox,
             Self::VoxtralChat => MultimodalLoaderType::VoxtralChat,
+            Self::YoutuVl => MultimodalLoaderType::YoutuVl,
         }
     }
 
@@ -222,8 +235,13 @@ impl NativeMultimodalGgufFamily {
             | Self::MERaLiON2
             | Self::MinimaxM3Vl
             | Self::PaddleOcrVl
-            | Self::Qwen2Audio => RopePairing::HalfSplit,
-            Self::Glm5NextVl
+            | Self::Qwen2Audio
+            | Self::LightOnOcr
+            | Self::Sarashina2Vision
+            | Self::SenseNovaU1
+            | Self::YoutuVl => RopePairing::HalfSplit,
+            Self::CogVlm
+            | Self::Glm5NextVl
             | Self::Glm5v
             | Self::GlmAsr
             | Self::DeepSeekV4Vl
@@ -232,6 +250,7 @@ impl NativeMultimodalGgufFamily {
             | Self::Idefics3
             // no rotary positions in the text model
             | Self::Inkling2
+            | Self::JanusPro
             | Self::KimiK25
             | Self::KimiVl
             | Self::Mistral3
@@ -288,12 +307,18 @@ impl NativeMultimodalGgufFamily {
             Self::Qwen2Audio => build_qwen2_audio_bindings(archive),
             Self::Ultravox => build_ultravox_bindings(archive),
             Self::VoxtralChat => build_voxtral_bindings(archive),
+            Self::CogVlm
+            | Self::JanusPro
+            | Self::LightOnOcr
+            | Self::Sarashina2Vision
+            | Self::SenseNovaU1
+            | Self::YoutuVl => vlm_590_bindings::build_passthrough_bindings(archive),
         }
     }
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 33] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 39] = [
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,
@@ -430,6 +455,36 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 33] = [
         voxtral_bindings::PROJECTOR,
         voxtral_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::VoxtralChat,
+    ),
+    (
+        vlm_590_bindings::LIGHTON_OCR_PROJECTOR,
+        vlm_590_bindings::LIGHTON_OCR_TEXT_ARCH,
+        NativeMultimodalGgufFamily::LightOnOcr,
+    ),
+    (
+        vlm_590_bindings::YOUTU_VL_PROJECTOR,
+        vlm_590_bindings::YOUTU_VL_TEXT_ARCH,
+        NativeMultimodalGgufFamily::YoutuVl,
+    ),
+    (
+        vlm_590_bindings::JANUS_PRO_PROJECTOR,
+        vlm_590_bindings::JANUS_PRO_TEXT_ARCH,
+        NativeMultimodalGgufFamily::JanusPro,
+    ),
+    (
+        vlm_590_bindings::SARASHINA2_VISION_PROJECTOR,
+        vlm_590_bindings::SARASHINA2_VISION_TEXT_ARCH,
+        NativeMultimodalGgufFamily::Sarashina2Vision,
+    ),
+    (
+        vlm_590_bindings::COGVLM_PROJECTOR,
+        vlm_590_bindings::COGVLM_TEXT_ARCH,
+        NativeMultimodalGgufFamily::CogVlm,
+    ),
+    (
+        vlm_590_bindings::SENSENOVA_U1_PROJECTOR,
+        vlm_590_bindings::SENSENOVA_U1_TEXT_ARCH,
+        NativeMultimodalGgufFamily::SenseNovaU1,
     ),
 ];
 
@@ -636,6 +691,42 @@ mod tests {
                 "minimax-m3",
                 "minimax_m3",
                 NativeMultimodalGgufFamily::MinimaxM3Vl,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "qwen3",
+                "lightonocr",
+                NativeMultimodalGgufFamily::LightOnOcr,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "deepseek2",
+                "youtuvl",
+                NativeMultimodalGgufFamily::YoutuVl,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "llama",
+                "janus_pro",
+                NativeMultimodalGgufFamily::JanusPro,
+                RopePairing::Adjacent,
+            ),
+            (
+                "llama",
+                "qwen2vl",
+                NativeMultimodalGgufFamily::Sarashina2Vision,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "cogvlm",
+                "cogvlm",
+                NativeMultimodalGgufFamily::CogVlm,
+                RopePairing::Adjacent,
+            ),
+            (
+                "sensenova_u1",
+                "sensenova_u1",
+                NativeMultimodalGgufFamily::SenseNovaU1,
                 RopePairing::HalfSplit,
             ),
         ] {
