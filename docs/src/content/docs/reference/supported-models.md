@@ -240,6 +240,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 |---|---|---|
 | `Nemotron3` | Nemotron-3 Diarization (streaming Sortformer) | <details><summary><code>nvidia/Nemotron-3-Diarization</code></summary><code>inference run -m nvidia/Nemotron-3-Diarization</code></details> |
 | `Sortformer` | Streaming Sortformer v2 (`.nemo`) | <details><summary><code>nvidia/diar_streaming_sortformer_4spk-v2.1</code></summary><code>inference run -m nvidia/diar_streaming_sortformer_4spk-v2.1</code></details> |
+| `DiariZen` | DiariZen (WavLM-Conformer + WeSpeaker + VBx) | <details><summary><code>BUT-FIT/diarizen-wavlm-large-s80-md</code></summary><code>inference run -m BUT-FIT/diarizen-wavlm-large-s80-md</code></details> |
 
 ## Embedding
 
