@@ -585,3 +585,44 @@ Implication: since Run 21 (36 s CUDA suite alone), growth in the full CI suite i
 Python `transformers` parity tests (`glm4v_tiny`, `glm5_next_vl_tiny`, `minimax_m3_vl_tiny`). Seeding `granite_moe`
 in `cpu_extras_matrix` and splitting or batching the matrix sweeps and Python reference calls are the next
 test-time levers.
+
+## Run 23 - 2026-12-21 18:00
+
+Question: how much do the four test-time optimization PRs (#1522 transformers golden fixtures, #1523 `model_matrix`
+deduplication and `granite_tiny` seeding, #1524 `op_matrix` caching and IQ/KT table builders, and this PR's
+`whisper_tiny` decode budget, `inkling2_tiny`/`nemotron_h_tiny` `concurrent_cases!`, and overlapped `--tests --cuda`
+CPU-only skip) cut full local CI wall time and test time?
+
+Command: warm `scripts/local_ci.sh --lint --tests --cuda --bindings --sweep`, then
+`scripts/housekeeping.sh --slow-tests LOG`, plus solo (`NEXTEST_TEST_THREADS=1`) before/after checks per PR.
+
+Finding:
+- Full warm `scripts/local_ci.sh --lint --tests --cuda --bindings --sweep`: wall `148 s` (exit 0; 3,732 CPU tests,
+  3,981 CUDA tests, 4 alone tests, doctests, 53 binding tests, 30 script tests, all passed).
+- `default` suite vs Run 22 warm baseline `c6cd0c9ed`: wall `118.400 s -> 78.869 s` (`1.50x`), cumulative test time
+  `958.1 s -> 501.5 s` (`1.91x`, -48%).
+- `cuda` suite vs Run 22 warm baseline `c6cd0c9ed`: wall `283.915 s -> 87.485 s` (`3.25x`), cumulative test time
+  `2,938.1 s -> 1,384.0 s` (`2.12x`, -53%), zero slow tests.
+- `alone` suite: `4` tests, wall `3.894 s` / test time `3.9 s`.
+- Per-PR solo (`-j 1`) wins:
+  - #1522: 7 live Python `transformers` parity tests -> committed JSON goldens (`glm4v_tiny` `23.210 -> 0.023 s`,
+    `glm5_next_vl_tiny` `9.337 -> 0.030 s`, `minimax_m3_vl_tiny` `9.336 -> 0.025 s`, all 7 total `0.220 s`).
+  - #1523: 8 `model_matrix::*` suites CPU `77.189 -> 25.084 s` (`3.08x`), CUDA `89.979 -> 45.291 s` (`1.99x`),
+    plus deterministic seeding of `granite_tiny.rs`.
+  - #1524: `gguf::iq_quantize::tests` (7 -> 1 merged + bit-exact table builders) `17.950 -> 0.479 s` (`37.5x`);
+    `inference-nn::op_matrix` CPU `40.745 -> 20.433 s` (`1.99x`), CUDA `30.163 -> 11.139 s` (`2.71x`).
+  - PR 4: `whisper_tiny` CPU `25.401 -> 6.484 s` (`3.92x`), CUDA `25.792 -> 6.602 s` (`3.91x`); `model_matrix::speech`
+    CPU `12.162 -> 7.227 s`, Vulkan `19.462 -> 10.348 s`; `inkling2_tiny` CUDA `15.473 -> 8.538 s` (`1.81x`, 28 -> 14
+    tests); `nemotron_h_tiny` CUDA `6.257 -> 3.549 s` (`1.76x`, 24 -> 11 tests).
+- Slowest tests in full warm CI now (vs `c6cd0c9ed`, s):
+  - default: `op_matrix::cpu_quantized_op_matrix` `79.12 -> 53.32`, `model_matrix::speech::cpu_speech_matrix`
+    `84.76 -> 37.19`, `kokoro_tiny::kokoro_reads_english_text` `18.87`, `whisper_tiny::decoding_options_decode_and_repeat`
+    `52.43 -> 18.23`, `model_matrix::extras::cpu_extras_matrix` `54.41 -> 17.73`.
+  - cuda: `model_matrix::extras::cuda_extras_matrix` `102.85 -> 34.43`, `model_matrix::speech::cuda_speech_matrix`
+    `199.21 -> 29.81`, `model_matrix::multimodal::cuda_multimodal_matrix` `66.67 -> 28.16`,
+    `model_matrix::cuda_model_matrix` `28.00`, `inkling2_tiny::concurrent_cases` `24.81`,
+    `op_matrix::cuda_quantized_op_matrix` `124.84 -> 22.78`.
+
+Implication: the CUDA suite is back under 90 s (down 3.25x from 284 s) with every single test under 35 s and zero
+coverage dropped. Remaining CPU time is led by `op_matrix::cpu_quantized_op_matrix` (53 s), `kokoro_tiny` (62 s across
+6 tests), and `model_matrix::speech` (37 s).

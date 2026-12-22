@@ -14,6 +14,9 @@ use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, Normal};
 
+#[macro_use]
+#[path = "../support/concurrent_cases.rs"]
+mod concurrent_cases;
 #[path = "../support/decode_graphs.rs"]
 mod decode_graphs;
 #[path = "../support/tiny_drafter.rs"]
@@ -389,19 +392,16 @@ fn checkpoint_with(shape: Shape) -> anyhow::Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-#[tokio::test]
 async fn a_step_by_step_decode_scores_as_one_prefill() -> anyhow::Result<()> {
     decode_scores_as_prefill(None, "say something long", Target::Cpu).await
 }
 
 // latent experts: down-projected before them, up after, with the router and the shared expert at the model's width
-#[tokio::test]
 async fn a_latent_moe_decode_scores_as_one_prefill() -> anyhow::Result<()> {
     decode_scores_as_prefill(None, "say something long", Target::CpuLatent).await
 }
 
 // quantized experts on the CPU run from their blocks, a long prompt's tiled and a decode step's per row
-#[tokio::test]
 async fn a_long_prompt_on_quantized_experts_scores_as_its_decode() -> anyhow::Result<()> {
     decode_scores_as_prefill(
         Some(IsqType::Q8_0),
@@ -412,7 +412,6 @@ async fn a_long_prompt_on_quantized_experts_scores_as_its_decode() -> anyhow::Re
 }
 
 // a CPU-only build runs paged attention on the CPU: decode steps through the block tables, the prompt through a gather
-#[tokio::test]
 async fn a_long_prompt_scores_as_its_cpu_paged_decode() -> anyhow::Result<()> {
     if cfg!(any(feature = "cuda", feature = "metal")) {
         return Ok(());
@@ -427,7 +426,6 @@ async fn a_long_prompt_scores_as_its_cpu_paged_decode() -> anyhow::Result<()> {
 
 // greedy decoding with the MTP head drafting through the CPU's paged attention matches decoding without it: a verify
 // step that keeps fewer rows than it ran replays each Mamba layer's state from its stash over the kept rows
-#[tokio::test]
 async fn an_mtp_head_drafts_on_the_cpu_without_changing_greedy_output() -> anyhow::Result<()> {
     if cfg!(any(feature = "cuda", feature = "metal")) {
         return Ok(());
@@ -444,7 +442,6 @@ async fn an_mtp_head_drafts_on_the_cpu_without_changing_greedy_output() -> anyho
 }
 
 // a Puzzle checkpoint's MTP head takes its experts from `mtp_block_configs`, not the stack's pruned ones
-#[tokio::test]
 async fn a_puzzle_mtp_head_drafts_without_changing_greedy_output() -> anyhow::Result<()> {
     if cfg!(any(feature = "cuda", feature = "metal")) {
         return Ok(());
@@ -562,7 +559,7 @@ async fn external_drafter_keeps_greedy_output(
 
 async fn drafting_keeps_greedy_output(
     place: fn(TextModelBuilder) -> TextModelBuilder,
-    draft: &dyn Fn(TextModelBuilder) -> TextModelBuilder,
+    draft: &(dyn Fn(TextModelBuilder) -> TextModelBuilder + Sync),
     shape: Shape,
     dtype: ModelDType,
     isq: Option<IsqType>,
@@ -608,7 +605,6 @@ async fn drafting_keeps_greedy_output(
 
 // on CUDA through the hybrid cache and the scan kernel (grouped mmq against the gather
 // path is a GPU case of the experts' backends: quantized, prefill and decode differ by the activations' rounding)
-#[tokio::test]
 async fn a_long_prompt_on_cuda_scores_as_its_decode() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
@@ -623,7 +619,6 @@ async fn a_long_prompt_on_cuda_scores_as_its_decode() -> anyhow::Result<()> {
 
 // the prompt fits one chunk, so its checkpoint at the last full block is a state the Mamba scan captured on its way
 // past it; the repeat resumes there and decodes as the first did
-#[tokio::test]
 async fn a_repeated_prompt_resumes_from_a_state_captured_mid_chunk() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
@@ -781,7 +776,6 @@ async fn a_long_quantized_prompt_on_vulkan_matrix_cores_scores_near_its_decode()
 
 // the same checkpoint scores a long prompt on CUDA as on the CPU: the GPU's Mamba conv and scan kernels, attention and
 // grouped experts against the CPU's
-#[tokio::test]
 async fn a_long_prompt_scores_on_cuda_as_on_the_cpu() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
@@ -956,12 +950,10 @@ async fn converted_gguf_scores_as_its_checkpoint(shape: Shape) -> anyhow::Result
     Ok(())
 }
 
-#[tokio::test]
 async fn a_converted_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
     converted_gguf_scores_as_its_checkpoint(Shape::BASE).await
 }
 
-#[tokio::test]
 async fn a_converted_latent_moe_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
     converted_gguf_scores_as_its_checkpoint(Target::CpuLatent.shape()).await
 }
@@ -1179,12 +1171,10 @@ async fn a_late_layer_candidate_scores_as_its_whole_file() -> anyhow::Result<()>
     Ok(())
 }
 
-#[tokio::test]
 async fn a_streamed_base_matches_the_host_model() -> anyhow::Result<()> {
     streamed_base_matches_the_host_model(false).await
 }
 
-#[tokio::test]
 async fn a_converted_gguf_streams_a_base_as_its_checkpoint() -> anyhow::Result<()> {
     streamed_base_matches_the_host_model(true).await
 }
@@ -1282,7 +1272,6 @@ async fn decode_scores_as_prefill(
 }
 
 // the experts' up and down stacks are tracked as one module each per MoE layer, under the canonical expert keys
-#[tokio::test]
 async fn calibrating_an_isq_load_collects_every_expert_projection() -> anyhow::Result<()> {
     let dir = checkpoint()?;
     let model = TextModelBuilder::new(dir.path().to_string_lossy())
@@ -1322,3 +1311,23 @@ async fn calibrating_an_isq_load_collects_every_expert_projection() -> anyhow::R
     }
     Ok(())
 }
+
+concurrent_cases!(
+    concurrent_cases,
+    [
+        a_step_by_step_decode_scores_as_one_prefill: 0,
+        a_latent_moe_decode_scores_as_one_prefill: 0,
+        a_long_prompt_on_quantized_experts_scores_as_its_decode: 0,
+        a_long_prompt_scores_as_its_cpu_paged_decode: 0,
+        an_mtp_head_drafts_on_the_cpu_without_changing_greedy_output: 0,
+        a_puzzle_mtp_head_drafts_without_changing_greedy_output: 0,
+        a_long_prompt_on_cuda_scores_as_its_decode: 400,
+        a_repeated_prompt_resumes_from_a_state_captured_mid_chunk: 450,
+        a_long_prompt_scores_on_cuda_as_on_the_cpu: 400,
+        a_converted_gguf_scores_as_its_checkpoint: 0,
+        a_converted_latent_moe_gguf_scores_as_its_checkpoint: 0,
+        a_streamed_base_matches_the_host_model: 400,
+        a_converted_gguf_streams_a_base_as_its_checkpoint: 400,
+        calibrating_an_isq_load_collects_every_expert_projection: 0,
+    ]
+);

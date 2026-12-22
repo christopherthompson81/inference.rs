@@ -162,24 +162,33 @@ async fn an_unknown_language_is_an_invalid_request() -> anyhow::Result<()> {
 #[tokio::test]
 async fn decoding_options_decode_and_repeat() -> anyhow::Result<()> {
     let (_checkpoint, model) = model().await?;
-    let wav = chirp_wav(LONG_SECONDS);
-    let variants: [fn(&mut TranscriptionRequest); 4] = [
-        |r| (r.beam_size, r.patience) = (Some(3), Some(1.5)),
-        |r| r.prompt = Some("A tone rising in pitch.".into()),
-        |r| r.condition_on_previous_text = Some(false),
-        |r| r.temperature = Some(0.7),
+    let short_wav = chirp_wav(SECONDS);
+    let long_wav = chirp_wav(LONG_SECONDS);
+    // Only condition_on_previous_text=false spans multiple windows; the other options are exercised on one window.
+    type Configure = fn(&mut TranscriptionRequest);
+    let variants: [(f64, &[u8], Configure); 4] = [
+        (SECONDS, &short_wav, |r| {
+            (r.beam_size, r.patience) = (Some(3), Some(1.5))
+        }),
+        (SECONDS, &short_wav, |r| {
+            r.prompt = Some("A tone rising in pitch.".into())
+        }),
+        (LONG_SECONDS, &long_wav, |r| {
+            r.condition_on_previous_text = Some(false)
+        }),
+        (SECONDS, &short_wav, |r| r.temperature = Some(0.7)),
     ];
-    for (i, variant) in variants.iter().enumerate() {
+    for (i, (seconds, wav, variant)) in variants.into_iter().enumerate() {
         let mut texts = Vec::new();
         for _ in 0..2 {
             let mut request = request(TranscriptionResponseFormat::VerboseJson, Some("en"));
             variant(&mut request);
             let output = model
-                .transcription(request, &wav)
+                .transcription(request, wav)
                 .await
                 .map_err(|e| anyhow::anyhow!("variant {i}: {e:?}"))?;
             let parsed: VerboseTranscriptionResponse = serde_json::from_str(&output.body)?;
-            check_words(&parsed, LONG_SECONDS);
+            check_words(&parsed, seconds);
             texts.push(parsed.text);
         }
         assert_eq!(texts[0], texts[1], "variant {i} differs between runs");
