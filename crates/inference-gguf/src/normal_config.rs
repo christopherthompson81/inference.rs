@@ -312,6 +312,14 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_seed_oss,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Cohere,
+        build: build_seed_oss,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Cohere2,
+        build: build_seed_oss,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Exaone,
         build: build_exaone,
     },
@@ -4895,8 +4903,8 @@ mod tests {
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{llama, mistral, mixtral, smollm3};
         pub use inference_models_other::{
-            ernie4_5, exaone, exaone_moe, exaone4, gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe,
-            minimax_01, minimax_m2, minimax_m3, olmo, seed_oss, starcoder2,
+            cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss, hunyuan_v1_dense,
+            hunyuan_v1_moe, minimax_01, minimax_m2, minimax_m3, olmo, seed_oss, starcoder2,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next};
@@ -5709,6 +5717,9 @@ mod tests {
             }
             NormalLoaderType::SeedOss => {
                 assert_deserializes(loader, config, models::seed_oss::Config::from_json)
+            }
+            NormalLoaderType::Cohere | NormalLoaderType::Cohere2 => {
+                assert_deserializes(loader, config, models::cohere::CohereConfig::from_json)
             }
             NormalLoaderType::Exaone4 => {
                 assert_deserializes(loader, config, models::exaone4::Config::from_json)

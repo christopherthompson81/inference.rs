@@ -94,6 +94,8 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `MiniMaxText01ForCausalLM` | MiniMax-Text-01, MiniMax-M1 | <details><summary><code>MiniMaxAI/MiniMax-M1-40k</code></summary><code>inference run -m MiniMaxAI/MiniMax-M1-40k</code></details> |
 | `MiniMaxM2ForCausalLM` | MiniMax-M2 | <details><summary><code>MiniMaxAI/MiniMax-M2.5</code></summary><code>inference run -m MiniMaxAI/MiniMax-M2.5</code></details> |
 | `MiniMaxM3SparseForCausalLM` | MiniMax-M3 | <details><summary><code>MiniMaxAI/MiniMax-M3</code></summary><code>inference run -m MiniMaxAI/MiniMax-M3</code></details> |
+| `CohereForCausalLM` | Command R, Command R+ | <details><summary><code>CohereLabs/c4ai-command-r-v01</code> (Command R), <code>CohereLabs/c4ai-command-r-plus-08-2024</code> (Command R+)</summary><code>inference run -m CohereLabs/c4ai-command-r-v01</code><br><code>inference run -m CohereLabs/c4ai-command-r-plus-08-2024</code></details> |
+| `Cohere2ForCausalLM` | Command R7B, Command A | <details><summary><code>CohereLabs/c4ai-command-r7b-12-2024</code> (R7B), <code>CohereLabs/c4ai-command-a-03-2025</code> (Command A)</summary><code>inference run -m CohereLabs/c4ai-command-r7b-12-2024</code><br><code>inference run -m CohereLabs/c4ai-command-a-03-2025</code></details> |
 | `SeedOssForCausalLM` | Seed-OSS | <details><summary><code>ByteDance-Seed/Seed-OSS-36B-Instruct</code></summary><code>inference run -m ByteDance-Seed/Seed-OSS-36B-Instruct</code></details> |
 
 ## Multimodal models

@@ -9,6 +9,7 @@ use inference_nn::{
 
 pub mod bert;
 pub mod classifier;
+pub mod cohere;
 pub mod ernie4_5;
 #[cfg(test)]
 mod ernie4_5_tests;
@@ -45,6 +46,7 @@ mod starcoder2_tests;
 
 inference_nn::json_config!(
     bert::Config,
+    cohere::CohereConfig,
     ernie4_5::Config,
     ernie4_5::MoeConfig,
     exaone::Config,
