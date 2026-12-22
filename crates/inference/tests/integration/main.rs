@@ -98,6 +98,7 @@ mod seed_oss_tiny;
 mod silero_tiny;
 mod sortformer_tiny;
 mod step3p5_tiny;
+mod t5_tiny;
 mod tiny_harness;
 mod ultravox_tiny;
 mod vibevoice_asr_tiny;

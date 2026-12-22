@@ -537,6 +537,15 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("openbmb/MiniCPM3-4B")],
             },
+            Self::T5 => ArchMetadata {
+                families: &["T5", "FLAN-T5", "mT5", "UMT5"],
+                modalities: m,
+                examples: &[
+                    ex!("google/flan-t5-xl", "FLAN-T5"),
+                    ex!("google/mt5-base", "mT5"),
+                    ex!("google/umt5-xxl", "UMT5"),
+                ],
+            },
         }
     }
 }
@@ -1000,6 +1009,11 @@ impl SupportedArch for EmbeddingLoaderType {
                     ex!("LiquidAI/LFM2.5-ColBERT-350M", "LFM2.5-ColBERT-350M"),
                     ex!("LiquidAI/LFM2.5-Encoder-350M", "LFM2.5-Encoder-350M"),
                 ],
+            },
+            Self::T5Encoder => ArchMetadata {
+                families: &["T5 Encoder", "UMT5 Encoder"],
+                modalities: &[Embedding],
+                examples: &[ex!("google/umt5-xxl")],
             },
         }
     }

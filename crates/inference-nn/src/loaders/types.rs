@@ -402,6 +402,17 @@ macro_rules! normal_loader_table {
                 loader: MiniCpm3Loader,
                 feature: "models-llama",
             },
+            T5 {
+                cli: "t5",
+                hf: "T5ForConditionalGeneration"
+                    | "T5WithLMHeadModel"
+                    | "MT5ForConditionalGeneration"
+                    | "UMT5ForConditionalGeneration"
+                    | "UMT5Model",
+                model_type: "t5",
+                loader: T5Loader,
+                feature: "models-other",
+            },
         }
     };
 }
