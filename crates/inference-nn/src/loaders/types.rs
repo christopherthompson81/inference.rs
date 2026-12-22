@@ -412,6 +412,12 @@ macro_rules! multimodal_loader_table {
                 loader: Glm5NextVlLoader,
                 feature: "models-deepseek",
             },
+            HunYuanVL {
+                cli: "hunyuan_vl",
+                hf: "HunYuanVLForConditionalGeneration",
+                loader: HunYuanVLLoader,
+                feature: "models-other",
+            },
             MinimaxM3Vl {
                 cli: "minimax_m3_vl",
                 hf: "MiniMaxM3SparseForConditionalGeneration"

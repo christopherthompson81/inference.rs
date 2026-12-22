@@ -139,7 +139,7 @@ pub use inference_models_llama::loaders::{
     UltravoxLoader, VLlama4Loader, VLlamaLoader, VoxtralChatLoader, VoxtralLoader,
 };
 #[cfg(feature = "models-other")]
-pub use inference_models_other::loaders::{MinimaxM3VlLoader, PaddleOcrVlLoader};
+pub use inference_models_other::loaders::{HunYuanVLLoader, MinimaxM3VlLoader, PaddleOcrVlLoader};
 #[cfg(feature = "models-phi")]
 pub use inference_models_phi::loaders::{Phi3VLoader, Phi4MMLoader};
 #[cfg(feature = "models-qwen")]

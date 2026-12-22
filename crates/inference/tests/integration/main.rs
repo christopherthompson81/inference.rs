@@ -34,6 +34,7 @@ mod granite_speech_tiny;
 mod granite_tiny;
 mod hf_convert_tiny;
 mod hidream_o1_tiny;
+mod hunyuan_vl_tiny;
 mod inkling2_dflash2;
 mod inkling2_tiny;
 mod jina_v5_tiny;

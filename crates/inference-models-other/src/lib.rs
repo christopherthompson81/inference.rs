@@ -21,6 +21,7 @@ mod hunyuan_dense_tests;
 mod hunyuan_rope;
 pub mod hunyuan_v1_dense;
 pub mod hunyuan_v1_moe;
+pub mod hunyuan_vl;
 pub mod jina_v3;
 pub mod loaders;
 pub mod minimax_01;
@@ -51,6 +52,7 @@ inference_nn::json_config!(
     gpt_oss::Config,
     hunyuan_v1_dense::Config,
     hunyuan_v1_moe::Config,
+    hunyuan_vl::HunYuanVLConfig,
     jina_v3::Config,
     minimax_01::Config,
     minimax_m2::Config,

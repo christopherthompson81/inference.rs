@@ -28,6 +28,7 @@ mod exaone_moe;
 mod gpt_oss;
 mod hunyuan_v1_dense;
 mod hunyuan_v1_moe;
+mod hunyuan_vl;
 mod minimax_01;
 mod minimax_m2;
 mod minimax_m3;
@@ -52,6 +53,7 @@ pub use exaone4::*;
 pub use gpt_oss::*;
 pub use hunyuan_v1_dense::*;
 pub use hunyuan_v1_moe::*;
+pub use hunyuan_vl::*;
 pub use minimax_01::*;
 pub use minimax_m2::*;
 pub use minimax_m3::*;
@@ -86,6 +88,7 @@ inference_nn::boxed_loaders!(
 );
 inference_nn::boxed_loaders!(
     MultimodalModelLoader:
+    HunYuanVLLoader,
     MinimaxM3VlLoader,
     PaddleOcrVlLoader,
 );

@@ -44,6 +44,8 @@ pub(crate) mod glm_asr;
 pub(crate) mod granite4_vision;
 #[cfg(feature = "models-ssm")]
 pub(crate) mod granite_speech;
+#[cfg(feature = "models-other")]
+pub(crate) mod hunyuan_vl;
 #[cfg(feature = "models-llama")]
 pub(crate) mod idefics2;
 #[cfg(feature = "models-llama")]
