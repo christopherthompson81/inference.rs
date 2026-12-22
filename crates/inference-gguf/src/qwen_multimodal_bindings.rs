@@ -16,6 +16,7 @@ const QWEN2VL_PROJECTOR: &str = "qwen2vl_merger";
 const QWEN25VL_PROJECTOR: &str = "qwen2.5vl_merger";
 const QWEN3VL_PROJECTOR: &str = "qwen3vl_merger";
 const QWEN3A_PROJECTOR: &str = "qwen3a";
+const QWEN25O_PROJECTOR: &str = "qwen2.5o";
 // EXAONE 4.5: Qwen2.5-VL's tower with GQA beside an `exaone4` text stack
 const EXAONE45_PROJECTOR: &str = "exaone4_5";
 // the released Qwen3-ASR checkpoints keep the model under `thinker.`
@@ -27,8 +28,10 @@ const QWEN3_ASR_AUDIO: &str = "thinker.audio_tower";
 enum QwenMultimodalFamily {
     Qwen2Vl,
     Qwen25Vl,
+    Qwen25Omni,
     Qwen3Vl,
     Qwen3VlMoe,
+    Qwen3OmniMoe,
     Qwen35,
     Qwen35Moe,
     // Qwen3.8-Flash-Next: Qwen3.5 MoE with hyper-connections and PLE, text only for now
@@ -43,8 +46,10 @@ impl QwenMultimodalFamily {
         match self {
             Self::Qwen2Vl => MultimodalLoaderType::Qwen2VL,
             Self::Qwen25Vl => MultimodalLoaderType::Qwen2_5VL,
+            Self::Qwen25Omni => MultimodalLoaderType::Qwen2_5Omni,
             Self::Qwen3Vl => MultimodalLoaderType::Qwen3VL,
             Self::Qwen3VlMoe => MultimodalLoaderType::Qwen3VLMoE,
+            Self::Qwen3OmniMoe => MultimodalLoaderType::Qwen3OmniMoe,
             Self::Qwen35 => MultimodalLoaderType::Qwen3_5,
             Self::Qwen35Moe => MultimodalLoaderType::Qwen3_5Moe,
             Self::Qwen4Exp => MultimodalLoaderType::Qwen4Exp,
@@ -56,7 +61,12 @@ impl QwenMultimodalFamily {
     fn uses_qwen3_vision(self) -> bool {
         matches!(
             self,
-            Self::Qwen3Vl | Self::Qwen3VlMoe | Self::Qwen35 | Self::Qwen35Moe | Self::Qwen4Exp
+            Self::Qwen3Vl
+                | Self::Qwen3VlMoe
+                | Self::Qwen3OmniMoe
+                | Self::Qwen35
+                | Self::Qwen35Moe
+                | Self::Qwen4Exp
         )
     }
 
@@ -64,7 +74,9 @@ impl QwenMultimodalFamily {
     fn text_names(self) -> (&'static str, &'static str) {
         match self {
             Self::Qwen2Vl | Self::Qwen25Vl => ("model", "lm_head"),
-            Self::Qwen3Asr => (QWEN3_ASR_TEXT, QWEN3_ASR_LM_HEAD),
+            Self::Qwen3Asr | Self::Qwen3OmniMoe | Self::Qwen25Omni => {
+                (QWEN3_ASR_TEXT, QWEN3_ASR_LM_HEAD)
+            }
             _ => ("model.language_model", "lm_head"),
         }
     }
@@ -73,6 +85,7 @@ impl QwenMultimodalFamily {
     fn vision_prefix(self) -> &'static str {
         match self {
             Self::Exaone45 => "model.visual",
+            Self::Qwen3OmniMoe | Self::Qwen25Omni => "thinker.visual",
             _ => "visual",
         }
     }
@@ -521,6 +534,7 @@ pub fn is_qwen_multimodal_architecture(architecture: &str) -> bool {
     [
         QWEN2VL_PROJECTOR,
         QWEN25VL_PROJECTOR,
+        QWEN25O_PROJECTOR,
         QWEN3VL_PROJECTOR,
         QWEN3A_PROJECTOR,
         EXAONE45_PROJECTOR,
@@ -537,6 +551,7 @@ fn qwen_family_from_names(
         "qwen2vl" => match projector {
             Some(QWEN2VL_PROJECTOR) => QwenMultimodalFamily::Qwen2Vl,
             Some(QWEN25VL_PROJECTOR) => QwenMultimodalFamily::Qwen25Vl,
+            Some(QWEN25O_PROJECTOR) => QwenMultimodalFamily::Qwen25Omni,
             Some(other) => bail!("unsupported Qwen 2 VL projector `{other}`"),
             None => bail!(
                 "`qwen2vl` requires projector metadata to distinguish Qwen 2 VL from Qwen 2.5 VL"
@@ -551,6 +566,7 @@ fn qwen_family_from_names(
             require_projector(projector, QWEN3VL_PROJECTOR)?;
             QwenMultimodalFamily::Qwen3Vl
         }
+        "qwen3vlmoe" if projector == Some(QWEN3A_PROJECTOR) => QwenMultimodalFamily::Qwen3OmniMoe,
         "qwen3vlmoe" => {
             require_projector(projector, QWEN3VL_PROJECTOR)?;
             QwenMultimodalFamily::Qwen3VlMoe
@@ -696,8 +712,22 @@ fn build_qwen_multimodal_bindings_from_inventory(
     bind_text(inventory, family, gdn, &mut bindings)?;
     if family == QwenMultimodalFamily::Qwen3Asr {
         bind_qwen3_audio(inventory, &mut bindings)?;
+    } else if family == QwenMultimodalFamily::Qwen3OmniMoe {
+        if inventory.contains("v.patch_embd.weight") {
+            bind_qwen3_vision_at(inventory, "thinker.visual", deepstack_layers, &mut bindings)?;
+        }
+        if inventory.contains("a.conv2d.1.weight") {
+            bind_qwen3_audio(inventory, &mut bindings)?;
+        }
+    } else if family == QwenMultimodalFamily::Qwen25Omni {
+        if inventory.contains("v.patch_embd.weight") {
+            bind_qwen2_vision(inventory, family, &mut bindings)?;
+        }
+        if inventory.contains("a.conv1d.1.weight") {
+            bind_qwen2_5_omni_audio(inventory, &mut bindings)?;
+        }
     } else if family.uses_qwen3_vision() {
-        bind_qwen3_vision(inventory, deepstack_layers, &mut bindings)?;
+        bind_qwen3_vision_at(inventory, "model.visual", deepstack_layers, &mut bindings)?;
     } else {
         bind_qwen2_vision(inventory, family, &mut bindings)?;
     }
@@ -1040,7 +1070,9 @@ fn bind_qwen2_vision(
                         format!("{source}.ffn_down.{suffix}"),
                     );
                 }
-                QwenMultimodalFamily::Qwen25Vl | QwenMultimodalFamily::Exaone45 => {
+                QwenMultimodalFamily::Qwen25Vl
+                | QwenMultimodalFamily::Qwen25Omni
+                | QwenMultimodalFamily::Exaone45 => {
                     for projection in ["gate", "up", "down"] {
                         bind(
                             inventory,
@@ -1065,20 +1097,21 @@ fn bind_qwen2_vision(
     Ok(())
 }
 
-fn bind_qwen3_vision(
+fn bind_qwen3_vision_at(
     inventory: &TensorInventory,
+    prefix: &str,
     deepstack_layers: Option<&[usize]>,
     bindings: &mut GgufBindingMap,
 ) -> Result<()> {
-    bind_patch_embedding(inventory, "model.visual", bindings)?;
+    bind_patch_embedding(inventory, prefix, bindings)?;
     bind(
         inventory,
         bindings,
-        "model.visual.pos_embed.weight",
+        format!("{prefix}.pos_embed.weight"),
         "v.position_embd.weight",
     );
     for layer in inventory.layer_indices("v.blk.") {
-        let native = format!("model.visual.blocks.{layer}");
+        let native = format!("{prefix}.blocks.{layer}");
         let source = format!("v.blk.{layer}");
         bind_fused_qkv(inventory, &native, &source, bindings);
         for suffix in ["weight", "bias"] {
@@ -1100,7 +1133,7 @@ fn bind_qwen3_vision(
     }
     bind_merger(
         inventory,
-        "model.visual.merger",
+        &format!("{prefix}.merger"),
         "norm",
         "linear_fc1",
         "linear_fc2",
@@ -1123,8 +1156,60 @@ fn bind_qwen3_vision(
                 bind(
                     inventory,
                     bindings,
-                    format!("model.visual.deepstack_merger_list.{merger}.{target}.{suffix}"),
+                    format!("{prefix}.deepstack_merger_list.{merger}.{target}.{suffix}"),
                     format!("v.deepstack.{layer}.{role}.{suffix}"),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// llama.cpp's `qwen2.5o` audio tensors onto `thinker.audio_tower` names.
+fn bind_qwen2_5_omni_audio(
+    inventory: &TensorInventory,
+    bindings: &mut GgufBindingMap,
+) -> Result<()> {
+    let audio = QWEN3_ASR_AUDIO;
+    for conv in 1..=2 {
+        for suffix in ["weight", "bias"] {
+            bind(
+                inventory,
+                bindings,
+                format!("{audio}.conv{conv}.{suffix}"),
+                format!("a.conv1d.{conv}.{suffix}"),
+            );
+        }
+    }
+    for (target, source) in [("ln_post", "a.post_ln"), ("proj", "mm.a.fc")] {
+        for suffix in ["weight", "bias"] {
+            bind(
+                inventory,
+                bindings,
+                format!("{audio}.{target}.{suffix}"),
+                format!("{source}.{suffix}"),
+            );
+        }
+    }
+    for layer in inventory.layer_indices("a.blk.") {
+        let native = format!("{audio}.layers.{layer}");
+        let source = format!("a.blk.{layer}");
+        for suffix in ["weight", "bias"] {
+            for (target, role) in [
+                ("self_attn.q_proj", "attn_q"),
+                ("self_attn.k_proj", "attn_k"),
+                ("self_attn.v_proj", "attn_v"),
+                ("self_attn.out_proj", "attn_out"),
+                ("self_attn_layer_norm", "ln1"),
+                ("fc1", "ffn_up"),
+                ("fc2", "ffn_down"),
+                ("final_layer_norm", "ln2"),
+            ] {
+                bind(
+                    inventory,
+                    bindings,
+                    format!("{native}.{target}.{suffix}"),
+                    format!("{source}.{role}.{suffix}"),
                 );
             }
         }
@@ -2333,6 +2418,114 @@ mod tests {
             "model.language_model.layers.3.self_attn.o_proj.weight",
             "model.language_model.layers.3.self_attn.q_norm.weight",
             "model.language_model.layers.3.self_attn.k_norm.weight",
+        ] {
+            assert!(bindings.get(target).is_some(), "{target}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen3_omni_bindings_map_text_vision_and_audio() -> Result<()> {
+        assert_eq!(
+            qwen_family_from_names("qwen3vlmoe", Some(QWEN3A_PROJECTOR))?,
+            QwenMultimodalFamily::Qwen3OmniMoe
+        );
+        let inventory = TensorInventory::new([
+            ("token_embd.weight".into(), vec![16, 8]),
+            ("output_norm.weight".into(), vec![8]),
+            ("output.weight".into(), vec![16, 8]),
+            ("blk.0.attn_norm.weight".into(), vec![8]),
+            ("blk.0.attn_q.weight".into(), vec![8, 8]),
+            ("blk.0.attn_k.weight".into(), vec![8, 8]),
+            ("blk.0.attn_v.weight".into(), vec![8, 8]),
+            ("blk.0.attn_output.weight".into(), vec![8, 8]),
+            ("blk.0.ffn_norm.weight".into(), vec![8]),
+            ("blk.0.ffn_gate_inp.weight".into(), vec![4, 8]),
+            ("blk.0.ffn_gate_exps.weight".into(), vec![4, 8, 8]),
+            ("blk.0.ffn_up_exps.weight".into(), vec![4, 8, 8]),
+            ("blk.0.ffn_down_exps.weight".into(), vec![4, 8, 8]),
+            ("v.patch_embd.weight".into(), vec![8, 3, 2, 2]),
+            ("v.patch_embd.weight.1".into(), vec![8, 3, 2, 2]),
+            ("v.position_embd.weight".into(), vec![4, 8]),
+            ("v.deepstack.0.norm.weight".into(), vec![8]),
+            ("v.deepstack.0.fc1.weight".into(), vec![8, 8]),
+            ("v.deepstack.0.fc2.weight".into(), vec![8, 8]),
+            ("a.conv2d.1.weight".into(), vec![8, 1, 3, 3]),
+            ("a.conv2d.1.bias".into(), vec![8, 1, 1]),
+            ("a.conv2d.2.weight".into(), vec![8, 8, 3, 3]),
+            ("a.conv2d.2.bias".into(), vec![8, 1, 1]),
+            ("a.conv2d.3.weight".into(), vec![8, 8, 3, 3]),
+            ("a.conv2d.3.bias".into(), vec![8, 1, 1]),
+            ("a.conv_out.weight".into(), vec![8, 8]),
+            ("a.blk.0.attn_q.weight".into(), vec![8, 8]),
+            ("a.post_ln.weight".into(), vec![8]),
+            ("mm.a.mlp.1.weight".into(), vec![8, 8]),
+            ("mm.a.mlp.2.weight".into(), vec![8, 8]),
+        ]);
+        let bindings = build_qwen_multimodal_bindings_from_inventory(
+            &inventory,
+            QwenMultimodalFamily::Qwen3OmniMoe,
+            None,
+            None,
+        )?;
+        for target in [
+            "thinker.model.embed_tokens.weight",
+            "thinker.lm_head.weight",
+            "thinker.visual.pos_embed.weight",
+            "thinker.visual.deepstack_merger_list.0.norm.weight",
+            "thinker.audio_tower.conv2d1.weight",
+            "thinker.audio_tower.conv_out.weight",
+            "thinker.audio_tower.proj2.weight",
+        ] {
+            assert!(bindings.get(target).is_some(), "{target}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen2_5_omni_bindings_map_text_vision_and_audio() -> Result<()> {
+        assert_eq!(
+            qwen_family_from_names("qwen2vl", Some(QWEN25O_PROJECTOR))?,
+            QwenMultimodalFamily::Qwen25Omni
+        );
+        let inventory = TensorInventory::new([
+            ("token_embd.weight".into(), vec![16, 8]),
+            ("output_norm.weight".into(), vec![8]),
+            ("output.weight".into(), vec![16, 8]),
+            ("blk.0.attn_norm.weight".into(), vec![8]),
+            ("blk.0.attn_q.weight".into(), vec![8, 8]),
+            ("blk.0.attn_k.weight".into(), vec![8, 8]),
+            ("blk.0.attn_v.weight".into(), vec![8, 8]),
+            ("blk.0.attn_output.weight".into(), vec![8, 8]),
+            ("blk.0.ffn_norm.weight".into(), vec![8]),
+            ("blk.0.ffn_gate.weight".into(), vec![8, 8]),
+            ("blk.0.ffn_up.weight".into(), vec![8, 8]),
+            ("blk.0.ffn_down.weight".into(), vec![8, 8]),
+            ("v.patch_embd.weight".into(), vec![8, 3, 2, 2]),
+            ("v.patch_embd.weight.1".into(), vec![8, 3, 2, 2]),
+            ("v.blk.0.ln1.weight".into(), vec![8]),
+            ("v.blk.0.ffn_gate.weight".into(), vec![8, 8]),
+            ("a.conv1d.1.weight".into(), vec![8, 8, 3]),
+            ("a.conv1d.2.weight".into(), vec![8, 8, 3]),
+            ("a.blk.0.attn_q.weight".into(), vec![8, 8]),
+            ("a.post_ln.weight".into(), vec![8]),
+            ("mm.a.fc.weight".into(), vec![8, 8]),
+        ]);
+        let bindings = build_qwen_multimodal_bindings_from_inventory(
+            &inventory,
+            QwenMultimodalFamily::Qwen25Omni,
+            None,
+            None,
+        )?;
+        for target in [
+            "thinker.model.embed_tokens.weight",
+            "thinker.lm_head.weight",
+            "thinker.visual.blocks.0.norm1.weight",
+            "thinker.visual.blocks.0.mlp.gate_proj.weight",
+            "thinker.audio_tower.conv1.weight",
+            "thinker.audio_tower.layers.0.self_attn.q_proj.weight",
+            "thinker.audio_tower.ln_post.weight",
+            "thinker.audio_tower.proj.weight",
         ] {
             assert!(bindings.get(target).is_some(), "{target}");
         }
