@@ -46,12 +46,16 @@ pub enum EmbeddingLoaderType {
     ModernBertDecision,
     #[serde(rename = "lfm2decision")]
     Lfm2Decision,
+    #[serde(rename = "lfm2bidirectional")]
+    Lfm2Bidirectional,
 }
 
 /// The class a decision checkpoint's merged config names (laya, Julia-1 have no transformers class of their own).
 pub const MODERN_BERT_DECISION_CLASS: &str = "ModernBertDecisionModel";
 /// The class d1-omni's synthesized config names (it loads from llama.cpp's GGUF only).
 pub const LFM2_DECISION_CLASS: &str = "Lfm2DecisionModel";
+const LFM2_BIDIRECTIONAL_CLASSES: &[&str] =
+    &["Lfm2BidirectionalModel", "Lfm2BidirectionalForMaskedLM"];
 
 const NOMIC_BERT_CLASSES: &[&str] = &["NomicBertModel"];
 const MODERN_BERT_CLASSES: &[&str] = &[
@@ -132,6 +136,7 @@ impl EmbeddingLoaderType {
             (LLAMA_EMBEDDING_CLASSES, Self::LlamaEmbedding),
             (&[MODERN_BERT_DECISION_CLASS], Self::ModernBertDecision),
             (&[LFM2_DECISION_CLASS], Self::Lfm2Decision),
+            (LFM2_BIDIRECTIONAL_CLASSES, Self::Lfm2Bidirectional),
         ]
         .into_iter()
         .find_map(|(classes, tp)| classes.contains(&name).then_some(tp))
@@ -149,6 +154,7 @@ impl EmbeddingLoaderType {
             Self::LlamaEmbedding => "LlamaBidirectionalModel",
             Self::ModernBertDecision => MODERN_BERT_DECISION_CLASS,
             Self::Lfm2Decision => LFM2_DECISION_CLASS,
+            Self::Lfm2Bidirectional => "Lfm2BidirectionalModel",
         }
     }
 }
@@ -192,8 +198,10 @@ impl EmbeddingLoaderType {
             Self::ModernBertDecision => Ok(ModernBertDecisionLoader::boxed()),
             #[cfg(feature = "models-ssm")]
             Self::Lfm2Decision => Ok(Lfm2DecisionLoader::boxed()),
+            #[cfg(feature = "models-ssm")]
+            Self::Lfm2Bidirectional => Ok(Lfm2BidirectionalLoader::boxed()),
             #[cfg(not(feature = "models-ssm"))]
-            Self::Lfm2Decision => {
+            Self::Lfm2Decision | Self::Lfm2Bidirectional => {
                 anyhow::bail!(
                     "architecture `{self}` is not built in; enable the `models-ssm` feature"
                 )
@@ -225,8 +233,9 @@ impl FromStr for EmbeddingLoaderType {
             "llamaembedding" => Ok(Self::LlamaEmbedding),
             "modernbertdecision" => Ok(Self::ModernBertDecision),
             "lfm2decision" => Ok(Self::Lfm2Decision),
+            "lfm2bidirectional" => Ok(Self::Lfm2Bidirectional),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `embeddinggemma`, `qwen3embedding`, `bert`, `nomicbert`, `modernbert`, `neobert`, `llamaembedding`, `modernbertdecision`, `lfm2decision`."
+                "Unknown architecture `{a}`. Possible architectures: `embeddinggemma`, `qwen3embedding`, `bert`, `nomicbert`, `modernbert`, `neobert`, `llamaembedding`, `modernbertdecision`, `lfm2decision`, `lfm2bidirectional`."
             )),
         }
     }
@@ -244,6 +253,7 @@ impl Display for EmbeddingLoaderType {
             Self::LlamaEmbedding => write!(f, "llamaembedding"),
             Self::ModernBertDecision => write!(f, "modernbertdecision"),
             Self::Lfm2Decision => write!(f, "lfm2decision"),
+            Self::Lfm2Bidirectional => write!(f, "lfm2bidirectional"),
         }
     }
 }
@@ -375,7 +385,7 @@ pub use inference_models_other::loaders::{
 #[cfg(feature = "models-qwen")]
 pub use inference_models_qwen::loaders::Qwen3EmbeddingLoader;
 #[cfg(feature = "models-ssm")]
-pub use inference_models_ssm::loaders::Lfm2DecisionLoader;
+pub use inference_models_ssm::loaders::{Lfm2BidirectionalLoader, Lfm2DecisionLoader};
 
 /// Load a model based on the Hugging Face Transformers -CausalLM model class
 pub struct AutoEmbeddingLoader;
