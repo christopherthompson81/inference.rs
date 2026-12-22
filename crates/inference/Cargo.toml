@@ -40,6 +40,7 @@ inference-models-deepseek.workspace = true
 inference-models-gemma.workspace = true
 inference-models-llama.workspace = true
 inference-models-other.workspace = true
+inference-models-phi.workspace = true
 inference-models-speech.workspace = true
 inference-models-ssm.workspace = true
 inference-models-qwen.workspace = true

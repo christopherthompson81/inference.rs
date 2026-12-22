@@ -145,7 +145,7 @@ pub use inference_models_other::loaders::{
     Step3p7Loader,
 };
 #[cfg(feature = "models-phi")]
-pub use inference_models_phi::loaders::{Phi3VLoader, Phi4MMLoader};
+pub use inference_models_phi::loaders::{Phi3VLoader, Phi4MMLoader, Phi4VisionLoader};
 #[cfg(feature = "models-qwen")]
 pub use inference_models_qwen::loaders::{
     AudioFlamingo3Loader, DotsOcrLoader, Exaone4_5Loader, MiniCpmOLoader, MuseGlimmerLoader,

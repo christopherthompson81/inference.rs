@@ -23,6 +23,7 @@ pub mod phi3_vision;
 #[cfg(test)]
 mod phi3v_tests;
 pub mod phi4;
+pub mod phi4_vision;
 #[cfg(test)]
 mod phi4mm_tests;
 
@@ -32,4 +33,5 @@ inference_nn::json_config!(
     phi3_5_moe::Config,
     phi3_vision::Config,
     phi4::config::Phi4MMConfig,
+    phi4_vision::config::Phi4VisionConfig,
 );

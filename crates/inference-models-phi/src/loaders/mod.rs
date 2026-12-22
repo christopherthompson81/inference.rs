@@ -25,6 +25,7 @@ mod phi2;
 mod phi3;
 mod phi3_5_moe;
 mod phi3v;
+mod phi4_vision;
 mod phi4mm;
 #[cfg(test)]
 mod sizing_tests;
@@ -33,7 +34,8 @@ pub use phi2::*;
 pub use phi3::*;
 pub use phi3_5_moe::*;
 pub use phi3v::*;
+pub use phi4_vision::*;
 pub use phi4mm::*;
 
 inference_nn::boxed_loaders!(NormalModelLoader: Phi2Loader, Phi3Loader, Phi3_5MoELoader);
-inference_nn::boxed_loaders!(MultimodalModelLoader: Phi3VLoader, Phi4MMLoader);
+inference_nn::boxed_loaders!(MultimodalModelLoader: Phi3VLoader, Phi4MMLoader, Phi4VisionLoader);

@@ -421,6 +421,7 @@ macro_rules! multimodal_loader_table {
             Idefics3 { cli: "idefics3", hf: "Idefics3ForConditionalGeneration", loader: Idefics3Loader, feature: "models-llama" },
             MiniCpmO { cli: "minicpmo", hf: "MiniCPMO", loader: MiniCpmOLoader, feature: "models-qwen" },
             Phi4MM { cli: "phi4mm", hf: "Phi4MMForCausalLM", loader: Phi4MMLoader, feature: "models-phi" },
+            Phi4Vision { cli: "phi4_vision", hf: "Phi4ForCausalLMV", loader: Phi4VisionLoader, feature: "models-phi" },
             Qwen2_5VL { cli: "qwen2_5vl", hf: "Qwen2_5_VLForConditionalGeneration", loader: Qwen2_5VLLoader, feature: "models-qwen" },
             Qwen2_5Omni {
                 cli: "qwen2_5_omni",

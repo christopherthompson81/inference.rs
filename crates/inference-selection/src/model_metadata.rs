@@ -621,6 +621,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision, Audio],
                 examples: &[ex!("microsoft/Phi-4-multimodal-instruct")],
             },
+            Self::Phi4Vision => ArchMetadata {
+                families: &["Phi-4 Reasoning Vision"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("microsoft/Phi-4-reasoning-vision-15B")],
+            },
             Self::Qwen2_5VL => ArchMetadata {
                 families: &["Qwen2.5-VL"],
                 modalities: &[Text, Vision, Video],

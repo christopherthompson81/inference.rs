@@ -73,6 +73,7 @@ mod olmo_tiny;
 mod paddleocr_vl;
 mod paddleocr_vl_tiny;
 mod parakeet_tiny;
+mod phi4_vision_tiny;
 mod qwen2_5_omni_tiny;
 mod qwen2_audio_tiny;
 mod qwen3_5_mtp;
