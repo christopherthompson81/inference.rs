@@ -31,6 +31,7 @@ mod glm5_next;
 mod glm5_next_vl;
 mod glm5v;
 mod glm_moe_dsa;
+mod hy4;
 mod kimi_k3;
 mod kimi_k3_vl;
 mod kimi_linear;
@@ -53,6 +54,7 @@ pub use glm4v::*;
 pub use glm5_next::*;
 pub use glm5_next_vl::*;
 pub use glm5v::*;
+pub use hy4::*;
 pub use kimi_k3::*;
 pub use kimi_k3_vl::*;
 pub use kimi_linear::*;
@@ -71,6 +73,7 @@ inference_nn::boxed_loaders!(
     GLM4MoeLoader,
     Glm5NextLoader,
     GlmMoeDsaLoader,
+    Hy4Loader,
     KimiK3Loader,
     KimiLinearLoader,
     Mistral4Loader,

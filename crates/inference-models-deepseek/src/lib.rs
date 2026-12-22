@@ -26,6 +26,7 @@ pub mod glm5_next_vl;
 pub mod glm5v;
 pub mod glm_moe_dsa;
 mod glm_vision_common;
+pub mod hy4;
 mod kda_mla_common;
 pub mod kimi_k3;
 pub mod kimi_k3_vl;
@@ -44,6 +45,7 @@ inference_nn::json_config!(
     glm4_moe_lite::Glm4MoeLiteConfig,
     glm5v::config::Config,
     glm_moe_dsa::GlmMoeDsaConfig,
+    hy4::Hy4Config,
     kimi_linear::Config,
     kimi_vl::config::Config,
     mistral4::Mistral4Config,
