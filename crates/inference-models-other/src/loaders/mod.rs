@@ -22,6 +22,7 @@ use crate::paddleocr_vl::{PaddleOcrVlModel, config::Config as PaddleOcrVlConfig}
 
 mod bert;
 mod cohere;
+mod cohere_vision;
 mod ernie4_5;
 mod exaone;
 mod exaone4;
@@ -48,6 +49,7 @@ mod sizing_tests;
 
 pub use bert::*;
 pub use cohere::*;
+pub use cohere_vision::*;
 pub use ernie4_5::*;
 pub use exaone::*;
 pub use exaone_moe::*;
@@ -92,6 +94,7 @@ inference_nn::boxed_loaders!(
 );
 inference_nn::boxed_loaders!(
     MultimodalModelLoader:
+    Cohere2VisionLoader,
     HunYuanVLLoader,
     MinimaxM3VlLoader,
     PaddleOcrVlLoader,

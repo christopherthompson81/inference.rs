@@ -22,6 +22,8 @@ macro_rules! processor_factory {
     };
 }
 
+#[cfg(feature = "models-other")]
+pub(crate) mod cohere2_vision;
 #[cfg(feature = "models-deepseek")]
 pub(crate) mod deepseek_ocr;
 #[cfg(feature = "models-deepseek")]
