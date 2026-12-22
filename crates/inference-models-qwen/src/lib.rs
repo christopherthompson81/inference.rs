@@ -16,6 +16,7 @@ pub mod qwen1;
 #[cfg(test)]
 mod qwen1_tests;
 pub mod qwen2;
+pub mod qwen2_5_omni;
 pub mod qwen2_5_vl;
 pub mod qwen2_audio;
 pub mod qwen2_moe;
@@ -50,6 +51,7 @@ inference_nn::json_config!(
     muse_glimmer::config::Config,
     qwen1::Config,
     qwen2::Config,
+    qwen2_5_omni::config::Config,
     qwen2_5_vl::config::Config,
     exaone4_5::Config,
     qwen2_audio::Qwen2AudioConfig,
