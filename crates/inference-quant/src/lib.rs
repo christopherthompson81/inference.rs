@@ -656,6 +656,11 @@ pub enum QuantizedConfig {
     Exl3 {
         bits: f64,
     },
+    /// Microsoft BitNet b1.58 offline packed linear config (`autobitlinear`).
+    Bitnet {
+        linear_class: Option<String>,
+        quantization_mode: Option<String>,
+    },
 }
 
 // Common fields for all variants
@@ -671,6 +676,8 @@ struct RawConfig {
     modules_to_not_convert: Option<Vec<String>>,
     ignored_layers: Option<Vec<String>>,
     bnb_4bit_quant_type: Option<String>,
+    linear_class: Option<String>,
+    quantization_mode: Option<String>,
 }
 
 fn raw_quantization_config(
@@ -774,6 +781,10 @@ impl QuantizedConfig {
                 Ok(QuantizedConfig::Afq { bits, group_size })
             }
             Some(m) if m == "mxfp4" => Ok(QuantizedConfig::MXFP4 {}),
+            Some(m) if m == "bitnet" => Ok(QuantizedConfig::Bitnet {
+                linear_class: raw.linear_class,
+                quantization_mode: raw.quantization_mode,
+            }),
             None if value.get("config_groups").is_some() => {
                 Ok(QuantizedConfig::CompressedTensors {
                     config: CheckpointQuantConfig::compressed_tensors(&value)
@@ -870,6 +881,7 @@ impl QuantizedConfig {
             Self::Afq { .. } => "afq",
             Self::MXFP4 { .. } => "mxfp4",
             Self::Exl3 { .. } => "exl3",
+            Self::Bitnet { .. } => "bitnet",
         }
     }
 
@@ -895,6 +907,7 @@ impl QuantizedConfig {
             Self::Afq { bits, .. } => format!("{bits} bits"),
             Self::MXFP4 {} => format!("{} bits", mxfp4::N_BITS),
             Self::Exl3 { bits } => format!("{bits} bits"),
+            Self::Bitnet { .. } => "1.58 bits".to_string(),
         }
     }
 
@@ -921,7 +934,7 @@ impl QuantizedConfig {
             Self::Afq { bits, group_size } => afq_pack_factor(dtype, *bits, *group_size),
             Self::MXFP4 {} => IsqType::MXFP4.pack_factor(dtype),
             // reconstructed into dense layers at load
-            Self::Exl3 { .. } => PackFactor::ONE,
+            Self::Exl3 { .. } | Self::Bitnet { .. } => PackFactor::ONE,
         }
     }
 }
@@ -3183,6 +3196,16 @@ pub(crate) fn checkpoint_linear(
             MXFP4Layer::linear_b(in_dim, out_dim, quant_conf, bias, vb.clone())
         }
         QuantizedConfig::Exl3 { .. } => exl3::linear_b(in_dim, out_dim, bias, vb),
+        QuantizedConfig::Bitnet {
+            linear_class,
+            quantization_mode,
+        } => {
+            inference_tensor::bail!(
+                "BitNet safetensors quantization (linear_class={linear_class:?}, \
+                 quantization_mode={quantization_mode:?}) is not yet supported; \
+                 use a TQ2_0/TQ1_0 GGUF checkpoint instead"
+            )
+        }
     }
 }
 
@@ -3268,6 +3291,22 @@ mod tests {
         .unwrap();
         assert!(matches!(config, QuantizedConfig::Exl3 { bits } if bits == 3.5));
         assert_eq!(config.name(), "exl3");
+    }
+
+    #[test]
+    fn a_bitnet_config_deserializes_offline_autobitlinear() {
+        let config: QuantizedConfig = serde_json::from_str(
+            r#"{"quant_method":"bitnet","linear_class":"autobitlinear","quantization_mode":"offline"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            config,
+            QuantizedConfig::Bitnet {
+                linear_class: Some(ref cls),
+                quantization_mode: Some(ref mode),
+            } if cls == "autobitlinear" && mode == "offline"
+        ));
+        assert_eq!(config.name(), "bitnet");
     }
 
     #[test]

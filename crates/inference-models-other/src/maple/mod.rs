@@ -266,7 +266,7 @@ impl MapleLayer {
             &q,
             &k,
             &v,
-            &AttentionMask::None,
+            &AttentionMask::CausalFlash,
             Some(ctx.flash_params()),
             &self.sdpa_params,
         )?;

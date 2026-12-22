@@ -106,6 +106,7 @@ mod step3p5_tiny;
 mod t5_tiny;
 mod ternary_tiny;
 mod tiny_harness;
+mod transformers_parity;
 mod ultravox_tiny;
 mod vibevoice_asr_tiny;
 mod vibevoice_streaming_tiny;

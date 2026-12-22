@@ -45,6 +45,14 @@ pub struct ApertusConfig {
     pub tie_word_embeddings: bool,
     #[serde(default)]
     pub quantization_config: Option<QuantizedConfig>,
+    #[serde(default)]
+    pub xielu_alpha_n: Option<Vec<f64>>,
+    #[serde(default)]
+    pub xielu_alpha_p: Option<Vec<f64>>,
+    #[serde(default)]
+    pub xielu_beta: Option<Vec<f64>>,
+    #[serde(default)]
+    pub xielu_eps: Option<Vec<f64>>,
 }
 
 impl ApertusConfig {
@@ -80,11 +88,16 @@ impl XIelu {
             .map_or(default, f64::from)
     }
 
-    fn load(vb: ShardedVarBuilder) -> Self {
-        let beta = Self::scalar(&vb, "beta", 0.5);
-        let ap = Self::softplus(Self::scalar(&vb, "alpha_p", 0.8));
-        let an = beta + Self::softplus(Self::scalar(&vb, "alpha_n", 0.8));
-        let eps = Self::scalar(&vb, "eps", -1e-6);
+    fn load(vb: ShardedVarBuilder, layer_idx: usize, cfg: &ApertusConfig) -> Self {
+        let pick = |arr: &Option<Vec<f64>>, name: &str, default: f64| {
+            arr.as_ref()
+                .and_then(|v| v.get(layer_idx).copied())
+                .unwrap_or_else(|| Self::scalar(&vb, name, default))
+        };
+        let beta = pick(&cfg.xielu_beta, "beta", 0.5);
+        let ap = Self::softplus(pick(&cfg.xielu_alpha_p, "alpha_p", 0.8));
+        let an = beta + Self::softplus(pick(&cfg.xielu_alpha_n, "alpha_n", 0.8));
+        let eps = pick(&cfg.xielu_eps, "eps", -1e-6);
         Self {
             alpha_p: ap,
             alpha_n: an,
@@ -129,6 +142,7 @@ impl ApertusLayer {
     #[allow(clippy::cast_precision_loss)]
     fn load(
         cfg: &ApertusConfig,
+        layer_idx: usize,
         vb: ShardedVarBuilder,
         rotary_emb: Arc<RotaryEmbedding>,
     ) -> Result<Self> {
@@ -155,7 +169,7 @@ impl ApertusLayer {
             k_norm: RmsNorm::new(head_dim, cfg.rms_norm_eps, attn.pp("k_norm"))?,
             up_proj: linear_no_bias(h, cfg.intermediate_size, qcfg, mlp.pp("up_proj"))?,
             down_proj: linear_no_bias(cfg.intermediate_size, h, qcfg, mlp.pp("down_proj"))?,
-            act: XIelu::load(mlp.pp("act_fn")),
+            act: XIelu::load(mlp.pp("act_fn"), layer_idx, cfg),
             rotary_emb,
             num_heads: cfg.num_attention_heads,
             num_kv_heads: kv_heads,
@@ -206,16 +220,16 @@ impl ApertusLayer {
             &q,
             &k,
             &v,
-            &AttentionMask::None,
+            &AttentionMask::CausalFlash,
             Some(ctx.flash_params()),
             &self.sdpa_params,
         )?;
-        let xs = (xs
-            + self.o_proj.forward(&attn.reshape((
-                bs,
-                seq_len,
-                self.num_heads * self.head_dim,
-            ))?)?)?;
+        let attn = attn.transpose(1, 2)?.contiguous()?.reshape((
+            bs,
+            seq_len,
+            self.num_heads * self.head_dim,
+        ))?;
+        let xs = (xs + self.o_proj.forward(&attn)?)?;
 
         let h = self.post_attention_layernorm.forward(&xs)?;
         let mlp = self
@@ -264,6 +278,7 @@ impl ApertusModel {
         for i in 0..cfg.num_hidden_layers {
             layers.push(ApertusLayer::load(
                 cfg,
+                i,
                 m.pp("layers").pp(i),
                 rotary_emb.clone(),
             )?);

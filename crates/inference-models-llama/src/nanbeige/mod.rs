@@ -166,16 +166,16 @@ impl NanbeigeLayer {
             &q,
             &k,
             &v,
-            &AttentionMask::None,
+            &AttentionMask::CausalFlash,
             Some(ctx.flash_params()),
             &self.sdpa_params,
         )?;
-        let xs = (xs
-            + self.o_proj.forward(&attn.reshape((
-                bs,
-                seq_len,
-                self.num_heads * self.head_dim,
-            ))?)?)?;
+        let attn = attn.transpose(1, 2)?.contiguous()?.reshape((
+            bs,
+            seq_len,
+            self.num_heads * self.head_dim,
+        ))?;
+        let xs = (xs + self.o_proj.forward(&attn)?)?;
 
         let h = self.post_attention_layernorm.forward(&xs)?;
         let g = self.act.forward(&self.gate_proj.forward(&h)?)?;
