@@ -318,6 +318,27 @@ macro_rules! normal_loader_table {
                 feature: "models-other",
             },
             SeedOss { cli: "seed_oss", hf: "SeedOssForCausalLM", model_type: "seed_oss", loader: SeedOssLoader, feature: "models-other" },
+            BailingMoe {
+                cli: "bailing_moe",
+                hf: "BailingMoeForCausalLM",
+                model_type: "bailing_moe",
+                loader: BailingMoeLoader,
+                feature: "models-other",
+            },
+            BailingMoeV2 {
+                cli: "bailing_moe_v2",
+                hf: "BailingMoeV2ForCausalLM",
+                model_type: "bailing_moe_v2",
+                loader: BailingMoeV2Loader,
+                feature: "models-other",
+            },
+            SarvamMoe {
+                cli: "sarvam_moe",
+                hf: "SarvamMoEForCausalLM",
+                model_type: "sarvam_moe",
+                loader: SarvamMoeLoader,
+                feature: "models-other",
+            },
             Step3p5 {
                 cli: "step3p5",
                 hf: "Step3p5ForCausalLM",

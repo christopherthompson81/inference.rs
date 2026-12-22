@@ -474,6 +474,21 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("ByteDance-Seed/Seed-OSS-36B-Instruct")],
             },
+            Self::BailingMoe => ArchMetadata {
+                families: &["Ling 1.x"],
+                modalities: m,
+                examples: &[ex!("inclusionAI/Ling-lite-1.5")],
+            },
+            Self::BailingMoeV2 => ArchMetadata {
+                families: &["Ling 2.0"],
+                modalities: m,
+                examples: &[ex!("inclusionAI/Ling-flash-2.0")],
+            },
+            Self::SarvamMoe => ArchMetadata {
+                families: &["Sarvam MoE"],
+                modalities: m,
+                examples: &[ex!("sarvamai/sarvam-30b")],
+            },
             Self::Step3p5 => ArchMetadata {
                 families: &["Step-3.5-Flash"],
                 modalities: m,

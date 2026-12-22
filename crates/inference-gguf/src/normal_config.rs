@@ -328,6 +328,18 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_seed_oss,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::BailingMoe,
+        build: build_seed_oss,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::BailingMoeV2,
+        build: build_seed_oss,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::SarvamMoe,
+        build: build_seed_oss,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Exaone,
         build: build_exaone,
     },
@@ -4911,7 +4923,7 @@ mod tests {
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{llama, mistral, mixtral, smollm3};
         pub use inference_models_other::{
-            cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss, hunyuan_v1_dense,
+            bailing_moe, cohere, ernie4_5, exaone, exaone_moe, exaone4, gpt_oss, hunyuan_v1_dense,
             hunyuan_v1_moe, minimax_01, minimax_m2, minimax_m3, olmo, seed_oss, starcoder2,
             step3p5,
         };
@@ -5733,6 +5745,13 @@ mod tests {
             NormalLoaderType::Step3p5 => {
                 assert_deserializes(loader, config, models::step3p5::Step3p5Config::from_json)
             }
+            NormalLoaderType::BailingMoe
+            | NormalLoaderType::BailingMoeV2
+            | NormalLoaderType::SarvamMoe => assert_deserializes(
+                loader,
+                config,
+                models::bailing_moe::BailingMoeConfig::from_json,
+            ),
             NormalLoaderType::Exaone4 => {
                 assert_deserializes(loader, config, models::exaone4::Config::from_json)
             }

@@ -7,6 +7,7 @@ use inference_nn::{
     media_inputs, model, moe, ops, paged_attention, speculative, utils,
 };
 
+pub mod bailing_moe;
 pub mod bert;
 pub mod classifier;
 pub mod cohere;
@@ -46,6 +47,7 @@ mod starcoder2_tests;
 pub mod step3p5;
 
 inference_nn::json_config!(
+    bailing_moe::BailingMoeConfig,
     bert::Config,
     cohere::CohereConfig,
     cohere::vision::Cohere2VisionConfig,
