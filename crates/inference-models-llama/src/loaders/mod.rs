@@ -37,6 +37,7 @@ mod idefics2;
 mod idefics3;
 mod internlm;
 mod internvl;
+mod llada;
 mod llama;
 mod llama_embedding;
 mod llava;
@@ -58,6 +59,7 @@ pub use idefics2::*;
 pub use idefics3::*;
 pub use internlm::*;
 pub use internvl::*;
+pub use llada::*;
 pub use llama::*;
 pub use llama_embedding::*;
 pub use llava::*;
@@ -77,6 +79,7 @@ inference_nn::boxed_loaders!(
     InternLm2Loader,
     InternLm3Loader,
     LlamaLoader,
+    LladaLoader,
     MiniCpm3Loader,
     MiniCpmLoader,
     MistralLoader,

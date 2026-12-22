@@ -527,6 +527,16 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("internlm/internlm3-8b-instruct")],
             },
+            Self::Llada => ArchMetadata {
+                families: &["LLaDA"],
+                modalities: m,
+                examples: &[ex!("GSAI-ML/LLaDA-8B-Instruct")],
+            },
+            Self::Dream => ArchMetadata {
+                families: &["Dream"],
+                modalities: m,
+                examples: &[ex!("Dream-org/Dream-v0-Instruct-7B")],
+            },
             Self::MiniCpm => ArchMetadata {
                 families: &["MiniCPM 1", "MiniCPM 4"],
                 modalities: m,

@@ -42,6 +42,7 @@ pub mod loaders;
 pub mod logits_reference;
 pub mod lora;
 pub mod loss;
+pub mod masked_diffusion;
 pub mod matformer;
 pub mod media_inputs;
 pub mod metal;

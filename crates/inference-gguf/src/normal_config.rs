@@ -352,6 +352,14 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_seed_oss,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Llada,
+        build: build_seed_oss,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Dream,
+        build: build_qwen2,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::MiniCpm,
         build: build_seed_oss,
     },
@@ -4965,7 +4973,7 @@ mod tests {
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
-            dots, qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next,
+            dots, dream, qwen1, qwen2, qwen2_moe, qwen3, qwen3_moe, qwen3_next,
         };
         pub use inference_models_ssm::{
             falcon_h1, granite, inkling2, jamba, lfm2, mamba, mamba2, nemotron_h, rwkv_hybrid,
@@ -5807,6 +5815,12 @@ mod tests {
             }
             NormalLoaderType::InternLm2 | NormalLoaderType::InternLm3 => {
                 assert_deserializes(loader, config, models::internlm::InternLmConfig::from_json)
+            }
+            NormalLoaderType::Llada => {
+                assert_deserializes(loader, config, models::seed_oss::Config::from_json)
+            }
+            NormalLoaderType::Dream => {
+                assert_deserializes(loader, config, models::dream::DreamConfig::from_json)
             }
             NormalLoaderType::MiniCpm | NormalLoaderType::MiniCpm3 => {
                 assert_deserializes(loader, config, models::minicpm::MiniCpmConfig::from_json)

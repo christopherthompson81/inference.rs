@@ -388,6 +388,20 @@ macro_rules! normal_loader_table {
                 loader: InternLm3Loader,
                 feature: "models-llama",
             },
+            Llada {
+                cli: "llada",
+                hf: "LLaDAModelLM",
+                model_type: "llada",
+                loader: LladaLoader,
+                feature: "models-llama",
+            },
+            Dream {
+                cli: "dream",
+                hf: "DreamModel",
+                model_type: "dream",
+                loader: DreamLoader,
+                feature: "models-qwen",
+            },
             MiniCpm {
                 cli: "minicpm",
                 hf: "MiniCPMForCausalLM",

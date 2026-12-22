@@ -4,7 +4,7 @@
 use inference_nn::serde_default_fn;
 use inference_nn::{
     amoe, attention, audio, decoder, device_map, embedding, gdn, gguf, kv_cache, layers,
-    media_inputs, model, moe, ops, paged_attention, speculative, utils, vision,
+    masked_diffusion, media_inputs, model, moe, ops, paged_attention, speculative, utils, vision,
 };
 
 #[cfg(test)]
@@ -17,6 +17,7 @@ mod idefics_common;
 mod idefics_vision_tests;
 pub mod internlm;
 pub mod internvl;
+pub mod llada;
 pub mod llama;
 pub mod llama4;
 pub mod llama_embedding;
@@ -45,6 +46,7 @@ inference_nn::json_config!(
     internvl::InternVlConfig,
     llama4::config::Llama4Config,
     llama::Config,
+    llada::LladaConfig,
     llava::config::Config,
     minicpm::MiniCpmConfig,
     mistral3::config::Mistral3Config,

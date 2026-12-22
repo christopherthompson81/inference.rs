@@ -69,8 +69,8 @@ pub use inference_models_deepseek::loaders::{
 pub use inference_models_gemma::loaders::{Gemma2Loader, GemmaLoader};
 #[cfg(feature = "models-llama")]
 pub use inference_models_llama::loaders::{
-    InternLm2Loader, InternLm3Loader, LlamaLoader, MiniCpm3Loader, MiniCpmLoader, MistralLoader,
-    MixtralLoader, SmolLm3Loader,
+    InternLm2Loader, InternLm3Loader, LladaLoader, LlamaLoader, MiniCpm3Loader, MiniCpmLoader,
+    MistralLoader, MixtralLoader, SmolLm3Loader,
 };
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
@@ -84,8 +84,8 @@ pub use inference_models_other::loaders::{
 pub use inference_models_phi::loaders::{Phi2Loader, Phi3_5MoELoader, Phi3Loader};
 #[cfg(feature = "models-qwen")]
 pub use inference_models_qwen::loaders::{
-    Dots1Loader, Qwen2Loader, Qwen2MoeLoader, Qwen3_5MoeTextLoader, Qwen3_5TextLoader, Qwen3Loader,
-    Qwen3MoELoader, Qwen3NextLoader, QwenLoader,
+    Dots1Loader, DreamLoader, Qwen2Loader, Qwen2MoeLoader, Qwen3_5MoeTextLoader, Qwen3_5TextLoader,
+    Qwen3Loader, Qwen3MoELoader, Qwen3NextLoader, QwenLoader,
 };
 #[cfg(feature = "models-ssm")]
 pub use inference_models_ssm::loaders::{
