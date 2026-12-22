@@ -6,17 +6,14 @@
 use std::sync::Arc;
 
 use inference_quant::{QuantMethod, QuantizedConfig, ShardedVarBuilder, linear_no_bias};
-use inference_tensor::{
-    DType, Device, Module, Result, Tensor,
-    nn::{Embedding, LayerNorm},
-};
+use inference_tensor::{D, DType, Device, Module, Result, Tensor, nn::Embedding};
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
     attention::{AttentionMask, Sdpa, SdpaParams},
     device_map::DeviceMapper,
     kv_cache::{EitherCache, NormalCache},
-    layers::{Activation, RmsNorm, RotaryEmbedding, layer_norm},
+    layers::{Activation, RmsNorm, RotaryEmbedding},
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
     paged_attention::{AttentionImplementation, KvCacheLayout, ModelConfigMetadata},
     serde_default_fn,
@@ -66,6 +63,39 @@ impl ChameleonConfig {
     }
 }
 
+/// Per-head LayerNorm matching `ChameleonLayerNorm`: normalizes over the last
+/// dimension (`head_dim`), then applies per-head `[num_heads, head_dim]` (or
+/// shared `[head_dim]`) affine `weight`/`bias`.
+struct ChameleonQkNorm {
+    weight: Tensor,
+    bias: Tensor,
+    eps: f64,
+}
+
+impl ChameleonQkNorm {
+    fn load(num_heads: usize, head_dim: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
+        let weight = vb
+            .get((num_heads, head_dim), "weight")
+            .or_else(|_| vb.get(head_dim, "weight"))?;
+        let bias = vb
+            .get((num_heads, head_dim), "bias")
+            .or_else(|_| vb.get(head_dim, "bias"))?;
+        Ok(Self { weight, bias, eps })
+    }
+
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let orig = xs.dtype();
+        let x = xs.to_dtype(DType::F32)?;
+        let mean = x.mean_keepdim(D::Minus1)?;
+        let centered = x.broadcast_sub(&mean)?;
+        let var = centered.sqr()?.mean_keepdim(D::Minus1)?;
+        let normed = centered.broadcast_div(&(var + self.eps)?.sqrt()?)?;
+        let w = self.weight.to_dtype(DType::F32)?;
+        let b = self.bias.to_dtype(DType::F32)?;
+        normed.broadcast_mul(&w)?.broadcast_add(&b)?.to_dtype(orig)
+    }
+}
+
 struct ChameleonLayer {
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
@@ -73,8 +103,8 @@ struct ChameleonLayer {
     k_proj: Arc<dyn QuantMethod>,
     v_proj: Arc<dyn QuantMethod>,
     o_proj: Arc<dyn QuantMethod>,
-    q_norm: Option<LayerNorm>,
-    k_norm: Option<LayerNorm>,
+    q_norm: Option<ChameleonQkNorm>,
+    k_norm: Option<ChameleonQkNorm>,
     gate_proj: Arc<dyn QuantMethod>,
     up_proj: Arc<dyn QuantMethod>,
     down_proj: Arc<dyn QuantMethod>,
@@ -102,12 +132,14 @@ impl ChameleonLayer {
         let mlp_vb = vb.pp("mlp");
         let (q_norm, k_norm) = if cfg.qk_norm {
             (
-                Some(layer_norm(
+                Some(ChameleonQkNorm::load(
+                    cfg.num_attention_heads,
                     head_dim,
                     cfg.rms_norm_eps,
                     attn_vb.pp("q_norm"),
                 )?),
-                Some(layer_norm(
+                Some(ChameleonQkNorm::load(
+                    kv_heads,
                     head_dim,
                     cfg.rms_norm_eps,
                     attn_vb.pp("k_norm"),

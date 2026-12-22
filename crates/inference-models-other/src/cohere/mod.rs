@@ -30,7 +30,7 @@ fn layer_norm_no_bias(size: usize, eps: f64, vb: ShardedVarBuilder) -> Result<La
 }
 
 /// Applies adjacent-pair (GPT-J) RoPE to `xs` shaped `[b, heads, s, head_dim]`.
-fn apply_gptj_rope(xs: &Tensor, rope_theta: f64) -> Result<Tensor> {
+fn apply_gptj_rope(xs: &Tensor, rope_theta: f64, offset: usize) -> Result<Tensor> {
     let (b, h, s, d) = xs.dims4()?;
     let half = d / 2;
     let d_f64 = f64::from(u32::try_from(d).map_err(inference_tensor::Error::wrap)?);
@@ -45,7 +45,7 @@ fn apply_gptj_rope(xs: &Tensor, rope_theta: f64) -> Result<Tensor> {
         .collect();
     let mut cos = Vec::with_capacity(s * half);
     let mut sin = Vec::with_capacity(s * half);
-    for pos in 0..s {
+    for pos in offset..(offset + s) {
         let p = f64::from(u32::try_from(pos).map_err(inference_tensor::Error::wrap)?);
         for &f in &inv_freq {
             let angle = p * f64::from(f);
@@ -67,19 +67,22 @@ fn apply_gptj_rope(xs: &Tensor, rope_theta: f64) -> Result<Tensor> {
 }
 
 fn causal_mask(
-    seq_len: usize,
+    q_len: usize,
+    k_len: usize,
     window: Option<usize>,
     dtype: DType,
     device: &Device,
 ) -> Result<Tensor> {
-    let mut data = vec![f32::NEG_INFINITY; seq_len * seq_len];
-    for r in 0..seq_len {
-        let start = window.map_or(0, |w| (r + 1).saturating_sub(w));
-        for c in start..=r {
-            data[r * seq_len + c] = 0.0;
+    let offset = k_len.saturating_sub(q_len);
+    let mut data = vec![f32::NEG_INFINITY; q_len * k_len];
+    for r in 0..q_len {
+        let q_pos = offset + r;
+        let start = window.map_or(0, |w| (q_pos + 1).saturating_sub(w));
+        for c in start..=q_pos.min(k_len.saturating_sub(1)) {
+            data[r * k_len + c] = 0.0;
         }
     }
-    Tensor::from_vec(data, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)
+    Tensor::from_vec(data, (1, 1, q_len, k_len), device)?.to_dtype(dtype)
 }
 
 struct CohereAttention {
@@ -171,7 +174,12 @@ impl CohereAttention {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    fn forward(
+        &self,
+        xs: &Tensor,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
         let (b, s, _) = xs.dims3()?;
         let mut q = self
             .q_proj
@@ -196,11 +204,18 @@ impl CohereAttention {
         let mut q = q.transpose(1, 2)?.contiguous()?;
         let mut k = k.transpose(1, 2)?.contiguous()?;
         if self.use_rope {
-            q = apply_gptj_rope(&q, self.rope_theta)?;
-            k = apply_gptj_rope(&k, self.rope_theta)?;
+            q = apply_gptj_rope(&q, self.rope_theta, offset)?;
+            k = apply_gptj_rope(&k, self.rope_theta, offset)?;
         }
-        let mask =
-            AttentionMask::Custom(causal_mask(s, self.sliding_window, q.dtype(), q.device())?);
+        let (k, v) = kv_cache.append(&k.contiguous()?, &v.contiguous()?)?;
+        let k_len = k.dim(2)?;
+        let mask = AttentionMask::Custom(causal_mask(
+            s,
+            k_len,
+            self.sliding_window,
+            q.dtype(),
+            q.device(),
+        )?);
         let sdpa_params = SdpaParams {
             n_kv_groups: self.num_heads / self.num_kv_heads,
             softcap: None,
@@ -412,9 +427,14 @@ impl CohereLayer {
     }
 
     /// Parallel residual block: attention and MLP read the same LayerNorm output and add to `xs`.
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    fn forward(
+        &self,
+        xs: &Tensor,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
         let normed = self.input_layernorm.forward(xs)?;
-        let attn_out = self.attn.forward(&normed)?;
+        let attn_out = self.attn.forward(&normed, kv_cache, offset)?;
         let mlp_out = self.mlp.forward(&normed)?;
         (xs + attn_out)? + mlp_out
     }
@@ -504,9 +524,11 @@ impl CohereModel {
         embeds: Tensor,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
+        let offset = ctx.seqlen_offsets()[0];
+        let cache = &mut self.cache.normal().0;
         let mut xs = embeds;
-        for layer in &self.layers {
-            xs = layer.forward(&xs)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            xs = layer.forward(&xs, &mut cache[i], offset)?;
         }
         let xs = self.norm.forward(&xs)?;
         let xs = ctx.logits(&xs)?;

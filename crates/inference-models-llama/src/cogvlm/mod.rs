@@ -218,8 +218,9 @@ impl GluProjector {
         v_hidden: usize,
         t_hidden: usize,
         t_inter: usize,
-        vb: ShardedVarBuilder,
+        vision_vb: ShardedVarBuilder,
     ) -> Result<Self> {
+        let vb = vision_vb.pp("linear_proj");
         Ok(Self {
             linear_proj: linear(v_hidden, t_hidden, vb.pp("linear_proj"))?,
             norm1: layer_norm(t_hidden, 1e-5, vb.pp("norm1"))?,
@@ -228,8 +229,12 @@ impl GluProjector {
             gate_proj: linear_no_bias(t_hidden, t_inter, &None, vb.pp("gate_proj"))?.to_linear()?,
             dense_4h_to_h: linear_no_bias(t_inter, t_hidden, &None, vb.pp("dense_4h_to_h"))?
                 .to_linear()?,
-            boi: vb.get((1, 1, t_hidden), "boi")?,
-            eoi: vb.get((1, 1, t_hidden), "eoi")?,
+            boi: vision_vb
+                .get((1, 1, t_hidden), "boi")
+                .or_else(|_| vb.get((1, 1, t_hidden), "boi"))?,
+            eoi: vision_vb
+                .get((1, 1, t_hidden), "eoi")
+                .or_else(|_| vb.get((1, 1, t_hidden), "eoi"))?,
         })
     }
 
@@ -313,8 +318,10 @@ impl CogVlmLayer {
                 mlp.pp("language_mlp").pp("down_proj"),
             )?,
         };
+        let vis_qkv_vb = attn.pp("vision_expert_query_key_value");
+        let vis_qkv_bias = vis_qkv_vb.contains_tensor("bias");
         let vision = CogVlmExpertProj {
-            qkv: linear_no_bias(h, qkv_out, qcfg, attn.pp("vision_expert_query_key_value"))?,
+            qkv: inference_quant::linear_b(h, qkv_out, vis_qkv_bias, qcfg, vis_qkv_vb)?,
             o: linear_no_bias(h, h, qcfg, attn.pp("vision_expert_dense"))?,
             gate: linear_no_bias(
                 h,
@@ -443,7 +450,7 @@ impl CogVlmModel {
             cfg.vision_config.hidden_size,
             cfg.hidden_size,
             cfg.intermediate_size,
-            m.pp("vision").pp("linear_proj"),
+            m.pp("vision"),
         )?;
         let emb_w = m
             .pp("embed_tokens")
