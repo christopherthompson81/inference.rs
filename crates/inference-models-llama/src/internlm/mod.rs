@@ -22,17 +22,19 @@ use crate::{
 
 pub use config::InternLmConfig;
 
-fn causal_mask(seq_len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
-    let mut data = vec![f32::NEG_INFINITY; seq_len * seq_len];
-    for r in 0..seq_len {
-        for c in 0..=r {
-            data[r * seq_len + c] = 0.0;
+fn causal_mask(q_len: usize, k_len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
+    let offset = k_len.saturating_sub(q_len);
+    let mut data = vec![f32::NEG_INFINITY; q_len * k_len];
+    for r in 0..q_len {
+        let q_pos = offset + r;
+        for c in 0..=q_pos.min(k_len.saturating_sub(1)) {
+            data[r * k_len + c] = 0.0;
         }
     }
-    Tensor::from_vec(data, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)
+    Tensor::from_vec(data, (1, 1, q_len, k_len), device)?.to_dtype(dtype)
 }
 
-fn apply_rope(xs: &Tensor, rope_theta: f64) -> Result<Tensor> {
+fn apply_rope(xs: &Tensor, rope_theta: f64, offset: usize) -> Result<Tensor> {
     let (_, _, s, d) = xs.dims4()?;
     let half = d / 2;
     let d_f64 = f64::from(u32::try_from(d).map_err(inference_tensor::Error::wrap)?);
@@ -47,7 +49,7 @@ fn apply_rope(xs: &Tensor, rope_theta: f64) -> Result<Tensor> {
         .collect();
     let mut cos = Vec::with_capacity(s * half);
     let mut sin = Vec::with_capacity(s * half);
-    for pos in 0..s {
+    for pos in offset..(offset + s) {
         let p = f64::from(u32::try_from(pos).map_err(inference_tensor::Error::wrap)?);
         for &f in &inv_freq {
             let angle = p * f64::from(f);
@@ -67,6 +69,7 @@ fn apply_rope(xs: &Tensor, rope_theta: f64) -> Result<Tensor> {
     Tensor::cat(&[r1, r2], D::Minus1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gqa_sdpa(
     q: &Tensor,
     k: &Tensor,
@@ -75,16 +78,20 @@ fn run_gqa_sdpa(
     num_kv_heads: usize,
     head_dim: usize,
     rope_theta: f64,
+    kv_cache: &mut crate::kv_cache::KvCache,
+    offset: usize,
 ) -> Result<Tensor> {
     let (b, _, s, _) = q.dims4()?;
-    let q = apply_rope(q, rope_theta)?.contiguous()?;
-    let k = apply_rope(k, rope_theta)?.contiguous()?;
+    let q = apply_rope(q, rope_theta, offset)?.contiguous()?;
+    let k = apply_rope(k, rope_theta, offset)?.contiguous()?;
     let v = v.contiguous()?;
+    let (k, v) = kv_cache.append(&k, &v)?;
+    let k_len = k.dim(2)?;
     let scale_f64 =
         1.0 / f64::from(u32::try_from(head_dim).map_err(inference_tensor::Error::wrap)?).sqrt();
     #[allow(clippy::cast_possible_truncation)]
     let scale = scale_f64 as f32;
-    let mask = AttentionMask::Custom(causal_mask(s, q.dtype(), q.device())?);
+    let mask = AttentionMask::Custom(causal_mask(s, k_len, q.dtype(), q.device())?);
     let params = SdpaParams {
         n_kv_groups: (num_q_heads / num_kv_heads).max(1),
         softcap: None,
@@ -149,7 +156,12 @@ impl InternLm2Attn {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    fn forward(
+        &self,
+        xs: &Tensor,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
         let (b, s, _) = xs.dims3()?;
         let g = self.num_kv_heads;
         let q_per_kv = self.num_q_heads / g;
@@ -178,6 +190,8 @@ impl InternLm2Attn {
             self.num_kv_heads,
             self.head_dim,
             self.rope_theta,
+            kv_cache,
+            offset,
         )?;
         self.wo.forward(&attn)
     }
@@ -227,8 +241,16 @@ impl InternLm2Layer {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let h = (xs + self.attention.forward(&self.attention_norm.forward(xs)?)?)?;
+    fn forward(
+        &self,
+        xs: &Tensor,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
+        let h = (xs
+            + self
+                .attention
+                .forward(&self.attention_norm.forward(xs)?, kv_cache, offset)?)?;
         &h + self.feed_forward.forward(&self.ffn_norm.forward(&h)?)?
     }
 
@@ -315,8 +337,10 @@ impl InternLm2Model {
         mut xs: Tensor,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        for layer in &self.layers {
-            xs = layer.forward(&xs)?;
+        let offset = ctx.seqlen_offsets()[0];
+        let cache = &mut self.cache.normal().0;
+        for (i, layer) in self.layers.iter().enumerate() {
+            xs = layer.forward(&xs, &mut cache[i], offset)?;
         }
         let xs = self.norm.forward(&xs)?;
         let xs = ctx.logits(&xs)?;
@@ -416,7 +440,12 @@ impl InternLm3Attn {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    fn forward(
+        &self,
+        xs: &Tensor,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
         let (b, s, _) = xs.dims3()?;
         let q = self
             .q_proj
@@ -441,6 +470,8 @@ impl InternLm3Attn {
             self.num_kv_heads,
             self.head_dim,
             self.rope_theta,
+            kv_cache,
+            offset,
         )?;
         self.o_proj.forward(&attn)
     }
@@ -494,8 +525,16 @@ impl InternLm3Layer {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let h = (xs + self.attn.forward(&self.input_layernorm.forward(xs)?)?)?;
+    fn forward(
+        &self,
+        xs: &Tensor,
+        kv_cache: &mut crate::kv_cache::KvCache,
+        offset: usize,
+    ) -> Result<Tensor> {
+        let h = (xs
+            + self
+                .attn
+                .forward(&self.input_layernorm.forward(xs)?, kv_cache, offset)?)?;
         &h + self
             .mlp
             .forward(&self.post_attention_layernorm.forward(&h)?)?
@@ -577,9 +616,11 @@ impl InternLm3Model {
     }
 
     pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        let offset = ctx.seqlen_offsets()[0];
+        let cache = &mut self.cache.normal().0;
         let mut xs = self.embed_tokens.embedding_forward(input_ids, self.dtype)?;
-        for layer in &self.layers {
-            xs = layer.forward(&xs)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            xs = layer.forward(&xs, &mut cache[i], offset)?;
         }
         let xs = self.norm.forward(&xs)?;
         let xs = ctx.logits(&xs)?;
