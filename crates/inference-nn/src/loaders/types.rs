@@ -402,6 +402,20 @@ macro_rules! normal_loader_table {
                 loader: DreamLoader,
                 feature: "models-qwen",
             },
+            LladaMoe {
+                cli: "llada_moe",
+                hf: "LLaDAMoEModel",
+                model_type: "llada_moe",
+                loader: LladaMoeLoader,
+                feature: "models-qwen",
+            },
+            Rnd1 {
+                cli: "rnd1",
+                hf: "RND1",
+                model_type: "rnd1",
+                loader: Rnd1Loader,
+                feature: "models-qwen",
+            },
             MiniCpm {
                 cli: "minicpm",
                 hf: "MiniCPMForCausalLM",
