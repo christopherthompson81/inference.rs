@@ -320,6 +320,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_seed_oss,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Cohere2Moe,
+        build: build_seed_oss,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Exaone,
         build: build_exaone,
     },
@@ -5718,7 +5722,7 @@ mod tests {
             NormalLoaderType::SeedOss => {
                 assert_deserializes(loader, config, models::seed_oss::Config::from_json)
             }
-            NormalLoaderType::Cohere | NormalLoaderType::Cohere2 => {
+            NormalLoaderType::Cohere | NormalLoaderType::Cohere2 | NormalLoaderType::Cohere2Moe => {
                 assert_deserializes(loader, config, models::cohere::CohereConfig::from_json)
             }
             NormalLoaderType::Exaone4 => {

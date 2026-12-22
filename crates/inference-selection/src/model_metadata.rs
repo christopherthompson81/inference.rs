@@ -461,6 +461,14 @@ impl SupportedArch for NormalLoaderType {
                     ex!("CohereLabs/c4ai-command-a-03-2025", "Command A"),
                 ],
             },
+            Self::Cohere2Moe => ArchMetadata {
+                families: &["Cohere2 MoE", "North-Mini-Code", "Command A Plus"],
+                modalities: m,
+                examples: &[
+                    ex!("CohereLabs/North-Mini-Code-1.0", "North-Mini-Code"),
+                    ex!("CohereLabs/command-a-plus-05-2026-bf16", "Command A Plus"),
+                ],
+            },
             Self::SeedOss => ArchMetadata {
                 families: &["Seed-OSS"],
                 modalities: m,

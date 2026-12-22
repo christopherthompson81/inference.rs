@@ -310,6 +310,13 @@ macro_rules! normal_loader_table {
                 loader: Cohere2Loader,
                 feature: "models-other",
             },
+            Cohere2Moe {
+                cli: "cohere2_moe",
+                hf: "Cohere2MoeForCausalLM",
+                model_type: "cohere2_moe",
+                loader: Cohere2Loader,
+                feature: "models-other",
+            },
             SeedOss { cli: "seed_oss", hf: "SeedOssForCausalLM", model_type: "seed_oss", loader: SeedOssLoader, feature: "models-other" },
         }
     };

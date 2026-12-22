@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use inference_quant::{QuantMethod, ReplicatedLayer, ShardedVarBuilder};
 use inference_tensor::nn::LayerNorm;
-use inference_tensor::{D, DType, Device, Module, Result, Tensor};
+use inference_tensor::{D, DType, Device, IndexOp, Module, Result, Tensor};
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
@@ -233,26 +233,31 @@ struct CohereMlp {
 }
 
 impl CohereMlp {
-    fn new(cfg: &CohereConfig, vb: ShardedVarBuilder) -> Result<Self> {
+    fn new_sized(
+        hidden_size: usize,
+        intermediate_size: usize,
+        qcfg: &Option<inference_quant::QuantizedConfig>,
+        vb: ShardedVarBuilder,
+    ) -> Result<Self> {
         Ok(Self {
             gate_proj: ReplicatedLayer::new(
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                &cfg.quantization_config,
+                hidden_size,
+                intermediate_size,
+                qcfg,
                 false,
                 vb.pp("gate_proj"),
             )?,
             up_proj: ReplicatedLayer::new(
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                &cfg.quantization_config,
+                hidden_size,
+                intermediate_size,
+                qcfg,
                 false,
                 vb.pp("up_proj"),
             )?,
             down_proj: ReplicatedLayer::new(
-                cfg.intermediate_size,
-                cfg.hidden_size,
-                &cfg.quantization_config,
+                intermediate_size,
+                hidden_size,
+                qcfg,
                 false,
                 vb.pp("down_proj"),
             )?,
@@ -265,10 +270,116 @@ impl CohereMlp {
     }
 }
 
+struct Cohere2Moe {
+    gate: Arc<dyn QuantMethod>,
+    experts: Vec<CohereMlp>,
+    shared: Option<CohereMlp>,
+    top_k: usize,
+    use_sigmoid: bool,
+    norm_topk: bool,
+    average_shared: bool,
+}
+
+impl Cohere2Moe {
+    fn new(cfg: &CohereConfig, vb: ShardedVarBuilder) -> Result<Self> {
+        let gate = ReplicatedLayer::new(
+            cfg.hidden_size,
+            cfg.num_experts,
+            &None,
+            false,
+            vb.pp("gate"),
+        )?;
+        let exp_inter = cfg.expert_intermediate_size();
+        let mut experts = Vec::with_capacity(cfg.num_experts);
+        for e in 0..cfg.num_experts {
+            experts.push(CohereMlp::new_sized(
+                cfg.hidden_size,
+                exp_inter,
+                &cfg.quantization_config,
+                vb.pp("experts").pp(e),
+            )?);
+        }
+        let shared = if cfg.num_shared_experts > 0 {
+            Some(CohereMlp::new_sized(
+                cfg.hidden_size,
+                exp_inter * cfg.num_shared_experts,
+                &cfg.quantization_config,
+                vb.pp("shared_experts"),
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            gate,
+            experts,
+            shared,
+            top_k: cfg.top_k.max(1).min(cfg.num_experts),
+            use_sigmoid: cfg.expert_selection_fn != "softmax",
+            norm_topk: cfg.norm_topk_prob,
+            average_shared: cfg.averages_shared_expert(),
+        })
+    }
+
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let (b, s, h) = xs.dims3()?;
+        let flat = xs.reshape((b * s, h))?;
+        let logits = self.gate.forward(&flat)?.to_dtype(DType::F32)?;
+        let scores = if self.use_sigmoid {
+            inference_tensor::nn::ops::sigmoid(&logits)?
+        } else {
+            inference_tensor::nn::ops::softmax_last_dim(&logits)?
+        }
+        .to_vec2::<f32>()?;
+        let mut acc = Tensor::zeros((b * s, h), xs.dtype(), xs.device())?;
+        for (tok, row) in scores.iter().enumerate() {
+            let mut order: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+            order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let picked = &order[..self.top_k];
+            let sum: f32 = if self.norm_topk {
+                picked.iter().map(|p| p.1).sum::<f32>().max(1e-12)
+            } else {
+                1.0
+            };
+            let t_in = flat.i(tok)?.unsqueeze(0)?;
+            let mut t_out = Tensor::zeros((1, h), xs.dtype(), xs.device())?;
+            for &(ei, w) in picked {
+                let scale = f64::from(w / sum);
+                t_out = (t_out + (self.experts[ei].forward(&t_in)? * scale)?)?;
+            }
+            acc = acc.slice_assign(&[tok..tok + 1, 0..h], &t_out)?;
+        }
+        let routed = acc.reshape((b, s, h))?;
+        if let Some(shared) = &self.shared {
+            let sum = (routed + shared.forward(xs)?)?;
+            if self.average_shared {
+                sum * 0.5
+            } else {
+                Ok(sum)
+            }
+        } else {
+            Ok(routed)
+        }
+    }
+}
+
+enum CohereFfn {
+    Dense(CohereMlp),
+    Moe(Cohere2Moe),
+}
+
+impl CohereFfn {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(d) => d.forward(xs),
+            Self::Moe(m) => m.forward(xs),
+        }
+    }
+}
+
 struct CohereLayer {
     input_layernorm: LayerNorm,
     attn: CohereAttention,
-    mlp: CohereMlp,
+    mlp: CohereFfn,
 }
 
 impl CohereLayer {
@@ -278,6 +389,16 @@ impl CohereLayer {
         is_cohere2: bool,
         vb: ShardedVarBuilder,
     ) -> Result<Self> {
+        let mlp = if cfg.is_moe_layer(layer_idx) {
+            CohereFfn::Moe(Cohere2Moe::new(cfg, vb.pp("mlp"))?)
+        } else {
+            CohereFfn::Dense(CohereMlp::new_sized(
+                cfg.hidden_size,
+                cfg.dense_intermediate_size(),
+                &cfg.quantization_config,
+                vb.pp("mlp"),
+            )?)
+        };
         Ok(Self {
             input_layernorm: layer_norm_no_bias(
                 cfg.hidden_size,
@@ -285,7 +406,7 @@ impl CohereLayer {
                 vb.pp("input_layernorm"),
             )?,
             attn: CohereAttention::new(cfg, layer_idx, is_cohere2, vb.pp("self_attn"))?,
-            mlp: CohereMlp::new(cfg, vb.pp("mlp"))?,
+            mlp,
         })
     }
 

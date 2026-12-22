@@ -8,6 +8,9 @@ serde_default_fn!(f64, default_rope_theta, 10_000.0);
 serde_default_fn!(f64, default_logit_scale, 1.0);
 serde_default_fn!(bool, default_tie_word_embeddings, true);
 serde_default_fn!(usize, default_max_pos, 8192);
+serde_default_fn!(String, default_expert_selection_fn, "sigmoid".to_string());
+serde_default_fn!(String, default_shared_strategy, "average".to_string());
+serde_default_fn!(bool, default_norm_topk_prob, true);
 
 #[derive(Debug, Clone, Serialize, inference_json::FromJson)]
 pub struct CohereConfig {
@@ -38,6 +41,27 @@ pub struct CohereConfig {
     pub sliding_window_pattern: Option<usize>,
     #[serde(default)]
     pub layer_types: Option<Vec<String>>,
+    // Cohere2 MoE fields
+    #[serde(default, alias = "n_routed_experts")]
+    pub num_experts: usize,
+    #[serde(default, alias = "num_experts_per_tok")]
+    pub top_k: usize,
+    #[serde(default, alias = "n_shared_experts")]
+    pub num_shared_experts: usize,
+    #[serde(default)]
+    pub moe_intermediate_size: Option<usize>,
+    #[serde(default = "default_expert_selection_fn")]
+    pub expert_selection_fn: String,
+    #[serde(default = "default_norm_topk_prob")]
+    pub norm_topk_prob: bool,
+    #[serde(default = "default_shared_strategy")]
+    pub shared_expert_combination_strategy: String,
+    #[serde(default)]
+    pub first_k_dense_replace: usize,
+    #[serde(default)]
+    pub prefix_dense_intermediate_size: Option<usize>,
+    #[serde(default)]
+    pub num_nextn_predict_layers: usize,
     #[serde(default)]
     pub quantization_config: Option<QuantizedConfig>,
 }
@@ -78,5 +102,22 @@ impl CohereConfig {
             return true;
         }
         self.layer_sliding_window(layer_idx).is_some()
+    }
+
+    pub fn is_moe_layer(&self, layer_idx: usize) -> bool {
+        self.num_experts > 1 && layer_idx >= self.first_k_dense_replace
+    }
+
+    pub fn dense_intermediate_size(&self) -> usize {
+        self.prefix_dense_intermediate_size
+            .unwrap_or(self.intermediate_size)
+    }
+
+    pub fn expert_intermediate_size(&self) -> usize {
+        self.moe_intermediate_size.unwrap_or(self.intermediate_size)
+    }
+
+    pub fn averages_shared_expert(&self) -> bool {
+        self.shared_expert_combination_strategy == "average"
     }
 }
