@@ -354,6 +354,9 @@ pub fn try_quantize_cuda(
             rows_per_imatrix,
         );
     }
+    if matches!(device, Device::Vulkan(_)) && imatrix.is_none() {
+        return inference_tensor::vulkan::quantize_to_qtensor(tensor, dtype);
+    }
     let _ = (tensor, dtype, device, imatrix, rows_per_imatrix);
     Ok(None)
 }

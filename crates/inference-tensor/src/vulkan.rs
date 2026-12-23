@@ -1360,6 +1360,21 @@ pub fn hqq_bitpack(wq: &Tensor, bits: usize) -> Result<Option<Tensor>> {
     }
 }
 
+/// Quantizes `tensor` (`F32`, `F16`, or `BF16`, no imatrix) to a GGML [`QTensor`](crate::quantized::QTensor)
+/// on Vulkan for `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4K`, `Q5K`, or `Q6K`; `None` where unsupported.
+pub fn quantize_to_qtensor(
+    tensor: &Tensor,
+    dtype: crate::quantized::GgmlDType,
+) -> Result<Option<crate::quantized::QTensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::quantize_to_qtensor(tensor, dtype);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (tensor, dtype);
+        Ok(None)
+    }
+}
+
 /// A bitsandbytes weight's encoding, as [`bnb_dequantize`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BnbKind {
