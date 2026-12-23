@@ -109,10 +109,10 @@ static __device__ void kt_find_best_match(const KtTableDev& t, float d, const fl
             vw[k] = w[KT_GROUP * l + k];
             if (vx[k] > t.mid[k]) u |= (1 << k);
         }
-        const uint32_t clen = t.cluster_len[u];
+        const uint32_t cluster_n = t.cluster_len[u];
         const uint32_t coff = t.cluster_off[u];
-        const bool empty = clen == 0;
-        const uint32_t count = empty ? t.ncodes : clen;
+        const bool empty = cluster_n == 0;
+        const uint32_t count = empty ? t.ncodes : cluster_n;
         const float* vals = empty ? t.values : (t.c_values + (size_t)coff * KT_GROUP);
         const uint32_t* pts = t.in_cluster + coff;
 
@@ -169,13 +169,13 @@ static __device__ void kt4_find_best_match(const Kt4TableDev& t, float d, const 
         }
         const int u = kt_bin5(vx[0]) + 5 * kt_bin5(vx[1]) + 25 * kt_bin5(vx[2]) + 125 * kt_bin5(vx[3]);
         const uint32_t coff = t.cluster_off[u];
-        const uint32_t clen = t.cluster_off[u + 1] - coff;
+        const uint32_t cluster_n = t.cluster_off[u + 1] - coff;
         const uint32_t* pts = t.in_cluster + coff;
         const float* vals = t.c_values + (size_t)coff * 4;
         float vbest[8];
         uint32_t vidx[8];
         for (int lane = 0; lane < 8; ++lane) { vbest[lane] = 1e38f; vidx[lane] = 0xffffffffu; }
-        for (uint32_t j = 0; j < clen; j += 8) {
+        for (uint32_t j = 0; j < cluster_n; j += 8) {
             for (int lane = 0; lane < 8; ++lane) {
                 const uint32_t off = j + lane_order[lane];
                 const float* q = vals + (size_t)off * 4;
