@@ -49,13 +49,15 @@ pub struct Mxfp4Quantize<'a> {
     pub scales: &'a Arc<Buffer>,
 }
 
-/// Quantizes `rows` rows of `cols` values (`cols % 256 == 0`) into GGUF `IQ4_KS` rows (no imatrix).
+/// Quantizes `rows` rows of `cols` values (`cols % 256 == 0`) into GGUF `IQ4_KS` rows (optional imatrix).
 pub struct Iq4KsQuantize<'a> {
     pub src_dtype: QuantizeSrcDType,
     pub rows: usize,
     pub cols: usize,
     pub src: &'a Arc<Buffer>,
     pub out: &'a Arc<Buffer>,
+    pub imatrix: Option<&'a Arc<Buffer>>,
+    pub rows_per_imatrix: usize,
 }
 
 /// A GGUF lattice/grid 256-value super-block format encoded by `quantize_iq_grid.comp`.
@@ -709,12 +711,31 @@ impl Recorder<'_> {
         if op.supers == 0 {
             return Ok(());
         }
-        let push = crate::fp8::push(&[
-            op.supers,
-            op.kind.code() as usize,
-            op.src_dtype.code() as usize,
-            0,
-        ])?;
+        let (push, bindings) = if op.kind == SuperBlockQuantKind::Iq4Xs {
+            (
+                crate::fp8::push(&[
+                    op.supers,
+                    op.kind.code() as usize,
+                    op.src_dtype.code() as usize,
+                    256,
+                    0,
+                    1,
+                    0,
+                    0,
+                ])?,
+                vec![op.src.buffer, op.out.buffer, op.src.buffer],
+            )
+        } else {
+            (
+                crate::fp8::push(&[
+                    op.supers,
+                    op.kind.code() as usize,
+                    op.src_dtype.code() as usize,
+                    0,
+                ])?,
+                vec![op.src.buffer, op.out.buffer],
+            )
+        };
         let groups = op
             .supers
             .div_ceil(if op.kind == SuperBlockQuantKind::Iq4Xs {
@@ -730,7 +751,7 @@ impl Recorder<'_> {
         };
         kernel.dispatch(
             self,
-            &[op.src.buffer, op.out.buffer],
+            &bindings,
             &push,
             [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
@@ -894,16 +915,30 @@ impl Recorder<'_> {
         if op.rows == 0 {
             return Ok(());
         }
-        let push = crate::fp8::push(&[op.rows, op.cols, op.src_dtype.code() as usize, 0])?;
+        let (has_imatrix, imat_buf, rows_per_imatrix) = match op.imatrix {
+            Some(buf) => (1usize, buf, op.rows_per_imatrix.max(1)),
+            None => (0usize, op.src, 1usize),
+        };
+        let push = crate::fp8::push(&[
+            op.rows,
+            op.cols,
+            op.src_dtype.code() as usize,
+            has_imatrix,
+            rows_per_imatrix,
+            0,
+            0,
+            0,
+        ])?;
         let groups_x = crate::ops::grid_x(op.rows);
         self.context.kernels.quantize_iq4_ks.dispatch(
             self,
-            &[op.src.buffer, op.out.buffer],
+            &[op.src.buffer, op.out.buffer, imat_buf.buffer],
             &push,
             [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
         );
         self.retain(op.src.clone());
         self.retain(op.out.clone());
+        self.retain(imat_buf.clone());
         Ok(())
     }
 }
@@ -1631,6 +1666,8 @@ mod tests {
                 cols,
                 src: &src,
                 out: &out,
+                imatrix: None,
+                rows_per_imatrix: 1,
             };
             context.submit(|r| r.quantize_iq4_ks(&op))?;
             let got = out.read()?;

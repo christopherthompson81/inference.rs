@@ -20,13 +20,20 @@ const float EPS = 1e-16;
 layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
 layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
 layout(std430, binding = 1) buffer OutU32 { uint out_u32[]; };
+layout(std430, binding = 2) readonly buffer ImatF32 { float imat[]; };
 
 layout(push_constant) uniform PushConstants {
     uint rows;
     uint cols;
     uint src_dtype;
-    uint _pad;
+    uint has_imatrix;
+    uint rows_per_imatrix;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
 } pc;
+
+const float IMATRIX_EPS = 1e-9;
 
 const int KVALUES_BASE[16] = int[16](
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
@@ -55,6 +62,58 @@ float fdiv_rn(float a, float b) {
     precise float r = fma(-q, b, a);
     precise float dq = r / b;
     return q + dq;
+}
+
+float fsqrt_rn(float a) {
+    if (a <= 0.0 || isinf(a) || isnan(a)) return sqrt(a);
+    precise float s = sqrt(a);
+    precise float r = fma(-s, s, a);
+    uint u = floatBitsToUint(s);
+    if (r > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r;
+        precise float err_up = -fma(-up, up, a);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r;
+        precise float err_dn = fma(-dn, dn, a);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    return uintBitsToFloat(u);
+}
+
+void fill_weight_iq4ks(uint row, uint ib_row, uint row_x, inout float v[32], out float w[32]) {
+    uint idx = row_x + ib_row * 32u;
+    for (uint i = 0u; i < 32u; ++i) v[i] = read_val(idx + i);
+    if (pc.has_imatrix == 0u) {
+        for (uint i = 0u; i < 32u; ++i) w[i] = v[i] * v[i];
+        return;
+    }
+    uint sb_row = ib_row >> 3u;
+    uint xbl = row_x + sb_row * 256u;
+    precise float s = 0.0;
+    for (uint j = 0u; j < 256u; ++j) {
+        float xj = read_val(xbl + j);
+        s = fma(xj, xj, s);
+    }
+    precise float s2 = s * (2.0 / 256.0);
+    uint qoff = (row / pc.rows_per_imatrix) * pc.cols + ib_row * 32u;
+    precise float flr = (32.0 * IMATRIX_EPS) * IMATRIX_EPS;
+    precise float sumw2 = 0.0;
+    precise float sumx2 = 0.0;
+    precise float sumwx = 0.0;
+    for (uint j = 0u; j < 32u; ++j) {
+        float qj = imat[qoff + j];
+        sumw2 = sumw2 + (qj * qj);
+        sumx2 = sumx2 + (v[j] * v[j]);
+        sumwx = sumwx + (qj * abs(v[j]));
+    }
+    bool keep = sumw2 > flr && sumx2 > flr && sumwx > flr;
+    for (uint j = 0u; j < 32u; ++j) {
+        float qj = keep ? imat[qoff + j] : IMATRIX_EPS;
+        w[j] = qj * fsqrt_rn(fma(v[j], v[j], s2));
+    }
 }
 
 int nearest_int(float x) {
@@ -136,12 +195,11 @@ void eval_block(float inv, bool shifted, float v[32], float w[32], inout float d
     }
 }
 
-void search_block(uint idx, out float d_blk, out bool is_shifted, out float v[32], out float w[32]) {
+void search_block(uint row, uint ib_row, uint row_x, out float d_blk, out bool is_shifted, out float v[32], out float w[32]) {
+    fill_weight_iq4ks(row, ib_row, row_x, v, w);
     float amax = 0.0;
     float max_v = 0.0;
     for (uint i = 0u; i < 32u; ++i) {
-        v[i] = read_val(idx + i);
-        w[i] = v[i] * v[i];
         if (abs(v[i]) > amax) { amax = abs(v[i]); max_v = v[i]; }
     }
     d_blk = 0.0;
@@ -179,7 +237,7 @@ void main() {
         float w[32];
         float d_blk;
         bool is_shifted;
-        search_block(row_x + b * 32u, d_blk, is_shifted, v, w);
+        search_block(row, b, row_x, d_blk, is_shifted, v, w);
         if (cache) {
             sh_d_blk[b] = d_blk;
             sh_shifted[b] = is_shifted ? 1u : 0u;
@@ -233,14 +291,11 @@ void main() {
         float d_blk;
         bool is_shifted;
         if (cache) {
-            for (uint i = 0u; i < 32u; ++i) {
-                v[i] = read_val(row_x + b * 32u + i);
-                w[i] = v[i] * v[i];
-            }
+            fill_weight_iq4ks(row, b, row_x, v, w);
             d_blk = sh_d_blk[b];
             is_shifted = sh_shifted[b] != 0u;
         } else {
-            search_block(row_x + b * 32u, d_blk, is_shifted, v, w);
+            search_block(row, b, row_x, d_blk, is_shifted, v, w);
         }
 
         int l = clamp(nearest_int(0.5 * (id * d_blk + 127.0)), 0, 127) << 1;

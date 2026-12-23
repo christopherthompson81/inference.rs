@@ -20,12 +20,17 @@ const float GROUP_MAX_EPS  = 1e-15;
 layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
 layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
 layout(std430, binding = 1) writeonly buffer Out16 { uint16_t out16[]; };
+layout(std430, binding = 2) readonly buffer ImatF32 { float imat[]; };
 
 layout(push_constant) uniform PushConstants {
     uint supers;
     uint kind;
     uint src_dtype;
-    uint _pad;
+    uint cols;
+    uint has_imatrix;
+    uint rows_per_imatrix;
+    uint _pad0;
+    uint _pad1;
 } pc;
 
 const int KVALUES_IQ4NL[16] = int[16](
@@ -46,6 +51,25 @@ float fdiv_rn(float a, float b) {
     precise float r = fma(-q, b, a);
     precise float dq = r / b;
     return q + dq;
+}
+
+float fsqrt_rn(float a) {
+    if (a <= 0.0 || isinf(a) || isnan(a)) return sqrt(a);
+    precise float s = sqrt(a);
+    precise float r = fma(-s, s, a);
+    uint u = floatBitsToUint(s);
+    if (r > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r;
+        precise float err_up = -fma(-up, up, a);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r;
+        precise float err_dn = fma(-dn, dn, a);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    return uintBitsToFloat(u);
 }
 
 float lanes_sum(float l[8]) {
@@ -99,8 +123,25 @@ void main() {
         float max_v = 0.0;
         for (uint j = 0u; j < 32u; ++j) {
             xb[j] = read_val(base_idx + j);
-            w[j] = xb[j] * xb[j];
             if (abs(xb[j]) > amax) { amax = abs(xb[j]); max_v = xb[j]; }
+        }
+        if (pc.has_imatrix != 0u) {
+            float lanes[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            uint xbl = sb * 256u;
+            for (uint j = 0u; j < 256u; ++j) {
+                float xj = read_val(xbl + j);
+                uint lane = j & 7u;
+                lanes[lane] = fma(xj, xj, lanes[lane]);
+            }
+            precise float s2 = lanes_sum(lanes) * (2.0 / 256.0);
+            uint per_row = pc.cols / 256u;
+            uint row = sb / per_row;
+            uint qoff = (row / pc.rows_per_imatrix) * pc.cols + (sb % per_row) * 256u + ib * 32u;
+            for (uint j = 0u; j < 32u; ++j) {
+                w[j] = imat[qoff + j] * fsqrt_rn(fma(xb[j], xb[j], s2));
+            }
+        } else {
+            for (uint j = 0u; j < 32u; ++j) w[j] = xb[j] * xb[j];
         }
         if (amax >= GROUP_MAX_EPS) {
             precise float id0 = fdiv_rn(1.0, fdiv_rn(-max_v, float(-127)));

@@ -623,8 +623,8 @@ kernels! {
     afq_quantize: AFQ_QUANTIZE, crate::quantize::AFQ_QUANTIZE_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
     hqq_bitpack: HQQ_BITPACK, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
     mxfp4_quantize: MXFP4_QUANTIZE, crate::quantize::MXFP4_QUANTIZE_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
-    quantize_iq4_ks: QUANTIZE_IQ4_KS, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
-    quantize_iq4_xs: QUANTIZE_IQ4_XS, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
+    quantize_iq4_ks: QUANTIZE_IQ4_KS, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
+    quantize_iq4_xs: QUANTIZE_IQ4_XS, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
     quantize_q2k_q3k_nvfp4: QUANTIZE_Q2K_Q3K_NVFP4, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
     quantize_iq_k: QUANTIZE_IQ_K, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
     quantize_iq_ks_kl: QUANTIZE_IQ_KS_KL, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
