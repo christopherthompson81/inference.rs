@@ -1375,6 +1375,18 @@ pub fn quantize_to_qtensor(
     }
 }
 
+/// Quantizes `weight` (`[N, K]`, `K % 32 == 0`, `F32`/`F16`/`BF16`) into MXFP4Layer `(blocks, scales)`
+/// on Vulkan; `None` where unsupported.
+pub fn mxfp4_quantize_layer(weight: &Tensor) -> Result<Option<(Tensor, Tensor)>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::mxfp4_quantize_layer(weight);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = weight;
+        Ok(None)
+    }
+}
+
 /// A bitsandbytes weight's encoding, as [`bnb_dequantize`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BnbKind {

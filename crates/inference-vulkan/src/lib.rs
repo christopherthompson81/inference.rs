@@ -53,7 +53,7 @@ pub use ops::{
     Sinks, nonzero_dispatch_shape,
 };
 pub use quantize::{
-    AfqQuantize, HqqBitpack, QuantizeKWeight, QuantizeSrcDType, QuantizeWeight,
+    AfqQuantize, HqqBitpack, Mxfp4Quantize, QuantizeKWeight, QuantizeSrcDType, QuantizeWeight,
     SuperBlockQuantKind, WeightQuantKind,
 };
 pub use scatter::{Scatter, ScatterMode};
