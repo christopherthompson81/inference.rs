@@ -52,6 +52,48 @@ pub struct Iq4KsQuantize<'a> {
     pub out: &'a Arc<Buffer>,
 }
 
+/// A GGUF weight format encoded by `quantize_q2k_q3k_nvfp4.comp` (no imatrix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtWeightQuantKind {
+    Q2K,
+    Q3K,
+    Nvfp4,
+}
+
+impl ExtWeightQuantKind {
+    pub fn block_size(self) -> usize {
+        match self {
+            Self::Q2K | Self::Q3K => 256,
+            Self::Nvfp4 => 64,
+        }
+    }
+
+    pub fn block_bytes(self) -> usize {
+        match self {
+            Self::Q2K => 84,
+            Self::Q3K => 110,
+            Self::Nvfp4 => 36,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::Q2K => 0,
+            Self::Q3K => 1,
+            Self::Nvfp4 => 2,
+        }
+    }
+}
+
+/// Quantizes `blocks` consecutive blocks (`256` values for `Q2K`/`Q3K`, `64` for `Nvfp4`) from `src` into `out`.
+pub struct QuantizeExtWeight<'a> {
+    pub kind: ExtWeightQuantKind,
+    pub src_dtype: QuantizeSrcDType,
+    pub src: &'a Arc<Buffer>,
+    pub out: &'a Arc<Buffer>,
+    pub blocks: usize,
+}
+
 /// A GGUF 256-value super-block weight format encoded by `quantize_k_weight.comp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuperBlockQuantKind {
@@ -195,6 +237,41 @@ impl Recorder<'_> {
         let groups = threads.div_ceil(WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
         self.context.kernels.quantize_weight.dispatch(
+            self,
+            &[op.src.buffer, op.out.buffer],
+            &push,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(op.src.clone());
+        self.retain(op.out.clone());
+        Ok(())
+    }
+
+    /// Records [`QuantizeExtWeight`].
+    pub fn quantize_ext_weight(&self, op: &QuantizeExtWeight<'_>) -> Result<()> {
+        let src_bytes = op.blocks * op.kind.block_size() * op.src_dtype.elem_bytes();
+        let out_bytes = op.blocks * op.kind.block_bytes();
+        if op.src.len() < src_bytes || op.out.len() < out_bytes {
+            return Err(Error::Invalid(format!(
+                "{:?} quantize of {} blocks needs {src_bytes} src / {out_bytes} out bytes, got {} / {}",
+                op.kind,
+                op.blocks,
+                op.src.len(),
+                op.out.len()
+            )));
+        }
+        if op.blocks == 0 {
+            return Ok(());
+        }
+        let push = crate::fp8::push(&[
+            op.blocks,
+            op.kind.code() as usize,
+            op.src_dtype.code() as usize,
+            0,
+        ])?;
+        let groups = op.blocks.div_ceil(K_WORKGROUP_SIZE);
+        let groups_x = crate::ops::grid_x(groups);
+        self.context.kernels.quantize_q2k_q3k_nvfp4.dispatch(
             self,
             &[op.src.buffer, op.out.buffer],
             &push,
@@ -1179,6 +1256,153 @@ mod tests {
                 / decoded.len() as f32;
             let rmse = mse.sqrt();
             assert!(rmse < 0.04, "iq4_ks/{src_dtype:?} rmse {rmse} >= 0.04");
+        }
+        Ok(())
+    }
+
+    fn ref_nvfp4(values: &[f32]) -> Vec<u8> {
+        const KVALUES_FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+        fn f32_to_ue4m3(mut x: f32) -> u8 {
+            if x <= 0.0 || x.is_nan() {
+                return 0;
+            }
+            if x > 448.0 {
+                x = 448.0;
+            }
+            let bits = x.to_bits();
+            let fp32_exp = ((bits >> 23) & 0xff) as i32 - 127;
+            let fp32_man = ((bits >> 20) & 0x7) as i32;
+            let mut ue4m3_exp = fp32_exp + 7;
+            if ue4m3_exp <= 0 {
+                return (x * 512.0 + 0.5).clamp(0.0, 7.0) as u8;
+            }
+            if ue4m3_exp >= 15 {
+                return 0x7e;
+            }
+            let round_bit = ((bits >> 19) & 1) as i32;
+            let mut ue4m3_man = fp32_man + round_bit;
+            if ue4m3_man > 7 {
+                ue4m3_man = 0;
+                ue4m3_exp += 1;
+                if ue4m3_exp >= 15 {
+                    return 0x7e;
+                }
+            }
+            ((ue4m3_exp << 3) | ue4m3_man) as u8
+        }
+        fn ue4m3_to_f32_half(x: u8) -> f32 {
+            let code = x & 0x7f;
+            if code == 0 || code == 0x7f {
+                return 0.0;
+            }
+            let exp = ((code >> 3) & 0xf) as i32;
+            let man = f32::from(code & 0x7);
+            let v = if exp == 0 {
+                man * 2f32.powi(-9)
+            } else {
+                (1.0 + man * 0.125) * 2f32.powi(exp - 7)
+            };
+            v * 0.5
+        }
+        fn best_index(x: f32, d: f32) -> u8 {
+            let mut best = 0u8;
+            let mut best_err = (f32::from(KVALUES_FP4[0]) * d - x).abs();
+            for (i, &v) in KVALUES_FP4.iter().enumerate().skip(1) {
+                let err = (f32::from(v) * d - x).abs();
+                if err < best_err {
+                    best_err = err;
+                    best = i as u8;
+                }
+            }
+            best
+        }
+        let mut out = Vec::with_capacity((values.len() / 64) * 36);
+        for blk in values.as_chunks::<64>().0 {
+            let mut scales = [0u8; 4];
+            let mut qs = [0u8; 32];
+            for s in 0..4 {
+                let xb = &blk[s * 16..(s + 1) * 16];
+                let amax = xb.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let sc = f32_to_ue4m3(amax / 6.0);
+                scales[s] = sc;
+                let d = ue4m3_to_f32_half(sc);
+                for j in 0..8 {
+                    qs[s * 8 + j] = best_index(xb[j], d) | (best_index(xb[j + 8], d) << 4);
+                }
+            }
+            out.extend_from_slice(&scales);
+            out.extend_from_slice(&qs);
+        }
+        out
+    }
+
+    #[test]
+    fn vulkan_ext_weight_quantize_matches_reference() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        let n = 4096usize;
+        let mut raw: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.17).sin()) * 1.5).collect();
+        raw[0..256].fill(0.0);
+        for kind in [
+            ExtWeightQuantKind::Q2K,
+            ExtWeightQuantKind::Q3K,
+            ExtWeightQuantKind::Nvfp4,
+        ] {
+            let blocks = n / kind.block_size();
+            let out_bytes = blocks * kind.block_bytes();
+            for src_dtype in [
+                QuantizeSrcDType::F32,
+                QuantizeSrcDType::F16,
+                QuantizeSrcDType::Bf16,
+            ] {
+                let (src_bytes, decoded): (Vec<u8>, Vec<f32>) = match src_dtype {
+                    QuantizeSrcDType::F32 => (
+                        raw.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        raw.clone(),
+                    ),
+                    QuantizeSrcDType::F16 => {
+                        let h: Vec<half::f16> =
+                            raw.iter().map(|&v| half::f16::from_f32(v)).collect();
+                        (
+                            h.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                            h.iter().map(|v| v.to_f32()).collect(),
+                        )
+                    }
+                    QuantizeSrcDType::Bf16 => {
+                        let h: Vec<half::bf16> =
+                            raw.iter().map(|&v| half::bf16::from_f32(v)).collect();
+                        (
+                            h.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                            h.iter().map(|v| v.to_f32()).collect(),
+                        )
+                    }
+                };
+                let src = Arc::new(Buffer::with_bytes(context.device(), &src_bytes)?);
+                let out = Arc::new(Buffer::new(context.device(), out_bytes.next_multiple_of(4))?);
+                let op = QuantizeExtWeight {
+                    kind,
+                    src_dtype,
+                    src: &src,
+                    out: &out,
+                    blocks,
+                };
+                context.submit(|r| r.quantize_ext_weight(&op))?;
+                let got = out.read()?;
+                assert_eq!(got.len(), out_bytes.next_multiple_of(4));
+                assert!(
+                    got[kind.block_bytes()..out_bytes].iter().any(|&b| b != 0),
+                    "{kind:?}/{src_dtype:?} produced all zeros"
+                );
+                if kind == ExtWeightQuantKind::Nvfp4 {
+                    let want = ref_nvfp4(&decoded);
+                    assert_eq!(
+                        &got[..out_bytes],
+                        want.as_slice(),
+                        "NVFP4 byte mismatch/{src_dtype:?}"
+                    );
+                }
+            }
         }
         Ok(())
     }
