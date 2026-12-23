@@ -526,6 +526,7 @@ def run_minimax_m3_vl(payload: dict) -> dict:
     raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
     tc = raw_cfg["text_config"]
     vc = raw_cfg["vision_config"]
+    compression = vc["img_token_compression_config"]
     cfg = MiniMaxM3VLConfig(
         image_token_index=raw_cfg["image_token_index"],
         video_token_index=raw_cfg["video_token_index"],
@@ -539,8 +540,8 @@ def run_minimax_m3_vl(payload: dict) -> dict:
             "num_channels": vc["num_channels"],
             "image_size": vc["image_size"],
             "patch_size": vc["patch_size"],
-            "temporal_patch_size": vc["temporal_patch_size"],
-            "spatial_merge_size": vc["spatial_merge_size"],
+            "temporal_patch_size": compression["temporal_patch_size"],
+            "spatial_merge_size": compression["spatial_merge_size"],
             "hidden_act": vc["hidden_act"],
             "layer_norm_eps": vc["layer_norm_eps"],
             "rope_parameters": {"rope_type": "axial", "rope_theta": vc["rope_theta"]},
@@ -574,6 +575,7 @@ def run_minimax_m3_vl(payload: dict) -> dict:
         pv = torch.tensor(case["pv"], dtype=torch.float32).reshape(case["pv_shape"])
         grid = torch.tensor([case["grid"]], dtype=torch.long)
         with torch.no_grad():
+            tower = model.get_image_features(pv, grid).pooler_output[0]
             if case["is_video"]:
                 out = model(
                     input_ids=ids, pixel_values_videos=pv, video_grid_thw=grid, use_cache=False
@@ -581,6 +583,7 @@ def run_minimax_m3_vl(payload: dict) -> dict:
             else:
                 out = model(input_ids=ids, pixel_values=pv, image_grid_thw=grid, use_cache=False)
         results[case["key"]] = out.logits[0, -1].float().tolist()
+        results[f"{case['key']}_tower"] = tower.flatten().tolist()
     return results
 
 

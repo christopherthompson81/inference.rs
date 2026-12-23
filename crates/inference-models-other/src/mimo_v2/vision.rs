@@ -7,7 +7,7 @@ use inference_tensor::nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, Module};
 use inference_tensor::{DType, Device, Result, Tensor};
 
 use crate::{
-    attention::{AttentionMask, Sdpa, SdpaParams},
+    attention::{AttentionMask, FlashParams, Sdpa, SdpaParams},
     layers, serde_default_fn,
     utils::unvarbuilder::UnVarBuilder,
 };
@@ -185,7 +185,7 @@ impl MimoVlAttn {
             chunk: None,
         };
         let attn = Sdpa
-            .run_attention(&q, &k, &v, &mask, None, &params)?
+            .run_attention(&q, &k, &v, &mask, Some(&FlashParams::empty(false)), &params)?
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, s, self.num_q_heads * self.head_dim))?;

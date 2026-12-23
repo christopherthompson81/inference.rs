@@ -80,8 +80,9 @@ pub fn smart_resize(
             h.max(w) / h.min(w)
         );
     }
-    let mut h_bar = ((h / f).round() as usize).max(1) * factor;
-    let mut w_bar = ((w / f).round() as usize).max(1) * factor;
+    // Python's round, which takes a tie to the even number
+    let mut h_bar = ((h / f).round_ties_even() as usize).max(1) * factor;
+    let mut w_bar = ((w / f).round_ties_even() as usize).max(1) * factor;
     if h_bar * w_bar > max_pixels {
         let beta = ((h * w) / max_pixels as f64).sqrt();
         h_bar = ((h / beta / f).floor() as usize).max(1) * factor;
@@ -94,17 +95,33 @@ pub fn smart_resize(
     Ok((h_bar, w_bar))
 }
 
-fn pixel_bounds(pre_cfg: &PreProcessorConfig, factor: usize, default_max: usize) -> (usize, usize) {
+fn pixel_bounds(
+    pre_cfg: &PreProcessorConfig,
+    factor: usize,
+    default_min: usize,
+    default_max: usize,
+) -> (usize, usize) {
     let area = factor * factor;
     let min_px = pre_cfg
         .min_pixels
         .or_else(|| pre_cfg.min_image_tokens.map(|n| n * area))
-        .unwrap_or(DEFAULT_MIN_PIXELS);
+        .unwrap_or(default_min);
     let max_px = pre_cfg
         .max_pixels
         .or_else(|| pre_cfg.max_image_tokens.map(|n| n * area))
         .unwrap_or(default_max);
     (min_px, max_px.max(min_px))
+}
+
+// transformers saves the bounds as `size` edges; the published `[672, 672]` is no bound, and the defaults apply
+fn image_pixel_bounds(pre_cfg: &PreProcessorConfig, factor: usize) -> (usize, usize) {
+    let edge = |name: &str| pre_cfg.size.as_ref()?.get(name).map(|&px| px as usize);
+    pixel_bounds(
+        pre_cfg,
+        factor,
+        edge("shortest_edge").unwrap_or(DEFAULT_MIN_PIXELS),
+        edge("longest_edge").unwrap_or(DEFAULT_IMAGE_MAX_PIXELS),
+    )
 }
 
 impl MinimaxM3VlInputsProcessor {
@@ -129,7 +146,7 @@ impl MinimaxM3VlInputsProcessor {
         let factor = patch_size * merge;
         let mean = pre_cfg.image_mean.unwrap_or(OPENAI_CLIP_MEAN);
         let std = pre_cfg.image_std.unwrap_or(OPENAI_CLIP_STD);
-        let (min_img_px, max_img_px) = pixel_bounds(pre_cfg, factor, DEFAULT_IMAGE_MAX_PIXELS);
+        let (min_img_px, max_img_px) = image_pixel_bounds(pre_cfg, factor);
 
         let mut img_clips = Vec::new();
         let image_hashes = seq.image_hashes().map(<[u64]>::to_vec).unwrap_or_default();
@@ -165,7 +182,12 @@ impl MinimaxM3VlInputsProcessor {
         let vid_cfg = pre_cfg.video.as_deref().unwrap_or(pre_cfg);
         let v_mean = vid_cfg.image_mean.unwrap_or(mean);
         let v_std = vid_cfg.image_std.unwrap_or(std);
-        let (min_vid_px, max_vid_px) = pixel_bounds(vid_cfg, factor, DEFAULT_VIDEO_MAX_PIXELS);
+        let (min_vid_px, max_vid_px) = pixel_bounds(
+            vid_cfg,
+            factor,
+            DEFAULT_MIN_PIXELS,
+            DEFAULT_VIDEO_MAX_PIXELS,
+        );
         let mut vid_clips = Vec::new();
         let video_hashes = seq.video_hashes().map(<[u64]>::to_vec).unwrap_or_default();
         let mut video_hash_cursor = 0usize;
@@ -548,5 +570,47 @@ impl MultimodalInputsProcessor for MinimaxM3VlInputsProcessor {
             recurrent_batch_kind,
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FACTOR: usize = 28;
+
+    fn bounds(json: &str) -> (usize, usize) {
+        image_pixel_bounds(&serde_json::from_str(json).unwrap(), FACTOR)
+    }
+
+    #[test]
+    fn image_bounds_come_from_edges_not_the_published_square() {
+        let defaults = (DEFAULT_MIN_PIXELS, DEFAULT_IMAGE_MAX_PIXELS);
+        assert_eq!(bounds(r#"{"size": [672, 672]}"#), defaults);
+        assert_eq!(bounds("{}"), defaults);
+        let edges = r#"{"size": {"shortest_edge": 6272, "longest_edge": 100352}}"#;
+        assert_eq!(bounds(edges), (6272, 100_352));
+        let pixels = r#"{"size": {"longest_edge": 100352}, "max_pixels": 200704}"#;
+        assert_eq!(bounds(pixels), (DEFAULT_MIN_PIXELS, 200_704));
+    }
+
+    // (height, width) and the size the published image_processor.py's smart_resize gives it
+    #[test]
+    fn smart_resize_matches_the_published_processor() -> Result<()> {
+        for ((h, w), expected) in [
+            ((70, 70), (56, 56)),
+            ((98, 126), (112, 112)),
+            ((154, 210), (168, 224)),
+            ((672, 672), (672, 672)),
+            ((1080, 1920), (504, 896)),
+            ((1920, 1080), (896, 504)),
+            ((20, 30), (56, 84)),
+            ((700, 672), (672, 644)),
+            ((3000, 17), (2996, 28)),
+        ] {
+            let resized = smart_resize(h, w, FACTOR, DEFAULT_MIN_PIXELS, DEFAULT_IMAGE_MAX_PIXELS)?;
+            assert_eq!(resized, expected, "{h}x{w}");
+        }
+        Ok(())
     }
 }

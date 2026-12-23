@@ -14,7 +14,7 @@ use inference::{
 };
 use inference_gguf::mmproj_writer::write_mmproj;
 use inference_models_other::minimax_m3_vl::{
-    Config, MinimaxM3ClipSpec, MinimaxM3VlModel, MinimaxM3VlSpecificArgs,
+    Config, MiniMaxM3VisionModel, MinimaxM3ClipSpec, MinimaxM3VlModel, MinimaxM3VlSpecificArgs,
     inputs_processor::{
         IMAGE_TOKEN, OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, VIDEO_TOKEN, VISION_END_TOKEN,
         VISION_START_TOKEN,
@@ -54,11 +54,11 @@ const VOCAB: usize = 270;
 
 const HIDDEN: usize = 64;
 
-// V_HEADS=3, V_HIDDEN=48 => V_HEAD_DIM=16 => ah=2, rot_dim=12, unrotated tail pad=4.
-const V_HIDDEN: usize = 48;
+// the published head size, 80 (one the CUDA flash kernels take) => ah=13, rot_dim=78, unrotated tail pad=2.
+const V_HIDDEN: usize = 160;
 const V_INTER: usize = 96;
 const V_LAYERS: usize = 2;
-const V_HEADS: usize = 3;
+const V_HEADS: usize = 2;
 const V_PATCH: usize = 14;
 const V_TEMPORAL: usize = 2;
 const V_MERGE: usize = 2;
@@ -75,6 +75,7 @@ const PARITY_TOL: f32 = 2e-3;
 const LOGPROB_TOL: f32 = 5e-3;
 #[cfg(feature = "cuda")]
 const CUDA_LOGPROB_TOL: f32 = 1e-2;
+const CUDA_TOWER_TOL: f32 = 5e-3;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
@@ -127,14 +128,27 @@ fn build_tiny_minimax_m3_vl(
         include_str!("../../../inference-models-other/src/minimax_m3_vl/chat_template.jinja");
     std::fs::write(dir.path().join("chat_template.jinja"), template)?;
 
+    // the published file's fields
     let preproc = serde_json::json!({
+        "processor_class": "MiniMaxVLProcessor",
+        "auto_map": {
+            "AutoImageProcessor": "image_processor.MiniMaxM3VLImageProcessor",
+            "AutoProcessor": "processing_minimax.MiniMaxVLProcessor",
+            "AutoVideoProcessor": "video_processor.MiniMaxM3VLVideoProcessor",
+        },
+        "process_image_mode": "dynamic_res",
         "image_mean": OPENAI_CLIP_MEAN,
         "image_std": OPENAI_CLIP_STD,
+        "size": [672, 672],
         "patch_size": V_PATCH,
-        "merge_size": V_MERGE,
-        "temporal_patch_size": V_TEMPORAL,
-        "min_pixels": 4 * 28 * 28,
-        "max_pixels": 451_584,
+        "img_token_compression_config": {
+            "image_token_compression_threshold": 1.1,
+            "image_token_compression_method": "patch_merge",
+            "max_image_resolution": 1008,
+            "spatial_merge_size": V_MERGE,
+            "temporal_patch_size": V_TEMPORAL,
+        },
+        "add_start_end_special_tokens": true,
     });
     std::fs::write(
         dir.path().join("preprocessor_config.json"),
@@ -161,12 +175,14 @@ fn build_tiny_minimax_m3_vl(
             "num_channels": 3,
             "image_size": V_IMAGE_SIZE,
             "patch_size": V_PATCH,
-            "temporal_patch_size": V_TEMPORAL,
-            "spatial_merge_size": V_MERGE,
             "projection_dim": V_PROJECTOR_HIDDEN,
+            "position_embedding_type": "rope",
+            "rope_mode": "3d",
             "hidden_act": "gelu",
             "layer_norm_eps": V_LN_EPS,
             "rope_theta": V_ROPE_THETA,
+            "model_type": "clip_vision_model",
+            "vision_segment_max_frames": 4,
             "img_token_compression_config": {
                 "image_token_compression_method": "patch_merge",
                 "spatial_merge_size": V_MERGE,
@@ -398,6 +414,7 @@ fn minimax_m3_vl_matches_transformers_image_and_video() -> anyhow::Result<()> {
     ];
     // 4-frame video: 56x56 -> (2, 4, 4) -> t=0,1 axial RoPE active, 8 merged tokens (22 tokens total).
     // Use a fresh model instance so the eager KV cache and indexer keys start empty.
+    let vision_tensors = tensors.clone();
     let vid_model = load_raw_vl_model(tensors, &config)?;
     let f0 = synthetic_image(IMG_SIZE, IMG_SIZE, 2);
     let f1 = synthetic_image(IMG_SIZE, IMG_SIZE, 17);
@@ -454,6 +471,26 @@ fn minimax_m3_vl_matches_transformers_image_and_video() -> anyhow::Result<()> {
         run_transformers_reference("minimax_m3_vl", &payload)
     })?;
 
+    let cfg = Config::from_json(&config)?;
+    let cuda = Device::new_cuda(0).ok().map(|cuda| (cuda, CUDA_TOWER_TOL));
+    for (device, tol) in std::iter::once((Device::Cpu, PARITY_TOL)).chain(cuda) {
+        let vb = inference_quant::ShardedSafeTensors::wrap(
+            vision_tensors.clone(),
+            DType::F32,
+            device.clone(),
+        );
+        let tower = MiniMaxM3VisionModel::load(vb, &cfg)?;
+        for (key, pv, grid) in [("image", &img_pv, img_grid), ("video", &vid_pv, vid_grid)] {
+            let features = tower
+                .forward_clip(pv, grid)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let label = format!("minimax_m3_vl {key} tower on {:?}", device.location());
+            let diff = assert_max_diff(&label, &features, &py[&format!("{key}_tower")], tol)?;
+            eprintln!("{label}: max diff {diff:.3e}");
+        }
+    }
+
     let rs_img = run_raw_forward(&img_model, &img_prompt, img_pv, img_grid, false)?;
     let img_diff = assert_max_diff(
         "minimax_m3_vl image parity",
@@ -470,6 +507,40 @@ fn minimax_m3_vl_matches_transformers_image_and_video() -> anyhow::Result<()> {
         PARITY_TOL,
     )?;
     eprintln!("minimax_m3_vl parity ok: image={img_diff:.3e}, video={vid_diff:.3e}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bad_preprocessor_config_is_an_error_naming_the_file() -> anyhow::Result<()> {
+    let (hf_dir, _, _) = build_tiny_minimax_m3_vl(WEIGHT_SEED + 1)?;
+    for (file, contents) in [
+        ("preprocessor_config.json", r#"{"size": [672, 672, 3]}"#),
+        ("preprocessor_config.json", "not json"),
+        (
+            "processor_config.json",
+            r#"{"image_processor": {"size": "large"}}"#,
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        for entry in std::fs::read_dir(hf_dir.path())? {
+            let entry = entry?;
+            // processor_config.json is read when there is no preprocessor_config.json
+            if entry.file_name() != "preprocessor_config.json" {
+                std::fs::copy(entry.path(), dir.path().join(entry.file_name()))?;
+            }
+        }
+        std::fs::write(dir.path().join(file), contents)?;
+        let loaded = MultimodalModelBuilder::new(dir.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .build()
+            .await;
+        let Err(err) = loaded else {
+            anyhow::bail!("{file} with {contents} loaded");
+        };
+        let message = format!("{err:#}");
+        anyhow::ensure!(message.contains(file), "{contents}: {message}");
+    }
     Ok(())
 }
 

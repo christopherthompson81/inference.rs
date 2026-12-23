@@ -174,7 +174,7 @@ impl Gemma4BidirAttn {
             chunk: None,
         };
         let attn = Sdpa
-            .run_attention(&q, &k, &v, &mask, None, &params)?
+            .run_attention(&q, &k, &v, &mask, Some(&FlashParams::empty(false)), &params)?
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, s, self.num_q_heads * self.head_dim))?;

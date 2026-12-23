@@ -11,7 +11,7 @@ use inference_tensor::{D, Device, Result, Tensor};
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
-    attention::{AttentionMask, Sdpa, SdpaParams},
+    attention::{AttentionMask, FlashParams, Sdpa, SdpaParams},
     kv_cache::EitherCache,
     layers::{self, RmsNorm},
     media_inputs::media::place_token_features,
@@ -115,7 +115,14 @@ impl DotsOcrVisionAttn {
             chunk: None,
         };
         let attn = Sdpa
-            .run_attention(&q, &k, &v, &AttentionMask::None, None, &sdpa_params)?
+            .run_attention(
+                &q,
+                &k,
+                &v,
+                &AttentionMask::None,
+                Some(&FlashParams::empty(false)),
+                &sdpa_params,
+            )?
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, s, d))?;

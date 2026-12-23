@@ -265,7 +265,14 @@ impl BidirAttention {
             chunk: None,
         };
         let attn = Sdpa
-            .run_attention(&q, &k, &v, &AttentionMask::None, None, &params)?
+            .run_attention(
+                &q,
+                &k,
+                &v,
+                &AttentionMask::None,
+                Some(&FlashParams::empty(false)),
+                &params,
+            )?
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, s, self.num_q_heads * self.head_dim))?;

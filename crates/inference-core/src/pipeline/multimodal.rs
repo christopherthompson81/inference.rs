@@ -18,7 +18,7 @@ use crate::{
     DeviceMapSetting, LoraAdapterSpec, LoraRuntimeConfig, PagedAttentionConfig, Pipeline, Topology,
     TryIntoDType,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use either::Either;
 use inference_protocol::chat_template::BeginEndUnkPadTok;
 use inference_quant::IsqType;
@@ -28,7 +28,33 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokenizers::AddedToken;
 use tokio::sync::Mutex;
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
+
+fn read_config(path: &Path) -> Result<String> {
+    fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+/// The preprocessor and processor configs from their files' paths and contents. Some models only ship the preprocessor
+/// settings nested in `processor_config.json`.
+fn processor_configs(
+    preprocessor: Option<(&Path, &str)>,
+    processor: Option<(&Path, &str)>,
+) -> Result<(PreProcessorConfig, Option<ProcessorConfig>)> {
+    let preprocessor_config = match (preprocessor, processor) {
+        (Some((path, json)), _) => {
+            serde_json::from_str(json).with_context(|| format!("parsing {}", path.display()))?
+        }
+        (None, Some((path, json))) => PreProcessorConfig::from_processor_config_json(json)
+            .with_context(|| format!("parsing {}", path.display()))?,
+        (None, None) => PreProcessorConfig::default(),
+    };
+    let processor_config = processor
+        .map(|(path, json)| {
+            serde_json::from_str(json).with_context(|| format!("parsing {}", path.display()))
+        })
+        .transpose()?;
+    Ok((preprocessor_config, processor_config))
+}
 
 /// A loader for a multimodal (non-quantized) model.
 pub struct MultimodalLoader {
@@ -332,57 +358,34 @@ impl MultimodalLoader {
 
         // Tokenizer deserialization can briefly use far more memory than its final representation.
         let (processor, preprocessor_config, tokenizer) = {
-            let processor_config_json = match self.prepared_source.as_ref() {
-                Some(source) => source.processor_config.clone(),
-                None => paths
-                    .get_processor_config()
-                    .as_ref()
-                    .map(|f| fs::read_to_string(f).unwrap()),
+            let (mut preprocessor_config, processor_config) = match self.prepared_source.as_ref() {
+                Some(source) => processor_configs(
+                    source
+                        .preprocessor_config
+                        .as_deref()
+                        .map(|json| (Path::new("preprocessor_config.json"), json)),
+                    source
+                        .processor_config
+                        .as_deref()
+                        .map(|json| (Path::new("processor_config.json"), json)),
+                )?,
+                None => {
+                    let preprocessor = paths.get_preprocessor_config().as_deref();
+                    let processor = paths.get_processor_config().as_deref();
+                    let preprocessor_json = preprocessor.map(read_config).transpose()?;
+                    let processor_json = processor.map(read_config).transpose()?;
+                    processor_configs(
+                        preprocessor.zip(preprocessor_json.as_deref()),
+                        processor.zip(processor_json.as_deref()),
+                    )?
+                }
             };
-
-            // Some models only ship nested preprocessor settings in processor_config.json.
-            let mut preprocessor_config: PreProcessorConfig = match self.prepared_source.as_ref() {
-                Some(source) => source
-                    .preprocessor_config
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()?
-                    .unwrap_or_else(|| {
-                        processor_config_json.as_deref().map_or_else(
-                            PreProcessorConfig::default,
-                            |json| {
-                                PreProcessorConfig::from_processor_config_json(json)
-                                    .unwrap_or_default()
-                            },
-                        )
-                    }),
-                None => match paths.get_preprocessor_config().as_ref() {
-                    Some(preprocessor_config) => {
-                        serde_json::from_str(&fs::read_to_string(preprocessor_config).unwrap())
-                            .unwrap()
-                    }
-                    None => processor_config_json.as_deref().map_or_else(
-                        PreProcessorConfig::default,
-                        |json| match PreProcessorConfig::from_processor_config_json(json) {
-                            Ok(config) => config,
-                            Err(err) => {
-                                warn!(
-                                    "Failed to synthesize preprocessor config from processor_config.json: {err}"
-                                );
-                                PreProcessorConfig::default()
-                            }
-                        },
-                    ),
-                },
-            };
-            if let Some(video_config) = paths.get_video_preprocessor_config() {
-                preprocessor_config.video = Some(Box::new(serde_json::from_str(
-                    &fs::read_to_string(video_config).unwrap(),
-                )?));
+            if let Some(path) = paths.get_video_preprocessor_config() {
+                let json = read_config(path)?;
+                let config = serde_json::from_str(&json)
+                    .with_context(|| format!("parsing {}", path.display()))?;
+                preprocessor_config.video = Some(Box::new(config));
             }
-            let processor_config: Option<ProcessorConfig> = processor_config_json
-                .as_deref()
-                .map(|json| serde_json::from_str(json).unwrap());
             let loader_type = match &self.loader_type {
                 Some(loader_type) => loader_type.clone(),
                 None => AutoMultimodalLoader::loader_type(&config)?,

@@ -7,7 +7,7 @@ use inference_tensor::nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, Module};
 use inference_tensor::{D, DType, IndexOp, Result, Tensor};
 
 use crate::{
-    attention::{AttentionMask, Sdpa, SdpaParams},
+    attention::{AttentionMask, FlashParams, Sdpa, SdpaParams},
     layers::{self, Activation},
     utils::unvarbuilder::UnVarBuilder,
 };
@@ -71,7 +71,14 @@ impl VisionAttention {
             sinks: None,
             chunk: None,
         };
-        let attn = Sdpa.run_attention(&q, &k, &v, &AttentionMask::None, None, &sdpa_params)?;
+        let attn = Sdpa.run_attention(
+            &q,
+            &k,
+            &v,
+            &AttentionMask::None,
+            Some(&FlashParams::empty(false)),
+            &sdpa_params,
+        )?;
         let attn =
             attn.transpose(1, 2)?
                 .contiguous()?

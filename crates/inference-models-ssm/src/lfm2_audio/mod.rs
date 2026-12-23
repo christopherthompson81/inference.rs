@@ -15,7 +15,7 @@ use inference_tensor::{D, DType, Device, Result, Tensor};
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
-    attention::{AttentionMask, Sdpa, SdpaParams},
+    attention::{AttentionMask, FlashParams, Sdpa, SdpaParams},
     kv_cache::{EitherCache, NormalCache},
     layers::{self, RmsNorm, embedding},
     media_inputs::media::place_token_features,
@@ -157,7 +157,14 @@ impl ConformerBlock {
             chunk: None,
         };
         let attn = Sdpa
-            .run_attention(&q, &k, &v, &AttentionMask::None, None, &params)?
+            .run_attention(
+                &q,
+                &k,
+                &v,
+                &AttentionMask::None,
+                Some(&FlashParams::empty(false)),
+                &params,
+            )?
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, s, self.num_heads * self.head_dim))?;
