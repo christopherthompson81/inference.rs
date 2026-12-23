@@ -36,6 +36,13 @@ float read_val(uint idx) {
     return x32[idx];
 }
 
+float round_half_away(float x) {
+    float a = abs(x);
+    float f = floor(a);
+    float r = (a - f) >= 0.5 ? f + 1.0 : f;
+    return x < 0.0 ? -r : r;
+}
+
 void write_q8_0(uint b) {
     float v[32];
     float amax = 0.0;
@@ -51,8 +58,8 @@ void write_q8_0(uint b) {
         // ggml uses round-half-away-from-zero for Q8_0
         precise float p0 = v[2u * j] * id;
         precise float p1 = v[2u * j + 1u] * id;
-        int q0 = clamp(int(p0 >= 0.0 ? floor(p0 + 0.5) : ceil(p0 - 0.5)), -128, 127);
-        int q1 = clamp(int(p1 >= 0.0 ? floor(p1 + 0.5) : ceil(p1 - 0.5)), -128, 127);
+        int q0 = clamp(int(round_half_away(p0)), -128, 127);
+        int q1 = clamp(int(round_half_away(p1)), -128, 127);
         uint b0 = uint(q0) & 0xffu;
         uint b1 = uint(q1) & 0xffu;
         out16[o + 1u + j] = uint16_t(b0 | (b1 << 8u));
@@ -94,17 +101,22 @@ void write_q4_1(uint b) {
         vmin = min(vmin, v[j]);
         vmax = max(vmax, v[j]);
     }
-    precise float d = (vmax - vmin) / 15.0;
+    precise float range = vmax - vmin;
+    precise float d = range / 15.0;
     precise float id = d != 0.0 ? 1.0 / d : 0.0;
     uint o = b * 10u;
     out16[o] = uint16_t(f32_to_f16_bits(d));
     out16[o + 1u] = uint16_t(f32_to_f16_bits(vmin));
     uint qs[16];
     for (uint j = 0; j < 16u; ++j) {
-        precise float x0 = (v[j] - vmin) * id;
-        precise float x1 = (v[j + 16u] - vmin) * id;
-        uint xi0 = min(15u, uint(max(0.0, x0 + 0.5)));
-        uint xi1 = min(15u, uint(max(0.0, x1 + 0.5)));
+        precise float diff0 = v[j] - vmin;
+        precise float diff1 = v[j + 16u] - vmin;
+        precise float x0 = diff0 * id;
+        precise float x1 = diff1 * id;
+        precise float s0 = x0 + 0.5;
+        precise float s1 = x1 + 0.5;
+        uint xi0 = min(15u, uint(max(0.0, s0)));
+        uint xi1 = min(15u, uint(max(0.0, s1)));
         qs[j] = xi0 | (xi1 << 4u);
     }
     for (uint j = 0; j < 8u; ++j) {
@@ -152,7 +164,8 @@ void write_q5_1(uint b) {
         vmin = min(vmin, v[j]);
         vmax = max(vmax, v[j]);
     }
-    precise float d = (vmax - vmin) / 31.0;
+    precise float range = vmax - vmin;
+    precise float d = range / 31.0;
     precise float id = d != 0.0 ? 1.0 / d : 0.0;
     uint o = b * 12u;
     out16[o] = uint16_t(f32_to_f16_bits(d));
@@ -160,10 +173,14 @@ void write_q5_1(uint b) {
     uint qh = 0u;
     uint qs[16];
     for (uint j = 0; j < 16u; ++j) {
-        precise float x0 = (v[j] - vmin) * id;
-        precise float x1 = (v[j + 16u] - vmin) * id;
-        uint xi0 = min(31u, uint(max(0.0, x0 + 0.5)));
-        uint xi1 = min(31u, uint(max(0.0, x1 + 0.5)));
+        precise float diff0 = v[j] - vmin;
+        precise float diff1 = v[j + 16u] - vmin;
+        precise float x0 = diff0 * id;
+        precise float x1 = diff1 * id;
+        precise float s0 = x0 + 0.5;
+        precise float s1 = x1 + 0.5;
+        uint xi0 = min(31u, uint(max(0.0, s0)));
+        uint xi1 = min(31u, uint(max(0.0, s1)));
         qs[j] = (xi0 & 0x0fu) | ((xi1 & 0x0fu) << 4u);
         qh |= ((xi0 >> 4u) & 1u) << j;
         qh |= ((xi1 >> 4u) & 1u) << (j + 16u);

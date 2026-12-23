@@ -329,18 +329,22 @@ float q6k_sub_scale(uint base_idx, out int ls[16]) {
     float best_sumlx = sumlx;
     float best_suml2 = suml2;
     for (int is = -9; is <= 9; ++is) {
-        float t0 = -fma(0.1, float(is), 32.0) / max_v;
-        float t1 = fma(0.1, float(is), 31.0) / max_v;
+        precise float t0 = -fma(0.1, float(is), 32.0) / max_v;
+        precise float t1 = fma(0.1, float(is), 31.0) / max_v;
         for (int c = 0; c < 2; ++c) {
             float sc_try = (c == 0) ? t0 : t1;
-            float sx = 0.0;
-            float s2 = 0.0;
+            precise float sx = 0.0;
+            precise float s2 = 0.0;
             for (uint i = 0u; i < 16u; ++i) {
                 float lf = float(qx_level(sc_try, x[i]));
-                sx += w[i] * x[i] * lf;
-                s2 += w[i] * lf * lf;
+                precise float wx = w[i] * x[i];
+                precise float wl = w[i] * lf;
+                sx = sx + (wx * lf);
+                s2 = s2 + (wl * lf);
             }
-            if (s2 > 0.0 && sx * sx > best * s2) {
+            precise float lhs = sx * sx;
+            precise float rhs = best * s2;
+            if (s2 > 0.0 && lhs > rhs) {
                 for (uint i = 0u; i < 16u; ++i) ls[i] = 32 + qx_level(sc_try, x[i]);
                 scale = sx / s2;
                 best = scale * sx;
@@ -405,7 +409,7 @@ void write_q6_k(uint sb) {
         for (uint i = 0u; i < 16u; ++i) l[ib * 16u + i] = sub_l[i];
         if (abs(s) > max_abs) { max_abs = abs(s); max_scale = s; }
     }
-    float iscale = max_scale != 0.0 ? -128.0 / max_scale : 0.0;
+    precise float iscale = max_scale != 0.0 ? -128.0 / max_scale : 0.0;
     uint dh = iscale != 0.0 ? f32_to_f16_bits(1.0 / iscale) : 0u;
     float d = unpackHalf2x16(dh).x;
     int q_scales[16];
@@ -414,10 +418,11 @@ void write_q6_k(uint sb) {
         q_scales[ib] = min(q, 127);
     }
     for (uint ib = 0u; ib < 16u; ++ib) {
-        float dl = d * float(q_scales[ib]);
+        precise float dl = d * float(q_scales[ib]);
         if (dl == 0.0) continue;
         for (uint i = 0u; i < 16u; ++i) {
-            int q = nearest_int(read_val(base_x + ib * 16u + i) / dl);
+            precise float ratio = read_val(base_x + ib * 16u + i) / dl;
+            int q = nearest_int(ratio);
             l[ib * 16u + i] = clamp(q, -32, 31) + 32;
         }
     }
