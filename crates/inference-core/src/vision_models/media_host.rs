@@ -513,11 +513,11 @@ pub(crate) fn media_processor_with_placeholder(
     image_placeholder: Option<String>,
 ) -> Arc<dyn Processor + Send + Sync> {
     Arc::new(MediaProcessor {
-        user_control_tokens: &[],
         inputs: Arc::new(inputs),
         special_tokens,
         template_action,
         image_placeholder,
+        user_control_tokens: &[],
     })
 }
 

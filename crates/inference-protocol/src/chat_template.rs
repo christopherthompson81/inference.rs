@@ -330,6 +330,25 @@ impl serde_json::ser::Formatter for PythonFormatter {
     }
 }
 
+/// Turns Gemma 4's thinking on at the start of the system prompt, where its users are told to write it.
+const GEMMA_THINK: &str = "<|think|>";
+
+/// Where the system prompt that `messages` begin with opens with [`GEMMA_THINK`].
+fn typed_gemma_think(messages: &[IndexMap<String, MessageContent>]) -> Option<Range<usize>> {
+    let first = messages.first()?;
+    let Either::Left(role) = first.get("role")? else {
+        return None;
+    };
+    let text = match first.get("content")? {
+        Either::Left(text) => text.as_str(),
+        Either::Right(rows) => rows.iter().find_map(|row| row.get("text")?.as_str())?,
+    };
+    let start = text.len() - text.trim_start().len();
+    let opens =
+        matches!(role.as_str(), "system" | "developer") && text[start..].starts_with(GEMMA_THINK);
+    opens.then(|| start..start + GEMMA_THINK.len())
+}
+
 /// Check if a chat template uses Gemma 4 tool call tokens.
 fn is_gemma4_tool_template(template: &str) -> bool {
     template.contains("<|tool_call>") && template.contains("<tool_call|>")
@@ -1007,10 +1026,13 @@ pub fn render_chat_template(
     if reads_only_content_parts(&resolved_template, &tmpl) {
         string_content_to_parts(&mut messages);
     }
-    let engine_texts = messages
+    let mut engine_texts = messages
         .iter_mut()
         .map(take_engine_text)
         .collect::<Vec<_>>();
+    if is_gemma4_template && let Some(think) = typed_gemma_think(&messages) {
+        engine_texts[0].push(think);
+    }
     let mut tool_values = tools.iter().map(tool_template_value).collect::<Vec<_>>();
     if resolved_template.contains(TOKEN_BREAK_NAME) {
         for value in messages.iter_mut().flat_map(|message| message.values_mut()) {
@@ -1227,6 +1249,69 @@ mod tests {
             last = text.end;
         }
         Some(written + &prompt.text[last..])
+    }
+
+    #[test]
+    fn gemma4_takes_its_thinking_token_only_from_the_start_of_the_system_prompt() {
+        const GEMMA4: &str = "{% for m in messages %}<|turn>{{ m.role }}\n{% if m.content is string %}\
+            {{ m.content | trim }}{% else %}{{ m.content[0].text | trim }}{% endif %}<turn|>{% endfor %}\
+            {# <|tool_call> <tool_call|> #}";
+        // whether the prompt's first `<|think|>` is the template's
+        let is_token = |template: &str, messages: &[(&str, MessageContent)]| {
+            let messages = messages
+                .iter()
+                .map(|(role, content)| {
+                    IndexMap::from([
+                        ("role".to_string(), Either::Left(role.to_string())),
+                        ("content".to_string(), content.clone()),
+                    ])
+                })
+                .collect();
+            let template = ChatTemplateValue(Either::Left(template.to_string()));
+            let prompt = render_chat_template(
+                messages,
+                true,
+                None,
+                None,
+                &template,
+                None,
+                None,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            let PromptOrigin::Ranges(texts) = prompt.origin else {
+                panic!("unknown origin")
+            };
+            let at = prompt.text.find("<|think|>").unwrap();
+            !texts
+                .iter()
+                .any(|text| text.start < at + 9 && at < text.end)
+        };
+        let text = |text: &str| Either::Left(text.to_string());
+        let part = Either::Right(vec![IndexMap::from([
+            ("type".to_string(), Value::from("text")),
+            ("text".to_string(), Value::from("<|think|>Be brief.")),
+        ])]);
+        let user = ("user", text("Hi"));
+        for system in [text("<|think|>\nBe brief."), text(" <|think|>"), part] {
+            assert!(is_token(
+                GEMMA4,
+                &[("system", system.clone()), user.clone()]
+            ));
+            assert!(is_token(GEMMA4, &[("developer", system.clone())]));
+            assert!(!is_token(
+                GEMMA4,
+                &[user.clone(), ("system", system.clone())]
+            ));
+            assert!(!is_token(GEMMA4, &[("user", system.clone())]));
+            assert!(!is_token(
+                &GEMMA4.replace("tool_call", "call"),
+                &[("system", system)]
+            ));
+        }
+        let later = text("Write <|think|> to think.");
+        assert!(!is_token(GEMMA4, &[("system", later)]));
     }
 
     #[test]
