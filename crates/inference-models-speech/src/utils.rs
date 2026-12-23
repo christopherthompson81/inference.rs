@@ -3,6 +3,8 @@
 use std::io::Write;
 
 use inference_tensor::{Result, Tensor};
+use rand::Rng;
+use rand_isaac::Isaac64Rng;
 
 use super::bs1770;
 
@@ -87,4 +89,78 @@ pub fn write_pcm_as_wav<W: Write, S: Sample>(
         w.write_all(&sample.to_i16().to_le_bytes())?
     }
     Ok(())
+}
+
+/// Draws from the `top_k` likeliest (0 for all) within `top_p` of the mass; a temperature of 0 takes the likeliest.
+pub fn sample_token(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rng: &mut Isaac64Rng,
+) -> u32 {
+    let argmax = || {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(i, _)| i)
+    };
+    if temperature <= 0.0 {
+        return u32::try_from(argmax()).expect("vocab fits u32");
+    }
+    let mut ranked: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.is_finite())
+        .map(|(i, &l)| (i, l / temperature))
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    if top_k > 0 {
+        ranked.truncate(top_k);
+    }
+    let max = ranked.first().map_or(0.0, |r| r.1);
+    let mut probs: Vec<f32> = ranked.iter().map(|r| (r.1 - max).exp()).collect();
+    let total: f32 = probs.iter().sum();
+    probs.iter_mut().for_each(|p| *p /= total);
+    if top_p < 1.0 {
+        let mut mass = 0.0;
+        let keep = probs
+            .iter()
+            .position(|&p| {
+                mass += p;
+                mass >= top_p
+            })
+            .map_or(probs.len(), |i| i + 1);
+        probs.truncate(keep);
+        ranked.truncate(keep);
+        let total: f32 = probs.iter().sum();
+        probs.iter_mut().for_each(|p| *p /= total);
+    }
+    let mut draw: f32 = rng.random();
+    for (p, (i, _)) in probs.iter().zip(&ranked) {
+        draw -= p;
+        if draw <= 0.0 {
+            return u32::try_from(*i).expect("vocab fits u32");
+        }
+    }
+    u32::try_from(ranked.last().map_or_else(argmax, |r| r.0)).expect("vocab fits u32")
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::SeedableRng;
+
+    use super::*;
+
+    #[test]
+    fn greedy_and_top_k_sampling() {
+        let mut rng = Isaac64Rng::seed_from_u64(7);
+        let logits = [0.0, 5.0, 1.0, f32::NEG_INFINITY];
+        assert_eq!(sample_token(&logits, 0.0, 0, 1.0, &mut rng), 1);
+        for _ in 0..50 {
+            assert_eq!(sample_token(&logits, 1.0, 1, 1.0, &mut rng), 1);
+            assert_ne!(sample_token(&logits, 1.0, 3, 1.0, &mut rng), 3);
+        }
+    }
 }

@@ -304,6 +304,13 @@ impl EmbeddingLoader {
                 ),
                 "an embedding model's first module is its Transformer"
             );
+            anyhow::ensure!(
+                modules_config
+                    .iter()
+                    .any(|module| matches!(module, EmbeddingModulePaths::Pooling { .. }))
+                    || self.inner.pools_last_token(&config)?,
+                "this is a late-interaction model (ColBERT): it gives a vector per token, and embeddings requests return one vector an input"
+            );
         }
 
         let pools_last_token = self.prepared.is_none()

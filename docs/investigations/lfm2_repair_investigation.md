@@ -1,0 +1,215 @@
+# Repairing LiquidAI's LFM2 variants
+
+LFM2.5-Embedding, -ColBERT and -Encoder 350M, LFM2-Audio and LFM2.5-Audio 1.5B, and the d1 decision models were merged
+without a run of their published checkpoints. Each needs a tiny checkpoint in the published layout that matches the
+publisher's own code, with the likely mistakes shown to be caught, and a run of the real weights against a reference.
+
+## Run 1 - 2026-12-23 14:14
+
+**Question:** what do the published files hold, and what does our code do with them?
+
+**Command:** read the configs, safetensors headers, `modules.json` and remote code of the three bidirectional repositories
+beside `lfm2_bidirectional.rs`; the same for LFM2-Audio against the `liquid_audio` 1.3.0 wheel and `lfm2_audio/mod.rs`.
+
+**Finding, bidirectional:**
+- The depthwise kernel is `[1024, 1, 3]`; we asked for `(1024, 3)`, so nothing published loaded.
+- Embedding and ColBERT have unprefixed names, Encoder an `lfm2.` prefix; only the prefixed names were read.
+- The q and k norms of the attention were missing.
+- `intermediate_size` is 6656 and the matrices are 4608 wide: LFM2 takes two thirds, rounded up to 256.
+- A `dense_2` projection was looked for inside the model; ColBERT's projection is the `1_Dense` module beside it.
+- The audit's doubt about causal attention on CUDA is unfounded: the code passed `FlashParams::empty(false)`.
+- d1-omni has a second copy of the same trunk, a correct one, under its GGUF names.
+
+**Finding, audio:** nothing in the model matches the checkpoint. The config keys (`audio_config`, `text_config`,
+`audio_token_id`) are invented (published: `encoder`, `lfm`, `preprocessor`); the encoder is two plain convs and simplified
+blocks; the text half has no q/k norms and no convolution state; the depthformer is loaded and never called; the
+processor is the text-only one, whose inputs the decoder cannot downcast.
+
+**Implies:** delete both. One bidirectional trunk serves d1-omni and the encoders; LFM2-Audio is `lfm2::Model` behind our
+Parakeet encoder, which d1-omni's audio already runs on.
+
+## Run 2 - 2026-12-23 14:23
+
+**Question:** does a tiny checkpoint in each published bidirectional layout show the likely mistakes?
+
+**Command:** `scripts/lfm2_tiny_reference.py --remote-code <dir>`
+
+**Finding:** at first no: with attention weights of the usual size, dropping the q/k norms moved ColBERT's unit vectors by
+0.048 and causal attention by 0.166. With the attention matrices at a standard deviation of 0.4 the least visible
+mistake moves a value by 0.55 (ColBERT, largest value 0.77), 2.1 (embedding, 3.6) and 32 (masked-LM logits, 47).
+
+**Implies:** the fixtures can see causal attention, a causal or flipped convolution, missing q/k norms and the wrong RoPE
+pairing, each at least 50 times past the CUDA tolerance.
+
+## Run 3 - 2026-12-23 14:45
+
+**Question:** the same for LFM2-Audio, against `liquid_audio`, with llama.cpp's converter writing the GGUF pair.
+
+**Command:** `scripts/lfm2_audio_tiny_reference.py --package <dir> --llama <dir>`
+
+**Finding:** two encoder layers do not convert: llama.cpp maps numbered modules (`pre_encode.conv.6`, `audio_adapter.model.3`)
+only below the layer count, so the fixture has seven. The least visible mistake, a periodic Hann window, moves a
+logit by 0.75; the features' last frame (which NeMo masks and the reference feeds as zeros) by 1.5; a convolution state
+that is forgotten between decode steps by 20.
+
+**Implies:** the fixture sees the front end as well as the model.
+
+## Run 4 - 2026-12-23 14:57
+
+**Question:** do the tiny checkpoints match on the CPU and CUDA?
+
+**Command:** `scripts/local_ci.sh --tests --cuda --filter='test(/^(lfm2_bidirectional_tiny|lfm2_audio_tiny|...)::/) | ...'`
+
+**Finding:**
+- The bidirectional tests pass: masked-LM logits, ColBERT vectors, embeddings alone and batched, a Q8_0 load and its UQFF.
+- A first round failed on the fixtures alone: prompts used ids the tiny tokenizer lacks, and a chat template must be a
+  file beside the checkpoint.
+- LFM2-Audio, safetensors and GGUF, is within 1.2e-3 on the CPU and 3.1e-3 on CUDA. The 1.2e-3 is not ours: moving the
+  clip's samples by one f32 rounding moves the reference's own log-probabilities by 2.7e-3 to 3.4e-3, since a tiny
+  clip's silent bins are normalised rounding noise.
+- With paged attention, chats sent together sometimes fail: "The model failed to process the request".
+- No request reports cached prompt tokens on a second round.
+
+**Implies:** the CPU tolerance is 5e-3; the batched failure needs the engine's log.
+
+## Run 5 - 2026-12-23 15:14
+
+**Question:** do the published LFM2.5-Embedding and LFM2.5-Encoder embed as their code does?
+
+**Command:** `scripts/lfm2_embedding_parity.py <checkpoint> --dtype f32|bf16 [--cpu]`: 22 texts in ten languages, code, JSON,
+emoji and prose, 2 to 1202 tokens, alone and as one batch.
+
+**Finding:** token counts agree on every text. Lowest cosine, and the largest difference of the raw vectors as a part of
+the largest value:
+
+| model | CPU F32 | CUDA F32 | CUDA BF16 |
+| --- | --- | --- | --- |
+| Embedding | 0.9999999, 2.4e-6 | 0.9999982, 1.5e-3 | 0.9998907, 1.4e-2 |
+| Encoder (mean) | 0.9999999, 5.6e-7 | 0.9999939, 1.5e-3 | 0.9997907, 1.8e-2 |
+
+A batch gives the same figures as single requests. The Embedding model takes 512 tokens and refuses more unless
+`truncate_sequence` is set, which cuts as its tokenizer does. CUDA's difference in F32 is the flash kernels' half
+precision, as in other models.
+
+**Implies:** both work. The first try of the script compared Encoder with a reference of random weights: `AutoModel` does not
+read its `lfm2.` names, only `AutoModelForMaskedLM` does; the script checks for missing keys now.
+
+## Run 6 - 2026-12-23 15:18
+
+**Question:** why do paged LFM2-Audio chats fail when they are sent together?
+
+**Command:** the tiny test with the engine's log.
+
+**Finding:** `shape mismatch in mul, lhs: [2, 64, 3], rhs: [1, 64, 3]`, in the causal LFM2 every variant uses: `decode_conv`
+multiplied the batch's convolution state by a one-row kernel without broadcasting. Any two requests that decoded in one
+step failed, for LFM2, LFM2 MoE and LFM2-VL as well. Nothing tested a batch of them. With `broadcast_mul` the chats
+answer together as alone. The last tiny chat, whose text runs past its clip's last block, gets 96 of 105 tokens from the
+prefix cache on CUDA, with the same log-probabilities.
+
+**Implies:** the tiny audio test guards the text model's batched decoding too.
+
+## Run 7 - 2026-12-23 15:19
+
+**Question:** do the published ColBERT and masked LM match beyond their pooled output?
+
+**Command:** `scripts/lfm2_tiny_reference.py --published <dir>`, then `lfm2_encoders` with `INFERENCE_TEST_LFM2_ENCODERS` set:
+the first, middle and last row of the 22 texts.
+
+**Finding:** the masked LM's logits (largest 50.1) are within 1.7e-4 on the CPU and 0.18 on CUDA; ColBERT's vectors pass the
+same bounds, 1e-5 of the largest value on the CPU and 1e-2 on CUDA.
+
+**Implies:** both encoders compute what their code does. ColBERT stays unlisted: an embeddings response has room for one
+vector an input, so the load refuses it and says so.
+
+## Run 8 - 2026-12-23 15:32
+
+**Question:** do LFM2.5-Audio and LFM2-Audio transcribe and answer as `liquid_audio` does?
+
+**Command:** `scripts/lfm2_audio_parity.py <checkpoint> <clips> --package <dir>`: five conversational clips of 2 to 28 s, one of
+them with added noise, a read clip, each transcribed and asked about, a chat of two clips, a text chat; greedy, 64
+tokens, the 20 highest log-probabilities of each step; alone, then all at once.
+
+**Finding:** in F32 on CUDA every token of every answer agrees, and every prompt length. The largest difference of a
+log-probability is 0.008 for LFM2.5-Audio and 0.006 for LFM2-Audio. In BF16 it is 0.21 and 0.45, and for LFM2.5-Audio's
+Q8_0 text with the F16 projector 0.41, all against the F32 reference; a few answers part at a near tie.
+
+The one difference was a 44.1 kHz clip: the reference resamples with torchaudio's default filter. Given the same clip
+through three sharper resamplers (a 64-tap window, a Kaiser window, soxr) the reference writes what we write.
+
+**Implies:** both releases work, from safetensors and GGUF. The script now gives both sides the same 16 kHz file.
+
+## Run 9 - 2026-12-23 15:47
+
+**Question:** does LFM2.5-Audio hold on the CPU, on a long clip and on a warm prefix cache?
+
+**Command:** `scripts/lfm2_audio_parity.py` again with a 75 s clip added (957 prompt tokens, 160 answer tokens), then with `--cpu`
+and 24 tokens; a chat sent twice to a running server.
+
+**Finding:** F32 on CUDA: the long answer agrees token for token, off by at most 0.008. F32 on the CPU: all 32 answers agree,
+alone and together, off by at most 0.011. A repeated chat gets 128 of 160 prompt tokens (text) and 192 of 223 (a clip and a long
+text) from the prefix cache, with the same answers. Sent all at once, the script's chats show no cached tokens: its server
+keeps 8192 tokens of K/V, which they evict.
+
+**Implies:** done. The script sends one chat twice in a row now, so the warm cache is part of it.
+
+## Run 10 - 2026-12-23 16:00
+
+**Question:** do d1-omni-600M and d1-3B still answer from their published GGUF pairs?
+
+**Command:** `scripts/decision_parity.py <model> <mmproj>` on both Q8_0 pairs, F32 for d1-omni: four states, two images, for d1-omni
+two clips; then text states of 12 to 29 repeats of a passage on both engines, each on the CPU and on CUDA.
+
+**Finding:** both load and answer, and every prompt's token count agrees. d1-3B is within 0.014 of llama.cpp. d1-omni is within
+0.054, against 0.018 recorded when it was added, so the sweep measured what the Q8_0 file's own noise is. Mean and largest
+difference over the 18 texts, mostly in the severity score, which runs from 0 to 2:
+
+| pair | mean | largest |
+| --- | --- | --- |
+| llama.cpp CUDA, llama.cpp CPU | 0.030 | 0.055 |
+| llama.cpp CUDA, ours CUDA | 0.036 | 0.097 |
+| llama.cpp CPU, ours CPU | 0.042 | 0.139 |
+| ours CUDA, ours CPU | 0.053 | 0.131 |
+
+**Implies:** llama.cpp's two backends are nearly as far apart as the engines are, but our CPU is the furthest of the four, so Q8_0
+cannot say whether more than noise is left. The BF16 pair can. Confidences jump where two options tie, so the script leaves them
+out.
+
+## Run 11 - 2026-12-23 16:05
+
+**Question:** do the engines agree on d1-omni without Q8_0's rounding?
+
+**Command:** the eight requests of Run 10 on the published BF16 pair, both engines on the CPU and on CUDA, ours in F32.
+
+**Finding:** ours on CUDA and on the CPU are within 0.0016 of each other, and both within 0.010 of llama.cpp on CUDA and 0.019 of it on
+the CPU; llama.cpp's two backends are 0.025 apart. With `--dtype auto` (BF16) ours moves by up to 0.063.
+
+**Implies:** Run 10's spread is Q8_0's rounding, which this small model feels. Nothing to fix; both d1 models stay as they were.
+
+## Run 12 - 2026-12-23 16:20
+
+**Question:** can LFM2.5-Audio speak through `/v1/audio/speech`, on the layers the encoders already use?
+
+**Command:** `scripts/lfm2_audio_speech_reference.py` on the tiny checkpoint, then `speech_is_what_the_published_code_says`; the same
+script with `--published <checkpoint>`, then `lfm2_published` with `INFERENCE_TEST_LFM2_AUDIO` set.
+
+**Finding:** the depthformer is LFM2's attention layer with q, k and v fused and RoPE over adjacent pairs, and the detokenizer is an
+LFM2 whose attention reads 30 positions back, so the bidirectional trunk with a causal mode runs both. On the tiny checkpoint 10
+greedy frames and the samples of 10 and 100 frames agree, on the CPU and on CUDA. A rotation left out changes 0.31 of the codes, a
+norm left out 0.26; attention past the window moves a sample by 0.77 of the largest, a centred spectrogram by 1.33.
+
+On the published weights, four sentences in the four voices (25, 65, 150 and 10 frames): in F32 every greedy code agrees on the CPU
+and on CUDA, and the samples stay within 1e-2 of the largest.
+
+**Implies:** the port is exact. LFM2-Audio's own codes need Mimi, which is not here, so it only chats.
+
+## Run 13 - 2026-12-23 16:32
+
+**Question:** is sampled speech from the server intelligible, and how fast is it?
+
+**Command:** `inference serve speech -m <checkpoint>`, one sentence in each voice at the default sampling, then each clip transcribed by the
+same checkpoint loaded to chat.
+
+**Finding:** all four transcripts are the sentence, but for British spelling. On an RTX 3090 (BF16) about 5 s of audio takes 0.9 s.
+On an i7-10700K, with other work running, 20 to 38 s: the time is in F32 dot products over the weights, about 6.7 GB a frame.
+
+**Implies:** usable on a GPU. An unknown voice is refused with the four names.

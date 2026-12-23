@@ -681,7 +681,6 @@ impl SupportedArch for MultimodalLoaderType {
         !matches!(
             self,
             Self::BailingMoeV3Vl
-                | Self::Lfm2Audio
                 | Self::DotsOcr
                 | Self::InternVl
                 | Self::JanusPro
@@ -1131,7 +1130,7 @@ impl SupportedArch for MultimodalLoaderType {
 
 impl SupportedArch for EmbeddingLoaderType {
     fn is_listed(&self) -> bool {
-        !matches!(self, Self::EmbeddingGemma2 | Self::Lfm2Bidirectional)
+        !matches!(self, Self::EmbeddingGemma2)
     }
 
     fn arch_metadata(&self) -> ArchMetadata {
@@ -1194,11 +1193,10 @@ impl SupportedArch for EmbeddingLoaderType {
                 examples: &[ex!("LiquidAI/d1-omni-600M-GGUF")],
             },
             Self::Lfm2Bidirectional => ArchMetadata {
-                families: &["LFM2.5-Embedding", "LFM2.5-ColBERT", "LFM2.5-Encoder"],
+                families: &["LFM2.5-Embedding", "LFM2.5-Encoder"],
                 modalities: &[Embedding],
                 examples: &[
                     ex!("LiquidAI/LFM2.5-Embedding-350M", "LFM2.5-Embedding-350M"),
-                    ex!("LiquidAI/LFM2.5-ColBERT-350M", "LFM2.5-ColBERT-350M"),
                     ex!("LiquidAI/LFM2.5-Encoder-350M", "LFM2.5-Encoder-350M"),
                 ],
             },
@@ -1344,6 +1342,11 @@ impl SupportedArch for SpeechLoaderType {
                 families: &["Chatterbox"],
                 modalities: &[Text, Audio],
                 examples: &[ex!("ResembleAI/chatterbox")],
+            },
+            Self::Lfm2Audio => ArchMetadata {
+                families: &["LFM2.5-Audio"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("LiquidAI/LFM2.5-Audio-1.5B")],
             },
         }
     }

@@ -1513,6 +1513,10 @@ impl GGUFLoader {
         if has_vision {
             crate::gguf::lfm2_vl_bindings::bind_lfm2_vl_vision(&archive, &mut bindings)?;
         }
+        let has_audio = archive.tensors().contains_key(D1_OMNI_AUDIO_CONV_TENSOR);
+        if has_audio {
+            crate::gguf::lfm2_audio_bindings::bind_lfm2_audio_encoder(&archive, &mut bindings)?;
+        }
         let mut source = self.prepare_source(
             &archive,
             &bindings,
@@ -1521,7 +1525,6 @@ impl GGUFLoader {
             config,
             RopePairing::HalfSplit,
         )?;
-        let has_audio = archive.tensors().contains_key(D1_OMNI_AUDIO_CONV_TENSOR);
         if has_vision || has_audio {
             source.label_decision = source.label_decision.map(|decision| {
                 let mut decision = (*decision).clone();

@@ -44,7 +44,6 @@ inference_nn::json_config!(
     jamba::Config,
     lfm2::Config,
     lfm2_audio::Lfm2AudioConfig,
-    lfm2_bidirectional::Lfm2BidirectionalConfig,
     lfm2_vl::config::Config,
     mamba::Config,
     mamba2::Config,

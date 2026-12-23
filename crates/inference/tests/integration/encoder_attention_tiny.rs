@@ -14,11 +14,9 @@ use inference_models_other::step3p5::vision::StepVisionModel;
 use inference_models_phi::phi4_vision::vision::Siglip2NaflexVisionModel;
 use inference_models_qwen::dots::ocr::DotsOcrVisionModel;
 use inference_models_qwen::minicpm_v::vision::MiniCpmV4VisionModel;
-use inference_models_ssm::lfm2_audio::Lfm2AudioModel;
-use inference_models_ssm::lfm2_bidirectional::Lfm2BidirectionalModel;
-use inference_nn::attention::{FlashParams, flash_backend_supports_dense_sdpa};
+use inference_nn::attention::flash_backend_supports_dense_sdpa;
 use inference_nn::device_map::DummyDeviceMapper;
-use inference_nn::model::{ModelForwardContext, NormalLoadingMetadata};
+use inference_nn::model::NormalLoadingMetadata;
 use inference_nn::paged_attention::AttentionImplementation;
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder, TensorShapes};
 use inference_tensor::nn::{Init, var_builder::SimpleBackend};
@@ -38,7 +36,6 @@ const IMAGE: usize = 56;
 const MELS: usize = 8;
 const FRAMES: usize = 32;
 const VOCAB: usize = 64;
-const AUDIO_TOKEN: u32 = 60;
 const WEIGHT_STD: f32 = 0.1;
 // the f16 kernels are within 2e-3 of the largest value; causal attention is off by at least ten times this
 const REL_TOL: f32 = 5e-3;
@@ -176,26 +173,6 @@ fn minicpm_v(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
     Ok(MiniCpmV4VisionModel::new(&cfg, TEXT_HIDDEN, vb)?.forward(&image(dev)?)?)
 }
 
-fn lfm2_bidirectional(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
-    let cfg = config(json!({
-        "vocab_size": VOCAB,
-        "hidden_size": HIDDEN,
-        "intermediate_size": INTERMEDIATE,
-        "num_hidden_layers": 2,
-        "num_attention_heads": HEADS,
-        "num_key_value_heads": 1,
-        "layer_types": ["conv", "full_attention"],
-        "max_position_embeddings": 64,
-    }))?;
-    let model = Lfm2BidirectionalModel::new(
-        &cfg,
-        vb,
-        loading_metadata(dev),
-        AttentionImplementation::Eager,
-    )?;
-    Ok(model.forward(&token_ids(dev)?)?)
-}
-
 fn embedding_gemma2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
     let cfg = config(json!({
         "text_config": {
@@ -220,44 +197,9 @@ fn embedding_gemma2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tenso
     Ok(model.forward(&token_ids(dev)?)?)
 }
 
-fn lfm2_audio(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
-    let cfg = config(json!({
-        "audio_token_id": AUDIO_TOKEN,
-        "audio_config": {
-            "n_mels": MELS,
-            "d_model": HIDDEN,
-            "intermediate_size": INTERMEDIATE,
-            "num_hidden_layers": 2,
-            "num_attention_heads": HEADS,
-        },
-        "text_config": {
-            "vocab_size": VOCAB,
-            "hidden_size": TEXT_HIDDEN,
-            "intermediate_size": TEXT_HIDDEN,
-            "num_hidden_layers": 1,
-            "num_attention_heads": HEADS,
-            "layer_types": ["conv"],
-            "max_position_embeddings": 64,
-        }
-    }))?;
-    let model = Lfm2AudioModel::new(
-        &cfg,
-        vb,
-        loading_metadata(dev),
-        AttentionImplementation::Eager,
-    )?;
-    // two stride-2 convs leave a token for every four frames; the first is read so later ones must reach it
-    let ids = vec![AUDIO_TOKEN; FRAMES / 4];
-    let ids = Tensor::from_vec(ids, (1, FRAMES / 4), dev)?;
-    let flash_params = FlashParams::empty(true);
-    let mut ctx = ModelForwardContext::new(&[0], &[(0, 1)], &[0], None, &flash_params);
-    let mel = random_input(&[1, MELS, FRAMES], dev)?;
-    Ok(model.forward(&ids, Some(mel), &mut ctx)?)
-}
-
 type Encoder = fn(ShardedVarBuilder, &Device) -> anyhow::Result<Tensor>;
 
-const ENCODERS: [(&str, Encoder); 11] = [
+const ENCODERS: [(&str, Encoder); 9] = [
     ("internvl", internvl),
     ("hunyuan_vl", hunyuan_vl),
     ("mimo_vision", mimo_vision),
@@ -266,9 +208,7 @@ const ENCODERS: [(&str, Encoder); 11] = [
     ("phi4_vision", phi4_vision),
     ("dots_ocr", dots_ocr),
     ("minicpm_v", minicpm_v),
-    ("lfm2_bidirectional", lfm2_bidirectional),
     ("embedding_gemma2", embedding_gemma2),
-    ("lfm2_audio", lfm2_audio),
 ];
 
 fn encode(encoder: Encoder, device: &Device) -> anyhow::Result<Vec<f32>> {

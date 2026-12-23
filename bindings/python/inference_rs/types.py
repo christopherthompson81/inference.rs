@@ -502,6 +502,7 @@ class SpeechLoaderType(str, Enum):
     POCKET_TTS = "pocket_tts"
     OMNIVOICE = "omnivoice"
     CHATTERBOX = "chatterbox"
+    LFM2_AUDIO = "lfm2_audio"
 
 
 class SplatImageMode(str, Enum):

@@ -1,13 +1,30 @@
 use super::*;
 
-use crate::lfm2_audio::{Lfm2AudioConfig, Lfm2AudioModel};
+use crate::lfm2_audio::{Lfm2AudioConfig, Lfm2AudioModel, inputs_processor::AUDIO_TOKEN};
 
-/// `MultimodalModelLoader` for LiquidAI LFM2-Audio (`Lfm2AudioForConditionalGeneration`).
+const TEXT_LAYER_INDEX_PATTERN: &str = r"^lfm\.layers\.(\d+)\.";
+// the longest clip the encoder's activations are budgeted for, in its frames of 80 ms
+const MAX_CLIP_FRAMES: usize = 30 * 1000 / 80;
+
+/// `MultimodalLoader` for LiquidAI's LFM2-Audio and LFM2.5-Audio (`Lfm2AudioForConditionalGeneration`).
 pub struct Lfm2AudioLoader;
 
 pub struct Lfm2AudioPrefixer;
 
-impl MultimodalPromptPrefixer for Lfm2AudioPrefixer {}
+impl MultimodalPromptPrefixer for Lfm2AudioPrefixer {
+    // the chat template renders a message's text only
+    fn prefix_audio(&self, audio_indexes: Vec<usize>, prompt: &str) -> String {
+        format!("{}{prompt}", AUDIO_TOKEN.repeat(audio_indexes.len()))
+    }
+}
+
+impl Lfm2AudioLoader {
+    fn text_config(config: &str) -> Result<String> {
+        Ok(serde_json::to_string(
+            &Lfm2AudioConfig::from_json(config)?.lfm,
+        )?)
+    }
+}
 
 impl MultimodalModelLoader for Lfm2AudioLoader {
     fn load(
@@ -17,51 +34,53 @@ impl MultimodalModelLoader for Lfm2AudioLoader {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn MultimodalModel + Send + Sync>> {
-        let cfg = Lfm2AudioConfig::from_json(config)?;
         Ok(Box::new(Lfm2AudioModel::new(
-            &cfg,
+            &Lfm2AudioConfig::from_json(config)?,
             vb,
+            self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
             attention_mechanism,
         )?))
     }
-
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(Lfm2AudioConfig::from_json(config)?))
     }
-
     fn supports_paged_attention(&self, _config: &str) -> bool {
-        false
-    }
-
-    fn supports_encoder_cache(&self, _config: &str) -> bool {
         true
     }
-
     fn supports_prefix_cacher(&self, _config: &str) -> bool {
         true
     }
-
     fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
         Arc::new(Lfm2AudioPrefixer)
     }
-
     fn modalities(&self, _config: &str) -> Result<Modalities> {
         Ok(Modalities {
             input: vec![SupportedModality::Text, SupportedModality::Audio],
             output: vec![SupportedModality::Text],
         })
     }
+    fn get_device_for_tensor(
+        &self,
+        config: &str,
+        _mapper: &dyn DeviceMapper,
+        loading_isq: bool,
+    ) -> Result<Arc<dyn Fn(String) -> DeviceForLoadTensor + Send + Sync + 'static>> {
+        layer_indexed_device(
+            TEXT_LAYER_INDEX_PATTERN,
+            self.num_layers(config)?,
+            loading_isq,
+        )
+    }
 }
 
 impl IsqModelLoader for Lfm2AudioLoader {
     fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
-        isq_regexes(&[r"^lfm\.embed_tokens\.weight$", r"^lm_head\.(weight|bias)$"])
+        isq_regexes(&[r"^lfm\.embed_tokens\.weight$"])
     }
 
     fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
         isq_regexes(&[
-            r"^lm_head\.(weight|bias)$",
             r"^lfm\.layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|out_proj)\.weight$",
             r"^lfm\.layers\.(\d+)\.conv\.(in_proj|out_proj)\.weight$",
             r"^lfm\.layers\.(\d+)\.feed_forward\.(w1|w2|w3)\.weight$",
@@ -82,31 +101,32 @@ impl DeviceMappedModelLoader for Lfm2AudioLoader {
         let AutoDeviceMapParams::Multimodal {
             max_seq_len,
             max_batch_size,
-            ..
-        } = params
-        else {
-            anyhow::bail!("Expected multimodal AutoDeviceMapParams for this model!")
-        };
-        let cfg = Lfm2AudioConfig::from_json(config)?;
-        let seq = *max_seq_len.min(&ATTENTION_CHUNK_SIZE);
-        Ok(max_batch_size * cfg.text_config.num_attention_heads * seq * seq)
-    }
-
-    fn non_mapped_max_act_size_elems(
-        &self,
-        _config: &str,
-        params: &AutoDeviceMapParams,
-    ) -> Result<usize> {
-        let AutoDeviceMapParams::Multimodal {
-            max_batch_size,
-            max_image_shape,
             max_num_images,
             ..
         } = params
         else {
             anyhow::bail!("Expected multimodal AutoDeviceMapParams for this model!")
         };
-        Ok(max_batch_size * max_num_images * max_image_shape.0 * max_image_shape.1)
+        let cfg = Lfm2AudioConfig::from_json(config)?;
+        let seq_len =
+            max_seq_len.min(&ATTENTION_CHUNK_SIZE) + MAX_CLIP_FRAMES * max_num_images.max(&1);
+        Ok(max_batch_size * cfg.lfm.num_attention_heads * seq_len * seq_len)
+    }
+
+    fn non_mapped_max_act_size_elems(
+        &self,
+        config: &str,
+        params: &AutoDeviceMapParams,
+    ) -> Result<usize> {
+        let AutoDeviceMapParams::Multimodal { max_batch_size, .. } = params else {
+            anyhow::bail!("Expected multimodal AutoDeviceMapParams for this model!")
+        };
+        let encoder = Lfm2AudioConfig::from_json(config)?.encoder;
+        // the first subsampling conv's output, at half the mel's rate and bins, outgrows the attention scores
+        let mel_frames = MAX_CLIP_FRAMES * encoder.subsampling_factor;
+        let subsampling = encoder.subsampling_conv_channels * mel_frames * encoder.feat_in / 4;
+        let attention = encoder.n_heads * MAX_CLIP_FRAMES * 2 * MAX_CLIP_FRAMES;
+        Ok(max_batch_size * subsampling.max(attention))
     }
 
     fn non_mapped_size_in_bytes(
@@ -118,21 +138,27 @@ impl DeviceMappedModelLoader for Lfm2AudioLoader {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
         let cfg = Lfm2AudioConfig::from_json(config)?;
-        let t = &cfg.text_config;
-        let ends = standard_non_mapped_size_in_bytes(
-            LanguageModelEnds {
-                hidden_size: t.hidden_size,
-                vocab_size: t.vocab_size,
-                tie_word_embeddings: t.tie_word_embeddings,
-            },
+        let text = &cfg.lfm;
+        let (embed_pack, _) = super::language_model_pack_factors(
             quantization,
+            "lfm.embed_tokens.weight",
+            "lfm.embed_tokens.weight",
+            true,
             dtype,
             weight_pack_factor,
         )?;
-        let a = &cfg.audio_config;
-        let enc_elems =
-            a.num_hidden_layers * (4 * a.d_model * a.d_model + 2 * a.d_model * a.intermediate_size);
-        Ok(ends + enc_elems / weight_pack_factor * dtype.size_in_bytes())
+        let text_bytes = (text.hidden_size * text.vocab_size / embed_pack + text.hidden_size)
+            * dtype.size_in_bytes();
+        let e = &cfg.encoder;
+        let h = e.d_model;
+        // two feed-forwards, q/k/v/o and the position projection, the conv module's 2h and h pointwise and depthwise
+        let layer = 4 * h * h * e.ff_expansion_factor + 8 * h * h + h * e.conv_kernel_size;
+        let channels = e.subsampling_conv_channels;
+        let subsampling = 2 * channels * channels + channels * e.feat_in / e.subsampling_factor * h;
+        let adapter = (h + text.hidden_size) * text.hidden_size;
+        // the tower stays in f32
+        let tower = (e.n_layers * layer + subsampling + adapter) * DType::F32.size_in_bytes();
+        Ok(text_bytes + tower)
     }
 
     fn layer_sizes_in_bytes(
@@ -140,42 +166,25 @@ impl DeviceMappedModelLoader for Lfm2AudioLoader {
         config: &str,
         dtype: DType,
         weight_pack_factor: inference_quant::PackFactor,
-        _matformer_config: Option<&MatformerSliceConfig>,
+        matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
-        let t = &Lfm2AudioConfig::from_json(config)?.text_config;
-        let mut sizes = Vec::with_capacity(t.num_hidden_layers);
-        for i in 0..t.num_hidden_layers {
-            let mixer = if t.is_conv_layer(i) {
-                4 * t.hidden_size * t.hidden_size
-            } else {
-                let q = t.num_attention_heads * t.head_dim();
-                let kv = t.kv_heads() * t.head_dim();
-                t.hidden_size * (q + 2 * kv) + q * t.hidden_size
-            };
-            let mlp = 3 * t.hidden_size * t.intermediate_size;
-            sizes.push((mixer + mlp) / weight_pack_factor * dtype.size_in_bytes());
-        }
-        Ok(sizes)
+        Lfm2Loader.layer_sizes_in_bytes(
+            &Self::text_config(config)?,
+            dtype,
+            weight_pack_factor,
+            matformer_config,
+        )
     }
 
     fn num_layers(&self, config: &str) -> Result<usize> {
-        Ok(Lfm2AudioConfig::from_json(config)?
-            .text_config
-            .num_hidden_layers)
+        Ok(Lfm2AudioConfig::from_json(config)?.lfm.num_hidden_layers)
+    }
+
+    fn non_mapped_sub_models(&self) -> Option<Vec<NonMappedSubModel>> {
+        Some(vec![NonMappedSubModel::Audio])
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
-        let t = &Lfm2AudioConfig::from_json(config)?.text_config;
-        Ok(Box::new(ModelConfigMetadata {
-            max_seq_len: t.max_position_embeddings,
-            num_layers: t.num_hidden_layers,
-            hidden_size: t.hidden_size,
-            num_kv_heads: t.kv_heads(),
-            num_attn_heads: t.num_attention_heads,
-            sliding_window: None,
-            k_head_dim: t.head_dim(),
-            v_head_dim: t.head_dim(),
-            kv_cache_layout: inference_nn::paged_attention::KvCacheLayout::Standard,
-        }))
+        Lfm2Loader.model_config(&Self::text_config(config)?)
     }
 }

@@ -1214,3 +1214,33 @@ curl http://localhost:1234/v1/audio/speech \
   }" \
   --output cloned.wav
 ```
+
+## LFM2.5-Audio: text to speech
+
+LFM2.5-Audio loads as a chat model that [hears audio](/guides/models/model-family-notes/#lfm2-and-lfm25). Named as a
+speech model it speaks instead:
+
+```bash
+inference serve speech -m LiquidAI/LFM2.5-Audio-1.5B
+```
+
+```bash
+curl http://localhost:1234/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "input": "The quick brown fox jumps over the lazy dog.",
+    "voice": "UK female",
+    "seed": 7,
+    "response_format": "wav"
+  }' \
+  --output out.wav
+```
+
+`voice` is one of the four the model was trained on: `US male` (the default), `US female`, `UK male` and `UK female`;
+`uk_female` reads the same. `seed` repeats a request's audio. It takes no `instructions`, `phonemes` or
+`reference_audio`. The spec's `generation` sets `temperature` (0.8), `top_k` (64) and `max_tokens` (in 80 ms frames).
+
+It loads from safetensors. A sentence takes about a fifth of its length to speak on an RTX 3090, and several times its length on
+a desktop CPU. One load either chats or speaks: chat answers are text, without the audio the model can
+interleave with them. LFM2-Audio, the release before, needs a codec that is not implemented and only chats.
