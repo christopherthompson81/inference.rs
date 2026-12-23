@@ -35,7 +35,10 @@ use crate::{
         HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, RecurrentLayerConfig,
     },
     layers::masker::PastKvLenCache,
-    layers::{CausalMasker, PlainMlp, RmsNorm, RotaryEmbedding, embedding_with_legacy_tied_uqff},
+    layers::{
+        CausalMasker, FusedGateUpMlp, PlainMlp, RmsNorm, RotaryEmbedding,
+        embedding_with_legacy_tied_uqff,
+    },
     moe::{ExpertProjNames, MoEExperts, MoEExpertsConfig},
     paged_attention::{
         AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
@@ -211,6 +214,10 @@ pub struct Config {
     /// Mamba 1's selection projections in place of Mamba-2's (Mamba, Falcon-Mamba): the heads are its channels.
     #[serde(default)]
     pub mamba1: Option<Mamba1Spec>,
+    /// PLaMo 2's attention: one `qkv_proj`, its q and k RMS-normed with this epsilon under `q_weight` and `k_weight`,
+    /// which each head has its own of.
+    #[serde(default)]
+    pub head_qk_norm: Option<f64>,
 }
 
 /// Mamba 1's mixer: `x_proj` to dt (`dt_rank` wide), B and C after the conv, `dt_proj` back to the channels, and A
@@ -219,6 +226,9 @@ pub struct Config {
 pub struct Mamba1Spec {
     pub dt_rank: usize,
     pub dt_b_c_norm: Option<DtBcNorm>,
+    /// PLaMo 2: dt, A and D per head as in Mamba-2, `bcdt_proj` in place of `x_proj`, each head's z and x together.
+    #[serde(default)]
+    pub per_head: bool,
 }
 
 /// Mamba 1's RMSNorms over dt, B and C: Falcon-Mamba's without weights, Jamba's `dt_layernorm`, `b_layernorm` and
@@ -229,7 +239,32 @@ pub struct DtBcNorm {
     pub weighted: bool,
 }
 
-const DT_B_C_NORMS: [&str; 3] = ["dt_layernorm", "b_layernorm", "c_layernorm"];
+const DT_B_C_NORMS: [&str; 3] = [
+    "dt_layernorm.weight",
+    "b_layernorm.weight",
+    "c_layernorm.weight",
+];
+const PER_HEAD_DT_B_C_NORMS: [&str; 3] = ["dt_norm_weight", "B_norm_weight", "C_norm_weight"];
+const X_PROJ: &str = "x_proj";
+const PER_HEAD_X_PROJ: &str = "bcdt_proj";
+
+impl Mamba1Spec {
+    fn x_proj(&self) -> &'static str {
+        if self.per_head {
+            PER_HEAD_X_PROJ
+        } else {
+            X_PROJ
+        }
+    }
+
+    fn norms(&self) -> [&'static str; 3] {
+        if self.per_head {
+            PER_HEAD_DT_B_C_NORMS
+        } else {
+            DT_B_C_NORMS
+        }
+    }
+}
 
 /// Falcon-H1's muP multipliers on the activations of a parallel block's attention, Mamba and MLP.
 #[derive(Debug, Clone, inference_json::FromJson, Serialize)]
@@ -1001,8 +1036,9 @@ fn packed_mamba_ranges(shape: PackedMambaShape, query_lens: &[usize]) -> Result<
     packed_mamba_query_ranges(shape.physical_batch, shape.physical_tokens, query_lens)
 }
 
+// `ln(1 + e^x)`, written so that a large `x` does not overflow
 fn softplus(x: &Tensor) -> Result<Tensor> {
-    (Tensor::ones_like(x)? + x.exp()?)?.log()
+    x.relu()? + (x.abs()?.neg()?.exp()? + 1.0)?.log()?
 }
 
 fn create_mamba_cache(
@@ -1136,10 +1172,9 @@ impl ScanConstants {
 struct Selection {
     x_proj: Arc<dyn QuantMethod>,
     dt_proj: Arc<dyn QuantMethod>,
-    dt_rank: usize,
+    spec: Mamba1Spec,
     // the RMSNorms over dt, B and C (Falcon-Mamba's with unit weights)
     norm: Option<[RmsNorm; 3]>,
-    weighted_norm: bool,
 }
 
 impl Selection {
@@ -1149,9 +1184,15 @@ impl Selection {
         let x = if flat { x.unsqueeze(1)? } else { x.clone() };
         let params = self.x_proj.forward(&x)?;
         let last = inference_tensor::D::Minus1;
-        let mut dt = params.narrow(last, 0, self.dt_rank)?;
-        let mut b = params.narrow(last, self.dt_rank, d_state)?;
-        let mut c = params.narrow(last, self.dt_rank + d_state, d_state)?;
+        let rank = self.spec.dt_rank;
+        let [dt_at, b_at] = if self.spec.per_head {
+            [2 * d_state, 0]
+        } else {
+            [0, rank]
+        };
+        let mut dt = params.narrow(last, dt_at, rank)?;
+        let mut b = params.narrow(last, b_at, d_state)?;
+        let mut c = params.narrow(last, b_at + d_state, d_state)?;
         if let Some([dt_norm, b_norm, c_norm]) = &self.norm {
             // the norm kernel sums its squares in f32, as transformers runs them
             dt = dt_norm.forward(&dt.contiguous()?)?;
@@ -1270,28 +1311,30 @@ impl MambaLayer {
                         spec.dt_rank + 2 * ssm_state_size,
                         &cfg.quantization_config,
                         false,
-                        projection_vb("x_proj"),
+                        projection_vb(spec.x_proj()),
                     )?,
                     dt_proj: ReplicatedLayer::new(
                         spec.dt_rank,
-                        intermediate_size,
+                        // Mamba 1's heads are its channels
+                        num_heads,
                         &cfg.quantization_config,
-                        true,
+                        !spec.per_head,
                         projection_vb("dt_proj"),
                     )?,
-                    dt_rank: spec.dt_rank,
+                    spec: spec.clone(),
                     norm: spec
                         .dt_b_c_norm
                         .as_ref()
                         .map(|norm| -> Result<[RmsNorm; 3]> {
                             let make = |name: &str, n: usize| {
-                                if norm.weighted {
-                                    RmsNorm::new(n, norm.eps, projection_vb(name))
+                                let weight = if norm.weighted {
+                                    vb.clone().set_device(device.clone()).get(n, name)?
                                 } else {
-                                    RmsNorm::from_w(Tensor::ones(n, vb.dtype(), device)?, norm.eps)
-                                }
+                                    Tensor::ones(n, vb.dtype(), device)?
+                                };
+                                RmsNorm::from_w(weight, norm.eps)
                             };
-                            let [dt, b, c] = DT_B_C_NORMS;
+                            let [dt, b, c] = spec.norms();
                             Ok([
                                 make(dt, spec.dt_rank)?,
                                 make(b, ssm_state_size)?,
@@ -1299,16 +1342,15 @@ impl MambaLayer {
                             ])
                         })
                         .transpose()?,
-                    weighted_norm: spec.dt_b_c_norm.as_ref().is_some_and(|norm| norm.weighted),
                 })
             })
             .transpose()?;
         let (mut dt_bias, mut a_log) = match &selection {
-            Some(_) => (
+            Some(selection) if !selection.spec.per_head => (
                 Tensor::zeros(intermediate_size, DType::F32, vb.device())?,
                 params.get((num_heads, ssm_state_size), "A_log")?,
             ),
-            None => (
+            _ => (
                 params.get(num_heads, "dt_bias")?,
                 params.get(num_heads, "A_log")?,
             ),
@@ -1404,12 +1446,38 @@ impl MambaLayer {
                     &gate.to_dtype(DType::F32)?,
                 )?)?,
         };
-        scale_tensor(self.out_proj.forward(&y.to_dtype(dtype)?)?, self.out_scale)
+        if !self.per_head_selection() {
+            return scale_tensor(self.out_proj.forward(&y.to_dtype(dtype)?)?, self.out_scale);
+        }
+        // PLaMo 2 norms after `out_proj` alone; what goes in passes the f16 block scales of int8 activations
+        let largest = y
+            .abs()?
+            .max_keepdim(inference_tensor::D::Minus1)?
+            .clamp(f32::MIN_POSITIVE, f32::MAX)?;
+        let y = y.broadcast_div(&largest)?.to_dtype(dtype)?;
+        self.out_proj
+            .forward(&y)?
+            .broadcast_mul(&largest.to_dtype(dtype)?)
+    }
+
+    fn per_head_selection(&self) -> bool {
+        self.selection.as_ref().is_some_and(|s| s.spec.per_head)
     }
 
     fn projected_parts(&self, x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
         let groups_time_state_size = self.n_groups * self.ssm_state_size;
         let mut projected = self.in_proj.forward(x)?;
+        if self.per_head_selection() {
+            let (rows, tokens, _) = projected.dims3()?;
+            let heads = projected.reshape((rows, tokens, self.num_heads, 2, self.head_dim))?;
+            let half = |at| {
+                heads
+                    .narrow(3, at, 1)?
+                    .reshape((rows, tokens, self.intermediate_size))
+            };
+            let dt = projected.narrow(2, 0, 0)?;
+            return Ok((half(0)?, half(1)?, dt));
+        }
         if self.selection.is_some() {
             // x then z; dt comes after the conv, so its slot is empty
             let last = inference_tensor::D::Minus1;
@@ -1505,17 +1573,19 @@ impl MambaLayer {
         if let Some(bias) = &self.conv1d_bias {
             uvb_conv.add_tensor("bias", bias.clone());
         }
-        match &self.selection {
-            Some(selection) => {
-                uvb.pp("x_proj").add(&selection.x_proj);
-                uvb.pp("dt_proj").add(&selection.dt_proj);
-                if let Some(norms) = selection.norm.as_ref().filter(|_| selection.weighted_norm) {
-                    for (name, norm) in DT_B_C_NORMS.iter().zip(norms) {
-                        uvb.pp(name).add_tensor("weight", norm.weight().clone());
-                    }
+        if let Some(selection) = &self.selection {
+            let spec = &selection.spec;
+            uvb.pp(spec.x_proj()).add(&selection.x_proj);
+            uvb.pp("dt_proj").add(&selection.dt_proj);
+            let weighted = spec.dt_b_c_norm.as_ref().is_some_and(|norm| norm.weighted);
+            if let Some(norms) = selection.norm.as_ref().filter(|_| weighted) {
+                for (name, norm) in spec.norms().into_iter().zip(norms) {
+                    uvb.add_tensor(name, norm.weight().clone());
                 }
             }
-            None => uvb.add_tensor("dt_bias", self.dt_bias.clone()),
+        }
+        if self.selection.as_ref().is_none_or(|s| s.spec.per_head) {
+            uvb.add_tensor("dt_bias", self.dt_bias.clone());
         }
         uvb.add_tensor("A_log", self.a_log.clone());
         uvb.add_tensor("D", self.d.clone());
@@ -2435,6 +2505,7 @@ impl crate::speculative::SpeculativeGraphState for GraniteSpecGraphState {
 /// Mamba decoder block (replaces attention block for Mamba layers)
 struct MambaBlock {
     rms_1: RmsNorm,
+    post_norm: Option<RmsNorm>,
     mamba: MambaLayer,
     ffn: Option<BlockFfn>,
     residual_multiplier: f32,
@@ -2463,6 +2534,7 @@ impl MambaBlock {
             Some(side) => (out + side)?,
             None => out,
         };
+        let mixed = normed(self.post_norm.as_ref(), mixed)?;
         let x = (scale_tensor(mixed, self.residual_multiplier)? + input.x)?;
         self.mixer_tap.record(&x);
         BlockFfn::residual(self.ffn.as_ref(), x, self.residual_multiplier)
@@ -2564,6 +2636,7 @@ impl MambaBlock {
         )?;
         Ok(Self {
             rms_1: load.norm(vb_m.pp(&names.norm))?,
+            post_norm: load.optional_norm(vb_m, names.post_norm.as_ref())?,
             mamba,
             ffn: BlockFfn::load(vb_m, layout, &load)?,
             residual_multiplier: load.cfg.residual_multiplier,
@@ -2725,10 +2798,64 @@ pub struct HybridMtpLayout {
 
 // End Mamba Implementation
 
+enum QkvProj {
+    Separate([Arc<dyn QuantMethod>; 3]),
+    Fused {
+        qkv: Arc<dyn QuantMethod>,
+        sizes: [usize; 3],
+    },
+}
+
+impl QkvProj {
+    fn forward(&self, x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+        match self {
+            Self::Separate([q, k, v]) => crate::ops::qkv_projections(x, &**q, &**k, &**v),
+            Self::Fused {
+                qkv,
+                sizes: [q, k, v],
+            } => {
+                let out = qkv.forward(x)?;
+                let part = |at, size| {
+                    out.narrow(inference_tensor::D::Minus1, at, size)?
+                        .contiguous()
+                };
+                Ok((part(0, *q)?, part(*q, *k)?, part(q + k, *v)?))
+            }
+        }
+    }
+}
+
+/// An RMS norm over each head's width, with weights `(heads, head_dim)`.
+struct HeadNorm {
+    unit: RmsNorm,
+    weight: Tensor,
+}
+
+impl HeadNorm {
+    fn new(weight: Tensor, eps: f64) -> Result<Self> {
+        let head_dim = weight.dim(1)?;
+        Ok(Self {
+            unit: RmsNorm::from_w(
+                Tensor::ones(head_dim, weight.dtype(), weight.device())?,
+                eps,
+            )?,
+            weight,
+        })
+    }
+
+    // `x` is `(batch, heads, tokens, head_dim)`
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.unit
+            .forward(&x.contiguous()?)?
+            .broadcast_mul(&self.weight.unsqueeze(1)?)
+    }
+}
+
+const HEAD_QK_NORMS: [&str; 2] = ["q_weight", "k_weight"];
+
 struct CausalSelfAttention {
-    q_proj: Arc<dyn QuantMethod>,
-    k_proj: Arc<dyn QuantMethod>,
-    v_proj: Arc<dyn QuantMethod>,
+    qkv_proj: QkvProj,
+    qk_norm: Option<[HeadNorm; 2]>,
     o_proj: Arc<dyn QuantMethod>,
     num_attention_heads: usize,
     num_key_value_heads: usize,
@@ -2755,8 +2882,7 @@ impl CausalSelfAttention {
         let (b_sz, seq_len, _) = x.dims3()?;
         let x = &scale_tensor(x.clone(), self.in_scale)?;
 
-        let (mut q, mut k, mut v) =
-            crate::ops::qkv_projections(x, &*self.q_proj, &*self.k_proj, &*self.v_proj)?;
+        let (mut q, mut k, mut v) = self.qkv_proj.forward(x)?;
         k = scale_tensor(k, self.key_scale)?;
         (q, k, v) = if seq_len != 1 {
             let q = q
@@ -2775,6 +2901,10 @@ impl CausalSelfAttention {
             let v = v.reshape((b_sz, self.num_key_value_heads, seq_len, self.head_dim))?;
             (q, k, v)
         };
+
+        if let Some([q_norm, k_norm]) = &self.qk_norm {
+            (q, k) = (q_norm.forward(&q)?, k_norm.forward(&k)?);
+        }
 
         (q, k) = if let Some(ref rotary_emb) = self.rotary_emb {
             let positions = ctx
@@ -2827,34 +2957,62 @@ impl CausalSelfAttention {
         let size_in = cfg.hidden_size;
         let size_q = cfg.head_dim() * cfg.num_attention_heads;
         let size_kv = cfg.head_dim() * cfg.num_key_value_heads();
-        let q_proj = ColumnParallelLayer::new(
-            size_in,
-            size_q,
-            &cfg.quantization_config,
-            false,
-            comm,
-            vb.pp("q_proj"),
-        )?;
-        let kv_shard =
-            inference_quant::compute_kv_shard(cfg.num_key_value_heads(), cfg.head_dim(), comm)?;
-        let k_proj = ColumnParallelLayer::new_with_shard(
-            size_in,
-            size_kv,
-            &cfg.quantization_config,
-            false,
-            comm,
-            kv_shard,
-            vb.pp("k_proj"),
-        )?;
-        let v_proj = ColumnParallelLayer::new_with_shard(
-            size_in,
-            size_kv,
-            &cfg.quantization_config,
-            false,
-            comm,
-            kv_shard,
-            vb.pp("v_proj"),
-        )?;
+        let qk_norm = cfg
+            .head_qk_norm
+            .map(|eps| -> Result<[HeadNorm; 2]> {
+                let [q, k] = HEAD_QK_NORMS;
+                Ok([
+                    HeadNorm::new(vb.get((cfg.num_attention_heads, cfg.head_dim()), q)?, eps)?,
+                    HeadNorm::new(vb.get((cfg.num_key_value_heads(), cfg.head_dim()), k)?, eps)?,
+                ])
+            })
+            .transpose()?;
+        let qkv_proj = if qk_norm.is_some() {
+            if comm.world_size() > 1 {
+                inference_tensor::bail!("a fused qkv_proj is not split over devices");
+            }
+            let sizes = [size_q, size_kv, size_kv];
+            QkvProj::Fused {
+                qkv: ReplicatedLayer::new(
+                    size_in,
+                    sizes.iter().sum(),
+                    &cfg.quantization_config,
+                    false,
+                    vb.pp("qkv_proj"),
+                )?,
+                sizes,
+            }
+        } else {
+            let q_proj = ColumnParallelLayer::new(
+                size_in,
+                size_q,
+                &cfg.quantization_config,
+                false,
+                comm,
+                vb.pp("q_proj"),
+            )?;
+            let kv_shard =
+                inference_quant::compute_kv_shard(cfg.num_key_value_heads(), cfg.head_dim(), comm)?;
+            let k_proj = ColumnParallelLayer::new_with_shard(
+                size_in,
+                size_kv,
+                &cfg.quantization_config,
+                false,
+                comm,
+                kv_shard,
+                vb.pp("k_proj"),
+            )?;
+            let v_proj = ColumnParallelLayer::new_with_shard(
+                size_in,
+                size_kv,
+                &cfg.quantization_config,
+                false,
+                comm,
+                kv_shard,
+                vb.pp("v_proj"),
+            )?;
+            QkvProj::Separate([q_proj, k_proj, v_proj])
+        };
         let o_proj = RowParallelLayer::new(
             size_q,
             size_in,
@@ -2864,9 +3022,8 @@ impl CausalSelfAttention {
             vb.pp("o_proj"),
         )?;
         Ok(Self {
-            q_proj,
-            k_proj,
-            v_proj,
+            qkv_proj,
+            qk_norm,
             o_proj,
             num_attention_heads,
             num_key_value_heads: (cfg.num_key_value_heads() / comm.world_size()).max(1),
@@ -2893,8 +3050,16 @@ impl CausalSelfAttention {
     }
 }
 
+fn normed(norm: Option<&RmsNorm>, x: Tensor) -> Result<Tensor> {
+    match norm {
+        Some(norm) => norm.forward(&x),
+        None => Ok(x),
+    }
+}
+
 struct Block {
     rms_1: RmsNorm,
+    post_norm: Option<RmsNorm>,
     attn: CausalSelfAttention,
     ffn: Option<BlockFfn>,
     residual_multiplier: f32,
@@ -2917,6 +3082,7 @@ impl Block {
             ctx,
             layer_idx,
         )?;
+        let attn_out = normed(self.post_norm.as_ref(), attn_out)?;
         let x = (scale_tensor(attn_out, self.residual_multiplier)? + x)?;
         self.mixer_tap.record(&x);
         BlockFfn::residual(self.ffn.as_ref(), x, self.residual_multiplier)
@@ -2941,6 +3107,7 @@ impl Block {
         )?;
         Ok(Self {
             rms_1: load.norm(vb_m.pp(&names.norm))?,
+            post_norm: load.optional_norm(vb_m, names.post_norm.as_ref())?,
             attn,
             ffn: BlockFfn::load(vb_m, layout, &load)?,
             residual_multiplier: load.cfg.residual_multiplier,
@@ -2967,11 +3134,20 @@ impl BlockLoad<'_> {
             self.mapper.set_device(self.layer_idx, vb, false),
         )
     }
+
+    fn optional_norm(
+        &self,
+        vb_m: &ShardedVarBuilder,
+        name: Option<&String>,
+    ) -> Result<Option<RmsNorm>> {
+        name.map(|name| self.norm(vb_m.pp(name))).transpose()
+    }
 }
 
 /// A block's feed-forward half, after its own norm: Granite's dense MLP and/or experts, or one Nemotron-H layer.
 struct BlockFfn {
     norm: RmsNorm,
+    post_norm: Option<RmsNorm>,
     mlp: Option<Box<dyn MlpLayer>>,
     moe: Option<HybridMoe>,
 }
@@ -3014,6 +3190,18 @@ impl BlockFfn {
                 }),
                 None,
             ),
+            FfnKind::FusedSwiGlu => (
+                Some(Box::new(FusedGateUpMlp::new(
+                    vb,
+                    cfg.hidden_size,
+                    cfg.intermediate_size,
+                    crate::layers::Activation::Silu,
+                    |size_in, size_out, vb| {
+                        ReplicatedLayer::new(size_in, size_out, &cfg.quantization_config, false, vb)
+                    },
+                )?) as Box<dyn MlpLayer>),
+                None,
+            ),
             FfnKind::Mlp => (
                 Some(Box::new(PlainMlp::new(
                     vb,
@@ -3045,6 +3233,7 @@ impl BlockFfn {
         };
         Ok(Some(Self {
             norm: load.norm(vb_m.pp(&ffn.norm))?,
+            post_norm: load.optional_norm(vb_m, ffn.post_norm.as_ref())?,
             mlp,
             moe,
         }))
@@ -3055,15 +3244,16 @@ impl BlockFfn {
         let Some(ffn) = ffn else {
             return Ok(x);
         };
-        let normed = ffn.norm.forward(&x)?;
+        let input = ffn.norm.forward(&x)?;
         let out = match (ffn.mlp.as_deref(), &ffn.moe) {
-            (Some(mlp), Some(moe)) => (mlp.forward(&normed)? + moe.forward(&normed)?)?,
-            (Some(mlp), None) => mlp.forward(&normed)?,
-            (None, Some(moe)) => moe.forward(&normed)?,
+            (Some(mlp), Some(moe)) => (mlp.forward(&input)? + moe.forward(&input)?)?,
+            (Some(mlp), None) => mlp.forward(&input)?,
+            (None, Some(moe)) => moe.forward(&input)?,
             (None, None) => {
                 inference_tensor::bail!("Granite layer has neither dense nor expert FFN weights")
             }
         };
+        let out = normed(ffn.post_norm.as_ref(), out)?;
         scale_tensor(out, residual_multiplier)? + x
     }
 }
@@ -3325,6 +3515,8 @@ pub enum FfnKind {
     Mlp,
     /// Falcon-H1's SwiGLU `gate_proj`/`up_proj`/`down_proj`.
     SwiGlu,
+    /// PLaMo 2's SwiGLU `gate_up_proj`/`down_proj`.
+    FusedSwiGlu,
     /// Nemotron-H's experts ([`NemotronMoeSpec`]).
     Moe,
 }
@@ -3333,6 +3525,7 @@ pub enum FfnKind {
 #[derive(Clone, Debug)]
 pub struct FfnNames {
     pub norm: String,
+    pub post_norm: Option<String>,
     pub module: String,
     pub kind: FfnKind,
     /// A Nemotron-H MoE layer's experts.
@@ -3343,6 +3536,7 @@ pub struct FfnNames {
 #[derive(Clone, Debug)]
 pub struct BlockNames {
     pub norm: String,
+    pub post_norm: Option<String>,
     pub mixer: String,
     /// A parallel block's Mamba mixer, beside its attention `mixer`.
     pub mamba: Option<String>,
@@ -3390,6 +3584,11 @@ pub fn hybrid_paged_kv_config(
         .with_recurrent_state_bytes(recurrent_state_bytes)
 }
 
+// the N of a name under `layers.N`, or PLaMo's `layers.layers.N`
+fn layer_of(name: &str) -> Option<usize> {
+    name.split('.').find(|part| *part != "layers")?.parse().ok()
+}
+
 /// The model's blocks and the names around them. Granite keeps one block per checkpoint layer; Nemotron-H, whose
 /// layers each hold one mixer or one feed-forward, makes a block of a mixer layer and the feed-forward after it.
 #[derive(Clone, Debug)]
@@ -3414,10 +3613,12 @@ impl HybridLayout {
                 HybridBlock {
                     names: BlockNames {
                         norm: format!("{layer}.input_layernorm"),
+                        post_norm: None,
                         mixer: format!("{layer}.{mixer_name}"),
                         mamba: None,
                         ffn: Some(FfnNames {
                             norm: format!("{layer}.post_attention_layernorm"),
+                            post_norm: None,
                             module: layer,
                             kind: FfnKind::Granite,
                             moe: None,
@@ -3437,11 +3638,6 @@ impl HybridLayout {
     /// Where each checkpoint layer's output is, by the `layers.N` of its block's mixer and FFN names, and how many
     /// checkpoint layers there are.
     fn tap_points(&self, layers: &[usize]) -> Result<(Vec<TapPoint>, usize)> {
-        let layer_of = |name: &str| {
-            name.strip_prefix("layers.")
-                .and_then(|rest| rest.split('.').next())
-                .and_then(|n| n.parse::<usize>().ok())
-        };
         let mut points = HashMap::new();
         for (block, b) in self.blocks.iter().enumerate() {
             let mixer = layer_of(&b.names.mixer);
@@ -3473,11 +3669,6 @@ impl HybridLayout {
 
     /// The checkpoint layer each tensor name's `layers.N` belongs to, mapped to its block.
     pub fn block_of_layer(&self) -> HashMap<usize, usize> {
-        let layer_of = |name: &str| {
-            name.strip_prefix("layers.")
-                .and_then(|rest| rest.split('.').next())
-                .and_then(|n| n.parse::<usize>().ok())
-        };
         let mut map = HashMap::new();
         for (block, b) in self.blocks.iter().enumerate() {
             let names = [
@@ -3701,11 +3892,7 @@ impl BlockRebuild {
         ]
         .into_iter()
         .flatten()
-        .filter_map(|name| {
-            name.strip_prefix("layers.")
-                .and_then(|rest| rest.split('.').next())
-                .and_then(|n| n.parse::<usize>().ok())
-        })
+        .filter_map(layer_of)
         .collect::<Vec<_>>();
         layers.dedup();
         layers
@@ -4051,11 +4238,6 @@ impl GraniteMoeHybrid {
             .iter()
             .any(GraniteLayerType::has_recurrent_state);
         let has_sliding = layer_types.contains(&GraniteLayerType::SlidingAttention);
-        if has_mamba && has_sliding {
-            inference_tensor::bail!(
-                "Granite with both Mamba and sliding-window layers is not supported"
-            );
-        }
         let has_sinks = layers.iter().any(|layer| {
             matches!(layer, DecoderLayer::Attention(block) if block.attn.sdpa_params.sinks.is_some())
         });
@@ -4592,19 +4774,33 @@ impl GraniteMoeHybrid {
 
         for (layer, block) in self.layers.iter().zip(&self.layout.blocks) {
             let names = &block.names;
-            let (rms_1, ffn) = match layer {
-                DecoderLayer::Attention(block) => (&block.rms_1, &block.ffn),
+            let (rms_1, post_norm, ffn) = match layer {
+                DecoderLayer::Attention(block) => {
+                    if let Some(norms) = &block.attn.qk_norm {
+                        let uvb = uvb_m.pp(&names.mixer);
+                        for (name, norm) in HEAD_QK_NORMS.into_iter().zip(norms) {
+                            uvb.add_tensor(name, norm.weight.clone());
+                        }
+                    }
+                    (&block.rms_1, &block.post_norm, &block.ffn)
+                }
                 DecoderLayer::Mamba(block)
                 | DecoderLayer::Parallel(ParallelBlock { mamba: block, .. }) => {
                     uvb_m
                         .pp(names.mamba.as_ref().unwrap_or(&names.mixer))
                         .extend(block.mamba.residual_tensors());
-                    (&block.rms_1, &block.ffn)
+                    (&block.rms_1, &block.post_norm, &block.ffn)
                 }
             };
             uvb_m.pp(&names.norm).add(rms_1);
+            if let (Some(norm), Some(name)) = (post_norm, &names.post_norm) {
+                uvb_m.pp(name).add(norm);
+            }
             if let (Some(ffn), Some(ffn_names)) = (ffn, &names.ffn) {
                 uvb_m.pp(&ffn_names.norm).add(&ffn.norm);
+                if let (Some(norm), Some(name)) = (&ffn.post_norm, &ffn_names.post_norm) {
+                    uvb_m.pp(name).add(norm);
+                }
                 if let Some(moe) = &ffn.moe {
                     uvb_m.pp(&ffn_names.module).extend(moe.residual_tensors());
                 }
@@ -5314,6 +5510,7 @@ impl AnyMoeBaseModelMixin for GraniteMoeHybrid {
                             mamba_gated_norm: true,
                             mup: None,
                             mamba1: None,
+                            head_qk_norm: None,
                         };
                         row.push(Box::new(GraniteMlp::new(
                             vb.pp(layer_idx)

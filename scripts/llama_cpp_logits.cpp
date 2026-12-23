@@ -44,6 +44,8 @@ int main(int argc, char ** argv) {
     cparams.offload_kqv = false;
     cparams.op_offload  = false;
     cparams.swa_full    = false;
+    // its CPU kernel is off by some 1e-3 even in F32
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
         return 1;

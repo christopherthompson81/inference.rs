@@ -8,8 +8,8 @@ use inference_tensor::quantized::gguf_file::Value as GgufValue;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use std::{collections::HashMap, error::Error, fmt, num::TryFromIntError};
 
-// llama.cpp's converter folds Falcon-H1's muP multipliers into the weights, so a checkpoint's config beside its GGUF
-// must not apply them again
+// llama.cpp's converter folds these muP multipliers into the weights, so a checkpoint's config beside its GGUF must not
+// apply them again
 const FALCON_H1_FOLDED_MULTIPLIERS: [&str; 9] = [
     "embedding_multiplier",
     "lm_head_multiplier",
@@ -20,6 +20,13 @@ const FALCON_H1_FOLDED_MULTIPLIERS: [&str; 9] = [
     "ssm_out_multiplier",
     "ssm_multipliers",
     "mlp_multipliers",
+];
+const JAIS_FOLDED_MULTIPLIERS: [&str; 5] = [
+    "mup_embeddings_scale",
+    "embeddings_scale",
+    "mup_output_alpha",
+    "mup_width_scale",
+    "width_scale",
 ];
 const DEFAULT_ROPE_THETA: f64 = 10_000.0;
 const GEMMA2_27B_LAYER_COUNT: usize = 46;
@@ -345,7 +352,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Arcee,
-        build: build_dense_rms,
+        build: build_arcee,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Apertus,
@@ -357,15 +364,15 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Jais2,
-        build: build_dense_rms,
+        build: build_jais2,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Plamo,
-        build: build_dense_rms,
+        build: build_plamo,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Plamo2,
-        build: build_dense_rms,
+        build: build_plamo2,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Plamo3,
@@ -373,7 +380,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Jais,
-        build: build_dense_rms,
+        build: build_jais,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Beam,
@@ -499,10 +506,13 @@ pub fn normalize_external_normal_config(
         ) {
             text_config.insert(GDN_V_HEAD_LAYOUT_CONFIG_KEY.to_string(), json!("tiled"));
         }
-        if architecture == CanonicalGgufArchitecture::FalconH1 {
-            for key in FALCON_H1_FOLDED_MULTIPLIERS {
-                text_config.remove(key);
-            }
+        let folded: &[&str] = match architecture {
+            CanonicalGgufArchitecture::FalconH1 => &FALCON_H1_FOLDED_MULTIPLIERS,
+            CanonicalGgufArchitecture::Jais => &JAIS_FOLDED_MULTIPLIERS,
+            _ => &[],
+        };
+        for key in folded {
+            text_config.remove(*key);
         }
         text_config.insert(
             "architectures".to_string(),
@@ -1276,6 +1286,20 @@ fn uniform_value(
     Ok(first)
 }
 
+/// transformers' `layer_types` for a sliding-window pattern.
+fn layer_type_names(sliding: impl IntoIterator<Item = bool>) -> Vec<&'static str> {
+    sliding
+        .into_iter()
+        .map(|sliding| {
+            if sliding {
+                "sliding_attention"
+            } else {
+                "full_attention"
+            }
+        })
+        .collect()
+}
+
 fn exact_div(
     metadata: &MetadataView<'_>,
     field: &str,
@@ -1636,20 +1660,83 @@ fn build_dense_rms(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(fields.rms_json()))
 }
 
+fn build_arcee(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    config.insert(
+        "rope_scaling".into(),
+        linear_or_yarn_scaling(metadata, "Arcee")?,
+    );
+    Ok(JsonValue::Object(config))
+}
+
+// the converter multiplies the muP scales into the embeddings and the head
+fn build_jais(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    // ALiBi in place of RoPE
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let mut config = fields.rms_json();
+    config.remove("rms_norm_eps");
+    config.insert("layer_norm_eps".into(), json!(fields.norm_epsilon));
+    config.insert("mup_scale_qk_dot_by_d".into(), json!(true));
+    if let Some(bias) = metadata.optional_f64("attention.max_alibi_bias")? {
+        config.insert("max_alibi_bias".into(), json!(bias));
+    }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_jais2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    reject_unsupported_rope_scaling(metadata, "Jais 2")?;
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.remove("rms_norm_eps");
+    config.insert("layer_norm_eps".into(), json!(fields.norm_epsilon));
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    Ok(JsonValue::Object(config))
+}
+
 fn build_apertus(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     let mut config = fields.rms_json();
-    for (gguf_key, cfg_key) in [
-        ("xielu.alpha_n", "xielu_alpha_n"),
-        ("xielu.alpha_p", "xielu_alpha_p"),
-        ("xielu.beta", "xielu_beta"),
-        ("xielu.eps", "xielu_eps"),
-    ] {
-        if let Some(vals) = metadata.optional_raw_f64_values(gguf_key)? {
-            config.insert(cfg_key.into(), json!(vals));
-        }
-    }
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    insert_xielu(&mut config, metadata.metadata)?;
     Ok(JsonValue::Object(config))
+}
+
+const XIELU_FIELDS: [(&str, &str); 4] = [
+    ("xielu.alpha_n", "xielu_alpha_n"),
+    ("xielu.alpha_p", "xielu_alpha_p"),
+    ("xielu.beta", "xielu_beta"),
+    ("xielu.eps", "xielu_eps"),
+];
+
+fn insert_xielu(
+    config: &mut JsonMap<String, JsonValue>,
+    metadata: &HashMap<String, GgufValue>,
+) -> SynthesisResult<()> {
+    for (gguf_key, config_key) in XIELU_FIELDS {
+        let values = metadata.get(gguf_key).and_then(values_f64).ok_or_else(|| {
+            NormalConfigSynthesisError::new(format!(
+                "GGUF metadata `{gguf_key}` must hold a number for each layer"
+            ))
+        })?;
+        config.insert(config_key.into(), json!(values));
+    }
+    Ok(())
+}
+
+/// An external config with what only the GGUF's metadata holds: Apertus's activations, tensors in its checkpoint.
+pub fn add_metadata_fields(
+    loader: &NormalLoaderType,
+    config: String,
+    metadata: &HashMap<String, GgufValue>,
+) -> anyhow::Result<String> {
+    if !matches!(loader, NormalLoaderType::Apertus) {
+        return Ok(config);
+    }
+    let mut fields: JsonMap<String, JsonValue> = serde_json::from_str(&config)?;
+    insert_xielu(&mut fields, metadata)?;
+    Ok(serde_json::to_string(&fields)?)
 }
 
 fn build_nanbeige(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -1665,61 +1752,235 @@ fn build_nanbeige(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(config))
 }
 
+// llama.cpp's converter writes no base
+fn build_plamo(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    reject_unsupported_rope_scaling(metadata, "PLaMo")?;
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    Ok(JsonValue::Object(fields.rms_json()))
+}
+
+// llama.cpp writes neither the attention window nor the local RoPE base, so those keep the config's defaults
+fn build_plamo2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let block_count = metadata.required_usize("block_count")?;
+    let kv = metadata
+        .per_layer_usize("attention.head_count_kv", block_count)?
+        .ok_or_else(|| {
+            NormalConfigSynthesisError::new(format!(
+                "Standalone `plamo2` config requires `{}`",
+                metadata.key("attention.head_count_kv")
+            ))
+        })?;
+    let attention = (0..block_count).filter(|&l| kv[l] > 0).collect::<Vec<_>>();
+    // the attention layer of each `mamba_step` is its middle one
+    let step = match attention.as_slice() {
+        [first, second, ..] => second - first,
+        [only] if only + 1 == block_count => 2 * block_count,
+        [only] => 2 * only,
+        [] => {
+            return Err(NormalConfigSynthesisError::new(
+                "Standalone `plamo2` config has no attention layer",
+            ));
+        }
+    };
+    // Mamba's heads: `time_step_rank` in the metadata, though not the rank of its dt projection
+    let mamba_heads = metadata.required_usize("ssm.time_step_rank")?;
+    let head_dim = exact_div(
+        metadata,
+        "ssm inner size / Mamba heads",
+        metadata.required_usize("ssm.inner_size")?,
+        mamba_heads,
+    )?;
+    let mut config = JsonMap::new();
+    let mut insert = |key: &str, value: JsonValue| config.insert(key.into(), value);
+    insert("vocab_size", json!(metadata.vocab_size()?));
+    insert(
+        "hidden_size",
+        json!(metadata.required_usize("embedding_length")?),
+    );
+    insert(
+        "intermediate_size",
+        json!(metadata.required_uniform_usize("feed_forward_length")?),
+    );
+    insert("num_hidden_layers", json!(block_count));
+    insert(
+        "num_attention_heads",
+        json!(metadata.required_uniform_nonzero_usize("attention.head_count")?),
+    );
+    insert(
+        "num_key_value_heads",
+        json!(metadata.required_uniform_nonzero_usize("attention.head_count_kv")?),
+    );
+    insert("hidden_size_per_head", json!(head_dim));
+    insert("rms_norm_eps", json!(metadata.norm_epsilon()?));
+    insert(
+        "max_position_embeddings",
+        json!(metadata.required_usize("context_length")?),
+    );
+    insert(
+        "rope_theta",
+        json!(
+            metadata
+                .optional_f64("rope.freq_base")?
+                .unwrap_or(DEFAULT_ROPE_THETA)
+        ),
+    );
+    insert(
+        "mamba_d_state",
+        json!(metadata.required_usize("ssm.state_size")?),
+    );
+    insert(
+        "mamba_d_conv",
+        json!(metadata.required_usize("ssm.conv_kernel")?),
+    );
+    insert("mamba_num_heads", json!(mamba_heads));
+    insert("mamba_step", json!(step));
+    insert("tie_word_embeddings", json!(metadata.tie_word_embeddings()));
+    Ok(JsonValue::Object(config))
+}
+
 fn build_plamo3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     let mut config = fields.rms_json();
     config.insert("head_dim".into(), json!(fields.head_dim));
-    if let Some(swa) = metadata.optional_usize("attention.sliding_window")? {
-        config.insert("sliding_window".into(), json!(swa));
+    let window = metadata
+        .optional_usize("attention.sliding_window")?
+        .filter(|&window| window > 0);
+    let full_layer_period = match window {
+        Some(window) => {
+            config.insert("window_size".into(), json!(window));
+            metadata.optional_usize("attention.sliding_window_pattern")?
+        }
+        None => Some(1),
+    };
+    if let Some(period) = full_layer_period {
+        config.insert("sliding_window_pattern".into(), json!(period));
     }
-    if let Some(pat) = metadata.optional_usize("attention.sliding_window_pattern")? {
-        config.insert("sliding_window_pattern".into(), json!(pat));
+    if let Some(theta) = metadata.optional_f64("rope.freq_base_swa")? {
+        config.insert("rope_local_theta".into(), json!(theta));
     }
-    if let Some(local_theta) = metadata.optional_f64("rope.freq_base_swa")? {
-        config.insert("local_rope_theta".into(), json!(local_theta));
+    match metadata.optional_string("rope.scaling.type")? {
+        None | Some("none") => {}
+        Some("yarn") => {
+            config.insert(
+                "rope_scaling_factor".into(),
+                json!(metadata.required_f64("rope.scaling.factor")?),
+            );
+            config.insert(
+                "initial_context_length".into(),
+                json!(metadata.required_usize("rope.scaling.original_context_length")?),
+            );
+        }
+        Some(other) => {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "PLaMo 3 does not implement GGUF RoPE scaling type `{other}`"
+            )));
+        }
     }
     Ok(JsonValue::Object(config))
 }
 
 fn build_maple(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
+    let missing = |key: &str| {
+        NormalConfigSynthesisError::new(format!("Maple requires `{}`", metadata.key(key)))
+    };
+    let pattern_key = "attention.sliding_window_pattern";
+    let pattern = metadata
+        .sliding_pattern(fields.num_hidden_layers)?
+        .ok_or_else(|| missing(pattern_key))?;
+    let rotary_dim = metadata.required_usize("rope.dimension_count")?;
     let mut config = fields.rms_json();
     config.insert("head_dim".into(), json!(fields.head_dim));
-    config.insert(
-        "num_experts".into(),
-        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
-    );
-    config.insert(
-        "num_experts_per_tok".into(),
-        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
-    );
-    if let Some(moe_inter) = metadata.optional_usize("expert_feed_forward_length")? {
-        config.insert("moe_intermediate_size".into(), json!(moe_inter));
+    config.insert("layer_types".into(), json!(layer_type_names(pattern)));
+    #[allow(clippy::cast_precision_loss)]
+    let partial_rotary_factor = rotary_dim as f64 / fields.head_dim as f64;
+    config.insert("partial_rotary_factor".into(), json!(partial_rotary_factor));
+    for (gguf_key, config_key) in [
+        ("expert_count", "num_experts"),
+        ("expert_used_count", "num_experts_per_tok"),
+        ("expert_feed_forward_length", "moe_intermediate_size"),
+    ] {
+        config.insert(
+            config_key.into(),
+            json!(metadata.required_uniform_usize(gguf_key)?),
+        );
     }
-    if let Some(swa) = metadata.optional_usize("attention.sliding_window")? {
-        config.insert("sliding_window".into(), json!(swa));
+    let clamp_key = "swiglu_clamp_exp";
+    let clamps = metadata
+        .optional_raw_f64_values(&metadata.key(clamp_key))?
+        .ok_or_else(|| missing(clamp_key))?;
+    let clamp = clamps.first().ok_or_else(|| missing(clamp_key))?;
+    if clamps.iter().any(|other| other != clamp) {
+        return Err(NormalConfigSynthesisError::new(format!(
+            "Maple's layers share one SwiGLU clamp, not {clamps:?}"
+        )));
     }
-    if let Some(rope_dims) = metadata.optional_usize("rope.dimension_count")?
-        && fields.head_dim > 0
-    {
-        #[allow(clippy::cast_precision_loss)]
-        let factor = rope_dims as f32 / fields.head_dim as f32;
-        config.insert("partial_rotary_factor".into(), json!(factor));
-    }
+    config.insert("swiglu_limit".into(), json!(clamp));
     Ok(JsonValue::Object(config))
 }
 
 fn build_beam(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let layers = fields.num_hidden_layers;
+    let Some(pattern) = metadata.sliding_pattern(layers)? else {
+        return Err(NormalConfigSynthesisError::new(
+            "Beam needs the sliding window pattern of its layers",
+        ));
+    };
+    let dense = metadata.required_usize("leading_dense_block_count")?;
+    let mlp_layer_types: Vec<&str> = (0..layers)
+        .map(|layer| if layer < dense { "dense" } else { "sparse" })
+        .collect();
     let mut config = fields.rms_json();
-    config.insert(
-        "num_experts".into(),
-        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
-    );
-    config.insert(
-        "num_experts_per_tok".into(),
-        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
-    );
+    for (key, value) in [
+        ("hidden_act", json!("silu")),
+        ("head_dim", json!(fields.head_dim)),
+        ("layer_types", json!(layer_type_names(pattern.into_iter()))),
+        ("mlp_layer_types", json!(mlp_layer_types)),
+        (
+            "moe_intermediate_size",
+            json!(metadata.required_usize("expert_feed_forward_length")?),
+        ),
+        (
+            "num_experts",
+            json!(metadata.required_usize("expert_count")?),
+        ),
+        (
+            "num_experts_per_tok",
+            json!(metadata.required_usize("expert_used_count")?),
+        ),
+        (
+            "norm_topk_prob",
+            json!(
+                metadata
+                    .optional_bool("expert_weights_norm")?
+                    .unwrap_or(true)
+            ),
+        ),
+        (
+            "routed_scaling_factor",
+            json!(
+                metadata
+                    .optional_f64("expert_weights_scale")?
+                    .unwrap_or(1.0)
+            ),
+        ),
+        (
+            "n_group",
+            json!(metadata.optional_usize("expert_group_count")?),
+        ),
+        (
+            "topk_group",
+            json!(metadata.optional_usize("expert_group_used_count")?),
+        ),
+        (
+            "final_logit_softcapping",
+            json!(metadata.optional_f64("final_logit_softcapping")?),
+        ),
+    ] {
+        config.insert(key.into(), value);
+    }
     Ok(JsonValue::Object(config))
 }
 
@@ -1779,17 +2040,9 @@ fn build_exaone4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
             let pattern = metadata
                 .sliding_pattern(blocks)?
                 .unwrap_or_else(|| vec![true; blocks]);
-            Ok(pattern
-                .into_iter()
-                .take(fields.num_hidden_layers)
-                .map(|sliding| {
-                    if sliding {
-                        "sliding_attention"
-                    } else {
-                        "full_attention"
-                    }
-                })
-                .collect())
+            Ok(layer_type_names(
+                pattern.into_iter().take(fields.num_hidden_layers),
+            ))
         });
     let mut config = fields.rms_json();
     config.insert("hidden_act".into(), json!("silu"));
@@ -4988,6 +5241,29 @@ fn rope_scaling_for_llama_family(
     }
 }
 
+/// The scaling as `RopeParameters` reads it.
+fn linear_or_yarn_scaling(metadata: &MetadataView<'_>, family: &str) -> SynthesisResult<JsonValue> {
+    match metadata.optional_string("rope.scaling.type")? {
+        None | Some("none") => Ok(JsonValue::Null),
+        Some("linear") => Ok(json!({
+            "rope_type": "linear",
+            "factor": metadata.required_f64("rope.scaling.factor")?,
+        })),
+        Some("yarn") => Ok(json!({
+            "rope_type": "yarn",
+            "factor": metadata.required_f64("rope.scaling.factor")?,
+            "original_max_position_embeddings": metadata.required_usize("rope.scaling.original_context_length")?,
+            "beta_fast": metadata.optional_f64("rope.scaling.yarn_beta_fast")?,
+            "beta_slow": metadata.optional_f64("rope.scaling.yarn_beta_slow")?,
+            "attention_factor": metadata.optional_f64("rope.scaling.yarn_attn_factor")?,
+            "truncate": metadata.optional_bool("rope.scaling.yarn_truncate")?,
+        })),
+        Some(scaling_type) => Err(NormalConfigSynthesisError::new(format!(
+            "{family} does not implement GGUF RoPE scaling type `{scaling_type}`"
+        ))),
+    }
+}
+
 fn phi_rope_original_context(
     metadata: &MetadataView<'_>,
     context_length: usize,
@@ -5237,8 +5513,8 @@ mod tests {
         pub use inference_models_other::{
             afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4,
             gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe, jais, jais2, k2_horizon, maple, mimo_v2,
-            minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo2, plamo3, seed_oss,
-            smallthinker, spark2_5, starcoder2, step3p5, t5,
+            minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo3, seed_oss, smallthinker,
+            spark2_5, starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -5246,8 +5522,8 @@ mod tests {
             qwen3_next, rnd1,
         };
         pub use inference_models_ssm::{
-            falcon_h1, granite, inkling2, jamba, lfm2, mamba, mamba2, nemotron_h, rwkv_hybrid,
-            rwkv6, rwkv7,
+            falcon_h1, granite, inkling2, jamba, lfm2, mamba, mamba2, nemotron_h, plamo2,
+            rwkv_hybrid, rwkv6, rwkv7,
         };
     }
     use std::collections::HashSet;
@@ -5405,6 +5681,12 @@ mod tests {
             "blk.0.ffn_gate.weight".to_string(),
         ];
 
+        if matches!(loader, NormalLoaderType::Apertus) {
+            for (key, _) in XIELU_FIELDS {
+                let values = vec![GgufValue::F32(0.5); LAYER_COUNT];
+                metadata.insert(key.to_string(), GgufValue::Array(values));
+            }
+        }
         if is_moe(loader) {
             insert_u32(&mut metadata, architecture, "expert_count", 8);
             insert_u32(&mut metadata, architecture, "expert_used_count", 2);
@@ -5614,6 +5896,7 @@ mod tests {
                 | NormalLoaderType::Mamba
                 | NormalLoaderType::FalconMamba
                 | NormalLoaderType::Jamba
+                | NormalLoaderType::Plamo2
         ) {
             insert_u32(&mut metadata, architecture, "ssm.conv_kernel", 4);
             insert_u32(&mut metadata, architecture, "ssm.inner_size", 1_024);
@@ -5860,9 +6143,25 @@ mod tests {
             );
         }
 
+        if matches!(loader, NormalLoaderType::Maple) {
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 128);
+            for (suffix, value) in [
+                (
+                    "attention.sliding_window_pattern",
+                    vec![GgufValue::Bool(true); 4],
+                ),
+                ("swiglu_clamp_exp", vec![GgufValue::F32(7.0); 4]),
+            ] {
+                metadata.insert(
+                    format!("{}.{suffix}", architecture.as_str()),
+                    GgufValue::Array(value),
+                );
+            }
+        }
+
         if matches!(
             loader,
-            NormalLoaderType::GraniteSwa | NormalLoaderType::GraniteMoeSwa
+            NormalLoaderType::GraniteSwa | NormalLoaderType::GraniteMoeSwa | NormalLoaderType::Beam
         ) {
             insert_u32(&mut metadata, architecture, "attention.sliding_window", 128);
             metadata.insert(
@@ -6150,7 +6449,7 @@ mod tests {
                 assert_deserializes(loader, config, models::plamo::PlamoConfig::from_json)
             }
             NormalLoaderType::Plamo2 => {
-                assert_deserializes(loader, config, models::plamo2::Plamo2Config::from_json)
+                assert_deserializes(loader, config, models::plamo2::Config::from_json)
             }
             NormalLoaderType::Plamo3 => {
                 assert_deserializes(loader, config, models::plamo3::Plamo3Config::from_json)

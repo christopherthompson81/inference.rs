@@ -11,12 +11,12 @@ use sha2::{Digest, Sha256};
 use super::metadata::MetadataWriter;
 use super::pre_hashes::{PRE_TOKENIZERS, PROBE};
 
-const TOKEN_NORMAL: i32 = 1;
-const TOKEN_UNKNOWN: i32 = 2;
-const TOKEN_CONTROL: i32 = 3;
-const TOKEN_USER_DEFINED: i32 = 4;
+pub(crate) const TOKEN_NORMAL: i32 = 1;
+pub(crate) const TOKEN_UNKNOWN: i32 = 2;
+pub(crate) const TOKEN_CONTROL: i32 = 3;
+pub(crate) const TOKEN_USER_DEFINED: i32 = 4;
 const TOKEN_UNUSED: i32 = 5;
-const TOKEN_BYTE: i32 = 6;
+pub(crate) const TOKEN_BYTE: i32 = 6;
 // SentencePiece's word marker, which llama.cpp turns into a space in user-defined tokens
 const WORD_MARKER: &str = "\u{2581}";
 // gguf-py encodes a space inside a merge's half as this (U+0120) so the halves stay splittable on spaces
@@ -719,18 +719,18 @@ fn write_sentencepiece_vocab_ext(
     SpecialVocab::load(dir, tokenizer_json.as_ref(), false, Some(n_vocab))?.write(out)
 }
 
-struct SpmPiece {
-    text: String,
-    score: f32,
-    kind: i32,
+pub(crate) struct SpmPiece {
+    pub text: String,
+    pub score: f32,
+    pub kind: i32,
 }
 
-struct SpmModel {
-    pieces: Vec<SpmPiece>,
-    model_type: u64,
-    precompiled_charsmap: Vec<u8>,
-    add_dummy_prefix: bool,
-    remove_extra_whitespaces: bool,
+pub(crate) struct SpmModel {
+    pub pieces: Vec<SpmPiece>,
+    pub model_type: u64,
+    pub precompiled_charsmap: Vec<u8>,
+    pub add_dummy_prefix: bool,
+    pub remove_extra_whitespaces: bool,
 }
 
 fn parse_sentencepiece_pieces(bytes: &[u8]) -> Result<Vec<SpmPiece>> {
@@ -741,7 +741,7 @@ fn parse_sentencepiece_pieces(bytes: &[u8]) -> Result<Vec<SpmPiece>> {
 // - field 1: repeated SentencePiece { 1: string piece, 2: float score, 3: varint type }
 // - field 2: TrainerSpec { 3: varint model_type (default 1 = UNIGRAM) }
 // - field 3: NormalizerSpec { 2: bytes precompiled_charsmap, 3: bool add_dummy_prefix (true), 4: bool remove_extra_whitespaces (true) }
-fn parse_sentencepiece_model(bytes: &[u8]) -> Result<SpmModel> {
+pub(crate) fn parse_sentencepiece_model(bytes: &[u8]) -> Result<SpmModel> {
     fn read_varint(input: &[u8], pos: &mut usize) -> Result<u64> {
         let mut value = 0u64;
         let mut shift = 0u32;
@@ -2682,7 +2682,7 @@ fn chat_template(dir: &Path, config: &Json) -> Result<Option<ChatTemplate>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use inference_tensor::quantized::gguf_file::Value;
 
     use super::*;
@@ -2701,7 +2701,7 @@ mod tests {
         }
     }
 
-    fn encode_spm_model(pieces: &[(&str, f32, i32)]) -> Vec<u8> {
+    pub(crate) fn encode_spm_model(pieces: &[(&str, f32, i32)]) -> Vec<u8> {
         let mut model = Vec::new();
         for &(text, score, kind) in pieces {
             let mut msg = Vec::new();

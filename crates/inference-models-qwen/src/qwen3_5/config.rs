@@ -293,6 +293,7 @@ impl RopeParameters {
                 _ => 0.0,
             },
             attention_factor: self.attention_factor.map(|x| x as f32),
+            truncate: true,
         }))
     }
 }

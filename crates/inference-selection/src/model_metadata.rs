@@ -66,16 +66,10 @@ impl SupportedArch for NormalLoaderType {
                 | Self::MimoV2
                 | Self::LladaMoe
                 | Self::Rnd1
-                | Self::Arcee
-                | Self::Jais2
                 | Self::Spark2_5
                 | Self::SmallThinker
                 | Self::GroveMoe
                 | Self::K2Horizon
-                | Self::Plamo
-                | Self::Plamo2
-                | Self::Plamo3
-                | Self::Maple
                 | Self::T5
         )
     }
@@ -637,7 +631,7 @@ impl SupportedArch for NormalLoaderType {
             Self::Plamo3 => ArchMetadata {
                 families: &["PLaMo 3"],
                 modalities: m,
-                examples: &[ex!("pfnet/plamo-3-nict-2b-base")],
+                examples: &[ex!("pfnet/plamo-3-translate-0.8b")],
             },
             Self::Jais => ArchMetadata {
                 families: &["Jais 1"],

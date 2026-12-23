@@ -14,16 +14,12 @@ impl NormalModelLoader for Plamo3Loader {
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = Plamo3Config::from_json(config)?;
         Ok(Box::new(Plamo3Model::new(
-            &cfg,
-            vb,
-            false,
+            &cfg.decoder_spec()?,
+            cfg.weights(vb),
+            self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
             attention_mechanism,
         )?))
-    }
-
-    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
-        Ok(false)
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
@@ -42,7 +38,7 @@ impl IsqModelLoader for Plamo3Loader {
     fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
         isq_regexes(&[
             r"lm_head\.(weight|bias)$",
-            r"layers\.(\d+)\.self_attn\.(qkv_proj|o_proj)\.weight$",
+            r"layers\.(\d+)\.mixer\.(qkv_proj|o_proj)\.weight$",
             r"layers\.(\d+)\.mlp\.(gate_up_proj|down_proj)\.weight$",
         ])
     }
@@ -101,7 +97,7 @@ impl DeviceMappedModelLoader for Plamo3Loader {
             hidden_size: cfg.hidden_size,
             num_kv_heads: cfg.kv_heads(),
             num_attn_heads: cfg.num_attention_heads,
-            sliding_window: cfg.sliding_window,
+            sliding_window: Some(cfg.window_size),
             k_head_dim: cfg.head_dim(),
             v_head_dim: cfg.head_dim(),
             kv_cache_layout: inference_nn::paged_attention::KvCacheLayout::Standard,

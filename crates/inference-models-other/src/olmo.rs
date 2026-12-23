@@ -157,6 +157,7 @@ impl Olmo2Config {
                     mscale: 1.0,
                     mscale_all_dim: 0.0,
                     attention_factor: scaling.attention_factor,
+                    truncate: true,
                 }))
             }
             other => inference_tensor::bail!("OLMo RoPE type `{other}` is not supported"),

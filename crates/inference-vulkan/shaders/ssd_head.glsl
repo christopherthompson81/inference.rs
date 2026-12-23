@@ -40,6 +40,8 @@ const uint CHUNK = 32;
 const uint STATE = 128;
 const uint MAX_HEAD_DIM = 128;
 const uint THREADS = 256;
+// softplus is the identity past this, as the other backends' scans take it
+const float SOFTPLUS_LINEAR = 20.0;
 
 uint chunks() {
     return (pc.seq + CHUNK - 1) / CHUNK;
@@ -63,7 +65,7 @@ float step_dt(uint b, uint k, uint h, uint t) {
         return 0.0;
     }
     float raw = dt[pc.dt_off + (b * pc.seq + pos) * pc.heads + h] + dt_bias[h];
-    return clamp(log(1.0 + exp(raw)), pc.dt_min, pc.dt_max);
+    return clamp(raw > SOFTPLUS_LINEAR ? raw : log(1.0 + exp(raw)), pc.dt_min, pc.dt_max);
 }
 
 // the first element of x / y at (b, pos, h)

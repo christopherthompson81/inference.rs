@@ -30,6 +30,9 @@ pub fn build_normal_bindings(
     if matches!(loader, NormalLoaderType::Jamba) {
         return mamba1_bindings(archive, &JAMBA_NAMES);
     }
+    if matches!(loader, NormalLoaderType::Plamo2) {
+        return plamo2_bindings(archive);
+    }
     if matches!(loader, NormalLoaderType::Rwkv7) {
         return rwkv7_bindings(archive);
     }
@@ -102,12 +105,30 @@ pub fn build_normal_bindings(
     let checkpoint_names = match loader {
         NormalLoaderType::Qwen => Some(QWEN1_RENAMES),
         NormalLoaderType::Exaone => Some(EXAONE_RENAMES),
+        NormalLoaderType::Jais => Some(JAIS_RENAMES),
         _ => None,
     };
     if let Some(renames) = checkpoint_names {
         return Ok(bindings
             .iter()
             .map(|(name, binding)| (transformer_h_name(name, renames), binding.clone()))
+            .collect());
+    }
+    if matches!(loader, NormalLoaderType::Apertus) {
+        return Ok(bindings
+            .iter()
+            .map(|(name, binding)| (renamed(name, APERTUS_RENAMES), binding.clone()))
+            .collect());
+    }
+    let plamo = match loader {
+        NormalLoaderType::Plamo => Some(PLAMO_RENAMES),
+        NormalLoaderType::Plamo3 => Some(PLAMO3_RENAMES),
+        _ => None,
+    };
+    if let Some(renames) = plamo {
+        return Ok(bindings
+            .iter()
+            .map(|(name, binding)| (plamo_name(name, renames), binding.clone()))
             .collect());
     }
     if matches!(loader, NormalLoaderType::FalconH1) {
@@ -209,6 +230,64 @@ fn mamba1_bindings(archive: &GgufArchive, names: &Mamba1Names) -> Result<GgufBin
             _ => binding,
         };
         bindings.insert(target, binding);
+    }
+    Ok(bindings)
+}
+
+const PLAMO2_ROOT: [(&str, &str); 3] = [
+    ("token_embd.weight", "model.embed_tokens.weight"),
+    ("output_norm.weight", "model.norm.weight"),
+    ("output.weight", "lm_head.weight"),
+];
+
+fn plamo2_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
+    let mut bindings = GgufBindingMap::new();
+    for (source, native) in PLAMO2_ROOT {
+        bind(archive, &mut bindings, native, source);
+    }
+    for name in archive.tensors().keys() {
+        // the converter leaves the suffix off A, D and most norms
+        let bare = format!("{name}.weight");
+        let Some((layer, role, suffix)) =
+            parse_block_tensor(name).or_else(|| parse_block_tensor(&bare))
+        else {
+            continue;
+        };
+        let target = match (role, suffix) {
+            ("attn_norm", _) => "pre_mixer_norm.weight",
+            ("post_attention_norm", _) => "post_mixer_norm.weight",
+            ("ffn_norm", _) => "pre_mlp_norm.weight",
+            ("post_ffw_norm", _) => "post_mlp_norm.weight",
+            ("ffn_up", _) => "mlp.gate_up_proj.weight",
+            ("ffn_down", _) => "mlp.down_proj.weight",
+            ("attn_qkv", _) => "mixer.qkv_proj.weight",
+            ("attn_output", _) => "mixer.o_proj.weight",
+            ("attn_q_norm", _) => "mixer.q_weight",
+            ("attn_k_norm", _) => "mixer.k_weight",
+            ("ssm_in", _) => "mixer.in_proj.weight",
+            ("ssm_conv1d", _) => "mixer.conv1d.weight",
+            ("ssm_x", _) => "mixer.bcdt_proj.weight",
+            ("ssm_dt", "bias") => "mixer.dt_bias",
+            ("ssm_dt", _) => "mixer.dt_proj.weight",
+            ("ssm_dt_norm", _) => "mixer.dt_norm_weight",
+            ("ssm_b_norm", _) => "mixer.B_norm_weight",
+            ("ssm_c_norm", _) => "mixer.C_norm_weight",
+            ("ssm_a", _) => "mixer.A_log",
+            ("ssm_d", _) => "mixer.D",
+            ("ssm_out", _) => "mixer.out_proj.weight",
+            _ => continue,
+        };
+        let shape = archive.tensor_info(name)?.shape().to_vec();
+        let binding = GgufTensorBinding::tensor(name);
+        let binding = match role {
+            "ssm_conv1d" if shape.len() == 2 => binding.reshape(vec![shape[0], 1, shape[1]]),
+            // stored as -exp(A_log)
+            "ssm_a" => binding.affine(-1.0, 0.0).log(),
+            // one KV head's weights lose their first dimension
+            "attn_q_norm" | "attn_k_norm" if shape.len() == 1 => binding.reshape(vec![1, shape[0]]),
+            _ => binding,
+        };
+        bindings.insert(format!("model.layers.layers.{layer}.{target}"), binding);
     }
     Ok(bindings)
 }
@@ -1114,7 +1193,7 @@ fn bind_glm_dsa_mtp(
     Ok(())
 }
 
-// Qwen 1 and EXAONE 3 keep their checkpoints' names (`transformer.h.N.attn.c_attn`), where the bindings above write
+// Qwen 1, EXAONE 3 and Jais 1 keep their checkpoints' names (`transformer.h.N.attn.c_attn`), where the bindings above write
 // Llama's
 const QWEN1_RENAMES: &[(&str, &str)] = &[
     (".input_layernorm.", ".ln_1."),
@@ -1133,6 +1212,17 @@ const EXAONE_RENAMES: &[(&str, &str)] = &[
     (".self_attn.", ".attn.attention."),
     (".mlp.gate_proj.", ".mlp.c_fc_0."),
     (".mlp.up_proj.", ".mlp.c_fc_1."),
+    (".mlp.down_proj.", ".mlp.c_proj."),
+];
+
+// as the checkpoint's SwiGLU applies SiLU to `c_fc2`
+const JAIS_RENAMES: &[(&str, &str)] = &[
+    (".input_layernorm.", ".ln_1."),
+    (".post_attention_layernorm.", ".ln_2."),
+    (".self_attn.qkv_proj.", ".attn.c_attn."),
+    (".self_attn.o_proj.", ".attn.c_proj."),
+    (".mlp.gate_proj.", ".mlp.c_fc2."),
+    (".mlp.up_proj.", ".mlp.c_fc."),
     (".mlp.down_proj.", ".mlp.c_proj."),
 ];
 
@@ -1156,6 +1246,38 @@ fn transformer_h_name(name: &str, renames: &[(&str, &str)]) -> String {
     renamed
 }
 
+const APERTUS_RENAMES: &[(&str, &str)] = &[
+    (".input_layernorm.", ".attention_layernorm."),
+    (".post_attention_layernorm.", ".feedforward_layernorm."),
+];
+const PLAMO_RENAMES: &[(&str, &str)] = &[(".input_layernorm.", ".norm.")];
+const PLAMO3_RENAMES: &[(&str, &str)] = &[
+    (".input_layernorm.", ".pre_mixer_norm."),
+    (".post_attention_layernorm.", ".post_mixer_norm."),
+    (".pre_feedforward_layernorm.", ".pre_mlp_norm."),
+    (".post_feedforward_layernorm.", ".post_mlp_norm."),
+    (".self_attn.", ".mixer."),
+];
+
+// PLaMo wraps its layers in a decoder module of their own
+fn plamo_name(name: &str, renames: &[(&str, &str)]) -> String {
+    let Some(rest) = name.strip_prefix("model.layers.") else {
+        return name.to_string();
+    };
+    let mut name = renamed(&format!("model.layers.layers.{rest}"), renames);
+    // the converter leaves the suffix off the post norms
+    if name.ends_with('.') {
+        name.push_str("weight");
+    }
+    name
+}
+
+fn renamed(name: &str, renames: &[(&str, &str)]) -> String {
+    renames
+        .iter()
+        .fold(name.to_string(), |name, (from, to)| name.replace(from, to))
+}
+
 const DECISION_HEAD_PREFIX: &str = "decision.";
 /// ERNIE 4.5's MTP layer under its Hugging Face names: llama.cpp's converter drops it, so a GGUF carries it only when
 /// added afterwards (`scripts/gguf_add_hf_tensors.py`).
@@ -1169,12 +1291,11 @@ fn bind_root_tensors(
     architecture: CanonicalGgufArchitecture,
     bindings: &mut GgufBindingMap,
 ) {
-    bind(
-        archive,
-        bindings,
-        "model.embed_tokens.weight",
-        "token_embd.weight",
-    );
+    let embedding = match loader {
+        NormalLoaderType::Maple => "model.word_embeddings.weight",
+        _ => "model.embed_tokens.weight",
+    };
+    bind(archive, bindings, embedding, "token_embd.weight");
     bind(
         archive,
         bindings,
@@ -1278,7 +1399,9 @@ fn bind_block_tensor(
             _ => format!("{p}.input_layernorm.{suffix}"),
         }),
         "ffn_norm" => Some(match loader {
-            NormalLoaderType::Gemma2 => format!("{p}.pre_feedforward_layernorm.{suffix}"),
+            NormalLoaderType::Gemma2 | NormalLoaderType::Plamo3 | NormalLoaderType::Beam => {
+                format!("{p}.pre_feedforward_layernorm.{suffix}")
+            }
             NormalLoaderType::GLM4 => format!("{p}.post_attention_layernorm.{suffix}"),
             NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => {
                 format!("{p}.ffn_norm.{suffix}")
@@ -1290,9 +1413,13 @@ fn bind_block_tensor(
             _ => format!("{p}.post_attention_layernorm.{suffix}"),
         }),
         "post_ffw_norm" => Some(match loader {
-            NormalLoaderType::Gemma2 => format!("{p}.post_feedforward_layernorm.{suffix}"),
             NormalLoaderType::GLM4 => format!("{p}.post_mlp_layernorm.{suffix}"),
-            NormalLoaderType::Olmo2 | NormalLoaderType::Olmo3 | NormalLoaderType::Exaone4 => {
+            NormalLoaderType::Gemma2
+            | NormalLoaderType::Olmo2
+            | NormalLoaderType::Olmo3
+            | NormalLoaderType::Exaone4
+            | NormalLoaderType::Plamo3
+            | NormalLoaderType::Beam => {
                 format!("{p}.post_feedforward_layernorm.{suffix}")
             }
             _ => return Ok(()),
@@ -1309,7 +1436,11 @@ fn bind_block_tensor(
         "attn_qkv"
             if matches!(
                 loader,
-                NormalLoaderType::Phi3 | NormalLoaderType::Qwen | NormalLoaderType::Minimax01
+                NormalLoaderType::Phi3
+                    | NormalLoaderType::Qwen
+                    | NormalLoaderType::Minimax01
+                    | NormalLoaderType::Jais
+                    | NormalLoaderType::Plamo3
             ) =>
         {
             Some(format!("{p}.self_attn.qkv_proj.{suffix}"))
@@ -1320,6 +1451,10 @@ fn bind_block_tensor(
         "attn_gate" if matches!(loader, NormalLoaderType::Minimax01) => {
             Some(format!("{p}.self_attn.output_gate.{suffix}"))
         }
+        "attn_gate" if matches!(loader, NormalLoaderType::Beam) => Some(match suffix {
+            "bias" => format!("{p}.self_attn.gate_bias"),
+            _ => format!("{p}.self_attn.gate_proj.{suffix}"),
+        }),
         "attn_output" => Some(format!(
             "{p}.self_attn.{}.{suffix}",
             if matches!(loader, NormalLoaderType::Phi2) {
@@ -1964,11 +2099,13 @@ fn dense_mlp_target(
             "down" => "c_proj",
             _ => return None,
         },
-        NormalLoaderType::Phi3 | NormalLoaderType::GLM4 => match projection {
-            "up" => "gate_up_proj",
-            "down" => "down_proj",
-            _ => return None,
-        },
+        NormalLoaderType::Phi3 | NormalLoaderType::GLM4 | NormalLoaderType::Plamo3 => {
+            match projection {
+                "up" => "gate_up_proj",
+                "down" => "down_proj",
+                _ => return None,
+            }
+        }
         NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => match projection {
             "gate" => "w1",
             "up" => "w3",

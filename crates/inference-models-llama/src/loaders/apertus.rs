@@ -13,17 +13,14 @@ impl NormalModelLoader for ApertusLoader {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = ApertusConfig::from_json(config)?;
+        let spec = cfg.decoder_spec(&vb)?;
         Ok(Box::new(ApertusModel::new(
-            &cfg,
+            &spec,
             vb,
-            false,
+            self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
             attention_mechanism,
         )?))
-    }
-
-    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
-        Ok(false)
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

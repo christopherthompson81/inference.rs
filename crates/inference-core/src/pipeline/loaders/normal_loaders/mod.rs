@@ -79,7 +79,7 @@ pub use inference_models_other::loaders::{
     CohereLoader, Ernie4_5Loader, Ernie4_5MoeLoader, Exaone4Loader, ExaoneLoader, ExaoneMoeLoader,
     GptOssLoader, HunYuanDenseV1Loader, HunYuanMoEV1Loader, Jais2Loader, JaisLoader,
     K2HorizonLoader, MapleLoader, MimoV2Loader, Minimax01Loader, MinimaxM2Loader, MinimaxM3Loader,
-    Olmo2Loader, OlmoLoader, OlmoeLoader, Plamo2Loader, Plamo3Loader, PlamoLoader, SarvamMoeLoader,
+    Olmo2Loader, OlmoLoader, OlmoeLoader, Plamo3Loader, PlamoLoader, SarvamMoeLoader,
     SeedOssLoader, SmallThinkerLoader, Spark2_5Loader, Starcoder2Loader, Step3p5Loader, T5Loader,
 };
 #[cfg(feature = "models-phi")]
@@ -93,7 +93,8 @@ pub use inference_models_qwen::loaders::{
 #[cfg(feature = "models-ssm")]
 pub use inference_models_ssm::loaders::{
     ArwkvLoader, FalconH1Loader, GraniteMoeHybridLoader, Inkling2Loader, JambaLoader, Lfm2Loader,
-    Mamba2Loader, MambaLoader, NemotronHLoader, Qrwkv6Loader, Rwkv6Loader, Rwkv7Loader,
+    Mamba2Loader, MambaLoader, NemotronHLoader, Plamo2Loader, Qrwkv6Loader, Rwkv6Loader,
+    Rwkv7Loader,
 };
 
 #[cfg(all(

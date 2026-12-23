@@ -48,7 +48,6 @@ pub mod paddleocr_vl;
 #[cfg(test)]
 mod paddleocr_vl_tests;
 pub mod plamo;
-pub mod plamo2;
 pub mod plamo3;
 mod rope_encoder;
 pub mod seed_oss;
@@ -95,7 +94,6 @@ inference_nn::json_config!(
     olmo::OlmoeConfig,
     paddleocr_vl::config::Config,
     plamo::PlamoConfig,
-    plamo2::Plamo2Config,
     plamo3::Plamo3Config,
     seed_oss::Config,
     smallthinker::SmallThinkerConfig,

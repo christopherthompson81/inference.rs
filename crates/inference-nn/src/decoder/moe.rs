@@ -8,7 +8,7 @@ use inference_tensor::{D, DType, Module, Result, Tensor, nn::Linear};
 use crate::{
     layers::{self, Activation, masker::masked_fill},
     moe::{ExpertProjNames, MoEExperts, MoEExpertsConfig},
-    ops::{MoeRouterScoreFunction, MoeRouterSelectedWeight, MoeRouterTopKConfig},
+    ops::{ExpertGroups, MoeRouterScoreFunction, MoeRouterSelectedWeight, MoeRouterTopKConfig},
     utils::unvarbuilder::UnVarBuilder,
 };
 
@@ -19,7 +19,7 @@ pub const BLOCK_SPARSE_MOE: &str = "block_sparse_moe";
 const ROUTER: &str = "gate";
 const SHARED_EXPERT_GATE: &str = "shared_expert_gate";
 const SELECTION_BIAS: (&str, &str) = ("moe_statics", "e_score_correction_bias");
-// DeepSeek V3's selection bias, a flat `[experts]` vector beside the router
+// DeepSeek V3's selection bias, a flat `[experts]` vector
 const MLP_SELECTION_BIAS: &str = "e_score_correction_bias";
 // DeepSeek V3 divides by the weights' sum plus this
 const SIGMOID_NORM_MIN: f32 = 1e-20;
@@ -42,7 +42,27 @@ pub enum MoeRouting {
         k: usize,
         renormalize: bool,
         scale: f32,
+        groups: Option<ExpertGroups>,
+        bias: SelectionBias,
     },
+}
+
+/// Where the checkpoint keeps DeepSeek V3's selection bias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionBias {
+    /// Beside the router, in the feed-forward (K-EXAONE, MiniMax M2).
+    InFeedForward,
+    /// In the router's module, as DeepSeek V3 has it.
+    InRouter,
+}
+
+impl SelectionBias {
+    fn name(self) -> String {
+        match self {
+            Self::InFeedForward => MLP_SELECTION_BIAS.to_string(),
+            Self::InRouter => format!("{ROUTER}.{MLP_SELECTION_BIAS}"),
+        }
+    }
 }
 
 impl MoeRouting {
@@ -149,22 +169,22 @@ impl SparseMoe {
                 .set_dtype(DType::F32);
             let gate = layers::linear_no_bias(hidden_size, spec.num_experts, router_vb)?;
             let bias_vb = vb.clone().set_device(load.device.clone());
-            let bias = if let MoeRouting::BiasedTopK { .. } = spec.routing {
+            let bias = if let MoeRouting::SigmoidBiasedTopK { bias, .. } = spec.routing {
+                bias_vb
+                    .get_with_hints_dtype(
+                        spec.num_experts,
+                        &bias.name(),
+                        Default::default(),
+                        DType::F32,
+                    )?
+                    .reshape((1, spec.num_experts))?
+            } else {
                 bias_vb.pp(SELECTION_BIAS.0).get_with_hints_dtype(
                     (1, spec.num_experts),
                     SELECTION_BIAS.1,
                     Default::default(),
                     DType::F32,
                 )?
-            } else {
-                bias_vb
-                    .get_with_hints_dtype(
-                        spec.num_experts,
-                        MLP_SELECTION_BIAS,
-                        Default::default(),
-                        DType::F32,
-                    )?
-                    .reshape((1, spec.num_experts))?
             };
             Router::F32 { gate, bias }
         } else if spec.quantized_router {
@@ -305,24 +325,27 @@ impl SparseMoe {
                 k,
                 renormalize,
                 scale,
+                groups,
+                ..
             } => {
                 let Router::F32 { bias, .. } = &self.router else {
                     inference_tensor::bail!("sigmoid biased top-k routing without its f32 router");
                 };
-                let topk = crate::ops::moe_router_topk(
-                    &logits,
-                    MoeRouterTopKConfig {
-                        top_k: k,
-                        score_function: MoeRouterScoreFunction::Sigmoid,
-                        selected_weight: MoeRouterSelectedWeight::Score,
-                        renormalize,
-                        norm_min: SIGMOID_NORM_MIN,
-                        output_scale: scale,
-                        logit_clip: None,
-                    },
-                    Some(bias),
-                    None,
-                )?;
+                let config = MoeRouterTopKConfig {
+                    top_k: k,
+                    score_function: MoeRouterScoreFunction::Sigmoid,
+                    selected_weight: MoeRouterSelectedWeight::Score,
+                    renormalize,
+                    norm_min: SIGMOID_NORM_MIN,
+                    output_scale: scale,
+                    logit_clip: None,
+                };
+                let topk = match groups {
+                    Some(groups) => {
+                        crate::ops::moe_router_grouped_topk(&logits, config, bias, groups)?
+                    }
+                    None => crate::ops::moe_router_topk(&logits, config, Some(bias), None)?,
+                };
                 (topk.values, topk.indices)
             }
         };
@@ -359,11 +382,8 @@ impl SparseMoe {
             Router::Plain { gate, .. } => uvb.pp(ROUTER).add(gate),
             Router::F32 { gate, bias } => {
                 uvb.pp(ROUTER).add(gate);
-                if let MoeRouting::SigmoidBiasedTopK { .. } = self.routing {
-                    uvb.add_tensor(
-                        MLP_SELECTION_BIAS,
-                        bias.flatten_all().expect("a contiguous bias"),
-                    );
+                if let MoeRouting::SigmoidBiasedTopK { bias: at, .. } = self.routing {
+                    uvb.add_tensor(at.name(), bias.flatten_all().expect("a contiguous bias"));
                 } else {
                     uvb.pp(SELECTION_BIAS.0)
                         .add_tensor(SELECTION_BIAS.1, bias.clone());

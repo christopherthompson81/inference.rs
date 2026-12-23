@@ -16,7 +16,7 @@ mod qwen;
 mod rwkv;
 mod ssm;
 mod text;
-mod vocab;
+pub(crate) mod vocab;
 
 pub use inkling2::metadata as inkling2_checkpoint_metadata;
 

@@ -20,7 +20,17 @@ pub struct AttentionDispatch<'a> {
 impl AttentionDispatch<'_> {
     pub fn run(self, q: &Tensor, k: &Tensor, v: &Tensor, mask: &AttentionMask) -> Result<Tensor> {
         let Some(paged_attn) = self.paged_attn else {
-            let (k, v) = self.kv_cache.append(k, v)?;
+            let (mut k, mut v) = self.kv_cache.append(k, v)?;
+            // a cache of every key: one query has no mask to keep it to its window
+            let (queries, keys) = (q.dim(2)?, k.dim(2)?);
+            if let Some(window) = self
+                .sdpa_params
+                .sliding_window
+                .filter(|&window| queries == 1 && window < keys)
+            {
+                k = k.narrow(2, keys - window, window)?;
+                v = v.narrow(2, keys - window, window)?;
+            }
             return Sdpa.run_attention(q, &k, &v, mask, Some(self.flash_params), self.sdpa_params);
         };
         match self.paged_layer {

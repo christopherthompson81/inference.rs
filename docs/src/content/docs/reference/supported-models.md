@@ -105,11 +105,17 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `InternLM3ForCausalLM` | InternLM 3 | <details><summary><code>internlm/internlm3-8b-instruct</code></summary><code>inference run -m internlm/internlm3-8b-instruct</code></details> |
 | `LLaDAModelLM` | LLaDA | <details><summary><code>GSAI-ML/LLaDA-8B-Instruct</code></summary><code>inference run -m GSAI-ML/LLaDA-8B-Instruct</code></details> |
 | `ChameleonForCausalLM` | Chameleon | <details><summary><code>facebook/chameleon-7b</code></summary><code>inference run -m facebook/chameleon-7b</code></details> |
+| `ArceeForCausalLM` | Arcee AFM | <details><summary><code>arcee-ai/AFM-4.5B</code></summary><code>inference run -m arcee-ai/AFM-4.5B</code></details> |
 | `ApertusForCausalLM` | Apertus | <details><summary><code>swiss-ai/Apertus-8B-Instruct-2509</code></summary><code>inference run -m swiss-ai/Apertus-8B-Instruct-2509</code></details> |
 | `NanbeigeForCausalLM` | Nanbeige 4.2 | <details><summary><code>Nanbeige/Nanbeige4.2-3B</code></summary><code>inference run -m Nanbeige/Nanbeige4.2-3B</code></details> |
+| `Jais2ForCausalLM` | Jais 2 | <details><summary><code>inception42/Jais-2-8B-Chat</code></summary><code>inference run -m inception42/Jais-2-8B-Chat</code></details> |
 | `AfmoeForCausalLM` | AFMoE (Trinity) | <details><summary><code>arcee-ai/Trinity-Mini</code></summary><code>inference run -m arcee-ai/Trinity-Mini</code></details> |
+| `PlamoForCausalLM` | PLaMo 1 | <details><summary><code>pfnet/plamo-13b</code></summary><code>inference run -m pfnet/plamo-13b</code></details> |
+| `Plamo2ForCausalLM` | PLaMo 2 | <details><summary><code>pfnet/plamo-2-1b</code></summary><code>inference run -m pfnet/plamo-2-1b</code></details> |
+| `Plamo3ForCausalLM` | PLaMo 3 | <details><summary><code>pfnet/plamo-3-translate-0.8b</code></summary><code>inference run -m pfnet/plamo-3-translate-0.8b</code></details> |
 | `JAISLMHeadModel` | Jais 1 | <details><summary><code>inception42/jais-family-590m</code></summary><code>inference run -m inception42/jais-family-590m</code></details> |
 | `BeamForCausalLM` | Beam | <details><summary><code>reflection/Beam-1.0-501B-A23B</code></summary><code>inference run -m reflection/Beam-1.0-501B-A23B</code></details> |
+| `MapleForCausalLM` | Maple | <details><summary><code>deepgrove/maple-preview</code></summary><code>inference run -m deepgrove/maple-preview</code></details> |
 | `BitnetForCausalLM` | BitNet b1.58 | <details><summary><code>microsoft/bitnet-b1.58-2B-4T</code></summary><code>inference run -m microsoft/bitnet-b1.58-2B-4T</code></details> |
 | `DreamModel` | Dream | <details><summary><code>Dream-org/Dream-v0-Instruct-7B</code></summary><code>inference run -m Dream-org/Dream-v0-Instruct-7B</code></details> |
 | `MiniCPMForCausalLM` | MiniCPM 1, MiniCPM 4 | <details><summary><code>openbmb/MiniCPM4.1-8B</code></summary><code>inference run -m openbmb/MiniCPM4.1-8B</code></details> |

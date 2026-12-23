@@ -97,7 +97,7 @@ pub use safetensors::e8m0_value;
 pub use safetensors::{Shard, ShardedSafeTensors, TensorShapes};
 pub use uqff::{
     BiasShard, IsqCache, QuantizationIssue, QuantizationReport, QuantizedExpertKeys,
-    ShardedVarBuilder, TrackedModule, Tracker, UQFF_REPORT_JSON, UQFF_VERSION_MAJOR,
+    ShardedVarBuilder, StoredLayout, TrackedModule, Tracker, UQFF_REPORT_JSON, UQFF_VERSION_MAJOR,
     UQFF_VERSION_MINOR, UQFF_VERSION_PATCH, UqffArtifactFile, UqffArtifactGroup, UqffArtifacts,
     UqffExpertKeys, UqffFallbackReport, UqffGeneratedBy, UqffInspection, UqffLayerReport,
     UqffMetadataSummary, UqffOutputReport, UqffReader, UqffReport, UqffReportOptions, UqffTensor,

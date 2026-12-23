@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::{
     amoe::AnyMoeLoraTarget,
-    decoder::{DecoderSpec, MlpKind, NormKind, RopeKind},
+    decoder::{DecoderSpec, MlpKind, NormKind, RopeParameters, RopeShape},
     layers::Activation,
     serde_default_fn,
 };
@@ -40,6 +40,8 @@ pub struct Jais2Config {
     pub layer_norm_eps: f64,
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f32,
+    #[serde(alias = "rope_parameters")]
+    pub rope_scaling: Option<RopeParameters>,
     #[serde(default = "default_relu2")]
     pub hidden_act: Activation,
     #[serde(default = "default_true")]
@@ -62,8 +64,8 @@ impl Jais2Config {
             .unwrap_or(self.hidden_size / self.num_attention_heads)
     }
 
-    pub fn decoder_spec(&self) -> DecoderSpec {
-        DecoderSpec {
+    pub fn decoder_spec(&self) -> inference_tensor::Result<DecoderSpec> {
+        Ok(DecoderSpec {
             vocab_size: self.vocab_size,
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
@@ -72,9 +74,14 @@ impl Jais2Config {
             head_dim: self.head_dim(),
             hidden_act: self.hidden_act,
             rms_norm_eps: self.layer_norm_eps,
-            rope: RopeKind::Default {
-                theta: self.rope_theta,
-            },
+            rope: RopeParameters::kind(
+                self.rope_scaling.as_ref(),
+                RopeShape {
+                    theta: self.rope_theta,
+                    head_dim: self.head_dim(),
+                    max_position_embeddings: self.max_position_embeddings,
+                },
+            )?,
             max_position_embeddings: self.max_position_embeddings,
             qkv_bias: self.attention_bias,
             o_bias: self.attention_bias,
@@ -87,7 +94,7 @@ impl Jais2Config {
                 bias: self.mlp_bias,
             },
             ..Default::default()
-        }
+        })
     }
 }
 

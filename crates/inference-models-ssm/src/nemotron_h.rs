@@ -233,6 +233,7 @@ impl Config {
                     mixer,
                     names: BlockNames {
                         norm: format!("{layer}.norm"),
+                        post_norm: None,
                         mixer: format!("{layer}.mixer"),
                         mamba: None,
                         ffn: None,
@@ -250,6 +251,7 @@ impl Config {
                 })?;
             block.names.ffn = Some(FfnNames {
                 norm: format!("{layer}.norm"),
+                post_norm: None,
                 module: format!("{layer}.mixer"),
                 kind: match kind {
                     LayerKind::Moe => FfnKind::Moe,
@@ -330,10 +332,12 @@ impl Config {
                 mixer: GraniteLayerType::Attention,
                 names: BlockNames {
                     norm: "layers.0.norm".into(),
+                    post_norm: None,
                     mixer: "layers.0.mixer".into(),
                     mamba: None,
                     ffn: Some(FfnNames {
                         norm: "layers.1.norm".into(),
+                        post_norm: None,
                         module: "layers.1.mixer".into(),
                         kind: FfnKind::Moe,
                         moe: Some(self.moe_spec(MTP_LAYER)),
@@ -401,6 +405,7 @@ impl Config {
             mamba_gated_norm: true,
             mup: None,
             mamba1: None,
+            head_qk_norm: None,
         })
     }
 }

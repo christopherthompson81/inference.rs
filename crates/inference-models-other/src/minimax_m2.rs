@@ -6,7 +6,9 @@ use inference_tensor::Result;
 use serde::Serialize;
 
 use crate::{
-    decoder::{BLOCK_SPARSE_MOE, DecoderSpec, MoeRouting, MoeSpec, QkNorm, RopeKind},
+    decoder::{
+        BLOCK_SPARSE_MOE, DecoderSpec, MoeRouting, MoeSpec, QkNorm, RopeKind, SelectionBias,
+    },
     layers::Activation,
     moe::ExpertProjNames,
     serde_default_fn,
@@ -129,6 +131,8 @@ impl Config {
                 k: self.num_experts_per_tok,
                 renormalize: true,
                 scale: 1.0,
+                groups: None,
+                bias: SelectionBias::InFeedForward,
             },
             ("softmax", false) => MoeRouting::TopK {
                 k: self.num_experts_per_tok,

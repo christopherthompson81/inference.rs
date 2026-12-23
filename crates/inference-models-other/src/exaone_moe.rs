@@ -6,7 +6,10 @@ use inference_tensor::Result;
 use serde::Serialize;
 
 use crate::{
-    decoder::{DecoderSpec, MoeRouting, MoeSpec, MtpSpec, NormNames, SharedExpertSpec, exaone4},
+    decoder::{
+        DecoderSpec, MoeRouting, MoeSpec, MtpSpec, NormNames, SelectionBias, SharedExpertSpec,
+        exaone4,
+    },
     moe::ExpertProjNames,
 };
 
@@ -75,6 +78,8 @@ impl Config {
                 k: self.num_experts_per_tok,
                 renormalize: self.norm_topk_prob,
                 scale: self.routed_scaling_factor,
+                groups: None,
+                bias: SelectionBias::InFeedForward,
             },
             quantized_router: false,
             expert_names: ExpertProjNames::DEFAULT,

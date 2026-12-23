@@ -3,6 +3,7 @@
 use std::{collections::HashMap, sync::atomic::Ordering};
 
 use crate::metadata::ContentMetadata;
+use crate::plamo_tokenizer::{PlamoRuns, PlamoToken, PlamoTokenKind, plamo_tokenizer};
 use ahash::AHashMap;
 use anyhow::Result;
 use inference_nn::utils::debug::DEBUG;
@@ -28,8 +29,12 @@ type BpeVocab = AHashMap<String, u32>;
 type BpeMerges = Vec<(String, String)>;
 
 const RWKV_TOKENIZER_MODEL: &str = "rwkv";
+const PLAMO2_TOKENIZER_MODEL: &str = "plamo2";
+const PLAMO3_TOKENIZER_MODEL: &str = "plamo3";
 const GPT2_REGEX: &str =
     "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
+// Llama 3's split, its long runs of whitespace cut into powers of two
+const JAIS2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s{512}(?!\S)|\s{256}(?!\S)|\s{128}(?!\S)|\s{64}(?!\S)|\s{32}(?!\S)|\s{16}(?!\S)|\s{8}(?!\S)|\s{4}(?!\S)|\s{1,2}(?!\S)|\s{1}";
 const LLAMA3_REGEX: &str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 /// Kimi K2's split (`tokenization_kimi.py`'s `pat_str`): Han runs apart from other letters, which the intersections
 /// leave out of the word runs.
@@ -69,6 +74,7 @@ const DEEPSEEK_V3_REGEXES: &[&str] = &[
 const GPT4O_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const TEKKEN_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const GGML_TOKEN_TYPE_NORMAL: i32 = 1;
+const GGML_TOKEN_TYPE_UNKNOWN: i32 = 2;
 const GGML_TOKEN_TYPE_CONTROL: i32 = 3;
 const GGML_TOKEN_TYPE_BYTE: i32 = 6;
 // Matched whole but decoded as text, as transformers and llama.cpp do (Ernie's digits, Qwen's think and tool tags)
@@ -237,8 +243,11 @@ impl TryFrom<ContentMetadata<'_>> for PropsGGUF {
         let required = ["model", "tokens", "eos_token_id"];
         c.has_required_keys(&required)?;
 
+        let model: String = c.get_value("model")?;
+        // the published PLaMo 2 files predate the key, and every checkpoint of it starts with the token
+        let starts_with_bos = model == PLAMO2_TOKENIZER_MODEL;
         let props = Self {
-            model: c.get_value("model")?,
+            model,
             pre: c.get_option_value("pre")?,
             tokens: c.get_value("tokens")?,
             added_tokens: c.get_value("added_tokens").ok(),
@@ -247,7 +256,9 @@ impl TryFrom<ContentMetadata<'_>> for PropsGGUF {
             unk: c.get_value("unknown_token_id").ok(),
             eos: c.get_value("eos_token_id")?,
             bos: c.get_value("bos_token_id").ok(),
-            add_bos: c.get_option_value("add_bos_token")?.unwrap_or(false),
+            add_bos: c
+                .get_option_value("add_bos_token")?
+                .unwrap_or(starts_with_bos),
             add_space_prefix: c.get_option_value("add_space_prefix")?,
         };
 
@@ -318,6 +329,9 @@ pub fn convert_gguf_metadata_to_hf_tokenizer(
                 crate::rwkv_tokenizer::rwkv_world_tokenizer(&tokens)?,
                 TokenizerKind::GreedyTrie,
             )
+        }
+        PLAMO2_TOKENIZER_MODEL | PLAMO3_TOKENIZER_MODEL => {
+            (plamo(&props, &token_types, values)?, TokenizerKind::Unigram)
         }
         other => {
             anyhow::bail!("Tokenizer model `{other}` not supported.");
@@ -710,8 +724,8 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: false,
             normalize_nfc: true,
         },
-        // granite-docling, olmo and exaone4 share llama.cpp's GPT-2 case
-        "gpt-2" | "phi-2" | "modern-bert" | "granite-docling" | "olmo" | "exaone4" => {
+        // granite-docling, olmo, exaone4 and jais share llama.cpp's GPT-2 case
+        "gpt-2" | "phi-2" | "modern-bert" | "granite-docling" | "olmo" | "exaone4" | "jais" => {
             BpePreTokenizerSpec {
                 kind: BpePreTokenizerKind::Gpt2,
                 regexes: &[GPT2_REGEX],
@@ -719,6 +733,12 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
                 normalize_nfc: false,
             }
         }
+        "jais-2" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Llama3,
+            regexes: &[JAIS2_REGEX],
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
         // Granite 3.x / 4.1 convert as refact and EXAONE 3 as exaone: llama.cpp splits both exactly as starcoder
         "starcoder" | "smollm" | "refact" | "exaone" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Starcoder,
@@ -783,6 +803,41 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         }
     };
     Ok(spec)
+}
+
+fn plamo(p: &PropsGGUF, token_types: &[i32], values: &HashMap<String, Value>) -> Result<Tokenizer> {
+    let scores = p
+        .scores
+        .as_ref()
+        .filter(|scores| scores.len() == p.tokens.len() && token_types.len() == p.tokens.len())
+        .ok_or_else(|| anyhow::anyhow!("a PLaMo tokenizer needs a score and a type per token"))?;
+    let tokens = p
+        .tokens
+        .iter()
+        .zip(scores)
+        .zip(token_types)
+        .map(|((text, &score), &ty)| PlamoToken {
+            text: text.clone(),
+            score: f64::from(score),
+            kind: match ty {
+                GGML_TOKEN_TYPE_UNKNOWN => PlamoTokenKind::Unknown,
+                GGML_TOKEN_TYPE_BYTE => PlamoTokenKind::Byte,
+                GGML_TOKEN_TYPE_NORMAL => PlamoTokenKind::Normal,
+                _ => PlamoTokenKind::Control,
+            },
+        })
+        .collect::<Vec<_>>();
+    let threshold = |key: &str, default| {
+        values
+            .get(&format!("tokenizer.ggml.break_around_{key}_threshold"))
+            .and_then(|value| value.to_u32().ok())
+            .map_or(default, |value| value as usize)
+    };
+    let runs = (p.model == PLAMO3_TOKENIZER_MODEL).then(|| PlamoRuns {
+        spaces: threshold("consecutive_spaces", PlamoRuns::PLAMO3.spaces),
+        repeated: threshold("repeated_chars", PlamoRuns::PLAMO3.repeated),
+    });
+    plamo_tokenizer(&tokens, runs, p.bos.filter(|_| p.add_bos))
 }
 
 fn unigram_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
@@ -1427,6 +1482,45 @@ mod tests {
     }
 
     #[test]
+    fn a_plamo2_file_without_the_bos_key_still_adds_it() -> Result<()> {
+        let pieces = [("<|plamo:unk|>", 2), ("<|plamo:bos|>", 3), ("a", 1)];
+        let array = |values: Vec<Value>| Value::Array(values);
+        let mut values: HashMap<String, Value> = [
+            ("model", Value::String("plamo2".to_string())),
+            (
+                "tokens",
+                array(
+                    pieces
+                        .map(|(text, _)| Value::String(text.to_string()))
+                        .to_vec(),
+                ),
+            ),
+            ("scores", array(vec![Value::F32(-1.0); pieces.len()])),
+            (
+                "token_type",
+                array(pieces.map(|(_, kind)| Value::I32(kind)).to_vec()),
+            ),
+            ("bos_token_id", Value::U32(1)),
+            ("eos_token_id", Value::U32(1)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (format!("tokenizer.ggml.{key}"), value))
+        .collect();
+        let ids = |values: &HashMap<String, Value>| -> Result<Vec<u32>> {
+            let tokenizer = convert_gguf_metadata_to_hf_tokenizer(values)?.tokenizer;
+            let encoding = tokenizer.encode("a", true).map_err(anyhow::Error::msg)?;
+            Ok(encoding.get_ids().to_vec())
+        };
+        assert_eq!(ids(&values)?, [1, 2]);
+        values.insert(
+            "tokenizer.ggml.add_bos_token".to_string(),
+            Value::Bool(false),
+        );
+        assert_eq!(ids(&values)?, [2]);
+        Ok(())
+    }
+
+    #[test]
     fn accepts_matching_external_tokenizer_and_preserves_special_tokens() {
         let tokens = ["<eos>", "a", "b", "ab"];
         let conversion = validate_external_gguf_tokenizer(
@@ -1801,6 +1895,8 @@ mod tests {
             ("qwen4", BpePreTokenizerKind::Qwen2, true, false, 1),
             ("gpt-2", BpePreTokenizerKind::Gpt2, false, false, 1),
             ("phi-2", BpePreTokenizerKind::Gpt2, false, false, 1),
+            ("jais", BpePreTokenizerKind::Gpt2, false, false, 1),
+            ("jais-2", BpePreTokenizerKind::Llama3, false, false, 1),
             (
                 "granite-docling",
                 BpePreTokenizerKind::Gpt2,
