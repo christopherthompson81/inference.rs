@@ -227,9 +227,20 @@ impl Recorder<'_> {
             op.src_dtype.code() as usize,
             0,
         ])?;
-        let groups = op.supers.div_ceil(K_WORKGROUP_SIZE);
+        let groups = op
+            .supers
+            .div_ceil(if op.kind == SuperBlockQuantKind::Iq4Xs {
+                8
+            } else {
+                K_WORKGROUP_SIZE
+            });
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.quantize_k_weight.dispatch(
+        let kernel = if op.kind == SuperBlockQuantKind::Iq4Xs {
+            &self.context.kernels.quantize_iq4_xs
+        } else {
+            &self.context.kernels.quantize_k_weight
+        };
+        kernel.dispatch(
             self,
             &[op.src.buffer, op.out.buffer],
             &push,
@@ -396,13 +407,12 @@ impl Recorder<'_> {
             return Ok(());
         }
         let push = crate::fp8::push(&[op.rows, op.cols, op.src_dtype.code() as usize, 0])?;
-        let groups = op.rows.div_ceil(K_WORKGROUP_SIZE);
-        let groups_x = crate::ops::grid_x(groups);
+        let groups_x = crate::ops::grid_x(op.rows);
         self.context.kernels.quantize_iq4_ks.dispatch(
             self,
             &[op.src.buffer, op.out.buffer],
             &push,
-            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
         );
         self.retain(op.src.clone());
         self.retain(op.out.clone());

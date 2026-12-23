@@ -1,21 +1,20 @@
 #version 450
 // GGUF IQ4_KS row weight encoder on Vulkan (no imatrix):
-// One thread per row (`cols` a multiple of 256).
-// Row layout: 4-byte f32 row scale `d`, then (cols / 256) super-blocks of 136 bytes:
-//   8 bytes of block scales (bit 0 = shifted flag, bits 1..7 = l + 127)
-//   + 128 bytes of packed 4-bit codebook indices (16 bytes per 32-value block, j / j + 16).
+// One workgroup (128 threads) per row (`cols` a multiple of 256).
+// Threads search 32-value blocks in parallel once, cache (d_blk, shifted) in shared memory,
+// reduce row_d, encode qs + refit sums in parallel, and reduce final_d.
 // Source dtype: 0 = F32, 1 = F16, 2 = BF16.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_GOOGLE_include_directive : require
 #include "bf16.glsl"
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 128) in;
 
 const uint SRC_F32  = 0u;
 const uint SRC_F16  = 1u;
 const uint SRC_BF16 = 2u;
+const uint MAX_CACHED_BLOCKS = 512u; // supports cols up to 16384 in single-search fast path
 
-const float ROUNDING_MAGIC = 12582912.0;
 const float EPS = 1e-16;
 
 layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
@@ -36,6 +35,14 @@ const int KVALUES_SHIFT[16] = int[16](
     -123, -100, -79, -61, -45, -31, -18, -6, 5, 17, 29, 42, 57, 73, 93, 117
 );
 
+shared float sh_d_blk[MAX_CACHED_BLOCKS];
+shared uint  sh_shifted[MAX_CACHED_BLOCKS];
+shared float sh_max[128];
+shared float sh_max_abs[128];
+shared float sh_sqx[128];
+shared float sh_sq2[128];
+shared uint  sh_sc[MAX_CACHED_BLOCKS];
+
 float read_val(uint idx) {
     if (pc.src_dtype == SRC_BF16) return bf16_bits_to_f32(uint(x16[idx]));
     if (pc.src_dtype == SRC_F16) return unpackHalf2x16(uint(x16[idx])).x;
@@ -47,15 +54,22 @@ int nearest_int(float x) {
 }
 
 int best_idx(float x, bool shifted) {
-    int best = 0;
-    int first = shifted ? KVALUES_SHIFT[0] : KVALUES_BASE[0];
-    float best_err = abs(float(first) - x);
-    for (int i = 1; i < 16; ++i) {
-        int val = shifted ? KVALUES_SHIFT[i] : KVALUES_BASE[i];
-        float err = abs(float(val) - x);
-        if (err < best_err) { best_err = err; best = i; }
+    // KVALUES_SHIFT[i] == KVALUES_BASE[i] + 4 for all i, so shift x by -4 instead of branching on a table.
+    float y = shifted ? x - 4.0 : x;
+    if (y <= -4.5) {
+        if (y <= -57.0) {
+            if (y <= -93.5) return y <= -115.5 ? 0 : 1;
+            return y <= -74.0 ? 2 : 3;
+        }
+        if (y <= -28.5) return y <= -42.0 ? 4 : 5;
+        return y <= -16.0 ? 6 : 7;
     }
-    return best;
+    if (y <= 45.5) {
+        if (y <= 19.0) return y <= 7.0 ? 8 : 9;
+        return y <= 31.5 ? 10 : 11;
+    }
+    if (y <= 79.0) return y <= 61.0 ? 12 : 13;
+    return y <= 101.0 ? 14 : 15;
 }
 
 int codebook_val(int idx, bool shifted) {
@@ -86,9 +100,30 @@ void eval_block(float inv, bool shifted, float v[32], float w[32], inout float d
     }
 }
 
+void search_block(uint idx, out float d_blk, out bool is_shifted, out float v[32], out float w[32]) {
+    float amax = 0.0;
+    float max_v = 0.0;
+    for (uint i = 0u; i < 32u; ++i) {
+        v[i] = read_val(idx + i);
+        w[i] = v[i] * v[i];
+        if (abs(v[i]) > amax) { amax = abs(v[i]); max_v = v[i]; }
+    }
+    d_blk = 0.0;
+    is_shifted = false;
+    if (amax < EPS) return;
+    d_blk = -max_v / float(KVALUES_BASE[0]);
+    float best = 0.0;
+    eval_block(1.0 / d_blk, false, v, w, d_blk, best, is_shifted);
+    for (int itry = -7; itry <= 7; ++itry) {
+        eval_block((float(itry) + float(KVALUES_BASE[0])) / max_v, false, v, w, d_blk, best, is_shifted);
+        eval_block((float(itry) + float(KVALUES_SHIFT[0])) / max_v, true, v, w, d_blk, best, is_shifted);
+    }
+}
+
 void main() {
-    uint row = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
 
     uint supers = pc.cols / 256u;
     uint row_blocks = pc.cols / 32u;
@@ -96,95 +131,117 @@ void main() {
     uint row_words = 1u + supers * 34u;
     uint out_row = row * row_words;
 
-    float max_scale = 0.0;
-    float max_abs_scale = 0.0;
+    bool cache = row_blocks <= MAX_CACHED_BLOCKS;
+    float local_max = 0.0;
+    float local_max_abs = 0.0;
 
-    // Pass 1: find row scale from each block's best scale.
-    for (uint b = 0u; b < row_blocks; ++b) {
+    // Pass 1: search each block once in parallel.
+    for (uint b = tid; b < row_blocks; b += 128u) {
         float v[32];
         float w[32];
-        float amax = 0.0;
-        float max_v = 0.0;
-        for (uint i = 0u; i < 32u; ++i) {
-            v[i] = read_val(row_x + b * 32u + i);
-            w[i] = v[i] * v[i];
-            if (abs(v[i]) > amax) { amax = abs(v[i]); max_v = v[i]; }
+        float d_blk;
+        bool is_shifted;
+        search_block(row_x + b * 32u, d_blk, is_shifted, v, w);
+        if (cache) {
+            sh_d_blk[b] = d_blk;
+            sh_shifted[b] = is_shifted ? 1u : 0u;
         }
-        if (amax < EPS) continue;
-        float d = -max_v / float(KVALUES_BASE[0]);
-        float best = 0.0;
-        bool is_shifted = false;
-        eval_block(1.0 / d, false, v, w, d, best, is_shifted);
-        for (int itry = -7; itry <= 7; ++itry) {
-            eval_block((float(itry) + float(KVALUES_BASE[0])) / max_v, false, v, w, d, best, is_shifted);
-            eval_block((float(itry) + float(KVALUES_SHIFT[0])) / max_v, true, v, w, d, best, is_shifted);
-        }
-        if (abs(d) > max_abs_scale) {
-            max_abs_scale = abs(d);
-            max_scale = d;
+        if (abs(d_blk) > local_max_abs) {
+            local_max_abs = abs(d_blk);
+            local_max = d_blk;
         }
     }
+    sh_max[tid] = local_max;
+    sh_max_abs[tid] = local_max_abs;
+    barrier();
 
-    float row_d = -max_scale / 127.0;
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (sh_max_abs[tid + s] > sh_max_abs[tid]) {
+                sh_max_abs[tid] = sh_max_abs[tid + s];
+                sh_max[tid] = sh_max[tid + s];
+            }
+        }
+        barrier();
+    }
+
+    float row_d = -sh_max[0] / 127.0;
     if (row_d == 0.0) {
-        for (uint k = 0u; k < row_words; ++k) out_u32[out_row + k] = 0u;
+        for (uint k = tid; k < row_words; k += 128u) out_u32[out_row + k] = 0u;
         return;
     }
 
-    // Pass 2: encode each super-block and accumulate refit sums.
+    // Pass 2: encode blocks and accumulate refit sums in parallel.
     float id = 1.0 / row_d;
     float sumqx = 0.0;
     float sumq2 = 0.0;
-    for (uint sb = 0u; sb < supers; ++sb) {
-        uint out_sb = out_row + 1u + sb * 34u;
-        uint sc_bytes[8];
-        for (uint ib = 0u; ib < 8u; ++ib) {
-            uint b = sb * 8u + ib;
-            float v[32];
-            float w[32];
-            float amax = 0.0;
-            float max_v = 0.0;
+    for (uint b = tid; b < row_blocks; b += 128u) {
+        float v[32];
+        float w[32];
+        float d_blk;
+        bool is_shifted;
+        if (cache) {
             for (uint i = 0u; i < 32u; ++i) {
                 v[i] = read_val(row_x + b * 32u + i);
                 w[i] = v[i] * v[i];
-                if (abs(v[i]) > amax) { amax = abs(v[i]); max_v = v[i]; }
             }
-            float d_blk = 0.0;
-            bool is_shifted = false;
-            if (amax >= EPS) {
-                d_blk = -max_v / float(KVALUES_BASE[0]);
-                float best = 0.0;
-                eval_block(1.0 / d_blk, false, v, w, d_blk, best, is_shifted);
-                for (int itry = -7; itry <= 7; ++itry) {
-                    eval_block((float(itry) + float(KVALUES_BASE[0])) / max_v, false, v, w, d_blk, best, is_shifted);
-                    eval_block((float(itry) + float(KVALUES_SHIFT[0])) / max_v, true, v, w, d_blk, best, is_shifted);
-                }
-            }
-            int l = clamp(nearest_int(0.5 * (id * d_blk + 127.0)), 0, 127) << 1;
-            sc_bytes[ib] = uint((is_shifted ? 1 : 0) | l);
-            l -= 127;
-            float dl = row_d * float(l);
-            float idl = dl != 0.0 ? 1.0 / dl : 0.0;
-            uint qs[16];
-            for (uint j = 0u; j < 16u; ++j) {
-                int i1 = best_idx(idl * v[j], is_shifted);
-                int i2 = best_idx(idl * v[j + 16u], is_shifted);
-                qs[j] = uint(i1 | (i2 << 4));
-                float q1 = float(codebook_val(i1, is_shifted)) * float(l);
-                float q2 = float(codebook_val(i2, is_shifted)) * float(l);
-                sumqx += w[j] * q1 * v[j] + w[j + 16u] * q2 * v[j + 16u];
-                sumq2 += w[j] * q1 * q1 + w[j + 16u] * q2 * q2;
-            }
-            for (uint kw = 0u; kw < 4u; ++kw) {
-                uint base = kw * 4u;
-                out_u32[out_sb + 2u + ib * 4u + kw] =
-                    qs[base] | (qs[base + 1u] << 8u) | (qs[base + 2u] << 16u) | (qs[base + 3u] << 24u);
-            }
+            d_blk = sh_d_blk[b];
+            is_shifted = sh_shifted[b] != 0u;
+        } else {
+            search_block(row_x + b * 32u, d_blk, is_shifted, v, w);
         }
-        out_u32[out_sb] = sc_bytes[0] | (sc_bytes[1] << 8u) | (sc_bytes[2] << 16u) | (sc_bytes[3] << 24u);
-        out_u32[out_sb + 1u] = sc_bytes[4] | (sc_bytes[5] << 8u) | (sc_bytes[6] << 16u) | (sc_bytes[7] << 24u);
+
+        int l = clamp(nearest_int(0.5 * (id * d_blk + 127.0)), 0, 127) << 1;
+        uint sc_byte = uint((is_shifted ? 1 : 0) | l);
+        if (cache) sh_sc[b] = sc_byte;
+        l -= 127;
+        float dl = row_d * float(l);
+        float idl = dl != 0.0 ? 1.0 / dl : 0.0;
+
+        uint sb = b >> 3u;
+        uint ib = b & 7u;
+        uint out_sb = out_row + 1u + sb * 34u;
+        uint qs[16];
+        for (uint j = 0u; j < 16u; ++j) {
+            int i1 = best_idx(idl * v[j], is_shifted);
+            int i2 = best_idx(idl * v[j + 16u], is_shifted);
+            qs[j] = uint(i1 | (i2 << 4));
+            float q1 = float(codebook_val(i1, is_shifted)) * float(l);
+            float q2 = float(codebook_val(i2, is_shifted)) * float(l);
+            sumqx += w[j] * q1 * v[j] + w[j + 16u] * q2 * v[j + 16u];
+            sumq2 += w[j] * q1 * q1 + w[j + 16u] * q2 * q2;
+        }
+        for (uint kw = 0u; kw < 4u; ++kw) {
+            uint base = kw * 4u;
+            out_u32[out_sb + 2u + ib * 4u + kw] =
+                qs[base] | (qs[base + 1u] << 8u) | (qs[base + 2u] << 16u) | (qs[base + 3u] << 24u);
+        }
     }
 
-    float final_d = sumq2 > 0.0 ? sumqx / sumq2 : row_d;
-    out_u32[out_row] = floatBitsToUint(final_d);
+    sh_sqx[tid] = sumqx;
+    sh_sq2[tid] = sumq2;
+    barrier();
+
+    // Pack the 8 scale bytes per super-block into 2 uint32_t words.
+    if (cache) {
+        for (uint sb = tid; sb < supers; sb += 128u) {
+            uint out_sb = out_row + 1u + sb * 34u;
+            uint b0 = sb * 8u;
+            out_u32[out_sb] = sh_sc[b0] | (sh_sc[b0 + 1u] << 8u) | (sh_sc[b0 + 2u] << 16u) | (sh_sc[b0 + 3u] << 24u);
+            out_u32[out_sb + 1u] = sh_sc[b0 + 4u] | (sh_sc[b0 + 5u] << 8u) | (sh_sc[b0 + 6u] << 16u) | (sh_sc[b0 + 7u] << 24u);
+        }
+    }
+
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sh_sqx[tid] += sh_sqx[tid + s];
+            sh_sq2[tid] += sh_sq2[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float final_d = sh_sq2[0] > 0.0 ? sh_sqx[0] / sh_sq2[0] : row_d;
+        out_u32[out_row] = floatBitsToUint(final_d);
+    }
 }
