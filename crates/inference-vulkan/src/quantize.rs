@@ -43,6 +43,15 @@ pub struct Mxfp4Quantize<'a> {
     pub scales: &'a Arc<Buffer>,
 }
 
+/// Quantizes `rows` rows of `cols` values (`cols % 256 == 0`) into GGUF `IQ4_KS` rows (no imatrix).
+pub struct Iq4KsQuantize<'a> {
+    pub src_dtype: QuantizeSrcDType,
+    pub rows: usize,
+    pub cols: usize,
+    pub src: &'a Arc<Buffer>,
+    pub out: &'a Arc<Buffer>,
+}
+
 /// A GGUF 256-value super-block weight format encoded by `quantize_k_weight.comp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuperBlockQuantKind {
@@ -218,9 +227,20 @@ impl Recorder<'_> {
             op.src_dtype.code() as usize,
             0,
         ])?;
-        let groups = op.supers.div_ceil(K_WORKGROUP_SIZE);
+        let groups = op
+            .supers
+            .div_ceil(if op.kind == SuperBlockQuantKind::Iq4Xs {
+                8
+            } else {
+                K_WORKGROUP_SIZE
+            });
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.quantize_k_weight.dispatch(
+        let kernel = if op.kind == SuperBlockQuantKind::Iq4Xs {
+            &self.context.kernels.quantize_iq4_xs
+        } else {
+            &self.context.kernels.quantize_k_weight
+        };
+        kernel.dispatch(
             self,
             &[op.src.buffer, op.out.buffer],
             &push,
@@ -365,6 +385,37 @@ impl Recorder<'_> {
         for buffer in [op.src, op.blocks, op.scales] {
             self.retain(buffer.clone());
         }
+        Ok(())
+    }
+
+    /// Records [`Iq4KsQuantize`].
+    pub fn quantize_iq4_ks(&self, op: &Iq4KsQuantize<'_>) -> Result<()> {
+        let src_bytes = op.rows * op.cols * op.src_dtype.elem_bytes();
+        let row_bytes = 4 + (op.cols / 256) * 136;
+        let out_bytes = op.rows * row_bytes;
+        if op.cols == 0
+            || !op.cols.is_multiple_of(256)
+            || op.src.len() < src_bytes
+            || op.out.len() < out_bytes
+        {
+            return Err(Error::Invalid(format!(
+                "IQ4_KS quantize ({}x{}) needs {src_bytes} src / {out_bytes} out bytes",
+                op.rows, op.cols
+            )));
+        }
+        if op.rows == 0 {
+            return Ok(());
+        }
+        let push = crate::fp8::push(&[op.rows, op.cols, op.src_dtype.code() as usize, 0])?;
+        let groups_x = crate::ops::grid_x(op.rows);
+        self.context.kernels.quantize_iq4_ks.dispatch(
+            self,
+            &[op.src.buffer, op.out.buffer],
+            &push,
+            [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(op.src.clone());
+        self.retain(op.out.clone());
         Ok(())
     }
 }
@@ -1036,6 +1087,98 @@ mod tests {
                 want_scales.as_slice(),
                 "mxfp4 scales/{src_dtype:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_iq4_ks_quantize_roundtrip() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        const BASE: [i8; 16] = [
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        ];
+        const SHIFT: [i8; 16] = [
+            -123, -100, -79, -61, -45, -31, -18, -6, 5, 17, 29, 42, 57, 73, 93, 117,
+        ];
+        let (rows, cols) = (3usize, 256usize);
+        let mut raw: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32 * 0.23).sin()) * 0.5)
+            .collect();
+        // Zero row.
+        raw[cols..2 * cols].fill(0.0);
+
+        let row_bytes = 4 + (cols / 256) * 136;
+        for src_dtype in [
+            QuantizeSrcDType::F32,
+            QuantizeSrcDType::F16,
+            QuantizeSrcDType::Bf16,
+        ] {
+            let (src_bytes, decoded): (Vec<u8>, Vec<f32>) = match src_dtype {
+                QuantizeSrcDType::F32 => (
+                    raw.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    raw.clone(),
+                ),
+                QuantizeSrcDType::F16 => {
+                    let h: Vec<half::f16> = raw.iter().map(|&v| half::f16::from_f32(v)).collect();
+                    (
+                        h.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        h.iter().map(|v| v.to_f32()).collect(),
+                    )
+                }
+                QuantizeSrcDType::Bf16 => {
+                    let h: Vec<half::bf16> = raw.iter().map(|&v| half::bf16::from_f32(v)).collect();
+                    (
+                        h.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        h.iter().map(|v| v.to_f32()).collect(),
+                    )
+                }
+            };
+            let src = Arc::new(Buffer::with_bytes(context.device(), &src_bytes)?);
+            let out = Arc::new(Buffer::new(context.device(), rows * row_bytes)?);
+            let op = Iq4KsQuantize {
+                src_dtype,
+                rows,
+                cols,
+                src: &src,
+                out: &out,
+            };
+            context.submit(|r| r.quantize_iq4_ks(&op))?;
+            let got = out.read()?;
+            let mut recon = Vec::with_capacity(rows * cols);
+            for r in 0..rows {
+                let row = &got[r * row_bytes..(r + 1) * row_bytes];
+                let d = f32::from_le_bytes(row[0..4].try_into().unwrap());
+                for sb in 0..(cols / 256) {
+                    let blk = &row[4 + sb * 136..4 + (sb + 1) * 136];
+                    for ib in 0..8 {
+                        let sc = blk[ib];
+                        let tbl = if sc & 1 != 0 { &SHIFT } else { &BASE };
+                        let l = i32::from(sc & 0xfe) - 127;
+                        let dl = d * l as f32;
+                        let qs = &blk[8 + ib * 16..8 + (ib + 1) * 16];
+                        let mut vals = [0f32; 32];
+                        for j in 0..16 {
+                            vals[j] = dl * f32::from(tbl[usize::from(qs[j] & 0xf)]);
+                            vals[j + 16] = dl * f32::from(tbl[usize::from(qs[j] >> 4)]);
+                        }
+                        recon.extend_from_slice(&vals);
+                    }
+                }
+            }
+            let zero_max = recon[cols..2 * cols]
+                .iter()
+                .fold(0.0f32, |m, &v| m.max(v.abs()));
+            assert_eq!(zero_max, 0.0, "iq4_ks zero row/{src_dtype:?}");
+            let mse = recon
+                .iter()
+                .zip(&decoded)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                / decoded.len() as f32;
+            let rmse = mse.sqrt();
+            assert!(rmse < 0.04, "iq4_ks/{src_dtype:?} rmse {rmse} >= 0.04");
         }
         Ok(())
     }
