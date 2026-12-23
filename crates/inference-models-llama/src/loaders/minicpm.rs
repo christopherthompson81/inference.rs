@@ -22,6 +22,10 @@ impl NormalModelLoader for MiniCpmLoader {
         )?))
     }
 
+    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(MiniCpmConfig::from_json(config)?))
     }
@@ -120,6 +124,10 @@ impl NormalModelLoader for MiniCpm3Loader {
             normal_loading_metadata,
             attention_mechanism,
         )?))
+    }
+
+    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
+        Ok(false)
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

@@ -27,6 +27,10 @@ impl NormalModelLoader for BailingMoeV3Loader {
         )?))
     }
 
+    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(BailingMoeV3Config::from_json(config)?))
     }
@@ -151,7 +155,7 @@ impl MultimodalModelLoader for BailingMoeV3VlLoader {
     }
 
     fn supports_paged_attention(&self, _config: &str) -> bool {
-        true
+        false
     }
 
     fn supports_encoder_cache(&self, _config: &str) -> bool {

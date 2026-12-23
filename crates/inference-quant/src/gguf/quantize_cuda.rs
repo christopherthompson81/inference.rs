@@ -2204,6 +2204,53 @@ mod tests {
         Ok(())
     }
 
+    // the encoders matching is not enough: `apply_isq` must pick the same quantizer on either device
+    fn isq_gives_the_same_weights_on_either_device() -> Result<()> {
+        use crate::{IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, UnquantLinear};
+        use std::sync::{Arc, atomic::AtomicUsize};
+        let cuda = Device::new_cuda(0)?;
+        let (rows, cols) = (16, 256);
+        let (values, imatrix) = layer(rows, cols, 11);
+        let isq = |ty: IsqType, device: &Device, w: Option<Vec<f32>>| -> Result<Vec<f32>> {
+            let weight = Tensor::from_slice(&values, (rows, cols), device)?;
+            let config =
+                QuantMethodConfig::Unquantized(inference_tensor::nn::Linear::new(weight, None));
+            let dense: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(config)?);
+            dense
+                .apply_isq(
+                    Some(ty),
+                    device.clone(),
+                    &AtomicUsize::new(0),
+                    w,
+                    QuantizeOntoGuard::new(),
+                )?
+                .dequantize_w()?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1()
+        };
+        for ty in [
+            IsqType::Q4_0,
+            IsqType::Q4_1,
+            IsqType::Q5_0,
+            IsqType::Q5_1,
+            IsqType::Q8_0,
+            IsqType::Q2K,
+            IsqType::Q3K,
+            IsqType::Q4K,
+            IsqType::Q5K,
+            IsqType::Q6K,
+        ] {
+            for w in [None, Some(imatrix.clone())] {
+                let weighed = w.is_some();
+                let on_cpu = isq(ty, &Device::Cpu, w.clone())?;
+                assert_eq!(isq(ty, &cuda, w)?, on_cpu, "{ty:?} imatrix={weighed}");
+            }
+        }
+        Ok(())
+    }
+
     fn isq_cuda_quantize_matches_ik_llama() -> Result<()> {
         use inference_tensor::quantized::{GgmlDType, quantize_blocks};
         let device = Device::new_cuda(0)?;
@@ -2318,6 +2365,7 @@ mod tests {
             mxfp4_layer_matches_the_cpu,
             grid_types_match_the_cpu,
             kt_types_match_the_cpu,
+            isq_gives_the_same_weights_on_either_device,
             isq_cuda_quantize_matches_ik_llama,
             tq_types_match_the_cpu
         ]

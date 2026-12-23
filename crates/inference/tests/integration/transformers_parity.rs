@@ -14,13 +14,8 @@ use inference_quant::ShardedSafeTensors;
 use inference_tensor::{DType, Device, Tensor};
 
 fn fixture_root() -> PathBuf {
-    if let Ok(dir) = std::env::var("PARITY_FIXTURES_DIR") {
-        PathBuf::from(dir)
-    } else {
-        PathBuf::from(
-            "/home/chris/.gemini/antigravity-cli/brain/fd0ce8a2-6017-4a64-9513-bae6fb7c5a0f/scratch/parity",
-        )
-    }
+    let dir = std::env::var_os("PARITY_FIXTURES_DIR");
+    PathBuf::from(dir.expect("PARITY_FIXTURES_DIR names the directory of parity fixtures"))
 }
 
 fn check_model(name: &str, loader: &dyn NormalModelLoader, tol: f32) {

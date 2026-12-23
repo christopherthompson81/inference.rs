@@ -381,7 +381,8 @@ impl MergerNames {
     };
 
     fn detect(vb: &ShardedVarBuilder) -> Self {
-        if vb.contains_tensor("ln_q.weight") {
+        // a made-up checkpoint has every name: Omni only where the standard ones are missing
+        if vb.contains_tensor("ln_q.weight") && !vb.contains_tensor("norm.weight") {
             Self::OMNI
         } else {
             Self::STANDARD
@@ -529,8 +530,9 @@ impl Qwen3VLVisionModel {
         }
 
         let merger = PatchMerger::new(cfg, false, vb.pp("merger"))?;
-        let deepstack_prefix = if vb.contains_tensor("merger_list.0.ln_q.weight")
-            || vb.contains_tensor("merger_list.0.norm.weight")
+        let deepstack_prefix = if !vb.contains_tensor("deepstack_merger_list.0.norm.weight")
+            && (vb.contains_tensor("merger_list.0.ln_q.weight")
+                || vb.contains_tensor("merger_list.0.norm.weight"))
         {
             "merger_list"
         } else {
