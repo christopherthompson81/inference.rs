@@ -10,7 +10,7 @@ Repository code is run from `--remote-code <dir>/<name>`, a directory of its own
 Read them first: they run as you.
 
 With `--published DIR` it reads the real checkpoints `DIR/encoder` and `DIR/colbert` in place of tiny ones, over the texts of
-lfm2_embedding_parity.py, and writes a golden.json beside each for tests/integration/lfm2_encoders.rs.
+lfm2_embedding_parity.py, and writes a golden.json beside each for tests/integration/lfm2_published.rs.
 
 usage: lfm2_tiny_reference.py --remote-code DIR [--only NAME]
        lfm2_tiny_reference.py --published DIR

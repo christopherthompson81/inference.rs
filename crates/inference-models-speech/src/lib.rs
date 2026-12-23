@@ -57,6 +57,28 @@ pub enum SpeechGenerationConfig {
     Chatterbox {
         sampling: chatterbox::ChatterboxSampling,
     },
+    Lfm2Audio {
+        sampling: Lfm2AudioSampling,
+    },
+}
+
+/// LFM2-Audio's sampling of the codes it speaks; a temperature of 0 takes the likeliest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lfm2AudioSampling {
+    pub temperature: f32,
+    pub top_k: usize,
+    pub max_frames: usize,
+}
+
+impl Default for Lfm2AudioSampling {
+    // the temperature and top k of the model card's speech example
+    fn default() -> Self {
+        Self {
+            temperature: 0.8,
+            top_k: 64,
+            max_frames: 4096,
+        }
+    }
 }
 
 impl SpeechGenerationConfig {
@@ -90,6 +112,12 @@ impl SpeechGenerationConfig {
     pub fn chatterbox_default() -> Self {
         Self::Chatterbox {
             sampling: chatterbox::ChatterboxSampling::default(),
+        }
+    }
+
+    pub fn lfm2_audio_default() -> Self {
+        Self::Lfm2Audio {
+            sampling: Lfm2AudioSampling::default(),
         }
     }
 

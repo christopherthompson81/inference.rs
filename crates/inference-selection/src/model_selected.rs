@@ -12,7 +12,7 @@ use inference_core::{
 #[derive(Debug, Clone, Default, PartialEq, inference_json::FromJson, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeechGenerationSpec {
-    /// Dia's audio tokens, or Qwen3-TTS's 80 ms frames.
+    /// Dia's audio tokens, or Qwen3-TTS's and LFM2-Audio's 80 ms frames.
     #[serde(default)]
     pub max_tokens: Option<usize>,
     /// Classifier-free guidance strength.
@@ -67,6 +67,16 @@ impl SpeechGenerationSpec {
                         top_k: self.top_k.unwrap_or(sampling.top_k),
                         max_frames: self.max_tokens.unwrap_or(sampling.max_frames),
                         ..sampling
+                    },
+                }
+            }
+            (SpeechLoaderType::Lfm2Audio, _, _) => {
+                let sampling = inference_core::Lfm2AudioSampling::default();
+                SpeechGenerationConfig::Lfm2Audio {
+                    sampling: inference_core::Lfm2AudioSampling {
+                        temperature: self.temperature.unwrap_or(sampling.temperature),
+                        top_k: self.top_k.unwrap_or(sampling.top_k),
+                        max_frames: self.max_tokens.unwrap_or(sampling.max_frames),
                     },
                 }
             }

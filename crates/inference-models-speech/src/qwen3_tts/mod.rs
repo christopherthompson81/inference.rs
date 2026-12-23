@@ -16,11 +16,11 @@ use std::sync::Arc;
 
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
 use inference_tensor::{DType, Device, Tensor};
-use rand::{Rng, SeedableRng};
+use rand::SeedableRng;
 use rand_isaac::Isaac64Rng;
 use tokenizers::Tokenizer;
 
-use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
+use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference, utils::sample_token};
 use codec::CodecDecoder;
 pub use config::CodecConfig;
 pub use config::Qwen3TtsConfig;
@@ -91,55 +91,6 @@ impl Default for Sampling {
             max_frames: 8192,
         }
     }
-}
-
-fn sample(logits: &[f32], temperature: f32, top_k: usize, top_p: f32, rng: &mut Isaac64Rng) -> u32 {
-    let argmax = || {
-        logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map_or(0, |(i, _)| i)
-    };
-    if temperature <= 0.0 {
-        return u32::try_from(argmax()).expect("vocab fits u32");
-    }
-    let mut ranked: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.is_finite())
-        .map(|(i, &l)| (i, l / temperature))
-        .collect();
-    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    if top_k > 0 {
-        ranked.truncate(top_k);
-    }
-    let max = ranked.first().map_or(0.0, |r| r.1);
-    let mut probs: Vec<f32> = ranked.iter().map(|r| (r.1 - max).exp()).collect();
-    let total: f32 = probs.iter().sum();
-    probs.iter_mut().for_each(|p| *p /= total);
-    if top_p < 1.0 {
-        let mut mass = 0.0;
-        let keep = probs
-            .iter()
-            .position(|&p| {
-                mass += p;
-                mass >= top_p
-            })
-            .map_or(probs.len(), |i| i + 1);
-        probs.truncate(keep);
-        ranked.truncate(keep);
-        let total: f32 = probs.iter().sum();
-        probs.iter_mut().for_each(|p| *p /= total);
-    }
-    let mut draw: f32 = rng.random();
-    for (p, (i, _)) in probs.iter().zip(&ranked) {
-        draw -= p;
-        if draw <= 0.0 {
-            return u32::try_from(*i).expect("vocab fits u32");
-        }
-    }
-    u32::try_from(ranked.last().map_or_else(argmax, |r| r.0)).expect("vocab fits u32")
 }
 
 /// What one request asks the talker for, checked against the checkpoint.
@@ -613,7 +564,7 @@ impl Qwen3Tts {
                     *s = f32::NEG_INFINITY;
                 }
             }
-            let code0 = sample(
+            let code0 = sample_token(
                 &scores,
                 sampling.temperature,
                 sampling.top_k,
@@ -635,7 +586,7 @@ impl Qwen3Tts {
             for group in 1..groups {
                 let sub_offset = if group == 1 { 0 } else { group };
                 let logits = predictor.step(&input, group, &mut sub_cache, sub_offset)?;
-                let code = sample(
+                let code = sample_token(
                     &Self::logits_vec(&logits)?,
                     sampling.sub_temperature,
                     sampling.sub_top_k,
@@ -752,21 +703,5 @@ impl Qwen3Tts {
         };
         let mut rng = Isaac64Rng::seed_from_u64(0);
         self.codes(&self.prompt(text, &voice)?, &sampling, &mut rng)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn greedy_and_top_k_sampling() {
-        let mut rng = Isaac64Rng::seed_from_u64(7);
-        let logits = [0.0, 5.0, 1.0, f32::NEG_INFINITY];
-        assert_eq!(sample(&logits, 0.0, 0, 1.0, &mut rng), 1);
-        for _ in 0..50 {
-            assert_eq!(sample(&logits, 1.0, 1, 1.0, &mut rng), 1);
-            assert_ne!(sample(&logits, 1.0, 3, 1.0, &mut rng), 3);
-        }
     }
 }

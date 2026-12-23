@@ -152,6 +152,25 @@ pub fn stft(xs: &[f32], n_fft: usize, hop: usize) -> (Vec<f32>, usize) {
 
 /// `torch.istft(center=True)` of `exp(rows[..bins]) * e^(i sin(rows[bins..]))`, the generator's spectral head.
 pub fn istft(rows: &[Vec<f32>], n_fft: usize, hop: usize) -> Vec<f32> {
+    let len = hop * (rows[0].len() - 1);
+    overlap_add(rows, n_fft, hop, f32::sin, n_fft / 2, len)
+}
+
+/// Vocos's "same" padding, `hop` samples a frame, of `exp(rows[..bins]) * e^(i rows[bins..])`.
+pub fn istft_same(rows: &[Vec<f32>], n_fft: usize, hop: usize) -> Vec<f32> {
+    let len = hop * rows[0].len();
+    overlap_add(rows, n_fft, hop, |angle| angle, (n_fft - hop) / 2, len)
+}
+
+/// Frames of log magnitudes and `phase`'s angles as `len` samples from `skip` on.
+fn overlap_add(
+    rows: &[Vec<f32>],
+    n_fft: usize,
+    hop: usize,
+    phase: fn(f32) -> f32,
+    skip: usize,
+    len: usize,
+) -> Vec<f32> {
     let bins = n_fft / 2 + 1;
     let frames = rows[0].len();
     let window = hann(n_fft);
@@ -162,7 +181,7 @@ pub fn istft(rows: &[Vec<f32>], n_fft: usize, hop: usize) -> Vec<f32> {
         let spec = (0..bins)
             .map(|k| {
                 let mag = f64::from(rows[k][t].exp());
-                let phase = f64::from(rows[bins + k][t].sin());
+                let phase = f64::from(phase(rows[bins + k][t]));
                 (mag * phase.cos(), mag * phase.sin())
             })
             .collect::<Vec<_>>();
@@ -187,8 +206,7 @@ pub fn istft(rows: &[Vec<f32>], n_fft: usize, hop: usize) -> Vec<f32> {
             env[t * hop + n] += w * w;
         }
     }
-    let pad = n_fft / 2;
-    (pad..pad + hop * (frames - 1))
+    (skip..skip + len)
         .map(|i| (ola[i] / env[i]) as f32)
         .collect()
 }

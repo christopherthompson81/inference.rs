@@ -184,3 +184,32 @@ out.
 the CPU; llama.cpp's two backends are 0.025 apart. With `--dtype auto` (BF16) ours moves by up to 0.063.
 
 **Implies:** Run 10's spread is Q8_0's rounding, which this small model feels. Nothing to fix; both d1 models stay as they were.
+
+## Run 12 - 2026-12-23 16:20
+
+**Question:** can LFM2.5-Audio speak through `/v1/audio/speech`, on the layers the encoders already use?
+
+**Command:** `scripts/lfm2_audio_speech_reference.py` on the tiny checkpoint, then `speech_is_what_the_published_code_says`; the same
+script with `--published <checkpoint>`, then `lfm2_published` with `INFERENCE_TEST_LFM2_AUDIO` set.
+
+**Finding:** the depthformer is LFM2's attention layer with q, k and v fused and RoPE over adjacent pairs, and the detokenizer is an
+LFM2 whose attention reads 30 positions back, so the bidirectional trunk with a causal mode runs both. On the tiny checkpoint 10
+greedy frames and the samples of 10 and 100 frames agree, on the CPU and on CUDA. A rotation left out changes 0.31 of the codes, a
+norm left out 0.26; attention past the window moves a sample by 0.77 of the largest, a centred spectrogram by 1.33.
+
+On the published weights, four sentences in the four voices (25, 65, 150 and 10 frames): in F32 every greedy code agrees on the CPU
+and on CUDA, and the samples stay within 1e-2 of the largest.
+
+**Implies:** the port is exact. LFM2-Audio's own codes need Mimi, which is not here, so it only chats.
+
+## Run 13 - 2026-12-23 16:32
+
+**Question:** is sampled speech from the server intelligible, and how fast is it?
+
+**Command:** `inference serve speech -m <checkpoint>`, one sentence in each voice at the default sampling, then each clip transcribed by the
+same checkpoint loaded to chat.
+
+**Finding:** all four transcripts are the sentence, but for British spelling. On an RTX 3090 (BF16) about 5 s of audio takes 0.9 s.
+On an i7-10700K, with other work running, 20 to 38 s: the time is in F32 dot products over the weights, about 6.7 GB a frame.
+
+**Implies:** usable on a GPU. An unknown voice is refused with the four names.

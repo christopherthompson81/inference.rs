@@ -1343,6 +1343,11 @@ impl SupportedArch for SpeechLoaderType {
                 modalities: &[Text, Audio],
                 examples: &[ex!("ResembleAI/chatterbox")],
             },
+            Self::Lfm2Audio => ArchMetadata {
+                families: &["LFM2.5-Audio"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("LiquidAI/LFM2.5-Audio-1.5B")],
+            },
         }
     }
 }

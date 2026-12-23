@@ -1,8 +1,9 @@
 //! LiquidAI's LFM2-Audio: NeMo's FastConformer and an MLP put audio clips among LFM2's token embeddings, and LFM2
-//! answers in text.
+//! answers in text. `speech` is the same model speaking.
 
 pub mod config;
 pub mod inputs_processor;
+pub mod speech;
 pub mod tower;
 
 use inference_quant::ShardedVarBuilder;

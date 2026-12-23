@@ -102,6 +102,7 @@ impl Config {
             kv_heads: Some(self.num_key_value_heads[i]).filter(|&kv_heads| kv_heads > 0),
             intermediate_size: self.intermediate_sizes[i],
             rope_theta: self.rope_theta,
+            is_gptx: true,
             max_positions: self.max_position_embeddings,
             norm_eps: self.rms_norm_eps,
             quantization_config: &None,
@@ -285,7 +286,7 @@ impl Model {
             cfg.trunk_shapes(),
             &TRUNK_NAMES,
             &vb.pp(BLOCKS),
-            vb.pp("token_embd_norm"),
+            Some(vb.pp("token_embd_norm")),
             mapper,
             false,
         )?;

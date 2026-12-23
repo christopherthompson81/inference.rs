@@ -3257,6 +3257,8 @@ dependencies = [
  "inference-tensor",
  "inference-vision",
  "itertools 0.14.0",
+ "rand 0.9.4",
+ "rand_isaac",
  "regex",
  "safetensors",
  "serde",

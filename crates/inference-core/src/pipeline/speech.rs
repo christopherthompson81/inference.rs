@@ -8,7 +8,9 @@ use crate::device_map::{self, DeviceMapper};
 use crate::distributed::{WorkerTransferData, use_ring};
 use crate::paged_attention::PagedAttentionMeta;
 use crate::pipeline::LoadOptions;
-use crate::pipeline::{ChatTemplate, EmbeddingModulePaths, Modalities, SupportedModality};
+use crate::pipeline::{
+    ChatTemplate, EmbeddingModulePaths, Modalities, MultimodalLoaderType, SupportedModality,
+};
 use crate::prefix_cacher::PrefixCacheManagerV2;
 use crate::sequence::Sequence;
 use crate::utils::progress::ProgressScopeGuard;
@@ -28,6 +30,8 @@ use inference_models_speech::omnivoice::{
 use inference_models_speech::pocket_tts::{PocketTtsConfig, PocketTtsModel};
 use inference_models_speech::qwen3_tts::{self, Qwen3Tts, Qwen3TtsConfig};
 use inference_models_speech::{DiaConfig, DiaPipeline, SpeechOptions};
+#[cfg(feature = "models-ssm")]
+use inference_models_ssm::lfm2_audio::speech::{self as lfm2_speech, Lfm2AudioSpeaker};
 use inference_quant::IsqType;
 use inference_tensor::nn::VarBuilder;
 use inference_tensor::{Device, Tensor};
@@ -69,6 +73,8 @@ pub enum SpeechLoaderType {
     OmniVoice,
     #[serde(rename = "chatterbox")]
     Chatterbox,
+    #[serde(rename = "lfm2_audio")]
+    Lfm2Audio,
 }
 
 impl FromStr for SpeechLoaderType {
@@ -81,8 +87,9 @@ impl FromStr for SpeechLoaderType {
             "pocket_tts" | "pockettts" => Ok(Self::PocketTts),
             "omnivoice" => Ok(Self::OmniVoice),
             "chatterbox" => Ok(Self::Chatterbox),
+            "lfm2_audio" => Ok(Self::Lfm2Audio),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`."
+                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `lfm2_audio`."
             )),
         }
     }
@@ -224,6 +231,8 @@ enum SpeechModel {
     PocketTts(Box<PocketTtsModel>),
     OmniVoice(Box<OmniVoiceModel>),
     Chatterbox(Box<ChatterboxModel>),
+    #[cfg(feature = "models-ssm")]
+    Lfm2Audio(Box<Lfm2AudioSpeaker>),
 }
 
 pub struct SpeechPipeline {
@@ -275,9 +284,16 @@ fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     if qwen3_tts::gguf::is_qwen3_tts_gguf(config) {
         return Ok(SpeechLoaderType::Qwen3Tts);
     }
-    SpeechLoaderType::auto_detect_from_config(&std::fs::read_to_string(config)?).ok_or_else(|| {
+    let json = std::fs::read_to_string(config)?;
+    // not in `auto_detect_from_config`: loaded with no architecture given, this model chats
+    if serde_json::from_str::<serde_json::Value>(&json)?["architectures"][0]
+        == MultimodalLoaderType::Lfm2Audio.causal_lm_name()
+    {
+        return Ok(SpeechLoaderType::Lfm2Audio);
+    }
+    SpeechLoaderType::auto_detect_from_config(&json).ok_or_else(|| {
         anyhow::anyhow!(
-            "`{}` is not a Dia, Kokoro or Qwen3-TTS config; pass the architecture explicitly",
+            "`{}` is not a Dia, Kokoro, Qwen3-TTS or LFM2-Audio config; pass the architecture explicitly",
             config.display()
         )
     })
@@ -369,6 +385,13 @@ impl Loader for SpeechLoader {
         }
         if arch == SpeechLoaderType::Qwen3Tts {
             let paths = qwen3_tts_paths(&self.model_id, revision, &token_source, silent)?;
+            return self.load_model_from_path(&paths, options);
+        }
+        #[cfg(feature = "models-ssm")]
+        if arch == SpeechLoaderType::Lfm2Audio {
+            let files = lfm2_speech::FILES;
+            let paths = beside_config(&self.model_id, revision, &token_source, silent, &files)
+                .map_err(|err| err.context(lfm2_speech::NEEDS_DETOKENIZER))?;
             return self.load_model_from_path(&paths, options);
         }
         let paths: anyhow::Result<Box<dyn ModelPaths>> = {
@@ -535,6 +558,36 @@ impl Loader for SpeechLoader {
                     None => SpeechGenerationConfig::qwen3_tts_default(),
                     Some(cfg @ SpeechGenerationConfig::Qwen3Tts { .. }) => cfg,
                     Some(cfg) => anyhow::bail!("a Qwen3-TTS model was given {cfg:?}"),
+                },
+            ))));
+        }
+
+        #[cfg(not(feature = "models-ssm"))]
+        if arch == SpeechLoaderType::Lfm2Audio {
+            anyhow::bail!("this build leaves out LFM2-Audio (the `models-ssm` feature)")
+        }
+        #[cfg(feature = "models-ssm")]
+        if arch == SpeechLoaderType::Lfm2Audio {
+            if in_situ_quant.is_some() {
+                anyhow::bail!("LFM2-Audio does not support in-situ quantization when it speaks.")
+            }
+            crate::pipeline::loading::ensure_cuda_kernels(std::slice::from_ref(device))?;
+            let dtype = DeviceMapSetting::dummy()
+                .into_mapper(usize::MAX, device, None, std::slice::from_ref(device))?
+                .get_min_dtype(dtype)?;
+            let dir = paths
+                .config
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("`{}` has no directory", paths.config.display()))?;
+            let model = Lfm2AudioSpeaker::load(dir, dtype, device)?;
+            return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
+                self.model_id.clone(),
+                SpeechModel::Lfm2Audio(Box::new(model)),
+                dtype,
+                match self.cfg {
+                    None => SpeechGenerationConfig::lfm2_audio_default(),
+                    Some(cfg @ SpeechGenerationConfig::Lfm2Audio { .. }) => cfg,
+                    Some(cfg) => anyhow::bail!("an LFM2-Audio model was given {cfg:?}"),
                 },
             ))));
         }
@@ -791,6 +844,17 @@ fn qwen3_tts_paths(
     token_source: &TokenSource,
     silent: bool,
 ) -> Result<SpeechModelPaths> {
+    beside_config(model_id, revision, token_source, silent, &qwen3_tts::FILES)
+}
+
+/// A checkpoint's `config.json` and the `files` that load from its directory.
+fn beside_config(
+    model_id: &str,
+    revision: Option<String>,
+    token_source: &TokenSource,
+    silent: bool,
+    files: &[&str],
+) -> Result<SpeechModelPaths> {
     let revision = revision.unwrap_or_else(|| "main".to_string());
     let api = crate::pipeline::hf::build_api(token_source, !silent)?.repo(Repo::with_revision(
         model_id.to_string(),
@@ -799,9 +863,9 @@ fn qwen3_tts_paths(
     ));
     let id = std::path::Path::new(model_id);
     let get = |file: &str| crate::pipeline::hf::get_file(&api, id, file, &revision);
-    let config = get(qwen3_tts::CONFIG)?;
+    let config = get("config.json")?;
     let mut weights = Vec::new();
-    for file in qwen3_tts::FILES {
+    for file in files {
         weights.push(get(file)?);
     }
     Ok(SpeechModelPaths {
@@ -856,6 +920,8 @@ impl MetadataMixin for SpeechPipeline {
             SpeechModel::PocketTts(model) => model.device().clone(),
             SpeechModel::OmniVoice(model) => model.device().clone(),
             SpeechModel::Chatterbox(model) => model.device().clone(),
+            #[cfg(feature = "models-ssm")]
+            SpeechModel::Lfm2Audio(model) => model.device().clone(),
         }
     }
     fn get_metadata(&self) -> Arc<GeneralMetadata> {
@@ -979,6 +1045,21 @@ impl Pipeline for SpeechPipeline {
                 (SpeechModel::Chatterbox(_), _) => {
                     inference_tensor::bail!("Chatterbox was given another model's speech config")
                 }
+                #[cfg(feature = "models-ssm")]
+                (SpeechModel::Lfm2Audio(model), SpeechGenerationConfig::Lfm2Audio { sampling }) => {
+                    model
+                        .generate(
+                            prompt,
+                            options,
+                            &sampling,
+                            options.seed.unwrap_or_else(rand::random),
+                        )
+                        .map_err(inference_tensor::Error::msg)?
+                }
+                #[cfg(feature = "models-ssm")]
+                (SpeechModel::Lfm2Audio(_), _) => {
+                    inference_tensor::bail!("LFM2-Audio was given another model's speech config")
+                }
             });
         }
 
@@ -1015,6 +1096,10 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::PocketTts(_) => Ok(()),
             SpeechModel::OmniVoice(_) => Ok(()),
             SpeechModel::Chatterbox(_) => Ok(()),
+            #[cfg(feature = "models-ssm")]
+            SpeechModel::Lfm2Audio(_) => {
+                Lfm2AudioSpeaker::validate(options).map_err(|err| err.to_string())
+            }
         }
     }
 

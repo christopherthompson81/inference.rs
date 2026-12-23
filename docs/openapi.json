@@ -16380,7 +16380,7 @@
               "integer",
               "null"
             ],
-            "description": "Dia's audio tokens, or Qwen3-TTS's 80 ms frames.",
+            "description": "Dia's audio tokens, or Qwen3-TTS's and LFM2-Audio's 80 ms frames.",
             "minimum": 0
           },
           "speed": {
@@ -16423,7 +16423,8 @@
           "qwen3_tts",
           "pocket_tts",
           "omnivoice",
-          "chatterbox"
+          "chatterbox",
+          "lfm2_audio"
         ]
       },
       "SpeechSegment": {

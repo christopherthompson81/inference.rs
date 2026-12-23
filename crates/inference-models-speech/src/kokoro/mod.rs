@@ -5,7 +5,7 @@
 mod albert;
 mod chunker;
 mod config;
-pub(crate) mod dsp;
+pub mod dsp;
 pub mod g2p;
 mod gguf;
 mod istftnet;
