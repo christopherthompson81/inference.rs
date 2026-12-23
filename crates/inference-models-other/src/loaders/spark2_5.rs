@@ -22,6 +22,10 @@ impl NormalModelLoader for Spark2_5Loader {
         )?))
     }
 
+    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(Spark2_5Config::from_json(config)?))
     }

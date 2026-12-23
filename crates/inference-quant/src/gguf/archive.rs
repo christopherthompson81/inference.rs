@@ -137,6 +137,7 @@ impl GgufDType {
             39 => "MXFP4",
             40 => "NVFP4",
             41 => "Q1_0",
+            42 => "Q2_0",
             137 => "IQ2_K",
             138 => "IQ3_K",
             139 => "IQ4_K",
@@ -182,6 +183,7 @@ impl GgufDType {
             344 => "IQ4_KS_R4",
             345 => "IQ4_KS_R16",
             352 => "IQ5_KS_R4",
+            354 => "Q2_0_R8",
             353 => "MXFP4_R8",
             397 => "Q8_K_R16",
             398 => "Q8_KV_R8",
@@ -200,7 +202,10 @@ impl GgufDType {
 
     // ik_llama.cpp's CPU-repacked types without an inverse here (IQ1_S_R4 / IQ1_M_R4 are their own quantizations)
     pub const fn is_unsupported_repack(self) -> bool {
-        matches!(self.0, 159..=161 | 219 | 229 | 230 | 233 | 335 | 345 | 397..=399)
+        matches!(
+            self.0,
+            160 | 161 | 219 | 229 | 230 | 233 | 335 | 345 | 397..=399
+        )
     }
 
     const fn sized_as(self) -> u32 {
@@ -214,7 +219,7 @@ impl GgufDType {
         match self.sized_as() {
             0 | 1 | 24..=28 | 30 => Some(1),
             2 | 3 | 6..=9 | 20 | 39 => Some(32),
-            40 => Some(64),
+            40 | 42 => Some(64),
             41 => Some(128),
             10..=19 | 21..=23 | 29 | 34 | 35 | 137..=141 | 144..=146 | 152..=158 => Some(256),
             _ => None,
@@ -254,7 +259,7 @@ impl GgufDType {
             35 => Some(66),
             39 => Some(17),
             40 => Some(36),
-            41 => Some(18),
+            41 | 42 => Some(18),
             137 => Some(76),
             138 => Some(110),
             139 => Some(144),

@@ -193,16 +193,21 @@ inference.rs accepts GGUF files using the following storage types. A file can mi
 | ik_llama.cpp trellis quants | `IQ1_KT`, `IQ2_KT`, `IQ3_KT`, `IQ4_KT` |
 | ik_llama.cpp IQK quants | `IQ2_K`, `IQ3_K`, `IQ4_K`, `IQ5_K`, `IQ6_K`, `IQ2_KS`, `IQ3_KS`, `IQ4_KS`, `IQ5_KS`, `IQ4_KSS`, `IQ2_KL` |
 | FP4 | `NVFP4` (64-value blocks of E2M1 with a UE4M3 scale per 16, and the tensor-wide F32 `.scale` llama.cpp pairs with it), `MXFP4` (32-value blocks of E2M1 with an E8M0 scale; any architecture's tensors, as llama.cpp's `MXFP4_MOE` files store experts) |
+| Symmetric low-bit | `Q1_0` (128 signs under one F16 scale, as 1-bit Bonsai files), `Q2_0` (64 values of -1 to 2 times one F16 scale) |
+| Ternary | `TQ1_0`, `TQ2_0` (256 values of -1, 0 or 1 under one F16 scale, as BitNet b1.58 and Maple files) |
 | GPT-OSS | The GPT-OSS MXFP4 representation |
 
 The IQ, trellis and IQK types run on CUDA and Metal; on the CPU they are dequantized for each matmul. On CUDA, MoE
 expert stacks of these types run through the expert-indexed matvec kernels. Experts kept in host memory by
 [expert offload](/guides/perf/moe-expert-offload/) run on the CPU kernels for IQ3_S, IQ4_XS, IQ4_KSS and IQ4_NL (and
 Q2_K-Q6_K, Q8_0). `NVFP4` and `MXFP4` run on CUDA (any GPU with dp4a, through the same matvec and tiled kernels as
-the legacy block quants) and Vulkan, and are dequantized on the CPU; Metal has no kernel for them. Tensor parallelism cannot split the rows of
-the trellis and `_KS` / `_KSS` / `_KL` types, since each of their rows keeps one scale. llama-quantize's IQ mixes (`IQ2_M`,
-`IQ3_XS`, `IQ3_M`) and ik_llama.cpp's default mixes use only the types above. ik_llama.cpp's bitnet types
-and its CPU-repacked `_R4` / `_R8` layouts are not supported. Other storage types not listed above
+the legacy block quants) and Vulkan, and are dequantized on the CPU; Metal has no kernel for them. `Q1_0` and `Q2_0`
+run on CUDA and on the CPU kernels (offloaded experts included); `TQ1_0` and `TQ2_0`
+run on CUDA and are dequantized on the CPU; Metal and Vulkan have no kernel for these four yet. Tensor
+parallelism cannot split the rows of the trellis and `_KS` / `_KSS` / `_KL` types, since each of their rows keeps one
+scale. llama-quantize's IQ mixes (`IQ2_M`, `IQ3_XS`, `IQ3_M`) and ik_llama.cpp's default mixes use only the types above.
+ik_llama.cpp's CPU-repacked `_R4` / `_R8` layouts of the types above are unpacked while loading, except `IQ1_S_R4` and
+`IQ1_M_R4`. Its bitnet types and `_R16` layouts are not supported. Other storage types not listed above
 are also unsupported. Big-endian GGUF files are not supported.
 
 ## Feature compatibility

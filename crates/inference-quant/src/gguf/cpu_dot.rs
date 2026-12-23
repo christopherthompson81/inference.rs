@@ -86,6 +86,37 @@ fn nvfp4_block_generic(block: &[u8; NVFP4_BYTES], ys: &[Q8Block32; 2]) -> f32 {
         .sum()
 }
 
+// Q1_0 (`BITS` 1: codes are -1, +1) and Q2_0 (`BITS` 2: -1, 0, 1, 2): an f16 scale, then 16 bytes of codes
+const LOWBIT_BYTES: usize = 18;
+
+fn lowbit_generic<const BITS: usize>(row: &[u8], ys: &[Q8Block32]) -> f32 {
+    row.as_chunks::<LOWBIT_BYTES>()
+        .0
+        .iter()
+        .zip(ys.chunks_exact(4 / BITS))
+        .flat_map(|(block, ys)| {
+            let d = f16_at(block, 0);
+            block[BLOCK32_QS..]
+                .chunks_exact(4 * BITS)
+                .zip(ys)
+                .map(move |(qs, y)| {
+                    let sum = (0..QK32)
+                        .map(|j| {
+                            let code = i32::from(qs[j * BITS / 8] >> (j * BITS % 8));
+                            let w = if BITS == 1 {
+                                2 * (code & 1) - 1
+                            } else {
+                                (code & 3) - 1
+                            };
+                            w * i32::from(y.qs[j])
+                        })
+                        .sum::<i32>();
+                    d * y.d * sum as f32
+                })
+        })
+        .sum()
+}
+
 const fn iq2_xxs_signs() -> [u64; 128] {
     let mut table = [0u64; 128];
     let mut code = 0;
@@ -214,6 +245,8 @@ pub(crate) fn supports_32(ty: GgufType) -> bool {
             | GgufType::Q4_1
             | GgufType::Q5_1
             | GgufType::Nvfp4
+            | GgufType::Q1_0
+            | GgufType::Q2_0
     )
 }
 
@@ -253,6 +286,8 @@ pub(crate) fn vec_dot_32_x4(ty: GgufType, row: &[u8], ys: [&[Q8Block32]; 4]) -> 
             GgufType::Q5_0 => return unsafe { avx2::q5_0_32_x4(row, ys) },
             GgufType::Q8_0 => return unsafe { avx2::q8_0_32_x4(row, ys) },
             GgufType::Nvfp4 => return unsafe { avx2::nvfp4_32_x4(row, ys) },
+            GgufType::Q1_0 => return unsafe { avx2::lowbit_32::<1, 4>(row, ys) },
+            GgufType::Q2_0 => return unsafe { avx2::lowbit_32::<2, 4>(row, ys) },
             _ => {}
         }
     }
@@ -291,6 +326,8 @@ pub(crate) fn vec_dot_32(ty: GgufType, row: &[u8], ys: &[Q8Block32]) -> f32 {
             GgufType::Q5_0 => return unsafe { avx2::q5_0_32(row, ys) },
             GgufType::Q8_0 => return unsafe { avx2::q8_0_32(row, ys) },
             GgufType::Nvfp4 => return unsafe { avx2::nvfp4_32(row, ys) },
+            GgufType::Q1_0 => return unsafe { avx2::lowbit_32::<1, 1>(row, [ys]) }[0],
+            GgufType::Q2_0 => return unsafe { avx2::lowbit_32::<2, 1>(row, [ys]) }[0],
             _ => {}
         }
     }
@@ -306,6 +343,8 @@ fn vec_dot_32_generic(ty: GgufType, row: &[u8], ys: &[Q8Block32]) -> f32 {
             .zip(ys.as_chunks::<2>().0)
             .map(|(block, ys)| nvfp4_block_generic(block, ys))
             .sum(),
+        GgufType::Q1_0 => lowbit_generic::<1>(row, ys),
+        GgufType::Q2_0 => lowbit_generic::<2>(row, ys),
         GgufType::Iq4Nl => row
             .as_chunks::<IQ4_NL_BYTES>()
             .0
@@ -762,9 +801,9 @@ mod avx2 {
         BLOCK32_QS, IQ2_XXS_BYTES, IQ2_XXS_SCALE, IQ2_XXS_SIGNS, IQ2XXS_GRID, IQ3_S_BYTES,
         IQ3_S_QH, IQ3_S_QS, IQ3_S_SCALES, IQ3_S_SIGNS, IQ3S_GRID, IQ4_KS_BYTES, IQ4_KSS_BYTES,
         IQ4_KSS_ROW_SCALE, IQ4_KSS_SHIFT, IQ4_NL_BYTES, IQ4_XS_BYTES, IQ4_XS_QS, KVALUES_FP4,
-        KVALUES_IQ4NL, NVFP4_BYTES, NVFP4_SCALES, NVFP4_SUB_BLOCK, PREFETCH_AHEAD, Q4_0_BYTES,
-        Q4_0_OFFSET, Q5_0_BYTES, Q5_0_OFFSET, Q5_0_QH, Q5_0_QS, Q8_0_BYTES, Q8Block32, TileRow,
-        UE4M3_HALF, f16_at, iq2_xxs_words, iq4_xs_sub_scale, row_scale,
+        KVALUES_IQ4NL, LOWBIT_BYTES, NVFP4_BYTES, NVFP4_SCALES, NVFP4_SUB_BLOCK, PREFETCH_AHEAD,
+        Q4_0_BYTES, Q4_0_OFFSET, Q5_0_BYTES, Q5_0_OFFSET, Q5_0_QH, Q5_0_QS, Q8_0_BYTES, Q8Block32,
+        TileRow, UE4M3_HALF, f16_at, iq2_xxs_words, iq4_xs_sub_scale, row_scale,
     };
 
     // byte b of each 32-bit sign word spread over lanes 8b..8b+8, then each lane's bit
@@ -1146,6 +1185,73 @@ mod avx2 {
                 for h in 0..2 {
                     let scales = [block[2 * h], block[2 * h + 1]];
                     acc[t] = nvfp4_half(w[h], &ys[t][2 * b + h], scales, acc[t]);
+                }
+            }
+        }
+        acc.map(|a| hsum(a))
+    }
+
+    // 32 bits as -1 and +1 bytes
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn decode_bits(qs: &[u8]) -> __m256i {
+        let bits = _mm256_set1_epi32(i32::from_le_bytes([qs[0], qs[1], qs[2], qs[3]]));
+        let byte_of = _mm256_set_epi64x(
+            0x0303_0303_0303_0303,
+            0x0202_0202_0202_0202,
+            0x0101_0101_0101_0101,
+            0,
+        );
+        let bit_of = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+        let bits = _mm256_and_si256(_mm256_shuffle_epi8(bits, byte_of), bit_of);
+        let set = _mm256_cmpeq_epi8(bits, bit_of);
+        _mm256_sub_epi8(
+            _mm256_and_si256(set, _mm256_set1_epi8(2)),
+            _mm256_set1_epi8(1),
+        )
+    }
+
+    // 32 two-bit codes as -1 to 2 bytes
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn decode_crumbs(qs: &[u8]) -> __m256i {
+        assert!(qs.len() >= 8);
+        // SAFETY: 8 readable bytes were checked above
+        let bytes = _mm256_cvtepu8_epi32(unsafe { _mm_loadl_epi64(qs.as_ptr().cast()) });
+        let x = _mm256_or_si256(bytes, _mm256_slli_epi32(bytes, 12));
+        let x = _mm256_and_si256(x, _mm256_set1_epi32(0x000f_000f));
+        let x = _mm256_or_si256(x, _mm256_slli_epi32(x, 6));
+        _mm256_sub_epi8(
+            _mm256_and_si256(x, _mm256_set1_epi8(3)),
+            _mm256_set1_epi8(1),
+        )
+    }
+
+    // Q1_0 (`BITS` 1) and Q2_0 (`BITS` 2) against `T` activation rows
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn lowbit_32<const BITS: usize, const T: usize>(
+        row: &[u8],
+        ys: [&[Q8Block32]; T],
+    ) -> [f32; T] {
+        let per_block = 4 / BITS;
+        let mut acc = [_mm256_setzero_ps(); T];
+        for (b, block) in row.as_chunks::<LOWBIT_BYTES>().0.iter().enumerate() {
+            prefetch_ahead(block, 1);
+            let d = f16_at(block, 0);
+            for (h, qs) in block[BLOCK32_QS..].chunks_exact(4 * BITS).enumerate() {
+                let w = if BITS == 1 {
+                    decode_bits(qs)
+                } else {
+                    decode_crumbs(qs)
+                };
+                let magnitude = _mm256_abs_epi8(w);
+                for t in 0..T {
+                    let y = &ys[t][per_block * b + h];
+                    // |w| <= 2 against |y| <= 127: a pair sum stays within i16
+                    let p16 = _mm256_maddubs_epi16(magnitude, _mm256_sign_epi8(load_q8(&y.qs), w));
+                    let sum = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+                    acc[t] =
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), _mm256_set1_ps(d * y.d), acc[t]);
                 }
             }
         }
@@ -2233,6 +2339,45 @@ mod tests {
                 quad.iter().all(|q| q.to_bits() == got.to_bits()),
                 "seed {seed}: {quad:?} vs {got}"
             );
+        }
+    }
+
+    #[test]
+    fn low_bit_dots_match_dequantized_rows() {
+        let xs = (0..BLOCKS * QK32)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 13.0)
+            .collect::<Vec<_>>();
+        let mut ys = vec![Q8Block32::ZERO; BLOCKS];
+        Q8Block32::quantize(&xs, &mut ys);
+        let values = ys
+            .iter()
+            .flat_map(|y| y.qs.iter().map(move |&q| y.d * f32::from(q)))
+            .collect::<Vec<_>>();
+        for ty in [GgufType::Q1_0, GgufType::Q2_0] {
+            assert!(supports_32(ty));
+            // whole blocks of 128 values
+            let n = BLOCKS / 4 * 4;
+            let cols = n * QK32;
+            for seed in 0..8 {
+                let row = row(LOWBIT_BYTES, seed)[..ty.row_bytes(cols).unwrap()].to_vec();
+                let weights = super::super::raw::dequantize_rows(ty, cols, &row).unwrap();
+                let products = weights.iter().zip(&values).map(|(w, x)| w * x);
+                let expected: f32 = products.clone().sum();
+                let tolerance = 1e-4 * products.map(f32::abs).sum::<f32>();
+                let generic = vec_dot_32_generic(ty, &row, &ys[..n]);
+                let got = vec_dot_32(ty, &row, &ys[..n]);
+                for (name, dot) in [("generic", generic), ("dispatched", got)] {
+                    assert!(
+                        (dot - expected).abs() <= tolerance,
+                        "{ty:?} seed {seed} {name}: {dot} vs {expected}"
+                    );
+                }
+                let quad = vec_dot_32_x4(ty, &row, [&ys[..n]; 4]);
+                assert!(
+                    quad.iter().all(|q| q.to_bits() == got.to_bits()),
+                    "{ty:?} seed {seed}: {quad:?} vs {got}"
+                );
+            }
         }
     }
 

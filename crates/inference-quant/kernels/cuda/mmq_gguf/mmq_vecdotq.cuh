@@ -298,6 +298,31 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_0_16_q8_1_
     return d8_1*sumf;
 }
 
+#define VDR_TQ1_0_Q8_1_MMQ 8
+#define VDR_TQ2_0_Q8_1_MMQ 8
+
+static __device__ __forceinline__ int ggml_cuda_tq1_0_pack_digits4(const int dlo, const int dhi) {
+    return __byte_perm(dlo, dhi, 0x7351);
+}
+
+// Extract four TQ1_0 base-3 digits (0..2) as packed bytes.
+static __device__ __forceinline__ int ggml_cuda_tq1_0_digits4(const int b4, const int p3n) {
+    const int wlo = ((b4     ) & 0x00FF00FF) * p3n;
+    const int whi = ((b4 >> 8) & 0x00FF00FF) * p3n;
+
+    const int dlo = (wlo & 0x00FF00FF) * 3;
+    const int dhi = (whi & 0x00FF00FF) * 3;
+
+    return ggml_cuda_tq1_0_pack_digits4(dlo, dhi);
+}
+
+static __device__ __forceinline__ int ggml_cuda_tq2_0_unpack4(const uint32_t q, const int shift) {
+    return __vsub4((q >> shift) & 0x03030303, 0x01010101);
+}
+
+#define VDR_Q1_0_Q8_1_MMQ 4
+#define VDR_Q2_0_Q8_1_MMQ 2
+
 #define VDR_MXFP4_Q8_1_MMVQ 2
 #define VDR_MXFP4_Q8_1_MMQ  4
 

@@ -668,6 +668,14 @@ fn metal_apply_rotary_qk(
     ))
 }
 
+// the kernels read one position per token; a model may pass them as `(b, s)`
+fn token_positions(positions: &Tensor) -> Result<Tensor> {
+    if positions.rank() == 1 {
+        return Ok(positions.clone());
+    }
+    positions.flatten_all()?.contiguous()
+}
+
 pub fn apply_rotary_q(
     q: &Tensor,
     cos: &Tensor,
@@ -675,7 +683,7 @@ pub fn apply_rotary_q(
     positions: &Tensor,
     is_neox: bool,
 ) -> Result<Tensor> {
-    apply_rotary_q_inner(q, cos, sin, Some(positions), is_neox)
+    apply_rotary_q_inner(q, cos, sin, Some(&token_positions(positions)?), is_neox)
 }
 
 /// On CUDA this can rotate `q` in place (one head or one token), so callers must not reuse their input.
@@ -727,7 +735,7 @@ pub fn apply_rotary_qk(
     positions: &Tensor,
     is_neox: bool,
 ) -> Result<(Tensor, Tensor)> {
-    apply_rotary_qk_inner(q, k, cos, sin, Some(positions), is_neox)
+    apply_rotary_qk_inner(q, k, cos, sin, Some(&token_positions(positions)?), is_neox)
 }
 
 fn apply_rotary_qk_inner(
@@ -1391,6 +1399,33 @@ mod tests {
         let cpu = cpu.flatten_all()?.to_vec1::<f32>()?;
         for (a, b) in cuda.iter().zip(&cpu) {
             assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batched_positions_on_cuda_match_the_cpu() -> Result<()> {
+        const TABLE_ROWS: usize = 8;
+        const OFFSET: u32 = 2;
+        let device = Device::new_cuda(0)?;
+        let q = ramp(&[BATCH, Q_HEADS, SEQ_LEN, HEAD_DIM], 0.07, 0.1)?;
+        let k = ramp(&[BATCH, K_HEADS, SEQ_LEN, HEAD_DIM], 0.05, 0.4)?;
+        let angles = ramp(&[TABLE_ROWS, HEAD_DIM / 2], 0.3, 0.0)?.affine(3.0, 0.0)?;
+        let (cos, sin) = (angles.cos()?, angles.sin()?);
+        let row = Tensor::arange(OFFSET, OFFSET + SEQ_LEN as u32, &Device::Cpu)?;
+        let flat = Tensor::cat(&[&row, &row], 0)?;
+        let batched = row.unsqueeze(0)?.expand((BATCH, SEQ_LEN))?;
+        let (cpu_q, cpu_k) = super::apply_rotary_qk(&q, &k, &cos, &sin, &flat, true)?;
+        for positions in [&flat, &batched] {
+            let on = |t: &Tensor| t.to_device(&device);
+            let positions = on(positions)?;
+            let (cos, sin) = (on(&cos)?, on(&sin)?);
+            let (cuda_q, cuda_k) =
+                super::apply_rotary_qk(&on(&q)?, &on(&k)?, &cos, &sin, &positions, true)?;
+            assert_close(&cuda_q, &cpu_q)?;
+            assert_close(&cuda_k, &cpu_k)?;
+            let q_only = super::apply_rotary_q(&on(&q)?, &cos, &sin, &positions, true)?;
+            assert_close(&q_only, &cpu_q)?;
         }
         Ok(())
     }

@@ -23,6 +23,8 @@ const IQ3_S: u32 = 21;
 const IQ2_S: u32 = 22;
 const IQ4_XS: u32 = 23;
 const MXFP4: u32 = 39;
+const Q1_0: u32 = 41;
+const Q2_0: u32 = 42;
 const IQ2_K: u32 = 137;
 const IQ3_K: u32 = 138;
 const IQ4_K: u32 = 139;
@@ -48,7 +50,8 @@ const fn r8(id: u32, base: u32) -> Repacked {
     Repacked { id, base, rows: 8 }
 }
 
-const REPACKED: [Repacked; 22] = [
+const REPACKED: [Repacked; 24] = [
+    r8(159, Q1_0),
     r8(202, Q4_0),
     r4(206, Q5_0),
     r8(208, Q8_0),
@@ -71,6 +74,7 @@ const REPACKED: [Repacked; 22] = [
     r4(344, IQ4_KS),
     r4(352, IQ5_KS),
     r8(353, MXFP4),
+    r8(354, Q2_0),
 ];
 
 pub const fn repacked(id: u32) -> Option<Repacked> {
@@ -110,6 +114,8 @@ fn layout(base: u32) -> Layout {
             IQ2_S => (QK_K, IQ2_S_BYTES, 0, iq2_s),
             IQ4_XS => (QK_K, IQ4_XS_BYTES, 0, iq4_xs),
             MXFP4 => (QK, MXFP4_BYTES, 0, mxfp4),
+            Q1_0 => (QK1_0, Q1_0_BYTES, 0, q1_0),
+            Q2_0 => (QK2_0, Q2_0_BYTES, 0, q2_0),
             IQ2_K => (QK_K, IQ2_K_BYTES, 0, iq2_k),
             IQ3_K => (QK_K, IQ3_K_BYTES, 0, iq3_k),
             IQ4_K => (QK_K, IQ4_K_BYTES, 0, iq4_k),
@@ -644,6 +650,41 @@ fn mxfp4(src: &[u8], k: usize, dst: &mut [u8]) {
     for l in 0..4 {
         for i in 0..4 {
             dst[1 + 4 * l + i] = src[MXFP4_R8_QS + 32 * l + 4 * k + i];
+        }
+    }
+}
+
+const QK1_0: usize = 128;
+const Q1_0_BYTES: usize = HALF + QK1_0 / 8;
+const Q1_0_R8_QS: usize = 8 * HALF;
+
+// repack_q1_0_g128_r8 regroups each 32 bits by position: packed byte j's bit 2i is bit j of source byte i, its bit
+// 2i + 1 bit j + 4
+fn q1_0(src: &[u8], k: usize, dst: &mut [u8]) {
+    dst[..HALF].copy_from_slice(&src[HALF * k..HALF * (k + 1)]);
+    for l in 0..4 {
+        let packed = &src[Q1_0_R8_QS + 32 * l + 4 * k..][..4];
+        for i in 0..4 {
+            dst[HALF + 4 * l + i] = (0..4).fold(0, |byte, j| {
+                let pair = packed[j] >> (2 * i);
+                byte | (pair & 1) << j | (pair >> 1 & 1) << (j + 4)
+            });
+        }
+    }
+}
+
+const QK2_0: usize = 64;
+const Q2_0_BYTES: usize = HALF + QK2_0 / 4;
+const Q2_0_R8_QS: usize = 8 * HALF;
+
+// repack_q2_0 transposes the 2-bit codes of each 4 source bytes: packed byte i's code t is code i of source byte t
+fn q2_0(src: &[u8], k: usize, dst: &mut [u8]) {
+    dst[..HALF].copy_from_slice(&src[HALF * k..HALF * (k + 1)]);
+    for l in 0..4 {
+        let packed = &src[Q2_0_R8_QS + 32 * l + 4 * k..][..4];
+        for t in 0..4 {
+            dst[HALF + 4 * l + t] =
+                (0..4).fold(0, |byte, i| byte | (packed[i] >> (2 * t) & 3) << (2 * i));
         }
     }
 }
