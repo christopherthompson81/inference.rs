@@ -1,0 +1,1191 @@
+#version 450
+// GGUF IQ2_XXS (66 B), IQ2_XS (74 B), IQ2_S (82 B), IQ3_XXS (98 B), IQ3_S (110 B),
+// IQ1_S (50 B), and IQ1_M (56 B) grid/lattice super-block weight encoders on Vulkan.
+// Matches Quantizer::IkLlama paths in crates/inference-quant/src/gguf/iq_grid_quantize.rs.
+// Bindings: 0=src (F32/F16/BF16), 1=out (uint16_t), 2=grid (i8x8 as u32), 3=map (i32),
+//           4=neighbours (u16), 5=imatrix (f32, unused when has_imatrix==0).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint KIND_IQ2_XXS = 0u;
+const uint KIND_IQ2_XS  = 1u;
+const uint KIND_IQ2_S   = 2u;
+const uint KIND_IQ3_XXS = 3u;
+const uint KIND_IQ3_S   = 4u;
+const uint KIND_IQ1_S   = 5u;
+const uint KIND_IQ1_M   = 6u;
+
+const uint SRC_F32  = 0u;
+const uint SRC_F16  = 1u;
+const uint SRC_BF16 = 2u;
+
+const float ROUNDING_MAGIC       = 12582912.0; // 1.5 * 2^23
+const float GRID_EPS             = 1e-15;
+const float GRID_EPS_IQ2_S       = 1e-8;
+const float GRID_EPS_IQ3_XXS     = 1e-8;
+const float GRID_EPS_IQ1_S       = 1e-12;
+const float GRID_EPS_IQ1_M       = 1e-7;
+const float IQ2_XS_FUDGE_IK      = 1.05;
+const float IQ2_XS_GRID_STEP     = 0.125;
+const float IQ2_S_SCALE_FUDGE    = 0.9875;
+const float IQ3_XXS_SCALE_FUDGE  = 1.0125;
+const float IQ3_S_SCALE_FUDGE    = 1.033;
+const float IQ1_S_SCALE_FUDGE    = 1.125;
+const float IQ1_M_FUDGE_IK       = 1.085;
+const float IQ1_M_SIGMA_IK       = 1.5;
+const float IQ1_DELTA            = 0.125;
+const uint  X86_NAN_BITS         = 0xffc00000u;
+
+layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) writeonly buffer Out16 { uint16_t out16[]; };
+layout(std430, binding = 2) readonly buffer GridU32 { uint grid_u32[]; };
+layout(std430, binding = 3) readonly buffer MapI32 { int map_i32[]; };
+layout(std430, binding = 4) readonly buffer NeighU16 { uint16_t neigh_u16[]; };
+layout(std430, binding = 5) readonly buffer ImatF32 { float imat[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint supers;
+    uint cols;
+    uint kind;
+    uint src_dtype;
+    uint has_imatrix;
+    uint rows_per_imatrix;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+float read_val(uint idx) {
+    if (pc.src_dtype == SRC_BF16) return bf16_bits_to_f32(uint(x16[idx]));
+    if (pc.src_dtype == SRC_F16) return unpackHalf2x16(uint(x16[idx])).x;
+    return x32[idx];
+}
+
+int read_grid_i8(int entry, int lane) {
+    uint w = grid_u32[entry * 2 + (lane >> 2)];
+    int b = int((w >> uint((lane & 3) * 8)) & 0xffu);
+    return b >= 128 ? b - 256 : b;
+}
+
+// Exact IEEE-754 round-to-nearest-even f32 division (no FP64 required).
+float fdiv_rn(float a, float b) {
+    precise float q = a / b;
+    if (isinf(q) || isnan(q) || q == 0.0 || isinf(b)) return q;
+    precise float aa = abs(a);
+    precise float ab = abs(b);
+    precise float aq = abs(q);
+    precise float inv_b = 1.0 / ab;
+    precise float r = fma(-aq, ab, aa);
+    precise float q1 = fma(r, inv_b, aq);
+    precise float r1 = fma(-q1, ab, aa);
+    uint u = floatBitsToUint(q1);
+    if (r1 > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r1;
+        precise float err_up = -fma(-up, ab, aa);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r1 < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r1;
+        precise float err_dn = fma(-dn, ab, aa);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    uint sign = (floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u;
+    return uintBitsToFloat(u | sign);
+}
+
+// Residual-corrected IEEE-754 sqrt.
+float fsqrt_rn(float a) {
+    if (a <= 0.0 || isinf(a) || isnan(a)) return sqrt(a);
+    precise float s = sqrt(a);
+    precise float r = fma(-s, s, a);
+    uint u = floatBitsToUint(s);
+    if (r > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r;
+        precise float err_up = -fma(-up, up, a);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r;
+        precise float err_dn = fma(-dn, dn, a);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    return uintBitsToFloat(u);
+}
+
+int nearest_int(float v) {
+    precise float t = v + ROUNDING_MAGIC;
+    return int(floatBitsToUint(t) & 0x007fffffu) - 0x00400000;
+}
+
+int nearest_int_fma(float a, float b) {
+    precise float v = fma(a, b, ROUNDING_MAGIC);
+    uint bits = isnan(v) ? X86_NAN_BITS : floatBitsToUint(v);
+    return int(bits & 0x007fffffu) - 0x00400000;
+}
+
+int grid_half_level(float id, float x) {
+    precise float inner = fma(id, x, -1.0);
+    precise float v = fma(0.5, inner, ROUNDING_MAGIC);
+    return int(floatBitsToUint(v) & 0x007fffffu) - 0x00400000;
+}
+
+int grid_level_of(float id, float x, int kmax) {
+    return clamp(grid_half_level(id, x), 0, kmax - 1);
+}
+
+int grid_key8(int l0, int l1, int l2, int l3, int l4, int l5, int l6, int l7) {
+    return l0 + (l1 << 2) + (l2 << 4) + (l3 << 6) + (l4 << 8) + (l5 << 10) + (l6 << 12) + (l7 << 14);
+}
+
+int grid_key4(int l0, int l1, int l2, int l3) {
+    return l0 + (l1 << 3) + (l2 << 6) + (l3 << 9);
+}
+
+float grid_sigma2_unfused(uint base_x) {
+    precise float s = 0.0;
+    for (uint i = 0u; i < 256u; ++i) {
+        float x = read_val(base_x + i);
+        precise float p = x * x;
+        s = s + p;
+    }
+    return fdiv_rn(s, 256.0);
+}
+
+uint ksign_iq2xs(uint s7) {
+    uint p = s7 ^ (s7 >> 4u);
+    p ^= (p >> 2u);
+    p ^= (p >> 1u);
+    return (s7 & 127u) | ((p & 1u) << 7u);
+}
+
+int grid_index8(inout int l[32], int off, float xval[32], float waux[32], float scale) {
+    int key = grid_key8(l[off], l[off + 1], l[off + 2], l[off + 3], l[off + 4], l[off + 5], l[off + 6], l[off + 7]);
+    int entry = map_i32[key];
+    if (entry >= 0) return entry;
+    int at = -entry - 1;
+    int count = int(neigh_u16[at]);
+    float best_d2 = 3.402823466e+38;
+    int best = 0;
+    for (int k = 1; k <= count; ++k) {
+        int j = int(neigh_u16[at + k]);
+        precise float d2 = 0.0;
+        for (int i = 0; i < 8; ++i) {
+            precise float diff = fma(scale, float(read_grid_i8(j, i)), -xval[off + i]);
+            precise float wd = waux[off + i] * diff;
+            d2 = fma(wd, diff, d2);
+        }
+        if (d2 < best_d2) { best_d2 = d2; best = j; }
+    }
+    for (int i = 0; i < 8; ++i) l[off + i] = (read_grid_i8(best, i) - 1) / 2;
+    return best;
+}
+
+int grid_index4(inout int l[32], int off, float xval[32], float waux[32], float scale) {
+    int key = grid_key4(l[off], l[off + 1], l[off + 2], l[off + 3]);
+    int entry = map_i32[key];
+    if (entry >= 0) return entry;
+    int at = -entry - 1;
+    int count = int(neigh_u16[at]);
+    float best_d2 = 3.402823466e+38;
+    int best = 0;
+    for (int k = 1; k <= count; ++k) {
+        int j = int(neigh_u16[at + k]);
+        precise float d2 = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            precise float diff = fma(scale, float(read_grid_i8(j, i)), -xval[off + i]);
+            precise float wd = waux[off + i] * diff;
+            d2 = fma(wd, diff, d2);
+        }
+        if (d2 < best_d2) { best_d2 = d2; best = j; }
+    }
+    for (int i = 0; i < 4; ++i) l[off + i] = (read_grid_i8(best, i) - 1) / 2;
+    return best;
+}
+
+void grid_fit32(float xval[32], float weight[32], int l[32], int n, out float sumqx, out float sumq2) {
+    precise float sqx = 0.0;
+    precise float sq2 = 0.0;
+    for (int i = 0; i < n; ++i) {
+        float lv = float(2 * l[i] + 1);
+        precise float wx = weight[i] * xval[i];
+        precise float wl = weight[i] * lv;
+        sqx = fma(wx, lv, sqx);
+        sq2 = fma(wl, lv, sq2);
+    }
+    sumqx = sqx;
+    sumq2 = sq2;
+}
+
+uint grid_magnitudes8(float xb[32], float weight[32], inout float xval[32], int off, bool even_parity) {
+    uint s = 0u;
+    uint nflip = 0u;
+    for (int i = 0; i < 8; ++i) {
+        float v = xb[off + i];
+        if (v >= 0.0) {
+            xval[off + i] = v;
+        } else {
+            xval[off + i] = -v;
+            ++nflip;
+            s |= (1u << uint(i));
+        }
+    }
+    if (even_parity && (nflip & 1u) != 0u) {
+        int imin = 0;
+        precise float min_v = (weight[off] * xb[off]) * xb[off];
+        for (int i = 1; i < 8; ++i) {
+            precise float ax = (weight[off + i] * xb[off + i]) * xb[off + i];
+            if (ax < min_v) { min_v = ax; imin = i; }
+        }
+        xval[off + imin] = -xval[off + imin];
+        s ^= (1u << uint(imin));
+    }
+    return s;
+}
+
+float qp_quants32_4(float x[32], float w[32], out int l[32]) {
+    float mx = 0.0;
+    for (int i = 0; i < 32; ++i) mx = max(x[i], mx);
+    if (mx < 1e-16) {
+        for (int i = 0; i < 32; ++i) l[i] = 0;
+        return 0.0;
+    }
+    precise float iscale = fdiv_rn(4.0, mx);
+    precise float best_mse = 0.0;
+    precise float scale = fdiv_rn(1.0, iscale);
+    for (int i = 0; i < 32; ++i) {
+        int li = nearest_int_fma(iscale, x[i]);
+        l[i] = li;
+        precise float diff = fma(-scale, float(li), x[i]);
+        precise float wd = w[i] * diff;
+        best_mse = fma(wd, diff, best_mse);
+    }
+    for (int is = -4; is <= 4; ++is) {
+        if (is == 0) continue;
+        precise float iscale_is = fdiv_rn(fma(0.1, float(is), 4.0), mx);
+        precise float sc_is = fdiv_rn(1.0, iscale_is);
+        precise float mse = 0.0;
+        for (int i = 0; i < 32; ++i) {
+            int li = min(nearest_int_fma(iscale_is, x[i]), 4);
+            precise float diff = fma(-sc_is, float(li), x[i]);
+            precise float wd = w[i] * diff;
+            mse = fma(wd, diff, mse);
+        }
+        if (mse < best_mse) {
+            best_mse = mse;
+            iscale = iscale_is;
+        }
+    }
+    precise float sumlx = 0.0;
+    precise float suml2 = 0.0;
+    for (int i = 0; i < 32; ++i) {
+        int li = min(nearest_int_fma(iscale, x[i]), 4);
+        l[i] = li;
+        float lf = float(li);
+        precise float wx = w[i] * x[i];
+        precise float wl = w[i] * lf;
+        sumlx = fma(wx, lf, sumlx);
+        suml2 = fma(wl, lf, suml2);
+    }
+    for (int it = 0; it < 5; ++it) {
+        int changed = 0;
+        for (int i = 0; i < 32; ++i) {
+            float lf = float(l[i]);
+            precise float wx = w[i] * x[i];
+            precise float wl = w[i] * lf;
+            precise float slx = fma(-wx, lf, sumlx);
+            precise float sl2 = fma(-wl, lf, suml2);
+            if (slx > 0.0 && sl2 > 0.0) {
+                int new_l = min(nearest_int(fdiv_rn(x[i] * sl2, slx)), 4);
+                if (new_l != l[i]) {
+                    float nf = float(new_l);
+                    slx = fma(wx, nf, slx);
+                    precise float wn = w[i] * nf;
+                    sl2 = fma(wn, nf, sl2);
+                    precise float lhs = (slx * slx) * suml2;
+                    precise float rhs = (sumlx * sumlx) * sl2;
+                    if (lhs > rhs) {
+                        l[i] = new_l;
+                        sumlx = slx;
+                        suml2 = sl2;
+                        ++changed;
+                    }
+                }
+            }
+        }
+        if (changed == 0) break;
+    }
+    return fdiv_rn(sumlx, suml2);
+}
+
+int iq1_find_index(inout int l[32], int off, float xb[32], float weight[32], float scale, float xx0, float xx1, float xx2) {
+    int key = grid_key8(l[off], l[off + 1], l[off + 2], l[off + 3], l[off + 4], l[off + 5], l[off + 6], l[off + 7]);
+    int entry = map_i32[key];
+    if (entry >= 0) return entry;
+    int at = -entry - 1;
+    int count = int(neigh_u16[at]);
+    float best_d2 = 3.402823466e+38;
+    int best = 0;
+    for (int k = 1; k <= count; ++k) {
+        int j = int(neigh_u16[at + k]);
+        precise float d2 = 0.0;
+        for (int i = 0; i < 8; ++i) {
+            int lv = (read_grid_i8(j, i) - 1) / 2;
+            float xv = lv == 0 ? xx0 : (lv == 1 ? xx1 : xx2);
+            precise float diff = fma(scale, xv, -xb[off + i]);
+            precise float wd = weight[off + i] * diff;
+            d2 = fma(wd, diff, d2);
+        }
+        if (d2 < best_d2) { best_d2 = d2; best = j; }
+    }
+    for (int i = 0; i < 8; ++i) l[off + i] = (read_grid_i8(best, i) - 1) / 2;
+    return best;
+}
+
+uint imat_base(uint sb) {
+    uint per_row = pc.cols / 256u;
+    uint row = sb / per_row;
+    return (row / pc.rows_per_imatrix) * pc.cols + (sb % per_row) * 256u;
+}
+
+// =====================================================================
+// IQ2_XXS (66 B = 33 u16)
+// =====================================================================
+void write_iq2_xxs(uint sb) {
+    uint base_x = sb * 256u;
+    uint base_q = imat_base(sb);
+    float s2 = grid_sigma2_unfused(base_x);
+    uint q2[16];
+    for (int i = 0; i < 16; ++i) q2[i] = 0u;
+    float scales[8];
+    float max_scale = 0.0;
+    for (int ib = 0; ib < 8; ++ib) {
+        scales[ib] = 0.0;
+        float xb[32];
+        float weight[32];
+        float waux[32];
+        float xval[32];
+        for (int i = 0; i < 32; ++i) {
+            float v = read_val(base_x + uint(32 * ib + i));
+            xb[i] = v;
+            precise float w = imat[base_q + uint(32 * ib + i)] * fsqrt_rn(fma(v, v, s2));
+            weight[i] = w;
+            waux[i] = fsqrt_rn(w);
+        }
+        uint signs[4];
+        for (int k = 0; k < 4; ++k) signs[k] = grid_magnitudes8(xb, weight, xval, 8 * k, true) & 127u;
+        float max_v = xval[0];
+        for (int i = 1; i < 32; ++i) max_v = max(max_v, xval[i]);
+        if (max_v < GRID_EPS) continue;
+        int l[32];
+        float scale = qp_quants32_4(xval, weight, l);
+        precise float eff_max = scale * 3.0;
+        float best = 0.0;
+        for (int is = -6; is <= 6; ++is) {
+            precise float id = fdiv_rn(fma(float(is), 0.1, 5.0), eff_max);
+            precise float this_scale = fdiv_rn(1.0, id);
+            int laux[32];
+            for (int k = 0; k < 4; ++k) {
+                for (int i = 0; i < 8; ++i) laux[8 * k + i] = grid_level_of(id, xval[8 * k + i], 3);
+                grid_index8(laux, 8 * k, xval, waux, this_scale);
+            }
+            float sqx, sq2;
+            grid_fit32(xval, weight, laux, 32, sqx, sq2);
+            precise float lhs = sqx * sqx;
+            precise float rhs = best * sq2;
+            if (sq2 > 0.0 && lhs > rhs) {
+                scale = fdiv_rn(sqx, sq2);
+                best = scale * sqx;
+                for (int i = 0; i < 32; ++i) l[i] = laux[i];
+            }
+        }
+        if (scale > 0.0) {
+            precise float id = fdiv_rn(1.0, scale);
+            for (int k = 0; k < 4; ++k) {
+                for (int i = 0; i < 8; ++i) l[8 * k + i] = grid_level_of(id, xval[8 * k + i], 3);
+                int idx = grid_index8(l, 8 * k, xval, waux, scale);
+                for (int i = 0; i < 8; ++i) l[8 * k + i] = (read_grid_i8(idx, i) - 1) / 2;
+            }
+            float sqx, sq2;
+            grid_fit32(xval, weight, l, 32, sqx, sq2);
+            if (sq2 > 0.0) scale = fdiv_rn(sqx, sq2);
+        }
+        if (scale < 0.0) {
+            scale = -scale;
+            for (int k = 0; k < 4; ++k) signs[k] = (~signs[k]) & 127u;
+        }
+        for (int k = 0; k < 4; ++k) {
+            int off = 8 * k;
+            int idx = map_i32[grid_key8(l[off], l[off + 1], l[off + 2], l[off + 3], l[off + 4], l[off + 5], l[off + 6], l[off + 7])];
+            q2[2 * ib] |= uint(idx) << uint(8 * k);
+            q2[2 * ib + 1] |= signs[k] << uint(7 * k);
+        }
+        scales[ib] = scale;
+        max_scale = max(max_scale, scale);
+    }
+    uint o = sb * 33u;
+    for (uint i = 0u; i < 33u; ++i) out16[o + i] = uint16_t(0u);
+    if (max_scale == 0.0) return;
+    precise float d = fdiv_rn(max_scale, 31.0);
+    out16[o] = uint16_t(f32_to_f16_bits(d));
+    precise float id = fdiv_rn(1.0, d);
+    for (int ib = 0; ib < 8; ++ib) {
+        int lv = clamp(grid_half_level(id, scales[ib]), 0, 15);
+        q2[2 * ib + 1] |= uint(lv) << 28u;
+    }
+    for (int i = 0; i < 16; ++i) {
+        out16[o + 1u + uint(2 * i)] = uint16_t(q2[i] & 0xffffu);
+        out16[o + 2u + uint(2 * i)] = uint16_t(q2[i] >> 16u);
+    }
+}
+
+// =====================================================================
+// IQ2_XS (74 B = 37 u16)
+// =====================================================================
+void write_iq2_xs(uint sb) {
+    uint base_x = sb * 256u;
+    uint base_q = imat_base(sb);
+    float s2 = grid_sigma2_unfused(base_x);
+    uint q2[32];
+    for (int i = 0; i < 32; ++i) q2[i] = 0u;
+    float scales[16];
+    float max_scale = 0.0;
+    for (int ib = 0; ib < 16; ++ib) {
+        scales[ib] = 0.0;
+        float xb[32];
+        float weight[32];
+        float waux[32];
+        float xval[32];
+        for (int i = 0; i < 16; ++i) {
+            float v = read_val(base_x + uint(16 * ib + i));
+            xb[i] = v;
+            precise float w = imat[base_q + uint(16 * ib + i)] * fsqrt_rn(fma(v, v, s2));
+            weight[i] = w;
+            waux[i] = fsqrt_rn(w);
+        }
+        uint signs[2];
+        for (int k = 0; k < 2; ++k) signs[k] = grid_magnitudes8(xb, weight, xval, 8 * k, true) & 127u;
+        float max_v = xval[0];
+        for (int i = 1; i < 16; ++i) max_v = max(max_v, xval[i]);
+        if (max_v < GRID_EPS) continue;
+        int idx_s[16];
+        for (int i = 0; i < 16; ++i) idx_s[i] = i;
+        for (int j = 1; j < 16; ++j) {
+            int key = idx_s[j];
+            float kv = xval[key];
+            int k = j - 1;
+            while (k >= 0 && xval[idx_s[k]] > kv) { idx_s[k + 1] = idx_s[k]; --k; }
+            idx_s[k + 1] = key;
+        }
+        float sumx[17];
+        float sumw[17];
+        sumx[0] = 0.0;
+        sumw[0] = 0.0;
+        for (int j = 0; j < 16; ++j) {
+            int i = idx_s[j];
+            sumx[j + 1] = fma(weight[i], xval[i], sumx[j]);
+            sumw[j + 1] = sumw[j] + weight[i];
+        }
+        float best = 0.0;
+        float scale = 0.0;
+        for (int i1 = 0; i1 <= 16; ++i1) {
+            for (int i2 = i1; i2 <= 16; ++i2) {
+                precise float sqx = fma(sumx[16] - sumx[i2], 5.0, fma(sumx[i2] - sumx[i1], 3.0, sumx[i1] - sumx[0]));
+                precise float sq2 = fma(sumw[16] - sumw[i2], 25.0, fma(sumw[i2] - sumw[i1], 9.0, sumw[i1] - sumw[0]));
+                precise float lhs = sqx * sqx;
+                precise float rhs = best * sq2;
+                if (sq2 > 0.0 && lhs > rhs) {
+                    scale = fdiv_rn(sqx, sq2);
+                    best = scale * sqx;
+                }
+            }
+        }
+        best = 0.0;
+        precise float eff_max = scale * 5.0;
+        int l[32];
+        for (int i = 0; i < 16; ++i) l[i] = 0;
+        int index[2] = int[2](0, 0);
+        for (int is = -7; is <= 7; ++is) {
+            precise float id = fdiv_rn(fma(float(is), 0.1, 5.0), eff_max);
+            precise float at_scale = fdiv_rn(1.0, id);
+            int laux[32];
+            int aux[2];
+            for (int k = 0; k < 2; ++k) {
+                for (int i = 0; i < 8; ++i) laux[8 * k + i] = grid_level_of(id, xval[8 * k + i], 3);
+                aux[k] = grid_index8(laux, 8 * k, xval, waux, at_scale);
+            }
+            float sqx, sq2;
+            grid_fit32(xval, weight, laux, 16, sqx, sq2);
+            precise float lhs = sqx * sqx;
+            precise float rhs = best * sq2;
+            if (sq2 > 0.0 && lhs > rhs) {
+                scale = fdiv_rn(sqx, sq2);
+                best = scale * sqx;
+                for (int i = 0; i < 16; ++i) l[i] = laux[i];
+                index[0] = aux[0];
+                index[1] = aux[1];
+            }
+        }
+        if (scale != 0.0) {
+            for (int it = 0; it < 3; ++it) {
+                precise float id = fdiv_rn(1.0, scale);
+                int laux[32];
+                int aux[2];
+                for (int k = 0; k < 2; ++k) {
+                    for (int i = 0; i < 8; ++i) laux[8 * k + i] = grid_level_of(id, xval[8 * k + i], 3);
+                    aux[k] = grid_index8(laux, 8 * k, xval, waux, scale);
+                }
+                if (aux[0] == index[0] && aux[1] == index[1]) break;
+                float sqx, sq2;
+                grid_fit32(xval, weight, laux, 16, sqx, sq2);
+                precise float lhs = sqx * sqx;
+                precise float rhs = best * sq2;
+                if (sq2 > 0.0 && lhs > rhs) {
+                    scale = fdiv_rn(sqx, sq2);
+                    best = scale * sqx;
+                    for (int i = 0; i < 16; ++i) l[i] = laux[i];
+                    index[0] = aux[0];
+                    index[1] = aux[1];
+                } else {
+                    break;
+                }
+            }
+        }
+        if (scale < 0.0) {
+            scale = -scale;
+            signs[0] = (~signs[0]) & 127u;
+            signs[1] = (~signs[1]) & 127u;
+        }
+        for (int k = 0; k < 2; ++k) {
+            int off = 8 * k;
+            int idx = map_i32[grid_key8(l[off], l[off + 1], l[off + 2], l[off + 3], l[off + 4], l[off + 5], l[off + 6], l[off + 7])];
+            q2[2 * ib + k] = uint(idx) | (signs[k] << 9u);
+        }
+        scales[ib] = scale;
+        max_scale = max(max_scale, scale);
+    }
+    uint o = sb * 37u;
+    for (uint i = 0u; i < 37u; ++i) out16[o + i] = uint16_t(0u);
+    if (max_scale == 0.0) return;
+    precise float d = fdiv_rn(max_scale, 31.0);
+    precise float id = fdiv_rn(1.0, d);
+    precise float sumqx = 0.0;
+    precise float sumq2 = 0.0;
+    uint sc_bytes[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    for (int ib = 0; ib < 16; ++ib) {
+        int lv = clamp(grid_half_level(id, scales[ib]), 0, 15);
+        sc_bytes[ib >> 1] |= uint(lv) << uint(4 * (ib & 1));
+        float lvf = float(2 * lv + 1);
+        for (int k = 0; k < 2; ++k) {
+            uint code = q2[2 * ib + k];
+            int gidx = int(code & 511u);
+            uint sgn = ksign_iq2xs(code >> 9u);
+            for (int j = 0; j < 8; ++j) {
+                float xv = read_val(base_x + uint(16 * ib + 8 * k + j));
+                precise float w = imat[base_q + uint(16 * ib + 8 * k + j)] * fsqrt_rn(fma(xv, xv, s2));
+                float sign = (sgn & (1u << uint(j))) != 0u ? -1.0 : 1.0;
+                int qv = read_grid_i8(gidx, j);
+                // IQ2XS_GRID encodes levels {1, 3, 5} as {8, 25, 43} (scaled by 0.125).
+                precise float dg = qv == 1 ? 8.0 : (qv == 3 ? 25.0 : 43.0);
+                precise float v = ((IQ2_XS_GRID_STEP * lvf) * dg) * sign;
+                precise float wv = w * v;
+                sumqx = fma(wv, xv, sumqx);
+                sumq2 = fma(wv, v, sumq2);
+            }
+        }
+    }
+    d = sumq2 > 0.0 ? fdiv_rn(IQ2_XS_FUDGE_IK * sumqx, sumq2) : d * IQ2_XS_FUDGE_IK;
+    out16[o] = uint16_t(f32_to_f16_bits(d));
+    for (int i = 0; i < 32; ++i) out16[o + 1u + uint(i)] = uint16_t(q2[i]);
+    for (int i = 0; i < 4; ++i) out16[o + 33u + uint(i)] = uint16_t(sc_bytes[2 * i] | (sc_bytes[2 * i + 1] << 8u));
+}
+
+// =====================================================================
+// IQ2_S (82 B = 41 u16)
+// =====================================================================
+void write_iq2_s(uint sb) {
+    uint base_x = sb * 256u;
+    uint base_q = imat_base(sb);
+    precise float s2 = fdiv_rn(2.0 * (grid_sigma2_unfused(base_x) * 256.0), 256.0);
+    uint indices[32];
+    uint signs_out[32];
+    for (int i = 0; i < 32; ++i) { indices[i] = 0u; signs_out[i] = 0u; }
+    float scales[16];
+    float max_scale = 0.0;
+    for (int ib = 0; ib < 16; ++ib) {
+        scales[ib] = 0.0;
+        float xb[32];
+        float weight[32];
+        float waux[32];
+        float xval[32];
+        for (int i = 0; i < 16; ++i) {
+            float v = read_val(base_x + uint(16 * ib + i));
+            xb[i] = v;
+            precise float w = pc.has_imatrix != 0u
+                ? imat[base_q + uint(16 * ib + i)] * fsqrt_rn(fma(v, v, s2))
+                : (0.25 * s2) + (v * v);
+            weight[i] = w;
+            waux[i] = fsqrt_rn(w);
+        }
+        uint signs[2];
+        for (int k = 0; k < 2; ++k) signs[k] = grid_magnitudes8(xb, weight, xval, 8 * k, false);
+        float max_v = xval[0];
+        for (int i = 1; i < 16; ++i) max_v = max(max_v, xval[i]);
+        if (max_v < GRID_EPS_IQ2_S) continue;
+        int l[32];
+        for (int i = 0; i < 16; ++i) l[i] = 0;
+        float best = 0.0;
+        precise float scale = fdiv_rn(max_v, 5.0);
+        bool on_grid[2] = bool[2](true, true);
+        for (int is = -9; is <= 9; ++is) {
+            precise float id = fdiv_rn(fma(float(is), 0.1, 5.0), max_v);
+            precise float this_scale = fdiv_rn(1.0, id);
+            int laux[32];
+            bool og_aux[2];
+            for (int k = 0; k < 2; ++k) {
+                int off = 8 * k;
+                for (int i = 0; i < 8; ++i) laux[off + i] = grid_level_of(id, xval[off + i], 3);
+                og_aux[k] = map_i32[grid_key8(laux[off], laux[off + 1], laux[off + 2], laux[off + 3], laux[off + 4], laux[off + 5], laux[off + 6], laux[off + 7])] >= 0;
+                if (!og_aux[k]) grid_index8(laux, off, xval, waux, this_scale);
+            }
+            float sqx, sq2;
+            grid_fit32(xval, weight, laux, 16, sqx, sq2);
+            precise float lhs = sqx * sqx;
+            precise float rhs = best * sq2;
+            if (sq2 > 0.0 && lhs > rhs) {
+                scale = fdiv_rn(sqx, sq2);
+                best = scale * sqx;
+                for (int i = 0; i < 16; ++i) l[i] = laux[i];
+                on_grid[0] = og_aux[0];
+                on_grid[1] = og_aux[1];
+            }
+        }
+        if ((!on_grid[0] || !on_grid[1]) && scale > 0.0) {
+            precise float id = fdiv_rn(1.0, scale);
+            for (int k = 0; k < 2; ++k) {
+                if (on_grid[k]) continue;
+                int off = 8 * k;
+                for (int i = 0; i < 8; ++i) l[off + i] = grid_level_of(id, xval[off + i], 3);
+                grid_index8(l, off, xval, waux, scale);
+            }
+            float sqx, sq2;
+            grid_fit32(xval, weight, l, 16, sqx, sq2);
+            if (sq2 > 0.0) scale = fdiv_rn(sqx, sq2);
+        }
+        if (scale < 0.0) {
+            scale = -scale;
+            signs[0] = (~signs[0]) & 255u;
+            signs[1] = (~signs[1]) & 255u;
+        }
+        for (int k = 0; k < 2; ++k) {
+            int off = 8 * k;
+            indices[2 * ib + k] = uint(map_i32[grid_key8(l[off], l[off + 1], l[off + 2], l[off + 3], l[off + 4], l[off + 5], l[off + 6], l[off + 7])]);
+            signs_out[2 * ib + k] = signs[k];
+        }
+        scales[ib] = scale;
+        max_scale = max(max_scale, scale);
+    }
+    uint o = sb * 41u;
+    for (uint i = 0u; i < 41u; ++i) out16[o + i] = uint16_t(0u);
+    if (max_scale == 0.0) return;
+    precise float d = fdiv_rn(max_scale, 31.0);
+    out16[o] = uint16_t(f32_to_f16_bits(d * IQ2_S_SCALE_FUDGE));
+    precise float id = fdiv_rn(1.0, d);
+    uint qh_bytes[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    uint sc_bytes[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    for (int i = 0; i < 32; ++i) qh_bytes[i >> 2] |= (indices[i] >> 8u) << uint(2 * (i & 3));
+    for (int ib = 0; ib < 16; ++ib) sc_bytes[ib >> 1] |= uint(clamp(grid_half_level(id, scales[ib]), 0, 15)) << uint(4 * (ib & 1));
+    for (int i = 0; i < 16; ++i) out16[o + 1u + uint(i)] = uint16_t((indices[2 * i] & 255u) | ((indices[2 * i + 1] & 255u) << 8u));
+    for (int i = 0; i < 16; ++i) out16[o + 17u + uint(i)] = uint16_t(signs_out[2 * i] | (signs_out[2 * i + 1] << 8u));
+    for (int i = 0; i < 4; ++i) out16[o + 33u + uint(i)] = uint16_t(qh_bytes[2 * i] | (qh_bytes[2 * i + 1] << 8u));
+    for (int i = 0; i < 4; ++i) out16[o + 37u + uint(i)] = uint16_t(sc_bytes[2 * i] | (sc_bytes[2 * i + 1] << 8u));
+}
+
+// =====================================================================
+// IQ3_XXS (98 B = 49 u16) and IQ3_S (110 B = 55 u16)
+// =====================================================================
+void write_iq3_grid(uint sb, bool s_variant) {
+    uint base_x = sb * 256u;
+    uint base_q = imat_base(sb);
+    precise float s2 = fdiv_rn(2.0 * (grid_sigma2_unfused(base_x) * 256.0), 256.0);
+    uint indices[64];
+    uint signs_out[32];
+    for (int i = 0; i < 64; ++i) indices[i] = 0u;
+    for (int i = 0; i < 32; ++i) signs_out[i] = 0u;
+    float scales[8];
+    float max_scale = 0.0;
+    for (int ib = 0; ib < 8; ++ib) {
+        scales[ib] = 0.0;
+        float xb[32];
+        float weight[32];
+        float waux[32];
+        float xval[32];
+        for (int i = 0; i < 32; ++i) {
+            float v = read_val(base_x + uint(32 * ib + i));
+            xb[i] = v;
+            precise float w = pc.has_imatrix != 0u
+                ? imat[base_q + uint(32 * ib + i)] * fsqrt_rn(fma(v, v, s2))
+                : v * v;
+            weight[i] = w;
+            waux[i] = fsqrt_rn(w);
+        }
+        uint signs[4];
+        for (int k = 0; k < 4; ++k) {
+            uint s = grid_magnitudes8(xb, weight, xval, 8 * k, !s_variant);
+            signs[k] = s_variant ? s : (s & 127u);
+        }
+        float max_v = xval[0];
+        for (int i = 1; i < 32; ++i) max_v = max(max_v, xval[i]);
+        if (s_variant ? (max_v == 0.0) : (max_v < GRID_EPS_IQ3_XXS)) continue;
+        int l[32];
+        for (int i = 0; i < 32; ++i) l[i] = 0;
+        bool on_grid[8];
+        for (int k = 0; k < 8; ++k) on_grid[k] = !s_variant;
+        float best = 0.0;
+        precise float scale = fdiv_rn(max_v, 15.0);
+        int steps = s_variant ? 9 : 15;
+        for (int is = -steps; is <= steps; ++is) {
+            precise float id = fdiv_rn(fma(float(is), 0.2, 15.0), max_v);
+            precise float this_scale = fdiv_rn(1.0, id);
+            int laux[32];
+            bool og_aux[8];
+            for (int k = 0; k < 8; ++k) {
+                int off = 4 * k;
+                for (int i = 0; i < 4; ++i) laux[off + i] = grid_level_of(id, xval[off + i], 8);
+                og_aux[k] = map_i32[grid_key4(laux[off], laux[off + 1], laux[off + 2], laux[off + 3])] >= 0;
+                if (!og_aux[k]) grid_index4(laux, off, xval, waux, this_scale);
+            }
+            float sqx, sq2;
+            grid_fit32(xval, weight, laux, 32, sqx, sq2);
+            precise float lhs = sqx * sqx;
+            precise float rhs = best * sq2;
+            if (sq2 > 0.0 && lhs > rhs) {
+                scale = fdiv_rn(sqx, sq2);
+                best = scale * sqx;
+                for (int i = 0; i < 32; ++i) l[i] = laux[i];
+                for (int k = 0; k < 8; ++k) on_grid[k] = og_aux[k];
+            }
+        }
+        bool any_off = false;
+        for (int k = 0; k < 8; ++k) any_off = any_off || !on_grid[k];
+        if (any_off && scale > 0.0) {
+            precise float id = fdiv_rn(1.0, scale);
+            for (int k = 0; k < 8; ++k) {
+                if (on_grid[k] && !s_variant) continue;
+                int off = 4 * k;
+                for (int i = 0; i < 4; ++i) l[off + i] = grid_level_of(id, xval[off + i], 8);
+                int idx = grid_index4(l, off, xval, waux, scale);
+                for (int i = 0; i < 4; ++i) l[off + i] = (read_grid_i8(idx, i) - 1) / 2;
+            }
+            float sqx, sq2;
+            grid_fit32(xval, weight, l, 32, sqx, sq2);
+            if (sq2 > 0.0) scale = fdiv_rn(sqx, sq2);
+        }
+        if (scale < 0.0) {
+            scale = -scale;
+            for (int k = 0; k < 4; ++k) signs[k] = s_variant ? ((~signs[k]) & 255u) : ((~signs[k]) & 127u);
+        }
+        for (int k = 0; k < 8; ++k) {
+            int off = 4 * k;
+            indices[8 * ib + k] = uint(map_i32[grid_key4(l[off], l[off + 1], l[off + 2], l[off + 3])]);
+        }
+        for (int k = 0; k < 4; ++k) signs_out[4 * ib + k] = signs[k];
+        scales[ib] = scale;
+        max_scale = max(max_scale, scale);
+    }
+    uint o = sb * (s_variant ? 55u : 49u);
+    uint nw = s_variant ? 55u : 49u;
+    for (uint i = 0u; i < nw; ++i) out16[o + i] = uint16_t(0u);
+    if (max_scale == 0.0) return;
+    precise float d = fdiv_rn(max_scale, 31.0);
+    out16[o] = uint16_t(f32_to_f16_bits(d * (s_variant ? IQ3_S_SCALE_FUDGE : IQ3_XXS_SCALE_FUDGE)));
+    precise float id = fdiv_rn(1.0, d);
+    uint codes[8];
+    for (int ib = 0; ib < 8; ++ib) codes[ib] = uint(clamp(grid_half_level(id, scales[ib]), 0, 15));
+    for (int i = 0; i < 32; ++i) out16[o + 1u + uint(i)] = uint16_t((indices[2 * i] & 255u) | ((indices[2 * i + 1] & 255u) << 8u));
+    if (!s_variant) {
+        for (int ib = 0; ib < 8; ++ib) {
+            uint word = signs_out[4 * ib]
+                      | (signs_out[4 * ib + 1] << 7u)
+                      | (signs_out[4 * ib + 2] << 14u)
+                      | (signs_out[4 * ib + 3] << 21u)
+                      | (codes[ib] << 28u);
+            out16[o + 33u + uint(2 * ib)] = uint16_t(word & 0xffffu);
+            out16[o + 34u + uint(2 * ib)] = uint16_t(word >> 16u);
+        }
+    } else {
+        uint qh_bytes[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        for (int j = 0; j < 64; ++j) qh_bytes[j >> 3] |= (indices[j] >> 8u) << uint(j & 7);
+        for (int i = 0; i < 4; ++i) out16[o + 33u + uint(i)] = uint16_t(qh_bytes[2 * i] | (qh_bytes[2 * i + 1] << 8u));
+        for (int i = 0; i < 16; ++i) out16[o + 37u + uint(i)] = uint16_t(signs_out[2 * i] | (signs_out[2 * i + 1] << 8u));
+        for (int i = 0; i < 2; ++i) {
+            uint b0 = codes[4 * i] | (codes[4 * i + 1] << 4u);
+            uint b1 = codes[4 * i + 2] | (codes[4 * i + 3] << 4u);
+            out16[o + 53u + uint(i)] = uint16_t(b0 | (b1 << 8u));
+        }
+    }
+}
+
+// =====================================================================
+// IQ1_S (50 B = 25 u16)
+// =====================================================================
+void write_iq1_s(uint sb) {
+    uint base_x = sb * 256u;
+    uint base_q = imat_base(sb);
+    float XP[3] = float[3](-1.0 + IQ1_DELTA, IQ1_DELTA, 1.0 + IQ1_DELTA);
+    float XM[3] = float[3](-1.0 - IQ1_DELTA, -IQ1_DELTA, 1.0 - IQ1_DELTA);
+    precise float s2 = fdiv_rn(2.0 * (grid_sigma2_unfused(base_x) * 256.0), 256.0);
+    uint o = sb * 25u;
+    for (uint i = 0u; i < 25u; ++i) out16[o + i] = uint16_t(0u);
+    float scales[8];
+    int shifts[8];
+    uint qh[8];
+    for (int i = 0; i < 8; ++i) { scales[i] = 0.0; shifts[i] = 1; qh[i] = 0u; }
+    float max_scale = 0.0;
+    for (int ib = 0; ib < 8; ++ib) {
+        float xb[32];
+        float weight[32];
+        float max_v = 0.0;
+        for (int i = 0; i < 32; ++i) {
+            float v = read_val(base_x + uint(32 * ib + i));
+            xb[i] = v;
+            weight[i] = imat[base_q + uint(32 * ib + i)] * fsqrt_rn(fma(v, v, s2));
+            max_v = max(max_v, abs(v));
+        }
+        if (max_v < GRID_EPS_IQ1_S) continue;
+        int idx[32];
+        for (int i = 0; i < 32; ++i) idx[i] = i;
+        for (int j = 1; j < 32; ++j) {
+            int key = idx[j];
+            float kv = xb[key];
+            int k = j - 1;
+            while (k >= 0 && xb[idx[k]] > kv) { idx[k + 1] = idx[k]; --k; }
+            idx[k + 1] = key;
+        }
+        float sumx[33];
+        float sumw[33];
+        sumx[0] = 0.0;
+        sumw[0] = 0.0;
+        for (int j = 0; j < 32; ++j) {
+            int i = idx[j];
+            sumx[j + 1] = fma(weight[i], xb[i], sumx[j]);
+            sumw[j + 1] = sumw[j] + weight[i];
+        }
+        float best_score = -3.402823466e+38;
+        float scale = max_v;
+        int besti1 = -1;
+        int besti2 = -1;
+        int best_shift = 0;
+        for (int i1 = 0; i1 <= 32; ++i1) {
+            for (int i2 = i1; i2 <= 32; ++i2) {
+                precise float ax = sumx[i1] - sumx[0];
+                precise float bx = sumx[i2] - sumx[i1];
+                precise float cx = sumx[32] - sumx[i2];
+                precise float aw = sumw[i1] - sumw[0];
+                precise float bw = sumw[i2] - sumw[i1];
+                precise float cw = sumw[32] - sumw[i2];
+                for (int s = 0; s < 2; ++s) {
+                    float x0 = s == 0 ? XP[0] : XM[0];
+                    float x1 = s == 0 ? XP[1] : XM[1];
+                    float x2 = s == 0 ? XP[2] : XM[2];
+                    precise float sqx = fma(cx, x2, fma(bx, x1, ax * x0));
+                    precise float sq2 = fma(cw * x2, x2, fma(bw * x1, x1, (aw * x0) * x0));
+                    precise float lhs = sqx * sqx;
+                    precise float rhs = best_score * sq2;
+                    if (sq2 > 0.0 && lhs > rhs) {
+                        scale = fdiv_rn(sqx, sq2);
+                        best_score = scale * sqx;
+                        besti1 = i1; besti2 = i2; best_shift = s == 0 ? 1 : -1;
+                    }
+                }
+            }
+        }
+        if (besti1 < 0 || best_shift == 0) continue;
+        int l[32];
+        for (int j = 0; j < 32; ++j) l[idx[j]] = j < besti1 ? 0 : (j < besti2 ? 1 : 2);
+        if (scale < 0.0) {
+            for (int i = 0; i < 32; ++i) l[i] = 2 - l[i];
+            scale = -scale;
+            best_shift = -best_shift;
+        }
+        float x0 = best_shift == 1 ? XP[0] : XM[0];
+        float x1 = best_shift == 1 ? XP[1] : XM[1];
+        float x2 = best_shift == 1 ? XP[2] : XM[2];
+        int indices[4];
+        bool all_on = true;
+        for (int k = 0; k < 4; ++k) {
+            int off = 8 * k;
+            int key = grid_key8(l[off], l[off + 1], l[off + 2], l[off + 3], l[off + 4], l[off + 5], l[off + 6], l[off + 7]);
+            all_on = all_on && (map_i32[key] >= 0);
+            indices[k] = iq1_find_index(l, off, xb, weight, scale, x0, x1, x2);
+        }
+        if (!all_on) {
+            precise float sqx = 0.0;
+            precise float sq2 = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                for (int j = 0; j < 8; ++j) {
+                    int lv = (read_grid_i8(indices[k], j) - 1) / 2;
+                    float v = lv == 0 ? x0 : (lv == 1 ? x1 : x2);
+                    precise float wv = weight[8 * k + j] * v;
+                    sqx = fma(wv, xb[8 * k + j], sqx);
+                    sq2 = fma(wv, v, sq2);
+                }
+            }
+            if (sqx > 0.0 && sq2 > 0.0) scale = fdiv_rn(sqx, sq2);
+        }
+        uint h = 0u;
+        for (int k = 0; k < 4; ++k) h |= (uint(indices[k]) >> 8u) << uint(3 * k);
+        out16[o + 1u + uint(2 * ib)] = uint16_t((uint(indices[0]) & 255u) | ((uint(indices[1]) & 255u) << 8u));
+        out16[o + 2u + uint(2 * ib)] = uint16_t((uint(indices[2]) & 255u) | ((uint(indices[3]) & 255u) << 8u));
+        qh[ib] = h;
+        scales[ib] = scale;
+        shifts[ib] = best_shift;
+        max_scale = max(max_scale, scale);
+    }
+    if (max_scale > 0.0) {
+        precise float d = fdiv_rn(max_scale, 15.0);
+        out16[o] = uint16_t(f32_to_f16_bits(d * IQ1_S_SCALE_FUDGE));
+        precise float id = fdiv_rn(1.0, d);
+        for (int ib = 0; ib < 8; ++ib) {
+            int lv = clamp(grid_half_level(id, scales[ib]), 0, 7);
+            if (shifts[ib] == -1) lv |= 8;
+            qh[ib] |= uint(lv) << 12u;
+        }
+    }
+    for (int ib = 0; ib < 8; ++ib) out16[o + 17u + uint(ib)] = uint16_t(qh[ib]);
+}
+
+// =====================================================================
+// IQ1_M (56 B = 28 u16)
+// =====================================================================
+void write_iq1_m(uint sb) {
+    uint base_x = sb * 256u;
+    uint base_q = imat_base(sb);
+    float XP[3] = float[3](-1.0 + IQ1_DELTA, IQ1_DELTA, 1.0 + IQ1_DELTA);
+    float XM[3] = float[3](-1.0 - IQ1_DELTA, -IQ1_DELTA, 1.0 - IQ1_DELTA);
+    uint SHIFT_MASKS[4] = uint[4](0x00u, 0x80u, 0x08u, 0x88u);
+    uint o = sb * 28u;
+    for (uint i = 0u; i < 28u; ++i) out16[o + i] = uint16_t(0u);
+    float s2[8];
+    for (int ib = 0; ib < 8; ++ib) {
+        precise float ss = 0.0;
+        for (int i = 0; i < 32; ++i) {
+            float v = read_val(base_x + uint(32 * ib + i));
+            ss = ss + (v * v);
+        }
+        s2[ib] = fdiv_rn(IQ1_M_SIGMA_IK * ss, 32.0);
+    }
+    float scales[16];
+    int shifts[16];
+    uint qs_bytes[32];
+    uint qh_bytes[16];
+    for (int i = 0; i < 32; ++i) qs_bytes[i] = 0u;
+    for (int i = 0; i < 16; ++i) { scales[i] = 0.0; shifts[i] = 0; qh_bytes[i] = 0u; }
+    float max_scale = 0.0;
+    for (int ib = 0; ib < 16; ++ib) {
+        float xb[32];
+        float weight[32];
+        for (int i = 0; i < 16; ++i) {
+            float v = read_val(base_x + uint(16 * ib + i));
+            xb[i] = v;
+            weight[i] = pc.has_imatrix != 0u
+                ? imat[base_q + uint(16 * ib + i)] * fsqrt_rn(fma(v, v, s2[ib >> 1]))
+                : v * v;
+        }
+        float max_v = abs(xb[0]);
+        precise float sumwx = 0.0;
+        for (int i = 1; i < 16; ++i) {
+            max_v = max(max_v, abs(xb[i]));
+            sumwx = fma(weight[i], abs(xb[i]), sumwx);
+        }
+        if (max_v < GRID_EPS_IQ1_M) continue;
+        if (sumwx == 0.0) {
+            for (int i = 0; i < 16; ++i) weight[i] = xb[i] * xb[i];
+        }
+        int idx[16];
+        for (int i = 0; i < 16; ++i) idx[i] = i;
+        for (int j = 1; j < 16; ++j) {
+            int key = idx[j];
+            float kv = xb[key];
+            int k = j - 1;
+            while (k >= 0 && xb[idx[k]] > kv) { idx[k + 1] = idx[k]; --k; }
+            idx[k + 1] = key;
+        }
+        float sw0[17];
+        float sw1[17];
+        float sx0[17];
+        float sx1[17];
+        sw0[0] = 0.0; sw1[0] = 0.0; sx0[0] = 0.0; sx1[0] = 0.0;
+        for (int j = 0; j < 16; ++j) {
+            int i = idx[j];
+            if (i < 8) {
+                sw0[j + 1] = sw0[j] + weight[i];
+                sx0[j + 1] = sx0[j] + weight[i] * xb[i];
+                sw1[j + 1] = sw1[j];
+                sx1[j + 1] = sx1[j];
+            } else {
+                sw0[j + 1] = sw0[j];
+                sx0[j + 1] = sx0[j];
+                sw1[j + 1] = sw1[j] + weight[i];
+                sx1[j + 1] = sx1[j] + weight[i] * xb[i];
+            }
+        }
+        float best_score = 0.0;
+        float scale = 0.0;
+        int besti1 = 0;
+        int besti2 = 0;
+        int best_k = -1;
+        for (int i1 = 0; i1 <= 16; ++i1) {
+            for (int i2 = i1; i2 <= 16; ++i2) {
+                precise float p0x0 = sx0[i1] - sx0[0];
+                precise float p0x1 = sx0[i2] - sx0[i1];
+                precise float p0x2 = sx0[16] - sx0[i2];
+                precise float p0w0 = sw0[i1] - sw0[0];
+                precise float p0w1 = sw0[i2] - sw0[i1];
+                precise float p0w2 = sw0[16] - sw0[i2];
+                precise float p1x0 = sx1[i1] - sx1[0];
+                precise float p1x1 = sx1[i2] - sx1[i1];
+                precise float p1x2 = sx1[16] - sx1[i2];
+                precise float p1w0 = sw1[i1] - sw1[0];
+                precise float p1w1 = sw1[i2] - sw1[i1];
+                precise float p1w2 = sw1[16] - sw1[i2];
+                for (int k = 0; k < 4; ++k) {
+                    bool plus0 = k < 2;
+                    bool plus1 = (k & 1) == 0;
+                    float a0 = plus0 ? XP[0] : XM[0];
+                    float a1 = plus0 ? XP[1] : XM[1];
+                    float a2 = plus0 ? XP[2] : XM[2];
+                    float b0 = plus1 ? XP[0] : XM[0];
+                    float b1 = plus1 ? XP[1] : XM[1];
+                    float b2 = plus1 ? XP[2] : XM[2];
+                    precise float sqx = p0x0 * a0;
+                    precise float sq2 = (p0w0 * a0) * a0;
+                    sqx = fma(p0x1, a1, sqx);
+                    sq2 = fma(p0w1 * a1, a1, sq2);
+                    sqx = fma(p0x2, a2, sqx);
+                    sq2 = fma(p0w2 * a2, a2, sq2);
+                    sqx = sqx + (p1x0 * b0);
+                    sq2 = sq2 + ((p1w0 * b0) * b0);
+                    sqx = sqx + (p1x1 * b1);
+                    sq2 = fma(p1w1 * b1, b1, sq2);
+                    sqx = sqx + (p1x2 * b2);
+                    sq2 = fma(p1w2 * b2, b2, sq2);
+                    precise float lhs = sqx * sqx;
+                    precise float rhs = best_score * sq2;
+                    if (sq2 > 0.0 && lhs > rhs) {
+                        scale = fdiv_rn(sqx, sq2);
+                        best_score = scale * sqx;
+                        besti1 = i1; besti2 = i2; best_k = k;
+                    }
+                }
+            }
+        }
+        if (best_k < 0) continue;
+        int l[32];
+        for (int j = 0; j < 16; ++j) l[idx[j]] = j < besti1 ? 0 : (j < besti2 ? 1 : 2);
+        if (scale < 0.0) {
+            for (int i = 0; i < 16; ++i) l[i] = 2 - l[i];
+            scale = -scale;
+            best_k = 3 - best_k;
+        }
+        bool all_on = true;
+        int indices[2];
+        for (int h = 0; h < 2; ++h) {
+            bool plus = h == 0 ? (best_k < 2) : ((best_k & 1) == 0);
+            float x0 = plus ? XP[0] : XM[0];
+            float x1 = plus ? XP[1] : XM[1];
+            float x2 = plus ? XP[2] : XM[2];
+            int off = 8 * h;
+            int key = grid_key8(l[off], l[off + 1], l[off + 2], l[off + 3], l[off + 4], l[off + 5], l[off + 6], l[off + 7]);
+            all_on = all_on && (map_i32[key] >= 0);
+            indices[h] = iq1_find_index(l, off, xb, weight, scale, x0, x1, x2);
+        }
+        if (!all_on) {
+            float sqx[4] = float[4](0.0, 0.0, 0.0, 0.0);
+            float sq2[4] = float[4](0.0, 0.0, 0.0, 0.0);
+            for (int j = 0; j < 16; ++j) {
+                float w = weight[j];
+                float qp = XP[l[j]];
+                float qm = XM[l[j]];
+                int kf = j < 8 ? 1 : 2;
+                int ks = j < 8 ? 2 : 1;
+                precise float wx = w * xb[j];
+                sqx[0] = fma(wx, qp, sqx[0]); sq2[0] = fma(w * qp, qp, sq2[0]);
+                sqx[3] = fma(wx, qm, sqx[3]); sq2[3] = fma(w * qm, qm, sq2[3]);
+                sqx[kf] = fma(wx, qp, sqx[kf]); sq2[kf] = fma(w * qp, qp, sq2[kf]);
+                sqx[ks] = fma(wx, qm, sqx[ks]); sq2[ks] = fma(w * qm, qm, sq2[ks]);
+            }
+            float bs = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                precise float lhs = sqx[k] * sqx[k];
+                precise float rhs = bs * sq2[k];
+                if (sqx[k] > 0.0 && sq2[k] > 0.0 && lhs > rhs) {
+                    scale = fdiv_rn(sqx[k], sq2[k]);
+                    bs = scale * sqx[k];
+                    best_k = k;
+                }
+            }
+        }
+        qs_bytes[2 * ib] = uint(indices[0]) & 255u;
+        qs_bytes[2 * ib + 1] = uint(indices[1]) & 255u;
+        qh_bytes[ib] = (uint(indices[0]) >> 8u) | ((uint(indices[1]) >> 8u) << 4u);
+        scales[ib] = scale;
+        shifts[ib] = best_k;
+        max_scale = max(max_scale, scale);
+    }
+    if (max_scale == 0.0) return;
+    uint sc[4] = uint[4](0u, 0u, 0u, 0u);
+    precise float d = fdiv_rn(max_scale, 15.0);
+    precise float id = fdiv_rn(1.0, d);
+    precise float sumqx = 0.0;
+    precise float sumq2 = 0.0;
+    for (int ib = 0; ib < 16; ++ib) {
+        int lv = clamp(grid_half_level(id, scales[ib]), 0, 7);
+        sc[ib >> 2] |= uint(lv) << uint(3 * (ib & 3));
+        qh_bytes[ib] |= SHIFT_MASKS[shifts[ib]];
+        for (int k = 0; k < 2; ++k) {
+            bool plus = k == 0 ? (shifts[ib] < 2) : ((shifts[ib] & 1) == 0);
+            float x0 = plus ? XP[0] : XM[0];
+            float x1 = plus ? XP[1] : XM[1];
+            float x2 = plus ? XP[2] : XM[2];
+            int gidx = int(qs_bytes[2 * ib + k] | ((qh_bytes[ib] << uint(8 - 4 * k)) & 0x700u));
+            for (int j = 0; j < 8; ++j) {
+                float xv = read_val(base_x + uint(16 * ib + 8 * k + j));
+                precise float w = pc.has_imatrix != 0u
+                    ? imat[base_q + uint(16 * ib + 8 * k + j)] * fsqrt_rn(fma(xv, xv, s2[ib >> 1]))
+                    : xv * xv;
+                int ql = (read_grid_i8(gidx, j) - 1) / 2;
+                float qx = ql == 0 ? x0 : (ql == 1 ? x1 : x2);
+                precise float v = qx * float(2 * lv + 1);
+                precise float wv = w * v;
+                sumqx = fma(wv, xv, sumqx);
+                sumq2 = fma(wv, v, sumq2);
+            }
+        }
+    }
+    if (sumq2 > 0.0) d = fdiv_rn(sumqx, sumq2);
+    uint bits = f32_to_f16_bits(d * IQ1_M_FUDGE_IK);
+    sc[0] |= (bits & 0x000fu) << 12u;
+    sc[1] |= (bits & 0x00f0u) << 8u;
+    sc[2] |= (bits & 0x0f00u) << 4u;
+    sc[3] |= bits & 0xf000u;
+    for (int i = 0; i < 16; ++i) out16[o + uint(i)] = uint16_t(qs_bytes[2 * i] | (qs_bytes[2 * i + 1] << 8u));
+    for (int i = 0; i < 8; ++i) out16[o + 16u + uint(i)] = uint16_t(qh_bytes[2 * i] | (qh_bytes[2 * i + 1] << 8u));
+    for (int i = 0; i < 4; ++i) out16[o + 24u + uint(i)] = uint16_t(sc[i]);
+}
+
+void main() {
+    uint sb = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    if (sb >= pc.supers) return;
+    if (pc.kind == KIND_IQ2_XXS) write_iq2_xxs(sb);
+    else if (pc.kind == KIND_IQ2_XS) write_iq2_xs(sb);
+    else if (pc.kind == KIND_IQ2_S) write_iq2_s(sb);
+    else if (pc.kind == KIND_IQ3_XXS) write_iq3_grid(sb, false);
+    else if (pc.kind == KIND_IQ3_S) write_iq3_grid(sb, true);
+    else if (pc.kind == KIND_IQ1_S) write_iq1_s(sb);
+    else if (pc.kind == KIND_IQ1_M) write_iq1_m(sb);
+}
