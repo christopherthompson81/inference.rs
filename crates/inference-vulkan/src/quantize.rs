@@ -711,31 +711,17 @@ impl Recorder<'_> {
         if op.supers == 0 {
             return Ok(());
         }
-        let (push, bindings) = if op.kind == SuperBlockQuantKind::Iq4Xs {
-            (
-                crate::fp8::push(&[
-                    op.supers,
-                    op.kind.code() as usize,
-                    op.src_dtype.code() as usize,
-                    256,
-                    0,
-                    1,
-                    0,
-                    0,
-                ])?,
-                vec![op.src.buffer, op.out.buffer, op.src.buffer],
-            )
-        } else {
-            (
-                crate::fp8::push(&[
-                    op.supers,
-                    op.kind.code() as usize,
-                    op.src_dtype.code() as usize,
-                    0,
-                ])?,
-                vec![op.src.buffer, op.out.buffer],
-            )
-        };
+        let push = crate::fp8::push(&[
+            op.supers,
+            op.kind.code() as usize,
+            op.src_dtype.code() as usize,
+            256,
+            0,
+            1,
+            0,
+            0,
+        ])?;
+        let bindings = [op.src.buffer, op.out.buffer, op.src.buffer];
         let groups = op
             .supers
             .div_ceil(if op.kind == SuperBlockQuantKind::Iq4Xs {

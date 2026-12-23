@@ -25,12 +25,17 @@ const float GROUP_MAX_EPS  = 1e-15;
 layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
 layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
 layout(std430, binding = 1) writeonly buffer Out16 { uint16_t out16[]; };
+layout(std430, binding = 2) readonly buffer ImatF32 { float imat[]; };
 
 layout(push_constant) uniform PushConstants {
     uint supers;
     uint kind;
     uint src_dtype;
-    uint _pad;
+    uint cols;
+    uint has_imatrix;
+    uint rows_per_imatrix;
+    uint _pad0;
+    uint _pad1;
 } pc;
 
 const int KVALUES_IQ4NL[16] = int[16](
@@ -334,15 +339,15 @@ int qx_level(float iscale, float v) {
     return clamp(nearest_int_fma(iscale, v), -32, 31);
 }
 
-// make_qx_quants(16, 32) without imatrix (weights = x[i]^2)
-float q6k_sub_scale(uint base_idx, out int ls[16]) {
+// make_qx_quants(16, 32) with optional imatrix (weights = qw[i] or x[i]^2)
+float q6k_sub_scale(uint base_idx, uint qoff, out int ls[16]) {
     float x[16];
     float w[16];
     float max_v = 0.0;
     float amax = 0.0;
     for (uint i = 0u; i < 16u; ++i) {
         x[i] = read_val(base_idx + i);
-        w[i] = x[i] * x[i];
+        w[i] = pc.has_imatrix != 0u ? imat[qoff + i] : (x[i] * x[i]);
         if (abs(x[i]) > amax) { amax = abs(x[i]); max_v = x[i]; }
     }
     if (amax < GROUP_MAX_EPS) {
@@ -446,9 +451,12 @@ void write_q6_k(uint sb) {
     int l[256];
     float max_scale = 0.0;
     float max_abs = 0.0;
+    uint per_row = pc.cols / 256u;
+    uint row = sb / per_row;
+    uint base_q = (row / pc.rows_per_imatrix) * pc.cols + (sb % per_row) * 256u;
     for (uint ib = 0u; ib < 16u; ++ib) {
         int sub_l[16];
-        float s = q6k_sub_scale(base_x + ib * 16u, sub_l);
+        float s = q6k_sub_scale(base_x + ib * 16u, base_q + ib * 16u, sub_l);
         sc[ib] = s;
         for (uint i = 0u; i < 16u; ++i) l[ib * 16u + i] = sub_l[i];
         if (abs(s) > max_abs) { max_abs = abs(s); max_scale = s; }
