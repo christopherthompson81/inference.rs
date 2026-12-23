@@ -52,6 +52,84 @@ pub struct Iq4KsQuantize<'a> {
     pub out: &'a Arc<Buffer>,
 }
 
+/// An `ik_llama.cpp` row-based table quant format encoded by `quantize_iq_ks_kl.comp` (no imatrix, `cols % 256 == 0`, `cols <= 16384`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IqKsKlQuantKind {
+    Iq2Ks,
+    Iq2Kl,
+    Iq5Ks,
+}
+
+impl IqKsKlQuantKind {
+    pub fn row_bytes(self, cols: usize) -> usize {
+        let nb = cols / 256;
+        match self {
+            Self::Iq2Ks => 2 + nb * 70,
+            Self::Iq2Kl => 2 + nb * 86,
+            Self::Iq5Ks => 4 + nb * 168,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::Iq2Ks => 0,
+            Self::Iq2Kl => 1,
+            Self::Iq5Ks => 2,
+        }
+    }
+}
+
+/// Quantizes `rows` rows of `cols` values (`cols % 256 == 0`, `cols <= 16384`) from `src` into `out` (no imatrix).
+pub struct QuantizeIqKsKl<'a> {
+    pub kind: IqKsKlQuantKind,
+    pub src_dtype: QuantizeSrcDType,
+    pub rows: usize,
+    pub cols: usize,
+    pub src: &'a Arc<Buffer>,
+    pub out: &'a Arc<Buffer>,
+}
+
+/// An `ik_llama.cpp` 256-value super-block table quant format encoded by `quantize_iq_k.comp` (no imatrix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IqKQuantKind {
+    Iq2K,
+    Iq3K,
+    Iq4K,
+    Iq5K,
+    Iq6K,
+}
+
+impl IqKQuantKind {
+    pub fn block_bytes(self) -> usize {
+        match self {
+            Self::Iq2K => 76,
+            Self::Iq3K => 110,
+            Self::Iq4K => 144,
+            Self::Iq5K => 176,
+            Self::Iq6K => 212,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::Iq2K => 0,
+            Self::Iq3K => 1,
+            Self::Iq4K => 2,
+            Self::Iq5K => 3,
+            Self::Iq6K => 4,
+        }
+    }
+}
+
+/// Quantizes `supers` consecutive 256-value super-blocks from `src` into `out` (no imatrix).
+pub struct QuantizeIqK<'a> {
+    pub kind: IqKQuantKind,
+    pub src_dtype: QuantizeSrcDType,
+    pub src: &'a Arc<Buffer>,
+    pub out: &'a Arc<Buffer>,
+    pub supers: usize,
+}
+
 /// A GGUF weight format encoded by `quantize_q2k_q3k_nvfp4.comp` (no imatrix).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtWeightQuantKind {
@@ -237,6 +315,77 @@ impl Recorder<'_> {
         let groups = threads.div_ceil(WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
         self.context.kernels.quantize_weight.dispatch(
+            self,
+            &[op.src.buffer, op.out.buffer],
+            &push,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(op.src.clone());
+        self.retain(op.out.clone());
+        Ok(())
+    }
+
+    /// Records [`QuantizeIqKsKl`].
+    pub fn quantize_iq_ks_kl(&self, op: &QuantizeIqKsKl<'_>) -> Result<()> {
+        let src_bytes = op.rows * op.cols * op.src_dtype.elem_bytes();
+        let out_bytes = op.rows * op.kind.row_bytes(op.cols);
+        if op.cols == 0
+            || !op.cols.is_multiple_of(256)
+            || op.cols > 16384
+            || op.src.len() < src_bytes
+            || op.out.len() < out_bytes
+        {
+            return Err(Error::Invalid(format!(
+                "{:?} quantize ({}x{}) needs cols % 256 == 0 (<= 16384) and {src_bytes} src / {out_bytes} out bytes",
+                op.kind, op.rows, op.cols
+            )));
+        }
+        if op.rows == 0 {
+            return Ok(());
+        }
+        let push = crate::fp8::push(&[
+            op.rows,
+            op.cols,
+            op.kind.code() as usize,
+            op.src_dtype.code() as usize,
+        ])?;
+        let groups_x = crate::ops::grid_x(op.rows);
+        self.context.kernels.quantize_iq_ks_kl.dispatch(
+            self,
+            &[op.src.buffer, op.out.buffer],
+            &push,
+            [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(op.src.clone());
+        self.retain(op.out.clone());
+        Ok(())
+    }
+
+    /// Records [`QuantizeIqK`].
+    pub fn quantize_iq_k(&self, op: &QuantizeIqK<'_>) -> Result<()> {
+        let src_bytes = op.supers * 256 * op.src_dtype.elem_bytes();
+        let out_bytes = op.supers * op.kind.block_bytes();
+        if op.src.len() < src_bytes || op.out.len() < out_bytes {
+            return Err(Error::Invalid(format!(
+                "{:?} quantize of {} super-blocks needs {src_bytes} src / {out_bytes} out bytes, got {} / {}",
+                op.kind,
+                op.supers,
+                op.src.len(),
+                op.out.len()
+            )));
+        }
+        if op.supers == 0 {
+            return Ok(());
+        }
+        let push = crate::fp8::push(&[
+            op.supers,
+            op.kind.code() as usize,
+            op.src_dtype.code() as usize,
+            0,
+        ])?;
+        let groups = op.supers.div_ceil(K_WORKGROUP_SIZE);
+        let groups_x = crate::ops::grid_x(groups);
+        self.context.kernels.quantize_iq_k.dispatch(
             self,
             &[op.src.buffer, op.out.buffer],
             &push,
@@ -1405,6 +1554,135 @@ mod tests {
                         "NVFP4 byte mismatch/{src_dtype:?}"
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_iq_k_quantize_smoke() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        let n = 1024usize;
+        let mut raw: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.17).sin()) * 0.8).collect();
+        raw[0..256].fill(0.0);
+        for kind in [
+            IqKQuantKind::Iq2K,
+            IqKQuantKind::Iq3K,
+            IqKQuantKind::Iq4K,
+            IqKQuantKind::Iq5K,
+            IqKQuantKind::Iq6K,
+        ] {
+            let supers = n / 256;
+            let out_bytes = supers * kind.block_bytes();
+            for src_dtype in [
+                QuantizeSrcDType::F32,
+                QuantizeSrcDType::F16,
+                QuantizeSrcDType::Bf16,
+            ] {
+                let src_bytes: Vec<u8> = match src_dtype {
+                    QuantizeSrcDType::F32 => raw.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    QuantizeSrcDType::F16 => raw
+                        .iter()
+                        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                        .collect(),
+                    QuantizeSrcDType::Bf16 => raw
+                        .iter()
+                        .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                        .collect(),
+                };
+                let src = Arc::new(Buffer::with_bytes(context.device(), &src_bytes)?);
+                let out = Arc::new(Buffer::new(
+                    context.device(),
+                    out_bytes.next_multiple_of(4),
+                )?);
+                let op = QuantizeIqK {
+                    kind,
+                    src_dtype,
+                    src: &src,
+                    out: &out,
+                    supers,
+                };
+                context.submit(|r| r.quantize_iq_k(&op))?;
+                let got = out.read()?;
+                if kind == IqKQuantKind::Iq4K {
+                    assert_eq!(
+                        &got[0..2],
+                        &[0x00, 0x80],
+                        "Iq4K/{src_dtype:?} zero super-block scale should be -0.0"
+                    );
+                } else {
+                    assert!(
+                        got[..kind.block_bytes()].iter().all(|&b| b == 0),
+                        "{kind:?}/{src_dtype:?} zero super-block produced non-zero bytes"
+                    );
+                }
+                assert!(
+                    got[kind.block_bytes()..out_bytes].iter().any(|&b| b != 0),
+                    "{kind:?}/{src_dtype:?} produced all zeros"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_iq_ks_kl_quantize_smoke() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        let (rows, cols) = (3usize, 256usize);
+        let mut raw: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32 * 0.21).sin()) * 0.7)
+            .collect();
+        raw[cols..2 * cols].fill(0.0);
+        for kind in [
+            IqKsKlQuantKind::Iq2Ks,
+            IqKsKlQuantKind::Iq2Kl,
+            IqKsKlQuantKind::Iq5Ks,
+        ] {
+            let row_bytes = kind.row_bytes(cols);
+            let out_bytes = rows * row_bytes;
+            for src_dtype in [
+                QuantizeSrcDType::F32,
+                QuantizeSrcDType::F16,
+                QuantizeSrcDType::Bf16,
+            ] {
+                let src_bytes: Vec<u8> = match src_dtype {
+                    QuantizeSrcDType::F32 => raw.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    QuantizeSrcDType::F16 => raw
+                        .iter()
+                        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                        .collect(),
+                    QuantizeSrcDType::Bf16 => raw
+                        .iter()
+                        .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                        .collect(),
+                };
+                let src = Arc::new(Buffer::with_bytes(context.device(), &src_bytes)?);
+                let out = Arc::new(Buffer::new(
+                    context.device(),
+                    out_bytes.next_multiple_of(4),
+                )?);
+                let op = QuantizeIqKsKl {
+                    kind,
+                    src_dtype,
+                    rows,
+                    cols,
+                    src: &src,
+                    out: &out,
+                };
+                context.submit(|r| r.quantize_iq_ks_kl(&op))?;
+                let got = out.read()?;
+                assert!(
+                    got[row_bytes..2 * row_bytes].iter().all(|&b| b == 0),
+                    "{kind:?}/{src_dtype:?} zero row produced non-zero bytes"
+                );
+                assert!(
+                    got[..row_bytes].iter().any(|&b| b != 0),
+                    "{kind:?}/{src_dtype:?} produced all zeros"
+                );
             }
         }
         Ok(())

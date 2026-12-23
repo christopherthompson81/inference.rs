@@ -626,6 +626,8 @@ kernels! {
     quantize_iq4_ks: QUANTIZE_IQ4_KS, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
     quantize_iq4_xs: QUANTIZE_IQ4_XS, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
     quantize_q2k_q3k_nvfp4: QUANTIZE_Q2K_Q3K_NVFP4, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
+    quantize_iq_k: QUANTIZE_IQ_K, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
+    quantize_iq_ks_kl: QUANTIZE_IQ_KS_KL, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
     bnb_dequant_bf16: BNB_DEQUANT_HALF, dequant::BNB_DEQUANT_BINDINGS, dequant::BNB_DEQUANT_PUSH_BYTES;
     bnb_dequant_f16: BNB_DEQUANT_HALF, dequant::BNB_DEQUANT_BINDINGS, dequant::BNB_DEQUANT_PUSH_BYTES, HALF_F16;
     hqq_dequant: HQQ_DEQUANT, dequant::HQQ_DEQUANT_BINDINGS, dequant::HQQ_DEQUANT_PUSH_BYTES;

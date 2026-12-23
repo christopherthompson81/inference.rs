@@ -1,0 +1,773 @@
+#version 450
+// GGUF IQ2_K (76 B), IQ3_K (110 B), IQ4_K (144 B), IQ5_K (176 B), IQ6_K (212 B)
+// super-block weight encoders on Vulkan (no imatrix).
+// One thread per 256-value super-block; all block sizes are even so output is uint16_t.
+// Source dtype: 0 = F32, 1 = F16, 2 = BF16.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint KIND_IQ2_K = 0u;
+const uint KIND_IQ3_K = 1u;
+const uint KIND_IQ4_K = 2u;
+const uint KIND_IQ5_K = 3u;
+const uint KIND_IQ6_K = 4u;
+
+const uint SRC_F32  = 0u;
+const uint SRC_F16  = 1u;
+const uint SRC_BF16 = 2u;
+
+const float ROUNDING_MAGIC = 12582912.0; // 1.5 * 2^23
+const float IQ2_K_EPS      = 1e-16;
+const float IQ3_K_FUDGE    = 1.01;
+const float IQ2_K_FUDGE    = 1.03;
+
+layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) writeonly buffer Out16 { uint16_t out16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint supers;
+    uint kind;
+    uint src_dtype;
+    uint _pad;
+} pc;
+
+const int kIQ2NL[8] = int[8](-31, -13, 1, 17, -26, -8, 6, 22);
+
+const int kIQ3NL[16] = int[16](
+    -63, -40, -23, -10, 1, 13, 28, 47,
+    -59, -36, -19, -6,  5, 17, 32, 51
+);
+
+const int kIQ4NL[32] = int[32](
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    -123, -100, -79, -61, -45, -31, -18, -6,  5, 17, 29, 42, 57, 73, 93, 117
+);
+
+const int kIQ5NL[64] = int[64](
+    -126, -114, -103, -92, -83, -74, -65, -57, -50, -43, -36, -30, -24, -18, -12, -6,
+    -1,   5,    11,   17,  23,  29,  36,  43,  51,  59,  68,  77,  87,  97,  109, 121,
+    -124, -112, -101, -90, -81, -72, -63, -55, -48, -41, -34, -28, -22, -16, -10, -4,
+    1,    7,    13,   19,  25,  31,  38,  45,  53,  61,  70,  79,  89,  99,  111, 123
+);
+
+const int kIQ6NL[128] = int[128](
+    -127, -121, -115, -109, -104, -98, -93, -88, -84, -79, -74, -70, -66, -62, -58, -54,
+    -51,  -47,  -44,  -40,  -37,  -34, -31, -28, -25, -22, -19, -16, -13, -11, -8,  -5,
+    -2,   0,    3,    6,    9,    12,  14,  17,  20,  23,  27,  30,  33,  36,  40,  44,
+    47,   51,   55,   59,   63,   68,  72,  77,  82,  87,  92,  98,  103, 109, 115, 121,
+    -126, -120, -114, -108, -103, -97, -92, -87, -83, -78, -73, -69, -65, -61, -57, -53,
+    -50,  -46,  -43,  -39,  -36,  -33, -30, -27, -24, -21, -18, -15, -12, -10, -7,  -4,
+    -1,   1,    4,    7,    10,   13,  15,  18,  21,  24,  28,  31,  34,  37,  41,  45,
+    48,   52,   56,   60,   64,   69,  73,  78,  83,  88,  93,  99,  104, 110, 116, 122
+);
+
+float read_val(uint idx) {
+    if (pc.src_dtype == SRC_BF16) return bf16_bits_to_f32(uint(x16[idx]));
+    if (pc.src_dtype == SRC_F16) return unpackHalf2x16(uint(x16[idx])).x;
+    return x32[idx];
+}
+
+// Exact IEEE-754 round-to-nearest-even f32 division (no FP64 required).
+float fdiv_rn(float a, float b) {
+    precise float q = a / b;
+    if (isinf(q) || isnan(q) || q == 0.0 || isinf(b)) return q;
+    precise float aa = abs(a);
+    precise float ab = abs(b);
+    precise float aq = abs(q);
+    precise float inv_b = 1.0 / ab;
+    precise float r = fma(-aq, ab, aa);
+    precise float q1 = fma(r, inv_b, aq);
+    precise float r1 = fma(-q1, ab, aa);
+    uint u = floatBitsToUint(q1);
+    if (r1 > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r1;
+        precise float err_up = -fma(-up, ab, aa);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r1 < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r1;
+        precise float err_dn = fma(-dn, ab, aa);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    uint sign = (floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u;
+    return uintBitsToFloat(u | sign);
+}
+
+int nearest_int(float v) {
+    precise float t = v + ROUNDING_MAGIC;
+    return int(floatBitsToUint(t) & 0x007fffffu) - 0x00400000;
+}
+
+float lanes_sum(float l[8]) {
+    precise float r0 = l[0] + l[4];
+    precise float r1 = l[1] + l[5];
+    precise float r2 = l[2] + l[6];
+    precise float r3 = l[3] + l[7];
+    precise float a = r0 + r2;
+    precise float b = r1 + r3;
+    return a + b;
+}
+
+int best_idx_iq2nl(float x, int base) {
+    float v0 = float(kIQ2NL[base]);
+    float v1 = float(kIQ2NL[base + 1]);
+    float v2 = float(kIQ2NL[base + 2]);
+    float v3 = float(kIQ2NL[base + 3]);
+    int idx = x < v1 ? 0 : (x > v2 ? 2 : 1);
+    float lo = idx == 0 ? v0 : (idx == 1 ? v1 : v2);
+    float hi = idx == 0 ? v1 : (idx == 1 ? v2 : v3);
+    precise float dl = x - lo;
+    precise float dh = hi - x;
+    return dl < dh ? idx : idx + 1;
+}
+
+int best_idx_iq3nl(float x, int base) {
+    int lo = 0;
+    int hi = 7;
+    while (hi - lo > 1) {
+        int mid = (lo + hi) >> 1;
+        if (x < float(kIQ3NL[base + mid])) hi = mid;
+        else lo = mid;
+    }
+    precise float dl = x - float(kIQ3NL[base + lo]);
+    precise float dh = float(kIQ3NL[base + hi]) - x;
+    return dl < dh ? lo : hi;
+}
+
+int best_idx_iq4nl(float x, int base) {
+    int lo = 0;
+    int hi = 15;
+    while (hi - lo > 1) {
+        int mid = (lo + hi) >> 1;
+        if (x < float(kIQ4NL[base + mid])) hi = mid;
+        else lo = mid;
+    }
+    precise float dl = x - float(kIQ4NL[base + lo]);
+    precise float dh = float(kIQ4NL[base + hi]) - x;
+    return dl < dh ? lo : hi;
+}
+
+int best_idx_iq5nl(float x, int base) {
+    int lo = 0;
+    int hi = 31;
+    while (hi - lo > 1) {
+        int mid = (lo + hi) >> 1;
+        if (x < float(kIQ5NL[base + mid])) hi = mid;
+        else lo = mid;
+    }
+    precise float dl = x - float(kIQ5NL[base + lo]);
+    precise float dh = float(kIQ5NL[base + hi]) - x;
+    return dl < dh ? lo : hi;
+}
+
+int best_idx_iq6nl(float x, int base) {
+    int lo = 0;
+    int hi = 63;
+    while (hi - lo > 1) {
+        int mid = (lo + hi) >> 1;
+        if (x < float(kIQ6NL[base + mid])) hi = mid;
+        else lo = mid;
+    }
+    precise float dl = x - float(kIQ6NL[base + lo]);
+    precise float dh = float(kIQ6NL[base + hi]) - x;
+    return dl < dh ? lo : hi;
+}
+
+float codebook_val(uint kind, int base, int idx) {
+    if (kind == KIND_IQ3_K) return float(kIQ3NL[base + idx]);
+    if (kind == KIND_IQ4_K) return float(kIQ4NL[base + idx]);
+    if (kind == KIND_IQ5_K) return float(kIQ5NL[base + idx]);
+    return float(kIQ6NL[base + idx]);
+}
+
+float codebook_first(uint kind, int base) {
+    if (kind == KIND_IQ3_K) return float(kIQ3NL[base]);
+    if (kind == KIND_IQ4_K) return float(kIQ4NL[base]);
+    if (kind == KIND_IQ5_K) return float(kIQ5NL[base]);
+    return float(kIQ6NL[base]);
+}
+
+float best_val(uint kind, float v, int base) {
+    if (kind == KIND_IQ3_K) return float(kIQ3NL[base + best_idx_iq3nl(v, base)]);
+    if (kind == KIND_IQ4_K) return float(kIQ4NL[base + best_idx_iq4nl(v, base)]);
+    if (kind == KIND_IQ5_K) return float(kIQ5NL[base + best_idx_iq5nl(v, base)]);
+    // Mirror ik's SIMPLE_INDEX_IQ6NL[248] == 63 wrap into fvals[64] (-126) or fvals[128] (0).
+    int ix = int(v) - kIQ6NL[base];
+    if (ix >= 248) {
+        float c0 = float(kIQ6NL[base + 63]);
+        float c1 = base == 0 ? float(kIQ6NL[64]) : 0.0;
+        precise float dl = v - c0;
+        precise float dh = c1 - v;
+        return dl < dh ? c0 : c1;
+    }
+    return float(kIQ6NL[base + best_idx_iq6nl(v, base)]);
+}
+
+bool eval_block16(uint kind, float id, float xb[16], float w[16], int base, inout float d, inout float best) {
+    float l0[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float l1[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float l2[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float l3[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (int i = 0; i < 2; ++i) {
+        for (int l = 0; l < 8; ++l) {
+            int j = 8 * i + l;
+            precise float v = id * xb[j];
+            float qp = best_val(kind, v, base);
+            float qm = best_val(kind, -v, base);
+            precise float wp = w[j] * qp;
+            precise float wm = w[j] * qm;
+            l0[l] = fma(wp, xb[j], l0[l]);
+            l1[l] = fma(wp, qp, l1[l]);
+            l2[l] = fma(wm, xb[j], l2[l]);
+            l3[l] = fma(wm, qm, l3[l]);
+        }
+    }
+    precise float sqx_p = lanes_sum(l0);
+    precise float sq2_p = lanes_sum(l1);
+    precise float sqx_m = lanes_sum(l2);
+    precise float sq2_m = lanes_sum(l3);
+    bool updated = false;
+    precise float p_lhs = sqx_p * sqx_p;
+    precise float p_rhs = sq2_p * best;
+    if (sq2_p > 0.0 && p_lhs > p_rhs) {
+        d = fdiv_rn(sqx_p, sq2_p);
+        best = d * sqx_p;
+        updated = true;
+    }
+    precise float m_lhs = sqx_m * sqx_m;
+    precise float m_rhs = sq2_m * best;
+    if (sq2_m > 0.0 && m_lhs > m_rhs) {
+        d = fdiv_rn(sqx_m, sq2_m);
+        best = d * sqx_m;
+        updated = true;
+    }
+    return updated;
+}
+
+float find_best_scale16(uint kind, int shift_off, float xb[16], float w[16], float mx, int tries, float step, out bool is_shifted) {
+    float v0 = codebook_first(kind, 0);
+    float vs0 = codebook_first(kind, shift_off);
+    precise float d = fdiv_rn(-mx, v0);
+    float best = 0.0;
+    is_shifted = false;
+    eval_block16(kind, fdiv_rn(1.0, d), xb, w, 0, d, best);
+    for (int itry = -tries; itry <= tries; ++itry) {
+        precise float id0 = fdiv_rn(fma(step, float(itry), v0), mx);
+        if (eval_block16(kind, id0, xb, w, 0, d, best)) is_shifted = false;
+        precise float id1 = fdiv_rn(fma(step, float(itry), vs0), mx);
+        if (eval_block16(kind, id1, xb, w, shift_off, d, best)) is_shifted = true;
+    }
+    return d;
+}
+
+float iqk_sum_sq_fused(uint base_x) {
+    precise float s = 0.0;
+    for (uint i = 0u; i < 256u; ++i) {
+        float x = read_val(base_x + i);
+        s = fma(x, x, s);
+    }
+    return s;
+}
+
+float iqk_sum_sq_unfused(uint base_x) {
+    precise float s = 0.0;
+    for (uint i = 0u; i < 256u; ++i) {
+        float x = read_val(base_x + i);
+        precise float p = x * x;
+        s = s + p;
+    }
+    return s;
+}
+
+// ik_llama.cpp's make_qx_quants(8, scales, sw, 16)
+float make_qx_scale16(float x[16], float qw[16]) {
+    float mx = 0.0;
+    float amax = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float av = abs(x[i]);
+        if (av > amax) { amax = av; mx = x[i]; }
+    }
+    if (amax == 0.0) return 0.0;
+    precise float iscale = fdiv_rn(-8.0, mx);
+    precise float sumlx = 0.0;
+    precise float suml2 = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        int l = clamp(nearest_int(iscale * x[i]), -8, 7);
+        float lf = float(l);
+        precise float wx = qw[i] * x[i];
+        precise float wl = qw[i] * lf;
+        sumlx = fma(wx, lf, sumlx);
+        suml2 = fma(wl, lf, suml2);
+    }
+    precise float scale = suml2 != 0.0 ? fdiv_rn(sumlx, suml2) : 0.0;
+    precise float best = scale * sumlx;
+    for (int is = -9; is <= 9; ++is) {
+        if (is == 0) continue;
+        iscale = fdiv_rn(-fma(0.1, float(is), 8.0), mx);
+        sumlx = 0.0;
+        suml2 = 0.0;
+        for (int i = 0; i < 16; ++i) {
+            int l = clamp(nearest_int(iscale * x[i]), -8, 7);
+            float lf = float(l);
+            precise float wx = qw[i] * x[i];
+            precise float wl = qw[i] * lf;
+            sumlx = fma(wx, lf, sumlx);
+            suml2 = fma(wl, lf, suml2);
+        }
+        precise float lhs = sumlx * sumlx;
+        precise float rhs = best * suml2;
+        if (suml2 > 0.0 && lhs > rhs) {
+            scale = fdiv_rn(sumlx, suml2);
+            best = scale * sumlx;
+        }
+    }
+    return scale;
+}
+
+float iq2k_four(float s0, float s1, float s2, float s3, float v0, float v1, float v2, float v3) {
+    precise float p1 = s1 * v1;
+    precise float a = fma(s0, v0, p1);
+    precise float b = fma(s2, v2, a);
+    return fma(s3, v3, b);
+}
+
+void write_iq2_k(uint sb) {
+    uint base_x = sb * 256u;
+    uint o = sb * 38u; // 76 bytes
+    for (uint i = 0u; i < 38u; ++i) out16[o + i] = uint16_t(0u);
+
+    precise float s2 = fdiv_rn(1.5 * iqk_sum_sq_fused(base_x), 256.0);
+    precise float q_s2 = 0.25 * s2;
+    float scales[16];
+    float sw[16];
+    uint extra = 0u;
+    float max_abs_scale = 0.0;
+
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        float xb[16];
+        float w[16];
+        precise float wsum = 0.0;
+        float amax = 0.0;
+        for (uint j = 0u; j < 16u; ++j) {
+            xb[j] = read_val(base_x + 16u * ib + j);
+            w[j] = fma(xb[j], xb[j], q_s2);
+            wsum = wsum + w[j];
+            amax = max(amax, abs(xb[j]));
+        }
+        sw[ib] = wsum;
+        scales[ib] = 0.0;
+        if (amax < IQ2_K_EPS) continue;
+
+        int order[16];
+        for (int j = 0; j < 16; ++j) order[j] = j;
+        for (int j = 1; j < 16; ++j) {
+            int key = order[j];
+            float kv = xb[key];
+            int k = j - 1;
+            while (k >= 0 && (xb[order[k]] > kv || (xb[order[k]] == kv && order[k] > key))) {
+                order[k + 1] = order[k];
+                --k;
+            }
+            order[k + 1] = key;
+        }
+        float sumx[17];
+        float sumw[17];
+        sumx[0] = 0.0;
+        sumw[0] = 0.0;
+        for (int j = 0; j < 16; ++j) {
+            int jj = order[j];
+            sumw[j + 1] = sumw[j] + w[jj];
+            sumx[j + 1] = fma(w[jj], xb[jj], sumx[j]);
+        }
+        float best = 0.0;
+        float d = 0.0;
+        bool is_shifted = false;
+        for (int i1 = 0; i1 < 16; ++i1) {
+            for (int i2 = i1; i2 < 16; ++i2) {
+                for (int i3 = i2; i3 < 16; ++i3) {
+                    precise float gx0 = sumx[i1] - sumx[0];
+                    precise float gx1 = sumx[i2] - sumx[i1];
+                    precise float gx2 = sumx[i3] - sumx[i2];
+                    precise float gx3 = sumx[16] - sumx[i3];
+                    precise float gw0 = sumw[i1] - sumw[0];
+                    precise float gw1 = sumw[i2] - sumw[i1];
+                    precise float gw2 = sumw[i3] - sumw[i2];
+                    precise float gw3 = sumw[16] - sumw[i3];
+                    for (int cfg = 0; cfg < 4; ++cfg) {
+                        bool shift = (cfg & 1) != 0;
+                        bool rev = (cfg & 2) != 0;
+                        int base = shift ? 4 : 0;
+                        float v0 = float(kIQ2NL[base + (rev ? 3 : 0)]);
+                        float v1 = float(kIQ2NL[base + (rev ? 2 : 1)]);
+                        float v2 = float(kIQ2NL[base + (rev ? 1 : 2)]);
+                        float v3 = float(kIQ2NL[base + (rev ? 0 : 3)]);
+                        precise float sqx = iq2k_four(gx0, gx1, gx2, gx3, v0, v1, v2, v3);
+                        precise float sq2 = iq2k_four(gw0 * v0, gw1 * v1, gw2 * v2, gw3 * v3, v0, v1, v2, v3);
+                        precise float lhs = sqx * sqx;
+                        precise float rhs = best * sq2;
+                        if (sq2 > 0.0 && lhs > rhs) {
+                            d = fdiv_rn(sqx, sq2);
+                            best = d * sqx;
+                            is_shifted = shift;
+                        }
+                    }
+                }
+            }
+        }
+        scales[ib] = d;
+        if (is_shifted) extra |= (1u << ib);
+        max_abs_scale = max(max_abs_scale, abs(d));
+    }
+    if (max_abs_scale == 0.0) return;
+    float d = make_qx_scale16(scales, sw);
+    if (d == 0.0) return;
+    out16[o + 1u] = uint16_t(extra);
+    precise float id = fdiv_rn(1.0, d);
+    precise float sumqx = 0.0;
+    precise float sumq2 = 0.0;
+    uint sc_bytes[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    uint qs_bytes[64];
+    for (uint i = 0u; i < 64u; ++i) qs_bytes[i] = 0u;
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        int ls = clamp(nearest_int(id * scales[ib]), -8, 7);
+        sc_bytes[ib >> 1u] |= uint(ls + 8) << (4u * (ib & 1u));
+        precise float dl = d * float(ls);
+        if (dl == 0.0) continue;
+        int cb_base = (extra & (1u << ib)) != 0u ? 4 : 0;
+        precise float idl = fdiv_rn(1.0, dl);
+        uint ib32 = ib >> 1u;
+        uint qoff = 32u * (ib32 >> 2u) + 16u * (ib & 1u);
+        for (uint j = 0u; j < 16u; ++j) {
+            float xv = read_val(base_x + 16u * ib + j);
+            precise float wj = fma(xv, xv, q_s2);
+            int ibest = best_idx_iq2nl(idl * xv, cb_base);
+            qs_bytes[qoff + j] |= uint(ibest) << (2u * (ib32 & 3u));
+            float q = float(kIQ2NL[cb_base + ibest] * ls);
+            precise float wq = wj * q;
+            sumqx = fma(wq, xv, sumqx);
+            sumq2 = fma(wq, q, sumq2);
+        }
+    }
+    for (uint i = 0u; i < 4u; ++i) out16[o + 2u + i] = uint16_t(sc_bytes[2u * i] | (sc_bytes[2u * i + 1u] << 8u));
+    for (uint i = 0u; i < 32u; ++i) out16[o + 6u + i] = uint16_t(qs_bytes[2u * i] | (qs_bytes[2u * i + 1u] << 8u));
+    float scale = sumq2 > 0.0 ? fdiv_rn(sumqx, sumq2) : d;
+    out16[o] = uint16_t(f32_to_f16_bits(IQ2_K_FUDGE * scale));
+}
+
+void write_iq3_k(uint sb) {
+    uint base_x = sb * 256u;
+    uint o = sb * 55u; // 110 bytes
+    for (uint i = 0u; i < 55u; ++i) out16[o + i] = uint16_t(0u);
+
+    precise float s2 = fdiv_rn(1.5 * iqk_sum_sq_fused(base_x), 256.0);
+    precise float q_s2 = 0.25 * s2;
+    float scales[16];
+    uint extra = 0u;
+    float max_abs_scale = 0.0;
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        float xb[16];
+        float w[16];
+        float amax = 0.0;
+        float mx = 0.0;
+        for (uint j = 0u; j < 16u; ++j) {
+            xb[j] = read_val(base_x + 16u * ib + j);
+            w[j] = fma(xb[j], xb[j], q_s2);
+            float av = abs(xb[j]);
+            if (av > amax) { amax = av; mx = xb[j]; }
+        }
+        scales[ib] = 0.0;
+        if (amax < IQ2_K_EPS) continue;
+        bool is_shifted;
+        float d = find_best_scale16(KIND_IQ3_K, 8, xb, w, mx, 3, 2.0, is_shifted);
+        scales[ib] = d;
+        if (is_shifted) extra |= (1u << ib);
+        max_abs_scale = max(max_abs_scale, abs(d));
+    }
+    if (max_abs_scale == 0.0) return;
+    precise float d = fdiv_rn(max_abs_scale, 31.0);
+    out16[o + 1u] = uint16_t(extra);
+    precise float id = fdiv_rn(1.0, d);
+    precise float sumqx = 0.0;
+    precise float sumq2 = 0.0;
+    uint scales_h = 0u;
+    uint sc_bytes[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    uint qs_bytes[64];
+    uint qh_bytes[32];
+    for (uint i = 0u; i < 64u; ++i) qs_bytes[i] = 0u;
+    for (uint i = 0u; i < 32u; ++i) qh_bytes[i] = 0u;
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        int code = clamp(nearest_int(0.5 * fma(id, abs(scales[ib]), -1.0)), 0, 15);
+        sc_bytes[ib >> 1u] |= uint(code) << (4u * (ib & 1u));
+        bool negative = scales[ib] < 0.0;
+        if (negative) scales_h |= (1u << ib);
+        int ls = (2 * code + 1) * (negative ? -1 : 1);
+        precise float dl = d * float(ls);
+        if (dl == 0.0) continue;
+        int cb_base = (extra & (1u << ib)) != 0u ? 8 : 0;
+        precise float idl = fdiv_rn(1.0, dl);
+        uint ib32 = ib >> 1u;
+        uint off = 16u * (ib & 1u);
+        for (uint j = 0u; j < 16u; ++j) {
+            float xv = read_val(base_x + 16u * ib + j);
+            precise float wj = fma(xv, xv, q_s2);
+            int ibest = best_idx_iq3nl(idl * xv, cb_base);
+            qs_bytes[32u * (ib32 >> 2u) + off + j] |= uint(ibest & 3) << (2u * (ib32 & 3u));
+            qh_bytes[off + j] |= uint(ibest >> 2) << (ib32 & 7u);
+            float q = float(kIQ3NL[cb_base + ibest] * ls);
+            precise float wq = wj * q;
+            sumqx = fma(wq, xv, sumqx);
+            sumq2 = fma(wq, q, sumq2);
+        }
+    }
+    out16[o + 2u] = uint16_t(scales_h);
+    for (uint i = 0u; i < 4u; ++i) out16[o + 3u + i] = uint16_t(sc_bytes[2u * i] | (sc_bytes[2u * i + 1u] << 8u));
+    for (uint i = 0u; i < 32u; ++i) out16[o + 7u + i] = uint16_t(qs_bytes[2u * i] | (qs_bytes[2u * i + 1u] << 8u));
+    for (uint i = 0u; i < 16u; ++i) out16[o + 39u + i] = uint16_t(qh_bytes[2u * i] | (qh_bytes[2u * i + 1u] << 8u));
+    float scale = sumq2 > 0.0 ? fdiv_rn(sumqx, sumq2) : d;
+    out16[o] = uint16_t(f32_to_f16_bits(IQ3_K_FUDGE * scale));
+}
+
+void write_iq4_k(uint sb) {
+    uint base_x = sb * 256u;
+    uint o = sb * 72u; // 144 bytes
+    for (uint i = 0u; i < 72u; ++i) out16[o + i] = uint16_t(0u);
+
+    float scales[16];
+    uint extra = 0u;
+    float max_scale = 0.0;
+    float amax_scale = 0.0;
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        float xb[16];
+        float w[16];
+        float amax = 0.0;
+        float mx = 0.0;
+        for (uint j = 0u; j < 16u; ++j) {
+            xb[j] = read_val(base_x + 16u * ib + j);
+            w[j] = xb[j] * xb[j];
+            float av = abs(xb[j]);
+            if (av > amax) { amax = av; mx = xb[j]; }
+        }
+        scales[ib] = 0.0;
+        if (amax < IQ2_K_EPS) continue;
+        bool is_shifted;
+        float d = find_best_scale16(KIND_IQ4_K, 16, xb, w, mx, 7, 1.0, is_shifted);
+        if (is_shifted) extra |= (1u << ib);
+        scales[ib] = d;
+        if (abs(d) > amax_scale) { amax_scale = abs(d); max_scale = d; }
+    }
+    precise float d = fdiv_rn(-max_scale, 32.0);
+    out16[o] = uint16_t(f32_to_f16_bits(d));
+    out16[o + 1u] = uint16_t(extra);
+    precise float id = d != 0.0 ? fdiv_rn(1.0, d) : 0.0;
+    precise float sumqx = 0.0;
+    precise float sumq2 = 0.0;
+    uint scales_h0 = 0u;
+    uint scales_h1 = 0u;
+    uint sc_bytes[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        int cb_base = (extra & (1u << ib)) != 0u ? 16 : 0;
+        int l = clamp(nearest_int(id * scales[ib]), -32, 31);
+        precise float dl = d * float(l);
+        precise float idl = dl != 0.0 ? fdiv_rn(1.0, dl) : 0.0;
+        for (uint j = 0u; j < 16u; ++j) {
+            float xv = read_val(base_x + 16u * ib + j);
+            precise float wj = xv * xv;
+            int idx = best_idx_iq4nl(idl * xv, cb_base);
+            float q = float(kIQ4NL[cb_base + idx] * l);
+            precise float wq = wj * q;
+            sumqx = fma(wq, xv, sumqx);
+            sumq2 = fma(wq, q, sumq2);
+        }
+        uint u = uint(l + 32);
+        sc_bytes[ib >> 1u] |= (u & 0xfu) << (4u * (ib & 1u));
+        if (ib < 8u) scales_h0 |= (u >> 4u) << (2u * ib);
+        else scales_h1 |= (u >> 4u) << (2u * (ib - 8u));
+    }
+    // Re-pack qs cleanly as pairs of nibbles (write-only out16!).
+    for (uint i = 0u; i < 8u; ++i) {
+        uint ib0 = 2u * i;
+        uint ib1 = 2u * i + 1u;
+        int l0 = clamp(nearest_int(id * scales[ib0]), -32, 31);
+        int l1 = clamp(nearest_int(id * scales[ib1]), -32, 31);
+        precise float dl0 = d * float(l0);
+        precise float dl1 = d * float(l1);
+        precise float idl0 = dl0 != 0.0 ? fdiv_rn(1.0, dl0) : 0.0;
+        precise float idl1 = dl1 != 0.0 ? fdiv_rn(1.0, dl1) : 0.0;
+        int cb0 = (extra & (1u << ib0)) != 0u ? 16 : 0;
+        int cb1 = (extra & (1u << ib1)) != 0u ? 16 : 0;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint k0 = 2u * j;
+            uint k1 = 2u * j + 1u;
+            uint b0 = uint(best_idx_iq4nl(idl0 * read_val(base_x + 16u * ib0 + k0), cb0))
+                    | (uint(best_idx_iq4nl(idl1 * read_val(base_x + 16u * ib1 + k0), cb1)) << 4u);
+            uint b1 = uint(best_idx_iq4nl(idl0 * read_val(base_x + 16u * ib0 + k1), cb0))
+                    | (uint(best_idx_iq4nl(idl1 * read_val(base_x + 16u * ib1 + k1), cb1)) << 4u);
+            out16[o + 8u + 8u * i + j] = uint16_t(b0 | (b1 << 8u));
+        }
+    }
+    out16[o + 2u] = uint16_t(scales_h0);
+    out16[o + 3u] = uint16_t(scales_h1);
+    for (uint i = 0u; i < 4u; ++i) out16[o + 4u + i] = uint16_t(sc_bytes[2u * i] | (sc_bytes[2u * i + 1u] << 8u));
+    if (sumq2 > 0.0) out16[o] = uint16_t(f32_to_f16_bits(fdiv_rn(sumqx, sumq2)));
+}
+
+void write_iq5_k(uint sb) {
+    uint base_x = sb * 256u;
+    uint o = sb * 88u; // 176 bytes
+    for (uint i = 0u; i < 88u; ++i) out16[o + i] = uint16_t(0u);
+
+    precise float s2 = fdiv_rn(2.0 * iqk_sum_sq_fused(base_x), 256.0);
+    precise float q_s2 = 0.25 * s2;
+    float scales[16];
+    uint extra = 0u;
+    float max_scale = 0.0;
+    float max_abs_scale = 0.0;
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        float xb[16];
+        float w[16];
+        float amax = 0.0;
+        float mx = 0.0;
+        for (uint j = 0u; j < 16u; ++j) {
+            xb[j] = read_val(base_x + 16u * ib + j);
+            w[j] = xb[j] * xb[j];
+            float av = abs(xb[j]);
+            if (av > amax) { amax = av; mx = xb[j]; }
+        }
+        scales[ib] = 0.0;
+        if (amax < IQ2_K_EPS) continue;
+        bool is_shifted;
+        float d = find_best_scale16(KIND_IQ5_K, 32, xb, w, mx, 5, 1.0, is_shifted);
+        scales[ib] = d;
+        if (is_shifted) extra |= (1u << ib);
+        if (abs(d) > max_abs_scale) { max_abs_scale = abs(d); max_scale = d; }
+    }
+    if (max_abs_scale == 0.0) return;
+    precise float d = fdiv_rn(-max_scale, 32.0);
+    out16[o] = uint16_t(f32_to_f16_bits(d));
+    out16[o + 1u] = uint16_t(extra);
+    precise float id = fdiv_rn(1.0, d);
+    precise float sumqx = 0.0;
+    precise float sumq2 = 0.0;
+    uint sh_bytes[4] = uint[4](0u, 0u, 0u, 0u);
+    uint sl_bytes[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    uint qs_bytes[128];
+    uint qh_bytes[32];
+    for (uint i = 0u; i < 128u; ++i) qs_bytes[i] = 0u;
+    for (uint i = 0u; i < 32u; ++i) qh_bytes[i] = 0u;
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        int ls = clamp(nearest_int(id * scales[ib]), -32, 31);
+        uint uls = uint(ls + 32);
+        sl_bytes[ib >> 1u] |= (uls & 0xfu) << (4u * (ib & 1u));
+        sh_bytes[ib >> 2u] |= (uls >> 4u) << (2u * (ib & 3u));
+        precise float dl = d * float(ls);
+        if (dl == 0.0) continue;
+        int cb_base = (extra & (1u << ib)) != 0u ? 32 : 0;
+        precise float idl = fdiv_rn(1.0, dl);
+        uint ib32 = ib >> 1u;
+        uint off = 16u * (ib & 1u);
+        uint qs_base = 32u * (ib32 >> 1u) + off;
+        for (uint j = 0u; j < 16u; ++j) {
+            float xv = read_val(base_x + 16u * ib + j);
+            precise float wj = fma(xv, xv, q_s2);
+            int ibest = best_idx_iq5nl(idl * xv, cb_base);
+            qs_bytes[qs_base + j] |= uint(ibest & 0xf) << (4u * (ib32 & 1u));
+            qh_bytes[off + j] |= uint(ibest >> 4) << (ib32 & 7u);
+            float q = float(kIQ5NL[cb_base + ibest] * ls);
+            precise float wq = wj * q;
+            sumqx = fma(wq, xv, sumqx);
+            sumq2 = fma(wq, q, sumq2);
+        }
+    }
+    for (uint i = 0u; i < 2u; ++i) out16[o + 2u + i] = uint16_t(sh_bytes[2u * i] | (sh_bytes[2u * i + 1u] << 8u));
+    for (uint i = 0u; i < 4u; ++i) out16[o + 4u + i] = uint16_t(sl_bytes[2u * i] | (sl_bytes[2u * i + 1u] << 8u));
+    for (uint i = 0u; i < 64u; ++i) out16[o + 8u + i] = uint16_t(qs_bytes[2u * i] | (qs_bytes[2u * i + 1u] << 8u));
+    for (uint i = 0u; i < 16u; ++i) out16[o + 72u + i] = uint16_t(qh_bytes[2u * i] | (qh_bytes[2u * i + 1u] << 8u));
+    if (sumq2 > 0.0) out16[o] = uint16_t(f32_to_f16_bits(fdiv_rn(sumqx, sumq2)));
+}
+
+void write_iq6_k(uint sb) {
+    uint base_x = sb * 256u;
+    uint o = sb * 106u; // 212 bytes
+    for (uint i = 0u; i < 106u; ++i) out16[o + i] = uint16_t(0u);
+
+    precise float s2 = fdiv_rn(2.0 * iqk_sum_sq_unfused(base_x), 256.0);
+    precise float q_s2 = 0.25 * s2;
+    float scales[16];
+    uint extra = 0u;
+    float max_scale = 0.0;
+    float max_abs_scale = 0.0;
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        float xb[16];
+        float w[16];
+        float amax = 0.0;
+        float mx = 0.0;
+        for (uint j = 0u; j < 16u; ++j) {
+            xb[j] = read_val(base_x + 16u * ib + j);
+            w[j] = xb[j] * xb[j];
+            float av = abs(xb[j]);
+            if (av > amax) { amax = av; mx = xb[j]; }
+        }
+        scales[ib] = 0.0;
+        if (amax < IQ2_K_EPS) continue;
+        bool is_shifted;
+        float d = find_best_scale16(KIND_IQ6_K, 64, xb, w, mx, 5, 1.0, is_shifted);
+        scales[ib] = d;
+        if (is_shifted) extra |= (1u << ib);
+        if (abs(d) > max_abs_scale) { max_abs_scale = abs(d); max_scale = d; }
+    }
+    if (max_abs_scale == 0.0) return;
+    precise float d = fdiv_rn(-max_scale, 127.0);
+    out16[o] = uint16_t(f32_to_f16_bits(d));
+    out16[o + 1u] = uint16_t(extra);
+    precise float id = fdiv_rn(1.0, d);
+    precise float sumqx = 0.0;
+    precise float sumq2 = 0.0;
+    uint sc_bytes[16];
+    uint qs_bytes[128];
+    uint qh_bytes[64];
+    for (uint i = 0u; i < 16u; ++i) sc_bytes[i] = 0u;
+    for (uint i = 0u; i < 128u; ++i) qs_bytes[i] = 0u;
+    for (uint i = 0u; i < 64u; ++i) qh_bytes[i] = 0u;
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        int ls = clamp(nearest_int(id * scales[ib]), -127, 127);
+        sc_bytes[ib] = uint(ls) & 0xffu;
+        precise float dl = d * float(ls);
+        if (dl == 0.0) continue;
+        int cb_base = (extra & (1u << ib)) != 0u ? 64 : 0;
+        precise float idl = fdiv_rn(1.0, dl);
+        uint ib32 = ib >> 1u;
+        uint off = 16u * (ib & 1u);
+        uint qs_base = 32u * (ib32 >> 1u) + off;
+        uint qh_base = 32u * (ib32 >> 2u) + off;
+        for (uint j = 0u; j < 16u; ++j) {
+            float xv = read_val(base_x + 16u * ib + j);
+            precise float wj = fma(xv, xv, q_s2);
+            int ibest = best_idx_iq6nl(idl * xv, cb_base);
+            qs_bytes[qs_base + j] |= uint(ibest & 0xf) << (4u * (ib32 & 1u));
+            qh_bytes[qh_base + j] |= uint(ibest >> 4) << (2u * (ib32 & 3u));
+            precise float q = float(kIQ6NL[cb_base + ibest]) * float(ls);
+            precise float wq = wj * q;
+            sumqx = fma(wq, xv, sumqx);
+            sumq2 = fma(wq, q, sumq2);
+        }
+    }
+    for (uint i = 0u; i < 8u; ++i) out16[o + 2u + i] = uint16_t(sc_bytes[2u * i] | (sc_bytes[2u * i + 1u] << 8u));
+    for (uint i = 0u; i < 64u; ++i) out16[o + 10u + i] = uint16_t(qs_bytes[2u * i] | (qs_bytes[2u * i + 1u] << 8u));
+    for (uint i = 0u; i < 32u; ++i) out16[o + 74u + i] = uint16_t(qh_bytes[2u * i] | (qh_bytes[2u * i + 1u] << 8u));
+    if (sumq2 > 0.0) out16[o] = uint16_t(f32_to_f16_bits(fdiv_rn(sumqx, sumq2)));
+}
+
+void main() {
+    uint sb = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    if (sb >= pc.supers) return;
+    if (pc.kind == KIND_IQ2_K) write_iq2_k(sb);
+    else if (pc.kind == KIND_IQ3_K) write_iq3_k(sb);
+    else if (pc.kind == KIND_IQ4_K) write_iq4_k(sb);
+    else if (pc.kind == KIND_IQ5_K) write_iq5_k(sb);
+    else if (pc.kind == KIND_IQ6_K) write_iq6_k(sb);
+}
