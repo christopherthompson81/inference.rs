@@ -10,6 +10,7 @@ mod gsplat;
 mod kernels;
 mod map;
 mod ops;
+mod quantize;
 pub mod residual;
 mod scatter;
 mod sort;
@@ -51,6 +52,7 @@ pub use ops::{
     RwkvMix, RwkvTimeMix, SCAN_CHUNKED_STATE, SCAN_MAX_STATE, ScanStep, Select, ShortConvStep,
     Sinks, nonzero_dispatch_shape,
 };
+pub use quantize::{QuantizeSrcDType, QuantizeWeight, WeightQuantKind};
 pub use scatter::{Scatter, ScatterMode};
 pub use sort::{ArgSort, SORT_SHARED_MAX_COLS, SortValues};
 pub use spatial::{ConvTranspose2d, Pool2d, PoolOp, Strides4, Upsample2d, UpsampleMode};

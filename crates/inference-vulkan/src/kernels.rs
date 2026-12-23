@@ -618,6 +618,7 @@ kernels! {
     fp8_dequant_f16: FP8_DEQUANT_HALF, crate::fp8::FP8_DEQUANT_BINDINGS, crate::fp8::FP8_DEQUANT_PUSH_BYTES, HALF_F16;
     bnb_dequant: BNB_DEQUANT, dequant::BNB_DEQUANT_BINDINGS, dequant::BNB_DEQUANT_PUSH_BYTES;
     afq_dequant: AFQ_DEQUANT, dequant::AFQ_DEQUANT_BINDINGS, dequant::AFQ_DEQUANT_PUSH_BYTES;
+    quantize_weight: QUANTIZE_WEIGHT, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
     bnb_dequant_bf16: BNB_DEQUANT_HALF, dequant::BNB_DEQUANT_BINDINGS, dequant::BNB_DEQUANT_PUSH_BYTES;
     bnb_dequant_f16: BNB_DEQUANT_HALF, dequant::BNB_DEQUANT_BINDINGS, dequant::BNB_DEQUANT_PUSH_BYTES, HALF_F16;
     hqq_dequant: HQQ_DEQUANT, dequant::HQQ_DEQUANT_BINDINGS, dequant::HQQ_DEQUANT_PUSH_BYTES;
