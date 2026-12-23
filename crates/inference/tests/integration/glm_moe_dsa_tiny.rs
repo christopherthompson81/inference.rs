@@ -903,3 +903,32 @@ async fn glm_moe_dsa_fp8_cuda_matches_transformers() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn glm_moe_dsa_fp8_mtp_cuda_matches_cpu_scores() -> anyhow::Result<()> {
+    if inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let dir = build_tiny_glm_dsa_fp8()?;
+    let mtp = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device("cuda:0")
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_builtin_mtp(Some(MTP_N_PREDICT))
+        .build()
+        .await?;
+    let decoded = greedy_decode(&mtp, &CROSSING_PROMPT, FP8_DECODE_STEPS).await?;
+    anyhow::ensure!(total_drafts(&mtp)? > 0, "FP8 MTP head never drafted");
+
+    // scored, not decoded again: the fourth token leads the next by 0.01, less than BF16 linears move it
+    let cpu = load_hf_cpu(dir.path(), false).await?;
+    let (tokens, logprobs): (Vec<u32>, Vec<f32>) = decoded.into_iter().unzip();
+    let scored = prompt_logprobs(&cpu, &[&CROSSING_PROMPT[..], &tokens[..]].concat()).await?;
+    assert_logprobs_close(
+        "cuda fp8 mtp vs cpu scores",
+        &logprobs,
+        &scored[CROSSING_PROMPT.len() - 1..],
+        FP8_CUDA_F32_TOL,
+    )
+}

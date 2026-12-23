@@ -282,6 +282,33 @@ MXFP4 experts (`layers.0.ffn.experts.0.w1.scale`), so V4 was converted from a ch
 
 Implication: fixed; a test compares our converter's tensor names and score function with llama.cpp's files.
 
+## Run 18 - 2026-12-23 08:29
+
+Question: is the `c start offset must be 0` failure the attention call that lends q's buffer to cuBLASLt, and is lending
+safe when the offset is 0?
+
+Command: `scripts/local_ci.sh --tests --cuda --filter=...` over a new attention case (one head, queries narrowed to
+positions 2-4 of a buffer of 5) and the tiny FP8 GLM checkpoint with MTP, both before any fix
+
+Finding: the attention case fails with "`c` start offset must be 0". The MTP test failed for a reason of its own (MTP needs
+paged attention); with that corrected it still fails before the fix, with "The model failed to process the request".
+Lending never aliased q: `batch_matmul` clones the slice it is given, and cudarc's `CudaSlice::clone` allocates and copies,
+so the call copied q into a new buffer and then overwrote the copy. No other caller outside the tests passes an output.
+
+Implication: lending saved nothing and cost a copy, so the call passes no output, which lifts the offset condition too.
+
+## Run 19 - 2026-12-23 08:41
+
+Question: with the fix, does the drafted decode match the model without drafts?
+
+Command: the same filter with the fix, then the MTP decode and the plain one scored by the CPU model
+
+Finding: requests succeed, but the fourth token differs, 58 with MTP and 108 without. The CPU scores them -3.3435 and
+-3.3513, so it is a near tie that BF16 linears flip, and the CPU's own choice is the MTP one. Every drafted token's logprob
+is within 0.03 of the CPU's.
+
+Implication: the test scores the drafted tokens on the CPU instead of comparing two greedy decodes.
+
 # GGUFs with four dimensions for every tensor
 
 ## Run 19 - 2026-12-23 08:44
@@ -308,3 +335,4 @@ parakeet bindings, which match on the shape, know the short forms.
 
 Implication: `llama-quantize` output loads for text and projector files. The rewritten Gemma 3n and parakeet shapes
 are tested on the bindings only, not by running those models.
+Both tests fail with the old argument put back and pass without it.
