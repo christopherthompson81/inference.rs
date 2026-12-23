@@ -287,9 +287,9 @@ async fn trace(model: &Model, prompt: &str) -> anyhow::Result<Vec<Step>> {
         .iter()
         .map(|step| match step.top_logprobs.as_slice() {
             [top, runner_up, ..] => Ok(Step {
-                token: top.token,
+                token: top.token_id,
                 logprob: top.logprob,
-                runner_up: runner_up.token,
+                runner_up: runner_up.token_id,
                 runner_up_logprob: runner_up.logprob,
             }),
             other => anyhow::bail!("expected two top logprobs, got {other:?}"),

@@ -120,9 +120,9 @@ async fn greedy_trace(model: &Model, prompt: &str) -> anyhow::Result<Vec<Step>> 
                     let (runner_up, runner_up_logprob) = t
                         .top_logprobs
                         .get(1)
-                        .map_or((u32::MAX, f32::NEG_INFINITY), |r| (r.token, r.logprob));
+                        .map_or((u32::MAX, f32::NEG_INFINITY), |r| (r.token_id, r.logprob));
                     (
-                        t.top_logprobs[0].token,
+                        t.top_logprobs[0].token_id,
                         t.top_logprobs[0].logprob,
                         runner_up,
                         runner_up_logprob,

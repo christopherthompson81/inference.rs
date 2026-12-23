@@ -53,7 +53,7 @@ async fn trace(
         .and_then(|lp| lp.content.as_ref())
         .map(|toks| {
             toks.iter()
-                .map(|t| (t.top_logprobs[0].token, t.top_logprobs[0].logprob))
+                .map(|t| (t.top_logprobs[0].token_id, t.top_logprobs[0].logprob))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();

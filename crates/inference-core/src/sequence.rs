@@ -2569,7 +2569,6 @@ mod tests {
         Logprobs {
             token,
             logprob: 0.0,
-            bytes: None,
             top_logprobs: None,
         }
     }
@@ -2578,7 +2577,6 @@ mod tests {
         Logprobs {
             token,
             logprob,
-            bytes: None,
             top_logprobs: Some(Vec::new()),
         }
     }

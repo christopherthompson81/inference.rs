@@ -1049,7 +1049,7 @@ async fn agent_turn(
         .map(|step| {
             let top = &step["top_logprobs"][0];
             (
-                top["token"].as_u64().unwrap_or_default() as u32,
+                top["token_id"].as_u64().unwrap_or_default() as u32,
                 top["logprob"].as_f64().unwrap_or_default() as f32,
             )
         })

@@ -121,7 +121,7 @@ fn step0_centered_logprobs(resp: &ChatCompletionResponse) -> anyhow::Result<Vec<
     let mut entries: Vec<(u32, f32)> = step
         .top_logprobs
         .iter()
-        .map(|entry| (entry.token, entry.logprob))
+        .map(|entry| (entry.token_id, entry.logprob))
         .collect();
     anyhow::ensure!(!entries.is_empty(), "empty top_logprobs");
     entries.sort_by_key(|&(tok, _)| tok);

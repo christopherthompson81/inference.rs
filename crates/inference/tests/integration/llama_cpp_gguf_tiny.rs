@@ -76,7 +76,7 @@ async fn decode_rows(
             let top = step["top_logprobs"].as_array().expect("top_logprobs array");
             anyhow::ensure!(top.len() == vocab, "{} logprobs", top.len());
             let id =
-                |entry: &serde_json::Value| entry["token"].as_u64().expect("token id") as usize;
+                |entry: &serde_json::Value| entry["token_id"].as_u64().expect("token id") as usize;
             let mut row = vec![f32::NAN; vocab];
             for entry in top {
                 row[id(entry)] = entry["logprob"].as_f64().expect("logprob") as f32;

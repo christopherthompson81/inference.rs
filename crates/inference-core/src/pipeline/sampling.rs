@@ -5,6 +5,7 @@ use inference_tensor::{DType, Device, IndexOp, Result, Tensor};
 #[cfg(feature = "cuda")]
 use rand::distr::{Distribution, Uniform};
 use rand_isaac::Isaac64Rng;
+use toktrie::TokTrie;
 
 #[cfg(device_decode)]
 use super::execution::DeviceSync;
@@ -17,11 +18,13 @@ use crate::sampler::{
 use crate::{
     prefix_cacher::PrefixCacheManagerV2,
     sampler::Logprobs,
-    sequence::{Sequence, SequenceRecognizer, SequenceState, StopReason, StreamingEmission},
+    sequence::{Sequence, SequenceRecognizer, SequenceState, StopReason},
     tools::ToolCallState,
 };
 
 use super::Pipeline;
+
+const MIN_WIRE_LOGPROB: f32 = -9999.0;
 
 macro_rules! fixup_sentencepiece {
     ($txt:expr) => {
@@ -135,34 +138,32 @@ fn tool_detection_text(seq: &Sequence, hidden_stop: Option<&str>) -> Option<Stri
     append_hidden_stop(text, hidden_stop)
 }
 
-fn streaming_response_logprob(emission: &StreamingEmission) -> crate::ResponseLogprob {
+/// `bytes` is what the token wrote, or as much of it as this part of the reply holds.
+fn response_logprob(trie: &TokTrie, logprobs: &Logprobs, bytes: Vec<u8>) -> crate::ResponseLogprob {
     crate::ResponseLogprob {
-        token: emission
-            .logprobs
-            .bytes
-            .clone()
-            .unwrap_or_else(|| String::from_utf8_lossy(&emission.bytes).to_string()),
-        bytes: Some(emission.bytes.clone()),
-        logprob: emission.logprobs.logprob,
-        top_logprobs: wire_top_logprobs(
-            emission
-                .logprobs
-                .top_logprobs
-                .as_deref()
-                .expect("requested logprobs must include top logprobs"),
-        ),
+        token: String::from_utf8_lossy(&bytes).into_owned(),
+        logprob: wire_logprob(logprobs.logprob),
+        bytes: Some(bytes),
+        top_logprobs: logprobs
+            .top_logprobs
+            .iter()
+            .flatten()
+            .map(|top| {
+                let bytes = trie.decode(&[top.token]);
+                crate::TopLogprob {
+                    token: String::from_utf8_lossy(&bytes).into_owned(),
+                    token_id: top.token,
+                    logprob: wire_logprob(top.logprob),
+                    bytes: Some(bytes),
+                }
+            })
+            .collect(),
     }
 }
 
-/// The sampler's top logprobs as the response carries them; inference-nn keeps its own copy of the type.
-fn wire_top_logprobs(top: &[crate::sampler::TopLogprob]) -> Vec<crate::TopLogprob> {
-    top.iter()
-        .map(|t| crate::TopLogprob {
-            token: t.token,
-            logprob: t.logprob,
-            bytes: t.bytes.clone(),
-        })
-        .collect()
+// JSON has no infinity; the OpenAI API writes this for tokens that cannot follow
+fn wire_logprob(logprob: f32) -> f32 {
+    logprob.max(MIN_WIRE_LOGPROB)
 }
 
 pub(crate) fn cache_finished_sequence(
@@ -418,7 +419,11 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                 } else {
                                     None
                                 },
-                                logprobs: Some(streaming_response_logprob(emission)),
+                                logprobs: Some(response_logprob(
+                                    tok_env.tok_trie(),
+                                    &emission.logprobs,
+                                    emission.bytes.clone(),
+                                )),
                             });
                         }
                     } else {
@@ -434,7 +439,11 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                     index: seq.get_response_index(),
                                     finish_reason: None,
                                     stop_sequence: None,
-                                    logprobs: Some(streaming_response_logprob(emission)),
+                                    logprobs: Some(response_logprob(
+                                        tok_env.tok_trie(),
+                                        &emission.logprobs,
+                                        emission.bytes.clone(),
+                                    )),
                                 });
                             }
                         }
@@ -464,7 +473,11 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                     } else {
                                         None
                                     },
-                                    logprobs: Some(streaming_response_logprob(emission)),
+                                    logprobs: Some(response_logprob(
+                                        tok_env.tok_trie(),
+                                        &emission.logprobs,
+                                        emission.bytes.clone(),
+                                    )),
                                 },
                             );
                         }
@@ -552,36 +565,17 @@ pub(crate) async fn finish_or_add_toks_to_seq(
         */
         {
             seq.set_state(crate::sequence::SequenceState::Done(reason));
-            let (tokenizer, pipeline_name) = {
-                let pipeline_name = this.name();
-                let tokenizer = this.tokenizer();
-                (tokenizer, pipeline_name)
-            };
+            let pipeline_name = this.name();
 
-            let logprobs = if seq.return_logprobs() {
-                let mut logprobs = Vec::new();
-                let logprobs_for_response = seq.logprobs().to_vec();
-                for logprob in logprobs_for_response {
-                    let token = tokenizer
-                        .as_ref()
-                        .ok_or(inference_tensor::Error::Msg(
-                            "`finish_or_add_toks_to_seq` requires the pipeline to have a tokenizer"
-                                .to_string(),
-                        ))?
-                        .decode(&[logprob.token], false);
-                    let token = crate::handle_seq_error_stateaware_ok!(token, seq);
-                    let resp_logprob = crate::ResponseLogprob {
-                        token,
-                        bytes: logprob.bytes.clone().map(|b| b.into_bytes()),
-                        logprob: logprob.logprob,
-                        top_logprobs: wire_top_logprobs(logprob.top_logprobs.as_deref().unwrap()),
-                    };
-                    logprobs.push(resp_logprob);
-                }
-                Some(logprobs)
-            } else {
-                None
-            };
+            let logprobs = seq.return_logprobs().then(|| {
+                let trie = tok_env.tok_trie();
+                seq.logprobs()
+                    .iter()
+                    .map(|logprobs| {
+                        response_logprob(trie, logprobs, trie.decode(&[logprobs.token]))
+                    })
+                    .collect::<Vec<_>>()
+            });
 
             // Signal EOS to parsers before final response assembly.
             seq.finalize_reasoning();
@@ -779,7 +773,6 @@ async fn finalize_block_gen_impl(
             let logprobs = crate::sampler::Logprobs {
                 token,
                 logprob: 0.0,
-                bytes: None,
                 top_logprobs: None,
             };
             finish_or_add_toks_to_seq(this, prefix_cacher, seq, logprobs, eos_tok, true).await?;
@@ -967,7 +960,6 @@ fn teacher_tokens(
         forced.push(Some(Logprobs {
             token,
             logprob: 0.0,
-            bytes: None,
             top_logprobs: None,
         }));
     }
@@ -1001,7 +993,6 @@ fn try_sample_batch_vulkan(
                     token,
                     logprob: 0.0,
                     top_logprobs: None,
-                    bytes: None,
                 })
             })
             .collect(),
@@ -1464,7 +1455,6 @@ pub(crate) async fn finish_token_batch(
             token,
             logprob: 0.0,
             top_logprobs: None,
-            bytes: None,
         };
         let eos_tok = seq.effective_eos_tokens(&metadata.eos_tok, disable_eos_stop);
         finish_or_add_toks_to_seq(this, prefix_cacher, seq, next_token, eos_tok, true).await?;
@@ -1581,7 +1571,6 @@ fn try_sample_batch_cuda(
                         token,
                         logprob: 0.0,
                         top_logprobs: None,
-                        bytes: None,
                     })
                 })
                 .collect(),
@@ -2216,6 +2205,33 @@ mod tests {
         );
         assert!(
             token_batch_will_finish_with_metadata(&seqs, &[7], &[], &[], 1024, false,).is_err()
+        );
+    }
+
+    #[test]
+    fn response_logprobs_carry_the_text_and_exact_bytes_of_each_token() {
+        let words = [b"a".to_vec(), vec![0xc3], b"\xff<think>".to_vec()];
+        let info = toktrie::TokRxInfo::new(3, 0);
+        let trie = TokTrie::from(&info, &words);
+        let top = |token, logprob| crate::sampler::TopLogprob { token, logprob };
+        let logprobs = Logprobs {
+            token: 1,
+            logprob: -0.5,
+            top_logprobs: Some(vec![top(1, -0.5), top(2, -1.5), top(0, f32::NEG_INFINITY)]),
+        };
+        let wire = response_logprob(&trie, &logprobs, trie.decode(&[logprobs.token]));
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({
+                "token": "\u{fffd}",
+                "logprob": -0.5,
+                "bytes": [0xc3],
+                "top_logprobs": [
+                    {"token": "\u{fffd}", "token_id": 1, "logprob": -0.5, "bytes": [0xc3]},
+                    {"token": "<think>", "token_id": 2, "logprob": -1.5, "bytes": b"<think>"},
+                    {"token": "a", "token_id": 0, "logprob": MIN_WIRE_LOGPROB, "bytes": b"a"},
+                ],
+            })
         );
     }
 }

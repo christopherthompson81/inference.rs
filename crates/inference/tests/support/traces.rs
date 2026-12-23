@@ -30,7 +30,7 @@ pub async fn greedy(
         .and_then(|lp| lp.content.as_ref())
         .map(|toks| {
             toks.iter()
-                .map(|t| (t.top_logprobs[0].token, t.top_logprobs[0].logprob))
+                .map(|t| (t.top_logprobs[0].token_id, t.top_logprobs[0].logprob))
                 .collect()
         })
         .unwrap_or_default();
@@ -67,7 +67,7 @@ pub async fn greedy_streamed(
                         .choices
                         .iter()
                         .filter_map(|choice| choice.logprobs.as_ref())
-                        .map(|lp| (lp.top_logprobs[0].token, lp.top_logprobs[0].logprob)),
+                        .map(|lp| (lp.top_logprobs[0].token_id, lp.top_logprobs[0].logprob)),
                 );
                 if !trace.is_empty()
                     && let Some(started) = started.take()

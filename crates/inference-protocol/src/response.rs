@@ -5,9 +5,12 @@ use crate::tools::ToolCallResponse;
 #[derive(Debug, Clone, Serialize, inference_json::FromJson, PartialEq)]
 /// Top-n logprobs element
 pub struct TopLogprob {
-    pub token: u32,
+    /// The token's text. A token holding part of a character reads as replacement characters; `bytes` has it exactly.
+    pub token: String,
+    /// The token's id in the model's vocabulary, which the OpenAI API does not send.
+    pub token_id: u32,
     pub logprob: f32,
-    pub bytes: Option<String>,
+    pub bytes: Option<Vec<u8>>,
 }
 
 pub const SYSTEM_FINGERPRINT: &str = "local";

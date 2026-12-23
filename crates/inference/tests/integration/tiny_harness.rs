@@ -907,7 +907,7 @@ pub(crate) async fn greedy_decode(
         .map(|step| {
             let top = &step["top_logprobs"][0];
             (
-                top["token"].as_u64().unwrap_or_default() as u32,
+                top["token_id"].as_u64().unwrap_or_default() as u32,
                 top["logprob"].as_f64().unwrap_or_default() as f32,
             )
         })
@@ -981,7 +981,7 @@ pub(crate) fn trace(resp: &inference::ChatCompletionResponse) -> Vec<(u32, f32)>
         .and_then(|lp| lp.content.as_ref())
         .map(|toks| {
             toks.iter()
-                .map(|t| (t.top_logprobs[0].token, t.top_logprobs[0].logprob))
+                .map(|t| (t.top_logprobs[0].token_id, t.top_logprobs[0].logprob))
                 .collect()
         })
         .unwrap_or_default()
@@ -1378,12 +1378,12 @@ pub(crate) async fn assert_matches_reference_logits(
     for (i, (step, &expected)) in steps.iter().zip(&reference.tokens).enumerate() {
         let top = step["top_logprobs"].as_array().expect("top_logprobs array");
         anyhow::ensure!(top.len() == vocab, "{label}: {} logprobs", top.len());
-        let token = top[0]["token"].as_u64().unwrap_or_default() as u32;
+        let token = top[0]["token_id"].as_u64().unwrap_or_default() as u32;
         let wanted = log_softmax(&reference.logits[prompt_rows - 1 + i]);
         let diff = top
             .iter()
             .map(|entry| {
-                let id = entry["token"].as_u64().unwrap_or_default() as usize;
+                let id = entry["token_id"].as_u64().unwrap_or_default() as usize;
                 (entry["logprob"].as_f64().unwrap_or(f64::NAN) as f32 - wanted[id]).abs()
             })
             .fold(0f32, f32::max);

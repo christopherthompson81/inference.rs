@@ -20,7 +20,7 @@ inference.rs targets field-level OpenAI API compatibility. Most OpenAI client li
 - `tools`, `tool_choice`
 - `response_format` (`text`, `json_schema`)
 - `logit_bias`
-- `logprobs`, `top_logprobs`
+- `logprobs`, `top_logprobs` (each `top_logprobs` entry also has a `token_id`, the id in the model's vocabulary)
 - `presence_penalty`, `frequency_penalty`
 - `n` (multiple completions)
 

@@ -309,7 +309,7 @@ fn decoded_tokens(response: &Value) -> Vec<Value> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|token| token["top_logprobs"][0]["token"].clone())
+        .map(|token| token["top_logprobs"][0]["token_id"].clone())
         .collect()
 }
 
@@ -359,6 +359,87 @@ fn attached_media_decodes_like_the_same_image_as_a_data_url() {
     };
     assert_eq!(status, INFERENCE_ERR_INVALID_ARGUMENT);
     assert!(response.is_null());
+
+    unsafe { inference_engine_free(engine) };
+}
+
+fn logprob_request(stream: bool) -> Value {
+    json!({
+        "model": "default",
+        "messages": [{"role": "user", "content": PROMPT}],
+        "max_tokens": MAX_TOKENS,
+        "temperature": 0.0,
+        "stream": stream,
+        "logprobs": true,
+        "top_logprobs": 3,
+    })
+}
+
+fn token_bytes(entry: &Value) -> Vec<u8> {
+    serde_json::from_value(entry["bytes"].clone()).unwrap()
+}
+
+#[test]
+fn logprobs_follow_the_openai_schema_whole_and_streamed() {
+    let dir = support::tiny_checkpoint().unwrap();
+    let (status, engine) = load(&spec(dir.path()));
+    assert_eq!(status, INFERENCE_OK, "{}", last_error());
+
+    let (status, response) = chat(engine, &logprob_request(false).to_string());
+    assert_eq!(status, INFERENCE_OK, "{}", last_error());
+    let response: Value = serde_json::from_str(&response.unwrap()).unwrap();
+    let whole = response["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .unwrap();
+    assert!(!whole.is_empty());
+    for step in whole {
+        let top = step["top_logprobs"].as_array().unwrap();
+        assert_eq!(top.len(), 3, "{step}");
+        for entry in top.iter().chain([step]) {
+            assert_eq!(
+                entry["token"].as_str().unwrap(),
+                String::from_utf8_lossy(&token_bytes(entry)),
+            );
+            assert!(entry["logprob"].is_number(), "{entry}");
+        }
+        assert_eq!(top[0]["token"], step["token"]);
+    }
+
+    let request = logprob_request(true).to_string();
+    let mut stream = null_mut();
+    let status = unsafe {
+        inference_chat_stream_open(
+            engine,
+            request.as_ptr().cast::<c_char>(),
+            request.len(),
+            &mut stream,
+        )
+    };
+    assert_eq!(status, INFERENCE_OK, "{}", last_error());
+    let streamed = drain(stream)
+        .iter()
+        .map(|event| event["data"]["choices"][0]["logprobs"].clone())
+        .filter(|entry| !entry.is_null())
+        .collect::<Vec<_>>();
+    // the end token writes no text, so the stream has no entry for it
+    assert!(streamed.len() + 1 >= whole.len() && !streamed.is_empty());
+    for (streamed, whole) in streamed.iter().zip(whole) {
+        let top = |step: &Value| step["top_logprobs"].as_array().unwrap().clone();
+        let (streamed_top, whole_top) = (top(streamed), top(whole));
+        assert_eq!(streamed_top.len(), whole_top.len());
+        for (a, b) in streamed_top
+            .iter()
+            .zip(&whole_top)
+            .chain([(streamed, whole)])
+        {
+            for field in ["token", "token_id", "bytes"] {
+                assert_eq!(a[field], b[field], "{field}");
+            }
+            // the second request reads its prompt from the prefix cache, which rounds differently
+            let logprob = |entry: &Value| entry["logprob"].as_f64().unwrap();
+            assert!((logprob(a) - logprob(b)).abs() < 1e-4, "{a} {b}");
+        }
+    }
 
     unsafe { inference_engine_free(engine) };
 }
