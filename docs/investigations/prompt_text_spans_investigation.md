@@ -139,3 +139,16 @@ the text back: a vocabulary without `<` or `|` (speech models) and BERT's `[UNK]
 or without this change, and CLIP writes `</w>` after every piece.
 
 **Implication:** done on the CPU; the CUDA suite is still to run.
+
+## Run 10 - 2026-12-23 13:07
+
+**Question:** which control tokens do people write into messages on purpose?
+
+**Command:** a search of the docs, examples, prefixers and processors, and the added tokens of the docling checkpoints.
+
+**Finding:** DeepSeek-OCR's documented prompts (`<|grounding|>`, `<|ref|>`, `<|/ref|>`) and the instructions of the docling
+models (`<formula>`, `<code>`, `<otsl>`, `<chart>`, `<loc_...>`), which the first commit had turned to text. None of them
+opens or ends a turn, so both models' processors list them as allowed. `/think` and `/no_think` are plain text. Granite
+Switch's adapter tokens and Gemma 4's `<|think|>` cannot be told from an attack and are text.
+
+**Implication:** a model whose prompts need such a token names it in its processor.

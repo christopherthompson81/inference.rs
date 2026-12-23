@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use either::Either;
-use inference_nn::prompt_text::{encode_prompt, is_control, readable_prompt};
+use inference_nn::prompt_text::{
+    TextOrigin, encode_prompt, guard_prompt, is_control, readable_prompt,
+};
 use inference_protocol::chat_template::{ChatTemplateValue, PromptOrigin, RenderedPrompt};
 use inference_tensor::quantized::gguf_file::Value as GgufValue;
 use serde_json::{Value, json};
@@ -400,6 +402,47 @@ fn no_template_hands_text_a_control_token() {
         }
     }
     assert!(tried > 0 && !tokens.is_empty());
+}
+
+/// The task tokens that a model's documented prompts are written with stay tokens, and nothing else does.
+#[test]
+fn a_model_takes_its_task_tokens_from_messages() {
+    let markers = [
+        ("<unk>", true),
+        ("<|end|>", true),
+        ("<formula>", true),
+        ("<loc_12>", true),
+    ];
+    let vocab = markers.iter().map(|(marker, _)| marker.to_string());
+    let vocab = vocab
+        .chain((' '..='~').map(String::from))
+        .zip(0..)
+        .collect::<HashMap<_, _>>();
+    let tokenizer = hugging_face(json!({
+        "version": "1.0", "added_tokens": added(&markers), "normalizer": null, "pre_tokenizer": null,
+        "post_processor": null, "decoder": {"type": "Fuse"},
+        "model": {"type": "BPE", "vocab": vocab, "merges": [], "unk_token": "<unk>"}
+    }));
+    let text = "<formula> at <loc_12><|end|>";
+    let prompt = format!("{text}<|end|>");
+    let origins = [
+        TextOrigin::Ranges(std::iter::once(0..text.len()).collect()),
+        TextOrigin::Texts(vec!["<loc_12>".to_string()]),
+    ];
+    let controls = |origin: &TextOrigin, allowed: &[&str]| -> anyhow::Result<Vec<u32>> {
+        let guarded = guard_prompt(&tokenizer, &prompt, origin, &[], allowed)?;
+        Ok(control_ids(
+            &tokenizer,
+            &encode_prompt(&tokenizer, &guarded, false)?,
+        ))
+    };
+    assert_eq!(
+        controls(&origins[0], &["<formula>", "<loc_"]).unwrap(),
+        [2, 3, 1]
+    );
+    assert_eq!(controls(&origins[0], &[]).unwrap(), [1]);
+    assert!(controls(&origins[1], &["<loc_"]).is_ok());
+    assert!(controls(&origins[1], &[]).is_err());
 }
 
 /// Text whose place in the prompt is unknown is refused when it spells a control token, and is encoded as ever if not.

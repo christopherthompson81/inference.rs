@@ -77,6 +77,12 @@ pub fn is_control(token: &AddedToken) -> bool {
         && !tag.is_some_and(|tag| HTML_TAGS.contains(&tag))
 }
 
+fn is_allowed(allowed: &[&str], content: &str) -> bool {
+    allowed
+        .iter()
+        .any(|token| *token == content || token.ends_with('_') && content.starts_with(token))
+}
+
 fn overlaps(ranges: &[Range<usize>], range: &Range<usize>) -> bool {
     let next = ranges.partition_point(|text| text.end <= range.start);
     ranges.get(next).is_some_and(|text| text.start < range.end)
@@ -115,7 +121,8 @@ fn insert(prompt: &str, mark: char, positions: &[usize], texts: &mut [Range<usiz
 }
 
 /// The rendered `prompt` as everything past the template gets it. Encode it with [`encode_prompt`]. `breaks` are the
-/// positions the template asked to be tokenized apart, and `allowed` the control tokens this model's users may write.
+/// positions the template asked to be tokenized apart, and `allowed` the control tokens this model's users may write, a trailing
+/// underscore standing for all that start so.
 pub fn guard_prompt(
     tokenizer: &Tokenizer,
     prompt: &str,
@@ -169,9 +176,7 @@ fn spelled_in_text(
             .and_then(|matched| tokens.get(&matched.first()?.id));
         if let Some(token) = token {
             let range = without_whitespace(prompt, start..end);
-            if is_control(token)
-                && !allowed.contains(&token.content.as_str())
-                && overlaps(texts, &range)
+            if is_control(token) && !is_allowed(allowed, &token.content) && overlaps(texts, &range)
             {
                 positions.push(after_first(range.start));
             }
@@ -214,7 +219,7 @@ fn spells_control(tokenizer: &Tokenizer, normalized: &str, allowed: &[&str]) -> 
         .filter_map(|(_, _, matched)| tokens.get(&matched.as_ref()?.first()?.id))
         .any(|token| {
             let content = token.content.as_str();
-            is_control(token) && !allowed.contains(&content) && !UNKNOWN_TOKENS.contains(&content)
+            is_control(token) && !is_allowed(allowed, content) && !UNKNOWN_TOKENS.contains(&content)
         })
 }
 
@@ -223,7 +228,7 @@ fn refuse_spelled(tokenizer: &Tokenizer, texts: &[String], allowed: &[&str]) -> 
     let tokens = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
     for token in tokens.values().filter(|token| is_control(token)) {
         let content = token.content.trim();
-        if allowed.contains(&content) {
+        if is_allowed(allowed, content) {
             continue;
         }
         let parts = || {
