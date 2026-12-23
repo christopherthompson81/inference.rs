@@ -623,3 +623,23 @@ Broken by hand, tests fail each time: K3 not detected (4 tests), partial markers
 the required one (1), `[TOOL_CALLS]` by name (1).
 
 Implication: the reader is ready for the other formats.
+
+## Run 72 - 2026-12-23 10:48
+
+Question: does the reader split DeepSeek V3.2 and V4 replies as DeepSeek's own decoders do?
+
+Command: `scripts/local_ci.sh --tests --filter='package(inference-protocol) | test(/^reply_formats_tiny::/)'`
+
+Finding: all 27 replies of each version agree, in every split, and the 18 written by the encoders come back from our
+templates as written, numbers and spacing included, since JSON arguments are kept as the model spelled them. Closing
+tags of the call inside a string survive: a value ends at `</DSML parameter` alone.
+
+The tiny V3.2 engine failed at first on "forced bytes: got '<'": its tokenizer had `</think>` as a special token, which
+a grammar cannot match as text. The published V3.2 and V4 tokenizers have it as a plain token and only V3.2's DSML
+token is special, but converted files may differ, so `</think>` is referenced by id too when it is special.
+
+Broken by hand, tests fail each time: each version not detected (3 tests), `string="true"` read as JSON (4), one newline
+ahead of the calls left in the text (4), the DSML token (2) or `</think>` (1) not referenced as a special token.
+
+Implication: the format is told by the template, `function_calls` or `tool_calls` beside DSML. V4.1's tags have a space
+inside and match neither, so its replies are still not read; no official encoder for it was at hand.

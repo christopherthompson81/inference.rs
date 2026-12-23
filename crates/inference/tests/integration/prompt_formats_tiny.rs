@@ -14,7 +14,7 @@ const BASE_TOKENIZER: &str = concat!(
 );
 const TEMPLATE_FILE: &str = "chat_template.jinja";
 const GGUF_FILE: &str = "prompts.gguf";
-const DSA_TOPK: usize = 6;
+pub(crate) const DSA_TOPK: usize = 6;
 
 pub(crate) const KIMI_K3_MARKERS: [&str; 4] =
     ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"];

@@ -5,6 +5,7 @@
 
 pub(crate) mod atem;
 mod deepseek;
+mod dsml;
 mod gemma4;
 mod gemma4_strict;
 pub(crate) mod harmony;
@@ -23,7 +24,7 @@ use llguidance::api::TopLevelGrammar;
 
 use super::{
     grammar::{specialize_strings, specialize_until_rules},
-    reply::ReplyFormat,
+    reply::{ReplyFormat, THINK_TAGS},
 };
 use crate::Tool;
 
@@ -42,6 +43,8 @@ const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     inkling::MESSAGE_MODEL,
     inkling::INVOKE,
     inkling::END_MESSAGE,
+    THINK_TAGS.1,
+    dsml::DSML,
     kimi_k3::OPEN,
     kimi_k3::CLOSE,
     kimi_k3::SEP,
@@ -75,6 +78,10 @@ pub enum ToolCallFormat {
     Inkling,
     /// `<|open|>tools<|sep|><|open|>call tool="NAME" index="1"<|sep|>...<|close|>tools<|sep|>`
     KimiK3,
+    /// `<｜DSML｜function_calls>` around DSML invocations
+    DeepSeekV32,
+    /// `<｜DSML｜tool_calls>` around DSML invocations
+    DeepSeekV4,
 }
 
 impl ToolCallFormat {
@@ -216,6 +223,8 @@ pub fn specialize_tool_call_grammar(grammar: &mut TopLevelGrammar, tok_trie: &to
 pub(crate) fn reply_format(format: ToolCallFormat) -> Option<&'static ReplyFormat> {
     match format {
         ToolCallFormat::KimiK3 => Some(&kimi_k3::KIMI_K3),
+        ToolCallFormat::DeepSeekV32 => Some(&dsml::DEEPSEEK_V32),
+        ToolCallFormat::DeepSeekV4 => Some(&dsml::DEEPSEEK_V4),
         _ => None,
     }
 }
@@ -262,8 +271,9 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
         ToolCallFormat::Atem => {
             strip_delimited_segments(message, "<atem:function_calls>", "</atem:function_calls>")
         }
-        ToolCallFormat::Harmony | ToolCallFormat::KimiK3 => message.to_string(),
         ToolCallFormat::Inkling => inkling::strip_calls(message),
+        // read as whole replies
+        _ => message.to_string(),
     }
 }
 

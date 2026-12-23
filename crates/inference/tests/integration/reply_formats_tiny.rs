@@ -7,7 +7,9 @@ use futures::StreamExt;
 use inference_api::media_source::MediaAttachments;
 use serde_json::{Value, json};
 
-use crate::prompt_formats_tiny::{KIMI_K3_MARKERS, publish_without_template};
+use crate::prompt_formats_tiny::{
+    DEEPSEEK_MARKERS, DSA_TOPK, KIMI_K3_MARKERS, publish_without_template,
+};
 use crate::tiny_harness::load_hf_cpu;
 
 const MAX_TOKENS: usize = 384;
@@ -117,6 +119,18 @@ async fn assert_forces_calls(model: &inference::Model, markup: &[&str]) -> anyho
     Ok(())
 }
 
+/// Makes the markers plain added tokens, as the later DeepSeek and all MiniMax tokenizers have them.
+fn publish_plain_markers(dir: &Path, markers: &[&str]) -> anyhow::Result<()> {
+    edit_json(dir.join("tokenizer.json"), |tokenizer| {
+        let tokens = tokenizer["added_tokens"].as_array_mut();
+        for token in tokens.into_iter().flatten() {
+            if markers.iter().any(|marker| token["content"] == *marker) {
+                token["special"] = false.into();
+            }
+        }
+    })
+}
+
 #[tokio::test]
 async fn kimi_k3_forces_its_own_calls() -> anyhow::Result<()> {
     let dir = crate::kimi_k3_tiny::build_tiny_kimi_k3(2, None)?;
@@ -155,4 +169,19 @@ async fn kimi_k3_holds_a_response_format_to_the_response() -> anyhow::Result<()>
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn deepseek_v32_forces_its_own_calls() -> anyhow::Result<()> {
+    let dir = crate::deepseek_v32_tiny::build_tiny_v32(DSA_TOPK, false)?;
+    publish_without_template(dir.path(), &DEEPSEEK_MARKERS)?;
+    assert_forces_calls(&load(dir.path()).await?, &["DSML", "</think>"]).await
+}
+
+#[tokio::test]
+async fn deepseek_v4_forces_its_own_calls() -> anyhow::Result<()> {
+    let dir = crate::deepseek_v4_tiny::build_tiny_deepseek_v4(DSA_TOPK)?;
+    publish_without_template(dir.path(), &DEEPSEEK_MARKERS)?;
+    publish_plain_markers(dir.path(), &["\u{ff5c}DSML\u{ff5c}", "<think>", "</think>"])?;
+    assert_forces_calls(&load(dir.path()).await?, &["DSML", "</think>"]).await
 }

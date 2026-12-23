@@ -374,6 +374,10 @@ pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat
         Some(ToolCallFormat::Harmony)
     } else if template.contains("<|open|>") && template.contains("<|sep|>") {
         Some(ToolCallFormat::KimiK3)
+    } else if template.contains("DSML") && template.contains("function_calls>") {
+        Some(ToolCallFormat::DeepSeekV32)
+    } else if template.contains("DSML") && template.contains("tool_calls>") {
+        Some(ToolCallFormat::DeepSeekV4)
     } else if template.contains("<|content_invoke_tool_json|>") {
         Some(ToolCallFormat::Inkling)
     } else if is_gemma4_tool_template(template) {
@@ -1268,6 +1272,11 @@ mod tests {
                 ToolCallFormat::Atem,
             ),
             ("<|open|>tools<|sep|><|open|>call", ToolCallFormat::KimiK3),
+            (
+                "{% set dsml = '｜DSML｜' %}<{{ dsml }}function_calls>",
+                ToolCallFormat::DeepSeekV32,
+            ),
+            ("<｜DSML｜tool_calls>", ToolCallFormat::DeepSeekV4),
             (
                 "<|message_model|>{{ fn.name }}<|content_invoke_tool_json|>",
                 ToolCallFormat::Inkling,

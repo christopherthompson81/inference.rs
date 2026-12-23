@@ -71,6 +71,18 @@ pub(crate) enum Unread {
     Malformed,
 }
 
+pub(crate) const THINK_TAGS: (&str, &str) = ("<think>", "</think>");
+pub(crate) const THINK: Mark = Mark {
+    from: &[Section::Start],
+    text: THINK_TAGS.0,
+    to: Section::Reasoning,
+};
+pub(crate) const THINK_CLOSE: Mark = Mark {
+    from: &[Section::Start, Section::Reasoning],
+    text: THINK_TAGS.1,
+    to: Section::Content,
+};
+
 /// Call arguments in the order the model gave them; a repeated name keeps its place and takes the last value.
 #[derive(Default)]
 pub(crate) struct Arguments(Vec<(String, String)>);

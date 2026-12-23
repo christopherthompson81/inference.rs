@@ -402,11 +402,13 @@ def deepseek(directory, encoder, wrapper):
     return cases
 
 
-def rendered(directory, **options):
-    """The published template as an encoder, for a tokenizer that turns arguments into objects."""
+def rendered(directory, name, **options):
+    """The published template as an encoder. Its replies must be the ones that the tests' own template writes."""
     from transformers.utils.chat_template_utils import render_jinja_template
 
-    template = (directory / "chat_template.jinja").read_text()
+    published = (directory / "chat_template.jinja").read_text()
+    own = (GOLDENS / f"{name}.jinja").read_text()
+    turn = "]~b]ai\n"
 
     def render(messages, thinking):
         messages = json.loads(json.dumps(messages))
@@ -414,12 +416,17 @@ def rendered(directory, **options):
             for item in reply.get("tool_calls", []):
                 function = item["function"]
                 function["arguments"] = json.loads(function["arguments"])
-        texts, _ = render_jinja_template(
-            [messages],
-            chat_template=template,
-            add_generation_prompt=messages[-1]["role"] == "user",
-            **(options[mode(thinking)] if options else {}),
-        )
+        is_prompt = messages[-1]["role"] == "user"
+        texts = [
+            render_jinja_template(
+                [messages],
+                chat_template=template,
+                add_generation_prompt=is_prompt,
+                **(options[mode(thinking)] if options else {}),
+            )[0][0]
+            for template in (published, own)
+        ]
+        assert is_prompt or texts[0].split(turn)[-1] == texts[1].split(turn)[-1], texts
         return texts[0]
 
     def mode(thinking):
@@ -491,10 +498,14 @@ def minimax_m2(directory):
     def read(reply):
         # the newlines around the parts are the template's
         reasoning, content, calls = engine(reply)
-        return (reasoning or "").strip("\n"), (content or "").strip("\n"), calls
+        content = (content or "").lstrip("\n")
+        content = content.removesuffix("\n") if calls else content
+        return (reasoning or "").strip("\n"), content, calls
 
     cases = []
-    for name, opened, reply, expected, _ in encoded(rendered(directory), "[e~[\n"):
+    for name, opened, reply, expected, _ in encoded(
+        rendered(directory, "minimax_m2"), "[e~[\n"
+    ):
         found = read(reply)
         # vLLM takes a bare `<invoke name=` in the text for a call, and any `</parameter>` for the end of a value
         if name.startswith("lookalikes"):
@@ -562,6 +573,7 @@ def minimax_m3(directory):
 
     render = rendered(
         directory,
+        "minimax_m3",
         thinking={"thinking_mode": "enabled"},
         chat={"thinking_mode": "disabled"},
     )

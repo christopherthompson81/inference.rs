@@ -24,12 +24,28 @@ struct Model {
     tokens: &'static [&'static str],
 }
 
-const MODELS: &[Model] = &[Model {
-    golden: "kimi_k3",
-    format: ToolCallFormat::KimiK3,
-    template: Some("inference-models-deepseek/src/prompts/kimi_k3.jinja"),
-    tokens: &["<|open|>", "<|close|>", "<|sep|>"],
-}];
+const DSML_TOKENS: &[&str] = &["｜DSML｜"];
+
+const MODELS: &[Model] = &[
+    Model {
+        golden: "kimi_k3",
+        format: ToolCallFormat::KimiK3,
+        template: Some("inference-models-deepseek/src/prompts/kimi_k3.jinja"),
+        tokens: &["<|open|>", "<|close|>", "<|sep|>"],
+    },
+    Model {
+        golden: "deepseek_v32",
+        format: ToolCallFormat::DeepSeekV32,
+        template: Some("inference-models-deepseek/src/prompts/deepseek_v32.jinja"),
+        tokens: DSML_TOKENS,
+    },
+    Model {
+        golden: "deepseek_v4",
+        format: ToolCallFormat::DeepSeekV4,
+        template: Some("inference-models-deepseek/src/prompts/deepseek_v4.jinja"),
+        tokens: DSML_TOKENS,
+    },
+];
 
 #[derive(inference_json::FromJson)]
 struct Golden {
