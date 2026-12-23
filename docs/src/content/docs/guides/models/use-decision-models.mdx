@@ -48,7 +48,7 @@ inference serve --format gguf -m <repo or folder> -f <file>.gguf
 
 `lfm2-d1-omni` (LiquidAI's d1-omni, an LFM2 encoder read both ways under a laya-style head) loads as a decision model of its own, not a chat model. Its prompt is cut to the budgets llama.cpp uses: the question and each option to a share of the options' budget, the state to what the 16384-token context leaves. With its projector it also reads images or an audio clip (below).
 
-`granite-switch` (IBM's Granite Switch) is a Granite chat model with several LoRA adapters in its own weights, each switched on by a control token: every token after `<|decision|>` runs the decision adapter, which the `systemone` template opens the question with. The same model chats through its base weights, or through another adapter when the prompt holds that adapter's control token (`<|guardian-core|>` in the 8B). It takes no runtime LoRA adapters (`--lora`) and no tensor parallelism.
+`granite-switch` (IBM's Granite Switch) is a Granite chat model with several LoRA adapters in its own weights, each switched on by a control token: every token after `<|decision|>` runs the decision adapter, which the `systemone` template opens the question with. The same model chats through its base weights, or through another adapter when the prompt holds that adapter's control token (`<|guardian-core|>` in the 8B), which a chat template or a raw completion prompt can write and the text of a message cannot. It takes no runtime LoRA adapters (`--lora`) and no tensor parallelism.
 
 ### Images and audio
 

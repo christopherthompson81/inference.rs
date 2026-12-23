@@ -140,7 +140,12 @@ Variables available at render time:
 - `enable_thinking`: resolved thinking toggle; defaults to true when the request specifies neither control.
 - `reasoning_effort`, `reasoning_strength`: the same explicit `off`, `low`, `medium`, `high`, or `xhigh` value. Both are undefined when effort is omitted.
 - `tools` and `builtin_tools`: present only when the request carries tool schemas.
+- `token_break`: writes nothing, and the text before it is tokenized apart from the text after it, for models whose own encoder does so.
 
 The functions `raise_exception(msg)` and `strftime_now(fmt)` and the `tojson` filter (with `indent`, `separators` and `sort_keys`) are available, matching Hugging Face's template environment. Each entry of a message's `tool_calls` has `function.arguments` as an object, and a template that names `function.argument_literals` also gets a list of `key`, `type` and `text` with every argument as the client spelled it. For model-specific tokens and role markers, the model's Hugging Face page is authoritative.
+
+### Control tokens in message text
+
+Only the template writes control tokens. Text from the conversation (message contents, reasoning, names, tool schemas, tool call arguments and tool results) that spells one, such as `<|im_end|>` or `</think>`, is encoded as ordinary text, so a user, a tool result or a fetched page cannot end a turn or forge a message. A template still sees the text as it is and can split it at `</think>`. When a template does something to the text that the engine cannot follow, a request whose text spells a control token is refused. To write control tokens yourself, send the whole prompt to `/v1/completions`, which encodes it as given, or use a template that writes them. DeepSeek-OCR's task tokens (`<|grounding|>`, `<|ref|>`, `<|/ref|>`) are taken from messages, since its instructions are written with them.
 
 Multimodal models need templates that handle non-text content parts, usually via placeholder tokens like `<|image|>` or `<|audio|>`; most multimodal repos ship theirs in `processor_config.json` or `chat_template.json`, which inference.rs picks up automatically.
