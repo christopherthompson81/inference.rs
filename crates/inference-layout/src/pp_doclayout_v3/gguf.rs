@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 
-use inference_tensor::nn::var_builder::SimpleBackend;
+use inference_tensor::nn::var_builder::{GgufTensors, SimpleBackend};
 use inference_tensor::nn::{Init, VarBuilder};
 use inference_tensor::quantized::{GgmlDType, QTensor, gguf_file};
 use inference_tensor::safetensors::MmapedSafetensors;
@@ -45,18 +45,18 @@ pub struct GgufCheckpoint {
 }
 
 /// Weights by HF name; a convolution kernel is restored from the (out, in * kh * kw) matrix it is stored as.
-struct GgufWeights(HashMap<String, Tensor>);
+struct GgufWeights(GgufTensors);
 
 impl SimpleBackend for GgufWeights {
     fn get(&self, s: Shape, name: &str, h: Init, dtype: DType, dev: &Device) -> Result<Tensor> {
         if let [out, kernel @ ..] = s.dims()
             && kernel.len() > 1
-            && let Some(t) = self.0.get(name)
+            && let Some(t) = self.0.0.get(name)
             && t.dims() == [*out, kernel.iter().product()]
         {
             return t.reshape(s)?.to_device(dev)?.to_dtype(dtype);
         }
-        SimpleBackend::get(&self.0, s, name, h, dtype, dev)
+        self.0.get(s, name, h, dtype, dev)
     }
 
     fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
@@ -64,7 +64,7 @@ impl SimpleBackend for GgufWeights {
     }
 
     fn contains_tensor(&self, name: &str) -> bool {
-        self.0.contains_key(name)
+        self.0.contains_tensor(name)
     }
 }
 
@@ -222,7 +222,7 @@ pub fn read_gguf<R: Read + Seek>(r: &mut R, device: &Device) -> Result<GgufCheck
         preprocessor_config: text(&format!("{arch}.{PREPROCESSOR_CONFIG_SUFFIX}"))?,
         architecture: arch,
         weights: VarBuilder::from_backend(
-            Box::new(GgufWeights(tensors)),
+            Box::new(GgufWeights(GgufTensors(tensors))),
             DType::F32,
             device.clone(),
         ),
@@ -329,13 +329,13 @@ mod tests {
     #[test]
     fn kernels_come_back_in_their_shape() -> Result<()> {
         let kernel = Tensor::arange(0f32, 24., &Device::Cpu)?.reshape((2, 3, 2, 2))?;
-        let weights = GgufWeights(HashMap::from([
+        let weights = GgufWeights(GgufTensors(HashMap::from([
             ("conv.weight".to_string(), kernel.flatten_from(1)?),
             (
                 "conv.bias".to_string(),
                 Tensor::zeros(2, DType::F32, &Device::Cpu)?,
             ),
-        ]));
+        ])));
         let vb = VarBuilder::from_backend(Box::new(weights), DType::F32, Device::Cpu);
         let restored = vb.get((2, 3, 2, 2), "conv.weight")?;
         assert_eq!(restored.dims(), [2, 3, 2, 2]);

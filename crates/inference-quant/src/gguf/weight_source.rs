@@ -2,7 +2,7 @@ use crate::PackFactor;
 use std::{collections::HashMap, sync::Arc};
 
 use inference_tensor::nn::{Linear, var_builder::SimpleBackend};
-use inference_tensor::quantized::{GgmlDType, QMatMul};
+use inference_tensor::quantized::{GgmlDType, QMatMul, gguf_file::same_but_for_unit_dims};
 use inference_tensor::{DType, Device, Error, Result, Shape, Tensor};
 
 use super::{
@@ -528,11 +528,15 @@ impl GgufWeightSource {
                 shape[*dim] *= tensors.len();
                 Tensor::stack(&tensors, dim + 1)?.reshape(Shape::from(shape))
             }
-            GgufTensorBinding::Transpose { input, dim1, dim2 } => self
-                .materialize_binding(input, device)?
-                .transpose(*dim1, *dim2),
+            GgufTensorBinding::Transpose { input, dim1, dim2 } => {
+                let tensor = self.materialize_binding(input, device)?;
+                let dims = at_least_rank(tensor.dims().to_vec(), dim1.max(dim2) + 1);
+                tensor.reshape(dims)?.transpose(*dim1, *dim2)
+            }
             GgufTensorBinding::Permute { input, dims } => {
-                self.materialize_binding(input, device)?.permute(&dims[..])
+                let tensor = self.materialize_binding(input, device)?;
+                let lifted = at_least_rank(tensor.dims().to_vec(), dims.len());
+                tensor.reshape(lifted)?.permute(&dims[..])
             }
             GgufTensorBinding::Reshape { input, dims } => self
                 .materialize_binding(input, device)?
@@ -643,13 +647,7 @@ impl GgufWeightSource {
         shard: Shard,
     ) -> Result<Arc<dyn QuantMethod>> {
         let info = self.archive.tensor_info(source_name)?;
-        let mut dims = info.shape().to_vec();
-        if dims.len() < 2 {
-            inference_tensor::bail!(
-                "native linear `{key}` resolves to rank-{} GGUF tensor `{source_name}`",
-                dims.len()
-            );
-        }
+        let mut dims = at_least_rank(info.shape().to_vec(), 2);
         let range = shard_range(shard, &dims)?;
         let weight = if let Some((dim, start, len)) = range {
             let shard_info = &self.archive.shards()[info.shard_index()];
@@ -666,10 +664,14 @@ impl GgufWeightSource {
                 dims: dims.clone(),
                 data: bytes.into(),
             }
-        } else if info.dtype().candle_dtype().is_err()
+        } else if dims.len() != info.shape().len()
+            || info.dtype().candle_dtype().is_err()
             || takes_expert_tiles(quant_type(info.dtype(), source_name)?, &dims, device)
         {
-            self.raw_tensor(source_name)?
+            PackedBinding {
+                dims: dims.clone(),
+                ..self.raw_tensor(source_name)?
+            }
         } else {
             let weight = self.archive.load_qtensor(source_name, device)?;
             let bias = self.load_bias(key, device, range, dims.len())?;
@@ -691,12 +693,7 @@ impl GgufWeightSource {
         let Some(mut packed) = self.materialize_packed_binding(binding)? else {
             return Ok(None);
         };
-        if packed.dims.len() < 2 {
-            inference_tensor::bail!(
-                "native linear `{key}` resolves to rank-{} transformed GGUF tensor",
-                packed.dims.len()
-            );
-        }
+        packed.dims = at_least_rank(packed.dims, 2);
         let range = shard_range(shard, &packed.dims)?;
         if let Some((dim, start, len)) = range {
             let (unit, unit_bytes) = packed.dtype.row_unit(packed.dims[packed.dims.len() - 1])?;
@@ -809,10 +806,7 @@ impl GgufWeightSource {
     ) -> Result<Arc<dyn QuantMethod>> {
         let mut weight = self.materialize_binding(binding, &Device::Cpu)?;
         if weight.rank() < 2 {
-            inference_tensor::bail!(
-                "native linear `{key}` resolves to rank-{} transformed GGUF tensor",
-                weight.rank()
-            );
+            weight = weight.unsqueeze(0)?;
         }
         let range = shard_range(shard, weight.dims())?;
         if let Some((dim, start, len)) = range {
@@ -1461,7 +1455,7 @@ impl SimpleBackend for GgufTensorBackend {
             .ok_or_else(|| Error::CannotFindTensor {
                 path: name.to_string(),
             })?;
-        if expected.as_slice() != shape.dims() {
+        if !same_but_for_unit_dims(expected, shape.dims()) {
             return Err(Error::UnexpectedShape {
                 msg: format!("shape mismatch for {name}"),
                 expected: shape,
@@ -1469,8 +1463,7 @@ impl SimpleBackend for GgufTensorBackend {
             }
             .bt());
         }
-        let tensor = self.get_unchecked(name, dtype, device)?;
-        Ok(tensor)
+        self.get_unchecked(name, dtype, device)?.reshape(shape)
     }
 
     fn get_unchecked(&self, name: &str, dtype: DType, device: &Device) -> Result<Tensor> {
@@ -1522,6 +1515,13 @@ fn validate_binding_storage(
         }
     }
     Ok(())
+}
+
+/// `dims` with ones in front up to `rank`: a one-row matrix can be stored as a bare vector.
+fn at_least_rank(mut dims: Vec<usize>, rank: usize) -> Vec<usize> {
+    let missing = rank.saturating_sub(dims.len());
+    dims.splice(0..0, std::iter::repeat_n(1, missing));
+    dims
 }
 
 fn infer_binding_shape(archive: &GgufArchive, binding: &GgufTensorBinding) -> Result<Vec<usize>> {
@@ -1629,18 +1629,13 @@ fn infer_binding_shape(archive: &GgufArchive, binding: &GgufTensorBinding) -> Re
             Ok(shape)
         }
         GgufTensorBinding::Transpose { input, dim1, dim2 } => {
-            let mut shape = infer_binding_shape(archive, input)?;
-            if *dim1 >= shape.len() || *dim2 >= shape.len() {
-                inference_tensor::bail!(
-                    "cannot transpose dimensions {dim1} and {dim2} of rank-{} GGUF binding",
-                    shape.len()
-                );
-            }
+            let shape = infer_binding_shape(archive, input)?;
+            let mut shape = at_least_rank(shape, dim1.max(dim2) + 1);
             shape.swap(*dim1, *dim2);
             Ok(shape)
         }
         GgufTensorBinding::Permute { input, dims } => {
-            let shape = infer_binding_shape(archive, input)?;
+            let shape = at_least_rank(infer_binding_shape(archive, input)?, dims.len());
             if dims.len() != shape.len() {
                 inference_tensor::bail!(
                     "GGUF permutation has {} dimensions for rank-{} binding",
@@ -1783,6 +1778,7 @@ mod tests {
 
     use super::*;
     use crate::MXFP4Layer;
+    use crate::gguf::archive::tests::{TestTensor, write_test_gguf};
 
     const OUT_DIM: usize = 4;
     const IN_DIM: usize = 64;
@@ -2748,6 +2744,94 @@ mod tests {
             scales.flatten_all()?.to_vec1::<u8>()?,
             expected_interleaved_scales
         );
+        Ok(())
+    }
+
+    // a size of 1 in front is lost where every entry has four dims: whoever asks for the shape gets it back
+    #[test]
+    fn unit_dims_come_back_in_the_shape_a_layer_asks_for() -> Result<()> {
+        let values = (0..64).map(|v| v as f32).collect::<Vec<_>>();
+        let q8 = [1u8; 34];
+        let stored: [(&'static str, &[u64]); 6] = [
+            ("vector", &[32]),
+            ("row", &[1, 32]),
+            ("column", &[32, 1]),
+            ("kernel", &[1, 3, 4, 2]),
+            ("one", &[1]),
+            ("row_q8.weight", &[1, 32]),
+        ];
+        let asked: [(&str, &[usize]); 7] = [
+            ("vector", &[32]),
+            ("row", &[1, 32]),
+            ("column", &[32, 1]),
+            ("kernel", &[1, 3, 4, 2]),
+            ("one", &[1]),
+            ("transposed", &[32, 1]),
+            ("permuted", &[3, 1, 4, 2]),
+        ];
+        let mut rows = Vec::new();
+        for in_full in [false, true] {
+            let tensors = stored
+                .iter()
+                .map(|&(name, shape)| {
+                    let quantized = name.ends_with(".weight");
+                    let count = shape.iter().product::<u64>() as usize;
+                    let padding = if in_full { 4 - shape.len() } else { 0 };
+                    TestTensor {
+                        name,
+                        shape: [&vec![1; padding][..], shape].concat(),
+                        dtype: if quantized { 8 } else { 0 },
+                        data: if quantized {
+                            q8.to_vec()
+                        } else {
+                            values[..count]
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .collect()
+                        },
+                        offset: None,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let file = write_test_gguf(&[], &tensors, 32);
+            let archive = Arc::new(GgufArchive::open_file(file.path())?);
+            let row = archive.tensor_info("row")?.shape();
+            assert_eq!(row, if in_full { &[32][..] } else { &[1, 32] });
+            assert_eq!(archive.tensor_info("vector")?.shape(), &[32]);
+            let mut bindings = GgufBindingMap::new();
+            for name in archive.tensors().keys() {
+                bindings.insert(name.clone(), GgufTensorBinding::tensor(name.clone()));
+            }
+            bindings.insert(
+                "transposed",
+                GgufTensorBinding::tensor("row").transpose(0, 1),
+            );
+            bindings.insert(
+                "permuted",
+                GgufTensorBinding::tensor("kernel").permute(vec![1, 0, 2, 3]),
+            );
+            let source = Arc::new(GgufWeightSource::new(archive, &bindings, DType::F32)?);
+            let vb = source.sharded_var_builder(Device::Cpu);
+            for (name, shape) in asked {
+                let got = vb.get(shape, name)?;
+                assert_eq!(got.dims(), shape, "{name}");
+                let count = got.elem_count();
+                assert_eq!(
+                    got.flatten_all()?.to_vec1::<f32>()?,
+                    values[..count],
+                    "{name}"
+                );
+            }
+            assert!(vb.get(&[2, 16][..], "row").is_err());
+            assert!(vb.get(&[4, 3, 2][..], "kernel").is_err());
+            let xs = Tensor::ones((1, 32), DType::F32, &Device::Cpu)?;
+            let layer = source
+                .load_linear("row_q8", &Device::Cpu, Shard::default())?
+                .expect("bound");
+            rows.push(layer.forward(&xs)?.to_vec2::<f32>()?);
+        }
+        assert_eq!((rows[0].len(), rows[0][0].len()), (1, 1));
+        assert_eq!(rows[0], rows[1]);
         Ok(())
     }
 

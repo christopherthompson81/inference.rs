@@ -13,7 +13,7 @@ use inference_tensor::{
     Device, Error, Result,
     quantized::{
         GgmlDType, QStorage, QTensor,
-        gguf_file::Value,
+        gguf_file::{Value, drop_padding_dims},
         k_quants::{
             BlockQ2K, BlockQ3K, BlockQ4_0, BlockQ4_1, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K,
             BlockQ6K, BlockQ8_0, BlockQ8_1, BlockQ8K,
@@ -1139,6 +1139,7 @@ impl ParsedShard {
                 offset,
             });
         }
+        drop_padding_dims(&mut tensors.iter_mut().map(|t| &mut t.shape).collect::<Vec<_>>());
 
         let header_end = reader.position();
         Ok(Self {

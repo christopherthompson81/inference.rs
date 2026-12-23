@@ -492,7 +492,8 @@ fn bind_vector(
         source,
         |source, shape| match shape {
             [width] if *width > 0 => Ok(GgufTensorBinding::tensor(source)),
-            [1, width, 1, 1] if *width > 0 => {
+            // llama-quantize loses the leading 1
+            [1, width, 1, 1] | [width, 1, 1] if *width > 0 => {
                 Ok(GgufTensorBinding::tensor(source).reshape(vec![*width]))
             }
             _ => bail!("GGUF tensor `{source}` must be a vector, found shape {shape:?}"),
@@ -572,6 +573,7 @@ mod tests {
                 *shape = vec![8];
             }
         }
+        set_shape(&mut tensors, "v.conv_stem.conv.bias", vec![8, 1, 1]);
         let inventory = inventory(&tensors);
         let bindings = build_gemma3n_bindings_from_inventory(&inventory, 4).unwrap();
 

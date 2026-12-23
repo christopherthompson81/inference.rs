@@ -38,6 +38,11 @@ const TRANSFORMERS_GOLDENS_DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/transformers_goldens"
 );
+pub(crate) const LLAMA_CPP_GOLDENS_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/llama_cpp_goldens"
+);
+const LLAMA_QUANTIZE_ENV: &str = "INFERENCE_UPDATE_LLAMA_QUANTIZE_GOLDENS";
 const TRANSFORMERS_REF_SCRIPT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/transformers_tiny_reference.py"
@@ -1220,6 +1225,27 @@ where
         )
     })?;
     Ok(serde_json::from_str(&contents)?)
+}
+
+/// `original` as llama.cpp's `llama-quantize` rewrites it with every tensor's type kept: the committed file, which a
+/// run with the program's path in [`LLAMA_QUANTIZE_ENV`] writes anew.
+pub(crate) fn llama_quantize_golden(
+    name: &str,
+    original: &Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    let golden = Path::new(LLAMA_CPP_GOLDENS_DIR).join(name);
+    if let Some(program) = std::env::var_os(LLAMA_QUANTIZE_ENV) {
+        let done = Command::new(program)
+            .args([original, &golden])
+            .args(["COPY", "1"])
+            .output()?;
+        anyhow::ensure!(
+            done.status.success(),
+            "llama-quantize failed: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+    Ok(golden)
 }
 
 pub(crate) fn run_transformers_reference<T: serde::de::DeserializeOwned>(

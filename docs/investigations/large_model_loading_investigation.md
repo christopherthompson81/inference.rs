@@ -281,3 +281,30 @@ Left out of our files: V3.2's MTP block, which llama.cpp's converter writes. Our
 MXFP4 experts (`layers.0.ffn.experts.0.w1.scale`), so V4 was converted from a checkpoint with them decoded.
 
 Implication: fixed; a test compares our converter's tensor names and score function with llama.cpp's files.
+
+# GGUFs with four dimensions for every tensor
+
+## Run 19 - 2026-12-23 08:44
+
+Question: what does the current llama-quantize write that we refuse, and which shapes can we still tell apart?
+
+Command: `llama-quantize <file> <out> COPY` (llama.cpp at 6e5718293) on the tiny GLM GGUF, on the tiny Kimi-VL
+projector and on a published OCR projector, then `test(/llama_quantize|unit_dims|written_in_full|round_trip/)`; a
+script over the tensor tables of the GGUFs kept here.
+
+Finding: every tensor has four dims, a vector `[1, 1, 1, 32]`. Without the fix all four new tests fail; with it the
+rewritten GLM file agrees with llama.cpp's logits as the original does, and the rewritten projector gives the same
+tokens and log-probabilities, bit for bit.
+
+Dead end: dropping leading ones from any tensor of four dims. Existing files hold real ones: Gemma 3n's
+`v.conv_stem.conv.bias` is `[1, 8, 1, 1]` in the tiny file, the parakeet encoder's depthwise kernels are `[1, 1, c,
+k]`, a SAM position table is `[1, 64, 64, 768]`. `gemma3n_mmproj_round_trips` caught it, and it was no matter of the
+test's expectation: the Gemma 3n binding refuses `[8, 1, 1]`, so a projector with the shape our writer gives it would
+have stopped loading. The ones are now dropped only when every tensor of the file has four dims.
+
+In a rewritten file a real size of 1 in front is lost for good. The loader gives a tensor back in the shape a layer
+asks for when the two differ by sizes of 1 only, a linear takes a bare vector as one row, and the Gemma 3n and
+parakeet bindings, which match on the shape, know the short forms.
+
+Implication: `llama-quantize` output loads for text and projector files. The rewritten Gemma 3n and parakeet shapes
+are tested on the bindings only, not by running those models.

@@ -703,13 +703,16 @@ fn jina_v3_config(
         );
     }
     let first = task_adapter_prefix(0);
-    // `[rank, hidden]`, as the converter slices each task's lora_A
-    let rank = archive
+    // `[rank, hidden]`, as the converter slices each task's lora_A; a rank of 1 can be stored as a bare vector
+    let rank = match archive
         .tensor_info(&format!("{first}blk.0.attn_qkv.weight.lora_a"))?
         .shape()
-        .first()
-        .copied()
-        .context("a jina-bert-v3 adapter has no `blk.0.attn_qkv.weight.lora_a`")?;
+    {
+        [_hidden] => 1,
+        dims => *dims
+            .first()
+            .context("a jina-bert-v3 adapter has no `blk.0.attn_qkv.weight.lora_a`")?,
+    };
     let alpha = archive
         .metadata()
         .get(&format!("{first}{LORA_ALPHA_KEY}"))

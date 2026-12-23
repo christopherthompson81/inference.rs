@@ -12,13 +12,11 @@ use inference_quant::GgufArchive;
 use crate::{
     deepseek_v4_tiny::build_tiny_deepseek_v4,
     deepseek_v32_tiny::build_tiny_v32,
-    tiny_harness::{assert_max_diff, convert_hf_to_gguf_tempdir},
+    tiny_harness::{
+        LLAMA_CPP_GOLDENS_DIR, assert_max_diff, convert_hf_to_gguf_tempdir, llama_quantize_golden,
+    },
 };
 
-const GOLDENS_DIR: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/llama_cpp_goldens"
-);
 const CPU_TOL: f32 = 5e-3;
 #[cfg(feature = "cuda")]
 const CUDA_TOL: f32 = 5e-3;
@@ -32,7 +30,7 @@ struct Golden {
 }
 
 async fn load(file: &str, device: Option<&str>, paged: bool) -> anyhow::Result<Model> {
-    let mut builder = GgufModelBuilder::new(GOLDENS_DIR, vec![format!("{file}.gguf")])
+    let mut builder = GgufModelBuilder::new(LLAMA_CPP_GOLDENS_DIR, vec![format!("{file}.gguf")])
         .with_dtype(ModelDType::F32);
     builder = match device {
         Some(device) => builder.with_device(device),
@@ -96,7 +94,7 @@ async fn check(
     tol: f32,
 ) -> anyhow::Result<()> {
     let golden: Golden = serde_json::from_str(&std::fs::read_to_string(format!(
-        "{GOLDENS_DIR}/{name}.json"
+        "{LLAMA_CPP_GOLDENS_DIR}/{name}.json"
     ))?)?;
     let model = load(file, device, paged).await?;
     let label = format!("{file} on {} paged={paged}", device.unwrap_or("cpu"));
@@ -172,6 +170,21 @@ async fn deepseek_v4_matches_llama_cpp() -> anyhow::Result<()> {
     check_everywhere("deepseek_v4", "deepseek_v4_bf16_experts").await
 }
 
+// llama-quantize writes four dims for every tensor, whatever its rank
+#[tokio::test]
+async fn a_file_llama_quantize_rewrote_loads_as_before() -> anyhow::Result<()> {
+    let name = "glm_moe_dsa";
+    let original = std::path::PathBuf::from(format!("{LLAMA_CPP_GOLDENS_DIR}/{name}.gguf"));
+    let rewritten = llama_quantize_golden(&format!("{name}_requantized.gguf"), &original)?;
+    let [before, after] = [&original, &rewritten].map(GgufArchive::open_file);
+    let (before, after) = (before?, after?);
+    assert_eq!(before.tensors().len(), after.tensors().len());
+    for (tensor, info) in before.tensors() {
+        assert_eq!(after.tensor_info(tensor)?.shape(), info.shape(), "{tensor}");
+    }
+    check_everywhere(name, &format!("{name}_requantized")).await
+}
+
 fn tensor_roles(archive: &GgufArchive) -> std::collections::BTreeSet<String> {
     archive
         .tensors()
@@ -192,7 +205,7 @@ fn our_converter_writes_the_names_llama_cpp_reads() -> anyhow::Result<()> {
     ] {
         let converted = convert_hf_to_gguf_tempdir(checkpoint.path(), "ours.gguf", "deepseek-v3")?;
         let ours = GgufArchive::open_file(converted.path().join("ours.gguf"))?;
-        let theirs = GgufArchive::open_file(format!("{GOLDENS_DIR}/{golden}.gguf"))?;
+        let theirs = GgufArchive::open_file(format!("{LLAMA_CPP_GOLDENS_DIR}/{golden}.gguf"))?;
         let known = tensor_roles(&theirs);
         let unknown: Vec<_> = tensor_roles(&ours).difference(&known).cloned().collect();
         anyhow::ensure!(unknown.is_empty(), "{golden}: llama.cpp has no {unknown:?}");

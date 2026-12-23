@@ -15,8 +15,8 @@ use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
 
 use crate::tiny_harness::{
-    MoonVitMmprojExportSpec, convert_hf_to_gguf, near_one as near_one_std, rand_tensor,
-    synthetic_image, trace, write_extended_tokenizer, write_moonvit_mmproj_gguf,
+    MoonVitMmprojExportSpec, convert_hf_to_gguf, llama_quantize_golden, near_one as near_one_std,
+    rand_tensor, synthetic_image, trace, write_extended_tokenizer, write_moonvit_mmproj_gguf,
 };
 
 const BASE_TOKENIZER: &str = concat!(
@@ -546,6 +546,44 @@ async fn kimi_vl_tiny_images_expand_cache_and_match_gguf() -> anyhow::Result<()>
         &trace(&gguf_resp),
         LOGPROB_TOL,
     );
+    Ok(())
+}
+
+// llama-quantize writes four dims for every tensor, whatever its rank
+#[tokio::test]
+async fn kimi_vl_mmproj_llama_quantize_rewrote_loads_as_before() -> anyhow::Result<()> {
+    let spec = TinySpec {
+        is_k25: false,
+        kv_lora_rank: 32,
+        qk_rope_head_dim: 16,
+        seed: 0x4B56_4C01,
+    };
+    let (hf_dir, tensors, config) = build_tiny_checkpoint(&spec)?;
+    let (gguf_dir, text_file, mmproj_file) =
+        export_text_and_mmproj_gguf(hf_dir.path(), &tensors, &config, false)?;
+    let rewritten = llama_quantize_golden(
+        "kimi_vl_mmproj_requantized.gguf",
+        &gguf_dir.path().join(&mmproj_file),
+    )?;
+    let rewritten_file = "requantized.gguf".to_string();
+    std::fs::copy(rewritten, gguf_dir.path().join(&rewritten_file))?;
+    let mut traces = Vec::new();
+    for mmproj in [mmproj_file, rewritten_file] {
+        let model =
+            GgufModelBuilder::new(gguf_dir.path().to_string_lossy(), vec![text_file.clone()])
+                .with_mmproj_files(vec![mmproj])
+                .with_tokenizer_json(hf_dir.path().join("tokenizer.json").to_string_lossy())
+                .with_dtype(ModelDType::F32)
+                .with_force_cpu()
+                .build()
+                .await?;
+        let images = vec![synthetic_image(16, 24, 1), synthetic_image(16, 16, 2)];
+        traces.push(trace(
+            &model.send_chat_request(image_request(images)).await?,
+        ));
+    }
+    assert_eq!(traces[0].len(), MAX_LEN);
+    assert_eq!(traces[0], traces[1]);
     Ok(())
 }
 

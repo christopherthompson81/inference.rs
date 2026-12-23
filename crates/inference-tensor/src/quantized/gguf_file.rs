@@ -19,7 +19,8 @@ const GGUF_MAX_ARRAY_ELEMENTS: u64 = 1 << 30;
 const INLINE_ARRAY_ELEMENTS: u64 = 1 << 20;
 // longer metadata arrays are data (vocabularies, embedded tables), not facts a summary reports
 const SUMMARY_ARRAY_ELEMENTS: u64 = 64;
-// past GGML_MAX_DIMS (4): ComfyUI-GGUF keeps a 3D conv at its 5-dim shape
+const GGML_MAX_DIMS: usize = 4;
+// past ggml's own limit: ComfyUI-GGUF keeps a 3D conv at its 5-dim shape
 const GGUF_MAX_TENSOR_DIMS: u32 = 8;
 // the version llama.cpp writes; 2 and 3 lay a little-endian file out alike
 const WRITTEN_VERSION: u32 = 3;
@@ -573,6 +574,28 @@ pub fn peek_architecture<R: std::io::Seek + std::io::Read>(
     }
 }
 
+/// Drops the leading ones ggml's writer pads with from a file's tensor shapes (outermost first).
+///
+/// It writes four dims for every tensor, so a vector of 32 is `[1, 1, 1, 32]`; other writers store each tensor's own
+/// rank, and those files are left alone. A real size of 1 in front is lost with the padding: readers that know the shape
+/// they want compare with [`same_but_for_unit_dims`].
+pub fn drop_padding_dims(shapes: &mut [&mut Vec<usize>]) {
+    if shapes.iter().any(|dims| dims.len() != GGML_MAX_DIMS) {
+        return;
+    }
+    for dims in shapes {
+        let padding = dims.iter().take_while(|&&dim| dim == 1).count();
+        dims.drain(..padding.min(GGML_MAX_DIMS - 1));
+    }
+}
+
+/// Whether two shapes hold the same values in the same order, sizes of 1 aside.
+pub fn same_but_for_unit_dims(a: &[usize], b: &[usize]) -> bool {
+    let sizes =
+        |dims: &[usize]| -> Vec<usize> { dims.iter().copied().filter(|&d| d != 1).collect() };
+    sizes(a) == sizes(b)
+}
+
 /// A tensor's entry in a GGUF's table, its dtype the raw GGML id (types this crate cannot run included).
 #[derive(Debug, Clone)]
 pub struct RawTensorInfo {
@@ -666,8 +689,7 @@ impl Header {
             metadata.insert(key, value);
         }
         let metadata_span = metadata_start..reader.stream_position()?;
-        let mut tensor_infos = HashMap::new();
-        let mut tensor_order = Vec::with_capacity(tensor_count as usize);
+        let mut entries = Vec::with_capacity(tensor_count as usize);
         for _idx in 0..tensor_count {
             let tensor_name = read_string(reader, &magic, file_size)?;
             let n_dimensions = reader.read_u32::<LittleEndian>()?;
@@ -693,16 +715,27 @@ impl Header {
             dimensions.reverse();
             let ggml_dtype = reader.read_u32::<LittleEndian>()?;
             let offset = reader.read_u64::<LittleEndian>()?;
-            tensor_order.push(tensor_name.clone());
-            tensor_infos.insert(
-                tensor_name,
-                RawTensorInfo {
-                    shape: crate::Shape::from(dimensions),
-                    offset,
-                    ggml_dtype,
-                },
-            );
+            entries.push((tensor_name, dimensions, ggml_dtype, offset));
         }
+        drop_padding_dims(
+            &mut entries
+                .iter_mut()
+                .map(|entry| &mut entry.1)
+                .collect::<Vec<_>>(),
+        );
+        let tensor_order = entries.iter().map(|entry| entry.0.clone()).collect();
+        let tensor_infos = entries
+            .into_iter()
+            .map(|(name, dims, ggml_dtype, offset)| {
+                let shape = crate::Shape::from(dims);
+                let info = RawTensorInfo {
+                    ggml_dtype,
+                    shape,
+                    offset,
+                };
+                (name, info)
+            })
+            .collect();
         let position = reader.stream_position()?;
         let alignment = match metadata.get("general.alignment") {
             Some(Value::U8(v)) => *v as u64,
@@ -946,6 +979,68 @@ mod tests {
         let full = Header::read(&mut file)?;
         assert_eq!(full.metadata["tokenizer.tokens"].to_vec()?.len(), 65);
         assert_eq!(full.tensor_data_offset, summary.tensor_data_offset);
+        Ok(())
+    }
+
+    fn read_back(shapes: &[(&str, &[usize])]) -> Result<HashMap<String, crate::Tensor>> {
+        let tensors = shapes
+            .iter()
+            .map(|(_, stored)| {
+                let t = crate::Tensor::zeros(*stored, crate::DType::F32, &Device::Cpu)?;
+                QTensor::quantize(&t, GgmlDType::F32)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let named = shapes.iter().map(|s| s.0).zip(&tensors).collect::<Vec<_>>();
+        let mut file = std::io::Cursor::new(Vec::new());
+        write(&mut file, &[], &named)?;
+        file.set_position(0);
+        let content = Content::read(&mut file)?;
+        shapes
+            .iter()
+            .map(|(name, _)| {
+                let t = content.tensor(&mut file, name, &Device::Cpu)?;
+                Ok((name.to_string(), t.dequantize(&Device::Cpu)?))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dims_written_in_full_read_as_the_tensors_own() -> Result<()> {
+        use crate::nn::{VarBuilder, var_builder::GgufTensors};
+        let stored: [(&str, &[usize]); 5] = [
+            ("vector", &[1, 1, 1, 6]),
+            ("matrix", &[1, 1, 2, 3]),
+            ("kernel", &[2, 1, 1, 3]),
+            ("bias", &[1, 2, 1, 1]),
+            ("one", &[1, 1, 1, 1]),
+        ];
+        let own_rank: [(&str, &[usize]); 5] = [
+            ("vector", &[6]),
+            ("matrix", &[2, 3]),
+            ("kernel", &[2, 1, 1, 3]),
+            ("bias", &[2, 1, 1]),
+            ("one", &[1]),
+        ];
+        let tensors = read_back(&stored)?;
+        for (name, dims) in own_rank {
+            assert_eq!(tensors[name].dims(), dims, "{name}");
+        }
+        let vb = VarBuilder::from_backend(
+            Box::new(GgufTensors(tensors)),
+            crate::DType::F32,
+            Device::Cpu,
+        );
+        for (name, dims) in stored {
+            assert_eq!(vb.get(dims, name)?.dims(), dims, "{name}");
+        }
+        assert!(vb.get((3, 2), "matrix").is_err());
+
+        let mixed: [(&str, &[usize]); 3] =
+            [("vector", &[6]), ("row", &[1, 6]), ("bias", &[1, 2, 1, 1])];
+        let tensors = read_back(&mixed)?;
+        for (name, dims) in mixed {
+            assert_eq!(tensors[name].dims(), dims, "{name}");
+        }
         Ok(())
     }
 
