@@ -64,7 +64,7 @@ const SPARSE_PROMPT: [u32; 14] = [11, 57, 203, 4, 98, 140, 33, 77, 19, 64, 222, 
 // Shorter than SPARSE_TOPK so prefill uses the dense fast path and decode crosses SPARSE_TOPK.
 const CROSSING_PROMPT: [u32; 4] = [11, 57, 203, 4];
 
-fn build_tiny_v32(index_topk: usize, yarn: bool) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn build_tiny_v32(index_topk: usize, yarn: bool) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {
         std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;

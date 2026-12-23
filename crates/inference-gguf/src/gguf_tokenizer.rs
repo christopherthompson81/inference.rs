@@ -744,7 +744,8 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: false,
             normalize_nfc: false,
         },
-        "deepseek-v3" | "hunyuan-dense" => BpePreTokenizerSpec {
+        // JoyAI-LLM is what DeepSeek V4's vocabulary hashes to
+        "deepseek-v3" | "hunyuan-dense" | "joyai-llm" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::DeepSeekV3,
             regexes: DEEPSEEK_V3_REGEXES,
             ignore_merges: false,
@@ -1834,6 +1835,13 @@ mod tests {
             ),
             (
                 "hunyuan-dense",
+                BpePreTokenizerKind::DeepSeekV3,
+                false,
+                false,
+                3,
+            ),
+            (
+                "joyai-llm",
                 BpePreTokenizerKind::DeepSeekV3,
                 false,
                 false,

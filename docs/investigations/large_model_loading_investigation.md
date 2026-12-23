@@ -194,3 +194,90 @@ unquantized MTP test passes on CUDA. Lending it only when `q_flat.layout().start
 
 Implication: not an FP8 or loading fault, and left as it is. The published GLM has equal head sizes too (256), but
 whether the full model takes this path was not checked.
+
+# DeepSeek V3.2, V4 and GLM-5 GGUFs (#549, #550)
+
+`scripts/llama_cpp_tiny_reference.py` builds a tiny checkpoint per architecture with the published config fields, tensor
+names and dtypes, converts it with llama.cpp's converter and records llama.cpp's CPU logits (llama.cpp at 6e5718293). The
+test is `crates/inference/tests/integration/llama_cpp_gguf_tiny.rs`.
+
+## Run 12 - 2026-12-23 07:56
+
+Question: which names do published files use?
+
+Command: the headers of a DeepSeek V3.2, a GLM-5, a GLM-5.2 and a DeepSeek V4 Flash GGUF, by HTTP range
+
+Finding: `blk.N.indexer.{k_norm,proj,attn_k,attn_q_b}` and `blk.N.exp_probs_b.bias` in all of them; V4 has
+`tokenizer.ggml.pre = joyai-llm` and `expert_gating_func = 4`. The metadata keys are those we read.
+
+Implication: our tables and converter are wrong, the metadata keys are right.
+
+## Run 13 - 2026-12-23 08:09
+
+Question: do we load what llama.cpp's converter writes?
+
+Command: `scripts/local_ci.sh --tests --cuda --filter='test(/^llama_cpp_gguf_tiny::/)'`
+
+Finding: no. V3.2 and GLM: `missing a tensor matching .indexer_k_norm.`; V4: ``pre-tokenizer `joyai-llm` is not
+supported``. With only the pre-tokenizer fixed V4 stops at `cannot find tensor ...mlp.gate.e_score_correction_bias`.
+With all names fixed the files load, but the prompt logits are off by 2.2 (V3.2), 1.1 (GLM) and 0.10 (V4).
+
+Implication: names fixed; the logits need a third engine.
+
+## Run 14 - 2026-12-23 08:12
+
+Question: who is wrong in V3.2 and GLM, llama.cpp or us?
+
+Command: the same checkpoint in transformers and llama.cpp, then the tokens each one's indexer picked
+
+Finding: transformers and llama.cpp differ too, by up to 2.9 and 4.8, and only when the top-k drops tokens. Two causes,
+both of the tiny model:
+- llama.cpp rounds the activations a BF16 weight multiplies to BF16 (1e-2 on every row; 1e-3 with F32 weights).
+- With 2 indexer heads the ReLU leaves many tokens with a score of exactly 0, and the engines break the tie differently.
+  With 8 heads V3.2 agrees to 2.5e-3; with 16 V3.2 agrees to 3.5e-3 and GLM to 2.9e-3.
+
+Suspected and ruled out: llama.cpp's shared `get_rope_params_indexer` is half-split where GLM's config asks for interleaved,
+but `src/models/glm-dsa.cpp` overrides it.
+
+Implication: neither engine is wrong. 8 heads, and the reference logits come from F32 weights. Ours then agrees: V3.2
+2.2e-3, GLM 3.2e-3 at most, on the CPU and CUDA, with and without paged attention.
+
+## Run 15 - 2026-12-23 08:13
+
+Question: V4 is off by 2.1 with the same settings. Is that our model?
+
+Command: transformers, llama.cpp and ours (from the GGUF and from the checkpoint) on 146 rows
+
+Finding: first read as a fault of ours, which was wrong. llama.cpp also quantizes the activations of MXFP4 experts to
+int8. With those experts widened to F32 all four agree on every row, to 4e-3. Dead end: widening the finished GGUF with
+`llama-quantize ... F32` leaves the routers (`ffn_gate_inp`) in BF16, enough to be off by 2.1 again, and the file has
+4 dimensions on every tensor, which our loader refuses (`expected: [32], got: [1, 1, 1, 32]`).
+
+Implication: the script widens the tensors itself. On the CPU V4 agrees to 2.8e-3.
+
+## Run 16 - 2026-12-23 08:17
+
+Question: V4 is still off by 2.1 on CUDA only. A fault, or our MXFP4 kernel, which quantizes activations to int8 too?
+
+Command: the same GGUF with the experts stored as BF16, which holds their values exactly
+
+Finding: 2.8e-3 on CUDA, with and without paged attention.
+
+Implication: it is the kernel's rounding. The MXFP4 file is compared on the CPU, the BF16 one on both. V4 with MXFP4
+experts on CUDA is therefore not checked against another engine.
+
+## Run 17 - 2026-12-23 08:20
+
+Question: does llama.cpp run what our converter writes, and does the sparse attention matter to these logits?
+
+Command: `scripts/llama_cpp_tiny_reference.py ... --cli target/debug/inference`; llama.cpp with top-k 256
+
+Finding: V3.2 and GLM run, with logits identical to those of llama.cpp's own file. V4 was refused: `loader currently expects
+sqrtsoftplus MoE scoring`. We wrote `expert_gating_func` 5; llama.cpp's value is 4. Our reader takes any unknown value as
+sqrtsoftplus, so our own round trip did not see it. With 4, V4's logits are identical too. Keeping every token moves the
+prompt logits by 2.9 to 4.0 (V3.2), 2.2 to 3.9 (GLM) and 0.9 to 2.7 (V4).
+
+Left out of our files: V3.2's MTP block, which llama.cpp's converter writes. Our converter does not read V4's published
+MXFP4 experts (`layers.0.ffn.experts.0.w1.scale`), so V4 was converted from a checkpoint with them decoded.
+
+Implication: fixed; a test compares our converter's tensor names and score function with llama.cpp's files.

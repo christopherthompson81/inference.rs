@@ -72,6 +72,7 @@ mod lfm2_bidirectional_tiny;
 mod lighton_ocr_tiny;
 mod llada_moe_tiny;
 mod llada_tiny;
+mod llama_cpp_gguf_tiny;
 mod llama_head_dim_tiny;
 mod llama_tiny;
 mod llava_tiny;
