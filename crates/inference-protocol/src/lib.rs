@@ -12,6 +12,8 @@ pub mod request;
 pub mod response;
 #[cfg(feature = "openai")]
 pub mod responses_types;
+mod template_source;
+pub mod text_origin;
 pub mod tools;
 
 pub use inference_mcp::{AgentPermission, CodeExecutionPermission, Function, Tool, ToolType};

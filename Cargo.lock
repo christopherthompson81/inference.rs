@@ -3271,6 +3271,7 @@ dependencies = [
 name = "inference-nn"
 version = "0.0.27"
 dependencies = [
+ "ahash",
  "akin",
  "anyhow",
  "candle-metal-kernels",
