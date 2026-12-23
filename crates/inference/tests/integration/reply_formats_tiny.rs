@@ -48,9 +48,9 @@ async fn load(dir: &Path) -> anyhow::Result<inference::Model> {
 fn request(tool_choice: &Value) -> Value {
     let tool = |name: &str| {
         // strict and closed, or a random model writes arguments without end
-        json!({ "type": "function", "function": { "name": name, "strict": true, "parameters": {
+        json!({ "type": "function", "function": { "name": name, "parameters": {
             "type": "object", "properties": {}, "additionalProperties": false,
-        } } })
+        }, "strict": true } })
     };
     json!({
         "model": "default",

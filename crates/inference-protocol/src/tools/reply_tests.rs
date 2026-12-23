@@ -609,7 +609,7 @@ fn a_strict_call_writes_its_arguments_in_the_schemas_order() {
     )
     .unwrap();
     let json = |arguments: &str| {
-        format!("<tool_call>\n{{\"name\": \"find\", \"arguments\": {{{arguments}}}}}\n</tool_call>")
+        format!("<tool_call>{{\"name\": \"find\", \"arguments\": {{{arguments}}}}}</tool_call>")
     };
     let atem = |arguments: &str| {
         format!(

@@ -393,7 +393,7 @@ internal static class Program
     private static void ToolsReachTheTemplateAsSent(string model)
     {
         const string tools = """[{"function": {"parameters": {"required": ["zone"], "properties": {"zone": {"type": "string"}, "area": {"examples": [1.0, 2], "type": "number"}}, "type": "object"}, "returns": {"type": "string"}, "name": "find_place"}, "cache_control": {"type": "ephemeral"}, "type": "function"}]""";
-        var template = Path.GetTempFileName();
+        var template = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".jinja");
         try
         {
             // Refuses the request with the tools it would have written, so the error carries the prompt's text.
