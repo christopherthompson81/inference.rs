@@ -362,6 +362,16 @@ impl MXFP4Layer {
             return Ok(Arc::new(Self::from_parts(blocks, scales, bias)));
         }
 
+        if device.is_vulkan() {
+            let weight_gpu = weight.to_device(device)?;
+            if let Some((blocks, scales)) =
+                inference_tensor::vulkan::mxfp4_quantize_layer(&weight_gpu)?
+            {
+                let bias = bias.map(|b| b.to_device(device)).transpose()?;
+                return Self::on_vulkan(blocks, scales, bias, &[n, k], device);
+            }
+        }
+
         // widened on the host: the device would dispatch a conversion only to read it back
         let weight_f32 = weight.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
 

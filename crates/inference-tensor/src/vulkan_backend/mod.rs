@@ -2776,6 +2776,52 @@ pub(crate) fn quantize_to_qtensor(
     Ok(Some(qt))
 }
 
+pub(crate) fn mxfp4_quantize_layer(weight: &Tensor) -> Result<Option<(Tensor, Tensor)>> {
+    let Ok((n, k)) = weight.dims2() else {
+        return Ok(None);
+    };
+    let Some(src_dtype) = quant_src_dtype(weight.dtype()) else {
+        return Ok(None);
+    };
+    if !weight.device().is_vulkan() || !weight.is_contiguous() || !k.is_multiple_of(32) {
+        return Ok(None);
+    }
+    let (src_buf, src_offset) = bound(weight, weight.dtype())?;
+    if src_offset != 0 {
+        return Ok(None);
+    }
+    let device = weight.device().as_vulkan_device()?.clone();
+    let total_blocks = n * (k / 32);
+    let blocks = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(total_blocks * 16))?),
+        device: device.clone(),
+        count: total_blocks * 16,
+        dtype: DType::U8,
+    };
+    let scales = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(total_blocks))?),
+        device: device.clone(),
+        count: total_blocks,
+        dtype: DType::U8,
+    };
+    device
+        .context
+        .record(|r| {
+            r.mxfp4_quantize(&inference_vulkan::Mxfp4Quantize {
+                src_dtype,
+                total_blocks,
+                src: &src_buf,
+                blocks: &blocks.buffer,
+                scales: &scales.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some((
+        tensor_of(blocks, &[n, k / 2]),
+        tensor_of(scales, &[n, k / 32]),
+    )))
+}
+
 pub(crate) fn bnb_dequantize(
     weight: &Tensor,
     absmax: &Tensor,

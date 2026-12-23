@@ -1,0 +1,92 @@
+#version 450
+// MXFP4Layer weight quantization on Vulkan (matching crates/inference-quant/src/mxfp4/mod.rs):
+// - 32-value blocks, E8M0 scale = clamp(floor(log2(max_abs / 6.0)) + 127, 0, 254), 127 for zero block.
+// - Interleaved nibble order: byte k holds element 2*k (low nibble) and 2*k + 1 (high nibble).
+// - Runs up to 4 blocks per thread so every thread owns whole uint32_t words in both blocks and scales.
+// Source dtype: 0 = F32, 1 = F16, 2 = BF16.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
+
+layout(local_size_x = 128) in;
+
+const uint SRC_F32  = 0u;
+const uint SRC_F16  = 1u;
+const uint SRC_BF16 = 2u;
+
+layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) writeonly buffer BlocksU32 { uint blocks_u32[]; };
+layout(std430, binding = 2) writeonly buffer ScalesU32 { uint scales_u32[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint total_blocks;
+    uint src_dtype;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+float read_val(uint idx) {
+    if (pc.src_dtype == SRC_BF16) return bf16_bits_to_f32(uint(x16[idx]));
+    if (pc.src_dtype == SRC_F16) return unpackHalf2x16(uint(x16[idx])).x;
+    return x32[idx];
+}
+
+uint quantize_to_fp4(float val) {
+    uint sign_bit = val < 0.0 ? 8u : 0u;
+    float av = abs(val);
+    uint n;
+    if (av < 0.25) n = 0u;
+    else if (av < 0.75) n = 1u;
+    else if (av < 1.25) n = 2u;
+    else if (av < 1.75) n = 3u;
+    else if (av < 2.5) n = 4u;
+    else if (av < 3.5) n = 5u;
+    else if (av < 5.0) n = 6u;
+    else n = 7u;
+    return n | sign_bit;
+}
+
+void main() {
+    uint group = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+    uint base_b = group * 4u;
+    if (base_b >= pc.total_blocks) return;
+
+    uint count = min(4u, pc.total_blocks - base_b);
+    uint scale_word = 0u;
+
+    for (uint s = 0u; s < count; ++s) {
+        uint b = base_b + s;
+        float v[32];
+        float max_abs = 0.0;
+        for (uint j = 0u; j < 32u; ++j) {
+            v[j] = read_val(b * 32u + j);
+            max_abs = max(max_abs, abs(v[j]));
+        }
+        uint scale;
+        if (max_abs == 0.0) {
+            scale = 127u;
+        } else {
+            int raw = int(floor(log2(max_abs / 6.0))) + 127;
+            scale = uint(clamp(raw, 0, 254));
+        }
+        scale_word |= scale << (s * 8u);
+
+        float scale_factor = exp2(float(int(scale) - 127));
+        float inv_scale = scale_factor != 0.0 ? 1.0 / scale_factor : 0.0;
+
+        // 32 values -> 16 bytes -> 4 uint32_t words
+        uint out_base = b * 4u;
+        for (uint w = 0u; w < 4u; ++w) {
+            uint word = 0u;
+            for (uint byte_i = 0u; byte_i < 4u; ++byte_i) {
+                uint e = w * 8u + byte_i * 2u;
+                uint lo = quantize_to_fp4(v[e] * inv_scale);
+                uint hi = quantize_to_fp4(v[e + 1u] * inv_scale);
+                word |= (lo | (hi << 4u)) << (byte_i * 8u);
+            }
+            blocks_u32[out_base + w] = word;
+        }
+    }
+    scales_u32[group] = scale_word;
+}

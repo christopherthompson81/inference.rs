@@ -130,7 +130,15 @@ pub fn run_hidream_quantize(options: HiDreamQuantizeOptions, global: GlobalOptio
 pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
     initialize_logging();
     let gpu = (!options.cpu || options.hessians.is_some())
-        .then(|| inference_tensor::Device::new_cuda(0).ok())
+        .then(|| {
+            inference_tensor::Device::new_cuda(0).ok().or_else(|| {
+                options
+                    .hessians
+                    .is_none()
+                    .then(|| inference_tensor::Device::new_vulkan(0).ok())
+                    .flatten()
+            })
+        })
         .flatten();
     // a checkpoint converted here, when no float GGUF is given
     let converted = match options.model.clone() {
