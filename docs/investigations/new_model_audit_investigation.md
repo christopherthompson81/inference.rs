@@ -96,3 +96,33 @@ The models in #592, #593 and #594 follow in Run 6.
 
 **Implies:** a parity test must be shown to fail with the wrong RoPE layout before it counts. Maple's file is small enough
 to run on every change to its loader.
+
+## Run 7 - 2026-12-23 07:34
+
+**Question:** do the over-large models of #1502 to #1516 have the same problems?
+
+**Command:** read-only reviews against published configs, tensor lists, headers and reference code; the items marked (c) were
+then checked by hand. No model was run.
+
+**Finding:** the model code mostly matches its references; the published files are what fails.
+
+| Model | Published checkpoint | Cause |
+| --- | --- | --- |
+| DeepSeek V4 | does not load | experts are FP4 packed in I8 with `.scale` tensors; we know `weight_scale` and `weight_scale_inv` (c) |
+| DeepSeek V3.2 | safetensors should run | `deepseek32` GGUFs: we require `indexer_k_norm`, llama.cpp writes `indexer.k_norm` (c) |
+| Kimi K2.5 | does not load | int4 `pack-quantized` experts are not a supported format (c) |
+| Kimi K3 | should load, chat is wrong | our default template uses K2's markers (c); the repo's encoder reportedly uses others |
+| Kimi-VL-A3B | should run | nothing found |
+| GLM-5, 5.1, 5.2 | should run | nothing found |
+| GLM-5.3, GLM-5.2-FP8 | does not load | `indexer.weights_proj` has no FP8 scale and is excluded under another name (c) |
+| GLM-5.3-Flash, GLM-4.xV, GLM-OCR | text and images should run | video is capped at 32 frames |
+| MiniMax M2 | does not load | the FP8 expert loader reads `gate_proj`, the checkpoint has `w1` (c) |
+| MiniMax M3 | does not load | `size` is a list in the preprocessor config (c); its vision attention is causal on CUDA (c) |
+| MiniMax Text-01, M1 | should load | the chat template indexes message content as a list |
+
+The DeepSeek V4 parity test of #1507 skips and passes unless `DSV4_PARITY_FIXTURE` is set (c), and neither the fixture nor
+its generator is committed, so its numbers cannot be reproduced from the repository.
+
+**Implies:** the tests use F32 weights, our own GGUF converter's output and a substitute chat template. A quantized
+checkpoint, llama.cpp's own tensor names and the shipped template each need a test built from the published files.
+GLM-OCR, GLM-4.6V-Flash and Kimi-VL-A3B are small enough to run for real.
