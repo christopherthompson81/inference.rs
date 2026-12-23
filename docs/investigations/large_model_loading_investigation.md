@@ -307,11 +307,12 @@ Finding: requests succeed, but the fourth token differs, 58 with MTP and 108 wit
 -3.3513, so it is a near tie that BF16 linears flip, and the CPU's own choice is the MTP one. Every drafted token's logprob
 is within 0.03 of the CPU's.
 
-Implication: the test scores the drafted tokens on the CPU instead of comparing two greedy decodes.
+Implication: the test scores the drafted tokens on the CPU instead of comparing two greedy decodes. Both
+tests fail with the old argument put back and pass without it.
 
 # GGUFs with four dimensions for every tensor
 
-## Run 19 - 2026-12-23 08:44
+## Run 20 - 2026-12-23 08:44
 
 Question: what does the current llama-quantize write that we refuse, and which shapes can we still tell apart?
 
@@ -335,4 +336,3 @@ parakeet bindings, which match on the shape, know the short forms.
 
 Implication: `llama-quantize` output loads for text and projector files. The rewritten Gemma 3n and parakeet shapes
 are tested on the bindings only, not by running those models.
-Both tests fail with the old argument put back and pass without it.
