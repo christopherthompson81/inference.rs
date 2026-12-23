@@ -78,4 +78,21 @@ least one decisive defect per issue then checked by hand. No model was run.
 
 **Implies:** the tests build synthetic weights under our own tensor names, so they cannot see a wrong name, config field or
 missing processor. A new model needs its published config and tensor list checked, and one run on a real checkpoint.
-The review of the models in #592 and #593 is not finished.
+The models in #592, #593 and #594 follow in Run 6.
+
+## Run 6 - 2026-12-23 07:15
+
+**Question:** do the text models of #592 and #593, and Maple, match their references?
+
+**Command:** the same review against the published configs and tensor lists, then
+`inference run --format gguf -m <Maple GGUF dir> -f <TQ1_0 file>.gguf -i "What is the capital of France? ..."`
+
+**Finding:** no; #592, #593 and #594 were reopened, 24 issues in all.
+
+- Maple stops at load, with and without paged attention: `model.layers.13.mlp.experts.0.gate_proj.weight` is missing.
+- SmallThinker, Spark 2.5, K2 Horizon, GroveMoE, Laguna, Kolibri-1 and PLaMo 1-3 read tensor names their checkpoints lack.
+- Arcee rotates adjacent pairs where transformers rotates halves. The review found the parity fixture too small to show it.
+- No forward-pass bug was found from safetensors in Trinity-Mini, Apertus, Nanbeige, InternLM 2/3, MiniCPM 4 or BitNet.
+
+**Implies:** a parity test must be shown to fail with the wrong RoPE layout before it counts. Maple's file is small enough
+to run on every change to its loader.
