@@ -11,7 +11,8 @@ inference.rs auto-detects the architecture from a repo's `config.json`. To check
 
 1. Open the model's `config.json` on Hugging Face and read the `architectures` field (e.g. `"Qwen3ForCausalLM"`, `"Gemma4ForConditionalGeneration"`).
 2. Find the matching row below. Each architecture covers every checkpoint that reports that class, including future fine-tunes and sizes, so the families and examples here are a sample, not the full list.
-3. If the architecture is not listed, check the [GGUF compatibility reference](/reference/gguf-support/) or [request model support](https://github.com/christopherthompson81/inference.rs/issues/new). Use `--arch` only when the checkpoint matches a known architecture.
+3. Some registered architectures are left out because they do not work with their published checkpoints yet; their issues are open.
+4. If the architecture is not listed, check the [GGUF compatibility reference](/reference/gguf-support/) or [request model support](https://github.com/christopherthompson81/inference.rs/issues/new). Use `--arch` only when the checkpoint matches a known architecture.
 
 ```bash
 inference run -m <model>     # interactive
@@ -38,10 +39,8 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Gemma2ForCausalLM` | Gemma 2 | <details><summary><code>google/gemma-2-9b-it</code></summary><code>inference run -m google/gemma-2-9b-it</code></details> |
 | `Starcoder2ForCausalLM` | Starcoder2 | <details><summary><code>bigcode/starcoder2-7b</code></summary><code>inference run -m bigcode/starcoder2-7b</code></details> |
 | `PhiMoEForCausalLM` | Phi-3.5-MoE | <details><summary><code>microsoft/Phi-3.5-MoE-instruct</code></summary><code>inference run -m microsoft/Phi-3.5-MoE-instruct</code></details> |
-| `BailingMoeV3ForCausalLM` | Ling 3.0 | <details><summary><code>inclusionAI/Ling-3.0-flash</code></summary><code>inference run -m inclusionAI/Ling-3.0-flash</code></details> |
 | `Dots3NoteForCausalLM` | dots3-note | <details><summary><code>dots-studio/dots3-note-prev</code></summary><code>inference run -m dots-studio/dots3-note-prev</code></details> |
 | `DeepseekV2ForCausalLM` | DeepSeek-V2 | <details><summary><code>deepseek-ai/DeepSeek-V2-Chat</code></summary><code>inference run -m deepseek-ai/DeepSeek-V2-Chat</code></details> |
-| `Mistral4ForCausalLM` | Mistral 4, Mistral Small 4 | <details><summary><code>mistralai/Mistral-Small-4-119B-2603</code></summary><code>inference run -m mistralai/Mistral-Small-4-119B-2603</code></details> |
 | `DeepseekV3ForCausalLM` | DeepSeek-V3, DeepSeek-R1 | <details><summary><code>deepseek-ai/DeepSeek-V3</code> (V3), <code>deepseek-ai/DeepSeek-R1</code> (R1)</summary><code>inference run -m deepseek-ai/DeepSeek-V3</code><br><code>inference run -m deepseek-ai/DeepSeek-R1</code></details> |
 | `DeepseekV32ForCausalLM` | DeepSeek-V3.2 | <details><summary><code>deepseek-ai/DeepSeek-V3.2-Exp</code></summary><code>inference run -m deepseek-ai/DeepSeek-V3.2-Exp</code></details> |
 | `DeepseekV4ForCausalLM` | DeepSeek-V4 | <details><summary><code>deepseek-ai/DeepSeek-V4-Flash</code> (DeepSeek-V4-Flash), <code>deepseek-ai/DeepSeek-V4-Pro</code> (DeepSeek-V4-Pro)</summary><code>inference run -m deepseek-ai/DeepSeek-V4-Flash</code><br><code>inference run -m deepseek-ai/DeepSeek-V4-Pro</code></details> |
@@ -76,8 +75,6 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `NemotronHPuzzleForCausalLM` | Nemotron-H | <details><summary><code>nvidia/NVIDIA-Nemotron-Labs-3-Puzzle-75B-A9B-BF16</code></summary><code>inference run -m nvidia/NVIDIA-Nemotron-Labs-3-Puzzle-75B-A9B-BF16</code></details> |
 | `HunYuanDenseV1ForCausalLM` | HunYuan | <details><summary><code>tencent/Hunyuan-7B-Instruct</code></summary><code>inference run -m tencent/Hunyuan-7B-Instruct</code></details> |
 | `HunYuanMoEV1ForCausalLM` | HunYuan MoE | <details><summary><code>tencent/Hunyuan-A13B-Instruct</code></summary><code>inference run -m tencent/Hunyuan-A13B-Instruct</code></details> |
-| `HYV3ForCausalLM` | Hy3 | <details><summary><code>tencent/Hy3</code></summary><code>inference run -m tencent/Hy3</code></details> |
-| `HYV4ForCausalLM` | Hy4 | <details><summary><code>tencent/Hy4-preview</code></summary><code>inference run -m tencent/Hy4-preview</code></details> |
 | `Qwen3NextForCausalLM` | Qwen3-Next, Qwen3-Coder-Next | <details><summary><code>Qwen/Qwen3-Next-80B-A3B-Instruct</code></summary><code>inference run -m Qwen/Qwen3-Next-80B-A3B-Instruct</code></details> |
 | `Qwen3_5ForCausalLM` | Qwen3.5 | No published example |
 | `Qwen3_5MoeForCausalLM` | Qwen3.5 MoE | No published example |
@@ -97,41 +94,26 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `MiniMaxText01ForCausalLM` | MiniMax-Text-01, MiniMax-M1 | <details><summary><code>MiniMaxAI/MiniMax-M1-40k</code></summary><code>inference run -m MiniMaxAI/MiniMax-M1-40k</code></details> |
 | `MiniMaxM2ForCausalLM` | MiniMax-M2 | <details><summary><code>MiniMaxAI/MiniMax-M2.5</code></summary><code>inference run -m MiniMaxAI/MiniMax-M2.5</code></details> |
 | `MiniMaxM3SparseForCausalLM` | MiniMax-M3 | <details><summary><code>MiniMaxAI/MiniMax-M3</code></summary><code>inference run -m MiniMaxAI/MiniMax-M3</code></details> |
-| `CohereForCausalLM` | Command R, Command R+ | <details><summary><code>CohereLabs/c4ai-command-r-v01</code> (Command R), <code>CohereLabs/c4ai-command-r-plus-08-2024</code> (Command R+)</summary><code>inference run -m CohereLabs/c4ai-command-r-v01</code><br><code>inference run -m CohereLabs/c4ai-command-r-plus-08-2024</code></details> |
+| `CohereForCausalLM` | Command R | <details><summary><code>CohereLabs/c4ai-command-r-v01</code></summary><code>inference run -m CohereLabs/c4ai-command-r-v01</code></details> |
 | `Cohere2ForCausalLM` | Command R7B, Command A | <details><summary><code>CohereLabs/c4ai-command-r7b-12-2024</code> (R7B), <code>CohereLabs/c4ai-command-a-03-2025</code> (Command A)</summary><code>inference run -m CohereLabs/c4ai-command-r7b-12-2024</code><br><code>inference run -m CohereLabs/c4ai-command-a-03-2025</code></details> |
 | `Cohere2MoeForCausalLM` | Cohere2 MoE, North-Mini-Code, Command A Plus | <details><summary><code>CohereLabs/North-Mini-Code-1.0</code> (North-Mini-Code), <code>CohereLabs/command-a-plus-05-2026-bf16</code> (Command A Plus)</summary><code>inference run -m CohereLabs/North-Mini-Code-1.0</code><br><code>inference run -m CohereLabs/command-a-plus-05-2026-bf16</code></details> |
 | `SeedOssForCausalLM` | Seed-OSS | <details><summary><code>ByteDance-Seed/Seed-OSS-36B-Instruct</code></summary><code>inference run -m ByteDance-Seed/Seed-OSS-36B-Instruct</code></details> |
 | `BailingMoeForCausalLM` | Ling 1.x | <details><summary><code>inclusionAI/Ling-lite-1.5</code></summary><code>inference run -m inclusionAI/Ling-lite-1.5</code></details> |
 | `BailingMoeV2ForCausalLM` | Ling 2.0 | <details><summary><code>inclusionAI/Ling-flash-2.0</code></summary><code>inference run -m inclusionAI/Ling-flash-2.0</code></details> |
 | `SarvamMoEForCausalLM` | Sarvam MoE | <details><summary><code>sarvamai/sarvam-30b</code></summary><code>inference run -m sarvamai/sarvam-30b</code></details> |
-| `Step3p5ForCausalLM` | Step-3.5-Flash | <details><summary><code>stepfun-ai/Step-3.5-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.5-Flash</code></details> |
-| `MiMoV2ForCausalLM` | MiMo-V2-Flash, MiMo-V2.5 | <details><summary><code>XiaomiMiMo/MiMo-V2-Flash</code> (MiMo-V2-Flash), <code>XiaomiMiMo/MiMo-V2.5</code> (MiMo-V2.5)</summary><code>inference run -m XiaomiMiMo/MiMo-V2-Flash</code><br><code>inference run -m XiaomiMiMo/MiMo-V2.5</code></details> |
 | `InternLM2ForCausalLM` | InternLM 2, InternLM 2.5 | <details><summary><code>internlm/internlm2_5-7b-chat</code></summary><code>inference run -m internlm/internlm2_5-7b-chat</code></details> |
 | `InternLM3ForCausalLM` | InternLM 3 | <details><summary><code>internlm/internlm3-8b-instruct</code></summary><code>inference run -m internlm/internlm3-8b-instruct</code></details> |
 | `LLaDAModelLM` | LLaDA | <details><summary><code>GSAI-ML/LLaDA-8B-Instruct</code></summary><code>inference run -m GSAI-ML/LLaDA-8B-Instruct</code></details> |
 | `ChameleonForCausalLM` | Chameleon | <details><summary><code>facebook/chameleon-7b</code></summary><code>inference run -m facebook/chameleon-7b</code></details> |
-| `ArceeForCausalLM` | Arcee AFM | <details><summary><code>arcee-ai/AFM-4.5B</code></summary><code>inference run -m arcee-ai/AFM-4.5B</code></details> |
 | `ApertusForCausalLM` | Apertus | <details><summary><code>swiss-ai/Apertus-8B-Instruct-2509</code></summary><code>inference run -m swiss-ai/Apertus-8B-Instruct-2509</code></details> |
 | `NanbeigeForCausalLM` | Nanbeige 4.2 | <details><summary><code>Nanbeige/Nanbeige4.2-3B</code></summary><code>inference run -m Nanbeige/Nanbeige4.2-3B</code></details> |
-| `Jais2ForCausalLM` | Jais 2 | <details><summary><code>inception42/Jais-2-8B-Chat</code></summary><code>inference run -m inception42/Jais-2-8B-Chat</code></details> |
-| `AfmoeForCausalLM` | AFMoE (Trinity), Laguna, Kolibri-1 | <details><summary><code>arcee-ai/Trinity-Mini</code> (Trinity-Mini), <code>poolside/Laguna-XS.2</code> (Laguna-XS.2), <code>Aleph-Alpha/Kolibri-1</code> (Kolibri-1)</summary><code>inference run -m arcee-ai/Trinity-Mini</code><br><code>inference run -m poolside/Laguna-XS.2</code><br><code>inference run -m Aleph-Alpha/Kolibri-1</code></details> |
-| `Spark2_5ForCausalLM` | Spark 2.5 | <details><summary><code>XHToken/Spark-X2.5-4B</code></summary><code>inference run -m XHToken/Spark-X2.5-4B</code></details> |
-| `SmallThinkerForCausalLM` | SmallThinker | <details><summary><code>Tiiny/SmallThinker-21BA3B-Instruct</code></summary><code>inference run -m Tiiny/SmallThinker-21BA3B-Instruct</code></details> |
-| `GroveMoeForCausalLM` | GroveMoE | <details><summary><code>inclusionAI/GroveMoE-Inst</code></summary><code>inference run -m inclusionAI/GroveMoE-Inst</code></details> |
-| `K2HorizonForCausalLM` | K2 Horizon | <details><summary><code>IFM/K2-Horizon-7B</code></summary><code>inference run -m IFM/K2-Horizon-7B</code></details> |
-| `PlamoForCausalLM` | PLaMo 1 | <details><summary><code>pfnet/plamo-13b</code></summary><code>inference run -m pfnet/plamo-13b</code></details> |
-| `Plamo2ForCausalLM` | PLaMo 2 | <details><summary><code>pfnet/plamo-2-1b</code></summary><code>inference run -m pfnet/plamo-2-1b</code></details> |
-| `Plamo3ForCausalLM` | PLaMo 3 | <details><summary><code>pfnet/plamo-3-nict-2b-base</code></summary><code>inference run -m pfnet/plamo-3-nict-2b-base</code></details> |
+| `AfmoeForCausalLM` | AFMoE (Trinity) | <details><summary><code>arcee-ai/Trinity-Mini</code></summary><code>inference run -m arcee-ai/Trinity-Mini</code></details> |
 | `JAISLMHeadModel` | Jais 1 | <details><summary><code>inception42/jais-family-590m</code></summary><code>inference run -m inception42/jais-family-590m</code></details> |
 | `BeamForCausalLM` | Beam | <details><summary><code>reflection/Beam-1.0-501B-A23B</code></summary><code>inference run -m reflection/Beam-1.0-501B-A23B</code></details> |
-| `MapleForCausalLM` | Maple | <details><summary><code>deepgrove/maple-preview</code></summary><code>inference run -m deepgrove/maple-preview</code></details> |
 | `BitnetForCausalLM` | BitNet b1.58 | <details><summary><code>microsoft/bitnet-b1.58-2B-4T</code></summary><code>inference run -m microsoft/bitnet-b1.58-2B-4T</code></details> |
 | `DreamModel` | Dream | <details><summary><code>Dream-org/Dream-v0-Instruct-7B</code></summary><code>inference run -m Dream-org/Dream-v0-Instruct-7B</code></details> |
-| `LLaDAMoEModel` | LLaDA-MoE | <details><summary><code>inclusionAI/LLaDA-MoE-7B-A1B-Instruct</code></summary><code>inference run -m inclusionAI/LLaDA-MoE-7B-A1B-Instruct</code></details> |
-| `RND1` | RND1 | <details><summary><code>radicalnumerics/RND1-Base-0910</code></summary><code>inference run -m radicalnumerics/RND1-Base-0910</code></details> |
 | `MiniCPMForCausalLM` | MiniCPM 1, MiniCPM 4 | <details><summary><code>openbmb/MiniCPM4.1-8B</code></summary><code>inference run -m openbmb/MiniCPM4.1-8B</code></details> |
 | `MiniCPM3ForCausalLM` | MiniCPM 3 | <details><summary><code>openbmb/MiniCPM3-4B</code></summary><code>inference run -m openbmb/MiniCPM3-4B</code></details> |
-| `T5ForConditionalGeneration` | T5, FLAN-T5, mT5, UMT5 | <details><summary><code>google/flan-t5-xl</code> (FLAN-T5), <code>google/mt5-base</code> (mT5), <code>google/umt5-xxl</code> (UMT5)</summary><code>inference run -m google/flan-t5-xl</code><br><code>inference run -m google/mt5-base</code><br><code>inference run -m google/umt5-xxl</code></details> |
 
 ## Multimodal models
 
@@ -139,34 +121,22 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 |---|---|---|
 | `Phi3VForCausalLM` | Phi-3.5-Vision | <details><summary><code>microsoft/Phi-3.5-vision-instruct</code></summary><code>inference run -m microsoft/Phi-3.5-vision-instruct</code></details> |
 | `Idefics2ForConditionalGeneration` | Idefics2 | <details><summary><code>HuggingFaceM4/idefics2-8b</code></summary><code>inference run -m HuggingFaceM4/idefics2-8b</code></details> |
-| `InternVLChatModel` | InternVL 2.5, InternVL 3, InternVL 3.5 | <details><summary><code>OpenGVLab/InternVL3_5-8B</code></summary><code>inference run -m OpenGVLab/InternVL3_5-8B</code></details> |
 | `LlavaNextForConditionalGeneration` | LLaVA-NeXT | <details><summary><code>llava-hf/llava-v1.6-mistral-7b-hf</code></summary><code>inference run -m llava-hf/llava-v1.6-mistral-7b-hf</code></details> |
 | `LlavaForConditionalGeneration` | LLaVA 1.5 | <details><summary><code>llava-hf/llava-1.5-7b-hf</code></summary><code>inference run -m llava-hf/llava-1.5-7b-hf</code></details> |
-| `BailingMoeV3VLForConditionalGeneration` | Ling 3.0 VL | <details><summary><code>inclusionAI/Ling-3.0-VL</code></summary><code>inference run -m inclusionAI/Ling-3.0-VL</code></details> |
 | `DeepseekOCRForCausalLM` | DeepSeek-OCR, DeepSeek-OCR-2, Unlimited-OCR | <details><summary><code>deepseek-ai/DeepSeek-OCR</code> (DeepSeek-OCR), <code>deepseek-ai/DeepSeek-OCR-2</code> (DeepSeek-OCR-2), <code>baidu/Unlimited-OCR</code> (Unlimited-OCR)</summary><code>inference run -m deepseek-ai/DeepSeek-OCR</code><br><code>inference run -m deepseek-ai/DeepSeek-OCR-2</code><br><code>inference run -m baidu/Unlimited-OCR</code></details> |
 | `Granite4VisionForConditionalGeneration` | Granite 4 Vision | <details><summary><code>ibm-granite/granite-vision-4.1-4b</code></summary><code>inference run -m ibm-granite/granite-vision-4.1-4b</code></details> |
 | `Nemotron3_5TranscribeForConditionalGeneration` | Nemotron 3.5 Transcribe | <details><summary><code>nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B</code></summary><code>inference run -m nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B</code></details> |
 | `NemotronH_Omni_Reasoning_V3` | Nemotron-H Omni (Nemotron 3.5 Bolt, Nemotron 3.5 Super VL, Nemotron 3 Nano Omni, Nemotron Nano 12B v2 VL) | <details><summary><code>nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16</code>, <code>nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF</code> (GGUF), <code>nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16</code>, <code>ggml-org/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF</code> (GGUF), <code>nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16</code></summary><code>inference run -m nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16</code><br><code>inference run -m nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF</code><br><code>inference run -m nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16</code><br><code>inference run -m ggml-org/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF</code><br><code>inference run -m nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16</code></details> |
 | `GraniteSpeechForConditionalGeneration` | Granite Speech, Granite Speech Plus | <details><summary><code>ibm-granite/granite-speech-4.1-2b</code></summary><code>inference run -m ibm-granite/granite-speech-4.1-2b</code></details> |
 | `Lfm2VlForConditionalGeneration` | LFM2-VL, LFM2.5-VL | <details><summary><code>LiquidAI/LFM2.5-VL-1.6B</code> (1.6B), <code>LiquidAI/LFM2.5-VL-450M</code> (450M)</summary><code>inference run -m LiquidAI/LFM2.5-VL-1.6B</code><br><code>inference run -m LiquidAI/LFM2.5-VL-450M</code></details> |
-| `Lfm2AudioForConditionalGeneration` | LFM2-Audio, LFM2.5-Audio | <details><summary><code>LiquidAI/LFM2.5-Audio-1.5B</code> (LFM2.5-Audio-1.5B), <code>LiquidAI/LFM2-Audio-1.5B</code> (LFM2-Audio-1.5B)</summary><code>inference run -m LiquidAI/LFM2.5-Audio-1.5B</code><br><code>inference run -m LiquidAI/LFM2-Audio-1.5B</code></details> |
 | `DeepseekV4ForCausalLM` | DeepSeek-V4 Vision | <details><summary><code>deepseek-ai/DeepSeek-V4-Flash-Vision-Exp</code></summary><code>inference run -m deepseek-ai/DeepSeek-V4-Flash-Vision-Exp</code></details> |
 | `KimiK3ForConditionalGeneration` | Kimi-K3 | <details><summary><code>moonshotai/Kimi-K3</code></summary><code>inference run -m moonshotai/Kimi-K3</code></details> |
 | `Inkling2LoopForConditionalGeneration` | Inkling 2 | <details><summary><code>thinkingmachines/Inkling-2-Mini</code></summary><code>inference run -m thinkingmachines/Inkling-2-Mini</code></details> |
 | `MllamaForConditionalGeneration` | Llama 3.2 Vision | <details><summary><code>meta-llama/Llama-3.2-11B-Vision-Instruct</code></summary><code>inference run -m meta-llama/Llama-3.2-11B-Vision-Instruct</code></details> |
-| `DotsOCRForCausalLM` | dots.ocr | <details><summary><code>dots-studio/dots.ocr</code></summary><code>inference run -m dots-studio/dots.ocr</code></details> |
 | `Qwen2VLForConditionalGeneration` | Qwen2-VL | <details><summary><code>Qwen/Qwen2-VL-7B-Instruct</code></summary><code>inference run -m Qwen/Qwen2-VL-7B-Instruct</code></details> |
 | `Idefics3ForConditionalGeneration` | Idefics3, SmolVLM | <details><summary><code>HuggingFaceM4/Idefics3-8B-Llama3</code></summary><code>inference run -m HuggingFaceM4/Idefics3-8B-Llama3</code></details> |
 | `MiniCPMO` | MiniCPM-o | <details><summary><code>openbmb/MiniCPM-o-2_6</code></summary><code>inference run -m openbmb/MiniCPM-o-2_6</code></details> |
-| `MiniCPMV4_6ForConditionalGeneration` | MiniCPM-V 4.6, MiniCPM-V 4.7, MiniCPM-OCR 1.0 | <details><summary><code>openbmb/MiniCPM-V-4.7-35B-A3B</code> (MiniCPM-V-4.7-35B-A3B), <code>openbmb/MiniCPM-V-4.7-1B</code> (MiniCPM-V-4.7-1B)</summary><code>inference run -m openbmb/MiniCPM-V-4.7-35B-A3B</code><br><code>inference run -m openbmb/MiniCPM-V-4.7-1B</code></details> |
-| `LightOnOCRForConditionalGeneration` | LightOnOCR | <details><summary><code>lightonai/LightOnOCR-2-1B</code>, <code>lightonai/LightOnOCR-3-4B</code></summary><code>inference run -m lightonai/LightOnOCR-2-1B</code><br><code>inference run -m lightonai/LightOnOCR-3-4B</code></details> |
-| `JanusForConditionalGeneration` | Janus Pro | <details><summary><code>deepseek-community/Janus-Pro-1B</code>, <code>deepseek-ai/Janus-Pro-7B</code></summary><code>inference run -m deepseek-community/Janus-Pro-1B</code><br><code>inference run -m deepseek-ai/Janus-Pro-7B</code></details> |
-| `Sarashina2VisionForCausalLM` | Sarashina2-Vision | <details><summary><code>sbintuitions/sarashina2.2-vision-3b</code></summary><code>inference run -m sbintuitions/sarashina2.2-vision-3b</code></details> |
-| `YoutuVLForConditionalGeneration` | Youtu-VL | <details><summary><code>tencent/Youtu-VL-4B-Instruct</code></summary><code>inference run -m tencent/Youtu-VL-4B-Instruct</code></details> |
-| `CogVLMForCausalLM` | CogVLM, CogVLM2 | <details><summary><code>zai-org/cogvlm-chat-hf</code> (CogVLM), <code>zai-org/cogvlm2-llama3-chat-19B</code> (CogVLM2)</summary><code>inference run -m zai-org/cogvlm-chat-hf</code><br><code>inference run -m zai-org/cogvlm2-llama3-chat-19B</code></details> |
-| `NEOChatModel` | SenseNova U1 | <details><summary><code>sensenova/SenseNova-U1.5-8B-MoT</code></summary><code>inference run -m sensenova/SenseNova-U1.5-8B-MoT</code></details> |
 | `Phi4MMForCausalLM` | Phi-4-multimodal | <details><summary><code>microsoft/Phi-4-multimodal-instruct</code></summary><code>inference run -m microsoft/Phi-4-multimodal-instruct</code></details> |
-| `Phi4ForCausalLMV` | Phi-4 Reasoning Vision | <details><summary><code>microsoft/Phi-4-reasoning-vision-15B</code></summary><code>inference run -m microsoft/Phi-4-reasoning-vision-15B</code></details> |
 | `Qwen2_5_VLForConditionalGeneration` | Qwen2.5-VL | <details><summary><code>Qwen/Qwen2.5-VL-7B-Instruct</code></summary><code>inference run -m Qwen/Qwen2.5-VL-7B-Instruct</code></details> |
 | `Qwen2_5OmniForConditionalGeneration` | Qwen2.5-Omni | <details><summary><code>Qwen/Qwen2.5-Omni-7B</code></summary><code>inference run -m Qwen/Qwen2.5-Omni-7B</code></details> |
 | `Exaone4_5_ForConditionalGeneration` | EXAONE 4.5 | <details><summary><code>LGAI-EXAONE/EXAONE-4.5-33B</code></summary><code>inference run -m LGAI-EXAONE/EXAONE-4.5-33B</code></details> |
@@ -192,7 +162,6 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `GlmAsrForConditionalGeneration` | GLM-ASR | <details><summary><code>zai-org/GLM-ASR-Nano-2512</code>, <code>concedo/GLM-ASR-Nano-2512-GGUF</code> (GGUF)</summary><code>inference run -m zai-org/GLM-ASR-Nano-2512</code><br><code>inference run -m concedo/GLM-ASR-Nano-2512-GGUF</code></details> |
 | `Gemma4ForConditionalGeneration` | Gemma 4 | <details><summary><code>google/gemma-4-E4B-it</code> (E4B), <code>google/gemma-4-26B-A4B-it</code> (26B-A4B MoE), <code>google/gemma-4-31B-it</code> (31B dense)</summary><code>inference run -m google/gemma-4-E4B-it</code><br><code>inference run -m google/gemma-4-26B-A4B-it</code><br><code>inference run -m google/gemma-4-31B-it</code></details> |
 | `MuseGlimmerForConditionalGeneration` | Muse Glimmer | <details><summary><code>meta-models/Muse-Glimmer-30B</code></summary><code>inference run -m meta-models/Muse-Glimmer-30B</code></details> |
-| `MuseSparkForConditionalGeneration` | Muse Spark | <details><summary><code>meta-models/Muse-Spark-Open-816B-A42B</code></summary><code>inference run -m meta-models/Muse-Spark-Open-816B-A42B</code></details> |
 | `DiffusionGemmaForBlockDiffusion` | DiffusionGemma | <details><summary><code>google/diffusiongemma-26B-A4B-it</code></summary><code>inference run -m google/diffusiongemma-26B-A4B-it</code></details> |
 | `PaddleOCRVLForConditionalGeneration` | PaddleOCR-VL 1.5, PaddleOCR-VL 1.6, PaddleOCR-VL 1.8 | <details><summary><code>PaddlePaddle/PaddleOCR-VL-1.8</code> (1.8), <code>PaddlePaddle/PaddleOCR-VL-1.6</code> (1.6), <code>PaddlePaddle/PaddleOCR-VL-1.5</code> (1.5)</summary><code>inference run -m PaddlePaddle/PaddleOCR-VL-1.8</code><br><code>inference run -m PaddlePaddle/PaddleOCR-VL-1.6</code><br><code>inference run -m PaddlePaddle/PaddleOCR-VL-1.5</code></details> |
 | `KimiVLForConditionalGeneration` | Kimi-VL | <details><summary><code>moonshotai/Kimi-VL-A3B-Instruct</code> (Instruct), <code>moonshotai/Kimi-VL-A3B-Thinking-2506</code> (Thinking)</summary><code>inference run -m moonshotai/Kimi-VL-A3B-Instruct</code><br><code>inference run -m moonshotai/Kimi-VL-A3B-Thinking-2506</code></details> |
@@ -201,10 +170,6 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Glm4vMoeForConditionalGeneration` | GLM-4.5V, GLM-4.6V | <details><summary><code>zai-org/GLM-4.5V</code> (4.5V), <code>zai-org/GLM-4.6V</code> (4.6V)</summary><code>inference run -m zai-org/GLM-4.5V</code><br><code>inference run -m zai-org/GLM-4.6V</code></details> |
 | `Glm5vForConditionalGeneration` | GLM-5V | <details><summary><code>baseten/GLM-5.2-Vision-FP8</code></summary><code>inference run -m baseten/GLM-5.2-Vision-FP8</code></details> |
 | `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | <details><summary><code>zai-org/GLM-5.3-Flash</code></summary><code>inference run -m zai-org/GLM-5.3-Flash</code></details> |
-| `Cohere2VisionForConditionalGeneration` | Command A Vision | <details><summary><code>CohereLabs/command-a-vision-07-2025</code></summary><code>inference run -m CohereLabs/command-a-vision-07-2025</code></details> |
-| `Step3p7ForConditionalGeneration` | Step-3.7-Flash | <details><summary><code>stepfun-ai/Step-3.7-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.7-Flash</code></details> |
-| `MiMoV2VLForConditionalGeneration` | MiMo-V2.5 VL, MiMo-V2.5 Omni | <details><summary><code>XiaomiMiMo/MiMo-V2.5</code></summary><code>inference run -m XiaomiMiMo/MiMo-V2.5</code></details> |
-| `HunYuanVLForConditionalGeneration` | HunyuanVL, HunyuanOCR | <details><summary><code>tencent/HunyuanOCR</code></summary><code>inference run -m tencent/HunyuanOCR</code></details> |
 | `MiniMaxM3SparseForConditionalGeneration` | MiniMax-M3 | <details><summary><code>MiniMaxAI/MiniMax-M3</code></summary><code>inference run -m MiniMaxAI/MiniMax-M3</code></details> |
 
 ## Image generation
@@ -223,9 +188,6 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Dia` | Dia | <details><summary><code>nari-labs/Dia-1.6B</code></summary><code>inference run -m nari-labs/Dia-1.6B</code></details> |
 | `Kokoro` | Kokoro | <details><summary><code>hexgrad/Kokoro-82M</code></summary><code>inference run -m hexgrad/Kokoro-82M</code></details> |
 | `Qwen3Tts` | Qwen3-TTS | <details><summary><code>Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice</code></summary><code>inference run -m Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice</code></details> |
-| `PocketTts` | Pocket TTS | <details><summary><code>kyutai/pocket-tts</code></summary><code>inference run -m kyutai/pocket-tts</code></details> |
-| `OmniVoice` | OmniVoice | <details><summary><code>k2-fsa/OmniVoice</code></summary><code>inference run -m k2-fsa/OmniVoice</code></details> |
-| `Chatterbox` | Chatterbox | <details><summary><code>ResembleAI/chatterbox</code></summary><code>inference run -m ResembleAI/chatterbox</code></details> |
 
 ## Transcription
 
@@ -242,14 +204,12 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 |---|---|---|
 | `Nemotron3` | Nemotron-3 Diarization (streaming Sortformer) | <details><summary><code>nvidia/Nemotron-3-Diarization</code></summary><code>inference run -m nvidia/Nemotron-3-Diarization</code></details> |
 | `Sortformer` | Streaming Sortformer v2 (`.nemo`) | <details><summary><code>nvidia/diar_streaming_sortformer_4spk-v2.1</code></summary><code>inference run -m nvidia/diar_streaming_sortformer_4spk-v2.1</code></details> |
-| `DiariZen` | DiariZen (WavLM-Conformer + WeSpeaker + VBx) | <details><summary><code>BUT-FIT/diarizen-wavlm-large-s80-md</code></summary><code>inference run -m BUT-FIT/diarizen-wavlm-large-s80-md</code></details> |
 
 ## Embedding
 
 | Architecture | Model families | Example |
 |---|---|---|
 | `Gemma3TextModel` | EmbeddingGemma | <details><summary><code>google/embeddinggemma-300m</code></summary><code>inference run -m google/embeddinggemma-300m</code></details> |
-| `EmbeddingGemma2Model` | EmbeddingGemma 2 | <details><summary><code>google/embeddinggemma-2</code></summary><code>inference run -m google/embeddinggemma-2</code></details> |
 | `Qwen3ForCausalLM` | Qwen3 Embedding, Jina Embeddings v5 | <details><summary><code>Qwen/Qwen3-Embedding-0.6B</code></summary><code>inference run -m Qwen/Qwen3-Embedding-0.6B</code></details> |
 | `BertModel` | BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT, Jina BERT v2 | <details><summary><code>sentence-transformers/all-MiniLM-L6-v2</code></summary><code>inference run -m sentence-transformers/all-MiniLM-L6-v2</code></details> |
 | `NomicBertModel` | Nomic Embed, Nomic Embed MoE | <details><summary><code>nomic-ai/nomic-embed-text-v1.5</code></summary><code>inference run -m nomic-ai/nomic-embed-text-v1.5</code></details> |
@@ -258,8 +218,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `LlamaBidirectionalModel` | EuroBERT, Llama bidirectional, Jina Embeddings v5 nano | <details><summary><code>nvidia/llama-embed-nemotron-8b</code></summary><code>inference run -m nvidia/llama-embed-nemotron-8b</code></details> |
 | `ModernBertDecisionModel` | Laya, Julia-1 | <details><summary><code>convaiinnovations/laya</code></summary><code>inference run -m convaiinnovations/laya</code></details> |
 | `Lfm2DecisionModel` | d1-omni | <details><summary><code>LiquidAI/d1-omni-600M-GGUF</code></summary><code>inference run -m LiquidAI/d1-omni-600M-GGUF</code></details> |
-| `Lfm2BidirectionalModel` | LFM2.5-Embedding, LFM2.5-ColBERT, LFM2.5-Encoder | <details><summary><code>LiquidAI/LFM2.5-Embedding-350M</code> (LFM2.5-Embedding-350M), <code>LiquidAI/LFM2.5-ColBERT-350M</code> (LFM2.5-ColBERT-350M), <code>LiquidAI/LFM2.5-Encoder-350M</code> (LFM2.5-Encoder-350M)</summary><code>inference run -m LiquidAI/LFM2.5-Embedding-350M</code><br><code>inference run -m LiquidAI/LFM2.5-ColBERT-350M</code><br><code>inference run -m LiquidAI/LFM2.5-Encoder-350M</code></details> |
-| `T5EncoderModel` | T5 Encoder, UMT5 Encoder | <details><summary><code>google/umt5-xxl</code></summary><code>inference run -m google/umt5-xxl</code></details> |
+| `T5EncoderModel` | T5 Encoder | <details><summary><code>google/t5-v1_1-xxl</code></summary><code>inference run -m google/t5-v1_1-xxl</code></details> |
 
 ## Format and quantization notes
 

@@ -41,6 +41,11 @@ macro_rules! ex {
 
 trait SupportedArch {
     fn arch_metadata(&self) -> ArchMetadata;
+
+    /// False for a model known not to work with its published checkpoint; the page leaves it out.
+    fn is_listed(&self) -> bool {
+        true
+    }
 }
 
 pub struct ArchMetadata {
@@ -50,6 +55,31 @@ pub struct ArchMetadata {
 }
 
 impl SupportedArch for NormalLoaderType {
+    fn is_listed(&self) -> bool {
+        !matches!(
+            self,
+            Self::Mistral4
+                | Self::BailingMoeV3
+                | Self::Hy3
+                | Self::Hy4
+                | Self::Step3p5
+                | Self::MimoV2
+                | Self::LladaMoe
+                | Self::Rnd1
+                | Self::Arcee
+                | Self::Jais2
+                | Self::Spark2_5
+                | Self::SmallThinker
+                | Self::GroveMoe
+                | Self::K2Horizon
+                | Self::Plamo
+                | Self::Plamo2
+                | Self::Plamo3
+                | Self::Maple
+                | Self::T5
+        )
+    }
+
     fn arch_metadata(&self) -> ArchMetadata {
         let m = &[Text][..];
         match self {
@@ -461,12 +491,9 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("MiniMaxAI/MiniMax-M3")],
             },
             Self::Cohere => ArchMetadata {
-                families: &["Command R", "Command R+"],
+                families: &["Command R"],
                 modalities: m,
-                examples: &[
-                    ex!("CohereLabs/c4ai-command-r-v01", "Command R"),
-                    ex!("CohereLabs/c4ai-command-r-plus-08-2024", "Command R+"),
-                ],
+                examples: &[ex!("CohereLabs/c4ai-command-r-v01")],
             },
             Self::Cohere2 => ArchMetadata {
                 families: &["Command R7B", "Command A"],
@@ -573,13 +600,9 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("inception42/Jais-2-8B-Chat")],
             },
             Self::Afmoe => ArchMetadata {
-                families: &["AFMoE (Trinity)", "Laguna", "Kolibri-1"],
+                families: &["AFMoE (Trinity)"],
                 modalities: m,
-                examples: &[
-                    ex!("arcee-ai/Trinity-Mini", "Trinity-Mini"),
-                    ex!("poolside/Laguna-XS.2", "Laguna-XS.2"),
-                    ex!("Aleph-Alpha/Kolibri-1", "Kolibri-1"),
-                ],
+                examples: &[ex!("arcee-ai/Trinity-Mini")],
             },
             Self::Spark2_5 => ArchMetadata {
                 families: &["Spark 2.5"],
@@ -660,6 +683,29 @@ impl SupportedArch for NormalLoaderType {
 }
 
 impl SupportedArch for MultimodalLoaderType {
+    fn is_listed(&self) -> bool {
+        !matches!(
+            self,
+            Self::BailingMoeV3Vl
+                | Self::Lfm2Audio
+                | Self::DotsOcr
+                | Self::InternVl
+                | Self::JanusPro
+                | Self::LightOnOcr
+                | Self::Sarashina2Vision
+                | Self::YoutuVl
+                | Self::CogVlm
+                | Self::SenseNovaU1
+                | Self::MiniCpmV
+                | Self::Phi4Vision
+                | Self::MuseSpark
+                | Self::Cohere2Vision
+                | Self::Step3p7
+                | Self::MimoV2Mm
+                | Self::HunYuanVL
+        )
+    }
+
     fn arch_metadata(&self) -> ArchMetadata {
         match self {
             Self::Phi3V => ArchMetadata {
@@ -1090,6 +1136,10 @@ impl SupportedArch for MultimodalLoaderType {
 }
 
 impl SupportedArch for EmbeddingLoaderType {
+    fn is_listed(&self) -> bool {
+        !matches!(self, Self::EmbeddingGemma2 | Self::Lfm2Bidirectional)
+    }
+
     fn arch_metadata(&self) -> ArchMetadata {
         match self {
             Self::EmbeddingGemma => ArchMetadata {
@@ -1159,9 +1209,9 @@ impl SupportedArch for EmbeddingLoaderType {
                 ],
             },
             Self::T5Encoder => ArchMetadata {
-                families: &["T5 Encoder", "UMT5 Encoder"],
+                families: &["T5 Encoder"],
                 modalities: &[Embedding],
-                examples: &[ex!("google/umt5-xxl")],
+                examples: &[ex!("google/t5-v1_1-xxl")],
             },
         }
     }
@@ -1239,6 +1289,10 @@ impl SupportedArch for TranscriptionLoaderType {
 }
 
 impl SupportedArch for DiarizationLoaderType {
+    fn is_listed(&self) -> bool {
+        !matches!(self, Self::DiariZen)
+    }
+
     fn arch_metadata(&self) -> ArchMetadata {
         match self {
             Self::Nemotron3 => ArchMetadata {
@@ -1261,6 +1315,10 @@ impl SupportedArch for DiarizationLoaderType {
 }
 
 impl SupportedArch for SpeechLoaderType {
+    fn is_listed(&self) -> bool {
+        !matches!(self, Self::PocketTts | Self::OmniVoice | Self::Chatterbox)
+    }
+
     fn arch_metadata(&self) -> ArchMetadata {
         match self {
             Self::Dia => ArchMetadata {
@@ -1310,7 +1368,8 @@ inference.rs auto-detects the architecture from a repo's `config.json`. To check
 
 1. Open the model's `config.json` on Hugging Face and read the `architectures` field (e.g. `"Qwen3ForCausalLM"`, `"Gemma4ForConditionalGeneration"`).
 2. Find the matching row below. Each architecture covers every checkpoint that reports that class, including future fine-tunes and sizes, so the families and examples here are a sample, not the full list.
-3. If the architecture is not listed, check the [GGUF compatibility reference](/reference/gguf-support/) or [request model support](https://github.com/christopherthompson81/inference.rs/issues/new). Use `--arch` only when the checkpoint matches a known architecture.
+3. Some registered architectures are left out because they do not work with their published checkpoints yet; their issues are open.
+4. If the architecture is not listed, check the [GGUF compatibility reference](/reference/gguf-support/) or [request model support](https://github.com/christopherthompson81/inference.rs/issues/new). Use `--arch` only when the checkpoint matches a known architecture.
 
 ```bash
 inference run -m <model>     # interactive
@@ -1387,6 +1446,10 @@ fn simple_table(md: &mut String, rows: impl Iterator<Item = (String, ArchMetadat
     md.push('\n');
 }
 
+fn listed<T: IntoEnumIterator + SupportedArch>() -> impl Iterator<Item = T> {
+    T::iter().filter(SupportedArch::is_listed)
+}
+
 fn variant_name<T: std::fmt::Debug>(v: &T) -> String {
     format!("{v:?}")
 }
@@ -1399,43 +1462,44 @@ pub fn render_supported_models_markdown() -> String {
     md.push_str("## Text models\n\n");
     simple_table(
         &mut md,
-        NormalLoaderType::iter().map(|t| (t.causal_lm_name().to_string(), t.arch_metadata())),
+        listed::<NormalLoaderType>().map(|t| (t.causal_lm_name().to_string(), t.arch_metadata())),
     );
 
     md.push_str("## Multimodal models\n\n");
     simple_table(
         &mut md,
-        MultimodalLoaderType::iter().map(|t| (t.causal_lm_name().to_string(), t.arch_metadata())),
+        listed::<MultimodalLoaderType>()
+            .map(|t| (t.causal_lm_name().to_string(), t.arch_metadata())),
     );
 
     md.push_str("## Image generation\n\n");
     simple_table(
         &mut md,
-        DiffusionLoaderType::iter().map(|t| (variant_name(&t), t.arch_metadata())),
+        listed::<DiffusionLoaderType>().map(|t| (variant_name(&t), t.arch_metadata())),
     );
 
     md.push_str("## Speech\n\n");
     simple_table(
         &mut md,
-        SpeechLoaderType::iter().map(|t| (variant_name(&t), t.arch_metadata())),
+        listed::<SpeechLoaderType>().map(|t| (variant_name(&t), t.arch_metadata())),
     );
 
     md.push_str("## Transcription\n\n");
     simple_table(
         &mut md,
-        TranscriptionLoaderType::iter().map(|t| (variant_name(&t), t.arch_metadata())),
+        listed::<TranscriptionLoaderType>().map(|t| (variant_name(&t), t.arch_metadata())),
     );
 
     md.push_str("## Diarization\n\n");
     simple_table(
         &mut md,
-        DiarizationLoaderType::iter().map(|t| (variant_name(&t), t.arch_metadata())),
+        listed::<DiarizationLoaderType>().map(|t| (variant_name(&t), t.arch_metadata())),
     );
 
     md.push_str("## Embedding\n\n");
     simple_table(
         &mut md,
-        EmbeddingLoaderType::iter().map(|t| (t.config_arch().to_string(), t.arch_metadata())),
+        listed::<EmbeddingLoaderType>().map(|t| (t.config_arch().to_string(), t.arch_metadata())),
     );
 
     md.push_str(FOOTER);
