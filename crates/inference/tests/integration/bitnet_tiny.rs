@@ -98,6 +98,8 @@ fn bitnet_tiny_forward() {
         )
         .unwrap();
     run_forward(model.as_ref(), vocab, 4, &device);
+    // the layers append to their own cache, so a paged scheduler would feed them stale prompts
+    assert!(!BitNetLoader.supports_paged_attention(&cfg).unwrap());
     assert_eq!(
         NormalLoaderType::from_causal_lm_name("BitnetForCausalLM").unwrap(),
         NormalLoaderType::BitNet

@@ -30,7 +30,7 @@ impl MultimodalModelLoader for CogVlmLoader {
     }
 
     fn supports_paged_attention(&self, _config: &str) -> bool {
-        true
+        false
     }
 
     fn modalities(&self, _config: &str) -> Result<Modalities> {
