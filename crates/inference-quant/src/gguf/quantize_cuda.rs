@@ -26,6 +26,9 @@ const QK_MXFP4: usize = 32;
 const BLOCK_MXFP4: usize = 17;
 const QK_NVFP4: usize = 64;
 const BLOCK_NVFP4: usize = 36;
+const QK_TQ: usize = 256;
+const BLOCK_TQ1_0: usize = 54;
+const BLOCK_TQ2_0: usize = 66;
 const BLOCK_IQ2_K: usize = 76;
 const BLOCK_IQ2_KS: usize = 70;
 const BLOCK_IQ2_KL: usize = 86;
@@ -116,6 +119,12 @@ inference_tensor::kernel_library! {
             rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
             row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
         fn launch_nvfp4_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_tq1_0_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
+            rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
+            row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_tq2_0_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
             rows: i64, cols: i32, weights: *mut f32, terms: *mut f32, scales: *mut f32, shifted: *mut u8,
             row_d: *mut f32, out: *mut u8, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
         fn launch_q8_0_quantize(source: *const u8, dtype: i32, x: *mut f32, imatrix: *const f32, rows_per_imatrix: i64,
@@ -358,6 +367,8 @@ fn kernels(ty: GgufType, cols: usize) -> Option<(Launch, usize, usize)> {
             cols / QK_NVFP4 * BLOCK_NVFP4,
             QK_NVFP4,
         ),
+        GgufType::Tq1_0 => (launch_tq1_0_quantize, cols / QK_TQ * BLOCK_TQ1_0, QK_TQ),
+        GgufType::Tq2_0 => (launch_tq2_0_quantize, cols / QK_TQ * BLOCK_TQ2_0, QK_TQ),
         GgufType::Q8_0 => (
             launch_q8_0_quantize,
             cols / Q8_0_BLOCK * BLOCK_Q8_0,
@@ -2256,6 +2267,45 @@ mod tests {
         Ok(())
     }
 
+    fn tq_types_match_the_cpu() -> Result<()> {
+        use inference_tensor::quantized::tq::{quantize_tq1_0, quantize_tq2_0};
+        let Device::Cuda(dev) = Device::new_cuda(0)? else {
+            unreachable!("a CUDA device")
+        };
+        let (rows, cols) = (4usize, 512usize);
+        let mut raw: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32 * 0.19).sin()) * 2.0)
+            .collect();
+        raw[cols..2 * cols].fill(0.0);
+        let src_bytes = bytes(&raw);
+        for (ty, blk_bytes) in [
+            (GgufType::Tq1_0, BLOCK_TQ1_0),
+            (GgufType::Tq2_0, BLOCK_TQ2_0),
+        ] {
+            assert!(can_quantize(ty), "{ty:?}");
+            let mut expected = Vec::with_capacity(rows * (cols / QK_TQ) * blk_bytes);
+            for blk in raw.as_chunks::<QK_TQ>().0 {
+                match ty {
+                    GgufType::Tq1_0 => {
+                        let b = quantize_tq1_0(blk);
+                        expected.extend_from_slice(&b.qs);
+                        expected.extend_from_slice(&b.qh);
+                        expected.extend_from_slice(&b.d.to_le_bytes());
+                    }
+                    GgufType::Tq2_0 => {
+                        let b = quantize_tq2_0(blk);
+                        expected.extend_from_slice(&b.qs);
+                        expected.extend_from_slice(&b.d.to_le_bytes());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let got = quantize_rows(&dev, ty, cols, GGML_F32, &src_bytes, None, 1)?;
+            assert_eq!(got, expected, "{ty:?} CUDA mismatch vs CPU tq.rs");
+        }
+        Ok(())
+    }
+
     inference_tensor::gpu_cases!(
         cuda_cases,
         [
@@ -2268,7 +2318,8 @@ mod tests {
             mxfp4_layer_matches_the_cpu,
             grid_types_match_the_cpu,
             kt_types_match_the_cpu,
-            isq_cuda_quantize_matches_ik_llama
+            isq_cuda_quantize_matches_ik_llama,
+            tq_types_match_the_cpu
         ]
     );
 }
