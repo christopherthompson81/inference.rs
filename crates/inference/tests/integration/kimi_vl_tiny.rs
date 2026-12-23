@@ -15,8 +15,10 @@ use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
 
 use crate::tiny_harness::{
-    MoonVitMmprojExportSpec, convert_hf_to_gguf, llama_quantize_golden, near_one as near_one_std,
-    rand_tensor, synthetic_image, trace, write_extended_tokenizer, write_moonvit_mmproj_gguf,
+    MoonVitMmprojExportSpec, ReferenceLogits, assert_matches_reference_logits, convert_hf_to_gguf,
+    llama_quantize_golden, near_one as near_one_std, rand_tensor, run_transformers_reference,
+    synthetic_image, trace, transformers_golden, write_extended_tokenizer,
+    write_moonvit_mmproj_gguf,
 };
 
 const BASE_TOKENIZER: &str = concat!(
@@ -51,7 +53,7 @@ const V_MERGE: usize = 2;
 
 const T_HIDDEN: usize = 64;
 const T_INTER: usize = 128;
-const T_MOE_INTER: usize = 48;
+const T_MOE_INTER: usize = 64;
 const T_LAYERS: usize = 2;
 const T_HEADS: usize = 2;
 const T_EXPERTS: usize = 4;
@@ -66,6 +68,20 @@ const LOGPROB_TOL: f32 = 5e-3;
 const CUDA_LOGPROB_TOL: f32 = 1e-2;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
+
+const INT4_GROUP: usize = 32;
+const INT4_PER_WORD: usize = 8;
+const INT4_HALF_RANGE: f32 = 7.5;
+const INT4_PROMPT: [u32; 12] = [11, 57, 203, 4, 98, 140, 33, 77, 19, 64, 222, 5];
+const INT4_DECODE_STEPS: usize = 6;
+const INT4_TOL: f32 = 3e-2;
+#[cfg(feature = "cuda")]
+const INT4_CUDA_TOL: f32 = 1e-1;
+#[cfg(feature = "vulkan")]
+const INT4_VULKAN_TOL: f32 = 1e-1;
+const INT4_DECODED_TOL: f32 = 1e-4;
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+const INT4_DECODED_GPU_TOL: f32 = 5e-3;
 
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
     near_one_std(rng, shape, 0.05)
@@ -89,6 +105,177 @@ struct TinySpec {
     kv_lora_rank: usize,
     qk_rope_head_dim: usize,
     seed: u64,
+}
+
+/// The published K2.5 and K2.6 `quantization_config`, which sits in the text config.
+fn int4_quantization_config() -> serde_json::Value {
+    serde_json::json!({
+        "config_groups": {
+            "group_0": {
+                "input_activations": null,
+                "output_activations": null,
+                "targets": ["Linear"],
+                "weights": {
+                    "actorder": null,
+                    "block_structure": null,
+                    "dynamic": false,
+                    "group_size": 32,
+                    "num_bits": 4,
+                    "observer": "minmax",
+                    "observer_kwargs": {},
+                    "strategy": "group",
+                    "symmetric": true,
+                    "type": "int"
+                }
+            }
+        },
+        "format": "pack-quantized",
+        "ignore": [
+            "re:.*self_attn.*",
+            "re:.*shared_experts.*",
+            "re:.*mlp\\.(gate|up|gate_up|down)_proj.*",
+            "re:.*lm_head.*",
+            "re:vision_tower.*",
+            "re:mm_projector.*"
+        ],
+        "kv_cache_scheme": null,
+        "quant_method": "compressed-tensors",
+        "quantization_status": "compressed"
+    })
+}
+
+/// A weight as compressed-tensors' `pack-quantized` int4 stores it: 8 codes `q + 8` to an I32, the first in the low
+/// bits, and a BF16 scale to each 32 values; with them the values this leaves.
+fn pack_int4(weight: &Tensor) -> anyhow::Result<([(&'static str, Tensor); 3], Tensor)> {
+    let cpu = &inference_tensor::Device::Cpu;
+    let (rows, cols) = weight.dims2()?;
+    let values = weight.flatten_all()?.to_vec1::<f32>()?;
+    let scales = values
+        .as_chunks::<INT4_GROUP>()
+        .0
+        .iter()
+        .map(|group| group.iter().fold(0f32, |m, v| m.max(v.abs())) / INT4_HALF_RANGE)
+        .collect::<Vec<_>>();
+    let scales = Tensor::from_vec(scales, (rows, cols / INT4_GROUP), cpu)?
+        .to_dtype(inference_tensor::DType::BF16)?;
+    let rounded = scales
+        .to_dtype(inference_tensor::DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let mut decoded = Vec::with_capacity(values.len());
+    let words = values
+        .as_chunks::<INT4_PER_WORD>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let scale = rounded[i * INT4_PER_WORD / INT4_GROUP];
+            let codes = chunk.map(|v| (v / scale).round_ties_even().clamp(-8.0, 7.0));
+            decoded.extend(codes.map(|q| q * scale));
+            let word = codes.iter().rev();
+            word.fold(0u32, |word, q| word << 4 | (q + 8.0) as u32) as i32
+        })
+        .collect::<Vec<_>>();
+    let packed = [
+        (
+            "weight_packed",
+            Tensor::from_vec(words, (rows, cols / INT4_PER_WORD), cpu)?,
+        ),
+        ("weight_scale", scales),
+        (
+            "weight_shape",
+            Tensor::from_vec(vec![rows as i32, cols as i32], 2, cpu)?,
+        ),
+    ];
+    Ok((packed, Tensor::from_vec(decoded, (rows, cols), cpu)?))
+}
+
+/// The published K2.5: its config's keys, tensor names, dtypes and quantization, with small sizes; or, `decoded`, the
+/// same values with none.
+fn build_tiny_k25_int4(decoded: bool) -> anyhow::Result<tempfile::TempDir> {
+    let spec = TinySpec {
+        is_k25: true,
+        kv_lora_rank: 32,
+        qk_rope_head_dim: 16,
+        seed: 0x4B32_3504,
+    };
+    let (dir, tensors, mut config) = build_tiny_checkpoint(&spec)?;
+    let vision = config["vision_config"].take();
+    config["vision_config"] = serde_json::json!({
+        "init_pos_emb_height": V_POS_SIDE,
+        "init_pos_emb_time": 4,
+        "init_pos_emb_width": V_POS_SIDE,
+        "merge_kernel_size": [V_MERGE, V_MERGE],
+        "merge_type": "sd2_tpool",
+        "mm_hidden_size": V_HIDDEN,
+        "mm_projector_type": "patchmerger",
+        "patch_size": V_PATCH,
+        "pos_emb_type": "divided_fixed",
+        "projector_hidden_act": "gelu",
+        "projector_ln_eps": vision["projector_ln_eps"],
+        "text_hidden_size": T_HIDDEN,
+        "video_attn_type": "spatial_temporal",
+        "vt_hidden_size": V_HIDDEN,
+        "vt_intermediate_size": V_INTER,
+        "vt_num_attention_heads": V_HEADS,
+        "vt_num_hidden_layers": V_LAYERS
+    });
+    config["dtype"] = "bfloat16".into();
+    config["use_unified_vision_chunk"] = true.into();
+    config["video_placeholder"] = "<|kimi_k25_video_placeholder|>".into();
+    let text = &mut config["text_config"];
+    text["model_type"] = "kimi_k2".into();
+    text["rope_theta"] = 50000.0.into();
+    text["rope_scaling"] = serde_json::json!({
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "factor": 64.0,
+        "mscale": 1.0,
+        "mscale_all_dim": 1.0,
+        "original_max_position_embeddings": 4096,
+        "type": "yarn"
+    });
+    text["num_nextn_predict_layers"] = 0.into();
+    if !decoded {
+        text["quantization_config"] = int4_quantization_config();
+    }
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+
+    let mut stored = HashMap::new();
+    for (name, tensor) in tensors {
+        if name.contains(".mlp.experts.") {
+            let module = name.strip_suffix("weight").expect("experts hold weights");
+            let (packed, values) = pack_int4(&tensor)?;
+            if decoded {
+                stored.insert(name, values);
+                continue;
+            }
+            for (part, tensor) in packed {
+                stored.insert(format!("{module}{part}"), tensor);
+            }
+        } else if name.ends_with("e_score_correction_bias") {
+            stored.insert(name, tensor);
+        } else {
+            stored.insert(name, tensor.to_dtype(inference_tensor::DType::BF16)?);
+        }
+    }
+    inference_tensor::safetensors::save(&stored, dir.path().join("model.safetensors"))?;
+    Ok(dir)
+}
+
+fn k25_int4_reference(dir: &Path) -> anyhow::Result<ReferenceLogits> {
+    transformers_golden("kimi_k25_int4", || {
+        run_transformers_reference(
+            "pack_quantized",
+            &serde_json::json!({
+                "ckpt_dir": dir.to_string_lossy(),
+                "config": "text_config",
+                "prefix": "language_model.",
+                "prompt": INT4_PROMPT,
+                "decode_steps": INT4_DECODE_STEPS,
+            }),
+        )
+    })
 }
 
 fn build_tiny_checkpoint(
@@ -741,4 +928,70 @@ async fn kimi_vl_and_k25_tiny_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn kimi_k25_int4_experts_match_transformers() -> anyhow::Result<()> {
+    // the reference's cache is F32, ours F16 by default
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let dir = build_tiny_k25_int4(false)?;
+    let reference = k25_int4_reference(dir.path())?;
+    for paged in [false, true] {
+        let label = format!("kimi_k25 int4 cpu paged={paged}");
+        let model = build_hf_cpu(dir.path(), paged).await?;
+        assert_matches_reference_logits(&label, &model, &INT4_PROMPT, &reference, INT4_TOL).await?;
+    }
+    // Q4_0's kernels round activations to int8; without that the two engines agree far closer
+    let dir = build_tiny_k25_int4(true)?;
+    let model = build_hf_cpu(dir.path(), true).await?;
+    let label = "kimi_k25 int4 decoded";
+    let tol = INT4_DECODED_TOL;
+    assert_matches_reference_logits(label, &model, &INT4_PROMPT, &reference, tol).await?;
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+async fn k25_int4_matches_on(device: &str, packed_tol: f32) -> anyhow::Result<()> {
+    let reference = k25_int4_reference(build_tiny_k25_int4(false)?.path())?;
+    // the last keeps the experts in host memory, most of them cached on the device
+    for (decoded, paged, cached, tol) in [
+        (true, true, None, INT4_DECODED_GPU_TOL),
+        (false, false, None, packed_tol),
+        (false, true, None, packed_tol),
+        (false, true, Some(T_EXPERTS - 1), packed_tol),
+    ] {
+        let dir = build_tiny_k25_int4(decoded)?;
+        let label =
+            format!("kimi_k25 int4 {device} decoded={decoded} paged={paged} cached={cached:?}");
+        let mut builder = MultimodalModelBuilder::new(dir.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_device(device);
+        if paged {
+            builder = builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+        }
+        if let Some(experts) = cached {
+            builder = builder.with_moe_expert_cache(experts);
+        }
+        let model = builder.build().await?;
+        assert_matches_reference_logits(&label, &model, &INT4_PROMPT, &reference, tol).await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn kimi_k25_int4_experts_cuda_match_transformers() -> anyhow::Result<()> {
+    if inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    k25_int4_matches_on("cuda:0", INT4_CUDA_TOL).await
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn kimi_k25_int4_experts_vulkan_match_transformers() -> anyhow::Result<()> {
+    if inference_tensor::Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    k25_int4_matches_on("vulkan:0", INT4_VULKAN_TOL).await
 }

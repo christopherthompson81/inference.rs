@@ -432,3 +432,67 @@ string keep it, and 7 render neither.
 
 Implication: a template that mentions a part's text is tried with a string, and gets lists only when the string is lost
 and the list is not.
+
+# Packed int4 experts (Kimi K2.5 and K2.6)
+
+## Run 40 - 2026-12-23 09:19
+
+Question: does the published layout fail on a tiny copy, and how? The copy has the published config keys, tensor names,
+types and `quantization_config` (`pack-quantized`: `weight_packed` I32, `weight_scale` BF16, `weight_shape`).
+
+Command: `scripts/local_ci.sh --tests --filter='test(/kimi_k25_int4_experts_match/)'` with the new branch disabled
+
+Finding: `Failed to parse Kimi-K2.5 config: ... compressed-tensors config contains no supported FP8, NVFP4, MXFP4, or
+int4 groups`: refused before any weight is read.
+
+Which of our formats holds the values? The code is `q + 8` in four bits, first value in the low nibble, one scale to 32
+values, value `q * scale`. MXFP4 and NVFP4 have no 5, 7 or -8. GGUF's Q4_0 has the same codes and groups and a scale in
+F16, so a BF16 scale has to be exact in F16. Read by range, 24 random expert scale tensors of each repo (11,010,048
+values each): 0.0021 to 0.0356, none negative or zero, all exact in F16.
+
+Implication: Q4_0, whose kernels every backend has, holds the sampled weights without loss. The other scales are not
+read; the loader checks each and refuses one that is not exact.
+
+## Run 41 - 2026-12-23 09:29
+
+Question: do the experts as Q4_0 match transformers, and what is left of the difference?
+
+Command: `scripts/local_ci.sh --tests --cuda --filter='test(/kimi_k25_int4|packed_int4/)'`, 12 prompt positions and 6
+cached steps against transformers' DeepSeek V3 on the weights decoded to F32. The script's decoder gives what
+compressed-tensors 0.17 gives on random codes, bit for bit.
+
+Finding, largest differences:
+
+| | same values unpacked | packed |
+| --- | --- | --- |
+| CPU | 5.7e-5 | 1.8e-2 |
+| CUDA | 7.0e-4 | 7.0e-2 |
+| CUDA, 3 of 4 experts cached | | 1.8e-2 |
+
+Swapped nibbles: 2.96. Inverted scale: 3.40. Gate and up swapped: 0.79. All fail.
+
+Implication: the packed experts cost far more than the engines' other differences. Run 42 looks for the cause.
+
+## Run 42 - 2026-12-23 09:41
+
+Question: is that the int8 activations of the Q4_0 kernels, or a fault? DeepSeek V4's MXFP4 experts raised the same
+question in Run 16.
+
+Command: `four_bit_kernels_differ_from_exact_products_by_int8_activations_alone`: the kernels against exact products,
+once with the activations as they are and once rounded to int8 by groups of 32
+
+Finding, relative errors:
+
+| kernel | int8 activations | exact activations |
+| --- | --- | --- |
+| Q4_0, one row / 33 rows / experts | 1.7e-7 / 3.9e-7 / 1.0e-7 | 5.7e-3 / 5.4e-3 / 1.2e-2 |
+| MXFP4, one row / 33 rows / experts | 7.6e-8 / 3.7e-7 / 7.7e-8 | 4.8e-3 / 5.5e-3 / 1.1e-2 |
+
+Dead ends: with the step in full precision the errors are 2e-4, and 3e-3 to 6e-3 for the experts, whose hidden values
+are rounded a second time; that is the F16 the blocks keep the step in, not BF16 hidden values as first guessed.
+MXFP4's prompt kernel alone keeps a full step.
+
+On the CPU, Q4_0 over one row is at 1.5e-7 from the int8 product, but MXFP4 and Q4_0 over 33 rows are 5.4e-3 away, as
+far as exact products are: they do not round.
+
+Implication: both formats' kernels are right, and int8 activations are the whole difference on CUDA.

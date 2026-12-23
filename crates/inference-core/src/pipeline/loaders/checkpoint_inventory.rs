@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use inference_quant::safetensors::MmapedSafetensors;
 use inference_tensor::DType;
 use safetensors::{tensor::Dtype as SafeDtype, tensor::TensorView};
 
@@ -22,6 +23,8 @@ const HOST_EXPERT_TENSOR: &str = ".trellis";
 // an NVFP4 expert's second level (ModelOpt's, compressed-tensors'): experts CUDA and Vulkan keep in host memory
 const NVFP4_EXPERT_GLOBALS: [&str; 2] = [".weight_scale_2", ".weight_global_scale"];
 const BLOCK_SCALE: &str = "weight_scale";
+const PACKED_CODES: &str = "weight_packed";
+const PACKED_SCALE: &str = "weight_scale";
 const TOKEN_TABLE: &str = "embed_tokens";
 
 // the expert index of a per-expert tensor name (`...experts.<e>.<proj>...`)
@@ -105,6 +108,12 @@ fn runtime_tensor_bytes(
     Ok(stored_bytes.max(runtime_bytes))
 }
 
+// the scales of 4-bit codes stay as wide as stored, inside the blocks the kernels read
+fn is_packed_scale(safetensors: &MmapedSafetensors, name: &str) -> bool {
+    name.strip_suffix(PACKED_SCALE)
+        .is_some_and(|module| safetensors.get(&format!("{module}{PACKED_CODES}")).is_ok())
+}
+
 pub(crate) fn checkpoint_runtime_size(
     paths: &[PathBuf],
     target_dtype: DType,
@@ -127,22 +136,20 @@ pub(crate) fn checkpoint_runtime_size_where(
     }
 
     let safetensors = unsafe {
-        inference_quant::safetensors::MmapedSafetensors::multi_unique(paths)
-            .context("reading checkpoint tensor inventory")?
+        MmapedSafetensors::multi_unique(paths).context("reading checkpoint tensor inventory")?
     };
     safetensors
         .tensors()
         .into_iter()
         .filter(|(name, _)| keep(name))
         .try_fold(0usize, |total, (name, view)| {
+            let bytes = if is_packed_scale(&safetensors, &name) {
+                view.data().len()
+            } else {
+                runtime_tensor_bytes(&name, &view, target_dtype, false, false)?
+            };
             total
-                .checked_add(runtime_tensor_bytes(
-                    &name,
-                    &view,
-                    target_dtype,
-                    false,
-                    false,
-                )?)
+                .checked_add(bytes)
                 .context("checkpoint runtime size overflow")
         })
         .map(Some)
@@ -166,8 +173,7 @@ pub(crate) fn checkpoint_device_map_sizes(
     }
 
     let safetensors = unsafe {
-        inference_quant::safetensors::MmapedSafetensors::multi_unique(paths)
-            .context("reading checkpoint tensor inventory")?
+        MmapedSafetensors::multi_unique(paths).context("reading checkpoint tensor inventory")?
     };
     let mut layer_sizes_in_bytes = vec![0usize; num_layers];
     let mut non_mapped_size_in_bytes = 0usize;
@@ -181,6 +187,7 @@ pub(crate) fn checkpoint_device_map_sizes(
         }
         let bytes = match tensor_bytes(&name, &format!("{:?}", view.dtype()), view.data().len()) {
             Some(bytes) => bytes,
+            None if is_packed_scale(&safetensors, &name) => view.data().len(),
             None => runtime_tensor_bytes(&name, &view, target_dtype, cuda, vulkan)?,
         };
         if let Some(layer_idx) = layer_index(&name)
@@ -189,7 +196,10 @@ pub(crate) fn checkpoint_device_map_sizes(
         {
             layer_expert_bytes[layer_idx] += bytes;
             layer_experts[layer_idx] = layer_experts[layer_idx].max(expert + 1);
-            host_experts |= NVFP4_EXPERT_GLOBALS.iter().any(|g| name.ends_with(g))
+            // int4 codes come packed in I32 words, the other packed formats in bytes
+            let int4 = name.ends_with(PACKED_CODES) && view.dtype() == SafeDtype::I32;
+            host_experts |= int4
+                || NVFP4_EXPERT_GLOBALS.iter().any(|g| name.ends_with(g))
                 || (cuda && name.ends_with(HOST_EXPERT_TENSOR));
         }
         if let Some(layer_idx) = layer_index(&name) {
@@ -345,6 +355,26 @@ mod tests {
         assert_eq!(on_vulkan.layer_experts, [2]);
         assert_eq!(on_vulkan.layer_expert_bytes, [24]);
         assert_eq!(inventory(false, &nvfp4)?.layer_experts, [2]);
+        // int4 codes with the BF16 scales that stay two bytes in their blocks
+        let int4 = [
+            (
+                "model.layers.0.mlp.experts.0.up_proj.weight_packed",
+                SafeDtype::I32,
+                vec![1, 2],
+                &words[..],
+            ),
+            (
+                "model.layers.0.mlp.experts.0.up_proj.weight_scale",
+                SafeDtype::BF16,
+                vec![1, 2],
+                &signs[..],
+            ),
+        ];
+        for vulkan in [false, true] {
+            let sizes = inventory(vulkan, &int4)?;
+            assert_eq!(sizes.layer_experts, [1]);
+            assert_eq!(sizes.layer_expert_bytes, [12]);
+        }
         let dense = inventory(
             false,
             &[

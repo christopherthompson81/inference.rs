@@ -1552,6 +1552,7 @@ mod tests {
             grouped_mmq_spans_experts_over_several_tiles,
             indexed_mmvq_matches_the_dequantized_experts,
             indexed_mmvq_applies_each_experts_scales,
+            four_bit_kernels_differ_from_exact_products_by_int8_activations_alone,
             a_tall_q6k_weight_past_eight_rows_takes_mmq,
             row_major_tensor_core_matvecs_match_a_dense_matmul,
             tiled_iq4_ks_matches_the_row_major_weight,
@@ -2248,6 +2249,111 @@ mod tests {
     }
 
     // MoE decode runs the expert-indexed matvec: every type it reads, and a trellis down row with a tail block
+    // the GGUF kernels round activations to int8 as llama.cpp's do: with the same rounding, exact products match them
+    #[cfg(feature = "cuda")]
+    fn four_bit_kernels_differ_from_exact_products_by_int8_activations_alone() -> Result<()> {
+        use super::super::fast_mmvq::{ExpertScales, moe_decode};
+        const EXPERTS: usize = 4;
+        const HIDDEN: usize = 512;
+        const INTERMEDIATE: usize = 256;
+        const TOKENS: usize = 33;
+        const KERNEL_ERROR: f32 = 1e-5;
+        const ROUNDING_ERROR: f32 = 1e-3;
+        const GROUP: usize = 32;
+        const INT8_MAX: f32 = 127.0;
+        let Ok(cuda) = Device::new_cuda(0) else {
+            eprintln!("SKIP: no CUDA device");
+            return Ok(());
+        };
+        let cpu = &Device::Cpu;
+        let as_int8 = |xs: &Tensor, half_step: bool| -> Result<Tensor> {
+            let mut values = xs.flatten_all()?.to_vec1::<f32>()?;
+            for group in values.as_chunks_mut::<GROUP>().0 {
+                let step = group.iter().fold(0f32, |m, v| m.max(v.abs())) / INT8_MAX;
+                let stored = if half_step {
+                    half::f16::from_f32(step).to_f32()
+                } else {
+                    step
+                };
+                for v in group {
+                    *v = (*v / step).round() * stored;
+                }
+            }
+            Tensor::from_vec(values, xs.dims(), cpu)
+        };
+        let error = |actual: &Tensor, expected: &Tensor| -> Result<f32> {
+            let actual = actual.to_device(cpu)?.to_dtype(DType::F32)?;
+            let off = (actual - expected)?.sqr()?.sum_all()?.sqrt()?;
+            (off / expected.sqr()?.sum_all()?.sqrt()?)?.to_scalar::<f32>()
+        };
+        for ty in [GgufType::Q4_0, GgufType::Mxfp4] {
+            let mut errors = Vec::new();
+
+            let bytes = random_rows(ty, INTERMEDIATE, HIDDEN, 7);
+            let raw = RawGgufTensor::new(ty, &[INTERMEDIATE, HIDDEN], bytes, &cuda)?;
+            let weight = raw.dequantize(cpu)?.t()?;
+            let layer = GgufRawMatMul::new(raw, None);
+            for tokens in [1, TOKENS] {
+                let xs = Tensor::randn(0f32, 1f32, (tokens, HIDDEN), cpu)?;
+                let actual = layer.forward(&xs.to_device(&cuda)?)?;
+                // MXFP4's prompt kernel alone keeps the activations' step in full precision
+                let half_step = tokens == 1 || ty == GgufType::Q4_0;
+                errors.push((
+                    error(&actual, &as_int8(&xs, half_step)?.matmul(&weight)?)?,
+                    error(&actual, &xs.matmul(&weight)?)?,
+                ));
+            }
+
+            let stack = |rows, cols, seed| {
+                let bytes = random_rows(ty, EXPERTS * rows, cols, seed);
+                RawGgufTensor::new(ty, &[EXPERTS, rows, cols], bytes, &cuda)
+            };
+            let gate = stack(INTERMEDIATE, HIDDEN, 7)?;
+            let up = stack(INTERMEDIATE, HIDDEN, 11)?;
+            let down = stack(HIDDEN, INTERMEDIATE, 13)?;
+            let xs = Tensor::randn(0f32, 1f32, (EXPERTS, HIDDEN), cpu)?;
+            let experts = Tensor::arange(0u32, EXPERTS as u32, &cuda)?.reshape((EXPERTS, 1))?;
+            let silu = crate::MoeGlu::Act(crate::GluActivationType::Silu);
+            let scales = ExpertScales::default();
+            let actual = moe_decode(
+                &gate,
+                &up,
+                &down,
+                &xs.to_device(&cuda)?,
+                &experts,
+                1,
+                silu,
+                scales,
+            )?;
+            let run = |round: &dyn Fn(&Tensor) -> Result<Tensor>| -> Result<Tensor> {
+                let project = |w: &RawGgufTensor, e: usize, x: &Tensor| {
+                    round(x)?.matmul(&w.dequantize(cpu)?.get(e)?.t()?)
+                };
+                let rows = (0..EXPERTS).map(|e| {
+                    let x = xs.narrow(0, e, 1)?;
+                    let hidden = (project(&gate, e, &x)?.silu()? * project(&up, e, &x)?)?;
+                    project(&down, e, &hidden)
+                });
+                Tensor::cat(&rows.collect::<Result<Vec<_>>>()?, 0)
+            };
+            let actual = actual.reshape((EXPERTS, HIDDEN))?;
+            errors.push((
+                error(&actual, &run(&|x| as_int8(x, true))?)?,
+                error(&actual, &run(&|x| Ok(x.clone()))?)?,
+            ));
+            eprintln!(
+                "{ty:?}: relative error with int8 activations, and against exact ones: {errors:?}"
+            );
+            assert!(
+                errors
+                    .iter()
+                    .all(|&(kernel, exact)| kernel < KERNEL_ERROR && exact > ROUNDING_ERROR),
+                "{ty:?}: {errors:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "cuda")]
     fn indexed_mmvq_matches_the_dequantized_experts() -> Result<()> {
         use super::super::kernel::KernelWeight;

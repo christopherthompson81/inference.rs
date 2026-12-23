@@ -587,17 +587,7 @@ impl MXFP4Layer {
         {
             inference_tensor::bail!("MXFP4 input shards must align to {MXFP4_BLOCK_SIZE} elements");
         }
-        let packed_shard = |packing: usize| match range {
-            Some((axis, offset, len)) => {
-                let divisor = if axis == 1 { packing } else { 1 };
-                Shard::Offset {
-                    dim: axis,
-                    offset: offset / divisor,
-                    len: len / divisor,
-                }
-            }
-            None => Shard::default(),
-        };
+        let packed_shard = |packing| crate::uqff::packed_shard(range, 1, packing);
         let blocks = vb.get_with_hints_dtype(
             (out_dim, in_dim / 2),
             "weight_packed",
@@ -611,19 +601,7 @@ impl MXFP4Layer {
             DType::U8,
         )?;
         let bias = if bias {
-            match crate::bias_shard(range, 2) {
-                crate::BiasShard::Skip => None,
-                crate::BiasShard::Full => Some(vb.get((out_dim,), "bias")?),
-                crate::BiasShard::Narrow { dim, start, len } => Some(vb.get_with_hints(
-                    (out_dim,),
-                    "bias",
-                    Shard::Offset {
-                        dim,
-                        offset: start,
-                        len,
-                    },
-                )?),
-            }
+            crate::uqff::checkpoint_bias(&vb, &[out_dim], range)?
         } else {
             None
         };
@@ -812,12 +790,8 @@ impl MXFP4Layer {
             .iter()
             .zip(&scales)
         {
-            let value = |i: usize| (pairs[i / 2] >> (4 * (i % 2))) & 0x0f;
             out.push(scale);
-            out.extend(
-                (0..MXFP4_BLOCK_SIZE / 2)
-                    .map(|j| value(j) | (value(j + MXFP4_BLOCK_SIZE / 2) << 4)),
-            );
+            out.extend(crate::gguf::split_nibble_pairs(pairs));
         }
         Ok(out)
     }

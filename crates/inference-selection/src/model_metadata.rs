@@ -705,7 +705,6 @@ impl SupportedArch for MultimodalLoaderType {
                 | Self::MimoV2Mm
                 | Self::HunYuanVL
                 | Self::DeepSeekV4Vl
-                | Self::KimiK25
         )
     }
 

@@ -702,7 +702,7 @@ impl MoEExperts {
         }))
     }
 
-    // stacks already on a Vulkan device (checkpoint NVFP4 experts as GGUF blocks) read by the expert matvecs
+    // stacks already on a Vulkan device (checkpoint NVFP4 or int4 experts as GGUF blocks) read by the expert matvecs
     fn vulkan_from_fast(
         fast: &FastExpertsWeights,
         act: Activation,
@@ -817,7 +817,7 @@ impl MoEExperts {
         .map(Some)
     }
 
-    // a checkpoint's NVFP4 experts as host stacks of GGUF blocks, each expert's second level its scale
+    // a checkpoint's NVFP4 or int4 experts as host stacks of GGUF blocks, an NVFP4 expert's second level its scale
     fn load_vulkan_offloaded_checkpoint(
         cfg: &MoEExpertsConfig,
         host_vb: &ShardedVarBuilder,
@@ -830,7 +830,7 @@ impl MoEExperts {
             return Ok(None);
         };
         let names = cfg.expert_proj_names;
-        let Some(stacks) = inference_quant::checkpoint_nvfp4_expert_stacks(
+        let Some(stacks) = inference_quant::checkpoint_expert_stacks(
             config,
             host_vb,
             cfg.num_experts,
@@ -855,7 +855,10 @@ impl MoEExperts {
             }
         }
         let scale = |s: &inference_quant::CheckpointExpertStack| {
-            Tensor::new(s.scales.as_slice(), device).map(Some)
+            s.scales
+                .as_ref()
+                .map(|scales| Tensor::new(scales.as_slice(), device))
+                .transpose()
         };
         let [gate, up, down] = &stacks;
         vulkan_offload::VulkanOffloadedExperts::new(
@@ -1019,7 +1022,7 @@ impl MoEExperts {
         .map(|experts| Some(Box::new(experts)))
     }
 
-    // a ModelOpt NVFP4 checkpoint's experts as llama.cpp's blocks in pinned memory, each with its second-level scales
+    // a checkpoint's NVFP4 or int4 experts as llama.cpp's blocks in pinned memory, NVFP4 with its second-level scales
     #[cfg(feature = "cuda")]
     fn load_offloaded_checkpoint(
         cfg: &MoEExpertsConfig,
@@ -1036,7 +1039,7 @@ impl MoEExperts {
             return Ok(None);
         }
         let names = cfg.expert_proj_names;
-        let Some(stacks) = inference_quant::checkpoint_nvfp4_expert_stacks(
+        let Some(stacks) = inference_quant::checkpoint_expert_stacks(
             config,
             host_vb,
             cfg.num_experts,
@@ -1057,14 +1060,17 @@ impl MoEExperts {
             .iter()
             .map(|s| inference_quant::HostExpertStack::new(s.ty, s.dims, &s.bytes, device))
             .collect::<Result<Vec<_>>>()?;
-        let [gate, up, down] = stacks.map(|s| s.scales);
+        let scales = match stacks.map(|s| s.scales) {
+            [Some(gate), Some(up), Some(down)] => Some(offload::ExpertScaleSet { gate, up, down }),
+            _ => None,
+        };
         offload::OffloadedExperts::new_scaled(
             host,
             slots,
             cfg.num_experts_per_tok,
             device,
             offload::OffloadGate::Glu(glu),
-            Some(offload::ExpertScaleSet { gate, up, down }),
+            scales,
         )
         .map(|experts| Some(Box::new(experts)))
     }

@@ -64,6 +64,7 @@ pub mod moe;
 mod mxfp4;
 pub mod nvfp4;
 mod pack_factor;
+mod packed_int4;
 mod pending_layer;
 mod pertensor_fp8;
 pub mod rotary;
@@ -244,8 +245,7 @@ pub use distributed::{
     layers::{
         CheckpointExpertStack, ColumnParallelLayer, PackedColumnParallel, PackedLinear,
         PackedOutputLayout, PreQuantizedExperts, ReplicatedLayer, RowParallelLayer,
-        checkpoint_nvfp4_expert_stacks, compute_kv_shard, compute_n_kv_groups,
-        validate_tp_head_layout,
+        checkpoint_expert_stacks, compute_kv_shard, compute_n_kv_groups, validate_tp_head_layout,
     },
     socket::{Client, Server},
 };
@@ -868,6 +868,9 @@ impl QuantizedConfig {
             Some(CheckpointLinearSpec::Mxfp4) => {
                 inference_tensor::bail!("MXFP4 layer `{prefix}` requires the MXFP4 loader")
             }
+            Some(CheckpointLinearSpec::PackedInt4) => {
+                inference_tensor::bail!("int4 layer `{prefix}` requires the packed int4 loader")
+            }
             None => Ok(None),
         }
     }
@@ -892,9 +895,11 @@ impl QuantizedConfig {
             Self::Fp8 { .. } => "8 bits".to_string(),
             Self::CompressedTensors { .. } | Self::ModelOpt { .. } => {
                 match self.resolve_checkpoint(&vb.prefix()) {
-                    Ok(Some(CheckpointLinearSpec::Nvfp4(_) | CheckpointLinearSpec::Mxfp4)) => {
-                        "4 bits".to_string()
-                    }
+                    Ok(Some(
+                        CheckpointLinearSpec::Nvfp4(_)
+                        | CheckpointLinearSpec::Mxfp4
+                        | CheckpointLinearSpec::PackedInt4,
+                    )) => "4 bits".to_string(),
                     Ok(Some(CheckpointLinearSpec::Fp8(_))) => "8 bits".to_string(),
                     _ => "unquantized".to_string(),
                 }

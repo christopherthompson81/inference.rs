@@ -192,6 +192,43 @@ pub fn bias_shard(range: Option<(usize, usize, usize)>, weight_rank: usize) -> B
     }
 }
 
+/// `range` of a weight on its packed counterpart, which stores `packing` values of `packed_axis` in one element.
+pub(crate) fn packed_shard(
+    range: Option<(usize, usize, usize)>,
+    packed_axis: usize,
+    packing: usize,
+) -> Shard {
+    let Some((dim, start, len)) = range else {
+        return Shard::default();
+    };
+    let packing = if dim == packed_axis { packing } else { 1 };
+    Shard::Offset {
+        dim,
+        offset: start / packing,
+        len: len / packing,
+    }
+}
+
+/// The `bias` beside a checkpoint weight of `[..dims, in]` loaded over `range`.
+pub(crate) fn checkpoint_bias(
+    vb: &ShardedVarBuilder,
+    dims: &[usize],
+    range: Option<(usize, usize, usize)>,
+) -> Result<Option<Tensor>> {
+    match bias_shard(range, dims.len() + 1) {
+        BiasShard::Skip => Ok(None),
+        BiasShard::Full => vb.get(dims, "bias").map(Some),
+        BiasShard::Narrow { dim, start, len } => {
+            let shard = Shard::Offset {
+                dim,
+                offset: start,
+                len,
+            };
+            vb.get_with_hints(dims, "bias", shard).map(Some)
+        }
+    }
+}
+
 pub(crate) fn tensor_with_suffix<'a>(
     tensors: &'a [UqffTensor],
     prefix: &str,
