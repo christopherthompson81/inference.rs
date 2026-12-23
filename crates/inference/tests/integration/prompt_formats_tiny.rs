@@ -12,7 +12,7 @@ const BASE_TOKENIZER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/paddleocr_vl/tiny/tokenizer.json"
 );
-const TEMPLATE_FILE: &str = "chat_template.jinja";
+pub(crate) const TEMPLATE_FILE: &str = "chat_template.jinja";
 const GGUF_FILE: &str = "prompts.gguf";
 pub(crate) const DSA_TOPK: usize = 6;
 

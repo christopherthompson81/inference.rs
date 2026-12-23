@@ -14,6 +14,7 @@ mod inkling;
 mod kimi_k3;
 mod liquid;
 mod llama;
+mod minimax;
 mod mistral_nemo;
 mod qwen;
 
@@ -48,6 +49,11 @@ const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     kimi_k3::OPEN,
     kimi_k3::CLOSE,
     kimi_k3::SEP,
+    minimax::FUNCTION_CALL,
+    minimax::M2_CALLS_OPEN,
+    minimax::M2_CALLS_CLOSE,
+    minimax::M3_NAMESPACE,
+    minimax::M3_THINK_CLOSE,
 ];
 
 /// Identifies the detected tool call format so that the correct grammar
@@ -82,6 +88,14 @@ pub enum ToolCallFormat {
     DeepSeekV32,
     /// `<｜DSML｜tool_calls>` around DSML invocations
     DeepSeekV4,
+    /// `<function_call>` before a TypeScript block of `functions.NAME({...})`
+    MiniMaxText01,
+    /// `<tool_calls>` around one `{"name":"...","arguments":{...}}` a line
+    MiniMaxM1,
+    /// `<minimax:tool_call>` around `<invoke name="NAME"><parameter name="KEY">VALUE</parameter></invoke>`
+    MiniMaxM2,
+    /// `]<]minimax[>[<tool_call>` around invocations whose arguments are nested tags
+    MiniMaxM3,
 }
 
 impl ToolCallFormat {
@@ -225,6 +239,10 @@ pub(crate) fn reply_format(format: ToolCallFormat) -> Option<&'static ReplyForma
         ToolCallFormat::KimiK3 => Some(&kimi_k3::KIMI_K3),
         ToolCallFormat::DeepSeekV32 => Some(&dsml::DEEPSEEK_V32),
         ToolCallFormat::DeepSeekV4 => Some(&dsml::DEEPSEEK_V4),
+        ToolCallFormat::MiniMaxText01 => Some(&minimax::MINIMAX_TEXT_01),
+        ToolCallFormat::MiniMaxM1 => Some(&minimax::MINIMAX_M1),
+        ToolCallFormat::MiniMaxM2 => Some(&minimax::MINIMAX_M2),
+        ToolCallFormat::MiniMaxM3 => Some(&minimax::MINIMAX_M3),
         _ => None,
     }
 }

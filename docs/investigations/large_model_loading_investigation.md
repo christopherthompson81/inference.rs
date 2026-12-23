@@ -643,3 +643,47 @@ ahead of the calls left in the text (4), the DSML token (2) or `</think>` (1) no
 
 Implication: the format is told by the template, `function_calls` or `tool_calls` beside DSML. V4.1's tags have a space
 inside and match neither, so its replies are still not read; no official encoder for it was at hand.
+
+## Run 73 - 2026-12-23 11:02
+
+Question: are the replies of the four MiniMax formats split as their references split them, and can each be forced?
+
+Command: `scripts/local_ci.sh --tests --filter='package(inference-protocol) | test(/^reply_formats_tiny::/)'`
+
+Finding: M1's 19, M2's 24, M3's 27 and Text-01's 18 replies agree in every split. Text-01's are only checked against the
+guide's one example of a call, since nothing published reads them. M2 and M3 replies come back from the templates as
+written. The tests use short templates of our own for that, which the script compares with the published ones on every
+reply: M3's license is not one to copy its template under. M1's and Text-01's templates drop past calls, so they have no
+round trip.
+
+vLLM departs from what M2's template wrote in two of them: a bare `<invoke name=` in the text becomes a call, and
+`</parameter>` inside a string ends it, so a file would be written cut short. Ours needs the calls opener, and ends a value
+only where the call goes on; the goldens hold what was written.
+
+Two limits of the grammars, both skipped by name in the tests. M2's ends a string at the first `</parameter>`. M3's takes
+nested tags without a strict schema only while the namespace token is a plain one, as M3 publishes it.
+
+Dead ends in the engine tests: a random model fills `arguments` with keys and blanks without end where only JSON is asked
+for, so the tools are strict and closed and blanks are biased away. M1's call object also took other keys beside
+`name` and `arguments`, which its grammar now rules out.
+
+Broken by hand, tests fail each time: each format not detected (3, 3, 2, 2 tests), `</parameter>` always the end (3), types not
+read from the schema (3), `<function_call>` (2), M2's (2) and M3's (2) markers and `</mm:think>` (2) not referenced as special
+tokens.
+
+Implication: all seven formats are read and can be forced in the model's own format.
+
+## Run 74 - 2026-12-23 11:07
+
+Question: do other models keep their parsers, and are the two leftovers of the prompt work small?
+
+Command: the new template checks replayed over 132 templates (llama.cpp's and those kept here); the tests of the
+protocol, core, API, server and MCP crates and of the tiny models of these families.
+
+Finding: the checks catch 12 templates, all of K3, V3.2, V4, M1, M2 and M3. 1272 tests pass.
+
+`date_string` was only a stale line in the docs; a test already holds that templates do not get it. Keeping unknown
+function fields and the key order of `parameters` is not small: both need a change to the public `Function` struct,
+which about 40 places build by hand, macros and examples among them, and it changes the tool prompts of every model.
+
+Implication: left as it is, for a decision of its own.

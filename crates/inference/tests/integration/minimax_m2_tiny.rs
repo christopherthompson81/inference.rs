@@ -74,7 +74,7 @@ fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
     near_one_std(rng, shape, 0.05)
 }
 
-fn build_tiny_minimax_m2(seed: u64) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn build_tiny_minimax_m2(seed: u64) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {
         std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;

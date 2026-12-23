@@ -2,6 +2,7 @@
 
 use inference_mcp::CalledFunction;
 use llguidance::api::TopLevelGrammar;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -163,6 +164,37 @@ impl<'a> Cursor<'a> {
 
     pub(crate) fn expect(&mut self, literal: &str) -> Result<(), Unread> {
         self.take(literal)?.then_some(()).ok_or(Unread::Malformed)
+    }
+
+    /// Like [`Self::until`], for the first `literal` that one of `next` follows after any whitespace.
+    pub(crate) fn until_before(&mut self, literal: &str, next: &[&str]) -> Result<&'a str, Unread> {
+        let rest = self.rest();
+        for (end, _) in rest.match_indices(literal) {
+            let after = rest[end + literal.len()..].trim_start();
+            if next.iter().any(|next| after.starts_with(next)) {
+                self.at += end + literal.len();
+                return Ok(&rest[..end]);
+            }
+            if next.iter().any(|next| next.starts_with(after)) {
+                break;
+            }
+        }
+        Err(Unread::Incomplete)
+    }
+
+    /// The JSON value that comes next, as written.
+    pub(crate) fn json(&mut self) -> Result<&'a str, Unread> {
+        let rest = self.rest();
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<IgnoredAny>();
+        match values.next() {
+            Some(Ok(_)) => {
+                let end = values.byte_offset();
+                self.at += end;
+                Ok(rest[..end].trim_start())
+            }
+            Some(Err(error)) if !error.is_eof() => Err(Unread::Malformed),
+            _ => Err(Unread::Incomplete),
+        }
     }
 
     /// The text up to `literal`, which is read too.

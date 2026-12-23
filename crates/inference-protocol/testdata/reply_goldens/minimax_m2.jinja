@@ -1,0 +1,26 @@
+{#- The turns of MiniMax-M2's format, which scripts/reply_format_reference.py compares with its published template -#}
+{%- for message in messages -%}
+{%- if message.role == 'user' -%}
+{{- ']~b]user\n' ~ message.content ~ '[e~[\n' -}}
+{%- else -%}
+{{- ']~b]ai\n' -}}
+{%- if message.reasoning_content -%}
+{{- '<think>\n' ~ message.reasoning_content ~ '\n</think>\n\n' -}}
+{%- endif -%}
+{{- message.content -}}
+{%- if message.tool_calls -%}
+{{- '\n<minimax:tool_call>\n' -}}
+{%- for call in message.tool_calls -%}
+{{- '<invoke name="' ~ call.function.name ~ '">\n' -}}
+{%- for name, value in call.function.arguments | items -%}
+{{- '<parameter name="' ~ name ~ '">' -}}
+{{- value if value is string else value | tojson(ensure_ascii=False) -}}
+{{- '</parameter>\n' -}}
+{%- endfor -%}
+{{- '</invoke>\n' -}}
+{%- endfor -%}
+{{- '</minimax:tool_call>' -}}
+{%- endif -%}
+{{- '[e~[\n' -}}
+{%- endif -%}
+{%- endfor -%}

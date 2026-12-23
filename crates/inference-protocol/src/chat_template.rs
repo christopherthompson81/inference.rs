@@ -378,6 +378,14 @@ pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat
         Some(ToolCallFormat::DeepSeekV32)
     } else if template.contains("DSML") && template.contains("tool_calls>") {
         Some(ToolCallFormat::DeepSeekV4)
+    } else if template.contains("]<]minimax[>[") {
+        Some(ToolCallFormat::MiniMaxM3)
+    } else if template.contains("<minimax:tool_call>") {
+        Some(ToolCallFormat::MiniMaxM2)
+    } else if template.contains("<beginning_of_sentence>") && template.contains("<tool_calls>") {
+        Some(ToolCallFormat::MiniMaxM1)
+    } else if template.contains("function_setting=functions") {
+        Some(ToolCallFormat::MiniMaxText01)
     } else if template.contains("<|content_invoke_tool_json|>") {
         Some(ToolCallFormat::Inkling)
     } else if is_gemma4_tool_template(template) {
@@ -1277,6 +1285,22 @@ mod tests {
                 ToolCallFormat::DeepSeekV32,
             ),
             ("<｜DSML｜tool_calls>", ToolCallFormat::DeepSeekV4),
+            (
+                "{% set ns = ']<]minimax[>[' %}{{ ns }}<tool_call></tool_call>",
+                ToolCallFormat::MiniMaxM3,
+            ),
+            (
+                "<minimax:tool_call></minimax:tool_call>",
+                ToolCallFormat::MiniMaxM2,
+            ),
+            (
+                "<beginning_of_sentence>ai<tool_calls></tool_calls>",
+                ToolCallFormat::MiniMaxM1,
+            ),
+            (
+                "system function_setting=functions",
+                ToolCallFormat::MiniMaxText01,
+            ),
             (
                 "<|message_model|>{{ fn.name }}<|content_invoke_tool_json|>",
                 ToolCallFormat::Inkling,

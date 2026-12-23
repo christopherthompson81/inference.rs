@@ -1,19 +1,23 @@
 //! Calls that `tool_choice` forces out of tiny random models whose replies have a markup of their own: only the
 //! model's own grammar and reader can bring one about. The formats themselves are tested in inference-protocol.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
 use inference_api::media_source::MediaAttachments;
 use serde_json::{Value, json};
 
+use crate::minimax_01_tiny::{M1_ALPHA, PARTIAL_ROTARY_DIM, build_tiny_minimax_01};
 use crate::prompt_formats_tiny::{
-    DEEPSEEK_MARKERS, DSA_TOPK, KIMI_K3_MARKERS, publish_without_template,
+    DEEPSEEK_MARKERS, DSA_TOPK, KIMI_K3_MARKERS, TEMPLATE_FILE, publish_without_template,
 };
 use crate::tiny_harness::load_hf_cpu;
 
 const MAX_TOKENS: usize = 384;
 const ANSWER: &str = "\"yes\"";
+// the tokens of a tab, a newline, a return and a space, which JSON lets a random model repeat without end
+const BLANKS: [u32; 4] = [12, 13, 16, 35];
 const WINDOW: usize = 4096;
 const WINDOW_KEYS: [&str; 2] = ["max_position_embeddings", "model_max_length"];
 
@@ -43,8 +47,10 @@ async fn load(dir: &Path) -> anyhow::Result<inference::Model> {
 
 fn request(tool_choice: &Value, stream: bool) -> Vec<u8> {
     let tool = |name: &str| {
-        let parameters = json!({ "type": "object", "properties": {} });
-        json!({ "type": "function", "function": { "name": name, "parameters": parameters } })
+        // strict and closed, or a random model writes arguments without end
+        json!({ "type": "function", "function": { "name": name, "strict": true, "parameters": {
+            "type": "object", "properties": {}, "additionalProperties": false,
+        } } })
     };
     json!({
         "model": "default",
@@ -53,6 +59,7 @@ fn request(tool_choice: &Value, stream: bool) -> Vec<u8> {
         "tool_choice": tool_choice,
         "max_tokens": MAX_TOKENS,
         "temperature": 0.0,
+        "logit_bias": BLANKS.map(|id| (id.to_string(), -100.0)).into_iter().collect::<HashMap<_, _>>(),
         "stream": stream,
     })
     .to_string()
@@ -184,4 +191,61 @@ async fn deepseek_v4_forces_its_own_calls() -> anyhow::Result<()> {
     publish_without_template(dir.path(), &DEEPSEEK_MARKERS)?;
     publish_plain_markers(dir.path(), &["\u{ff5c}DSML\u{ff5c}", "<think>", "</think>"])?;
     assert_forces_calls(&load(dir.path()).await?, &["DSML", "</think>"]).await
+}
+
+/// Loads a tiny MiniMax whose template says no more than what tells its format, before `opened`.
+async fn load_minimax(
+    dir: &Path,
+    markers: &[&str],
+    format: &str,
+    opened: &str,
+) -> anyhow::Result<inference::Model> {
+    publish_without_template(dir, markers)?;
+    let template = format!("{{{{ messages[0].content ~ tools | tojson }}}}{format}{opened}");
+    std::fs::write(dir.join(TEMPLATE_FILE), template)?;
+    load(dir).await
+}
+
+#[tokio::test]
+async fn minimax_text_01_and_m1_force_their_own_calls() -> anyhow::Result<()> {
+    let markers = [
+        "<beginning_of_sentence>",
+        "<end_of_sentence>",
+        "<function_call>",
+    ];
+    let opened = "<beginning_of_sentence>ai name=assistant\n";
+    let formats = ["function_setting=functions", "<tool_calls></tool_calls>"];
+    for (format, is_m1) in formats.into_iter().zip([false, true]) {
+        let dir = build_tiny_minimax_01(0, is_m1, PARTIAL_ROTARY_DIM, M1_ALPHA)?;
+        let model = load_minimax(dir.path(), &markers, format, opened).await?;
+        assert_forces_calls(
+            &model,
+            &["<function_call>", "<tool_calls>", "</tool_calls>"],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn minimax_m2_forces_its_own_calls() -> anyhow::Result<()> {
+    let dir = crate::minimax_m2_tiny::build_tiny_minimax_m2(0)?;
+    let markers = [
+        "<minimax:tool_call>",
+        "</minimax:tool_call>",
+        "<think>",
+        "</think>",
+    ];
+    let format = "<minimax:tool_call></minimax:tool_call>";
+    let model = load_minimax(dir.path(), &markers, format, "]~b]ai\n<think>\n").await?;
+    assert_forces_calls(&model, &["minimax:tool_call>", "</think>"]).await
+}
+
+#[tokio::test]
+async fn minimax_m3_forces_its_own_calls() -> anyhow::Result<()> {
+    let dir = crate::minimax_m3_tiny::build_tiny_minimax_m3(0)?;
+    let markers = ["]<]minimax[>[", "<mm:think>", "</mm:think>"];
+    let format = "]<]minimax[>[<tool_call></tool_call>";
+    let model = load_minimax(dir.path(), &markers, format, "]~b]ai\n").await?;
+    assert_forces_calls(&model, &["<tool_call>", "</mm:think>"]).await
 }

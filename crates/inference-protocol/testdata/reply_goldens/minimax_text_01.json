@@ -1,0 +1,301 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "place": {
+       "type": "string"
+      },
+      "days": {
+       "type": "integer"
+      },
+      "exact": {
+       "type": "boolean"
+      },
+      "unit": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "write_file",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "text": {
+       "type": "string"
+      },
+      "options": {
+       "type": "object",
+       "properties": {
+        "mode": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "lines": {
+       "type": "array",
+       "items": {
+        "type": "integer"
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_trips",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  }
+ ],
+ "replies": [
+  {
+   "name": "a plain answer",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "Hello there.",
+   "reasoning": "",
+   "content": "Hello there.",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "an answer after reasoning",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "Hello there.",
+   "reasoning": "",
+   "content": "Hello there.",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "unicode",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "reasoning": "",
+   "content": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "lookalikes",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "reasoning": "",
+   "content": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "quotes and newlines",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n",
+   "reasoning": "",
+   "content": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "a call without text",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "<function_call>```typescript\nfunctions.get_weather({\"place\": \"Oslo\"})\n```",
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "a call after text",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "Let me look.<function_call>```typescript\nfunctions.get_weather({\"place\": \"Oslo\"})\n```",
+   "reasoning": "",
+   "content": "Let me look.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "a call without reasoning",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "Let me look.<function_call>```typescript\nfunctions.get_weather({\"place\": \"Oslo\"})\n```",
+   "reasoning": "",
+   "content": "Let me look.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "typed values",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "<function_call>```typescript\nfunctions.get_weather({\"place\": \"Oslo\", \"days\": 3, \"exact\": true})\n```",
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\", \"days\": 3, \"exact\": true}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "empty containers",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "<function_call>```typescript\nfunctions.write_file({\"path\": \"a\", \"options\": {}, \"lines\": []})\n```",
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a\", \"options\": {}, \"lines\": []}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "no arguments",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "<function_call>```typescript\nfunctions.list_trips({})\n```",
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "list_trips",
+     "arguments": "{}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "an empty string",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "<function_call>```typescript\nfunctions.write_file({\"path\": \"\", \"text\": \"\"})\n```",
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"\", \"text\": \"\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "strings that look typed",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "<function_call>```typescript\nfunctions.write_file({\"path\": \"null\", \"text\": \"12\"})\n```",
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"null\", \"text\": \"12\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "quotes in a string",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "<function_call>```typescript\nfunctions.write_file({\"path\": \"a.txt\", \"text\": \"He said \\\"hi\\\" \\\\ and\\n\\tleft.\\n\\n{\\\"a\\\": 1}\\n\"})\n```",
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a.txt\", \"text\": \"He said \\\"hi\\\" \\\\ and\\n\\tleft.\\n\\n{\\\"a\\\": 1}\\n\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "lookalikes in a string",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "<function_call>```typescript\nfunctions.write_file({\"path\": \"a <b>\", \"text\": \"a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\\\"x\\\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\\\"x\\\" index=\\\"1\\\"\"})\n```",
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a <b>\", \"text\": \"a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\\\"x\\\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\\\"x\\\" index=\\\"1\\\"\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "unicode in a string",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "<function_call>```typescript\nfunctions.write_file({\"path\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\", \"text\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"})\n```",
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\", \"text\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "nested values",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "<function_call>```typescript\nfunctions.write_file({\"path\": \"a\", \"options\": {\"mode\": 420, \"tags\": [\"a\", \"b \\\"c\\\"\", \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"]}, \"lines\": [3, 1, 2]})\n```",
+   "reasoning": "",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a\", \"options\": {\"mode\": 420, \"tags\": [\"a\", \"b \\\"c\\\"\", \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"]}, \"lines\": [3, 1, 2]}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "a block of code",
+   "opened": "<beginning_of_sentence>ai name=assistant\n",
+   "reply": "```typescript\nfunctions.go({})\n```",
+   "reasoning": "",
+   "content": "```typescript\nfunctions.go({})\n```",
+   "calls": [],
+   "written": false
+  }
+ ]
+}

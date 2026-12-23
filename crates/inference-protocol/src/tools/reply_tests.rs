@@ -24,6 +24,21 @@ struct Model {
     tokens: &'static [&'static str],
 }
 
+impl Model {
+    /// Whether the grammar takes `reply` as the model writes it.
+    fn can_force(&self, reply: &Reply, tools: &[Tool], special: bool) -> bool {
+        let is_strict = tools[0].function.strict == Some(true);
+        let is_out_of_reach = match (self.format, reply.name.as_str()) {
+            // ends a string at the first closing tag, which the reader does not
+            (ToolCallFormat::MiniMaxM2, "lookalikes in a string") => true,
+            // text up to a special token holds none, and only a strict schema tells of nested tags
+            (ToolCallFormat::MiniMaxM3, "nested values") => special && !is_strict,
+            _ => false,
+        };
+        reply.written && !reply.calls.is_empty() && !is_out_of_reach
+    }
+}
+
 const DSML_TOKENS: &[&str] = &["｜DSML｜"];
 
 const MODELS: &[Model] = &[
@@ -44,6 +59,30 @@ const MODELS: &[Model] = &[
         format: ToolCallFormat::DeepSeekV4,
         template: Some("inference-models-deepseek/src/prompts/deepseek_v4.jinja"),
         tokens: DSML_TOKENS,
+    },
+    Model {
+        golden: "minimax_text_01",
+        format: ToolCallFormat::MiniMaxText01,
+        template: None,
+        tokens: &["<function_call>"],
+    },
+    Model {
+        golden: "minimax_m1",
+        format: ToolCallFormat::MiniMaxM1,
+        template: None,
+        tokens: &["<think>", "</think>", "<tool_calls>", "</tool_calls>"],
+    },
+    Model {
+        golden: "minimax_m2",
+        format: ToolCallFormat::MiniMaxM2,
+        template: Some("inference-protocol/testdata/reply_goldens/minimax_m2.jinja"),
+        tokens: &["<minimax:tool_call>", "</minimax:tool_call>"],
+    },
+    Model {
+        golden: "minimax_m3",
+        format: ToolCallFormat::MiniMaxM3,
+        template: Some("inference-protocol/testdata/reply_goldens/minimax_m3.jinja"),
+        tokens: &["]<]minimax[>[", "<mm:think>", "</mm:think>"],
     },
 ];
 
@@ -211,8 +250,17 @@ fn a_reply_cut_off_anywhere_shows_no_markup() {
                 "{label}: {content}"
             );
             // the end may still be the start of a marker, which only shows once the rest is there
+            let text = &reply.reply[..end];
+            let begins_marker = |tail: &str| {
+                let tail = tail.trim_start_matches('\n');
+                let mut markers = model.tokens.iter().chain(&["<think>", "</think>"]);
+                let in_tag = tail.trim_start_matches(['<', '/']);
+                markers.any(|marker| marker.starts_with(tail) || marker.starts_with(in_tag))
+            };
             let is_start = |part: &str, whole: &str| {
-                whole.starts_with(part) || part.starts_with(whole) && end < reply.reply.len()
+                whole.starts_with(part)
+                    || part.strip_prefix(whole).is_some_and(begins_marker)
+                    || part == text && begins_marker(text)
             };
             assert!(
                 is_start(&reasoning, &reply.reasoning),
@@ -417,17 +465,19 @@ fn split_at_calls<'a>(reply: &'a Reply, model: &Model) -> (&'a str, &'a str) {
 
 #[test]
 fn a_required_call_is_forced_in_the_models_own_format() {
-    let is_written = |reply: &&Reply| reply.written && !reply.calls.is_empty();
     for model in MODELS {
         let golden = golden(model);
-        for reply in golden.replies.iter().filter(is_written) {
-            let (before, forced) = split_at_calls(reply, model);
+        for reply in &golden.replies {
             for (tools, special) in [
                 (golden.tools.clone(), false),
                 (golden.tools.clone(), true),
                 (strict(&golden.tools), false),
                 (strict(&golden.tools), true),
             ] {
+                if !model.can_force(reply, &tools, special) {
+                    continue;
+                }
+                let (before, forced) = split_at_calls(reply, model);
                 let grammar = Grammar {
                     tokens: model.tokens,
                     special,
@@ -447,14 +497,14 @@ fn a_required_call_is_forced_in_the_models_own_format() {
 
 #[test]
 fn an_opened_call_goes_on_in_the_models_own_format() {
-    let is_written = |reply: &&Reply| reply.written && !reply.calls.is_empty();
     for model in MODELS {
         let golden = golden(model);
         let grammar = Grammar {
             tokens: model.tokens,
             special: false,
         };
-        for reply in golden.replies.iter().filter(is_written) {
+        let can_force = |reply: &&Reply| model.can_force(reply, &golden.tools, grammar.special);
+        for reply in golden.replies.iter().filter(can_force) {
             let (before, forced) = split_at_calls(reply, model);
             let mut state = state(model, ToolChoice::Required, &golden.tools, &reply.opened);
             feed(&mut state, before.as_bytes());
@@ -510,7 +560,7 @@ fn strict_arguments_follow_the_schema() {
         let reply = golden
             .replies
             .iter()
-            .find(|reply| reply.name == "several calls")
+            .find(|reply| reply.name == "typed values")
             .unwrap();
         let (before, forced) = split_at_calls(reply, model);
         // `days` is an integer

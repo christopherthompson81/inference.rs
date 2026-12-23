@@ -499,7 +499,7 @@ def minimax_m2(directory):
         # the newlines around the parts are the template's
         reasoning, content, calls = engine(reply)
         content = (content or "").lstrip("\n")
-        content = content.removesuffix("\n") if calls else content
+        content = content.removesuffix("\n") if markers[2] in reply else content
         return (reasoning or "").strip("\n"), content, calls
 
     cases = []
