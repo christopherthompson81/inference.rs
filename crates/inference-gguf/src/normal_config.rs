@@ -5359,6 +5359,11 @@ mod tests {
                 | NormalLoaderType::MinimaxM3
                 | NormalLoaderType::NemotronH
                 | NormalLoaderType::NemotronHPuzzle
+                | NormalLoaderType::Afmoe
+                | NormalLoaderType::SmallThinker
+                | NormalLoaderType::K2Horizon
+                | NormalLoaderType::Beam
+                | NormalLoaderType::Maple
         )
     }
 
@@ -6213,22 +6218,32 @@ mod tests {
 
     #[test]
     fn every_loader_synthesizes_a_native_config() {
-        for loader in gguf_loaders() {
-            let (_, metadata, tensors) = default_fixture(&loader);
-            let config = synthesize_normal_config_value(&loader, &metadata, &tensors)
-                .unwrap_or_else(|error| panic!("failed to synthesize `{loader}` fixture: {error}"));
-            assert_eq!(
-                config["architectures"],
-                json!([loader.causal_lm_name()]),
-                "synthesized `{loader}` config is not auto-loadable"
-            );
-            assert_eq!(config["model_type"], loader.model_type_name());
-            assert_eq!(
-                normal_loader_hint_from_external_config(&config.to_string()).unwrap(),
-                Some(loader.clone())
-            );
-            assert_native_config_deserializes(&loader, config);
-        }
+        let failed = |loader: &NormalLoaderType| {
+            let checked = std::panic::catch_unwind(|| check_native_config(loader));
+            checked.is_err()
+        };
+        let failed = gguf_loaders()
+            .filter(failed)
+            .map(|loader| loader.to_string())
+            .collect::<Vec<_>>();
+        assert!(failed.is_empty(), "no native config for {failed:?}");
+    }
+
+    fn check_native_config(loader: &NormalLoaderType) {
+        let (_, metadata, tensors) = default_fixture(loader);
+        let config = synthesize_normal_config_value(loader, &metadata, &tensors)
+            .unwrap_or_else(|error| panic!("failed to synthesize `{loader}` fixture: {error}"));
+        assert_eq!(
+            config["architectures"],
+            json!([loader.causal_lm_name()]),
+            "synthesized `{loader}` config is not auto-loadable"
+        );
+        assert_eq!(config["model_type"], loader.model_type_name());
+        assert_eq!(
+            normal_loader_hint_from_external_config(&config.to_string()).unwrap(),
+            Some(loader.clone())
+        );
+        assert_native_config_deserializes(loader, config);
     }
 
     #[test]
