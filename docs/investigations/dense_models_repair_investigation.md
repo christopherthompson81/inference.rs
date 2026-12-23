@@ -289,7 +289,7 @@ tests on the CPU; undoing the second fails the quantized load. A dead end on the
 
 **Finding:** the scores stay (safetensors 0.00044 and 0.00050, Q8_0 0.0035 and 0.0031). On the CPU all four greedy texts are
 Python's to the last of 48 tokens; on CUDA in BF16 three are, and the fourth lists the sights of Paris in another order. The
-Q8_0 file's text is fluent, but it puts the boiling point of water at 1000 degrees, which its KLD does not explain (Run 20).
+Q8_0 file's text is fluent, but it puts the boiling point of water at 1000 degrees, which its KLD does not explain (Run 22).
 
 Tiny: 4.4e-6 on the CPU, 2.1e-3 on CUDA; wrong variants 0.85 (RoPE base) to 2.7 (pairing).
 
@@ -307,36 +307,7 @@ degrees; a loop on Japanese. PLaMo 1 does not: the repository has SentencePiece'
 **Implies:** PLaMo 1 needs that file read. It is a unigram model with byte fallback, an NFKC table and no rewriting of
 spaces, which the `tokenizers` crate can hold.
 
-## Run 19 - 2026-12-23 13:27
-
-**Question:** does the tokenizer built from `tokenizer.model` give sentencepiece's ids?
-
-**Command:** a throwaway test over 769 texts (code, documentation, Japanese, 400 of random pieces) against sentencepiece 0.2.2.
-
-**Finding:** at first 60 texts differ, in runs of more than 16 spaces. The score I gave user-defined pieces (-0.1) was wrong: tiny
-models bisected in Python show 0.1 for each byte past the first, whatever the other scores are. With that, 732 are equal, 33
-split a run of spaces another way of the same score (sentencepiece adds in f32), and 4 differ otherwise: two hold a special token's
-name, which transformers splits off too; one is another tie; one has a half-width kana with a separate voicing mark, which the
-crate's NFKC table does not join. All 769 decode alike.
-
-The published weights, Q4_K at load: "Paris. The capital of the United States is Washington, D.C. ..."; a recursive Fibonacci;
-100 degrees Celsius at 1.01325 atmospheres; "東京です。東京は、日本の首都です。".
-
-**Implies:** both layouts of PLaMo 1 run. The unit test pins the score.
-
-## Run 20 - 2026-12-23 13:38
-
-**Question:** why does the Q8_0 file of PLaMo 2 say 1000 degrees where a Q8_0 load of the safetensors says 212?
-
-**Command:** the prompt token counts of both.
-
-**Finding:** 5 against 6. The file has no `add_bos_token` key, and the checkpoint's tokenizer adds the token. KLD runs on token ids, so
-it could not show this. llama.cpp drops the token too.
-
-**Implies:** a `plamo2` vocabulary without the key adds it now, and the file writes the checkpoint's text: 212 degrees Fahrenheit
-(100 degrees Celsius). Compare text as well as scores.
-
-## Run 21 - 2026-12-23 12:59
+## Run 19 - 2026-12-23 12:59
 
 **Question:** what does Beam's forward pass lack, and does it match the reference on a tiny checkpoint?
 
@@ -370,7 +341,7 @@ that is a quarter of Maple's error, so the head is smaller now and the tolerance
 
 **Implies:** the published model has 501B parameters, so this is all the evidence there is here.
 
-## Run 22 - 2026-12-23 13:04
+## Run 20 - 2026-12-23 13:04
 
 **Question:** does the fixture see the parts of Beam no config field turns off?
 
@@ -381,3 +352,62 @@ gate's bias every layout fails; without the depth-scaled residual sums it passes
 
 **Implies:** the last is no blind spot. The reference makes its `n`th sum `out / sqrt(n) + residual * sqrt((n - 1) / n)`, which times
 `sqrt(n)` is the plain sum, and an RMS norm stands before everything that reads it. The scaling is out of the code again.
+
+## Run 21 - 2026-12-23 13:27
+
+**Question:** does the tokenizer built from `tokenizer.model` give sentencepiece's ids?
+
+**Command:** a throwaway test over 769 texts (code, documentation, Japanese, 400 of random pieces) against sentencepiece 0.2.2.
+
+**Finding:** at first 60 texts differ, in runs of more than 16 spaces. The score I gave user-defined pieces (-0.1) was wrong: tiny
+models bisected in Python show 0.1 for each byte past the first, whatever the other scores are. With that, 732 are equal, 33
+split a run of spaces another way of the same score (sentencepiece adds in f32), and 4 differ otherwise: two hold a special token's
+name, which transformers splits off too; one is another tie; one has a half-width kana with a separate voicing mark, which the
+crate's NFKC table does not join. All 769 decode alike.
+
+The published weights, Q4_K at load: "Paris. The capital of the United States is Washington, D.C. ..."; a recursive Fibonacci;
+100 degrees Celsius at 1.01325 atmospheres; and on the Japanese prompt, that Tokyo is the capital.
+
+**Implies:** both layouts of PLaMo 1 run. The unit test pins the score.
+
+## Run 22 - 2026-12-23 13:38
+
+**Question:** why does the Q8_0 file of PLaMo 2 say 1000 degrees where a Q8_0 load of the safetensors says 212?
+
+**Command:** the prompt token counts of both.
+
+**Finding:** 5 against 6. The file has no `add_bos_token` key, and the checkpoint's tokenizer adds the token. KLD runs on token ids, so
+it could not show this. llama.cpp drops the token too.
+
+**Implies:** a `plamo2` vocabulary without the key adds it now, and the file writes the checkpoint's text: 212 degrees Fahrenheit
+(100 degrees Celsius). Compare text as well as scores.
+
+## Run 23 - 2026-12-23 13:51
+
+**Question:** does Jais 2 agree with llama.cpp on trained weights, when the official ones are gated?
+
+**Command:** a public fine-tune's Q4_K_M GGUF, `llama-perplexity` base and `inference quantize kld`, four greedy prompts.
+
+**Finding:** 0.00091 mean, 0.00069 median, PPL 23.195 for 23.190, and all four texts are the same.
+
+**Implies:** the GGUF path holds on trained weights. The official files, and trained weights in the safetensors layout, are still
+unseen, so Jais 2 stays off the page.
+
+## Run 24 - 2026-12-23 14:11
+
+**Question:** do the published safetensors of PLaMo 1 and Maple score as their GGUFs do?
+
+**Command:** `inference quantize kld -m <dir> --kld-base <base> --resident --device cpu --dtype bf16`, against llama.cpp's logits
+from the quantized GGUF.
+
+**Finding:**
+
+| model | safetensors, BF16 | the base's own GGUF in this engine | base PPL |
+| --- | --- | --- | --- |
+| PLaMo 1 (6 chunks) | 0.0101 / 0.0050, PPL 16.66 | 0.00043, PPL 16.32 | 16.33 (Q4_K_M) |
+| Maple (2 chunks) | 0.096 / 0.042, PPL 30.5 | 0.078 / 0.023, PPL 33.0 | 32.8 (TQ1_0) |
+
+Maple's took 20 minutes, and its 6 chunks passed a limit of 50, on a busy CPU.
+
+**Implies:** PLaMo 1's distance is what Q4_K_M rounds off. Maple's is within what llama.cpp differs from itself (Run 4). Both
+layouts of both models hold.
