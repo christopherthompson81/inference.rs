@@ -734,7 +734,7 @@ mod tests {
 
     // the expert types each test runs, with the experts' width: Unsloth's 35B-A3B mix, IQ4_KSS and IQ4_KS throughout
     // (their rows carry a scale), and Unsloth's Flash-Next mixes (IQ4_NL or Q8_0 down over 640)
-    const TYPE_SETS: [([GgufType; 2], usize); 9] = [
+    const TYPE_SETS: [([GgufType; 2], usize); 10] = [
         ([GgufType::Iq3S, GgufType::Iq4Xs], INTER),
         ([GgufType::Iq4Kss, GgufType::Iq4Kss], INTER),
         ([GgufType::Iq4Ks, GgufType::Iq4Ks], INTER),
@@ -748,6 +748,8 @@ mod tests {
         ([GgufType::Iq5Ks, GgufType::Iq6K], INTER),
         // ModelOpt NVFP4 checkpoints' experts, as llama.cpp's blocks
         ([GgufType::Nvfp4, GgufType::Nvfp4], INTER_32),
+        // the symmetric 1- and 2-bit types
+        ([GgufType::Q1_0, GgufType::Q2_0], INTER_32),
     ];
 
     fn check_against_dense(tokens: usize, routes: &[CpuExpertRoute]) -> Result<()> {

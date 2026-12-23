@@ -76,6 +76,10 @@ pub fn supports(dtype: impl Into<GgufType>) -> bool {
             | GgufType::Q6K
             | GgufType::Iq4Nl
             | GgufType::Mxfp4
+            | GgufType::Q1_0
+            | GgufType::Q2_0
+            | GgufType::Tq1_0
+            | GgufType::Tq2_0
             | GgufType::Nvfp4
             | GgufType::Nvfp4Tiled
             | GgufType::Q8_0Tiled
@@ -142,7 +146,8 @@ fn qk_for(dtype: GgufType) -> usize {
         | GgufType::Q8_1
         | GgufType::Iq4Nl
         | GgufType::Mxfp4 => 32,
-        GgufType::Nvfp4 | GgufType::Nvfp4Tiled => 64,
+        GgufType::Nvfp4 | GgufType::Nvfp4Tiled | GgufType::Q2_0 => 64,
+        GgufType::Q1_0 => 128,
         GgufType::Q2K
         | GgufType::Q3K
         | GgufType::Q4K
@@ -150,6 +155,8 @@ fn qk_for(dtype: GgufType) -> usize {
         | GgufType::Q6K
         | GgufType::Q6KTiled
         | GgufType::Q8K
+        | GgufType::Tq1_0
+        | GgufType::Tq2_0
         | GgufType::Iq4Xs
         | GgufType::Iq2Xxs
         | GgufType::Iq2Xs
@@ -198,6 +205,10 @@ fn ds_layout_for(dtype: GgufType) -> DsLayout {
         | GgufType::Q6KTiled
         | GgufType::Iq4Nl
         | GgufType::Mxfp4
+        | GgufType::Q1_0
+        | GgufType::Q2_0
+        | GgufType::Tq1_0
+        | GgufType::Tq2_0
         | GgufType::Nvfp4
         | GgufType::Nvfp4Tiled
         | GgufType::Iq4Xs
@@ -419,6 +430,10 @@ fn mmq_launcher(dtype: GgufType) -> Option<MmqLauncher> {
         GgufType::Q6KTiled => ffi::launch_mmq_gguf_q6_k_tiled,
         GgufType::Iq4Nl => ffi::launch_mmq_gguf_iq4_nl,
         GgufType::Mxfp4 => ffi::launch_mmq_gguf_mxfp4,
+        GgufType::Q1_0 => ffi::launch_mmq_gguf_q1_0,
+        GgufType::Q2_0 => ffi::launch_mmq_gguf_q2_0,
+        GgufType::Tq1_0 => ffi::launch_mmq_gguf_tq1_0,
+        GgufType::Tq2_0 => ffi::launch_mmq_gguf_tq2_0,
         GgufType::Nvfp4 => ffi::launch_mmq_gguf_nvfp4,
         GgufType::Nvfp4Tiled => ffi::launch_mmq_gguf_nvfp4_tiled,
         GgufType::Iq4Xs => ffi::launch_mmq_gguf_iq4_xs,
@@ -467,6 +482,10 @@ fn mmq_moe_launcher(dtype: GgufType) -> Option<MmqMoeLauncher> {
         GgufType::Q6KTiled => ffi::launch_mmq_gguf_q6_k_tiled_moe,
         GgufType::Iq4Nl => ffi::launch_mmq_gguf_iq4_nl_moe,
         GgufType::Mxfp4 => ffi::launch_mmq_gguf_mxfp4_moe,
+        GgufType::Q1_0 => ffi::launch_mmq_gguf_q1_0_moe,
+        GgufType::Q2_0 => ffi::launch_mmq_gguf_q2_0_moe,
+        GgufType::Tq1_0 => ffi::launch_mmq_gguf_tq1_0_moe,
+        GgufType::Tq2_0 => ffi::launch_mmq_gguf_tq2_0_moe,
         GgufType::Nvfp4 => ffi::launch_mmq_gguf_nvfp4_moe,
         GgufType::Nvfp4Tiled => ffi::launch_mmq_gguf_nvfp4_tiled_moe,
         GgufType::Iq4Xs => ffi::launch_mmq_gguf_iq4_xs_moe,

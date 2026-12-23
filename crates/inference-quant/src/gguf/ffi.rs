@@ -1619,6 +1619,10 @@ gguf_iq_tc_types!((iq4_ks, "IQ4_KS"),);
 gguf_iq_types!(
     (iq4_nl, "IQ4_NL"),
     (mxfp4, "MXFP4"),
+    (q1_0, "Q1_0"),
+    (q2_0, "Q2_0"),
+    (tq1_0, "TQ1_0"),
+    (tq2_0, "TQ2_0"),
     (iq4_xs, "IQ4_XS"),
     (iq2_xxs, "IQ2_XXS"),
     (iq2_xs, "IQ2_XS"),
@@ -1788,6 +1792,18 @@ pub(crate) const TYPE_LIBRARIES: &[(&str, super::kernel::GgufType, fn() -> Resul
         "mxfp4",
         super::kernel::GgufType::Mxfp4,
         mxfp4::ensure_loaded,
+    ),
+    ("q1_0", super::kernel::GgufType::Q1_0, q1_0::ensure_loaded),
+    ("q2_0", super::kernel::GgufType::Q2_0, q2_0::ensure_loaded),
+    (
+        "tq1_0",
+        super::kernel::GgufType::Tq1_0,
+        tq1_0::ensure_loaded,
+    ),
+    (
+        "tq2_0",
+        super::kernel::GgufType::Tq2_0,
+        tq2_0::ensure_loaded,
     ),
     (
         "iq4_xs",

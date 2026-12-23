@@ -4,7 +4,7 @@
 //! them.
 
 use inference_tensor::Result;
-use inference_tensor::quantized::Quantizer;
+use inference_tensor::quantized::{Quantizer, q1_q2, tq};
 use rayon::prelude::*;
 
 use super::iq_grid_quantize as grid;
@@ -1177,6 +1177,35 @@ fn quantize_nvfp4_block(
     }
 }
 
+// ggml's Q1_0, Q2_0, TQ1_0 and TQ2_0 encoders (ik_llama.cpp's are the same) weigh nothing by the imatrix
+fn quantize_q1_0_block(x: &[f32], _: Option<&[f32]>, out: &mut [u8], _: Quantizer) {
+    let b = q1_q2::quantize_q1_0(x.try_into().expect("a whole Q1_0 block"));
+    out[..2].copy_from_slice(&b.d.to_le_bytes());
+    out[2..].copy_from_slice(&b.qs);
+}
+
+fn quantize_q2_0_block(x: &[f32], _: Option<&[f32]>, out: &mut [u8], _: Quantizer) {
+    let b = q1_q2::quantize_q2_0(x.try_into().expect("a whole Q2_0 block"));
+    out[..2].copy_from_slice(&b.d.to_le_bytes());
+    out[2..].copy_from_slice(&b.qs);
+}
+
+fn quantize_tq1_0_block(x: &[f32], _: Option<&[f32]>, out: &mut [u8], _: Quantizer) {
+    let b = tq::quantize_tq1_0(x.try_into().expect("a whole TQ1_0 block"));
+    let (qs, rest) = out.split_at_mut(b.qs.len());
+    let (qh, d) = rest.split_at_mut(b.qh.len());
+    qs.copy_from_slice(&b.qs);
+    qh.copy_from_slice(&b.qh);
+    d.copy_from_slice(&b.d.to_le_bytes());
+}
+
+fn quantize_tq2_0_block(x: &[f32], _: Option<&[f32]>, out: &mut [u8], _: Quantizer) {
+    let b = tq::quantize_tq2_0(x.try_into().expect("a whole TQ2_0 block"));
+    let (qs, d) = out.split_at_mut(b.qs.len());
+    qs.copy_from_slice(&b.qs);
+    d.copy_from_slice(&b.d.to_le_bytes());
+}
+
 type BlockEncoder = fn(&[f32], Option<&[f32]>, &mut [u8], Quantizer);
 
 /// Whether [`quantize_rows`] writes `ty`.
@@ -1209,6 +1238,10 @@ pub fn can_quantize(ty: GgufType) -> bool {
             | GgufType::Iq4Kt
             | GgufType::Mxfp4
             | GgufType::Nvfp4
+            | GgufType::Q1_0
+            | GgufType::Q2_0
+            | GgufType::Tq1_0
+            | GgufType::Tq2_0
     )
 }
 
@@ -1331,6 +1364,26 @@ pub fn quantize_rows(
             QK_NVFP4,
             cols / QK_NVFP4 * BLOCK_NVFP4,
             Some(quantize_nvfp4_block),
+        ),
+        GgufType::Q1_0 => (
+            q1_q2::QK1_0,
+            cols / q1_q2::QK1_0 * q1_q2::Q1_0_BLOCK_BYTES,
+            Some(quantize_q1_0_block),
+        ),
+        GgufType::Q2_0 => (
+            q1_q2::QK2_0,
+            cols / q1_q2::QK2_0 * q1_q2::Q2_0_BLOCK_BYTES,
+            Some(quantize_q2_0_block),
+        ),
+        GgufType::Tq1_0 => (
+            tq::QK_TQ,
+            cols / tq::QK_TQ * tq::TQ1_0_BLOCK_BYTES,
+            Some(quantize_tq1_0_block),
+        ),
+        GgufType::Tq2_0 => (
+            tq::QK_TQ,
+            cols / tq::QK_TQ * tq::TQ2_0_BLOCK_BYTES,
+            Some(quantize_tq2_0_block),
         ),
         other => inference_tensor::bail!("{other:?} has no quantizer here"),
     };
@@ -1539,6 +1592,10 @@ mod tests {
             GgufType::Iq4Kt,
             GgufType::Mxfp4,
             GgufType::Nvfp4,
+            GgufType::Q1_0,
+            GgufType::Q2_0,
+            GgufType::Tq1_0,
+            GgufType::Tq2_0,
         ]
         .into_iter()
         .chain(LOW_BIT)

@@ -65,6 +65,10 @@ pub enum GgufType {
     Tq1_0,
     /// Ternary quantization (ggml type 35): 256 values packed in 2 bits (66 bytes / block).
     Tq2_0,
+    /// 1-bit symmetric quantization (ggml type 41): 128 sign bits with f16 mean-abs scale (18 bytes / block).
+    Q1_0,
+    /// 2-bit symmetric quantization (ggml type 42): 64 2-bit codes with f16 amax scale (18 bytes / block).
+    Q2_0,
     /// IQ4_KS regrouped into 16-row tiles for the multi-row matvec (`fast_mmvq::iq4_ks_to_tiled`): the same bytes
     /// in another order, held only on the GPU and never written to a file.
     Iq4KsTiled,
@@ -101,7 +105,7 @@ impl From<GgmlDType> for GgufType {
 
 impl GgufType {
     /// The types only our own kernels read; Candle cannot hold them in a `QTensor`.
-    pub const RAW_BLOCKS: [Self; 28] = [
+    pub const RAW_BLOCKS: [Self; 30] = [
         Self::Iq4Nl,
         Self::Iq4Xs,
         Self::Iq2Xxs,
@@ -128,6 +132,8 @@ impl GgufType {
         Self::Iq2Kl,
         Self::Nvfp4,
         Self::Mxfp4,
+        Self::Q1_0,
+        Self::Q2_0,
         Self::Tq1_0,
         Self::Tq2_0,
     ];
@@ -162,6 +168,8 @@ impl GgufType {
             Self::Mxfp4 => 39,
             Self::Tq1_0 => 34,
             Self::Tq2_0 => 35,
+            Self::Q1_0 => 41,
+            Self::Q2_0 => 42,
             Self::BF16 => 30,
             Self::Iq2Kt => 153,
             Self::Iq3Kt => 154,

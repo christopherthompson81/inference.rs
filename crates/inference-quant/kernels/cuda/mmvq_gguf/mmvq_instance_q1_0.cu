@@ -1,0 +1,9 @@
+#include "mmvq_gguf.cuh"
+
+MMVQ_PLAIN_BATCH_SET(q1_0, block_q1_0, QK1_0, QI1_0, VDR_Q1_0_Q8_1_MMVQ, vec_dot_q1_0_q8_1)
+MMVQ_LAUNCHER_PLAIN(q1_0, bf16, __nv_bfloat16)
+MMVQ_LAUNCHER_PLAIN(q1_0, f16, half)
+MMVQ_LAUNCHER_PLAIN(q1_0, f32, float)
+DEQUANTIZE_LOW_BIT_LAUNCHER(q1_0, QK1_0, bf16, __nv_bfloat16)
+DEQUANTIZE_LOW_BIT_LAUNCHER(q1_0, QK1_0, f16, half)
+DEQUANTIZE_LOW_BIT_LAUNCHER(q1_0, QK1_0, f32, float)

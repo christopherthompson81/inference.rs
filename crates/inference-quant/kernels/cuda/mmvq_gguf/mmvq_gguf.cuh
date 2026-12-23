@@ -1302,6 +1302,264 @@ vec_dot_mxfp4_q8_1(const void *__restrict__ vbq,
   return d * sumi;
 }
 
+// TQ1_0 (256 trits, five to a byte) and TQ2_0 (256 two-bit trits) under one f16 scale, from ggml-cuda's vecdotq.cuh
+#define QI_TQ1_0 (QK_K / 32)
+#define QI_TQ2_0 (QK_K / 32)
+typedef struct {
+  uint8_t qs[48];
+  uint8_t qh[4];
+  half d;
+} block_tq1_0;
+typedef struct {
+  uint8_t qs[QK_K / 4];
+  half d;
+} block_tq2_0;
+
+#define VDR_TQ1_0_Q8_1_MMVQ 1
+#define VDR_TQ2_0_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ int ggml_cuda_tq1_0_pack_digits4(const int dlo, const int dhi) {
+    return __byte_perm(dlo, dhi, 0x7351);
+}
+
+// Extract four TQ1_0 base-3 digits (0..2) as packed bytes.
+static __device__ __forceinline__ int ggml_cuda_tq1_0_digits4(const int b4, const int p3n) {
+    const int wlo = ((b4     ) & 0x00FF00FF) * p3n;
+    const int whi = ((b4 >> 8) & 0x00FF00FF) * p3n;
+
+    const int dlo = (wlo & 0x00FF00FF) * 3;
+    const int dhi = (whi & 0x00FF00FF) * 3;
+
+    return ggml_cuda_tq1_0_pack_digits4(dlo, dhi);
+}
+
+static __device__ __forceinline__ int ggml_cuda_tq2_0_unpack4(const uint32_t q, const int shift) {
+    return __vsub4((q >> shift) & 0x03030303, 0x01010101);
+}
+
+// Load 4 bytes from a 2-byte-aligned TQ block via 4-byte-aligned reads.
+static __device__ __forceinline__ int ggml_cuda_tq_load_u32(const uint32_t * p, const int idx, const int odd) {
+    return (int) __funnelshift_r(p[idx], odd ? p[idx + 1] : 0u, 16 * odd);
+}
+
+static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_tq1_0 * bq = (const block_tq1_0 *) vbq + kbx;
+    const int odd = ((uintptr_t) bq->qs >> 1) & 1;
+    const uint32_t * p = (const uint32_t *)((const char *) bq->qs - 2 * odd);
+
+    const int w_04 = ggml_cuda_tq_load_u32(p, iqs, odd);
+    const int w_56 = ggml_cuda_tq_load_u32(p, 8 + (iqs & 3), odd);
+    const int w_7  = (iqs < 4) ? w_56 : ggml_cuda_tq_load_u32(p, 12, odd);
+
+    int v_lo = w_04 & 0x00FF00FF;
+    int v_hi = (w_04 >> 8) & 0x00FF00FF;
+
+    float sumf = 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int u = get_int_b4(bq8_1[k].qs, iqs);
+        const float d8 = __low2float(bq8_1[k].ds);
+
+        const int dlo = v_lo * 3;
+        const int dhi = v_hi * 3;
+        if (k < 4) {
+            v_lo = dlo & 0x00FF00FF;
+            v_hi = dhi & 0x00FF00FF;
+        }
+        const int s4 = __vsub4(ggml_cuda_tq1_0_pack_digits4(dlo, dhi), 0x01010101);
+        const int sumi = ggml_cuda_dp4a(s4, u, 0);
+        sumf += d8 * sumi;
+    }
+
+    {
+        const int p3_5 = (iqs < 4) ? 1 : 3;
+        const int u5 = get_int_b4(bq8_1[5].qs, iqs);
+        const float d8 = __low2float(bq8_1[5].ds);
+
+        const int wlo5 = (w_56 & 0x00FF00FF) * p3_5;
+        const int whi5 = ((w_56 >> 8) & 0x00FF00FF) * p3_5;
+        const int dlo5 = (wlo5 & 0x00FF00FF) * 3;
+        const int dhi5 = (whi5 & 0x00FF00FF) * 3;
+        v_lo = dlo5 & 0x00FF00FF;
+        v_hi = dhi5 & 0x00FF00FF;
+
+        const int s4 = __vsub4(ggml_cuda_tq1_0_pack_digits4(dlo5, dhi5), 0x01010101);
+        const int sumi = ggml_cuda_dp4a(s4, u5, 0);
+        sumf += d8 * sumi;
+    }
+
+    {
+        const int u6 = get_int_b4(bq8_1[6].qs, iqs);
+        const float d8 = __low2float(bq8_1[6].ds);
+
+        const int v_lo6 = v_lo * 3;
+        const int v_hi6 = v_hi * 3;
+        const int dlo6 = (v_lo6 & 0x00FF00FF) * 3;
+        const int dhi6 = (v_hi6 & 0x00FF00FF) * 3;
+
+        const int s4 = __vsub4(ggml_cuda_tq1_0_pack_digits4(dlo6, dhi6), 0x01010101);
+        const int sumi = ggml_cuda_dp4a(s4, u6, 0);
+        sumf += d8 * sumi;
+    }
+
+    {
+        static constexpr int p3_7_table[8] = {81, 81, 81, 81, 1, 3, 9, 27};
+        const int u7 = get_int_b4(bq8_1[7].qs, iqs);
+        const float d8 = __low2float(bq8_1[7].ds);
+
+        const int s4 = __vsub4(ggml_cuda_tq1_0_digits4(w_7, p3_7_table[iqs]), 0x01010101);
+        const int sumi = ggml_cuda_dp4a(s4, u7, 0);
+        sumf += d8 * sumi;
+    }
+
+    return (float) bq->d * sumf;
+}
+
+static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const int c    = iqs >> 2;
+    const int lane = iqs & 3;
+    const int j    = 2 * iqs;
+    const block_q8_1 * bq8_half = bq8_1 + 4 * c;
+
+    const block_tq2_0 * bq = (const block_tq2_0 *) vbq + kbx;
+    const int odd = ((uintptr_t) bq->qs >> 1) & 1;
+    const uint32_t * p = (const uint32_t *)((const char *) bq->qs - 2 * odd);
+
+    const uint32_t p0 = p[j + 0];
+    const uint32_t p1 = p[j + 1];
+    const uint32_t p2 = odd ? p[j + 2] : 0u;
+
+    const int my_w0 = (int) __funnelshift_r(p0, p1, 16 * odd);
+    const int my_w1 = (int) __funnelshift_r(p1, p2, 16 * odd);
+
+    float sumf = 0.0f;
+
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int u0 = get_int_b4(bq8_half[l].qs, 2 * lane + 0);
+        const int u1 = get_int_b4(bq8_half[l].qs, 2 * lane + 1);
+        const float d8 = __low2float(bq8_half[l].ds);
+
+        const int d4_a = ggml_cuda_tq2_0_unpack4(my_w0, 2 * l);
+        const int d4_b = ggml_cuda_tq2_0_unpack4(my_w1, 2 * l);
+        int sumi = ggml_cuda_dp4a(d4_a, u0, 0);
+        sumi     = ggml_cuda_dp4a(d4_b, u1, sumi);
+        sumf    += d8 * sumi;
+    }
+
+    return (float) bq->d * sumf;
+}
+
+// Q1_0 (128 signs) and Q2_0 (64 codes of -1 to 2) under one f16 scale, from ggml-cuda's vecdotq.cuh and convert.cu
+#define QK1_0 128
+#define QI1_0 (QK1_0 / 32)
+#define QK2_0 64
+#define QI2_0 (QK2_0 / 32)
+typedef struct {
+  half d;
+  uint8_t qs[QK1_0 / 8];
+} block_q1_0;
+typedef struct {
+  half d;
+  uint8_t qs[QK2_0 / 4];
+} block_q2_0;
+
+#define VDR_Q1_0_Q8_1_MMVQ 1
+#define VDR_Q2_0_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q1_0 * bq1_0 = (const block_q1_0 *) vbq + kbx;
+
+    // Q1_0: 128 elements with ONE scale
+    // Q8_1: 32 elements per block with individual scales
+    // iqs selects which of the 4 chunks of 32 elements to process (0-3)
+
+    const float     d1 = bq1_0->d;
+    const int16_t * qs = (const int16_t *) bq1_0->qs + iqs * 2;
+
+    // Process only the chunk specified by iqs
+    const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int q  = qs[j];
+
+        const int u0 = get_int_b4(bq8_1_chunk->qs, j*4+0);
+        const int u1 = get_int_b4(bq8_1_chunk->qs, j*4+1);
+        const int u2 = get_int_b4(bq8_1_chunk->qs, j*4+2);
+        const int u3 = get_int_b4(bq8_1_chunk->qs, j*4+3);
+
+        // unpack crumbs into nibble indices
+        const int n0 = __byte_perm(0x11100100, 0x11100100, q >> 0); // [0, 1, 4, 5] [ 8,  9, 12, 13]
+        const int n1 = __byte_perm(0x11100100, 0x11100100, q >> 2); // [2, 3, 6, 7] [10, 11, 14, 15]
+        // unpack nibbles into byte values
+        const int s0 = __byte_perm(0x01FF, 0x01FF, n0 >>  0);
+        const int s1 = __byte_perm(0x01FF, 0x01FF, n1 >>  0);
+        const int s2 = __byte_perm(0x01FF, 0x01FF, n0 >> 16);
+        const int s3 = __byte_perm(0x01FF, 0x01FF, n1 >> 16);
+        // unshuffle values
+        const int v0 = __byte_perm(s0, s1, 0x5410);
+        const int v1 = __byte_perm(s0, s1, 0x7632);
+        const int v2 = __byte_perm(s2, s3, 0x5410);
+        const int v3 = __byte_perm(s2, s3, 0x7632);
+
+        sumi = ggml_cuda_dp4a(v0, u0, sumi);
+        sumi = ggml_cuda_dp4a(v1, u1, sumi);
+        sumi = ggml_cuda_dp4a(v2, u2, sumi);
+        sumi = ggml_cuda_dp4a(v3, u3, sumi);
+    }
+
+    // Apply Q1_0's single scale and this chunk's Q8_1 scale
+    const float d8 = __low2float(bq8_1_chunk->ds);
+    return d1 * d8 * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q2_0 * bq2_0 = (const block_q2_0 *) vbq + kbx;
+
+    // Q2_0 (group 64): 64 elements with ONE scale, 2 bits per element (4 elements per byte)
+    // Q8_1: 32 elements per block with individual scales
+    // iqs selects which of the 2 chunks of 32 elements to process (0-1)
+
+    const float     d2 = bq2_0->d;
+    const int16_t * qs = (const int16_t *) bq2_0->qs + iqs * 4;
+
+    // Process only the chunk specified by iqs
+    const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int q  = qs[j];
+        const int u  = get_int_b4(bq8_1_chunk->qs, j*2+0);
+        const int v  = get_int_b4(bq8_1_chunk->qs, j*2+1);
+
+        // unpack even and odd crumbs into byte values
+        const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
+        const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
+        // unshuffle values
+        const int qx = __byte_perm(qe, qo, 0x5140);
+        const int qy = __byte_perm(qe, qo, 0x7362);
+
+        sumi = ggml_cuda_dp4a(u, qx, sumi);
+        sumi = ggml_cuda_dp4a(v, qy, sumi);
+    }
+
+    // Apply Q2_0's single scale and this chunk's Q8_1 scale
+    const float d8 = __low2float(bq8_1_chunk->ds);
+    return d2 * d8 * sumi;
+}
+
 #define VDR_IQ4_XS_Q8_1_MMVQ 4
 
 static __device__ __forceinline__ float
@@ -2353,6 +2611,68 @@ static __global__ void dequantize_block_mxfp4(const void *__restrict__ vx, dst_t
   y[0] = ggml_cuda_cast<dst_t>(d * kvalues_fp4[q & 0x0F]);
   y[QK_MXFP4 / 2] = ggml_cuda_cast<dst_t>(d * kvalues_fp4[q >> 4]);
 }
+
+// one block per CUDA block of 32 threads, each writing its share of the values
+template <typename dst_t>
+static __global__ void dequantize_block_q1_0(const void *__restrict__ vx, dst_t *__restrict__ yy) {
+  const block_q1_0 &xb = ((const block_q1_0 *)vx)[blockIdx.x];
+  const float d = xb.d;
+  constexpr int n = QK1_0 / WARP_SIZE;
+#pragma unroll
+  for (int k = 0; k < n; ++k) {
+    const int j = n * threadIdx.x + k;
+    yy[(int64_t)blockIdx.x * QK1_0 + j] = ggml_cuda_cast<dst_t>((xb.qs[j / 8] >> (j % 8)) & 1 ? d : -d);
+  }
+}
+
+template <typename dst_t>
+static __global__ void dequantize_block_q2_0(const void *__restrict__ vx, dst_t *__restrict__ yy) {
+  const block_q2_0 &xb = ((const block_q2_0 *)vx)[blockIdx.x];
+  const float d = xb.d;
+  constexpr int n = QK2_0 / WARP_SIZE;
+#pragma unroll
+  for (int k = 0; k < n; ++k) {
+    const int j = n * threadIdx.x + k;
+    yy[(int64_t)blockIdx.x * QK2_0 + j] = ggml_cuda_cast<dst_t>(d * (((xb.qs[j / 4] >> (2 * (j % 4))) & 3) - 1));
+  }
+}
+
+template <typename dst_t>
+static __global__ void dequantize_block_tq1_0(const void *__restrict__ vx, dst_t *__restrict__ yy) {
+  static constexpr int pow3[5] = {1, 3, 9, 27, 81};
+  const block_tq1_0 &xb = ((const block_tq1_0 *)vx)[blockIdx.x];
+  const float d = xb.d;
+  constexpr int n = QK_K / WARP_SIZE;
+#pragma unroll
+  for (int k = 0; k < n; ++k) {
+    const int j = n * threadIdx.x + k;
+    // five trits from each of 32 bytes, then of 16, then four from each of the last 4
+    const uint8_t q = j < 160   ? xb.qs[j % 32] * pow3[j / 32]
+                      : j < 240 ? xb.qs[32 + j % 16] * pow3[(j - 160) / 16]
+                                : xb.qh[j % 4] * pow3[(j - 240) / 4];
+    yy[(int64_t)blockIdx.x * QK_K + j] = ggml_cuda_cast<dst_t>(d * (((q * 3) >> 8) - 1));
+  }
+}
+
+template <typename dst_t>
+static __global__ void dequantize_block_tq2_0(const void *__restrict__ vx, dst_t *__restrict__ yy) {
+  const block_tq2_0 &xb = ((const block_tq2_0 *)vx)[blockIdx.x];
+  const float d = xb.d;
+  constexpr int n = QK_K / WARP_SIZE;
+#pragma unroll
+  for (int k = 0; k < n; ++k) {
+    const int j = n * threadIdx.x + k;
+    const int q = (xb.qs[32 * (j / 128) + j % 32] >> (2 * (j % 128 / 32))) & 3;
+    yy[(int64_t)blockIdx.x * QK_K + j] = ggml_cuda_cast<dst_t>(d * (q - 1));
+  }
+}
+
+#define DEQUANTIZE_LOW_BIT_LAUNCHER(tag, qk, dst_tag, dst_c_type)                                         \
+  extern "C" void launch_dequantize_##tag##_##dst_tag(const void *vx, void *dst, int64_t nrows, int64_t ncols, \
+                                                     void *stream) {                                     \
+    dequantize_block_##tag<dst_c_type><<<(unsigned int)(nrows * ncols / qk), WARP_SIZE, 0,                \
+                                         static_cast<cudaStream_t>(stream)>>>(vx, (dst_c_type *)dst);    \
+  }
 
 #define DEQUANTIZE_MXFP4_LAUNCHER(dst_tag, dst_c_type)                                                  \
   extern "C" void launch_dequantize_mxfp4_##dst_tag(const void *vx, void *dst, int64_t nrows, int64_t ncols, \

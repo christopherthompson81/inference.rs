@@ -52,8 +52,12 @@ enum ggml_type {
     GGML_TYPE_IQ4_XS  = 23,
     GGML_TYPE_IQ1_M   = 29,
     GGML_TYPE_BF16    = 30,
+    GGML_TYPE_TQ1_0   = 34,
+    GGML_TYPE_TQ2_0   = 35,
     GGML_TYPE_MXFP4   = 39,
     GGML_TYPE_NVFP4   = 40,
+    GGML_TYPE_Q1_0    = 41,
+    GGML_TYPE_Q2_0    = 42,
     GGML_TYPE_IQ2_K   = 137,
     GGML_TYPE_IQ3_K   = 138,
     GGML_TYPE_IQ4_K   = 139,
@@ -106,6 +110,19 @@ static constexpr __host__ __device__ bool mmq_byte_rows(ggml_type type) {
 #define QK4_1 32
 #define QR4_1 2
 #define QI4_1 (QK4_1 / (4 * QR4_1))
+
+#define QR_TQ1_0 1
+#define QI_TQ1_0 (QK_K / 32)
+#define QR_TQ2_0 1
+#define QI_TQ2_0 (QK_K / 32)
+
+#define QK1_0 128
+#define QR1_0 1
+#define QI1_0 (QK1_0 / 32)
+
+#define QK2_0 64
+#define QR2_0 1
+#define QI2_0 (QK2_0 / 32)
 
 #define QK_MXFP4 32
 #define QR_MXFP4 2
@@ -176,6 +193,10 @@ static constexpr __host__ __device__ bool mmq_byte_rows(ggml_type type) {
 
 typedef struct { half d; uint8_t qs[QK4_0 / 2]; } block_q4_0;
 typedef struct { half2 dm; uint8_t qs[QK4_1 / 2]; } block_q4_1;
+typedef struct { uint8_t qs[48]; uint8_t qh[4]; half d; } block_tq1_0;
+typedef struct { uint8_t qs[QK_K/4]; half d; } block_tq2_0;
+typedef struct { half d; uint8_t qs[QK1_0/8]; } block_q1_0;
+typedef struct { half d; uint8_t qs[QK2_0/4]; } block_q2_0;
 typedef struct { uint8_t e; uint8_t qs[QK_MXFP4/2]; } block_mxfp4;
 typedef struct { uint8_t d[QK_NVFP4/QK_NVFP4_SUB]; uint8_t qs[QK_NVFP4/2]; } block_nvfp4;
 typedef struct { half d; uint8_t qh[4]; uint8_t qs[QK5_0 / 2]; } block_q5_0;
@@ -502,6 +523,10 @@ template<> struct ggml_cuda_type_traits<GGML_TYPE_Q4_K>    { static constexpr in
 template<> struct ggml_cuda_type_traits<GGML_TYPE_Q5_K>    { static constexpr int qk = QK_K;   static constexpr int qr = QR5_K;  static constexpr int qi = QI5_K; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_Q6_K>    { static constexpr int qk = QK_K;   static constexpr int qr = QR6_K;  static constexpr int qi = QI6_K; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_Q6_K_TILED> { static constexpr int qk = QK_K;   static constexpr int qr = QR6_K;  static constexpr int qi = QI6_K; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_Q1_0>    { static constexpr int qk = QK1_0; static constexpr int qr = QR1_0; static constexpr int qi = QI1_0; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_Q2_0>    { static constexpr int qk = QK2_0; static constexpr int qr = QR2_0; static constexpr int qi = QI2_0; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_TQ1_0>   { static constexpr int qk = QK_K; static constexpr int qr = QR_TQ1_0; static constexpr int qi = QI_TQ1_0; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_TQ2_0>   { static constexpr int qk = QK_K; static constexpr int qr = QR_TQ2_0; static constexpr int qi = QI_TQ2_0; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_MXFP4>   { static constexpr int qk = QK_MXFP4; static constexpr int qr = QR_MXFP4; static constexpr int qi = QI_MXFP4; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_NVFP4>   { static constexpr int qk = QK_NVFP4; static constexpr int qr = QR_NVFP4; static constexpr int qi = QI_NVFP4; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_NVFP4_TILED> { static constexpr int qk = QK_NVFP4; static constexpr int qr = QR_NVFP4; static constexpr int qi = QI_NVFP4; };
