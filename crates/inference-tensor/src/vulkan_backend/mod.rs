@@ -2706,38 +2706,67 @@ pub(crate) fn quantize_to_qtensor(
         return Ok(None);
     }
     let device = tensor.device().as_vulkan_device()?.clone();
-    // Legacy 32-value formats are faster on CPU than reading back through staging memory (24-62 ms vs 16-39 ms).
-    let super_kind = match dtype {
-        GgmlDType::Q4K => inference_vulkan::SuperBlockQuantKind::Q4K,
-        GgmlDType::Q5K => inference_vulkan::SuperBlockQuantKind::Q5K,
-        GgmlDType::Q6K => inference_vulkan::SuperBlockQuantKind::Q6K,
-        _ => return Ok(None),
+    let block_kind = match dtype {
+        GgmlDType::Q8_0 => Some(inference_vulkan::WeightQuantKind::Q8_0),
+        GgmlDType::Q4_0 => Some(inference_vulkan::WeightQuantKind::Q4_0),
+        GgmlDType::Q4_1 => Some(inference_vulkan::WeightQuantKind::Q4_1),
+        GgmlDType::Q5_0 => Some(inference_vulkan::WeightQuantKind::Q5_0),
+        GgmlDType::Q5_1 => Some(inference_vulkan::WeightQuantKind::Q5_1),
+        _ => None,
     };
-    if !elems.is_multiple_of(256) {
-        return Ok(None);
-    }
-    let supers = elems / 256;
-    let out_bytes = supers * super_kind.block_bytes();
-    let out = Arc::new(device.buffer(word_bytes(out_bytes))?);
-    device
-        .context
-        .submit(|r| {
-            r.quantize_k_weight(&inference_vulkan::QuantizeKWeight {
-                kind: super_kind,
-                src_dtype,
-                src: &src_buf,
-                out: &out,
-                supers,
+    let super_kind = match dtype {
+        GgmlDType::Q4K => Some(inference_vulkan::SuperBlockQuantKind::Q4K),
+        GgmlDType::Q5K => Some(inference_vulkan::SuperBlockQuantKind::Q5K),
+        GgmlDType::Q6K => Some(inference_vulkan::SuperBlockQuantKind::Q6K),
+        _ => None,
+    };
+    let (out, out_bytes) = if let Some(kind) = block_kind {
+        if !elems.is_multiple_of(32) {
+            return Ok(None);
+        }
+        let blocks = elems / 32;
+        let out_bytes = blocks * kind.block_bytes();
+        let out = Arc::new(device.buffer(word_bytes(out_bytes))?);
+        device
+            .context
+            .record(|r| {
+                r.quantize_weight(&inference_vulkan::QuantizeWeight {
+                    kind,
+                    src_dtype,
+                    src: &src_buf,
+                    out: &out,
+                    blocks,
+                })
             })
-        })
-        .map_err(vk_err)?;
-    let mut bytes = out.read().map_err(vk_err)?;
-    bytes.truncate(out_bytes);
-    let qt = crate::quantized::ggml_file::qtensor_from_ggml(
-        dtype,
-        &bytes,
+            .map_err(vk_err)?;
+        (out, out_bytes)
+    } else if let Some(kind) = super_kind {
+        if !elems.is_multiple_of(256) {
+            return Ok(None);
+        }
+        let supers = elems / 256;
+        let out_bytes = supers * kind.block_bytes();
+        let out = Arc::new(device.buffer(word_bytes(out_bytes))?);
+        device
+            .context
+            .record(|r| {
+                r.quantize_k_weight(&inference_vulkan::QuantizeKWeight {
+                    kind,
+                    src_dtype,
+                    src: &src_buf,
+                    out: &out,
+                    supers,
+                })
+            })
+            .map_err(vk_err)?;
+        (out, out_bytes)
+    } else {
+        return Ok(None);
+    };
+    let storage = crate::quantized::QVulkanStorage::from_gpu(dtype, out_bytes, out, &device);
+    let qt = crate::quantized::QTensor::new(
+        crate::quantized::QStorage::Vulkan(storage),
         tensor.dims().to_vec(),
-        tensor.device(),
     )?;
     Ok(Some(qt))
 }
