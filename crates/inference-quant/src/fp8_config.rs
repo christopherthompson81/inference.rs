@@ -656,6 +656,22 @@ impl CheckpointQuantConfig {
     }
 }
 
+/// Refuses a module a native FP8 config excludes whose checkpoint has a scale all the same: its weight is not plain.
+pub(crate) fn reject_excluded_scale(
+    config: &crate::QuantizedConfig,
+    vb: &crate::ShardedVarBuilder,
+) -> CandleResult<()> {
+    if matches!(config, crate::QuantizedConfig::Fp8 { .. })
+        && resolve_scale_name(vb, FP8_WEIGHT_SCALE_ALIASES, "weight")?.is_some()
+    {
+        inference_tensor::bail!(
+            "FP8-excluded module `{}` unexpectedly has a weight scale",
+            vb.prefix()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn checkpoint_linear_b(
     in_dim: usize,
     out_dim: usize,
@@ -673,14 +689,7 @@ pub(crate) fn checkpoint_linear_b(
         );
     }
     let Some(spec) = config.resolve_fp8(&vb.prefix())? else {
-        if matches!(config, crate::QuantizedConfig::Fp8 { .. })
-            && resolve_scale_name(&vb, FP8_WEIGHT_SCALE_ALIASES, "weight")?.is_some()
-        {
-            inference_tensor::bail!(
-                "FP8-excluded module `{}` unexpectedly has a weight scale",
-                vb.prefix()
-            );
-        }
+        reject_excluded_scale(config, &vb)?;
         return unquantized_linear_b(in_dim, out_dim, bias, hints, vb);
     };
     if !vb.contains_tensor("weight") {

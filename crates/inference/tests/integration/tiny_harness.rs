@@ -16,7 +16,7 @@ use inference_quant::requantize::{
     DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
 };
 use inference_tensor::{
-    Device, Tensor,
+    DType, Device, Tensor,
     quantized::{
         GgmlDType, QTensor,
         gguf_file::{self, Value as GgufValue},
@@ -31,6 +31,8 @@ mod traces;
 const TEXT_GGUF_NAME: &str = "text.gguf";
 const MMPROJ_GGUF_NAME: &str = "mmproj.gguf";
 const NORM_EPS: f32 = 1e-5;
+const FP8_BLOCK: usize = 128;
+const F8E4M3_MAX: f32 = 448.0;
 pub(crate) const UPDATE_TRANSFORMERS_GOLDENS_ENV: &str = "INFERENCE_UPDATE_TRANSFORMERS_GOLDENS";
 const TRANSFORMERS_GOLDENS_DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -792,6 +794,21 @@ pub(crate) async fn load_hf_cpu(dir: &Path, paged: bool) -> anyhow::Result<Model
     Ok(b.build().await?)
 }
 
+#[cfg(feature = "cuda")]
+pub(crate) async fn load_hf_cuda(
+    dir: &Path,
+    dtype: ModelDType,
+    paged: bool,
+) -> anyhow::Result<Model> {
+    let mut b = TextModelBuilder::new(dir.to_string_lossy())
+        .with_dtype(dtype)
+        .with_device("cuda:0");
+    if paged {
+        b = b.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+    }
+    Ok(b.build().await?)
+}
+
 pub(crate) async fn load_gguf_cpu(
     gguf_dir: &Path,
     gguf_file: &str,
@@ -1227,6 +1244,130 @@ pub(crate) fn run_transformers_reference<T: serde::de::DeserializeOwned>(
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// Stores the weights as blockwise FP8 releases do: those `quantized` accepts (by module name) in E4M3 with an F32
+/// `weight_scale_inv` per block, those `full` accepts in F32, the rest in BF16.
+pub(crate) fn blockwise_fp8_weights(
+    weights: HashMap<String, Tensor>,
+    quantized: impl Fn(&str) -> bool,
+    full: impl Fn(&str) -> bool,
+) -> anyhow::Result<HashMap<String, Tensor>> {
+    let mut stored = HashMap::new();
+    for (name, weight) in weights {
+        let Some(module) = name.strip_suffix(".weight").filter(|m| quantized(m)) else {
+            let dtype = if full(&name) { DType::F32 } else { DType::BF16 };
+            stored.insert(name, weight.to_dtype(dtype)?);
+            continue;
+        };
+        let mut rows = weight.to_vec2::<f32>()?;
+        let (height, width) = weight.dims2()?;
+        let grid = (height.div_ceil(FP8_BLOCK), width.div_ceil(FP8_BLOCK));
+        let mut scales = vec![0f32; grid.0 * grid.1];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, value) in row.iter().enumerate() {
+                let scale = &mut scales[r / FP8_BLOCK * grid.1 + c / FP8_BLOCK];
+                *scale = scale.max(value.abs() / F8E4M3_MAX);
+            }
+        }
+        for (r, row) in rows.iter_mut().enumerate() {
+            for (c, value) in row.iter_mut().enumerate() {
+                *value /= scales[r / FP8_BLOCK * grid.1 + c / FP8_BLOCK];
+            }
+        }
+        stored.insert(
+            format!("{module}.weight_scale_inv"),
+            Tensor::from_vec(scales, grid, &Device::Cpu)?,
+        );
+        stored.insert(
+            name,
+            Tensor::from_vec(rows.concat(), (height, width), &Device::Cpu)?
+                .to_dtype(DType::F8E4M3)?,
+        );
+    }
+    Ok(stored)
+}
+
+/// A reference's greedy continuation of a prompt, and its logits at each prompt position and then each decode step.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReferenceLogits {
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) logits: Vec<Vec<f32>>,
+}
+
+fn log_softmax(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let log_sum = logits.iter().map(|l| (l - max).exp()).sum::<f32>().ln() + max;
+    logits.iter().map(|l| l - log_sum).collect()
+}
+
+/// Compares every prompt position's logits, then every vocabulary entry's log-probability at each cached greedy decode
+/// step; returns the two largest differences.
+pub(crate) async fn assert_matches_reference_logits(
+    label: &str,
+    model: &Model,
+    prompt: &[u32],
+    reference: &ReferenceLogits,
+    tol: f32,
+) -> anyhow::Result<(f32, f32)> {
+    let vocab = reference.logits[0].len();
+    anyhow::ensure!(reference.logits.len() == prompt.len() + reference.tokens.len() - 1);
+    let out = model
+        .prompt_logits(PromptLogitsRequest {
+            reference: None,
+            record_from: None,
+            decode_from: None,
+            model: None,
+            prompt: PromptInput::Tokens(prompt.to_vec()),
+            output: inference::LogitsOutput::Logits,
+            audio: Vec::new(),
+        })
+        .await?;
+    let logits = out.logits.expect("the request asked for logits");
+    let prefill = max_abs_diff(&logits, &reference.logits[..prompt.len()].concat());
+
+    let request = serde_json::json!({
+        "model": "default",
+        "prompt": prompt,
+        "max_tokens": reference.tokens.len(),
+        "temperature": 0.0,
+        "logprobs": vocab,
+        "ignore_eos": true,
+    });
+    let response: serde_json::Value = serde_json::from_str(
+        &model
+            .completion_json(request.to_string().as_bytes())
+            .await?,
+    )?;
+    let steps = response["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing logprobs in {response}"))?;
+    anyhow::ensure!(steps.len() == reference.tokens.len(), "{label}: decode len");
+    let mut decode = 0f32;
+    for (i, (step, &expected)) in steps.iter().zip(&reference.tokens).enumerate() {
+        let top = step["top_logprobs"].as_array().expect("top_logprobs array");
+        anyhow::ensure!(top.len() == vocab, "{label}: {} logprobs", top.len());
+        let token = top[0]["token"].as_u64().unwrap_or_default() as u32;
+        let wanted = log_softmax(&reference.logits[prompt.len() - 1 + i]);
+        let diff = top
+            .iter()
+            .map(|entry| {
+                let id = entry["token"].as_u64().unwrap_or_default() as usize;
+                (entry["logprob"].as_f64().unwrap_or(f64::NAN) as f32 - wanted[id]).abs()
+            })
+            .fold(0f32, f32::max);
+        anyhow::ensure!(
+            token == expected,
+            "{label} step {i}: token {token} != {expected} (prefill diff {prefill}, step diff {diff})"
+        );
+        decode = decode.max(diff);
+    }
+    eprintln!("{label}: max prefill diff {prefill:.3e}, max decode diff {decode:.3e}");
+    anyhow::ensure!(
+        prefill < tol && decode < tol,
+        "{label}: prefill diff {prefill}, decode diff {decode}, tol {tol}"
+    );
+    Ok((prefill, decode))
 }
 
 pub(crate) fn zeros(
