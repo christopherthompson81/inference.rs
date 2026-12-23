@@ -411,3 +411,22 @@ Maple's took 20 minutes, and its 6 chunks passed a limit of 50, on a busy CPU.
 
 **Implies:** PLaMo 1's distance is what Q4_K_M rounds off. Maple's is within what llama.cpp differs from itself (Run 4). Both
 layouts of both models hold.
+
+## Run 25 - 2026-12-23 14:46
+
+**Question:** does Jais 2 run on its official safetensors?
+
+**Command:** `inference quantize kld -m <dir> --kld-base <base> --resident` on CUDA, also with `--decode`, against logits
+transformers wrote in f32 on the CPU; then greedy text of four prompts and a chat, transformers in BF16.
+
+**Finding:**
+
+| text | mean / median KLD | PPL, transformers |
+| --- | --- | --- |
+| 6 chunks of 512 | 0.0027 / 0.0011 | 39.36, 39.31 |
+| the same, by decode steps | 0.0026 / 0.0012 | 39.22, 39.31 |
+| 1 chunk of 4096 | 0.0025 / 0.0008 | 14.45, 14.39 |
+
+Prompt token counts and all five texts are the same. The config has `rope_theta` at its root.
+
+**Implies:** Jais 2 is proven on its published weights, so it goes back on the page.
