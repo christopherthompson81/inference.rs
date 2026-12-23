@@ -6,11 +6,13 @@ use crate::kit::Buffer;
 use crate::{Error, Recorder, Result};
 
 pub(crate) const QUANTIZE_WEIGHT_BINDINGS: usize = 2;
+pub(crate) const IQ_IMAT_QUANTIZE_BINDINGS: usize = 3;
 pub(crate) const IQ_GRID_QUANTIZE_BINDINGS: usize = 6;
 pub(crate) const KT_QUANTIZE_BINDINGS: usize = 5;
 pub(crate) const MXFP4_QUANTIZE_BINDINGS: usize = 3;
 pub(crate) const AFQ_QUANTIZE_BINDINGS: usize = 4;
 pub(crate) const QUANTIZE_WEIGHT_PUSH_BYTES: u32 = 4 * 4;
+pub(crate) const IQ_IMAT_QUANTIZE_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const IQ_GRID_QUANTIZE_PUSH_BYTES: u32 = 8 * 4;
 pub(crate) const KT_QUANTIZE_PUSH_BYTES: u32 = 16 * 4;
 const WORKGROUP_SIZE: usize = 128;
@@ -193,7 +195,7 @@ impl IqKsKlQuantKind {
     }
 }
 
-/// Quantizes `rows` rows of `cols` values (`cols % 256 == 0`, `cols <= 16384`) from `src` into `out` (no imatrix).
+/// Quantizes `rows` rows of `cols` values (`cols % 256 == 0`, `cols <= 16384`) from `src` into `out` (optional imatrix).
 pub struct QuantizeIqKsKl<'a> {
     pub kind: IqKsKlQuantKind,
     pub src_dtype: QuantizeSrcDType,
@@ -201,6 +203,8 @@ pub struct QuantizeIqKsKl<'a> {
     pub cols: usize,
     pub src: &'a Arc<Buffer>,
     pub out: &'a Arc<Buffer>,
+    pub imatrix: Option<&'a Arc<Buffer>>,
+    pub rows_per_imatrix: usize,
 }
 
 /// An `ik_llama.cpp` 256-value super-block table quant format encoded by `quantize_iq_k.comp` (no imatrix).
@@ -235,13 +239,16 @@ impl IqKQuantKind {
     }
 }
 
-/// Quantizes `supers` consecutive 256-value super-blocks from `src` into `out` (no imatrix).
+/// Quantizes `supers` consecutive 256-value super-blocks from `src` into `out` (optional imatrix).
 pub struct QuantizeIqK<'a> {
     pub kind: IqKQuantKind,
     pub src_dtype: QuantizeSrcDType,
     pub src: &'a Arc<Buffer>,
     pub out: &'a Arc<Buffer>,
     pub supers: usize,
+    pub cols: usize,
+    pub imatrix: Option<&'a Arc<Buffer>>,
+    pub rows_per_imatrix: usize,
 }
 
 /// A GGUF weight format encoded by `quantize_q2k_q3k_nvfp4.comp` (no imatrix).
@@ -579,21 +586,30 @@ impl Recorder<'_> {
         if op.rows == 0 {
             return Ok(());
         }
+        let (has_imatrix, imat_buf, rows_per_imatrix) = match op.imatrix {
+            Some(buf) => (1usize, buf, op.rows_per_imatrix.max(1)),
+            None => (0usize, op.src, 1usize),
+        };
         let push = crate::fp8::push(&[
             op.rows,
             op.cols,
             op.kind.code() as usize,
             op.src_dtype.code() as usize,
+            has_imatrix,
+            rows_per_imatrix,
+            0,
+            0,
         ])?;
         let groups_x = crate::ops::grid_x(op.rows);
         self.context.kernels.quantize_iq_ks_kl.dispatch(
             self,
-            &[op.src.buffer, op.out.buffer],
+            &[op.src.buffer, op.out.buffer, imat_buf.buffer],
             &push,
             [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
         );
         self.retain(op.src.clone());
         self.retain(op.out.clone());
+        self.retain(imat_buf.clone());
         Ok(())
     }
 
@@ -613,22 +629,32 @@ impl Recorder<'_> {
         if op.supers == 0 {
             return Ok(());
         }
+        let cols = if op.cols == 0 { 256 } else { op.cols };
+        let (has_imatrix, imat_buf, rows_per_imatrix) = match op.imatrix {
+            Some(buf) => (1usize, buf, op.rows_per_imatrix.max(1)),
+            None => (0usize, op.src, 1usize),
+        };
         let push = crate::fp8::push(&[
             op.supers,
             op.kind.code() as usize,
             op.src_dtype.code() as usize,
+            cols,
+            has_imatrix,
+            rows_per_imatrix,
+            0,
             0,
         ])?;
         let groups = op.supers.div_ceil(K_WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
         self.context.kernels.quantize_iq_k.dispatch(
             self,
-            &[op.src.buffer, op.out.buffer],
+            &[op.src.buffer, op.out.buffer, imat_buf.buffer],
             &push,
             [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
         self.retain(op.src.clone());
         self.retain(op.out.clone());
+        self.retain(imat_buf.clone());
         Ok(())
     }
 
@@ -1839,6 +1865,9 @@ mod tests {
                     src: &src,
                     out: &out,
                     supers,
+                    cols: 256,
+                    imatrix: None,
+                    rows_per_imatrix: 1,
                 };
                 context.submit(|r| r.quantize_iq_k(&op))?;
                 let got = out.read()?;
@@ -1908,6 +1937,8 @@ mod tests {
                     cols,
                     src: &src,
                     out: &out,
+                    imatrix: None,
+                    rows_per_imatrix: 1,
                 };
                 context.submit(|r| r.quantize_iq_ks_kl(&op))?;
                 let got = out.read()?;

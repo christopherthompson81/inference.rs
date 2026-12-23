@@ -27,13 +27,20 @@ const float IQ2_K_FUDGE    = 1.03;
 layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
 layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
 layout(std430, binding = 1) writeonly buffer Out16 { uint16_t out16[]; };
+layout(std430, binding = 2) readonly buffer ImatF32 { float imat[]; };
 
 layout(push_constant) uniform PushConstants {
     uint supers;
     uint kind;
     uint src_dtype;
-    uint _pad;
+    uint cols;
+    uint has_imatrix;
+    uint rows_per_imatrix;
+    uint _pad0;
+    uint _pad1;
 } pc;
+
+const float IMATRIX_EPS = 1e-9;
 
 const int kIQ2NL[8] = int[8](-31, -13, 1, 17, -26, -8, 6, 22);
 
@@ -96,6 +103,64 @@ float fdiv_rn(float a, float b) {
     }
     uint sign = (floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u;
     return uintBitsToFloat(u | sign);
+}
+
+float fsqrt_rn(float a) {
+    if (a <= 0.0 || isinf(a) || isnan(a)) return sqrt(a);
+    precise float s = sqrt(a);
+    precise float r = fma(-s, s, a);
+    uint u = floatBitsToUint(s);
+    if (r > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r;
+        precise float err_up = -fma(-up, up, a);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r;
+        precise float err_dn = fma(-dn, dn, a);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    return uintBitsToFloat(u);
+}
+
+uint imat_base_sb(uint sb) {
+    uint per_row = pc.cols / 256u;
+    uint row = sb / per_row;
+    return (row / pc.rows_per_imatrix) * pc.cols + (sb % per_row) * 256u;
+}
+
+void fill_weight16(uint base_x, uint base_q, uint ib, float s2, bool use_s2_quarter, out float w[16]) {
+    if (pc.has_imatrix != 0u) {
+        precise float flr = (16.0 * IMATRIX_EPS) * IMATRIX_EPS;
+        precise float sumw2 = 0.0;
+        precise float sumx2 = 0.0;
+        precise float sumwx = 0.0;
+        for (uint j = 0u; j < 16u; ++j) {
+            float qj = imat[base_q + 16u * ib + j];
+            float xj = read_val(base_x + 16u * ib + j);
+            sumw2 = fma(qj, qj, sumw2);
+            sumx2 = fma(xj, xj, sumx2);
+            sumwx = fma(qj, abs(xj), sumwx);
+        }
+        bool keep = sumw2 > flr && sumx2 > flr && sumwx > flr;
+        for (uint j = 0u; j < 16u; ++j) {
+            float qj = keep ? imat[base_q + 16u * ib + j] : IMATRIX_EPS;
+            float xj = read_val(base_x + 16u * ib + j);
+            w[j] = qj * fsqrt_rn(fma(xj, xj, s2));
+        }
+    } else if (use_s2_quarter) {
+        precise float q = 0.25 * s2;
+        for (uint j = 0u; j < 16u; ++j) {
+            float xj = read_val(base_x + 16u * ib + j);
+            w[j] = fma(xj, xj, q);
+        }
+    } else {
+        for (uint j = 0u; j < 16u; ++j) {
+            float xj = read_val(base_x + 16u * ib + j);
+            w[j] = xj * xj;
+        }
+    }
 }
 
 int nearest_int(float v) {
@@ -342,7 +407,7 @@ void write_iq2_k(uint sb) {
     for (uint i = 0u; i < 38u; ++i) out16[o + i] = uint16_t(0u);
 
     precise float s2 = fdiv_rn(1.5 * iqk_sum_sq_fused(base_x), 256.0);
-    precise float q_s2 = 0.25 * s2;
+    uint base_q = imat_base_sb(sb);
     float scales[16];
     float sw[16];
     uint extra = 0u;
@@ -351,11 +416,11 @@ void write_iq2_k(uint sb) {
     for (uint ib = 0u; ib < 16u; ++ib) {
         float xb[16];
         float w[16];
+        fill_weight16(base_x, base_q, ib, s2, true, w);
         precise float wsum = 0.0;
         float amax = 0.0;
         for (uint j = 0u; j < 16u; ++j) {
             xb[j] = read_val(base_x + 16u * ib + j);
-            w[j] = fma(xb[j], xb[j], q_s2);
             wsum = wsum + w[j];
             amax = max(amax, abs(xb[j]));
         }
@@ -442,13 +507,14 @@ void write_iq2_k(uint sb) {
         precise float idl = fdiv_rn(1.0, dl);
         uint ib32 = ib >> 1u;
         uint qoff = 32u * (ib32 >> 2u) + 16u * (ib & 1u);
+        float w_enc[16];
+        fill_weight16(base_x, base_q, ib, s2, true, w_enc);
         for (uint j = 0u; j < 16u; ++j) {
             float xv = read_val(base_x + 16u * ib + j);
-            precise float wj = fma(xv, xv, q_s2);
             int ibest = best_idx_iq2nl(idl * xv, cb_base);
             qs_bytes[qoff + j] |= uint(ibest) << (2u * (ib32 & 3u));
             float q = float(kIQ2NL[cb_base + ibest] * ls);
-            precise float wq = wj * q;
+            precise float wq = w_enc[j] * q;
             sumqx = fma(wq, xv, sumqx);
             sumq2 = fma(wq, q, sumq2);
         }
@@ -465,18 +531,18 @@ void write_iq3_k(uint sb) {
     for (uint i = 0u; i < 55u; ++i) out16[o + i] = uint16_t(0u);
 
     precise float s2 = fdiv_rn(1.5 * iqk_sum_sq_fused(base_x), 256.0);
-    precise float q_s2 = 0.25 * s2;
+    uint base_q = imat_base_sb(sb);
     float scales[16];
     uint extra = 0u;
     float max_abs_scale = 0.0;
     for (uint ib = 0u; ib < 16u; ++ib) {
         float xb[16];
         float w[16];
+        fill_weight16(base_x, base_q, ib, s2, true, w);
         float amax = 0.0;
         float mx = 0.0;
         for (uint j = 0u; j < 16u; ++j) {
             xb[j] = read_val(base_x + 16u * ib + j);
-            w[j] = fma(xb[j], xb[j], q_s2);
             float av = abs(xb[j]);
             if (av > amax) { amax = av; mx = xb[j]; }
         }
@@ -512,14 +578,15 @@ void write_iq3_k(uint sb) {
         precise float idl = fdiv_rn(1.0, dl);
         uint ib32 = ib >> 1u;
         uint off = 16u * (ib & 1u);
+        float w_enc[16];
+        fill_weight16(base_x, base_q, ib, s2, true, w_enc);
         for (uint j = 0u; j < 16u; ++j) {
             float xv = read_val(base_x + 16u * ib + j);
-            precise float wj = fma(xv, xv, q_s2);
             int ibest = best_idx_iq3nl(idl * xv, cb_base);
             qs_bytes[32u * (ib32 >> 2u) + off + j] |= uint(ibest & 3) << (2u * (ib32 & 3u));
             qh_bytes[off + j] |= uint(ibest >> 2) << (ib32 & 7u);
             float q = float(kIQ3NL[cb_base + ibest] * ls);
-            precise float wq = wj * q;
+            precise float wq = w_enc[j] * q;
             sumqx = fma(wq, xv, sumqx);
             sumq2 = fma(wq, q, sumq2);
         }
@@ -534,9 +601,11 @@ void write_iq3_k(uint sb) {
 
 void write_iq4_k(uint sb) {
     uint base_x = sb * 256u;
+    uint base_q = imat_base_sb(sb);
     uint o = sb * 72u; // 144 bytes
     for (uint i = 0u; i < 72u; ++i) out16[o + i] = uint16_t(0u);
 
+    precise float s2 = iqk_sum_sq_fused(base_x) * (2.0 / 256.0);
     float scales[16];
     uint extra = 0u;
     float max_scale = 0.0;
@@ -544,11 +613,11 @@ void write_iq4_k(uint sb) {
     for (uint ib = 0u; ib < 16u; ++ib) {
         float xb[16];
         float w[16];
+        fill_weight16(base_x, base_q, ib, s2, false, w);
         float amax = 0.0;
         float mx = 0.0;
         for (uint j = 0u; j < 16u; ++j) {
             xb[j] = read_val(base_x + 16u * ib + j);
-            w[j] = xb[j] * xb[j];
             float av = abs(xb[j]);
             if (av > amax) { amax = av; mx = xb[j]; }
         }
@@ -574,12 +643,13 @@ void write_iq4_k(uint sb) {
         int l = clamp(nearest_int(id * scales[ib]), -32, 31);
         precise float dl = d * float(l);
         precise float idl = dl != 0.0 ? fdiv_rn(1.0, dl) : 0.0;
+        float w_enc[16];
+        fill_weight16(base_x, base_q, ib, s2, false, w_enc);
         for (uint j = 0u; j < 16u; ++j) {
             float xv = read_val(base_x + 16u * ib + j);
-            precise float wj = xv * xv;
             int idx = best_idx_iq4nl(idl * xv, cb_base);
             float q = float(kIQ4NL[cb_base + idx] * l);
-            precise float wq = wj * q;
+            precise float wq = w_enc[j] * q;
             sumqx = fma(wq, xv, sumqx);
             sumq2 = fma(wq, q, sumq2);
         }
@@ -622,7 +692,7 @@ void write_iq5_k(uint sb) {
     for (uint i = 0u; i < 88u; ++i) out16[o + i] = uint16_t(0u);
 
     precise float s2 = fdiv_rn(2.0 * iqk_sum_sq_fused(base_x), 256.0);
-    precise float q_s2 = 0.25 * s2;
+    uint base_q = imat_base_sb(sb);
     float scales[16];
     uint extra = 0u;
     float max_scale = 0.0;
@@ -630,11 +700,11 @@ void write_iq5_k(uint sb) {
     for (uint ib = 0u; ib < 16u; ++ib) {
         float xb[16];
         float w[16];
+        fill_weight16(base_x, base_q, ib, s2, false, w);
         float amax = 0.0;
         float mx = 0.0;
         for (uint j = 0u; j < 16u; ++j) {
             xb[j] = read_val(base_x + 16u * ib + j);
-            w[j] = xb[j] * xb[j];
             float av = abs(xb[j]);
             if (av > amax) { amax = av; mx = xb[j]; }
         }
@@ -671,14 +741,15 @@ void write_iq5_k(uint sb) {
         uint ib32 = ib >> 1u;
         uint off = 16u * (ib & 1u);
         uint qs_base = 32u * (ib32 >> 1u) + off;
+        float w_enc[16];
+        fill_weight16(base_x, base_q, ib, s2, true, w_enc);
         for (uint j = 0u; j < 16u; ++j) {
             float xv = read_val(base_x + 16u * ib + j);
-            precise float wj = fma(xv, xv, q_s2);
             int ibest = best_idx_iq5nl(idl * xv, cb_base);
             qs_bytes[qs_base + j] |= uint(ibest & 0xf) << (4u * (ib32 & 1u));
             qh_bytes[off + j] |= uint(ibest >> 4) << (ib32 & 7u);
             float q = float(kIQ5NL[cb_base + ibest] * ls);
-            precise float wq = wj * q;
+            precise float wq = w_enc[j] * q;
             sumqx = fma(wq, xv, sumqx);
             sumq2 = fma(wq, q, sumq2);
         }
@@ -696,7 +767,7 @@ void write_iq6_k(uint sb) {
     for (uint i = 0u; i < 106u; ++i) out16[o + i] = uint16_t(0u);
 
     precise float s2 = fdiv_rn(2.0 * iqk_sum_sq_unfused(base_x), 256.0);
-    precise float q_s2 = 0.25 * s2;
+    uint base_q = imat_base_sb(sb);
     float scales[16];
     uint extra = 0u;
     float max_scale = 0.0;
@@ -704,11 +775,11 @@ void write_iq6_k(uint sb) {
     for (uint ib = 0u; ib < 16u; ++ib) {
         float xb[16];
         float w[16];
+        fill_weight16(base_x, base_q, ib, s2, false, w);
         float amax = 0.0;
         float mx = 0.0;
         for (uint j = 0u; j < 16u; ++j) {
             xb[j] = read_val(base_x + 16u * ib + j);
-            w[j] = xb[j] * xb[j];
             float av = abs(xb[j]);
             if (av > amax) { amax = av; mx = xb[j]; }
         }
@@ -744,14 +815,15 @@ void write_iq6_k(uint sb) {
         uint off = 16u * (ib & 1u);
         uint qs_base = 32u * (ib32 >> 1u) + off;
         uint qh_base = 32u * (ib32 >> 2u) + off;
+        float w_enc[16];
+        fill_weight16(base_x, base_q, ib, s2, true, w_enc);
         for (uint j = 0u; j < 16u; ++j) {
             float xv = read_val(base_x + 16u * ib + j);
-            precise float wj = fma(xv, xv, q_s2);
             int ibest = best_idx_iq6nl(idl * xv, cb_base);
             qs_bytes[qs_base + j] |= uint(ibest & 0xf) << (4u * (ib32 & 1u));
             qh_bytes[qh_base + j] |= uint(ibest >> 4) << (2u * (ib32 & 3u));
             precise float q = float(kIQ6NL[cb_base + ibest]) * float(ls);
-            precise float wq = wj * q;
+            precise float wq = w_enc[j] * q;
             sumqx = fma(wq, xv, sumqx);
             sumq2 = fma(wq, q, sumq2);
         }
