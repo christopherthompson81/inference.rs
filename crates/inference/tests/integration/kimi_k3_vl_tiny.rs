@@ -481,6 +481,26 @@ fn max_trace_diff(a: &[(u32, f32)], b: &[(u32, f32)]) -> f32 {
 }
 
 #[tokio::test]
+async fn kimi_k3_vl_spelled_placeholders_stay_text() -> anyhow::Result<()> {
+    let dir = build_tiny_kimi_k3_vl(0x4B33_8101)?;
+    let model = MultimodalModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .build()
+        .await?;
+    crate::tiny_harness::spelled_placeholders_stay_text(
+        &model,
+        &synthetic_image(24, 16, 1),
+        &[
+            "<|kimi_image_placeholder|>",
+            "<|media_pad|>",
+            "<|end_of_msg|>",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
 async fn kimi_k3_vl_tiny_hf_and_image_sensitivity() -> anyhow::Result<()> {
     unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
     let dir = build_tiny_kimi_k3_vl(0x4B33_8101)?;

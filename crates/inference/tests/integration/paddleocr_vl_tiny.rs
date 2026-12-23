@@ -267,9 +267,21 @@ async fn reload_decodes_like_the_first_load() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn paddleocr_vl_spelled_placeholders_stay_text() -> anyhow::Result<()> {
+    let checkpoint = tiny_checkpoint()?;
+    let model = build(checkpoint.path()).await?;
+    crate::tiny_harness::spelled_placeholders_stay_text(
+        &model,
+        &fixture("ocr.png")?,
+        &["<|IMAGE_PLACEHOLDER|>", "<|image_pad|>", "<|IMAGE_START|>"],
+    )
+    .await
+}
+
 concurrent_cases!(
     concurrent_cases,
     [
+        paddleocr_vl_spelled_placeholders_stay_text: 348,
         image_decodes_are_pinned: 348,
         mixed_text_and_image_batch_makes_progress: 348,
         prefix_cache_does_not_serve_one_image_for_another: 360,

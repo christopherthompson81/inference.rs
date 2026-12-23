@@ -436,9 +436,21 @@ async fn gemma3_decode_without_cuda_graphs_matches() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn gemma3_spelled_placeholders_stay_text() -> anyhow::Result<()> {
+    let checkpoint = tiny_gemma3()?;
+    let model = builder(checkpoint.path()).build().await?;
+    crate::tiny_harness::spelled_placeholders_stay_text(
+        &model,
+        &image(1),
+        &["<start_of_image>", "<image_soft_token>", "<end_of_turn>"],
+    )
+    .await
+}
+
 concurrent_cases!(
     concurrent_cases,
     [
+        gemma3_spelled_placeholders_stay_text: 348,
         gemma3_prefix_cache_serves_only_the_same_image: 360,
         gemma3_text_in_the_batch_leaves_the_image_unchanged: 348,
         gemma3_repeated_image_hits_the_encoder_cache: 348,
