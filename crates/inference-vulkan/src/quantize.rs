@@ -113,18 +113,29 @@ pub struct QuantizeIqGrid<'a> {
     pub rows_per_imatrix: usize,
 }
 
-/// A GGUF ternary 256-value block format encoded by `quantize_tq.comp`.
+/// A GGUF block format of ternary, sign or two-bit values, encoded by `quantize_tq.comp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TqQuantKind {
     Tq1_0,
     Tq2_0,
+    Q1_0,
+    Q2_0,
 }
 
 impl TqQuantKind {
+    pub fn block_values(self) -> usize {
+        match self {
+            Self::Tq1_0 | Self::Tq2_0 => 256,
+            Self::Q1_0 => 128,
+            Self::Q2_0 => 64,
+        }
+    }
+
     pub fn block_bytes(self) -> usize {
         match self {
             Self::Tq1_0 => 54,
             Self::Tq2_0 => 66,
+            Self::Q1_0 | Self::Q2_0 => 18,
         }
     }
 
@@ -132,11 +143,13 @@ impl TqQuantKind {
         match self {
             Self::Tq1_0 => 0,
             Self::Tq2_0 => 1,
+            Self::Q1_0 => 2,
+            Self::Q2_0 => 3,
         }
     }
 }
 
-/// Quantizes `blocks` consecutive 256-value ternary blocks from `src` into `out`.
+/// Quantizes `blocks` consecutive blocks from `src` into `out`.
 pub struct QuantizeTq<'a> {
     pub kind: TqQuantKind,
     pub src_dtype: QuantizeSrcDType,
@@ -545,7 +558,7 @@ impl Recorder<'_> {
 
     /// Records [`QuantizeTq`].
     pub fn quantize_tq(&self, op: &QuantizeTq<'_>) -> Result<()> {
-        let src_bytes = op.blocks * 256 * op.src_dtype.elem_bytes();
+        let src_bytes = op.blocks * op.kind.block_values() * op.src_dtype.elem_bytes();
         let out_bytes = op.blocks * op.kind.block_bytes();
         if op.src.len() < src_bytes || op.out.len() < out_bytes {
             return Err(Error::Invalid(format!(
@@ -2053,8 +2066,8 @@ mod tests {
         let to_trit =
             |v: f32, inv_d: f32| -> u16 { ((v * inv_d).round().clamp(-1.0, 1.0) + 1.0) as u16 };
         let ref_tq = |kind: TqQuantKind, values: &[f32]| -> Vec<u8> {
-            let mut out = Vec::with_capacity((values.len() / 256) * kind.block_bytes());
-            for blk in values.as_chunks::<256>().0 {
+            let mut out = Vec::new();
+            for blk in values.chunks_exact(kind.block_values()) {
                 let amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                 let d = half::f16::from_f32(amax);
                 let df = d.to_f32();
@@ -2106,17 +2119,43 @@ mod tests {
                         out.extend_from_slice(&qs);
                         out.extend_from_slice(&d.to_le_bytes());
                     }
+                    TqQuantKind::Q1_0 => {
+                        let mean = blk.iter().fold(0.0f32, |s, v| s + v.abs()) / 128.0;
+                        out.extend_from_slice(&half::f16::from_f32(mean).to_le_bytes());
+                        for eight in blk.as_chunks::<8>().0 {
+                            let bits = eight.iter().enumerate();
+                            out.push(bits.fold(0, |b, (i, &v)| b | (u8::from(v >= 0.0) << i)));
+                        }
+                    }
+                    TqQuantKind::Q2_0 => {
+                        let inv = if amax > 0.0 { 1.0 / amax } else { 0.0 };
+                        out.extend_from_slice(&d.to_le_bytes());
+                        for four in blk.as_chunks::<4>().0 {
+                            let codes = four.iter().enumerate();
+                            out.push(
+                                codes
+                                    .fold(0, |b, (i, &v)| b | ((to_trit(v, inv) as u8) << (2 * i))),
+                            );
+                        }
+                    }
                 }
             }
             out
         };
 
-        let blocks = 8usize;
-        let mut raw: Vec<f32> = (0..blocks * 256)
-            .map(|i| ((i as f32 * 0.19).sin()) * 2.0)
-            .collect();
+        let mut raw: Vec<f32> = (0..2048).map(|i| ((i as f32 * 0.19).sin()) * 2.0).collect();
         raw[256..512].fill(0.0);
-        for kind in [TqQuantKind::Tq1_0, TqQuantKind::Tq2_0] {
+        // signs of zeros and of a subnormal, and a value half way between two codes
+        raw[512..516].copy_from_slice(&[-0.0, -1e-40, 2.0, -1.0]);
+        // a maximum its f16 rounds up from, and a value past half of the one but not of the other
+        raw[576..578].copy_from_slice(&[2.0015, 2.0015 * 0.50005]);
+        for kind in [
+            TqQuantKind::Tq1_0,
+            TqQuantKind::Tq2_0,
+            TqQuantKind::Q1_0,
+            TqQuantKind::Q2_0,
+        ] {
+            let blocks = raw.len() / kind.block_values();
             let out_bytes = blocks * kind.block_bytes();
             for src_dtype in [
                 QuantizeSrcDType::F32,

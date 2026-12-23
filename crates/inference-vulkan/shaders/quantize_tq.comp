@@ -1,7 +1,7 @@
 #version 450
-// GGUF TQ1_0 (54 B / 256) and TQ2_0 (66 B / 256) ternary weight encoders on Vulkan.
-// Matches crates/inference-tensor/src/quantized/tq.rs byte for byte.
-// Both block sizes are even, so output is written as uint16_t words.
+// GGUF TQ1_0 (54 B / 256), TQ2_0 (66 B / 256), Q1_0 (18 B / 128) and Q2_0 (18 B / 64) weight encoders on Vulkan.
+// Matches crates/inference-tensor/src/quantized/{tq,q1_q2}.rs byte for byte.
+// The block sizes are even, so output is written as uint16_t words.
 // Source dtype: 0 = F32, 1 = F16, 2 = BF16.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_GOOGLE_include_directive : require
@@ -11,6 +11,8 @@ layout(local_size_x = 64) in;
 
 const uint KIND_TQ1_0 = 0u;
 const uint KIND_TQ2_0 = 1u;
+const uint KIND_Q1_0 = 2u;
+const uint KIND_Q2_0 = 3u;
 
 const uint SRC_F32  = 0u;
 const uint SRC_F16  = 1u;
@@ -149,9 +151,47 @@ void write_tq2_0(uint blk) {
     out16[o + 32u] = uint16_t(dh);
 }
 
+void write_q1_0(uint blk) {
+    uint base_x = blk * 128u;
+    uint o = blk * 9u;
+    precise float sum = 0.0;
+    for (uint w = 0u; w < 8u; ++w) {
+        uint bits = 0u;
+        for (uint i = 0u; i < 16u; ++i) {
+            float v = read_val(base_x + w * 16u + i);
+            sum += abs(v);
+            // v >= 0 by its bits (-0 too), which holds for a subnormal the device flushes
+            bits |= uint(floatBitsToUint(v) <= 0x80000000u) << i;
+        }
+        out16[o + 1u + w] = uint16_t(bits);
+    }
+    out16[o] = uint16_t(f32_to_f16_bits(sum / 128.0));
+}
+
+void write_q2_0(uint blk) {
+    uint base_x = blk * 64u;
+    float amax = 0.0;
+    for (uint i = 0u; i < 64u; ++i) {
+        amax = max(amax, abs(read_val(base_x + i)));
+    }
+    // the inverse of the f32 maximum, where the ternary types take it of the f16 one
+    precise float inv_d = amax > 0.0 ? fdiv_rn(1.0, amax) : 0.0;
+    uint o = blk * 9u;
+    out16[o] = uint16_t(f32_to_f16_bits(amax));
+    for (uint w = 0u; w < 8u; ++w) {
+        uint codes = 0u;
+        for (uint i = 0u; i < 8u; ++i) {
+            codes |= to_trit(read_val(base_x + w * 8u + i), inv_d) << (2u * i);
+        }
+        out16[o + 1u + w] = uint16_t(codes);
+    }
+}
+
 void main() {
     uint blk = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
     if (blk >= pc.blocks) return;
     if (pc.kind == KIND_TQ1_0) write_tq1_0(blk);
     else if (pc.kind == KIND_TQ2_0) write_tq2_0(blk);
+    else if (pc.kind == KIND_Q1_0) write_q1_0(blk);
+    else if (pc.kind == KIND_Q2_0) write_q2_0(blk);
 }
