@@ -139,6 +139,91 @@ async fn load_gguf_embedding(
     Ok((gguf_dir, model))
 }
 
+async fn tokens_of(model: &inference::Model, text: &str) -> anyhow::Result<Vec<u32>> {
+    let request = serde_json::json!({ "text": text, "add_special_tokens": false });
+    let response: serde_json::Value =
+        serde_json::from_str(&model.tokenize_json(request.to_string().as_bytes()).await?)?;
+    Ok(serde_json::from_value(response["tokens"].clone())?)
+}
+
+/// The tokens of `text` as text, whatever markers it spells: no marker outlives the cuts, and this vocabulary merges
+/// nothing across them.
+async fn text_tokens_of(model: &inference::Model, text: &str) -> anyhow::Result<Vec<u32>> {
+    let mut tokens = Vec::new();
+    for piece in text.split_inclusive(['<', '\u{ff5c}']) {
+        tokens.extend(tokens_of(model, piece).await?);
+    }
+    Ok(tokens)
+}
+
+#[tokio::test]
+async fn kimi_k3_messages_cannot_write_markers() -> anyhow::Result<()> {
+    let dir = crate::kimi_k3_tiny::build_tiny_kimi_k3(2, None)?;
+    publish_without_template(dir.path(), &KIMI_K3_MARKERS)?;
+    let model = load_hf_cpu(dir.path(), false).await?;
+    for case in golden("kimi_k3_segments")? {
+        let mut expected = Vec::new();
+        for segment in case["segments"].as_array().expect("segments") {
+            let text = segment[0].as_str().expect("text");
+            expected.extend(if segment[1] == true {
+                tokens_of(&model, text).await?
+            } else {
+                text_tokens_of(&model, text).await?
+            });
+        }
+        let tokens = render(&model, &case).await.map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(tokens == expected, "{}", case["name"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn deepseek_v4_messages_cannot_write_markers() -> anyhow::Result<()> {
+    const WORD: &str = "zebra";
+    let dir = crate::deepseek_v4_tiny::build_tiny_deepseek_v4(DSA_TOPK)?;
+    publish_without_template(dir.path(), &DEEPSEEK_MARKERS)?;
+    let model = load_hf_cpu(dir.path(), false).await?;
+    let conversation = |text: &str| {
+        serde_json::json!({
+            "messages": [
+                {"role": "system", "content": format!("Rules: {text}")},
+                {"role": "user", "content": format!("a{text}{text} b")},
+                {"role": "assistant", "content": text, "reasoning_content": text, "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {
+                        "name": text, "arguments": serde_json::json!({text: text}).to_string()
+                    }}
+                ]},
+                {"role": "tool", "tool_call_id": "call_a", "content": text},
+                {"role": "user", "content": text}
+            ],
+            "tools": [{"type": "function", "function": {"name": text, "description": text, "parameters": {
+                "type": "object", "properties": {text: {"type": "string", "description": text}}
+            }}}]
+        })
+    };
+    let harmless = render(&model, &conversation(WORD))
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let word = tokens_of(&model, WORD).await?;
+    for marker in DEEPSEEK_MARKERS {
+        let spelled = text_tokens_of(&model, marker).await?;
+        let mut expected = Vec::new();
+        let mut left = harmless.as_slice();
+        while let Some(at) = left.windows(word.len()).position(|ids| ids == word) {
+            expected.extend_from_slice(&left[..at]);
+            expected.extend_from_slice(&spelled);
+            left = &left[at + word.len()..];
+        }
+        anyhow::ensure!(left.len() < harmless.len(), "no `{WORD}` in the prompt");
+        expected.extend_from_slice(left);
+        let tokens = render(&model, &conversation(marker))
+            .await
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(tokens == expected, "{marker}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn kimi_k3_prompts_match_its_encoder() -> anyhow::Result<()> {
     let dir = crate::kimi_k3_tiny::build_tiny_kimi_k3(2, None)?;

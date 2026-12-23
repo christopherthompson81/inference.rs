@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{any::Any, sync::Arc};
 
 use image::{DynamicImage, GenericImageView, Rgba, RgbaImage, imageops};
@@ -197,10 +198,8 @@ impl Gemma4ImageProcessor {
             expanded.extend_from_slice(&tokens[cursor..offset]);
             let (new_h, new_w) = per_image_dims[image_idx];
             let replacement = self.build_image_sequence(self.output_tokens_for_size(new_h, new_w));
-            let replacement = tokenizer
-                .encode_fast(replacement.as_str(), false)
-                .map_err(|err| anyhow::Error::msg(err.to_string()))?;
-            expanded.extend_from_slice(replacement.get_ids());
+            let replacement = encode_prompt(tokenizer, &replacement, false)?;
+            expanded.extend_from_slice(&replacement);
             cursor = offset + length;
         }
         expanded.extend_from_slice(&tokens[cursor..]);
@@ -220,9 +219,20 @@ impl Gemma4ImageProcessor {
             return Ok(false);
         };
         let has_prefill_toks = seq.has_prefill_toks();
-        let prompt = tokenizer
-            .decode(&ids, false)
-            .map_err(|err| anyhow::Error::msg(err.to_string()))?;
+        // written out rather than decoded, so that spelled tokens in the text stay text when audio is expanded next
+        let mut placeholders = per_image_dims.iter();
+        let rendered = sequence_prompt(tokenizer, seq)?;
+        let mut pieces = rendered.split(IMAGE_TOKEN);
+        let mut prompt = pieces.next().unwrap_or_default().to_string();
+        for piece in pieces {
+            match placeholders.next() {
+                Some(&(height, width)) => prompt.push_str(
+                    &self.build_image_sequence(self.output_tokens_for_size(height, width)),
+                ),
+                None => prompt.push_str(IMAGE_TOKEN),
+            }
+            prompt.push_str(piece);
+        }
         seq.set_initial_prompt(prompt);
         seq.set_toks_and_reallocate(ids.clone(), paged_attn_metadata);
         if has_prefill_toks {
@@ -341,9 +351,7 @@ impl Gemma4ImageProcessor {
         token_counts: &[usize],
         paged_attn_metadata: Option<&mut PagedAttentionMeta>,
     ) -> anyhow::Result<bool> {
-        let mut prompt = tokenizer
-            .decode(seq.get_toks(), false)
-            .map_err(|err| anyhow::Error::msg(err.to_string()))?;
+        let mut prompt = sequence_prompt(tokenizer, seq)?;
         let positions = prompt
             .match_indices(AUDIO_TOKEN)
             .map(|(index, _)| index)
@@ -368,11 +376,9 @@ impl Gemma4ImageProcessor {
                 &prompt[position + AUDIO_TOKEN.len()..],
             );
         }
-        let tokens = tokenizer
-            .encode_fast(prompt.as_str(), false)
-            .map_err(|err| anyhow::Error::msg(err.to_string()))?;
+        let tokens = encode_prompt(tokenizer, &prompt, false)?;
         seq.set_initial_prompt(prompt);
-        seq.set_toks_and_reallocate(tokens.get_ids().to_vec(), paged_attn_metadata);
+        seq.set_toks_and_reallocate(tokens, paged_attn_metadata);
         Ok(true)
     }
 
@@ -847,9 +853,7 @@ impl MultimodalInputsProcessor for Gemma4ImageProcessor {
                     )
                     .into());
                 }
-                let mut prompt = tokenizer
-                    .decode(seq.get_toks(), false)
-                    .expect("Detokenization failed!");
+                let mut prompt = sequence_prompt(&tokenizer, &**seq)?;
                 let original_prompt = prompt.clone();
 
                 for video in videos {
@@ -872,10 +876,7 @@ impl MultimodalInputsProcessor for Gemma4ImageProcessor {
 
                 if prompt != original_prompt {
                     seq.set_initial_prompt(prompt.clone());
-                    let toks = tokenizer
-                        .encode_fast(prompt.as_str(), false)
-                        .expect("Tokenization failed!");
-                    let ids = toks.get_ids().to_vec();
+                    let ids = encode_prompt(&tokenizer, &prompt, false)?;
                     let frame_count = seq.multimodal().video_hashes().map_or(0, <[u64]>::len);
                     let range_count = find_image_placeholder_ranges(&ids, VIDEO_TOKEN_ID).len();
                     if range_count != frame_count {
@@ -981,9 +982,7 @@ impl MultimodalInputsProcessor for Gemma4ImageProcessor {
                         .collect::<Vec<_>>();
 
                     if !seq.multimodal().has_changed_prompt {
-                        let mut prompt = tokenizer
-                            .decode(seq.get_toks(), false)
-                            .expect("Detokenization failed!");
+                        let mut prompt = sequence_prompt(&tokenizer, &**seq)?;
 
                         let positions: Vec<usize> = prompt
                             .match_indices(AUDIO_TOKEN)
@@ -1006,11 +1005,7 @@ impl MultimodalInputsProcessor for Gemma4ImageProcessor {
                         }
 
                         seq.set_initial_prompt(prompt.clone());
-                        let toks = tokenizer
-                            .encode_fast(prompt.as_str(), false)
-                            .expect("Tokenization failed!");
-
-                        let ids = toks.get_ids().to_vec();
+                        let ids = encode_prompt(&tokenizer, &prompt, false)?;
                         seq.set_toks_and_reallocate(ids, paged_attn_metadata.as_mut());
 
                         changed_sequence_ids.push(*seq.id());
@@ -1242,9 +1237,7 @@ impl MultimodalInputsProcessor for Gemma4ImageProcessor {
                                 .iter()
                                 .any(|(_, length)| *length == 1);
                         if has_raw_video_placeholder {
-                            let mut prompt = tokenizer
-                                .decode(seq.get_toks(), false)
-                                .expect("Detokenization failed!");
+                            let mut prompt = sequence_prompt(&tokenizer, &**seq)?;
 
                             if let Some(pos) = prompt.find(VIDEO_TOKEN) {
                                 let replacement =
@@ -1258,10 +1251,7 @@ impl MultimodalInputsProcessor for Gemma4ImageProcessor {
                             }
 
                             seq.set_initial_prompt(prompt.clone());
-                            let toks = tokenizer
-                                .encode_fast(prompt.as_str(), false)
-                                .expect("Tokenization failed!");
-                            let ids = toks.get_ids().to_vec();
+                            let ids = encode_prompt(&tokenizer, &prompt, false)?;
                             seq.set_toks_and_reallocate(ids, paged_attn_metadata.as_mut());
                             changed_sequence_ids.push(*seq.id());
                         }

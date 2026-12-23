@@ -1,5 +1,6 @@
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 
+use inference_nn::prompt_text::{encode_prompt, sequence_prompt, sequence_prompts};
 use std::{any::Any, sync::Arc};
 
 use image::{DynamicImage, GenericImage, GenericImageView, Rgba, imageops::FilterType};
@@ -104,18 +105,13 @@ fn phi3_prompt_tokens(
         )
         .into());
     }
-    let prompt_chunks = tokenizer
-        .encode_batch(splits, true)
-        .map_err(|error| anyhow::Error::msg(error.to_string()))?
+    let prompt_chunks = splits
         .into_iter()
-        .map(|encoding| {
-            encoding
-                .get_ids()
-                .iter()
-                .map(|token| i64::from(*token))
-                .collect::<Vec<_>>()
+        .map(|chunk| {
+            let ids = encode_prompt(tokenizer, chunk, true)?;
+            Ok(ids.into_iter().map(i64::from).collect::<Vec<_>>())
         })
-        .collect::<Vec<_>>();
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let image_pads = image_ids
         .iter()
         .zip(image_token_counts)
@@ -213,9 +209,7 @@ impl MultimodalInputsProcessor for Phi3InputsProcessor {
                 .iter()
                 .map(|image| phi3_image_token_count(image, config))
                 .collect::<Vec<_>>();
-            let detokenized = tokenizer
-                .decode(seq.get_toks(), false)
-                .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+            let detokenized = sequence_prompt(&tokenizer, &**seq)?;
             let (tokens, ranges) = phi3_prompt_tokens(
                 &tokenizer,
                 &self.image_tag_splitter,
@@ -350,15 +344,7 @@ impl MultimodalInputsProcessor for Phi3InputsProcessor {
         let image_sizes = (!image_sizes.is_empty()).then_some(image_sizes);
 
         let mut toks = Vec::new();
-        let detokenized = tokenizer
-            .decode_batch(
-                &input_seqs
-                    .iter()
-                    .map(|seq| seq.get_toks())
-                    .collect::<Vec<_>>(),
-                false,
-            )
-            .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+        let detokenized = sequence_prompts(&tokenizer, input_seqs)?;
 
         for ((detokenized, seq), image_token_counts) in detokenized
             .into_iter()

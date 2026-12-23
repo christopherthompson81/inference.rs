@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::{encode_prompt, sequence_prompt, sequence_prompts};
 use std::sync::Arc;
 use std::{any::Any, ops::Range};
 
@@ -107,20 +108,11 @@ fn llava_prompt_tokens(
         ))
         .into());
     }
-    // one encode per chunk: encode_batch pads short chunks, which would shift the placeholders
     let prompt_chunks = splits
         .into_iter()
         .map(|chunk| {
-            tokenizer
-                .encode_fast(chunk, false)
-                .map_err(|error| anyhow::Error::msg(error.to_string()))
-                .map(|encoding| {
-                    encoding
-                        .get_ids()
-                        .iter()
-                        .map(|token| i64::from(*token))
-                        .collect::<Vec<_>>()
-                })
+            let ids = encode_prompt(tokenizer, chunk, false)?;
+            Ok(ids.into_iter().map(i64::from).collect::<Vec<_>>())
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let image_pads = image_token_counts
@@ -322,9 +314,7 @@ impl MultimodalInputsProcessor for LLaVAInputProcessor {
                     Self::get_num_image_tokens(&self.model_config, self.anyres, image.dimensions())
                 })
                 .collect::<Vec<_>>();
-            let detokenized = tokenizer
-                .decode(seq.get_toks(), false)
-                .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+            let detokenized = sequence_prompt(&tokenizer, &**seq)?;
             self.expand_prompt(
                 &tokenizer,
                 &mut **seq,
@@ -439,15 +429,7 @@ impl MultimodalInputsProcessor for LLaVAInputProcessor {
             .collect::<Vec<_>>();
 
         let mut toks = Vec::new();
-        let detokenized = tokenizer
-            .decode_batch(
-                &input_seqs
-                    .iter()
-                    .map(|seq| seq.get_toks())
-                    .collect::<Vec<_>>(),
-                false,
-            )
-            .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+        let detokenized = sequence_prompts(&tokenizer, input_seqs)?;
 
         for ((detokenized, seq), image_token_counts) in detokenized
             .into_iter()

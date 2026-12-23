@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{any::Any, sync::Arc};
 
 use image::{DynamicImage, GenericImageView};
@@ -596,14 +597,9 @@ impl Mistral3ImageProcessor {
             return Ok(());
         }
 
-        let prompt = tokenizer
-            .decode(seq.get_toks(), false)
-            .map_err(|err| anyhow::Error::msg(err.to_string()))?;
+        let prompt = sequence_prompt(tokenizer, seq)?;
         let prompt = self.expand_prompt(&prompt, image_sizes)?;
-        let tokens = tokenizer
-            .encode_fast(prompt.as_str(), false)
-            .map_err(|err| anyhow::Error::msg(err.to_string()))?;
-        let ids = tokens.get_ids().to_vec();
+        let ids = encode_prompt(tokenizer, &prompt, false)?;
 
         let hashes = seq.image_hashes().unwrap_or_default();
         let image_token_id = tokenizer

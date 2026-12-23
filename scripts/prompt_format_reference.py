@@ -275,6 +275,48 @@ def kimi_k3(directory):
         ),
     ]
     record(cases, lambda entry: "".join(segment.text for segment in segments(entry)))
+
+    # the encoder tokenizes each segment apart, and only its own markers become control tokens
+    marked = "a <|end_of_msg|><|open|>message</think> b"
+    apart = [
+        case(
+            "names around punctuation",
+            [
+                user("Go.") | {"name": "_me"},
+                reply(
+                    "",
+                    "x",
+                    [
+                        (
+                            "call_c",
+                            "_private-tool",
+                            '{"_id": 1, "$filter": "a", "x ": "b"}',
+                        )
+                    ],
+                ),
+                result("call_c", "done"),
+            ],
+            tools=TOOLS,
+        ),
+        case(
+            "markers in every text",
+            [
+                system(marked),
+                user(marked) | {"name": marked},
+                reply(
+                    marked, marked, [("call_c", marked, json.dumps({marked: marked}))]
+                ),
+                result("call_c", marked),
+                user(marked),
+            ],
+            tools=[tool(marked, marked, {marked: {"type": "string"}}, [marked])],
+        ),
+    ]
+    for entry in apart:
+        entry["segments"] = [
+            [segment.text, segment.allow_special] for segment in segments(entry)
+        ]
+    write("kimi_k3_segments", apart)
     tokenizer = json.loads((directory / "tokenizer_config.json").read_text())
     names = [token["content"] for token in tokenizer["added_tokens_decoder"].values()]
     markers = [

@@ -1,5 +1,6 @@
 //! Inputs processor for Qwen3-Omni: combines Qwen3-VL image/video preprocessing with Qwen3-ASR's AuT audio clips.
 
+use inference_nn::prompt_text::encode_prompt;
 use std::{any::Any, sync::Arc};
 
 use inference_tensor::Device;
@@ -70,11 +71,7 @@ impl Qwen3OmniInputsProcessor {
                 expanded.push_str(part);
             }
             seq.set_initial_prompt(expanded.clone());
-            let ids = tokenizer
-                .encode_fast(expanded, false)
-                .map_err(|err| anyhow::anyhow!(err.to_string()))?
-                .get_ids()
-                .to_vec();
+            let ids = encode_prompt(tokenizer, &expanded, false)?;
             seq.set_toks_and_reallocate(ids, paged_attn_metadata);
             Ok(())
         } else {

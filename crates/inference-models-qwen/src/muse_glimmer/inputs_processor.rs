@@ -1,3 +1,4 @@
+use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{any::Any, sync::Arc};
 
 use anyhow::{Context, Result};
@@ -824,9 +825,7 @@ impl MuseGlimmerImageProcessor {
             return Ok(());
         }
         let (_, image_grid, video_grid) = self.cached_media(seq, device)?;
-        let mut prompt = tokenizer
-            .decode(seq.get_toks(), false)
-            .map_err(anyhow::Error::msg)?;
+        let mut prompt = sequence_prompt(tokenizer, seq)?;
         let images = seq.clone_images().unwrap_or_default();
         let image_replacements =
             image_replacements(image_grid.as_ref(), self.settings.merge_length())?;
@@ -838,11 +837,7 @@ impl MuseGlimmerImageProcessor {
         let video_replacements = video_replacements(video_grid.as_ref(), &videos, &self.settings)?;
         prompt = replace_occurrences(&prompt, VIDEO_TOKEN, &video_replacements)?;
 
-        let ids = tokenizer
-            .encode_fast(prompt.clone(), false)
-            .map_err(anyhow::Error::msg)?
-            .get_ids()
-            .to_vec();
+        let ids = encode_prompt(tokenizer, &prompt, false)?;
         seq.set_initial_prompt(prompt);
         if seq.mm_features().is_empty() {
             let image_start = tokenizer

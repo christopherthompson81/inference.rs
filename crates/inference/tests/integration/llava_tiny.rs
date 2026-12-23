@@ -167,3 +167,17 @@ async fn llava_next_text_and_image() -> anyhow::Result<()> {
     check(&traces, &expected);
     Ok(())
 }
+
+#[tokio::test]
+async fn llava_spelled_placeholders_stay_text() -> anyhow::Result<()> {
+    for checkpoint in [tiny_llava15()?, tiny_llava_next()?] {
+        let model = builder(checkpoint.path()).build().await?;
+        crate::tiny_harness::spelled_placeholders_stay_text(
+            &model,
+            &image(IMAGE_SIDE, IMAGE_SIDE, 90),
+            &["<image>", "</s>"],
+        )
+        .await?;
+    }
+    Ok(())
+}

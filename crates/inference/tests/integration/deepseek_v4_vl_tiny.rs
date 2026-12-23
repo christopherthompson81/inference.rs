@@ -632,6 +632,23 @@ fn max_diff_tensor(a: &Tensor, b: &Tensor) -> anyhow::Result<f32> {
 }
 
 #[tokio::test]
+async fn deepseek_v4_vl_spelled_placeholders_stay_text() -> anyhow::Result<()> {
+    let (dir, _, _) = build_tiny_dsv4_vl(0xD504_7001, 0.0)?;
+    let model = MultimodalModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .build()
+        .await?;
+    // three spellings for one image place nothing
+    crate::tiny_harness::spelled_placeholders_stay_text(
+        &model,
+        &synthetic_image(20, 28, 1),
+        &["<image>", "</think>"],
+    )
+    .await
+}
+
+#[tokio::test]
 async fn deepseek_v4_vl_tiny_hf_gguf_and_sensitivity() -> anyhow::Result<()> {
     let (hf_dir, weights, _) = build_tiny_dsv4_vl(0xD504_7001, 0.0)?;
     let (hf_bvl_dir, _, _) = build_tiny_dsv4_vl(0xD504_7001, 5.0)?;

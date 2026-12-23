@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation)]
 
+use inference_nn::prompt_text::encode_prompt;
 use std::{any::Any, ops::Range, sync::Arc};
 
 use image::{DynamicImage, GenericImageView};
@@ -180,11 +181,7 @@ impl Granite4VisionInputsProcessor {
             expanded.push_str(part);
         }
         seq.set_initial_prompt(expanded.clone());
-        let ids = tokenizer
-            .encode_fast(expanded, false)
-            .map_err(|err| anyhow::anyhow!(err.to_string()))?
-            .get_ids()
-            .to_vec();
+        let ids = encode_prompt(tokenizer, &expanded, false)?;
         if seq.mm_features().is_empty() {
             let hashes = seq
                 .image_hashes()

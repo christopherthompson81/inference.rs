@@ -517,14 +517,16 @@ pub(crate) fn media_processor_with_placeholder(
         special_tokens,
         template_action,
         image_placeholder,
+        user_control_tokens: &[],
     })
 }
 
-struct MediaProcessor {
-    inputs: Arc<dyn MultimodalInputsProcessor>,
-    special_tokens: &'static [&'static str],
-    template_action: MessagesAction,
-    image_placeholder: Option<String>,
+pub(crate) struct MediaProcessor {
+    pub inputs: Arc<dyn MultimodalInputsProcessor>,
+    pub special_tokens: &'static [&'static str],
+    pub template_action: MessagesAction,
+    pub image_placeholder: Option<String>,
+    pub user_control_tokens: &'static [&'static str],
 }
 
 impl Processor for MediaProcessor {
@@ -542,5 +544,9 @@ impl Processor for MediaProcessor {
 
     fn template_action(&self) -> MessagesAction {
         self.template_action
+    }
+
+    fn user_control_tokens(&self) -> &[&'static str] {
+        self.user_control_tokens
     }
 }

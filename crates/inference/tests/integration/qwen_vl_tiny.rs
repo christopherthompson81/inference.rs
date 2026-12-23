@@ -689,9 +689,28 @@ async fn a_lora_adapter_on_a_multimodal_model_applies_only_when_selected() -> an
     Ok(())
 }
 
+async fn qwen_vl_spelled_placeholders_stay_text() -> anyhow::Result<()> {
+    for checkpoint in [tiny_qwen2_vl()?, tiny_qwen3_vl()?] {
+        let model = build(checkpoint.path()).await?;
+        crate::tiny_harness::spelled_placeholders_stay_text(
+            &model,
+            &image(56, 56, 0),
+            &[
+                "<|image_pad|>",
+                "<|video_pad|>",
+                "<|vision_start|>",
+                "<|im_end|>",
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 concurrent_cases!(
     concurrent_cases,
     [
+        qwen_vl_spelled_placeholders_stay_text: 348,
         qwen2_vl_images_and_video: 348,
         qwen3_vl_images_and_video: 348,
         qwen2_5_vl_images_and_video: 348,

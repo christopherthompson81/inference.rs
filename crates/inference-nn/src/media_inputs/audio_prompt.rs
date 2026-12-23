@@ -1,5 +1,6 @@
 //! Expanding an audio-in model's per-clip placeholder into the run of tokens its encoder output fills.
 
+use crate::prompt_text::encode_prompt;
 use std::{any::Any, sync::Arc};
 
 use inference_audio::AudioInput;
@@ -211,11 +212,7 @@ pub fn expand_audio_placeholders(
         expanded.push_str(part);
     }
     seq.set_initial_prompt(expanded.clone());
-    let ids = tokenizer
-        .encode_fast(expanded, false)
-        .map_err(|err| anyhow::anyhow!(err.to_string()))?
-        .get_ids()
-        .to_vec();
+    let ids = encode_prompt(tokenizer, &expanded, false)?;
     if seq.mm_features().is_empty() {
         let hashes = seq
             .audio_hashes()

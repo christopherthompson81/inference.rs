@@ -33,6 +33,10 @@ mod paths;
 mod phonemizer_data;
 pub(crate) mod processing;
 pub(crate) mod prompt_chunks;
+#[cfg(test)]
+mod prompt_sweep_tests;
+#[cfg(test)]
+mod prompt_text_tests;
 pub(crate) use prompt_chunks::CheckpointHints;
 mod response;
 pub(crate) mod sampling;

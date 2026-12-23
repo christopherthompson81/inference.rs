@@ -1,5 +1,6 @@
 //! Inputs processor for Qwen2.5-Omni: combines Qwen2.5-VL image/video preprocessing with 16 kHz log-mel audio clips.
 
+use inference_nn::prompt_text::encode_prompt;
 use std::{any::Any, sync::Arc};
 
 use inference_audio::whisper::{LogMelMax, WhisperLogMel};
@@ -112,11 +113,7 @@ impl Qwen2_5OmniInputsProcessor {
                 expanded.push_str(part);
             }
             seq.set_initial_prompt(expanded.clone());
-            let ids = tokenizer
-                .encode_fast(expanded, false)
-                .map_err(|err| anyhow::anyhow!(err.to_string()))?
-                .get_ids()
-                .to_vec();
+            let ids = encode_prompt(tokenizer, &expanded, false)?;
             seq.set_toks_and_reallocate(ids, paged_attn_metadata);
             Ok(())
         } else {

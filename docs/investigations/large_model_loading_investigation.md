@@ -394,6 +394,8 @@ ends with a space, merges with the quotes around it: `_id` is `="` `_id` in the 
 
 Implication: not expressible in a template, whose output is one string. Reported, not changed.
 
+Later: both are fixed, see `prompt_text_spans_investigation.md`, Run 6.
+
 ## Run 63 - 2026-12-23 09:04
 
 Question: do prompts rendered by the engine have the ids of the recorded ones, from Hugging Face files and from GGUFs?
@@ -411,6 +413,7 @@ server error", as reported).
 
 User text with `<|end_of_msg|>` or `</think>` comes out of the engine as the one control token, for K3 and V4 alike:
 every model's prompt is encoded as one string, in which added tokens match anywhere.
+(Fixed since for every model: `prompt_text_spans_investigation.md`.)
 
 The tiny K3 vision model refused the longer prompt, 524 byte tokens, so its window went from 512 to 1024.
 

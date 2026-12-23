@@ -1,5 +1,6 @@
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 
+use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{
     any::Any,
     collections::{HashSet, hash_map::DefaultHasher},
@@ -594,20 +595,14 @@ impl Phi4MMInputsProcessor {
                 .map(|audio| self.audio_token_count(audio))
                 .collect::<anyhow::Result<Vec<_>>>()?;
 
-            let mut prompt = tokenizer
-                .decode(seq.get_toks(), false)
-                .map_err(inference_tensor::Error::wrap)?;
+            let mut prompt = sequence_prompt(tokenizer, &**seq)?;
             prompt = image_pattern
                 .replace_all(&prompt, IMAGE_SPECIAL_TOKEN)
                 .into_owned();
             prompt = audio_pattern
                 .replace_all(&prompt, AUDIO_SPECIAL_TOKEN)
                 .into_owned();
-            let singleton_tokens = tokenizer
-                .encode_fast(prompt, false)
-                .map_err(inference_tensor::Error::wrap)?
-                .get_ids()
-                .to_vec();
+            let singleton_tokens = encode_prompt(tokenizer, &prompt, false)?;
             let plan = expand_phi4_placeholders(
                 &singleton_tokens,
                 &image_token_counts,

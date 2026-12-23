@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{any::Any, ops::Range, sync::Arc};
 
 use image::{DynamicImage, GenericImageView, imageops::FilterType};
@@ -566,9 +567,7 @@ impl MiniCpmOImageProcessor {
         let images = seq
             .images()
             .ok_or_else(|| anyhow::Error::msg("MiniCPMO prompt is missing image inputs"))?;
-        let prompt = tokenizer
-            .decode(seq.get_toks(), false)
-            .map_err(|err| anyhow::Error::msg(err.to_string()))?;
+        let prompt = sequence_prompt(tokenizer, seq)?;
         let fragments = prompt.split(RAW_IMAGE_TAG).collect::<Vec<_>>();
         let raw_placeholder_count = fragments.len() - 1;
         let prompt = if raw_placeholder_count == 0 {
@@ -592,11 +591,7 @@ impl MiniCpmOImageProcessor {
             expanded.push_str(fragments[raw_placeholder_count]);
             expanded
         };
-        let input_ids = tokenizer
-            .encode_fast(prompt.as_str(), false)
-            .map_err(|err| anyhow::Error::msg(err.to_string()))?
-            .get_ids()
-            .to_vec();
+        let input_ids = encode_prompt(tokenizer, &prompt, false)?;
         let items = parse_prompt_items(&input_ids, self.token_ids(tokenizer)?)?;
         let hashes = seq.image_hashes().unwrap_or_default().to_vec();
         let features = prompt_features(&items, &hashes)?;

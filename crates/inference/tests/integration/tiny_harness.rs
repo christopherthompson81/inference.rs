@@ -942,6 +942,31 @@ pub(crate) fn image_request(
     .set_sampler_topn_logprobs(1)
 }
 
+/// A placeholder spelled in the text beside a real image is as long as any other text, wherever it stands, and leaves
+/// the image its place. The tiny vocabularies merge nothing, so ordinary text of the same length has as many tokens.
+pub(crate) async fn spelled_placeholders_stay_text(
+    model: &Model,
+    image: &image::DynamicImage,
+    placeholders: &[&str],
+) -> anyhow::Result<()> {
+    let prompt_tokens = async |text: &str| -> anyhow::Result<usize> {
+        let prompt = format!("{text}a{text}\n{text}");
+        let request = image_request(&prompt, vec![image.clone()], 1);
+        Ok(model.send_chat_request(request).await?.usage.prompt_tokens)
+    };
+    for placeholder in placeholders {
+        let harmless = prompt_tokens(&"z".repeat(placeholder.chars().count())).await?;
+        let spelled = prompt_tokens(placeholder)
+            .await
+            .map_err(|error| anyhow::anyhow!("{placeholder}: {error}"))?;
+        anyhow::ensure!(
+            spelled == harmless,
+            "{placeholder}: {spelled} prompt tokens instead of {harmless}"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn video_request(
     prompt: &str,
     videos: Vec<VideoInput>,

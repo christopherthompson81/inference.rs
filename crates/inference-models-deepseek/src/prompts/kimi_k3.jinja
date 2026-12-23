@@ -1,8 +1,9 @@
 {%- set thinking = enable_thinking is not defined or enable_thinking -%}
 
-{#- the model's encoder tokenizes text and attribute values apart from the markup around them -#}
+{#- the model's encoder tokenizes tags, keys, values and quotes each apart; `token_break` asks for that -#}
 {%- macro attribute(key, value) -%}
-{{- ' ' ~ key ~ '="' ~ (value | string | replace('&', '&amp;') | replace('"', '&quot;')) ~ '"' -}}
+{{- token_break ~ ' ' ~ key ~ token_break ~ '="' ~ token_break -}}
+{{- (value | string | replace('&', '&amp;') | replace('"', '&quot;')) ~ token_break ~ '"' ~ token_break -}}
 {%- endmacro -%}
 
 {%- macro close(tag) -%}

@@ -9,6 +9,7 @@ use inference_nn::kv_cache::KvCache;
 use inference_nn::loaders::TimedSegment;
 use inference_nn::model::NormalLoadingMetadata;
 use inference_nn::paged_attention::AttentionImplementation;
+use inference_nn::prompt_text::{TextOrigin, encode_prompt, guard_prompt};
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::nn::{Linear, Module};
 use inference_tensor::{DType, Device, IndexOp, Result, Tensor};
@@ -175,7 +176,7 @@ impl VibeVoiceStreaming {
                 inference_tensor::Error::Msg(format!("the tokenizer has no `{token}`"))
             })
         };
-        let prompt = prompt_ids(&tokenizer, None)?;
+        let prompt = prompt_ids(&tokenizer, None).map_err(inference_tensor::Error::msg)?;
         let hop = frames.speech_tok_compress_ratio;
         Ok(Self {
             audio,
@@ -256,7 +257,7 @@ impl VibeVoiceStreaming {
         let mut session = StreamingSession {
             cache: Vec::new(),
             offset: 0,
-            prompt: prompt_ids(&self.tokenizer, context)?,
+            prompt: prompt_ids(&self.tokenizer, context).map_err(inference_tensor::Error::msg)?,
             pass: 0,
             pending: Vec::new(),
             consumed: 0,
@@ -390,16 +391,15 @@ impl VibeVoiceStreaming {
     }
 }
 
-fn prompt_ids(tokenizer: &Tokenizer, context: Option<&str>) -> Result<Vec<u32>> {
-    let prompt = match context.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(context) => format!("{PROMPT} and extra info: {context}\n"),
-        None => format!("{PROMPT}\n"),
+fn prompt_ids(tokenizer: &Tokenizer, context: Option<&str>) -> anyhow::Result<Vec<u32>> {
+    let Some(context) = context.map(str::trim).filter(|c| !c.is_empty()) else {
+        return encode_prompt(tokenizer, &format!("{PROMPT}\n"), false);
     };
-    Ok(tokenizer
-        .encode_fast(prompt, false)
-        .map_err(|e| inference_tensor::Error::Msg(e.to_string()))?
-        .get_ids()
-        .to_vec())
+    let before = format!("{PROMPT} and extra info: ");
+    let text = before.len()..before.len() + context.len();
+    let text = TextOrigin::Ranges([text].into());
+    let prompt = guard_prompt(tokenizer, &format!("{before}{context}\n"), &text, &[], &[])?;
+    encode_prompt(tokenizer, &prompt, false)
 }
 
 /// The windows' text cut at each `\n Speaker N:` into turns: a turn starts with the window its mark is in and ends

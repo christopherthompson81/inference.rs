@@ -9,9 +9,9 @@ use indexmap::IndexMap;
 use inference_core::{
     AgentPermission, AgentToolApprovalHandler, AgentToolApprovalNotifier,
     ChatCompletionChunkResponse, ChatCompletionResponse, ChatResponseCollector, Constraint,
-    InferenceRs, MessageContent, ModelCategory, NormalRequest, Request, RequestMessage,
-    SamplingParams, TokenizationRequest, encode_agentic_tool_images,
-    is_chat_template_request_error,
+    InferenceRs, MessageContent, MessageMedia, ModelCategory, NormalRequest, Request,
+    RequestMessage, SamplingParams, TokenizationRequest, encode_agentic_tool_images,
+    is_chat_template_request_error, prefix_media, set_engine_text,
 };
 pub use inference_core::{
     FINISH_REASON_CANCELED, FINISH_REASON_LENGTH, ReasoningEffort, resolve_reasoning_controls,
@@ -583,47 +583,19 @@ async fn parse_request_inner(
 
                         // Apply prefixer to text content if this is a multimodal model with images/audio/video
                         // This matches the behavior of interactive mode which auto-inserts media tokens
-                        let text_content = if !image_urls_iter.is_empty()
-                            || !audio_urls_iter.is_empty()
-                            || !video_urls_iter.is_empty()
-                        {
-                            match state.get_model_category(None) {
-                                Ok(ModelCategory::Multimodal { prefixer, .. }) => {
-                                    let mut prefixed = text_content;
-
-                                    // Apply image prefixer
-                                    if !image_urls_iter.is_empty() {
-                                        let start_idx = image_urls.len();
-                                        let image_indices: Vec<usize> = (start_idx
-                                            ..start_idx + image_urls_iter.len())
-                                            .collect();
-                                        prefixed = prefixer.prefix_image(image_indices, &prefixed);
-                                    }
-
-                                    // Apply audio prefixer
-                                    if !audio_urls_iter.is_empty() {
-                                        let start_idx = audio_urls.len();
-                                        let audio_indices: Vec<usize> = (start_idx
-                                            ..start_idx + audio_urls_iter.len())
-                                            .collect();
-                                        prefixed = prefixer.prefix_audio(audio_indices, &prefixed);
-                                    }
-
-                                    // Apply video prefixer
-                                    if !video_urls_iter.is_empty() {
-                                        let start_idx = video_urls.len();
-                                        let video_indices: Vec<usize> = (start_idx
-                                            ..start_idx + video_urls_iter.len())
-                                            .collect();
-                                        prefixed = prefixer.prefix_video(video_indices, &prefixed);
-                                    }
-
-                                    prefixed
-                                }
-                                _ => text_content,
+                        let indexes = |before: &[String], added: &[String]| {
+                            (before.len()..before.len() + added.len()).collect::<Vec<_>>()
+                        };
+                        let message_media = MessageMedia {
+                            images: indexes(&image_urls, &image_urls_iter),
+                            audios: indexes(&audio_urls, &audio_urls_iter),
+                            videos: indexes(&video_urls, &video_urls_iter),
+                        };
+                        let (text_content, engine_text) = match state.get_model_category(None) {
+                            Ok(ModelCategory::Multimodal { prefixer, .. }) => {
+                                prefix_media(&*prefixer, &message_media, &text_content)
                             }
-                        } else {
-                            text_content
+                            _ => (text_content, Vec::new()),
                         };
 
                         let mut message_map: IndexMap<
@@ -661,6 +633,7 @@ async fn parse_request_inner(
                         }
 
                         message_map.insert("content".to_string(), Either::Right(content_map));
+                        set_engine_text(&mut message_map, &engine_text);
                         messages.push(message_map);
                         image_urls.extend(image_urls_iter);
                         audio_urls.extend(audio_urls_iter);

@@ -57,6 +57,7 @@ pub mod optim;
 pub mod option_head;
 pub mod paged_attention;
 pub mod perf_flags;
+pub mod prompt_text;
 pub mod sampler;
 pub mod speculative;
 #[doc(hidden)]

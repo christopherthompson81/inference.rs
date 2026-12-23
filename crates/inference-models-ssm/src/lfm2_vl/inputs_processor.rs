@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::encode_prompt;
 use std::{any::Any, ops::Range, sync::Arc};
 
 use image::{DynamicImage, RgbImage, imageops};
@@ -553,10 +554,7 @@ impl Lfm2VlImageProcessor {
             &processed.image_sizes,
         )?;
         seq.set_initial_prompt(prompt.clone());
-        let toks = tokenizer
-            .encode_fast(prompt, false)
-            .map_err(|err| anyhow::anyhow!(err.to_string()))?;
-        let ids = toks.get_ids().to_vec();
+        let ids = encode_prompt(tokenizer, &prompt, false)?;
         if seq.mm_features().is_empty() {
             let hashes = seq
                 .image_hashes()

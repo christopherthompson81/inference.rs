@@ -3,6 +3,7 @@
 //! one grid, paired into tubelets, each a timestamped `<img>` block; each clip's normalized log-mel, `<so_embedding>`
 //! expanded to `<so_start>`, one `<so_embedding>` per encoder frame, `<so_end>`.
 
+use inference_nn::prompt_text::encode_prompt;
 use std::hash::{Hash, Hasher};
 use std::{any::Any, sync::Arc};
 
@@ -522,11 +523,7 @@ impl NemotronOmniInputsProcessor {
             )?;
         }
         seq.set_initial_prompt(expanded.clone());
-        let ids = tokenizer
-            .encode_fast(expanded, false)
-            .map_err(|err| anyhow::anyhow!(err.to_string()))?
-            .get_ids()
-            .to_vec();
+        let ids = encode_prompt(tokenizer, &expanded, false)?;
         if seq.mm_features().is_empty() {
             let mut layout = MultimodalPromptLayout::default();
             let delimited =

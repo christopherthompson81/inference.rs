@@ -54,7 +54,7 @@ impl Processor for PaddleOcrVlProcessor {
             add_special_tokens,
             enable_thinking,
             reasoning_effort,
-            self.template_action(),
+            self,
             tools,
         )
     }

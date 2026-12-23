@@ -1,12 +1,13 @@
 //! Chat templates: rendering a conversation into a model's prompt text with its Jinja template.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 use anyhow::Result;
 use either::Either;
 use indexmap::IndexMap;
 use minijinja::{
     Environment, Error, ErrorKind, Value, context,
+    machinery::WhitespaceConfig,
     value::{Kwargs, Rest},
 };
 use regex::Regex;
@@ -15,6 +16,11 @@ use serde::Serialize;
 use crate::{
     Tool,
     request::{MessageContent, ReasoningEffort, resolve_reasoning_controls},
+    template_source::for_marked_text,
+    text_origin::{
+        TOKEN_BREAK, collect_strings, is_template_role, marked_json, marked_message,
+        read_marked_text, remove_breaks, take_engine_text, text_ranges, unmark,
+    },
     tools::{
         ToolCallFormat,
         parsers::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN},
@@ -37,7 +43,7 @@ pub struct AddedTokensDecoder {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct ChatTemplateRequestError(String);
+pub struct ChatTemplateRequestError(pub String);
 
 #[doc(hidden)]
 pub fn is_chat_template_request_error(error: &anyhow::Error) -> bool {
@@ -47,7 +53,7 @@ pub fn is_chat_template_request_error(error: &anyhow::Error) -> bool {
 }
 
 // minijinja's `default` turns an explicit `none` fallback into "" (Jinja2 returns None); Qwen4 checks `is not none`
-fn capitalize_filter(value: String) -> String {
+pub(crate) fn capitalize_filter(value: String) -> String {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
         return value;
@@ -211,7 +217,7 @@ fn sorted_keys(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(object) => {
             let mut entries = object.into_iter().collect::<Vec<_>>();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.sort_by(|a, b| unmark(&a.0).cmp(&unmark(&b.0)));
             entries
                 .into_iter()
                 .map(|(key, value)| (key, sorted_keys(value)))
@@ -324,10 +330,23 @@ impl serde_json::ser::Formatter for PythonFormatter {
     }
 }
 
-fn strftime_now(fmt: String) -> Result<String, minijinja::Error> {
-    let date = chrono::Local::now();
-    let date_string = date.format(&fmt).to_string();
-    Ok(date_string)
+/// Turns Gemma 4's thinking on at the start of the system prompt, where its users are told to write it.
+const GEMMA_THINK: &str = "<|think|>";
+
+/// Where the system prompt that `messages` begin with opens with [`GEMMA_THINK`].
+fn typed_gemma_think(messages: &[IndexMap<String, MessageContent>]) -> Option<Range<usize>> {
+    let first = messages.first()?;
+    let Either::Left(role) = first.get("role")? else {
+        return None;
+    };
+    let text = match first.get("content")? {
+        Either::Left(text) => text.as_str(),
+        Either::Right(rows) => rows.iter().find_map(|row| row.get("text")?.as_str())?,
+    };
+    let start = text.len() - text.trim_start().len();
+    let opens =
+        matches!(role.as_str(), "system" | "developer") && text[start..].starts_with(GEMMA_THINK);
+    opens.then(|| start..start + GEMMA_THINK.len())
 }
 
 /// Check if a chat template uses Gemma 4 tool call tokens.
@@ -754,7 +773,7 @@ fn preprocess_gemma4_tool_messages(messages: &mut Vec<IndexMap<String, MessageCo
 
 /// pycompat's Python methods, plus `str.index` / `str.rindex`, which it lacks (Granite 4 Vision's template uses
 /// `index`), and `dict.get` with a default (Falcon-H1R's). Like its `find`, the indexes are byte offsets.
-fn python_method(
+pub(crate) fn python_method(
     state: &minijinja::State,
     value: &Value,
     method: &str,
@@ -776,9 +795,112 @@ fn python_method(
     minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
 }
 
+// https://github.com/huggingface/transformers/blob/76a33a10923ccc1074917f6b6a1e719e626b7dc9/src/transformers/tokenization_utils_base.py#L1842
+const WHITESPACE: WhitespaceConfig = WhitespaceConfig {
+    keep_trailing_newline: false,
+    lstrip_blocks: true,
+    trim_blocks: true,
+};
+
+fn template_environment(now: chrono::DateTime<chrono::Local>) -> Environment<'static> {
+    let mut env = Environment::new();
+    // enable python methods such as .strip()
+    env.set_unknown_method_callback(python_method);
+    env.set_lstrip_blocks(WHITESPACE.lstrip_blocks);
+    env.set_trim_blocks(WHITESPACE.trim_blocks);
+    env.add_function("raise_exception", raise_exception);
+    env.add_filter("tojson", tojson);
+    env.add_filter("capitalize", capitalize_filter);
+    env.add_filter("default", default_filter);
+    env.add_filter("d", default_filter);
+    env.add_function("strftime_now", move |fmt: String| {
+        now.format(&fmt).to_string()
+    });
+    env
+}
+
+/// Who wrote the characters of a [`RenderedPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptOrigin {
+    /// The byte ranges that came from messages and tools, in order; the template wrote the rest.
+    Ranges(Vec<Range<usize>>),
+    /// The template does something with its text that hides where it goes: all the texts it was given.
+    Texts(Vec<String>),
+}
+
+/// A conversation as its chat template writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPrompt {
+    pub text: String,
+    pub origin: PromptOrigin,
+    /// Byte positions at which the template asks for the text on both sides to be tokenized apart.
+    pub breaks: Vec<usize>,
+}
+
+/// The template's inputs that are the same in both renders.
+struct TemplateInputs {
+    messages: Vec<IndexMap<String, MessageContent>>,
+    engine_texts: Vec<Vec<Range<usize>>>,
+    tools: Vec<serde_json::Value>,
+    shared: Value,
+}
+
+impl TemplateInputs {
+    fn context(&self, messages: Value, tools: Value) -> Value {
+        let shared = self.shared.clone();
+        if self.tools.is_empty() {
+            context! { messages => messages, ..shared }
+        } else {
+            // SmolLM3 reads `xml_tools`
+            context! { messages => messages, xml_tools => tools, tools => tools, ..shared }
+        }
+    }
+
+    /// `None` when the marked render is not the plain one with some characters moved.
+    fn text_ranges(
+        &self,
+        source: &str,
+        rendered: &str,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> Result<Option<Vec<Range<usize>>>, Error> {
+        let mut env = template_environment(now);
+        read_marked_text(&mut env);
+        let marked_source = for_marked_text(source, WHITESPACE)?;
+        let messages = self
+            .messages
+            .iter()
+            .zip(&self.engine_texts)
+            .map(|(message, engine)| {
+                marked_message(message, engine, |role| is_template_role(role, source))
+            })
+            .collect::<Value>();
+        let tools = self.tools.iter().map(marked_json).collect::<Value>();
+        let marked = env.render_str(&marked_source, self.context(messages, tools))?;
+        Ok(text_ranges(rendered, &marked))
+    }
+
+    fn texts(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for value in self.messages.iter().flat_map(|message| message.values()) {
+            match value {
+                Either::Left(text) => found.push(text.clone()),
+                Either::Right(rows) => rows
+                    .iter()
+                    .flat_map(|row| row.values())
+                    .for_each(|value| collect_strings(value, &mut found)),
+            }
+        }
+        self.tools
+            .iter()
+            .for_each(|tool| collect_strings(tool, &mut found));
+        found
+    }
+}
+
+/// The prompt text alone, as [`render_chat_template`] gives it.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_chat_template_to(
-    mut messages: Vec<IndexMap<String, MessageContent>>,
+    messages: Vec<IndexMap<String, MessageContent>>,
     add_generation_prompt: bool,
     enable_thinking: Option<bool>,
     reasoning_effort: Option<ReasoningEffort>,
@@ -788,17 +910,35 @@ pub fn apply_chat_template_to(
     unk_tok: Option<String>,
     tools: Vec<Tool>,
 ) -> Result<String> {
-    let mut env = Environment::new();
+    render_chat_template(
+        messages,
+        add_generation_prompt,
+        enable_thinking,
+        reasoning_effort,
+        template,
+        bos_tok,
+        eos_tok,
+        unk_tok,
+        tools,
+    )
+    .map(|prompt| prompt.text)
+}
 
-    // enable python methods such as .strip()
-    env.set_unknown_method_callback(python_method);
-
-    // https://github.com/huggingface/transformers/blob/76a33a10923ccc1074917f6b6a1e719e626b7dc9/src/transformers/tokenization_utils_base.py#L1842
-    env.set_lstrip_blocks(true);
-    env.set_trim_blocks(true);
-
-    #[derive(Serialize, inference_json::FromJson)]
-    struct UntaggedContent(#[serde(with = "either::serde_untagged")] MessageContent);
+/// Renders a conversation, and says which of the prompt is its text and which the template wrote.
+#[allow(clippy::too_many_arguments)]
+pub fn render_chat_template(
+    mut messages: Vec<IndexMap<String, MessageContent>>,
+    add_generation_prompt: bool,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<ReasoningEffort>,
+    template: &ChatTemplateValue,
+    bos_tok: Option<String>,
+    eos_tok: Option<String>,
+    unk_tok: Option<String>,
+    tools: Vec<Tool>,
+) -> Result<RenderedPrompt> {
+    #[derive(Serialize)]
+    struct UntaggedContent<'a>(#[serde(with = "either::serde_untagged")] &'a MessageContent);
 
     // Resolve template string early so we can check for Gemma 4 format
     let resolved_template = match &template.0 {
@@ -878,25 +1018,33 @@ pub fn apply_chat_template_to(
     let generation_re = Regex::new(r"\{%-?\s*(?:end)?generation\s*-?%\}").unwrap();
     template = generation_re.replace_all(&template, "").into_owned();
 
+    let now = chrono::Local::now();
+    let mut env = template_environment(now);
     env.add_template("chat_template", &template)?;
-    env.add_function("raise_exception", raise_exception);
-    env.add_filter("tojson", tojson);
-    env.add_filter("capitalize", capitalize_filter);
-    env.add_filter("default", default_filter);
-    env.add_filter("d", default_filter);
-    env.add_function("strftime_now", strftime_now);
     let tmpl = env.get_template("chat_template")?;
 
     if reads_only_content_parts(&resolved_template, &tmpl) {
         string_content_to_parts(&mut messages);
     }
-    let mut new_messages = Vec::new();
-    for message in messages {
-        let mut new_message = IndexMap::new();
-        for (k, v) in message {
-            new_message.insert(k, UntaggedContent(v));
+    let mut engine_texts = messages
+        .iter_mut()
+        .map(take_engine_text)
+        .collect::<Vec<_>>();
+    if is_gemma4_template && let Some(think) = typed_gemma_think(&messages) {
+        engine_texts[0].push(think);
+    }
+    let mut tool_values = tools.iter().map(tool_template_value).collect::<Vec<_>>();
+    if resolved_template.contains(TOKEN_BREAK_NAME) {
+        for value in messages.iter_mut().flat_map(|message| message.values_mut()) {
+            match value {
+                Either::Left(text) => *text = text.replace(TOKEN_BREAK, "\u{fffd}"),
+                Either::Right(rows) => rows
+                    .iter_mut()
+                    .flat_map(|row| row.values_mut())
+                    .for_each(remove_breaks),
+            }
         }
-        new_messages.push(new_message);
+        tool_values.iter_mut().for_each(remove_breaks);
     }
 
     let reasoning_controls = resolve_reasoning_controls(enable_thinking, reasoning_effort)?;
@@ -946,34 +1094,46 @@ pub fn apply_chat_template_to(
 
     let is_gemma4 = is_gemma4_tool_template(&resolved_template);
 
-    let tools = tools.iter().map(tool_template_value).collect::<Vec<_>>();
-    let mut rendered = if tools.is_empty() {
-        tmpl.render(context! {
-            messages => new_messages,
-            add_generation_prompt => add_generation_prompt,
-            bos_token => bos_tok,
-            eos_token => eos_tok,
-            unk_token => unk_tok,
-            enable_thinking => reasoning_controls.enable_thinking,
-            reasoning_effort => &reasoning_effort_value,
-            reasoning_strength => &reasoning_effort_value,
-            thinking_budget => &thinking_budget,
-        })?
+    let new_messages = messages
+        .iter()
+        .map(|message| {
+            message
+                .iter()
+                .map(|(key, value)| (key, UntaggedContent(value)))
+                .collect::<IndexMap<_, _>>()
+        })
+        .collect::<Vec<_>>();
+    let plain_messages = Value::from_serialize(new_messages);
+    let plain_tools = Value::from_serialize(&tool_values);
+    let builtin_tools = if tool_values.is_empty() {
+        Value::UNDEFINED
     } else {
-        tmpl.render(context! {
-            messages => new_messages,
+        builtin_tools.into_iter().map(Value::from).collect()
+    };
+    let inputs = TemplateInputs {
+        messages,
+        engine_texts,
+        tools: tool_values,
+        shared: context! {
             add_generation_prompt => add_generation_prompt,
             bos_token => bos_tok,
             eos_token => eos_tok,
             unk_token => unk_tok,
-            xml_tools => tools.clone(), // SmolLM3
-            tools => tools,
             builtin_tools => builtin_tools,
             enable_thinking => reasoning_controls.enable_thinking,
             reasoning_effort => &reasoning_effort_value,
             reasoning_strength => &reasoning_effort_value,
             thinking_budget => &thinking_budget,
-        })?
+            token_break => TOKEN_BREAK.to_string(),
+        },
+    };
+    let mut rendered = tmpl.render(inputs.context(plain_messages, plain_tools))?;
+    let ranges = match inputs.text_ranges(&template, &rendered, now) {
+        Ok(ranges) => ranges,
+        Err(error) => {
+            tracing::debug!("cannot follow this chat template's text: {error:#}");
+            None
+        }
     };
 
     // Gemma 4 fix: when tool_responses are in a user turn (the correct
@@ -992,13 +1152,51 @@ pub fn apply_chat_template_to(
     if atem_effort
         && add_generation_prompt
         && !reasoning_controls.enable_thinking
-        && tools.is_empty()
+        && inputs.tools.is_empty()
         && rendered.ends_with(ATEM_GENERATION_PROMPT)
     {
         rendered.push_str(ATEM_USER_REPLY);
     }
 
-    Ok(rendered)
+    let origin = match ranges {
+        Some(ranges) => PromptOrigin::Ranges(ranges),
+        None => PromptOrigin::Texts(inputs.texts()),
+    };
+    if !resolved_template.contains(TOKEN_BREAK_NAME) {
+        return Ok(RenderedPrompt {
+            text: rendered,
+            origin,
+            breaks: Vec::new(),
+        });
+    }
+    Ok(without_token_breaks(&rendered, origin))
+}
+
+/// The name a template has [`TOKEN_BREAK`] under.
+const TOKEN_BREAK_NAME: &str = "token_break";
+
+fn without_token_breaks(rendered: &str, origin: PromptOrigin) -> RenderedPrompt {
+    let marks = rendered
+        .match_indices(TOKEN_BREAK)
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>();
+    let moved = |at: usize| at - marks.partition_point(|&mark| mark < at) * TOKEN_BREAK.len_utf8();
+    let mut breaks = marks.iter().map(|&at| moved(at)).collect::<Vec<_>>();
+    breaks.dedup();
+    let origin = match origin {
+        PromptOrigin::Ranges(ranges) => PromptOrigin::Ranges(
+            ranges
+                .iter()
+                .map(|range| moved(range.start)..moved(range.end))
+                .collect(),
+        ),
+        texts => texts,
+    };
+    RenderedPrompt {
+        text: rendered.replace(TOKEN_BREAK, ""),
+        origin,
+        breaks,
+    }
 }
 
 #[cfg(test)]
@@ -1010,14 +1208,172 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        ChatTemplateValue, ReasoningEffort, apply_chat_template_to,
-        preprocess_gemma4_tool_messages, template_tool_call_format,
+        ChatTemplateValue, PromptOrigin, ReasoningEffort, apply_chat_template_to,
+        preprocess_gemma4_tool_messages, render_chat_template, template_tool_call_format,
     };
+    use crate::text_origin::set_engine_text;
     use crate::{
         Function, Tool, ToolType,
         request::{DEFAULT_ENABLE_THINKING, MessageContent},
         tools::ToolCallFormat,
     };
+
+    /// What `template` writes itself for one user message of `content`, each piece apart, or `None` when unknown.
+    fn written(template: &str, content: &str, engine: &[std::ops::Range<usize>]) -> Option<String> {
+        let mut message = IndexMap::from([
+            ("role".to_string(), Either::Left("user".to_string())),
+            ("content".to_string(), Either::Left(content.to_string())),
+        ]);
+        set_engine_text(&mut message, engine);
+        let template = ChatTemplateValue(Either::Left(template.to_string()));
+        let prompt = render_chat_template(
+            vec![message],
+            true,
+            None,
+            None,
+            &template,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let PromptOrigin::Ranges(texts) = prompt.origin else {
+            return None;
+        };
+        let mut last = 0;
+        let mut written = String::new();
+        for text in texts {
+            written.push_str(&prompt.text[last..text.start]);
+            written.push('~');
+            last = text.end;
+        }
+        Some(written + &prompt.text[last..])
+    }
+
+    #[test]
+    fn gemma4_takes_its_thinking_token_only_from_the_start_of_the_system_prompt() {
+        const GEMMA4: &str = "{% for m in messages %}<|turn>{{ m.role }}\n{% if m.content is string %}\
+            {{ m.content | trim }}{% else %}{{ m.content[0].text | trim }}{% endif %}<turn|>{% endfor %}\
+            {# <|tool_call> <tool_call|> #}";
+        // whether the prompt's first `<|think|>` is the template's
+        let is_token = |template: &str, messages: &[(&str, MessageContent)]| {
+            let messages = messages
+                .iter()
+                .map(|(role, content)| {
+                    IndexMap::from([
+                        ("role".to_string(), Either::Left(role.to_string())),
+                        ("content".to_string(), content.clone()),
+                    ])
+                })
+                .collect();
+            let template = ChatTemplateValue(Either::Left(template.to_string()));
+            let prompt = render_chat_template(
+                messages,
+                true,
+                None,
+                None,
+                &template,
+                None,
+                None,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            let PromptOrigin::Ranges(texts) = prompt.origin else {
+                panic!("unknown origin")
+            };
+            let at = prompt.text.find("<|think|>").unwrap();
+            !texts
+                .iter()
+                .any(|text| text.start < at + 9 && at < text.end)
+        };
+        let text = |text: &str| Either::Left(text.to_string());
+        let part = Either::Right(vec![IndexMap::from([
+            ("type".to_string(), Value::from("text")),
+            ("text".to_string(), Value::from("<|think|>Be brief.")),
+        ])]);
+        let user = ("user", text("Hi"));
+        for system in [text("<|think|>\nBe brief."), text(" <|think|>"), part] {
+            assert!(is_token(
+                GEMMA4,
+                &[("system", system.clone()), user.clone()]
+            ));
+            assert!(is_token(GEMMA4, &[("developer", system.clone())]));
+            assert!(!is_token(
+                GEMMA4,
+                &[user.clone(), ("system", system.clone())]
+            ));
+            assert!(!is_token(GEMMA4, &[("user", system.clone())]));
+            assert!(!is_token(
+                &GEMMA4.replace("tool_call", "call"),
+                &[("system", system)]
+            ));
+        }
+        let later = text("Write <|think|> to think.");
+        assert!(!is_token(GEMMA4, &[("system", later)]));
+    }
+
+    #[test]
+    fn text_keeps_its_origin_through_what_templates_do_to_it() {
+        let content = "<a>so</think> Hi & 'you' {x: 1} \u{e9}\u{4e2d}";
+        for (expression, expected) in [
+            ("m.content", "~"),
+            ("m.content | trim | upper", "~"),
+            ("m.content.split('</think>')[-1].lstrip('\\n')", " ~"),
+            ("'</think>' + m.content.split('</think>')[1]", "</think> ~"),
+            ("m.content | replace('</think>', '</end>')", "~</end> ~"),
+            ("m.content[2:9] ~ '|' ~ m.content[-3:]", "~| ~"),
+            ("m.content | tojson", "\"~\""),
+            ("{'text': m.content} | tojson", "{\"text\": \"~\"}"),
+            ("'<b>' if '</think>' in m.content else '<c>'", "<b>"),
+            ("'<b>' if m.content.startswith('<a>') else '<c>'", "<b>"),
+            ("{m.content: '<d>'}[m.content]", "<d>"),
+            ("[m.content, '<e>'] | join('<f>')", "~<f><e>"),
+            ("m.content | length", "34"),
+        ] {
+            let template = format!(
+                "{{% for m in messages %}}<|{{{{ m.role }}}}|>{{{{ {expression} }}}}{{% endfor %}}"
+            );
+            let written = written(&template, content, &[]);
+            assert_eq!(written, Some(format!("<|user|>{expected}")), "{expression}");
+        }
+    }
+
+    #[test]
+    fn only_what_the_engine_placed_in_a_message_is_not_text() {
+        const TEMPLATE: &str = "{{ messages[0].content }}{{ messages[0].engine_text }}";
+        let content = "<image>\nis <image> spelled";
+        let placeholder = "<image>".len();
+        assert_eq!(written(TEMPLATE, content, &[]).unwrap(), "~");
+        assert_eq!(
+            written(TEMPLATE, content, std::slice::from_ref(&(0..placeholder))).unwrap(),
+            "<image>\n~"
+        );
+    }
+
+    #[test]
+    fn a_template_says_where_to_tokenize_apart() {
+        let template = ChatTemplateValue(Either::Left(
+            "a{{ token_break }}{{ messages[0].content }}{{ token_break }}b".to_string(),
+        ));
+        let content = Either::Left("x\u{fdd1}y".to_string());
+        let message = IndexMap::from([("content".to_string(), content)]);
+        let prompt = render_chat_template(
+            vec![message],
+            true,
+            None,
+            None,
+            &template,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(prompt.text, "ax\u{fffd}yb");
+        assert_eq!(prompt.breaks, [1, 6]);
+    }
 
     fn tool(name: &str) -> Tool {
         Tool {

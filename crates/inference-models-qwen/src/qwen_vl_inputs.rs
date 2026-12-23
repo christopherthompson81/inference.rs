@@ -1,6 +1,7 @@
 //! Input processing shared by Qwen2-VL/Qwen2.5-VL and Qwen3-VL/Qwen3.5; per-generation behavior is [`QwenVlSpec`].
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::{encode_prompt, sequence_prompts};
 use std::{any::Any, ops::Range, sync::Arc};
 
 use anyhow::Result;
@@ -193,21 +194,6 @@ fn token_id(tokenizer: &Tokenizer, token: &str, what: &str) -> Result<u32> {
         .ok_or_else(|| anyhow::anyhow!("Qwen tokenizer is missing {what} token"))
 }
 
-fn decode_prompts(
-    tokenizer: &Tokenizer,
-    input_seqs: &[&mut dyn MediaSequence],
-) -> Result<Vec<String>> {
-    tokenizer
-        .decode_batch(
-            &input_seqs
-                .iter()
-                .map(|seq| seq.get_toks())
-                .collect::<Vec<_>>(),
-            false,
-        )
-        .map_err(anyhow::Error::msg)
-}
-
 fn concat_rows(rows: &[Tensor]) -> Result<Option<Tensor>> {
     Ok((!rows.is_empty())
         .then(|| Tensor::cat(rows, 0))
@@ -307,7 +293,7 @@ impl QwenVlInputs<'_> {
         }
         self.validate_media(input_seqs, config)?;
 
-        let mut detok_seqs = decode_prompts(&tokenizer, input_seqs)?;
+        let mut detok_seqs = sequence_prompts(&tokenizer, input_seqs)?;
         for (text, seq) in detok_seqs.iter_mut().zip(input_seqs.iter_mut()) {
             let (image_grid, video_grid) = if seq.has_images() || seq.has_videos() {
                 let (_, image_grid, video_grid) = self.load_media(&mut **seq, config)?;
@@ -801,11 +787,7 @@ impl QwenVlInputs<'_> {
         if keep && seq.multimodal().has_changed_prompt {
             return Ok(seq.get_toks().to_vec());
         }
-        let mut ids = tokenizer
-            .encode_fast(detok.as_str(), false)
-            .map_err(anyhow::Error::msg)?
-            .get_ids()
-            .to_vec();
+        let mut ids = encode_prompt(tokenizer, &detok, false)?;
         if keep {
             if seq.has_videos() {
                 anyhow::bail!("a prompt given as tokens takes images, not videos");
@@ -868,7 +850,7 @@ impl QwenVlInputs<'_> {
         let mut video_pixels = Vec::new();
         let mut image_grids = Vec::with_capacity(seq_count);
         let mut video_grids = Vec::with_capacity(seq_count);
-        let mut detok_seqs = decode_prompts(tokenizer, input_seqs)?;
+        let mut detok_seqs = sequence_prompts(tokenizer, input_seqs)?;
 
         for (seq_idx, seq) in input_seqs.iter_mut().enumerate() {
             if !seq.has_images() && !seq.has_videos() {
