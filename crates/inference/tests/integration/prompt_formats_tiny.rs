@@ -12,12 +12,13 @@ const BASE_TOKENIZER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/paddleocr_vl/tiny/tokenizer.json"
 );
-const TEMPLATE_FILE: &str = "chat_template.jinja";
+pub(crate) const TEMPLATE_FILE: &str = "chat_template.jinja";
 const GGUF_FILE: &str = "prompts.gguf";
-const DSA_TOPK: usize = 6;
+pub(crate) const DSA_TOPK: usize = 6;
 
-const KIMI_K3_MARKERS: [&str; 4] = ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"];
-const DEEPSEEK_MARKERS: [&str; 8] = [
+pub(crate) const KIMI_K3_MARKERS: [&str; 4] =
+    ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"];
+pub(crate) const DEEPSEEK_MARKERS: [&str; 8] = [
     "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
     "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
     "<\u{ff5c}User\u{ff5c}>",
@@ -35,7 +36,7 @@ fn golden(name: &str) -> anyhow::Result<Vec<serde_json::Value>> {
 
 /// `dir` as such a model is published: the model's markers as single tokens, and no chat template. The markers take the
 /// ids of the lowest control bytes, which no prompt holds, so the vocabulary keeps the size of the embedding.
-fn publish_without_template(dir: &Path, markers: &[&str]) -> anyhow::Result<()> {
+pub(crate) fn publish_without_template(dir: &Path, markers: &[&str]) -> anyhow::Result<()> {
     let mut tokenizer: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(BASE_TOKENIZER)?)?;
     for (byte, marker) in (1..).zip(markers) {

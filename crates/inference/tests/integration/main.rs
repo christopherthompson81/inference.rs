@@ -115,6 +115,7 @@ mod qwen3_sliding_window_tiny;
 mod qwen3_tts_tiny;
 mod qwen4exp_text_tiny;
 mod qwen_vl_tiny;
+mod reply_formats_tiny;
 mod rnd1_tiny;
 mod rope_encoder_embedding_tiny;
 mod rwkv_tiny;

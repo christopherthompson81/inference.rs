@@ -5,13 +5,16 @@
 
 pub(crate) mod atem;
 mod deepseek;
+mod dsml;
 mod gemma4;
 mod gemma4_strict;
 pub(crate) mod harmony;
 mod hunyuan;
 mod inkling;
+mod kimi_k3;
 mod liquid;
 mod llama;
+mod minimax;
 mod mistral_nemo;
 mod qwen;
 
@@ -20,6 +23,10 @@ pub(crate) use qwen::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN};
 use anyhow::Result;
 use llguidance::api::TopLevelGrammar;
 
+use super::{
+    grammar::{specialize_strings, specialize_until_rules},
+    reply::{ReplyFormat, THINK_TAGS},
+};
 use crate::Tool;
 
 const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
@@ -37,6 +44,16 @@ const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     inkling::MESSAGE_MODEL,
     inkling::INVOKE,
     inkling::END_MESSAGE,
+    THINK_TAGS.1,
+    dsml::DSML,
+    kimi_k3::OPEN,
+    kimi_k3::CLOSE,
+    kimi_k3::SEP,
+    minimax::FUNCTION_CALL,
+    minimax::M2_CALLS_OPEN,
+    minimax::M2_CALLS_CLOSE,
+    minimax::M3_NAMESPACE,
+    minimax::M3_THINK_CLOSE,
 ];
 
 /// Identifies the detected tool call format so that the correct grammar
@@ -65,6 +82,27 @@ pub enum ToolCallFormat {
     Harmony,
     /// `<|message_model|>NAME<|content_invoke_tool_json|>{"name":"...","args":{...}}<|end_message|>`
     Inkling,
+    /// `<|open|>tools<|sep|><|open|>call tool="NAME" index="1"<|sep|>...<|close|>tools<|sep|>`
+    KimiK3,
+    /// `<｜DSML｜function_calls>` around DSML invocations
+    DeepSeekV32,
+    /// `<｜DSML｜tool_calls>` around DSML invocations
+    DeepSeekV4,
+    /// `<function_call>` before a TypeScript block of `functions.NAME({...})`
+    MiniMaxText01,
+    /// `<tool_calls>` around one `{"name":"...","arguments":{...}}` a line
+    MiniMaxM1,
+    /// `<minimax:tool_call>` around `<invoke name="NAME"><parameter name="KEY">VALUE</parameter></invoke>`
+    MiniMaxM2,
+    /// `]<]minimax[>[<tool_call>` around invocations whose arguments are nested tags
+    MiniMaxM3,
+}
+
+impl ToolCallFormat {
+    /// Whether the format's reader splits the whole reply, so that it runs without tools too.
+    pub fn reads_whole_reply(self) -> bool {
+        reply_format(self).is_some()
+    }
 }
 
 /// A parser that can detect and extract tool calls from model output.
@@ -175,10 +213,37 @@ pub fn specialize_tool_call_grammar(grammar: &mut TopLevelGrammar, tok_trie: &to
         return;
     };
 
-    for token in REQUIRED_TOOL_CALL_CONTROL_TOKENS {
-        if tok_trie.get_special_token(token).is_some() {
-            *lark = lark.replace(&format!(r#""{token}""#), token);
-        }
+    let tokens = REQUIRED_TOOL_CALL_CONTROL_TOKENS
+        .iter()
+        .filter_map(|&token| {
+            let id = tok_trie.get_special_token(token)?;
+            let is_reference = token.starts_with('<') && token.ends_with('>');
+            Some((
+                token,
+                if is_reference {
+                    token.to_string()
+                } else {
+                    format!("<[{id}]>")
+                },
+            ))
+        })
+        .collect::<Vec<_>>();
+    if !tokens.is_empty() {
+        *lark = specialize_strings(&specialize_until_rules(lark, &tokens), &tokens);
+    }
+}
+
+/// The format of models whose replies are read whole; the others' calls are looked for in the text.
+pub(crate) fn reply_format(format: ToolCallFormat) -> Option<&'static ReplyFormat> {
+    match format {
+        ToolCallFormat::KimiK3 => Some(&kimi_k3::KIMI_K3),
+        ToolCallFormat::DeepSeekV32 => Some(&dsml::DEEPSEEK_V32),
+        ToolCallFormat::DeepSeekV4 => Some(&dsml::DEEPSEEK_V4),
+        ToolCallFormat::MiniMaxText01 => Some(&minimax::MINIMAX_TEXT_01),
+        ToolCallFormat::MiniMaxM1 => Some(&minimax::MINIMAX_M1),
+        ToolCallFormat::MiniMaxM2 => Some(&minimax::MINIMAX_M2),
+        ToolCallFormat::MiniMaxM3 => Some(&minimax::MINIMAX_M3),
+        _ => None,
     }
 }
 
@@ -224,8 +289,9 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
         ToolCallFormat::Atem => {
             strip_delimited_segments(message, "<atem:function_calls>", "</atem:function_calls>")
         }
-        ToolCallFormat::Harmony => message.to_string(),
         ToolCallFormat::Inkling => inkling::strip_calls(message),
+        // read as whole replies
+        _ => message.to_string(),
     }
 }
 

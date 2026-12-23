@@ -1,0 +1,31 @@
+{#- The turns of MiniMax-M3's format, which scripts/reply_format_reference.py compares with its published template -#}
+{%- set ns = ']<]minimax[>[' -%}
+{%- macro element(name, value) -%}
+{{- ns ~ '<' ~ name ~ '>' -}}
+{%- if value is mapping -%}
+{%- for key, member in value | items -%}{{- element(key, member) -}}{%- endfor -%}
+{%- elif value is iterable and value is not string -%}
+{%- for item in value -%}{{- element('item', item) -}}{%- endfor -%}
+{%- else -%}
+{{- value if value is string else value | tojson(ensure_ascii=False) -}}
+{%- endif -%}
+{{- ns ~ '</' ~ name ~ '>' -}}
+{%- endmacro -%}
+{%- for message in messages -%}
+{%- if message.role == 'user' -%}
+{{- ']~b]user\n' ~ message.content ~ '[e~[\n' -}}
+{%- else -%}
+{{- ']~b]ai\n' ~ ('<mm:think>' ~ message.reasoning_content if message.reasoning_content else '') ~ '</mm:think>' -}}
+{{- message.content -}}
+{%- if message.tool_calls -%}
+{{- ns ~ '<tool_call>\n' -}}
+{%- for call in message.tool_calls -%}
+{{- ns ~ '<invoke name="' ~ call.function.name ~ '">' -}}
+{%- for name, value in call.function.arguments | items -%}{{- element(name, value) -}}{%- endfor -%}
+{{- ns ~ '</invoke>\n' -}}
+{%- endfor -%}
+{{- ns ~ '</tool_call>' -}}
+{%- endif -%}
+{{- '[e~[\n' -}}
+{%- endif -%}
+{%- endfor -%}

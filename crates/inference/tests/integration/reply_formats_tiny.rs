@@ -1,0 +1,251 @@
+//! Calls that `tool_choice` forces out of tiny random models whose replies have a markup of their own: only the
+//! model's own grammar and reader can bring one about. The formats themselves are tested in inference-protocol.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use futures::StreamExt;
+use inference_api::media_source::MediaAttachments;
+use serde_json::{Value, json};
+
+use crate::minimax_01_tiny::{M1_ALPHA, PARTIAL_ROTARY_DIM, build_tiny_minimax_01};
+use crate::prompt_formats_tiny::{
+    DEEPSEEK_MARKERS, DSA_TOPK, KIMI_K3_MARKERS, TEMPLATE_FILE, publish_without_template,
+};
+use crate::tiny_harness::load_hf_cpu;
+
+const MAX_TOKENS: usize = 384;
+const ANSWER: &str = "\"yes\"";
+// the tokens of a tab, a newline, a return and a space, which JSON lets a random model repeat without end
+const BLANKS: [u32; 4] = [12, 13, 16, 35];
+const WINDOW: usize = 4096;
+const WINDOW_KEYS: [&str; 2] = ["max_position_embeddings", "model_max_length"];
+
+fn edit_json(file: PathBuf, edit: impl Fn(&mut Value)) -> anyhow::Result<()> {
+    let mut json = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+    edit(&mut json);
+    Ok(std::fs::write(file, json.to_string())?)
+}
+
+/// Loads the checkpoint in `dir` with room for the tool prompts.
+async fn load(dir: &Path) -> anyhow::Result<inference::Model> {
+    edit_json(dir.join("config.json"), |config| {
+        for key in WINDOW_KEYS {
+            for at in ["", "/text_config"] {
+                if let Some(window) = config.pointer_mut(&format!("{at}/{key}")) {
+                    *window = WINDOW.into();
+                }
+            }
+        }
+    })?;
+    // its spaces turn into a character that no token holds, which grammars do not expect
+    edit_json(dir.join("tokenizer.json"), |tokenizer| {
+        tokenizer["normalizer"] = Value::Null;
+    })?;
+    load_hf_cpu(dir, false).await
+}
+
+fn request(tool_choice: &Value, stream: bool) -> Vec<u8> {
+    let tool = |name: &str| {
+        // strict and closed, or a random model writes arguments without end
+        json!({ "type": "function", "function": { "name": name, "strict": true, "parameters": {
+            "type": "object", "properties": {}, "additionalProperties": false,
+        } } })
+    };
+    json!({
+        "model": "default",
+        "messages": [{ "role": "user", "content": "Go." }],
+        "tools": [tool("list_trips"), tool("get_time")],
+        "tool_choice": tool_choice,
+        "max_tokens": MAX_TOKENS,
+        "temperature": 0.0,
+        "logit_bias": BLANKS.map(|id| (id.to_string(), -100.0)).into_iter().collect::<HashMap<_, _>>(),
+        "stream": stream,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The reasoning, the content and the calls of a reply.
+type Parts = (String, String, Vec<Value>);
+
+fn append(parts: &mut Parts, message: &Value) {
+    parts
+        .0
+        .push_str(message["reasoning_content"].as_str().unwrap_or_default());
+    parts
+        .1
+        .push_str(message["content"].as_str().unwrap_or_default());
+    let calls = message["tool_calls"].as_array().into_iter().flatten();
+    parts.2.extend(calls.map(|call| call["function"].clone()));
+}
+
+async fn reply(model: &inference::Model, choice: &Value) -> anyhow::Result<(Parts, Value)> {
+    let response = model
+        .chat_json(&request(choice, false), MediaAttachments::default())
+        .await?;
+    let response: Value = serde_json::from_str(&response)?;
+    let mut parts = Parts::default();
+    append(&mut parts, &response["choices"][0]["message"]);
+    Ok((parts, response["choices"][0]["finish_reason"].clone()))
+}
+
+async fn streamed(model: &inference::Model, choice: &Value) -> anyhow::Result<Parts> {
+    let mut stream = model
+        .chat_stream_json(&request(choice, true), MediaAttachments::default())
+        .await?;
+    let mut parts = Parts::default();
+    while let Some(event) = stream.next().await {
+        let event: Value = serde_json::from_str(&event.to_json())?;
+        append(&mut parts, &event["data"]["choices"][0]["delta"]);
+    }
+    Ok(parts)
+}
+
+async fn assert_forces_calls(model: &inference::Model, markup: &[&str]) -> anyhow::Result<()> {
+    let named = json!({ "type": "function", "function": { "name": "get_time" } });
+    for choice in [json!("required"), named] {
+        let (parts, finish_reason) = reply(model, &choice).await?;
+        let (reasoning, content, calls) = &parts;
+        anyhow::ensure!(!calls.is_empty(), "{choice}: no call in {parts:?}");
+        anyhow::ensure!(finish_reason == "tool_calls", "{choice}: {finish_reason}");
+        for call in calls {
+            let is_fit = choice == "required" || call["name"] == "get_time";
+            anyhow::ensure!(is_fit && call["arguments"] == "{}", "{choice}: {call}");
+        }
+        for marker in markup {
+            let is_shown = reasoning.contains(marker) || content.contains(marker);
+            anyhow::ensure!(!is_shown, "{choice}: `{marker}` in {parts:?}");
+        }
+        let streamed = streamed(model, &choice).await?;
+        anyhow::ensure!(
+            streamed == parts,
+            "{choice}: {parts:?}\nstreamed {streamed:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Makes the markers plain added tokens, as the later DeepSeek and all MiniMax tokenizers have them.
+fn publish_plain_markers(dir: &Path, markers: &[&str]) -> anyhow::Result<()> {
+    edit_json(dir.join("tokenizer.json"), |tokenizer| {
+        let tokens = tokenizer["added_tokens"].as_array_mut();
+        for token in tokens.into_iter().flatten() {
+            if markers.iter().any(|marker| token["content"] == *marker) {
+                token["special"] = false.into();
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn kimi_k3_forces_its_own_calls() -> anyhow::Result<()> {
+    let dir = crate::kimi_k3_tiny::build_tiny_kimi_k3(2, None)?;
+    publish_without_template(dir.path(), &KIMI_K3_MARKERS)?;
+    assert_forces_calls(&load(dir.path()).await?, &["tools<|sep|>"]).await
+}
+
+// the response section is the model's to open, so the schema must wait for it
+#[tokio::test]
+async fn kimi_k3_holds_a_response_format_to_the_response() -> anyhow::Result<()> {
+    let dir = crate::kimi_k3_tiny::build_tiny_kimi_k3(2, None)?;
+    publish_without_template(dir.path(), &KIMI_K3_MARKERS)?;
+    let model = load(dir.path()).await?;
+    for thinking in [false, true] {
+        let request = json!({
+            "model": "default",
+            "messages": [{ "role": "user", "content": "Go." }],
+            "enable_thinking": thinking,
+            "max_tokens": MAX_TOKENS,
+            "temperature": 0.0,
+            "response_format": { "type": "json_schema", "json_schema": {
+                "name": "answer", "schema": { "enum": ["yes"] },
+            } },
+        });
+        let response = model
+            .chat_json(request.to_string().as_bytes(), MediaAttachments::default())
+            .await?;
+        let response: Value = serde_json::from_str(&response)?;
+        let message = &response["choices"][0]["message"];
+        if thinking {
+            let reasoning = message["reasoning_content"].as_str().unwrap_or_default();
+            let is_free = !reasoning.is_empty() && reasoning != ANSWER;
+            anyhow::ensure!(is_free, "the schema held in the reasoning: {response}");
+        } else {
+            anyhow::ensure!(message["content"] == ANSWER, "{response}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn deepseek_v32_forces_its_own_calls() -> anyhow::Result<()> {
+    let dir = crate::deepseek_v32_tiny::build_tiny_v32(DSA_TOPK, false)?;
+    publish_without_template(dir.path(), &DEEPSEEK_MARKERS)?;
+    assert_forces_calls(&load(dir.path()).await?, &["DSML", "</think>"]).await
+}
+
+#[tokio::test]
+async fn deepseek_v4_forces_its_own_calls() -> anyhow::Result<()> {
+    let dir = crate::deepseek_v4_tiny::build_tiny_deepseek_v4(DSA_TOPK)?;
+    publish_without_template(dir.path(), &DEEPSEEK_MARKERS)?;
+    publish_plain_markers(dir.path(), &["\u{ff5c}DSML\u{ff5c}", "<think>", "</think>"])?;
+    assert_forces_calls(&load(dir.path()).await?, &["DSML", "</think>"]).await
+}
+
+/// Loads a tiny MiniMax whose template says no more than what tells its format, before `opened`.
+async fn load_minimax(
+    dir: &Path,
+    markers: &[&str],
+    format: &str,
+    opened: &str,
+) -> anyhow::Result<inference::Model> {
+    publish_without_template(dir, markers)?;
+    let template = format!("{{{{ messages[0].content ~ tools | tojson }}}}{format}{opened}");
+    std::fs::write(dir.join(TEMPLATE_FILE), template)?;
+    load(dir).await
+}
+
+#[tokio::test]
+async fn minimax_text_01_and_m1_force_their_own_calls() -> anyhow::Result<()> {
+    let markers = [
+        "<beginning_of_sentence>",
+        "<end_of_sentence>",
+        "<function_call>",
+    ];
+    let opened = "<beginning_of_sentence>ai name=assistant\n";
+    let formats = ["function_setting=functions", "<tool_calls></tool_calls>"];
+    for (format, is_m1) in formats.into_iter().zip([false, true]) {
+        let dir = build_tiny_minimax_01(0, is_m1, PARTIAL_ROTARY_DIM, M1_ALPHA)?;
+        let model = load_minimax(dir.path(), &markers, format, opened).await?;
+        assert_forces_calls(
+            &model,
+            &["<function_call>", "<tool_calls>", "</tool_calls>"],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn minimax_m2_forces_its_own_calls() -> anyhow::Result<()> {
+    let dir = crate::minimax_m2_tiny::build_tiny_minimax_m2(0)?;
+    let markers = [
+        "<minimax:tool_call>",
+        "</minimax:tool_call>",
+        "<think>",
+        "</think>",
+    ];
+    let format = "<minimax:tool_call></minimax:tool_call>";
+    let model = load_minimax(dir.path(), &markers, format, "]~b]ai\n<think>\n").await?;
+    assert_forces_calls(&model, &["minimax:tool_call>", "</think>"]).await
+}
+
+#[tokio::test]
+async fn minimax_m3_forces_its_own_calls() -> anyhow::Result<()> {
+    let dir = crate::minimax_m3_tiny::build_tiny_minimax_m3(0)?;
+    let markers = ["]<]minimax[>[", "<mm:think>", "</mm:think>"];
+    let format = "]<]minimax[>[<tool_call></tool_call>";
+    let model = load_minimax(dir.path(), &markers, format, "]~b]ai\n").await?;
+    assert_forces_calls(&model, &["<tool_call>", "</mm:think>"]).await
+}

@@ -41,6 +41,25 @@ fn tools_for_chat_template(
     }
 }
 
+fn set_reasoning_budget(
+    seq: &mut Sequence,
+    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    (open, close): (&str, &str),
+    budget: Option<usize>,
+) {
+    let (Some(budget), Some(tokenizer)) = (budget, tokenizer) else {
+        return;
+    };
+    match (tokenizer.token_to_id(open), tokenizer.token_to_id(close)) {
+        (Some(open), Some(close)) => seq.set_reasoning_budget(open, close, budget),
+        _ => tracing::warn!(
+            open,
+            close,
+            "A thinking budget needs reasoning markers that are single tokens; ignoring it"
+        ),
+    }
+}
+
 fn choice_seed(seed: Option<u64>, response_index: usize) -> Option<u64> {
     seed.map(|seed| {
         let stream = u64::try_from(response_index).expect("choice index must fit into u64");
@@ -381,13 +400,16 @@ impl Engine {
             .tool_choice
             .as_ref()
             .is_some_and(|choice| choice.forced_function_name().is_some());
-        let needs_tool_call_state =
-            has_tools || uses_channel_tool_call_strategy || validates_forced_tool_choice;
-
         let is_chat = matches!(
             request.messages,
             RequestMessage::Chat { .. } | RequestMessage::MultimodalChat { .. }
         );
+        let reads_whole_reply =
+            is_chat && preferred_tool_call_format.is_some_and(ToolCallFormat::reads_whole_reply);
+        let needs_tool_call_state = has_tools
+            || uses_channel_tool_call_strategy
+            || validates_forced_tool_choice
+            || reads_whole_reply;
         let (prompt_tokens, prompt_text) = match request.messages {
             RequestMessage::EmbeddingPair { first, second } => {
                 let (tokens, text, types) = self.encode_pair(first, second)?;
@@ -1226,6 +1248,12 @@ impl Engine {
         };
 
         let pipeline = get_mut_arcmutex!(self.pipeline);
+        if seq.defer_recognizer_to_answer() {
+            if let Some((open, close)) = seq.reply_reasoning_tags() {
+                set_reasoning_budget(seq, pipeline.tokenizer(), (open, close), thinking_budget);
+            }
+            return;
+        }
         let Some(chat_template) = pipeline.get_chat_template() else {
             return;
         };
@@ -1272,19 +1300,7 @@ impl Engine {
                 seq.defer_recognizer_through_reasoning(open, close);
             }
         }
-        if let Some(budget) = thinking_budget
-            && let Some(tokenizer) = pipeline.tokenizer()
-        {
-            let (open, close) = ctx.tags();
-            match (tokenizer.token_to_id(open), tokenizer.token_to_id(close)) {
-                (Some(open), Some(close)) => seq.set_reasoning_budget(open, close, budget),
-                _ => tracing::warn!(
-                    open,
-                    close,
-                    "A thinking budget needs reasoning markers that are single tokens; ignoring it"
-                ),
-            }
-        }
+        set_reasoning_budget(seq, pipeline.tokenizer(), ctx.tags(), thinking_budget);
         seq.enable_reasoning(ReasoningMode::TagBased, Box::new(ctx));
     }
 

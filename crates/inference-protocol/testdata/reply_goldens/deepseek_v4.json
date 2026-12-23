@@ -1,0 +1,425 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "place": {
+       "type": "string"
+      },
+      "days": {
+       "type": "integer"
+      },
+      "exact": {
+       "type": "boolean"
+      },
+      "unit": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "write_file",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "text": {
+       "type": "string"
+      },
+      "options": {
+       "type": "object",
+       "properties": {
+        "mode": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "lines": {
+       "type": "array",
+       "items": {
+        "type": "integer"
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_trips",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  }
+ ],
+ "replies": [
+  {
+   "name": "a plain answer",
+   "opened": "Go.<\uff5cAssistant\uff5c></think>",
+   "reply": "Hello there.",
+   "reasoning": "",
+   "content": "Hello there.",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "an answer after reasoning",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "Short one.</think>Hello there.",
+   "reasoning": "Short one.",
+   "content": "Hello there.",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "unicode",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c</think>\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "reasoning": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "content": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "lookalikes",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"</think>a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "reasoning": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "content": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "quotes and newlines",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n</think>He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n",
+   "reasoning": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n",
+   "content": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "a call without text",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "I need it.</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "I need it.",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "a call after text",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "I need it.</think>Let me look.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "I need it.",
+   "content": "Let me look.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "a call without reasoning",
+   "opened": "Go.<\uff5cAssistant\uff5c></think>",
+   "reply": "Let me look.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "",
+   "content": "Let me look.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "several calls",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "Three things.</think>One moment.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">3</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"exact\" string=\"false\">true</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Rome</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">-1</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"exact\" string=\"false\">false</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "Three things.",
+   "content": "One moment.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\", \"days\": 3, \"exact\": true}"
+    },
+    {
+     "name": "list_trips",
+     "arguments": "{}"
+    },
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Rome\", \"days\": -1, \"exact\": false}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "typed values",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "x</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">3</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"exact\" string=\"false\">true</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\", \"days\": 3, \"exact\": true}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "empty containers",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "x</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"write_file\">\n<\uff5cDSML\uff5cparameter name=\"path\" string=\"true\">a</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"options\" string=\"false\">{}</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"lines\" string=\"false\">[]</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a\", \"options\": {}, \"lines\": []}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "no arguments",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "x</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "list_trips",
+     "arguments": "{}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "an empty string",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "x</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"write_file\">\n<\uff5cDSML\uff5cparameter name=\"path\" string=\"true\"></\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"text\" string=\"true\"></\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"\", \"text\": \"\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "strings that look typed",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "x</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"write_file\">\n<\uff5cDSML\uff5cparameter name=\"path\" string=\"true\">null</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"text\" string=\"true\">12</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"null\", \"text\": \"12\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "quotes in a string",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "x</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"write_file\">\n<\uff5cDSML\uff5cparameter name=\"path\" string=\"true\">a.txt</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"text\" string=\"true\">He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a.txt\", \"text\": \"He said \\\"hi\\\" \\\\ and\\n\\tleft.\\n\\n{\\\"a\\\": 1}\\n\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "lookalikes in a string",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "x</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"write_file\">\n<\uff5cDSML\uff5cparameter name=\"path\" string=\"true\">a <b></\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"text\" string=\"true\">a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a <b>\", \"text\": \"a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\\\"x\\\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\\\"x\\\" index=\\\"1\\\"\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "unicode in a string",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "x</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"write_file\">\n<\uff5cDSML\uff5cparameter name=\"path\" string=\"true\">\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"text\" string=\"true\">\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\", \"text\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "nested values",
+   "opened": ">Go.<\uff5cAssistant\uff5c><think>",
+   "reply": "x</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"write_file\">\n<\uff5cDSML\uff5cparameter name=\"path\" string=\"true\">a</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"options\" string=\"false\">{\"mode\": 420, \"tags\": [\"a\", \"b \\\"c\\\"\", \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"]}</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"lines\" string=\"false\">[3, 1, 2]</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a\", \"options\": {\"mode\": 420, \"tags\": [\"a\", \"b \\\"c\\\"\", \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"]}, \"lines\": [3, 1, 2]}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "cut off in the marker of the calls",
+   "opened": "<think>",
+   "reply": "Hm.</think>Hi.\n\n<\uff5cDSML\uff5ctool",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off after the marker of the calls",
+   "opened": "<think>",
+   "reply": "Hm.</think>Hi.\n\n<\uff5cDSML\uff5ctool_calls>\n",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the first call",
+   "opened": "<think>",
+   "reply": "Hm.</think>Hi.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"pla",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the second call",
+   "opened": "<think>",
+   "reply": "Hm.</think>Hi.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n</\uff5cDSML",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "cut off after the calls",
+   "opened": "<think>",
+   "reply": "Hm.</think>Hi.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "cut off in the end of the calls",
+   "opened": "<think>",
+   "reply": "Hm.</think>Hi.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_ca",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "more newlines before the calls",
+   "opened": "<think>",
+   "reply": "Hm.</think>Hi.\n\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "Hm.",
+   "content": "Hi.\n",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "numbers as written",
+   "opened": "<think>",
+   "reply": "Hm.</think>Hi.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">1.50</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"x\" string=\"false\">[1e2,  2]</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"days\": 1.50, \"x\": [1e2,  2]}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "other closing tags in a string",
+   "opened": "<think>",
+   "reply": "Hm.</think>Hi.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"write_file\">\n<\uff5cDSML\uff5cparameter name=\"text\" string=\"true\"></\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"text\": \"</\uff5cDSML\uff5cinvoke>\\n</\uff5cDSML\uff5ctool_calls>\\n<\uff5cDSML\uff5cinvoke name=\"}"
+    }
+   ],
+   "written": false
+  }
+ ]
+}

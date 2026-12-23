@@ -92,6 +92,198 @@ fn json_body_schema(tools: &[Tool], args_key: &str, is_array: bool) -> Value {
     }
 }
 
+/// `value` as a Lark string.
+pub(crate) fn lark_string(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    format!("\"{escaped}\"")
+}
+
+/// What marks a rule that reads on to its closing marker; [`specialize_until_rules`] looks for it.
+const UNTIL_BODY: &str = "]: /(?s:.*)/";
+const UNTIL_SUFFIX: &str = "[suffix=";
+
+/// The JSON types beside strings, as schemas name them.
+pub(crate) const JSON_TYPES: [&str; 5] = ["number", "boolean", "null", "object", "array"];
+
+/// Lark rules and the JSON schemas they refer to, collected while a format writes its calls.
+#[derive(Default)]
+pub(crate) struct ReplyGrammar {
+    rules: Vec<String>,
+    schemas: Vec<GrammarWithLexer>,
+}
+
+/// Writes one parameter of a call: its name, unless any is allowed, and its schema when that is enforced.
+pub(crate) type ParameterRule = fn(&mut ReplyGrammar, Option<&str>, Option<&Value>) -> String;
+
+impl ReplyGrammar {
+    fn named(&mut self, prefix: &str, body: &str) -> String {
+        let is_same = |rule: &&String| {
+            rule.starts_with(prefix) && rule.trim_start_matches(|c| c != ':' && c != '[') == body
+        };
+        if let Some(rule) = self.rules.iter().find(is_same) {
+            let end = rule.find([':', '[']).unwrap_or(rule.len());
+            return rule[..end].to_string();
+        }
+        let name = format!("{prefix}_{}", self.rules.len());
+        self.rules.push(format!("{name}{body}"));
+        name
+    }
+
+    /// Any text up to `close`, which it takes in.
+    pub(crate) fn until(&mut self, close: &str) -> String {
+        self.named(
+            "until",
+            &format!("{UNTIL_SUFFIX}{}{UNTIL_BODY}", lark_string(close)),
+        )
+    }
+
+    pub(crate) fn json(&mut self, schema: Value) -> String {
+        let known = self
+            .schemas
+            .iter()
+            .position(|known| known.json_schema.as_ref() == Some(&schema));
+        let index = known.unwrap_or_else(|| {
+            self.schemas.push(GrammarWithLexer {
+                name: Some(format!("json_{}", self.schemas.len())),
+                json_schema: Some(schema),
+                ..Default::default()
+            });
+            self.schemas.len() - 1
+        });
+        format!("@json_{index}")
+    }
+
+    /// Text matching `regex`, which must not hold a double quote.
+    pub(crate) fn text(&mut self, regex: &str) -> String {
+        self.named("TEXT", &format!(": /{regex}/"))
+    }
+
+    /// The arguments of `tool` in a format that writes each on its own: any number of them, or what a strict schema
+    /// asks for in its order.
+    pub(crate) fn arguments(&mut self, tool: &Tool, parameter: ParameterRule) -> String {
+        let strict = tool.function.strict_parameters_schema();
+        let properties = tool
+            .function
+            .parameters
+            .as_ref()
+            .and_then(|parameters| parameters.get("properties"))
+            .and_then(Value::as_object);
+        match (properties, strict) {
+            (None, None) => format!("({})*", parameter(self, None, None)),
+            (None, Some(_)) => String::new(),
+            (Some(properties), Some(schema)) => self.members(properties, &schema, parameter),
+            (Some(properties), None) if properties.is_empty() => String::new(),
+            (Some(properties), None) => {
+                let named = properties
+                    .keys()
+                    .map(|name| parameter(self, Some(name), None))
+                    .collect::<Vec<_>>();
+                format!("({})*", named.join(" | "))
+            }
+        }
+    }
+
+    /// Each of `properties` once, the ones that `schema` does not require optional.
+    pub(crate) fn members(
+        &mut self,
+        properties: &serde_json::Map<String, Value>,
+        schema: &Value,
+        parameter: ParameterRule,
+    ) -> String {
+        let required = schema.get("required").and_then(Value::as_array);
+        properties
+            .iter()
+            .map(|(name, property)| {
+                let rule = parameter(self, Some(name), Some(property));
+                if required.is_some_and(|names| names.iter().any(|known| known == name)) {
+                    format!("({rule})")
+                } else {
+                    format!("({rule})?")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub(crate) fn build(self, start: &str) -> TopLevelGrammar {
+        let mut lines = vec![format!("start: {start}")];
+        lines.extend(self.rules);
+        let mut grammars = vec![GrammarWithLexer::from_lark(lines.join("\n"))];
+        grammars.extend(self.schemas);
+        TopLevelGrammar {
+            grammars,
+            max_tokens: None,
+        }
+    }
+}
+
+/// The strings an `enum` or `const` schema allows, when it allows nothing else.
+pub(crate) fn string_choices(schema: &Value) -> Option<Vec<&str>> {
+    match (schema.get("enum"), schema.get("const")) {
+        (Some(Value::Array(values)), _) if !values.is_empty() => {
+            values.iter().map(Value::as_str).collect()
+        }
+        (_, Some(Value::String(value))) => Some(vec![value]),
+        _ => None,
+    }
+}
+
+/// Splits the strings of `lark` at the control tokens that `tokens` gives a reference for.
+pub(crate) fn specialize_strings(lark: &str, tokens: &[(&str, String)]) -> String {
+    static STRING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("a valid regex")
+    });
+    STRING
+        .replace_all(lark, |found: &regex::Captures| {
+            let mut parts = vec![found[0].to_string()];
+            for (token, reference) in tokens {
+                parts = parts
+                    .into_iter()
+                    .flat_map(|part| {
+                        if part.starts_with('"') {
+                            part.replace(token, &format!("\"\0{reference}\0\""))
+                                .split('\0')
+                                .map(str::to_string)
+                                .collect()
+                        } else {
+                            vec![part]
+                        }
+                    })
+                    .collect();
+            }
+            parts.retain(|part| part != "\"\"");
+            parts.join(" ")
+        })
+        .into_owned()
+}
+
+/// A rule cannot look for a control token as text, so text up to one is any text before the token.
+pub(crate) fn specialize_until_rules(lark: &str, tokens: &[(&str, String)]) -> String {
+    let specialize = |line: &str| {
+        let (name, close) = line.strip_suffix(UNTIL_BODY)?.split_once(UNTIL_SUFFIX)?;
+        let close = close.strip_prefix('"')?.strip_suffix('"')?;
+        let at = tokens
+            .iter()
+            .filter_map(|(token, _)| close.find(token))
+            .min()?;
+        let (before, marker) = close.split_at(at);
+        let text = name.to_uppercase();
+        Some(if before.is_empty() {
+            format!("{name}: {text}? \"{marker}\"\n{text}: /(?s:.+)/")
+        } else {
+            let before = regex::escape(before).replace('/', "\\/");
+            format!("{name}: {text} \"{marker}\"\n{text}: /(?s:.*){before}/")
+        })
+    };
+    lark.lines()
+        .map(|line| specialize(line).unwrap_or_else(|| line.to_string()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Generate a Lark alternatives expression for tool names:
 /// `"name1" | "name2" | "name3"`
 pub(crate) fn lark_tool_name_alternatives(tools: &[Tool]) -> String {
@@ -222,7 +414,7 @@ mod tests {
         let cases = [
             (parsers::ToolCallFormat::Qwen, "start: <tool_call>"),
             (parsers::ToolCallFormat::Llama, "start: <|python_tag|>"),
-            (parsers::ToolCallFormat::MistralNemo, "start: [TOOL_CALLS]"),
+            (parsers::ToolCallFormat::MistralNemo, "start: <[132]>"),
             (parsers::ToolCallFormat::Hunyuan, "start: <tool_calls>"),
             (
                 parsers::ToolCallFormat::Atem,
@@ -240,6 +432,10 @@ mod tests {
                 lark.contains(expected),
                 "missing `{expected}` in grammar for {format:?}: {lark}"
             );
+            let env = toktrie::ApproximateTokEnv::new(trie.clone());
+            let env: toktrie::TokEnv = std::sync::Arc::new(env);
+            let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+            assert!(factory.create_parser(grammar).is_ok(), "{format:?}");
         }
     }
 

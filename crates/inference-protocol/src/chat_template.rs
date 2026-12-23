@@ -367,11 +367,25 @@ pub const ATEM_USER_REPLY: &str = " to=user<|message|>";
 const ATEM_GENERATION_PROMPT: &str = "<|start|>assistant";
 const ATEM_EFFORT_MARKER: &str = "Reasoning strength";
 
-fn template_tool_call_format(template: &str) -> Option<ToolCallFormat> {
+pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat> {
     if is_atem_tool_template(template) {
         Some(ToolCallFormat::Atem)
     } else if crate::reasoning_parsers::harmony::is_harmony_template(template) {
         Some(ToolCallFormat::Harmony)
+    } else if template.contains("<|open|>") && template.contains("<|sep|>") {
+        Some(ToolCallFormat::KimiK3)
+    } else if template.contains("DSML") && template.contains("function_calls>") {
+        Some(ToolCallFormat::DeepSeekV32)
+    } else if template.contains("DSML") && template.contains("tool_calls>") {
+        Some(ToolCallFormat::DeepSeekV4)
+    } else if template.contains("]<]minimax[>[") {
+        Some(ToolCallFormat::MiniMaxM3)
+    } else if template.contains("<minimax:tool_call>") {
+        Some(ToolCallFormat::MiniMaxM2)
+    } else if template.contains("<beginning_of_sentence>") && template.contains("<tool_calls>") {
+        Some(ToolCallFormat::MiniMaxM1)
+    } else if template.contains("function_setting=functions") {
+        Some(ToolCallFormat::MiniMaxText01)
     } else if template.contains("<|content_invoke_tool_json|>") {
         Some(ToolCallFormat::Inkling)
     } else if is_gemma4_tool_template(template) {
@@ -1264,6 +1278,28 @@ mod tests {
             (
                 "<|start|>assistant to=tool<|message|><atem:function_calls><atem:invoke",
                 ToolCallFormat::Atem,
+            ),
+            ("<|open|>tools<|sep|><|open|>call", ToolCallFormat::KimiK3),
+            (
+                "{% set dsml = '｜DSML｜' %}<{{ dsml }}function_calls>",
+                ToolCallFormat::DeepSeekV32,
+            ),
+            ("<｜DSML｜tool_calls>", ToolCallFormat::DeepSeekV4),
+            (
+                "{% set ns = ']<]minimax[>[' %}{{ ns }}<tool_call></tool_call>",
+                ToolCallFormat::MiniMaxM3,
+            ),
+            (
+                "<minimax:tool_call></minimax:tool_call>",
+                ToolCallFormat::MiniMaxM2,
+            ),
+            (
+                "<beginning_of_sentence>ai<tool_calls></tool_calls>",
+                ToolCallFormat::MiniMaxM1,
+            ),
+            (
+                "system function_setting=functions",
+                ToolCallFormat::MiniMaxText01,
             ),
             (
                 "<|message_model|>{{ fn.name }}<|content_invoke_tool_json|>",

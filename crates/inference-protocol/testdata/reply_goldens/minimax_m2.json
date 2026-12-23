@@ -1,0 +1,388 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "place": {
+       "type": "string"
+      },
+      "days": {
+       "type": "integer"
+      },
+      "exact": {
+       "type": "boolean"
+      },
+      "unit": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "write_file",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "text": {
+       "type": "string"
+      },
+      "options": {
+       "type": "object",
+       "properties": {
+        "mode": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "lines": {
+       "type": "array",
+       "items": {
+        "type": "integer"
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_trips",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  }
+ ],
+ "replies": [
+  {
+   "name": "an answer after reasoning",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "Short one.\n</think>\n\nHello there.",
+   "reasoning": "Short one.",
+   "content": "Hello there.",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "unicode",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\n</think>\n\n\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "reasoning": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "content": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "lookalikes",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"\n</think>\n\na < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "reasoning": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "content": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "quotes and newlines",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n\n</think>\n\nHe said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n",
+   "reasoning": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}",
+   "content": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "a call without text",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "I need it.\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"place\">Oslo</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "I need it.",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "a call after text",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "I need it.\n</think>\n\nLet me look.\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"place\">Oslo</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "I need it.",
+   "content": "Let me look.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "several calls",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "Three things.\n</think>\n\nOne moment.\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"place\">Oslo</parameter>\n<parameter name=\"days\">3</parameter>\n<parameter name=\"exact\">true</parameter>\n</invoke>\n<invoke name=\"list_trips\">\n</invoke>\n<invoke name=\"get_weather\">\n<parameter name=\"place\">Rome</parameter>\n<parameter name=\"days\">-1</parameter>\n<parameter name=\"exact\">false</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "Three things.",
+   "content": "One moment.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\", \"days\": 3, \"exact\": true}"
+    },
+    {
+     "name": "list_trips",
+     "arguments": "{}"
+    },
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Rome\", \"days\": -1, \"exact\": false}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "typed values",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "x\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"place\">Oslo</parameter>\n<parameter name=\"days\">3</parameter>\n<parameter name=\"exact\">true</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\", \"days\": 3, \"exact\": true}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "empty containers",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "x\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"write_file\">\n<parameter name=\"path\">a</parameter>\n<parameter name=\"options\">{}</parameter>\n<parameter name=\"lines\">[]</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a\", \"options\": {}, \"lines\": []}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "no arguments",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "x\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"list_trips\">\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "list_trips",
+     "arguments": "{}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "an empty string",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "x\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"write_file\">\n<parameter name=\"path\"></parameter>\n<parameter name=\"text\"></parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"\", \"text\": \"\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "strings that look typed",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "x\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"write_file\">\n<parameter name=\"path\">null</parameter>\n<parameter name=\"text\">12</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"null\", \"text\": \"12\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "quotes in a string",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "x\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"write_file\">\n<parameter name=\"path\">a.txt</parameter>\n<parameter name=\"text\">He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a.txt\", \"text\": \"He said \\\"hi\\\" \\\\ and\\n\\tleft.\\n\\n{\\\"a\\\": 1}\\n\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "lookalikes in a string",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "x\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"write_file\">\n<parameter name=\"path\">a <b></parameter>\n<parameter name=\"text\">a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a <b>\", \"text\": \"a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\\\"x\\\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\\\"x\\\" index=\\\"1\\\"\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "unicode in a string",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "x\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"write_file\">\n<parameter name=\"path\">\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c</parameter>\n<parameter name=\"text\">\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\", \"text\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "nested values",
+   "opened": "\nGo.[e~[\n]~b]ai\n<think>\n",
+   "reply": "x\n</think>\n\n\n<minimax:tool_call>\n<invoke name=\"write_file\">\n<parameter name=\"path\">a</parameter>\n<parameter name=\"options\">{\"mode\": 420, \"tags\": [\"a\", \"b \\\"c\\\"\", \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"]}</parameter>\n<parameter name=\"lines\">[3, 1, 2]</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a\", \"options\": {\"mode\": 420, \"tags\": [\"a\", \"b \\\"c\\\"\", \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"]}, \"lines\": [3, 1, 2]}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "cut off in the reasoning",
+   "opened": "<think>\n",
+   "reply": "Hm",
+   "reasoning": "Hm",
+   "content": "",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the marker of the calls",
+   "opened": "<think>\n",
+   "reply": "Hm.\n</think>\n\nHi.\n<minimax:to",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the first call",
+   "opened": "<think>\n",
+   "reply": "Hm.\n</think>\n\nHi.\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"place\">",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the second call",
+   "opened": "<think>\n",
+   "reply": "Hm.\n</think>\n\nHi.\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"place\">Oslo</parameter>\n</invoke>\n<invoke name=\"get_weather\">\n<parameter name=\"place\">Oslo</parameter>\n<",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "cut off after the calls",
+   "opened": "<think>\n",
+   "reply": "Hm.\n</think>\n\nHi.\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"place\">Oslo</parameter>\n</invoke>\n",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "calls inside the reasoning",
+   "opened": "<think>\n",
+   "reply": "Hm.\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"place\">Oslo</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "Hm.",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "names without quotes",
+   "opened": "<think>\n",
+   "reply": "Hm.\n</think>\n\nHi.\n<minimax:tool_call>\n<invoke name=get_weather>\n<parameter name=place>Oslo</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "types of the schema",
+   "opened": "<think>\n",
+   "reply": "Hm.\n</think>\n\nHi.\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"place\">null</parameter>\n<parameter name=\"unit\">null</parameter>\n<parameter name=\"days\">soon</parameter>\n<parameter name=\"exact\">True</parameter>\n<parameter name=\"other\">5</parameter>\n</invoke>\n</minimax:tool_call>",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"null\", \"unit\": null, \"days\": \"soon\", \"exact\": true, \"other\": \"5\"}"
+    }
+   ],
+   "written": false
+  }
+ ]
+}
