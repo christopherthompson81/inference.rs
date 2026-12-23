@@ -53,7 +53,8 @@ pub use ops::{
     Sinks, nonzero_dispatch_shape,
 };
 pub use quantize::{
-    QuantizeKWeight, QuantizeSrcDType, QuantizeWeight, SuperBlockQuantKind, WeightQuantKind,
+    AfqQuantize, HqqBitpack, QuantizeKWeight, QuantizeSrcDType, QuantizeWeight,
+    SuperBlockQuantKind, WeightQuantKind,
 };
 pub use scatter::{Scatter, ScatterMode};
 pub use sort::{ArgSort, SORT_SHARED_MAX_COLS, SortValues};

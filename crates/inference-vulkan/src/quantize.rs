@@ -6,9 +6,32 @@ use crate::kit::Buffer;
 use crate::{Error, Recorder, Result};
 
 pub(crate) const QUANTIZE_WEIGHT_BINDINGS: usize = 2;
+pub(crate) const AFQ_QUANTIZE_BINDINGS: usize = 4;
 pub(crate) const QUANTIZE_WEIGHT_PUSH_BYTES: u32 = 4 * 4;
 const WORKGROUP_SIZE: usize = 128;
 const K_WORKGROUP_SIZE: usize = 64;
+const HQQ_WORKGROUP_SIZE: usize = 256;
+
+/// Quantizes `total_groups` groups of `group_size` values from `src` into packed `w_q`, `scales`, and `biases`.
+pub struct AfqQuantize<'a> {
+    pub src_dtype: QuantizeSrcDType,
+    pub bits: usize,
+    pub group_size: usize,
+    pub total_groups: usize,
+    pub src: &'a Arc<Buffer>,
+    pub w_q: &'a Arc<Buffer>,
+    pub scales: &'a Arc<Buffer>,
+    pub biases: &'a Arc<Buffer>,
+}
+
+/// Packs HQQ quantized codes into `out` (matches `hqq_bitpack.cu` for 1, 2, 3, 4, and 8 bits).
+pub struct HqqBitpack<'a> {
+    pub bits: usize,
+    pub num_input_rows: usize,
+    pub input_width: usize,
+    pub src: &'a Arc<Buffer>,
+    pub out: &'a Arc<Buffer>,
+}
 
 /// A GGUF 256-value super-block weight format encoded by `quantize_k_weight.comp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +211,110 @@ impl Recorder<'_> {
         let groups = op.supers.div_ceil(K_WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
         self.context.kernels.quantize_k_weight.dispatch(
+            self,
+            &[op.src.buffer, op.out.buffer],
+            &push,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(op.src.clone());
+        self.retain(op.out.clone());
+        Ok(())
+    }
+
+    /// Records [`AfqQuantize`].
+    pub fn afq_quantize(&self, op: &AfqQuantize<'_>) -> Result<()> {
+        let valid_bits = matches!(op.bits, 2 | 3 | 4 | 6 | 8);
+        let valid_group = op.group_size > 0 && op.group_size.is_multiple_of(32);
+        let src_bytes = op.total_groups * op.group_size * op.src_dtype.elem_bytes();
+        let w_q_bytes = (op.total_groups * op.group_size * op.bits) / 8;
+        let sb_bytes = op.total_groups * op.src_dtype.elem_bytes();
+        if !valid_bits
+            || !valid_group
+            || op.src.len() < src_bytes
+            || op.w_q.len() < w_q_bytes
+            || op.scales.len() < sb_bytes
+            || op.biases.len() < sb_bytes
+        {
+            return Err(Error::Invalid(format!(
+                "AFQ quantize ({}-bit, group {}, {} groups) needs {src_bytes}/{w_q_bytes}/{sb_bytes} bytes",
+                op.bits, op.group_size, op.total_groups
+            )));
+        }
+        if op.total_groups == 0 {
+            return Ok(());
+        }
+        let push = crate::fp8::push(&[
+            op.total_groups,
+            op.group_size,
+            op.bits,
+            op.src_dtype.code() as usize,
+        ])?;
+        let groups = op.total_groups.div_ceil(WORKGROUP_SIZE);
+        let groups_x = crate::ops::grid_x(groups);
+        self.context.kernels.afq_quantize.dispatch(
+            self,
+            &[
+                op.src.buffer,
+                op.w_q.buffer,
+                op.scales.buffer,
+                op.biases.buffer,
+            ],
+            &push,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        for buffer in [op.src, op.w_q, op.scales, op.biases] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    /// Records [`HqqBitpack`].
+    pub fn hqq_bitpack(&self, op: &HqqBitpack<'_>) -> Result<()> {
+        let (step, src_bytes, out_bytes) = match op.bits {
+            1 => (
+                op.num_input_rows / 8,
+                op.num_input_rows * op.input_width,
+                (op.num_input_rows / 8) * op.input_width,
+            ),
+            2 => (
+                op.num_input_rows / 4,
+                op.num_input_rows * op.input_width,
+                (op.num_input_rows / 4) * op.input_width,
+            ),
+            3 => (
+                op.num_input_rows / 10,
+                op.num_input_rows * op.input_width * 4,
+                (op.num_input_rows / 10) * op.input_width * 4,
+            ),
+            4 => (
+                op.num_input_rows / 2,
+                op.num_input_rows * op.input_width,
+                (op.num_input_rows / 2) * op.input_width,
+            ),
+            8 => (
+                op.num_input_rows,
+                op.num_input_rows * op.input_width,
+                op.num_input_rows * op.input_width,
+            ),
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "unsupported HQQ bitpack width: {}",
+                    op.bits
+                )));
+            }
+        };
+        if step == 0 || op.src.len() < src_bytes || op.out.len() < out_bytes {
+            return Err(Error::Invalid(format!(
+                "HQQ {}-bit bitpack ({}x{}) needs {src_bytes} src / {out_bytes} out bytes",
+                op.bits, op.num_input_rows, op.input_width
+            )));
+        }
+        let total_out_words = out_bytes.div_ceil(4);
+        let push =
+            crate::fp8::push(&[op.bits, op.num_input_rows, op.input_width, total_out_words])?;
+        let groups = total_out_words.div_ceil(HQQ_WORKGROUP_SIZE);
+        let groups_x = crate::ops::grid_x(groups);
+        self.context.kernels.hqq_bitpack.dispatch(
             self,
             &[op.src.buffer, op.out.buffer],
             &push,
@@ -575,6 +702,196 @@ mod tests {
                     "{kind:?}/{src_dtype:?} rmse {rmse} >= {max_rmse}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    fn afq_unpack(bits: usize, group_size: usize, w_q: &[u8], s: &[f32], b: &[f32]) -> Vec<f32> {
+        let total_groups = s.len();
+        let mut out = Vec::with_capacity(total_groups * group_size);
+        let mask = (1u32 << bits) - 1;
+        for g in 0..total_groups {
+            for i in 0..group_size {
+                let idx = g * group_size + i;
+                let bit_pos = idx * bits;
+                let word_idx = bit_pos / 32;
+                let bit_off = bit_pos % 32;
+                let w0 =
+                    u32::from_le_bytes(w_q[word_idx * 4..word_idx * 4 + 4].try_into().unwrap());
+                let q = if bit_off + bits <= 32 {
+                    (w0 >> bit_off) & mask
+                } else {
+                    let w1 = u32::from_le_bytes(
+                        w_q[(word_idx + 1) * 4..(word_idx + 1) * 4 + 4]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    ((w0 >> bit_off) | (w1 << (32 - bit_off))) & mask
+                };
+                out.push(q as f32 * s[g] + b[g]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn vulkan_afq_quantize_roundtrips() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        let total_values = 256usize;
+        let mut raw: Vec<f32> = (0..total_values)
+            .map(|i| ((i as f32 * 0.27).sin()) * 0.8)
+            .collect();
+        // Zero group at [64..128].
+        raw[64..128].fill(0.0);
+
+        for src_dtype in [
+            QuantizeSrcDType::F32,
+            QuantizeSrcDType::F16,
+            QuantizeSrcDType::Bf16,
+        ] {
+            let (src_bytes, decoded): (Vec<u8>, Vec<f32>) = match src_dtype {
+                QuantizeSrcDType::F32 => (
+                    raw.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    raw.clone(),
+                ),
+                QuantizeSrcDType::F16 => {
+                    let h: Vec<half::f16> = raw.iter().map(|&v| half::f16::from_f32(v)).collect();
+                    (
+                        h.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        h.iter().map(|v| v.to_f32()).collect(),
+                    )
+                }
+                QuantizeSrcDType::Bf16 => {
+                    let h: Vec<half::bf16> = raw.iter().map(|&v| half::bf16::from_f32(v)).collect();
+                    (
+                        h.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        h.iter().map(|v| v.to_f32()).collect(),
+                    )
+                }
+            };
+            let src = Arc::new(Buffer::with_bytes(context.device(), &src_bytes)?);
+            let elem = src_dtype.elem_bytes();
+            for group_size in [32usize, 64] {
+                let total_groups = total_values / group_size;
+                for (bits, max_err) in [(2, 0.30f32), (3, 0.14), (4, 0.08), (6, 0.02), (8, 0.015)] {
+                    let w_q = Arc::new(Buffer::new(context.device(), (total_values * bits) / 8)?);
+                    let scales = Arc::new(Buffer::new(context.device(), total_groups * elem)?);
+                    let biases = Arc::new(Buffer::new(context.device(), total_groups * elem)?);
+                    let op = AfqQuantize {
+                        src_dtype,
+                        bits,
+                        group_size,
+                        total_groups,
+                        src: &src,
+                        w_q: &w_q,
+                        scales: &scales,
+                        biases: &biases,
+                    };
+                    context.submit(|r| r.afq_quantize(&op))?;
+                    let sb_decode = |bytes: &[u8]| -> Vec<f32> {
+                        match src_dtype {
+                            QuantizeSrcDType::F32 => bytes
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|&c| f32::from_le_bytes(c))
+                                .collect(),
+                            QuantizeSrcDType::F16 => bytes
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|&c| half::f16::from_le_bytes(c).to_f32())
+                                .collect(),
+                            QuantizeSrcDType::Bf16 => bytes
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|&c| half::bf16::from_le_bytes(c).to_f32())
+                                .collect(),
+                        }
+                    };
+                    let s = sb_decode(&scales.read()?);
+                    let b = sb_decode(&biases.read()?);
+                    let recon = afq_unpack(bits, group_size, &w_q.read()?, &s, &b);
+                    let zero_max = recon[64..128].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    assert!(
+                        zero_max <= 1e-6,
+                        "afq{bits}/g{group_size}/{src_dtype:?} zero"
+                    );
+                    let err = recon
+                        .iter()
+                        .zip(&decoded)
+                        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                    assert!(
+                        err <= max_err,
+                        "afq{bits}/g{group_size}/{src_dtype:?} max_err {err} > {max_err}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_hqq_bitpack_matches_reference() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        let width = 8usize;
+        for bits in [1usize, 2, 3, 4, 8] {
+            let rows = if bits == 3 { 20 } else { 16 };
+            let (src_bytes, want): (Vec<u8>, Vec<u8>) = if bits == 3 {
+                let vals: Vec<u32> = (0..rows * width)
+                    .map(|i| (i * 5 + 3) as u32 & 0x7)
+                    .collect();
+                let step = rows / 10;
+                let mut out = vec![0u8; step * width * 4];
+                for r in 0..step {
+                    for c in 0..width {
+                        let mut packed = 0u32;
+                        for i in 0..10 {
+                            packed |= (vals[(r + i * step) * width + c] & 0x7) << (27 - i * 3);
+                        }
+                        let off = (r * width + c) * 4;
+                        out[off..off + 4].copy_from_slice(&packed.to_le_bytes());
+                    }
+                }
+                (vals.iter().flat_map(|v| v.to_le_bytes()).collect(), out)
+            } else {
+                let mask = ((1u32 << bits) - 1) as u8;
+                let vals: Vec<u8> = (0..rows * width)
+                    .map(|i| ((i * 7 + 3) as u8) & mask)
+                    .collect();
+                let per_byte = 8 / bits;
+                let step = rows / per_byte;
+                let mut out = vec![0u8; step * width];
+                for r in 0..step {
+                    for c in 0..width {
+                        let mut packed = 0u8;
+                        for i in 0..per_byte {
+                            let shift = 8 - (i + 1) * bits;
+                            packed |= (vals[(r + i * step) * width + c] & mask) << shift;
+                        }
+                        out[r * width + c] = packed;
+                    }
+                }
+                (vals, out)
+            };
+            let src = Arc::new(Buffer::with_bytes(context.device(), &src_bytes)?);
+            let out_len = want.len().next_multiple_of(4);
+            let out = Arc::new(Buffer::new(context.device(), out_len)?);
+            let op = HqqBitpack {
+                bits,
+                num_input_rows: rows,
+                input_width: width,
+                src: &src,
+                out: &out,
+            };
+            context.submit(|r| r.hqq_bitpack(&op))?;
+            let got = out.read()?;
+            assert_eq!(&got[..want.len()], want.as_slice(), "hqq {bits}-bit");
         }
         Ok(())
     }
