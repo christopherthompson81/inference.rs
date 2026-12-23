@@ -370,7 +370,10 @@ impl NormalLoader {
             self.jinja_explicit.as_ref(),
             self.chat_template.as_ref(),
             self.prepared_source.as_ref(),
-            self.inner.default_chat_template(&config),
+            super::loading::LoaderTemplates {
+                default: self.inner.default_chat_template(&config),
+                for_encoder: &|source| self.inner.encoder_chat_template(&config, source),
+            },
         );
 
         // cloned out so the tracker lock is not held through calibration and the UQFF write
@@ -594,6 +597,7 @@ mod tests {
             chat_template_json_filename: None,
             companion_config: None,
             alignment_tokenizer: None,
+            prompt_encoder: None,
         }
     }
 

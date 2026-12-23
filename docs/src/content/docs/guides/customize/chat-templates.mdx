@@ -34,6 +34,12 @@ Overrides apply on top of that base (the precedence summary above lists them hig
 
 GGUF models are a special case: the template embedded in GGUF metadata is used only when none of the sources above produced one.
 
+Kimi K3, DeepSeek V3.2 and DeepSeek V4 publish a Python prompt encoder and no template. The engine has its own templates
+for them, which write the prompts those encoders write. They also replace the template a GGUF of these models embeds, and
+give way to a template in the model's files or in one of the flags above. DeepSeek V4 releases read the reasoning effort
+in two ways, which the engine tells apart by the text of `encoding/encoding_dsv4.py` (it never runs the file) or of the
+GGUF's template. When neither shows it, a request with an explicit `reasoning_effort` is refused and any other one works.
+
 If nothing is found, the engine logs `No chat template source found` and only raw completion prompts are accepted, not chat messages.
 
 Symptoms of a wrong template:
@@ -127,7 +133,8 @@ Templates are Jinja with Hugging Face conventions, rendered by minijinja with Py
 
 Variables available at render time:
 
-- `messages`: the chat message list.
+- `messages`: the chat message list. A message's `content` is a string, or a list of parts when it has media. A template
+  that only reads parts (`message['content'][0]['text']`) gets every string as a list of one text part.
 - `add_generation_prompt`: true when building a prompt for generation.
 - `bos_token`, `eos_token`, `unk_token`: model special tokens.
 - `date_string`: the current UTC date as a preformatted string (`DD, Month, YYYY`, e.g. `13, June, 2026`).
@@ -135,6 +142,6 @@ Variables available at render time:
 - `reasoning_effort`, `reasoning_strength`: the same explicit `off`, `low`, `medium`, `high`, or `xhigh` value. Both are undefined when effort is omitted.
 - `tools` and `builtin_tools`: present only when the request carries tool schemas.
 
-The functions `raise_exception(msg)` and `strftime_now(fmt)` and the `tojson` filter are available, matching Hugging Face's template environment. For model-specific tokens and role markers, the model's Hugging Face page is authoritative.
+The functions `raise_exception(msg)` and `strftime_now(fmt)` and the `tojson` filter (with `indent`, `separators` and `sort_keys`) are available, matching Hugging Face's template environment. Each entry of a message's `tool_calls` has `function.arguments` as an object, and a template that names `function.argument_literals` also gets a list of `key`, `type` and `text` with every argument as the client spelled it. For model-specific tokens and role markers, the model's Hugging Face page is authoritative.
 
 Multimodal models need templates that handle non-text content parts, usually via placeholder tokens like `<|image|>` or `<|audio|>`; most multimodal repos ship theirs in `processor_config.json` or `chat_template.json`, which inference.rs picks up automatically.

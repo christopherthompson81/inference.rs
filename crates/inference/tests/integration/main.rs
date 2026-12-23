@@ -102,6 +102,7 @@ mod paddleocr_vl_tiny;
 mod parakeet_tiny;
 mod phi4_vision_tiny;
 mod plamo_tiny;
+mod prompt_formats_tiny;
 mod qwen2_5_omni_tiny;
 mod qwen2_audio_tiny;
 mod qwen3_5_mtp;

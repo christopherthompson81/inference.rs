@@ -39,7 +39,7 @@ const HEADS: usize = 4;
 const KV_HEADS: usize = 2;
 const HEAD_DIM: usize = 32;
 const FULL_ROTARY_DIM: usize = 32;
-const PARTIAL_ROTARY_DIM: usize = 16;
+pub(crate) const PARTIAL_ROTARY_DIM: usize = 16;
 const EXPERTS: usize = 4;
 const TOP_K: usize = 2;
 const MAX_POS: usize = 512;
@@ -47,7 +47,7 @@ const BLOCK_SIZE: usize = 4;
 const RMS_EPS: f64 = 1e-5;
 const ROPE_THETA: f64 = 1_000_000.0;
 const HF_ALPHA: f64 = 2.5;
-const M1_ALPHA: f64 = 3.5565588200778455;
+pub(crate) const M1_ALPHA: f64 = 3.5565588200778455;
 
 const WEIGHT_STD: f32 = 0.08;
 const WEIGHT_SEED: u64 = 0x4d31_2026;
@@ -67,7 +67,7 @@ fn copy_tokenizer_files(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_tiny_minimax_01(
+pub(crate) fn build_tiny_minimax_01(
     seed: u64,
     m1_style: bool,
     rotary_dim: usize,

@@ -2,6 +2,7 @@ use super::deepseek_family::*;
 use super::*;
 
 use crate::deepseek_v4::{DeepseekV4, DeepseekV4Config};
+use crate::prompts::{self, DeepSeekV4Efforts};
 use inference_nn::kv_cache::Dsv4LayerKind;
 
 const ISQ: [&str; 12] = [
@@ -46,6 +47,13 @@ impl NormalModelLoader for DeepSeekV4Loader {
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(DeepseekV4Config::from_json(config)?))
+    }
+
+    fn default_chat_template(&self, _config: &str) -> Option<String> {
+        Some(prompts::deepseek_v4(DeepSeekV4Efforts::Unknown))
+    }
+    fn encoder_chat_template(&self, _config: &str, source: &str) -> Option<String> {
+        prompts::deepseek_v4_for(source)
     }
 }
 

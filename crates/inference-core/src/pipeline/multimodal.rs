@@ -522,7 +522,10 @@ impl MultimodalLoader {
             self.jinja_explicit.as_ref(),
             self.chat_template.as_ref(),
             self.prepared_source.as_ref(),
-            self.inner.default_chat_template(&config),
+            super::loading::LoaderTemplates {
+                default: self.inner.default_chat_template(&config),
+                for_encoder: &|source| self.inner.encoder_chat_template(&config, source),
+            },
         );
 
         // If no bos/eos tokens are set, use the loader's defaults (e.g. for Voxtral

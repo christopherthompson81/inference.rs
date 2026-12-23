@@ -1,0 +1,184 @@
+[
+ {
+  "name": "one user message",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "prompt": "<begin_of_document><beginning_of_sentence>user name=user\nHi<end_of_sentence>\n<beginning_of_sentence>ai name=assistant\n"
+ },
+ {
+  "name": "history",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "prompt": "<begin_of_document><beginning_of_sentence>system ai_setting=assistant\nYou are a careful assistant.\nAnswer in one line.<end_of_sentence>\n<beginning_of_sentence>user name=user\nHello, who are you?<end_of_sentence>\n<beginning_of_sentence>ai name=assistant\nAn assistant.<end_of_sentence>\n<beginning_of_sentence>user name=user\n  What is 2 + 2?\n<end_of_sentence>\n<beginning_of_sentence>ai name=assistant\n"
+ },
+ {
+  "name": "tools",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<begin_of_document><beginning_of_sentence>system ai_setting=assistant\nYou are a careful assistant.\nAnswer in one line.<end_of_sentence>\n<beginning_of_sentence>system tool_setting=tools\nYou are provided with these tools:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}}\n</tools>\n\nIf you need to call tools, please respond with <tool_calls></tool_calls> XML tags, and provide tool-name and json-object of arguments, following the format below:\n<tool_calls>\n{name: <tool-name-1>, arguments: <args-json-object-1>}\n...\n</tool_calls><end_of_sentence>\n<beginning_of_sentence>user name=user\nHello, who are you?<end_of_sentence>\n<beginning_of_sentence>ai name=assistant\n"
+ },
+ {
+  "name": "results",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<begin_of_document><beginning_of_sentence>system ai_setting=assistant\nPlan trips.<end_of_sentence>\n<beginning_of_sentence>system tool_setting=tools\nYou are provided with these tools:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}}\n</tools>\n\nIf you need to call tools, please respond with <tool_calls></tool_calls> XML tags, and provide tool-name and json-object of arguments, following the format below:\n<tool_calls>\n{name: <tool-name-1>, arguments: <args-json-object-1>}\n...\n</tool_calls><end_of_sentence>\n<beginning_of_sentence>user name=user\nWeather in Oslo?<end_of_sentence>\n<beginning_of_sentence>ai name=assistant\n<end_of_sentence>\n<beginning_of_sentence>tool name=tools\ntool name: list_trips\ntool result: []\n\n<end_of_sentence>\n<beginning_of_sentence>tool name=tools\ntool name: get_weather\ntool result: {\"sky\": \"clear\"}\n\n<end_of_sentence>\n<beginning_of_sentence>ai name=assistant\n"
+ }
+]

@@ -1,0 +1,194 @@
+{%- set bos = "<\uff5cbegin\u2581of\u2581sentence\uff5c>" -%}
+{%- set eos = "<\uff5cend\u2581of\u2581sentence\uff5c>" -%}
+{%- set user_token = "<\uff5cUser\uff5c>" -%}
+{%- set assistant_token = "<\uff5cAssistant\uff5c>" -%}
+{%- set reminder_token = "<\uff5clatest_reminder\uff5c>" -%}
+{%- set dsml = "\uff5cDSML\uff5c" -%}
+{%- set thinking = enable_thinking is not defined or enable_thinking -%}
+{#- without tools, only the turns after the last user message keep their reasoning -#}
+{%- set drop_thinking = thinking and not tools -%}
+
+{%- macro text_of(content) -%}
+{%- if content is string -%}
+{{- content -}}
+{%- elif content -%}
+{%- for part in content if part.type == 'text' -%}{{- part.text -}}{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro absolute_maximum() -%}
+Reasoning Effort: Absolute maximum with no shortcuts permitted.
+You MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.
+Explicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.
+
+{{ '' -}}
+{%- endmacro -%}
+
+{%- macro beyond_maximum() -%}
+Reasoning Effort: Beyond maximum {{ "\u2014" }} exhaustive, relentless, and uncompromising.
+You MUST reason with the utmost depth and rigor, leaving absolutely nothing to chance: exhaustively decompose the problem into its most fundamental components, trace every causal chain to its root, and resolve the underlying cause rather than any surface symptom.
+Do not stop reasoning until you have independently verified the solution from multiple angles and are certain that no assumption remains unchecked and no error remains undiscovered.
+
+{{ '' -}}
+{%- endmacro -%}
+
+{#- the releases differ here: the first ones read `max` alone, the later ones `high` and `max` -#}
+{%- macro effort_prompt(effort) -%}
+{%- if effort_levels == 'max' -%}
+{%- if effort == 'xhigh' -%}
+{{- absolute_maximum() -}}
+{%- elif effort != 'high' -%}
+{{- raise_exception('This DeepSeek-V4 release reads reasoning effort `high` (its default) or `max`, not `' ~ effort ~ '`') -}}
+{%- endif -%}
+{%- elif effort_levels == 'low, high, max' -%}
+{%- if effort == 'xhigh' -%}
+{{- beyond_maximum() -}}
+{%- elif effort == 'high' -%}
+{{- absolute_maximum() -}}
+{%- elif effort != 'low' -%}
+{{- raise_exception('This DeepSeek-V4 release reads reasoning effort `low` (its default), `high` or `max`, not `' ~ effort ~ '`') -}}
+{%- endif -%}
+{%- else -%}
+{{- raise_exception('DeepSeek-V4 releases read reasoning effort differently and this checkpoint has no `encoding/encoding_dsv4.py` to tell which it is: leave the effort unset or give a chat template') -}}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro tool_schemas() -%}
+## Tools
+
+You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "<{{ dsml }}tool_calls>" block like the following:
+
+<{{ dsml }}tool_calls>
+<{{ dsml }}invoke name="$TOOL_NAME">
+<{{ dsml }}parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</{{ dsml }}parameter>
+...
+</{{ dsml }}invoke>
+<{{ dsml }}invoke name="$TOOL_NAME2">
+...
+</{{ dsml }}invoke>
+</{{ dsml }}tool_calls>
+
+String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.
+
+If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.
+
+Otherwise, output directly after </think> with tool calls or final response.
+
+### Available Tool Schemas
+
+{% for tool in tools -%}
+{{- tool.function | tojson }}
+{% endfor %}
+
+You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
+{{ '' -}}
+{%- endmacro -%}
+
+{%- macro parameter(key, value) -%}
+{{- '<' ~ dsml ~ 'parameter name="' ~ key ~ '" string="' -}}
+{{- ('true">' ~ value) if value is string else ('false">' ~ (value | tojson)) -}}
+{{- '</' ~ dsml ~ 'parameter>' -}}
+{%- endmacro -%}
+
+{%- macro tool_calls_block(calls) -%}
+{{- '\n\n<' ~ dsml ~ 'tool_calls>\n' -}}
+{%- for call in calls -%}
+{%- set arguments = call.function.arguments -%}
+{{- '<' ~ dsml ~ 'invoke name="' ~ call.function.name ~ '">\n' -}}
+{%- if arguments is mapping -%}
+{%- for key, value in arguments | items -%}
+{{- parameter(key, value) -}}
+{%- if not loop.last -%}{{- '\n' -}}{%- endif -%}
+{%- endfor -%}
+{%- else -%}
+{{- parameter('arguments', arguments) -}}
+{%- endif -%}
+{{- '\n</' ~ dsml ~ 'invoke>\n' -}}
+{%- endfor -%}
+{{- '</' ~ dsml ~ 'tool_calls>' -}}
+{%- endmacro -%}
+
+{%- set ns = namespace(last_user=-1, call_ids=[], tools=[], orders=[], sorted=[], next=none, end=0, result=0) -%}
+{%- for message in messages -%}
+{%- if message.role in ['user', 'tool', 'developer'] -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+
+{#- what follows message `end`, before the reply it opens -#}
+{%- macro reply_opening(end) -%}
+{%- set ns.next = none -%}
+{%- for message in messages[end + 1:] -%}
+{%- if message.role != 'developer' or not drop_thinking or end + loop.index >= ns.last_user -%}
+{%- set ns.next = message.role -%}
+{%- break -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if ns.next in ['assistant', 'latest_reminder'] or (ns.next is none and add_generation_prompt) -%}
+{{- assistant_token -}}
+{{- '<think>' if thinking and (not drop_thinking or end >= ns.last_user) else '</think>' -}}
+{%- endif -%}
+{%- endmacro -%}
+
+{{- bos -}}
+{%- if thinking and reasoning_effort -%}{{- effort_prompt(reasoning_effort) -}}{%- endif -%}
+{%- if tools and messages[0].role != 'system' -%}{{- '\n\n' ~ tool_schemas() -}}{%- endif -%}
+{%- for message in messages -%}
+{%- set index = loop.index0 -%}
+{%- if message.role == 'system' -%}
+{{- text_of(message.content) -}}
+{%- if tools and loop.first -%}{{- '\n\n' ~ tool_schemas() -}}{%- endif -%}
+{%- elif message.role == 'developer' -%}
+{%- if not drop_thinking or index >= ns.last_user -%}
+{{- user_token ~ text_of(message.content) ~ reply_opening(index) -}}
+{%- endif -%}
+{%- elif message.role == 'latest_reminder' -%}
+{{- reminder_token ~ text_of(message.content) -}}
+{%- elif message.role == 'assistant' -%}
+{%- if thinking and (not drop_thinking or index > ns.last_user) -%}
+{{- (message.reasoning_content or '') ~ '</think>' -}}
+{%- endif -%}
+{{- text_of(message.content) -}}
+{%- if message.tool_calls -%}
+{{- tool_calls_block(message.tool_calls) -}}
+{%- set ns.call_ids = message.tool_calls | map(attribute='id') | list -%}
+{%- endif -%}
+{{- eos -}}
+{%- elif message.role == 'user' or message.role == 'tool' -%}
+{#- a run of user and tool messages is one user message, its tool results in the order of the calls -#}
+{%- if loop.first or messages[index - 1].role not in ['user', 'tool'] -%}
+{%- set ns.tools = [] -%}
+{%- set ns.orders = [] -%}
+{%- set ns.sorted = [] -%}
+{%- for item in messages[index:] -%}
+{%- if item.role not in ['user', 'tool'] -%}{%- break -%}{%- endif -%}
+{%- set ns.end = index + loop.index0 -%}
+{%- if item.role == 'tool' -%}
+{%- set order = namespace(value=0) -%}
+{%- for id in ns.call_ids -%}
+{%- if id == item.tool_call_id -%}{%- set order.value = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- set ns.tools = (ns.tools + [item]) | list -%}
+{%- set ns.orders = (ns.orders + [order.value]) | list -%}
+{%- endif -%}
+{%- endfor -%}
+{%- for position in range([ns.call_ids | length, 1] | max) -%}
+{%- for item in ns.tools -%}
+{%- if ns.orders[loop.index0] == position -%}{%- set ns.sorted = (ns.sorted + [item]) | list -%}{%- endif -%}
+{%- endfor -%}
+{%- endfor -%}
+{%- set ns.result = 0 -%}
+{{- user_token -}}
+{%- for item in messages[index:ns.end + 1] -%}
+{%- if not loop.first -%}{{- '\n\n' -}}{%- endif -%}
+{%- if item.role == 'user' -%}
+{{- text_of(item.content) -}}
+{%- else -%}
+{{- '<tool_result>' ~ text_of(ns.sorted[ns.result].content) ~ '</tool_result>' -}}
+{%- set ns.result = ns.result + 1 -%}
+{%- endif -%}
+{%- endfor -%}
+{{- reply_opening(ns.end) -}}
+{%- endif -%}
+{%- else -%}
+{{- raise_exception('Unknown message role: ' ~ message.role) -}}
+{%- endif -%}
+{%- endfor -%}

@@ -1,0 +1,1745 @@
+[
+ {
+  "name": "one user message",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>Hi<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "history, thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>You are a careful assistant.\nAnswer in one line.<\uff5cUser\uff5c>Hello, who are you?<\uff5cAssistant\uff5c></think>An assistant.<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>  What is 2 + 2?\n<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "tools without a system message, thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Weather in Oslo?<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "results out of order, thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Plan trips.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Weather in Oslo?<\uff5cAssistant\uff5c><think>I need both tools.</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">7</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"filter\" string=\"false\">{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>{\"sky\": \"clear\"}</tool_result>\n\n<tool_result>[]</tool_result><\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "a second round of calls, thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "One more.",
+    "tool_calls": [
+     {
+      "id": "call_d",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Rome\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_d",
+    "content": "rain"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Plan trips.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Weather in Oslo?<\uff5cAssistant\uff5c><think>I need both tools.</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">7</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"filter\" string=\"false\">{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>{\"sky\": \"clear\"}</tool_result>\n\n<tool_result>[]</tool_result><\uff5cAssistant\uff5c><think>One more.</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Rome</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>rain</tool_result><\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "a question after an answer, thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "Clear skies.",
+    "reasoning_content": "Both answered."
+   },
+   {
+    "role": "user",
+    "content": "And tomorrow?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Plan trips.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Weather in Oslo?<\uff5cAssistant\uff5c><think>I need both tools.</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">7</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"filter\" string=\"false\">{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>{\"sky\": \"clear\"}</tool_result>\n\n<tool_result>[]</tool_result><\uff5cAssistant\uff5c><think>Both answered.</think>Clear skies.<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>And tomorrow?<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "a tool history without tools, thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "Clear skies.",
+    "reasoning_content": "Both answered."
+   },
+   {
+    "role": "user",
+    "content": "And tomorrow?"
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Plan trips.<\uff5cUser\uff5c>Weather in Oslo?<\uff5cAssistant\uff5c></think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">7</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"filter\" string=\"false\">{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>{\"sky\": \"clear\"}</tool_result>\n\n<tool_result>[]</tool_result><\uff5cAssistant\uff5c></think>Clear skies.<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>And tomorrow?<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "argument types, thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "On it.",
+    "reasoning_content": "Odd arguments.",
+    "tool_calls": [
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"text\":\"a \\\"b\\\" & <c>\\nnext\",\"empty\":\"\",\"number\":-1.5,\"yes\":true,\"nothing\":null,\"list\":[1,\"x\",{\"k\":[]}],\"a&\\\"b\":2}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Go.<\uff5cAssistant\uff5c><think>Odd arguments.</think>On it.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"text\" string=\"true\">a \"b\" & <c>\nnext</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"empty\" string=\"true\"></\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"number\" string=\"false\">-1.5</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"yes\" string=\"false\">true</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"nothing\" string=\"false\">null</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"list\" string=\"false\">[1, \"x\", {\"k\": []}]</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"a&\"b\" string=\"false\">2</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>done</tool_result><\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "history, no thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>You are a careful assistant.\nAnswer in one line.<\uff5cUser\uff5c>Hello, who are you?<\uff5cAssistant\uff5c></think>An assistant.<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>  What is 2 + 2?\n<\uff5cAssistant\uff5c></think>"
+ },
+ {
+  "name": "tools without a system message, no thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Weather in Oslo?<\uff5cAssistant\uff5c></think>"
+ },
+ {
+  "name": "results out of order, no thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Plan trips.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Weather in Oslo?<\uff5cAssistant\uff5c></think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">7</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"filter\" string=\"false\">{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>{\"sky\": \"clear\"}</tool_result>\n\n<tool_result>[]</tool_result><\uff5cAssistant\uff5c></think>"
+ },
+ {
+  "name": "a second round of calls, no thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "One more.",
+    "tool_calls": [
+     {
+      "id": "call_d",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Rome\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_d",
+    "content": "rain"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Plan trips.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Weather in Oslo?<\uff5cAssistant\uff5c></think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">7</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"filter\" string=\"false\">{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>{\"sky\": \"clear\"}</tool_result>\n\n<tool_result>[]</tool_result><\uff5cAssistant\uff5c></think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Rome</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>rain</tool_result><\uff5cAssistant\uff5c></think>"
+ },
+ {
+  "name": "a question after an answer, no thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "Clear skies.",
+    "reasoning_content": "Both answered."
+   },
+   {
+    "role": "user",
+    "content": "And tomorrow?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Plan trips.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Weather in Oslo?<\uff5cAssistant\uff5c></think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">7</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"filter\" string=\"false\">{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>{\"sky\": \"clear\"}</tool_result>\n\n<tool_result>[]</tool_result><\uff5cAssistant\uff5c></think>Clear skies.<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>And tomorrow?<\uff5cAssistant\uff5c></think>"
+ },
+ {
+  "name": "a tool history without tools, no thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "Clear skies.",
+    "reasoning_content": "Both answered."
+   },
+   {
+    "role": "user",
+    "content": "And tomorrow?"
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Plan trips.<\uff5cUser\uff5c>Weather in Oslo?<\uff5cAssistant\uff5c></think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">7</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"filter\" string=\"false\">{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>{\"sky\": \"clear\"}</tool_result>\n\n<tool_result>[]</tool_result><\uff5cAssistant\uff5c></think>Clear skies.<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>And tomorrow?<\uff5cAssistant\uff5c></think>"
+ },
+ {
+  "name": "argument types, no thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "On it.",
+    "reasoning_content": "Odd arguments.",
+    "tool_calls": [
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"text\":\"a \\\"b\\\" & <c>\\nnext\",\"empty\":\"\",\"number\":-1.5,\"yes\":true,\"nothing\":null,\"list\":[1,\"x\",{\"k\":[]}],\"a&\\\"b\":2}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Go.<\uff5cAssistant\uff5c></think>On it.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"text\" string=\"true\">a \"b\" & <c>\nnext</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"empty\" string=\"true\"></\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"number\" string=\"false\">-1.5</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"yes\" string=\"false\">true</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"nothing\" string=\"false\">null</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"list\" string=\"false\">[1, \"x\", {\"k\": []}]</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"a&\"b\" string=\"false\">2</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>done</tool_result><\uff5cAssistant\uff5c></think>"
+ },
+ {
+  "name": "no arguments",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "None needed.",
+    "tool_calls": [
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Go.<\uff5cAssistant\uff5c><think>None needed.</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>done</tool_result><\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "malformed arguments",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Broken.",
+    "tool_calls": [
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": "
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "failed"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Go.<\uff5cAssistant\uff5c><think>Broken.</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"arguments\" string=\"true\">{\"filter\": </\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>failed</tool_result><\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "a call without reasoning",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "sun"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Go.<\uff5cAssistant\uff5c><think></think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">7</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>sun</tool_result><\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "two user messages",
+  "messages": [
+   {
+    "role": "user",
+    "content": "First."
+   },
+   {
+    "role": "user",
+    "content": "Second."
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>First.\n\nSecond.<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "a system message later on",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello."
+   },
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Again"
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>Hi<\uff5cAssistant\uff5c></think>Hello.<\uff5cend\u2581of\u2581sentence\uff5c>Be brief.<\uff5cUser\uff5c>Again<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "a result without a call",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "sun"
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>Hi\n\n<tool_result>sun</tool_result><\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "an unknown role",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "narrator",
+    "content": "Meanwhile"
+   }
+  ],
+  "refused": true
+ },
+ {
+  "name": "text that is empty",
+  "messages": [
+   {
+    "role": "system",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": ""
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "effort low",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": true,
+  "reasoning_effort": "low",
+  "refused": true
+ },
+ {
+  "name": "effort medium",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": true,
+  "reasoning_effort": "medium",
+  "refused": true
+ },
+ {
+  "name": "effort high",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": true,
+  "reasoning_effort": "high",
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>You are a careful assistant.\nAnswer in one line.<\uff5cUser\uff5c>Hello, who are you?<\uff5cAssistant\uff5c></think>An assistant.<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>  What is 2 + 2?\n<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "effort max",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": true,
+  "reasoning_effort": "max",
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Reasoning Effort: Absolute maximum with no shortcuts permitted.\nYou MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\nExplicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\nYou are a careful assistant.\nAnswer in one line.<\uff5cUser\uff5c>Hello, who are you?<\uff5cAssistant\uff5c></think>An assistant.<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>  What is 2 + 2?\n<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "a user message between results",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "user",
+    "content": "Hurry."
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "clear"
+   },
+   {
+    "role": "user",
+    "content": "Please."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Plan trips.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Weather in Oslo?<\uff5cAssistant\uff5c><think>I need both tools.</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"place\" string=\"true\">Oslo</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"days\" string=\"false\">7</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"filter\" string=\"false\">{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>clear</tool_result>\n\nHurry.\n\n<tool_result>[]</tool_result>\n\nPlease.<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "a developer message",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be kind."
+   },
+   {
+    "role": "developer",
+    "content": "Find it."
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Be kind.<\uff5cUser\uff5c>Find it.<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "an earlier developer message",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "developer",
+    "content": "Find it."
+   },
+   {
+    "role": "user",
+    "content": "Now"
+   },
+   {
+    "role": "assistant",
+    "content": "Found.",
+    "reasoning_content": "Easy."
+   },
+   {
+    "role": "user",
+    "content": "Thanks"
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>Hi<\uff5cUser\uff5c>Now<\uff5cAssistant\uff5c></think>Found.<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>Thanks<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "a reminder",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be kind."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello.",
+    "reasoning_content": "Hm."
+   },
+   {
+    "role": "user",
+    "content": "Date?"
+   },
+   {
+    "role": "latest_reminder",
+    "content": "2026-02-21, Oslo"
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Be kind.<\uff5cUser\uff5c>Hi<\uff5cAssistant\uff5c></think>Hello.<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>Date?<\uff5cAssistant\uff5c><think><\uff5clatest_reminder\uff5c>2026-02-21, Oslo"
+ },
+ {
+  "name": "an answer without reasoning",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello."
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>Hi<\uff5cAssistant\uff5c><think></think>Hello.<\uff5cend\u2581of\u2581sentence\uff5c>"
+ },
+ {
+  "name": "published test_input_1",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "What's the weather in Beijing?"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "The user wants to know the weather in Beijing. I should use the get_weather tool.",
+    "tool_calls": [
+     {
+      "id": "call_001",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"location\": \"Beijing\", \"unit\": \"celsius\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_001",
+    "content": "{\"temperature\": 22, \"condition\": \"sunny\", \"humidity\": 45}"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "Got the weather data. Let me format a nice response.",
+    "content": "The weather in Beijing is currently sunny with a temperature of 22\u00b0C and 45% humidity."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a specific location",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "location": {
+        "type": "string",
+        "description": "The city name"
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "celsius",
+         "fahrenheit"
+        ],
+        "description": "Temperature unit"
+       }
+      },
+      "required": [
+       "location"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "search",
+     "description": "Search the web for information",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string",
+        "description": "Search query"
+       },
+       "num_results": {
+        "type": "integer",
+        "description": "Number of results to return"
+       }
+      },
+      "required": [
+       "query"
+      ]
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>You are a helpful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a specific location\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"The city name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"description\": \"Temperature unit\"}}, \"required\": [\"location\"]}}\n{\"name\": \"search\", \"description\": \"Search the web for information\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"Search query\"}, \"num_results\": {\"type\": \"integer\", \"description\": \"Number of results to return\"}}, \"required\": [\"query\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>What's the weather in Beijing?<\uff5cAssistant\uff5c><think>The user wants to know the weather in Beijing. I should use the get_weather tool.</think>\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"get_weather\">\n<\uff5cDSML\uff5cparameter name=\"location\" string=\"true\">Beijing</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"unit\" string=\"true\">celsius</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>{\"temperature\": 22, \"condition\": \"sunny\", \"humidity\": 45}</tool_result><\uff5cAssistant\uff5c><think>Got the weather data. Let me format a nice response.</think>The weather in Beijing is currently sunny with a temperature of 22\u00b0C and 45% humidity.<\uff5cend\u2581of\u2581sentence\uff5c>"
+ },
+ {
+  "name": "published test_input_2",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "Hello"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "The user said hello, I should greet back.",
+    "content": "Hi there! How can I help you?"
+   },
+   {
+    "role": "user",
+    "content": "What is the capital of France?"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "The user asks about the capital of France. It is Paris.",
+    "content": "The capital of France is Paris."
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>You are a helpful assistant.<\uff5cUser\uff5c>Hello<\uff5cAssistant\uff5c></think>Hi there! How can I help you?<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>What is the capital of France?<\uff5cAssistant\uff5c><think>The user asks about the capital of France. It is Paris.</think>The capital of France is Paris.<\uff5cend\u2581of\u2581sentence\uff5c>"
+ }
+]

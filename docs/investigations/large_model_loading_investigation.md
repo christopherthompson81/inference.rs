@@ -336,3 +336,99 @@ parakeet bindings, which match on the shape, know the short forms.
 
 Implication: `llama-quantize` output loads for text and projector files. The rewritten Gemma 3n and parakeet shapes
 are tested on the bindings only, not by running those models.
+
+# Chat prompt formats against the models' own encoders
+
+## Run 60 - 2026-12-23 08:49
+
+Question: what do the encoders write, and how far are the templates we have, and those in published GGUFs, from it?
+
+Command: `scripts/prompt_format_reference.py` with the small files of each repository (it runs Kimi K3's and DeepSeek
+V3.2's and V4's encoders and renders MiniMax-M1's template), then every template rendered over the same conversations
+in jinja2 with the engine's settings and variables.
+
+Finding: the encoders reproduce DeepSeek's own published test prompts (V3.2's test, V4's first two). Every marker is one
+token in each published tokenizer. K3 had K2's markers in our template, and V3.2 and V4 had no template. Templates that
+published GGUFs embed match plain chats and fail elsewhere:
+
+| template | cases that differ |
+| --- | --- |
+| DeepSeek V4, llama.cpp's and unsloth's | 25 to 26 of 34 |
+| DeepSeek V3.2, unsloth's | 11 of 27 |
+| DeepSeek V3.2, llama.cpp's | 18 of 27 |
+| Kimi K3, unsloth's | 7 of 33 |
+| Kimi K3, llama.cpp's | 14 of 33 |
+
+The usual causes: tool results in the order sent and not in the order of the calls, the blank line before the tools
+missing without a system message, an effort ignored that the encoder refuses or writes, arguments spelled anew.
+
+Implication: our templates replace those too, where the embedded one is recognizably of the same format.
+
+## Run 61 - 2026-12-23 08:50
+
+Question: DeepSeek V4's encoders read the reasoning effort in two ways. What tells the releases apart?
+
+Command: the encoders, configs, tokenizer configs and generation configs of the V4 repositories compared by md5 and by
+key; the templates in the headers of three published V4 GGUFs, fetched by range.
+
+Finding: V4-Flash, V4-Pro and their DSpark repositories ship one encoder: only `max` changes the prompt, with the
+"Absolute maximum" text. V4-Flash-0731, V4-Pro-0813 and Flash-Vision-Exp write that text for `high` and a "Beyond
+maximum" one for `max`. No config field differs with it: V4-Flash-DSpark's config is identical to V4-Flash-0731's. The
+embedded GGUF templates carry the same texts as the encoder of their release.
+
+Implication: the rule is a text search, in `encoding/encoding_dsv4.py` or in the GGUF's template: "Beyond maximum" is
+the later form, else "Absolute maximum" the first, else unknown. Unknown refuses an explicit effort and renders
+everything else, which is the same in all releases. The Python file is read as text and never run.
+
+## Run 62 - 2026-12-23 08:54
+
+Question: K3's encoder tokenizes control tokens and text separately. Does encoding the whole prompt at once, as the
+engine does for every model, give the same ids?
+
+Command: K3's vocabulary in `tiktoken`, the encoder's segments one by one against their concatenation, over the recorded
+conversations and over texts and names chosen to break it.
+
+Finding: the 28 recorded conversations at the default effort give the same ids. Two things do not. User text that spells
+a marker, such as `<|end_of_msg|>`, becomes the control token. An argument or tool name that starts with punctuation, or
+ends with a space, merges with the quotes around it: `_id` is `="` `_id` in the encoder and `="_` `id` in the engine.
+
+Implication: not expressible in a template, whose output is one string. Reported, not changed.
+
+## Run 63 - 2026-12-23 09:04
+
+Question: do prompts rendered by the engine have the ids of the recorded ones, from Hugging Face files and from GGUFs?
+
+Command: `scripts/local_ci.sh --tests --filter='test(/^prompt_formats_tiny::/)'`
+
+Finding: yes for all 132 cases (K3 33, V3.2 27, V4 34 for each of its two forms, MiniMax-M1 4), K3 and V4 also through a
+GGUF that embeds another template. On the way, a GGUF with markers past the vocabulary did not load, so the test's
+markers take the ids of control bytes.
+
+Each part was then broken by hand. All K3 cases fail with the old template or with the embedded one kept, 19 with
+`tojson` deaf to `separators` and arguments spelled anew; all V3.2 cases without the template; V4's effort cases when
+the encoder file is ignored or every release is taken for the first; all M1 cases without the content rule ("Internal
+server error", as reported).
+
+User text with `<|end_of_msg|>` or `</think>` comes out of the engine as the one control token, for K3 and V4 alike:
+every model's prompt is encoded as one string, in which added tokens match anywhere.
+
+The tiny K3 vision model refused the longer prompt, 524 byte tokens, so its window went from 512 to 1024.
+
+Implication: the formats are right for text that spells no marker. The refusals are request errors with the reason.
+
+## Run 64 - 2026-12-23 09:12
+
+Question: MiniMax-Text-01 and M1 read `message['content'][0]['text']`. Which rule tells such templates apart, without
+changing what others get?
+
+Command: the templates kept here and in llama.cpp (132 files) rendered in jinja2 with a user's text as a
+string and as one part.
+
+Finding: transformers passes on what the client sent, and vLLM decides by the template's syntax tree: a loop over
+`message.content` means parts. Many templates loop over it only when it is not a string, so that rule would change
+their input. Rendering tells directly: three templates lose or refuse the string and render the parts, M1's, the
+Idefics 3 one in `chat_templates/`, which dropped every text-only message, and a test's own. The 122 that render the
+string keep it, and 7 render neither.
+
+Implication: a template that mentions a part's text is tried with a string, and gets lists only when the string is lost
+and the list is not.
