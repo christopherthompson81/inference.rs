@@ -49,52 +49,88 @@ float read_val(uint idx) {
     return x32[idx];
 }
 
+float fdiv_rn(float a, float b) {
+    precise float q = a / b;
+    if (isinf(q) || isnan(q) || q == 0.0 || isinf(b)) return q;
+    precise float r = fma(-q, b, a);
+    precise float dq = r / b;
+    return q + dq;
+}
+
 int nearest_int(float x) {
-    return int(roundEven(x));
+    precise float t = x + 12582912.0;
+    return int(floatBitsToUint(t) & 0x007fffffu) - 0x00400000;
 }
 
 int best_idx(float x, bool shifted) {
-    // KVALUES_SHIFT[i] == KVALUES_BASE[i] + 4 for all i, so shift x by -4 instead of branching on a table.
-    float y = shifted ? x - 4.0 : x;
-    if (y <= -4.5) {
-        if (y <= -57.0) {
-            if (y <= -93.5) return y <= -115.5 ? 0 : 1;
-            return y <= -74.0 ? 2 : 3;
+    // KVALUES_SHIFT[i] == KVALUES_BASE[i] + 4 for all i; matches best_index tie-break (strict < favors lower).
+    precise float y = shifted ? x - 4.0 : x;
+    if (y < -4.5) {
+        if (y < -57.0) {
+            if (y < -93.5) return y < -115.5 ? 0 : 1;
+            return y < -74.0 ? 2 : 3;
         }
-        if (y <= -28.5) return y <= -42.0 ? 4 : 5;
-        return y <= -16.0 ? 6 : 7;
+        if (y < -28.5) return y < -42.0 ? 4 : 5;
+        return y < -16.0 ? 6 : 7;
     }
-    if (y <= 45.5) {
-        if (y <= 19.0) return y <= 7.0 ? 8 : 9;
-        return y <= 31.5 ? 10 : 11;
+    if (y < 45.5) {
+        if (y < 19.0) return y < 7.0 ? 8 : 9;
+        return y < 31.5 ? 10 : 11;
     }
-    if (y <= 79.0) return y <= 61.0 ? 12 : 13;
-    return y <= 101.0 ? 14 : 15;
+    if (y < 79.0) return y < 61.0 ? 12 : 13;
+    return y < 101.0 ? 14 : 15;
 }
 
 int codebook_val(int idx, bool shifted) {
     return shifted ? KVALUES_SHIFT[idx] : KVALUES_BASE[idx];
 }
 
+float lanes_sum(float l[8]) {
+    precise float s04 = l[0] + l[4];
+    precise float s26 = l[2] + l[6];
+    precise float s15 = l[1] + l[5];
+    precise float s37 = l[3] + l[7];
+    precise float a = s04 + s26;
+    precise float b = s15 + s37;
+    return a + b;
+}
+
 void eval_block(float inv, bool shifted, float v[32], float w[32], inout float d, inout float best, inout bool best_shifted) {
-    float sqx_p = 0.0, sq2_p = 0.0;
-    float sqx_m = 0.0, sq2_m = 0.0;
+    float sqxp_l[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float sq2p_l[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float sqxm_l[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float sq2m_l[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     for (int i = 0; i < 32; ++i) {
-        float xi = inv * v[i];
+        precise float xi = inv * v[i];
         float qp = float(codebook_val(best_idx(xi, shifted), shifted));
         float qm = float(codebook_val(best_idx(-xi, shifted), shifted));
-        sqx_p += w[i] * qp * v[i];
-        sq2_p += w[i] * qp * qp;
-        sqx_m += w[i] * qm * v[i];
-        sq2_m += w[i] * qm * qm;
+        precise float wp = w[i] * qp;
+        precise float wm = w[i] * qm;
+        int lane = i & 7;
+        precise float pxp = fma(wp, v[i], sqxp_l[lane]);
+        precise float p2p = fma(wp, qp, sq2p_l[lane]);
+        precise float pxm = fma(wm, v[i], sqxm_l[lane]);
+        precise float p2m = fma(wm, qm, sq2m_l[lane]);
+        sqxp_l[lane] = pxp;
+        sq2p_l[lane] = p2p;
+        sqxm_l[lane] = pxm;
+        sq2m_l[lane] = p2m;
     }
-    if (sq2_p > 0.0 && sqx_p * sqx_p > sq2_p * best) {
-        d = sqx_p / sq2_p;
+    precise float sqx_p = lanes_sum(sqxp_l);
+    precise float sq2_p = lanes_sum(sq2p_l);
+    precise float sqx_m = lanes_sum(sqxm_l);
+    precise float sq2_m = lanes_sum(sq2m_l);
+    precise float lp = sqx_p * sqx_p;
+    precise float rp = sq2_p * best;
+    if (sq2_p > 0.0 && lp > rp) {
+        d = fdiv_rn(sqx_p, sq2_p);
         best = d * sqx_p;
         best_shifted = shifted;
     }
-    if (sq2_m > 0.0 && sqx_m * sqx_m > sq2_m * best) {
-        d = sqx_m / sq2_m;
+    precise float lm = sqx_m * sqx_m;
+    precise float rm = sq2_m * best;
+    if (sq2_m > 0.0 && lm > rm) {
+        d = fdiv_rn(sqx_m, sq2_m);
         best = d * sqx_m;
         best_shifted = shifted;
     }
@@ -111,12 +147,14 @@ void search_block(uint idx, out float d_blk, out bool is_shifted, out float v[32
     d_blk = 0.0;
     is_shifted = false;
     if (amax < EPS) return;
-    d_blk = -max_v / float(KVALUES_BASE[0]);
+    d_blk = fdiv_rn(-max_v, float(KVALUES_BASE[0]));
     float best = 0.0;
-    eval_block(1.0 / d_blk, false, v, w, d_blk, best, is_shifted);
+    eval_block(fdiv_rn(1.0, d_blk), false, v, w, d_blk, best, is_shifted);
     for (int itry = -7; itry <= 7; ++itry) {
-        eval_block((float(itry) + float(KVALUES_BASE[0])) / max_v, false, v, w, d_blk, best, is_shifted);
-        eval_block((float(itry) + float(KVALUES_SHIFT[0])) / max_v, true, v, w, d_blk, best, is_shifted);
+        precise float n0 = float(itry) + float(KVALUES_BASE[0]);
+        precise float n1 = float(itry) + float(KVALUES_SHIFT[0]);
+        eval_block(fdiv_rn(n0, max_v), false, v, w, d_blk, best, is_shifted);
+        eval_block(fdiv_rn(n1, max_v), true, v, w, d_blk, best, is_shifted);
     }
 }
 
@@ -165,14 +203,14 @@ void main() {
         barrier();
     }
 
-    float row_d = -sh_max[0] / 127.0;
+    precise float row_d = fdiv_rn(-sh_max[0], 127.0);
     if (row_d == 0.0) {
         for (uint k = tid; k < row_words; k += 128u) out_u32[out_row + k] = 0u;
         return;
     }
 
     // Pass 2: encode blocks and accumulate refit sums in parallel.
-    float id = 1.0 / row_d;
+    precise float id = fdiv_rn(1.0, row_d);
     float sumqx = 0.0;
     float sumq2 = 0.0;
     for (uint b = tid; b < row_blocks; b += 128u) {
@@ -195,8 +233,8 @@ void main() {
         uint sc_byte = uint((is_shifted ? 1 : 0) | l);
         if (cache) sh_sc[b] = sc_byte;
         l -= 127;
-        float dl = row_d * float(l);
-        float idl = dl != 0.0 ? 1.0 / dl : 0.0;
+        precise float dl = row_d * float(l);
+        precise float idl = dl != 0.0 ? fdiv_rn(1.0, dl) : 0.0;
 
         uint sb = b >> 3u;
         uint ib = b & 7u;
@@ -241,7 +279,7 @@ void main() {
     }
 
     if (tid == 0u) {
-        float final_d = sh_sq2[0] > 0.0 ? sh_sqx[0] / sh_sq2[0] : row_d;
+        precise float final_d = sh_sq2[0] > 0.0 ? fdiv_rn(sh_sqx[0], sh_sq2[0]) : row_d;
         out_u32[out_row] = floatBitsToUint(final_d);
     }
 }
