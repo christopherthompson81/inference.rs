@@ -45,7 +45,7 @@ async fn load(dir: &Path) -> anyhow::Result<inference::Model> {
     load_hf_cpu(dir, false).await
 }
 
-fn request(tool_choice: &Value, stream: bool) -> Vec<u8> {
+fn request(tool_choice: &Value) -> Value {
     let tool = |name: &str| {
         // strict and closed, or a random model writes arguments without end
         json!({ "type": "function", "function": { "name": name, "strict": true, "parameters": {
@@ -60,10 +60,7 @@ fn request(tool_choice: &Value, stream: bool) -> Vec<u8> {
         "max_tokens": MAX_TOKENS,
         "temperature": 0.0,
         "logit_bias": BLANKS.map(|id| (id.to_string(), -100.0)).into_iter().collect::<HashMap<_, _>>(),
-        "stream": stream,
     })
-    .to_string()
-    .into_bytes()
 }
 
 /// The reasoning, the content and the calls of a reply.
@@ -80,9 +77,9 @@ fn append(parts: &mut Parts, message: &Value) {
     parts.2.extend(calls.map(|call| call["function"].clone()));
 }
 
-async fn reply(model: &inference::Model, choice: &Value) -> anyhow::Result<(Parts, Value)> {
+async fn reply(model: &inference::Model, request: &Value) -> anyhow::Result<(Parts, Value)> {
     let response = model
-        .chat_json(&request(choice, false), MediaAttachments::default())
+        .chat_json(request.to_string().as_bytes(), MediaAttachments::default())
         .await?;
     let response: Value = serde_json::from_str(&response)?;
     let mut parts = Parts::default();
@@ -90,9 +87,11 @@ async fn reply(model: &inference::Model, choice: &Value) -> anyhow::Result<(Part
     Ok((parts, response["choices"][0]["finish_reason"].clone()))
 }
 
-async fn streamed(model: &inference::Model, choice: &Value) -> anyhow::Result<Parts> {
+async fn streamed(model: &inference::Model, request: &Value) -> anyhow::Result<Parts> {
+    let mut request = request.clone();
+    request["stream"] = true.into();
     let mut stream = model
-        .chat_stream_json(&request(choice, true), MediaAttachments::default())
+        .chat_stream_json(request.to_string().as_bytes(), MediaAttachments::default())
         .await?;
     let mut parts = Parts::default();
     while let Some(event) = stream.next().await {
@@ -105,7 +104,7 @@ async fn streamed(model: &inference::Model, choice: &Value) -> anyhow::Result<Pa
 async fn assert_forces_calls(model: &inference::Model, markup: &[&str]) -> anyhow::Result<()> {
     let named = json!({ "type": "function", "function": { "name": "get_time" } });
     for choice in [json!("required"), named] {
-        let (parts, finish_reason) = reply(model, &choice).await?;
+        let (parts, finish_reason) = reply(model, &request(&choice)).await?;
         let (reasoning, content, calls) = &parts;
         anyhow::ensure!(!calls.is_empty(), "{choice}: no call in {parts:?}");
         anyhow::ensure!(finish_reason == "tool_calls", "{choice}: {finish_reason}");
@@ -117,7 +116,7 @@ async fn assert_forces_calls(model: &inference::Model, markup: &[&str]) -> anyho
             let is_shown = reasoning.contains(marker) || content.contains(marker);
             anyhow::ensure!(!is_shown, "{choice}: `{marker}` in {parts:?}");
         }
-        let streamed = streamed(model, &choice).await?;
+        let streamed = streamed(model, &request(&choice)).await?;
         anyhow::ensure!(
             streamed == parts,
             "{choice}: {parts:?}\nstreamed {streamed:?}"
@@ -248,4 +247,30 @@ async fn minimax_m3_forces_its_own_calls() -> anyhow::Result<()> {
     let format = "]<]minimax[>[<tool_call></tool_call>";
     let model = load_minimax(dir.path(), &markers, format, "]~b]ai\n").await?;
     assert_forces_calls(&model, &["<tool_call>", "</mm:think>"]).await
+}
+
+// the tags are plain text here, a byte a token, and the grammar makes the model write them
+#[tokio::test]
+async fn kimi_vl_reasoning_leaves_the_content() -> anyhow::Result<()> {
+    let dir = crate::kimi_vl_tiny::build_tiny_kimi_vl()?;
+    let model = crate::kimi_vl_tiny::build_hf_cpu(dir.path(), false).await?;
+    let (whole, cut) = ("\u{25c1}think\u{25b7}Hm.\u{25c1}/think\u{25b7}Yes.", 15);
+    for (text, max_tokens, reasoning, content) in [
+        (whole, whole.len() + 1, "Hm.", "Yes."),
+        (whole, cut, "Hm.", ""),
+        ("Yes.", whole.len(), "", "Yes."),
+    ] {
+        let request = json!({
+            "model": "default",
+            "messages": [{ "role": "user", "content": "Go." }],
+            "max_tokens": max_tokens,
+            "grammar": { "type": "regex", "value": text.replace('.', "\\.") },
+        });
+        let expected = (reasoning.to_string(), content.to_string(), Vec::new());
+        let (parts, _) = reply(&model, &request).await?;
+        anyhow::ensure!(parts == expected, "{text}, {max_tokens} tokens: {parts:?}");
+        let parts = streamed(&model, &request).await?;
+        anyhow::ensure!(parts == expected, "{text}, streamed: {parts:?}");
+    }
+    Ok(())
 }

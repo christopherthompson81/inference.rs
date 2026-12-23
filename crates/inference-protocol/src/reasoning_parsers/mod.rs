@@ -4,6 +4,7 @@
 //! - **Think tags**: `<think>...</think>` (DeepSeek R1, QwQ, SmolLM3)
 //! - **Seed think tags**: `<seed:think>...</seed:think>` (Seed-OSS)
 //! - **Channel tags**: `<|channel>thought\n...<channel|>` (Gemma 4)
+//! - **Kimi-VL tags**: `think` between U+25C1 and U+25B7 (Kimi-VL-Thinking)
 //! - **Inkling blocks**: `<|content_thinking|>...<|end_message|>` then the text blocks (Inkling 2)
 
 pub mod harmony;

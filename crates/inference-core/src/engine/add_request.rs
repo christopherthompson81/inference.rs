@@ -1289,6 +1289,8 @@ impl Engine {
         } else if chat_template.uses_gemma_turns() {
             // Gemma-family thinking (MedGemma 1.5 etc): <unused94>thought\n...<unused95>; no-op if never emitted.
             TagReasoningContext::new_gemma_thought()
+        } else if chat_template.uses_kimi_vl_turns() {
+            TagReasoningContext::new_kimi_vl()
         } else {
             return;
         };
