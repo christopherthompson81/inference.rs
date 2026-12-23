@@ -398,3 +398,48 @@ fn files_read_through_the_bridge_keep_the_last_of_a_repeated_key() {
     let h: Holder = serde_json::from_str(r#"{"inner": {"x": 1, "x": 2}}"#).unwrap();
     assert_eq!(h.inner.x, 2);
 }
+
+#[derive(Debug, crate::FromJson)]
+struct Laid {
+    #[serde(rename = "type")]
+    tp: String,
+    #[serde(alias = "count")]
+    total: Option<u32>,
+    #[json(layout)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Laid {
+    fn write(&self) -> String {
+        let fields = vec![
+            ("type", Some(self.tp.as_str().into())),
+            ("total", self.total.map(Into::into)),
+        ];
+        serde_json::Value::Object(crate::in_layout(&self.extra, fields)).to_string()
+    }
+}
+
+#[test]
+fn a_layout_field_keeps_unknown_fields_and_every_place() {
+    for text in [
+        r#"{"zone":{"b":1,"a":[2.0]},"total":3,"unit":null,"type":"t"}"#,
+        r#"{"type":"t","total":null}"#,
+        r#"{"type":"t"}"#,
+    ] {
+        let mut laid: Laid = crate::from_str(text).unwrap();
+        assert_eq!(laid.write(), text);
+        assert_eq!(laid.tp, "t");
+        laid.tp = "changed".to_string();
+        assert!(
+            laid.write().contains(r#""type":"changed""#),
+            "{}",
+            laid.write()
+        );
+    }
+    let aliased: Laid = crate::from_str(r#"{"count":3,"type":"t"}"#).unwrap();
+    assert_eq!(aliased.write(), r#"{"total":3,"type":"t"}"#);
+    let mut added: Laid = crate::from_str(r#"{"unit":1,"type":"t"}"#).unwrap();
+    added.total = Some(4);
+    assert_eq!(added.write(), r#"{"unit":1,"type":"t","total":4}"#);
+    assert!(crate::from_str::<Laid>(r#"{"type":"t","unit":1,"unit":2}"#).is_err());
+}
