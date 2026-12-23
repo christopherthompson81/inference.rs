@@ -1,0 +1,7 @@
+{
+ "in_features": 128,
+ "out_features": 16,
+ "bias": false,
+ "activation_function": "torch.nn.modules.linear.Identity",
+ "use_residual": false
+}

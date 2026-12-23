@@ -69,15 +69,6 @@ pub struct RopeParameters {
     pub rope_type: String,
 }
 
-impl Default for RopeParameters {
-    fn default() -> Self {
-        Self {
-            rope_theta: default_rope_theta(),
-            rope_type: "default".to_string(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, inference_json::FromJson, Serialize)]
 pub struct Config {
     #[serde(default)]
@@ -103,7 +94,10 @@ pub struct Config {
     #[serde(default = "default_norm_eps")]
     pub norm_eps: f64,
     #[serde(default)]
-    pub rope_parameters: RopeParameters,
+    pub rope_parameters: Option<RopeParameters>,
+    /// where configs older than `rope_parameters` keep it
+    #[serde(default)]
+    pub rope_theta: Option<f64>,
     #[serde(default = "default_false")]
     pub conv_bias: bool,
     #[serde(default = "default_conv_l_cache", rename = "conv_L_cache")]
@@ -168,6 +162,14 @@ impl Config {
                 self.block_multiple_of * intermediate_size.div_ceil(self.block_multiple_of);
         }
         intermediate_size
+    }
+
+    pub fn rope_theta(&self) -> f32 {
+        self.rope_parameters
+            .as_ref()
+            .map(|rope| rope.rope_theta)
+            .or(self.rope_theta)
+            .unwrap_or_else(default_rope_theta) as f32
     }
 
     pub fn tie_word_embeddings(&self) -> bool {
@@ -750,7 +752,7 @@ impl ShortConv {
             new_col
         };
         let weight = self.conv.weight().squeeze(1)?.unsqueeze(0)?;
-        let mut conv_out = (conv_state.clone() * weight)?.sum(D::Minus1)?;
+        let mut conv_out = conv_state.broadcast_mul(&weight)?.sum(D::Minus1)?;
         if let Some(bias) = self.conv.bias() {
             conv_out = conv_out.broadcast_add(&bias.reshape((1, bias.dim(0)?))?)?;
         }
@@ -1015,11 +1017,10 @@ impl Model {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Self> {
-        if cfg.rope_parameters.rope_type != "default" && !cfg.rope_parameters.rope_type.is_empty() {
-            inference_tensor::bail!(
-                "LFM2 rope type `{}` is not supported",
-                cfg.rope_parameters.rope_type
-            );
+        if let Some(rope) = &cfg.rope_parameters
+            && !matches!(rope.rope_type.as_str(), "" | "default")
+        {
+            inference_tensor::bail!("LFM2 rope type `{}` is not supported", rope.rope_type);
         }
 
         if let Some(quant_cfg) = &cfg.quantization_config {
@@ -1071,7 +1072,7 @@ impl Model {
             if let std::collections::hash_map::Entry::Vacant(entry) = ropes.entry(device.location())
             {
                 entry.insert(Arc::new(RotaryEmbedding::new(
-                    cfg.rope_parameters.rope_theta as f32,
+                    cfg.rope_theta(),
                     head_dim,
                     cfg.max_position_embeddings,
                     device,

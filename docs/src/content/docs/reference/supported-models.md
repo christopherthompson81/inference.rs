@@ -224,6 +224,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `LlamaBidirectionalModel` | EuroBERT, Llama bidirectional, Jina Embeddings v5 nano | <details><summary><code>nvidia/llama-embed-nemotron-8b</code></summary><code>inference run -m nvidia/llama-embed-nemotron-8b</code></details> |
 | `ModernBertDecisionModel` | Laya, Julia-1 | <details><summary><code>convaiinnovations/laya</code></summary><code>inference run -m convaiinnovations/laya</code></details> |
 | `Lfm2DecisionModel` | d1-omni | <details><summary><code>LiquidAI/d1-omni-600M-GGUF</code></summary><code>inference run -m LiquidAI/d1-omni-600M-GGUF</code></details> |
+| `Lfm2BidirectionalModel` | LFM2.5-Embedding, LFM2.5-Encoder | <details><summary><code>LiquidAI/LFM2.5-Embedding-350M</code> (LFM2.5-Embedding-350M), <code>LiquidAI/LFM2.5-Encoder-350M</code> (LFM2.5-Encoder-350M)</summary><code>inference run -m LiquidAI/LFM2.5-Embedding-350M</code><br><code>inference run -m LiquidAI/LFM2.5-Encoder-350M</code></details> |
 | `T5EncoderModel` | T5 Encoder | <details><summary><code>google/t5-v1_1-xxl</code></summary><code>inference run -m google/t5-v1_1-xxl</code></details> |
 
 ## Format and quantization notes

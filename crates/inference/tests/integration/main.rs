@@ -66,6 +66,7 @@ mod kimi_vl_tiny;
 mod kokoro_tiny;
 mod lfm2_audio_tiny;
 mod lfm2_bidirectional_tiny;
+mod lfm2_encoders;
 mod lighton_ocr_tiny;
 mod llada_moe_tiny;
 mod llada_tiny;
