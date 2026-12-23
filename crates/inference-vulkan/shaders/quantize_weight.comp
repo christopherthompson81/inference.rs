@@ -36,6 +36,33 @@ float read_val(uint idx) {
     return x32[idx];
 }
 
+float fdiv_rn(float a, float b) {
+    precise float q = a / b;
+    if (isinf(q) || isnan(q) || q == 0.0 || isinf(b)) return q;
+    precise float aa = abs(a);
+    precise float ab = abs(b);
+    precise float aq = abs(q);
+    precise float inv_b = 1.0 / ab;
+    precise float r = fma(-aq, ab, aa);
+    precise float q1 = fma(r, inv_b, aq);
+    // Exact IEEE-754 round-to-nearest-even via residual against adjacent float midpoints.
+    precise float r1 = fma(-q1, ab, aa);
+    uint u = floatBitsToUint(q1);
+    if (r1 > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r1;
+        precise float err_up = -fma(-up, ab, aa);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r1 < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r1;
+        precise float err_dn = fma(-dn, ab, aa);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    uint sign = (floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u;
+    return uintBitsToFloat(u | sign);
+}
+
 float round_half_away(float x) {
     float a = abs(x);
     float f = floor(a);
@@ -50,8 +77,8 @@ void write_q8_0(uint b) {
         v[j] = read_val(b * 32u + j);
         amax = max(amax, abs(v[j]));
     }
-    precise float d = amax / 127.0;
-    precise float id = d != 0.0 ? 1.0 / d : 0.0;
+    precise float d = fdiv_rn(amax, 127.0);
+    precise float id = d != 0.0 ? fdiv_rn(1.0, d) : 0.0;
     uint o = b * 17u;
     out16[o] = uint16_t(f32_to_f16_bits(d));
     for (uint j = 0; j < 16u; ++j) {
@@ -75,8 +102,8 @@ void write_q4_0(uint b) {
         float av = abs(v[j]);
         if (amax < av) { amax = av; mx = v[j]; }
     }
-    precise float d = mx / -8.0;
-    precise float id = d != 0.0 ? 1.0 / d : 0.0;
+    precise float d = fdiv_rn(mx, -8.0);
+    precise float id = d != 0.0 ? fdiv_rn(1.0, d) : 0.0;
     uint o = b * 9u;
     out16[o] = uint16_t(f32_to_f16_bits(d));
     uint qs[16];
@@ -102,8 +129,8 @@ void write_q4_1(uint b) {
         vmax = max(vmax, v[j]);
     }
     precise float range = vmax - vmin;
-    precise float d = range / 15.0;
-    precise float id = d != 0.0 ? 1.0 / d : 0.0;
+    precise float d = fdiv_rn(range, 15.0);
+    precise float id = d != 0.0 ? fdiv_rn(1.0, d) : 0.0;
     uint o = b * 10u;
     out16[o] = uint16_t(f32_to_f16_bits(d));
     out16[o + 1u] = uint16_t(f32_to_f16_bits(vmin));
@@ -133,8 +160,8 @@ void write_q5_0(uint b) {
         float av = abs(v[j]);
         if (amax < av) { amax = av; mx = v[j]; }
     }
-    precise float d = mx / -16.0;
-    precise float id = d != 0.0 ? 1.0 / d : 0.0;
+    precise float d = fdiv_rn(mx, -16.0);
+    precise float id = d != 0.0 ? fdiv_rn(1.0, d) : 0.0;
     uint o = b * 11u;
     out16[o] = uint16_t(f32_to_f16_bits(d));
     uint qh = 0u;
@@ -165,8 +192,8 @@ void write_q5_1(uint b) {
         vmax = max(vmax, v[j]);
     }
     precise float range = vmax - vmin;
-    precise float d = range / 31.0;
-    precise float id = d != 0.0 ? 1.0 / d : 0.0;
+    precise float d = fdiv_rn(range, 31.0);
+    precise float id = d != 0.0 ? fdiv_rn(1.0, d) : 0.0;
     uint o = b * 12u;
     out16[o] = uint16_t(f32_to_f16_bits(d));
     out16[o + 1u] = uint16_t(f32_to_f16_bits(vmin));
