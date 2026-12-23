@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::ToolFormatParser;
-use crate::Tool;
+use crate::{Tool, tools::grammar::lark_string};
 
 const FUNCTION_CALLS_START: &str = "<atem:function_calls>";
 const FUNCTION_CALLS_END: &str = "</atem:function_calls>";
@@ -209,7 +209,7 @@ pub(crate) fn normalize_atem_arguments(call: &mut AtemToolCall, tool: &Tool) {
     }
 }
 
-fn schema_accepts_type(schema: &Value, expected: &str) -> bool {
+pub(crate) fn schema_accepts_type(schema: &Value, expected: &str) -> bool {
     let direct = match schema.get("type") {
         Some(Value::String(value)) => value == expected,
         Some(Value::Array(values)) => values.iter().any(|value| value.as_str() == Some(expected)),
@@ -233,7 +233,7 @@ fn schema_accepts_type(schema: &Value, expected: &str) -> bool {
         })
 }
 
-fn schema_accepts_string(schema: &Value) -> bool {
+pub(crate) fn schema_accepts_string(schema: &Value) -> bool {
     schema_accepts_type(schema, "string")
         || schema
             .get("enum")
@@ -372,7 +372,7 @@ fn parse_atem_parameters(body: &str) -> Result<serde_json::Map<String, Value>> {
     Ok(parameters)
 }
 
-fn tag_attribute<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
+pub(super) fn tag_attribute<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
     let prefix = format!(r#"{attribute}=""#);
     let start = tag.find(&prefix)? + prefix.len();
     let end = tag[start..].find('"')? + start;
@@ -391,10 +391,10 @@ fn build_atem_grammar(tools: &[Tool], required: bool, required_prefix: &str) -> 
     for (index, tool) in tools.iter().enumerate() {
         let invoke = format!("invoke_{index}");
         let arguments = emit_arguments(tool, index, &mut rules, &mut schemas);
-        let open = lark_literal(&format!(r#"<atem:invoke name="{}">"#, tool.function.name));
+        let open = lark_string(&format!(r#"<atem:invoke name="{}">"#, tool.function.name));
         rules.push(format!(
             "{invoke}: {open} WS? {arguments} {close} WS?",
-            close = lark_literal(INVOKE_END)
+            close = lark_string(INVOKE_END)
         ));
 
         if required {
@@ -402,9 +402,9 @@ fn build_atem_grammar(tools: &[Tool], required: bool, required_prefix: &str) -> 
             let prefix = recipient_prefix(required_prefix, &tool.function.name);
             rules.push(format!(
                 "{branch}: {prefix} {message} {calls_start} WS? {invoke} {calls_end}",
-                message = lark_literal(MESSAGE_START),
-                calls_start = lark_literal(FUNCTION_CALLS_START),
-                calls_end = lark_literal(FUNCTION_CALLS_END),
+                message = lark_string(MESSAGE_START),
+                calls_start = lark_string(FUNCTION_CALLS_START),
+                calls_end = lark_string(FUNCTION_CALLS_END),
             ));
             branches.push(branch);
         } else {
@@ -418,7 +418,7 @@ fn build_atem_grammar(tools: &[Tool], required: bool, required_prefix: &str) -> 
         format!(
             "start: WS? ({}) {calls_end}",
             branches.join(" | "),
-            calls_end = lark_literal(FUNCTION_CALLS_END)
+            calls_end = lark_string(FUNCTION_CALLS_END)
         )
     };
     let mut lines = vec![start];
@@ -450,9 +450,9 @@ fn emit_arguments(
         let arguments = format!("generic_arguments_{tool_index}");
         rules.push(format!(
             "{parameter}: {open} PARAM_NAME {middle} atem_value {close} WS?",
-            open = lark_literal(r#"<atem:parameter name=""#),
-            middle = lark_literal(r#"">"#),
-            close = lark_literal(PARAMETER_END),
+            open = lark_string(r#"<atem:parameter name=""#),
+            middle = lark_string(r#"">"#),
+            close = lark_string(PARAMETER_END),
         ));
         rules.push(format!("{arguments}: {parameter}*"));
         return arguments;
@@ -486,8 +486,8 @@ fn emit_arguments(
         let value_rule = strict_value_rule(&properties[name], tool_index, property_index, schemas);
         rules.push(format!(
             "{parameter}: {open} {value_rule} {close} WS?",
-            open = lark_literal(&format!(r#"<atem:parameter name="{name}">"#)),
-            close = lark_literal(PARAMETER_END),
+            open = lark_string(&format!(r#"<atem:parameter name="{name}">"#)),
+            close = lark_string(PARAMETER_END),
         ));
         parameters.push((parameter, required.contains(name.as_str())));
     }
@@ -526,8 +526,8 @@ fn strict_value_rule(
         let alternatives = values
             .iter()
             .map(|value| match value {
-                Value::String(value) => lark_literal(value),
-                value => lark_literal(&value.to_string()),
+                Value::String(value) => lark_string(value),
+                value => lark_string(&value.to_string()),
             })
             .collect::<Vec<_>>();
         if !alternatives.is_empty() {
@@ -535,7 +535,7 @@ fn strict_value_rule(
         }
     }
     if let Some(Value::String(value)) = schema.get("const") {
-        return lark_literal(value);
+        return lark_string(value);
     }
     if schema_accepts_string(schema) {
         return "atem_value".to_string();
@@ -550,26 +550,22 @@ fn strict_value_rule(
     format!("@{name}")
 }
 
-fn lark_literal(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
 fn recipient_prefix(prefix: &str, tool_name: &str) -> String {
-    let recipient = lark_literal(&format!("assistant to={tool_name}"));
+    let recipient = lark_string(&format!("assistant to={tool_name}"));
     match prefix {
-        "" => lark_literal(&format!(" to={tool_name}")),
+        "" => lark_string(&format!(" to={tool_name}")),
         "<|start|>assistant" => {
             format!(
                 "{} {recipient}",
-                lark_literal(ASSISTANT_START.trim_end_matches("assistant"))
+                lark_string(ASSISTANT_START.trim_end_matches("assistant"))
             )
         }
         "<|eom|><|start|>assistant" => format!(
             "{} {} {recipient}",
-            lark_literal(MESSAGE_END),
-            lark_literal(ASSISTANT_START.trim_end_matches("assistant"))
+            lark_string(MESSAGE_END),
+            lark_string(ASSISTANT_START.trim_end_matches("assistant"))
         ),
-        other => lark_literal(&format!("{other} to={tool_name}")),
+        other => lark_string(&format!("{other} to={tool_name}")),
     }
 }
 

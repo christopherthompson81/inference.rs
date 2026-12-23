@@ -10,6 +10,7 @@ mod gemma4_strict;
 pub(crate) mod harmony;
 mod hunyuan;
 mod inkling;
+mod kimi_k3;
 mod liquid;
 mod llama;
 mod mistral_nemo;
@@ -20,6 +21,10 @@ pub(crate) use qwen::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN};
 use anyhow::Result;
 use llguidance::api::TopLevelGrammar;
 
+use super::{
+    grammar::{specialize_strings, specialize_until_rules},
+    reply::ReplyFormat,
+};
 use crate::Tool;
 
 const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
@@ -37,6 +42,9 @@ const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     inkling::MESSAGE_MODEL,
     inkling::INVOKE,
     inkling::END_MESSAGE,
+    kimi_k3::OPEN,
+    kimi_k3::CLOSE,
+    kimi_k3::SEP,
 ];
 
 /// Identifies the detected tool call format so that the correct grammar
@@ -65,6 +73,15 @@ pub enum ToolCallFormat {
     Harmony,
     /// `<|message_model|>NAME<|content_invoke_tool_json|>{"name":"...","args":{...}}<|end_message|>`
     Inkling,
+    /// `<|open|>tools<|sep|><|open|>call tool="NAME" index="1"<|sep|>...<|close|>tools<|sep|>`
+    KimiK3,
+}
+
+impl ToolCallFormat {
+    /// Whether the format's reader splits the whole reply, so that it runs without tools too.
+    pub fn reads_whole_reply(self) -> bool {
+        reply_format(self).is_some()
+    }
 }
 
 /// A parser that can detect and extract tool calls from model output.
@@ -175,10 +192,31 @@ pub fn specialize_tool_call_grammar(grammar: &mut TopLevelGrammar, tok_trie: &to
         return;
     };
 
-    for token in REQUIRED_TOOL_CALL_CONTROL_TOKENS {
-        if tok_trie.get_special_token(token).is_some() {
-            *lark = lark.replace(&format!(r#""{token}""#), token);
-        }
+    let tokens = REQUIRED_TOOL_CALL_CONTROL_TOKENS
+        .iter()
+        .filter_map(|&token| {
+            let id = tok_trie.get_special_token(token)?;
+            let is_reference = token.starts_with('<') && token.ends_with('>');
+            Some((
+                token,
+                if is_reference {
+                    token.to_string()
+                } else {
+                    format!("<[{id}]>")
+                },
+            ))
+        })
+        .collect::<Vec<_>>();
+    if !tokens.is_empty() {
+        *lark = specialize_strings(&specialize_until_rules(lark, &tokens), &tokens);
+    }
+}
+
+/// The format of models whose replies are read whole; the others' calls are looked for in the text.
+pub(crate) fn reply_format(format: ToolCallFormat) -> Option<&'static ReplyFormat> {
+    match format {
+        ToolCallFormat::KimiK3 => Some(&kimi_k3::KIMI_K3),
+        _ => None,
     }
 }
 
@@ -224,7 +262,7 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
         ToolCallFormat::Atem => {
             strip_delimited_segments(message, "<atem:function_calls>", "</atem:function_calls>")
         }
-        ToolCallFormat::Harmony => message.to_string(),
+        ToolCallFormat::Harmony | ToolCallFormat::KimiK3 => message.to_string(),
         ToolCallFormat::Inkling => inkling::strip_calls(message),
     }
 }

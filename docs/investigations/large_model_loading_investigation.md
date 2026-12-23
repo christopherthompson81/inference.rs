@@ -572,3 +572,54 @@ Finding: V4-Flash-0731 and Vision-Exp hold a DSpark drafter there (`mtp.0.main_p
 `confidence_head`). A tiny model with those tensors loads, runs and converts as without them, and asking for MTP is
 refused with a message that names DSpark. V4-Flash-Base's two extra tensors equal the model's own in the 32 rows read
 of each, so using the model's own is right.
+
+## Run 70 - 2026-12-23 10:13
+
+Question: how do the models that ship an encoder instead of a template write reasoning, text and calls, and does anything
+published read their replies?
+
+Command: the encoders, guides and templates of the model repositories read by hand;
+`scripts/reply_format_reference.py` writes one set of 18 replies in each format and lets the reference read them.
+
+Finding:
+
+| model | calls | read by |
+|---|---|---|
+| Kimi K3 | XTML sections, `type` on each argument | vLLM's parser; the encoder has none |
+| DeepSeek V3.2 | DSML in `function_calls`, `string="true"` or JSON | its own `parse_message_from_completion_text` |
+| DeepSeek V4 | the same in `tool_calls` | its own |
+| MiniMax-Text-01 | `<function_call>` and a TypeScript block | nothing; the guide shows one call |
+| MiniMax-M1 | `<tool_calls>`, one JSON object a line | the parser in its guide |
+| MiniMax-M2 | `<invoke>` with `<parameter name=...>`, untyped text | vLLM's parser |
+| MiniMax-M3 | nested tags after a namespace token, untyped text | vLLM's parser |
+
+None of the seven is parsed here. Text-01 does not use M1's `<tool_calls>`, as was assumed. M2 and M3 fell to the search
+for Qwen's calls. DeepSeek's decoder is strict: it raises on any reply that is cut off, so replies cut by hand are
+given to it closed, and the open part must be missing from ours.
+
+Implication: seven formats of one shape: markers that switch between reasoning, text and calls. One reader over a table
+of markers, chosen by the template, instead of seven parsers; the formats found by searching text stay as they are.
+
+## Run 71 - 2026-12-23 10:22
+
+Question: does the reader split K3's replies as the reference does, in one piece and in every split, and can the
+grammar force K3's own calls?
+
+Command: `scripts/local_ci.sh --tests --filter='package(inference-protocol) | test(/^reply_formats_tiny::/)'`
+
+Finding: all 31 replies agree, at every split point and every chunk size. vLLM shows the piece of a marker that a reply
+was cut off in; ours drops it, and the script strips it from the golden. All 16 encoder-written replies come back
+from K3's template as they were written. The grammars take every written call, with the markers as text and as special
+tokens, with and without `strict`.
+
+A dead end: the tiny engine test stopped with "forced bytes: got ' '". The test tokenizer turns spaces into a character
+that none of its tokens holds, so the test drops that normalizer.
+
+Special tokens in required-call grammars were referenced by name. That only works for `<...>`: Mistral's
+`[TOOL_CALLS]` read as an optional rule nobody defined, so the grammar did not compile. Such tokens now go in by id.
+
+Broken by hand, tests fail each time: K3 not detected (4 tests), partial markers not held back (6), a cut marker shown
+(4), a call not due after the response (1), the schema not held through the reasoning (1), a read call not counted as
+the required one (1), `[TOOL_CALLS]` by name (1).
+
+Implication: the reader is ready for the other formats.

@@ -1,0 +1,535 @@
+//! Whole replies against the goldens of `scripts/reply_format_reference.py`: read at once and in every split, cut off
+//! anywhere, given back as history, and written under the grammar of a forced call.
+
+use std::sync::Arc;
+
+use either::Either;
+use indexmap::IndexMap;
+use llguidance::api::TopLevelGrammar;
+use serde_json::json;
+
+use super::{ToolCallFormat, ToolCallState, ToolChoice, specialize_tool_call_grammar};
+use crate::{
+    Tool,
+    chat_template::{ChatTemplateValue, apply_chat_template_to, template_tool_call_format},
+    request::MessageContent,
+};
+
+struct Model {
+    golden: &'static str,
+    format: ToolCallFormat,
+    /// The template that gives a call back to the model, from the workspace's `crates`.
+    template: Option<&'static str>,
+    /// The markup's own tokens; none of it may show in what a client gets.
+    tokens: &'static [&'static str],
+}
+
+const MODELS: &[Model] = &[Model {
+    golden: "kimi_k3",
+    format: ToolCallFormat::KimiK3,
+    template: Some("inference-models-deepseek/src/prompts/kimi_k3.jinja"),
+    tokens: &["<|open|>", "<|close|>", "<|sep|>"],
+}];
+
+#[derive(inference_json::FromJson)]
+struct Golden {
+    tools: Vec<Tool>,
+    replies: Vec<Reply>,
+}
+
+#[derive(Clone, inference_json::FromJson)]
+struct Reply {
+    name: String,
+    opened: String,
+    reply: String,
+    reasoning: String,
+    content: String,
+    calls: Vec<Call>,
+    written: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, inference_json::FromJson)]
+struct Call {
+    name: String,
+    arguments: String,
+}
+
+type Parts = (String, String, Vec<Call>);
+
+impl Reply {
+    fn parts(&self) -> Parts {
+        (
+            self.reasoning.clone(),
+            self.content.clone(),
+            self.calls.clone(),
+        )
+    }
+}
+
+fn crates_file(path: &str) -> String {
+    let path = format!("{}/../{path}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+fn golden(model: &Model) -> Golden {
+    let text = crates_file(&format!(
+        "inference-protocol/testdata/reply_goldens/{}.json",
+        model.golden
+    ));
+    let golden: Golden = serde_json::from_str(&text).unwrap();
+    assert!(!golden.replies.is_empty());
+    golden
+}
+
+fn state(model: &Model, choice: ToolChoice, tools: &[Tool], opened: &str) -> ToolCallState {
+    let mut state = ToolCallState::new(choice, Some(tools), Some(model.format)).unwrap();
+    state.seed_from_prompt(opened);
+    state
+}
+
+fn feed(state: &mut ToolCallState, bytes: &[u8]) {
+    state.observe_token(0, bytes);
+    state.observe_visible(bytes);
+}
+
+/// What a streaming client puts together from `chunks`.
+fn stream<'a>(mut state: ToolCallState, chunks: impl Iterator<Item = &'a [u8]>) -> Parts {
+    let (mut reasoning, mut content) = (String::new(), String::new());
+    for chunk in chunks {
+        feed(&mut state, chunk);
+        reasoning.extend(state.reasoning_delta());
+        let delta = state.content_delta();
+        let parsed = state
+            .parse_streaming(delta, "", None, false, false)
+            .unwrap();
+        assert!(parsed.tool_calls.is_empty() && !parsed.tool_use_still_possible);
+        content.extend(parsed.content);
+    }
+    state.finalize();
+    reasoning.extend(state.reasoning_delta());
+    let delta = state.content_delta();
+    let parsed = state.parse_streaming(delta, "", None, false, true).unwrap();
+    content.extend(parsed.content);
+    (reasoning, content, calls(parsed.tool_calls))
+}
+
+fn calls(responses: Vec<super::ToolCallResponse>) -> Vec<Call> {
+    responses
+        .into_iter()
+        .map(|call| Call {
+            name: call.function.name,
+            arguments: call.function.arguments,
+        })
+        .collect()
+}
+
+fn read_whole(mut state: ToolCallState, text: &str) -> Parts {
+    feed(&mut state, text.as_bytes());
+    state.finalize();
+    let parsed = state
+        .finalize_for_response(text, Some(String::new()), None, None)
+        .unwrap();
+    (
+        parsed.reasoning_content.unwrap_or_default(),
+        parsed.content.unwrap_or_default(),
+        calls(parsed.tool_calls),
+    )
+}
+
+fn each_reply(check: impl Fn(&Model, &[Tool], &Reply)) {
+    for model in MODELS {
+        let golden = golden(model);
+        for reply in &golden.replies {
+            check(model, &golden.tools, reply);
+        }
+    }
+}
+
+#[test]
+fn replies_read_as_the_reference_reads_them() {
+    each_reply(|model, tools, reply| {
+        let state = state(model, ToolChoice::Auto, tools, &reply.opened);
+        assert_eq!(
+            read_whole(state, &reply.reply),
+            reply.parts(),
+            "{}: {}",
+            model.golden,
+            reply.name
+        );
+    });
+}
+
+#[test]
+fn every_split_streams_the_same_reply() {
+    each_reply(|model, tools, reply| {
+        let bytes = reply.reply.as_bytes();
+        let label = format!("{}: {}", model.golden, reply.name);
+        let new_state = || state(model, ToolChoice::Auto, tools, &reply.opened);
+        for size in 1..=bytes.len() {
+            let streamed = stream(new_state(), bytes.chunks(size));
+            assert_eq!(streamed, reply.parts(), "{label}, {size} bytes at a time");
+            let (first, second) = bytes.split_at(size);
+            let streamed = stream(new_state(), [first, second].into_iter());
+            assert_eq!(streamed, reply.parts(), "{label}, split at {size}");
+        }
+    });
+}
+
+#[test]
+fn a_reply_cut_off_anywhere_shows_no_markup() {
+    each_reply(|model, tools, reply| {
+        let marked = |text: &str| {
+            let known = format!("{}{}", reply.reasoning, reply.content);
+            model
+                .tokens
+                .iter()
+                .any(|token| text.contains(token) && !known.contains(token))
+        };
+        let boundaries = reply.reply.char_indices().map(|(at, _)| at);
+        for end in boundaries {
+            let state = state(model, ToolChoice::Auto, tools, &reply.opened);
+            let (reasoning, content, calls) = read_whole(state, &reply.reply[..end]);
+            let label = format!("{}: {}, cut at {end}", model.golden, reply.name);
+            assert!(
+                !marked(&reasoning) && !marked(&content),
+                "{label}: {content}"
+            );
+            // the end may still be the start of a marker, which only shows once the rest is there
+            let is_start = |part: &str, whole: &str| {
+                whole.starts_with(part) || part.starts_with(whole) && end < reply.reply.len()
+            };
+            assert!(
+                is_start(&reasoning, &reply.reasoning),
+                "{label}: {reasoning}"
+            );
+            assert!(is_start(&content, &reply.content), "{label}: {content}");
+            assert!(reply.calls.starts_with(&calls), "{label}: {calls:?}");
+        }
+    });
+}
+
+#[test]
+fn replies_read_without_tools_or_with_calls_forbidden() {
+    each_reply(|model, tools, reply| {
+        let expected = (reply.reasoning.clone(), reply.content.clone(), Vec::new());
+        let forbidden = state(model, ToolChoice::None, tools, &reply.opened);
+        assert_eq!(
+            read_whole(forbidden, &reply.reply),
+            expected,
+            "{}",
+            reply.name
+        );
+        let mut without = ToolCallState::new(ToolChoice::Auto, None, Some(model.format)).unwrap();
+        without.seed_from_prompt(&reply.opened);
+        assert_eq!(
+            read_whole(without, &reply.reply),
+            expected,
+            "{}",
+            reply.name
+        );
+    });
+}
+
+#[test]
+fn a_reply_given_back_renders_as_the_model_wrote_it() {
+    for model in MODELS {
+        let Some(template) = model.template else {
+            continue;
+        };
+        let template = crates_file(template);
+        assert_eq!(template_tool_call_format(&template), Some(model.format));
+        let template = ChatTemplateValue(Either::Left(template));
+        let golden = golden(model);
+        let mut rendered_calls = 0;
+        for reply in golden.replies.iter().filter(|reply| reply.written) {
+            let read = read_whole(
+                state(model, ToolChoice::Auto, &golden.tools, &reply.opened),
+                &reply.reply,
+            );
+            rendered_calls += read.2.len();
+            let thinking = !read.0.is_empty();
+            let prompt = apply_chat_template_to(
+                conversation(read),
+                false,
+                Some(thinking),
+                None,
+                &template,
+                None,
+                None,
+                None,
+                golden.tools.clone(),
+            )
+            .unwrap();
+            let written = format!("{}{}", reply.opened, reply.reply);
+            assert!(
+                prompt.contains(&written),
+                "{}: {}\n{prompt}\n{written}",
+                model.golden,
+                reply.name
+            );
+        }
+        assert!(rendered_calls > 0);
+    }
+}
+
+fn conversation((reasoning, content, calls): Parts) -> Vec<IndexMap<String, MessageContent>> {
+    let text = |text: &str| Either::Left(text.to_string());
+    let mut reply = IndexMap::from([
+        ("role".to_string(), text("assistant")),
+        ("content".to_string(), text(&content)),
+    ]);
+    if !reasoning.is_empty() {
+        reply.insert("reasoning_content".to_string(), text(&reasoning));
+    }
+    if !calls.is_empty() {
+        let calls = calls
+            .into_iter()
+            .enumerate()
+            .map(|(index, call)| {
+                IndexMap::from([
+                    ("id".to_string(), json!(format!("call_{index}"))),
+                    ("type".to_string(), json!("function")),
+                    (
+                        "function".to_string(),
+                        json!({ "name": call.name, "arguments": call.arguments }),
+                    ),
+                ])
+            })
+            .collect();
+        reply.insert("tool_calls".to_string(), Either::Right(calls));
+    }
+    let user = IndexMap::from([
+        ("role".to_string(), text("user")),
+        ("content".to_string(), text("Go.")),
+    ]);
+    vec![user, reply]
+}
+
+struct ByteTokenizer(toktrie::TokTrie);
+
+impl toktrie::TokenizerEnv for ByteTokenizer {
+    fn tok_trie(&self) -> &toktrie::TokTrie {
+        &self.0
+    }
+
+    fn tokenize_bytes(&self, bytes: &[u8]) -> Vec<toktrie::TokenId> {
+        self.0.greedy_tokenize(bytes)
+    }
+
+    fn tokenize_is_canonical(&self) -> bool {
+        false
+    }
+}
+
+/// Bytes, an end token, and `tokens`, which tokenizers either mark special or not.
+struct Grammar {
+    tokens: &'static [&'static str],
+    special: bool,
+}
+
+const FIRST_TOKEN: u32 = 257;
+
+impl Grammar {
+    fn encode(&self, text: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        let mut rest = text;
+        while let Some(next) = rest.chars().next() {
+            let token = (FIRST_TOKEN..)
+                .zip(self.tokens)
+                .find(|(_, token)| rest.starts_with(**token));
+            let len = token.map_or(next.len_utf8(), |(_, token)| token.len());
+            match token {
+                Some((id, _)) => ids.push(id),
+                None => ids.extend(rest[..len].bytes().map(u32::from)),
+            }
+            rest = &rest[len..];
+        }
+        ids
+    }
+
+    /// How much of `text` a model may write under `grammar`, and whether it may end there.
+    fn accepts(&self, mut grammar: TopLevelGrammar, text: &str) -> (usize, usize, bool) {
+        let mut vocabulary = (0..=u8::MAX).map(|byte| vec![byte]).collect::<Vec<_>>();
+        vocabulary.push(b"\xff<eos>".to_vec());
+        for token in self.tokens {
+            let marker = toktrie::TokTrie::SPECIAL_TOKEN_MARKER;
+            let mut bytes = if self.special {
+                vec![marker]
+            } else {
+                Vec::new()
+            };
+            bytes.extend_from_slice(token.as_bytes());
+            vocabulary.push(bytes);
+        }
+        let size = u32::try_from(vocabulary.len()).unwrap();
+        let info = toktrie::TokRxInfo::new(size, FIRST_TOKEN - 1);
+        let env: toktrie::TokEnv =
+            Arc::new(ByteTokenizer(toktrie::TokTrie::from(&info, &vocabulary)));
+        let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+        specialize_tool_call_grammar(&mut grammar, factory.tok_env().tok_trie());
+        let parser = factory
+            .create_parser(grammar.clone())
+            .unwrap_or_else(|error| panic!("{error}\n{:?}", grammar.grammars[0].lark_grammar));
+        let mut matcher = llguidance::Matcher::new(Ok(parser));
+        let ids = self.encode(text);
+        let accepted = matcher.try_consume_tokens(&ids).unwrap();
+        (accepted, ids.len(), matcher.is_accepting().unwrap())
+    }
+}
+
+fn strict(tools: &[Tool]) -> Vec<Tool> {
+    let mut tools = tools.to_vec();
+    for tool in &mut tools {
+        tool.function.strict = Some(true);
+    }
+    tools
+}
+
+/// The reply before the model leaves its text to call a tool, and from there to the end of the calls.
+fn split_at_calls<'a>(reply: &'a Reply, model: &Model) -> (&'a str, &'a str) {
+    let mut before = 0;
+    for part in [&reply.reasoning, &reply.content] {
+        before += reply.reply[before..].find(part.as_str()).unwrap() + part.len();
+    }
+    let end = if model.format == ToolCallFormat::KimiK3 {
+        reply.reply.find("<|close|>message").unwrap()
+    } else {
+        reply.reply.len()
+    };
+    (&reply.reply[..before], &reply.reply[before..end])
+}
+
+#[test]
+fn a_required_call_is_forced_in_the_models_own_format() {
+    let is_written = |reply: &&Reply| reply.written && !reply.calls.is_empty();
+    for model in MODELS {
+        let golden = golden(model);
+        for reply in golden.replies.iter().filter(is_written) {
+            let (before, forced) = split_at_calls(reply, model);
+            for (tools, special) in [
+                (golden.tools.clone(), false),
+                (golden.tools.clone(), true),
+                (strict(&golden.tools), false),
+                (strict(&golden.tools), true),
+            ] {
+                let grammar = Grammar {
+                    tokens: model.tokens,
+                    special,
+                };
+                let mut state = state(model, ToolChoice::Required, &tools, &reply.opened);
+                feed(&mut state, before.as_bytes());
+                let required = state.maybe_force_required_grammar(9, 9, true).unwrap();
+                let label = format!("{}: {}: {forced}", model.golden, reply.name);
+                let (accepted, all, done) = grammar.accepts(required.clone(), forced);
+                assert_eq!((accepted, done), (all, true), "{label}");
+                let (accepted, all, _) = grammar.accepts(required, "<tool_call>\n{\"name\"");
+                assert!(accepted < all, "{label}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_opened_call_goes_on_in_the_models_own_format() {
+    let is_written = |reply: &&Reply| reply.written && !reply.calls.is_empty();
+    for model in MODELS {
+        let golden = golden(model);
+        let grammar = Grammar {
+            tokens: model.tokens,
+            special: false,
+        };
+        for reply in golden.replies.iter().filter(is_written) {
+            let (before, forced) = split_at_calls(reply, model);
+            let mut state = state(model, ToolChoice::Required, &golden.tools, &reply.opened);
+            feed(&mut state, before.as_bytes());
+            let mut boundaries = forced.char_indices().map(|(at, c)| at + c.len_utf8());
+            let mut fed = 0;
+            let (opened, continued) = loop {
+                let end = boundaries.next().expect("no grammar took over");
+                feed(&mut state, &forced.as_bytes()[fed..end]);
+                fed = end;
+                if let Some(grammar) = state.maybe_activate_continuation_grammar(None) {
+                    break (end, grammar);
+                }
+            };
+            state.mark_grammar_active(false);
+            let (accepted, all, done) = grammar.accepts(continued, &forced[opened..]);
+            assert_eq!((accepted, done), (all, true), "{}", reply.name);
+            assert!(state.required_tool_call_unsatisfied());
+            feed(&mut state, &forced.as_bytes()[fed..]);
+            assert!(!state.required_tool_call_unsatisfied(), "{}", reply.name);
+        }
+    }
+}
+
+#[test]
+fn a_named_tool_is_the_only_one_that_can_be_called() {
+    for model in MODELS {
+        let golden = golden(model);
+        let choice: ToolChoice =
+            serde_json::from_value(json!({ "type": "function", "name": "list_trips" })).unwrap();
+        let grammar = Grammar {
+            tokens: model.tokens,
+            special: false,
+        };
+        let is_only = |reply: &&Reply, name: &str| {
+            reply.written && reply.calls.len() == 1 && reply.calls[0].name == name
+        };
+        for (name, fits) in [("list_trips", true), ("get_weather", false)] {
+            let reply = golden.replies.iter().find(|r| is_only(r, name)).unwrap();
+            let (before, forced) = split_at_calls(reply, model);
+            let mut state = state(model, choice.clone(), &golden.tools, &reply.opened);
+            feed(&mut state, before.as_bytes());
+            let required = state.maybe_force_required_grammar(9, 9, true).unwrap();
+            let (accepted, all, _) = grammar.accepts(required, forced);
+            assert_eq!(accepted == all, fits, "{}: {name}", model.golden);
+        }
+    }
+}
+
+#[test]
+fn strict_arguments_follow_the_schema() {
+    for model in MODELS {
+        let golden = golden(model);
+        let reply = golden
+            .replies
+            .iter()
+            .find(|reply| reply.name == "several calls")
+            .unwrap();
+        let (before, forced) = split_at_calls(reply, model);
+        // `days` is an integer
+        let wrong = forced.replacen('3', "3.5", 1);
+        for (tools, fits) in [(golden.tools.clone(), true), (strict(&golden.tools), false)] {
+            let mut state = state(model, ToolChoice::Required, &tools, &reply.opened);
+            feed(&mut state, before.as_bytes());
+            let required = state.maybe_force_required_grammar(9, 9, true).unwrap();
+            let grammar = Grammar {
+                tokens: model.tokens,
+                special: false,
+            };
+            let (accepted, all, _) = grammar.accepts(required, &wrong);
+            assert_eq!(accepted == all, fits, "{}", model.golden);
+        }
+    }
+}
+
+// after its response K3 can only call a tool or end, and it may not end
+#[test]
+fn a_required_call_is_due_once_the_response_is_closed() {
+    let model = &MODELS[0];
+    let tools = golden(model).tools;
+    let opened = "<|open|>response<|sep|>";
+    let mut state = state(model, ToolChoice::Required, &tools, opened);
+    feed(&mut state, b"Hi.");
+    assert!(
+        state
+            .maybe_force_required_grammar(9_000, 10_000, false)
+            .is_none()
+    );
+    feed(&mut state, b"<|close|>response<|sep|>");
+    assert!(
+        state
+            .maybe_force_required_grammar(9_000, 10_000, false)
+            .is_some()
+    );
+}

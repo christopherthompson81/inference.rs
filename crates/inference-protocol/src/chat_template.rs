@@ -367,11 +367,13 @@ pub const ATEM_USER_REPLY: &str = " to=user<|message|>";
 const ATEM_GENERATION_PROMPT: &str = "<|start|>assistant";
 const ATEM_EFFORT_MARKER: &str = "Reasoning strength";
 
-fn template_tool_call_format(template: &str) -> Option<ToolCallFormat> {
+pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat> {
     if is_atem_tool_template(template) {
         Some(ToolCallFormat::Atem)
     } else if crate::reasoning_parsers::harmony::is_harmony_template(template) {
         Some(ToolCallFormat::Harmony)
+    } else if template.contains("<|open|>") && template.contains("<|sep|>") {
+        Some(ToolCallFormat::KimiK3)
     } else if template.contains("<|content_invoke_tool_json|>") {
         Some(ToolCallFormat::Inkling)
     } else if is_gemma4_tool_template(template) {
@@ -1265,6 +1267,7 @@ mod tests {
                 "<|start|>assistant to=tool<|message|><atem:function_calls><atem:invoke",
                 ToolCallFormat::Atem,
             ),
+            ("<|open|>tools<|sep|><|open|>call", ToolCallFormat::KimiK3),
             (
                 "<|message_model|>{{ fn.name }}<|content_invoke_tool_json|>",
                 ToolCallFormat::Inkling,

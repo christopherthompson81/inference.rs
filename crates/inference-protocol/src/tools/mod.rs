@@ -1,5 +1,8 @@
 pub(crate) mod grammar;
 pub(crate) mod parsers;
+pub(crate) mod reply;
+#[cfg(test)]
+mod reply_tests;
 mod request;
 mod response;
 pub mod state;

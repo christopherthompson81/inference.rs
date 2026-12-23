@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
 use super::{ToolCallFormat, ToolFormatParser};
-use crate::Tool;
+use crate::{Tool, tools::grammar::lark_string};
 
 static QWEN_FUNCTION_REGEX: OnceLock<Regex> = OnceLock::new();
 static QWEN_PARAMETER_REGEX: OnceLock<Regex> = OnceLock::new();
@@ -305,14 +305,6 @@ qwen_xml_generic_param: "<parameter=" /[a-zA-Z_][a-zA-Z0-9_]*/ ">" "\n"? xml_par
     } else {
         ""
     }
-}
-
-fn lark_string(value: &str) -> String {
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n");
-    format!("\"{escaped}\"")
 }
 
 #[cfg(test)]

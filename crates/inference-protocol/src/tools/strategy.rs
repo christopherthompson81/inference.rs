@@ -17,6 +17,12 @@ pub(crate) enum ToolCallBoundary {
 
 pub(crate) trait ToolCallStrategy: Send + Sync {
     fn observe_token(&mut self, token: u32, bytes: &[u8]);
+    /// Bytes of observed tokens that no stop string can take back any more.
+    fn observe_visible(&mut self, _bytes: &[u8]) {}
+    /// Whether the strategy finds the calls itself, so that no text is searched for other models' formats.
+    fn reads_whole_reply(&self) -> bool {
+        false
+    }
     /// Starts from what the prompt already opened of the reply.
     fn seed_from_prompt(&mut self, _prompt: &str) {}
     fn continuation_grammar(
@@ -28,7 +34,20 @@ pub(crate) trait ToolCallStrategy: Send + Sync {
     fn required_boundary(&self) -> ToolCallBoundary {
         ToolCallBoundary::ContinueCurrentMessage
     }
+    /// Whether the reply is where a required call has to go.
+    fn required_is_due(&self) -> bool {
+        false
+    }
     fn has_reasoning(&self) -> bool {
+        false
+    }
+    fn reasoning_tags(&self) -> Option<(&'static str, &'static str)> {
+        None
+    }
+    fn is_reasoning(&self) -> bool {
+        false
+    }
+    fn is_answering(&self) -> bool {
         false
     }
     fn finalize(&mut self) {}

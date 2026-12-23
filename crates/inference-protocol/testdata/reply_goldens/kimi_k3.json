@@ -1,0 +1,456 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "place": {
+       "type": "string"
+      },
+      "days": {
+       "type": "integer"
+      },
+      "exact": {
+       "type": "boolean"
+      },
+      "unit": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "write_file",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "text": {
+       "type": "string"
+      },
+      "options": {
+       "type": "object",
+       "properties": {
+        "mode": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "lines": {
+       "type": "array",
+       "items": {
+        "type": "integer"
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_trips",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  }
+ ],
+ "replies": [
+  {
+   "name": "a plain answer",
+   "opened": "><|open|>response<|sep|>",
+   "reply": "Hello there.<|close|>response<|sep|><|close|>message<|sep|>",
+   "reasoning": "",
+   "content": "Hello there.",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "an answer after reasoning",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "Short one.<|close|>think<|sep|><|open|>response<|sep|>Hello there.<|close|>response<|sep|><|close|>message<|sep|>",
+   "reasoning": "Short one.",
+   "content": "Hello there.",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "unicode",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c<|close|>think<|sep|><|open|>response<|sep|>\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c<|close|>response<|sep|><|close|>message<|sep|>",
+   "reasoning": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "content": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "lookalikes",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"<|close|>think<|sep|><|open|>response<|sep|>a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"<|close|>response<|sep|><|close|>message<|sep|>",
+   "reasoning": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "content": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "quotes and newlines",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n<|close|>think<|sep|><|open|>response<|sep|>He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n<|close|>response<|sep|><|close|>message<|sep|>",
+   "reasoning": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n",
+   "content": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "a call without text",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "I need it.<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "I need it.",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "a call after text",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "I need it.<|close|>think<|sep|><|open|>response<|sep|>Let me look.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "I need it.",
+   "content": "Let me look.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "a call without reasoning",
+   "opened": "><|open|>response<|sep|>",
+   "reply": "Let me look.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "",
+   "content": "Let me look.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "several calls",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "Three things.<|close|>think<|sep|><|open|>response<|sep|>One moment.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>3<|close|>argument<|sep|><|open|>argument key=\"exact\" type=\"boolean\"<|sep|>true<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"list_trips\" index=\"2\"<|sep|><|close|>call<|sep|><|open|>call tool=\"get_weather\" index=\"3\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Rome<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>-1<|close|>argument<|sep|><|open|>argument key=\"exact\" type=\"boolean\"<|sep|>false<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "Three things.",
+   "content": "One moment.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\", \"days\": 3, \"exact\": true}"
+    },
+    {
+     "name": "list_trips",
+     "arguments": "{}"
+    },
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Rome\", \"days\": -1, \"exact\": false}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "typed values",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>3<|close|>argument<|sep|><|open|>argument key=\"exact\" type=\"boolean\"<|sep|>true<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\", \"days\": 3, \"exact\": true}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "empty containers",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"write_file\" index=\"1\"<|sep|><|open|>argument key=\"path\" type=\"string\"<|sep|>a<|close|>argument<|sep|><|open|>argument key=\"options\" type=\"object\"<|sep|>{}<|close|>argument<|sep|><|open|>argument key=\"lines\" type=\"array\"<|sep|>[]<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a\", \"options\": {}, \"lines\": []}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "no arguments",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"list_trips\" index=\"1\"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "list_trips",
+     "arguments": "{}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "an empty string",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"write_file\" index=\"1\"<|sep|><|open|>argument key=\"path\" type=\"string\"<|sep|><|close|>argument<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|><|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"\", \"text\": \"\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "strings that look typed",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"write_file\" index=\"1\"<|sep|><|open|>argument key=\"path\" type=\"string\"<|sep|>null<|close|>argument<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>12<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"null\", \"text\": \"12\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "quotes in a string",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"write_file\" index=\"1\"<|sep|><|open|>argument key=\"path\" type=\"string\"<|sep|>a.txt<|close|>argument<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a.txt\", \"text\": \"He said \\\"hi\\\" \\\\ and\\n\\tleft.\\n\\n{\\\"a\\\": 1}\\n\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "lookalikes in a string",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"write_file\" index=\"1\"<|sep|><|open|>argument key=\"path\" type=\"string\"<|sep|>a <b><|close|>argument<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a <b>\", \"text\": \"a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\\\"x\\\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\\\"x\\\" index=\\\"1\\\"\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "unicode in a string",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"write_file\" index=\"1\"<|sep|><|open|>argument key=\"path\" type=\"string\"<|sep|>\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c<|close|>argument<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\", \"text\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "nested values",
+   "opened": "ep|><|open|>think<|sep|>",
+   "reply": "x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"write_file\" index=\"1\"<|sep|><|open|>argument key=\"path\" type=\"string\"<|sep|>a<|close|>argument<|sep|><|open|>argument key=\"options\" type=\"object\"<|sep|>{\"mode\": 420, \"tags\": [\"a\", \"b \\\"c\\\"\", \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"]}<|close|>argument<|sep|><|open|>argument key=\"lines\" type=\"array\"<|sep|>[3, 1, 2]<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a\", \"options\": {\"mode\": 420, \"tags\": [\"a\", \"b \\\"c\\\"\", \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"]}, \"lines\": [3, 1, 2]}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "reasoning that is cut off",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm, <b",
+   "reasoning": "Hm, <b",
+   "content": "",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the marker after the reasoning",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm.<|close|>think",
+   "reasoning": "Hm.",
+   "content": "",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off between the sections",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm.<|close|>think<|sep|>",
+   "reasoning": "Hm.",
+   "content": "",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the marker of the response",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm.<|close|>think<|sep|><|open|>respon",
+   "reasoning": "Hm.",
+   "content": "",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "a response that is cut off",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm.<|close|>think<|sep|><|open|>response<|sep|>Hi",
+   "reasoning": "Hm.",
+   "content": "Hi",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the marker after the response",
+   "opened": "<|open|>response<|sep|>",
+   "reply": "Hi.<|close|>res",
+   "reasoning": "",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the marker of the calls",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm.<|close|>think<|sep|><|open|>response<|sep|>Hi.<|close|>response<|sep|><|open|>too",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the first call",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm.<|close|>think<|sep|><|open|>response<|sep|>Hi.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the second call",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm.<|close|>think<|sep|><|open|>response<|sep|>Hi.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "cut off after the calls",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm.<|close|>think<|sep|><|open|>response<|sep|>Hi.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|close|>call<|sep|>",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "calls straight after the reasoning",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm.<|close|>think<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+   "reasoning": "Hm.",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "a value that is not the JSON it claims",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm.<|close|>think<|sep|><|open|>response<|sep|>Hi.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>3 or 4<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"days\": \"3 or 4\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "numbers and names as written",
+   "opened": "<|open|>think<|sep|>",
+   "reply": "Hm.<|close|>think<|sep|><|open|>response<|sep|>Hi.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"a &quot;b&quot; &amp;amp;\" type=\"null\"<|sep|>null<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"a \\\"b\\\" &amp;\": null}"
+    }
+   ],
+   "written": false
+  }
+ ]
+}

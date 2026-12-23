@@ -2,7 +2,8 @@ use anyhow::Result;
 use llguidance::api::TopLevelGrammar;
 
 use crate::tools::{
-    ToolCallFormat, ToolCallResponse, ToolCallingMatcher, ToolChoice,
+    ToolCallFormat, ToolCallResponse, ToolCallingMatcher, ToolChoice, parsers,
+    reply::ReplyToolCallStrategy,
     strategy::{
         AtemToolCallStrategy, HarmonyToolCallStrategy, TextToolCallStrategy, ToolCallStrategy,
     },
@@ -98,16 +99,17 @@ impl ToolCallState {
         preferred_format: Option<ToolCallFormat>,
     ) -> anyhow::Result<Self> {
         let matcher = ToolCallingMatcher::new_with_format(tool_choice, tools, preferred_format)?;
+        let callable = matcher.tools().filter(|_| matcher.allows_tool_call());
         let strategy: Box<dyn ToolCallStrategy> = match preferred_format {
             Some(ToolCallFormat::Harmony) => Box::<HarmonyToolCallStrategy>::default(),
-            Some(ToolCallFormat::Atem) => {
-                Box::new(AtemToolCallStrategy::new(if matcher.allows_tool_call() {
-                    matcher.tools()
-                } else {
-                    None
-                }))
-            }
-            _ => Box::new(TextToolCallStrategy::new(preferred_format)),
+            Some(ToolCallFormat::Atem) => Box::new(AtemToolCallStrategy::new(callable)),
+            _ => match preferred_format.and_then(parsers::reply_format) {
+                Some(format) => Box::new(ReplyToolCallStrategy::new(
+                    format,
+                    callable.unwrap_or_default(),
+                )),
+                None => Box::new(TextToolCallStrategy::new(preferred_format)),
+            },
         };
         Ok(Self {
             matcher,
@@ -119,6 +121,33 @@ impl ToolCallState {
 
     pub fn observe_token(&mut self, token: u32, bytes: &[u8]) {
         self.strategy.observe_token(token, bytes);
+    }
+
+    /// Bytes of observed tokens that no stop string can take back any more.
+    pub fn observe_visible(&mut self, bytes: &[u8]) {
+        self.strategy.observe_visible(bytes);
+        if self.strategy.reads_whole_reply() && self.strategy.has_tool_calls() {
+            self.obligation
+                .mark_satisfied(self.matcher.requires_tool_call());
+        }
+    }
+
+    /// Whether this state splits the whole reply itself, reasoning included.
+    pub fn reads_whole_reply(&self) -> bool {
+        self.strategy.reads_whole_reply()
+    }
+
+    /// The markers around the reasoning of a reply this state splits.
+    pub fn reasoning_tags(&self) -> Option<(&'static str, &'static str)> {
+        self.strategy.reasoning_tags()
+    }
+
+    pub fn is_reasoning(&self) -> bool {
+        self.strategy.is_reasoning()
+    }
+
+    pub fn is_answering(&self) -> bool {
+        self.strategy.is_answering()
     }
 
     pub fn requires_special_tokens(&self) -> bool {
@@ -183,6 +212,7 @@ impl ToolCallState {
         let requires_tool_call = self.matcher.requires_tool_call();
         if !self.obligation.unsatisfied(requires_tool_call)
             || (!force_now
+                && !self.strategy.required_is_due()
                 && !self
                     .obligation
                     .should_force(requires_tool_call, max_generation_len, remaining))
@@ -235,6 +265,9 @@ impl ToolCallState {
     }
 
     pub fn prefix_status(&self, message_prefix: &str) -> Result<(bool, bool)> {
+        if self.strategy.reads_whole_reply() {
+            return Ok((false, false));
+        }
         self.matcher.prefix_could_be_tool(message_prefix)
     }
 
