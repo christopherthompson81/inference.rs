@@ -34,9 +34,11 @@ Overrides apply on top of that base (the precedence summary above lists them hig
 
 GGUF models are a special case: the template embedded in GGUF metadata is used only when none of the sources above produced one.
 
-Kimi K3 and DeepSeek V3.2 publish a Python prompt encoder and no template. The engine has its own templates for them,
-which write the prompts those encoders write. They also replace the template a GGUF of these models embeds, and give way
-to a template in the model's files or in one of the flags above.
+Kimi K3, DeepSeek V3.2 and DeepSeek V4 publish a Python prompt encoder and no template. The engine has its own templates
+for them, which write the prompts those encoders write. They also replace the template a GGUF of these models embeds, and
+give way to a template in the model's files or in one of the flags above. DeepSeek V4 releases read the reasoning effort
+in two ways, which the engine tells apart by the text of `encoding/encoding_dsv4.py` (it never runs the file) or of the
+GGUF's template. When neither shows it, a request with an explicit `reasoning_effort` is refused and any other one works.
 
 If nothing is found, the engine logs `No chat template source found` and only raw completion prompts are accepted, not chat messages.
 

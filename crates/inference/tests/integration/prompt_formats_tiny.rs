@@ -155,3 +155,50 @@ async fn deepseek_v32_prompts_match_its_encoder() -> anyhow::Result<()> {
     publish_without_template(dir.path(), &DEEPSEEK_MARKERS)?;
     assert_matches(&load_hf_cpu(dir.path(), false).await?, "deepseek_v32").await
 }
+
+const FIRST_RELEASE: &str = "Reasoning Effort: Absolute maximum";
+const LATER_RELEASE: &str = "Reasoning Effort: Absolute maximum\nReasoning Effort: Beyond maximum";
+
+#[tokio::test]
+async fn deepseek_v4_prompts_match_the_encoder_of_each_release() -> anyhow::Result<()> {
+    let dir = crate::deepseek_v4_tiny::build_tiny_deepseek_v4(DSA_TOPK)?;
+    publish_without_template(dir.path(), &DEEPSEEK_MARKERS)?;
+    let encoder = dir.path().join(inference_nn::loaders::PROMPT_ENCODER_FILE);
+
+    // without the encoder the release is unknown: an effort is refused, and all else is the same in every release
+    let (with_effort, without): (Vec<_>, Vec<_>) = golden("deepseek_v4")?
+        .into_iter()
+        .partition(|case| case.get("reasoning_effort").is_some());
+    let model = load_hf_cpu(dir.path(), false).await?;
+    anyhow::ensure!(!with_effort.is_empty() && !without.is_empty());
+    let found = mismatches(&model, &without).await?;
+    anyhow::ensure!(found.is_empty(), "{}", found.join("\n"));
+    for case in &with_effort {
+        let error = render(&model, case).await.err().unwrap_or_default();
+        anyhow::ensure!(
+            error.contains("reasoning effort"),
+            "{}: `{error}`",
+            case["name"]
+        );
+    }
+
+    std::fs::create_dir(encoder.parent().expect("a file in a directory"))?;
+    for (source, name) in [
+        (FIRST_RELEASE, "deepseek_v4"),
+        (LATER_RELEASE, "deepseek_v4_later"),
+    ] {
+        std::fs::write(&encoder, source)?;
+        assert_matches(&load_hf_cpu(dir.path(), false).await?, name).await?;
+    }
+    std::fs::remove_file(&encoder)?;
+
+    // a GGUF has no encoder beside it, but the template it embeds writes the same effort prompts
+    for (source, name) in [
+        (FIRST_RELEASE, "deepseek_v4"),
+        (LATER_RELEASE, "deepseek_v4_later"),
+    ] {
+        let (_files, model) = load_gguf_embedding(dir.path(), source, "deepseek-v3").await?;
+        assert_matches(&model, name).await?;
+    }
+    Ok(())
+}
