@@ -1,0 +1,95 @@
+#version 450
+// HQQ bitpack on Vulkan, matching hqq_bitpack.cu:
+// - 1-bit: 8 u8 values -> 1 u8 (high bit first)
+// - 2-bit: 4 u8 values -> 1 u8 (high bits first)
+// - 3-bit: 10 u32 values -> 1 i32/u32 (bits 27..0, high bits first)
+// - 4-bit: 2 u8 values -> 1 u8 (high nibble first)
+// - 8-bit: copy
+// For 1/2/4/8-bit, output is written as uint32_t (4 consecutive packed bytes per thread).
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer InU32 { uint in_u32[]; };
+layout(std430, binding = 1) writeonly buffer OutU32 { uint out_u32[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint bits;
+    uint num_input_rows;
+    uint input_width;
+    uint total_out_words;
+} pc;
+
+uint read_byte(uint idx) {
+    uint word = in_u32[idx >> 2u];
+    return (word >> ((idx & 3u) * 8u)) & 0xffu;
+}
+
+uint pack_byte(uint tid, uint step) {
+    uint row = tid / pc.input_width;
+    uint col = tid % pc.input_width;
+    if (pc.bits == 1u) {
+        uint packed = 0u;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint r = row + i * step;
+            if (r < pc.num_input_rows) {
+                packed |= (read_byte(r * pc.input_width + col) & 0x1u) << (7u - i);
+            }
+        }
+        return packed;
+    } else if (pc.bits == 2u) {
+        uint packed = 0u;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint r = row + i * step;
+            if (r < pc.num_input_rows) {
+                packed |= (read_byte(r * pc.input_width + col) & 0x3u) << (6u - i * 2u);
+            }
+        }
+        return packed;
+    } else if (pc.bits == 4u) {
+        uint packed = 0u;
+        for (uint i = 0u; i < 2u; ++i) {
+            uint r = row + i * step;
+            if (r < pc.num_input_rows) {
+                packed |= (read_byte(r * pc.input_width + col) & 0xfu) << (4u - i * 4u);
+            }
+        }
+        return packed;
+    }
+    return read_byte(tid);
+}
+
+void main() {
+    uint w = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+    if (w >= pc.total_out_words) return;
+
+    if (pc.bits == 3u) {
+        uint step = pc.num_input_rows / 10u;
+        uint row = w / pc.input_width;
+        uint col = w % pc.input_width;
+        if (row >= step) return;
+        uint packed = 0u;
+        for (uint i = 0u; i < 10u; ++i) {
+            uint r = row + i * step;
+            if (r < pc.num_input_rows) {
+                packed |= (in_u32[r * pc.input_width + col] & 0x7u) << (27u - i * 3u);
+            }
+        }
+        out_u32[w] = packed;
+        return;
+    }
+
+    uint step = pc.num_input_rows;
+    if (pc.bits == 1u) step = pc.num_input_rows / 8u;
+    else if (pc.bits == 2u) step = pc.num_input_rows / 4u;
+    else if (pc.bits == 4u) step = pc.num_input_rows / 2u;
+
+    uint base = w * 4u;
+    uint out_word = 0u;
+    uint total_out_bytes = step * pc.input_width;
+    for (uint j = 0u; j < 4u; ++j) {
+        uint tid = base + j;
+        if (tid < total_out_bytes) {
+            out_word |= pack_byte(tid, step) << (j * 8u);
+        }
+    }
+    out_u32[w] = out_word;
+}
