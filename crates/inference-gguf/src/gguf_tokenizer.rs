@@ -3,6 +3,7 @@
 use std::{collections::HashMap, sync::atomic::Ordering};
 
 use crate::metadata::ContentMetadata;
+use crate::plamo_tokenizer::{PlamoRuns, PlamoToken, PlamoTokenKind, plamo_tokenizer};
 use ahash::AHashMap;
 use anyhow::Result;
 use inference_nn::utils::debug::DEBUG;
@@ -28,6 +29,8 @@ type BpeVocab = AHashMap<String, u32>;
 type BpeMerges = Vec<(String, String)>;
 
 const RWKV_TOKENIZER_MODEL: &str = "rwkv";
+const PLAMO2_TOKENIZER_MODEL: &str = "plamo2";
+const PLAMO3_TOKENIZER_MODEL: &str = "plamo3";
 const GPT2_REGEX: &str =
     "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
 // Llama 3's split, its long runs of whitespace cut into powers of two
@@ -71,6 +74,7 @@ const DEEPSEEK_V3_REGEXES: &[&str] = &[
 const GPT4O_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const TEKKEN_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const GGML_TOKEN_TYPE_NORMAL: i32 = 1;
+const GGML_TOKEN_TYPE_UNKNOWN: i32 = 2;
 const GGML_TOKEN_TYPE_CONTROL: i32 = 3;
 const GGML_TOKEN_TYPE_BYTE: i32 = 6;
 // Matched whole but decoded as text, as transformers and llama.cpp do (Ernie's digits, Qwen's think and tool tags)
@@ -320,6 +324,9 @@ pub fn convert_gguf_metadata_to_hf_tokenizer(
                 crate::rwkv_tokenizer::rwkv_world_tokenizer(&tokens)?,
                 TokenizerKind::GreedyTrie,
             )
+        }
+        PLAMO2_TOKENIZER_MODEL | PLAMO3_TOKENIZER_MODEL => {
+            (plamo(&props, &token_types, values)?, TokenizerKind::Unigram)
         }
         other => {
             anyhow::bail!("Tokenizer model `{other}` not supported.");
@@ -791,6 +798,41 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         }
     };
     Ok(spec)
+}
+
+fn plamo(p: &PropsGGUF, token_types: &[i32], values: &HashMap<String, Value>) -> Result<Tokenizer> {
+    let scores = p
+        .scores
+        .as_ref()
+        .filter(|scores| scores.len() == p.tokens.len() && token_types.len() == p.tokens.len())
+        .ok_or_else(|| anyhow::anyhow!("a PLaMo tokenizer needs a score and a type per token"))?;
+    let tokens = p
+        .tokens
+        .iter()
+        .zip(scores)
+        .zip(token_types)
+        .map(|((text, &score), &ty)| PlamoToken {
+            text: text.clone(),
+            score: f64::from(score),
+            kind: match ty {
+                GGML_TOKEN_TYPE_UNKNOWN => PlamoTokenKind::Unknown,
+                GGML_TOKEN_TYPE_BYTE => PlamoTokenKind::Byte,
+                GGML_TOKEN_TYPE_NORMAL => PlamoTokenKind::Normal,
+                _ => PlamoTokenKind::Control,
+            },
+        })
+        .collect::<Vec<_>>();
+    let threshold = |key: &str, default| {
+        values
+            .get(&format!("tokenizer.ggml.break_around_{key}_threshold"))
+            .and_then(|value| value.to_u32().ok())
+            .map_or(default, |value| value as usize)
+    };
+    let runs = (p.model == PLAMO3_TOKENIZER_MODEL).then(|| PlamoRuns {
+        spaces: threshold("consecutive_spaces", PlamoRuns::PLAMO3.spaces),
+        repeated: threshold("repeated_chars", PlamoRuns::PLAMO3.repeated),
+    });
+    plamo_tokenizer(&tokens, runs, p.bos.filter(|_| p.add_bos))
 }
 
 fn unigram_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {

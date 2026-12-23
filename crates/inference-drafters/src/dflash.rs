@@ -570,6 +570,7 @@ impl DFlashConfig {
                     mscale: field("mscale").unwrap_or(1.0) as f32,
                     mscale_all_dim: field("mscale_all_dim").unwrap_or(0.0) as f32,
                     attention_factor: field("attention_factor").map(|value| value as f32),
+                    truncate: true,
                 }))
             }
             _ => inference_tensor::bail!(
@@ -6720,6 +6721,7 @@ mod tests {
             mscale: 1.0,
             mscale_all_dim: 0.0,
             attention_factor: None,
+            truncate: true,
         }
     }
 

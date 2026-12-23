@@ -24,6 +24,7 @@ pub struct RopeParameters {
     pub attention_factor: Option<f32>,
     pub mscale: Option<f32>,
     pub mscale_all_dim: Option<f32>,
+    pub truncate: Option<bool>,
 }
 
 /// The config fields around a model's `RopeParameters`.
@@ -97,6 +98,7 @@ impl RopeParameters {
                     mscale,
                     mscale_all_dim,
                     attention_factor: params.attention_factor,
+                    truncate: params.truncate.unwrap_or(true),
                 }))
             }
             Some(other) => inference_tensor::bail!("RoPE type `{other}` is not supported"),

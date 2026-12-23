@@ -14,8 +14,8 @@ impl NormalModelLoader for JaisLoader {
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = JaisConfig::from_json(config)?;
         Ok(Box::new(JaisModel::new(
-            &cfg,
-            vb,
+            &cfg.decoder_spec()?,
+            cfg.weights(vb),
             false,
             normal_loading_metadata,
             attention_mechanism,

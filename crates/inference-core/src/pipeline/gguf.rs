@@ -14,8 +14,9 @@ use crate::gguf::{
     muse_glimmer_bindings::{TEMPORAL_PATCH_EMBED_SECOND, normalize_muse_glimmer_config},
     normal_bindings::build_normal_bindings,
     normal_config::{
-        normal_loader_hint_from_external_config, normalize_external_normal_config,
-        synthesize_normal_config, validate_normal_config_tensor_inventory,
+        add_metadata_fields, normal_loader_hint_from_external_config,
+        normalize_external_normal_config, synthesize_normal_config,
+        validate_normal_config_tensor_inventory,
     },
     normal_registry::{GgufDescriptor, RopePairing, resolve_native_adapter},
     qwen_multimodal_bindings::{
@@ -1291,6 +1292,7 @@ impl GGUFLoader {
                     descriptor.architecture,
                     &config,
                 )?;
+                let config = add_metadata_fields(&loader_type, config, archive.metadata())?;
                 validate_normal_config_tensor_inventory(&config, &tensor_names)?;
                 config
             }

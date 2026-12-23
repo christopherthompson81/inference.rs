@@ -112,6 +112,7 @@ impl Config {
             mscale: yarn.mscale.unwrap_or(1.),
             mscale_all_dim: yarn.mscale_all_dim.unwrap_or(0.),
             attention_factor: None,
+            truncate: true,
         }))
     }
 

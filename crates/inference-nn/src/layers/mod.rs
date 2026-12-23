@@ -2,6 +2,7 @@
 
 pub mod masker;
 pub mod utils;
+mod xielu;
 
 use std::{f32::consts::PI, ops::Mul, str::FromStr, sync::Arc};
 
@@ -25,6 +26,7 @@ use serde::Serialize;
 pub use crate::attention::Sdpa;
 pub use crate::layers::masker::{CausalMaskConfig, CausalMasker};
 pub use crate::layers::utils::repeat_kv;
+pub use crate::layers::xielu::XIelu;
 use crate::{
     amoe::{AnyMoeLoraTarget, AnyMoeTrainableLayer, MlpLayer},
     ops::SplitOp,
@@ -1717,11 +1719,13 @@ impl DeepSeekV2RotaryEmbedding {
         dim: usize,
         base: f32,
         max_position_embeddings: usize,
+        truncate: bool,
     ) -> (f32, f32) {
-        let low =
-            Self::yarn_find_correction_dim(low_rot, dim, base, max_position_embeddings).floor();
-        let high =
-            Self::yarn_find_correction_dim(high_rot, dim, base, max_position_embeddings).ceil();
+        let mut low = Self::yarn_find_correction_dim(low_rot, dim, base, max_position_embeddings);
+        let mut high = Self::yarn_find_correction_dim(high_rot, dim, base, max_position_embeddings);
+        if truncate {
+            (low, high) = (low.floor(), high.ceil());
+        }
         (low.max(0.), high.min(dim as f32 - 1.))
     }
 
@@ -1773,6 +1777,7 @@ impl DeepSeekV2RotaryEmbedding {
             cfg.qk_rope_head_dim,
             cfg.rope_theta,
             original_max_position_embeddings,
+            true,
         );
         let inv_freq_mask =
             (1. - Self::yarn_linear_ramp_mask(low, high, cfg.qk_rope_head_dim / 2, dev)?)?;
@@ -2064,6 +2069,8 @@ pub struct YarnRopeConfig {
     pub mscale: f32,
     pub mscale_all_dim: f32,
     pub attention_factor: Option<f32>,
+    /// The interpolated range's ends rounded out to whole frequencies, as YaRN's own code has them.
+    pub truncate: bool,
 }
 
 pub fn yarn_inv_freq_and_attention_factor(
@@ -2107,6 +2114,7 @@ pub fn yarn_inv_freq_and_attention_factor(
         cfg.head_dim,
         cfg.base,
         cfg.original_max_position_embeddings,
+        cfg.truncate,
     );
     let inv_freq_mask =
         (1. - DeepSeekV2RotaryEmbedding::yarn_linear_ramp_mask(low, high, freq_len, device)?)?;
@@ -3014,13 +3022,15 @@ impl Mlp {
         )
     }
 
-    /// As [`Mlp::new`], with the gate, up and down projections under the checkpoint's own names.
+    /// As [`Mlp::new_with_bias`], with the gate, up and down projections under the checkpoint's own names.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_named(
         vb: ShardedVarBuilder,
         hidden_size: usize,
         intermediate_size: usize,
         quantization_config: &Option<QuantizedConfig>,
         hidden_act: Activation,
+        bias: bool,
         names: crate::moe::ExpertProjNames,
         comm: &Arc<inference_quant::Comm>,
     ) -> Result<Self> {
@@ -3030,7 +3040,7 @@ impl Mlp {
             intermediate_size,
             quantization_config,
             hidden_act,
-            false,
+            bias,
             names,
             comm,
         )
@@ -3405,6 +3415,8 @@ pub struct PlainMlp {
     up: Arc<dyn QuantMethod>,
     down: Arc<dyn QuantMethod>,
     act: Activation,
+    /// In place of `act`.
+    xielu: Option<XIelu>,
     params: Vec<usize>,
 }
 
@@ -3440,8 +3452,14 @@ impl PlainMlp {
                 vb.pp(down.name),
             )?,
             act,
+            xielu: None,
             params: params.to_vec(),
         })
+    }
+
+    pub fn with_xielu(mut self, xielu: Option<XIelu>) -> Self {
+        self.xielu = xielu;
+        self
     }
 }
 
@@ -3449,7 +3467,11 @@ impl AnyMoeTrainableLayer for PlainMlp {}
 
 impl MlpLayer for PlainMlp {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        self.down.forward(&self.up.forward(xs)?.apply(&self.act)?)
+        let up = self.up.forward(xs)?;
+        self.down.forward(&match &self.xielu {
+            Some(xielu) => xielu.forward(&up)?,
+            None => up.apply(&self.act)?,
+        })
     }
     fn clone(&self) -> Box<dyn MlpLayer> {
         Box::new(Clone::clone(self))
@@ -3470,11 +3492,17 @@ impl MlpLayer for PlainMlp {
             up: added(&self.up, &deltas[0])?,
             down: added(&self.down, &deltas[1])?,
             act: self.act,
+            xielu: self.xielu,
             params: self.params.clone(),
         }))
     }
     fn dtype_device(&self) -> (DType, Device) {
         self.up.dtype_and_device()
+    }
+    fn add_residual(&self, uvb: &crate::utils::unvarbuilder::UnVarBuilder) {
+        if let Some(xielu) = &self.xielu {
+            xielu.add_residual(uvb);
+        }
     }
 }
 
@@ -3682,6 +3710,7 @@ mod tests {
                 mscale: 1.0,
                 mscale_all_dim: 0.0,
                 attention_factor: None,
+                truncate: true,
             },
             &device,
             sections,
@@ -3724,6 +3753,7 @@ mod tests {
                 mscale: 1.0,
                 mscale_all_dim: 0.0,
                 attention_factor: None,
+                truncate: true,
             },
             &device,
             vec![1, 1, 2],
@@ -3812,6 +3842,7 @@ mod tests {
                 mscale: 1.0,
                 mscale_all_dim: 0.0,
                 attention_factor: None,
+                truncate: true,
             },
             &device,
             vec![11, 11, 42],
@@ -3872,11 +3903,37 @@ mod tests {
                 mscale: 1.0,
                 mscale_all_dim: 0.0,
                 attention_factor: None,
+                truncate: true,
             },
             &Device::Cpu,
         )?;
         let expected = 1.0 + 0.1 * 4.0f32.ln();
         assert!((attention_factor - expected).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn untruncated_yarn_ramps_between_whole_frequencies() -> inference_tensor::Result<()> {
+        let third = |truncate| -> inference_tensor::Result<f32> {
+            let cfg = YarnRopeConfig {
+                base: 1_000_000.0,
+                head_dim: 32,
+                max_position_embeddings: 4096,
+                original_max_position_embeddings: 512,
+                factor: 8.0,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                mscale: 1.0,
+                mscale_all_dim: 0.0,
+                attention_factor: None,
+                truncate,
+            };
+            let (inv_freq, _) = yarn_inv_freq_and_attention_factor(&cfg, &Device::Cpu)?;
+            inv_freq.get(2)?.to_scalar::<f32>()
+        };
+        // the ramp runs from 1.083 to 5.096, or from 1 to 6
+        assert!((third(false)? - 0.142_259_7).abs() < 1e-6);
+        assert!((third(true)? - 0.146_708_1).abs() < 1e-6);
         Ok(())
     }
 }

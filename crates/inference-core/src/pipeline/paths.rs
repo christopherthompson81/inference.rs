@@ -523,6 +523,9 @@ fn native_or_hf_tokenizer(repo: &RepoFiles<'_>) -> Result<PathBuf> {
             repo.get(super::tokenizer::BPE_MERGES)?;
             repo.get("tokenizer_config.json")?;
         }
+        if native == inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE {
+            repo.get("tokenizer_config.json")?;
+        }
         return Ok(tokenizer);
     }
     repo.get("tokenizer.json")

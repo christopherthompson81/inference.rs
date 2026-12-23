@@ -267,7 +267,7 @@ def write_checkpoint(out, config, tensors):
     return out
 
 
-def convert(llama, checkpoint, pre, out):
+def convert(llama, checkpoint, pre, out, outtype="bf16"):
     sys.path[:0] = [str(llama), str(llama / "gguf-py")]
     import convert_hf_to_gguf
     from conversion.base import TextModel
@@ -275,7 +275,7 @@ def convert(llama, checkpoint, pre, out):
 
     TextModel.get_vocab_base_pre = lambda self, tokenizer: pre
     DeepseekV32Model.set_vocab = TextModel._set_vocab_gpt2
-    sys.argv = ["convert_hf_to_gguf.py", str(checkpoint), "--outtype", "bf16", "--outfile", str(out)]
+    sys.argv = ["convert_hf_to_gguf.py", str(checkpoint), "--no-lazy", "--outtype", outtype, "--outfile", str(out)]
     convert_hf_to_gguf.main()
 
 

@@ -376,6 +376,44 @@ impl QuantizedExpertKeys {
 
 pub type UqffExpertKeys = QuantizedExpertKeys;
 
+/// How a checkpoint stores a weight, when not as `[out, in]` with the heads in the model's order.
+#[derive(Clone, Copy, Debug)]
+pub enum StoredLayout {
+    /// `[in, out]`, as GPT-2's `Conv1D` keeps its weights.
+    Transposed,
+    /// Along `dim`, `repeats` runs of `groups` heads: head `r * groups + g` reads as head `g * repeats + r`.
+    TiledHeads {
+        dim: usize,
+        repeats: usize,
+        groups: usize,
+    },
+    /// Less this, which the module adds (PLaMo's norms).
+    Offset(f64),
+}
+
+impl StoredLayout {
+    fn read(self, stored: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Transposed => stored.t(),
+            Self::Offset(offset) => stored + offset,
+            Self::TiledHeads {
+                dim,
+                repeats,
+                groups,
+            } => {
+                let dims = stored.dims();
+                let mut split = dims[..dim].to_vec();
+                split.extend([repeats, groups, dims[dim] / (repeats * groups)]);
+                split.extend(&dims[dim + 1..]);
+                stored
+                    .reshape(split)?
+                    .transpose(dim, dim + 1)?
+                    .reshape(dims)
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ShardedVarBuilder {
     base: VarBuilderArgs<'static, ShardedSafeTensors>,
@@ -386,6 +424,7 @@ pub struct ShardedVarBuilder {
     lora_registry: Option<Arc<crate::LoraLayerRegistry>>,
     embeddings_on_host: bool,
     moe_expert_cache: Option<usize>,
+    stored_layouts: Arc<[(&'static str, StoredLayout)]>,
 }
 
 impl ShardedVarBuilder {
@@ -399,6 +438,7 @@ impl ShardedVarBuilder {
             lora_registry: None,
             embeddings_on_host: false,
             moe_expert_cache: None,
+            stored_layouts: Arc::default(),
         }
     }
 
@@ -420,6 +460,24 @@ impl ShardedVarBuilder {
 
     pub fn moe_expert_cache(&self) -> Option<usize> {
         self.moe_expert_cache
+    }
+
+    /// Weights of the modules with these names (`q_proj`) are rearranged from the layout the checkpoint has them in.
+    pub fn with_stored_layouts(mut self, layouts: &[(&'static str, StoredLayout)]) -> Self {
+        self.stored_layouts = layouts.into();
+        self
+    }
+
+    fn stored_layout(&self, name: &str) -> Option<StoredLayout> {
+        // a GGUF's converter, or the model that wrote a UQFF, already read them
+        if self.stored_layouts.is_empty() || self.weight_source.is_some() {
+            return None;
+        }
+        let name = crate::safetensors::full_tensor_name(self, name);
+        let module = name.strip_suffix(".weight")?.rsplit('.').next()?;
+        self.stored_layouts
+            .iter()
+            .find_map(|(stored, layout)| (*stored == module).then_some(*layout))
     }
 
     pub(crate) fn with_shapes(mut self, shapes: HashMap<String, Vec<usize>>) -> Self {
@@ -463,6 +521,7 @@ impl ShardedVarBuilder {
             lora_registry: self.lora_registry.clone(),
             embeddings_on_host: self.embeddings_on_host,
             moe_expert_cache: self.moe_expert_cache,
+            stored_layouts: self.stored_layouts.clone(),
         }
     }
 
@@ -521,12 +580,12 @@ impl ShardedVarBuilder {
         name: &str,
         hints: <ShardedSafeTensors as Backend>::Hints,
     ) -> Result<Tensor> {
-        self.base.get_with_hints(s, name, hints)
+        self.get_with_hints_dtype(s, name, hints, self.dtype())
     }
 
     /// Retrieve the tensor associated with the given name at the current path.
     pub fn get<S: Into<Shape>>(&self, s: S, name: &str) -> Result<Tensor> {
-        self.base.get(s, name)
+        self.get_with_hints(s, name, Default::default())
     }
 
     /// Retrieve the tensor associated with the given name at the current path.
@@ -547,7 +606,23 @@ impl ShardedVarBuilder {
         hints: <ShardedSafeTensors as Backend>::Hints,
         dtype: DType,
     ) -> Result<Tensor> {
-        self.base.get_with_hints_dtype(s, name, hints, dtype)
+        let Some(layout) = self.stored_layout(name) else {
+            return self.base.get_with_hints_dtype(s, name, hints, dtype);
+        };
+        let expected = s.into();
+        let weight = layout.read(&self.base.get_unchecked_dtype(name, dtype)?)?;
+        let weight = hints.apply_to(&weight)?.contiguous()?;
+        if weight.shape() != &expected {
+            return Err(inference_tensor::Error::UnexpectedShape {
+                msg: format!(
+                    "shape mismatch for {}",
+                    crate::safetensors::full_tensor_name(self, name)
+                ),
+                expected,
+                got: weight.shape().clone(),
+            });
+        }
+        Ok(weight)
     }
 
     /// Set the device of the VarBuilder.
@@ -640,6 +715,68 @@ mod tests {
             vb.weight_source()
                 .is_some_and(|source| source.contains("model.weight"))
         );
+    }
+
+    #[test]
+    fn transposed_modules_read_as_linear_weights() -> Result<()> {
+        let stored = Tensor::arange(0f32, 6., &Device::Cpu)?.reshape((2, 3))?;
+        let backend = HashMap::from([
+            ("h.0.c_fc.weight".to_string(), stored.clone()),
+            ("h.0.ln.weight".to_string(), stored),
+        ]);
+        let vb = ShardedSafeTensors::wrap(backend, DType::F32, Device::Cpu)
+            .with_stored_layouts(&[("c_fc", StoredLayout::Transposed)]);
+        let layer = vb.pp("h").pp(0);
+        let second = Shard::Offset {
+            dim: 0,
+            offset: 1,
+            len: 2,
+        };
+        let weight = layer
+            .pp("c_fc")
+            .get_with_hints((2, 2), "weight", second)?
+            .to_vec2::<f32>()?;
+        assert_eq!(weight, [[1., 4.], [2., 5.]]);
+        assert!(layer.pp("c_fc").get((2, 3), "weight").is_err());
+        assert_eq!(layer.pp("ln").get((2, 3), "weight")?.dims(), [2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_heads_read_as_groups() -> Result<()> {
+        // three runs of two one-wide heads
+        let stored = Tensor::arange(0f32, 6., &Device::Cpu)?;
+        let layout = |dim| StoredLayout::TiledHeads {
+            dim,
+            repeats: 3,
+            groups: 2,
+        };
+        let rows = layout(0).read(&stored.reshape((6, 1))?)?;
+        let columns = layout(1).read(&stored.reshape((1, 6))?)?;
+        for weight in [rows, columns] {
+            assert_eq!(
+                weight.flatten_all()?.to_vec1::<f32>()?,
+                [0., 2., 4., 1., 3., 5.]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_norm_offset_is_added_to_that_norm_alone() -> Result<()> {
+        let stored = Tensor::new(&[0.5f32, -0.25], &Device::Cpu)?;
+        let backend = HashMap::from([
+            ("layers.0.q_norm.weight".to_string(), stored.clone()),
+            ("norm.weight".to_string(), stored),
+        ]);
+        let vb = ShardedSafeTensors::wrap(backend, DType::F32, Device::Cpu)
+            .with_stored_layouts(&[("norm", StoredLayout::Offset(1.0))]);
+        let read = |vb: ShardedVarBuilder| vb.get(2, "weight")?.to_vec1::<f32>();
+        assert_eq!(read(vb.pp("norm"))?, [1.5, 0.75]);
+        assert_eq!(read(vb.pp("layers").pp(0).pp("q_norm"))?, [0.5, -0.25]);
+        let converted = vb.with_weight_source(Arc::new(TestWeightSource));
+        assert_eq!(read(converted.pp("norm"))?, [0.5, -0.25]);
+        Ok(())
     }
 
     #[test]

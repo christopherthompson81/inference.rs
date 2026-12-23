@@ -3,7 +3,6 @@
 #![allow(clippy::duplicate_mod)]
 
 mod afmoe_tiny;
-mod apertus_tiny;
 mod audio_clips;
 mod audio_flamingo3_tiny;
 mod bailing_moe_tiny;
@@ -57,7 +56,6 @@ mod inkling2_dflash2;
 mod inkling2_tiny;
 mod internlm_tiny;
 mod internvl_tiny;
-mod jais_tiny;
 mod janus_pro_tiny;
 mod jina_v5_tiny;
 mod k2_horizon_tiny;
@@ -91,7 +89,6 @@ mod mistral4_vl_tiny;
 mod model_matrix;
 mod muse_glimmer_tiny;
 mod muse_spark_tiny;
-mod nanbeige_tiny;
 mod nemotron3_diarization_tiny;
 mod nemotron_h_tiny;
 mod nemotron_omni_tiny;
@@ -100,7 +97,6 @@ mod paddleocr_vl;
 mod paddleocr_vl_tiny;
 mod parakeet_tiny;
 mod phi4_vision_tiny;
-mod plamo_tiny;
 mod prompt_formats_tiny;
 mod published_tiny;
 mod qwen2_5_omni_tiny;

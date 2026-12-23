@@ -8,8 +8,8 @@ use inference_tensor::quantized::gguf_file::Value as GgufValue;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use std::{collections::HashMap, error::Error, fmt, num::TryFromIntError};
 
-// llama.cpp's converter folds Falcon-H1's muP multipliers into the weights, so a checkpoint's config beside its GGUF
-// must not apply them again
+// llama.cpp's converter folds these muP multipliers into the weights, so a checkpoint's config beside its GGUF must not
+// apply them again
 const FALCON_H1_FOLDED_MULTIPLIERS: [&str; 9] = [
     "embedding_multiplier",
     "lm_head_multiplier",
@@ -20,6 +20,13 @@ const FALCON_H1_FOLDED_MULTIPLIERS: [&str; 9] = [
     "ssm_out_multiplier",
     "ssm_multipliers",
     "mlp_multipliers",
+];
+const JAIS_FOLDED_MULTIPLIERS: [&str; 5] = [
+    "mup_embeddings_scale",
+    "embeddings_scale",
+    "mup_output_alpha",
+    "mup_width_scale",
+    "width_scale",
 ];
 const DEFAULT_ROPE_THETA: f64 = 10_000.0;
 const GEMMA2_27B_LAYER_COUNT: usize = 46;
@@ -361,7 +368,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Plamo,
-        build: build_dense_rms,
+        build: build_plamo,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Plamo2,
@@ -373,7 +380,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Jais,
-        build: build_dense_rms,
+        build: build_jais,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Beam,
@@ -499,10 +506,13 @@ pub fn normalize_external_normal_config(
         ) {
             text_config.insert(GDN_V_HEAD_LAYOUT_CONFIG_KEY.to_string(), json!("tiled"));
         }
-        if architecture == CanonicalGgufArchitecture::FalconH1 {
-            for key in FALCON_H1_FOLDED_MULTIPLIERS {
-                text_config.remove(key);
-            }
+        let folded: &[&str] = match architecture {
+            CanonicalGgufArchitecture::FalconH1 => &FALCON_H1_FOLDED_MULTIPLIERS,
+            CanonicalGgufArchitecture::Jais => &JAIS_FOLDED_MULTIPLIERS,
+            _ => &[],
+        };
+        for key in folded {
+            text_config.remove(*key);
         }
         text_config.insert(
             "architectures".to_string(),
@@ -1661,6 +1671,20 @@ fn build_arcee(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(config))
 }
 
+// the converter multiplies the muP scales into the embeddings and the head
+fn build_jais(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    // ALiBi in place of RoPE
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let mut config = fields.rms_json();
+    config.remove("rms_norm_eps");
+    config.insert("layer_norm_eps".into(), json!(fields.norm_epsilon));
+    config.insert("mup_scale_qk_dot_by_d".into(), json!(true));
+    if let Some(bias) = metadata.optional_f64("attention.max_alibi_bias")? {
+        config.insert("max_alibi_bias".into(), json!(bias));
+    }
+    Ok(JsonValue::Object(config))
+}
+
 fn build_jais2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     reject_unsupported_rope_scaling(metadata, "Jais 2")?;
     let fields = StandardFields::read(metadata, None)?;
@@ -1674,17 +1698,45 @@ fn build_jais2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_apertus(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     let mut config = fields.rms_json();
-    for (gguf_key, cfg_key) in [
-        ("xielu.alpha_n", "xielu_alpha_n"),
-        ("xielu.alpha_p", "xielu_alpha_p"),
-        ("xielu.beta", "xielu_beta"),
-        ("xielu.eps", "xielu_eps"),
-    ] {
-        if let Some(vals) = metadata.optional_raw_f64_values(gguf_key)? {
-            config.insert(cfg_key.into(), json!(vals));
-        }
-    }
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    insert_xielu(&mut config, metadata.metadata)?;
     Ok(JsonValue::Object(config))
+}
+
+const XIELU_FIELDS: [(&str, &str); 4] = [
+    ("xielu.alpha_n", "xielu_alpha_n"),
+    ("xielu.alpha_p", "xielu_alpha_p"),
+    ("xielu.beta", "xielu_beta"),
+    ("xielu.eps", "xielu_eps"),
+];
+
+fn insert_xielu(
+    config: &mut JsonMap<String, JsonValue>,
+    metadata: &HashMap<String, GgufValue>,
+) -> SynthesisResult<()> {
+    for (gguf_key, config_key) in XIELU_FIELDS {
+        let values = metadata.get(gguf_key).and_then(values_f64).ok_or_else(|| {
+            NormalConfigSynthesisError::new(format!(
+                "GGUF metadata `{gguf_key}` must hold a number for each layer"
+            ))
+        })?;
+        config.insert(config_key.into(), json!(values));
+    }
+    Ok(())
+}
+
+/// An external config with what only the GGUF's metadata holds: Apertus's activations, tensors in its checkpoint.
+pub fn add_metadata_fields(
+    loader: &NormalLoaderType,
+    config: String,
+    metadata: &HashMap<String, GgufValue>,
+) -> anyhow::Result<String> {
+    if !matches!(loader, NormalLoaderType::Apertus) {
+        return Ok(config);
+    }
+    let mut fields: JsonMap<String, JsonValue> = serde_json::from_str(&config)?;
+    insert_xielu(&mut fields, metadata)?;
+    Ok(serde_json::to_string(&fields)?)
 }
 
 fn build_nanbeige(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -1700,18 +1752,50 @@ fn build_nanbeige(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(config))
 }
 
+// llama.cpp's converter writes no base
+fn build_plamo(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    reject_unsupported_rope_scaling(metadata, "PLaMo")?;
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    Ok(JsonValue::Object(fields.rms_json()))
+}
+
 fn build_plamo3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     let mut config = fields.rms_json();
     config.insert("head_dim".into(), json!(fields.head_dim));
-    if let Some(swa) = metadata.optional_usize("attention.sliding_window")? {
-        config.insert("sliding_window".into(), json!(swa));
+    let window = metadata
+        .optional_usize("attention.sliding_window")?
+        .filter(|&window| window > 0);
+    let full_layer_period = match window {
+        Some(window) => {
+            config.insert("window_size".into(), json!(window));
+            metadata.optional_usize("attention.sliding_window_pattern")?
+        }
+        None => Some(1),
+    };
+    if let Some(period) = full_layer_period {
+        config.insert("sliding_window_pattern".into(), json!(period));
     }
-    if let Some(pat) = metadata.optional_usize("attention.sliding_window_pattern")? {
-        config.insert("sliding_window_pattern".into(), json!(pat));
+    if let Some(theta) = metadata.optional_f64("rope.freq_base_swa")? {
+        config.insert("rope_local_theta".into(), json!(theta));
     }
-    if let Some(local_theta) = metadata.optional_f64("rope.freq_base_swa")? {
-        config.insert("local_rope_theta".into(), json!(local_theta));
+    match metadata.optional_string("rope.scaling.type")? {
+        None | Some("none") => {}
+        Some("yarn") => {
+            config.insert(
+                "rope_scaling_factor".into(),
+                json!(metadata.required_f64("rope.scaling.factor")?),
+            );
+            config.insert(
+                "initial_context_length".into(),
+                json!(metadata.required_usize("rope.scaling.original_context_length")?),
+            );
+        }
+        Some(other) => {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "PLaMo 3 does not implement GGUF RoPE scaling type `{other}`"
+            )));
+        }
     }
     Ok(JsonValue::Object(config))
 }
@@ -5042,6 +5126,7 @@ fn linear_or_yarn_scaling(metadata: &MetadataView<'_>, family: &str) -> Synthesi
             "beta_fast": metadata.optional_f64("rope.scaling.yarn_beta_fast")?,
             "beta_slow": metadata.optional_f64("rope.scaling.yarn_beta_slow")?,
             "attention_factor": metadata.optional_f64("rope.scaling.yarn_attn_factor")?,
+            "truncate": metadata.optional_bool("rope.scaling.yarn_truncate")?,
         })),
         Some(scaling_type) => Err(NormalConfigSynthesisError::new(format!(
             "{family} does not implement GGUF RoPE scaling type `{scaling_type}`"
@@ -5466,6 +5551,12 @@ mod tests {
             "blk.0.ffn_gate.weight".to_string(),
         ];
 
+        if matches!(loader, NormalLoaderType::Apertus) {
+            for (key, _) in XIELU_FIELDS {
+                let values = vec![GgufValue::F32(0.5); LAYER_COUNT];
+                metadata.insert(key.to_string(), GgufValue::Array(values));
+            }
+        }
         if is_moe(loader) {
             insert_u32(&mut metadata, architecture, "expert_count", 8);
             insert_u32(&mut metadata, architecture, "expert_used_count", 2);

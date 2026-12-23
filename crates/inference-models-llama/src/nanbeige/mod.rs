@@ -1,30 +1,21 @@
-//! Nanbeige 4.2 (`NanbeigeForCausalLM`): looped Llama stack where `num_loops` passes
-//! reuse the physical layer weights while giving every logical layer its own KV cache slot.
+//! Nanbeige 4.2 (`NanbeigeForCausalLM`): a Llama stack run `num_loops` times, each pass with K/V of its own.
 
-use std::sync::Arc;
-
-use inference_quant::{QuantMethod, QuantizedConfig, ShardedVarBuilder, linear_no_bias};
-use inference_tensor::{DType, Device, Module, Result, Tensor, nn::Embedding};
+use inference_quant::QuantizedConfig;
+use serde::Serialize;
 
 use crate::{
-    amoe::AnyMoeBaseModelMixin,
-    attention::{AttentionMask, Sdpa, SdpaParams},
-    device_map::DeviceMapper,
-    kv_cache::{EitherCache, NormalCache},
-    layers::{Activation, RmsNorm, RotaryEmbedding},
-    model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
-    paged_attention::{AttentionImplementation, KvCacheLayout, ModelConfigMetadata},
+    decoder::{DecoderSpec, LayerLoops, RopeParameters, RopeShape},
+    layers::Activation,
     serde_default_fn,
-    speculative::SpeculativeTargetMixin,
 };
 
 serde_default_fn!(f64, default_rms_norm_eps, 1e-6);
 serde_default_fn!(f32, default_rope_theta, 10_000.0);
 serde_default_fn!(usize, default_max_pos, 32_768);
 serde_default_fn!(usize, default_num_loops, 1);
-serde_default_fn!(bool, default_false, false);
+serde_default_fn!(Activation, default_hidden_act, Activation::Silu);
 
-#[derive(Debug, Clone, inference_json::FromJson)]
+#[derive(Debug, Clone, Serialize, inference_json::FromJson)]
 pub struct NanbeigeConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,
@@ -42,15 +33,24 @@ pub struct NanbeigeConfig {
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f32,
     #[serde(default)]
+    pub rope_scaling: Option<RopeParameters>,
+    #[serde(default)]
+    pub attention_bias: bool,
+    #[serde(default = "default_hidden_act")]
     pub hidden_act: Activation,
     #[serde(default = "default_num_loops")]
     pub num_loops: usize,
-    #[serde(default = "default_false")]
+    #[serde(default)]
     pub skip_loop_final_norm: bool,
-    #[serde(default = "default_false")]
+    #[serde(default)]
     pub tie_word_embeddings: bool,
     #[serde(default)]
     pub quantization_config: Option<QuantizedConfig>,
+    // switches of the published code that no published checkpoint sets
+    #[serde(default)]
+    pub enable_double_loop_split: bool,
+    #[serde(default)]
+    pub loop_share_kv: bool,
 }
 
 impl NanbeigeConfig {
@@ -63,255 +63,46 @@ impl NanbeigeConfig {
             .unwrap_or(self.hidden_size / self.num_attention_heads)
     }
 
-    pub fn logical_layers(&self) -> usize {
-        self.num_hidden_layers * self.num_loops.max(1)
+    pub fn loops(&self) -> LayerLoops {
+        LayerLoops {
+            count: self.num_loops.max(1),
+            norm_each: !self.skip_loop_final_norm,
+        }
     }
-}
 
-struct NanbeigeLayer {
-    input_layernorm: RmsNorm,
-    post_attention_layernorm: RmsNorm,
-    q_proj: Arc<dyn QuantMethod>,
-    k_proj: Arc<dyn QuantMethod>,
-    v_proj: Arc<dyn QuantMethod>,
-    o_proj: Arc<dyn QuantMethod>,
-    gate_proj: Arc<dyn QuantMethod>,
-    up_proj: Arc<dyn QuantMethod>,
-    down_proj: Arc<dyn QuantMethod>,
-    rotary_emb: Arc<RotaryEmbedding>,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    sdpa_params: SdpaParams,
-    act: Activation,
-}
-
-impl NanbeigeLayer {
-    #[allow(clippy::cast_precision_loss)]
-    fn load(
-        cfg: &NanbeigeConfig,
-        vb: ShardedVarBuilder,
-        rotary_emb: Arc<RotaryEmbedding>,
-    ) -> Result<Self> {
-        let h = cfg.hidden_size;
-        let head_dim = cfg.head_dim();
-        let kv_heads = cfg.kv_heads();
-        let q_dim = cfg.num_attention_heads * head_dim;
-        let kv_dim = kv_heads * head_dim;
-        let qcfg = &cfg.quantization_config;
-        let attn = vb.pp("self_attn");
-        let mlp = vb.pp("mlp");
-        Ok(Self {
-            input_layernorm: RmsNorm::new(h, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
-            post_attention_layernorm: RmsNorm::new(
-                h,
-                cfg.rms_norm_eps,
-                vb.pp("post_attention_layernorm"),
+    pub fn decoder_spec(&self) -> inference_tensor::Result<DecoderSpec> {
+        if self.enable_double_loop_split || self.loop_share_kv {
+            inference_tensor::bail!(
+                "Nanbeige's `enable_double_loop_split` and `loop_share_kv` are not supported"
+            );
+        }
+        Ok(DecoderSpec {
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_heads: self.num_attention_heads,
+            num_kv_heads: self.kv_heads(),
+            head_dim: self.head_dim(),
+            hidden_act: self.hidden_act,
+            rms_norm_eps: self.rms_norm_eps,
+            rope: RopeParameters::kind(
+                self.rope_scaling.as_ref(),
+                RopeShape {
+                    theta: self.rope_theta,
+                    head_dim: self.head_dim(),
+                    max_position_embeddings: self.max_position_embeddings,
+                },
             )?,
-            q_proj: linear_no_bias(h, q_dim, qcfg, attn.pp("q_proj"))?,
-            k_proj: linear_no_bias(h, kv_dim, qcfg, attn.pp("k_proj"))?,
-            v_proj: linear_no_bias(h, kv_dim, qcfg, attn.pp("v_proj"))?,
-            o_proj: linear_no_bias(q_dim, h, qcfg, attn.pp("o_proj"))?,
-            gate_proj: linear_no_bias(h, cfg.intermediate_size, qcfg, mlp.pp("gate_proj"))?,
-            up_proj: linear_no_bias(h, cfg.intermediate_size, qcfg, mlp.pp("up_proj"))?,
-            down_proj: linear_no_bias(cfg.intermediate_size, h, qcfg, mlp.pp("down_proj"))?,
-            rotary_emb,
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: kv_heads,
-            head_dim,
-            sdpa_params: SdpaParams {
-                n_kv_groups: cfg.num_attention_heads / kv_heads,
-                softcap: None,
-                softmax_scale: 1.0 / (head_dim as f32).sqrt(),
-                sliding_window: None,
-                sinks: None,
-                chunk: None,
-            },
-            act: cfg.hidden_act,
-        })
-    }
-
-    fn forward(
-        &self,
-        xs: &Tensor,
-        kv_cache: &mut crate::kv_cache::KvCache,
-        ctx: &ModelForwardContext<'_>,
-    ) -> Result<Tensor> {
-        let (bs, seq_len, _) = xs.dims3()?;
-        let h = self.input_layernorm.forward(xs)?;
-        let q = self
-            .q_proj
-            .forward(&h)?
-            .reshape((bs, seq_len, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let k = self
-            .k_proj
-            .forward(&h)?
-            .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let v = self
-            .v_proj
-            .forward(&h)?
-            .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let offset = ctx.seqlen_offsets()[0];
-        #[allow(clippy::cast_possible_truncation)]
-        let positions = Tensor::arange(offset as u32, (offset + seq_len) as u32, xs.device())?
-            .unsqueeze(0)?
-            .expand((bs, seq_len))?
-            .to_dtype(DType::U32)?;
-        let (q, k) = self.rotary_emb.forward(&q, &k, &positions)?;
-        let (k, v) = kv_cache.append(&k.contiguous()?, &v.contiguous()?)?;
-        let attn = Sdpa.run_attention(
-            &q,
-            &k,
-            &v,
-            &AttentionMask::CausalFlash,
-            Some(ctx.flash_params()),
-            &self.sdpa_params,
-        )?;
-        let attn = attn.transpose(1, 2)?.contiguous()?.reshape((
-            bs,
-            seq_len,
-            self.num_heads * self.head_dim,
-        ))?;
-        let xs = (xs + self.o_proj.forward(&attn)?)?;
-
-        let h = self.post_attention_layernorm.forward(&xs)?;
-        let g = self.act.forward(&self.gate_proj.forward(&h)?)?;
-        xs + self.down_proj.forward(&(g * self.up_proj.forward(&h)?)?)?
-    }
-}
-
-pub struct NanbeigeModel {
-    embed_tokens: Embedding,
-    layers: Vec<NanbeigeLayer>,
-    norm: RmsNorm,
-    lm_head: Arc<dyn QuantMethod>,
-    num_loops: usize,
-    skip_loop_final_norm: bool,
-    device: Device,
-    cache: EitherCache,
-    max_seq_len: usize,
-    meta: ModelConfigMetadata,
-    _mapper: Box<dyn DeviceMapper + Send + Sync>,
-}
-
-impl NanbeigeModel {
-    pub fn new(
-        cfg: &NanbeigeConfig,
-        vb: ShardedVarBuilder,
-        _is_gptx: bool,
-        normal_loading_metadata: NormalLoadingMetadata,
-        _attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
-        let device = normal_loading_metadata.real_device;
-        let m = vb.pp("model");
-        let emb_w = m
-            .pp("embed_tokens")
-            .get((cfg.vocab_size, cfg.hidden_size), "weight")?;
-        let dtype = emb_w.dtype();
-        let embed_tokens = Embedding::new(emb_w.clone(), cfg.hidden_size);
-        let rotary_emb = Arc::new(RotaryEmbedding::new(
-            cfg.rope_theta,
-            cfg.head_dim(),
-            cfg.max_position_embeddings,
-            &device,
-            true,
-            dtype,
-        )?);
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(NanbeigeLayer::load(
-                cfg,
-                m.pp("layers").pp(i),
-                rotary_emb.clone(),
-            )?);
-        }
-        let norm = RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, m.pp("norm"))?;
-        let lm_head: Arc<dyn QuantMethod> = if cfg.tie_word_embeddings {
-            Arc::new(inference_quant::UnquantLinear::new(
-                inference_quant::QuantMethodConfig::Unquantized(inference_tensor::nn::Linear::new(
-                    emb_w, None,
-                )),
-            )?)
-        } else {
-            linear_no_bias(
-                cfg.hidden_size,
-                cfg.vocab_size,
-                &cfg.quantization_config,
-                vb.pp("lm_head"),
-            )?
-        };
-        let logical = cfg.logical_layers();
-        let meta = ModelConfigMetadata {
-            max_seq_len: cfg.max_position_embeddings,
-            num_layers: logical,
-            hidden_size: cfg.hidden_size,
-            num_kv_heads: cfg.kv_heads(),
-            num_attn_heads: cfg.num_attention_heads,
-            sliding_window: None,
-            k_head_dim: cfg.head_dim(),
-            v_head_dim: cfg.head_dim(),
-            kv_cache_layout: KvCacheLayout::Standard,
-        };
-        Ok(Self {
-            embed_tokens,
-            layers,
-            norm,
-            lm_head,
-            num_loops: cfg.num_loops.max(1),
-            skip_loop_final_norm: cfg.skip_loop_final_norm,
-            device,
-            cache: EitherCache::Normal(NormalCache::new(logical, cfg.max_position_embeddings)),
-            max_seq_len: cfg.max_position_embeddings,
-            meta,
-            _mapper: normal_loading_metadata.mapper,
+            max_position_embeddings: self.max_position_embeddings,
+            qkv_bias: self.attention_bias,
+            o_bias: self.attention_bias,
+            layer_windows: vec![None; self.num_hidden_layers],
+            loops: self.loops(),
+            tie_word_embeddings: self.tie_word_embeddings,
+            quantization_config: self.quantization_config.clone(),
+            ..Default::default()
         })
     }
 }
 
-impl IsqModel for NanbeigeModel {
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        Vec::new()
-    }
-}
-
-impl AnyMoeBaseModelMixin for NanbeigeModel {}
-
-impl SpeculativeTargetMixin for NanbeigeModel {}
-
-impl NormalModel for NanbeigeModel {
-    fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        let mut xs = self.embed_tokens.forward(input_ids)?;
-        let cache = &mut self.cache.normal().0;
-        let phys = self.layers.len();
-        for loop_idx in 0..self.num_loops {
-            for (i, layer) in self.layers.iter().enumerate() {
-                xs = layer.forward(&xs, &mut cache[loop_idx * phys + i], ctx)?;
-            }
-            if loop_idx + 1 < self.num_loops && !self.skip_loop_final_norm {
-                xs = self.norm.forward(&xs)?;
-            }
-        }
-        let h = self.norm.forward(&xs)?;
-        let h = ctx.logits(&h)?;
-        self.lm_head.forward(&h)
-    }
-
-    fn device(&self) -> &Device {
-        &self.device
-    }
-
-    fn cache(&self) -> &EitherCache {
-        &self.cache
-    }
-
-    fn max_seq_len(&self) -> usize {
-        self.max_seq_len
-    }
-
-    fn config(&self) -> &ModelConfigMetadata {
-        &self.meta
-    }
-}
+pub type NanbeigeModel = crate::decoder::CausalLm;

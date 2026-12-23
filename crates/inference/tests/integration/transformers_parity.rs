@@ -2,7 +2,7 @@ use crate::tiny_harness::loading_meta;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use inference_models_llama::loaders::{ApertusLoader, ChameleonLoader};
+use inference_models_llama::loaders::ChameleonLoader;
 use inference_models_other::loaders::{AfmoeLoader, BitNetLoader, CohereLoader, Exaone4Loader};
 use inference_nn::attention::FlashParams;
 use inference_nn::loaders::NormalModelLoader;
@@ -157,18 +157,6 @@ fn check_model(name: &str, loader: &dyn NormalModelLoader, tol: f32) {
             "{name} (decode offset={prefix}): max_abs_err={d_max:.6e} exceeded tolerance {tol:.6e}"
         );
     }
-}
-
-#[test]
-#[ignore]
-fn parity_vs_transformers_apertus() {
-    check_model("apertus", &ApertusLoader, 1e-4);
-}
-
-#[test]
-#[ignore]
-fn parity_vs_transformers_apertus_llama3() {
-    check_model("apertus_llama3", &ApertusLoader, 1e-4);
 }
 
 #[test]

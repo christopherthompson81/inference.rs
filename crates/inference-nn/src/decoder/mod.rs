@@ -21,9 +21,9 @@ use crate::{
         Activation, CausalMasker, F32RmsNorm, FusedGateUpMlp, Gemma3RopeScalingConfig,
         Gemma3RopeSpec, Gemma3RotaryEmbedding, GemmaRmsNorm, Llama3RopeConfig, Llama3RopeSpec,
         Llama3RotaryEmbedding, Mlp, PhiRopeConfig, PhiRotaryEmbedding, PlainMlp,
-        Qwen2VLRotaryEmbedding, Qwen3VLRotaryEmbedding, RmsNorm, RotaryEmbedding, YarnRopeConfig,
-        embedding, embedding_with_legacy_tied_uqff, layer_norm, masker::CausalMaskConfig,
-        masker::PastKvLenCache,
+        Qwen2VLRotaryEmbedding, Qwen3VLRotaryEmbedding, RmsNorm, RotaryEmbedding, XIelu,
+        YarnRopeConfig, embedding, embedding_with_legacy_tied_uqff, layer_norm,
+        masker::CausalMaskConfig, masker::PastKvLenCache,
     },
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
     moe::ExpertProjNames,
@@ -33,6 +33,7 @@ use crate::{
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
 
+mod alibi;
 mod eagle3;
 pub mod exaone4;
 mod moe;
@@ -41,6 +42,8 @@ pub mod qwen3_vl;
 mod rope_parameters;
 mod stream;
 
+use alibi::AlibiBias;
+pub use alibi::{Alibi, AlibiScaling};
 pub use eagle3::{EAGLE3_TAPS, Eagle3Config, Eagle3Drafter, Eagle3Target};
 pub use moe::{BLOCK_SPARSE_MOE, MoeRouting, MoeSpec, SharedExpertSpec, SparseMoe};
 pub use mtp::{MtpBlock, MtpHead, MtpHeadParts, MtpSpec, StandardMtpBlock};
@@ -256,6 +259,23 @@ pub struct AttentionTemperature {
     pub floor_scale: usize,
 }
 
+/// How often the stack's layers run, each pass with K/V of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerLoops {
+    pub count: usize,
+    /// The final norm ends every pass, not the last alone.
+    pub norm_each: bool,
+}
+
+impl Default for LayerLoops {
+    fn default() -> Self {
+        Self {
+            count: 1,
+            norm_each: true,
+        }
+    }
+}
+
 /// The shape and switches of one decoder stack; a model's config builds it.
 #[derive(Clone, Debug, Default)]
 pub struct DecoderSpec {
@@ -280,11 +300,14 @@ pub struct DecoderSpec {
     pub qk_norm: Option<QkNorm>,
     /// Layers that skip RoPE (NoPE).
     pub no_rope_layers: Vec<usize>,
+    /// ALiBi in place of RoPE, for eager attention alone.
+    pub alibi: Option<Alibi>,
     /// The RoPE sliding layers take instead, as Gemma 3's local layers do.
     pub local_rope: Option<RopeKind>,
     pub attention_temperature: Option<AttentionTemperature>,
     /// One entry per layer: the sliding window it attends over, or `None` for full attention.
     pub layer_windows: Vec<Option<usize>>,
+    pub loops: LayerLoops,
     /// The windows spare each sequence's prompt: decode sees the whole prompt and the window's newest keys
     /// (Unlimited-OCR). Needs PagedAttention, whose decode rows carry the prompt lengths.
     pub window_keeps_prompt: bool,
@@ -310,7 +333,13 @@ pub struct DecoderSpec {
     pub final_logit_softcap: Option<f32>,
     /// Multiplies the token embeddings, as Gemma scales them by `sqrt(hidden_size)`.
     pub embed_scale: Option<f64>,
+    /// Multiplies the output logits.
+    pub logit_scale: Option<f64>,
     pub mlp: MlpKind,
+    /// Each layer's learned activation, for the ungated MLP in place of `hidden_act`; empty for none.
+    pub xielu: Vec<XIelu>,
+    /// Biases on the gated MLP's projections.
+    pub mlp_bias: bool,
     /// Experts in place of the dense MLP, except on the layers the spec lists as dense.
     pub moe: Option<MoeSpec>,
     pub lm_head_bias: bool,
@@ -482,6 +511,7 @@ impl DecoderSpec {
             embed_dim: self.embed_dim,
             rms_norm_eps: self.rms_norm_eps,
             layer_windows: &self.layer_windows,
+            loops: self.loops,
             window_keeps_prompt: self.window_keeps_prompt,
             tie_word_embeddings: self.tie_word_embeddings,
             quantization_config: &self.quantization_config,
@@ -573,6 +603,7 @@ pub struct AttentionBlock {
     num_kv_heads: usize,
     head_dim: usize,
     rotary_emb: Option<Arc<LayerRope>>,
+    alibi: Option<AlibiBias>,
     eager_attention_f32: bool,
     attention_temperature: Option<AttentionTemperature>,
     paged_attn: Option<PagedAttention>,
@@ -706,8 +737,9 @@ impl LayerFfn for Ffn {
         }
     }
     fn add_residual(&self, uvb: &UnVarBuilder) {
-        if let Self::Moe(moe) = self {
-            moe.add_residual(uvb);
+        match self {
+            Self::Dense(mlp) => mlp.add_residual(uvb),
+            Self::Moe(moe) => moe.add_residual(uvb),
         }
     }
     fn add_projections(&self, uvb: &UnVarBuilder) {
@@ -749,6 +781,7 @@ pub struct StackShape<'a> {
     pub embed_dim: Option<usize>,
     pub rms_norm_eps: f64,
     pub layer_windows: &'a [Option<usize>],
+    pub loops: LayerLoops,
     pub window_keeps_prompt: bool,
     pub tie_word_embeddings: bool,
     pub quantization_config: &'a Option<QuantizedConfig>,
@@ -858,6 +891,7 @@ impl LayerBuilder for StandardLayers<'_> {
                 spec.intermediate_size,
                 &spec.quantization_config,
                 spec.hidden_act,
+                spec.mlp_bias,
                 spec.module_names.mlp,
                 load.comm,
             )?),
@@ -870,15 +904,18 @@ impl LayerBuilder for StandardLayers<'_> {
                 spec.hidden_act,
                 load.comm,
             )?),
-            MlpKind::Plain { projections, bias } => Box::new(PlainMlp::new(
-                place(MLP),
-                &[spec.hidden_size, spec.intermediate_size],
-                projections,
-                bias,
-                &spec.quantization_config,
-                spec.hidden_act,
-                load.comm,
-            )?),
+            MlpKind::Plain { projections, bias } => Box::new(
+                PlainMlp::new(
+                    place(MLP),
+                    &[spec.hidden_size, spec.intermediate_size],
+                    projections,
+                    bias,
+                    &spec.quantization_config,
+                    spec.hidden_act,
+                    load.comm,
+                )?
+                .with_xielu(spec.xielu.get(load.layer_idx).copied()),
+            ),
         };
         Ok((attention, Ffn::Dense(mlp)))
     }
@@ -966,6 +1003,15 @@ impl AttentionBlock {
             .transpose()?;
         let num_heads = spec.num_heads / world_size;
         let num_kv_heads = (spec.num_kv_heads / world_size).max(1);
+        if spec.alibi.is_some() && (paged_attn.is_some() || world_size > 1) {
+            inference_tensor::bail!("ALiBi runs without PagedAttention and tensor parallelism");
+        }
+        let alibi = spec
+            .alibi
+            .map(|alibi| {
+                AlibiBias::new(alibi, num_heads, spec.max_position_embeddings, load.device)
+            })
+            .transpose()?;
         Ok(Self {
             qkv,
             o_proj,
@@ -976,7 +1022,9 @@ impl AttentionBlock {
             num_heads,
             num_kv_heads,
             head_dim,
-            rotary_emb: (!spec.no_rope_layers.contains(&layer_idx)).then_some(rotary_emb),
+            rotary_emb: (spec.alibi.is_none() && !spec.no_rope_layers.contains(&layer_idx))
+                .then_some(rotary_emb),
+            alibi,
             eager_attention_f32: spec.eager_attention_f32,
             attention_temperature: spec.attention_temperature,
             paged_attn,
@@ -1047,9 +1095,17 @@ impl AttentionBlock {
         let (q, k) = self.rope_and_norm(q, k, ctx)?;
 
         let attn_output = match kv_cache {
-            Some(kv_cache) if self.eager_attention_f32 && self.paged_attn.is_none() => {
+            Some(kv_cache)
+                if (self.eager_attention_f32 || self.alibi.is_some())
+                    && self.paged_attn.is_none() =>
+            {
                 let (k, v) = kv_cache.append(&k.contiguous()?, &v.contiguous()?)?;
-                let f32_mask = match attention_mask {
+                let alibi = self
+                    .alibi
+                    .as_ref()
+                    .map(|alibi| alibi.mask(q_len, k.dim(2)?, attention_mask))
+                    .transpose()?;
+                let f32_mask = match alibi.as_ref().unwrap_or(attention_mask) {
                     AttentionMask::Custom(mask) => {
                         AttentionMask::Custom(mask.to_dtype(DType::F32)?)
                     }
@@ -1073,6 +1129,9 @@ impl AttentionBlock {
                 flash_params: flash.unwrap_or(ctx.flash_params()),
             }
             .run(&q, &k, &v, attention_mask)?,
+            None if self.alibi.is_some() => {
+                inference_tensor::bail!("ALiBi attends only over a K/V cache")
+            }
             None => Sdpa.run_attention(
                 &q,
                 &k,
@@ -1200,6 +1259,9 @@ impl LayerAttention for AttentionBlock {
         self.sdpa_params.sliding_window
     }
     fn supports_packed_prefill(&self) -> bool {
+        if self.alibi.is_some() {
+            return false;
+        }
         self.sdpa_params.softcap.is_none()
             || crate::attention::flash_backend_supports(self.head_dim, true)
     }
@@ -1501,6 +1563,7 @@ pub struct DecoderStack<A = AttentionBlock, F = Ffn> {
     embeds_only: bool,
     pub layers: Vec<DecoderLayer<A, F>>,
     norm: Norm,
+    loops: LayerLoops,
     norm_names: NormNames,
     module_names: ModuleNames,
     embed_scale: Option<f64>,
@@ -1741,8 +1804,22 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                     .clone()
             })
             .collect();
+        if shape.loops.count > 1 && !with_layers {
+            inference_tensor::bail!(
+                "a stack that loops over its layers cannot be converted a layer at a time"
+            );
+        }
+        // the K/V of the passes after the first is on the non-mapped device
+        if shape.loops.count > 1
+            && layer_devices
+                .iter()
+                .any(|device| !device.same_device(real_device))
+        {
+            inference_tensor::bail!("a stack that loops over its layers runs on one device");
+        }
         Ok(Self {
             embeds_only: shape.vocab_size == EMBEDS_ONLY,
+            loops: shape.loops,
             embed_tokens,
             layers,
             norm,
@@ -1866,7 +1943,13 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                 "this decoder stack was loaded to stream its layers, and holds none to run"
             );
         }
-        for (i, layer) in self.layers.iter().enumerate() {
+        let passes = (0..self.loops.count).flat_map(|_| self.layers.iter().enumerate());
+        for (kv_layer, (i, layer)) in passes.enumerate() {
+            if i == 0 && kv_layer > 0 && self.loops.norm_each {
+                xs = self
+                    .norm
+                    .forward(&self.mapper.cast_nm_device(&xs, false)?)?;
+            }
             xs = self.mapper.map(xs, i)?;
             let layer_mask = match (&masks.sliding, &masks.full) {
                 (Some(sliding), _) if layer.self_attn.sliding_window().is_some() => sliding,
@@ -1874,13 +1957,13 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                 (Some(sliding), None) => sliding,
                 (None, None) => unreachable!("a stack has a full or a sliding layer"),
             };
-            let kv_cache = cache.as_deref_mut().map(|cache| &mut cache[i]);
+            let kv_cache = cache.as_deref_mut().map(|cache| &mut cache[kv_layer]);
             xs = layer.forward(
                 &xs,
                 &layer_mask.get(xs.device()),
                 kv_cache,
                 ctx,
-                i,
+                kv_layer,
                 masks.flash.as_ref(),
             )?;
             xs = self.control_vectors.apply(i, xs)?;
@@ -1933,6 +2016,7 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     lm_head: Arc<dyn QuantMethod>,
     option_head: Option<crate::option_head::OptionHead>,
     final_logit_softcap: Option<f32>,
+    logit_scale: Option<f64>,
     mlp: MlpKind,
     cache: EitherCache,
     max_seq_len: usize,
@@ -2014,7 +2098,7 @@ impl CausalLm {
         let cfg = ModelConfigMetadata {
             max_seq_len: spec.max_position_embeddings,
             // the head's attention is the paged layer after the stack's
-            num_layers: spec.num_layers() + usize::from(mtp.is_some()),
+            num_layers: spec.num_layers() * spec.loops.count + usize::from(mtp.is_some()),
             hidden_size: spec.hidden_size,
             num_kv_heads: (spec.num_kv_heads / world_size).max(1),
             num_attn_heads: spec.num_heads / world_size,
@@ -2031,6 +2115,7 @@ impl CausalLm {
             spec.max_position_embeddings,
             cfg,
         )?;
+        model.logit_scale = spec.logit_scale;
         model.mtp = mtp.map(|head| Box::new(head) as Box<dyn mtp::BuiltinMtpHead>);
         Ok(model)
     }
@@ -2107,13 +2192,15 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             vec![None; shape.layer_windows.len()]
         } else {
             shape.layer_windows.to_vec()
-        };
+        }
+        .repeat(shape.loops.count);
         let cache_types = cache_types(&windows, max_position_embeddings);
         Ok(Self {
             stack,
             lm_head,
             option_head: None,
             final_logit_softcap: shape.final_logit_softcap,
+            logit_scale: None,
             mlp: shape.mlp,
             cache: EitherCache::Normal(NormalCache::from_types(cache_types)),
             max_seq_len: max_position_embeddings,
@@ -2321,6 +2408,14 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             return Ok(xs);
         }
         let logits = ctx.lm_head(&*self.lm_head, &xs)?;
+        self.finish_logits(logits)
+    }
+
+    fn finish_logits(&self, logits: Tensor) -> Result<Tensor> {
+        let logits = match self.logit_scale {
+            Some(scale) => (logits * scale)?,
+            None => logits,
+        };
         match self.final_logit_softcap {
             Some(cap) => inference_quant::softcap(&logits, cap)?.to_dtype(logits.dtype()),
             None => Ok(logits),
@@ -2347,10 +2442,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash);
         let hidden = self.stack.forward(xs, &masks, None, &mut ctx)?;
         let logits = self.lm_head.forward(&hidden)?;
-        match self.final_logit_softcap {
-            Some(cap) => inference_quant::softcap(&logits, cap)?.to_dtype(logits.dtype()),
-            None => Ok(logits),
-        }
+        self.finish_logits(logits)
     }
 
     /// The tensors ISQ leaves alone, under `uvb_m`, the stack's prefix.
@@ -2575,15 +2667,21 @@ impl<A: LayerAttention, F: LayerFfn> AnyMoeBaseModelMixin for CausalLm<A, F> {
         let vb = vb.set_dtype(dtype).set_device(device);
         let comm = self.stack.mapper.get_comm_for(layer)?;
         Ok(match self.mlp {
-            MlpKind::Plain { projections, bias } => Box::new(PlainMlp::new(
-                vb,
-                base.get_params(),
-                projections,
-                bias,
-                &None,
-                base.hidden_act(),
-                &comm,
-            )?),
+            MlpKind::Plain { projections, bias } => {
+                let xielu = XIelu::stored(&vb)?;
+                Box::new(
+                    PlainMlp::new(
+                        vb,
+                        base.get_params(),
+                        projections,
+                        bias,
+                        &None,
+                        base.hidden_act(),
+                        &comm,
+                    )?
+                    .with_xielu(xielu),
+                )
+            }
             MlpKind::Gated => Box::new(Mlp::replicate(
                 base.get_params(),
                 vb,

@@ -1,31 +1,39 @@
-//! PLaMo 3 (`Plamo3ForCausalLM`): fused QKV projection, per-head QK RMSNorm,
-//! sandwich norms, fused gate/up SwiGLU, and interleaved sliding-window layers
-//! with a dedicated local RoPE base (`local_rope_theta`).
+//! PLaMo 3 (`Plamo3ForCausalLM`): sandwich norms stored as offsets, fused QKV and gate/up projections, and sliding
+//! layers with a RoPE base of their own.
 
-use std::sync::Arc;
-
-use inference_quant::{QuantMethod, QuantizedConfig, ShardedVarBuilder, linear_no_bias};
-use inference_tensor::{DType, Device, Module, Result, Tensor, nn::Embedding};
+use inference_quant::{QuantizedConfig, ShardedVarBuilder, StoredLayout};
+use serde::Serialize;
 
 use crate::{
-    amoe::AnyMoeBaseModelMixin,
-    attention::{AttentionMask, Sdpa, SdpaParams},
-    device_map::DeviceMapper,
-    kv_cache::{EitherCache, NormalCache},
-    layers::{RmsNorm, RotaryEmbedding},
-    model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
-    paged_attention::{AttentionImplementation, KvCacheLayout, ModelConfigMetadata},
+    decoder::{DecoderSpec, MlpKind, ModuleNames, NormNames, QkNorm, RopeKind},
+    layers::{Activation, YarnRopeConfig},
     serde_default_fn,
-    speculative::SpeculativeTargetMixin,
 };
 
+const YARN_BETA_FAST: f32 = 32.0;
+const YARN_BETA_SLOW: f32 = 1.0;
+/// What each norm adds to its stored weight.
+const NORM_OFFSETS: [(&str, f64); 7] = [
+    ("pre_mixer_norm", 1.0),
+    ("post_mixer_norm", 1.0 / 5.0),
+    ("pre_mlp_norm", 1.0),
+    // 5^-1.5
+    ("post_mlp_norm", 0.089_442_719_099_991_59),
+    ("q_norm", 1.0),
+    ("k_norm", 1.0),
+    ("norm", 1.0),
+];
+
+serde_default_fn!(bool, default_true, true);
 serde_default_fn!(f64, default_rms_norm_eps, 1e-6);
 serde_default_fn!(f32, default_rope_theta, 1_000_000.0);
-serde_default_fn!(f32, default_local_rope_theta, 10_000.0);
-serde_default_fn!(usize, default_max_pos, 32_768);
-serde_default_fn!(bool, default_false, false);
+serde_default_fn!(f32, default_rope_local_theta, 10_000.0);
+serde_default_fn!(f32, default_rope_scaling_factor, 1.0);
+serde_default_fn!(usize, default_max_pos, 2048);
+serde_default_fn!(usize, default_window_size, 2048);
+serde_default_fn!(usize, default_sliding_window_pattern, 8);
 
-#[derive(Debug, Clone, inference_json::FromJson)]
+#[derive(Debug, Clone, Serialize, inference_json::FromJson)]
 pub struct Plamo3Config {
     pub vocab_size: usize,
     pub hidden_size: usize,
@@ -42,13 +50,21 @@ pub struct Plamo3Config {
     pub rms_norm_eps: f64,
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f32,
-    #[serde(default = "default_local_rope_theta", alias = "rope_local_theta")]
-    pub local_rope_theta: f32,
+    #[serde(default = "default_rope_local_theta")]
+    pub rope_local_theta: f32,
+    /// YaRN on the full-attention layers when over 1, from `initial_context_length`.
+    #[serde(default = "default_rope_scaling_factor")]
+    pub rope_scaling_factor: f32,
     #[serde(default)]
-    pub sliding_window: Option<usize>,
+    pub initial_context_length: Option<usize>,
+    #[serde(default = "default_window_size")]
+    pub window_size: usize,
+    /// Every `sliding_window_pattern`th layer attends in full.
+    #[serde(default = "default_sliding_window_pattern")]
+    pub sliding_window_pattern: usize,
     #[serde(default)]
-    pub sliding_window_pattern: Option<usize>,
-    #[serde(default = "default_false")]
+    pub scale_embedding: bool,
+    #[serde(default = "default_true")]
     pub tie_word_embeddings: bool,
     #[serde(default)]
     pub quantization_config: Option<QuantizedConfig>,
@@ -64,296 +80,84 @@ impl Plamo3Config {
             .unwrap_or(self.hidden_size / self.num_attention_heads)
     }
 
-    pub fn is_swa(&self, layer_idx: usize) -> bool {
-        match (self.sliding_window, self.sliding_window_pattern) {
-            (Some(_), Some(pat)) if pat > 0 => !(layer_idx + 1).is_multiple_of(pat),
-            (Some(_), None) => true,
-            _ => false,
+    fn global_rope(&self) -> inference_tensor::Result<RopeKind> {
+        let theta = self.rope_theta;
+        #[allow(clippy::float_cmp)]
+        if self.rope_scaling_factor == 1.0 {
+            return Ok(RopeKind::Default { theta });
         }
+        let Some(original) = self.initial_context_length else {
+            inference_tensor::bail!("`rope_scaling_factor` needs `initial_context_length`");
+        };
+        Ok(RopeKind::Yarn(YarnRopeConfig {
+            base: theta,
+            head_dim: self.head_dim(),
+            max_position_embeddings: self.max_position_embeddings,
+            original_max_position_embeddings: original,
+            factor: self.rope_scaling_factor,
+            beta_fast: YARN_BETA_FAST,
+            beta_slow: YARN_BETA_SLOW,
+            mscale: 1.0,
+            mscale_all_dim: 0.0,
+            attention_factor: None,
+            truncate: false,
+        }))
     }
-}
 
-struct Plamo3Layer {
-    input_layernorm: RmsNorm,
-    qkv_proj: Arc<dyn QuantMethod>,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    o_proj: Arc<dyn QuantMethod>,
-    post_attention_layernorm: RmsNorm,
-    pre_feedforward_layernorm: RmsNorm,
-    gate_up_proj: Arc<dyn QuantMethod>,
-    down_proj: Arc<dyn QuantMethod>,
-    post_feedforward_layernorm: RmsNorm,
-    rotary_emb: Arc<RotaryEmbedding>,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    intermediate_size: usize,
-    sdpa_params: SdpaParams,
-}
-
-impl Plamo3Layer {
-    fn load(
-        cfg: &Plamo3Config,
-        layer_idx: usize,
-        vb: ShardedVarBuilder,
-        global_rope: Arc<RotaryEmbedding>,
-        local_rope: Arc<RotaryEmbedding>,
-    ) -> Result<Self> {
-        let q_dim = cfg.num_attention_heads * cfg.head_dim();
-        let kv_dim = cfg.kv_heads() * cfg.head_dim();
-        let qcfg = &cfg.quantization_config;
-        let attn_vb = vb.pp("self_attn");
-        let mlp_vb = vb.pp("mlp");
-        let is_swa = cfg.is_swa(layer_idx);
-        Ok(Self {
-            input_layernorm: RmsNorm::new(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                vb.pp("input_layernorm"),
-            )?,
-            qkv_proj: linear_no_bias(
-                cfg.hidden_size,
-                q_dim + 2 * kv_dim,
-                qcfg,
-                attn_vb.pp("qkv_proj"),
-            )?,
-            q_norm: RmsNorm::new(cfg.head_dim(), cfg.rms_norm_eps, attn_vb.pp("q_norm"))?,
-            k_norm: RmsNorm::new(cfg.head_dim(), cfg.rms_norm_eps, attn_vb.pp("k_norm"))?,
-            o_proj: linear_no_bias(q_dim, cfg.hidden_size, qcfg, attn_vb.pp("o_proj"))?,
-            post_attention_layernorm: RmsNorm::new(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                vb.pp("post_attention_layernorm"),
-            )?,
-            pre_feedforward_layernorm: RmsNorm::new(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                vb.pp("pre_feedforward_layernorm"),
-            )?,
-            gate_up_proj: linear_no_bias(
-                cfg.hidden_size,
-                cfg.intermediate_size * 2,
-                qcfg,
-                mlp_vb.pp("gate_up_proj"),
-            )?,
-            down_proj: linear_no_bias(
-                cfg.intermediate_size,
-                cfg.hidden_size,
-                qcfg,
-                mlp_vb.pp("down_proj"),
-            )?,
-            post_feedforward_layernorm: RmsNorm::new(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                vb.pp("post_feedforward_layernorm"),
-            )?,
-            rotary_emb: if is_swa { local_rope } else { global_rope },
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: cfg.kv_heads(),
-            head_dim: cfg.head_dim(),
-            intermediate_size: cfg.intermediate_size,
-            sdpa_params: SdpaParams {
-                n_kv_groups: cfg.num_attention_heads / cfg.kv_heads(),
-                softcap: None,
-                #[allow(clippy::cast_precision_loss)]
-                softmax_scale: 1.0 / (cfg.head_dim() as f32).sqrt(),
-                sliding_window: if is_swa { cfg.sliding_window } else { None },
-                sinks: None,
-                chunk: None,
+    #[allow(clippy::cast_precision_loss)]
+    pub fn decoder_spec(&self) -> inference_tensor::Result<DecoderSpec> {
+        if self.sliding_window_pattern == 0 {
+            inference_tensor::bail!("`sliding_window_pattern` must not be 0");
+        }
+        Ok(DecoderSpec {
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_heads: self.num_attention_heads,
+            num_kv_heads: self.kv_heads(),
+            head_dim: self.head_dim(),
+            hidden_act: Activation::Silu,
+            rms_norm_eps: self.rms_norm_eps,
+            rope: self.global_rope()?,
+            local_rope: Some(RopeKind::Default {
+                theta: self.rope_local_theta,
+            }),
+            max_position_embeddings: self.max_position_embeddings,
+            qk_norm: Some(QkNorm::BEFORE_ROPE),
+            fused_qkv: true,
+            norm_names: NormNames {
+                input: Some("pre_mixer_norm"),
+                pre_ffn: Some("pre_mlp_norm"),
+                post_attn: Some("post_mixer_norm"),
+                post_ffn: Some("post_mlp_norm"),
+                last: "norm",
             },
+            module_names: ModuleNames {
+                layers: "layers.layers",
+                self_attn: "mixer",
+                ..ModuleNames::HF
+            },
+            mlp: MlpKind::MergedGateUp,
+            embed_scale: self
+                .scale_embedding
+                .then(|| (self.hidden_size as f64).sqrt()),
+            layer_windows: (1..=self.num_hidden_layers)
+                .map(|layer| {
+                    (!layer.is_multiple_of(self.sliding_window_pattern)).then_some(self.window_size)
+                })
+                .collect(),
+            tie_word_embeddings: self.tie_word_embeddings,
+            quantization_config: self.quantization_config.clone(),
+            ..Default::default()
         })
     }
 
-    fn forward(
-        &self,
-        xs: &Tensor,
-        kv_cache: &mut crate::kv_cache::KvCache,
-        ctx: &ModelForwardContext<'_>,
-    ) -> Result<Tensor> {
-        let (bs, seq_len, _) = xs.dims3()?;
-        let h = self.input_layernorm.forward(xs)?;
-        let qkv = self.qkv_proj.forward(&h)?;
-        let q_dim = self.num_heads * self.head_dim;
-        let kv_dim = self.num_kv_heads * self.head_dim;
-        let q = qkv
-            .narrow(2, 0, q_dim)?
-            .reshape((bs, seq_len, self.num_heads, self.head_dim))?;
-        let k = qkv.narrow(2, q_dim, kv_dim)?.reshape((
-            bs,
-            seq_len,
-            self.num_kv_heads,
-            self.head_dim,
-        ))?;
-        let v = qkv
-            .narrow(2, q_dim + kv_dim, kv_dim)?
-            .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-
-        let q = self.q_norm.forward(&q)?.transpose(1, 2)?;
-        let k = self.k_norm.forward(&k)?.transpose(1, 2)?;
-        let offset = ctx.seqlen_offsets()[0];
-        #[allow(clippy::cast_possible_truncation)]
-        let positions = Tensor::arange(offset as u32, (offset + seq_len) as u32, xs.device())?
-            .unsqueeze(0)?
-            .expand((bs, seq_len))?
-            .to_dtype(DType::U32)?;
-        let (q, k) = self.rotary_emb.forward(&q, &k, &positions)?;
-        let (k, v) = kv_cache.append(&k.contiguous()?, &v.contiguous()?)?;
-        let attn = Sdpa.run_attention(
-            &q,
-            &k,
-            &v,
-            &AttentionMask::CausalFlash,
-            Some(ctx.flash_params()),
-            &self.sdpa_params,
-        )?;
-        let attn = attn
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((bs, seq_len, q_dim))?;
-        let attn = self.o_proj.forward(&attn)?;
-        let xs = (xs + self.post_attention_layernorm.forward(&attn)?)?;
-
-        let h = self.pre_feedforward_layernorm.forward(&xs)?;
-        let gu = self.gate_up_proj.forward(&h)?;
-        let g = gu.narrow(2, 0, self.intermediate_size)?.silu()?;
-        let u = gu.narrow(2, self.intermediate_size, self.intermediate_size)?;
-        let mlp = self.down_proj.forward(&(g * u)?)?;
-        xs + self.post_feedforward_layernorm.forward(&mlp)?
+    /// GGUFs have the offsets added in.
+    pub fn weights(&self, vb: ShardedVarBuilder) -> ShardedVarBuilder {
+        vb.with_stored_layouts(
+            &NORM_OFFSETS.map(|(norm, offset)| (norm, StoredLayout::Offset(offset))),
+        )
     }
 }
 
-pub struct Plamo3Model {
-    embed_tokens: Embedding,
-    layers: Vec<Plamo3Layer>,
-    norm: RmsNorm,
-    lm_head: Arc<dyn QuantMethod>,
-    kv_cache: EitherCache,
-    device: Device,
-    _mapper: Box<dyn DeviceMapper + Send + Sync>,
-    max_seq_len: usize,
-    model_config: ModelConfigMetadata,
-}
-
-impl Plamo3Model {
-    pub fn new(
-        cfg: &Plamo3Config,
-        vb: ShardedVarBuilder,
-        _is_gptx: bool,
-        normal_loading_metadata: NormalLoadingMetadata,
-        _attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
-        let model_vb = vb.pp("model");
-        let emb_w = model_vb
-            .pp("embed_tokens")
-            .get((cfg.vocab_size, cfg.hidden_size), "weight")?;
-        let dtype = emb_w.dtype();
-        let embed_tokens = Embedding::new(emb_w.clone(), cfg.hidden_size);
-        let global_rope = Arc::new(RotaryEmbedding::new(
-            cfg.rope_theta,
-            cfg.head_dim(),
-            cfg.max_position_embeddings,
-            &normal_loading_metadata.real_device,
-            true,
-            dtype,
-        )?);
-        let local_rope = Arc::new(RotaryEmbedding::new(
-            cfg.local_rope_theta,
-            cfg.head_dim(),
-            cfg.max_position_embeddings,
-            &normal_loading_metadata.real_device,
-            true,
-            dtype,
-        )?);
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        let layers_vb = model_vb.pp("layers");
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(Plamo3Layer::load(
-                cfg,
-                i,
-                layers_vb.pp(i),
-                Arc::clone(&global_rope),
-                Arc::clone(&local_rope),
-            )?);
-        }
-        let norm = RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, model_vb.pp("norm"))?;
-        let lm_head: Arc<dyn QuantMethod> = if cfg.tie_word_embeddings {
-            Arc::new(inference_quant::UnquantLinear::new(
-                inference_quant::QuantMethodConfig::Unquantized(inference_tensor::nn::Linear::new(
-                    emb_w, None,
-                )),
-            )?)
-        } else {
-            linear_no_bias(
-                cfg.hidden_size,
-                cfg.vocab_size,
-                &cfg.quantization_config,
-                vb.pp("lm_head"),
-            )?
-        };
-        let model_config = ModelConfigMetadata {
-            max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
-            hidden_size: cfg.hidden_size,
-            num_kv_heads: cfg.kv_heads(),
-            num_attn_heads: cfg.num_attention_heads,
-            sliding_window: cfg.sliding_window,
-            k_head_dim: cfg.head_dim(),
-            v_head_dim: cfg.head_dim(),
-            kv_cache_layout: KvCacheLayout::Standard,
-        };
-        Ok(Self {
-            embed_tokens,
-            layers,
-            norm,
-            lm_head,
-            kv_cache: EitherCache::Normal(NormalCache::new(
-                cfg.num_hidden_layers,
-                cfg.max_position_embeddings,
-            )),
-            device: normal_loading_metadata.real_device,
-            _mapper: normal_loading_metadata.mapper,
-            max_seq_len: cfg.max_position_embeddings,
-            model_config,
-        })
-    }
-}
-
-impl IsqModel for Plamo3Model {
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        vec![]
-    }
-}
-
-impl NormalModel for Plamo3Model {
-    fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        let mut xs = self.embed_tokens.forward(input_ids)?;
-        let cache = &mut self.kv_cache.normal().0;
-        for (i, layer) in self.layers.iter().enumerate() {
-            xs = layer.forward(&xs, &mut cache[i], ctx)?;
-        }
-        let xs = self.norm.forward(&xs)?;
-        let xs = ctx.logits(&xs)?;
-        self.lm_head.forward(&xs)
-    }
-
-    fn cache(&self) -> &EitherCache {
-        &self.kv_cache
-    }
-
-    fn device(&self) -> &Device {
-        &self.device
-    }
-
-    fn max_seq_len(&self) -> usize {
-        self.max_seq_len
-    }
-
-    fn config(&self) -> &ModelConfigMetadata {
-        &self.model_config
-    }
-}
-
-impl AnyMoeBaseModelMixin for Plamo3Model {}
-impl SpeculativeTargetMixin for Plamo3Model {}
+pub type Plamo3Model = crate::decoder::CausalLm;

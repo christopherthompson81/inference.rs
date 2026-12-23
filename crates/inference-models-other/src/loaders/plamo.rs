@@ -14,16 +14,12 @@ impl NormalModelLoader for PlamoLoader {
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = PlamoConfig::from_json(config)?;
         Ok(Box::new(PlamoModel::new(
-            &cfg,
-            vb,
-            false,
+            &cfg.decoder_spec()?,
+            cfg.weights(vb),
+            self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
             attention_mechanism,
         )?))
-    }
-
-    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
-        Ok(false)
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

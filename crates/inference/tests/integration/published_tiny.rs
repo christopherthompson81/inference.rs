@@ -32,12 +32,12 @@ struct Golden {
 struct Published {
     name: &'static str,
     paged: bool,
-    /// Config edits, each a mistake the fixture has to show.
-    wrong: Vec<(&'static str, Value)>,
+    /// Fields merged into the config, each set a mistake the fixture has to show.
+    wrong: Vec<Value>,
 }
 
-fn adjacent_rope() -> (&'static str, Value) {
-    (QK_ROPE_LAYOUT_CONFIG_KEY, json!("adjacent"))
+fn adjacent_rope() -> Value {
+    json!({QK_ROPE_LAYOUT_CONFIG_KEY: "adjacent"})
 }
 
 fn golden(name: &str) -> anyhow::Result<Golden> {
@@ -46,7 +46,7 @@ fn golden(name: &str) -> anyhow::Result<Golden> {
 }
 
 /// The fixture's safetensors checkpoint with `edit` applied to its config.
-fn checkpoint(name: &str, edit: Option<&(&str, Value)>) -> anyhow::Result<tempfile::TempDir> {
+fn checkpoint(name: &str, edit: Option<&Value>) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let source = Path::new(FIXTURES);
     for file in TOKENIZER_FILES {
@@ -56,8 +56,8 @@ fn checkpoint(name: &str, edit: Option<&(&str, Value)>) -> anyhow::Result<tempfi
     std::fs::copy(source.join(name).join(weights), dir.path().join(weights))?;
     let config = std::fs::read_to_string(source.join(name).join("config.json"))?;
     let mut config: Value = serde_json::from_str(&config)?;
-    if let Some((key, value)) = edit {
-        config[*key] = value.clone();
+    for (key, value) in edit.and_then(Value::as_object).into_iter().flatten() {
+        config[key] = value.clone();
     }
     std::fs::write(dir.path().join("config.json"), config.to_string())?;
     Ok(dir)
@@ -75,8 +75,8 @@ async fn load_safetensors(dir: &Path, device: Option<&str>, paged: bool) -> anyh
     Ok(builder.build().await?)
 }
 
-async fn load_gguf(name: &str, device: Option<&str>, paged: bool) -> anyhow::Result<Model> {
-    let mut builder = GgufModelBuilder::new(format!("{FIXTURES}/{name}"), vec![GGUF.to_string()])
+async fn load_gguf(dir: &Path, device: Option<&str>, paged: bool) -> anyhow::Result<Model> {
+    let mut builder = GgufModelBuilder::new(dir.to_string_lossy(), vec![GGUF.to_string()])
         .with_dtype(ModelDType::F32);
     builder = match device {
         Some(device) => builder.with_device(device),
@@ -117,6 +117,9 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
     let name = case.name;
     let golden = golden(name)?;
     let dir = checkpoint(name, None)?;
+    let with_config = Path::new(FIXTURES).join(name);
+    let alone = tempfile::tempdir()?;
+    std::fs::copy(with_config.join(GGUF), alone.path().join(GGUF))?;
     let mut failures = Vec::new();
     let mut devices = vec![None];
     if cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok() {
@@ -134,7 +137,11 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
                     "safetensors",
                     load_safetensors(dir.path(), device, paged).await,
                 ),
-                ("gguf", load_gguf(name, device, paged).await),
+                ("gguf", load_gguf(alone.path(), device, paged).await),
+                (
+                    "gguf beside config.json",
+                    load_gguf(&with_config, device, paged).await,
+                ),
             ] {
                 let label = format!("{label} {format}");
                 let checked = match model {
@@ -159,10 +166,10 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
         let dir = checkpoint(name, Some(edit))?;
         let model = load_safetensors(dir.path(), None, false).await?;
         let difference = prompt_difference(&model, &golden).await?;
-        eprintln!("{name} with {edit:?}: off by {difference:.3e}");
+        eprintln!("{name} with {edit}: off by {difference:.3e}");
         if difference < VISIBLE {
             failures.push(format!(
-                "{name}: {edit:?} moves the logits by only {difference}"
+                "{name}: {edit} moves the logits by only {difference}"
             ));
         }
     }
@@ -177,10 +184,10 @@ async fn maple() -> anyhow::Result<()> {
         paged: true,
         wrong: vec![
             adjacent_rope(),
-            ("partial_rotary_factor", json!(1.0)),
-            ("sliding_window", json!(9)),
-            ("layer_types", json!(vec!["sliding_attention"; 4])),
-            ("swiglu_limit", json!(1e3)),
+            json!({"partial_rotary_factor": 1.0}),
+            json!({"sliding_window": 9}),
+            json!({"layer_types": vec!["sliding_attention"; 4]}),
+            json!({"swiglu_limit": 1e3}),
         ],
     })
     .await
@@ -191,7 +198,57 @@ async fn arcee() -> anyhow::Result<()> {
     check_published(Published {
         name: "arcee",
         paged: true,
-        wrong: vec![adjacent_rope(), ("rope_scaling", Value::Null)],
+        wrong: vec![adjacent_rope(), json!({"rope_scaling": null})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn plamo3() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "plamo3",
+        paged: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_scaling_factor": 1.0}),
+            json!({"rope_local_theta": 1_000_000}),
+            json!({"window_size": 9}),
+            json!({"sliding_window_pattern": 4}),
+            json!({"scale_embedding": true}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn apertus() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "apertus",
+        paged: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_scaling": null}),
+            json!({
+                "xielu_alpha_p": [0.8, 0.8],
+                "xielu_alpha_n": [0.8, 0.8],
+                "xielu_beta": [0.5, 0.5],
+                "xielu_eps": [-1e-6, -1e-6],
+            }),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn nanbeige() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "nanbeige",
+        paged: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"num_loops": 1}),
+            json!({"skip_loop_final_norm": true}),
+        ],
     })
     .await
 }
@@ -201,7 +258,37 @@ async fn jais2() -> anyhow::Result<()> {
     check_published(Published {
         name: "jais2",
         paged: true,
-        wrong: vec![adjacent_rope(), ("rope_parameters", Value::Null)],
+        wrong: vec![adjacent_rope(), json!({"rope_parameters": null})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn jais() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "jais",
+        paged: false,
+        wrong: vec![
+            json!({"max_alibi_bias": 4.0}),
+            json!({"alibi_scaling": {"type": "linear", "train_seq_len": 16}}),
+            json!({"mup_scale_qk_dot_by_d": false}),
+            json!({"mup_embeddings_scale": 1.0}),
+            json!({"mup_width_scale": 1.0}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn plamo() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "plamo",
+        paged: true,
+        // without `n_shared_head` the tiled heads are read as groups
+        wrong: vec![
+            adjacent_rope(),
+            json!({"n_shared_head": null, "num_key_value_heads": 5}),
+        ],
     })
     .await
 }

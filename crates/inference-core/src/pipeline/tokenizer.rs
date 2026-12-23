@@ -125,18 +125,19 @@ struct TekkenTokenizer {
 }
 
 /// The tokenizer files a checkpoint may ship in place of `tokenizer.json`: Mistral's, Qwen 1's and Kimi's tiktoken
-/// ranks, and RWKV's world vocabulary.
+/// ranks, RWKV's world vocabulary and PLaMo's scored one.
 pub(crate) const TEKKEN_TOKENIZER: &str = "tekken.json";
 pub(crate) const QWEN_TIKTOKEN_TOKENIZER: &str = "qwen.tiktoken";
 pub(crate) const KIMI_TIKTOKEN_TOKENIZER: &str = "tiktoken.model";
 // a slow tokenizer's files: the vocabulary, with its merges and config beside it
 pub(crate) const BPE_VOCAB: &str = "vocab.json";
 pub(crate) const BPE_MERGES: &str = "merges.txt";
-pub(crate) const NATIVE_TOKENIZERS: [&str; 5] = [
+pub(crate) const NATIVE_TOKENIZERS: [&str; 6] = [
     TEKKEN_TOKENIZER,
     QWEN_TIKTOKEN_TOKENIZER,
     KIMI_TIKTOKEN_TOKENIZER,
     inference_gguf::rwkv_tokenizer::RWKV_VOCAB_FILE,
+    inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE,
     BPE_VOCAB,
 ];
 // the slow tokenizer classes whose files build the fast one transformers converts them to
@@ -421,6 +422,26 @@ fn load_rwkv_vocab(path: &Path) -> Result<Tokenizer> {
     inference_gguf::rwkv_tokenizer::rwkv_world_tokenizer(&tokens)
 }
 
+// tokenization_plamo.py: PLaMo 3's config names the runs it breaks at, PLaMo 2 has none
+fn load_plamo_vocab(path: &Path) -> Result<Tokenizer> {
+    use inference_gguf::plamo_tokenizer::{PlamoRuns, parse_plamo_vocab, plamo_tokenizer};
+
+    let config: Value =
+        serde_json::from_slice(&std::fs::read(path.with_file_name(TOKENIZER_CONFIG))?)?;
+    let tokens = parse_plamo_vocab(&std::fs::read_to_string(path)?)?;
+    let threshold = |key: &str| usize::try_from(config[key].as_u64()?).ok();
+    let runs = threshold("break_around_consecutive_spaces_threshold")
+        .zip(threshold("break_around_repeated_chars_threshold"))
+        .map(|(spaces, repeated)| PlamoRuns { spaces, repeated });
+    let bos = config["bos_token"]
+        .as_str()
+        .filter(|_| config["add_bos_token"] == true)
+        .and_then(|name| tokens.iter().position(|token| token.text == name))
+        .map(u32::try_from)
+        .transpose()?;
+    plamo_tokenizer(&tokens, runs, bos)
+}
+
 /// May fix the tokenizer according to: https://gist.github.com/jneuff/682d47b786329f19291d166957b3274a
 pub(crate) fn get_tokenizer<P: AsRef<Path> + Clone>(
     p: P,
@@ -431,6 +452,9 @@ pub(crate) fn get_tokenizer<P: AsRef<Path> + Clone>(
         Some(QWEN_TIKTOKEN_TOKENIZER) => Some(load_qwen_tiktoken(p.clone())?),
         Some(KIMI_TIKTOKEN_TOKENIZER) => Some(load_kimi_tiktoken(p.as_ref())?),
         Some(inference_gguf::rwkv_tokenizer::RWKV_VOCAB_FILE) => Some(load_rwkv_vocab(p.as_ref())?),
+        Some(inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE) => {
+            Some(load_plamo_vocab(p.as_ref())?)
+        }
         Some(BPE_VOCAB) => Some(load_qwen2_vocab(p.as_ref())?),
         _ => None,
     };

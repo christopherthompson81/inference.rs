@@ -14,16 +14,12 @@ impl NormalModelLoader for NanbeigeLoader {
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = NanbeigeConfig::from_json(config)?;
         Ok(Box::new(NanbeigeModel::new(
-            &cfg,
+            &cfg.decoder_spec()?,
             vb,
-            false,
+            self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
             attention_mechanism,
         )?))
-    }
-
-    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
-        Ok(false)
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
@@ -94,7 +90,7 @@ impl DeviceMappedModelLoader for NanbeigeLoader {
         let cfg = NanbeigeConfig::from_json(config)?;
         Ok(Box::new(ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.logical_layers(),
+            num_layers: cfg.num_hidden_layers * cfg.loops().count,
             hidden_size: cfg.hidden_size,
             num_kv_heads: cfg.kv_heads(),
             num_attn_heads: cfg.num_attention_heads,

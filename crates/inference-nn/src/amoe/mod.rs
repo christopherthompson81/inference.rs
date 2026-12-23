@@ -256,6 +256,8 @@ pub trait MlpLayer: Send + Sync + AnyMoeTrainableLayer {
     /// be correctly ordered! for that model and it's implementation details
     fn new_added_delta(&self, _deltas: Vec<Option<Tensor>>) -> Result<Box<dyn MlpLayer>>;
     fn dtype_device(&self) -> (DType, Device);
+    /// Its tensors ISQ leaves alone.
+    fn add_residual(&self, _uvb: &crate::utils::unvarbuilder::UnVarBuilder) {}
 }
 
 pub trait AnyMoeTrainableLayer {

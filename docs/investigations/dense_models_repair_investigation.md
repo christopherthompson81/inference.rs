@@ -123,3 +123,123 @@ Greedy text over 48 tokens is the same as llama.cpp's for two of four prompts an
 readable here. A public fine-tune in the same layout is the nearest thing; it says nothing about the official config.
 
 **Implies:** Jais 2 stays off the page until someone with access runs the official file.
+
+## Run 8 - 2026-12-23 11:23
+
+**Question:** which of the reported Jais 1 faults are real, and does the 590M model match llama.cpp?
+
+**Command:** the `jais` case of `published_tiny`, first on the unchanged model; then the published safetensors and GGUFs
+against `llama-perplexity` on our F32 conversion of the same checkpoint (512 tokens, 6 chunks).
+
+**Finding:** all four reports hold: the checkpoint's GPT-2 `Conv1D` weights are transposed, the muP scale of the scores is
+`1/head_dim` and not `1/sqrt(head_dim)`, SiLU belongs on `c_fc2` and not on `c_fc`, and heads that are not a power of two take
+every second slope of twice as many. Not reported:
+- `alibi_scaling` was ignored;
+- the GGUF has the muP scales multiplied in, and a `config.json` beside it applied them a second time.
+
+The model is now the shared decoder with an ALiBi switch and transposed weights. Tiny: 1.4e-6 on the CPU, 4.3e-4 on CUDA; wrong
+variants 0.26 (no `alibi_scaling`) to 2.9 (no embedding scale). Real, base PPL 16.18:
+
+| run | mean KLD | median | PPL |
+| --- | --- | --- | --- |
+| ours, safetensors | 0.00084 | 0.00058 | 16.22 |
+| ours, F16 GGUF | 0.00072 | 0.00051 | 16.23 |
+| ours, Q8_0 GGUF | 0.00138 | 0.00105 | 16.25 |
+| llama.cpp, Q8_0 GGUF | 0.00078 | 0.00067 | 16.24 |
+
+Greedy text is llama.cpp's on two of four prompts and splits after 20 tokens on the others.
+
+**Implies:** Jais 1 is proven. It stays without paged attention, whose kernels take slopes but no scaling.
+
+## Run 9 - 2026-12-23 11:28
+
+**Question:** PLaMo 1: the reported names and K/V groups, and anything else?
+
+**Finding:** `model.layers.layers.N` and the groups are both real. The checkpoint's five K/V heads serve heads 0 and 5, 1 and 6
+and so on: they are tiled over the heads, not repeated next to each other, so a grouped attention needs Q and the output
+projection reordered. llama.cpp's converter does that to the file, which is why only the safetensors need it here
+(`StoredLayout::TiledHeads`). RoPE was on adjacent pairs, the reference rotates halves. Dead end: the tiny GGUF first failed on
+its pre-tokenizer, which was the fixture's fault and not the model's.
+
+Tiny: 2.9e-6 on the CPU, 2.7e-3 on CUDA; wrong pairing 3.0, neighbouring groups 4.8. Real 13B, Q4_K_M, against llama.cpp on the
+same file: mean KLD 0.00043, median 0.00026, PPL 16.32 to 16.33. Three of four greedy texts are identical over 48 tokens.
+
+**Implies:** the GGUF is proven; the safetensors have to be loaded once.
+
+## Run 10 - 2026-12-23 11:45
+
+**Question:** PLaMo 3: the reported norm offsets and YaRN, and why do the GGUFs differ?
+
+**Finding:** the old model read Hugging Face's common names (`self_attn`, `input_layernorm`), of which the checkpoint has none.
+Its norms store what is added to 1, 0.2, 1 and 1/5^1.5; YaRN was ignored; RoPE was on adjacent pairs. Two dead ends on the GGUF:
+1. it did not load, because the converter leaves `.weight` off the post norms;
+2. then it was off by 5.5: the converter has already added the offsets and we added them again. Stored layouts are now ignored
+   when the weights come from a GGUF or a UQFF.
+
+llama.cpp has no `truncate: false` for YaRN's range. With the same truncation in Python the two agree to 3.3e-6, without it they
+differ by 0.10, so that is the only difference; we follow Python for safetensors and for GGUFs.
+
+The GGUFs and the safetensors both need PLaMo's own tokenizer, a unigram model with byte fallback, which neither loader had.
+
+## Run 11 - 2026-12-23 11:48
+
+**Question:** the issue says no fault was found in Apertus and Nanbeige from safetensors. And their GGUFs?
+
+**Finding:** right for the safetensors. The Apertus GGUF needed names for its q/k norms and the `xielu.*` arrays, which a
+`config.json` beside the file does not have either. The Nanbeige GGUF rotated halves where the converter had permuted Q and K to
+adjacent pairs, and a file without a config ran GELU for SiLU (off by 0.82). Both models had copies of the decoder and no
+paged attention; both now run on the shared one, with an xIELU MLP and with loops over the layers.
+
+An Apertus checkpoint without its xIELU parameters used to run on made-up ones; now it is an error.
+
+## Run 12 - 2026-12-23 12:04
+
+**Question:** the tiny tests on CUDA.
+
+**Finding:** seven of eight pass; Apertus is off by 2.4e-2 with 2e-2 allowed. Rounding only the attention's inputs and output to
+f16 in transformers moves the same logits by 2.5e-2 (Arcee's and Jais 2's by about 1e-3), so the fixture amplifies rounding: its
+second layer had a positive `alpha_p` of 2 before softplus. With 0.25 there the same rounding moves it by 6.8e-3.
+
+**Implies:** the fixture was regenerated rather than the tolerance widened. Largest differences since, on every format, paged or
+not:
+
+| model | CPU | CUDA | smallest wrong variant |
+| --- | --- | --- | --- |
+| Apertus | 2.4e-6 | 7.6e-3 | 1.3 |
+| Nanbeige | 1.9e-6 | 2.1e-3 | 0.40 |
+| PLaMo 3 | 3.3e-6 | 3.2e-3 | 0.89 |
+
+## Run 13 - 2026-12-23 12:09
+
+**Question:** do the real PLaMo 3, Nanbeige 4.2 and Apertus match llama.cpp?
+
+**Command:** a BF16 conversion of each checkpoint as the base (512 tokens, 6 chunks), then `inference quantize kld --resident`.
+
+**Finding:**
+
+| run | PLaMo 3 0.8B mean / median | Nanbeige 4.2 3B | Apertus 8B |
+| --- | --- | --- | --- |
+| ours, safetensors | 0.0035 / 0.0012 | 0.0069 / 0.0007 | 0.00066 / 0.00051 |
+| ours, BF16 GGUF | 0.0036 / 0.0013 | 0.0075 / 0.0008 | 0.00066 / 0.00051 |
+| ours, published Q4_K_M | 0.141 / 0.063 | 0.121 / 0.027 | 0.0297 / 0.0178 |
+| llama.cpp, published Q4_K_M | 0.137 / 0.060 | 0.115 / 0.026 | 0.0294 / 0.0177 |
+
+PLaMo 3's published model only translates, so its perplexity on this text is meaningless (29000) and the match is what counts.
+Its translations of three sentences are llama.cpp's but for one comma. Nanbeige's and Apertus's texts are sensible and share
+long prefixes with llama.cpp's.
+
+**Implies:** the three are proven.
+
+## Run 14 - 2026-12-23 12:09
+
+**Question:** does our PLaMo tokenizer give the Python tokenizer's ids?
+
+**Command:** a scratch test over the published `tokenizer.jsonl` and GGUF vocabularies of PLaMo 2 and 3: English and Japanese
+sentences, a README, a C source, emoji and rare scripts, runs of spaces.
+
+**Finding:** the same ids on all prose, and every text decodes to itself. The scores were summed as floats, so ties fell either
+way; Python sums integers of 1e-4, and so do we now. What is left is ties: of two splits with equal scores Python takes the one
+whose first token is longer, the unigram model of the `tokenizers` crate the one whose last token is. That changes the order of
+the tokens in runs of spaces and repeated characters: 214 of 10234 ids in the C source for PLaMo 3, none in its README.
+
+**Implies:** kept; the pieces and their total score are the same. An exact match needs a unigram model of our own.

@@ -160,27 +160,27 @@ def maple_model(checkpoint):
 
 def llama_weights(c, bias=False, mlp=("up_proj", "down_proj"), dtype=BF16):
     heads, kv, head = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
-    ff = c["intermediate_size"]
+    hidden, ff = c["hidden_size"], c["intermediate_size"]
     tensors = {
-        "model.embed_tokens.weight": rand(VOCAB, HIDDEN), "model.norm.weight": norm(HIDDEN, dtype),
-        "lm_head.weight": rand(VOCAB, HIDDEN),
+        "model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm.weight": norm(hidden, dtype),
+        "lm_head.weight": rand(VOCAB, hidden),
     }
     if bias:
-        tensors["model.norm.bias"] = rand(HIDDEN)
+        tensors["model.norm.bias"] = rand(hidden)
     for layer in range(c["num_hidden_layers"]):
         p = f"model.layers.{layer}"
-        shapes = {"q_proj": (heads * head, HIDDEN), "k_proj": (kv * head, HIDDEN), "v_proj": (kv * head, HIDDEN),
-                  "o_proj": (HIDDEN, heads * head)}
+        shapes = {"q_proj": (heads * head, hidden), "k_proj": (kv * head, hidden), "v_proj": (kv * head, hidden),
+                  "o_proj": (hidden, heads * head)}
         linears = {f"{p}.self_attn.{name}": shape for name, shape in shapes.items()}
-        linears |= {f"{p}.mlp.{name}": (HIDDEN, ff) if name == "down_proj" else (ff, HIDDEN) for name in mlp}
+        linears |= {f"{p}.mlp.{name}": (hidden, ff) if name == "down_proj" else (ff, hidden) for name in mlp}
         for name, shape in linears.items():
             tensors[f"{name}.weight"] = rand(*shape)
             if bias:
                 tensors[f"{name}.bias"] = rand(shape[0])
         for name in ["input_layernorm", "post_attention_layernorm"]:
-            tensors[f"{p}.{name}.weight"] = norm(HIDDEN, dtype)
+            tensors[f"{p}.{name}.weight"] = norm(hidden, dtype)
             if bias:
-                tensors[f"{p}.{name}.bias"] = rand(HIDDEN)
+                tensors[f"{p}.{name}.bias"] = rand(hidden)
     return tensors
 
 
@@ -208,12 +208,194 @@ def jais2_weights(c):
     return llama_weights(c, bias=True)
 
 
+# six heads: a count that is no power of two takes ALiBi slopes of its own
+JAIS = {
+    "_name_or_path": "", "activation_function": "swiglu", "alibi_scaling": None, "architectures": ["JAISLMHeadModel"],
+    "attn_pdrop": 0.0,
+    "auto_map": {"AutoConfig": "configuration_jais.JAISConfig", "AutoModel": "modeling_jais.JAISModel",
+                 "AutoModelForCausalLM": "modeling_jais.JAISLMHeadModel"},
+    "bos_token_id": 0, "embd_pdrop": 0.0, "eos_token_id": 1, "initializer_range": 0.02, "layer_norm_epsilon": 1e-05,
+    "model_type": "jais", "mup_embeddings_scale": 9.1705785388303, "mup_output_alpha": 1.09518349815769,
+    "mup_scale_qk_dot_by_d": True, "mup_width_scale": 0.5, "n_embd": 48, "n_head": 6, "n_inner": 128, "n_layer": 2,
+    "n_positions": 512, "pad_token_id": 2, "position_embedding_type": "alibi", "reorder_and_upcast_attn": False,
+    "resid_pdrop": 0.0, "scale_attn_by_inverse_layer_idx": False, "scale_attn_weights": True, "torch_dtype": "float32",
+    "use_cache": True, "vocab_size": VOCAB,
+}
+
+
+def alibi_slopes(heads):
+    whole = 2 ** heads.bit_length() // 2
+    return [2 ** (-8 * (h + 1 if h < whole else h - whole + 0.5) / whole) for h in range(heads)]
+
+
+def jais_weights(c):
+    hidden, ff = c["n_embd"], c["n_inner"]
+    tensors = {
+        "transformer.wte.weight": rand(VOCAB, hidden), "transformer.ln_f.weight": norm(hidden),
+        "transformer.ln_f.bias": rand(hidden), "lm_head.weight": rand(VOCAB, hidden),
+        "transformer.relative_pe.slopes": torch.tensor(alibi_slopes(c["n_head"])).unsqueeze(-1),
+    }
+    for layer in range(c["n_layer"]):
+        p = f"transformer.h.{layer}"
+        # Conv1D: [in, out]
+        for name, shape in {"attn.c_attn": (hidden, 3 * hidden), "attn.c_proj": (hidden, hidden),
+                            "mlp.c_fc": (hidden, ff), "mlp.c_fc2": (hidden, ff), "mlp.c_proj": (ff, hidden)}.items():
+            tensors |= {f"{p}.{name}.weight": rand(*shape), f"{p}.{name}.bias": rand(shape[1])}
+        for name in ["ln_1", "ln_2"]:
+            tensors |= {f"{p}.{name}.weight": norm(hidden), f"{p}.{name}.bias": rand(hidden)}
+    return {name: tensor.float() for name, tensor in tensors.items()}
+
+
+def jais_model(checkpoint):
+    import transformers.pytorch_utils as pytorch_utils
+    from transformers import PreTrainedConfig, PreTrainedModel
+
+    # what transformers 5 dropped; the pruning and parallel helpers are only imported
+    PreTrainedConfig.add_cross_attention = False
+    pytorch_utils.find_pruneable_heads_and_indices = pytorch_utils.prune_conv1d_layer = None
+    parallel = types.ModuleType("transformers.utils.model_parallel_utils")
+    parallel.assert_device_map = parallel.get_device_map = None
+    sys.modules.setdefault(parallel.__name__, parallel)
+    PreTrainedModel.get_head_mask = lambda self, mask, layers: [None] * layers
+    return remote_model(checkpoint)
+
+
+# the published ten heads over five K/V heads, with a wrong `num_key_value_heads` as published
+PLAMO = {
+    "architectures": ["PlamoForCausalLM"],
+    "auto_map": {"AutoConfig": "modeling_plamo.PlamoConfig", "AutoModelForCausalLM": "modeling_plamo.PlamoForCausalLM"},
+    "bos_token_id": 0, "eos_token_id": 1, "hidden_act": "silu", "hidden_size": 80, "initializer_range": 0.02,
+    "intermediate_size": 96, "max_position_embeddings": 512, "model_type": "plamo", "n_shared_head": 2,
+    "num_attention_heads": 10, "num_hidden_layers": 2, "num_key_value_heads": 10, "pad_token_id": 2,
+    "rms_norm_eps": 1e-06, "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+    "vocab_size": VOCAB,
+}
+
+
+def plamo_weights(c):
+    shape = c | {"num_key_value_heads": 5, "head_dim": 8}
+    tensors = llama_weights(shape, mlp=("gate_proj", "up_proj", "down_proj"))
+    return {
+        name.replace("model.layers.", "model.layers.layers.").replace(".input_layernorm.", ".norm."): tensor
+        for name, tensor in tensors.items() if "post_attention_layernorm" not in name
+    }
+
+
+# YaRN's range ends between whole frequencies, and no norm is 1 without the offset its module adds
+PLAMO3 = IDS | {
+    "architectures": ["Plamo3ForCausalLM"],
+    "auto_map": {"AutoConfig": "modeling_plamo.Plamo3Config", "AutoModelForCausalLM": "modeling_plamo.Plamo3ForCausalLM"},
+    "dtype": "bfloat16", "head_dim": 32, "hidden_size": HIDDEN, "image_feature_size": None, "image_proj_type": "linear",
+    "image_token_id": None, "initial_context_length": 512, "intermediate_size": 96, "linear_type": "normal",
+    "max_position_embeddings": 4096, "model_type": "plamo3", "num_attention_heads": 4, "num_hidden_layers": 4,
+    "num_key_value_heads": 1, "rms_norm_eps": 1e-06, "rope_local_theta": 10000, "rope_scaling_factor": 8.0,
+    "rope_theta": 1000000, "scale_embedding": False, "sliding_window_pattern": 2, "tie_word_embeddings": False,
+    "use_cache": True, "window_size": 8,
+}
+
+
+def plamo3_weights(c):
+    hidden, ff, head = c["hidden_size"], c["intermediate_size"], c["head_dim"]
+    q, kv = c["num_attention_heads"] * head, c["num_key_value_heads"] * head
+    tensors = {
+        "model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm.weight": rand(hidden),
+        "lm_head.weight": rand(VOCAB, hidden),
+    }
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.layers.{layer}"
+        tensors |= {
+            f"{p}.mixer.qkv_proj.weight": rand(q + 2 * kv, hidden), f"{p}.mixer.o_proj.weight": rand(hidden, q),
+            f"{p}.mixer.q_norm.weight": rand(head), f"{p}.mixer.k_norm.weight": rand(head),
+            f"{p}.mlp.gate_up_proj.weight": rand(2 * ff, hidden), f"{p}.mlp.down_proj.weight": rand(hidden, ff),
+        }
+        for name in ["pre_mixer_norm", "post_mixer_norm", "pre_mlp_norm", "post_mlp_norm"]:
+            tensors[f"{p}.{name}.weight"] = rand(hidden)
+    return tensors
+
+
+APERTUS = IDS | {
+    "architectures": ["ApertusForCausalLM"], "attention_bias": False, "attention_dropout": 0.0, "dtype": "bfloat16",
+    "head_dim": 16, "hidden_act": "xielu", "hidden_dropout": 0.0, "hidden_size": HIDDEN, "initializer_range": 0.02,
+    "intermediate_size": 160, "max_position_embeddings": 512, "mlp_bias": False, "model_type": "apertus",
+    "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 1, "post_norm": False, "qk_norm": True,
+    "rms_norm_eps": 1e-05,
+    "rope_scaling": {"factor": 8.0, "high_freq_factor": 4.0, "low_freq_factor": 1.0,
+                     "original_max_position_embeddings": 64, "rope_type": "llama3", "type": "llama3"},
+    "rope_theta": 12000000, "tie_word_embeddings": False, "use_cache": True,
+}
+# alpha_p, alpha_n, beta and eps of each layer
+XIELU = [(-0.5, 1.25, 0.5, -0.25), (0.25, -0.75, 0.25, -0.5)]
+
+
+def apertus_weights(c):
+    tensors = {
+        name.replace("input_layernorm", "attention_layernorm")
+            .replace("post_attention_layernorm", "feedforward_layernorm"): tensor
+        for name, tensor in llama_weights(c).items()
+    }
+    for layer, (alpha_p, alpha_n, beta, eps) in enumerate(XIELU):
+        p = f"model.layers.{layer}"
+        tensors |= {
+            f"{p}.self_attn.q_norm.weight": norm(16, BF16), f"{p}.self_attn.k_norm.weight": norm(16, BF16),
+            f"{p}.mlp.act_fn.alpha_p": torch.tensor([alpha_p], dtype=BF16),
+            f"{p}.mlp.act_fn.alpha_n": torch.tensor([alpha_n], dtype=BF16),
+            f"{p}.mlp.act_fn.beta": torch.tensor(beta, dtype=BF16),
+            f"{p}.mlp.act_fn.eps": torch.tensor(eps, dtype=BF16),
+        }
+    return tensors
+
+
+# as published, the heads are wider than the hidden size
+NANBEIGE = IDS | {
+    "architectures": ["NanbeigeForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_nanbeige.NanbeigeConfig", "AutoModel": "modeling_nanbeige.NanbeigeModel",
+                 "AutoModelForCausalLM": "modeling_nanbeige.NanbeigeForCausalLM"},
+    "head_dim": 16, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 96,
+    "kv_channels": 16, "loop_loss_weights": [], "max_position_embeddings": 512, "model_type": "nanbeige",
+    "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 2, "num_loops": 2, "pretraining_tp": 1,
+    "rms_norm_eps": 1e-05, "rope_scaling": None, "rope_theta": 70000000, "skip_loop_final_norm": False,
+    "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+}
+
+
+def nanbeige_weights(c):
+    return llama_weights(c, mlp=("gate_proj", "up_proj", "down_proj"))
+
+
+def nanbeige_model(checkpoint):
+    from transformers import DynamicCache
+
+    # what transformers 5 dropped: no cache starts an empty one, which stays a cache
+    DynamicCache.from_legacy_cache = classmethod(lambda cls, _: cls())
+    DynamicCache.to_legacy_cache = lambda self: self
+    DynamicCache.get_max_length = lambda self: None
+    restore_default_rope_init()
+    return remote_model(checkpoint)
+
+
+# llama.cpp's converter knows only the published shapes and vocabulary
+def patch_plamo_converter():
+    from conversion.base import TextModel
+    from conversion.plamo import Plamo3Model, PlamoModel
+
+    PlamoModel.set_vocab = Plamo3Model.set_vocab = TextModel._set_vocab_gpt2
+    PlamoModel.shuffle_attn_q_weight = lambda self, q: q.reshape(2, 5, 8, 80).permute(1, 0, 2, 3).reshape(80, 80)
+    PlamoModel.shuffle_attn_output_weight = lambda self, o: o.reshape(80, 2, 5, 8).permute(0, 2, 1, 3).reshape(80, 80)
+
+
 # name: config, weights, the model Python runs (None when no Python code is published), pre-tokenizer
 CASES = {
     "maple": (MAPLE, maple_weights, maple_model, "qwen2"),
     "arcee": (ARCEE, llama_weights, transformers_model, "llama-bpe"),
     "jais2": (JAIS2, jais2_weights, transformers_model, "jais-2"),
+    "jais": (JAIS, jais_weights, jais_model, "jais"),
+    "plamo": (PLAMO, plamo_weights, remote_model, "llama-bpe"),
+    "plamo3": (PLAMO3, plamo3_weights, remote_model, "llama-bpe"),
+    "apertus": (APERTUS, apertus_weights, transformers_model, "tekken"),
+    "nanbeige": (NANBEIGE, nanbeige_weights, nanbeige_model, "llama-bpe"),
 }
+# llama.cpp has no truncate=false for YaRN's range
+LLAMA_CPP_DIFFERS = {"plamo3"}
 
 
 def main():
@@ -226,6 +408,7 @@ def main():
     llama, libs = args.llama_cpp.resolve(), args.build.resolve() / "bin"
     FIXTURES.mkdir(parents=True, exist_ok=True)
     llama_cpp.write_tokenizer(FIXTURES)
+    sys.path[:0] = [str(llama), str(llama / "gguf-py")]
     failed = False
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
@@ -243,7 +426,10 @@ def main():
                 shutil.copy(checkpoint / file, out / file)
 
             gguf = out / "model.gguf"
-            llama_cpp.convert(llama, checkpoint, pre, gguf)
+            if name.startswith("plamo"):
+                patch_plamo_converter()
+            # the muP scales the converter multiplies in take a weight past bf16's digits
+            llama_cpp.convert(llama, checkpoint, pre, gguf, "f32" if name == "jais" else "bf16")
             wide = llama_cpp.retype(gguf, work / f"{name}.f32.gguf", llama_cpp.ROUNDED_TYPES, "F32")
             _, tokens, logits = llama_cpp.run(program, wide, prompt)
             source = "llama.cpp"
@@ -255,7 +441,7 @@ def main():
                 worst = llama_cpp.largest_difference(python_logits, logits)
                 agrees = python_tokens == tokens and worst < LLAMA_CPP_TOLERANCE
                 print(f"{name}: llama.cpp is within {worst:.3g} of Python, same tokens {python_tokens == tokens}")
-                failed |= not agrees
+                failed |= not agrees and name not in LLAMA_CPP_DIFFERS
                 source, tokens, logits = "python", python_tokens, python_logits
             # the row after the last token has nothing to check it
             shown = [[round(x, SHOWN_DIGITS) for x in row] for row in logits[:-1]]
