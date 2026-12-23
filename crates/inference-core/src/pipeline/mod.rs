@@ -37,6 +37,8 @@ pub(crate) mod prompt_chunks;
 mod prompt_sweep_tests;
 #[cfg(test)]
 mod prompt_text_tests;
+#[cfg(test)]
+mod tool_prompt_tests;
 pub(crate) use prompt_chunks::CheckpointHints;
 mod response;
 pub(crate) mod sampling;

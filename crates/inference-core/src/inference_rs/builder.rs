@@ -158,15 +158,10 @@ impl InferenceRsBuilder {
             name.clone(),
             ToolCallbackWithTool {
                 callback: ToolCallbackKind::Text(tool_callback),
-                tool: Tool {
-                    tp: ToolType::Function,
-                    function: Function {
-                        description: None,
-                        name,
-                        parameters: None,
-                        strict: None,
-                    },
-                },
+                tool: Tool::from(Function {
+                    name,
+                    ..Default::default()
+                }),
             },
         );
         self

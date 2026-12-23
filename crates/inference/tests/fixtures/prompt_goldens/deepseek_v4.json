@@ -1042,6 +1042,208 @@
   "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Go.<\uff5cAssistant\uff5c></think>On it.\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"list_trips\">\n<\uff5cDSML\uff5cparameter name=\"text\" string=\"true\">a \"b\" & <c>\nnext</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"empty\" string=\"true\"></\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"number\" string=\"false\">-1.5</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"yes\" string=\"false\">true</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"nothing\" string=\"false\">null</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"list\" string=\"false\">[1, \"x\", {\"k\": []}]</\uff5cDSML\uff5cparameter>\n<\uff5cDSML\uff5cparameter name=\"a&\"b\" string=\"false\">2</\uff5cDSML\uff5cparameter>\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls><\uff5cend\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c><tool_result>done</tool_result><\uff5cAssistant\uff5c></think>"
  },
  {
+  "name": "unusual tools",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be kind."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [
+   {
+    "function": {
+     "description": "Weather for a place, as \"now\" & <later>",
+     "strict": true,
+     "returns": {
+      "type": "object",
+      "properties": {
+       "sky": {
+        "type": "string"
+       },
+       "low": {
+        "type": "number"
+       }
+      }
+     },
+     "parameters": {
+      "required": [
+       "place",
+       "at"
+      ],
+      "$defs": {
+       "point": {
+        "type": "object",
+        "required": [
+         "lon",
+         "lat"
+        ],
+        "properties": {
+         "lon": {
+          "maximum": 180.0,
+          "type": "number"
+         },
+         "lat": {
+          "type": "number",
+          "minimum": -90.0
+         }
+        }
+       }
+      },
+      "properties": {
+       "place": {
+        "description": "City, \u00e9t\u00e9 \u2708 \ud83d\ude00",
+        "type": "string",
+        "examples": [
+         "Oslo",
+         "K\u00f8ge"
+        ]
+       },
+       "at": {
+        "$ref": "#/$defs/point"
+       },
+       "days": {
+        "enum": [
+         7,
+         1,
+         3
+        ],
+        "type": "integer",
+        "default": 1
+       },
+       "limit": {
+        "type": "number",
+        "default": 1.0,
+        "maximum": 1000.0,
+        "minimum": 1e-07,
+        "exclusiveMaximum": 2.5e+20
+       },
+       "flags": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "zeta": {
+          "type": "boolean",
+          "default": true
+         },
+         "Alpha": {
+          "items": {
+           "type": "string"
+          },
+          "type": "array"
+         }
+        }
+       },
+       "count": {
+        "type": "integer",
+        "description": "How many",
+        "minimum": 0
+       }
+      },
+      "additionalProperties": false,
+      "type": "object"
+     },
+     "name": "get_weather",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    },
+    "examples": [
+     {
+      "place": "Oslo"
+     }
+    ],
+    "type": "function"
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "b": {
+        "type": "string"
+       },
+       "a": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "b"
+      ]
+     }
+    }
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Be kind.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"strict\": true, \"returns\": {\"type\": \"object\", \"properties\": {\"sky\": {\"type\": \"string\"}, \"low\": {\"type\": \"number\"}}}, \"parameters\": {\"required\": [\"place\", \"at\"], \"$defs\": {\"point\": {\"type\": \"object\", \"required\": [\"lon\", \"lat\"], \"properties\": {\"lon\": {\"maximum\": 180.0, \"type\": \"number\"}, \"lat\": {\"type\": \"number\", \"minimum\": -90.0}}}}, \"properties\": {\"place\": {\"description\": \"City, \u00e9t\u00e9 \u2708 \ud83d\ude00\", \"type\": \"string\", \"examples\": [\"Oslo\", \"K\u00f8ge\"]}, \"at\": {\"$ref\": \"#/$defs/point\"}, \"days\": {\"enum\": [7, 1, 3], \"type\": \"integer\", \"default\": 1}, \"limit\": {\"type\": \"number\", \"default\": 1.0, \"maximum\": 1000.0, \"minimum\": 1e-07, \"exclusiveMaximum\": 2.5e+20}, \"flags\": {\"type\": \"object\", \"additionalProperties\": false, \"properties\": {\"zeta\": {\"type\": \"boolean\", \"default\": true}, \"Alpha\": {\"items\": {\"type\": \"string\"}, \"type\": \"array\"}}}, \"count\": {\"type\": \"integer\", \"description\": \"How many\", \"minimum\": 0}}, \"additionalProperties\": false, \"type\": \"object\"}, \"name\": \"get_weather\", \"cache_control\": {\"type\": \"ephemeral\"}}\n{\"name\": \"list_trips\", \"description\": \"Saved trips\", \"parameters\": {\"type\": \"object\", \"properties\": {\"b\": {\"type\": \"string\"}, \"a\": {\"type\": \"string\"}}, \"required\": [\"b\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Hi<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "sparse tools",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be kind."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "properties": {},
+      "type": "object"
+     },
+     "description": "",
+     "name": "ping"
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "The time",
+     "parameters": {},
+     "strict": false
+    }
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Be kind.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"parameters\": {\"properties\": {}, \"type\": \"object\"}, \"description\": \"\", \"name\": \"ping\"}\n{\"name\": \"now\", \"description\": \"The time\", \"parameters\": {}, \"strict\": false}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Hi<\uff5cAssistant\uff5c><think>"
+ },
+ {
+  "name": "null fields in a tool",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be kind."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "strict": null,
+     "description": null,
+     "parameters": null
+    }
+   }
+  ],
+  "prompt": "<\uff5cbegin\u2581of\u2581sentence\uff5c>Be kind.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5ctool_calls>\" block like the following:\n\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5cparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5cparameter>\n...\n</\uff5cDSML\uff5cinvoke>\n<\uff5cDSML\uff5cinvoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5cinvoke>\n</\uff5cDSML\uff5ctool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"ping\", \"strict\": null, \"description\": null, \"parameters\": null}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<\uff5cUser\uff5c>Hi<\uff5cAssistant\uff5c><think>"
+ },
+ {
   "name": "no arguments",
   "messages": [
    {

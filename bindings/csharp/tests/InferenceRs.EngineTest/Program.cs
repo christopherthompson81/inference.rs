@@ -62,6 +62,7 @@ internal static class Program
         ModelsAreManagedAtRuntime(model);
         StreamsOutliveTheirEngine(model);
         HostToolsLoadAndBadOnesAreRefused(model);
+        ToolsReachTheTemplateAsSent(model);
         ALoadReportsItsProgress(model);
         AudioTranscribes(Path.Combine(model, ParakeetDir));
         StreamedAudioTranscribes(Path.Combine(model, StreamingDir), Path.Combine(model, ParakeetDir));
@@ -387,6 +388,28 @@ internal static class Program
         bad.Tools.Add(new HostTool("not json", call => ""));
         var refused = Throws(() => InferenceEngine.Load(Spec(model), bad));
         Check("a malformed tool definition is InvalidArgument", refused?.Status == InferenceStatus.InvalidArgument);
+    }
+
+    private static void ToolsReachTheTemplateAsSent(string model)
+    {
+        const string tools = """[{"function": {"parameters": {"required": ["zone"], "properties": {"zone": {"type": "string"}, "area": {"examples": [1.0, 2], "type": "number"}}, "type": "object"}, "returns": {"type": "string"}, "name": "find_place"}, "cache_control": {"type": "ephemeral"}, "type": "function"}]""";
+        var template = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".jinja");
+        try
+        {
+            // Refuses the request with the tools it would have written, so the error carries the prompt's text.
+            File.WriteAllText(template, "{% if tools %}{{ raise_exception(tools | tojson) }}{% endif %}");
+            var refusing = JsonNode.Parse(Spec(model))!;
+            refusing["runtime"]!["chat_template"] = template;
+            using var engine = InferenceEngine.Load(refusing.ToJsonString());
+            var request = JsonNode.Parse(ChatRequest(false))!;
+            request["tools"] = JsonNode.Parse(tools);
+            var refused = Throws(() => engine.Chat(request.ToJsonString()));
+            Check("tools reach the chat template as the client wrote them", refused is not null && ((string?)JsonNode.Parse(refused.Detail)!["error"]!["message"])?.Contains(tools) == true);
+        }
+        finally
+        {
+            File.Delete(template);
+        }
     }
 
     private static void ALoadReportsItsProgress(string model)

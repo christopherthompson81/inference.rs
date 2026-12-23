@@ -124,13 +124,11 @@ Run the tool yourself and send the result back as a `tool` message, or register 
 Set up a `Tool` with a `Function` definition and inspect `tool_calls` on the response:
 
 ```rust
-use std::collections::HashMap;
-
 use anyhow::Result;
 use inference::{
-    Function, IsqBits, ModelBuilder, RequestBuilder, TextMessageRole, Tool, ToolChoice, ToolType,
+    Function, IsqBits, ModelBuilder, RequestBuilder, TextMessageRole, Tool, ToolChoice,
 };
-use serde_json::{json, Value};
+use serde_json::{Map, Value, json};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -139,22 +137,20 @@ async fn main() -> Result<()> {
         .build()
         .await?;
 
-    let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+    let parameters: Map<String, Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {"city": {"type": "string"}},
         "required": ["city"],
         "additionalProperties": false
     }))?;
 
-    let tools = vec![Tool {
-        tp: ToolType::Function,
-        function: Function {
-            name: "get_weather".to_string(),
-            description: Some("Get the current weather in a city.".to_string()),
-            parameters: Some(parameters),
-            strict: Some(true),
-        },
-    }];
+    let tools = vec![Tool::from(Function {
+        name: "get_weather".to_string(),
+        description: Some("Get the current weather in a city.".to_string()),
+        parameters: Some(parameters),
+        strict: Some(true),
+        ..Default::default()
+    })];
 
     let request = RequestBuilder::new()
         .add_message(TextMessageRole::User, "What's the weather in Tokyo?")

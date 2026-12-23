@@ -7,6 +7,7 @@ pub mod files;
 pub mod images;
 #[cfg(feature = "openai")]
 pub mod openai;
+mod python_format;
 pub mod reasoning_parsers;
 pub mod request;
 pub mod response;

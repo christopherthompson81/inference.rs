@@ -259,6 +259,30 @@ fn generate_tool_impl(args: ToolArgs, input_fn: ItemFn) -> syn::Result<TokenStre
         .map(|name| quote! { args.#name })
         .collect();
 
+    let tool_definition = quote! {
+        /// Returns the Tool definition for this function
+        #fn_vis fn #tool_fn_name() -> inference::Tool {
+            let mut properties = serde_json::Map::<String, serde_json::Value>::new();
+
+            #(#property_schemas)*
+
+            let required: Vec<String> = vec![#(#required_array),*];
+
+            inference::Tool::from(inference::Function {
+                name: #tool_name.to_string(),
+                description: Some(#description.to_string()),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                })
+                .as_object()
+                .cloned(),
+                ..Default::default()
+            })
+        }
+    };
+
     // Build the output based on whether function is async or sync
     let output = if is_async {
         // Async function: its future runs on the blocking thread the engine calls tools on
@@ -276,32 +300,7 @@ fn generate_tool_impl(args: ToolArgs, input_fn: ItemFn) -> syn::Result<TokenStre
                 #(#args_struct_fields),*
             }
 
-            /// Returns the Tool definition for this function
-            #fn_vis fn #tool_fn_name() -> inference::Tool {
-                let mut properties = std::collections::HashMap::<String, serde_json::Value>::new();
-
-                #(#property_schemas)*
-
-                let required: Vec<String> = vec![#(#required_array),*];
-
-                let parameters: std::collections::HashMap<String, serde_json::Value> = serde_json::from_value(
-                    serde_json::json!({
-                        "type": "object",
-                        "properties": properties,
-                        "required": required,
-                    })
-                ).expect("Failed to create tool parameters");
-
-                inference::Tool {
-                    tp: inference::ToolType::Function,
-                    function: inference::Function {
-                        description: Some(#description.to_string()),
-                        name: #tool_name.to_string(),
-                        parameters: Some(parameters),
-                        strict: None,
-                    },
-                }
-            }
+            #tool_definition
 
             /// Returns a callback that runs this function on the engine's blocking pool, driving its future there
             #fn_vis fn #callback_fn_name() -> std::sync::Arc<inference::ToolCallback> {
@@ -338,32 +337,7 @@ fn generate_tool_impl(args: ToolArgs, input_fn: ItemFn) -> syn::Result<TokenStre
                 #(#args_struct_fields),*
             }
 
-            /// Returns the Tool definition for this function
-            #fn_vis fn #tool_fn_name() -> inference::Tool {
-                let mut properties = std::collections::HashMap::<String, serde_json::Value>::new();
-
-                #(#property_schemas)*
-
-                let required: Vec<String> = vec![#(#required_array),*];
-
-                let parameters: std::collections::HashMap<String, serde_json::Value> = serde_json::from_value(
-                    serde_json::json!({
-                        "type": "object",
-                        "properties": properties,
-                        "required": required,
-                    })
-                ).expect("Failed to create tool parameters");
-
-                inference::Tool {
-                    tp: inference::ToolType::Function,
-                    function: inference::Function {
-                        description: Some(#description.to_string()),
-                        name: #tool_name.to_string(),
-                        parameters: Some(parameters),
-                        strict: None,
-                    },
-                }
-            }
+            #tool_definition
 
             /// Returns a sync callback that wraps this function for tool execution
             #fn_vis fn #callback_fn_name() -> std::sync::Arc<inference::ToolCallback> {

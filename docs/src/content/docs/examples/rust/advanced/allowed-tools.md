@@ -16,14 +16,12 @@ Run with: `cargo run --release --example allowed_tools -p inference-examples`
 //!
 //! Run with: `cargo run --release --example allowed_tools -p inference-examples`
 
-use std::collections::HashMap;
-
 use anyhow::Result;
 use inference::{
     AllowedToolChoice, AllowedToolsMode, AllowedToolsToolChoice, AllowedToolsToolChoiceType,
-    Function, IsqBits, ModelBuilder, RequestBuilder, TextMessageRole, Tool, ToolChoice, ToolType,
+    Function, IsqBits, ModelBuilder, RequestBuilder, TextMessageRole, Tool, ToolChoice,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -33,7 +31,7 @@ async fn main() -> Result<()> {
         .build()
         .await?;
 
-    let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+    let parameters: Map<String, Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "city": {
@@ -45,24 +43,20 @@ async fn main() -> Result<()> {
     }))?;
 
     let tools = vec![
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                description: Some("Get the current weather for a city.".to_string()),
-                name: "get_weather".to_string(),
-                parameters: Some(parameters.clone()),
-                strict: Some(true),
-            },
-        },
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                description: Some("Book a flight to a city.".to_string()),
-                name: "book_flight".to_string(),
-                parameters: Some(parameters),
-                strict: Some(true),
-            },
-        },
+        Tool::from(Function {
+            description: Some("Get the current weather for a city.".to_string()),
+            name: "get_weather".to_string(),
+            parameters: Some(parameters.clone()),
+            strict: Some(true),
+            ..Default::default()
+        }),
+        Tool::from(Function {
+            description: Some("Book a flight to a city.".to_string()),
+            name: "book_flight".to_string(),
+            parameters: Some(parameters),
+            strict: Some(true),
+            ..Default::default()
+        }),
     ];
 
     let response = model

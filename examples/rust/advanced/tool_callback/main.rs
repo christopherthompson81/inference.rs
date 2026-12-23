@@ -5,7 +5,7 @@
 use anyhow::Result;
 use inference::{
     CalledFunction, Function, IsqBits, ModelBuilder, SearchResult, TextMessageRole, TextMessages,
-    Tool, ToolCallContext, ToolType,
+    Tool, ToolCallContext,
 };
 use std::fs;
 use std::sync::Arc;
@@ -36,19 +36,17 @@ fn local_search(query: &str) -> Result<Vec<SearchResult>> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let parameters = std::collections::HashMap::from([(
-        "query".to_string(),
-        serde_json::json!({"type": "string", "description": "Query"}),
-    )]);
-    let tool = Tool {
-        tp: ToolType::Function,
-        function: Function {
-            description: Some("Local filesystem search".to_string()),
-            name: "local_search".to_string(),
-            parameters: Some(parameters),
-            strict: None,
-        },
-    };
+    let parameters = serde_json::from_value(serde_json::json!({
+        "type": "object",
+        "properties": {"query": {"type": "string", "description": "Query"}},
+        "required": ["query"],
+    }))?;
+    let tool = Tool::from(Function {
+        description: Some("Local filesystem search".to_string()),
+        name: "local_search".to_string(),
+        parameters: Some(parameters),
+        ..Default::default()
+    });
 
     // Every request offers the tool, and the engine runs the callback when the model calls it.
     let model = ModelBuilder::new("google/gemma-4-E4B-it")

@@ -313,6 +313,31 @@ impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
     }
 }
 
+/// The object of a type with a `#[json(layout)]` field. `layout` has every key of the object in the order its author
+/// wrote them, and the value of those that are not in `fields`; one that is takes its value from there, null for none.
+/// `fields` it lacks are written if they have a value: before the rest when it places none of them, else after.
+pub fn in_layout(
+    layout: &Map<String, Value>,
+    fields: Vec<(&str, Option<Value>)>,
+) -> Map<String, Value> {
+    let is_placed = |(name, _): &(&str, Option<Value>)| layout.contains_key(*name);
+    let any_placed = fields.iter().any(is_placed);
+    let (placed, others): (Vec<_>, Vec<_>) = fields.into_iter().partition(is_placed);
+    let others = others
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_string(), value?)));
+    let mut written = layout.clone();
+    for (name, value) in placed {
+        written[name] = value.unwrap_or_default();
+    }
+    if any_placed {
+        written.extend(others);
+        written
+    } else {
+        others.chain(written).collect()
+    }
+}
+
 /// `FromJson` through a type's own `Deserialize`, for types whose decoding is hand-written.
 pub fn from_serde<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, JsonError> {
     T::deserialize(v).map_err(JsonError::serde)
@@ -365,6 +390,18 @@ pub mod __private {
     pub fn str<'a>(v: &'a Value, expected: &str) -> Result<&'a str, JsonError> {
         v.as_str()
             .ok_or_else(|| JsonError::invalid_type(v, expected))
+    }
+
+    /// The keys of `o` in order, those of `fields` under their own name and without their values.
+    pub fn layout(o: &Map<String, Value>, fields: &[(&str, &str)]) -> Map<String, Value> {
+        o.iter()
+            .map(
+                |(key, value)| match fields.iter().find(|(name, _)| name == key) {
+                    Some((_, field)) => (field.to_string(), Value::Null),
+                    None => (key.clone(), value.clone()),
+                },
+            )
+            .collect()
     }
 
     /// The value at `key` or the first alias present, with the key it was found under.

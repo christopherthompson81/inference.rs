@@ -2,10 +2,9 @@
 //! `INFERENCE_TEST_QWEN3_5_GGUF` is a local file and the build has CUDA. The reply runs on the resident CUDA sampler
 //! until the call begins and its grammar needs the host sampler.
 
-use std::collections::HashMap;
 use std::path::Path;
 
-use inference::{Function, GgufModelBuilder, RequestBuilder, TextMessageRole, Tool, ToolType};
+use inference::{Function, GgufModelBuilder, RequestBuilder, TextMessageRole, Tool};
 use serde_json::{Value, json};
 
 const GGUF_ENV: &str = "INFERENCE_TEST_QWEN3_5_GGUF";
@@ -13,20 +12,17 @@ const MAX_TOKENS: usize = 768;
 const PROMPT: &str = "What is the weather in Paris right now? Look it up with the tool.";
 
 fn weather_tool() -> anyhow::Result<Tool> {
-    let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": { "city": { "type": "string", "description": "The city to look up." } },
         "required": ["city"],
     }))?;
-    Ok(Tool {
-        tp: ToolType::Function,
-        function: Function {
-            description: Some("Get the current weather for a city.".to_string()),
-            name: "get_weather".to_string(),
-            parameters: Some(parameters),
-            strict: None,
-        },
-    })
+    Ok(Tool::from(Function {
+        description: Some("Get the current weather for a city.".to_string()),
+        name: "get_weather".to_string(),
+        parameters: Some(parameters),
+        ..Default::default()
+    }))
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 //! `#[derive(FromJson)]`: decodes a struct or enum from a `serde_json::Value` through `inference_json`'s shared
 //! helpers, reading the type's `#[serde(...)]` attributes with serde's meaning, and implements `Deserialize` by way of
 //! a `Value`. Serialize-only attributes are ignored; an attribute the decoder cannot honor is a compile error.
+//! A field marked `#[json(layout)]` gets what `inference_json::in_layout` writes the object back from.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
@@ -39,6 +40,7 @@ struct Member {
     default: Option<Option<Path>>,
     skip: bool,
     flatten: bool,
+    layout: bool,
     decoder: Decoder,
     other: bool,
     untagged: bool,
@@ -188,6 +190,9 @@ fn member_attrs(attrs: &[Attribute]) -> syn::Result<Member> {
             if m.path.is_ident("serde") {
                 f.decoder = Decoder::Json(quote!(::inference_json::from_serde));
                 Ok(())
+            } else if m.path.is_ident("layout") {
+                f.layout = true;
+                Ok(())
             } else {
                 Err(m.error("FromJson: unsupported #[json] attribute"))
             }
@@ -276,6 +281,8 @@ fn named_fields(
     let pv = private();
     let mut inits = Vec::new();
     let mut keys = Vec::new();
+    let mut names = Vec::new();
+    let mut layout = None;
     for f in &fields.named {
         let a = member_attrs(&f.attrs)?;
         let ident = f.ident.as_ref().unwrap();
@@ -285,7 +292,19 @@ fn named_fields(
             None => renamed(&ident_name(ident), c.rename_all.as_deref(), false)
                 .map_err(|e| syn::Error::new_spanned(ident, e))?,
         };
+        if a.layout {
+            layout = Some(ident);
+            continue;
+        }
         let aliases = &a.aliases;
+        if !a.skip && !a.flatten {
+            names.extend(
+                aliases
+                    .iter()
+                    .chain([&key])
+                    .map(|name| quote!((#name, #key))),
+            );
+        }
         let default_value = match (&a.default, defaults) {
             (Some(Some(p)), _) => Some(quote!(#p())),
             (Some(None), _) => Some(quote!(<#ty as ::core::default::Default>::default())),
@@ -323,6 +342,9 @@ fn named_fields(
             }
         };
         inits.push(quote!(#ident: #init));
+    }
+    if let Some(ident) = layout {
+        inits.push(quote!(#ident: #pv::layout(o, &[#(#names),*])));
     }
     Ok(NamedFields { inits, keys })
 }

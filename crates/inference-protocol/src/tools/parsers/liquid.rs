@@ -406,18 +406,13 @@ mod tests {
     use super::LiquidParser;
     use crate::tools::parsers::{ToolFormatParser, extract_model_specific_message};
     use crate::tools::{CalledFunctionParameters, ToolCallingMatcher, ToolChoice};
-    use crate::{Function, Tool, ToolType};
+    use crate::{Function, Tool};
 
     fn tool(name: &str) -> Tool {
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: name.to_string(),
-                description: None,
-                parameters: None,
-                strict: None,
-            },
-        }
+        Tool::from(Function {
+            name: name.to_string(),
+            ..Default::default()
+        })
     }
 
     #[test]

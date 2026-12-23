@@ -66,7 +66,10 @@ impl GemmaLarkBuilder {
             .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
             .unwrap_or_default();
 
-        // Build pair rules - iteration is alphabetical (BTreeMap).
+        // the template writes declarations and calls with `dictsort`, which ignores case
+        let mut props = props.iter().collect::<Vec<_>>();
+        props.sort_by_key(|(name, _)| name.to_lowercase());
+
         let mut req_pairs = Vec::new();
         let mut opt_pairs = Vec::new();
 
@@ -274,40 +277,34 @@ fn lark_escape_str(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inference_mcp::{Function, ToolType};
+    use inference_mcp::Function;
 
     fn strict_weather_tool() -> crate::Tool {
-        crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "get_weather".to_string(),
-                description: Some("Get weather".to_string()),
-                parameters: Some(
-                    serde_json::from_value(serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "city": { "type": "string" },
-                            "temp": { "type": "number" }
-                        },
-                        "required": ["city"]
-                    }))
-                    .unwrap(),
-                ),
-                strict: Some(true),
-            },
-        }
+        crate::Tool::from(Function {
+            name: "get_weather".to_string(),
+            description: Some("Get weather".to_string()),
+            parameters: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "city": { "type": "string" },
+                        "temp": { "type": "number" }
+                    },
+                    "required": ["city"]
+                }))
+                .unwrap(),
+            ),
+            strict: Some(true),
+            ..Default::default()
+        })
     }
 
     fn non_strict_search_tool() -> crate::Tool {
-        crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "search".to_string(),
-                description: Some("Search".to_string()),
-                parameters: None,
-                strict: None,
-            },
-        }
+        crate::Tool::from(Function {
+            name: "search".to_string(),
+            description: Some("Search".to_string()),
+            ..Default::default()
+        })
     }
 
     #[test]
@@ -344,26 +341,23 @@ mod tests {
 
     #[test]
     fn strict_grammar_enum() {
-        let tools = [crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "set_unit".to_string(),
-                description: None,
-                parameters: Some(
-                    serde_json::from_value(serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "unit": {
-                                "type": "string",
-                                "enum": ["celsius", "fahrenheit"]
-                            }
+        let tools = [crate::Tool::from(Function {
+            name: "set_unit".to_string(),
+            parameters: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "unit": {
+                            "type": "string",
+                            "enum": ["celsius", "fahrenheit"]
                         }
-                    }))
-                    .unwrap(),
-                ),
-                strict: Some(true),
-            },
-        }];
+                    }
+                }))
+                .unwrap(),
+            ),
+            strict: Some(true),
+            ..Default::default()
+        })];
         let mut builder = GemmaLarkBuilder::new();
         let branches: Vec<String> = tools.iter().map(|t| builder.emit_tool_branch(t)).collect();
         builder.emit_shared_rules();
@@ -375,25 +369,22 @@ mod tests {
 
     #[test]
     fn strict_grammar_numeric_enum() {
-        let tools = [crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "set_level".to_string(),
-                description: None,
-                parameters: Some(
-                    serde_json::from_value(serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "level": {
-                                "enum": [1, 2, 3.25]
-                            }
+        let tools = [crate::Tool::from(Function {
+            name: "set_level".to_string(),
+            parameters: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "level": {
+                            "enum": [1, 2, 3.25]
                         }
-                    }))
-                    .unwrap(),
-                ),
-                strict: Some(true),
-            },
-        }];
+                    }
+                }))
+                .unwrap(),
+            ),
+            strict: Some(true),
+            ..Default::default()
+        })];
         let mut builder = GemmaLarkBuilder::new();
         let branches: Vec<String> = tools.iter().map(|t| builder.emit_tool_branch(t)).collect();
         builder.emit_shared_rules();
@@ -406,29 +397,26 @@ mod tests {
 
     #[test]
     fn strict_grammar_nested_object() {
-        let tools = [crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "configure".to_string(),
-                description: None,
-                parameters: Some(
-                    serde_json::from_value(serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "config": {
-                                "type": "object",
-                                "properties": {
-                                    "url": { "type": "string" },
-                                    "retries": { "type": "integer" }
-                                }
+        let tools = [crate::Tool::from(Function {
+            name: "configure".to_string(),
+            parameters: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "config": {
+                            "type": "object",
+                            "properties": {
+                                "url": { "type": "string" },
+                                "retries": { "type": "integer" }
                             }
                         }
-                    }))
-                    .unwrap(),
-                ),
-                strict: Some(true),
-            },
-        }];
+                    }
+                }))
+                .unwrap(),
+            ),
+            strict: Some(true),
+            ..Default::default()
+        })];
         let mut builder = GemmaLarkBuilder::new();
         let branches: Vec<String> = tools.iter().map(|t| builder.emit_tool_branch(t)).collect();
         builder.emit_shared_rules();
@@ -442,26 +430,23 @@ mod tests {
 
     #[test]
     fn strict_grammar_array() {
-        let tools = [crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "batch".to_string(),
-                description: None,
-                parameters: Some(
-                    serde_json::from_value(serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "ids": {
-                                "type": "array",
-                                "items": { "type": "integer" }
-                            }
+        let tools = [crate::Tool::from(Function {
+            name: "batch".to_string(),
+            parameters: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "ids": {
+                            "type": "array",
+                            "items": { "type": "integer" }
                         }
-                    }))
-                    .unwrap(),
-                ),
-                strict: Some(true),
-            },
-        }];
+                    }
+                }))
+                .unwrap(),
+            ),
+            strict: Some(true),
+            ..Default::default()
+        })];
         let mut builder = GemmaLarkBuilder::new();
         let branches: Vec<String> = tools.iter().map(|t| builder.emit_tool_branch(t)).collect();
         builder.emit_shared_rules();
@@ -502,25 +487,22 @@ mod tests {
     fn strict_grammar_all_required_fixed_order() {
         // Both fields required - grammar should emit them in fixed
         // alphabetical order with no ? and no bag pattern.
-        let tools = [crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "send".to_string(),
-                description: None,
-                parameters: Some(
-                    serde_json::from_value(serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "to": { "type": "string" },
-                            "body": { "type": "string" }
-                        },
-                        "required": ["to", "body"]
-                    }))
-                    .unwrap(),
-                ),
-                strict: Some(true),
-            },
-        }];
+        let tools = [crate::Tool::from(Function {
+            name: "send".to_string(),
+            parameters: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "to": { "type": "string" },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["to", "body"]
+                }))
+                .unwrap(),
+            ),
+            strict: Some(true),
+            ..Default::default()
+        })];
         let mut builder = GemmaLarkBuilder::new();
         let branches: Vec<String> = tools.iter().map(|t| builder.emit_tool_branch(t)).collect();
         builder.emit_shared_rules();
@@ -540,6 +522,14 @@ mod tests {
         assert!(
             !args_line.contains('*'),
             "all-required should not use bag pattern"
+        );
+        let pairs = lark
+            .lines()
+            .filter(|l| l.starts_with('p') && l.contains("\":\""))
+            .collect::<Vec<_>>();
+        assert!(
+            pairs[0].contains("body") && pairs[1].contains("to"),
+            "{lark}"
         );
     }
 }

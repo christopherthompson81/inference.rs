@@ -2,13 +2,11 @@
 //!
 //! Run with: `cargo run --release --example tools -p inference-examples`
 
-use std::collections::HashMap;
-
 use anyhow::Result;
 use inference::{
-    Function, IsqBits, ModelBuilder, RequestBuilder, TextMessageRole, Tool, ToolChoice, ToolType,
+    Function, IsqBits, ModelBuilder, RequestBuilder, TextMessageRole, Tool, ToolChoice,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 #[derive(serde::Deserialize, Debug, Clone)]
 struct GetWeatherInput {
@@ -30,7 +28,7 @@ async fn main() -> Result<()> {
         .build()
         .await?;
 
-    let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+    let parameters: Map<String, Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "place": {
@@ -41,15 +39,13 @@ async fn main() -> Result<()> {
         "required": ["place"],
     }))?;
 
-    let tools = vec![Tool {
-        tp: ToolType::Function,
-        function: Function {
-            description: Some("Get the weather for a certain city.".to_string()),
-            name: "get_weather".to_string(),
-            parameters: Some(parameters),
-            strict: Some(true),
-        },
-    }];
+    let tools = vec![Tool::from(Function {
+        description: Some("Get the weather for a certain city.".to_string()),
+        name: "get_weather".to_string(),
+        parameters: Some(parameters),
+        strict: Some(true),
+        ..Default::default()
+    })];
 
     // We will keep all the messages here
     let mut messages = RequestBuilder::new()

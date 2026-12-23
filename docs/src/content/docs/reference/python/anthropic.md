@@ -241,10 +241,12 @@ One of: `Union[str, list[AnthropicContentBlock]]`.
 | --- | --- | --- |
 | `allowed_domains` | `list[str] \| None` | optional |
 | `blocked_domains` | `list[str] \| None` | optional |
+| `cache_control` | `dict[str, Any] \| None` | optional |
 | `description` | `str \| None` | optional |
 | `input_schema` | `dict[str, Any] \| None` | optional |
 | `max_uses` | `int \| None` | optional |
 | `name` | `str \| None` | optional |
+| `strict` | `bool \| None` | optional |
 | `type` | `str \| None` | optional |
 | `user_location` | `AnthropicWebSearchUserLocation \| None` | optional |
 

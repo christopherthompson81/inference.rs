@@ -1248,7 +1248,10 @@ pub(crate) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
     if !this.tool_callbacks().is_empty() {
         let tools = probe.tools.get_or_insert_with(Vec::new);
 
-        for (name, callback_with_tool) in this.tool_callbacks() {
+        // a map's own order differs between runs, which would change the prompt
+        let mut registered = this.tool_callbacks().iter().collect::<Vec<_>>();
+        registered.sort_by_key(|(name, _)| *name);
+        for (name, callback_with_tool) in registered {
             if is_shell_tool(name) && !probe.enable_shell {
                 continue;
             }

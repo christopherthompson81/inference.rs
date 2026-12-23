@@ -39,4 +39,5 @@ mod keyed;
 mod mcp;
 mod model_manager;
 mod realtime_route;
+mod tool_definitions;
 mod transcription_route;

@@ -217,7 +217,7 @@ pub struct AnthropicImageSource {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
+#[derive(Debug, Clone, Default, inference_json::FromJson, Serialize, ToSchema)]
 pub struct AnthropicTool {
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub tp: Option<String>,
@@ -228,6 +228,9 @@ pub struct AnthropicTool {
     #[schema(value_type = Option<Object>)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<Value>,
+    /// Constrains the generated input to `input_schema`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +239,15 @@ pub struct AnthropicTool {
     pub blocked_domains: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_location: Option<AnthropicWebSearchUserLocation>,
+    /// Accepted for compatibility; breakpoints on the messages and the system prompt say how long the prefix is kept.
+    #[schema(value_type = Option<Object>)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<Value>,
+    /// Other fields, which a client tool hands to the model, and the place of the ones above.
+    #[json(layout)]
+    #[serde(skip_serializing)]
+    #[schema(ignore)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
@@ -712,6 +724,19 @@ fn parse_cache_ttl_secs(ttl: &str) -> Option<u64> {
     }
 }
 
+/// Fields of a tool that tell the server what to do with it, which the model does not see.
+const ANTHROPIC_SERVER_FIELDS: &[&str] = &[
+    "type",
+    "max_uses",
+    "allowed_domains",
+    "blocked_domains",
+    "user_location",
+    "cache_control",
+    "allowed_callers",
+    "defer_loading",
+    "eager_input_streaming",
+];
+
 impl TryFrom<AnthropicTool> for Tool {
     type Error = anyhow::Error;
 
@@ -729,15 +754,25 @@ impl TryFrom<AnthropicTool> for Tool {
             );
         };
 
-        Ok(Self {
-            tp: ToolType::Function,
-            function: Function {
-                description: tool.description,
-                name,
-                parameters: Some(input_schema.into_iter().collect::<HashMap<_, _>>()),
-                strict: None,
-            },
-        })
+        // what describes the function goes to the model where the client wrote it; the rest is for the server
+        let extra = tool
+            .extra
+            .into_iter()
+            .filter_map(|(key, value)| match key.as_str() {
+                "input_schema" => Some(("parameters".to_string(), value)),
+                "name" | "description" | "strict" => Some((key, value)),
+                _ if ANTHROPIC_SERVER_FIELDS.contains(&key.as_str()) => None,
+                _ => Some((key, value)),
+            })
+            .collect();
+        Ok(Self::from(Function {
+            name,
+            description: tool.description,
+            parameters: Some(input_schema),
+            strict: tool.strict,
+            extra,
+            ..Default::default()
+        }))
     }
 }
 

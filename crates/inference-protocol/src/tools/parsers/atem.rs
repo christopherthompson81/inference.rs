@@ -476,12 +476,8 @@ fn emit_arguments(
                 .collect::<std::collections::HashSet<_>>()
         })
         .unwrap_or_default();
-    let mut names = properties.keys().collect::<Vec<_>>();
-    names.sort();
-    names.sort_by_key(|name| !required.contains(name.as_str()));
-
     let mut parameters = Vec::new();
-    for (property_index, name) in names.into_iter().enumerate() {
+    for (property_index, name) in properties.keys().enumerate() {
         let parameter = format!("parameter_{tool_index}_{property_index}");
         let value_rule = strict_value_rule(&properties[name], tool_index, property_index, schemas);
         rules.push(format!(
@@ -573,7 +569,7 @@ fn recipient_prefix(prefix: &str, tool_name: &str) -> String {
 mod tests {
     use super::*;
     use crate::tools::parsers::specialize_tool_call_grammar;
-    use inference_mcp::{Function, ToolType};
+    use inference_mcp::Function;
     use serde_json::json;
     use std::sync::Arc;
 
@@ -608,52 +604,47 @@ mod tests {
     }
 
     fn weather_tool(strict: bool) -> Tool {
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "get_weather".to_string(),
-                description: Some("Get weather".to_string()),
-                parameters: Some(
-                    serde_json::from_value(json!({
-                        "type": "object",
-                        "properties": {
-                            "city": {"type": "string"},
-                            "days": {"type": "integer"}
-                        },
-                        "required": ["city"]
-                    }))
-                    .unwrap(),
-                ),
-                strict: strict.then_some(true),
-            },
-        }
+        Tool::from(Function {
+            name: "get_weather".to_string(),
+            description: Some("Get weather".to_string()),
+            parameters: Some(
+                serde_json::from_value(json!({
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"}
+                    },
+                    "required": ["city"]
+                }))
+                .unwrap(),
+            ),
+            strict: strict.then_some(true),
+            ..Default::default()
+        })
     }
 
     fn nullable_string_tool() -> Tool {
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "lookup".to_string(),
-                description: None,
-                parameters: Some(
-                    serde_json::from_value(json!({
-                        "type": "object",
-                        "properties": {
-                            "code": {
-                                "anyOf": [
-                                    {"type": "string"},
-                                    {"type": "null"}
-                                ]
-                            },
-                            "mode": {"enum": ["fast", null]}
+        Tool::from(Function {
+            name: "lookup".to_string(),
+            parameters: Some(
+                serde_json::from_value(json!({
+                    "type": "object",
+                    "properties": {
+                        "code": {
+                            "anyOf": [
+                                {"type": "string"},
+                                {"type": "null"}
+                            ]
                         },
-                        "required": ["code", "mode"]
-                    }))
-                    .unwrap(),
-                ),
-                strict: Some(true),
-            },
-        }
+                        "mode": {"enum": ["fast", null]}
+                    },
+                    "required": ["code", "mode"]
+                }))
+                .unwrap(),
+            ),
+            strict: Some(true),
+            ..Default::default()
+        })
     }
 
     #[test]

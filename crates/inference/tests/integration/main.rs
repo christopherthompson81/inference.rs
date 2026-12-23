@@ -123,6 +123,7 @@ mod spark2_5_tiny;
 mod step3p5_tiny;
 mod t5_tiny;
 mod tiny_harness;
+mod tool_definitions_tiny;
 mod transformers_parity;
 mod ultravox_tiny;
 mod vibevoice_asr_tiny;

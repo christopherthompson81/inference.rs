@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -13,7 +13,7 @@ use inference_core::remote_fetch::{FetchOptions, NetworkPolicy, fetch_limited};
 pub(crate) use inference_core::search::{
     EXTRACT_TOOL_NAME, SEARCH_TOOL_NAME, SearchFunctionParameters, SearchResult, search_tool_called,
 };
-use inference_core::{Function, Tool, ToolType, WebSearchOptions, WebSearchUserLocation};
+use inference_core::{Function, Tool, WebSearchOptions, WebSearchUserLocation};
 
 const SEARCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SEARCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,7 +106,7 @@ pub struct ExtractFunctionParameters {
 
 pub fn get_search_tools(web_search_options: &WebSearchOptions) -> Result<Vec<Tool>> {
     let search_tool = {
-        let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+        let parameters: serde_json::Map<String, Value> = serde_json::from_value(json!({
             "type": "object",
             "properties": {
                 "query": {
@@ -140,19 +140,17 @@ pub fn get_search_tools(web_search_options: &WebSearchOptions) -> Result<Vec<Too
             .search_description
             .as_deref()
             .unwrap_or(SEARCH_DESCRIPTION);
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                description: Some(format!("{description}{location_details}")),
-                name: SEARCH_TOOL_NAME.to_string(),
-                parameters: Some(parameters),
-                strict: Some(true),
-            },
-        }
+        Tool::from(Function {
+            description: Some(format!("{description}{location_details}")),
+            name: SEARCH_TOOL_NAME.to_string(),
+            parameters: Some(parameters),
+            enforce_parameters: true,
+            ..Default::default()
+        })
     };
 
     let extract_tool = {
-        let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+        let parameters: serde_json::Map<String, Value> = serde_json::from_value(json!({
             "type": "object",
             "properties": {
                 "url": {
@@ -167,15 +165,13 @@ pub fn get_search_tools(web_search_options: &WebSearchOptions) -> Result<Vec<Too
             .extract_description
             .as_deref()
             .unwrap_or(EXTRACT_DESCRIPTION);
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                description: Some(description.to_string()),
-                name: EXTRACT_TOOL_NAME.to_string(),
-                parameters: Some(parameters),
-                strict: Some(true),
-            },
-        }
+        Tool::from(Function {
+            description: Some(description.to_string()),
+            name: EXTRACT_TOOL_NAME.to_string(),
+            parameters: Some(parameters),
+            enforce_parameters: true,
+            ..Default::default()
+        })
     };
 
     Ok(vec![search_tool, extract_tool])

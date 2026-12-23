@@ -503,12 +503,12 @@ One of: `Union[list[float], str]`.
 
 ## `Function`
 
-Function definition for a tool
+Function definition for a tool. The model's chat template gets every field as the client wrote it.
 
 | Field | Type | Default |
 | --- | --- | --- |
-| `description` | `str \| None` | optional |
 | `name` | `str` | required |
+| `description` | `str \| None` | optional |
 | `parameters` | `dict[str, Any] \| None` | optional |
 | `strict` | `bool \| None` | optional |
 
@@ -702,11 +702,11 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 
 | Field | Type | Default |
 | --- | --- | --- |
-| `description` | `str \| None` | optional |
+| `type` | `OpenAiFunctionToolType` | `'function'` |
 | `name` | `str` | required |
+| `description` | `str \| None` | optional |
 | `parameters` | `dict[str, Any] \| None` | optional |
 | `strict` | `bool \| None` | optional |
-| `type` | `OpenAiFunctionToolType` | `'function'` |
 
 
 ## `OpenAiShellEnvironment`
@@ -970,8 +970,8 @@ Tool definition
 
 | Field | Type | Default |
 | --- | --- | --- |
-| `function` | `Function` | required |
 | `type` | `ToolType` | `'function'` |
+| `function` | `Function` | required |
 
 
 ## `ToolCall`

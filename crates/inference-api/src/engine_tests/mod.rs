@@ -11,6 +11,7 @@ mod logits_processors;
 mod shutdown;
 mod stopping;
 mod store;
+mod tool_definitions;
 mod tool_loop;
 
 async fn tiny_engine() -> anyhow::Result<(tempfile::TempDir, Engine)> {

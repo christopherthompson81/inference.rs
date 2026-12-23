@@ -599,3 +599,55 @@ fn a_required_call_is_due_once_the_response_is_closed() {
             .is_some()
     );
 }
+
+#[test]
+fn a_strict_call_writes_its_arguments_in_the_schemas_order() {
+    let tool: Tool = serde_json::from_str(
+        r#"{"type": "function", "function": {"name": "find", "strict": true, "parameters": {"type": "object",
+        "properties": {"zone": {"type": "string"}, "area": {"type": "integer"}, "code": {"type": "string"}},
+        "required": ["area", "zone"], "additionalProperties": false}}}"#,
+    )
+    .unwrap();
+    let json = |arguments: &str| {
+        format!("<tool_call>{{\"name\": \"find\", \"arguments\": {{{arguments}}}}}</tool_call>")
+    };
+    let atem = |arguments: &str| {
+        format!(
+            " to=find<|message|><atem:function_calls>\n<atem:invoke name=\"find\">\n{arguments}</atem:invoke>\n\
+             </atem:function_calls>"
+        )
+    };
+    let parameter = |name: &str, value: &str| {
+        format!("<atem:parameter name=\"{name}\">{value}</atem:parameter>\n")
+    };
+    let (zone, area) = (parameter("zone", "a"), parameter("area", "1"));
+    let cases = [
+        (
+            ToolCallFormat::Qwen,
+            json(r#""zone": "a", "area": 1"#),
+            json(r#""area": 1, "zone": "a""#),
+        ),
+        (
+            ToolCallFormat::Atem,
+            atem(&format!("{zone}{area}")),
+            atem(&format!("{area}{zone}")),
+        ),
+    ];
+    let grammar = Grammar {
+        tokens: &[],
+        special: false,
+    };
+    for (format, in_order, reordered) in cases {
+        let mut state = ToolCallState::new(
+            ToolChoice::Required,
+            Some(std::slice::from_ref(&tool)),
+            Some(format),
+        )
+        .unwrap();
+        let required = state.maybe_force_required_grammar(9, 9, true).unwrap();
+        let (accepted, all, done) = grammar.accepts(required.clone(), &in_order);
+        assert_eq!((accepted, done), (all, true), "{format:?}: {in_order}");
+        let (accepted, all, _) = grammar.accepts(required, &reordered);
+        assert!(accepted < all, "{format:?}: {reordered}");
+    }
+}

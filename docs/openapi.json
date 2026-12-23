@@ -4142,6 +4142,13 @@
               "type": "string"
             }
           },
+          "cache_control": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Accepted for compatibility; breakpoints on the messages and the system prompt say how long the prefix is kept."
+          },
           "description": {
             "type": [
               "string",
@@ -4166,6 +4173,13 @@
               "string",
               "null"
             ]
+          },
+          "strict": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Constrains the generated input to `input_schema`."
           },
           "type": {
             "type": [
@@ -6785,7 +6799,7 @@
       },
       "Function": {
         "type": "object",
-        "description": "Function definition for a tool",
+        "description": "Function definition for a tool. The model's chat template gets every field as the client wrote it.",
         "required": [
           "name"
         ],
