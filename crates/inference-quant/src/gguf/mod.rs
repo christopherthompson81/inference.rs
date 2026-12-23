@@ -277,8 +277,6 @@ impl GgufMatMul {
         use crate::utils::isq::QuantizationBehavior;
 
         let (num_experts, out_dim, in_dim) = stack.dims3()?;
-        // device-resident byte extraction races in-flight work; quantize from a CPU copy
-        let stack = stack.to_device(&Device::Cpu)?;
         let requested: GgmlDType = ty.try_into()?;
         let slab0 = stack.get(0)?;
         let dtype = match crate::utils::isq::get_quantization_behaviour(&slab0, requested) {
@@ -298,6 +296,48 @@ impl GgufMatMul {
                 v.len()
             ));
         }
+
+        // Fast path: quantize the entire [E, out, in] stack on CUDA in one call when no slab has an
+        // all-zero imatrix slice (all-zero slices fall back to plain quantization per slab).
+        #[cfg(feature = "cuda")]
+        if let Device::Cuda(_) = device {
+            let (imp, rows_per_imp) = match imatrix {
+                Some(v) if imatrix_capable && v.len() == in_dim => {
+                    if v.iter().any(|&x| x != 0.0) {
+                        (Some(v), num_experts * out_dim)
+                    } else {
+                        (None, out_dim)
+                    }
+                }
+                Some(v) if imatrix_capable && v.len() == num_experts * in_dim => {
+                    let all_nonzero = (0..num_experts)
+                        .all(|e| v[e * in_dim..(e + 1) * in_dim].iter().any(|&x| x != 0.0));
+                    if all_nonzero {
+                        (Some(v), out_dim)
+                    } else {
+                        (None, out_dim)
+                    }
+                }
+                _ => (None, out_dim),
+            };
+            let can_single_shot = imp.is_some()
+                || !imatrix_capable
+                || imatrix.is_none_or(|v| {
+                    (v.len() != in_dim && v.len() != num_experts * in_dim)
+                        || v.iter().all(|&x| x == 0.0)
+                });
+            if can_single_shot {
+                let _acquired_quantize_guard = guard.acquire(device);
+                if let Some(qt) =
+                    crate::utils::isq::try_quantize_cuda(stack, dtype, device, imp, rows_per_imp)?
+                {
+                    return Ok(qt);
+                }
+            }
+        }
+
+        // device-resident byte extraction races in-flight work; quantize from a CPU copy
+        let stack = stack.to_device(&Device::Cpu)?;
 
         let mut bytes = Vec::new();
         for e in 0..num_experts {

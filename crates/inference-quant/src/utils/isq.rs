@@ -337,6 +337,27 @@ pub(crate) fn warn_skip_quantization(
     }
 }
 
+pub fn try_quantize_cuda(
+    tensor: &Tensor,
+    dtype: GgmlDType,
+    device: &Device,
+    imatrix: Option<&[f32]>,
+    rows_per_imatrix: usize,
+) -> Result<Option<inference_tensor::quantized::QTensor>> {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(dev) = device {
+        return crate::gguf::quantize_cuda::quantize_to_qtensor(
+            dev,
+            dtype,
+            tensor,
+            imatrix,
+            rows_per_imatrix,
+        );
+    }
+    let _ = (tensor, dtype, device, imatrix, rows_per_imatrix);
+    Ok(None)
+}
+
 #[macro_export]
 #[doc(hidden)]
 macro_rules! generate_isq {
@@ -362,19 +383,19 @@ macro_rules! generate_isq {
             }
         };
 
-        // Quantize from a CPU copy: byte extraction from a device-resident QTensor races
-        // in-flight device work, and quantization is CPU-bound anyway.
-        let cpu_src = $tensor.to_device(&inference_tensor::Device::Cpu)?;
-        let initial = inference_tensor::quantized::QTensor::quantize(&cpu_src, dtype)?;
-        let data = initial.data()?;
-
         let _acquired_quantize_guard = $guard.acquire(&$device);
-        let qstorage = inference_tensor::quantized::QStorage::from_data(data, &$device, dtype)?;
-
-        Arc::new(inference_tensor::quantized::QTensor::new(
-            qstorage,
-            $tensor.shape(),
-        )?)
+        let qt = if let Some(qt) =
+            $crate::utils::isq::try_quantize_cuda(&$tensor, dtype, &$device, None, 1)?
+        {
+            qt
+        } else {
+            let cpu_src = $tensor.to_device(&inference_tensor::Device::Cpu)?;
+            let initial = inference_tensor::quantized::QTensor::quantize(&cpu_src, dtype)?;
+            let data = initial.data()?;
+            let qstorage = inference_tensor::quantized::QStorage::from_data(data, &$device, dtype)?;
+            inference_tensor::quantized::QTensor::new(qstorage, $tensor.shape())?
+        };
+        Arc::new(qt)
     }};
 }
 
@@ -403,26 +424,31 @@ macro_rules! generate_isq_imatrix {
             }
         };
 
-        // Quantize from a CPU copy: byte extraction from a device-resident QTensor races
-        // in-flight device work, and quantization is CPU-bound anyway.
-        let cpu_src = $tensor.to_device(&inference_tensor::Device::Cpu)?;
-        // Fallback dtypes (legacy Q, F32) have no imatrix quantizer; quantize plainly.
-        let initial = if matches!(
+        let use_imatrix = matches!(
             dtype,
             GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K
-        ) {
-            inference_tensor::quantized::QTensor::quantize_imatrix(&cpu_src, &$imatrix, dtype)?
-        } else {
-            inference_tensor::quantized::QTensor::quantize(&cpu_src, dtype)?
-        };
-        let data = initial.data()?;
+        );
+        let dims = $tensor.dims();
+        let cols = dims[dims.len() - 1];
+        let rows = $tensor.elem_count() / cols.max(1);
+        let imp = use_imatrix.then_some($imatrix.as_slice());
 
         let _acquired_quantize_guard = $guard.acquire(&$device);
-        let qstorage = inference_tensor::quantized::QStorage::from_data(data, &$device, dtype)?;
-
-        Arc::new(inference_tensor::quantized::QTensor::new(
-            qstorage,
-            $tensor.shape(),
-        )?)
+        let qt = if let Some(qt) =
+            $crate::utils::isq::try_quantize_cuda(&$tensor, dtype, &$device, imp, rows)?
+        {
+            qt
+        } else {
+            let cpu_src = $tensor.to_device(&inference_tensor::Device::Cpu)?;
+            let initial = if use_imatrix {
+                inference_tensor::quantized::QTensor::quantize_imatrix(&cpu_src, &$imatrix, dtype)?
+            } else {
+                inference_tensor::quantized::QTensor::quantize(&cpu_src, dtype)?
+            };
+            let data = initial.data()?;
+            let qstorage = inference_tensor::quantized::QStorage::from_data(data, &$device, dtype)?;
+            inference_tensor::quantized::QTensor::new(qstorage, $tensor.shape())?
+        };
+        Arc::new(qt)
     }};
 }
