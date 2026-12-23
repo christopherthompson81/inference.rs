@@ -198,14 +198,14 @@ inference.rs accepts GGUF files using the following storage types. A file can mi
 | Ternary | `TQ1_0`, `TQ2_0` (256 values of -1, 0 or 1 under one F16 scale, as BitNet b1.58 and Maple files) |
 | GPT-OSS | The GPT-OSS MXFP4 representation |
 
-The IQ, trellis and IQK types run on CUDA and Metal; on the CPU they are dequantized for each matmul. On CUDA, MoE
+The IQ, trellis and IQK types run on CUDA, Vulkan and Metal; on the CPU they are dequantized for each matmul. On CUDA, MoE
 expert stacks of these types run through the expert-indexed matvec kernels. Experts kept in host memory by
 [expert offload](/guides/perf/moe-expert-offload/) run on the CPU kernels for IQ3_S, IQ4_XS, IQ4_KSS and IQ4_NL (and
 Q2_K-Q6_K, Q8_0). `NVFP4` and `MXFP4` run on CUDA (any GPU with dp4a, through the same matvec and tiled kernels as
 the legacy block quants) and Vulkan, and are dequantized on the CPU; Metal has no kernel for them. `Q1_0` and `Q2_0`
-run on CUDA and on the CPU kernels (offloaded experts included); `TQ1_0` and `TQ2_0`
-run on CUDA and are dequantized on the CPU; Metal and Vulkan have no kernel for these four yet. Tensor
-parallelism cannot split the rows of the trellis and `_KS` / `_KSS` / `_KL` types, since each of their rows keeps one
+run on CUDA, on Vulkan and on the CPU kernels (offloaded experts included); `TQ1_0` and `TQ2_0`
+run on CUDA and Vulkan and are dequantized on the CPU, so their experts always load resident; Metal has no kernel for
+these four yet. Tensor parallelism cannot split the rows of the trellis and `_KS` / `_KSS` / `_KL` types, since each of their rows keeps one
 scale. llama-quantize's IQ mixes (`IQ2_M`, `IQ3_XS`, `IQ3_M`) and ik_llama.cpp's default mixes use only the types above.
 ik_llama.cpp's CPU-repacked `_R4` / `_R8` layouts of the types above are unpacked while loading, except `IQ1_S_R4` and
 `IQ1_M_R4`. Its bitnet types and `_R16` layouts are not supported. Other storage types not listed above

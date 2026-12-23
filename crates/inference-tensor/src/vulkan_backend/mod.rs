@@ -3317,6 +3317,10 @@ pub(crate) fn block_type(kind: crate::vulkan::BlockKind) -> BlockType {
         K::Iq5K => BlockType::IQ5K,
         K::Iq6K => BlockType::IQ6K,
         K::Iq5Ks => BlockType::IQ5KS,
+        K::Tq1_0 => BlockType::TQ1_0,
+        K::Tq2_0 => BlockType::TQ2_0,
+        K::Q1_0 => BlockType::Q1_0,
+        K::Q2_0 => BlockType::Q2_0,
     }
 }
 
@@ -3360,6 +3364,10 @@ pub(crate) fn block_kind(ty: BlockType) -> crate::vulkan::BlockKind {
         BlockType::IQ5K => K::Iq5K,
         BlockType::IQ6K => K::Iq6K,
         BlockType::IQ5KS => K::Iq5Ks,
+        BlockType::TQ1_0 => K::Tq1_0,
+        BlockType::TQ2_0 => K::Tq2_0,
+        BlockType::Q1_0 => K::Q1_0,
+        BlockType::Q2_0 => K::Q2_0,
     }
 }
 
@@ -8524,6 +8532,10 @@ mod tests {
             BlockKind::Iq5K,
             BlockKind::Iq6K,
             BlockKind::Iq5Ks,
+            BlockKind::Tq1_0,
+            BlockKind::Tq2_0,
+            BlockKind::Q1_0,
+            BlockKind::Q2_0,
         ] {
             let ty = super::block_type(kind);
             let file_row = super::file_row_bytes(ty, cols);
