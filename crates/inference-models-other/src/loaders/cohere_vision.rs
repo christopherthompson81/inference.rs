@@ -31,7 +31,7 @@ impl MultimodalModelLoader for Cohere2VisionLoader {
     }
 
     fn supports_paged_attention(&self, _config: &str) -> bool {
-        true
+        false
     }
 
     fn supports_encoder_cache(&self, _config: &str) -> bool {

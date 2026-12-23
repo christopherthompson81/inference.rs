@@ -21,6 +21,10 @@ impl NormalModelLoader for Dots3NoteLoader {
         )?))
     }
 
+    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(Dots3NoteConfig::from_json(config)?))
     }

@@ -418,7 +418,7 @@ fn cohere2_vision_loader_metadata_and_image_sensitivity() -> anyhow::Result<()> 
     );
     let loader = Cohere2VisionLoader;
     assert_eq!(loader.num_layers(&cfg_json)?, LAYERS);
-    assert!(loader.supports_paged_attention(&cfg_json));
+    assert!(!loader.supports_paged_attention(&cfg_json));
     assert!(loader.supports_encoder_cache(&cfg_json));
     let non_mapped =
         loader.non_mapped_size_in_bytes(&cfg_json, DType::F32, 1.into(), None, None)?;
