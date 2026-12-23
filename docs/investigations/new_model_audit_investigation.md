@@ -58,3 +58,24 @@ to AFMoE: the fixture's list of MoE models lacked AFMoE, SmallThinker, K2 Horizo
 `expert_stack_per_slab_commutes` compared ISQ with the old quantizer and now uses ISQ's own.
 
 **Implies:** a loop that stops at its first failure hid four more; the test now names every failing model.
+
+## Run 5 - 2026-12-23 07:13
+
+**Question:** do the models added since #1527 match their references?
+
+**Command:** read-only reviews of the code against transformers 5.19, llama.cpp and the published configs and tensor names; at
+least one decisive defect per issue then checked by hand. No model was run.
+
+**Finding:** 21 issues were reopened: #559 #563 #566 #567 #572 #573 #574 #575 #577 #579 #580 #581 #582 #583 #587 #589
+#590 #591 #741 #742 #744. Each has a comment that separates what was checked by hand from what a review only reported.
+
+- 17 multimodal loaders return the text-only `BasicProcessor`, whose inputs the decoder's multimodal path cannot downcast,
+  so every request should panic.
+- Several published configs do not parse (Step 3.5, MiMo-V2-Flash, LLaDA-MoE).
+- Pocket TTS never receives its text; Chatterbox and OmniVoice encode text as raw bytes; DiariZen embeds an all-zero fbank.
+- T5 decodes only its start token.
+- No problem was found in the dots.llm1 text model.
+
+**Implies:** the tests build synthetic weights under our own tensor names, so they cannot see a wrong name, config field or
+missing processor. A new model needs its published config and tensor list checked, and one run on a real checkpoint.
+The review of the models in #592 and #593 is not finished.
