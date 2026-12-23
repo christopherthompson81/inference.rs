@@ -9,13 +9,17 @@ use inference::{GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, TextMod
 use inference_tensor::{DType, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 
+#[cfg(feature = "cuda")]
+use crate::tiny_harness::load_hf_cuda;
 #[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 use crate::tiny_harness::total_drafts;
 use crate::tiny_harness::{
-    DsaIndexerDims, MlaDims, PackedMoeDims, assert_decode_close, assert_logprobs_close,
+    DsaIndexerDims, MlaDims, PackedMoeDims, ReferenceLogits, assert_decode_close,
+    assert_logprobs_close, assert_matches_reference_logits, blockwise_fp8_weights,
     convert_hf_to_gguf_tempdir, greedy_decode, insert_dense_swiglu_weights,
-    insert_dsa_indexer_weights, insert_mla_weights, insert_packed_moe_weights,
-    near_one as near_one_std, prompt_logprobs, rand_tensor,
+    insert_dsa_indexer_weights, insert_mla_weights, insert_packed_moe_weights, load_hf_cpu,
+    near_one as near_one_std, prompt_logprobs, rand_tensor, run_transformers_reference,
+    transformers_golden,
 };
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
@@ -59,6 +63,29 @@ const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
 const SPARSE_PROMPT: [u32; 14] = [11, 57, 203, 4, 98, 140, 33, 77, 19, 64, 222, 5, 180, 91];
 const CROSSING_PROMPT: [u32; 4] = [11, 57, 203, 4];
+
+// two 128-wide blocks and a last block of 16 rows (`kv_a_proj_with_mqa`), as the published 576 rows end in half a block
+const FP8_HIDDEN: usize = 256;
+const FP8_INTERMEDIATE: usize = 256;
+const FP8_MOE_INTERMEDIATE: usize = 128;
+const FP8_Q_LORA: usize = 128;
+const FP8_KV_LORA: usize = 128;
+const FP8_QK_NOPE: usize = 48;
+const FP8_V_HEAD: usize = 64;
+const FP8_WEIGHT_STD: f32 = 0.08;
+const FP8_PROMPT: [u32; 12] = [11, 57, 203, 4, 98, 140, 33, 77, 19, 64, 222, 5];
+// the released schedule: layers 0-2 with an indexer of their own, then every fourth
+const FP8_INDEXER_TYPES: [&str; LAYERS] = ["full", "full", "full", "shared"];
+const FP8_DECODE_STEPS: usize = 5;
+const FP8_TOL: f32 = 1e-4;
+// the CUDA FP8 kernels read and write BF16; the F32 reference moves as far when its linears round to BF16
+#[cfg(feature = "cuda")]
+const FP8_CUDA_F32_TOL: f32 = 1.5e-1;
+#[cfg(feature = "cuda")]
+const FP8_CUDA_BF16_TOL: f32 = 1.5e-1;
+// from here on a BF16 model quantizes its activations too, which the reference does not
+#[cfg(feature = "cuda")]
+const FP8_ACTIVATIONS_MIN_COMPUTE_CAP: usize = 89;
 
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
     near_one_std(rng, shape, 0.1)
@@ -630,5 +657,249 @@ async fn glm_moe_dsa_tiny_mtp_vulkan_paged_matches_target() -> anyhow::Result<()
         &mtp_dec,
         VULKAN_LOGPROB_TOL,
     )?;
+    Ok(())
+}
+
+// The published GLM-5.2-FP8 and GLM-5.3: the tensor names (the MTP layer's too), dtypes, schedule and exclusions, with
+// small sizes
+fn build_tiny_glm_dsa_fp8() -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    for file in FIXTURE_FILES {
+        std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;
+    }
+    std::fs::copy(TOKENIZER, dir.path().join("tokenizer.json"))?;
+
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED + 1);
+    let mut weights = HashMap::new();
+    let mut excluded = vec!["lm_head".to_string()];
+    for name in ["model.embed_tokens", "lm_head"] {
+        weights.insert(
+            format!("{name}.weight"),
+            rand_tensor(rng, &[VOCAB, FP8_HIDDEN], FP8_WEIGHT_STD)?,
+        );
+    }
+    weights.insert("model.norm.weight".into(), near_one(rng, &[FP8_HIDDEN])?);
+    excluded.extend(["model.embed_tokens".into(), "model.norm".into()]);
+    for layer in 0..=LAYERS {
+        let p = format!("model.layers.{layer}");
+        let is_mtp = layer == LAYERS;
+        for name in ["input_layernorm", "post_attention_layernorm"] {
+            weights.insert(format!("{p}.{name}.weight"), near_one(rng, &[FP8_HIDDEN])?);
+        }
+        let mla = MlaDims {
+            hidden: FP8_HIDDEN,
+            heads: HEADS,
+            q_lora: FP8_Q_LORA,
+            kv_lora: FP8_KV_LORA,
+            qk_nope: FP8_QK_NOPE,
+            qk_rope: QK_ROPE,
+            v_head: FP8_V_HEAD,
+            weight_std: FP8_WEIGHT_STD,
+            norm_std: 0.1,
+        };
+        insert_mla_weights(rng, &mut weights, &p, mla)?;
+        excluded.extend(
+            [
+                "input_layernorm",
+                "post_attention_layernorm",
+                "self_attn.kv_a_layernorm",
+                "self_attn.q_a_layernorm",
+            ]
+            .map(|name| format!("{p}.{name}")),
+        );
+        if FP8_INDEXER_TYPES
+            .get(layer)
+            .is_none_or(|kind| *kind == "full")
+        {
+            let indexer = DsaIndexerDims {
+                hidden: FP8_HIDDEN,
+                q_lora: FP8_Q_LORA,
+                index_heads: INDEX_HEADS,
+                index_head_dim: INDEX_HEAD_DIM,
+                weight_std: FP8_WEIGHT_STD,
+                norm_std: 0.1,
+                bias_std: 0.1,
+                kpool: None,
+            };
+            insert_dsa_indexer_weights(rng, &mut weights, &p, indexer)?;
+            excluded.extend(
+                ["indexers_proj", "indexer.k_norm", "indexer.k_norm.bias"]
+                    .map(|name| format!("{p}.self_attn.{name}")),
+            );
+        }
+        let mut mlps = Vec::new();
+        if layer == 0 {
+            mlps.push(("mlp".to_string(), FP8_INTERMEDIATE));
+        } else {
+            mlps.push(("mlp.shared_experts".to_string(), FP8_MOE_INTERMEDIATE));
+            mlps.extend((0..EXPERTS).map(|e| (format!("mlp.experts.{e}"), FP8_MOE_INTERMEDIATE)));
+            weights.insert(
+                format!("{p}.mlp.gate.weight"),
+                rand_tensor(rng, &[EXPERTS, FP8_HIDDEN], FP8_WEIGHT_STD)?,
+            );
+            weights.insert(
+                format!("{p}.mlp.gate.e_score_correction_bias"),
+                rand_tensor(rng, &[EXPERTS], 0.2)?,
+            );
+            excluded.extend(
+                ["mlp.gate", "mlp.gate.e_score_correction_bias"].map(|name| format!("{p}.{name}")),
+            );
+        }
+        for (mlp, width) in mlps {
+            for (name, shape) in [
+                ("gate_proj", [width, FP8_HIDDEN]),
+                ("up_proj", [width, FP8_HIDDEN]),
+                ("down_proj", [FP8_HIDDEN, width]),
+            ] {
+                weights.insert(
+                    format!("{p}.{mlp}.{name}.weight"),
+                    rand_tensor(rng, &shape, FP8_WEIGHT_STD)?,
+                );
+            }
+        }
+        if is_mtp {
+            for name in ["enorm", "hnorm", "shared_head.norm"] {
+                weights.insert(format!("{p}.{name}.weight"), near_one(rng, &[FP8_HIDDEN])?);
+            }
+            weights.insert(
+                format!("{p}.eh_proj.weight"),
+                rand_tensor(rng, &[FP8_HIDDEN, 2 * FP8_HIDDEN], FP8_WEIGHT_STD)?,
+            );
+            excluded.extend(
+                ["enorm", "hnorm", "shared_head.norm", "eh_proj"].map(|name| format!("{p}.{name}")),
+            );
+        }
+    }
+    let plain = |module: &str| {
+        module.ends_with(".indexer.weights_proj") || excluded.iter().any(|name| name == module)
+    };
+    let weights = blockwise_fp8_weights(
+        weights,
+        |module| !plain(module),
+        |name| name.ends_with(".e_score_correction_bias"),
+    )?;
+    inference_tensor::safetensors::save(&weights, dir.path().join("model.safetensors"))?;
+
+    let mut config = serde_json::json!({
+        "architectures": ["GlmMoeDsaForCausalLM"],
+        "attention_bias": false,
+        "first_k_dense_replace": 1,
+        "hidden_act": "silu",
+        "hidden_size": FP8_HIDDEN,
+        "index_head_dim": INDEX_HEAD_DIM,
+        "index_n_heads": INDEX_HEADS,
+        "index_skip_topk_offset": 3,
+        "index_topk": SPARSE_TOPK,
+        "index_topk_freq": 4,
+        "indexer_types": FP8_INDEXER_TYPES,
+        "intermediate_size": FP8_INTERMEDIATE,
+        "kv_lora_rank": FP8_KV_LORA,
+        "max_position_embeddings": MAX_POS,
+        "model_type": "glm_moe_dsa",
+        "moe_intermediate_size": FP8_MOE_INTERMEDIATE,
+        "moe_layer_freq": 1,
+        "n_group": 1,
+        "n_routed_experts": EXPERTS,
+        "n_shared_experts": SHARED_EXPERTS,
+        "norm_topk_prob": true,
+        "num_attention_heads": HEADS,
+        "num_experts_per_tok": TOP_K_EXPERTS,
+        "num_hidden_layers": LAYERS,
+        "num_key_value_heads": HEADS,
+        "num_nextn_predict_layers": 1,
+        "q_lora_rank": FP8_Q_LORA,
+        "qk_nope_head_dim": FP8_QK_NOPE,
+        "qk_rope_head_dim": QK_ROPE,
+        "rms_norm_eps": 1e-5,
+        "rope_parameters": {"rope_theta": 8000000, "rope_type": "default"},
+        "routed_scaling_factor": 2.5,
+        "tie_word_embeddings": false,
+        "topk_group": 1,
+        "v_head_dim": FP8_V_HEAD,
+        "vocab_size": VOCAB
+    });
+    config["quantization_config"] = serde_json::json!({
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+        "modules_to_not_convert": excluded
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    Ok(dir)
+}
+
+fn glm_moe_dsa_fp8_reference(dir: &Path) -> anyhow::Result<ReferenceLogits> {
+    transformers_golden("glm_moe_dsa_fp8", || {
+        run_transformers_reference(
+            "blockwise_fp8",
+            &serde_json::json!({
+                "ckpt_dir": dir.to_string_lossy(),
+                "prompt": FP8_PROMPT,
+                "decode_steps": FP8_DECODE_STEPS,
+            }),
+        )
+    })
+}
+
+#[tokio::test]
+async fn glm_moe_dsa_fp8_matches_transformers() -> anyhow::Result<()> {
+    // the reference's cache is F32, ours F16 by default
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let dir = build_tiny_glm_dsa_fp8()?;
+    let reference = glm_moe_dsa_fp8_reference(dir.path())?;
+    for paged in [false, true] {
+        let label = format!("glm_moe_dsa fp8 cpu paged={paged}");
+        let model = load_hf_cpu(dir.path(), paged).await?;
+        assert_matches_reference_logits(&label, &model, &FP8_PROMPT, &reference, FP8_TOL).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn glm_moe_dsa_fp8_missing_scale_is_refused() -> anyhow::Result<()> {
+    const MODULE: &str = "model.layers.1.self_attn.indexer.wk";
+    let dir = build_tiny_glm_dsa_fp8()?;
+    let path = dir.path().join("model.safetensors");
+    let mut weights = inference_tensor::safetensors::load(&path, &inference_tensor::Device::Cpu)?;
+    anyhow::ensure!(
+        weights
+            .remove(&format!("{MODULE}.weight_scale_inv"))
+            .is_some()
+    );
+    inference_tensor::safetensors::save(&weights, &path)?;
+    let Err(error) = load_hf_cpu(dir.path(), false).await else {
+        anyhow::bail!("loaded without the scale of `{MODULE}`");
+    };
+    let error = error.to_string();
+    anyhow::ensure!(
+        error.contains("missing FP8 weight scale") && error.contains(MODULE),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn glm_moe_dsa_fp8_cuda_matches_transformers() -> anyhow::Result<()> {
+    let Ok(device) = inference_tensor::Device::new_cuda(0) else {
+        return Ok(());
+    };
+    let quantizes_activations =
+        device.as_cuda_device()?.compute_cap() >= FP8_ACTIVATIONS_MIN_COMPUTE_CAP;
+    let dir = build_tiny_glm_dsa_fp8()?;
+    let reference = glm_moe_dsa_fp8_reference(dir.path())?;
+    for (dtype, paged, tol) in [
+        (ModelDType::F32, false, FP8_CUDA_F32_TOL),
+        (ModelDType::F32, true, FP8_CUDA_F32_TOL),
+        (ModelDType::BF16, true, FP8_CUDA_BF16_TOL),
+    ] {
+        if matches!(dtype, ModelDType::BF16) && quantizes_activations {
+            continue;
+        }
+        let label = format!("glm_moe_dsa fp8 cuda {dtype:?} paged={paged}");
+        let model = load_hf_cuda(dir.path(), dtype, paged).await?;
+        assert_matches_reference_logits(&label, &model, &FP8_PROMPT, &reference, tol).await?;
+    }
     Ok(())
 }

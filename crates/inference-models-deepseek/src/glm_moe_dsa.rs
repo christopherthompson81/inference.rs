@@ -30,6 +30,9 @@ serde_default_fn!(usize, index_topk, 2048);
 
 const DEFAULT_ROPE_THETA: f32 = 1_000_000.0;
 const MLA_QK_NORM_EPS: f64 = 1e-6;
+// the FP8 releases exclude the unquantized `indexer.weights_proj` under a name that no tensor has
+const INDEXER_WEIGHTS_EXCLUDED_AS: &str = ".self_attn.indexers_proj";
+const INDEXER_WEIGHTS: &str = ".self_attn.indexer.weights_proj";
 
 #[derive(inference_json::FromJson, Clone, Debug)]
 pub struct GlmMoeDsaConfig {
@@ -184,6 +187,23 @@ impl GlmMoeDsaConfig {
         }
     }
 
+    /// The checkpoint's quantization with its exclusions under the modules' own names.
+    fn effective_quantization_config(&self) -> Option<QuantizedConfig> {
+        let mut config = self.quantization_config.clone();
+        if let Some(QuantizedConfig::Fp8 {
+            modules_to_not_convert,
+            ..
+        }) = &mut config
+        {
+            for module in modules_to_not_convert {
+                if let Some(layer) = module.strip_suffix(INDEXER_WEIGHTS_EXCLUDED_AS) {
+                    *module = format!("{layer}{INDEXER_WEIGHTS}");
+                }
+            }
+        }
+        config
+    }
+
     pub fn family(&self) -> FamilyConfig<MlaConfig> {
         let rope_scaling = self.effective_rope_scaling();
         FamilyConfig {
@@ -197,7 +217,7 @@ impl GlmMoeDsaConfig {
             rms_norm_eps: self.rms_norm_eps,
             tie_word_embeddings: self.tie_word_embeddings,
             hidden_act: self.hidden_act,
-            quantization_config: self.quantization_config.clone(),
+            quantization_config: self.effective_quantization_config(),
             moe: self.n_routed_experts.map(|n_routed_experts| MoeSpec {
                 n_routed_experts,
                 num_experts_per_tok: self.num_experts_per_tok,
