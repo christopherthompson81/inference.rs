@@ -61,6 +61,9 @@ macro_rules! multimodal_loader_dispatch {
 
         impl MultimodalLoaderTypeExt for MultimodalLoaderType {
             fn loader(&self) -> Result<Box<dyn MultimodalModelLoader>> {
+                if self.is_unproven_on_published_weights() {
+                    super::warn_unproven_weights(self);
+                }
                 match self {
                     $(
                         $(#[cfg(feature = $feature)])?

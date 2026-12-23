@@ -746,6 +746,13 @@ pub trait Loader: Send + Sync {
     fn get_kind(&self) -> ModelKind;
 }
 
+fn warn_unproven_weights(architecture: &impl std::fmt::Display) {
+    inference_quant::log::once_log_warn(format!(
+        "`{architecture}` has only been checked on a tiny model against a reference implementation. Its published weights \
+         are too large to have been tested, so check its output before relying on it."
+    ));
+}
+
 #[cfg(test)]
 mod model_config_tests {
     use super::*;

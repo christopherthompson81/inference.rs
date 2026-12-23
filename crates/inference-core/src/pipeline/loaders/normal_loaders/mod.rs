@@ -36,6 +36,9 @@ macro_rules! normal_loader_dispatch {
 
         impl NormalLoaderTypeExt for NormalLoaderType {
             fn loader(&self) -> Result<Box<dyn NormalModelLoader>> {
+                if self.is_unproven_on_published_weights() {
+                    super::warn_unproven_weights(self);
+                }
                 match self {
                     $(
                         $(#[cfg(feature = $feature)])?
