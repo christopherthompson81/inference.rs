@@ -336,3 +336,44 @@ parakeet bindings, which match on the shape, know the short forms.
 
 Implication: `llama-quantize` output loads for text and projector files. The rewritten Gemma 3n and parakeet shapes
 are tested on the bindings only, not by running those models.
+
+# Chat prompt formats against the models' own encoders
+
+## Run 60 - 2026-12-23 08:49
+
+Question: what do the encoders write, and how far are the templates we have, and those in published GGUFs, from it?
+
+Command: `scripts/prompt_format_reference.py` with the small files of each repository (it runs Kimi K3's and DeepSeek
+V3.2's and V4's encoders and renders MiniMax-M1's template), then every template rendered over the same conversations
+in jinja2 with the engine's settings and variables.
+
+Finding: the encoders reproduce DeepSeek's own published test prompts (V3.2's test, V4's first two). Every marker is one
+token in each published tokenizer. K3 had K2's markers in our template, and V3.2 and V4 had no template. Templates that
+published GGUFs embed match plain chats and fail elsewhere:
+
+| template | cases that differ |
+| --- | --- |
+| DeepSeek V4, llama.cpp's and unsloth's | 25 to 26 of 34 |
+| DeepSeek V3.2, unsloth's | 11 of 27 |
+| DeepSeek V3.2, llama.cpp's | 18 of 27 |
+| Kimi K3, unsloth's | 7 of 33 |
+| Kimi K3, llama.cpp's | 14 of 33 |
+
+The usual causes: tool results in the order sent and not in the order of the calls, the blank line before the tools
+missing without a system message, an effort ignored that the encoder refuses or writes, arguments spelled anew.
+
+Implication: our templates replace those too, where the embedded one is recognizably of the same format.
+
+## Run 62 - 2026-12-23 08:54
+
+Question: K3's encoder tokenizes control tokens and text separately. Does encoding the whole prompt at once, as the
+engine does for every model, give the same ids?
+
+Command: K3's vocabulary in `tiktoken`, the encoder's segments one by one against their concatenation, over the recorded
+conversations and over texts and names chosen to break it.
+
+Finding: the 28 recorded conversations at the default effort give the same ids. Two things do not. User text that spells
+a marker, such as `<|end_of_msg|>`, becomes the control token. An argument or tool name that starts with punctuation, or
+ends with a space, merges with the quotes around it: `_id` is `="` `_id` in the encoder and `="_` `id` in the engine.
+
+Implication: not expressible in a template, whose output is one string. Reported, not changed.

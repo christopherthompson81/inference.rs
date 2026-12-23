@@ -1,0 +1,128 @@
+{%- set thinking = enable_thinking is not defined or enable_thinking -%}
+
+{#- the model's encoder tokenizes text and attribute values apart from the markup around them -#}
+{%- macro attribute(key, value) -%}
+{{- ' ' ~ key ~ '="' ~ (value | string | replace('&', '&amp;') | replace('"', '&quot;')) ~ '"' -}}
+{%- endmacro -%}
+
+{%- macro close(tag) -%}
+{{- '<|close|>' ~ tag ~ '<|sep|>' -}}
+{%- endmacro -%}
+
+{%- macro end_message() -%}
+{{- close('message') ~ '<|end_of_msg|>' -}}
+{%- endmacro -%}
+
+{%- macro internal_message(type, body) -%}
+{{- '<|open|>message' ~ attribute('role', 'system') ~ attribute('type', type) ~ '<|sep|>' ~ (body) ~ end_message() -}}
+{%- endmacro -%}
+
+{%- macro content_of(content) -%}
+{%- if content is string -%}
+{{- (content) -}}
+{%- elif content -%}
+{%- for part in content -%}
+{%- if part.type in ['image', 'image_url'] -%}
+{{- '<|kimi_image_placeholder|>' -}}
+{%- elif part.type == 'text' -%}
+{{- (part.text) -}}
+{%- else -%}
+{{- raise_exception('Kimi K3 reads text and images, not `' ~ part.type ~ '`') -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro tool_call(call, index) -%}
+{{- '<|open|>call' ~ attribute('tool', call.function.name) ~ attribute('index', index) ~ '<|sep|>' -}}
+{%- if call.function.argument_literals is defined -%}
+{%- for argument in call.function.argument_literals -%}
+{{- '<|open|>argument' ~ attribute('key', argument.key) ~ attribute('type', argument.type) ~ '<|sep|>' -}}
+{{- (argument.text) ~ close('argument') -}}
+{%- endfor -%}
+{%- else -%}
+{{- '<|open|>json' ~ attribute('type', 'object') ~ '<|sep|>' ~ (call.function.arguments) ~ close('json') -}}
+{%- endif -%}
+{{- close('call') -}}
+{%- endmacro -%}
+
+{%- set ns = namespace(calls=[], results=0, run=[], matches=[], matched=true) -%}
+
+{%- macro tool_message(message, name) -%}
+{%- set ns.results = ns.results + 1 -%}
+{%- set called = name or message.name or (ns.calls[ns.results - 1].function.name if ns.results <= ns.calls | length else none) -%}
+{%- if not called -%}
+{{- raise_exception('Kimi K3 tool messages need a tool name: give `name`, or answer a tool call of the assistant message before them') -}}
+{%- endif -%}
+{{- '<|open|>message' ~ attribute('role', 'tool') ~ attribute('tool', called) ~ attribute('index', ns.results) ~ '<|sep|>' -}}
+{{- content_of(message.content) ~ end_message() -}}
+{%- endmacro -%}
+
+{%- if tools -%}
+{{- internal_message('tool-declare', '# Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n' ~ (tools | tojson(separators=(',', ':'), sort_keys=true)) ~ '\n```') -}}
+{%- endif -%}
+{%- if thinking -%}
+{%- set efforts = {'low': 'low', 'high': 'high', 'xhigh': 'max'} -%}
+{%- set effort = efforts[reasoning_effort | default('xhigh')] -%}
+{%- if not effort -%}
+{{- raise_exception('Kimi K3 reads reasoning effort `low`, `high` or `max` (its default), not `' ~ reasoning_effort ~ '`') -}}
+{%- endif -%}
+{{- internal_message('thinking-effort', '`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=' ~ effort ~ '`.') -}}
+{%- endif -%}
+
+{%- for message in messages -%}
+{%- set index = loop.index0 -%}
+{%- if message.role in ['system', 'user', 'assistant'] -%}
+{{- '<|open|>message' ~ attribute('role', message.role) -}}
+{%- if message.name -%}{{- attribute('name', message.name) -}}{%- endif -%}
+{{- '<|sep|>' -}}
+{%- if message.role == 'assistant' -%}
+{%- set ns.calls = message.tool_calls or [] -%}
+{%- set ns.results = 0 -%}
+{%- if thinking -%}
+{{- '<|open|>think<|sep|>' ~ (message.reasoning_content or '') ~ close('think') -}}
+{%- endif -%}
+{{- '<|open|>response<|sep|>' ~ content_of(message.content) ~ close('response') -}}
+{%- if ns.calls -%}
+{{- '<|open|>tools<|sep|>' -}}
+{%- for call in ns.calls -%}{{- tool_call(call, loop.index) -}}{%- endfor -%}
+{{- close('tools') -}}
+{%- endif -%}
+{%- else -%}
+{{- content_of(message.content) -}}
+{%- endif -%}
+{{- end_message() -}}
+{%- elif message.role == 'tool' -%}
+{#- results go in the order of the calls when every one names its call -#}
+{%- if loop.first or messages[index - 1].role != 'tool' -%}
+{%- set ns.run = [] -%}
+{%- set ns.matches = [] -%}
+{%- set ns.matched = true -%}
+{%- for item in messages[index:] -%}
+{%- if item.role != 'tool' -%}{%- break -%}{%- endif -%}
+{%- set match = namespace(position=-1) -%}
+{%- for call in ns.calls -%}
+{%- if match.position < 0 and call.id == item.tool_call_id -%}{%- set match.position = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- if match.position < 0 -%}{%- set ns.matched = false -%}{%- endif -%}
+{%- set ns.run = (ns.run + [item]) | list -%}
+{%- set ns.matches = (ns.matches + [match.position]) | list -%}
+{%- endfor -%}
+{%- if ns.matched -%}
+{%- for call in ns.calls -%}
+{%- set position = loop.index0 -%}
+{%- for item in ns.run -%}
+{%- if ns.matches[loop.index0] == position -%}{{- tool_message(item, call.function.name) -}}{%- endif -%}
+{%- endfor -%}
+{%- endfor -%}
+{%- else -%}
+{%- for item in ns.run -%}{{- tool_message(item, none) -}}{%- endfor -%}
+{%- endif -%}
+{%- endif -%}
+{%- else -%}
+{{- raise_exception('Unknown message role: ' ~ message.role) -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|open|>message' ~ attribute('role', 'assistant') ~ '<|sep|><|open|>' ~ ('think' if thinking else 'response') ~ '<|sep|>' -}}
+{%- endif -%}

@@ -120,6 +120,12 @@ impl MultimodalModelLoader for AutoMultimodalLoader {
         Self::get_loader(config).ok()?.default_chat_template(config)
     }
 
+    fn encoder_chat_template(&self, config: &str, source: &str) -> Option<String> {
+        Self::get_loader(config)
+            .ok()?
+            .encoder_chat_template(config, source)
+    }
+
     fn default_bos_eos(&self, config: &str) -> Option<(String, String)> {
         Self::get_loader(config).ok()?.default_bos_eos(config)
     }

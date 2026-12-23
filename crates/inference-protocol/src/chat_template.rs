@@ -201,7 +201,30 @@ impl ChatTemplate {
     }
 }
 
+fn sorted_keys(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut entries = object.into_iter().collect::<Vec<_>>();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+                .into_iter()
+                .map(|(key, value)| (key, sorted_keys(value)))
+                .collect()
+        }
+        serde_json::Value::Array(items) => items.into_iter().map(sorted_keys).collect(),
+        value => value,
+    }
+}
+
 fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
+    let value = if kwargs.get::<Option<bool>>("sort_keys")? == Some(true) {
+        let json = serde_json::to_value(&value).map_err(|err| {
+            Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
+        })?;
+        Value::from_serialize(sorted_keys(json))
+    } else {
+        value
+    };
     match kwargs.get::<usize>("indent") {
         Ok(indent) => {
             // Cap the indent: it feeds `b" ".repeat(indent)`, so an attacker-controlled template could request a huge allocation or capacity-overflow panic.
@@ -224,9 +247,9 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
             })
         }
         _ => {
-            // Python's json.dumps default separators, which is what HF templates were rendered with
+            let formatter = PythonFormatter::from_kwargs(&kwargs)?;
             let mut buf = Vec::new();
-            let mut ser = serde_json::Serializer::with_formatter(&mut buf, PythonCompactFormatter);
+            let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
             value.serialize(&mut ser).map_err(|err| {
                 Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
             })?;
@@ -242,17 +265,36 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
     .map(Value::from_safe_string)
 }
 
-#[derive(Default)]
-struct PythonCompactFormatter;
+/// `json.dumps` without an indent: its `separators`, by default the ones HF templates were rendered with.
+struct PythonFormatter {
+    item: String,
+    key: String,
+}
 
-impl serde_json::ser::Formatter for PythonCompactFormatter {
+impl PythonFormatter {
+    fn from_kwargs(kwargs: &Kwargs) -> Result<Self, Error> {
+        let (item, key) = match kwargs.get::<Option<Vec<String>>>("separators")?.as_deref() {
+            None => (", ".to_string(), ": ".to_string()),
+            Some([item, key]) => (item.clone(), key.clone()),
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    "tojson `separators` takes an item and a key separator",
+                ));
+            }
+        };
+        Ok(Self { item, key })
+    }
+}
+
+impl serde_json::ser::Formatter for PythonFormatter {
     fn begin_array_value<W: std::io::Write + ?Sized>(
         &mut self,
         writer: &mut W,
         first: bool,
     ) -> std::io::Result<()> {
         if !first {
-            writer.write_all(b", ")?;
+            writer.write_all(self.item.as_bytes())?;
         }
         Ok(())
     }
@@ -263,7 +305,7 @@ impl serde_json::ser::Formatter for PythonCompactFormatter {
         first: bool,
     ) -> std::io::Result<()> {
         if !first {
-            writer.write_all(b", ")?;
+            writer.write_all(self.item.as_bytes())?;
         }
         Ok(())
     }
@@ -272,7 +314,7 @@ impl serde_json::ser::Formatter for PythonCompactFormatter {
         &mut self,
         writer: &mut W,
     ) -> std::io::Result<()> {
-        writer.write_all(b": ")
+        writer.write_all(self.key.as_bytes())
     }
 }
 
@@ -379,6 +421,79 @@ fn parse_tool_call_arguments(messages: &mut [IndexMap<String, MessageContent>]) 
                 && parsed.is_object()
             {
                 func.insert("arguments".to_string(), parsed);
+            }
+        }
+    }
+}
+
+/// What a template names to get each call's arguments as [`argument_literals`] beside the parsed ones.
+const ARGUMENT_LITERALS: &str = "argument_literals";
+const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+
+/// The key, JSON type and text of each argument in a call's JSON object: a string's own text, any other value as the
+/// client spelled it. Like Kimi K3's encoder this ignores what follows the object and is `None` for any other text.
+fn argument_literals(arguments: &str) -> Option<Vec<serde_json::Value>> {
+    fn leading_value(text: &str) -> Option<(serde_json::Value, &str, &str)> {
+        let mut values = serde_json::Deserializer::from_str(text).into_iter();
+        let value = values.next()?.ok()?;
+        let (literal, rest) = text.split_at(values.byte_offset());
+        Some((value, literal, rest.trim_start_matches(JSON_WHITESPACE)))
+    }
+
+    let mut literals = Vec::new();
+    if arguments.is_empty() {
+        return Some(literals);
+    }
+    let mut rest = arguments
+        .trim_start_matches(JSON_WHITESPACE)
+        .strip_prefix('{')?
+        .trim_start_matches(JSON_WHITESPACE);
+    if rest.starts_with('}') {
+        return Some(literals);
+    }
+    loop {
+        let (key, _, after_key) = leading_value(rest)?;
+        let value_start = after_key
+            .strip_prefix(':')?
+            .trim_start_matches(JSON_WHITESPACE);
+        let (value, literal, after_value) = leading_value(value_start)?;
+        let kind = match &value {
+            serde_json::Value::Null => "null",
+            serde_json::Value::Bool(_) => "boolean",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::Object(_) => "object",
+        };
+        literals.push(serde_json::json!({
+            "key": key.as_str()?,
+            "type": kind,
+            "text": value.as_str().unwrap_or(literal),
+        }));
+        if after_value.starts_with('}') {
+            return Some(literals);
+        }
+        rest = after_value
+            .strip_prefix(',')?
+            .trim_start_matches(JSON_WHITESPACE);
+    }
+}
+
+fn add_argument_literals(messages: &mut [IndexMap<String, MessageContent>]) {
+    for message in messages {
+        let Some(Either::Right(tool_calls)) = message.get_mut("tool_calls") else {
+            continue;
+        };
+        for call in tool_calls {
+            let Some(serde_json::Value::Object(function)) = call.get_mut("function") else {
+                continue;
+            };
+            let literals = function
+                .get("arguments")
+                .and_then(serde_json::Value::as_str)
+                .and_then(argument_literals);
+            if let Some(literals) = literals {
+                function.insert(ARGUMENT_LITERALS.to_string(), literals.into());
             }
         }
     }
@@ -647,6 +762,9 @@ pub fn apply_chat_template_to(
     let is_gemma4_template = is_gemma4_tool_template(&resolved_template);
     let is_liquid_template = is_liquid_tool_template(&resolved_template);
 
+    if resolved_template.contains(ARGUMENT_LITERALS) {
+        add_argument_literals(&mut messages);
+    }
     // HF templates expect tool_calls[].function.arguments as a mapping, not the OpenAI wire string
     parse_tool_call_arguments(&mut messages);
     if is_gemma4_template {
@@ -655,15 +773,6 @@ pub fn apply_chat_template_to(
         clear_assistant_tool_call_content(&mut messages);
     } else if iterates_tool_call_arguments(&resolved_template) {
         parse_tool_call_arguments(&mut messages);
-    }
-
-    let mut new_messages = Vec::new();
-    for message in messages {
-        let mut new_message = IndexMap::new();
-        for (k, v) in message {
-            new_message.insert(k, UntaggedContent(v));
-        }
-        new_messages.push(new_message);
     }
 
     // Use the already-resolved template string
@@ -695,6 +804,15 @@ pub fn apply_chat_template_to(
     env.add_filter("d", default_filter);
     env.add_function("strftime_now", strftime_now);
     let tmpl = env.get_template("chat_template")?;
+
+    let mut new_messages = Vec::new();
+    for message in messages {
+        let mut new_message = IndexMap::new();
+        for (k, v) in message {
+            new_message.insert(k, UntaggedContent(v));
+        }
+        new_messages.push(new_message);
+    }
 
     let reasoning_controls = resolve_reasoning_controls(enable_thinking, reasoning_effort)?;
     let inkling = crate::reasoning_parsers::tag_based::is_inkling_template(&resolved_template);
@@ -833,6 +951,63 @@ mod tests {
             ("role".to_string(), Either::Left("user".to_string())),
             ("content".to_string(), Either::Left(text.to_string())),
         ])
+    }
+
+    fn render_text(source: &str, message: IndexMap<String, MessageContent>) -> String {
+        let template = ChatTemplateValue(Either::Left(source.to_string()));
+        apply_chat_template_to(
+            vec![message],
+            true,
+            None,
+            None,
+            &template,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tojson_takes_the_separators_and_key_order_of_json_dumps() {
+        let render = |filter: &str| {
+            let source = format!("{{{{ {{'b': [1, 2], 'a': {{'d': 1, 'c': 2}}}} | {filter} }}}}");
+            render_text(&source, user_text_message("Hi"))
+        };
+        assert_eq!(render("tojson"), r#"{"b": [1, 2], "a": {"d": 1, "c": 2}}"#);
+        assert_eq!(
+            render("tojson(separators=(',', ':'), sort_keys=true)"),
+            r#"{"a":{"c":2,"d":1},"b":[1,2]}"#
+        );
+    }
+
+    #[test]
+    fn argument_literals_keep_the_clients_spelling() {
+        let render = |arguments: &str| {
+            let function = serde_json::json!({ "name": "find", "arguments": arguments });
+            let call = IndexMap::from([("function".to_string(), function)]);
+            let message = IndexMap::from([
+                ("role".to_string(), Either::Left("assistant".to_string())),
+                ("tool_calls".to_string(), Either::Right(vec![call])),
+            ]);
+            render_text(
+                "{%- for a in messages[0].tool_calls[0].function.argument_literals | default('?') -%}\
+                 {{ a.key ~ '|' ~ a.type ~ '|' ~ a.text if a is mapping else a }};{%- endfor -%}",
+                message,
+            )
+        };
+        assert_eq!(
+            render(
+                r#" { "n" : 1e2 , "s":"a\nb", "o":{"b":1,  "a":[]},"t":true,"z":null} trailing"#
+            ),
+            "n|number|1e2;s|string|a\nb;o|object|{\"b\":1,  \"a\":[]};t|boolean|true;z|null|null;"
+        );
+        assert_eq!(render(""), "");
+        assert_eq!(render("{}"), "");
+        for refused in ["[1]", "{\"a\": }", "{\"a\": 1", " ", "{1: 2}"] {
+            assert_eq!(render(refused), "?;", "{refused}");
+        }
     }
 
     #[test]

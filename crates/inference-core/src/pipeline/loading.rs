@@ -298,14 +298,21 @@ pub(crate) fn hub_model_paths<P>(
     paths
 }
 
-/// The model's chat template, with special tokens the files leave unset taken from a prepared source.
-/// The chat template the files, the request or the prepared source give, else the loader's `default`.
+/// The templates a loader has built in: the one its family falls back to, and the one for a prompt format it recognizes
+/// (`default_chat_template` and `encoder_chat_template` of the loader traits).
+pub(crate) struct LoaderTemplates<'a> {
+    pub default: Option<String>,
+    pub for_encoder: &'a dyn Fn(&str) -> Option<String>,
+}
+
+/// The chat template the files, the request or the prepared source give, else one of the loader's `built_in`, with
+/// special tokens the files leave unset taken from the prepared source.
 pub(crate) fn load_chat_template(
     paths: &dyn super::ModelPaths,
     jinja_explicit: Option<&String>,
     chat_template: Option<&String>,
     prepared: Option<&PreparedSource>,
-    default: Option<String>,
+    built_in: LoaderTemplates<'_>,
 ) -> super::ChatTemplate {
     use inference_protocol::chat_template::BeginEndUnkPadTok;
     let chat_template_explicit = paths
@@ -317,9 +324,17 @@ pub(crate) fn load_chat_template(
         jinja_explicit,
         chat_template_explicit.as_ref(),
         chat_template,
-        prepared.and_then(|source| source.chat_template.clone()),
+        prepared
+            .and_then(|source| source.chat_template.as_ref())
+            .map(|embedded| (built_in.for_encoder)(embedded).unwrap_or_else(|| embedded.clone())),
     );
     if template.chat_template.is_none() {
+        let encoder = paths
+            .get_prompt_encoder()
+            .and_then(|file| std::fs::read_to_string(file).ok());
+        let default = encoder
+            .and_then(|encoder| (built_in.for_encoder)(&encoder))
+            .or(built_in.default);
         if let Some(default) = default {
             info!("Using the loader's built-in chat template.");
             template.chat_template = Some(inference_protocol::chat_template::ChatTemplateValue(
@@ -2033,6 +2048,7 @@ mod tests {
             chat_template_json_filename: None,
             companion_config: None,
             alignment_tokenizer: None,
+            prompt_encoder: None,
         }
     }
 

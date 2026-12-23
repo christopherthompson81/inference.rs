@@ -34,6 +34,9 @@ Overrides apply on top of that base (the precedence summary above lists them hig
 
 GGUF models are a special case: the template embedded in GGUF metadata is used only when none of the sources above produced one.
 
+Kimi K3 publishes a Python prompt encoder and no template. The engine has its own template for it, which writes the
+prompts that encoder writes. It also replaces the template a GGUF of the model embeds, and gives way to a template in the model's files or in one of the flags above.
+
 If nothing is found, the engine logs `No chat template source found` and only raw completion prompts are accepted, not chat messages.
 
 Symptoms of a wrong template:
@@ -135,6 +138,6 @@ Variables available at render time:
 - `reasoning_effort`, `reasoning_strength`: the same explicit `off`, `low`, `medium`, `high`, or `xhigh` value. Both are undefined when effort is omitted.
 - `tools` and `builtin_tools`: present only when the request carries tool schemas.
 
-The functions `raise_exception(msg)` and `strftime_now(fmt)` and the `tojson` filter are available, matching Hugging Face's template environment. For model-specific tokens and role markers, the model's Hugging Face page is authoritative.
+The functions `raise_exception(msg)` and `strftime_now(fmt)` and the `tojson` filter (with `indent`, `separators` and `sort_keys`) are available, matching Hugging Face's template environment. Each entry of a message's `tool_calls` has `function.arguments` as an object, and a template that names `function.argument_literals` also gets a list of `key`, `type` and `text` with every argument as the client spelled it. For model-specific tokens and role markers, the model's Hugging Face page is authoritative.
 
 Multimodal models need templates that handle non-text content parts, usually via placeholder tokens like `<|image|>` or `<|audio|>`; most multimodal repos ship theirs in `processor_config.json` or `chat_template.json`, which inference.rs picks up automatically.

@@ -1559,6 +1559,7 @@ mod tests {
             chat_template_json_filename: None,
             companion_config: None,
             alignment_tokenizer: None,
+            prompt_encoder: None,
         };
         let reloaded = get_chat_template(&paths, None, None, None, None);
         assert_eq!(

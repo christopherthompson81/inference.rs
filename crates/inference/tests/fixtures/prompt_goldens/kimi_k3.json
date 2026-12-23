@@ -1,0 +1,1797 @@
+[
+ {
+  "name": "one user message",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Hi<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "history, thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>You are a careful assistant.\nAnswer in one line.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Hello, who are you?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>They greet me.<|close|>think<|sep|><|open|>response<|sep|>An assistant.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>  What is 2 + 2?\n<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "tools without a system message, thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Weather in Oslo?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "results out of order, thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>Plan trips.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Weather in Oslo?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>I need both tools.<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>7<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"list_trips\" index=\"2\"<|sep|><|open|>argument key=\"filter\" type=\"object\"<|sep|>{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>{\"sky\": \"clear\"}<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"2\"<|sep|>[]<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "a second round of calls, thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "One more.",
+    "tool_calls": [
+     {
+      "id": "call_d",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Rome\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_d",
+    "content": "rain"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>Plan trips.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Weather in Oslo?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>I need both tools.<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>7<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"list_trips\" index=\"2\"<|sep|><|open|>argument key=\"filter\" type=\"object\"<|sep|>{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>{\"sky\": \"clear\"}<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"2\"<|sep|>[]<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>One more.<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Rome<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>rain<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "a question after an answer, thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "Clear skies.",
+    "reasoning_content": "Both answered."
+   },
+   {
+    "role": "user",
+    "content": "And tomorrow?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>Plan trips.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Weather in Oslo?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>I need both tools.<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>7<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"list_trips\" index=\"2\"<|sep|><|open|>argument key=\"filter\" type=\"object\"<|sep|>{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>{\"sky\": \"clear\"}<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"2\"<|sep|>[]<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>Both answered.<|close|>think<|sep|><|open|>response<|sep|>Clear skies.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>And tomorrow?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "a tool history without tools, thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "Clear skies.",
+    "reasoning_content": "Both answered."
+   },
+   {
+    "role": "user",
+    "content": "And tomorrow?"
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>Plan trips.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Weather in Oslo?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>I need both tools.<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>7<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"list_trips\" index=\"2\"<|sep|><|open|>argument key=\"filter\" type=\"object\"<|sep|>{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>{\"sky\": \"clear\"}<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"2\"<|sep|>[]<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>Both answered.<|close|>think<|sep|><|open|>response<|sep|>Clear skies.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>And tomorrow?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "argument types, thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "On it.",
+    "reasoning_content": "Odd arguments.",
+    "tool_calls": [
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"text\":\"a \\\"b\\\" & <c>\\nnext\",\"empty\":\"\",\"number\":-1.5,\"yes\":true,\"nothing\":null,\"list\":[1,\"x\",{\"k\":[]}],\"a&\\\"b\":2}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Go.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>Odd arguments.<|close|>think<|sep|><|open|>response<|sep|>On it.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"list_trips\" index=\"1\"<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>a \"b\" & <c>\nnext<|close|>argument<|sep|><|open|>argument key=\"empty\" type=\"string\"<|sep|><|close|>argument<|sep|><|open|>argument key=\"number\" type=\"number\"<|sep|>-1.5<|close|>argument<|sep|><|open|>argument key=\"yes\" type=\"boolean\"<|sep|>true<|close|>argument<|sep|><|open|>argument key=\"nothing\" type=\"null\"<|sep|>null<|close|>argument<|sep|><|open|>argument key=\"list\" type=\"array\"<|sep|>[1,\"x\",{\"k\":[]}]<|close|>argument<|sep|><|open|>argument key=\"a&amp;&quot;b\" type=\"number\"<|sep|>2<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"1\"<|sep|>done<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "history, no thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<|open|>message role=\"system\"<|sep|>You are a careful assistant.\nAnswer in one line.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Hello, who are you?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>An assistant.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>  What is 2 + 2?\n<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"
+ },
+ {
+  "name": "tools without a system message, no thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Weather in Oslo?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"
+ },
+ {
+  "name": "results out of order, no thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>Plan trips.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Weather in Oslo?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>7<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"list_trips\" index=\"2\"<|sep|><|open|>argument key=\"filter\" type=\"object\"<|sep|>{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>{\"sky\": \"clear\"}<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"2\"<|sep|>[]<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"
+ },
+ {
+  "name": "a second round of calls, no thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "One more.",
+    "tool_calls": [
+     {
+      "id": "call_d",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Rome\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_d",
+    "content": "rain"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>Plan trips.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Weather in Oslo?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>7<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"list_trips\" index=\"2\"<|sep|><|open|>argument key=\"filter\" type=\"object\"<|sep|>{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>{\"sky\": \"clear\"}<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"2\"<|sep|>[]<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Rome<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>rain<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"
+ },
+ {
+  "name": "a question after an answer, no thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "Clear skies.",
+    "reasoning_content": "Both answered."
+   },
+   {
+    "role": "user",
+    "content": "And tomorrow?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>Plan trips.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Weather in Oslo?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>7<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"list_trips\" index=\"2\"<|sep|><|open|>argument key=\"filter\" type=\"object\"<|sep|>{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>{\"sky\": \"clear\"}<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"2\"<|sep|>[]<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>Clear skies.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>And tomorrow?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"
+ },
+ {
+  "name": "a tool history without tools, no thinking",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_b",
+    "content": "[]"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "{\"sky\": \"clear\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "Clear skies.",
+    "reasoning_content": "Both answered."
+   },
+   {
+    "role": "user",
+    "content": "And tomorrow?"
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<|open|>message role=\"system\"<|sep|>Plan trips.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Weather in Oslo?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>7<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"list_trips\" index=\"2\"<|sep|><|open|>argument key=\"filter\" type=\"object\"<|sep|>{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>{\"sky\": \"clear\"}<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"2\"<|sep|>[]<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>Clear skies.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>And tomorrow?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"
+ },
+ {
+  "name": "argument types, no thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "On it.",
+    "reasoning_content": "Odd arguments.",
+    "tool_calls": [
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"text\":\"a \\\"b\\\" & <c>\\nnext\",\"empty\":\"\",\"number\":-1.5,\"yes\":true,\"nothing\":null,\"list\":[1,\"x\",{\"k\":[]}],\"a&\\\"b\":2}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Go.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>On it.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"list_trips\" index=\"1\"<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>a \"b\" & <c>\nnext<|close|>argument<|sep|><|open|>argument key=\"empty\" type=\"string\"<|sep|><|close|>argument<|sep|><|open|>argument key=\"number\" type=\"number\"<|sep|>-1.5<|close|>argument<|sep|><|open|>argument key=\"yes\" type=\"boolean\"<|sep|>true<|close|>argument<|sep|><|open|>argument key=\"nothing\" type=\"null\"<|sep|>null<|close|>argument<|sep|><|open|>argument key=\"list\" type=\"array\"<|sep|>[1,\"x\",{\"k\":[]}]<|close|>argument<|sep|><|open|>argument key=\"a&amp;&quot;b\" type=\"number\"<|sep|>2<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"1\"<|sep|>done<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"
+ },
+ {
+  "name": "no arguments",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "None needed.",
+    "tool_calls": [
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Go.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>None needed.<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"list_trips\" index=\"1\"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"1\"<|sep|>done<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "malformed arguments",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Broken.",
+    "tool_calls": [
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": "
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "failed"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Go.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>Broken.<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"list_trips\" index=\"1\"<|sep|><|open|>json type=\"object\"<|sep|>{\"filter\": <|close|>json<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"1\"<|sep|>failed<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "a call without reasoning",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "sun"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Go.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|><|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>7<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>sun<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "two user messages",
+  "messages": [
+   {
+    "role": "user",
+    "content": "First."
+   },
+   {
+    "role": "user",
+    "content": "Second."
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>First.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Second.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "a system message later on",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello."
+   },
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Again"
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Hi<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|><|close|>think<|sep|><|open|>response<|sep|>Hello.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>Be brief.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Again<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "a result without a call",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_a",
+    "content": "sun"
+   }
+  ],
+  "refused": true
+ },
+ {
+  "name": "an unknown role",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "narrator",
+    "content": "Meanwhile"
+   }
+  ],
+  "refused": true
+ },
+ {
+  "name": "text that is empty",
+  "messages": [
+   {
+    "role": "system",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": ""
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "effort low",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": true,
+  "reasoning_effort": "low",
+  "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=low`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>You are a careful assistant.\nAnswer in one line.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Hello, who are you?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>They greet me.<|close|>think<|sep|><|open|>response<|sep|>An assistant.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>  What is 2 + 2?\n<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "effort medium",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": true,
+  "reasoning_effort": "medium",
+  "refused": true
+ },
+ {
+  "name": "effort high",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": true,
+  "reasoning_effort": "high",
+  "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=high`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>You are a careful assistant.\nAnswer in one line.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Hello, who are you?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>They greet me.<|close|>think<|sep|><|open|>response<|sep|>An assistant.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>  What is 2 + 2?\n<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "effort max",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   },
+   {
+    "role": "assistant",
+    "content": "An assistant.",
+    "reasoning_content": "They greet me."
+   },
+   {
+    "role": "user",
+    "content": "  What is 2 + 2?\n"
+   }
+  ],
+  "enable_thinking": true,
+  "reasoning_effort": "max",
+  "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>You are a careful assistant.\nAnswer in one line.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Hello, who are you?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>They greet me.<|close|>think<|sep|><|open|>response<|sep|>An assistant.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>  What is 2 + 2?\n<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "results that name no call",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Plan trips."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Oslo?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "I need both tools.",
+    "tool_calls": [
+     {
+      "id": "call_a",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"place\": \"Oslo\", \"days\": 7}"
+      }
+     },
+     {
+      "id": "call_b",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_z",
+    "content": "one"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_y",
+    "content": "two"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>Plan trips.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Weather in Oslo?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>I need both tools.<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"place\" type=\"string\"<|sep|>Oslo<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>7<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"list_trips\" index=\"2\"<|sep|><|open|>argument key=\"filter\" type=\"object\"<|sep|>{\"past\": false, \"tags\": [\"sea\", \"\u00e9t\u00e9\"]}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"get_weather\" index=\"1\"<|sep|>one<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"2\"<|sep|>two<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "a user with a name",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi",
+    "name": "A \"B\" & C"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello."
+   },
+   {
+    "role": "user",
+    "content": "Again"
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\" name=\"A &quot;B&quot; &amp; C\"<|sep|>Hi<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|><|close|>think<|sep|><|open|>response<|sep|>Hello.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Again<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "an image",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+      }
+     },
+     {
+      "type": "text",
+      "text": "What is it?"
+     }
+    ]
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|><|kimi_image_placeholder|>What is it?<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "text after the arguments",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "x",
+    "tool_calls": [
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{\"filter\": {\"a\":1}} and more"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Go.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"list_trips\" index=\"1\"<|sep|><|open|>argument key=\"filter\" type=\"object\"<|sep|>{\"a\":1}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"1\"<|sep|>done<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "arguments that are an array",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "x",
+    "tool_calls": [
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "[1, 2]"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Go.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"list_trips\" index=\"1\"<|sep|><|open|>json type=\"object\"<|sep|>[1, 2]<|close|>json<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"1\"<|sep|>done<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ },
+ {
+  "name": "arguments keep their spelling",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "x",
+    "tool_calls": [
+     {
+      "id": "call_c",
+      "type": "function",
+      "function": {
+       "name": "list_trips",
+       "arguments": "{ \"n\" : 1e2 , \"m\":1.50, \"o\":{\"b\":1,  \"a\":2}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_c",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather for a place, as \"now\" & <later>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "place": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer",
+        "enum": [
+         1,
+         7
+        ]
+       }
+      },
+      "required": [
+       "place"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips \u2708",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "prompt": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"Weather for a place, as \\\"now\\\" & <later>\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"days\":{\"enum\":[1,7],\"type\":\"integer\"},\"place\":{\"description\":\"City name\",\"type\":\"string\"}},\"required\":[\"place\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Saved trips \u2708\",\"name\":\"list_trips\",\"parameters\":{\"properties\":{\"filter\":{\"type\":\"object\"}},\"required\":[],\"type\":\"object\"}},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Go.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>x<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"list_trips\" index=\"1\"<|sep|><|open|>argument key=\"n\" type=\"number\"<|sep|>1e2<|close|>argument<|sep|><|open|>argument key=\"m\" type=\"number\"<|sep|>1.50<|close|>argument<|sep|><|open|>argument key=\"o\" type=\"object\"<|sep|>{\"b\":1,  \"a\":2}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role=\"tool\" tool=\"list_trips\" index=\"1\"<|sep|>done<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+ }
+]

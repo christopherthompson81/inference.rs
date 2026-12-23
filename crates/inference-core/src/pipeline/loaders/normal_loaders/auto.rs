@@ -76,6 +76,12 @@ impl NormalModelLoader for AutoNormalLoader {
     fn default_chat_template(&self, config: &str) -> Option<String> {
         Self::get_loader(config).ok()?.default_chat_template(config)
     }
+
+    fn encoder_chat_template(&self, config: &str, source: &str) -> Option<String> {
+        Self::get_loader(config)
+            .ok()?
+            .encoder_chat_template(config, source)
+    }
 }
 
 impl IsqModelLoader for AutoNormalLoader {

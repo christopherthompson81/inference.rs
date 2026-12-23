@@ -28,12 +28,11 @@ const BASE_TOKENIZER: &str = concat!(
     "/tests/fixtures/paddleocr_vl/tiny/tokenizer.json"
 );
 
-const KIMI_K3_SPECIAL_TOKENS: [&str; 10] = [
-    "<|im_system|>",
-    "<|im_user|>",
-    "<|im_assistant|>",
-    "<|im_middle|>",
-    "<|im_end|>",
+const KIMI_K3_SPECIAL_TOKENS: [&str; 9] = [
+    "<|open|>",
+    "<|close|>",
+    "<|sep|>",
+    "<|end_of_msg|>",
     "<|media_begin|>",
     "<|media_content|>",
     "<|media_end|>",
@@ -41,8 +40,8 @@ const KIMI_K3_SPECIAL_TOKENS: [&str; 10] = [
     "<|kimi_image_placeholder|>",
 ];
 const FIRST_SPECIAL_ID: usize = 266;
-const MEDIA_PAD_ID: usize = FIRST_SPECIAL_ID + 8; // `<|media_pad|>` = 274
-const VOCAB: usize = FIRST_SPECIAL_ID + KIMI_K3_SPECIAL_TOKENS.len(); // 276
+const MEDIA_PAD_ID: usize = FIRST_SPECIAL_ID + 7; // `<|media_pad|>` = 273
+const VOCAB: usize = FIRST_SPECIAL_ID + KIMI_K3_SPECIAL_TOKENS.len(); // 275
 
 const V_PATCH: usize = 4;
 const V_HIDDEN: usize = 32;
@@ -164,7 +163,7 @@ fn build_tiny_kimi_k3_vl(seed: u64) -> anyhow::Result<tempfile::TempDir> {
         "hidden_act": "situ",
         "activation_situ_beta": SITU_BETA,
         "activation_situ_linear_beta": SITU_LINEAR_BETA,
-        "model_max_length": 512,
+        "model_max_length": 1024,
         "linear_attn_config": {
             "full_attn_layers": FULL_ATTN_LAYERS,
             "head_dim": KDA_HEAD_DIM,

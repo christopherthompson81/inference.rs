@@ -1,0 +1,139 @@
+//! The prompts of models that ship a Python encoder instead of a chat template, against what those encoders write
+//! (`scripts/prompt_format_reference.py`). Tiny checkpoints of the same model types, without a template of their own,
+//! render each conversation through the engine, and the token ids must be those of the recorded prompt.
+
+use std::path::Path;
+
+use crate::tiny_harness::{convert_hf_to_gguf_tempdir, load_gguf_cpu, load_hf_cpu};
+
+const GOLDENS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/prompt_goldens");
+const BASE_TOKENIZER: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/paddleocr_vl/tiny/tokenizer.json"
+);
+const TEMPLATE_FILE: &str = "chat_template.jinja";
+const GGUF_FILE: &str = "prompts.gguf";
+
+const KIMI_K3_MARKERS: [&str; 4] = ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"];
+
+fn golden(name: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+    let text = std::fs::read_to_string(format!("{GOLDENS}/{name}.json"))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// `dir` as such a model is published: the model's markers as single tokens, and no chat template. The markers take the
+/// ids of the lowest control bytes, which no prompt holds, so the vocabulary keeps the size of the embedding.
+fn publish_without_template(dir: &Path, markers: &[&str]) -> anyhow::Result<()> {
+    let mut tokenizer: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(BASE_TOKENIZER)?)?;
+    for (byte, marker) in (1..).zip(markers) {
+        let vocab = tokenizer["model"]["vocab"]
+            .as_object_mut()
+            .expect("a vocabulary");
+        let id = vocab
+            .shift_remove(&format!("<0x{byte:02X}>"))
+            .expect("a byte token");
+        vocab.insert(marker.to_string(), id.clone());
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .expect("added tokens")
+            .push(serde_json::json!({
+                "id": id, "content": marker, "single_word": false, "lstrip": false, "rstrip": false,
+                "normalized": false, "special": true,
+            }));
+    }
+    std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string())?;
+    std::fs::remove_file(dir.join(TEMPLATE_FILE))?;
+    Ok(())
+}
+
+async fn render(model: &inference::Model, case: &serde_json::Value) -> Result<Vec<u32>, String> {
+    let mut request = serde_json::json!({ "model": "default", "messages": case["messages"] });
+    for key in ["tools", "enable_thinking", "reasoning_effort"] {
+        if let Some(value) = case.get(key) {
+            request[key] = value.clone();
+        }
+    }
+    let response = model
+        .tokenize_chat_json(request.to_string().as_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    let response: serde_json::Value = serde_json::from_str(&response).map_err(|e| e.to_string())?;
+    serde_json::from_value(response["tokens"].clone()).map_err(|e| e.to_string())
+}
+
+/// Every way in which `model` departs from the recorded prompts, by case.
+async fn mismatches(
+    model: &inference::Model,
+    cases: &[serde_json::Value],
+) -> anyhow::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for case in cases {
+        let name = case["name"].as_str().unwrap_or_default();
+        let rendered = render(model, case).await;
+        let Some(prompt) = case.get("prompt") else {
+            if rendered.is_ok() {
+                found.push(format!(
+                    "{name}: the encoder refuses it, the engine does not"
+                ));
+            }
+            continue;
+        };
+        let request = serde_json::json!({ "text": prompt, "add_special_tokens": false });
+        let expected: serde_json::Value =
+            serde_json::from_str(&model.tokenize_json(request.to_string().as_bytes()).await?)?;
+        let expected: Vec<u32> = serde_json::from_value(expected["tokens"].clone())?;
+        match rendered {
+            Err(error) => found.push(format!("{name}: {error}")),
+            Ok(actual) if actual != expected => {
+                let request = serde_json::json!({ "tokens": actual, "skip_special_tokens": false });
+                let text = model
+                    .detokenize_json(request.to_string().as_bytes())
+                    .await?;
+                found.push(format!("{name}:\n  engine  {text}\n  encoder {prompt}"));
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(found)
+}
+
+async fn assert_matches(model: &inference::Model, name: &str) -> anyhow::Result<()> {
+    let cases = golden(name)?;
+    anyhow::ensure!(!cases.is_empty(), "{name}: no cases");
+    let found = mismatches(model, &cases).await?;
+    anyhow::ensure!(
+        found.is_empty(),
+        "{name}: {} of {} cases differ\n{}",
+        found.len(),
+        cases.len(),
+        found.join("\n")
+    );
+    Ok(())
+}
+
+/// `dir` converted to a GGUF that embeds `template`, loaded without a template beside it.
+async fn load_gguf_embedding(
+    dir: &Path,
+    template: &str,
+    tokenizer_pre: &str,
+) -> anyhow::Result<(tempfile::TempDir, inference::Model)> {
+    let file = dir.join(TEMPLATE_FILE);
+    std::fs::write(&file, template)?;
+    let gguf_dir = convert_hf_to_gguf_tempdir(dir, GGUF_FILE, tokenizer_pre)?;
+    std::fs::remove_file(file)?;
+    let model = load_gguf_cpu(gguf_dir.path(), GGUF_FILE, dir, false).await?;
+    Ok((gguf_dir, model))
+}
+
+#[tokio::test]
+async fn kimi_k3_prompts_match_its_encoder() -> anyhow::Result<()> {
+    let dir = crate::kimi_k3_tiny::build_tiny_kimi_k3(2, None)?;
+    publish_without_template(dir.path(), &KIMI_K3_MARKERS)?;
+    assert_matches(&load_hf_cpu(dir.path(), false).await?, "kimi_k3").await?;
+
+    // published GGUFs embed templates that write K3's messages less exactly than its encoder
+    let embedded = "{{ messages[0].content ~ '<|end_of_msg|>' }}";
+    let (_files, model) = load_gguf_embedding(dir.path(), embedded, "kimi-k2").await?;
+    assert_matches(&model, "kimi_k3").await
+}

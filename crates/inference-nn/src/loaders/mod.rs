@@ -292,6 +292,11 @@ pub trait NormalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModelLoa
     fn default_chat_template(&self, _config: &str) -> Option<String> {
         None
     }
+    /// The template for a checkpoint whose prompt format shows in `source`: the text of the encoder it ships in place
+    /// of a template (inspected, never run), or a template its GGUF embeds, which this one then replaces.
+    fn encoder_chat_template(&self, _config: &str, _source: &str) -> Option<String> {
+        None
+    }
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
     fn get_device_for_tensor(
         &self,
@@ -434,6 +439,11 @@ pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedMode
     fn default_chat_template(&self, _config: &str) -> Option<String> {
         None
     }
+    /// The template for a checkpoint whose prompt format shows in `source`: the text of the encoder it ships in place
+    /// of a template (inspected, never run), or a template its GGUF embeds, which this one then replaces.
+    fn encoder_chat_template(&self, _config: &str, _source: &str) -> Option<String> {
+        None
+    }
     /// Whether [`Self::default_chat_template`] also replaces a template a GGUF embeds: true for a family whose
     /// published GGUFs carry another model's template.
     fn template_overrides_gguf(&self, _config: &str) -> bool {
@@ -478,6 +488,9 @@ pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedMode
 /// inside the model's config under [`ALIGNMENT_TOKENIZER_KEY`].
 pub const ALIGNMENT_TOKENIZER_FILE: &str = "alignment_tokenizer/tokenizer.json";
 pub const ALIGNMENT_TOKENIZER_KEY: &str = "alignment_tokenizer";
+
+/// The prompt encoder DeepSeek-V4 ships in place of a chat template.
+pub const PROMPT_ENCODER_FILE: &str = "encoding/encoding_dsv4.py";
 
 /// `config` with the alignment `tokenizer`'s JSON under [`ALIGNMENT_TOKENIZER_KEY`].
 pub fn with_alignment_tokenizer(config: &str, tokenizer: &str) -> Result<String> {

@@ -75,7 +75,7 @@ fn make_prompt(len: usize, stride: usize, bias: usize) -> Vec<u32> {
         .collect()
 }
 
-fn build_tiny_kimi_k3(
+pub(crate) fn build_tiny_kimi_k3(
     attn_res_block_size: usize,
     gate_lower_bound: Option<f64>,
 ) -> anyhow::Result<tempfile::TempDir> {

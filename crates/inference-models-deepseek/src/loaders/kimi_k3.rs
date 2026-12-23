@@ -2,6 +2,7 @@ use super::deepseek_family::*;
 use super::*;
 
 use crate::kimi_k3::Config;
+use crate::prompts;
 
 const ISQ: [&str; 9] = [
     LM_HEAD,
@@ -103,6 +104,13 @@ impl NormalModelLoader for KimiK3Loader {
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(Config::from_json(config)?))
+    }
+
+    fn default_chat_template(&self, _config: &str) -> Option<String> {
+        Some(prompts::KIMI_K3.to_string())
+    }
+    fn encoder_chat_template(&self, _config: &str, source: &str) -> Option<String> {
+        prompts::kimi_k3_for(source)
     }
 }
 

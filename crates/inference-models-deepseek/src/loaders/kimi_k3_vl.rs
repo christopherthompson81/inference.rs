@@ -1,9 +1,9 @@
 use super::*;
 
 use crate::kimi_k3_vl::{Config, KimiK3VlModel, inputs_processor::KIMI_K3_IN_PATCH_LIMIT};
+use crate::prompts;
 
 const TEXT_LAYER_INDEX_PATTERN: &str = r"^(?:language_model\.)?model\.layers\.(\d+)\.";
-const CHAT_TEMPLATE: &str = include_str!("../kimi_k3_vl/chat_template.jinja");
 
 /// `MultimodalLoader` for Kimi-K3 (`KimiK3ForConditionalGeneration`).
 pub struct KimiK3VlLoader;
@@ -68,7 +68,10 @@ impl MultimodalModelLoader for KimiK3VlLoader {
     }
 
     fn default_chat_template(&self, _config: &str) -> Option<String> {
-        Some(CHAT_TEMPLATE.to_string())
+        Some(prompts::KIMI_K3.to_string())
+    }
+    fn encoder_chat_template(&self, _config: &str, source: &str) -> Option<String> {
+        prompts::kimi_k3_for(source)
     }
 
     fn get_device_for_tensor(

@@ -214,7 +214,10 @@ impl Loader for GGMLLoader {
             self.jinja_explicit.as_ref(),
             self.chat_template.as_ref(),
             None,
-            None,
+            super::loading::LoaderTemplates {
+                default: None,
+                for_encoder: &|_| None,
+            },
         );
 
         let max_seq_len = model.max_seq_len();

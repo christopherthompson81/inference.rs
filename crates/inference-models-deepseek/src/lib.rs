@@ -37,6 +37,7 @@ pub mod kimi_vl;
 pub mod loaders;
 pub mod mistral4;
 mod moonvit_inputs;
+pub mod prompts;
 pub mod youtu_vl;
 
 inference_nn::json_config!(
