@@ -3,6 +3,7 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::encode_prompt;
 use std::{any::Any, ops::Range, sync::Arc};
 
 use inference_tensor::{Device, Result, Tensor};
@@ -174,11 +175,7 @@ pub(crate) fn expand_moonvit_prompt(
     }
 
     seq.set_initial_prompt(expanded.clone());
-    let ids = tokenizer
-        .encode_fast(expanded, false)
-        .map_err(|err| anyhow::anyhow!(err.to_string()))?
-        .get_ids()
-        .to_vec();
+    let ids = encode_prompt(tokenizer, &expanded, false)?;
 
     if seq.mm_features().is_empty() && !processed.clips.is_empty() {
         let counts: Vec<usize> = processed.clips.iter().map(|c| c.merged_tokens).collect();

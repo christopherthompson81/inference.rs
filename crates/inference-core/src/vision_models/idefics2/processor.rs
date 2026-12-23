@@ -3,6 +3,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use inference_models_llama::idefics2::inputs_processor::Idefics2ImageProcessor;
 use inference_models_llama::loaders::Idefics2Loader;
+use inference_nn::prompt_text::encode_prompt;
 
 use crate::{
     MessageContent, Pipeline, Tool,
@@ -55,7 +56,7 @@ impl Processor for Idefics2Processor {
             add_generation_prompt,
             enable_thinking,
             reasoning_effort,
-            self.template_action(),
+            self,
             tools,
         )?;
 
@@ -88,10 +89,8 @@ impl Processor for Idefics2Processor {
         let Some(tokenizer) = &pipeline.tokenizer() else {
             anyhow::bail!("Idefics2InputProcessor requires a specified tokenizer.",);
         };
-        let encoding = tokenizer
-            .encode_fast(prompt.clone(), add_special_tokens)
-            .map_err(anyhow::Error::msg)?;
-        Ok((encoding.get_ids().to_vec(), prompt))
+        let ids = encode_prompt(tokenizer, &prompt, add_special_tokens)?;
+        Ok((ids, prompt))
     }
 
     fn inputs_processor(&self) -> Arc<dyn InputsProcessor> {

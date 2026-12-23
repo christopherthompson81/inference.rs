@@ -6,7 +6,10 @@ use indexmap::IndexMap;
 
 use crate::{MessageContent, Pipeline, Tool, request::ReasoningEffort};
 
-use inference_protocol::chat_template::{BeginEndUnkPadTok, apply_chat_template_to};
+use inference_nn::prompt_text::{TextOrigin, encode_prompt, guard_prompt};
+use inference_protocol::chat_template::{
+    BeginEndUnkPadTok, ChatTemplateRequestError, PromptOrigin, render_chat_template,
+};
 
 use super::{InputsProcessor, text_models_inputs_processor};
 
@@ -26,7 +29,8 @@ pub enum MessagesAction {
 /// Also includes method to retrieve the input processor for processing inputs for the
 /// model.
 pub trait Processor {
-    /// Get the tokens and the untokenized prompt. `add_special_tokens` should usually be true.
+    /// Get the tokens and the untokenized prompt, which is for [`encode_prompt`] to encode again.
+    /// `add_special_tokens` should usually be true.
     #[allow(clippy::too_many_arguments)]
     fn process(
         &self,
@@ -55,7 +59,7 @@ pub trait Processor {
             add_special_tokens,
             enable_thinking,
             reasoning_effort,
-            self.template_action(),
+            self,
             tools,
         )
     }
@@ -70,6 +74,10 @@ pub trait Processor {
     }
     fn get_special_tokens(&self) -> &[&'static str];
     fn template_action(&self) -> MessagesAction;
+    /// The control tokens that a message may spell because this model's own prompts are written with them.
+    fn user_control_tokens(&self) -> &[&'static str] {
+        &[]
+    }
 }
 
 /// Helper function to extract token string from BeginEndUnkPadTok
@@ -120,7 +128,7 @@ pub(crate) fn default_process(
     add_special_tokens: bool,
     enable_thinking: Option<bool>,
     reasoning_effort: Option<ReasoningEffort>,
-    action: MessagesAction,
+    processor: &(impl Processor + ?Sized),
     tools: Vec<Tool>,
 ) -> Result<(Vec<u32>, String)> {
     let prompt = apply_chat_template(
@@ -129,7 +137,7 @@ pub(crate) fn default_process(
         add_generation_prompt,
         enable_thinking,
         reasoning_effort,
-        action,
+        processor,
         tools,
     )?;
     // Templates own their special tokens (HF apply_chat_template convention): when
@@ -140,21 +148,27 @@ pub(crate) fn default_process(
             .get_chat_template()
             .and_then(|t| t.bos_tok())
             .is_some_and(|bos| prompt.starts_with(&bos));
-    let encoding = pipeline
-        .tokenizer()
-        .with_context(|| "Default `Processor::process` requires the model to have a tokenizer.")?
-        .encode_fast(prompt.clone(), add_special_tokens)
-        .map_err(anyhow::Error::msg)?;
-    Ok((encoding.get_ids().to_vec(), prompt))
+    let tokenizer = prompt_tokenizer(pipeline)?;
+    Ok((
+        encode_prompt(&tokenizer, &prompt, add_special_tokens)?,
+        prompt,
+    ))
 }
 
+fn prompt_tokenizer(pipeline: &dyn Pipeline) -> Result<Arc<tokenizers::Tokenizer>> {
+    pipeline
+        .tokenizer()
+        .with_context(|| "A chat prompt requires the model to have a tokenizer.")
+}
+
+/// The prompt of a conversation, in which the text of its messages and tools cannot become a control token.
 pub(crate) fn apply_chat_template(
     pipeline: &dyn Pipeline,
     messages: Vec<IndexMap<String, MessageContent>>,
     add_generation_prompt: bool,
     enable_thinking: Option<bool>,
     reasoning_effort: Option<ReasoningEffort>,
-    action: MessagesAction,
+    processor: &(impl Processor + ?Sized),
     tools: Vec<Tool>,
 ) -> Result<String> {
     let chat_template = pipeline
@@ -164,7 +178,7 @@ pub(crate) fn apply_chat_template(
         .chat_template
         .as_ref()
         .with_context(|| "The selected model does not define a chat template.")?;
-    let action = match action {
+    let action = match processor.template_action() {
         MessagesAction::KeepIfTemplateWrites(placeholder) => {
             let writes = match &template.0 {
                 Either::Left(text) => text.contains(placeholder),
@@ -225,7 +239,7 @@ pub(crate) fn apply_chat_template(
     let eos_tok = chat_template.eos_token.as_ref().map(extract_token_string);
     let unk_tok = chat_template.unk_token.as_ref().map(extract_token_string);
 
-    apply_chat_template_to(
+    let rendered = render_chat_template(
         messages,
         add_generation_prompt,
         enable_thinking,
@@ -235,7 +249,19 @@ pub(crate) fn apply_chat_template(
         eos_tok,
         unk_tok,
         tools,
+    )?;
+    let origin = match rendered.origin {
+        PromptOrigin::Ranges(ranges) => TextOrigin::Ranges(ranges),
+        PromptOrigin::Texts(texts) => TextOrigin::Texts(texts),
+    };
+    guard_prompt(
+        &*prompt_tokenizer(pipeline)?,
+        &rendered.text,
+        &origin,
+        &rendered.breaks,
+        processor.user_control_tokens(),
     )
+    .map_err(|error| ChatTemplateRequestError(error.to_string()).into())
 }
 
 pub struct BasicProcessor;

@@ -12,6 +12,7 @@ categories.workspace = true
 license.workspace = true
 
 [dependencies]
+ahash.workspace = true
 inference-json.workspace = true
 akin.workspace = true
 anyhow.workspace = true

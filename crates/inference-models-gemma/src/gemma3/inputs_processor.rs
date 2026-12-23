@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{
     any::Any,
     collections::hash_map::DefaultHasher,
@@ -279,9 +280,7 @@ impl MultimodalInputsProcessor for Gemma3ImageProcessor {
             seq.multimodal_mut().cached_pixel_values = Some(pixel_values);
             seq.multimodal_mut().cached_num_crops = Some(num_crops.clone());
 
-            let mut prompt = tokenizer
-                .decode(seq.get_toks(), false)
-                .expect("Detokenization failed!");
+            let mut prompt = sequence_prompt(&tokenizer, &**seq)?;
             let image_indexes = re
                 .find_iter(&prompt)
                 .map(|mat| mat.start())
@@ -309,10 +308,7 @@ impl MultimodalInputsProcessor for Gemma3ImageProcessor {
             prompt = prompt.replace(BOI_TOKEN, &self.full_image_sequence);
 
             seq.set_initial_prompt(prompt.clone());
-            let toks = tokenizer
-                .encode_fast(prompt, false)
-                .expect("Detokenization failed!");
-            let ids = toks.get_ids().to_vec();
+            let ids = encode_prompt(&tokenizer, &prompt, false)?;
             if seq.mm_features().is_empty()
                 && let Some(hashes) = seq.image_hashes().map(|h| h.to_vec())
             {
@@ -431,9 +427,7 @@ impl MultimodalInputsProcessor for Gemma3ImageProcessor {
                     };
 
                 if !seq.multimodal().has_changed_prompt {
-                    let mut prompt = tokenizer
-                        .decode(seq.get_toks(), false)
-                        .expect("Detokenization failed!");
+                    let mut prompt = sequence_prompt(&tokenizer, &**seq)?;
                     let image_indexes = re
                         .find_iter(&prompt)
                         .map(|mat| mat.start())
@@ -453,11 +447,7 @@ impl MultimodalInputsProcessor for Gemma3ImageProcessor {
                     }
                     prompt = prompt.replace(BOI_TOKEN, &self.full_image_sequence);
                     seq.set_initial_prompt(prompt.clone());
-                    let toks = tokenizer
-                        .encode_fast(prompt, false)
-                        .expect("Detokenization failed!");
-
-                    let ids = toks.get_ids().to_vec();
+                    let ids = encode_prompt(&tokenizer, &prompt, false)?;
 
                     if seq.mm_features().is_empty()
                         && let Some(hashes) = seq.image_hashes().map(|h| h.to_vec())

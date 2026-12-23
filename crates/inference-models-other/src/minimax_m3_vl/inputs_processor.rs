@@ -3,6 +3,7 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::encode_prompt;
 use std::{any::Any, sync::Arc};
 
 use image::imageops::FilterType;
@@ -372,11 +373,7 @@ impl MinimaxM3VlInputsProcessor {
         }
         expanded.push_str(&prompt[cursor..]);
 
-        let ids = tokenizer
-            .encode_fast(expanded.clone(), false)
-            .map_err(|err| anyhow::anyhow!(err.to_string()))?
-            .get_ids()
-            .to_vec();
+        let ids = encode_prompt(tokenizer, &expanded, false)?;
 
         if seq.mm_features().is_empty() && !processed.clips.is_empty() {
             let mut layout = MultimodalPromptLayout::default();

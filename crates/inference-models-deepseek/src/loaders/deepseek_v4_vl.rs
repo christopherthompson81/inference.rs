@@ -13,12 +13,16 @@ pub struct DeepSeekV4VlPrefixer;
 impl MultimodalPromptPrefixer for DeepSeekV4VlPrefixer {
     // the model's encoder joins the blocks of a user message, images among them, with a blank line
     fn prefix_image(&self, image_indexes: Vec<usize>, prompt: &str) -> String {
-        if prompt.contains(IMAGE_PLACEHOLDER) {
+        if prompt.matches(IMAGE_PLACEHOLDER).count() == image_indexes.len() {
             return prompt.to_string();
         }
         let mut blocks = vec![IMAGE_PLACEHOLDER; image_indexes.len()];
         blocks.extend((!prompt.is_empty()).then_some(prompt));
         blocks.join("\n\n")
+    }
+
+    fn placed_image(&self) -> Option<&'static str> {
+        Some(IMAGE_PLACEHOLDER)
     }
 }
 

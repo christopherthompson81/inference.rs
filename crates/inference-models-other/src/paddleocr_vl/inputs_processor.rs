@@ -1,5 +1,6 @@
 //! PaddleOCR-VL inputs processor; the template emits one placeholder per image, expanded to t*h*w/merge^2.
 
+use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{any::Any, sync::Arc};
 
 use anyhow::Result;
@@ -134,15 +135,9 @@ impl PaddleOcrVlImageProcessor {
         };
 
         if !seq.multimodal().has_changed_prompt {
-            let detok = tokenizer
-                .decode(seq.get_toks(), false)
-                .expect("Detokenization failed!");
+            let detok = sequence_prompt(tokenizer, seq)?;
             let detok = expand_placeholders(&detok, &row_grids, MERGE)?;
-            let ids = tokenizer
-                .encode_fast(detok.clone(), false)
-                .expect("Tokenization failed!")
-                .get_ids()
-                .to_vec();
+            let ids = encode_prompt(tokenizer, &detok, false)?;
             seq.set_initial_prompt(detok);
             // Before set_toks_and_reallocate: the block hashes it triggers must see the span.
             register_image_span(seq, &ids, tokenizer);

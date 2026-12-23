@@ -6,6 +6,7 @@
     clippy::cast_sign_loss
 )]
 
+use inference_nn::prompt_text::encode_prompt;
 use std::ops::Range;
 
 use inference_tensor::{Device, Result, Tensor};
@@ -221,11 +222,7 @@ pub(crate) fn expand_glm_vision_prompt(
     }
     expanded.push_str(&prompt[cursor..]);
 
-    let ids = tokenizer
-        .encode_fast(expanded.clone(), false)
-        .map_err(|err| anyhow::anyhow!(err.to_string()))?
-        .get_ids()
-        .to_vec();
+    let ids = encode_prompt(tokenizer, &expanded, false)?;
 
     if seq.mm_features().is_empty() && !processed.clips.is_empty() {
         let counts: Vec<usize> = processed.clips.iter().map(|c| c.merged_tokens).collect();

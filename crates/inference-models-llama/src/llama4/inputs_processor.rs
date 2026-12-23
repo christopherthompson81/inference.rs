@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::encode_prompt;
 use std::{
     any::Any,
     collections::{HashMap, HashSet},
@@ -658,11 +659,7 @@ impl Llama4ImageProcessor {
             anyhow::bail!("Llama4 prompt has unmatched image placeholders");
         }
 
-        let ids = tokenizer
-            .encode_fast(prompt.clone(), false)
-            .map_err(anyhow::Error::msg)?
-            .get_ids()
-            .to_vec();
+        let ids = encode_prompt(tokenizer, &prompt, false)?;
         let hashes = seq
             .image_hashes()
             .ok_or_else(|| anyhow::Error::msg("Llama4 images are missing content hashes"))?

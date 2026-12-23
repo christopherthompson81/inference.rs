@@ -1,5 +1,6 @@
 //! Inputs processor for DeepSeek-V4-Flash-Vision (`<image>` placeholder expansion to N-layout blocks).
 
+use inference_nn::prompt_text::encode_prompt;
 use std::{any::Any, sync::Arc};
 
 use inference_nn::{
@@ -127,10 +128,8 @@ impl DeepSeekV4VlInputsProcessor {
         if let Some(first) = parts.next()
             && !first.is_empty()
         {
-            let encoded = tokenizer
-                .encode_fast(first, false)
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            ids.extend_from_slice(encoded.get_ids());
+            let encoded = encode_prompt(tokenizer, first, false)?;
+            ids.extend_from_slice(&encoded);
         }
         for (img, seg) in processed.images.iter().zip(parts) {
             let block_start = ids.len();
@@ -150,10 +149,8 @@ impl DeepSeekV4VlInputsProcessor {
                 hash: img.hash,
             });
             if !seg.is_empty() {
-                let encoded = tokenizer
-                    .encode_fast(seg, false)
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                ids.extend_from_slice(encoded.get_ids());
+                let encoded = encode_prompt(tokenizer, seg, false)?;
+                ids.extend_from_slice(&encoded);
             }
         }
         if seq.mm_features().is_empty() {

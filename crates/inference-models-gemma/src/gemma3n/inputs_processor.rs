@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{any::Any, collections::HashSet, ops::Range, sync::Arc};
 
 use image::DynamicImage;
@@ -432,9 +433,7 @@ impl Gemma3nImageProcessor {
                 .into());
             }
 
-            let mut prompt = tokenizer
-                .decode(seq.get_toks(), false)
-                .map_err(inference_tensor::Error::wrap)?;
+            let mut prompt = sequence_prompt(tokenizer, &**seq)?;
             let raw_image_count = prompt.match_indices(IMAGE_TOKEN).count();
             let raw_audio_count = prompt.match_indices(AUDIO_TOKEN).count();
             if raw_image_count != image_count {
@@ -459,11 +458,7 @@ impl Gemma3nImageProcessor {
             if audio_count > 0 {
                 prompt = prompt.replace(AUDIO_TOKEN, &self.create_full_audio_sequence());
             }
-            let ids = tokenizer
-                .encode_fast(prompt.clone(), false)
-                .map_err(inference_tensor::Error::wrap)?
-                .get_ids()
-                .to_vec();
+            let ids = encode_prompt(tokenizer, &prompt, false)?;
             let image_ranges = find_image_placeholder_ranges(&ids, IMAGE_TOKEN_ID);
             let audio_ranges = find_image_placeholder_ranges(&ids, AUDIO_TOKEN_ID);
             if image_ranges.len() != image_count

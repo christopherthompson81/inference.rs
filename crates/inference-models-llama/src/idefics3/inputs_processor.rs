@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{any::Any, cmp, collections::HashMap, sync::Arc};
 
 use image::{DynamicImage, GenericImageView, imageops::FilterType};
@@ -340,9 +341,7 @@ impl MultimodalInputsProcessor for Idefics3ImageProcessor {
             let (rows, cols) =
                 self.planned_image_grids(seq.images().unwrap_or_default(), config)?;
             let subimage_counts = subimage_counts(&rows, &cols)?;
-            let detok = tokenizer
-                .decode(seq.get_toks(), false)
-                .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+            let detok = sequence_prompt(&tokenizer, &**seq)?;
             let image_prompt_strings = rows
                 .into_iter()
                 .zip(cols)
@@ -350,11 +349,7 @@ impl MultimodalInputsProcessor for Idefics3ImageProcessor {
                 .collect::<Vec<_>>();
             let sample = expand_image_prompt(&detok, &image_prompt_strings)?;
             seq.set_initial_prompt(sample.clone());
-            let ids = tokenizer
-                .encode_fast(sample, false)
-                .map_err(|error| anyhow::Error::msg(error.to_string()))?
-                .get_ids()
-                .to_vec();
+            let ids = encode_prompt(&tokenizer, &sample, false)?;
             if seq.mm_features().is_empty()
                 && let Some(hashes) = seq.image_hashes().map(<[u64]>::to_vec)
             {
@@ -461,9 +456,7 @@ impl MultimodalInputsProcessor for Idefics3ImageProcessor {
                 subimage_counts_by_sequence[seq_idx] = subimage_counts.clone();
 
                 if !seq.multimodal().has_changed_prompt {
-                    let detok = tokenizer
-                        .decode(seq.get_toks(), false)
-                        .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+                    let detok = sequence_prompt(&tokenizer, &**seq)?;
 
                     let mut image_prompt_strings = Vec::new();
                     for (&n_rows, &n_cols) in rows.iter().zip(cols) {
@@ -475,11 +468,7 @@ impl MultimodalInputsProcessor for Idefics3ImageProcessor {
                     let sample = expand_image_prompt(&detok, &image_prompt_strings)?;
 
                     seq.set_initial_prompt(sample.clone());
-                    let toks = tokenizer
-                        .encode_fast(sample, false)
-                        .map_err(|error| anyhow::Error::msg(error.to_string()))?;
-
-                    let ids = toks.get_ids().to_vec();
+                    let ids = encode_prompt(&tokenizer, &sample, false)?;
 
                     // Build mm_features for position-aware prefix cache hashing
                     if seq.mm_features().is_empty()

@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation)]
 
+use inference_nn::prompt_text::encode_prompt;
 use std::{any::Any, ops::Range, sync::Arc};
 
 use image::{DynamicImage, RgbImage};
@@ -148,11 +149,7 @@ impl DeepseekOcrInputsProcessor {
             expanded.push_str(part);
         }
         seq.set_initial_prompt(expanded.clone());
-        let mut ids = tokenizer
-            .encode_fast(expanded, false)
-            .map_err(|err| anyhow::anyhow!(err.to_string()))?
-            .get_ids()
-            .to_vec();
+        let mut ids = encode_prompt(tokenizer, &expanded, false)?;
         // the reference prepends BOS whatever the template wrote (Unlimited-OCR's writes none)
         if let Some(bos) = self.config.language_config.bos_token_id
             && ids.first() != Some(&bos)
