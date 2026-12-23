@@ -13,8 +13,19 @@ const BASE_TOKENIZER: &str = concat!(
 );
 const TEMPLATE_FILE: &str = "chat_template.jinja";
 const GGUF_FILE: &str = "prompts.gguf";
+const DSA_TOPK: usize = 6;
 
 const KIMI_K3_MARKERS: [&str; 4] = ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"];
+const DEEPSEEK_MARKERS: [&str; 8] = [
+    "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
+    "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+    "<\u{ff5c}User\u{ff5c}>",
+    "<\u{ff5c}Assistant\u{ff5c}>",
+    "<\u{ff5c}latest_reminder\u{ff5c}>",
+    "\u{ff5c}DSML\u{ff5c}",
+    "<think>",
+    "</think>",
+];
 
 fn golden(name: &str) -> anyhow::Result<Vec<serde_json::Value>> {
     let text = std::fs::read_to_string(format!("{GOLDENS}/{name}.json"))?;
@@ -136,4 +147,11 @@ async fn kimi_k3_prompts_match_its_encoder() -> anyhow::Result<()> {
     let embedded = "{{ messages[0].content ~ '<|end_of_msg|>' }}";
     let (_files, model) = load_gguf_embedding(dir.path(), embedded, "kimi-k2").await?;
     assert_matches(&model, "kimi_k3").await
+}
+
+#[tokio::test]
+async fn deepseek_v32_prompts_match_its_encoder() -> anyhow::Result<()> {
+    let dir = crate::deepseek_v32_tiny::build_tiny_v32(DSA_TOPK, false)?;
+    publish_without_template(dir.path(), &DEEPSEEK_MARKERS)?;
+    assert_matches(&load_hf_cpu(dir.path(), false).await?, "deepseek_v32").await
 }

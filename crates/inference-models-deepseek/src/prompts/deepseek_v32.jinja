@@ -1,0 +1,127 @@
+{%- set bos = "<\uff5cbegin\u2581of\u2581sentence\uff5c>" -%}
+{%- set eos = "<\uff5cend\u2581of\u2581sentence\uff5c>" -%}
+{%- set user_token = "<\uff5cUser\uff5c>" -%}
+{%- set assistant_token = "<\uff5cAssistant\uff5c>" -%}
+{%- set dsml = "\uff5cDSML\uff5c" -%}
+{%- set thinking = enable_thinking is not defined or enable_thinking -%}
+
+{%- macro text_of(content) -%}
+{%- if content is string -%}
+{{- content -}}
+{%- elif content -%}
+{%- for part in content if part.type == 'text' -%}{{- part.text -}}{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro tool_schemas() -%}
+## Tools
+
+You have access to a set of tools you can use to answer the user's question.
+You can invoke functions by writing a "<{{ dsml }}function_calls>" block like the following as part of your reply to the user:
+<{{ dsml }}function_calls>
+<{{ dsml }}invoke name="$FUNCTION_NAME">
+<{{ dsml }}parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</{{ dsml }}parameter>
+...
+</{{ dsml }}invoke>
+<{{ dsml }}invoke name="$FUNCTION_NAME2">
+...
+</{{ dsml }}invoke>
+</{{ dsml }}function_calls>
+
+String and scalar parameters should be specified as is without any escaping or quotes, while lists and objects should use JSON format. The "string" attribute should be set to "true" for string type parameters and "false" for other types (numbers, booleans, arrays, objects).
+
+If the thinking_mode is enabled, then after function results you should strongly consider outputting a thinking block. Here is an example:
+
+<{{ dsml }}function_calls>
+...
+</{{ dsml }}function_calls>
+
+<function_results>
+...
+</function_results>
+
+<think>...thinking about results</think>
+
+Here are the functions available in JSONSchema format:
+<functions>
+{% for tool in tools -%}
+{{- tool.function | tojson }}
+{% endfor -%}
+</functions>
+{{ '' -}}
+{%- endmacro -%}
+
+{%- macro tool_calls_block(calls) -%}
+{{- '\n\n<' ~ dsml ~ 'function_calls>\n' -}}
+{%- for call in calls -%}
+{%- set arguments = call.function.arguments -%}
+{%- if arguments is not mapping -%}
+{{- raise_exception('DeepSeek-V3.2 tool call arguments must be a JSON object, got: ' ~ arguments) -}}
+{%- endif -%}
+{{- '<' ~ dsml ~ 'invoke name="' ~ call.function.name ~ '">\n' -}}
+{%- for key, value in arguments | items -%}
+{%- if value is string -%}
+{{- '<' ~ dsml ~ 'parameter name="' ~ key ~ '" string="true">' ~ value -}}
+{%- else -%}
+{{- '<' ~ dsml ~ 'parameter name="' ~ key ~ '" string="false">' ~ (value | tojson) -}}
+{%- endif -%}
+{{- '</' ~ dsml ~ 'parameter>' -}}
+{%- if not loop.last -%}{{- '\n' -}}{%- endif -%}
+{%- endfor -%}
+{{- '\n</' ~ dsml ~ 'invoke>\n' -}}
+{%- endfor -%}
+{{- '</' ~ dsml ~ 'function_calls>' -}}
+{%- endmacro -%}
+
+{%- set ns = namespace(last_user=-1, calls=0, results=0) -%}
+{%- for message in messages -%}
+{%- if message.role in ['user', 'developer'] -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+
+{{- bos -}}
+{%- if tools and messages[0].role != 'system' -%}
+{{- '\n\n' ~ tool_schemas() -}}
+{%- endif -%}
+{%- for message in messages -%}
+{%- set index = loop.index0 -%}
+{%- set content = text_of(message.content) -%}
+{%- if message.role != 'tool' -%}{%- set ns.calls = 0 -%}{%- endif -%}
+{%- if message.role == 'system' -%}
+{{- content -}}
+{%- if tools and loop.first -%}{{- '\n\n' ~ tool_schemas() -}}{%- endif -%}
+{%- elif message.role == 'user' or message.role == 'developer' -%}
+{%- if message.role == 'developer' and thinking and index != ns.last_user -%}
+{{- raise_exception('DeepSeek-V3.2 has no form for a developer message before the last user message when thinking is on') -}}
+{%- endif -%}
+{{- user_token -}}
+{%- if message.role == 'developer' -%}{{- '\n\n# The user\'s message is: ' -}}{%- endif -%}
+{{- content ~ assistant_token -}}
+{{- '<think>' if thinking and index == ns.last_user else '</think>' -}}
+{%- elif message.role == 'assistant' -%}
+{%- set calls = message.tool_calls or [] -%}
+{%- if thinking and index > ns.last_user -%}
+{%- if not message.reasoning_content and not calls -%}
+{{- raise_exception('DeepSeek-V3.2 needs `reasoning_content` or `tool_calls` in an assistant message after the last user message when thinking is on') -}}
+{%- endif -%}
+{{- (message.reasoning_content or '') ~ '</think>' -}}
+{%- endif -%}
+{{- content -}}
+{%- if calls -%}{{- tool_calls_block(calls) -}}{%- endif -%}
+{{- eos -}}
+{%- set ns.calls = calls | length -%}
+{%- set ns.results = 0 -%}
+{%- elif message.role == 'tool' -%}
+{%- set ns.results = ns.results + 1 -%}
+{%- if ns.results > ns.calls -%}
+{{- raise_exception('DeepSeek-V3.2 tool messages must follow the assistant message whose tool calls they answer, one for each call') -}}
+{%- endif -%}
+{%- if ns.results == 1 -%}{{- '\n\n<function_results>' -}}{%- endif -%}
+{{- '\n<result>' ~ content ~ '</result>' -}}
+{%- if ns.results == ns.calls -%}
+{{- '\n</function_results>\n\n' -}}
+{{- '<think>' if thinking and index >= ns.last_user else '</think>' -}}
+{%- endif -%}
+{%- else -%}
+{{- raise_exception('Unknown message role: ' ~ message.role) -}}
+{%- endif -%}
+{%- endfor -%}

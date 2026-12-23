@@ -34,8 +34,9 @@ Overrides apply on top of that base (the precedence summary above lists them hig
 
 GGUF models are a special case: the template embedded in GGUF metadata is used only when none of the sources above produced one.
 
-Kimi K3 publishes a Python prompt encoder and no template. The engine has its own template for it, which writes the
-prompts that encoder writes. It also replaces the template a GGUF of the model embeds, and gives way to a template in the model's files or in one of the flags above.
+Kimi K3 and DeepSeek V3.2 publish a Python prompt encoder and no template. The engine has its own templates for them,
+which write the prompts those encoders write. They also replace the template a GGUF of these models embeds, and give way
+to a template in the model's files or in one of the flags above.
 
 If nothing is found, the engine logs `No chat template source found` and only raw completion prompts are accepted, not chat messages.
 

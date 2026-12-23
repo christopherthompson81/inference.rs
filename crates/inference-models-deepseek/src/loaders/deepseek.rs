@@ -1,6 +1,7 @@
 use super::deepseek_family::*;
 use super::*;
 use crate::deepseek::{DeepSeekConfig, DeepSeekVersion};
+use crate::prompts;
 
 fn spec(config: &str, version: DeepSeekVersion) -> Result<FamilyLoaderSpec> {
     let cfg = DeepSeekConfig::from_json(config)?;
@@ -79,6 +80,15 @@ macro_rules! deepseek_loader {
             }
             fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
                 Ok(Box::new(DeepSeekConfig::from_json(config)?))
+            }
+
+            fn default_chat_template(&self, _config: &str) -> Option<String> {
+                matches!($version, DeepSeekVersion::V32).then(|| prompts::DEEPSEEK_V32.to_string())
+            }
+            fn encoder_chat_template(&self, _config: &str, source: &str) -> Option<String> {
+                matches!($version, DeepSeekVersion::V32)
+                    .then(|| prompts::deepseek_v32_for(source))
+                    .flatten()
             }
         }
 
