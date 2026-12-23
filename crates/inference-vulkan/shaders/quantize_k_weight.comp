@@ -74,13 +74,31 @@ void scale_min_k4(uint j, uint q[12], out int d, out int m) {
     }
 }
 
-// Round-to-nearest-even f32 division (corrects SPIR-V 2.5 ULP approximation via residual).
+// Exact IEEE-754 round-to-nearest-even f32 division (no FP64 required).
 float fdiv_rn(float a, float b) {
     precise float q = a / b;
     if (isinf(q) || isnan(q) || q == 0.0 || isinf(b)) return q;
-    precise float r = fma(-q, b, a);
-    precise float dq = r / b;
-    return q + dq;
+    precise float aa = abs(a);
+    precise float ab = abs(b);
+    precise float aq = abs(q);
+    precise float inv_b = 1.0 / ab;
+    precise float r = fma(-aq, ab, aa);
+    precise float q1 = fma(r, inv_b, aq);
+    precise float r1 = fma(-q1, ab, aa);
+    uint u = floatBitsToUint(q1);
+    if (r1 > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r1;
+        precise float err_up = -fma(-up, ab, aa);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r1 < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r1;
+        precise float err_dn = fma(-dn, ab, aa);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    uint sign = (floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u;
+    return uintBitsToFloat(u | sign);
 }
 
 float fsqrt_rn(float a) {

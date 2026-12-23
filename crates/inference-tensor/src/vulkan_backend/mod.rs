@@ -3317,6 +3317,10 @@ pub(crate) fn block_type(kind: crate::vulkan::BlockKind) -> BlockType {
         K::Iq5K => BlockType::IQ5K,
         K::Iq6K => BlockType::IQ6K,
         K::Iq5Ks => BlockType::IQ5KS,
+        K::Tq1_0 => BlockType::TQ1_0,
+        K::Tq2_0 => BlockType::TQ2_0,
+        K::Q1_0 => BlockType::Q1_0,
+        K::Q2_0 => BlockType::Q2_0,
     }
 }
 
@@ -3360,6 +3364,10 @@ pub(crate) fn block_kind(ty: BlockType) -> crate::vulkan::BlockKind {
         BlockType::IQ5K => K::Iq5K,
         BlockType::IQ6K => K::Iq6K,
         BlockType::IQ5KS => K::Iq5Ks,
+        BlockType::TQ1_0 => K::Tq1_0,
+        BlockType::TQ2_0 => K::Tq2_0,
+        BlockType::Q1_0 => K::Q1_0,
+        BlockType::Q2_0 => K::Q2_0,
     }
 }
 
@@ -7580,6 +7588,71 @@ mod tests {
         Ok(())
     }
 
+    // every type the device encodes gives the bytes in-situ quantization's CPU path writes (ik_llama.cpp's rounding): normal
+    // and evenly spread values, a zero block, one-signed, flat and faint groups
+    #[test]
+    fn vulkan_weight_encoders_write_the_cpu_bytes() -> Result<()> {
+        use crate::op_matrix::spread;
+        use crate::quantized::{GgmlDType, Quantizer, quantize_blocks};
+        let Some(vk) = device() else { return Ok(()) };
+        const ROWS: usize = 600;
+        const COLS: usize = 2816;
+        const EVEN_FROM: usize = 400 * COLS;
+        // the sum of four even spreads, near enough to normal
+        let mut values = vec![0f32; ROWS * COLS];
+        for seed in 1..5 {
+            let part = spread(ROWS * COLS, seed);
+            values.iter_mut().zip(part).for_each(|(v, p)| *v += p);
+        }
+        values[..COLS / 11].fill(0.0);
+        values[COLS..2 * COLS].iter_mut().for_each(|v| *v = v.abs());
+        values[2 * COLS..3 * COLS].fill(0.25);
+        for group in values[3 * COLS..4 * COLS]
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .step_by(3)
+        {
+            group.iter_mut().for_each(|v| *v *= 1e-3);
+        }
+        values[EVEN_FROM..].copy_from_slice(&spread(ROWS * COLS - EVEN_FROM, 5));
+        let host = values.clone();
+        let w = Tensor::from_vec(values, (ROWS, COLS), &Device::Cpu)?;
+        let mut failed = Vec::new();
+        for dtype in [
+            GgmlDType::Q8_0,
+            GgmlDType::Q4_0,
+            GgmlDType::Q4_1,
+            GgmlDType::Q5_0,
+            GgmlDType::Q5_1,
+            GgmlDType::Q2K,
+            GgmlDType::Q3K,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+        ] {
+            let got = super::quantize_to_qtensor(&w.to_device(&vk)?, dtype)?
+                .expect("the device encodes the type");
+            let got = got.data()?.into_owned();
+            let want = quantize_blocks(dtype, &host, None, COLS, Quantizer::IkLlama)?;
+            let block = want.len() / (w.elem_count() / dtype.block_size());
+            let wrong: Vec<usize> = (0..want.len() / block)
+                .filter(|b| got[b * block..][..block] != want[b * block..][..block])
+                .collect();
+            if let Some(b) = wrong.first() {
+                failed.push(format!(
+                    "{dtype:?}: {} of {} blocks, first {b}: {:?} for {:?}",
+                    wrong.len(),
+                    want.len() / block,
+                    &got[b * block..][..block],
+                    &want[b * block..][..block]
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+        Ok(())
+    }
+
     // an expert stack's routes, for each block type the kernels take: one token's (a kernel a route), then several
     // tokens sharing experts (the kernel reading each expert once), over a token's input (x_div k) and over each
     // route's own row (x_div 1); bf16 rows give what their f32 values do
@@ -8524,6 +8597,10 @@ mod tests {
             BlockKind::Iq5K,
             BlockKind::Iq6K,
             BlockKind::Iq5Ks,
+            BlockKind::Tq1_0,
+            BlockKind::Tq2_0,
+            BlockKind::Q1_0,
+            BlockKind::Q2_0,
         ] {
             let ty = super::block_type(kind);
             let file_row = super::file_row_bytes(ty, cols);
@@ -9982,7 +10059,8 @@ mod tests {
         for (dtype, tol) in [
             (DType::F32, 1e-5f32),
             (DType::BF16, 1e-1),
-            (DType::F16, 1e-2),
+            // one rounding step of a sum past 16 is 0.0156
+            (DType::F16, 2e-2),
         ] {
             let typed = base.to_dtype(dtype)?;
             let cpu_f32 = typed.to_dtype(DType::F32)?.permute((0, 2, 3, 1))?;

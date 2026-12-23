@@ -1318,8 +1318,8 @@ mod vulkan_block_tests {
             }
             return bytes;
         }
-        // where the type keeps its f16 d: first for the i-quants, last for Q3_K
-        let d_at = if ty == GgufType::Q3K {
+        // where the type keeps its f16 d: first for the i-quants, last for Q3_K and the ternary types
+        let d_at = if matches!(ty, GgufType::Q3K | GgufType::Tq1_0 | GgufType::Tq2_0) {
             ty.type_size() - 2
         } else {
             0
@@ -1420,6 +1420,10 @@ mod vulkan_block_tests {
             (GgufType::Iq5K, BlockKind::Iq5K),
             (GgufType::Iq6K, BlockKind::Iq6K),
             (GgufType::Iq5Ks, BlockKind::Iq5Ks),
+            (GgufType::Tq1_0, BlockKind::Tq1_0),
+            (GgufType::Tq2_0, BlockKind::Tq2_0),
+            (GgufType::Q1_0, BlockKind::Q1_0),
+            (GgufType::Q2_0, BlockKind::Q2_0),
         ] {
             let bytes = blocks(ty, EXPERTS * ROWS, 7);
             let w = reference(ty, &bytes, (EXPERTS, ROWS, COLS))?;
@@ -1462,6 +1466,53 @@ mod vulkan_block_tests {
         Ok(())
     }
 
+    // blocks wider than 64 values over rows of an odd count of them, so each kernel's last group of blocks is a partial one
+    #[test]
+    fn vulkan_wide_blocks_match_the_reference_over_uneven_rows() -> Result<()> {
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        for (ty, kind, widths) in [
+            (GgufType::Tq1_0, BlockKind::Tq1_0, [256usize, 768]),
+            (GgufType::Tq2_0, BlockKind::Tq2_0, [256, 768]),
+            (GgufType::Q1_0, BlockKind::Q1_0, [128, 640]),
+            (GgufType::Q2_0, BlockKind::Q2_0, [64, 704]),
+        ] {
+            for cols in widths {
+                let bytes = blocks_of(ty, EXPERTS * ROWS, cols, 23);
+                let w = Tensor::from_vec(
+                    inference_quant::dequantize_rows(ty, cols, &bytes)?,
+                    (EXPERTS, ROWS, cols),
+                    &cpu,
+                )?;
+                let stack = BlockWeight::new(&vk, kind, (EXPERTS, ROWS, cols), &bytes)?;
+                let one = &bytes[..ROWS * ty.row_bytes(cols).expect("rows")];
+                let dense = BlockWeight::new(&vk, kind, (1, ROWS, cols), one)?;
+                // a decode, a verify step, the tiled prompt kernels and the matrix units' (from 128 rows)
+                for tokens in [1usize, 5, 33, 129, 300] {
+                    let x = Tensor::randn(0f32, 1.0, (tokens, cols), &cpu)?;
+                    let ids: Vec<u32> = (0..tokens).map(|t| (t * 2 % EXPERTS) as u32).collect();
+                    let id_t = Tensor::from_vec(ids.clone(), (tokens, 1), &cpu)?;
+                    let got = stack.expert_mat_vec(&x.to_device(&vk)?, &id_t.to_device(&vk)?, 1)?;
+                    let want = ids
+                        .iter()
+                        .enumerate()
+                        .map(|(t, &e)| x.narrow(0, t, 1)?.matmul(&w.get(e as usize)?.t()?))
+                        .collect::<Result<Vec<_>>>()?;
+                    let what = format!("{ty:?} of {cols}, {tokens} tokens");
+                    assert_close(&got, &Tensor::cat(&want, 0)?, &format!("experts {what}"))?;
+                    assert_close(
+                        &dense.matmul(&x.to_device(&vk)?)?,
+                        &x.matmul(&w.get(0)?.t()?)?,
+                        &format!("dense {what}"),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     // a decode's gate and up as one GLU matvec, for Candle's block types and the raw i-quants: a step's row and a
     // verify step's, each activation, against the separate matvecs (tested against the CPU) and the GLU; past a decode's
     // rows, none
@@ -1499,6 +1550,10 @@ mod vulkan_block_tests {
             GgufType::Mxfp4,
             GgufType::Iq4Nl,
             GgufType::Iq4Ks,
+            GgufType::Tq1_0,
+            GgufType::Tq2_0,
+            GgufType::Q1_0,
+            GgufType::Q2_0,
         ] {
             let layer = |seed: u64| -> Result<Arc<dyn QuantMethod>> {
                 let raw = inference_quant::RawGgufTensor::new(
@@ -1651,6 +1706,10 @@ mod vulkan_block_tests {
             GgufType::Iq5K,
             GgufType::Iq6K,
             GgufType::Iq5Ks,
+            GgufType::Tq1_0,
+            GgufType::Tq2_0,
+            GgufType::Q1_0,
+            GgufType::Q2_0,
         ] {
             let bytes = blocks(ty, ROWS, 11);
             let w = Tensor::from_vec(
