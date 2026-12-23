@@ -1,0 +1,820 @@
+#version 450
+// GGUF IQ1_KT (4 + 56*nb), IQ2_KT (4 + 68*nb), IQ3_KT (4 + 100*nb), IQ4_KT (4 + 128*nb)
+// trellis row weight encoders on Vulkan (optional imatrix, cols % 256 == 0, cols <= 16384).
+// Bindings:
+//   0: src (F32/F16/BF16)
+//   1: out (uint16_t, all row sizes are even)
+//   2: tables_f32 (values | c_values | mid for KT1/2/3; q1.values | q1.c_values | q2.values | q2.c_values for KT4)
+//   3: tables_u32 (in_cluster | cluster_off | cluster_len for KT1/2/3; q1.in | q1.off | q2.in | q2.off for KT4)
+//   4: imatrix (f32, unused when has_imatrix == 0)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint KIND_IQ1_KT = 0u;
+const uint KIND_IQ2_KT = 1u;
+const uint KIND_IQ3_KT = 2u;
+const uint KIND_IQ4_KT = 3u;
+
+const uint SRC_F32  = 0u;
+const uint SRC_F16  = 1u;
+const uint SRC_BF16 = 2u;
+
+const uint  MAX_SUB_BLOCKS = 512u; // cols <= 16384
+const float ROUNDING_MAGIC = 12582912.0;
+const float KT_EPS         = 1e-16;
+const float KT_EPS2        = 1e-14;
+const float KT_WEIGHT      = 1e-4;
+const float IQ1_KT_FUDGE   = 1.07;
+
+layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) buffer Out16 { uint16_t out16[]; };
+layout(std430, binding = 2) readonly buffer TabF32 { float tab_f[]; };
+layout(std430, binding = 3) readonly buffer TabU32 { uint tab_u[]; };
+layout(std430, binding = 4) readonly buffer ImatF32 { float imat[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+    uint kind;
+    uint src_dtype;
+    uint has_imatrix;
+    uint rows_per_imatrix;
+    uint ncodes;
+    uint f_off0; // KT1/2/3: c_values_off, KT4: q1.c_values_off
+    uint f_off1; // KT1/2/3: mid_off,      KT4: q2.values_off
+    uint f_off2; // KT4: q2.c_values_off
+    uint u_off0; // KT1/2/3: cluster_off,  KT4: q1.cluster_off
+    uint u_off1; // KT1/2/3: cluster_len,  KT4: q2.in_cluster
+    uint u_off2; // KT4: q2.cluster_off
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+} pc;
+
+const int kValues[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+);
+
+shared float sh_amax_row;
+shared float sh_row_d;
+shared float sh_amax_part[64];
+shared float sh_scales[MAX_SUB_BLOCKS];
+shared uint  sh_bank[MAX_SUB_BLOCKS];
+shared uint  sh_idx[4096];
+
+float read_val(uint idx) {
+    if (pc.src_dtype == SRC_BF16) return bf16_bits_to_f32(uint(x16[idx]));
+    if (pc.src_dtype == SRC_F16) return unpackHalf2x16(uint(x16[idx])).x;
+    return x32[idx];
+}
+
+float fdiv_rn(float a, float b) {
+    precise float q = a / b;
+    if (isinf(q) || isnan(q) || q == 0.0 || isinf(b)) return q;
+    precise float aa = abs(a);
+    precise float ab = abs(b);
+    precise float aq = abs(q);
+    precise float inv_b = 1.0 / ab;
+    precise float r = fma(-aq, ab, aa);
+    precise float q1 = fma(r, inv_b, aq);
+    precise float r1 = fma(-q1, ab, aa);
+    uint u = floatBitsToUint(q1);
+    if (r1 > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r1;
+        precise float err_up = -fma(-up, ab, aa);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r1 < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r1;
+        precise float err_dn = fma(-dn, ab, aa);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    uint sign = (floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u;
+    return uintBitsToFloat(u | sign);
+}
+
+float fsqrt_rn(float a) {
+    if (a <= 0.0 || isinf(a) || isnan(a)) return sqrt(a);
+    precise float s = sqrt(a);
+    precise float r = fma(-s, s, a);
+    uint u = floatBitsToUint(s);
+    if (r > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r;
+        precise float err_up = -fma(-up, up, a);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r;
+        precise float err_dn = fma(-dn, dn, a);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    return uintBitsToFloat(u);
+}
+
+int nearest_int(float v) {
+    precise float t = v + ROUNDING_MAGIC;
+    return int(floatBitsToUint(t) & 0x007fffffu) - 0x00400000;
+}
+
+float kt_hsum8(float v[8]) {
+    precise float r0 = v[0] + v[4];
+    precise float r1 = v[1] + v[5];
+    precise float r2 = v[2] + v[6];
+    precise float r3 = v[3] + v[7];
+    precise float a = r0 + r2;
+    precise float b = r1 + r3;
+    return a + b;
+}
+
+int kt_best_index_iq4nl(float x) {
+    int lo = 0;
+    int hi = 15;
+    while (hi - lo > 1) {
+        int mid = (lo + hi) >> 1;
+        if (x < float(kValues[mid])) hi = mid;
+        else lo = mid;
+    }
+    precise float dl = x - float(kValues[lo]);
+    precise float dh = float(kValues[hi]) - x;
+    return dl < dh ? lo : hi;
+}
+
+int kt_bin5(float x) {
+    if (x < -48.0) return 0;
+    if (x < -16.0) return 1;
+    if (x < 16.0) return 2;
+    if (x < 48.0) return 3;
+    return 4;
+}
+
+void write_f32_o16(uint o16, float v) {
+    uint b = floatBitsToUint(v);
+    out16[o16] = uint16_t(b & 0xffffu);
+    out16[o16 + 1u] = uint16_t(b >> 16u);
+}
+
+void load_block_weights(uint row, uint ib_row, bool fused_sum, out float xb[32], out float wb[32]) {
+    uint cols = pc.cols;
+    uint xrow = row * cols;
+    uint sb_row = ib_row >> 3u;
+    uint xbl = xrow + sb_row * 256u;
+    uint xb_off = xrow + ib_row * 32u;
+    for (uint j = 0u; j < 32u; ++j) xb[j] = read_val(xb_off + j);
+
+    precise float sumx2 = 0.0;
+    for (uint i = 0u; i < 256u; ++i) {
+        float v = read_val(xbl + i);
+        if (fused_sum) {
+            sumx2 = fma(v, v, sumx2);
+        } else {
+            precise float p = v * v;
+            sumx2 = sumx2 + p;
+        }
+    }
+    if (sumx2 < KT_EPS2 * 256.0) {
+        for (uint j = 0u; j < 32u; ++j) wb[j] = KT_WEIGHT;
+        return;
+    }
+    precise float s2 = fdiv_rn(2.0 * sumx2, 256.0);
+    if (pc.has_imatrix != 0u) {
+        uint qoff = (row / pc.rows_per_imatrix) * cols + ib_row * 32u;
+        precise float sumwx = 0.0;
+        precise float sumw2 = 0.0;
+        precise float sx2 = 0.0;
+        for (uint j = 0u; j < 32u; ++j) {
+            precise float w = imat[qoff + j] * fsqrt_rn(fma(xb[j], xb[j], s2));
+            wb[j] = w;
+            sumwx = fma(w, abs(xb[j]), sumwx);
+            sumw2 = fma(w, w, sumw2);
+            sx2 = fma(xb[j], xb[j], sx2);
+        }
+        if (sx2 < KT_EPS2 || sumw2 < KT_EPS2 || sumwx < KT_EPS2) {
+            for (uint j = 0u; j < 32u; ++j) wb[j] = KT_WEIGHT;
+        }
+    } else {
+        precise float q = 0.25 * s2;
+        for (uint j = 0u; j < 32u; ++j) wb[j] = fma(xb[j], xb[j], q);
+    }
+}
+
+void compute_row_amax(uint row, uint tid) {
+    uint cols = pc.cols;
+    uint xrow = row * cols;
+    float m = 0.0;
+    for (uint i = tid; i < cols; i += 64u) m = max(m, abs(read_val(xrow + i)));
+    sh_amax_part[tid] = m;
+    barrier();
+    if (tid == 0u) {
+        float r = 0.0;
+        for (uint t = 0u; t < 64u; ++t) r = max(r, sh_amax_part[t]);
+        sh_amax_row = r;
+    }
+    barrier();
+}
+
+// =====================================================================
+// KT1/2/3 helpers
+// =====================================================================
+void kt_find_best_match(float d, float xb[32], float w[32], out uint out_idx[4]) {
+    if (d == 0.0) {
+        out_idx[0] = 0u; out_idx[1] = 0u; out_idx[2] = 0u; out_idx[3] = 0u;
+        return;
+    }
+    precise float id = fdiv_rn(1.0, d);
+    for (uint l = 0u; l < 4u; ++l) {
+        float vx[8];
+        float vw[8];
+        uint u = 0u;
+        for (uint k = 0u; k < 8u; ++k) {
+            vx[k] = id * xb[8u * l + k];
+            vw[k] = w[8u * l + k];
+            if (vx[k] > tab_f[pc.f_off1 + k]) u |= (1u << k);
+        }
+        uint cluster_n = tab_u[pc.u_off1 + u];
+        uint coff = tab_u[pc.u_off0 + u];
+        bool empty = cluster_n == 0u;
+        uint count = empty ? pc.ncodes : cluster_n;
+        uint vbase = empty ? 0u : (pc.f_off0 + coff * 8u);
+        float best = 1e38;
+        uint jbest = 0u;
+        for (uint j = 0u; j < count; ++j) {
+            uint qoff = vbase + j * 8u;
+            float s[8];
+            for (uint k = 0u; k < 8u; ++k) {
+                precise float diff = tab_f[qoff + k] - vx[k];
+                precise float d2 = diff * diff;
+                s[k] = vw[k] * d2;
+            }
+            float score = kt_hsum8(s);
+            if (score < best) { best = score; jbest = j; }
+        }
+        out_idx[l] = empty ? jbest : tab_u[coff + jbest];
+    }
+}
+
+void kt_find_best_scale(float xb[32], float w[32], uint idx[4], out float out_d, out float out_score) {
+    float vqx[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float vq2[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (uint l = 0u; l < 4u; ++l) {
+        uint qoff = idx[l] * 8u;
+        for (uint k = 0u; k < 8u; ++k) {
+            float qk = tab_f[qoff + k];
+            precise float vqw = qk * w[8u * l + k];
+            vqx[k] = fma(vqw, xb[8u * l + k], vqx[k]);
+            vq2[k] = fma(vqw, qk, vq2[k]);
+        }
+    }
+    precise float sumqx = kt_hsum8(vqx);
+    precise float sumq2 = kt_hsum8(vq2);
+    if (sumq2 > 0.0) {
+        out_d = fdiv_rn(sumqx, sumq2);
+        out_score = fdiv_rn(sumqx * sumqx, sumq2);
+    } else {
+        out_d = 0.0;
+        out_score = 0.0;
+    }
+}
+
+void run_kt_signed(uint row, uint tid, bool is_iq2) {
+    uint cols = pc.cols;
+    uint nblock = cols / 256u;
+    uint nsub = nblock * 8u;
+    uint block_u16 = is_iq2 ? 34u : 28u;
+    uint o16 = row * (2u + nblock * block_u16);
+    float fudge = is_iq2 ? 1.0 : IQ1_KT_FUDGE;
+
+    compute_row_amax(row, tid);
+    float amax_row = sh_amax_row;
+
+    for (uint ib = tid; ib < nsub; ib += 64u) {
+        float xb[32];
+        float w[32];
+        load_block_weights(row, ib, !is_iq2, xb, w);
+        float amax = 0.0;
+        for (uint j = 0u; j < 32u; ++j) amax = max(amax, abs(xb[j]));
+        if (amax < KT_EPS) {
+            sh_scales[ib] = 0.0;
+            for (uint g = 0u; g < 4u; ++g) sh_idx[ib * 4u + g] = 0u;
+            continue;
+        }
+        precise float scale_0 = max(90.0, fdiv_rn(124.0 * amax, amax_row));
+        uint idx_p[4];
+        uint idx_m[4];
+        float dp, sp, dm, sm;
+        kt_find_best_match(fdiv_rn(amax, scale_0), xb, w, idx_p);
+        kt_find_best_scale(xb, w, idx_p, dp, sp);
+        kt_find_best_match(fdiv_rn(-amax, scale_0), xb, w, idx_m);
+        kt_find_best_scale(xb, w, idx_m, dm, sm);
+        float scale = sp > sm ? dp : dm;
+        float score = sp > sm ? sp : sm;
+        uint idx[4];
+        for (uint g = 0u; g < 4u; ++g) idx[g] = sp > sm ? idx_p[g] : idx_m[g];
+        if (!is_iq2) {
+            precise float scale_1 = scale_0 - 8.0;
+            float dp1, sp1, dm1, sm1;
+            kt_find_best_match(fdiv_rn(amax, scale_1), xb, w, idx_p);
+            kt_find_best_scale(xb, w, idx_p, dp1, sp1);
+            kt_find_best_match(fdiv_rn(-amax, scale_1), xb, w, idx_m);
+            kt_find_best_scale(xb, w, idx_m, dm1, sm1);
+            if (sp1 > score || sm1 > score) {
+                scale = sp1 > sm1 ? dp1 : dm1;
+                for (uint g = 0u; g < 4u; ++g) idx[g] = sp1 > sm1 ? idx_p[g] : idx_m[g];
+            }
+        }
+        sh_scales[ib] = scale;
+        for (uint g = 0u; g < 4u; ++g) sh_idx[ib * 4u + g] = idx[g];
+    }
+    barrier();
+
+    if (tid == 0u) {
+        for (uint i = 0u; i < 2u + nblock * block_u16; ++i) out16[o16 + i] = uint16_t(0u);
+        float amax_sc = 0.0;
+        float max_sc = 0.0;
+        for (uint ib = 0u; ib < nsub; ++ib) {
+            if (abs(sh_scales[ib]) > amax_sc) { amax_sc = abs(sh_scales[ib]); max_sc = sh_scales[ib]; }
+        }
+        if (max_sc == 0.0) {
+            sh_row_d = 0.0;
+        } else {
+            float v0 = float(kValues[0]);
+            float d = fdiv_rn(max_sc, v0);
+            float best = 0.0;
+            for (int itry = -9; itry <= 9; ++itry) {
+                precise float id = fdiv_rn(float(kValues[0] + itry), max_sc);
+                precise float sumqx = 0.0;
+                precise float sumq2 = 0.0;
+                for (uint ib = 0u; ib < nsub; ++ib) {
+                    float xb[32];
+                    float w[32];
+                    load_block_weights(row, ib, !is_iq2, xb, w);
+                    float dl = float(kValues[kt_best_index_iq4nl(id * sh_scales[ib])]);
+                    for (uint ig = 0u; ig < 4u; ++ig) {
+                        uint qoff = sh_idx[ib * 4u + ig] * 8u;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            uint jj = ig * 8u + j;
+                            precise float qv = dl * tab_f[qoff + j];
+                            precise float wx = w[jj] * xb[jj];
+                            precise float wq = w[jj] * qv;
+                            sumqx = fma(wx, qv, sumqx);
+                            sumq2 = fma(wq, qv, sumq2);
+                        }
+                    }
+                }
+                precise float lhs = sumqx * sumqx;
+                precise float rhs = best * sumq2;
+                if (sumq2 > 0.0 && lhs > rhs) {
+                    d = fdiv_rn(sumqx, sumq2);
+                    best = d * sumqx;
+                }
+            }
+            sh_row_d = d;
+            precise float id = d != 0.0 ? fdiv_rn(1.0, d) : 0.0;
+            for (uint ib = 0u; ib < nsub; ++ib) sh_bank[ib] = uint(kt_best_index_iq4nl(id * sh_scales[ib]));
+        }
+    }
+    barrier();
+
+    float d = sh_row_d;
+    if (d == 0.0) return;
+
+    for (uint ib = tid; ib < nsub; ib += 64u) {
+        float xb[32];
+        float w[32];
+        load_block_weights(row, ib, !is_iq2, xb, w);
+        precise float dl = d * float(kValues[sh_bank[ib]]);
+        uint best_idx[4];
+        kt_find_best_match(dl, xb, w, best_idx);
+        precise float mse1 = 0.0;
+        precise float mse2 = 0.0;
+        for (uint ig = 0u; ig < 4u; ++ig) {
+            uint q1 = sh_idx[ib * 4u + ig] * 8u;
+            uint q2 = best_idx[ig] * 8u;
+            for (uint j = 0u; j < 8u; ++j) {
+                uint jj = ig * 8u + j;
+                precise float d1 = fma(-dl, tab_f[q1 + j], xb[jj]);
+                precise float d2 = fma(-dl, tab_f[q2 + j], xb[jj]);
+                mse1 = fma(w[jj] * d1, d1, mse1);
+                mse2 = fma(w[jj] * d2, d2, mse2);
+            }
+        }
+        if (mse1 >= mse2) {
+            for (uint ig = 0u; ig < 4u; ++ig) sh_idx[ib * 4u + ig] = best_idx[ig];
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        precise float sumqx = 0.0;
+        precise float sumq2 = 0.0;
+        for (uint ibl = 0u; ibl < nblock; ++ibl) {
+            uint b16 = o16 + 2u + ibl * block_u16;
+            uint sc_bytes[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            uint qh_bytes[32];
+            if (!is_iq2) {
+                for (uint i = 0u; i < 32u; ++i) qh_bytes[i] = 0u;
+            }
+            for (uint ib = 0u; ib < 8u; ++ib) {
+                uint ib_all = ibl * 8u + ib;
+                uint sc = sh_bank[ib_all] & 0xfu;
+                float ls = float(kValues[sc]);
+                if (is_iq2) sc_bytes[ib & 3u] |= sc << (4u * (ib >> 2u));
+                else sc_bytes[ib] = sc;
+                float xb[32];
+                float w[32];
+                load_block_weights(row, ib_all, !is_iq2, xb, w);
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint index = sh_idx[ib_all * 4u + j];
+                    if (is_iq2) {
+                        out16[b16 + 2u + ib * 4u + j] = uint16_t(index);
+                    } else {
+                        qh_bytes[(ib & 3u) * 4u + j] |= ((index >> 8u) & 0xfu) << (4u * (ib >> 2u));
+                        sc_bytes[ib] |= (index >> 12u) << (4u + j);
+                    }
+                    uint qoff = index * 8u;
+                    for (uint k = 0u; k < 8u; ++k) {
+                        precise float qv = tab_f[qoff + k] * ls;
+                        precise float wl = w[8u * j + k];
+                        precise float xl = xb[8u * j + k];
+                        sumqx = fma(wl * xl, qv, sumqx);
+                        sumq2 = fma(wl * qv, qv, sumq2);
+                    }
+                }
+            }
+            if (is_iq2) {
+                out16[b16] = uint16_t(sc_bytes[0] | (sc_bytes[1] << 8u));
+                out16[b16 + 1u] = uint16_t(sc_bytes[2] | (sc_bytes[3] << 8u));
+            } else {
+                for (uint i = 0u; i < 4u; ++i) out16[b16 + i] = uint16_t(sc_bytes[2u * i] | (sc_bytes[2u * i + 1u] << 8u));
+                for (uint i = 0u; i < 16u; ++i) {
+                    uint i0 = sh_idx[(ibl * 8u) * 4u + 2u * i] & 0xffu;
+                    uint i1 = sh_idx[(ibl * 8u) * 4u + 2u * i + 1u] & 0xffu;
+                    out16[b16 + 4u + i] = uint16_t(i0 | (i1 << 8u));
+                }
+                for (uint i = 0u; i < 8u; ++i) out16[b16 + 20u + i] = uint16_t(qh_bytes[2u * i] | (qh_bytes[2u * i + 1u] << 8u));
+            }
+        }
+        float final_d = sumq2 > 0.0 ? fdiv_rn(sumqx, sumq2) : d;
+        write_f32_o16(o16, final_d * fudge);
+    }
+}
+
+// =====================================================================
+// IQ3_KT (row_bytes = 4 + nblock * 100)
+// =====================================================================
+void run_iq3_kt(uint row, uint tid) {
+    uint cols = pc.cols;
+    uint nblock = cols / 256u;
+    uint nsub = nblock * 8u;
+    uint o16 = row * (2u + nblock * 50u);
+
+    compute_row_amax(row, tid);
+    float amax_row = sh_amax_row;
+
+    for (uint ib = tid; ib < nsub; ib += 64u) {
+        float xb[32];
+        float w[32];
+        load_block_weights(row, ib, false, xb, w);
+        float xaux[32];
+        float amax = 0.0;
+        for (uint j = 0u; j < 32u; ++j) {
+            xaux[j] = abs(xb[j]);
+            amax = max(amax, xaux[j]);
+        }
+        if (amax < KT_EPS) {
+            sh_scales[ib] = 0.0;
+            for (uint g = 0u; g < 4u; ++g) sh_idx[ib * 4u + g] = 0u;
+            continue;
+        }
+        precise float scale_0 = max(84.0, fdiv_rn(123.0 * amax, amax_row));
+        float best = 0.0;
+        float best_scale = 0.0;
+        uint best_idx[4] = uint[4](0u, 0u, 0u, 0u);
+        for (int itry = -3; itry <= 3; ++itry) {
+            precise float s = fma(8.0, float(itry), scale_0);
+            uint idx[4];
+            float d, score;
+            kt_find_best_match(fdiv_rn(amax, s), xaux, w, idx);
+            kt_find_best_scale(xaux, w, idx, d, score);
+            if (score > best) {
+                best = score;
+                best_scale = d;
+                for (uint g = 0u; g < 4u; ++g) best_idx[g] = idx[g];
+            }
+        }
+        sh_scales[ib] = best_scale;
+        for (uint g = 0u; g < 4u; ++g) sh_idx[ib * 4u + g] = best_idx[g];
+    }
+    barrier();
+
+    if (tid == 0u) {
+        for (uint i = 0u; i < 2u + nblock * 50u; ++i) out16[o16 + i] = uint16_t(0u);
+        float amax_sc = 0.0;
+        float max_sc = 0.0;
+        for (uint ib = 0u; ib < nsub; ++ib) {
+            if (abs(sh_scales[ib]) > amax_sc) { amax_sc = abs(sh_scales[ib]); max_sc = sh_scales[ib]; }
+        }
+        if (max_sc == 0.0) {
+            sh_row_d = 0.0;
+        } else {
+            float d = fdiv_rn(max_sc, 15.0);
+            float best = 0.0;
+            for (int itry = -9; itry <= 9; ++itry) {
+                precise float id = fdiv_rn(fma(float(itry), 0.2, 15.0), max_sc);
+                precise float sumqx = 0.0;
+                precise float sumq2 = 0.0;
+                for (uint ib = 0u; ib < nsub; ++ib) {
+                    float xb[32];
+                    float w[32];
+                    load_block_weights(row, ib, false, xb, w);
+                    float dl = float(clamp(nearest_int(id * sh_scales[ib]), 0, 15));
+                    for (uint ig = 0u; ig < 4u; ++ig) {
+                        uint qoff = sh_idx[ib * 4u + ig] * 8u;
+                        for (uint j = 0u; j < 8u; ++j) {
+                            uint jj = ig * 8u + j;
+                            precise float qv = dl * tab_f[qoff + j];
+                            precise float wx = w[jj] * abs(xb[jj]);
+                            precise float wq = w[jj] * qv;
+                            sumqx = fma(wx, qv, sumqx);
+                            sumq2 = fma(wq, qv, sumq2);
+                        }
+                    }
+                }
+                precise float lhs = sumqx * sumqx;
+                precise float rhs = best * sumq2;
+                if (sumq2 > 0.0 && lhs > rhs) {
+                    d = fdiv_rn(sumqx, sumq2);
+                    best = d * sumqx;
+                }
+            }
+            sh_row_d = d;
+            precise float id = d != 0.0 ? fdiv_rn(1.0, d) : 0.0;
+            for (uint ib = 0u; ib < nsub; ++ib) sh_bank[ib] = uint(clamp(nearest_int(id * sh_scales[ib]), 0, 15));
+        }
+    }
+    barrier();
+
+    float d = sh_row_d;
+    if (d == 0.0) return;
+
+    for (uint ib = tid; ib < nsub; ib += 64u) {
+        float xb[32];
+        float w[32];
+        load_block_weights(row, ib, false, xb, w);
+        float xaux[32];
+        for (uint j = 0u; j < 32u; ++j) xaux[j] = abs(xb[j]);
+        float ls = float(sh_bank[ib]);
+        uint idx[4];
+        kt_find_best_match(d * ls, xaux, w, idx);
+        for (uint g = 0u; g < 4u; ++g) sh_idx[ib * 4u + g] = idx[g];
+    }
+    barrier();
+
+    if (tid == 0u) {
+        precise float sumqx = 0.0;
+        precise float sumq2 = 0.0;
+        for (uint ibl = 0u; ibl < nblock; ++ibl) {
+            uint b16 = o16 + 2u + ibl * 50u;
+            uint sc_bytes[4] = uint[4](0u, 0u, 0u, 0u);
+            uint sgn_bytes[32];
+            for (uint i = 0u; i < 32u; ++i) sgn_bytes[i] = 0u;
+            for (uint ib = 0u; ib < 8u; ++ib) {
+                uint ib_all = ibl * 8u + ib;
+                uint sc = sh_bank[ib_all] & 0xfu;
+                sc_bytes[ib & 3u] |= sc << (4u * (ib >> 2u));
+                float ls = float(sc);
+                float xb[32];
+                float w[32];
+                load_block_weights(row, ib_all, false, xb, w);
+                for (uint j = 0u; j < 32u; ++j) {
+                    if (xb[j] < 0.0) sgn_bytes[j] |= (1u << ib);
+                }
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint index = sh_idx[ib_all * 4u + j];
+                    out16[b16 + 2u + ib * 4u + j] = uint16_t(index);
+                    uint qoff = index * 8u;
+                    for (uint k = 0u; k < 8u; ++k) {
+                        precise float qv = tab_f[qoff + k] * ls;
+                        precise float wl = w[8u * j + k];
+                        precise float xl = abs(xb[8u * j + k]);
+                        sumqx = fma(wl * xl, qv, sumqx);
+                        sumq2 = fma(wl * qv, qv, sumq2);
+                    }
+                }
+            }
+            out16[b16] = uint16_t(sc_bytes[0] | (sc_bytes[1] << 8u));
+            out16[b16 + 1u] = uint16_t(sc_bytes[2] | (sc_bytes[3] << 8u));
+            for (uint i = 0u; i < 16u; ++i) out16[b16 + 34u + i] = uint16_t(sgn_bytes[2u * i] | (sgn_bytes[2u * i + 1u] << 8u));
+        }
+        if (sumq2 > 0.0) write_f32_o16(o16, fdiv_rn(sumqx, sumq2));
+    }
+}
+
+// =====================================================================
+// IQ4_KT (row_bytes = 4 + nblock * 128)
+// =====================================================================
+void kt4_find_best_match(bool use_q2, float d, float xb[32], float w[32], out uint out_idx[8]) {
+    if (d == 0.0) {
+        for (uint l = 0u; l < 8u; ++l) out_idx[l] = 0u;
+        return;
+    }
+    uint cval_base = use_q2 ? pc.f_off2 : pc.f_off0;
+    uint in_base = use_q2 ? pc.u_off1 : 0u;
+    uint coff_base = use_q2 ? pc.u_off2 : pc.u_off0;
+    precise float id = fdiv_rn(1.0, d);
+    for (uint l = 0u; l < 8u; ++l) {
+        float vx[4];
+        float vw[4];
+        for (uint k = 0u; k < 4u; ++k) {
+            vx[k] = id * xb[4u * l + k];
+            vw[k] = w[4u * l + k];
+        }
+        uint u = uint(kt_bin5(vx[0]) + 5 * kt_bin5(vx[1]) + 25 * kt_bin5(vx[2]) + 125 * kt_bin5(vx[3]));
+        uint coff = tab_u[coff_base + u];
+        uint cluster_n = tab_u[coff_base + u + 1u] - coff;
+        float best = 1e38;
+        uint jbest = 0u;
+        for (uint j = 0u; j < cluster_n; ++j) {
+            uint qoff = cval_base + (coff + j) * 4u;
+            precise float d0 = tab_f[qoff] - vx[0];
+            precise float d1 = tab_f[qoff + 1u] - vx[1];
+            precise float d2 = tab_f[qoff + 2u] - vx[2];
+            precise float d3 = tab_f[qoff + 3u] - vx[3];
+            precise float s0 = vw[0] * (d0 * d0);
+            precise float s1 = vw[1] * (d1 * d1);
+            precise float s2 = vw[2] * (d2 * d2);
+            precise float s3 = vw[3] * (d3 * d3);
+            precise float score = (s0 + s2) + (s1 + s3);
+            if (score < best) { best = score; jbest = j; }
+        }
+        out_idx[l] = tab_u[in_base + coff + jbest];
+    }
+}
+
+void kt4_find_best_scale(bool use_q2, float xb[32], float w[32], uint idx[8], out float out_d, out float out_score) {
+    uint vbase = use_q2 ? pc.f_off1 : 0u;
+    float vqx[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float vq2[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (uint l = 0u; l < 32u; l += 8u) {
+        uint q0 = vbase + idx[l >> 2u] * 4u;
+        uint q1 = vbase + idx[(l >> 2u) + 1u] * 4u;
+        for (uint k = 0u; k < 4u; ++k) {
+            float c0 = tab_f[q0 + k];
+            precise float vqw0 = c0 * w[l + k];
+            vqx[k] = fma(vqw0, xb[l + k], vqx[k]);
+            vq2[k] = fma(vqw0, c0, vq2[k]);
+            float c1 = tab_f[q1 + k];
+            precise float vqw1 = c1 * w[l + 4u + k];
+            vqx[k + 4u] = fma(vqw1, xb[l + 4u + k], vqx[k + 4u]);
+            vq2[k + 4u] = fma(vqw1, c1, vq2[k + 4u]);
+        }
+    }
+    precise float sumqx = kt_hsum8(vqx);
+    precise float sumq2 = kt_hsum8(vq2);
+    if (sumq2 > 0.0) {
+        out_d = fdiv_rn(sumqx, sumq2);
+        out_score = fdiv_rn(sumqx * sumqx, sumq2);
+    } else {
+        out_d = 0.0;
+        out_score = 0.0;
+    }
+}
+
+void run_iq4_kt(uint row, uint tid) {
+    uint cols = pc.cols;
+    uint nblock = cols / 256u;
+    uint nsub = nblock * 8u;
+    uint o16 = row * (2u + nblock * 64u);
+
+    compute_row_amax(row, tid);
+    float amax_row = sh_amax_row;
+
+    for (uint ib = tid; ib < nsub; ib += 64u) {
+        float xb[32];
+        float w[32];
+        load_block_weights(row, ib, false, xb, w);
+        float amax = 0.0;
+        for (uint j = 0u; j < 32u; ++j) amax = max(amax, abs(xb[j]));
+        if (amax < KT_EPS) {
+            sh_scales[ib] = 0.0;
+            sh_bank[ib] = 0u;
+            continue;
+        }
+        precise float scale_0 = max(90.0, fdiv_rn(124.0 * amax, amax_row));
+        float best = 0.0;
+        float scale = 0.0;
+        for (int itry = -2; itry <= 2; ++itry) {
+            precise float s = fma(8.0, float(itry), scale_0);
+            uint idx[8];
+            float dp, sp, dm, sm;
+            kt4_find_best_match(false, fdiv_rn(amax, s), xb, w, idx);
+            kt4_find_best_scale(false, xb, w, idx, dp, sp);
+            if (sp > best) { best = sp; scale = dp; }
+            kt4_find_best_match(false, fdiv_rn(-amax, s), xb, w, idx);
+            kt4_find_best_scale(false, xb, w, idx, dm, sm);
+            if (sm > best) { best = sm; scale = dm; }
+        }
+        uint with_offset = 0u;
+        uint idx[8];
+        float d2, s2;
+        kt4_find_best_match(true, scale, xb, w, idx);
+        kt4_find_best_scale(true, xb, w, idx, d2, s2);
+        if (s2 > best) { best = s2; scale = d2; with_offset = 1u; }
+        for (int itry = -2; itry <= 2; ++itry) {
+            precise float s = fma(8.0, float(itry), scale_0);
+            float dp, sp, dm, sm;
+            kt4_find_best_match(true, fdiv_rn(amax, s), xb, w, idx);
+            kt4_find_best_scale(true, xb, w, idx, dp, sp);
+            if (sp > best) { best = sp; scale = dp; with_offset = 1u; }
+            kt4_find_best_match(true, fdiv_rn(-amax, s), xb, w, idx);
+            kt4_find_best_scale(true, xb, w, idx, dm, sm);
+            if (sm > best) { best = sm; scale = dm; with_offset = 1u; }
+        }
+        sh_scales[ib] = scale;
+        sh_bank[ib] = with_offset;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        for (uint i = 0u; i < 2u + nblock * 64u; ++i) out16[o16 + i] = uint16_t(0u);
+        float amax_sc = 0.0;
+        float max_sc = 0.0;
+        for (uint ib = 0u; ib < nsub; ++ib) {
+            if (abs(sh_scales[ib]) > amax_sc) { amax_sc = abs(sh_scales[ib]); max_sc = sh_scales[ib]; }
+        }
+        sh_row_d = max_sc == 0.0 ? 0.0 : fdiv_rn(-max_sc, 64.0);
+    }
+    barrier();
+
+    float d = sh_row_d;
+    if (d == 0.0) return;
+
+    precise float id = fdiv_rn(1.0, d);
+    for (uint ib = tid; ib < nsub; ib += 64u) {
+        float xb[32];
+        float w[32];
+        load_block_weights(row, ib, false, xb, w);
+        int ls = clamp(nearest_int(id * sh_scales[ib]), -64, 63);
+        uint best_idx[8];
+        kt4_find_best_match(sh_bank[ib] != 0u, d * float(ls), xb, w, best_idx);
+        for (uint j = 0u; j < 8u; ++j) sh_idx[ib * 8u + j] = best_idx[j];
+    }
+    barrier();
+
+    if (tid == 0u) {
+        precise float sumqx = 0.0;
+        precise float sumq2 = 0.0;
+        for (uint ibl = 0u; ibl < nblock; ++ibl) {
+            uint b16 = o16 + 2u + ibl * 64u;
+            uint ql_bytes[64];
+            uint qh_bytes[32];
+            for (uint i = 0u; i < 64u; ++i) ql_bytes[i] = 0u;
+            for (uint i = 0u; i < 32u; ++i) qh_bytes[i] = 0u;
+            for (uint ib = 0u; ib < 8u; ++ib) {
+                uint ib_all = ibl * 8u + ib;
+                uint bank = sh_bank[ib_all];
+                uint vbase = bank != 0u ? pc.f_off1 : 0u;
+                int ls = clamp(nearest_int(id * sh_scales[ib_all]), -64, 63);
+                uint sh = (uint(ls + 64) << 1u) | bank;
+                float xb[32];
+                float w[32];
+                load_block_weights(row, ib_all, false, xb, w);
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint index = sh_idx[ib_all * 8u + j];
+                    sh |= (index >> 12u) << (8u + 3u * j);
+                    uint jj = 8u * ib + j;
+                    ql_bytes[jj] = index & 0xffu;
+                    qh_bytes[jj & 31u] |= ((index >> 8u) & 0xfu) << (4u * (jj >> 5u));
+                    uint qoff = vbase + index * 4u;
+                    for (uint k = 0u; k < 4u; ++k) {
+                        precise float qv = tab_f[qoff + k] * float(ls);
+                        precise float wl = w[4u * j + k];
+                        precise float xl = xb[4u * j + k];
+                        sumqx = fma(wl * xl, qv, sumqx);
+                        sumq2 = fma(wl * qv, qv, sumq2);
+                    }
+                }
+                out16[b16 + 2u * ib] = uint16_t(sh & 0xffffu);
+                out16[b16 + 2u * ib + 1u] = uint16_t(sh >> 16u);
+            }
+            for (uint i = 0u; i < 32u; ++i) out16[b16 + 16u + i] = uint16_t(ql_bytes[2u * i] | (ql_bytes[2u * i + 1u] << 8u));
+            for (uint i = 0u; i < 16u; ++i) out16[b16 + 48u + i] = uint16_t(qh_bytes[2u * i] | (qh_bytes[2u * i + 1u] << 8u));
+        }
+        if (sumq2 > 0.0) write_f32_o16(o16, fdiv_rn(sumqx, sumq2));
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.kind == KIND_IQ1_KT) run_kt_signed(row, tid, false);
+    else if (pc.kind == KIND_IQ2_KT) run_kt_signed(row, tid, true);
+    else if (pc.kind == KIND_IQ3_KT) run_iq3_kt(row, tid);
+    else if (pc.kind == KIND_IQ4_KT) run_iq4_kt(row, tid);
+}

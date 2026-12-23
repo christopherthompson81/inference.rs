@@ -7,10 +7,12 @@ use crate::{Error, Recorder, Result};
 
 pub(crate) const QUANTIZE_WEIGHT_BINDINGS: usize = 2;
 pub(crate) const IQ_GRID_QUANTIZE_BINDINGS: usize = 6;
+pub(crate) const KT_QUANTIZE_BINDINGS: usize = 5;
 pub(crate) const MXFP4_QUANTIZE_BINDINGS: usize = 3;
 pub(crate) const AFQ_QUANTIZE_BINDINGS: usize = 4;
 pub(crate) const QUANTIZE_WEIGHT_PUSH_BYTES: u32 = 4 * 4;
 pub(crate) const IQ_GRID_QUANTIZE_PUSH_BYTES: u32 = 8 * 4;
+pub(crate) const KT_QUANTIZE_PUSH_BYTES: u32 = 16 * 4;
 const WORKGROUP_SIZE: usize = 128;
 const K_WORKGROUP_SIZE: usize = 64;
 const HQQ_WORKGROUP_SIZE: usize = 256;
@@ -103,6 +105,63 @@ pub struct QuantizeIqGrid<'a> {
     pub grid: &'a Arc<Buffer>,
     pub map: &'a Arc<Buffer>,
     pub neighbours: &'a Arc<Buffer>,
+    pub imatrix: Option<&'a Arc<Buffer>>,
+    pub rows_per_imatrix: usize,
+}
+
+/// A GGUF trellis row weight format encoded by `quantize_kt.comp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KtQuantKind {
+    Iq1Kt,
+    Iq2Kt,
+    Iq3Kt,
+    Iq4Kt,
+}
+
+impl KtQuantKind {
+    pub fn row_bytes(self, cols: usize) -> usize {
+        let nb = cols / 256;
+        match self {
+            Self::Iq1Kt => 4 + nb * 56,
+            Self::Iq2Kt => 4 + nb * 68,
+            Self::Iq3Kt => 4 + nb * 100,
+            Self::Iq4Kt => 4 + nb * 128,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::Iq1Kt => 0,
+            Self::Iq2Kt => 1,
+            Self::Iq3Kt => 2,
+            Self::Iq4Kt => 3,
+        }
+    }
+}
+
+/// Element offsets into the packed `tables_f32` and `tables_u32` buffers passed to [`QuantizeKt`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KtTableOffsets {
+    pub ncodes: usize,
+    pub f_off0: usize,
+    pub f_off1: usize,
+    pub f_off2: usize,
+    pub u_off0: usize,
+    pub u_off1: usize,
+    pub u_off2: usize,
+}
+
+/// Quantizes `rows` rows of `cols` values (`cols % 256 == 0`, `cols <= 16384`) into a trellis format.
+pub struct QuantizeKt<'a> {
+    pub kind: KtQuantKind,
+    pub src_dtype: QuantizeSrcDType,
+    pub rows: usize,
+    pub cols: usize,
+    pub src: &'a Arc<Buffer>,
+    pub out: &'a Arc<Buffer>,
+    pub tables_f32: &'a Arc<Buffer>,
+    pub tables_u32: &'a Arc<Buffer>,
+    pub offsets: KtTableOffsets,
     pub imatrix: Option<&'a Arc<Buffer>>,
     pub rows_per_imatrix: usize,
 }
@@ -438,6 +497,65 @@ impl Recorder<'_> {
             [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
         );
         for buffer in [op.src, op.out, op.grid, op.map, op.neighbours, imat_buf] {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    /// Records [`QuantizeKt`].
+    pub fn quantize_kt(&self, op: &QuantizeKt<'_>) -> Result<()> {
+        let src_bytes = op.rows * op.cols * op.src_dtype.elem_bytes();
+        let out_bytes = op.rows * op.kind.row_bytes(op.cols);
+        if op.cols == 0
+            || !op.cols.is_multiple_of(256)
+            || op.cols > 16384
+            || op.src.len() < src_bytes
+            || op.out.len() < out_bytes
+        {
+            return Err(Error::Invalid(format!(
+                "{:?} quantize ({}x{}) needs cols % 256 == 0 (<= 16384) and {src_bytes} src / {out_bytes} out bytes",
+                op.kind, op.rows, op.cols
+            )));
+        }
+        if op.rows == 0 {
+            return Ok(());
+        }
+        let (has_imatrix, imat_buf, rows_per_imatrix) = match op.imatrix {
+            Some(buf) => (1usize, buf, op.rows_per_imatrix.max(1)),
+            None => (0usize, op.src, 1usize),
+        };
+        let push = crate::fp8::push(&[
+            op.rows,
+            op.cols,
+            op.kind.code() as usize,
+            op.src_dtype.code() as usize,
+            has_imatrix,
+            rows_per_imatrix,
+            op.offsets.ncodes,
+            op.offsets.f_off0,
+            op.offsets.f_off1,
+            op.offsets.f_off2,
+            op.offsets.u_off0,
+            op.offsets.u_off1,
+            op.offsets.u_off2,
+            0,
+            0,
+            0,
+        ])?;
+        let groups_x = crate::ops::grid_x(op.rows);
+        self.context.kernels.quantize_kt.dispatch(
+            self,
+            &[
+                op.src.buffer,
+                op.out.buffer,
+                op.tables_f32.buffer,
+                op.tables_u32.buffer,
+                imat_buf.buffer,
+            ],
+            &push,
+            [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
+        );
+        for buffer in [op.src, op.out, op.tables_f32, op.tables_u32, imat_buf] {
             self.retain(buffer.clone());
         }
         Ok(())

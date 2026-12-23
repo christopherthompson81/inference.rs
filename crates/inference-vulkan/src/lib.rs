@@ -54,8 +54,9 @@ pub use ops::{
 };
 pub use quantize::{
     AfqQuantize, ExtWeightQuantKind, HqqBitpack, Iq4KsQuantize, IqGridQuantKind, IqKQuantKind,
-    IqKsKlQuantKind, Mxfp4Quantize, QuantizeExtWeight, QuantizeIqGrid, QuantizeIqK, QuantizeIqKsKl,
-    QuantizeKWeight, QuantizeSrcDType, QuantizeWeight, SuperBlockQuantKind, WeightQuantKind,
+    IqKsKlQuantKind, KtQuantKind, KtTableOffsets, Mxfp4Quantize, QuantizeExtWeight, QuantizeIqGrid,
+    QuantizeIqK, QuantizeIqKsKl, QuantizeKWeight, QuantizeKt, QuantizeSrcDType, QuantizeWeight,
+    SuperBlockQuantKind, WeightQuantKind,
 };
 pub use scatter::{Scatter, ScatterMode};
 pub use sort::{ArgSort, SORT_SHARED_MAX_COLS, SortValues};
