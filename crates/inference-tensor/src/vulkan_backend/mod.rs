@@ -2720,6 +2720,11 @@ pub(crate) fn quantize_to_qtensor(
         GgmlDType::Q6K => Some(inference_vulkan::SuperBlockQuantKind::Q6K),
         _ => None,
     };
+    let ext_kind = match dtype {
+        GgmlDType::Q2K => Some(inference_vulkan::ExtWeightQuantKind::Q2K),
+        GgmlDType::Q3K => Some(inference_vulkan::ExtWeightQuantKind::Q3K),
+        _ => None,
+    };
     let (out, out_bytes) = if let Some(kind) = block_kind {
         if !elems.is_multiple_of(32) {
             return Ok(None);
@@ -2756,6 +2761,27 @@ pub(crate) fn quantize_to_qtensor(
                     src: &src_buf,
                     out: &out,
                     supers,
+                })
+            })
+            .map_err(vk_err)?;
+        (out, out_bytes)
+    } else if let Some(kind) = ext_kind {
+        let block_size = kind.block_size();
+        if !elems.is_multiple_of(block_size) {
+            return Ok(None);
+        }
+        let blocks = elems / block_size;
+        let out_bytes = blocks * kind.block_bytes();
+        let out = Arc::new(device.buffer(word_bytes(out_bytes))?);
+        device
+            .context
+            .record(|r| {
+                r.quantize_ext_weight(&inference_vulkan::QuantizeExtWeight {
+                    kind,
+                    src_dtype,
+                    src: &src_buf,
+                    out: &out,
+                    blocks,
                 })
             })
             .map_err(vk_err)?;
