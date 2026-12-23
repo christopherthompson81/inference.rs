@@ -796,3 +796,37 @@ macro_rules! multimodal_loader_table {
 
 normal_loader_table!(normal_loader_types);
 multimodal_loader_table!(multimodal_loader_types);
+
+impl NormalLoaderType {
+    /// Checkpoints too large to have been run: a tiny model in their layout agrees with a reference, and that is all.
+    pub fn is_unproven_on_published_weights(&self) -> bool {
+        matches!(
+            self,
+            Self::DeepSeekV32
+                | Self::DeepSeekV4
+                | Self::GlmMoeDsa
+                | Self::Glm5Next
+                | Self::KimiK3
+                | Self::Minimax01
+                | Self::MinimaxM2
+                | Self::MinimaxM3
+                | Self::Beam
+        )
+    }
+}
+
+impl MultimodalLoaderType {
+    /// Checkpoints too large to have been run: a tiny model in their layout agrees with a reference, and that is all.
+    pub fn is_unproven_on_published_weights(&self) -> bool {
+        matches!(
+            self,
+            Self::DeepSeekV4Vl
+                | Self::KimiK3Vl
+                | Self::KimiK25
+                | Self::Glm4vMoe
+                | Self::Glm5v
+                | Self::Glm5NextVl
+                | Self::MinimaxM3Vl
+        )
+    }
+}
