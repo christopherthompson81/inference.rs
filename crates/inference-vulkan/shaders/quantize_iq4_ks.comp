@@ -19,7 +19,7 @@ const float EPS = 1e-16;
 
 layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
 layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
-layout(std430, binding = 1) writeonly buffer OutU32 { uint out_u32[]; };
+layout(std430, binding = 1) buffer OutU32 { uint out_u32[]; };
 
 layout(push_constant) uniform PushConstants {
     uint rows;
@@ -189,27 +189,41 @@ void main() {
             local_max = d_blk;
         }
     }
-    sh_max[tid] = local_max;
-    sh_max_abs[tid] = local_max_abs;
+    // Sequential first-max scan matches CPU/CUDA's tie-break when two blocks share |d_blk|.
     barrier();
-
-    for (uint s = 64u; s > 0u; s >>= 1u) {
-        if (tid < s) {
-            if (sh_max_abs[tid + s] > sh_max_abs[tid]) {
+    if (tid == 0u && cache) {
+        float best_d = 0.0;
+        float best_abs = 0.0;
+        for (uint b = 0u; b < row_blocks; ++b) {
+            float db = sh_d_blk[b];
+            if (abs(db) > best_abs) {
+                best_abs = abs(db);
+                best_d = db;
+            }
+        }
+        sh_max[0] = best_d;
+    } else if (!cache) {
+        sh_max[tid] = local_max;
+        sh_max_abs[tid] = local_max_abs;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s && sh_max_abs[tid + s] > sh_max_abs[tid]) {
                 sh_max_abs[tid] = sh_max_abs[tid + s];
                 sh_max[tid] = sh_max[tid + s];
             }
+            barrier();
         }
-        barrier();
     }
+    barrier();
 
-    precise float row_d = fdiv_rn(-sh_max[0], 127.0);
+    precise float row_d = fdiv_rn(abs(sh_max[0]), 127.0);
     if (row_d == 0.0) {
         for (uint k = tid; k < row_words; k += 128u) out_u32[out_row + k] = 0u;
         return;
     }
 
-    // Pass 2: encode blocks and accumulate refit sums in parallel.
+    // Pass 2: encode blocks and write per-pair refit terms.
+    // Reuse sh_d_blk/sh_shifted for pair-order refit sums when rows are small (<= 512 blocks).
     precise float id = fdiv_rn(1.0, row_d);
     float sumqx = 0.0;
     float sumq2 = 0.0;
@@ -240,15 +254,25 @@ void main() {
         uint ib = b & 7u;
         uint out_sb = out_row + 1u + sb * 34u;
         uint qs[16];
+        precise float sumqx_b = 0.0;
+        precise float sumq2_b = 0.0;
         for (uint j = 0u; j < 16u; ++j) {
-            int i1 = best_idx(idl * v[j], is_shifted);
-            int i2 = best_idx(idl * v[j + 16u], is_shifted);
+            precise float a1 = idl * v[j];
+            precise float a2 = idl * v[j + 16u];
+            int i1 = best_idx(a1, is_shifted);
+            int i2 = best_idx(a2, is_shifted);
             qs[j] = uint(i1 | (i2 << 4));
-            float q1 = float(codebook_val(i1, is_shifted)) * float(l);
-            float q2 = float(codebook_val(i2, is_shifted)) * float(l);
-            sumqx += w[j] * q1 * v[j] + w[j + 16u] * q2 * v[j + 16u];
-            sumq2 += w[j] * q1 * q1 + w[j + 16u] * q2 * q2;
+            precise float q1 = float(codebook_val(i1, is_shifted)) * float(l);
+            precise float q2 = float(codebook_val(i2, is_shifted)) * float(l);
+            precise float w1 = w[j] * q1;
+            precise float w2 = w[j + 16u] * q2;
+            precise float tx = fma(w1, v[j], w2 * v[j + 16u]);
+            precise float t2 = fma(w1, q1, w2 * q2);
+            sumqx_b = sumqx_b + tx;
+            sumq2_b = sumq2_b + t2;
         }
+        sumqx = sumqx + sumqx_b;
+        sumq2 = sumq2 + sumq2_b;
         for (uint kw = 0u; kw < 4u; ++kw) {
             uint base = kw * 4u;
             out_u32[out_sb + 2u + ib * 4u + kw] =
@@ -270,16 +294,42 @@ void main() {
         }
     }
 
-    for (uint s = 64u; s > 0u; s >>= 1u) {
-        if (tid < s) {
-            sh_sqx[tid] += sh_sqx[tid + s];
-            sh_sq2[tid] += sh_sq2[tid + s];
-        }
-        barrier();
-    }
-
+    memoryBarrierBuffer();
+    barrier();
+    // Exact pair-order refit from the written qs/scales matches CPU/CUDA final_d bit-for-bit.
     if (tid == 0u) {
-        precise float final_d = sh_sq2[0] > 0.0 ? fdiv_rn(sh_sqx[0], sh_sq2[0]) : row_d;
+        precise float sqx = 0.0;
+        precise float sq2 = 0.0;
+        for (uint b = 0u; b < row_blocks; ++b) {
+            uint sb = b >> 3u;
+            uint ib = b & 7u;
+            uint out_sb = out_row + 1u + sb * 34u;
+            uint sc_word = out_u32[out_sb + (ib >> 2u)];
+            uint sc_byte = (sc_word >> ((ib & 3u) * 8u)) & 0xffu;
+            bool is_shifted = (sc_byte & 1u) != 0u;
+            int l = int(sc_byte & 0xfeu) - 127;
+            for (uint j = 0u; j < 16u; ++j) {
+                uint q_word = out_u32[out_sb + 2u + ib * 4u + (j >> 2u)];
+                uint qb = (q_word >> ((j & 3u) * 8u)) & 0xffu;
+                int i1 = int(qb & 0xfu);
+                int i2 = int(qb >> 4u);
+                float v1 = read_val(row_x + b * 32u + j);
+                float v2 = read_val(row_x + b * 32u + j + 16u);
+                float w1_x = v1 * v1;
+                float w2_x = v2 * v2;
+                precise float q1 = float(codebook_val(i1, is_shifted)) * float(l);
+                precise float q2 = float(codebook_val(i2, is_shifted)) * float(l);
+                precise float w1 = w1_x * q1;
+                precise float w2 = w2_x * q2;
+                precise float p2x = w2 * v2;
+                precise float p22 = w2 * q2;
+                precise float tx = fma(w1, v1, p2x);
+                precise float t2 = fma(w1, q1, p22);
+                sqx = sqx + tx;
+                sq2 = sq2 + t2;
+            }
+        }
+        precise float final_d = sq2 > 0.0 ? fdiv_rn(sqx, sq2) : row_d;
         out_u32[out_row] = floatBitsToUint(final_d);
     }
 }

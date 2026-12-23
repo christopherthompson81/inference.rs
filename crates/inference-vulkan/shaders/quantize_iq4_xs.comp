@@ -67,17 +67,17 @@ int nearest_int_fma(float a, float b) {
 int iq4nl_index(float x) {
     // Matches iq4nl_search.cuh simple_index: lower entry unless upper is strictly closer.
     int lo = 0;
-    if (x < -4.5) {
-        if (x < -57.0) {
-            if (x < -93.5) lo = x < -115.5 ? 0 : 1;
-            else lo = x < -74.0 ? 2 : 3;
-        } else if (x < -28.5) lo = x < -42.0 ? 4 : 5;
-        else lo = x < -16.0 ? 6 : 7;
-    } else if (x < 45.5) {
-        if (x < 19.0) lo = x < 7.0 ? 8 : 9;
-        else lo = x < 31.5 ? 10 : 11;
-    } else if (x < 79.0) lo = x < 61.0 ? 12 : 13;
-    else lo = x < 101.0 ? 14 : 15;
+    if (x <= -4.5) {
+        if (x <= -57.0) {
+            if (x <= -93.5) lo = x <= -115.5 ? 0 : 1;
+            else lo = x <= -74.0 ? 2 : 3;
+        } else if (x <= -28.5) lo = x <= -42.0 ? 4 : 5;
+        else lo = x <= -16.0 ? 6 : 7;
+    } else if (x <= 45.5) {
+        if (x <= 19.0) lo = x <= 7.0 ? 8 : 9;
+        else lo = x <= 31.5 ? 10 : 11;
+    } else if (x <= 79.0) lo = x <= 61.0 ? 12 : 13;
+    else lo = x <= 101.0 ? 14 : 15;
     return lo;
 }
 
@@ -127,7 +127,7 @@ void main() {
             float best_sumq2 = sumq2;
             float best_id = id0;
             precise float imax = fdiv_rn(1.0, max_v);
-            for (int itry = -9; itry <= 9; ++itry) {
+            for (int itry = -7; itry <= 7; ++itry) {
                 for (int e = 0; e < 2; ++e) {
                     precise float id = float(itry + (e == 0 ? KVALUES_IQ4NL[0] : KVALUES_IQ4NL[15])) * imax;
                     float sx_l[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -163,7 +163,7 @@ void main() {
             sumqx = best_sumqx;
             sumq2 = best_sumq2;
             for (int step = 0; step < 32 * 32; ++step) {
-                float min_step = 3.402823466e+38;
+                float min_step = uintBitsToFloat(0x7f800000u);
                 int best_j = -1;
                 int dir = 0;
                 for (int j = 0; j < 32; ++j) {
