@@ -203,9 +203,8 @@ expert stacks of these types run through the expert-indexed matvec kernels. Expe
 [expert offload](/guides/perf/moe-expert-offload/) run on the CPU kernels for IQ3_S, IQ4_XS, IQ4_KSS and IQ4_NL (and
 Q2_K-Q6_K, Q8_0). `NVFP4` and `MXFP4` run on CUDA (any GPU with dp4a, through the same matvec and tiled kernels as
 the legacy block quants) and Vulkan, and are dequantized on the CPU; Metal has no kernel for them. `Q1_0` and `Q2_0`
-run on CUDA, on Vulkan and on the CPU kernels (offloaded experts included); `TQ1_0` and `TQ2_0`
-run on CUDA and Vulkan and are dequantized on the CPU, so their experts always load resident; Metal has no kernel for
-these four yet. Tensor parallelism cannot split the rows of the trellis and `_KS` / `_KSS` / `_KL` types, since each of their rows keeps one
+run on CUDA, on Vulkan and on the CPU kernels (offloaded experts included), and so do `TQ1_0` and `TQ2_0`; Metal has no
+kernel for these four yet. Tensor parallelism cannot split the rows of the trellis and `_KS` / `_KSS` / `_KL` types, since each of their rows keeps one
 scale. llama-quantize's IQ mixes (`IQ2_M`, `IQ3_XS`, `IQ3_M`) and ik_llama.cpp's default mixes use only the types above.
 ik_llama.cpp's CPU-repacked `_R4` / `_R8` layouts of the types above are unpacked while loading, except `IQ1_S_R4` and
 `IQ1_M_R4`. Its bitnet types and `_R16` layouts are not supported. Other storage types not listed above

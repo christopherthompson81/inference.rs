@@ -30,8 +30,7 @@ const SUM_ITEM_TOKENS: usize = 8;
 
 use super::cpu_dot::{Q8Block32, QK32, TileRow};
 use super::kernel::GgufType;
-use crate::GluActivationType;
-use crate::utils::apply_cpu_activation;
+use crate::MoeGlu;
 
 /// A weight's GGUF blocks in host memory, with its logical dims (outermost first).
 pub struct CpuGgufBlocks<'a> {
@@ -106,12 +105,12 @@ impl CpuExpertProjection<'_> {
     }
 }
 
-/// How an expert's hidden rows come from `up`: gated, `act(gate) * up`, or `relu(up)^2` (Nemotron-H's experts).
+/// How an expert's hidden rows come from `up`: gated, as [`MoeGlu`] says, or `relu(up)^2` (Nemotron-H's experts).
 #[derive(Clone, Copy)]
 pub enum CpuExpertGate<'a> {
     Glu {
         gate: CpuExpertProjection<'a>,
-        act: GluActivationType,
+        act: MoeGlu,
     },
     SquaredRelu,
 }
@@ -133,7 +132,7 @@ pub struct CpuExpertRoute {
 }
 
 // Q8_K blocks of `xs`, and their values widened to i16 when `wide`, split over the pool once the rows are many
-fn quantize_rows(xs: &[f32], wide: bool) -> (Vec<BlockQ8K>, Vec<i16>) {
+pub(super) fn quantize_rows(xs: &[f32], wide: bool) -> (Vec<BlockQ8K>, Vec<i16>) {
     let n = xs.len() / QK_K;
     let mut ys = vec![BlockQ8K::zeros(); n];
     let mut qs = vec![0i16; if wide { xs.len() } else { 0 }];
@@ -400,7 +399,7 @@ impl CpuExperts<'_> {
             let store = |r: usize, row: usize, gate: f32, up: f32| {
                 let (gate, up) = (gate * gate_scale, up * up_scale);
                 let value = match self.gate {
-                    CpuExpertGate::Glu { act, .. } => apply_cpu_activation(gate, act) * up,
+                    CpuExpertGate::Glu { act, .. } => act.apply_cpu(gate, up),
                     CpuExpertGate::SquaredRelu => up.max(0.0) * up.max(0.0),
                 };
                 // SAFETY: route r's row `row` belongs to this item alone
@@ -656,6 +655,7 @@ impl CpuExperts<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GluActivationType;
 
     const EXPERTS: usize = 4;
     const HIDDEN: usize = 512;
@@ -696,7 +696,13 @@ mod tests {
                     block[..4].fill(NVFP4_TEST_SCALE + (r % 7) as u8);
                     continue;
                 }
-                block[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+                // the ternary types' scale ends the block
+                let at = if matches!(ty, GgufType::Tq1_0 | GgufType::Tq2_0) {
+                    size - 2
+                } else {
+                    0
+                };
+                block[at..at + 2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
                 if matches!(ty, GgufType::Q4_1 | GgufType::Q5_1) {
                     block[2..4].copy_from_slice(&half::f16::from_f32(-8.0 * d).to_le_bytes());
                 }
@@ -723,6 +729,10 @@ mod tests {
         super::super::raw::dequantize_rows(projection.ty, projection.cols, bytes).unwrap()
     }
 
+    fn silu(x: f32) -> f32 {
+        x / (1.0 + (-x).exp())
+    }
+
     fn matvec(w: &[f32], x: &[f32]) -> Vec<f32> {
         w.chunks_exact(x.len())
             .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
@@ -734,7 +744,7 @@ mod tests {
 
     // the expert types each test runs, with the experts' width: Unsloth's 35B-A3B mix, IQ4_KSS and IQ4_KS throughout
     // (their rows carry a scale), and Unsloth's Flash-Next mixes (IQ4_NL or Q8_0 down over 640)
-    const TYPE_SETS: [([GgufType; 2], usize); 10] = [
+    const TYPE_SETS: [([GgufType; 2], usize); 11] = [
         ([GgufType::Iq3S, GgufType::Iq4Xs], INTER),
         ([GgufType::Iq4Kss, GgufType::Iq4Kss], INTER),
         ([GgufType::Iq4Ks, GgufType::Iq4Ks], INTER),
@@ -750,6 +760,7 @@ mod tests {
         ([GgufType::Nvfp4, GgufType::Nvfp4], INTER_32),
         // the symmetric 1- and 2-bit types
         ([GgufType::Q1_0, GgufType::Q2_0], INTER_32),
+        ([GgufType::Tq1_0, GgufType::Tq2_0], INTER),
     ];
 
     fn check_against_dense(tokens: usize, routes: &[CpuExpertRoute]) -> Result<()> {
@@ -795,7 +806,7 @@ mod tests {
             gate: if gated {
                 CpuExpertGate::Glu {
                     gate: gate_proj,
-                    act: GluActivationType::Silu,
+                    act: MoeGlu::Act(GluActivationType::Silu),
                 }
             } else {
                 CpuExpertGate::SquaredRelu
@@ -833,7 +844,7 @@ mod tests {
                 Some(gate) => matvec(&dense(gate, route.expert), x)
                     .iter()
                     .zip(&u)
-                    .map(|(g, u)| apply_cpu_activation(g * gate_scale, GluActivationType::Silu) * u)
+                    .map(|(g, u)| silu(g * gate_scale) * u)
                     .collect::<Vec<_>>(),
                 None => u.iter().map(|u| u.max(0.0) * u.max(0.0)).collect(),
             };
@@ -972,7 +983,7 @@ mod tests {
                     rows: inter,
                     cols: hidden,
                 },
-                act: GluActivationType::Silu,
+                act: MoeGlu::Act(GluActivationType::Silu),
             },
             up: CpuExpertProjection {
                 ty: GgufType::Iq3S,
@@ -1125,7 +1136,7 @@ mod tests {
         let experts = CpuExperts {
             gate: CpuExpertGate::Glu {
                 gate: projection(gate_up, &gate, inter, hidden),
-                act: GluActivationType::Silu,
+                act: MoeGlu::Act(GluActivationType::Silu),
             },
             up: projection(gate_up, &up, inter, hidden),
             down: projection(down, &down_bytes, hidden, inter),
@@ -1212,7 +1223,7 @@ mod tests {
         let experts = CpuExperts {
             gate: CpuExpertGate::Glu {
                 gate: projection(GgufType::Iq3S, &gate, inter, hidden),
-                act: GluActivationType::Silu,
+                act: MoeGlu::Act(GluActivationType::Silu),
             },
             up: projection(GgufType::Iq3S, &up, inter, hidden),
             down: projection(GgufType::Q8_0, &down, hidden, inter),

@@ -236,6 +236,12 @@ impl BlockQ8K {
     pub fn qs(&self) -> &[i8; QK_K] {
         &self.qs
     }
+
+    /// The sum of `qs`.
+    #[inline]
+    pub fn sum(&self) -> i32 {
+        self.bsums.iter().map(|&s| i32::from(s)).sum()
+    }
 }
 
 // ggml's plain-path searches for Q2_K, Q4_K and Q5_K

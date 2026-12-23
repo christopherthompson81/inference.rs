@@ -1549,7 +1549,7 @@ impl FastExpertsWeights {
         if !forward.xs.device().is_cpu() {
             return Ok(None);
         }
-        let Some(act) = glu_activation(config.act) else {
+        let Some(act) = moe_glu(config.act) else {
             return Ok(None);
         };
         let (Some(gate), Some(up), Some(down)) = (
@@ -2434,9 +2434,8 @@ pub(super) fn grouped_routes_with(
 
 // the GLU the expert matvec and the grouped GLU quantize fuse: `glu_activation`'s, and the softcapped SwiGLU (its
 // caps small constants, exact in f32)
-#[cfg(feature = "cuda")]
 #[allow(clippy::cast_possible_truncation)]
-fn moe_glu(act: Activation) -> Option<inference_quant::MoeGlu> {
+pub(super) fn moe_glu(act: Activation) -> Option<inference_quant::MoeGlu> {
     match act {
         Activation::SoftcapSilu(gate, up) => Some(inference_quant::MoeGlu::SoftcapSilu {
             gate_cap: gate as f32,

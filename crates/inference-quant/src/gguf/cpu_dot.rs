@@ -29,6 +29,17 @@ const IQ2_XXS_SCALE: f32 = 0.125;
 // each 7-bit sign code's eight signs as bytes of +1 / -1 (ggml's `keven_signs_q2xs`): the eighth makes the parity even
 const IQ2_XXS_SIGNS: [u64; 128] = iq2_xxs_signs();
 const IQ4_KSS_BYTES: usize = 128;
+// TQ1_0: 32 bytes of five base-3 digits, 16 more, 4 bytes of four, an f16 scale; TQ2_0: two runs of 32 bytes of 2-bit
+// codes, an f16 scale. Codes are the values plus 1, and each digit's values lie side by side.
+const TQ1_0_BYTES: usize = 54;
+const TQ1_0_QS16: usize = 32;
+const TQ1_0_QH: usize = 48;
+const TQ1_0_D: usize = 52;
+const TQ2_0_BYTES: usize = 66;
+const TQ2_0_D: usize = 64;
+// the least fractions of 256 whose leading base-3 digit is 1 and 2
+const TRIT_ONE: u8 = 86;
+const TRIT_TWO: u8 = 171;
 // IQ4_KS: a scale byte per 32 values (bit 0 the shifted codebook), then the nibbles as IQ4_NL packs them
 const IQ4_KS_BYTES: usize = QK_K / 32 + QK_K / 2;
 const IQ4_KSS_ROW_SCALE: usize = 4;
@@ -147,6 +158,8 @@ pub(crate) fn supports(ty: GgufType) -> bool {
             | GgufType::Q4K
             | GgufType::Q5K
             | GgufType::Q6K
+            | GgufType::Tq1_0
+            | GgufType::Tq2_0
     ) || grid::supports(ty)
         || dequantized_supports(ty)
 }
@@ -197,6 +210,7 @@ pub(crate) fn vec_dot(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
         GgufType::Iq4Xs => iq4_xs(row, ys),
         GgufType::Iq4Kss => iq4_kss(row, ys),
         GgufType::Iq4Ks => iq4_ks(row, ys),
+        GgufType::Tq1_0 | GgufType::Tq2_0 => ternary(ty, row, ys),
         ty if grid::supports(ty) => grid::vec_dot(ty, row, ys),
         GgufType::Q2K => BlockQ2K::vec_dot(n, blocks(row), ys),
         GgufType::Q3K => BlockQ3K::vec_dot(n, blocks(row), ys),
@@ -529,6 +543,74 @@ fn iq4_kss(row: &[u8], ys: &[BlockQ8K]) -> f32 {
     iq4_kss_generic(row, ys)
 }
 
+fn ternary(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: AVX2 and FMA were detected above
+        let [dot] = unsafe {
+            match ty {
+                GgufType::Tq1_0 => avx2::tq1_0(row, [ys]),
+                _ => avx2::tq2_0(row, [ys]),
+            }
+        };
+        return dot;
+    }
+    ternary_generic(ty, row, ys)
+}
+
+fn ternary_generic(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
+    let base3 = ty == GgufType::Tq1_0;
+    let (size, d_at) = if base3 {
+        (TQ1_0_BYTES, TQ1_0_D)
+    } else {
+        (TQ2_0_BYTES, TQ2_0_D)
+    };
+    row.chunks_exact(size)
+        .zip(ys)
+        .map(|(block, y)| {
+            let codes = if base3 {
+                tq1_0_codes(block)
+            } else {
+                tq2_0_codes(block)
+            };
+            let sum = codes
+                .iter()
+                .zip(y.qs())
+                .map(|(&c, &q)| i32::from(c) * i32::from(q))
+                .sum::<i32>();
+            f16_at(block, d_at) * y.d() * (sum - y.sum()) as f32
+        })
+        .sum()
+}
+
+fn tq1_0_codes(block: &[u8]) -> [u8; QK_K] {
+    let mut codes = [0u8; QK_K];
+    let mut at = 0;
+    for (bytes, digits) in [
+        (0..TQ1_0_QS16, 5),
+        (TQ1_0_QS16..TQ1_0_QH, 5),
+        (TQ1_0_QH..TQ1_0_D, 4),
+    ] {
+        let mut scale = 1u8;
+        for _ in 0..digits {
+            for &b in &block[bytes.clone()] {
+                let q = b.wrapping_mul(scale);
+                codes[at] = u8::from(q >= TRIT_ONE) + u8::from(q >= TRIT_TWO);
+                at += 1;
+            }
+            scale = scale.wrapping_mul(3);
+        }
+    }
+    codes
+}
+
+fn tq2_0_codes(block: &[u8]) -> [u8; QK_K] {
+    std::array::from_fn(|i| {
+        let (run, digit, byte) = (i / 128, i % 128 / 32, i % 32);
+        (block[32 * run + byte] >> (2 * digit)) & 3
+    })
+}
+
 /// `vec_dot` of one row against four activation rows, decoding the row's blocks once for all of them.
 pub(crate) fn vec_dot_x4(ty: GgufType, row: &[u8], ys: [&[BlockQ8K]; 4]) -> [f32; 4] {
     #[cfg(target_arch = "x86_64")]
@@ -540,6 +622,8 @@ pub(crate) fn vec_dot_x4(ty: GgufType, row: &[u8], ys: [&[BlockQ8K]; 4]) -> [f32
             GgufType::Iq4Xs => return unsafe { avx2::iq4_xs_x4(row, ys) },
             GgufType::Iq4Kss => return unsafe { avx2::iq4_kss_x4(row, ys) },
             GgufType::Iq4Ks => return unsafe { avx2::iq4_ks_x4(row, ys) },
+            GgufType::Tq1_0 => return unsafe { avx2::tq1_0(row, ys) },
+            GgufType::Tq2_0 => return unsafe { avx2::tq2_0(row, ys) },
             _ => {}
         }
     }
@@ -803,6 +887,7 @@ mod avx2 {
         IQ4_KSS_ROW_SCALE, IQ4_KSS_SHIFT, IQ4_NL_BYTES, IQ4_XS_BYTES, IQ4_XS_QS, KVALUES_FP4,
         KVALUES_IQ4NL, LOWBIT_BYTES, NVFP4_BYTES, NVFP4_SCALES, NVFP4_SUB_BLOCK, PREFETCH_AHEAD,
         Q4_0_BYTES, Q4_0_OFFSET, Q5_0_BYTES, Q5_0_OFFSET, Q5_0_QH, Q5_0_QS, Q8_0_BYTES, Q8Block32,
+        TQ1_0_BYTES, TQ1_0_D, TQ1_0_QH, TQ1_0_QS16, TQ2_0_BYTES, TQ2_0_D, TRIT_ONE, TRIT_TWO,
         TileRow, UE4M3_HALF, f16_at, iq2_xxs_words, iq4_xs_sub_scale, row_scale,
     };
 
@@ -1606,6 +1691,100 @@ mod avx2 {
 
     // sub-block `ib32` of an IQ2_XXS block: its 32 unsigned grid values, their signs as +1 / -1 bytes, and its scale
     #[target_feature(enable = "avx2,fma")]
+    fn tq1_0_codes(block: &[u8; TQ1_0_BYTES]) -> [__m256i; 8] {
+        let triple = |x: __m256i| _mm256_add_epi8(_mm256_add_epi8(x, x), x);
+        let (one, two) = (
+            _mm256_set1_epi8(TRIT_ONE as i8),
+            _mm256_set1_epi8(TRIT_TWO as i8),
+        );
+        // each compare that holds is -1
+        let code = |x: __m256i| {
+            let ge = |least: __m256i| _mm256_cmpeq_epi8(_mm256_max_epu8(x, least), x);
+            _mm256_abs_epi8(_mm256_add_epi8(ge(one), ge(two)))
+        };
+        let mut codes = [_mm256_setzero_si256(); 8];
+        let mut x = load(block);
+        for c in &mut codes[..5] {
+            *c = code(x);
+            x = triple(x);
+        }
+        // the 16-byte run's digits two to a register, the last beside the four of the 4-byte run
+        // SAFETY: the run's 16 bytes lie inside the block
+        let low = unsafe { _mm_loadu_si128(block[TQ1_0_QS16..].as_ptr().cast()) };
+        let x = _mm256_broadcastsi128_si256(low);
+        let mut x = _mm256_blend_epi32::<0xF0>(x, triple(x));
+        for c in &mut codes[5..7] {
+            *c = code(x);
+            x = triple(triple(x));
+        }
+        let tail: [u8; TQ1_0_D - TQ1_0_QH] = block[TQ1_0_QH..TQ1_0_D].try_into().expect("4 bytes");
+        let digit = |scale: u8| i32::from_le_bytes(tail.map(|b| b.wrapping_mul(scale)));
+        let tail = _mm_setr_epi32(digit(1), digit(3), digit(9), digit(27));
+        codes[7] = code(_mm256_inserti128_si256::<1>(x, tail));
+        codes
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    fn tq2_0_codes(block: &[u8; TQ2_0_BYTES]) -> [__m256i; 8] {
+        let m3 = _mm256_set1_epi8(3);
+        let (a, b) = (load(block), load(&block[32..]));
+        [
+            _mm256_and_si256(a, m3),
+            _mm256_and_si256(_mm256_srli_epi16::<2>(a), m3),
+            _mm256_and_si256(_mm256_srli_epi16::<4>(a), m3),
+            _mm256_and_si256(_mm256_srli_epi16::<6>(a), m3),
+            _mm256_and_si256(b, m3),
+            _mm256_and_si256(_mm256_srli_epi16::<2>(b), m3),
+            _mm256_and_si256(_mm256_srli_epi16::<4>(b), m3),
+            _mm256_and_si256(_mm256_srli_epi16::<6>(b), m3),
+        ]
+    }
+
+    // adds one block's products with each of `T` activation blocks; the codes are the values plus 1
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn ternary_block<const T: usize>(
+        codes: &[__m256i; 8],
+        d: f32,
+        ys: [&BlockQ8K; T],
+        acc: &mut [__m256; T],
+    ) {
+        for (y, acc) in ys.into_iter().zip(acc) {
+            // eight products of at most 2 * 3 * 128 fit an i16
+            let mut sum = _mm256_setzero_si256();
+            for (codes, q8) in codes.iter().zip(y.qs().as_chunks::<32>().0) {
+                sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(*codes, load_q8(q8)));
+            }
+            let sum = _mm256_madd_epi16(sum, _mm256_set1_epi16(1));
+            let offset = _mm256_zextsi128_si256(_mm_cvtsi32_si128(y.sum()));
+            let sum = _mm256_cvtepi32_ps(_mm256_sub_epi32(sum, offset));
+            *acc = _mm256_fmadd_ps(_mm256_set1_ps(d * y.d()), sum, *acc);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn tq1_0<const T: usize>(row: &[u8], ys: [&[BlockQ8K]; T]) -> [f32; T] {
+        let mut acc = [_mm256_setzero_ps(); T];
+        for (i, block) in row.as_chunks::<TQ1_0_BYTES>().0.iter().enumerate() {
+            prefetch_ahead(block, 1);
+            let d = f16_at(block, TQ1_0_D);
+            ternary_block(&tq1_0_codes(block), d, ys.map(|y| &y[i]), &mut acc);
+        }
+        acc.map(|a| hsum(a))
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn tq2_0<const T: usize>(row: &[u8], ys: [&[BlockQ8K]; T]) -> [f32; T] {
+        let mut acc = [_mm256_setzero_ps(); T];
+        for (i, block) in row.as_chunks::<TQ2_0_BYTES>().0.iter().enumerate() {
+            prefetch_ahead(block, 2);
+            let d = f16_at(block, TQ2_0_D);
+            ternary_block(&tq2_0_codes(block), d, ys.map(|y| &y[i]), &mut acc);
+        }
+        acc.map(|a| hsum(a))
+    }
+
+    #[target_feature(enable = "avx2,fma")]
     fn iq2_xxs_sub(block: &[u8], ib32: usize) -> (__m256i, __m256i, __m256i) {
         let (grid, word) = iq2_xxs_words(block, ib32);
         let at = |l: usize| IQ2XXS_GRID[usize::from(grid[l])] as i64;
@@ -2167,6 +2346,41 @@ mod tests {
                     (many - dispatched).abs() < 1e-5 * expected.abs().max(1.0),
                     "{ty:?} {many}"
                 );
+            }
+        }
+    }
+
+    // every byte occurs, codes no encoder writes too, and activations reach both ends of i8
+    #[test]
+    fn ternary_dots_match_dequantized_rows() {
+        let ys = activations();
+        for (ty, d_at) in [(GgufType::Tq1_0, TQ1_0_D), (GgufType::Tq2_0, TQ2_0_D)] {
+            assert!(supports(ty));
+            for seed in 0..8 {
+                let mut row = bytes(ty.type_size() * BLOCKS, seed);
+                for (i, block) in row.chunks_exact_mut(ty.type_size()).enumerate() {
+                    let d = half::f16::from_f32(0.01 + 0.002 * i as f32).to_le_bytes();
+                    block[d_at..d_at + 2].copy_from_slice(&d);
+                }
+                let expected = dequantized_dot(ty, &row, &ys);
+                let tolerance = 1e-3 * expected.abs().max(1.0);
+                let generic = ternary_generic(ty, &row, &ys);
+                let got = vec_dot(ty, &row, &ys);
+                for (name, dot) in [("generic", generic), ("dispatched", got)] {
+                    assert!(
+                        (dot - expected).abs() < tolerance,
+                        "{ty:?} seed {seed} {name}: {dot} vs {expected}"
+                    );
+                }
+                // four different rows, each as it scores alone
+                let mut others = [ys.clone(), ys.clone(), ys.clone(), ys.clone()];
+                for (t, other) in others.iter_mut().enumerate() {
+                    other.rotate_left(t);
+                }
+                let quad = vec_dot_x4(ty, &row, std::array::from_fn(|t| &others[t][..]));
+                for (t, dot) in quad.iter().enumerate() {
+                    assert_eq!(dot.to_bits(), vec_dot(ty, &row, &others[t]).to_bits());
+                }
             }
         }
     }

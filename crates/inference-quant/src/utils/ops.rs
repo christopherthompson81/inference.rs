@@ -1888,6 +1888,17 @@ impl MoeGlu {
             Self::ClampedSilu { limit } => (GLU_CLAMPED_SILU, limit, limit),
         }
     }
+
+    pub(crate) fn apply_cpu(self, gate: f32, up: f32) -> f32 {
+        match self {
+            Self::Act(act) => apply_cpu_activation(gate, act) * up,
+            Self::SoftcapSilu { gate_cap, up_cap } => {
+                let gate = gate_cap * (gate / gate_cap).tanh() * cpu_sigmoid(gate);
+                gate * (up_cap * (up / up_cap).tanh())
+            }
+            Self::ClampedSilu { limit } => cpu_silu(gate.min(limit)) * up.clamp(-limit, limit),
+        }
+    }
 }
 
 // CPU activation functions for fused GLU
@@ -1917,7 +1928,7 @@ fn cpu_sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-pub(crate) fn apply_cpu_activation(x: f32, activation: GluActivationType) -> f32 {
+fn apply_cpu_activation(x: f32, activation: GluActivationType) -> f32 {
     match activation {
         GluActivationType::Silu => cpu_silu(x),
         GluActivationType::Gelu => cpu_gelu(x),
@@ -4037,5 +4048,30 @@ mod dense_last_dim_layout_tests {
         assert_eq!(layout(&[4, 8], &[1, 4]), None);
         assert_eq!(layout(&[4, 8], &[4, 1]), None);
         assert_eq!(layout(&[2, 3, 8], &[64, 16, 1]), None);
+    }
+}
+
+#[cfg(test)]
+mod moe_glu_tests {
+    use super::MoeGlu;
+
+    #[test]
+    fn cpu_glus_cap_the_gate_and_the_up_value() {
+        let silu = |x: f64| x / (1.0 + (-x).exp());
+        for gate in [-20.0f32, -1.5, 0.0, 0.3, 2.0, 40.0] {
+            for up in [-30.0f32, -0.4, 0.0, 0.7, 25.0] {
+                let (g, u) = (f64::from(gate), f64::from(up));
+                let clamped = MoeGlu::ClampedSilu { limit: 0.5 }.apply_cpu(gate, up);
+                let want = silu(g.min(0.5)) * u.clamp(-0.5, 0.5);
+                assert!((f64::from(clamped) - want).abs() < 1e-6, "{gate} {up}");
+                let softcapped = MoeGlu::SoftcapSilu {
+                    gate_cap: 3.0,
+                    up_cap: 2.0,
+                }
+                .apply_cpu(gate, up);
+                let want = 3.0 * (g / 3.0).tanh() / (1.0 + (-g).exp()) * 2.0 * (u / 2.0).tanh();
+                assert!((f64::from(softcapped) - want).abs() < 1e-5, "{gate} {up}");
+            }
+        }
     }
 }

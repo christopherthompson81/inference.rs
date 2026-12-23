@@ -230,3 +230,48 @@ trip in the ternary encoders would now show in the encoder test.
 
 **Implies:** `mul_mm`, `mul_mmcl` and `moe_mm`, which this GPU does not pick here, are held by the build tests alone. Each stub was
 broken for one of the four types; the tests run the same cases for all four.
+
+## Run 12 - 2026-12-23 17:51
+
+**Question:** why did CUDA repeat itself on a Maple prompt, and why is its decode KLD (0.101) above its prompt KLD (0.078)?
+
+**Command:** `quantize kld --resident [--decode] [--dtype f32] [--residual-activations true]` on Maple TQ1_0, against the llama.cpp
+base (2 chunks) and against a base written by this engine's own F32 prompt pass (6 chunks).
+
+**Finding:** means:
+
+| CUDA path | against llama.cpp | against our F32 prompt pass |
+| --- | --- | --- |
+| prompt | 0.0780 | 0.0857 |
+| prompt, F32 | 0.0767 | (the base) |
+| decode | 0.1011 | 0.0859 |
+| decode, F32 | 0.0741 | 0.0647 |
+| decode, residual activations | 0.0679 | 0.0658 |
+
+**Implies:** F32 decode differs from the F32 prompt pass by 0.065, so that is what rounding alone does to this model; int8
+activations add about 0.02. The 0.101 was two chunks' spread: over six, decode and prompt are level. No kernel fault. Residual
+activations would take the 0.02 back; left off, as their cost in speed was not measured.
+
+## Run 13 - 2026-12-23 17:51
+
+**Question:** does the ternary GGUF run on the CPU, and with its experts offloaded?
+
+**Command:** `serve --cpu`, 12 then 48 greedy tokens; `perf record` on the server.
+
+**Finding:** 12 tokens did not finish in 90 s. The CPU had no ternary dot, so every routed expert was dequantized whole. With one,
+48 tokens still took 64.6 s and the profile showed the same fallback: the CPU experts took only plain activations, and Maple's
+SwiGLU is clamped. DeepSeek V4 and GLM-5-Next clamp too, and Kimi K3 and Inkling 2 cap theirs, so none of their GGUF experts
+could run on the CPU or be offloaded. With both fixed, 48 tokens take 5.5 s (i7-10700K, the machine busy with other builds; load 32).
+
+| Maple TQ1_0 against llama.cpp, 2 chunks | mean KLD |
+| --- | --- |
+| CPU prompt | 0.0635 |
+| CUDA decode, unquantized cache | 0.1011 |
+| CUDA decode, q8 cache | 0.0904 |
+| CUDA decode, q3 cache | 0.2519 |
+
+Offload turns an `auto` cache into q3, which wrote "Notre-Diemond" here; the unquantized cache gives clean text with the same
+offloaded experts. The first test with two ternary types also failed: "8 Tq2_0 experts of 512x256 overflow the expert stack". The
+prompt staging was sized once a process, so a second offloaded model with larger experts failed its first long prompt.
+
+**Implies:** the CPU experts take every GLU the CUDA kernels take, the staging grows, and Maple keeps its cache's dtype under offload.
