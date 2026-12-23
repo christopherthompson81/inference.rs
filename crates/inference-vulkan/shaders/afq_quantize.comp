@@ -46,10 +46,44 @@ void write_sb(uint group_idx, float scale, float bias) {
     }
 }
 
-uint quantize_val(float v, float bias, float inv_scale, uint max_q) {
-    float qf = (v - bias) * inv_scale;
-    int q = int(qf >= 0.0 ? floor(qf + 0.5) : ceil(qf - 0.5));
-    return uint(clamp(q, 0, int(max_q)));
+float fdiv_rn(float a, float b) {
+    precise float q = a / b;
+    if (isinf(q) || isnan(q) || q == 0.0 || isinf(b)) return q;
+    precise float aa = abs(a);
+    precise float ab = abs(b);
+    precise float aq = abs(q);
+    precise float inv_b = 1.0 / ab;
+    precise float r = fma(-aq, ab, aa);
+    precise float q1 = fma(r, inv_b, aq);
+    precise float r1 = fma(-q1, ab, aa);
+    uint u = floatBitsToUint(q1);
+    if (r1 > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r1;
+        precise float err_up = -fma(-up, ab, aa);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r1 < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r1;
+        precise float err_dn = fma(-dn, ab, aa);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    uint sign = (floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u;
+    return uintBitsToFloat(u | sign);
+}
+
+float round_half_away(float x) {
+    float a = abs(x);
+    float f = floor(a);
+    float r = (a - f) >= 0.5 ? f + 1.0 : f;
+    return x < 0.0 ? -r : r;
+}
+
+uint quantize_val(float v, float bias, float scale, uint max_q) {
+    precise float diff = v - bias;
+    precise float qf = fdiv_rn(diff, scale);
+    int q = clamp(int(round_half_away(qf)), 0, int(max_q));
+    return uint(q);
 }
 
 void main() {
@@ -66,9 +100,9 @@ void main() {
     }
 
     uint max_q = (1u << pc.bits) - 1u;
-    float range = vmax - vmin;
-    float scale = range > 0.0 ? range / float(max_q) : 0.0;
-    float inv_scale = scale > 0.0 ? float(max_q) / range : 0.0;
+    precise float range = vmax - vmin;
+    // Matches cpu_backend::afq_quantize_op: flat groups get scale 1.0 so (v - vmin) / scale stays finite.
+    precise float scale = abs(range) < 1e-12 ? 1.0 : fdiv_rn(range, float(max_q));
     write_sb(g, scale, vmin);
 
     uint w_base_word = (g * pc.group_size * pc.bits) / 32u;
@@ -79,7 +113,7 @@ void main() {
             uint packed = 0u;
             for (uint j = 0u; j < per_word; ++j) {
                 float v = read_val(base + w * per_word + j);
-                uint q = quantize_val(v, vmin, inv_scale, max_q);
+                uint q = quantize_val(v, vmin, scale, max_q);
                 packed |= q << (j * pc.bits);
             }
             w_q[w_base_word + w] = packed;
@@ -91,7 +125,7 @@ void main() {
             uint w0 = 0u, w1 = 0u, w2 = 0u;
             for (uint j = 0u; j < 32u; ++j) {
                 float v = read_val(base + c * 32u + j);
-                uint q = quantize_val(v, vmin, inv_scale, max_q);
+                uint q = quantize_val(v, vmin, scale, max_q);
                 uint bit = j * 3u;
                 if (bit < 32u) {
                     w0 |= q << bit;
@@ -115,7 +149,7 @@ void main() {
             uint w0 = 0u, w1 = 0u, w2 = 0u;
             for (uint j = 0u; j < 16u; ++j) {
                 float v = read_val(base + c * 16u + j);
-                uint q = quantize_val(v, vmin, inv_scale, max_q);
+                uint q = quantize_val(v, vmin, scale, max_q);
                 uint bit = j * 6u;
                 if (bit < 32u) {
                     w0 |= q << bit;
