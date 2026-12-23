@@ -8,10 +8,11 @@ INFERENCE_UPDATE_TRANSFORMERS_GOLDENS=1 is set (requires torch, transformers, an
 
 import json
 import sys
+import tempfile
 
 import torch
 import torch.nn.functional as F
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 
 
 def _load_glm4v_model(ckpt_dir: str, family: str):
@@ -526,6 +527,7 @@ def run_minimax_m3_vl(payload: dict) -> dict:
     raw_cfg = json.load(open(f"{ckpt_dir}/config.json"))
     tc = raw_cfg["text_config"]
     vc = raw_cfg["vision_config"]
+    compression = vc["img_token_compression_config"]
     cfg = MiniMaxM3VLConfig(
         image_token_index=raw_cfg["image_token_index"],
         video_token_index=raw_cfg["video_token_index"],
@@ -539,8 +541,8 @@ def run_minimax_m3_vl(payload: dict) -> dict:
             "num_channels": vc["num_channels"],
             "image_size": vc["image_size"],
             "patch_size": vc["patch_size"],
-            "temporal_patch_size": vc["temporal_patch_size"],
-            "spatial_merge_size": vc["spatial_merge_size"],
+            "temporal_patch_size": compression["temporal_patch_size"],
+            "spatial_merge_size": compression["spatial_merge_size"],
             "hidden_act": vc["hidden_act"],
             "layer_norm_eps": vc["layer_norm_eps"],
             "rope_parameters": {"rope_type": "axial", "rope_theta": vc["rope_theta"]},
@@ -574,6 +576,7 @@ def run_minimax_m3_vl(payload: dict) -> dict:
         pv = torch.tensor(case["pv"], dtype=torch.float32).reshape(case["pv_shape"])
         grid = torch.tensor([case["grid"]], dtype=torch.long)
         with torch.no_grad():
+            tower = model.get_image_features(pv, grid).pooler_output[0]
             if case["is_video"]:
                 out = model(
                     input_ids=ids, pixel_values_videos=pv, video_grid_thw=grid, use_cache=False
@@ -581,10 +584,63 @@ def run_minimax_m3_vl(payload: dict) -> dict:
             else:
                 out = model(input_ids=ids, pixel_values=pv, image_grid_thw=grid, use_cache=False)
         results[case["key"]] = out.logits[0, -1].float().tolist()
+        results[f"{case['key']}_tower"] = tower.flatten().tolist()
     return results
 
 
+FP8_BLOCK = 128
+
+
+def _dequantize_blockwise_fp8(raw: dict) -> dict:
+    """Read apart from transformers' own dequantizer, which refuses a last block that is not full."""
+    out = {}
+    for name, value in raw.items():
+        if name.endswith(".weight_scale_inv"):
+            continue
+        scale = raw.get(f"{name}_scale_inv")
+        assert (value.dtype == torch.float8_e4m3fn) == (scale is not None), name
+        value = value.float()
+        if scale is not None:
+            rows, cols = value.shape
+            assert scale.shape == (-(-rows // FP8_BLOCK), -(-cols // FP8_BLOCK)), name
+            scale = scale.repeat_interleave(FP8_BLOCK, 0).repeat_interleave(FP8_BLOCK, 1)
+            value = value * scale[:rows, :cols]
+        out[name] = value
+    return out
+
+
+def run_blockwise_fp8(payload: dict) -> dict:
+    """Any causal LM's blockwise FP8 checkpoint, dequantized to F32 and loaded under its published names."""
+    from transformers import AutoModelForCausalLM
+
+    config = json.load(open(f"{payload['ckpt_dir']}/config.json"))
+    del config["quantization_config"]
+    mtp_layer = f"model.layers.{config['num_hidden_layers']}."
+    weights = _dequantize_blockwise_fp8(load_file(f"{payload['ckpt_dir']}/model.safetensors"))
+    weights = {k: v.contiguous() for k, v in weights.items() if not k.startswith(mtp_layer)}
+    with tempfile.TemporaryDirectory() as dense_dir:
+        json.dump(config, open(f"{dense_dir}/config.json", "w"))
+        save_file(weights, f"{dense_dir}/model.safetensors", metadata={"format": "pt"})
+        model, info = AutoModelForCausalLM.from_pretrained(
+            dense_dir, dtype=torch.float32, attn_implementation="eager", output_loading_info=True
+        )
+    assert not any(info.values()), info
+    model.eval()
+
+    ids = torch.tensor([payload["prompt"]], dtype=torch.long)
+    tokens, logits, cache = [], [], None
+    with torch.no_grad():
+        for _ in range(payload["decode_steps"]):
+            out = model(input_ids=ids, past_key_values=cache, use_cache=True)
+            cache = out.past_key_values
+            logits.extend([round(x, 6) for x in row] for row in out.logits[0].tolist())
+            ids = out.logits[:, -1:].argmax(-1)
+            tokens.append(int(ids))
+    return {"tokens": tokens, "logits": logits}
+
+
 HANDLERS = {
+    "blockwise_fp8": run_blockwise_fp8,
     "glm4v": run_glm4v,
     "glm5_next": run_glm5_next,
     "glm5_next_vl": run_glm5_next_vl,

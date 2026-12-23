@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek};
 use std::path::Path;
 
-use inference_tensor::nn::VarBuilder;
+use inference_tensor::nn::{VarBuilder, var_builder::GgufTensors};
 use inference_tensor::quantized::gguf_file::{Content, Value, peek_architecture};
 use inference_tensor::{DType, Device, Result, bail};
 
@@ -96,7 +96,11 @@ pub fn read_kokoro_gguf(path: &Path, device: &Device) -> Result<KokoroGguf> {
     }
     Ok(KokoroGguf {
         config,
-        weights: VarBuilder::from_tensors(tensors, DType::F32, device),
+        weights: VarBuilder::from_backend(
+            Box::new(GgufTensors(tensors)),
+            DType::F32,
+            device.clone(),
+        ),
         voices,
     })
 }

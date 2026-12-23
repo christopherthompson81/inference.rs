@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use image::imageops::FilterType;
 use inference_tensor::Result;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Map, Value};
 
 #[derive(inference_json::FromJson, Debug, Clone, Default)]
@@ -24,12 +25,15 @@ pub struct PreProcessorConfig {
     #[serde(alias = "resample")]
     pub resampling: Option<usize>,
     pub max_image_size: Option<HashMap<String, u32>>,
+    #[serde(default, deserialize_with = "image_size")]
     pub size: Option<HashMap<String, u32>>,
+    #[serde(default, deserialize_with = "image_size")]
     pub crop_size: Option<HashMap<String, u32>>,
     pub num_crops: Option<usize>,
     pub max_image_tiles: Option<usize>,
     pub min_pixels: Option<usize>,
     pub max_pixels: Option<usize>,
+    #[serde(default, deserialize_with = "square_side")]
     pub patch_size: Option<usize>,
     pub merge_size: Option<usize>,
     pub temporal_patch_size: Option<usize>,
@@ -117,6 +121,42 @@ pub struct TransparentBgConfig {
     pub chessboard_gray_value: Option<u8>,
 }
 
+/// An image size as `transformers`' `get_size_dict` reads it: named edges, `[height, width]`, or the side of a square.
+#[derive(inference_json::FromJson)]
+#[serde(untagged)]
+enum ImageSize {
+    Side(u32),
+    HeightWidth([u32; 2]),
+    Edges(HashMap<String, u32>),
+}
+
+fn image_size<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<HashMap<String, u32>>, D::Error> {
+    let height_width = |height, width| {
+        HashMap::from([("height".to_string(), height), ("width".to_string(), width)])
+    };
+    Ok(
+        Option::<ImageSize>::deserialize(deserializer)?.map(|size| match size {
+            ImageSize::Side(side) => height_width(side, side),
+            ImageSize::HeightWidth([height, width]) => height_width(height, width),
+            ImageSize::Edges(edges) => edges,
+        }),
+    )
+}
+
+fn square_side<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<usize>, D::Error> {
+    let Some(size) = image_size(deserializer)? else {
+        return Ok(None);
+    };
+    match (size.get("height"), size.get("width")) {
+        (Some(height), Some(width)) if height == width => Ok(Some(*height as usize)),
+        _ => Err(D::Error::custom(format!("{size:?} is not a square"))),
+    }
+}
+
 impl PreProcessorConfig {
     pub fn from_processor_config_json(json: &str) -> serde_json::Result<Self> {
         let value: Value = serde_json::from_str(json)?;
@@ -178,6 +218,8 @@ impl ToFilter for Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::PreProcessorConfig;
 
     #[test]
@@ -186,6 +228,43 @@ mod tests {
         let config: PreProcessorConfig = serde_json::from_str(json).unwrap();
         assert_eq!(config.pan_and_scan_min_crop_size, Some(256));
         assert_eq!(config.pan_and_scan_max_num_crops, Some(4));
+    }
+
+    #[test]
+    fn sizes_parse_in_every_published_form() -> anyhow::Result<()> {
+        let height_width = |height, width| {
+            Some(HashMap::from([
+                ("height".to_string(), height),
+                ("width".to_string(), width),
+            ]))
+        };
+        let parse = |json| serde_json::from_str::<PreProcessorConfig>(json);
+
+        let config = parse(r#"{"size": [336, 672], "patch_size": {"height": 16, "width": 16}}"#)?;
+        assert_eq!(config.size, height_width(336, 672));
+        assert_eq!(config.patch_size, Some(16));
+
+        let config = parse(r#"{"size": 448, "crop_size": 448, "patch_size": 14}"#)?;
+        assert_eq!(config.size, height_width(448, 448));
+        assert_eq!(config.crop_size, height_width(448, 448));
+        assert_eq!(config.patch_size, Some(14));
+
+        let config = parse(r#"{"size": {"shortest_edge": 224}, "crop_size": null}"#)?;
+        assert_eq!(
+            config.size,
+            Some(HashMap::from([("shortest_edge".to_string(), 224)]))
+        );
+        assert_eq!(config.crop_size, None);
+
+        for (json, field) in [
+            (r#"{"size": [672]}"#, "size"),
+            (r#"{"crop_size": "large"}"#, "crop_size"),
+            (r#"{"patch_size": [14, 16]}"#, "patch_size"),
+        ] {
+            let message = parse(json).unwrap_err().to_string();
+            assert!(message.contains(field), "{json}: {message}");
+        }
+        Ok(())
     }
 
     #[test]

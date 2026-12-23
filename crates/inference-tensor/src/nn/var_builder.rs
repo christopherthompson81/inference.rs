@@ -4,6 +4,7 @@
 //! from a pre-trained checkpoint, e.g. using `VarBuilder::from_mmaped_safetensors`, or initialized
 //! for training, e.g. using `VarBuilder::from_varmap`.
 use crate::nn::VarMap;
+use crate::quantized::gguf_file::same_but_for_unit_dims;
 use crate::{DType, Device, Error, Result, Shape, Tensor};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -335,6 +336,35 @@ impl SimpleBackend for HashMap<String, Tensor> {
 
     fn contains_tensor(&self, name: &str) -> bool {
         self.contains_key(name)
+    }
+}
+
+/// A GGUF's tensors, which can lack a size of 1 the module's shape has.
+pub struct GgufTensors(pub HashMap<String, Tensor>);
+
+impl SimpleBackend for GgufTensors {
+    fn get(
+        &self,
+        s: Shape,
+        name: &str,
+        h: crate::nn::Init,
+        dtype: DType,
+        dev: &Device,
+    ) -> Result<Tensor> {
+        match self.0.get(name) {
+            Some(t) if same_but_for_unit_dims(t.dims(), s.dims()) => {
+                t.reshape(s)?.to_device(dev)?.to_dtype(dtype)
+            }
+            _ => SimpleBackend::get(&self.0, s, name, h, dtype, dev),
+        }
+    }
+
+    fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
+        self.0.get_unchecked(name, dtype, dev)
+    }
+
+    fn contains_tensor(&self, name: &str) -> bool {
+        self.0.contains_key(name)
     }
 }
 

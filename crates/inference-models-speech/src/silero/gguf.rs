@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 
-use inference_tensor::nn::VarBuilder;
+use inference_tensor::nn::{VarBuilder, var_builder::GgufTensors};
 use inference_tensor::quantized::{GgmlDType, QTensor, gguf_file};
 use inference_tensor::{DType, Device, Result, Tensor, bail};
 
@@ -129,7 +129,7 @@ pub fn read_gguf<R: Read + Seek>(
     }
     Ok((
         config,
-        VarBuilder::from_tensors(tensors, DType::F32, device),
+        VarBuilder::from_backend(Box::new(GgufTensors(tensors)), DType::F32, device.clone()),
     ))
 }
 

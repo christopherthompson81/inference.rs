@@ -8,7 +8,7 @@ use inference_tensor::nn::{LayerNorm, Linear, Module};
 use inference_tensor::{DType, Result, Tensor};
 
 use crate::{
-    attention::{AttentionMask, Sdpa, SdpaParams},
+    attention::{AttentionMask, FlashParams, Sdpa, SdpaParams},
     layers,
     utils::unvarbuilder::UnVarBuilder,
 };
@@ -121,7 +121,14 @@ impl Siglip2Attn {
             chunk: None,
         };
         let attn = Sdpa
-            .run_attention(&q, &k, &v, &AttentionMask::None, None, &params)?
+            .run_attention(
+                &q,
+                &k,
+                &v,
+                &AttentionMask::None,
+                Some(&FlashParams::empty(false)),
+                &params,
+            )?
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, s, self.num_heads * self.head_dim))?;

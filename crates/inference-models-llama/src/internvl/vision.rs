@@ -10,7 +10,7 @@ use inference_tensor::nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, Module};
 use inference_tensor::{D, Result, Tensor};
 
 use crate::{
-    attention::{AttentionMask, Sdpa, SdpaParams},
+    attention::{AttentionMask, FlashParams, Sdpa, SdpaParams},
     layers::{self, RmsNorm},
     utils::unvarbuilder::UnVarBuilder,
 };
@@ -114,7 +114,14 @@ impl InternVitAttn {
             chunk: None,
         };
         let attn = Sdpa
-            .run_attention(&q, &k, &v, &AttentionMask::None, None, &params)?
+            .run_attention(
+                &q,
+                &k,
+                &v,
+                &AttentionMask::None,
+                Some(&FlashParams::empty(false)),
+                &params,
+            )?
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, s, h))?;

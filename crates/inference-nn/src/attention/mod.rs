@@ -846,8 +846,7 @@ impl Sdpa {
                         let context_layer = cublaslt.batch_matmul(
                             &v_flat.t()?.contiguous()?,
                             &attention_scores,
-                            // the output reuses q's buffer when it has q's shape (MLA's values are narrower)
-                            (head_dim == v_head_dim).then_some(&q_flat),
+                            None,
                             None,
                             None,
                             None,
@@ -1075,6 +1074,7 @@ mod tests {
         [
             bidirectional_attention_at_padded_head_dims_runs_on_cuda_and_matches_the_cpu,
             causal_flash_masks_f32_on_cuda,
+            eager_queries_past_their_buffers_start_on_cuda_match_the_cpu,
             custom_masks_at_unaligned_key_lengths_match_the_cpu,
             custom_masks_on_cuda_run_fattn_and_match_the_cpu,
             head_512_maskless_on_cuda_runs_fattn_and_matches_the_cpu,
@@ -1549,6 +1549,50 @@ mod tests {
         // f32 never takes the flash kernels, so its eager path has to build the causal and window mask
         causal_flash_case(&dev, None)?;
         causal_flash_case(&dev, Some(3))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn eager_queries_past_their_buffers_start_on_cuda_match_the_cpu() -> CandleResult<()> {
+        crate::skip_without_cuda!();
+        let dev = Device::new_cuda(0)?;
+        inference_quant::cublaslt::maybe_init_cublas_lt_wrapper(dev.clone());
+        let (heads, head_dim, held, queries) = (2usize, 8usize, 5usize, 3usize);
+        let states = Tensor::randn(0f32, 1f32, (1, heads, held, head_dim), &Device::Cpu)?;
+        let k = Tensor::randn(0f32, 1f32, (1, heads, held, head_dim), &Device::Cpu)?;
+        let v = Tensor::randn(0f32, 1f32, (1, heads, held, head_dim), &Device::Cpu)?;
+        let run = |device: &Device, heads: usize| -> CandleResult<(Tensor, Tensor)> {
+            let held_queries = states
+                .narrow(1, 0, heads)?
+                .contiguous()?
+                .to_device(device)?;
+            let q = held_queries.narrow(2, held - queries, queries)?;
+            let out = Sdpa.run_attention_noflash(
+                &q,
+                &k.narrow(1, 0, heads)?.contiguous()?.to_device(device)?,
+                &v.narrow(1, 0, heads)?.contiguous()?.to_device(device)?,
+                None,
+                &SdpaParams {
+                    n_kv_groups: 1,
+                    softcap: None,
+                    softmax_scale: 1.0 / (head_dim as f32).sqrt(),
+                    sliding_window: None,
+                    sinks: None,
+                    chunk: None,
+                },
+                false,
+            )?;
+            Ok((
+                out.to_device(&Device::Cpu)?,
+                held_queries.to_device(&Device::Cpu)?,
+            ))
+        };
+        // one head keeps the narrowed queries contiguous, at an offset into their buffer
+        for heads in [1, heads] {
+            let (out, held_after) = run(&dev, heads)?;
+            assert_close(&out, &run(&Device::Cpu, heads)?.0)?;
+            assert_close(&held_after, &states.narrow(1, 0, heads)?)?;
+        }
+        Ok(())
     }
 
     #[cfg(any(

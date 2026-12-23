@@ -42,10 +42,11 @@ impl Layout {
         }
     }
 
+    // llama-quantize loses the leading ones
     fn to_native(self, gguf: &[usize]) -> Vec<usize> {
         match (self, gguf) {
-            (Self::ConvBias, [1, c, 1, 1]) => vec![*c],
-            (Self::Depthwise, [1, 1, c, k]) => vec![*c, 1, *k],
+            (Self::ConvBias, [1, c, 1, 1] | [c, 1, 1]) => vec![*c],
+            (Self::Depthwise, [1, 1, c, k] | [c, k]) => vec![*c, 1, *k],
             (Self::Pointwise, [o, i]) => vec![*o, *i, 1],
             _ => gguf.to_vec(),
         }
@@ -502,6 +503,9 @@ mod tests {
         ] {
             assert_eq!(layout.to_gguf(&native), gguf, "{layout:?}");
             assert_eq!(layout.to_native(&gguf), native, "{layout:?}");
+            let requantized = gguf.into_iter().skip_while(|&dim| dim == 1);
+            let requantized = requantized.collect::<Vec<_>>();
+            assert_eq!(layout.to_native(&requantized), native, "{layout:?}");
         }
     }
 }

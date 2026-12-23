@@ -615,10 +615,10 @@ const DSA_METADATA: &[&str] = &[
 const DSA_TENSORS: &[&str] = &[
     ".attn_k_b.",
     ".attn_v_b.",
-    ".indexer_k_norm.",
-    ".indexer_proj.",
-    ".indexer_attn_k.",
-    ".indexer_attn_q_b.",
+    ".indexer.k_norm.",
+    ".indexer.proj.",
+    ".indexer.attn_k.",
+    ".indexer.attn_q_b.",
 ];
 const DEEPSEEK4_METADATA: &[&str] = &[
     "{arch}.attention.q_lora_rank",

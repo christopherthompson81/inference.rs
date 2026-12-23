@@ -13,7 +13,7 @@ use super::{
 const ARCH: &str = "deepseek4";
 const EXPERT_GATING_SOFTMAX: u32 = 1;
 const EXPERT_GATING_SIGMOID: u32 = 2;
-const EXPERT_GATING_SQRTSOFTPLUS: u32 = 5;
+const EXPERT_GATING_SQRTSOFTPLUS: u32 = 4;
 const QUANTIZATION_VERSION: u32 = 2;
 
 fn key(suffix: &str) -> String {
@@ -927,7 +927,7 @@ fn emit_layer(
                 tensors,
                 checkpoint,
                 &bias_src,
-                format!("{gp}.ffn_exp_probs_b.bias"),
+                format!("{gp}.exp_probs_b.bias"),
                 true,
             )?;
         }
@@ -937,7 +937,7 @@ fn emit_layer(
                 tensors,
                 checkpoint,
                 &bias_vl_src,
-                format!("{gp}.ffn_exp_probs_b_vl.bias"),
+                format!("{gp}.exp_probs_b_vl.bias"),
                 true,
             )?;
         }

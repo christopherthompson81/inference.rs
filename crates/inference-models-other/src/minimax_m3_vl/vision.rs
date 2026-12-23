@@ -4,7 +4,7 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use inference_nn::{
-    attention::{AttentionMask, SdpaParams},
+    attention::{AttentionMask, FlashParams, SdpaParams},
     layers::{Sdpa, contains_tensor_or_weight_source, layer_norm, linear},
     utils::unvarbuilder::UnVarBuilder,
 };
@@ -96,7 +96,14 @@ impl VisionAttention {
             .contiguous()?;
         let q = Self::apply_3d_rope(&q, cos_half, sin_half)?;
         let k = Self::apply_3d_rope(&k, cos_half, sin_half)?;
-        let y = Sdpa.run_attention(&q, &k, &v, &AttentionMask::None, None, &self.sdpa_params)?;
+        let y = Sdpa.run_attention(
+            &q,
+            &k,
+            &v,
+            &AttentionMask::None,
+            Some(&FlashParams::empty(false)),
+            &self.sdpa_params,
+        )?;
         let y = y
             .transpose(1, 2)?
             .contiguous()?

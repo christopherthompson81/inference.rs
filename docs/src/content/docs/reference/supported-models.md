@@ -47,7 +47,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Glm4ForCausalLM` | GLM-4 | <details><summary><code>zai-org/GLM-4-32B-0414</code></summary><code>inference run -m zai-org/GLM-4-32B-0414</code></details> |
 | `Glm4MoeLiteForCausalLM` | GLM-4.7-Flash | <details><summary><code>zai-org/GLM-4.7-Flash</code></summary><code>inference run -m zai-org/GLM-4.7-Flash</code></details> |
 | `Glm4MoeForCausalLM` | GLM-4.7 | <details><summary><code>zai-org/GLM-4.7</code></summary><code>inference run -m zai-org/GLM-4.7</code></details> |
-| `GlmMoeDsaForCausalLM` | GLM-5 | <details><summary><code>zai-org/GLM-5</code> (GLM-5), <code>zai-org/GLM-5.2</code> (GLM-5.2)</summary><code>inference run -m zai-org/GLM-5</code><br><code>inference run -m zai-org/GLM-5.2</code></details> |
+| `GlmMoeDsaForCausalLM` | GLM-5 | <details><summary><code>zai-org/GLM-5</code> (GLM-5), <code>zai-org/GLM-5.3</code> (GLM-5.3)</summary><code>inference run -m zai-org/GLM-5</code><br><code>inference run -m zai-org/GLM-5.3</code></details> |
 | `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | <details><summary><code>zai-org/GLM-5.3-Flash</code></summary><code>inference run -m zai-org/GLM-5.3-Flash</code></details> |
 | `Dots1ForCausalLM` | dots.llm1 | <details><summary><code>dots-studio/dots.llm1.inst</code></summary><code>inference run -m dots-studio/dots.llm1.inst</code></details> |
 | `Qwen3MoeForCausalLM` | Qwen3 MoE | <details><summary><code>Qwen/Qwen3-30B-A3B</code></summary><code>inference run -m Qwen/Qwen3-30B-A3B</code></details> |
@@ -91,6 +91,8 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `ExaoneMoeForCausalLM` | K-EXAONE | <details><summary><code>LGAI-EXAONE/K-EXAONE-236B-A23B</code></summary><code>inference run -m LGAI-EXAONE/K-EXAONE-236B-A23B</code></details> |
 | `Exaone4ForCausalLM` | EXAONE 4.0 | <details><summary><code>LGAI-EXAONE/EXAONE-4.0-1.2B</code></summary><code>inference run -m LGAI-EXAONE/EXAONE-4.0-1.2B</code></details> |
 | `MiniMaxText01ForCausalLM` | MiniMax-Text-01, MiniMax-M1 | <details><summary><code>MiniMaxAI/MiniMax-M1-40k</code></summary><code>inference run -m MiniMaxAI/MiniMax-M1-40k</code></details> |
+| `MiniMaxM2ForCausalLM` | MiniMax-M2 | <details><summary><code>MiniMaxAI/MiniMax-M2.5</code></summary><code>inference run -m MiniMaxAI/MiniMax-M2.5</code></details> |
+| `MiniMaxM3SparseForCausalLM` | MiniMax-M3 | <details><summary><code>MiniMaxAI/MiniMax-M3</code></summary><code>inference run -m MiniMaxAI/MiniMax-M3</code></details> |
 | `CohereForCausalLM` | Command R | <details><summary><code>CohereLabs/c4ai-command-r-v01</code></summary><code>inference run -m CohereLabs/c4ai-command-r-v01</code></details> |
 | `Cohere2ForCausalLM` | Command R7B, Command A | <details><summary><code>CohereLabs/c4ai-command-r7b-12-2024</code> (R7B), <code>CohereLabs/c4ai-command-a-03-2025</code> (Command A)</summary><code>inference run -m CohereLabs/c4ai-command-r7b-12-2024</code><br><code>inference run -m CohereLabs/c4ai-command-a-03-2025</code></details> |
 | `Cohere2MoeForCausalLM` | Cohere2 MoE, North-Mini-Code, Command A Plus | <details><summary><code>CohereLabs/North-Mini-Code-1.0</code> (North-Mini-Code), <code>CohereLabs/command-a-plus-05-2026-bf16</code> (Command A Plus)</summary><code>inference run -m CohereLabs/North-Mini-Code-1.0</code><br><code>inference run -m CohereLabs/command-a-plus-05-2026-bf16</code></details> |
@@ -165,6 +167,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Glm4vMoeForConditionalGeneration` | GLM-4.5V, GLM-4.6V | <details><summary><code>zai-org/GLM-4.5V</code> (4.5V), <code>zai-org/GLM-4.6V</code> (4.6V)</summary><code>inference run -m zai-org/GLM-4.5V</code><br><code>inference run -m zai-org/GLM-4.6V</code></details> |
 | `Glm5vForConditionalGeneration` | GLM-5V | <details><summary><code>baseten/GLM-5.2-Vision-FP8</code></summary><code>inference run -m baseten/GLM-5.2-Vision-FP8</code></details> |
 | `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | <details><summary><code>zai-org/GLM-5.3-Flash</code></summary><code>inference run -m zai-org/GLM-5.3-Flash</code></details> |
+| `MiniMaxM3SparseForConditionalGeneration` | MiniMax-M3 | <details><summary><code>MiniMaxAI/MiniMax-M3</code></summary><code>inference run -m MiniMaxAI/MiniMax-M3</code></details> |
 
 ## Image generation
 

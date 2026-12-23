@@ -78,8 +78,6 @@ impl SupportedArch for NormalLoaderType {
                 | Self::Maple
                 | Self::T5
                 | Self::DeepSeekV4
-                | Self::MinimaxM2
-                | Self::MinimaxM3
         )
     }
 
@@ -228,7 +226,7 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[
                     ex!("zai-org/GLM-5", "GLM-5"),
-                    ex!("zai-org/GLM-5.2", "GLM-5.2"),
+                    ex!("zai-org/GLM-5.3", "GLM-5.3"),
                 ],
             },
             Self::Glm5Next => ArchMetadata {
@@ -708,7 +706,6 @@ impl SupportedArch for MultimodalLoaderType {
                 | Self::HunYuanVL
                 | Self::DeepSeekV4Vl
                 | Self::KimiK25
-                | Self::MinimaxM3Vl
         )
     }
 

@@ -2250,6 +2250,9 @@ impl CheckpointExpertLoad<'_> {
                 )
             }
             None => {
+                for vb in &builders {
+                    crate::fp8_config::reject_excluded_scale(self.config, vb)?;
+                }
                 let weights = builders
                     .iter()
                     .map(|vb| vb.get((out_dim, in_dim), "weight"))
@@ -2342,20 +2345,6 @@ impl PreQuantizedExperts {
                 crate::exl3::experts_b(e, h, i, gate_name, &experts_vb)?,
                 crate::exl3::experts_b(e, h, i, up_name, &experts_vb)?,
                 crate::exl3::experts_b(e, i, h, down_name, &experts_vb)?,
-            )
-        } else if matches!(
-            quantization_config,
-            Some(QuantizedConfig::ModelOpt { .. } | QuantizedConfig::CompressedTensors { .. })
-        ) {
-            let loader = CheckpointExpertLoad {
-                config: quantization_config.as_ref().unwrap(),
-                experts_vb: &experts_vb,
-                num_experts,
-            };
-            (
-                loader.projection(hidden_size, moe_intermediate_size, gate_name)?,
-                loader.projection(hidden_size, moe_intermediate_size, up_name)?,
-                loader.projection(moe_intermediate_size, hidden_size, down_name)?,
             )
         } else if is_stacked_format
             && matches!(&quantization_config, Some(QuantizedConfig::Fp8 { .. }))
@@ -2518,128 +2507,24 @@ impl PreQuantizedExperts {
             )?;
 
             (fused_gate_proj, fused_up_proj, fused_down_proj)
-        } else if matches!(&quantization_config, Some(QuantizedConfig::Fp8 { .. })) {
-            // Per-expert format with FP8 quantization
-            // Keep weights as FP8 using BlockwiseFP8 to leverage native FP8 GEMM in gather_forward
-            let (weight_block_size, activation_scheme) = match quantization_config {
-                Some(QuantizedConfig::Fp8 {
-                    weight_block_size,
-                    activation_scheme,
-                    ..
-                }) => (weight_block_size.clone(), *activation_scheme),
-                _ => unreachable!(),
+        } else if matches!(
+            quantization_config,
+            Some(
+                QuantizedConfig::Fp8 { .. }
+                    | QuantizedConfig::ModelOpt { .. }
+                    | QuantizedConfig::CompressedTensors { .. }
+            )
+        ) {
+            let loader = CheckpointExpertLoad {
+                config: quantization_config.as_ref().unwrap(),
+                experts_vb: &experts_vb,
+                num_experts,
             };
-
-            let Some(weight_block_size) = weight_block_size else {
-                inference_tensor::bail!(
-                    "Blockwise FP8 for per-expert format requires weight_block_size to be set."
-                )
-            };
-            if weight_block_size.len() != 2 {
-                inference_tensor::bail!(
-                    "Expected weight_block_size to have length 2, got {weight_block_size:?}"
-                );
-            }
-
-            let mut gate_fp8_vec = Vec::new();
-            let mut gate_scale_vec = Vec::new();
-            let mut up_fp8_vec = Vec::new();
-            let mut up_scale_vec = Vec::new();
-            let mut down_fp8_vec = Vec::new();
-            let mut down_scale_vec = Vec::new();
-
-            for i in 0..num_experts {
-                let expert_vb = experts_vb.pp(i);
-
-                // Load FP8 weights and scales for each projection
-                let gate_fp8 = expert_vb.get_with_hints_dtype(
-                    (moe_intermediate_size, hidden_size),
-                    "gate_proj.weight",
-                    Default::default(),
-                    inference_tensor::DType::F8E4M3,
-                )?;
-                let gate_scale = expert_vb.get_with_hints_dtype(
-                    (
-                        moe_intermediate_size.div_ceil(weight_block_size[0]),
-                        hidden_size.div_ceil(weight_block_size[1]),
-                    ),
-                    "gate_proj.weight_scale_inv",
-                    Default::default(),
-                    inference_tensor::DType::F32,
-                )?;
-
-                let up_fp8 = expert_vb.get_with_hints_dtype(
-                    (moe_intermediate_size, hidden_size),
-                    "up_proj.weight",
-                    Default::default(),
-                    inference_tensor::DType::F8E4M3,
-                )?;
-                let up_scale = expert_vb.get_with_hints_dtype(
-                    (
-                        moe_intermediate_size.div_ceil(weight_block_size[0]),
-                        hidden_size.div_ceil(weight_block_size[1]),
-                    ),
-                    "up_proj.weight_scale_inv",
-                    Default::default(),
-                    inference_tensor::DType::F32,
-                )?;
-
-                let down_fp8 = expert_vb.get_with_hints_dtype(
-                    (hidden_size, moe_intermediate_size),
-                    "down_proj.weight",
-                    Default::default(),
-                    inference_tensor::DType::F8E4M3,
-                )?;
-                let down_scale = expert_vb.get_with_hints_dtype(
-                    (
-                        hidden_size.div_ceil(weight_block_size[0]),
-                        moe_intermediate_size.div_ceil(weight_block_size[1]),
-                    ),
-                    "down_proj.weight_scale_inv",
-                    Default::default(),
-                    inference_tensor::DType::F32,
-                )?;
-
-                gate_fp8_vec.push(gate_fp8);
-                gate_scale_vec.push(gate_scale);
-                up_fp8_vec.push(up_fp8);
-                up_scale_vec.push(up_scale);
-                down_fp8_vec.push(down_fp8);
-                down_scale_vec.push(down_scale);
-            }
-
-            // Stack into [num_experts, N, K]
-            let gate_fp8 = Tensor::stack(&gate_fp8_vec, 0)?;
-            let gate_scale = Tensor::stack(&gate_scale_vec, 0)?;
-            let up_fp8 = Tensor::stack(&up_fp8_vec, 0)?;
-            let up_scale = Tensor::stack(&up_scale_vec, 0)?;
-            let down_fp8 = Tensor::stack(&down_fp8_vec, 0)?;
-            let down_scale = Tensor::stack(&down_scale_vec, 0)?;
-
-            // Create BlockwiseFP8Linear for each projection
-            let fused_gate_proj = blockwise_fp8_moe(
-                gate_fp8,
-                gate_scale,
-                weight_block_size.clone(),
-                activation_scheme,
-                vb.dtype(),
-            )?;
-            let fused_up_proj = blockwise_fp8_moe(
-                up_fp8,
-                up_scale,
-                weight_block_size.clone(),
-                activation_scheme,
-                vb.dtype(),
-            )?;
-            let fused_down_proj = blockwise_fp8_moe(
-                down_fp8,
-                down_scale,
-                weight_block_size,
-                activation_scheme,
-                vb.dtype(),
-            )?;
-
-            (fused_gate_proj, fused_up_proj, fused_down_proj)
+            (
+                loader.projection(hidden_size, moe_intermediate_size, gate_name)?,
+                loader.projection(hidden_size, moe_intermediate_size, up_name)?,
+                loader.projection(moe_intermediate_size, hidden_size, down_name)?,
+            )
         } else {
             inference_tensor::bail!(
                 "PreQuantizedExperts loads pre-quantized expert formats only (AFQ, blockwise FP8, NVFP4, MXFP4, EXL3)."
@@ -2987,6 +2872,76 @@ mod tests {
             assert_eq!(values.len(), INPUT / WORLD_SIZE);
             assert!(values.iter().all(|value| *value == expected));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_fp8_experts_load_under_the_given_names() -> inference_tensor::Result<()> {
+        const HIDDEN: usize = 8;
+        const INTERMEDIATE: usize = 4;
+        const EXPERTS: usize = 2;
+        let config = |excluded: &[&str]| {
+            serde_json::from_value::<QuantizedConfig>(serde_json::json!({
+                "quant_method": "fp8",
+                "fmt": "float8_e4m3fn",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [4, 4],
+                "modules_to_not_convert": excluded
+            }))
+            .map_err(inference_tensor::Error::msg)
+        };
+        let mut tensors = HashMap::new();
+        for expert in 0..EXPERTS {
+            for (name, rows, cols, value) in [
+                ("w1", INTERMEDIATE, HIDDEN, 1f32),
+                ("w2", HIDDEN, INTERMEDIATE, 2.),
+                ("w3", INTERMEDIATE, HIDDEN, 3.),
+            ] {
+                let prefix = format!("moe.experts.{expert}.{name}");
+                tensors.insert(
+                    format!("{prefix}.weight"),
+                    Tensor::ones((rows, cols), DType::F8E4M3, &Device::Cpu)?,
+                );
+                tensors.insert(
+                    format!("{prefix}.weight_scale_inv"),
+                    Tensor::full(
+                        value + 10. * expert as f32,
+                        (rows / 4, cols / 4),
+                        &Device::Cpu,
+                    )?,
+                );
+            }
+        }
+        let vb = ShardedSafeTensors::wrap(tensors, DType::F32, Device::Cpu).pp("moe");
+        let load = |config| {
+            super::PreQuantizedExperts::new_with_names(
+                HIDDEN,
+                INTERMEDIATE,
+                EXPERTS,
+                &Some(config),
+                ["w1", "w3", "w2"],
+                vb.clone(),
+            )
+        };
+        let experts = load(config(&["lm_head"])?)?;
+        for (projection, dims, value) in [
+            (&experts.fused_gate_proj, [2, 4, 8], 1f32),
+            (&experts.fused_up_proj, [2, 4, 8], 3.),
+            (&experts.fused_down_proj, [2, 8, 4], 2.),
+        ] {
+            let weight = projection.dequantize_w()?;
+            assert_eq!(weight.dims(), dims);
+            for (rows, expected) in weight.to_vec3::<f32>()?.iter().zip([value, value + 10.]) {
+                assert!(rows.iter().flatten().all(|w| *w == expected));
+            }
+        }
+
+        let error = load(config(&["moe.experts.0.w3", "moe.experts.1.w3"])?).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unexpectedly has a weight scale")
+        );
         Ok(())
     }
 

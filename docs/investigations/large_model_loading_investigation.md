@@ -1,0 +1,338 @@
+# Loading large models
+
+What stops the models too big to run here from loading, each proven on a tiny model of the same architecture.
+
+# MiniMax-M3 and the encoders' attention (#557)
+
+## Run 1 - 2026-12-23 07:47
+
+Question: `Sdpa::run_attention` with no mask and no flash params means causal on CUDA (`causal = seq_len > 1` in
+`backends/flash.rs`) and bidirectional on the CPU. Which encoders in the model crates pass neither, and does it show?
+
+Command: a script over every `run_attention` call in the model crates, then `encoder_attention_tiny` (each encoder on
+random weights, head size 64 so the CUDA kernels take it, CPU against CUDA):
+`scripts/local_ci.sh --cuda --filter='test(/^encoder_attention_tiny::/)'`
+
+Finding: 12 encoders pass neither: the 7 reported besides M3's, and also `hunyuan_vl`, `mimo_v2` audio and vision, and
+`step3p5` (Step 3.7). All 11 in the test were wrong on CUDA, by the largest difference over the largest value:
+
+| encoder | before | with `FlashParams::empty(false)` |
+| --- | --- | --- |
+| internvl | 0.272 | 1.39e-4 |
+| hunyuan_vl | 0.400 | 1.47e-4 |
+| mimo_v2 vision | 0.431 | 2.02e-4 |
+| mimo_v2 audio | 0.826 | 3.14e-7 |
+| step3p5 | 0.447 | 1.85e-4 |
+| phi4_vision | 0.476 | 1.84e-4 |
+| dots ocr | 0.515 | 1.95e-4 |
+| minicpm_v | 0.233 | 1.54e-4 |
+| lfm2_bidirectional | 0.683 | 3.07e-4 |
+| embedding_gemma2 | 0.956 | 4.55e-4 |
+| lfm2_audio encoder | 1.60 | 8.21e-4 |
+
+The Voxtral encoder is causal by design, and `minimax_m3.rs` passes neither only for a single query, so both stay.
+
+Implication: M3's own test missed it because its head size (16) is none a flash kernel is built for, so CUDA fell back
+to the eager path. An encoder test needs a head size of 64 or 80. This test compares our CPU path with
+our CUDA path; only M3's tower is also compared with transformers here.
+
+## Run 2 - 2026-12-23 07:52
+
+Question: does the M3 tower agree with transformers at the published head size (80), on CPU and CUDA?
+
+Command: `INFERENCE_UPDATE_TRANSFORMERS_GOLDENS=1` once for the golden, then
+`scripts/local_ci.sh --cuda --filter='test(/^minimax_m3_vl_tiny::/)'`
+
+Finding: largest difference of the tower's output, image 1.7e-7 (CPU) and 2.3e-5 (CUDA), video 1.9e-7 and 1.7e-5. With
+the old `vision.rs` the image tower is off by 5.6e-2 on CUDA and the CPU still agrees.
+
+## Run 3 - 2026-12-23 07:59
+
+Question: which published preprocessor files does our parser refuse, and what happens then?
+
+Command: a script reading `preprocessor_config.json` and `processor_config.json` of about 150 published repositories
+against the fields' types; the M3 tests with the old parser.
+
+Finding: M3 and MiniMax-VL-01 write `size` as a list, InternVL 2 to 3 and OpenAI's CLIP write `size` and `crop_size` as
+one integer, Pixtral 12B writes `patch_size` as `{height, width}`. None of these parse, and the caller unwraps: M3's
+load panicked at `pipeline/multimodal.rs:362`. A `processor_config.json` that did not parse was replaced by defaults with a warning.
+
+M3's `[672, 672]` is not a bound: the published `smart_resize` works between 3136 and 451584 pixels and does not read
+`size`. It also rounds half to even (Python's `round`), where ours rounded half up: 70x70 is 56x56, ours gave 84x84.
+
+Implication: the parser takes all these forms, an unreadable file is an error that names it, and M3 keeps its own bounds.
+
+# GLM-5 and MiniMax-M2 in blockwise FP8 (#555, #557)
+
+Every test command is `scripts/local_ci.sh --tests [--cuda] --filter='<expression>'`; only the expression is given.
+Differences are the largest over all prompt positions' logits, then over the whole vocabulary's log-probabilities at
+five cached greedy decode steps.
+
+## Run 4 - 2026-12-23 07:44
+
+Question: what do the published files name, and which modules have no scale?
+
+Command: a script fetching `config.json`, the index and the safetensors headers (HTTP ranges, no weights).
+
+Finding:
+
+- GLM-5, 5.1, 5.3 and 5.2-Vision in FP8: `self_attn.indexer.weights_proj.weight` is BF16 without a scale, the only
+  unquantized module the config does not exclude by its own name. The config lists one `self_attn.indexers_proj` for each layer
+  that has it (79 layers in 5 and 5.1, 22 in the others). No F8 weight lacks a scale. GLM-5.2-FP8's headers failed to
+  download; its config and index agree with the others.
+- MiniMax M2, M2.5 and M2.7 share one layout: `block_sparse_moe.experts.N.{w1,w2,w3}` in F8_E4M3 with an F32
+  `weight_scale_inv` per 128x128 block. w1 and w3 are [1536, 3072], w2 is [3072, 1536]. transformers maps w1 to gate,
+  w3 to up and w2 to down, as our `ExpertProjNames::MIXTRAL` does.
+- transformers dequantizes FP8 on this GPU, and its dequantizer refuses a last block that is not full (GLM's
+  `kv_a_proj_with_mqa`, 576 rows).
+
+Implication: neither fix depends on the size of the model. The reference script dequantizes the same file to F32 itself
+and loads it in transformers under the published names.
+
+## Run 5 - 2026-12-23 07:50
+
+Question: does a tiny M2 with the published names fail?
+
+Command: `test(/^minimax_m2_tiny::minimax_m2_fp8/)`
+
+Finding: `cannot find tensor model.layers.0.block_sparse_moe.experts.0.gate_proj.weight`. transformers loads the file.
+
+Implication: the per-expert FP8 branch ignored the names it was given. The loader that ModelOpt and compressed-tensors
+experts use reads them and also covers block FP8, so the branch is removed instead of repaired. The names other branches hardcode
+(AFQ `switch_mlp`, stacked FP8 and MXFP4) belong to stacked layouts, not to per-expert ones.
+
+## Run 6 - 2026-12-23 07:51
+
+Question: does it agree now?
+
+Command: as Run 5, then with `INFERENCE_RS_CPU_KV_F32=1`
+
+Finding: 2.6e-3 (prompt) and 4.1e-3 (decode) on the CPU, over the 2e-3 allowed. With an F32 K/V cache 5.2e-6 and 3.8e-6.
+
+Implication: the rest was the CPU's F16 cache, not FP8. The test sets the F32 cache and allows 1e-4.
+
+## Run 7 - 2026-12-23 07:55
+
+Question: does a tiny GLM with the published exclusions fail? The prompt has 12 tokens and `index_topk` is 6, so sparse
+attention starts inside the prompt.
+
+Command: `test(/^glm_moe_dsa_tiny::glm_moe_dsa_fp8/)`, before the fix and after
+
+Finding: before, `missing FP8 weight scale at prefix model.layers.0.self_attn.indexer.weights_proj`. After, 1.1e-5 and
+9.5e-6 on the CPU, eager and paged.
+
+Implication: GLM's config reads `.self_attn.indexers_proj` as `.self_attn.indexer.weights_proj`. Taking any weight
+without a scale as unquantized was rejected: it would load a damaged checkpoint.
+
+## Run 8 - 2026-12-23 07:57
+
+Question: does CUDA (RTX 3090) agree?
+
+Command: `test(/^(minimax_m2|glm_moe_dsa)_tiny::.*_fp8/)` with `--cuda`
+
+Finding: GLM failed the first tolerance (5e-2). The prompt and decode differences:
+
+| model | F32 eager | F32 paged | BF16 paged |
+| --- | --- | --- | --- |
+| MiniMax-M2 | 3.3e-2, 3.5e-2 | 3.3e-2, 3.5e-2 | 4.1e-2, 4.0e-2 |
+| GLM | 8.6e-2, 1.07e-1 | 6.8e-2, 6.6e-2 | 8.8e-2, 8.6e-2 |
+
+To find out whether that is rounding or a fault, transformers' F32 model was run with the input and output of its
+quantized linears rounded to BF16, as our CUDA FP8 kernels compute: 3.1e-2, 3.2e-2 for M2 and 8.6420e-2, 1.07367e-1 for GLM, where
+ours is 8.6420e-2, 1.07367e-1.
+
+Implication: it is the kernels' BF16 rounding. The CUDA tolerances are 5e-2 (F32) and 1e-1 (BF16) for M2 and 1.5e-1 for
+GLM. A wrong model is off by 2.6 or more (Run 9), except for a small error in a scale, which only the CPU test sees.
+
+## Run 9 - 2026-12-23 08:02
+
+Question: do the tests notice a wrong checkpoint or a wrong loader?
+
+Command: a temporary test that edits the tiny checkpoint (CPU); then (08:07) temporary edits of the loader
+
+Finding:
+
+| change | result |
+| --- | --- |
+| M2 w1 and w3 swapped | off by 3.4, other tokens |
+| M2 w1 and w2 swapped | shape error at load |
+| M2 one scale block of one expert 5% larger | off by 5.1e-2, fails on the CPU |
+| GLM gate and up swapped | off by 4.0, other tokens |
+| GLM `weights_proj` of layer 2 zeroed | off by 2.7, other tokens |
+| GLM `weights_proj` of layer 1 negated | off by 4.3, other tokens |
+| no scale for `indexer.wk`, a shared expert, `q_proj`, expert 1 or 3 | error at load naming the module |
+| no scale for expert 0's gate, or for any expert | loads; each request fails |
+| a scale for the excluded `weights_proj` | error at load |
+| loader: gate_proj, up_proj, down_proj hardcoded | M2 test and the unit test fail |
+| loader: gate and up swapped | both parity tests and the unit test fail |
+| loader: no scale means unquantized | the missing-scale tests fail |
+
+Implication: `experts_are_prequantized` looks only at expert 0's gate, so a scale missing there is found late. That was
+so before; no published file has it.
+
+## Run 10 - 2026-12-23 08:03
+
+Question: what would a GPU that also quantizes the activations (compute capability 8.9 and up) give? The releases ask for it.
+
+Command: transformers' F32 model with E4M3 activations per token and 128 columns before each quantized linear
+
+Finding: up to 3.1 (M2) and 4.7 (GLM) from the F32 reference; GLM picks other tokens.
+
+Implication: random weights make this too large to compare, so the BF16 case is skipped on such a GPU. FP8 activations
+are not checked here.
+
+## Run 11 - 2026-12-23 08:09
+
+Question: does the MTP layer, which the published files include, draft from the FP8 checkpoint?
+
+Command: a temporary test, MTP with 2 drafts, on the CPU and CUDA, then CUDA with one line changed
+
+Finding: the CPU gives the same tokens as without MTP. On CUDA the load works and every request fails, F32 and BF16:
+`c start offset must be 0`. The cuBLASLt attention path (`crates/inference-nn/src/attention/mod.rs`) lends q's buffer to
+the output when q and v have the same head size, but cuBLASLt takes no buffer with an offset. The existing
+unquantized MTP test passes on CUDA. Lending it only when `q_flat.layout().start_offset() == 0` gives the same tokens as without MTP.
+
+Implication: not an FP8 or loading fault, and left as it is. The published GLM has equal head sizes too (256), but
+whether the full model takes this path was not checked.
+
+# DeepSeek V3.2, V4 and GLM-5 GGUFs (#549, #550)
+
+`scripts/llama_cpp_tiny_reference.py` builds a tiny checkpoint per architecture with the published config fields, tensor
+names and dtypes, converts it with llama.cpp's converter and records llama.cpp's CPU logits (llama.cpp at 6e5718293). The
+test is `crates/inference/tests/integration/llama_cpp_gguf_tiny.rs`.
+
+## Run 12 - 2026-12-23 07:56
+
+Question: which names do published files use?
+
+Command: the headers of a DeepSeek V3.2, a GLM-5, a GLM-5.2 and a DeepSeek V4 Flash GGUF, by HTTP range
+
+Finding: `blk.N.indexer.{k_norm,proj,attn_k,attn_q_b}` and `blk.N.exp_probs_b.bias` in all of them; V4 has
+`tokenizer.ggml.pre = joyai-llm` and `expert_gating_func = 4`. The metadata keys are those we read.
+
+Implication: our tables and converter are wrong, the metadata keys are right.
+
+## Run 13 - 2026-12-23 08:09
+
+Question: do we load what llama.cpp's converter writes?
+
+Command: `scripts/local_ci.sh --tests --cuda --filter='test(/^llama_cpp_gguf_tiny::/)'`
+
+Finding: no. V3.2 and GLM: `missing a tensor matching .indexer_k_norm.`; V4: ``pre-tokenizer `joyai-llm` is not
+supported``. With only the pre-tokenizer fixed V4 stops at `cannot find tensor ...mlp.gate.e_score_correction_bias`.
+With all names fixed the files load, but the prompt logits are off by 2.2 (V3.2), 1.1 (GLM) and 0.10 (V4).
+
+Implication: names fixed; the logits need a third engine.
+
+## Run 14 - 2026-12-23 08:12
+
+Question: who is wrong in V3.2 and GLM, llama.cpp or us?
+
+Command: the same checkpoint in transformers and llama.cpp, then the tokens each one's indexer picked
+
+Finding: transformers and llama.cpp differ too, by up to 2.9 and 4.8, and only when the top-k drops tokens. Two causes,
+both of the tiny model:
+- llama.cpp rounds the activations a BF16 weight multiplies to BF16 (1e-2 on every row; 1e-3 with F32 weights).
+- With 2 indexer heads the ReLU leaves many tokens with a score of exactly 0, and the engines break the tie differently.
+  With 8 heads V3.2 agrees to 2.5e-3; with 16 V3.2 agrees to 3.5e-3 and GLM to 2.9e-3.
+
+Suspected and ruled out: llama.cpp's shared `get_rope_params_indexer` is half-split where GLM's config asks for interleaved,
+but `src/models/glm-dsa.cpp` overrides it.
+
+Implication: neither engine is wrong. 8 heads, and the reference logits come from F32 weights. Ours then agrees: V3.2
+2.2e-3, GLM 3.2e-3 at most, on the CPU and CUDA, with and without paged attention.
+
+## Run 15 - 2026-12-23 08:13
+
+Question: V4 is off by 2.1 with the same settings. Is that our model?
+
+Command: transformers, llama.cpp and ours (from the GGUF and from the checkpoint) on 146 rows
+
+Finding: first read as a fault of ours, which was wrong. llama.cpp also quantizes the activations of MXFP4 experts to
+int8. With those experts widened to F32 all four agree on every row, to 4e-3. Dead end: widening the finished GGUF with
+`llama-quantize ... F32` leaves the routers (`ffn_gate_inp`) in BF16, enough to be off by 2.1 again, and the file has
+4 dimensions on every tensor, which our loader refuses (`expected: [32], got: [1, 1, 1, 32]`).
+
+Implication: the script widens the tensors itself. On the CPU V4 agrees to 2.8e-3.
+
+## Run 16 - 2026-12-23 08:17
+
+Question: V4 is still off by 2.1 on CUDA only. A fault, or our MXFP4 kernel, which quantizes activations to int8 too?
+
+Command: the same GGUF with the experts stored as BF16, which holds their values exactly
+
+Finding: 2.8e-3 on CUDA, with and without paged attention.
+
+Implication: it is the kernel's rounding. The MXFP4 file is compared on the CPU, the BF16 one on both. V4 with MXFP4
+experts on CUDA is therefore not checked against another engine.
+
+## Run 17 - 2026-12-23 08:20
+
+Question: does llama.cpp run what our converter writes, and does the sparse attention matter to these logits?
+
+Command: `scripts/llama_cpp_tiny_reference.py ... --cli target/debug/inference`; llama.cpp with top-k 256
+
+Finding: V3.2 and GLM run, with logits identical to those of llama.cpp's own file. V4 was refused: `loader currently expects
+sqrtsoftplus MoE scoring`. We wrote `expert_gating_func` 5; llama.cpp's value is 4. Our reader takes any unknown value as
+sqrtsoftplus, so our own round trip did not see it. With 4, V4's logits are identical too. Keeping every token moves the
+prompt logits by 2.9 to 4.0 (V3.2), 2.2 to 3.9 (GLM) and 0.9 to 2.7 (V4).
+
+Left out of our files: V3.2's MTP block, which llama.cpp's converter writes. Our converter does not read V4's published
+MXFP4 experts (`layers.0.ffn.experts.0.w1.scale`), so V4 was converted from a checkpoint with them decoded.
+
+Implication: fixed; a test compares our converter's tensor names and score function with llama.cpp's files.
+
+## Run 18 - 2026-12-23 08:29
+
+Question: is the `c start offset must be 0` failure the attention call that lends q's buffer to cuBLASLt, and is lending
+safe when the offset is 0?
+
+Command: `scripts/local_ci.sh --tests --cuda --filter=...` over a new attention case (one head, queries narrowed to
+positions 2-4 of a buffer of 5) and the tiny FP8 GLM checkpoint with MTP, both before any fix
+
+Finding: the attention case fails with "`c` start offset must be 0". The MTP test failed for a reason of its own (MTP needs
+paged attention); with that corrected it still fails before the fix, with "The model failed to process the request".
+Lending never aliased q: `batch_matmul` clones the slice it is given, and cudarc's `CudaSlice::clone` allocates and copies,
+so the call copied q into a new buffer and then overwrote the copy. No other caller outside the tests passes an output.
+
+Implication: lending saved nothing and cost a copy, so the call passes no output, which lifts the offset condition too.
+
+## Run 19 - 2026-12-23 08:41
+
+Question: with the fix, does the drafted decode match the model without drafts?
+
+Command: the same filter with the fix, then the MTP decode and the plain one scored by the CPU model
+
+Finding: requests succeed, but the fourth token differs, 58 with MTP and 108 without. The CPU scores them -3.3435 and
+-3.3513, so it is a near tie that BF16 linears flip, and the CPU's own choice is the MTP one. Every drafted token's logprob
+is within 0.03 of the CPU's.
+
+Implication: the test scores the drafted tokens on the CPU instead of comparing two greedy decodes. Both
+tests fail with the old argument put back and pass without it.
+
+# GGUFs with four dimensions for every tensor
+
+## Run 20 - 2026-12-23 08:44
+
+Question: what does the current llama-quantize write that we refuse, and which shapes can we still tell apart?
+
+Command: `llama-quantize <file> <out> COPY` (llama.cpp at 6e5718293) on the tiny GLM GGUF, on the tiny Kimi-VL
+projector and on a published OCR projector, then `test(/llama_quantize|unit_dims|written_in_full|round_trip/)`; a
+script over the tensor tables of the GGUFs kept here.
+
+Finding: every tensor has four dims, a vector `[1, 1, 1, 32]`. Without the fix all four new tests fail; with it the
+rewritten GLM file agrees with llama.cpp's logits as the original does, and the rewritten projector gives the same
+tokens and log-probabilities, bit for bit.
+
+Dead end: dropping leading ones from any tensor of four dims. Existing files hold real ones: Gemma 3n's
+`v.conv_stem.conv.bias` is `[1, 8, 1, 1]` in the tiny file, the parakeet encoder's depthwise kernels are `[1, 1, c,
+k]`, a SAM position table is `[1, 64, 64, 768]`. `gemma3n_mmproj_round_trips` caught it, and it was no matter of the
+test's expectation: the Gemma 3n binding refuses `[8, 1, 1]`, so a projector with the shape our writer gives it would
+have stopped loading. The ones are now dropped only when every tensor of the file has four dims.
+
+In a rewritten file a real size of 1 in front is lost for good. The loader gives a tensor back in the shape a layer
+asks for when the two differ by sizes of 1 only, a linear takes a bare vector as one row, and the Gemma 3n and
+parakeet bindings, which match on the shape, know the short forms.
+
+Implication: `llama-quantize` output loads for text and projector files. The rewritten Gemma 3n and parakeet shapes
+are tested on the bindings only, not by running those models.

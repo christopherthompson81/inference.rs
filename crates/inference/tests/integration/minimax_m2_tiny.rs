@@ -10,8 +10,11 @@ use inference::{GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, TextMod
 use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
 
+#[cfg(feature = "cuda")]
+use crate::tiny_harness::load_hf_cuda;
 use crate::tiny_harness::{
-    assert_max_diff, assert_trace_matches, convert_hf_to_gguf_tempdir, near_one as near_one_std,
+    ReferenceLogits, assert_matches_reference_logits, assert_max_diff, assert_trace_matches,
+    blockwise_fp8_weights, convert_hf_to_gguf_tempdir, load_hf_cpu, near_one as near_one_std,
     rand_tensor, run_transformers_reference, trace, transformers_golden,
 };
 
@@ -51,6 +54,21 @@ const LOGPROB_TOL: f32 = 5e-3;
 const CUDA_LOGPROB_TOL: f32 = 1e-2;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
+
+const FP8_HIDDEN: usize = 256;
+const FP8_INTERMEDIATE: usize = 128;
+const FP8_HEAD_DIM: usize = 64;
+const FP8_PROMPT: [u32; 10] = [1, 11, 42, 57, 9, 101, 203, 4, 15, 77];
+const FP8_DECODE_STEPS: usize = 5;
+const FP8_TOL: f32 = 1e-4;
+// the CUDA FP8 kernels read and write BF16; the F32 reference moves as far when its linears round to BF16
+#[cfg(feature = "cuda")]
+const FP8_CUDA_F32_TOL: f32 = 5e-2;
+#[cfg(feature = "cuda")]
+const FP8_CUDA_BF16_TOL: f32 = 1e-1;
+// from here on a BF16 model quantizes its activations too, which the reference does not
+#[cfg(feature = "cuda")]
+const FP8_ACTIVATIONS_MIN_COMPUTE_CAP: usize = 89;
 
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
     near_one_std(rng, shape, 0.05)
@@ -335,5 +353,165 @@ async fn minimax_m2_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
         &v_trace,
         VULKAN_LOGPROB_TOL,
     );
+    Ok(())
+}
+
+// The published M2, M2.5 and M2.7: the config's keys, tensor names, dtypes and exclusions, with small sizes
+fn build_tiny_minimax_m2_fp8() -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    for file in FIXTURE_FILES {
+        std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;
+    }
+    std::fs::copy(TOKENIZER, dir.path().join("tokenizer.json"))?;
+    let config = serde_json::json!({
+        "architectures": ["MiniMaxM2ForCausalLM"],
+        "attention_dropout": 0.0,
+        "bos_token_id": null,
+        "eos_token_id": null,
+        "head_dim": FP8_HEAD_DIM,
+        "hidden_act": "silu",
+        "hidden_size": FP8_HIDDEN,
+        "intermediate_size": FP8_INTERMEDIATE,
+        "max_position_embeddings": MAX_POS,
+        "mlp_intermediate_size": 512,
+        "model_type": "minimax_m2",
+        "mtp_transformer_layers": 1,
+        "num_attention_heads": HEADS,
+        "num_experts_per_tok": TOP_K,
+        "num_hidden_layers": LAYERS,
+        "num_key_value_heads": KV_HEADS,
+        "num_local_experts": EXPERTS,
+        "num_mtp_modules": 3,
+        "output_router_logits": false,
+        "qk_norm_type": "per_layer",
+        "quantization_config": {
+            "activation_scheme": "dynamic",
+            "fmt": "float8_e4m3fn",
+            "quant_method": "fp8",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": ["gate", "e_score_correction_bias", "lm_head"]
+        },
+        "rms_norm_eps": RMS_EPS,
+        "rope_theta": 5000000,
+        "rotary_dim": FP8_HEAD_DIM / 2,
+        "scoring_func": "sigmoid",
+        "shared_intermediate_size": 0,
+        "shared_moe_mode": "sigmoid",
+        "sliding_window": null,
+        "tie_word_embeddings": false,
+        "use_mtp": true,
+        "use_qk_norm": true,
+        "use_routing_bias": true,
+        "vocab_size": VOCAB
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+
+    let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED + 4);
+    let (q_width, kv_width) = (HEADS * FP8_HEAD_DIM, KV_HEADS * FP8_HEAD_DIM);
+    let mut weights = HashMap::new();
+    for name in ["model.embed_tokens.weight", "lm_head.weight"] {
+        weights.insert(
+            name.to_string(),
+            rand_tensor(rng, &[VOCAB, FP8_HIDDEN], WEIGHT_STD)?,
+        );
+    }
+    weights.insert("model.norm.weight".into(), near_one(rng, &[FP8_HIDDEN])?);
+    for layer in 0..LAYERS {
+        let p = format!("model.layers.{layer}");
+        for (name, width) in [
+            ("input_layernorm", FP8_HIDDEN),
+            ("post_attention_layernorm", FP8_HIDDEN),
+            ("self_attn.q_norm", q_width),
+            ("self_attn.k_norm", kv_width),
+        ] {
+            weights.insert(format!("{p}.{name}.weight"), near_one(rng, &[width])?);
+        }
+        for (name, shape) in [
+            ("self_attn.q_proj", [q_width, FP8_HIDDEN]),
+            ("self_attn.k_proj", [kv_width, FP8_HIDDEN]),
+            ("self_attn.v_proj", [kv_width, FP8_HIDDEN]),
+            ("self_attn.o_proj", [FP8_HIDDEN, q_width]),
+            ("block_sparse_moe.gate", [EXPERTS, FP8_HIDDEN]),
+        ] {
+            weights.insert(
+                format!("{p}.{name}.weight"),
+                rand_tensor(rng, &shape, WEIGHT_STD)?,
+            );
+        }
+        weights.insert(
+            format!("{p}.block_sparse_moe.e_score_correction_bias"),
+            rand_tensor(rng, &[EXPERTS], 0.2)?,
+        );
+        for e in 0..EXPERTS {
+            for (name, shape) in [
+                ("w1", [FP8_INTERMEDIATE, FP8_HIDDEN]),
+                ("w2", [FP8_HIDDEN, FP8_INTERMEDIATE]),
+                ("w3", [FP8_INTERMEDIATE, FP8_HIDDEN]),
+            ] {
+                weights.insert(
+                    format!("{p}.block_sparse_moe.experts.{e}.{name}.weight"),
+                    rand_tensor(rng, &shape, WEIGHT_STD)?,
+                );
+            }
+        }
+    }
+    let weights = blockwise_fp8_weights(
+        weights,
+        |module| module.ends_with("_proj") || module.contains(".experts."),
+        |name| name.contains(".block_sparse_moe."),
+    )?;
+    inference_tensor::safetensors::save(&weights, dir.path().join("model.safetensors"))?;
+    Ok(dir)
+}
+
+fn minimax_m2_fp8_reference(dir: &Path) -> anyhow::Result<ReferenceLogits> {
+    transformers_golden("minimax_m2_fp8", || {
+        run_transformers_reference(
+            "blockwise_fp8",
+            &serde_json::json!({
+                "ckpt_dir": dir.to_string_lossy(),
+                "prompt": FP8_PROMPT,
+                "decode_steps": FP8_DECODE_STEPS,
+            }),
+        )
+    })
+}
+
+#[tokio::test]
+async fn minimax_m2_fp8_matches_transformers() -> anyhow::Result<()> {
+    // the reference's cache is F32, ours F16 by default
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let dir = build_tiny_minimax_m2_fp8()?;
+    let reference = minimax_m2_fp8_reference(dir.path())?;
+    for paged in [false, true] {
+        let label = format!("minimax_m2 fp8 cpu paged={paged}");
+        let model = load_hf_cpu(dir.path(), paged).await?;
+        assert_matches_reference_logits(&label, &model, &FP8_PROMPT, &reference, FP8_TOL).await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn minimax_m2_fp8_cuda_matches_transformers() -> anyhow::Result<()> {
+    let Ok(device) = inference_tensor::Device::new_cuda(0) else {
+        return Ok(());
+    };
+    let quantizes_activations =
+        device.as_cuda_device()?.compute_cap() >= FP8_ACTIVATIONS_MIN_COMPUTE_CAP;
+    let dir = build_tiny_minimax_m2_fp8()?;
+    let reference = minimax_m2_fp8_reference(dir.path())?;
+    for (dtype, paged, tol) in [
+        (ModelDType::F32, false, FP8_CUDA_F32_TOL),
+        (ModelDType::F32, true, FP8_CUDA_F32_TOL),
+        (ModelDType::BF16, true, FP8_CUDA_BF16_TOL),
+    ] {
+        if matches!(dtype, ModelDType::BF16) && quantizes_activations {
+            continue;
+        }
+        let label = format!("minimax_m2 fp8 cuda {dtype:?} paged={paged}");
+        let model = load_hf_cuda(dir.path(), dtype, paged).await?;
+        assert_matches_reference_logits(&label, &model, &FP8_PROMPT, &reference, tol).await?;
+    }
     Ok(())
 }

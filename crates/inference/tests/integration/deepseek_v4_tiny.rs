@@ -66,7 +66,7 @@ fn make_prompt(len: usize, stride: usize, bias: usize) -> Vec<u32> {
         .collect()
 }
 
-fn build_tiny_deepseek_v4(index_topk: usize) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn build_tiny_deepseek_v4(index_topk: usize) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {
         std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;

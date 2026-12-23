@@ -5588,11 +5588,11 @@ mod tests {
                 insert_u32(&mut metadata, architecture, "attention.indexer.top_k", 16);
                 tensors.extend(
                     [
-                        "blk.0.indexer_k_norm.weight",
-                        "blk.0.indexer_k_norm.bias",
-                        "blk.0.indexer_proj.weight",
-                        "blk.0.indexer_attn_k.weight",
-                        "blk.0.indexer_attn_q_b.weight",
+                        "blk.0.indexer.k_norm.weight",
+                        "blk.0.indexer.k_norm.bias",
+                        "blk.0.indexer.proj.weight",
+                        "blk.0.indexer.attn_k.weight",
+                        "blk.0.indexer.attn_q_b.weight",
                     ]
                     .into_iter()
                     .map(str::to_string),
@@ -5782,7 +5782,7 @@ mod tests {
             insert_u32(&mut metadata, architecture, "expert_shared_count", 1);
             insert_f32(&mut metadata, architecture, "expert_weights_scale", 1.5);
             insert_bool(&mut metadata, architecture, "expert_weights_norm", true);
-            insert_u32(&mut metadata, architecture, "expert_gating_func", 5);
+            insert_u32(&mut metadata, architecture, "expert_gating_func", 4);
             insert_f32(&mut metadata, architecture, "swiglu_clamp_exp", 10.0);
             insert_u32(
                 &mut metadata,

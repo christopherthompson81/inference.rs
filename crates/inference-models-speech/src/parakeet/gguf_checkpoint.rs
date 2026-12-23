@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use inference_tensor::nn::VarBuilder;
+use inference_tensor::nn::{VarBuilder, var_builder::GgufTensors};
 use inference_tensor::quantized::gguf_file::{self, Content, Value};
 use inference_tensor::{DType, Device, Error, Result, Tensor};
 
@@ -261,7 +261,7 @@ impl Parakeet {
             }
             tensors.insert(parakeet_name(&pytorch_lstm_name(name), streaming), t);
         }
-        let vb = VarBuilder::from_tensors(tensors, dtype, device);
+        let vb = VarBuilder::from_backend(Box::new(GgufTensors(tensors)), dtype, device.clone());
         Self::new(config, processor, tokenizer, vb)
     }
 }
