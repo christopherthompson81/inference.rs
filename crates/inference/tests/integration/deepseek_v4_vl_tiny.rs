@@ -33,6 +33,7 @@ use inference_tensor::{
 };
 use rand::{SeedableRng, rngs::StdRng};
 
+use crate::deepseek_v4_published_tiny::{ExpertDtype, publish, save_stored, set_quantization};
 use crate::tiny_harness::{
     float_plan, near_one as near_one_std, rand_tensor, synthetic_image, trace,
 };
@@ -48,14 +49,15 @@ const MMPROJ_GGUF: &str = "deepseek_v4_vl_mmproj.gguf";
 
 const VOCAB: usize = 266;
 const HIDDEN: usize = 32;
-const MOE_INTER: usize = 16;
+const MOE_INTER: usize = 32;
 const LAYERS: usize = 4;
 const HEADS: usize = 4;
 const HEAD_DIM: usize = 32;
 const Q_LORA: usize = 16;
 const QK_ROPE: usize = 8;
 const O_GROUPS: usize = 2;
-const O_LORA: usize = 16;
+// a published output group is whole FP8 blocks of rows
+const O_LORA: usize = 128;
 const HC_MULT: usize = 4;
 const EXPERTS: usize = 6;
 const SHARED: usize = 1;
@@ -692,6 +694,38 @@ async fn deepseek_v4_vl_tiny_hf_gguf_and_sensitivity() -> anyhow::Result<()> {
             .await?,
     );
     assert_trace_matches("dsv4_vl gguf vs hf", &first_trace, &gguf_trace, LOGPROB_TOL);
+    Ok(())
+}
+
+/// The vision files store the text model as the text files do, and the vision tower in BF16.
+#[tokio::test]
+async fn deepseek_v4_vl_published_layout_matches_its_decoded_weights() -> anyhow::Result<()> {
+    let (dir, weights, mut config) = build_tiny_dsv4_vl(0xD504_7003, 0.0)?;
+    let (stored, decoded) = publish(&weights, ExpertDtype::Fp4)?;
+    let img = synthetic_image(20, 28, 1);
+    let mut traces = Vec::new();
+    for packed in [false, true] {
+        if packed {
+            save_stored(&stored, dir.path())?;
+            set_quantization(&mut config, ExpertDtype::Fp4);
+            std::fs::write(dir.path().join("config.json"), config.to_string())?;
+        } else {
+            inference_tensor::safetensors::save(&decoded, dir.path().join("model.safetensors"))?;
+        }
+        let model = MultimodalModelBuilder::new(dir.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .build()
+            .await?;
+        let request = image_request(vec![img.clone()]);
+        traces.push(trace(&model.send_chat_request(request).await?));
+    }
+    assert_trace_matches(
+        "dsv4_vl packed vs decoded",
+        &traces[0],
+        &traces[1],
+        LOGPROB_TOL,
+    );
     Ok(())
 }
 

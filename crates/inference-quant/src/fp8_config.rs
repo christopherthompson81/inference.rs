@@ -13,8 +13,12 @@ const MXFP4_BITS: u64 = 4;
 pub const NVFP4_BLOCK_SIZE: usize = 16;
 const NVFP4_COMPRESSED_FORMAT: &str = "nvfp4-pack-quantized";
 const MXFP4_COMPRESSED_FORMAT: &str = "mxfp4-pack-quantized";
+const INT4_BITS: u64 = 4;
+const INT_PACKED_COMPRESSED_FORMAT: &str = "pack-quantized";
 const MODEL_OPT_BLOCK_SIZE: usize = 128;
-const FP8_WEIGHT_SCALE_ALIASES: &[&str] = &["weight_scale", "weight_scale_inv"];
+const FP8_WEIGHT_SCALE_ALIASES: &[&str] = &["weight_scale", "weight_scale_inv", "scale"];
+// a stored type this narrow holds codes, which mean nothing without their scales
+const CODE_BITS: usize = 8;
 const MODEL_OPT_LEGACY_VISION_EXCLUSIONS: &[&str] =
     &["vision_tower", "vision_model", "vit_large_projector"];
 
@@ -128,7 +132,7 @@ impl Fp8LinearSpec {
     ) -> Self {
         let weight: &'static [&'static str] = match (dialect, weight_scale) {
             (CheckpointDialect::Native, Fp8WeightScaleLayout::Block(_)) => {
-                &["weight_scale_inv", "weight_scale"]
+                &["weight_scale_inv", "weight_scale", "scale"]
             }
             (CheckpointDialect::Native, _)
             | (CheckpointDialect::CompressedTensors, _)
@@ -235,12 +239,33 @@ impl Nvfp4LinearSpec {
     }
 }
 
+/// The tensors of an MXFP4 module: codes packed two to a byte, the first in the low nibble, and an E8M0 scale for each
+/// 32 of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct Mxfp4TensorNames {
+    pub codes: &'static str,
+    pub scale: &'static str,
+}
+
+impl Mxfp4TensorNames {
+    pub const COMPRESSED_TENSORS: Self = Self {
+        codes: "weight_packed",
+        scale: "weight_scale",
+    };
+    /// DeepSeek V4's own files.
+    pub const NATIVE: Self = Self {
+        codes: "weight",
+        scale: "scale",
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointLinearSpec {
     Fp8(Fp8LinearSpec),
     Nvfp4(Nvfp4LinearSpec),
-    Mxfp4,
+    Mxfp4(Mxfp4TensorNames),
+    PackedInt4,
 }
 
 // a target's pattern compiled once at parse: matching runs for every tensor prefix of every sizing pass
@@ -363,8 +388,11 @@ impl CheckpointQuantConfig {
             Some(CheckpointLinearSpec::Nvfp4(_)) => Err(format!(
                 "module `{prefix}` uses NVFP4, but an FP8 specification was requested"
             )),
-            Some(CheckpointLinearSpec::Mxfp4) => Err(format!(
+            Some(CheckpointLinearSpec::Mxfp4(_)) => Err(format!(
                 "module `{prefix}` uses MXFP4, but an FP8 specification was requested"
+            )),
+            Some(CheckpointLinearSpec::PackedInt4) => Err(format!(
+                "module `{prefix}` uses packed int4, but an FP8 specification was requested"
             )),
             None => Ok(None),
         }
@@ -528,10 +556,16 @@ impl CheckpointQuantConfig {
             });
         }
         if !has_quantized {
-            return Err(
-                "compressed-tensors config contains no supported FP8, NVFP4, or MXFP4 groups"
-                    .to_string(),
-            );
+            let reasons = rules
+                .iter()
+                .filter_map(|rule| match &rule.resolution {
+                    CheckpointRuleResolution::Unsupported(reason) => Some(format!(": {reason}")),
+                    _ => None,
+                })
+                .collect::<String>();
+            return Err(format!(
+                "compressed-tensors config contains no supported FP8, NVFP4, MXFP4, or int4 groups{reasons}"
+            ));
         }
         let ignore = optional_string_array(object.get("ignore"), "ignore")?
             .into_iter()
@@ -672,6 +706,28 @@ pub(crate) fn reject_excluded_scale(
     Ok(())
 }
 
+/// Whether a module's weight comes with an FP8 scale or is stored as codes, which only its scale explains.
+pub fn has_fp8_codes(vb: &crate::ShardedVarBuilder) -> bool {
+    FP8_WEIGHT_SCALE_ALIASES
+        .iter()
+        .any(|name| vb.contains_tensor(name))
+        || require_plain_weight(vb).is_err()
+}
+
+/// Refuses a weight stored as codes where no scale says what they stand for: read plainly it would load as noise.
+pub(crate) fn require_plain_weight(vb: &crate::ShardedVarBuilder) -> CandleResult<()> {
+    if let Some(dtype) = vb.stored_dtype("weight")
+        && dtype.bitsize() <= CODE_BITS
+    {
+        inference_tensor::bail!(
+            "`{}.weight` is stored as {dtype} and has no scale (one of {})",
+            vb.prefix(),
+            FP8_WEIGHT_SCALE_ALIASES.join(", ")
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn checkpoint_linear_b(
     in_dim: usize,
     out_dim: usize,
@@ -683,10 +739,13 @@ pub(crate) fn checkpoint_linear_b(
     if let Some(CheckpointLinearSpec::Nvfp4(spec)) = config.resolve_checkpoint(&vb.prefix())? {
         return crate::nvfp4::Nvfp4Layer::linear_b(in_dim, out_dim, spec, bias, hints, vb);
     }
-    if let Some(CheckpointLinearSpec::Mxfp4) = config.resolve_checkpoint(&vb.prefix())? {
-        return crate::mxfp4::MXFP4Layer::compressed_tensors_linear_b(
-            in_dim, out_dim, bias, hints, vb,
+    if let Some(CheckpointLinearSpec::Mxfp4(names)) = config.resolve_checkpoint(&vb.prefix())? {
+        return crate::mxfp4::MXFP4Layer::checkpoint_linear_b(
+            in_dim, out_dim, names, bias, hints, vb,
         );
+    }
+    if let Some(CheckpointLinearSpec::PackedInt4) = config.resolve_checkpoint(&vb.prefix())? {
+        return crate::packed_int4::linear_b(in_dim, out_dim, bias, hints, vb);
     }
     let Some(spec) = config.resolve_fp8(&vb.prefix())? else {
         reject_excluded_scale(config, &vb)?;
@@ -850,6 +909,7 @@ fn unquantized_linear_b(
     if !vb.contains_tensor("weight") {
         return crate::make_dummy_or_error("fp8_excluded_linear", &vb, &["weight"]);
     }
+    require_plain_weight(&vb)?;
     let weight = vb.get_with_hints((out_dim, in_dim), "weight", hints)?;
     let bias = if bias {
         Some(vb.get((out_dim,), "bias")?)
@@ -1024,8 +1084,19 @@ fn compressed_tensors_spec(
     {
         compressed_tensors_mxfp4_spec(group, weights, name)?;
         return Ok(CheckpointRuleResolution::Quantized(
-            CheckpointLinearSpec::Mxfp4,
+            CheckpointLinearSpec::Mxfp4(Mxfp4TensorNames::COMPRESSED_TENSORS),
         ));
+    }
+    if weights.get("type").and_then(Value::as_str) == Some("int")
+        && weights.get("num_bits").and_then(Value::as_u64) == Some(INT4_BITS)
+        && format == Some(INT_PACKED_COMPRESSED_FORMAT)
+    {
+        return Ok(match unsupported_int4(group, weights) {
+            Some(reason) => CheckpointRuleResolution::Unsupported(format!(
+                "compressed-tensors int4 group `{name}` {reason}"
+            )),
+            None => CheckpointRuleResolution::Quantized(CheckpointLinearSpec::PackedInt4),
+        });
     }
     if weights.get("type").and_then(Value::as_str) != Some("float")
         || weights.get("num_bits").and_then(Value::as_u64) != Some(FP8_BITS)
@@ -1157,6 +1228,35 @@ fn compressed_tensors_spec(
             activation,
         )),
     ))
+}
+
+/// What keeps a `pack-quantized` int4 group from being read as Q4_0 blocks.
+fn unsupported_int4(
+    group: &serde_json::Map<String, Value>,
+    weights: &serde_json::Map<String, Value>,
+) -> Option<String> {
+    let given = |object: &serde_json::Map<String, Value>, key: &str| {
+        object.get(key).is_some_and(|value| !value.is_null())
+    };
+    let group_size = crate::packed_int4::GROUP_SIZE;
+    if weights.get("strategy").and_then(Value::as_str) != Some("group")
+        || weights.get("group_size").and_then(Value::as_u64) != Some(group_size as u64)
+    {
+        return Some(format!("is not in groups of {group_size} values"));
+    }
+    if weights.get("symmetric").and_then(Value::as_bool) == Some(false) {
+        return Some("has asymmetric weights".to_string());
+    }
+    if weights.get("dynamic").and_then(Value::as_bool) == Some(true) {
+        return Some("has dynamic weights".to_string());
+    }
+    if given(weights, "actorder") {
+        return Some("uses activation ordering".to_string());
+    }
+    ["input_activations", "output_activations"]
+        .into_iter()
+        .find(|key| given(group, key))
+        .map(|key| format!("quantizes {key}"))
 }
 
 fn compressed_tensors_mxfp4_spec(
@@ -1623,7 +1723,9 @@ mod tests {
             config
                 .resolve_checked("language_model.model.layers.1.block_sparse_moe.experts.0.w1")
                 .unwrap(),
-            Some(CheckpointLinearSpec::Mxfp4)
+            Some(CheckpointLinearSpec::Mxfp4(
+                Mxfp4TensorNames::COMPRESSED_TENSORS
+            ))
         );
         assert!(
             config
@@ -1686,6 +1788,57 @@ mod tests {
                 .unwrap_err()
                 .contains("input activation")
         );
+    }
+
+    #[test]
+    fn compressed_tensors_int4_takes_symmetric_groups_of_32_alone() {
+        let base = json!({
+            "format": "pack-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "input_activations": null,
+                    "output_activations": null,
+                    "weights": {
+                        "actorder": null,
+                        "dynamic": false,
+                        "group_size": 32,
+                        "num_bits": 4,
+                        "strategy": "group",
+                        "symmetric": true,
+                        "type": "int"
+                    }
+                }
+            },
+            "ignore": ["re:.*self_attn.*"]
+        });
+        let resolve = |config: &Value, module: &str| {
+            CheckpointQuantConfig::compressed_tensors(config)
+                .and_then(|config| config.resolve_checked(module))
+        };
+        let expert = "language_model.model.layers.1.mlp.experts.0.up_proj";
+        assert_eq!(
+            resolve(&base, expert).unwrap(),
+            Some(CheckpointLinearSpec::PackedInt4)
+        );
+        let attention = "language_model.model.layers.1.self_attn.q_a_proj";
+        assert_eq!(resolve(&base, attention).unwrap(), None);
+        for (key, value, expected) in [
+            ("group_size", json!(128), "groups of 32"),
+            ("strategy", json!("channel"), "groups of 32"),
+            ("symmetric", json!(false), "asymmetric"),
+            ("dynamic", json!(true), "dynamic"),
+            ("actorder", json!("group"), "activation ordering"),
+        ] {
+            let mut bad = base.clone();
+            bad["config_groups"]["group_0"]["weights"][key] = value;
+            let error = resolve(&bad, expert).unwrap_err();
+            assert!(error.contains(expected), "{key}: {error}");
+        }
+        let mut activations = base;
+        activations["config_groups"]["group_0"]["input_activations"] = json!({"num_bits": 8});
+        let error = resolve(&activations, expert).unwrap_err();
+        assert!(error.contains("input_activations"), "{error}");
     }
 
     #[test]
@@ -2519,6 +2672,7 @@ mod tests {
             activation_scheme: None,
             fmt: None,
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         };
         let layer = checkpoint_linear_b(2, 2, &permissive, false, Default::default(), vb.clone())?;
         assert_eq!(layer.dequantize_w()?.dtype(), DType::F32);
@@ -2528,6 +2682,7 @@ mod tests {
             activation_scheme: None,
             fmt: None,
             modules_to_not_convert: vec!["lm_head".to_string()],
+            mxfp4_experts: false,
         };
         let error = checkpoint_linear_b(2, 2, &explicit, false, Default::default(), vb)
             .expect_err("a non-excluded native FP8 module must have a scale");
@@ -2558,6 +2713,7 @@ mod tests {
             activation_scheme: None,
             fmt: None,
             modules_to_not_convert: vec!["layer".to_string()],
+            mxfp4_experts: false,
         };
         let error = checkpoint_linear_b(2, 2, &config, false, Default::default(), vb)
             .expect_err("an excluded native module must not retain a scale");

@@ -133,6 +133,12 @@ fn convert(
             convert_with_cast_::<f32, half::f16, _>(view, device, conv)
         }
 
+        (st::Dtype::F8_E8M0, Some(DType::F32)) => {
+            let conv = |x: u8| Ok(e8m0_value(x));
+            convert_with_cast_::<u8, f32, _>(view, device, conv)
+        }
+        (st::Dtype::F8_E8M0 | st::Dtype::I8, Some(DType::U8)) => convert_::<u8>(view, device),
+
         (st::Dtype::U8, _) => convert_::<u8>(view, device),
         (st::Dtype::U16, _) => {
             let conv = |x| Ok(u32::from(x));
@@ -158,6 +164,33 @@ fn convert(
         }
         (dtype, _) => Err(Error::UnsupportedSafeTensorDtype(dtype)),
     }
+}
+
+// OCP's E8M0: a bare exponent, its largest code NaN
+pub fn e8m0_value(code: u8) -> f32 {
+    const BIAS: i32 = 127;
+    if code == u8::MAX {
+        return f32::NAN;
+    }
+    2f32.powi(i32::from(code) - BIAS)
+}
+
+/// A slice of a stored tensor. DType has no I8 and no arithmetic on E8M0, so those convert as whole tensors do.
+fn convert_part(
+    raw: &[u8],
+    stored: st::Dtype,
+    shape: Vec<usize>,
+    dtype: DType,
+    device: &Device,
+) -> Result<Tensor> {
+    if matches!(stored, st::Dtype::F8_E8M0 | st::Dtype::I8) {
+        return convert(
+            &st::TensorView::new(stored, shape, raw)?,
+            device,
+            Some(dtype),
+        );
+    }
+    Tensor::from_raw_buffer(raw, stored.try_into()?, &shape, device)?.to_dtype(dtype)
 }
 
 fn convert_dummy(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
@@ -462,14 +495,14 @@ impl ShardedSafeTensors {
         unsafe {
             let tensors = MmapedSafetensors::multi(paths)?;
             // mirror get()'s gating so tensor_shape never reports a tensor get() would refuse
-            let shapes = tensors
+            let (shapes, dtypes) = tensors
                 .tensors()
                 .into_iter()
                 .filter(|(name, _)| {
                     !matches_dummy_regex(&make_dummy_regexes, name) && predicate(name.to_string())
                 })
-                .map(|(name, view)| (name, view.shape().to_vec()))
-                .collect();
+                .map(|(name, view)| ((name.clone(), view.shape().to_vec()), (name, view.dtype())))
+                .unzip();
             let backend = ShardedSafeTensors::Sharded {
                 b: tensors,
                 make_dummy_regexes,
@@ -480,7 +513,8 @@ impl ShardedSafeTensors {
                 ShardedVarBuilder::from_varbuilder(VarBuilderArgs::new_with_args(
                     backend, dtype, dev,
                 ))
-                .with_shapes(shapes),
+                .with_shapes(shapes)
+                .with_stored_dtypes(dtypes),
             )
         }
     }
@@ -598,12 +632,23 @@ impl AdapterFold {
 /// Tensor shape enumeration for in-memory backends, feeding the VB's shape index.
 pub trait TensorShapes {
     fn tensor_shapes(&self) -> HashMap<String, Vec<usize>>;
+
+    /// The tensors' stored types, for a backend that knows them.
+    fn stored_dtypes(&self) -> HashMap<String, st::Dtype> {
+        HashMap::new()
+    }
 }
 
 impl TensorShapes for HashMap<String, Tensor> {
     fn tensor_shapes(&self) -> HashMap<String, Vec<usize>> {
         self.iter()
             .map(|(name, t)| (name.clone(), t.dims().to_vec()))
+            .collect()
+    }
+
+    fn stored_dtypes(&self) -> HashMap<String, st::Dtype> {
+        self.iter()
+            .map(|(name, t)| (name.clone(), t.dtype().into()))
             .collect()
     }
 }
@@ -635,6 +680,7 @@ impl ShardedSafeTensors {
         make_dummy_regexes: Option<Arc<Vec<Regex>>>,
     ) -> ShardedVarBuilder {
         let shapes = backend.tensor_shapes();
+        let dtypes = backend.stored_dtypes();
         ShardedVarBuilder::from_varbuilder(VarBuilderArgs::new_with_args(
             Self::SimpleBackend {
                 b: Box::new(backend),
@@ -644,6 +690,7 @@ impl ShardedSafeTensors {
             &dev,
         ))
         .with_shapes(shapes)
+        .with_stored_dtypes(dtypes)
     }
 }
 
@@ -883,9 +930,8 @@ impl Backend for ShardedSafeTensors {
 
                         shape[dim] = block_size;
 
-                        let view_dtype: DType = view_dtype.try_into()?;
                         let raw: Vec<u8> = iterator.into_iter().flatten().cloned().collect();
-                        Tensor::from_raw_buffer(&raw, view_dtype, &shape, dev)?.to_dtype(dtype)?
+                        convert_part(&raw, view_dtype, shape, dtype, dev)?
                     }
                     Self::SimpleBackend { b, .. } => {
                         let tensor = b.get(target_shape, path, Default::default(), dtype, dev)?;
@@ -951,9 +997,8 @@ impl Backend for ShardedSafeTensors {
 
                         shape[dim] = len;
 
-                        let view_dtype: DType = view_dtype.try_into()?;
                         let raw: Vec<u8> = iterator.into_iter().flatten().cloned().collect();
-                        Tensor::from_raw_buffer(&raw, view_dtype, &shape, dev)?.to_dtype(dtype)?
+                        convert_part(&raw, view_dtype, shape, dtype, dev)?
                     }
                     Self::SimpleBackend { b, .. } => {
                         let tensor = b.get(target_shape, path, Default::default(), dtype, dev)?;

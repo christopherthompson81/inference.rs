@@ -279,18 +279,19 @@ impl QuantMethod for BlockwiseFP8Linear {
         }
     }
     fn dequantize_w(&self) -> Result<inference_tensor::Tensor> {
-        // stacked experts dequantize as one matrix of their rows, which whole row blocks keep from crossing experts
-        if let [experts, rows, cols] = *self.weight.dims() {
-            let (_, scale_rows, scale_cols) = self.weight_scale_inv.dims3()?;
-            return ops::fp8_blockwise_dequantize(
-                &self.weight.reshape((experts * rows, cols))?,
-                &self
-                    .weight_scale_inv
-                    .reshape((experts * scale_rows, scale_cols))?,
-                self.weight_block_size.to_vec(),
-                self.dequant_dtype,
-            )?
-            .reshape((experts, rows, cols));
+        // each expert of a stack apart: its last row block may be a partial one
+        if let [experts, _, _] = *self.weight.dims() {
+            let weights = (0..experts)
+                .map(|e| {
+                    ops::fp8_blockwise_dequantize(
+                        &self.weight.get(e)?,
+                        &self.weight_scale_inv.get(e)?,
+                        self.weight_block_size.to_vec(),
+                        self.dequant_dtype,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Tensor::stack(&weights, 0);
         }
         ops::fp8_blockwise_dequantize(
             &self.weight,
@@ -1003,6 +1004,7 @@ pub(crate) fn blockwise_fp8_module_kind(
                 vb.prefix()
             );
         }
+        crate::fp8_config::require_plain_weight(vb)?;
         return Ok(BlockwiseFp8ModuleKind::Unquantized);
     }
 
@@ -1105,6 +1107,7 @@ mod tests {
                 .iter()
                 .map(|module| (*module).to_string())
                 .collect(),
+            mxfp4_experts: false,
         }
     }
 

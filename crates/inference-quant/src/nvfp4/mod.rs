@@ -473,17 +473,7 @@ impl Nvfp4Layer {
         {
             inference_tensor::bail!("NVFP4 input shards must align to {NVFP4_BLOCK_SIZE} elements");
         }
-        let packed_shard = |packing: usize| match range {
-            Some((axis, offset, len)) => {
-                let divisor = if axis == input_axis { packing } else { 1 };
-                Shard::Offset {
-                    dim: axis,
-                    offset: offset / divisor,
-                    len: len / divisor,
-                }
-            }
-            None => Shard::default(),
-        };
+        let packed_shard = |packing| crate::uqff::packed_shard(range, input_axis, packing);
         let mut packed_dims = dims.clone();
         packed_dims[input_axis] /= VALUES_PER_BYTE;
         let weight = vb.get_with_hints_dtype(
@@ -549,19 +539,7 @@ impl Nvfp4Layer {
             None
         };
         let bias = if bias {
-            match crate::bias_shard(range, dims.len()) {
-                crate::BiasShard::Skip => None,
-                crate::BiasShard::Full => Some(vb.get(&dims[..input_axis], "bias")?),
-                crate::BiasShard::Narrow { dim, start, len } => Some(vb.get_with_hints(
-                    &dims[..input_axis],
-                    "bias",
-                    Shard::Offset {
-                        dim,
-                        offset: start,
-                        len,
-                    },
-                )?),
-            }
+            crate::uqff::checkpoint_bias(&vb, &dims[..input_axis], range)?
         } else {
             None
         };

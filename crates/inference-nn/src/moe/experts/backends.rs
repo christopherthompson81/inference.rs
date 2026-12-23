@@ -234,8 +234,7 @@ impl CutileExpertsWeights {
     }
 }
 
-/// Whether the checkpoint actually ships quantized expert tensors. FP8 configs sometimes ship
-/// unquantized weights; the scale tensors are the tell.
+/// Whether the checkpoint actually ships quantized expert tensors: FP8 configs sometimes come with plain weights.
 pub(super) fn experts_are_prequantized(
     config: &Option<QuantizedConfig>,
     experts_vb: &ShardedVarBuilder,
@@ -243,12 +242,11 @@ pub(super) fn experts_are_prequantized(
     match config {
         None => false,
         Some(QuantizedConfig::Fp8 { .. }) => {
+            let expert = experts_vb.pp("0");
             experts_vb.contains_tensor("gate_up_proj.weight_scale_inv")
-                || crate::moe::ExpertProjNames::KNOWN.iter().any(|names| {
-                    experts_vb
-                        .pp("0")
-                        .contains_tensor(&format!("{}.weight_scale_inv", names.gate))
-                })
+                || crate::moe::ExpertProjNames::KNOWN
+                    .iter()
+                    .any(|names| inference_quant::has_fp8_codes(&expert.pp(names.gate)))
         }
         Some(_) => true,
     }

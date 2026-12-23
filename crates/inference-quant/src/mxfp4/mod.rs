@@ -5,8 +5,8 @@ use safetensors::tensor::Dtype;
 
 use crate::uqff::{UqffHeaderMatch, UqffLayerHeaderView};
 use crate::{
-    IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedConfig, QuantizedSerde,
-    QuantizedSerdeType, Shard, ShardedVarBuilder, UqffReader, UqffTensor,
+    IsqType, Mxfp4TensorNames, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedConfig,
+    QuantizedSerde, QuantizedSerdeType, Shard, ShardedVarBuilder, UqffReader, UqffTensor,
 };
 
 #[cfg(feature = "cuda")]
@@ -553,17 +553,19 @@ impl MXFP4Layer {
         )
     }
 
-    /// Loads a compressed-tensors `mxfp4-pack-quantized` linear (`weight_packed` + `weight_scale`),
-    /// falling back to unquantized `weight` when the checkpoint omits packing for an unignored linear.
-    pub fn compressed_tensors_linear_b(
+    /// Loads a checkpoint's MXFP4 linear, or its plain `weight` where the format keeps codes under another name and the
+    /// checkpoint has none.
+    pub fn checkpoint_linear_b(
         in_dim: usize,
         out_dim: usize,
+        names: Mxfp4TensorNames,
         bias: bool,
         hints: Shard,
         vb: ShardedVarBuilder,
     ) -> Result<Arc<dyn QuantMethod>> {
-        if !vb.contains_tensor("weight_packed") {
+        if !vb.contains_tensor(names.codes) {
             if vb.contains_tensor("weight") {
+                crate::fp8_config::require_plain_weight(&vb)?;
                 let weight = vb.get_with_hints((out_dim, in_dim), "weight", hints)?;
                 let bias = if bias {
                     Some(vb.get((out_dim,), "bias")?)
@@ -574,7 +576,7 @@ impl MXFP4Layer {
                     QuantMethodConfig::Unquantized(inference_tensor::nn::Linear::new(weight, bias)),
                 )?));
             }
-            return crate::make_dummy_or_error("mxfp4_linear", &vb, &["weight_packed", "weight"]);
+            return crate::make_dummy_or_error("mxfp4_linear", &vb, &[names.codes, "weight"]);
         }
         if !in_dim.is_multiple_of(MXFP4_BLOCK_SIZE) {
             inference_tensor::bail!(
@@ -587,43 +589,21 @@ impl MXFP4Layer {
         {
             inference_tensor::bail!("MXFP4 input shards must align to {MXFP4_BLOCK_SIZE} elements");
         }
-        let packed_shard = |packing: usize| match range {
-            Some((axis, offset, len)) => {
-                let divisor = if axis == 1 { packing } else { 1 };
-                Shard::Offset {
-                    dim: axis,
-                    offset: offset / divisor,
-                    len: len / divisor,
-                }
-            }
-            None => Shard::default(),
-        };
+        let packed_shard = |packing| crate::uqff::packed_shard(range, 1, packing);
         let blocks = vb.get_with_hints_dtype(
             (out_dim, in_dim / 2),
-            "weight_packed",
+            names.codes,
             packed_shard(2),
             DType::U8,
         )?;
         let scales = vb.get_with_hints_dtype(
             (out_dim, in_dim / MXFP4_BLOCK_SIZE),
-            "weight_scale",
+            names.scale,
             packed_shard(MXFP4_BLOCK_SIZE),
             DType::U8,
         )?;
         let bias = if bias {
-            match crate::bias_shard(range, 2) {
-                crate::BiasShard::Skip => None,
-                crate::BiasShard::Full => Some(vb.get((out_dim,), "bias")?),
-                crate::BiasShard::Narrow { dim, start, len } => Some(vb.get_with_hints(
-                    (out_dim,),
-                    "bias",
-                    Shard::Offset {
-                        dim,
-                        offset: start,
-                        len,
-                    },
-                )?),
-            }
+            crate::uqff::checkpoint_bias(&vb, &[out_dim], range)?
         } else {
             None
         };
@@ -637,21 +617,24 @@ impl MXFP4Layer {
         )
     }
 
-    /// Loads per-expert compressed-tensors `mxfp4-pack-quantized` weights into a stacked `[E, out, in]` layer,
-    /// falling back to stacked unquantized weights when `weight_packed` is absent.
-    pub fn compressed_tensors_experts(
+    /// As [`Self::checkpoint_linear_b`] for one projection of every expert, stacked `[E, out, in]`.
+    pub fn checkpoint_experts(
         in_dim: usize,
         out_dim: usize,
+        names: Mxfp4TensorNames,
         builders: &[ShardedVarBuilder],
         device: &Device,
     ) -> Result<Arc<dyn QuantMethod>> {
         if builders.is_empty() {
             inference_tensor::bail!("MXFP4 expert loading requires at least one expert");
         }
-        if !builders[0].contains_tensor("weight_packed") && builders[0].contains_tensor("weight") {
+        if !builders[0].contains_tensor(names.codes) && builders[0].contains_tensor("weight") {
             let weights = builders
                 .iter()
-                .map(|vb| vb.get((out_dim, in_dim), "weight"))
+                .map(|vb| {
+                    crate::fp8_config::require_plain_weight(vb)?;
+                    vb.get((out_dim, in_dim), "weight")
+                })
                 .collect::<Result<Vec<_>>>()?;
             return Ok(Arc::new(crate::UnquantLinear::new(
                 QuantMethodConfig::Unquantized(inference_tensor::nn::Linear::new(
@@ -670,13 +653,13 @@ impl MXFP4Layer {
         for vb in builders {
             blocks.push(vb.get_with_hints_dtype(
                 (out_dim, in_dim / 2),
-                "weight_packed",
+                names.codes,
                 Shard::default(),
                 DType::U8,
             )?);
             scales.push(vb.get_with_hints_dtype(
                 (out_dim, in_dim / MXFP4_BLOCK_SIZE),
-                "weight_scale",
+                names.scale,
                 Shard::default(),
                 DType::U8,
             )?);
@@ -812,12 +795,8 @@ impl MXFP4Layer {
             .iter()
             .zip(&scales)
         {
-            let value = |i: usize| (pairs[i / 2] >> (4 * (i % 2))) & 0x0f;
             out.push(scale);
-            out.extend(
-                (0..MXFP4_BLOCK_SIZE / 2)
-                    .map(|j| value(j) | (value(j + MXFP4_BLOCK_SIZE / 2) << 4)),
-            );
+            out.extend(crate::gguf::split_nibble_pairs(pairs));
         }
         Ok(out)
     }
@@ -1647,18 +1626,20 @@ mod tests {
         map.insert("fallback.weight".to_string(), dense_w.clone());
         let vb = crate::ShardedSafeTensors::wrap(map, DType::F32, cpu.clone());
 
-        let full = MXFP4Layer::compressed_tensors_linear_b(
+        let full = MXFP4Layer::checkpoint_linear_b(
             IN,
             OUT,
+            Mxfp4TensorNames::COMPRESSED_TENSORS,
             false,
             Shard::default(),
             vb.pp("proj"),
         )?;
         assert_close(&full.dequantize_w()?.to_dtype(DType::F32)?, &full_ref, 1e-6)?;
 
-        let row_shard = MXFP4Layer::compressed_tensors_linear_b(
+        let row_shard = MXFP4Layer::checkpoint_linear_b(
             IN,
             OUT,
+            Mxfp4TensorNames::COMPRESSED_TENSORS,
             false,
             Shard::Simple {
                 dim: 0,
@@ -1673,9 +1654,10 @@ mod tests {
             1e-6,
         )?;
 
-        let col_shard = MXFP4Layer::compressed_tensors_linear_b(
+        let col_shard = MXFP4Layer::checkpoint_linear_b(
             IN,
             OUT,
+            Mxfp4TensorNames::COMPRESSED_TENSORS,
             false,
             Shard::Simple {
                 dim: 1,
@@ -1690,9 +1672,10 @@ mod tests {
             1e-6,
         )?;
 
-        let fallback = MXFP4Layer::compressed_tensors_linear_b(
+        let fallback = MXFP4Layer::checkpoint_linear_b(
             IN,
             OUT,
+            Mxfp4TensorNames::COMPRESSED_TENSORS,
             false,
             Shard::default(),
             vb.pp("fallback"),
@@ -1728,7 +1711,13 @@ mod tests {
         let builders: Vec<_> = (0..EXPERTS)
             .map(|e| vb.pp("experts").pp(e).pp("w1"))
             .collect();
-        let layer = MXFP4Layer::compressed_tensors_experts(IN, OUT, &builders, &cpu)?;
+        let layer = MXFP4Layer::checkpoint_experts(
+            IN,
+            OUT,
+            Mxfp4TensorNames::COMPRESSED_TENSORS,
+            &builders,
+            &cpu,
+        )?;
         let expected =
             MXFP4Layer::from_parts(Tensor::stack(&all_p, 0)?, Tensor::stack(&all_s, 0)?, None)
                 .dequantize_w()?

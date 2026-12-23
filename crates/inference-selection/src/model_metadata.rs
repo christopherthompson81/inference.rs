@@ -77,7 +77,6 @@ impl SupportedArch for NormalLoaderType {
                 | Self::Plamo3
                 | Self::Maple
                 | Self::T5
-                | Self::DeepSeekV4
         )
     }
 
@@ -704,8 +703,6 @@ impl SupportedArch for MultimodalLoaderType {
                 | Self::Step3p7
                 | Self::MimoV2Mm
                 | Self::HunYuanVL
-                | Self::DeepSeekV4Vl
-                | Self::KimiK25
         )
     }
 

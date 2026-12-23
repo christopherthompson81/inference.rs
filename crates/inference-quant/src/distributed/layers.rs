@@ -561,10 +561,11 @@ fn load_packed_weights(
             let Some(weight_block_size) = weight_block_size else {
                 return Ok(None);
             };
-            if builders
-                .iter()
-                .any(|builder| builder.contains_tensor("weight_scale"))
-            {
+            if builders.iter().any(|builder| {
+                ["weight_scale", "scale"]
+                    .iter()
+                    .any(|name| builder.contains_tensor(name))
+            }) {
                 return Ok(None);
             }
             let module_kinds = builders
@@ -2079,17 +2080,17 @@ struct CheckpointExpertLoad<'a> {
 }
 
 /// One projection of a checkpoint's experts as a stack of GGUF blocks `[experts, rows, cols]`, one expert after another,
-/// with each expert's output scale.
+/// with each expert's output scale where the format has one.
 pub struct CheckpointExpertStack {
     pub ty: crate::GgufType,
     pub dims: [usize; 3],
     pub bytes: Vec<u8>,
-    pub scales: Vec<f32>,
+    pub scales: Option<Vec<f32>>,
 }
 
-/// A checkpoint's NVFP4 experts under `experts_vb` (`<expert>.<projection>`) as gate, up and down stacks of llama.cpp
-/// blocks, for a device to hold in host memory; None for other formats.
-pub fn checkpoint_nvfp4_expert_stacks(
+/// A checkpoint's NVFP4 or packed int4 experts under `experts_vb` (`<expert>.<projection>`) as gate, up and down stacks
+/// of llama.cpp blocks, for a device to hold in host memory; None for other formats.
+pub fn checkpoint_expert_stacks(
     config: &QuantizedConfig,
     experts_vb: &ShardedVarBuilder,
     num_experts: usize,
@@ -2097,6 +2098,8 @@ pub fn checkpoint_nvfp4_expert_stacks(
     intermediate_size: usize,
     names: [&str; 3],
 ) -> Result<Option<[CheckpointExpertStack; 3]>> {
+    use crate::fp8_config::CheckpointLinearSpec;
+
     let loader = CheckpointExpertLoad {
         config,
         experts_vb,
@@ -2111,16 +2114,25 @@ pub fn checkpoint_nvfp4_expert_stacks(
     let mut stacks = Vec::with_capacity(3);
     for (in_dim, out_dim, name) in shapes {
         let (builders, spec) = loader.resolve(name)?;
-        let Some(crate::fp8_config::CheckpointLinearSpec::Nvfp4(spec)) = spec else {
-            return Ok(None);
-        };
-        let Some((bytes, scales)) =
-            crate::nvfp4::Nvfp4Layer::gguf_block_expert_bytes(in_dim, out_dim, spec, &builders)?
-        else {
-            return Ok(None);
+        let (ty, bytes, scales) = match spec {
+            Some(CheckpointLinearSpec::Nvfp4(spec)) => {
+                let Some((bytes, scales)) = crate::nvfp4::Nvfp4Layer::gguf_block_expert_bytes(
+                    in_dim, out_dim, spec, &builders,
+                )?
+                else {
+                    return Ok(None);
+                };
+                (crate::GgufType::Nvfp4, bytes, Some(scales))
+            }
+            Some(CheckpointLinearSpec::PackedInt4) => (
+                crate::GgufType::Q4_0,
+                crate::packed_int4::expert_blocks(in_dim, out_dim, &builders)?,
+                None,
+            ),
+            _ => return Ok(None),
         };
         stacks.push(CheckpointExpertStack {
-            ty: crate::GgufType::Nvfp4,
+            ty,
             dims: [num_experts, out_dim, in_dim],
             bytes,
             scales,
@@ -2168,13 +2180,17 @@ impl CheckpointExpertLoad<'_> {
         let (builders, first) = self.resolve(name)?;
         let first = &first;
         match first {
-            Some(CheckpointLinearSpec::Mxfp4) => {
-                crate::mxfp4::MXFP4Layer::compressed_tensors_experts(
+            Some(CheckpointLinearSpec::Mxfp4(names)) => {
+                crate::mxfp4::MXFP4Layer::checkpoint_experts(
                     in_dim,
                     out_dim,
+                    *names,
                     &builders,
                     self.experts_vb.device(),
                 )
+            }
+            Some(CheckpointLinearSpec::PackedInt4) => {
+                crate::packed_int4::experts(in_dim, out_dim, &builders, self.experts_vb.device())
             }
             Some(CheckpointLinearSpec::Nvfp4(spec)) => {
                 if let Some(stack) = crate::nvfp4::Nvfp4Layer::gguf_block_experts(
@@ -2255,7 +2271,10 @@ impl CheckpointExpertLoad<'_> {
                 }
                 let weights = builders
                     .iter()
-                    .map(|vb| vb.get((out_dim, in_dim), "weight"))
+                    .map(|vb| {
+                        crate::fp8_config::require_plain_weight(vb)?;
+                        vb.get((out_dim, in_dim), "weight")
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Arc::new(UnquantLinear::new(
                     QuantMethodConfig::Unquantized(Linear::new(Tensor::stack(&weights, 0)?, None)),
@@ -3472,6 +3491,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3fn".to_string()),
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         let layout = PackedOutputLayout::rank_local_interleaved_to_grouped(2, &[2, 2], 1)?;
@@ -3527,6 +3547,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         assert!(
@@ -3565,6 +3586,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         let layout = PackedOutputLayout::rank_local_interleaved_to_grouped(2, &[1, 1], 1)?;
@@ -3698,6 +3720,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         let group = ColumnParallelLayer::new_packed(
@@ -3764,6 +3787,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         assert!(

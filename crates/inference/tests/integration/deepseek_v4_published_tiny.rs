@@ -1,0 +1,844 @@
+//! Tiny random-weight DeepSeek-V4 in the published files' layout: their tensor names, stored types and config keys, FP8
+//! E4M3 weights with a scale for each 128x128 block, and experts in MXFP4 (V4-Flash, V4-Pro) or FP8 (V4-Flash-Base).
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use inference::{Model, ModelDType, PagedAttentionMetaBuilder, TextModelBuilder};
+use inference_models_deepseek::deepseek_v4::{DeepseekV4, DeepseekV4Config};
+use inference_nn::{
+    device_map::DummyDeviceMapper,
+    model::NormalLoadingMetadata,
+    paged_attention::AttentionImplementation,
+    utils::varbuilder_utils::{DeviceForLoadTensor, from_mmaped_safetensors},
+};
+use inference_tensor::{DType, Device, Tensor};
+use rand::{SeedableRng, rngs::StdRng};
+use safetensors::{Dtype, View};
+
+use crate::tiny_harness::{
+    ReferenceLogits, assert_decode_close, assert_matches_reference_logits, convert_hf_to_gguf,
+    greedy_decode, load_gguf_cpu, load_hf_cpu, max_abs_diff, near_one as near_one_std, rand_tensor,
+    run_transformers_reference, transformers_golden,
+};
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
+const TOKENIZER: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/paddleocr_vl/tiny/tokenizer.json"
+);
+const FIXTURE_FILES: [&str; 3] = [
+    "chat_template.jinja",
+    "generation_config.json",
+    "tokenizer_config.json",
+];
+const GGUF: &str = "deepseek_v4_published.gguf";
+
+const VOCAB: usize = 266;
+// more than one block and more than one MXFP4 group wide
+const HIDDEN: usize = 160;
+const MOE_INTER: usize = 64;
+const HEADS: usize = 4;
+const HEAD_DIM: usize = 64;
+const Q_LORA: usize = 32;
+const QK_ROPE: usize = 16;
+const O_GROUPS: usize = 2;
+const O_LORA: usize = 128;
+const HC_MULT: usize = 4;
+const EXPERTS: usize = 4;
+const TOP_K_EXPERTS: usize = 2;
+const HASH_LAYERS: usize = 2;
+const INDEX_HEADS: usize = 8;
+const INDEX_HEAD_DIM: usize = 64;
+const SPARSE_TOPK: usize = 4;
+// more than the prompt compresses to, so that every entry is kept
+const DENSE_TOPK: usize = 64;
+// as the published files, which list one ratio more than the model has layers
+const COMPRESS_RATIOS: [usize; 5] = [0, 128, 4, 4, 0];
+const LAYERS: usize = COMPRESS_RATIOS.len() - 1;
+
+const FP8_BLOCK: usize = 128;
+const E4M3_MAX: f32 = 448.0;
+const E8M0_BIAS: i32 = 127;
+const MXFP4_GROUP: usize = 32;
+const MXFP4_MAX: f32 = 6.0;
+const MXFP4_VALUES: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+const MXFP4_SIGN: u8 = 8;
+
+const WEIGHT_STD: f32 = 0.05;
+const WEIGHT_SEED: u64 = 0xD504_F4F8;
+const PROMPT_LEN: usize = 134;
+const PROMPT_ROWS: usize = 8;
+const DECODE_STEPS: usize = 6;
+const CPU_TOL: f32 = 1e-4;
+#[cfg(feature = "cuda")]
+const CUDA_TOL: f32 = 1e-1;
+#[cfg(feature = "vulkan")]
+const VULKAN_TOL: f32 = 1e-1;
+const DECODED_TOL: f32 = 1e-4;
+#[cfg(feature = "cuda")]
+const DECODED_CUDA_TOL: f32 = 1e-3;
+#[cfg(feature = "vulkan")]
+const DECODED_VULKAN_TOL: f32 = 2e-2;
+
+/// How a published checkpoint stores the routed experts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpertDtype {
+    /// MXFP4 with E8M0 scales, beside FP8 weights with E8M0 scales.
+    Fp4,
+    /// FP8 as every other weight, all with F32 scales.
+    Fp8,
+}
+
+impl ExpertDtype {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Fp4 => "fp4",
+            Self::Fp8 => "fp8",
+        }
+    }
+}
+
+/// A tensor as a file stores it, for the types `DType` lacks.
+pub(crate) struct Stored {
+    dtype: Dtype,
+    shape: Vec<usize>,
+    data: Vec<u8>,
+}
+
+impl From<&Tensor> for Stored {
+    fn from(tensor: &Tensor) -> Self {
+        Self {
+            dtype: View::dtype(&tensor),
+            shape: tensor.dims().to_vec(),
+            data: View::data(&tensor).into_owned(),
+        }
+    }
+}
+
+impl View for &Stored {
+    fn dtype(&self) -> Dtype {
+        self.dtype
+    }
+    fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+    fn data(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(&self.data)
+    }
+    fn data_len(&self) -> usize {
+        self.data.len()
+    }
+}
+
+/// The smallest power of two at least `value`, as an E8M0 code.
+fn e8m0_at_least(value: f32) -> u8 {
+    (value.log2().ceil() as i32 + E8M0_BIAS) as u8
+}
+
+fn e8m0_value(code: u8) -> f32 {
+    2f32.powi(i32::from(code) - E8M0_BIAS)
+}
+
+/// The FP8 codes of a weight, their scales, and the values they stand for.
+fn pack_fp8(weight: &Tensor, e8m0: bool) -> anyhow::Result<(Stored, Stored, Tensor)> {
+    let (rows, cols) = weight.dims2()?;
+    let grid = (rows.div_ceil(FP8_BLOCK), cols.div_ceil(FP8_BLOCK));
+    let block = |i: usize| i / cols / FP8_BLOCK * grid.1 + i % cols / FP8_BLOCK;
+    let mut values = weight.flatten_all()?.to_vec1::<f32>()?;
+    let mut scales = vec![0f32; grid.0 * grid.1];
+    for (i, value) in values.iter().enumerate() {
+        scales[block(i)] = scales[block(i)].max(value.abs() / E4M3_MAX);
+    }
+    let codes = scales
+        .iter()
+        .copied()
+        .map(e8m0_at_least)
+        .collect::<Vec<_>>();
+    let scale = if e8m0 {
+        scales = codes.iter().copied().map(e8m0_value).collect();
+        Stored {
+            dtype: Dtype::F8_E8M0,
+            shape: vec![grid.0, grid.1],
+            data: codes,
+        }
+    } else {
+        Stored::from(&Tensor::from_slice(&scales, grid, &Device::Cpu)?)
+    };
+    for (i, value) in values.iter_mut().enumerate() {
+        *value /= scales[block(i)];
+    }
+    let codes = Tensor::from_vec(values, (rows, cols), &Device::Cpu)?.to_dtype(DType::F8E4M3)?;
+    let mut decoded = codes
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    for (i, value) in decoded.iter_mut().enumerate() {
+        *value *= scales[block(i)];
+    }
+    let decoded = Tensor::from_vec(decoded, (rows, cols), &Device::Cpu)?;
+    Ok((Stored::from(&codes), scale, decoded))
+}
+
+/// As [`pack_fp8`], in MXFP4: two codes to a byte, the first in the low nibble.
+fn pack_mxfp4(weight: &Tensor) -> anyhow::Result<(Stored, Stored, Tensor)> {
+    let (rows, cols) = weight.dims2()?;
+    anyhow::ensure!(cols.is_multiple_of(MXFP4_GROUP), "{cols} columns");
+    let values = weight.flatten_all()?.to_vec1::<f32>()?;
+    let (mut packed, mut scales, mut decoded) = (Vec::new(), Vec::new(), Vec::new());
+    for group in values.as_chunks::<MXFP4_GROUP>().0 {
+        let max = group.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let scale = e8m0_at_least(max / MXFP4_MAX);
+        scales.push(scale);
+        let scale = e8m0_value(scale);
+        let codes = group
+            .iter()
+            .map(|v| {
+                let far = |code: &usize| (MXFP4_VALUES[*code] - v.abs() / scale).abs();
+                let code = (0..MXFP4_VALUES.len())
+                    .min_by(|a, b| far(a).total_cmp(&far(b)))
+                    .expect("eight codes");
+                let sign = if *v < 0.0 { -1.0 } else { 1.0 };
+                decoded.push(sign * MXFP4_VALUES[code] * scale);
+                code as u8 | if *v < 0.0 { MXFP4_SIGN } else { 0 }
+            })
+            .collect::<Vec<_>>();
+        packed.extend(codes.as_chunks::<2>().0.iter().map(|[a, b]| a | b << 4));
+    }
+    Ok((
+        Stored {
+            dtype: Dtype::I8,
+            shape: vec![rows, cols / 2],
+            data: packed,
+        },
+        Stored {
+            dtype: Dtype::F8_E8M0,
+            shape: vec![rows, cols / MXFP4_GROUP],
+            data: scales,
+        },
+        Tensor::from_vec(decoded, (rows, cols), &Device::Cpu)?,
+    ))
+}
+
+fn is_fp8_weight(name: &str) -> bool {
+    const FP8_MODULES: [&str; 8] = [
+        "wq_a",
+        "wq_b",
+        "wkv",
+        "wo_a",
+        "wo_b",
+        "e_proj",
+        "h_proj",
+        "main_proj",
+    ];
+    let Some(module) = name.strip_suffix(".weight") else {
+        return false;
+    };
+    module.contains(".shared_experts.")
+        || !module.contains(".compressor.")
+            && FP8_MODULES
+                .iter()
+                .any(|m| module.ends_with(&format!(".{m}")))
+}
+
+fn is_f32(name: &str) -> bool {
+    name.contains("hc_")
+        || [".attn_sink", ".ape", ".gate.bias", ".gate.bias_vl"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// F32 weights under their published names as the published files store them, and the values that leaves them.
+pub(crate) fn publish(
+    weights: &HashMap<String, Tensor>,
+    experts: ExpertDtype,
+) -> anyhow::Result<(HashMap<String, Stored>, HashMap<String, Tensor>)> {
+    let (mut stored, mut decoded) = (HashMap::new(), HashMap::new());
+    for (name, weight) in weights {
+        let expert = name.contains(".experts.");
+        let (codes, scale, values) = if expert && experts == ExpertDtype::Fp4 {
+            pack_mxfp4(weight)?
+        } else if expert || is_fp8_weight(name) {
+            pack_fp8(weight, experts == ExpertDtype::Fp4)?
+        } else {
+            let weight = if weight.dtype() == DType::I64 {
+                weight.clone()
+            } else if is_f32(name) {
+                weight.to_dtype(DType::F32)?
+            } else {
+                weight.to_dtype(DType::BF16)?
+            };
+            stored.insert(name.clone(), Stored::from(&weight));
+            decoded.insert(name.clone(), weight);
+            continue;
+        };
+        let module = name.strip_suffix(".weight").expect("a module's weight");
+        stored.insert(format!("{module}.scale"), scale);
+        stored.insert(name.clone(), codes);
+        decoded.insert(name.clone(), values);
+    }
+    Ok((stored, decoded))
+}
+
+/// The published `quantization_config`, with the key that says how the experts are stored.
+pub(crate) fn set_quantization(config: &mut serde_json::Value, experts: ExpertDtype) {
+    config["expert_dtype"] = experts.name().into();
+    config["quantization_config"] = serde_json::json!({
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "quant_method": "fp8",
+        "scale_fmt": "ue8m0",
+        "weight_block_size": [FP8_BLOCK, FP8_BLOCK]
+    });
+}
+
+pub(crate) fn save_stored(stored: &HashMap<String, Stored>, dir: &Path) -> anyhow::Result<()> {
+    safetensors::serialize_to_file(stored, None, &dir.join("model.safetensors"))?;
+    Ok(())
+}
+
+struct Weights {
+    rng: StdRng,
+    tensors: HashMap<String, Tensor>,
+}
+
+impl Weights {
+    /// A weight whose blocks and groups differ in size, so that each needs its own scale.
+    fn matrix(&mut self, name: String, rows: usize, cols: usize) -> anyhow::Result<()> {
+        const SIZES: [f32; 3] = [0.5, 1.0, 2.0];
+        let mut values = rand_tensor(&mut self.rng, &[rows, cols], WEIGHT_STD)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for (i, value) in values.iter_mut().enumerate() {
+            let (r, c) = (i / cols, i % cols);
+            let block = r / FP8_BLOCK + 2 * (c / FP8_BLOCK);
+            *value *= SIZES[(block + 1) % SIZES.len()] * SIZES[(r + c / MXFP4_GROUP) % SIZES.len()];
+        }
+        let weight = Tensor::from_vec(values, (rows, cols), &Device::Cpu)?;
+        self.tensors.insert(format!("{name}.weight"), weight);
+        Ok(())
+    }
+
+    fn norm(&mut self, name: String, size: usize) -> anyhow::Result<()> {
+        let norm = near_one_std(&mut self.rng, &[size], 0.1)?;
+        self.tensors.insert(format!("{name}.weight"), norm);
+        Ok(())
+    }
+
+    fn rand(&mut self, name: String, shape: &[usize], std: f32) -> anyhow::Result<()> {
+        let tensor = rand_tensor(&mut self.rng, shape, std)?;
+        self.tensors.insert(name, tensor);
+        Ok(())
+    }
+
+    fn hyper(&mut self, name: String, mixes: usize, scales: usize) -> anyhow::Result<()> {
+        self.rand(format!("{name}_fn"), &[mixes, HC_MULT * HIDDEN], WEIGHT_STD)?;
+        self.rand(format!("{name}_base"), &[mixes], 0.2)?;
+        let scale = (rand_tensor(&mut self.rng, &[scales], 0.2)? + 0.5)?;
+        self.tensors.insert(format!("{name}_scale"), scale);
+        Ok(())
+    }
+
+    fn compressor(&mut self, name: String, ratio: usize, dim: usize) -> anyhow::Result<()> {
+        // a CSA compressor's windows overlap
+        let width = if ratio == FP8_BLOCK { dim } else { 2 * dim };
+        self.matrix(format!("{name}.wkv"), width, HIDDEN)?;
+        self.matrix(format!("{name}.wgate"), width, HIDDEN)?;
+        self.rand(format!("{name}.ape"), &[ratio, width], 0.2)?;
+        self.norm(format!("{name}.norm"), dim)
+    }
+
+    fn block(&mut self, p: &str, ratio: usize, hash_layer: Option<usize>) -> anyhow::Result<()> {
+        self.norm(format!("{p}.attn_norm"), HIDDEN)?;
+        self.norm(format!("{p}.ffn_norm"), HIDDEN)?;
+        self.hyper(format!("{p}.hc_attn"), (2 + HC_MULT) * HC_MULT, 3)?;
+        self.hyper(format!("{p}.hc_ffn"), (2 + HC_MULT) * HC_MULT, 3)?;
+
+        let a = format!("{p}.attn");
+        self.matrix(format!("{a}.wq_a"), Q_LORA, HIDDEN)?;
+        self.norm(format!("{a}.q_norm"), Q_LORA)?;
+        self.matrix(format!("{a}.wq_b"), HEADS * HEAD_DIM, Q_LORA)?;
+        self.matrix(format!("{a}.wkv"), HEAD_DIM, HIDDEN)?;
+        self.norm(format!("{a}.kv_norm"), HEAD_DIM)?;
+        self.matrix(
+            format!("{a}.wo_a"),
+            O_GROUPS * O_LORA,
+            HEADS * HEAD_DIM / O_GROUPS,
+        )?;
+        self.matrix(format!("{a}.wo_b"), HIDDEN, O_GROUPS * O_LORA)?;
+        self.rand(format!("{a}.attn_sink"), &[HEADS], 0.2)?;
+        if ratio != 0 {
+            self.compressor(format!("{a}.compressor"), ratio, HEAD_DIM)?;
+        }
+        if ratio == 4 {
+            let indexer = format!("{a}.indexer");
+            self.compressor(format!("{indexer}.compressor"), ratio, INDEX_HEAD_DIM)?;
+            self.matrix(
+                format!("{indexer}.wq_b"),
+                INDEX_HEADS * INDEX_HEAD_DIM,
+                Q_LORA,
+            )?;
+            self.matrix(format!("{indexer}.weights_proj"), INDEX_HEADS, HIDDEN)?;
+        }
+
+        let m = format!("{p}.ffn");
+        self.matrix(format!("{m}.gate"), EXPERTS, HIDDEN)?;
+        if let Some(layer) = hash_layer {
+            let experts = (0..VOCAB)
+                .flat_map(|token| {
+                    let first = (token + layer) % EXPERTS;
+                    [first as i64, ((first + 1 + token % 3) % EXPERTS) as i64]
+                })
+                .collect::<Vec<_>>();
+            let experts = Tensor::from_vec(experts, (VOCAB, TOP_K_EXPERTS), &Device::Cpu)?;
+            self.tensors.insert(format!("{m}.gate.tid2eid"), experts);
+        } else {
+            self.rand(format!("{m}.gate.bias"), &[EXPERTS], 0.3)?;
+        }
+        let experts = (0..EXPERTS).map(|e| format!("{m}.experts.{e}"));
+        for mlp in experts.chain([format!("{m}.shared_experts")]) {
+            self.matrix(format!("{mlp}.w1"), MOE_INTER, HIDDEN)?;
+            self.matrix(format!("{mlp}.w2"), HIDDEN, MOE_INTER)?;
+            self.matrix(format!("{mlp}.w3"), MOE_INTER, HIDDEN)?;
+        }
+        Ok(())
+    }
+}
+
+/// Every weight of the tiny model in F32, its MTP layer included, under the published names.
+fn tiny_weights() -> anyhow::Result<HashMap<String, Tensor>> {
+    let mut w = Weights {
+        rng: StdRng::seed_from_u64(WEIGHT_SEED),
+        tensors: HashMap::new(),
+    };
+    w.rand("embed.weight".into(), &[VOCAB, HIDDEN], 0.15)?;
+    w.rand("head.weight".into(), &[VOCAB, HIDDEN], 0.15)?;
+    w.norm("norm".into(), HIDDEN)?;
+    w.hyper("hc_head".into(), HC_MULT, 1)?;
+    for (layer, &ratio) in COMPRESS_RATIOS[..LAYERS].iter().enumerate() {
+        w.block(
+            &format!("layers.{layer}"),
+            ratio,
+            (layer < HASH_LAYERS).then_some(layer),
+        )?;
+    }
+    w.block("mtp.0", 0, None)?;
+    w.norm("mtp.0.enorm".into(), HIDDEN)?;
+    w.norm("mtp.0.hnorm".into(), HIDDEN)?;
+    w.norm("mtp.0.norm".into(), HIDDEN)?;
+    w.matrix("mtp.0.e_proj".into(), HIDDEN, HIDDEN)?;
+    w.matrix("mtp.0.h_proj".into(), HIDDEN, HIDDEN)?;
+    w.hyper("mtp.0.hc_head".into(), HC_MULT, 1)?;
+    Ok(w.tensors)
+}
+
+fn tiny_config(index_topk: usize) -> serde_json::Value {
+    let mut config = serde_json::json!({
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "attention_bias": false,
+        "attention_dropout": 0.0,
+        "bos_token_id": 0,
+        "compress_ratios": COMPRESS_RATIOS,
+        "compress_rope_theta": 160000,
+        "eos_token_id": 1,
+        "hc_eps": 1e-6,
+        "hc_mult": HC_MULT,
+        "hc_sinkhorn_iters": 20,
+        "head_dim": HEAD_DIM,
+        "hidden_act": "silu",
+        "hidden_size": HIDDEN,
+        "index_head_dim": INDEX_HEAD_DIM,
+        "index_n_heads": INDEX_HEADS,
+        "index_topk": index_topk,
+        "initializer_range": 0.02,
+        "max_position_embeddings": 512,
+        "model_type": "deepseek_v4",
+        "moe_intermediate_size": MOE_INTER,
+        "n_routed_experts": EXPERTS,
+        "n_shared_experts": 1,
+        "norm_topk_prob": true,
+        "num_attention_heads": HEADS,
+        "num_experts_per_tok": TOP_K_EXPERTS,
+        "num_hash_layers": HASH_LAYERS,
+        "num_hidden_layers": LAYERS,
+        "num_key_value_heads": 1,
+        "num_nextn_predict_layers": 1,
+    });
+    // apart, since one `json!` of every key passes the macro's recursion limit
+    let rest = serde_json::json!({
+        "o_groups": O_GROUPS,
+        "o_lora_rank": O_LORA,
+        "q_lora_rank": Q_LORA,
+        "qk_rope_head_dim": QK_ROPE,
+        "rms_norm_eps": 1e-6,
+        "rope_scaling": {
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "factor": 4,
+            "original_max_position_embeddings": 128,
+            "type": "yarn"
+        },
+        "rope_theta": 10000,
+        "routed_scaling_factor": 1.5,
+        "scoring_func": "sqrtsoftplus",
+        "sliding_window": 8,
+        "swiglu_limit": 2.0,
+        "tie_word_embeddings": false,
+        "topk_method": "noaux_tc",
+        "torch_dtype": "bfloat16",
+        "use_cache": true,
+        "vocab_size": VOCAB
+    });
+    let rest = rest.as_object().expect("an object").clone();
+    config.as_object_mut().expect("an object").extend(rest);
+    config
+}
+
+fn checkpoint_dir(config: &serde_json::Value) -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    for file in FIXTURE_FILES {
+        std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;
+    }
+    std::fs::copy(TOKENIZER, dir.path().join("tokenizer.json"))?;
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    Ok(dir)
+}
+
+struct Tiny {
+    published: tempfile::TempDir,
+    /// The same values with no quantization.
+    decoded: tempfile::TempDir,
+}
+
+fn build_tiny(experts: ExpertDtype, index_topk: usize) -> anyhow::Result<Tiny> {
+    let mut config = tiny_config(index_topk);
+    let decoded = checkpoint_dir(&config)?;
+    set_quantization(&mut config, experts);
+    let published = checkpoint_dir(&config)?;
+    let mut weights = tiny_weights()?;
+    if experts == ExpertDtype::Fp8 {
+        // V4-Flash-Base repeats the model's own embeddings and head under its MTP layer
+        for (copy, own) in [("emb.tok_emb", "embed"), ("head", "head")] {
+            let own = weights[&format!("{own}.weight")].clone();
+            weights.insert(format!("mtp.0.{copy}.weight"), own);
+        }
+    }
+    let (stored, values) = publish(&weights, experts)?;
+    save_stored(&stored, published.path())?;
+    inference_tensor::safetensors::save(&values, decoded.path().join("model.safetensors"))?;
+    Ok(Tiny { published, decoded })
+}
+
+fn prompt() -> Vec<u32> {
+    (0..PROMPT_LEN)
+        .map(|i| ((i * 7 + 3) % (VOCAB - 2) + 2) as u32)
+        .collect()
+}
+
+fn reference(
+    experts: ExpertDtype,
+    index_topk: usize,
+    dir: &Path,
+) -> anyhow::Result<ReferenceLogits> {
+    let kept = if index_topk == DENSE_TOPK {
+        "_dense"
+    } else {
+        ""
+    };
+    transformers_golden(&format!("deepseek_v4_{}{kept}", experts.name()), || {
+        run_transformers_reference(
+            "deepseek_v4",
+            &serde_json::json!({
+                "ckpt_dir": dir.to_string_lossy(),
+                "prompt": prompt(),
+                "prompt_rows": PROMPT_ROWS,
+                "decode_steps": DECODE_STEPS,
+            }),
+        )
+    })
+}
+
+fn f32_cpu_cache() {
+    // the reference's cache is F32, ours F16 by default
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+}
+
+async fn load_on(dir: &Path, device: &str, paged: bool) -> anyhow::Result<Model> {
+    let mut builder = TextModelBuilder::new(dir.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device(device);
+    if paged {
+        builder = builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+    }
+    Ok(builder.build().await?)
+}
+
+async fn check_on(device: &str, index_topk: usize, tol: f32) -> anyhow::Result<()> {
+    for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
+        let tiny = build_tiny(experts, index_topk)?;
+        let reference = reference(experts, index_topk, tiny.published.path())?;
+        for paged in [false, true] {
+            let label = format!("deepseek_v4 {} {device} paged={paged}", experts.name());
+            let model = load_on(tiny.published.path(), device, paged).await?;
+            assert_matches_reference_logits(&label, &model, &prompt(), &reference, tol).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The GPU kernels round activations. The sparse attention turns that into other entries kept, so there it keeps all of
+/// them; the same values unpacked agree on CUDA to 1e-5 with it sparse.
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+async fn check_on_gpu(device: &str, tol: f32, decoded_tol: f32) -> anyhow::Result<()> {
+    check_on(device, DENSE_TOPK, tol).await?;
+    for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
+        let tiny = build_tiny(experts, SPARSE_TOPK)?;
+        let reference = reference(experts, SPARSE_TOPK, tiny.published.path())?;
+        let label = format!("deepseek_v4 {} decoded {device}", experts.name());
+        let model = load_on(tiny.decoded.path(), device, true).await?;
+        assert_matches_reference_logits(&label, &model, &prompt(), &reference, decoded_tol).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn published_layout_matches_transformers() -> anyhow::Result<()> {
+    f32_cpu_cache();
+    check_on("cpu", SPARSE_TOPK, CPU_TOL).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn published_layout_cuda_matches_transformers() -> anyhow::Result<()> {
+    if Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    check_on_gpu("cuda:0", CUDA_TOL, DECODED_CUDA_TOL).await
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn published_layout_vulkan_matches_transformers() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    check_on_gpu("vulkan:0", VULKAN_TOL, DECODED_VULKAN_TOL).await
+}
+
+#[tokio::test]
+async fn published_layout_converts_to_gguf() -> anyhow::Result<()> {
+    f32_cpu_cache();
+    for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
+        let tiny = build_tiny(experts, SPARSE_TOPK)?;
+        let reference = reference(experts, SPARSE_TOPK, tiny.published.path())?;
+        let gguf = tempfile::tempdir()?;
+        convert_hf_to_gguf(
+            tiny.published.path(),
+            &gguf.path().join(GGUF),
+            "deepseek-v3",
+        )?;
+        let label = format!("deepseek_v4 {} GGUF", experts.name());
+        let model = load_gguf_cpu(gguf.path(), GGUF, tiny.published.path(), true).await?;
+        assert_matches_reference_logits(&label, &model, &prompt(), &reference, CPU_TOL).await?;
+    }
+    Ok(())
+}
+
+fn load_model(dir: &Path) -> anyhow::Result<DeepseekV4> {
+    let config = std::fs::read_to_string(dir.join("config.json"))?;
+    let mut config = DeepseekV4Config::from_json(&config)?;
+    config.mtp = true;
+    let vb = from_mmaped_safetensors(
+        vec![dir.join("model.safetensors")],
+        Some(DType::F32),
+        &Device::Cpu,
+        Vec::new(),
+        true,
+        None,
+        |_| true,
+        Arc::new(|_| DeviceForLoadTensor::Base),
+    )?;
+    let meta = NormalLoadingMetadata {
+        mapper: Box::new(DummyDeviceMapper {
+            nm_device: Device::Cpu,
+        }),
+        loading_isq: false,
+        real_device: Device::Cpu,
+        multi_progress: Arc::new(indicatif::MultiProgress::new()),
+        matformer_slicing_config: None,
+        rope_pairing: None,
+        paged_kv: None,
+    };
+    Ok(DeepseekV4::new(
+        &config,
+        vb,
+        meta,
+        AttentionImplementation::Eager,
+    )?)
+}
+
+/// The MTP layer has no reference in transformers, so its packed weights are held to the same values unpacked.
+#[test]
+fn published_mtp_layer_matches_its_decoded_weights() -> anyhow::Result<()> {
+    const TOKENS: usize = 5;
+    f32_cpu_cache();
+    for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
+        let tiny = build_tiny(experts, SPARSE_TOPK)?;
+        let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED);
+        let embeds = rand_tensor(rng, &[1, TOKENS, HIDDEN], 1.0)?;
+        let hidden = rand_tensor(rng, &[1, TOKENS, HC_MULT, HIDDEN], 1.0)?;
+        let logits = |dir: &Path| -> anyhow::Result<Vec<f32>> {
+            let (logits, _) = load_model(dir)?.mtp_draft_logits_direct(&embeds, &hidden, &[0])?;
+            Ok(logits.flatten_all()?.to_vec1()?)
+        };
+        let diff = max_abs_diff(
+            &logits(tiny.published.path())?,
+            &logits(tiny.decoded.path())?,
+        );
+        eprintln!("deepseek_v4 {} MTP logits: {diff:.3e}", experts.name());
+        anyhow::ensure!(
+            diff < DECODED_TOL,
+            "{experts:?}: MTP logits differ by {diff}"
+        );
+    }
+    Ok(())
+}
+
+async fn drafts_change_nothing_on(device: &str, tol: f32) -> anyhow::Result<()> {
+    for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
+        let tiny = build_tiny(experts, DENSE_TOPK)?;
+        let dir = tiny.published.path();
+        let plain = load_on(dir, device, true).await?;
+        let drafting = TextModelBuilder::new(dir.to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_device(device)
+            .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+            .with_builtin_mtp(Some(2))
+            .build()
+            .await?;
+        let plain = greedy_decode(&plain, &prompt(), DECODE_STEPS).await?;
+        let drafted = greedy_decode(&drafting, &prompt(), DECODE_STEPS).await?;
+        assert_decode_close("published MTP vs plain", &plain, &drafted, tol)?;
+    }
+    Ok(())
+}
+
+// a GPU build has no paged attention on the CPU, which MTP needs
+#[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
+#[tokio::test]
+async fn published_mtp_layer_drafts() -> anyhow::Result<()> {
+    f32_cpu_cache();
+    drafts_change_nothing_on("cpu", CPU_TOL).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn published_mtp_layer_drafts_cuda() -> anyhow::Result<()> {
+    if Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    drafts_change_nothing_on("cuda:0", CUDA_TOL).await
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn published_mtp_layer_drafts_vulkan() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    drafts_change_nothing_on("vulkan:0", VULKAN_TOL).await
+}
+
+/// V4-Flash-0731 and Vision-Exp ship a DSpark drafter under `mtp.`: not an MTP layer, and no part of the model.
+#[tokio::test]
+async fn dspark_drafter_tensors_are_no_mtp_layer() -> anyhow::Result<()> {
+    f32_cpu_cache();
+    let tiny = build_tiny(ExpertDtype::Fp4, SPARSE_TOPK)?;
+    let reference = reference(ExpertDtype::Fp4, SPARSE_TOPK, tiny.published.path())?;
+    let mut w = Weights {
+        rng: StdRng::seed_from_u64(WEIGHT_SEED + 1),
+        tensors: tiny_weights()?,
+    };
+    w.tensors.retain(|name, _| {
+        !["enorm", "hnorm", "e_proj", "h_proj"]
+            .iter()
+            .any(|module| name.starts_with(&format!("mtp.0.{module}.")))
+    });
+    for layer in 1..3 {
+        w.block(&format!("mtp.{layer}"), 0, None)?;
+    }
+    w.matrix("mtp.0.main_proj".into(), HIDDEN, 3 * HIDDEN)?;
+    w.norm("mtp.0.main_norm".into(), HIDDEN)?;
+    w.rand(
+        "mtp.2.markov_head.markov_w1.weight".into(),
+        &[VOCAB, 32],
+        0.1,
+    )?;
+    w.rand(
+        "mtp.2.markov_head.markov_w2.weight".into(),
+        &[VOCAB, 32],
+        0.1,
+    )?;
+    w.rand(
+        "mtp.2.confidence_head.proj.weight".into(),
+        &[1, HIDDEN + 32],
+        0.1,
+    )?;
+    let dir = tiny.published.path();
+    save_stored(&publish(&w.tensors, ExpertDtype::Fp4)?.0, dir)?;
+
+    let model = load_hf_cpu(dir, true).await?;
+    let label = "deepseek_v4 beside a DSpark drafter";
+    assert_matches_reference_logits(label, &model, &prompt(), &reference, CPU_TOL).await?;
+    let gguf = tempfile::tempdir()?;
+    convert_hf_to_gguf(dir, &gguf.path().join(GGUF), "deepseek-v3")?;
+    let model = load_gguf_cpu(gguf.path(), GGUF, dir, true).await?;
+    let label = "deepseek_v4 GGUF converted beside a DSpark drafter";
+    assert_matches_reference_logits(label, &model, &prompt(), &reference, CPU_TOL).await?;
+    let error = TextModelBuilder::new(dir.to_string_lossy())
+        .with_device("cpu")
+        .with_builtin_mtp(Some(2))
+        .build()
+        .await
+        .err()
+        .expect("a DSpark drafter must not load as an MTP layer");
+    let error = format!("{error:?}");
+    anyhow::ensure!(error.contains("DSpark"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn codes_without_their_scale_are_refused() -> anyhow::Result<()> {
+    for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
+        let tiny = build_tiny(experts, SPARSE_TOPK)?;
+        let dir = tiny.published.path();
+        let (mut stored, _) = publish(&tiny_weights()?, experts)?;
+        for module in [
+            "layers.0.attn.wq_a",
+            "layers.0.attn.wo_a",
+            "layers.2.attn.indexer.wq_b",
+            "layers.2.ffn.shared_experts.w1",
+            "layers.2.ffn.experts.0.w1",
+            "layers.2.ffn.experts.1.w2",
+            "mtp.0.e_proj",
+        ] {
+            let name = format!("{module}.scale");
+            let scale = stored.remove(&name).expect("a published scale");
+            save_stored(&stored, dir)?;
+            let error = load_model(dir)
+                .err()
+                .unwrap_or_else(|| panic!("{experts:?} {module} loaded without its scale"));
+            let error = format!("{error:?}");
+            anyhow::ensure!(error.contains(module), "{module}: {error}");
+            let gguf = tempfile::tempdir()?;
+            let error = convert_hf_to_gguf(dir, &gguf.path().join(GGUF), "deepseek-v3")
+                .err()
+                .unwrap_or_else(|| panic!("{experts:?} {module} converted without its scale"));
+            anyhow::ensure!(format!("{error:?}").contains(module), "{module}: {error:?}");
+            stored.insert(name, scale);
+        }
+    }
+    Ok(())
+}

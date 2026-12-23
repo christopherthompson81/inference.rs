@@ -611,13 +611,18 @@ def _dequantize_blockwise_fp8(raw: dict) -> dict:
 
 def run_blockwise_fp8(payload: dict) -> dict:
     """Any causal LM's blockwise FP8 checkpoint, dequantized to F32 and loaded under its published names."""
-    from transformers import AutoModelForCausalLM
-
     config = json.load(open(f"{payload['ckpt_dir']}/config.json"))
     del config["quantization_config"]
     mtp_layer = f"model.layers.{config['num_hidden_layers']}."
     weights = _dequantize_blockwise_fp8(load_file(f"{payload['ckpt_dir']}/model.safetensors"))
     weights = {k: v.contiguous() for k, v in weights.items() if not k.startswith(mtp_layer)}
+    return _greedy_reference(config, weights, payload)
+
+
+def _greedy_reference(config: dict, weights: dict, payload: dict) -> dict:
+    """Logits of a prompt and of cached greedy steps from an F32 checkpoint, with no weight missing or left over."""
+    from transformers import AutoModelForCausalLM
+
     with tempfile.TemporaryDirectory() as dense_dir:
         json.dump(config, open(f"{dense_dir}/config.json", "w"))
         save_file(weights, f"{dense_dir}/model.safetensors", metadata={"format": "pt"})
@@ -633,14 +638,88 @@ def run_blockwise_fp8(payload: dict) -> dict:
         for _ in range(payload["decode_steps"]):
             out = model(input_ids=ids, past_key_values=cache, use_cache=True)
             cache = out.past_key_values
-            logits.extend([round(x, 6) for x in row] for row in out.logits[0].tolist())
+            rows = out.logits[0][-payload.get("prompt_rows", len(payload["prompt"])) :]
+            logits.extend([round(x, 6) for x in row] for row in rows.tolist())
             ids = out.logits[:, -1:].argmax(-1)
             tokens.append(int(ids))
     return {"tokens": tokens, "logits": logits}
 
 
+INT4_PER_WORD = 8
+
+
+def _dequantize_packed_int4(raw: dict) -> dict:
+    """compressed-tensors' `unpack_from_int32` and its symmetric group dequantization, in F32."""
+    out = {}
+    for name, value in raw.items():
+        if name.endswith((".weight_scale", ".weight_shape")):
+            continue
+        if not name.endswith(".weight_packed"):
+            assert value.dtype in (torch.bfloat16, torch.float32), name
+            out[name] = value.float()
+            continue
+        module = name.removesuffix(".weight_packed")
+        rows, cols = raw[f"{module}.weight_shape"].tolist()
+        codes = torch.stack([(value >> (4 * i)) & 0xF for i in range(INT4_PER_WORD)], dim=-1)
+        codes = codes.reshape(rows, -1)[:, :cols]
+        scale = raw[f"{module}.weight_scale"].float()
+        out[f"{module}.weight"] = (codes - 8).float() * scale.repeat_interleave(cols // scale.shape[1], 1)
+    return out
+
+
+def run_pack_quantized(payload: dict) -> dict:
+    """The text model of a checkpoint with compressed-tensors `pack-quantized` int4 weights, decoded to F32."""
+    config = json.load(open(f"{payload['ckpt_dir']}/config.json"))[payload["config"]]
+    del config["quantization_config"]
+    # Kimi K2's remote code is DeepSeek V3's
+    config["model_type"] = {"kimi_k2": "deepseek_v3"}.get(config["model_type"], config["model_type"])
+    prefix = payload["prefix"]
+    weights = _dequantize_packed_int4(load_file(f"{payload['ckpt_dir']}/model.safetensors"))
+    weights = {k.removeprefix(prefix): v.contiguous() for k, v in weights.items() if k.startswith(prefix)}
+    return _greedy_reference(config, weights, payload)
+
+
+MXFP4_GROUP = 32
+MXFP4_VALUES = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+
+
+def _dequantize_deepseek_v4(raw: dict) -> dict:
+    """The FP8 and MXFP4 weights of DeepSeek's V4 files in F32, as llama.cpp's converter reads them."""
+    values = torch.tensor(MXFP4_VALUES + [-v for v in MXFP4_VALUES])
+    out = {}
+    for name, value in raw.items():
+        if name.endswith(".scale"):
+            continue
+        scale = raw.get(f"{name.removesuffix('.weight')}.scale")
+        assert (value.dtype in (torch.float8_e4m3fn, torch.int8)) == (scale is not None), name
+        if scale is None:
+            out[name] = value if value.dtype == torch.int64 else value.float()
+            continue
+        if scale.dtype != torch.float32:
+            scale = torch.exp2(scale.view(torch.uint8).float() - 127)
+        if value.dtype == torch.int8:
+            pairs = value.view(torch.uint8).long()
+            value = values[torch.stack([pairs & 0xF, pairs >> 4], dim=-1)].flatten(1)
+            scale = scale.repeat_interleave(MXFP4_GROUP, 1)
+        else:
+            value = value.float()
+            scale = scale.repeat_interleave(FP8_BLOCK, 0).repeat_interleave(FP8_BLOCK, 1)
+        out[name] = value * scale[: value.shape[0], : value.shape[1]]
+    return out
+
+
+def run_deepseek_v4(payload: dict) -> dict:
+    """DeepSeek V4 from its published layout; transformers has no MTP layer."""
+    config = json.load(open(f"{payload['ckpt_dir']}/config.json"))
+    del config["quantization_config"], config["expert_dtype"]
+    weights = _dequantize_deepseek_v4(load_file(f"{payload['ckpt_dir']}/model.safetensors"))
+    weights = {k: v.contiguous() for k, v in weights.items() if not k.startswith("mtp.")}
+    return _greedy_reference(config, weights, payload)
+
+
 HANDLERS = {
     "blockwise_fp8": run_blockwise_fp8,
+    "deepseek_v4": run_deepseek_v4,
     "glm4v": run_glm4v,
     "glm5_next": run_glm5_next,
     "glm5_next_vl": run_glm5_next_vl,
@@ -648,6 +727,7 @@ HANDLERS = {
     "minimax_m2": run_minimax_m2,
     "minimax_m3": run_minimax_m3,
     "minimax_m3_vl": run_minimax_m3_vl,
+    "pack_quantized": run_pack_quantized,
 }
 
 

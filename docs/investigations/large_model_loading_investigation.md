@@ -432,3 +432,143 @@ string keep it, and 7 render neither.
 
 Implication: a template that mentions a part's text is tried with a string, and gets lists only when the string is lost
 and the list is not.
+
+# Packed int4 experts (Kimi K2.5 and K2.6)
+
+## Run 40 - 2026-12-23 09:19
+
+Question: does the published layout fail on a tiny copy, and how? The copy has the published config keys, tensor names,
+types and `quantization_config` (`pack-quantized`: `weight_packed` I32, `weight_scale` BF16, `weight_shape`).
+
+Command: `scripts/local_ci.sh --tests --filter='test(/kimi_k25_int4_experts_match/)'` with the new branch disabled
+
+Finding: `Failed to parse Kimi-K2.5 config: ... compressed-tensors config contains no supported FP8, NVFP4, MXFP4, or
+int4 groups`: refused before any weight is read.
+
+Which of our formats holds the values? The code is `q + 8` in four bits, first value in the low nibble, one scale to 32
+values, value `q * scale`. MXFP4 and NVFP4 have no 5, 7 or -8. GGUF's Q4_0 has the same codes and groups and a scale in
+F16, so a BF16 scale has to be exact in F16. Read by range, 24 random expert scale tensors of each repo (11,010,048
+values each): 0.0021 to 0.0356, none negative or zero, all exact in F16.
+
+Implication: Q4_0, whose kernels every backend has, holds the sampled weights without loss. The other scales are not
+read; the loader checks each and refuses one that is not exact.
+
+## Run 41 - 2026-12-23 09:29
+
+Question: do the experts as Q4_0 match transformers, and what is left of the difference?
+
+Command: `scripts/local_ci.sh --tests --cuda --filter='test(/kimi_k25_int4|packed_int4/)'`, 12 prompt positions and 6
+cached steps against transformers' DeepSeek V3 on the weights decoded to F32. The script's decoder gives what
+compressed-tensors 0.17 gives on random codes, bit for bit.
+
+Finding, largest differences:
+
+| | same values unpacked | packed |
+| --- | --- | --- |
+| CPU | 5.7e-5 | 1.8e-2 |
+| CUDA | 7.0e-4 | 7.0e-2 |
+| CUDA, 3 of 4 experts cached | | 1.8e-2 |
+
+Swapped nibbles: 2.96. Inverted scale: 3.40. Gate and up swapped: 0.79. All fail.
+
+Implication: the packed experts cost far more than the engines' other differences. Run 42 looks for the cause.
+
+## Run 42 - 2026-12-23 09:41
+
+Question: is that the int8 activations of the Q4_0 kernels, or a fault? DeepSeek V4's MXFP4 experts raised the same
+question in Run 16.
+
+Command: `four_bit_kernels_differ_from_exact_products_by_int8_activations_alone`: the kernels against exact products,
+once with the activations as they are and once rounded to int8 by groups of 32
+
+Finding, relative errors:
+
+| kernel | int8 activations | exact activations |
+| --- | --- | --- |
+| Q4_0, one row / 33 rows / experts | 1.7e-7 / 3.9e-7 / 1.0e-7 | 5.7e-3 / 5.4e-3 / 1.2e-2 |
+| MXFP4, one row / 33 rows / experts | 7.6e-8 / 3.7e-7 / 7.7e-8 | 4.8e-3 / 5.5e-3 / 1.1e-2 |
+
+Dead ends: with the step in full precision the errors are 2e-4, and 3e-3 to 6e-3 for the experts, whose hidden values
+are rounded a second time; that is the F16 the blocks keep the step in, not BF16 hidden values as first guessed.
+MXFP4's prompt kernel alone keeps a full step.
+
+On the CPU, Q4_0 over one row is at 1.5e-7 from the int8 product, but MXFP4 and Q4_0 over 33 rows are 5.4e-3 away, as
+far as exact products are: they do not round.
+
+Implication: both formats' kernels are right, and int8 activations are the whole difference on CUDA.
+
+# DeepSeek V4's published layout
+
+## Run 43 - 2026-12-23 10:06
+
+Question: do both layouts match transformers, with sparse attention, the last 8 of 134 prompt positions and 6 cached
+steps?
+
+Command: `scripts/local_ci.sh --tests --filter='test(/deepseek_v4/)'`; the reference decodes the weights with a script
+that follows llama.cpp's converter
+
+Finding, largest differences on the CPU: FP4 5.8e-6, FP8 7.2e-6, the same through our GGUFs (6.7e-6 and 7.2e-6). The
+MTP layer has no reference in transformers: its logits are within 1.4e-6 of the same values unpacked.
+
+Dead end: FP8 experts were first off by 3.0, by no fault of the layout. `BlockwiseFP8Linear::dequantize_w` read a stack
+of experts as one matrix, which is right only when each has whole blocks of 128 rows; the tiny ones have 64, the
+published ones 2048 and 4096. It now reads each expert apart.
+
+Faults put in on purpose, all caught: nibbles swapped (MTP logits off by 2.2), E8M0 inverted (7.4), gate and up swapped
+(3.3), `wo_a`'s groups reversed (4.5).
+
+llama.cpp's converter on the FP4 checkpoint writes the 12 expert tensors byte for byte as ours does. It stores the FP8
+weights as Q8_0, with loss; ours keeps their values. It refuses the FP8 experts.
+
+## Run 44 - 2026-12-23 10:11
+
+Question: FP4 is off by 0.84 on CUDA. The kernels, or the tiny model making much of little, as asked since Run 16?
+
+Command: the same checkpoints packed and unpacked, with the sparse attention keeping 4 entries or all of them, on CUDA
+
+Finding, largest differences from transformers:
+
+| | FP4 | FP8 |
+| --- | --- | --- |
+| unpacked, 4 kept | 7.6e-6 | 6.2e-6 |
+| packed, 4 kept | 0.84 | 1.12 |
+| unpacked, all kept | 7.2e-6 | 7.5e-6 |
+| packed, all kept | 7.3e-2 | 5.4e-2 |
+
+The same in llama.cpp on the file of Run 16, against its own F32 logits: off by up to 2.2 with the MXFP4 experts on the
+CPU and on CUDA, and also with BF16 ones. With every entry kept its four runs are within 0.1 of each other.
+
+Implication: the 2.1 of Run 16 is no fault of the kernel. Run 42 shows the MXFP4 kernels exact up to int8 activations;
+a rounding of 1e-2 changes which entries the sparse attention keeps, and in a model of 4 kept entries one is a
+quarter of them. CUDA is held to the references with all entries kept, and unpacked with 4.
+
+## Run 45 - 2026-12-23 10:16
+
+Question: what do tiny checkpoints in the published layouts do before the fix? Two were built from the headers of
+V4-Flash, V4-Pro, V4-Flash-0731, Vision-Exp and V4-Flash-Base: FP8 E4M3 weights in 128x128 blocks with E8M0 `.scale` and
+MXFP4 experts packed in I8 (`expert_dtype` fp4), or FP8 for every weight and expert with F32 `.scale` (fp8, Flash-Base).
+
+Command: the tests of `deepseek_v4_published_tiny` and the vision one against the sources of the previous commit
+
+Finding: all seven fail. FP4: `unsupported safetensor dtype I8`. FP8: the model loads with every scale ignored, and
+stops at the first request with `dtype mismatch in matmul, lhs: F32, rhs: F8E4M3`; taking a scale out of the file
+raises no error. Our converter: `layers.0.attn.wkv.scale`, a type it does not know.
+
+Causes: only `weight_scale` and `weight_scale_inv` were known as scale names, and a config with nothing in
+`modules_to_not_convert` lets a module without one load plainly; `wo_a` never looked at the quantization config;
+`expert_dtype` was not read.
+
+From llama.cpp's converter: the first value of a pair is in the low nibble, E8M0 is `2^(code - 127)`, and both formats
+multiply by the scale.
+
+## Run 46 - 2026-12-23 10:20
+
+Question: do the `mtp.` tensors that are no MTP layer get in the way?
+
+Command: `test(/dspark_drafter|published/)`, and a comparison by range of V4-Flash-Base's
+`mtp.0.emb.tok_emb` and `mtp.0.head` with the model's own `embed` and `head`
+
+Finding: V4-Flash-0731 and Vision-Exp hold a DSpark drafter there (`mtp.0.main_proj`, `mtp.2.markov_head`,
+`confidence_head`). A tiny model with those tensors loads, runs and converts as without them, and asking for MTP is
+refused with a message that names DSpark. V4-Flash-Base's two extra tensors equal the model's own in the 32 rows read
+of each, so using the model's own is right.
