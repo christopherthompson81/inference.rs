@@ -1379,7 +1379,10 @@ mod tests {
                     }
                 };
                 let src = Arc::new(Buffer::with_bytes(context.device(), &src_bytes)?);
-                let out = Arc::new(Buffer::new(context.device(), out_bytes.next_multiple_of(4))?);
+                let out = Arc::new(Buffer::new(
+                    context.device(),
+                    out_bytes.next_multiple_of(4),
+                )?);
                 let op = QuantizeExtWeight {
                     kind,
                     src_dtype,
