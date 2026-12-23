@@ -2564,6 +2564,131 @@ pub(crate) fn afq_dequantize(
     Ok(Some(tensor_of(out, dims)))
 }
 
+fn quant_src_dtype(dtype: DType) -> Option<inference_vulkan::QuantizeSrcDType> {
+    match dtype {
+        DType::F32 => Some(inference_vulkan::QuantizeSrcDType::F32),
+        DType::F16 => Some(inference_vulkan::QuantizeSrcDType::F16),
+        DType::BF16 => Some(inference_vulkan::QuantizeSrcDType::Bf16),
+        _ => None,
+    }
+}
+
+pub(crate) fn afq_quantize(
+    w: &Tensor,
+    group_size: usize,
+    bits: usize,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    let (Some(&cols), true) = (w.dims().last(), w.rank() >= 2) else {
+        return Ok(None);
+    };
+    let Some(src_dtype) = quant_src_dtype(w.dtype()) else {
+        return Ok(None);
+    };
+    if !w.device().is_vulkan()
+        || !w.is_contiguous()
+        || !matches!(bits, 2 | 3 | 4 | 6 | 8)
+        || group_size == 0
+        || !group_size.is_multiple_of(32)
+        || !cols.is_multiple_of(group_size)
+    {
+        return Ok(None);
+    }
+    let (wb, w_offset) = bound(w, w.dtype())?;
+    if w_offset != 0 {
+        return Ok(None);
+    }
+    let total_elems = w.elem_count();
+    let total_groups = total_elems / group_size;
+    let w_q_count = (total_elems * bits) / 32;
+    let device = w.device().as_vulkan_device()?.clone();
+    let dtype = w.dtype();
+    let w_q = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(w_q_count * 4))?),
+        device: device.clone(),
+        count: w_q_count,
+        dtype: DType::U32,
+    };
+    let scales = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(total_groups * dtype.size_in_bytes()))?),
+        device: device.clone(),
+        count: total_groups,
+        dtype,
+    };
+    let biases = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(total_groups * dtype.size_in_bytes()))?),
+        device: device.clone(),
+        count: total_groups,
+        dtype,
+    };
+    device
+        .context
+        .record(|r| {
+            r.afq_quantize(&inference_vulkan::AfqQuantize {
+                src_dtype,
+                bits,
+                group_size,
+                total_groups,
+                src: &wb,
+                w_q: &w_q.buffer,
+                scales: &scales.buffer,
+                biases: &biases.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    let mut wq_dims = w.dims().to_vec();
+    *wq_dims.last_mut().expect("rank checked") = (cols * bits) / 32;
+    let mut sb_dims = w.dims().to_vec();
+    *sb_dims.last_mut().expect("rank checked") = cols / group_size;
+    Ok(Some((
+        tensor_of(w_q, wq_dims),
+        tensor_of(scales, sb_dims.clone()),
+        tensor_of(biases, sb_dims),
+    )))
+}
+
+pub(crate) fn hqq_bitpack(wq: &Tensor, bits: usize) -> Result<Option<Tensor>> {
+    if !wq.device().is_vulkan() || !wq.is_contiguous() || wq.rank() != 2 {
+        return Ok(None);
+    }
+    let (rows, width) = (wq.dims()[0], wq.dims()[1]);
+    let (src_dtype, out_dtype, step) = match bits {
+        1 => (DType::U8, DType::U8, rows / 8),
+        2 => (DType::U8, DType::U8, rows / 4),
+        3 => (DType::U32, DType::I32, rows / 10),
+        4 => (DType::U8, DType::U8, rows / 2),
+        8 => (DType::U8, DType::U8, rows),
+        _ => return Ok(None),
+    };
+    if step == 0 || wq.dtype() != src_dtype {
+        return Ok(None);
+    }
+    let (src_buf, src_offset) = bound(wq, src_dtype)?;
+    if src_offset != 0 {
+        return Ok(None);
+    }
+    let device = wq.device().as_vulkan_device()?.clone();
+    let out_count = step * width;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(out_count * out_dtype.size_in_bytes()))?),
+        device: device.clone(),
+        count: out_count,
+        dtype: out_dtype,
+    };
+    device
+        .context
+        .record(|r| {
+            r.hqq_bitpack(&inference_vulkan::HqqBitpack {
+                bits,
+                num_input_rows: rows,
+                input_width: width,
+                src: &src_buf,
+                out: &out.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, &[step, width])))
+}
+
 pub(crate) fn bnb_dequantize(
     weight: &Tensor,
     absmax: &Tensor,

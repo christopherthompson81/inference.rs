@@ -151,8 +151,14 @@ impl HqqBits {
     pub(crate) fn bitpack_type(&self) -> impl Fn(Tensor) -> Result<Tensor> + use<> {
         match self {
             Self::Eight => |wq: Tensor| -> Result<Tensor> {
-                #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
                 let device = wq.device();
+
+                if device.is_vulkan() {
+                    let wq_u8 = wq.to_dtype(DType::U8)?;
+                    if let Some(packed) = inference_tensor::vulkan::hqq_bitpack(&wq_u8, 8)? {
+                        return Ok(packed);
+                    }
+                }
 
                 #[cfg(feature = "cuda")]
                 if device.is_cuda() {
@@ -234,8 +240,14 @@ impl HqqBits {
                 wq.to_dtype(DType::U8)
             },
             Self::Four => |wq_in: Tensor| -> Result<Tensor> {
-                #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
                 let device = wq_in.device();
+
+                if device.is_vulkan() {
+                    let wq_u8 = wq_in.to_dtype(DType::U8)?;
+                    if let Some(packed) = inference_tensor::vulkan::hqq_bitpack(&wq_u8, 4)? {
+                        return Ok(packed);
+                    }
+                }
 
                 #[cfg(feature = "cuda")]
                 if device.is_cuda() {
@@ -331,8 +343,14 @@ impl HqqBits {
                 a.leftshift(4)?.bitwise_or(&b)
             },
             Self::Two => |wq_in: Tensor| -> Result<Tensor> {
-                #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
                 let device = wq_in.device();
+
+                if device.is_vulkan() {
+                    let wq_u8 = wq_in.to_dtype(DType::U8)?;
+                    if let Some(packed) = inference_tensor::vulkan::hqq_bitpack(&wq_u8, 2)? {
+                        return Ok(packed);
+                    }
+                }
 
                 #[cfg(feature = "cuda")]
                 if device.is_cuda() {
@@ -411,6 +429,12 @@ impl HqqBits {
                     &wq_in.to_dtype(DType::U32)?,
                 )?;
 
+                if device.is_vulkan()
+                    && let Some(packed) = inference_tensor::vulkan::hqq_bitpack(&wq, 3)?
+                {
+                    return Ok(packed);
+                }
+
                 #[cfg(feature = "cuda")]
                 if device.is_cuda() {
                     // Use CUDA kernel for efficient 3-bit packing
@@ -480,8 +504,14 @@ impl HqqBits {
                     .bitwise_or(&j)
             },
             Self::One => |wq_in: Tensor| -> Result<Tensor> {
-                #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
                 let device = wq_in.device();
+
+                if device.is_vulkan() {
+                    let wq_u8 = wq_in.to_dtype(DType::U8)?;
+                    if let Some(packed) = inference_tensor::vulkan::hqq_bitpack(&wq_u8, 1)? {
+                        return Ok(packed);
+                    }
+                }
 
                 #[cfg(feature = "cuda")]
                 if device.is_cuda() {
