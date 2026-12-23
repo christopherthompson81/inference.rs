@@ -66,7 +66,6 @@ impl SupportedArch for NormalLoaderType {
                 | Self::MimoV2
                 | Self::LladaMoe
                 | Self::Rnd1
-                | Self::Arcee
                 | Self::Jais2
                 | Self::Spark2_5
                 | Self::SmallThinker

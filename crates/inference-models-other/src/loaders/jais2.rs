@@ -13,11 +13,11 @@ impl NormalModelLoader for Jais2Loader {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = Jais2Config::from_json(config)?;
-        let spec = cfg.decoder_spec();
+        let spec = cfg.decoder_spec()?;
         Ok(Box::new(Jais2Model::new(
             &spec,
             vb,
-            false,
+            self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
             attention_mechanism,
         )?))

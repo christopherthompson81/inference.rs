@@ -77,3 +77,49 @@ Dame Cathedral ...", the same facts as llama.cpp in other words. Both fall into 
 
 **Implies:** 1.7-bit experts behind a 256-way router amplify rounding, so llama.cpp is this far from itself and this file
 cannot show a difference under about 0.1. The exact check is the tiny one; the BF16 checkpoint is the next.
+
+## Run 5 - 2026-12-23 10:55
+
+**Question:** are the reported faults of Arcee and Jais 2 real?
+
+**Command:** the `arcee` and `jais2` cases of `published_tiny` on the unchanged models.
+
+**Finding:** both fail. The loaders passed `false` for the pairing, so safetensors rotated adjacent pairs: Arcee is off by
+3.1 (its YaRN scaling was ignored too), Jais 2 by 2.3. For the GGUFs it is the other way round: llama.cpp's converter
+permutes Arcee's Q and K and leaves Jais 2's alone, while the schema table had half-split for both. Not in the reports:
+- a published Jais 2 GGUF does not load at all, because the `jais-2` pre-tokenizer was unknown (`jais` too);
+- Jais 2 ignored transformers 5's `rope_parameters`, so its base fell back to 10000;
+- both config readers dropped `head_dim`, and Jais 2's dropped the LayerNorm epsilon.
+
+**Implies:** a shared `RopeParameters` reads `rope_scaling` and `rope_parameters` into the decoder's `RopeKind`. After the
+fix the largest difference is 3.4e-6 on the CPU, 2.9e-3 on CUDA. Wrong pairing 2.5 and 2.3, no YaRN 1.8, wrong base 0.6.
+
+## Run 6 - 2026-12-23 10:59
+
+**Question:** does the real AFM-4.5B match llama.cpp, from its safetensors and from its published GGUF?
+
+**Command:** the published safetensors converted to a BF16 GGUF, `llama-perplexity` on that as the base (512 tokens, 6
+chunks), then `inference quantize kld --resident`.
+
+**Finding:** base PPL 18.02.
+
+| run | mean KLD | median | PPL |
+| --- | --- | --- | --- |
+| ours, safetensors | 0.00089 | 0.00048 | 18.08 |
+| ours, BF16 GGUF | 0.00083 | 0.00051 | 18.11 |
+| ours, published Q4_K_M | 0.05442 | 0.02488 | 18.58 |
+| llama.cpp, published Q4_K_M | 0.05444 | 0.02452 | 18.63 |
+
+Greedy text over 48 tokens is the same as llama.cpp's for two of four prompts and splits late on the others, such as
+" Paris. is a true statement. True. The Eiffel Tower is located in London. False ...".
+
+**Implies:** AFM is proven and listed again.
+
+## Run 7 - 2026-12-23 11:03
+
+**Question:** can Jais 2 be run on its published weights?
+
+**Finding:** no. Both official repositories (safetensors and GGUF) sit behind an access form, so not even the config is
+readable here. A public fine-tune in the same layout is the nearest thing; it says nothing about the official config.
+
+**Implies:** Jais 2 stays off the page until someone with access runs the official file.

@@ -345,7 +345,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Arcee,
-        build: build_dense_rms,
+        build: build_arcee,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Apertus,
@@ -357,7 +357,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Jais2,
-        build: build_dense_rms,
+        build: build_jais2,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Plamo,
@@ -1648,6 +1648,27 @@ fn build_k2_horizon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_dense_rms(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     Ok(JsonValue::Object(fields.rms_json()))
+}
+
+fn build_arcee(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    config.insert(
+        "rope_scaling".into(),
+        linear_or_yarn_scaling(metadata, "Arcee")?,
+    );
+    Ok(JsonValue::Object(config))
+}
+
+fn build_jais2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    reject_unsupported_rope_scaling(metadata, "Jais 2")?;
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    config.remove("rms_norm_eps");
+    config.insert("layer_norm_eps".into(), json!(fields.norm_epsilon));
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    Ok(JsonValue::Object(config))
 }
 
 fn build_apertus(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -5002,6 +5023,28 @@ fn rope_scaling_for_llama_family(
         })),
         Some(scaling_type) => Err(NormalConfigSynthesisError::new(format!(
             "Native {family} standalone config cannot represent GGUF RoPE scaling type `{scaling_type}` without its original config"
+        ))),
+    }
+}
+
+/// The scaling as `RopeParameters` reads it.
+fn linear_or_yarn_scaling(metadata: &MetadataView<'_>, family: &str) -> SynthesisResult<JsonValue> {
+    match metadata.optional_string("rope.scaling.type")? {
+        None | Some("none") => Ok(JsonValue::Null),
+        Some("linear") => Ok(json!({
+            "rope_type": "linear",
+            "factor": metadata.required_f64("rope.scaling.factor")?,
+        })),
+        Some("yarn") => Ok(json!({
+            "rope_type": "yarn",
+            "factor": metadata.required_f64("rope.scaling.factor")?,
+            "original_max_position_embeddings": metadata.required_usize("rope.scaling.original_context_length")?,
+            "beta_fast": metadata.optional_f64("rope.scaling.yarn_beta_fast")?,
+            "beta_slow": metadata.optional_f64("rope.scaling.yarn_beta_slow")?,
+            "attention_factor": metadata.optional_f64("rope.scaling.yarn_attn_factor")?,
+        })),
+        Some(scaling_type) => Err(NormalConfigSynthesisError::new(format!(
+            "{family} does not implement GGUF RoPE scaling type `{scaling_type}`"
         ))),
     }
 }

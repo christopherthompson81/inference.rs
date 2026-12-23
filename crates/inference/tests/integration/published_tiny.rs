@@ -185,3 +185,23 @@ async fn maple() -> anyhow::Result<()> {
     })
     .await
 }
+
+#[tokio::test]
+async fn arcee() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "arcee",
+        paged: true,
+        wrong: vec![adjacent_rope(), ("rope_scaling", Value::Null)],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn jais2() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "jais2",
+        paged: true,
+        wrong: vec![adjacent_rope(), ("rope_parameters", Value::Null)],
+    })
+    .await
+}

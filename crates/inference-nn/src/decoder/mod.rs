@@ -38,11 +38,13 @@ pub mod exaone4;
 mod moe;
 mod mtp;
 pub mod qwen3_vl;
+mod rope_parameters;
 mod stream;
 
 pub use eagle3::{EAGLE3_TAPS, Eagle3Config, Eagle3Drafter, Eagle3Target};
 pub use moe::{BLOCK_SPARSE_MOE, MoeRouting, MoeSpec, SharedExpertSpec, SparseMoe};
 pub use mtp::{MtpBlock, MtpHead, MtpHeadParts, MtpSpec, StandardMtpBlock};
+pub use rope_parameters::{RopeParameters, RopeShape};
 
 /// A layer's feed-forward, dense or routed, as most checkpoints name it.
 pub const MLP: &str = "mlp";

@@ -30,6 +30,8 @@ type BpeMerges = Vec<(String, String)>;
 const RWKV_TOKENIZER_MODEL: &str = "rwkv";
 const GPT2_REGEX: &str =
     "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
+// Llama 3's split, its long runs of whitespace cut into powers of two
+const JAIS2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s{512}(?!\S)|\s{256}(?!\S)|\s{128}(?!\S)|\s{64}(?!\S)|\s{32}(?!\S)|\s{16}(?!\S)|\s{8}(?!\S)|\s{4}(?!\S)|\s{1,2}(?!\S)|\s{1}";
 const LLAMA3_REGEX: &str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 /// Kimi K2's split (`tokenization_kimi.py`'s `pat_str`): Han runs apart from other letters, which the intersections
 /// leave out of the word runs.
@@ -710,8 +712,8 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: false,
             normalize_nfc: true,
         },
-        // granite-docling, olmo and exaone4 share llama.cpp's GPT-2 case
-        "gpt-2" | "phi-2" | "modern-bert" | "granite-docling" | "olmo" | "exaone4" => {
+        // granite-docling, olmo, exaone4 and jais share llama.cpp's GPT-2 case
+        "gpt-2" | "phi-2" | "modern-bert" | "granite-docling" | "olmo" | "exaone4" | "jais" => {
             BpePreTokenizerSpec {
                 kind: BpePreTokenizerKind::Gpt2,
                 regexes: &[GPT2_REGEX],
@@ -719,6 +721,12 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
                 normalize_nfc: false,
             }
         }
+        "jais-2" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Llama3,
+            regexes: &[JAIS2_REGEX],
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
         // Granite 3.x / 4.1 convert as refact and EXAONE 3 as exaone: llama.cpp splits both exactly as starcoder
         "starcoder" | "smollm" | "refact" | "exaone" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Starcoder,
@@ -1801,6 +1809,8 @@ mod tests {
             ("qwen4", BpePreTokenizerKind::Qwen2, true, false, 1),
             ("gpt-2", BpePreTokenizerKind::Gpt2, false, false, 1),
             ("phi-2", BpePreTokenizerKind::Gpt2, false, false, 1),
+            ("jais", BpePreTokenizerKind::Gpt2, false, false, 1),
+            ("jais-2", BpePreTokenizerKind::Llama3, false, false, 1),
             (
                 "granite-docling",
                 BpePreTokenizerKind::Gpt2,

@@ -4,7 +4,6 @@
 
 mod afmoe_tiny;
 mod apertus_tiny;
-mod arcee_tiny;
 mod audio_clips;
 mod audio_flamingo3_tiny;
 mod bailing_moe_tiny;
@@ -58,7 +57,6 @@ mod inkling2_dflash2;
 mod inkling2_tiny;
 mod internlm_tiny;
 mod internvl_tiny;
-mod jais2_tiny;
 mod jais_tiny;
 mod janus_pro_tiny;
 mod jina_v5_tiny;
