@@ -3,6 +3,30 @@ pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
 pub const NORMAL_LOADER_TYPE_COUNT: usize = 106;
+
+/// Models with no GGUF binding yet: their GGUFs carry an architecture of their own, so naming another's here would
+/// make that one ambiguous.
+pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
+    NormalLoaderType::Hy3,
+    NormalLoaderType::Hy4,
+    NormalLoaderType::BailingMoeV3,
+    NormalLoaderType::Dots1,
+    NormalLoaderType::Dots3Note,
+    NormalLoaderType::Cohere,
+    NormalLoaderType::Cohere2,
+    NormalLoaderType::Cohere2Moe,
+    NormalLoaderType::Step3p5,
+    NormalLoaderType::MimoV2,
+    NormalLoaderType::InternLm2,
+    NormalLoaderType::InternLm3,
+    NormalLoaderType::MiniCpm,
+    NormalLoaderType::MiniCpm3,
+    NormalLoaderType::T5,
+    NormalLoaderType::BailingMoe,
+    NormalLoaderType::BailingMoeV2,
+    NormalLoaderType::SarvamMoe,
+];
+pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
 pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 82;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -657,10 +681,6 @@ const DEEPSEEK2_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::DeepSeekV3,
     NormalLoaderType::GLM4MoeLite,
     NormalLoaderType::Mistral4,
-    NormalLoaderType::Hy4,
-    NormalLoaderType::BailingMoeV3,
-    NormalLoaderType::Dots1,
-    NormalLoaderType::Dots3Note,
 ];
 const DEEPSEEK32_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV32];
 const DEEPSEEK4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV4];
@@ -711,27 +731,11 @@ const GRANITE_SWA_METADATA: &[&str] = &[
 ];
 const GPT_OSS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GptOss];
 const HUNYUAN_DENSE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::HunYuanDenseV1];
-const HUNYUAN_MOE_LOADERS: &[NormalLoaderType] =
-    &[NormalLoaderType::HunYuanMoEV1, NormalLoaderType::Hy3];
+const HUNYUAN_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::HunYuanMoEV1];
 const LFM2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Lfm2];
 const LFM2_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Lfm2Moe];
 const INKLING2_LOOP_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Inkling2Loop];
-const SEED_OSS_LOADERS: &[NormalLoaderType] = &[
-    NormalLoaderType::SeedOss,
-    NormalLoaderType::Cohere,
-    NormalLoaderType::Cohere2,
-    NormalLoaderType::Cohere2Moe,
-    NormalLoaderType::Step3p5,
-    NormalLoaderType::MimoV2,
-    NormalLoaderType::InternLm2,
-    NormalLoaderType::InternLm3,
-    NormalLoaderType::MiniCpm,
-    NormalLoaderType::MiniCpm3,
-    NormalLoaderType::T5,
-    NormalLoaderType::BailingMoe,
-    NormalLoaderType::BailingMoeV2,
-    NormalLoaderType::SarvamMoe,
-];
+const SEED_OSS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SeedOss];
 const LLADA_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Llada];
 const LLADA_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::LladaMoe];
 const DREAM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Dream];
@@ -1429,7 +1433,7 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
     },
 ];
 
-pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT] = &[
+pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     NativeModelAdapter {
         loader: NormalLoaderType::Mistral,
         architectures: &[
@@ -1522,26 +1526,6 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
             GgufLayout::SplitMlaKvB,
             GgufLayout::StackedExperts,
         ],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::Hy4,
-        architectures: &[CanonicalGgufArchitecture::DeepSeek2],
-        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::BailingMoeV3,
-        architectures: &[CanonicalGgufArchitecture::DeepSeek2],
-        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::Dots1,
-        architectures: &[CanonicalGgufArchitecture::DeepSeek2],
-        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::Dots3Note,
-        architectures: &[CanonicalGgufArchitecture::DeepSeek2],
-        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
     },
     NativeModelAdapter {
         loader: NormalLoaderType::DeepSeekV3,
@@ -1755,11 +1739,6 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
         layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
     },
     NativeModelAdapter {
-        loader: NormalLoaderType::Hy3,
-        architectures: &[CanonicalGgufArchitecture::HunYuanMoe],
-        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
-    },
-    NativeModelAdapter {
         loader: NormalLoaderType::Qwen3Next,
         architectures: &[CanonicalGgufArchitecture::Qwen3Next],
         layouts: &[
@@ -1942,41 +1921,6 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
-        loader: NormalLoaderType::Cohere,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::Cohere2,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::Cohere2Moe,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::Step3p5,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::MimoV2,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::InternLm2,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::InternLm3,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
         loader: NormalLoaderType::Llada,
         architectures: &[CanonicalGgufArchitecture::Llada],
         layouts: &[GgufLayout::Direct],
@@ -2083,36 +2027,6 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; NORMAL_LOADER_TYPE_COUNT]
     NativeModelAdapter {
         loader: NormalLoaderType::BitNet,
         architectures: &[CanonicalGgufArchitecture::BitNet],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::MiniCpm,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::MiniCpm3,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::T5,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::BailingMoe,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::BailingMoeV2,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
-        layouts: &[GgufLayout::Direct],
-    },
-    NativeModelAdapter {
-        loader: NormalLoaderType::SarvamMoe,
-        architectures: &[CanonicalGgufArchitecture::SeedOss],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
@@ -2474,14 +2388,17 @@ mod tests {
     #[test]
     fn normal_loader_registry_is_exhaustive() {
         assert_eq!(NormalLoaderType::iter().count(), NORMAL_LOADER_TYPE_COUNT);
-        assert_eq!(NORMAL_MODEL_ADAPTERS.len(), NORMAL_LOADER_TYPE_COUNT);
 
         let mut loaders = HashSet::new();
         for adapter in NORMAL_MODEL_ADAPTERS {
             assert!(loaders.insert(adapter.loader.to_string()));
         }
         for loader in NormalLoaderType::iter() {
-            assert!(loaders.contains(&loader.to_string()), "{loader}");
+            assert_ne!(
+                loaders.contains(&loader.to_string()),
+                LOADERS_WITHOUT_GGUF.contains(&loader),
+                "{loader}"
+            );
         }
     }
 
@@ -2510,6 +2427,26 @@ mod tests {
             );
         }
         assert!("qwen3_moe".parse::<CanonicalGgufArchitecture>().is_err());
+    }
+
+    #[test]
+    fn single_model_architectures_resolve_without_an_override() {
+        for (architecture, loader) in [
+            (
+                CanonicalGgufArchitecture::SeedOss,
+                NormalLoaderType::SeedOss,
+            ),
+            (
+                CanonicalGgufArchitecture::HunYuanMoe,
+                NormalLoaderType::HunYuanMoEV1,
+            ),
+        ] {
+            let schema = schema_for(architecture);
+            let (metadata, tensors) = valid_fixture(schema, &[], &[]);
+            let descriptor = descriptor_from_fixture(schema, &metadata, &tensors);
+            let resolved = resolve_native_adapter(&descriptor, None).unwrap();
+            assert_eq!(resolved.adapter.loader, loader);
+        }
     }
 
     #[test]

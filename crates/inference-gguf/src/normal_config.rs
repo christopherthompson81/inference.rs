@@ -1,5 +1,5 @@
 use super::normal_registry::{
-    CanonicalGgufArchitecture, GgufDescriptor, NORMAL_LOADER_TYPE_COUNT, schema_for,
+    CanonicalGgufArchitecture, GGUF_LOADER_COUNT, GgufDescriptor, schema_for,
 };
 #[cfg(test)]
 use super::normal_registry::{NORMAL_MODEL_ADAPTERS, NativeModelAdapter};
@@ -58,7 +58,7 @@ pub struct NormalConfigBuilder {
     build: BuilderFn,
 }
 
-pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUNT] = &[
+pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     NormalConfigBuilder {
         loader: NormalLoaderType::Mistral,
         build: build_mistral,
@@ -105,22 +105,6 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Mistral4,
-        build: build_deepseek_v2,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::Hy4,
-        build: build_deepseek_v2,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::BailingMoeV3,
-        build: build_deepseek_v2,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::Dots1,
-        build: build_deepseek_v2,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::Dots3Note,
         build: build_deepseek_v2,
     },
     NormalConfigBuilder {
@@ -232,10 +216,6 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_hunyuan_moe,
     },
     NormalConfigBuilder {
-        loader: NormalLoaderType::Hy3,
-        build: build_hunyuan_moe,
-    },
-    NormalConfigBuilder {
         loader: NormalLoaderType::Qwen3Next,
         build: build_qwen3_next,
     },
@@ -324,34 +304,6 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
         build: build_seed_oss,
     },
     NormalConfigBuilder {
-        loader: NormalLoaderType::Cohere,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::Cohere2,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::Cohere2Moe,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::Step3p5,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::MimoV2,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::InternLm2,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::InternLm3,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
         loader: NormalLoaderType::Llada,
         build: build_llada,
     },
@@ -434,30 +386,6 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; NORMAL_LOADER_TYPE_COUN
     NormalConfigBuilder {
         loader: NormalLoaderType::BitNet,
         build: build_dense_rms,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::MiniCpm,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::MiniCpm3,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::T5,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::BailingMoe,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::BailingMoeV2,
-        build: build_seed_oss,
-    },
-    NormalConfigBuilder {
-        loader: NormalLoaderType::SarvamMoe,
-        build: build_seed_oss,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Exaone,
@@ -5294,6 +5222,7 @@ fn ratio_f64(
 
 #[cfg(test)]
 mod tests {
+    use super::super::normal_registry::LOADERS_WITHOUT_GGUF;
     use super::*;
     mod models {
         pub use inference_models_deepseek::{
@@ -5945,6 +5874,10 @@ mod tests {
         (metadata, tensors)
     }
 
+    fn gguf_loaders() -> impl Iterator<Item = NormalLoaderType> {
+        NormalLoaderType::iter().filter(|loader| !LOADERS_WITHOUT_GGUF.contains(loader))
+    }
+
     fn default_fixture(
         loader: &NormalLoaderType,
     ) -> (
@@ -6265,10 +6198,6 @@ mod tests {
 
     #[test]
     fn config_builder_registry_is_exhaustive() {
-        assert_eq!(
-            NormalLoaderType::iter().count(),
-            NORMAL_CONFIG_BUILDERS.len()
-        );
         assert_eq!(NORMAL_MODEL_ADAPTERS.len(), NORMAL_CONFIG_BUILDERS.len());
 
         let mut builders = HashSet::new();
@@ -6276,7 +6205,7 @@ mod tests {
             assert!(builders.insert(builder.loader.to_string()));
             assert!(registry_adapter(&builder.loader).is_some());
         }
-        for loader in NormalLoaderType::iter() {
+        for loader in gguf_loaders() {
             assert!(builder_for(&loader).is_some(), "{loader}");
             assert!(builders.contains(&loader.to_string()), "{loader}");
         }
@@ -6284,7 +6213,7 @@ mod tests {
 
     #[test]
     fn every_loader_synthesizes_a_native_config() {
-        for loader in NormalLoaderType::iter() {
+        for loader in gguf_loaders() {
             let (_, metadata, tensors) = default_fixture(&loader);
             let config = synthesize_normal_config_value(&loader, &metadata, &tensors)
                 .unwrap_or_else(|error| panic!("failed to synthesize `{loader}` fixture: {error}"));
@@ -6750,7 +6679,7 @@ mod tests {
     #[test]
     fn external_flat_configs_are_preserved_for_every_loader() {
         let mut architectures = HashSet::new();
-        for (index, loader) in NormalLoaderType::iter().enumerate() {
+        for (index, loader) in gguf_loaders().enumerate() {
             let model_architecture = loader.causal_lm_name();
             assert!(architectures.insert(model_architecture));
             let raw_value = json!({
