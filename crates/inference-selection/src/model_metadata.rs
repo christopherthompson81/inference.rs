@@ -681,7 +681,6 @@ impl SupportedArch for MultimodalLoaderType {
         !matches!(
             self,
             Self::BailingMoeV3Vl
-                | Self::Lfm2Audio
                 | Self::DotsOcr
                 | Self::InternVl
                 | Self::JanusPro

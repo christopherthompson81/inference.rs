@@ -23,6 +23,7 @@ pub use hf_convert::inkling2_checkpoint_metadata;
 pub use inkling2_bindings::{
     Inkling2GgufTensor, inkling2_gguf_tensor, official_checkpoint_experts,
 };
+pub mod lfm2_audio_bindings;
 pub mod lfm2_vl_bindings;
 pub mod llama4_bindings;
 #[cfg(any(test, feature = "models-gemma"))]

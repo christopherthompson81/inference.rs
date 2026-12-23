@@ -241,6 +241,12 @@ const NORM_PARTS: [&str; 2] = ["weight", "bias"];
 /// Every (llama.cpp name, checkpoint name, role, layout) of the tower under `encoder` (transformers' `encoder.`) and
 /// `projection` (the projector into the decoder), for `layers` blocks.
 fn pairs(encoder: &str, projection: &str, layers: usize) -> Vec<(String, String, Role, Layout)> {
+    let mut out = encoder_pairs(encoder, layers);
+    out.extend(projection_pairs(projection));
+    out
+}
+
+fn encoder_pairs(encoder: &str, layers: usize) -> Vec<(String, String, Role, Layout)> {
     let mut out = Vec::new();
     for conv in SUBSAMPLING_CONVS {
         let native = format!("{encoder}.subsampling.layers.{conv}");
@@ -306,12 +312,16 @@ fn pairs(encoder: &str, projection: &str, layers: usize) -> Vec<(String, String,
             ));
         }
     }
-    out.push((
+    out
+}
+
+fn projection_pairs(projection: &str) -> Vec<(String, String, Role, Layout)> {
+    let mut out = vec![(
         "mm.a.norm_pre.weight".into(),
         format!("{projection}.norm.weight"),
         Role::Float,
         Layout::Same,
-    ));
+    )];
     for (gguf, native) in [("mm.a.mlp.1", "linear1"), ("mm.a.mlp.2", "linear2")] {
         out.push((
             format!("{gguf}.weight"),
@@ -424,8 +434,26 @@ pub(super) fn bind_audio(
     encoder: &str,
     projection: &str,
 ) -> Result<()> {
+    bind_encoder(inventory, bindings, encoder)?;
+    bind_pairs(inventory, bindings, projection_pairs(projection))
+}
+
+/// The encoder alone, for a projector of another shape behind it.
+pub(super) fn bind_encoder(
+    inventory: &TensorInventory<'_>,
+    bindings: &mut GgufBindingMap,
+    encoder: &str,
+) -> Result<()> {
     let layers = inventory.require_layers(BLOCK_PREFIX, PROJECTOR)?.len();
-    for (gguf, native, _, layout) in pairs(encoder, projection, layers) {
+    bind_pairs(inventory, bindings, encoder_pairs(encoder, layers))
+}
+
+fn bind_pairs(
+    inventory: &TensorInventory<'_>,
+    bindings: &mut GgufBindingMap,
+    pairs: Vec<(String, String, Role, Layout)>,
+) -> Result<()> {
+    for (gguf, native, _, layout) in pairs {
         if !inventory.contains(&gguf) {
             continue;
         }
