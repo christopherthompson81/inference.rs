@@ -44,7 +44,8 @@ float read_val(uint idx) {
 }
 
 int nearest_int(float v) {
-    return int(roundEven(v));
+    precise float t = v + ROUNDING_MAGIC;
+    return int(floatBitsToUint(t) & 0x007fffffu) - 0x00400000;
 }
 
 int nearest_int_fma(float a, float b) {
@@ -68,66 +69,98 @@ void scale_min_k4(uint j, uint q[12], out int d, out int m) {
     }
 }
 
+// Round-to-nearest-even f32 division (corrects SPIR-V 2.5 ULP approximation via residual).
+float fdiv_rn(float a, float b) {
+    precise float q = a / b;
+    if (isinf(q) || isnan(q) || q == 0.0 || isinf(b)) return q;
+    precise float r = fma(-q, b, a);
+    precise float dq = r / b;
+    return q + dq;
+}
+
+float fsqrt_rn(float a) {
+    precise float s = sqrt(a);
+    if (a <= 0.0 || isinf(s) || isnan(s)) return s;
+    precise float r = fma(-s, s, a);
+    return fma(r, 0.5 / s, s);
+}
+
 // ik_llama.cpp's make_qkx2_quants without imatrix (32 values)
 float qkx2_group(uint base_idx, int nmax, float rmin, float rdelta, int nstep, out float min_out) {
     float xg[32];
     float w[32];
-    float sq = 0.0;
+    precise float sq = 0.0;
     for (uint i = 0u; i < 32u; ++i) {
         xg[i] = read_val(base_idx + i);
-        sq = fma(xg[i], xg[i], sq);
+        precise float xx = xg[i] * xg[i];
+        sq = sq + xx;
     }
-    float av_x = sqrt(sq / 32.0);
+    precise float sq_avg = fdiv_rn(sq, 32.0);
+    precise float av_x = fsqrt_rn(sq_avg);
     float vmin = xg[0];
     float vmax = xg[0];
-    float sum_w = 0.0;
-    float sum_x = 0.0;
     for (uint i = 0u; i < 32u; ++i) {
-        w[i] = av_x + abs(xg[i]);
+        precise float wi = av_x + abs(xg[i]);
+        w[i] = wi;
         vmin = min(vmin, xg[i]);
         vmax = max(vmax, xg[i]);
-        sum_w += w[i];
-        sum_x += w[i] * xg[i];
+    }
+    precise float sum_w = w[0];
+    precise float sum_x = sum_w * xg[0];
+    for (uint i = 1u; i < 32u; ++i) {
+        sum_w = sum_w + w[i];
+        sum_x = fma(w[i], xg[i], sum_x);
     }
     if (vmin > 0.0) vmin = 0.0;
-    if (vmax - vmin < QKX_FLAT_RANGE) {
+    precise float range = vmax - vmin;
+    if (range < QKX_FLAT_RANGE) {
         min_out = vmin;
         return 0.0;
     }
-    float iscale = float(nmax) / (vmax - vmin);
-    float scale = 1.0 / iscale;
-    float best_error = 0.0;
+    precise float iscale = fdiv_rn(float(nmax), range);
+    precise float scale = fdiv_rn(1.0, iscale);
+    precise float best_error = 0.0;
     for (uint i = 0u; i < 32u; ++i) {
-        int li = clamp(nearest_int_fma(iscale, xg[i] - vmin), 0, nmax);
-        float diff = fma(scale, float(li), vmin) - xg[i];
-        best_error += w[i] * diff * diff;
+        precise float dx = xg[i] - vmin;
+        int li = clamp(nearest_int_fma(iscale, dx), 0, nmax);
+        precise float diff = fma(scale, float(li), vmin) - xg[i];
+        precise float d2 = diff * diff;
+        best_error = fma(w[i], d2, best_error);
     }
     for (int is = 0; is <= nstep; ++is) {
-        iscale = (fma(rdelta, float(is), rmin) + float(nmax)) / (vmax - vmin);
-        float sum_l = 0.0;
-        float sum_l2 = 0.0;
-        float sum_xl = 0.0;
+        precise float num = fma(rdelta, float(is), rmin) + float(nmax);
+        precise float cur_range = vmax - vmin;
+        iscale = fdiv_rn(num, cur_range);
+        precise float sum_l = 0.0;
+        precise float sum_l2 = 0.0;
+        precise float sum_xl = 0.0;
         int laux[32];
         for (uint i = 0u; i < 32u; ++i) {
-            int li = clamp(nearest_int_fma(iscale, xg[i] - vmin), 0, nmax);
+            precise float dx = xg[i] - vmin;
+            int li = clamp(nearest_int_fma(iscale, dx), 0, nmax);
             laux[i] = li;
-            float wl = w[i] * float(li);
-            sum_l += wl;
-            sum_l2 += wl * float(li);
-            sum_xl += wl * xg[i];
+            float lf = float(li);
+            precise float wl = w[i] * lf;
+            sum_l = sum_l + wl;
+            sum_l2 = fma(wl, lf, sum_l2);
+            sum_xl = fma(wl, xg[i], sum_xl);
         }
-        float d = sum_w * sum_l2 - sum_l * sum_l;
+        precise float sl2 = sum_l * sum_l;
+        precise float d = fma(sum_w, sum_l2, -sl2);
         if (d > 0.0) {
-            float this_scale = -(sum_x * sum_l - sum_w * sum_xl) / d;
-            float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / d;
+            precise float swxl = sum_w * sum_xl;
+            precise float slxl = sum_l * sum_xl;
+            precise float this_scale = fdiv_rn(-fma(sum_x, sum_l, -swxl), d);
+            precise float this_min = fdiv_rn(fma(sum_l2, sum_x, -slxl), d);
             if (this_min > 0.0) {
                 this_min = 0.0;
-                this_scale = sum_xl / sum_l2;
+                this_scale = fdiv_rn(sum_xl, sum_l2);
             }
-            float cur_error = 0.0;
+            precise float cur_error = 0.0;
             for (uint i = 0u; i < 32u; ++i) {
-                float diff = fma(this_scale, float(laux[i]), this_min) - xg[i];
-                cur_error += w[i] * diff * diff;
+                precise float diff = fma(this_scale, float(laux[i]), this_min) - xg[i];
+                precise float d2 = diff * diff;
+                cur_error = fma(w[i], d2, cur_error);
             }
             if (cur_error < best_error) {
                 best_error = cur_error;
@@ -154,8 +187,8 @@ void write_q4_k(uint sb) {
         max_scale = max(max_scale, sc[j]);
         max_min = max(max_min, mn[j]);
     }
-    float inv_scale = max_scale > 0.0 ? 63.0 / max_scale : 0.0;
-    float inv_min = max_min > 0.0 ? 63.0 / max_min : 0.0;
+    precise float inv_scale = max_scale > 0.0 ? fdiv_rn(63.0, max_scale) : 0.0;
+    precise float inv_min = max_min > 0.0 ? fdiv_rn(63.0, max_min) : 0.0;
     uint ls[8];
     uint lm[8];
     for (uint j = 0u; j < 8u; ++j) {
@@ -174,8 +207,8 @@ void write_q4_k(uint sb) {
             q[j] |= (lm[j] >> 4u) << 6u;
         }
     }
-    uint dh = f32_to_f16_bits(max_scale / 63.0);
-    uint mh = f32_to_f16_bits(max_min / 63.0);
+    uint dh = f32_to_f16_bits(fdiv_rn(max_scale, 63.0));
+    uint mh = f32_to_f16_bits(fdiv_rn(max_min, 63.0));
     float df = unpackHalf2x16(dh).x;
     float mf = unpackHalf2x16(mh).x;
 
@@ -196,7 +229,8 @@ void write_q4_k(uint sb) {
                 l[j * 32u + i] = 0u;
             } else {
                 float x = read_val(base_x + j * 32u + i);
-                int v = nearest_int((x + dm) / d);
+                precise float ratio = fdiv_rn(x + dm, d);
+                int v = nearest_int(ratio);
                 l[j * 32u + i] = uint(clamp(v, 0, 15));
             }
         }
@@ -224,8 +258,8 @@ void write_q5_k(uint sb) {
         max_scale = max(max_scale, sc[j]);
         max_min = max(max_min, mn[j]);
     }
-    float inv_scale = max_scale > 0.0 ? 63.0 / max_scale : 0.0;
-    float inv_min = max_min > 0.0 ? 63.0 / max_min : 0.0;
+    precise float inv_scale = max_scale > 0.0 ? fdiv_rn(63.0, max_scale) : 0.0;
+    precise float inv_min = max_min > 0.0 ? fdiv_rn(63.0, max_min) : 0.0;
     uint ls[8];
     uint lm[8];
     for (uint j = 0u; j < 8u; ++j) {
@@ -244,8 +278,8 @@ void write_q5_k(uint sb) {
             q[j] |= (lm[j] >> 4u) << 6u;
         }
     }
-    uint dh = f32_to_f16_bits(max_scale / 63.0);
-    uint mh = f32_to_f16_bits(max_min / 63.0);
+    uint dh = f32_to_f16_bits(fdiv_rn(max_scale, 63.0));
+    uint mh = f32_to_f16_bits(fdiv_rn(max_min, 63.0));
     float df = unpackHalf2x16(dh).x;
     float mf = unpackHalf2x16(mh).x;
 
@@ -266,7 +300,8 @@ void write_q5_k(uint sb) {
                 l[j * 32u + i] = 0u;
             } else {
                 float x = read_val(base_x + j * 32u + i);
-                int v = nearest_int((x + dm) / d);
+                precise float ratio = fdiv_rn(x + dm, d);
+                int v = nearest_int(ratio);
                 l[j * 32u + i] = uint(clamp(v, 0, 31));
             }
         }
@@ -314,23 +349,25 @@ float q6k_sub_scale(uint base_idx, out int ls[16]) {
         for (uint i = 0u; i < 16u; ++i) ls[i] = 0;
         return 0.0;
     }
-    float iscale = -32.0 / max_v;
-    float sumlx = 0.0;
-    float suml2 = 0.0;
+    precise float iscale = fdiv_rn(-32.0, max_v);
+    precise float sumlx = 0.0;
+    precise float suml2 = 0.0;
     for (uint i = 0u; i < 16u; ++i) {
         int lv = qx_level(iscale, x[i]);
         ls[i] = 32 + lv;
         float lf = float(lv);
-        sumlx += w[i] * x[i] * lf;
-        suml2 += w[i] * lf * lf;
+        precise float wx = w[i] * x[i];
+        precise float wl = w[i] * lf;
+        sumlx = fma(wx, lf, sumlx);
+        suml2 = fma(wl, lf, suml2);
     }
-    float scale = suml2 != 0.0 ? sumlx / suml2 : 0.0;
-    float best = scale * sumlx;
+    precise float scale = suml2 != 0.0 ? fdiv_rn(sumlx, suml2) : 0.0;
+    precise float best = scale * sumlx;
     float best_sumlx = sumlx;
     float best_suml2 = suml2;
     for (int is = -9; is <= 9; ++is) {
-        precise float t0 = -fma(0.1, float(is), 32.0) / max_v;
-        precise float t1 = fma(0.1, float(is), 31.0) / max_v;
+        precise float t0 = fdiv_rn(-fma(0.1, float(is), 32.0), max_v);
+        precise float t1 = fdiv_rn(fma(0.1, float(is), 31.0), max_v);
         for (int c = 0; c < 2; ++c) {
             float sc_try = (c == 0) ? t0 : t1;
             precise float sx = 0.0;
@@ -339,14 +376,16 @@ float q6k_sub_scale(uint base_idx, out int ls[16]) {
                 float lf = float(qx_level(sc_try, x[i]));
                 precise float wx = w[i] * x[i];
                 precise float wl = w[i] * lf;
-                sx = sx + (wx * lf);
-                s2 = s2 + (wl * lf);
+                precise float t_x = wx * lf;
+                precise float t_2 = wl * lf;
+                sx = sx + t_x;
+                s2 = s2 + t_2;
             }
             precise float lhs = sx * sx;
             precise float rhs = best * s2;
             if (s2 > 0.0 && lhs > rhs) {
                 for (uint i = 0u; i < 16u; ++i) ls[i] = 32 + qx_level(sc_try, x[i]);
-                scale = sx / s2;
+                scale = fdiv_rn(sx, s2);
                 best = scale * sx;
                 best_sumlx = sx;
                 best_suml2 = s2;
@@ -361,7 +400,8 @@ float q6k_sub_scale(uint base_idx, out int ls[16]) {
         int best_j = -1;
         for (int j = 0; j < 16; ++j) {
             int lv = ls[j] - 32;
-            float g = (scale * w[j]) * fma(-scale, float(lv), x[j]);
+            precise float sw = scale * w[j];
+            precise float g = sw * fma(-scale, float(lv), x[j]);
             bool movable = (g > 0.0 && lv < 31) || (g < 0.0 && lv > -32);
             if (movable && abs(g) > abs_gmax) {
                 abs_gmax = abs(g);
@@ -372,21 +412,25 @@ float q6k_sub_scale(uint base_idx, out int ls[16]) {
         if (best_j < 0) break;
         float wj = w[best_j];
         int lv = ls[best_j] - 32;
-        float new_sumlx;
-        float new_suml2;
+        precise float new_sumlx;
+        precise float new_suml2;
         if (gmax > 0.0) {
             ++lv;
-            new_sumlx = sumlx + wj * x[best_j];
+            precise float wjx = wj * x[best_j];
+            new_sumlx = sumlx + wjx;
             new_suml2 = fma(wj, float(2 * lv - 1), suml2);
         } else {
             --lv;
-            new_sumlx = sumlx - wj * x[best_j];
+            precise float wjx = wj * x[best_j];
+            new_sumlx = sumlx - wjx;
             new_suml2 = fma(-wj, float(2 * lv + 1), suml2);
         }
-        if (new_suml2 > 0.0 && new_sumlx * new_sumlx > best * new_suml2) {
+        precise float lhs = new_sumlx * new_sumlx;
+        precise float rhs = best * new_suml2;
+        if (new_suml2 > 0.0 && lhs > rhs) {
             sumlx = new_sumlx;
             suml2 = new_suml2;
-            scale = sumlx / suml2;
+            scale = fdiv_rn(sumlx, suml2);
             best = scale * sumlx;
             ls[best_j] = lv + 32;
         } else {
@@ -409,8 +453,8 @@ void write_q6_k(uint sb) {
         for (uint i = 0u; i < 16u; ++i) l[ib * 16u + i] = sub_l[i];
         if (abs(s) > max_abs) { max_abs = abs(s); max_scale = s; }
     }
-    precise float iscale = max_scale != 0.0 ? -128.0 / max_scale : 0.0;
-    uint dh = iscale != 0.0 ? f32_to_f16_bits(1.0 / iscale) : 0u;
+    precise float iscale = max_scale != 0.0 ? fdiv_rn(-128.0, max_scale) : 0.0;
+    uint dh = max_scale != 0.0 ? f32_to_f16_bits(fdiv_rn(1.0, iscale)) : 0x8000u;
     float d = unpackHalf2x16(dh).x;
     int q_scales[16];
     for (uint ib = 0u; ib < 16u; ++ib) {
@@ -421,7 +465,7 @@ void write_q6_k(uint sb) {
         precise float dl = d * float(q_scales[ib]);
         if (dl == 0.0) continue;
         for (uint i = 0u; i < 16u; ++i) {
-            precise float ratio = read_val(base_x + ib * 16u + i) / dl;
+            precise float ratio = fdiv_rn(read_val(base_x + ib * 16u + i), dl);
             int q = nearest_int(ratio);
             l[ib * 16u + i] = clamp(q, -32, 31) + 32;
         }
