@@ -125,7 +125,9 @@ pub enum QStorage {
 /// use. Importing the host blocks instead would cost every later submit the import's page validation, ~0.8 us a MB of
 /// everything imported.
 pub struct QVulkanStorage {
-    blocks: Box<dyn QuantizedType>,
+    dtype: GgmlDType,
+    byte_len: usize,
+    blocks: std::sync::OnceLock<Box<dyn QuantizedType>>,
     device: crate::VulkanDevice,
     #[cfg(feature = "vulkan")]
     gpu: std::sync::OnceLock<std::sync::Arc<inference_vulkan::Buffer>>,
@@ -140,14 +142,66 @@ impl QVulkanStorage {
         if let Some(storage) = Self::mapped(blocks.as_ref(), device) {
             return storage;
         }
+        let dtype = blocks.dtype();
+        let byte_len = blocks.storage_size_in_bytes();
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(blocks);
         Self {
-            blocks,
+            dtype,
+            byte_len,
+            blocks: cell,
             device: device.clone(),
             #[cfg(feature = "vulkan")]
             gpu: std::sync::OnceLock::new(),
             #[cfg(feature = "vulkan")]
             rows: std::sync::OnceLock::new(),
         }
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn from_gpu(
+        dtype: GgmlDType,
+        byte_len: usize,
+        buffer: std::sync::Arc<inference_vulkan::Buffer>,
+        device: &crate::VulkanDevice,
+    ) -> Self {
+        let gpu = std::sync::OnceLock::new();
+        let _ = gpu.set(buffer);
+        Self {
+            dtype,
+            byte_len,
+            blocks: std::sync::OnceLock::new(),
+            device: device.clone(),
+            gpu,
+            rows: std::sync::OnceLock::new(),
+        }
+    }
+
+    // Returns the host blocks, lazily reading them back once from the GPU buffer when quantized on-device.
+    fn host_blocks(&self) -> Result<&dyn QuantizedType> {
+        if let Some(blocks) = self.blocks.get() {
+            return Ok(blocks.as_ref());
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = self.gpu.get() {
+            let mut raw = gpu.read().map_err(crate::vulkan_backend::vk_err)?;
+            raw.truncate(self.byte_len);
+            let elem_count = (self.byte_len / self.dtype.type_size()) * self.dtype.block_size();
+            let qt =
+                ggml_file::qtensor_from_ggml(self.dtype, &raw, vec![elem_count], &Device::Cpu)?;
+            let QStorage::Cpu(cpu) = qt.storage else {
+                unreachable!("CPU qtensor_from_ggml produces QStorage::Cpu")
+            };
+            return Ok(self.blocks.get_or_init(|| cpu).as_ref());
+        }
+        crate::bail!("QVulkanStorage has neither host nor GPU blocks")
+    }
+
+    fn host_blocks_mut(&mut self) -> Result<&mut Box<dyn QuantizedType>> {
+        if self.blocks.get().is_none() {
+            let _ = self.host_blocks()?;
+        }
+        Ok(self.blocks.get_mut().expect("host blocks initialized"))
     }
 
     // loaded blocks: on a discrete GPU they reach its memory now, so what is sized after the load (the KV cache)
@@ -162,7 +216,7 @@ impl QVulkanStorage {
     // copy is retried, and reported, on first use
     fn filled(&self) {
         #[cfg(feature = "vulkan")]
-        if !self.device.context().is_unified() && vulkan_block_type(self.blocks.dtype()).is_some() {
+        if !self.device.context().is_unified() && vulkan_block_type(self.dtype).is_some() {
             let _ = self.gpu_copy();
         }
     }
@@ -204,10 +258,15 @@ impl QVulkanStorage {
             GgmlDType::Q6K => mapped::<BlockQ6K>(&buffer),
             _ => None,
         }?;
+        let byte_len = blocks.storage_size_in_bytes();
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(blocks);
         let gpu = std::sync::OnceLock::new();
         gpu.set(buffer).ok()?;
         Some(Self {
-            blocks,
+            dtype,
+            byte_len,
+            blocks: cell,
             device: device.clone(),
             gpu,
             rows: std::sync::OnceLock::new(),
@@ -220,17 +279,17 @@ impl QVulkanStorage {
     fn to_mapped_host(&self) -> Result<Option<Self>> {
         // the kernels read Q8_1 blocks as uploaded (vulkan_upload), the host's as stored
         if self.device.context().is_unified()
-            || vulkan_block_type(self.blocks.dtype()).is_none()
-            || self.blocks.dtype() == GgmlDType::Q8_1
+            || vulkan_block_type(self.dtype).is_none()
+            || self.dtype == GgmlDType::Q8_1
         {
             return Ok(None);
         }
+        let blocks = self.host_blocks()?;
         // SAFETY: the pointer and size are the blocks' own
-        let bytes = unsafe {
-            std::slice::from_raw_parts(self.blocks.as_ptr(), self.blocks.storage_size_in_bytes())
-        };
+        let bytes =
+            unsafe { std::slice::from_raw_parts(blocks.as_ptr(), blocks.storage_size_in_bytes()) };
         let buffer = self.device.host_weight_copy(bytes)?;
-        Ok(Self::over(self.blocks.dtype(), buffer, &self.device))
+        Ok(Self::over(self.dtype, buffer, &self.device))
     }
 
     #[cfg(not(feature = "vulkan"))]
@@ -244,13 +303,11 @@ impl QVulkanStorage {
         if let Some(gpu) = self.gpu.get() {
             return Ok(gpu.clone());
         }
+        let blocks = self.host_blocks()?;
         // SAFETY: the pointer and size are the blocks' own
-        let bytes = unsafe {
-            std::slice::from_raw_parts(self.blocks.as_ptr(), self.blocks.storage_size_in_bytes())
-        };
-        let gpu = self
-            .device
-            .weight_copy(&vulkan_upload(self.blocks.dtype(), bytes))?;
+        let bytes =
+            unsafe { std::slice::from_raw_parts(blocks.as_ptr(), blocks.storage_size_in_bytes()) };
+        let gpu = self.device.weight_copy(&vulkan_upload(self.dtype, bytes))?;
         Ok(self.gpu.get_or_init(|| gpu).clone())
     }
 
@@ -262,7 +319,7 @@ impl QVulkanStorage {
         rows: usize,
         hidden: usize,
     ) -> Result<Option<crate::VulkanStorage>> {
-        let Some(ty) = vulkan_block_type(self.blocks.dtype()) else {
+        let Some(ty) = vulkan_block_type(self.dtype) else {
             return Ok(None);
         };
         let (storage, layout) = ids.storage_and_layout();
@@ -294,7 +351,7 @@ impl QVulkanStorage {
         rows: usize,
         cols: usize,
     ) -> Result<Option<crate::VulkanStorage>> {
-        if vulkan_block_type(self.blocks.dtype()).is_none() {
+        if vulkan_block_type(self.dtype).is_none() {
             return Ok(None);
         }
         let ids = match self.rows.get() {
@@ -317,7 +374,7 @@ impl QVulkanStorage {
         l: &crate::Layout,
     ) -> Result<Option<(crate::VulkanStorage, Shape)>> {
         use crate::backend::BackendStorage;
-        let Some(ty) = vulkan_block_type(self.blocks.dtype()) else {
+        let Some(ty) = vulkan_block_type(self.dtype) else {
             return Ok(None);
         };
         let (n, k) = shape.dims2()?;
@@ -425,7 +482,7 @@ impl QStorage {
     fn block_size(&self) -> usize {
         match self {
             QStorage::Cpu(storage) => storage.block_size(),
-            QStorage::Vulkan(storage) => storage.blocks.block_size(),
+            QStorage::Vulkan(storage) => storage.dtype.block_size(),
             QStorage::Metal(storage) => storage.dtype().block_size(),
             QStorage::Cuda(storage) => storage.dtype().block_size(),
         }
@@ -434,7 +491,7 @@ impl QStorage {
     fn dtype(&self) -> GgmlDType {
         match self {
             QStorage::Cpu(storage) => storage.dtype(),
-            QStorage::Vulkan(storage) => storage.blocks.dtype(),
+            QStorage::Vulkan(storage) => storage.dtype,
             QStorage::Metal(storage) => storage.dtype(),
             QStorage::Cuda(storage) => storage.dtype(),
         }
@@ -452,7 +509,7 @@ impl QStorage {
     fn size_in_bytes(&self) -> usize {
         match self {
             QStorage::Cpu(storage) => storage.storage_size_in_bytes(),
-            QStorage::Vulkan(storage) => storage.blocks.storage_size_in_bytes(),
+            QStorage::Vulkan(storage) => storage.byte_len,
             QStorage::Metal(storage) => storage.storage_size_in_bytes(),
             QStorage::Cuda(storage) => storage.storage_size_in_bytes(),
         }
@@ -465,7 +522,7 @@ impl QStorage {
             }
             (QStorage::Vulkan(storage), Storage::Vulkan(src)) => {
                 storage
-                    .blocks
+                    .host_blocks_mut()?
                     .from_float(src.to_cpu_storage()?.as_slice::<f32>()?);
                 storage.filled();
             }
@@ -488,7 +545,7 @@ impl QStorage {
             }
             (QStorage::Vulkan(storage), Storage::Vulkan(src)) => {
                 let src = src.to_cpu_storage()?;
-                storage.blocks.from_float_imatrix(
+                storage.host_blocks_mut()?.from_float_imatrix(
                     src.as_slice::<f32>()?,
                     imatrix_weights,
                     n_per_row,
@@ -513,7 +570,9 @@ impl QStorage {
             }
             (QStorage::Metal(storage), Storage::Cpu(src)) => storage.quantize_onto(src)?,
             (QStorage::Vulkan(storage), Storage::Cpu(src)) => {
-                storage.blocks.from_float(src.as_slice::<f32>()?);
+                storage
+                    .host_blocks_mut()?
+                    .from_float(src.as_slice::<f32>()?);
                 storage.filled();
             }
             (QStorage::Cuda(storage), Storage::Cpu(src)) => storage.quantize_onto(src)?,
@@ -528,7 +587,7 @@ impl QStorage {
             QStorage::Vulkan(storage) => Ok(Storage::Vulkan(
                 crate::backend::BackendDevice::storage_from_cpu_storage_owned(
                     &storage.device,
-                    storage.blocks.dequantize(elem_count)?,
+                    storage.host_blocks()?.dequantize(elem_count)?,
                 )?,
             )),
             QStorage::Metal(storage) => Ok(Storage::Metal(storage.dequantize(elem_count)?)),
@@ -539,7 +598,7 @@ impl QStorage {
     fn data(&self) -> Result<Cow<'_, [u8]>> {
         match self {
             QStorage::Cpu(storage) => Ok(storage.data()),
-            QStorage::Vulkan(storage) => Ok(storage.blocks.data()),
+            QStorage::Vulkan(storage) => Ok(storage.host_blocks()?.data()),
             QStorage::Cuda(storage) => Ok(Cow::from(storage.data()?)),
             QStorage::Metal(storage) => Ok(Cow::from(storage.data()?)),
         }
@@ -549,7 +608,7 @@ impl QStorage {
     pub fn host_blocks(&self) -> Option<&dyn QuantizedType> {
         match self {
             QStorage::Cpu(blocks) => Some(blocks.as_ref()),
-            QStorage::Vulkan(storage) => Some(storage.blocks.as_ref()),
+            QStorage::Vulkan(storage) => storage.host_blocks().ok(),
             QStorage::Metal(_) | QStorage::Cuda(_) => None,
         }
     }
@@ -1096,7 +1155,7 @@ impl QTensor {
         let none = crate::op::BackpropOp::none();
         // a Vulkan weight's blocks live on the host: a host dequantize skips the device's copy of the floats
         if let (QStorage::Vulkan(storage), Device::Cpu) = (&self.storage, device) {
-            let floats = storage.blocks.dequantize(self.shape.elem_count())?;
+            let floats = storage.host_blocks()?.dequantize(self.shape.elem_count())?;
             return Ok(crate::tensor::from_storage(
                 Storage::Cpu(floats),
                 self.shape.clone(),
@@ -1189,7 +1248,7 @@ impl QTensor {
                     Storage::Vulkan(
                         crate::backend::BackendDevice::storage_from_cpu_storage_owned(
                             &storage.device,
-                            storage.blocks.embedding(&ids, rows, hidden)?,
+                            storage.host_blocks()?.embedding(&ids, rows, hidden)?,
                         )?,
                     )
                 }
@@ -1592,7 +1651,7 @@ impl QTensor {
     ) -> Result<Option<Tensor>> {
         #[cfg(feature = "vulkan")]
         if let QStorage::Vulkan(weight) = &self.storage
-            && let Some(ty) = vulkan_block_type(weight.blocks.dtype())
+            && let Some(ty) = vulkan_block_type(weight.dtype)
         {
             let dims = self.shape.dims3()?;
             let weights = weight.gpu_copy()?;
@@ -1613,7 +1672,7 @@ impl QTensor {
     pub fn vulkan_block_weight(&self) -> Result<Option<crate::vulkan::BlockWeight>> {
         #[cfg(feature = "vulkan")]
         if let QStorage::Vulkan(weight) = &self.storage
-            && let Some(ty) = vulkan_block_type(weight.blocks.dtype())
+            && let Some(ty) = vulkan_block_type(weight.dtype)
             && let Ok((rows, cols)) = self.shape.dims2()
         {
             return Ok(Some(crate::vulkan::BlockWeight::from_buffer(
@@ -2292,12 +2351,16 @@ mod vulkan_storage_tests {
             // a discrete device's buffer is its own memory, beside the host blocks
             if let Some(mapped) = gpu.mapped_ptr() {
                 assert_eq!(
-                    storage.blocks.as_ptr(),
+                    storage.host_blocks()?.as_ptr(),
                     mapped.as_ptr().cast_const(),
                     "{dtype:?}"
                 );
             }
-            assert_eq!(storage.blocks.data(), on_cpu.storage.data()?, "{dtype:?}");
+            assert_eq!(
+                storage.host_blocks()?.data(),
+                on_cpu.storage.data()?,
+                "{dtype:?}"
+            );
             assert_eq!(
                 on_vulkan.dequantize(&Device::Cpu)?.to_vec2::<f32>()?,
                 on_cpu.dequantize(&Device::Cpu)?.to_vec2::<f32>()?
