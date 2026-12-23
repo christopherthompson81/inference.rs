@@ -27,7 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use inference_quant::requantize::RequantizeSource;
+use float8::F8E4M3;
+use inference_quant::{e8m0_value, requantize::RequantizeSource, split_nibble_pairs};
 use inference_tensor::quantized::gguf_file::{self, Header, RawTensorInfo, Value, VersionedMagic};
 use serde_json::Value as Json;
 
@@ -35,6 +36,10 @@ const GGML_F32: u32 = 0;
 const GGML_F16: u32 = 1;
 const GGML_I32: u32 = 26;
 const GGML_BF16: u32 = 30;
+const GGML_MXFP4: u32 = 39;
+const MXFP4_GROUP: usize = 32;
+// an E8M0 scale and two codes to a byte
+const MXFP4_BLOCK_BYTES: usize = 1 + MXFP4_GROUP / 2;
 // `general.file_type`: llama.cpp's `LlamaFileType`
 const FILE_TYPE_F32: u32 = 0;
 const FILE_TYPE_F16: u32 = 1;
@@ -85,6 +90,10 @@ enum SourceDType {
     Bf16,
     I32,
     I64,
+    // codes, which stand for values only with their scales
+    F8E4M3,
+    I8,
+    F8E8M0,
 }
 
 impl SourceDType {
@@ -95,6 +104,9 @@ impl SourceDType {
             "BF16" => Self::Bf16,
             "I32" => Self::I32,
             "I64" => Self::I64,
+            "F8_E4M3" => Self::F8E4M3,
+            "I8" => Self::I8,
+            "F8_E8M0" => Self::F8E8M0,
             other => anyhow::bail!("checkpoint tensors of {other} are not converted yet"),
         })
     }
@@ -104,7 +116,12 @@ impl SourceDType {
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::Bf16 => 2,
             Self::I64 => 8,
+            Self::F8E4M3 | Self::I8 | Self::F8E8M0 => 1,
         }
+    }
+
+    fn is_codes(self) -> bool {
+        matches!(self, Self::F8E4M3 | Self::I8 | Self::F8E8M0)
     }
 
     fn ggml(self) -> u32 {
@@ -113,7 +130,7 @@ impl SourceDType {
             Self::F16 => GGML_F16,
             Self::Bf16 => GGML_BF16,
             Self::I32 => GGML_I32,
-            Self::I64 => GGML_F32,
+            Self::I64 | Self::F8E4M3 | Self::I8 | Self::F8E8M0 => GGML_F32,
         }
     }
 }
@@ -257,7 +274,13 @@ impl Checkpoint {
     fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
         let tensor = self.tensor(name)?;
         let raw = self.raw(name)?;
-        Ok(decode(&raw, tensor.dtype))
+        Ok(match tensor.dtype {
+            SourceDType::F8E8M0 => raw.iter().map(|&code| e8m0_value(code)).collect(),
+            SourceDType::F8E4M3 | SourceDType::I8 => {
+                anyhow::bail!("{name} holds codes, which need their scales")
+            }
+            dtype => decode(&raw, dtype),
+        })
     }
 
     fn read_i64(&self, name: &str) -> Result<Vec<i64>> {
@@ -386,6 +409,21 @@ pub(crate) enum PartOp {
     DeinterleaveAxis1,
     // `Inkling2Model` `.static_weight` / `.static_w`: [W, C] -> flip(0).T -> [C, W]
     FlipAxis0AndTranspose,
+    // FP8 E4M3 codes times the scale of their `block` in tensor `scale`, as f32
+    ScaleFp8 {
+        scale: String,
+        block: [usize; 2],
+    },
+    // `ModelBase.repack_mxfp4_blocks`: pairs of MXFP4 codes and the E8M0 scales in tensor `scale` as GGUF's blocks
+    Mxfp4Blocks {
+        scale: String,
+    },
+}
+
+impl PartOp {
+    fn reads_codes(&self) -> bool {
+        matches!(self, Self::ScaleFp8 { .. } | Self::Mxfp4Blocks { .. })
+    }
 }
 
 /// One checkpoint tensor part contributing to a GGUF tensor.
@@ -423,6 +461,8 @@ pub(crate) enum ValueOp {
     GeneratedI32(Vec<i32>),
     // Gemma / Qwen3.5 RMSNorm weights are stored centered at 0 in HF and shifted by +1.0 in GGUF
     AddOne,
+    // MXFP4 blocks, which the parts' `Mxfp4Blocks` build
+    Mxfp4,
     // Uniform scalar multiplier (e.g. Falcon-H1 layer multipliers)
     Scale(f32),
     // Per-row-slice scalar multipliers `(row_count, scale)` in order along axis 0 (Falcon-H1 `mamba.in_proj`)
@@ -456,6 +496,9 @@ pub(crate) struct Emitted {
 fn output_type(emitted: &Emitted, outtype: FloatType) -> u32 {
     if matches!(emitted.op, ValueOp::GeneratedI32(_)) {
         return GGML_I32;
+    }
+    if emitted.op == ValueOp::Mxfp4 {
+        return GGML_MXFP4;
     }
     let name = &emitted.name;
     let tail = &name[name.len().saturating_sub(7)..];
@@ -844,6 +887,14 @@ impl HfGgufSource {
         let mut tensor_infos = HashMap::new();
         for emitted in converted.tensors {
             let ggml = output_type(&emitted, outtype);
+            for part in emitted.parts.iter().filter(|part| !part.op.reads_codes()) {
+                let dtype = checkpoint.tensor(&part.name)?.dtype;
+                anyhow::ensure!(
+                    !dtype.is_codes(),
+                    "{}: checkpoint tensors of {dtype:?} are not converted for this architecture yet",
+                    part.name
+                );
+            }
             tensor_infos.insert(
                 emitted.name.clone(),
                 RawTensorInfo {
@@ -903,7 +954,20 @@ impl HfGgufSource {
     fn build_part(&self, part: &Part, plan: &TensorPlan) -> Result<Vec<u8>> {
         let source = self.checkpoint.tensor(&part.name)?;
         let mut raw = self.checkpoint.raw(&part.name)?;
+        if let PartOp::Mxfp4Blocks { scale } = &part.op {
+            let scales = self.checkpoint.raw(scale)?;
+            return mxfp4_blocks(&raw, &scales)
+                .with_context(|| format!("packing {} for {}", part.name, plan.name));
+        }
+        let mut dtype = source.dtype;
         match part.op {
+            PartOp::Mxfp4Blocks { .. } => unreachable!("returned above"),
+            PartOp::ScaleFp8 { ref scale, block } => {
+                let scales = self.checkpoint.read_f32(scale)?;
+                raw = scale_fp8(&raw, &source.shape, &scales, block)
+                    .with_context(|| format!("scaling {} for {}", part.name, plan.name))?;
+                dtype = SourceDType::F32;
+            }
             PartOp::None => {}
             PartOp::RotaryPermute { heads } => {
                 raw = rotary_permute(&raw, &source.shape, source.dtype.size(), heads)
@@ -1050,12 +1114,12 @@ impl HfGgufSource {
         if !matches!(
             plan.op,
             ValueOp::NegExp | ValueOp::AddOne | ValueOp::Scale(_) | ValueOp::ScaleRows(_)
-        ) && source.dtype != SourceDType::I64
-            && source.dtype.ggml() == plan.ggml
+        ) && dtype != SourceDType::I64
+            && dtype.ggml() == plan.ggml
         {
             return Ok(raw);
         }
-        let mut values = decode(&raw, source.dtype);
+        let mut values = decode(&raw, dtype);
         match &plan.op {
             ValueOp::NegExp => {
                 for v in &mut values {
@@ -1092,7 +1156,7 @@ impl HfGgufSource {
                     row_start += row_count;
                 }
             }
-            ValueOp::None | ValueOp::Generated(_) | ValueOp::GeneratedI32(_) => {}
+            ValueOp::None | ValueOp::Mxfp4 | ValueOp::Generated(_) | ValueOp::GeneratedI32(_) => {}
         }
         let mut encoded = Vec::new();
         encode(&values, plan.ggml, &mut encoded);
@@ -1146,18 +1210,61 @@ impl HfGgufSource {
             }
         }
         let elements = plan.shape.iter().product::<usize>();
-        let size = match plan.ggml {
-            GGML_F32 | GGML_I32 => 4,
-            _ => 2,
+        let expected = match plan.ggml {
+            GGML_F32 | GGML_I32 => elements * 4,
+            GGML_MXFP4 => elements / MXFP4_GROUP * MXFP4_BLOCK_BYTES,
+            _ => elements * 2,
         };
         anyhow::ensure!(
-            out.len() == elements * size,
+            out.len() == expected,
             "{}: {} bytes built for {elements} elements",
             plan.name,
             out.len()
         );
         Ok(out)
     }
+}
+
+fn scale_fp8(
+    raw: &[u8],
+    shape: &[usize],
+    scales: &[f32],
+    [block_rows, block_cols]: [usize; 2],
+) -> Result<Vec<u8>> {
+    let &[rows, cols] = shape else {
+        anyhow::bail!("FP8 blocks span two dimensions, the weight has {shape:?}");
+    };
+    let scale_cols = cols.div_ceil(block_cols);
+    anyhow::ensure!(
+        scales.len() == rows.div_ceil(block_rows) * scale_cols,
+        "{} scales for a weight of {shape:?} in blocks of {block_rows} x {block_cols}",
+        scales.len()
+    );
+    let mut out = Vec::with_capacity(raw.len() * size_of::<f32>());
+    for (r, row) in raw.chunks_exact(cols).enumerate() {
+        let scales = &scales[r / block_rows * scale_cols..];
+        for (c, &code) in row.iter().enumerate() {
+            let value = F8E4M3::from_bits(code).to_f32() * scales[c / block_cols];
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
+fn mxfp4_blocks(pairs: &[u8], scales: &[u8]) -> Result<Vec<u8>> {
+    let (groups, rest) = pairs.as_chunks::<{ MXFP4_GROUP / 2 }>();
+    anyhow::ensure!(
+        rest.is_empty() && groups.len() == scales.len(),
+        "{} scales for {} MXFP4 codes",
+        scales.len(),
+        pairs.len() * 2
+    );
+    let mut out = Vec::with_capacity(groups.len() * MXFP4_BLOCK_BYTES);
+    for (pairs, &scale) in groups.iter().zip(scales) {
+        out.push(scale);
+        out.extend_from_slice(&split_nibble_pairs(pairs));
+    }
+    Ok(out)
 }
 
 fn slice_axis0(
@@ -1591,6 +1698,9 @@ fn decode(raw: &[u8], dtype: SourceDType) -> Vec<f32> {
             .iter()
             .map(|b| i64::from_le_bytes(*b) as f32)
             .collect(),
+        SourceDType::F8E4M3 | SourceDType::I8 | SourceDType::F8E8M0 => {
+            unreachable!("codes are read with their scales")
+        }
     }
 }
 

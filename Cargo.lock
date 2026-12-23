@@ -2513,6 +2513,7 @@ dependencies = [
  "rand 0.9.4",
  "rand_distr",
  "regex",
+ "safetensors",
  "schemars",
  "serde",
  "serde_json",
@@ -2867,6 +2868,7 @@ version = "0.0.27"
 dependencies = [
  "ahash",
  "anyhow",
+ "float8",
  "half",
  "hf-hub",
  "inference-models-deepseek",

@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde_json::Value as Json;
 
 use super::{
-    Checkpoint, ConvertOptions, Converted, Emitted, FloatType, Part, PartOp, ValueOp,
+    Checkpoint, ConvertOptions, Converted, Emitted, FloatType, Part, PartOp, SourceDType, ValueOp,
     metadata::{Hparams, MetadataWriter},
     vocab,
 };
@@ -15,9 +15,34 @@ const EXPERT_GATING_SOFTMAX: u32 = 1;
 const EXPERT_GATING_SIGMOID: u32 = 2;
 const EXPERT_GATING_SQRTSOFTPLUS: u32 = 4;
 const QUANTIZATION_VERSION: u32 = 2;
+const CODES_PER_BYTE: usize = 2;
 
 fn key(suffix: &str) -> String {
     format!("{ARCH}.{suffix}")
+}
+
+// the scales of `<module>.weight`, which its codes mean nothing without
+fn scale_name(checkpoint: &Checkpoint, weight: &str) -> Result<String> {
+    let scale = format!("{}.scale", weight.trim_end_matches(".weight"));
+    checkpoint
+        .tensor(&scale)
+        .with_context(|| format!("`{weight}` holds codes"))?;
+    Ok(scale)
+}
+
+// a tensor as floats: the published files keep most weights in FP8 beside a scale for each block
+fn float_part(checkpoint: &Checkpoint, src: &str) -> Result<Part> {
+    if checkpoint.tensor(src)?.dtype != SourceDType::F8E4M3 {
+        return Ok(Part::plain(src));
+    }
+    let block = checkpoint
+        .config
+        .get("quantization_config")
+        .and_then(|config| config.get("weight_block_size"))
+        .with_context(|| format!("`{src}` is FP8, but config.json has no `weight_block_size`"))?;
+    let block = serde_json::from_value(block.clone()).context("weight_block_size")?;
+    let scale = scale_name(checkpoint, src)?;
+    Ok(Part::with_op(src, PartOp::ScaleFp8 { scale, block }))
 }
 
 fn plain(
@@ -30,7 +55,7 @@ fn plain(
     let shape = checkpoint.shape(src)?.to_vec();
     tensors.push(Emitted {
         name: dst.into(),
-        parts: vec![Part::plain(src)],
+        parts: vec![float_part(checkpoint, src)?],
         concat_axis1: false,
         op: ValueOp::None,
         shape,
@@ -459,7 +484,10 @@ pub(super) fn convert(
             let h_shape = checkpoint.shape(&h_src)?;
             tensors.push(Emitted {
                 name: format!("{gp}.nextn.eh_proj.weight"),
-                parts: vec![Part::plain(e_src), Part::plain(h_src)],
+                parts: vec![
+                    float_part(checkpoint, &e_src)?,
+                    float_part(checkpoint, &h_src)?,
+                ],
                 concat_axis1: true,
                 op: ValueOp::None,
                 shape: vec![e_shape[0], e_shape[1] + h_shape[1]],
@@ -989,15 +1017,28 @@ fn emit_layer(
             ] {
                 let first = format!("{mp}.experts.0.{proj}.weight");
                 let e_shape = checkpoint.shape(&first)?;
-                let stacked_shape = vec![n_routed_experts, e_shape[0], e_shape[1]];
+                let packed = checkpoint.tensor(&first)?.dtype == SourceDType::I8;
+                let cols = e_shape[1] * if packed { CODES_PER_BYTE } else { 1 };
+                let stacked_shape = vec![n_routed_experts, e_shape[0], cols];
                 let parts = (0..n_routed_experts)
-                    .map(|e| Part::plain(format!("{mp}.experts.{e}.{proj}.weight")))
-                    .collect();
+                    .map(|e| {
+                        let weight = format!("{mp}.experts.{e}.{proj}.weight");
+                        if !packed {
+                            return float_part(checkpoint, &weight);
+                        }
+                        let scale = scale_name(checkpoint, &weight)?;
+                        Ok(Part::with_op(weight, PartOp::Mxfp4Blocks { scale }))
+                    })
+                    .collect::<Result<_>>()?;
                 tensors.push(Emitted {
                     name: format!("{gp}.{dst_suffix}"),
                     parts,
                     concat_axis1: false,
-                    op: ValueOp::None,
+                    op: if packed {
+                        ValueOp::Mxfp4
+                    } else {
+                        ValueOp::None
+                    },
                     shape: stacked_shape,
                     role_f32: false,
                 });

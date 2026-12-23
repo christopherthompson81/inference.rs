@@ -93,6 +93,7 @@ pub(crate) fn fp8_tensor_cores(device: &inference_tensor::Device) -> bool {
 }
 
 pub use pack_factor::PackFactor;
+pub use safetensors::e8m0_value;
 pub use safetensors::{Shard, ShardedSafeTensors, TensorShapes};
 pub use uqff::{
     BiasShard, IsqCache, QuantizationIssue, QuantizationReport, QuantizedExpertKeys,
@@ -254,8 +255,9 @@ use f8q8::F8Q8Linear;
 pub use fp8::FP8Linear;
 pub use fp8_config::{
     CheckpointDialect, CheckpointLinearSpec, CheckpointQuantConfig, Fp8ActivationMode,
-    Fp8LinearSpec, Fp8ScaleNames, Fp8Storage, Fp8WeightScaleLayout, NVFP4_BLOCK_SIZE,
-    Nvfp4ActivationMode, Nvfp4LinearSpec, Nvfp4ScaleNames, ScaleConvention,
+    Fp8LinearSpec, Fp8ScaleNames, Fp8Storage, Fp8WeightScaleLayout, Mxfp4TensorNames,
+    NVFP4_BLOCK_SIZE, Nvfp4ActivationMode, Nvfp4LinearSpec, Nvfp4ScaleNames, ScaleConvention,
+    has_fp8_codes,
 };
 pub use gguf::archive::{
     CHECKPOINT_PROJECTOR, GgufArchive, GgufDType, GgufEndian, GgufShardInfo, GgufTensorData,
@@ -293,6 +295,7 @@ pub use gguf::head_clusters::{cluster_head, head_fingerprint};
 pub use gguf::kernel::GgufType;
 pub use gguf::mapped::MappedBlocks;
 pub use gguf::raw::{GgufRawMatMul, RawGgufTensor, dequantize_rows};
+pub use gguf::split_nibble_pairs;
 pub use gguf::{
     GgufMatMul, gguf_linear, gguf_linear_b, unquantized_activation_forward,
     unquantized_activation_pair,
@@ -630,6 +633,9 @@ pub enum QuantizedConfig {
         activation_scheme: Option<Fp8ActivationScheme>,
         fmt: Option<String>,
         modules_to_not_convert: Vec<String>,
+        /// Routed experts (`<layer>.experts.<n>.<projection>`) hold MXFP4 values instead, as DeepSeek V4's do.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        mxfp4_experts: bool,
     },
     #[serde(rename = "compressed-tensors")]
     CompressedTensors {
@@ -753,6 +759,7 @@ impl QuantizedConfig {
                     activation_scheme: raw.activation_scheme,
                     fmt: raw.fmt,
                     modules_to_not_convert,
+                    mxfp4_experts: false,
                 })
             }
             Some(m) if m == "compressed-tensors" || m == "compressed_tensors" => {
@@ -809,6 +816,8 @@ impl QuantizedConfig {
     }
 }
 
+const MXFP4_EXPERTS_INFIX: &str = ".experts.";
+
 impl QuantizedConfig {
     /// Whether a column-parallel layer loads just its shard of this format's weight; the others load it whole.
     pub fn loads_column_shards(&self) -> bool {
@@ -839,10 +848,17 @@ impl QuantizedConfig {
     pub fn resolve_checkpoint(&self, prefix: &str) -> Result<Option<CheckpointLinearSpec>> {
         match self {
             Self::Fp8 {
+                mxfp4_experts: true,
+                ..
+            } if prefix.contains(MXFP4_EXPERTS_INFIX) => {
+                Ok(Some(CheckpointLinearSpec::Mxfp4(Mxfp4TensorNames::NATIVE)))
+            }
+            Self::Fp8 {
                 weight_block_size,
                 activation_scheme,
                 fmt,
                 modules_to_not_convert,
+                ..
             } => CheckpointQuantConfig::native(
                 weight_block_size.as_deref(),
                 *activation_scheme,
@@ -865,7 +881,7 @@ impl QuantizedConfig {
             Some(CheckpointLinearSpec::Nvfp4(_)) => {
                 inference_tensor::bail!("NVFP4 layer `{prefix}` requires the NVFP4 loader")
             }
-            Some(CheckpointLinearSpec::Mxfp4) => {
+            Some(CheckpointLinearSpec::Mxfp4(_)) => {
                 inference_tensor::bail!("MXFP4 layer `{prefix}` requires the MXFP4 loader")
             }
             Some(CheckpointLinearSpec::PackedInt4) => {
@@ -897,7 +913,7 @@ impl QuantizedConfig {
                 match self.resolve_checkpoint(&vb.prefix()) {
                     Ok(Some(
                         CheckpointLinearSpec::Nvfp4(_)
-                        | CheckpointLinearSpec::Mxfp4
+                        | CheckpointLinearSpec::Mxfp4(_)
                         | CheckpointLinearSpec::PackedInt4,
                     )) => "4 bits".to_string(),
                     Ok(Some(CheckpointLinearSpec::Fp8(_))) => "8 bits".to_string(),
@@ -3206,6 +3222,23 @@ pub(crate) fn checkpoint_linear(
     }
 }
 
+/// Row group `group` of `groups` of a checkpoint's quantized `[out_dim, in_dim]` weight, as a layer of its own.
+pub fn checkpoint_row_group(
+    in_dim: usize,
+    out_dim: usize,
+    group: usize,
+    groups: usize,
+    config: &QuantizedConfig,
+    vb: &ShardedVarBuilder,
+) -> Result<Arc<dyn QuantMethod>> {
+    let rows = Shard::Simple {
+        dim: 0,
+        rank: group,
+        world_size: groups,
+    };
+    checkpoint_linear(in_dim, out_dim, config, false, rows, vb)
+}
+
 pub fn linear_no_bias(
     in_dim: usize,
     out_dim: usize,
@@ -3845,6 +3878,7 @@ mod tests {
             activation_scheme,
             fmt,
             modules_to_not_convert,
+            ..
         } = config
         else {
             panic!("expected FP8 config")

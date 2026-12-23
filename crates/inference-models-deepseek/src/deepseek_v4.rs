@@ -190,6 +190,8 @@ pub struct DeepseekV4Config {
     pub mtp_checkpoint: Option<String>,
     #[serde(default)]
     pub vision_n_layers: usize,
+    /// What the routed experts of an FP8 checkpoint hold: "fp4" (MXFP4) or "fp8".
+    pub expert_dtype: Option<String>,
     pub quantization_config: Option<QuantizedConfig>,
 }
 
@@ -201,6 +203,21 @@ pub struct Dsv4ImageSpan {
 }
 
 impl DeepseekV4Config {
+    /// The config with `expert_dtype`, which sits beside the quantization config, made part of it.
+    fn with_expert_dtype(&self) -> Result<Self> {
+        let mut cfg = self.clone();
+        if let Some(QuantizedConfig::Fp8 { mxfp4_experts, .. }) = &mut cfg.quantization_config {
+            *mxfp4_experts = match self.expert_dtype.as_deref() {
+                Some("fp4") => true,
+                Some("fp8") | None => false,
+                Some(other) => {
+                    inference_tensor::bail!("unsupported DeepSeek-V4 expert_dtype `{other}`")
+                }
+            };
+        }
+        Ok(cfg)
+    }
+
     pub fn has_vision(&self) -> bool {
         self.vision_n_layers > 0
     }
@@ -657,6 +674,27 @@ impl GroupedLinear {
                 });
             }
         }
+        if let Some(config) = &cfg.quantization_config
+            && inference_quant::has_fp8_codes(&vb)
+        {
+            let groups = (0..o_groups)
+                .map(|g| {
+                    let rows = o_groups * o_lora_rank;
+                    inference_quant::checkpoint_row_group(
+                        in_per_group,
+                        rows,
+                        g,
+                        o_groups,
+                        config,
+                        &vb,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Self::QuantPerGroup {
+                groups,
+                in_per_group,
+            });
+        }
         let w = if let Some(shape) = vb.tensor_shape("weight")
             && shape.len() == 3
         {
@@ -665,7 +703,6 @@ impl GroupedLinear {
             vb.get((o_groups * o_lora_rank, in_per_group), "weight")?
                 .reshape((o_groups, o_lora_rank, in_per_group))?
         };
-        let _ = cfg;
         let w_t = w.transpose(1, 2)?.contiguous()?;
         Ok(Self::Dense {
             w_t,
@@ -2139,6 +2176,7 @@ impl DeepseekV4 {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Self> {
+        let cfg = &cfg.with_expert_dtype()?;
         let mapper = normal_loading_metadata.mapper;
         let real_device = normal_loading_metadata.real_device;
         let loading_isq = normal_loading_metadata.loading_isq;

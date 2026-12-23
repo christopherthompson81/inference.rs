@@ -382,6 +382,7 @@ pub struct ShardedVarBuilder {
     tracker: Tracker,
     weight_source: Option<Arc<dyn QuantizedWeightSource>>,
     shapes: Option<Arc<HashMap<String, Vec<usize>>>>,
+    stored_dtypes: Arc<HashMap<String, ::safetensors::Dtype>>,
     lora_registry: Option<Arc<crate::LoraLayerRegistry>>,
     embeddings_on_host: bool,
     moe_expert_cache: Option<usize>,
@@ -394,6 +395,7 @@ impl ShardedVarBuilder {
             tracker: Tracker::new(),
             weight_source: None,
             shapes: None,
+            stored_dtypes: Default::default(),
             lora_registry: None,
             embeddings_on_host: false,
             moe_expert_cache: None,
@@ -427,13 +429,22 @@ impl ShardedVarBuilder {
 
     /// Shape of `name` under the current prefix, when the backing store exposes an index.
     pub fn tensor_shape(&self, name: &str) -> Option<&[usize]> {
-        let prefix = self.base.prefix();
-        let full = if prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{prefix}.{name}")
-        };
+        let full = crate::safetensors::full_tensor_name(self, name);
         self.shapes.as_ref()?.get(&full).map(|s| &s[..])
+    }
+
+    pub(crate) fn with_stored_dtypes(
+        mut self,
+        dtypes: HashMap<String, ::safetensors::Dtype>,
+    ) -> Self {
+        self.stored_dtypes = Arc::new(dtypes);
+        self
+    }
+
+    /// The type `name`'s file stores it in, when the backing store tells.
+    pub fn stored_dtype(&self, name: &str) -> Option<::safetensors::Dtype> {
+        let full = crate::safetensors::full_tensor_name(self, name);
+        self.stored_dtypes.get(&full).copied()
     }
 
     pub fn tensor_names(&self) -> Option<Vec<String>> {
@@ -448,6 +459,7 @@ impl ShardedVarBuilder {
             tracker: self.tracker.clone(),
             weight_source: self.weight_source.clone(),
             shapes: self.shapes.clone(),
+            stored_dtypes: self.stored_dtypes.clone(),
             lora_registry: self.lora_registry.clone(),
             embeddings_on_host: self.embeddings_on_host,
             moe_expert_cache: self.moe_expert_cache,

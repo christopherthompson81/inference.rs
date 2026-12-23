@@ -25,6 +25,9 @@ const NVFP4_EXPERT_GLOBALS: [&str; 2] = [".weight_scale_2", ".weight_global_scal
 const BLOCK_SCALE: &str = "weight_scale";
 const PACKED_CODES: &str = "weight_packed";
 const PACKED_SCALE: &str = "weight_scale";
+// DeepSeek V4's own names, its codes in I8
+const NATIVE_CODES: &str = "weight";
+const NATIVE_SCALE: &str = "scale";
 const TOKEN_TABLE: &str = "embed_tokens";
 
 // the expert index of a per-expert tensor name (`...experts.<e>.<proj>...`)
@@ -110,8 +113,15 @@ fn runtime_tensor_bytes(
 
 // the scales of 4-bit codes stay as wide as stored, inside the blocks the kernels read
 fn is_packed_scale(safetensors: &MmapedSafetensors, name: &str) -> bool {
-    name.strip_suffix(PACKED_SCALE)
-        .is_some_and(|module| safetensors.get(&format!("{module}{PACKED_CODES}")).is_ok())
+    let Some((module, tensor)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let codes = |codes: &str| safetensors.get(&format!("{module}.{codes}"));
+    match tensor {
+        PACKED_SCALE => codes(PACKED_CODES).is_ok(),
+        NATIVE_SCALE => codes(NATIVE_CODES).is_ok_and(|view| view.dtype() == SafeDtype::I8),
+        _ => false,
+    }
 }
 
 pub(crate) fn checkpoint_runtime_size(
@@ -375,6 +385,24 @@ mod tests {
             assert_eq!(sizes.layer_experts, [1]);
             assert_eq!(sizes.layer_expert_bytes, [12]);
         }
+        // DeepSeek V4's MXFP4 experts have no host-memory path; their E8M0 scales stay a byte each
+        let fp4 = [
+            (
+                "model.layers.0.mlp.experts.0.w1.weight",
+                SafeDtype::I8,
+                vec![1, 8],
+                &words[..],
+            ),
+            (
+                "model.layers.0.mlp.experts.0.w1.scale",
+                SafeDtype::F8_E8M0,
+                vec![1, 4],
+                &signs[..],
+            ),
+        ];
+        let sizes = inventory(false, &fp4)?;
+        assert_eq!(sizes.layer_sizes_in_bytes, [12]);
+        assert_eq!(sizes.layer_experts, [0]);
         let dense = inventory(
             false,
             &[

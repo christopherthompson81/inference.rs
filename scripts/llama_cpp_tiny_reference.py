@@ -251,21 +251,6 @@ def deepseek_v4_weights(c):
     return tensors
 
 
-def decode_experts(tensors):
-    """The checkpoint with its MXFP4 experts as BF16, which holds their values exactly."""
-    magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
-    values = torch.cat([magnitudes, -magnitudes])
-    decoded = {}
-    for name, tensor in tensors.items():
-        if tensor.dtype == torch.int8:
-            packed = tensor.view(torch.uint8).long()
-            pairs = torch.stack([values[packed & 15], values[packed >> 4]], dim=-1)
-            decoded[name] = (pairs.flatten(1) * 2.0 ** (MXFP4_EXPONENT - 127)).to(torch.bfloat16).contiguous()
-        elif tensor.dtype != torch.float8_e8m0fnu:
-            decoded[name] = tensor
-    return decoded
-
-
 # name: config, weights, pre-tokenizer, prompt length (V4's must reach past one block of the 128-token compressor)
 CASES = {
     "deepseek_v32": (DEEPSEEK_V32, lambda c: mla_weights(c, True), "deepseek-v3", 24),
@@ -373,9 +358,6 @@ def main():
             print(f"{name}: {golden.stat().st_size} bytes, generated {tokens}")
 
             if args.cli:
-                # our converter does not read MXFP4 experts
-                if name == "deepseek_v4":
-                    checkpoint = write_checkpoint(work / f"{name}_decoded", config, decode_experts(tensors))
                 ours = work / f"{name}.ours.gguf"
                 done = subprocess.run(
                     [args.cli.resolve(), "quantize", "gguf", "--checkpoint", checkpoint, "-o", ours, "--cpu",

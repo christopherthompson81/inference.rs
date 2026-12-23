@@ -16,7 +16,9 @@ const MXFP4_COMPRESSED_FORMAT: &str = "mxfp4-pack-quantized";
 const INT4_BITS: u64 = 4;
 const INT_PACKED_COMPRESSED_FORMAT: &str = "pack-quantized";
 const MODEL_OPT_BLOCK_SIZE: usize = 128;
-const FP8_WEIGHT_SCALE_ALIASES: &[&str] = &["weight_scale", "weight_scale_inv"];
+const FP8_WEIGHT_SCALE_ALIASES: &[&str] = &["weight_scale", "weight_scale_inv", "scale"];
+// a stored type this narrow holds codes, which mean nothing without their scales
+const CODE_BITS: usize = 8;
 const MODEL_OPT_LEGACY_VISION_EXCLUSIONS: &[&str] =
     &["vision_tower", "vision_model", "vit_large_projector"];
 
@@ -130,7 +132,7 @@ impl Fp8LinearSpec {
     ) -> Self {
         let weight: &'static [&'static str] = match (dialect, weight_scale) {
             (CheckpointDialect::Native, Fp8WeightScaleLayout::Block(_)) => {
-                &["weight_scale_inv", "weight_scale"]
+                &["weight_scale_inv", "weight_scale", "scale"]
             }
             (CheckpointDialect::Native, _)
             | (CheckpointDialect::CompressedTensors, _)
@@ -237,12 +239,32 @@ impl Nvfp4LinearSpec {
     }
 }
 
+/// The tensors of an MXFP4 module: codes packed two to a byte, the first in the low nibble, and an E8M0 scale for each
+/// 32 of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct Mxfp4TensorNames {
+    pub codes: &'static str,
+    pub scale: &'static str,
+}
+
+impl Mxfp4TensorNames {
+    pub const COMPRESSED_TENSORS: Self = Self {
+        codes: "weight_packed",
+        scale: "weight_scale",
+    };
+    /// DeepSeek V4's own files.
+    pub const NATIVE: Self = Self {
+        codes: "weight",
+        scale: "scale",
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointLinearSpec {
     Fp8(Fp8LinearSpec),
     Nvfp4(Nvfp4LinearSpec),
-    Mxfp4,
+    Mxfp4(Mxfp4TensorNames),
     PackedInt4,
 }
 
@@ -366,7 +388,7 @@ impl CheckpointQuantConfig {
             Some(CheckpointLinearSpec::Nvfp4(_)) => Err(format!(
                 "module `{prefix}` uses NVFP4, but an FP8 specification was requested"
             )),
-            Some(CheckpointLinearSpec::Mxfp4) => Err(format!(
+            Some(CheckpointLinearSpec::Mxfp4(_)) => Err(format!(
                 "module `{prefix}` uses MXFP4, but an FP8 specification was requested"
             )),
             Some(CheckpointLinearSpec::PackedInt4) => Err(format!(
@@ -684,6 +706,28 @@ pub(crate) fn reject_excluded_scale(
     Ok(())
 }
 
+/// Whether a module's weight comes with an FP8 scale or is stored as codes, which only its scale explains.
+pub fn has_fp8_codes(vb: &crate::ShardedVarBuilder) -> bool {
+    FP8_WEIGHT_SCALE_ALIASES
+        .iter()
+        .any(|name| vb.contains_tensor(name))
+        || require_plain_weight(vb).is_err()
+}
+
+/// Refuses a weight stored as codes where no scale says what they stand for: read plainly it would load as noise.
+pub(crate) fn require_plain_weight(vb: &crate::ShardedVarBuilder) -> CandleResult<()> {
+    if let Some(dtype) = vb.stored_dtype("weight")
+        && dtype.bitsize() <= CODE_BITS
+    {
+        inference_tensor::bail!(
+            "`{}.weight` is stored as {dtype} and has no scale (one of {})",
+            vb.prefix(),
+            FP8_WEIGHT_SCALE_ALIASES.join(", ")
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn checkpoint_linear_b(
     in_dim: usize,
     out_dim: usize,
@@ -695,9 +739,9 @@ pub(crate) fn checkpoint_linear_b(
     if let Some(CheckpointLinearSpec::Nvfp4(spec)) = config.resolve_checkpoint(&vb.prefix())? {
         return crate::nvfp4::Nvfp4Layer::linear_b(in_dim, out_dim, spec, bias, hints, vb);
     }
-    if let Some(CheckpointLinearSpec::Mxfp4) = config.resolve_checkpoint(&vb.prefix())? {
-        return crate::mxfp4::MXFP4Layer::compressed_tensors_linear_b(
-            in_dim, out_dim, bias, hints, vb,
+    if let Some(CheckpointLinearSpec::Mxfp4(names)) = config.resolve_checkpoint(&vb.prefix())? {
+        return crate::mxfp4::MXFP4Layer::checkpoint_linear_b(
+            in_dim, out_dim, names, bias, hints, vb,
         );
     }
     if let Some(CheckpointLinearSpec::PackedInt4) = config.resolve_checkpoint(&vb.prefix())? {
@@ -865,6 +909,7 @@ fn unquantized_linear_b(
     if !vb.contains_tensor("weight") {
         return crate::make_dummy_or_error("fp8_excluded_linear", &vb, &["weight"]);
     }
+    require_plain_weight(&vb)?;
     let weight = vb.get_with_hints((out_dim, in_dim), "weight", hints)?;
     let bias = if bias {
         Some(vb.get((out_dim,), "bias")?)
@@ -1039,7 +1084,7 @@ fn compressed_tensors_spec(
     {
         compressed_tensors_mxfp4_spec(group, weights, name)?;
         return Ok(CheckpointRuleResolution::Quantized(
-            CheckpointLinearSpec::Mxfp4,
+            CheckpointLinearSpec::Mxfp4(Mxfp4TensorNames::COMPRESSED_TENSORS),
         ));
     }
     if weights.get("type").and_then(Value::as_str) == Some("int")
@@ -1678,7 +1723,9 @@ mod tests {
             config
                 .resolve_checked("language_model.model.layers.1.block_sparse_moe.experts.0.w1")
                 .unwrap(),
-            Some(CheckpointLinearSpec::Mxfp4)
+            Some(CheckpointLinearSpec::Mxfp4(
+                Mxfp4TensorNames::COMPRESSED_TENSORS
+            ))
         );
         assert!(
             config
@@ -2625,6 +2672,7 @@ mod tests {
             activation_scheme: None,
             fmt: None,
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         };
         let layer = checkpoint_linear_b(2, 2, &permissive, false, Default::default(), vb.clone())?;
         assert_eq!(layer.dequantize_w()?.dtype(), DType::F32);
@@ -2634,6 +2682,7 @@ mod tests {
             activation_scheme: None,
             fmt: None,
             modules_to_not_convert: vec!["lm_head".to_string()],
+            mxfp4_experts: false,
         };
         let error = checkpoint_linear_b(2, 2, &explicit, false, Default::default(), vb)
             .expect_err("a non-excluded native FP8 module must have a scale");
@@ -2664,6 +2713,7 @@ mod tests {
             activation_scheme: None,
             fmt: None,
             modules_to_not_convert: vec!["layer".to_string()],
+            mxfp4_experts: false,
         };
         let error = checkpoint_linear_b(2, 2, &config, false, Default::default(), vb)
             .expect_err("an excluded native module must not retain a scale");

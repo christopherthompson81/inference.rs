@@ -1314,7 +1314,8 @@ pub(crate) fn blockwise_fp8_weights(
     Ok(stored)
 }
 
-/// A reference's greedy continuation of a prompt, and its logits at each prompt position and then each decode step.
+/// A reference's greedy continuation of a prompt, and its logits at the prompt's last positions (or all of them) and
+/// then at each decode step.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReferenceLogits {
     pub(crate) tokens: Vec<u32>,
@@ -1337,7 +1338,8 @@ pub(crate) async fn assert_matches_reference_logits(
     tol: f32,
 ) -> anyhow::Result<(f32, f32)> {
     let vocab = reference.logits[0].len();
-    anyhow::ensure!(reference.logits.len() == prompt.len() + reference.tokens.len() - 1);
+    let prompt_rows = reference.logits.len() + 1 - reference.tokens.len();
+    anyhow::ensure!((1..=prompt.len()).contains(&prompt_rows));
     let out = model
         .prompt_logits(PromptLogitsRequest {
             reference: None,
@@ -1350,7 +1352,10 @@ pub(crate) async fn assert_matches_reference_logits(
         })
         .await?;
     let logits = out.logits.expect("the request asked for logits");
-    let prefill = max_abs_diff(&logits, &reference.logits[..prompt.len()].concat());
+    let prefill = max_abs_diff(
+        &logits[(prompt.len() - prompt_rows) * vocab..],
+        &reference.logits[..prompt_rows].concat(),
+    );
 
     let request = serde_json::json!({
         "model": "default",
@@ -1374,7 +1379,7 @@ pub(crate) async fn assert_matches_reference_logits(
         let top = step["top_logprobs"].as_array().expect("top_logprobs array");
         anyhow::ensure!(top.len() == vocab, "{label}: {} logprobs", top.len());
         let token = top[0]["token"].as_u64().unwrap_or_default() as u32;
-        let wanted = log_softmax(&reference.logits[prompt.len() - 1 + i]);
+        let wanted = log_softmax(&reference.logits[prompt_rows - 1 + i]);
         let diff = top
             .iter()
             .map(|entry| {

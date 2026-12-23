@@ -561,10 +561,11 @@ fn load_packed_weights(
             let Some(weight_block_size) = weight_block_size else {
                 return Ok(None);
             };
-            if builders
-                .iter()
-                .any(|builder| builder.contains_tensor("weight_scale"))
-            {
+            if builders.iter().any(|builder| {
+                ["weight_scale", "scale"]
+                    .iter()
+                    .any(|name| builder.contains_tensor(name))
+            }) {
                 return Ok(None);
             }
             let module_kinds = builders
@@ -2179,10 +2180,11 @@ impl CheckpointExpertLoad<'_> {
         let (builders, first) = self.resolve(name)?;
         let first = &first;
         match first {
-            Some(CheckpointLinearSpec::Mxfp4) => {
-                crate::mxfp4::MXFP4Layer::compressed_tensors_experts(
+            Some(CheckpointLinearSpec::Mxfp4(names)) => {
+                crate::mxfp4::MXFP4Layer::checkpoint_experts(
                     in_dim,
                     out_dim,
+                    *names,
                     &builders,
                     self.experts_vb.device(),
                 )
@@ -2269,7 +2271,10 @@ impl CheckpointExpertLoad<'_> {
                 }
                 let weights = builders
                     .iter()
-                    .map(|vb| vb.get((out_dim, in_dim), "weight"))
+                    .map(|vb| {
+                        crate::fp8_config::require_plain_weight(vb)?;
+                        vb.get((out_dim, in_dim), "weight")
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Arc::new(UnquantLinear::new(
                     QuantMethodConfig::Unquantized(Linear::new(Tensor::stack(&weights, 0)?, None)),
@@ -3486,6 +3491,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3fn".to_string()),
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         let layout = PackedOutputLayout::rank_local_interleaved_to_grouped(2, &[2, 2], 1)?;
@@ -3541,6 +3547,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         assert!(
@@ -3579,6 +3586,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         let layout = PackedOutputLayout::rank_local_interleaved_to_grouped(2, &[1, 1], 1)?;
@@ -3712,6 +3720,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         let group = ColumnParallelLayer::new_packed(
@@ -3778,6 +3787,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
+            mxfp4_experts: false,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         assert!(

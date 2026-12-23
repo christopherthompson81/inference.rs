@@ -75,7 +75,7 @@ pub use weight_source::{
 
 /// 32 four-bit values stored as consecutive pairs (the first in the low nibble) in the order GGUF's 32-value blocks keep:
 /// values j and j + 16 share byte j.
-pub(crate) fn split_nibble_pairs(pairs: &[u8; 16]) -> [u8; 16] {
+pub fn split_nibble_pairs(pairs: &[u8; 16]) -> [u8; 16] {
     let value = |i: usize| (pairs[i / 2] >> (4 * (i % 2))) & 0x0f;
     std::array::from_fn(|j| value(j) | (value(j + 16) << 4))
 }
