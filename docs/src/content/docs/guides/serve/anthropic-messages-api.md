@@ -117,7 +117,7 @@ Request fields:
 | `temperature`, `top_p`, `top_k`, `min_p` | Supported. |
 | `stop_sequences` | Supported. |
 | `stream` | Supported. |
-| `tools` | Client tools are converted to OpenAI-compatible function tools. Anthropic server tools for `web_search_*` and `code_execution_*` map to inference.rs agentic features. |
+| `tools` | Client tools are converted to OpenAI-compatible function tools. A definition reaches the chat template in the order it was sent, `input_schema` as `parameters`, with fields such as `input_examples`; directives to the server (`cache_control`, `defer_loading`, `allowed_callers`, `eager_input_streaming`) stay out of the prompt. `strict: true` constrains the input to the schema. Anthropic server tools for `web_search_*` and `code_execution_*` map to inference.rs agentic features. |
 | `tool_choice` | `auto`, `any`, `none`, and specific client `tool` choices are supported. `any` requires a client tool call when client tools are present. Anthropic server-tool choices use local agentic auto-selection. |
 | `container.skills` | Supports uploaded custom Skills with `{"type":"custom","skill_id":"...","version":"latest"}`. Anthropic-managed built-in Skills such as `pptx`, `xlsx`, `docx`, and `pdf` are not bundled. |
 | `thinking` | `enabled` and `adaptive` map to thinking on; `disabled` maps to thinking off. `display: "omitted"` suppresses reasoning text while preserving the thinking block lifecycle. The loaded chat template determines the effect. |

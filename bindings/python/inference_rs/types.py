@@ -824,10 +824,12 @@ class AnthropicThinking:
 class AnthropicTool:
     allowed_domains: list[str] | None = None
     blocked_domains: list[str] | None = None
+    cache_control: dict[str, Any] | None = None
     description: str | None = None
     input_schema: dict[str, Any] | None = None
     max_uses: int | None = None
     name: str | None = None
+    strict: bool | None = None
     type: str | None = None
     user_location: AnthropicWebSearchUserLocation | None = None
 
@@ -1429,10 +1431,10 @@ class FilePathInfo:
 
 @dataclass(kw_only=True)
 class Function:
-    """Function definition for a tool"""
+    """Function definition for a tool. The model's chat template gets every field as the client wrote it."""
 
-    description: str | None = None
     name: str
+    description: str | None = None
     parameters: dict[str, Any] | None = None
     strict: bool | None = None
 
@@ -2462,11 +2464,11 @@ class OpenAiNamespaceTool:
 
 @dataclass(kw_only=True)
 class OpenAiResponsesFunctionTool:
-    description: str | None = None
+    type: OpenAiFunctionToolType = "function"
     name: str
+    description: str | None = None
     parameters: dict[str, Any] | None = None
     strict: bool | None = None
-    type: OpenAiFunctionToolType = "function"
 
 
 @dataclass(kw_only=True)
@@ -3689,8 +3691,8 @@ class TokenizeResponse:
 class Tool:
     """Tool definition"""
 
-    function: Function
     type: ToolType = "function"
+    function: Function
 
 
 @dataclass(kw_only=True)

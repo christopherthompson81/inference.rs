@@ -130,6 +130,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | Member | Wire/config name |
 | --- | --- |
 | `EmbeddingLoaderType.EMBEDDINGGEMMA` | `'embeddinggemma'` |
+| `EmbeddingLoaderType.EMBEDDINGGEMMA2` | `'embeddinggemma2'` |
 | `EmbeddingLoaderType.QWEN3EMBEDDING` | `'qwen3embedding'` |
 | `EmbeddingLoaderType.BERT` | `'bert'` |
 | `EmbeddingLoaderType.NOMICBERT` | `'nomicbert'` |
@@ -138,6 +139,8 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `EmbeddingLoaderType.LLAMAEMBEDDING` | `'llamaembedding'` |
 | `EmbeddingLoaderType.MODERNBERTDECISION` | `'modernbertdecision'` |
 | `EmbeddingLoaderType.LFM2DECISION` | `'lfm2decision'` |
+| `EmbeddingLoaderType.LFM2BIDIRECTIONAL` | `'lfm2bidirectional'` |
+| `EmbeddingLoaderType.T5ENCODER` | `'t5encoder'` |
 
 
 ## `EngineSpec`
@@ -624,30 +627,45 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | --- | --- |
 | `MultimodalLoaderType.PHI3V` | `'phi3v'` |
 | `MultimodalLoaderType.IDEFICS2` | `'idefics2'` |
+| `MultimodalLoaderType.INTERNVL` | `'internvl'` |
 | `MultimodalLoaderType.LLAVA_NEXT` | `'llava_next'` |
 | `MultimodalLoaderType.LLAVA` | `'llava'` |
+| `MultimodalLoaderType.BAILING_MOE_V3_VL` | `'bailing_moe_v3_vl'` |
 | `MultimodalLoaderType.DEEPSEEK_OCR` | `'deepseek_ocr'` |
 | `MultimodalLoaderType.GRANITE4_VISION` | `'granite4_vision'` |
 | `MultimodalLoaderType.NEMOTRON_TRANSCRIBE` | `'nemotron_transcribe'` |
 | `MultimodalLoaderType.NEMOTRON_OMNI` | `'nemotron_omni'` |
 | `MultimodalLoaderType.GRANITE_SPEECH` | `'granite_speech'` |
 | `MultimodalLoaderType.LFM2VL` | `'lfm2vl'` |
+| `MultimodalLoaderType.LFM2_AUDIO` | `'lfm2_audio'` |
 | `MultimodalLoaderType.DEEPSEEK_V4_VL` | `'deepseek_v4_vl'` |
 | `MultimodalLoaderType.KIMI_K3_VL` | `'kimi_k3_vl'` |
 | `MultimodalLoaderType.INKLING2_VL` | `'inkling2_vl'` |
 | `MultimodalLoaderType.VLLAMA` | `'vllama'` |
+| `MultimodalLoaderType.DOTS_OCR` | `'dots_ocr'` |
 | `MultimodalLoaderType.QWEN2VL` | `'qwen2vl'` |
 | `MultimodalLoaderType.IDEFICS3` | `'idefics3'` |
 | `MultimodalLoaderType.MINICPMO` | `'minicpmo'` |
+| `MultimodalLoaderType.MINICPM_V` | `'minicpm_v'` |
+| `MultimodalLoaderType.LIGHTON_OCR` | `'lighton_ocr'` |
+| `MultimodalLoaderType.JANUS_PRO` | `'janus_pro'` |
+| `MultimodalLoaderType.SARASHINA2_VISION` | `'sarashina2_vision'` |
+| `MultimodalLoaderType.YOUTU_VL` | `'youtu_vl'` |
+| `MultimodalLoaderType.COGVLM` | `'cogvlm'` |
+| `MultimodalLoaderType.SENSENOVA_U1` | `'sensenova_u1'` |
 | `MultimodalLoaderType.PHI4MM` | `'phi4mm'` |
+| `MultimodalLoaderType.PHI4_VISION` | `'phi4_vision'` |
 | `MultimodalLoaderType.QWEN2_5VL` | `'qwen2_5vl'` |
+| `MultimodalLoaderType.QWEN2_5_OMNI` | `'qwen2_5_omni'` |
 | `MultimodalLoaderType.EXAONE4_5` | `'exaone4_5'` |
 | `MultimodalLoaderType.GEMMA3` | `'gemma3'` |
 | `MultimodalLoaderType.MISTRAL3` | `'mistral3'` |
+| `MultimodalLoaderType.MISTRAL4_VL` | `'mistral4_vl'` |
 | `MultimodalLoaderType.LLAMA4` | `'llama4'` |
 | `MultimodalLoaderType.GEMMA3N` | `'gemma3n'` |
 | `MultimodalLoaderType.QWEN3VL` | `'qwen3vl'` |
 | `MultimodalLoaderType.QWEN3VLMOE` | `'qwen3vlmoe'` |
+| `MultimodalLoaderType.QWEN3_OMNI_MOE` | `'qwen3_omni_moe'` |
 | `MultimodalLoaderType.QWEN3_ASR` | `'qwen3_asr'` |
 | `MultimodalLoaderType.QWEN2_AUDIO` | `'qwen2_audio'` |
 | `MultimodalLoaderType.AUDIOFLAMINGO3` | `'audioflamingo3'` |
@@ -662,6 +680,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.GLM_ASR` | `'glm_asr'` |
 | `MultimodalLoaderType.GEMMA4` | `'gemma4'` |
 | `MultimodalLoaderType.MUSE_GLIMMER` | `'muse_glimmer'` |
+| `MultimodalLoaderType.MUSE_SPARK` | `'muse_spark'` |
 | `MultimodalLoaderType.DIFFUSIONGEMMA` | `'diffusiongemma'` |
 | `MultimodalLoaderType.PADDLEOCR_VL` | `'paddleocr_vl'` |
 | `MultimodalLoaderType.KIMI_VL` | `'kimi_vl'` |
@@ -670,6 +689,10 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.GLM4V_MOE` | `'glm4v_moe'` |
 | `MultimodalLoaderType.GLM5V` | `'glm5v'` |
 | `MultimodalLoaderType.GLM5_NEXT_VL` | `'glm5_next_vl'` |
+| `MultimodalLoaderType.COHERE2_VISION` | `'cohere2_vision'` |
+| `MultimodalLoaderType.STEP3P7` | `'step3p7'` |
+| `MultimodalLoaderType.MIMO_V2_MM` | `'mimo_v2_mm'` |
+| `MultimodalLoaderType.HUNYUAN_VL` | `'hunyuan_vl'` |
 | `MultimodalLoaderType.MINIMAX_M3_VL` | `'minimax_m3_vl'` |
 
 
@@ -706,7 +729,10 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.GEMMA2` | `'gemma2'` |
 | `NormalLoaderType.STARCODER2` | `'starcoder2'` |
 | `NormalLoaderType.PHI3_5MOE` | `'phi3.5moe'` |
+| `NormalLoaderType.BAILING_MOE_V3` | `'bailing_moe_v3'` |
+| `NormalLoaderType.DOTS3_NOTE` | `'dots3_note'` |
 | `NormalLoaderType.DEEPSEEKV2` | `'deepseekv2'` |
+| `NormalLoaderType.MISTRAL4` | `'mistral4'` |
 | `NormalLoaderType.DEEPSEEKV3` | `'deepseekv3'` |
 | `NormalLoaderType.DEEPSEEKV32` | `'deepseekv32'` |
 | `NormalLoaderType.DEEPSEEKV4` | `'deepseekv4'` |
@@ -716,6 +742,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.GLM4MOE` | `'glm4moe'` |
 | `NormalLoaderType.GLM_MOE_DSA` | `'glm_moe_dsa'` |
 | `NormalLoaderType.GLM5_NEXT` | `'glm5_next'` |
+| `NormalLoaderType.DOTS1` | `'dots1'` |
 | `NormalLoaderType.QWEN3MOE` | `'qwen3moe'` |
 | `NormalLoaderType.SMOLLM3` | `'smollm3'` |
 | `NormalLoaderType.GRANITEMOEHYBRID` | `'granitemoehybrid'` |
@@ -740,6 +767,8 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.NEMOTRON_H_PUZZLE` | `'nemotron_h_puzzle'` |
 | `NormalLoaderType.HUNYUANV1DENSE` | `'hunyuanv1dense'` |
 | `NormalLoaderType.HUNYUANV1MOE` | `'hunyuanv1moe'` |
+| `NormalLoaderType.HY_V3` | `'hy_v3'` |
+| `NormalLoaderType.HY_V4` | `'hy_v4'` |
 | `NormalLoaderType.QWEN3NEXT` | `'qwen3next'` |
 | `NormalLoaderType.QWEN3_5` | `'qwen3_5'` |
 | `NormalLoaderType.QWEN3_5MOE` | `'qwen3_5moe'` |
@@ -759,7 +788,41 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.MINIMAX_01` | `'minimax_01'` |
 | `NormalLoaderType.MINIMAX_M2` | `'minimax_m2'` |
 | `NormalLoaderType.MINIMAX_M3` | `'minimax_m3'` |
+| `NormalLoaderType.COHERE` | `'cohere'` |
+| `NormalLoaderType.COHERE2` | `'cohere2'` |
+| `NormalLoaderType.COHERE2_MOE` | `'cohere2_moe'` |
 | `NormalLoaderType.SEED_OSS` | `'seed_oss'` |
+| `NormalLoaderType.BAILING_MOE` | `'bailing_moe'` |
+| `NormalLoaderType.BAILING_MOE_V2` | `'bailing_moe_v2'` |
+| `NormalLoaderType.SARVAM_MOE` | `'sarvam_moe'` |
+| `NormalLoaderType.STEP3P5` | `'step3p5'` |
+| `NormalLoaderType.MIMO_V2` | `'mimo_v2'` |
+| `NormalLoaderType.INTERNLM2` | `'internlm2'` |
+| `NormalLoaderType.INTERNLM3` | `'internlm3'` |
+| `NormalLoaderType.LLADA` | `'llada'` |
+| `NormalLoaderType.CHAMELEON` | `'chameleon'` |
+| `NormalLoaderType.ARCEE` | `'arcee'` |
+| `NormalLoaderType.APERTUS` | `'apertus'` |
+| `NormalLoaderType.NANBEIGE` | `'nanbeige'` |
+| `NormalLoaderType.JAIS2` | `'jais2'` |
+| `NormalLoaderType.AFMOE` | `'afmoe'` |
+| `NormalLoaderType.SPARK2_5` | `'spark2_5'` |
+| `NormalLoaderType.SMALLTHINKER` | `'smallthinker'` |
+| `NormalLoaderType.GROVEMOE` | `'grovemoe'` |
+| `NormalLoaderType.K2_HORIZON` | `'k2_horizon'` |
+| `NormalLoaderType.PLAMO` | `'plamo'` |
+| `NormalLoaderType.PLAMO2` | `'plamo2'` |
+| `NormalLoaderType.PLAMO3` | `'plamo3'` |
+| `NormalLoaderType.JAIS` | `'jais'` |
+| `NormalLoaderType.BEAM` | `'beam'` |
+| `NormalLoaderType.MAPLE` | `'maple'` |
+| `NormalLoaderType.BITNET` | `'bitnet'` |
+| `NormalLoaderType.DREAM` | `'dream'` |
+| `NormalLoaderType.LLADA_MOE` | `'llada_moe'` |
+| `NormalLoaderType.RND1` | `'rnd1'` |
+| `NormalLoaderType.MINICPM` | `'minicpm'` |
+| `NormalLoaderType.MINICPM3` | `'minicpm3'` |
+| `NormalLoaderType.T5` | `'t5'` |
 
 
 ## `PagedCacheSpec`
@@ -923,6 +986,9 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `SpeechLoaderType.DIA` | `'dia'` |
 | `SpeechLoaderType.KOKORO` | `'kokoro'` |
 | `SpeechLoaderType.QWEN3_TTS` | `'qwen3_tts'` |
+| `SpeechLoaderType.POCKET_TTS` | `'pocket_tts'` |
+| `SpeechLoaderType.OMNIVOICE` | `'omnivoice'` |
+| `SpeechLoaderType.CHATTERBOX` | `'chatterbox'` |
 
 
 ## `TranscriptionLoaderType`

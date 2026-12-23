@@ -24,6 +24,10 @@ from typing import Any, Literal, Union
 
 '''
 
+# A model reads a tool's definition in the order it is sent, so these keep the order models are trained on.
+TOOL_DEFINITIONS = {"Function", "OpenAiResponsesFunctionTool", "Tool"}
+TOOL_FIELDS = ["type", "function", "name", "description", "parameters", "strict"]
+
 
 def class_name(value: str) -> str:
     return "".join(part[:1].upper() + part[1:] for part in re.split(r"[^A-Za-z0-9]+", value) if part)
@@ -168,6 +172,8 @@ class Generator:
             lines.append("")
         wire, seen = {}, set()
         properties = sorted((schema.get("properties") or {}).items())
+        if name in TOOL_DEFINITIONS:
+            properties.sort(key=lambda item: TOOL_FIELDS.index(item[0]))
         for prop, prop_schema in properties:
             python = attribute(prop)
             if python in seen:

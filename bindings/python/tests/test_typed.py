@@ -77,6 +77,14 @@ class Generated(unittest.TestCase):
             },
         )
 
+    def test_tool_definitions_serialize_in_the_order_models_read(self):
+        function = t.Function(strict=True, parameters={"required": [], "type": "object"}, description="d", name="f")
+        written = (
+            '{"type": "function", "function": {"name": "f", "description": "d", '
+            '"parameters": {"required": [], "type": "object"}, "strict": true}}'
+        )
+        self.assertEqual(ir.to_json(t.Tool(function=function)), written)
+
     def test_newer_fields_and_values_inside_optional_objects_still_parse(self):
         data = {
             "id": "resp_1",

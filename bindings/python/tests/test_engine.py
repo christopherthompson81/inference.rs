@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -218,6 +219,25 @@ class EngineTest(unittest.TestCase):
         with self.assertRaises(ir.InferenceError) as refused:
             ir.JsonEngine(spec(self.model), bad)
         self.assertEqual(refused.exception.status, ir.Status.INVALID_ARGUMENT)
+
+    def test_tools_reach_the_template_as_sent(self):
+        tools = (
+            '[{"function": {"parameters": {"required": ["zone"], "properties": {"zone": {"type": "string"}, '
+            '"area": {"examples": [1.0, 2], "type": "number"}}, "type": "object"}, "returns": {"type": "string"}, '
+            '"name": "find_place"}, "cache_control": {"type": "ephemeral"}, "type": "function"}]'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            # refuses the request with the tools it would have written, so the error carries the prompt's text
+            template = Path(directory) / "refusing.jinja"
+            template.write_text("{% if tools %}{{ raise_exception(tools | tojson) }}{% endif %}")
+            refusing = json.loads(spec(self.model))
+            refusing["runtime"]["chat_template"] = str(template)
+            with ir.Engine(refusing) as engine:
+                request = json.loads(chat_request()) | {"tools": json.loads(tools)}
+                for call in (engine.chat, engine.tokenize_chat):
+                    with self.assertRaises(ir.InferenceError) as refused:
+                        call(request)
+                    self.assertIn(tools, json.loads(refused.exception.detail)["error"]["message"])
 
     def test_a_load_reports_each_stage_from_none_to_all(self):
         events = []
