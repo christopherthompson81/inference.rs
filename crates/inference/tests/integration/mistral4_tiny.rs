@@ -126,7 +126,7 @@ async fn step0_logprobs(model: &Model) -> anyhow::Result<Vec<(u32, f32)>> {
     Ok(content[0]
         .top_logprobs
         .iter()
-        .map(|t| (t.token, t.logprob))
+        .map(|t| (t.token_id, t.logprob))
         .collect())
 }
 

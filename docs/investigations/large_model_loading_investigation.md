@@ -687,3 +687,25 @@ function fields and the key order of `parameters` is not small: both need a chan
 which about 40 places build by hand, macros and examples among them, and it changes the tool prompts of every model.
 
 Implication: left as it is, for a decision of its own.
+
+## Run 75 - 2026-12-23 11:24
+
+Question: does a real Kimi-VL-Thinking reply come apart into reasoning and answer? Its tags, `think` and `/think` between
+U+25C1 and U+25B7, are plain text of several tokens, and all of it came back as content.
+
+Command: `scripts/local_ci.sh --tests --cuda --filter='test(/^kimi_vl_thinking::/)'` with
+`INFERENCE_TEST_KIMI_VL_THINKING_GGUF` set to a folder with the Q4_K_M GGUF and its mmproj; a sum as the question, greedy.
+
+Finding: yes, both the whole reply and one cut off after 24 tokens, which is all reasoning with no content. The first try
+did not load: without the mmproj a `deepseek2` GGUF does not say which of two loaders it wants.
+
+The template of the Thinking and the Instruct model is the same and names no tags, so the parser goes by the template's
+turns and media markers, as Gemma's does, and passes through what never writes the tags. The K2 templates in
+llama.cpp's folder have both markers too, so a template with K2's tool-call section is ruled out: a parser makes special
+tokens visible in the text, which K2 should not start to show. A tag of several tokens can be cut in half by the token limit, even
+inside a character, and that half is dropped.
+
+Broken by hand, tests fail each time: the template not detected (1 test), a cut tag shown (2), another tag (3).
+
+Implication: done. The model's prompt opens no reasoning and its tags are no single tokens, so a thinking budget is
+ignored with a warning, and a response schema holds from the first token, without reasoning.

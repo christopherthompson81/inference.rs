@@ -391,7 +391,6 @@ impl CustomLogitsProcessor for NoRepeatNgram {
 pub struct Sampler {
     temperature: Option<f64>,
     top_n_logprobs: usize,
-    tokenizer: Option<Arc<Tokenizer>>,
     frequency_penalty: Option<f32>,
     presence_penalty: Option<f32>,
     repetition_penalty: Option<f32>,
@@ -755,14 +754,12 @@ pub fn is_active_filter(value: f32) -> bool {
 pub struct TopLogprob {
     pub token: u32,
     pub logprob: f32,
-    pub bytes: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, inference_json::FromJson)]
 pub struct Logprobs {
     pub token: u32,
     pub logprob: f32,
-    pub bytes: Option<String>,
     pub top_logprobs: Option<Vec<TopLogprob>>,
 }
 
@@ -1060,7 +1057,6 @@ impl Sampler {
         Ok(Self {
             temperature,
             top_n_logprobs,
-            tokenizer,
             frequency_penalty,
             presence_penalty,
             repetition_penalty,
@@ -1403,7 +1399,6 @@ impl Sampler {
             token: next_token,
             logprob: reporting_probs[selected].ln(),
             top_logprobs: None,
-            bytes: None,
         })
     }
 
@@ -1426,7 +1421,6 @@ impl Sampler {
             token: next_token,
             logprob,
             top_logprobs: None,
-            bytes: None,
         })
     }
 
@@ -1443,7 +1437,6 @@ impl Sampler {
             token: Self::cuda_top1_token([packed[0], packed[1]])?,
             logprob: 0.0,
             top_logprobs: None,
-            bytes: None,
         })
     }
 
@@ -1546,29 +1539,13 @@ impl Sampler {
         let mut probs_copy = probs.to_vec();
         let top_k = partial_sort_top_k(&mut probs_copy, k, false);
 
-        // Build the result vector with natural log of probabilities and optional decoding
-        let mut result = Vec::with_capacity(k);
-        if let Some(tokenizer) = &self.tokenizer {
-            for (token, prob) in top_k {
-                let decoded = tokenizer
-                    .decode(&[token], false)
-                    .map_err(|e| Error::Msg(e.to_string()))?;
-                result.push(TopLogprob {
-                    token,
-                    logprob: prob.ln(),
-                    bytes: Some(decoded),
-                });
-            }
-        } else {
-            for (token, prob) in top_k {
-                result.push(TopLogprob {
-                    token,
-                    logprob: prob.ln(),
-                    bytes: None,
-                });
-            }
-        }
-        Ok(result)
+        Ok(top_k
+            .into_iter()
+            .map(|(token, prob)| TopLogprob {
+                token,
+                logprob: prob.ln(),
+            })
+            .collect())
     }
 
     fn sample_argmax(&self, logits: Tensor, return_logprobs: bool) -> Result<Logprobs> {
@@ -1588,21 +1565,10 @@ impl Sampler {
             (-sum.ln(), None)
         };
 
-        let bytes = if let Some(tokenizer) = &self.tokenizer {
-            Some(
-                tokenizer
-                    .decode(&[next_token], false)
-                    .map_err(|x| Error::Msg(x.to_string()))?,
-            )
-        } else {
-            None
-        };
-
         Ok(Logprobs {
             token: next_token,
             logprob,
             top_logprobs,
-            bytes,
         })
     }
 
@@ -1654,21 +1620,10 @@ impl Sampler {
             None
         };
 
-        let bytes = if let Some(tokenizer) = &self.tokenizer {
-            Some(
-                tokenizer
-                    .decode(&[next_token], false)
-                    .map_err(|x| Error::Msg(x.to_string()))?,
-            )
-        } else {
-            None
-        };
-
         Ok(Logprobs {
             token: next_token,
             logprob,
             top_logprobs,
-            bytes,
         })
     }
 
@@ -1722,21 +1677,10 @@ impl Sampler {
             None
         };
 
-        let bytes = if let Some(tokenizer) = &self.tokenizer {
-            Some(
-                tokenizer
-                    .decode(&[next_token.try_into().unwrap()], false)
-                    .map_err(|x| Error::Msg(x.to_string()))?,
-            )
-        } else {
-            None
-        };
-
         Ok(Logprobs {
             token: next_token as u32,
             logprob,
             top_logprobs,
-            bytes,
         })
     }
 
@@ -2231,7 +2175,6 @@ impl Sampler {
             token: next_token,
             logprob,
             top_logprobs: None,
-            bytes: None,
         })
     }
 
@@ -2391,20 +2334,10 @@ impl Sampler {
         let selected = distr.sample(&mut mut_ref_rng);
         let next_token = top_indices[selected];
         let logprob = probs[selected].ln();
-        let bytes = if let Some(tokenizer) = &self.tokenizer {
-            Some(
-                tokenizer
-                    .decode(&[next_token], false)
-                    .map_err(|x| Error::Msg(x.to_string()))?,
-            )
-        } else {
-            None
-        };
         Ok(Logprobs {
             token: next_token,
             logprob,
             top_logprobs: None,
-            bytes,
         })
     }
 
@@ -2555,20 +2488,10 @@ impl Sampler {
         } else {
             None
         };
-        let bytes = if let Some(tokenizer) = &self.tokenizer {
-            Some(
-                tokenizer
-                    .decode(&[token], false)
-                    .map_err(|x| Error::Msg(x.to_string()))?,
-            )
-        } else {
-            None
-        };
         Ok(Logprobs {
             token,
             logprob,
             top_logprobs,
-            bytes,
         })
     }
 
@@ -2895,7 +2818,6 @@ impl Sampler {
                 token,
                 logprob: 0.0,
                 top_logprobs: None,
-                bytes: None,
             });
         }
 
@@ -2914,7 +2836,6 @@ impl Sampler {
                 token: support.tokens[selected],
                 logprob: support.reporting[selected].ln(),
                 top_logprobs: None,
-                bytes: None,
             });
         }
 
@@ -2935,7 +2856,6 @@ impl Sampler {
                 token: support.tokens[selected],
                 logprob: support.reporting[selected].ln(),
                 top_logprobs: None,
-                bytes: None,
             });
         }
 

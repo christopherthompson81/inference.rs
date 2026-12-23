@@ -673,7 +673,17 @@ fn assert_trace_matches(label: &str, a: &[(u32, f32)], b: &[(u32, f32)], tol: f3
     crate::tiny_harness::assert_trace_matches(label, a, b, tol);
 }
 
-async fn build_hf_cpu(dir: &Path, paged: bool) -> anyhow::Result<Model> {
+pub(crate) fn build_tiny_kimi_vl() -> anyhow::Result<tempfile::TempDir> {
+    let spec = TinySpec {
+        is_k25: false,
+        kv_lora_rank: 32,
+        qk_rope_head_dim: 16,
+        seed: 0x4B56_4C01,
+    };
+    Ok(build_tiny_checkpoint(&spec)?.0)
+}
+
+pub(crate) async fn build_hf_cpu(dir: &Path, paged: bool) -> anyhow::Result<Model> {
     let mut b = MultimodalModelBuilder::new(dir.to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_force_cpu()

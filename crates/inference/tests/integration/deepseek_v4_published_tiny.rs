@@ -19,9 +19,9 @@ use rand::{SeedableRng, rngs::StdRng};
 use safetensors::{Dtype, View};
 
 use crate::tiny_harness::{
-    ReferenceLogits, assert_decode_close, assert_matches_reference_logits, convert_hf_to_gguf,
-    greedy_decode, load_gguf_cpu, load_hf_cpu, max_abs_diff, near_one as near_one_std, rand_tensor,
-    run_transformers_reference, transformers_golden,
+    ReferenceLogits, assert_matches_reference_logits, convert_hf_to_gguf, load_gguf_cpu,
+    load_hf_cpu, max_abs_diff, near_one as near_one_std, rand_tensor, run_transformers_reference,
+    transformers_golden,
 };
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
@@ -706,7 +706,10 @@ fn published_mtp_layer_matches_its_decoded_weights() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 async fn drafts_change_nothing_on(device: &str, tol: f32) -> anyhow::Result<()> {
+    use crate::tiny_harness::{assert_decode_close, greedy_decode};
+
     for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
         let tiny = build_tiny(experts, DENSE_TOPK)?;
         let dir = tiny.published.path();

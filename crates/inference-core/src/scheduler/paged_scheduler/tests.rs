@@ -321,7 +321,6 @@ fn preemption_caches_hash_appended_after_token_growth() {
                 Logprobs {
                     token: 2,
                     logprob: 0.0,
-                    bytes: None,
                     top_logprobs: None,
                 },
                 Vec::new(),

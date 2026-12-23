@@ -37,6 +37,13 @@ pub const CHANNEL_CLOSE_TAG: &str = "<channel|>";
 pub const GEMMA_THOUGHT_OPEN_TAG: &str = "<unused94>";
 pub const GEMMA_THOUGHT_CLOSE_TAG: &str = "<unused95>";
 
+/// Kimi-VL-Thinking's tags: plain text of several tokens each, named only in the model card.
+pub const KIMI_VL_THINK_OPEN_TAG: &str = "\u{25c1}think\u{25b7}";
+pub const KIMI_VL_THINK_CLOSE_TAG: &str = "\u{25c1}/think\u{25b7}";
+
+/// In the templates of Kimi K2, which has Kimi-VL's turns and media markers but not its tags.
+const KIMI_K2_TOOL_CALLS: &str = "<|tool_calls_section_begin|>";
+
 /// Inkling's thinking block: `<|message_model|><|content_thinking|>...<|end_message|>`, then the answer's blocks.
 pub const INKLING_THINKING_TAG: &str = "<|content_thinking|>";
 pub const INKLING_END_TAG: &str = "<|end_message|>";
@@ -87,6 +94,8 @@ pub struct TagReasoningContext {
     header_open: Option<&'static str>,
     header_ends: &'static [&'static str],
     in_header: bool,
+    /// Drops the start of a tag that the reply was cut off in; tags of one token are never cut.
+    drops_cut_tags: bool,
 }
 
 impl TagReasoningContext {
@@ -136,6 +145,13 @@ impl TagReasoningContext {
         ctx
     }
 
+    /// Create a parser for Kimi-VL's tags. Pass-through for its Instruct models, which never write them.
+    pub fn new_kimi_vl() -> Self {
+        let mut ctx = Self::with_tags(KIMI_VL_THINK_OPEN_TAG, KIMI_VL_THINK_CLOSE_TAG);
+        ctx.drops_cut_tags = true;
+        ctx
+    }
+
     /// Create a parser for Inkling's blocks: the thinking block is the reasoning, the text blocks the content.
     pub fn new_inkling() -> Self {
         let mut ctx = Self::with_tags(INKLING_THINKING_TAG, INKLING_END_TAG);
@@ -179,6 +195,7 @@ impl TagReasoningContext {
             header_open: None,
             header_ends: &[],
             in_header: false,
+            drops_cut_tags: false,
         }
     }
 
@@ -447,6 +464,11 @@ impl TagReasoningContext {
     /// If there's an unclosed reasoning block, treat any remaining buffer
     /// content as reasoning. Otherwise, treat it as content.
     pub fn finalize(&mut self) {
+        if self.drops_cut_tags && self.ends_in_tag() {
+            self.buffer.clear();
+            self.utf8_buffer.clear();
+        }
+
         // First, flush any remaining UTF-8 bytes with replacement characters
         if !self.utf8_buffer.is_empty() {
             let text = String::from_utf8_lossy(&self.utf8_buffer);
@@ -464,6 +486,13 @@ impl TagReasoningContext {
             }
             self.buffer.clear();
         }
+    }
+
+    /// Whether all that is held back is the start of a tag that may come next.
+    fn ends_in_tag(&self) -> bool {
+        let held = [self.buffer.as_bytes(), &self.utf8_buffer].concat();
+        self.close_tag.as_bytes().starts_with(&held)
+            || !self.in_think_block && self.open_tag.as_bytes().starts_with(&held)
     }
 
     /// Check if currently inside a reasoning block
@@ -511,6 +540,13 @@ impl super::ReasoningParser for TagReasoningContext {
 /// templates carry no reasoning signal at all.
 pub fn is_gemma_turn_template(template: &str) -> bool {
     template.contains("<start_of_turn>")
+}
+
+/// Kimi-VL's turns and media markers; its Thinking and Instruct models share a template that names no reasoning tags.
+pub fn is_kimi_vl_template(template: &str) -> bool {
+    template.contains("<|im_middle|>")
+        && template.contains("<|media_start|>")
+        && !template.contains(KIMI_K2_TOOL_CALLS)
 }
 
 pub fn is_think_tag_template(template: &str) -> bool {
@@ -600,6 +636,79 @@ mod tests {
             Some("The user greeted me. Respond warmly.")
         );
         assert_eq!(ctx.content().as_deref(), Some("Hello there!"));
+    }
+
+    fn read(chunks: &[&[u8]]) -> (String, String) {
+        let mut ctx = TagReasoningContext::new_kimi_vl();
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        for chunk in chunks {
+            ctx.process_bytes(chunk);
+            reasoning.extend(ctx.get_reasoning_delta());
+            content.extend(ctx.get_content_delta());
+        }
+        ctx.finalize();
+        reasoning.extend(ctx.get_reasoning_delta());
+        content.extend(ctx.get_content_delta());
+        assert_eq!(ctx.reasoning_content().unwrap_or_default(), reasoning);
+        assert_eq!(ctx.content().unwrap_or_default(), content);
+        (reasoning, content)
+    }
+
+    #[test]
+    fn kimi_vl_turns_are_told_from_those_of_kimi_k2() {
+        let turns =
+            "<|im_user|>user<|im_middle|><|media_start|>image<|media_content|><|media_end|>";
+        assert!(is_kimi_vl_template(turns));
+        assert!(!is_kimi_vl_template(&format!(
+            "{turns}{KIMI_K2_TOOL_CALLS}"
+        )));
+        assert!(!is_kimi_vl_template("<|im_user|>user<|im_middle|>"));
+    }
+
+    // reply, reasoning, content
+    const KIMI_VL_REPLIES: [(&str, &str, &str); 5] = [
+        (
+            "\u{25c1}think\u{25b7}Is 3 < 4? \u{2713} \u{25c1} \u{65e5}\u{25c1}/think\u{25b7}Yes \u{25b7} \u{1f600}.",
+            "Is 3 < 4? \u{2713} \u{25c1} \u{65e5}",
+            "Yes \u{25b7} \u{1f600}.",
+        ),
+        (
+            "\u{25c1}think\u{25b7}\u{25c1}/think\u{25b7}Yes.",
+            "",
+            "Yes.",
+        ),
+        ("\u{25c1}think\u{25b7}Hm, \u{65e5}", "Hm, \u{65e5}", ""),
+        ("Yes \u{25c1}thin\u{25b7}.", "", "Yes \u{25c1}thin\u{25b7}."),
+        ("<think>Yes.</think>", "", "<think>Yes.</think>"),
+    ];
+
+    #[test]
+    fn kimi_vl_replies_split_the_same_however_they_arrive() {
+        for (reply, reasoning, content) in KIMI_VL_REPLIES {
+            let expected = (reasoning.to_string(), content.to_string());
+            let bytes = reply.as_bytes();
+            for size in 1..=bytes.len() {
+                let chunks = bytes.chunks(size).collect::<Vec<_>>();
+                assert_eq!(read(&chunks), expected, "{size} bytes at a time");
+                let (first, second) = bytes.split_at(size);
+                assert_eq!(read(&[first, second]), expected, "split at {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_kimi_vl_reply_cut_off_anywhere_shows_no_tag() {
+        for (reply, reasoning, content) in KIMI_VL_REPLIES {
+            for end in 0..reply.len() {
+                // a character cut in half reads as U+FFFD, unless a tag may start with it
+                let (cut_reasoning, cut_content) = read(&[&reply.as_bytes()[..end]]);
+                let begins = |cut: &str, whole: &str| {
+                    whole.starts_with(cut.trim_end_matches(char::REPLACEMENT_CHARACTER))
+                };
+                assert!(begins(&cut_reasoning, reasoning), "{end}: {cut_reasoning}");
+                assert!(begins(&cut_content, content), "{end}: {cut_content}");
+            }
+        }
     }
 
     #[test]

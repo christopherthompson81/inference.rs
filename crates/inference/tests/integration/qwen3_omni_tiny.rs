@@ -185,7 +185,7 @@ async fn top_step0_logprobs(model: &Model, req: RequestBuilder) -> anyhow::Resul
     Ok(content[0]
         .top_logprobs
         .iter()
-        .map(|t| (t.token, t.logprob))
+        .map(|t| (t.token_id, t.logprob))
         .collect())
 }
 

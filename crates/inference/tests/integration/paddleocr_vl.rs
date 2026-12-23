@@ -72,7 +72,7 @@ fn greedy_ids(resp: &inference::ChatCompletionResponse) -> Vec<u32> {
         .logprobs
         .as_ref()
         .and_then(|lp| lp.content.as_ref())
-        .map(|toks| toks.iter().map(|t| t.top_logprobs[0].token).collect())
+        .map(|toks| toks.iter().map(|t| t.top_logprobs[0].token_id).collect())
         .unwrap_or_default()
 }
 

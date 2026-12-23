@@ -871,7 +871,6 @@ fn ranked_draw(
         token: row.tokens[selected],
         logprob: row.reporting[selected].ln(),
         top_logprobs: None,
-        bytes: None,
     })
 }
 
@@ -880,7 +879,6 @@ fn device_token_logprobs(token: u32) -> Logprobs {
         token,
         logprob: 0.0,
         top_logprobs: None,
-        bytes: None,
     }
 }
 

@@ -130,7 +130,7 @@ async fn step0_logprobs(model: &Model, media: Media) -> anyhow::Result<Vec<f32>>
     let mut pairs: Vec<(u32, f32)> = content[0]
         .top_logprobs
         .iter()
-        .map(|t| (t.token, t.logprob))
+        .map(|t| (t.token_id, t.logprob))
         .collect();
     pairs.sort_by_key(|&(id, _)| id);
     let mean = pairs.iter().map(|&(_, lp)| lp).sum::<f32>() / pairs.len() as f32;

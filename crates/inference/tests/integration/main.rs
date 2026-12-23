@@ -66,6 +66,7 @@ mod k2_horizon_tiny;
 mod kimi_k3_tiny;
 mod kimi_k3_vl_tiny;
 mod kimi_linear_tiny;
+mod kimi_vl_thinking;
 mod kimi_vl_tiny;
 mod kokoro_tiny;
 mod lfm2_audio_tiny;
