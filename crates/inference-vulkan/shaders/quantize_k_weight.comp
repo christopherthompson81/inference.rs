@@ -1,0 +1,595 @@
+#version 450
+// GGUF 256-value super-block weight encoders on Vulkan (no imatrix):
+// Q4_K (144 B), Q5_K (176 B), Q6_K (210 B), IQ4_XS (136 B).
+// All super-block sizes are even, so output is written as uint16_t words.
+// Source dtype: 0 = F32, 1 = F16, 2 = BF16.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint KIND_Q4_K   = 0u;
+const uint KIND_Q5_K   = 1u;
+const uint KIND_Q6_K   = 2u;
+const uint KIND_IQ4_XS = 3u;
+
+const uint SRC_F32  = 0u;
+const uint SRC_F16  = 1u;
+const uint SRC_BF16 = 2u;
+
+const float ROUNDING_MAGIC = 12582912.0; // 1.5 * 2^23
+const float QKX_FLAT_RANGE = 1e-10;
+const float GROUP_MAX_EPS  = 1e-15;
+
+layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) writeonly buffer Out16 { uint16_t out16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint supers;
+    uint kind;
+    uint src_dtype;
+    uint _pad;
+} pc;
+
+const int KVALUES_IQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+);
+
+float read_val(uint idx) {
+    if (pc.src_dtype == SRC_BF16) return bf16_bits_to_f32(uint(x16[idx]));
+    if (pc.src_dtype == SRC_F16) return unpackHalf2x16(uint(x16[idx])).x;
+    return x32[idx];
+}
+
+int nearest_int(float v) {
+    return int(roundEven(v));
+}
+
+int nearest_int_fma(float a, float b) {
+    precise float v = fma(a, b, ROUNDING_MAGIC);
+    if (isnan(v)) return -0x00400000;
+    return int(floatBitsToUint(v) & 0x007fffffu) - 0x00400000;
+}
+
+void write_pair(uint base_u16, uint byte_idx, uint b0, uint b1) {
+    out16[base_u16 + (byte_idx >> 1u)] = uint16_t((b0 & 0xffu) | ((b1 & 0xffu) << 8u));
+}
+
+// ggml's get_scale_min_k4
+void scale_min_k4(uint j, uint q[12], out int d, out int m) {
+    if (j < 4u) {
+        d = int(q[j] & 63u);
+        m = int(q[j + 4u] & 63u);
+    } else {
+        d = int((q[j + 4u] & 0xfu) | ((q[j - 4u] >> 6u) << 4u));
+        m = int((q[j + 4u] >> 4u) | ((q[j] >> 6u) << 4u));
+    }
+}
+
+// ik_llama.cpp's make_qkx2_quants without imatrix (32 values)
+float qkx2_group(uint base_idx, int nmax, float rmin, float rdelta, int nstep, out float min_out) {
+    float xg[32];
+    float w[32];
+    float sq = 0.0;
+    for (uint i = 0u; i < 32u; ++i) {
+        xg[i] = read_val(base_idx + i);
+        sq = fma(xg[i], xg[i], sq);
+    }
+    float av_x = sqrt(sq / 32.0);
+    float vmin = xg[0];
+    float vmax = xg[0];
+    float sum_w = 0.0;
+    float sum_x = 0.0;
+    for (uint i = 0u; i < 32u; ++i) {
+        w[i] = av_x + abs(xg[i]);
+        vmin = min(vmin, xg[i]);
+        vmax = max(vmax, xg[i]);
+        sum_w += w[i];
+        sum_x += w[i] * xg[i];
+    }
+    if (vmin > 0.0) vmin = 0.0;
+    if (vmax - vmin < QKX_FLAT_RANGE) {
+        min_out = vmin;
+        return 0.0;
+    }
+    float iscale = float(nmax) / (vmax - vmin);
+    float scale = 1.0 / iscale;
+    float best_error = 0.0;
+    for (uint i = 0u; i < 32u; ++i) {
+        int li = clamp(nearest_int_fma(iscale, xg[i] - vmin), 0, nmax);
+        float diff = fma(scale, float(li), vmin) - xg[i];
+        best_error += w[i] * diff * diff;
+    }
+    for (int is = 0; is <= nstep; ++is) {
+        iscale = (fma(rdelta, float(is), rmin) + float(nmax)) / (vmax - vmin);
+        float sum_l = 0.0;
+        float sum_l2 = 0.0;
+        float sum_xl = 0.0;
+        int laux[32];
+        for (uint i = 0u; i < 32u; ++i) {
+            int li = clamp(nearest_int_fma(iscale, xg[i] - vmin), 0, nmax);
+            laux[i] = li;
+            float wl = w[i] * float(li);
+            sum_l += wl;
+            sum_l2 += wl * float(li);
+            sum_xl += wl * xg[i];
+        }
+        float d = sum_w * sum_l2 - sum_l * sum_l;
+        if (d > 0.0) {
+            float this_scale = -(sum_x * sum_l - sum_w * sum_xl) / d;
+            float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / d;
+            if (this_min > 0.0) {
+                this_min = 0.0;
+                this_scale = sum_xl / sum_l2;
+            }
+            float cur_error = 0.0;
+            for (uint i = 0u; i < 32u; ++i) {
+                float diff = fma(this_scale, float(laux[i]), this_min) - xg[i];
+                cur_error += w[i] * diff * diff;
+            }
+            if (cur_error < best_error) {
+                best_error = cur_error;
+                scale = this_scale;
+                vmin = this_min;
+            }
+        }
+    }
+    min_out = vmin;
+    return scale;
+}
+
+void write_q4_k(uint sb) {
+    uint base_x = sb * 256u;
+    float sc[8];
+    float mn[8];
+    float max_scale = 0.0;
+    float max_min = 0.0;
+    for (uint j = 0u; j < 8u; ++j) {
+        float m;
+        float s = qkx2_group(base_x + j * 32u, 15, -1.0, 0.1, 20, m);
+        sc[j] = s;
+        mn[j] = -m;
+        max_scale = max(max_scale, sc[j]);
+        max_min = max(max_min, mn[j]);
+    }
+    float inv_scale = max_scale > 0.0 ? 63.0 / max_scale : 0.0;
+    float inv_min = max_min > 0.0 ? 63.0 / max_min : 0.0;
+    uint ls[8];
+    uint lm[8];
+    for (uint j = 0u; j < 8u; ++j) {
+        ls[j] = uint(min(nearest_int_fma(inv_scale, sc[j]), 63));
+        lm[j] = uint(min(nearest_int_fma(inv_min, mn[j]), 63));
+    }
+    uint q[12];
+    for (uint j = 0u; j < 12u; ++j) q[j] = 0u;
+    for (uint j = 0u; j < 8u; ++j) {
+        if (j < 4u) {
+            q[j] = ls[j];
+            q[j + 4u] = lm[j];
+        } else {
+            q[j + 4u] = (ls[j] & 0xfu) | ((lm[j] & 0xfu) << 4u);
+            q[j - 4u] |= (ls[j] >> 4u) << 6u;
+            q[j] |= (lm[j] >> 4u) << 6u;
+        }
+    }
+    uint dh = f32_to_f16_bits(max_scale / 63.0);
+    uint mh = f32_to_f16_bits(max_min / 63.0);
+    float df = unpackHalf2x16(dh).x;
+    float mf = unpackHalf2x16(mh).x;
+
+    uint o = sb * 72u; // 144 bytes
+    out16[o] = uint16_t(dh);
+    out16[o + 1u] = uint16_t(mh);
+    for (uint j = 0u; j < 6u; ++j) {
+        out16[o + 2u + j] = uint16_t(q[2u * j] | (q[2u * j + 1u] << 8u));
+    }
+    uint l[256];
+    for (uint j = 0u; j < 8u; ++j) {
+        int s, m;
+        scale_min_k4(j, q, s, m);
+        float d = df * float(s);
+        float dm = mf * float(m);
+        for (uint i = 0u; i < 32u; ++i) {
+            if (d == 0.0) {
+                l[j * 32u + i] = 0u;
+            } else {
+                float x = read_val(base_x + j * 32u + i);
+                int v = nearest_int((x + dm) / d);
+                l[j * 32u + i] = uint(clamp(v, 0, 15));
+            }
+        }
+    }
+    for (uint j = 0u; j < 256u; j += 64u) {
+        for (uint i = 0u; i < 32u; i += 2u) {
+            uint b0 = l[j + i] | (l[j + i + 32u] << 4u);
+            uint b1 = l[j + i + 1u] | (l[j + i + 33u] << 4u);
+            out16[o + 8u + ((j / 2u + i) >> 1u)] = uint16_t(b0 | (b1 << 8u));
+        }
+    }
+}
+
+void write_q5_k(uint sb) {
+    uint base_x = sb * 256u;
+    float sc[8];
+    float mn[8];
+    float max_scale = 0.0;
+    float max_min = 0.0;
+    for (uint j = 0u; j < 8u; ++j) {
+        float m;
+        float s = qkx2_group(base_x + j * 32u, 31, -0.5, 0.1, 15, m);
+        sc[j] = s;
+        mn[j] = -m;
+        max_scale = max(max_scale, sc[j]);
+        max_min = max(max_min, mn[j]);
+    }
+    float inv_scale = max_scale > 0.0 ? 63.0 / max_scale : 0.0;
+    float inv_min = max_min > 0.0 ? 63.0 / max_min : 0.0;
+    uint ls[8];
+    uint lm[8];
+    for (uint j = 0u; j < 8u; ++j) {
+        ls[j] = uint(min(nearest_int_fma(inv_scale, sc[j]), 63));
+        lm[j] = uint(min(nearest_int_fma(inv_min, mn[j]), 63));
+    }
+    uint q[12];
+    for (uint j = 0u; j < 12u; ++j) q[j] = 0u;
+    for (uint j = 0u; j < 8u; ++j) {
+        if (j < 4u) {
+            q[j] = ls[j];
+            q[j + 4u] = lm[j];
+        } else {
+            q[j + 4u] = (ls[j] & 0xfu) | ((lm[j] & 0xfu) << 4u);
+            q[j - 4u] |= (ls[j] >> 4u) << 6u;
+            q[j] |= (lm[j] >> 4u) << 6u;
+        }
+    }
+    uint dh = f32_to_f16_bits(max_scale / 63.0);
+    uint mh = f32_to_f16_bits(max_min / 63.0);
+    float df = unpackHalf2x16(dh).x;
+    float mf = unpackHalf2x16(mh).x;
+
+    uint o = sb * 88u; // 176 bytes
+    out16[o] = uint16_t(dh);
+    out16[o + 1u] = uint16_t(mh);
+    for (uint j = 0u; j < 6u; ++j) {
+        out16[o + 2u + j] = uint16_t(q[2u * j] | (q[2u * j + 1u] << 8u));
+    }
+    uint l[256];
+    for (uint j = 0u; j < 8u; ++j) {
+        int s, m;
+        scale_min_k4(j, q, s, m);
+        float d = df * float(s);
+        float dm = mf * float(m);
+        for (uint i = 0u; i < 32u; ++i) {
+            if (d == 0.0) {
+                l[j * 32u + i] = 0u;
+            } else {
+                float x = read_val(base_x + j * 32u + i);
+                int v = nearest_int((x + dm) / d);
+                l[j * 32u + i] = uint(clamp(v, 0, 31));
+            }
+        }
+    }
+    uint qh[32];
+    for (uint i = 0u; i < 32u; ++i) qh[i] = 0u;
+    uint m1 = 1u;
+    uint m2 = 2u;
+    for (uint n = 0u; n < 256u; n += 64u) {
+        uint ql_pair[32];
+        for (uint j = 0u; j < 32u; ++j) {
+            uint l1 = l[n + j];
+            uint l2 = l[n + j + 32u];
+            if (l1 > 15u) { l1 -= 16u; qh[j] |= m1; }
+            if (l2 > 15u) { l2 -= 16u; qh[j] |= m2; }
+            ql_pair[j] = l1 | (l2 << 4u);
+        }
+        for (uint j = 0u; j < 32u; j += 2u) {
+            out16[o + 24u + ((n / 2u + j) >> 1u)] = uint16_t(ql_pair[j] | (ql_pair[j + 1u] << 8u));
+        }
+        m1 <<= 2u;
+        m2 <<= 2u;
+    }
+    for (uint j = 0u; j < 16u; ++j) {
+        out16[o + 8u + j] = uint16_t(qh[2u * j] | (qh[2u * j + 1u] << 8u));
+    }
+}
+
+int qx_level(float iscale, float v) {
+    return clamp(nearest_int_fma(iscale, v), -32, 31);
+}
+
+// make_qx_quants(16, 32) without imatrix (weights = x[i]^2)
+float q6k_sub_scale(uint base_idx, out int ls[16]) {
+    float x[16];
+    float w[16];
+    float max_v = 0.0;
+    float amax = 0.0;
+    for (uint i = 0u; i < 16u; ++i) {
+        x[i] = read_val(base_idx + i);
+        w[i] = x[i] * x[i];
+        if (abs(x[i]) > amax) { amax = abs(x[i]); max_v = x[i]; }
+    }
+    if (amax < GROUP_MAX_EPS) {
+        for (uint i = 0u; i < 16u; ++i) ls[i] = 0;
+        return 0.0;
+    }
+    float iscale = -32.0 / max_v;
+    float sumlx = 0.0;
+    float suml2 = 0.0;
+    for (uint i = 0u; i < 16u; ++i) {
+        int lv = qx_level(iscale, x[i]);
+        ls[i] = 32 + lv;
+        float lf = float(lv);
+        sumlx += w[i] * x[i] * lf;
+        suml2 += w[i] * lf * lf;
+    }
+    float scale = suml2 != 0.0 ? sumlx / suml2 : 0.0;
+    float best = scale * sumlx;
+    float best_sumlx = sumlx;
+    float best_suml2 = suml2;
+    for (int is = -9; is <= 9; ++is) {
+        float t0 = -fma(0.1, float(is), 32.0) / max_v;
+        float t1 = fma(0.1, float(is), 31.0) / max_v;
+        for (int c = 0; c < 2; ++c) {
+            float sc_try = (c == 0) ? t0 : t1;
+            float sx = 0.0;
+            float s2 = 0.0;
+            for (uint i = 0u; i < 16u; ++i) {
+                float lf = float(qx_level(sc_try, x[i]));
+                sx += w[i] * x[i] * lf;
+                s2 += w[i] * lf * lf;
+            }
+            if (s2 > 0.0 && sx * sx > best * s2) {
+                for (uint i = 0u; i < 16u; ++i) ls[i] = 32 + qx_level(sc_try, x[i]);
+                scale = sx / s2;
+                best = scale * sx;
+                best_sumlx = sx;
+                best_suml2 = s2;
+            }
+        }
+    }
+    sumlx = best_sumlx;
+    suml2 = best_suml2;
+    for (int step = 0; step < 16 * 63; ++step) {
+        float abs_gmax = 0.0;
+        float gmax = 0.0;
+        int best_j = -1;
+        for (int j = 0; j < 16; ++j) {
+            int lv = ls[j] - 32;
+            float g = (scale * w[j]) * fma(-scale, float(lv), x[j]);
+            bool movable = (g > 0.0 && lv < 31) || (g < 0.0 && lv > -32);
+            if (movable && abs(g) > abs_gmax) {
+                abs_gmax = abs(g);
+                gmax = g;
+                best_j = j;
+            }
+        }
+        if (best_j < 0) break;
+        float wj = w[best_j];
+        int lv = ls[best_j] - 32;
+        float new_sumlx;
+        float new_suml2;
+        if (gmax > 0.0) {
+            ++lv;
+            new_sumlx = sumlx + wj * x[best_j];
+            new_suml2 = fma(wj, float(2 * lv - 1), suml2);
+        } else {
+            --lv;
+            new_sumlx = sumlx - wj * x[best_j];
+            new_suml2 = fma(-wj, float(2 * lv + 1), suml2);
+        }
+        if (new_suml2 > 0.0 && new_sumlx * new_sumlx > best * new_suml2) {
+            sumlx = new_sumlx;
+            suml2 = new_suml2;
+            scale = sumlx / suml2;
+            best = scale * sumlx;
+            ls[best_j] = lv + 32;
+        } else {
+            break;
+        }
+    }
+    return scale;
+}
+
+void write_q6_k(uint sb) {
+    uint base_x = sb * 256u;
+    float sc[16];
+    int l[256];
+    float max_scale = 0.0;
+    float max_abs = 0.0;
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        int sub_l[16];
+        float s = q6k_sub_scale(base_x + ib * 16u, sub_l);
+        sc[ib] = s;
+        for (uint i = 0u; i < 16u; ++i) l[ib * 16u + i] = sub_l[i];
+        if (abs(s) > max_abs) { max_abs = abs(s); max_scale = s; }
+    }
+    float iscale = max_scale != 0.0 ? -128.0 / max_scale : 0.0;
+    uint dh = iscale != 0.0 ? f32_to_f16_bits(1.0 / iscale) : 0u;
+    float d = unpackHalf2x16(dh).x;
+    int q_scales[16];
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        int q = nearest_int_fma(iscale, sc[ib]);
+        q_scales[ib] = min(q, 127);
+    }
+    for (uint ib = 0u; ib < 16u; ++ib) {
+        float dl = d * float(q_scales[ib]);
+        if (dl == 0.0) continue;
+        for (uint i = 0u; i < 16u; ++i) {
+            int q = nearest_int(read_val(base_x + ib * 16u + i) / dl);
+            l[ib * 16u + i] = clamp(q, -32, 31) + 32;
+        }
+    }
+    uint o = sb * 105u; // 210 bytes
+    for (uint h = 0u; h < 2u; ++h) {
+        uint j = 128u * h;
+        uint ql_off = 64u * h;
+        uint qh_off = 128u + 32u * h;
+        for (uint i = 0u; i < 32u; i += 2u) {
+            int q1 = l[j + i], q2 = l[j + i + 32u], q3 = l[j + i + 64u], q4 = l[j + i + 96u];
+            int r1 = l[j + i + 1u], r2 = l[j + i + 33u], r3 = l[j + i + 65u], r4 = l[j + i + 97u];
+            uint l0 = uint((q1 & 0xf) | ((q3 & 0xf) << 4));
+            uint l1 = uint((r1 & 0xf) | ((r3 & 0xf) << 4));
+            write_pair(o, ql_off + i, l0, l1);
+            uint m0 = uint((q2 & 0xf) | ((q4 & 0xf) << 4));
+            uint m1 = uint((r2 & 0xf) | ((r4 & 0xf) << 4));
+            write_pair(o, ql_off + 32u + i, m0, m1);
+            uint h0 = uint((q1 >> 4) | ((q2 >> 4) << 2) | ((q3 >> 4) << 4) | ((q4 >> 4) << 6));
+            uint h1 = uint((r1 >> 4) | ((r2 >> 4) << 2) | ((r3 >> 4) << 4) | ((r4 >> 4) << 6));
+            write_pair(o, qh_off + i, h0, h1);
+        }
+    }
+    for (uint ib = 0u; ib < 8u; ++ib) {
+        uint b0 = uint(q_scales[2u * ib]) & 0xffu;
+        uint b1 = uint(q_scales[2u * ib + 1u]) & 0xffu;
+        out16[o + 96u + ib] = uint16_t(b0 | (b1 << 8u));
+    }
+    out16[o + 104u] = uint16_t(dh);
+}
+
+int iq4nl_index(float x) {
+    int best = 0;
+    float best_err = abs(float(KVALUES_IQ4NL[0]) - x);
+    for (int i = 1; i < 16; ++i) {
+        float err = abs(float(KVALUES_IQ4NL[i]) - x);
+        if (err < best_err) { best_err = err; best = i; }
+    }
+    return best;
+}
+
+float iq4nl_scale(uint base_idx) {
+    float xb[32];
+    float w[32];
+    float amax = 0.0;
+    float max_v = 0.0;
+    for (uint j = 0u; j < 32u; ++j) {
+        xb[j] = read_val(base_idx + j);
+        w[j] = xb[j] * xb[j];
+        if (abs(xb[j]) > amax) { amax = abs(xb[j]); max_v = xb[j]; }
+    }
+    if (amax < GROUP_MAX_EPS) return 0.0;
+    float id0 = 1.0 / (-max_v / float(-127));
+    int lb[32];
+    float sumqx = 0.0;
+    float sumq2 = 0.0;
+    for (uint j = 0u; j < 32u; ++j) {
+        int lv = iq4nl_index(id0 * xb[j]);
+        lb[j] = lv;
+        float q = float(KVALUES_IQ4NL[lv]);
+        sumqx += w[j] * q * xb[j];
+        sumq2 += w[j] * q * q;
+    }
+    float d = sumq2 > 0.0 ? sumqx / sumq2 : 0.0;
+    float best = d * sumqx;
+    float best_sumqx = sumqx;
+    float best_sumq2 = sumq2;
+    float best_id = id0;
+    float imax = 1.0 / max_v;
+    for (int itry = -9; itry <= 9; ++itry) {
+        for (int e = 0; e < 2; ++e) {
+            float id = float(itry + (e == 0 ? KVALUES_IQ4NL[0] : KVALUES_IQ4NL[15])) * imax;
+            float sx = 0.0;
+            float s2 = 0.0;
+            for (uint j = 0u; j < 32u; ++j) {
+                int lv = iq4nl_index(id * xb[j]);
+                float q = float(KVALUES_IQ4NL[lv]);
+                sx += w[j] * q * xb[j];
+                s2 += w[j] * q * q;
+            }
+            if (s2 > 0.0 && sx * sx > best * s2) {
+                d = sx / s2;
+                best = d * sx;
+                best_sumqx = sx;
+                best_sumq2 = s2;
+                best_id = id;
+            }
+        }
+    }
+    for (uint j = 0u; j < 32u; ++j) {
+        lb[j] = iq4nl_index(best_id * xb[j]);
+    }
+    sumqx = best_sumqx;
+    sumq2 = best_sumq2;
+    for (int step = 0; step < 32 * 32; ++step) {
+        float min_step = 3.402823466e+38;
+        int best_j = -1;
+        int dir = 0;
+        for (int j = 0; j < 32; ++j) {
+            int lv = lb[j];
+            float g = (d * w[j]) * fma(-d, float(KVALUES_IQ4NL[lv]), xb[j]);
+            if (g > 0.0 && lv < 15) {
+                float s = float(KVALUES_IQ4NL[lv + 1] - KVALUES_IQ4NL[lv]) / g;
+                if (s < min_step) { min_step = s; best_j = j; dir = 1; }
+            } else if (g < 0.0 && lv > 0) {
+                float s = float(KVALUES_IQ4NL[lv - 1] - KVALUES_IQ4NL[lv]) / g;
+                if (s < min_step) { min_step = s; best_j = j; dir = -1; }
+            }
+        }
+        if (best_j < 0) break;
+        int lv = lb[best_j];
+        int nxt = lv + dir;
+        int a = KVALUES_IQ4NL[nxt];
+        int c = KVALUES_IQ4NL[lv];
+        float new_sumqx = fma(w[best_j] * xb[best_j], float(a - c), sumqx);
+        float new_sumq2 = fma(w[best_j], float(a * a - c * c), sumq2);
+        if (new_sumq2 > 0.0 && new_sumqx * new_sumqx > best * new_sumq2) {
+            sumqx = new_sumqx;
+            sumq2 = new_sumq2;
+            d = sumqx / sumq2;
+            best = d * sumqx;
+            lb[best_j] = nxt;
+        } else {
+            break;
+        }
+    }
+    return d;
+}
+
+void write_iq4_xs(uint sb) {
+    uint base_x = sb * 256u;
+    float sc[8];
+    float max_scale = 0.0;
+    float amax_scale = 0.0;
+    for (uint ib = 0u; ib < 8u; ++ib) {
+        float s = iq4nl_scale(base_x + ib * 32u);
+        sc[ib] = s;
+        if (abs(s) > amax_scale) { amax_scale = abs(s); max_scale = s; }
+    }
+    float d = -max_scale / 32.0;
+    uint dh = f32_to_f16_bits(d);
+    float inverse = d != 0.0 ? 1.0 / d : 0.0;
+    uint scales_h = 0u;
+    uint scales_l[4] = uint[4](0u, 0u, 0u, 0u);
+    uint o = sb * 68u; // 136 bytes
+    for (uint ib = 0u; ib < 8u; ++ib) {
+        int lv = clamp(nearest_int_fma(inverse, sc[ib]), -32, 31);
+        float dl = d * float(lv);
+        float idl = dl != 0.0 ? 1.0 / dl : 0.0;
+        uint qs[16];
+        for (uint j = 0u; j < 16u; ++j) {
+            uint lo = uint(iq4nl_index(idl * read_val(base_x + ib * 32u + j)));
+            uint hi = uint(iq4nl_index(idl * read_val(base_x + ib * 32u + j + 16u)));
+            qs[j] = lo | (hi << 4u);
+        }
+        for (uint j = 0u; j < 8u; ++j) {
+            out16[o + 4u + ib * 8u + j] = uint16_t(qs[2u * j] | (qs[2u * j + 1u] << 8u));
+        }
+        uint code = uint(lv + 32);
+        scales_l[ib >> 1u] |= (code & 0xfu) << (4u * (ib & 1u));
+        scales_h |= (code >> 4u) << (2u * ib);
+    }
+    out16[o] = uint16_t(dh);
+    out16[o + 1u] = uint16_t(scales_h & 0xffffu);
+    out16[o + 2u] = uint16_t(scales_l[0] | (scales_l[1] << 8u));
+    out16[o + 3u] = uint16_t(scales_l[2] | (scales_l[3] << 8u));
+}
+
+void main() {
+    uint sb = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    if (sb >= pc.supers) return;
+    if (pc.kind == KIND_Q4_K) write_q4_k(sb);
+    else if (pc.kind == KIND_Q5_K) write_q5_k(sb);
+    else if (pc.kind == KIND_Q6_K) write_q6_k(sb);
+    else if (pc.kind == KIND_IQ4_XS) write_iq4_xs(sb);
+}
