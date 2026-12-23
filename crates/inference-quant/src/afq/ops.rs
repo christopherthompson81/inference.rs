@@ -120,6 +120,12 @@ pub(crate) fn afq_quantize_op(
         return cuda_backend::afq_quantize_op(w, group_size, bits);
     }
 
+    if w.device().is_vulkan()
+        && let Some(out) = inference_tensor::vulkan::afq_quantize(w, group_size, bits)?
+    {
+        return Ok(out);
+    }
+
     // CPU fallback for non-accelerated devices
     cpu_backend::afq_quantize_op(w, group_size, bits)
 }

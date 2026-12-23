@@ -1333,6 +1333,33 @@ pub fn afq_dequantize(
     }
 }
 
+/// Quantizes `w` (`(.., rows, cols)`, f32, bf16 or f16) into AFQ `(w_q, scales, biases)` on Vulkan;
+/// `None` where the kernel does not take the shape, offset, or dtype.
+pub fn afq_quantize(
+    w: &Tensor,
+    group_size: usize,
+    bits: usize,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::afq_quantize(w, group_size, bits);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (w, group_size, bits);
+        Ok(None)
+    }
+}
+
+/// Bitpacks HQQ codes on Vulkan (`1`, `2`, `3`, `4`, or `8` bits); `None` where unsupported.
+pub fn hqq_bitpack(wq: &Tensor, bits: usize) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::hqq_bitpack(wq, bits);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (wq, bits);
+        Ok(None)
+    }
+}
+
 /// A bitsandbytes weight's encoding, as [`bnb_dequantize`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BnbKind {
