@@ -1,0 +1,241 @@
+#version 450
+// GGUF 32-value block weight encoders on Vulkan: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, MXFP4.
+// Writes uint16_t output (all block sizes except MXFP4 are even; MXFP4 runs two blocks per thread).
+// Source dtype: 0 = F32, 1 = F16, 2 = BF16.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
+
+layout(local_size_x = 128) in;
+
+const uint KIND_Q8_0  = 0u;
+const uint KIND_Q4_0  = 1u;
+const uint KIND_Q4_1  = 2u;
+const uint KIND_Q5_0  = 3u;
+const uint KIND_Q5_1  = 4u;
+const uint KIND_MXFP4 = 5u;
+
+const uint SRC_F32  = 0u;
+const uint SRC_F16  = 1u;
+const uint SRC_BF16 = 2u;
+
+layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) writeonly buffer Out16 { uint16_t out16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint blocks;
+    uint kind;
+    uint src_dtype;
+    uint _pad;
+} pc;
+
+float read_val(uint idx) {
+    if (pc.src_dtype == SRC_BF16) return bf16_bits_to_f32(uint(x16[idx]));
+    if (pc.src_dtype == SRC_F16) return unpackHalf2x16(uint(x16[idx])).x;
+    return x32[idx];
+}
+
+void write_q8_0(uint b) {
+    float v[32];
+    float amax = 0.0;
+    for (uint j = 0; j < 32u; ++j) {
+        v[j] = read_val(b * 32u + j);
+        amax = max(amax, abs(v[j]));
+    }
+    precise float d = amax / 127.0;
+    precise float id = d != 0.0 ? 1.0 / d : 0.0;
+    uint o = b * 17u;
+    out16[o] = uint16_t(f32_to_f16_bits(d));
+    for (uint j = 0; j < 16u; ++j) {
+        // ggml uses round-half-away-from-zero for Q8_0
+        precise float p0 = v[2u * j] * id;
+        precise float p1 = v[2u * j + 1u] * id;
+        int q0 = clamp(int(p0 >= 0.0 ? floor(p0 + 0.5) : ceil(p0 - 0.5)), -128, 127);
+        int q1 = clamp(int(p1 >= 0.0 ? floor(p1 + 0.5) : ceil(p1 - 0.5)), -128, 127);
+        uint b0 = uint(q0) & 0xffu;
+        uint b1 = uint(q1) & 0xffu;
+        out16[o + 1u + j] = uint16_t(b0 | (b1 << 8u));
+    }
+}
+
+void write_q4_0(uint b) {
+    float v[32];
+    float amax = 0.0;
+    float mx = 0.0;
+    for (uint j = 0; j < 32u; ++j) {
+        v[j] = read_val(b * 32u + j);
+        float av = abs(v[j]);
+        if (amax < av) { amax = av; mx = v[j]; }
+    }
+    precise float d = mx / -8.0;
+    precise float id = d != 0.0 ? 1.0 / d : 0.0;
+    uint o = b * 9u;
+    out16[o] = uint16_t(f32_to_f16_bits(d));
+    uint qs[16];
+    for (uint j = 0; j < 16u; ++j) {
+        precise float x0 = v[j] * id;
+        precise float x1 = v[j + 16u] * id;
+        uint xi0 = min(15u, uint(max(0.0, x0 + 8.5)));
+        uint xi1 = min(15u, uint(max(0.0, x1 + 8.5)));
+        qs[j] = xi0 | (xi1 << 4u);
+    }
+    for (uint j = 0; j < 8u; ++j) {
+        out16[o + 1u + j] = uint16_t(qs[2u * j] | (qs[2u * j + 1u] << 8u));
+    }
+}
+
+void write_q4_1(uint b) {
+    float v[32];
+    float vmin = 3.402823466e+38;
+    float vmax = -3.402823466e+38;
+    for (uint j = 0; j < 32u; ++j) {
+        v[j] = read_val(b * 32u + j);
+        vmin = min(vmin, v[j]);
+        vmax = max(vmax, v[j]);
+    }
+    precise float d = (vmax - vmin) / 15.0;
+    precise float id = d != 0.0 ? 1.0 / d : 0.0;
+    uint o = b * 10u;
+    out16[o] = uint16_t(f32_to_f16_bits(d));
+    out16[o + 1u] = uint16_t(f32_to_f16_bits(vmin));
+    uint qs[16];
+    for (uint j = 0; j < 16u; ++j) {
+        precise float x0 = (v[j] - vmin) * id;
+        precise float x1 = (v[j + 16u] - vmin) * id;
+        uint xi0 = min(15u, uint(max(0.0, x0 + 0.5)));
+        uint xi1 = min(15u, uint(max(0.0, x1 + 0.5)));
+        qs[j] = xi0 | (xi1 << 4u);
+    }
+    for (uint j = 0; j < 8u; ++j) {
+        out16[o + 2u + j] = uint16_t(qs[2u * j] | (qs[2u * j + 1u] << 8u));
+    }
+}
+
+void write_q5_0(uint b) {
+    float v[32];
+    float amax = 0.0;
+    float mx = 0.0;
+    for (uint j = 0; j < 32u; ++j) {
+        v[j] = read_val(b * 32u + j);
+        float av = abs(v[j]);
+        if (amax < av) { amax = av; mx = v[j]; }
+    }
+    precise float d = mx / -16.0;
+    precise float id = d != 0.0 ? 1.0 / d : 0.0;
+    uint o = b * 11u;
+    out16[o] = uint16_t(f32_to_f16_bits(d));
+    uint qh = 0u;
+    uint qs[16];
+    for (uint j = 0; j < 16u; ++j) {
+        precise float x0 = v[j] * id;
+        precise float x1 = v[j + 16u] * id;
+        uint xi0 = min(31u, uint(max(0.0, x0 + 16.5)));
+        uint xi1 = min(31u, uint(max(0.0, x1 + 16.5)));
+        qs[j] = (xi0 & 0x0fu) | ((xi1 & 0x0fu) << 4u);
+        qh |= ((xi0 >> 4u) & 1u) << j;
+        qh |= ((xi1 >> 4u) & 1u) << (j + 16u);
+    }
+    out16[o + 1u] = uint16_t(qh & 0xffffu);
+    out16[o + 2u] = uint16_t(qh >> 16u);
+    for (uint j = 0; j < 8u; ++j) {
+        out16[o + 3u + j] = uint16_t(qs[2u * j] | (qs[2u * j + 1u] << 8u));
+    }
+}
+
+void write_q5_1(uint b) {
+    float v[32];
+    float vmin = 3.402823466e+38;
+    float vmax = -3.402823466e+38;
+    for (uint j = 0; j < 32u; ++j) {
+        v[j] = read_val(b * 32u + j);
+        vmin = min(vmin, v[j]);
+        vmax = max(vmax, v[j]);
+    }
+    precise float d = (vmax - vmin) / 31.0;
+    precise float id = d != 0.0 ? 1.0 / d : 0.0;
+    uint o = b * 12u;
+    out16[o] = uint16_t(f32_to_f16_bits(d));
+    out16[o + 1u] = uint16_t(f32_to_f16_bits(vmin));
+    uint qh = 0u;
+    uint qs[16];
+    for (uint j = 0; j < 16u; ++j) {
+        precise float x0 = (v[j] - vmin) * id;
+        precise float x1 = (v[j + 16u] - vmin) * id;
+        uint xi0 = min(31u, uint(max(0.0, x0 + 0.5)));
+        uint xi1 = min(31u, uint(max(0.0, x1 + 0.5)));
+        qs[j] = (xi0 & 0x0fu) | ((xi1 & 0x0fu) << 4u);
+        qh |= ((xi0 >> 4u) & 1u) << j;
+        qh |= ((xi1 >> 4u) & 1u) << (j + 16u);
+    }
+    out16[o + 2u] = uint16_t(qh & 0xffffu);
+    out16[o + 3u] = uint16_t(qh >> 16u);
+    for (uint j = 0; j < 8u; ++j) {
+        out16[o + 4u + j] = uint16_t(qs[2u * j] | (qs[2u * j + 1u] << 8u));
+    }
+}
+
+float e8m0_to_f32_half(uint e) {
+    uint bits = e < 2u ? (0x00200000u << e) : ((e - 1u) << 23u);
+    return uintBitsToFloat(bits);
+}
+
+uint best_index_mxfp4(float x, float d) {
+    const int tbl[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    uint best = 0u;
+    precise float best_err = abs(float(tbl[0]) * d - x);
+    for (uint i = 1u; i < 16u; ++i) {
+        precise float err = abs(float(tbl[i]) * d - x);
+        if (err < best_err) { best_err = err; best = i; }
+    }
+    return best;
+}
+
+void encode_mxfp4_block(uint b, out uint out_bytes[17]) {
+    float v[32];
+    float amax = 0.0;
+    for (uint j = 0; j < 32u; ++j) {
+        v[j] = read_val(b * 32u + j);
+        amax = max(amax, abs(v[j]));
+    }
+    uint e = amax > 0.0 ? uint(clamp(int(floor(log2(amax))) - 2 + 127, 0, 255)) : 0u;
+    float d = e8m0_to_f32_half(e);
+    out_bytes[0] = e & 0xffu;
+    for (uint j = 0; j < 16u; ++j) {
+        uint x0 = best_index_mxfp4(v[j], d);
+        uint x1 = best_index_mxfp4(v[j + 16u], d);
+        out_bytes[1u + j] = x0 | (x1 << 4u);
+    }
+}
+
+void write_mxfp4_pair(uint pair) {
+    uint b0 = pair * 2u;
+    uint bytes0[17];
+    uint bytes1[17];
+    encode_mxfp4_block(b0, bytes0);
+    encode_mxfp4_block(b0 + 1u, bytes1);
+    uint o = pair * 17u;
+    // 34 bytes = 17 uint16_t words
+    for (uint i = 0u; i < 8u; ++i) {
+        out16[o + i] = uint16_t(bytes0[2u * i] | (bytes0[2u * i + 1u] << 8u));
+    }
+    out16[o + 8u] = uint16_t(bytes0[16] | (bytes1[0] << 8u));
+    for (uint i = 0u; i < 8u; ++i) {
+        out16[o + 9u + i] = uint16_t(bytes1[1u + 2u * i] | (bytes1[2u + 2u * i] << 8u));
+    }
+}
+
+void main() {
+    uint t = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+    if (pc.kind == KIND_MXFP4) {
+        if (t >= pc.blocks / 2u) return;
+        write_mxfp4_pair(t);
+        return;
+    }
+    if (t >= pc.blocks) return;
+    if (pc.kind == KIND_Q8_0) write_q8_0(t);
+    else if (pc.kind == KIND_Q4_0) write_q4_0(t);
+    else if (pc.kind == KIND_Q4_1) write_q4_1(t);
+    else if (pc.kind == KIND_Q5_0) write_q5_0(t);
+    else if (pc.kind == KIND_Q5_1) write_q5_1(t);
+}
