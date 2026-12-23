@@ -8,6 +8,45 @@ use crate::{Error, Recorder, Result};
 pub(crate) const QUANTIZE_WEIGHT_BINDINGS: usize = 2;
 pub(crate) const QUANTIZE_WEIGHT_PUSH_BYTES: u32 = 4 * 4;
 const WORKGROUP_SIZE: usize = 128;
+const K_WORKGROUP_SIZE: usize = 64;
+
+/// A GGUF 256-value super-block weight format encoded by `quantize_k_weight.comp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuperBlockQuantKind {
+    Q4K,
+    Q5K,
+    Q6K,
+    Iq4Xs,
+}
+
+impl SuperBlockQuantKind {
+    pub fn block_bytes(self) -> usize {
+        match self {
+            Self::Q4K => 144,
+            Self::Q5K => 176,
+            Self::Q6K => 210,
+            Self::Iq4Xs => 136,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::Q4K => 0,
+            Self::Q5K => 1,
+            Self::Q6K => 2,
+            Self::Iq4Xs => 3,
+        }
+    }
+}
+
+/// Quantizes `supers` consecutive 256-value super-blocks from `src` into `out` (no imatrix).
+pub struct QuantizeKWeight<'a> {
+    pub kind: SuperBlockQuantKind,
+    pub src_dtype: QuantizeSrcDType,
+    pub src: &'a Arc<Buffer>,
+    pub out: &'a Arc<Buffer>,
+    pub supers: usize,
+}
 
 /// A GGUF weight format encoded by `quantize_weight.comp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +153,41 @@ impl Recorder<'_> {
         let groups = threads.div_ceil(WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
         self.context.kernels.quantize_weight.dispatch(
+            self,
+            &[op.src.buffer, op.out.buffer],
+            &push,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(op.src.clone());
+        self.retain(op.out.clone());
+        Ok(())
+    }
+
+    /// Records [`QuantizeKWeight`].
+    pub fn quantize_k_weight(&self, op: &QuantizeKWeight<'_>) -> Result<()> {
+        let src_bytes = op.supers * 256 * op.src_dtype.elem_bytes();
+        let out_bytes = op.supers * op.kind.block_bytes();
+        if op.src.len() < src_bytes || op.out.len() < out_bytes {
+            return Err(Error::Invalid(format!(
+                "{:?} quantize of {} super-blocks needs {src_bytes} src / {out_bytes} out bytes, got {} / {}",
+                op.kind,
+                op.supers,
+                op.src.len(),
+                op.out.len()
+            )));
+        }
+        if op.supers == 0 {
+            return Ok(());
+        }
+        let push = crate::fp8::push(&[
+            op.supers,
+            op.kind.code() as usize,
+            op.src_dtype.code() as usize,
+            0,
+        ])?;
+        let groups = op.supers.div_ceil(K_WORKGROUP_SIZE);
+        let groups_x = crate::ops::grid_x(groups);
+        self.context.kernels.quantize_k_weight.dispatch(
             self,
             &[op.src.buffer, op.out.buffer],
             &push,
@@ -314,6 +388,192 @@ mod tests {
                 context.submit(|r| r.quantize_weight(&op))?;
                 let got = out.read()?;
                 assert_eq!(got, want, "{kind:?} / {src_dtype:?}");
+            }
+        }
+        Ok(())
+    }
+
+    fn dequantize_super(kind: SuperBlockQuantKind, bytes: &[u8]) -> Vec<f32> {
+        let mut out = Vec::with_capacity((bytes.len() / kind.block_bytes()) * 256);
+        for blk in bytes.chunks(kind.block_bytes()) {
+            match kind {
+                SuperBlockQuantKind::Q4K => {
+                    let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                    let dmin = half::f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+                    let sc = &blk[4..16];
+                    let qs = &blk[16..144];
+                    for j in 0..8 {
+                        let (s, m) = if j < 4 {
+                            (sc[j] & 63, sc[j + 4] & 63)
+                        } else {
+                            (
+                                (sc[j + 4] & 0xf) | ((sc[j - 4] >> 6) << 4),
+                                (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4),
+                            )
+                        };
+                        let sd = d * f32::from(s);
+                        let sm = dmin * f32::from(m);
+                        let qbase = (j / 2) * 32;
+                        let shift = if j % 2 == 0 { 0 } else { 4 };
+                        for i in 0..32 {
+                            let q = (qs[qbase + i] >> shift) & 0xf;
+                            out.push(sd * f32::from(q) - sm);
+                        }
+                    }
+                }
+                SuperBlockQuantKind::Q5K => {
+                    let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                    let dmin = half::f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+                    let sc = &blk[4..16];
+                    let qh = &blk[16..48];
+                    let ql = &blk[48..176];
+                    for j in 0..8 {
+                        let (s, m) = if j < 4 {
+                            (sc[j] & 63, sc[j + 4] & 63)
+                        } else {
+                            (
+                                (sc[j + 4] & 0xf) | ((sc[j - 4] >> 6) << 4),
+                                (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4),
+                            )
+                        };
+                        let sd = d * f32::from(s);
+                        let sm = dmin * f32::from(m);
+                        let qbase = (j / 2) * 32;
+                        let shift = if j % 2 == 0 { 0 } else { 4 };
+                        let mask = 1u8 << j;
+                        for i in 0..32 {
+                            let lo = (ql[qbase + i] >> shift) & 0xf;
+                            let hi = if qh[i] & mask != 0 { 16 } else { 0 };
+                            out.push(sd * f32::from(lo + hi) - sm);
+                        }
+                    }
+                }
+                SuperBlockQuantKind::Q6K => {
+                    let ql = &blk[0..128];
+                    let qh = &blk[128..192];
+                    let sc = &blk[192..208];
+                    let d = half::f16::from_le_bytes([blk[208], blk[209]]).to_f32();
+                    for h in 0..2 {
+                        let mut vals = [0f32; 128];
+                        for l in 0..32 {
+                            let ql0 = ql[64 * h + l];
+                            let ql1 = ql[64 * h + l + 32];
+                            let qhb = qh[32 * h + l];
+                            let is = h * 8 + l / 16;
+                            let q1 = i32::from((ql0 & 0xf) | ((qhb & 3) << 4)) - 32;
+                            let q2 = i32::from((ql1 & 0xf) | (((qhb >> 2) & 3) << 4)) - 32;
+                            let q3 = i32::from((ql0 >> 4) | (((qhb >> 4) & 3) << 4)) - 32;
+                            let q4 = i32::from((ql1 >> 4) | (((qhb >> 6) & 3) << 4)) - 32;
+                            vals[l] = d * f32::from(sc[is] as i8) * q1 as f32;
+                            vals[l + 32] = d * f32::from(sc[is + 2] as i8) * q2 as f32;
+                            vals[l + 64] = d * f32::from(sc[is + 4] as i8) * q3 as f32;
+                            vals[l + 96] = d * f32::from(sc[is + 6] as i8) * q4 as f32;
+                        }
+                        out.extend_from_slice(&vals);
+                    }
+                }
+                SuperBlockQuantKind::Iq4Xs => {
+                    const TBL: [i8; 16] = [
+                        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+                    ];
+                    let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                    let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+                    let scales_l = &blk[4..8];
+                    let qs = &blk[8..136];
+                    for ib in 0..8 {
+                        let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf)
+                            | ((((scales_h >> (2 * ib)) & 3) as u8) << 4);
+                        let dl = d * (i32::from(ls) - 32) as f32;
+                        let qb = &qs[ib * 16..(ib + 1) * 16];
+                        let mut vals = [0f32; 32];
+                        for j in 0..16 {
+                            vals[j] = dl * f32::from(TBL[usize::from(qb[j] & 0xf)]);
+                            vals[j + 16] = dl * f32::from(TBL[usize::from(qb[j] >> 4)]);
+                        }
+                        out.extend_from_slice(&vals);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn vulkan_k_weight_quantizers_roundtrip() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        let supers = 4usize;
+        let mut raw: Vec<f32> = (0..supers * 256)
+            .map(|i| ((i as f32 * 0.19).sin()) * 0.5)
+            .collect();
+        // Zero super-block and negative-dominant super-block.
+        raw[256..512].fill(0.0);
+        for (j, v) in raw[512..768].iter_mut().enumerate() {
+            *v = -((j as f32 + 1.0) * 0.005);
+        }
+
+        for src_dtype in [
+            QuantizeSrcDType::F32,
+            QuantizeSrcDType::F16,
+            QuantizeSrcDType::Bf16,
+        ] {
+            let (src_bytes, decoded): (Vec<u8>, Vec<f32>) = match src_dtype {
+                QuantizeSrcDType::F32 => (
+                    raw.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    raw.clone(),
+                ),
+                QuantizeSrcDType::F16 => {
+                    let h: Vec<half::f16> = raw.iter().map(|&v| half::f16::from_f32(v)).collect();
+                    (
+                        h.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        h.iter().map(|v| v.to_f32()).collect(),
+                    )
+                }
+                QuantizeSrcDType::Bf16 => {
+                    let h: Vec<half::bf16> = raw.iter().map(|&v| half::bf16::from_f32(v)).collect();
+                    (
+                        h.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        h.iter().map(|v| v.to_f32()).collect(),
+                    )
+                }
+            };
+            let src = Arc::new(Buffer::with_bytes(context.device(), &src_bytes)?);
+            for (kind, max_rmse) in [
+                (SuperBlockQuantKind::Q4K, 0.04f32),
+                (SuperBlockQuantKind::Q5K, 0.02),
+                (SuperBlockQuantKind::Q6K, 0.015),
+                (SuperBlockQuantKind::Iq4Xs, 0.04),
+            ] {
+                let out_len = supers * kind.block_bytes();
+                let out = Arc::new(Buffer::new(context.device(), out_len)?);
+                let op = QuantizeKWeight {
+                    kind,
+                    src_dtype,
+                    src: &src,
+                    out: &out,
+                    supers,
+                };
+                context.submit(|r| r.quantize_k_weight(&op))?;
+                let got = out.read()?;
+                let recon = dequantize_super(kind, &got);
+                assert_eq!(recon.len(), decoded.len());
+                let zero_max = recon[256..512].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                assert!(
+                    zero_max <= 1e-6,
+                    "{kind:?}/{src_dtype:?} zero blk {zero_max}"
+                );
+                let mse = recon
+                    .iter()
+                    .zip(&decoded)
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum::<f32>()
+                    / decoded.len() as f32;
+                let rmse = mse.sqrt();
+                assert!(
+                    rmse < max_rmse,
+                    "{kind:?}/{src_dtype:?} rmse {rmse} >= {max_rmse}"
+                );
             }
         }
         Ok(())
