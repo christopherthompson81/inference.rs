@@ -362,3 +362,21 @@ async fn plamo() -> anyhow::Result<()> {
     })
     .await
 }
+
+#[tokio::test]
+async fn beam() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "beam",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"layer_types": vec!["sliding_attention"; 4]}),
+            json!({"sliding_window": 9}),
+            json!({"n_group": null}),
+            json!({"topk_group": 3}),
+            json!({"final_logit_softcapping": null}),
+        ],
+    })
+    .await
+}

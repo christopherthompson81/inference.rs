@@ -335,3 +335,49 @@ it could not show this. llama.cpp drops the token too.
 
 **Implies:** a `plamo2` vocabulary without the key adds it now, and the file writes the checkpoint's text: 212 degrees Fahrenheit
 (100 degrees Celsius). Compare text as well as scores.
+
+## Run 21 - 2026-12-23 12:59
+
+**Question:** what does Beam's forward pass lack, and does it match the reference on a tiny checkpoint?
+
+**Command:** the model beside vLLM's Beam, llama.cpp's `src/models/beam.cpp`, the published config and tensor headers; then the
+`beam` case of `published_tiny`.
+
+**Finding:** the old model read other config keys than the published ones and failed at several places:
+- `gate_proj` was one value a head, where the checkpoint has one for each of the heads' dimensions, and `gate_bias` was unread;
+- the router took a softmax without the selection bias, groups or scale, where Beam sorts sigmoid scores with a bias and
+  chooses within the best groups; its experts ran token by token;
+- `layer_types`, `mlp_layer_types` and the base in `rope_parameters` were ignored, so which layers slide, have RoPE or are
+  dense came from keys the config does not have;
+- the query scale was a logarithm of the position, off unless a key the config lacks turns it on;
+- the GGUF's config had only two expert counts, and its norms and gate had no binding;
+- decode was eager only.
+
+No Python is published, so the golden is vLLM's code rewritten in plain
+PyTorch, with llama.cpp within 1.4e-5 of it. On the shared decoder: 2.8e-5 on the CPU, 8.3e-3 on CUDA, the same from
+safetensors, from the GGUF and from the GGUF beside its config, paged and not.
+
+| wrong variant | off by |
+| --- | --- |
+| adjacent RoPE pairs | 13 |
+| every layer sliding | 11 |
+| window 9 for 8 | 7.0 |
+| no expert groups / 3 groups kept for 2 | 8.3 / 7.3 |
+| no soft cap | 0.87 |
+
+Two dead ends. The first fixture had logits up to 28 and was 0.028 off on CUDA, past the tolerance of 0.02; relative to their size
+that is a quarter of Maple's error, so the head is smaller now and the tolerance is as it was. And I first misread the query scale as `1 + x^0.1`.
+
+**Implies:** the published model has 501B parameters, so this is all the evidence there is here.
+
+## Run 22 - 2026-12-23 13:04
+
+**Question:** does the fixture see the parts of Beam no config field turns off?
+
+**Command:** the same test with each part taken out of the code.
+
+**Finding:** without the query scale 0.047 off (CPU only: CUDA's tolerance is 0.02 and the logits have since become smaller); without the
+gate's bias every layout fails; without the depth-scaled residual sums it passes.
+
+**Implies:** the last is no blind spot. The reference makes its `n`th sum `out / sqrt(n) + residual * sqrt((n - 1) / n)`, which times
+`sqrt(n)` is the plain sum, and an RMS norm stands before everything that reads it. The scaling is out of the code again.

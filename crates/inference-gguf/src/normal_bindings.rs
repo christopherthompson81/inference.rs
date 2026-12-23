@@ -1399,7 +1399,7 @@ fn bind_block_tensor(
             _ => format!("{p}.input_layernorm.{suffix}"),
         }),
         "ffn_norm" => Some(match loader {
-            NormalLoaderType::Gemma2 | NormalLoaderType::Plamo3 => {
+            NormalLoaderType::Gemma2 | NormalLoaderType::Plamo3 | NormalLoaderType::Beam => {
                 format!("{p}.pre_feedforward_layernorm.{suffix}")
             }
             NormalLoaderType::GLM4 => format!("{p}.post_attention_layernorm.{suffix}"),
@@ -1418,7 +1418,8 @@ fn bind_block_tensor(
             | NormalLoaderType::Olmo2
             | NormalLoaderType::Olmo3
             | NormalLoaderType::Exaone4
-            | NormalLoaderType::Plamo3 => {
+            | NormalLoaderType::Plamo3
+            | NormalLoaderType::Beam => {
                 format!("{p}.post_feedforward_layernorm.{suffix}")
             }
             _ => return Ok(()),
@@ -1450,6 +1451,10 @@ fn bind_block_tensor(
         "attn_gate" if matches!(loader, NormalLoaderType::Minimax01) => {
             Some(format!("{p}.self_attn.output_gate.{suffix}"))
         }
+        "attn_gate" if matches!(loader, NormalLoaderType::Beam) => Some(match suffix {
+            "bias" => format!("{p}.self_attn.gate_bias"),
+            _ => format!("{p}.self_attn.gate_proj.{suffix}"),
+        }),
         "attn_output" => Some(format!(
             "{p}.self_attn.{}.{suffix}",
             if matches!(loader, NormalLoaderType::Phi2) {

@@ -53,7 +53,62 @@ pub fn moe_router_topk(
     selection_bias: Option<&Tensor>,
     expert_scale: Option<&Tensor>,
 ) -> Result<TopKOutput> {
-    let topk = route_topk(logits, config, selection_bias, expert_scale)?;
+    traced_routes(route_topk(logits, config, selection_bias, expert_scale)?)
+}
+
+/// Equal shares of the experts in order; a token's come from the `kept` groups whose two best biased scores sum highest.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpertGroups {
+    pub count: usize,
+    pub kept: usize,
+}
+
+const GROUP_SCORES: usize = 2;
+const LEFT_OUT: f64 = 1e6;
+
+/// [`moe_router_topk`] within each token's best [`ExpertGroups`], `logits` `[tokens, experts]` and `bias` `[1, experts]`.
+pub fn moe_router_grouped_topk(
+    logits: &Tensor,
+    config: MoeRouterTopKConfig,
+    bias: &Tensor,
+    groups: ExpertGroups,
+) -> Result<TopKOutput> {
+    let (tokens, experts) = logits.dims2()?;
+    let ExpertGroups { count, kept } = groups;
+    if count == 0 || kept == 0 || kept > count || !experts.is_multiple_of(count) {
+        inference_tensor::bail!("{experts} experts in {count} groups, {kept} of them kept");
+    }
+    if !matches!(config.score_function, MoeRouterScoreFunction::Sigmoid)
+        || config.logit_clip.is_some()
+    {
+        inference_tensor::bail!("grouped routing scores experts by their sigmoid");
+    }
+    let logits = logits.to_dtype(DType::F32)?;
+    let biased = inference_tensor::nn::ops::sigmoid(&logits)?.broadcast_add(bias)?;
+    let group_scores = biased
+        .reshape((tokens, count, experts / count))?
+        .topk(GROUP_SCORES.min(experts / count))?
+        .values
+        .sum(D::Minus1)?;
+    let best = group_scores.topk(kept)?.indices.to_dtype(DType::U32)?;
+    let zeros = group_scores.zeros_like()?;
+    let kept_groups = zeros.scatter_add(
+        &best,
+        &Tensor::ones(best.shape(), DType::F32, best.device())?,
+        D::Minus1,
+    )?;
+    // a left out group's experts score below any bias a checkpoint holds
+    let bias = kept_groups
+        .affine(LEFT_OUT, -LEFT_OUT)?
+        .unsqueeze(2)?
+        .expand((tokens, count, experts / count))?
+        .reshape((tokens, experts))?
+        .broadcast_add(bias)?;
+    traced_routes(tensor_moe_router_topk(&logits, config, Some(&bias), None)?)
+}
+
+// the routes as chosen, dumped, recorded or replaced as the diagnostics below ask
+fn traced_routes(topk: TopKOutput) -> Result<TopKOutput> {
     if let Some(dump) = route_dump() {
         dump_routes(dump, &topk)?;
     }

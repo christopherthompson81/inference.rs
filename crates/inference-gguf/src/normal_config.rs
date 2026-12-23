@@ -1921,15 +1921,66 @@ fn build_maple(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 
 fn build_beam(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let layers = fields.num_hidden_layers;
+    let Some(pattern) = metadata.sliding_pattern(layers)? else {
+        return Err(NormalConfigSynthesisError::new(
+            "Beam needs the sliding window pattern of its layers",
+        ));
+    };
+    let dense = metadata.required_usize("leading_dense_block_count")?;
+    let mlp_layer_types: Vec<&str> = (0..layers)
+        .map(|layer| if layer < dense { "dense" } else { "sparse" })
+        .collect();
     let mut config = fields.rms_json();
-    config.insert(
-        "num_experts".into(),
-        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
-    );
-    config.insert(
-        "num_experts_per_tok".into(),
-        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
-    );
+    for (key, value) in [
+        ("hidden_act", json!("silu")),
+        ("head_dim", json!(fields.head_dim)),
+        ("layer_types", json!(layer_type_names(pattern.into_iter()))),
+        ("mlp_layer_types", json!(mlp_layer_types)),
+        (
+            "moe_intermediate_size",
+            json!(metadata.required_usize("expert_feed_forward_length")?),
+        ),
+        (
+            "num_experts",
+            json!(metadata.required_usize("expert_count")?),
+        ),
+        (
+            "num_experts_per_tok",
+            json!(metadata.required_usize("expert_used_count")?),
+        ),
+        (
+            "norm_topk_prob",
+            json!(
+                metadata
+                    .optional_bool("expert_weights_norm")?
+                    .unwrap_or(true)
+            ),
+        ),
+        (
+            "routed_scaling_factor",
+            json!(
+                metadata
+                    .optional_f64("expert_weights_scale")?
+                    .unwrap_or(1.0)
+            ),
+        ),
+        (
+            "n_group",
+            json!(metadata.optional_usize("expert_group_count")?),
+        ),
+        (
+            "topk_group",
+            json!(metadata.optional_usize("expert_group_used_count")?),
+        ),
+        (
+            "final_logit_softcapping",
+            json!(metadata.optional_f64("final_logit_softcapping")?),
+        ),
+    ] {
+        config.insert(key.into(), value);
+    }
     Ok(JsonValue::Object(config))
 }
 
@@ -6110,7 +6161,7 @@ mod tests {
 
         if matches!(
             loader,
-            NormalLoaderType::GraniteSwa | NormalLoaderType::GraniteMoeSwa
+            NormalLoaderType::GraniteSwa | NormalLoaderType::GraniteMoeSwa | NormalLoaderType::Beam
         ) {
             insert_u32(&mut metadata, architecture, "attention.sliding_window", 128);
             metadata.insert(

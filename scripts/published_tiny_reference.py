@@ -468,6 +468,127 @@ def nanbeige_model(checkpoint):
     return remote_model(checkpoint)
 
 
+BEAM = IDS | {
+    "architectures": ["BeamForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+    "final_logit_softcapping": 30.0, "head_dim": 16, "hidden_act": "silu", "hidden_size": HIDDEN,
+    "initializer_range": 0.02, "intermediate_size": 96, "max_position_embeddings": 512,
+    "layer_types": ["sliding_attention", "full_attention"] * 2, "mlp_layer_types": ["dense"] + ["sparse"] * 3,
+    "model_type": "beam", "moe_intermediate_size": 32, "n_group": 4, "norm_topk_prob": True, "num_attention_heads": 4,
+    "num_experts": 8, "num_experts_per_tok": 3, "num_hidden_layers": 4, "num_key_value_heads": 2,
+    "output_router_logits": False, "rms_norm_eps": 1e-06,
+    "rope_parameters": {"full_attention": None, "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}},
+    "routed_scaling_factor": 2.5, "sliding_window": 8, "tie_word_embeddings": False, "topk_group": 2, "use_cache": True,
+}
+
+
+def beam_weights(c):
+    q, kv, hidden, ff = 4 * 16, 2 * 16, c["hidden_size"], c["moe_intermediate_size"]
+    # logits large enough for the soft cap to show
+    tensors = {
+        "model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm.weight": norm(hidden, BF16),
+        "lm_head.weight": rand(VOCAB, hidden, std=0.6),
+    }
+
+    def mlp(prefix, size):
+        return {f"{prefix}.gate_proj.weight": rand(size, hidden), f"{prefix}.up_proj.weight": rand(size, hidden),
+                f"{prefix}.down_proj.weight": rand(hidden, size)}
+
+    for layer, kind in enumerate(c["mlp_layer_types"]):
+        p = f"model.layers.{layer}"
+        a, m = f"{p}.self_attn", f"{p}.mlp"
+        for name in ["input", "post_attention", "pre_feedforward", "post_feedforward"]:
+            tensors[f"{p}.{name}_layernorm.weight"] = norm(hidden, BF16)
+        tensors |= {
+            f"{a}.q_proj.weight": rand(q, hidden), f"{a}.k_proj.weight": rand(kv, hidden),
+            f"{a}.v_proj.weight": rand(kv, hidden), f"{a}.o_proj.weight": rand(hidden, q),
+            f"{a}.gate_proj.weight": rand(q, hidden), f"{a}.gate_bias": rand(4, std=2.0),
+            f"{a}.q_norm.weight": norm(16, BF16), f"{a}.k_norm.weight": norm(16, BF16),
+        }
+        if kind == "dense":
+            tensors |= mlp(m, c["intermediate_size"])
+            continue
+        tensors |= {
+            f"{m}.gate.weight": rand(c["num_experts"], hidden).float(),
+            f"{m}.gate.e_score_correction_bias": rand(c["num_experts"]).float(),
+        }
+        for e in range(c["num_experts"]):
+            tensors |= mlp(f"{m}.experts.{e}", ff)
+    return tensors
+
+
+def beam_model(checkpoint):
+    """vLLM's Beam in plain PyTorch, as neither transformers nor the repository has code for it."""
+    from safetensors.torch import load_file
+    from torch.nn import functional as F
+
+    c = json.loads((checkpoint / "config.json").read_text())
+    w = {name: tensor.float() for name, tensor in load_file(checkpoint / "model.safetensors").items()}
+    heads, kv_heads, dim = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+    theta = c["rope_parameters"]["sliding_attention"]["rope_theta"]
+
+    def rms(x, name):
+        return x * (x.square().mean(-1, keepdim=True) + c["rms_norm_eps"]).rsqrt() * w[f"{name}.weight"]
+
+    def rotate(x, positions):
+        angles = positions[:, None] / theta ** (torch.arange(0, dim, 2) / dim)
+        cos, sin = (f(torch.cat([angles, angles], -1))[:, None] for f in (torch.cos, torch.sin))
+        half = torch.cat([-x[..., dim // 2 :], x[..., : dim // 2]], -1)
+        return x * cos + half * sin
+
+    def attention(x, p, sliding, start, cache):
+        q, k, v = (F.linear(x, w[f"{p}.{n}_proj.weight"]).unflatten(-1, (-1, dim)) for n in "qkv")
+        q, k = rms(q, f"{p}.q_norm"), rms(k, f"{p}.k_norm")
+        positions = torch.arange(start, start + x.shape[1]).float()
+        if sliding:
+            q, k = rotate(q, positions), rotate(k, positions)
+        else:
+            q = q * ((1 + (positions + 1) / 2048) ** 0.1)[:, None, None]
+        if p in cache:
+            k, v = torch.cat([cache[p][0], k], 1), torch.cat([cache[p][1], v], 1)
+        cache[p] = k, v
+        out = masked_attention(q, k, v, dim**-0.5, c["sliding_window"] if sliding else None)
+        gate = F.linear(x, w[f"{p}.gate_proj.weight"]).unflatten(-1, (heads, dim)) + w[f"{p}.gate_bias"][:, None]
+        return F.linear((out * gate.sigmoid()).flatten(-2), w[f"{p}.o_proj.weight"])
+
+    def mlp(x, p):
+        gated = F.silu(F.linear(x, w[f"{p}.gate_proj.weight"])) * F.linear(x, w[f"{p}.up_proj.weight"])
+        return F.linear(gated, w[f"{p}.down_proj.weight"])
+
+    def experts(x, p):
+        scores = F.linear(x, w[f"{p}.gate.weight"]).sigmoid()
+        biased = scores + w[f"{p}.gate.e_score_correction_bias"]
+        if c["n_group"]:
+            grouped = biased.unflatten(-1, (c["n_group"], -1))
+            groups = grouped.topk(2, -1).values.sum(-1).topk(c["topk_group"], -1).indices
+            kept = torch.zeros(grouped.shape[:-1], dtype=torch.bool).scatter(-1, groups, True)
+            biased = grouped.masked_fill(~kept[..., None], float("-inf")).flatten(-2)
+        chosen = biased.topk(c["num_experts_per_tok"], -1).indices
+        weights = torch.zeros_like(scores).scatter(-1, chosen, scores.gather(-1, chosen))
+        weights = weights / weights.sum(-1, keepdim=True) * c["routed_scaling_factor"]
+        return sum(mlp(x, f"{p}.experts.{e}") * weights[..., e, None] for e in range(c["num_experts"]))
+
+    # the `n`th sum of the stack counts the embeddings and the outputs before it as `n` equal shares
+    def add(out, residual, n):
+        return out / n**0.5 + residual * ((n - 1) / n) ** 0.5
+
+    def forward(input_ids, past_key_values, use_cache):
+        cache = past_key_values or {"seen": 0}
+        x = F.embedding(input_ids, w["model.embed_tokens.weight"])
+        for layer, (kind, ffn) in enumerate(zip(c["layer_types"], c["mlp_layer_types"])):
+            p = f"model.layers.{layer}"
+            out = attention(rms(x, f"{p}.input_layernorm"), f"{p}.self_attn", kind == "sliding_attention",
+                            cache["seen"], cache)
+            x = add(rms(out, f"{p}.post_attention_layernorm"), x, 2 * layer + 2)
+            out = (mlp if ffn == "dense" else experts)(rms(x, f"{p}.pre_feedforward_layernorm"), f"{p}.mlp")
+            x = add(rms(out, f"{p}.post_feedforward_layernorm"), x, 2 * layer + 3)
+        cache["seen"] += input_ids.shape[1]
+        cap = c["final_logit_softcapping"]
+        logits = cap * torch.tanh(F.linear(rms(x, "model.norm"), w["lm_head.weight"]) / cap)
+        return types.SimpleNamespace(logits=logits, past_key_values=cache)
+
+    return forward
+
+
 # llama.cpp's converter knows only the published shapes and vocabulary
 def patch_plamo_converter():
     from conversion.base import TextModel
@@ -489,6 +610,7 @@ CASES = {
     "plamo3": (PLAMO3, plamo3_weights, remote_model, "llama-bpe"),
     "apertus": (APERTUS, apertus_weights, transformers_model, "tekken"),
     "nanbeige": (NANBEIGE, nanbeige_weights, nanbeige_model, "llama-bpe"),
+    "beam": (BEAM, beam_weights, beam_model, "qwen2"),
 }
 # llama.cpp has no truncate=false for YaRN's range
 LLAMA_CPP_DIFFERS = {"plamo3"}

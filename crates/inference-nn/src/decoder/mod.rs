@@ -42,10 +42,11 @@ pub mod qwen3_vl;
 mod rope_parameters;
 mod stream;
 
+pub use crate::ops::ExpertGroups;
 use alibi::AlibiBias;
 pub use alibi::{Alibi, AlibiScaling};
 pub use eagle3::{EAGLE3_TAPS, Eagle3Config, Eagle3Drafter, Eagle3Target};
-pub use moe::{BLOCK_SPARSE_MOE, MoeRouting, MoeSpec, SharedExpertSpec, SparseMoe};
+pub use moe::{BLOCK_SPARSE_MOE, MoeRouting, MoeSpec, SelectionBias, SharedExpertSpec, SparseMoe};
 pub use mtp::{MtpBlock, MtpHead, MtpHeadParts, MtpSpec, StandardMtpBlock};
 pub use rope_parameters::{RopeParameters, RopeShape};
 
@@ -54,6 +55,8 @@ pub const MLP: &str = "mlp";
 const DEFAULT_ROPE_THETA: f32 = 10_000.0;
 const MERGED_GATE_UP_CHUNKS: usize = 2;
 const O_PROJ: &str = "o_proj";
+const GATE_PROJ: &str = "gate_proj";
+const GATE_BIAS: &str = "gate_bias";
 const EXL3_TRELLIS: &str = "trellis";
 // draft tokens per step when `--mtp-n-predict` names none; one MTP layer chained this deep stays well accepted
 pub const DEFAULT_MTP_N_PREDICT: usize = 2;
@@ -155,6 +158,14 @@ impl NormNames {
         pre_ffn: Some("post_attention_layernorm"),
         post_attn: None,
         post_ffn: None,
+        last: "norm",
+    };
+    /// Gemma 2's sandwich: a norm before and after each sublayer.
+    pub const SANDWICH: Self = Self {
+        input: Some("input_layernorm"),
+        pre_ffn: Some("pre_feedforward_layernorm"),
+        post_attn: Some("post_attention_layernorm"),
+        post_ffn: Some("post_feedforward_layernorm"),
         last: "norm",
     };
     /// Post-norm layers: each sublayer's output normed before its residual add (OLMo 2, EXAONE 4).
@@ -259,6 +270,24 @@ pub struct AttentionTemperature {
     pub floor_scale: usize,
 }
 
+/// Beam's query scaling on the layers without RoPE, `(1 + (pos + 1) / length) ^ power`.
+#[derive(Clone, Copy, Debug)]
+pub struct NoRopeScale {
+    pub power: f64,
+    pub length: usize,
+}
+
+impl NoRopeScale {
+    fn apply(self, q: &Tensor, positions: &Tensor) -> Result<Tensor> {
+        let (b_sz, _, q_len, _) = q.dims4()?;
+        let base = ((positions.to_dtype(DType::F32)? + 1.)? / self.length as f64)?;
+        let scales = (((base + 1.)?.log()? * self.power)?.exp()?).reshape((b_sz, 1, q_len, 1))?;
+        q.to_dtype(DType::F32)?
+            .broadcast_mul(&scales)?
+            .to_dtype(q.dtype())
+    }
+}
+
 /// How often the stack's layers run, each pass with K/V of its own.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerLoops {
@@ -300,11 +329,14 @@ pub struct DecoderSpec {
     pub qk_norm: Option<QkNorm>,
     /// Layers that skip RoPE (NoPE).
     pub no_rope_layers: Vec<usize>,
+    pub no_rope_scale: Option<NoRopeScale>,
     /// ALiBi in place of RoPE, for eager attention alone.
     pub alibi: Option<Alibi>,
     /// The RoPE sliding layers take instead, as Gemma 3's local layers do.
     pub local_rope: Option<RopeKind>,
     pub attention_temperature: Option<AttentionTemperature>,
+    /// What the heads give is multiplied by `sigmoid(gate_proj(x) + gate_bias)`, one bias a head, before `o_proj` (Beam).
+    pub head_gate: bool,
     /// One entry per layer: the sliding window it attends over, or `None` for full attention.
     pub layer_windows: Vec<Option<usize>>,
     pub loops: LayerLoops,
@@ -606,6 +638,8 @@ pub struct AttentionBlock {
     alibi: Option<AlibiBias>,
     eager_attention_f32: bool,
     attention_temperature: Option<AttentionTemperature>,
+    no_rope_scale: Option<NoRopeScale>,
+    head_gate: Option<HeadGate>,
     paged_attn: Option<PagedAttention>,
     sdpa_params: SdpaParams,
 }
@@ -709,7 +743,7 @@ pub trait LayerFfn: Send + Sync {
 /// A layer's dense MLP or its experts.
 pub enum Ffn {
     Dense(Box<dyn MlpLayer>),
-    Moe(SparseMoe),
+    Moe(Box<SparseMoe>),
 }
 
 impl LayerFfn for Ffn {
@@ -869,7 +903,7 @@ impl LayerBuilder for StandardLayers<'_> {
                 load,
                 place(moe.name),
             )?;
-            return Ok((attention, Ffn::Moe(experts)));
+            return Ok((attention, Ffn::Moe(Box::new(experts))));
         }
         let mlp_kind = match spec.mlp {
             MlpKind::MergedGateUp if qc.as_ref().is_some_and(|qc| !qc.loads_column_shards()) => {
@@ -918,6 +952,27 @@ impl LayerBuilder for StandardLayers<'_> {
             ),
         };
         Ok((attention, Ffn::Dense(mlp)))
+    }
+}
+
+// `sigmoid(gate_proj(x) + gate_bias)` on each head's output
+struct HeadGate {
+    proj: Arc<dyn QuantMethod>,
+    // `[heads, 1]`
+    bias: Tensor,
+}
+
+impl HeadGate {
+    fn forward(&self, xs: &Tensor, heads_out: &Tensor) -> Result<Tensor> {
+        let gate = self.proj.forward(xs)?;
+        let (b_sz, q_len, width) = gate.dims3()?;
+        let heads = self.bias.dim(0)?;
+        let gate = gate
+            .reshape((b_sz, q_len, heads, width / heads))?
+            .to_dtype(self.bias.dtype())?
+            .broadcast_add(&self.bias)?;
+        let gate = inference_tensor::nn::ops::sigmoid(&gate)?.reshape((b_sz, q_len, width))?;
+        heads_out * gate.to_dtype(heads_out.dtype())?
     }
 }
 
@@ -1006,6 +1061,26 @@ impl AttentionBlock {
         if spec.alibi.is_some() && (paged_attn.is_some() || world_size > 1) {
             inference_tensor::bail!("ALiBi runs without PagedAttention and tensor parallelism");
         }
+        let head_gate = spec
+            .head_gate
+            .then(|| -> Result<_> {
+                let shard = crate::moe::shard(0, comm.rank(), comm.world_size());
+                let bias = mapper
+                    .set_device(layer_idx, vb.clone(), false)
+                    .get_with_hints(spec.num_heads, GATE_BIAS, shard)?;
+                Ok(HeadGate {
+                    proj: ColumnParallelLayer::new(
+                        input,
+                        q_size,
+                        qc,
+                        false,
+                        comm,
+                        place(GATE_PROJ),
+                    )?,
+                    bias: bias.unsqueeze(1)?,
+                })
+            })
+            .transpose()?;
         let alibi = spec
             .alibi
             .map(|alibi| {
@@ -1027,6 +1102,8 @@ impl AttentionBlock {
             alibi,
             eager_attention_f32: spec.eager_attention_f32,
             attention_temperature: spec.attention_temperature,
+            no_rope_scale: spec.no_rope_scale,
+            head_gate,
             paged_attn,
             sdpa_params: SdpaParams {
                 n_kv_groups,
@@ -1146,7 +1223,10 @@ impl AttentionBlock {
         } else {
             attn_output.reshape((b_sz, q_len, ()))?
         };
-        self.o_proj.forward(&attn_output)
+        match &self.head_gate {
+            Some(gate) => self.o_proj.forward(&gate.forward(xs, &attn_output)?),
+            None => self.o_proj.forward(&attn_output),
+        }
     }
 
     fn rope_and_norm(
@@ -1157,12 +1237,19 @@ impl AttentionBlock {
     ) -> Result<(Tensor, Tensor)> {
         let Some(rope) = &self.rotary_emb else {
             // a NoPE layer still norms each head (EXAONE 4's global layers)
-            return match &self.qk_norm {
+            let (q, k) = match &self.qk_norm {
                 Some((QkNorm::BeforeRope { .. } | QkNorm::AfterRope { .. }, q_norm, k_norm)) => {
-                    Ok((q_norm.forward(&q)?, k_norm.forward(&k)?))
+                    (q_norm.forward(&q)?, k_norm.forward(&k)?)
                 }
-                Some((QkNorm::FullWidth { .. }, ..)) | None => Ok((q, k)),
+                Some((QkNorm::FullWidth { .. }, ..)) | None => (q, k),
             };
+            let Some(scale) = self.no_rope_scale else {
+                return Ok((q, k));
+            };
+            let positions = ctx
+                .text_positions(q.device(), q.dim(2)?)?
+                .ok_or_else(|| inference_tensor::Error::msg("missing positions for the q scale"))?;
+            return Ok((scale.apply(&q, positions)?, k));
         };
         match (&**rope, &self.qk_norm) {
             (LayerRope::MRope(_) | LayerRope::InterleavedMRope(_), None) => {
@@ -1273,7 +1360,13 @@ impl LayerAttention for AttentionBlock {
         )
     }
     fn add_residual(&self, uvb: &UnVarBuilder) {
-        self.qk_norm_residual(uvb)
+        self.qk_norm_residual(uvb);
+        if let Some(gate) = &self.head_gate {
+            uvb.add_tensor(
+                GATE_BIAS,
+                gate.bias.flatten_all().expect("a contiguous bias"),
+            );
+        }
     }
     fn add_projections(&self, uvb: &UnVarBuilder) {
         match &self.qkv {
@@ -1285,6 +1378,9 @@ impl LayerAttention for AttentionBlock {
             QkvProj::Fused(qkv) => uvb.pp(self.qkv_proj_name).add(qkv),
         }
         uvb.pp(self.o_proj_name).add(&self.o_proj);
+        if let Some(gate) = &self.head_gate {
+            uvb.pp(GATE_PROJ).add(&gate.proj);
+        }
     }
 }
 
@@ -2732,6 +2828,23 @@ mod tests {
             shapes,
             vec![("gate_up_proj", (3, 10)), ("down_proj", (5, 3))]
         );
+    }
+
+    #[test]
+    fn queries_without_rope_grow_with_their_position() -> Result<()> {
+        let scale = NoRopeScale {
+            power: 0.1,
+            length: 2048,
+        };
+        let q = Tensor::ones((1, 2, 3, 1), DType::F32, &Device::Cpu)?;
+        let positions = Tensor::new(&[[0u32, 2047, 6143]], &Device::Cpu)?;
+        let scaled = scale.apply(&q, &positions)?.get(0)?.get(1)?.squeeze(1)?;
+        // (1 + 1/2048)^0.1, 2^0.1 and 4^0.1
+        let expected = [1.000_048_8, 1.071_773_5, 1.148_698_4];
+        for (got, want) in scaled.to_vec1::<f32>()?.into_iter().zip(expected) {
+            assert!((got - want).abs() < 1e-6, "{got} != {want}");
+        }
+        Ok(())
     }
 
     const MAX_SEQ: usize = 4096;
