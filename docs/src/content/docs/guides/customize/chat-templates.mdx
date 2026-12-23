@@ -137,7 +137,6 @@ Variables available at render time:
   that only reads parts (`message['content'][0]['text']`) gets every string as a list of one text part.
 - `add_generation_prompt`: true when building a prompt for generation.
 - `bos_token`, `eos_token`, `unk_token`: model special tokens.
-- `date_string`: the current UTC date as a preformatted string (`DD, Month, YYYY`, e.g. `13, June, 2026`).
 - `enable_thinking`: resolved thinking toggle; defaults to true when the request specifies neither control.
 - `reasoning_effort`, `reasoning_strength`: the same explicit `off`, `low`, `medium`, `high`, or `xhigh` value. Both are undefined when effort is omitted.
 - `tools` and `builtin_tools`: present only when the request carries tool schemas.
