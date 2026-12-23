@@ -81,8 +81,10 @@ static __global__ void q6k_super(const float* x, int64_t supers, const float* sc
     for (int ib = 0; ib < QK_K / Q6K_SUB; ++ib) o[QK_K / 2 + QK_K / 4 + ib] = (uint8_t)q_scales[ib];
     o[Q6K_BYTES - 2] = (uint8_t)dh;
     o[Q6K_BYTES - 1] = (uint8_t)(dh >> 8);
-    for (int k = 0; k < QK_K; ++k)
-        decoded[sb * QK_K + k] = __fmul_rn(__fmul_rn(d, (float)q_scales[k / Q6K_SUB]), (float)(l[k] - Q6K_NMAX));
+    if (decoded) {
+        for (int k = 0; k < QK_K; ++k)
+            decoded[sb * QK_K + k] = __fmul_rn(__fmul_rn(d, (float)q_scales[k / Q6K_SUB]), (float)(l[k] - Q6K_NMAX));
+    }
 }
 
 // `rows` rows of `cols` f32 on the device (`cols` a multiple of 256) as Q6_K in `out`, each `rows_per_importance` rows

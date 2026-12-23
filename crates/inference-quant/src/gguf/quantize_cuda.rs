@@ -869,6 +869,141 @@ pub(crate) fn quantize_mxfp4_layer(dev: &CudaDevice, x: &Tensor) -> Result<(Tens
     Ok((blocks, scales))
 }
 
+fn gguf_type_for_ggml(dtype: inference_tensor::quantized::GgmlDType) -> Option<GgufType> {
+    use inference_tensor::quantized::GgmlDType;
+    Some(match dtype {
+        GgmlDType::Q4_0 => GgufType::Q4_0,
+        GgmlDType::Q4_1 => GgufType::Q4_1,
+        GgmlDType::Q5_0 => GgufType::Q5_0,
+        GgmlDType::Q5_1 => GgufType::Q5_1,
+        GgmlDType::Q8_0 => GgufType::Q8_0,
+        GgmlDType::Q2K => GgufType::Q2K,
+        GgmlDType::Q3K => GgufType::Q3K,
+        GgmlDType::Q4K => GgufType::Q4K,
+        GgmlDType::Q5K => GgufType::Q5K,
+        GgmlDType::Q6K => GgufType::Q6K,
+        _ => return None,
+    })
+}
+
+/// Quantize `x` directly to a CUDA `QTensor` using the GPU encoders without bouncing through CPU
+/// or allocating a `decoded` buffer. Returns `Ok(None)` for dtypes without a CUDA encoder here.
+pub(crate) fn quantize_to_qtensor(
+    dev: &CudaDevice,
+    dtype: inference_tensor::quantized::GgmlDType,
+    x: &Tensor,
+    importance: Option<&[f32]>,
+    rows_per_importance: usize,
+) -> Result<Option<inference_tensor::quantized::QTensor>> {
+    use inference_tensor::quantized::cuda::QCudaStorage;
+    use inference_tensor::quantized::{QStorage, QTensor};
+    let Some(ty) = gguf_type_for_ggml(dtype) else {
+        return Ok(None);
+    };
+    let orig_shape = x.shape().clone();
+    let dims = orig_shape.dims();
+    if dims.is_empty() {
+        return Ok(None);
+    }
+    let cols = dims[dims.len() - 1];
+    let elem_count = orig_shape.elem_count();
+    let rows = elem_count / cols;
+    let block = dtype.block_size();
+    if cols == 0
+        || !cols.is_multiple_of(block)
+        || importance.is_some_and(|w| {
+            rows_per_importance == 0 || w.len() != rows.div_ceil(rows_per_importance) * cols
+        })
+    {
+        return Ok(None);
+    }
+    ensure_loaded().map_err(inference_tensor::Error::msg)?;
+    let device = inference_tensor::Device::Cuda(dev.clone());
+    // Upload once in the source dtype if not already resident on this CUDA device, then widen on GPU.
+    let x_f32 = x
+        .to_device(&device)?
+        .to_dtype(DType::F32)?
+        .reshape((rows, cols))?
+        .contiguous()?;
+    let byte_len = rows * (cols / block) * dtype.type_size();
+    // SAFETY: the kernel writes every output byte before from_device_blocks reads it
+    let out = unsafe { dev.alloc::<u8>(byte_len)? };
+    let status = match ty {
+        GgufType::Q6K => {
+            let w = importance.map(|w| dev.clone_htod(w)).transpose()?;
+            // SAFETY: scratch buffers written before read on the stream
+            let ls = unsafe { dev.alloc::<i8>(elem_count)? };
+            // SAFETY: as above
+            let scales = unsafe { dev.alloc::<f32>(elem_count / Q6K_SUB)? };
+            let xp = tensor_ptr(&x_f32)?;
+            let w_ptr = w.as_ref().map(|w| slice_ptr(w, 0));
+            let (lp, _l) = slice_ptr(&ls, 0);
+            let (sp, _s) = slice_ptr(&scales, 0);
+            let (op, _o) = slice_ptr(&out, 0);
+            // SAFETY: live device buffers sized as launch_q6_k_encode indexes them
+            unsafe {
+                launch_q6_k_encode(
+                    xp as *const f32,
+                    w_ptr
+                        .as_ref()
+                        .map_or(std::ptr::null(), |(p, _)| *p as *const f32),
+                    rows as i64,
+                    rows_per_importance as i64,
+                    cols as i32,
+                    lp as *mut i8,
+                    sp as *mut f32,
+                    op as *mut u8,
+                    std::ptr::null_mut(),
+                    dev.cuda_stream().cu_stream(),
+                )
+            }
+        }
+        GgufType::Q8_0 => {
+            let xp = tensor_ptr(&x_f32)?;
+            let (op, _o) = slice_ptr(&out, 0);
+            // SAFETY: live device buffers sized as launch_q8_0_encode indexes them
+            unsafe {
+                launch_q8_0_encode(
+                    xp as *const f32,
+                    rows as i64,
+                    cols as i32,
+                    op as *mut u8,
+                    std::ptr::null_mut(),
+                    dev.cuda_stream().cu_stream(),
+                )
+            }
+        }
+        _ => {
+            let Some((launch, _, _)) = kernels(ty, cols) else {
+                return Ok(None);
+            };
+            let source = tensor_ptr(&x_f32)?;
+            launch_rows(
+                dev,
+                &RowJob {
+                    ty,
+                    launch,
+                    source,
+                    dtype: GGML_F32,
+                    rows,
+                    cols,
+                    imatrix: importance,
+                    rows_per_imatrix: rows_per_importance,
+                },
+                &out,
+            )?;
+            0
+        }
+    };
+    if status != 0 {
+        inference_tensor::bail!("the {ty:?} CUDA ISQ encoder failed (CUDA error {status})");
+    }
+    let storage = QStorage::Cuda(QCudaStorage::from_device_blocks(
+        dev, &out, elem_count, dtype,
+    )?);
+    Ok(Some(QTensor::new(storage, orig_shape)?))
+}
+
 // `encode_blocks_on` for a row-quantized type: its row kernels over the rows as they are, the bytes decoded by Candle's
 // dequantizer, which reads the zeroed padding a quantized storage carries past them
 fn encode_row_blocks(
@@ -2058,6 +2193,69 @@ mod tests {
         Ok(())
     }
 
+    fn isq_cuda_quantize_matches_ik_llama() -> Result<()> {
+        use inference_tensor::quantized::{GgmlDType, quantize_blocks};
+        let device = Device::new_cuda(0)?;
+        let Device::Cuda(dev) = &device else {
+            unreachable!("a CUDA device")
+        };
+        // Dense 2D across all 10 ISQ GGML types
+        let (rows, cols) = (16, 256);
+        let (values, imatrix) = layer(rows, cols, 11);
+        let x = Tensor::from_slice(&values, (rows, cols), &device)?;
+        for dtype in [
+            GgmlDType::Q4_0,
+            GgmlDType::Q4_1,
+            GgmlDType::Q5_0,
+            GgmlDType::Q5_1,
+            GgmlDType::Q8_0,
+            GgmlDType::Q2K,
+            GgmlDType::Q3K,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+        ] {
+            for imp in [None, Some(imatrix.as_slice())] {
+                let qt = quantize_to_qtensor(dev, dtype, &x, imp, rows)?
+                    .expect("supported CUDA ISQ dtype");
+                assert_eq!(qt.shape().dims(), [rows, cols], "{dtype:?}");
+                let got = qt.data()?.into_owned();
+                let expected = quantize_blocks(dtype, &values, imp, cols, Quantizer::IkLlama)?;
+                assert_eq!(got, expected, "ISQ {dtype:?} imatrix={}", imp.is_some());
+            }
+        }
+        // 3D expert stack through GgufMatMul::quantize_expert_stack with per-expert imatrix
+        let (experts, out_d, in_d) = (3, 8, 256);
+        let (stack_vals, _) = layer(experts * out_d, in_d, 17);
+        let per_exp_imp: Vec<f32> = (0..experts)
+            .flat_map(|e| layer(1, in_d, 40 + e as u32).1)
+            .collect();
+        let stack = Tensor::from_slice(&stack_vals, (experts, out_d, in_d), &device)?;
+        let qt = crate::GgufMatMul::quantize_expert_stack(
+            &stack,
+            crate::IsqType::Q4K,
+            Some(&per_exp_imp),
+            &device,
+            crate::QuantizeOntoGuard::new(),
+        )?;
+        assert_eq!(qt.shape().dims(), [experts, out_d, in_d]);
+        let got = qt.data()?.into_owned();
+        let mut expected = Vec::new();
+        for e in 0..experts {
+            let slab = &stack_vals[e * out_d * in_d..(e + 1) * out_d * in_d];
+            let w = &per_exp_imp[e * in_d..(e + 1) * in_d];
+            expected.extend(quantize_blocks(
+                GgmlDType::Q4K,
+                slab,
+                Some(w),
+                in_d,
+                Quantizer::IkLlama,
+            )?);
+        }
+        assert_eq!(got, expected, "expert stack Q4K");
+        Ok(())
+    }
+
     inference_tensor::gpu_cases!(
         cuda_cases,
         [
@@ -2069,7 +2267,8 @@ mod tests {
             iq_and_fp4_blocks_match_the_cpu,
             mxfp4_layer_matches_the_cpu,
             grid_types_match_the_cpu,
-            kt_types_match_the_cpu
+            kt_types_match_the_cpu,
+            isq_cuda_quantize_matches_ik_llama
         ]
     );
 }
