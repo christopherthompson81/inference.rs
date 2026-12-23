@@ -426,6 +426,68 @@ fn parse_tool_call_arguments(messages: &mut [IndexMap<String, MessageContent>]) 
     }
 }
 
+/// Stands for a user's text when a template is tried on both forms of `content`.
+const CONTENT_PROBE: &str = "content-probe";
+
+/// Whether the template loses or fails on a string `content` and renders the same text given as a list of parts, like
+/// MiniMax-M1's `message['content'][0]['text']`. A template that renders strings gets them unchanged.
+fn reads_only_content_parts(source: &str, template: &minijinja::Template) -> bool {
+    if !["['text']", "[\"text\"]", ".text"]
+        .iter()
+        .any(|read| source.contains(read))
+    {
+        return false;
+    }
+    let renders = |content: Value| {
+        template
+            .render(context! {
+                messages => vec![context! { role => "user", content => content }],
+                add_generation_prompt => false,
+                bos_token => "",
+                eos_token => "",
+                unk_token => "",
+            })
+            .is_ok_and(|rendered| rendered.contains(CONTENT_PROBE))
+    };
+    !renders(Value::from(CONTENT_PROBE))
+        && renders(Value::from(vec![
+            context! { type => "text", text => CONTENT_PROBE },
+        ]))
+}
+
+/// Gives each string `content` as one text part; a tool result's part also names its tool, which MiniMax-M1 reads there.
+fn string_content_to_parts(messages: &mut [IndexMap<String, MessageContent>]) {
+    let mut tools_by_call = std::collections::HashMap::new();
+    for message in messages {
+        if let Some(Either::Right(calls)) = message.get("tool_calls") {
+            for call in calls {
+                let id = call.get("id").and_then(serde_json::Value::as_str);
+                let name = call
+                    .get("function")
+                    .and_then(|function| function.get("name"));
+                if let (Some(id), Some(name)) = (id, name) {
+                    tools_by_call.insert(id.to_string(), name.clone());
+                }
+            }
+        }
+        let Some(Either::Left(text)) = message.get("content") else {
+            continue;
+        };
+        let mut part = IndexMap::from([
+            ("type".to_string(), serde_json::Value::from("text")),
+            ("text".to_string(), serde_json::Value::from(text.as_str())),
+        ]);
+        let string = |key: &str| message.get(key).and_then(|value| value.as_ref().left());
+        if string("role").is_some_and(|role| role == "tool") {
+            let name = string("name")
+                .map(|name| serde_json::Value::from(name.as_str()))
+                .or_else(|| tools_by_call.get(string("tool_call_id")?).cloned());
+            part.extend(name.map(|name| ("name".to_string(), name)));
+        }
+        message.insert("content".to_string(), Either::Right(vec![part]));
+    }
+}
+
 /// What a template names to get each call's arguments as [`argument_literals`] beside the parsed ones.
 const ARGUMENT_LITERALS: &str = "argument_literals";
 const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
@@ -805,6 +867,9 @@ pub fn apply_chat_template_to(
     env.add_function("strftime_now", strftime_now);
     let tmpl = env.get_template("chat_template")?;
 
+    if reads_only_content_parts(&resolved_template, &tmpl) {
+        string_content_to_parts(&mut messages);
+    }
     let mut new_messages = Vec::new();
     for message in messages {
         let mut new_message = IndexMap::new();
@@ -1008,6 +1073,44 @@ mod tests {
         for refused in ["[1]", "{\"a\": }", "{\"a\": 1", " ", "{1: 2}"] {
             assert_eq!(render(refused), "?;", "{refused}");
         }
+    }
+
+    #[test]
+    fn string_content_becomes_parts_only_for_templates_that_need_them() {
+        let render = |source: &str| render_text(source, user_text_message("Hi"));
+        // MiniMax-Text-01 and MiniMax-M1 index the first part
+        assert_eq!(
+            render("{% for m in messages %}{{ 'user: ' + m['content'][0]['text'] }}{% endfor %}"),
+            "user: Hi"
+        );
+        // loops over the parts, where a string's characters have no `type`
+        assert_eq!(
+            render(
+                "{% for c in messages[0].content if c.type == 'text' %}{{ c.text }}{% endfor %}"
+            ),
+            "Hi"
+        );
+        let takes_both = "{% if messages[0].content is string %}string {{ messages[0].content }}\
+                          {% else %}parts {{ messages[0].content[0]['text'] }}{% endif %}";
+        assert_eq!(render(takes_both), "string Hi");
+        assert_eq!(render("{{ messages[0].content }}"), "Hi");
+        // fails either way, so it is given the string it was sent
+        let refuses = "{% if messages[0].content is string %}{{ raise_exception('string') }}\
+                       {% else %}{{ raise_exception('parts of text') }}{% endif %}{# .text #}";
+        let template = ChatTemplateValue(Either::Left(refuses.to_string()));
+        let error = apply_chat_template_to(
+            vec![user_text_message("Hi")],
+            true,
+            None,
+            None,
+            &template,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("string"), "{error:#}");
     }
 
     #[test]

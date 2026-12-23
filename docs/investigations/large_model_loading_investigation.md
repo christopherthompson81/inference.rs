@@ -415,3 +415,20 @@ every model's prompt is encoded as one string, in which added tokens match anywh
 The tiny K3 vision model refused the longer prompt, 524 byte tokens, so its window went from 512 to 1024.
 
 Implication: the formats are right for text that spells no marker. The refusals are request errors with the reason.
+
+## Run 64 - 2026-12-23 09:12
+
+Question: MiniMax-Text-01 and M1 read `message['content'][0]['text']`. Which rule tells such templates apart, without
+changing what others get?
+
+Command: the templates kept here and in llama.cpp (132 files) rendered in jinja2 with a user's text as a
+string and as one part.
+
+Finding: transformers passes on what the client sent, and vLLM decides by the template's syntax tree: a loop over
+`message.content` means parts. Many templates loop over it only when it is not a string, so that rule would change
+their input. Rendering tells directly: three templates lose or refuse the string and render the parts, M1's, the
+Idefics 3 one in `chat_templates/`, which dropped every text-only message, and a test's own. The 122 that render the
+string keep it, and 7 render neither.
+
+Implication: a template that mentions a part's text is tried with a string, and gets lists only when the string is lost
+and the list is not.

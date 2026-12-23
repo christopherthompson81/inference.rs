@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use crate::minimax_01_tiny::{M1_ALPHA, PARTIAL_ROTARY_DIM, build_tiny_minimax_01};
 use crate::tiny_harness::{convert_hf_to_gguf_tempdir, load_gguf_cpu, load_hf_cpu};
 
 const GOLDENS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/prompt_goldens");
@@ -201,4 +202,22 @@ async fn deepseek_v4_prompts_match_the_encoder_of_each_release() -> anyhow::Resu
         assert_matches(&model, name).await?;
     }
     Ok(())
+}
+
+const MINIMAX_M1_MARKERS: [&str; 3] = [
+    "<begin_of_document>",
+    "<beginning_of_sentence>",
+    "<end_of_sentence>",
+];
+
+// M1's published template reads every content as a list of parts; clients send strings
+#[tokio::test]
+async fn minimax_m1_template_renders_string_contents() -> anyhow::Result<()> {
+    let dir = build_tiny_minimax_01(0, true, PARTIAL_ROTARY_DIM, M1_ALPHA)?;
+    publish_without_template(dir.path(), &MINIMAX_M1_MARKERS)?;
+    std::fs::copy(
+        format!("{GOLDENS}/minimax_m1.jinja"),
+        dir.path().join(TEMPLATE_FILE),
+    )?;
+    assert_matches(&load_hf_cpu(dir.path(), false).await?, "minimax_m1").await
 }

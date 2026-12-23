@@ -133,7 +133,8 @@ Templates are Jinja with Hugging Face conventions, rendered by minijinja with Py
 
 Variables available at render time:
 
-- `messages`: the chat message list.
+- `messages`: the chat message list. A message's `content` is a string, or a list of parts when it has media. A template
+  that only reads parts (`message['content'][0]['text']`) gets every string as a list of one text part.
 - `add_generation_prompt`: true when building a prompt for generation.
 - `bos_token`, `eos_token`, `unk_token`: model special tokens.
 - `date_string`: the current UTC date as a preformatted string (`DD, Month, YYYY`, e.g. `13, June, 2026`).
