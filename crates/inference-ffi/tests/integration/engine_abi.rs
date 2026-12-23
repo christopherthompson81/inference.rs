@@ -2258,3 +2258,47 @@ fn a_download_of_cached_files_reports_them_and_ends_done() {
     };
     assert_eq!(status, INFERENCE_ERR_INVALID_REQUEST);
 }
+
+#[test]
+fn tools_reach_the_template_as_the_client_sent_them() {
+    let dir = support::tiny_checkpoint().unwrap();
+    // refuses the request with the tools it would have written, so the error carries the prompt's text
+    let template = dir.path().join("refusing.jinja");
+    std::fs::write(
+        &template,
+        "{% if tools %}{{ raise_exception(tools | tojson) }}{% endif %}",
+    )
+    .unwrap();
+    let mut spec: Value = serde_json::from_str(&spec(dir.path())).unwrap();
+    spec["runtime"]["chat_template"] = json!(template);
+    let (status, engine) = load(&spec.to_string());
+    assert_eq!(status, INFERENCE_OK, "{}", last_error());
+
+    let tools = concat!(
+        r#"[{"function": {"parameters": {"required": ["zone"], "properties": {"zone": {"type": "string"}, "#,
+        r#""area": {"examples": [1.0, 2], "type": "number"}}, "type": "object"}, "returns": {"type": "string"}, "#,
+        r#""name": "find_place"}, "cache_control": {"type": "ephemeral"}, "type": "function"}]"#
+    );
+    let request = format!(
+        r#"{{"model": "default", "messages": [{{"role": "user", "content": "hi"}}], "tools": {tools}}}"#
+    );
+    let refusal = || {
+        let error: Value = serde_json::from_str(&last_error()).unwrap();
+        error["error"]["message"].as_str().unwrap().to_string()
+    };
+    let (status, _) = chat(engine, &request);
+    assert_ne!(status, INFERENCE_OK);
+    assert!(refusal().contains(tools), "{}", refusal());
+    let mut response = null_mut();
+    let status = unsafe {
+        inference_tokenize_chat(
+            engine,
+            request.as_ptr().cast(),
+            request.len(),
+            &mut response,
+        )
+    };
+    assert_ne!(status, INFERENCE_OK);
+    assert!(refusal().contains(tools), "{}", refusal());
+    unsafe { inference_engine_free(engine) };
+}

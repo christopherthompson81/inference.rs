@@ -1,6 +1,4 @@
-use crate::tools::{
-    Function, Tool, ToolCallback, ToolCallbackKind, ToolCallbackWithTool, ToolType,
-};
+use crate::tools::{Function, Tool, ToolCallback, ToolCallbackKind, ToolCallbackWithTool};
 use crate::transport::{HttpTransport, McpTransport, ProcessTransport, WebSocketTransport};
 use crate::types::McpToolResult;
 use crate::{McpClientConfig, McpServerConfig, McpServerSource, McpToolInfo};
@@ -477,23 +475,7 @@ impl McpClient {
                     .map_err(|_| anyhow::anyhow!("Tool call thread panicked"))?
                 });
 
-                // MCP tools always provide an inputSchema, so we can always enable strict mode and let constrained decoding enforce it.
-                let parameters = Self::convert_mcp_schema_to_parameters(&tool.input_schema);
-                let function_def = Function {
-                    name: tool_name.clone(),
-                    description: tool.description.clone(),
-                    strict: if parameters.is_some() {
-                        Some(true)
-                    } else {
-                        None
-                    },
-                    parameters,
-                };
-
-                let tool_def = Tool {
-                    tp: ToolType::Function,
-                    function: function_def,
-                };
+                let tool_def = Self::tool_definition(&tool_name, &tool);
 
                 // Store in both collections for backward compatibility
                 self.tool_callbacks
@@ -512,40 +494,19 @@ impl McpClient {
         Ok(())
     }
 
-    /// Convert MCP tool input schema to Tool parameters format
-    fn convert_mcp_schema_to_parameters(
-        schema: &serde_json::Value,
-    ) -> Option<HashMap<String, serde_json::Value>> {
-        // MCP tools can have various schema formats, we'll try to convert common ones
-        match schema {
-            serde_json::Value::Object(obj) => {
-                let mut params = HashMap::new();
-
-                // If it's a JSON schema object, extract properties
-                if let Some(properties) = obj.get("properties") {
-                    if let serde_json::Value::Object(props) = properties {
-                        for (key, value) in props {
-                            params.insert(key.clone(), value.clone());
-                        }
-                    }
-                } else {
-                    // If it's just a direct object, use it as-is
-                    for (key, value) in obj {
-                        params.insert(key.clone(), value.clone());
-                    }
-                }
-
-                if params.is_empty() {
-                    None
-                } else {
-                    Some(params)
-                }
-            }
-            _ => {
-                // For non-object schemas, we can't easily convert to parameters
-                None
-            }
-        }
+    /// The definition a model is offered for `tool`: its input schema as the server wrote it, enforced on the arguments
+    /// where it names any.
+    fn tool_definition(name: &str, tool: &McpToolInfo) -> Tool {
+        let parameters = tool.input_schema.as_object().cloned();
+        Tool::from(Function {
+            name: name.to_string(),
+            description: tool.description.clone(),
+            enforce_parameters: parameters
+                .as_ref()
+                .is_some_and(|schema| schema.contains_key("properties")),
+            parameters,
+            ..Default::default()
+        })
     }
 
     /// Remove tools associated with a specific server
@@ -631,24 +592,7 @@ impl McpClient {
                 .map_err(|_| anyhow::anyhow!("Tool call thread panicked"))?
             });
 
-            // Convert MCP tool schema to Tool definition.
-            // Auto-enable strict mode when a schema is available.
-            let parameters = Self::convert_mcp_schema_to_parameters(&tool.input_schema);
-            let function_def = Function {
-                name: tool_name.clone(),
-                description: tool.description.clone(),
-                strict: if parameters.is_some() {
-                    Some(true)
-                } else {
-                    None
-                },
-                parameters,
-            };
-
-            let tool_def = Tool {
-                tp: ToolType::Function,
-                function: function_def,
-            };
+            let tool_def = Self::tool_definition(&tool_name, &tool);
 
             // Store in both collections for backward compatibility
             self.tool_callbacks
@@ -1377,5 +1321,37 @@ impl McpServerConnection for WebSocketMcpConnection {
 
     async fn close(&self) -> Result<()> {
         self.transport.close().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_servers_input_schema_reaches_the_definition_whole() {
+        let schema = concat!(
+            r##"{"type":"object","required":["zone"],"properties":{"zone":{"$ref":"#/$defs/Zone"},"##,
+            r##""area":{"type":"number"}},"$defs":{"Zone":{"type":"string"}}}"##
+        );
+        let mut info = McpToolInfo {
+            name: "find_place".to_string(),
+            description: Some("Finds a place.".to_string()),
+            input_schema: serde_json::from_str(schema).unwrap(),
+            server_id: "local".to_string(),
+            server_name: "local".to_string(),
+        };
+        let tool = McpClient::tool_definition("local_find_place", &info);
+        assert_eq!(
+            serde_json::to_string(&tool).unwrap(),
+            format!(
+                r#"{{"type":"function","function":{{"name":"local_find_place","description":"Finds a place.","parameters":{schema}}}}}"#
+            )
+        );
+        assert!(tool.function.is_strict());
+
+        // a schema that names no properties would allow no arguments
+        info.input_schema = serde_json::json!({"type": "object"});
+        assert!(!McpClient::tool_definition("f", &info).function.is_strict());
     }
 }

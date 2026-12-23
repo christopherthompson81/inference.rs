@@ -7,6 +7,7 @@
 
 use std::{
     borrow::Cow,
+    fmt,
     ops::Range,
     sync::{Arc, LazyLock},
 };
@@ -21,6 +22,7 @@ use regex::Regex;
 
 use crate::{
     chat_template::{capitalize_filter, python_method},
+    python_format::{python_text, write_python_list, write_python_map},
     request::MessageContent,
     template_source::{IN_FILTER, ITEM_FILTER, MAP_FILTER, PLAIN_FILTER},
 };
@@ -64,7 +66,7 @@ fn mark_char(c: char) -> char {
     }
 }
 
-fn unmark_char(c: char) -> char {
+pub(crate) fn unmark_char(c: char) -> char {
     (c as u32)
         .checked_sub(MARK_PLANE)
         .and_then(char::from_u32)
@@ -200,9 +202,15 @@ pub(crate) fn text_ranges(prompt: &str, marked: &str) -> Option<Vec<Range<usize>
     others.next().is_none().then_some(ranges)
 }
 
-/// A JSON object of the conversation: its keys come out marked and are found by their original spelling.
+/// A JSON object of the conversation: its keys come out as `written` spells them and are found by their original
+/// spelling.
 #[derive(Debug)]
-struct TextMap(IndexMap<String, Value>);
+struct TextMap {
+    entries: IndexMap<String, Value>,
+    written: fn(&str) -> String,
+    /// Whether it prints as Python prints it, which the tools do; the messages keep minijinja's form.
+    as_python: bool,
+}
 
 impl Object for TextMap {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
@@ -211,19 +219,63 @@ impl Object for TextMap {
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         let key = key.as_str()?;
-        self.0
+        self.entries
             .get(key)
-            .or_else(|| self.0.get(unmark(key).as_ref()))
+            .or_else(|| self.entries.get(unmark(key).as_ref()))
             .cloned()
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
-        Enumerator::Values(self.0.keys().map(|key| Value::from(mark(key))).collect())
+        let keys = self.entries.keys();
+        Enumerator::Values(keys.map(|key| Value::from((self.written)(key))).collect())
+    }
+
+    // an entry named `items` is not the method, which Jinja2 looks for first
+    fn call_method(self: &Arc<Self>, _: &State, _: &str, _: &[Value]) -> Result<Value, Error> {
+        Err(Error::from(ErrorKind::UnknownMethod))
+    }
+
+    fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let entries = self
+            .entries
+            .iter()
+            .map(|(key, value)| (Value::from((self.written)(key)), value));
+        if self.as_python {
+            write_python_map(f, entries)
+        } else {
+            f.debug_map().entries(entries).finish()
+        }
+    }
+}
+
+/// A JSON array of a tool, which prints as Python prints it.
+#[derive(Debug)]
+struct ToolList(Vec<Value>);
+
+impl Object for ToolList {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Seq
+    }
+
+    fn get_value(self: &Arc<Self>, index: &Value) -> Option<Value> {
+        self.0.get(index.as_usize()?).cloned()
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::Seq(self.0.len())
+    }
+
+    fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_python_list(f, &self.0)
     }
 }
 
 pub(crate) fn marked_map(entries: impl IntoIterator<Item = (String, Value)>) -> Value {
-    Value::from_object(TextMap(entries.into_iter().collect()))
+    Value::from_object(TextMap {
+        entries: entries.into_iter().collect(),
+        written: mark,
+        as_python: false,
+    })
 }
 
 pub(crate) fn marked_json(value: &serde_json::Value) -> Value {
@@ -235,6 +287,32 @@ pub(crate) fn marked_json(value: &serde_json::Value) -> Value {
                 .iter()
                 .map(|(key, value)| (key.clone(), marked_json(value))),
         ),
+        other => Value::from_serialize(other),
+    }
+}
+
+pub(crate) fn plain_tool(value: &serde_json::Value) -> Value {
+    tool_value(value, str::to_string)
+}
+
+pub(crate) fn marked_tool(value: &serde_json::Value) -> Value {
+    tool_value(value, mark)
+}
+
+fn tool_value(value: &serde_json::Value, written: fn(&str) -> String) -> Value {
+    match value {
+        serde_json::Value::String(text) => Value::from(written(text)),
+        serde_json::Value::Array(items) => Value::from_object(ToolList(
+            items.iter().map(|item| tool_value(item, written)).collect(),
+        )),
+        serde_json::Value::Object(object) => Value::from_object(TextMap {
+            entries: object
+                .iter()
+                .map(|(key, value)| (key.clone(), tool_value(value, written)))
+                .collect(),
+            written,
+            as_python: true,
+        }),
         other => Value::from_serialize(other),
     }
 }
@@ -599,10 +677,14 @@ pub(crate) fn read_marked_text(env: &mut Environment<'_>) {
         env.add_filter(
             name,
             move |state: &State, value: Value, args: Rest<Value>| {
-                let text = value.to_string();
+                let printed = if name == "trim" {
+                    python_text(&value)
+                } else {
+                    value.to_string().into()
+                };
                 let text = match value.as_str() {
                     Some(text) => text.into(),
-                    None => restore_escaped_marks(&text),
+                    None => restore_escaped_marks(&printed),
                 };
                 on_text(&text, name, &args, |text, args| {
                     string_filter(state, name, text, args)

@@ -40,7 +40,7 @@ pub(crate) fn build_json_format_grammar(
 /// variants so that each strict tool's `parameters` JSON schema is enforced
 /// on its arguments via llguidance constrained decoding.
 fn json_body_schema(tools: &[Tool], args_key: &str, is_array: bool) -> Value {
-    let any_strict = tools.iter().any(|t| t.function.strict == Some(true));
+    let any_strict = tools.iter().any(|t| t.function.is_strict());
 
     let single_call = if any_strict {
         // Per-tool variants: each tool gets its own schema branch,
@@ -141,10 +141,11 @@ impl ReplyGrammar {
     }
 
     pub(crate) fn json(&mut self, schema: Value) -> String {
-        let known = self
-            .schemas
-            .iter()
-            .position(|known| known.json_schema.as_ref() == Some(&schema));
+        // by its text: equal objects may differ in the order of their properties, in which arguments are written
+        let text = schema.to_string();
+        let known = self.schemas.iter().position(|known| {
+            known.json_schema.as_ref().map(Value::to_string).as_ref() == Some(&text)
+        });
         let index = known.unwrap_or_else(|| {
             self.schemas.push(GrammarWithLexer {
                 name: Some(format!("json_{}", self.schemas.len())),
@@ -298,29 +299,31 @@ pub(crate) fn lark_tool_name_alternatives(tools: &[Tool]) -> String {
 mod tests {
     use super::super::parsers;
     use crate::Tool;
-    use inference_mcp::{Function, ToolType};
+    use inference_mcp::Function;
 
     fn sample_tools() -> Vec<Tool> {
         vec![
-            Tool {
-                tp: ToolType::Function,
-                function: Function {
-                    name: "get_weather".to_string(),
-                    description: Some("Get weather".to_string()),
-                    parameters: None,
-                    strict: None,
-                },
-            },
-            Tool {
-                tp: ToolType::Function,
-                function: Function {
-                    name: "search".to_string(),
-                    description: Some("Search".to_string()),
-                    parameters: None,
-                    strict: None,
-                },
-            },
+            Tool::from(Function {
+                name: "get_weather".to_string(),
+                description: Some("Get weather".to_string()),
+                ..Default::default()
+            }),
+            Tool::from(Function {
+                name: "search".to_string(),
+                description: Some("Search".to_string()),
+                ..Default::default()
+            }),
         ]
+    }
+
+    #[test]
+    fn schemas_that_differ_in_property_order_keep_their_own_rules() {
+        let mut grammar = super::ReplyGrammar::default();
+        let [first, reversed] = [r#"{"zone":{},"area":{}}"#, r#"{"area":{},"zone":{}}"#]
+            .map(|schema| serde_json::from_str::<serde_json::Value>(schema).unwrap());
+        assert_eq!(grammar.json(first.clone()), "@json_0");
+        assert_eq!(grammar.json(reversed), "@json_1");
+        assert_eq!(grammar.json(first), "@json_0");
     }
 
     fn tool_control_token_trie() -> toktrie::TokTrie {
@@ -575,24 +578,18 @@ mod tests {
         }))
         .unwrap();
         vec![
-            Tool {
-                tp: ToolType::Function,
-                function: Function {
-                    name: "get_weather".to_string(),
-                    description: Some("Get weather".to_string()),
-                    parameters: Some(params),
-                    strict: Some(true),
-                },
-            },
-            Tool {
-                tp: ToolType::Function,
-                function: Function {
-                    name: "search".to_string(),
-                    description: Some("Search".to_string()),
-                    parameters: None,
-                    strict: None,
-                },
-            },
+            Tool::from(Function {
+                name: "get_weather".to_string(),
+                description: Some("Get weather".to_string()),
+                parameters: Some(params),
+                strict: Some(true),
+                ..Default::default()
+            }),
+            Tool::from(Function {
+                name: "search".to_string(),
+                description: Some("Search".to_string()),
+                ..Default::default()
+            }),
         ]
     }
 
@@ -678,15 +675,11 @@ mod tests {
 
     #[test]
     fn strict_true_no_parameters_falls_back() {
-        let tools = vec![Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "no_params".to_string(),
-                description: None,
-                parameters: None,
-                strict: Some(true),
-            },
-        }];
+        let tools = vec![Tool::from(Function {
+            name: "no_params".to_string(),
+            strict: Some(true),
+            ..Default::default()
+        })];
         let grm = parsers::build_tool_call_grammar("<tool_call>", &tools).expect("should match");
         let schema = grm.grammars[1].json_schema.as_ref().unwrap();
         // Should have anyOf with one variant falling back to generic object.

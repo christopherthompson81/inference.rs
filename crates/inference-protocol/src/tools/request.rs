@@ -2,6 +2,7 @@ use inference_mcp::Tool;
 use inference_mcp::ToolType;
 
 #[derive(Clone, Debug, inference_json::FromJson, serde::Serialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum ToolChoice {
     #[serde(rename = "none")]
     /// Disallow selection of tools.

@@ -1,7 +1,6 @@
-use inference_mcp::{Function, Tool, ToolType};
+use inference_mcp::{Function, Tool};
 use inference_sandbox::{EffectiveProtection, NetworkMode};
 use serde_json::json;
-use std::collections::HashMap;
 
 use crate::InputModality;
 
@@ -92,7 +91,7 @@ If you already created a file in an earlier shell call and it was not surfaced, 
         surface_outputs = SURFACE_OUTPUTS_TOOL_NAME,
     );
 
-    let parameters: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "commands": {
@@ -130,19 +129,17 @@ If you already created a file in an earlier shell call and it was not surfaced, 
     }))
     .unwrap();
 
-    Tool {
-        tp: ToolType::Function,
-        function: Function {
-            description: Some(description),
-            name: SHELL_TOOL_NAME.to_string(),
-            parameters: Some(parameters),
-            strict: Some(true),
-        },
-    }
+    Tool::from(Function {
+        description: Some(description),
+        name: SHELL_TOOL_NAME.to_string(),
+        parameters: Some(parameters),
+        enforce_parameters: true,
+        ..Default::default()
+    })
 }
 
 pub fn build_surface_outputs_tool() -> Tool {
-    let parameters: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "outputs": {
@@ -165,24 +162,22 @@ pub fn build_surface_outputs_tool() -> Tool {
     }))
     .unwrap();
 
-    Tool {
-        tp: ToolType::Function,
-        function: Function {
-            description: Some(
-                "Surface files that were already created in the shell session working directory. \
+    Tool::from(Function {
+        description: Some(
+            "Surface files that were already created in the shell session working directory. \
                  This tool does not run commands and does not create files; it copies the listed \
                  paths into inference.rs's FileStore so the user/API can download them. Call this \
                  before the final answer whenever a shell workflow generated deliverables such \
                  as .pptx, .pdf, .html, images, archives, CSVs, or reports and they were not \
                  already listed in a shell call's top-level outputs field. Paths must be relative \
                  to the shell working directory, not absolute paths."
-                    .to_string(),
-            ),
-            name: SURFACE_OUTPUTS_TOOL_NAME.to_string(),
-            parameters: Some(parameters),
-            strict: Some(true),
-        },
-    }
+                .to_string(),
+        ),
+        name: SURFACE_OUTPUTS_TOOL_NAME.to_string(),
+        parameters: Some(parameters),
+        enforce_parameters: true,
+        ..Default::default()
+    })
 }
 
 pub fn build_execute_python_tool(
@@ -290,7 +285,7 @@ After execution, the result's `files` array has one entry per surfaced file with
         fs_note = sandbox_fs_note(effective.fs_isolated),
     );
 
-    let parameters: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "code": {
@@ -316,19 +311,17 @@ After execution, the result's `files` array has one entry per surfaced file with
     }))
     .unwrap();
 
-    Tool {
-        tp: ToolType::Function,
-        function: Function {
-            description: Some(description),
-            name: EXECUTE_PYTHON_TOOL_NAME.to_string(),
-            parameters: Some(parameters),
-            strict: Some(true),
-        },
-    }
+    Tool::from(Function {
+        description: Some(description),
+        name: EXECUTE_PYTHON_TOOL_NAME.to_string(),
+        parameters: Some(parameters),
+        enforce_parameters: true,
+        ..Default::default()
+    })
 }
 
 pub fn build_read_file_tool() -> Tool {
-    let parameters: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "file_id": {
@@ -351,71 +344,64 @@ pub fn build_read_file_tool() -> Tool {
     }))
     .unwrap();
 
-    Tool {
-        tp: ToolType::Function,
-        function: Function {
-            description: Some(
-                "Read a slice of a text file from inference.rs's internal file store by file id. \
+    Tool::from(Function {
+        description: Some(
+            "Read a slice of a text file from inference.rs's internal file store by file id. \
                  Use this for uploaded input files or prior tool results when the inline preview \
                  is truncated. This tool does not read shell filesystem paths; use shell/code \
                  tools for mounted paths like ./input.txt. Returns the requested character range \
                  as text, capped at 65536 characters per call (paginate via start/end if the file \
                  is larger). Binary files (images, videos, archives) cannot be read with this \
                  tool; refer to them by id when discussing with the user."
-                    .to_string(),
-            ),
-            name: READ_FILE_TOOL_NAME.to_string(),
-            parameters: Some(parameters),
-            strict: Some(true),
-        },
-    }
+                .to_string(),
+        ),
+        name: READ_FILE_TOOL_NAME.to_string(),
+        parameters: Some(parameters),
+        enforce_parameters: true,
+        ..Default::default()
+    })
 }
 
 pub fn build_list_files_tool() -> Tool {
-    let parameters: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {},
         "additionalProperties": false
     }))
     .unwrap();
 
-    Tool {
-        tp: ToolType::Function,
-        function: Function {
-            description: Some(
-                "List all files available in this session, including uploaded input files and \
+    Tool::from(Function {
+        description: Some(
+            "List all files available in this session, including uploaded input files and \
                  files produced by tools. Useful when you need to reference a file-store file but \
                  don't remember its id. Returns each file's id, name, format, size, source, and \
                  purpose. These ids are for inference_read_file and API/file-store references, not \
                  shell filesystem paths. Files are ordered oldest first."
-                    .to_string(),
-            ),
-            name: LIST_FILES_TOOL_NAME.to_string(),
-            parameters: Some(parameters),
-            strict: Some(true),
-        },
-    }
+                .to_string(),
+        ),
+        name: LIST_FILES_TOOL_NAME.to_string(),
+        parameters: Some(parameters),
+        enforce_parameters: true,
+        ..Default::default()
+    })
 }
 
 pub fn build_reset_session_tool() -> Tool {
-    let parameters: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {},
         "additionalProperties": false
     }))
     .unwrap();
 
-    Tool {
-        tp: ToolType::Function,
-        function: Function {
-            description: Some(
-                "Reset the Python execution session. Clears all variables, imports, and state \
+    Tool::from(Function {
+        description: Some(
+            "Reset the Python execution session. Clears all variables, imports, and state \
                  while keeping the session alive. Use this when you need a clean environment."
-                    .to_string(),
-            ),
-            name: RESET_SESSION_TOOL_NAME.to_string(),
-            parameters: Some(parameters),
-            strict: None,
-        },
-    }
+                .to_string(),
+        ),
+        name: RESET_SESSION_TOOL_NAME.to_string(),
+        parameters: Some(parameters),
+        ..Default::default()
+    })
 }

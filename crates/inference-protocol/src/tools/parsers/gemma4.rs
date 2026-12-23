@@ -30,7 +30,7 @@ impl ToolFormatParser for Gemma4Parser {
     /// per-tool schema-constrained argument rules.  Otherwise falls back to
     /// the generic grammar that accepts any key-value pairs.
     fn tool_call_grammar(&self, tools: &[Tool], _text: &str) -> TopLevelGrammar {
-        let any_strict = tools.iter().any(|t| t.function.strict == Some(true));
+        let any_strict = tools.iter().any(|t| t.function.is_strict());
 
         let lark = if any_strict {
             let mut builder = GemmaLarkBuilder::new();
@@ -593,16 +593,11 @@ mod tests {
         // When no tools are strict, the grammar uses the non-branching
         // TOOL_NAME path.  This test guards the structural invariant
         // (single Lark grammar, no json_schema).
-        use inference_mcp::{Function, ToolType};
-        let tools = vec![crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "search".to_string(),
-                description: None,
-                parameters: None,
-                strict: None,
-            },
-        }];
+        use inference_mcp::Function;
+        let tools = vec![crate::Tool::from(Function {
+            name: "search".to_string(),
+            ..Default::default()
+        })];
         let grm = Gemma4Parser.tool_call_grammar(&tools, "");
         assert_eq!(grm.grammars.len(), 1);
         assert!(grm.grammars[0].json_schema.is_none());

@@ -1917,7 +1917,7 @@ pub async fn sample_sequence_with_first(
 
 #[cfg(test)]
 mod tests {
-    use inference_mcp::{Function, Tool, ToolType};
+    use inference_mcp::{Function, Tool};
     #[cfg(feature = "cuda")]
     use rand::RngCore;
     use rand::SeedableRng;
@@ -2045,15 +2045,11 @@ mod tests {
     }
 
     fn weather_tool() -> Tool {
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                description: Some("Get the current weather for a city.".to_string()),
-                name: "get_weather".to_string(),
-                parameters: None,
-                strict: None,
-            },
-        }
+        Tool::from(Function {
+            description: Some("Get the current weather for a city.".to_string()),
+            name: "get_weather".to_string(),
+            ..Default::default()
+        })
     }
 
     #[test]

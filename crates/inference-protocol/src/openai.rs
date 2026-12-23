@@ -691,30 +691,49 @@ pub enum OpenAiNamespaceEntry {
     Unsupported(Value),
 }
 
-#[derive(Clone, Debug, inference_json::FromJson, Serialize, ToSchema)]
+#[derive(Clone, Debug, inference_json::FromJson, ToSchema)]
 pub struct OpenAiResponsesFunctionTool {
     #[serde(rename = "type")]
     pub tp: OpenAiFunctionToolType,
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parameters: Option<HashMap<String, Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<HashMap<String, Value>>)]
+    pub parameters: Option<serde_json::Map<String, Value>>,
     pub strict: Option<bool>,
+    /// Other fields, and the place of the ones above, as in [`crate::Function::extra`].
+    #[json(layout)]
+    #[schema(ignore)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+impl Serialize for OpenAiResponsesFunctionTool {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let tp = serde_json::to_value(&self.tp).map_err(serde::ser::Error::custom)?;
+        inference_json::in_layout(
+            &self.extra,
+            vec![
+                ("type", Some(tp)),
+                ("name", Some(self.name.as_str().into())),
+                ("description", self.description.as_deref().map(Value::from)),
+                ("parameters", self.parameters.clone().map(Value::from)),
+                ("strict", self.strict.map(Value::from)),
+            ],
+        )
+        .serialize(serializer)
+    }
 }
 
 impl OpenAiResponsesFunctionTool {
-    fn into_core_tool(self) -> Tool {
-        Tool {
-            tp: ToolType::Function,
-            function: crate::Function {
-                description: self.description,
-                name: self.name,
-                parameters: self.parameters,
-                strict: self.strict,
-            },
-        }
+    fn into_core_tool(mut self) -> Tool {
+        self.extra.shift_remove("type");
+        Tool::from(crate::Function {
+            description: self.description,
+            name: self.name,
+            parameters: self.parameters,
+            strict: self.strict,
+            extra: self.extra,
+            ..Default::default()
+        })
     }
 }
 

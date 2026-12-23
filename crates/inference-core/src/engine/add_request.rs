@@ -1562,7 +1562,7 @@ fn final_message_start(tokens: &[u32], markers: TurnMarkers) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Function, Tool, ToolType};
+    use crate::{Function, Tool};
     use ahash::AHashMap;
     use indexmap::IndexMap;
     use inference_protocol::chat_template::{ChatTemplateValue, apply_chat_template_to};
@@ -1623,15 +1623,10 @@ mod tests {
     }
 
     fn tool() -> Tool {
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "get_weather".to_string(),
-                description: None,
-                parameters: None,
-                strict: None,
-            },
-        }
+        Tool::from(Function {
+            name: "get_weather".to_string(),
+            ..Default::default()
+        })
     }
 
     #[test]

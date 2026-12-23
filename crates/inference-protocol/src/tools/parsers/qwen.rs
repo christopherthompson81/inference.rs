@@ -311,10 +311,10 @@ qwen_xml_generic_param: "<parameter=" /[a-zA-Z_][a-zA-Z0-9_]*/ ">" "\n"? xml_par
 mod tests {
     use super::{QWEN_WRAPPER, QwenParser, SEED_WRAPPER};
     use crate::tools::parsers::{ToolFormatParser, specialize_tool_call_grammar};
-    use inference_mcp::{Function, ToolType};
+    use inference_mcp::Function;
     use serde_json::Value;
     use serde_json::json;
-    use std::collections::HashMap;
+
     use std::sync::Arc;
 
     fn qwen() -> QwenParser {
@@ -473,7 +473,7 @@ print(1 < 2)
 
     #[test]
     fn qwen_xml_grammar_requires_code_without_forcing_newline_before_close() {
-        let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+        let parameters: serde_json::Map<String, Value> = serde_json::from_value(json!({
             "type": "object",
             "properties": {
                 "code": { "type": "string" },
@@ -482,15 +482,12 @@ print(1 < 2)
             "required": ["code"]
         }))
         .unwrap();
-        let tool = crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "inference_execute_python".to_string(),
-                description: None,
-                parameters: Some(parameters),
-                strict: Some(true),
-            },
-        };
+        let tool = crate::Tool::from(Function {
+            name: "inference_execute_python".to_string(),
+            parameters: Some(parameters),
+            strict: Some(true),
+            ..Default::default()
+        });
 
         let grammar = qwen().tool_call_grammar(&[tool], "");
         let lark = grammar.grammars[0].lark_grammar.as_ref().unwrap();
@@ -512,15 +509,10 @@ print(1 < 2)
     // After the model wrote `<tool_call>`, the continuation grammar builds for either tokenizer and ends on its close
     #[test]
     fn continuation_grammar_fits_plain_and_special_wrappers() {
-        let tool = crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "get_weather".to_string(),
-                description: None,
-                parameters: None,
-                strict: None,
-            },
-        };
+        let tool = crate::Tool::from(Function {
+            name: "get_weather".to_string(),
+            ..Default::default()
+        });
         for (trie, close_is_special) in [
             (plain_wrapper_token_trie(), false),
             (wrapper_token_trie(), true),
@@ -556,15 +548,10 @@ print(1 < 2)
 
     #[test]
     fn required_grammar_uses_tokenizer_special_wrappers() {
-        let tool = crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "get_weather".to_string(),
-                description: None,
-                parameters: None,
-                strict: None,
-            },
-        };
+        let tool = crate::Tool::from(Function {
+            name: "get_weather".to_string(),
+            ..Default::default()
+        });
         let mut grammar = qwen().required_tool_call_grammar(&[tool]);
         let trie = wrapper_token_trie();
         let start_token = trie.get_special_token("<tool_call>").unwrap();
@@ -591,21 +578,17 @@ print(1 < 2)
 
     #[test]
     fn continuation_grammar_allows_eos_or_another_call_after_a_block() {
-        let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+        let parameters: serde_json::Map<String, Value> = serde_json::from_value(json!({
             "type": "object",
             "properties": { "city": { "type": "string" }, "days": { "type": "integer" } },
             "required": ["city"]
         }))
         .unwrap();
-        let tool = crate::Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "get_weather".to_string(),
-                description: None,
-                parameters: Some(parameters),
-                strict: None,
-            },
-        };
+        let tool = crate::Tool::from(Function {
+            name: "get_weather".to_string(),
+            parameters: Some(parameters),
+            ..Default::default()
+        });
         let mut grammar = qwen().tool_call_grammar(&[tool], "<tool_call>");
         let trie = wrapper_token_trie();
         specialize_tool_call_grammar(&mut grammar, &trie);

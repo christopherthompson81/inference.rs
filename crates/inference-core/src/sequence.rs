@@ -2557,7 +2557,7 @@ mod tests {
     use crate::tools::{
         ToolCallFormat, ToolCallState, ToolChoice, state::required_tool_call_deadline_tokens,
     };
-    use crate::{Function, Tool, ToolType};
+    use crate::{Function, Tool};
     use rand::RngCore;
     use tokio::sync::mpsc::channel;
 
@@ -3058,15 +3058,10 @@ mod tests {
     }
 
     fn weather_tool() -> Tool {
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                description: None,
-                name: "get_weather".to_string(),
-                parameters: None,
-                strict: None,
-            },
-        }
+        Tool::from(Function {
+            name: "get_weather".to_string(),
+            ..Default::default()
+        })
     }
 
     fn add_required_tool(seq: &mut Sequence) {

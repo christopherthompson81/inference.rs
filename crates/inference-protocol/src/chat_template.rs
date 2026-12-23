@@ -1,12 +1,12 @@
 //! Chat templates: rendering a conversation into a model's prompt text with its Jinja template.
 
-use std::{collections::HashMap, ops::Range};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use anyhow::Result;
 use either::Either;
 use indexmap::IndexMap;
 use minijinja::{
-    Environment, Error, ErrorKind, Value, context,
+    Environment, Error, ErrorKind, Value, context, filters,
     machinery::WhitespaceConfig,
     value::{Kwargs, Rest},
 };
@@ -15,10 +15,11 @@ use serde::Serialize;
 
 use crate::{
     Tool,
+    python_format::{PythonFormatter, python_formatter, python_string, python_text},
     request::{MessageContent, ReasoningEffort, resolve_reasoning_controls},
     template_source::for_marked_text,
     text_origin::{
-        TOKEN_BREAK, collect_strings, is_template_role, marked_json, marked_message,
+        TOKEN_BREAK, collect_strings, is_template_role, marked_message, marked_tool, plain_tool,
         read_marked_text, remove_breaks, take_engine_text, text_ranges, unmark,
     },
     tools::{
@@ -228,7 +229,22 @@ fn sorted_keys(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
+// Jinja2 takes an undefined value for an empty one
+fn items_filter(value: Value) -> Result<Value, Error> {
+    if value.is_undefined() {
+        return Ok(Value::from(Vec::<Value>::new()));
+    }
+    filters::items(&value)
+}
+
+fn length_filter(value: Value) -> Result<usize, Error> {
+    if value.is_undefined() {
+        return Ok(0);
+    }
+    filters::length(&value)
+}
+
+pub(crate) fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
     let value = if kwargs.get::<Option<bool>>("sort_keys")? == Some(true) {
         let json = serde_json::to_value(&value).map_err(|err| {
             Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
@@ -237,97 +253,21 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
     } else {
         value
     };
-    match kwargs.get::<usize>("indent") {
-        Ok(indent) => {
-            // Cap the indent: it feeds `b" ".repeat(indent)`, so an attacker-controlled template could request a huge allocation or capacity-overflow panic.
-            const MAX_INDENT: usize = 256;
-            if indent > MAX_INDENT {
-                return Err(Error::new(
-                    ErrorKind::InvalidOperation,
-                    format!("tojson `indent` of {indent} exceeds the maximum of {MAX_INDENT}"),
-                ));
-            }
-            let mut buf = Vec::new();
-            let repeat = b" ".repeat(indent);
-            let formatter = serde_json::ser::PrettyFormatter::with_indent(&repeat);
-            let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-            value.serialize(&mut ser).map_err(|err| {
-                Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
-            })?;
-            String::from_utf8(buf).map_err(|err| {
-                Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
-            })
-        }
-        _ => {
-            let formatter = PythonFormatter::from_kwargs(&kwargs)?;
-            let mut buf = Vec::new();
-            let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-            value.serialize(&mut ser).map_err(|err| {
-                Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
-            })?;
-            String::from_utf8(buf).map_err(|err| {
-                Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
-            })
-        }
-    }
-    .map_err(|err| {
-        Error::new(ErrorKind::InvalidOperation, "cannot serialize to JSON").with_source(err)
-    })
+    let mut json = Vec::new();
+    let formatter = PythonFormatter::from_kwargs(&kwargs)?;
+    value
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut json, formatter,
+        ))
+        .map_err(|err| {
+            Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
+        })?;
     // HF's tojson does not HTML-escape, so neither can we without changing the prompt
-    .map(Value::from_safe_string)
-}
-
-/// `json.dumps` without an indent: its `separators`, by default the ones HF templates were rendered with.
-struct PythonFormatter {
-    item: String,
-    key: String,
-}
-
-impl PythonFormatter {
-    fn from_kwargs(kwargs: &Kwargs) -> Result<Self, Error> {
-        let (item, key) = match kwargs.get::<Option<Vec<String>>>("separators")?.as_deref() {
-            None => (", ".to_string(), ": ".to_string()),
-            Some([item, key]) => (item.clone(), key.clone()),
-            Some(_) => {
-                return Err(Error::new(
-                    ErrorKind::InvalidOperation,
-                    "tojson `separators` takes an item and a key separator",
-                ));
-            }
-        };
-        Ok(Self { item, key })
-    }
-}
-
-impl serde_json::ser::Formatter for PythonFormatter {
-    fn begin_array_value<W: std::io::Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if !first {
-            writer.write_all(self.item.as_bytes())?;
-        }
-        Ok(())
-    }
-
-    fn begin_object_key<W: std::io::Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if !first {
-            writer.write_all(self.item.as_bytes())?;
-        }
-        Ok(())
-    }
-
-    fn begin_object_value<W: std::io::Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-    ) -> std::io::Result<()> {
-        writer.write_all(self.key.as_bytes())
-    }
+    String::from_utf8(json)
+        .map(Value::from_safe_string)
+        .map_err(|err| {
+            Error::new(ErrorKind::BadSerialization, "cannot serialize to JSON").with_source(err)
+        })
 }
 
 /// Turns Gemma 4's thinking on at the start of the system prompt, where its users are told to write it.
@@ -600,45 +540,6 @@ fn add_argument_literals(messages: &mut [IndexMap<String, MessageContent>]) {
     }
 }
 
-// Schema keys most templates were trained on come first; the rest is alphabetical so renders stay deterministic
-const TOOL_PARAMETER_KEY_ORDER: &[&str] =
-    &["type", "properties", "required", "additionalProperties"];
-
-fn tool_template_value(tool: &Tool) -> serde_json::Value {
-    let mut function = serde_json::Map::new();
-    function.insert(
-        "name".to_string(),
-        serde_json::Value::String(tool.function.name.clone()),
-    );
-    if let Some(description) = &tool.function.description {
-        function.insert(
-            "description".to_string(),
-            serde_json::Value::String(description.clone()),
-        );
-    }
-    if let Some(parameters) = &tool.function.parameters {
-        let mut keys = parameters.keys().collect::<Vec<_>>();
-        keys.sort_by_key(|key| {
-            (
-                TOOL_PARAMETER_KEY_ORDER
-                    .iter()
-                    .position(|known| known == key)
-                    .unwrap_or(TOOL_PARAMETER_KEY_ORDER.len()),
-                key.as_str(),
-            )
-        });
-        let ordered = keys
-            .into_iter()
-            .map(|key| (key.clone(), parameters[key].clone()))
-            .collect::<serde_json::Map<_, _>>();
-        function.insert("parameters".to_string(), serde_json::Value::Object(ordered));
-    }
-    if let Some(strict) = tool.function.strict {
-        function.insert("strict".to_string(), serde_json::Value::Bool(strict));
-    }
-    serde_json::json!({ "type": tool.tp, "function": function })
-}
-
 fn clear_assistant_tool_call_content(messages: &mut [IndexMap<String, MessageContent>]) {
     for message in messages.iter_mut() {
         let is_assistant = message
@@ -809,6 +710,15 @@ fn template_environment(now: chrono::DateTime<chrono::Local>) -> Environment<'st
     env.set_lstrip_blocks(WHITESPACE.lstrip_blocks);
     env.set_trim_blocks(WHITESPACE.trim_blocks);
     env.add_function("raise_exception", raise_exception);
+    env.set_formatter(python_formatter);
+    env.add_filter("string", python_string);
+    env.add_filter("trim", |value: Value, chars: Option<Cow<'_, str>>| {
+        filters::trim(python_text(&value), chars)
+    });
+    env.add_filter("items", items_filter);
+    for name in ["length", "count"] {
+        env.add_filter(name, length_filter);
+    }
     env.add_filter("tojson", tojson);
     env.add_filter("capitalize", capitalize_filter);
     env.add_filter("default", default_filter);
@@ -874,7 +784,7 @@ impl TemplateInputs {
                 marked_message(message, engine, |role| is_template_role(role, source))
             })
             .collect::<Value>();
-        let tools = self.tools.iter().map(marked_json).collect::<Value>();
+        let tools = self.tools.iter().map(marked_tool).collect::<Value>();
         let marked = env.render_str(&marked_source, self.context(messages, tools))?;
         Ok(text_ranges(rendered, &marked))
     }
@@ -1033,7 +943,11 @@ pub fn render_chat_template(
     if is_gemma4_template && let Some(think) = typed_gemma_think(&messages) {
         engine_texts[0].push(think);
     }
-    let mut tool_values = tools.iter().map(tool_template_value).collect::<Vec<_>>();
+    // as transformers passes them: what the client wrote, in its order
+    let mut tool_values = tools
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
     if resolved_template.contains(TOKEN_BREAK_NAME) {
         for value in messages.iter_mut().flat_map(|message| message.values_mut()) {
             match value {
@@ -1104,7 +1018,7 @@ pub fn render_chat_template(
         })
         .collect::<Vec<_>>();
     let plain_messages = Value::from_serialize(new_messages);
-    let plain_tools = Value::from_serialize(&tool_values);
+    let plain_tools = tool_values.iter().map(plain_tool).collect::<Value>();
     let builtin_tools = if tool_values.is_empty() {
         Value::UNDEFINED
     } else {
@@ -1213,7 +1127,7 @@ mod tests {
     };
     use crate::text_origin::set_engine_text;
     use crate::{
-        Function, Tool, ToolType,
+        Function, Tool,
         request::{DEFAULT_ENABLE_THINKING, MessageContent},
         tools::ToolCallFormat,
     };
@@ -1376,15 +1290,10 @@ mod tests {
     }
 
     fn tool(name: &str) -> Tool {
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: name.to_string(),
-                description: None,
-                parameters: None,
-                strict: None,
-            },
-        }
+        Tool::from(Function {
+            name: name.to_string(),
+            ..Default::default()
+        })
     }
 
     fn user_text_message(text: &str) -> IndexMap<String, MessageContent> {
@@ -1534,7 +1443,7 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        assert_eq!(rendered, "hi none true");
+        assert_eq!(rendered, "hi none True");
     }
 
     // as transformers renders it: no `date_string`, so Llama 3.x templates take their `strftime_now` branch
@@ -1585,15 +1494,10 @@ mod tests {
             ("name".to_string(), "default".to_string()),
             ("template".to_string(), "{{ messages }}".to_string()),
         ])]));
-        let tool = Tool {
-            tp: ToolType::Function,
-            function: Function {
-                name: "lookup".to_string(),
-                description: None,
-                parameters: None,
-                strict: None,
-            },
-        };
+        let tool = Tool::from(Function {
+            name: "lookup".to_string(),
+            ..Default::default()
+        });
         let error = apply_chat_template_to(
             vec![user_text_message("hello")],
             false,
@@ -1873,7 +1777,7 @@ mod tests {
             vec![],
         )
         .unwrap();
-        assert_eq!(rendered, "true:x:y:z");
+        assert_eq!(rendered, "True:x:y:z");
     }
 
     #[test]

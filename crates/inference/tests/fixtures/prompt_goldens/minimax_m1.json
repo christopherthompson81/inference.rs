@@ -180,5 +180,146 @@
    }
   ],
   "prompt": "<begin_of_document><beginning_of_sentence>system ai_setting=assistant\nPlan trips.<end_of_sentence>\n<beginning_of_sentence>system tool_setting=tools\nYou are provided with these tools:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"enum\": [1, 7]}}, \"required\": [\"place\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"list_trips\", \"description\": \"Saved trips \u2708\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filter\": {\"type\": \"object\"}}, \"required\": []}}}\n</tools>\n\nIf you need to call tools, please respond with <tool_calls></tool_calls> XML tags, and provide tool-name and json-object of arguments, following the format below:\n<tool_calls>\n{name: <tool-name-1>, arguments: <args-json-object-1>}\n...\n</tool_calls><end_of_sentence>\n<beginning_of_sentence>user name=user\nWeather in Oslo?<end_of_sentence>\n<beginning_of_sentence>ai name=assistant\n<end_of_sentence>\n<beginning_of_sentence>tool name=tools\ntool name: list_trips\ntool result: []\n\n<end_of_sentence>\n<beginning_of_sentence>tool name=tools\ntool name: get_weather\ntool result: {\"sky\": \"clear\"}\n\n<end_of_sentence>\n<beginning_of_sentence>ai name=assistant\n"
+ },
+ {
+  "name": "unusual tools",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant.\nAnswer in one line."
+   },
+   {
+    "role": "user",
+    "content": "Hello, who are you?"
+   }
+  ],
+  "tools": [
+   {
+    "function": {
+     "description": "Weather for a place, as \"now\" & <later>",
+     "strict": true,
+     "returns": {
+      "type": "object",
+      "properties": {
+       "sky": {
+        "type": "string"
+       },
+       "low": {
+        "type": "number"
+       }
+      }
+     },
+     "parameters": {
+      "required": [
+       "place",
+       "at"
+      ],
+      "$defs": {
+       "point": {
+        "type": "object",
+        "required": [
+         "lon",
+         "lat"
+        ],
+        "properties": {
+         "lon": {
+          "maximum": 180.0,
+          "type": "number"
+         },
+         "lat": {
+          "type": "number",
+          "minimum": -90.0
+         }
+        }
+       }
+      },
+      "properties": {
+       "place": {
+        "description": "City, \u00e9t\u00e9 \u2708 \ud83d\ude00",
+        "type": "string",
+        "examples": [
+         "Oslo",
+         "K\u00f8ge"
+        ]
+       },
+       "at": {
+        "$ref": "#/$defs/point"
+       },
+       "days": {
+        "enum": [
+         7,
+         1,
+         3
+        ],
+        "type": "integer",
+        "default": 1
+       },
+       "limit": {
+        "type": "number",
+        "default": 1.0,
+        "maximum": 1000.0,
+        "minimum": 1e-07,
+        "exclusiveMaximum": 2.5e+20
+       },
+       "flags": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "zeta": {
+          "type": "boolean",
+          "default": true
+         },
+         "Alpha": {
+          "items": {
+           "type": "string"
+          },
+          "type": "array"
+         }
+        }
+       },
+       "count": {
+        "type": "integer",
+        "description": "How many",
+        "minimum": 0
+       }
+      },
+      "additionalProperties": false,
+      "type": "object"
+     },
+     "name": "get_weather",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    },
+    "examples": [
+     {
+      "place": "Oslo"
+     }
+    ],
+    "type": "function"
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list_trips",
+     "description": "Saved trips",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "b": {
+        "type": "string"
+       },
+       "a": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "b"
+      ]
+     }
+    }
+   }
+  ],
+  "prompt": "<begin_of_document><beginning_of_sentence>system ai_setting=assistant\nYou are a careful assistant.\nAnswer in one line.<end_of_sentence>\n<beginning_of_sentence>system tool_setting=tools\nYou are provided with these tools:\n<tools>\n{\"function\": {\"description\": \"Weather for a place, as \\\"now\\\" & <later>\", \"strict\": true, \"returns\": {\"type\": \"object\", \"properties\": {\"sky\": {\"type\": \"string\"}, \"low\": {\"type\": \"number\"}}}, \"parameters\": {\"required\": [\"place\", \"at\"], \"$defs\": {\"point\": {\"type\": \"object\", \"required\": [\"lon\", \"lat\"], \"properties\": {\"lon\": {\"maximum\": 180.0, \"type\": \"number\"}, \"lat\": {\"type\": \"number\", \"minimum\": -90.0}}}}, \"properties\": {\"place\": {\"description\": \"City, \u00e9t\u00e9 \u2708 \ud83d\ude00\", \"type\": \"string\", \"examples\": [\"Oslo\", \"K\u00f8ge\"]}, \"at\": {\"$ref\": \"#/$defs/point\"}, \"days\": {\"enum\": [7, 1, 3], \"type\": \"integer\", \"default\": 1}, \"limit\": {\"type\": \"number\", \"default\": 1.0, \"maximum\": 1000.0, \"minimum\": 1e-07, \"exclusiveMaximum\": 2.5e+20}, \"flags\": {\"type\": \"object\", \"additionalProperties\": false, \"properties\": {\"zeta\": {\"type\": \"boolean\", \"default\": true}, \"Alpha\": {\"items\": {\"type\": \"string\"}, \"type\": \"array\"}}}, \"count\": {\"type\": \"integer\", \"description\": \"How many\", \"minimum\": 0}}, \"additionalProperties\": false, \"type\": \"object\"}, \"name\": \"get_weather\", \"cache_control\": {\"type\": \"ephemeral\"}}, \"examples\": [{\"place\": \"Oslo\"}], \"type\": \"function\"}\n{\"type\": \"function\", \"function\": {\"name\": \"list_trips\", \"description\": \"Saved trips\", \"parameters\": {\"type\": \"object\", \"properties\": {\"b\": {\"type\": \"string\"}, \"a\": {\"type\": \"string\"}}, \"required\": [\"b\"]}}}\n</tools>\n\nIf you need to call tools, please respond with <tool_calls></tool_calls> XML tags, and provide tool-name and json-object of arguments, following the format below:\n<tool_calls>\n{name: <tool-name-1>, arguments: <args-json-object-1>}\n...\n</tool_calls><end_of_sentence>\n<beginning_of_sentence>user name=user\nHello, who are you?<end_of_sentence>\n<beginning_of_sentence>ai name=assistant\n"
  }
 ]

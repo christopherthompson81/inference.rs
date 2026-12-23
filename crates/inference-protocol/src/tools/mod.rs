@@ -427,19 +427,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Function, Tool, ToolType};
+    use crate::{Function, Tool};
     use serde_json::json;
 
     fn test_tool(name: &str) -> Tool {
-        Tool {
-            tp: ToolType::Function,
-            function: Function {
-                description: None,
-                name: name.to_string(),
-                parameters: None,
-                strict: None,
-            },
-        }
+        Tool::from(Function {
+            name: name.to_string(),
+            ..Default::default()
+        })
     }
 
     #[test]

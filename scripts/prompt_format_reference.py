@@ -14,6 +14,10 @@ Each argument is a directory with that repository's small files, and `prompts` i
   --deepseek-v4-later encoding/ of the later ones (V4-Flash-0731, V4-Pro-0813, V4-Flash-Vision-Exp), tokenizer.json
   --minimax-m1        tokenizer.json, tokenizer_config.json, which holds the template
 
+--tool-definitions renders tool lists with unusual definitions through every chat template of the repository, as
+transformers' `apply_chat_template` does, into the golden of crates/inference-core/src/pipeline/tool_prompt_tests.rs.
+With --templates DIR it renders the `.jinja` files of DIR (published ones, say) into the file --output names instead.
+
 Read an encoder before running this: it imports them.
 """
 
@@ -28,6 +32,7 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
 GOLDENS = ROOT / "crates/inference/tests/fixtures/prompt_goldens"
+TOOL_PROMPTS = ROOT / "crates/inference-core/src/pipeline/tool_prompt_goldens.json"
 IMAGE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
 
@@ -78,6 +83,45 @@ def reply(text, reasoning=None, calls=()):
         ]
     return message
 
+
+# As a client sends it: keys in an unusual order, fields that OpenAI's schema lacks, and numbers and escapes spelled in
+# more than one way.
+UNUSUAL_TOOLS = r"""[
+  {"function": {
+     "description": "Weather for a place, as \"now\" & <later>",
+     "strict": true,
+     "returns": {"type": "object", "properties": {"sky": {"type": "string"}, "low": {"type": "number"}}},
+     "parameters": {
+       "required": ["place", "at"],
+       "$defs": {"point": {"type": "object", "required": ["lon", "lat"], "properties": {
+         "lon": {"maximum": 180.0, "type": "number"}, "lat": {"type": "number", "minimum": -90.0}}}},
+       "properties": {
+         "place": {"description": "City, \u00e9t\u00e9 AS_IS", "type": "string", "examples": ["Oslo", "KOGE"]},
+         "at": {"$ref": "#/$defs/point"},
+         "days": {"enum": [7, 1, 3], "type": "integer", "default": 1},
+         "limit": {"type": "number", "default": 1.0, "maximum": 1e3, "minimum": 1e-7, "exclusiveMaximum": 2.5E+20},
+         "flags": {"type": "object", "additionalProperties": false, "properties": {
+           "zeta": {"type": "boolean", "default": true}, "Alpha": {"items": {"type": "string"}, "type": "array"}}},
+         "count": {"type": "integer", "description": "How many", "minimum": 0}
+       },
+       "additionalProperties": false,
+       "type": "object"
+     },
+     "name": "get_weather",
+     "cache_control": {"type": "ephemeral"}
+   },
+   "examples": [{"place": "Oslo"}],
+   "type": "function"},
+  {"type": "function", "function": {"name": "list_trips", "description": "Saved trips",
+    "parameters": {"type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "string"}}, "required": ["b"]}}}
+]""".replace("AS_IS", "\u2708 \U0001f600").replace("KOGE", "K\u00f8ge")
+SPARSE_TOOLS = r"""[
+  {"type": "function", "function": {"parameters": {"properties": {}, "type": "object"}, "description": "", "name": "ping"}},
+  {"type": "function", "function": {"name": "now", "description": "The time", "parameters": {}, "strict": false}}
+]"""
+NULL_TOOLS = r"""[
+  {"type": "function", "function": {"name": "ping", "strict": null, "description": null, "parameters": null}}
+]"""
 
 WEATHER = ("call_a", "get_weather", '{"place": "Oslo", "days": 7}')
 TRIPS = (
@@ -164,6 +208,14 @@ def shared_cases():
                 tools=TOOLS,
             ),
         ]
+    cases += [
+        case(name, [system("Be kind."), user("Hi")], tools=json.loads(tools))
+        for name, tools in [
+            ("unusual tools", UNUSUAL_TOOLS),
+            ("sparse tools", SPARSE_TOOLS),
+            ("null fields in a tool", NULL_TOOLS),
+        ]
+    ]
     return cases + [
         case("no arguments", [*no_arguments, result("call_c", "done")], tools=TOOLS),
         case(
@@ -489,11 +541,80 @@ def minimax_m1(directory):
         case("history", CHAT),
         case("tools", CHAT[:2], tools=TOOLS),
         case("results", ANSWERED, tools=TOOLS),
+        case("unusual tools", CHAT[:2], tools=json.loads(UNUSUAL_TOOLS)),
     ]
     record(cases, encode)
     markers = ["<begin_of_document>", "<beginning_of_sentence>", "<end_of_sentence>"]
     check_tokenizer("minimax_m1", directory, markers)
     return cases
+
+
+def tool_definitions(templates, output):
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    lists = {"unusual": UNUSUAL_TOOLS, "sparse": SPARSE_TOOLS, "null": NULL_TOOLS}
+    conversations = {
+        "user": [user("Hi")],
+        "system": [system("Be kind."), user("Hi")],
+    }
+    prompts = {}
+    for name, template in templates.items():
+        for tools_name, tools in lists.items():
+            tools = json.loads(tools)
+            for messages_name, messages in conversations.items():
+                # a template that reads only parts of text, which the engine then gives it, drops a string
+                if "line in message['content']" in template:
+                    messages = [
+                        {
+                            **message,
+                            "content": [{"type": "text", "text": message["content"]}],
+                        }
+                        for message in messages
+                    ]
+                try:
+                    rendered, _ = render_jinja_template(
+                        [copy.deepcopy(messages)],
+                        tools=copy.deepcopy(tools),
+                        chat_template=template,
+                        add_generation_prompt=True,
+                        # what the engine gives every template beside these
+                        xml_tools=copy.deepcopy(tools),
+                        builtin_tools=[],
+                        bos_token="<s>",
+                        eos_token="</s>",
+                        unk_token="<unk>",
+                        enable_thinking=True,
+                        token_break="",
+                    )
+                    prompt = rendered[0]
+                except Exception as error:  # noqa: BLE001 - templates fail in every way
+                    print(
+                        f"  refused: {name}: {tools_name}: {type(error).__name__}: {str(error)[:100]}"
+                    )
+                    prompt = None
+                prompts.setdefault(name, {})[f"{tools_name}, {messages_name}"] = prompt
+    golden = {"tools": lists, "conversations": conversations, "prompts": prompts}
+    output.write_text(json.dumps(golden, indent=1) + "\n")
+    print(f"{output}: {len(prompts)} templates, {output.stat().st_size} bytes")
+
+
+def templates_in(root, directories):
+    """The chat templates under `directories` by their path from `root`, without those that print the date."""
+    found = {}
+    for directory in directories:
+        for path in sorted((root / directory).rglob("*")):
+            name = path.relative_to(root).as_posix()
+            if any(part in ("target", "tests", "node_modules") for part in path.parts):
+                continue
+            if path.suffix == ".jinja":
+                found[name] = path.read_text()
+            elif path.suffix == ".json" and name.startswith("chat_templates/"):
+                template = json.loads(path.read_text()).get("chat_template")
+                if isinstance(template, str):
+                    found[name] = template
+    return {
+        name: source for name, source in found.items() if "strftime_now" not in source
+    }
 
 
 def check_tokenizer(label, directory, markers):
@@ -536,10 +657,25 @@ def main():
     }
     for name in writers:
         parser.add_argument(f"--{name.replace('_', '-')}", type=Path)
+    parser.add_argument("--tool-definitions", action="store_true")
+    parser.add_argument("--templates", type=Path)
+    parser.add_argument("--output", type=Path, default=TOOL_PROMPTS)
     arguments = vars(parser.parse_args())
     for name, writer in writers.items():
         if arguments[name]:
             write(name, writer(arguments[name]))
+    if arguments["tool_definitions"]:
+        published = arguments["templates"]
+        if published and arguments["output"] == TOOL_PROMPTS:
+            parser.error(
+                "--templates needs --output: the golden holds the repository's"
+            )
+        templates = (
+            templates_in(published, ["."])
+            if published
+            else templates_in(ROOT, ["chat_templates", "crates"])
+        )
+        tool_definitions(templates, arguments["output"])
 
 
 if __name__ == "__main__":
