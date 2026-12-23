@@ -372,7 +372,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Plamo2,
-        build: build_dense_rms,
+        build: build_plamo2,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Plamo3,
@@ -1757,6 +1757,85 @@ fn build_plamo(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     reject_unsupported_rope_scaling(metadata, "PLaMo")?;
     let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
     Ok(JsonValue::Object(fields.rms_json()))
+}
+
+// llama.cpp writes neither the attention window nor the local RoPE base, so those keep the config's defaults
+fn build_plamo2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let block_count = metadata.required_usize("block_count")?;
+    let kv = metadata
+        .per_layer_usize("attention.head_count_kv", block_count)?
+        .ok_or_else(|| {
+            NormalConfigSynthesisError::new(format!(
+                "Standalone `plamo2` config requires `{}`",
+                metadata.key("attention.head_count_kv")
+            ))
+        })?;
+    let attention = (0..block_count).filter(|&l| kv[l] > 0).collect::<Vec<_>>();
+    // the attention layer of each `mamba_step` is its middle one
+    let step = match attention.as_slice() {
+        [first, second, ..] => second - first,
+        [only] if only + 1 == block_count => 2 * block_count,
+        [only] => 2 * only,
+        [] => {
+            return Err(NormalConfigSynthesisError::new(
+                "Standalone `plamo2` config has no attention layer",
+            ));
+        }
+    };
+    // Mamba's heads: `time_step_rank` in the metadata, though not the rank of its dt projection
+    let mamba_heads = metadata.required_usize("ssm.time_step_rank")?;
+    let head_dim = exact_div(
+        metadata,
+        "ssm inner size / Mamba heads",
+        metadata.required_usize("ssm.inner_size")?,
+        mamba_heads,
+    )?;
+    let mut config = JsonMap::new();
+    let mut insert = |key: &str, value: JsonValue| config.insert(key.into(), value);
+    insert("vocab_size", json!(metadata.vocab_size()?));
+    insert(
+        "hidden_size",
+        json!(metadata.required_usize("embedding_length")?),
+    );
+    insert(
+        "intermediate_size",
+        json!(metadata.required_uniform_usize("feed_forward_length")?),
+    );
+    insert("num_hidden_layers", json!(block_count));
+    insert(
+        "num_attention_heads",
+        json!(metadata.required_uniform_nonzero_usize("attention.head_count")?),
+    );
+    insert(
+        "num_key_value_heads",
+        json!(metadata.required_uniform_nonzero_usize("attention.head_count_kv")?),
+    );
+    insert("hidden_size_per_head", json!(head_dim));
+    insert("rms_norm_eps", json!(metadata.norm_epsilon()?));
+    insert(
+        "max_position_embeddings",
+        json!(metadata.required_usize("context_length")?),
+    );
+    insert(
+        "rope_theta",
+        json!(
+            metadata
+                .optional_f64("rope.freq_base")?
+                .unwrap_or(DEFAULT_ROPE_THETA)
+        ),
+    );
+    insert(
+        "mamba_d_state",
+        json!(metadata.required_usize("ssm.state_size")?),
+    );
+    insert(
+        "mamba_d_conv",
+        json!(metadata.required_usize("ssm.conv_kernel")?),
+    );
+    insert("mamba_num_heads", json!(mamba_heads));
+    insert("mamba_step", json!(step));
+    insert("tie_word_embeddings", json!(metadata.tie_word_embeddings()));
+    Ok(JsonValue::Object(config))
 }
 
 fn build_plamo3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -5383,8 +5462,8 @@ mod tests {
         pub use inference_models_other::{
             afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4,
             gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe, jais, jais2, k2_horizon, maple, mimo_v2,
-            minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo2, plamo3, seed_oss,
-            smallthinker, spark2_5, starcoder2, step3p5, t5,
+            minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo3, seed_oss, smallthinker,
+            spark2_5, starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -5392,8 +5471,8 @@ mod tests {
             qwen3_next, rnd1,
         };
         pub use inference_models_ssm::{
-            falcon_h1, granite, inkling2, jamba, lfm2, mamba, mamba2, nemotron_h, rwkv_hybrid,
-            rwkv6, rwkv7,
+            falcon_h1, granite, inkling2, jamba, lfm2, mamba, mamba2, nemotron_h, plamo2,
+            rwkv_hybrid, rwkv6, rwkv7,
         };
     }
     use std::collections::HashSet;
@@ -5766,6 +5845,7 @@ mod tests {
                 | NormalLoaderType::Mamba
                 | NormalLoaderType::FalconMamba
                 | NormalLoaderType::Jamba
+                | NormalLoaderType::Plamo2
         ) {
             insert_u32(&mut metadata, architecture, "ssm.conv_kernel", 4);
             insert_u32(&mut metadata, architecture, "ssm.inner_size", 1_024);
@@ -6318,7 +6398,7 @@ mod tests {
                 assert_deserializes(loader, config, models::plamo::PlamoConfig::from_json)
             }
             NormalLoaderType::Plamo2 => {
-                assert_deserializes(loader, config, models::plamo2::Plamo2Config::from_json)
+                assert_deserializes(loader, config, models::plamo2::Config::from_json)
             }
             NormalLoaderType::Plamo3 => {
                 assert_deserializes(loader, config, models::plamo3::Plamo3Config::from_json)

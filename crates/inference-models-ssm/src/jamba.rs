@@ -134,10 +134,12 @@ impl Config {
                     },
                     names: BlockNames {
                         norm: format!("{layer}.input_layernorm"),
+                        post_norm: None,
                         mixer: format!("{layer}.{}", if attention { "self_attn" } else { "mamba" }),
                         mamba: None,
                         ffn: Some(FfnNames {
                             norm: format!("{layer}.pre_ff_layernorm"),
+                            post_norm: None,
                             module: format!("{layer}.feed_forward"),
                             kind: if moe { FfnKind::Moe } else { FfnKind::SwiGlu },
                             moe: moe.then(|| self.moe_spec()),
@@ -219,7 +221,9 @@ impl Config {
                     eps: self.rms_norm_eps,
                     weighted: true,
                 }),
+                per_head: false,
             }),
+            head_qk_norm: None,
         })
     }
 }

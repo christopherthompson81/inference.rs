@@ -5,8 +5,8 @@
 use std::path::Path;
 
 use inference::{
-    GgufModelBuilder, LogitsOutput, Model, ModelDType, PagedAttentionMetaBuilder, PromptInput,
-    PromptLogitsRequest, TextModelBuilder,
+    GgufModelBuilder, IsqType, LogitsOutput, Model, ModelDType, PagedAttentionMetaBuilder,
+    PromptInput, PromptLogitsRequest, TextModelBuilder,
 };
 use inference_nn::{kv_cache::CPU_KV_F32_ENV, loaders::QK_ROPE_LAYOUT_CONFIG_KEY};
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ use crate::tiny_harness::{ReferenceLogits, assert_matches_reference_logits, max_
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/published_tiny");
 const TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
 const GGUF: &str = "model.gguf";
+const GGUF_ALONE: &str = "gguf";
 const CPU_TOL: f32 = 2e-4;
 // the prompt's attention kernel takes 16-bit operands
 const CUDA_TOL: f32 = 2e-2;
@@ -32,12 +33,23 @@ struct Golden {
 struct Published {
     name: &'static str,
     paged: bool,
+    /// Whether llama.cpp's metadata says all the config does.
+    gguf_alone: bool,
     /// Fields merged into the config, each set a mistake the fixture has to show.
     wrong: Vec<Value>,
 }
 
 fn adjacent_rope() -> Value {
     json!({QK_ROPE_LAYOUT_CONFIG_KEY: "adjacent"})
+}
+
+/// The CPU, and the GPU where there is one.
+fn devices() -> Vec<Option<&'static str>> {
+    let mut devices = vec![None];
+    if cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok() {
+        devices.push(Some("cuda:0"));
+    }
+    devices
 }
 
 fn golden(name: &str) -> anyhow::Result<Golden> {
@@ -121,11 +133,7 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
     let alone = tempfile::tempdir()?;
     std::fs::copy(with_config.join(GGUF), alone.path().join(GGUF))?;
     let mut failures = Vec::new();
-    let mut devices = vec![None];
-    if cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok() {
-        devices.push(Some("cuda:0"));
-    }
-    for device in devices {
+    for device in devices() {
         for paged in [false, true] {
             if paged && !case.paged {
                 continue;
@@ -137,12 +145,15 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
                     "safetensors",
                     load_safetensors(dir.path(), device, paged).await,
                 ),
-                ("gguf", load_gguf(alone.path(), device, paged).await),
+                (GGUF_ALONE, load_gguf(alone.path(), device, paged).await),
                 (
                     "gguf beside config.json",
                     load_gguf(&with_config, device, paged).await,
                 ),
             ] {
+                if format == GGUF_ALONE && !case.gguf_alone {
+                    continue;
+                }
                 let label = format!("{label} {format}");
                 let checked = match model {
                     Ok(model) => assert_matches_reference_logits(
@@ -182,6 +193,7 @@ async fn maple() -> anyhow::Result<()> {
     check_published(Published {
         name: "maple",
         paged: true,
+        gguf_alone: true,
         wrong: vec![
             adjacent_rope(),
             json!({"partial_rotary_factor": 1.0}),
@@ -198,9 +210,61 @@ async fn arcee() -> anyhow::Result<()> {
     check_published(Published {
         name: "arcee",
         paged: true,
+        gguf_alone: true,
         wrong: vec![adjacent_rope(), json!({"rope_scaling": null})],
     })
     .await
+}
+
+#[tokio::test]
+async fn plamo2() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "plamo2",
+        paged: true,
+        gguf_alone: false,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"attention_window_size": 9}),
+            json!({"full_attention_idx": null}),
+            json!({"rope_local_theta": 1_000_000}),
+            json!({"rope_theta": 10_000}),
+        ],
+    })
+    .await
+}
+
+// what goes into PLaMo 2's Mamba `out_proj` takes a block scale past f16, the type quantized activations keep it in
+#[tokio::test]
+async fn plamo2_quantized_at_load() -> anyhow::Result<()> {
+    const STEPS: usize = 6;
+    let golden = golden("plamo2")?;
+    let dir = checkpoint("plamo2", None)?;
+    for device in devices() {
+        let mut builder = TextModelBuilder::new(dir.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_isq(IsqType::Q8_0);
+        builder = match device {
+            Some(device) => builder.with_device(device),
+            None => builder.with_force_cpu(),
+        };
+        let request = json!({
+            "model": "default", "prompt": golden.prompt, "max_tokens": STEPS, "temperature": 0.0, "ignore_eos": true,
+        });
+        let device = device.unwrap_or("cpu");
+        // a step whose logits are not finite is an error
+        let reply = builder
+            .build()
+            .await?
+            .completion_json(request.to_string().as_bytes())
+            .await
+            .map_err(|error| anyhow::anyhow!("plamo2 as Q8_0 on {device}: {error}"))?;
+        let reply: Value = serde_json::from_str(&reply)?;
+        assert_eq!(
+            reply["usage"]["completion_tokens"], STEPS,
+            "{device}: {reply}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -208,6 +272,7 @@ async fn plamo3() -> anyhow::Result<()> {
     check_published(Published {
         name: "plamo3",
         paged: true,
+        gguf_alone: true,
         wrong: vec![
             adjacent_rope(),
             json!({"rope_scaling_factor": 1.0}),
@@ -225,6 +290,7 @@ async fn apertus() -> anyhow::Result<()> {
     check_published(Published {
         name: "apertus",
         paged: true,
+        gguf_alone: true,
         wrong: vec![
             adjacent_rope(),
             json!({"rope_scaling": null}),
@@ -244,6 +310,7 @@ async fn nanbeige() -> anyhow::Result<()> {
     check_published(Published {
         name: "nanbeige",
         paged: true,
+        gguf_alone: true,
         wrong: vec![
             adjacent_rope(),
             json!({"num_loops": 1}),
@@ -258,6 +325,7 @@ async fn jais2() -> anyhow::Result<()> {
     check_published(Published {
         name: "jais2",
         paged: true,
+        gguf_alone: true,
         wrong: vec![adjacent_rope(), json!({"rope_parameters": null})],
     })
     .await
@@ -268,6 +336,7 @@ async fn jais() -> anyhow::Result<()> {
     check_published(Published {
         name: "jais",
         paged: false,
+        gguf_alone: true,
         wrong: vec![
             json!({"max_alibi_bias": 4.0}),
             json!({"alibi_scaling": {"type": "linear", "train_seq_len": 16}}),
@@ -284,6 +353,7 @@ async fn plamo() -> anyhow::Result<()> {
     check_published(Published {
         name: "plamo",
         paged: true,
+        gguf_alone: true,
         // without `n_shared_head` the tiled heads are read as groups
         wrong: vec![
             adjacent_rope(),

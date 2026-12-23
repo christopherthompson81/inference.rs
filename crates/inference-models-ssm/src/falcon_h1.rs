@@ -162,10 +162,12 @@ impl Config {
                     mixer: GraniteLayerType::Parallel,
                     names: BlockNames {
                         norm: format!("{layer}.input_layernorm"),
+                        post_norm: None,
                         mixer: format!("{layer}.self_attn"),
                         mamba: Some(format!("{layer}.mamba")),
                         ffn: Some(FfnNames {
                             norm: format!("{layer}.pre_ff_layernorm"),
+                            post_norm: None,
                             module: format!("{layer}.feed_forward"),
                             kind: FfnKind::SwiGlu,
                             moe: None,
@@ -236,6 +238,7 @@ impl Config {
             mamba_gated_norm: self.mamba_rms_norm,
             mup: self.mup(),
             mamba1: None,
+            head_qk_norm: None,
         })
     }
 }

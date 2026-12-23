@@ -37,6 +37,7 @@ mod mamba2;
 mod nemotron_h;
 mod nemotron_omni;
 mod nemotron_transcribe;
+mod plamo2;
 mod rwkv6;
 mod rwkv7;
 mod rwkv_hybrid;
@@ -58,6 +59,7 @@ pub use mamba2::*;
 pub use nemotron_h::*;
 pub use nemotron_omni::*;
 pub use nemotron_transcribe::*;
+pub use plamo2::*;
 pub use rwkv_hybrid::*;
 pub use rwkv6::*;
 pub use rwkv7::*;
@@ -69,6 +71,7 @@ inference_nn::boxed_loaders!(
     GraniteMoeHybridLoader,
     Inkling2Loader,
     JambaLoader,
+    Plamo2Loader,
     Lfm2Loader,
     MambaLoader,
     Mamba2Loader,

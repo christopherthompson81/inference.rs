@@ -29,6 +29,7 @@ pub mod mamba2;
 pub mod nemotron_h;
 pub mod nemotron_omni;
 pub mod nemotron_transcribe;
+pub mod plamo2;
 pub mod rwkv;
 pub mod rwkv6;
 pub mod rwkv7;
@@ -50,6 +51,7 @@ inference_nn::json_config!(
     nemotron_h::Config,
     nemotron_omni::Config,
     nemotron_transcribe::Config,
+    plamo2::Config,
     rwkv6::Config,
     rwkv7::Config,
     rwkv_hybrid::ArwkvConfig,

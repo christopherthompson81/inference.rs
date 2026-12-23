@@ -39,6 +39,8 @@ layout(push_constant) uniform PushConstants {
 
 const uint PAD_SLOT = 0x7fffffffu;
 const uint LANES = 32;
+// softplus is the identity past this, as the other backends' scans take it
+const float SOFTPLUS_LINEAR = 20.0;
 // a lane's states, the fewest of 1, 2, 4 and 8 that cover a row
 layout(constant_id = 0) const uint VEC = 4;
 
@@ -75,8 +77,7 @@ void main() {
         for (uint t = 0; t < pc.seq; t++) {
             uint step = (b * pc.seq + t) * pc.heads + h;
             float raw = dt[pc.dt_off + step] + dt_bias[h];
-            // softplus, as the CPU's ln(1 + e^x)
-            float dt_t = clamp(log(1.0 + exp(raw)), pc.dt_min, pc.dt_max);
+            float dt_t = clamp(raw > SOFTPLUS_LINEAR ? raw : log(1.0 + exp(raw)), pc.dt_min, pc.dt_max);
             float decay = pc.a_per_state == 0u ? exp(dt_t * a[h]) : 0.0;
             float xv = x[pc.x_off + step * pc.head_dim + p];
             float dtx = dt_t * xv;

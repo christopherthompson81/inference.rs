@@ -81,8 +81,14 @@ def remote_model(checkpoint):
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
     config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
-    model = get_class_from_dynamic_module(config.auto_map["AutoModelForCausalLM"], checkpoint)(config)
-    model.load_state_dict(load_file(checkpoint / "model.safetensors"), strict=True)
+    model_class = get_class_from_dynamic_module(config.auto_map["AutoModelForCausalLM"], checkpoint)
+    weights = load_file(checkpoint / "model.safetensors")
+    if config.tie_word_embeddings:
+        # transformers 5 maps each tied weight to its source, where transformers 4 code lists them
+        model_class._tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
+        weights["lm_head.weight"] = weights["model.embed_tokens.weight"]
+    model = model_class(config)
+    model.load_state_dict(weights, strict=True)
     return model.float().eval()
 
 
@@ -281,6 +287,95 @@ def plamo_weights(c):
     }
 
 
+PLAMO2 = IDS | {
+    "architectures": ["Plamo2ForCausalLM"], "attention_window_size": 8,
+    "auto_map": {"AutoConfig": "modeling_plamo.Plamo2Config", "AutoModelForCausalLM": "modeling_plamo.Plamo2ForCausalLM"},
+    "eval_attention_n_bit": None, "eval_mlp_n_bit": None, "fp8_accum_dtype": "bfloat16", "full_attention_idx": [3],
+    "hidden_size": HIDDEN, "hidden_size_per_head": 16, "image_feature_size": None, "image_proj_type": "linear",
+    "image_token_id": None, "intermediate_size": 96, "linear_type": "fp8", "mamba_chunk_size": 256, "mamba_d_conv": 4,
+    "mamba_d_state": 8, "mamba_enabled": True, "mamba_num_heads": 4, "mamba_step": 2,
+    "max_position_embeddings": 10485760, "model_type": "plamo2", "num_attention_heads": 4, "num_hidden_layers": 4,
+    "num_key_value_heads": 1, "rms_norm_eps": 1e-06, "rope_local_theta": 10000, "rope_theta": 1000000,
+    "sliding_window": 8, "torch_dtype": "float32", "use_cache": True, "use_predefined_initial_state": False,
+}
+
+
+def plamo2_weights(c):
+    hidden, ff, head, state = c["hidden_size"], c["intermediate_size"], c["hidden_size_per_head"], c["mamba_d_state"]
+    q, kv, heads = c["num_attention_heads"], c["num_key_value_heads"], c["mamba_num_heads"]
+    inner, rank = heads * head, max(64, hidden // 16)
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm.weight": rand(hidden)}
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.layers.{layer}"
+        tensors |= {
+            f"{p}.mlp.gate_up_proj.weight": rand(2 * ff, hidden), f"{p}.mlp.down_proj.weight": rand(hidden, ff),
+        }
+        for name in ["pre_mixer_norm", "post_mixer_norm", "pre_mlp_norm", "post_mlp_norm"]:
+            tensors[f"{p}.{name}.weight"] = rand(hidden)
+        if layer % 2 == 1:
+            tensors |= {
+                f"{p}.mixer.qkv_proj.weight": rand((q + 2 * kv) * head, hidden),
+                f"{p}.mixer.o_proj.weight": rand(hidden, q * head),
+                f"{p}.mixer.q_weight": norm((q, head), BF16), f"{p}.mixer.k_weight": norm((kv, head), BF16),
+            }
+            continue
+        tensors |= {
+            f"{p}.mixer.in_proj.weight": rand(2 * inner, hidden), f"{p}.mixer.conv1d.weight": rand(inner, 1, 4),
+            f"{p}.mixer.bcdt_proj.weight": rand(rank + 2 * state, inner), f"{p}.mixer.dt_proj.weight": rand(heads, rank),
+            f"{p}.mixer.dt_bias": rand(heads), f"{p}.mixer.A_log": torch.arange(1, heads + 1).log().to(BF16),
+            f"{p}.mixer.D": norm(heads, BF16), f"{p}.mixer.dt_norm_weight": norm(rank, BF16),
+            f"{p}.mixer.B_norm_weight": norm(state, BF16), f"{p}.mixer.C_norm_weight": norm(state, BF16),
+            f"{p}.mixer.out_proj.weight": rand(hidden, inner),
+        }
+    # the published weights have steps whose exponential is past f32, and out_proj inputs whose Q8 block scale is past f16
+    tensors["model.layers.layers.0.mixer.dt_bias"][0] = 100
+    tensors["model.layers.layers.2.mixer.dt_bias"] += 1e8
+    return {name: tensor.float() for name, tensor in tensors.items()}
+
+
+# the one-token steps of mamba_ssm's and causal_conv1d's reference functions, whose packages need a CUDA build; run a
+# token at a time they are the scan too
+def install_mamba_steps():
+    from torch.nn import functional as F
+
+    def state_update(state, x, dt, A, B, C, D, z, dt_bias, dt_softplus):
+        dt = F.softplus(dt + dt_bias)
+        state.copy_(state * torch.exp(dt[..., None] * A) + dt[..., None] * B[:, :, None] * x[..., None])
+        return ((state * C[:, :, None]).sum(-1) + D * x) * F.silu(z)
+
+    def conv_update(x, conv_state, weight, activation):
+        window = torch.cat([conv_state, x], -1)
+        conv_state.copy_(window[..., 1:])
+        return F.silu((window * weight).sum(-1, keepdim=True))
+
+    def conv(x, weight, initial_states, return_final_states, activation):
+        width = weight.shape[-1]
+        if initial_states is None:
+            initial_states = x.new_zeros(*x.shape[:2], width - 1)
+        window = torch.cat([initial_states, x], -1)
+        return F.silu(F.conv1d(window, weight[:, None], groups=len(weight))), window[..., 1 - width :].clone()
+
+    ops = types.SimpleNamespace(triton=types.SimpleNamespace(
+        selective_state_update=types.SimpleNamespace(selective_state_update_ref=state_update)))
+    modules = {"mamba_ssm": {"ops": ops}, "causal_conv1d": {},
+               "causal_conv1d.causal_conv1d_interface": {"causal_conv1d_update_ref": conv_update, "causal_conv1d_ref": conv}}
+    for name, members in modules.items():
+        sys.modules[name] = types.ModuleType(name)
+        vars(sys.modules[name]).update(members, __path__=[])
+    sys.modules["causal_conv1d"].causal_conv1d_interface = sys.modules["causal_conv1d.causal_conv1d_interface"]
+
+
+def plamo2_model(checkpoint):
+    install_mamba_steps()
+    model = remote_model(checkpoint)
+    # a prompt with no cache would go through the chunked scan the packages have to bring
+    return lambda **inputs: model(**inputs | {"past_key_values": inputs["past_key_values"] or model_cache(model)})
+
+
+def model_cache(model):
+    return sys.modules[type(model).__module__].Plamo2Cache(model.config)
+
+
 # YaRN's range ends between whole frequencies, and no norm is 1 without the offset its module adds
 PLAMO3 = IDS | {
     "architectures": ["Plamo3ForCausalLM"],
@@ -376,9 +471,9 @@ def nanbeige_model(checkpoint):
 # llama.cpp's converter knows only the published shapes and vocabulary
 def patch_plamo_converter():
     from conversion.base import TextModel
-    from conversion.plamo import Plamo3Model, PlamoModel
+    from conversion.plamo import Plamo2Model, Plamo3Model, PlamoModel
 
-    PlamoModel.set_vocab = Plamo3Model.set_vocab = TextModel._set_vocab_gpt2
+    PlamoModel.set_vocab = Plamo2Model.set_vocab = Plamo3Model.set_vocab = TextModel._set_vocab_gpt2
     PlamoModel.shuffle_attn_q_weight = lambda self, q: q.reshape(2, 5, 8, 80).permute(1, 0, 2, 3).reshape(80, 80)
     PlamoModel.shuffle_attn_output_weight = lambda self, o: o.reshape(80, 2, 5, 8).permute(0, 2, 1, 3).reshape(80, 80)
 
@@ -390,12 +485,15 @@ CASES = {
     "jais2": (JAIS2, jais2_weights, transformers_model, "jais-2"),
     "jais": (JAIS, jais_weights, jais_model, "jais"),
     "plamo": (PLAMO, plamo_weights, remote_model, "llama-bpe"),
+    "plamo2": (PLAMO2, plamo2_weights, plamo2_model, "llama-bpe"),
     "plamo3": (PLAMO3, plamo3_weights, remote_model, "llama-bpe"),
     "apertus": (APERTUS, apertus_weights, transformers_model, "tekken"),
     "nanbeige": (NANBEIGE, nanbeige_weights, nanbeige_model, "llama-bpe"),
 }
 # llama.cpp has no truncate=false for YaRN's range
 LLAMA_CPP_DIFFERS = {"plamo3"}
+# llama.cpp has neither PLaMo 2's window nor its local RoPE base, and stops on a graph this small
+PYTHON_ONLY = {"plamo2"}
 
 
 def main():
@@ -430,18 +528,21 @@ def main():
                 patch_plamo_converter()
             # the muP scales the converter multiplies in take a weight past bf16's digits
             llama_cpp.convert(llama, checkpoint, pre, gguf, "f32" if name == "jais" else "bf16")
-            wide = llama_cpp.retype(gguf, work / f"{name}.f32.gguf", llama_cpp.ROUNDED_TYPES, "F32")
-            _, tokens, logits = llama_cpp.run(program, wide, prompt)
+            tokens = logits = None
             source = "llama.cpp"
+            if name not in PYTHON_ONLY:
+                wide = llama_cpp.retype(gguf, work / f"{name}.f32.gguf", llama_cpp.ROUNDED_TYPES, "F32")
+                _, tokens, logits = llama_cpp.run(program, wide, prompt)
             if python_model:
                 # empty for a model transformers has
                 for file in (args.remote_code / name).glob("*.py"):
                     shutil.copy(file, checkpoint)
                 python_tokens, python_logits = greedy(python_model(checkpoint), prompt)
-                worst = llama_cpp.largest_difference(python_logits, logits)
-                agrees = python_tokens == tokens and worst < LLAMA_CPP_TOLERANCE
-                print(f"{name}: llama.cpp is within {worst:.3g} of Python, same tokens {python_tokens == tokens}")
-                failed |= not agrees and name not in LLAMA_CPP_DIFFERS
+                if logits:
+                    worst = llama_cpp.largest_difference(python_logits, logits)
+                    agrees = python_tokens == tokens and worst < LLAMA_CPP_TOLERANCE
+                    print(f"{name}: llama.cpp is within {worst:.3g} of Python, same tokens {python_tokens == tokens}")
+                    failed |= not agrees and name not in LLAMA_CPP_DIFFERS
                 source, tokens, logits = "python", python_tokens, python_logits
             # the row after the last token has nothing to check it
             shown = [[round(x, SHOWN_DIGITS) for x in row] for row in logits[:-1]]

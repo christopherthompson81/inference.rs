@@ -477,7 +477,7 @@ macro_rules! normal_loader_table {
                 hf: "Plamo2ForCausalLM",
                 model_type: "plamo2",
                 loader: Plamo2Loader,
-                feature: "models-other",
+                feature: "models-ssm",
             },
             Plamo3 {
                 cli: "plamo3",

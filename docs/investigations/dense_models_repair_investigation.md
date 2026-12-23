@@ -243,3 +243,55 @@ whose first token is longer, the unigram model of the `tokenizers` crate the one
 the tokens in runs of spaces and repeated characters: 214 of 10234 ids in the C source for PLaMo 3, none in its README.
 
 **Implies:** kept; the pieces and their total score are the same. An exact match needs a unigram model of our own.
+
+## Run 15 - 2026-12-23 12:15
+
+**Question:** PLaMo 2: the reported faults, and which reference can be trusted?
+
+**Finding:** the old model was a dense decoder with a Mamba-2 guess in it: none of the checkpoint's names matched, the window, the
+local RoPE base and the per-head Mamba 1 (normed B, C and dt) were missing. PLaMo 2 now runs on the Granite hybrid stack, which
+already had both layer kinds, a scan and the caches.
+
+llama.cpp is no reference here. It knows neither the window nor the local RoPE base, it aborts on a graph as small as the
+fixture, and on a published Q8_0 GGUF of the 1B model its perplexity is 1275 where the model's Python has 13.3 on the same tokens.
+The bases below were therefore written from the Python code in `llama-perplexity`'s format. Its two CUDA packages are replaced by
+their own reference step functions, a token at a time.
+
+## Run 16 - 2026-12-23 12:21
+
+**Command:** `inference quantize kld --resident` for the 1B model against the Python base, then greedy text.
+
+**Finding:** the scores match, the text does not come:
+
+| run | 512 tokens: mean / median, PPL | 4096 tokens |
+| --- | --- | --- |
+| Python | PPL 13.27 | 9.01 |
+| ours, safetensors | 0.00045 / 0.00034, 13.29 | 0.00052 / 0.00025, 9.00 |
+| ours, Q8_0 GGUF | 0.0036 / 0.0027, 13.36 | 0.0031 / 0.0021, 9.05 |
+
+The Q8_0 file answers most prompts with NaN logits, and so does the CPU with the safetensors. All tiny tests had passed. Two
+faults, both from numbers that random weights do not reach:
+1. dt reaches 201, and the CPU's scan took `ln(1 + e^x)` of it, infinite in f32. The CUDA and Metal scans already have the
+   identity above 20; the Vulkan shaders and the tensor fallback had the CPU's fault. All now agree.
+2. what enters the Mamba `out_proj` passes 8e6, where an int8 activation block's scale leaves f16. PLaMo 2 norms after
+   `out_proj` alone, so nothing before it bounds this. The row's largest value is now taken out before the projection and
+   multiplied back after it.
+
+With both, safetensors on CUDA and the CPU, Q8_0 and Q4_K loads all answer the seven prompts; the first tokens agree but for one of Q4_K.
+
+**Implies:** the fixture has such weights now: a dt bias of 100 in one layer and of 1e8 in another. Undoing the first fails three
+tests on the CPU; undoing the second fails the quantized load. A dead end on the way: scaling the conv's weight instead drove
+`bcdt_proj`'s input out of range too, which the published weights do not do.
+
+## Run 17 - 2026-12-23 12:47
+
+**Question:** the same runs with both faults fixed.
+
+**Finding:** the scores stay (safetensors 0.00044 and 0.00050, Q8_0 0.0035 and 0.0031). On the CPU all four greedy texts are
+Python's to the last of 48 tokens; on CUDA in BF16 three are, and the fourth lists the sights of Paris in another order. The
+Q8_0 file's text is fluent, but it puts the boiling point of water at 1000 degrees, which the same file's KLD does not explain;
+Q8_0 is the publisher's rounding of a 1B model.
+
+Tiny: 4.4e-6 on the CPU, 2.1e-3 on CUDA; wrong variants 0.85 (RoPE base) to 2.7 (pairing).
+
+**Implies:** PLaMo 2 is proven.

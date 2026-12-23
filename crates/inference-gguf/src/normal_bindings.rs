@@ -30,6 +30,9 @@ pub fn build_normal_bindings(
     if matches!(loader, NormalLoaderType::Jamba) {
         return mamba1_bindings(archive, &JAMBA_NAMES);
     }
+    if matches!(loader, NormalLoaderType::Plamo2) {
+        return plamo2_bindings(archive);
+    }
     if matches!(loader, NormalLoaderType::Rwkv7) {
         return rwkv7_bindings(archive);
     }
@@ -227,6 +230,64 @@ fn mamba1_bindings(archive: &GgufArchive, names: &Mamba1Names) -> Result<GgufBin
             _ => binding,
         };
         bindings.insert(target, binding);
+    }
+    Ok(bindings)
+}
+
+const PLAMO2_ROOT: [(&str, &str); 3] = [
+    ("token_embd.weight", "model.embed_tokens.weight"),
+    ("output_norm.weight", "model.norm.weight"),
+    ("output.weight", "lm_head.weight"),
+];
+
+fn plamo2_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
+    let mut bindings = GgufBindingMap::new();
+    for (source, native) in PLAMO2_ROOT {
+        bind(archive, &mut bindings, native, source);
+    }
+    for name in archive.tensors().keys() {
+        // the converter leaves the suffix off A, D and most norms
+        let bare = format!("{name}.weight");
+        let Some((layer, role, suffix)) =
+            parse_block_tensor(name).or_else(|| parse_block_tensor(&bare))
+        else {
+            continue;
+        };
+        let target = match (role, suffix) {
+            ("attn_norm", _) => "pre_mixer_norm.weight",
+            ("post_attention_norm", _) => "post_mixer_norm.weight",
+            ("ffn_norm", _) => "pre_mlp_norm.weight",
+            ("post_ffw_norm", _) => "post_mlp_norm.weight",
+            ("ffn_up", _) => "mlp.gate_up_proj.weight",
+            ("ffn_down", _) => "mlp.down_proj.weight",
+            ("attn_qkv", _) => "mixer.qkv_proj.weight",
+            ("attn_output", _) => "mixer.o_proj.weight",
+            ("attn_q_norm", _) => "mixer.q_weight",
+            ("attn_k_norm", _) => "mixer.k_weight",
+            ("ssm_in", _) => "mixer.in_proj.weight",
+            ("ssm_conv1d", _) => "mixer.conv1d.weight",
+            ("ssm_x", _) => "mixer.bcdt_proj.weight",
+            ("ssm_dt", "bias") => "mixer.dt_bias",
+            ("ssm_dt", _) => "mixer.dt_proj.weight",
+            ("ssm_dt_norm", _) => "mixer.dt_norm_weight",
+            ("ssm_b_norm", _) => "mixer.B_norm_weight",
+            ("ssm_c_norm", _) => "mixer.C_norm_weight",
+            ("ssm_a", _) => "mixer.A_log",
+            ("ssm_d", _) => "mixer.D",
+            ("ssm_out", _) => "mixer.out_proj.weight",
+            _ => continue,
+        };
+        let shape = archive.tensor_info(name)?.shape().to_vec();
+        let binding = GgufTensorBinding::tensor(name);
+        let binding = match role {
+            "ssm_conv1d" if shape.len() == 2 => binding.reshape(vec![shape[0], 1, shape[1]]),
+            // stored as -exp(A_log)
+            "ssm_a" => binding.affine(-1.0, 0.0).log(),
+            // one KV head's weights lose their first dimension
+            "attn_q_norm" | "attn_k_norm" if shape.len() == 1 => binding.reshape(vec![1, shape[0]]),
+            _ => binding,
+        };
+        bindings.insert(format!("model.layers.layers.{layer}.{target}"), binding);
     }
     Ok(bindings)
 }

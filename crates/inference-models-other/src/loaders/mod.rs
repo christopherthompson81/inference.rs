@@ -52,7 +52,6 @@ mod nomic_bert;
 mod olmo;
 mod paddleocr_vl;
 mod plamo;
-mod plamo2;
 mod plamo3;
 mod seed_oss;
 mod smallthinker;
@@ -97,7 +96,6 @@ pub use nomic_bert::*;
 pub use olmo::*;
 pub use paddleocr_vl::*;
 pub use plamo::*;
-pub use plamo2::*;
 pub use plamo3::*;
 pub use seed_oss::*;
 pub use smallthinker::*;
@@ -135,7 +133,6 @@ inference_nn::boxed_loaders!(
     Olmo2Loader,
     OlmoLoader,
     OlmoeLoader,
-    Plamo2Loader,
     Plamo3Loader,
     PlamoLoader,
     SarvamMoeLoader,

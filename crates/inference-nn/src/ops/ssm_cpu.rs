@@ -24,6 +24,8 @@ pub struct SelectiveScan<'a> {
 
 // partial sums the dot with C keeps apart, as the AVX2 lanes do
 const DOT_LANES: usize = 8;
+// softplus is the identity past this, as the CUDA and Metal scans take it
+const SOFTPLUS_LINEAR: f32 = 20.0;
 // channels a task of the conv step covers
 const CONV_CHANNELS_PER_TASK: usize = 512;
 
@@ -195,9 +197,12 @@ impl ScanInputs {
                 for t in 0..seq {
                     let step = (bi * seq + t) * heads + h;
                     let raw = self.dt[step] + self.dt_bias[h];
-                    let dt_t = (1.0 + raw.exp())
-                        .ln()
-                        .clamp(self.dt_range[0], self.dt_range[1]);
+                    let dt_t = if raw > SOFTPLUS_LINEAR {
+                        raw
+                    } else {
+                        (1.0 + raw.exp()).ln()
+                    }
+                    .clamp(self.dt_range[0], self.dt_range[1]);
                     let decay = if a_per_state {
                         0.0
                     } else {
@@ -499,9 +504,12 @@ mod tests {
         const CHANNELS: usize = 6;
         const STATE: usize = 5;
         const SEQ: usize = 7;
+        // e^dt is infinite in f32 for the last channel, as a trained PLaMo 2 has it
+        const STEEP_DT: f32 = 200.0;
+        let steep = Tensor::new(&[0f32, 0.0, 0.0, 0.0, 0.0, STEEP_DT], &Device::Cpu)?;
         let inputs = [
             rand(&[1, SEQ, CHANNELS, 1])?,
-            rand(&[1, SEQ, CHANNELS])?,
+            rand(&[1, SEQ, CHANNELS])?.broadcast_add(&steep)?,
             (rand(&[CHANNELS, STATE])?.abs()? * -1.0)?,
             rand(&[1, SEQ, 1, STATE])?,
             rand(&[1, SEQ, 1, STATE])?,
@@ -531,7 +539,8 @@ mod tests {
         let mut h = initial.flatten_all()?.to_vec1::<f32>()?;
         for t in 0..SEQ {
             for ch in 0..CHANNELS {
-                let step = (1.0 + (dt[t * CHANNELS + ch] + bias[ch]).exp()).ln();
+                let raw = dt[t * CHANNELS + ch] + bias[ch];
+                let step = raw.max(0.0) + (-raw.abs()).exp().ln_1p();
                 let xt = x[t * CHANNELS + ch];
                 let mut want = d[ch] * xt;
                 for n in 0..STATE {
@@ -541,13 +550,18 @@ mod tests {
                 }
                 let got = y[t * CHANNELS + ch];
                 assert!(
-                    (got - want).abs() < 1e-5,
+                    (got - want).abs() < 1e-5 * want.abs().max(1.0),
                     "step {t} channel {ch}: {got} vs {want}"
                 );
             }
         }
         let state = state.flatten_all()?.to_vec1::<f32>()?;
-        assert!(state.iter().zip(&h).all(|(s, h)| (s - h).abs() < 1e-5));
+        assert!(
+            state
+                .iter()
+                .zip(&h)
+                .all(|(s, h)| (s - h).abs() < 1e-5 * h.abs().max(1.0))
+        );
         Ok(())
     }
 

@@ -73,6 +73,7 @@ impl Config {
                 mixer: GraniteLayerType::Mamba,
                 names: BlockNames {
                     norm: format!("layers.{i}.norm"),
+                    post_norm: None,
                     mixer: format!("layers.{i}.mixer"),
                     mamba: None,
                     ffn: None,
@@ -150,6 +151,7 @@ impl Config {
             mamba_gated_norm: true,
             mup: None,
             mamba1: None,
+            head_qk_norm: None,
         })
     }
 }
