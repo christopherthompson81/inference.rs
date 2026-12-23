@@ -47,6 +47,7 @@ pub mod plamo_tokenizer;
 pub mod qwen2_audio_bindings;
 pub mod qwen_multimodal_bindings;
 pub mod rwkv_tokenizer;
+pub mod sentencepiece_tokenizer;
 pub mod speech_bindings;
 pub mod ultravox_bindings;
 pub mod vlm_bindings;

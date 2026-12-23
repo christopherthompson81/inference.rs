@@ -132,13 +132,14 @@ pub(crate) const KIMI_TIKTOKEN_TOKENIZER: &str = "tiktoken.model";
 // a slow tokenizer's files: the vocabulary, with its merges and config beside it
 pub(crate) const BPE_VOCAB: &str = "vocab.json";
 pub(crate) const BPE_MERGES: &str = "merges.txt";
-pub(crate) const NATIVE_TOKENIZERS: [&str; 6] = [
+pub(crate) const NATIVE_TOKENIZERS: [&str; 7] = [
     TEKKEN_TOKENIZER,
     QWEN_TIKTOKEN_TOKENIZER,
     KIMI_TIKTOKEN_TOKENIZER,
     inference_gguf::rwkv_tokenizer::RWKV_VOCAB_FILE,
     inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE,
     BPE_VOCAB,
+    inference_gguf::sentencepiece_tokenizer::SENTENCEPIECE_FILE,
 ];
 // the slow tokenizer classes whose files build the fast one transformers converts them to
 const QWEN2_TOKENIZER_CLASSES: [&str; 2] = ["Qwen2Tokenizer", "Qwen2TokenizerFast"];
@@ -433,13 +434,26 @@ fn load_plamo_vocab(path: &Path) -> Result<Tokenizer> {
     let runs = threshold("break_around_consecutive_spaces_threshold")
         .zip(threshold("break_around_repeated_chars_threshold"))
         .map(|(spaces, repeated)| PlamoRuns { spaces, repeated });
-    let bos = config["bos_token"]
-        .as_str()
-        .filter(|_| config["add_bos_token"] == true)
+    let bos = added_bos(&config)
         .and_then(|name| tokens.iter().position(|token| token.text == name))
         .map(u32::try_from)
         .transpose()?;
     plamo_tokenizer(&tokens, runs, bos)
+}
+
+fn added_bos(config: &Value) -> Option<&str> {
+    config["bos_token"]
+        .as_str()
+        .filter(|_| config["add_bos_token"] == true)
+}
+
+fn load_sentencepiece(path: &Path) -> Result<Tokenizer> {
+    let config: Value =
+        serde_json::from_slice(&std::fs::read(path.with_file_name(TOKENIZER_CONFIG))?)?;
+    inference_gguf::sentencepiece_tokenizer::sentencepiece_tokenizer(
+        &std::fs::read(path)?,
+        added_bos(&config),
+    )
 }
 
 /// May fix the tokenizer according to: https://gist.github.com/jneuff/682d47b786329f19291d166957b3274a
@@ -454,6 +468,9 @@ pub(crate) fn get_tokenizer<P: AsRef<Path> + Clone>(
         Some(inference_gguf::rwkv_tokenizer::RWKV_VOCAB_FILE) => Some(load_rwkv_vocab(p.as_ref())?),
         Some(inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE) => {
             Some(load_plamo_vocab(p.as_ref())?)
+        }
+        Some(inference_gguf::sentencepiece_tokenizer::SENTENCEPIECE_FILE) => {
+            Some(load_sentencepiece(p.as_ref())?)
         }
         Some(BPE_VOCAB) => Some(load_qwen2_vocab(p.as_ref())?),
         _ => None,

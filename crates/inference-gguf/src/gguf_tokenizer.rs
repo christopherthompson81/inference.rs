@@ -243,8 +243,11 @@ impl TryFrom<ContentMetadata<'_>> for PropsGGUF {
         let required = ["model", "tokens", "eos_token_id"];
         c.has_required_keys(&required)?;
 
+        let model: String = c.get_value("model")?;
+        // the published PLaMo 2 files predate the key, and every checkpoint of it starts with the token
+        let starts_with_bos = model == PLAMO2_TOKENIZER_MODEL;
         let props = Self {
-            model: c.get_value("model")?,
+            model,
             pre: c.get_option_value("pre")?,
             tokens: c.get_value("tokens")?,
             added_tokens: c.get_value("added_tokens").ok(),
@@ -253,7 +256,9 @@ impl TryFrom<ContentMetadata<'_>> for PropsGGUF {
             unk: c.get_value("unknown_token_id").ok(),
             eos: c.get_value("eos_token_id")?,
             bos: c.get_value("bos_token_id").ok(),
-            add_bos: c.get_option_value("add_bos_token")?.unwrap_or(false),
+            add_bos: c
+                .get_option_value("add_bos_token")?
+                .unwrap_or(starts_with_bos),
             add_space_prefix: c.get_option_value("add_space_prefix")?,
         };
 
@@ -1474,6 +1479,45 @@ mod tests {
             ("tokenizer.ggml.eos_token_id".to_string(), Value::U32(0)),
             ("tokenizer.ggml.unknown_token_id".to_string(), Value::U32(2)),
         ])
+    }
+
+    #[test]
+    fn a_plamo2_file_without_the_bos_key_still_adds_it() -> Result<()> {
+        let pieces = [("<|plamo:unk|>", 2), ("<|plamo:bos|>", 3), ("a", 1)];
+        let array = |values: Vec<Value>| Value::Array(values);
+        let mut values: HashMap<String, Value> = [
+            ("model", Value::String("plamo2".to_string())),
+            (
+                "tokens",
+                array(
+                    pieces
+                        .map(|(text, _)| Value::String(text.to_string()))
+                        .to_vec(),
+                ),
+            ),
+            ("scores", array(vec![Value::F32(-1.0); pieces.len()])),
+            (
+                "token_type",
+                array(pieces.map(|(_, kind)| Value::I32(kind)).to_vec()),
+            ),
+            ("bos_token_id", Value::U32(1)),
+            ("eos_token_id", Value::U32(1)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (format!("tokenizer.ggml.{key}"), value))
+        .collect();
+        let ids = |values: &HashMap<String, Value>| -> Result<Vec<u32>> {
+            let tokenizer = convert_gguf_metadata_to_hf_tokenizer(values)?.tokenizer;
+            let encoding = tokenizer.encode("a", true).map_err(anyhow::Error::msg)?;
+            Ok(encoding.get_ids().to_vec())
+        };
+        assert_eq!(ids(&values)?, [1, 2]);
+        values.insert(
+            "tokenizer.ggml.add_bos_token".to_string(),
+            Value::Bool(false),
+        );
+        assert_eq!(ids(&values)?, [2]);
+        Ok(())
     }
 
     #[test]

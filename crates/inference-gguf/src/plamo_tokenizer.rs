@@ -87,6 +87,21 @@ fn isolate(pattern: &str) -> Result<PreTokenizerWrapper> {
     ))
 }
 
+/// The post-processor that starts each text with `bos`.
+pub(crate) fn leading_bos(bos: u32, name: &str) -> Result<TemplateProcessing> {
+    // a template splits its pieces at `:`, which PLaMo's token names hold
+    let special = SpecialToken::new(BOS_PIECE.to_string(), vec![bos], vec![name.to_string()])
+        .map_err(anyhow::Error::msg)?;
+    TemplateProcessing::builder()
+        .try_single(format!("{BOS_PIECE}:0 $A:0"))
+        .map_err(anyhow::Error::msg)?
+        .try_pair(format!("{BOS_PIECE}:0 $A:0 $B:1"))
+        .map_err(anyhow::Error::msg)?
+        .special_tokens(vec![special])
+        .build()
+        .map_err(anyhow::Error::msg)
+}
+
 /// The tokenizer over `tokens` (by id), starting each text with `bos` when given.
 pub fn plamo_tokenizer(
     tokens: &[PlamoToken],
@@ -129,18 +144,7 @@ pub fn plamo_tokenizer(
             .get(bos as usize)
             .context("the BOS token is out of the vocabulary")?
             .text;
-        // a template splits its pieces at `:`, which PLaMo's token names hold
-        let special = SpecialToken::new(BOS_PIECE.to_string(), vec![bos], vec![name.clone()])
-            .map_err(anyhow::Error::msg)?;
-        let template = TemplateProcessing::builder()
-            .try_single(format!("{BOS_PIECE}:0 $A:0"))
-            .map_err(anyhow::Error::msg)?
-            .try_pair(format!("{BOS_PIECE}:0 $A:0 $B:1"))
-            .map_err(anyhow::Error::msg)?
-            .special_tokens(vec![special])
-            .build()
-            .map_err(anyhow::Error::msg)?;
-        tokenizer.with_post_processor(Some(template));
+        tokenizer.with_post_processor(Some(leading_bos(bos, name)?));
     }
     let special = tokens
         .iter()
