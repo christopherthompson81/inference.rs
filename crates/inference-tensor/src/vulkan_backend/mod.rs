@@ -10059,7 +10059,8 @@ mod tests {
         for (dtype, tol) in [
             (DType::F32, 1e-5f32),
             (DType::BF16, 1e-1),
-            (DType::F16, 1e-2),
+            // one rounding step of a sum past 16 is 0.0156
+            (DType::F16, 2e-2),
         ] {
             let typed = base.to_dtype(dtype)?;
             let cpu_f32 = typed.to_dtype(DType::F32)?.permute((0, 2, 3, 1))?;
