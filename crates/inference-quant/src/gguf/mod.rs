@@ -352,13 +352,8 @@ impl GgufMatMul {
                     None
                 }
             });
-            let qt = match vector {
-                Some(v) if imatrix_capable && v.iter().any(|x| *x != 0.0) => {
-                    inference_tensor::quantized::QTensor::quantize_imatrix(&slab, v, dtype)?
-                }
-                _ => inference_tensor::quantized::QTensor::quantize(&slab, dtype)?,
-            };
-            bytes.extend_from_slice(&qt.data()?);
+            let vector = vector.filter(|v| imatrix_capable && v.iter().any(|x| *x != 0.0));
+            bytes.extend(crate::utils::isq::cpu_blocks(&slab, dtype, vector)?);
         }
 
         let _acquired_quantize_guard = guard.acquire(device);

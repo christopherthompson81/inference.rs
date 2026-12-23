@@ -723,7 +723,8 @@ mod tests {
             &device,
             crate::QuantizeOntoGuard::new(),
         )?;
-        let whole = QTensor::quantize_imatrix(&stack, &shared, GgmlDType::Q4K)?;
+        let whole =
+            crate::utils::isq::quantize_on_cpu(&stack, GgmlDType::Q4K, &device, Some(&shared))?;
         assert_eq!(
             per_slab.data()?.to_vec(),
             whole.data()?.to_vec(),

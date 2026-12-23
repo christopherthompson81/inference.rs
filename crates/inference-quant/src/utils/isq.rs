@@ -361,6 +361,48 @@ pub fn try_quantize_cuda(
     Ok(None)
 }
 
+/// `tensor`'s rows as `dtype` blocks, by the quantizer the GPU encoders port, so a weight is the same on every device.
+pub(crate) fn cpu_blocks(
+    tensor: &Tensor,
+    dtype: GgmlDType,
+    imatrix: Option<&[f32]>,
+) -> Result<Vec<u8>> {
+    use inference_tensor::quantized::{QTensor, Quantizer, quantize_blocks};
+    let src = tensor.to_device(&Device::Cpu)?;
+    if !matches!(
+        dtype,
+        GgmlDType::Q4_0
+            | GgmlDType::Q4_1
+            | GgmlDType::Q5_0
+            | GgmlDType::Q5_1
+            | GgmlDType::Q8_0
+            | GgmlDType::Q2K
+            | GgmlDType::Q3K
+            | GgmlDType::Q4K
+            | GgmlDType::Q5K
+            | GgmlDType::Q6K
+    ) {
+        return Ok(QTensor::quantize(&src, dtype)?.data()?.into_owned());
+    }
+    let cols = src.dim(inference_tensor::D::Minus1)?;
+    let values = src
+        .to_dtype(inference_tensor::DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    quantize_blocks(dtype, &values, imatrix, cols, Quantizer::IkLlama)
+}
+
+pub fn quantize_on_cpu(
+    tensor: &Tensor,
+    dtype: GgmlDType,
+    device: &Device,
+    imatrix: Option<&[f32]>,
+) -> Result<inference_tensor::quantized::QTensor> {
+    let blocks = cpu_blocks(tensor, dtype, imatrix)?;
+    let storage = inference_tensor::quantized::QStorage::from_data(blocks.into(), device, dtype)?;
+    inference_tensor::quantized::QTensor::new(storage, tensor.shape())
+}
+
 #[macro_export]
 #[doc(hidden)]
 macro_rules! generate_isq {
@@ -392,11 +434,7 @@ macro_rules! generate_isq {
         {
             qt
         } else {
-            let cpu_src = $tensor.to_device(&inference_tensor::Device::Cpu)?;
-            let initial = inference_tensor::quantized::QTensor::quantize(&cpu_src, dtype)?;
-            let data = initial.data()?;
-            let qstorage = inference_tensor::quantized::QStorage::from_data(data, &$device, dtype)?;
-            inference_tensor::quantized::QTensor::new(qstorage, $tensor.shape())?
+            $crate::utils::isq::quantize_on_cpu(&$tensor, dtype, &$device, None)?
         };
         Arc::new(qt)
     }};
@@ -442,15 +480,7 @@ macro_rules! generate_isq_imatrix {
         {
             qt
         } else {
-            let cpu_src = $tensor.to_device(&inference_tensor::Device::Cpu)?;
-            let initial = if use_imatrix {
-                inference_tensor::quantized::QTensor::quantize_imatrix(&cpu_src, &$imatrix, dtype)?
-            } else {
-                inference_tensor::quantized::QTensor::quantize(&cpu_src, dtype)?
-            };
-            let data = initial.data()?;
-            let qstorage = inference_tensor::quantized::QStorage::from_data(data, &$device, dtype)?;
-            inference_tensor::quantized::QTensor::new(qstorage, $tensor.shape())?
+            $crate::utils::isq::quantize_on_cpu(&$tensor, dtype, &$device, imp)?
         };
         Arc::new(qt)
     }};
