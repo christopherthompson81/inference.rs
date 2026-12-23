@@ -1169,12 +1169,11 @@ fn bind_root_tensors(
     architecture: CanonicalGgufArchitecture,
     bindings: &mut GgufBindingMap,
 ) {
-    bind(
-        archive,
-        bindings,
-        "model.embed_tokens.weight",
-        "token_embd.weight",
-    );
+    let embedding = match loader {
+        NormalLoaderType::Maple => "model.word_embeddings.weight",
+        _ => "model.embed_tokens.weight",
+    };
+    bind(archive, bindings, embedding, "token_embd.weight");
     bind(
         archive,
         bindings,

@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Regenerates the fixtures of tests/integration/published_tiny.rs.
+
+For each model this writes a tiny random checkpoint with the published config fields, tensor names and dtypes, runs the
+model's own Python code on it (transformers, or the code its repository ships) for a prompt and the cached greedy steps
+after it, converts the checkpoint with llama.cpp's convert_hf_to_gguf.py, and fails when llama.cpp's logits for that file
+differ from Python's. The checkpoint, the GGUF and the logits go to crates/inference/tests/fixtures/published_tiny.
+
+The weights are scaled so that every part of a layer moves the logits: a wrong RoPE pairing, window, clamp or norm must
+not hide inside the tests' tolerance.
+
+Repository code is run from `--remote-code <dir>/<name>`, a directory of its own holding the repository's *.py files.
+Read them first: they run as you.
+
+usage: published_tiny_reference.py <llama.cpp checkout> <its build dir> --remote-code DIR [--only NAME]
+"""
+
+import argparse
+import json
+import shutil
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+import torch
+
+import llama_cpp_tiny_reference as llama_cpp
+from llama_cpp_tiny_reference import DECODE_STEPS, PROMPT_ROWS, SHOWN_DIGITS, SPECIALS, VOCAB, norm, rand
+
+FIXTURES = llama_cpp.ROOT / "crates/inference/tests/fixtures/published_tiny"
+SEED = 20261223
+PROMPT_LEN = 24
+LLAMA_CPP_TOLERANCE = 1e-4
+BF16 = torch.bfloat16
+HIDDEN = 32
+IDS = {"bos_token_id": 0, "eos_token_id": 1, "pad_token_id": 2, "vocab_size": VOCAB}
+
+
+def masked_attention(q, k, v, scale, window):
+    """[batch, tokens, heads, head_dim] inputs; q holds the last tokens of k, each seeing `window` keys, itself included."""
+    q, k, v = (t.transpose(1, 2) for t in (q, k, v))
+    k, v = (t.repeat_interleave(q.shape[1] // t.shape[1], 1) for t in (k, v))
+    keys = torch.arange(k.shape[2])
+    behind = keys[-q.shape[2]:, None] - keys[None]
+    seen = (behind >= 0) & (behind < (window or k.shape[2]))
+    scores = (q @ k.transpose(-1, -2) * scale).masked_fill(~seen, float("-inf"))
+    return (scores.softmax(-1) @ v).transpose(1, 2)
+
+
+# transformers 5 dropped the unscaled entry of this table, which remote code written for 4 still reads
+def restore_default_rope_init():
+    from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+
+    def default(config, device=None, **_):
+        head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        dim = int(head_dim * (getattr(config, "partial_rotary_factor", None) or 1.0))
+        return 1.0 / config.rope_theta ** (torch.arange(0, dim, 2).float() / dim), 1.0
+
+    ROPE_INIT_FUNCTIONS.setdefault("default", default)
+
+
+def greedy(model, prompt):
+    ids, cache, tokens, rows = torch.tensor([prompt]), None, [], []
+    with torch.no_grad():
+        for step in range(DECODE_STEPS + 1):
+            out = model(input_ids=ids, past_key_values=cache, use_cache=True)
+            cache = out.past_key_values
+            rows += out.logits[0, -PROMPT_ROWS if step == 0 else -1 :].float().tolist()
+            ids = torch.tensor([[int(out.logits[0, -1].argmax())]])
+            tokens.append(int(ids))
+    return tokens[:DECODE_STEPS], rows
+
+
+def remote_model(checkpoint):
+    """Built directly: `from_pretrained` starts on the meta device, where transformers 4 code loses its RoPE buffers."""
+    from safetensors.torch import load_file
+    from transformers import AutoConfig
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
+    model = get_class_from_dynamic_module(config.auto_map["AutoModelForCausalLM"], checkpoint)(config)
+    model.load_state_dict(load_file(checkpoint / "model.safetensors"), strict=True)
+    return model.float().eval()
+
+
+def transformers_model(checkpoint):
+    from transformers import AutoModelForCausalLM
+
+    model, info = AutoModelForCausalLM.from_pretrained(
+        checkpoint, dtype=torch.float32, attn_implementation="eager", output_loading_info=True)
+    assert not any(info.values()), info
+    return model.eval()
+
+
+MAPLE = IDS | {
+    "architectures": ["MapleForCausalLM"], "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_maple.MapleConfig", "AutoModel": "modeling_maple.MapleModel",
+                 "AutoModelForCausalLM": "modeling_maple.MapleForCausalLM"},
+    "dtype": "bfloat16", "embedding_dropout": 0.0, "head_dim": 16, "hidden_act": "silu", "hidden_size": HIDDEN,
+    "initializer_range": 0.02, "intermediate_size": 64, "layer_types": ["sliding_attention"] * 3 + ["full_attention"],
+    "max_position_embeddings": 512, "max_window_layers": 4, "moe_intermediate_size": 16,
+    "moe_router_enable_expert_bias": False, "nope_on_global_attention": True, "norm_topk_prob": True,
+    "num_attention_heads": 4, "num_experts": 8, "num_experts_per_tok": 3, "num_hidden_layers": 4,
+    "num_key_value_heads": 2, "num_shared_experts": 0, "output_dropout": 0.0, "output_router_logits": False,
+    "partial_rotary_factor": 0.5, "preaffine": False, "quantize": True, "rms_norm_eps": 1e-06, "rope_scaling": None,
+    "rope_theta": 10000, "router_dtype": "fp32", "sliding_window": 8, "tie_word_embeddings": False, "use_cache": True,
+    "use_qk_norm": True, "use_rmsnorm": True,
+}
+
+
+def maple_weights(c):
+    q, kv, ff = 4 * 16, 2 * 16, c["moe_intermediate_size"]
+    tensors = {
+        "model.word_embeddings.weight": rand(VOCAB, HIDDEN), "model.norm.weight": norm(HIDDEN, BF16),
+        "lm_head.weight": rand(VOCAB, HIDDEN),
+    }
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        a, m = f"{p}.self_attn", f"{p}.mlp"
+        tensors |= {
+            f"{p}.input_layernorm.weight": norm(HIDDEN, BF16), f"{p}.post_attention_layernorm.weight": norm(HIDDEN, BF16),
+            f"{a}.q_proj.weight": rand(q, HIDDEN), f"{a}.k_proj.weight": rand(kv, HIDDEN),
+            f"{a}.v_proj.weight": rand(kv, HIDDEN), f"{a}.o_proj.weight": rand(HIDDEN, q),
+            f"{a}.q_norm.weight": norm(16, BF16), f"{a}.k_norm.weight": norm(16, BF16),
+            f"{m}.gate.weight": rand(c["num_experts"], HIDDEN),
+        }
+        for e in range(c["num_experts"]):
+            # gate and up reach past the clamp of 7
+            tensors |= {
+                f"{m}.experts.{e}.gate_proj.weight": rand(ff, HIDDEN, std=1.2),
+                f"{m}.experts.{e}.up_proj.weight": rand(ff, HIDDEN, std=1.2),
+                f"{m}.experts.{e}.down_proj.weight": rand(HIDDEN, ff, std=0.03),
+            }
+    return tensors
+
+
+def maple_model(checkpoint):
+    # Its code calls FlashAttention, whose `(w, 0)` window is w keys behind the token and so one more than llama.cpp's,
+    # and which places a decoded token at the first key; this stand-in follows llama.cpp in both.
+    def flash_attn_func(q, k, v, softmax_scale=None, causal=False, window_size=(-1, -1)):
+        assert causal
+        return masked_attention(q, k, v, softmax_scale, window_size[0] if window_size[0] > 0 else None)
+
+    # transformers looks for a real flash_attn when these load
+    import transformers.integrations.hub_kernels  # noqa: F401
+
+    flash = types.ModuleType("flash_attn")
+    flash.__path__ = []
+    flash.flash_attn_func = flash_attn_func
+    flash.flash_attn_varlen_func = None
+    padding = types.ModuleType("flash_attn.bert_padding")
+    padding.index_first_axis = padding.pad_input = padding.unpad_input = None
+    sys.modules |= {"flash_attn": flash, "flash_attn.bert_padding": padding}
+    restore_default_rope_init()
+    return remote_model(checkpoint)
+
+
+def llama_weights(c, bias=False, mlp=("up_proj", "down_proj"), dtype=BF16):
+    heads, kv, head = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+    ff = c["intermediate_size"]
+    tensors = {
+        "model.embed_tokens.weight": rand(VOCAB, HIDDEN), "model.norm.weight": norm(HIDDEN, dtype),
+        "lm_head.weight": rand(VOCAB, HIDDEN),
+    }
+    if bias:
+        tensors["model.norm.bias"] = rand(HIDDEN)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        shapes = {"q_proj": (heads * head, HIDDEN), "k_proj": (kv * head, HIDDEN), "v_proj": (kv * head, HIDDEN),
+                  "o_proj": (HIDDEN, heads * head)}
+        linears = {f"{p}.self_attn.{name}": shape for name, shape in shapes.items()}
+        linears |= {f"{p}.mlp.{name}": (HIDDEN, ff) if name == "down_proj" else (ff, HIDDEN) for name in mlp}
+        for name, shape in linears.items():
+            tensors[f"{name}.weight"] = rand(*shape)
+            if bias:
+                tensors[f"{name}.bias"] = rand(shape[0])
+        for name in ["input_layernorm", "post_attention_layernorm"]:
+            tensors[f"{p}.{name}.weight"] = norm(HIDDEN, dtype)
+            if bias:
+                tensors[f"{p}.{name}.bias"] = rand(HIDDEN)
+    return tensors
+
+
+# the published ratio of head_dim * heads to hidden_size is one, and the scaled context is 20 times the original
+ARCEE = IDS | {
+    "architectures": ["ArceeForCausalLM"], "attention_bias": False, "attention_dropout": 0.0, "head_dim": 8,
+    "hidden_act": "relu2", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 96,
+    "max_position_embeddings": 320, "mlp_bias": False, "model_type": "arcee", "num_attention_heads": 4,
+    "num_hidden_layers": 2, "num_key_value_heads": 2, "rms_norm_eps": 1e-05,
+    "rope_scaling": {"beta_fast": 32.0, "beta_slow": 1.0, "factor": 20.0, "mscale": 1.0,
+                     "original_max_position_embeddings": 16, "rope_type": "yarn", "type": "yarn"},
+    "rope_theta": 10000.0, "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": False,
+}
+JAIS2 = IDS | {
+    "architectures": ["Jais2ForCausalLM"], "attention_bias": True, "attention_dropout": 0.0, "head_dim": 8,
+    "hidden_act": "relu2", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 256,
+    "layer_norm_eps": 1e-05, "max_position_embeddings": 512, "mlp_bias": True, "model_type": "jais2",
+    "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 4,
+    "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "tie_word_embeddings": False,
+    "dtype": "bfloat16", "use_cache": True,
+}
+
+
+def jais2_weights(c):
+    return llama_weights(c, bias=True)
+
+
+# name: config, weights, the model Python runs (None when no Python code is published), pre-tokenizer
+CASES = {
+    "maple": (MAPLE, maple_weights, maple_model, "qwen2"),
+    "arcee": (ARCEE, llama_weights, transformers_model, "llama-bpe"),
+    "jais2": (JAIS2, jais2_weights, transformers_model, "jais-2"),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("llama_cpp", type=Path)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("--remote-code", type=Path, required=True)
+    parser.add_argument("--only", choices=CASES)
+    args = parser.parse_args()
+    llama, libs = args.llama_cpp.resolve(), args.build.resolve() / "bin"
+    FIXTURES.mkdir(parents=True, exist_ok=True)
+    llama_cpp.write_tokenizer(FIXTURES)
+    failed = False
+    with tempfile.TemporaryDirectory() as work:
+        work = Path(work)
+        program = llama_cpp.compile_logits(llama, libs, work / "logits")
+        for name, (config, weights, python_model, pre) in CASES.items():
+            if args.only not in (None, name):
+                continue
+            torch.manual_seed(SEED)
+            tensors = {k: v.contiguous() for k, v in weights(config).items()}
+            prompt = torch.randint(len(SPECIALS), VOCAB - 5, (PROMPT_LEN,)).tolist()
+            checkpoint = llama_cpp.write_checkpoint(work / name, config, tensors)
+            out = FIXTURES / name
+            out.mkdir(exist_ok=True)
+            for file in ["config.json", "model.safetensors"]:
+                shutil.copy(checkpoint / file, out / file)
+
+            gguf = out / "model.gguf"
+            llama_cpp.convert(llama, checkpoint, pre, gguf)
+            wide = llama_cpp.retype(gguf, work / f"{name}.f32.gguf", llama_cpp.ROUNDED_TYPES, "F32")
+            _, tokens, logits = llama_cpp.run(program, wide, prompt)
+            source = "llama.cpp"
+            if python_model:
+                # empty for a model transformers has
+                for file in (args.remote_code / name).glob("*.py"):
+                    shutil.copy(file, checkpoint)
+                python_tokens, python_logits = greedy(python_model(checkpoint), prompt)
+                worst = llama_cpp.largest_difference(python_logits, logits)
+                agrees = python_tokens == tokens and worst < LLAMA_CPP_TOLERANCE
+                print(f"{name}: llama.cpp is within {worst:.3g} of Python, same tokens {python_tokens == tokens}")
+                failed |= not agrees
+                source, tokens, logits = "python", python_tokens, python_logits
+            # the row after the last token has nothing to check it
+            shown = [[round(x, SHOWN_DIGITS) for x in row] for row in logits[:-1]]
+            (out / "logits.json").write_text(json.dumps(
+                {"source": source, "prompt": prompt, "tokens": tokens, "logits": shown}) + "\n")
+            sizes = {file.name: file.stat().st_size for file in sorted(out.iterdir())}
+            print(f"{name}: {sizes}, generated {tokens}")
+    sys.exit(failed)
+
+
+if __name__ == "__main__":
+    main()

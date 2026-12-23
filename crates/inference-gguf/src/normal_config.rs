@@ -1276,6 +1276,20 @@ fn uniform_value(
     Ok(first)
 }
 
+/// transformers' `layer_types` for a sliding-window pattern.
+fn layer_type_names(sliding: impl IntoIterator<Item = bool>) -> Vec<&'static str> {
+    sliding
+        .into_iter()
+        .map(|sliding| {
+            if sliding {
+                "sliding_attention"
+            } else {
+                "full_attention"
+            }
+        })
+        .collect()
+}
+
 fn exact_div(
     metadata: &MetadataView<'_>,
     field: &str,
@@ -1683,29 +1697,41 @@ fn build_plamo3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 
 fn build_maple(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
+    let missing = |key: &str| {
+        NormalConfigSynthesisError::new(format!("Maple requires `{}`", metadata.key(key)))
+    };
+    let pattern_key = "attention.sliding_window_pattern";
+    let pattern = metadata
+        .sliding_pattern(fields.num_hidden_layers)?
+        .ok_or_else(|| missing(pattern_key))?;
+    let rotary_dim = metadata.required_usize("rope.dimension_count")?;
     let mut config = fields.rms_json();
     config.insert("head_dim".into(), json!(fields.head_dim));
-    config.insert(
-        "num_experts".into(),
-        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
-    );
-    config.insert(
-        "num_experts_per_tok".into(),
-        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
-    );
-    if let Some(moe_inter) = metadata.optional_usize("expert_feed_forward_length")? {
-        config.insert("moe_intermediate_size".into(), json!(moe_inter));
+    config.insert("layer_types".into(), json!(layer_type_names(pattern)));
+    #[allow(clippy::cast_precision_loss)]
+    let partial_rotary_factor = rotary_dim as f64 / fields.head_dim as f64;
+    config.insert("partial_rotary_factor".into(), json!(partial_rotary_factor));
+    for (gguf_key, config_key) in [
+        ("expert_count", "num_experts"),
+        ("expert_used_count", "num_experts_per_tok"),
+        ("expert_feed_forward_length", "moe_intermediate_size"),
+    ] {
+        config.insert(
+            config_key.into(),
+            json!(metadata.required_uniform_usize(gguf_key)?),
+        );
     }
-    if let Some(swa) = metadata.optional_usize("attention.sliding_window")? {
-        config.insert("sliding_window".into(), json!(swa));
+    let clamp_key = "swiglu_clamp_exp";
+    let clamps = metadata
+        .optional_raw_f64_values(&metadata.key(clamp_key))?
+        .ok_or_else(|| missing(clamp_key))?;
+    let clamp = clamps.first().ok_or_else(|| missing(clamp_key))?;
+    if clamps.iter().any(|other| other != clamp) {
+        return Err(NormalConfigSynthesisError::new(format!(
+            "Maple's layers share one SwiGLU clamp, not {clamps:?}"
+        )));
     }
-    if let Some(rope_dims) = metadata.optional_usize("rope.dimension_count")?
-        && fields.head_dim > 0
-    {
-        #[allow(clippy::cast_precision_loss)]
-        let factor = rope_dims as f32 / fields.head_dim as f32;
-        config.insert("partial_rotary_factor".into(), json!(factor));
-    }
+    config.insert("swiglu_limit".into(), json!(clamp));
     Ok(JsonValue::Object(config))
 }
 
@@ -1779,17 +1805,9 @@ fn build_exaone4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
             let pattern = metadata
                 .sliding_pattern(blocks)?
                 .unwrap_or_else(|| vec![true; blocks]);
-            Ok(pattern
-                .into_iter()
-                .take(fields.num_hidden_layers)
-                .map(|sliding| {
-                    if sliding {
-                        "sliding_attention"
-                    } else {
-                        "full_attention"
-                    }
-                })
-                .collect())
+            Ok(layer_type_names(
+                pattern.into_iter().take(fields.num_hidden_layers),
+            ))
         });
     let mut config = fields.rms_json();
     config.insert("hidden_act".into(), json!("silu"));
@@ -5858,6 +5876,22 @@ mod tests {
                     .into_iter()
                     .map(str::to_string),
             );
+        }
+
+        if matches!(loader, NormalLoaderType::Maple) {
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 128);
+            for (suffix, value) in [
+                (
+                    "attention.sliding_window_pattern",
+                    vec![GgufValue::Bool(true); 4],
+                ),
+                ("swiglu_clamp_exp", vec![GgufValue::F32(7.0); 4]),
+            ] {
+                metadata.insert(
+                    format!("{}.{suffix}", architecture.as_str()),
+                    GgufValue::Array(value),
+                );
+            }
         }
 
         if matches!(

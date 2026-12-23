@@ -4,6 +4,24 @@ use crate::maple::{MapleConfig, MapleModel};
 
 pub struct MapleLoader;
 
+impl MapleConfig {
+    fn shape(&self) -> DecoderLayerShape {
+        DecoderLayerShape {
+            hidden_size: self.hidden_size,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_key_value_heads,
+            head_dim: self.head_dim,
+            qkv_bias: false,
+            o_bias: false,
+            qk_norm: true,
+            norms: 2,
+            mlp: MlpShape::Gated {
+                intermediate_size: 0,
+            },
+        }
+    }
+}
+
 impl NormalModelLoader for MapleLoader {
     fn load(
         &self,
@@ -14,16 +32,12 @@ impl NormalModelLoader for MapleLoader {
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = MapleConfig::from_json(config)?;
         Ok(Box::new(MapleModel::new(
-            &cfg,
+            &cfg.decoder_spec()?,
             vb,
-            false,
+            self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
             attention_mechanism,
         )?))
-    }
-
-    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
-        Ok(false)
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
@@ -31,24 +45,38 @@ impl NormalModelLoader for MapleLoader {
     }
 }
 
+const MAPLE_EXPERTS: &[&str] = &[
+    r"layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$",
+    r"layers\.(\d+)\.mlp\.experts\.(gate_proj|up_proj|down_proj)\.weight$",
+];
+
 impl IsqModelLoader for MapleLoader {
     fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
         isq_regexes(&[
-            r"^model\.embed_tokens\.weight$",
+            r"^model\.word_embeddings\.weight$",
             r"^lm_head\.(weight|bias)$",
         ])
     }
 
     fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
-        isq_regexes(&[
+        let mut regexes = vec![
             r"lm_head\.(weight|bias)$",
             r"layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight$",
-            r"layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$",
-        ])
+        ];
+        regexes.extend(MAPLE_EXPERTS);
+        isq_regexes(&regexes)
     }
 
     fn immediate_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
         self.isq_layer_regexes(config)
+    }
+
+    fn isq_layer_regexes_moqe(&self, _config: &str) -> Result<Vec<Regex>> {
+        isq_regexes(MAPLE_EXPERTS)
+    }
+
+    fn immediate_isq_predicates_moqe(&self, config: &str) -> Result<Vec<Regex>> {
+        self.isq_layer_regexes_moqe(config)
     }
 }
 
@@ -82,29 +110,22 @@ impl DeviceMappedModelLoader for MapleLoader {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = MapleConfig::from_json(config)?;
-        let q = cfg.num_attention_heads * cfg.head_dim();
-        let kv = cfg.kv_heads() * cfg.head_dim();
-        let attn = cfg.hidden_size * (q + 2 * kv) + q * cfg.hidden_size;
-        let mlp = cfg.num_experts * 3 * cfg.hidden_size * cfg.moe_inter();
+        let experts = cfg.num_experts * cfg.hidden_size
+            + cfg.num_experts * 3 * cfg.hidden_size * cfg.moe_intermediate_size
+                / weight_pack_factor;
+        let per_layer = cfg.shape().elems(weight_pack_factor) + experts;
         Ok(vec![
-            (attn + mlp) / weight_pack_factor
-                * dtype.size_in_bytes();
+            per_layer * dtype.size_in_bytes();
             cfg.num_hidden_layers
         ])
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg = MapleConfig::from_json(config)?;
-        Ok(Box::new(ModelConfigMetadata {
-            max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
-            hidden_size: cfg.hidden_size,
-            num_kv_heads: cfg.kv_heads(),
-            num_attn_heads: cfg.num_attention_heads,
-            sliding_window: cfg.sliding_window,
-            k_head_dim: cfg.head_dim(),
-            v_head_dim: cfg.head_dim(),
-            kv_cache_layout: inference_nn::paged_attention::KvCacheLayout::Standard,
-        }))
+        Ok(Box::new(cfg.shape().windowed_model_config(
+            cfg.num_hidden_layers,
+            cfg.max_position_embeddings,
+            cfg.decoder_spec()?.layer_windows,
+        )))
     }
 }

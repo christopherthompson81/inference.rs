@@ -309,6 +309,14 @@ def tensor_names(path):
     return {t.name for t in gguf.GGUFReader(path).tensors}
 
 
+def compile_logits(llama, libs, program):
+    subprocess.run(
+        ["g++", "-std=c++17", "-Wno-deprecated-declarations", ROOT / "scripts/llama_cpp_logits.cpp", f"-I{llama}/include",
+         f"-I{llama}/ggml/include", f"-L{libs}", f"-Wl,-rpath,{libs}", "-lllama", "-lggml", "-lggml-base", "-o", program],
+        check=True)
+    return program
+
+
 def run(program, model, prompt):
     first_row = len(prompt) - PROMPT_ROWS
     command = [program, model, first_row, DECODE_STEPS, *prompt]
@@ -334,11 +342,7 @@ def main():
     failed = False
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
-        program = work / "logits"
-        subprocess.run(
-            ["g++", "-std=c++17", "-Wno-deprecated-declarations", ROOT / "scripts/llama_cpp_logits.cpp", f"-I{llama}/include",
-             f"-I{llama}/ggml/include", f"-L{libs}", f"-Wl,-rpath,{libs}", "-lllama", "-lggml", "-lggml-base", "-o",
-             program], check=True)
+        program = compile_logits(llama, libs, work / "logits")
         GOLDENS.mkdir(parents=True, exist_ok=True)
         for name, (config, weights, pre, prompt_len) in CASES.items():
             if args.only not in (None, name):
