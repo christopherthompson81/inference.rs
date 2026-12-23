@@ -113,6 +113,38 @@ pub struct QuantizeIqGrid<'a> {
     pub rows_per_imatrix: usize,
 }
 
+/// A GGUF ternary 256-value block format encoded by `quantize_tq.comp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TqQuantKind {
+    Tq1_0,
+    Tq2_0,
+}
+
+impl TqQuantKind {
+    pub fn block_bytes(self) -> usize {
+        match self {
+            Self::Tq1_0 => 54,
+            Self::Tq2_0 => 66,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::Tq1_0 => 0,
+            Self::Tq2_0 => 1,
+        }
+    }
+}
+
+/// Quantizes `blocks` consecutive 256-value ternary blocks from `src` into `out`.
+pub struct QuantizeTq<'a> {
+    pub kind: TqQuantKind,
+    pub src_dtype: QuantizeSrcDType,
+    pub src: &'a Arc<Buffer>,
+    pub out: &'a Arc<Buffer>,
+    pub blocks: usize,
+}
+
 /// A GGUF trellis row weight format encoded by `quantize_kt.comp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KtQuantKind {
@@ -508,6 +540,41 @@ impl Recorder<'_> {
         for buffer in [op.src, op.out, op.grid, op.map, op.neighbours, imat_buf] {
             self.retain(buffer.clone());
         }
+        Ok(())
+    }
+
+    /// Records [`QuantizeTq`].
+    pub fn quantize_tq(&self, op: &QuantizeTq<'_>) -> Result<()> {
+        let src_bytes = op.blocks * 256 * op.src_dtype.elem_bytes();
+        let out_bytes = op.blocks * op.kind.block_bytes();
+        if op.src.len() < src_bytes || op.out.len() < out_bytes {
+            return Err(Error::Invalid(format!(
+                "{:?} quantize of {} blocks needs {src_bytes} src / {out_bytes} out bytes, got {} / {}",
+                op.kind,
+                op.blocks,
+                op.src.len(),
+                op.out.len()
+            )));
+        }
+        if op.blocks == 0 {
+            return Ok(());
+        }
+        let push = crate::fp8::push(&[
+            op.blocks,
+            op.kind.code() as usize,
+            op.src_dtype.code() as usize,
+            0,
+        ])?;
+        let groups = op.blocks.div_ceil(K_WORKGROUP_SIZE);
+        let groups_x = crate::ops::grid_x(groups);
+        self.context.kernels.quantize_tq.dispatch(
+            self,
+            &[op.src.buffer, op.out.buffer],
+            &push,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(op.src.clone());
+        self.retain(op.out.clone());
         Ok(())
     }
 
@@ -1972,6 +2039,131 @@ mod tests {
                 assert!(
                     got[..row_bytes].iter().any(|&b| b != 0),
                     "{kind:?}/{src_dtype:?} produced all zeros"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_tq_quantizers_match_reference() -> Result<()> {
+        let Ok(context) = Context::new() else {
+            return Ok(());
+        };
+        let to_trit =
+            |v: f32, inv_d: f32| -> u16 { ((v * inv_d).round().clamp(-1.0, 1.0) + 1.0) as u16 };
+        let ref_tq = |kind: TqQuantKind, values: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity((values.len() / 256) * kind.block_bytes());
+            for blk in values.as_chunks::<256>().0 {
+                let amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let d = half::f16::from_f32(amax);
+                let df = d.to_f32();
+                let inv_d = if df > 0.0 { 1.0 / df } else { 0.0 };
+                match kind {
+                    TqQuantKind::Tq1_0 => {
+                        let mut qs = [0u8; 48];
+                        let mut off = 0usize;
+                        for m in 0..32 {
+                            let mut q = 0u16;
+                            for n in 0..5 {
+                                q = q * 3 + to_trit(blk[off + m + n * 32], inv_d);
+                            }
+                            qs[m] = (q * 256).div_ceil(243) as u8;
+                        }
+                        off += 160;
+                        for m in 0..16 {
+                            let mut q = 0u16;
+                            for n in 0..5 {
+                                q = q * 3 + to_trit(blk[off + m + n * 16], inv_d);
+                            }
+                            qs[32 + m] = (q * 256).div_ceil(243) as u8;
+                        }
+                        off += 80;
+                        let mut qh = [0u8; 4];
+                        for (j, slot) in qh.iter_mut().enumerate() {
+                            let mut q = 0u16;
+                            for n in 0..4 {
+                                q = q * 3 + to_trit(blk[off + j + n * 4], inv_d);
+                            }
+                            *slot = (q * 256).div_ceil(81) as u8;
+                        }
+                        out.extend_from_slice(&qs);
+                        out.extend_from_slice(&qh);
+                        out.extend_from_slice(&d.to_le_bytes());
+                    }
+                    TqQuantKind::Tq2_0 => {
+                        let mut qs = [0u8; 64];
+                        for j in (0..64).step_by(32) {
+                            let base = j * 4;
+                            for m in 0..32 {
+                                let mut b = 0u8;
+                                for l in 0..4 {
+                                    b |= (to_trit(blk[base + l * 32 + m], inv_d) as u8) << (l * 2);
+                                }
+                                qs[j + m] = b;
+                            }
+                        }
+                        out.extend_from_slice(&qs);
+                        out.extend_from_slice(&d.to_le_bytes());
+                    }
+                }
+            }
+            out
+        };
+
+        let blocks = 8usize;
+        let mut raw: Vec<f32> = (0..blocks * 256)
+            .map(|i| ((i as f32 * 0.19).sin()) * 2.0)
+            .collect();
+        raw[256..512].fill(0.0);
+        for kind in [TqQuantKind::Tq1_0, TqQuantKind::Tq2_0] {
+            let out_bytes = blocks * kind.block_bytes();
+            for src_dtype in [
+                QuantizeSrcDType::F32,
+                QuantizeSrcDType::F16,
+                QuantizeSrcDType::Bf16,
+            ] {
+                let (src_bytes, decoded): (Vec<u8>, Vec<f32>) = match src_dtype {
+                    QuantizeSrcDType::F32 => (
+                        raw.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        raw.clone(),
+                    ),
+                    QuantizeSrcDType::F16 => {
+                        let h: Vec<half::f16> =
+                            raw.iter().map(|&v| half::f16::from_f32(v)).collect();
+                        (
+                            h.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                            h.iter().map(|v| v.to_f32()).collect(),
+                        )
+                    }
+                    QuantizeSrcDType::Bf16 => {
+                        let h: Vec<half::bf16> =
+                            raw.iter().map(|&v| half::bf16::from_f32(v)).collect();
+                        (
+                            h.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                            h.iter().map(|v| v.to_f32()).collect(),
+                        )
+                    }
+                };
+                let src = Arc::new(Buffer::with_bytes(context.device(), &src_bytes)?);
+                let out = Arc::new(Buffer::new(
+                    context.device(),
+                    out_bytes.next_multiple_of(4),
+                )?);
+                let op = QuantizeTq {
+                    kind,
+                    src_dtype,
+                    src: &src,
+                    out: &out,
+                    blocks,
+                };
+                context.submit(|r| r.quantize_tq(&op))?;
+                let got = out.read()?;
+                let want = ref_tq(kind, &decoded);
+                assert_eq!(
+                    &got[..out_bytes],
+                    want.as_slice(),
+                    "{kind:?}/{src_dtype:?} byte mismatch"
                 );
             }
         }

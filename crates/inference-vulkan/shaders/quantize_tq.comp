@@ -1,0 +1,157 @@
+#version 450
+// GGUF TQ1_0 (54 B / 256) and TQ2_0 (66 B / 256) ternary weight encoders on Vulkan.
+// Matches crates/inference-tensor/src/quantized/tq.rs byte for byte.
+// Both block sizes are even, so output is written as uint16_t words.
+// Source dtype: 0 = F32, 1 = F16, 2 = BF16.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "bf16.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint KIND_TQ1_0 = 0u;
+const uint KIND_TQ2_0 = 1u;
+
+const uint SRC_F32  = 0u;
+const uint SRC_F16  = 1u;
+const uint SRC_BF16 = 2u;
+
+layout(std430, binding = 0) readonly buffer X32 { float x32[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) writeonly buffer Out16 { uint16_t out16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint blocks;
+    uint kind;
+    uint src_dtype;
+    uint _pad;
+} pc;
+
+float read_val(uint idx) {
+    if (pc.src_dtype == SRC_BF16) return bf16_bits_to_f32(uint(x16[idx]));
+    if (pc.src_dtype == SRC_F16) return unpackHalf2x16(uint(x16[idx])).x;
+    return x32[idx];
+}
+
+// Exact IEEE-754 round-to-nearest-even f32 division (no FP64 required).
+float fdiv_rn(float a, float b) {
+    precise float q = a / b;
+    if (isinf(q) || isnan(q) || q == 0.0 || isinf(b)) return q;
+    precise float aa = abs(a);
+    precise float ab = abs(b);
+    precise float aq = abs(q);
+    precise float inv_b = 1.0 / ab;
+    precise float r = fma(-aq, ab, aa);
+    precise float q1 = fma(r, inv_b, aq);
+    precise float r1 = fma(-q1, ab, aa);
+    uint u = floatBitsToUint(q1);
+    if (r1 > 0.0) {
+        precise float up = uintBitsToFloat(u + 1u);
+        precise float err_cur = r1;
+        precise float err_up = -fma(-up, ab, aa);
+        if (err_up < err_cur || (err_up == err_cur && (u & 1u) == 1u)) u += 1u;
+    } else if (r1 < 0.0 && u > 0u) {
+        precise float dn = uintBitsToFloat(u - 1u);
+        precise float err_cur = -r1;
+        precise float err_dn = fma(-dn, ab, aa);
+        if (err_dn < err_cur || (err_dn == err_cur && (u & 1u) == 1u)) u -= 1u;
+    }
+    uint sign = (floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u;
+    return uintBitsToFloat(u | sign);
+}
+
+// Matches Rust's f32::round (round half away from zero).
+float round_half_away(float x) {
+    precise float ax = abs(x);
+    precise float f = floor(ax);
+    precise float r = (ax - f >= 0.5) ? (f + 1.0) : f;
+    return x < 0.0 ? -r : r;
+}
+
+uint to_trit(float v, float inv_d) {
+    precise float p = v * inv_d;
+    float q = clamp(round_half_away(p), -1.0, 1.0);
+    return uint(int(q) + 1);
+}
+
+void write_tq1_0(uint blk) {
+    uint base_x = blk * 256u;
+    float amax = 0.0;
+    for (uint i = 0u; i < 256u; ++i) {
+        amax = max(amax, abs(read_val(base_x + i)));
+    }
+    uint dh = f32_to_f16_bits(amax);
+    float d = unpackHalf2x16(dh).x;
+    precise float inv_d = d > 0.0 ? fdiv_rn(1.0, d) : 0.0;
+
+    uint qs[48];
+    uint off = 0u;
+    for (uint m = 0u; m < 32u; ++m) {
+        uint q = 0u;
+        for (uint n = 0u; n < 5u; ++n) {
+            q = q * 3u + to_trit(read_val(base_x + off + m + n * 32u), inv_d);
+        }
+        qs[m] = ((q * 256u) + 242u) / 243u;
+    }
+    off += 160u;
+    for (uint m = 0u; m < 16u; ++m) {
+        uint q = 0u;
+        for (uint n = 0u; n < 5u; ++n) {
+            q = q * 3u + to_trit(read_val(base_x + off + m + n * 16u), inv_d);
+        }
+        qs[32u + m] = ((q * 256u) + 242u) / 243u;
+    }
+    off += 80u;
+    uint qh[4];
+    for (uint j = 0u; j < 4u; ++j) {
+        uint q = 0u;
+        for (uint n = 0u; n < 4u; ++n) {
+            q = q * 3u + to_trit(read_val(base_x + off + j + n * 4u), inv_d);
+        }
+        qh[j] = ((q * 256u) + 80u) / 81u;
+    }
+
+    uint o = blk * 27u; // 54 bytes
+    for (uint i = 0u; i < 24u; ++i) {
+        out16[o + i] = uint16_t((qs[2u * i] & 0xffu) | ((qs[2u * i + 1u] & 0xffu) << 8u));
+    }
+    out16[o + 24u] = uint16_t((qh[0] & 0xffu) | ((qh[1] & 0xffu) << 8u));
+    out16[o + 25u] = uint16_t((qh[2] & 0xffu) | ((qh[3] & 0xffu) << 8u));
+    out16[o + 26u] = uint16_t(dh);
+}
+
+void write_tq2_0(uint blk) {
+    uint base_x = blk * 256u;
+    float amax = 0.0;
+    for (uint i = 0u; i < 256u; ++i) {
+        amax = max(amax, abs(read_val(base_x + i)));
+    }
+    uint dh = f32_to_f16_bits(amax);
+    float d = unpackHalf2x16(dh).x;
+    precise float inv_d = d > 0.0 ? fdiv_rn(1.0, d) : 0.0;
+
+    uint qs[64];
+    for (uint j = 0u; j < 64u; j += 32u) {
+        uint base = j * 4u;
+        for (uint m = 0u; m < 32u; ++m) {
+            uint b = 0u;
+            for (uint l = 0u; l < 4u; ++l) {
+                b |= to_trit(read_val(base_x + base + l * 32u + m), inv_d) << (l * 2u);
+            }
+            qs[j + m] = b;
+        }
+    }
+
+    uint o = blk * 33u; // 66 bytes
+    for (uint i = 0u; i < 32u; ++i) {
+        out16[o + i] = uint16_t((qs[2u * i] & 0xffu) | ((qs[2u * i + 1u] & 0xffu) << 8u));
+    }
+    out16[o + 32u] = uint16_t(dh);
+}
+
+void main() {
+    uint blk = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    if (blk >= pc.blocks) return;
+    if (pc.kind == KIND_TQ1_0) write_tq1_0(blk);
+    else if (pc.kind == KIND_TQ2_0) write_tq2_0(blk);
+}
