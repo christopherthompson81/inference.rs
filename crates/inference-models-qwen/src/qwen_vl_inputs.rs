@@ -14,6 +14,7 @@ use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
 use crate::gdn::RecurrentBatchKind;
+use crate::media_inputs::vision_common::validate_media_dimensions;
 use crate::media_inputs::{
     image_processor::PreprocessedImages,
     media::find_placeholder_delimited_ranges,
@@ -34,7 +35,7 @@ use crate::qwen2vl::inputs_processor::{
     IMAGE_PAD, PLACEHOLDER, VIDEO_PAD, VISION_END, VISION_START, apply_mrope_position_deltas,
     expand_media_placeholders, find_sequences, media_data_cached_offset, qwen2_decode_args,
     select_media_batch, select_media_view, shift_media_spans, split_media_pixels,
-    validate_qwen_media_dimensions, validated_mm_features, video_hashes,
+    validated_mm_features, video_hashes,
 };
 use crate::vision::multimodal_layout::{
     MropePositionSource, MultimodalEmbeddingMap, MultimodalEncoderKey, MultimodalItemLayout,
@@ -646,7 +647,7 @@ impl QwenVlInputs<'_> {
         let (image_factor, video_factor) = self.spec.media_resize_factors(config);
         for seq in input_seqs.iter() {
             if let Some(images) = seq.images() {
-                validate_qwen_media_dimensions(images, image_factor)?;
+                validate_media_dimensions(images, image_factor)?;
             }
             if let Some(videos) = seq.videos() {
                 if videos.iter().any(|video| video.frames.is_empty()) {
@@ -656,7 +657,7 @@ impl QwenVlInputs<'_> {
                     .into());
                 }
                 for video in videos {
-                    validate_qwen_media_dimensions(&video.frames, video_factor)?;
+                    validate_media_dimensions(&video.frames, video_factor)?;
                 }
             }
         }

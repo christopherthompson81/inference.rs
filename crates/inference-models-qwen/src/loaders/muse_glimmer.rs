@@ -273,6 +273,7 @@ impl DeviceMappedModelLoader for MuseGlimmerLoader {
         };
         Ok(Box::new(crate::paged_attention::WindowedModelConfig {
             windowed: None,
+            windowed_tail: false,
             base,
             layer_windows,
             // no softcap, sinks or ALiBi: every layer's prefix prefill runs on the fused paged kernel

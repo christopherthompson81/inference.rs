@@ -29,18 +29,32 @@ pub fn fattn_supports(head_dim: usize, has_softcap: bool) -> bool {
 /// Whether fattn reads a paged cache at this head dim and GQA shape.
 pub fn fattn_paged_supports(
     head_dim: usize,
+    value_dim: usize,
     q_heads: usize,
     kv_heads: usize,
     has_softcap: bool,
 ) -> bool {
     #[cfg(feature = "cuda")]
-    let shape = inference_fattn::paged_shape_supported(head_dim, q_heads, kv_heads);
+    let shape = inference_fattn::paged_shape_supported(head_dim, value_dim, q_heads, kv_heads);
     #[cfg(not(feature = "cuda"))]
     let shape = {
-        let _ = (head_dim, q_heads, kv_heads);
+        let _ = (head_dim, value_dim, q_heads, kv_heads);
         false
     };
     shape && (!has_softcap || FATTN_SOFTCAP_HEAD_DIMS.contains(&head_dim))
+}
+
+/// Whether fattn takes these `(batch, heads, seq, head_dim)` operands, whose values are narrower than their keys.
+pub fn fattn_takes_narrow_values(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<bool> {
+    #[cfg(feature = "cuda")]
+    let takes =
+        inference_fattn::narrow_values_supported(q.dim(3)?, v.dim(3)?, q.dim(1)?, k.dim(1)?);
+    #[cfg(not(feature = "cuda"))]
+    let takes = {
+        let _ = (q, k, v);
+        false
+    };
+    Ok(takes)
 }
 
 /// Sinks as fattn takes them: contiguous f32, one per query head.

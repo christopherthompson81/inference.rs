@@ -764,6 +764,9 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         if tp == MultimodalLoaderType::KimiK3Vl && !has_vision_config(config) {
             return Ok(Detected::Normal(NormalLoaderType::KimiK3));
         }
+        if tp == MultimodalLoaderType::MimoV2Mm && !has_vision_config(config) {
+            return Ok(Detected::Normal(NormalLoaderType::MimoV2));
+        }
         if tp == MultimodalLoaderType::Glm5NextVl && !has_vision_config(config) {
             return Ok(Detected::Normal(NormalLoaderType::Glm5Next));
         }
@@ -782,8 +785,11 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
 }
 
 fn has_vision_config(config: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(config)
-        .is_ok_and(|config| config.get("vision_config").is_some())
+    serde_json::from_str::<serde_json::Value>(config).is_ok_and(|config| {
+        config
+            .get("vision_config")
+            .is_some_and(|vision| !vision.is_null())
+    })
 }
 
 fn has_deepseek_v4_vision(config: &str) -> bool {

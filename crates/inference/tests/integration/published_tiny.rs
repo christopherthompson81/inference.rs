@@ -190,7 +190,13 @@ async fn mtp_heads_draft_as_trained() -> anyhow::Result<()> {
     let mut failures = Vec::new();
     // llama.cpp's converter leaves Hy4's heads out
     let both = ["safetensors", "gguf"];
-    for (name, formats) in [("hy3", &both[..]), ("step3p5", &both), ("hy4", &both[..1])] {
+    for (name, formats) in [
+        ("hy3", &both[..]),
+        ("step3p5", &both),
+        ("hy4", &both[..1]),
+        ("mimo_v2", &both),
+        ("mimo_v2_fp8", &both[..1]),
+    ] {
         let mtp = golden(name)?.mtp.expect("the fixture has MTP heads");
         let drafts = Some(mtp.drafts);
         let dir = checkpoint(name, None)?;
@@ -227,7 +233,7 @@ async fn mtp_heads_draft_as_trained() -> anyhow::Result<()> {
 #[tokio::test]
 async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    for name in ["hy3", "step3p5", "hy4"] {
+    for name in ["hy3", "step3p5", "hy4", "mimo_v2", "mimo_v2_fp8"] {
         let golden = golden(name)?;
         let mtp = golden.mtp.as_ref().expect("the fixture has MTP heads");
         let checkpoint = checkpoint(name, None)?;
@@ -397,6 +403,8 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "hy3",
         "hy4",
         "step3p5",
+        "mimo_v2_flash",
+        "mimo_v2",
         "ling",
         "ling2",
         "sarvam",
@@ -1139,6 +1147,53 @@ async fn step3p5() -> anyhow::Result<()> {
             json!({"swiglu_limits": null}),
             json!({"swiglu_limits_shared": null}),
         ],
+    })
+    .await
+}
+
+/// MiMo V2 Flash: values narrower than the keys, twice the K/V heads and a sink on each head of the sliding layers.
+#[tokio::test]
+async fn mimo_v2_flash() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "mimo_v2_flash",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"sliding_window_size": 9}),
+            json!({"partial_rotary_factor": 1.0}),
+            json!({"rope_theta": 10_000.0}),
+            json!({"attention_value_scale": 1.0}),
+            json!({"add_swa_attention_sink_bias": false}),
+        ],
+    })
+    .await
+}
+
+/// MiMo V2.5: one projection for q, k and v.
+#[tokio::test]
+async fn mimo_v2() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "mimo_v2",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"add_swa_attention_sink_bias": false}),
+            json!({"swa_rope_theta": 10.0}),
+            json!({"norm_topk_prob": false}),
+        ],
+    })
+    .await
+}
+
+/// MiMo V2.6's files: an FP8 projection for q, k and v as four ranks saved it, and MXFP4 experts.
+#[tokio::test]
+async fn mimo_v2_fp8() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "mimo_v2_fp8",
+        paged: true,
+        gguf_alone: false,
+        wrong: vec![json!({"attention_value_scale": 1.0})],
     })
     .await
 }

@@ -4,7 +4,7 @@
 use inference_nn::serde_default_fn;
 use inference_nn::{
     amoe, attention, decision, decoder, device_map, dsa, embedding, gdn, kv_cache, layers,
-    media_inputs, model, moe, ops, paged_attention, speculative, utils,
+    media_inputs, model, moe, ops, paged_attention, speculative, utils, vision,
 };
 
 pub mod afmoe;
@@ -84,7 +84,7 @@ inference_nn::json_config!(
     k2_horizon::K2HorizonConfig,
     maple::MapleConfig,
     mimo_v2::MimoV2Config,
-    mimo_v2::multimodal::MimoV2MmConfig,
+    mimo_v2::multimodal::MimoMediaConfig,
     minimax_01::Config,
     minimax_m2::Config,
     minimax_m3::Config,

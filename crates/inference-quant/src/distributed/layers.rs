@@ -3561,7 +3561,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3fn".to_string()),
             modules_to_not_convert: Vec::new(),
-            mxfp4_experts: false,
+            mxfp4_experts: None,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         let layout = PackedOutputLayout::rank_local_interleaved_to_grouped(2, &[2, 2], 1)?;
@@ -3617,7 +3617,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
-            mxfp4_experts: false,
+            mxfp4_experts: None,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         assert!(
@@ -3656,7 +3656,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
-            mxfp4_experts: false,
+            mxfp4_experts: None,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         let layout = PackedOutputLayout::rank_local_interleaved_to_grouped(2, &[1, 1], 1)?;
@@ -3790,7 +3790,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
-            mxfp4_experts: false,
+            mxfp4_experts: None,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         let group = ColumnParallelLayer::new_packed(
@@ -3857,7 +3857,7 @@ mod tests {
             activation_scheme: Some(Fp8ActivationScheme::Dynamic),
             fmt: Some("e4m3".to_string()),
             modules_to_not_convert: Vec::new(),
-            mxfp4_experts: false,
+            mxfp4_experts: None,
         });
         let comm = Arc::new(Comm::from_device(Id::new(), &device, 0, 1)?);
         assert!(

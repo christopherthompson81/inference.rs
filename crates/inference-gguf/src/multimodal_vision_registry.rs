@@ -34,6 +34,7 @@ use super::{
     lighton_ocr_bindings::{self, build_lighton_ocr_bindings, synthesize_lighton_ocr_config},
     ling3_vl_bindings::{self, build_ling3_vl_bindings, synthesize_ling3_vl_config},
     llama4_bindings::build_llama4_bindings,
+    mimo_v2_mm_bindings::{self, build_mimo_v2_mm_bindings, synthesize_mimo_v2_mm_config},
     minicpm_v_bindings::{self, build_minicpm_v_bindings, synthesize_minicpm_v_config},
     minimax_m3_vision_bindings::{
         self, build_minimax_m3_vl_bindings, synthesize_minimax_m3_vl_config,
@@ -125,6 +126,7 @@ pub enum NativeMultimodalGgufFamily {
     VoxtralChat,
     YoutuVl,
     Ling3Vl,
+    MimoV2Mm,
 }
 
 pub struct NativeMultimodalGguf {
@@ -194,6 +196,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::VoxtralChat
                 | NativeMultimodalGgufFamily::YoutuVl
                 | NativeMultimodalGgufFamily::Ling3Vl
+                | NativeMultimodalGgufFamily::MimoV2Mm
         ))
     )
 }
@@ -248,6 +251,7 @@ impl NativeMultimodalGgufFamily {
             Self::VoxtralChat => MultimodalLoaderType::VoxtralChat,
             Self::YoutuVl => MultimodalLoaderType::YoutuVl,
             Self::Ling3Vl => MultimodalLoaderType::BailingMoeV3Vl,
+            Self::MimoV2Mm => MultimodalLoaderType::MimoV2Mm,
         }
     }
 
@@ -295,6 +299,7 @@ impl NativeMultimodalGgufFamily {
             Self::SenseNovaU1 => synthesize_sensenova_u1_config(archive).map(Some),
             Self::YoutuVl => synthesize_youtu_vl_config(archive).map(Some),
             Self::Ling3Vl => synthesize_ling3_vl_config(archive).map(Some),
+            Self::MimoV2Mm => synthesize_mimo_v2_mm_config(archive).map(Some),
             _ => Ok(None),
         }
     }
@@ -325,6 +330,7 @@ impl NativeMultimodalGgufFamily {
             | Self::HunyuanVl
             | Self::Step3Vl
             | Self::Step3p7
+            | Self::MimoV2Mm
             | Self::CogVlm => RopePairing::HalfSplit,
             Self::Glm5NextVl
             | Self::Glm5v
@@ -412,6 +418,7 @@ impl NativeMultimodalGgufFamily {
             Self::VoxtralChat => build_voxtral_bindings(archive),
             Self::YoutuVl => build_youtu_vl_bindings(archive),
             Self::Ling3Vl => build_ling3_vl_bindings(archive),
+            Self::MimoV2Mm => build_mimo_v2_mm_bindings(archive),
             Self::SenseNovaU1 => build_sensenova_u1_bindings(archive),
             Self::CogVlm => build_cogvlm_bindings(archive),
         }
@@ -419,7 +426,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 58] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 59] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,
@@ -595,6 +602,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 58] = [
         ling3_vl_bindings::PROJECTOR,
         ling3_vl_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::Ling3Vl,
+    ),
+    (
+        mimo_v2_mm_bindings::PROJECTOR,
+        mimo_v2_mm_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MimoV2Mm,
     ),
     (
         phi4_vision_bindings::PROJECTOR,
@@ -916,6 +928,12 @@ mod tests {
                 "ling3vl",
                 NativeMultimodalGgufFamily::Ling3Vl,
                 RopePairing::Adjacent,
+            ),
+            (
+                "mimo2",
+                "mimovl",
+                NativeMultimodalGgufFamily::MimoV2Mm,
+                RopePairing::HalfSplit,
             ),
             (
                 "phi3",

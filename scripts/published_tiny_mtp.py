@@ -40,7 +40,7 @@ class Heads:
     masks_first: bool
     # drafts a step; past the heads there are, the last one drafts on
     drafts: int
-    # a head's name, from its layer's number
+    # a head's name, from its layer's number and its own
     name: str = "model.layers.{}"
 
 
@@ -76,7 +76,7 @@ def fitted(heads, layers, first, model, tensors, tokens, prompt_len, run_block, 
 
     parts = []
     for i in range(len(layers)):
-        name = heads.name.format(first + i)
+        name = heads.name.format(first + i, i)
         part = {"eh_proj": tensors[f"{name}.eh_proj.weight"]}
         part |= {norm: tensors[f"{name}.{norm}.weight"] for norm in ["enorm", "hnorm", heads.final_norm]}
         # uneven, so that its two sides differ
@@ -157,7 +157,7 @@ def fitted(heads, layers, first, model, tensors, tokens, prompt_len, run_block, 
                  for name, mistake in mistakes.items()}
     print(f"MTP drafts lead by {lead:.3g} at least, loss {loss:.3g}; with a mistake one trails: {wrong}")
     assert lead > DRAFT_LEAD and max(wrong.values()) < -DRAFT_LEAD
-    return {f"{heads.name.format(first + i)}.{key}.weight": value
+    return {f"{heads.name.format(first + i, i)}.{key}.weight": value
             for i, part in enumerate(stored) for key, value in part.items()}
 
 

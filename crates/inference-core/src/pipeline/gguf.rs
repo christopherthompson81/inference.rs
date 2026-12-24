@@ -2023,6 +2023,7 @@ impl GGUFLoader {
             chat_template_json_filename: paths.get_chat_template_explicit().clone(),
             companion_config: None,
             alignment_tokenizer: None,
+            audio_codec_config: None,
             prompt_encoder: None,
         }))
     }

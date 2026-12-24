@@ -732,6 +732,9 @@ pub(crate) fn get_paths(
             }
             None => None,
         };
+    if !request.loading_uqff {
+        filenames.extend(repo.get_listed(inference_nn::loaders::AUDIO_CODEC_WEIGHTS_FILE)?);
+    }
     let adapter_paths = get_adapter_paths(lora_adapters, request.token_source)?;
     let processor_configs = ProcessorConfigs::fetch(&repo)?;
     let template_filename = match request.chat_template {
@@ -756,6 +759,7 @@ pub(crate) fn get_paths(
             chat_template_json_filename,
             companion_config,
             alignment_tokenizer: None,
+            audio_codec_config: None,
             prompt_encoder: None,
         }),
     )
@@ -768,6 +772,7 @@ struct ProcessorConfigs {
     video_preprocessor_config: Option<PathBuf>,
     processor_config: Option<PathBuf>,
     alignment_tokenizer: Option<PathBuf>,
+    audio_codec_config: Option<PathBuf>,
     prompt_encoder: Option<PathBuf>,
 }
 
@@ -780,6 +785,7 @@ impl ProcessorConfigs {
             processor_config: repo.get_listed("processor_config.json")?,
             alignment_tokenizer: repo
                 .get_listed(inference_nn::loaders::ALIGNMENT_TOKENIZER_FILE)?,
+            audio_codec_config: repo.get_listed(inference_nn::loaders::AUDIO_CODEC_CONFIG_FILE)?,
             prompt_encoder: repo.get_listed(inference_nn::loaders::PROMPT_ENCODER_FILE)?,
         })
     }
@@ -794,6 +800,7 @@ impl ProcessorConfigs {
             video_preprocessor_config: self.video_preprocessor_config,
             processor_config: self.processor_config,
             alignment_tokenizer: self.alignment_tokenizer,
+            audio_codec_config: self.audio_codec_config,
             prompt_encoder: self.prompt_encoder,
             ..paths
         }
@@ -1014,6 +1021,7 @@ pub(crate) fn get_paths_gguf(
             chat_template_json_filename,
             companion_config: None,
             alignment_tokenizer: None,
+            audio_codec_config: None,
             prompt_encoder: None,
         }),
     )
@@ -1114,6 +1122,7 @@ mod tests {
             chat_template_json_filename: None,
             companion_config: None,
             alignment_tokenizer: None,
+            audio_codec_config: None,
             prompt_encoder: None,
         };
         let jinja_path = jinja_path.to_string_lossy().into_owned();
@@ -1150,6 +1159,7 @@ mod tests {
                 chat_template_json_filename: Some(processor.clone()),
                 companion_config: None,
                 alignment_tokenizer: None,
+                audio_codec_config: None,
                 prompt_encoder: None,
             };
             get_chat_template(&paths, None, Some(&processor_name), given, embedded)

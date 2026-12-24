@@ -600,6 +600,7 @@ impl TextModel {
     pub(super) fn model_config_like(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         Arc::new(WindowedModelConfig {
             windowed: None,
+            windowed_tail: false,
             base: self.cfg.clone(),
             layer_windows: self.layer_windows.clone(),
             prefix_features: Some(PrefixPrefillAttentionFeatures::default()),
@@ -940,6 +941,7 @@ mod tests {
         let config: TextConfig = serde_json::from_str("{}").unwrap();
         let windowed = WindowedModelConfig {
             windowed: None,
+            windowed_tail: false,
             base: model_config_metadata(&config, 1),
             layer_windows: config.layer_windows().unwrap(),
             prefix_features: Some(PrefixPrefillAttentionFeatures::default()),

@@ -56,10 +56,7 @@ pub struct ArchMetadata {
 
 impl SupportedArch for NormalLoaderType {
     fn is_listed(&self) -> bool {
-        !matches!(
-            self,
-            Self::Mistral4 | Self::MimoV2 | Self::Chameleon | Self::Dots3Note
-        )
+        !matches!(self, Self::Mistral4 | Self::Chameleon | Self::Dots3Note)
     }
 
     fn arch_metadata(&self) -> ArchMetadata {
@@ -524,11 +521,11 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("stepfun-ai/Step-3.5-Flash")],
             },
             Self::MimoV2 => ArchMetadata {
-                families: &["MiMo-V2-Flash", "MiMo-V2.5"],
+                families: &["MiMo-V2-Flash", "MiMo-V2.5-Pro"],
                 modalities: m,
                 examples: &[
                     ex!("XiaomiMiMo/MiMo-V2-Flash", "MiMo-V2-Flash"),
-                    ex!("XiaomiMiMo/MiMo-V2.5", "MiMo-V2.5"),
+                    ex!("XiaomiMiMo/MiMo-V2.5-Pro", "MiMo-V2.5-Pro"),
                 ],
             },
             Self::InternLm2 => ArchMetadata {
@@ -676,7 +673,7 @@ impl SupportedArch for NormalLoaderType {
 
 impl SupportedArch for MultimodalLoaderType {
     fn is_listed(&self) -> bool {
-        !matches!(self, Self::CogVlm | Self::MuseSpark | Self::MimoV2Mm)
+        !matches!(self, Self::CogVlm | Self::MuseSpark)
     }
 
     fn arch_metadata(&self) -> ArchMetadata {
@@ -1089,9 +1086,12 @@ impl SupportedArch for MultimodalLoaderType {
                 examples: &[ex!("stepfun-ai/Step-3.7-Flash")],
             },
             Self::MimoV2Mm => ArchMetadata {
-                families: &["MiMo-V2.5 VL", "MiMo-V2.5 Omni"],
-                modalities: &[Text, Vision, Audio],
-                examples: &[ex!("XiaomiMiMo/MiMo-V2.5")],
+                families: &["MiMo-V2.5", "MiMo-V2.6"],
+                modalities: &[Text, Vision, Audio, Video],
+                examples: &[
+                    ex!("XiaomiMiMo/MiMo-V2.5"),
+                    ex!("XiaomiMiMo/MiMo-V2.6-Flash-RL"),
+                ],
             },
             Self::HunYuanVL => ArchMetadata {
                 families: &["HunyuanVL", "HunyuanOCR"],

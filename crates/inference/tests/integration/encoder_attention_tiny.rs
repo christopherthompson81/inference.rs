@@ -7,7 +7,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use inference_models_gemma::embedding_gemma2::EmbeddingGemma2Model;
-use inference_models_other::mimo_v2::{audio::MimoAudioEncoder, vision::MimoVlVisionModel};
 use inference_models_qwen::dots::ocr::DotsOcrTower;
 use inference_models_qwen::internvl::{InternVlConfig, InternVlTower};
 use inference_nn::attention::flash_backend_supports_dense_sdpa;
@@ -36,8 +35,6 @@ const INTERMEDIATE: usize = 192;
 const TEXT_HIDDEN: usize = 32;
 const PATCH: usize = 14;
 const IMAGE: usize = 56;
-const MELS: usize = 8;
-const FRAMES: usize = 32;
 const VOCAB: usize = 64;
 const WEIGHT_STD: f32 = 0.1;
 // the f16 kernels are within 2e-3 of the largest value; causal attention is off by at least ten times this
@@ -134,23 +131,6 @@ fn internvl(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
     Ok(InternVlTower::new(&cfg, TEXT_HIDDEN, &vb)?.encode(&image)?)
 }
 
-fn mimo_vision(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
-    let cfg = config(vision_config(json!({"num_key_value_heads": 1})))?;
-    Ok(MimoVlVisionModel::new(&cfg, TEXT_HIDDEN, vb)?.forward(&image(dev)?)?)
-}
-
-fn mimo_audio(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
-    let cfg = config(json!({
-        "n_mels": MELS,
-        "d_model": HIDDEN,
-        "intermediate_size": INTERMEDIATE,
-        "num_hidden_layers": 2,
-        "num_attention_heads": HEADS,
-    }))?;
-    let mel = random_input(&[1, MELS, FRAMES], dev)?;
-    Ok(MimoAudioEncoder::new(&cfg, TEXT_HIDDEN, vb)?.forward(&mel)?)
-}
-
 fn plain_vit(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
     let side = IMAGE / PATCH;
     let shape = VitShape {
@@ -220,10 +200,8 @@ fn embedding_gemma2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tenso
 
 type Encoder = fn(ShardedVarBuilder, &Device) -> anyhow::Result<Tensor>;
 
-const ENCODERS: [(&str, Encoder); 7] = [
+const ENCODERS: [(&str, Encoder); 5] = [
     ("internvl", internvl),
-    ("mimo_vision", mimo_vision),
-    ("mimo_audio", mimo_audio),
     ("plain_vit", plain_vit),
     ("siglip2", siglip2),
     ("dots_ocr", dots_ocr),

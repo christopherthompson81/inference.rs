@@ -1080,6 +1080,7 @@ impl NormalModel for Model {
     fn model_config(&self) -> Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> {
         Arc::new(crate::paged_attention::WindowedModelConfig {
             windowed: None,
+            windowed_tail: false,
             base: self.cfg_metadata.clone(),
             layer_windows: self.cfg.layer_windows(),
             prefix_features: None,

@@ -405,6 +405,11 @@ pub trait ModelPaths: AsAny + Debug + Send + Sync {
         None
     }
 
+    /// The config of the audio codec beside the model, which the loader carries inside the model's config.
+    fn get_audio_codec_config(&self) -> Option<&PathBuf> {
+        None
+    }
+
     /// The Python encoder of a checkpoint that ships no chat template, whose text can tell its prompt format.
     fn get_prompt_encoder(&self) -> Option<&PathBuf> {
         None
@@ -427,6 +432,8 @@ pub struct LocalModelPaths<P: Debug> {
     pub companion_config: Option<P>,
     /// [`inference_nn::loaders::ALIGNMENT_TOKENIZER_FILE`], when the checkpoint has one.
     pub alignment_tokenizer: Option<P>,
+    /// [`inference_nn::loaders::AUDIO_CODEC_CONFIG_FILE`], when the checkpoint has one.
+    pub audio_codec_config: Option<P>,
     /// [`inference_nn::loaders::PROMPT_ENCODER_FILE`], when the checkpoint has one.
     pub prompt_encoder: Option<P>,
 }
@@ -457,6 +464,7 @@ impl<P: Debug> LocalModelPaths<P> {
             chat_template_json_filename,
             companion_config: None,
             alignment_tokenizer: None,
+            audio_codec_config: None,
             prompt_encoder: None,
         }
     }
@@ -501,6 +509,9 @@ impl ModelPaths for LocalModelPaths<PathBuf> {
     }
     fn get_alignment_tokenizer(&self) -> Option<&PathBuf> {
         self.alignment_tokenizer.as_ref()
+    }
+    fn get_audio_codec_config(&self) -> Option<&PathBuf> {
+        self.audio_codec_config.as_ref()
     }
     fn get_prompt_encoder(&self) -> Option<&PathBuf> {
         self.prompt_encoder.as_ref()

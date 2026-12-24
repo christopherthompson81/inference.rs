@@ -419,6 +419,7 @@ mod tests {
             .collect();
         let glimmer = crate::paged_attention::config::WindowedModelConfig {
             windowed: None,
+            windowed_tail: false,
             base,
             layer_windows,
             prefix_features: None,

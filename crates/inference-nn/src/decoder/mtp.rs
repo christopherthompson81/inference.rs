@@ -57,6 +57,8 @@ pub struct MtpSpec {
     pub reads_pre_norm: bool,
     /// The block attends as the stack's sliding layers do.
     pub sliding: bool,
+    /// The block's norm before its feed-forward, when not named as the stack's layers name theirs.
+    pub pre_ffn_norm: Option<&'static str>,
 }
 
 /// What an [`MtpSpec`]'s names sit under.
@@ -88,6 +90,7 @@ impl MtpSpec {
         chain_normed: true,
         reads_pre_norm: false,
         sliding: false,
+        pre_ffn_norm: None,
     };
 }
 
@@ -431,7 +434,10 @@ impl MtpHead<StandardMtpBlock> {
                 };
                 let vb_block = vb_m.pp(mtp.block);
                 let (self_attn, mlp) = builder.build(&load, vb_block.clone())?;
-                let names = spec.norm_names;
+                let names = super::NormNames {
+                    pre_ffn: mtp.pre_ffn_norm.or(spec.norm_names.pre_ffn),
+                    ..spec.norm_names
+                };
                 let norm = |vb: ShardedVarBuilder| {
                     Norm::new(
                         spec.norm,

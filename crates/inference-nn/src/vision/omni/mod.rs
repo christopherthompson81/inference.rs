@@ -1,5 +1,4 @@
-//! What the Qwen2.5-Omni and Qwen3-Omni thinkers share: their prompts, and a decoder on three planes of positions behind
-//! towers for sight and sound.
+//! Towers for sight and sound in front of a text decoder, which reads images, videos and clips in one prompt.
 
 pub mod inputs;
 
@@ -27,10 +26,6 @@ use inputs::OmniTokens;
 
 const ENCODER_CACHE_ITEMS: usize = 32;
 const PLANES: usize = 3;
-pub(crate) const TEXT: &str = "thinker.model";
-pub(crate) const VISION_TOWER: &str = "thinker.visual";
-pub(crate) const AUDIO_TOWER: &str = "thinker.audio_tower";
-pub(crate) const LM_HEAD: &str = "thinker.lm_head";
 
 /// An image's or a video's patches, with its `(t, h, w)` grid of them.
 #[derive(Clone)]
@@ -58,7 +53,7 @@ pub struct OmniArgs {
     pub positions: Option<PromptPlanes>,
 }
 
-/// A thinker's encoders.
+/// A model's encoders.
 pub trait OmniTowers: Send + Sync {
     /// The features of `patches` on a `(1, 3)` grid, then what each of the first decoder layers adds to them.
     fn see(&self, patches: &Tensor, grid: &Tensor) -> Result<Vec<Tensor>>;
@@ -66,28 +61,44 @@ pub trait OmniTowers: Send + Sync {
     fn residual_tensors(&self) -> Vec<(String, Tensor)>;
 }
 
-pub struct OmniThinker {
-    model: &'static str,
+/// What a model says of itself beside its towers and decoder.
+#[derive(Clone, Copy)]
+pub struct OmniNames {
+    pub model: &'static str,
+    /// The text stack's prefix in the checkpoint.
+    pub text: &'static str,
+}
+
+pub struct OmniModel {
+    names: OmniNames,
     tokens: OmniTokens,
     text: CausalLm,
     towers: Box<dyn OmniTowers>,
     encoder_cache: Mutex<EncoderCacheManager>,
+    counted_positions: bool,
 }
 
-impl OmniThinker {
+impl OmniModel {
     pub fn new(
-        model: &'static str,
+        names: OmniNames,
         tokens: OmniTokens,
         text: CausalLm,
         towers: Box<dyn OmniTowers>,
     ) -> Self {
         Self {
-            model,
+            names,
             tokens,
             text,
             towers,
             encoder_cache: Mutex::new(EncoderCacheManager::new(ENCODER_CACHE_ITEMS)),
+            counted_positions: false,
         }
+    }
+
+    /// The decoder counts every token of a prompt, rather than place its media on three planes of positions.
+    pub fn with_counted_positions(mut self) -> Self {
+        self.counted_positions = true;
+        self
     }
 
     // each item's outputs, from the cache where it has them, joined over the items
@@ -135,12 +146,12 @@ impl OmniThinker {
             Some(positions) => positions
                 .reshape((1, batch, tokens))?
                 .repeat((PLANES, 1, 1)),
-            None => inference_tensor::bail!("{} got no positions", self.model),
+            None => inference_tensor::bail!("{} got no positions", self.names.model),
         }
     }
 }
 
-impl MultimodalModel for OmniThinker {
+impl MultimodalModel for OmniModel {
     fn forward(
         &self,
         input_ids: &Tensor,
@@ -174,7 +185,7 @@ impl MultimodalModel for OmniThinker {
             )?;
             for (i, output) in outputs.iter().enumerate() {
                 let place = |onto: &Tensor| {
-                    place_token_features(onto, input_ids, token, output, self.model)
+                    place_token_features(onto, input_ids, token, output, self.names.model)
                 };
                 match i.checked_sub(1) {
                     None => embeds = place(&embeds)?,
@@ -192,15 +203,22 @@ impl MultimodalModel for OmniThinker {
             |clip| Ok(vec![self.towers.hear(clip, &device)?]),
         )?;
         if let Some(heard) = heard.first() {
-            embeds =
-                place_token_features(&embeds, input_ids, self.tokens.audio, heard, self.model)?;
+            embeds = place_token_features(
+                &embeds,
+                input_ids,
+                self.tokens.audio,
+                heard,
+                self.names.model,
+            )?;
         }
 
-        let positions = self.positions(input_ids, positions, ctx)?;
-        let (cos, sin) = self
-            .text
-            .mrope_tables(&positions.to_dtype(DType::I64)?, embeds.dtype())?;
-        ctx.set_rope_tables(cos, sin);
+        if !self.counted_positions {
+            let positions = self.positions(input_ids, positions, ctx)?;
+            let (cos, sin) = self
+                .text
+                .mrope_tables(&positions.to_dtype(DType::I64)?, embeds.dtype())?;
+            ctx.set_rope_tables(cos, sin);
+        }
         if added.is_empty() {
             return self.text.forward_embeds(input_ids, embeds, ctx);
         }
@@ -247,6 +265,12 @@ impl MultimodalModel for OmniThinker {
         NormalModel::config(&self.text)
     }
 
+    fn model_config(
+        &self,
+    ) -> std::sync::Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> {
+        NormalModel::model_config(&self.text)
+    }
+
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn Any> {
         Box::new(OmniArgs::default())
     }
@@ -256,15 +280,15 @@ impl MultimodalModel for OmniThinker {
     }
 }
 
-impl IsqModel for OmniThinker {
+impl IsqModel for OmniModel {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        let text = UnVarBuilder::new().pp(TEXT);
+        let text = UnVarBuilder::new().pp(self.names.text);
         let mut tensors = self.text.residual_tensors_m(text);
         tensors.extend(self.towers.residual_tensors());
         tensors
     }
 }
 
-impl AnyMoeBaseModelMixin for OmniThinker {}
-impl crate::speculative::SpeculativeTargetMixin for OmniThinker {}
-impl crate::model::BlockDiffusionMixin for OmniThinker {}
+impl AnyMoeBaseModelMixin for OmniModel {}
+crate::delegate_speculative_target!(OmniModel, text: CausalLm);
+impl crate::model::BlockDiffusionMixin for OmniModel {}

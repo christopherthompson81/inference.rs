@@ -635,8 +635,8 @@ pub enum QuantizedConfig {
         fmt: Option<String>,
         modules_to_not_convert: Vec<String>,
         /// Routed experts (`<layer>.experts.<n>.<projection>`) hold MXFP4 values instead, as DeepSeek V4's do.
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        mxfp4_experts: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mxfp4_experts: Option<Mxfp4TensorNames>,
     },
     #[serde(rename = "compressed-tensors")]
     CompressedTensors {
@@ -686,7 +686,11 @@ struct RawConfig {
     bnb_4bit_quant_type: Option<String>,
     linear_class: Option<String>,
     quantization_mode: Option<String>,
+    store_dtype: Option<String>,
 }
+
+// the `store_dtype` of an FP8 checkpoint whose experts are MXFP4 (MiMo V2.6)
+const STORED_MXFP4: &str = "mxfp4";
 
 fn raw_quantization_config(
     value: &serde_json::Value,
@@ -760,7 +764,8 @@ impl QuantizedConfig {
                     activation_scheme: raw.activation_scheme,
                     fmt: raw.fmt,
                     modules_to_not_convert,
-                    mxfp4_experts: false,
+                    mxfp4_experts: (raw.store_dtype.as_deref() == Some(STORED_MXFP4))
+                        .then_some(Mxfp4TensorNames::SCALED_WEIGHT),
                 })
             }
             Some(m) if m == "compressed-tensors" || m == "compressed_tensors" => {
@@ -849,10 +854,10 @@ impl QuantizedConfig {
     pub fn resolve_checkpoint(&self, prefix: &str) -> Result<Option<CheckpointLinearSpec>> {
         match self {
             Self::Fp8 {
-                mxfp4_experts: true,
+                mxfp4_experts: Some(names),
                 ..
             } if prefix.contains(MXFP4_EXPERTS_INFIX) => {
-                Ok(Some(CheckpointLinearSpec::Mxfp4(Mxfp4TensorNames::NATIVE)))
+                Ok(Some(CheckpointLinearSpec::Mxfp4(*names)))
             }
             Self::Fp8 {
                 weight_block_size,
@@ -3221,6 +3226,36 @@ pub(crate) fn checkpoint_linear(
         QuantizedConfig::Exl3 { .. } => exl3::linear_b(in_dim, out_dim, bias, vb),
         QuantizedConfig::Bitnet { .. } => bitnet::linear_b(in_dim, out_dim, bias, vb),
     }
+}
+
+/// A fused projection's parts by module name and rows, each of the training run's `ranks` having written its share of
+/// every part before the next rank's.
+pub struct RankedFusion<'a> {
+    pub parts: &'a [(&'a str, usize)],
+    pub ranks: usize,
+}
+
+/// The parts of the FP8 projection `fused` under `vb` as layers of their own; `None` where its weight is not FP8, which
+/// holds each part whole.
+pub fn ranked_fusion_linears(
+    in_dim: usize,
+    fusion: &RankedFusion<'_>,
+    config: &QuantizedConfig,
+    vb: &ShardedVarBuilder,
+    fused: &str,
+) -> Result<Option<Vec<Arc<dyn QuantMethod>>>> {
+    let Some(rows) = fp8_config::RankedRows::load(in_dim, fusion, config, &vb.pp(fused))? else {
+        return Ok(None);
+    };
+    let layers = (0..fusion.parts.len()).map(|part| {
+        let (name, out_dim) = fusion.parts[part];
+        let vb = vb.pp(name);
+        let layer = rows.part(part, &weight_source_load_device(&vb), vb.dtype())?;
+        let spec = LoraLinearSpec::replicated(in_dim, out_dim);
+        let layer = maybe_wrap_dynamic_lora(&vb, layer, spec)?;
+        apply_immediate_isq_sharded(layer, vb, Some(Shard::default()))
+    });
+    layers.collect::<Result<_>>().map(Some)
 }
 
 /// Row group `group` of `groups` of a checkpoint's quantized `[out_dim, in_dim]` weight, as a layer of its own.

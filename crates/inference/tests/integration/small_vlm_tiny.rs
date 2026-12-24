@@ -55,7 +55,8 @@ const NO_PROCESSOR: &str = "{}";
 const GGUF: &str = "model.gguf";
 const MMPROJ: &str = "mmproj.gguf";
 const GGUF_EXTENSION: &str = "gguf";
-const SAMPLE_RATE: u32 = 16_000;
+const DEFAULT_SAMPLE_RATE: u32 = 16_000;
+const HISS_PERIOD: u64 = 1009;
 const VIDEO_FPS: f64 = 2.0;
 const CPU_TOL: f32 = 5e-3;
 const CUDA_TOL: f32 = 6e-2;
@@ -110,6 +111,10 @@ struct Golden {
     /// samples and pitch
     #[serde(default)]
     clips: Vec<(u32, u32)>,
+    #[serde(default = "default_sample_rate")]
+    sample_rate: u32,
+    #[serde(default)]
+    hiss: f64,
     #[serde(default)]
     videos: Vec<Footage>,
     chats: Vec<Chat>,
@@ -117,6 +122,10 @@ struct Golden {
     gguf_chats: Option<Vec<Chat>>,
     /// how far each mistake moves some logit
     wrong: BTreeMap<String, f32>,
+}
+
+const fn default_sample_rate() -> u32 {
+    DEFAULT_SAMPLE_RATE
 }
 
 /// `picture` of the script.
@@ -132,14 +141,17 @@ fn picture((width, height): (u32, u32)) -> DynamicImage {
 }
 
 /// `sound` of the script.
-fn sound((samples, pitch): (u32, u32)) -> AudioInput {
-    let sample = |i: f64| {
-        let turns = (220.0 + 0.01 * f64::from(pitch + 1) * i) * i / f64::from(SAMPLE_RATE);
-        (0.3 * (2.0 * std::f64::consts::PI * turns).sin()) as f32
+fn sound((samples, pitch): (u32, u32), golden: &Golden) -> AudioInput {
+    let sample_rate = golden.sample_rate;
+    let sample = |at: u32| {
+        let i = f64::from(at);
+        let turns = (220.0 + 0.01 * f64::from(pitch + 1) * i) * i / f64::from(sample_rate);
+        let noise = (u64::from(at).pow(2) % HISS_PERIOD) as f64 / HISS_PERIOD as f64 - 0.5;
+        (0.3 * (2.0 * std::f64::consts::PI * turns).sin() + golden.hiss * noise) as f32
     };
     AudioInput {
-        samples: (0..samples).map(|i| sample(f64::from(i))).collect(),
-        sample_rate: SAMPLE_RATE,
+        samples: (0..samples).map(sample).collect(),
+        sample_rate,
         channels: 1,
     }
 }
@@ -153,7 +165,7 @@ fn footage(golden: &Golden, video: &Footage) -> VideoInput {
         DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, moved))
     });
     VideoInput {
-        audio: video.sound.map(|clip| sound(golden.clips[clip])),
+        audio: video.sound.map(|clip| sound(golden.clips[clip], golden)),
         ..VideoInput::from_frames(frames.collect(), VIDEO_FPS, None)
     }
 }
@@ -162,7 +174,14 @@ fn copied(fixture: &Path, gguf: bool) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for entry in std::fs::read_dir(fixture)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == GGUF_EXTENSION) == gguf {
+        if path.is_dir() {
+            let inner = dir.path().join(path.file_name().unwrap());
+            std::fs::create_dir(&inner)?;
+            for file in std::fs::read_dir(&path)? {
+                let file = file?.path();
+                std::fs::copy(&file, inner.join(file.file_name().unwrap()))?;
+            }
+        } else if path.extension().is_some_and(|ext| ext == GGUF_EXTENSION) == gguf {
             std::fs::copy(&path, dir.path().join(path.file_name().unwrap()))?;
         }
     }
@@ -190,7 +209,7 @@ fn request(golden: &Golden, chat: &Chat) -> RequestBuilder {
                         .collect(),
                     audios: of("audio")
                         .iter()
-                        .map(|&i| sound(golden.clips[i]))
+                        .map(|&i| sound(golden.clips[i], golden))
                         .collect(),
                     videos: of("video")
                         .iter()
@@ -584,6 +603,11 @@ async fn qwen2_5_omni_answers_as_transformers() -> anyhow::Result<()> {
 #[tokio::test]
 async fn qwen3_omni_answers_as_transformers() -> anyhow::Result<()> {
     chats_as_published(&Path::new(FIXTURES).join("qwen3_omni")).await
+}
+
+#[tokio::test]
+async fn mimo_v2_mm_answers_as_published() -> anyhow::Result<()> {
+    chats_as_published(&Path::new(FIXTURES).join("mimo_v2_mm")).await
 }
 
 #[tokio::test]

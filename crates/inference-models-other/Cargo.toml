@@ -12,6 +12,7 @@ categories.workspace = true
 license.workspace = true
 
 [dependencies]
+inference-audio.workspace = true
 inference-json.workspace = true
 anyhow.workspace = true
 inference-tensor.workspace = true

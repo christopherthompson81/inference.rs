@@ -1105,7 +1105,7 @@ mod tests {
                 .iter()
                 .map(|module| (*module).to_string())
                 .collect(),
-            mxfp4_experts: false,
+            mxfp4_experts: None,
         }
     }
 
@@ -2121,23 +2121,17 @@ mod tests {
     }
 
     #[test]
-    fn declared_exclusions_make_unlisted_missing_scale_an_error() -> Result<()> {
-        let mut tensors = HashMap::new();
-        tensors.insert(
-            "foo.weight".to_string(),
-            Tensor::zeros((8, 4), DType::F32, &Device::Cpu)?,
-        );
-        let vb = ShardedSafeTensors::wrap(tensors, DType::F32, Device::Cpu).pp("foo");
-        let err = crate::fp8_config::checkpoint_linear_b(
-            4,
-            8,
-            &fp8_config(&["bar"]),
-            false,
-            Shard::default(),
-            vb,
-        )
-        .unwrap_err();
+    fn unlisted_missing_scale_is_an_error_for_fp8_values_only() -> Result<()> {
+        let load = |dtype| {
+            let weight = Tensor::zeros((8, 4), dtype, &Device::Cpu)?;
+            let tensors = HashMap::from([("foo.weight".to_string(), weight)]);
+            let vb = ShardedSafeTensors::wrap(tensors, DType::F32, Device::Cpu).pp("foo");
+            let config = fp8_config(&["bar"]);
+            crate::fp8_config::checkpoint_linear_b(4, 8, &config, false, Shard::default(), vb)
+        };
+        let err = load(DType::F8E4M3).unwrap_err();
         assert!(err.to_string().contains("missing FP8 weight scale"));
+        load(DType::BF16)?;
         Ok(())
     }
 

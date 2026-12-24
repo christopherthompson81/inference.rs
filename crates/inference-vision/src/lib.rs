@@ -38,6 +38,7 @@ pub use pil::{PilFilter, pil_resize, pil_resize_bicubic, pil_resize_rgba_lanczos
 pub use resize::{resize_exact, resize_rgb8};
 pub use torch_resize::{
     aa_bicubic_resize_planar, aa_bicubic_weights, aa_bilinear_resize_planar, bicubic_resize_planar,
+    bilinear_resize_planar,
 };
 pub use transforms::{InterpolateResize, Normalize, Rescale, ToTensor, ToTensorNoNorm};
 

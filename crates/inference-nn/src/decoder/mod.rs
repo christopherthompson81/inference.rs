@@ -425,6 +425,15 @@ pub fn windows_by_type(
         .collect()
 }
 
+/// A learned score for each head on one more key, whose value is zero.
+#[derive(Clone, Copy, Debug)]
+pub struct SinkSpec {
+    pub name: &'static str,
+    /// The layers that have it: those attending in full, and the sliding ones.
+    pub full: bool,
+    pub sliding: bool,
+}
+
 /// The shape and switches of one decoder stack; a model's config builds it.
 #[derive(Clone, Debug, Default)]
 pub struct DecoderSpec {
@@ -460,6 +469,13 @@ pub struct DecoderSpec {
     pub output_gate: Option<OutputGate>,
     /// The sliding layers' heads, where they have their own count (Laguna, Step-3.5).
     pub local_heads: Option<usize>,
+    /// The sliding layers' K/V heads, where they have their own count (MiMo V2).
+    pub local_kv_heads: Option<usize>,
+    /// A value's width, where it is narrower than a query's and a key's `head_dim`.
+    pub value_dim: Option<usize>,
+    /// Multiplies the values.
+    pub value_scale: Option<f64>,
+    pub sinks: Option<SinkSpec>,
     /// Routed experts in place of `v_proj`, on the layers whose feed-forward routes over experts too.
     pub value_experts: Option<ValueExpertsSpec>,
     /// One entry per layer: the sliding window it attends over, or `None` for full attention.
@@ -480,6 +496,8 @@ pub struct DecoderSpec {
     pub o_proj_name: Option<&'static str>,
     /// q, k and v come from one `qkv_proj`; it and the output projection are replicated, not split across ranks.
     pub fused_qkv: bool,
+    /// The ranks an FP8 `qkv_proj` was saved over, each writing its rows of q, k and v together.
+    pub qkv_ranks: Option<usize>,
     /// LoRAs merged into the replicated projections at load, as Phi-4MM's vision adapter is.
     pub static_loras: Option<HashMap<String, StaticLoraConfig>>,
     /// `tanh(scores / cap) * cap` on the attention scores.
@@ -533,6 +551,33 @@ impl DecoderSpec {
         }
     }
 
+    // the q, k and v of an FP8 `qkv_proj` saved over several ranks, under the attention's `vb`
+    fn split_ranks(
+        &self,
+        in_dim: usize,
+        rows: [usize; 3],
+        vb: &ShardedVarBuilder,
+    ) -> Result<Option<QkvProj>> {
+        let (Some(ranks), Some(config)) = (self.qkv_ranks, &self.quantization_config) else {
+            return Ok(None);
+        };
+        let [q, k, v] = rows;
+        let fusion = inference_quant::RankedFusion {
+            parts: &[("q_proj", q), ("k_proj", k), ("v_proj", v)],
+            ranks,
+        };
+        let name = self.module_names.qkv_proj;
+        let split = inference_quant::ranked_fusion_linears(in_dim, &fusion, config, vb, name)?;
+        Ok(split.map(|split| {
+            let [q, k, v] = split.try_into().expect("a layer for each part");
+            QkvProj::Split {
+                q,
+                k,
+                v: ValueProj::Proj(v),
+            }
+        }))
+    }
+
     pub fn num_layers(&self) -> usize {
         self.layer_windows.len()
     }
@@ -555,6 +600,35 @@ impl DecoderSpec {
             Some(heads) if self.layer_windows[layer].is_some() => heads,
             _ => self.num_heads,
         }
+    }
+
+    /// The K/V heads of layer `layer`.
+    pub(crate) fn kv_heads(&self, layer: usize) -> usize {
+        self.kv_heads_of(self.layer_windows[layer].is_some())
+    }
+
+    pub(crate) fn kv_heads_of(&self, sliding: bool) -> usize {
+        match self.local_kv_heads {
+            Some(heads) if sliding => heads,
+            _ => self.num_kv_heads,
+        }
+    }
+
+    pub(crate) fn value_width(&self) -> usize {
+        self.value_dim.unwrap_or(self.head_dim)
+    }
+
+    /// The paged K/V metadata of the sliding layers, where it differs from `full`'s; both for `world_size` ranks.
+    pub(crate) fn windowed_metadata(
+        &self,
+        full: &ModelConfigMetadata,
+        world_size: usize,
+    ) -> Option<ModelConfigMetadata> {
+        (self.local_heads.is_some() || self.local_kv_heads.is_some()).then(|| ModelConfigMetadata {
+            num_attn_heads: self.local_heads.unwrap_or(self.num_heads) / world_size,
+            num_kv_heads: (self.kv_heads_of(true) / world_size).max(1),
+            ..full.clone()
+        })
     }
 
     fn rope(
@@ -826,6 +900,10 @@ pub struct AttentionBlock {
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    value_dim: usize,
+    value_scale: Option<f64>,
+    // the spec's name for the sinks in `sdpa_params`
+    sinks_name: Option<&'static str>,
     rotary_emb: Option<Arc<LayerRope>>,
     alibi: Option<AlibiBias>,
     eager_attention_f32: bool,
@@ -1104,7 +1182,10 @@ impl LayerBuilder for StandardLayers<'_> {
             }
             AttentionImplementation::Eager => None,
             AttentionImplementation::PagedAttention => {
-                let paged = PagedAttention::new(spec.head_dim, load.device, None)?;
+                let mut paged = PagedAttention::new(spec.head_dim, load.device, None)?;
+                if let Some(value_dim) = spec.value_dim {
+                    paged = paged.with_value_dim(value_dim);
+                }
                 Some(
                     if spec.window_keeps_prompt && spec.layer_windows[load.layer_idx].is_some() {
                         paged.with_window_keep()
@@ -1213,7 +1294,10 @@ impl AttentionBlock {
         let place = |name| mapper.set_device(layer_idx, vb.pp(name), loading_isq);
         let o_proj_name = spec.o_proj_name.unwrap_or(O_PROJ);
         let num_heads = spec.heads(layer_idx);
-        let (q_size, kv_size) = (num_heads * head_dim, spec.num_kv_heads * head_dim);
+        let (num_kv_heads, value_dim) = (spec.kv_heads(layer_idx), spec.value_width());
+        let (q_size, k_size) = (num_heads * head_dim, num_kv_heads * head_dim);
+        let v_size = num_kv_heads * value_dim;
+        let attended = num_heads * value_dim;
         let value_experts = spec.value_experts.as_ref().filter(|_| {
             spec.moe
                 .as_ref()
@@ -1221,28 +1305,36 @@ impl AttentionBlock {
         });
         let (qkv, o_proj, world_size, n_kv_groups) = if spec.fused_qkv {
             let part = |name, size| spec.replicated_linear(input, size, spec.qkv_bias, place(name));
-            // llama.cpp's converter takes some fused projections apart
+            // llama.cpp's converter takes some fused projections apart, and so does a UQFF of one several ranks saved
             let has = |name| crate::layers::contains_tensor_or_weight_source(&vb.pp(name), WEIGHT);
-            let qkv = if has("q_proj") && !has(spec.module_names.qkv_proj) {
+            let taken_apart = spec.qkv_ranks.is_some() || !has(spec.module_names.qkv_proj);
+            let qkv = if has("q_proj") && taken_apart {
                 QkvProj::Split {
                     q: part("q_proj", q_size)?,
-                    k: part("k_proj", kv_size)?,
-                    v: ValueProj::Proj(part("v_proj", kv_size)?),
+                    k: part("k_proj", k_size)?,
+                    v: ValueProj::Proj(part("v_proj", v_size)?),
                 }
+            } else if let Some(split) = spec.split_ranks(
+                input,
+                [q_size, k_size, v_size],
+                &mapper.set_device(layer_idx, vb.clone(), loading_isq),
+            )? {
+                split
             } else {
-                QkvProj::Fused(part(spec.module_names.qkv_proj, q_size + 2 * kv_size)?)
+                QkvProj::Fused(part(spec.module_names.qkv_proj, q_size + k_size + v_size)?)
             };
-            let o_proj = spec.replicated_linear(q_size, hidden, spec.o_bias, place(o_proj_name))?;
-            let n_kv_groups = num_heads / spec.num_kv_heads;
+            let o_proj =
+                spec.replicated_linear(attended, hidden, spec.o_bias, place(o_proj_name))?;
+            let n_kv_groups = num_heads / num_kv_heads;
             (qkv, o_proj, 1, n_kv_groups)
         } else {
             let q =
                 ColumnParallelLayer::new(input, q_size, qc, spec.qkv_bias, comm, place("q_proj"))?;
-            let kv_shard = inference_quant::compute_kv_shard(spec.num_kv_heads, head_dim, comm)?;
-            let kv = |name| {
+            let kv = |name, width: usize| {
+                let kv_shard = inference_quant::compute_kv_shard(num_kv_heads, width, comm)?;
                 ColumnParallelLayer::new_with_shard(
                     input,
-                    kv_size,
+                    num_kv_heads * width,
                     qc,
                     spec.qkv_bias,
                     comm,
@@ -1250,20 +1342,19 @@ impl AttentionBlock {
                     place(name),
                 )
             };
-            let k = kv("k_proj")?;
+            let k = kv("k_proj", head_dim)?;
             let v = match value_experts {
                 Some(experts) => ValueProj::Experts(Box::new(ValueExperts::new(
                     experts,
-                    (input, kv_size),
+                    (input, v_size),
                     load,
                     &vb,
                 )?)),
-                None => ValueProj::Proj(kv("v_proj")?),
+                None => ValueProj::Proj(kv("v_proj", value_dim)?),
             };
             let o_proj =
-                RowParallelLayer::new(q_size, hidden, qc, spec.o_bias, comm, place(o_proj_name))?;
-            let n_kv_groups =
-                inference_quant::compute_n_kv_groups(spec.num_kv_heads, num_heads, comm)?;
+                RowParallelLayer::new(attended, hidden, qc, spec.o_bias, comm, place(o_proj_name))?;
+            let n_kv_groups = inference_quant::compute_n_kv_groups(num_kv_heads, num_heads, comm)?;
             (
                 QkvProj::Split { q, k, v },
                 o_proj,
@@ -1279,7 +1370,7 @@ impl AttentionBlock {
                     QkNorm::FullWidth { .. } if world_size > 1 => inference_tensor::bail!(
                         "a q/k norm over the whole projection does not split across tensor-parallel ranks"
                     ),
-                    QkNorm::FullWidth { .. } => (q_size, kv_size),
+                    QkNorm::FullWidth { .. } => (q_size, k_size),
                     _ => (head_dim, head_dim),
                 };
                 let kind = spec.qk_norm_kind.unwrap_or(spec.norm);
@@ -1293,7 +1384,7 @@ impl AttentionBlock {
                         let vb = mapper.set_device(layer_idx, vb.pp(names[0]), false);
                         Norm::per_head(kind, (heads, head_dim), spec.rms_norm_eps, vb)
                     };
-                    return Ok((placement, norm(&q, num_heads)?, norm(&k, spec.num_kv_heads)?));
+                    return Ok((placement, norm(&q, num_heads)?, norm(&k, num_kv_heads)?));
                 }
                 let norm = |names: Vec<&str>, width: usize| -> Result<Norm> {
                     let width = width / names.len();
@@ -1322,7 +1413,7 @@ impl AttentionBlock {
                 let shape = GateShape {
                     input,
                     heads: num_heads,
-                    head_dim,
+                    head_dim: value_dim,
                     replicated: spec.fused_qkv,
                 };
                 LoadedGate::new(gate, shape, qc, comm, |isq| {
@@ -1331,7 +1422,19 @@ impl AttentionBlock {
             })
             .transpose()?;
         let num_heads = num_heads / world_size;
-        let num_kv_heads = (spec.num_kv_heads / world_size).max(1);
+        let num_kv_heads = (num_kv_heads / world_size).max(1);
+        let sliding = spec.layer_windows[layer_idx].is_some();
+        let sinks_name = (spec.sinks)
+            .filter(|sinks| if sliding { sinks.sliding } else { sinks.full })
+            .map(|sinks| sinks.name);
+        let sinks = sinks_name
+            .map(|name| {
+                mapper
+                    .set_device(layer_idx, vb.clone(), false)
+                    .get((num_heads * world_size,), name)?
+                    .narrow(0, comm.rank() % world_size * num_heads, num_heads)
+            })
+            .transpose()?;
         if spec.alibi.is_some() && (paged_attn.is_some() || world_size > 1) {
             inference_tensor::bail!("ALiBi runs without PagedAttention and tensor parallelism");
         }
@@ -1351,6 +1454,9 @@ impl AttentionBlock {
             num_heads,
             num_kv_heads,
             head_dim,
+            value_dim,
+            value_scale: spec.value_scale,
+            sinks_name,
             rotary_emb: (spec.alibi.is_none() && !spec.no_rope_layers.contains(&layer_idx))
                 .then_some(rotary_emb),
             alibi,
@@ -1366,7 +1472,7 @@ impl AttentionBlock {
                     .softmax_scale
                     .unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt()),
                 sliding_window: spec.layer_windows[layer_idx],
-                sinks: None,
+                sinks,
                 chunk: None,
             },
         })
@@ -1396,13 +1502,18 @@ impl AttentionBlock {
             QkvProj::Fused(qkv) => {
                 let qkv = qkv.forward(xs)?;
                 let q_size = self.num_heads * self.head_dim;
-                let kv_size = self.num_kv_heads * self.head_dim;
+                let k_size = self.num_kv_heads * self.head_dim;
+                let v_size = self.num_kv_heads * self.value_dim;
                 (
                     qkv.narrow(D::Minus1, 0, q_size)?,
-                    qkv.narrow(D::Minus1, q_size, kv_size)?,
-                    qkv.narrow(D::Minus1, q_size + kv_size, kv_size)?,
+                    qkv.narrow(D::Minus1, q_size, k_size)?,
+                    qkv.narrow(D::Minus1, q_size + k_size, v_size)?,
                 )
             }
+        };
+        let v = match self.value_scale {
+            Some(scale) => (v * scale)?,
+            None => v,
         };
         // OLMoE norms the whole projections, then clamps
         let (q, k) = match &self.qk_norm {
@@ -1421,9 +1532,9 @@ impl AttentionBlock {
         };
         let heads = |t: Tensor, n: usize| -> Result<Tensor> {
             if q_len != 1 {
-                t.reshape((b_sz, q_len, n, self.head_dim))?.transpose(1, 2)
+                t.reshape((b_sz, q_len, n, ()))?.transpose(1, 2)
             } else {
-                t.reshape((b_sz, n, q_len, self.head_dim))
+                t.reshape((b_sz, n, q_len, ()))
             }
         };
         let (q, k, v) = (
@@ -1646,7 +1757,7 @@ impl LayerAttention for AttentionBlock {
         self.sdpa_params.sliding_window
     }
     fn supports_packed_prefill(&self) -> bool {
-        if self.alibi.is_some() {
+        if self.alibi.is_some() || self.value_dim != self.head_dim {
             return false;
         }
         self.sdpa_params.softcap.is_none()
@@ -1669,6 +1780,9 @@ impl LayerAttention for AttentionBlock {
     }
     fn add_residual(&self, uvb: &UnVarBuilder) {
         self.qk_norm_residual(uvb);
+        if let (Some(name), Some(sinks)) = (self.sinks_name, &self.sdpa_params.sinks) {
+            uvb.add_tensor(name, sinks.clone());
+        }
         if let Some(gate) = &self.output_gate {
             gate.add_residual(uvb);
         }
@@ -2680,6 +2794,8 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     layer_windows: Vec<Option<usize>>,
     // the windowed layers' paged metadata, where it differs from `cfg`
     windowed_cfg: Option<ModelConfigMetadata>,
+    // the MTP heads attend as the windowed layers do
+    windowed_heads: bool,
     mtp: Option<Box<dyn mtp::BuiltinMtpHead>>,
     eagle3: Option<Box<eagle3::Eagle3Drafter>>,
     vocab_size: usize,
@@ -2761,7 +2877,7 @@ impl CausalLm {
             num_attn_heads: spec.num_heads / world_size,
             sliding_window: spec.shape().sliding_window(),
             k_head_dim: spec.head_dim,
-            v_head_dim: spec.head_dim,
+            v_head_dim: spec.value_width(),
             kv_cache_layout: KvCacheLayout::Standard,
         };
         let mut model = Self::with_stack(
@@ -2773,10 +2889,8 @@ impl CausalLm {
             cfg,
         )?;
         model.logit_scale = spec.logit_scale;
-        model.windowed_cfg = spec.local_heads.map(|heads| ModelConfigMetadata {
-            num_attn_heads: heads / world_size,
-            ..model.cfg.clone()
-        });
+        model.windowed_cfg = spec.windowed_metadata(&model.cfg, world_size);
+        model.windowed_heads = spec.mtp.is_some_and(|mtp| mtp.sliding);
         model.muted = MutedTokens::new(&spec.muted_tokens, spec.vocab_size, &model.stack.device)?;
         model.mtp = mtp.map(|head| Box::new(head) as Box<dyn mtp::BuiltinMtpHead>);
         Ok(model)
@@ -2914,6 +3028,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             auxiliary_paged_layers: None,
             layer_windows: windows,
             windowed_cfg: None,
+            windowed_heads: false,
             mtp: None,
             eagle3: None,
             vocab_size: shape.vocab_size,
@@ -3345,6 +3460,7 @@ impl<A: LayerAttention, F: LayerFfn> NormalModel for CausalLm<A, F> {
                 Arc::new(crate::paged_attention::WindowedModelConfig {
                     base: self.cfg.clone(),
                     windowed: self.windowed_cfg.clone(),
+                    windowed_tail: self.windowed_heads,
                     layer_windows: self.layer_windows.clone(),
                     prefix_features: None,
                 })

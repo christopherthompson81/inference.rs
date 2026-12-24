@@ -335,6 +335,7 @@ impl DecoderLayerShape {
         let sliding_window = layer_windows.iter().flatten().next().copied();
         crate::paged_attention::WindowedModelConfig {
             windowed: None,
+            windowed_tail: false,
             base: self.model_config(num_layers, max_seq_len, sliding_window),
             layer_windows,
             prefix_features: None,

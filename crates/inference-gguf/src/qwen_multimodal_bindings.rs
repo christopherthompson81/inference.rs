@@ -1070,6 +1070,16 @@ pub(super) fn bind_qwen2_vl_tower(
     bind_qwen2_vision(&inventory, QwenMultimodalFamily::Qwen2Vl, prefix, bindings)
 }
 
+/// Qwen2.5-VL's tower and merger under `prefix`, likewise.
+pub(super) fn bind_qwen25_vl_tower(
+    archive: &GgufArchive,
+    prefix: &str,
+    bindings: &mut GgufBindingMap,
+) -> Result<()> {
+    let inventory = TensorInventory::from_archive(archive);
+    bind_qwen2_vision(&inventory, QwenMultimodalFamily::Qwen25Vl, prefix, bindings)
+}
+
 fn bind_qwen2_vision(
     inventory: &TensorInventory,
     family: QwenMultimodalFamily,

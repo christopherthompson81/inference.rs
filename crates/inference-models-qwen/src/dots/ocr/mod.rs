@@ -199,6 +199,7 @@ impl DotsOcrTower {
             hidden_size: width,
             num_heads: cfg.num_attention_heads,
             num_kv_heads: cfg.num_attention_heads,
+            head_dim: width / cfg.num_attention_heads,
             patch_size: patch,
             temporal_patch_size: 1,
             spatial_merge_size: cfg.spatial_merge_size,

@@ -85,6 +85,7 @@ impl Qwen2_5VLVisionModel {
             hidden_size: cfg.hidden_size,
             num_heads: cfg.num_heads,
             num_kv_heads: cfg.num_key_value_heads.unwrap_or(cfg.num_heads),
+            head_dim: cfg.hidden_size / cfg.num_heads,
             patch_size: cfg.patch_size,
             temporal_patch_size: cfg.temporal_patch_size,
             spatial_merge_size: cfg.spatial_merge_size,

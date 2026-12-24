@@ -24,7 +24,10 @@ const MAX_DEVICES: usize = 16;
 const MLA_HEAD_DIM: usize = 576;
 // fattn.cu runs these head dims only with the GQA optimisation, which needs a mask (ggml_cuda_get_best_fattn_kernel)
 const GQA_ONLY_HEAD_DIMS: [usize; 3] = [192, 320, 576];
-// Head dims paged calls run at: the mma kernel's, less 40/72 (no mma instance), 192/320 (V narrower than K) and 576
+// K's and V's head dims of the instances with V narrower than K that paged calls take, built for groups of 8 and 16
+const NARROW_VALUE_DIMS: (usize, usize) = (192, 128);
+const NARROW_VALUE_GQA_GROUP: usize = 8;
+// Head dims paged calls run at with V as wide as K: the mma kernel's, less 40/72 (no mma instance)
 const PAGED_HEAD_DIMS: [usize; 7] = [64, 80, 96, 112, 128, 256, 512];
 // ggml_cuda_get_max_cpy_bytes: f32 Q rows load in 16-byte chunks, and gqa_opt_applies wants 16-byte Q strides
 const Q_LOAD_ALIGN: usize = 16;
@@ -875,13 +878,33 @@ pub fn flash_attn(q: &Tensor, k: &Tensor, v: &Tensor, opts: &FattnOptions) -> Re
         .to_dtype(q.dtype())
 }
 
-/// Whether paged calls run at this head dim and GQA shape on this machine: what a paged KV layout can rely on fattn for.
-pub fn paged_shape_supported(head_dim: usize, q_heads: usize, kv_heads: usize) -> bool {
+/// Whether paged calls run at these head dims (K's and V's) and GQA shape on this machine: what a paged KV layout can
+/// rely on fattn for.
+pub fn paged_shape_supported(
+    head_dim: usize,
+    value_dim: usize,
+    q_heads: usize,
+    kv_heads: usize,
+) -> bool {
+    narrow_values_supported(head_dim, value_dim, q_heads, kv_heads)
+        || mma_available()
+            && head_dim == value_dim
+            && kv_heads > 0
+            && q_heads.is_multiple_of(kv_heads)
+            && PAGED_HEAD_DIMS.contains(&head_dim)
+}
+
+/// Whether the mma kernel takes values this much narrower than the keys: MiMo V2's shape.
+pub fn narrow_values_supported(
+    head_dim: usize,
+    value_dim: usize,
+    q_heads: usize,
+    kv_heads: usize,
+) -> bool {
     mma_available()
+        && (head_dim, value_dim) == NARROW_VALUE_DIMS
         && kv_heads > 0
-        && q_heads.is_multiple_of(kv_heads)
-        && PAGED_HEAD_DIMS.contains(&head_dim)
-        && (!GQA_ONLY_HEAD_DIMS.contains(&head_dim) || q_heads > kv_heads)
+        && q_heads.is_multiple_of(kv_heads * NARROW_VALUE_GQA_GROUP)
 }
 
 /// Whether every visible CUDA device runs fattn's mma kernel, which causal, packed and paged calls need.

@@ -64,6 +64,34 @@ pub fn slaney_filterbank_to(
         .collect()
 }
 
+/// `[n_mels][n_fft / 2 + 1]` triangles on the HTK mel scale over 0 to Nyquist, not normalized, as torchaudio's
+/// `melscale_fbanks` has them.
+pub fn htk_filterbank(sample_rate: u32, n_fft: usize, n_mels: usize) -> Vec<Vec<f32>> {
+    let to_mel = |hertz: f64| HTK_MELS * (1.0 + hertz / HTK_BREAK_HERTZ).log10();
+    let to_hertz = |mel: f64| HTK_BREAK_HERTZ * (10f64.powf(mel / HTK_MELS) - 1.0);
+    let n_freqs = n_fft / 2 + 1;
+    let nyquist = f64::from(sample_rate) / 2.0;
+    let top = to_mel(nyquist);
+    let edges = (0..n_mels + 2)
+        .map(|i| to_hertz(top * i as f64 / (n_mels + 1) as f64))
+        .collect::<Vec<_>>();
+    edges
+        .windows(3)
+        .map(|edge| {
+            (0..n_freqs)
+                .map(|i| {
+                    let hertz = i as f64 * nyquist / (n_freqs - 1) as f64;
+                    let rising = (hertz - edge[0]) / (edge[1] - edge[0]);
+                    let falling = (edge[2] - hertz) / (edge[2] - edge[1]);
+                    rising.min(falling).max(0.0) as f32
+                })
+                .collect()
+        })
+        .collect()
+}
+
+const HTK_MELS: f64 = 2595.0;
+const HTK_BREAK_HERTZ: f64 = 700.0;
 const MAGNITUDE_EPS: f32 = 1e-9;
 const LOG_MEL_FLOOR: f32 = 1e-5;
 
@@ -81,8 +109,36 @@ pub struct VocoderLogMel {
 impl VocoderLogMel {
     /// `[frames][n_mels]`.
     pub fn frames(&self, pcm: &[f32]) -> Vec<Vec<f32>> {
-        let (n_fft, hop) = (self.n_fft, self.hop);
-        let pad = (n_fft - hop) / 2;
+        MagnitudeLogMel {
+            n_fft: self.n_fft,
+            hop: self.hop,
+            pad: (self.n_fft - self.hop) / 2,
+            magnitude_eps: MAGNITUDE_EPS,
+            floor: LOG_MEL_FLOOR,
+            filters: slaney_filterbank_to(self.sample_rate, self.n_fft, self.n_mels, self.f_max),
+        }
+        .frames(pcm)
+    }
+}
+
+/// The natural log of filtered periodic-Hann magnitudes, the samples padded by reflection.
+#[derive(Clone, Debug)]
+pub struct MagnitudeLogMel {
+    pub n_fft: usize,
+    pub hop: usize,
+    /// The padding of each side.
+    pub pad: usize,
+    /// Added to each squared magnitude.
+    pub magnitude_eps: f32,
+    pub floor: f32,
+    /// `[n_mels][n_fft / 2 + 1]`
+    pub filters: Vec<Vec<f32>>,
+}
+
+impl MagnitudeLogMel {
+    /// `[frames][n_mels]`.
+    pub fn frames(&self, pcm: &[f32]) -> Vec<Vec<f32>> {
+        let (n_fft, hop, pad) = (self.n_fft, self.hop, self.pad);
         let len = pcm.len();
         let at = |i: isize| -> f32 {
             let last = len as isize - 1;
@@ -99,7 +155,6 @@ impl VocoderLogMel {
         let window: Vec<f32> = (0..n_fft)
             .map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / n_fft as f32).cos())
             .collect();
-        let filters = slaney_filterbank_to(self.sample_rate, n_fft, self.n_mels, self.f_max);
         let fft = plan_forward_f32(n_fft);
         let padded = len + 2 * pad;
         let frames = if padded < n_fft {
@@ -117,16 +172,16 @@ impl VocoderLogMel {
                 fft.process(&mut buffer);
                 let mags: Vec<f32> = buffer[..n_fft / 2 + 1]
                     .iter()
-                    .map(|c| (c.norm_sqr() + MAGNITUDE_EPS).sqrt())
+                    .map(|c| (c.norm_sqr() + self.magnitude_eps).sqrt())
                     .collect();
-                filters
+                self.filters
                     .iter()
                     .map(|f| {
                         f.iter()
                             .zip(&mags)
                             .map(|(w, m)| w * m)
                             .sum::<f32>()
-                            .max(LOG_MEL_FLOOR)
+                            .max(self.floor)
                             .ln()
                     })
                     .collect()

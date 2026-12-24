@@ -7,13 +7,12 @@ pub const NORMAL_LOADER_TYPE_COUNT: usize = 107;
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
 pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
-    NormalLoaderType::MimoV2,
     NormalLoaderType::InternLm2,
     NormalLoaderType::InternLm3,
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 99;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -59,6 +58,7 @@ pub enum CanonicalGgufArchitecture {
     HyV3,
     HyV4,
     Step35,
+    Mimo2,
     Lfm2,
     Lfm2Moe,
     Inkling2Loop,
@@ -171,6 +171,7 @@ impl CanonicalGgufArchitecture {
             Self::HyV3 => "hy_v3",
             Self::HyV4 => "hy_v4",
             Self::Step35 => "step35",
+            Self::Mimo2 => "mimo2",
             Self::CommandR => "command-r",
             Self::Cohere2 => "cohere2",
             Self::Cohere2Moe => "cohere2moe",
@@ -285,6 +286,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "hy_v3" => Ok(Self::HyV3),
             "hy_v4" => Ok(Self::HyV4),
             "step35" => Ok(Self::Step35),
+            "mimo2" => Ok(Self::Mimo2),
             "command-r" => Ok(Self::CommandR),
             "cohere2" => Ok(Self::Cohere2),
             "cohere2moe" => Ok(Self::Cohere2Moe),
@@ -808,6 +810,7 @@ const EXAONE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone4];
 const HY3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Hy3];
 const HY4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Hy4];
 const STEP35_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Step3p5];
+const MIMO2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MimoV2];
 const EXAONE_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ExaoneMoe];
 const COMMAND_R_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Cohere];
 const COHERE2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Cohere2];
@@ -1582,6 +1585,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
+        architecture: CanonicalGgufArchitecture::Mimo2,
+        compatible_loaders: MIMO2_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
         architecture: CanonicalGgufArchitecture::ExaoneMoe,
         compatible_loaders: EXAONE_MOE_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
@@ -2318,6 +2329,11 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     NativeModelAdapter {
         loader: NormalLoaderType::Step3p5,
         architectures: &[CanonicalGgufArchitecture::Step35],
+        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::MimoV2,
+        architectures: &[CanonicalGgufArchitecture::Mimo2],
         layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
     },
     NativeModelAdapter {

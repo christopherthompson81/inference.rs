@@ -377,7 +377,7 @@ macro_rules! normal_loader_table {
             MimoV2 {
                 cli: "mimo_v2",
                 hf: "MiMoV2ForCausalLM" | "MiMoV2FlashForCausalLM",
-                model_type: "mimo_v2",
+                model_type: "mimo_v2" | "mimo_v2_flash",
                 loader: MimoV2Loader,
                 feature: "models-other",
             },
@@ -786,7 +786,7 @@ macro_rules! multimodal_loader_table {
             },
             MimoV2Mm {
                 cli: "mimo_v2_mm",
-                hf: "MiMoV2VLForConditionalGeneration" | "MiMoV2OmniForConditionalGeneration",
+                hf: "MiMoV2ForCausalLM",
                 loader: MimoV2MmLoader,
                 feature: "models-other",
             },
@@ -832,6 +832,7 @@ impl NormalLoaderType {
                 | Self::Hy4
                 | Self::Step3p5
                 | Self::SarvamMla
+                | Self::MimoV2
         )
     }
 }
@@ -851,6 +852,7 @@ impl MultimodalLoaderType {
                 | Self::MistralSmall4
                 | Self::Cohere2Vision
                 | Self::Step3p7
+                | Self::MimoV2Mm
         )
     }
 }

@@ -61,9 +61,9 @@ pub use backends::fattn_sinks;
 #[cfg(feature = "cuda")]
 use backends::naive::maybe_synchronize;
 pub use backends::{
-    fattn_paged_supports, fattn_supports, flash_attn, flash_backend_supports,
-    flash_backend_supports_dense_sdpa, flash_backend_supports_sdpa, naive_sdpa, sinks_attn,
-    sinks_backend_is_available, sinks_backend_supports,
+    fattn_paged_supports, fattn_supports, fattn_takes_narrow_values, flash_attn,
+    flash_backend_supports, flash_backend_supports_dense_sdpa, flash_backend_supports_sdpa,
+    naive_sdpa, sinks_attn, sinks_backend_is_available, sinks_backend_supports,
 };
 
 // One additive mask for every head runs on fattn; per-head masks, F32 and head dims fattn lacks take the unfused path
@@ -513,6 +513,7 @@ impl Sdpa {
                 flash_backend_supports_sdpa(head_dim, has_softcap, has_window)
             } else {
                 flash_backend_supports_dense_sdpa(head_dim, has_softcap, has_window)
+                    || !has_softcap && fattn_takes_narrow_values(q, k, v)?
             };
             if q.device().is_cuda() && !flash_takes {
                 if flash_params.is_some_and(|params| params.packed) {

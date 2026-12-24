@@ -579,12 +579,26 @@ pub const PROMPT_ENCODER_FILE: &str = "encoding/encoding_dsv4.py";
 
 /// `config` with the alignment `tokenizer`'s JSON under [`ALIGNMENT_TOKENIZER_KEY`].
 pub fn with_alignment_tokenizer(config: &str, tokenizer: &str) -> Result<String> {
+    with_config_at(config, ALIGNMENT_TOKENIZER_KEY, tokenizer)
+}
+
+/// The config and weights of the audio codec a checkpoint keeps in a folder of its own (MiMo V2.5), which the loaders
+/// carry inside the model's config under [`AUDIO_CODEC_KEY`] and among its weight files.
+pub const AUDIO_CODEC_CONFIG_FILE: &str = "audio_tokenizer/config.json";
+pub const AUDIO_CODEC_WEIGHTS_FILE: &str = "audio_tokenizer/model.safetensors";
+pub const AUDIO_CODEC_KEY: &str = "audio_tokenizer";
+
+/// `config` with the audio `codec`'s JSON under [`AUDIO_CODEC_KEY`].
+pub fn with_audio_codec(config: &str, codec: &str) -> Result<String> {
+    with_config_at(config, AUDIO_CODEC_KEY, codec)
+}
+
+fn with_config_at(config: &str, key: &str, value: &str) -> Result<String> {
     let mut config: serde_json::Value = serde_json::from_str(config)?;
-    let tokenizer: serde_json::Value = serde_json::from_str(tokenizer)?;
     config
         .as_object_mut()
         .context("the model config is not a JSON object")?
-        .insert(ALIGNMENT_TOKENIZER_KEY.to_string(), tokenizer);
+        .insert(key.to_string(), serde_json::from_str(value)?);
     Ok(config.to_string())
 }
 

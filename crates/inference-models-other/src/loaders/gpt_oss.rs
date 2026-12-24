@@ -157,6 +157,7 @@ impl DeviceMappedModelLoader for GptOssLoader {
         };
         Ok(Box::new(crate::paged_attention::WindowedModelConfig {
             windowed: None,
+            windowed_tail: false,
             layer_windows: parsed.layer_windows(),
             prefix_features: None,
             base: cfg,
