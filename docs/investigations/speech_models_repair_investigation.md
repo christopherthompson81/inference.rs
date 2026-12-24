@@ -292,3 +292,21 @@ Finding:
 - CPU: 30 to 37 times slower than real time with a load average of 20 from other jobs, F32 and BF16 alike.
 
 Implication: OuteTTS 0.2 and 0.3 500M can be listed. The CPU speed needs a quiet machine to be judged.
+
+## Run 13 - 2026-12-24 00:00
+
+Question: does Chatterbox still match on the CPU now that T3 gives each guided row its own pass, and what are the CPU
+speeds of Chatterbox and OuteTTS on a quiet machine?
+
+Command: `speech_published::chatterbox_speaks_as_its_code` on the CPU, then the server with `--cpu` and the authors' code
+one after the other.
+
+Finding:
+
+- The published weights still give the reference's tokens for all five texts; logits 1.2e-5, mels 2.6e-6, samples 1.4e-3,
+  marked samples 1.3e-3.
+- No quiet moment came. With a load average of 20 to 30 the authors' code took 58 times real time for the sentence it
+  spoke at 11 times before; ours did not finish two sentences in 150 s, nor OuteTTS one in 70 s.
+
+Implication: parity is settled. The CPU real-time factors of both models are not known, only that they are far from real
+time; time them against the authors' code on an idle machine before tuning anything.
