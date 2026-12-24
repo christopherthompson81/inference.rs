@@ -120,6 +120,14 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
             dims_v[0] *= batch_len;
             let batch_k = Tensor::zeros(dims_k.clone(), first_k.dtype(), first_k.device()).unwrap();
             let batch_v = Tensor::zeros(dims_v.clone(), first_v.dtype(), first_v.device()).unwrap();
+            let layout = match if modify_draft_cache {
+                &seqs[0].normal_draft_cache()[layer]
+            } else {
+                &seqs[0].normal_cache()[layer]
+            } {
+                Some(KvCache::Rotating { k, v }) => Some((k.clone(), v.clone())),
+                _ => None,
+            };
             // Fill each sequence's cache slice
             for (i, seq) in seqs.iter_mut().enumerate() {
                 let src_cache = if modify_draft_cache {
@@ -135,7 +143,11 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                         (k.all_data.clone().unwrap(), v.all_data.clone().unwrap())
                     }
                     KvCache::Rotating { k, v } => {
-                        (k.all_data.clone().unwrap(), v.all_data.clone().unwrap())
+                        let (first_k, first_v) = layout.as_ref().expect("one model's caches");
+                        (
+                            k.data_laid_out_like(first_k)?.unwrap(),
+                            v.data_laid_out_like(first_v)?.unwrap(),
+                        )
                     }
                     KvCache::Shared { .. } => continue,
                 };

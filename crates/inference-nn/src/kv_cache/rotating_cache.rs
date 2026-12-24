@@ -79,6 +79,32 @@ impl RotatingCache {
         Ok(data)
     }
 
+    /// The buffer as `other`, of the same length, lays it out: capacity and write position follow how a sequence grew.
+    pub fn data_laid_out_like(&self, other: &Self) -> Result<Option<Tensor>> {
+        let Some(data) = self.all_data.as_ref() else {
+            return Ok(None);
+        };
+        if self.current_seq_len != other.current_seq_len {
+            inference_tensor::bail!(
+                "a batch's sliding caches hold {} and {} tokens",
+                other.current_seq_len,
+                self.current_seq_len
+            );
+        }
+        let capacity = other.capacity_seq_len;
+        if data.dim(self.dim)? == capacity && self.write_pos == other.write_pos {
+            return Ok(Some(data.clone()));
+        }
+        let mut shape = data.dims().to_vec();
+        shape[self.dim] = capacity;
+        let moved = Tensor::zeros(shape, data.dtype(), data.device())?;
+        let window = data
+            .narrow(self.dim, self.window_start(), self.retained_len())?
+            .contiguous()?;
+        moved.slice_set(&window, self.dim, other.window_start())?;
+        Ok(Some(moved))
+    }
+
     pub fn last_append_result(&self) -> Option<&Tensor> {
         self.last_append_result.as_ref()
     }
@@ -385,6 +411,45 @@ mod tests {
             vec![2., 3., 4., 5.]
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn lays_its_window_out_like_another_cache() -> inference_tensor::Result<()> {
+        // past the window in one step, against token by token
+        let mut whole = RotatingCache::new(2, 4, 4);
+        whole.append(&make_src(&[0., 1., 2., 3., 4., 5.])?)?;
+        let mut stepped = RotatingCache::new(2, 4, 4);
+        for token in [10., 11., 12., 13., 14., 15.] {
+            stepped.append(&make_src(&[token])?)?;
+        }
+        assert_ne!(whole.capacity_seq_len, stepped.capacity_seq_len);
+        check_layouts(&whole, &stepped, [3., 4., 5.], [13., 14., 15.])?;
+
+        // grown to the same size by now, and still written elsewhere
+        whole.append(&make_src(&[6.])?)?;
+        stepped.append(&make_src(&[16.])?)?;
+        assert_eq!(whole.capacity_seq_len, stepped.capacity_seq_len);
+        assert_ne!(whole.write_pos, stepped.write_pos);
+        check_layouts(&whole, &stepped, [4., 5., 6.], [14., 15., 16.])
+    }
+
+    // each cache's last tokens have to come back from the other's layout
+    fn check_layouts(
+        a: &RotatingCache,
+        b: &RotatingCache,
+        a_last: [f32; 3],
+        b_last: [f32; 3],
+    ) -> inference_tensor::Result<()> {
+        for (cache, layout, last) in [(a, b, a_last), (b, a, b_last)] {
+            let mut moved = layout.clone();
+            moved.all_data = cache.data_laid_out_like(layout)?;
+            let window = moved.append(&make_src(&[20.])?)?;
+            assert_eq!(
+                window.flatten_all()?.to_vec1::<f32>()?,
+                [&last[..], &[20.]].concat()
+            );
+        }
         Ok(())
     }
 
