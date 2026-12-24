@@ -811,6 +811,9 @@ impl NormalLoaderType {
                 | Self::MinimaxM2
                 | Self::MinimaxM3
                 | Self::Beam
+                | Self::Mistral4
+                | Self::Dots1
+                | Self::Dots3Note
         )
     }
 }
@@ -827,6 +830,8 @@ impl MultimodalLoaderType {
                 | Self::Glm5v
                 | Self::Glm5NextVl
                 | Self::MinimaxM3Vl
+                | Self::MistralSmall4
+                | Self::Cohere2Vision
         )
     }
 }

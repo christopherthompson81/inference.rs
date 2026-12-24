@@ -222,3 +222,21 @@ In a batch without paged attention, two older faults of shared code appeared:
   GLM-5 use the same indexer. Its keys now ride in the sequence's own K cache.
 
 Implication: paged attention, the default on CUDA, had neither fault, which is why nothing had shown them.
+
+## Run 15 - 2026-12-24 04:43
+
+Command: Run 11's comparison over Aya 23 8B in Q4_K_M, whose architecture is Command R's; the published `dots3` and batch
+tests with one fix at a time taken out.
+
+Question: does `CohereForCausalLM` match llama.cpp on real weights, and does each new test fail without its fix?
+
+Finding: PPL 13.8473 against 13.8665, KLD mean 0.00085, median 0.00051, same top token 98.24%.
+
+| Taken out | Result |
+| --- | --- |
+| the norm of dots3's rotated key | `dots3` off by 0.84, batch test fails |
+| the indexer's rotation in pairs | `dots3` off by 2.06, batch test fails |
+| the write position when laying out a sliding cache | nothing failed at first; the unit test now has that case and fails |
+
+Listing: Command A Vision is listed again. It, Mistral Small 4 and dots.llm1 are marked as never run on their published
+weights, all too large here. dots3-note is marked too and stays unlisted: only its text model runs.

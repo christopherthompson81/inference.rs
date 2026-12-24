@@ -685,7 +685,6 @@ impl SupportedArch for MultimodalLoaderType {
             Self::BailingMoeV3Vl
                 | Self::CogVlm
                 | Self::MuseSpark
-                | Self::Cohere2Vision
                 | Self::Step3p7
                 | Self::MimoV2Mm
                 | Self::HunYuanVL
