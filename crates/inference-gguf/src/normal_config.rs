@@ -35,6 +35,8 @@ const GPT_OSS_ALPHA: f64 = 1.702;
 const GPT_OSS_SWIGLU_LIMIT: f64 = 7.0;
 const GPT_OSS_SWA_PERIOD: usize = 2;
 const SMOLLM3_NO_ROPE_INTERVAL: usize = 4;
+/// Mistral Small 4's published query temperature, which llama.cpp's converter leaves out of the file.
+const MISTRAL4_TEMPERATURE_SCALE: f64 = 0.1;
 
 type BuilderFn = fn(&MetadataView<'_>) -> SynthesisResult<JsonValue>;
 type SynthesisResult<T> = Result<T, NormalConfigSynthesisError>;
@@ -113,7 +115,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Mistral4,
-        build: build_deepseek_v2,
+        build: build_mistral4,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::DeepSeekV3,
@@ -406,6 +408,22 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     NormalConfigBuilder {
         loader: NormalLoaderType::Exaone,
         build: build_exaone,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Cohere,
+        build: build_cohere,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Cohere2,
+        build: build_cohere2,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Cohere2Moe,
+        build: build_cohere2_moe,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Dots1,
+        build: build_dots1,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::ExaoneMoe,
@@ -2149,6 +2167,81 @@ fn build_exaone4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(config))
 }
 
+fn cohere_fields(
+    metadata: &MetadataView<'_>,
+    family: &str,
+) -> SynthesisResult<(StandardFields, JsonMap<String, JsonValue>)> {
+    let fields = StandardFields::read(metadata, None)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let mut config = fields.rms_json();
+    config.remove("rms_norm_eps");
+    for (key, value) in [
+        ("layer_norm_eps", json!(fields.norm_epsilon)),
+        ("head_dim", json!(fields.head_dim)),
+        ("logit_scale", json!(metadata.required_f64("logit_scale")?)),
+        ("rope_scaling", linear_or_yarn_scaling(metadata, family)?),
+    ] {
+        config.insert(key.into(), value);
+    }
+    Ok((fields, config))
+}
+
+fn build_cohere(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (_, mut config) = cohere_fields(metadata, "Cohere")?;
+    let qk_norm = metadata.has_tensor_marker("attn_q_norm");
+    config.insert("use_qk_norm".into(), json!(qk_norm));
+    Ok(JsonValue::Object(config))
+}
+
+fn cohere2_fields(
+    metadata: &MetadataView<'_>,
+    family: &str,
+) -> SynthesisResult<JsonMap<String, JsonValue>> {
+    let (fields, mut config) = cohere_fields(metadata, family)?;
+    // the pattern may cover MTP blocks past the decoder's layers
+    let blocks = metadata.required_usize("block_count")?;
+    if let Some(pattern) = metadata.sliding_pattern(blocks)? {
+        let pattern = pattern.into_iter().take(fields.num_hidden_layers);
+        config.insert("layer_types".into(), json!(layer_type_names(pattern)));
+    }
+    Ok(config)
+}
+
+fn build_cohere2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    Ok(JsonValue::Object(cohere2_fields(metadata, "Cohere 2")?))
+}
+
+fn build_cohere2_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut config = cohere2_fields(metadata, "Cohere 2 MoE")?;
+    let count = |key| Ok(metadata.optional_usize(key)?.unwrap_or(0));
+    let expert_size = metadata.required_uniform_usize("expert_feed_forward_length")?;
+    let dense_size = config.insert("intermediate_size".into(), json!(expert_size));
+    let selection = match metadata.expert_gating()? {
+        Some(ExpertGating::Softmax) => "softmax",
+        Some(ExpertGating::Sigmoid) | None => "sigmoid",
+    };
+    let normalized = metadata.optional_bool("expert_weights_norm")?;
+    for (key, value) in [
+        ("prefix_dense_intermediate_size", json!(dense_size)),
+        (
+            "rms_norm_eps",
+            json!(metadata.optional_f64("attention.layer_norm_rms_epsilon")?),
+        ),
+        ("num_experts", json!(count("expert_count")?)),
+        ("num_experts_per_tok", json!(count("expert_used_count")?)),
+        ("num_shared_experts", json!(count("expert_shared_count")?)),
+        (
+            "first_k_dense_replace",
+            json!(count("leading_dense_block_count")?),
+        ),
+        ("expert_selection_fn", json!(selection)),
+        ("norm_topk_prob", json!(normalized.unwrap_or(false))),
+    ] {
+        config.insert(key.into(), value);
+    }
+    Ok(JsonValue::Object(config))
+}
+
 // K-EXAONE: EXAONE 4's attention fields under transformers' MoE names; llama.cpp keeps no MTP layer type, which
 // the checkpoints give as full attention
 fn build_exaone_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -2516,6 +2609,17 @@ fn build_deepseek_v2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
         )));
     }
     build_deepseek(metadata, false)
+}
+
+fn build_mistral4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut config = build_deepseek_v2(metadata)?;
+    let scale = metadata.optional_f64("attention.temperature_scale")?;
+    let mut rope = config["rope_scaling"].take();
+    if rope.is_object() {
+        rope["llama_4_scaling_beta"] = json!(scale.unwrap_or(MISTRAL4_TEMPERATURE_SCALE));
+    }
+    config["rope_parameters"] = rope;
+    Ok(config)
 }
 
 fn build_deepseek_v3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -4151,6 +4255,17 @@ fn build_glm4_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(config))
 }
 
+fn build_dots1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    reject_unsupported_rope_scaling(metadata, "dots.llm1")?;
+    let fields = StandardFields::read(metadata, None)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let mut config = fields.rms_json();
+    config.insert("hidden_act".into(), json!("silu"));
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    insert_common_moe(metadata, &mut config)?;
+    Ok(JsonValue::Object(config))
+}
+
 // llama.cpp's converter writes Qwen 1's full `intermediate_size` (the MLP is half of it) and no trained length
 fn build_qwen1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     reject_unsupported_rope_scaling(metadata, "Qwen")?;
@@ -5730,6 +5845,7 @@ mod tests {
                 | NormalLoaderType::Olmoe
                 | NormalLoaderType::Ernie4_5Moe
                 | NormalLoaderType::ExaoneMoe
+                | NormalLoaderType::Cohere2Moe
                 | NormalLoaderType::Minimax01
                 | NormalLoaderType::MinimaxM2
                 | NormalLoaderType::MinimaxM3
@@ -5786,6 +5902,11 @@ mod tests {
                 let values = vec![GgufValue::F32(0.5); LAYER_COUNT];
                 metadata.insert(key.to_string(), GgufValue::Array(values));
             }
+        }
+        if let NormalLoaderType::Cohere | NormalLoaderType::Cohere2 | NormalLoaderType::Cohere2Moe =
+            loader
+        {
+            insert_f32(&mut metadata, architecture, "logit_scale", 0.25);
         }
         if matches!(loader, NormalLoaderType::MiniCpm3) {
             insert_u32(&mut metadata, architecture, "rope.dimension_count", 32);
@@ -5928,7 +6049,6 @@ mod tests {
                 | NormalLoaderType::Mistral4
                 | NormalLoaderType::Hy4
                 | NormalLoaderType::BailingMoeV3
-                | NormalLoaderType::Dots1
                 | NormalLoaderType::Dots3Note
                 | NormalLoaderType::DeepSeekV3
                 | NormalLoaderType::DeepSeekV32

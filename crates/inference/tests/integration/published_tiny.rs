@@ -217,6 +217,81 @@ async fn arcee() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn cohere() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "cohere",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({QK_ROPE_LAYOUT_CONFIG_KEY: "half_split"}),
+            json!({"rope_theta": 10_000}),
+            json!({"logit_scale": 1.0}),
+        ],
+    })
+    .await
+}
+
+// q and k norms with weights for each head
+#[tokio::test]
+async fn cohere_plus() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "cohere_plus",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"use_qk_norm": false})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cohere2() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "cohere2",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"sliding_window": 9}),
+            json!({"sliding_window_pattern": 3}),
+            json!({"layer_types": vec!["sliding_attention"; 4]}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cohere2_moe() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "cohere2_moe",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"rms_norm_eps": null}),
+            json!({"expert_selection_fn": "softmax"}),
+            json!({"norm_topk_prob": true}),
+            json!({"prefix_dense_sliding_window_pattern": 2}),
+            json!({"layer_types": vec!["full_attention"; 5]}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dots1() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "dots1",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"rope_theta": 10000.0}),
+            json!({"norm_topk_prob": false}),
+            json!({"routed_scaling_factor": 1.0}),
+            json!({"num_experts_per_tok": 3}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
 async fn plamo2() -> anyhow::Result<()> {
     check_published(Published {
         name: "plamo2",

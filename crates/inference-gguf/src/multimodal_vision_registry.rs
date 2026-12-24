@@ -5,6 +5,9 @@ use inference_nn::loaders::MultimodalLoaderType;
 
 use super::{
     cogvlm_bindings::{self, build_cogvlm_bindings, synthesize_cogvlm_config},
+    cohere2_vision_bindings::{
+        self, build_cohere2_vision_bindings, synthesize_cohere2_vision_config,
+    },
     deepseek_ocr_bindings::{self, build_deepseek_ocr_bindings, synthesize_deepseek_ocr_config},
     deepseek_v4_vision_bindings::{
         self, build_deepseek_v4_vision_bindings, synthesize_deepseek_v4_vision_config,
@@ -33,7 +36,8 @@ use super::{
     minimax_m3_vision_bindings::{
         self, build_minimax_m3_vl_bindings, synthesize_minimax_m3_vl_config,
     },
-    mistral3_bindings::build_mistral3_bindings,
+    mistral3_bindings::{self, build_mistral3_bindings},
+    mistral4_bindings::{self, build_mistral_small4_bindings, synthesize_mistral_small4_config},
     multimodal_binding_utils::{metadata_string, projector_type},
     muse_glimmer_bindings::{self, build_muse_glimmer_bindings},
     nemotron_omni_bindings::{
@@ -90,7 +94,9 @@ pub enum NativeMultimodalGgufFamily {
     KimiK25,
     KimiVl,
     LightOnOcr,
+    Cohere2Vision,
     Mistral3,
+    MistralSmall4,
     Llama4,
     Lfm2Audio,
     Lfm2Vl,
@@ -169,6 +175,8 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::SenseNovaU1
                 | NativeMultimodalGgufFamily::CogVlm
                 | NativeMultimodalGgufFamily::LightOnOcr
+                | NativeMultimodalGgufFamily::MistralSmall4
+                | NativeMultimodalGgufFamily::Cohere2Vision
                 | NativeMultimodalGgufFamily::Sarashina2Vision
                 | NativeMultimodalGgufFamily::Phi4Vision
                 | NativeMultimodalGgufFamily::Qwen2Audio
@@ -204,6 +212,8 @@ impl NativeMultimodalGgufFamily {
             Self::KimiVl => MultimodalLoaderType::KimiVl,
             Self::LightOnOcr => MultimodalLoaderType::LightOnOcr,
             Self::Mistral3 => MultimodalLoaderType::Mistral3,
+            Self::MistralSmall4 => MultimodalLoaderType::MistralSmall4,
+            Self::Cohere2Vision => MultimodalLoaderType::Cohere2Vision,
             Self::Llama4 => MultimodalLoaderType::Llama4,
             Self::Lfm2Audio => MultimodalLoaderType::Lfm2Audio,
             Self::Lfm2Vl => MultimodalLoaderType::Lfm2Vl,
@@ -258,6 +268,8 @@ impl NativeMultimodalGgufFamily {
             Self::JanusPro => synthesize_janus_pro_config(archive).map(Some),
             Self::Sarashina2Vision => synthesize_sarashina2_vision_config(archive).map(Some),
             Self::LightOnOcr => synthesize_lighton_ocr_config(archive).map(Some),
+            Self::MistralSmall4 => synthesize_mistral_small4_config(archive).map(Some),
+            Self::Cohere2Vision => synthesize_cohere2_vision_config(archive).map(Some),
             Self::Phi4Vision => synthesize_phi4_vision_config(archive).map(Some),
             Self::Qwen2Audio => synthesize_qwen2_audio_config(archive).map(Some),
             Self::Ultravox => synthesize_ultravox_config(archive).map(Some),
@@ -307,6 +319,8 @@ impl NativeMultimodalGgufFamily {
             | Self::KimiK25
             | Self::KimiVl
             | Self::Mistral3
+            | Self::MistralSmall4
+            | Self::Cohere2Vision
             | Self::Llama4
             | Self::Sarashina2Vision
             | Self::MuseGlimmer
@@ -350,6 +364,8 @@ impl NativeMultimodalGgufFamily {
             Self::KimiK25 => build_kimi_k25_bindings(archive),
             Self::KimiVl => build_kimi_vl_bindings(archive),
             Self::Mistral3 => build_mistral3_bindings(archive),
+            Self::MistralSmall4 => build_mistral_small4_bindings(archive),
+            Self::Cohere2Vision => build_cohere2_vision_bindings(archive),
             Self::Llama4 => build_llama4_bindings(archive),
             Self::Lfm2Audio => build_lfm2_audio_bindings(archive),
             Self::Lfm2Vl => build_lfm2_vl_bindings(archive),
@@ -378,7 +394,17 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 51] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 54] = [
+    (
+        cohere2_vision_bindings::PROJECTOR,
+        cohere2_vision_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Cohere2Vision,
+    ),
+    (
+        cohere2_vision_bindings::PROJECTOR,
+        cohere2_vision_bindings::MOE_TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Cohere2Vision,
+    ),
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,
@@ -447,7 +473,16 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 51] = [
         kimi_vl_bindings::GLM5V_TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::Glm5v,
     ),
-    ("pixtral", "mistral3", NativeMultimodalGgufFamily::Mistral3),
+    (
+        mistral3_bindings::PROJECTOR,
+        "mistral3",
+        NativeMultimodalGgufFamily::Mistral3,
+    ),
+    (
+        mistral3_bindings::PROJECTOR,
+        mistral4_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MistralSmall4,
+    ),
     (
         qwen2_audio_bindings::AF3_PROJECTOR,
         qwen2_audio_bindings::TEXT_ARCHITECTURE,

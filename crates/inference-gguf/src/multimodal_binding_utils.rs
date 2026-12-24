@@ -219,6 +219,13 @@ pub(super) fn under_language_model(text: &GgufBindingMap) -> GgufBindingMap {
         .collect()
 }
 
+/// A text model's bindings with every name behind `prefix`.
+pub(super) fn under_prefix(text: &GgufBindingMap, prefix: &str) -> GgufBindingMap {
+    text.iter()
+        .map(|(native, binding)| (format!("{prefix}.{native}"), binding.clone()))
+        .collect()
+}
+
 /// A SigLIP vision tower under `root`, patch embedding included.
 pub(super) fn bind_siglip_vision(
     inventory: &TensorInventory<'_>,

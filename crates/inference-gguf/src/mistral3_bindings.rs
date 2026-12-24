@@ -1,18 +1,28 @@
+use std::collections::HashMap;
+
 use anyhow::Result;
 use inference_quant::{GgufArchive, GgufBindingMap};
+use inference_tensor::quantized::gguf_file::Value as GgufValue;
+use serde_json::{Value as JsonValue, json};
 
 use super::multimodal_binding_utils::{
     TensorInventory, bind_llama_text, bind_required, bind_required_linear, bind_required_linears,
-    bind_required_with, inverse_llama_permute, metadata_usize, validate_architecture,
+    bind_required_with, inverse_llama_permute, map_usize, metadata_usize, validate_architecture,
     validate_projector,
 };
 
 const FAMILY: &str = "Mistral 3/Pixtral";
+pub const PROJECTOR: &str = "pixtral";
+pub(super) const NAMES: PixtralNames = PixtralNames {
+    family: FAMILY,
+    tower: "vision_tower",
+    projector: "multi_modal_projector",
+};
 pub(super) const VISION_HEAD_COUNT: &str = "clip.vision.attention.head_count";
 
 pub fn build_mistral3_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     validate_architecture(archive, "mistral3")?;
-    validate_projector(archive, "pixtral")?;
+    validate_projector(archive, PROJECTOR)?;
     build_mistral3_bindings_from_inventory(
         &TensorInventory::from_archive(archive),
         metadata_usize(archive, VISION_HEAD_COUNT)?,
@@ -31,13 +41,26 @@ fn build_mistral3_bindings_from_inventory(
         "language_model.lm_head",
         FAMILY,
     )?;
-    let names = PixtralNames {
-        family: FAMILY,
-        tower: "vision_tower",
-        projector: "multi_modal_projector",
-    };
-    bind_pixtral(inventory, &mut bindings, &names, vision_heads)?;
+    bind_pixtral(inventory, &mut bindings, &NAMES, vision_heads)?;
     Ok(bindings)
+}
+
+pub(super) fn spatial_merge_size(metadata: &HashMap<String, GgufValue>) -> Result<usize> {
+    map_usize(metadata, "clip.vision.spatial_merge_size")
+}
+
+/// The tower's part of the published config, from the projector's metadata.
+pub(super) fn pixtral_config(metadata: &HashMap<String, GgufValue>) -> Result<JsonValue> {
+    let vision = |key: &str| map_usize(metadata, &format!("clip.vision.{key}"));
+    Ok(json!({
+        "hidden_size": vision("embedding_length")?,
+        "image_size": vision("image_size")?,
+        "patch_size": vision("patch_size")?,
+        "intermediate_size": vision("feed_forward_length")?,
+        "num_hidden_layers": vision("block_count")?,
+        "num_attention_heads": vision("attention.head_count")?,
+        "hidden_act": "silu",
+    }))
 }
 
 /// Where a model keeps Pixtral's tower and Mistral 3's projector.

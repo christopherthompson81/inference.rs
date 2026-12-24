@@ -32,9 +32,11 @@ import numpy as np
 import torch
 import transformers
 from PIL import Image
+from safetensors import safe_open
 from safetensors.torch import save_file
 
 import llama_cpp_tiny_reference as llama_cpp
+import published_tiny_reference as published_tiny
 from llama_cpp_tiny_reference import VOCAB, norm, rand
 
 FIXTURES = llama_cpp.ROOT / "crates/inference/tests/fixtures/small_vlm_tiny"
@@ -49,6 +51,8 @@ PIXEL_SAMPLES = 400
 HIDDEN, HEADS, KV_HEADS, HEAD_DIM, FF, LAYERS = 64, 4, 2, 16, 96, 2
 CLIP_MEAN = [0.48145466, 0.4578275, 0.40821073]
 CLIP_STD = [0.26862954, 0.26130258, 0.27577711]
+# the largest value of FP8's E4M3
+FP8_MAX = 448
 IMAGENET_MEAN, IMAGENET_STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
 
 # width and height: one that grows a little, one that shrinks, a tall one
@@ -200,6 +204,8 @@ class SmallVlm:
     TWO_IMAGES = True
     # parts of the names of published tensors the fixture leaves out
     ABSENT = ()
+    # and parts of those the published class leaves unread
+    UNREAD = ()
     # what the converted pair answers instead, where the conversion loses something: a context
     as_gguf = None
 
@@ -233,7 +239,7 @@ class SmallVlm:
     def write(self):
         self.out.mkdir(parents=True, exist_ok=True)
         (self.out / "config.json").write_text(json.dumps(self.config(), indent=1) + "\n")
-        weights = {name: t.to(torch.bfloat16).contiguous() for name, t in self.weights().items()}
+        weights = {name: self.stored(name, t).contiguous() for name, t in self.weights().items()}
         save_file(weights, self.out / "model.safetensors", metadata={"format": "pt"})
         llama_cpp.write_tokenizer(self.out)
         for file in ["tokenizer.json", "tokenizer_config.json"]:
@@ -249,6 +255,10 @@ class SmallVlm:
             (self.out / "tokenizer.json").write_text(json.dumps(tokenizer))
         self.write_processor()
 
+    def stored(self, _name, tensor):
+        """A weight in the type the published file has it in."""
+        return tensor.to(torch.bfloat16)
+
     def read(self, file):
         return json.loads((self.out / file).read_text())
 
@@ -258,7 +268,8 @@ class SmallVlm:
         self.model, info = kind.from_pretrained(self.out, **{dtype_name: dtype}, attn_implementation=self.ATTENTION,
                                                 output_loading_info=True, **kwargs)
         missing = [key for key in info["missing_keys"] if not any(part in key for part in self.ABSENT)]
-        assert not missing and not info["unexpected_keys"], info
+        unread = [key for key in info["unexpected_keys"] if not any(part in key for part in self.UNREAD)]
+        assert not missing and not unread, info
         if "device_map" not in kwargs:
             self.model.to(device)
         self.model.eval()
@@ -323,13 +334,69 @@ class SmallVlm:
         return {"images before the text": self.images_first} | self.model_mistakes()
 
 
-class LightOnOcr(SmallVlm):
+class PixtralVlm(SmallVlm):
+    """Pixtral's tower and Mistral 3's projector."""
+
+    # llama.cpp's converter knows the numbered projector modules, up to 2, only below the layer count
+    WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, LONGEST = 32, 2, 3, 48, 14, 196
+
+    def pixtral_config(self):
+        return {
+            "attention_dropout": 0, "dtype": "bfloat16", "head_dim": self.WIDTH // self.TOWER_HEADS,
+            "hidden_act": "silu", "hidden_size": self.WIDTH, "image_size": self.LONGEST,
+            "initializer_range": 0.02, "intermediate_size": self.TOWER_FF, "model_type": "pixtral",
+            "num_attention_heads": self.TOWER_HEADS, "num_channels": 3, "num_hidden_layers": self.TOWER_LAYERS,
+            "patch_size": self.PATCH, "rope_parameters": {"rope_theta": 10000, "rope_type": "default"},
+        }
+
+    def pixtral_weights(self, tower, projector):
+        width = self.WIDTH
+        t = {f"{tower}.patch_conv.weight": rand(width, 3, self.PATCH, self.PATCH, std=0.1),
+             f"{tower}.ln_pre.weight": norm(width)}
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.transformer.layers.{layer}"
+            t |= {f"{p}.attention_norm.weight": norm(width), f"{p}.ffn_norm.weight": norm(width)}
+            t |= {f"{p}.attention.{name}_proj.weight": rand(width, width, std=0.4) for name in "qkvo"}
+            shapes = {"gate": (self.TOWER_FF, width), "up": (self.TOWER_FF, width), "down": (width, self.TOWER_FF)}
+            t |= {f"{p}.feed_forward.{name}_proj.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+        return t | {
+            f"{projector}.norm.weight": norm(width),
+            f"{projector}.patch_merger.merging_layer.weight": rand(width, 4 * width, std=0.2),
+            f"{projector}.linear_1.weight": rand(HIDDEN, width, std=0.3),
+            f"{projector}.linear_2.weight": rand(HIDDEN, HIDDEN, std=0.3),
+        }
+
+    def pixtral_processor(self, kind):
+        from transformers.models.pixtral.image_processing_pil_pixtral import PixtralImageProcessorPil
+
+        config = self.read("processor_config.json")
+        settings = {k: v for k, v in config["image_processor"].items()
+                    if v is not None and k not in ("image_processor_type", "processor_class")}
+        own = {k: v for k, v in config.items() if k not in ("image_processor", "processor_class")}
+        return kind(PixtralImageProcessorPil(**settings), self.tokenizer,
+                    chat_template=(self.out / "chat_template.jinja").read_text(), **own)
+
+    def tower_mistakes(self):
+        from transformers.models.pixtral import modeling_pixtral
+
+        images = self.processor.image_processor
+        columns_first = lambda forward: lambda rotary, x, positions: forward(rotary, x, positions.flip(-1))
+        return {
+            "adjacent rotary pairs in the tower": lambda: patched(modeling_pixtral, "apply_rotary_pos_emb",
+                                                                  lambda _: interleaved_rotary),
+            "rows read as columns": lambda: patched(modeling_pixtral.PixtralVisionRotaryEmbedding, "forward",
+                                                    columns_first),
+            "SigLIP's normalization": lambda: patched(images, "image_mean", lambda _: [0.5] * 3),
+            "a bilinear resize": lambda: patched(images, "resample", lambda _: 2),
+        }
+
+
+class LightOnOcr(PixtralVlm):
     SPECIALS = {"<|begin|>": "<|im_start|>", "<|end|>": "<|im_end|>", "<|pad|>": "<|endoftext|>",
                 "[gMASK]": "<|vision_end|>", "<|user|>": "<|vision_pad|>", "<|endoftext|>": "<|reserved|>",
                 "<|observation|>": "<|image_pad|>"}
     GGUF_PRE = "qwen2"
-    # llama.cpp's converter knows the numbered projector modules, up to 2, only below the layer count
-    WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, LONGEST = 32, 2, 3, 48, 14, 196
+    PATCH, LONGEST = PixtralVlm.PATCH, PixtralVlm.LONGEST
     PROCESSOR = {
         "image_break_token": "<|vision_pad|>", "image_end_token": "<|vision_end|>",
         "image_processor": {
@@ -386,34 +453,13 @@ Picture {{ image_count.value }}:
                 "tie_word_embeddings": True, "vocab_size": VOCAB, "use_qk_norm": True,
             },
             "use_cache": False,
-            "vision_config": {
-                "attention_dropout": 0, "dtype": "bfloat16", "head_dim": self.WIDTH // self.TOWER_HEADS,
-                "hidden_act": "silu", "hidden_size": self.WIDTH, "image_size": self.LONGEST,
-                "initializer_range": 0.02, "intermediate_size": self.TOWER_FF, "model_type": "pixtral",
-                "num_attention_heads": self.TOWER_HEADS, "num_channels": 3, "num_hidden_layers": self.TOWER_LAYERS,
-                "patch_size": self.PATCH, "rope_parameters": {"rope_theta": 10000, "rope_type": "default"},
-                "rope_theta": 10000,
-            },
+            "vision_config": self.pixtral_config() | {"rope_theta": 10000},
             "vision_feature_layer": -1,
         }
 
     def weights(self):
-        width, tower = self.WIDTH, "model.vision_encoder"
         t = decoder_weights("model.language_model", qk_norm=True)
-        t |= {f"{tower}.patch_conv.weight": rand(width, 3, self.PATCH, self.PATCH, std=0.1),
-              f"{tower}.ln_pre.weight": norm(width)}
-        for layer in range(self.TOWER_LAYERS):
-            p = f"{tower}.transformer.layers.{layer}"
-            t |= {f"{p}.attention_norm.weight": norm(width), f"{p}.ffn_norm.weight": norm(width)}
-            t |= {f"{p}.attention.{name}_proj.weight": rand(width, width, std=0.4) for name in "qkvo"}
-            shapes = {"gate": (self.TOWER_FF, width), "up": (self.TOWER_FF, width), "down": (width, self.TOWER_FF)}
-            t |= {f"{p}.feed_forward.{name}_proj.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
-        return t | {
-            "model.vision_projection.norm.weight": norm(width),
-            "model.vision_projection.patch_merger.merging_layer.weight": rand(width, 4 * width, std=0.2),
-            "model.vision_projection.linear_1.weight": rand(HIDDEN, width, std=0.3),
-            "model.vision_projection.linear_2.weight": rand(HIDDEN, HIDDEN, std=0.3),
-        }
+        return t | self.pixtral_weights("model.vision_encoder", "model.vision_projection")
 
     def write_processor(self):
         (self.out / "processor_config.json").write_text(json.dumps(self.PROCESSOR, indent=1) + "\n")
@@ -423,34 +469,393 @@ Picture {{ image_count.value }}:
 
     def load(self, dtype=torch.float32, device="cpu"):
         from transformers import AutoTokenizer, LightOnOcrConfig, LightOnOcrForConditionalGeneration, LightOnOcrProcessor
-        from transformers.models.pixtral.image_processing_pil_pixtral import PixtralImageProcessorPil
 
         # the published `model_type` is Mistral 3's
         config = LightOnOcrConfig(**{k: v for k, v in self.read("config.json").items() if k != "model_type"})
         self.image_token = config.image_token_id
         self.load_model(LightOnOcrForConditionalGeneration, dtype, device, config=config)
         self.tokenizer = AutoTokenizer.from_pretrained(self.out)
-        settings = {k: v for k, v in self.read("processor_config.json")["image_processor"].items()
-                    if v is not None and k not in ("image_processor_type", "processor_class")}
-        self.processor = LightOnOcrProcessor(PixtralImageProcessorPil(**settings), self.tokenizer,
-                                             chat_template=(self.out / "chat_template.jinja").read_text())
+        self.processor = self.pixtral_processor(LightOnOcrProcessor)
 
     def model_mistakes(self):
-        from transformers.models.pixtral import modeling_pixtral
         from transformers.models.qwen3 import modeling_qwen3
 
-        processor = self.processor.image_processor
-        rotary = modeling_pixtral.PixtralVisionRotaryEmbedding
-        columns_first = lambda forward: lambda self, x, positions: forward(self, x, positions.flip(-1))
-        return {
+        return self.tower_mistakes() | {
             "adjacent rotary pairs in the text": lambda: patched(modeling_qwen3, "apply_rotary_pos_emb",
                                                                  lambda _: interleaved_rotary),
-            "adjacent rotary pairs in the tower": lambda: patched(modeling_pixtral, "apply_rotary_pos_emb",
-                                                                  lambda _: interleaved_rotary),
-            "rows read as columns": lambda: patched(rotary, "forward", columns_first),
-            "SigLIP's normalization": lambda: patched(processor, "image_mean", lambda _: [0.5] * 3),
-            "a bilinear resize": lambda: patched(processor, "resample", lambda _: 2),
         }
+
+
+class MistralSmall4(PixtralVlm):
+    """FP8 as published: a scale per linear layer and per expert, and static activation scales."""
+
+    # replaced in this order
+    SPECIALS = {"<|begin|>": "<s>", "<|end|>": "</s>", "<|pad|>": "<pad>", "[gMASK]": "[IMG_BREAK]", "<|user|>": "[INST]",
+                "<|endoftext|>": "[/INST]", "<|observation|>": "[IMG]"}
+    ADDED = ["[IMG_END]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]
+    GGUF_PRE = "tekken"
+    EXPERTS, EXPERT_FF, Q_RANK, KV_RANK, NOPE, ROPE, VALUE = 6, 32, 24, 20, 8, 8, 12
+    # past it a query is scaled more the further on it is
+    ORIGINAL_CONTEXT = 32
+    QUANTIZED = ("_proj.weight", "_proj_with_mqa.weight", "_proj")
+    UNREAD = ("mlp.experts.",)
+    TEMPLATE = (
+        "{{ bos_token }}{% for m in messages %}{% if m['role'] == 'user' %}{% if loop.first %}"
+        "{{ '[MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS]' }}{% endif %}[INST]"
+        "{% if m['content'] is string %}{{ m['content'] }}{% else %}{% for block in m['content'] %}"
+        "{% if block['type'] == 'text' %}{{ block['text'] }}{% else %}[IMG]{% endif %}{% endfor %}{% endif %}[/INST]"
+        "{% else %}{% if m['content'] is string %}{{ m['content'] }}{% else %}{{ m['content'][0]['text'] }}{% endif %}"
+        "{{ eos_token }}{% endif %}{% endfor %}"
+    )
+
+    def config(self):
+        return {
+            "architectures": ["Mistral3ForConditionalGeneration"], "dtype": "bfloat16",
+            "image_token_index": self.token("[IMG]"), "model_type": "mistral3", "multimodal_projector_bias": False,
+            "projector_hidden_act": "gelu",
+            "quantization_config": {
+                "activation_scheme": "static", "dequantize": False,
+                "modules_to_not_convert": ["model.vision_tower", "model.multi_modal_projector", "lm_head"],
+                "quant_method": "fp8", "weight_block_size": None,
+            },
+            "spatial_merge_size": 2,
+            "text_config": {
+                "attention_bias": False, "attention_dropout": 0.0, "bos_token_id": 0, "eos_token_id": 1,
+                "first_k_dense_replace": 0, "head_dim": self.NOPE + self.ROPE, "hidden_act": "silu",
+                "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": FF,
+                "kv_lora_rank": self.KV_RANK, "max_position_embeddings": 1024, "mlp_bias": False,
+                "model_type": "mistral4", "moe_intermediate_size": self.EXPERT_FF, "n_group": 1,
+                "n_routed_experts": self.EXPERTS, "n_shared_experts": 1, "norm_topk_prob": True,
+                "num_attention_heads": HEADS, "num_experts_per_tok": 2, "num_hidden_layers": LAYERS,
+                "num_key_value_heads": HEADS, "pad_token_id": 2, "pretraining_tp": 1, "q_lora_rank": self.Q_RANK,
+                "qk_head_dim": self.NOPE + self.ROPE, "qk_nope_head_dim": self.NOPE, "qk_rope_head_dim": self.ROPE,
+                "rms_norm_eps": 1e-06, "rope_interleave": True,
+                "rope_parameters": {
+                    "beta_fast": 32.0, "beta_slow": 1.0, "factor": 1024 / self.ORIGINAL_CONTEXT,
+                    "llama_4_scaling_beta": 0.1, "mscale": 1.0, "mscale_all_dim": 1.0,
+                    "original_max_position_embeddings": self.ORIGINAL_CONTEXT, "rope_theta": 10000.0,
+                    "rope_type": "yarn", "type": "yarn",
+                },
+                "routed_scaling_factor": 1.0, "sliding_window": None, "tie_word_embeddings": False, "topk_group": 1,
+                "use_cache": True, "v_head_dim": self.VALUE, "vocab_size": VOCAB,
+            },
+            "tie_word_embeddings": False, "vision_config": self.pixtral_config(), "vision_feature_layer": -1,
+        }
+
+    def weights(self):
+        text, wide = "language_model.model", 2 * self.EXPERT_FF
+        t = {f"{text}.embed_tokens.weight": rand(VOCAB, HIDDEN, std=0.5), f"{text}.norm.weight": norm(HIDDEN),
+             "language_model.lm_head.weight": rand(VOCAB, HIDDEN, std=0.3)}
+        # an image token in an answer would have no image
+        t["language_model.lm_head.weight"][self.token("[IMG]")] = 0
+        for layer in range(LAYERS):
+            p = f"{text}.layers.{layer}"
+            t |= {f"{p}.input_layernorm.weight": norm(HIDDEN), f"{p}.post_attention_layernorm.weight": norm(HIDDEN),
+                  f"{p}.self_attn.q_a_layernorm.weight": norm(self.Q_RANK),
+                  f"{p}.self_attn.kv_a_layernorm.weight": norm(self.KV_RANK),
+                  f"{p}.mlp.gate.weight": rand(self.EXPERTS, HIDDEN, std=0.3)}
+            shapes = {
+                "self_attn.q_a_proj": (self.Q_RANK, HIDDEN),
+                "self_attn.q_b_proj": (HEADS * (self.NOPE + self.ROPE), self.Q_RANK),
+                "self_attn.kv_a_proj_with_mqa": (self.KV_RANK + self.ROPE, HIDDEN),
+                "self_attn.kv_b_proj": (HEADS * (self.NOPE + self.VALUE), self.KV_RANK),
+                "self_attn.o_proj": (HIDDEN, HEADS * self.VALUE),
+                "mlp.shared_experts.gate_proj": (self.EXPERT_FF, HIDDEN),
+                "mlp.shared_experts.up_proj": (self.EXPERT_FF, HIDDEN),
+                "mlp.shared_experts.down_proj": (HIDDEN, self.EXPERT_FF),
+            }
+            t |= {f"{p}.{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+            # the gate and up halves differ in size, as do the experts
+            size = 0.5 + torch.arange(self.EXPERTS).view(-1, 1, 1) / self.EXPERTS
+            t[f"{p}.mlp.experts.gate_up_proj"] = size * rand(self.EXPERTS, wide, HIDDEN, std=0.3)
+            t[f"{p}.mlp.experts.down_proj"] = size.flip(0) * rand(self.EXPERTS, HIDDEN, self.EXPERT_FF, std=0.3)
+        return self.quantized(t) | self.pixtral_weights("vision_tower", "multi_modal_projector")
+
+    def quantized(self, weights):
+        t = {}
+        for name, weight in weights.items():
+            if not name.endswith(self.QUANTIZED):
+                t[name] = weight
+                continue
+            experts = weight.dim() == 3
+            largest = weight.float().abs().amax((-2, -1), keepdim=experts)
+            # four bits, so that a product with an FP8 value is a BF16 value and the GGUF loses nothing
+            exponent = torch.floor(torch.log2(largest / FP8_MAX)) - 3
+            scale = torch.ceil(largest / FP8_MAX / exponent.exp2()) * exponent.exp2()
+            t[name] = (weight.float() / scale).to(torch.float8_e4m3fn)
+            t[f"{name}_scale_inv"] = scale
+            t[f"{name.removesuffix('weight')}{'_' * experts}activation_scale"] = \
+                0.01 + 0.01 * torch.rand(self.EXPERTS if experts else ())
+        return t
+
+    def stored(self, name, tensor):
+        return tensor if tensor.dtype == torch.float8_e4m3fn else super().stored(name, tensor)
+
+    def write_processor(self):
+        processor = LightOnOcr.PROCESSOR
+        images = {k: v for k, v in processor["image_processor"].items()
+                  if v is not None and k not in ("default_to_square", "processor_class")}
+        (self.out / "processor_config.json").write_text(json.dumps({
+            "image_break_token": "[IMG_BREAK]", "image_end_token": "[IMG_END]", "image_processor": images,
+            "image_token": "[IMG]", "patch_size": self.PATCH, "processor_class": "PixtralProcessor",
+            "spatial_merge_size": 2}, indent=1) + "\n")
+        (self.out / "chat_template.jinja").write_text(self.TEMPLATE)
+        (self.out / "generation_config.json").write_text(json.dumps(
+            {"bos_token_id": 0, "eos_token_id": 1, "pad_token_id": 2}) + "\n")
+        self.edit_tokenizer_config(backend="tokenizers", processor_class="PixtralProcessor",
+                                   tokenizer_class="TokenizersBackend")
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer, Mistral3Config, Mistral3ForConditionalGeneration, PixtralProcessor
+
+        config = Mistral3Config.from_pretrained(self.out)
+        config.quantization_config["dequantize"] = True
+        self.load_model(Mistral3ForConditionalGeneration, dtype, device, config=config, **kwargs)
+        # a dequantized layer keeps its scale's type
+        self.model.to(dtype)
+        self.scale_experts()
+        self.image_token = config.image_token_id
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        self.processor = self.pixtral_processor(PixtralProcessor)
+
+    # the processor asks the image processor for whole merged patches
+    def pixels(self, image):
+        return self.processor(text=["[IMG]"], images=[image], return_tensors="pt")["pixel_values"][0]
+
+    def scale_experts(self):
+        """Transformers' dequantizing load leaves the stacked experts' scales out; its own dequantization puts them in."""
+        from transformers.integrations.finegrained_fp8 import Fp8Dequantize
+
+        with safe_open(self.out / "model.safetensors", "pt") as file:
+            for i, layer in enumerate(self.model.model.language_model.layers):
+                for name in ["gate_up_proj", "down_proj"]:
+                    key = f"language_model.model.layers.{i}.mlp.experts.{name}"
+                    codes, scale = file.get_tensor(key), file.get_tensor(f"{key}_scale_inv")
+                    weight = getattr(layer.mlp.experts, name)
+                    weight.data = Fp8Dequantize(None)._dequantize_one(codes, scale, weight.dtype).to(weight.device)
+
+    def model_mistakes(self):
+        from transformers.models.mistral4 import modeling_mistral4
+
+        text = self.model.model.language_model
+        attention, rotary = [layer.self_attn for layer in text.layers], text.rotary_emb
+        half_split = lambda _: lambda q, k, cos, sin, **_: modeling_mistral4.apply_rotary_pos_emb(q, k, cos, sin)
+
+        @contextmanager
+        def scaled(by):
+            kept = [layer.scaling for layer in attention]
+            for layer in attention:
+                layer.scaling = by * layer.scaling
+            yield
+            for layer, scaling in zip(attention, kept):
+                layer.scaling = scaling
+
+        @contextmanager
+        def swapped_experts():
+            weights = [layer.mlp.experts.gate_up_proj for layer in text.layers]
+            kept = [weight.data for weight in weights]
+            for weight in weights:
+                weight.data = weight.data.flip(0)
+            yield
+            for weight, data in zip(weights, kept):
+                weight.data = data
+
+        @contextmanager
+        def transposed_experts():
+            weights = [layer.mlp.experts.gate_up_proj for layer in text.layers]
+            for weight in weights:
+                weight.data = weight.data.transpose(1, 2)
+            yield
+            for weight in weights:
+                weight.data = weight.data.transpose(1, 2)
+
+        plain = modeling_mistral4.yarn_get_mscale(rotary.config.rope_parameters["factor"]) ** -2
+        unscaled = 1 / (10000 ** (torch.arange(0, self.ROPE, 2) / self.ROPE))
+        return self.tower_mistakes() | {
+            "half-split rotary pairs in the text": lambda: patched(
+                modeling_mistral4, "apply_rotary_pos_emb_interleave", half_split),
+            "no query temperature": lambda: patched(modeling_mistral4, "get_llama_4_attn_scale",
+                                                    lambda _: lambda *_: torch.ones(1)),
+            "no YaRN": lambda: patched(rotary, "inv_freq", lambda _: unscaled),
+            "no YaRN scale on the softmax": lambda: scaled(plain),
+            "the gates and ups of other experts": swapped_experts,
+            "the experts transposed": transposed_experts,
+            "no line breaks in the images": lambda: patched(self.processor, "image_break_token", lambda _: "[IMG_END]"),
+            "a resize to patches, not merged patches": lambda: patched(
+                self.processor, "_process_images",
+                lambda _: lambda images, **k: transformers.ProcessorMixin._process_images(
+                    self.processor, images, **k | {"patch_size": self.PATCH})),
+        }
+
+
+class CommandAPlus(SmallVlm):
+    """SigLIP over tiles in front of Cohere 2's MoE; Command A Vision differs in its dense layers alone."""
+
+    # replaced in this order
+    SPECIALS = {"<|begin|>": "<BOS_TOKEN>", "<|end|>": "<|END_OF_TURN_TOKEN|>", "<|pad|>": "<PAD>",
+                "[gMASK]": "<|IMG_PATCH|>", "<|user|>": "<|START_OF_IMG|>", "<|endoftext|>": "<|END_OF_IMG|>",
+                "<|observation|>": "<|IMG_LINE_BREAK|>"}
+    ADDED = ["<|START_OF_TURN_TOKEN|>", "<|USER_TOKEN|>", "<|CHATBOT_TOKEN|>"]
+    GGUF_PRE = "cohere2moe"
+    # as published, a tile has as many tokens as a patch has pixels; llama.cpp's converter knows the projector's second
+    # linear only below the layer count
+    WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, SIDE, ALIGN, MAX_TILES = 32, 2, 3, 48, 4, 32, 48, 6
+    # every expert is chosen: hundreds of image tokens would leave some between two, which rounding then decides
+    EXPERTS, SHARED, TEXT_LAYERS = 2, 2, 4
+    TEMPLATE = (
+        "{{ bos_token }}{% for m in messages %}<|START_OF_TURN_TOKEN|>"
+        "{{ '<|USER_TOKEN|>' if m['role'] == 'user' else '<|CHATBOT_TOKEN|>' }}"
+        "{% if m['content'] is string %}{{ m['content'] }}{% else %}{% for content in m['content'] %}"
+        "{% if content.type|lower == 'text' %}{{ content.text }}{% elif content.type|lower == 'image' %}<|IMG_PATCH|>"
+        "{% endif %}{% endfor %}{% endif %}<|END_OF_TURN_TOKEN|>{% endfor %}"
+        "{% if add_generation_prompt %}<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>{% endif %}"
+    )
+
+    def text_config(self):
+        return published_tiny.COHERE2_MOE | {
+            "_sliding_window_pattern": 4, "bos_token_id": 0, "eos_token_id": 1, "first_k_dense_replace": 0,
+            "head_dim": HEAD_DIM, "hidden_size": HIDDEN, "intermediate_size": FF, "layer_switch": 4,
+            "layer_types": [*["sliding_attention"] * 3, "full_attention"], "max_position_embeddings": 1024,
+            "norm_topk_prob": True, "num_attention_heads": HEADS, "num_experts": self.EXPERTS,
+            "num_hidden_layers": self.TEXT_LAYERS, "num_key_value_heads": KV_HEADS, "num_shared_experts": self.SHARED,
+            "order_of_interleaved_layers": "local_attn_first", "pad_token_id": 2,
+            "position_embedding_type": "rope_gptj", "prefix_dense_intermediate_size": 4 * FF, "rms_norm_eps": None,
+            "rope_parameters": {"rope_theta": 50000, "rope_type": "default"}, "rotary_pct": 1.0, "sliding_window": 24,
+            "tie_word_embeddings": True, "use_embedding_sharing": True, "vocab_size": VOCAB,
+        }
+
+    def config(self):
+        return {
+            "adapter_layer_norm_eps": 1e-06, "alignment_activation_fn": "swiglu",
+            "alignment_intermediate_size": self.ALIGN, "architectures": ["Cohere2VisionForConditionalGeneration"],
+            "downsample_factor": 2, "dtype": "bfloat16", "enable_adapter_layer_norm": False,
+            "image_token": self.token("<|IMG_PATCH|>"), "image_token_id": self.token("<|IMG_PATCH|>"),
+            "max_splits_per_img": self.MAX_TILES, "model_type": "cohere2_vision", "text_config": self.text_config(),
+            "tie_word_embeddings": True,
+            "vision_config": {
+                "attention_dropout": 0.0, "dtype": "bfloat16", "hidden_act": "gelu_pytorch_tanh",
+                "hidden_size": self.WIDTH, "image_size": self.SIDE, "intermediate_size": self.TOWER_FF,
+                "layer_norm_eps": 1e-06, "model_type": "siglip_vision_model", "num_attention_heads": self.TOWER_HEADS,
+                "num_channels": 3, "num_hidden_layers": self.TOWER_LAYERS, "patch_size": self.PATCH,
+                "vision_use_head": False,
+            },
+            "vision_feature_layer": -1, "vision_feature_select_strategy": "full",
+        }
+
+    def weights(self):
+        tower = siglip_weights("model.vision_tower.vision_model", self.WIDTH, self.TOWER_FF, self.TOWER_LAYERS,
+                               self.PATCH, (self.SIDE // self.PATCH) ** 2, "self_attn.out_proj")
+        projector = "model.multi_modal_projector"
+        t = published_tiny.cohere_weights(self.text_config(), "model.language_model", std=0.2) | tower \
+            | linear_weights(f"{projector}.linear_1", self.ALIGN, 4 * self.WIDTH, std=0.2) \
+            | linear_weights(f"{projector}.linear_2", HIDDEN, self.ALIGN // 2, std=0.3)
+        return t
+
+    def write_processor(self):
+        (self.out / "preprocessor_config.json").write_text(json.dumps({
+            "crop_size": None, "crop_to_patches": True, "data_format": "channels_first", "default_to_square": True,
+            "device": None, "disable_grouping": None, "do_center_crop": None, "do_convert_rgb": True,
+            "do_normalize": True, "do_rescale": True, "do_resize": True, "downsample_factor": 2,
+            "end_of_img_token": "<|END_OF_IMG|>", "image_mean": [0.5] * 3,
+            "image_processor_type": "Cohere2VisionImageProcessorFast", "image_std": [0.5] * 3,
+            "img_line_break_token": "<|IMG_LINE_BREAK|>", "img_patch_token": "<|IMG_PATCH|>", "img_size": self.SIDE,
+            "input_data_format": None, "max_patches": self.MAX_TILES, "min_patches": 1, "patch_size": self.PATCH,
+            "processor_class": "Cohere2VisionProcessor", "resample": 3, "rescale_factor": 0.00392156862745098,
+            "return_tensors": None, "size": {"height": self.SIDE, "width": self.SIDE},
+            "start_of_img_token": "<|START_OF_IMG|>"}, indent=1) + "\n")
+        (self.out / "chat_template.jinja").write_text(self.TEMPLATE)
+        named = {"boi_token": "<|START_OF_IMG|>", "eoi_token": "<|END_OF_IMG|>", "image_token": "<|IMG_PATCH|>",
+                 "img_line_break_token": "<|IMG_LINE_BREAK|>"}
+        self.edit_tokenizer_config(add_bos_token=True, extra_special_tokens=named, tokenizer_class="TokenizersBackend",
+                                   **named)
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import (AutoTokenizer, Cohere2VisionForConditionalGeneration, Cohere2VisionImageProcessor,
+                                  Cohere2VisionProcessor)
+
+        self.load_model(Cohere2VisionForConditionalGeneration, dtype, device, **kwargs)
+        self.image_token = self.token("<|IMG_PATCH|>")
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        images = Cohere2VisionImageProcessor.from_pretrained(self.out)
+        # there is no Pillow variant, and Torchvision rounds otherwise
+        images.resize = self.resize
+        self.processor = Cohere2VisionProcessor(images, self.tokenizer, chat_template=self.TEMPLATE)
+
+    @staticmethod
+    def resize(image, size, resample=None, **_):
+        side = (size.width, size.height)
+        pillow = [Image.fromarray(each.permute(1, 2, 0).byte().numpy()).resize(side, Image.Resampling.BICUBIC)
+                  for each in image]
+        return torch.stack([torch.from_numpy(np.array(each)).permute(2, 0, 1) for each in pillow])
+
+    def pixels(self, image):
+        return self.processor.image_processor([image], return_tensors="pt")["pixel_values"]
+
+    def model_mistakes(self):
+        from transformers.models.cohere2_moe import modeling_cohere2_moe as moe
+
+        model, text = self.model.model, self.model.model.language_model
+        projector, images = model.multi_modal_projector, self.processor.image_processor
+        routers = [layer.mlp.gate for layer in text.layers]
+        blocks = [layer.mlp for layer in text.layers]
+        half_split = lambda x: torch.cat((-x[..., x.shape[-1] // 2:], x[..., :x.shape[-1] // 2]), -1)
+
+        @contextmanager
+        def each(modules, name, value):
+            kept = [getattr(module, name) for module in modules]
+            for module in modules:
+                setattr(module, name, value)
+            yield
+            for module, old in zip(modules, kept):
+                setattr(module, name, old)
+
+        def swapped_gate(old):
+            def forward(features):
+                gate, x = projector.linear_1(projector.pixel_shuffle(features)).chunk(2, -1)
+                return projector.linear_2(projector.act(gate) * x)
+            return forward
+
+        def rows_first(old):
+            def shuffle(features):
+                tiles, patches, width = features.shape
+                side = int(patches ** 0.5)
+                merged = features.view(tiles, side // 2, 2, side // 2, 2, width).permute(0, 1, 3, 4, 2, 5)
+                return merged.reshape(tiles, side // 2, side // 2, 4 * width)
+            return shuffle
+
+        attention = [layer.self_attn for layer in text.layers]
+        crop = images.crop_image_to_patches
+        return {
+            "half-split rotary pairs in the text": lambda: patched(moe, "rotate_half", lambda _: half_split),
+            "rotary positions in the global layer": lambda: each(attention, "force_rope", True),
+            "no sliding window": lambda: patched(self, "answer", self.without_window),
+            "scores that do not sum to one": lambda: each(routers, "norm_topk_prob", False),
+            "a softmax router": lambda: each(routers, "expert_selection_fn", "softmax"),
+            "routed and shared experts summed": lambda: each(blocks, "shared_expert_combination_strategy", "sum"),
+            "the projector's halves swapped": lambda: patched(projector, "forward", swapped_gate),
+            "patches merged down the columns": lambda: patched(projector, "pixel_shuffle", rows_first),
+            "no post norm in the tower": lambda: patched(
+                model.vision_tower, "post_layernorm", lambda _: torch.nn.Identity()),
+            "no thumbnail": lambda: patched(
+                images, "crop_image_to_patches", lambda _: lambda *a, **k: crop(*a, **k | {"use_thumbnail": False})),
+            "no line breaks after the tiles": lambda: patched(
+                self.processor, "img_line_break_token", lambda _: "<|END_OF_IMG|>"),
+        }
+
+    def without_window(self, answer):
+        layers = self.model.model.language_model.layers
+
+        def wide(*args, **kwargs):
+            kept = self.model.config.text_config.sliding_window
+            self.model.config.text_config.sliding_window = 1 << 16
+            for layer in layers:
+                layer.self_attn.sliding_window = layer.self_attn.sliding_window and 1 << 16
+            out = answer(*args, **kwargs)
+            self.model.config.text_config.sliding_window = kept
+            for layer in layers:
+                layer.self_attn.sliding_window = layer.self_attn.sliding_window and kept
+            return out
+        return wide
 
 
 class JanusPro(SmallVlm):
@@ -2287,8 +2692,8 @@ class DotsOcr(SmallVlm):
         }
 
 
-MODELS = {"lighton_ocr": LightOnOcr, "janus_pro": JanusPro, "internvl_hf": InternVlHf,
-          "minicpmv4_6": MiniCpmV46, "minicpmv4_7": MiniCpmV47}
+MODELS = {"lighton_ocr": LightOnOcr, "mistral_small4": MistralSmall4, "command_a_plus": CommandAPlus,
+          "janus_pro": JanusPro, "internvl_hf": InternVlHf, "minicpmv4_6": MiniCpmV46, "minicpmv4_7": MiniCpmV47}
 # later releases of Transformers have it
 LATER_MODELS = {"minicpm_ocr": MiniCpmOcr}
 # their published code is not in Transformers

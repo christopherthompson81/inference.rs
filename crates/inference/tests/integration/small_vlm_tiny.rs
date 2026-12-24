@@ -10,11 +10,17 @@ use inference::{
     GgufModelBuilder, Model, ModelDType, MultimodalMessages, MultimodalModelBuilder,
     PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole,
 };
-use inference_models_deepseek::youtu_vl::{YoutuVlConfig, inputs_processor::YoutuImagePrompt};
+use inference_models_deepseek::{
+    mistral4::MistralSmall4Config,
+    youtu_vl::{YoutuVlConfig, inputs_processor::YoutuImagePrompt},
+};
 use inference_models_llama::{
     cogvlm::{CogVlmConfig, inputs_processor::CogVlmImagePrompt},
     janus_pro::{JanusProConfig, inputs_processor::JanusProImagePrompt},
     sarashina2_vision::{Sarashina2VisionConfig, inputs_processor::SarashinaImagePrompt},
+};
+use inference_models_other::cohere::{
+    inputs_processor::Cohere2ImagePrompt, vision::Cohere2VisionConfig,
 };
 use inference_models_phi::phi4_vision::{
     Phi4VisionConfig, inputs_processor::Phi4VisionImagePrompt,
@@ -22,7 +28,7 @@ use inference_models_phi::phi4_vision::{
 use inference_models_qwen::{
     dots::ocr::{DotsOcrConfig, inputs_processor::DotsOcrImagePrompt},
     internvl::{InternVlConfig, inputs_processor::InternVlImagePrompt},
-    lighton_ocr::{LightOnOcrConfig, inputs_processor::LightOnOcrImagePrompt},
+    lighton_ocr::LightOnOcrConfig,
     minicpm_v::{MiniCpmVConfig, inputs_processor::MiniCpmVImagePrompt},
     sensenova_u1::{SenseNovaU1Config, inputs_processor::SenseNovaImagePrompt},
 };
@@ -344,8 +350,22 @@ fn config(name: &str) -> anyhow::Result<String> {
 #[tokio::test]
 async fn lighton_ocr_answers_as_transformers() -> anyhow::Result<()> {
     let name = "lighton_ocr";
-    let prompt = LightOnOcrImagePrompt::new(&LightOnOcrConfig::from_json(&config(name)?)?);
-    answers_as_published(name, &prompt).await
+    let config = LightOnOcrConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &config.image_prompt()).await
+}
+
+#[tokio::test]
+async fn mistral_small4_answers_as_transformers() -> anyhow::Result<()> {
+    let name = "mistral_small4";
+    let config = MistralSmall4Config::from_json(&config(name)?)?;
+    answers_as_published(name, &config.image_prompt()).await
+}
+
+#[tokio::test]
+async fn command_a_plus_answers_as_transformers() -> anyhow::Result<()> {
+    let name = "command_a_plus";
+    let config = Cohere2VisionConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &Cohere2ImagePrompt::new(&config)).await
 }
 
 #[tokio::test]
