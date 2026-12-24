@@ -1244,8 +1244,9 @@ Request fields Pocket TTS reads:
 
 - `voice`: one of the voices in the folder, which the model card lists (`alba`, `marius`, `estelle`, ...). Unset, each
   language has its own: `alba`, `estelle`, `juergen`, `giovanni`, `rafael`, `lola` and `daan`.
-- `reference_audio`: a clip of the voice to clone. Only the gated `kyutai/pocket-tts` has the encoder this needs; accept
-  its terms on Hugging Face first. The repository above has none, and rejects a clip.
+- `reference_audio`: a clip of the voice to clone; it needs no transcript. Only the gated `kyutai/pocket-tts` has the
+  encoder this needs: accept its terms on Hugging Face, then serve it, or a folder of it, in place of the repository
+  above, which has none and rejects a clip.
 - `seed`: repeats a request's audio.
 
 `language` may name the folder's own language and no other. `instructions`, `speed` and `phonemes` are rejected.

@@ -380,14 +380,18 @@ impl PocketTts {
         Ok(cache)
     }
 
-    /// The state after a clip of a voice.
-    pub fn clip(&self, reference: &SpeechReference) -> anyhow::Result<StackCache> {
+    /// The codec's latents `(frames, width)` of a clip, ended on a pause.
+    pub fn heard(&self, reference: &SpeechReference) -> anyhow::Result<Tensor> {
         let rate = u32::try_from(SAMPLE_RATE)?;
         let samples = resample_poly(&reference.pcm, reference.sample_rate, rate);
         anyhow::ensure!(!samples.is_empty(), "the reference clip is empty");
-        let latents = self
-            .codec
-            .encode(&end_on_pause(samples.into_owned()), &self.device)?;
+        let samples = end_on_pause(samples.into_owned());
+        Ok(self.codec.encode(&samples, &self.device)?)
+    }
+
+    /// The state after a clip of a voice.
+    pub fn clip(&self, reference: &SpeechReference) -> anyhow::Result<StackCache> {
+        let latents = self.heard(reference)?;
         let mut prompt = latents.matmul(&self.speaker.t()?)?.unsqueeze(0)?;
         if let Some(before) = &self.before_voice {
             prompt = Tensor::cat(&[before, &prompt], 1)?;

@@ -8,12 +8,12 @@ codec). The fixture keeps their names, shapes and scales, a small tokenizer, and
 chunks for every language's rules, a voice's keys and values, latents, the codec both ways) and of whole utterances, with
 every random draw replaced by the same noise. It fails when a mistake from `mistakes` would be too small to see.
 
-With `--published DIR` it speaks as the real checkpoints in `DIR/languages` instead and writes `DIR/speech.json` for the
-`speech_published` test.
+With `--published DIR` it speaks as the real checkpoints in `DIR/languages` instead, also in the voice of `--clip`, and
+writes `DIR/speech.json` for the `speech_published` test.
 
 `--package` is a checkout of github.com/kyutai-labs/pocket-tts. Read it first: it runs as you.
 
-usage: pocket_tts_tiny_reference.py --package DIR [--published DIR]
+usage: pocket_tts_tiny_reference.py --package DIR [--published DIR --clip WAV]
 """
 
 import argparse
@@ -84,9 +84,12 @@ PUBLISHED = {
     "english": [{"text": "The tide turns at noon."},
                 {"text": "Platform 4, 17:45: is this seat taken? It costs $3.50, or 20% less after 9 p.m.", "voice": "marius"},
                 {"text": "The harbor woke slowly. " + "Three boats left before dawn, and only two of them came back before the "
-                         "storm did; the third was found a week later, a mile up the coast, with its sail neatly folded. " * 3}],
-    "french": [{"text": "Trois bateaux ont laiss\u00e9 le port avant l'aube\u00a0; deux seulement sont revenus avant la temp\u00eate."}],
-    "english_2m_2026-10": [{"text": "We should be back before the storm, unless the wind turns."}],
+                         "storm did; the third was found a week later, a mile up the coast, with its sail neatly folded. " * 3},
+                {"text": "Platform 4, 17:45: is this seat taken?", "clip": True}],
+    "french": [{"text": "Trois bateaux ont laiss\u00e9 le port avant l'aube\u00a0; deux seulement sont revenus avant la temp\u00eate."},
+               {"text": "La mar\u00e9e tourne \u00e0 midi.", "clip": True}],
+    "english_2m_2026-10": [{"text": "We should be back before the storm, unless the wind turns."},
+                           {"text": "The tide turns at noon.", "clip": True}],
 }
 
 
@@ -123,7 +126,7 @@ def scales(name, shape):
 
 
 class Reference:
-    def __init__(self, name, config, directory):
+    def __init__(self, name, config, directory, heard=None):
         from pocket_tts.models.tts_model import TTSModel
         from pocket_tts.utils.config import Config
 
@@ -132,21 +135,22 @@ class Reference:
         self.model = TTSModel._from_pydantic_config_with_weights(
             config, config.default_temperature, 1, None, config.default_eos_threshold, origin=Path(f"{name}.yaml")).eval()
         self.directory = directory
+        self.heard = heard
 
     def voice(self, script):
         if "clip" in script:
-            samples = clip(CLIP["segments"], CLIP["seed"])[None]
-            return self.model.get_state_for_audio_prompt(self.resampled(samples))
+            samples, rate = self.heard or (clip(CLIP["segments"], CLIP["seed"]), CLIP["rate"])
+            return self.model.get_state_for_audio_prompt(self.resampled(samples[None], rate))
         from pocket_tts.default_parameters import get_default_voice_for_language
 
         name = script.get("voice") or get_default_voice_for_language(self.name)
         return self.model.get_state_for_audio_prompt(self.directory / f"embeddings/{name}.safetensors")
 
     @staticmethod
-    def resampled(samples):
+    def resampled(samples, rate):
         from pocket_tts.data.audio_utils import convert_audio
 
-        return convert_audio(samples, CLIP["rate"], 24000, 1)
+        return convert_audio(samples, rate, 24000, 1)
 
     def say(self, script, seed):
         """Each chunk's latents as the codec reads them, and the speech."""
@@ -264,32 +268,49 @@ def configured(name):
     return yaml.safe_load((CONFIGS_DIR / f"{name}.yaml").read_text())
 
 
-def published(root):
+def state_after_clip(reference, layer, stride):
+    """The keys, then the values, of a layer after the clip."""
+    state = reference.voice({"clip": True})
+    keys = state[f"transformer.layers.{layer}.self_attn"]["cache"][:, 0].transpose(1, 2).contiguous()
+    return {"frames": keys.shape[2], "stride": stride, "samples": rounded(keys.flatten(), stride)}
+
+
+def published(root, wav):
+    import soundfile
+
+    samples, rate = soundfile.read(wav, dtype="float32")
+    samples = torch.from_numpy(samples)
     out = {}
     for i, (name, scripts) in enumerate(PUBLISHED.items()):
         directory = root / "languages" / name
         config = configured(name) | {"weights_path": str(directory / "model.safetensors")}
         config["flow_lm"]["lookup_table"] |= {"tokenizer": "tokenizers", "tokenizer_path": str(directory / "tokenizer.json")}
-        reference = Reference(name, config, directory)
-        out[name] = []
+        reference = Reference(name, config, directory, (samples, rate))
+        encoded = []
+        encode = reference.model.mimi.encode_to_latent
+        with patched(reference.model.mimi, "encode_to_latent", lambda x: encoded.append(encode(x)) or encoded[-1]):
+            state = state_after_clip(reference, len(reference.model.flow_lm.transformer.layers) - 1, PUBLISHED_STRIDE)
+        out[name] = {"heard": {"stride": 7, "samples": rounded(encoded[0].flatten(), 7)}, "state": state, "said": []}
         for j, script in enumerate(scripts):
             seed = DRAWS + 10000 * (10 * i + j)
             latents, speech = reference.say(script, seed)
             print(name, script["text"][:40], [len(x) for x in latents], "frames, up to", speech.abs().max().item())
-            out[name].append(script | {"seed": seed, "frames": [len(x) for x in latents], "stride": PUBLISHED_STRIDE,
+            out[name]["said"].append(script | {"seed": seed, "frames": [len(x) for x in latents], "stride": PUBLISHED_STRIDE,
                                        "latents": [rounded(x.flatten(), 7) for x in latents],
                                        "samples": rounded(speech, PUBLISHED_STRIDE)})
-    (root / "speech.json").write_text(json.dumps(out) + "\n")
+    heard = {"samples": [round(x, 7) for x in samples.tolist()], "rate": rate}
+    (root / "speech.json").write_text(json.dumps({"clip": heard, "languages": out}) + "\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--published", type=Path)
+    parser.add_argument("--clip", type=Path)
     args = parser.parse_args()
     sys.path.insert(0, str(args.package))
     if args.published:
-        return published(args.published)
+        return published(args.published, args.clip)
     from pocket_tts.models.model_state import export_model_state
     from pocket_tts.models.tts_model import TTSModel
     from pocket_tts.utils.config import CONFIGS_DIR, Config
@@ -331,13 +352,11 @@ def main():
                                       "latents": [rounded(x.flatten(), 7) for x in latents], "samples": rounded(speech, STRIDE)})
             probe = clip([[8 * 20, 1.0]], 9950).reshape(20, 8)
             decoded = decode(reference.model, probe)
-            state = reference.voice({"clip": True})
-            keys = state["transformer.layers.1.self_attn"]["cache"][:, 0].transpose(1, 2).contiguous()
             wrong |= mistakes(name, reference, (*first, decoded, probe))
             golden["checkpoints"][name] = {
                 "weights": weights, "voice": voice, "voice_name": spoken, "said": said,
                 "decoded": {"seed": 9950, "frames": 20, "stride": STRIDE, "samples": rounded(decoded, STRIDE)},
-                "clip": {"frames": keys.shape[2], "stride": 31, "samples": rounded(keys.flatten(), 31)}}
+                "clip": state_after_clip(reference, 1, 31)}
     print({k: round(v, 3) for k, v in wrong.items()})
     (FIXTURES / "golden.json").write_text(json.dumps(golden | {"clip": CLIP, "wrong": wrong}) + "\n")
     sys.exit("\n".join(f"{name} moves only {by:.3g}" for name, by in wrong.items() if by < VISIBLE))

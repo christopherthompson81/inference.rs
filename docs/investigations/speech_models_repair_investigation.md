@@ -218,3 +218,29 @@ Finding:
 
 Implication: parity holds. The CPU speed needs a quiet machine to be measured. Widening the matmul's one-row path to a
 few rows would help every guided model but changes their rounding, so it is left as a proposal.
+
+## Run 10 - 2026-12-23 21:55
+
+Question: does Pocket TTS clone a voice as Kyutai's code does with the weights of the gated repository, which so far was
+only checked on drawn ones?
+
+Command: `scripts/pocket_tts_tiny_reference.py --published DIR --clip examples/assets/sample_speech.wav` on the English,
+French and 2M English folders of `kyutai/pocket-tts`, then `speech_published::pocket_tts_speaks_as_its_code` with
+`--cuda`, then cloned speech from the server read back by Parakeet.
+
+Finding:
+
+| | CPU | CUDA |
+|---|---|---|
+| encoder's latents of the clip | 1.6e-6 | 1.8e-6 |
+| last layer's keys and values after it | 3.4e-6 | 8.3e-4 |
+| latents, English / French / 2M | 1.2e-4 / 2.1e-4 / 1.5e-6 | 1.8e-3 / 7.5e-3 / 1.9e-4 |
+| samples | 7.8e-4 / 2.0e-3 / 1.1e-4 | not compared |
+
+Each cloned utterance has the reference's number of frames. The texts in named voices stay within the same
+limits on these weights (CPU: latents 1.5e-3, samples 8.3e-3 at most).
+Default sampling, cloned: the short, the long and the French text come back word for word, the one with a price and a
+time with the price misheard, more so from the 2M model. CUDA's real-time factor is 0.03 to 0.07 past 5 s of speech.
+
+Implication: no difference to fix. The deep test now reads its checkpoints from the gated repository's layout, which holds
+all that the open one does.

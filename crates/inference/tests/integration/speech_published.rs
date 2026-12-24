@@ -176,6 +176,8 @@ fn omnivoice_speaks_as_its_code() -> anyhow::Result<()> {
 struct PocketSaid {
     text: String,
     voice: Option<String>,
+    #[serde(default)]
+    clip: bool,
     seed: u64,
     frames: Vec<usize>,
     stride: usize,
@@ -183,26 +185,77 @@ struct PocketSaid {
     samples: Vec<f32>,
 }
 
+#[derive(serde::Deserialize)]
+struct Kept {
+    stride: usize,
+    samples: Vec<f32>,
+}
+
+#[derive(serde::Deserialize)]
+struct PocketLanguage {
+    heard: Kept,
+    state: Kept,
+    said: Vec<PocketSaid>,
+}
+
+#[derive(serde::Deserialize)]
+struct PocketClip {
+    samples: Vec<f32>,
+    rate: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct PocketGolden {
+    clip: PocketClip,
+    languages: std::collections::BTreeMap<String, PocketLanguage>,
+}
+
 #[test]
 fn pocket_tts_speaks_as_its_code() -> anyhow::Result<()> {
     // the default f16 cache rounds, and each frame is fed back
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let Some((root, golden)) =
-        goldens::<std::collections::BTreeMap<String, Vec<PocketSaid>>>(POCKET_TTS_ENV)?
-    else {
+    let Some((root, golden)) = goldens::<PocketGolden>(POCKET_TTS_ENV)? else {
         return Ok(());
+    };
+    let reference = SpeechReference {
+        pcm: golden.clip.samples,
+        sample_rate: golden.clip.rate,
+        text: None,
     };
     let sampling = PocketTtsSampling::default();
     let mut failures = Vec::new();
     for device in devices() {
-        for (language, said) in &golden {
+        for (language, golden) in &golden.languages {
             let dir = root.join(LANGUAGES_DIR).join(language);
             let voices = std::fs::read_dir(dir.join(VOICES_DIR))?
                 .map(|entry| Ok(entry?.path()))
                 .collect::<std::io::Result<Vec<_>>>()?;
             let model = PocketTts::load(&dir, &voices, &device)?;
-            for said in said {
-                let voice = said.voice.as_deref();
+            let cloned = model.clip(&reference)?.0;
+            let last = cloned.last().expect("a layer");
+            let mut state = Vec::new();
+            for half in [last.k()?, last.v()?] {
+                let half = half.expect("the clip was read");
+                state.extend(half.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?);
+            }
+            let heard = model.heard(&reference)?.flatten_all()?.to_vec1::<f32>()?;
+            let parts = [
+                ("clip", heard, &golden.heard),
+                ("state", state, &golden.state),
+            ];
+            for (what, ours, kept) in parts {
+                let off = samples_off_by(&ours, kept.stride, &kept.samples)?;
+                let line = format!("{device:?} {language}: the {what} off by {off}");
+                eprintln!("{line}");
+                if off > SAMPLES_TOL {
+                    failures.push(line);
+                }
+            }
+            for said in &golden.said {
+                let start = || match said.clip {
+                    true => model.clip(&reference),
+                    false => model.voice(said.voice.as_deref()),
+                };
                 let line = format!("{device:?} {language}: {:.20}", said.text);
                 let mut noise = signed(said.seed);
                 let mut frames = Vec::new();
@@ -214,7 +267,7 @@ fn pocket_tts_speaks_as_its_code() -> anyhow::Result<()> {
                     if !said.frames.starts_with(&frames) {
                         break;
                     }
-                    let mut cache = model.voice(voice)?;
+                    let mut cache = start()?;
                     let latents =
                         model.latents(chunk, *after, &mut cache, &sampling, &mut noise)?;
                     frames.push(latents.dim(0)?);
@@ -241,8 +294,7 @@ fn pocket_tts_speaks_as_its_code() -> anyhow::Result<()> {
                     continue;
                 }
                 let mut noise = signed(said.seed);
-                let samples =
-                    model.speak(&said.text, model.voice(voice)?, &sampling, &mut noise)?;
+                let samples = model.speak(&said.text, start()?, &sampling, &mut noise)?;
                 let off = samples_off_by(&samples, said.stride, &said.samples)?;
                 let line = format!("{line}, samples by {off}");
                 eprintln!("{line}");
