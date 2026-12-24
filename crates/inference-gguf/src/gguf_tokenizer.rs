@@ -69,10 +69,23 @@ const DEEPSEEK_CODER_REGEXES: &[&str] = &[
     r"[\x{4e00}-\x{9fa5}\x{800}-\x{4e00}\x{ac00}-\x{d7ff}]+",
     r"\p{N}",
 ];
-const DEEPSEEK_V3_REGEXES: &[&str] = &[
-    "\\p{N}{1,3}",
-    "[\\x{4e00}-\\x{9fa5}\\x{3040}-\\x{309f}\\x{30a0}-\\x{30ff}]+",
-    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+const DEEPSEEK_V3_CJK: &str = "[\\x{4e00}-\\x{9fa5}\\x{3040}-\\x{309f}\\x{30a0}-\\x{30ff}]+";
+const DEEPSEEK_V3_WORDS: &str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const DEEPSEEK_V3_REGEXES: &[&str] = &["\\p{N}{1,3}", DEEPSEEK_V3_CJK, DEEPSEEK_V3_WORDS];
+// Trinity's tokenizer.json: digits in threes counted from the right, runs of each Asian script, then DeepSeek V3's words
+const AFMOE_REGEXES: &[&str] = &[
+    r"\p{N}+",
+    r"\p{Nd}{1,3}(?=(?:\p{Nd}{3})*(?!\p{Nd}))",
+    r"[\x{4e00}-\x{9fff}\x{3040}-\x{309f}\x{30a0}-\x{30ff}\x{3400}-\x{4dbf}\x{f900}-\x{faff}\x{ff65}-\x{ff9f}\x{2f00}-\x{2fdf}]+|[\x{0e00}-\x{0e7f}]+|[\x{0e80}-\x{0eff}]+|[\x{1780}-\x{17ff}]+|[\x{1000}-\x{109f}\x{aa60}-\x{aa7f}\x{a9e0}-\x{a9ff}]+|[\x{ac00}-\x{d7af}\x{1100}-\x{11ff}]+",
+    DEEPSEEK_V3_WORDS,
+];
+// Laguna's tokenizer.json starts a piece at each run of newlines, then splits as Qwen2
+const LAGUNA_REGEXES: &[&str] = &[r"(?:\r?\n)+(?:[^\r\n]|\r(?!\n))*", QWEN2_REGEX];
+const K2_HORIZON_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}\x{200c}\x{200d}]+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const SPARK2_5_REGEXES: &[&str] = &[
+    r"\p{N}",
+    DEEPSEEK_V3_CJK,
+    r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+|[\r\n]|\s+(?!\S)|\s+"##,
 ];
 // Command A Plus and North Mini Code: digits in threes counted from the right, then GPT-4o's split with marks in its words
 const COHERE2_MOE_REGEXES: &[&str] = &[
@@ -676,6 +689,7 @@ enum BpePreTokenizerKind {
     Youtu,
     Chameleon,
     Cohere2Moe,
+    Afmoe,
 }
 
 #[derive(Debug)]
@@ -841,6 +855,31 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         "chameleon" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Chameleon,
             regexes: CHAMELEON_REGEXES,
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
+        "afmoe" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Afmoe,
+            regexes: AFMOE_REGEXES,
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
+        "laguna" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Qwen2,
+            regexes: LAGUNA_REGEXES,
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
+        // the tokenizer.json normalizes NFC; llama.cpp does not
+        "k2-horizon" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Qwen2,
+            regexes: &[K2_HORIZON_REGEX],
+            ignore_merges: false,
+            normalize_nfc: true,
+        },
+        "spark2_5" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::DeepSeekV3,
+            regexes: SPARK2_5_REGEXES,
             ignore_merges: false,
             normalize_nfc: false,
         },
@@ -2022,6 +2061,10 @@ mod tests {
             ("gpt-4o", BpePreTokenizerKind::Gpt4O, false, false, 1),
             ("inkling2", BpePreTokenizerKind::Gpt4O, false, false, 1),
             ("tekken", BpePreTokenizerKind::Tekken, true, false, 1),
+            ("afmoe", BpePreTokenizerKind::Afmoe, false, false, 4),
+            ("laguna", BpePreTokenizerKind::Qwen2, false, false, 2),
+            ("k2-horizon", BpePreTokenizerKind::Qwen2, false, true, 1),
+            ("spark2_5", BpePreTokenizerKind::DeepSeekV3, false, false, 3),
             ("youtu", BpePreTokenizerKind::Youtu, false, false, 2),
             ("chameleon", BpePreTokenizerKind::Chameleon, false, false, 6),
         ];
@@ -2084,6 +2127,46 @@ mod tests {
             pieces(&|text| ours.pre_tokenize(text))?,
             pieces(&|text| published.pre_tokenize(text))?
         );
+        Ok(())
+    }
+
+    // the pieces each published tokenizer.json splits the text into
+    #[test]
+    fn splits_as_the_published_tokenizers_do() -> Result<()> {
+        use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer};
+        const TEXT: &str = "It's 1234567!\n\n\r a..b \u{e44}\u{e17}\u{e22}ab e\u{301}x";
+        const PUBLISHED: [(&str, &str); 4] = [
+            (
+                "afmoe",
+                "It|'s| |1|234|567|!\n\n\r| a|..|b| |\u{e44}\u{e17}\u{e22}|ab| e\u{301}x",
+            ),
+            (
+                "laguna",
+                "It|'s| |1|2|3|4|5|6|7|!|\n\n\r| a|..|b| \u{e44}\u{e17}\u{e22}ab| e|\u{301}x",
+            ),
+            (
+                "k2-horizon",
+                "It|'s| |123|456|7|!\n\n\r| a|..|b| \u{e44}\u{e17}\u{e22}ab| e\u{301}x",
+            ),
+            (
+                "spark2_5",
+                "It|'s| |1|2|3|4|5|6|7|!|\n|\n|\r| a|..|b| \u{e44}\u{e17}\u{e22}ab| e\u{301}x",
+            ),
+        ];
+        for (pre, published) in PUBLISHED {
+            let (tokenizer, _) = bpe_tokenizer(&test_bpe_props(Some(pre)))?;
+            let splitter = tokenizer.get_pre_tokenizer().expect("a BPE pre-tokenizer");
+            let mut text = PreTokenizedString::from(TEXT);
+            splitter
+                .pre_tokenize(&mut text)
+                .map_err(anyhow::Error::msg)?;
+            let pieces: Vec<_> = text
+                .get_splits(OffsetReferential::Original, OffsetType::Byte)
+                .into_iter()
+                .map(|(_, (start, end), _)| &TEXT[start..end])
+                .collect();
+            assert_eq!(pieces, published.split('|').collect::<Vec<_>>(), "{pre}");
+        }
         Ok(())
     }
 

@@ -16,11 +16,12 @@ use super::LayerLoad;
 
 /// Mixtral's and Phi-3.5-MoE's name for a layer's experts and router.
 pub const BLOCK_SPARSE_MOE: &str = "block_sparse_moe";
-const ROUTER: &str = "gate";
+pub(super) const ROUTER: &str = "gate";
 const SHARED_EXPERT_GATE: &str = "shared_expert_gate";
 const SELECTION_BIAS: (&str, &str) = ("moe_statics", "e_score_correction_bias");
 // DeepSeek V3's selection bias, a flat `[experts]` vector
 const MLP_SELECTION_BIAS: &str = "e_score_correction_bias";
+const ROUTER_SELECTION_BIAS: &str = "gate.e_score_correction_bias";
 // DeepSeek V3 divides by the weights' sum plus this
 const SIGMOID_NORM_MIN: f32 = 1e-20;
 // sparsemixer routes each token to two experts by construction
@@ -47,6 +48,145 @@ pub enum MoeRouting {
         groups: Option<ExpertGroups>,
         bias: SelectionBias,
     },
+    /// The f32 router's top `k` of scores plus a bias, where there is one, weighed as [`ScoredRouting`] says.
+    Scored(ScoredRouting),
+}
+
+/// What a router's logits become before the selection bias is added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouterScore {
+    Sigmoid,
+    Softmax,
+    /// The logits themselves, their choices weighed by their sigmoids (Kolibri-1).
+    Logit,
+}
+
+/// The top `k` of scores plus a selection bias, weighed by the unbiased scores.
+#[derive(Clone, Copy, Debug)]
+pub struct ScoredRouting {
+    pub k: usize,
+    pub score: RouterScore,
+    pub renormalize: bool,
+    pub scale: f32,
+    /// `tanh(logits / cap) * cap` before the scores (Laguna).
+    pub softcap: Option<f32>,
+    pub bias: Option<SelectionBias>,
+}
+
+impl ScoredRouting {
+    /// (weights, experts), each `[tokens, k]`, for f32 `logits` and a `[1, experts]` bias.
+    fn route(&self, logits: &Tensor, bias: Option<&Tensor>) -> Result<(Tensor, Tensor)> {
+        let logits = match self.softcap {
+            Some(cap) => inference_quant::softcap(logits, cap)?,
+            None => logits.clone(),
+        };
+        let (score_function, selected_weight) = match self.score {
+            RouterScore::Sigmoid => (
+                MoeRouterScoreFunction::Sigmoid,
+                MoeRouterSelectedWeight::Score,
+            ),
+            RouterScore::Softmax => (
+                MoeRouterScoreFunction::Softmax,
+                MoeRouterSelectedWeight::Score,
+            ),
+            RouterScore::Logit => (
+                MoeRouterScoreFunction::Raw,
+                MoeRouterSelectedWeight::Sigmoid,
+            ),
+        };
+        let topk = crate::ops::moe_router_topk(
+            &logits,
+            MoeRouterTopKConfig {
+                top_k: self.k,
+                score_function,
+                selected_weight,
+                renormalize: self.renormalize,
+                norm_min: SIGMOID_NORM_MIN,
+                output_scale: self.scale,
+                logit_clip: None,
+            },
+            bias,
+            None,
+        )?;
+        Ok((topk.values, topk.indices))
+    }
+}
+
+/// A router kept in f32 and its selection bias, under one module (K2 Horizon's value experts).
+pub(super) struct ScoredRouter {
+    gate: Linear,
+    bias: Option<Tensor>,
+    routing: ScoredRouting,
+}
+
+impl ScoredRouter {
+    pub fn new(
+        hidden_size: usize,
+        num_experts: usize,
+        routing: ScoredRouting,
+        vb: ShardedVarBuilder,
+    ) -> Result<Self> {
+        let gate =
+            layers::linear_no_bias(hidden_size, num_experts, vb.clone().set_dtype(DType::F32))?;
+        let bias = routing
+            .bias
+            .map(|at| load_bias(&vb, at.path(), num_experts))
+            .transpose()?;
+        Ok(Self {
+            gate,
+            bias,
+            routing,
+        })
+    }
+
+    /// (weights, experts) of `[tokens, hidden]` rows.
+    pub fn route(&self, xs: &Tensor) -> Result<(Tensor, Tensor)> {
+        let logits = inference_tensor::vulkan::exact_f32_products(|| {
+            self.gate.forward(&xs.to_dtype(DType::F32)?)
+        })?;
+        self.routing.route(&logits, self.bias.as_ref())
+    }
+
+    pub fn add_residual(&self, uvb: &UnVarBuilder) {
+        uvb.add(&self.gate);
+        if let (Some(bias), Some(at)) = (&self.bias, self.routing.bias) {
+            uvb.add_tensor(at.path(), bias.flatten_all().expect("a contiguous bias"));
+        }
+    }
+}
+
+// a flat `[experts]` bias as the router kernels take it, `[1, experts]` in f32
+fn load_bias(vb: &ShardedVarBuilder, name: &str, num_experts: usize) -> Result<Tensor> {
+    vb.get_with_hints_dtype(num_experts, name, Default::default(), DType::F32)?
+        .reshape((1, num_experts))
+}
+
+/// Where a layer's router is and what it reads.
+#[derive(Clone, Copy, Debug)]
+pub struct RouterSpec {
+    /// The router's module in the feed-forward.
+    pub name: &'static str,
+    /// It reads the layer's own input, before any norm, not the feed-forward's (SmallThinker).
+    pub reads_layer_input: bool,
+}
+
+impl Default for RouterSpec {
+    fn default() -> Self {
+        Self {
+            name: ROUTER,
+            reads_layer_input: false,
+        }
+    }
+}
+
+/// Small experts shared by `group` neighbouring experts: a token routed to one also runs the group's, by the same
+/// weight times `scale` (GroveMoE).
+#[derive(Clone, Copy, Debug)]
+pub struct GroupExpertsSpec {
+    pub name: &'static str,
+    pub group: usize,
+    pub intermediate_size: usize,
+    pub scale: f64,
 }
 
 /// Where the checkpoint keeps DeepSeek V3's selection bias.
@@ -56,25 +196,40 @@ pub enum SelectionBias {
     InFeedForward,
     /// In the router's module, as DeepSeek V3 has it.
     InRouter,
+    /// Under this path in the feed-forward (AFMoE's `expert_bias`).
+    At(&'static str),
+    /// Under this path in the layer, outside the feed-forward (Kolibri-1).
+    InLayer(&'static str),
 }
 
 impl SelectionBias {
-    fn name(self) -> String {
+    fn path(self) -> &'static str {
         match self {
-            Self::InFeedForward => MLP_SELECTION_BIAS.to_string(),
-            Self::InRouter => format!("{ROUTER}.{MLP_SELECTION_BIAS}"),
+            Self::InFeedForward => MLP_SELECTION_BIAS,
+            Self::InRouter => ROUTER_SELECTION_BIAS,
+            Self::At(path) | Self::InLayer(path) => path,
         }
     }
 }
 
 impl MoeRouting {
-    fn experts_per_token(self) -> usize {
+    pub fn experts_per_token(self) -> usize {
         match self {
             Self::TopK { k, .. }
             | Self::SigmoidTopK { k, .. }
             | Self::BiasedTopK { k, .. }
-            | Self::SigmoidBiasedTopK { k, .. } => k,
+            | Self::SigmoidBiasedTopK { k, .. }
+            | Self::Scored(ScoredRouting { k, .. }) => k,
             Self::SparseMixer { .. } => SPARSE_MIXER_EXPERTS,
+        }
+    }
+
+    // the flat bias of the kinds that name where it is
+    fn selection_bias(self) -> Option<SelectionBias> {
+        match self {
+            Self::SigmoidBiasedTopK { bias, .. } => Some(bias),
+            Self::Scored(routing) => routing.bias,
+            _ => None,
         }
     }
 }
@@ -115,11 +270,36 @@ enum Router {
         gate: Linear,
         lora: Option<Arc<LoraSiteHandle>>,
     },
-    /// An f32 router and its selection bias, as the checkpoint stores them (`[1, experts]`).
+    /// An f32 router and its selection bias (`[1, experts]`), if it has one.
     F32 {
         gate: Linear,
-        bias: Tensor,
+        bias: Option<Tensor>,
     },
+}
+
+struct GroupExperts {
+    experts: MoEExperts,
+    // the group of each expert
+    groups: Tensor,
+    scale: f64,
+}
+
+impl GroupExperts {
+    fn forward(&self, xs: &Tensor, weights: &Tensor, experts: &Tensor) -> Result<Tensor> {
+        let ids = self
+            .groups
+            .index_select(&experts.to_dtype(DType::U32)?.flatten_all()?, 0)?
+            .reshape(experts.shape())?;
+        self.experts.forward(xs, (weights * self.scale)?, &ids)
+    }
+}
+
+/// The modules around a layer's feed-forward that [`SparseMoe`] reads.
+pub(super) struct MoeParts {
+    pub router: RouterSpec,
+    pub group_experts: Option<GroupExpertsSpec>,
+    /// The layer's own weights, for a bias outside the feed-forward.
+    pub layer_vb: ShardedVarBuilder,
 }
 
 /// A router and its experts, as [`MoeSpec`] describes them.
@@ -130,6 +310,8 @@ pub struct SparseMoe {
     name: &'static str,
     cuda_decode_graphs: bool,
     shared_expert: Option<Box<SharedExpert>>,
+    group_experts: Option<Box<GroupExperts>>,
+    router_spec: RouterSpec,
 }
 
 struct SharedExpert {
@@ -165,32 +347,35 @@ impl SparseMoe {
         act: Activation,
         load: &LayerLoad<'_>,
         vb: ShardedVarBuilder,
+        parts: MoeParts,
     ) -> Result<Self> {
-        let router = if let MoeRouting::BiasedTopK { .. } | MoeRouting::SigmoidBiasedTopK { .. } =
-            spec.routing
+        let router_name = parts.router.name;
+        let router = if let MoeRouting::BiasedTopK { .. }
+        | MoeRouting::SigmoidBiasedTopK { .. }
+        | MoeRouting::Scored(_) = spec.routing
         {
             let router_vb = vb
-                .pp(ROUTER)
+                .pp(router_name)
                 .set_device(load.device.clone())
                 .set_dtype(DType::F32);
             let gate = layers::linear_no_bias(hidden_size, spec.num_experts, router_vb)?;
             let bias_vb = vb.clone().set_device(load.device.clone());
-            let bias = if let MoeRouting::SigmoidBiasedTopK { bias, .. } = spec.routing {
-                bias_vb
-                    .get_with_hints_dtype(
-                        spec.num_experts,
-                        &bias.name(),
+            let bias = match (spec.routing, spec.routing.selection_bias()) {
+                (_, Some(SelectionBias::InLayer(path))) => Some(load_bias(
+                    &parts.layer_vb.set_device(load.device.clone()),
+                    path,
+                    spec.num_experts,
+                )?),
+                (_, Some(bias)) => Some(load_bias(&bias_vb, bias.path(), spec.num_experts)?),
+                (MoeRouting::BiasedTopK { .. }, None) => {
+                    Some(bias_vb.pp(SELECTION_BIAS.0).get_with_hints_dtype(
+                        (1, spec.num_experts),
+                        SELECTION_BIAS.1,
                         Default::default(),
                         DType::F32,
-                    )?
-                    .reshape((1, spec.num_experts))?
-            } else {
-                bias_vb.pp(SELECTION_BIAS.0).get_with_hints_dtype(
-                    (1, spec.num_experts),
-                    SELECTION_BIAS.1,
-                    Default::default(),
-                    DType::F32,
-                )?
+                    )?)
+                }
+                _ => None,
             };
             Router::F32 { gate, bias }
         } else if spec.quantized_router {
@@ -198,10 +383,10 @@ impl SparseMoe {
                 hidden_size,
                 spec.num_experts,
                 quantization_config,
-                vb.pp(ROUTER),
+                vb.pp(router_name),
             )?)
         } else {
-            let gate_vb = vb.pp(ROUTER).set_device(load.device.clone());
+            let gate_vb = vb.pp(router_name).set_device(load.device.clone());
             Router::Plain {
                 gate: layers::linear_no_bias(hidden_size, spec.num_experts, gate_vb.clone())?,
                 lora: inference_quant::register_dynamic_lora_site(
@@ -257,9 +442,45 @@ impl SparseMoe {
                 }))
             })
             .transpose()?;
+        let group_experts = parts
+            .group_experts
+            .map(|group| -> Result<_> {
+                if group.group == 0 || !spec.num_experts.is_multiple_of(group.group) {
+                    inference_tensor::bail!(
+                        "{} experts do not split into groups of {}",
+                        spec.num_experts,
+                        group.group
+                    );
+                }
+                let groups = (0..spec.num_experts)
+                    .map(|expert| (expert / group.group) as u32)
+                    .collect::<Vec<_>>();
+                Ok(Box::new(GroupExperts {
+                    experts: MoEExperts::new_direct(
+                        &MoEExpertsConfig {
+                            num_experts: spec.num_experts / group.group,
+                            num_experts_per_tok: spec.routing.experts_per_token(),
+                            hidden_size,
+                            moe_intermediate_size: group.intermediate_size,
+                            expert_proj_names: spec.expert_names,
+                            gated: true,
+                        },
+                        vb.pp(group.name).set_device(load.device.clone()),
+                        load.comm,
+                        load.loading_isq,
+                        quantization_config,
+                        act,
+                    )?,
+                    groups: Tensor::from_vec(groups, spec.num_experts, load.device)?,
+                    scale: group.scale,
+                }))
+            })
+            .transpose()?;
         Ok(Self {
             router,
             experts,
+            group_experts,
+            router_spec: parts.router,
             routing: spec.routing,
             name: spec.name,
             cuda_decode_graphs: spec.cuda_decode_graphs,
@@ -267,22 +488,28 @@ impl SparseMoe {
         })
     }
 
-    pub(super) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    pub(super) fn reads_layer_input(&self) -> bool {
+        self.router_spec.reads_layer_input
+    }
+
+    /// The experts over `xs`, routed by `router_input`: `xs` itself unless the router reads something else.
+    pub(super) fn forward(&self, xs: &Tensor, router_input: &Tensor) -> Result<Tensor> {
         let (b_size, seq_len, hidden) = xs.dims3()?;
         let xs_flat = xs.reshape(((), hidden))?;
+        let routed_by = router_input.reshape(((), hidden))?;
         let logits = inference_tensor::vulkan::exact_f32_products(|| {
             let logits = match &self.router {
-                Router::Quantized(gate) => gate.forward(&xs_flat)?,
+                Router::Quantized(gate) => gate.forward(&routed_by)?,
                 Router::Plain { gate, lora } => {
-                    let logits = gate.forward(&xs_flat)?;
+                    let logits = gate.forward(&routed_by)?;
                     match lora {
                         Some(site) => {
-                            inference_quant::apply_dynamic_lora_delta(site, &xs_flat, logits)?
+                            inference_quant::apply_dynamic_lora_delta(site, &routed_by, logits)?
                         }
                         None => logits,
                     }
                 }
-                Router::F32 { gate, .. } => gate.forward(&xs_flat.to_dtype(DType::F32)?)?,
+                Router::F32 { gate, .. } => gate.forward(&routed_by.to_dtype(DType::F32)?)?,
             };
             inference_tensor::Result::Ok(logits)
         })?;
@@ -313,7 +540,10 @@ impl SparseMoe {
                 (weights.to_dtype(DType::F32)?, experts)
             }
             MoeRouting::BiasedTopK { k, norm_min } => {
-                let Router::F32 { bias, .. } = &self.router else {
+                let Router::F32 {
+                    bias: Some(bias), ..
+                } = &self.router
+                else {
                     inference_tensor::bail!("biased top-k routing without its f32 router");
                 };
                 let topk = crate::ops::moe_router_topk(
@@ -339,7 +569,10 @@ impl SparseMoe {
                 groups,
                 ..
             } => {
-                let Router::F32 { bias, .. } = &self.router else {
+                let Router::F32 {
+                    bias: Some(bias), ..
+                } = &self.router
+                else {
                     inference_tensor::bail!("sigmoid biased top-k routing without its f32 router");
                 };
                 let config = MoeRouterTopKConfig {
@@ -359,11 +592,26 @@ impl SparseMoe {
                 };
                 (topk.values, topk.indices)
             }
+            MoeRouting::Scored(routing) => {
+                let bias = match &self.router {
+                    Router::F32 { bias, .. } => bias.as_ref(),
+                    _ => None,
+                };
+                routing.route(&logits, bias)?
+            }
         };
+        let grouped = self
+            .group_experts
+            .as_ref()
+            .map(|group| group.forward(xs, &weights, &experts))
+            .transpose()?;
         let Some(shared_expert) = &self.shared_expert else {
-            return self
-                .experts
-                .forward(xs, weights, &experts)?
+            let routed = self.experts.forward(xs, weights, &experts)?;
+            let routed = match grouped {
+                Some(grouped) => (routed + grouped)?,
+                None => routed,
+            };
+            return routed
                 .reshape((b_size, seq_len, hidden))?
                 .to_dtype(xs.dtype());
         };
@@ -373,6 +621,10 @@ impl SparseMoe {
                 .forward_overlapping(xs, weights, &experts, &mut || {
                     shared_expert.forward(xs, &xs_flat)
                 })?;
+        let routed = match grouped {
+            Some(grouped) => (routed + grouped)?,
+            None => routed,
+        };
         let routed = routed
             .reshape((b_size, seq_len, hidden))?
             .to_dtype(xs.dtype())?;
@@ -394,14 +646,17 @@ impl SparseMoe {
     /// A plain router, which ISQ leaves alone.
     pub(super) fn add_residual(&self, uvb: &UnVarBuilder) {
         match &self.router {
-            Router::Plain { gate, .. } => uvb.pp(ROUTER).add(gate),
+            Router::Plain { gate, .. } => uvb.pp(self.router_spec.name).add(gate),
             Router::F32 { gate, bias } => {
-                uvb.pp(ROUTER).add(gate);
-                if let MoeRouting::SigmoidBiasedTopK { bias: at, .. } = self.routing {
-                    uvb.add_tensor(at.name(), bias.flatten_all().expect("a contiguous bias"));
-                } else {
-                    uvb.pp(SELECTION_BIAS.0)
-                        .add_tensor(SELECTION_BIAS.1, bias.clone());
+                uvb.pp(self.router_spec.name).add(gate);
+                match (bias, self.routing.selection_bias()) {
+                    (None, _) | (_, Some(SelectionBias::InLayer(_))) => {}
+                    (Some(bias), Some(at)) => {
+                        uvb.add_tensor(at.path(), bias.flatten_all().expect("a contiguous bias"));
+                    }
+                    (Some(bias), None) => uvb
+                        .pp(SELECTION_BIAS.0)
+                        .add_tensor(SELECTION_BIAS.1, bias.clone()),
                 }
             }
             Router::Quantized(_) => {}
@@ -415,10 +670,23 @@ impl SparseMoe {
         }
     }
 
+    /// The selection bias a checkpoint keeps in the layer, outside the feed-forward.
+    pub(super) fn add_layer_residual(&self, uvb_l: &UnVarBuilder) {
+        if let (
+            Router::F32 {
+                bias: Some(bias), ..
+            },
+            Some(SelectionBias::InLayer(path)),
+        ) = (&self.router, self.routing.selection_bias())
+        {
+            uvb_l.add_tensor(path, bias.flatten_all().expect("a contiguous bias"));
+        }
+    }
+
     /// A quantized router, which a MoE-experts-only ISQ leaves alone too.
     pub(super) fn add_projections(&self, uvb: &UnVarBuilder) {
         if let Router::Quantized(gate) = &self.router {
-            uvb.pp(ROUTER).add(gate);
+            uvb.pp(self.router_spec.name).add(gate);
         }
         if let Some(shared_expert) = &self.shared_expert {
             let uvb = uvb.pp(shared_expert.name);

@@ -64,10 +64,6 @@ impl SupportedArch for NormalLoaderType {
                 | Self::Hy4
                 | Self::Step3p5
                 | Self::MimoV2
-                | Self::Spark2_5
-                | Self::SmallThinker
-                | Self::GroveMoe
-                | Self::K2Horizon
                 | Self::Chameleon
                 | Self::Dots3Note
         )
@@ -593,12 +589,16 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("inception42/Jais-2-8B-Chat")],
             },
             Self::Afmoe => ArchMetadata {
-                families: &["AFMoE (Trinity)"],
+                families: &["AFMoE (Trinity)", "Laguna", "Kolibri-1 (Bienenelfe-1)"],
                 modalities: m,
-                examples: &[ex!("arcee-ai/Trinity-Mini")],
+                examples: &[
+                    ex!("arcee-ai/Trinity-Mini"),
+                    ex!("poolside/Laguna-XS-2.1"),
+                    ex!("Aleph-Alpha/Bienenelfe-Mini"),
+                ],
             },
             Self::Spark2_5 => ArchMetadata {
-                families: &["Spark 2.5"],
+                families: &["Spark 2.5 and 2.6"],
                 modalities: m,
                 examples: &[ex!("XHToken/Spark-X2.5-4B")],
             },

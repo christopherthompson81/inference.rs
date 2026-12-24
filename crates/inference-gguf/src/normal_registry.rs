@@ -19,7 +19,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMoe,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 92;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 93;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -98,6 +98,7 @@ pub enum CanonicalGgufArchitecture {
     Afmoe,
     Laguna,
     Kolibri1,
+    Bienenelfe1,
     Spark2_5,
     SmallThinker,
     GroveMoe,
@@ -195,6 +196,7 @@ impl CanonicalGgufArchitecture {
             Self::Afmoe => "afmoe",
             Self::Laguna => "laguna",
             Self::Kolibri1 => "kolibri1",
+            Self::Bienenelfe1 => "bienenelfe1",
             Self::Spark2_5 => "spark2_5",
             Self::SmallThinker => "smallthinker",
             Self::GroveMoe => "grovemoe",
@@ -302,6 +304,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "afmoe" => Ok(Self::Afmoe),
             "laguna" => Ok(Self::Laguna),
             "kolibri1" => Ok(Self::Kolibri1),
+            "bienenelfe1" => Ok(Self::Bienenelfe1),
             "spark2_5" => Ok(Self::Spark2_5),
             "smallthinker" => Ok(Self::SmallThinker),
             "grovemoe" => Ok(Self::GroveMoe),
@@ -1312,6 +1315,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
+        architecture: CanonicalGgufArchitecture::Bienenelfe1,
+        compatible_loaders: AFMOE_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
         architecture: CanonicalGgufArchitecture::Spark2_5,
         compatible_loaders: SPARK2_5_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
@@ -1339,8 +1350,8 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         architecture: CanonicalGgufArchitecture::K2Horizon,
         compatible_loaders: K2_HORIZON_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
-        required_metadata: MOE_METADATA,
-        required_tensors: MOE_TENSORS,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -2072,6 +2083,7 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
             CanonicalGgufArchitecture::Afmoe,
             CanonicalGgufArchitecture::Laguna,
             CanonicalGgufArchitecture::Kolibri1,
+            CanonicalGgufArchitecture::Bienenelfe1,
         ],
         layouts: &[GgufLayout::Direct],
     },

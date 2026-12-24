@@ -1,3 +1,8 @@
+mod routed_decoders;
+
+use self::routed_decoders::{
+    build_afmoe_family, build_grovemoe, build_k2_horizon, build_smallthinker, build_spark2_5,
+};
 use super::normal_registry::{
     CanonicalGgufArchitecture, GGUF_LOADER_COUNT, GgufDescriptor, schema_for,
 };
@@ -342,7 +347,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Afmoe,
-        build: build_afmoe,
+        build: build_afmoe_family,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Spark2_5,
@@ -502,8 +507,15 @@ fn with_reload_identity(
         "architectures".to_string(),
         json!([loader.causal_lm_name()]),
     );
-    object.insert("model_type".to_string(), json!(loader.model_type_name()));
+    set_model_type(object, loader);
     Ok(value)
+}
+
+/// Names the loader's own model type, but in AFMoE's config, whose reader tells the layouts it covers apart by it.
+fn set_model_type(config: &mut JsonMap<String, JsonValue>, loader: &NormalLoaderType) {
+    if !matches!(loader, NormalLoaderType::Afmoe) || !config.contains_key("model_type") {
+        config.insert("model_type".to_string(), json!(loader.model_type_name()));
+    }
 }
 
 pub fn normal_loader_hint_from_external_config(
@@ -565,7 +577,7 @@ pub fn normalize_external_normal_config(
             "architectures".to_string(),
             json!([loader.causal_lm_name()]),
         );
-        text_config.insert("model_type".to_string(), json!(loader.model_type_name()));
+        set_model_type(&mut text_config, loader);
         return serde_json::to_string(&text_config)
             .map_err(|error| anyhow::anyhow!("Failed to serialize native text config: {error}"));
     };
@@ -620,7 +632,7 @@ pub fn normalize_external_normal_config(
         "architectures".to_string(),
         json!([loader.causal_lm_name()]),
     );
-    text_config.insert("model_type".to_string(), json!(loader.model_type_name()));
+    set_model_type(&mut text_config, loader);
 
     serde_json::to_string(&text_config).map_err(|error| {
         anyhow::anyhow!(
@@ -1672,60 +1684,6 @@ fn build_chameleon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         })
         .collect();
     config.insert("vocabulary_map".into(), JsonValue::Object(image_tokens));
-    Ok(JsonValue::Object(config))
-}
-
-fn build_afmoe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    let fields = StandardFields::read(metadata, None)?;
-    let mut config = fields.rms_json();
-    config.insert("hidden_act".into(), json!("silu"));
-    config.insert(
-        "num_experts".into(),
-        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
-    );
-    config.insert(
-        "num_experts_per_tok".into(),
-        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
-    );
-    Ok(JsonValue::Object(config))
-}
-
-fn build_spark2_5(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    let fields = StandardFields::read(metadata, None)?;
-    let config = fields.rms_json();
-    Ok(JsonValue::Object(config))
-}
-
-fn build_smallthinker(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    let fields = StandardFields::read(metadata, None)?;
-    let mut config = fields.rms_json();
-    config.insert(
-        "num_experts".into(),
-        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
-    );
-    config.insert(
-        "num_experts_per_tok".into(),
-        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
-    );
-    Ok(JsonValue::Object(config))
-}
-
-fn build_grovemoe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    let value = build_qwen3_moe(metadata)?;
-    Ok(value)
-}
-
-fn build_k2_horizon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    let fields = StandardFields::read(metadata, None)?;
-    let mut config = fields.rms_json();
-    config.insert(
-        "num_experts".into(),
-        json!(metadata.optional_usize("expert_count")?.unwrap_or(0)),
-    );
-    config.insert(
-        "num_experts_per_tok".into(),
-        json!(metadata.optional_usize("expert_used_count")?.unwrap_or(0)),
-    );
     Ok(JsonValue::Object(config))
 }
 
@@ -6103,6 +6061,7 @@ mod tests {
                     NormalLoaderType::Lfm2Moe
                         | NormalLoaderType::MinimaxM2
                         | NormalLoaderType::MinimaxM3
+                        | NormalLoaderType::Afmoe
                 ) {
                     2
                 } else {
@@ -6119,6 +6078,26 @@ mod tests {
                 .into_iter()
                 .map(str::to_string),
             );
+        }
+
+        if matches!(loader, NormalLoaderType::Afmoe) {
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 512);
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.sliding_window_pattern",
+                4,
+            );
+        }
+        if matches!(loader, NormalLoaderType::GroveMoe) {
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "expert_chunk_feed_forward_length",
+                128,
+            );
+            insert_u32(&mut metadata, architecture, "experts_per_group", 2);
+            insert_f32(&mut metadata, architecture, "expert_group_scale", 0.05);
         }
 
         if matches!(loader, NormalLoaderType::Minimax01) {
@@ -7820,5 +7799,26 @@ mod tests {
         assert_eq!(cfg.xielu_alpha_p.as_deref(), Some(&[0.75, 2.0][..]));
         assert_eq!(cfg.xielu_beta.as_deref(), Some(&[0.5, 0.5][..]));
         assert_eq!(cfg.xielu_eps.as_deref().map(<[_]>::len), Some(2));
+    }
+
+    #[test]
+    fn laguna_leaves_yarns_factor_to_yarn_where_its_file_says_one() {
+        let loader = NormalLoaderType::Afmoe;
+        let architecture = CanonicalGgufArchitecture::Laguna;
+        for (stored, expected) in [(1.0, JsonValue::Null), (1.5, json!(1.5))] {
+            let (mut metadata, tensors) = fixture(&loader, architecture);
+            insert_string(&mut metadata, architecture, "rope.scaling.type", "yarn");
+            for (key, value) in [("factor", 32.0), ("yarn_attn_factor", stored)] {
+                let key = format!("rope.scaling.{key}");
+                insert_f32(&mut metadata, architecture, &key, value);
+            }
+            let original = "rope.scaling.original_context_length";
+            insert_u32(&mut metadata, architecture, original, 8_192);
+            let config = synthesize_normal_config_value(&loader, &metadata, &tensors).unwrap();
+            assert_eq!(
+                config["rope_parameters"]["full_attention"]["attention_factor"],
+                expected
+            );
+        }
     }
 }

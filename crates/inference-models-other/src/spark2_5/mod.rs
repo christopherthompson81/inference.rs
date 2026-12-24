@@ -1,314 +1,119 @@
-//! Spark 2.5 (`Spark2_5ForCausalLM`): dense transformer with fused `q_k_v_proj`,
-//! head-wise sigmoid attention gate (`g_proj`), GELU MLP, and SWA (window 512)
-//! layers with per-type RoPE theta.
+//! Spark 2.5 and 2.6 (`Spark2_5ForCausalLM`): a gated attention with a fused q/k/v, and a RoPE of its own for each kind of
+//! layer.
 
-use std::sync::Arc;
-
-use inference_quant::{QuantMethod, QuantizedConfig, ShardedVarBuilder, linear_no_bias};
-use inference_tensor::{DType, Device, Module, Result, Tensor, nn::Embedding};
+use inference_quant::QuantizedConfig;
+use inference_tensor::Result;
+use serde::Serialize;
 
 use crate::{
-    amoe::AnyMoeBaseModelMixin,
-    attention::{AttentionMask, Sdpa, SdpaParams},
-    device_map::DeviceMapper,
-    kv_cache::{EitherCache, NormalCache},
-    layers::{Activation, RmsNorm, RotaryEmbedding},
-    model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
-    paged_attention::{AttentionImplementation, KvCacheLayout, ModelConfigMetadata},
+    decoder::{
+        DecoderSpec, GateAct, LayerRopeParameters, ModuleNames, OutputGate, RopeKind,
+        RopeParameters, RopeShape, windows_by_type,
+    },
+    layers::Activation,
     serde_default_fn,
-    speculative::SpeculativeTargetMixin,
 };
 
-serde_default_fn!(f64, default_rms_norm_eps, 1e-6);
-serde_default_fn!(f32, default_rope_theta, 10_000.0);
-serde_default_fn!(usize, default_max_pos, 1_048_576);
-serde_default_fn!(bool, default_false, false);
+const DEFAULT_THETA: f32 = 10_000.;
 
-#[derive(Debug, Clone, inference_json::FromJson)]
+serde_default_fn!(f64, default_rms_norm_eps, 1e-6);
+serde_default_fn!(Activation, default_act, Activation::Gelu);
+serde_default_fn!(GateFunc, default_gate, GateFunc::Sigmoid);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, inference_json::FromJson)]
+#[serde(rename_all = "lowercase")]
+pub enum GateFunc {
+    Sigmoid,
+    Silu,
+}
+
+#[derive(Debug, Clone, Serialize, inference_json::FromJson)]
 pub struct Spark2_5Config {
     pub vocab_size: usize,
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
-    #[serde(default)]
     pub num_key_value_heads: Option<usize>,
-    #[serde(default)]
     pub head_dim: Option<usize>,
-    #[serde(default = "default_max_pos")]
+    #[serde(default = "default_act")]
+    pub hidden_act: Activation,
     pub max_position_embeddings: usize,
     #[serde(default = "default_rms_norm_eps")]
     pub rms_norm_eps: f64,
-    #[serde(default = "default_rope_theta")]
-    pub rope_theta: f32,
+    pub rope_parameters: Option<LayerRopeParameters>,
     #[serde(default)]
-    pub sliding_window: Option<usize>,
+    pub attention_bias: bool,
     #[serde(default)]
-    pub layer_types: Vec<String>,
-    #[serde(default = "default_false")]
+    pub mlp_bias: bool,
+    #[serde(default)]
     pub tie_word_embeddings: bool,
     #[serde(default)]
+    pub headwise_attn_output_gate: bool,
+    #[serde(default = "default_gate")]
+    pub gate_attn_act_mode: GateFunc,
+    pub sliding_window: Option<usize>,
+    pub layer_types: Option<Vec<String>>,
     pub quantization_config: Option<QuantizedConfig>,
 }
 
 impl Spark2_5Config {
-    pub fn kv_heads(&self) -> usize {
-        self.num_key_value_heads.unwrap_or(self.num_attention_heads)
-    }
-
-    pub fn head_dim(&self) -> usize {
-        self.head_dim
-            .unwrap_or(self.hidden_size / self.num_attention_heads)
-    }
-
-    pub fn is_sliding(&self, layer_idx: usize) -> bool {
-        self.layer_types
-            .get(layer_idx)
-            .is_some_and(|t| t.contains("sliding"))
-    }
-}
-
-struct SparkLayer {
-    input_layernorm: RmsNorm,
-    post_attention_layernorm: RmsNorm,
-    q_k_v_proj: Arc<dyn QuantMethod>,
-    g_proj: Arc<dyn QuantMethod>,
-    o_proj: Arc<dyn QuantMethod>,
-    gate_proj: Arc<dyn QuantMethod>,
-    down_proj: Arc<dyn QuantMethod>,
-    rotary_emb: Arc<RotaryEmbedding>,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    sdpa_params: SdpaParams,
-}
-
-impl SparkLayer {
-    #[allow(clippy::cast_precision_loss)]
-    fn load(
-        cfg: &Spark2_5Config,
-        layer_idx: usize,
-        vb: ShardedVarBuilder,
-        rotary_emb: Arc<RotaryEmbedding>,
-    ) -> Result<Self> {
-        let h = cfg.hidden_size;
-        let head_dim = cfg.head_dim();
-        let kv_heads = cfg.kv_heads();
-        let q_dim = cfg.num_attention_heads * head_dim;
-        let kv_dim = kv_heads * head_dim;
-        let qcfg = &cfg.quantization_config;
-        let attn = vb.pp("self_attn");
-        let mlp = vb.pp("mlp");
-        let sliding_window = if cfg.is_sliding(layer_idx) {
-            cfg.sliding_window
-        } else {
-            None
+    pub fn decoder_spec(&self) -> Result<DecoderSpec> {
+        if self.attention_bias && self.headwise_attn_output_gate {
+            inference_tensor::bail!("Spark 2.5 with biases on its attention gate is not supported");
+        }
+        let head_dim = self
+            .head_dim
+            .unwrap_or(self.hidden_size / self.num_attention_heads);
+        let rope = |params: Option<&RopeParameters>| -> Result<RopeKind> {
+            RopeParameters::kind(
+                params,
+                RopeShape {
+                    theta: DEFAULT_THETA,
+                    head_dim,
+                    max_position_embeddings: self.max_position_embeddings,
+                },
+            )
         };
-        Ok(Self {
-            input_layernorm: RmsNorm::new(h, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
-            post_attention_layernorm: RmsNorm::new(
-                h,
-                cfg.rms_norm_eps,
-                vb.pp("post_attention_layernorm"),
-            )?,
-            q_k_v_proj: linear_no_bias(h, q_dim + 2 * kv_dim, qcfg, attn.pp("q_k_v_proj"))?,
-            g_proj: linear_no_bias(h, cfg.num_attention_heads, qcfg, attn.pp("g_proj"))?,
-            o_proj: linear_no_bias(q_dim, h, qcfg, attn.pp("o_proj"))?,
-            gate_proj: linear_no_bias(h, cfg.intermediate_size, qcfg, mlp.pp("up_proj"))?,
-            down_proj: linear_no_bias(cfg.intermediate_size, h, qcfg, mlp.pp("down_proj"))?,
-            rotary_emb,
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: kv_heads,
+        let ropes = self.rope_parameters.clone().unwrap_or_default();
+        Ok(DecoderSpec {
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_heads: self.num_attention_heads,
+            num_kv_heads: self.num_key_value_heads.unwrap_or(self.num_attention_heads),
             head_dim,
-            sdpa_params: SdpaParams {
-                n_kv_groups: cfg.num_attention_heads / kv_heads,
-                softcap: None,
-                softmax_scale: 1.0 / (head_dim as f32).sqrt(),
-                sliding_window,
-                sinks: None,
-                chunk: None,
+            hidden_act: self.hidden_act,
+            rms_norm_eps: self.rms_norm_eps,
+            rope: rope(ropes.full_attention.as_ref())?,
+            local_rope: Some(rope(ropes.sliding_attention.as_ref())?),
+            max_position_embeddings: self.max_position_embeddings,
+            qkv_bias: self.attention_bias,
+            o_bias: self.attention_bias,
+            fused_qkv: true,
+            o_proj_name: Some("out_proj"),
+            output_gate: self.headwise_attn_output_gate.then_some(OutputGate {
+                proj: "g_proj",
+                act: match self.gate_attn_act_mode {
+                    GateFunc::Sigmoid => GateAct::Sigmoid,
+                    GateFunc::Silu => GateAct::Silu,
+                },
+                per_head: true,
+                bias: None,
+            }),
+            module_names: ModuleNames {
+                embed_tokens: "embedding",
+                qkv_proj: "q_k_v_proj",
+                ..ModuleNames::HF
             },
+            mlp_bias: self.mlp_bias,
+            layer_windows: match &self.layer_types {
+                Some(types) => windows_by_type(types, self.num_hidden_layers, self.sliding_window)?,
+                None => vec![None; self.num_hidden_layers],
+            },
+            tie_word_embeddings: self.tie_word_embeddings,
+            quantization_config: self.quantization_config.clone(),
+            ..Default::default()
         })
-    }
-
-    fn forward(
-        &self,
-        xs: &Tensor,
-        kv_cache: &mut crate::kv_cache::KvCache,
-        ctx: &ModelForwardContext<'_>,
-    ) -> Result<Tensor> {
-        let (bs, seq_len, _) = xs.dims3()?;
-        let h = self.input_layernorm.forward(xs)?;
-        let q_dim = self.num_heads * self.head_dim;
-        let kv_dim = self.num_kv_heads * self.head_dim;
-        let qkv = self.q_k_v_proj.forward(&h)?;
-        let q = qkv
-            .narrow(2, 0, q_dim)?
-            .reshape((bs, seq_len, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let k = qkv
-            .narrow(2, q_dim, kv_dim)?
-            .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let v = qkv
-            .narrow(2, q_dim + kv_dim, kv_dim)?
-            .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-
-        let offset = ctx.seqlen_offsets()[0];
-        #[allow(clippy::cast_possible_truncation)]
-        let positions = Tensor::arange(offset as u32, (offset + seq_len) as u32, xs.device())?
-            .unsqueeze(0)?
-            .expand((bs, seq_len))?
-            .to_dtype(DType::U32)?;
-        let (q, k) = self.rotary_emb.forward(&q, &k, &positions)?;
-        let (k, v) = kv_cache.append(&k.contiguous()?, &v.contiguous()?)?;
-        let attn = Sdpa.run_attention(
-            &q,
-            &k,
-            &v,
-            &AttentionMask::CausalFlash,
-            Some(ctx.flash_params()),
-            &self.sdpa_params,
-        )?;
-        // Head-wise sigmoid gate: [bs, seq_len, num_heads, 1].
-        let g = inference_tensor::nn::ops::sigmoid(&self.g_proj.forward(&h)?)?.unsqueeze(3)?;
-        let gated = attn
-            .reshape((bs, seq_len, self.num_heads, self.head_dim))?
-            .broadcast_mul(&g)?
-            .reshape((bs, seq_len, q_dim))?;
-        let xs = (xs + self.o_proj.forward(&gated)?)?;
-
-        let h = self.post_attention_layernorm.forward(&xs)?;
-        let mlp = self
-            .down_proj
-            .forward(&Activation::Gelu.forward(&self.gate_proj.forward(&h)?)?)?;
-        xs + mlp
-    }
-}
-
-pub struct Spark2_5Model {
-    embed_tokens: Embedding,
-    layers: Vec<SparkLayer>,
-    norm: RmsNorm,
-    lm_head: Arc<dyn QuantMethod>,
-    device: Device,
-    cache: EitherCache,
-    max_seq_len: usize,
-    meta: ModelConfigMetadata,
-    _mapper: Box<dyn DeviceMapper + Send + Sync>,
-}
-
-impl Spark2_5Model {
-    pub fn new(
-        cfg: &Spark2_5Config,
-        vb: ShardedVarBuilder,
-        _is_gptx: bool,
-        normal_loading_metadata: NormalLoadingMetadata,
-        _attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
-        let device = normal_loading_metadata.real_device;
-        let m = vb.pp("model");
-        let emb_w = m
-            .pp("embed_tokens")
-            .get((cfg.vocab_size, cfg.hidden_size), "weight")?;
-        let dtype = emb_w.dtype();
-        let embed_tokens = Embedding::new(emb_w.clone(), cfg.hidden_size);
-        let rotary_emb = Arc::new(RotaryEmbedding::new(
-            cfg.rope_theta,
-            cfg.head_dim(),
-            cfg.max_position_embeddings,
-            &device,
-            true,
-            dtype,
-        )?);
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(SparkLayer::load(
-                cfg,
-                i,
-                m.pp("layers").pp(i),
-                rotary_emb.clone(),
-            )?);
-        }
-        let norm = RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, m.pp("norm"))?;
-        let lm_head: Arc<dyn QuantMethod> = if cfg.tie_word_embeddings {
-            Arc::new(inference_quant::UnquantLinear::new(
-                inference_quant::QuantMethodConfig::Unquantized(inference_tensor::nn::Linear::new(
-                    emb_w, None,
-                )),
-            )?)
-        } else {
-            linear_no_bias(
-                cfg.hidden_size,
-                cfg.vocab_size,
-                &cfg.quantization_config,
-                vb.pp("lm_head"),
-            )?
-        };
-        let meta = ModelConfigMetadata {
-            max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
-            hidden_size: cfg.hidden_size,
-            num_kv_heads: cfg.kv_heads(),
-            num_attn_heads: cfg.num_attention_heads,
-            sliding_window: cfg.sliding_window,
-            k_head_dim: cfg.head_dim(),
-            v_head_dim: cfg.head_dim(),
-            kv_cache_layout: KvCacheLayout::Standard,
-        };
-        Ok(Self {
-            embed_tokens,
-            layers,
-            norm,
-            lm_head,
-            device,
-            cache: EitherCache::Normal(NormalCache::new(
-                cfg.num_hidden_layers,
-                cfg.max_position_embeddings,
-            )),
-            max_seq_len: cfg.max_position_embeddings,
-            meta,
-            _mapper: normal_loading_metadata.mapper,
-        })
-    }
-}
-
-impl IsqModel for Spark2_5Model {
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        Vec::new()
-    }
-}
-
-impl AnyMoeBaseModelMixin for Spark2_5Model {}
-
-impl SpeculativeTargetMixin for Spark2_5Model {}
-
-impl NormalModel for Spark2_5Model {
-    fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        let mut xs = self.embed_tokens.forward(input_ids)?;
-        let cache = &mut self.cache.normal().0;
-        for (i, layer) in self.layers.iter().enumerate() {
-            xs = layer.forward(&xs, &mut cache[i], ctx)?;
-        }
-        let h = self.norm.forward(&xs)?;
-        let h = ctx.logits(&h)?;
-        self.lm_head.forward(&h)
-    }
-
-    fn device(&self) -> &Device {
-        &self.device
-    }
-
-    fn cache(&self) -> &EitherCache {
-        &self.cache
-    }
-
-    fn max_seq_len(&self) -> usize {
-        self.max_seq_len
-    }
-
-    fn config(&self) -> &ModelConfigMetadata {
-        &self.meta
     }
 }

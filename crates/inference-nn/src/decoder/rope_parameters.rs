@@ -25,6 +25,15 @@ pub struct RopeParameters {
     pub mscale: Option<f32>,
     pub mscale_all_dim: Option<f32>,
     pub truncate: Option<bool>,
+    /// The part of each head that rotates.
+    pub partial_rotary_factor: Option<f32>,
+}
+
+/// The `rope_parameters` of a model whose two kinds of layer rotate differently.
+#[derive(Debug, Clone, Default, Serialize, inference_json::FromJson)]
+pub struct LayerRopeParameters {
+    pub full_attention: Option<RopeParameters>,
+    pub sliding_attention: Option<RopeParameters>,
 }
 
 /// The config fields around a model's `RopeParameters`.
@@ -49,9 +58,25 @@ impl RopeParameters {
             return Ok(RopeKind::Default { theta: shape.theta });
         };
         let theta = params.rope_theta.unwrap_or(shape.theta);
+        let rotary_dim = match params.partial_rotary_factor {
+            Some(factor) => (shape.head_dim as f32 * factor) as usize,
+            None => shape.head_dim,
+        };
         match params.rope_type.as_deref() {
-            None | Some("default") => Ok(RopeKind::Default { theta }),
+            None | Some("default") if rotary_dim == shape.head_dim => {
+                Ok(RopeKind::Default { theta })
+            }
+            None | Some("default") => Ok(RopeKind::Partial {
+                theta,
+                rotary_dim,
+                is_gpt_neox: None,
+            }),
             Some(kind @ ("llama3" | "linear")) => {
+                if rotary_dim != shape.head_dim {
+                    inference_tensor::bail!(
+                        "RoPE type `{kind}` over part of a head is not supported"
+                    );
+                }
                 let llama3 = kind == "llama3";
                 if llama3 {
                     params.required(params.low_freq_factor, "low_freq_factor")?;
@@ -86,7 +111,7 @@ impl RopeParameters {
                 };
                 Ok(RopeKind::Yarn(YarnRopeConfig {
                     base: theta,
-                    head_dim: shape.head_dim,
+                    head_dim: rotary_dim,
                     max_position_embeddings: shape.max_position_embeddings,
                     original_max_position_embeddings: params.required(
                         params.original_max_position_embeddings,

@@ -8,16 +8,14 @@ use serde::Serialize;
 
 use crate::{
     decoder::{
-        DecoderSpec, ExpertGroups, MoeRouting, MoeSpec, NoRopeScale, NormNames, QkNorm, RopeKind,
-        SelectionBias,
+        DecoderSpec, ExpertGroups, GateAct, MoeRouting, MoeSpec, NoRopeScale, NormNames,
+        OutputGate, QkNorm, RopeKind, SelectionBias, windows_by_type,
     },
     layers::Activation,
     moe::ExpertProjNames,
     serde_default_fn,
 };
 
-const FULL_ATTENTION: &str = "full_attention";
-const SLIDING_ATTENTION: &str = "sliding_attention";
 const DENSE: &str = "dense";
 const DEFAULT_ROPE: &str = "default";
 // the config has neither of these two
@@ -107,17 +105,6 @@ impl BeamConfig {
         Ok(RopeKind::Default { theta })
     }
 
-    fn windows(&self) -> Result<Vec<Option<usize>>> {
-        self.layer_types
-            .iter()
-            .map(|kind| match kind.as_str() {
-                SLIDING_ATTENTION => Ok(Some(self.sliding_window)),
-                FULL_ATTENTION => Ok(None),
-                other => inference_tensor::bail!("unknown Beam layer type `{other}`"),
-            })
-            .collect()
-    }
-
     pub fn decoder_spec(&self) -> Result<DecoderSpec> {
         let layers = self.num_hidden_layers;
         if self.layer_types.len() != layers || self.mlp_layer_types.len() != layers {
@@ -125,7 +112,7 @@ impl BeamConfig {
                 "Beam's `layer_types` and `mlp_layer_types` need one entry for each of {layers} layers"
             );
         }
-        let layer_windows = self.windows()?;
+        let layer_windows = windows_by_type(&self.layer_types, layers, Some(self.sliding_window))?;
         let groups = match (self.n_group, self.topk_group) {
             (Some(count), Some(kept)) => Some(ExpertGroups { count, kept }),
             _ => None,
@@ -146,7 +133,12 @@ impl BeamConfig {
                 .filter(|&i| layer_windows[i].is_none())
                 .collect(),
             no_rope_scale: Some(NO_ROPE_SCALE),
-            head_gate: true,
+            output_gate: Some(OutputGate {
+                proj: "gate_proj",
+                act: GateAct::Sigmoid,
+                per_head: false,
+                bias: Some("gate_bias"),
+            }),
             layer_windows,
             tie_word_embeddings: self.tie_word_embeddings,
             quantization_config: self.quantization_config.clone(),

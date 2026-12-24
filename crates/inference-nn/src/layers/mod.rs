@@ -2581,6 +2581,23 @@ impl RotaryEmbedding {
             .step_by(2)
             .map(|i| 1f32 / base.powf(i as f32 / rot_dim as f32))
             .collect();
+        Self::from_inv_freq(
+            inv_freq,
+            max_position_embeddings,
+            device,
+            is_gpt_neox,
+            dtype,
+        )
+    }
+
+    /// Rotates the first `2 * inv_freq.len()` features of a head, a pair by each frequency.
+    pub fn from_inv_freq(
+        inv_freq: Vec<f32>,
+        max_position_embeddings: usize,
+        device: &Device,
+        is_gpt_neox: bool,
+        dtype: DType,
+    ) -> Result<Self> {
         let inv_freq_len = inv_freq.len();
         let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), device)?;
         let t = Tensor::arange(0u32, max_position_embeddings as u32, device)?

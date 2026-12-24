@@ -30,7 +30,7 @@ use crate::{
 
 use super::{
     AttentionBlock, DecoderSpec, LayerAttention, LayerLoad, MlpKind, ModuleNames, MtpBlock,
-    MtpHead, MtpSpec, Norm, NormKind, NormNames, QkvProj, RopeKind,
+    MtpHead, MtpSpec, Norm, NormKind, NormNames, QkvProj, RopeKind, ValueProj,
     mtp::{DraftVocab, MtpConcatParts},
 };
 
@@ -591,7 +591,10 @@ impl Eagle3Drafter {
             QkvProj::Split { q, k, v } => QkvProj::Split {
                 q: isq(q)?,
                 k: isq(k)?,
-                v: isq(v)?,
+                v: match v {
+                    ValueProj::Proj(v) => ValueProj::Proj(isq(v)?),
+                    experts => experts,
+                },
             },
             QkvProj::Fused(qkv) => QkvProj::Fused(isq(qkv)?),
         };

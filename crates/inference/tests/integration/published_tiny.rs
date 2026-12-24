@@ -5,14 +5,19 @@
 use std::path::Path;
 
 use inference::{
-    GgufModelBuilder, IsqType, LogitsOutput, Model, ModelDType, PagedAttentionMetaBuilder,
-    PromptInput, PromptLogitsRequest, TextModelBuilder,
+    GgufModelBuilder, IsqType, LogitsOutput, MemoryGpuConfig, Model, ModelDType,
+    PagedAttentionMetaBuilder, PagedCacheType, PromptInput, PromptLogitsRequest, TextModelBuilder,
 };
 use inference_nn::{kv_cache::CPU_KV_F32_ENV, loaders::QK_ROPE_LAYOUT_CONFIG_KEY};
+use inference_tensor::{
+    Device,
+    quantized::{GgmlDType, QTensor, gguf_file},
+};
 use serde_json::{Value, json};
 
 use crate::tiny_harness::{
-    ReferenceLogits, assert_matches_reference_logits, max_abs_diff, reference_decode_diff,
+    ReferenceLogits, assert_matches_reference_logits, greedy_decode, max_abs_diff,
+    reference_decode_diff,
 };
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/published_tiny");
@@ -22,9 +27,16 @@ const GGUF_ALONE: &str = "gguf";
 const CPU_TOL: f32 = 2e-4;
 // the prompt's attention kernel takes 16-bit operands
 const CUDA_TOL: f32 = 2e-2;
+// the FP8 kernels read and write bf16, which moves the references by up to 0.12 when their linears do the same
+const FP8_CUDA_TOL: f32 = 1.5e-1;
 // a wrong variant must miss the reference by this much for the fixture to count as able to see it
 const VISIBLE: f32 = 5.0 * CUDA_TOL;
 
+// the experts' CPU kernels round their input to 8 bits too
+const Q8_TOL: f32 = 1e-1;
+// a cache of a set size leaves memory for longer prompt chunks
+const OFFLOADED_CONTEXT: usize = 256;
+const OFFLOADED_TOKENS: usize = 8;
 const GIVEN_TOKENS: [usize; 3] = [0, 2, 4];
 
 #[derive(serde::Deserialize)]
@@ -50,7 +62,7 @@ fn adjacent_rope() -> Value {
 /// The CPU, and the GPU where there is one.
 fn devices() -> Vec<Option<&'static str>> {
     let mut devices = vec![None];
-    if cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok() {
+    if cfg!(feature = "cuda") && Device::new_cuda(0).is_ok() {
         devices.push(Some("cuda:0"));
     }
     devices
@@ -135,7 +147,11 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
     let dir = checkpoint(name, None)?;
     let with_config = Path::new(FIXTURES).join(name);
     let alone = tempfile::tempdir()?;
-    std::fs::copy(with_config.join(GGUF), alone.path().join(GGUF))?;
+    // an FP8 checkpoint has none of its own
+    let has_gguf = with_config.join(GGUF).exists();
+    if has_gguf {
+        std::fs::copy(with_config.join(GGUF), alone.path().join(GGUF))?;
+    }
     let mut failures = Vec::new();
     for device in devices() {
         for paged in [false, true] {
@@ -143,21 +159,25 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
                 continue;
             }
             let label = format!("{name} on {} paged={paged}", device.unwrap_or("cpu"));
-            let tol = if device.is_some() { CUDA_TOL } else { CPU_TOL };
-            for (format, model) in [
-                (
-                    "safetensors",
-                    load_safetensors(dir.path(), device, paged).await,
-                ),
-                (GGUF_ALONE, load_gguf(alone.path(), device, paged).await),
-                (
+            let tol = match device {
+                Some(_) if has_gguf => CUDA_TOL,
+                Some(_) => FP8_CUDA_TOL,
+                None => CPU_TOL,
+            };
+            let mut loaded = vec![(
+                "safetensors",
+                load_safetensors(dir.path(), device, paged).await,
+            )];
+            if has_gguf && case.gguf_alone {
+                loaded.push((GGUF_ALONE, load_gguf(alone.path(), device, paged).await));
+            }
+            if has_gguf {
+                loaded.push((
                     "gguf beside config.json",
                     load_gguf(&with_config, device, paged).await,
-                ),
-            ] {
-                if format == GGUF_ALONE && !case.gguf_alone {
-                    continue;
-                }
+                ));
+            }
+            for (format, model) in loaded {
                 let label = format!("{label} {format}");
                 let checked = match model {
                     Ok(model) => assert_matches_reference_logits(
@@ -197,7 +217,21 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
 async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let mut failures = Vec::new();
-    for name in ["cohere", "cohere2", "cohere2_moe", "dots1", "dots3"] {
+    for name in [
+        "cohere",
+        "cohere2",
+        "cohere2_moe",
+        "dots1",
+        "dots3",
+        "afmoe",
+        "kolibri",
+        "laguna",
+        "k2_horizon_moe",
+        "k2_horizon_mova",
+        "smallthinker",
+        "grove_moe",
+        "spark2_5",
+    ] {
         let Golden { prompt, reference } = golden(name)?;
         let rows = reference.logits.len() - reference.tokens.len();
         let dir = checkpoint(name, None)?;
@@ -595,4 +629,279 @@ async fn minicpm3() -> anyhow::Result<()> {
         ],
     })
     .await
+}
+
+#[tokio::test]
+async fn afmoe() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "afmoe",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"mup_enabled": false}),
+            json!({"route_scale": 1.0}),
+            json!({"route_norm": false}),
+            json!({"score_func": "softmax"}),
+            json!({"sliding_window": 9}),
+            json!({"layer_types": vec!["sliding_attention"; 4]}),
+            json!({"layer_types": null, "global_attn_every_n_layers": 2}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn kolibri() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "kolibri",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_theta": 10_000.0}),
+            json!({"norm_topk_prob": true}),
+            json!({"sliding_window": 9}),
+            json!({"layer_types": vec!["sliding_attention"; 5]}),
+        ],
+    })
+    .await
+}
+
+/// The FP8 files of Kolibri-1, Laguna and Spark 2.5, which name their scales and the modules left plain each its own way.
+#[tokio::test]
+async fn blockwise_fp8() -> anyhow::Result<()> {
+    for name in ["kolibri_fp8", "laguna_fp8", "spark2_5_fp8"] {
+        check_published(Published {
+            name,
+            paged: true,
+            gguf_alone: false,
+            wrong: vec![adjacent_rope()],
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn laguna() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "laguna",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"moe_routed_scaling_factor": 1.0}),
+            json!({"moe_router_logit_softcapping": 0.5}),
+            json!({"sliding_window": 9}),
+            json!({"rope_parameters": {
+                "full_attention": {"rope_type": "default", "rope_theta": 500_000.0, "partial_rotary_factor": 0.5},
+                "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0},
+            }}),
+            json!({"rope_parameters": null}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn laguna_m() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "laguna_m",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_parameters": null}),
+            json!({"moe_routed_scaling_factor": 2.5}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn k2_horizon() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "k2_horizon",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"layernorm_num_groups": 1}),
+            json!({"rope_parameters": null}),
+            json!({"rope_theta": 10_000.0}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn k2_horizon_moe() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "k2_horizon_moe",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_head_dim": 16}),
+            json!({"router_scaling_factor": null}),
+            json!({"router_score_func": "softmax"}),
+            json!({"norm_topk_prob": false}),
+            json!({"moe_gate_bias": false}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn k2_horizon_mova() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "k2_horizon_mova",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"attention_gate_func": "silu"}),
+            json!({"attention_gate_func": null}),
+            json!({"mova_num_experts_per_tok": 1}),
+            json!({"router_scaling_factor": null}),
+            json!({"layernorm_num_groups": 1}),
+            json!({"moe_gate_bias": false}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn smallthinker() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "smallthinker",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"moe_primary_router_apply_softmax": false}),
+            json!({"rope_layout": null}),
+            json!({"sliding_window_layout": null}),
+            json!({"sliding_window_size": 9}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn smallthinker_4b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "smallthinker_4b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"moe_primary_router_apply_softmax": true}),
+            json!({"rope_layout": [0, 1]}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn grove_moe() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "grove_moe",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"expert_group_scale": 0.0}),
+            json!({"rope_theta": 10_000.0}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn spark2_5() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "spark2_5",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"gate_attn_act_mode": "silu"}),
+            json!({"headwise_attn_output_gate": false}),
+            json!({"hidden_act": "silu"}),
+            json!({"sliding_window": 9}),
+            json!({"rope_parameters": null}),
+        ],
+    })
+    .await
+}
+
+/// A copy of the fixture's GGUF with its experts in Q8_0, as only quantized ones run from host memory.
+fn quantized_experts(name: &str, dir: &Path) -> anyhow::Result<()> {
+    let mut file = std::fs::File::open(Path::new(FIXTURES).join(name).join(GGUF))?;
+    let content = gguf_file::Content::read(&mut file)?;
+    let mut tensors = Vec::new();
+    for tensor in content.tensor_infos.keys() {
+        let mut stored = content.tensor(&mut file, tensor, &Device::Cpu)?;
+        if tensor.ends_with("_exps.weight") {
+            let wide = stored.dequantize(&Device::Cpu)?;
+            stored = QTensor::quantize(&wide, GgmlDType::Q8_0)?;
+        }
+        tensors.push((tensor.as_str(), stored));
+    }
+    let tensors: Vec<_> = tensors
+        .iter()
+        .map(|(name, stored)| (*name, stored))
+        .collect();
+    let metadata: Vec<_> = content
+        .metadata
+        .iter()
+        .map(|(key, value)| (key.as_str(), value))
+        .collect();
+    gguf_file::write(
+        &mut std::fs::File::create(dir.join(GGUF))?,
+        &metadata,
+        &tensors,
+    )?;
+    Ok(())
+}
+
+/// Offloaded experts let the prompt chunks grow, and the windowed layers' own K/V pool has to hold one.
+#[tokio::test]
+async fn windowed_layers_hold_the_prompt_chunks_of_offloaded_experts() -> anyhow::Result<()> {
+    if !devices().contains(&Some("cuda:0")) {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    quantized_experts("kolibri", dir.path())?;
+    let load = async |device: Option<&str>, cached: Option<usize>| -> anyhow::Result<Model> {
+        let mut builder =
+            GgufModelBuilder::new(dir.path().to_string_lossy(), vec![GGUF.to_string()])
+                .with_dtype(ModelDType::F32);
+        builder = match device {
+            Some(device) => builder.with_device(device).with_paged_attn(
+                PagedAttentionMetaBuilder::default()
+                    .with_paged_cache_type(PagedCacheType::Unquantized)
+                    .with_gpu_memory(MemoryGpuConfig::ContextSize(OFFLOADED_CONTEXT))
+                    .build()?,
+            ),
+            None => builder.with_force_cpu(),
+        };
+        if let Some(cached) = cached {
+            builder = builder.with_moe_expert_cache(cached);
+        }
+        Ok(builder.build().await?)
+    };
+    let prompt = golden("kolibri")?.prompt;
+    let resident = greedy_decode(&load(None, None).await?, &prompt, OFFLOADED_TOKENS).await?;
+    let offloaded = load(Some("cuda:0"), Some(2)).await?;
+    let offloaded = greedy_decode(&offloaded, &prompt, OFFLOADED_TOKENS).await?;
+    for ((token, logprob), (reference, expected)) in std::iter::zip(&offloaded, &resident) {
+        anyhow::ensure!(
+            token == reference && (logprob - expected).abs() < Q8_TOL,
+            "offloaded {offloaded:?}, resident {resident:?}"
+        );
+    }
+    Ok(())
 }
