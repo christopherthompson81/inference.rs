@@ -27,7 +27,7 @@ use inference_nn::paged_attention::AttentionImplementation;
 use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 
-use crate::minimax_m3_tiny::{insert_minimax_m3_text_weights, minimax_m3_text_config};
+use crate::minimax_m3_tiny::{HEAD_DIM, insert_minimax_m3_text_weights, minimax_m3_text_config};
 use crate::tiny_harness::{
     assert_max_diff, assert_trace_matches, convert_hf_to_gguf, encoder_cache_stats,
     near_one as near_one_std, patchify_rgb_frames, rand_tensor, run_transformers_reference,
@@ -189,14 +189,14 @@ fn build_tiny_minimax_m3_vl(
                 "temporal_patch_size": V_TEMPORAL,
             }
         },
-        "text_config": minimax_m3_text_config(VOCAB),
+        "text_config": minimax_m3_text_config(VOCAB, HEAD_DIM),
     });
     let config_str = serde_json::to_string_pretty(&config)?;
     std::fs::write(dir.path().join("config.json"), &config_str)?;
 
     let mut rng = StdRng::seed_from_u64(seed);
     let mut weights: HashMap<String, Tensor> = HashMap::new();
-    insert_minimax_m3_text_weights(&mut rng, &mut weights, VOCAB, WEIGHT_STD)?;
+    insert_minimax_m3_text_weights(&mut rng, &mut weights, [VOCAB, HEAD_DIM], WEIGHT_STD)?;
 
     // Native MiniMax-M3 vision tower + dual-stage GELU projector weights.
     let vt = "vision_tower.vision_model";

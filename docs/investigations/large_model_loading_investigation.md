@@ -62,6 +62,44 @@ M3's `[672, 672]` is not a bound: the published `smart_resize` works between 313
 
 Implication: the parser takes all these forms, an unreadable file is an error that names it, and M3 keeps its own bounds.
 
+## Run 78 - 2026-12-24 17:05
+
+Question: are the sparse indexer's cache slots, its host-built masks and a quantized K/V cache past 2,048 tokens really
+wrong?
+
+Command: `cargo nextest run -p inference --test integration -E 'test(/minimax_m3/)'` on the code as it was: four prompts
+at once past a small sparsity threshold, and a 2,600-token prompt with the published 16 blocks of 128 against transformers
+
+Finding:
+
+- Slots: wrong without paged attention only. Four sequences at once all failed there, and gave the right answers paged.
+- Masks: right, but built on the host as one F32 score per head, query and key. An 8,000-token prompt with 4 heads peaked
+  at 1.95 GB; the published 64 heads would need about 17 GB.
+- Quantized K/V: refused past 2,048 tokens.
+
+## Run 79 - 2026-12-24 17:31
+
+Question: the same with the indexer's keys kept in the K cache as extra heads, the masks made on the device in slices, and
+the sparse gather reading quantized rows?
+
+Command: Run 78's, with and without `--features cuda`
+
+Finding: all pass, on the CPU and CUDA. The 8,000-token prompt peaks at 0.91 GB with the same logits.
+Largest difference from transformers at 2,600 tokens, last prompt position:
+
+| K/V | CPU | CUDA |
+| --- | --- | --- |
+| not paged | 2.6e-6 | 1.8e-3 |
+| paged, F32 | 2.6e-6 | 2.8e-4 |
+| paged, 8 bits | 2.6e-6 | 1.1e-2 |
+
+The CPU runs a scored prompt in one step, so only its decoded tokens read the 8-bit rows; they agree within 0.1.
+
+On CUDA the 2,600-token prompt with an F32 cache failed at first in the dense layer: "prompt KV gather requires 31981568
+bytes, exceeding its preflight workspace limit of 0". A prompt scored whole is split inside its step, and the memory
+check counted it as one chunk with no cached prefix. The check now counts the last chunk over the whole prefix. This is
+not M3's: any model with a cache the flash kernels do not read (F32) had it.
+
 # GLM-5 and MiniMax-M2 in blockwise FP8 (#555, #557)
 
 Every test command is `scripts/local_ci.sh --tests [--cuda] --filter='<expression>'`; only the expression is given.

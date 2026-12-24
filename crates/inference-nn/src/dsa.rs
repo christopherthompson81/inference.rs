@@ -14,6 +14,7 @@ use crate::{
     mla::{MlaKvBProjection, MlaWeights},
     paged_attention::{
         _PAD_SLOT_ID, AuxiliaryPagedLayers, PagedAttention, PagedAttentionInputMetadata,
+        gather_quantized_kv,
     },
     utils::unvarbuilder::UnVarBuilder,
 };
@@ -407,32 +408,13 @@ impl DsaIndexer {
         })
     }
 
-    // the K cache's extra heads that hold a token's indexer key and pool gate
-    fn rider_heads(&self, head_dim: usize) -> usize {
-        let gate = if self.cfg.uses_kpool() {
-            self.cfg.index_head_dim
-        } else {
-            0
-        };
-        (self.cfg.index_head_dim + gate).div_ceil(head_dim)
-    }
-
     /// `k` (`[bs, heads, seq_len, head_dim]`) with this step's indexer keys and gates as extra heads, so a non-paged cache
     /// keeps them with their sequence.
     pub fn with_riders(&self, step: &DsaStepInputs, k: &Tensor) -> Result<Tensor> {
-        let (bs, _, seq_len, head_dim) = k.dims4()?;
-        let heads = self.rider_heads(head_dim);
-        let riders = match &step.gate {
-            Some(gate) => Tensor::cat(&[&step.k, gate], D::Minus1)?,
-            None => step.k.clone(),
-        };
-        let padding = heads * head_dim - riders.dim(D::Minus1)?;
-        let riders = riders
-            .pad_with_zeros(D::Minus1, 0, padding)?
-            .reshape((bs, seq_len, heads, head_dim))?
-            .transpose(1, 2)?
-            .to_dtype(k.dtype())?;
-        Tensor::cat(&[k, &riders], 1)
+        match &step.gate {
+            Some(gate) => add_rider_heads(k, &Tensor::cat(&[&step.k, gate], D::Minus1)?),
+            None => add_rider_heads(k, &step.k),
+        }
     }
 
     /// Splits what the cache returned for `with_riders`' keys into the attention's keys and, past `sparse_threshold()`, an
@@ -444,25 +426,16 @@ impl DsaIndexer {
         prev_len: usize,
         mask_dtype: DType,
     ) -> Result<(Tensor, Option<Tensor>)> {
-        let (bs, all_heads, total_len, head_dim) = cached.dims4()?;
-        let riders = self.rider_heads(head_dim);
-        let mut k = cached.narrow(1, 0, all_heads - riders)?;
-        if bs > 1 {
-            // a matmul strides over batch and heads as one dim
-            k = k.contiguous()?;
-        }
-        if total_len <= self.cfg.sparse_threshold() {
+        let width = self.cfg.index_head_dim;
+        let gate_width = if self.cfg.uses_kpool() { width } else { 0 };
+        let (k, riders) = split_rider_heads(cached, width + gate_width)?;
+        if riders.dim(1)? <= self.cfg.sparse_threshold() {
             return Ok((k, None));
         }
-        let riders = cached
-            .narrow(1, all_heads - riders, riders)?
-            .transpose(1, 2)?
-            .reshape((bs, total_len, riders * head_dim))?;
-        let width = self.cfg.index_head_dim;
         let keys = riders.narrow(D::Minus1, 0, width)?;
-        let gate = match self.cfg.uses_kpool() {
-            true => Some(riders.narrow(D::Minus1, width, width)?),
-            false => None,
+        let gate = match gate_width {
+            0 => None,
+            _ => Some(riders.narrow(D::Minus1, width, gate_width)?),
         };
         let mask = self.sparse_mask(step, &keys, gate.as_ref(), prev_len, mask_dtype)?;
         Ok((k, mask))
@@ -1130,7 +1103,7 @@ pub fn sparse_standard_paged_attend(
     softmax_scale: f32,
     sinks: Option<&Tensor>,
 ) -> Result<Tensor> {
-    let (bs, num_heads, seq_len, _) = q.dims4()?;
+    let (bs, num_heads, seq_len, q_dim) = q.dims4()?;
     let dtype = q.dtype();
     let device = q.device();
 
@@ -1169,7 +1142,13 @@ pub fn sparse_standard_paged_attend(
                     .contiguous()?,
             )
         } else {
-            gather_standard_paged_kv(key_cache, value_cache, batch, b, total_len, v_head_dim)?
+            gather_standard_paged_kv(
+                (key_cache, value_cache),
+                batch,
+                b,
+                total_len,
+                [q_dim, v_head_dim],
+            )?
         };
 
         let q_b = q.i((b, .., 0..cur_len, ..))?;
@@ -1407,6 +1386,37 @@ fn pad_seq_output(out: Tensor, seq_len: usize) -> Result<Tensor> {
     }
 }
 
+/// `k` (`[bs, heads, seq_len, head_dim]`) with `riders` (`[bs, seq_len, width]`) as extra heads, so a non-paged cache keeps
+/// a value per token with its sequence.
+pub fn add_rider_heads(k: &Tensor, riders: &Tensor) -> Result<Tensor> {
+    let (bs, _, seq_len, head_dim) = k.dims4()?;
+    let width = riders.dim(D::Minus1)?;
+    let heads = width.div_ceil(head_dim);
+    let riders = riders
+        .pad_with_zeros(D::Minus1, 0, heads * head_dim - width)?
+        .reshape((bs, seq_len, heads, head_dim))?
+        .transpose(1, 2)?
+        .to_dtype(k.dtype())?;
+    Tensor::cat(&[k, &riders], 1)
+}
+
+/// What the cache returned for [`add_rider_heads`]' keys, as the attention's keys and the `[bs, total_len, width]` riders.
+pub fn split_rider_heads(cached: &Tensor, width: usize) -> Result<(Tensor, Tensor)> {
+    let (bs, all_heads, total_len, head_dim) = cached.dims4()?;
+    let heads = width.div_ceil(head_dim);
+    let mut k = cached.narrow(1, 0, all_heads - heads)?;
+    if bs > 1 {
+        // a matmul strides over batch and heads as one dim
+        k = k.contiguous()?;
+    }
+    let riders = cached
+        .narrow(1, all_heads - heads, heads)?
+        .transpose(1, 2)?
+        .reshape((bs, total_len, heads * head_dim))?
+        .narrow(D::Minus1, 0, width)?;
+    Ok((k, riders))
+}
+
 /// Gathers one sequence's `[total_len, index_head_dim]` indexer keys from an auxiliary paged cache.
 pub fn gather_paged_indexer_keys_raw(
     aux_key_cache: &Tensor,
@@ -1447,16 +1457,33 @@ pub fn gather_paged_indexer_keys_raw(
     flat.narrow(0, 0, total_len)
 }
 
+/// One sequence's first `total_len` keys and values, `[total_len, kv heads, head_dim]`, whose head dims are
+/// `[k_head_dim, v_head_dim]`.
 pub fn gather_standard_paged_kv(
-    key_cache: &Tensor,
-    value_cache: &Tensor,
+    (key_cache, value_cache): (&Tensor, &Tensor),
     batch: &DsaPagedBatch,
     batch_idx: usize,
     total_len: usize,
-    v_head_dim: usize,
+    [k_head_dim, v_head_dim]: [usize; 2],
 ) -> Result<(Tensor, Tensor)> {
     if inference_paged_attn::kv_quant::is_quant_cache(key_cache.dtype()) {
-        inference_tensor::bail!("DSA sparse attention does not support quantized KV caches yet");
+        let blocks = batch.seq_blocks(batch_idx, total_len)?;
+        let device = key_cache.device();
+        let table = Tensor::from_vec(blocks.clone(), (1, blocks.len()), &Device::Cpu)?;
+        let ends = [
+            0,
+            u32::try_from(total_len).map_err(inference_tensor::Error::wrap)?,
+        ];
+        let (k, v) = gather_quantized_kv(
+            key_cache,
+            value_cache,
+            &table.to_device(device)?,
+            &Tensor::new(&ends, device)?,
+            total_len,
+            k_head_dim,
+        )?;
+        // values narrower than the keys are stored padded to them
+        return Ok((k, v.narrow(D::Minus1, 0, v_head_dim)?.contiguous()?));
     }
     let blocks = batch.seq_blocks(batch_idx, total_len)?;
     let n_blk = blocks.len();

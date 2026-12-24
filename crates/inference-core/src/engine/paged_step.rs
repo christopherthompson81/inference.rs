@@ -433,7 +433,7 @@ impl Engine {
             )
         };
         let rejection = loop {
-            let query_lens = output
+            let mut query_lens = output
                 .scheduled
                 .iter()
                 .enumerate()
@@ -457,6 +457,13 @@ impl Engine {
                         .saturating_add(*query_len)
                 })
                 .collect::<Vec<_>>();
+            // a prompt without scheduled chunks is split inside its step, its last chunk attending over the others
+            if let (None, Some(chunk)) = (&output.scheduled_prompt_chunks, output.prompt_chunk_size)
+            {
+                for query in &mut query_lens {
+                    *query = (*query).min(chunk.max(1));
+                }
+            }
             let max_pages_per_sequence = {
                 let sequence_ids = output
                     .scheduled

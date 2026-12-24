@@ -10,19 +10,19 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use inference_quant::{
     ColumnParallelLayer, QuantMethod, QuantizedConfig, ReplicatedLayer, RowParallelLayer,
     ShardedVarBuilder,
 };
-use inference_tensor::{DType, Device, Module, Result, Tensor};
+use inference_tensor::{D, DType, Device, IndexOp, Module, Result, Tensor};
 use serde::Serialize;
 
 use crate::{
     attention::{AttentionMask, SdpaParams},
     device_map::{DeviceMappedMask, DeviceMapper},
-    dsa::{DsaIndexer, gather_paged_indexer_keys_raw, gather_standard_paged_kv},
+    dsa::{self, DsaIndexer, gather_paged_indexer_keys_raw, gather_standard_paged_kv},
     kv_cache::{EitherCache, KvCache, NormalCache},
     layers::{
         self, Activation, CausalMasker, GemmaRmsNorm, Mlp, RmsNorm, Sdpa,
@@ -31,7 +31,7 @@ use crate::{
     },
     model::{ForwardMaskCache, IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
     moe::{ExpertProjNames, MoEExperts, MoEExpertsConfig},
-    ops::{MoeRouterScoreFunction, MoeRouterSelectedWeight, MoeRouterTopKConfig},
+    ops::{MoeRouterScoreFunction, MoeRouterSelectedWeight, MoeRouterTopKConfig, TopKLastDimOp},
     paged_attention::{
         AttentionImplementation, AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers, KvCacheLayout,
         ModelConfigLike, ModelConfigMetadata, PagedAttention,
@@ -411,7 +411,6 @@ struct MiniMaxM3Indexer {
     params: IndexerParams,
     aux_layer_idx: usize,
     rotary_emb: Arc<CappedPartialRotary>,
-    eager_keys: Mutex<Option<Tensor>>,
 }
 
 impl MiniMaxM3Indexer {
@@ -458,7 +457,6 @@ impl MiniMaxM3Indexer {
             params,
             aux_layer_idx,
             rotary_emb,
-            eager_keys: Mutex::new(None),
         })
     }
 
@@ -483,99 +481,147 @@ impl MiniMaxM3Indexer {
         self.rotary_emb.forward(&iq, &ik, positions, max_pos)
     }
 
-    fn update_eager(&self, ik_b1td: &Tensor, cached_len: usize) -> Result<Tensor> {
-        let ik_seq = ik_b1td.squeeze(1)?;
-        let mut guard = self
-            .eager_keys
-            .lock()
-            .map_err(|_| inference_tensor::Error::msg("MiniMax-M3 indexer cache lock poisoned"))?;
-        let full = if cached_len == 0 {
-            ik_seq.clone()
-        } else {
-            let prev = guard.as_ref().ok_or_else(|| {
-                inference_tensor::Error::msg("MiniMax-M3 eager indexer cache missing history")
-            })?;
-            let prev = if prev.dim(1)? == cached_len {
-                prev.clone()
-            } else {
-                prev.narrow(1, 0, cached_len)?
-            };
-            Tensor::cat(&[&prev, &ik_seq], 1)?
-        };
-        *guard = Some(full.clone());
-        Ok(full)
+    /// Whether a context of `total_len` tokens has more blocks than a query keeps.
+    fn is_sparse(&self, total_len: usize) -> bool {
+        total_len.div_ceil(self.params.block_size) > self.params.topk_blocks
     }
 
-    /// Returns selected block indices per `(index_head, query)` when `num_blocks > topk_blocks`.
-    fn select_blocks_seq(
-        &self,
-        iq_h_q_d: &Tensor,
-        ik_t_d: &Tensor,
-        offset: usize,
-    ) -> Result<Option<Vec<Vec<Vec<usize>>>>> {
-        let (h, q_len, d) = iq_h_q_d.dims3()?;
-        let total_len = ik_t_d.dim(0)?;
-        let blk = self.params.block_size;
-        let num_blocks = total_len.div_ceil(blk);
-        if num_blocks <= self.params.topk_blocks {
-            return Ok(None);
-        }
-        let scores = iq_h_q_d
+    /// The blocks each query keeps, `[index heads, rows, topk]`, and which of them hold a token it may see. `iq` holds
+    /// the queries at `offset..`, `ik` the keys of all `[total_len, index_dim]` tokens.
+    fn select_blocks(&self, iq: &Tensor, ik: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
+        let (heads, rows, dim) = iq.dims3()?;
+        let total_len = ik.dim(0)?;
+        let IndexerParams {
+            block_size,
+            topk_blocks,
+            local_blocks,
+            init_block,
+            ..
+        } = self.params;
+        let blocks = total_len.div_ceil(block_size);
+        let device = iq.device();
+        let scores = iq
             .to_dtype(DType::F32)?
-            .reshape((h * q_len, d))?
-            .matmul(&ik_t_d.to_dtype(DType::F32)?.t()?.contiguous()?)?
-            .reshape((h, q_len, total_len))?;
-        let scores_vec = scores.to_vec3::<f32>()?;
-        let topk = self.params.topk_blocks.min(num_blocks);
-        let mut selected = vec![Vec::with_capacity(q_len); h];
-        for (hi, h_rows) in scores_vec.iter().enumerate() {
-            for (r, row) in h_rows.iter().enumerate() {
-                let q_pos = offset + r;
-                let q_block = q_pos / blk;
-                let mut block_scores = vec![f32::NEG_INFINITY; num_blocks];
-                for (bi, bs) in block_scores.iter_mut().enumerate() {
-                    let start = bi * blk;
-                    let end = (start + blk).min(total_len).min(q_pos + 1);
-                    if start >= end {
-                        continue;
-                    }
-                    let mut mx = f32::NEG_INFINITY;
-                    for &s in &row[start..end] {
-                        if s > mx {
-                            mx = s;
-                        }
-                    }
-                    *bs = mx;
-                }
-                for l in 0..self.params.local_blocks {
-                    if q_block >= l {
-                        block_scores[q_block - l] = f32::INFINITY;
-                    }
-                }
-                for slot in block_scores
-                    .iter_mut()
-                    .take(self.params.init_block.min(q_block + 1))
-                {
-                    *slot = f32::INFINITY;
-                }
-                let mut order: Vec<(usize, f32)> = block_scores
-                    .into_iter()
-                    .enumerate()
-                    .filter(|&(_, s)| s > f32::NEG_INFINITY)
-                    .collect();
-                order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                let mut kept: Vec<usize> = order.into_iter().take(topk).map(|(bi, _)| bi).collect();
-                kept.sort_unstable();
-                selected[hi].push(kept);
+            .reshape((heads * rows, dim))?
+            .matmul(&ik.to_dtype(DType::F32)?.t()?.contiguous()?)?
+            .reshape((heads, rows, total_len))?;
+        let lowest = Tensor::new(f32::NEG_INFINITY, device)?;
+        let highest = Tensor::new(f32::INFINITY, device)?;
+        let future = future_positions(offset, rows, total_len, device)?;
+        let scores = future
+            .broadcast_as(scores.shape())?
+            .where_cond(&lowest.broadcast_as(scores.shape())?, &scores)?;
+        let padding = blocks * block_size - total_len;
+        let scores = match padding {
+            0 => scores,
+            _ => {
+                let padding = lowest.broadcast_as((heads, rows, padding))?;
+                Tensor::cat(&[&scores, &padding.contiguous()?], D::Minus1)?
             }
-        }
-        Ok(Some(selected))
+        };
+        let scores = scores
+            .reshape((heads, rows, blocks, block_size))?
+            .max(D::Minus1)?;
+
+        let own = (0..rows).map(|row| ((offset + row) / block_size) as u32);
+        let own = Tensor::from_iter(own, device)?.reshape((rows, 1))?;
+        let block = Tensor::arange(0, blocks as u32, device)?.reshape((1, blocks))?;
+        let shape = (rows, blocks);
+        let near = (&block + local_blocks as f64)?.broadcast_ge(&(&own + 1.0)?)?;
+        let first = block
+            .lt(init_block as u32)?
+            .broadcast_as(shape)?
+            .contiguous()?;
+        let always = near.add(&first)?.gt(0u8)?;
+        let seen = own.broadcast_ge(&block)?;
+        let always = (always.to_dtype(DType::U8)? * seen.to_dtype(DType::U8)?)?;
+        let scores = always
+            .broadcast_as(scores.shape())?
+            .where_cond(&highest.broadcast_as(scores.shape())?, &scores)?;
+
+        let kept = scores
+            .reshape((heads * rows, blocks))?
+            .topk(topk_blocks)?
+            .indices
+            .reshape((heads, rows, topk_blocks))?;
+        let own = own.unsqueeze(0)?.broadcast_as(kept.shape())?;
+        let visible = kept.le(&own)?;
+        Ok((kept, visible))
+    }
+
+    /// The additive mask `[index heads, 1, rows, total_len]` of the tokens each query attends to; without `sparse`, all
+    /// up to its own.
+    fn mask(&self, iq: &Tensor, ik: &Tensor, offset: usize, sparse: bool) -> Result<Tensor> {
+        let (heads, rows, _) = iq.dims3()?;
+        let total_len = ik.dim(0)?;
+        let device = iq.device();
+        let shape = (heads, 1, rows, total_len);
+        let future = future_positions(offset, rows, total_len, device)?;
+        let mask = if sparse {
+            let block_size = self.params.block_size;
+            let blocks = total_len.div_ceil(block_size);
+            let (kept, visible) = self.select_blocks(iq, ik, offset)?;
+            // a block of future tokens only goes to a column of its own, cut off after
+            let nowhere = Tensor::new(blocks as u32, device)?.broadcast_as(kept.shape())?;
+            let kept = visible.where_cond(&kept, &nowhere)?;
+            let zeros = Tensor::zeros(kept.shape(), DType::F32, device)?;
+            Tensor::new(f32::NEG_INFINITY, device)?
+                .broadcast_as((heads, rows, blocks + 1))?
+                .contiguous()?
+                .scatter(&kept, &zeros, D::Minus1)?
+                .narrow(D::Minus1, 0, blocks)?
+                .unsqueeze(D::Minus1)?
+                .broadcast_as((heads, rows, blocks, block_size))?
+                .contiguous()?
+                .reshape((heads, 1, rows, blocks * block_size))?
+                .narrow(D::Minus1, 0, total_len)?
+                .contiguous()?
+        } else {
+            Tensor::zeros(shape, DType::F32, device)?
+        };
+        let lowest = Tensor::new(f32::NEG_INFINITY, device)?;
+        future
+            .broadcast_as(shape)?
+            .where_cond(&lowest.broadcast_as(shape)?, &mask)
     }
 
     fn add_residual(&self, uvb: &UnVarBuilder) {
         self.q_norm.add_residual(&uvb.pp("index_q_norm"));
         self.k_norm.add_residual(&uvb.pp("index_k_norm"));
     }
+}
+
+// the values of an attention mask or score matrix built at once
+const MAX_SCORES: usize = 1 << 26;
+
+// `[rows, total_len]`, set where a token comes after the query at `offset + row`
+fn future_positions(
+    offset: usize,
+    rows: usize,
+    total_len: usize,
+    device: &Device,
+) -> Result<Tensor> {
+    let next = Tensor::arange(offset as u32 + 1, (offset + rows) as u32 + 1, device)?
+        .reshape((rows, 1))?;
+    Tensor::arange(0, total_len as u32, device)?
+        .reshape((1, total_len))?
+        .broadcast_ge(&next)
+}
+
+/// One sequence's rows of a step and its whole context.
+struct SequenceStep<'a> {
+    /// `[heads, rows, head_dim]`
+    q: Tensor,
+    /// `[total_len, kv heads, head_dim]`, as `v`
+    k: Tensor,
+    v: Tensor,
+    /// `[index heads, rows, index_dim]`
+    iq: Tensor,
+    /// `[total_len, index_dim]`
+    ik: Tensor,
+    /// The tokens before the rows.
+    offset: usize,
+    indexer: &'a MiniMaxM3Indexer,
 }
 
 struct Attention {
@@ -693,104 +739,92 @@ impl Attention {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn sparse_attend_seq(
-        &self,
-        q_b: &Tensor,       // [H, q_len, D]
-        k_seq_thd: &Tensor, // [total_len, H_kv, D]
-        v_seq_thd: &Tensor, // [total_len, H_kv, D]
-        selected: &[Vec<Vec<usize>>],
-        blk: usize,
-        offset: usize,
-        dtype: DType,
-    ) -> Result<Tensor> {
-        let (_, q_len, head_dim) = q_b.dims3()?;
-        let total_len = k_seq_thd.dim(0)?;
-        let n_idx_heads = selected.len();
-        let q_per_idx = self.num_heads / n_idx_heads;
+    /// One sequence's attention over the blocks its queries keep, `[1, rows, heads * head_dim]`.
+    fn attend_sequence(&self, step: &SequenceStep<'_>) -> Result<Tensor> {
+        let (_, rows, head_dim) = step.q.dims3()?;
+        let total_len = step.k.dim(0)?;
+        let dtype = step.q.dtype();
+        let indexer = step.indexer;
+        let index_heads = indexer.params.num_heads;
+        let q_per_index = self.num_heads / index_heads;
         let q_per_kv = self.num_heads / self.num_kv_heads;
-        let device = q_b.device();
+        let kv_per_index = (q_per_index / q_per_kv).max(1);
+        let params = SdpaParams {
+            n_kv_groups: (q_per_index / kv_per_index).max(1),
+            ..self.sdpa_params.clone()
+        };
+        let attend = |q: &Tensor, k: &Tensor, v: &Tensor, mask: Tensor| {
+            let mask = AttentionMask::Custom(mask.to_dtype(dtype)?);
+            Sdpa.run_attention(q, k, v, &mask, None, &params)
+        };
+        // an index head's own K/V heads
+        let kv_heads = |t: &Tensor, index_head: usize| {
+            t.narrow(1, index_head * q_per_index / q_per_kv, kv_per_index)?
+                .transpose(0, 1)?
+                .contiguous()?
+                .to_dtype(dtype)
+        };
+        let sparse = indexer.is_sparse(total_len);
 
-        if q_len == 1 {
-            // Decode path: gather only kept blocks per indexer head group.
-            let mut group_outs = Vec::with_capacity(n_idx_heads);
-            for (hi, h_sel) in selected.iter().enumerate() {
-                let mut positions = Vec::new();
-                for &bi in &h_sel[0] {
-                    let start = bi * blk;
-                    let end = (start + blk).min(total_len).min(offset + 1);
-                    for p in start..end {
-                        positions.push(p as u32);
-                    }
-                }
-                let kept_len = positions.len();
-                let pos_t =
-                    Tensor::from_vec(positions, (kept_len,), &Device::Cpu)?.to_device(device)?;
-                let q_g = q_b.narrow(0, hi * q_per_idx, q_per_idx)?.unsqueeze(0)?;
-                let kv_start = (hi * q_per_idx) / q_per_kv;
-                let kv_count = (q_per_idx / q_per_kv).max(1);
-                let k_g = k_seq_thd
-                    .index_select(&pos_t, 0)?
-                    .narrow(1, kv_start, kv_count)?
-                    .transpose(0, 1)?
+        // one query reads its blocks alone
+        if rows == 1 && sparse {
+            let device = step.q.device();
+            let block_size = indexer.params.block_size;
+            let (kept, visible) = indexer.select_blocks(&step.iq, &step.ik, step.offset)?;
+            let cells = kept.dim(D::Minus1)? * block_size;
+            let within = Tensor::arange(0, block_size as u32, device)?.reshape((1, block_size))?;
+            let lowest = Tensor::new(f32::NEG_INFINITY, device)?.broadcast_as(cells)?;
+            let zeros = Tensor::zeros(cells, DType::F32, device)?;
+            let mut outs = Vec::with_capacity(index_heads);
+            for head in 0..index_heads {
+                let positions = (kept.i((head, 0))?.unsqueeze(1)? * block_size as f64)?
+                    .broadcast_add(&within)?
+                    .flatten_all()?;
+                let seen = visible
+                    .i((head, 0))?
+                    .unsqueeze(1)?
+                    .broadcast_as((cells / block_size, block_size))?
                     .contiguous()?
-                    .unsqueeze(0)?;
-                let v_g = v_seq_thd
-                    .index_select(&pos_t, 0)?
-                    .narrow(1, kv_start, kv_count)?
-                    .transpose(0, 1)?
-                    .contiguous()?
-                    .unsqueeze(0)?;
-                let g_params = SdpaParams {
-                    n_kv_groups: (q_per_idx / kv_count).max(1),
-                    softcap: None,
-                    softmax_scale: self.sdpa_params.softmax_scale,
-                    sliding_window: None,
-                    sinks: None,
-                    chunk: None,
-                };
-                let o_g =
-                    Sdpa.run_attention(&q_g, &k_g, &v_g, &AttentionMask::None, None, &g_params)?;
-                group_outs.push(o_g);
+                    .flatten_all()?;
+                let seen = (seen.to_dtype(DType::U8)?
+                    * positions.le(step.offset as u32)?.to_dtype(DType::U8)?)?;
+                let mask = seen
+                    .where_cond(&zeros, &lowest)?
+                    .reshape((1, 1, 1, cells))?;
+                let positions = positions.clamp(0u32, total_len as u32 - 1)?;
+                let q = step.q.narrow(0, head * q_per_index, q_per_index)?;
+                let k = kv_heads(&step.k.index_select(&positions, 0)?, head)?;
+                let v = kv_heads(&step.v.index_select(&positions, 0)?, head)?;
+                let q = q.contiguous()?.unsqueeze(0)?;
+                outs.push(attend(&q, &k.unsqueeze(0)?, &v.unsqueeze(0)?, mask)?);
             }
-            let refs: Vec<&Tensor> = group_outs.iter().collect();
-            return Tensor::cat(&refs, 1)?.reshape((1, self.num_heads * head_dim));
+            return Tensor::cat(&outs, 1)?.reshape((1, 1, self.num_heads * head_dim));
         }
 
-        // Prefill path: additive block-sparse causal mask over [1, H, q_len, total_len].
-        let mut mask = vec![f32::NEG_INFINITY; self.num_heads * q_len * total_len];
-        for (hi, h_sel) in selected.iter().enumerate() {
-            for (r, kept_blocks) in h_sel.iter().enumerate() {
-                let q_pos = offset + r;
-                for &bi in kept_blocks {
-                    let start = bi * blk;
-                    let end = (start + blk).min(total_len).min(q_pos + 1);
-                    for qh in hi * q_per_idx..(hi + 1) * q_per_idx {
-                        let base = (qh * q_len + r) * total_len;
-                        for slot in &mut mask[base + start..base + end] {
-                            *slot = 0.0;
-                        }
-                    }
-                }
-            }
-        }
-        let mask_t = Tensor::from_vec(mask, (1, self.num_heads, q_len, total_len), &Device::Cpu)?
-            .to_device(device)?
-            .to_dtype(dtype)?;
-        let q_4d = q_b.unsqueeze(0)?;
-        let k_4d = k_seq_thd.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
-        let v_4d = v_seq_thd.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
-        let y = Sdpa.run_attention(
-            &q_4d,
-            &k_4d,
-            &v_4d,
-            &AttentionMask::Custom(mask_t),
-            None,
-            &self.sdpa_params,
-        )?;
-        y.transpose(1, 2)?
+        let stacked = |t: &Tensor| {
+            let heads = (0..index_heads).map(|head| kv_heads(t, head));
+            Tensor::stack(&heads.collect::<Result<Vec<_>>>()?, 0)
+        };
+        let (k, v) = (stacked(&step.k)?, stacked(&step.v)?);
+        let q = step
+            .q
             .contiguous()?
-            .reshape((q_len, self.num_heads * head_dim))
+            .reshape((index_heads, q_per_index, rows, head_dim))?;
+        // the scores hold a value a head, row and token, so a long prompt goes a few rows at a time
+        let slice = (MAX_SCORES / (self.num_heads * total_len)).max(1);
+        let mut outs = Vec::with_capacity(rows.div_ceil(slice));
+        for start in (0..rows).step_by(slice) {
+            let len = slice.min(rows - start);
+            let iq = step.iq.narrow(1, start, len)?.contiguous()?;
+            let mask = indexer.mask(&iq, &step.ik, step.offset + start, sparse)?;
+            let q = q.narrow(2, start, len)?.contiguous()?;
+            outs.push(attend(&q, &k, &v, mask)?);
+        }
+        Tensor::cat(&outs, 2)?
+            .reshape((self.num_heads, rows, head_dim))?
+            .transpose(0, 1)?
+            .contiguous()?
+            .reshape((1, rows, self.num_heads * head_dim))
     }
 
     fn forward(
@@ -858,28 +892,8 @@ impl Attention {
                     k.device(),
                     &input_metadata,
                 )?;
-                let mut selections = Vec::with_capacity(b_sz);
-                let mut any_sparse = false;
-                for b in 0..b_sz {
-                    let cached_len = batch.cached_lens[b];
-                    let total_len = cached_len + batch.cur_lens[b];
-                    let ik_seq = if cached_len == 0 {
-                        ik.narrow(0, b, 1)?.squeeze(0)?.squeeze(0)?.contiguous()?
-                    } else {
-                        gather_paged_indexer_keys_raw(
-                            &aux_k,
-                            &aux_v,
-                            &batch,
-                            b,
-                            total_len,
-                            indexer.params.head_dim,
-                        )?
-                    };
-                    let iq_b = iq.narrow(0, b, 1)?.squeeze(0)?.contiguous()?;
-                    let sel = indexer.select_blocks_seq(&iq_b, &ik_seq, cached_len)?;
-                    any_sparse |= sel.is_some();
-                    selections.push((cached_len, total_len, sel));
-                }
+                let any_sparse =
+                    (0..b_sz).any(|b| indexer.is_sparse(batch.cached_lens[b] + batch.cur_lens[b]));
                 if !any_sparse {
                     let y = paged_attn.forward(
                         &q,
@@ -902,80 +916,53 @@ impl Attention {
                     return self.o_proj.forward(&y);
                 }
                 paged_attn.write_rows(&k, &v, &key_cache, &value_cache, &slot_mapping)?;
-                let mut seq_outs = Vec::with_capacity(b_sz);
-                for (b, (cached_len, total_len, sel)) in selections.into_iter().enumerate() {
-                    let q_b = q.narrow(0, b, 1)?.squeeze(0)?.contiguous()?;
-                    let (k_thd, v_thd) = if cached_len == 0 {
-                        (
-                            k.narrow(0, b, 1)?
-                                .squeeze(0)?
-                                .transpose(0, 1)?
-                                .contiguous()?,
-                            v.narrow(0, b, 1)?
-                                .squeeze(0)?
-                                .transpose(0, 1)?
-                                .contiguous()?,
-                        )
+                let mut outs = Vec::with_capacity(b_sz);
+                for b in 0..b_sz {
+                    let offset = batch.cached_lens[b];
+                    let total_len = offset + batch.cur_lens[b];
+                    let (k, v, ik) = if offset == 0 {
+                        let rows = |t: &Tensor| t.i(b)?.transpose(0, 1)?.contiguous();
+                        (rows(&k)?, rows(&v)?, ik.i((b, 0))?.contiguous()?)
                     } else {
-                        gather_standard_paged_kv(
-                            &key_cache,
-                            &value_cache,
+                        let (k, v) = gather_standard_paged_kv(
+                            (&key_cache, &value_cache),
                             &batch,
                             b,
                             total_len,
-                            self.head_dim,
-                        )?
-                    };
-                    let out_b = if let Some(selected) = sel {
-                        self.sparse_attend_seq(
-                            &q_b,
-                            &k_thd,
-                            &v_thd,
-                            &selected,
-                            indexer.params.block_size,
-                            cached_len,
-                            q.dtype(),
-                        )?
-                    } else {
-                        let k_4d = k_thd.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
-                        let v_4d = v_thd.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
-                        let y = Sdpa.run_attention(
-                            &q_b.unsqueeze(0)?,
-                            &k_4d,
-                            &v_4d,
-                            attention_mask,
-                            None,
-                            &self.sdpa_params,
+                            [self.head_dim; 2],
                         )?;
-                        y.transpose(1, 2)?
-                            .contiguous()?
-                            .reshape((seq_len, self.num_heads * self.head_dim))?
+                        let ik = gather_paged_indexer_keys_raw(
+                            &aux_k,
+                            &aux_v,
+                            &batch,
+                            b,
+                            total_len,
+                            indexer.params.head_dim,
+                        )?;
+                        (k, v, ik)
                     };
-                    seq_outs.push(out_b.unsqueeze(0)?);
+                    outs.push(self.attend_sequence(&SequenceStep {
+                        q: q.i(b)?,
+                        k,
+                        v,
+                        iq: iq.i(b)?.contiguous()?,
+                        ik,
+                        offset,
+                        indexer,
+                    })?);
                 }
-                let refs: Vec<&Tensor> = seq_outs.iter().collect();
-                let y = if seq_outs.len() == 1 {
-                    seq_outs.pop().expect("non-empty")
-                } else {
-                    Tensor::cat(&refs, 0)?
-                };
-                return self.o_proj.forward(&y);
+                return self.o_proj.forward(&Tensor::cat(&outs, 0)?);
             }
 
-            // Eager path with indexer.
-            let cached_len = kv_cache.current_seq_len();
-            let ik_all = indexer.update_eager(&ik, cached_len)?;
-            let (k_all, v_all) = kv_cache.append(&k, &v)?;
-            let mut selections = Vec::with_capacity(b_sz);
-            let mut any_sparse = false;
-            for b in 0..b_sz {
-                let iq_b = iq.narrow(0, b, 1)?.squeeze(0)?.contiguous()?;
-                let ik_b = ik_all.narrow(0, b, 1)?.squeeze(0)?.contiguous()?;
-                let sel = indexer.select_blocks_seq(&iq_b, &ik_b, cached_len)?;
-                any_sparse |= sel.is_some();
-                selections.push(sel);
+            let offset = kv_cache.current_seq_len();
+            if offset == 0 {
+                // a preallocated buffer has no room for the indexer's keys
+                kv_cache.reset();
             }
-            if !any_sparse {
+            let (cached, v_all) =
+                kv_cache.append(&dsa::add_rider_heads(&k, &ik.squeeze(1)?)?, &v)?;
+            let (k_all, ik_all) = dsa::split_rider_heads(&cached, indexer.params.head_dim)?;
+            if !indexer.is_sparse(offset + seq_len) {
                 let y = Sdpa.run_attention(
                     &q,
                     &k_all,
@@ -993,51 +980,20 @@ impl Attention {
                 };
                 return self.o_proj.forward(&y);
             }
-            let mut seq_outs = Vec::with_capacity(b_sz);
-            for (b, sel) in selections.into_iter().enumerate() {
-                let q_b = q.narrow(0, b, 1)?.squeeze(0)?.contiguous()?;
-                let k_thd = k_all
-                    .narrow(0, b, 1)?
-                    .squeeze(0)?
-                    .transpose(0, 1)?
-                    .contiguous()?;
-                let v_thd = v_all
-                    .narrow(0, b, 1)?
-                    .squeeze(0)?
-                    .transpose(0, 1)?
-                    .contiguous()?;
-                let out_b = if let Some(selected) = sel {
-                    self.sparse_attend_seq(
-                        &q_b,
-                        &k_thd,
-                        &v_thd,
-                        &selected,
-                        indexer.params.block_size,
-                        cached_len,
-                        q.dtype(),
-                    )?
-                } else {
-                    let y = Sdpa.run_attention(
-                        &q_b.unsqueeze(0)?,
-                        &k_all.narrow(0, b, 1)?,
-                        &v_all.narrow(0, b, 1)?,
-                        attention_mask,
-                        None,
-                        &self.sdpa_params,
-                    )?;
-                    y.transpose(1, 2)?
-                        .contiguous()?
-                        .reshape((seq_len, self.num_heads * self.head_dim))?
-                };
-                seq_outs.push(out_b.unsqueeze(0)?);
+            let rows = |t: &Tensor, b: usize| t.i(b)?.transpose(0, 1)?.contiguous();
+            let mut outs = Vec::with_capacity(b_sz);
+            for b in 0..b_sz {
+                outs.push(self.attend_sequence(&SequenceStep {
+                    q: q.i(b)?,
+                    k: rows(&k_all, b)?,
+                    v: rows(&v_all, b)?,
+                    iq: iq.i(b)?.contiguous()?,
+                    ik: ik_all.i(b)?.contiguous()?,
+                    offset,
+                    indexer,
+                })?);
             }
-            let refs: Vec<&Tensor> = seq_outs.iter().collect();
-            let y = if seq_outs.len() == 1 {
-                seq_outs.pop().expect("non-empty")
-            } else {
-                Tensor::cat(&refs, 0)?
-            };
-            return self.o_proj.forward(&y);
+            return self.o_proj.forward(&Tensor::cat(&outs, 0)?);
         }
 
         // Dense attention layer.
