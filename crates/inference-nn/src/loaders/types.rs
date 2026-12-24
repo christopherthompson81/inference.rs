@@ -828,6 +828,9 @@ impl NormalLoaderType {
                 | Self::Dots1
                 | Self::Dots3Note
                 | Self::Rnd1
+                | Self::Hy3
+                | Self::Hy4
+                | Self::Step3p5
                 | Self::SarvamMla
         )
     }

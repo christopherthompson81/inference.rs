@@ -2265,7 +2265,7 @@ pub(super) fn indexed_mmvq_scaled(
                 glu,
                 scales,
             )?,
-            // an activation the matvec does not fuse, or a gate and up of two types, runs over the gate's and up's rows between the launches
+            // an activation the matvec does not fuse, or a gate and up of two types, runs between the launches
             None => inference_quant::indexed_moe_mmvq_gated(
                 gate,
                 up,
