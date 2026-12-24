@@ -28,6 +28,7 @@ pub const _PAD_SLOT_ID: i64 = -1;
 pub use attention_backend::AttentionBackendKind;
 pub use cache_engine::{
     CacheConfig, CacheEngine, PagedCacheType, PagedKvLayout, SlidingPool, cache_activation_dtype,
+    takes_quantized_cache,
 };
 pub use cache_layers::{
     CachePlan, KvFingerprint, PagedCacheLayers, plan as cache_plan, profile_name as kv_profile_name,

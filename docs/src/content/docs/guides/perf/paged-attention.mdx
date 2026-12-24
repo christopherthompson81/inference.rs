@@ -82,7 +82,7 @@ When none are set, the pool holds one sequence at the model's full context (its 
 Two more flags tune the cache itself:
 
 - `--pa-block-size <n>`: block size (default 32).
-- `--pa-cache-type`: KV cache storage: `auto` (the model's dtype, or `q3` when that buys GPU room for [offloaded MoE experts](/guides/perf/moe-expert-offload/)), `none` (the model's dtype, always), `f8e4m3`, `q2`..`q8` (K and V at that many bits), or `qK/qV` such as `q8/q4` (see [KV cache quantization](#kv-cache-quantization)). This is separate from model-weight quantization (`--quant`/`--isq`); the two are chosen independently. A model loaded through the model manager (the web UI) can set its own with `paged_cache_type`.
+- `--pa-cache-type`: KV cache storage: `auto` (the model's dtype, or `q8` when MoE experts are [offloaded](/guides/perf/moe-expert-offload/), to leave them GPU room), `none` (the model's dtype, always), `f8e4m3`, `q2`..`q8` (K and V at that many bits), or `qK/qV` such as `q8/q4` (see [KV cache quantization](#kv-cache-quantization)). This is separate from model-weight quantization (`--quant`/`--isq`); the two are chosen independently. A model loaded through the model manager (the web UI) can set its own with `paged_cache_type`.
 
 Scheduler memory and latency are controlled independently:
 
@@ -163,8 +163,9 @@ K is the sensitive half. Teacher-forced perplexity through the cache
 | `q4` | +22% | +0.6% |
 | `q3` | +67% | +2.6% |
 
-`q8/q4` is the safe default when memory is short: lossless on both and smaller than FP8. Hybrid models, whose
-few attention layers hold the whole cache (Qwen3.5 and later), take `q4`.
+`q8/q4` is the safe default when memory is short: lossless on both and smaller than FP8. Some hybrid models, whose
+few attention layers hold the whole cache (Qwen3.5 and Qwen3.8), take `q4`; others do not (Nemotron Cascade 3's KLD
+goes from 0.04 to 0.22 at `q4` and 0.41 at `q3`), so measure before going under 8 bits.
 
 ### Per-layer types
 

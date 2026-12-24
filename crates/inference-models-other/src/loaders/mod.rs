@@ -11,7 +11,7 @@ use inference_nn::loaders::*;
 use inference_nn::matformer::MatformerSliceConfig;
 use inference_nn::model::{MultimodalModel, NormalLoadingMetadata, NormalModel};
 use inference_nn::paged_attention::{
-    AttentionImplementation, ModelConfigLike, ModelConfigMetadata,
+    AttentionImplementation, ModelConfigLike, ModelConfigMetadata, PagedCacheType,
 };
 use inference_nn::utils::varbuilder_utils::DeviceForLoadTensor;
 use inference_quant::ShardedVarBuilder;

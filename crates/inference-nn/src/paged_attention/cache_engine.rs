@@ -236,6 +236,19 @@ fn validate_quant(
     Ok(())
 }
 
+/// Whether a model's K/V fits the quantized formats: an MLA latent cache does not, nor do head dims they do not divide.
+pub fn takes_quantized_cache(model: &dyn ModelConfigLike) -> bool {
+    (0..model.num_layers()).all(|layer| {
+        !matches!(
+            model.kv_cache_layout_for_layer(layer),
+            KvCacheLayout::Mla { .. }
+        ) && (!model.layer_has_paged_kv_cache(layer)
+            || model
+                .k_head_dim_for_layer(layer)
+                .is_multiple_of(inference_paged_attn::kv_quant::HEAD_DIM_MULTIPLE))
+    })
+}
+
 #[cfg(not(all(feature = "cuda", target_family = "unix")))]
 fn validate_cuda_quant_layer(
     _model_config: &dyn ModelConfigLike,
@@ -986,6 +999,20 @@ mod tests {
             v_head_dim: 128,
             kv_cache_layout: layout,
         }
+    }
+
+    #[test]
+    fn latents_and_odd_head_dims_take_no_quantized_cache() {
+        assert!(takes_quantized_cache(&model_config(
+            KvCacheLayout::Standard
+        )));
+        assert!(!takes_quantized_cache(&model_config(KvCacheLayout::Mla {
+            kv_lora_rank: 512,
+            kpe_head_dim: 64,
+        })));
+        let mut narrow = model_config(KvCacheLayout::Standard);
+        narrow.k_head_dim = 48;
+        assert!(!takes_quantized_cache(&narrow));
     }
 
     #[test]

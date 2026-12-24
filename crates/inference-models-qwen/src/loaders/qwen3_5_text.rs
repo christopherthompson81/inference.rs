@@ -109,6 +109,12 @@ macro_rules! qwen3_5_text_loader {
         }
 
         impl DeviceMappedModelLoader for $loader {
+            fn offload_cache_type(&self, config: &str) -> PagedCacheType {
+                let default = inference_nn::loaders::OFFLOAD_CACHE_TYPE;
+                parse_qwen35_text_config(config, $moe).map_or(default, |cfg| {
+                    super::qwen3_5::offload_cache_type(&cfg, default)
+                })
+            }
             // an external MTP checkpoint replaces the head this one holds
             fn checkpoint_tensor_bytes(
                 &self,

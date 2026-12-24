@@ -48,7 +48,7 @@ use crate::media_inputs::{preprocessor_config::PreProcessorConfig, video::VideoF
 use crate::model::{
     EmbeddingModel, MultimodalModel, NormalLoadingMetadata, NormalModel, RopePairing,
 };
-use crate::paged_attention::{AttentionImplementation, ModelConfigLike};
+use crate::paged_attention::{AttentionImplementation, ModelConfigLike, PagedCacheType};
 use crate::utils::varbuilder_utils::DeviceForLoadTensor;
 
 // a config that names its text model's repository instead of describing it (Ultravox)
@@ -173,6 +173,10 @@ pub fn prefix_media(
 /// [`DeviceMappedModelLoader::checkpoint_tensor_bytes`]).
 pub type CheckpointTensorBytes = Box<dyn Fn(&str, &str, usize) -> Option<usize>>;
 
+/// K and V at 8 bits cost no more than a change of the cached experts does; under that, a few models at most take it
+/// (omni_video_repair investigation, Run 18).
+pub const OFFLOAD_CACHE_TYPE: PagedCacheType = PagedCacheType::Quant { k: 8, v: 8 };
+
 pub trait DeviceMappedModelLoader {
     /// Maximum activation size of non-mapped parts of this model.
     /// Useful for the multimodal models which may prefer to keep the vison components on the GPU.
@@ -242,10 +246,10 @@ pub trait DeviceMappedModelLoader {
     fn residual_activations(&self, _config: &str) -> bool {
         false
     }
-    /// Whether an `auto` paged cache turns 3-bit when the model's MoE experts leave the GPU, unless that was measured to
-    /// cost it real divergence.
-    fn quantizes_cache_on_offload(&self, _config: &str) -> bool {
-        true
+    /// What an `auto` paged cache becomes when the model's MoE experts leave the GPU (`Auto` keeps the model's dtype).
+    /// Fewer bits than the default are for a model measured to lose nothing by them.
+    fn offload_cache_type(&self, _config: &str) -> PagedCacheType {
+        OFFLOAD_CACHE_TYPE
     }
     /// weight_pack_factor only applies to quantized weights.
     fn layer_sizes_in_bytes(

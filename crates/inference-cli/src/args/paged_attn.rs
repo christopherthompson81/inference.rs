@@ -40,7 +40,7 @@ pub struct PagedAttentionOptions {
     #[arg(long = "pa-block-size")]
     pub block_size: Option<usize>,
 
-    /// KV cache storage: auto (the model's dtype, or q3 when that buys GPU room for offloaded MoE experts), none (the
+    /// KV cache storage: auto (the model's dtype, or q8 to leave GPU room for offloaded MoE experts), none (the
     /// model's dtype), f8e4m3, nvfp4 (CPU, CUDA and Vulkan; the format Qwen4 is trained for, a q4 cache's size),
     /// q2..q8 (K and V at those bits), or qK/qV such as q8/q4
     #[arg(long = "pa-cache-type", default_value = "auto", value_parser = parse_cache_type)]
