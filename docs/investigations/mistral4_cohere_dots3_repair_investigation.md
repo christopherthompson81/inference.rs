@@ -240,3 +240,17 @@ Finding: PPL 13.8473 against 13.8665, KLD mean 0.00085, median 0.00051, same top
 
 Listing: Command A Vision is listed again. It, Mistral Small 4 and dots.llm1 are marked as never run on their published
 weights, all too large here. dots3-note is marked too and stays unlisted: only its text model runs.
+
+## Run 16 - 2026-12-24 04:53
+
+Command: `scripts/local_ci.sh --lint`, `--slim`, `--vulkan`, and `--tests --cuda` over everything but
+`a_full_device_evicts_the_idle_model`, which needs the whole GPU.
+
+Question: did the shared changes keep the other models' results?
+
+Finding: lint and slim are clean; 3980 tests pass in the CPU suite and 4238 in the CUDA one.
+Vulkan: 269 of 270. `counters_read_an_fma_kernel_as_issue_bound`, which samples the whole GPU's counters, failed in the suite
+and passed alone after it; nothing it builds on changed here, and what disturbed it is not known.
+
+Left of dots3-note: its vision tower (42 blocks with routed experts), its audio encoder and its draft layer. Images need its
+loader moved to the multimodal table.
