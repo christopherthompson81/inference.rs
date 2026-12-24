@@ -273,6 +273,7 @@ class MultimodalLoaderType(str, Enum):
     GLM5_NEXT_VL = "glm5_next_vl"
     COHERE2_VISION = "cohere2_vision"
     STEP3P7 = "step3p7"
+    STEP3VL = "step3vl"
     MIMO_V2_MM = "mimo_v2_mm"
     HUNYUAN_VL = "hunyuan_vl"
     MINIMAX_M3_VL = "minimax_m3_vl"
