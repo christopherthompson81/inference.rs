@@ -8,7 +8,7 @@ use crate::gguf::{
     GgufTokenizerConversion,
     base_model::infer_hf_base_model_id,
     convert_gguf_metadata_to_hf_tokenizer, get_gguf_chat_template_from_metadata,
-    kimi_vl_bindings::normalize_kimi_k25_config,
+    kimi_vl_bindings::normalize_moonvit3d_config,
     minicpm_v_bindings,
     multimodal_bindings::build_gemma4_bindings,
     multimodal_vision_registry::{self, resolve_native_multimodal_gguf},
@@ -311,7 +311,7 @@ fn prepare_native_multimodal_config(
     let config = super::isq::sanitize_quantized_weight_source_config(config)?;
     let config = normalize_qwen_multimodal_config(loader_type, &config)?;
     let config = normalize_muse_glimmer_config(loader_type, &config, collapsed_temporal)?;
-    normalize_kimi_k25_config(loader_type, &config)
+    normalize_moonvit3d_config(loader_type, &config)
 }
 
 struct NativeNormalLoadArgs<'a> {
@@ -996,7 +996,8 @@ impl GGUFLoader {
         let dtype = options.dtype.try_into_dtype(&[options.device])?;
         let source = Arc::new(
             inference_quant::GgufWeightSource::new(archive.clone(), bindings, dtype)?
-                .with_multi_row_decode(options.multi_row_decode),
+                .with_multi_row_decode(options.multi_row_decode)
+                .with_device(options.device.clone()),
         );
         // a streamed run's second checkpoint of the same model (a quantization of this one), bound alike
         if let Some(twin) = std::env::var_os(STREAM_TWIN_ENV) {
@@ -2277,6 +2278,7 @@ mod tests {
             MultimodalLoaderType::Idefics3,
             MultimodalLoaderType::KimiVl,
             MultimodalLoaderType::KimiK25,
+            MultimodalLoaderType::KimiK3Vl,
             MultimodalLoaderType::Llama4,
             MultimodalLoaderType::Lfm2Vl,
             MultimodalLoaderType::MinimaxM3Vl,
@@ -2324,7 +2326,9 @@ mod tests {
             }
             if matches!(
                 loader_type,
-                MultimodalLoaderType::KimiK25 | MultimodalLoaderType::Glm5v
+                MultimodalLoaderType::KimiK25
+                    | MultimodalLoaderType::KimiK3Vl
+                    | MultimodalLoaderType::Glm5v
             ) {
                 assert_eq!(
                     config["vision_config"]["vision_rope_layout"],

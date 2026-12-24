@@ -69,6 +69,9 @@ pub enum GgufType {
     Q1_0,
     /// 2-bit symmetric quantization (ggml type 42): 64 2-bit codes with f16 amax scale (18 bytes / block).
     Q2_0,
+    /// E4M3 bytes (ggml type 43), scaled by the F32 tensor beside them. Only written as this type: they load as FP8 layers,
+    /// which no block kernel reads.
+    F8E4M3,
     /// IQ4_KS regrouped into 16-row tiles for the multi-row matvec (`fast_mmvq::iq4_ks_to_tiled`): the same bytes
     /// in another order, held only on the GPU and never written to a file.
     Iq4KsTiled,
@@ -170,6 +173,7 @@ impl GgufType {
             Self::Tq2_0 => 35,
             Self::Q1_0 => 41,
             Self::Q2_0 => 42,
+            Self::F8E4M3 => 43,
             Self::BF16 => 30,
             Self::Iq2Kt => 153,
             Self::Iq3Kt => 154,

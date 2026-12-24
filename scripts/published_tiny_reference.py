@@ -1729,6 +1729,26 @@ def fp8_weights(weights, scale, dtype, plain):
     return stored
 
 
+# `weights` in FP8 with a scale per output row, or per tensor beside the scales of its input and of a quantized K/V cache
+def scaled_fp8_weights(weights, by_row, plain):
+    def stored(config):
+        tensors = {}
+        for name, weight in weights(config).items():
+            module = name.removesuffix(".weight")
+            if weight.dim() != 2 or re.search(plain, module):
+                tensors[name] = weight
+                continue
+            largest = weight.float().abs().amax(1, keepdim=True) if by_row else weight.float().abs().amax()
+            scales = (largest / F8E4M3_MAX).log2().ceil().exp2()
+            tensors[name] = (weight.float() / scales).to(torch.float8_e4m3fn)
+            tensors[f"{module}.weight_scale"] = scales.to(BF16) if by_row else scales
+            if not by_row:
+                extra = ["input_scale", *(f"{part}_scale" for part in "kv" if module.endswith(f"{part}_proj"))]
+                tensors |= {f"{module}.{scale}": torch.tensor(0.01) for scale in extra}
+        return tensors
+    return stored
+
+
 # `model` over the values the FP8 weights stand for
 def dequantized(model):
     def load(checkpoint):
@@ -1738,9 +1758,11 @@ def dequantized(model):
             tensors = load_file(checkpoint / "model.safetensors")
             scales = {name.rpartition(".")[0]: tensors.pop(name) for name in list(tensors) if ".weight_scale" in name}
             for module, scale in scales.items():
-                blocks = scale.float().repeat_interleave(FP8_BLOCK, 0).repeat_interleave(FP8_BLOCK, 1)
-                tensors[f"{module}.weight"] = tensors[f"{module}.weight"].float() * blocks
-            for name in [n for n in tensors if n.endswith(("k_scale", "v_scale"))]:
+                weight, grid = tensors[f"{module}.weight"].float(), scale.float() if scale.dim() else scale.reshape(1, 1)
+                (rows, cols), (down, across) = weight.shape, grid.shape
+                blocks = grid.repeat_interleave(rows // down, 0).repeat_interleave(cols // across, 1)
+                tensors[f"{module}.weight"] = weight * blocks
+            for name in [n for n in tensors if n.endswith(("k_scale", "v_scale", "input_scale"))]:
                 del tensors[name]
             save_file(tensors, out / "model.safetensors", metadata={"format": "pt"})
             config = json.loads((checkpoint / "config.json").read_text())
@@ -1779,6 +1801,54 @@ def laguna_fp8_weights(c):
     tensors = laguna_weights(c)
     for layer in range(c["num_hidden_layers"]):
         tensors |= {f"model.layers.{layer}.self_attn.{n}_scale": torch.full((1,), 0.01, dtype=BF16) for n in "kv"}
+    return tensors
+
+
+QWEN3_MOE = IDS | {
+    "architectures": ["Qwen3MoeForCausalLM"], "attention_bias": False, "attention_dropout": 0.0, "decoder_sparse_step": 1,
+    "head_dim": 16, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 96,
+    "max_position_embeddings": 512, "max_window_layers": 3, "mlp_only_layers": [], "model_type": "qwen3_moe",
+    "moe_intermediate_size": 48, "norm_topk_prob": True, "num_attention_heads": 4, "num_experts": 6,
+    "num_experts_per_tok": 2, "num_hidden_layers": 3, "num_key_value_heads": 2, "output_router_logits": False,
+    "rms_norm_eps": 1e-06, "rope_scaling": None, "rope_theta": 1000000.0, "router_aux_loss_coef": 0.001,
+    "sliding_window": None, "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+    "use_sliding_window": False,
+}
+QWEN3_MOE_PLAIN = [*(f"model.layers.{layer}.mlp.gate" for layer in range(3)), "lm_head"]
+# compressed-tensors' FP8-dynamic, a scale per output row
+QWEN3_MOE_FP8 = QWEN3_MOE | {"quantization_config": {
+    "config_groups": {"group_0": {
+        "input_activations": {
+            "actorder": None, "block_structure": None, "dynamic": True, "group_size": None, "num_bits": 8,
+            "observer": None, "observer_kwargs": {}, "strategy": "token", "symmetric": True, "type": "float"},
+        "output_activations": None, "targets": ["Linear"],
+        "weights": {
+            "actorder": None, "block_structure": None, "dynamic": False, "group_size": None, "num_bits": 8,
+            "observer": "mse", "observer_kwargs": {}, "strategy": "channel", "symmetric": True, "type": "float"}}},
+    "format": "float-quantized", "global_compression_ratio": None, "ignore": QWEN3_MOE_PLAIN, "kv_cache_scheme": None,
+    "quant_method": "compressed-tensors", "quantization_status": "compressed",
+}}
+# ModelOpt's, a scale per tensor
+FP8_STATIC = {"dynamic": False, "num_bits": 8, "type": "float"}
+QWEN3_MOE_MODELOPT_FP8 = QWEN3_MOE | {"quantization_config": {
+    "config_groups": {"group_0": {"input_activations": FP8_STATIC, "weights": FP8_STATIC, "targets": ["Linear"]}},
+    "ignore": QWEN3_MOE_PLAIN, "kv_cache_scheme": FP8_STATIC, "producer": {"name": "modelopt", "version": "0.35.0"},
+    "quant_algo": "FP8", "quant_method": "modelopt",
+}}
+
+
+def qwen3_moe_weights(c):
+    hidden, ff = c["hidden_size"], c["moe_intermediate_size"]
+    tensors = llama_weights(c, mlp=())
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        tensors |= {f"{p}.self_attn.{name}.weight": norm(c["head_dim"], BF16) for name in ["q_norm", "k_norm"]}
+        tensors[f"{p}.mlp.gate.weight"] = rand(c["num_experts"], hidden, std=0.3)
+        for expert in range(c["num_experts"]):
+            # apart in size, so that no expert's scale is another's
+            std = 0.1 * 2 ** (expert % 3)
+            tensors |= {f"{p}.mlp.experts.{expert}.{part}.weight": rand(*shape, std=std) for part, shape in {
+                "gate_proj": (ff, hidden), "up_proj": (ff, hidden), "down_proj": (hidden, ff)}.items()}
     return tensors
 
 
@@ -2057,7 +2127,9 @@ def install_flash_linear_attention():
         def forward(self, x, gate):
             return x * (x.square().mean(-1, keepdim=True) + self.eps).rsqrt() * self.weight * gate.sigmoid()
 
-    def recurrent_kda(q, k, v, g, beta, A_log, dt_bias, initial_state, lower_bound, **_):
+    def recurrent_kda(q, k, v, g, beta, A_log, dt_bias, initial_state, lower_bound, **flags):
+        if flags.get("use_beta_sigmoid_in_kernel"):
+            beta = beta.sigmoid()
         q, k = (x * (x.square().sum(-1, keepdim=True) + L2_NORM_EPS).rsqrt() for x in (q, k))
         heads, width = q.shape[-2:]
         decay = (lower_bound * (A_log.exp()[:, None] * (g + dt_bias.view(heads, width))).sigmoid()).exp()
@@ -2189,6 +2261,10 @@ CASES = {
                    dequantized(transformers_model), "laguna"),
     "spark2_5_fp8": (SPARK_FP8, fp8_weights(spark_weights, "weight_scale_inv", torch.float32, r"embedding|g_proj"),
                      dequantized(masks_model), "spark2_5"),
+    "qwen3_moe_fp8": (QWEN3_MOE_FP8, scaled_fp8_weights(qwen3_moe_weights, True, r"lm_head|embed|mlp\.gate$"),
+                      dequantized(transformers_model), "qwen2"),
+    "qwen3_moe_modelopt_fp8": (QWEN3_MOE_MODELOPT_FP8, scaled_fp8_weights(
+        qwen3_moe_weights, False, r"lm_head|embed|mlp\.gate$"), dequantized(transformers_model), "qwen2"),
     "hy3": (HY3, hy3_weights, hy3_model, "hunyuan"),
     "step3p5": (STEP3P5, step3p5_weights, step3p5_model, "deepseek-v3"),
     "ling": (LING, bailing_weights, bailing_model, "bailingmoe"),
@@ -2214,11 +2290,14 @@ RAW_CONFIG = {"dots3", "step3p5", "mimo_v2_flash"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
 CLEAR_ROUTES = {"cohere2_moe", "dots3", "afmoe", "kolibri", "laguna", "laguna_m", "k2_horizon_moe", "k2_horizon_mova",
-                "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8",
+                "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8", "qwen3_moe_fp8",
+                "qwen3_moe_modelopt_fp8",
                 "hy3", "hy4", "step3p5", "ling", "ling2", "sarvam_mla", "ling3", "ling3_flash", "ling3_fp8",
                 "mimo_v2_flash", "mimo_v2", "mimo_v2_fp8"}
 ROUTER_MARGIN = 0.01
-# sixteen experts never leave as much between them
+# the scales llama.cpp's converter keeps, with the weights as F8_E4M3, when no type is asked for
+FP8_GGUF = {"qwen3_moe_fp8", "qwen3_moe_modelopt_fp8"}
+# sixteen experts never leave as much between them, nor do softmaxed ones
 LING_ROUTER_MARGIN = 0.001
 # the same for the last token a sparse layer selects, over the range of the selected scores
 SELECTION_MARGIN = 0.005
@@ -2425,7 +2504,7 @@ def bf16_linears_are_harmless(name, checkpoint, prompt):
 
 def choices_are_clear(name, model, prompt):
     selections = SELECTIONS_ARE_CLEAR.get(name, lambda *_: True)
-    margin = LING_ROUTER_MARGIN if name.startswith(("ling", "sarvam")) else ROUTER_MARGIN
+    margin = LING_ROUTER_MARGIN if name.startswith(("ling", "sarvam", "qwen3_moe")) else ROUTER_MARGIN
     return routes_are_clear(model, prompt, margin) and selections(model, prompt)
 
 
@@ -2468,7 +2547,7 @@ def main():
             for file in ["config.json", "model.safetensors"]:
                 shutil.copy(checkpoint / file, out / file)
 
-            fp8 = "quantization_config" in config
+            fp8 = "quantization_config" in config and name not in FP8_GGUF
             # stands for the same values as the case without FP8
             gguf = (work if fp8 else out) / "model.gguf"
             if name.startswith("plamo"):
@@ -2483,7 +2562,8 @@ def main():
                 patch_sentencepiece_converters()
             # what the converter multiplies in (muP scales, the norms of Ling's logits) takes a weight past bf16's digits
             if name not in NO_GGUF:
-                llama_cpp.convert(llama, checkpoint, pre, gguf, "f32" if name in ["jais", "ling"] else "bf16")
+                outtype = "f32" if name in ["jais", "ling"] else "auto" if name in FP8_GGUF else "bf16"
+                llama_cpp.convert(llama, checkpoint, pre, gguf, outtype)
             tokens = logits = None
             source = "llama.cpp"
             if name not in PYTHON_ONLY:

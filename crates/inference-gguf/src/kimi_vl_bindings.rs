@@ -1,5 +1,5 @@
-//! Native GGUF bindings and config synthesis for Kimi-VL (`deepseek2` + `kimivl` mmproj)
-//! and Kimi-K2.5 (`deepseek2` + `kimik25` mmproj).
+//! Native GGUF bindings and config synthesis for Kimi-VL (`deepseek2` + `kimivl` mmproj),
+//! Kimi-K2.5 (`deepseek2` + `kimik25` mmproj) and Kimi-K3 (`kimi-k3` + `kimik3` mmproj).
 
 use std::collections::HashMap;
 
@@ -34,6 +34,8 @@ pub const TEXT_ARCHITECTURE: &str = "deepseek2";
 pub const GLM5V_TEXT_ARCHITECTURE: &str = "glm-dsa";
 pub const KIMI_VL_PROJECTOR: &str = "kimivl";
 pub const KIMI_K25_PROJECTOR: &str = "kimik25";
+pub const KIMI_K3_TEXT_ARCHITECTURE: &str = "kimi-k3";
+pub const KIMI_K3_PROJECTOR: &str = "kimik3";
 
 pub fn build_kimi_vl_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     validate_architecture(archive, TEXT_ARCHITECTURE)?;
@@ -61,16 +63,44 @@ pub fn build_glm5v_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     Ok(bindings)
 }
 
+pub fn build_kimi_k3_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
+    validate_architecture(archive, KIMI_K3_TEXT_ARCHITECTURE)?;
+    validate_projector(archive, KIMI_K3_PROJECTOR)?;
+    let mut bindings = language_model_bindings(
+        archive,
+        &NormalLoaderType::KimiK3,
+        CanonicalGgufArchitecture::KimiK3,
+    )?;
+    let inventory = TensorInventory::from_archive(archive);
+    bind_moonvit_vision(&inventory, &mut bindings, "vision_tower", true)?;
+    bind_required_linears(
+        &inventory,
+        &mut bindings,
+        "mm_projector",
+        "mm",
+        &[("proj.0", "1"), ("proj.2", "2"), ("post_norm", "post_norm")],
+    )?;
+    Ok(bindings)
+}
+
+fn language_model_bindings(
+    archive: &GgufArchive,
+    loader: &NormalLoaderType,
+    architecture: CanonicalGgufArchitecture,
+) -> Result<GgufBindingMap> {
+    let mut bindings = GgufBindingMap::new();
+    for (name, binding) in build_normal_bindings(archive, loader, architecture)?.iter() {
+        bindings.insert(format!("language_model.{name}"), binding.clone());
+    }
+    Ok(bindings)
+}
+
 fn build_bindings(archive: &GgufArchive, is_k25: bool) -> Result<GgufBindingMap> {
-    let text_bindings = build_normal_bindings(
+    let mut bindings = language_model_bindings(
         archive,
         &NormalLoaderType::DeepSeekV3,
         CanonicalGgufArchitecture::DeepSeek2,
     )?;
-    let mut bindings = GgufBindingMap::new();
-    for (name, binding) in text_bindings.iter() {
-        bindings.insert(format!("language_model.{name}"), binding.clone());
-    }
     let inventory = TensorInventory::from_archive(archive);
     bind_moonvit_vision(&inventory, &mut bindings, "vision_tower", is_k25)?;
     let projector_root = if is_k25 {
@@ -241,6 +271,34 @@ pub fn synthesize_glm5v_config(archive: &GgufArchive) -> Result<String> {
     Ok(serde_json::to_string(&config)?)
 }
 
+pub fn synthesize_kimi_k3_config(archive: &GgufArchive) -> Result<String> {
+    let meta = archive.metadata();
+    let tensor_names: Vec<String> = archive.tensors().keys().cloned().collect();
+    let text_config =
+        synthesize_normal_config_value(&NormalLoaderType::KimiK3, meta, &tensor_names)?;
+    let mut vision = synthesize_moonvit_vision_config(archive, true)?;
+    // the metadata's epsilon is the projector's; the tower's own norms keep PyTorch's default
+    vision.remove("layer_norm_eps");
+    let heads = map_usize(meta, "clip.vision.attention.head_count")?;
+    let head_dim = map_usize(meta, "clip.vision.attention.head_dim")?;
+    vision.insert("qkv_hidden_size".into(), json!(heads * head_dim));
+    let config = json!({
+        "architectures": ["KimiK3ForConditionalGeneration"],
+        "model_type": "kimi_k3",
+        "media_placeholder_token_id": media_pad_id(meta),
+        "vision_config": vision,
+        "text_config": text_config,
+    });
+    Ok(serde_json::to_string(&config)?)
+}
+
+fn media_pad_id(meta: &HashMap<String, Value>) -> u32 {
+    token_id(meta, MEDIA_PAD_TOKEN, FAMILY)
+        .ok()
+        .and_then(|id| u32::try_from(id).ok())
+        .unwrap_or(DEFAULT_MEDIA_PAD_ID)
+}
+
 fn synthesize_moonvit_vision_config(
     archive: &GgufArchive,
     is_k25: bool,
@@ -284,11 +342,6 @@ fn synthesize_config(archive: &GgufArchive, is_k25: bool) -> Result<String> {
     let text_config =
         synthesize_normal_config_value(&NormalLoaderType::DeepSeekV3, meta, &tensor_names)?;
     let vision = synthesize_moonvit_vision_config(archive, is_k25)?;
-    let media_pad_id = token_id(meta, MEDIA_PAD_TOKEN, FAMILY)
-        .ok()
-        .and_then(|id| u32::try_from(id).ok())
-        .unwrap_or(DEFAULT_MEDIA_PAD_ID);
-
     let (arch, model_type) = if is_k25 {
         ("KimiK25ForConditionalGeneration", "kimi_k25")
     } else {
@@ -297,22 +350,24 @@ fn synthesize_config(archive: &GgufArchive, is_k25: bool) -> Result<String> {
     let config = json!({
         "architectures": [arch],
         "model_type": model_type,
-        "media_placeholder_token_id": media_pad_id,
+        "media_placeholder_token_id": media_pad_id(meta),
         "vision_config": vision,
         "text_config": text_config,
     });
     Ok(serde_json::to_string(&config)?)
 }
 
-/// Stamps `vision_config.vision_rope_layout = "split_axis_adjacent"` when loading a `kimik25`
+/// Stamps `vision_config.vision_rope_layout = "split_axis_adjacent"` when loading a `kimik25` or `kimik3`
 /// mmproj GGUF alongside an external HF `config.json`, since llama.cpp permutes Q/K in `attn_qkv`.
-pub fn normalize_kimi_k25_config(
+pub fn normalize_moonvit3d_config(
     loader_type: &MultimodalLoaderType,
     config: &str,
 ) -> Result<String> {
     if !matches!(
         loader_type,
-        MultimodalLoaderType::KimiK25 | MultimodalLoaderType::Glm5v
+        MultimodalLoaderType::KimiK25
+            | MultimodalLoaderType::KimiK3Vl
+            | MultimodalLoaderType::Glm5v
     ) {
         return Ok(config.to_string());
     }

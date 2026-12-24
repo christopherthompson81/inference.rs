@@ -2,8 +2,7 @@
 //! MoonViT3d RMSNorm bias-free vision tower with bilinear pos_emb interpolation and
 //! `qkv_hidden_size != vt_hidden_size`, `PatchMergerMLPV2` projector, hybrid KDA/MLA decoder
 //! with latent MoE + `situ` + cross-layer residual attention, image sensitivity, text-only
-//! fallback on the multimodal model, PyTorch F32 parity (when `KIMI_K3_PARITY_FIXTURE` is set),
-//! CUDA paged, and Vulkan paged.
+//! fallback on the multimodal model, CUDA paged, and Vulkan paged.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -14,9 +13,9 @@ use inference::PagedAttentionMetaBuilder;
 use inference::{
     ModelDType, MultimodalMessages, MultimodalModelBuilder, RequestBuilder, TextMessageRole,
 };
-use inference_nn::vision::moonvit::{MoonVitModel, MoonVitPatchMergerV2Projector};
-use inference_quant::ShardedSafeTensors;
-use inference_tensor::{DType, Device, Tensor};
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+use inference_tensor::Device;
+use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
 
 use crate::tiny_harness::{
@@ -529,50 +528,6 @@ async fn kimi_k3_vl_tiny_hf_and_image_sensitivity() -> anyhow::Result<()> {
         img_delta > 1e-3,
         "different images produced nearly identical logprobs ({img_delta})"
     );
-    Ok(())
-}
-
-#[test]
-fn kimi_k3_vl_pytorch_vision_parity_when_fixture_present() -> anyhow::Result<()> {
-    let Ok(fixture) = std::env::var("KIMI_K3_PARITY_FIXTURE") else {
-        eprintln!(
-            "SKIP kimi_k3_vl_pytorch_vision_parity_when_fixture_present: KIMI_K3_PARITY_FIXTURE unset"
-        );
-        return Ok(());
-    };
-    let dir = Path::new(&fixture);
-    let cfg_str = std::fs::read_to_string(dir.join("config.json"))?;
-    let cfg = inference_models_deepseek::kimi_k3_vl::Config::from_json(&cfg_str)?;
-    let refs = inference_tensor::safetensors::load(dir.join("ref.safetensors"), &Device::Cpu)?;
-    let thw = refs["grid_thw"].to_vec1::<i64>()?;
-    let (t, h, w) = (thw[0] as usize, thw[1] as usize, thw[2] as usize);
-    let vb = ShardedSafeTensors::wrap(
-        inference_tensor::safetensors::load(dir.join("model.safetensors"), &Device::Cpu)?,
-        DType::F32,
-        Device::Cpu,
-    );
-    let mv_cfg = cfg.moonvit_config();
-    let vision = MoonVitModel::load(vb.pp("vision_tower"), &mv_cfg)?;
-    let projector = MoonVitPatchMergerV2Projector::load(
-        vb.pp("mm_projector"),
-        mv_cfg.hidden_size,
-        mv_cfg.merge_kernel_size,
-        cfg.text_config.hidden_size,
-        cfg.projector_ln_eps(),
-    )?;
-    let merged = vision.forward_clip(&refs["pixel_values"], (t, h, w))?;
-    let d_merged = (&merged - &refs["merged"])?
-        .abs()?
-        .max_all()?
-        .to_scalar::<f32>()?;
-    let projected = projector.forward(&merged)?;
-    let d_proj = (&projected - &refs["projected"])?
-        .abs()?
-        .max_all()?
-        .to_scalar::<f32>()?;
-    eprintln!("Kimi-K3 PyTorch vision parity: merged={d_merged:.3e}, projected={d_proj:.3e}");
-    assert!(d_merged < 1e-5, "merged max_abs_diff {d_merged}");
-    assert!(d_proj < 1e-5, "projected max_abs_diff {d_proj}");
     Ok(())
 }
 

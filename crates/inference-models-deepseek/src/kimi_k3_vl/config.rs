@@ -72,6 +72,9 @@ pub struct VisionConfigRaw {
     pub layer_norm_eps: Option<f64>,
     #[serde(default)]
     pub rope_theta: Option<f64>,
+    /// Set when the tower comes from a `kimik3` mmproj, whose Q/K weights are stored permuted.
+    #[serde(default)]
+    pub vision_rope_layout: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -177,7 +180,10 @@ impl Config {
             rope_theta: v
                 .rope_theta
                 .unwrap_or_else(MoonVitConfig::default_rope_theta),
-            rope_layout: MoonVitRopeLayout::InterleavedAxisAdjacent,
+            rope_layout: match v.vision_rope_layout.as_deref() {
+                Some("split_axis_adjacent") => MoonVitRopeLayout::SplitAxisAdjacent,
+                _ => MoonVitRopeLayout::InterleavedAxisAdjacent,
+            },
             pos_interp_mode,
             norm_type,
             patch_embed_proj_bias: v.patch_embed_proj_bias,

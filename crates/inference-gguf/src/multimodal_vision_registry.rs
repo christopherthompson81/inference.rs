@@ -26,8 +26,9 @@ use super::{
     internvl_bindings::{self, build_internvl_bindings, synthesize_internvl_config},
     janus_pro_bindings::{self, build_janus_pro_bindings, synthesize_janus_pro_config},
     kimi_vl_bindings::{
-        self, build_glm5v_bindings, build_kimi_k25_bindings, build_kimi_vl_bindings,
-        synthesize_glm5v_config, synthesize_kimi_k25_config, synthesize_kimi_vl_config,
+        self, build_glm5v_bindings, build_kimi_k3_bindings, build_kimi_k25_bindings,
+        build_kimi_vl_bindings, synthesize_glm5v_config, synthesize_kimi_k3_config,
+        synthesize_kimi_k25_config, synthesize_kimi_vl_config,
     },
     lfm2_audio_bindings::{self, build_lfm2_audio_bindings, synthesize_lfm2_audio_config},
     lfm2_vl_bindings::build_lfm2_vl_bindings,
@@ -97,6 +98,7 @@ pub enum NativeMultimodalGgufFamily {
     DotsOcr,
     JanusPro,
     KimiK25,
+    KimiK3,
     KimiVl,
     LightOnOcr,
     Cohere2Vision,
@@ -171,6 +173,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::GlmAsr
                 | NativeMultimodalGgufFamily::Inkling2
                 | NativeMultimodalGgufFamily::KimiK25
+                | NativeMultimodalGgufFamily::KimiK3
                 | NativeMultimodalGgufFamily::KimiVl
                 | NativeMultimodalGgufFamily::MERaLiON2
                 | NativeMultimodalGgufFamily::MiniCpmV
@@ -226,6 +229,7 @@ impl NativeMultimodalGgufFamily {
             Self::DotsOcr => MultimodalLoaderType::DotsOcr,
             Self::JanusPro => MultimodalLoaderType::JanusPro,
             Self::KimiK25 => MultimodalLoaderType::KimiK25,
+            Self::KimiK3 => MultimodalLoaderType::KimiK3Vl,
             Self::KimiVl => MultimodalLoaderType::KimiVl,
             Self::LightOnOcr => MultimodalLoaderType::LightOnOcr,
             Self::Mistral3 => MultimodalLoaderType::Mistral3,
@@ -274,6 +278,7 @@ impl NativeMultimodalGgufFamily {
                     .map(Some)
             }
             Self::KimiK25 => synthesize_kimi_k25_config(archive).map(Some),
+            Self::KimiK3 => synthesize_kimi_k3_config(archive).map(Some),
             Self::KimiVl => synthesize_kimi_vl_config(archive).map(Some),
             Self::MiniCpmV => synthesize_minicpm_v_config(archive).map(Some),
             Self::MinimaxM3Vl => synthesize_minimax_m3_vl_config(archive).map(Some),
@@ -344,8 +349,9 @@ impl NativeMultimodalGgufFamily {
             | Self::Granite4Vision
             | Self::GraniteSpeech
             | Self::Idefics3
-            // no rotary positions in the text model
+            // no rotary positions in these two text models
             | Self::Inkling2
+            | Self::KimiK3
             | Self::InternVlInternLm
             | Self::JanusPro
             | Self::KimiK25
@@ -396,6 +402,7 @@ impl NativeMultimodalGgufFamily {
                 super::inkling2_vision_bindings::build_inkling2_vision_bindings(archive)
             }
             Self::KimiK25 => build_kimi_k25_bindings(archive),
+            Self::KimiK3 => build_kimi_k3_bindings(archive),
             Self::KimiVl => build_kimi_vl_bindings(archive),
             Self::Mistral3 => build_mistral3_bindings(archive),
             Self::MistralSmall4 => build_mistral_small4_bindings(archive),
@@ -433,7 +440,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 60] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 61] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,
@@ -506,6 +513,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 60] = [
         kimi_vl_bindings::KIMI_K25_PROJECTOR,
         kimi_vl_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::KimiK25,
+    ),
+    (
+        kimi_vl_bindings::KIMI_K3_PROJECTOR,
+        kimi_vl_bindings::KIMI_K3_TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::KimiK3,
     ),
     (
         kimi_vl_bindings::KIMI_K25_PROJECTOR,
@@ -885,6 +897,12 @@ mod tests {
                 "deepseek2",
                 "kimik25",
                 NativeMultimodalGgufFamily::KimiK25,
+                RopePairing::Adjacent,
+            ),
+            (
+                "kimi-k3",
+                "kimik3",
+                NativeMultimodalGgufFamily::KimiK3,
                 RopePairing::Adjacent,
             ),
             (
