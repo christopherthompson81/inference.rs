@@ -367,3 +367,90 @@ offload.
 
 Heads that are not a multiple of 64 wide cannot be quantized; such a model refused to load offloaded under `auto`. It now
 keeps its dtype.
+
+## Run 20 - 2026-12-24 14:57
+
+Command: Qwen3-Omni-30B-A3B Q4_K_M served at each cache type with 24 experts a layer cached; 4 texts, 48 positions each,
+one-token completions after a 256-token prefix (93% read back from the cache), against `--pa-cache-type none`.
+
+Question: does q3 cost Qwen3-Omni what it cost Ling-mini (Run 18), and does q8 cost anything?
+
+| Cache | KLD mean | median | p99 | same top token | worst fall of a token above 0.5 | PPL |
+|---|---|---|---|---|---|---|
+| none, 40 experts cached (the noise) | 0.0042 | 0.0017 | 0.041 | 95.8% | 0.64 to 0.51 | 9.083 |
+| q8 | 0.0032 | 0.0010 | 0.040 | 95.8% | 0.53 to 0.43 | 9.009 |
+| q6 | 0.0052 | 0.0020 | 0.047 | 97.4% | 0.76 to 0.62 | 9.046 |
+| q8/q4 | 0.0079 | 0.0041 | 0.061 | 95.3% | 0.76 to 0.70 | 9.022 |
+| q8/q3 | 0.0164 | 0.0099 | 0.098 | 94.3% | 0.73 to 0.56 | 9.067 |
+| q4 | 0.0287 | 0.0108 | 0.572 | 94.3% | 0.84 to 0.36 | 9.238 |
+| q3 | 0.0781 | 0.0336 | 0.503 | 84.9% | 0.93 to 0.27 | 9.798 |
+| q3, rounded in software over a BF16 cache | 0.0677 | 0.0404 | 0.491 | 84.9% | 0.76 to 0.29 | 9.748 |
+
+`none`'s own PPL is 9.009. q8 is within the noise; q3 is about 20 times it, and the software rounding loses as much, so
+the loss is the format's and not the kernels'.
+
+## Run 21 - 2026-12-24 14:57
+
+Command: the same measurement on Qwen3.8-Flash-Next (UD-IQ4_XS), 48 experts cached, after 256 and 2,560 tokens of prefix
+(the second is past where its sparse attention starts); the noise is `none` with 64 cached.
+
+Question: is its q3 loss near noise, as its perplexity said (Run 19)?
+
+| Prefix | Cache | KLD mean | median | p99 | same top token | worst fall of a token above 0.5 | PPL (none) |
+|---|---|---|---|---|---|---|---|
+| 256 | none, 64 cached | 0.0473 | 0.0095 | 1.190 | 88.5% | 0.72 to 0.19 | 6.094 (5.929) |
+| 256 | q8 | 0.0444 | 0.0084 | 0.750 | 89.6% | 0.55 to 0.02 | 6.061 |
+| 256 | q3 | 0.0827 | 0.0321 | 0.682 | 88.0% | 0.72 to 0.22 | 5.946 |
+| 2,560 | none, 64 cached | 0.0176 | 0.0043 | 0.192 | 95.8% | 0.67 to 0.39 | 3.302 (3.469) |
+| 2,560 | q8 | 0.0162 | 0.0049 | 0.162 | 95.8% | 0.67 to 0.39 | 3.458 |
+| 2,560 | q3 | 0.0673 | 0.0188 | 0.772 | 90.1% | 0.72 to 0.09 | 3.613 |
+
+No: q3 is about 4 times the noise at 2,560 tokens (median too), q8 is at it. Perplexity missed this as it missed
+Ling-mini's. Its exception is removed, so no model takes q3 by itself, which replaces Run 19's table: q8 for every
+model but Maple and latent caches. The loader's hook goes back to whether the cache is quantized at all.
+
+## Run 22 - 2026-12-24 14:57
+
+Command: load only, Qwen3-Omni under an emulated 19,000 MB card, at contexts and types either side of the failure.
+
+Question: why did q8 at 131,072 tokens fail to load ("requires 6528 MB but only 6461 MB is safely available")?
+
+The plan had 6 MB to spare and the load took about 70 MB beyond its weights (inkling2_speed and qwen4exp logs saw about
+100 MB on other models). A cache sized to its context does not shrink, so the load stops. Slots come in steps of about
+270 MB here, so roughly one plan in four lands that close. It is not q8's: q3 failed the same way at 120,000.
+
+| Cache, context | Before | With 128 MiB kept |
+|---|---|---|
+| q8, 131072 | fails | loads, 50 cached |
+| q3, 120000 | fails | loads, 80 cached |
+| q8, 120000 | fails | loads, 54 cached |
+| none, 65536 | loads | loads, 54 cached |
+
+Fix: an offload plan counts 128 MiB for the load, one step of cached experts at most. A resident plan does not.
+
+## Run 23 - 2026-12-24 15:28
+
+Command: Qwen3-Omni decode with the reply forced to one text by a grammar, 3 texts of 200 tokens, each read while other
+processes used at most one core; a planner on an emulated 19,000 MB card, or a fixed number of cached experts.
+
+Question: is q8 slower than q3 for a reason beyond the experts it leaves room for?
+
+| Context, prompt | Cache | Cached a layer | Decode tok/s |
+|---|---|---|---|
+| 32K, 1,000 | q3 | 90 (planned) | 107, 106, 111 |
+| 32K, 1,000 | q8 | 84 (planned) | 91, 89, 95 |
+| 131072, 8,000 | q3 | 78 (planned) | 77, 86, 79 |
+| 131072, 8,000 | q8 | 50 (planned) | 52, 50, 51 |
+| 16K, 8,000 | q3 | 78 | 80, 86, 79 |
+| 16K, 8,000 | q8 | 78 | 73, 79, 74 |
+| 16K, 8,000 | none | 78 | 83, 91, 84 |
+| 16K, 8,000 | q3 | 50 | 54, 51, 52 |
+| 16K, 8,000 | q8 | 50 | 52, 51, 51 |
+
+Mostly no: at equal cached experts q8 is within 1% (50) to 8% (78) of q3, so the gap is mostly the experts. One round each; the
+repeats were stopped. Earlier readings let each type write its own text beside other work, and are not used.
+
+Flash-Next by default printed "cache type is auto (BF16)": the check that a cache can be quantized counted the sparse
+attention's indexer keys, whose rows are too narrow but are never quantized, so Qwen4 and Flash-Next kept BF16. It now
+counts only the layers a quantized cache covers. The comparison of its K/V in VRAM and on the host was stopped before the
+host half, so no cost is stated.

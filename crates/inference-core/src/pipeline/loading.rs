@@ -2048,6 +2048,32 @@ mod tests {
         Ok(())
     }
 
+    // Qwen4's and Qwen3.8-Flash-Next's indexer keys are paged beside the K/V, in rows too narrow for the formats
+    #[cfg(feature = "models-qwen")]
+    #[test]
+    fn narrow_indexer_keys_do_not_keep_an_offloaded_cache_unquantized() -> Result<()> {
+        use crate::PagedCacheType::{Auto, Quant};
+        let config = serde_json::json!({
+            "model_type": "qwen3_5_moe_text", "hidden_size": 2560, "num_hidden_layers": 4,
+            "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "vocab_size": 1024,
+            "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 640,
+            "shared_expert_intermediate_size": 640, "full_attention_interval": 4, "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128, "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+            "linear_value_head_dim": 128, "max_position_embeddings": 262144, "rms_norm_eps": 1e-6,
+            "hidden_act": "silu", "tie_word_embeddings": false, "indexer_n_heads": 4, "indexer_kv_heads": 1,
+            "indexer_head_dim": 128, "indexer_budget": 2048, "indexer_compress_ratio": 4,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25,
+                "mrope_section": [11, 11, 10]}
+        })
+        .to_string();
+        let loader = inference_models_qwen::loaders::Qwen3_5MoeTextLoader;
+        assert_eq!(
+            offload_cache_type(Auto, true, &loader, &config)?,
+            Quant { k: 8, v: 8 }
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "models-qwen")]
     fn moe_sizing(config: &str) -> super::super::isq_flow::AutoDeviceMapSizingInputs<'_> {
         super::super::isq_flow::AutoDeviceMapSizingInputs {
