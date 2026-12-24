@@ -2228,7 +2228,7 @@ pub struct SpeechGenerationRequest {
     /// Other models ignore it.
     #[serde(default)]
     pub instructions: Option<String>,
-    /// The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice, multilingual Chatterbox).
+    /// The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS).
     /// Unset, the model picks it.
     #[serde(default)]
     pub language: Option<String>,

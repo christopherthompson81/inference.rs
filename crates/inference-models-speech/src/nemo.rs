@@ -152,7 +152,7 @@ pub fn write_nemo(
     members: &[(&str, &[u8])],
 ) -> Result<()> {
     let mut weights = std::io::Cursor::new(Vec::new());
-    inference_tensor::pickle::write_pth(&mut weights, tensors)?;
+    inference_tensor::pickle::write_pth(&mut weights, None, tensors)?;
     let mut builder = tar::Builder::new(std::fs::File::create(path)?);
     let parts = [
         (CONFIG, config.as_bytes()),

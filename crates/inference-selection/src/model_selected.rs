@@ -12,7 +12,7 @@ use inference_core::{
 #[derive(Debug, Clone, Default, PartialEq, inference_json::FromJson, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeechGenerationSpec {
-    /// Dia's audio tokens, Chatterbox's 40 ms ones, or Qwen3-TTS's and LFM2-Audio's 80 ms frames.
+    /// Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, or Qwen3-TTS's and LFM2-Audio's 80 ms frames.
     #[serde(default)]
     pub max_tokens: Option<usize>,
     /// Classifier-free guidance strength.
@@ -49,6 +49,7 @@ impl SpeechGenerationSpec {
             SpeechLoaderType::PocketTts => SpeechGenerationConfig::pocket_tts_default(),
             SpeechLoaderType::OmniVoice => SpeechGenerationConfig::omnivoice_default(),
             SpeechLoaderType::Chatterbox => SpeechGenerationConfig::chatterbox_default(),
+            SpeechLoaderType::OuteTts => SpeechGenerationConfig::outetts_default(),
             SpeechLoaderType::Lfm2Audio => SpeechGenerationConfig::lfm2_audio_default(),
         };
         match &mut config {
@@ -89,6 +90,12 @@ impl SpeechGenerationSpec {
                 set(&mut sampling.steps, self.steps);
                 set(&mut sampling.max_new_tokens, self.max_tokens);
                 set(&mut sampling.exaggeration, self.exaggeration);
+            }
+            SpeechGenerationConfig::OuteTts { sampling } => {
+                sampling.max_tokens = self.max_tokens.or(sampling.max_tokens);
+                set(&mut sampling.temperature, self.temperature);
+                set(&mut sampling.top_k, self.top_k);
+                set(&mut sampling.top_p, self.top_p);
             }
             SpeechGenerationConfig::Lfm2Audio { sampling } => {
                 set(&mut sampling.temperature, self.temperature);

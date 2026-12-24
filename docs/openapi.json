@@ -16300,7 +16300,7 @@
               "string",
               "null"
             ],
-            "description": "The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice, multilingual Chatterbox).\nUnset, the model picks it."
+            "description": "The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS).\nUnset, the model picks it."
           },
           "model": {
             "type": "string",
@@ -16388,7 +16388,7 @@
               "integer",
               "null"
             ],
-            "description": "Dia's audio tokens, Chatterbox's 40 ms ones, or Qwen3-TTS's and LFM2-Audio's 80 ms frames.",
+            "description": "Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, or Qwen3-TTS's and LFM2-Audio's 80 ms frames.",
             "minimum": 0
           },
           "speed": {
@@ -16440,6 +16440,7 @@
           "pocket_tts",
           "omnivoice",
           "chatterbox",
+          "outetts",
           "lfm2_audio"
         ]
       },

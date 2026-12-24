@@ -1,6 +1,6 @@
 ---
 title: Speech models
-description: Parakeet, Whisper, Cohere Transcribe, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Qwen3-TTS, OmniVoice and Chatterbox (the last three with voice cloning) for text-to-speech.
+description: Parakeet, Whisper, Cohere Transcribe, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, OuteTTS, Qwen3-TTS, OmniVoice and Chatterbox (the last three with voice cloning) for text-to-speech.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -52,9 +52,11 @@ inference.rs supports these speech-related model families:
   served via `/v1/audio/speech` (noncommercial licence).
 - **Chatterbox**: Resemble AI's text-to-speech, in English or 20 other languages, in its own voice or one cloned from a clip, its
   output watermarked, also served via `/v1/audio/speech`.
+- **OuteTTS**: OuteAI's text-to-speech in English, German and French over the WavTokenizer codec, also served via
+  `/v1/audio/speech`.
 
 VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime are classified as multimodal models because audio is an input modality. Parakeet,
-Whisper and Cohere Transcribe are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Qwen3-TTS, OmniVoice and Chatterbox are dedicated speech models.
+Whisper and Cohere Transcribe are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Qwen3-TTS, OmniVoice, Chatterbox and OuteTTS are dedicated speech models.
 
 ## Parakeet: speech recognition
 
@@ -1366,6 +1368,41 @@ The weights and code are licensed MIT. Everything Chatterbox says carries the in
 [Perth](https://github.com/resemble-ai/Perth) (Resemble AI, MIT), as from the authors' code, and Perth's detector reads it.
 Its network (36 MB) downloads from that repository the first time, or loads from `perth_net_250000.pth.tar` beside a local
 checkpoint; without it Chatterbox does not load. Chatterbox Turbo is not supported.
+
+## OuteTTS: text to speech
+
+```bash
+inference serve -m OuteAI/OuteTTS-0.3-500M      # English, German, French
+inference serve -m OuteAI/OuteTTS-0.2-500M      # English
+```
+
+OuteTTS is a Qwen2 language model that goes on from a transcript and the audio tokens of a voice. Its codec, WavTokenizer's
+decoder, comes from the authors' `OuteAI/wavtokenizer-large-75token-interface` (260 MB, downloaded the first time), or from a
+`decoder_model.pt` beside a local checkpoint. It speaks 24 kHz audio.
+
+Request fields OuteTTS reads:
+
+- `voice`: one of the voices of the authors' package. Version 0.3 has `en_male_1` to `en_male_3`, `en_female_1`, `de_male_1`,
+  `de_male_2`, `fr_male_1`, `fr_male_2`, `fr_female_1` and `fr_female_2`; version 0.2 has `en_male_1` to `en_male_4`,
+  `en_female_1` and `en_female_2`.
+- `language`: `english`, `german` or `french` picks that language's `male_1` voice when no `voice` is given. The default is English.
+- `seed`: repeats a request's audio.
+
+A long text is spoken in parts of up to 30 words. As in the authors' code, numbers are read in English whatever the
+language, a grouped number (`1,234`) is read as two numbers, and version 0.2 reads no punctuation. The models also know
+Chinese, Japanese and Korean, but their code reads those through dictionaries that this engine does not have, so text that is not in
+Latin letters is refused.
+
+`reference_audio` is refused: a voice needs each word of its clip aligned to its audio tokens. The authors' package does that
+(`create_speaker`); a file it saves works as a voice of its file's name from a `voices` folder in a local checkpoint.
+
+The spec's `generation` sets `temperature` (0.1), `top_k` (50), `top_p` (1.0) and `max_tokens` (for each part of the text; the
+prompt and its answer hold 4096 tokens). On an RTX 3090 it takes about 0.5 seconds for each second of audio. A desktop CPU is
+many times slower than real time.
+
+OuteTTS 0.3 500M is licensed CC BY-SA 4.0 and 0.2 500M CC BY-NC 4.0 (noncommercial); WavTokenizer is MIT, and the voices come
+from the authors' Apache-2.0 package. The audio is not watermarked. OuteTTS 0.3 1B (an OLMo) and 1.0 (another codec) are not
+supported.
 
 ## LFM2.5-Audio: text to speech
 

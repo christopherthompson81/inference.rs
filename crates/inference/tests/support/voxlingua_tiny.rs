@@ -69,7 +69,7 @@ pub fn tiny_language_id(labels: &[(&str, &str)]) -> anyhow::Result<tempfile::Tem
     {
         let named: Vec<(&str, &Tensor)> = part.iter().map(|(n, t)| (n.as_str(), t)).collect();
         let out = std::fs::File::create(dir.path().join(file))?;
-        inference_tensor::pickle::write_pth(std::io::BufWriter::new(out), &named)?;
+        inference_tensor::pickle::write_pth(std::io::BufWriter::new(out), None, &named)?;
     }
     std::fs::write(dir.path().join(voxlingua::HYPERPARAMS), HYPERPARAMS)?;
     std::fs::write(dir.path().join(voxlingua::LABELS), label_text)?;

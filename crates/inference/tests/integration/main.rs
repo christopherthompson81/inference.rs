@@ -91,6 +91,7 @@ mod nemotron_h_tiny;
 mod nemotron_omni_tiny;
 mod olmo_tiny;
 mod omnivoice_tiny;
+mod outetts_tiny;
 mod paddleocr_vl;
 mod paddleocr_vl_tiny;
 mod parakeet_tiny;

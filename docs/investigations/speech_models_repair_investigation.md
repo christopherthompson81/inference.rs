@@ -244,3 +244,51 @@ time with the price misheard, more so from the 2M model. CUDA's real-time factor
 
 Implication: no difference to fix. The deep test now reads its checkpoints from the gated repository's layout, which holds
 all that the open one does.
+
+## Run 11 - 2026-12-23 23:04
+
+Question: do WavTokenizer and OuteTTS, written to the published layout, match the authors' code on tiny drawn checkpoints?
+
+Command: `scripts/outetts_tiny_reference.py` with the `outetts` 0.3.3 package (0.2.3's prompt code is in it too) and the
+codec's decoder code, then `scripts/local_ci.sh --tests --cuda --filter='test(/^outetts_tiny::/)'`.
+
+Finding:
+
+- The old codec could load no checkpoint: invented tensor names, two of the four ResNet blocks before the ConvNeXt ones,
+  no closing group norm, plain norms where the checkpoint has one row per bandwidth, the tanh GELU, no cap on the
+  magnitudes, and Kokoro's inverse STFT, which takes the sine of the phase alone and pads the center. Nothing used it.
+- The `...large_speech_320_v2` checkpoint of the codec's authors holds another codebook and other weights than the
+  `wavtokenizer-large-75token-interface` that OuteTTS decodes with. The latter is the one to load.
+- Dead ends: a rule that made a square-ish convolution depthwise fitted the published widths and not the tiny ones; the
+  engine test spoke to the 4096th token, as drawn weights do not end; added tokens written in hash order got other ids.
+- 0.3 runs text through MeCab, a Japanese tokenizer, even for English. What that does to letters, digits and signs is
+  reproduced as rules: 1 of 4000 random strings of words, numbers and signs differs from the authors' processor (a run of
+  an ellipsis, a semicolon and a question mark after a space).
+- CPU: words, chunks, prompts and greedy tokens equal, logits 4e-6, samples 2.5e-6. CUDA: logits 1.8e-3, samples 1.1e-3.
+  Mistakes tried in the reference move a value by 0.95 or more; the tanh GELU only by 4e-4, which the CPU's tolerance
+  of 1e-4 still shows.
+
+Implication: ready for the published weights.
+
+## Run 12 - 2026-12-23 23:36
+
+Question: does OuteTTS say what the authors' code says with the published 0.2 and 0.3 500M weights, and is it intelligible?
+
+Command: `scripts/outetts_tiny_reference.py --published DIR`, `speech_published::outetts_speaks_as_its_code` with
+`--cuda` (greedy with the repetition penalty; a short, a numeric and a four-part text for each version, French and
+German for 0.3), then server requests at the default sampling read back by Parakeet.
+
+Finding:
+
+- CPU: prompts and all greedy tokens (112 to 820 for each part) are identical, logits 5.0e-6, samples 9.6e-6.
+- CUDA: logits 2.4e-3, samples 1.7e-4. The tokens are identical in 12 of 14 parts; the other two take another token at a
+  near tie (their scores differ by 4e-7 and 2e-5 of the largest logit) and go their own way from there.
+- Default sampling: the short, long and German texts come back right or with a word misheard, the French one with its
+  end misheard in two runs of two, the numeric one with "Platform" misheard by 0.2 and the price read as in the other
+  models. 0.2 reads no punctuation and adds a word after the short text. The authors' greedy speech has the same
+  tokens as ours, so this is the models' level.
+- CUDA first took 0.9 to 1.2 s for each second of audio: the shared sampler sorts all 160,000 logits. OuteTTS now drops
+  what is below the 50th first; 0.49 to 0.54 for more than 3 s of speech.
+- CPU: 30 to 37 times slower than real time with a load average of 20 from other jobs, F32 and BF16 alike.
+
+Implication: OuteTTS 0.2 and 0.3 500M can be listed. The CPU speed needs a quiet machine to be judged.

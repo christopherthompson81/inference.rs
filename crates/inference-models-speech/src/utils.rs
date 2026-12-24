@@ -91,6 +91,18 @@ pub fn write_pcm_as_wav<W: Write, S: Sample>(
     Ok(())
 }
 
+/// Divides the likelihood of the tokens `seen`, each once.
+pub fn penalize(logits: &mut [f32], seen: &[u32], penalty: f32) {
+    for &id in seen {
+        let logit = &mut logits[id as usize];
+        *logit = if *logit < 0.0 {
+            *logit * penalty
+        } else {
+            *logit / penalty
+        };
+    }
+}
+
 /// Draws from the `top_k` likeliest (0 for all) within `top_p` of the mass; a temperature of 0 takes the likeliest.
 pub fn sample_token(
     logits: &[f32],

@@ -14,7 +14,7 @@ use super::{ChatterboxSampling, Voice};
 use crate::bidirectional::Attention;
 use crate::mimi::linear;
 use crate::stack::StackCache;
-use crate::utils::sample_token;
+use crate::utils::{penalize, sample_token};
 
 const START_TEXT: u32 = 255;
 const STOP_TEXT: u32 = 0;
@@ -272,17 +272,6 @@ impl T3 {
 
     pub fn device(&self) -> &Device {
         &self.device
-    }
-}
-
-fn penalize(logits: &mut [f32], seen: &[u32], penalty: f32) {
-    for &id in seen {
-        let logit = &mut logits[id as usize];
-        *logit = if *logit < 0.0 {
-            *logit * penalty
-        } else {
-            *logit / penalty
-        };
     }
 }
 

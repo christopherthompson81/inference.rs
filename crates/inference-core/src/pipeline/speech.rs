@@ -20,12 +20,13 @@ use crate::verified_download::{Expected, download};
 use crate::{DeviceMapSetting, MessageContent, Pipeline, SpeechGenerationConfig, distributed};
 use anyhow::Result;
 use futures::future::BoxFuture;
-use hf_hub::{Repo, RepoType};
+use hf_hub::{Repo, RepoType, api::sync::ApiRepo};
 use indexmap::IndexMap;
 use inference_gguf::audiocpp::AudioCppGguf;
 use inference_models_speech::chatterbox::{self, Chatterbox, ChatterboxFiles};
 use inference_models_speech::kokoro::{GGUF_EXTENSION, KokoroConfig, KokoroTts, is_kokoro_gguf};
 use inference_models_speech::omnivoice::{self, OmniVoice, OmniVoiceConfig};
+use inference_models_speech::outetts::{self, OuteTts};
 use inference_models_speech::pocket_tts::{self, PocketTts};
 use inference_models_speech::qwen3_tts::{self, Qwen3Tts, Qwen3TtsConfig};
 use inference_models_speech::{DiaConfig, DiaPipeline, SpeechOptions};
@@ -78,6 +79,8 @@ pub enum SpeechLoaderType {
     OmniVoice,
     #[serde(rename = "chatterbox")]
     Chatterbox,
+    #[serde(rename = "outetts")]
+    OuteTts,
     #[serde(rename = "lfm2_audio")]
     Lfm2Audio,
 }
@@ -92,9 +95,10 @@ impl FromStr for SpeechLoaderType {
             "pocket_tts" | "pockettts" => Ok(Self::PocketTts),
             "omnivoice" => Ok(Self::OmniVoice),
             "chatterbox" => Ok(Self::Chatterbox),
+            "outetts" => Ok(Self::OuteTts),
             "lfm2_audio" => Ok(Self::Lfm2Audio),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `lfm2_audio`."
+                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `lfm2_audio`."
             )),
         }
     }
@@ -258,6 +262,7 @@ enum SpeechModel {
     PocketTts(Box<PocketTts>),
     OmniVoice(Box<OmniVoice>),
     Chatterbox(Box<Chatterbox>),
+    OuteTts(Box<OuteTts>),
     #[cfg(feature = "models-ssm")]
     Lfm2Audio(Box<Lfm2AudioSpeaker>),
 }
@@ -402,6 +407,7 @@ impl Loader for SpeechLoader {
                 ));
                 let id = std::path::Path::new(&self.model_id);
                 match crate::pipeline::hf::get_file(&api, id, "config.json", &rev) {
+                    Ok(_) if has_outetts_tokens(&api, id, &rev) => SpeechLoaderType::OuteTts,
                     Ok(config) => detect_arch(&config)?,
                     // these have no config, and are told by their files
                     Err(err) => {
@@ -427,6 +433,10 @@ impl Loader for SpeechLoader {
         }
         if arch == SpeechLoaderType::Chatterbox {
             let paths = chatterbox_paths(&self.model_id, revision, &token_source, silent)?;
+            return self.load_model_from_path(&paths, options);
+        }
+        if arch == SpeechLoaderType::OuteTts {
+            let paths = outetts_paths(&self.model_id, revision, &token_source, silent)?;
             return self.load_model_from_path(&paths, options);
         }
         if arch == SpeechLoaderType::PocketTts {
@@ -694,6 +704,28 @@ impl Loader for SpeechLoader {
                     None => SpeechGenerationConfig::chatterbox_default(),
                     Some(cfg @ SpeechGenerationConfig::Chatterbox { .. }) => cfg,
                     Some(cfg) => anyhow::bail!("a Chatterbox model was given {cfg:?}"),
+                },
+            ))));
+        }
+
+        if arch == SpeechLoaderType::OuteTts {
+            if in_situ_quant.is_some() {
+                anyhow::bail!("OuteTTS does not support in-situ quantization.")
+            }
+            let (dir, dtype) = paths.dir_and_dtype(dtype, device)?;
+            let codec = paths
+                .weights
+                .last()
+                .ok_or_else(|| anyhow::anyhow!("OuteTTS loads a codec beside its model"))?;
+            let model = OuteTts::load(dir, codec, dtype, device)?;
+            return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
+                self.model_id.clone(),
+                SpeechModel::OuteTts(Box::new(model)),
+                dtype,
+                match self.cfg {
+                    None => SpeechGenerationConfig::outetts_default(),
+                    Some(cfg @ SpeechGenerationConfig::OuteTts { .. }) => cfg,
+                    Some(cfg) => anyhow::bail!("an OuteTTS model was given {cfg:?}"),
                 },
             ))));
         }
@@ -1023,6 +1055,42 @@ fn chatterbox_paths(
     })
 }
 
+/// Whether a checkpoint adds OuteTTS's tokens to its language model's; its config is that of any Qwen2.
+fn has_outetts_tokens(api: &ApiRepo, id: &std::path::Path, revision: &str) -> bool {
+    crate::pipeline::hf::get_file(api, id, outetts::ADDED_TOKENS, revision)
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .is_some_and(|tokens| outetts::is_outetts(&tokens))
+}
+
+/// OuteTTS's files, then its codec's decoder: beside a local checkpoint, or from the authors' repo.
+fn outetts_paths(
+    model_id: &str,
+    revision: Option<String>,
+    token_source: &TokenSource,
+    silent: bool,
+) -> Result<SpeechModelPaths> {
+    let files = outetts::FILES;
+    let mut paths = beside_config(model_id, revision, token_source, silent, &files)?;
+    let codec = std::path::Path::new(outetts::CODEC_FILE);
+    let beside = paths.config.parent().zip(codec.file_name());
+    let beside = beside.map(|(dir, name)| dir.join(name));
+    paths
+        .weights
+        .push(match beside.filter(|path| path.exists()) {
+            Some(path) => path,
+            None => {
+                let revision = "main".to_string();
+                let repo = outetts::CODEC_REPO.to_string();
+                let repo = Repo::with_revision(repo, RepoType::Model, revision.clone());
+                let api = crate::pipeline::hf::build_api(token_source, !silent)?.repo(repo);
+                let id = std::path::Path::new(outetts::CODEC_REPO);
+                crate::pipeline::hf::get_file(&api, id, outetts::CODEC_FILE, &revision)?
+            }
+        });
+    Ok(paths)
+}
+
 /// Perth's weights beside a checkpoint, or its authors' own, downloaded once.
 fn perth_weights(beside: Option<&std::path::Path>) -> Result<PathBuf> {
     if let Some(path) = beside
@@ -1139,6 +1207,7 @@ impl MetadataMixin for SpeechPipeline {
             SpeechModel::PocketTts(model) => model.device().clone(),
             SpeechModel::OmniVoice(model) => model.device().clone(),
             SpeechModel::Chatterbox(model) => model.device().clone(),
+            SpeechModel::OuteTts(model) => model.device().clone(),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(model) => model.device().clone(),
         }
@@ -1233,6 +1302,19 @@ impl Pipeline for SpeechPipeline {
                 (SpeechModel::Chatterbox(_), _) => {
                     inference_tensor::bail!("Chatterbox was given another model's speech config")
                 }
+                (SpeechModel::OuteTts(model), SpeechGenerationConfig::OuteTts { sampling }) => {
+                    model
+                        .generate(
+                            prompt,
+                            options,
+                            &sampling,
+                            options.seed.unwrap_or_else(rand::random),
+                        )
+                        .map_err(inference_tensor::Error::msg)?
+                }
+                (SpeechModel::OuteTts(_), _) => {
+                    inference_tensor::bail!("OuteTTS was given another model's speech config")
+                }
                 #[cfg(feature = "models-ssm")]
                 (SpeechModel::Lfm2Audio(model), SpeechGenerationConfig::Lfm2Audio { sampling }) => {
                     model
@@ -1288,6 +1370,7 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::Chatterbox(model) => {
                 model.validate(options).map_err(|err| err.to_string())
             }
+            SpeechModel::OuteTts(model) => model.validate(options).map_err(|err| err.to_string()),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(_) => {
                 Lfm2AudioSpeaker::validate(options).map_err(|err| err.to_string())

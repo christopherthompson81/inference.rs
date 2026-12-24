@@ -8,6 +8,7 @@ use inference_models_speech::chatterbox::{Chatterbox, ENGLISH_T3, MULTILINGUAL_T
 use inference_models_speech::omnivoice::{
     Codes, OmniVoice, OmniVoiceSampling, Utterance, language, voice_design,
 };
+use inference_models_speech::outetts::OuteTts;
 use inference_models_speech::pocket_tts::{
     LANGUAGES_DIR, PocketTts, PocketTtsSampling, VOICES_DIR,
 };
@@ -19,6 +20,7 @@ use crate::{
     chatterbox_tiny::{Heard, Said, draws, files, tokens_off_by, values},
     lfm2_bidirectional_tiny::devices,
     omnivoice_tiny::differing,
+    outetts_tiny::{self, greedy, in_voice},
     pocket_tts_tiny::{KEPT_LATENTS, signed},
     speech_drawn::{samples_off_by, uniform},
 };
@@ -28,6 +30,8 @@ const OMNIVOICE_ENV: &str = "INFERENCE_TEST_OMNIVOICE";
 const CHATTERBOX_ENV: &str = "INFERENCE_TEST_CHATTERBOX";
 // Perth's published `perth_net_250000.pth.tar`
 const PERTH_ENV: &str = "INFERENCE_TEST_PERTH";
+// a folder of both published sizes of 500M and `interface`, the codec's repo
+const OUTETTS_ENV: &str = "INFERENCE_TEST_OUTETTS";
 const GOLDENS: &str = "speech.json";
 // of the largest sample
 const SAMPLES_TOL: f32 = 1e-2;
@@ -41,6 +45,11 @@ const KEPT: usize = 997;
 // the values of the first 16 frames: CUDA's attention rounds to f16, which feeding each frame back then multiplies, in
 // the authors' code as here
 const OPENING: usize = 16 * 32;
+// the tokens of each part whose logits are compared one by one; the greedy choice is compared to the end
+const OUTETTS_OPENING: usize = 40;
+// twice what CUDA's rounding moves a logit, as a part of the largest
+const NEAR_TIE: f32 = 5e-3;
+const OUTETTS_KEPT_LOGITS: usize = 9973;
 const OMNIVOICE_MASK: u32 = 1024;
 
 fn goldens<T: DeserializeOwned>(env: &str) -> anyhow::Result<Option<(PathBuf, T)>> {
@@ -410,6 +419,87 @@ fn chatterbox_speaks_as_its_code() -> anyhow::Result<()> {
                 marked.truncate((said.marked.len() - 1) * said.stride + 1);
                 let off = samples_off_by(&marked, said.stride, &said.marked)?;
                 check(of("the mark"), off, SAMPLES_TOL);
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct OuteTtsGolden {
+    said: Vec<outetts_tiny::Said>,
+}
+
+#[test]
+fn outetts_speaks_as_its_code() -> anyhow::Result<()> {
+    // the default f16 cache rounds, and each token is fed back
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Ok(root) = std::env::var(OUTETTS_ENV) else {
+        eprintln!("skipping: {OUTETTS_ENV} is not set");
+        return Ok(());
+    };
+    let root = Path::new(&root);
+    let codec = root.join("interface/decoder/decoder_model.pt");
+    let mut failures = Vec::new();
+    for name in ["OuteTTS-0.2-500M", "OuteTTS-0.3-500M"] {
+        let dir = root.join(name);
+        let golden: OuteTtsGolden =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(GOLDENS))?)?;
+        for device in devices() {
+            let model = OuteTts::load(&dir, &codec, DType::F32, &device)?;
+            let mut check = |what: String, off: f32, tol: f32| {
+                eprintln!("{name}, {device:?}: {what} off by {off}");
+                if off > tol {
+                    failures.push(format!("{name}, {device:?}: {what} off by {off}"));
+                }
+            };
+            for said in &golden.said {
+                let options = in_voice(&said.voice);
+                let voice = model.voice(&options)?;
+                let mut codes = Vec::new();
+                for part in &said.parts {
+                    let prompt = model.prompt(&part.text, voice)?;
+                    assert_eq!(prompt, part.prompt, "{name}: {}", part.text);
+                    let opening = &part.tokens[..part.tokens.len().min(OUTETTS_OPENING)];
+                    let logits = model.read(&prompt, opening)?;
+                    let mut off = 0f32;
+                    for (ours, expected) in logits.iter().zip(&part.logits) {
+                        off = off.max(samples_off_by(ours, OUTETTS_KEPT_LOGITS, expected)?);
+                    }
+                    check(format!("logits of {:.20}", part.text), off, LOGITS_TOL);
+                    let sampling = greedy(part.tokens.len() + 1);
+                    let (tokens, _) = model.say(&prompt, &sampling, 0)?;
+                    let same = tokens.iter().zip(&part.tokens);
+                    let same = same.take_while(|(ours, expected)| ours == expected).count();
+                    if same < part.tokens.len() || same < tokens.len() {
+                        let (Some(&ours), Some(&expected)) =
+                            (tokens.get(same), part.tokens.get(same))
+                        else {
+                            anyhow::bail!("{name}: {:.20} ended after {same} tokens", part.text);
+                        };
+                        let before = &part.tokens[..same];
+                        let logits = model.read(&prompt, before)?.pop().expect("logits");
+                        let score = |token: u32| {
+                            let logit = logits[token as usize];
+                            match prompt.contains(&token) || before.contains(&token) {
+                                true if logit < 0.0 => logit * sampling.repetition_penalty,
+                                true => logit / sampling.repetition_penalty,
+                                false => logit,
+                            }
+                        };
+                        let largest = logits.iter().fold(0f32, |most, l| most.max(l.abs()));
+                        let tie = (score(ours) - score(expected)).abs() / largest;
+                        // one near tie on another device changes all after it
+                        let tol = if device.is_cpu() { 0.0 } else { NEAR_TIE };
+                        let what = format!("token {same} of {:.20}, by its score,", part.text);
+                        check(what, tie, tol);
+                    }
+                    codes.extend(model.codes(&part.tokens));
+                }
+                let samples = model.codec().decode(&codes)?;
+                let off = samples_off_by(&samples, said.stride, &said.samples)?;
+                check(format!("samples of {:.20}", said.text), off, SAMPLES_TOL);
             }
         }
     }
