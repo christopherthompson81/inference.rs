@@ -93,7 +93,6 @@ mod outetts_tiny;
 mod paddleocr_vl;
 mod paddleocr_vl_tiny;
 mod parakeet_tiny;
-mod phi4_vision_tiny;
 mod pocket_tts_tiny;
 mod prompt_formats_tiny;
 mod published_tiny;

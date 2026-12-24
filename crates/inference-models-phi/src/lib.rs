@@ -33,5 +33,5 @@ inference_nn::json_config!(
     phi3_5_moe::Config,
     phi3_vision::Config,
     phi4::config::Phi4MMConfig,
-    phi4_vision::config::Phi4VisionConfig,
+    phi4_vision::Phi4VisionConfig,
 );

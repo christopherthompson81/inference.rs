@@ -251,6 +251,39 @@ pub(super) fn bind_siglip_encoder(
     bind_siglip_layers(inventory, bindings, root, family)
 }
 
+/// SigLIP 2's linear over flattened patches, which llama.cpp stores as a convolution's `(out, channels, rows, columns)`.
+pub(super) fn bind_flattened_patch_embedding(
+    inventory: &TensorInventory<'_>,
+    bindings: &mut GgufBindingMap,
+    root: &str,
+) -> Result<()> {
+    let native = format!("{root}.embeddings.patch_embedding");
+    bind_required_with(
+        inventory,
+        bindings,
+        format!("{native}.weight"),
+        "v.patch_embd.weight",
+        flattened_patch_layout,
+    )?;
+    bind(
+        inventory,
+        bindings,
+        format!("{native}.bias"),
+        "v.patch_embd.bias",
+    );
+    Ok(())
+}
+
+fn flattened_patch_layout(source: String, shape: &[usize]) -> Result<GgufTensorBinding> {
+    if shape.len() != 4 {
+        bail!("GGUF patch embedding `{source}` must have rank 4, found {shape:?}");
+    }
+    let flattened = shape[1..].iter().product();
+    Ok(GgufTensorBinding::tensor(source)
+        .permute(vec![0, 2, 3, 1])
+        .reshape(vec![shape[0], flattened]))
+}
+
 /// A SigLIP vision tower's layers and final norm under `root`.
 pub(super) fn bind_siglip_layers(
     inventory: &TensorInventory<'_>,
@@ -264,6 +297,16 @@ pub(super) fn bind_siglip_layers(
         &format!("{root}.post_layernorm"),
         "v.post_ln",
     )?;
+    bind_siglip_blocks(inventory, bindings, root, family)
+}
+
+/// A SigLIP vision tower's layers under `root`, for a model that reads them before the final norm.
+pub(super) fn bind_siglip_blocks(
+    inventory: &TensorInventory<'_>,
+    bindings: &mut GgufBindingMap,
+    root: &str,
+    family: &str,
+) -> Result<()> {
     for layer in inventory.require_layers("v.blk.", family)? {
         let (fc1, fc2) = siglip_mlp_roles(inventory, layer)?;
         bind_required_linears(

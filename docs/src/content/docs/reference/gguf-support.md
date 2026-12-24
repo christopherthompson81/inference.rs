@@ -99,6 +99,7 @@ files when the repository and GGUF metadata identify them unambiguously. The dir
 | Nemotron 3 Nano Omni (Nemotron-H Omni) | `nemotron_h_moe` (the checkpoint's safetensors shard as projector) |
 | Nemotron Nano 12B v2 VL (Nemotron-H Omni) | `nemotron_h` (projector `nemotron_v2_vl`, or the checkpoint's shard) |
 | PaddleOCR-VL (1.5, 1.6) | `paddleocr` |
+| Phi-4 Reasoning Vision | `phi3` (projector `phi4`) |
 | Qwen2-VL and Qwen2.5-VL | `qwen2vl` |
 | Qwen3-VL | `qwen3vl` |
 | Qwen3-ASR | `qwen3vl` (projector `qwen3a`) |

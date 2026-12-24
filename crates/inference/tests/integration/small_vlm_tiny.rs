@@ -16,11 +16,14 @@ use inference_models_llama::{
     janus_pro::{JanusProConfig, inputs_processor::JanusProImagePrompt},
     sarashina2_vision::{Sarashina2VisionConfig, inputs_processor::SarashinaImagePrompt},
 };
+use inference_models_phi::phi4_vision::{
+    Phi4VisionConfig, inputs_processor::Phi4VisionImagePrompt,
+};
 use inference_models_qwen::{
+    internvl::{InternVlConfig, inputs_processor::InternVlImagePrompt},
     lighton_ocr::{LightOnOcrConfig, inputs_processor::LightOnOcrImagePrompt},
     sensenova_u1::{SenseNovaU1Config, inputs_processor::SenseNovaImagePrompt},
 };
-    internvl::{InternVlConfig, inputs_processor::InternVlImagePrompt},
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_nn::media_inputs::{
     image_prompt::{ImagePrompt, PromptToken},
@@ -194,9 +197,6 @@ async fn load(dir: &Path, gguf: bool, cuda: bool, paged: bool) -> anyhow::Result
     }
 }
 
-/// Each image as its tower takes it, and the tokens that stand for it, against the published processor's.
-fn check_images(prompt: &dyn ImagePrompt, fixture: &Path, golden: &Golden) -> anyhow::Result<()> {
-    let config = ["preprocessor_config.json", "processor_config.json"]
 /// The ids of a fixture's added tokens.
 fn token_names(fixture: &Path) -> anyhow::Result<HashMap<String, u32>> {
     let read = |file: &str| -> anyhow::Result<serde_json::Value> {
@@ -215,6 +215,9 @@ fn token_names(fixture: &Path) -> anyhow::Result<HashMap<String, u32>> {
         .collect())
 }
 
+/// Each image as its tower takes it, and the tokens that stand for it, against the published processor's.
+fn check_images(prompt: &dyn ImagePrompt, fixture: &Path, golden: &Golden) -> anyhow::Result<()> {
+    let config = ["preprocessor_config.json", "processor_config.json"]
         .iter()
         .find_map(|file| std::fs::read_to_string(fixture.join(file)).ok())
         .unwrap_or_else(|| NO_PROCESSOR.to_string());
@@ -378,4 +381,32 @@ async fn cogvlm2_answers_as_published() -> anyhow::Result<()> {
     let name = "cogvlm2";
     let config = CogVlmConfig::from_json(&config(name)?)?;
     answers_as_published(name, &CogVlmImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn internvl_answers_as_published() -> anyhow::Result<()> {
+    let name = "internvl";
+    let config = InternVlConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &InternVlImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn internvl_internlm2_answers_as_published() -> anyhow::Result<()> {
+    let name = "internvl_internlm2";
+    let config = InternVlConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &InternVlImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn internvl_hf_answers_as_transformers() -> anyhow::Result<()> {
+    let name = "internvl_hf";
+    let config = InternVlConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &InternVlImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn phi4_vision_answers_as_published() -> anyhow::Result<()> {
+    let name = "phi4_vision";
+    let config = Phi4VisionConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &Phi4VisionImagePrompt::new(&config)).await
 }

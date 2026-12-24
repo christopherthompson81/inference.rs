@@ -48,6 +48,7 @@ pub mod normal_config;
 pub mod normal_registry;
 pub mod paddleocr_vl_bindings;
 pub mod parakeet_audio_bindings;
+pub mod phi4_vision_bindings;
 pub mod plamo_tokenizer;
 mod qwen2_audio_bindings;
 pub mod qwen_multimodal_bindings;
