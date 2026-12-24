@@ -331,3 +331,46 @@ not run for the first generation, and the second rests on its tiny checkpoint al
 block after theirs.
 
 **Implication**: intended, not a fault of these models.
+
+## Run 18 - 2026-12-24 16:37
+
+**Question**: does GLM-5V see images as its published code does? Until now its paths were only compared with each other.
+
+**Command**: `small_vlm_tiny_reference.py --only glm5v --remote <dir>`, then
+`cargo nextest run -p inference --test integration -E 'test(glm5v_answers)'` with no GPU visible.
+
+**Reference**: the repository publishes a processor and an SGLang plugin that puts Kimi K2.5's tower and projector on
+GLM-5.2's text model. So: its processor, Moonshot's `modeling_kimi_k25.py` for the tower and projector, and Transformers
+5.19's `GlmMoeDsaForCausalLM`. FP8 text and BF16 vision, an MTP layer, shared and full indexers, as published.
+
+**Finding**: one fault. Text and images within the limits agree to 3e-5 in the log-probabilities; an image past the
+512 patches a side may have, which is the only case that resizes, was off by 2.25. The engine resized with the `image`
+crate, the processor with Pillow, which rounds to 8 bits between its two passes. With `pil_resize_bicubic` it agrees to
+6e-5 (7e-5 from llama.cpp's converted pair). Kimi-VL and Kimi K2.5 share this code and name the same Pillow call.
+
+The references disagree in two places:
+
+- Moonshot's eager attention adds its boolean mask to the scores, so the images of a chat see one another. Its
+  FlashAttention path, SGLang and Transformers' Kimi K2.5 keep them apart, and so does the engine. The reference takes
+  that; the eager code would move the logits by 8.0.
+- llama.cpp converts the vision half as published, but the text half stops with `KeyError: 'num_hidden_layers'`: its
+  GLM MoE DSA class counts the layers before it looks into `text_config`. The fixture gives it the text config alone.
+
+**Implication**: GLM-5V's images have an outside reference. The published template refuses videos, so those have none.
+
+## Run 19 - 2026-12-24 16:48
+
+**Question**: does the GPU answer the same, paged and not?
+
+**Command**: the same test on the 3090; then the reference with the inputs and outputs of its FP8 linears rounded to BF16.
+
+**Finding**:
+
+- With an indexer that keeps 12 tokens the FP8 checkpoint was off by up to 4.5 and the converted pair by 0.28, without an
+  image too: rounding swaps which tokens a random indexer keeps. With `index_topk` past every prompt the pair is within
+  0.01, so the fixture has that; `glm_moe_dsa_tiny` covers an indexer that leaves tokens out.
+- The FP8 checkpoint is then within 0.21, paged or not. Its kernels read and write BF16, and rounding the reference's
+  linears alike moves it by 0.05 to 0.15 on the same chats. The test allows 0.25 there, under the 0.3 a mistake must
+  move; the least visible one, a bilinear position embedding, moves 0.84.
+
+**Implication**: no fault on the GPU. All 440 tests of the families that share this code pass with `cuda`.
