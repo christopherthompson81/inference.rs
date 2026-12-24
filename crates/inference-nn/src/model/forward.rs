@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 use inference_quant::QuantMethod;
 use inference_tensor::{DType, Device, DeviceLocation, Tensor};
@@ -114,6 +117,7 @@ pub enum ForwardPositions<'a> {
 struct RopeTables {
     computed: (Tensor, Tensor),
     on_device: HashMap<DeviceLocation, (Tensor, Tensor)>,
+    rows: HashMap<DeviceLocation, Tensor>,
 }
 
 pub enum ForwardMaskCache<'a> {
@@ -381,6 +385,7 @@ impl<'a> ModelForwardContext<'a> {
         self.rope_tables = Some(RopeTables {
             computed: (cos, sin),
             on_device: HashMap::new(),
+            rows: HashMap::new(),
         });
     }
 
@@ -389,13 +394,33 @@ impl<'a> ModelForwardContext<'a> {
         let Some(tables) = self.rope_tables.as_mut() else {
             inference_tensor::bail!("this forward set no RoPE tables");
         };
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            tables.on_device.entry(device.location())
-        {
+        if let Entry::Vacant(entry) = tables.on_device.entry(device.location()) {
             let (cos, sin) = &tables.computed;
             entry.insert((cos.to_device(device)?, sin.to_device(device)?));
         }
         Ok(&tables.on_device[&device.location()])
+    }
+
+    pub fn has_rope_tables(&self) -> bool {
+        self.rope_tables.is_some()
+    }
+
+    /// `0..rows` on `device`: a token's row of tables that have one for each of the step's tokens.
+    pub fn rope_table_rows(
+        &mut self,
+        device: &Device,
+        rows: usize,
+    ) -> inference_tensor::Result<Tensor> {
+        let Some(tables) = self.rope_tables.as_mut() else {
+            inference_tensor::bail!("this forward set no RoPE tables");
+        };
+        Ok(match tables.rows.entry(device.location()) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                let end = u32::try_from(rows).map_err(inference_tensor::Error::wrap)?;
+                entry.insert(Tensor::arange(0u32, end, device)?).clone()
+            }
+        })
     }
 
     /// Which of the step's tokens each layer's vision weights take.
@@ -527,7 +552,7 @@ impl<'a> ModelForwardContext<'a> {
         };
         let location = device.location();
         let key = (location, seq_len);
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.rope_positions.entry(key) {
+        if let Entry::Vacant(entry) = self.rope_positions.entry(key) {
             entry.insert(text_positions_tensor(seqlen_offsets, seq_len, device)?);
         }
         Ok(self.rope_positions.get(&key))

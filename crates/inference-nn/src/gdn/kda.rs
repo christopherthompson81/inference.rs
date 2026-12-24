@@ -21,6 +21,7 @@ pub struct KdaConfig {
     pub head_dim: usize,
     pub conv_kernel: usize,
     pub norm_eps: f64,
+    pub full_rank_forget: bool,
     pub full_rank_gate: bool,
     pub gate_lower_bound: Option<f32>,
     pub quantization_config: Option<QuantizedConfig>,
@@ -86,12 +87,26 @@ impl LowRank {
     }
 }
 
+/// The forget or the output gate's projection: LoRA-like `{name}_a_proj` and `{name}_b_proj`, or one `{name}_proj`.
 enum KdaGate {
     LowRank(LowRank),
     Full(Arc<dyn QuantMethod>),
 }
 
 impl KdaGate {
+    fn load(cfg: &KdaConfig, name: char, full_rank: bool, vb: &ShardedVarBuilder) -> Result<Self> {
+        if !full_rank {
+            return Ok(Self::LowRank(LowRank::load(cfg, name, vb)?));
+        }
+        Ok(Self::Full(ReplicatedLayer::new(
+            cfg.hidden_size,
+            cfg.width(),
+            &cfg.quantization_config,
+            false,
+            vb.pp(format!("{name}_proj")),
+        )?))
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {
             Self::LowRank(lr) => lr.forward(x),
@@ -106,7 +121,7 @@ pub struct KimiDeltaAttention {
     v_proj: Arc<dyn QuantMethod>,
     // `(3 width, 1, kernel)`: q's, k's and v's
     conv_weight: Tensor,
-    forget: LowRank,
+    forget: KdaGate,
     gate: KdaGate,
     b_proj: Arc<dyn QuantMethod>,
     dt_bias: Tensor,
@@ -163,19 +178,14 @@ impl KimiDeltaAttention {
         } else {
             vb.clone()
         };
-        let gate = if cfg.full_rank_gate {
-            KdaGate::Full(ReplicatedLayer::new(h, width, q, false, vb.pp("g_proj"))?)
-        } else {
-            KdaGate::LowRank(LowRank::load(cfg, 'g', &vb)?)
-        };
         let f32 = |t: Tensor| t.to_dtype(DType::F32);
         Ok(Self {
             q_proj: proj("q_proj")?,
             k_proj: proj("k_proj")?,
             v_proj: proj("v_proj")?,
             conv_weight,
-            forget: LowRank::load(cfg, 'f', &forget_vb)?,
-            gate,
+            forget: KdaGate::load(cfg, 'f', cfg.full_rank_forget, &forget_vb)?,
+            gate: KdaGate::load(cfg, 'g', cfg.full_rank_gate, &vb)?,
             b_proj: ReplicatedLayer::new(h, cfg.heads, q, false, vb.pp("b_proj"))?,
             dt_bias: f32(forget_vb.get(width, "dt_bias")?)?,
             a_log: f32(forget_vb.get_unchecked("A_log")?.flatten_all()?)?,

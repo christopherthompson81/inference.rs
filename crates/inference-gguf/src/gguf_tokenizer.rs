@@ -114,6 +114,8 @@ const GGML_TOKEN_TYPE_BYTE: i32 = 6;
 // Matched whole but decoded as text, as transformers and llama.cpp do (Ernie's digits, Qwen's think and tool tags)
 const GGML_TOKEN_TYPE_USER_DEFINED: i32 = 4;
 // llama.cpp makes Gemma 4's channel and tool markers user-defined for its chat parser; transformers keeps them special
+/// Gemma 4's pipeline, over a vocabulary of its own.
+const SARVAM_PRE_TOKENIZER: &str = "sarvam-moe";
 const GEMMA4_TOKENIZER_MODEL: &str = "gemma4";
 // mmBERT's Gemma-style SentencePiece vocabulary, which llama.cpp's converter writes as `gpt2` BPE
 const MMBERT_PRE_TOKENIZER: &str = "mmbert";
@@ -335,12 +337,16 @@ pub fn convert_gguf_metadata_to_hf_tokenizer(
         token_types.extend(v);
     }
 
-    let props = PropsGGUF::try_from(metadata)?;
+    let mut props = PropsGGUF::try_from(metadata)?;
+    if props.pre.as_deref() == Some(SARVAM_PRE_TOKENIZER) {
+        restore_escaped_spaces(&mut props.tokens);
+    }
 
     let (mut tokenizer, kind) = match props.model.as_str() {
         "llama" | "gemma" => spm_bpe_tokenizer(&props)?,
         "replit" => unigram_tokenizer(&props)?,
         "gemma4" => gemma4_tokenizer(&props)?,
+        "gpt2" if props.pre.as_deref() == Some(SARVAM_PRE_TOKENIZER) => gemma4_tokenizer(&props)?,
         "gpt2" if props.pre.as_deref() == Some(MMBERT_PRE_TOKENIZER) => {
             mmbert_tokenizer(&props, &token_types)?
         }
@@ -425,6 +431,15 @@ pub fn convert_gguf_metadata_to_hf_tokenizer(
         unk: props.unk.map(|u| props.tokens[u as usize].clone()),
         tokenizer,
     })
+}
+
+/// llama.cpp's converter writes the added tokens that are runs of `\u{2581}` as spaces, and leaves their merges alone.
+fn restore_escaped_spaces(tokens: &mut [String]) {
+    for token in tokens {
+        if token.contains(' ') {
+            *token = token.replace(' ', SENTENCEPIECE_UNDERLINE);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -753,7 +768,7 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             normalize_nfc: true,
         },
         // LLaDA's vocabulary hashes to Ling's; the tokenizer.json normalizes NFC, llama.cpp does not
-        "bailingmoe" | "llada-moe" => BpePreTokenizerSpec {
+        "bailingmoe" | "bailingmoe2" | "llada-moe" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Qwen2,
             regexes: &[BAILING_MOE_REGEX],
             ignore_merges: false,
@@ -1435,8 +1450,8 @@ mod tests {
     use super::{
         AddedTokenKind, BpePreTokenizerKind, GGML_TOKEN_TYPE_BYTE, GGML_TOKEN_TYPE_CONTROL,
         GGML_TOKEN_TYPE_NORMAL, GGML_TOKEN_TYPE_USER_DEFINED, MMBERT_PRE_TOKENIZER, PropsGGUF,
-        SENTENCEPIECE_UNDERLINE, added_token_kind, bpe_pre_tokenizer_spec, bpe_tokenizer,
-        convert_gguf_metadata_to_hf_tokenizer, gemma4_tokenizer, mmbert_tokenizer,
+        SARVAM_PRE_TOKENIZER, SENTENCEPIECE_UNDERLINE, added_token_kind, bpe_pre_tokenizer_spec,
+        bpe_tokenizer, convert_gguf_metadata_to_hf_tokenizer, gemma4_tokenizer, mmbert_tokenizer,
         spm_bpe_tokenizer, validate_external_gguf_tokenizer,
     };
     use anyhow::Result;
@@ -1804,6 +1819,45 @@ mod tests {
         Ok(())
     }
 
+    // Sarvam-30B: Gemma 4's pipeline under GPT-2's name, its added runs of escaped spaces written as spaces
+    #[test]
+    fn sarvam_merges_find_the_runs_of_spaces_the_converter_unescaped() -> Result<()> {
+        let mut props = gemma4_props(false, false);
+        props.tokens.push("  ".to_string());
+        let merges = props.merges.iter().flatten().cloned();
+        let merges = merges.chain(["\u{2581} \u{2581}".to_string()]);
+        let string = |value: &str| Value::String(value.to_string());
+        let mut token_types = vec![1; props.tokens.len()];
+        token_types[props.tokens.len() - 1] = GGML_TOKEN_TYPE_USER_DEFINED;
+        let values = HashMap::from(
+            [
+                ("model", string("gpt2")),
+                ("pre", string(SARVAM_PRE_TOKENIZER)),
+                (
+                    "tokens",
+                    Value::Array(props.tokens.iter().map(|token| string(token)).collect()),
+                ),
+                (
+                    "merges",
+                    Value::Array(merges.map(|merge| string(&merge)).collect()),
+                ),
+                (
+                    "token_type",
+                    Value::Array(token_types.into_iter().map(Value::I32).collect()),
+                ),
+                ("eos_token_id", Value::U32(1)),
+                ("unknown_token_id", Value::U32(3)),
+            ]
+            .map(|(key, value)| (format!("tokenizer.ggml.{key}"), value)),
+        );
+        let tokenizer = convert_gguf_metadata_to_hf_tokenizer(&values)?.tokenizer;
+        let encoding = tokenizer
+            .encode_fast("hello  hello", false)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(encoding.get_ids(), [15, 25, 15]);
+        Ok(())
+    }
+
     #[test]
     fn gemma4_pipeline_matches_reference_shape_and_roundtrips() -> Result<()> {
         let (tokenizer, _) = gemma4_tokenizer(&gemma4_props(false, false))?;
@@ -1995,6 +2049,7 @@ mod tests {
             ("qwen35", BpePreTokenizerKind::Qwen2, false, true, 1),
             ("qwen4", BpePreTokenizerKind::Qwen2, true, false, 1),
             ("bailingmoe", BpePreTokenizerKind::Qwen2, false, true, 1),
+            ("bailingmoe2", BpePreTokenizerKind::Qwen2, false, true, 1),
             ("llada-moe", BpePreTokenizerKind::Qwen2, false, true, 1),
             ("gpt-2", BpePreTokenizerKind::Gpt2, false, false, 1),
             ("phi-2", BpePreTokenizerKind::Gpt2, false, false, 1),

@@ -380,6 +380,13 @@ impl MergerNames {
         fc2: "mlp.2",
     };
 
+    /// The projections apart from the norm, in a module of their own.
+    const APART: Self = Self {
+        norm: "norm",
+        fc1: "0",
+        fc2: "2",
+    };
+
     fn detect(vb: &ShardedVarBuilder) -> Self {
         // a made-up checkpoint has every name: Omni only where the standard ones are missing
         if vb.contains_tensor("ln_q.weight") && !vb.contains_tensor("norm.weight") {
@@ -401,9 +408,23 @@ struct PatchMerger {
 }
 
 impl PatchMerger {
-    fn new(cfg: &VisionConfig, use_postshuffle_norm: bool, vb: ShardedVarBuilder) -> Result<Self> {
-        let names = MergerNames::detect(&vb);
+    /// `projector` holds the projections of a merger that is a norm alone; between them they are as wide as after.
+    fn new(
+        cfg: &VisionConfig,
+        use_postshuffle_norm: bool,
+        vb: ShardedVarBuilder,
+        projector: Option<ShardedVarBuilder>,
+    ) -> Result<Self> {
+        let names = match projector {
+            Some(_) => MergerNames::APART,
+            None => MergerNames::detect(&vb),
+        };
         let merged_hidden_size = cfg.hidden_size * cfg.spatial_merge_size.pow(2);
+        let hidden = match projector {
+            Some(_) => cfg.out_hidden_size,
+            None => merged_hidden_size,
+        };
+        let projections = projector.unwrap_or_else(|| vb.clone());
         let norm_dim = if use_postshuffle_norm {
             merged_hidden_size
         } else {
@@ -418,8 +439,8 @@ impl PatchMerger {
             use_postshuffle_norm,
             spatial_merge_unit: cfg.spatial_merge_size.pow(2),
             merged_hidden_size,
-            fc1: layers::linear(merged_hidden_size, merged_hidden_size, vb.pp(names.fc1))?,
-            fc2: layers::linear(merged_hidden_size, cfg.out_hidden_size, vb.pp(names.fc2))?,
+            fc1: layers::linear(merged_hidden_size, hidden, projections.pp(names.fc1))?,
+            fc2: layers::linear(hidden, cfg.out_hidden_size, projections.pp(names.fc2))?,
             names,
         })
     }
@@ -453,9 +474,13 @@ impl PatchMerger {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         uvb.pp(self.names.norm).add(&self.norm);
+        self.add_projections(&uvb);
+        uvb.to_safetensors()
+    }
+
+    fn add_projections(&self, uvb: &UnVarBuilder) {
         uvb.pp(self.names.fc1).add(&self.fc1);
         uvb.pp(self.names.fc2).add(&self.fc2);
-        uvb.to_safetensors()
     }
 }
 
@@ -489,6 +514,7 @@ pub struct Qwen3VLVisionModel {
     pos_embed: Embedding,
     blocks: Vec<VisionBlock>,
     merger: PatchMerger,
+    merger_is_apart: bool,
     deepstack_mergers: Vec<PatchMerger>,
     deepstack_prefix: &'static str,
     deepstack_lookup: Vec<Option<usize>>,
@@ -512,6 +538,23 @@ pub fn compute_dtype(device: &Device, dtype: DType) -> DType {
 
 impl Qwen3VLVisionModel {
     pub fn new(cfg: &VisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
+        Self::load(cfg, vb, None)
+    }
+
+    /// The tower of a checkpoint whose merger under `vb` is a norm alone, with its projections under `projector`.
+    pub fn with_projector(
+        cfg: &VisionConfig,
+        vb: ShardedVarBuilder,
+        projector: ShardedVarBuilder,
+    ) -> Result<Self> {
+        Self::load(cfg, vb, Some(projector))
+    }
+
+    fn load(
+        cfg: &VisionConfig,
+        vb: ShardedVarBuilder,
+        projector: Option<ShardedVarBuilder>,
+    ) -> Result<Self> {
         let output_dtype = vb.dtype();
         let computes = compute_dtype(vb.device(), output_dtype);
         let vb = vb.set_dtype(computes);
@@ -529,7 +572,9 @@ impl Qwen3VLVisionModel {
             blocks.push(VisionBlock::new(cfg, vb.pp(format!("blocks.{i}")))?);
         }
 
-        let merger = PatchMerger::new(cfg, false, vb.pp("merger"))?;
+        let merger_is_apart = projector.is_some();
+        let projector = projector.map(|projector| projector.set_dtype(computes));
+        let merger = PatchMerger::new(cfg, false, vb.pp("merger"), projector)?;
         let deepstack_prefix = if !vb.contains_tensor("deepstack_merger_list.0.norm.weight")
             && (vb.contains_tensor("merger_list.0.ln_q.weight")
                 || vb.contains_tensor("merger_list.0.norm.weight"))
@@ -542,7 +587,9 @@ impl Qwen3VLVisionModel {
             .deepstack_visual_indexes
             .iter()
             .enumerate()
-            .map(|(i, _)| PatchMerger::new(cfg, true, vb.pp(format!("{deepstack_prefix}.{i}"))))
+            .map(|(i, _)| {
+                PatchMerger::new(cfg, true, vb.pp(format!("{deepstack_prefix}.{i}")), None)
+            })
             .collect::<Result<Vec<_>>>()?;
 
         let mut deepstack_lookup = vec![None; cfg.depth];
@@ -568,6 +615,7 @@ impl Qwen3VLVisionModel {
             pos_embed,
             blocks,
             merger,
+            merger_is_apart,
             deepstack_mergers,
             deepstack_prefix,
             deepstack_lookup,
@@ -799,11 +847,20 @@ impl Qwen3VLVisionModel {
         Ok((hidden_states, deepstack_features))
     }
 
+    pub fn device(&self) -> &Device {
+        self.pos_embed.embeddings().device()
+    }
+
     pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         let uvb_visual = uvb.pp("model").pp("visual");
         self.fill_residual_tensors(&uvb_visual);
         uvb.to_safetensors()
+    }
+
+    /// Writes the projections of a tower loaded [`Self::with_projector`] under `uvb`.
+    pub fn fill_projector_residual_tensors(&self, uvb: &UnVarBuilder) {
+        self.merger.add_projections(uvb);
     }
 
     /// Writes the vision tower's residual tensors under `uvb_visual`.
@@ -818,9 +875,12 @@ impl Qwen3VLVisionModel {
             uvb_blocks.pp(i).extend(block.residual_tensors());
         }
 
-        uvb_visual
-            .pp("merger")
-            .extend(self.merger.residual_tensors());
+        let uvb_merger = uvb_visual.pp("merger");
+        if self.merger_is_apart {
+            uvb_merger.pp(self.merger.names.norm).add(&self.merger.norm);
+        } else {
+            uvb_merger.extend(self.merger.residual_tensors());
+        }
 
         let uvb_deepstack = uvb_visual.pp(self.deepstack_prefix);
         for (i, merger) in self.deepstack_mergers.iter().enumerate() {

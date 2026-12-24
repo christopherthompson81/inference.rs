@@ -172,7 +172,8 @@ impl Mistral4Config {
                 },
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
                 latent_hidden_size: None,
-                expert_act: None,
+                selection_bias: crate::moe::CORRECTION_BIAS,
+                layer_acts: Vec::new(),
             }),
             window: None,
             windowed: None,
@@ -195,6 +196,7 @@ impl Mistral4Config {
                 rescaled_latents: false,
                 rope_key_norm: false,
                 attention_temperature: self.attention_temperature(),
+                o_proj_name: crate::deepseek_family::O_PROJ,
                 label: "Mistral 4",
             },
         }

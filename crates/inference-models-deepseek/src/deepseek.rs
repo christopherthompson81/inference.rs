@@ -245,7 +245,8 @@ impl DeepSeekConfig {
                 router: self.router_config(version),
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
                 latent_hidden_size: None,
-                expert_act: None,
+                selection_bias: crate::moe::CORRECTION_BIAS,
+                layer_acts: Vec::new(),
             }),
             window: None,
             windowed: None,
@@ -268,6 +269,7 @@ impl DeepSeekConfig {
                 rescaled_latents: false,
                 rope_key_norm: false,
                 attention_temperature: None,
+                o_proj_name: crate::deepseek_family::O_PROJ,
                 label: "DeepSeek",
             },
         }
@@ -284,7 +286,13 @@ mod tests {
     fn residual_names(correction_bias: Option<Tensor>) -> Result<Vec<String>> {
         let weight = Tensor::zeros((2, 4), DType::F32, &Device::Cpu)?;
         let uvb = UnVarBuilder::new().pp("model.layers.0.mlp.gate");
-        add_moe_gate_residual_tensors(&uvb, &weight, correction_bias.as_ref());
+        add_moe_gate_residual_tensors(
+            &uvb,
+            &weight,
+            correction_bias
+                .as_ref()
+                .map(|bias| (crate::moe::CORRECTION_BIAS, bias)),
+        );
         let mut names = uvb
             .to_safetensors()
             .into_iter()

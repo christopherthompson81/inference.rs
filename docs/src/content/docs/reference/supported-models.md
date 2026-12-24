@@ -39,6 +39,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Gemma2ForCausalLM` | Gemma 2 | <details><summary><code>google/gemma-2-9b-it</code></summary><code>inference run -m google/gemma-2-9b-it</code></details> |
 | `Starcoder2ForCausalLM` | Starcoder2 | <details><summary><code>bigcode/starcoder2-7b</code></summary><code>inference run -m bigcode/starcoder2-7b</code></details> |
 | `PhiMoEForCausalLM` | Phi-3.5-MoE | <details><summary><code>microsoft/Phi-3.5-MoE-instruct</code></summary><code>inference run -m microsoft/Phi-3.5-MoE-instruct</code></details> |
+| `BailingMoeV3ForCausalLM` | Ling 3.0 | <details><summary><code>inclusionAI/Ling-3.0-tiny</code></summary><code>inference run -m inclusionAI/Ling-3.0-tiny</code></details> |
 | `DeepseekV2ForCausalLM` | DeepSeek-V2 | <details><summary><code>deepseek-ai/DeepSeek-V2-Chat</code></summary><code>inference run -m deepseek-ai/DeepSeek-V2-Chat</code></details> |
 | `DeepseekV3ForCausalLM` | DeepSeek-V3, DeepSeek-R1 | <details><summary><code>deepseek-ai/DeepSeek-V3</code> (V3), <code>deepseek-ai/DeepSeek-R1</code> (R1)</summary><code>inference run -m deepseek-ai/DeepSeek-V3</code><br><code>inference run -m deepseek-ai/DeepSeek-R1</code></details> |
 | `DeepseekV32ForCausalLM` | DeepSeek-V3.2 | <details><summary><code>deepseek-ai/DeepSeek-V3.2-Exp</code></summary><code>inference run -m deepseek-ai/DeepSeek-V3.2-Exp</code></details> |
@@ -100,9 +101,10 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Cohere2MoeForCausalLM` | Cohere2 MoE, North-Mini-Code, Command A Plus | <details><summary><code>CohereLabs/North-Mini-Code-1.0</code> (North-Mini-Code), <code>CohereLabs/command-a-plus-05-2026-bf16</code> (Command A Plus)</summary><code>inference run -m CohereLabs/North-Mini-Code-1.0</code><br><code>inference run -m CohereLabs/command-a-plus-05-2026-bf16</code></details> |
 | `SeedOssForCausalLM` | Seed-OSS | <details><summary><code>ByteDance-Seed/Seed-OSS-36B-Instruct</code></summary><code>inference run -m ByteDance-Seed/Seed-OSS-36B-Instruct</code></details> |
 | `BailingMoeForCausalLM` | Ling 1.x | <details><summary><code>inclusionAI/Ling-lite-1.5</code></summary><code>inference run -m inclusionAI/Ling-lite-1.5</code></details> |
-| `BailingMoeV2ForCausalLM` | Ling 2.0 | <details><summary><code>inclusionAI/Ling-flash-2.0</code></summary><code>inference run -m inclusionAI/Ling-flash-2.0</code></details> |
+| `BailingMoeV2ForCausalLM` | Ling 2.0 | <details><summary><code>inclusionAI/Ling-mini-2.0</code></summary><code>inference run -m inclusionAI/Ling-mini-2.0</code></details> |
 | `SarvamMoEForCausalLM` | Sarvam MoE | <details><summary><code>sarvamai/sarvam-30b</code></summary><code>inference run -m sarvamai/sarvam-30b</code></details> |
 | `Step3p5ForCausalLM` | Step-3.5-Flash | <details><summary><code>stepfun-ai/Step-3.5-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.5-Flash</code></details> |
+| `SarvamMLAForCausalLM` | Sarvam MLA | <details><summary><code>sarvamai/sarvam-105b</code></summary><code>inference run -m sarvamai/sarvam-105b</code></details> |
 | `InternLM2ForCausalLM` | InternLM 2, InternLM 2.5 | <details><summary><code>internlm/internlm2_5-7b-chat</code></summary><code>inference run -m internlm/internlm2_5-7b-chat</code></details> |
 | `InternLM3ForCausalLM` | InternLM 3 | <details><summary><code>internlm/internlm3-8b-instruct</code></summary><code>inference run -m internlm/internlm3-8b-instruct</code></details> |
 | `LLaDAModelLM` | LLaDA | <details><summary><code>GSAI-ML/LLaDA-8B-Instruct</code></summary><code>inference run -m GSAI-ML/LLaDA-8B-Instruct</code></details> |
@@ -138,6 +140,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `InternVLChatModel` | InternVL 2.5, InternVL 3, InternVL 3.5 | <details><summary><code>OpenGVLab/InternVL3_5-8B</code></summary><code>inference run -m OpenGVLab/InternVL3_5-8B</code></details> |
 | `LlavaNextForConditionalGeneration` | LLaVA-NeXT | <details><summary><code>llava-hf/llava-v1.6-mistral-7b-hf</code></summary><code>inference run -m llava-hf/llava-v1.6-mistral-7b-hf</code></details> |
 | `LlavaForConditionalGeneration` | LLaVA 1.5 | <details><summary><code>llava-hf/llava-1.5-7b-hf</code></summary><code>inference run -m llava-hf/llava-1.5-7b-hf</code></details> |
+| `BailingMoeV3VLForConditionalGeneration` | Ling 3.0 VL | <details><summary><code>inclusionAI/Ling-3.0-flash-VL</code></summary><code>inference run -m inclusionAI/Ling-3.0-flash-VL</code></details> |
 | `DeepseekOCRForCausalLM` | DeepSeek-OCR, DeepSeek-OCR-2, Unlimited-OCR | <details><summary><code>deepseek-ai/DeepSeek-OCR</code> (DeepSeek-OCR), <code>deepseek-ai/DeepSeek-OCR-2</code> (DeepSeek-OCR-2), <code>baidu/Unlimited-OCR</code> (Unlimited-OCR)</summary><code>inference run -m deepseek-ai/DeepSeek-OCR</code><br><code>inference run -m deepseek-ai/DeepSeek-OCR-2</code><br><code>inference run -m baidu/Unlimited-OCR</code></details> |
 | `Granite4VisionForConditionalGeneration` | Granite 4 Vision | <details><summary><code>ibm-granite/granite-vision-4.1-4b</code></summary><code>inference run -m ibm-granite/granite-vision-4.1-4b</code></details> |
 | `Nemotron3_5TranscribeForConditionalGeneration` | Nemotron 3.5 Transcribe | <details><summary><code>nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B</code></summary><code>inference run -m nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B</code></details> |

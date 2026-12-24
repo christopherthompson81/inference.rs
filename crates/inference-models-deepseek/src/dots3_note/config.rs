@@ -149,6 +149,7 @@ impl Dots3NoteConfig {
             rescaled_latents: self.apply_mla_qkv_lora_rescale,
             rope_key_norm: true,
             attention_temperature: None,
+            o_proj_name: crate::deepseek_family::O_PROJ,
             label: "dots3-note",
         }
     }
@@ -189,7 +190,8 @@ impl Dots3NoteConfig {
                 },
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
                 latent_hidden_size: None,
-                expert_act: None,
+                selection_bias: crate::moe::CORRECTION_BIAS,
+                layer_acts: Vec::new(),
             }),
             attn: self.attention(false),
             window: None,

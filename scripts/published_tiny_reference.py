@@ -85,13 +85,15 @@ def greedy(model, prompt, steps=DECODE_STEPS):
     return tokens[:steps], rows
 
 
-def remote_model(checkpoint, config=None):
+def remote_model(checkpoint, config=None, **overrides):
     """Built directly: `from_pretrained` starts on the meta device, where transformers 4 code loses its RoPE buffers."""
     from safetensors.torch import load_file
     from transformers import AutoConfig
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
     config = config or AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
+    for name, value in overrides.items():
+        setattr(config, name, value)
     model_class = get_class_from_dynamic_module(config.auto_map["AutoModelForCausalLM"], checkpoint)
     weights = {}
     for file in sorted(checkpoint.glob("*.safetensors")):
@@ -104,10 +106,11 @@ def remote_model(checkpoint, config=None):
         model_class._tied_weights_keys = {"lm_head.weight": embedding}
         weights["lm_head.weight"] = weights[embedding]
     model = model_class(config)
-    # Python code leaves the MTP layers after the stack to the serving engines
+    # most Python code leaves the MTP layers after the stack to the serving engines
+    built = model.state_dict()
     mtp = range(config.num_hidden_layers, config.num_hidden_layers + getattr(config, "num_nextn_predict_layers", 0))
     weights = {name: weight for name, weight in weights.items()
-               if not name.startswith(tuple(f"model.layers.{layer}." for layer in mtp))}
+               if name in built or not name.startswith(tuple(f"model.layers.{layer}." for layer in mtp))}
     model.load_state_dict(weights, strict=True)
     return model.float().eval()
 
@@ -477,15 +480,16 @@ def nanbeige_weights(c):
     return llama_weights(c, mlp=("gate_proj", "up_proj", "down_proj"))
 
 
-def legacy_cache_model(checkpoint):
+def legacy_cache_model(checkpoint, **overrides):
     from transformers import DynamicCache
 
     # what transformers 5 dropped: no cache starts an empty one, which stays a cache
     DynamicCache.from_legacy_cache = classmethod(lambda cls, _: cls())
     DynamicCache.to_legacy_cache = lambda self: self
-    DynamicCache.get_max_length = lambda self: None
+    DynamicCache.get_max_length = lambda self, *_: None
+    DynamicCache.get_usable_length = lambda self, *_: self.get_seq_length()
     restore_default_rope_init()
-    return remote_model(checkpoint)
+    return remote_model(checkpoint, **overrides)
 
 
 INTERNLM2 = IDS | {
@@ -562,6 +566,10 @@ def minicpm_model(checkpoint):
     import transformers.utils.import_utils
     from transformers import DynamicCache
 
+    from transformers import PreTrainedConfig
+
+    validate = PreTrainedConfig.validate_rope
+    PreTrainedConfig.validate_rope = lambda self, ignore_keys=None: validate(self)
     transformers.utils.import_utils.is_torch_fx_available = lambda: False
     DynamicCache.get_usable_length = lambda self, _, layer=0: self.get_seq_length(layer)
     model = legacy_cache_model(checkpoint)
@@ -1662,6 +1670,280 @@ def hy4_model(checkpoint):
     return model.eval()
 
 
+def bailing_auto_map(version, model):
+    config = f"configuration_bailing_moe{version.lower()}.BailingMoe{version[1:]}Config"
+    code = f"modeling_bailing_moe{version.lower()}.BailingMoe{version[1:]}"
+    return {"AutoConfig": config, "AutoModel": f"{code}Model", "AutoModelForCausalLM": f"{code}{model}"}
+
+
+BAILING = IDS | {
+    "attention_dropout": 0.0, "embedding_dropout": 0.0, "hidden_act": "silu", "hidden_size": HIDDEN,
+    "initializer_range": 0.006, "max_position_embeddings": 512, "norm_topk_prob": True, "output_dropout": 0.0,
+    "rope_scaling": None, "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_bias": False,
+    "use_cache": True, "use_qkv_bias": False,
+}
+# the first Ling divides the logits' weights by the norm of each column, Ling 1.5 does not
+LING = BAILING | {
+    "architectures": ["BailingMoeForCausalLM"], "auto_map": bailing_auto_map("", "ForCausalLM"),
+    "first_k_dense_replace": 0, "intermediate_size": 96, "model_type": "bailing_moe", "moe_intermediate_size": 16,
+    "norm_head": True, "norm_softmax": False, "num_attention_heads": 4, "num_experts": 8, "num_experts_per_tok": 3,
+    "num_hidden_layers": 2, "num_key_value_heads": 2, "num_shared_experts": 2, "output_router_logits": False,
+    "pretraining_tp": 1, "rms_norm_eps": 1e-06, "rope_theta": 10000,
+}
+LING2 = BAILING | {
+    "architectures": ["BailingMoeV2ForCausalLM"], "auto_map": bailing_auto_map("_V2", "ForCausalLM"),
+    "first_k_dense_replace": 1, "head_dim": 16, "intermediate_size": 96, "model_type": "bailing_moe",
+    "moe_intermediate_size": 16, "moe_router_enable_expert_bias": True, "moe_shared_expert_intermediate_size": 16,
+    "n_group": 4, "num_attention_heads": 2, "num_experts": 16, "num_experts_per_tok": 4, "num_hidden_layers": 3,
+    "num_key_value_heads": 1, "num_shared_experts": 1, "partial_rotary_factor": 0.5, "rms_norm_eps": 1e-06,
+    "rope_theta": 10000, "routed_scaling_factor": 2.5, "router_dtype": "fp32", "score_function": "sigmoid",
+    "topk_group": 2, "use_qk_norm": True, "use_rmsnorm": True,
+}
+# `router_numerics` is the code's own switch to f32 routing; it follows vLLM's rounding otherwise
+SARVAM = {name: value for name, value in LING2.items() if name not in ["partial_rotary_factor", "torch_dtype"]} | {
+    "architectures": ["SarvamMoEForCausalLM"], "attn_implementation": None, "dtype": "float32",
+    "auto_map": {"AutoConfig": "configuration_sarvam_moe.SarvamMoEConfig",
+                 "AutoModel": "modeling_sarvam_moe.SarvamMoEModel",
+                 "AutoModelForCausalLM": "modeling_sarvam_moe.SarvamMoEForCausalLM"},
+    "head_dim": 8, "max_window_layers": 3, "model_type": "sarvam_moe", "unk_token_id": 2, "n_group": 1, "num_experts": 8, "num_attention_heads": 4,
+    "output_router_logits": False, "router_numerics": "fp32", "topk_group": 1,
+}
+
+
+def bailing_moe_weights(c, p, layer):
+    hidden, experts = c["hidden_size"], c["num_experts"]
+    if layer < c["first_k_dense_replace"]:
+        return gated_mlp(f"{p}.mlp", hidden, c["intermediate_size"])
+    tensors = linears(f"{p}.mlp", {"gate": (experts, hidden)}, std=0.5)
+    if c.get("moe_router_enable_expert_bias"):
+        tensors[f"{p}.mlp.gate.expert_bias"] = 0.5 + rand(experts, std=0.3).float()
+    # wide enough for the clamps of the layers that have them
+    std = 0.6 if c.get("expert_swiglu_limit_list") else 0.3
+    for e in range(experts):
+        tensors |= gated_mlp(f"{p}.mlp.experts.{e}", hidden, c["moe_intermediate_size"], std=std)
+    shared = c.get("moe_shared_expert_intermediate_size", c["moe_intermediate_size"]) * c["num_shared_experts"]
+    return tensors | gated_mlp(f"{p}.mlp.shared_experts", hidden, shared, std=std)
+
+
+def bailing_weights(c):
+    hidden, heads, kv = c["hidden_size"], c["num_attention_heads"], c["num_key_value_heads"]
+    head, tensors = c.get("head_dim") or hidden // heads, model_ends(c, "word_embeddings")
+    if c.get("norm_head"):
+        # published columns differ in length; divided by it, small logits come out
+        tensors["lm_head.weight"] *= torch.linspace(0.5, 2.0, hidden).to(BF16)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        tensors |= norms(p, hidden, PRE_NORMS) | bailing_moe_weights(c, p, layer)
+        tensors |= linears(f"{p}.attention", {"query_key_value": ((heads + 2 * kv) * head, hidden),
+                                              "dense": (hidden, heads * head)}, std=0.3)
+        if c.get("use_qk_norm"):
+            tensors |= {f"{p}.attention.{n}_layernorm.weight": norm(head, BF16) for n in ["query", "key"]}
+    return {name: t.float() if c.get("dtype") == "float32" else t for name, t in tensors.items()}
+
+
+def bailing_model(checkpoint, **overrides):
+    import transformers.utils
+    import transformers.utils.import_utils
+
+    from transformers import AutoTokenizer, PreTrainedConfig
+
+    # its import checks every config class, and refuses the validator below
+    assert AutoTokenizer
+
+    validate = PreTrainedConfig.validate_rope
+    PreTrainedConfig.validate_rope = lambda self, ignore_keys=None: validate(self)
+    transformers.utils.import_utils.is_torch_fx_available = lambda: False
+    transformers.utils.LossKwargs = transformers.utils.TransformersKwargs
+    # transformers 5 fills a null one in
+    rope_scaling = json.loads((checkpoint / "config.json").read_text())["rope_scaling"]
+    return legacy_cache_model(checkpoint, rope_scaling=rope_scaling, **overrides)
+
+
+# 128 wide heads as published are beyond a tiny file; the CUDA kernels take 64 too
+LING3 = BAILING | {
+    "architectures": ["BailingMoeV3ForCausalLM"], "auto_map": bailing_auto_map("_V3", "ForCausalLM"),
+    "expert_swiglu_limit_list": None, "first_k_dense_replace": 1,
+    "gated_attention_proj_granularity_type": "head_wise", "group_norm_size": 1, "head_dim": 64,
+    "intermediate_size": 96, "kda_lower_bound": -5, "kda_safe_gate": True, "kv_lora_rank": 512, "layer_group_size": 2,
+    "linear_silu": True, "max_window_layers": 20, "model_type": "bailing_hybrid", "moe_intermediate_size": 16,
+    "moe_router_enable_expert_bias": True, "moe_shared_expert_intermediate_size": 16, "mtp_loss_scaling_factor": 0,
+    "mtp_use_kda": False, "n_group": 4, "no_kda_lora": True, "num_attention_heads": 2, "num_experts": 16,
+    "num_experts_per_tok": 4, "num_hidden_layers": 4, "num_key_value_heads": 2, "num_kv_heads_for_linear_attn": 0,
+    "num_nextn_predict_layers": 0, "num_shared_experts": 1, "output_router_logits": False,
+    "partial_rotary_factor": 0.5, "q_lora_rank": 16, "qk_head_dim": 80, "qk_nope_head_dim": 16, "qk_rope_head_dim": 64,
+    "rms_norm_eps": 1e-06, "rope_interleave": True, "rope_theta": 10000, "rotary_dim": 64,
+    "routed_scaling_factor": 2.5, "router_dtype": "fp32", "scale_router_input": False, "score_function": "sigmoid",
+    "scoring_func": "sigmoid", "seq_aux": True, "share_expert_swiglu_limit_list": None, "short_conv_kernel_size": 4,
+    "topk_group": 2, "topk_method": "noaux_tc", "up_proj_norm": False, "use_kda_lora": False, "use_mla_nope": False,
+    "use_nGPT": False, "use_qk_norm": True, "v_head_dim": 16, "value_norm": False,
+}
+# the larger ones: a query projection of full rank, GLUs clamped on the last layers, and a layer to draft with
+LING3_FLASH = LING3 | {
+    "expert_swiglu_limit_list": [0, 0, 0, 0.5, 0.5, 0.5, 0.5], "first_k_dense_replace": 2, "kv_lora_rank": 16,
+    "layer_group_size": 3, "num_hidden_layers": 6, "num_nextn_predict_layers": 1, "q_lora_rank": None,
+    "qk_head_dim": 32, "qk_rope_head_dim": 16, "rotary_dim": 16,
+    "share_expert_swiglu_limit_list": [0, 0, 0.75, 0.75, 0.75, 0.75, 0.75],
+}
+
+
+def ling3_mla(c, p):
+    hidden, heads, kv_rank = c["hidden_size"], c["num_attention_heads"], c["kv_lora_rank"]
+    plain, rotary, value = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
+    query, out, rank = heads * (plain + rotary), heads * value, c["q_lora_rank"]
+    q = {"q_a_proj": (rank, hidden), "q_b_proj": (query, rank)} if rank else {"q_proj": (query, hidden)}
+    tensors = linears(p, q | {"kv_a_proj_with_mqa": (kv_rank + rotary, hidden), "dense": (hidden, out)}, std=0.3)
+    tensors |= linears(p, {"kv_b_proj": (heads * (plain + value), kv_rank)}, std=2.0 / kv_rank**0.5)
+    tensors |= linears(p, {"g_proj": (heads, hidden)}, std=0.5)
+    tensors[f"{p}.kv_a_layernorm.weight"] = norm(kv_rank, BF16)
+    return tensors | ({f"{p}.q_a_layernorm.weight": norm(rank, BF16)} if rank else {})
+
+
+def ling3_kda(c, p):
+    hidden, heads = c["hidden_size"], c["num_attention_heads"]
+    width = heads * c["head_dim"]
+    tensors = linears(p, {f"{n}_proj": (width, hidden) for n in "qkvfg"}, std=0.3)
+    tensors |= {f"{p}.{n}_conv1d.weight": rand(width, 1, c["short_conv_kernel_size"], std=0.5) for n in "qkv"}
+    # decays from most of the state kept to most of it gone
+    return tensors | linears(p, {"o_proj": (hidden, width), "b_proj": (heads, hidden)}, std=0.3) | {
+        f"{p}.A_log": rand(heads, std=0.3).float(), f"{p}.dt_bias": rand(width, std=1.0).float() - 2,
+        f"{p}.o_norm.weight": norm(c["head_dim"], BF16),
+    }
+
+
+def ling3_weights(c):
+    hidden, layers, tensors = c["hidden_size"], c["num_hidden_layers"], model_ends(c, "word_embeddings")
+    for layer in range(layers + c["num_nextn_predict_layers"]):
+        p, drafts = f"model.layers.{layer}", layer >= layers
+        full = drafts or (layer + 1) % c["layer_group_size"] == 0
+        tensors |= norms(p, hidden, PRE_NORMS) | bailing_moe_weights(c, p, layer)
+        tensors |= (ling3_mla if full else ling3_kda)(c, f"{p}.attention")
+        if drafts:
+            tensors |= norms(p, hidden, ["enorm", "hnorm", "final_layernorm"])
+            tensors |= linears(p, {"eh_proj": (hidden, 2 * hidden)})
+    return tensors
+
+
+L2_NORM_EPS = 1e-6
+
+
+# flash-linear-attention's layers a token at a time, as it needs a GPU; llama.cpp's logits check them
+def install_flash_linear_attention():
+    from torch import nn
+    from torch.nn import functional as F
+
+    class ShortConvolution(nn.Module):
+        def __init__(self, hidden_size, kernel_size, activation):
+            super().__init__()
+            assert activation == "silu"
+            self.weight = nn.Parameter(torch.empty(hidden_size, 1, kernel_size))
+
+        def forward(self, x, cache, output_final_state, cu_seqlens):
+            behind = self.weight.shape[-1] - 1
+            x = x.transpose(1, 2)
+            window = torch.cat([x.new_zeros(*x.shape[:2], behind) if cache is None else cache, x], -1)
+            out = F.silu(F.conv1d(window, self.weight, groups=len(self.weight)))
+            return out.transpose(1, 2), window[..., -behind:]
+
+    class FusedRMSNormGated(nn.Module):
+        def __init__(self, size, eps, activation):
+            super().__init__()
+            assert activation == "sigmoid"
+            self.weight, self.eps = nn.Parameter(torch.empty(size)), eps
+
+        def forward(self, x, gate):
+            return x * (x.square().mean(-1, keepdim=True) + self.eps).rsqrt() * self.weight * gate.sigmoid()
+
+    def recurrent_kda(q, k, v, g, beta, A_log, dt_bias, initial_state, lower_bound, **_):
+        q, k = (x * (x.square().sum(-1, keepdim=True) + L2_NORM_EPS).rsqrt() for x in (q, k))
+        heads, width = q.shape[-2:]
+        decay = (lower_bound * (A_log.exp()[:, None] * (g + dt_bias.view(heads, width))).sigmoid()).exp()
+        state = q.new_zeros(len(q), heads, width, width) if initial_state is None else initial_state
+        out = []
+        for t in range(q.shape[1]):
+            state = state * decay[:, t, :, :, None]
+            error = v[:, t] - torch.einsum("bhk,bhkv->bhv", k[:, t], state)
+            state = state + torch.einsum("bh,bhk,bhv->bhkv", beta[:, t], k[:, t], error)
+            out.append(torch.einsum("bhk,bhkv->bhv", q[:, t], state) / width**0.5)
+        return torch.stack(out, 1), state
+
+    unused = {"fused_recurrent_simple_gla": None, "chunk_simple_gla": None}
+    modules = {
+        "fla": {}, "fla.ops": {}, "fla.ops.simple_gla": {}, "fla.ops.simple_gla.fused_recurrent": unused,
+        "fla.ops.simple_gla.chunk": unused, "fla.ops.kda": {"chunk_kda": recurrent_kda, "fused_recurrent_kda": recurrent_kda},
+        "fla.modules": {"FusedRMSNormGated": FusedRMSNormGated, "ShortConvolution": ShortConvolution},
+        "fla.ops.utils": {}, "fla.utils": {"tensor_cache": lambda f: f},
+        "fla.ops.utils.index": {"prepare_cu_seqlens_from_mask": None, "prepare_lens_from_mask": None},
+    }
+    for name, members in modules.items():
+        sys.modules[name] = types.ModuleType(name)
+        vars(sys.modules[name]).update(members, __path__=[])
+
+
+# `model` told where each call starts, by the arguments `places(start, end)` gives
+def placed(model, places):
+    seen = 0
+
+    def forward(input_ids, past_key_values=None, use_cache=False):
+        nonlocal seen
+        start = seen if past_key_values is not None else 0
+        seen = start + input_ids.shape[1]
+        return model(input_ids=input_ids, past_key_values=past_key_values, use_cache=use_cache, **places(start, seen))
+
+    return forward
+
+
+def ling3_model(checkpoint):
+    install_flash_linear_attention()
+    # its MLA always runs the eager attention, which the mask made for SDPA leaves seeing ahead
+    model = bailing_model(checkpoint, _attn_implementation="eager")
+    # its layer 0 keeps no keys, so the cache cannot tell the position
+    return placed(model, lambda start, end: {"cache_position": torch.arange(start, end)})
+
+
+def sarvam_mla_model(checkpoint):
+    return placed(bailing_model(checkpoint), lambda _, end: {"attention_mask": torch.ones(1, end, dtype=torch.long)})
+
+
+LING3_PLAIN = r"_[ab]_proj|\.b_proj|\.gate$|lm_head|embeddings|[13]\.attention\.g_proj"
+# the block scales are bytes of exponent, E8M0
+LING3_FP8 = LING3 | {"quantization_config": {
+    "activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8", "scale_fmt": "ue8m0",
+    "weight_block_size": [FP8_BLOCK] * 2,
+    "modules_to_not_convert": ["q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "lm_head", "word_embeddings",
+                               "b_proj", "mlp.gate", "1.attention.g_proj", "3.attention.g_proj"],
+}}
+
+
+# Sarvam-105B is DeepSeek V3's layer without groups or a low-rank query
+SARVAM_MLA = {name: value for name, value in SARVAM.items()
+              if name not in ["moe_shared_expert_intermediate_size", "n_group", "topk_group", "num_key_value_heads",
+                              "router_numerics", "router_dtype", "score_function", "use_bias", "use_qkv_bias",
+                              "use_rmsnorm", "max_window_layers"]} | {
+    "architectures": ["SarvamMLAForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_sarvam_moe.SarvamMLAConfig",
+                 "AutoModel": "modeling_sarvam_moe.SarvamMLAModel",
+                 "AutoModelForCausalLM": "modeling_sarvam_moe.SarvamMLAForCausalLM"},
+    "default_theta": 10000.0, "head_dim": 32, "kv_lora_rank": 16, "model_type": "sarvam_mla", "q_head_dim": 24,
+    "qk_nope_head_dim": 16, "qk_rope_head_dim": 8, "v_head_dim": 16,
+    "rope_scaling": {"beta_fast": 32, "beta_slow": 1, "factor": 40, "mscale": 1.0, "mscale_all_dim": 1.0,
+                     "original_max_position_embeddings": 64, "type": "deepseek_yarn"},
+}
+
+
+def sarvam_mla_weights(c):
+    hidden, heads, tensors = c["hidden_size"], c["num_attention_heads"], model_ends(c)
+    plain, rotary, value, rank = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"], c["kv_lora_rank"]
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        moe = {name.replace("expert_bias", "e_score_correction_bias"): tensor
+               for name, tensor in bailing_moe_weights(c, p, layer).items()}
+        tensors |= norms(p, hidden, PRE_NORMS) | moe | linears(f"{p}.self_attn", {
+            "q_proj": (heads * (plain + rotary), hidden), "kv_a_proj_with_mqa": (rank + rotary, hidden),
+            "kv_b_proj": (heads * (plain + value), rank), "o_proj": (hidden, heads * value)}, std=0.3)
+        tensors[f"{p}.self_attn.kv_a_layernorm.weight"] = norm(rank, BF16)
+    return {name: tensor.float() for name, tensor in tensors.items()}
+
+
 CASES = {
     "hy4": (HY4, hy4_weights, hy4_model, "hunyuan"),
     "maple": (MAPLE, maple_weights, maple_model, "qwen2"),
@@ -1705,6 +1987,14 @@ CASES = {
                      dequantized(masks_model), "spark2_5"),
     "hy3": (HY3, hy3_weights, hy3_model, "hunyuan"),
     "step3p5": (STEP3P5, step3p5_weights, step3p5_model, "deepseek-v3"),
+    "ling": (LING, bailing_weights, bailing_model, "bailingmoe"),
+    "ling2": (LING2, bailing_weights, bailing_model, "bailingmoe2"),
+    "sarvam": (SARVAM, bailing_weights, bailing_model, "sarvam-moe"),
+    "sarvam_mla": (SARVAM_MLA, sarvam_mla_weights, sarvam_mla_model, "sarvam-moe"),
+    "ling3": (LING3, ling3_weights, ling3_model, "bailingmoe2"),
+    "ling3_flash": (LING3_FLASH, ling3_weights, ling3_model, "bailingmoe2"),
+    "ling3_fp8": (LING3_FP8, fp8_weights(ling3_weights, "weight_scale_inv", torch.float8_e8m0fnu, LING3_PLAIN),
+                  dequantized(ling3_model), "bailingmoe2"),
 }
 # llama.cpp has no truncate=false for YaRN's range
 # and rotates the dots3 indexer's keys in halves; SGLang and transformers rotate them in pairs
@@ -1718,14 +2008,19 @@ RAW_CONFIG = {"dots3", "step3p5"}
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
 CLEAR_ROUTES = {"cohere2_moe", "dots3", "afmoe", "kolibri", "laguna", "laguna_m", "k2_horizon_moe", "k2_horizon_mova",
                 "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8",
-                "hy3", "hy4", "step3p5"}
+                "hy3", "hy4", "step3p5", "ling", "ling2", "sarvam_mla", "ling3", "ling3_flash", "ling3_fp8"}
 ROUTER_MARGIN = 0.01
+# sixteen experts never leave as much between them
+LING_ROUTER_MARGIN = 0.001
 # the same for the last token a sparse layer selects, over the range of the selected scores
 SELECTION_MARGIN = 0.005
+# about half of what the CUDA test allows FP8
+BF16_LINEARS_MOVE = 0.08
 # llama.cpp has neither PLaMo 2's window nor its local RoPE base, and stops on a graph this small
 # and writes over the 8192 image tokens of the published Chameleon vocabulary, whatever the file's size
 # and reads Command R+'s q and k norms only where there are 64 layers or more
-PYTHON_ONLY = {"plamo2", "chameleon", "chameleon_swin", "cohere_plus"}
+NO_GGUF = {"sarvam_mla"}
+PYTHON_ONLY = NO_GGUF | {"plamo2", "chameleon", "chameleon_swin", "cohere_plus"}
 
 
 def hy3_mtp_blocks(checkpoint, model):
@@ -1819,7 +2114,7 @@ def train_mtp(name, config, checkpoint, python_model, tensors):
     return {"prompt": prompt, "tokens": tokens, "drafts": heads.drafts}
 
 
-def routes_are_clear(model, prompt):
+def routes_are_clear(model, prompt, margin):
     topk, margins = torch.topk, []
 
     def record(scores, k, *args, **kwargs):
@@ -1832,7 +2127,7 @@ def routes_are_clear(model, prompt):
     torch.topk = record
     greedy(model, prompt)
     torch.topk = topk
-    return min(margins) > ROUTER_MARGIN
+    return min(margins) > margin
 
 
 def selections_are_clear(model, prompt):
@@ -1874,9 +2169,26 @@ def hy4_selections_are_clear(model, prompt):
 SELECTIONS_ARE_CLEAR = {"dots3": selections_are_clear, "hy4": hy4_selections_are_clear}
 
 
+# the FP8 kernels read and write bf16, which a recurrent state carries on: whether the answer outlives that rounding
+def bf16_linears_are_harmless(name, checkpoint, prompt):
+    plain, rounded = (CASES[name][2](checkpoint) for _ in range(2))
+    network = next(cell.cell_contents for cell in rounded.__closure__ if isinstance(cell.cell_contents, torch.nn.Module))
+    scaled = {key.rpartition(".")[0] for key in load_file(checkpoint / "model.safetensors") if "weight_scale" in key}
+    as_bf16 = lambda x: x.to(BF16).float()
+    for module, layer in network.named_modules():
+        if module in scaled:
+            layer.register_forward_pre_hook(lambda _, inputs: (as_bf16(inputs[0]),))
+            layer.register_forward_hook(lambda _, inputs, out: as_bf16(out))
+    (_, logits), (_, moved) = greedy(plain, prompt), greedy(rounded, prompt)
+    leads = [first - second for first, second in (sorted(row, reverse=True)[:2] for row in logits)]
+    moved_by = llama_cpp.largest_difference(logits, moved)
+    return min(leads[PROMPT_ROWS - 1 : -1]) > 2 * BF16_LINEARS_MOVE > 2 * moved_by
+
+
 def choices_are_clear(name, model, prompt):
     selections = SELECTIONS_ARE_CLEAR.get(name, lambda *_: True)
-    return routes_are_clear(model, prompt) and selections(model, prompt)
+    margin = LING_ROUTER_MARGIN if name.startswith(("ling", "sarvam")) else ROUTER_MARGIN
+    return routes_are_clear(model, prompt, margin) and selections(model, prompt)
 
 
 def main():
@@ -1906,6 +2218,8 @@ def main():
                 # empty for a model transformers has
                 for file in (args.remote_code / name).glob("*.py"):
                     shutil.copy(file, checkpoint)
+                if name == "ling3_fp8" and not bf16_linears_are_harmless(name, checkpoint, prompt):
+                    continue
                 if name not in CLEAR_ROUTES or choices_are_clear(name, python_model(checkpoint), prompt):
                     break
             if name.startswith("chameleon"):
@@ -1927,8 +2241,9 @@ def main():
                 patch_config_loading()
             if name.startswith(("internlm", "minicpm")):
                 patch_sentencepiece_converters()
-            # the muP scales the converter multiplies in take a weight past bf16's digits
-            llama_cpp.convert(llama, checkpoint, pre, gguf, "f32" if name == "jais" else "bf16")
+            # what the converter multiplies in (muP scales, the norms of Ling's logits) takes a weight past bf16's digits
+            if name not in NO_GGUF:
+                llama_cpp.convert(llama, checkpoint, pre, gguf, "f32" if name in ["jais", "ling"] else "bf16")
             tokens = logits = None
             source = "llama.cpp"
             if name not in PYTHON_ONLY:

@@ -753,7 +753,7 @@ impl Model {
         let vb_m = vb.pp("model");
         let spec = DecoderSpec {
             // Phi-3V reads its lm_head under the checkpoint's quantization config, Phi-3 never does
-            unquantized_lm_head: false,
+            head_weights: Default::default(),
             ..cfg.text_config().decoder_spec()
         };
         let lm = CausalLm::new(

@@ -3201,6 +3201,145 @@ class HunyuanVl(SmallVlm):
         }
 
 
+class Ling3Vl(SmallVlm):
+    """Its published code needs a GPU package for KDA, for which `published_tiny_reference` has a stand-in."""
+
+    # replaced in this order
+    SPECIALS = {"<|endoftext|>": "<|video_pad|>", "<|begin|>": "<|startoftext|>", "<|end|>": "<|role_end|>",
+                "<|pad|>": "<|endoftext|>", "[gMASK]": "<|vision_start|>", "<|user|>": "<|vision_end|>",
+                "<|observation|>": "<|image_pad|>"}
+    GGUF_PRE = "bailingmoe2"
+    WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, POSITIONS = 32, 2, 3, 48, 16, 144
+    PROCESSOR = {
+        "min_pixels": 4096, "max_pixels": 4194304, "patch_size": PATCH, "temporal_patch_size": 2, "merge_size": 2,
+        "image_mean": CLIP_MEAN, "image_std": CLIP_STD, "image_token": "<|image_pad|>", "video_token": "<|video_pad|>",
+        "use_interleaved_frame_timestamp": True, "image_processor_type": "BailingMM2ImageProcessor",
+        "processor_class": "BailingMM2Processor",
+    }
+
+    def text_config(self):
+        # the VL configs leave out the text code's own switches; the first layers' rotary halves are three planes wide
+        text = {k: v for k, v in published_tiny.LING3_FLASH.items() if k not in ("architectures", "auto_map", "model_type")}
+        return text | {
+            "eos_token_id": self.token("<|role_end|>"), "pad_token_id": self.token("<|endoftext|>"),
+            "expert_swiglu_limit_list": [0, 0, 0.5, 0.5], "hidden_size": HIDDEN, "layer_group_size": 2,
+            "mrope_section": [2, 3, 3], "num_hidden_layers": 4, "num_nextn_predict_layers": 0,
+            "share_expert_swiglu_limit_list": [0, 0, 0.75, 0.75], "first_k_dense_replace": 1, "vocab_size": VOCAB,
+            "use_interleaved_frame_timestamp": True,
+        }
+
+    def config(self):
+        return {
+            "architectures": ["BailingMoeV3VLForConditionalGeneration"], "dtype": "bfloat16",
+            "image_token_id": self.token("<|image_pad|>"), "model_type": "bailing_moe_v3_vl", "norm_query_embeds": False,
+            "text_config": self.text_config(), "tie_word_embeddings": False,
+            "video_end_token_id": VOCAB, "video_start_token_id": VOCAB, "video_token_id": self.token("<|video_pad|>"),
+            "vision_config": {
+                "deepstack_visual_indexes": [], "depth": self.TOWER_LAYERS, "disable_merger_proj": True,
+                "hidden_act": "gelu_pytorch_tanh", "hidden_size": self.WIDTH, "in_channels": 3, "initializer_range": 0.02,
+                "intermediate_size": self.TOWER_FF, "model_type": "qwen3_moe_vit",
+                "num_heads": self.TOWER_HEADS, "num_position_embeddings": self.POSITIONS,
+                "out_hidden_size": 4 * self.WIDTH, "patch_size": self.PATCH, "spatial_merge_size": 2,
+                "temporal_patch_size": 2,
+            },
+            "vision_end_token_id": self.token("<|vision_end|>"), "vision_start_token_id": self.token("<|vision_start|>"),
+        }
+
+    def stored(self, name, tensor):
+        # the KDA's decays stay in F32
+        return tensor if name.endswith(("A_log", "dt_bias", "expert_bias")) else super().stored(name, tensor)
+
+    def weights(self):
+        width, tower = self.WIDTH, "model.visual"
+        t = published_tiny.ling3_weights(self.text_config())
+        t["lm_head.weight"][self.token("<|image_pad|>")] = 0
+        t["lm_head.weight"] *= 3
+        # answers that turn on the image: sharp attention, over positions first
+        for layer in [1, 3]:
+            p = f"model.layers.{layer}.attention"
+            t[f"{p}.q_proj.weight"] *= 1.5
+            t[f"{p}.kv_a_proj_with_mqa.weight"][-self.text_config()["qk_rope_head_dim"]:] *= 5.6
+        t |= {f"{tower}.patch_embed.proj.weight": rand(width, 3, 2, self.PATCH, self.PATCH, std=0.1),
+              f"{tower}.patch_embed.proj.bias": rand(width, std=0.1),
+              f"{tower}.pos_embed.weight": rand(self.POSITIONS, width, std=0.5)}
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.blocks.{layer}"
+            shapes = {"attn.qkv": (3 * width, width), "attn.proj": (width, width),
+                      "mlp.linear_fc1": (self.TOWER_FF, width), "mlp.linear_fc2": (width, self.TOWER_FF)}
+            for name, shape in shapes.items():
+                t |= linear_weights(f"{p}.{name}", *shape, std=0.3)
+            t |= layer_norm(f"{p}.norm1", width) | layer_norm(f"{p}.norm2", width)
+        return t | layer_norm(f"{tower}.merger.norm", width) \
+            | linear_weights("linear_proj.0", HIDDEN, 4 * width, std=0.2) \
+            | linear_weights("linear_proj.2", HIDDEN, HIDDEN, std=0.6)
+
+    def write_processor(self):
+        (self.out / "preprocessor_config.json").write_text(json.dumps(self.PROCESSOR, indent=1) + "\n")
+        shutil.copy(self.remote / "chat_template.jinja", self.out / "chat_template.jinja")
+        (self.out / "generation_config.json").write_text(json.dumps(
+            {"eos_token_id": [self.token("<|endoftext|>"), self.token("<|role_end|>")]}) + "\n")
+        self.edit_tokenizer_config(add_bos_token=False, bos_token="<|startoftext|>", eos_token="<|role_end|>",
+                                   pad_token="<|endoftext|>")
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer
+
+        published_tiny.install_flash_linear_attention()
+        # it compiles the tower's rotation
+        with patched(torch, "compile", lambda _: lambda **_: lambda function: function):
+            self.modeling = published("published_ling3_vl", self.remote, "modeling_bailing_moe_v3_vl")
+        self.images = published("published_ling3_vl", self.remote, "image_processing_bailingmm2")
+        processing = published("published_ling3_vl", self.remote, "processing_bailingmm2")
+
+        def with_pillow(images, size, resample):
+            resized = [Image.fromarray(image.permute(1, 2, 0).numpy()).resize(size[::-1], resample) for image in images]
+            return torch.stack([torch.from_numpy(np.array(image)).permute(2, 0, 1) for image in resized])
+
+        self.images.resize_torchvision = with_pillow
+        self.load_model(self.modeling.BailingMoeV3VLForConditionalGeneration, dtype, device, **kwargs)
+        self.image_token = self.model.config.image_token_id
+        settings = {k: v for k, v in self.PROCESSOR.items() if not k.endswith(("_token", "_type", "_class"))}
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        self.image_processor = self.images.BailingMM2ImageProcessor(**settings)
+        self.expand = processing.BailingMM2Processor._expand_image_tokens
+        self.processor = types.SimpleNamespace(image_token="<|image_pad|>", vision_start_token="<|vision_start|>",
+                                               vision_end_token="<|vision_end|>", image_processor=self.image_processor)
+
+    def pixels(self, image):
+        return self.image_processor(images=[image], return_tensors="pt")["pixel_values"]
+
+    def inputs(self, turns, images):
+        text = self.tokenizer.apply_chat_template(self.messages(turns, images), tokenize=False, add_generation_prompt=True)
+        shown = [images[i] for _, indices, _ in turns for i in indices]
+        seen = dict(self.image_processor(images=shown, return_tensors="pt")) if shown else {}
+        if shown:
+            text, = self.expand(self.processor, [text], seen["image_grid_thw"])
+        return {"input_ids": self.tokenizer(text, return_tensors="pt")["input_ids"], **seen}
+
+    def model_mistakes(self):
+        kinds = self.modeling
+        rotary, model = kinds.BailingMoeV3VLRotaryEmbedding, kinds.BailingMoeV3VLModel
+        frames_first = lambda _: lambda _self, cos, sin, section: tuple(
+            torch.cat([part[i % 3] for i, part in enumerate(table.split(section * 2, -1))], -1) for table in (cos, sin))
+        shifted = lambda index: lambda model, ids, **grids: (
+            index(model, ids, **grids)[0].clamp(min=index(model, ids, **grids)[0][:1]), index(model, ids, **grids)[1])
+        text_only = lambda index: lambda model, ids, **grids: (
+            torch.arange(ids.shape[1]).expand(3, 1, -1), torch.zeros(1, 1, dtype=torch.long))
+        columns_first = lambda forward: lambda tower, grid: tuple(
+            table.unflatten(-1, (2, -1)).flip(-2).flatten(-2) for table in forward(tower, grid))
+        return {
+            "every token a position of its own": lambda: patched(model, "get_rope_index", text_only),
+            "rows and columns counted from the frame on": lambda: patched(model, "get_rope_index", shifted),
+            "the planes in sections": lambda: patched(rotary, "apply_video_rope", frames_first),
+            "rows read as columns in the tower": lambda: patched(kinds.BailingMoeV3VLVisionModel, "rot_pos_emb",
+                                                                 columns_first),
+            "no norm before the projections": lambda: patched(self.model.model.visual.merger, "norm",
+                                                              lambda _: torch.nn.Identity()),
+            "SigLIP's normalization": lambda: patched(self.image_processor, "image_mean", lambda _: [0.5] * 3),
+            "a bilinear resize": lambda: patched(self.image_processor, "resample", lambda _: Image.Resampling.BILINEAR),
+        }
+
+
 class Omni(SmallVlm):
     """What the thinkers of the two Qwen omni models share."""
 
@@ -3726,7 +3865,7 @@ LATER_MODELS = {"minicpm_ocr": MiniCpmOcr}
 REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl, "sensenova_u1": SenseNovaU1,
                  "cogvlm": CogVlm, "cogvlm2": CogVlm2, "internvl": InternVl, "phi4_vision": Phi4Vision,
                  "internvl_internlm2": InternVlInternLm2, "dots_ocr": DotsOcr, "step3_vl": Step3Vl,
-                 "step3p7": Step3p7}
+                 "step3p7": Step3p7, "ling3_vl": Ling3Vl}
 
 
 def answered(vlm, images):

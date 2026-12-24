@@ -796,7 +796,7 @@ pub enum ScaledRopeType {
     #[serde(alias = "su")]
     #[serde(alias = "longrope")]
     Su,
-    #[serde(alias = "yarn")]
+    #[serde(alias = "yarn", alias = "deepseek_yarn")]
     Yarn,
     #[serde(alias = "dynamic")]
     Dynamic,
@@ -1883,6 +1883,17 @@ impl DeepSeekV2RotaryEmbedding {
 
     pub fn forward(&self, q: &Tensor, k: &Tensor, positions: &Tensor) -> Result<(Tensor, Tensor)> {
         apply_rotary_qk(q, k, &self.cos, &self.sin, positions, self.half_split)
+    }
+
+    /// Rotates by the step's own `(cos, sin)`, a row for each of `rows`, as M-RoPE needs.
+    pub fn forward_tables(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        (cos, sin): &(Tensor, Tensor),
+        rows: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        apply_rotary_qk(q, k, cos, sin, rows, self.half_split)
     }
 
     /// Half-split (NeoX) RoPE sharing the same frequency tables, used by DeepSeek V3.2's DSA indexer.

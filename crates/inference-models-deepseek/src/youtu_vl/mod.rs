@@ -107,6 +107,7 @@ impl YoutuVlConfig {
                 rescaled_latents: false,
                 rope_key_norm: false,
                 attention_temperature: None,
+                o_proj_name: crate::deepseek_family::O_PROJ,
                 label: MODEL,
             },
         }

@@ -9,14 +9,14 @@ use inference_nn::mhc::StreamSpec;
 use inference_quant::{QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarBuilder};
 use inference_tensor::{DType, Device, DeviceLocation, Module, Result, Tensor};
 
-pub use mla::{MlaAttention, MlaConfig, VALUE_GATE, mla_softmax_scale};
+pub use mla::{MlaAttention, MlaConfig, O_PROJ, VALUE_GATE, mla_softmax_scale};
 
 use crate::model::{NormalLoadingMetadata, NormalModel};
 use crate::{
     decoder::{
-        CausalLm, DecoderLayer, DecoderStack, LayerAttention, LayerBuilder, LayerFfn, LayerLoad,
-        LayerNorms, MlpKind, MtpHead, MtpHeadParts, MtpPlace, MtpSpec, Norm, NormKind, NormNames,
-        StackShape, StandardMtpBlock,
+        CausalLm, DecoderLayer, DecoderStack, LayerActs, LayerAttention, LayerBuilder, LayerFfn,
+        LayerLoad, LayerNorms, MlpKind, MtpHead, MtpHeadParts, MtpPlace, MtpSpec, Norm, NormKind,
+        NormNames, StackShape, StandardMtpBlock,
     },
     device_map::{DeviceMapper, DummyDeviceMapper},
     layers::{Activation, Mlp, RmsNorm},
@@ -75,8 +75,10 @@ pub struct MoeSpec {
     /// When set (Kimi-K3 latent MoE), routed experts run in a down-projected latent space while the
     /// router and shared experts remain at `hidden_size`.
     pub latent_hidden_size: Option<usize>,
-    /// The routed experts' activation when it is not the dense and shared ones'.
-    pub expert_act: Option<Activation>,
+    /// The gate's tensor that noaux_tc adds to the scores it selects by.
+    pub selection_bias: &'static str,
+    /// The routed and shared experts' activations by layer; empty for the dense layers' own.
+    pub layer_acts: Vec<LayerActs>,
 }
 
 /// The shared expert of a MoE layer and its intermediate size.
@@ -105,7 +107,7 @@ impl<A> FamilyConfig<A> {
         self.moe.as_ref().expect("MoE layer without a MoE spec")
     }
 
-    fn is_moe_layer(&self, layer_idx: usize) -> bool {
+    pub(crate) fn is_moe_layer(&self, layer_idx: usize) -> bool {
         self.moe.as_ref().is_some_and(|moe| {
             layer_idx >= moe.first_k_dense_replace
                 && moe
@@ -238,6 +240,7 @@ pub(crate) struct MoeGate {
     weight: Tensor,
     lora_site: Option<Arc<inference_quant::LoraSiteHandle>>,
     router: GroupedRouter,
+    bias_name: &'static str,
 }
 
 impl MoeGate {
@@ -256,12 +259,14 @@ impl MoeGate {
             spec.router,
             spec.num_experts_per_tok.unwrap(),
             &vb,
+            spec.selection_bias,
             n_routed_experts,
         )?;
         Ok(Self {
             weight,
             lora_site,
             router,
+            bias_name: spec.selection_bias,
         })
     }
 
@@ -281,11 +286,11 @@ impl MoeGate {
 pub(crate) fn add_moe_gate_residual_tensors(
     uvb: &UnVarBuilder,
     weight: &Tensor,
-    correction_bias: Option<&Tensor>,
+    correction_bias: Option<(&str, &Tensor)>,
 ) {
     uvb.add_tensor("weight", weight.clone());
-    if let Some(bias) = correction_bias {
-        uvb.add_tensor("e_score_correction_bias", bias.clone());
+    if let Some((name, bias)) = correction_bias {
+        uvb.add_tensor(name, bias.clone());
     }
 }
 
@@ -314,6 +319,14 @@ impl Moe {
             ..
         } = *ctx;
         let spec = cfg.moe_spec();
+        let acts = spec
+            .layer_acts
+            .get(layer_idx)
+            .copied()
+            .unwrap_or(LayerActs {
+                experts: cfg.hidden_act,
+                mlp: cfg.hidden_act,
+            });
         let n_routed_experts = spec.n_routed_experts;
         let layer_device = mapper
             .device_for(layer_idx, false)
@@ -337,7 +350,7 @@ impl Moe {
             comm,
             loading_isq,
             &cfg.quantization_config,
-            spec.expert_act.unwrap_or(cfg.hidden_act),
+            acts.experts,
         )?;
 
         let (routed_down, routed_norm, routed_up) = if let Some(latent) = spec.latent_hidden_size {
@@ -377,7 +390,7 @@ impl Moe {
                 cfg.hidden_size,
                 intermediate_size,
                 &cfg.quantization_config,
-                cfg.hidden_act,
+                acts.mlp,
                 comm,
             )?)),
             Some(SharedExpert::Replicated(intermediate_size)) => Some(SharedMlp::Replicated(
@@ -451,7 +464,10 @@ impl LayerFfn for MoeOrMlp {
             add_moe_gate_residual_tensors(
                 &uvb.pp("gate"),
                 &moe.gate.weight,
-                moe.gate.router.e_score_correction_bias(),
+                moe.gate
+                    .router
+                    .e_score_correction_bias()
+                    .map(|bias| (moe.gate.bias_name, bias)),
             );
             if let Some(norm) = &moe.routed_norm {
                 uvb.pp("routed_expert_norm").add(norm);
@@ -576,8 +592,8 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
         final_logit_softcap: None,
         mlp: MlpKind::Gated,
         lm_head_bias: false,
-        unquantized_lm_head: false,
         streams: cfg.streams.as_ref(),
+        head_weights: Default::default(),
     };
     let loading_isq = normal_loading_metadata.loading_isq;
     let dtype = vb.dtype();

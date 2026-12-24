@@ -310,7 +310,7 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
     let dir = checkpoint(name, None)?;
     let with_config = Path::new(FIXTURES).join(name);
     let alone = tempfile::tempdir()?;
-    // an FP8 checkpoint has none of its own
+    // an FP8 checkpoint has none of its own, and llama.cpp converts no Sarvam-105B
     let has_gguf = with_config.join(GGUF).exists();
     if has_gguf {
         std::fs::copy(with_config.join(GGUF), alone.path().join(GGUF))?;
@@ -323,8 +323,8 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
             }
             let label = format!("{name} on {} paged={paged}", device.unwrap_or("cpu"));
             let tol = match device {
-                Some(_) if has_gguf => CUDA_TOL,
-                Some(_) => FP8_CUDA_TOL,
+                Some(_) if name.ends_with("fp8") => FP8_CUDA_TOL,
+                Some(_) => CUDA_TOL,
                 None => CPU_TOL,
             };
             let mut loaded = vec![(
@@ -397,6 +397,12 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "hy3",
         "hy4",
         "step3p5",
+        "ling",
+        "ling2",
+        "sarvam",
+        "sarvam_mla",
+        "ling3",
+        "ling3_flash",
     ] {
         let Golden {
             prompt, reference, ..
@@ -1133,6 +1139,109 @@ async fn step3p5() -> anyhow::Result<()> {
             json!({"swiglu_limits": null}),
             json!({"swiglu_limits_shared": null}),
         ],
+    })
+    .await
+}
+
+/// Ling 1: softmax routing, and logits from weights whose columns have unit length.
+#[tokio::test]
+async fn ling() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "ling",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"norm_head": false}),
+            json!({"rope_theta": 1_000.0}),
+            json!({"norm_topk_prob": false}),
+        ],
+    })
+    .await
+}
+
+/// Ling 2.0: experts chosen in groups, RoPE over half of each head.
+#[tokio::test]
+async fn ling2() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "ling2",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"partial_rotary_factor": 1.0}),
+            json!({"topk_group": 4}),
+            json!({"routed_scaling_factor": 1.0}),
+            json!({"norm_topk_prob": false}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sarvam() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "sarvam",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"routed_scaling_factor": 1.0})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sarvam_mla() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "sarvam_mla",
+        paged: true,
+        gguf_alone: false,
+        wrong: vec![
+            json!({"rope_scaling": null}),
+            json!({"routed_scaling_factor": 1.0}),
+        ],
+    })
+    .await
+}
+
+/// Ling 3.0 tiny: Kimi Delta Attention between layers of latent attention.
+#[tokio::test]
+async fn ling3() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "ling3",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"rope_theta": 1_000.0}),
+            json!({"kda_lower_bound": -2}),
+            json!({"topk_group": 4}),
+            json!({"routed_scaling_factor": 1.0}),
+        ],
+    })
+    .await
+}
+
+/// The larger Ling 3: no low rank for the queries, clamped experts, latent attention at the tail, a layer to draft with.
+#[tokio::test]
+async fn ling3_flash() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "ling3_flash",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"expert_swiglu_limit_list": null}),
+            json!({"share_expert_swiglu_limit_list": null}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn ling3_fp8() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "ling3_fp8",
+        paged: true,
+        gguf_alone: false,
+        wrong: vec![json!({"rope_theta": 1_000.0})],
     })
     .await
 }

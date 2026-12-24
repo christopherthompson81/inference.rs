@@ -1,4 +1,6 @@
-//! Shared hybrid KDA + MLA layer helpers used by `kimi_linear` and `kimi_k3`.
+//! Shared hybrid KDA + MLA layer helpers used by `kda_mla` and `kimi_k3`.
+
+use std::sync::Arc;
 
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::{DType, Device, Result};
@@ -10,7 +12,7 @@ use crate::gdn::{KdaConfig, KimiDeltaAttention};
 use crate::kv_cache::{
     HybridCache, HybridCacheConfig, HybridLayerType, RecurrentLayerConfig, RecurrentStateSpec,
 };
-use crate::layers::{Activation, Mlp};
+use crate::layers::{Activation, DeepSeekV2RotaryEmbedding, Mlp};
 use crate::paged_attention::{AttentionImplementation, PagedAttention};
 use crate::utils::unvarbuilder::UnVarBuilder;
 
@@ -31,7 +33,7 @@ impl KdaMlaMixer {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_kda_mla_mixer(
     is_full_attention: bool,
-    v_head_dim: usize,
+    rope: Option<Arc<DeepSeekV2RotaryEmbedding>>,
     attention_mechanism: AttentionImplementation,
     device: &Device,
     ctx: &LayerCtx<'_, MlaConfig>,
@@ -43,11 +45,11 @@ pub(crate) fn load_kda_mla_mixer(
         let paged_attn = match attention_mechanism {
             AttentionImplementation::Eager => None,
             AttentionImplementation::PagedAttention => {
-                Some(PagedAttention::new(v_head_dim, device, None)?)
+                Some(PagedAttention::new(ctx.cfg.attn.v_head_dim, device, None)?)
             }
         };
         Ok(KdaMlaMixer::Mla(Box::new(MlaAttention::load(
-            ctx, None, vb_attn, paged_attn,
+            ctx, rope, vb_attn, paged_attn,
         )?)))
     } else {
         Ok(KdaMlaMixer::Kda(Box::new(KimiDeltaAttention::load(

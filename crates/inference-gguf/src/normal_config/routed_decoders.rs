@@ -1,4 +1,5 @@
-//! Configs of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE and Spark 2.5 from their GGUFs' metadata.
+//! Configs of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Spark 2.5 and Ling from their
+//! GGUFs' metadata.
 
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
@@ -456,6 +457,168 @@ pub(super) fn build_k2_horizon(metadata: &MetadataView<'_>) -> SynthesisResult<J
                         .optional_usize("attention.value_expert_used_count")?
                         .unwrap_or(0)
                 ),
+            ),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
+fn insert_ling_experts(metadata: &MetadataView<'_>, config: &mut Config) -> SynthesisResult<()> {
+    insert_experts(metadata, config)?;
+    let shared_count = metadata.optional_usize("expert_shared_count")?.unwrap_or(0);
+    // the file has the width of all of a layer's shared experts
+    let shared_size = metadata
+        .optional_usize("expert_shared_feed_forward_length")?
+        .map(|size| size / shared_count.max(1));
+    extend(
+        config,
+        [
+            ("num_shared_experts", json!(shared_count)),
+            ("moe_shared_expert_intermediate_size", json!(shared_size)),
+            ("first_k_dense_replace", json!(leading_layers(metadata)?)),
+            ("norm_topk_prob", json!(weights_norm(metadata)?)),
+            ("routed_scaling_factor", json!(weights_scale(metadata)?)),
+        ],
+    );
+    Ok(())
+}
+
+fn insert_ling_groups(metadata: &MetadataView<'_>, config: &mut Config) -> SynthesisResult<()> {
+    let count = |key| Ok(metadata.optional_usize(key)?.unwrap_or(1).max(1));
+    extend(
+        config,
+        [
+            ("score_function", json!("sigmoid")),
+            ("n_group", json!(count("expert_group_count")?)),
+            ("topk_group", json!(count("expert_group_used_count")?)),
+        ],
+    );
+    Ok(())
+}
+
+pub(super) fn build_bailing_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let mut config = fields.rms_json();
+    insert_ling_experts(metadata, &mut config)?;
+    extend(
+        &mut config,
+        [
+            ("head_dim", json!(fields.head_dim)),
+            ("rope_scaling", linear_or_yarn_scaling(metadata, "Ling")?),
+            (
+                "rotary_dim",
+                json!(metadata.optional_usize("rope.dimension_count")?),
+            ),
+            (
+                "use_qk_norm",
+                json!(metadata.has_tensor_marker(".attn_q_norm.")),
+            ),
+        ],
+    );
+    if metadata.architecture == CanonicalGgufArchitecture::BailingMoe2 {
+        require_sigmoid(metadata, "Ling 2.0")?;
+        insert_ling_groups(metadata, &mut config)?;
+    }
+    Ok(JsonValue::Object(config))
+}
+
+/// The layers in a group, of which the last attends in full: the converter gives the others no key/value heads.
+fn ling3_group(metadata: &MetadataView<'_>, layers: usize) -> SynthesisResult<usize> {
+    let kv_heads = metadata.required_usize_values("attention.head_count_kv")?;
+    let full = |layer: usize| {
+        kv_heads
+            .get(layer)
+            .or(kv_heads.first())
+            .is_some_and(|&n| n > 0)
+    };
+    let group = (0..layers).find(|&layer| full(layer)).unwrap_or(layers) + 1;
+    let whole = layers / group * group;
+    if (0..layers).any(|layer| full(layer) != (layer >= whole || (layer + 1) % group == 0)) {
+        return error(
+            "Ling 3.0's full attention layers are not the last of each group".to_string(),
+        );
+    }
+    Ok(group)
+}
+
+pub(super) fn build_bailing_moe_v3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    require_sigmoid(metadata, "Ling 3.0")?;
+    let layers = super::transformer_block_count(metadata)?;
+    let rope = metadata.required_usize("rope.dimension_count")?;
+    let key = metadata.required_usize("attention.key_length_mla")?;
+    let Some(nope) = key.checked_sub(rope) else {
+        return error(format!("Ling 3.0 rotates {rope} of {key} key features"));
+    };
+    let mut config = Config::new();
+    insert_ling_experts(metadata, &mut config)?;
+    insert_ling_groups(metadata, &mut config)?;
+    extend(
+        &mut config,
+        [
+            ("vocab_size", json!(metadata.vocab_size()?)),
+            (
+                "hidden_size",
+                json!(metadata.required_usize("embedding_length")?),
+            ),
+            (
+                "intermediate_size",
+                json!(metadata.required_uniform_usize("feed_forward_length")?),
+            ),
+            ("num_hidden_layers", json!(layers)),
+            (
+                "num_attention_heads",
+                json!(metadata.required_uniform_usize("attention.head_count")?),
+            ),
+            (
+                "max_position_embeddings",
+                json!(metadata.required_usize("context_length")?),
+            ),
+            ("rms_norm_eps", json!(metadata.norm_epsilon()?)),
+            ("rope_theta", json!(metadata.rope_theta(None)?)),
+            (
+                "rope_scaling",
+                linear_or_yarn_scaling(metadata, "Ling 3.0")?,
+            ),
+            ("tie_word_embeddings", json!(metadata.tie_word_embeddings())),
+            ("layer_group_size", json!(ling3_group(metadata, layers)?)),
+            ("head_dim", json!(metadata.required_usize("kda.head_dim")?)),
+            (
+                "short_conv_kernel_size",
+                json!(metadata.required_usize("ssm.conv_kernel")?),
+            ),
+            (
+                "kda_safe_gate",
+                json!(metadata.optional_bool("kda.safe_gate")?.unwrap_or(true)),
+            ),
+            (
+                "kda_lower_bound",
+                json!(metadata.required_f64("kda.gate_lower_bound")?),
+            ),
+            (
+                "q_lora_rank",
+                json!(
+                    metadata
+                        .optional_usize("attention.q_lora_rank")?
+                        .filter(|&rank| rank > 0)
+                ),
+            ),
+            (
+                "kv_lora_rank",
+                json!(metadata.required_usize("attention.kv_lora_rank")?),
+            ),
+            ("qk_rope_head_dim", json!(rope)),
+            ("qk_nope_head_dim", json!(nope)),
+            (
+                "v_head_dim",
+                json!(metadata.required_usize("attention.value_length_mla")?),
+            ),
+            (
+                "expert_swiglu_limit_list",
+                json!(metadata.optional_raw_f64_values(&metadata.key("swiglu_clamp_exp"))?),
+            ),
+            (
+                "share_expert_swiglu_limit_list",
+                json!(metadata.optional_raw_f64_values(&metadata.key("swiglu_clamp_shexp"))?),
             ),
         ],
     );

@@ -28,6 +28,8 @@ use crate::paged_attention::{
 };
 use crate::utils::unvarbuilder::UnVarBuilder;
 
+pub const O_PROJ: &str = "o_proj";
+
 const KV_B_LORA_EXCLUDED: &str = "the MLA latent paged cache stores no per-head K/V; drop kv_b_proj (or k_b_proj/v_b_proj) \
      from the adapter, disable paged attention, or set INFERENCE_RS_NO_MLA=1";
 
@@ -60,6 +62,8 @@ pub struct MlaConfig {
     pub rope_key_norm: bool,
     /// Optional Llama 4 / Mistral 4 position-dependent query scaling.
     pub attention_temperature: Option<crate::decoder::AttentionTemperature>,
+    /// The output projection's name, [`O_PROJ`] in most checkpoints.
+    pub o_proj_name: &'static str,
     // names the model in load errors
     pub label: &'static str,
 }
@@ -197,6 +201,7 @@ pub struct MlaAttention {
     kv_b_proj: MlaKvBProjection,
     output_gate: Option<LoadedGate>,
     o_proj: Arc<dyn QuantMethod>,
+    o_proj_name: &'static str,
     // none for Kimi's MLA, whose rope part of the key carries no positions
     rotary_emb: Option<Arc<DeepSeekV2RotaryEmbedding>>,
     dsa: Option<DsaLayer>,
@@ -276,7 +281,12 @@ impl LayerAttention for MlaAttention {
         if let (Some(rotary_emb), Some(positions), Some(qp), Some(kp)) =
             (&self.rotary_emb, &rope_positions, &q_pe, &k_pe)
         {
-            let (qp, kp) = rotary_emb.forward(qp, kp, positions)?;
+            let (qp, kp) = if ctx.has_rope_tables() {
+                let rows = ctx.rope_table_rows(qp.device(), bs * seq_len)?;
+                rotary_emb.forward_tables(qp, kp, ctx.rope_tables(qp.device())?, &rows)?
+            } else {
+                rotary_emb.forward(qp, kp, positions)?
+            };
             q_pe = Some(qp);
             k_pe = Some(kp);
         }
@@ -811,7 +821,7 @@ impl LayerAttention for MlaAttention {
             uvb.pp("k_b_proj").add(key);
             uvb.pp("v_b_proj").add(value);
         }
-        uvb.pp("o_proj").add(&self.o_proj);
+        uvb.pp(self.o_proj_name).add(&self.o_proj);
         if let Some(gate) = &self.output_gate {
             gate.add_projection(uvb);
         }
@@ -1060,7 +1070,7 @@ impl MlaAttention {
             &cfg.quantization_config,
             mla.attention_bias,
             comm,
-            mapper.set_device(layer_idx, vb.pp("o_proj"), loading_isq),
+            mapper.set_device(layer_idx, vb.pp(mla.o_proj_name), loading_isq),
         )?;
 
         let dsa = match mla.dsa {
@@ -1125,6 +1135,7 @@ impl MlaAttention {
             kv_b_proj,
             output_gate,
             o_proj,
+            o_proj_name: mla.o_proj_name,
             rotary_emb,
             dsa,
             dims: MlaDims {

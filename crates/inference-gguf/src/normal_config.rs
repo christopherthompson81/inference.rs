@@ -1,7 +1,8 @@
 mod routed_decoders;
 
 use self::routed_decoders::{
-    build_afmoe_family, build_grovemoe, build_k2_horizon, build_smallthinker, build_spark2_5,
+    build_afmoe_family, build_bailing_moe, build_bailing_moe_v3, build_grovemoe, build_k2_horizon,
+    build_smallthinker, build_spark2_5,
 };
 use super::normal_registry::{
     CanonicalGgufArchitecture, GGUF_LOADER_COUNT, GgufDescriptor, schema_for,
@@ -364,6 +365,22 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     NormalConfigBuilder {
         loader: NormalLoaderType::K2Horizon,
         build: build_k2_horizon,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::BailingMoe,
+        build: build_bailing_moe,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::BailingMoeV2,
+        build: build_bailing_moe,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::SarvamMoe,
+        build: build_bailing_moe,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::BailingMoeV3,
+        build: build_bailing_moe_v3,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::MiniCpm,
@@ -5985,7 +6002,7 @@ mod tests {
     mod models {
         pub use inference_models_deepseek::{
             bailing_moe_v3, deepseek, deepseek_v4, dots3_note, glm_moe_dsa, glm4, glm4_moe,
-            glm4_moe_lite, hy4, kimi_k3, kimi_linear, minicpm3, mistral4,
+            glm4_moe_lite, hy4, kimi_k3, kimi_linear, minicpm3, mistral4, sarvam_mla,
         };
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{
@@ -6080,7 +6097,10 @@ mod tests {
                 | NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::Mistral4
                 | NormalLoaderType::Hy4
+                | NormalLoaderType::BailingMoe
+                | NormalLoaderType::BailingMoeV2
                 | NormalLoaderType::BailingMoeV3
+                | NormalLoaderType::SarvamMoe
                 | NormalLoaderType::Dots1
                 | NormalLoaderType::Dots3Note
                 | NormalLoaderType::DeepSeekV3
@@ -6221,6 +6241,9 @@ mod tests {
                         | NormalLoaderType::MinimaxM2
                         | NormalLoaderType::MinimaxM3
                         | NormalLoaderType::Afmoe
+                        | NormalLoaderType::BailingMoeV2
+                        | NormalLoaderType::BailingMoeV3
+                        | NormalLoaderType::SarvamMoe
                 ) {
                     2
                 } else {
@@ -6293,7 +6316,10 @@ mod tests {
         }
         if matches!(
             loader,
-            NormalLoaderType::KimiLinear | NormalLoaderType::KimiK3 | NormalLoaderType::Glm5Next
+            NormalLoaderType::KimiLinear
+                | NormalLoaderType::KimiK3
+                | NormalLoaderType::Glm5Next
+                | NormalLoaderType::BailingMoeV3
         ) {
             insert_u32(&mut metadata, architecture, "kda.head_dim", 64);
             insert_u32(&mut metadata, architecture, "ssm.conv_kernel", 4);
@@ -6327,6 +6353,9 @@ mod tests {
                 format!("{}.attention.head_count_kv", architecture.as_str()),
                 GgufValue::Array(vec![GgufValue::I32(0); LAYER_COUNT]),
             );
+        }
+        if matches!(loader, NormalLoaderType::BailingMoeV3) {
+            insert_f32(&mut metadata, architecture, "kda.gate_lower_bound", -5.0);
         }
         if matches!(loader, NormalLoaderType::KimiK3) {
             insert_f32(&mut metadata, architecture, "kda.gate_lower_bound", -5.0);
@@ -7037,6 +7066,11 @@ mod tests {
             NormalLoaderType::T5 => {
                 assert_deserializes(loader, config, models::t5::T5Config::from_json)
             }
+            NormalLoaderType::SarvamMla => assert_deserializes(
+                loader,
+                config,
+                models::sarvam_mla::SarvamMlaConfig::from_json,
+            ),
             NormalLoaderType::BailingMoe
             | NormalLoaderType::BailingMoeV2
             | NormalLoaderType::SarvamMoe => assert_deserializes(
