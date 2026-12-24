@@ -7,7 +7,7 @@ use inference_tensor::{Device, Tensor};
 use inference_vision::{PilFilter, pil_resize};
 use tokenizers::Tokenizer;
 
-use super::media::build_mm_features_from_ranges;
+use super::media::build_mm_features_from_ranges_with_policy;
 use super::preprocessor_config::PreProcessorConfig;
 use super::processor::{
     InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
@@ -18,7 +18,10 @@ use super::vision_common::{
 };
 use crate::device_map::DeviceMapper;
 use crate::gdn::RecurrentBatchKind;
-use crate::paged_attention::{PagedAttentionMeta, block_hash::MultimodalKind};
+use crate::paged_attention::{
+    PagedAttentionMeta,
+    block_hash::{MultimodalAttentionPolicy, MultimodalKind},
+};
 
 const RGB: usize = 3;
 
@@ -38,6 +41,12 @@ pub struct PreparedImage {
     pub tokens: Vec<u32>,
 }
 
+/// A prompt's positions, one plane after another, and the position that follows it.
+pub struct PromptPositions {
+    pub planes: Vec<Vec<u32>>,
+    pub next: usize,
+}
+
 /// What an image model adds to the input-processor steps every such model shares.
 pub trait ImagePrompt: Send + Sync {
     /// The model name errors carry.
@@ -46,6 +55,14 @@ pub trait ImagePrompt: Send + Sync {
     fn placeholder(&self) -> u32;
     /// Tokens the published processor writes around each image's run.
     fn enclosing(&self) -> Option<[&'static str; 2]> {
+        None
+    }
+    /// How an image's tokens attend to one another.
+    fn attention(&self) -> MultimodalAttentionPolicy {
+        MultimodalAttentionPolicy::Causal
+    }
+    /// The positions of a whole prompt whose last images have these `grids`, where they are not a running count.
+    fn positions(&self, _ids: &[u32], _grids: &[(usize, usize)]) -> Option<PromptPositions> {
         None
     }
     /// `image` preprocessed on the CPU.
@@ -60,6 +77,8 @@ pub trait ImagePrompt: Send + Sync {
 #[derive(Default)]
 pub struct ImagePromptArgs {
     pub images: Vec<PromptImage>,
+    /// `(plane, every sequence's tokens)` of a prompt step
+    pub positions: Option<Tensor>,
 }
 
 /// How [`resized_rgb`] and [`rgb_tensor`] fill in what a preprocessor config leaves out.
@@ -221,10 +240,17 @@ impl ImagePromptProcessor {
             ))
             .into());
         };
-        let features = build_mm_features_from_ranges(
+        // the enclosing tokens are the same for every image
+        let around = usize::from(enclosing.is_some());
+        let ranges = ranges
+            .into_iter()
+            .map(|(start, len)| (start + around, len - 2 * around))
+            .collect::<Vec<_>>();
+        let features = build_mm_features_from_ranges_with_policy(
             &ranges,
             seq.image_hashes().unwrap_or_default(),
             MultimodalKind::Image,
+            self.0.attention(),
         );
         seq.set_mm_features(features);
         let has_prefill_toks = seq.has_prefill_toks();
@@ -234,6 +260,41 @@ impl ImagePromptProcessor {
         }
         seq.multimodal_mut().has_changed_prompt = true;
         Ok(())
+    }
+
+    // the step's own part of each prompt's positions, whose end each sequence keeps for decoding
+    fn step_positions(
+        &self,
+        seqs: &mut [&mut dyn MediaSequence],
+        config: Option<&Arc<dyn Any>>,
+        device: &Device,
+    ) -> anyhow::Result<Option<Tensor>> {
+        let mut parts = Vec::with_capacity(seqs.len());
+        for seq in seqs {
+            let grids = if seq.has_images() {
+                let images = self.prepared(&mut **seq, preprocessor_config(config))?;
+                images.iter().map(|image| image.grid).collect()
+            } else {
+                Vec::new()
+            };
+            let ids = seq.prompt_position_source_toks();
+            let Some(PromptPositions { planes, next }) = self.0.positions(ids, &grids) else {
+                return Ok(None);
+            };
+            // a prefix cache's hit leaves the rest of the prompt without a view of its own
+            let query = seq
+                .active_prompt_query_range()
+                .unwrap_or(seq.prefix_cache_len().min(ids.len())..ids.len());
+            let delta = i64::try_from(next)? - i64::try_from(ids.len())?;
+            seq.multimodal_mut().mrope_position_delta = Some(delta);
+            let len = query.len();
+            let part = planes
+                .iter()
+                .flat_map(|plane| plane[query.clone()].iter().copied())
+                .collect::<Vec<_>>();
+            parts.push(Tensor::from_vec(part, (planes.len(), len), &Device::Cpu)?);
+        }
+        Ok(Some(Tensor::cat(&parts, 1)?.to_device(device)?))
     }
 
     // the images past the prefix cache's hits, or the active chunk's; after a hit the sequence may keep only its last
@@ -324,7 +385,12 @@ impl MultimodalInputsProcessor for ImagePromptProcessor {
                 )?;
                 args.images.extend(self.active_images(&**seq, &images)?);
             }
+            args.positions = self.step_positions(input_seqs, other_config.as_ref(), device)?;
         }
+        let deltas = input_seqs
+            .iter()
+            .map(|seq| seq.multimodal().mrope_position_delta.unwrap_or(0))
+            .collect::<Vec<_>>();
         let kind = if is_prompt {
             RecurrentBatchKind::Prefill
         } else {
@@ -344,7 +410,7 @@ impl MultimodalInputsProcessor for ImagePromptProcessor {
             &[],
             args,
             kind,
-            None,
+            Some(&deltas),
         )
     }
 }

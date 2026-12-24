@@ -15,8 +15,9 @@ use inference_models_llama::{
     janus_pro::{JanusProConfig, inputs_processor::JanusProImagePrompt},
     sarashina2_vision::{Sarashina2VisionConfig, inputs_processor::SarashinaImagePrompt},
 };
-use inference_models_qwen::lighton_ocr::{
-    LightOnOcrConfig, inputs_processor::LightOnOcrImagePrompt,
+use inference_models_qwen::{
+    lighton_ocr::{LightOnOcrConfig, inputs_processor::LightOnOcrImagePrompt},
+    sensenova_u1::{SenseNovaU1Config, inputs_processor::SenseNovaImagePrompt},
 };
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_nn::media_inputs::{
@@ -28,6 +29,8 @@ mod traces;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/small_vlm_tiny");
 const GOLDEN: &str = "golden.json";
+// what a checkpoint without a processor config reads as
+const NO_PROCESSOR: &str = "{}";
 const GGUF: &str = "model.gguf";
 const MMPROJ: &str = "mmproj.gguf";
 const GGUF_EXTENSION: &str = "gguf";
@@ -193,7 +196,7 @@ fn check_images(prompt: &dyn ImagePrompt, fixture: &Path, golden: &Golden) -> an
     let config = ["preprocessor_config.json", "processor_config.json"]
         .iter()
         .find_map(|file| std::fs::read_to_string(fixture.join(file)).ok())
-        .ok_or_else(|| anyhow::anyhow!("no processor config"))?;
+        .unwrap_or_else(|| NO_PROCESSOR.to_string());
     let config = PreProcessorConfig::from_processor_config_json(&config)?;
     assert_eq!(prompt.placeholder(), golden.image_token);
     let mut runs = Vec::new();
@@ -328,4 +331,11 @@ async fn youtu_vl_answers_as_published() -> anyhow::Result<()> {
     let name = "youtu_vl";
     let config = YoutuVlConfig::from_json(&config(name)?)?;
     answers_as_published(name, &YoutuImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn sensenova_u1_answers_as_published() -> anyhow::Result<()> {
+    let name = "sensenova_u1";
+    let config = SenseNovaU1Config::from_json(&config(name)?)?;
+    answers_as_published(name, &SenseNovaImagePrompt::new(&config)).await
 }

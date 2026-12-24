@@ -1,13 +1,10 @@
-//! GGUF mmproj binding entries for CogVLM and SenseNova U1.
+//! GGUF mmproj binding entries for CogVLM.
 
 use anyhow::Result;
 use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding};
 
 pub const COGVLM_PROJECTOR: &str = "cogvlm";
 pub const COGVLM_TEXT_ARCH: &str = "cogvlm";
-
-pub const SENSENOVA_U1_PROJECTOR: &str = "sensenova_u1";
-pub const SENSENOVA_U1_TEXT_ARCH: &str = "sensenova_u1";
 
 pub fn build_passthrough_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     let mut map = GgufBindingMap::new();

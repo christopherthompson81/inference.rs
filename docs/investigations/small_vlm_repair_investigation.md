@@ -119,7 +119,7 @@ a tall image, and a two-image chat; one at a time, the last again on a warm pref
 grid's y and z. A Qwen2-VL tower with 16 heads and over 4,096 patches has more rows. Any model on that tower fails the
 same way, before this work too.
 
-**Implication**: the launch is split into batches of rows, with a case of 65,535 + 8 rows in the tensor crate's tests.
+**Implication**: the launch is split into batches of rows, with a case of 65,538 rows in the tensor crate's tests.
 
 ## Run 7 - 2026-12-23 18:33
 
@@ -134,3 +134,47 @@ same way, before this work too.
   GGUF tokenizer did not know. Both are added; the split is the published tokenizer.json's.
 
 **Implication**: next are its published weights.
+
+## Run 8 - 2026-12-23 18:59
+
+**Question**: do Youtu-VL, and the GGUF pairs of Sarashina2-Vision and Janus Pro, answer as their references?
+
+**Commands**: `scripts/small_vlm_parity.py youtu_vl CHECKPOINT IMAGES --remote CODE`, bf16 on CUDA and f32 on the CPU; the
+GGUF pairs with `--gguf TEXT,MMPROJ --gguf-reference llama-server`.
+
+**Finding**:
+
+- Youtu-VL 4B in f32 gives the published code's text, two images and two-image chat exactly (12 tokens each), within
+  0.0078, alone, on a warm cache and at once. Before that, one long f32 answer on the CPU took the reference ten
+  minutes and was given up.
+- In bf16 the prompts all have the published length, and three of six answers keep their 48 tokens; the others part at
+  token 11, 15 and 43 between wordings that both make sense. The largest difference is 1.24, in a step both answer alike.
+  F32 agrees within 0.008, so this is bf16's rounding in a model of 32 layers with a tower of 27.
+- Sarashina2.2-Vision 3B Q8_0: the text prompt agrees for 48 of 48 tokens within 0.24. On images llama.cpp writes
+  `<|vision_start|>` and `<|vision_end|>`, which this tokenizer spells out as text, for the model's own `<|prefix|>` and
+  `<|suffix|>`, so its prompts are 12 tokens longer and the answers part. Its conversion also drops the norm after the
+  merger. No parity on images can be had there; the engine's answers describe the images.
+- Janus Pro 7B Q4_K_M: the text prompt agrees within 0.20. llama.cpp's image prompt is one token short of
+  Transformers' (627 for 628) and the answers part. The engine reads the page and describes the photos.
+
+**Implication**: safetensors rest on real parity, those two GGUF pairs on the tiny pairs' parity with the published code.
+
+## Run 9 - 2026-12-23 18:59
+
+**Question**: does SenseNova U1's understanding side answer as its published code does?
+
+**Command**: `scripts/small_vlm_tiny_reference.py --only sensenova_u1 --remote CODE`, then the tests.
+
+**Finding**:
+
+- An image takes one step of the text's count, its cells carry rows and columns in the other half of each head, and
+  they see each other in both directions. With that written, the first run was within 2.3e-5 of the published code on
+  the CPU, paged or not, alone, together and over cached prefixes.
+- The first fixture hid two mistakes (a causal image and CLIP's normalization moved logits by 0.27 and 0.28); smaller
+  cell weights and larger patch weights show every one, from 0.31 to 12.3.
+- The model publishes no `tokenizer.json`, only the slow tokenizer's files, and no processor config. The fixture does
+  the same, and the engine builds both.
+- llama.cpp's projector conversion fails on the published config (it looks for `vision_config` inside
+  `vision_config`); the script hands it a config that has one.
+
+**Implication**: next is a real GGUF against llama.cpp; the safetensors are 35 GB with the generation side.

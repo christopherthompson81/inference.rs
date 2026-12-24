@@ -21,9 +21,10 @@ use crate::{
         Activation, CausalMasker, F32RmsNorm, FusedGateUpMlp, Gemma3RopeScalingConfig,
         Gemma3RopeSpec, Gemma3RotaryEmbedding, GemmaRmsNorm, Llama3RopeConfig, Llama3RopeSpec,
         Llama3RotaryEmbedding, Mlp, PhiRopeConfig, PhiRotaryEmbedding, PlainMlp,
-        Qwen2VLRotaryEmbedding, Qwen3VLRotaryEmbedding, RmsNorm, RotaryEmbedding, XIelu,
-        YarnRopeConfig, embedding, embedding_with_legacy_tied_uqff, layer_norm,
-        masker::CausalMaskConfig, masker::PastKvLenCache,
+        Qwen2VLRotaryEmbedding, Qwen3VLRotaryEmbedding, RmsNorm, RopeSection, RotaryEmbedding,
+        SectionedRotaryEmbedding, XIelu, YarnRopeConfig, embedding,
+        embedding_with_legacy_tied_uqff, layer_norm, masker::CausalMaskConfig,
+        masker::PastKvLenCache,
     },
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
     moe::ExpertProjNames,
@@ -118,6 +119,8 @@ pub enum RopeKind {
         /// Optional pairing override for chunked M-RoPE; defaults to `is_gptx`.
         is_gpt_neox: Option<bool>,
     },
+    /// A plane of positions and a base for each section of a head (SenseNova U1); the model sets the tables.
+    Sectioned(Vec<RopeSection>),
 }
 
 impl Default for RopeKind {
@@ -225,6 +228,11 @@ pub enum QkNorm {
         q: &'static str,
         k: &'static str,
     },
+    /// A norm of its own for each half of a head, before RoPE (SenseNova U1).
+    HalvesBeforeRope {
+        q: [&'static str; 2],
+        k: [&'static str; 2],
+    },
     /// One norm over the whole q and k projections, before the head split (OLMo 2, OLMoE).
     FullWidth {
         q: &'static str,
@@ -238,11 +246,13 @@ impl QkNorm {
         k: "k_norm",
     };
 
-    fn names(self) -> (&'static str, &'static str) {
+    /// The names of q's norms and of k's.
+    fn names(self) -> (Vec<&'static str>, Vec<&'static str>) {
         match self {
             Self::BeforeRope { q, k } | Self::AfterRope { q, k } | Self::FullWidth { q, k } => {
-                (q, k)
+                (vec![q], vec![k])
             }
+            Self::HalvesBeforeRope { q, k } => (q.to_vec(), k.to_vec()),
         }
     }
 }
@@ -444,6 +454,10 @@ impl DecoderSpec {
                 )?)
             });
         }
+        if let RopeKind::Sectioned(sections) = kind {
+            let rope = SectionedRotaryEmbedding::new(sections, device)?;
+            return Ok(LayerRope::Sectioned(rope));
+        }
         if let RopeKind::Phi(cfg) = kind {
             let factor = |name| {
                 vb_m.contains_tensor(name)
@@ -532,7 +546,9 @@ impl DecoderSpec {
                 };
                 Ok(Gemma3RotaryEmbedding::new(is_gptx, dtype, spec, device)?.into_inner())
             }
-            RopeKind::Phi(_) | RopeKind::MRope { .. } => unreachable!("built by `rope`"),
+            RopeKind::Phi(_) | RopeKind::MRope { .. } | RopeKind::Sectioned(_) => {
+                unreachable!("built by `rope`")
+            }
         }
     }
 
@@ -565,6 +581,7 @@ pub enum LayerRope {
     Phi(PhiRotaryEmbedding),
     MRope(Qwen2VLRotaryEmbedding),
     InterleavedMRope(Qwen3VLRotaryEmbedding),
+    Sectioned(SectionedRotaryEmbedding),
 }
 
 impl LayerRope {
@@ -577,6 +594,7 @@ impl LayerRope {
         match self {
             Self::MRope(rope) => Some(rope.compute_cos_sin(position_ids, dtype)),
             Self::InterleavedMRope(rope) => Some(rope.compute_cos_sin(position_ids, dtype)),
+            Self::Sectioned(rope) => Some(rope.compute_cos_sin(position_ids, dtype)),
             Self::Plain(_) | Self::Phi(_) => None,
         }
     }
@@ -591,6 +609,12 @@ impl LayerRope {
         let applied = match self {
             Self::MRope(rope) => rope.forward(tables, &mut q, &mut k),
             Self::InterleavedMRope(rope) => rope.forward(tables, &mut q, &mut k),
+            Self::Sectioned(rope) => {
+                return Some(
+                    rope.forward(tables, &q)
+                        .and_then(|q| Ok((q, rope.forward(tables, &k)?))),
+                );
+            }
             Self::Plain(_) | Self::Phi(_) => return None,
         };
         Some(applied.map(|()| (q, k)))
@@ -606,7 +630,7 @@ impl LayerRope {
         match self {
             Self::Plain(rope) => rope.forward(q, k, positions),
             Self::Phi(rope) => rope.forward(q, k, positions, position_ids),
-            Self::MRope(_) | Self::InterleavedMRope(_) => {
+            Self::MRope(_) | Self::InterleavedMRope(_) | Self::Sectioned(_) => {
                 unreachable!("M-RoPE reads the forward's tables")
             }
         }
@@ -693,6 +717,11 @@ pub trait LayerAttention: Send + Sync {
     /// Whether a captured CUDA decode graph replays this layer correctly.
     fn cuda_decode_graphs(&self) -> bool {
         Self::CUDA_DECODE_GRAPHS
+    }
+
+    /// The (cos, sin) for a step's planes of positions, where the layer rotates by more than a count.
+    fn rope_tables(&self, _planes: &Tensor, _dtype: DType) -> Option<Result<(Tensor, Tensor)>> {
+        None
     }
 
     /// The tensors ISQ leaves alone, under `self_attn`.
@@ -1045,13 +1074,23 @@ impl AttentionBlock {
                     QkNorm::FullWidth { .. } => (spec.num_heads * head_dim, spec.num_kv_heads * head_dim),
                     _ => (head_dim, head_dim),
                 };
-                let norm = |name, width| {
-                    Norm::new(
-                        spec.qk_norm_kind.unwrap_or(spec.norm),
-                        width,
-                        spec.rms_norm_eps,
-                        mapper.set_device(layer_idx, vb.pp(name), false),
-                    )
+                let norm = |names: Vec<&str>, width: usize| -> Result<Norm> {
+                    let width = width / names.len();
+                    let mut norms = names
+                        .into_iter()
+                        .map(|name| {
+                            Norm::new(
+                                spec.qk_norm_kind.unwrap_or(spec.norm),
+                                width,
+                                spec.rms_norm_eps,
+                                mapper.set_device(layer_idx, vb.pp(name), false),
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(match norms.len() {
+                        1 => norms.remove(0),
+                        _ => Norm::Split(norms),
+                    })
                 };
                 Ok((placement, norm(q, q_width)?, norm(k, k_width)?))
             })
@@ -1246,9 +1285,13 @@ impl AttentionBlock {
         let Some(rope) = &self.rotary_emb else {
             // a NoPE layer still norms each head (EXAONE 4's global layers)
             let (q, k) = match &self.qk_norm {
-                Some((QkNorm::BeforeRope { .. } | QkNorm::AfterRope { .. }, q_norm, k_norm)) => {
-                    (q_norm.forward(&q)?, k_norm.forward(&k)?)
-                }
+                Some((
+                    QkNorm::BeforeRope { .. }
+                    | QkNorm::HalvesBeforeRope { .. }
+                    | QkNorm::AfterRope { .. },
+                    q_norm,
+                    k_norm,
+                )) => (q_norm.forward(&q)?, k_norm.forward(&k)?),
                 Some((QkNorm::FullWidth { .. }, ..)) | None => (q, k),
             };
             let Some(scale) = self.no_rope_scale else {
@@ -1260,7 +1303,18 @@ impl AttentionBlock {
             return Ok((scale.apply(&q, positions)?, k));
         };
         match (&**rope, &self.qk_norm) {
-            (LayerRope::MRope(_) | LayerRope::InterleavedMRope(_), None) => {
+            (
+                LayerRope::Sectioned(_),
+                Some((QkNorm::BeforeRope { .. } | QkNorm::HalvesBeforeRope { .. }, q_norm, k_norm)),
+            ) => {
+                let (q, k) = (q_norm.forward(&q)?, k_norm.forward(&k)?);
+                let tables = ctx.rope_tables(q.device())?;
+                return rope.apply_mrope(tables, q, k).expect("a sectioned layer");
+            }
+            (
+                LayerRope::MRope(_) | LayerRope::InterleavedMRope(_) | LayerRope::Sectioned(_),
+                None,
+            ) => {
                 let tables = ctx.rope_tables(q.device())?;
                 return rope.apply_mrope(tables, q, k).expect("an M-RoPE layer");
             }
@@ -1276,7 +1330,10 @@ impl AttentionBlock {
                 let tables = ctx.rope_tables(q.device())?;
                 return rope.forward_qk_norm(tables, &q, &k, q_weight, k_weight, q_eps, k_eps);
             }
-            (LayerRope::MRope(_) | LayerRope::InterleavedMRope(_), Some(_)) => {
+            (
+                LayerRope::MRope(_) | LayerRope::InterleavedMRope(_) | LayerRope::Sectioned(_),
+                Some(_),
+            ) => {
                 inference_tensor::bail!(
                     "M-RoPE takes q/k norm only fused before interleaved M-RoPE"
                 )
@@ -1285,15 +1342,13 @@ impl AttentionBlock {
         }
         let position_ids = match **rope {
             LayerRope::Phi(_) => ctx.position_ids_vec(),
-            LayerRope::Plain(_) | LayerRope::MRope(_) | LayerRope::InterleavedMRope(_) => {
-                Vec::new()
-            }
+            _ => Vec::new(),
         };
         let positions = ctx
             .text_positions(q.device(), q.dim(2)?)?
             .ok_or_else(|| inference_tensor::Error::msg("missing RoPE positions"))?;
         let (q, k) = match &self.qk_norm {
-            Some((QkNorm::BeforeRope { .. }, q_norm, k_norm)) => {
+            Some((QkNorm::BeforeRope { .. } | QkNorm::HalvesBeforeRope { .. }, q_norm, k_norm)) => {
                 match (&**rope, q_norm.rms_params(), k_norm.rms_params()) {
                     (LayerRope::Plain(rope), Some((q_weight, q_eps)), Some((k_weight, k_eps))) => {
                         rope.forward_qk_norm(&q, &k, q_weight, k_weight, q_eps, k_eps, positions)?
@@ -1332,8 +1387,16 @@ impl AttentionBlock {
     fn qk_norm_residual(&self, uvb: &UnVarBuilder) {
         if let Some((placement, q_norm, k_norm)) = &self.qk_norm {
             let (q, k) = placement.names();
-            q_norm.add_residual(&uvb.pp(q));
-            k_norm.add_residual(&uvb.pp(k));
+            for (names, norm) in [(q, q_norm), (k, k_norm)] {
+                match norm {
+                    Norm::Split(norms) => {
+                        for (name, norm) in names.into_iter().zip(norms) {
+                            norm.add_residual(&uvb.pp(name));
+                        }
+                    }
+                    norm => norm.add_residual(&uvb.pp(names[0])),
+                }
+            }
         }
     }
 }
@@ -1364,8 +1427,16 @@ impl LayerAttention for AttentionBlock {
     fn cuda_decode_graphs(&self) -> bool {
         !matches!(
             self.rotary_emb.as_deref(),
-            Some(LayerRope::Phi(_) | LayerRope::MRope(_) | LayerRope::InterleavedMRope(_))
+            Some(
+                LayerRope::Phi(_)
+                    | LayerRope::MRope(_)
+                    | LayerRope::InterleavedMRope(_)
+                    | LayerRope::Sectioned(_)
+            )
         )
+    }
+    fn rope_tables(&self, planes: &Tensor, dtype: DType) -> Option<Result<(Tensor, Tensor)>> {
+        self.rotary_emb.as_deref()?.mrope_cos_sin(planes, dtype)
     }
     fn add_residual(&self, uvb: &UnVarBuilder) {
         self.qk_norm_residual(uvb);
@@ -1400,6 +1471,8 @@ pub enum Norm {
     F32Rms(F32RmsNorm),
     /// No stored weights: unit scale, zero shift.
     Bare(LayerNorm),
+    /// Equal parts of the features, each with its own norm.
+    Split(Vec<Self>),
 }
 
 impl Norm {
@@ -1423,6 +1496,17 @@ impl Norm {
             Self::Gemma(norm) => norm.forward(xs),
             Self::Layer(norm) | Self::Bare(norm) => norm.forward(xs),
             Self::F32Rms(norm) => norm.forward(xs),
+            Self::Split(norms) => {
+                let width = xs.dim(D::Minus1)? / norms.len();
+                let parts = norms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, norm)| {
+                        norm.forward(&xs.narrow(D::Minus1, i * width, width)?.contiguous()?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Tensor::cat(&parts, D::Minus1)
+            }
         }
     }
 
@@ -1432,7 +1516,7 @@ impl Norm {
             Self::Rms(norm) => norm.forward_residual(x, residual),
             Self::Gemma(norm) => norm.forward_residual(x, residual),
             Self::F32Rms(norm) => norm.forward_residual(x, residual),
-            Self::Layer(_) | Self::Bare(_) => self.forward(x)? + residual,
+            Self::Layer(_) | Self::Bare(_) | Self::Split(_) => self.forward(x)? + residual,
         }
     }
 
@@ -1441,7 +1525,7 @@ impl Norm {
         match self {
             Self::Rms(norm) => norm.forward_add_rms_norm(x, residual),
             Self::Gemma(norm) => norm.forward_add_rms_norm(x, residual),
-            Self::F32Rms(_) | Self::Layer(_) | Self::Bare(_) => {
+            Self::F32Rms(_) | Self::Layer(_) | Self::Bare(_) | Self::Split(_) => {
                 let xs = (x + residual)?;
                 let normed = self.forward(&xs)?;
                 Ok((xs, normed))
@@ -1482,6 +1566,7 @@ impl Norm {
             Self::Layer(norm) => uvb.add(norm),
             Self::F32Rms(norm) => uvb.add(norm),
             Self::Bare(_) => {}
+            Self::Split(_) => unreachable!("each part goes under its own name"),
         }
     }
 
@@ -1490,7 +1575,7 @@ impl Norm {
         match self {
             Self::Rms(norm) => Some((norm.weight(), norm.eps())),
             Self::Gemma(norm) => Some((norm.weight(), norm.eps())),
-            Self::Layer(_) | Self::F32Rms(_) | Self::Bare(_) => None,
+            Self::Layer(_) | Self::F32Rms(_) | Self::Bare(_) | Self::Split(_) => None,
         }
     }
 }

@@ -19,7 +19,9 @@ import importlib
 import importlib.util
 import itertools
 import json
+import shutil
 import sys
+import tempfile
 import types
 from contextlib import contextmanager
 from pathlib import Path
@@ -152,13 +154,18 @@ class SmallVlm:
     CHATS = CHATS
     # whether a chat takes more than one
     TWO_IMAGES = True
-    # prefixes of published tensors the fixture leaves out
+    # parts of the names of published tensors the fixture leaves out
     ABSENT = ()
     # what the converted pair answers instead, where the conversion loses something: a context
     as_gguf = None
 
     def __init__(self, out, remote=None):
         self.out, self.remote = out, remote
+
+    @contextmanager
+    def mmproj_source(self):
+        """The checkpoint as llama.cpp's projector conversion can read it."""
+        yield self.out
 
     def token(self, name):
         return next(i for i, tiny in enumerate(llama_cpp.SPECIALS) if self.SPECIALS.get(tiny, tiny) == name)
@@ -184,7 +191,7 @@ class SmallVlm:
         dtype_name = "dtype" if transformers.__version__ >= "5" else "torch_dtype"
         self.model, info = kind.from_pretrained(self.out, **{dtype_name: dtype}, attn_implementation=self.ATTENTION,
                                                 output_loading_info=True, **kwargs)
-        missing = [key for key in info["missing_keys"] if not key.startswith(self.ABSENT)]
+        missing = [key for key in info["missing_keys"] if not any(part in key for part in self.ABSENT)]
         assert not missing and not info["unexpected_keys"], info
         self.model.to(device).eval()
 
@@ -756,9 +763,170 @@ class YoutuVl(SmallVlm):
         }
 
 
+class SenseNovaU1(SmallVlm):
+    """The understanding side; its published code is the `neo_unify` package of its repository."""
+
+    # replaced in this order
+    SPECIALS = {"<|endoftext|>": "<|reserved|>", "<|pad|>": "<|endoftext|>", "<|begin|>": "<|im_start|>",
+                "<|end|>": "<|im_end|>", "[gMASK]": "<img>", "<|user|>": "</img>",
+                "<|observation|>": "<IMG_CONTEXT>"}
+    GGUF_PRE = "qwen2"
+    WIDTH, PATCH = 32, 16
+    # generation's own copies of the layers and its heads
+    ABSENT = ("_mot_gen", "fm_modules.")
+    TEMPLATE = (
+        "{%- for message in messages %}{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>' + '\n' }}"
+        "{%- endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- endif %}"
+    )
+
+    def config(self):
+        return {
+            "architectures": ["NEOChatModel"], "downsample_ratio": 0.5, "eos_token_id": self.token("<|im_end|>"),
+            "llm_config": {
+                "architectures": ["Qwen3ForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+                "bos_token_id": self.token("<|endoftext|>"), "eos_token_id": self.token("<|im_end|>"),
+                "head_dim": HEAD_DIM, "hidden_act": "silu", "hidden_size": HIDDEN, "intermediate_size": FF,
+                "max_position_embeddings": 4096, "max_position_embeddings_hw": 10000, "max_window_layers": LAYERS,
+                "model_type": "qwen3", "num_attention_heads": HEADS, "num_hidden_layers": LAYERS,
+                "num_key_value_heads": KV_HEADS, "rms_norm_eps": 1e-06, "rope_scaling": None, "rope_theta": 5000000.0,
+                "rope_theta_hw": 10000.0, "sliding_window": None, "torch_dtype": "bfloat16", "use_cache": False,
+                "use_deepep": False, "use_sliding_window": False, "vocab_size": VOCAB, "pure_llm": False,
+            },
+            "model_type": "neo_chat", "pad_token_id": self.token("<|endoftext|>"), "template": "neo1_0",
+            "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_backbone_lora": 0, "use_llm_lora": 0,
+            "min_pixels": 65536, "max_pixels": 16777216, "patch_size": self.PATCH, "time_schedule": "standard",
+            "time_shift_type": "exponential", "base_shift": 0.5, "max_shift": 1.15, "base_image_seq_len": 64,
+            "max_image_seq_len": 4096, "noise_scale_mode": "resolution", "noise_scale_base_image_seq_len": 64,
+            "add_noise_scale_embedding": True, "noise_scale_max_value": 16.0, "noise_scale": 1.0, "fm_head_dim": 32,
+            "fm_head_layers": 2, "fm_head_mlp_ratio": 1, "concat_time_token_num": 0, "use_pixel_head": True,
+            "vision_config": {
+                "architectures": ["NEOVisionModel"], "attention_dropout": 0.0, "llm_hidden_size": HIDDEN,
+                "downsample_ratio": 0.5, "hidden_size": self.WIDTH, "model_type": "neo_vision",
+                "rope_theta_vision": 10000.0, "max_position_embeddings_vision": 10000, "num_channels": 3,
+                "patch_size": self.PATCH, "torch_dtype": "bfloat16", "min_pixels": 65536, "max_pixels": 16777216,
+            },
+            # the published tokenizer fixes it at 151669
+            "image_token_id": self.token("<IMG_CONTEXT>"),
+        }
+
+    def weights(self):
+        t = decoder_weights("language_model.model") | {"language_model.lm_head.weight": rand(VOCAB, HIDDEN, std=0.5)}
+        for layer in range(LAYERS):
+            t |= {f"language_model.model.layers.{layer}.self_attn.{name}.weight": norm(HEAD_DIM // 2)
+                  for name in ["q_norm", "k_norm", "q_norm_hw", "k_norm_hw"]}
+        tower = "vision_model.embeddings"
+        return t | {
+            f"{tower}.patch_embedding.weight": rand(self.WIDTH, 3, self.PATCH, self.PATCH, std=0.4),
+            f"{tower}.patch_embedding.bias": rand(self.WIDTH, std=0.1),
+            f"{tower}.dense_embedding.weight": rand(HIDDEN, self.WIDTH, 2, 2, std=0.2),
+            f"{tower}.dense_embedding.bias": rand(HIDDEN, std=0.1),
+        }
+
+    @contextmanager
+    def mmproj_source(self):
+        # the conversion has already descended into the vision config when it looks for one
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(shutil.copytree(self.out, Path(folder) / self.out.name))
+            config = self.config()
+            config["vision_config"]["vision_config"] = dict(config["vision_config"])
+            (source / "config.json").write_text(json.dumps(config))
+            yield source
+
+    def write_processor(self):
+        # published as the slow tokenizer's files alone
+        tokenizer = self.read("tokenizer.json")
+        (self.out / "tokenizer.json").unlink()
+        (self.out / "vocab.json").write_text(json.dumps(tokenizer["model"]["vocab"]) + "\n")
+        (self.out / "merges.txt").write_text("\n".join(["#version: 0.2", *tokenizer["model"]["merges"]]) + "\n")
+        added = {str(token.pop("id")): token for token in tokenizer["added_tokens"]}
+        self.edit_tokenizer_config(tokenizer_class="Qwen2Tokenizer", add_bos_token=False, added_tokens_decoder=added,
+                                   bos_token=None, eos_token="<|im_end|>", pad_token="<|endoftext|>",
+                                   chat_template=self.TEMPLATE)
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer
+
+        self.modeling = published("published_neo", self.remote, "modeling_neo_chat")
+        self.text = published("published_neo", self.remote, "modeling_qwen3")
+        self.vision = published("published_neo", self.remote, "modeling_neo_vit")
+        self.images = published("published_neo", self.remote, "utils")
+        self.conversation = published("published_neo", self.remote, "conversation")
+        self.text.set_attn_backend("sdpa")
+        self.load_model(self.modeling.NEOChatModel, dtype, device, **kwargs)
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        ids = self.tokenizer.convert_tokens_to_ids(["<IMG_CONTEXT>", "<img>"])
+        self.image_token = self.model.img_context_token_id = ids[0]
+        self.model.img_start_token_id = ids[1]
+        self.mean, self.std, self.resample = self.images.IMAGENET_MEAN, self.images.IMAGENET_STD, None
+
+    def stops(self):
+        return [self.token("<|im_end|>")]
+
+    def pixels(self, image):
+        resized = self.images.dynamic_preprocess_native_resolution(image)
+        if self.resample is not None:
+            height, width = self.images.smart_resize(image.height, image.width)
+            resized = image.resize((width, height), self.resample)
+        pixels = torch.from_numpy(np.array(resized)).permute(2, 0, 1).float() / 255
+        shaped = lambda values: torch.tensor(values)[:, None, None]
+        return (pixels - shaped(self.mean)) / shaped(self.std)
+
+    def inputs(self, turns, images):
+        template = self.conversation.get_conv_template("neo1_0")
+        for role, shown, text in turns:
+            template.append_message(template.roles[role == "assistant"], "<image>\n" * len(shown) + text)
+        template.append_message(template.roles[1], None)
+        text = template.get_prompt()
+        patches = [self.images.preprocess_pixel_values(self.pixels(images[i])) for _, shown, _ in turns for i in shown]
+        for _, grid in patches:
+            text = text.replace("<image>", "<img>" + "<IMG_CONTEXT>" * (int(grid.prod()) // 4) + "</img>", 1)
+        inputs = {"input_ids": self.tokenizer(text, return_tensors="pt")["input_ids"]}
+        if patches:
+            inputs |= {"pixel_values": torch.cat([p for p, _ in patches]), "grid_hw": torch.cat([g for _, g in patches])}
+        return inputs
+
+    @torch.no_grad()
+    def answer(self, inputs, fed=None):
+        ids, grid, tokens, logits = inputs["input_ids"], inputs.get("grid_hw"), [], []
+        text = self.model.language_model
+        for step in range(STEPS):
+            embeds = text.get_input_embeddings()(ids).clone()
+            if grid is not None:
+                embeds[ids == self.image_token] = self.model.extract_feature(inputs["pixel_values"], grid_hw=grid)
+            indexes = self.model.get_thw_indexes(ids[0], grid)
+            logits.append(text(inputs_embeds=embeds, indexes=indexes, use_cache=False).logits[0, -1].float())
+            tokens.append(int(logits[-1].argmax()) if fed is None else fed[step])
+            ids = torch.cat([ids, torch.tensor([[tokens[-1]]])], 1)
+        return tokens, torch.stack(logits)
+
+    def model_mistakes(self):
+        def indexed(change):
+            return lambda: patched(self.model, "get_thw_indexes", lambda get: lambda ids, grid: change(get(ids, grid)))
+
+        @contextmanager
+        def columns_first():
+            turned = lambda build: lambda *args, **kwargs: build(*args, **kwargs)[::-1]
+            with patched(self.modeling, "build_abs_positions_from_grid_hw", turned), \
+                    patched(self.vision, "build_abs_positions_from_grid_hw", turned):
+                yield
+
+        counted = lambda t: torch.stack([torch.arange(t.shape[1]), t[1], t[2]])
+        flat = lambda t: torch.stack([t[0], 0 * t[0], 0 * t[0]])
+        causal = lambda _: lambda index: torch.full((1, 1, len(index), len(index)), float("-inf")).triu(1)
+        return {
+            "adjacent rotary pairs": lambda: patched(self.text, "apply_rotary_pos_emb", lambda _: interleaved_rotary),
+            "a position for every image token": indexed(counted),
+            "no rows and columns": indexed(flat),
+            "rows read as columns": columns_first,
+            "a causal image": lambda: patched(self.text, "create_block_causal_mask", causal),
+            "CLIP's normalization": lambda: patched(self, "mean", lambda _: CLIP_MEAN),
+            "a bilinear resize": lambda: patched(self, "resample", lambda _: Image.Resampling.BILINEAR),
+        }
+
+
 MODELS = {"lighton_ocr": LightOnOcr, "janus_pro": JanusPro}
 # their published code is not in Transformers
-REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl}
+REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl, "sensenova_u1": SenseNovaU1}
 
 
 def answered(vlm, images):
@@ -808,7 +976,8 @@ def record(vlm, llama):
     print([(len(c["ids"]), c["tokens"]) for c in chats])
     if vlm.GGUF_PRE:
         llama_cpp.convert(llama, vlm.out, vlm.GGUF_PRE, vlm.out / "model.gguf")
-        llama_cpp.convert(llama, vlm.out, vlm.GGUF_PRE, vlm.out / "mmproj.gguf", flags=["--mmproj"])
+        with vlm.mmproj_source() as source:
+            llama_cpp.convert(llama, source, vlm.GGUF_PRE, vlm.out / "mmproj.gguf", flags=["--mmproj"])
     return [f"{vlm.out.name}: {name} moves the logits by {by:.3g}" for name, by in wrong.items() if by < VISIBLE]
 
 

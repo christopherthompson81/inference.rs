@@ -51,6 +51,7 @@ pub mod qwen2_audio_bindings;
 pub mod qwen_multimodal_bindings;
 pub mod rwkv_tokenizer;
 mod sarashina2_vision_bindings;
+mod sensenova_u1_bindings;
 pub mod sentencepiece_tokenizer;
 pub mod speech_bindings;
 pub mod ultravox_bindings;

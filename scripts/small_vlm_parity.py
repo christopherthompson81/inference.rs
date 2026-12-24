@@ -122,6 +122,7 @@ def main():
     parser.add_argument("--question", default=QUESTION)
     parser.add_argument("--gguf", help="the text and projector GGUF paths, to serve in place of the checkpoint")
     parser.add_argument("--gguf-reference", help="llama.cpp's llama-server, to compare the GGUFs with")
+    parser.add_argument("--reference-args", default="", help="more arguments for llama-server")
     parser.add_argument("--serve-args", default="", help="more arguments for `inference serve`")
     args = parser.parse_args()
 
@@ -134,7 +135,7 @@ def main():
     question = lambda chat: ask(args.port, args.images, chat, args.max_tokens)
     if args.gguf_reference:
         command = [args.gguf_reference, "-m", str(text_file), "--mmproj", str(projector), "--port", str(args.port),
-                   "-c", str(CONTEXT), "-np", "1", "-ngl", "99", "--jinja"]
+                   "-c", str(CONTEXT), "-np", "1", "-ngl", "99", "--jinja", *args.reference_args.split()]
         expected = serve(command, args.port, lambda: [question(chat)[0] for chat in chats])
     else:
         expected = reference_answers(args, chats)

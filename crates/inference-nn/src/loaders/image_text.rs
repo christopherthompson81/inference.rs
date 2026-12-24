@@ -76,6 +76,10 @@ impl ImageTextLayout {
 /// A model of an image tower and a text decoder; every loader trait follows from this one.
 pub trait ImageTextLoader: Send + Sync {
     fn layout(&self, config: &str) -> Result<ImageTextLayout>;
+    /// What a turn opens with for each of its images, where the chat template takes plain text.
+    fn image_text(&self) -> Option<&'static str> {
+        None
+    }
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
     fn load_model(
         &self,
@@ -87,9 +91,20 @@ pub trait ImageTextLoader: Send + Sync {
     ) -> Result<Box<dyn MultimodalModel + Send + Sync>>;
 }
 
-struct ImageTextPrefixer;
+struct ImageTextPrefixer(Option<&'static str>);
 
-impl MultimodalPromptPrefixer for ImageTextPrefixer {}
+impl MultimodalPromptPrefixer for ImageTextPrefixer {
+    fn prefix_image(&self, image_indices: Vec<usize>, prompt: &str) -> String {
+        match self.0 {
+            Some(image) => format!("{image}\n").repeat(image_indices.len()) + prompt,
+            None => prompt.to_string(),
+        }
+    }
+
+    fn placed_image(&self) -> Option<&'static str> {
+        self.0
+    }
+}
 
 impl<T: ImageTextLoader> MultimodalModelLoader for T {
     fn load(
@@ -133,7 +148,7 @@ impl<T: ImageTextLoader> MultimodalModelLoader for T {
     }
 
     fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
-        Arc::new(ImageTextPrefixer)
+        Arc::new(ImageTextPrefixer(self.image_text()))
     }
 
     fn get_device_for_tensor(

@@ -115,7 +115,6 @@ mod rnd1_tiny;
 mod rope_encoder_embedding_tiny;
 mod rwkv_tiny;
 mod seed_oss_tiny;
-mod sensenova_u1_tiny;
 mod silero_tiny;
 mod small_vlm_tiny;
 mod smallthinker_tiny;

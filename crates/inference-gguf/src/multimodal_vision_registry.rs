@@ -48,6 +48,7 @@ use super::{
     sarashina2_vision_bindings::{
         self, build_sarashina2_vision_bindings, synthesize_sarashina2_vision_config,
     },
+    sensenova_u1_bindings::{self, build_sensenova_u1_bindings, synthesize_sensenova_u1_config},
     ultravox_bindings::{self, build_ultravox_bindings, synthesize_ultravox_config},
     vlm_bindings,
     voxtral_bindings::{self, build_voxtral_bindings, synthesize_voxtral_config},
@@ -151,6 +152,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::NemotronTranscribe
                 | NativeMultimodalGgufFamily::Lfm2Audio
                 | NativeMultimodalGgufFamily::JanusPro
+                | NativeMultimodalGgufFamily::SenseNovaU1
                 | NativeMultimodalGgufFamily::LightOnOcr
                 | NativeMultimodalGgufFamily::Sarashina2Vision
                 | NativeMultimodalGgufFamily::Qwen2Audio
@@ -234,6 +236,7 @@ impl NativeMultimodalGgufFamily {
             Self::Qwen2Audio => synthesize_qwen2_audio_config(archive).map(Some),
             Self::Ultravox => synthesize_ultravox_config(archive).map(Some),
             Self::VoxtralChat => synthesize_voxtral_config(archive).map(Some),
+            Self::SenseNovaU1 => synthesize_sensenova_u1_config(archive).map(Some),
             Self::YoutuVl => synthesize_youtu_vl_config(archive).map(Some),
             _ => Ok(None),
         }
@@ -332,7 +335,8 @@ impl NativeMultimodalGgufFamily {
             Self::Ultravox => build_ultravox_bindings(archive),
             Self::VoxtralChat => build_voxtral_bindings(archive),
             Self::YoutuVl => build_youtu_vl_bindings(archive),
-            Self::CogVlm | Self::SenseNovaU1 => vlm_bindings::build_passthrough_bindings(archive),
+            Self::SenseNovaU1 => build_sensenova_u1_bindings(archive),
+            Self::CogVlm => vlm_bindings::build_passthrough_bindings(archive),
         }
     }
 }
@@ -507,8 +511,8 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 40] = [
         NativeMultimodalGgufFamily::CogVlm,
     ),
     (
-        vlm_bindings::SENSENOVA_U1_PROJECTOR,
-        vlm_bindings::SENSENOVA_U1_TEXT_ARCH,
+        sensenova_u1_bindings::PROJECTOR,
+        sensenova_u1_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::SenseNovaU1,
     ),
 ];
