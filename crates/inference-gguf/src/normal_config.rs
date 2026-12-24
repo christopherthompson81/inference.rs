@@ -1589,15 +1589,29 @@ fn build_rnd1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(value)
 }
 
+// the config's whole vocabulary map serves only to name the tokens that start so
+const CHAMELEON_IMAGE_TOKEN: &str = "IMGIMG";
+
 fn build_chameleon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     let mut config = fields.rms_json();
     config.insert("hidden_act".into(), json!("silu"));
-    config.insert(
-        "qk_norm".into(),
-        json!(metadata.has_tensor_marker(".attn_q_norm.weight")),
-    );
-    config.insert("swin_norm".into(), json!(false));
+    let swin_norm = metadata.optional_bool("swin_norm")?.unwrap_or(false);
+    config.insert("swin_norm".into(), json!(swin_norm));
+    let tokens = match metadata.metadata.get("tokenizer.ggml.tokens") {
+        Some(GgufValue::Array(tokens)) => tokens.as_slice(),
+        _ => &[],
+    };
+    let image_tokens = (0u32..)
+        .zip(tokens)
+        .filter_map(|(id, token)| match token {
+            GgufValue::String(name) if name.starts_with(CHAMELEON_IMAGE_TOKEN) => {
+                Some((name.clone(), json!(id)))
+            }
+            _ => None,
+        })
+        .collect();
+    config.insert("vocabulary_map".into(), JsonValue::Object(image_tokens));
     Ok(JsonValue::Object(config))
 }
 

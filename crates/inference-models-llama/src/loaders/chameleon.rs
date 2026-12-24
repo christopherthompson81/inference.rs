@@ -14,16 +14,12 @@ impl NormalModelLoader for ChameleonLoader {
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = ChameleonConfig::from_json(config)?;
         Ok(Box::new(ChameleonModel::new(
-            &cfg,
+            &cfg.decoder_spec(),
             vb,
-            false,
+            self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
             attention_mechanism,
         )?))
-    }
-
-    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
-        Ok(false)
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
@@ -82,26 +78,36 @@ impl DeviceMappedModelLoader for ChameleonLoader {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = ChameleonConfig::from_json(config)?;
-        let q = cfg.num_attention_heads * cfg.head_dim();
-        let kv = cfg.kv_heads() * cfg.head_dim();
-        let attn = cfg.hidden_size * (q + 2 * kv) + q * cfg.hidden_size;
-        let mlp = 3 * cfg.hidden_size * cfg.intermediate_size;
-        let per_layer = (attn + mlp) / weight_pack_factor * dtype.size_in_bytes();
-        Ok(vec![per_layer; cfg.num_hidden_layers])
+        Ok(decoder_shape(&cfg).layer_sizes_in_bytes(
+            cfg.num_hidden_layers,
+            dtype,
+            weight_pack_factor,
+        ))
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg = ChameleonConfig::from_json(config)?;
-        Ok(Box::new(ModelConfigMetadata {
-            max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
-            hidden_size: cfg.hidden_size,
-            num_kv_heads: cfg.kv_heads(),
-            num_attn_heads: cfg.num_attention_heads,
-            sliding_window: None,
-            k_head_dim: cfg.head_dim(),
-            v_head_dim: cfg.head_dim(),
-            kv_cache_layout: inference_nn::paged_attention::KvCacheLayout::Standard,
-        }))
+        Ok(Box::new(decoder_shape(&cfg).model_config(
+            cfg.num_hidden_layers,
+            cfg.max_position_embeddings,
+            None,
+        )))
+    }
+}
+
+fn decoder_shape(cfg: &ChameleonConfig) -> DecoderLayerShape {
+    DecoderLayerShape {
+        hidden_size: cfg.hidden_size,
+        num_attention_heads: cfg.num_attention_heads,
+        num_key_value_heads: cfg.num_key_value_heads,
+        head_dim: cfg.head_dim(),
+        qkv_bias: cfg.attention_bias,
+        o_bias: cfg.attention_bias,
+        // a weight and a bias for each head, too few to count
+        qk_norm: false,
+        norms: 2,
+        mlp: MlpShape::Gated {
+            intermediate_size: cfg.intermediate_size,
+        },
     }
 }

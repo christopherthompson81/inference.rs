@@ -142,6 +142,8 @@ pub enum NormKind {
     F32Rms,
     /// A LayerNorm with no weight or bias (OLMo 1).
     LayerNoAffine,
+    /// A LayerNorm of each head with that head's own weight and bias, for q and k alone (Chameleon).
+    LayerPerHead,
 }
 
 /// A layer's norm names; a sandwich adds post norms (Gemma 2, GLM4), no `pre_ffn` makes it parallel (Phi-2).
@@ -378,6 +380,8 @@ pub struct DecoderSpec {
     pub embed_scale: Option<f64>,
     /// Multiplies the output logits.
     pub logit_scale: Option<f64>,
+    /// Tokens the model is trained on and never writes: their logits become the lowest there is (Chameleon's images).
+    pub muted_tokens: Vec<u32>,
     pub mlp: MlpKind,
     /// Each layer's learned activation, for the ungated MLP in place of `hidden_act`; empty for none.
     pub xielu: Vec<XIelu>,
@@ -1080,13 +1084,26 @@ impl AttentionBlock {
                     QkNorm::FullWidth { .. } => (spec.num_heads * head_dim, spec.num_kv_heads * head_dim),
                     _ => (head_dim, head_dim),
                 };
+                let kind = spec.qk_norm_kind.unwrap_or(spec.norm);
+                if kind == NormKind::LayerPerHead {
+                    if world_size > 1 {
+                        inference_tensor::bail!(
+                            "q/k norms with weights for each head do not split across tensor-parallel ranks"
+                        );
+                    }
+                    let norm = |names: &[&str], heads: usize| {
+                        let vb = mapper.set_device(layer_idx, vb.pp(names[0]), false);
+                        Norm::per_head(heads, head_dim, spec.rms_norm_eps, vb)
+                    };
+                    return Ok((placement, norm(&q, spec.num_heads)?, norm(&k, spec.num_kv_heads)?));
+                }
                 let norm = |names: Vec<&str>, width: usize| -> Result<Norm> {
                     let width = width / names.len();
                     let mut norms = names
                         .into_iter()
                         .map(|name| {
                             Norm::new(
-                                spec.qk_norm_kind.unwrap_or(spec.norm),
+                                kind,
                                 width,
                                 spec.rms_norm_eps,
                                 mapper.set_device(layer_idx, vb.pp(name), false),
@@ -1479,6 +1496,12 @@ pub enum Norm {
     Bare(LayerNorm),
     /// Equal parts of the features, each with its own norm.
     Split(Vec<Self>),
+    PerHead {
+        bare: LayerNorm,
+        // `(heads, 1, head_dim)`
+        weight: Tensor,
+        bias: Tensor,
+    },
 }
 
 impl Norm {
@@ -1493,11 +1516,31 @@ impl Norm {
                 Tensor::zeros(size, vb.dtype(), vb.device())?,
                 eps,
             )),
+            NormKind::LayerPerHead => {
+                inference_tensor::bail!("only q and k have heads to norm apart")
+            }
+        })
+    }
+
+    /// Over `(batch, heads, tokens, head_dim)`.
+    fn per_head(heads: usize, head_dim: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
+        Ok(Self::PerHead {
+            weight: vb.get((heads, head_dim), "weight")?.unsqueeze(1)?,
+            bias: vb.get((heads, head_dim), "bias")?.unsqueeze(1)?,
+            bare: LayerNorm::new(
+                Tensor::ones(head_dim, vb.dtype(), vb.device())?,
+                Tensor::zeros(head_dim, vb.dtype(), vb.device())?,
+                eps,
+            ),
         })
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
+            Self::PerHead { bare, weight, bias } => bare
+                .forward(&xs.contiguous()?)?
+                .broadcast_mul(weight)?
+                .broadcast_add(bias),
             Self::Rms(norm) => norm.forward(xs),
             Self::Gemma(norm) => norm.forward(xs),
             Self::Layer(norm) | Self::Bare(norm) => norm.forward(xs),
@@ -1522,7 +1565,9 @@ impl Norm {
             Self::Rms(norm) => norm.forward_residual(x, residual),
             Self::Gemma(norm) => norm.forward_residual(x, residual),
             Self::F32Rms(norm) => norm.forward_residual(x, residual),
-            Self::Layer(_) | Self::Bare(_) | Self::Split(_) => self.forward(x)? + residual,
+            Self::Layer(_) | Self::Bare(_) | Self::Split(_) | Self::PerHead { .. } => {
+                self.forward(x)? + residual
+            }
         }
     }
 
@@ -1531,7 +1576,11 @@ impl Norm {
         match self {
             Self::Rms(norm) => norm.forward_add_rms_norm(x, residual),
             Self::Gemma(norm) => norm.forward_add_rms_norm(x, residual),
-            Self::F32Rms(_) | Self::Layer(_) | Self::Bare(_) | Self::Split(_) => {
+            Self::F32Rms(_)
+            | Self::Layer(_)
+            | Self::Bare(_)
+            | Self::Split(_)
+            | Self::PerHead { .. } => {
                 let xs = (x + residual)?;
                 let normed = self.forward(&xs)?;
                 Ok((xs, normed))
@@ -1573,6 +1622,11 @@ impl Norm {
             Self::F32Rms(norm) => uvb.add(norm),
             Self::Bare(_) => {}
             Self::Split(_) => unreachable!("each part goes under its own name"),
+            Self::PerHead { weight, bias, .. } => {
+                for (name, tensor) in [("weight", weight), ("bias", bias)] {
+                    uvb.add_tensor(name, tensor.squeeze(1).expect("one row a head"));
+                }
+            }
         }
     }
 
@@ -1581,7 +1635,11 @@ impl Norm {
         match self {
             Self::Rms(norm) => Some((norm.weight(), norm.eps())),
             Self::Gemma(norm) => Some((norm.weight(), norm.eps())),
-            Self::Layer(_) | Self::F32Rms(_) | Self::Bare(_) | Self::Split(_) => None,
+            Self::Layer(_)
+            | Self::F32Rms(_)
+            | Self::Bare(_)
+            | Self::Split(_)
+            | Self::PerHead { .. } => None,
         }
     }
 }
@@ -2229,6 +2287,8 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     option_head: Option<crate::option_head::OptionHead>,
     final_logit_softcap: Option<f32>,
     logit_scale: Option<f64>,
+    // `(vocab)`, zero but for the muted tokens
+    muted: Option<Tensor>,
     mlp: MlpKind,
     cache: EitherCache,
     max_seq_len: usize,
@@ -2328,9 +2388,25 @@ impl CausalLm {
             cfg,
         )?;
         model.logit_scale = spec.logit_scale;
+        model.muted = muted_logits(&spec.muted_tokens, spec.vocab_size, &model.stack.device)?;
         model.mtp = mtp.map(|head| Box::new(head) as Box<dyn mtp::BuiltinMtpHead>);
         Ok(model)
     }
+}
+
+/// What added to the logits leaves `tokens` the lowest there are; the lowest finite value, so that scores stay numbers.
+fn muted_logits(tokens: &[u32], vocab_size: usize, device: &Device) -> Result<Option<Tensor>> {
+    if tokens.is_empty() {
+        return Ok(None);
+    }
+    let mut added = vec![0f32; vocab_size];
+    for &token in tokens {
+        match added.get_mut(token as usize) {
+            Some(added) => *added = f32::MIN,
+            None => inference_tensor::bail!("token {token} is past a vocabulary of {vocab_size}"),
+        }
+    }
+    Tensor::from_vec(added, vocab_size, device).map(Some)
 }
 
 impl<F: LayerFfn> DecoderStack<AttentionBlock, F> {
@@ -2413,6 +2489,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             option_head: None,
             final_logit_softcap: shape.final_logit_softcap,
             logit_scale: None,
+            muted: None,
             mlp: shape.mlp,
             cache: EitherCache::Normal(NormalCache::from_types(cache_types)),
             max_seq_len: max_position_embeddings,
@@ -2628,8 +2705,12 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             Some(scale) => (logits * scale)?,
             None => logits,
         };
-        match self.final_logit_softcap {
-            Some(cap) => inference_quant::softcap(&logits, cap)?.to_dtype(logits.dtype()),
+        let logits = match self.final_logit_softcap {
+            Some(cap) => inference_quant::softcap(&logits, cap)?.to_dtype(logits.dtype())?,
+            None => logits,
+        };
+        match &self.muted {
+            Some(muted) => logits.broadcast_add(&muted.to_dtype(logits.dtype())?),
             None => Ok(logits),
         }
     }
@@ -2945,6 +3026,28 @@ mod tests {
         for (got, want) in scaled.to_vec1::<f32>()?.into_iter().zip(expected) {
             assert!((got - want).abs() < 1e-6, "{got} != {want}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn each_head_is_normed_with_its_own_weights() -> Result<()> {
+        let device = Device::Cpu;
+        let tensors = HashMap::from([
+            (
+                "weight".to_string(),
+                Tensor::new(&[[1f32, 1.], [2., 3.]], &device)?,
+            ),
+            (
+                "bias".to_string(),
+                Tensor::new(&[[0f32, 0.], [10., 20.]], &device)?,
+            ),
+        ]);
+        let vb = inference_quant::ShardedSafeTensors::wrap(tensors, DType::F32, device.clone());
+        let norm = Norm::per_head(2, 2, 0., vb)?;
+        // two heads of one token, normed to (-1, 1) and (1, -1)
+        let xs = Tensor::new(&[[[[1f32, 3.]], [[8., 4.]]]], &device)?;
+        let out = norm.forward(&xs)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(out, [-1., 1., 12., 17.]);
         Ok(())
     }
 

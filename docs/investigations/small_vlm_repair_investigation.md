@@ -237,3 +237,24 @@ reference and the engine each partly on the GPU.
   told otherwise, and has exited before the engine starts.
 
 **Implication**: bf16 rounding, as with the other models; F32 parity rests on the tiny checkpoint.
+
+## Run 13 - 2026-12-23 19:54
+
+**Question**: does Chameleon answer text as Transformers does, from safetensors and from a GGUF?
+
+**Command**: `scripts/published_tiny_reference.py LLAMA_CPP BUILD --remote-code CODE --only chameleon` (and
+`chameleon_swin`, the layers of the 30B), then the tests.
+
+**Finding**:
+
+- The old model had decoder layers of its own: every sequence of a batch took the first one's position, there was no
+  paged attention, and the GGUF's q and k, which llama.cpp stores as adjacent pairs with the q/k norms to match, were
+  rotated as halves. It is now a spec of the shared decoder, with a LayerNorm for each head as the one new part. The
+  first run was within 2.2e-6 of Transformers.
+- Transformers and llama.cpp both give the image tokens the lowest logit there is, since only the image side may write
+  them. The engine did not, so sampling could write them.
+- The GGUF did not load without the published tokenizer: its pre-tokenizer, `chameleon`, was missing.
+- llama.cpp cannot run the tiny file: it writes over logits 4 to 8196 whatever the vocabulary. By its source it also
+  feeds a `swin_norm` layer's MLP the normed attention output without the residual, which Transformers does not.
+
+**Implication**: next, a public GGUF against llama.cpp.

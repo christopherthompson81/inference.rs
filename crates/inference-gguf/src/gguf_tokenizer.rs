@@ -76,6 +76,15 @@ const YOUTU_REGEXES: &[&str] = &[
     r"\p{Hangul}+|[\x{ff01}\x{2026}\x{201c}\x{201d}\x{2018}\x{2019}\x{2014}\x{ff1a}\x{ff1b}\x{ff0c}\x{3001}-\x{303f}\x{fe30}-\x{fe4f}]+|[\x{3105}-\x{312f}]+|[\x{4e00}-\x{9fa5}\x{3040}-\x{309f}\x{30a0}-\x{30ff}]+",
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 ];
+// the published tokenizer.json's splits, its `Digits` and `Punctuation` written as patterns
+const CHAMELEON_REGEXES: &[&str] = &[
+    "<sentinel:[0-9]+>",
+    "IMGIMG[A-I]{1,4}Z",
+    "[\\t\\n]|    |  ",
+    "\\p{N}",
+    r"[\p{P}!-/:-@\[-`{-~]",
+    GPT2_REGEX,
+];
 const TEKKEN_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const GGML_TOKEN_TYPE_NORMAL: i32 = 1;
 const GGML_TOKEN_TYPE_UNKNOWN: i32 = 2;
@@ -659,6 +668,7 @@ enum BpePreTokenizerKind {
     Falcon,
     KimiK2,
     Youtu,
+    Chameleon,
 }
 
 #[derive(Debug)]
@@ -798,6 +808,12 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         "youtu" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Youtu,
             regexes: YOUTU_REGEXES,
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
+        "chameleon" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Chameleon,
+            regexes: CHAMELEON_REGEXES,
             ignore_merges: false,
             normalize_nfc: false,
         },
@@ -1960,6 +1976,7 @@ mod tests {
             ("inkling2", BpePreTokenizerKind::Gpt4O, false, false, 1),
             ("tekken", BpePreTokenizerKind::Tekken, true, false, 1),
             ("youtu", BpePreTokenizerKind::Youtu, false, false, 2),
+            ("chameleon", BpePreTokenizerKind::Chameleon, false, false, 6),
         ];
 
         for (pre, kind, ignore_merges, normalize_nfc, regex_count) in cases {
@@ -1970,6 +1987,56 @@ mod tests {
             assert_eq!(spec.regexes.len(), regex_count, "{pre}");
             bpe_tokenizer(&test_bpe_props(Some(pre)))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn chameleon_splits_as_its_tokenizer_json_does() -> Result<()> {
+        use tokenizers::{
+            OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, PreTokenizerWrapper,
+            SplitDelimiterBehavior,
+            pre_tokenizers::{
+                byte_level::ByteLevel,
+                digits::Digits,
+                punctuation::Punctuation,
+                sequence::Sequence,
+                split::{Split, SplitPattern},
+            },
+        };
+        let split = |pattern: &str| -> Result<PreTokenizerWrapper> {
+            Split::new(
+                SplitPattern::Regex(pattern.to_string()),
+                SplitDelimiterBehavior::Isolated,
+                false,
+            )
+            .map(PreTokenizerWrapper::Split)
+            .map_err(anyhow::Error::msg)
+        };
+        let published = Sequence::new(vec![
+            split("<sentinel:[0-9]+>")?,
+            split("(IMGIMG)((A|B|C|D|E|F|G|H|I){1,4})Z")?,
+            split("([\t\n]|    |  )")?,
+            Digits::new(true).into(),
+            Punctuation::new(SplitDelimiterBehavior::Isolated).into(),
+            ByteLevel::new(false, false, true).into(),
+        ]);
+        let pieces = |splitter: &dyn Fn(&mut PreTokenizedString) -> tokenizers::Result<()>| {
+            let text = "It's <sentinel:12>IMGIMGABZ:\n\n    if x_1 >= 20.5:\t\"\u{bd} \u{e9}t\u{e9}\u{2026}\"   $3 \u{4f60}\u{597d}\u{ff01} ";
+            let mut text = PreTokenizedString::from(text);
+            splitter(&mut text).map_err(anyhow::Error::msg)?;
+            anyhow::Ok(
+                text.get_splits(OffsetReferential::Original, OffsetType::Byte)
+                    .into_iter()
+                    .map(|(piece, ..)| piece.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (tokenizer, _) = bpe_tokenizer(&test_bpe_props(Some("chameleon")))?;
+        let ours = tokenizer.get_pre_tokenizer().expect("a BPE pre-tokenizer");
+        assert_eq!(
+            pieces(&|text| ours.pre_tokenize(text))?,
+            pieces(&|text| published.pre_tokenize(text))?
+        );
         Ok(())
     }
 
