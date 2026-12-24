@@ -1124,6 +1124,19 @@ impl Sampler {
         self.temperature
     }
 
+    /// How many of the likeliest tokens may be drawn, when that is limited.
+    pub fn top_k(&self) -> Option<usize> {
+        usize::try_from(self.top_k).ok().filter(|&k| k > 0)
+    }
+
+    pub fn top_p(&self) -> f64 {
+        self.top_p
+    }
+
+    pub fn min_p(&self) -> f64 {
+        self.min_p
+    }
+
     /// The repetition, frequency and presence penalties this sampler applies, or None when all are neutral.
     pub fn cuda_penalties(&self) -> Option<CudaPenalties> {
         let penalties = CudaPenalties {

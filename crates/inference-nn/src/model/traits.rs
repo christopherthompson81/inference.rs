@@ -126,6 +126,15 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn token_window(&self) -> Option<usize> {
         None
     }
+    /// Whether the forward reads `ModelForwardContext::sequence_rows`.
+    fn reads_sequence_rows(&self) -> bool {
+        false
+    }
+    /// The token an encoder-decoder model's decoder starts from, which the engine appends to every prompt: the prompt
+    /// before it is the encoder's, and what the sequence generates follows it.
+    fn decoder_start_token(&self) -> Option<u32> {
+        None
+    }
     /// Whether Vulkan replays this model's decode steps from a capture by default (the model was measured, and checked
     /// with `scripts/vulkan_replay_check.py`); `INFERENCE_VULKAN_REPLAY` overrides it either way.
     fn replays_vulkan_decode(&self) -> bool {
@@ -462,11 +471,14 @@ pub enum RopePairing {
     HalfSplit,
 }
 
+/// Fills a row of a block-diffusion model's tokens past the end of its block.
+pub const BLOCK_PADDING: u32 = u32::MAX;
+
 /// Mixin for block-diffusion models. Defaults describe an ordinary autoregressive model;
 /// diffusion models override all three.
 pub trait BlockDiffusionMixin {
     /// When true, `forward` returns committed block token ids as a u32 tensor
-    /// [bs, block_len] rather than logits.
+    /// [bs, block_len] rather than logits, a shorter block padded with [`BLOCK_PADDING`].
     fn is_block_diffusion(&self) -> bool {
         false
     }

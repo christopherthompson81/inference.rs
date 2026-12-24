@@ -331,8 +331,8 @@ impl EmbeddingLoader {
             .as_ref()
             .filter(|(_, pooling)| *pooling != EmbeddingGgufPooling::Rank)
         {
-            let hidden = self.inner.model_config(&config)?.hidden_size();
-            modules.push(Box::new(Pooling::from_gguf(*pooling, hidden)));
+            let width = self.inner.state_width(&config)?;
+            modules.push(Box::new(Pooling::from_gguf(*pooling, width)));
             modules.push(Box::new(Normalize));
         } else if pools_last_token {
             let hidden = self.inner.model_config(&config)?.hidden_size();
@@ -351,7 +351,7 @@ impl EmbeddingLoader {
             match module {
                 EmbeddingModulePaths::Transformer { .. } => (),
                 EmbeddingModulePaths::Pooling { config, .. } => {
-                    let layer: Pooling = serde_json::from_str(&std::fs::read_to_string(config)?)?;
+                    let layer = Pooling::from_json(&std::fs::read_to_string(config)?)?;
                     modules.push(Box::new(layer));
                 }
                 EmbeddingModulePaths::Dense { config, model, .. } => {

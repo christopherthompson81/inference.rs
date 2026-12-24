@@ -12,6 +12,16 @@ use crate::{
 
 serde_default_fn!(bool, tie_word_embeddings, false);
 
+/// RND1 writes `false` for no window.
+fn window_or_false<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
+    match <serde_json::Value as serde::Deserialize>::deserialize(deserializer)? {
+        serde_json::Value::Bool(false) => Ok(None),
+        window => serde_json::from_value(window).map_err(serde::de::Error::custom),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, inference_json::FromJson)]
 pub struct Config {
     pub vocab_size: usize,
@@ -24,6 +34,7 @@ pub struct Config {
     pub max_position_embeddings: usize,
     pub rms_norm_eps: f64,
     pub rope_theta: f64,
+    #[serde(default, deserialize_with = "window_or_false")]
     pub sliding_window: Option<usize>,
     pub head_dim: Option<usize>,
     pub quantization_config: Option<QuantizedConfig>,

@@ -624,6 +624,10 @@ pub trait EmbeddingModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModel
     fn pools_last_token(&self, _config: &str) -> Result<bool> {
         Ok(false)
     }
+    /// The width of the states the model returns, to be pooled.
+    fn state_width(&self, config: &str) -> Result<usize> {
+        Ok(self.model_config(config)?.hidden_size())
+    }
     /// Whether the model keeps attention off the tokens `EmbeddingExtras::attended` hides, as late interaction needs.
     fn hides_tokens(&self, _config: &str) -> Result<bool> {
         Ok(false)

@@ -116,8 +116,11 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `MapleForCausalLM` | Maple | <details><summary><code>deepgrove/maple-preview</code></summary><code>inference run -m deepgrove/maple-preview</code></details> |
 | `BitnetForCausalLM` | BitNet b1.58 | <details><summary><code>microsoft/bitnet-b1.58-2B-4T</code></summary><code>inference run -m microsoft/bitnet-b1.58-2B-4T</code></details> |
 | `DreamModel` | Dream | <details><summary><code>Dream-org/Dream-v0-Instruct-7B</code></summary><code>inference run -m Dream-org/Dream-v0-Instruct-7B</code></details> |
+| `LLaDAMoEModel` | LLaDA-MoE | <details><summary><code>inclusionAI/LLaDA-MoE-7B-A1B-Instruct</code></summary><code>inference run -m inclusionAI/LLaDA-MoE-7B-A1B-Instruct</code></details> |
+| `RND1` | RND1 | <details><summary><code>radicalnumerics/RND1-Base-0910</code></summary><code>inference run -m radicalnumerics/RND1-Base-0910</code></details> |
 | `MiniCPMForCausalLM` | MiniCPM 1, MiniCPM 4 | <details><summary><code>openbmb/MiniCPM4.1-8B</code></summary><code>inference run -m openbmb/MiniCPM4.1-8B</code></details> |
 | `MiniCPM3ForCausalLM` | MiniCPM 3 | <details><summary><code>openbmb/MiniCPM3-4B</code></summary><code>inference run -m openbmb/MiniCPM3-4B</code></details> |
+| `T5ForConditionalGeneration` | T5, FLAN-T5, mT5, UMT5 | <details><summary><code>google-t5/t5-small</code> (T5), <code>google/flan-t5-small</code> (FLAN-T5), <code>google/mt5-small</code> (mT5), <code>google/umt5-small</code> (UMT5)</summary><code>inference run -m google-t5/t5-small</code><br><code>inference run -m google/flan-t5-small</code><br><code>inference run -m google/mt5-small</code><br><code>inference run -m google/umt5-small</code></details> |
 
 ## Multimodal models
 
@@ -230,6 +233,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | Architecture | Model families | Example |
 |---|---|---|
 | `Gemma3TextModel` | EmbeddingGemma | <details><summary><code>google/embeddinggemma-300m</code></summary><code>inference run -m google/embeddinggemma-300m</code></details> |
+| `EmbeddingGemma2Model` | EmbeddingGemma 2 | <details><summary><code>google/embeddinggemma-2</code></summary><code>inference run -m google/embeddinggemma-2</code></details> |
 | `Qwen3ForCausalLM` | Qwen3 Embedding, Jina Embeddings v5 | <details><summary><code>Qwen/Qwen3-Embedding-0.6B</code></summary><code>inference run -m Qwen/Qwen3-Embedding-0.6B</code></details> |
 | `BertModel` | BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT, Jina BERT v2 | <details><summary><code>sentence-transformers/all-MiniLM-L6-v2</code></summary><code>inference run -m sentence-transformers/all-MiniLM-L6-v2</code></details> |
 | `NomicBertModel` | Nomic Embed, Nomic Embed MoE | <details><summary><code>nomic-ai/nomic-embed-text-v1.5</code></summary><code>inference run -m nomic-ai/nomic-embed-text-v1.5</code></details> |
@@ -239,7 +243,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `ModernBertDecisionModel` | Laya, Julia-1 | <details><summary><code>convaiinnovations/laya</code></summary><code>inference run -m convaiinnovations/laya</code></details> |
 | `Lfm2DecisionModel` | d1-omni | <details><summary><code>LiquidAI/d1-omni-600M-GGUF</code></summary><code>inference run -m LiquidAI/d1-omni-600M-GGUF</code></details> |
 | `Lfm2BidirectionalModel` | LFM2.5-Embedding, LFM2.5-Encoder | <details><summary><code>LiquidAI/LFM2.5-Embedding-350M</code> (LFM2.5-Embedding-350M), <code>LiquidAI/LFM2.5-Encoder-350M</code> (LFM2.5-Encoder-350M)</summary><code>inference run -m LiquidAI/LFM2.5-Embedding-350M</code><br><code>inference run -m LiquidAI/LFM2.5-Encoder-350M</code></details> |
-| `T5EncoderModel` | T5 Encoder | <details><summary><code>google/t5-v1_1-xxl</code></summary><code>inference run -m google/t5-v1_1-xxl</code></details> |
+| `T5EncoderModel` | Sentence-T5 | <details><summary><code>sentence-transformers/sentence-t5-base</code></summary><code>inference run -m sentence-transformers/sentence-t5-base</code></details> |
 
 ## Format and quantization notes
 

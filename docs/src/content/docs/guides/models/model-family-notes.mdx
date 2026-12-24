@@ -188,6 +188,16 @@ EXAONE 4.5 (`Exaone4_5_ForConditionalGeneration`, e.g. `LGAI-EXAONE/EXAONE-4.5-3
 
 K-EXAONE (`ExaoneMoeForCausalLM`, e.g. `LGAI-EXAONE/K-EXAONE-236B-A23B`) loads the same way (safetensors or llama.cpp's `exaone-moe` GGUFs): EXAONE 4's attention in pre-norm layers over 128 experts with sigmoid routing and a shared expert. At 236B it needs its experts in host memory on one GPU (`--moe-expert-cache`). `--mtp` drafts with its MTP layer.
 
+## T5
+
+T5 v1.0 and v1.1, FLAN-T5, mT5 and UMT5 (`T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, e.g. `google/flan-t5-small`) load through auto-detection, from safetensors or a PyTorch `.bin`, with `tokenizer.json` or the `spiece.model` some of them have alone. These are encoder-decoders: the prompt goes to the encoder and the reply is the decoder's. They have no chat template, so use `/v1/completions`. The usage counts one prompt token more than the text has, the decoder's start token.
+
+- A prompt can have 4096 tokens. T5's positions are relative, so the weights set no limit; the published models were trained on 512.
+- Requests decode together while their total lengths are equal. Paged attention, the prefix cache and prompt logits are not used, since every prompt is encoded whole.
+- llama.cpp's `t5` GGUFs load too, quantized or not. The converter does not keep the names of T5's `<extra_id_N>`, so a GGUF cannot read those from text; the original repository can.
+
+The encoder alone (`T5EncoderModel`) serves embeddings, e.g. `sentence-transformers/sentence-t5-base`: see [embedding models](/guides/models/use-embeddings/).
+
 ## Seed-OSS
 
 ByteDance's Seed-OSS (`SeedOssForCausalLM`, e.g. `ByteDance-Seed/Seed-OSS-36B-Instruct`) loads through auto-detection, from safetensors or from llama.cpp's `seed_oss` GGUFs. Its reasoning (`<seed:think>...</seed:think>`) comes back as `reasoning_content`, the `<seed:cot_budget_reflect>` notes its template asks for included, and its `<seed:tool_call>` calls as tool calls. Turning thinking off (`enable_thinking: false` or `reasoning_effort: "none"`) renders the template with `thinking_budget` 0, its no-reasoning mode.
@@ -392,7 +402,7 @@ For most multimodal models the text backbone holds most of the parameters, so de
 
 Phi 3.5 Vision works best with a single image; multiple images are resized together. Phi 4 Multimodal accepts audio and image parts in the same message. Phi 3.5 MoE has 16 experts and routes each token to 2 of them; it benefits from [MoQE](#moe-models-and-moqe).
 
-## DiffusionGemma
+## DiffusionGemma, LLaDA, Dream and RND1
 
 Block-diffusion generation has its own page: [block-diffusion models](/guides/models/use-block-diffusion/).
 

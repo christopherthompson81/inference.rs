@@ -384,7 +384,8 @@ impl Gemma4AudioAttention {
             cfg.conf_attention_logit_cap,
             cfg.conf_attention_invalid_logits_value,
             vb.device(),
-        )?;
+        )?
+        .without_farthest()?;
         let per_dim_scale_softplus = {
             let ones = Tensor::ones_like(&per_dim_scale)?.to_dtype(DType::F32)?;
             let exp_scale = per_dim_scale.to_dtype(DType::F32)?.exp()?;
@@ -860,7 +861,7 @@ mod tests {
     use super::*;
     use crate::audio_attention::pin::{Expected, assert_padded_clip};
 
-    // blocked local attention with its relative position bias over a padded clip, on made-up weights
+    // blocked local attention with its relative position bias over a padded clip, on made-up weights; transformers' values
     #[test]
     fn attention_over_a_padded_clip_is_pinned() -> anyhow::Result<()> {
         let cfg: Gemma4AudioConfig = inference_json::from_str(
@@ -872,9 +873,9 @@ mod tests {
             Ok(Gemma4AudioAttention::new(&cfg, vb)?)
         })?;
         let expected = Expected {
-            probes: [-0.14363255, 0.025407953, -0.03793859, -0.09744155],
-            sum: 2.6534584,
-            l2: 0.7963559,
+            probes: [-0.126441, 0.053735606, -0.04256948, -0.056590494],
+            sum: 1.8738387,
+            l2: 1.086897,
         };
         assert_padded_clip(cfg.hidden_size, |x, mask| attn.forward(x, mask), &expected)
     }

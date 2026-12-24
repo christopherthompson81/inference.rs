@@ -67,6 +67,7 @@ Fine-tunes and model sizes within a family use the same entry.
 | InternLM 3 | `llama` |
 | MiniCPM 1, 2 and 4 | `minicpm` |
 | MiniCPM 3 | `minicpm3` |
+| T5, FLAN-T5, mT5 and UMT5 | `t5` |
 
 Some GGUF architectures cover more than one model family. Repository files and GGUF metadata are
 used together to select the family. For a standalone file that cannot be identified unambiguously,
@@ -242,7 +243,7 @@ Base-model loading is unaffected.
 
 Beyond the text and multimodal families above, GGUF also loads:
 
-- Encoder embedders and rerankers as llama.cpp's converter writes them (`bert`, `nomic-bert`, `jina-bert-v3`, `eurobert` and others); see [embeddings](/guides/models/use-embeddings/#gguf-embedders).
+- Encoder embedders and rerankers as llama.cpp's converter writes them (`bert`, `nomic-bert`, `jina-bert-v3`, `eurobert`, `gemma-embedding2` and others); see [embeddings](/guides/models/use-embeddings/#gguf-embedders).
 - Speech: Parakeet ASR GGUFs (NVIDIA's own, or written by `inference quantize asr`), Qwen3-ASR from a `qwen3vl` text GGUF with its `qwen3a` projector, Silero VAD, audio.cpp's Kokoro GGUF, and audio.cpp's checkpoint GGUFs (architecture `audiocpp`) for VibeVoice-ASR (offline and streaming), Parakeet, Nemotron-3.5 streaming ASR, Cohere Transcribe, Qwen3-ASR, Qwen3-ForcedAligner, Voxtral Realtime, Kokoro, Qwen3-TTS and Nemotron-3 Diarization; see [speech models](/guides/models/use-speech-models/). Whisper does not load from GGUF.
 - Image generation: FLUX transformers (with a T5 encoder GGUF) and HiDream-O1 in ComfyUI-GGUF's layout; see [image generation](/guides/models/use-image-generation/).
 - World generation: WorldStereo-2 and the umT5 text encoder; see [3D worlds](/guides/models/generate-3d-worlds/).

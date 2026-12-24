@@ -64,15 +64,12 @@ impl SupportedArch for NormalLoaderType {
                 | Self::Hy4
                 | Self::Step3p5
                 | Self::MimoV2
-                | Self::LladaMoe
-                | Self::Rnd1
                 | Self::Spark2_5
                 | Self::SmallThinker
                 | Self::GroveMoe
                 | Self::K2Horizon
                 | Self::Chameleon
                 | Self::Dots3Note
-                | Self::T5
         )
     }
 
@@ -669,9 +666,10 @@ impl SupportedArch for NormalLoaderType {
                 families: &["T5", "FLAN-T5", "mT5", "UMT5"],
                 modalities: m,
                 examples: &[
-                    ex!("google/flan-t5-xl", "FLAN-T5"),
-                    ex!("google/mt5-base", "mT5"),
-                    ex!("google/umt5-xxl", "UMT5"),
+                    ex!("google-t5/t5-small", "T5"),
+                    ex!("google/flan-t5-small", "FLAN-T5"),
+                    ex!("google/mt5-small", "mT5"),
+                    ex!("google/umt5-small", "UMT5"),
                 ],
             },
         }
@@ -1115,10 +1113,6 @@ impl SupportedArch for MultimodalLoaderType {
 }
 
 impl SupportedArch for EmbeddingLoaderType {
-    fn is_listed(&self) -> bool {
-        !matches!(self, Self::EmbeddingGemma2)
-    }
-
     fn arch_metadata(&self) -> ArchMetadata {
         match self {
             Self::EmbeddingGemma => ArchMetadata {
@@ -1187,9 +1181,9 @@ impl SupportedArch for EmbeddingLoaderType {
                 ],
             },
             Self::T5Encoder => ArchMetadata {
-                families: &["T5 Encoder"],
+                families: &["Sentence-T5"],
                 modalities: &[Embedding],
-                examples: &[ex!("google/t5-v1_1-xxl")],
+                examples: &[ex!("sentence-transformers/sentence-t5-base")],
             },
         }
     }
@@ -1267,10 +1261,6 @@ impl SupportedArch for TranscriptionLoaderType {
 }
 
 impl SupportedArch for DiarizationLoaderType {
-    fn is_listed(&self) -> bool {
-        !matches!(self, Self::DiariZen)
-    }
-
     fn arch_metadata(&self) -> ArchMetadata {
         match self {
             Self::Nemotron3 => ArchMetadata {
@@ -1282,11 +1272,6 @@ impl SupportedArch for DiarizationLoaderType {
                 families: &["Streaming Sortformer v2 (`.nemo`)"],
                 modalities: &[Audio, Text],
                 examples: &[ex!("nvidia/diar_streaming_sortformer_4spk-v2.1")],
-            },
-            Self::DiariZen => ArchMetadata {
-                families: &["DiariZen (WavLM-Conformer + WeSpeaker + VBx)"],
-                modalities: &[Audio, Text],
-                examples: &[ex!("BUT-FIT/diarizen-wavlm-large-s80-md")],
             },
         }
     }

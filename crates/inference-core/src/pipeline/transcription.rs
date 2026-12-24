@@ -516,8 +516,6 @@ pub enum DiarizationLoaderType {
     Nemotron3,
     #[serde(rename = "sortformer")]
     Sortformer,
-    #[serde(rename = "diarizen")]
-    DiariZen,
 }
 
 impl DiarizationLoaderType {

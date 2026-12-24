@@ -24,6 +24,16 @@ Use `Qwen/Qwen3-Embedding-0.6B` the same way:
 inference serve -m Qwen/Qwen3-Embedding-0.6B
 ```
 
+### EmbeddingGemma 2
+
+`google/embeddinggemma-2` gives 768-dim vectors of texts up to 8192 tokens, and takes the same [prompts](#embeddinggemma-prompts) as the first EmbeddingGemma:
+
+```bash
+inference serve -m google/embeddinggemma-2
+```
+
+It loads from safetensors or from llama.cpp's GGUF (`gemma-embedding2`), and was compared with transformers on the published weights. The model also embeds images and audio, but the embedding requests here take text only.
+
 ### BERT-family encoders
 
 Sentence-transformers checkpoints built on BERT, RoBERTa, XLM-RoBERTa, CamemBERT or DistilBERT (`BertModel`, `RobertaModel`, `XLMRobertaModel`, `CamembertModel`, `DistilBertModel` and their `*ForMaskedLM` classes) load the same way. The class alone marks them as embedders, so they need no `--arch`. Checked against transformers on:
@@ -59,6 +69,8 @@ LiquidAI's bidirectional LFM2 (`Lfm2BidirectionalModel`, `Lfm2BidirectionalForMa
 - `LiquidAI/LFM2.5-Encoder-350M`: the masked language model they start from, a base for fine-tuning.
 
 `LiquidAI/LFM2.5-ColBERT-350M` writes a vector per token, so it [reranks](#reranking-with-a-colbert-model) and takes no embeddings requests: their response holds one vector per input.
+
+Sentence-T5 (`T5EncoderModel`, e.g. `sentence-transformers/sentence-t5-base`: 768-dim vectors, inputs up to 256 tokens) loads from safetensors. A GGUF of it does not, because llama.cpp's converter leaves out the projection after the pooling.
 
 A checkpoint with no `modules.json` (a base encoder such as `EuroBERT/EuroBERT-210m` or `chandar-lab/NeoBERT`) is mean pooled without normalization, the module sentence-transformers adds when it wraps a plain transformers model.
 
@@ -225,7 +237,7 @@ Many vector stores (FAISS, pgvector) handle normalization internally.
 
 ## EmbeddingGemma prompts
 
-EmbeddingGemma works best when the input is prefixed for the task:
+EmbeddingGemma, first and second, works best when the input is prefixed for the task:
 
 | Use case | Prompt form |
 |---|---|

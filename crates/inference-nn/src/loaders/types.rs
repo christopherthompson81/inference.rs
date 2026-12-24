@@ -814,6 +814,7 @@ impl NormalLoaderType {
                 | Self::Mistral4
                 | Self::Dots1
                 | Self::Dots3Note
+                | Self::Rnd1
         )
     }
 }

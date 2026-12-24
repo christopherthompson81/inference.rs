@@ -132,7 +132,7 @@ pub(crate) const KIMI_TIKTOKEN_TOKENIZER: &str = "tiktoken.model";
 // a slow tokenizer's files: the vocabulary, with its merges and config beside it
 pub(crate) const BPE_VOCAB: &str = "vocab.json";
 pub(crate) const BPE_MERGES: &str = "merges.txt";
-pub(crate) const NATIVE_TOKENIZERS: [&str; 7] = [
+pub(crate) const NATIVE_TOKENIZERS: [&str; 8] = [
     TEKKEN_TOKENIZER,
     QWEN_TIKTOKEN_TOKENIZER,
     KIMI_TIKTOKEN_TOKENIZER,
@@ -140,9 +140,11 @@ pub(crate) const NATIVE_TOKENIZERS: [&str; 7] = [
     inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE,
     BPE_VOCAB,
     inference_gguf::sentencepiece_tokenizer::SENTENCEPIECE_FILE,
+    inference_gguf::sentencepiece_tokenizer::SPIECE_FILE,
 ];
 // the slow tokenizer classes whose files build the fast one transformers converts them to
-const QWEN2_TOKENIZER_CLASSES: [&str; 2] = ["Qwen2Tokenizer", "Qwen2TokenizerFast"];
+const QWEN2_TOKENIZER_CLASSES: [&str; 3] =
+    ["Qwen2Tokenizer", "Qwen2TokenizerFast", "DreamTokenizer"];
 const MERGES_HEADER: &str = "#version";
 // tokenization_kimi.py: the specials follow the ranks, two past its reserved count
 const KIMI_SPECIALS: usize = 256 + 2;
@@ -327,8 +329,8 @@ fn bpe_from_ranks(
     Ok(tokenizer)
 }
 
-// transformers' conversion of `Qwen2Tokenizer`: NFC, Qwen's split, byte-level BPE over `vocab.json` and `merges.txt`,
-// and the config's added tokens at their ids
+// transformers' conversion of `Qwen2Tokenizer`, whose code Dream's copies: NFC, Qwen's split, byte-level BPE over
+// `vocab.json` and `merges.txt`, and the config's added tokens at their ids
 fn load_qwen2_vocab(path: &Path) -> Result<Tokenizer> {
     let config: Value =
         serde_json::from_slice(&std::fs::read(path.with_file_name(TOKENIZER_CONFIG))?)?;
@@ -449,6 +451,8 @@ fn added_bos(config: &Value) -> Option<&str> {
 
 // the slow tokenizers add their BOS unless the config says not to
 fn load_sentencepiece(path: &Path) -> Result<Tokenizer> {
+    use inference_gguf::sentencepiece_tokenizer::SentencePieceExtras;
+
     let config: Value =
         serde_json::from_slice(&std::fs::read(path.with_file_name(TOKENIZER_CONFIG))?)?;
     let bos = config["bos_token"]
@@ -461,10 +465,19 @@ fn load_sentencepiece(path: &Path) -> Result<Tokenizer> {
         .filter(|(_, token)| token["special"] == true)
         .filter_map(|(id, token)| Some((id.parse().ok()?, token["content"].as_str()?.to_string())))
         .collect();
+    let extra_ids = config["extra_ids"]
+        .as_u64()
+        .map(usize::try_from)
+        .transpose()?;
     inference_gguf::sentencepiece_tokenizer::sentencepiece_tokenizer(
         &std::fs::read(path)?,
-        bos,
-        &special,
+        SentencePieceExtras {
+            bos,
+            // T5Tokenizer's own, which always closes a text
+            eos: config["eos_token"].as_str().filter(|_| extra_ids.is_some()),
+            extra_ids: extra_ids.unwrap_or(0),
+            special,
+        },
     )
 }
 
@@ -481,9 +494,10 @@ pub(crate) fn get_tokenizer<P: AsRef<Path> + Clone>(
         Some(inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE) => {
             Some(load_plamo_vocab(p.as_ref())?)
         }
-        Some(inference_gguf::sentencepiece_tokenizer::SENTENCEPIECE_FILE) => {
-            Some(load_sentencepiece(p.as_ref())?)
-        }
+        Some(
+            inference_gguf::sentencepiece_tokenizer::SENTENCEPIECE_FILE
+            | inference_gguf::sentencepiece_tokenizer::SPIECE_FILE,
+        ) => Some(load_sentencepiece(p.as_ref())?),
         Some(BPE_VOCAB) => Some(load_qwen2_vocab(p.as_ref())?),
         _ => None,
     };
@@ -624,6 +638,8 @@ mod tests {
                 .map_err(anyhow::Error::msg)?,
             "ab b<text>"
         );
+        std::fs::write(&config_path, config("DreamTokenizer"))?;
+        assert!(load_qwen2_vocab(&vocab).is_ok());
         // another class's vocabulary splits its own way
         std::fs::write(&config_path, config("GPT2Tokenizer"))?;
         assert!(load_qwen2_vocab(&vocab).is_err());

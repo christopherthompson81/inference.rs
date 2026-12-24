@@ -206,7 +206,7 @@ pub struct ModuleNames {
     pub self_attn: &'static str,
     /// The fused q/k/v projection, when [`DecoderSpec::fused_qkv`] is set.
     pub qkv_proj: &'static str,
-    /// The dense MLP's directory.
+    /// The dense MLP's directory, which with `self_attn` is empty where a layer holds its projections itself (LLaDA).
     pub ffn: &'static str,
     /// The dense gated MLP's projections.
     pub mlp: ExpertProjNames,
@@ -2799,11 +2799,15 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         }
     }
 
-    /// Bidirectional uncached full-sequence logits `[bs, seq_len, vocab]` for masked-diffusion denoising.
-    pub fn forward_bidirectional(&self, input_ids: &Tensor) -> Result<Tensor> {
+    /// The logits `(1, places, vocab)` at `places` of the flattened `input_ids`, where every token of a row reads the
+    /// whole row, with no cache.
+    pub fn bidirectional_logits(&self, input_ids: &Tensor, places: &Tensor) -> Result<Tensor> {
         let hidden = self
             .stack
-            .forward_bidirectional(self.stack.embed(input_ids)?)?;
+            .forward_bidirectional(self.stack.embed(input_ids)?)?
+            .flatten(0, 1)?
+            .index_select(places, 0)?
+            .unsqueeze(0)?;
         self.finish_logits(self.lm_head.forward(&hidden)?)
     }
 

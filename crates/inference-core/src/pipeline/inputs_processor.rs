@@ -1407,6 +1407,7 @@ pub mod text_models_inputs_processor {
         pub recurrent_batch_kind: RecurrentBatchKind,
         pub adapter_leases: Arc<[Option<AdapterLease>]>,
         pub token_window: Option<crate::model::TokenWindow>,
+        pub sequence_rows: Vec<crate::model::SequenceRow>,
         /// each flattened token row's switched adapter slot (granite-switch), 0 for the base model
         pub switch_slots: Option<Vec<u32>>,
     }
@@ -1472,6 +1473,34 @@ pub mod text_models_inputs_processor {
                 )
             })
             .transpose()
+    }
+
+    fn requested_sequence_rows(
+        other_config: Option<&Arc<dyn Any>>,
+        tokenizer: Option<&Arc<Tokenizer>>,
+        input_seqs: &[&mut Sequence],
+        seq_indices: &[usize],
+    ) -> Vec<crate::model::SequenceRow> {
+        if !other_config.is_some_and(|config| config.is::<crate::model::SequenceRowsRequest>()) {
+            return Vec::new();
+        }
+        seq_indices
+            .iter()
+            .enumerate()
+            .map(|(row, &index)| {
+                let seq = &*input_seqs[index];
+                crate::model::SequenceRow {
+                    tokens: seq.get_toks().to_vec(),
+                    prompt_len: seq.prompt_tokens(),
+                    sampler: seq.sampler(),
+                    rng: seq.own_sampling_rng(),
+                    remaining: seq.remaining_tokens(),
+                    progress: tokenizer.and_then(|tokenizer| {
+                        crate::block_diffusion::progress_emitter(tokenizer, seq, row)
+                    }),
+                }
+            })
+            .collect()
     }
 
     /// granite-switch: each flattened token row's adapter slot, and the ids with control tokens read as their
@@ -1545,7 +1574,7 @@ pub mod text_models_inputs_processor {
     impl InputsProcessor for TextInputsProcessor {
         fn process_inputs(
             &self,
-            _: Option<Arc<Tokenizer>>,
+            tokenizer: Option<Arc<Tokenizer>>,
             input_seqs: &mut [&mut Sequence],
             is_prompt: bool,
             device: &Device,
@@ -1592,6 +1621,12 @@ pub mod text_models_inputs_processor {
                     &seqlen_offsets,
                     &position_ids,
                 )?;
+                let sequence_rows = requested_sequence_rows(
+                    other_config.as_ref(),
+                    tokenizer.as_ref(),
+                    input_seqs,
+                    &seq_indices,
+                );
                 let (input_ids, switch_slots) = switch_inputs(
                     other_config.as_ref(),
                     input_seqs,
@@ -1609,6 +1644,7 @@ pub mod text_models_inputs_processor {
                     recurrent_batch_kind: RecurrentBatchKind::Prefill,
                     adapter_leases,
                     token_window,
+                    sequence_rows,
                     switch_slots,
                 });
                 Ok(InputProcessorOutput {
@@ -1654,6 +1690,12 @@ pub mod text_models_inputs_processor {
                     &seqlen_offsets,
                     &position_ids,
                 )?;
+                let sequence_rows = requested_sequence_rows(
+                    other_config.as_ref(),
+                    tokenizer.as_ref(),
+                    input_seqs,
+                    &seq_indices,
+                );
                 let (input_ids, switch_slots) = switch_inputs(
                     other_config.as_ref(),
                     input_seqs,
@@ -1671,6 +1713,7 @@ pub mod text_models_inputs_processor {
                     recurrent_batch_kind,
                     adapter_leases,
                     token_window,
+                    sequence_rows,
                     switch_slots,
                 });
                 Ok(InputProcessorOutput {

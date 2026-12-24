@@ -12,13 +12,13 @@ use tokenizers::Tokenizer;
 use tracing::info;
 
 use inference_nn::model::DiffusionModel;
+use inference_nn::t5::{T5Config, T5Encoder, t5_token_embedding};
 use inference_nn::utils::tokenizer::tokenizer_from_file;
 
 use crate::{
     DiffusionGenerationParams,
     clip::text::{ClipConfig, ClipTextTransformer},
     flux,
-    t5::{self, T5EncoderModel},
     utils::varbuilder_utils::{DeviceForLoadTensor, from_mmaped_safetensors},
 };
 
@@ -121,7 +121,7 @@ fn get_t5_model(
     device: &Device,
     silent: bool,
     offloaded: bool,
-) -> inference_tensor::Result<T5EncoderModel> {
+) -> inference_tensor::Result<T5Encoder> {
     let repo_id = T5_XXL_REPO;
 
     let vb = match local_weights {
@@ -142,9 +142,12 @@ fn get_t5_model(
     };
     let config_filename = fetch(repo_id, HUB_REVISION, "config.json")?;
     let config = std::fs::read_to_string(config_filename)?;
-    let config: t5::Config = serde_json::from_str(&config).map_err(inference_tensor::Error::msg)?;
+    let config = T5Config::from_json(&config).map_err(inference_tensor::Error::msg)?;
 
-    t5::T5EncoderModel::load(vb, &config, device, offloaded)
+    if offloaded {
+        return T5Encoder::load_offloaded(&config, &vb, device);
+    }
+    T5Encoder::new(&config, t5_token_embedding(&config, &vb)?, &vb)
 }
 
 fn get_clip_model_and_tokenizer(
@@ -252,7 +255,7 @@ impl DiffusionModel for FluxStepper {
 
         let t5_embed = {
             info!("Hotloading T5 XXL model.");
-            let mut t5_encoder = get_t5_model(
+            let t5_encoder = get_t5_model(
                 &self.fetch,
                 self.t5_weights.as_deref(),
                 self.dtype,

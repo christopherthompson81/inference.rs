@@ -1,426 +1,58 @@
-//! Google T5 / FLAN-T5 / mT5 / UMT5 (`T5ForConditionalGeneration`, `T5WithLMHeadModel`,
-//! `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, `UMT5Model`, `T5EncoderModel`):
-//! - Encoder-decoder with relative position bias (shared block-0 for T5/mT5, per-layer for UMT5)
-//! - Dense (`wi`/`wo`) and gated (`wi_0`/`wi_1`/`wo`) FFN (`relu`, `gated-gelu`, `gated-silu`)
-//! - Tied or untied LM head (mT5/UMT5 untie)
-//! - Standalone `T5EncoderModel` implementing `EmbeddingModel`
-
-pub mod config;
+//! T5, FLAN-T5, mT5 and UMT5: the encoder-decoder for text generation, and the encoder alone for embeddings.
 
 use std::sync::Arc;
 
 use inference_quant::{QuantMethod, ReplicatedLayer, ShardedVarBuilder};
 use inference_tensor::{DType, Device, Module, Result, Tensor};
 
+use inference_nn::t5::{
+    T5_MAX_SEQ_LEN, T5Attention, T5AttentionKind, T5Encoder, T5FeedForward, T5Linear,
+    additive_mask, t5_norm, t5_token_embedding,
+};
+
 use crate::{
     amoe::AnyMoeBaseModelMixin,
     attention::FlashParams,
     embedding::EmbeddingExtras,
-    kv_cache::{EitherCache, NormalCache},
-    layers::{RmsNorm, contains_tensor_or_weight_source, embedding},
+    kv_cache::{EitherCache, KvCache, NormalCache},
+    layers::{F32RmsNorm, contains_tensor_or_weight_source},
     model::{EmbeddingModel, IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
-    paged_attention::{AttentionImplementation, ModelConfigMetadata},
+    paged_attention::{AttentionImplementation, KvCacheLayout, ModelConfigMetadata},
     utils::unvarbuilder::UnVarBuilder,
 };
 
-pub use config::T5Config;
+pub use inference_nn::t5::T5Config;
 
-fn relative_position_bucket(
-    relative_position: isize,
-    bidirectional: bool,
-    num_buckets: usize,
-    max_distance: usize,
-) -> usize {
-    let mut bucket = 0usize;
-    let mut num_b = num_buckets;
-    let mut rel = relative_position;
-    if bidirectional {
-        num_b /= 2;
-        if rel > 0 {
-            bucket += num_b;
-        }
-        rel = rel.abs();
-    } else {
-        rel = (-rel).max(0);
-    }
-    let rel_u = usize::try_from(rel).unwrap_or(0);
-    let max_exact = num_b / 2;
-    if rel_u < max_exact {
-        bucket + rel_u
-    } else {
-        let rel_f = f64::from(u32::try_from(rel_u).unwrap_or(u32::MAX));
-        let me_f = f64::from(u32::try_from(max_exact).unwrap_or(1));
-        let md_f = f64::from(u32::try_from(max_distance).unwrap_or(1));
-        let num_b_f = f64::from(u32::try_from(num_b).unwrap_or(1));
-        let val = me_f + (rel_f / me_f).ln() / (md_f / me_f).ln() * (num_b_f - me_f);
-        #[allow(clippy::cast_possible_truncation)]
-        let idx = val as usize;
-        bucket + idx.min(num_b - 1)
+pub fn model_config(cfg: &T5Config, num_layers: usize) -> ModelConfigMetadata {
+    ModelConfigMetadata {
+        max_seq_len: T5_MAX_SEQ_LEN,
+        num_layers,
+        hidden_size: cfg.d_model,
+        num_kv_heads: cfg.num_heads,
+        num_attn_heads: cfg.num_heads,
+        sliding_window: None,
+        k_head_dim: cfg.d_kv,
+        v_head_dim: cfg.d_kv,
+        kv_cache_layout: KvCacheLayout::Standard,
     }
 }
 
-struct T5RelativeBias {
-    table: Tensor,
-    bidirectional: bool,
-    num_buckets: usize,
-    max_distance: usize,
+fn load_encoder(
+    cfg: &T5Config,
+    vb: &ShardedVarBuilder,
+    metadata: &NormalLoadingMetadata,
+) -> Result<(Arc<dyn QuantMethod>, T5Encoder)> {
+    let vb = metadata
+        .mapper
+        .set_nm_device(vb.clone(), metadata.loading_isq);
+    let embed = t5_token_embedding(cfg, &vb)?;
+    let encoder = T5Encoder::new(cfg, embed.clone(), &vb)?;
+    Ok((embed, encoder))
 }
 
-impl T5RelativeBias {
-    fn new(cfg: &T5Config, bidirectional: bool, vb: ShardedVarBuilder) -> Result<Self> {
-        let table = vb.pp("relative_attention_bias").get(
-            (cfg.relative_attention_num_buckets, cfg.num_heads),
-            "weight",
-        )?;
-        Ok(Self {
-            table,
-            bidirectional,
-            num_buckets: cfg.relative_attention_num_buckets,
-            max_distance: cfg.relative_attention_max_distance,
-        })
-    }
-
-    /// Returns `[1, num_heads, q_len, k_len]`.
-    fn compute_bias(&self, q_len: usize, k_len: usize, dtype: DType) -> Result<Tensor> {
-        let num_heads = self.table.dim(1)?;
-        let weights = self.table.to_dtype(DType::F32)?.to_vec2::<f32>()?;
-        let mut out = vec![0.0f32; num_heads * q_len * k_len];
-        for q in 0..q_len {
-            let qi = isize::try_from(q).unwrap_or(0);
-            for k in 0..k_len {
-                let ki = isize::try_from(k).unwrap_or(0);
-                let bucket = relative_position_bucket(
-                    ki - qi,
-                    self.bidirectional,
-                    self.num_buckets,
-                    self.max_distance,
-                );
-                let row = &weights[bucket];
-                for (h, &v) in row.iter().enumerate() {
-                    out[(h * q_len + q) * k_len + k] = v;
-                }
-            }
-        }
-        Tensor::from_vec(out, (1, num_heads, q_len, k_len), self.table.device())?.to_dtype(dtype)
-    }
-}
-
-struct T5Attention {
-    q: Arc<dyn QuantMethod>,
-    k: Arc<dyn QuantMethod>,
-    v: Arc<dyn QuantMethod>,
-    o: Arc<dyn QuantMethod>,
-    rel_bias: Option<T5RelativeBias>,
-    num_heads: usize,
-    d_kv: usize,
-    is_causal: bool,
-}
-
-impl T5Attention {
-    fn new(
-        cfg: &T5Config,
-        has_rel_bias: bool,
-        bidirectional: bool,
-        is_causal: bool,
-        vb: ShardedVarBuilder,
-    ) -> Result<Self> {
-        let inner = cfg.num_heads * cfg.d_kv();
-        let rel_bias = if has_rel_bias {
-            Some(T5RelativeBias::new(cfg, bidirectional, vb.clone())?)
-        } else {
-            None
-        };
-        Ok(Self {
-            q: ReplicatedLayer::new(
-                cfg.d_model,
-                inner,
-                &cfg.quantization_config,
-                false,
-                vb.pp("q"),
-            )?,
-            k: ReplicatedLayer::new(
-                cfg.d_model,
-                inner,
-                &cfg.quantization_config,
-                false,
-                vb.pp("k"),
-            )?,
-            v: ReplicatedLayer::new(
-                cfg.d_model,
-                inner,
-                &cfg.quantization_config,
-                false,
-                vb.pp("v"),
-            )?,
-            o: ReplicatedLayer::new(
-                inner,
-                cfg.d_model,
-                &cfg.quantization_config,
-                false,
-                vb.pp("o"),
-            )?,
-            rel_bias,
-            num_heads: cfg.num_heads,
-            d_kv: cfg.d_kv(),
-            is_causal,
-        })
-    }
-
-    fn forward(
-        &self,
-        xs: &Tensor,
-        kv_source: Option<&Tensor>,
-        shared_bias: Option<&Tensor>,
-    ) -> Result<(Tensor, Option<Tensor>)> {
-        let (b, q_len, _) = xs.dims3()?;
-        let kv_in = kv_source.unwrap_or(xs);
-        let k_len = kv_in.dim(1)?;
-        let q = self
-            .q
-            .forward(xs)?
-            .reshape((b, q_len, self.num_heads, self.d_kv))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = self
-            .k
-            .forward(kv_in)?
-            .reshape((b, k_len, self.num_heads, self.d_kv))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = self
-            .v
-            .forward(kv_in)?
-            .reshape((b, k_len, self.num_heads, self.d_kv))?
-            .transpose(1, 2)?
-            .contiguous()?;
-
-        // T5 uses unscaled dot-product attention plus relative position bias.
-        let mut scores = q.matmul(&k.transpose(2, 3)?)?;
-        let owned_bias = match &self.rel_bias {
-            Some(rb) => Some(rb.compute_bias(q_len, k_len, scores.dtype())?),
-            None => None,
-        };
-        if let Some(bias) = owned_bias.as_ref().or(shared_bias) {
-            scores = scores.broadcast_add(bias)?;
-        }
-        if self.is_causal {
-            let mut m = vec![0.0f32; q_len * k_len];
-            for r in 0..q_len {
-                for c in (r + 1)..k_len {
-                    m[r * k_len + c] = f32::NEG_INFINITY;
-                }
-            }
-            let mask = Tensor::from_vec(m, (1, 1, q_len, k_len), scores.device())?
-                .to_dtype(scores.dtype())?;
-            scores = scores.broadcast_add(&mask)?;
-        }
-        let probs = inference_tensor::nn::ops::softmax_last_dim(&scores)?;
-        let out = probs.matmul(&v)?.transpose(1, 2)?.contiguous()?.reshape((
-            b,
-            q_len,
-            self.num_heads * self.d_kv,
-        ))?;
-        Ok((self.o.forward(&out)?, owned_bias))
-    }
-}
-
-enum T5Ffn {
-    Dense {
-        wi: Arc<dyn QuantMethod>,
-        wo: Arc<dyn QuantMethod>,
-        use_gelu: bool,
-        use_silu: bool,
-    },
-    Gated {
-        wi_0: Arc<dyn QuantMethod>,
-        wi_1: Arc<dyn QuantMethod>,
-        wo: Arc<dyn QuantMethod>,
-        use_gelu: bool,
-        use_silu: bool,
-    },
-}
-
-impl T5Ffn {
-    fn new(cfg: &T5Config, vb: ShardedVarBuilder) -> Result<Self> {
-        let dr = vb.pp("DenseReluDense");
-        let use_gelu = cfg.use_gelu();
-        let use_silu = cfg.use_silu();
-        if cfg.is_gated_ffn() {
-            Ok(Self::Gated {
-                wi_0: ReplicatedLayer::new(
-                    cfg.d_model,
-                    cfg.d_ff,
-                    &cfg.quantization_config,
-                    false,
-                    dr.pp("wi_0"),
-                )?,
-                wi_1: ReplicatedLayer::new(
-                    cfg.d_model,
-                    cfg.d_ff,
-                    &cfg.quantization_config,
-                    false,
-                    dr.pp("wi_1"),
-                )?,
-                wo: ReplicatedLayer::new(
-                    cfg.d_ff,
-                    cfg.d_model,
-                    &cfg.quantization_config,
-                    false,
-                    dr.pp("wo"),
-                )?,
-                use_gelu,
-                use_silu,
-            })
-        } else {
-            Ok(Self::Dense {
-                wi: ReplicatedLayer::new(
-                    cfg.d_model,
-                    cfg.d_ff,
-                    &cfg.quantization_config,
-                    false,
-                    dr.pp("wi"),
-                )?,
-                wo: ReplicatedLayer::new(
-                    cfg.d_ff,
-                    cfg.d_model,
-                    &cfg.quantization_config,
-                    false,
-                    dr.pp("wo"),
-                )?,
-                use_gelu,
-                use_silu,
-            })
-        }
-    }
-
-    fn act(xs: Tensor, use_gelu: bool, use_silu: bool) -> Result<Tensor> {
-        if use_silu {
-            xs.silu()
-        } else if use_gelu {
-            xs.gelu()
-        } else {
-            xs.relu()
-        }
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        match self {
-            Self::Dense {
-                wi,
-                wo,
-                use_gelu,
-                use_silu,
-            } => wo.forward(&Self::act(wi.forward(xs)?, *use_gelu, *use_silu)?),
-            Self::Gated {
-                wi_0,
-                wi_1,
-                wo,
-                use_gelu,
-                use_silu,
-            } => {
-                let h =
-                    (Self::act(wi_0.forward(xs)?, *use_gelu, *use_silu)? * wi_1.forward(xs)?)?;
-                wo.forward(&h)
-            }
-        }
-    }
-}
-
-struct T5EncoderBlock {
-    ln0: RmsNorm,
-    attn: T5Attention,
-    ln1: RmsNorm,
-    ffn: T5Ffn,
-}
-
-impl T5EncoderBlock {
-    fn new(cfg: &T5Config, layer_idx: usize, vb: ShardedVarBuilder) -> Result<Self> {
-        let has_bias = cfg.per_layer_rel_bias || layer_idx == 0;
-        let l0 = vb.pp("layer").pp(0);
-        let l1 = vb.pp("layer").pp(1);
-        Ok(Self {
-            ln0: RmsNorm::new(cfg.d_model, cfg.layer_norm_epsilon, l0.pp("layer_norm"))?,
-            attn: T5Attention::new(cfg, has_bias, true, false, l0.pp("SelfAttention"))?,
-            ln1: RmsNorm::new(cfg.d_model, cfg.layer_norm_epsilon, l1.pp("layer_norm"))?,
-            ffn: T5Ffn::new(cfg, l1)?,
-        })
-    }
-
-    fn forward(
-        &self,
-        xs: &Tensor,
-        shared_bias: Option<&Tensor>,
-    ) -> Result<(Tensor, Option<Tensor>)> {
-        let (a, bias) = self
-            .attn
-            .forward(&self.ln0.forward(xs)?, None, shared_bias)?;
-        let h = (xs + a)?;
-        let m = self.ffn.forward(&self.ln1.forward(&h)?)?;
-        Ok(((h + m)?, bias))
-    }
-
-    fn residual_tensors(&self, uvb: UnVarBuilder) {
-        uvb.pp("layer").pp(0).pp("layer_norm").add(&self.ln0);
-        uvb.pp("layer").pp(1).pp("layer_norm").add(&self.ln1);
-    }
-}
-
-struct T5DecoderBlock {
-    ln0: RmsNorm,
-    self_attn: T5Attention,
-    ln1: RmsNorm,
-    cross_attn: T5Attention,
-    ln2: RmsNorm,
-    ffn: T5Ffn,
-}
-
-impl T5DecoderBlock {
-    fn new(cfg: &T5Config, layer_idx: usize, vb: ShardedVarBuilder) -> Result<Self> {
-        let has_bias = cfg.per_layer_rel_bias || layer_idx == 0;
-        let l0 = vb.pp("layer").pp(0);
-        let l1 = vb.pp("layer").pp(1);
-        let l2 = vb.pp("layer").pp(2);
-        Ok(Self {
-            ln0: RmsNorm::new(cfg.d_model, cfg.layer_norm_epsilon, l0.pp("layer_norm"))?,
-            self_attn: T5Attention::new(cfg, has_bias, false, true, l0.pp("SelfAttention"))?,
-            ln1: RmsNorm::new(cfg.d_model, cfg.layer_norm_epsilon, l1.pp("layer_norm"))?,
-            cross_attn: T5Attention::new(cfg, false, true, false, l1.pp("EncDecAttention"))?,
-            ln2: RmsNorm::new(cfg.d_model, cfg.layer_norm_epsilon, l2.pp("layer_norm"))?,
-            ffn: T5Ffn::new(cfg, l2)?,
-        })
-    }
-
-    fn forward(
-        &self,
-        xs: &Tensor,
-        enc_hidden: &Tensor,
-        shared_bias: Option<&Tensor>,
-    ) -> Result<(Tensor, Option<Tensor>)> {
-        let (sa, bias) = self
-            .self_attn
-            .forward(&self.ln0.forward(xs)?, None, shared_bias)?;
-        let h = (xs + sa)?;
-        let (ca, _) = self
-            .cross_attn
-            .forward(&self.ln1.forward(&h)?, Some(enc_hidden), None)?;
-        let h = (h + ca)?;
-        let m = self.ffn.forward(&self.ln2.forward(&h)?)?;
-        Ok(((h + m)?, bias))
-    }
-
-    fn residual_tensors(&self, uvb: UnVarBuilder) {
-        uvb.pp("layer").pp(0).pp("layer_norm").add(&self.ln0);
-        uvb.pp("layer").pp(1).pp("layer_norm").add(&self.ln1);
-        uvb.pp("layer").pp(2).pp("layer_norm").add(&self.ln2);
-    }
-}
-
-/// Standalone T5 / mT5 / UMT5 encoder (`T5EncoderModel`).
+/// The encoder alone (`T5EncoderModel`).
 pub struct T5EncoderModel {
-    shared: Arc<dyn QuantMethod>,
-    blocks: Vec<T5EncoderBlock>,
-    final_ln: RmsNorm,
-    dtype: DType,
+    encoder: T5Encoder,
     device: Device,
 }
 
@@ -429,53 +61,12 @@ impl T5EncoderModel {
         cfg: &T5Config,
         vb: ShardedVarBuilder,
         normal_loading_metadata: NormalLoadingMetadata,
-        _attention_mechanism: AttentionImplementation,
     ) -> Result<Self> {
-        let shared = if contains_tensor_or_weight_source(&vb.pp("shared"), "weight") {
-            embedding(
-                cfg.vocab_size,
-                cfg.d_model,
-                vb.pp("shared"),
-                &cfg.quantization_config,
-            )?
-        } else {
-            embedding(
-                cfg.vocab_size,
-                cfg.d_model,
-                vb.pp("encoder").pp("embed_tokens"),
-                &cfg.quantization_config,
-            )?
-        };
-        let vb_e = vb.pp("encoder");
-        let mut blocks = Vec::with_capacity(cfg.num_layers);
-        for i in 0..cfg.num_layers {
-            blocks.push(T5EncoderBlock::new(cfg, i, vb_e.pp("block").pp(i))?);
-        }
-        let final_ln = RmsNorm::new(
-            cfg.d_model,
-            cfg.layer_norm_epsilon,
-            vb_e.pp("final_layer_norm"),
-        )?;
+        let (_, encoder) = load_encoder(cfg, &vb, &normal_loading_metadata)?;
         Ok(Self {
-            shared,
-            blocks,
-            final_ln,
-            dtype: vb.dtype(),
+            encoder,
             device: normal_loading_metadata.real_device,
         })
-    }
-
-    pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let mut xs = self.shared.embedding_forward(input_ids, self.dtype)?;
-        let mut shared_bias: Option<Tensor> = None;
-        for (i, block) in self.blocks.iter().enumerate() {
-            let (out, b) = block.forward(&xs, shared_bias.as_ref())?;
-            xs = out;
-            if i == 0 && b.is_some() {
-                shared_bias = b;
-            }
-        }
-        self.final_ln.forward(&xs)
     }
 }
 
@@ -486,7 +77,7 @@ impl EmbeddingModel for T5EncoderModel {
         _extras: &EmbeddingExtras,
         _flash_params: &FlashParams,
     ) -> Result<Tensor> {
-        self.forward(input_ids)
+        self.encoder.forward(input_ids)
     }
 
     fn device(&self) -> &Device {
@@ -497,30 +88,97 @@ impl EmbeddingModel for T5EncoderModel {
 impl IsqModel for T5EncoderModel {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        let uvb_e = uvb.pp("encoder");
-        uvb_e.pp("final_layer_norm").add(&self.final_ln);
-        for (i, block) in self.blocks.iter().enumerate() {
-            block.residual_tensors(uvb_e.pp("block").pp(i));
-        }
+        self.encoder.residual_tensors(&uvb);
         uvb.to_safetensors()
     }
 }
 
 impl AnyMoeBaseModelMixin for T5EncoderModel {}
 
-/// Encoder-decoder T5 / FLAN-T5 / mT5 / UMT5 for conditional generation.
+struct T5DecoderBlock {
+    self_attention: T5Attention,
+    cross_attention: T5Attention,
+    feed_forward: T5FeedForward,
+}
+
+/// What a decoder layer adds to its scores in one step.
+struct DecoderBias {
+    // the relative position bias of the layers without their own, before `own_slots`
+    shared: Option<Tensor>,
+    // each row's self-attention slots, up to the query
+    own_slots: Tensor,
+    // each row's encoder slots
+    encoder_slots: Tensor,
+}
+
+impl T5DecoderBlock {
+    fn new(cfg: &T5Config, layer: usize, vb: ShardedVarBuilder) -> Result<Self> {
+        let vb = vb.pp("layer");
+        Ok(Self {
+            self_attention: T5Attention::new(
+                cfg,
+                T5AttentionKind::DecoderSelf { layer },
+                vb.pp(0),
+            )?,
+            cross_attention: T5Attention::new(cfg, T5AttentionKind::Cross, vb.pp(1))?,
+            feed_forward: T5FeedForward::new(cfg, vb.pp(2))?,
+        })
+    }
+
+    // the cache holds a row's encoder keys and values first, projected by the cross-attention, then the decoder's own
+    fn forward(
+        &self,
+        xs: &Tensor,
+        encoded: Option<&Tensor>,
+        bias: &mut DecoderBias,
+        cache: &mut KvCache,
+    ) -> Result<Tensor> {
+        let normed = self.self_attention.norm(xs)?;
+        let (mut keys, mut values) = self.self_attention.keys_values(&normed)?;
+        if let Some(encoded) = encoded {
+            let (encoder_keys, encoder_values) = self.cross_attention.keys_values(encoded)?;
+            keys = Tensor::cat(&[&encoder_keys, &keys], 2)?;
+            values = Tensor::cat(&[&encoder_values, &values], 2)?;
+        }
+        let (keys, values) = cache.append(&keys, &values)?;
+        if let Some(own) = self
+            .self_attention
+            .relative_bias(xs.dim(1)?, keys.dim(2)?)?
+        {
+            bias.shared = Some(own);
+        }
+        let own_slots = match &bias.shared {
+            Some(relative) => &bias.own_slots.broadcast_add(relative)?,
+            None => &bias.own_slots,
+        };
+        let attended = self
+            .self_attention
+            .attend(&normed, (&keys, &values), Some(own_slots))?;
+        let xs = (xs + attended.to_dtype(DType::F32)?)?;
+        let attended = self.cross_attention.attend(
+            &self.cross_attention.norm(&xs)?,
+            (&keys, &values),
+            Some(&bias.encoder_slots),
+        )?;
+        let xs = (xs + attended.to_dtype(DType::F32)?)?;
+        &xs + self.feed_forward.forward(&xs)?.to_dtype(DType::F32)?
+    }
+}
+
+/// The encoder and decoder (`T5ForConditionalGeneration`). A sequence is the encoder's prompt, then the decoder's
+/// start token, then what it generates.
 pub struct T5ForConditionalGeneration {
-    shared: Arc<dyn QuantMethod>,
-    enc_blocks: Vec<T5EncoderBlock>,
-    enc_final_ln: RmsNorm,
-    dec_blocks: Vec<T5DecoderBlock>,
-    dec_final_ln: RmsNorm,
-    lm_head: Arc<dyn QuantMethod>,
-    decoder_start_token_id: u32,
+    embed: Arc<dyn QuantMethod>,
+    encoder: T5Encoder,
+    blocks: Vec<T5DecoderBlock>,
+    final_norm: F32RmsNorm,
+    output_scale: Option<f64>,
+    lm_head: T5Linear,
+    start_token: u32,
+    mapper: Box<dyn crate::device_map::DeviceMapper + Send + Sync>,
     dtype: DType,
     device: Device,
     cache: EitherCache,
-    max_seq_len: usize,
     cfg: ModelConfigMetadata,
 }
 
@@ -529,115 +187,131 @@ impl T5ForConditionalGeneration {
         cfg: &T5Config,
         vb: ShardedVarBuilder,
         normal_loading_metadata: NormalLoadingMetadata,
-        _attention_mechanism: AttentionImplementation,
+        attention_mechanism: AttentionImplementation,
     ) -> Result<Self> {
-        let shared = embedding(
-            cfg.vocab_size,
-            cfg.d_model,
-            vb.pp("shared"),
-            &cfg.quantization_config,
-        )?;
-        let vb_e = vb.pp("encoder");
-        let mut enc_blocks = Vec::with_capacity(cfg.num_layers);
-        for i in 0..cfg.num_layers {
-            enc_blocks.push(T5EncoderBlock::new(cfg, i, vb_e.pp("block").pp(i))?);
+        if matches!(attention_mechanism, AttentionImplementation::PagedAttention) {
+            inference_tensor::bail!(
+                "T5 keeps its cross-attention in the sequence cache, not PagedAttention's"
+            );
         }
-        let enc_final_ln = RmsNorm::new(
-            cfg.d_model,
-            cfg.layer_norm_epsilon,
-            vb_e.pp("final_layer_norm"),
-        )?;
-
+        let (embed, encoder) = load_encoder(cfg, &vb, &normal_loading_metadata)?;
+        let mapper = normal_loading_metadata.mapper;
+        let loading_isq = normal_loading_metadata.loading_isq;
+        let vb_nm = mapper.set_nm_device(vb.clone(), loading_isq);
+        let layers = cfg.decoder_layers();
         let vb_d = vb.pp("decoder");
-        let n_dec = cfg.decoder_layers();
-        let mut dec_blocks = Vec::with_capacity(n_dec);
-        for i in 0..n_dec {
-            dec_blocks.push(T5DecoderBlock::new(cfg, i, vb_d.pp("block").pp(i))?);
-        }
-        let dec_final_ln = RmsNorm::new(
-            cfg.d_model,
-            cfg.layer_norm_epsilon,
-            vb_d.pp("final_layer_norm"),
-        )?;
-
-        let lm_head = if cfg.tie_word_embeddings {
-            shared.clone()
-        } else {
+        let blocks = (0..layers)
+            .map(|layer| {
+                let vb = mapper.set_device(layer, vb_d.pp("block").pp(layer), loading_isq);
+                T5DecoderBlock::new(cfg, layer, vb)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // a file with a head of its own keeps it whatever `tie_word_embeddings` says (FLAN-T5)
+        let vb_head = vb_nm.pp("lm_head");
+        let lm_head = if contains_tensor_or_weight_source(&vb_head, "weight") {
             ReplicatedLayer::new(
                 cfg.d_model,
                 cfg.vocab_size,
                 &cfg.quantization_config,
                 false,
-                vb.pp("lm_head"),
+                vb_head,
             )?
+        } else {
+            embed.clone()
         };
         Ok(Self {
-            shared,
-            enc_blocks,
-            enc_final_ln,
-            dec_blocks,
-            dec_final_ln,
-            lm_head,
-            decoder_start_token_id: u32::try_from(cfg.decoder_start_token_id)
-                .map_err(inference_tensor::Error::wrap)?,
+            embed,
+            encoder,
+            blocks,
+            final_norm: t5_norm(cfg, vb_nm.pp("decoder").pp("final_layer_norm"))?,
+            output_scale: cfg.output_scale(),
+            lm_head: lm_head.into(),
+            start_token: cfg.decoder_start_token(),
+            mapper,
             dtype: vb.dtype(),
             device: normal_loading_metadata.real_device,
-            cache: EitherCache::Normal(NormalCache::new(n_dec, cfg.max_position_embeddings)),
-            max_seq_len: cfg.max_position_embeddings,
-            cfg: ModelConfigMetadata {
-                max_seq_len: cfg.max_position_embeddings,
-                num_layers: n_dec,
-                hidden_size: cfg.d_model,
-                num_kv_heads: cfg.num_heads,
-                num_attn_heads: cfg.num_heads,
-                sliding_window: None,
-                k_head_dim: cfg.d_kv(),
-                v_head_dim: cfg.d_kv(),
-                kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
-            },
+            // the start token follows a prompt of the whole context
+            cache: EitherCache::Normal(NormalCache::new(layers, T5_MAX_SEQ_LEN + 1)),
+            cfg: model_config(cfg, layers),
         })
     }
 
-    pub fn encode(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let mut xs = self.shared.embedding_forward(input_ids, self.dtype)?;
-        let mut shared_bias: Option<Tensor> = None;
-        for (i, block) in self.enc_blocks.iter().enumerate() {
-            let (out, b) = block.forward(&xs, shared_bias.as_ref())?;
-            xs = out;
-            if i == 0 && b.is_some() {
-                shared_bias = b;
-            }
-        }
-        self.enc_final_ln.forward(&xs)
-    }
-
-    pub fn decode(
+    fn forward_step(
         &self,
-        decoder_input_ids: &Tensor,
-        enc_hidden: &Tensor,
+        input_ids: &Tensor,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        let mut xs = self
-            .shared
-            .embedding_forward(decoder_input_ids, self.dtype)?;
-        let mut shared_bias: Option<Tensor> = None;
-        for (i, block) in self.dec_blocks.iter().enumerate() {
-            let (out, b) = block.forward(&xs, enc_hidden, shared_bias.as_ref())?;
-            xs = out;
-            if i == 0 && b.is_some() {
-                shared_bias = b;
-            }
+        let (batch, len) = input_ids.dims2()?;
+        let mut cache = self.cache.normal();
+        let past = cache.0[0].current_seq_len();
+        let encoder_lens = match ctx.sequence_rows() {
+            [] if past == 0 => vec![len - 1; batch],
+            rows => rows
+                .iter()
+                .map(|row| row.prompt_len - 1)
+                .collect::<Vec<_>>(),
+        };
+        if encoder_lens.len() != batch {
+            inference_tensor::bail!(
+                "T5 needs the prompt length of each of its {batch} rows, got {}",
+                encoder_lens.len()
+            );
         }
-        let xs = self.dec_final_ln.forward(&xs)?;
-        let xs = ctx.logits(&xs)?;
-        ctx.lm_head(&*self.lm_head, &xs)
-    }
-
-    pub fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        let enc_hidden = self.encode(input_ids)?;
-        let b = input_ids.dim(0)?;
-        let start = Tensor::full(self.decoder_start_token_id, (b, 1), input_ids.device())?;
-        self.decode(&start, &enc_hidden, ctx)
+        let (decoder_ids, encoded) = if past == 0 {
+            let prompt = encoder_lens[0];
+            if prompt == 0 || encoder_lens.iter().any(|len| *len != prompt) {
+                inference_tensor::bail!(
+                    "T5 encodes prompts of one length together, got {encoder_lens:?}"
+                );
+            }
+            (
+                input_ids.narrow(1, prompt, len - prompt)?,
+                Some(self.encoder.forward(&input_ids.narrow(1, 0, prompt)?)?),
+            )
+        } else {
+            (input_ids.clone(), None)
+        };
+        let slots = past + len;
+        let queries = decoder_ids.dim(1)?;
+        let dims = (batch, queries, slots);
+        let own_slots = additive_mask(dims, &self.device, |row, query, slot| {
+            slot >= encoder_lens[row] && slot <= slots - queries + query
+        })?;
+        let encoder_slots =
+            additive_mask(dims, &self.device, |row, _, slot| slot < encoder_lens[row])?;
+        let mut bias = DecoderBias {
+            shared: None,
+            own_slots,
+            encoder_slots,
+        };
+        let mut xs = self.embed.embedding_forward(&decoder_ids, DType::F32)?;
+        for (layer, block) in self.blocks.iter().enumerate() {
+            xs = self.mapper.map(xs, layer)?;
+            let device = xs.device();
+            let encoded = encoded
+                .as_ref()
+                .map(|encoded| encoded.to_device(device))
+                .transpose()?;
+            if !bias.own_slots.device().same_device(device) {
+                bias = DecoderBias {
+                    shared: bias
+                        .shared
+                        .map(|shared| shared.to_device(device))
+                        .transpose()?,
+                    own_slots: bias.own_slots.to_device(device)?,
+                    encoder_slots: bias.encoder_slots.to_device(device)?,
+                };
+            }
+            xs = block.forward(&xs, encoded.as_ref(), &mut bias, &mut cache.0[layer])?;
+        }
+        let xs = self.final_norm.forward(&xs.to_device(&self.device)?)?;
+        let xs = match self.output_scale {
+            Some(scale) => (xs * scale)?,
+            None => xs,
+        };
+        // every step samples after its last token
+        let xs = xs.narrow(1, queries - 1, 1)?.contiguous()?;
+        self.lm_head.forward(&xs.to_dtype(self.dtype)?)
     }
 }
 
@@ -646,7 +320,7 @@ impl crate::model::BlockDiffusionMixin for T5ForConditionalGeneration {}
 
 impl NormalModel for T5ForConditionalGeneration {
     fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        self.forward(input_ids, ctx)
+        self.forward_step(input_ids, ctx)
     }
     fn cache(&self) -> &EitherCache {
         &self.cache
@@ -655,25 +329,33 @@ impl NormalModel for T5ForConditionalGeneration {
         &self.device
     }
     fn max_seq_len(&self) -> usize {
-        self.max_seq_len
+        self.cfg.max_seq_len
     }
     fn config(&self) -> &ModelConfigMetadata {
         &self.cfg
+    }
+    fn bidirectional_prompt(&self) -> bool {
+        true
+    }
+    fn reads_sequence_rows(&self) -> bool {
+        true
+    }
+    fn decoder_start_token(&self) -> Option<u32> {
+        Some(self.start_token)
     }
 }
 
 impl IsqModel for T5ForConditionalGeneration {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        let uvb_e = uvb.pp("encoder");
-        uvb_e.pp("final_layer_norm").add(&self.enc_final_ln);
-        for (i, block) in self.enc_blocks.iter().enumerate() {
-            block.residual_tensors(uvb_e.pp("block").pp(i));
-        }
+        self.encoder.residual_tensors(&uvb);
         let uvb_d = uvb.pp("decoder");
-        uvb_d.pp("final_layer_norm").add(&self.dec_final_ln);
-        for (i, block) in self.dec_blocks.iter().enumerate() {
-            block.residual_tensors(uvb_d.pp("block").pp(i));
+        uvb_d.pp("final_layer_norm").add(&self.final_norm);
+        for (layer, block) in self.blocks.iter().enumerate() {
+            let uvb = uvb_d.pp("block").pp(layer).pp("layer");
+            block.self_attention.residual_tensors(&uvb.pp(0));
+            block.cross_attention.residual_tensors(&uvb.pp(1));
+            block.feed_forward.residual_tensors(&uvb.pp(2));
         }
         uvb.to_safetensors()
     }

@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::dream::{DreamConfig, DreamModel};
+use crate::dream::DreamConfig;
 
 /// `NormalModelLoader` for Dream masked-diffusion text model (`DreamModel`).
 pub struct DreamLoader;
@@ -14,16 +14,14 @@ impl NormalModelLoader for DreamLoader {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = DreamConfig::from_json(config)?;
-        Ok(Box::new(
-            DreamModel::new(
-                &cfg,
-                vb,
-                false,
-                normal_loading_metadata,
-                attention_mechanism,
-            )?
-            .0,
-        ))
+        let is_gptx = self.is_gptx_for(config, &normal_loading_metadata)?;
+        Ok(Box::new(crate::dream::load(
+            &cfg,
+            vb,
+            is_gptx,
+            normal_loading_metadata,
+            attention_mechanism,
+        )?))
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

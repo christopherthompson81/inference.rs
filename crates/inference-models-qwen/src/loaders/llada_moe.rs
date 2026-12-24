@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::llada_moe::{LladaMoeConfig, LladaMoeModel};
+use crate::llada_moe::LladaMoeConfig;
 
 /// `NormalModelLoader` for LLaDA-MoE (`LLaDAMoEModel` / `LLaDAMoEModelLM`).
 pub struct LladaMoeLoader;
@@ -14,16 +14,14 @@ impl NormalModelLoader for LladaMoeLoader {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = LladaMoeConfig::from_json(config)?;
-        Ok(Box::new(
-            LladaMoeModel::new(
-                &cfg,
-                vb,
-                false,
-                normal_loading_metadata,
-                attention_mechanism,
-            )?
-            .0,
-        ))
+        let is_gptx = self.is_gptx_for(config, &normal_loading_metadata)?;
+        Ok(Box::new(crate::llada_moe::load(
+            &cfg,
+            vb,
+            is_gptx,
+            normal_loading_metadata,
+            attention_mechanism,
+        )?))
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

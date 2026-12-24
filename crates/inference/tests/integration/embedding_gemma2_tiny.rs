@@ -1,228 +1,334 @@
-//! Tiny random-weight Google EmbeddingGemma 2 (`EmbeddingGemma2Model`):
-//! verifies bidirectional Gemma 4 layers with Q/K RMSNorms (scale 1.0), per-layer input
-//! embeddings (PLE), per-layer `out_scale`, per-layer head shapes (sliding vs full),
-//! symmetric sliding-window attention, dual RoPE theta, built-in `embedding_proj`
-//! (`hidden_size -> embedding_dim`), and `vision_tower` / `audio_tower` adapters without the
-//! `model.` prefix.
+//! A tiny EmbeddingGemma 2 checkpoint with the published config fields, tensor names and tokenizer parts, against
+//! transformers' embeddings. scripts/embedding_gemma2_reference.py regenerates the fixture. The published towers are
+//! checked when `INFERENCE_TEST_EMBEDDING_GEMMA2` is the checkpoint with the script's `published` output as golden.json.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::Path;
 
-use inference_models_gemma::embedding_gemma2::{EmbeddingGemma2Config, EmbeddingGemma2Model};
-use inference_models_gemma::loaders::EmbeddingGemma2Loader;
-use inference_nn::device_map::DummyDeviceMapper;
-use inference_nn::loaders::{DeviceMappedModelLoader, EmbeddingModelLoader};
-use inference_nn::model::NormalLoadingMetadata;
+use inference::{EmbeddingModelBuilder, GgufModelBuilder, IsqType, Model, ModelDType};
+use inference_models_gemma::embedding_gemma2::{
+    EmbeddingGemma2Config, EmbeddingGemma2Media, EmbeddingGemma2Model,
+};
 use inference_nn::paged_attention::AttentionImplementation;
-use inference_tensor::{DType, Device, Tensor};
-use rand::{SeedableRng, rngs::StdRng};
+use inference_quant::ShardedSafeTensors;
+use inference_tensor::{D, DType, Device, Tensor};
+use serde_json::{Value, json};
 
-use crate::tiny_harness::rand_tensor;
+use crate::tiny_harness::{loading_meta, max_abs_diff};
 
-const LAYERS: usize = 2; // layer 0: sliding (hd=8, kv=2), layer 1: full (hd=16, kv=1)
-const VOCAB: usize = 128;
-const HIDDEN: usize = 32;
-const INTERMEDIATE: usize = 64;
-const Q_HEADS: usize = 4;
-const SLIDE_KV: usize = 2;
-const FULL_KV: usize = 1;
-const SLIDE_HD: usize = 8;
-const FULL_HD: usize = 16;
-const PLE_DIM: usize = 8;
-const EMBED_OUT: usize = 48;
-const TOWER_IN: usize = 16;
-const WEIGHT_SEED: u64 = 0xE6E4_4A02;
-const WEIGHT_STD: f32 = 0.06;
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/embedding_gemma2_tiny"
+);
+const CHECKPOINT_FILES: [&str; 8] = [
+    "config.json",
+    "config_sentence_transformers.json",
+    "modules.json",
+    "1_Pooling/config.json",
+    "2_Normalize/config.json",
+    "model.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+];
+// what a load from a repository picks up beside the encoder
+const UNREAD_PROJECTOR: &str = "mmproj.gguf";
+const GGUF: &str = "model.gguf";
+const TOL: f32 = 2e-5;
+// flash attention takes f32 states as f16
+const CUDA_TOL: f32 = 5e-3;
+// a wrong config must move some component by this much for the fixture to count as able to see it
+const VISIBLE: f32 = 0.02;
+const Q8_MIN_COSINE: f32 = 0.99;
+const COPIES: usize = 4;
+const PUBLISHED_ENV: &str = "INFERENCE_TEST_EMBEDDING_GEMMA2";
+const PUBLISHED_TOL: f32 = 2e-4;
+const PUBLISHED_CUDA_TOL: f32 = 2e-3;
+const MELS: usize = 128;
+
+#[derive(serde::Deserialize)]
+struct TextCase {
+    text: String,
+    embedding: Vec<f32>,
+}
+
+#[derive(serde::Deserialize)]
+struct ImageCase {
+    /// Rows and columns
+    patches: [usize; 2],
+    ids: Vec<u32>,
+    embedding: Vec<f32>,
+}
+
+#[derive(serde::Deserialize)]
+struct AudioCase {
+    /// The last quarter of them padding
+    frames: usize,
+    ids: Vec<u32>,
+    embedding: Vec<f32>,
+}
+
+#[derive(serde::Deserialize)]
+struct Golden {
+    texts: Vec<TextCase>,
+    image: ImageCase,
+    audio: AudioCase,
+}
+
+fn golden(dir: &Path) -> anyhow::Result<Golden> {
+    let path = dir.join("golden.json");
+    Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+}
+
+/// The fixture's checkpoint, with `edit` merged into its text config.
+fn checkpoint(edit: &Value) -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    for file in CHECKPOINT_FILES {
+        let to = dir.path().join(file);
+        std::fs::create_dir_all(to.parent().expect("a file in the checkpoint"))?;
+        std::fs::copy(Path::new(FIXTURE).join(file), to)?;
+    }
+    let path = dir.path().join("config.json");
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    for (key, value) in edit.as_object().into_iter().flatten() {
+        config["text_config"][key] = value.clone();
+    }
+    std::fs::write(path, config.to_string())?;
+    Ok(dir)
+}
+
+fn builder(dir: &Path, device: Option<&str>) -> EmbeddingModelBuilder {
+    let builder = EmbeddingModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::F32);
+    match device {
+        Some(_) => builder,
+        None => builder.with_force_cpu(),
+    }
+}
+
+async fn load_gguf(device: Option<&str>) -> anyhow::Result<Model> {
+    let builder = GgufModelBuilder::new(FIXTURE, vec![GGUF.to_string()])
+        .with_mmproj_files(vec![UNREAD_PROJECTOR])
+        .with_dtype(ModelDType::F32);
+    let builder = match device {
+        Some(device) => builder.with_device(device),
+        None => builder.with_force_cpu(),
+    };
+    Ok(builder.build().await?)
+}
+
+/// The largest difference of `model` over the golden texts, alone and all at once.
+async fn text_difference(model: &Model, texts: &[TextCase]) -> anyhow::Result<f32> {
+    let mut worst = 0f32;
+    for case in texts {
+        let ours = model.generate_embedding(&case.text).await?;
+        worst = worst.max(max_abs_diff(&ours, &case.embedding));
+    }
+    let cases: Vec<_> = texts.iter().cycle().take(COPIES * texts.len()).collect();
+    let together = cases
+        .iter()
+        .map(|case| model.generate_embedding(&case.text));
+    for (ours, case) in futures::future::try_join_all(together)
+        .await?
+        .iter()
+        .zip(cases)
+    {
+        worst = worst.max(max_abs_diff(ours, &case.embedding));
+    }
+    Ok(worst)
+}
+
+fn places() -> Vec<(Option<&'static str>, f32)> {
+    let mut places = vec![(None, TOL)];
+    if cfg!(feature = "cuda") && Device::new_cuda(0).is_ok() {
+        places.push((Some("cuda:0"), CUDA_TOL));
+    }
+    places
+}
+
+#[tokio::test]
+async fn texts_embed_as_the_reference() -> anyhow::Result<()> {
+    let texts = golden(Path::new(FIXTURE))?.texts;
+    let dir = checkpoint(&json!({}))?;
+    for (device, tolerance) in places() {
+        for (format, model) in [
+            ("safetensors", builder(dir.path(), device).build().await?),
+            ("GGUF", load_gguf(device).await?),
+        ] {
+            let off = text_difference(&model, &texts).await?;
+            eprintln!("{format} on {device:?}: off by {off:.2e}");
+            anyhow::ensure!(off < tolerance, "{format} on {device:?}: off by {off}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrong_config_shows_in_the_texts() -> anyhow::Result<()> {
+    let texts = golden(Path::new(FIXTURE))?.texts;
+    let same_rope = json!({"rope_theta": 10000.0});
+    for edit in [
+        json!({"sliding_window": 3}),
+        json!({"layer_types": ["full_attention", "full_attention", "full_attention"]}),
+        json!({"rope_parameters": {"full_attention": same_rope, "sliding_attention": same_rope}}),
+        json!({"hidden_activation": "silu"}),
+    ] {
+        let dir = checkpoint(&edit)?;
+        let model = builder(dir.path(), None).build().await?;
+        let off = text_difference(&model, &texts).await?;
+        eprintln!("{edit}: off by {off:.2e}");
+        anyhow::ensure!(off > VISIBLE, "{edit} moves the embeddings by only {off}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_quantized_encoder_embeds_close_to_the_reference() -> anyhow::Result<()> {
+    let texts = golden(Path::new(FIXTURE))?.texts;
+    let dir = checkpoint(&json!({}))?;
+    let model = builder(dir.path(), None)
+        .with_isq(IsqType::Q8_0)
+        .build()
+        .await?;
+    for case in &texts {
+        let ours = model.generate_embedding(&case.text).await?;
+        let cosine: f32 = ours.iter().zip(&case.embedding).map(|(a, b)| a * b).sum();
+        anyhow::ensure!(cosine > Q8_MIN_COSINE, "{}: cosine {cosine}", case.text);
+    }
+    Ok(())
+}
+
+struct Encoder {
+    patch: usize,
+    text: EmbeddingGemma2Model,
+    media: EmbeddingGemma2Media,
+    device: Device,
+}
+
+impl Encoder {
+    fn load(dir: &Path, device: Device) -> anyhow::Result<Self> {
+        let config = std::fs::read_to_string(dir.join("config.json"))?;
+        let patch = serde_json::from_str::<Value>(&config)?["vision_config"]["patch_size"].as_u64();
+        let config = EmbeddingGemma2Config::from_json(&config)?;
+        let weights = dir.join("model.safetensors");
+        let weights = inference_tensor::safetensors::load(weights, &Device::Cpu)?;
+        let vb = ShardedSafeTensors::wrap(weights, DType::F32, device.clone());
+        Ok(Self {
+            patch: usize::try_from(patch.expect("a patch size"))?,
+            media: EmbeddingGemma2Media::new(&config, &vb)?,
+            text: EmbeddingGemma2Model::new(
+                &config,
+                vb,
+                true,
+                loading_meta(&device),
+                AttentionImplementation::Eager,
+            )?,
+            device,
+        })
+    }
+
+    /// The pooled unit vector of `ids`, whose `soft.len()` media tokens from `start` hold `soft` instead.
+    fn embed(&self, ids: &[u32], start: usize, soft: &Tensor) -> anyhow::Result<Vec<f32>> {
+        let text = Tensor::from_slice(ids, (1, ids.len()), &self.device)?;
+        let text = self.text.embed(&text)?;
+        let after = start + soft.dim(1)?;
+        let states = Tensor::cat(
+            &[
+                &text.narrow(1, 0, start)?,
+                soft,
+                &text.narrow(1, after, ids.len() - after)?,
+            ],
+            1,
+        )?;
+        let pooled = self.text.forward_embeds(states)?.mean(1)?;
+        let norm = pooled.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?;
+        Ok(pooled.broadcast_div(&norm)?.squeeze(0)?.to_vec1()?)
+    }
+}
+
+/// Where the longest run of one id starts, and its length.
+fn media_run(ids: &[u32]) -> (usize, usize) {
+    let mut start = 0;
+    ids.chunk_by(|a, b| a == b)
+        .map(|run| {
+            start += run.len();
+            (start - run.len(), run.len())
+        })
+        .max_by_key(|(_, len)| *len)
+        .expect("a prompt has tokens")
+}
+
+fn grid(numbers: impl Iterator<Item = usize>, modulus: usize) -> Vec<f32> {
+    numbers
+        .map(|n| f32::from(u8::try_from(n % modulus).expect("a small modulus")))
+        .collect()
+}
+
+fn image(case: &ImageCase, encoder: &Encoder) -> anyhow::Result<Vec<f32>> {
+    let [height, width] = case.patches.map(|patches| patches * encoder.patch);
+    let pixels = (0..3 * height * width).map(|i| {
+        let (channel, y, x) = (i / (height * width), i / width % height, i % width);
+        channel * 7 + y * 3 + x * 5
+    });
+    let pixels =
+        (Tensor::from_vec(grid(pixels, 17), (1, 3, height, width), &encoder.device)? / 16.)?;
+    let soft = encoder.media.embed_images(&[pixels])?;
+    let (start, len) = media_run(&case.ids);
+    assert_eq!(soft.dim(1)?, len);
+    encoder.embed(&case.ids, start, &soft)
+}
+
+fn audio(case: &AudioCase, encoder: &Encoder) -> anyhow::Result<Vec<f32>> {
+    let frames = case.frames;
+    let heard = frames * 3 / 4;
+    let mel = (0..frames * MELS).map(|i| i / MELS * 3 + i % MELS * 5);
+    let mel = Tensor::from_vec(grid(mel, 23), (1, frames, MELS), &encoder.device)?;
+    let padding: Vec<f32> = (0..frames)
+        .map(|t| if t < heard { 0. } else { 1. })
+        .collect();
+    let padding = Tensor::from_vec(padding, (1, frames), &encoder.device)?;
+    let kept = (1. - padding.unsqueeze(2)?)?;
+    let mel = ((mel / 11.)? - 1.)?.broadcast_mul(&kept)?;
+    let (soft, _) = encoder.media.embed_audio(&mel, &padding)?;
+    let (start, len) = media_run(&case.ids);
+    encoder.embed(&case.ids, start, &soft.narrow(1, 0, len)?)
+}
+
+fn check_media(dir: &Path, tolerances: [f32; 2]) -> anyhow::Result<()> {
+    let golden = golden(dir)?;
+    for ((place, _), tolerance) in places().into_iter().zip(tolerances) {
+        let device = match place {
+            Some(_) => Device::new_cuda(0)?,
+            None => Device::Cpu,
+        };
+        let encoder = Encoder::load(dir, device)?;
+        for (kind, ours, theirs) in [
+            (
+                "picture",
+                image(&golden.image, &encoder)?,
+                &golden.image.embedding,
+            ),
+            (
+                "clip",
+                audio(&golden.audio, &encoder)?,
+                &golden.audio.embedding,
+            ),
+        ] {
+            let off = max_abs_diff(&ours, theirs);
+            eprintln!("{kind} on {place:?}: off by {off:.2e}");
+            anyhow::ensure!(off < tolerance, "{kind} on {place:?}: off by {off}");
+        }
+    }
+    Ok(())
+}
 
 #[test]
-fn embedding_gemma2_tiny_forward_ple_proj_and_towers() -> anyhow::Result<()> {
-    let cfg_json = serde_json::json!({
-        "text_config": {
-            "vocab_size": VOCAB,
-            "hidden_size": HIDDEN,
-            "intermediate_size": INTERMEDIATE,
-            "num_hidden_layers": LAYERS,
-            "num_attention_heads": Q_HEADS,
-            "num_key_value_heads": SLIDE_KV,
-            "global_num_key_value_heads": FULL_KV,
-            "head_dim": SLIDE_HD,
-            "global_head_dim": FULL_HD,
-            "hidden_size_per_layer_input": PLE_DIM,
-            "sliding_window": 1,
-            "layer_types": ["sliding_attention", "full_attention"],
-            "rope_theta": 10000.0,
-            "rope_global_theta": 1000000.0,
-            "rms_norm_eps": 1e-6,
-            "embedding_dim": EMBED_OUT,
-            "max_position_embeddings": 64
-        },
-        "vision_config": {
-            "input_dim": TOWER_IN,
-            "hidden_size": HIDDEN,
-            "rms_norm_eps": 1e-6
-        },
-        "audio_config": {
-            "input_dim": TOWER_IN,
-            "hidden_size": HIDDEN,
-            "rms_norm_eps": 1e-6
-        }
-    })
-    .to_string();
+fn pictures_and_clips_embed_as_the_reference() -> anyhow::Result<()> {
+    check_media(Path::new(FIXTURE), [TOL, CUDA_TOL])
+}
 
-    let loader = EmbeddingGemma2Loader;
-    assert!(!loader.has_causal_attention(&cfg_json)?);
-    let sizes = loader.layer_sizes_in_bytes(&cfg_json, DType::F32, 1.into(), None)?;
-    assert_eq!(sizes.len(), LAYERS);
-    assert_ne!(sizes[0], sizes[1]);
-
-    let cfg: EmbeddingGemma2Config = serde_json::from_str(&cfg_json)?;
-    let device = Device::Cpu;
-    let mut rng = StdRng::seed_from_u64(WEIGHT_SEED);
-    let mut tensors = HashMap::new();
-
-    tensors.insert(
-        "embed_tokens.weight".to_string(),
-        rand_tensor(&mut rng, &[VOCAB, HIDDEN], WEIGHT_STD)?,
-    );
-    tensors.insert(
-        "embed_tokens_per_layer.weight".to_string(),
-        rand_tensor(&mut rng, &[VOCAB, LAYERS * PLE_DIM], WEIGHT_STD)?,
-    );
-    tensors.insert(
-        "per_layer_model_projection.weight".to_string(),
-        rand_tensor(&mut rng, &[LAYERS * PLE_DIM, HIDDEN], WEIGHT_STD)?,
-    );
-    tensors.insert(
-        "per_layer_projection_norm.weight".to_string(),
-        Tensor::ones(PLE_DIM, DType::F32, &device)?,
-    );
-    tensors.insert(
-        "norm.weight".to_string(),
-        Tensor::ones(HIDDEN, DType::F32, &device)?,
-    );
-    tensors.insert(
-        "embedding_proj.weight".to_string(),
-        rand_tensor(&mut rng, &[EMBED_OUT, HIDDEN], WEIGHT_STD)?,
-    );
-
-    for l in 0..LAYERS {
-        let is_full = l == 1;
-        let kv = if is_full { FULL_KV } else { SLIDE_KV };
-        let hd = if is_full { FULL_HD } else { SLIDE_HD };
-        let p = format!("layers.{l}");
-        for ln in [
-            "input_layernorm",
-            "post_attention_layernorm",
-            "pre_feedforward_layernorm",
-            "post_feedforward_layernorm",
-            "post_per_layer_input_norm",
-        ] {
-            tensors.insert(
-                format!("{p}.{ln}.weight"),
-                Tensor::ones(HIDDEN, DType::F32, &device)?,
-            );
-        }
-        tensors.insert(
-            format!("{p}.layer_scalar"),
-            Tensor::from_vec(vec![if is_full { 0.8f32 } else { 1.1 }], 1, &device)?,
-        );
-        tensors.insert(
-            format!("{p}.per_layer_input_gate.weight"),
-            rand_tensor(&mut rng, &[PLE_DIM, HIDDEN], WEIGHT_STD)?,
-        );
-        tensors.insert(
-            format!("{p}.per_layer_projection.weight"),
-            rand_tensor(&mut rng, &[HIDDEN, PLE_DIM], WEIGHT_STD)?,
-        );
-        let a = format!("{p}.self_attn");
-        tensors.insert(
-            format!("{a}.q_proj.weight"),
-            rand_tensor(&mut rng, &[Q_HEADS * hd, HIDDEN], WEIGHT_STD)?,
-        );
-        tensors.insert(
-            format!("{a}.k_proj.weight"),
-            rand_tensor(&mut rng, &[kv * hd, HIDDEN], WEIGHT_STD)?,
-        );
-        tensors.insert(
-            format!("{a}.v_proj.weight"),
-            rand_tensor(&mut rng, &[kv * hd, HIDDEN], WEIGHT_STD)?,
-        );
-        tensors.insert(
-            format!("{a}.o_proj.weight"),
-            rand_tensor(&mut rng, &[HIDDEN, Q_HEADS * hd], WEIGHT_STD)?,
-        );
-        tensors.insert(
-            format!("{a}.q_norm.weight"),
-            Tensor::ones(hd, DType::F32, &device)?,
-        );
-        tensors.insert(
-            format!("{a}.k_norm.weight"),
-            Tensor::ones(hd, DType::F32, &device)?,
-        );
-        tensors.insert(
-            format!("{p}.mlp.gate_proj.weight"),
-            rand_tensor(&mut rng, &[INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
-        );
-        tensors.insert(
-            format!("{p}.mlp.up_proj.weight"),
-            rand_tensor(&mut rng, &[INTERMEDIATE, HIDDEN], WEIGHT_STD)?,
-        );
-        tensors.insert(
-            format!("{p}.mlp.down_proj.weight"),
-            rand_tensor(&mut rng, &[HIDDEN, INTERMEDIATE], WEIGHT_STD)?,
-        );
-    }
-
-    // Vision & audio tower adapters without `model.` prefix.
-    for t in ["vision_tower", "audio_tower"] {
-        tensors.insert(
-            format!("{t}.proj.weight"),
-            rand_tensor(&mut rng, &[HIDDEN, TOWER_IN], WEIGHT_STD)?,
-        );
-        tensors.insert(
-            format!("{t}.norm.weight"),
-            Tensor::ones(HIDDEN, DType::F32, &device)?,
-        );
-    }
-
-    let vb = inference_quant::ShardedSafeTensors::wrap(tensors, DType::F32, device.clone());
-    let model = EmbeddingGemma2Model::new(
-        &cfg,
-        vb,
-        NormalLoadingMetadata {
-            paged_kv: None,
-            mapper: Box::new(DummyDeviceMapper {
-                nm_device: device.clone(),
-            }),
-            loading_isq: false,
-            real_device: device.clone(),
-            multi_progress: Arc::new(inference_nn::utils::progress::new_multi_progress()),
-            matformer_slicing_config: None,
-            rope_pairing: None,
-        },
-        AttentionImplementation::Eager,
-    )?;
-
-    // Verify bidirectionality: changing last token changes token 0 embedding.
-    let ids_a = Tensor::from_slice(&[1u32, 5, 12, 7], (1, 4), &device)?;
-    let ids_b = Tensor::from_slice(&[1u32, 5, 12, 9], (1, 4), &device)?;
-    let out_a = model.forward(&ids_a)?;
-    let out_b = model.forward(&ids_b)?;
-    assert_eq!(out_a.dims3()?, (1, 4, EMBED_OUT));
-    let first_a = out_a.narrow(1, 0, 1)?.flatten_all()?.to_vec1::<f32>()?;
-    let first_b = out_b.narrow(1, 0, 1)?.flatten_all()?.to_vec1::<f32>()?;
-    assert!(first_a.iter().all(|v| v.is_finite()));
-    assert_ne!(first_a, first_b);
-
-    // Verify vision & audio tower adapters.
-    let tower_in = rand_tensor(&mut rng, &[1, 3, TOWER_IN], 0.1)?;
-    assert_eq!(
-        model.encode_vision(&tower_in)?.unwrap().dims3()?,
-        (1, 3, HIDDEN)
-    );
-    assert_eq!(
-        model.encode_audio(&tower_in)?.unwrap().dims3()?,
-        (1, 3, HIDDEN)
-    );
-    Ok(())
+#[test]
+fn published_pictures_and_clips_embed_as_the_reference() -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os(PUBLISHED_ENV) else {
+        eprintln!("skipped: {PUBLISHED_ENV} is not set");
+        return Ok(());
+    };
+    check_media(Path::new(&dir), [PUBLISHED_TOL, PUBLISHED_CUDA_TOL])
 }

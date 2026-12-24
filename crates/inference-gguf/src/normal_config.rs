@@ -3,7 +3,9 @@ use super::normal_registry::{
 };
 #[cfg(test)]
 use super::normal_registry::{NORMAL_MODEL_ADAPTERS, NativeModelAdapter};
-use inference_nn::{gdn::GDN_V_HEAD_LAYOUT_CONFIG_KEY, loaders::NormalLoaderType};
+use inference_nn::{
+    gdn::GDN_V_HEAD_LAYOUT_CONFIG_KEY, loaders::NormalLoaderType, t5::gguf_names::T5_GGUF_GATE,
+};
 use inference_tensor::quantized::gguf_file::Value as GgufValue;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use std::{collections::HashMap, error::Error, fmt, num::TryFromIntError};
@@ -313,6 +315,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     NormalConfigBuilder {
         loader: NormalLoaderType::SeedOss,
         build: build_seed_oss,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::T5,
+        build: build_t5,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Llada,
@@ -1604,6 +1610,7 @@ fn build_llada(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         "include_qkv_bias".into(),
         json!(metadata.has_tensor_marker(".attn_q.bias")),
     );
+    config.insert("activation_type".into(), json!("silu"));
     insert_diffusion_fields(&mut config, metadata, 126_336, false)?;
     Ok(JsonValue::Object(config))
 }
@@ -1620,6 +1627,13 @@ fn build_llada_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let mut value = build_qwen3_moe(metadata)?;
     if let Some(config) = value.as_object_mut() {
         insert_diffusion_fields(config, metadata, 156_895, false)?;
+        if let Some(JsonValue::Array(dense)) = config.remove("mlp_only_layers") {
+            let layers = metadata.required_usize("block_count")?;
+            let frequencies: Vec<usize> = (0..layers)
+                .map(|layer| usize::from(!dense.contains(&json!(layer))))
+                .collect();
+            config.insert("moe_layer_freq".into(), json!(frequencies));
+        }
     }
     Ok(value)
 }
@@ -1627,7 +1641,10 @@ fn build_llada_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_rnd1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let mut value = build_qwen3_moe(metadata)?;
     if let Some(config) = value.as_object_mut() {
-        insert_diffusion_fields(config, metadata, 151_669, false)?;
+        insert_diffusion_fields(config, metadata, 151_669, true)?;
+        if let Some(eos) = metadata.optional_token_id("tokenizer.ggml.eos_token_id")? {
+            config.insert("eos_token_id".into(), json!(eos));
+        }
     }
     Ok(value)
 }
@@ -2108,6 +2125,36 @@ fn build_beam(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 }
 
 // llama.cpp's converter writes no bias flags; the tensors say which projections carry one
+const T5_DEFAULT_DECODER_START: usize = 0;
+
+// the file does not name the activation: only the gated feed-forwards have a gate, and theirs is always GELU
+fn build_t5(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let hidden_size = metadata.required_usize("embedding_length")?;
+    let heads = metadata.required_usize("attention.head_count")?;
+    let encoder_layers = metadata.required_usize("block_count")?;
+    let gated = metadata.has_tensor(T5_GGUF_GATE);
+    let tied = metadata.tie_word_embeddings();
+    Ok(json!({
+        "vocab_size": metadata.vocab_size()?,
+        "d_model": hidden_size,
+        "d_kv": metadata.head_dim(hidden_size, heads)?,
+        "d_ff": metadata.required_usize("feed_forward_length")?,
+        "num_layers": encoder_layers,
+        "num_decoder_layers": metadata
+            .optional_usize("decoder_block_count")?
+            .unwrap_or(encoder_layers),
+        "num_heads": heads,
+        "relative_attention_num_buckets": metadata.required_usize("attention.relative_buckets_count")?,
+        "layer_norm_epsilon": metadata.norm_epsilon()?,
+        "feed_forward_proj": if gated { "gated-gelu" } else { "relu" },
+        "tie_word_embeddings": tied,
+        "scale_decoder_outputs": tied,
+        "decoder_start_token_id": metadata
+            .optional_usize("decoder_start_token_id")?
+            .unwrap_or(T5_DEFAULT_DECODER_START),
+    }))
+}
+
 fn build_seed_oss(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     reject_unsupported_rope_scaling(metadata, "SeedOss")?;
     let fields = StandardFields::read(metadata, None)?;
@@ -6000,6 +6047,16 @@ mod tests {
             "blk.0.ffn_gate.weight".to_string(),
         ];
 
+        if matches!(loader, NormalLoaderType::T5) {
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.relative_buckets_count",
+                32,
+            );
+            tensors
+                .extend(["enc.blk.0.attn_q.weight", "dec.blk.0.attn_q.weight"].map(str::to_string));
+        }
         if matches!(loader, NormalLoaderType::Apertus) {
             for (key, _) in XIELU_FIELDS {
                 let values = vec![GgufValue::F32(0.5); LAYER_COUNT];
@@ -6849,6 +6906,24 @@ mod tests {
             NormalLoaderType::MinimaxM3 => {
                 assert_deserializes(loader, config, models::minimax_m3::Config::from_json)
             }
+        }
+    }
+
+    #[test]
+    fn a_t5_gguf_tells_its_family_by_its_tensors() {
+        let read = |extra: &[&str]| {
+            let (metadata, mut tensors) =
+                fixture(&NormalLoaderType::T5, CanonicalGgufArchitecture::T5);
+            tensors.extend(extra.iter().map(ToString::to_string));
+            let config =
+                synthesize_normal_config(&NormalLoaderType::T5, &metadata, &tensors).unwrap();
+            inference_models_other::t5::T5Config::from_json(&config).unwrap()
+        };
+        let (gate, head) = ("enc.blk.0.ffn_gate.weight", "output.weight");
+        for (extra, gated, scaled) in [(vec![], false, true), (vec![gate, head], true, false)] {
+            let config = read(&extra);
+            assert_eq!(config.is_gated(), gated, "{extra:?}");
+            assert_eq!(config.output_scale().is_some(), scaled, "{extra:?}");
         }
     }
 

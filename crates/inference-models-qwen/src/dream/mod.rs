@@ -8,7 +8,7 @@ use inference_tensor::Result;
 
 use crate::{
     decoder::CausalLm,
-    masked_diffusion::{MaskedDiffusionLm, MaskedDiffusionSpec},
+    masked_diffusion::{DenoisingSchedule, MaskedDiffusionLm, MaskedDiffusionSpec},
     model::NormalLoadingMetadata,
     paged_attention::AttentionImplementation,
     qwen2, serde_default_fn,
@@ -34,44 +34,28 @@ impl DreamConfig {
     }
 }
 
-pub struct DreamModel(pub MaskedDiffusionLm);
-
-impl DreamModel {
-    pub fn new(
-        cfg: &DreamConfig,
-        vb: ShardedVarBuilder,
-        is_gptx: bool,
-        normal_loading_metadata: NormalLoadingMetadata,
-        attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
-        let spec = cfg.decoder_spec()?;
-        let lm = CausalLm::new(
-            &spec,
-            vb,
-            is_gptx,
-            normal_loading_metadata,
-            attention_mechanism,
-        )?;
-        Ok(Self(MaskedDiffusionLm::new(
-            lm,
-            MaskedDiffusionSpec {
-                mask_token_id: cfg.mask_token_id,
-                shift_logits: cfg.shift_logits.unwrap_or(true),
-            },
-        )))
-    }
-}
-
-impl std::ops::Deref for DreamModel {
-    type Target = MaskedDiffusionLm;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for DreamModel {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
+/// The published decoder as the engine runs it.
+pub fn load(
+    cfg: &DreamConfig,
+    vb: ShardedVarBuilder,
+    is_gptx: bool,
+    normal_loading_metadata: NormalLoadingMetadata,
+    attention_mechanism: AttentionImplementation,
+) -> Result<MaskedDiffusionLm> {
+    let lm = CausalLm::new(
+        &cfg.decoder_spec()?,
+        vb,
+        is_gptx,
+        normal_loading_metadata,
+        attention_mechanism,
+    )?;
+    Ok(MaskedDiffusionLm::new(
+        lm,
+        MaskedDiffusionSpec {
+            mask_token_id: cfg.mask_token_id,
+            shift_logits: cfg.shift_logits.unwrap_or(true),
+            schedule: DenoisingSchedule::dream(),
+            closing_token: None,
+        },
+    ))
 }

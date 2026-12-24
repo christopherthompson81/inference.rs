@@ -55,7 +55,7 @@ pub fn write_umt5_gguf(
         &shards,
         out,
         T5_ARCHITECTURE,
-        crate::gguf::t5_gguf_name,
+        inference_nn::t5::gguf_names::t5_gguf_name,
         |name, t| {
             if t.rank() == 2 && !name.contains(T5_RELATIVE_BIAS) && fills_blocks(t, matrices) {
                 matrices
@@ -123,7 +123,8 @@ fn write(
 mod tests {
     use std::collections::HashMap;
 
-    use inference_quant::ShardedSafeTensors;
+    use inference_nn::t5::{T5Config, T5Encoder, t5_token_embedding};
+    use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
     use inference_tensor::Tensor;
 
     use super::*;
@@ -229,6 +230,57 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_q8_0_umt5_encodes_as_its_dequantized_weights_do() -> Result<()> {
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../inference/tests/fixtures/t5_tiny/umt5"
+        );
+        let cfg = std::fs::read_to_string(Path::new(fixture).join("config.json"))?;
+        let cfg = T5Config::from_json(&cfg).map_err(inference_tensor::Error::msg)?;
+        let mut tensors = inference_tensor::safetensors::load(
+            Path::new(fixture).join("model.safetensors"),
+            &Device::Cpu,
+        )?;
+        tensors.retain(|name, _| name.starts_with("encoder.") || name == "shared.weight");
+        let dir = tempfile::tempdir()?;
+        inference_tensor::safetensors::save(&tensors, dir.path().join("model.safetensors"))?;
+        let gguf = dir.path().join("encoder.gguf");
+        let types: HashMap<_, _> = write_umt5_gguf(dir.path(), &gguf, GgmlDType::Q8_0)?
+            .into_iter()
+            .filter_map(|(name, dtype)| Some((crate::gguf::t5_native_name(&name)?, dtype)))
+            .collect();
+        assert_eq!(
+            types["encoder.block.1.layer.0.SelfAttention.q.weight"],
+            GgmlDType::Q8_0
+        );
+        let ids = Tensor::arange(3u32, 27, &Device::Cpu)?.unsqueeze(0)?;
+        let encode = |vb: ShardedVarBuilder| -> Result<Tensor> {
+            let embed = t5_token_embedding(&cfg, &vb)?;
+            T5Encoder::new(&cfg, embed, &vb)?.forward(&ids)
+        };
+        let read = || {
+            crate::gguf::var_builder(&gguf, crate::gguf::t5_native_name, DType::F32, &Device::Cpu)
+        };
+        let from_blocks = encode(read()?.0)?;
+        let rounded = tensors
+            .iter()
+            .map(|(name, tensor)| {
+                let tensor = match types.get(name) {
+                    Some(dtype) => QTensor::quantize(tensor, *dtype)?.dequantize(&Device::Cpu)?,
+                    None => tensor.clone(),
+                };
+                Ok((name.clone(), tensor))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        let dense = dir.path().join("rounded.safetensors");
+        inference_tensor::safetensors::save(&rounded, &dense)?;
+        let expected = encode(safetensors_builder(&dense, DType::F32)?)?;
+        let off = (from_blocks - expected)?.abs()?.max_all()?;
+        assert!(off.to_scalar::<f32>()? < 1e-5, "{off}");
+        Ok(())
+    }
+
     // WAN_TEXT_ENCODER_DIR: the diffusers `text_encoder` folder, its `tokenizer` folder beside it
     #[test]
     #[ignore = "needs the umT5-XXL weights and a GPU"]
@@ -237,7 +289,7 @@ mod tests {
             return Ok(());
         };
         let device = Device::new_cuda(0)?;
-        let cfg: crate::t5::Config =
+        let cfg: inference_nn::t5::T5Config =
             serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)
                 .map_err(inference_tensor::Error::wrap)?;
         let tokenizer_path = dir

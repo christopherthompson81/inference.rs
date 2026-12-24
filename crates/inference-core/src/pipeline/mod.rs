@@ -1496,6 +1496,10 @@ pub trait Pipeline:
     fn decision_spec(&self) -> Option<Arc<inference_nn::decision::DecisionSpec>> {
         None
     }
+    /// The token an encoder-decoder model's decoder starts from, appended to every prompt.
+    fn decoder_start_token(&self) -> Option<u32> {
+        None
+    }
     /// The model reads its prompt bidirectionally, so a prompt runs in one pass, never split at a chunk or a media
     /// boundary.
     fn whole_prompt(&self) -> bool {
