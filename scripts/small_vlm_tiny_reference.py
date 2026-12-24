@@ -19,6 +19,7 @@ import importlib
 import importlib.util
 import itertools
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -38,7 +39,6 @@ from safetensors.torch import load_file, save_file
 
 import llama_cpp_tiny_reference as llama_cpp
 import published_tiny_reference as published_tiny
-import re
 from llama_cpp_tiny_reference import VOCAB, norm, rand
 
 FIXTURES = llama_cpp.ROOT / "crates/inference/tests/fixtures/small_vlm_tiny"
