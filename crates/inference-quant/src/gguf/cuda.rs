@@ -1447,9 +1447,10 @@ pub unsafe fn indexed_moe_fused_decode(
         dev,
     )?;
 
-    // Step 4: Fused down+aggregate with topk_weights and atomicAdd
+    // Step 4: Fused down+aggregate with topk_weights
     let final_outsize = batch * hidden_size;
-    let final_out = dev.alloc_zeros::<f32>(final_outsize)?;
+    // SAFETY: the kernel writes every element
+    let final_out = unsafe { dev.alloc::<f32>(final_outsize)? };
 
     let down_ptr = down_qt.device_ptr()? as *const std::ffi::c_void;
 

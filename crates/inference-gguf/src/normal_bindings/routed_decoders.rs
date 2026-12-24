@@ -1,11 +1,14 @@
-//! Tensor names of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE and Spark 2.5, whose GGUF roles map to
-//! names of each one's own.
+//! Tensor names of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Spark 2.5 and Ling, whose GGUF roles map
+//! to names of each one's own.
 
 use anyhow::{Result, bail};
 use inference_nn::loaders::NormalLoaderType;
 use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding};
 
-use super::{CanonicalGgufArchitecture, bind, native_block_count, parse_block_tensor};
+use super::{
+    CanonicalGgufArchitecture, bind, kda_conv, metadata_usize, native_block_count,
+    parse_block_tensor,
+};
 
 /// GGUF roles and the modules they name in the checkpoint's layers, over [`COMMON`].
 type Roles = &'static [(&'static str, &'static str)];
@@ -68,8 +71,38 @@ const SPARK2_5: Roles = &[
     ("attn_gate", "self_attn.g_proj"),
 ];
 
+const LING: Roles = &[
+    ("attn_q", "attention.q_proj"),
+    ("attn_k", "attention.k_proj"),
+    ("attn_v", "attention.v_proj"),
+    ("attn_qkv", "attention.query_key_value"),
+    ("attn_output", "attention.dense"),
+    ("attn_q_norm", "attention.query_layernorm"),
+    ("attn_k_norm", "attention.key_layernorm"),
+];
+const LING3: Roles = &[
+    ("attn_q", "attention.q_proj"),
+    ("attn_k", "attention.k_proj"),
+    ("attn_v", "attention.v_proj"),
+    ("attn_output", "attention.dense"),
+    ("attn_gate", "attention.g_proj"),
+    ("attn_q_a", "attention.q_a_proj"),
+    ("attn_q_a_norm", "attention.q_a_layernorm"),
+    ("attn_q_b", "attention.q_b_proj"),
+    ("attn_kv_a_mqa", "attention.kv_a_proj_with_mqa"),
+    ("attn_kv_a_norm", "attention.kv_a_layernorm"),
+    ("attn_kv_b", "attention.kv_b_proj"),
+    ("attn_k_b", "attention.k_b_proj"),
+    ("attn_v_b", "attention.v_b_proj"),
+    ("ssm_f_a", "attention.f_proj"),
+    ("ssm_g_a", "attention.g_proj"),
+    ("ssm_beta", "attention.b_proj"),
+    ("ssm_norm", "attention.o_norm"),
+];
+
 const FUSED_GATE_UP: &str = "ffn_gate_up_exps";
 const SELECTION_BIAS: &str = "exp_probs_b";
+const LING_BIAS: &str = "mlp.gate.expert_bias";
 
 struct Names {
     embedding: &'static str,
@@ -93,10 +126,18 @@ fn names(loader: &NormalLoaderType, architecture: CanonicalGgufArchitecture) -> 
         NormalLoaderType::SmallThinker => (SMALLTHINKER, None),
         NormalLoaderType::GroveMoe => (GROVEMOE, None),
         NormalLoaderType::Spark2_5 => (SPARK2_5, None),
+        NormalLoaderType::BailingMoe
+        | NormalLoaderType::BailingMoeV2
+        | NormalLoaderType::SarvamMoe => (LING, Some(LING_BIAS)),
+        NormalLoaderType::BailingMoeV3 => (LING3, Some(LING_BIAS)),
         _ => return None,
     };
     let embedding = match loader {
         NormalLoaderType::Spark2_5 => "model.embedding.weight",
+        NormalLoaderType::BailingMoe
+        | NormalLoaderType::BailingMoeV2
+        | NormalLoaderType::SarvamMoe
+        | NormalLoaderType::BailingMoeV3 => "model.word_embeddings.weight",
         _ => "model.embed_tokens.weight",
     };
     Some(Names {
@@ -161,5 +202,52 @@ pub(super) fn routed_decoder_bindings(
             bindings.insert(format!("{prefix}.{module}.{suffix}"), whole);
         }
     }
+    if *loader == NormalLoaderType::BailingMoeV3 {
+        bind_ling3_kda(archive, architecture, layers, &mut bindings)?;
+    }
     Ok(Some(bindings))
+}
+
+// what a KDA layer has of its own: the output projection's name, `exp(A_log)` and the convolutions' shapes
+fn bind_ling3_kda(
+    archive: &GgufArchive,
+    architecture: CanonicalGgufArchitecture,
+    layers: usize,
+    bindings: &mut GgufBindingMap,
+) -> Result<()> {
+    let kernel = metadata_usize(
+        archive,
+        &format!("{}.ssm.conv_kernel", architecture.as_str()),
+    )?;
+    for layer in 0..layers {
+        let decay = format!("blk.{layer}.ssm_a");
+        if !archive.contains_tensor(&decay) {
+            continue;
+        }
+        let attention = format!("model.layers.{layer}.attention");
+        bindings.insert(
+            format!("{attention}.A_log"),
+            GgufTensorBinding::tensor(decay).log(),
+        );
+        for (native, gguf) in [
+            ("o_proj.weight", "attn_output.weight"),
+            ("dt_bias", "ssm_dt.bias"),
+        ] {
+            bindings.insert(
+                format!("{attention}.{native}"),
+                GgufTensorBinding::tensor(format!("blk.{layer}.{gguf}")),
+            );
+        }
+        for which in ["q", "k", "v"] {
+            bindings.insert(
+                format!("{attention}.{which}_conv1d.weight"),
+                kda_conv(
+                    archive,
+                    &format!("blk.{layer}.ssm_conv1d_{which}.weight"),
+                    kernel,
+                )?,
+            );
+        }
+    }
+    Ok(())
 }

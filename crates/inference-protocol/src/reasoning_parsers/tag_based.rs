@@ -556,9 +556,6 @@ impl super::ReasoningParser for TagReasoningContext {
     }
 }
 
-/// Check if a chat template uses `<think>...</think>` tags.
-///
-/// Returns true if the template contains both `<think>` and `</think>` markers.
 /// Gemma-family turn marker; the thinking convention is keyed to the family since the
 /// templates carry no reasoning signal at all.
 pub fn is_gemma_turn_template(template: &str) -> bool {
@@ -572,8 +569,9 @@ pub fn is_kimi_vl_template(template: &str) -> bool {
         && !template.contains(KIMI_K2_TOOL_CALLS)
 }
 
+/// Whether a template writes `<think>`: some only open the block, in the generation prompt.
 pub fn is_think_tag_template(template: &str) -> bool {
-    template.contains(THINK_OPEN_TAG) && template.contains(THINK_CLOSE_TAG)
+    template.contains(THINK_OPEN_TAG)
 }
 
 pub fn is_inkling_template(template: &str) -> bool {
@@ -917,7 +915,9 @@ mod tests {
             "template with <think>content</think>"
         ));
         assert!(!is_think_tag_template("template without tags"));
-        assert!(!is_think_tag_template("template with only <think>"));
+        assert!(is_think_tag_template(
+            "{% if add_generation_prompt %}{{ '<role>ASSISTANT</role><think>\n' }}{% endif %}"
+        ));
         assert!(!is_think_tag_template("template with only </think>"));
     }
 

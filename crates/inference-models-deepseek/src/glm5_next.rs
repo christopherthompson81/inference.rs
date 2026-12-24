@@ -288,6 +288,7 @@ impl Config {
             head_dim,
             conv_kernel,
             norm_eps: self.rms_norm_eps,
+            full_rank_forget: false,
             full_rank_gate: false,
             gate_lower_bound,
             quantization_config: self.quantization_config.clone(),
@@ -351,7 +352,8 @@ impl Config {
                 },
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
                 latent_hidden_size: None,
-                expert_act: None,
+                selection_bias: crate::moe::CORRECTION_BIAS,
+                layer_acts: Vec::new(),
             }),
             window: None,
             windowed: None,
@@ -374,6 +376,7 @@ impl Config {
                 rescaled_latents: false,
                 rope_key_norm: false,
                 attention_temperature: None,
+                o_proj_name: crate::deepseek_family::O_PROJ,
                 label: "GLM-5.3-Flash",
             },
         })
@@ -427,8 +430,8 @@ struct KdaReplay {
 }
 
 enum Mixer {
-    Kda(KimiDeltaAttention),
-    Mla(MlaAttention),
+    Kda(Box<KimiDeltaAttention>),
+    Mla(Box<MlaAttention>),
 }
 
 struct Layer {
@@ -571,17 +574,17 @@ impl Model {
                         Some(PagedAttention::new(cfg.v_head_dim, &device, None)?)
                     }
                 };
-                Mixer::Mla(MlaAttention::load(
+                Mixer::Mla(Box::new(MlaAttention::load(
                     &ctx,
                     None,
                     vb_layer.pp("self_attn"),
                     paged_attn,
-                )?)
+                )?))
             } else {
-                Mixer::Kda(KimiDeltaAttention::load(
+                Mixer::Kda(Box::new(KimiDeltaAttention::load(
                     &kda,
                     mapper.set_device(layer_idx, vb_layer.pp("self_attn"), loading_isq),
-                )?)
+                )?))
             };
             let ffn = if cfg.is_moe_layer(layer_idx) {
                 MoeOrMlp::Moe(Box::new(Moe::new(

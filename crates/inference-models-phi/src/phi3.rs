@@ -3,7 +3,7 @@
 use inference_quant::QuantizedConfig;
 
 use crate::{
-    decoder::{DecoderSpec, MlpKind, RopeKind},
+    decoder::{DecoderSpec, HeadWeights, MlpKind, RopeKind},
     layers::{Activation, PhiRopeConfig, PhiRopeScalingConfig},
     serde_default_fn,
 };
@@ -71,7 +71,7 @@ impl Config {
             quantization_config: self.quantization_config.clone(),
             fused_qkv: true,
             mlp: MlpKind::FusedGateUp,
-            unquantized_lm_head: true,
+            head_weights: HeadWeights::Unquantized,
             ..Default::default()
         }
     }

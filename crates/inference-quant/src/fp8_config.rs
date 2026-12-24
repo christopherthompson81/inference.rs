@@ -297,10 +297,18 @@ impl Serialize for TargetPattern {
 enum CheckpointTarget {
     Linear,
     Exact(String),
+    /// A module by its whole path or by the last of its components.
+    PathEnd(String),
     Module(String),
     Contains(String),
     Regex(TargetPattern),
     Glob(TargetPattern),
+}
+
+/// Whether `path` is `end` or ends in its components.
+pub(crate) fn path_ends_with(path: &str, end: &str) -> bool {
+    path.strip_suffix(end)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
 impl CheckpointTarget {
@@ -327,6 +335,7 @@ impl CheckpointTarget {
         match self {
             Self::Linear => true,
             Self::Exact(target) => target == prefix,
+            Self::PathEnd(target) => path_ends_with(prefix, target),
             Self::Module(target) => {
                 target == prefix
                     || prefix
@@ -341,7 +350,11 @@ impl CheckpointTarget {
     fn priority(&self) -> usize {
         match self {
             Self::Exact(_) => 0,
-            Self::Module(_) | Self::Contains(_) | Self::Regex(_) | Self::Glob(_) => 1,
+            Self::PathEnd(_)
+            | Self::Module(_)
+            | Self::Contains(_)
+            | Self::Regex(_)
+            | Self::Glob(_) => 1,
             Self::Linear => 2,
         }
     }
@@ -512,7 +525,7 @@ impl CheckpointQuantConfig {
             }],
             ignore: modules_to_not_convert
                 .iter()
-                .map(|target| CheckpointTarget::Exact(target.clone()))
+                .map(|target| CheckpointTarget::PathEnd(target.clone()))
                 .collect(),
         })
     }

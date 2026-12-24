@@ -8,6 +8,7 @@ use inference_nn::{
 };
 
 pub mod bailing_moe_v3;
+pub mod bailing_moe_v3_vl;
 pub mod deepseek;
 pub mod deepseek_family;
 #[cfg(test)]
@@ -31,6 +32,7 @@ pub mod glm_moe_dsa;
 mod glm_video_tests;
 mod glm_vision_common;
 pub mod hy4;
+pub mod kda_mla;
 mod kda_mla_common;
 pub mod kimi_k3;
 pub mod kimi_k3_vl;
@@ -41,11 +43,12 @@ pub mod minicpm3;
 pub mod mistral4;
 mod moonvit_inputs;
 pub mod prompts;
+pub mod sarvam_mla;
 pub mod youtu_vl;
 
 inference_nn::json_config!(
     bailing_moe_v3::BailingMoeV3Config,
-    bailing_moe_v3::BailingMoeV3VlConfig,
+    bailing_moe_v3_vl::BailingMoeV3VlConfig,
     deepseek::DeepSeekConfig,
     deepseek_ocr::config::Config,
     deepseek_v4::DeepseekV4Config,
@@ -53,6 +56,7 @@ inference_nn::json_config!(
     glm4::Config,
     glm4_moe::Glm4MoeConfig,
     glm4_moe_lite::Glm4MoeLiteConfig,
+    sarvam_mla::SarvamMlaConfig,
     glm5v::config::Config,
     glm_moe_dsa::GlmMoeDsaConfig,
     hy4::Config,

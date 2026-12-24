@@ -37,13 +37,14 @@ mod glm5_next_vl;
 mod glm5v;
 mod glm_moe_dsa;
 mod hy4;
+mod kda_mla;
 mod kimi_k3;
 mod kimi_k3_vl;
-mod kimi_linear;
 mod kimi_vl;
 mod minicpm3;
 mod mistral4;
 mod mistral4_vl;
+mod sarvam_mla;
 mod youtu_vl;
 
 #[cfg(test)]
@@ -64,13 +65,14 @@ pub use glm5_next::*;
 pub use glm5_next_vl::*;
 pub use glm5v::*;
 pub use hy4::*;
+pub use kda_mla::*;
 pub use kimi_k3::*;
 pub use kimi_k3_vl::*;
-pub use kimi_linear::*;
 pub use kimi_vl::*;
 pub use minicpm3::*;
 pub use mistral4::*;
 pub use mistral4_vl::*;
+pub use sarvam_mla::*;
 pub use youtu_vl::*;
 
 inference_nn::boxed_loaders!(
@@ -83,6 +85,7 @@ inference_nn::boxed_loaders!(
     Dots3NoteLoader,
     GLM4Loader,
     GLM4MoeLiteLoader,
+    SarvamMlaLoader,
     GLM4MoeLoader,
     Glm5NextLoader,
     GlmMoeDsaLoader,

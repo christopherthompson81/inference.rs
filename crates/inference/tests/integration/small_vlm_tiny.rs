@@ -11,6 +11,7 @@ use inference::{
     MultimodalModelBuilder, PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole,
 };
 use inference_models_deepseek::{
+    bailing_moe_v3_vl::{BailingMoeV3VlConfig, inputs_processor::LingImagePrompt},
     mistral4::MistralSmall4Config,
     youtu_vl::{YoutuVlConfig, inputs_processor::YoutuImagePrompt},
 };
@@ -386,10 +387,10 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
                 }
                 let together = chats.iter().map(|chat| difference(&model, golden, chat));
                 let together = futures::future::join_all(together).await;
-                if let Some(Ok((_, 0))) = together.last()
-                    && paged
-                    && cuda
-                {
+                // the first has no image; a recurrent model has snapshots of some of the rest
+                let is_served =
+                    |result: &anyhow::Result<(f32, usize)>| !matches!(result, Ok((_, 0)));
+                if paged && cuda && !together.iter().skip(1).any(is_served) {
                     failures.push(format!("{label}: the prefix cache served nothing"));
                 }
                 for (round, results) in [("alone", alone), ("together", together)] {
@@ -583,4 +584,11 @@ async fn qwen2_5_omni_answers_as_transformers() -> anyhow::Result<()> {
 #[tokio::test]
 async fn qwen3_omni_answers_as_transformers() -> anyhow::Result<()> {
     chats_as_published(&Path::new(FIXTURES).join("qwen3_omni")).await
+}
+
+#[tokio::test]
+async fn ling3_vl_answers_as_published() -> anyhow::Result<()> {
+    let name = "ling3_vl";
+    let config = BailingMoeV3VlConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &LingImagePrompt::new(&config)).await
 }

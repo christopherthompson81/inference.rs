@@ -1,0 +1,291 @@
+# Ling, Ring and Sarvam repair investigation
+
+Ling / Bailing MoE v1 to v3, Ling 3.0 VL and Sarvam MoE, which were merged with tests on synthetic weights under names of
+our own. The aim is to run each as its publisher ships it.
+
+## Run 1 - 2026-12-24 09:12
+
+Question: what do the published files say, against what our ports read? Read the configs, safetensors headers (names,
+dtypes, shapes), tokenizer files, chat templates and modeling code of 20 repositories of the four families, and
+llama.cpp's converter and graphs.
+
+| Family | What the published files have that ours did not do |
+|---|---|
+| Ling 1.x | rotation half against half (ours paired neighbours); `norm_head`, logits by the head's columns over their lengths; a GGUF |
+| Ling 2.0 | `query_layernorm` and `key_layernorm`; rotation of half a head (`partial_rotary_factor`, or `rotary_dim` in Ling-1T); 8 groups of experts of which 4 are kept, by the sum of a group's best two; renormalized weights; a GGUF |
+| Sarvam-30B | the same GGUF, whose vocabulary has Gemma's pipeline under the pre-tokenizer `sarvam-moe` |
+| Ling 3.0 | KDA under `attention.` with full-rank `f_proj` and `g_proj`, a learned decay (`A_log`, `dt_bias`), convolutions and beta; ours had a linear attention of its own under `linear_attn.`; `g_proj` by head and `dense` on the MLA layers; `q_lora_rank` null in half the models; `expert_swiglu_limit_list` and its twin for shared experts; blockwise FP8 |
+| Ling 3.0 VL | Qwen3-VL's tower under `model.visual` with the projections apart (`linear_proj`), M-RoPE of three planes over the MLA layers, no image processor at all in ours |
+
+All of them also lacked paged attention, batches of unequal prompts and residual tensors.
+
+Not of these families: Ling 2.6 (`BailingMoeV2_5ForCausalLM`), which says `model_type` "bailing_hybrid" as Ling 3.0 does
+but has Lightning Attention-2 layers. Sarvam-105B (`SarvamMLAForCausalLM`) is DeepSeek-V3's decoder without a query LoRA.
+
+Implication: Ling 1, 2.0 and Sarvam become specs of the shared decoder. Ling 3.0 shares one KDA and MLA model with
+Kimi-Linear, whose KDA is the one the repository has. Sarvam-105B is a config for the DeepSeek family.
+
+## Run 2 - 2026-12-24 09:28
+
+Command: `python3 -P scripts/published_tiny_reference.py <llama.cpp> <build> --remote-code DIR --only NAME`
+
+Question: do the publishers' own code and llama.cpp agree on tiny checkpoints in the published layout? Largest logit
+difference over a 24-token prompt and the cached steps after it, tokens equal in every case:
+
+| Case | Difference |
+|---|---|
+| ling (`norm_head`) | 2.4e-6 |
+| ling2 | 2.6e-6 |
+| sarvam | 2.3e-6 |
+| ling3 | 7.8e-6 |
+| ling3_flash (limits) | 7.8e-6 |
+| ling3_fp8 | 1.1e-5 |
+| sarvam_mla | Python alone, llama.cpp has no converter |
+
+Dead ends on the way:
+
+- Ling 3.0's published code attends to the tokens ahead under transformers' default attention: the mask helper returns
+  none for SDPA while the MLA layers always run the eager path. With `attn_implementation="eager"` it agrees with
+  llama.cpp.
+- It takes KDA from a package that needs a GPU. The stand-in in the script differed until its output had the
+  `1 / sqrt(head_dim)` scale, which matters through the epsilon of the norm behind it.
+- 16 experts never clear a router margin of 0.01, so these cases ask for 0.001.
+- The Ling-3.0-tiny code ignores `expert_swiglu_limit_list`; the code of 3.1 and later applies it, as llama.cpp does.
+
+## Run 3 - 2026-12-24 09:30
+
+Command: `cargo nextest run ... -E 'test(/^published_tiny::(ling|sarvam)/)'` on the code as it was.
+
+Question: do the new tests fail without the fixes? All seven do.
+
+| Case | Failure |
+|---|---|
+| ling | safetensors prefill off by 0.739 |
+| ling2 | prefill off by 1.13, another token |
+| sarvam | safetensors pass; "Unknown normal-model GGUF architecture `bailingmoe2`" |
+| ling3, ling3_fp8 | no `model.layers.0.linear_attn.q_proj` |
+| ling3_flash | `q_lora_rank: invalid type: null` |
+| sarvam_mla | no loader |
+
+## Run 4 - 2026-12-24 09:58
+
+Command: the same tests on the new code, on the CPU and CUDA, from safetensors and GGUF, with and without paged attention.
+
+Finding: `ling`, `ling2` and `ling3` pass at once. What did not, and why:
+
+| Case | Failure | Cause |
+|---|---|---|
+| ling3_flash | off by 0.115 everywhere | the limits clamp after SiLU; the shared clamp works before it |
+| ling3_fp8 | no scale for `layers.0.attention.b_proj` | `modules_to_not_convert` names modules by suffix |
+| ling3_fp8, CUDA | off by 0.36 | the fixture: bf16 in and out of the FP8 kernels moves KDA's state that far in Python as well |
+| sarvam GGUF | `bailingmoe2` has no adapter beside a config.json | Sarvam shares Ling 2.0's architecture name |
+
+The FP8 fixture's weights are now drawn until rounding its scaled layers to bf16 in the reference leaves the tokens alone
+(largest move under 0.08, top token leading by twice that): before, the reference itself moved by 0.36 on the last rows.
+
+The largest differences now: 1.9e-5 on the CPU over all seven, and on CUDA 4.7e-3, but 0.017 for sarvam_mla and 0.073 for
+ling3_fp8.
+
+## Run 5 - 2026-12-24 10:09
+
+Command: `small_vlm_tiny_reference.py ling3_vl` and `small_vlm_tiny::ling3_vl_answers_as_published`
+
+Question: do images, their M-RoPE positions and the projector match the published code, from safetensors and a GGUF pair?
+
+Finding: yes, within 2.1e-4 on the CPU and 0.012 on CUDA. On the way:
+
+- The two projections are as wide as the text model between them; the shared merger assumed its own width.
+- llama.cpp writes `rope.dimension_sections` as signed integers, which the config synthesis refused.
+- The recurrent state bounds what the prefix cache can hand out, so the test asks that some image chat is served from it.
+- The rotary part of a query is a quarter of a head, so wrong rows and columns barely showed (0.15); the fixture scales it.
+
+## Run 6 - 2026-12-24 10:15
+
+Command: `llama-perplexity --kl-divergence-base` on the CPU, then the `perplexity` example with `--kld-base` on CUDA, over
+this repository's guides: 4 chunks of 512 tokens, then one longer chunk.
+
+| Model | Context | PPL ours | PPL llama.cpp | KLD mean | KLD median | Same top token |
+|---|---|---|---|---|---|---|
+| Ling-3.0-tiny IQ4_XS | 512 | 6.5780 | 6.5724 | 0.0073 | 0.0013 | 97.35% |
+| | 4096 | 9.0792 | 9.0491 | 0.0039 | 0.0015 | 97.56% |
+| Ling-mini-2.0 IQ4_XS, 64 experts cached | 512 | 8.0285 | 7.9003 | 0.0141 | 0.0022 | 96.96% |
+| | 3584 | 10.3365 | 10.2137 | 0.0133 | 0.0047 | 95.76% |
+| Ling-lite-1.5-2507 IQ4_XS, 16 cached | 512 | 7.2999 | 7.4243 | 0.0132 | 0.0027 | 96.18% |
+| | 3584 | 9.2197 | 9.2892 | 0.0160 | 0.0060 | 95.31% |
+
+## Run 7 - 2026-12-24 10:23
+
+Command: one prompt six times at temperature 0 with `logprobs`, Ling-mini-2.0, against llama.cpp on the CPU.
+
+Question: under expert offload the same request gave three different answers. Is the offloaded decode step wrong?
+
+| Second token | P(" are") | P(" have") |
+|---|---|---|
+| llama.cpp, CPU | 0.96 | 0.03 |
+| resident | 0.93 | 0.06 |
+| offload, 254 of 256 cached, K/V as chosen (q3) | 0.03 to 0.09 | 0.91 to 0.97 |
+| offload, 64 cached, K/V as chosen (q3) | 0.52 to 0.96 | under 0.02 to 0.45 |
+| offload, 254, 64 or 1 cached, `--pa-cache-type none` | 0.92 to 0.95 | 0.04 to 0.06 |
+| offload, 254 cached, `--pa-cache-type q8` | 0.94 | 0.05 |
+
+Finding: neither the experts nor the model. Offload quantizes the K/V cache to q3 by itself, and Ling-mini-2.0 does not
+take that; Ling-3.0-tiny does (0.98 either way). The first token, from the prefill, never moved. Scores above are
+without K/V quantization. Whether q3 should stay offload's default is not settled here.
+
+## Run 8 - 2026-12-24 10:27
+
+Command: chats over HTTP: plain, thinking, streamed, a tool call, a forced one, a tool result, a system prompt.
+
+Finding: Ling-3.0-tiny and Ling-mini-2.0 answer, call and stop as they should. "Always answer in French" is ignored by
+Ling-mini-2.0 in llama.cpp as well, from the same 37 prompt tokens. Ling-lite-1.5-2507's reasoning came out as the answer:
+its template only opens `<think>` in the generation prompt, and the parser wanted both tags in the template. Ring-mini-2.0's
+does the same, on every reply. A template that writes the opening tag is now enough. Ling 1.5 has no tools in its template, so
+a forced call fails.
+
+## Run 9 - 2026-12-24 10:33
+
+Command: every tiny test of the models the shared changes reach (756), on the CPU and CUDA, then the new ones over code broken
+on purpose.
+
+Finding: all 756 pass. Each break fails:
+
+| Broken | Fails as |
+|---|---|
+| no newline after an image's end marker | 116 prompt tokens for 117 |
+| text positions on the MLA layers | another token, off by 8.16 |
+| a restored prefix snapshot without KDA's state | another token, off by 3.50, only on CUDA with paged attention and an image chat |
+| no expert groups in Ling 2.0 | off by 2.61 |
+
+## Run 10 - 2026-12-24 10:44
+
+Command: `perplexity`, then chats, over a published Sarvam-30B GGUF.
+
+Finding: it did not load: "Token `[30 escaped spaces]` out of vocabulary". llama.cpp's converter writes the added tokens that are
+runs of U+2581 as spaces and leaves 465 merges naming the escaped ones. The tiny file has no such token, which is why it passed;
+a unit test has one now. With them restored, 143 texts (guides, four scripts, chat markers, calls, runs of spaces) get the
+ids of the published tokenizer.json. So do the same texts from the publisher's own GGUF, which calls its tokenizer `llama`,
+but for one that holds U+2581 itself.
+
+| Model | Context | PPL ours | PPL llama.cpp | KLD mean | KLD median | Same top token |
+|---|---|---|---|---|---|---|
+| Sarvam-30B Q4_K_M, 16 of 128 experts cached | 512 | 4.7336 | 4.7105 | 0.0177 | 0.0027 | 95.98% |
+| | 3584 | 7.3641 | 7.4855 | 0.0174 | 0.0092 | 94.14% |
+
+Calls, forced calls, results, streams and end tokens work. It reasons with `enable_thinking` false too, though its template
+then writes `<|nothink|>`; llama.cpp gets the same reply from the same 24 tokens.
+
+## Run 11 - 2026-12-24 11:45
+
+Command: chats and `perplexity` over the published Ling-3.0-tiny int4 safetensors (compressed-tensors `pack-quantized`).
+
+Question: do published safetensors run, in a format the tiny tests do not cover?
+
+Finding: yes. PPL 6.7156, where the IQ4_XS GGUF has 6.5780 (the two are quantized differently, so no KLD against it is
+meaningful); chats, calls and end tokens work. The same greedy request gave two answers. From GGUF the model is bit for bit the
+same over five runs of 36 tokens, paged or not, so no state is left behind; the int4 file's logprobs move by 1/16 to 1/8, a step
+of bf16 at that size, from the first token on. That is the bf16 path of packed int4, not this model.
+
+## Run 12 - 2026-12-24 11:48
+
+Command: `perplexity` over Ling-3.0-flash-VL IQ2_XXS (36.7 GB), 8 of 512 experts a layer cached.
+
+Finding, twice over:
+
+1. "cached experts cannot run the indexed matvec" at the first decode step, so no chat could answer. The offloaded decode took only
+   experts whose gate and up projection have one type; this file has IQ2_XXS gates with IQ3_XXS ups in nine layers. The kernel
+   path that runs the two apart was there and strode over `up` by the gate's size. Mixed types take it now. A test with a mix
+   fails without it.
+2. Mean KLD 0.187, median 0.036, against llama.cpp, ten times the other models'.
+
+The first guess for the second, noise from 2-bit weights, was wrong: our bf16 and CPU runs are 0.024 and 0.033 from our f32 run
+(medians 0.0036 and 0.0047), and all three as far from llama.cpp. llama.cpp gives a file with `rope.dimension_sections` its
+M-RoPE mode, which pairs a head's first half with its second. The published code pairs neighbours (`rope_interleave`, true by
+default in all four VL repositories), as llama.cpp does for the text models, and its converter permutes nothing. The same file
+without that one key:
+
+| Context | Reference | PPL ours | PPL llama.cpp | KLD mean | KLD median | Same top token |
+|---|---|---|---|---|---|---|
+| 512 | as shipped | 4.3801 | 4.4110 | 0.1873 | 0.0360 | 87.25% |
+| 512 | without the key | 4.3886 | 4.4225 | 0.0267 | 0.0044 | 96.08% |
+| 3584 | as shipped | | 6.7586 | | | |
+| 3584 | without the key | 6.1752 | 6.2526 | 0.0280 | 0.0118 | 92.46% |
+
+The longer window shows the weights prefer neighbours as well. llama.cpp is the one at fault here.
+
+## Run 13 - 2026-12-24 12:06
+
+Command: image, text and tool chats over the same file with its projector.
+
+Finding: a drawn picture's three shapes with their colours and places, the number written in it, which of two pictures has
+the triangle and the other's colours, a count while thinking: all right. Calls, forced calls, results, streams and a system
+prompt work too, at 7.2 GiB with the desktop's 1.4.
+
+## Run 14 - 2026-12-24 12:08
+
+Command: `cargo nextest run` over inference, inference-models-deepseek, -models-other, -nn, -gguf and -quant with `cuda`, narrowed to
+these models and every other one the shared changes reach.
+
+Finding: 903 pass. Not run: the whole suite, Vulkan, Metal.
+
+## Run 15 - 2026-12-24 12:43
+
+Command: this branch's diff applied on a master that had gained Hy3, Hy4, HunyuanVL and Step, then the reference scripts of
+both sides again.
+
+Question: does one copy of what both sides added (the clamped SwiGLU, the MLA output gate, the experts' activation, the
+fixtures' harness) still match the published code of every model?
+
+Finding: yes. Worst logit differences: ling 2.4e-6, ling2 2.6e-6, ling3 7.8e-6, ling3_flash 7.8e-6, ling3_fp8 7.2e-6, sarvam
+2.3e-6, hy3 4.4e-6 against llama.cpp. The merged script first dropped the MTP weights Ling 3.0 flash's Python model builds
+itself, and it now keeps those. A forced tool call on a template without tools answered 500; it is the client's error, so
+it answers 400.
+
+## Run 16 - 2026-12-24 12:53
+
+Command: the same greedy request sent 7 or 8 times to Ling-3.0-tiny-int4 over HTTP, counting the different answers.
+
+Question: why do identical requests to the int4 model differ? A prefix-cache hit splits the prompt differently, so it was the
+first suspect.
+
+| Server | Different answers |
+|---|---|
+| as shipped | 7 of 7 |
+| `--prefix-cache-n 0` | 7 of 7 |
+| no prefix cache, `CUBLAS_WORKSPACE_CONFIG=:4096:8` | 8 of 8 |
+| no prefix cache, `CUDA_LAUNCH_BLOCKING=1` | 7 of 8 |
+| no prefix cache, `--dtype f32` | 8 of 8 |
+| no prefix cache, `--paged-attn off` | 7 of 8 |
+| the IQ4_XS GGUF | 1 of 5 |
+
+Finding: not the prefix cache, cuBLAS, a launch race or paging. A hash of each layer's prompt outputs showed the embeddings,
+norms and attention repeat bit for bit, and the routed experts' output is the first to change (layer 3 or 10, varying). A
+prompt under 32 tokens and every decode step take the fused decode kernels, whose down projection ran each expert in its own
+block and added it to the output with `atomicAdd`: the f32 sum followed the order in which the blocks finished. Every Q4_0,
+Q5_0, Q8_0 and Q2_K to Q6_K expert model took that kernel; IQ types take the indexed matvec, which adds in order.
+
+## Run 17 - 2026-12-24 13:06
+
+Command: the down kernel rewritten so that one block runs all of a token's experts for its rows, an expert per warp, and adds
+them in routing order. A test repeats one call 32 times and compares bits; then the server runs again; then 500 calls timed.
+
+Finding: the test fails on the old kernel at its first repeat and passes on the new one. The server gives
+1 answer of 8 with the prefix cache and without it, paged or not. The two fused decode kernels together, Q4_K, best of 12:
+
+| Hidden, intermediate, top k, tokens | Old, us | 4 rows, 8 warps | 8 rows, 8 warps | 4 rows, 16 warps | 8 rows, 16 warps |
+|---|---|---|---|---|---|
+| 1536, 512, 8, 1 | 25.3 | 25.3 | 28.2 | 24.2 | 26.9 |
+| 1536, 512, 8, 4 | 63.3 | 66.3 | 66.0 | 120.4 | 85.1 |
+| 2048, 1536, 4, 1 | 42.5 | 44.3 | 51.3 | 45.9 | 57.4 |
+| 4096, 1024, 16, 1 | 147.4 | 159.9 | 176.5 | 169.8 | 226.5 |
+
+4 rows and 8 warps stay: level to 8% slower than the old kernels.
+
+## Run 18 - 2026-12-24 13:20
+
+Command: `cargo nextest run` over the same crates as Run 14 with `cuda` and every tiny model test, then inference-core,
+inference-protocol and inference-selection on the CPU, and clippy over the 14 touched crates with and without `cuda`.
+
+Finding: 1081 of 1081 pass with `cuda` and 955 of 955 on the CPU, once the supported-models page was regenerated; clippy is
+clean. An expert layer whose gate and up have different types stopped the fused decode at an assertion; it now takes the
+indexed matvec, with a test. GPTQ's fallback kernels in `q_gemm.cu` also sum with `atomicAdd` and were left as they are.
+Not run: the whole suite, Vulkan, Metal.

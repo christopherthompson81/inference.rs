@@ -7,9 +7,9 @@ use inference_tensor::Result;
 use serde::Serialize;
 
 use crate::{
-    decoder::{MtpPlace, MtpSpec, OutputGate},
+    decoder::{LayerActs, MtpPlace, MtpSpec, OutputGate},
     deepseek_family::{
-        FamilyConfig, MlaConfig, MoeSpec, SharedExpert, VALUE_GATE, mla_softmax_scale,
+        FamilyConfig, MlaConfig, MoeSpec, O_PROJ, SharedExpert, VALUE_GATE, mla_softmax_scale,
     },
     layers::Activation,
     moe::{GroupedRouterConfig, RouterMethod, RouterRenorm, RouterScoring},
@@ -174,9 +174,19 @@ impl Config {
         }
     }
 
+    fn layer_acts(&self) -> Vec<LayerActs> {
+        if self.swiglu_limit <= 0.0 {
+            return Vec::new();
+        }
+        let acts = LayerActs {
+            experts: Activation::silu_of_clamped(self.swiglu_limit),
+            mlp: self.hidden_act,
+        };
+        vec![acts; self.num_hidden_layers + self.mtp_layers()]
+    }
+
     pub fn family(&self) -> Result<FamilyConfig<MlaConfig>> {
         self.check()?;
-        let clamped = Activation::silu_of_clamped(self.swiglu_limit);
         Ok(FamilyConfig {
             vocab_size: self.vocab_size,
             hidden_size: self.hidden_size,
@@ -223,7 +233,8 @@ impl Config {
                 },
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
                 latent_hidden_size: None,
-                expert_act: (self.swiglu_limit > 0.0).then_some(clamped),
+                selection_bias: crate::moe::CORRECTION_BIAS,
+                layer_acts: self.layer_acts(),
             }),
             window: None,
             windowed: None,
@@ -249,6 +260,7 @@ impl Config {
                 rescaled_latents: false,
                 rope_key_norm: false,
                 attention_temperature: None,
+                o_proj_name: O_PROJ,
                 label: LABEL,
             },
         })

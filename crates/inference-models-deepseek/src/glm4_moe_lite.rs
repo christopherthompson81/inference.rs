@@ -108,7 +108,8 @@ impl Glm4MoeLiteConfig {
                 router: self.router_config(),
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
                 latent_hidden_size: None,
-                expert_act: None,
+                selection_bias: crate::moe::CORRECTION_BIAS,
+                layer_acts: Vec::new(),
             }),
             window: None,
             windowed: None,
@@ -131,6 +132,7 @@ impl Glm4MoeLiteConfig {
                 rescaled_latents: false,
                 rope_key_norm: false,
                 attention_temperature: None,
+                o_proj_name: crate::deepseek_family::O_PROJ,
                 label: "GLM4 MoE",
             },
         }

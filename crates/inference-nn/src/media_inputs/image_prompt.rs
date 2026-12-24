@@ -109,6 +109,10 @@ pub trait ImagePrompt: Send + Sync {
     fn positions_need_every_image(&self) -> bool {
         false
     }
+    /// What the prompt says after the marker that closes an image, where the chat template leaves it out.
+    fn after_marker(&self) -> Vec<PromptToken> {
+        Vec::new()
+    }
     /// What the prompt says in front of its `index`th image's own tokens.
     fn label(&self, _index: usize, _config: &PreProcessorConfig) -> Vec<PromptToken> {
         Vec::new()
@@ -226,16 +230,27 @@ pub fn unusable_image(model: &str, image: &DynamicImage) -> anyhow::Error {
 /// Prompt tokens and the `(start, length)` of each image's part, from its first placeholder to its last.
 type SplicedPrompt = (Vec<u32>, Vec<(usize, usize)>);
 
-/// `ids` with the `i`th `placeholder` replaced by `runs[i]`, which holds one at least.
-fn splice_runs(ids: &[u32], placeholder: u32, runs: &[&[u32]]) -> Option<SplicedPrompt> {
+/// `ids` with the `i`th `placeholder` replaced by `runs[i]`, which holds one at least, and `after` put behind the token
+/// that follows each.
+fn splice_runs(
+    ids: &[u32],
+    placeholder: u32,
+    runs: &[&[u32]],
+    after: &[u32],
+) -> Option<SplicedPrompt> {
     let mut runs = runs.iter();
+    let mut follows_image = false;
     let mut spliced = Vec::with_capacity(ids.len());
     let mut ranges = Vec::new();
     for &id in ids {
         if id != placeholder {
             spliced.push(id);
+            if std::mem::take(&mut follows_image) {
+                spliced.extend_from_slice(after);
+            }
             continue;
         }
+        follows_image = true;
         let run = runs.next()?;
         let first = run.iter().position(|&id| id == placeholder)?;
         let last = run.iter().rposition(|&id| id == placeholder)?;
@@ -298,7 +313,11 @@ impl ImagePromptProcessor {
             })
             .collect::<anyhow::Result<Vec<Vec<u32>>>>()?;
         let runs = runs.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let Some((ids, ranges)) = splice_runs(seq.get_toks(), placeholder, &runs) else {
+        let after = self.0.after_marker().into_iter();
+        let after = after
+            .map(|token| self.token_id(tokenizer, token))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let Some((ids, ranges)) = splice_runs(seq.get_toks(), placeholder, &runs, &after) else {
             let placeholders = seq.get_toks().iter().filter(|&&id| id == placeholder);
             return Err(InputsProcessorValidationError(format!(
                 "a {} prompt has {} image placeholders for {} images",
@@ -494,10 +513,14 @@ mod tests {
         const PAD: u32 = 9;
         let ids = [1, PAD, 2, PAD, 3];
         assert_eq!(
-            splice_runs(&ids, PAD, &[&[7, PAD, PAD, 8], &[PAD]]),
+            splice_runs(&ids, PAD, &[&[7, PAD, PAD, 8], &[PAD]], &[]),
             Some((vec![1, 7, PAD, PAD, 8, 2, PAD, 3], vec![(2, 2), (6, 1)]))
         );
-        assert_eq!(splice_runs(&ids, PAD, &[&[PAD]]), None);
-        assert_eq!(splice_runs(&[1], PAD, &[&[PAD]]), None);
+        assert_eq!(splice_runs(&ids, PAD, &[&[PAD]], &[]), None);
+        assert_eq!(splice_runs(&[1], PAD, &[&[PAD]], &[]), None);
+        assert_eq!(
+            splice_runs(&ids, PAD, &[&[PAD, PAD], &[PAD]], &[5]),
+            Some((vec![1, PAD, PAD, 2, 5, PAD, 3, 5], vec![(1, 2), (5, 1)]))
+        );
     }
 }

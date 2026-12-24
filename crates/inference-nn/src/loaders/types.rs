@@ -360,6 +360,13 @@ macro_rules! normal_loader_table {
                 loader: SarvamMoeLoader,
                 feature: "models-other",
             },
+            SarvamMla {
+                cli: "sarvam_mla",
+                hf: "SarvamMLAForCausalLM",
+                model_type: "sarvam_mla",
+                loader: SarvamMlaLoader,
+                feature: "models-deepseek",
+            },
             Step3p5 {
                 cli: "step3p5",
                 hf: "Step3p5ForCausalLM",
@@ -824,6 +831,7 @@ impl NormalLoaderType {
                 | Self::Hy3
                 | Self::Hy4
                 | Self::Step3p5
+                | Self::SarvamMla
         )
     }
 }

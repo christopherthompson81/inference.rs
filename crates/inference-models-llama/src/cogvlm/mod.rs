@@ -618,8 +618,8 @@ pub fn load(
         final_logit_softcap: None,
         mlp: MlpKind::Gated,
         lm_head_bias: false,
-        unquantized_lm_head: false,
         streams: None,
+        head_weights: Default::default(),
     };
     let loading_isq = normal_loading_metadata.loading_isq;
     let sections = [RopeSection {

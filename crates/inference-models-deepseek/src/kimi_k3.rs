@@ -179,6 +179,7 @@ impl Config {
             head_dim: self.linear_attn_config.head_dim,
             conv_kernel: self.linear_attn_config.short_conv_kernel_size,
             norm_eps: self.rms_norm_eps,
+            full_rank_forget: false,
             full_rank_gate: true,
             gate_lower_bound: self.linear_attn_config.gate_lower_bound,
             quantization_config: self.quantization_config.clone(),
@@ -244,7 +245,8 @@ impl Config {
                 },
                 expert_proj_names: crate::moe::ExpertProjNames::MIXTRAL,
                 latent_hidden_size: self.latent_hidden_size(),
-                expert_act: None,
+                selection_bias: crate::moe::CORRECTION_BIAS,
+                layer_acts: Vec::new(),
             }),
             window: None,
             windowed: None,
@@ -267,6 +269,7 @@ impl Config {
                 rescaled_latents: false,
                 rope_key_norm: false,
                 attention_temperature: None,
+                o_proj_name: crate::deepseek_family::O_PROJ,
                 label: "Kimi-K3",
             },
         })
@@ -469,7 +472,7 @@ impl Model {
             };
             let mixer = load_kda_mla_mixer(
                 cfg.is_full_attention(layer_idx),
-                cfg.v_head_dim,
+                None,
                 attention_mechanism,
                 &device,
                 &ctx,

@@ -140,6 +140,13 @@ impl ChatTemplate {
             .any(|t| crate::reasoning_parsers::harmony::is_harmony_template(t))
     }
 
+    /// Whether a request's tools reach the prompt. True without a template, whose prompt the model's processor writes.
+    pub fn takes_tools(&self) -> bool {
+        let templates = self.get_template_contents();
+        let names_tools = Regex::new(r"\btools\b").expect("a valid pattern");
+        templates.is_empty() || templates.iter().any(|text| names_tools.is_match(text))
+    }
+
     pub fn tool_call_format(&self) -> Option<ToolCallFormat> {
         self.get_template_contents()
             .iter()

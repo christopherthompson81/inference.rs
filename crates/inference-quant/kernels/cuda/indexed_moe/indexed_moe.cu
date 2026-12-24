@@ -1004,7 +1004,6 @@ extern "C" void launch_indexed_moe_forward_q8_1_q8_1(
 // These kernels are optimized for decode (batch=1, seq_len=1) by:
 // 1. Fusing gate+up projections with activation+multiply into one kernel
 // 2. Fusing down projection with topk_weights and expert aggregation
-// (atomicAdd)
 // 3. Using 2 output rows per block to halve block count
 // 4. Using 1 warp (32 threads) per block for warp-only reduction (no shared
 // mem)
@@ -1258,10 +1257,12 @@ __device__ void moe_gemv_fused_gate_up_impl(
 }
 
 // Fused down+aggregate kernel template
-// Computes: output[batch] += topk_weight * down_proj(intermediate) for each
-// expert Uses atomicAdd for cross-expert aggregation Grid: (ceildiv(n, NWARPS *
-// ROWS_PER_WARP), topk, batch) Block: (WARP_SIZE, NWARPS, 1) Each warp
-// independently handles ROWS_PER_WARP output rows
+// Computes: output[batch] = sum over topk of topk_weight * down_proj(intermediate)
+// Grid: (ceildiv(n, DOWN_ROWS), batch) Block: (WARP_SIZE, min(topk, DOWN_MAX_WARPS), 1)
+// Each warp runs one expert at a time, and the block adds them in topk order, so the sum repeats bit for bit
+constexpr int DOWN_ROWS = 4;
+constexpr int DOWN_MAX_WARPS = 8;
+
 template <int qk, int qi, typename block_q_t, int vdr,
           vec_dot_q_cuda_t vec_dot_q_cuda>
 __device__ void moe_gemv_down_aggregate_impl(
@@ -1270,63 +1271,61 @@ __device__ void moe_gemv_down_aggregate_impl(
     const float *__restrict__ topk_weights_ptr, float *__restrict__ all_outputs,
     const int n, const int k, const int batch, const int topk,
     const int k_padded) {
+  __shared__ float parts[DOWN_MAX_WARPS][DOWN_ROWS];
 
-  constexpr int ROWS_PER_WARP = 4;
-  constexpr int NWARPS = 4;
-  constexpr int ROWS_PER_BLOCK = NWARPS * ROWS_PER_WARP;
-
-  const int warp_id = threadIdx.y;
-  const int row0 = ROWS_PER_BLOCK * blockIdx.x + warp_id * ROWS_PER_WARP;
-  const int current_topk = blockIdx.y;
-  const int current_batch = blockIdx.z;
-
-  if (row0 >= n)
-    return;
-
-  const int task_id = current_batch * topk + current_topk;
-  const unsigned int expert_id = indices[task_id];
-  const float tw = topk_weights_ptr[task_id];
+  const int warps = blockDim.y;
+  const int row0 = DOWN_ROWS * blockIdx.x;
+  const int current_batch = blockIdx.y;
+  const int rows = min(DOWN_ROWS, n - row0);
 
   // Weight layout: [num_experts, n, k_blocks]
-  const size_t weight_block_size = sizeof(block_q_t);
-  const size_t input_block_size = sizeof(block_q8_1);
   const size_t blocks_per_row = ((size_t)k + qk - 1) / qk;
   const size_t expert_stride_bytes =
-      (size_t)n * blocks_per_row * weight_block_size;
-  const size_t input_stride_bytes = (size_t)k_padded / QK8_1 * input_block_size;
-
-  // Each topk slot has its own input row (input_dim1=topk for down proj)
-  const block_q8_1 *x =
-      (const block_q8_1 *)((const char *)all_inputs +
-                           (size_t)task_id * input_stride_bytes);
-
-  const block_q_t *w =
-      (const block_q_t *)((const char *)all_weights +
-                          (size_t)expert_id * expert_stride_bytes);
-
+      (size_t)n * blocks_per_row * sizeof(block_q_t);
+  const size_t input_stride_bytes =
+      (size_t)k_padded / QK8_1 * sizeof(block_q8_1);
   constexpr int blocks_per_iter = vdr * WARP_SIZE / qi;
-  const int blocks_per_row_x = (int)blocks_per_row;
 
   // Output is aggregated across experts: [batch, n]
-  float *out = all_outputs + (size_t)current_batch * n;
+  float *out = all_outputs + (size_t)current_batch * n + row0;
+  float sum = 0.0f;
 
-  for (int r = 0; r < ROWS_PER_WARP && row0 + r < n; ++r) {
-    const int row = row0 + r;
-    float tmp = 0.0f;
-
-    for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x;
-         kbx += blocks_per_iter) {
-      const int kby = kbx * (qk / QK8_1);
-      const int kqs = vdr * (threadIdx.x % (qi / vdr));
-      tmp +=
-          vec_dot_q_cuda(&w[kbx + (size_t)row * blocks_per_row], &x[kby], kqs);
+  for (int first = 0; first < topk; first += warps) {
+    const int slot = first + threadIdx.y;
+    if (slot < topk) {
+      const size_t task_id = (size_t)current_batch * topk + slot;
+      const block_q8_1 *x =
+          (const block_q8_1 *)((const char *)all_inputs +
+                               task_id * input_stride_bytes);
+      const block_q_t *w =
+          (const block_q_t *)((const char *)all_weights +
+                              (size_t)indices[task_id] * expert_stride_bytes) +
+          (size_t)row0 * blocks_per_row;
+      for (int r = 0; r < rows; ++r) {
+        float tmp = 0.0f;
+        for (int kbx = threadIdx.x / (qi / vdr); kbx < (int)blocks_per_row;
+             kbx += blocks_per_iter) {
+          const int kby = kbx * (qk / QK8_1);
+          const int kqs = vdr * (threadIdx.x % (qi / vdr));
+          tmp += vec_dot_q_cuda(&w[kbx + (size_t)r * blocks_per_row], &x[kby],
+                                kqs);
+        }
+        tmp = warp_reduce_sum(tmp);
+        if (threadIdx.x == 0) {
+          parts[threadIdx.y][r] = tmp * topk_weights_ptr[task_id];
+        }
+      }
     }
-
-    tmp = warp_reduce_sum(tmp);
-
-    if (threadIdx.x == 0) {
-      atomicAdd(&out[row], tmp * tw);
+    __syncthreads();
+    if (threadIdx.y == 0 && threadIdx.x < rows) {
+      for (int part = 0; part < min(warps, topk - first); ++part) {
+        sum += parts[part][threadIdx.x];
+      }
     }
+    __syncthreads();
+  }
+  if (threadIdx.y == 0 && threadIdx.x < rows) {
+    out[threadIdx.x] = sum;
   }
 }
 
@@ -1547,11 +1546,8 @@ LAUNCH_LORA_DECODE(q6k_q8_1)
       const unsigned int *indices, const float *topk_weights_ptr,              \
       float *all_outputs, int n, int k, int batch, int topk, int k_padded,     \
       void *stream) {                                                          \
-    const int NWARPS = 4;                                                      \
-    const int ROWS_PER_WARP = 4;                                               \
-    const int ROWS_PER_BLOCK = NWARPS * ROWS_PER_WARP;                         \
-    dim3 grid((n + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK, topk, batch);         \
-    dim3 block(WARP_SIZE, NWARPS, 1);                                          \
+    dim3 grid((n + DOWN_ROWS - 1) / DOWN_ROWS, batch, 1);                      \
+    dim3 block(WARP_SIZE, min(topk, DOWN_MAX_WARPS), 1);                       \
     cudaStream_t s = static_cast<cudaStream_t>(stream);                        \
     moe_gemv_down_aggregate_##suffix<<<grid, block, 0, s>>>(                   \
         all_weights, all_inputs, indices, topk_weights_ptr, all_outputs, n, k, \

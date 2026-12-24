@@ -10,7 +10,7 @@ const NORM_MIN: f32 = 1e-20;
 const RENORM_EPS: f64 = 1e-20;
 // noaux_tc ranks each group by the sum of its two best experts
 const NOAUX_TC_GROUP_TOP: usize = 2;
-const CORRECTION_BIAS: &str = "e_score_correction_bias";
+pub const CORRECTION_BIAS: &str = "e_score_correction_bias";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouterScoring {
@@ -53,17 +53,18 @@ pub struct GroupedRouter {
 }
 
 impl GroupedRouter {
-    /// Loads `e_score_correction_bias` from the gate's builder when the method is noaux_tc.
+    /// Loads the selection bias, `bias_name`, from the gate's builder when the method is noaux_tc.
     pub fn load(
         cfg: GroupedRouterConfig,
         top_k: usize,
         vb: &ShardedVarBuilder,
+        bias_name: &str,
         n_routed_experts: usize,
     ) -> Result<Self> {
         let e_score_correction_bias = if cfg.method == RouterMethod::NoAuxTc {
             Some(vb.get_with_hints_dtype(
                 n_routed_experts,
-                CORRECTION_BIAS,
+                bias_name,
                 Default::default(),
                 DType::F32,
             )?)
@@ -228,6 +229,7 @@ mod tests {
             },
             2,
             &vb,
+            CORRECTION_BIAS,
             4,
         )?;
         // sigmoid(0) = 0.5 -> choice scores: [-0.1, -0.1, -0.9, -0.9]

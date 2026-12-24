@@ -58,7 +58,7 @@ impl SupportedArch for NormalLoaderType {
     fn is_listed(&self) -> bool {
         !matches!(
             self,
-            Self::Mistral4 | Self::BailingMoeV3 | Self::MimoV2 | Self::Chameleon | Self::Dots3Note
+            Self::Mistral4 | Self::MimoV2 | Self::Chameleon | Self::Dots3Note
         )
     }
 
@@ -144,7 +144,7 @@ impl SupportedArch for NormalLoaderType {
             Self::BailingMoeV3 => ArchMetadata {
                 families: &["Ling 3.0"],
                 modalities: m,
-                examples: &[ex!("inclusionAI/Ling-3.0-flash")],
+                examples: &[ex!("inclusionAI/Ling-3.0-tiny")],
             },
             Self::Dots3Note => ArchMetadata {
                 families: &["dots3-note"],
@@ -506,12 +506,17 @@ impl SupportedArch for NormalLoaderType {
             Self::BailingMoeV2 => ArchMetadata {
                 families: &["Ling 2.0"],
                 modalities: m,
-                examples: &[ex!("inclusionAI/Ling-flash-2.0")],
+                examples: &[ex!("inclusionAI/Ling-mini-2.0")],
             },
             Self::SarvamMoe => ArchMetadata {
                 families: &["Sarvam MoE"],
                 modalities: m,
                 examples: &[ex!("sarvamai/sarvam-30b")],
+            },
+            Self::SarvamMla => ArchMetadata {
+                families: &["Sarvam MLA"],
+                modalities: m,
+                examples: &[ex!("sarvamai/sarvam-105b")],
             },
             Self::Step3p5 => ArchMetadata {
                 families: &["Step-3.5-Flash"],
@@ -671,10 +676,7 @@ impl SupportedArch for NormalLoaderType {
 
 impl SupportedArch for MultimodalLoaderType {
     fn is_listed(&self) -> bool {
-        !matches!(
-            self,
-            Self::BailingMoeV3Vl | Self::CogVlm | Self::MuseSpark | Self::MimoV2Mm
-        )
+        !matches!(self, Self::CogVlm | Self::MuseSpark | Self::MimoV2Mm)
     }
 
     fn arch_metadata(&self) -> ArchMetadata {
@@ -707,7 +709,7 @@ impl SupportedArch for MultimodalLoaderType {
             Self::BailingMoeV3Vl => ArchMetadata {
                 families: &["Ling 3.0 VL"],
                 modalities: &[Text, Vision],
-                examples: &[ex!("inclusionAI/Ling-3.0-VL")],
+                examples: &[ex!("inclusionAI/Ling-3.0-flash-VL")],
             },
             Self::DeepseekOcr => ArchMetadata {
                 families: &["DeepSeek-OCR", "DeepSeek-OCR-2", "Unlimited-OCR"],

@@ -796,6 +796,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.BAILING_MOE` | `'bailing_moe'` |
 | `NormalLoaderType.BAILING_MOE_V2` | `'bailing_moe_v2'` |
 | `NormalLoaderType.SARVAM_MOE` | `'sarvam_moe'` |
+| `NormalLoaderType.SARVAM_MLA` | `'sarvam_mla'` |
 | `NormalLoaderType.STEP3P5` | `'step3p5'` |
 | `NormalLoaderType.MIMO_V2` | `'mimo_v2'` |
 | `NormalLoaderType.INTERNLM2` | `'internlm2'` |

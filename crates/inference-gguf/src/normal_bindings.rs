@@ -862,6 +862,12 @@ fn deepseek4_bindings(
     Ok(bindings)
 }
 
+// a KDA short convolution, which llama.cpp stores as `(1, width, 1, kernel)`
+fn kda_conv(archive: &GgufArchive, name: &str, kernel: usize) -> Result<GgufTensorBinding> {
+    let width = archive.tensor_info(name)?.shape().iter().product::<usize>() / kernel;
+    Ok(GgufTensorBinding::tensor(name).reshape(vec![width, 1, kernel]))
+}
+
 // llama.cpp's `kimi-linear` GGUF: DeepSeek's names for the MLA layers and the MoE under Kimi's, and the KDA layers'
 // own. The converter stored `-exp(A_log)` and named `dt_bias` `ssm_dt.bias`; the convs are `(1, width, 1, kernel)`.
 fn kimi_linear_bindings(
@@ -890,11 +896,10 @@ fn kimi_linear_bindings(
         let tensor = || GgufTensorBinding::tensor(name);
         let (target, binding) = match role {
             "ssm_conv1d_q" | "ssm_conv1d_k" | "ssm_conv1d_v" => {
-                let width = archive.tensor_info(name)?.shape().iter().product::<usize>() / kernel;
                 let which = &role[role.len() - 1..];
                 (
                     format!("{a}.{which}_conv1d.weight"),
-                    tensor().reshape(vec![width, 1, kernel]),
+                    kda_conv(archive, name, kernel)?,
                 )
             }
             // log(-(-exp(A_log)))
@@ -1082,12 +1087,10 @@ fn glm5_next_bindings(
             let tensor = || GgufTensorBinding::tensor(name);
             let (target, binding) = match role {
                 "ssm_conv1d_q" | "ssm_conv1d_k" | "ssm_conv1d_v" => {
-                    let width =
-                        archive.tensor_info(name)?.shape().iter().product::<usize>() / kernel;
                     let which = &role[role.len() - 1..];
                     (
                         format!("{a}.{which}_conv1d.weight"),
-                        tensor().reshape(vec![width, 1, kernel]),
+                        kda_conv(archive, name, kernel)?,
                     )
                 }
                 "ssm_a" => (format!("{a}.A_log"), tensor().affine(-1.0, 0.0).log()),

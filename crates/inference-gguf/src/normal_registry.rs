@@ -2,21 +2,18 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 106;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 107;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
 pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
-    NormalLoaderType::BailingMoeV3,
     NormalLoaderType::MimoV2,
     NormalLoaderType::InternLm2,
     NormalLoaderType::InternLm3,
-    NormalLoaderType::BailingMoe,
-    NormalLoaderType::BailingMoeV2,
-    NormalLoaderType::SarvamMoe,
+    NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 96;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 99;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -103,6 +100,9 @@ pub enum CanonicalGgufArchitecture {
     SmallThinker,
     GroveMoe,
     K2Horizon,
+    BailingMoe,
+    BailingMoe2,
+    BailingMoe3,
     InternLm2,
     MiniCpm,
     MiniCpm3,
@@ -204,6 +204,9 @@ impl CanonicalGgufArchitecture {
             Self::SmallThinker => "smallthinker",
             Self::GroveMoe => "grovemoe",
             Self::K2Horizon => "k2-horizon",
+            Self::BailingMoe => "bailingmoe",
+            Self::BailingMoe2 => "bailingmoe2",
+            Self::BailingMoe3 => "bailingmoe3",
             Self::InternLm2 => "internlm2",
             Self::MiniCpm => "minicpm",
             Self::MiniCpm3 => "minicpm3",
@@ -315,6 +318,9 @@ impl FromStr for CanonicalGgufArchitecture {
             "smallthinker" => Ok(Self::SmallThinker),
             "grovemoe" => Ok(Self::GroveMoe),
             "k2-horizon" => Ok(Self::K2Horizon),
+            "bailingmoe" => Ok(Self::BailingMoe),
+            "bailingmoe2" => Ok(Self::BailingMoe2),
+            "bailingmoe3" => Ok(Self::BailingMoe3),
             "internlm2" => Ok(Self::InternLm2),
             "minicpm" => Ok(Self::MiniCpm),
             "minicpm3" => Ok(Self::MiniCpm3),
@@ -779,6 +785,10 @@ const SPARK2_5_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Spark2_5];
 const SMALLTHINKER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SmallThinker];
 const GROVEMOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GroveMoe];
 const K2_HORIZON_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::K2Horizon];
+const BAILING_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::BailingMoe];
+const BAILING_MOE2_LOADERS: &[NormalLoaderType] =
+    &[NormalLoaderType::BailingMoeV2, NormalLoaderType::SarvamMoe];
+const BAILING_MOE3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::BailingMoeV3];
 const INTERNLM2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Llama];
 const MINICPM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MiniCpm];
 const MINICPM3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MiniCpm3];
@@ -1361,6 +1371,30 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::BailingMoe,
+        compatible_loaders: BAILING_MOE_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::BailingMoe2,
+        compatible_loaders: BAILING_MOE2_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::BailingMoe3,
+        compatible_loaders: BAILING_MOE3_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -2141,6 +2175,26 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
+        loader: NormalLoaderType::BailingMoe,
+        architectures: &[CanonicalGgufArchitecture::BailingMoe],
+        layouts: &[GgufLayout::ConverterPermutedQk],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::BailingMoeV2,
+        architectures: &[CanonicalGgufArchitecture::BailingMoe2],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::SarvamMoe,
+        architectures: &[CanonicalGgufArchitecture::BailingMoe2],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::BailingMoeV3,
+        architectures: &[CanonicalGgufArchitecture::BailingMoe3],
+        layouts: &[GgufLayout::Direct, GgufLayout::SplitMlaKvB],
+    },
+    NativeModelAdapter {
         loader: NormalLoaderType::MiniCpm,
         architectures: &[CanonicalGgufArchitecture::MiniCpm],
         layouts: &[GgufLayout::ConverterPermutedQk],
@@ -2502,6 +2556,15 @@ pub fn resolve_native_adapter(
         });
     }
 
+    if descriptor.architecture == CanonicalGgufArchitecture::BailingMoe2 {
+        // Sarvam-30B's files say nothing of it, and are Ling 2.0's in every value
+        return Ok(ResolvedNativeModelAdapter {
+            adapter: adapter_for(&NormalLoaderType::BailingMoeV2)
+                .expect("bailingmoe2 resolver references a missing adapter"),
+            reason: ResolutionReason::SingleCandidate,
+        });
+    }
+
     if schema.compatible_loaders.len() != 1 {
         return Err(NormalGgufRegistryError::AmbiguousArchitecture {
             architecture: descriptor.architecture,
@@ -2743,6 +2806,8 @@ mod tests {
             CanonicalGgufArchitecture::Nanbeige,
             CanonicalGgufArchitecture::Chameleon,
             CanonicalGgufArchitecture::Llada,
+            CanonicalGgufArchitecture::BailingMoe,
+            CanonicalGgufArchitecture::BailingMoe3,
         ];
         for architecture in adjacent {
             assert_eq!(schema_for(architecture).rope_pairing, RopePairing::Adjacent);

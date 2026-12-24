@@ -33,7 +33,8 @@ mod janus_pro_bindings;
 pub mod lfm2_audio_bindings;
 pub mod lfm2_vl_bindings;
 mod lighton_ocr_bindings;
-pub mod llama4_bindings;
+pub mod ling3_vl_bindings;
+mod llama4_bindings;
 #[cfg(any(test, feature = "models-gemma"))]
 pub mod meralion2_bindings;
 pub mod metadata;

@@ -174,7 +174,7 @@ fn experts_within(spec: &DecoderSpec) -> Vec<String> {
 fn modules_within(spec: &DecoderSpec) -> Vec<String> {
     let names = spec.module_names;
     let mut attention = match spec.fused_qkv {
-        true => vec![names.qkv_proj],
+        true => vec![names.qkv_proj, "q_proj", "k_proj", "v_proj"],
         false => vec!["q_proj", "k_proj", "v_proj"],
     };
     attention.push(spec.o_proj_name.unwrap_or(O_PROJ));

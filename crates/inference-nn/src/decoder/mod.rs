@@ -72,6 +72,8 @@ const DEFAULT_ROPE_THETA: f32 = 10_000.0;
 const MERGED_GATE_UP_CHUNKS: usize = 2;
 const O_PROJ: &str = "o_proj";
 const EXL3_TRELLIS: &str = "trellis";
+const WEIGHT: &str = "weight";
+const COLUMN_LENGTH_EPS: f64 = 1e-7;
 // draft tokens per step when `--mtp-n-predict` names none; one MTP layer chained this deep stays well accepted
 pub const DEFAULT_MTP_N_PREDICT: usize = 2;
 /// The `vocab_size` of a stack fed embeddings alone: it loads no token table (DeepSeek-OCR-2's query encoder).
@@ -156,6 +158,23 @@ impl Default for RopeKind {
             theta: DEFAULT_ROPE_THETA,
         }
     }
+}
+
+/// How the checkpoint stores the `lm_head`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeadWeights {
+    #[default]
+    Stored,
+    /// Unquantized even in a quantized checkpoint.
+    Unquantized,
+    /// To be divided by the length of each column (Ling 1).
+    UnitColumns,
+}
+
+fn unit_columns(weight: &Tensor) -> Result<Tensor> {
+    let wide = weight.to_dtype(DType::F32)?;
+    let lengths = (wide.sqr()?.sum_keepdim(0)?.sqrt()? + COLUMN_LENGTH_EPS)?;
+    wide.broadcast_div(&lengths)?.to_dtype(weight.dtype())
 }
 
 /// The layer and final norms: RMS, Gemma's RMS over `1 + weight`, LayerNorm with or without a bias, or RMS in f32.
@@ -487,8 +506,7 @@ pub struct DecoderSpec {
     pub experts_name: Option<&'static str>,
     pub group_experts: Option<GroupExpertsSpec>,
     pub lm_head_bias: bool,
-    /// The lm_head is stored unquantized even in a quantized checkpoint.
-    pub unquantized_lm_head: bool,
+    pub head_weights: HeadWeights,
     /// A decision head after the stack (vllm-decision2); the model then outputs the normed hidden states.
     pub option_head: Option<crate::option_head::OptionHeadConfig>,
     /// A multi-token prediction head to draft with, when the checkpoint has one and `--mtp` asked for it.
@@ -713,8 +731,8 @@ impl DecoderSpec {
             final_logit_softcap: self.final_logit_softcap,
             mlp: self.mlp,
             lm_head_bias: self.lm_head_bias,
-            unquantized_lm_head: self.unquantized_lm_head,
             streams: None,
+            head_weights: self.head_weights,
         }
     }
 }
@@ -1042,9 +1060,9 @@ pub struct StackShape<'a> {
     pub final_logit_softcap: Option<f32>,
     pub mlp: MlpKind,
     pub lm_head_bias: bool,
-    pub unquantized_lm_head: bool,
     /// Residual streams in place of the one a layer adds to; for a pre-norm stack.
     pub streams: Option<&'a StreamSpec>,
+    pub head_weights: HeadWeights,
 }
 
 impl StackShape<'_> {
@@ -1202,15 +1220,21 @@ impl AttentionBlock {
                 .is_some_and(|moe| !moe.dense_layers.contains(&layer_idx))
         });
         let (qkv, o_proj, world_size, n_kv_groups) = if spec.fused_qkv {
-            let qkv = spec.replicated_linear(
-                input,
-                q_size + 2 * kv_size,
-                spec.qkv_bias,
-                place(spec.module_names.qkv_proj),
-            )?;
+            let part = |name, size| spec.replicated_linear(input, size, spec.qkv_bias, place(name));
+            // llama.cpp's converter takes some fused projections apart
+            let has = |name| crate::layers::contains_tensor_or_weight_source(&vb.pp(name), WEIGHT);
+            let qkv = if has("q_proj") && !has(spec.module_names.qkv_proj) {
+                QkvProj::Split {
+                    q: part("q_proj", q_size)?,
+                    k: part("k_proj", kv_size)?,
+                    v: ValueProj::Proj(part("v_proj", kv_size)?),
+                }
+            } else {
+                QkvProj::Fused(part(spec.module_names.qkv_proj, q_size + 2 * kv_size)?)
+            };
             let o_proj = spec.replicated_linear(q_size, hidden, spec.o_bias, place(o_proj_name))?;
             let n_kv_groups = num_heads / spec.num_kv_heads;
-            (QkvProj::Fused(qkv), o_proj, 1, n_kv_groups)
+            (qkv, o_proj, 1, n_kv_groups)
         } else {
             let q =
                 ColumnParallelLayer::new(input, q_size, qc, spec.qkv_bias, comm, place("q_proj"))?;
@@ -2849,17 +2873,25 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             }
             stack.embed_tokens.clone()
         } else {
-            ReplicatedLayer::new(
-                shape.hidden_size,
-                shape.vocab_size,
-                if shape.unquantized_lm_head {
-                    &None
-                } else {
-                    shape.quantization_config
-                },
-                shape.lm_head_bias,
-                stack.mapper.set_nm_device(vb_lm_head, loading_isq),
-            )?
+            let vb = stack.mapper.set_nm_device(vb_lm_head, loading_isq);
+            let size = (shape.vocab_size, shape.hidden_size);
+            match shape.head_weights {
+                // other sources (a GGUF, a UQFF) hold them divided already
+                HeadWeights::UnitColumns if vb.contains_tensor(WEIGHT) => {
+                    let weight = unit_columns(&vb.get(size, WEIGHT)?)?;
+                    ReplicatedLayer::from_linear(Linear::new(weight, None), vb)?
+                }
+                weights => ReplicatedLayer::new(
+                    shape.hidden_size,
+                    shape.vocab_size,
+                    match weights {
+                        HeadWeights::Unquantized => &None,
+                        _ => shape.quantization_config,
+                    },
+                    shape.lm_head_bias,
+                    vb,
+                )?,
+            }
         };
         let windows = if shape.window_keeps_prompt {
             vec![None; shape.layer_windows.len()]

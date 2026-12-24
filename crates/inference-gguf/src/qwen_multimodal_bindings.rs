@@ -1142,6 +1142,16 @@ fn bind_qwen2_vision(
     Ok(())
 }
 
+/// Qwen3-VL's tower under `prefix`, with the merger's norm and projections where the pair names them as Qwen3-VL's does.
+pub(super) fn bind_qwen3_vl_tower(
+    archive: &GgufArchive,
+    prefix: &str,
+    bindings: &mut GgufBindingMap,
+) -> Result<()> {
+    let inventory = TensorInventory::from_archive(archive);
+    bind_qwen3_vision_at(&inventory, prefix, Some(&[]), bindings)
+}
+
 fn bind_qwen3_vision_at(
     inventory: &TensorInventory,
     prefix: &str,

@@ -1,0 +1,1 @@
+{"tokenizer_class": "PreTrainedTokenizerFast", "bos_token": "<|startoftext|>", "eos_token": "<|role_end|>", "pad_token": "<|endoftext|>", "add_bos_token": false, "add_eos_token": false, "clean_up_tokenization_spaces": false}
