@@ -1278,16 +1278,15 @@ fn moe_launcher(dtype: GgufType) -> Option<MoeLauncher> {
     Some(f)
 }
 
-/// Whether `moe_decode` reads these stacked experts: one matvec kernel per type, gate and up of one type.
+/// Whether an expert-indexed matvec reads these stacked experts; [`moe_decode`]'s also needs gate and up of one type.
 pub fn supports_moe(
     gate: &dyn KernelWeight,
     up: &dyn KernelWeight,
     down: &dyn KernelWeight,
 ) -> bool {
-    gate.gguf_type() == up.gguf_type()
-        && [gate, up, down]
-            .into_iter()
-            .all(|w| moe_matvec_reads(w.gguf_type()) && w.kernel_shape().rank() == 3)
+    [gate, up, down]
+        .into_iter()
+        .all(|w| moe_matvec_reads(w.gguf_type()) && w.kernel_shape().rank() == 3)
 }
 
 // Past this many tokens grouped mmq, which reads each routed expert once, beats a matvec per routed pair
@@ -1430,9 +1429,9 @@ pub fn moe_decode(
     glu: crate::MoeGlu,
     scales: ExpertScales<'_>,
 ) -> Result<Tensor> {
-    if !supports_moe(gate, up, down) {
+    if gate.gguf_type() != up.gguf_type() || !supports_moe(gate, up, down) {
         inference_tensor::bail!(
-            "fast_mmvq: no expert-indexed matvec for {:?}/{:?}/{:?}",
+            "fast_mmvq: no fused expert-indexed matvec for {:?}/{:?}/{:?}",
             gate.gguf_type(),
             up.gguf_type(),
             down.gguf_type()
@@ -1481,7 +1480,7 @@ pub fn moe_decode_ungated(
     )
 }
 
-/// [`moe_decode`] for a gated activation the kernel does not fuse: the gate's and up's rows (F32, `[pairs, inter]`)
+/// [`moe_decode`] for a gated activation the kernel does not fuse, or a gate and up of two types: the gate's and up's rows (F32, `[pairs, inter]`)
 /// each from their own matvec, then `act(gate_rows, up_rows)`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_decode_gated(
@@ -1733,8 +1732,13 @@ fn moe_decode_with(
     let [gate_scales, up_scales, down_scales] = scale_ptrs;
 
     // tiled experts take the tensor-core matvec, which runs several tokens over a plan of the distinct experts
+    let apart = match first {
+        MoeFirst::Pair { up, .. } => Some(up.gguf_type()),
+        _ => None,
+    };
     let tiled = [lead.gguf_type(), down.gguf_type()]
         .into_iter()
+        .chain(apart)
         .any(GgufType::is_expert_tiled);
     if tiled && experts > MOE_GROUP_MAX_EXPERTS {
         inference_tensor::bail!(
@@ -1814,6 +1818,7 @@ fn moe_decode_with(
         MoeFirst::Glu { .. } => rows,
         MoeFirst::Plain { act, .. } => act(&rows)?.to_dtype(DType::F32)?.contiguous()?,
         MoeFirst::Pair { up, act, .. } => {
+            let up_stride = expert_bytes(up, intermediate, hidden)?;
             let mut up_rows = unsafe { dev.alloc::<f32>(pairs * intermediate)? };
             {
                 let (up_ptr, _up_guard) = up.kernel_ptr(&stream)?;
@@ -1821,7 +1826,7 @@ fn moe_decode_with(
                 let launch = MoeLaunch {
                     vx_gate: up_ptr as *const _,
                     vx_up: std::ptr::null(),
-                    expert_stride: lead_stride,
+                    expert_stride: up_stride,
                     vy: x_q8,
                     scales: up_scales,
                     scales_up: std::ptr::null(),

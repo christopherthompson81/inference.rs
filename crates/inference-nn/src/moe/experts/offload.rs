@@ -1503,6 +1503,31 @@ mod tests {
         Ok(())
     }
 
+    // a low-bit mix of a Ling 3.0 file: the gate and the up projection of two types, the clamp in some layers
+    #[test]
+    fn offloaded_experts_of_mixed_types_match_the_cpu_path() -> Result<()> {
+        use inference_quant::GgufType;
+        const LIMIT: f32 = 0.1;
+        for (act, glu) in [
+            (Activation::Silu, MoeGlu::Act(GluActivationType::Silu)),
+            (
+                Activation::silu_of_clamped(f64::from(LIMIT)),
+                MoeGlu::ClampedSilu {
+                    gate_cap: LIMIT,
+                    up_cap: LIMIT,
+                },
+            ),
+        ] {
+            check_offloaded_against_cpu(
+                [GgufType::Iq2Xxs, GgufType::Iq3Xxs, GgufType::Iq2S],
+                2 * HIDDEN,
+                act,
+                glu,
+            )?;
+        }
+        Ok(())
+    }
+
     fn check_offloaded_against_cpu(
         types: [inference_quant::GgufType; PROJECTIONS],
         inter: usize,

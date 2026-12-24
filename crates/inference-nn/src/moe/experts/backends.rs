@@ -2153,7 +2153,8 @@ pub(super) fn indexed_mmvq_scaled(
         {
             return Ok(None);
         }
-        let routed = match moe_glu(config.act) {
+        let one_type = gate.gguf_type() == up.gguf_type();
+        let routed = match moe_glu(config.act).filter(|_| one_type) {
             Some(glu) => inference_quant::indexed_moe_mmvq(
                 gate,
                 up,
@@ -2164,7 +2165,7 @@ pub(super) fn indexed_mmvq_scaled(
                 glu,
                 scales,
             )?,
-            // an activation the matvec does not fuse runs over the gate's and up's rows between the launches
+            // an activation the matvec does not fuse, or a gate and up of two types, runs over the gate's and up's rows between the launches
             None => inference_quant::indexed_moe_mmvq_gated(
                 gate,
                 up,

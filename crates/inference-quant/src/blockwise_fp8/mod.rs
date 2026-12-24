@@ -974,9 +974,12 @@ pub(crate) fn blockwise_fp8_module_kind(
     let has_scale = vb.contains_tensor("weight_scale_inv");
     let prefix = vb.prefix();
     let module_path = canonical_language_model_module_path(&prefix);
-    let is_excluded = modules_to_not_convert
-        .iter()
-        .any(|module| canonical_language_model_module_path(module) == module_path);
+    let is_excluded = modules_to_not_convert.iter().any(|module| {
+        crate::fp8_config::path_ends_with(
+            &module_path,
+            &canonical_language_model_module_path(module),
+        )
+    });
 
     if is_excluded {
         if has_scale {
