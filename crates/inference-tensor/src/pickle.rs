@@ -973,8 +973,7 @@ impl PthTensors {
 
             // Permute (transpose) the dimensions, e.g. Shape(4, 3, 2) -> Shape(2, 3, 4)
             let dim_indices_reversed: Vec<_> = (0..rank).rev().collect();
-            let tensor = tensor.permute(dim_indices_reversed)?;
-            Ok(Some(tensor))
+            Ok(Some(tensor.permute(dim_indices_reversed)?.contiguous()?))
         } else {
             Ok(Some(tensor))
         }
@@ -1090,6 +1089,16 @@ mod tests {
         let tensors = PthTensors::new(fixture("bare_tensor.pt"), None)?;
         let t = tensors.get("")?.expect("the bare tensor");
         assert_eq!(t.to_vec2::<f32>()?, [[0., 1., 2.], [3., 4., 5.]]);
+        Ok(())
+    }
+
+    // `torch.save(torch.arange(6.0).reshape(3, 2).t())`, as the mT5 checkpoints hold their matrices
+    #[test]
+    fn a_transposed_tensor_reads_contiguous() -> Result<()> {
+        let tensors = PthTensors::new(fixture("transposed_tensor.pt"), None)?;
+        let t = tensors.get("")?.expect("the transposed tensor");
+        assert!(t.is_contiguous());
+        assert_eq!(t.to_vec2::<f32>()?, [[0., 2., 4.], [1., 3., 5.]]);
         Ok(())
     }
 
