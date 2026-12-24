@@ -170,7 +170,7 @@ impl Qwen2VLVisionModel {
             .patch_embed
             .forward(&xs.to_dtype(self.patch_merger.dtype())?)?;
         let angles = self.rotary_pos_emb.angles(grid_thw, xs.device())?;
-        let rotary_pos_emb = Tensor::cat(&[&angles; 2], D::Minus1)?.to_dtype(xs.dtype())?;
+        let rotary_pos_emb = Tensor::cat(&[&angles; 2], D::Minus1)?;
         let attention_mask = block_diagonal_mask(
             &item_cu_seqlens(grid_thw)?,
             xs.dim(0)?,
@@ -267,6 +267,72 @@ mod tests {
             .collect::<HashSet<_>>();
 
         assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_half_precision_tower_keeps_far_columns_apart() -> Result<()> {
+        const FAR_COLUMNS: u32 = 1200;
+        const WIDTH: usize = 16;
+        let cfg = VisionConfig {
+            depth: 1,
+            embed_dim: WIDTH,
+            hidden_size: 4,
+            hidden_act: Activation::QuickGelu,
+            mlp_ratio: 2.0,
+            num_heads: 2,
+            in_channels: 1,
+            patch_size: 1,
+            spatial_merge_size: 1,
+            temporal_patch_size: 2,
+        };
+        let wave = |shape: &[usize], step: f64| {
+            let values =
+                (0..shape.iter().product::<usize>()).map(|i| (i as f64 * step).sin() as f32);
+            Tensor::from_iter(values, &Device::Cpu)?.reshape(shape)
+        };
+        let shapes = [
+            ("patch_embed.proj.weight", vec![WIDTH, 1, 2, 1, 1]),
+            ("blocks.0.norm1.weight", vec![WIDTH]),
+            ("blocks.0.norm1.bias", vec![WIDTH]),
+            ("blocks.0.norm2.weight", vec![WIDTH]),
+            ("blocks.0.norm2.bias", vec![WIDTH]),
+            ("blocks.0.mlp.fc1.weight", vec![2 * WIDTH, WIDTH]),
+            ("blocks.0.mlp.fc1.bias", vec![2 * WIDTH]),
+            ("blocks.0.mlp.fc2.weight", vec![WIDTH, 2 * WIDTH]),
+            ("blocks.0.mlp.fc2.bias", vec![WIDTH]),
+            ("blocks.0.attn.qkv.weight", vec![3 * WIDTH, WIDTH]),
+            ("blocks.0.attn.qkv.bias", vec![3 * WIDTH]),
+            ("blocks.0.attn.proj.weight", vec![WIDTH, WIDTH]),
+            ("blocks.0.attn.proj.bias", vec![WIDTH]),
+            ("merger.ln_q.weight", vec![WIDTH]),
+            ("merger.ln_q.bias", vec![WIDTH]),
+            ("merger.mlp.0.weight", vec![WIDTH, WIDTH]),
+            ("merger.mlp.0.bias", vec![WIDTH]),
+            ("merger.mlp.2.weight", vec![4, WIDTH]),
+            ("merger.mlp.2.bias", vec![4]),
+        ];
+        let encode = |dtype| -> Result<Vec<f32>> {
+            let tensors = shapes
+                .iter()
+                .enumerate()
+                .map(|(i, (name, shape))| Ok((name.to_string(), wave(shape, 1.7 + i as f64)?)))
+                .collect::<Result<HashMap<_, _>>>()?;
+            let vb = inference_quant::ShardedSafeTensors::wrap(tensors, dtype, Device::Cpu);
+            let id = inference_quant::Id::new();
+            let comm = Arc::new(inference_quant::Comm::from_device(id, &Device::Cpu, 0, 1)?);
+            let pixels = wave(&[FAR_COLUMNS as usize, 2], 0.37)?;
+            let grid = Tensor::new(&[[1, 1, FAR_COLUMNS]], &Device::Cpu)?;
+            let features = Qwen2VLVisionModel::new(&cfg, vb, &comm)?.forward(&pixels, &grid)?;
+            features.to_dtype(DType::F32)?.flatten_all()?.to_vec1()
+        };
+        let (half, full) = (encode(DType::BF16)?, encode(DType::F32)?);
+        let largest = full.iter().fold(0f32, |most, x| most.max(x.abs()));
+        let worst = half
+            .iter()
+            .zip(&full)
+            .fold(0f32, |most, (a, b)| most.max((a - b).abs()));
+        assert!(worst < 0.03 * largest, "{worst} of {largest}");
         Ok(())
     }
 }
