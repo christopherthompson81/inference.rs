@@ -79,7 +79,7 @@ enum MoEExpertsBackendImpl {
 struct MappedCpuExperts {
     // gate, up, down; each `[experts, rows, cols]`
     stacks: [inference_quant::MappedBlocks; 3],
-    act: inference_quant::GluActivationType,
+    act: inference_quant::MoeGlu,
 }
 
 impl MappedCpuExperts {
@@ -877,7 +877,7 @@ impl MoEExperts {
         comm: &Arc<inference_quant::Comm>,
         act: Activation,
     ) -> Option<MappedCpuExperts> {
-        let act = backends::glu_activation(act)?;
+        let act = backends::moe_glu(act)?;
         if comm.world_size() > 1
             || inference_quant::get_immediate_isq().is_some()
             || experts_vb.lora_registry().is_some()
@@ -947,7 +947,7 @@ impl MoEExperts {
         act: Activation,
         quantization_config: &Option<QuantizedConfig>,
     ) -> Result<Option<Box<offload::OffloadedExperts>>> {
-        let Some(glu) = backends::glu_activation(act) else {
+        let Some(glu) = backends::moe_glu(act) else {
             return Ok(None);
         };
         if comm.world_size() > 1 {
@@ -1030,7 +1030,7 @@ impl MoEExperts {
         quantization_config: &Option<QuantizedConfig>,
         slots: usize,
         device: &inference_tensor::CudaDevice,
-        glu: inference_quant::GluActivationType,
+        glu: inference_quant::MoeGlu,
     ) -> Result<Option<Box<offload::OffloadedExperts>>> {
         let Some(config) = quantization_config else {
             return Ok(None);

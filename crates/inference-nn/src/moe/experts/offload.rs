@@ -14,9 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use inference_quant::cpu_experts::{CpuExpertProjection, CpuExpertRoute, CpuExperts};
-use inference_quant::{
-    BounceRing, DeviceExpertStack, GluActivationType, HostExpertStack, KernelWeight,
-};
+use inference_quant::{BounceRing, DeviceExpertStack, HostExpertStack, KernelWeight, MoeGlu};
 use inference_tensor::cuda::cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtr, result};
 
 use crate::cuda::mapped::{mapped_buffer, mapped_host, tensor_ptr};
@@ -47,7 +45,7 @@ type Layout = (inference_quant::GgufType, usize, usize);
 /// How a layer's experts activate: a gate projection under a GLU, or none (`down(relu(up(x))^2)`, Nemotron-H's).
 #[derive(Clone, Copy)]
 pub(super) enum OffloadGate {
-    Glu(GluActivationType),
+    Glu(MoeGlu),
     SquaredRelu,
 }
 
@@ -69,6 +67,9 @@ struct Staging {
     ring: Mutex<BounceRing>,
     copy_stream: Arc<CudaStream>,
     buffers: Mutex<[StagingBuffer; 2]>,
+    // how many of `LAYOUTS` and how many experts the stacks have room for
+    layouts: usize,
+    experts: usize,
 }
 
 #[derive(Default)]
@@ -88,8 +89,18 @@ fn staging(
 ) -> Result<Arc<Staging>> {
     let mut all = STAGING.lock().expect("expert staging poisoned");
     let ordinal = device.cuda_stream().context().ordinal();
-    if let Some((_, staging)) = all.iter().find(|(o, _)| *o == ordinal) {
-        return Ok(staging.clone());
+    let mut experts = experts;
+    if let Some(at) = all.iter().position(|(o, _)| *o == ordinal) {
+        let held = &all[at].1;
+        if held.layouts >= layouts.len() && held.experts >= experts {
+            return Ok(held.clone());
+        }
+        // a model loaded since may have larger experts; a prefetch may still be copying into the stacks let go here
+        experts = experts.max(held.experts);
+        held.copy_stream
+            .synchronize()
+            .map_err(inference_tensor::Error::wrap)?;
+        all.swap_remove(at);
     }
     let stack = |p: usize| {
         let layouts = layouts.iter().filter_map(|l| l[p]).collect::<Vec<_>>();
@@ -109,6 +120,8 @@ fn staging(
             .new_stream()
             .map_err(inference_tensor::Error::wrap)?,
         buffers: Mutex::new(Default::default()),
+        layouts: layouts.len(),
+        experts,
     });
     all.push((ordinal, staging.clone()));
     Ok(staging)
@@ -1316,6 +1329,7 @@ pub(super) fn cuda_device(device: &Device) -> Option<&CudaDevice> {
 
 #[cfg(test)]
 mod tests {
+    use inference_quant::GluActivationType;
     use inference_tensor::quantized::{GgmlDType, QTensor};
 
     use super::super::backends::{grouped_with, indexed_mmvq_with};
@@ -1443,7 +1457,13 @@ mod tests {
                         block[at..at + 2].copy_from_slice(&(word | (nibble << 12)).to_le_bytes());
                     }
                 } else {
-                    block[..2].copy_from_slice(&scale.to_le_bytes());
+                    let at = match ty {
+                        inference_quant::GgufType::Tq1_0 | inference_quant::GgufType::Tq2_0 => {
+                            block.len() - 2
+                        }
+                        _ => 0,
+                    };
+                    block[at..at + 2].copy_from_slice(&scale.to_le_bytes());
                 }
             }
         }
@@ -1454,19 +1474,45 @@ mod tests {
     // prompt path and the cached decode path against the CPU expert path, which tests check against dense math
     #[test]
     fn offloaded_32_wide_experts_match_the_cpu_path() -> Result<()> {
+        use inference_quant::GgufType;
+        check_offloaded_against_cpu(
+            [GgufType::Iq3S, GgufType::Iq3S, GgufType::Iq4Nl],
+            640,
+            Activation::Silu,
+            MoeGlu::Act(GluActivationType::Silu),
+        )
+    }
+
+    // Maple's: ternary experts under a clamped SwiGLU, its limit low enough here to reach many values; the second type's
+    // experts are the larger, as a second model's may be
+    #[test]
+    fn offloaded_ternary_experts_match_the_cpu_path() -> Result<()> {
+        use inference_quant::GgufType;
+        const LIMIT: f32 = 0.02;
+        for ty in [GgufType::Tq1_0, GgufType::Tq2_0] {
+            check_offloaded_against_cpu(
+                [ty; 3],
+                2 * HIDDEN,
+                Activation::ClampedSilu(f64::from(LIMIT)),
+                MoeGlu::ClampedSilu { limit: LIMIT },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_offloaded_against_cpu(
+        types: [inference_quant::GgufType; PROJECTIONS],
+        inter: usize,
+        act: Activation,
+        glu: MoeGlu,
+    ) -> Result<()> {
         crate::skip_without_cuda!();
-        const INTER_32: usize = 640;
         let device = Device::new_cuda(0)?;
         let cuda = device.as_cuda_device()?;
-        let types = [
-            inference_quant::GgufType::Iq3S,
-            inference_quant::GgufType::Iq3S,
-            inference_quant::GgufType::Iq4Nl,
-        ];
         let dims = [
-            [EXPERTS, INTER_32, HIDDEN],
-            [EXPERTS, INTER_32, HIDDEN],
-            [EXPERTS, HIDDEN, INTER_32],
+            [EXPERTS, inter, HIDDEN],
+            [EXPERTS, inter, HIDDEN],
+            [EXPERTS, HIDDEN, inter],
         ];
         let bytes = [0, 1, 2].map(|p| {
             random_blocks(
@@ -1482,12 +1528,12 @@ mod tests {
             SLOTS,
             TOPK,
             cuda,
-            OffloadGate::Glu(GluActivationType::Silu),
+            OffloadGate::Glu(glu),
         )?;
         let config = MoEForwardConfig {
             num_experts: EXPERTS,
             num_experts_per_tok: TOPK,
-            act: Activation::Silu,
+            act,
         };
         let projection = |p: usize| inference_quant::cpu_experts::CpuExpertProjection {
             ty: types[p],
@@ -1498,7 +1544,7 @@ mod tests {
         let cpu = inference_quant::cpu_experts::CpuExperts {
             gate: inference_quant::cpu_experts::CpuExpertGate::Glu {
                 gate: projection(0),
-                act: GluActivationType::Silu,
+                act: glu,
             },
             up: projection(1),
             down: projection(2),
@@ -1603,7 +1649,7 @@ mod tests {
             SLOTS,
             TOPK,
             cuda,
-            OffloadGate::Glu(GluActivationType::Silu),
+            OffloadGate::Glu(MoeGlu::Act(GluActivationType::Silu)),
         )?;
         // a prompt's uncached experts (at least EXPERTS - SLOTS) stage in more than one group
         offloaded.staging_experts = 3;
@@ -1698,7 +1744,7 @@ mod tests {
             SLOTS,
             TOPK,
             cuda,
-            OffloadGate::Glu(GluActivationType::Silu),
+            OffloadGate::Glu(MoeGlu::Act(GluActivationType::Silu)),
             Some(ExpertScaleSet {
                 gate: scales[0].clone(),
                 up: scales[1].clone(),
@@ -1798,7 +1844,7 @@ mod tests {
                     SLOTS,
                     TOPK,
                     cuda,
-                    OffloadGate::Glu(GluActivationType::Silu),
+                    OffloadGate::Glu(MoeGlu::Act(GluActivationType::Silu)),
                 )?;
                 let resident = (0..PROJECTIONS)
                     .map(|p| {
@@ -2039,7 +2085,7 @@ mod tests {
             BENCH_EXPERTS,
             BENCH_TOPK,
             cuda,
-            OffloadGate::Glu(GluActivationType::Silu),
+            OffloadGate::Glu(MoeGlu::Act(GluActivationType::Silu)),
         )?;
         let resident = (0..PROJECTIONS)
             .map(|p| {

@@ -1196,7 +1196,7 @@ pub(crate) fn resolve_map_setting(
                 inference_nn::paged_attention::KvCacheLayout::Mla { .. }
             )
         });
-        let chosen = if latent {
+        let chosen = if latent || !sizing.loader.quantizes_cache_on_offload(sizing.config) {
             cache
         } else {
             offload_cache_type(cache, offloadable, asked, || Ok(fits_resident))?

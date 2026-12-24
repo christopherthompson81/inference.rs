@@ -81,6 +81,10 @@ impl IsqModelLoader for MapleLoader {
 }
 
 impl DeviceMappedModelLoader for MapleLoader {
+    // 3-bit K and V take the TQ1_0 GGUF's decode KLD against llama.cpp from 0.10 to 0.25
+    fn quantizes_cache_on_offload(&self, _config: &str) -> bool {
+        false
+    }
     fn non_mapped_size_in_bytes(
         &self,
         config: &str,
