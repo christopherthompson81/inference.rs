@@ -507,6 +507,22 @@ fn kv_bytes_per_token_in(
     (numerator, VALUE_BYTES_DENOMINATOR)
 }
 
+/// What each token of a longer prompt chunk adds to a sliding group's pool for one sequence, as
+/// [`kv_bytes_per_token`] counts; 0 bytes without such a pool.
+pub fn sliding_kv_bytes_per_token(
+    plan: &CachePlan,
+    dtype: DType,
+    device: &Device,
+    config: &dyn ModelConfigLike,
+) -> (usize, usize) {
+    let group = sliding_kv_group(config).filter(|_| crate::perf_flags::sliding_pool_enabled());
+    kv_bytes_per_token_in(plan, dtype, device, config, |idx| {
+        group
+            .as_ref()
+            .is_some_and(|group| group.layers.get(idx).copied().unwrap_or(false))
+    })
+}
+
 fn fit_post_load_cache_budget(
     config: MemoryGpuConfig,
     requested_mb: usize,
