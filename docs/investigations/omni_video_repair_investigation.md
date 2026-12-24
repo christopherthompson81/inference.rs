@@ -335,3 +335,35 @@ positions, with the code of the branch that repairs that model.
 
 Finding: q3's own loss again, not a fault. It falls steadily with the bits, and nearly all of it is K's. Repeats are the same to
 the bit. Perplexity over 192 tokens is too coarse to show any of this.
+
+## Run 19 - 2026-12-24 13:36
+
+Command: every K/V cache measurement in `docs/investigations`, for the types an offloaded model's `auto` cache may take.
+
+Question: which models may keep q3 now that the default is q8?
+
+| Model | On record | Offload default |
+|---|---|---|
+| Qwen3.8-Flash-Next | PPL +0.7% at q3, q4 +1.4%, q8 +0.1%, noise near 1% (qwen4exp Run 35) | q3 |
+| Qwen4 35B | nvfp4, wider than q3: KLD 0.038 on the near-BF16 model (qwen4_nvfp4_kv Run 5); one window's PPL at q3 -0.1%, noise 0.4% (vulkan_qwen4_speed Run 37) | q8 |
+| Inkling 2 Mini | KLD 0.0038, 0.0040 at q8, 0.025 at q3 (inkling2_speed Run 51) | q8 |
+| Nemotron Cascade 3 | KLD 0.036, 0.038 at q8, 0.41 at q3 (nemotron_cascade3 Run 11) | q8 |
+| Ling-mini-2.0 | KLD 0.011 at q8, 0.26 at q3 (Run 18) | q8 |
+| K-EXAONE | greedy text parts after 14 tokens at q3, 119 without (exaone Run 12) | q8 |
+| Maple | KLD 0.10, 0.25 at q3 (its loader) | the model's dtype |
+| Qwen3.6 35B, Nemotron Super and the rest | speed only, or nothing | q8 |
+
+Qwen3.8 27B (no loss at q3) and Qwen3.5 0.8B (+2.6%) are not mixtures of experts, so offload never touches them.
+
+Flash-Next's is the weakest evidence that passes: perplexity over 288 positions. The same measure did not see q3 on Ling-mini
+(6.16 against 6.27, where the KLD is 0.26), nor much of nvfp4 on Qwen4 35B, its sibling. Its KLD should be measured before
+this is called settled. Its loader shares code with Qwen3.5, 3.6 and Qwen4, so the rule asks for hyper-connections and its
+number of layers and experts.
+
+Sizing: the planner, the prompt chunk, the map and the pool all read the cache type from the config the choice is written
+to. Two did not follow it: a cache sized to the model's context kept the unquantized size, and so did the floor of a cache
+beside an expert cache that was asked for. Both are now computed after the choice. `tune` and `doctor` do not plan expert
+offload.
+
+Heads that are not a multiple of 64 wide cannot be quantized; such a model refused to load offloaded under `auto`. It now
+keeps its dtype.

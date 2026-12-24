@@ -1062,6 +1062,48 @@ fn need_sized_default_cache(
     Ok(())
 }
 
+// The type `cfg`'s cache is stored in and, with it, its size: a best-effort cache keeps at least `floor_tokens`, so the
+// recurrent pool's KV floor is what the planner counted rather than a share of the device
+fn settle_offload_cache(
+    cfg: &mut PagedAttentionConfig,
+    experts_leave: bool,
+    floor_tokens: Option<usize>,
+    sizing: &super::isq_flow::AutoDeviceMapSizingInputs<'_>,
+    dtype: DType,
+    devices: &[Device],
+) -> Result<()> {
+    let chosen = offload_cache_type(cfg.cache_type, experts_leave, sizing.loader, sizing.config)?;
+    if chosen != cfg.cache_type {
+        info!(
+            cache = %chosen,
+            "MoE experts leave the GPU; quantizing the KV cache so more of them stay cached \
+             (`--pa-cache-type none` keeps the model's dtype)"
+        );
+        store_cache_as(cfg, chosen, sizing, dtype, &devices[0])?;
+    }
+    if let Some(tokens) = floor_tokens
+        && let crate::MemoryGpuConfig::BestEffortMbAmount {
+            target_mb,
+            min_mb: None,
+        } = cfg.mem_gpu
+    {
+        let probe = ExpertCachePlan {
+            sizing: *sizing,
+            devices,
+            dtype,
+            paged_attn_config: &None,
+        };
+        let floor_mb = probe
+            .kv_bytes(cfg, tokens)?
+            .div_ceil(crate::pipeline::BYTES_PER_MIB);
+        cfg.mem_gpu = crate::MemoryGpuConfig::BestEffortMbAmount {
+            target_mb,
+            min_mb: Some(floor_mb.min(target_mb)),
+        };
+    }
+    Ok(())
+}
+
 // `cfg` with its cache stored as `cache`: one sized to the model's context is sized again
 fn store_cache_as(
     cfg: &mut PagedAttentionConfig,
@@ -1181,7 +1223,7 @@ pub(crate) fn resolve_map_setting(
         });
     };
     let max_kv_tokens = Some(params.max_seq_len() * params.max_batch_size());
-    if let Some(cache) = paged_attn_config.as_ref().map(|cfg| cfg.cache_type) {
+    if paged_attn_config.is_some() {
         let probe = ExpertCachePlan {
             sizing,
             devices: available_devices,
@@ -1213,54 +1255,26 @@ pub(crate) fn resolve_map_setting(
         let requested = probe.requested(params);
         let fits_planned = !offloadable || probe.fits(None, &planned, activations)?;
         let fits_resident = fits_planned || probe.fits(None, &requested, activations)?;
-        let experts_leave = offloadable && (asked || !fits_resident);
-        let chosen = offload_cache_type(cache, experts_leave, sizing.loader, sizing.config)?;
-        if chosen != cache
-            && let Some(cfg) = paged_attn_config.as_mut()
-        {
-            info!(
-                cache = %chosen,
-                "MoE experts leave the GPU; quantizing the KV cache so more of them stay cached \
-                 (`--pa-cache-type none` keeps the model's dtype)"
-            );
-            store_cache_as(cfg, chosen, &sizing, dtype, &available_devices[0])?;
+        if let Some(cfg) = paged_attn_config.as_mut() {
+            // resident only at the requested context
+            let floor_tokens = (!fits_planned && fits_resident)
+                .then(|| requested.max_seq_len() * requested.max_batch_size());
+            let experts_leave = offloadable && (asked || !fits_resident);
+            settle_offload_cache(
+                cfg,
+                experts_leave,
+                floor_tokens,
+                &sizing,
+                dtype,
+                available_devices,
+            )?;
         }
-        let probe = ExpertCachePlan {
-            sizing,
-            devices: available_devices,
-            dtype,
-            paged_attn_config,
-        };
-        // resident only at the requested context: a best-effort cache keeps at least that, so the recurrent pool's
-        // KV floor is what the planner counted rather than a share of the device
-        let floor_bytes = match paged_attn_config.as_ref() {
-            Some(cfg) if !fits_planned && fits_resident => {
-                Some(probe.kv_bytes(cfg, requested.max_seq_len() * requested.max_batch_size())?)
-            }
-            _ => None,
-        };
         // experts leaving the GPU, by the planner or a requested cache: prompts then allocate beyond what is counted
         if (asked || !fits_resident)
             && let Some(cfg) = paged_attn_config.as_mut()
         {
             cfg.base_device_memory_reservation_bytes +=
                 floor_overlap + OFFLOAD_RUNTIME_RESERVE_BYTES;
-        }
-        if let Some(bytes) = floor_bytes
-            && let Some(cfg) = paged_attn_config.as_mut()
-            && let crate::MemoryGpuConfig::BestEffortMbAmount {
-                target_mb,
-                min_mb: None,
-            } = cfg.mem_gpu
-        {
-            cfg.mem_gpu = crate::MemoryGpuConfig::BestEffortMbAmount {
-                target_mb,
-                min_mb: Some(
-                    bytes
-                        .div_ceil(crate::pipeline::BYTES_PER_MIB)
-                        .min(target_mb),
-                ),
-            };
         }
         if let Some(cfg) = paged_attn_config.as_mut()
             && sizes_cache_to_context(asked, fits_resident, cfg.default_memory)
@@ -2045,15 +2059,10 @@ mod tests {
     }
 
     #[cfg(feature = "models-qwen")]
-    #[test]
-    fn a_context_sized_cache_shrinks_with_its_type() -> Result<()> {
-        use crate::{MemoryGpuConfig, PagedCacheType};
-        // 4 layers of K and V, 4 heads of 128, over 40960 tokens
-        const VALUES: usize = 4 * 2 * 4 * 128 * 40960;
-        let config = dense_attention_moe(128);
-        let sizing = super::super::isq_flow::AutoDeviceMapSizingInputs {
+    fn moe_sizing(config: &str) -> super::super::isq_flow::AutoDeviceMapSizingInputs<'_> {
+        super::super::isq_flow::AutoDeviceMapSizingInputs {
             loader: &inference_models_qwen::loaders::Qwen3MoELoader,
-            config: &config,
+            config,
             sizing: super::super::isq_flow::AutoDeviceMapSizing::PreparedWeightSource,
             weight_source: None,
             prepared_weight_source: None,
@@ -2067,7 +2076,52 @@ mod tests {
             embeddings_on_host: false,
             vulkan: false,
             cuda: false,
+        }
+    }
+
+    #[cfg(feature = "models-qwen")]
+    #[test]
+    fn a_caches_floor_is_counted_in_the_type_it_ends_up_with() -> Result<()> {
+        use crate::{MemoryGpuConfig, PagedCacheType};
+        const TOKENS: usize = 8192;
+        // 4 layers of K and V, 4 heads of 128
+        const VALUES: usize = 4 * 2 * 4 * 128 * TOKENS;
+        let config = dense_attention_moe(128);
+        let sizing = moe_sizing(&config);
+        let floor = |experts_leave| -> Result<_> {
+            let room = MemoryGpuConfig::BestEffortMbAmount {
+                target_mb: 4096,
+                min_mb: None,
+            };
+            let mut cfg = PagedAttentionConfig::new(Some(32), room, PagedCacheType::Auto)?;
+            let devices = [Device::Cpu];
+            settle_offload_cache(
+                &mut cfg,
+                experts_leave,
+                Some(TOKENS),
+                &sizing,
+                DType::BF16,
+                &devices,
+            )?;
+            match cfg.mem_gpu {
+                MemoryGpuConfig::BestEffortMbAmount { min_mb, .. } => Ok(min_mb),
+                _ => Ok(None),
+            }
         };
+        let mib = |bytes: usize| Some(bytes.div_ceil(crate::pipeline::BYTES_PER_MIB));
+        assert_eq!(floor(false)?, mib(VALUES * 2));
+        assert_eq!(floor(true)?, mib(VALUES * 17 / 16));
+        Ok(())
+    }
+
+    #[cfg(feature = "models-qwen")]
+    #[test]
+    fn a_context_sized_cache_shrinks_with_its_type() -> Result<()> {
+        use crate::{MemoryGpuConfig, PagedCacheType};
+        // 4 layers of K and V, 4 heads of 128, over 40960 tokens
+        const VALUES: usize = 4 * 2 * 4 * 128 * 40960;
+        let config = dense_attention_moe(128);
+        let sizing = moe_sizing(&config);
         let q8 = PagedCacheType::Quant { k: 8, v: 8 };
         let target = |default_memory| -> Result<_> {
             let asked = MemoryGpuConfig::Utilization(0.9);
