@@ -23,6 +23,7 @@ use crate::{
     media_inputs::{image_processor::ImagePreProcessor, preprocessor_config::PreProcessorConfig},
     model::{EmbeddingModel, IsqModel, NormalLoadingMetadata},
     utils::unvarbuilder::UnVarBuilder,
+    vision::siglip2::Siglip2NaflexModel,
 };
 
 const BLOCKS: &str = "blk";
@@ -112,7 +113,7 @@ impl Config {
 
 /// LFM2-VL's tower, projector and image processor; d1-omni's projector uses the exact GELU and no input norm.
 struct Vision {
-    tower: lfm2_vl::vision::VisionModel,
+    tower: Siglip2NaflexModel,
     projector: lfm2_vl::MultiModalProjector,
     processor: lfm2_vl::inputs_processor::Lfm2VlImageProcessor,
     preprocessor: PreProcessorConfig,
@@ -259,8 +260,8 @@ impl Model {
                     ..Default::default()
                 };
                 Ok(Vision {
-                    tower: lfm2_vl::vision::VisionModel::new(
-                        &vision.tower,
+                    tower: Siglip2NaflexModel::new(
+                        &vision.tower.siglip(),
                         head.pp(VISION_TOWER).pp("vision_model"),
                     )?,
                     projector: lfm2_vl::MultiModalProjector::with_shape(

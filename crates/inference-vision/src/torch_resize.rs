@@ -1,5 +1,5 @@
-//! `torch.nn.functional.interpolate(mode="bicubic", antialias=True, align_corners=False)` on float images, and its
-//! `antialias=False`.
+//! `torch.nn.functional.interpolate(mode="bicubic", antialias=True, align_corners=False)` on float images, its
+//! `mode="bilinear"` and its `antialias=False`.
 
 // the cubic kernel's coefficient on PyTorch's antialiased path (plain bicubic's is -0.75)
 const AA_CUBIC_A: f64 = -0.5;
@@ -19,26 +19,32 @@ fn cubic(a: f64, x: f64) -> f64 {
     }
 }
 
-/// Each output index's (input index, weight) taps for resampling `input` samples to `output` with antialiased bicubic.
-pub fn aa_bicubic_weights(input: usize, output: usize) -> Vec<Vec<(usize, f64)>> {
+// PyTorch's antialiased taps for a kernel that is zero past `support`
+fn aa_weights(input: usize, output: usize, support: f64, kernel: fn(f64) -> f64) -> Taps {
     let scale = input as f64 / output as f64;
-    let (support, inv) = if scale >= 1.0 {
-        (2.0 * scale, 1.0 / scale)
-    } else {
-        (2.0, 1.0)
-    };
+    let stretch = scale.max(1.0);
+    let (support, inv) = (support * stretch, 1.0 / stretch);
     (0..output)
         .map(|i| {
             let center = scale * (i as f64 + 0.5);
             let lo = ((center - support + 0.5) as isize).max(0) as usize;
             let hi = ((center + support + 0.5) as usize).min(input);
             let taps = (lo..hi)
-                .map(|j| (j, cubic(AA_CUBIC_A, (j as f64 - center + 0.5) * inv)))
+                .map(|j| (j, kernel((j as f64 - center + 0.5) * inv)))
                 .collect::<Vec<_>>();
             let total: f64 = taps.iter().map(|t| t.1).sum();
             taps.into_iter().map(|(j, w)| (j, w / total)).collect()
         })
         .collect()
+}
+
+/// Each output index's (input index, weight) taps for resampling `input` samples to `output` with antialiased bicubic.
+pub fn aa_bicubic_weights(input: usize, output: usize) -> Vec<Vec<(usize, f64)>> {
+    aa_weights(input, output, 2.0, |x| cubic(AA_CUBIC_A, x))
+}
+
+fn aa_bilinear_weights(input: usize, output: usize) -> Taps {
+    aa_weights(input, output, 1.0, |x| (1.0 - x.abs()).max(0.0))
 }
 
 fn bicubic_weights(input: usize, output: usize) -> Taps {
@@ -67,6 +73,18 @@ pub fn aa_bicubic_resize_planar(
 ) -> Vec<f32> {
     let cols = aa_bicubic_weights(width, out_width);
     let rows = aa_bicubic_weights(height, out_height);
+    resize_planar(planes, channels, (height, width), &rows, &cols)
+}
+
+/// As [`aa_bicubic_resize_planar`] with the bilinear kernel.
+pub fn aa_bilinear_resize_planar(
+    planes: &[f32],
+    channels: usize,
+    (height, width): (usize, usize),
+    (out_height, out_width): (usize, usize),
+) -> Vec<f32> {
+    let cols = aa_bilinear_weights(width, out_width);
+    let rows = aa_bilinear_weights(height, out_height);
     resize_planar(planes, channels, (height, width), &rows, &cols)
 }
 
@@ -122,13 +140,18 @@ mod tests {
     #[test]
     fn taps_sum_to_one_and_a_same_size_resize_is_the_identity() {
         for (input, output) in [(7, 3), (3, 7), (16, 16), (128, 37)] {
-            let taps = [aa_bicubic_weights, bicubic_weights].map(|weights| weights(input, output));
+            let taps = [aa_bicubic_weights, aa_bilinear_weights, bicubic_weights]
+                .map(|weights| weights(input, output));
             for taps in taps.concat() {
                 assert!((taps.iter().map(|t| t.1).sum::<f64>() - 1.0).abs() < 1e-12);
             }
         }
         let planes = (0..2 * 5 * 6).map(|i| i as f32).collect::<Vec<_>>();
-        for resize in [aa_bicubic_resize_planar, bicubic_resize_planar] {
+        for resize in [
+            aa_bicubic_resize_planar,
+            aa_bilinear_resize_planar,
+            bicubic_resize_planar,
+        ] {
             let same = resize(&planes, 2, (5, 6), (5, 6));
             for (a, b) in same.iter().zip(&planes) {
                 assert!((a - b).abs() < 1e-4, "{a} != {b}");

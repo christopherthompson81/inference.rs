@@ -441,18 +441,39 @@ impl EncoderLayer {
     }
 }
 
-struct Encoder {
+pub(super) struct Encoder {
     layers: Vec<EncoderLayer>,
 }
 
 impl Encoder {
-    fn new(config: &SiglipVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
+    pub(super) fn new(config: &SiglipVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
         let mut layers = Vec::new();
         let vb_l = vb.pp("layers");
         for i in 0..config.num_hidden_layers {
             layers.push(EncoderLayer::new(config.clone(), vb_l.pp(i))?);
         }
         Ok(Self { layers })
+    }
+
+    pub(super) fn forward(&self, xs: &Tensor, attention_mask: &AttentionMask) -> Result<Tensor> {
+        let mut xs = xs.clone();
+        for layer in &self.layers {
+            xs = layer.forward(&xs, attention_mask)?;
+        }
+        Ok(xs)
+    }
+
+    pub(super) fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        let uvb = UnVarBuilder::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let uvb_l = uvb.pp("layers").pp(i);
+
+            uvb_l.pp("layer_norm1").add(&layer.layer_norm_1);
+            uvb_l.pp("layer_norm2").add(&layer.layer_norm_2);
+            uvb_l.pp("mlp").extend(layer.mlp.residual_tensors());
+            uvb_l.pp("self_attn").extend(layer.attn.residual_tensors());
+        }
+        uvb.to_safetensors()
     }
 
     fn forward_all_hidden_states(&self, xs: &Tensor) -> Result<Vec<Tensor>> {
@@ -591,15 +612,7 @@ impl SiglipVisionTransformer {
         uvb.pp("embeddings")
             .extend(self.embeddings.residual_tensors());
 
-        let uvb_enc = uvb.pp("encoder");
-        for (i, layer) in self.encoder.layers.iter().enumerate() {
-            let uvb_l = uvb_enc.pp("layers").pp(i);
-
-            uvb_l.pp("layer_norm1").add(&layer.layer_norm_1);
-            uvb_l.pp("layer_norm2").add(&layer.layer_norm_2);
-            uvb_l.pp("mlp").extend(layer.mlp.residual_tensors());
-            uvb_l.pp("self_attn").extend(layer.attn.residual_tensors());
-        }
+        uvb.pp("encoder").extend(self.encoder.residual_tensors());
 
         uvb.to_safetensors()
     }

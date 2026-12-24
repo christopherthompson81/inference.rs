@@ -4,7 +4,7 @@
 use inference_nn::serde_default_fn;
 use inference_nn::{
     amoe, attention, cuda, decision, decoder, device_map, embedding, gdn, kv_cache, layers,
-    media_inputs, metal, model, moe, ops, paged_attention, speculative, utils,
+    media_inputs, metal, model, moe, ops, paged_attention, speculative, utils, vision,
 };
 
 pub mod blip2_qformer;
