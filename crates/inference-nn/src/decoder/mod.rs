@@ -9,7 +9,7 @@ use inference_quant::{
 };
 use inference_tensor::{
     D, DType, Device, DeviceLocation, Module, Result, Tensor,
-    nn::{LayerNorm, Linear},
+    nn::{LayerNorm, LayerNormConfig, Linear},
 };
 
 use crate::{
@@ -135,7 +135,7 @@ impl Default for RopeKind {
     }
 }
 
-/// The layer and final norms: RMS, Gemma's RMS over `1 + weight`, LayerNorm with a bias, or RMS computed in f32.
+/// The layer and final norms: RMS, Gemma's RMS over `1 + weight`, LayerNorm with or without a bias, or RMS in f32.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NormKind {
     #[default]
@@ -143,10 +143,14 @@ pub enum NormKind {
     Gemma,
     Layer,
     F32Rms,
+    /// A LayerNorm with a weight and no bias (Cohere).
+    LayerNoBias,
     /// A LayerNorm with no weight or bias (OLMo 1).
     LayerNoAffine,
     /// A LayerNorm of each head with that head's own weight and bias, for q and k alone (Chameleon).
     LayerPerHead,
+    /// The same without the bias (Command R+).
+    LayerPerHeadNoBias,
 }
 
 /// A layer's norm names; a sandwich adds post norms (Gemma 2, GLM4), no `pre_ffn` makes it parallel (Phi-2).
@@ -1110,7 +1114,7 @@ impl AttentionBlock {
                     _ => (head_dim, head_dim),
                 };
                 let kind = spec.qk_norm_kind.unwrap_or(spec.norm);
-                if kind == NormKind::LayerPerHead {
+                if let NormKind::LayerPerHead | NormKind::LayerPerHeadNoBias = kind {
                     if world_size > 1 {
                         inference_tensor::bail!(
                             "q/k norms with weights for each head do not split across tensor-parallel ranks"
@@ -1118,7 +1122,7 @@ impl AttentionBlock {
                     }
                     let norm = |names: &[&str], heads: usize| {
                         let vb = mapper.set_device(layer_idx, vb.pp(names[0]), false);
-                        Norm::per_head(heads, head_dim, spec.rms_norm_eps, vb)
+                        Norm::per_head(kind, (heads, head_dim), spec.rms_norm_eps, vb)
                     };
                     return Ok((placement, norm(&q, spec.num_heads)?, norm(&k, spec.num_kv_heads)?));
                 }
@@ -1525,7 +1529,7 @@ pub enum Norm {
         bare: LayerNorm,
         // `(heads, 1, head_dim)`
         weight: Tensor,
-        bias: Tensor,
+        bias: Option<Tensor>,
     },
 }
 
@@ -1535,23 +1539,39 @@ impl Norm {
             NormKind::Rms => Self::Rms(RmsNorm::new(size, eps, vb)?),
             NormKind::Gemma => Self::Gemma(GemmaRmsNorm::new(size, eps, vb)?),
             NormKind::Layer => Self::Layer(layer_norm(size, eps, vb)?),
+            NormKind::LayerNoBias => {
+                let config = LayerNormConfig {
+                    affine: false,
+                    ..eps.into()
+                };
+                Self::Layer(layer_norm(size, config, vb)?)
+            }
             NormKind::F32Rms => Self::F32Rms(F32RmsNorm::new(size, eps, vb)?),
             NormKind::LayerNoAffine => Self::Bare(LayerNorm::new(
                 Tensor::ones(size, vb.dtype(), vb.device())?,
                 Tensor::zeros(size, vb.dtype(), vb.device())?,
                 eps,
             )),
-            NormKind::LayerPerHead => {
+            NormKind::LayerPerHead | NormKind::LayerPerHeadNoBias => {
                 inference_tensor::bail!("only q and k have heads to norm apart")
             }
         })
     }
 
     /// Over `(batch, heads, tokens, head_dim)`.
-    fn per_head(heads: usize, head_dim: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
+    fn per_head(
+        kind: NormKind,
+        (heads, head_dim): (usize, usize),
+        eps: f64,
+        vb: ShardedVarBuilder,
+    ) -> Result<Self> {
+        let stored = |name| vb.get((heads, head_dim), name)?.unsqueeze(1);
         Ok(Self::PerHead {
-            weight: vb.get((heads, head_dim), "weight")?.unsqueeze(1)?,
-            bias: vb.get((heads, head_dim), "bias")?.unsqueeze(1)?,
+            weight: stored("weight")?,
+            bias: match kind {
+                NormKind::LayerPerHeadNoBias => None,
+                _ => Some(stored("bias")?),
+            },
             bare: LayerNorm::new(
                 Tensor::ones(head_dim, vb.dtype(), vb.device())?,
                 Tensor::zeros(head_dim, vb.dtype(), vb.device())?,
@@ -1562,10 +1582,13 @@ impl Norm {
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
-            Self::PerHead { bare, weight, bias } => bare
-                .forward(&xs.contiguous()?)?
-                .broadcast_mul(weight)?
-                .broadcast_add(bias),
+            Self::PerHead { bare, weight, bias } => {
+                let scaled = bare.forward(&xs.contiguous()?)?.broadcast_mul(weight)?;
+                match bias {
+                    Some(bias) => scaled.broadcast_add(bias),
+                    None => Ok(scaled),
+                }
+            }
             Self::Rms(norm) => norm.forward(xs),
             Self::Gemma(norm) => norm.forward(xs),
             Self::Layer(norm) | Self::Bare(norm) => norm.forward(xs),
@@ -1648,8 +1671,10 @@ impl Norm {
             Self::Bare(_) => {}
             Self::Split(_) => unreachable!("each part goes under its own name"),
             Self::PerHead { weight, bias, .. } => {
-                for (name, tensor) in [("weight", weight), ("bias", bias)] {
-                    uvb.add_tensor(name, tensor.squeeze(1).expect("one row a head"));
+                for (name, tensor) in [("weight", Some(weight)), ("bias", bias.as_ref())] {
+                    if let Some(tensor) = tensor {
+                        uvb.add_tensor(name, tensor.squeeze(1).expect("one row a head"));
+                    }
                 }
             }
         }
@@ -3108,7 +3133,7 @@ mod tests {
             ),
         ]);
         let vb = inference_quant::ShardedSafeTensors::wrap(tensors, DType::F32, device.clone());
-        let norm = Norm::per_head(2, 2, 0., vb)?;
+        let norm = Norm::per_head(NormKind::LayerPerHead, (2, 2), 0., vb)?;
         // two heads of one token, normed to (-1, 1) and (1, -1)
         let xs = Tensor::new(&[[[[1f32, 3.]], [[8., 4.]]]], &device)?;
         let out = norm.forward(&xs)?.flatten_all()?.to_vec1::<f32>()?;

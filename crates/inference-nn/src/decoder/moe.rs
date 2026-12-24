@@ -31,6 +31,8 @@ const SPARSE_MIXER_EXPERTS: usize = 2;
 pub enum MoeRouting {
     /// Softmax over the router logits, then the top `k`, renormalized to sum to one when asked.
     TopK { k: usize, renormalize: bool },
+    /// The top `k` of the router's logits, weighed by their sigmoids, renormalized to sum to one when asked (Cohere2 MoE).
+    SigmoidTopK { k: usize, renormalize: bool },
     /// Phi-3.5-MoE's sparsemixer: the top two experts, each weighed by a softmax masked at the jitter threshold.
     SparseMixer { jitter_eps: f64 },
     /// ERNIE 4.5: the router and a per-expert selection bias (`moe_statics.e_score_correction_bias`) in f32; the top
@@ -69,6 +71,7 @@ impl MoeRouting {
     fn experts_per_token(self) -> usize {
         match self {
             Self::TopK { k, .. }
+            | Self::SigmoidTopK { k, .. }
             | Self::BiasedTopK { k, .. }
             | Self::SigmoidBiasedTopK { k, .. } => k,
             Self::SparseMixer { .. } => SPARSE_MIXER_EXPERTS,
@@ -102,6 +105,8 @@ pub struct SharedExpertSpec {
     pub name: &'static str,
     /// Scaled by `sigmoid(shared_expert_gate(x))`, as Qwen2-MoE's is.
     pub gated: bool,
+    /// The layer gives the mean of the routed and shared outputs rather than their sum (Command A Plus).
+    pub averaged: bool,
 }
 
 enum Router {
@@ -130,6 +135,7 @@ pub struct SparseMoe {
 struct SharedExpert {
     mlp: layers::Mlp,
     name: &'static str,
+    averaged: bool,
     gate: Option<(Linear, Option<Arc<LoraSiteHandle>>)>,
 }
 
@@ -246,6 +252,7 @@ impl SparseMoe {
                         load.comm,
                     )?,
                     name: shared.name,
+                    averaged: shared.averaged,
                     gate,
                 }))
             })
@@ -280,12 +287,16 @@ impl SparseMoe {
             inference_tensor::Result::Ok(logits)
         })?;
         let (weights, experts) = match self.routing {
-            MoeRouting::TopK { k, renormalize } => {
+            MoeRouting::TopK { k, renormalize } | MoeRouting::SigmoidTopK { k, renormalize } => {
+                let score_function = match self.routing {
+                    MoeRouting::SigmoidTopK { .. } => MoeRouterScoreFunction::Sigmoid,
+                    _ => MoeRouterScoreFunction::Softmax,
+                };
                 let topk = crate::ops::moe_router_topk(
                     &logits,
                     MoeRouterTopKConfig {
                         top_k: k,
-                        score_function: MoeRouterScoreFunction::Softmax,
+                        score_function,
                         selected_weight: MoeRouterSelectedWeight::Score,
                         renormalize,
                         norm_min: 0.0,
@@ -362,10 +373,14 @@ impl SparseMoe {
                 .forward_overlapping(xs, weights, &experts, &mut || {
                     shared_expert.forward(xs, &xs_flat)
                 })?;
-        routed
+        let routed = routed
             .reshape((b_size, seq_len, hidden))?
-            .to_dtype(xs.dtype())?
-            + shared
+            .to_dtype(xs.dtype())?;
+        let sum = (routed + shared)?;
+        match shared_expert.averaged {
+            true => sum / 2.,
+            false => Ok(sum),
+        }
     }
 
     pub(super) fn name(&self) -> &'static str {

@@ -134,6 +134,7 @@ impl Config {
                     intermediate_size: self.shared_expert_intermediate_size,
                     name: SHARED_EXPERT,
                     gated: true,
+                    averaged: false,
                 }),
             }),
             ..Default::default()

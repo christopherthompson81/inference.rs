@@ -90,6 +90,7 @@ impl Config {
                 intermediate_size: self.moe_intermediate_size * self.num_shared_experts,
                 name: SHARED_EXPERTS,
                 gated: false,
+                averaged: false,
             }),
         });
         if self.mtp {
