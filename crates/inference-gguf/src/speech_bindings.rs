@@ -1,15 +1,9 @@
-//! GGUF architecture constants and passthrough bindings for #591 speech models:
-//! Pocket TTS (`pockettts`) and WavTokenizer decoder (`wavtokenizer-dec`).
+//! The GGUF architecture and passthrough bindings of the WavTokenizer decoder (`wavtokenizer-dec`).
 
 use anyhow::Result;
 use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding};
 
-pub const POCKET_TTS_GGUF_ARCH: &str = "pockettts";
 pub const WAVTOKENIZER_DEC_GGUF_ARCH: &str = "wavtokenizer-dec";
-
-pub fn is_pocket_tts_gguf_arch(arch: &str) -> bool {
-    arch.eq_ignore_ascii_case(POCKET_TTS_GGUF_ARCH)
-}
 
 pub fn is_wavtokenizer_dec_gguf_arch(arch: &str) -> bool {
     arch.eq_ignore_ascii_case(WAVTOKENIZER_DEC_GGUF_ARCH)
@@ -28,10 +22,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_speech_591_gguf_architectures() {
-        assert!(is_pocket_tts_gguf_arch("pockettts"));
-        assert!(is_pocket_tts_gguf_arch("PocketTTS"));
-        assert!(!is_pocket_tts_gguf_arch("llama"));
+    fn the_wavtokenizer_decoder_is_told_by_its_architecture() {
         assert!(is_wavtokenizer_dec_gguf_arch("wavtokenizer-dec"));
         assert!(!is_wavtokenizer_dec_gguf_arch("wavtokenizer"));
     }

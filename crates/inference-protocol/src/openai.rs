@@ -2221,27 +2221,29 @@ pub struct SpeechGenerationRequest {
     #[serde(default)]
     #[schema(example = "af_heart")]
     pub voice: Option<String>,
-    /// How to speak: tone, emotion, pace (Qwen3-TTS 1.7B); a VoiceDesign model reads the voice itself from it.
+    /// How to speak: tone, emotion, pace (Qwen3-TTS 1.7B); a VoiceDesign model reads the voice itself from it, and
+    /// OmniVoice reads it as tags (`female, low pitch, british accent`).
     /// Other models ignore it.
     #[serde(default)]
     pub instructions: Option<String>,
-    /// The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS). Unset, the model picks it.
+    /// The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice). Unset, the model picks it.
     #[serde(default)]
     pub language: Option<String>,
-    /// A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base).
+    /// A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,
+    /// OmniVoice).
     #[serde(default)]
     pub reference_audio: Option<String>,
     /// What `reference_audio` says. With it the model continues the clip, which copies the voice most closely;
-    /// without it the model takes the voice alone.
+    /// without it the model takes the voice alone. OmniVoice needs it.
     #[serde(default)]
     pub reference_text: Option<String>,
-    /// Speaking rate, 1.0 being the model's own (Kokoro). Dia ignores it.
+    /// Speaking rate, 1.0 being the model's own (Kokoro, OmniVoice). Other models ignore it.
     #[serde(default)]
     pub speed: Option<f32>,
     /// The model's own phoneme string, spoken in place of `input` (Kokoro; without it, `input` is phonemized).
     #[serde(default)]
     pub phonemes: Option<String>,
-    /// Seeds the model's sampling noise, so a request repeats exactly (Kokoro).
+    /// Seeds the model's sampling noise, so a request repeats exactly.
     #[serde(default)]
     pub seed: Option<u64>,
     /// The desired audio format for the generated speech: `wav` or `pcm`, `wav` when unset (OpenAI's default, `mp3`,

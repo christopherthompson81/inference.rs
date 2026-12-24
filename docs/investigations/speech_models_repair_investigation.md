@@ -1,0 +1,165 @@
+# Speech model repair: OmniVoice, Pocket TTS, Chatterbox, WavTokenizer with OuteTTS
+
+The four were merged against synthetic tests alone. Question for each: does it speak from its published checkpoint, and
+does it speak what the authors' code speaks?
+
+## Run 1 - 2026-12-23 16:55
+
+Question: what do the published checkpoints hold, and what does our code read?
+
+Command: safetensors headers fetched by range (`k2-fsa/OmniVoice`, `kyutai/pocket-tts-without-voice-cloning`), the
+authors' code at its current head, transformers 5.19's `HiggsAudioV2TokenizerModel`.
+
+Finding (OmniVoice):
+
+- `audio_embeddings.weight` and `audio_heads.weight` are one `[8200, 1024]` table each; ours asked for eight of each.
+  Config keys are `num_audio_codebook` and `rope_parameters.rope_theta`; ours read others.
+- Text was fed as raw bytes. The reference tokenizes with the Qwen2 tokenizer, the style tags apart from the text and
+  every nonverbal tag alone.
+- Guidance: reference `log_softmax(c + g (c - u))`, ours `u + g (c - u)`, one step of guidance weaker. Schedule: shifted
+  linear time in the reference, a power law here. No penalty for the finer codebooks here. The unguided pass is the
+  target frames alone; ours put a text id before them.
+- The codec's weights are a second file in `audio_tokenizer/` that the loader never fetched, and ours had no HuBERT, no
+  semantic encoder and no DAC encoder, so a clip could not be read either.
+- The duration estimator's weights were invented.
+
+Implication: nothing of the module but the Qwen3 shape is worth keeping. Rewrite over `DecoderStack`, with Dia's DAC
+decoder generalized to transformers' names.
+
+Finding (Pocket TTS): the repo with the voice cloning weights is gated and the token here has not accepted its terms.
+The ungated one has the same model without the speaker encoder's projection, plus voices already encoded.
+
+Implication: cloning from a clip can only be checked on a tiny checkpoint.
+
+## Run 2 - 2026-12-23 18:01
+
+Question: does the rewritten OmniVoice match its authors' code on a tiny checkpoint, part by part?
+
+Command: `scripts/omnivoice_tiny_reference.py --package <checkout>`, then
+`scripts/local_ci.sh --tests --cuda --filter='test(/^omnivoice_tiny::/)'`.
+
+Finding:
+
+- The first run was wrong by 0.2 of a log-probability. Layer by layer against a replica of the forward pass: the inputs to
+  layer 0 were equal, what its attention gave was not. `DecoderStack`'s attention chose whether to swap heads and tokens
+  back by whether there was a mask, not by whether there was more than one token, so a pass with no mask over many tokens
+  scrambled the heads. Only `forward_bidirectional` makes such a pass: OmniVoice, and the masked diffusion models
+  on the shared stack (Dream, LLaDA-MoE, RND1; LLaDA has its own attention). Their tiny tests only run a forward pass, and
+  passed before and after.
+- After it: log-probabilities within 5e-7 (CPU) and 6e-5 (CUDA) of the largest, the codec within 6e-7, speech within 7e-5.
+- Codes: equal on the CPU but for the long text, 0.4% of whose codes differ. The reference's own margins, printed for every
+  code it commits, explain it. In the first piece the one code that differs (codebook 3, frame 242) was chosen by 2.4e-6
+  over the code ours took (634, 923). The other two pieces are read after the first, so their scores move too: they differ
+  first where the reference's margins are smallest (736 over 699 by 5e-4, 815 over 574 by 1e-5, 736 over 482 by 4e-5), and
+  a code committed early changes others in its frame. CUDA adds 830 over 881 by 2.5e-5 in the first text and 877 over 970
+  by 9.5e-5 in the long one.
+- Mistakes tried in the reference change 19% to 100% of the codes, ids or samples; the test allows 2%.
+
+Implication: near ties, not a fault. On to the published weights.
+
+## Run 3 - 2026-12-23 18:22
+
+Question: does the published OmniVoice say what its authors' code says, and does its default sampling speak clearly?
+
+Commands: `scripts/omnivoice_tiny_reference.py --package <checkout> --published <checkpoint> --clip <wav> <text>`;
+`INFERENCE_TEST_OMNIVOICE=<checkpoint> scripts/local_ci.sh --tests --cuda --filter='test(/^speech_published::/)'`;
+`inference serve` with `/v1/audio/speech`, transcribed back by `inference serve -m nvidia/parakeet-tdt-0.6b-v3`.
+
+Finding, six utterances (short, numbers with a voice design, German, Chinese, 340 characters in three pieces, cloned), F32,
+32 passes, the same noise:
+
+- CPU: four of the five short ones have every code equal, the fifth 98%. Decoded from the reference's codes, the largest
+  difference of a sample is 1e-3 of the largest (2e-3 for the long one). The clip's codes: 98.3% equal; the authors' code
+  gives itself 98.5% between CPU and CUDA.
+- CUDA: every code equal in one, 3% to 22% differ in the other short ones, up to 81% in the long one. Not a fault of the
+  port: with its attention in f16, as our CUDA kernel's is, the authors' code differs from its own F32 run by the same parts
+  (0, 21%, 27%, 0, 3%, and 32% to 79% in the long one). Each pass picks the codes the next one reads, so a rounding grows.
+  The test holds one pass of the CUDA run to the CPU's instead of the codes.
+- Default sampling, BF16 on CUDA: English, numbers, French, German, a cloned voice and 31 s of speech in three pieces all
+  transcribe back word for word (numbers as words). "Hello there." with no language or voice was noise or silence for
+  every seed; so it is in the authors' code (4 seeds, F32 and F16: never the words), while "Good morning." works in 6 of 8.
+  With a voice design it is right for 3 of 3 seeds.
+- Speed (dev profile): RTF 0.09 to 0.16 on an RTX 3090 (cloning 0.27, a short clip), 10.6 on a desktop CPU (30 cloning).
+
+Implication: OmniVoice is listed. An utterance of only silence is an error, not an empty file.
+
+## Run 4 - 2026-12-23 18:41
+
+Question: does the attention fix of Run 2 leave every other model alone?
+
+Command: `scripts/local_ci.sh --tests --cuda` over the speech, decoder, drafter and Gemma tests.
+
+Finding: no. The fix swapped heads and tokens back for every pass of more than one token, and
+`gemma3_tiny::gemma3_paged_prompt_past_the_window_matches_the_non_paged_one` failed on CUDA, each time by the same amount
+(log-probabilities off by up to 0.013). The paged cache already gives its output tokens first when there is no mask, which
+is what a later piece of a long prompt has, so that prompt was swapped twice.
+
+Implication: the swap belongs to the pass with neither a mask nor a cache, the only one that lacked it. Moved there; the
+old condition is back for all others.
+
+Rerun after moving it: 964 tests pass on the CPU and 1011 in the CUDA suite (every decoder, drafter, paged-cache and speech
+test), the Gemma one among them.
+
+## Run 5 - 2026-12-23 18:57
+
+Question: does the rewritten Pocket TTS match its authors' code on tiny checkpoints of two releases, part by part?
+
+Command: `scripts/pocket_tts_tiny_reference.py --package <checkout>`, then
+`scripts/local_ci.sh --tests --cuda --filter='test(/^pocket_tts_tiny::/)'`.
+
+Finding:
+
+- The old module took a count of frames and never saw the text; it neither fed a frame back nor drew noise, and its codec
+  was one transposed convolution. Nothing of it was kept. The Mimi codec is now one module that Qwen3-TTS runs on too;
+  Qwen3-TTS's own goldens hold unchanged.
+- First run: the second sentence of a text was wrong by 1.0 while the first was right to 1e-6. The authors' code draws a
+  frame's noise before it checks for the end, so each sentence uses one draw more than it has frames.
+- The latents were off by 0.08 with the default f16 key/value cache on the CPU and by 1e-5 with an f32 one. The tests use
+  the f32 cache; the engine keeps the default.
+- After both: CPU latents within 1.8e-4, samples within 6.3e-4, the cloned voice's state within 2.5e-6, the codec within
+  5e-6. CUDA: codec 5e-6, the clip 1.5e-4, the first frames within 5e-3; over a whole sentence of the tiny model the f16
+  attention grows to 0.04, since each frame is fed back. Mistakes tried in the reference change 0.2 to 1.5.
+
+Implication: on CUDA the tests hold the codec, the clip and each sentence's opening, on the CPU everything.
+
+## Run 6 - 2026-12-23 19:11
+
+Question: do the published checkpoints speak as their authors' code does?
+
+Command: `scripts/pocket_tts_tiny_reference.py --package <checkout> --published <folder>`;
+`INFERENCE_TEST_POCKET_TTS=<folder> scripts/local_ci.sh --tests --cuda --filter='test(pocket_tts_speaks)'`.
+
+Finding, the largest difference over the largest value, same noise:
+
+| text | CPU latents | CPU samples | CUDA opening | CUDA latents |
+|---|---|---|---|---|
+| english, short | 3.7e-6 | 1.9e-5 | 3.3e-4 | 3.3e-4 |
+| english, numbers and punctuation | 1.5e-5 | 6.6e-5 | 3.5e-4 | 5.1e-3 |
+| english, long, 4 chunks | 6.2e-4 | 7.7e-3 | see below | see below |
+| english_2m_2026-10 | 5.2e-6 | 6.5e-5 | 8.6e-4 | 9.6e-4 |
+| french | 1.5e-3 | 8.3e-3 | 1.5e-3 | 0.14 |
+
+The CPU has every count of frames right. On CUDA the third chunk of the long text ends one frame early (115, not 116), and
+the last then takes other draws. With its attention in f16 the authors' code drifts from its own f32 run as far: 0.12 to
+0.20 in the last three chunks of the long text (samples by 1.2), 0.03 in the French one (samples by 0.87).
+
+Implication: rounding, as with OmniVoice. The CUDA test stops at a chunk of another length.
+
+## Run 7 - 2026-12-23 19:19
+
+Question: does default sampling speak clearly in each language and size, and how fast?
+
+Command: `inference serve -m <folder>` with `/v1/audio/speech`, transcribed by `inference serve -m nvidia/parakeet-tdt-0.6b-v3`.
+
+Finding:
+
+- English, numbers, 28 s of speech, French: word for word on the CPU and CUDA but for one word on CUDA ("year" for "or").
+  One sentence each of German, Italian, Portuguese, Spanish and Dutch is right too (one Dutch word heard as a
+  homophone), and of french_24l, english_2026-01 and the 18m, 7m and 2m sizes, both heads.
+- `english_drifting_26-09` cannot be loaded: the repository has no tokenizer for it.
+- Speed (dev profile): RTF 0.055 to 0.08 on an RTX 3090 and 0.26 on a desktop CPU for english; 0.04 on both for
+  english_2m_2026-10. The first CPU timing gave 1.2 to 4: other builds were running.
+- Cloning from a clip is checked on the tiny checkpoint alone: the ungated repository has no voice encoder and rejects a
+  clip, and the gated one's terms were not accepted here.
+
+Implication: Pocket TTS is listed. Chatterbox and WavTokenizer with OuteTTS are not started; both stay unlisted.

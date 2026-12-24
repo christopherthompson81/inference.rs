@@ -2,6 +2,8 @@
 extend-exclude = [
     ".git/",
     "calibration_data/",
+    # ISO 639 codes and language names
+    "crates/inference-models-speech/src/omnivoice/languages.tsv",
     "**/third_party/",
     # FlashAttention-3 sources copied unchanged (see crates/inference-flash-attn-v3/third_party/README.md)
     "crates/inference-flash-attn-v3/hkernel/",

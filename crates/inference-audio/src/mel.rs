@@ -83,6 +83,105 @@ pub fn resample(
     ))
 }
 
+// torchaudio's defaults: zero crossings each side, and the cutoff as a part of the lower Nyquist
+const HANN_LOWPASS_WIDTH: f64 = 6.0;
+const HANN_ROLLOFF: f64 = 0.99;
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// `torchaudio.functional.resample` at its defaults (a short Hann-windowed sinc), for a model whose own code resamples so.
+pub fn resample_hann(samples: &[f32], from_rate: u32, to_rate: u32) -> std::borrow::Cow<'_, [f32]> {
+    if from_rate == to_rate {
+        return std::borrow::Cow::Borrowed(samples);
+    }
+    let (from, to) = (from_rate as usize, to_rate as usize);
+    let common = gcd(from, to);
+    let (from, to) = (from / common, to / common);
+    let cutoff = from.min(to) as f64 * HANN_ROLLOFF;
+    let width = (HANN_LOWPASS_WIDTH * from as f64 / cutoff).ceil() as usize;
+    let taps = 2 * width + from;
+    // one filter per output phase, over the taps around an input step of `from` samples
+    let filters = (0..to)
+        .map(|phase| {
+            (0..taps)
+                .map(|i| {
+                    let t = (i as f64 - width as f64) / from as f64 - phase as f64 / to as f64;
+                    let t = (t * cutoff).clamp(-HANN_LOWPASS_WIDTH, HANN_LOWPASS_WIDTH);
+                    let window = (t * std::f64::consts::PI / HANN_LOWPASS_WIDTH / 2.0)
+                        .cos()
+                        .powi(2);
+                    let sinc = if t == 0.0 {
+                        1.0
+                    } else {
+                        (t * std::f64::consts::PI).sin() / (t * std::f64::consts::PI)
+                    };
+                    (sinc * window * cutoff / from as f64) as f32
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let len = (samples.len() * to).div_ceil(from);
+    let at = |i: usize| {
+        let start = (i / to) * from;
+        let filter = &filters[i % to];
+        let first = width.saturating_sub(start);
+        let last = taps.min(samples.len() + width - start);
+        (first..last)
+            .map(|tap| filter[tap] * samples[start + tap - width])
+            .sum::<f32>()
+    };
+    std::borrow::Cow::Owned((0..len).map(at).collect())
+}
+
+// scipy's `resample_poly` defaults: a Kaiser window of this shape over ten zero crossings each side
+const POLY_BETA: f64 = 5.0;
+const POLY_CROSSINGS: usize = 10;
+
+// the zeroth modified Bessel function of the first kind
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term, mut n) = (1.0, 1.0, 1.0);
+    while term > sum * f64::EPSILON {
+        term *= (x / 2.0 / n).powi(2);
+        sum += term;
+        n += 1.0;
+    }
+    sum
+}
+
+/// `scipy.signal.resample_poly` at its defaults (a Kaiser-windowed sinc), for a model whose own code resamples so.
+pub fn resample_poly(samples: &[f32], from_rate: u32, to_rate: u32) -> std::borrow::Cow<'_, [f32]> {
+    if from_rate == to_rate {
+        return std::borrow::Cow::Borrowed(samples);
+    }
+    let (down, up) = (from_rate as usize, to_rate as usize);
+    let common = gcd(down, up);
+    let (down, up) = (down / common, up / common);
+    let slower = down.max(up) as f64;
+    let half = POLY_CROSSINGS * down.max(up);
+    let mut filter = (0..=2 * half)
+        .map(|i| {
+            let at = i as f64 - half as f64;
+            let angle = at / slower * std::f64::consts::PI;
+            let sinc = if at == 0.0 { 1.0 } else { angle.sin() / angle };
+            sinc * bessel_i0(POLY_BETA * (1.0 - (at / half as f64).powi(2)).max(0.0).sqrt())
+        })
+        .collect::<Vec<_>>();
+    let gain = up as f64 / filter.iter().sum::<f64>();
+    filter.iter_mut().for_each(|x| *x *= gain);
+    let len = (samples.len() * up).div_ceil(down);
+    let at = |i: usize| {
+        let center = i * down + half;
+        let first = center.saturating_sub(2 * half).div_ceil(up);
+        let last = (center / up + 1).min(samples.len());
+        (first..last)
+            .map(|k| filter[center - k * up] * f64::from(samples[k]))
+            .sum::<f64>() as f32
+    };
+    std::borrow::Cow::Owned((0..len).map(at).collect())
+}
+
 /// [`resample`] over audio that arrives in pieces: rubato's sinc resampler fed fixed chunks, its state carried
 /// across pushes, so a stream at another rate reaches a model at its own.
 pub struct StreamResampler {

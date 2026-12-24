@@ -1209,14 +1209,22 @@ impl AttentionBlock {
             None if self.alibi.is_some() => {
                 inference_tensor::bail!("ALiBi attends only over a K/V cache")
             }
-            None => Sdpa.run_attention(
-                &q,
-                &k,
-                &v,
-                attention_mask,
-                Some(flash.unwrap_or(ctx.flash_params())),
-                &self.sdpa_params,
-            )?,
+            None => {
+                let output = Sdpa.run_attention(
+                    &q,
+                    &k,
+                    &v,
+                    attention_mask,
+                    Some(flash.unwrap_or(ctx.flash_params())),
+                    &self.sdpa_params,
+                )?;
+                // without a mask the output is read as the paged cache gives it, tokens before heads
+                if matches!(attention_mask, AttentionMask::None) {
+                    output.transpose(1, 2)?
+                } else {
+                    output
+                }
+            }
         };
         let attn_output = if !matches!(attention_mask, AttentionMask::None) {
             attn_output.transpose(1, 2)?.reshape((b_sz, q_len, ()))?
@@ -2014,6 +2022,23 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
         self.forward(xs, &masks, Some(cache), &mut ctx)
     }
 
+    /// The normed hidden states of `xs` `(batch, tokens, hidden)` where every token reads every other, with no cache.
+    pub fn forward_bidirectional(&self, xs: Tensor) -> Result<Tensor> {
+        let (b_sz, seq_len, _) = xs.dims3()?;
+        let offsets = vec![0usize; b_sz];
+        let context_lens = vec![(0usize, seq_len); b_sz];
+        let position_ids = vec![seq_len; b_sz];
+        let flash = FlashParams::empty(false);
+        let masks = LayerMasks::new(
+            Some(DeviceMappedMask::new(AttentionMask::None, &*self.mapper)?),
+            None,
+            Some(flash.clone()),
+        );
+        let mut ctx =
+            ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash);
+        self.forward(xs, &masks, None, &mut ctx)
+    }
+
     /// The normed hidden states; `cache` is `None` for an encoder pass over the call's tokens alone.
     pub fn forward(
         &self,
@@ -2520,25 +2545,10 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
 
     /// Bidirectional uncached full-sequence logits `[bs, seq_len, vocab]` for masked-diffusion denoising.
     pub fn forward_bidirectional(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let xs = self.stack.embed(input_ids)?;
-        let (b_sz, seq_len) = input_ids.dims2()?;
-        let offsets = vec![0usize; b_sz];
-        let context_lens = vec![(0usize, seq_len); b_sz];
-        let position_ids = vec![seq_len; b_sz];
-        let flash = FlashParams::empty(false);
-        let masks = LayerMasks::new(
-            Some(DeviceMappedMask::new(
-                AttentionMask::None,
-                &*self.stack.mapper,
-            )?),
-            None,
-            Some(flash.clone()),
-        );
-        let mut ctx =
-            ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash);
-        let hidden = self.stack.forward(xs, &masks, None, &mut ctx)?;
-        let logits = self.lm_head.forward(&hidden)?;
-        self.finish_logits(logits)
+        let hidden = self
+            .stack
+            .forward_bidirectional(self.stack.embed(input_ids)?)?;
+        self.finish_logits(self.lm_head.forward(&hidden)?)
     }
 
     /// The tensors ISQ leaves alone, under `uvb_m`, the stack's prefix.

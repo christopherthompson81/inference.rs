@@ -1,11 +1,11 @@
 ---
 title: Speech models
-description: Parakeet, Whisper, Cohere Transcribe, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro and Qwen3-TTS (with voice cloning) for text-to-speech.
+description: Parakeet, Whisper, Cohere Transcribe, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Qwen3-TTS and OmniVoice (the last two with voice cloning) for text-to-speech.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-inference.rs supports sixteen speech-related model families:
+inference.rs supports these speech-related model families:
 
 - **Parakeet**: NVIDIA's FastConformer speech recognisers (CTC, RNN-T and TDT heads), and the cache-aware
   Nemotron streaming ASR, served via `/v1/audio/transcriptions` with word and segment timestamps.
@@ -43,12 +43,16 @@ inference.rs supports sixteen speech-related model families:
   `/v1/chat/completions`.
 - **Dia**: dedicated text-to-speech model served via `/v1/audio/speech`.
 - **Kokoro**: an 82M-parameter text-to-speech model with preset voices, also served via `/v1/audio/speech`.
+- **Pocket TTS**: Kyutai's small text-to-speech model with preset voices in seven languages, faster than real time on a
+  CPU, also served via `/v1/audio/speech`.
 - **Qwen3-TTS** (12 Hz, 0.6B and 1.7B): multilingual text-to-speech with preset voices (CustomVoice), a voice
   described in words (VoiceDesign) or a voice cloned from a clip (Base), from the release or llama.cpp's GGUFs, also
   served via `/v1/audio/speech`.
+- **OmniVoice**: text-to-speech in over 600 languages, in a voice described by a few tags or cloned from a clip, also
+  served via `/v1/audio/speech` (noncommercial licence).
 
 VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime are classified as multimodal models because audio is an input modality. Parakeet,
-Whisper and Cohere Transcribe are dedicated transcription models, and Dia, Kokoro and Qwen3-TTS are dedicated speech models.
+Whisper and Cohere Transcribe are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Qwen3-TTS and OmniVoice are dedicated speech models.
 
 ## Parakeet: speech recognition
 
@@ -1214,6 +1218,106 @@ curl http://localhost:1234/v1/audio/speech \
   }" \
   --output cloned.wav
 ```
+
+## Pocket TTS: text to speech on a CPU
+
+```bash
+inference serve -m kyutai/pocket-tts-without-voice-cloning
+```
+
+Kyutai's repository has a folder for each language and size, with its weights, its tokenizer and its voices. The
+repository's name alone loads English; another folder is named after it, and a local one by its path:
+
+```bash
+inference serve -m kyutai/pocket-tts-without-voice-cloning/languages/french
+inference serve -m /path/to/languages/english_2m_2026-10
+```
+
+English, French, German, Italian, Portuguese, Spanish and Dutch load. `english_drifting_26-09` does not: it is published
+without a tokenizer. A small decoder writes the speech one
+80 ms frame at a time, a flow head draws each frame from it in a single step, and a Mimi codec turns the frames into
+24 kHz audio. The audio is spoken in chunks of up to 50 tokens, cut at the ends of sentences.
+
+Request fields Pocket TTS reads:
+
+- `voice`: one of the voices in the folder, which the model card lists (`alba`, `marius`, `estelle`, ...). Unset, each
+  language has its own: `alba`, `estelle`, `juergen`, `giovanni`, `rafael`, `lola` and `daan`.
+- `reference_audio`: a clip of the voice to clone. Only the gated `kyutai/pocket-tts` has the encoder this needs; accept
+  its terms on Hugging Face first. The repository above has none, and rejects a clip.
+- `seed`: repeats a request's audio.
+
+`language` may name the folder's own language and no other. `instructions`, `speed` and `phonemes` are rejected.
+
+```bash
+curl http://localhost:1234/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "input": "The quick brown fox jumps over the lazy dog.",
+    "voice": "marius",
+    "seed": 7,
+    "response_format": "wav"
+  }' \
+  --output out.wav
+```
+
+The spec's `generation` sets `temperature` (0.3), `steps` (1, the flow's steps for a frame) and `max_tokens` (in 80 ms
+frames, for each chunk). On a desktop CPU the English model takes 0.27 seconds for each second of audio and
+`english_2m_2026-10` 0.04; on an RTX 3090 both take 0.04 to 0.08.
+
+The weights are licensed CC BY 4.0; each voice has a license of its own, listed on `kyutai/tts-voices`. Kyutai forbids
+cloning a voice without its owner's consent, and speech meant to mislead. Its code does not mark the audio as generated,
+and neither does this one.
+
+## OmniVoice: text to speech in 600 languages
+
+```bash
+inference serve -m k2-fsa/OmniVoice
+```
+
+OmniVoice loads from its release: `config.json`, `model.safetensors`, `tokenizer.json` and the codec under
+`audio_tokenizer/`. It does not write the speech from left to right. It works out how long the text takes to say, starts
+with every code of the utterance masked, and fills in the ones it is surest of over 32 passes, each run with and without
+the text. The Higgs Audio v2 codec turns the codes into 24 kHz audio.
+
+Request fields OmniVoice reads:
+
+- `language`: a name or code from its list of over 600 (`english`, `en`, `yue`, ...). Unset, the model goes by the text.
+- `instructions`: the voice, as a comma-separated list with at most one tag of each kind, in English or Chinese:
+  `male` or `female`; `child`, `teenager`, `young adult`, `middle-aged` or `elderly`; `very low pitch` to
+  `very high pitch`; `whisper`; and an accent (`british accent`, ...) or a Chinese dialect. Other words are rejected.
+- `reference_audio` and `reference_text`: a clip of the voice to clone and what it says; OmniVoice needs both. Three to
+  ten seconds of clean speech work best.
+- `speed`: the speaking rate, 1.0 being the model's own.
+- `seed`: repeats a request's audio.
+
+With neither a clip nor `instructions` each seed speaks in a voice of its own, and a text of only two or three words can
+come out as noise or silence, as it can from the authors' code: give `instructions` for those. Sounds are written in the text as tags,
+such as `[laughter]` or `[sigh]`. A text longer than 30 s is spoken in pieces, all in the voice of the clip or of the
+first piece.
+
+```bash
+curl http://localhost:1234/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "input": "The quick brown fox jumps over the lazy dog.",
+    "language": "english",
+    "instructions": "female, low pitch, british accent",
+    "seed": 7,
+    "response_format": "wav"
+  }' \
+  --output out.wav
+```
+
+The spec's `generation` sets `steps` (32; 16 is faster and a little rougher), `cfg_scale` (2.0) and `temperature` (5.0),
+the noise in which codes are filled in first. On an RTX 3090 a sentence takes about a seventh of its length
+to speak; on a desktop CPU ten times its length or more.
+
+The weights are licensed CC BY-NC 4.0, for noncommercial use. The codec inside the release is under the Boson Higgs
+Audio 2 Community License, which builds on the Llama 3 licence, asks for attribution, and needs a separate licence above
+100,000 annual active users. The authors forbid cloning a voice without its owner's permission. Neither their code nor
+this one marks the audio as generated.
 
 ## LFM2.5-Audio: text to speech
 

@@ -1,727 +1,475 @@
-//! OmniVoice (`k2-fsa/OmniVoice`): non-autoregressive masked-diffusion TTS over a
-//! bidirectional Qwen3 backbone with 8-codebook audio heads and the Higgs Audio v2 codec.
+//! OmniVoice (`k2-fsa/OmniVoice`): a bidirectional Qwen3 fills in an utterance's masked Higgs Audio codes over a fixed number
+//! of passes, after the text and optionally a clip of the voice.
 
-pub mod config;
-pub mod duration;
-pub mod higgs_codec;
-pub mod prompt;
+mod codec;
+mod config;
+mod duration;
+mod prompt;
+mod silence;
 
+use std::path::Path;
 use std::sync::Arc;
 
-use inference_quant::{QuantMethod, ShardedVarBuilder, linear_no_bias};
-use inference_tensor::{
-    D, DType, Device, Module, Result, Tensor,
-    nn::{Embedding, ops},
-};
+use inference_audio::mel::resample_hann;
+use inference_nn::decoder::DecoderStack;
+use inference_nn::model::NormalLoadingMetadata;
+use inference_nn::paged_attention::AttentionImplementation;
+use inference_quant::ShardedSafeTensors;
+use inference_tensor::nn::ops::log_softmax;
+use inference_tensor::{D, DType, Device, Result, Tensor};
 use rand::{Rng, SeedableRng};
 use rand_isaac::Isaac64Rng;
+use tokenizers::Tokenizer;
 
-use crate::layers::{RmsNorm, RotaryEmbedding};
+pub use codec::HiggsCodec;
+pub use config::{MODEL_TYPE, OmniVoiceConfig, OmniVoiceSampling};
+pub use prompt::{language, voice_design};
 
-pub use config::{HiggsCodecConfig, OmniVoiceConfig, OmniVoiceLlmConfig, OmniVoiceSampling};
-pub use duration::RuleDurationEstimator;
-pub use higgs_codec::HiggsAudioV2Codec;
-pub use prompt::{
-    OmniVoicePrompt, OmniVoiceRequest, build_prompt, encode_text_ids, format_prompt_text,
-};
+use crate::stack::Qwen3Stack;
+use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
 
-struct OmniVoiceAttention {
-    q_proj: Arc<dyn QuantMethod>,
-    k_proj: Arc<dyn QuantMethod>,
-    v_proj: Arc<dyn QuantMethod>,
-    o_proj: Arc<dyn QuantMethod>,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    rotary_emb: Arc<RotaryEmbedding>,
+/// What a repo must hold beside `config.json`.
+pub const FILES: [&str; 4] = [
+    WEIGHTS,
+    TOKENIZER,
+    "audio_tokenizer/config.json",
+    "audio_tokenizer/model.safetensors",
+];
+const CONFIG: &str = "config.json";
+const WEIGHTS: &str = "model.safetensors";
+const TOKENIZER: &str = "tokenizer.json";
+const CODEC_DIR: &str = "audio_tokenizer";
+
+// a clip quieter than this is raised to it, and the speech lowered back by as much
+const CLIP_LEVEL: f32 = 0.1;
+// the peak of speech in no given voice
+const PEAK: f32 = 0.5;
+const SILENT_PEAK: f32 = 1e-6;
+// milliseconds of silence kept inside, before and after a clip, and the speech
+const CLIP_SILENCE: [usize; 3] = [200, 100, 200];
+const SPEECH_SILENCE: [usize; 3] = [500, 100, 100];
+// the fade at each end of the speech and the silence around it, in tenths of a second
+const EDGE_TENTHS: usize = 1;
+// text estimated to last longer than the first is spoken in pieces of about the second
+const LONG_SECONDS: usize = 30;
+const PIECE_SECONDS: usize = 15;
+const GUMBEL_EPS: f32 = 1e-10;
+
+/// Codes, a row of frames for each codebook.
+pub type Codes = Vec<Vec<u32>>;
+/// Gives as many uniform draws from `[0, 1)` as asked for.
+pub type Noise<'a> = &'a mut dyn FnMut(usize) -> Vec<f32>;
+
+/// A voice to speak in, as the model reads it.
+#[derive(Clone, Debug)]
+pub struct Clip {
+    pub codes: Codes,
+    pub text: String,
+    /// The clip's root mean square as given.
+    pub level: f32,
 }
 
-impl OmniVoiceAttention {
-    fn load(
-        cfg: &OmniVoiceLlmConfig,
-        vb: ShardedVarBuilder,
-        rotary_emb: Arc<RotaryEmbedding>,
-    ) -> Result<Self> {
-        let q_dim = cfg.num_attention_heads * cfg.head_dim;
-        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-        Ok(Self {
-            q_proj: linear_no_bias(cfg.hidden_size, q_dim, &None, vb.pp("q_proj"))?,
-            k_proj: linear_no_bias(cfg.hidden_size, kv_dim, &None, vb.pp("k_proj"))?,
-            v_proj: linear_no_bias(cfg.hidden_size, kv_dim, &None, vb.pp("v_proj"))?,
-            o_proj: linear_no_bias(q_dim, cfg.hidden_size, &None, vb.pp("o_proj"))?,
-            q_norm: RmsNorm::new(cfg.head_dim, cfg.rms_norm_eps, vb.pp("q_norm"))?,
-            k_norm: RmsNorm::new(cfg.head_dim, cfg.rms_norm_eps, vb.pp("k_norm"))?,
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: cfg.num_key_value_heads,
-            head_dim: cfg.head_dim,
-            rotary_emb,
-        })
-    }
-
-    /// Bidirectional multi-head attention (no causal mask, no KV cache).
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let orig = xs.dtype();
-        let (bs, seq_len, _) = xs.dims3()?;
-        let q = self
-            .q_proj
-            .forward(xs)?
-            .reshape((bs, seq_len, self.num_heads, self.head_dim))?;
-        let k =
-            self.k_proj
-                .forward(xs)?
-                .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?;
-        let v = self
-            .v_proj
-            .forward(xs)?
-            .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let q = self.q_norm.forward(&q)?.transpose(1, 2)?;
-        let k = self.k_norm.forward(&k)?.transpose(1, 2)?;
-
-        #[allow(clippy::cast_possible_truncation)]
-        let positions = Tensor::arange(0u32, seq_len as u32, xs.device())?
-            .unsqueeze(0)?
-            .expand((bs, seq_len))?
-            .to_dtype(DType::U32)?;
-        let (q, k) = self.rotary_emb.forward(&q, &k, &positions)?;
-
-        // Expand KV heads for GQA.
-        let n_rep = self.num_heads / self.num_kv_heads;
-        let (k, v) = if n_rep > 1 {
-            let k = k
-                .unsqueeze(2)?
-                .expand((bs, self.num_kv_heads, n_rep, seq_len, self.head_dim))?
-                .reshape((bs, self.num_heads, seq_len, self.head_dim))?;
-            let v = v
-                .unsqueeze(2)?
-                .expand((bs, self.num_kv_heads, n_rep, seq_len, self.head_dim))?
-                .reshape((bs, self.num_heads, seq_len, self.head_dim))?;
-            (k, v)
-        } else {
-            (k, v)
-        };
-
-        #[allow(clippy::cast_precision_loss)]
-        let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let scores = (q
-            .to_dtype(DType::F32)?
-            .matmul(&k.to_dtype(DType::F32)?.transpose(2, 3)?)?
-            * scale)?;
-        let probs = ops::softmax(&scores, D::Minus1)?;
-        let attn = probs
-            .matmul(&v.to_dtype(DType::F32)?)?
-            .to_dtype(orig)?
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((bs, seq_len, self.num_heads * self.head_dim))?;
-        self.o_proj.forward(&attn)
-    }
+/// One utterance to fill in.
+#[derive(Clone, Copy)]
+pub struct Utterance<'a> {
+    pub text: &'a str,
+    pub language: Option<&'a str>,
+    pub voice: Option<&'a str>,
+    /// The codes and transcript of a clip in the voice to keep.
+    pub clip: Option<(&'a Codes, &'a str)>,
+    pub speed: f32,
 }
 
-struct OmniVoiceLayer {
-    input_layernorm: RmsNorm,
-    attn: OmniVoiceAttention,
-    post_attention_layernorm: RmsNorm,
-    gate_proj: Arc<dyn QuantMethod>,
-    up_proj: Arc<dyn QuantMethod>,
-    down_proj: Arc<dyn QuantMethod>,
-}
-
-impl OmniVoiceLayer {
-    fn load(
-        cfg: &OmniVoiceLlmConfig,
-        vb: ShardedVarBuilder,
-        rotary_emb: Arc<RotaryEmbedding>,
-    ) -> Result<Self> {
-        let mlp_vb = vb.pp("mlp");
-        Ok(Self {
-            input_layernorm: RmsNorm::new(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                vb.pp("input_layernorm"),
-            )?,
-            attn: OmniVoiceAttention::load(cfg, vb.pp("self_attn"), rotary_emb)?,
-            post_attention_layernorm: RmsNorm::new(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                vb.pp("post_attention_layernorm"),
-            )?,
-            gate_proj: linear_no_bias(
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                &None,
-                mlp_vb.pp("gate_proj"),
-            )?,
-            up_proj: linear_no_bias(
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                &None,
-                mlp_vb.pp("up_proj"),
-            )?,
-            down_proj: linear_no_bias(
-                cfg.intermediate_size,
-                cfg.hidden_size,
-                &None,
-                mlp_vb.pp("down_proj"),
-            )?,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let h = self.input_layernorm.forward(xs)?;
-        let xs = (xs + self.attn.forward(&h)?)?;
-        let h = self.post_attention_layernorm.forward(&xs)?;
-        let g = self.gate_proj.forward(&h)?.silu()?;
-        let u = self.up_proj.forward(&h)?;
-        xs + self.down_proj.forward(&(g * u)?)?
-    }
-}
-
-/// Complete OmniVoice model: bidirectional Qwen3 denoiser + Higgs Audio v2 codec.
-pub struct OmniVoiceModel {
+pub struct OmniVoice {
+    stack: DecoderStack,
+    audio_embeddings: Tensor,
+    audio_heads: Tensor,
+    tokenizer: Tokenizer,
+    codec: HiggsCodec,
     cfg: OmniVoiceConfig,
-    text_embed: Embedding,
-    audio_embeds: Vec<Embedding>,
-    layers: Vec<OmniVoiceLayer>,
-    norm: RmsNorm,
-    audio_heads: Vec<Arc<dyn QuantMethod>>,
-    codec: HiggsAudioV2Codec,
-    duration_estimator: RuleDurationEstimator,
     device: Device,
 }
 
-impl OmniVoiceModel {
-    pub fn load(cfg: &OmniVoiceConfig, vb: ShardedVarBuilder, device: &Device) -> Result<Self> {
+fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let mean = samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / samples.len() as f64;
+    #[allow(clippy::cast_possible_truncation)]
+    let rms = mean.sqrt() as f32;
+    rms
+}
+
+/// How many codes each pass commits.
+fn schedule(total: usize, sampling: &OmniVoiceSampling) -> Vec<usize> {
+    let steps = sampling.steps;
+    #[allow(clippy::cast_precision_loss)]
+    let time = |step: usize| {
+        let t = step as f32 / steps as f32;
+        f64::from(sampling.t_shift * t / (1.0 + (sampling.t_shift - 1.0) * t))
+    };
+    let mut left = total;
+    (0..steps)
+        .map(|step| {
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            #[allow(clippy::cast_sign_loss)]
+            let share = (total as f64 * (time(step + 1) - time(step))).ceil() as usize;
+            let commit = if step + 1 == steps {
+                left
+            } else {
+                share.min(left)
+            };
+            left -= commit;
+            commit
+        })
+        .collect()
+}
+
+// the model does this with some seeds when a text is only a few words long
+const SILENT: &str =
+    "OmniVoice spoke only silence; try another seed, or give `instructions` for the voice";
+
+impl OmniVoice {
+    /// A checkpoint directory: the config, weights and tokenizer, and `audio_tokenizer/`.
+    pub fn load(dir: &Path, dtype: DType, device: &Device) -> anyhow::Result<Self> {
+        let cfg = OmniVoiceConfig::from_json(&std::fs::read_to_string(dir.join(CONFIG))?)?;
+        let tokenizer = Tokenizer::from_file(dir.join(TOKENIZER)).map_err(anyhow::Error::msg)?;
+        // SAFETY: the weights are read-only for the model's life; a file changed underneath it is undefined
+        let vb = unsafe {
+            ShardedSafeTensors::sharded(
+                &[dir.join(WEIGHTS)],
+                dtype,
+                device,
+                None,
+                Arc::new(|_| true),
+            )?
+        };
         let llm = &cfg.llm_config;
-        let llm_vb = vb.pp("llm");
-        let text_embed = Embedding::new(
-            llm_vb
-                .pp("embed_tokens")
-                .get((llm.vocab_size, llm.hidden_size), "weight")?,
+        let spec = Qwen3Stack {
+            layers: llm.num_hidden_layers,
+            hidden: llm.hidden_size,
+            intermediate: llm.intermediate_size,
+            heads: llm.num_attention_heads,
+            kv_heads: llm.num_key_value_heads,
+            head_dim: llm.head_dim,
+            act: llm.hidden_act,
+            eps: llm.rms_norm_eps,
+            theta: llm.rope_parameters.rope_theta,
+            max_positions: llm.max_position_embeddings,
+            vocab: llm.vocab_size,
+        }
+        .spec("embed_tokens", None);
+        let stack = DecoderStack::new(
+            &spec,
+            vb.pp("llm"),
+            None,
+            true,
+            NormalLoadingMetadata::single_device(device),
+            &AttentionImplementation::Eager,
+        )?;
+        let table = (
+            cfg.num_audio_codebook * cfg.audio_vocab_size,
             llm.hidden_size,
         );
-        let mut audio_embeds = Vec::with_capacity(cfg.num_audio_codebooks);
-        let mut audio_heads = Vec::with_capacity(cfg.num_audio_codebooks);
-        for cb in 0..cfg.num_audio_codebooks {
-            audio_embeds.push(Embedding::new(
-                vb.pp("audio_embeddings")
-                    .pp(cb)
-                    .get((cfg.audio_vocab_size, llm.hidden_size), "weight")?,
-                llm.hidden_size,
-            ));
-            audio_heads.push(linear_no_bias(
-                llm.hidden_size,
-                cfg.audio_vocab_size,
-                &None,
-                vb.pp("audio_heads").pp(cb),
-            )?);
-        }
-        let dtype = text_embed.embeddings().dtype();
-        let rotary_emb = Arc::new(RotaryEmbedding::new(
-            llm.rope_theta,
-            llm.head_dim,
-            llm.max_position_embeddings,
-            device,
-            true,
-            dtype,
-        )?);
-        let mut layers = Vec::with_capacity(llm.num_hidden_layers);
-        for i in 0..llm.num_hidden_layers {
-            layers.push(OmniVoiceLayer::load(
-                llm,
-                llm_vb.pp("layers").pp(i),
-                Arc::clone(&rotary_emb),
-            )?);
-        }
-        let norm = RmsNorm::new(llm.hidden_size, llm.rms_norm_eps, llm_vb.pp("norm"))?;
-        let codec =
-            HiggsAudioV2Codec::load(&cfg.audio_tokenizer, vb.pp("audio_tokenizer"), device)?;
-        let duration_estimator = RuleDurationEstimator {
-            frame_rate: cfg.audio_tokenizer.frame_rate(),
-            ..RuleDurationEstimator::default()
-        };
         Ok(Self {
-            cfg: cfg.clone(),
-            text_embed,
-            audio_embeds,
-            layers,
-            norm,
-            audio_heads,
-            codec,
-            duration_estimator,
+            stack,
+            audio_embeddings: vb.pp("audio_embeddings").get(table, "weight")?,
+            audio_heads: vb.pp("audio_heads").get(table, "weight")?,
+            tokenizer,
+            codec: HiggsCodec::load(&dir.join(CODEC_DIR), cfg.num_audio_codebook, device)?,
+            cfg,
             device: device.clone(),
         })
-    }
-
-    pub fn config(&self) -> &OmniVoiceConfig {
-        &self.cfg
     }
 
     pub fn device(&self) -> &Device {
         &self.device
     }
 
-    pub fn codec(&self) -> &HiggsAudioV2Codec {
+    pub fn codec(&self) -> &HiggsCodec {
         &self.codec
     }
 
-    /// `_prepare_embed_inputs`: merges Qwen3 text embeddings on `audio_mask == false`
-    /// with the sum of the 8 per-codebook audio embeddings on `audio_mask == true`.
-    fn prepare_embed_inputs(&self, input_ids: &[Vec<u32>], audio_mask: &[bool]) -> Result<Tensor> {
-        let seq_len = audio_mask.len();
-        let text_ids = Tensor::from_vec(input_ids[0].clone(), (1, seq_len), &self.device)?;
-        let text_h = self.text_embed.forward(&text_ids)?;
-
-        let mut audio_h = Tensor::zeros(text_h.shape(), text_h.dtype(), &self.device)?;
-        for (cb, embed) in self.audio_embeds.iter().enumerate() {
-            let masked_ids: Vec<u32> = input_ids[cb]
-                .iter()
-                .zip(audio_mask.iter())
-                .map(|(&id, &is_audio)| if is_audio { id } else { 0 })
-                .collect();
-            let ids = Tensor::from_vec(masked_ids, (1, seq_len), &self.device)?;
-            audio_h = (audio_h + embed.forward(&ids)?)?;
+    /// Checks a request's options without generating.
+    pub fn validate(options: &SpeechOptions) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            options.phonemes.is_none(),
+            "OmniVoice speaks `input` text; it does not take `phonemes`"
+        );
+        if let Some(reference) = &options.reference {
+            anyhow::ensure!(
+                reference
+                    .text
+                    .as_ref()
+                    .is_some_and(|text| !text.trim().is_empty()),
+                "OmniVoice clones a voice from a clip and its transcript; give `reference_text` too"
+            );
         }
-
-        let mask_u8: Vec<u8> = audio_mask.iter().map(|&m| u8::from(m)).collect();
-        let mask_t =
-            Tensor::from_vec(mask_u8, (1, seq_len, 1), &self.device)?.expand(text_h.shape())?;
-        mask_t.where_cond(&audio_h, &text_h)
+        if let Some(asked) = &options.language {
+            language(asked)?;
+        }
+        if let Some(voice) = &options.instructions {
+            voice_design(voice, "")?;
+        }
+        Ok(())
     }
 
-    /// Runs one bidirectional denoiser forward pass, returning logits `[num_codebooks, seq_len, audio_vocab_size]`.
-    pub fn forward_logits(
-        &self,
-        input_ids: &[Vec<u32>],
-        audio_mask: &[bool],
-    ) -> Result<Vec<Tensor>> {
-        let mut xs = self.prepare_embed_inputs(input_ids, audio_mask)?;
-        for layer in &self.layers {
-            xs = layer.forward(&xs)?;
+    /// Cleans up a clip and reads its codes.
+    pub fn clip(&self, reference: &SpeechReference) -> anyhow::Result<Clip> {
+        let rate = self.codec.sample_rate;
+        let mut samples =
+            resample_hann(&reference.pcm, reference.sample_rate, u32::try_from(rate)?).into_owned();
+        let level = rms(&samples);
+        if level > 0.0 && level < CLIP_LEVEL {
+            for x in &mut samples {
+                *x = *x * CLIP_LEVEL / level;
+            }
         }
-        let h = self.norm.forward(&xs)?;
-        let mut logits = Vec::with_capacity(self.audio_heads.len());
-        for head in &self.audio_heads {
-            logits.push(head.forward(&h)?.squeeze(0)?);
-        }
-        Ok(logits)
+        let [inside, lead, trail] = CLIP_SILENCE;
+        let mut samples = silence::remove_silence(&samples, rate, inside, lead, trail);
+        samples.truncate(samples.len() / self.codec.hop * self.codec.hop);
+        anyhow::ensure!(
+            !samples.is_empty(),
+            "the reference clip has no speech in it"
+        );
+        Ok(Clip {
+            codes: self.codec.encode(&samples)?,
+            text: prompt::punctuated(reference.text.as_deref().unwrap_or_default()),
+            level,
+        })
     }
 
-    /// Runs fixed-step masked-diffusion sampling with classifier-free guidance (cond/uncond),
-    /// time-shifted cosine schedule, and confidence-based unmasking across all 8 codebooks.
-    pub fn sample_codes(
+    fn embed_codes(&self, codes: &Codes) -> Result<Tensor> {
+        let frames = codes.first().map_or(0, Vec::len);
+        let rows = (0..frames)
+            .flat_map(|frame| codes.iter().map(move |row| row[frame]).enumerate())
+            .map(|(codebook, code)| (codebook * self.cfg.audio_vocab_size) as i64 + i64::from(code))
+            .collect::<Vec<_>>();
+        self.audio_embeddings
+            .index_select(&Tensor::new(rows, &self.device)?, 0)?
+            .reshape((1, frames, codes.len(), ()))?
+            .sum(2)
+    }
+
+    /// The ids the text side of `utterance` is read as.
+    pub fn text_ids(&self, utterance: &Utterance) -> anyhow::Result<Vec<u32>> {
+        prompt::Script {
+            text: utterance.text,
+            language: utterance.language,
+            voice: utterance.voice,
+            clip_text: utterance.clip.map(|(_, text)| text),
+        }
+        .ids(&self.tokenizer)
+    }
+
+    /// The embeddings before the frames to fill in: the text, then the clip.
+    pub fn prompt(&self, utterance: &Utterance) -> anyhow::Result<Tensor> {
+        let ids = Tensor::new(self.text_ids(utterance)?, &self.device)?.unsqueeze(0)?;
+        let text = self.stack.embed(&ids)?;
+        Ok(match utterance.clip {
+            Some((codes, _)) => Tensor::cat(&[text, self.embed_codes(codes)?], 1)?,
+            None => text,
+        })
+    }
+
+    /// Log-probabilities `(frames, codebooks, codes)` of each of `codes`, after `prompt` or alone.
+    pub fn log_probs(&self, prompt: Option<&Tensor>, codes: &Codes) -> Result<Tensor> {
+        let target = self.embed_codes(codes)?;
+        let frames = target.dim(1)?;
+        let xs = match prompt {
+            Some(prompt) => Tensor::cat(&[prompt, &target], 1)?,
+            None => target,
+        };
+        let start = xs.dim(1)? - frames;
+        let hidden = self
+            .stack
+            .forward_bidirectional(xs)?
+            .narrow(1, start, frames)?
+            .squeeze(0)?;
+        let logits = hidden
+            .matmul(&self.audio_heads.t()?)?
+            .to_dtype(DType::F32)?
+            .reshape((frames, codes.len(), self.cfg.audio_vocab_size))?;
+        log_softmax(&logits, D::Minus1)
+    }
+
+    /// The frames `utterance` is given to be spoken in.
+    pub fn frames(&self, utterance: &Utterance) -> usize {
+        let clip = utterance
+            .clip
+            .map(|(codes, text)| (text, codes.first().map_or(0, Vec::len)));
+        duration::frames(utterance.text, clip, utterance.speed)
+    }
+
+    /// Fills in `utterance`'s codes.
+    pub fn codes(
         &self,
-        cond_prompt: &OmniVoicePrompt,
-        uncond_prompt: &OmniVoicePrompt,
+        utterance: &Utterance,
         sampling: &OmniVoiceSampling,
-        seed: u64,
-    ) -> Result<Vec<Vec<u32>>> {
-        let mut rng = Isaac64Rng::seed_from_u64(seed);
-        let num_cb = self.cfg.num_audio_codebooks;
-        let audio_bins = self
-            .cfg
-            .audio_mask_id
-            .min(self.cfg.audio_vocab_size.saturating_sub(1));
-        let steps = sampling.num_step.max(1);
-        let target_frames = cond_prompt.target_frames;
-        let total_slots = num_cb * target_frames;
-
-        let mut cond_ids = cond_prompt.input_ids.clone();
-        let mut uncond_ids = uncond_prompt.input_ids.clone();
-        let mut committed = vec![vec![false; target_frames]; num_cb];
-        let mut remaining = total_slots;
-
-        for step in 0..steps {
-            // Time-shifted unmasking ratio.
-            #[allow(clippy::cast_precision_loss)]
-            let progress = (step + 1) as f32 / steps as f32;
-            let t = progress.powf((1.0 - sampling.t_shift).max(0.05));
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                clippy::cast_precision_loss
-            )]
-            let target_unmasked = ((t * total_slots as f32).ceil() as usize).min(total_slots);
-            let k_unmask = if step + 1 == steps {
-                remaining
-            } else {
-                target_unmasked
-                    .saturating_sub(total_slots - remaining)
-                    .min(remaining)
-            };
-            if k_unmask == 0 {
+        noise: Noise,
+    ) -> anyhow::Result<Codes> {
+        let prompt = self.prompt(utterance)?;
+        let frames = self.frames(utterance);
+        let codebooks = self.cfg.num_audio_codebook;
+        let mask = self.cfg.audio_mask_id;
+        let mut codes = vec![vec![mask; frames]; codebooks];
+        for commit in schedule(frames * codebooks, sampling) {
+            if commit == 0 {
                 continue;
             }
-
-            let cond_logits = self.forward_logits(&cond_ids, &cond_prompt.audio_mask)?;
-            let uncond_logits = if sampling.guidance_scale != 1.0 {
-                Some(self.forward_logits(&uncond_ids, &uncond_prompt.audio_mask)?)
-            } else {
-                None
-            };
-
-            let mut candidates: Vec<(f32, usize, usize, u32)> = Vec::with_capacity(remaining);
-            for cb in 0..num_cb {
-                let c_mat = cond_logits[cb].to_dtype(DType::F32)?.to_vec2::<f32>()?;
-                let u_mat = if let Some(ul) = &uncond_logits {
-                    Some(ul[cb].to_dtype(DType::F32)?.to_vec2::<f32>()?)
-                } else {
-                    None
-                };
-                for t_idx in 0..target_frames {
-                    if committed[cb][t_idx] {
-                        continue;
-                    }
-                    let c_row = &c_mat[cond_prompt.target_start + t_idx];
-                    let u_row = u_mat
-                        .as_ref()
-                        .map(|m| &m[uncond_prompt.target_start + t_idx]);
-                    let mut best_id = 0usize;
-                    let mut best_val = f32::NEG_INFINITY;
-                    let mut max_logit = f32::NEG_INFINITY;
-                    for bin in 0..audio_bins {
-                        let logit = if let Some(ur) = u_row {
-                            ur[bin] + sampling.guidance_scale * (c_row[bin] - ur[bin])
-                        } else {
-                            c_row[bin]
-                        };
-                        let noise = if sampling.class_temperature > 0.0 {
-                            gumbel(&mut rng) * sampling.class_temperature
-                        } else {
-                            0.0
-                        };
-                        let score = logit + noise;
-                        if score > best_val {
-                            best_val = score;
-                            best_id = bin;
-                        }
-                        if logit > max_logit {
-                            max_logit = logit;
-                        }
-                    }
-                    let pos_noise = if sampling.position_temperature > 0.0 {
-                        gumbel(&mut rng) * sampling.position_temperature
-                    } else {
-                        0.0
-                    };
-                    #[allow(clippy::cast_possible_truncation)]
-                    candidates.push((max_logit + pos_noise, cb, t_idx, best_id as u32));
+            let mut log_probs = self.log_probs(Some(&prompt), &codes)?;
+            if sampling.guidance_scale != 0.0 {
+                let alone = self.log_probs(None, &codes)?;
+                let guided =
+                    (&log_probs + ((&log_probs - alone)? * f64::from(sampling.guidance_scale))?)?;
+                log_probs = log_softmax(&guided, D::Minus1)?;
+            }
+            // the mask, the last code, is never spoken
+            let log_probs = log_probs.narrow(2, 0, mask as usize)?.permute((1, 0, 2))?;
+            let picked = log_probs
+                .argmax(D::Minus1)?
+                .flatten_all()?
+                .to_vec1::<u32>()?;
+            let mut scores = log_probs.max(D::Minus1)?.flatten_all()?.to_vec1::<f32>()?;
+            #[allow(clippy::cast_precision_loss)]
+            for (i, score) in scores.iter_mut().enumerate() {
+                *score -= (i / frames) as f32 * sampling.layer_penalty;
+            }
+            if sampling.position_temperature > 0.0 {
+                for (score, u) in scores.iter_mut().zip(noise(frames * codebooks)) {
+                    let gumbel = -(-(u + GUMBEL_EPS).ln() + GUMBEL_EPS).ln();
+                    *score = *score / sampling.position_temperature + gumbel;
                 }
             }
-
-            candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for &(_, cb, t_idx, code) in candidates.iter().take(k_unmask) {
-                committed[cb][t_idx] = true;
-                cond_ids[cb][cond_prompt.target_start + t_idx] = code;
-                uncond_ids[cb][uncond_prompt.target_start + t_idx] = code;
-                remaining -= 1;
+            let mut open = (0..scores.len())
+                .filter(|i| codes[i / frames][i % frames] == mask)
+                .collect::<Vec<_>>();
+            open.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+            for &i in open.iter().take(commit) {
+                codes[i / frames][i % frames] = picked[i];
             }
-        }
-
-        let mut codes = Vec::with_capacity(num_cb);
-        for cb_row in &cond_ids {
-            codes.push(
-                cb_row[cond_prompt.target_start..cond_prompt.target_start + target_frames].to_vec(),
-            );
         }
         Ok(codes)
     }
 
-    /// Synthesizes mono PCM at the codec's sample rate (`24_000` Hz).
-    pub fn synthesize(
+    /// The codes of `whole`, one set for each piece it is spoken in.
+    pub fn spoken(
         &self,
-        req: &OmniVoiceRequest<'_>,
+        whole: &Utterance,
+        sampling: &OmniVoiceSampling,
+        noise: Noise,
+    ) -> anyhow::Result<Vec<Codes>> {
+        let frame_rate = self.codec.sample_rate / self.codec.hop;
+        let frames = self.frames(whole);
+        if frames <= LONG_SECONDS * frame_rate {
+            return Ok(vec![self.codes(whole, sampling, noise)?]);
+        }
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_sign_loss)]
+        let limit = {
+            let frames_per_char = frames as f64 / whole.text.chars().count() as f64;
+            ((PIECE_SECONDS * frame_rate) as f64 / frames_per_char) as usize
+        };
+        let texts = prompt::chunks(whole.text, limit);
+        let mut pieces: Vec<Codes> = Vec::with_capacity(texts.len());
+        for text in &texts {
+            // with no clip, the first piece keeps the voice for the others
+            let clip = whole
+                .clip
+                .or_else(|| pieces.first().map(|codes| (codes, texts[0].as_str())));
+            let codes = self.codes(
+                &Utterance {
+                    text,
+                    clip,
+                    ..*whole
+                },
+                sampling,
+                noise,
+            )?;
+            pieces.push(codes);
+        }
+        Ok(pieces)
+    }
+
+    /// The finished speech of `pieces`, at the clip's `level` when there is one.
+    pub fn samples(&self, pieces: &[Codes], level: Option<f32>) -> Result<Vec<f32>> {
+        let decoded = pieces
+            .iter()
+            .map(|codes| self.codec.decode(codes))
+            .collect::<Result<_>>()?;
+        let samples = silence::join(decoded, self.codec.sample_rate);
+        Ok(self.finished(&samples, level))
+    }
+
+    /// The speech with its long silences cut, at the clip's level or an even one, and faded at the ends.
+    pub fn finished(&self, samples: &[f32], level: Option<f32>) -> Vec<f32> {
+        let rate = self.codec.sample_rate;
+        let [inside, lead, trail] = SPEECH_SILENCE;
+        let mut samples = silence::remove_silence(samples, rate, inside, lead, trail);
+        let gain = match level {
+            Some(level) if level < CLIP_LEVEL => level / CLIP_LEVEL,
+            Some(_) => 1.0,
+            None => {
+                let peak = samples.iter().fold(0f32, |peak, x| peak.max(x.abs()));
+                if peak > SILENT_PEAK { PEAK / peak } else { 1.0 }
+            }
+        };
+        for x in &mut samples {
+            *x *= gain;
+        }
+        let edge = EDGE_TENTHS * rate / 10;
+        silence::fade_and_pad(samples, edge, edge)
+    }
+
+    /// Speaks `text`, with `noise` for what the passes commit first.
+    pub fn speak(
+        &self,
+        text: &str,
+        options: &SpeechOptions,
+        sampling: &OmniVoiceSampling,
+        noise: Noise,
+    ) -> anyhow::Result<Vec<f32>> {
+        Self::validate(options)?;
+        anyhow::ensure!(!text.trim().is_empty(), "there is no text to speak");
+        anyhow::ensure!(sampling.steps > 0, "OmniVoice needs at least one step");
+        let speed = options.speed.unwrap_or(1.0);
+        anyhow::ensure!(speed > 0.0, "speed must be above 0, not {speed}");
+        let language = options.language.as_deref().map(language).transpose()?;
+        let voice = options.instructions.as_deref();
+        let voice = voice.map(|voice| voice_design(voice, text)).transpose()?;
+        let clip = options
+            .reference
+            .as_deref()
+            .map(|reference| self.clip(reference))
+            .transpose()?;
+        let whole = Utterance {
+            text,
+            language: language.flatten(),
+            voice: voice.as_ref().and_then(|voice| voice.as_deref()),
+            clip: clip.as_ref().map(|clip| (&clip.codes, clip.text.as_str())),
+            speed,
+        };
+        let pieces = self.spoken(&whole, sampling, noise)?;
+        Ok(self.samples(&pieces, clip.map(|clip| clip.level))?)
+    }
+
+    pub fn generate(
+        &self,
+        text: &str,
+        options: &SpeechOptions,
         sampling: &OmniVoiceSampling,
         seed: u64,
-        ref_rms: Option<f32>,
-    ) -> Result<Vec<f32>> {
-        let ref_frames = req.ref_codes.and_then(|c| c.first()).map(Vec::len);
-        let target_frames = if req.target_frames > 0 {
-            req.target_frames
-        } else {
-            self.duration_estimator
-                .estimate(req.text, req.ref_text, ref_frames)
-        };
-        let prompt_str = format_prompt_text(req);
-        let text_ids = encode_text_ids(&prompt_str, self.cfg.llm_config.vocab_size);
-        let uncond_ids = vec![1u32];
-        #[allow(clippy::cast_possible_truncation)]
-        let mask_id = self.cfg.audio_mask_id as u32;
-        let cond_prompt = build_prompt(
-            &text_ids,
-            req.ref_codes,
-            target_frames,
-            self.cfg.num_audio_codebooks,
-            mask_id,
-        );
-        let uncond_prompt = build_prompt(
-            &uncond_ids,
-            None,
-            target_frames,
-            self.cfg.num_audio_codebooks,
-            mask_id,
-        );
-        let codes = self.sample_codes(&cond_prompt, &uncond_prompt, sampling, seed)?;
-        let mut pcm = self.codec.decode_codes(&codes)?;
-        if let Some(target_rms) = ref_rms {
-            scale_to_rms(&mut pcm, target_rms);
-        }
-        Ok(pcm)
-    }
-}
-
-fn gumbel(rng: &mut Isaac64Rng) -> f32 {
-    let u: f32 = rng.random_range(1e-6_f32..1.0_f32);
-    -(-u.ln()).ln()
-}
-
-/// Computes root-mean-square loudness of a PCM buffer.
-pub fn rms(pcm: &[f32]) -> f32 {
-    if pcm.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = pcm.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    let out = (sum_sq / pcm.len() as f64).sqrt() as f32;
-    out
-}
-
-/// Scales `pcm` in-place so its RMS matches `target_rms`, capped to avoid clipping spikes.
-pub fn scale_to_rms(pcm: &mut [f32], target_rms: f32) {
-    let cur = rms(pcm);
-    if cur <= 1e-6 || target_rms <= 0.0 {
-        return;
-    }
-    let gain = (target_rms / cur).clamp(0.1, 10.0);
-    for s in pcm.iter_mut() {
-        *s = (*s * gain).clamp(-1.0, 1.0);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-    use inference_quant::ShardedSafeTensors;
-
-    fn zeros(shape: &[usize], device: &Device) -> Tensor {
-        Tensor::zeros(shape, DType::F32, device).unwrap()
-    }
-
-    fn ones(shape: &[usize], device: &Device) -> Tensor {
-        Tensor::ones(shape, DType::F32, device).unwrap()
-    }
-
-    fn tiny_cfg() -> OmniVoiceConfig {
-        OmniVoiceConfig {
-            llm_config: OmniVoiceLlmConfig {
-                vocab_size: 256,
-                hidden_size: 16,
-                intermediate_size: 24,
-                num_hidden_layers: 1,
-                num_attention_heads: 2,
-                num_key_value_heads: 2,
-                head_dim: 8,
-                max_position_embeddings: 64,
-                rms_norm_eps: 1e-6,
-                rope_theta: 10_000.0,
-                tie_word_embeddings: false,
-            },
-            num_audio_codebooks: 2,
-            audio_vocab_size: 9,
-            audio_mask_id: 8,
-            audio_codebook_weights: vec![8.0, 4.0],
-            audio_tokenizer: HiggsCodecConfig {
-                sample_rate: 24_000,
-                hop_length: 8,
-                num_codebooks: 2,
-                codebook_size: 8,
-                codebook_dim: 8,
-                hidden_size: 16,
-                ratios: vec![2, 2],
-                semantic_hidden_size: Some(4),
-            },
-        }
-    }
-
-    fn tiny_vb(cfg: &OmniVoiceConfig, device: &Device) -> ShardedVarBuilder {
-        let mut t = HashMap::new();
-        let llm = &cfg.llm_config;
-        t.insert(
-            "llm.embed_tokens.weight".to_string(),
-            zeros(&[llm.vocab_size, llm.hidden_size], device),
-        );
-        t.insert(
-            "llm.norm.weight".to_string(),
-            ones(&[llm.hidden_size], device),
-        );
-        for cb in 0..cfg.num_audio_codebooks {
-            t.insert(
-                format!("audio_embeddings.{cb}.weight"),
-                zeros(&[cfg.audio_vocab_size, llm.hidden_size], device),
-            );
-            t.insert(
-                format!("audio_heads.{cb}.weight"),
-                zeros(&[cfg.audio_vocab_size, llm.hidden_size], device),
-            );
-        }
-        let lp = "llm.layers.0";
-        t.insert(
-            format!("{lp}.input_layernorm.weight"),
-            ones(&[llm.hidden_size], device),
-        );
-        t.insert(
-            format!("{lp}.post_attention_layernorm.weight"),
-            ones(&[llm.hidden_size], device),
-        );
-        for name in ["q_proj", "k_proj", "v_proj", "o_proj"] {
-            t.insert(
-                format!("{lp}.self_attn.{name}.weight"),
-                zeros(&[llm.hidden_size, llm.hidden_size], device),
-            );
-        }
-        t.insert(
-            format!("{lp}.self_attn.q_norm.weight"),
-            ones(&[llm.head_dim], device),
-        );
-        t.insert(
-            format!("{lp}.self_attn.k_norm.weight"),
-            ones(&[llm.head_dim], device),
-        );
-        for name in ["gate_proj", "up_proj"] {
-            t.insert(
-                format!("{lp}.mlp.{name}.weight"),
-                zeros(&[llm.intermediate_size, llm.hidden_size], device),
-            );
-        }
-        t.insert(
-            format!("{lp}.mlp.down_proj.weight"),
-            zeros(&[llm.hidden_size, llm.intermediate_size], device),
-        );
-
-        // Higgs Audio v2 codec.
-        let cc = &cfg.audio_tokenizer;
-        for cb in 0..cc.num_codebooks {
-            t.insert(
-                format!("audio_tokenizer.quantizer.codebooks.{cb}.weight"),
-                zeros(&[cc.codebook_size, cc.codebook_dim], device),
-            );
-        }
-        t.insert(
-            "audio_tokenizer.quantizer.in_proj.weight".to_string(),
-            zeros(&[cc.codebook_dim, cc.hidden_size], device),
-        );
-        t.insert(
-            "audio_tokenizer.quantizer.out_proj.weight".to_string(),
-            zeros(&[cc.hidden_size, cc.codebook_dim], device),
-        );
-        t.insert(
-            "audio_tokenizer.decoder.blocks.0.snake.alpha".to_string(),
-            ones(&[1, 16, 1], device),
-        );
-        t.insert(
-            "audio_tokenizer.decoder.blocks.0.conv.weight".to_string(),
-            zeros(&[16, 16, 4], device),
-        );
-        t.insert(
-            "audio_tokenizer.decoder.blocks.0.conv.bias".to_string(),
-            zeros(&[16], device),
-        );
-        t.insert(
-            "audio_tokenizer.decoder.blocks.1.snake.alpha".to_string(),
-            ones(&[1, 16, 1], device),
-        );
-        t.insert(
-            "audio_tokenizer.decoder.blocks.1.conv.weight".to_string(),
-            zeros(&[16, 16, 4], device),
-        );
-        t.insert(
-            "audio_tokenizer.decoder.blocks.1.conv.bias".to_string(),
-            zeros(&[16], device),
-        );
-        t.insert(
-            "audio_tokenizer.decoder.out_conv.weight".to_string(),
-            zeros(&[1, 16, 7], device),
-        );
-        t.insert(
-            "audio_tokenizer.decoder.out_conv.bias".to_string(),
-            zeros(&[1], device),
-        );
-        t.insert(
-            "audio_tokenizer.encoder.in_conv.weight".to_string(),
-            zeros(&[16, 1, 7], device),
-        );
-        t.insert(
-            "audio_tokenizer.encoder.in_conv.bias".to_string(),
-            zeros(&[16], device),
-        );
-        for i in 0..2 {
-            t.insert(
-                format!("audio_tokenizer.encoder.blocks.{i}.conv.weight"),
-                zeros(&[16, 16, 4], device),
-            );
-            t.insert(
-                format!("audio_tokenizer.encoder.blocks.{i}.conv.bias"),
-                zeros(&[16], device),
-            );
-            t.insert(
-                format!("audio_tokenizer.encoder.blocks.{i}.snake.alpha"),
-                ones(&[1, 16, 1], device),
-            );
-        }
-        t.insert(
-            "audio_tokenizer.semantic_proj.weight".to_string(),
-            zeros(&[16, 20], device),
-        );
-
-        ShardedSafeTensors::wrap(t, DType::F32, device.clone())
-    }
-
-    #[test]
-    fn duration_estimator_scales_with_reference_rate() {
-        let est = RuleDurationEstimator::default();
-        let base = est.estimate("hello world", None, None);
-        assert!(base >= est.min_frames);
-        let slow = est.estimate("hello world", Some("hello world"), Some(100));
-        let fast = est.estimate("hello world", Some("hello world"), Some(25));
-        assert!(slow > fast);
-    }
-
-    #[test]
-    fn omnivoice_tiny_synthesize_and_codec_encode() {
-        let device = Device::Cpu;
-        let cfg = tiny_cfg();
-        let vb = tiny_vb(&cfg, &device);
-        let model = OmniVoiceModel::load(&cfg, vb, &device).unwrap();
-
-        let ref_pcm = vec![0.1_f32; 16];
-        let sem = zeros(&[1, 4, 4], &device);
-        let ref_codes = model.codec().encode_pcm(&ref_pcm, Some(&sem)).unwrap();
-        assert_eq!(ref_codes.len(), 2);
-        assert_eq!(ref_codes[0].len(), 4);
-
-        let req = OmniVoiceRequest {
-            text: "hi",
-            language: Some("en"),
-            instructions: Some("whisper"),
-            ref_text: Some("ref"),
-            ref_codes: Some(&ref_codes),
-            target_frames: 4,
-        };
-        let sampling = OmniVoiceSampling {
-            num_step: 2,
-            guidance_scale: 1.5,
-            class_temperature: 0.0,
-            position_temperature: 0.0,
-            t_shift: 0.1,
-            top_k: None,
-        };
-        let pcm = model
-            .synthesize(&req, &sampling, 42, Some(rms(&ref_pcm)))
-            .unwrap();
-        assert_eq!(pcm.len(), 16);
+    ) -> anyhow::Result<SpeechGenerationOutput> {
+        let mut rng = Isaac64Rng::seed_from_u64(seed);
+        let mut noise = |n: usize| (0..n).map(|_| rng.random::<f32>()).collect();
+        let pcm = self.speak(text, options, sampling, &mut noise)?;
+        anyhow::ensure!(!pcm.is_empty(), "{SILENT}");
+        Ok(SpeechGenerationOutput {
+            pcm: Arc::new(pcm),
+            rate: self.codec.sample_rate,
+            channels: 1,
+            words: None,
+        })
     }
 }

@@ -8,16 +8,20 @@ use inference_nn::{attention, layers, ops, utils as nn_utils};
 mod bs1770;
 pub mod chatterbox;
 pub mod cohere_asr;
+mod dac;
 mod dia;
 pub mod diarization;
 pub mod ecapa;
+mod hubert;
 pub mod kokoro;
+mod mimi;
 pub mod nemo;
 pub mod omnivoice;
 pub mod parakeet;
 pub mod pocket_tts;
 pub mod qwen3_tts;
 pub mod silero;
+mod stack;
 mod text_decoder;
 mod transcript;
 pub mod utils;
@@ -48,8 +52,7 @@ pub enum SpeechGenerationConfig {
         sampling: qwen3_tts::Sampling,
     },
     PocketTts {
-        max_frames: usize,
-        lsd_steps: usize,
+        sampling: pocket_tts::PocketTtsSampling,
     },
     OmniVoice {
         sampling: omnivoice::OmniVoiceSampling,
@@ -98,8 +101,7 @@ impl SpeechGenerationConfig {
 
     pub fn pocket_tts_default() -> Self {
         Self::PocketTts {
-            max_frames: 100,
-            lsd_steps: 4,
+            sampling: pocket_tts::PocketTtsSampling::default(),
         }
     }
 
@@ -138,11 +140,11 @@ pub struct SpeechOptions {
     pub phonemes: Option<String>,
     /// Seeds the model's sampling noise; unset draws a fresh seed.
     pub seed: Option<u64>,
-    /// How to speak, or for a voice design model the voice itself (Qwen3-TTS).
+    /// How to speak, or for a voice design model the voice itself (Qwen3-TTS, OmniVoice).
     pub instructions: Option<String>,
-    /// The language to speak, by name (Qwen3-TTS); unset lets the model pick.
+    /// The language to speak, by name (Qwen3-TTS, OmniVoice); unset lets the model pick.
     pub language: Option<String>,
-    /// A clip of the voice to speak in, for a model that clones voices (Qwen3-TTS Base).
+    /// A clip of the voice to speak in, for a model that clones voices (Qwen3-TTS Base, OmniVoice).
     #[serde(skip)]
     pub reference: Option<Arc<SpeechReference>>,
 }

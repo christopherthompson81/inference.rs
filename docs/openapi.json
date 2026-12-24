@@ -16293,14 +16293,14 @@
               "string",
               "null"
             ],
-            "description": "How to speak: tone, emotion, pace (Qwen3-TTS 1.7B); a VoiceDesign model reads the voice itself from it.\nOther models ignore it."
+            "description": "How to speak: tone, emotion, pace (Qwen3-TTS 1.7B); a VoiceDesign model reads the voice itself from it, and\nOmniVoice reads it as tags (`female, low pitch, british accent`).\nOther models ignore it."
           },
           "language": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS). Unset, the model picks it."
+            "description": "The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice). Unset, the model picks it."
           },
           "model": {
             "type": "string",
@@ -16319,14 +16319,14 @@
               "string",
               "null"
             ],
-            "description": "A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base)."
+            "description": "A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,\nOmniVoice)."
           },
           "reference_text": {
             "type": [
               "string",
               "null"
             ],
-            "description": "What `reference_audio` says. With it the model continues the clip, which copies the voice most closely;\nwithout it the model takes the voice alone."
+            "description": "What `reference_audio` says. With it the model continues the clip, which copies the voice most closely;\nwithout it the model takes the voice alone. OmniVoice needs it."
           },
           "response_format": {
             "$ref": "#/components/schemas/AudioResponseFormat",
@@ -16338,7 +16338,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Seeds the model's sampling noise, so a request repeats exactly (Kokoro).",
+            "description": "Seeds the model's sampling noise, so a request repeats exactly.",
             "minimum": 0
           },
           "speed": {
@@ -16347,7 +16347,7 @@
               "null"
             ],
             "format": "float",
-            "description": "Speaking rate, 1.0 being the model's own (Kokoro). Dia ignores it."
+            "description": "Speaking rate, 1.0 being the model's own (Kokoro, OmniVoice). Other models ignore it."
           },
           "timestamps": {
             "type": "boolean",
@@ -16390,6 +16390,14 @@
             ],
             "format": "float",
             "description": "Kokoro's default speaking rate, which a request's `speed` overrides."
+          },
+          "steps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "OmniVoice's passes over the utterance, or Pocket TTS's steps for a frame.",
+            "minimum": 0
           },
           "temperature": {
             "type": [

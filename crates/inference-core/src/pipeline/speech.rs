@@ -24,10 +24,8 @@ use indexmap::IndexMap;
 use inference_gguf::audiocpp::AudioCppGguf;
 use inference_models_speech::chatterbox::{ChatterboxConfig, ChatterboxModel};
 use inference_models_speech::kokoro::{GGUF_EXTENSION, KokoroConfig, KokoroTts, is_kokoro_gguf};
-use inference_models_speech::omnivoice::{
-    OmniVoiceConfig, OmniVoiceModel, OmniVoiceRequest, rms as omnivoice_rms,
-};
-use inference_models_speech::pocket_tts::{PocketTtsConfig, PocketTtsModel};
+use inference_models_speech::omnivoice::{self, OmniVoice, OmniVoiceConfig};
+use inference_models_speech::pocket_tts::{self, PocketTts};
 use inference_models_speech::qwen3_tts::{self, Qwen3Tts, Qwen3TtsConfig};
 use inference_models_speech::{DiaConfig, DiaPipeline, SpeechOptions};
 #[cfg(feature = "models-ssm")]
@@ -107,6 +105,9 @@ impl SpeechLoaderType {
         if DiaConfig::from_json(config).is_ok() {
             return Some(Self::Dia);
         }
+        if OmniVoiceConfig::from_json(config).is_ok() {
+            return Some(Self::OmniVoice);
+        }
         None
     }
 }
@@ -116,6 +117,25 @@ pub struct SpeechModelPaths {
     weights: Vec<PathBuf>,
     config: PathBuf,
     voices: Vec<PathBuf>,
+}
+
+impl SpeechModelPaths {
+    /// The directory the config is in, and the dtype `dtype` means on `device`, whose kernels are made sure of.
+    fn dir_and_dtype(
+        &self,
+        dtype: &dyn crate::TryIntoDType,
+        device: &Device,
+    ) -> Result<(&std::path::Path, inference_tensor::DType)> {
+        let dir = self
+            .config
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("`{}` has no directory", self.config.display()))?;
+        crate::pipeline::loading::ensure_cuda_kernels(std::slice::from_ref(device))?;
+        let dtype = DeviceMapSetting::dummy()
+            .into_mapper(usize::MAX, device, None, std::slice::from_ref(device))?
+            .get_min_dtype(dtype)?;
+        Ok((dir, dtype))
+    }
 }
 
 impl ModelPaths for SpeechModelPaths {
@@ -228,8 +248,8 @@ enum SpeechModel {
     Dia(Box<DiaPipeline>),
     Kokoro(Box<KokoroTts>),
     Qwen3Tts(Box<Qwen3Tts>),
-    PocketTts(Box<PocketTtsModel>),
-    OmniVoice(Box<OmniVoiceModel>),
+    PocketTts(Box<PocketTts>),
+    OmniVoice(Box<OmniVoice>),
     Chatterbox(Box<ChatterboxModel>),
     #[cfg(feature = "models-ssm")]
     Lfm2Audio(Box<Lfm2AudioSpeaker>),
@@ -293,7 +313,7 @@ fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     }
     SpeechLoaderType::auto_detect_from_config(&json).ok_or_else(|| {
         anyhow::anyhow!(
-            "`{}` is not a Dia, Kokoro, Qwen3-TTS or LFM2-Audio config; pass the architecture explicitly",
+            "`{}` is not the config of a Dia, Kokoro, Qwen3-TTS, OmniVoice or LFM2-Audio model; pass the architecture explicitly",
             config.display()
         )
     })
@@ -360,8 +380,10 @@ impl Loader for SpeechLoader {
             };
             return self.load_model_from_path(&paths, options);
         }
+        let pocket_named = pocket_folder(&self.model_id).is_some();
         let arch = match self.arch {
             Some(arch) => arch,
+            None if pocket_named => SpeechLoaderType::PocketTts,
             None => {
                 let api = crate::pipeline::hf::build_api(&token_source, !silent)?;
                 let rev = revision.clone().unwrap_or_else(|| "main".to_string());
@@ -371,12 +393,17 @@ impl Loader for SpeechLoader {
                     rev.clone(),
                 ));
                 let id = std::path::Path::new(&self.model_id);
-                detect_arch(&crate::pipeline::hf::get_file(
-                    &api,
-                    id,
-                    "config.json",
-                    &rev,
-                )?)?
+                match crate::pipeline::hf::get_file(&api, id, "config.json", &rev) {
+                    Ok(config) => detect_arch(&config)?,
+                    // a repo of Pocket TTS has no config, and its folder of languages tells it
+                    Err(err) => {
+                        let files = crate::pipeline::hf::list_repo_files(&api, id, false, &rev)?;
+                        if !has_default_language(&files) {
+                            return Err(err);
+                        }
+                        SpeechLoaderType::PocketTts
+                    }
+                }
             }
         };
         if arch == SpeechLoaderType::Kokoro {
@@ -385,6 +412,15 @@ impl Loader for SpeechLoader {
         }
         if arch == SpeechLoaderType::Qwen3Tts {
             let paths = qwen3_tts_paths(&self.model_id, revision, &token_source, silent)?;
+            return self.load_model_from_path(&paths, options);
+        }
+        if arch == SpeechLoaderType::PocketTts {
+            let paths = pocket_tts_paths(&self.model_id, revision, &token_source, silent)?;
+            return self.load_model_from_path(&paths, options);
+        }
+        if arch == SpeechLoaderType::OmniVoice {
+            let files = omnivoice::FILES;
+            let paths = beside_config(&self.model_id, revision, &token_source, silent, &files)?;
             return self.load_model_from_path(&paths, options);
         }
         #[cfg(feature = "models-ssm")]
@@ -571,14 +607,7 @@ impl Loader for SpeechLoader {
             if in_situ_quant.is_some() {
                 anyhow::bail!("LFM2-Audio does not support in-situ quantization when it speaks.")
             }
-            crate::pipeline::loading::ensure_cuda_kernels(std::slice::from_ref(device))?;
-            let dtype = DeviceMapSetting::dummy()
-                .into_mapper(usize::MAX, device, None, std::slice::from_ref(device))?
-                .get_min_dtype(dtype)?;
-            let dir = paths
-                .config
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("`{}` has no directory", paths.config.display()))?;
+            let (dir, dtype) = paths.dir_and_dtype(dtype, device)?;
             let model = Lfm2AudioSpeaker::load(dir, dtype, device)?;
             return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
                 self.model_id.clone(),
@@ -593,19 +622,11 @@ impl Loader for SpeechLoader {
         }
 
         if arch == SpeechLoaderType::PocketTts {
-            let config_str = std::fs::read_to_string(&paths.config)?;
-            let cfg: PocketTtsConfig = serde_json::from_str(&config_str)?;
-            let vb = from_mmaped_safetensors(
-                paths.get_weight_filenames().to_vec(),
-                Some(inference_tensor::DType::F32),
-                device,
-                Vec::new(),
-                false,
-                None,
-                |_| false,
-                Arc::new(|_| DeviceForLoadTensor::Base),
-            )?;
-            let model = PocketTtsModel::load(&cfg, vb, device)?;
+            if in_situ_quant.is_some() {
+                anyhow::bail!("Pocket TTS does not support in-situ quantization.")
+            }
+            let (dir, _) = paths.dir_and_dtype(dtype, device)?;
+            let model = PocketTts::load(dir, &paths.voices, device)?;
             return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
                 self.model_id.clone(),
                 SpeechModel::PocketTts(Box::new(model)),
@@ -619,23 +640,15 @@ impl Loader for SpeechLoader {
         }
 
         if arch == SpeechLoaderType::OmniVoice {
-            let config_str = std::fs::read_to_string(&paths.config)?;
-            let cfg: OmniVoiceConfig = serde_json::from_str(&config_str)?;
-            let vb = from_mmaped_safetensors(
-                paths.get_weight_filenames().to_vec(),
-                Some(inference_tensor::DType::F32),
-                device,
-                Vec::new(),
-                false,
-                None,
-                |_| false,
-                Arc::new(|_| DeviceForLoadTensor::Base),
-            )?;
-            let model = OmniVoiceModel::load(&cfg, vb, device)?;
+            if in_situ_quant.is_some() {
+                anyhow::bail!("OmniVoice does not support in-situ quantization.")
+            }
+            let (dir, dtype) = paths.dir_and_dtype(dtype, device)?;
+            let model = OmniVoice::load(dir, dtype, device)?;
             return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
                 self.model_id.clone(),
                 SpeechModel::OmniVoice(Box::new(model)),
-                inference_tensor::DType::F32,
+                dtype,
                 match self.cfg {
                     None => SpeechGenerationConfig::omnivoice_default(),
                     Some(cfg @ SpeechGenerationConfig::OmniVoice { .. }) => cfg,
@@ -837,6 +850,97 @@ fn kokoro_paths(
     })
 }
 
+/// Whether a repo's files hold Pocket TTS's default language.
+pub(crate) fn has_default_language(files: &[String]) -> bool {
+    use pocket_tts::{DEFAULT_LANGUAGE, LANGUAGES_DIR, TOKENIZER, WEIGHTS};
+    [WEIGHTS, TOKENIZER]
+        .iter()
+        .all(|name| files.contains(&format!("{LANGUAGES_DIR}/{DEFAULT_LANGUAGE}/{name}")))
+}
+
+/// The repo and the language's folder in it that `<owner>/<repo>/languages/<language>` names, or a local language folder.
+pub(crate) fn pocket_folder(model_id: &str) -> Option<(String, String)> {
+    let path = std::path::Path::new(model_id);
+    if path.exists() {
+        let whole = path.join(pocket_tts::LANGUAGES_DIR);
+        let folder = format!(
+            "{}/{}",
+            pocket_tts::LANGUAGES_DIR,
+            pocket_tts::DEFAULT_LANGUAGE
+        );
+        return if pocket_tts::is_language_dir(path) {
+            Some((model_id.to_string(), String::new()))
+        } else {
+            pocket_tts::is_language_dir(&whole.join(pocket_tts::DEFAULT_LANGUAGE))
+                .then(|| (model_id.to_string(), folder))
+        };
+    }
+    let (repo, language) = model_id.split_once(&format!("/{}/", pocket_tts::LANGUAGES_DIR))?;
+    let named = !language.is_empty() && !language.contains('/');
+    named.then(|| {
+        (
+            repo.to_string(),
+            format!("{}/{language}", pocket_tts::LANGUAGES_DIR),
+        )
+    })
+}
+
+/// One language of Pocket TTS: its weights, its tokenizer and every voice. A repo's name alone is its English.
+fn pocket_tts_paths(
+    model_id: &str,
+    revision: Option<String>,
+    token_source: &TokenSource,
+    silent: bool,
+) -> Result<SpeechModelPaths> {
+    let (repo, folder) = pocket_folder(model_id).unwrap_or_else(|| {
+        let folder = format!(
+            "{}/{}",
+            pocket_tts::LANGUAGES_DIR,
+            pocket_tts::DEFAULT_LANGUAGE
+        );
+        (model_id.to_string(), folder)
+    });
+    let within = |file: &str| match folder.as_str() {
+        "" => file.to_string(),
+        folder => format!("{folder}/{file}"),
+    };
+    let revision = revision.unwrap_or_else(|| "main".to_string());
+    let api = crate::pipeline::hf::build_api(token_source, !silent)?.repo(Repo::with_revision(
+        repo.clone(),
+        RepoType::Model,
+        revision.clone(),
+    ));
+    let id = std::path::Path::new(&repo);
+    let get = |file: &str| crate::pipeline::hf::get_file(&api, id, file, &revision);
+    let voices_dir = within(pocket_tts::VOICES_DIR);
+    let names: Vec<String> = if id.is_dir() {
+        std::fs::read_dir(id.join(&voices_dir))?
+            .map(|entry| {
+                let name = entry?.file_name();
+                Ok(format!("{voices_dir}/{}", name.to_string_lossy()))
+            })
+            .collect::<std::io::Result<_>>()?
+    } else {
+        crate::pipeline::hf::list_repo_files(&api, id, true, &revision)?
+    };
+    let mut voices = names
+        .iter()
+        .filter(|name| {
+            name.strip_prefix(&voices_dir)
+                .and_then(|name| name.strip_prefix('/'))
+                .is_some_and(|name| name.ends_with(".safetensors"))
+        })
+        .map(|name| get(name))
+        .collect::<Result<Vec<_>>>()?;
+    voices.sort();
+    let weights = get(&within(pocket_tts::WEIGHTS))?;
+    Ok(SpeechModelPaths {
+        config: get(&within(pocket_tts::TOKENIZER))?,
+        weights: vec![weights],
+        voices,
+    })
+}
+
 /// Qwen3-TTS's files, all beside `config.json`: the talker, its tokenizer, and the codec under `speech_tokenizer/`.
 fn qwen3_tts_paths(
     model_id: &str,
@@ -974,51 +1078,28 @@ impl Pipeline for SpeechPipeline {
                 (SpeechModel::Qwen3Tts(_), _) => {
                     inference_tensor::bail!("Qwen3-TTS was given another model's speech config")
                 }
-                (
-                    SpeechModel::PocketTts(model),
-                    SpeechGenerationConfig::PocketTts {
-                        max_frames,
-                        lsd_steps,
-                    },
-                ) => {
-                    let pcm = model.synthesize(max_frames, lsd_steps)?;
-                    inference_models_speech::SpeechGenerationOutput {
-                        pcm: Arc::new(pcm),
-                        rate: model.config().sample_rate,
-                        channels: 1,
-                        words: None,
-                    }
+                (SpeechModel::PocketTts(model), SpeechGenerationConfig::PocketTts { sampling }) => {
+                    model
+                        .generate(
+                            prompt,
+                            options,
+                            &sampling,
+                            options.seed.unwrap_or_else(rand::random),
+                        )
+                        .map_err(inference_tensor::Error::msg)?
                 }
                 (SpeechModel::PocketTts(_), _) => {
                     inference_tensor::bail!("Pocket TTS was given another model's speech config")
                 }
                 (SpeechModel::OmniVoice(model), SpeechGenerationConfig::OmniVoice { sampling }) => {
-                    let ref_codes = if let Some(ref_audio) = &options.reference {
-                        Some(model.codec().encode_pcm(&ref_audio.pcm, None)?)
-                    } else {
-                        None
-                    };
-                    let ref_rms = options.reference.as_ref().map(|r| omnivoice_rms(&r.pcm));
-                    let req = OmniVoiceRequest {
-                        text: prompt,
-                        language: options.language.as_deref(),
-                        instructions: options.instructions.as_deref(),
-                        ref_text: options.reference.as_ref().and_then(|r| r.text.as_deref()),
-                        ref_codes: ref_codes.as_deref(),
-                        target_frames: 0,
-                    };
-                    let pcm = model.synthesize(
-                        &req,
-                        &sampling,
-                        options.seed.unwrap_or_else(rand::random),
-                        ref_rms,
-                    )?;
-                    inference_models_speech::SpeechGenerationOutput {
-                        pcm: Arc::new(pcm),
-                        rate: model.config().audio_tokenizer.sample_rate,
-                        channels: 1,
-                        words: None,
-                    }
+                    model
+                        .generate(
+                            prompt,
+                            options,
+                            &sampling,
+                            options.seed.unwrap_or_else(rand::random),
+                        )
+                        .map_err(inference_tensor::Error::msg)?
                 }
                 (SpeechModel::OmniVoice(_), _) => {
                     inference_tensor::bail!("OmniVoice was given another model's speech config")
@@ -1093,8 +1174,10 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::Dia(_) => Ok(()),
             SpeechModel::Kokoro(model) => model.validate(options).map_err(|err| err.to_string()),
             SpeechModel::Qwen3Tts(model) => model.validate(options).map_err(|err| err.to_string()),
-            SpeechModel::PocketTts(_) => Ok(()),
-            SpeechModel::OmniVoice(_) => Ok(()),
+            SpeechModel::PocketTts(model) => model.validate(options).map_err(|err| err.to_string()),
+            SpeechModel::OmniVoice(_) => {
+                OmniVoice::validate(options).map_err(|err| err.to_string())
+            }
             SpeechModel::Chatterbox(_) => Ok(()),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(_) => {

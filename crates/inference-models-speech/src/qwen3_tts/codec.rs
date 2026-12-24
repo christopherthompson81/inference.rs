@@ -6,10 +6,11 @@ use inference_nn::layers::masker::{CausalMaskConfig, CausalMasker, NotACache};
 use inference_nn::layers::{RmsNorm, RotaryEmbedding, Sdpa, apply_rotary_preselected_qk};
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::nn::{Embedding, LayerNorm, Linear, Module};
-use inference_tensor::{D, DType, Device, Result, Tensor};
+use inference_tensor::{DType, Device, Result, Tensor};
 
 use super::config::CodecDecoderConfig;
 use crate::layers::Activation;
+use crate::mimi::{CausalConv, CausalTransConv, linear};
 
 const CLUSTER_USAGE_EPS: f64 = 1e-5;
 const SNAKE_EPS: f64 = 1e-9;
@@ -23,125 +24,6 @@ const DECODER_KERNEL: usize = 7;
 /// Frames decoded at once, and the frames of left context each later chunk is decoded with (the reference's).
 pub const CHUNK_FRAMES: usize = 300;
 pub const CONTEXT_FRAMES: usize = 25;
-
-/// A conv padded on the left only, so each output sees its input's past.
-pub(super) struct CausalConv {
-    weight: Tensor,
-    bias: Option<Tensor>,
-    stride: usize,
-    dilation: usize,
-    groups: usize,
-    // the dilated kernel's span less the stride
-    padding: usize,
-    span: usize,
-    // pad with the edge samples instead of zeros (Mimi's downsampler)
-    replicate: bool,
-}
-
-impl CausalConv {
-    fn new(
-        in_ch: usize,
-        out_ch: usize,
-        kernel: usize,
-        dilation: usize,
-        groups: usize,
-        vb: &ShardedVarBuilder,
-    ) -> Result<Self> {
-        Self::with(
-            in_ch,
-            out_ch,
-            (kernel, 1, dilation, groups),
-            true,
-            false,
-            vb,
-        )
-    }
-
-    /// `shape` is (kernel, stride, dilation, groups).
-    pub(super) fn with(
-        in_ch: usize,
-        out_ch: usize,
-        shape: (usize, usize, usize, usize),
-        bias: bool,
-        replicate: bool,
-        vb: &ShardedVarBuilder,
-    ) -> Result<Self> {
-        let (kernel, stride, dilation, groups) = shape;
-        let span = (kernel - 1) * dilation + 1;
-        Ok(Self {
-            weight: vb.get((out_ch, in_ch / groups, kernel), "weight")?,
-            bias: bias.then(|| vb.get(out_ch, "bias")).transpose()?,
-            stride,
-            dilation,
-            groups,
-            padding: span - stride,
-            span,
-            replicate,
-        })
-    }
-}
-
-impl Module for CausalConv {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let len = xs.dim(D::Minus1)?;
-        // the reference's right padding to a whole last frame
-        let frames = (len + self.padding - self.span).div_ceil(self.stride) + 1;
-        let ideal = (frames - 1) * self.stride + self.span - self.padding;
-        let xs = if self.replicate {
-            let edge = |at: usize, n: usize| xs.narrow(D::Minus1, at, 1)?.repeat((1, 1, n));
-            let mut parts = Vec::with_capacity(3);
-            if self.padding > 0 {
-                parts.push(edge(0, self.padding)?);
-            }
-            parts.push(xs.clone());
-            if ideal > len {
-                parts.push(edge(len - 1, ideal - len)?);
-            }
-            Tensor::cat(&parts, D::Minus1)?
-        } else {
-            xs.pad_with_zeros(D::Minus1, self.padding, ideal - len)?
-        };
-        let ys = xs.conv1d(&self.weight, 0, self.stride, self.dilation, self.groups)?;
-        match &self.bias {
-            Some(bias) => ys.broadcast_add(&bias.reshape((1, (), 1))?),
-            None => Ok(ys),
-        }
-    }
-}
-
-/// A transposed conv trimmed on the right, so it stays causal.
-struct CausalTransConv {
-    weight: Tensor,
-    bias: Tensor,
-    stride: usize,
-    trim: usize,
-}
-
-impl CausalTransConv {
-    fn new(
-        in_ch: usize,
-        out_ch: usize,
-        kernel: usize,
-        stride: usize,
-        vb: &ShardedVarBuilder,
-    ) -> Result<Self> {
-        Ok(Self {
-            weight: vb.get((in_ch, out_ch, kernel), "weight")?,
-            bias: vb.get(out_ch, "bias")?,
-            stride,
-            trim: kernel - stride,
-        })
-    }
-}
-
-impl Module for CausalTransConv {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let ys = xs.conv_transpose1d(&self.weight, 0, 0, self.stride, 1, 1)?;
-        let ys = ys.broadcast_add(&self.bias.reshape((1, (), 1))?)?;
-        let len = ys.dim(D::Minus1)?;
-        ys.narrow(D::Minus1, 0, len - self.trim)
-    }
-}
 
 /// `x + sin(x * e^alpha)^2 / e^beta`, per channel.
 struct SnakeBeta {
@@ -273,17 +155,6 @@ impl Module for DecoderBlock {
         }
         Ok(xs)
     }
-}
-
-pub(super) fn linear(
-    in_dim: usize,
-    out_dim: usize,
-    bias: bool,
-    vb: &ShardedVarBuilder,
-) -> Result<Linear> {
-    let weight = vb.get((out_dim, in_dim), "weight")?;
-    let bias = bias.then(|| vb.get(out_dim, "bias")).transpose()?;
-    Ok(Linear::new(weight, bias))
 }
 
 struct TransformerLayer {

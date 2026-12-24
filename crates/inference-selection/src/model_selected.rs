@@ -24,6 +24,9 @@ pub struct SpeechGenerationSpec {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub top_k: Option<usize>,
+    /// OmniVoice's passes over the utterance, or Pocket TTS's steps for a frame.
+    #[serde(default)]
+    pub steps: Option<usize>,
     /// Kokoro's default speaking rate, which a request's `speed` overrides.
     #[serde(default)]
     pub speed: Option<f32>,
@@ -31,57 +34,63 @@ pub struct SpeechGenerationSpec {
 
 impl SpeechGenerationSpec {
     pub fn into_config(self, arch: SpeechLoaderType) -> SpeechGenerationConfig {
-        match (
-            arch,
-            SpeechGenerationConfig::dia_default(),
-            SpeechGenerationConfig::kokoro_default(),
-        ) {
-            (
-                SpeechLoaderType::Dia,
-                SpeechGenerationConfig::Dia {
-                    max_tokens,
-                    cfg_scale,
-                    temperature,
-                    top_p,
-                    top_k,
-                },
-                _,
-            ) => SpeechGenerationConfig::Dia {
-                max_tokens: self.max_tokens.or(max_tokens),
-                cfg_scale: self.cfg_scale.unwrap_or(cfg_scale),
-                temperature: self.temperature.unwrap_or(temperature),
-                top_p: self.top_p.unwrap_or(top_p),
-                top_k: self.top_k.or(top_k),
-            },
-            (SpeechLoaderType::Kokoro, _, SpeechGenerationConfig::Kokoro { speed }) => {
-                SpeechGenerationConfig::Kokoro {
-                    speed: self.speed.unwrap_or(speed),
-                }
+        fn set<T>(default: &mut T, given: Option<T>) {
+            if let Some(given) = given {
+                *default = given;
             }
-            (SpeechLoaderType::Qwen3Tts, _, _) => {
-                let sampling = inference_core::Qwen3TtsSampling::default();
-                SpeechGenerationConfig::Qwen3Tts {
-                    sampling: inference_core::Qwen3TtsSampling {
-                        temperature: self.temperature.unwrap_or(sampling.temperature),
-                        top_p: self.top_p.unwrap_or(sampling.top_p),
-                        top_k: self.top_k.unwrap_or(sampling.top_k),
-                        max_frames: self.max_tokens.unwrap_or(sampling.max_frames),
-                        ..sampling
-                    },
-                }
-            }
-            (SpeechLoaderType::Lfm2Audio, _, _) => {
-                let sampling = inference_core::Lfm2AudioSampling::default();
-                SpeechGenerationConfig::Lfm2Audio {
-                    sampling: inference_core::Lfm2AudioSampling {
-                        temperature: self.temperature.unwrap_or(sampling.temperature),
-                        top_k: self.top_k.unwrap_or(sampling.top_k),
-                        max_frames: self.max_tokens.unwrap_or(sampling.max_frames),
-                    },
-                }
-            }
-            (_, dia, kokoro) => unreachable!("defaults are {dia:?} and {kokoro:?}"),
         }
+        let mut config = match arch {
+            SpeechLoaderType::Dia => SpeechGenerationConfig::dia_default(),
+            SpeechLoaderType::Kokoro => SpeechGenerationConfig::kokoro_default(),
+            SpeechLoaderType::Qwen3Tts => SpeechGenerationConfig::qwen3_tts_default(),
+            SpeechLoaderType::PocketTts => SpeechGenerationConfig::pocket_tts_default(),
+            SpeechLoaderType::OmniVoice => SpeechGenerationConfig::omnivoice_default(),
+            SpeechLoaderType::Chatterbox => SpeechGenerationConfig::chatterbox_default(),
+            SpeechLoaderType::Lfm2Audio => SpeechGenerationConfig::lfm2_audio_default(),
+        };
+        match &mut config {
+            SpeechGenerationConfig::Dia {
+                max_tokens,
+                cfg_scale,
+                temperature,
+                top_p,
+                top_k,
+            } => {
+                *max_tokens = self.max_tokens.or(*max_tokens);
+                *top_k = self.top_k.or(*top_k);
+                set(cfg_scale, self.cfg_scale);
+                set(temperature, self.temperature);
+                set(top_p, self.top_p);
+            }
+            SpeechGenerationConfig::Kokoro { speed } => set(speed, self.speed),
+            SpeechGenerationConfig::Qwen3Tts { sampling } => {
+                set(&mut sampling.temperature, self.temperature);
+                set(&mut sampling.top_p, self.top_p);
+                set(&mut sampling.top_k, self.top_k);
+                set(&mut sampling.max_frames, self.max_tokens);
+            }
+            SpeechGenerationConfig::PocketTts { sampling } => {
+                sampling.max_frames = self.max_tokens.or(sampling.max_frames);
+                set(&mut sampling.temperature, self.temperature);
+                set(&mut sampling.steps, self.steps);
+            }
+            SpeechGenerationConfig::OmniVoice { sampling } => {
+                set(&mut sampling.steps, self.steps);
+                set(&mut sampling.guidance_scale, self.cfg_scale);
+                set(&mut sampling.position_temperature, self.temperature);
+            }
+            SpeechGenerationConfig::Chatterbox { sampling } => {
+                set(&mut sampling.temperature, self.temperature);
+                set(&mut sampling.cfg_weight, self.cfg_scale);
+                set(&mut sampling.top_p, self.top_p);
+            }
+            SpeechGenerationConfig::Lfm2Audio { sampling } => {
+                set(&mut sampling.temperature, self.temperature);
+                set(&mut sampling.top_k, self.top_k);
+                set(&mut sampling.max_frames, self.max_tokens);
+            }
+        }
+        config
     }
 }
 
