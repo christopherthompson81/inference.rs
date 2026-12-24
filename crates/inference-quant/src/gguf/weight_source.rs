@@ -2349,6 +2349,8 @@ mod tests {
     #[test]
     fn a_raw_linear_applies_its_tensor_wide_scale() -> Result<()> {
         const SCALE: f32 = 0.25;
+        const ACTIVATION_BLOCK: usize = 32;
+        const MAX_OFF: f32 = 1e-5;
         let (_file, source, data) = scaled_nvfp4(None, &[SCALE], DType::F32)?;
         let linear = source
             .load_linear("model.w", &Device::Cpu, Shard::default())?
@@ -2358,23 +2360,23 @@ mod tests {
             (2, IN_DIM),
             &Device::Cpu,
         )?;
-        let xs = Tensor::randn(0f32, 1f32, (3, IN_DIM), &Device::Cpu)?;
-        // the CPU dot reads the activations as Q8_0 blocks, as llama.cpp's NVFP4 dot does
-        let q8 = super::super::requantize::quantize_matrix(
-            GgufType::Q8_0,
-            IN_DIM,
-            &xs.flatten_all()?.to_vec1::<f32>()?,
-            None,
-            xs.dim(0)?,
-            super::super::requantize::Quantizer::default(),
-        )?;
-        let xs_q8 = Tensor::from_vec(
-            super::super::raw::dequantize_rows(GgufType::Q8_0, IN_DIM, &q8)?,
-            xs.dims(),
-            &Device::Cpu,
-        )?;
-        let expected = (xs_q8.matmul(&weight.t()?)? * f64::from(SCALE))?;
-        assert_close(&linear.forward(&xs)?, &expected)?;
+        let xs = (0..3 * IN_DIM)
+            .map(|i| (i as f32 * 0.7).sin() * 3.0)
+            .collect::<Vec<_>>();
+        // the CPU dot reads the activations in int8 blocks, as llama.cpp's NVFP4 dot does, but with an f32 step
+        let mut rounded = xs.clone();
+        for block in rounded.as_chunks_mut::<ACTIVATION_BLOCK>().0 {
+            let largest = block.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for v in block {
+                *v = (*v * (127.0 / largest)).round() * (largest / 127.0);
+            }
+        }
+        let shape = (3, IN_DIM);
+        let rounded = Tensor::from_vec(rounded, shape, &Device::Cpu)?;
+        let expected = (rounded.matmul(&weight.t()?)? * f64::from(SCALE))?;
+        let output = linear.forward(&Tensor::from_vec(xs, shape, &Device::Cpu)?)?;
+        let off = (output - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(off < MAX_OFF, "off by {off}");
         assert_close(&linear.dequantize_w()?, &(weight * f64::from(SCALE))?)?;
         Ok(())
     }
