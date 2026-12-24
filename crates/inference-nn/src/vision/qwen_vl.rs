@@ -427,7 +427,7 @@ impl PatchMerger {
         vb: ShardedVarBuilder,
     ) -> Result<Self> {
         let hidden_size = context_dim * spatial_merge_size.pow(2);
-        let ln_q = VisionNorm::new(norm, context_dim, vb.pp("ln_q"))?;
+        let ln_q = |vb| VisionNorm::new(norm, context_dim, vb);
         Self::with_linear(ln_q, [dim, hidden_size], vb, layers::linear)
     }
 
@@ -439,15 +439,15 @@ impl PatchMerger {
         vb: ShardedVarBuilder,
     ) -> Result<Self> {
         let hidden_size = context_dim * spatial_merge_size.pow(2);
-        let ln_q = VisionNorm::Layer(LayerNorm::new_no_bias(
-            vb.pp("ln_q").get(context_dim, "weight")?,
-            NORM_EPS,
-        ));
+        let ln_q = |vb: ShardedVarBuilder| {
+            let weight = vb.get(context_dim, "weight")?;
+            Ok(VisionNorm::Layer(LayerNorm::new_no_bias(weight, NORM_EPS)))
+        };
         Self::with_linear(ln_q, [dim, hidden_size], vb, layers::linear_no_bias)
     }
 
     fn with_linear(
-        ln_q: VisionNorm,
+        ln_q: impl FnOnce(ShardedVarBuilder) -> Result<VisionNorm>,
         [dim, hidden_size]: [usize; 2],
         vb: ShardedVarBuilder,
         linear: fn(usize, usize, ShardedVarBuilder) -> Result<Linear>,
@@ -455,7 +455,7 @@ impl PatchMerger {
         let mlp0 = linear(hidden_size, hidden_size, vb.pp("mlp.0"))?;
         let mlp2 = linear(hidden_size, dim, vb.pp("mlp.2"))?;
         Ok(Self {
-            ln_q,
+            ln_q: ln_q(vb.pp("ln_q"))?,
             mlp0,
             mlp2,
             hidden_size,
