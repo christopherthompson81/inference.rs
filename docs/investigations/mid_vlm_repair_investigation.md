@@ -339,3 +339,17 @@ the same cut to Q3_K_S and all on the GPU, and the safetensors quantized to Q8_0
 
 **Implication**: Phi-4-reasoning-vision goes on the supported list. Its answers begin with `<nothink>` or `<think>`, which the
 published code drops as special tokens.
+
+## Run 17 - 2026-12-24 02:35
+
+**Question**: does everything pass together, and does dots.ocr agree in f32?
+
+**Commands**: `scripts/small_vlm_parity.py dots_ocr` as in run 14 in f32 on the CPU; `scripts/local_ci.sh --lint`; `--tests --cuda`
+without `a_full_device_evicts_the_idle_model`; `--vulkan`.
+
+**Findings**:
+- dots.ocr in f32 gives the published code's tokens in all 13 answers. The largest log-probability difference is 0.0232.
+- The suite passes: 3972 tests on the CPU, 4229 on CUDA.
+- Vulkan passed 269 of 270. The other was a list of known gaps, one of which is closed: Qwen2.5-VL in bf16 was off by more than
+  its bound and no longer is, now that its tower does not round the rotary angles. The list is updated for NVIDIA. AMD's was
+  not run here.
