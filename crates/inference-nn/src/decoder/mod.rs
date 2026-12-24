@@ -19,8 +19,8 @@ use crate::{
     kv_cache::{EitherCache, KvCache, NormalCache, NormalCacheType},
     layers::{
         Activation, CausalMasker, F32RmsNorm, FusedGateUpMlp, Gemma3RopeScalingConfig,
-        Gemma3RopeSpec, Gemma3RotaryEmbedding, GemmaRmsNorm, Llama3RopeConfig, Llama3RopeSpec,
-        Llama3RotaryEmbedding, Mlp, PhiRopeConfig, PhiRotaryEmbedding, PlainMlp,
+        Gemma3RopeSpec, Gemma3RotaryEmbedding, GemmaRmsNorm, GetFloatInfo, Llama3RopeConfig,
+        Llama3RopeSpec, Llama3RotaryEmbedding, Mlp, PhiRopeConfig, PhiRotaryEmbedding, PlainMlp,
         Qwen2VLRotaryEmbedding, Qwen3VLRotaryEmbedding, RmsNorm, RopeSection, RotaryEmbedding,
         SectionedRotaryEmbedding, XIelu, YarnRopeConfig, embedding,
         embedding_with_legacy_tied_uqff, layer_norm, masker::CausalMaskConfig,
@@ -2287,8 +2287,7 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     option_head: Option<crate::option_head::OptionHead>,
     final_logit_softcap: Option<f32>,
     logit_scale: Option<f64>,
-    // `(vocab)`, zero but for the muted tokens
-    muted: Option<Tensor>,
+    muted: Option<MutedTokens>,
     mlp: MlpKind,
     cache: EitherCache,
     max_seq_len: usize,
@@ -2388,25 +2387,45 @@ impl CausalLm {
             cfg,
         )?;
         model.logit_scale = spec.logit_scale;
-        model.muted = muted_logits(&spec.muted_tokens, spec.vocab_size, &model.stack.device)?;
+        model.muted = MutedTokens::new(&spec.muted_tokens, spec.vocab_size, &model.stack.device)?;
         model.mtp = mtp.map(|head| Box::new(head) as Box<dyn mtp::BuiltinMtpHead>);
         Ok(model)
     }
 }
 
-/// What added to the logits leaves `tokens` the lowest there are; the lowest finite value, so that scores stay numbers.
-fn muted_logits(tokens: &[u32], vocab_size: usize, device: &Device) -> Result<Option<Tensor>> {
-    if tokens.is_empty() {
-        return Ok(None);
-    }
-    let mut added = vec![0f32; vocab_size];
-    for &token in tokens {
-        match added.get_mut(token as usize) {
-            Some(added) => *added = f32::MIN,
-            None => inference_tensor::bail!("token {token} is past a vocabulary of {vocab_size}"),
+/// Tokens whose logits are always the lowest finite value, so that their scores stay numbers.
+struct MutedTokens {
+    // `(vocab)`, one at a muted token
+    muted: Tensor,
+    kept: Tensor,
+}
+
+impl MutedTokens {
+    fn new(tokens: &[u32], vocab_size: usize, device: &Device) -> Result<Option<Self>> {
+        if tokens.is_empty() {
+            return Ok(None);
         }
+        let mut muted = vec![0f32; vocab_size];
+        for &token in tokens {
+            match muted.get_mut(token as usize) {
+                Some(muted) => *muted = 1.,
+                None => {
+                    inference_tensor::bail!("token {token} is past a vocabulary of {vocab_size}")
+                }
+            }
+        }
+        let muted = Tensor::from_vec(muted, vocab_size, device)?;
+        let kept = (1. - &muted)?;
+        Ok(Some(Self { muted, kept }))
     }
-    Tensor::from_vec(added, vocab_size, device).map(Some)
+
+    fn apply(&self, logits: &Tensor) -> Result<Tensor> {
+        let dtype = logits.dtype();
+        let lowest = (self.muted.to_dtype(dtype)? * dtype.finfo()?.min)?;
+        logits
+            .broadcast_mul(&self.kept.to_dtype(dtype)?)?
+            .broadcast_add(&lowest)
+    }
 }
 
 impl<F: LayerFfn> DecoderStack<AttentionBlock, F> {
@@ -2710,7 +2729,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             None => logits,
         };
         match &self.muted {
-            Some(muted) => logits.broadcast_add(&muted.to_dtype(logits.dtype())?),
+            Some(muted) => muted.apply(&logits),
             None => Ok(logits),
         }
     }
@@ -3025,6 +3044,21 @@ mod tests {
         let expected = [1.000_048_8, 1.071_773_5, 1.148_698_4];
         for (got, want) in scaled.to_vec1::<f32>()?.into_iter().zip(expected) {
             assert!((got - want).abs() < 1e-6, "{got} != {want}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn muted_logits_stay_finite_in_every_dtype() -> Result<()> {
+        let muted = MutedTokens::new(&[1], 2, &Device::Cpu)?.expect("one muted token");
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let logits = Tensor::new(&[[-20f32, -60.]], &Device::Cpu)?.to_dtype(dtype)?;
+            let out = muted.apply(&logits)?.to_dtype(DType::F32)?;
+            let out = out.flatten_all()?.to_vec1::<f32>()?;
+            assert!(
+                out[0] == -20. && out[1] < -6e4 && out[1].is_finite(),
+                "{out:?}"
+            );
         }
         Ok(())
     }
