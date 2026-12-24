@@ -1,83 +1,100 @@
-//! Rule-based duration estimator (`RuleDurationEstimator`): predicts the number of
-//! 25 fps codec frames for target text, optionally scaled by a reference clip's speaking rate.
+//! How many frames a text takes to speak (`RuleDurationEstimator`): each character weighs about as long as it takes to say,
+//! against a clip whose text and length are known.
 
-/// Estimates target audio length in codec frames before masked-diffusion sampling.
-#[derive(Debug, Clone, Copy)]
-pub struct RuleDurationEstimator {
-    /// Codec frames per second (25.0 for Higgs Audio v2: 24 kHz / hop 960).
-    pub frame_rate: f32,
-    /// Fallback speaking rate in weighted character units per second when no reference is given.
-    pub default_units_per_sec: f32,
-    /// Lower and upper bounds on generated frame count.
-    pub min_frames: usize,
-    pub max_frames: usize,
-}
+use unicode_categories::UnicodeCategories;
 
-impl Default for RuleDurationEstimator {
-    fn default() -> Self {
-        Self {
-            frame_rate: 25.0,
-            default_units_per_sec: 12.0,
-            min_frames: 12,
-            max_frames: 1500,
+// the text and frames of a voice of ordinary pace, for when there is no clip
+const DEFAULT_TEXT: &str = "Nice to meet you.";
+const DEFAULT_FRAMES: usize = 25;
+// below this many frames the estimate is raised, by the cube root of how far below it is
+const SHORT_FRAMES: f64 = 50.0;
+const SHORT_BOOST: f64 = 3.0;
+
+const LATIN: f64 = 1.0;
+const SPACE: f64 = 0.2;
+const PUNCTUATION: f64 = 0.5;
+const DIGIT: f64 = 3.5;
+const TATWEEL: char = '\u{640}';
+/// The last code point of each run of scripts, and what a letter of it weighs beside a Latin one.
+const SCRIPTS: [(u32, f64); 34] = [
+    (0x058F, 1.0),
+    (0x08FF, 1.5),
+    (0x0DFF, 1.8),
+    (0x0EFF, 1.5),
+    (0x109F, 1.8),
+    (0x10FF, 1.0),
+    (0x11FF, 2.5),
+    (0x139F, 3.0),
+    (0x177F, 1.0),
+    (0x17FF, 1.8),
+    (0x18FF, 1.0),
+    (0x1C7F, 1.8),
+    (0x1CBF, 1.0),
+    (0x1CFF, 1.8),
+    (0x1EFF, 1.0),
+    (0x30FF, 2.2),
+    (0x312F, 3.0),
+    (0x318F, 2.5),
+    (0xA4CF, 3.0),
+    (0xA7FF, 1.0),
+    (0xA82F, 1.8),
+    (0xA87F, 1.0),
+    (0xA95F, 1.8),
+    (0xA97F, 2.5),
+    (0xAAFF, 1.8),
+    (0xAB2F, 3.0),
+    (0xABBF, 1.0),
+    (0xABFF, 1.8),
+    (0xD7AF, 2.5),
+    (0xFAFF, 3.0),
+    (0xFDFF, 1.5),
+    (0xFE6F, 1.0),
+    (0xFEFF, 1.5),
+    (0xFFEF, 1.0),
+];
+const HISTORIC_CJK: u32 = 0x20000;
+const CJK: f64 = 3.0;
+
+fn weight(c: char) -> f64 {
+    if c.is_ascii_alphabetic() {
+        LATIN
+    } else if c == TATWEEL || c.is_mark() {
+        0.0
+    } else if c.is_punctuation() || c.is_symbol() {
+        PUNCTUATION
+    } else if c.is_separator() {
+        SPACE
+    } else if c.is_number() {
+        DIGIT
+    } else {
+        let code = u32::from(c);
+        match SCRIPTS.get(SCRIPTS.partition_point(|(last, _)| *last < code)) {
+            Some((_, weight)) => *weight,
+            None if code > HISTORIC_CJK => CJK,
+            None => LATIN,
         }
     }
 }
 
-impl RuleDurationEstimator {
-    /// Computes weighted speaking length for a string, counting CJK/syllabic scripts higher
-    /// than ASCII letters and punctuation pauses.
-    pub fn weighted_units(text: &str) -> f32 {
-        let mut units = 0.0_f32;
-        for ch in text.chars() {
-            if ch.is_whitespace() {
-                units += 0.2;
-            } else if matches!(ch, '.' | '!' | '?' | ';' | '。' | '！' | '？') {
-                units += 1.5;
-            } else if matches!(ch, ',' | ':' | '，' | '、' | '；') {
-                units += 0.8;
-            } else if is_cjk(ch) {
-                units += 1.8;
-            } else if ch.is_alphanumeric() {
-                units += 1.0;
-            } else {
-                units += 0.4;
-            }
-        }
-        units.max(1.0)
-    }
-
-    /// Estimates the frame count for `target_text`.
-    /// When `ref_text` and `ref_frames` are both provided, the speaking rate measured from
-    /// the reference clip drives the target duration.
-    pub fn estimate(
-        &self,
-        target_text: &str,
-        ref_text: Option<&str>,
-        ref_frames: Option<usize>,
-    ) -> usize {
-        let target_units = Self::weighted_units(target_text);
-        let rate_frames_per_unit = match (ref_text, ref_frames) {
-            (Some(rt), Some(rf)) if rf > 0 => {
-                let ref_units = Self::weighted_units(rt);
-                #[allow(clippy::cast_precision_loss)]
-                let rf_f = rf as f32;
-                (rf_f / ref_units).clamp(0.4, 8.0)
-            }
-            _ => self.frame_rate / self.default_units_per_sec.max(1.0),
-        };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let est = (target_units * rate_frames_per_unit).ceil() as usize;
-        est.clamp(self.min_frames, self.max_frames)
-    }
+fn total(text: &str) -> f64 {
+    text.chars().map(weight).sum()
 }
 
-fn is_cjk(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x3040..=0x30FF // Hiragana & Katakana
-            | 0x3400..=0x4DBF // CJK Unified Ext A
-            | 0x4E00..=0x9FFF // CJK Unified
-            | 0xAC00..=0xD7AF // Hangul Syllables
-    )
+/// The frames `text` takes at `speed`, in the voice of a clip whose text and frames are `reference`.
+pub fn frames(text: &str, reference: Option<(&str, usize)>, speed: f32) -> usize {
+    let (said, length) = reference
+        .filter(|(said, _)| !said.is_empty())
+        .unwrap_or((DEFAULT_TEXT, DEFAULT_FRAMES));
+    let said = total(said);
+    if said == 0.0 || length == 0 {
+        return 1;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let mut frames = total(text) / (said / length as f64);
+    if frames < SHORT_FRAMES {
+        frames = SHORT_FRAMES * (frames / SHORT_FRAMES).powf(1.0 / SHORT_BOOST);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let frames = (frames / f64::from(speed)) as usize;
+    frames.max(1)
 }

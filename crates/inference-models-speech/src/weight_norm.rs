@@ -41,6 +41,18 @@ pub fn conv1d(
     Ok(Conv1d::new(weight, Some(vb.get(out_c, "bias")?), config))
 }
 
+pub fn conv_transpose1d(
+    in_c: usize,
+    out_c: usize,
+    kernel_size: usize,
+    config: ConvTranspose1dConfig,
+    vb: VarBuilder,
+) -> Result<ConvTranspose1d> {
+    let weight = vb.get((in_c, out_c / config.groups, kernel_size), "weight")?;
+    let bias = vb.get(out_c, "bias")?;
+    Ok(ConvTranspose1d::new(weight, Some(bias), config))
+}
+
 pub fn conv_transpose1d_weight_norm(
     in_c: usize,
     out_c: usize,

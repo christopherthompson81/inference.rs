@@ -24,9 +24,7 @@ use indexmap::IndexMap;
 use inference_gguf::audiocpp::AudioCppGguf;
 use inference_models_speech::chatterbox::{ChatterboxConfig, ChatterboxModel};
 use inference_models_speech::kokoro::{GGUF_EXTENSION, KokoroConfig, KokoroTts, is_kokoro_gguf};
-use inference_models_speech::omnivoice::{
-    OmniVoiceConfig, OmniVoiceModel, OmniVoiceRequest, rms as omnivoice_rms,
-};
+use inference_models_speech::omnivoice::{self, OmniVoice, OmniVoiceConfig};
 use inference_models_speech::pocket_tts::{PocketTtsConfig, PocketTtsModel};
 use inference_models_speech::qwen3_tts::{self, Qwen3Tts, Qwen3TtsConfig};
 use inference_models_speech::{DiaConfig, DiaPipeline, SpeechOptions};
@@ -107,6 +105,9 @@ impl SpeechLoaderType {
         if DiaConfig::from_json(config).is_ok() {
             return Some(Self::Dia);
         }
+        if OmniVoiceConfig::from_json(config).is_ok() {
+            return Some(Self::OmniVoice);
+        }
         None
     }
 }
@@ -116,6 +117,25 @@ pub struct SpeechModelPaths {
     weights: Vec<PathBuf>,
     config: PathBuf,
     voices: Vec<PathBuf>,
+}
+
+impl SpeechModelPaths {
+    /// The directory the config is in, and the dtype `dtype` means on `device`, whose kernels are made sure of.
+    fn dir_and_dtype(
+        &self,
+        dtype: &dyn crate::TryIntoDType,
+        device: &Device,
+    ) -> Result<(&std::path::Path, inference_tensor::DType)> {
+        let dir = self
+            .config
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("`{}` has no directory", self.config.display()))?;
+        crate::pipeline::loading::ensure_cuda_kernels(std::slice::from_ref(device))?;
+        let dtype = DeviceMapSetting::dummy()
+            .into_mapper(usize::MAX, device, None, std::slice::from_ref(device))?
+            .get_min_dtype(dtype)?;
+        Ok((dir, dtype))
+    }
 }
 
 impl ModelPaths for SpeechModelPaths {
@@ -229,7 +249,7 @@ enum SpeechModel {
     Kokoro(Box<KokoroTts>),
     Qwen3Tts(Box<Qwen3Tts>),
     PocketTts(Box<PocketTtsModel>),
-    OmniVoice(Box<OmniVoiceModel>),
+    OmniVoice(Box<OmniVoice>),
     Chatterbox(Box<ChatterboxModel>),
     #[cfg(feature = "models-ssm")]
     Lfm2Audio(Box<Lfm2AudioSpeaker>),
@@ -293,7 +313,7 @@ fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     }
     SpeechLoaderType::auto_detect_from_config(&json).ok_or_else(|| {
         anyhow::anyhow!(
-            "`{}` is not a Dia, Kokoro, Qwen3-TTS or LFM2-Audio config; pass the architecture explicitly",
+            "`{}` is not a Dia, Kokoro, Qwen3-TTS, OmniVoice or LFM2-Audio config; pass the architecture explicitly",
             config.display()
         )
     })
@@ -385,6 +405,11 @@ impl Loader for SpeechLoader {
         }
         if arch == SpeechLoaderType::Qwen3Tts {
             let paths = qwen3_tts_paths(&self.model_id, revision, &token_source, silent)?;
+            return self.load_model_from_path(&paths, options);
+        }
+        if arch == SpeechLoaderType::OmniVoice {
+            let files = omnivoice::FILES;
+            let paths = beside_config(&self.model_id, revision, &token_source, silent, &files)?;
             return self.load_model_from_path(&paths, options);
         }
         #[cfg(feature = "models-ssm")]
@@ -571,14 +596,7 @@ impl Loader for SpeechLoader {
             if in_situ_quant.is_some() {
                 anyhow::bail!("LFM2-Audio does not support in-situ quantization when it speaks.")
             }
-            crate::pipeline::loading::ensure_cuda_kernels(std::slice::from_ref(device))?;
-            let dtype = DeviceMapSetting::dummy()
-                .into_mapper(usize::MAX, device, None, std::slice::from_ref(device))?
-                .get_min_dtype(dtype)?;
-            let dir = paths
-                .config
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("`{}` has no directory", paths.config.display()))?;
+            let (dir, dtype) = paths.dir_and_dtype(dtype, device)?;
             let model = Lfm2AudioSpeaker::load(dir, dtype, device)?;
             return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
                 self.model_id.clone(),
@@ -619,23 +637,15 @@ impl Loader for SpeechLoader {
         }
 
         if arch == SpeechLoaderType::OmniVoice {
-            let config_str = std::fs::read_to_string(&paths.config)?;
-            let cfg: OmniVoiceConfig = serde_json::from_str(&config_str)?;
-            let vb = from_mmaped_safetensors(
-                paths.get_weight_filenames().to_vec(),
-                Some(inference_tensor::DType::F32),
-                device,
-                Vec::new(),
-                false,
-                None,
-                |_| false,
-                Arc::new(|_| DeviceForLoadTensor::Base),
-            )?;
-            let model = OmniVoiceModel::load(&cfg, vb, device)?;
+            if in_situ_quant.is_some() {
+                anyhow::bail!("OmniVoice does not support in-situ quantization.")
+            }
+            let (dir, dtype) = paths.dir_and_dtype(dtype, device)?;
+            let model = OmniVoice::load(dir, dtype, device)?;
             return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
                 self.model_id.clone(),
                 SpeechModel::OmniVoice(Box::new(model)),
-                inference_tensor::DType::F32,
+                dtype,
                 match self.cfg {
                     None => SpeechGenerationConfig::omnivoice_default(),
                     Some(cfg @ SpeechGenerationConfig::OmniVoice { .. }) => cfg,
@@ -993,32 +1003,14 @@ impl Pipeline for SpeechPipeline {
                     inference_tensor::bail!("Pocket TTS was given another model's speech config")
                 }
                 (SpeechModel::OmniVoice(model), SpeechGenerationConfig::OmniVoice { sampling }) => {
-                    let ref_codes = if let Some(ref_audio) = &options.reference {
-                        Some(model.codec().encode_pcm(&ref_audio.pcm, None)?)
-                    } else {
-                        None
-                    };
-                    let ref_rms = options.reference.as_ref().map(|r| omnivoice_rms(&r.pcm));
-                    let req = OmniVoiceRequest {
-                        text: prompt,
-                        language: options.language.as_deref(),
-                        instructions: options.instructions.as_deref(),
-                        ref_text: options.reference.as_ref().and_then(|r| r.text.as_deref()),
-                        ref_codes: ref_codes.as_deref(),
-                        target_frames: 0,
-                    };
-                    let pcm = model.synthesize(
-                        &req,
-                        &sampling,
-                        options.seed.unwrap_or_else(rand::random),
-                        ref_rms,
-                    )?;
-                    inference_models_speech::SpeechGenerationOutput {
-                        pcm: Arc::new(pcm),
-                        rate: model.config().audio_tokenizer.sample_rate,
-                        channels: 1,
-                        words: None,
-                    }
+                    model
+                        .generate(
+                            prompt,
+                            options,
+                            &sampling,
+                            options.seed.unwrap_or_else(rand::random),
+                        )
+                        .map_err(inference_tensor::Error::msg)?
                 }
                 (SpeechModel::OmniVoice(_), _) => {
                     inference_tensor::bail!("OmniVoice was given another model's speech config")
@@ -1094,7 +1086,9 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::Kokoro(model) => model.validate(options).map_err(|err| err.to_string()),
             SpeechModel::Qwen3Tts(model) => model.validate(options).map_err(|err| err.to_string()),
             SpeechModel::PocketTts(_) => Ok(()),
-            SpeechModel::OmniVoice(_) => Ok(()),
+            SpeechModel::OmniVoice(_) => {
+                OmniVoice::validate(options).map_err(|err| err.to_string())
+            }
             SpeechModel::Chatterbox(_) => Ok(()),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(_) => {

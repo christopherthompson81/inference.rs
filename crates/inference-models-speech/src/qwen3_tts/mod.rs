@@ -20,13 +20,14 @@ use rand::SeedableRng;
 use rand_isaac::Isaac64Rng;
 use tokenizers::Tokenizer;
 
+use crate::stack::StackCache;
 use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference, utils::sample_token};
 use codec::CodecDecoder;
 pub use config::CodecConfig;
 pub use config::Qwen3TtsConfig;
 use encoder::CodecEncoder;
 use speaker::SpeakerEncoder;
-use talker::{StackCache, Talker};
+use talker::Talker;
 
 pub const CONFIG: &str = "config.json";
 const WEIGHTS: &str = "model.safetensors";

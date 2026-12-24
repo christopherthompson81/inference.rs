@@ -83,6 +83,58 @@ pub fn resample(
     ))
 }
 
+// torchaudio's defaults: zero crossings each side, and the cutoff as a part of the lower Nyquist
+const HANN_LOWPASS_WIDTH: f64 = 6.0;
+const HANN_ROLLOFF: f64 = 0.99;
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// `torchaudio.functional.resample` at its defaults (a short Hann-windowed sinc), for a model whose own code resamples so.
+pub fn resample_hann(samples: &[f32], from_rate: u32, to_rate: u32) -> std::borrow::Cow<'_, [f32]> {
+    if from_rate == to_rate {
+        return std::borrow::Cow::Borrowed(samples);
+    }
+    let (from, to) = (from_rate as usize, to_rate as usize);
+    let common = gcd(from, to);
+    let (from, to) = (from / common, to / common);
+    let cutoff = from.min(to) as f64 * HANN_ROLLOFF;
+    let width = (HANN_LOWPASS_WIDTH * from as f64 / cutoff).ceil() as usize;
+    let taps = 2 * width + from;
+    // one filter per output phase, over the taps around an input step of `from` samples
+    let filters = (0..to)
+        .map(|phase| {
+            (0..taps)
+                .map(|i| {
+                    let t = (i as f64 - width as f64) / from as f64 - phase as f64 / to as f64;
+                    let t = (t * cutoff).clamp(-HANN_LOWPASS_WIDTH, HANN_LOWPASS_WIDTH);
+                    let window = (t * std::f64::consts::PI / HANN_LOWPASS_WIDTH / 2.0)
+                        .cos()
+                        .powi(2);
+                    let sinc = if t == 0.0 {
+                        1.0
+                    } else {
+                        (t * std::f64::consts::PI).sin() / (t * std::f64::consts::PI)
+                    };
+                    (sinc * window * cutoff / from as f64) as f32
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let len = (samples.len() * to).div_ceil(from);
+    let at = |i: usize| {
+        let start = (i / to) * from;
+        let filter = &filters[i % to];
+        let first = width.saturating_sub(start);
+        let last = taps.min(samples.len() + width - start);
+        (first..last)
+            .map(|tap| filter[tap] * samples[start + tap - width])
+            .sum::<f32>()
+    };
+    std::borrow::Cow::Owned((0..len).map(at).collect())
+}
+
 /// [`resample`] over audio that arrives in pieces: rubato's sinc resampler fed fixed chunks, its state carried
 /// across pushes, so a stream at another rate reaches a model at its own.
 pub struct StreamResampler {

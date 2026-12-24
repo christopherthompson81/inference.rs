@@ -195,6 +195,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Dia` | Dia | <details><summary><code>nari-labs/Dia-1.6B</code></summary><code>inference run -m nari-labs/Dia-1.6B</code></details> |
 | `Kokoro` | Kokoro | <details><summary><code>hexgrad/Kokoro-82M</code></summary><code>inference run -m hexgrad/Kokoro-82M</code></details> |
 | `Qwen3Tts` | Qwen3-TTS | <details><summary><code>Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice</code></summary><code>inference run -m Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice</code></details> |
+| `OmniVoice` | OmniVoice | <details><summary><code>k2-fsa/OmniVoice</code></summary><code>inference run -m k2-fsa/OmniVoice</code></details> |
 | `Lfm2Audio` | LFM2.5-Audio | <details><summary><code>LiquidAI/LFM2.5-Audio-1.5B</code></summary><code>inference run -m LiquidAI/LFM2.5-Audio-1.5B</code></details> |
 
 ## Transcription

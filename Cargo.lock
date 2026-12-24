@@ -3236,6 +3236,7 @@ dependencies = [
  "tokenizers",
  "tracing",
  "unicode-normalization",
+ "unicode_categories",
  "vernacula-phonemizer",
 ]
 

@@ -3591,6 +3591,7 @@ class SpeechGenerationSpec:
     cfg_scale: float | None = None
     max_tokens: int | None = None
     speed: float | None = None
+    steps: int | None = None
     temperature: float | None = None
     top_k: int | None = None
     top_p: float | None = None

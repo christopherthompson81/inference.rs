@@ -9,8 +9,9 @@ use inference_models_ssm::lfm2_audio::speech::{Frames, Lfm2AudioSpeaker};
 use inference_tensor::DType;
 
 use crate::{
-    lfm2_audio_tiny::{check_frames, samples_off_by},
+    lfm2_audio_tiny::check_frames,
     lfm2_bidirectional_tiny::{assert_matches, colbert_vectors, devices, golden, masked_lm_logits},
+    speech_drawn::samples_off_by,
 };
 
 const ENCODERS_ENV: &str = "INFERENCE_TEST_LFM2_ENCODERS";

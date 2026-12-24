@@ -19,16 +19,15 @@ import json
 import shutil
 import sys
 import tempfile
-from contextlib import contextmanager
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-import numpy as np
 import torch
 from safetensors.torch import load_file, save_file
 
 from lfm2_audio_tiny_reference import CONFIG, FIXTURES, HIDDEN, SEED, SHOWN_DIGITS, Reference
+from speech_reference import draw, patched, rounded
 
 PROMPT = "Perform TTS. Use the {} voice."
 VOICE = "UK female"
@@ -62,18 +61,6 @@ DETOKENIZER = {
 }
 # the least a mistake may move some sample, as a part of the largest
 VISIBLE = 0.05
-
-
-def noise(seed, shape, scale):
-    """`scale` times uniform noise in [-1, 1): splitmix64 of the seed and each index, by its top 24 bits."""
-    with np.errstate(over="ignore"):
-        z = np.arange(int(np.prod(shape)), dtype=np.uint64) + (np.uint64(seed) << np.uint64(32))
-        z = z * np.uint64(0x9E3779B97F4A7C15)
-        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
-        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
-        z ^= z >> np.uint64(31)
-    unit = (z >> np.uint64(40)).astype(np.float32) / np.float32(1 << 23) - np.float32(1)
-    return torch.from_numpy(unit * np.float32(scale)).reshape(shape)
 
 
 def stack_shapes(prefix, width, ff, kinds, heads, kv, fused):
@@ -120,12 +107,6 @@ def detokenizer_shapes():
                                  c["num_key_value_heads"], False)
 
 
-def draw(shapes, first_seed):
-    listed = [{"name": name, "shape": shape, "scale": scale, "seed": first_seed + i}
-              for i, (name, (shape, scale)) in enumerate(shapes.items())]
-    return listed, {w["name"]: noise(w["seed"], w["shape"], w["scale"]) for w in listed}
-
-
 class Speaker:
     def __init__(self, reference, detokenizer):
         self.model, self.reference, self.detokenizer = reference.model, reference, detokenizer
@@ -156,14 +137,6 @@ class Speaker:
     @torch.no_grad()
     def samples(self, frames):
         return self.detokenizer(frames.T[None])[0]
-
-
-@contextmanager
-def patched(target, name, value):
-    kept = getattr(target, name)
-    setattr(target, name, value)
-    yield
-    setattr(target, name, kept)
 
 
 def mistakes(speaker):
@@ -198,10 +171,6 @@ def load_detokenizer(config, tensors):
     missing, unexpected = detokenizer.load_state_dict(tensors, strict=False)
     assert not unexpected and set(missing) <= {"lfm.embed_tokens.weight", "istft.window"}, (missing, unexpected)
     return detokenizer
-
-
-def rounded(samples, stride):
-    return [round(x, 7) for x in samples[::stride].tolist()]
 
 
 def published(checkpoint):

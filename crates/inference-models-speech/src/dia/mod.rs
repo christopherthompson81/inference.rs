@@ -17,7 +17,7 @@ use rand_isaac::Isaac64Rng;
 pub use config::DiaConfig;
 use tracing::info;
 
-use crate::ops::apply_triangular;
+use crate::{dac, ops::apply_triangular};
 
 use super::{SpeechGenerationConfig, SpeechGenerationOutput, utils::normalize_loudness};
 
@@ -34,7 +34,6 @@ pub struct PrepareGenerationOutput {
 mod audio;
 mod cache;
 mod config;
-mod dac;
 mod model;
 
 const RATE: usize = 44100;

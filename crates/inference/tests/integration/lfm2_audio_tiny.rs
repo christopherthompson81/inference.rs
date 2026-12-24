@@ -2,7 +2,6 @@
 //! and without clips as LiquidAI's `liquid_audio` does (scripts/lfm2_audio_tiny_reference.py regenerates the fixtures), and
 //! speaking as it does (scripts/lfm2_audio_speech_reference.py).
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use inference::{
@@ -15,7 +14,10 @@ use inference_models_ssm::lfm2_audio::speech::{Frames, Lfm2AudioSpeaker};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::{DType, Device, Tensor, safetensors};
 
-use crate::lfm2_bidirectional_tiny::devices;
+use crate::{
+    lfm2_bidirectional_tiny::devices,
+    speech_drawn::{Weight, drawn, samples_off_by},
+};
 
 #[path = "../support/traces.rs"]
 mod traces;
@@ -244,14 +246,6 @@ async fn an_isq_load_writes_a_uqff_that_reloads_and_decodes_alike() -> anyhow::R
 }
 
 #[derive(serde::Deserialize)]
-struct Weight {
-    name: String,
-    shape: Vec<usize>,
-    scale: f32,
-    seed: u64,
-}
-
-#[derive(serde::Deserialize)]
 struct LongRun {
     frames: Frames,
     stride: usize,
@@ -274,32 +268,6 @@ struct Speech {
     samples: Vec<f32>,
     long: LongRun,
     wrong: std::collections::BTreeMap<String, f32>,
-}
-
-/// `noise` of the script.
-fn noise(weight: &Weight) -> anyhow::Result<Tensor> {
-    let len = weight.shape.iter().product::<usize>() as u64;
-    let values = (0..len)
-        .map(|i| {
-            let mut z = (i + (weight.seed << 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            ((z >> 40) as f32 / (1u32 << 23) as f32 - 1.0) * weight.scale
-        })
-        .collect::<Vec<_>>();
-    Ok(Tensor::from_vec(
-        values,
-        weight.shape.as_slice(),
-        &Device::Cpu,
-    )?)
-}
-
-fn drawn(weights: &[Weight]) -> anyhow::Result<HashMap<String, Tensor>> {
-    weights
-        .iter()
-        .map(|weight| Ok((weight.name.clone(), noise(weight)?)))
-        .collect()
 }
 
 /// The tiny checkpoint with the audio-output weights the script drew.
@@ -359,20 +327,6 @@ pub fn check_frames(
         expected.len()
     );
     Ok(())
-}
-
-/// The largest difference from every `stride`th sample of the reference, as a part of its largest.
-pub fn samples_off_by(samples: &[f32], stride: usize, expected: &[f32]) -> anyhow::Result<f32> {
-    let ours = samples.iter().step_by(stride).copied().collect::<Vec<_>>();
-    anyhow::ensure!(
-        ours.len() == expected.len(),
-        "{} samples kept for {}",
-        ours.len(),
-        expected.len()
-    );
-    let largest = expected.iter().fold(0f32, |max, x| max.max(x.abs()));
-    let apart = ours.iter().zip(expected).map(|(a, b)| (a - b).abs());
-    Ok(apart.fold(0f32, f32::max) / largest)
 }
 
 #[tokio::test]
