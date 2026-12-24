@@ -296,3 +296,38 @@ the repository's own code over the engine's 24 tokens a chat.
 
 **Implication**: it works as published and goes on the supported page. The differences with llama.cpp in Run 11 are its
 own image sizes.
+
+## Run 16 - 2026-12-23 22:18
+
+**Question**: do published CogVLM weights answer as the published code does?
+
+**Command**: a public F16 GGUF pair of the 17B chat model, its text half stored again as Q4_0 (Q8_0 took 31.6 GiB of
+private memory on the CPU, over the limit set for these runs); the engine on the CPU first, then the repository's code
+in f32 with the same weights read a layer at a time, over the engine's own tokens.
+
+**Finding**:
+
+- Four pictures (photo, document page, wide, tall): 1237 prompt tokens on both sides, the published code's likeliest
+  token is the engine's in 95 of 96 steps (the other is 0.036 behind), log-probabilities within 0.43. The answers are
+  right, down to the page's title.
+- The repeat with 1236 tokens cached, and the four at once, give the same text.
+- Without a picture this checkpoint writes nonsense, in the published code and in llama.cpp too: every token is near
+  -4, so rounding decides. The two agree on 9 of 13 tokens there, within 0.80. Q4_0 rounds activations to int8 here and
+  the published code does not; how much of the 0.80 that explains was not measured.
+- llama.cpp could only be asked for text, with q, k and v joined. Its first token's distribution was the same for every
+  prompt, so it says nothing about the numbers.
+- CogVLM's repository has no tokenizer, and CogVLM2's weights (39 GB) were not tried.
+
+**Implication**: the images are right on published weights. It stays off the supported page: the page's command would
+not run for the first generation, and the second rests on its tiny checkpoint alone.
+
+## Run 17 - 2026-12-23 22:19
+
+**Question**: why did a repeated image prompt show 0 or 32 cached tokens under paged attention (Youtu-VL, Janus Pro)?
+
+**Command**: read `clamp_prefix_cache_len_for_mm_features` and its callers in the paged scheduler.
+
+**Finding**: a hit that ends inside an image is moved back to the image's start, and these prompts end less than a
+block after theirs.
+
+**Implication**: intended, not a fault of these models.
