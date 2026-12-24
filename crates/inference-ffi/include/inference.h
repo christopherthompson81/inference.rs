@@ -360,8 +360,8 @@ INFERENCE_API inference_status inference_completion_stream_open(const inference_
 /* Embeds every input of an embeddings request (the POST /v1/embeddings body); out_response receives the list JSON. */
 INFERENCE_API inference_status inference_embeddings(const inference_engine *engine, const char *request,
                                                    size_t request_len, inference_string **out_response);
-/* Scores each document against the query with a cross-encoder (the POST /v1/rerank body); out_response receives the
- * results JSON, most relevant first. */
+/* Scores each document against the query with a cross-encoder or a ColBERT model (the POST /v1/rerank body);
+ * out_response receives the results JSON, most relevant first. */
 INFERENCE_API inference_status inference_rerank(const inference_engine *engine, const char *request,
                                                size_t request_len, inference_string **out_response);
 /* Answers typed questions about a state with a decision model (the POST /v1/decisions body); out_response receives

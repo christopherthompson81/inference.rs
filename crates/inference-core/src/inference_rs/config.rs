@@ -107,6 +107,8 @@ pub struct InferenceRsConfig {
     pub max_seq_len: Option<usize>,
     pub generation_defaults: Option<ModelGenerationDefaults>,
     pub label_decision: Option<Arc<crate::decision::LabelDecision>>,
+    /// The length of the vector a late-interaction model gives each token.
+    pub token_vector_width: Option<usize>,
     pub audio_transcriber: Option<inference_nn::loaders::AudioTranscriber>,
     /// The rate a speech model takes its audio at.
     pub speech_sample_rate: Option<u32>,

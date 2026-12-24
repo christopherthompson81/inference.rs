@@ -413,6 +413,7 @@ impl NormalLoader {
                     preprocessor_filename: &None,
                     modules: None,
                     module_paths: None,
+                    sidecars: &[],
                 },
             }),
         })?;

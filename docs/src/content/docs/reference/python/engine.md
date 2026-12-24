@@ -836,7 +836,7 @@ embeddings(request_json: str) -> str
 rerank(request_json: str) -> str
 ```
 
-Scores each document against the query with a cross-encoder, most relevant first.
+Scores each document against the query with a cross-encoder or a ColBERT model, most relevant first.
 
 ### `JsonEngine.decide`
 

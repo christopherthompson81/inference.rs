@@ -27,6 +27,10 @@ impl EmbeddingModelLoader for Lfm2BidirectionalLoader {
         Ok(false)
     }
 
+    fn hides_tokens(&self, _config: &str) -> Result<bool> {
+        Ok(true)
+    }
+
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(Lfm2Config::from_json(config)?))
     }

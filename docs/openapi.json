@@ -14103,7 +14103,7 @@
       },
       "RerankRequest": {
         "type": "object",
-        "description": "Rerank request: score each document against the query with a cross-encoder (Cohere / Jina shape).",
+        "description": "Rerank request: score each document against the query with a cross-encoder or a ColBERT model (Cohere / Jina shape).",
         "required": [
           "query",
           "documents"
@@ -14132,7 +14132,7 @@
           },
           "raw_scores": {
             "type": "boolean",
-            "description": "Return the classifier's logit instead of its sigmoid.",
+            "description": "Return a cross-encoder's logit instead of its sigmoid, or a ColBERT model's MaxSim sum instead of its mean.",
             "example": false
           },
           "return_documents": {
@@ -14154,7 +14154,7 @@
               "boolean",
               "null"
             ],
-            "description": "Truncate query and document pairs that exceed the model's context length instead of erroring.",
+            "description": "Truncate query and document pairs that exceed the model's context length instead of erroring. A ColBERT model\nalways cuts its query to the length it was trained with.",
             "example": null
           }
         }
@@ -14211,7 +14211,7 @@
           "relevance_score": {
             "type": "number",
             "format": "float",
-            "description": "The sigmoid of the cross-encoder's logit, or the logit itself with `raw_scores`."
+            "description": "The sigmoid of the cross-encoder's logit, or a ColBERT model's MaxSim averaged over the query's tokens; the logit\nor the sum with `raw_scores`."
           }
         }
       },

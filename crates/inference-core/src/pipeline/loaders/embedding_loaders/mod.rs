@@ -458,6 +458,9 @@ impl EmbeddingModelLoader for AutoEmbeddingLoader {
     fn pools_last_token(&self, config: &str) -> Result<bool> {
         Self::get_loader(config)?.pools_last_token(config)
     }
+    fn hides_tokens(&self, config: &str) -> Result<bool> {
+        Self::get_loader(config)?.hides_tokens(config)
+    }
     fn decision_spec(&self, config: &str) -> Result<Option<inference_nn::decision::DecisionSpec>> {
         Self::get_loader(config)?.decision_spec(config)
     }

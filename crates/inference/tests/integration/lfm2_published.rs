@@ -1,5 +1,6 @@
-//! LiquidAI's published LFM2.5 checkpoints against their own code: Encoder (masked-LM logits) and ColBERT (token vectors)
-//! when `INFERENCE_TEST_LFM2_ENCODERS` is a directory `lfm2_tiny_reference.py --published` wrote goldens in, and LFM2.5-Audio's
+//! LiquidAI's published LFM2.5 checkpoints against their own code: Encoder (masked-LM logits) and ColBERT (token vectors,
+//! rerank scores) when `INFERENCE_TEST_LFM2_ENCODERS` is a directory `lfm2_tiny_reference.py --published` and
+//! `colbert_rerank_reference.py --published` wrote goldens in, and LFM2.5-Audio's
 //! speech when `INFERENCE_TEST_LFM2_AUDIO` is one `lfm2_audio_speech_reference.py --published` did.
 
 use std::path::Path;
@@ -10,13 +11,18 @@ use inference_tensor::DType;
 
 use crate::{
     lfm2_audio_tiny::check_frames,
-    lfm2_bidirectional_tiny::{assert_matches, colbert_vectors, devices, golden, masked_lm_logits},
+    lfm2_bidirectional_tiny::{
+        assert_matches, assert_ranks, builder, colbert_vectors, devices, golden, masked_lm_logits,
+        ranked,
+    },
     speech_drawn::samples_off_by,
 };
 
 const ENCODERS_ENV: &str = "INFERENCE_TEST_LFM2_ENCODERS";
 // of the largest value: sixteen layers of the flash kernels' half precision
 const CUDA_REL_TOL: f32 = 1e-2;
+// of a sum over 32 query tokens
+const SCORE_TOL: f32 = 5e-2;
 const AUDIO_ENV: &str = "INFERENCE_TEST_LFM2_AUDIO";
 // of the largest sample
 const SPEECH_REL_TOL: f32 = 1e-2;
@@ -42,6 +48,21 @@ fn the_published_encoders_match_their_code() -> anyhow::Result<()> {
                 &outputs(&checkpoint, &golden, &device)?,
             );
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_published_colbert_ranks_as_its_code() -> anyhow::Result<()> {
+    let Ok(root) = std::env::var(ENCODERS_ENV) else {
+        eprintln!("skipping: {ENCODERS_ENV} is not set");
+        return Ok(());
+    };
+    let checkpoint = Path::new(&root).join("colbert");
+    let expected = ranked(&checkpoint.join("rerank.json"))?;
+    for device in devices() {
+        let model = builder(&checkpoint, &device).build().await?;
+        assert_ranks(&model, &expected, SCORE_TOL).await?;
     }
     Ok(())
 }

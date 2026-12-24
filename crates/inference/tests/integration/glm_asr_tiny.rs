@@ -105,6 +105,12 @@ async fn a_clip_takes_its_windows_tokens_and_transcribes() -> anyhow::Result<()>
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let body: serde_json::Value = serde_json::from_str(&output.body)?;
     assert!(body["text"].is_string());
+    crate::tiny_harness::unload_default(&model)?;
+    let again = model
+        .transcription(transcription(), &wav(&clip(SHORT_SAMPLES)))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert_eq!(again.body, output.body);
     let mut translate = transcription();
     translate.task = inference::TranscriptionTask::Translate;
     assert!(

@@ -201,7 +201,7 @@ impl Model {
             .ok_or(Error::Empty)
     }
 
-    /// Each document scored against `query` by a cross-encoder, most relevant first.
+    /// Each document scored against `query` by a cross-encoder or a ColBERT model, most relevant first.
     pub async fn rerank_documents<I, S>(
         &self,
         query: impl Into<String>,

@@ -56,6 +56,10 @@ pub(crate) async fn decide(
         ));
     }
     let model_override = (request.model != "default").then(|| request.model.clone());
+    state
+        .make_resident(model_override.as_deref())
+        .await
+        .map_err(|e| EmbeddingError::Internal(e.into()))?;
     if let Ok(Some(profile)) = state.label_decision(model_override.as_deref()) {
         let (answers, input_tokens) = engine_decision_labels::decide(
             &state,

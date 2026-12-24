@@ -223,6 +223,12 @@ impl InferenceRs {
         }
     }
 
+    /// Loads `model_id` (the default model without one) if it is unloaded, for a caller about to read its settings.
+    pub async fn make_resident(&self, model_id: Option<&str>) -> Result<(), InferenceRsError> {
+        let resolved_model_id = self.resolve_alias_or_default(model_id)?;
+        self.ensure_resident(&resolved_model_id).await
+    }
+
     /// `device` as a placement sees it: its memory, the job holding it, and its resident models (one loading there
     /// counts as busy with no known size).
     pub fn device_snapshot(

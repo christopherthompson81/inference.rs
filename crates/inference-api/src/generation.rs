@@ -493,9 +493,9 @@ async fn transcribe_inner(
     let identified = identify_language_of(state, &mut request, &audio).await?;
     let repr = serde_json::to_string(&request).map_err(|_| ApiError::internal())?;
     let model = (request.model != DEFAULT_MODEL_ID).then_some(request.model.as_str());
-    let transcriber = state
-        .audio_transcriber(model)
-        .map_err(|error| ApiError::from_error(&error, ApiErrorKind::InvalidRequest))?;
+    let invalid = |error| ApiError::from_error(&error, ApiErrorKind::InvalidRequest);
+    state.make_resident(model).await.map_err(invalid)?;
+    let transcriber = state.audio_transcriber(model).map_err(invalid)?;
     if let Some(transcriber) = transcriber {
         // an identified language the decoder's prompt does not take leaves it to identify the language itself
         if identified

@@ -176,6 +176,18 @@ fn decision_rows(input_seqs: &[&mut Sequence]) -> Result<Option<DecisionRows>> {
     Ok(Some(rows))
 }
 
+/// How many tokens attention reads in each row; `None` when no row hides any.
+fn attended_tokens(input_seqs: &[&mut Sequence]) -> Option<Vec<usize>> {
+    let attended = |seq: &Sequence| {
+        let len = seq.get_toks().len();
+        seq.token_vectors().map_or(len, |v| v.attended.min(len))
+    };
+    input_seqs
+        .iter()
+        .any(|seq| attended(seq) < seq.get_toks().len())
+        .then(|| input_seqs.iter().map(|seq| attended(seq)).collect())
+}
+
 /// The batch's segment ids, padded and truncated like its tokens; `None` when no sequence is a pair.
 fn token_type_ids(input_seqs: &[&mut Sequence], device: &Device) -> Result<Option<Tensor>> {
     if input_seqs.iter().all(|seq| seq.token_type_ids().is_none()) {
@@ -244,6 +256,7 @@ impl InputsProcessor for EmbeddingInputsProcessor {
             token_type_ids: token_type_ids(input_seqs, device)?,
             tasks: task_rows(input_seqs, device)?,
             decision: decision_rows(input_seqs)?,
+            attended: attended_tokens(input_seqs),
         };
         let inputs: Box<dyn Any> = Box::new(ModelInputs {
             input_ids,

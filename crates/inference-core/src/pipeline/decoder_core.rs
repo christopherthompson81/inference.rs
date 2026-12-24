@@ -194,6 +194,7 @@ impl DecoderCore {
                 modalities: args.modalities,
                 loaded_only_to_write: args.loaded_only_to_write,
                 label_decision: args.label_decision,
+                token_vector_width: None,
                 audio_transcriber: args.audio_transcriber,
                 prompt_activation_bytes_per_token: args.prompt_activation_bytes_per_token,
                 bf16_matmuls: false,

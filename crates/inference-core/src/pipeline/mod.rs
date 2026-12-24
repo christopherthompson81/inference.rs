@@ -923,6 +923,8 @@ pub struct GeneralMetadata {
     pub loaded_only_to_write: bool,
     /// How the model answers decision questions by label logits, from its GGUF.
     pub label_decision: Option<Arc<crate::decision::LabelDecision>>,
+    /// The length of the vector a late-interaction model gives each token.
+    pub token_vector_width: Option<usize>,
     /// How an audio-in decoder serves transcription requests.
     pub audio_transcriber: Option<inference_nn::loaders::AudioTranscriber>,
     /// What a prompt token's activations take beyond the attention workspace, for a model whose loader reports it.
@@ -1482,6 +1484,12 @@ pub trait Pipeline:
 
     /// The task adapters an embedding request may name.
     fn embedding_tasks(&self) -> Option<Arc<inference_nn::embedding::EmbeddingTasks>> {
+        None
+    }
+    /// How a late-interaction model reads its texts; `None` for every other model.
+    fn late_interaction(
+        &self,
+    ) -> Option<Arc<inference_nn::embedding::late_interaction::LateInteraction>> {
         None
     }
     /// A decision model's budgets and calibration; `None` for every other model.

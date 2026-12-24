@@ -2266,17 +2266,31 @@ mod tests {
             return Ok(());
         };
         let cpu = &Device::Cpu;
+        // seeded: a value on the edge between two int8 steps may round either way, 1e-4 of the output or more
+        let normal = |rows: usize, seed: u32| -> Result<Tensor> {
+            let mut state = seed;
+            let mut uniform = move || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((state >> 8) + 1) as f32 / (1u32 << 24) as f32
+            };
+            let values = (0..rows * HIDDEN)
+                .map(|_| (-2.0 * uniform().ln()).sqrt() * (std::f32::consts::TAU * uniform()).cos())
+                .collect::<Vec<_>>();
+            Tensor::from_vec(values, (rows, HIDDEN), cpu)
+        };
         let as_int8 = |xs: &Tensor, half_step: bool| -> Result<Tensor> {
             let mut values = xs.flatten_all()?.to_vec1::<f32>()?;
             for group in values.as_chunks_mut::<GROUP>().0 {
-                let step = group.iter().fold(0f32, |m, v| m.max(v.abs())) / INT8_MAX;
+                let largest = group.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let (step, inverse) = (largest / INT8_MAX, INT8_MAX / largest);
                 let stored = if half_step {
                     half::f16::from_f32(step).to_f32()
                 } else {
                     step
                 };
                 for v in group {
-                    *v = (*v / step).round() * stored;
+                    // by the inverse, as the kernels do: a division rounds some values the other way
+                    *v = (*v * inverse).round() * stored;
                 }
             }
             Tensor::from_vec(values, xs.dims(), cpu)
@@ -2294,7 +2308,7 @@ mod tests {
             let weight = raw.dequantize(cpu)?.t()?;
             let layer = GgufRawMatMul::new(raw, None);
             for tokens in [1, TOKENS] {
-                let xs = Tensor::randn(0f32, 1f32, (tokens, HIDDEN), cpu)?;
+                let xs = normal(tokens, 17)?;
                 let actual = layer.forward(&xs.to_device(&cuda)?)?;
                 // MXFP4's prompt kernel alone keeps the activations' step in full precision
                 let half_step = tokens == 1 || ty == GgufType::Q4_0;
@@ -2311,7 +2325,7 @@ mod tests {
             let gate = stack(INTERMEDIATE, HIDDEN, 7)?;
             let up = stack(INTERMEDIATE, HIDDEN, 11)?;
             let down = stack(HIDDEN, INTERMEDIATE, 13)?;
-            let xs = Tensor::randn(0f32, 1f32, (EXPERTS, HIDDEN), cpu)?;
+            let xs = normal(EXPERTS, 19)?;
             let experts = Tensor::arange(0u32, EXPERTS as u32, &cuda)?.reshape((EXPERTS, 1))?;
             let silu = crate::MoeGlu::Act(crate::GluActivationType::Silu);
             let scales = ExpertScales::default();

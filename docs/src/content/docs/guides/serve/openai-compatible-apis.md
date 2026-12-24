@@ -67,7 +67,7 @@ The `api_key` is required by the client; an open server ignores it (any non-empt
 | `POST /v1/audio/transcriptions` | [Speech recognition](/guides/models/use-speech-models/). |
 | `POST /v1/audio/translations` | Speech recognition into English ([Whisper](/guides/models/use-speech-models/#whisper-speech-recognition)). |
 | `GET /v1/realtime` | Realtime transcription sessions over WebSocket ([streamed transcription](/guides/models/use-speech-models/#streamed-transcription)). |
-| `POST /v1/rerank` | Document reranking with a cross-encoder ([reranking](/guides/models/use-embeddings/#reranking-with-a-cross-encoder)). |
+| `POST /v1/rerank` | Document reranking with a [cross-encoder](/guides/models/use-embeddings/#reranking-with-a-cross-encoder) or a [ColBERT model](/guides/models/use-embeddings/#reranking-with-a-colbert-model). |
 | `POST /v1/decisions` | Answers and scores from [decision models](/guides/models/use-decision-models/). |
 | `POST /v1/files` | Upload OpenAI-compatible user files. |
 | `GET /v1/files` | List uploaded and generated files. |

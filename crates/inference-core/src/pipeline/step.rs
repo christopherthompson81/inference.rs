@@ -135,14 +135,17 @@ impl RowOutputs {
                 seqs,
                 std::mem::take(&mut self.embeddings)
                     .into_iter()
-                    .map(|raw| {
-                        raw.unwrap()
-                            .to_dtype(DType::F32)
-                            .unwrap()
-                            .to_vec1::<f32>()
-                            .unwrap()
+                    .zip(seqs.iter())
+                    .map(|(raw, seq)| {
+                        let mut raw = raw.expect("every row has its embedding");
+                        // a late-interaction row is a vector per token
+                        if let Some(vectors) = seq.token_vectors() {
+                            let scored = Tensor::new(vectors.scored.as_slice(), raw.device())?;
+                            raw = raw.index_select(&scored, 0)?;
+                        }
+                        raw.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
                     })
-                    .collect(),
+                    .collect::<inference_tensor::Result<_>>()?,
             )
             .await?;
             return Ok(Some(start.elapsed()));

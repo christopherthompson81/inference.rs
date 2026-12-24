@@ -11,6 +11,7 @@ use regex_automata::meta::Regex;
 use serde_json::Value;
 use tracing::{debug, info, trace, warn};
 
+use inference_nn::embedding::late_interaction::{LATE_INTERACTION_CONFIG, TOKENIZER_CONFIG};
 use inference_protocol::chat_template::{BeginEndUnkPadTok, ChatTemplate, ChatTemplateValue};
 
 use crate::{
@@ -844,7 +845,13 @@ pub(crate) fn get_embedding_paths(
         request.loading_uqff,
     )?;
     // read beside config.json by the loader
-    repo.get_listed(crate::pipeline::embedding::SENTENCE_BERT_CONFIG)?;
+    for settings in [
+        crate::pipeline::embedding::SENTENCE_BERT_CONFIG,
+        LATE_INTERACTION_CONFIG,
+        TOKENIZER_CONFIG,
+    ] {
+        repo.get_listed(settings)?;
+    }
     // a cross-encoder ships no modules.json
     let modules_path = if repo.model_id.exists() {
         Some(repo.model_id.join("modules.json")).filter(|path| path.exists())

@@ -285,6 +285,18 @@ fn causal_mask(
     Tensor::from_vec(mask, (1, 1, queries, keys), device)?.to_dtype(dtype)
 }
 
+/// `(rows, 1, len, len)`, hiding the keys after each row's first `attended`.
+fn attended_mask(attended: &[usize], len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
+    let mask = attended
+        .iter()
+        .flat_map(|&n| (0..len).map(move |key| if key < n { 0f32 } else { f32::NEG_INFINITY }))
+        .collect::<Vec<_>>();
+    Tensor::from_vec(mask, (attended.len(), 1, 1, len), device)?
+        .to_dtype(dtype)?
+        .broadcast_as((attended.len(), 1, len, len))?
+        .contiguous()
+}
+
 enum Mixer {
     Conv(ShortConv),
     Attention(Attention),
@@ -572,10 +584,20 @@ impl Lfm2BidirectionalModel {
         })
     }
 
-    /// Every token's last hidden state, `[batch, tokens, hidden_size]`.
-    pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
+    /// Every token's last hidden state, `[batch, tokens, hidden_size]`. Attention reads the first `attended` tokens of
+    /// each row; the convolutions read them all, as the checkpoints were trained.
+    pub fn forward(&self, input_ids: &Tensor, attended: Option<&[usize]>) -> Result<Tensor> {
         let xs = self.embed_tokens.embedding_forward(input_ids, self.dtype)?;
-        self.trunk.forward(xs, None, 0)
+        let mask = match attended {
+            Some(attended) => Some(attended_mask(
+                attended,
+                input_ids.dim(1)?,
+                xs.dtype(),
+                xs.device(),
+            )?),
+            None => None,
+        };
+        self.trunk.forward(xs, mask.as_ref(), 0)
     }
 }
 
@@ -583,10 +605,10 @@ impl EmbeddingModel for Lfm2BidirectionalModel {
     fn forward(
         &self,
         input_ids: &Tensor,
-        _extras: &EmbeddingExtras,
+        extras: &EmbeddingExtras,
         _flash_params: &FlashParams,
     ) -> Result<Tensor> {
-        self.forward(input_ids)
+        self.forward(input_ids, extras.attended.as_deref())
     }
 
     fn device(&self) -> &Device {

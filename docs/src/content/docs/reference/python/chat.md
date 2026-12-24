@@ -860,7 +860,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 
 ## `RerankRequest`
 
-Rerank request: score each document against the query with a cross-encoder (Cohere / Jina shape).
+Rerank request: score each document against the query with a cross-encoder or a ColBERT model (Cohere / Jina shape).
 
 | Field | Type | Default |
 | --- | --- | --- |

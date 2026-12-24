@@ -58,7 +58,7 @@ LiquidAI's bidirectional LFM2 (`Lfm2BidirectionalModel`, `Lfm2BidirectionalForMa
 - `LiquidAI/LFM2.5-Embedding-350M`: 1024-dim vectors, multilingual, inputs up to 512 tokens (set `truncate_sequence` to cut longer ones).
 - `LiquidAI/LFM2.5-Encoder-350M`: the masked language model they start from, a base for fine-tuning.
 
-`LiquidAI/LFM2.5-ColBERT-350M` is refused: it writes a vector per token, and an embeddings response holds one per input.
+`LiquidAI/LFM2.5-ColBERT-350M` writes a vector per token, so it [reranks](#reranking-with-a-colbert-model) and takes no embeddings requests: their response holds one vector per input.
 
 A checkpoint with no `modules.json` (a base encoder such as `EuroBERT/EuroBERT-210m` or `chandar-lab/NeoBERT`) is mean pooled without normalization, the module sentence-transformers adds when it wraps a plain transformers model.
 
@@ -264,7 +264,7 @@ Standard pipeline:
 4. Optionally rerank top results with a reranker.
 5. Feed retrieved documents as language model context.
 
-inference.rs handles steps 1, 2, and (with a cross-encoder, below) 4. The rest is the vector store and application logic. The [web search guide](/guides/agents/web-search/) covers using embeddings to rerank search results within an agent.
+inference.rs handles steps 1, 2, and (with a cross-encoder or a ColBERT model, below) 4. The rest is the vector store and application logic. The [web search guide](/guides/agents/web-search/) covers using embeddings to rerank search results within an agent.
 
 ## Reranking with a cross-encoder
 
@@ -296,3 +296,17 @@ curl http://localhost:1234/v1/rerank \
 The response lists `results`, most relevant first. Each result has its document's `index` in the request, its `relevance_score`, and with `return_documents` the document's `text`. The score is the sigmoid of the model's logit, as sentence-transformers' `CrossEncoder.predict` returns; `raw_scores: true` returns the logit itself. Each pair is tokenized with the tokenizer's pair template, segment ids included, and `truncate_sequence` truncates a pair that is too long. A model that does not score a pair with a single logit (an embedding model, or a classifier with several labels) is rejected.
 
 The Rust SDK has `model.rerank_documents(query, documents)`, the Python SDK `engine.rerank(...)`, and the C ABI `inference_rerank`.
+
+## Reranking with a ColBERT model
+
+A ColBERT (late-interaction) model reads the query and each document on their own and writes a vector per token. A document's score is MaxSim: each query token's best match among the document's tokens, added up. The query is read once however many documents it ranks. The same `POST /v1/rerank` request serves it:
+
+```bash
+inference serve -m LiquidAI/LFM2.5-ColBERT-350M
+```
+
+- `relevance_score` is the average over the query's tokens, a cosine similarity of at most 1. `raw_scores: true` returns the sum, as sentence-transformers and PyLate do. Scores of one query lie close together, so rank by them rather than set a threshold.
+- The query is always 32 tokens: a shorter one is filled up as in training, and a longer one is cut. Documents take up to 512 tokens, or more with `truncate_sequence`, which cuts them. Both lengths come from the checkpoint.
+- The token vectors themselves are not returned, so an index of them needs another tool.
+
+Of the ColBERT checkpoints, only those built on LiquidAI's bidirectional LFM2 load, from safetensors.

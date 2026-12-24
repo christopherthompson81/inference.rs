@@ -2320,7 +2320,7 @@ impl Engine {
         to_json(&response)
     }
 
-    /// Scores each document against the query with a cross-encoder, most relevant first.
+    /// Scores each document against the query with a cross-encoder or a ColBERT model, most relevant first.
     pub async fn rerank(&self, request: RerankRequest) -> Result<RerankResponse, ApiError> {
         crate::engine_rerank::rerank(self.state().clone(), request)
             .await

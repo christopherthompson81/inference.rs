@@ -3051,7 +3051,7 @@ class RerankDocument:
 
 @dataclass(kw_only=True)
 class RerankRequest:
-    """Rerank request: score each document against the query with a cross-encoder (Cohere / Jina shape)."""
+    """Rerank request: score each document against the query with a cross-encoder or a ColBERT model (Cohere / Jina shape)."""
 
     documents: list[str]
     model: str | None = None

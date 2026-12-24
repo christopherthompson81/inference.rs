@@ -343,7 +343,7 @@ class JsonEngine:
         return self._call("inference_embeddings", request_json)
 
     def rerank(self, request_json: str) -> str:
-        """Scores each document against the query with a cross-encoder, most relevant first."""
+        """Scores each document against the query with a cross-encoder or a ColBERT model, most relevant first."""
         return self._call("inference_rerank", request_json)
 
     def decide(self, request_json: str) -> str:

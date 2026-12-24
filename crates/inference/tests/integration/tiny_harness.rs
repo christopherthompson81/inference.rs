@@ -1452,3 +1452,16 @@ pub(crate) fn loading_meta(
         rope_pairing: None,
     }
 }
+
+/// Unloads the default model, which the next request loads again.
+pub fn unload_default(model: &inference::Model) -> anyhow::Result<()> {
+    let models = model.models()?.data;
+    let loaded = models
+        .iter()
+        .find(|m| m.default == Some(true))
+        .ok_or_else(|| anyhow::anyhow!("no default model in {models:?}"))?;
+    model.unload_model(inference::ModelOperationRequest {
+        model_id: loaded.id.clone(),
+    })?;
+    Ok(())
+}
