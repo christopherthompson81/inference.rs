@@ -425,3 +425,52 @@ async fn deepseek_v32_tiny_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
     )?;
     Ok(())
 }
+
+// Latents (CUDA) or per-head K/V (Vulkan) in host memory score and decode as in VRAM: the same kernels over the bus.
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+async fn assert_host_kv_decodes_as_in_vram(device: &str) -> anyhow::Result<()> {
+    // dense and sparse decode read the cache through different kernels
+    for index_topk in [DENSE_TOPK, SPARSE_TOPK] {
+        let dir = build_tiny_v32(index_topk, false)?;
+        let mut runs = Vec::new();
+        for on_host in [false, true] {
+            let model = TextModelBuilder::new(dir.path().to_string_lossy())
+                .with_dtype(ModelDType::F32)
+                .with_device(device)
+                .with_paged_attn(
+                    PagedAttentionMetaBuilder::default()
+                        .with_kv_on_host(on_host)
+                        .build()?,
+                )
+                .build()
+                .await?;
+            let scores = prompt_logprobs(&model, &SPARSE_PROMPT).await?;
+            runs.push((scores, greedy_decode(&model, &SPARSE_PROMPT, 8).await?));
+        }
+        anyhow::ensure!(
+            runs[0] == runs[1],
+            "top-{index_topk}: VRAM {:?}, host {:?}",
+            runs[0],
+            runs[1]
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn deepseek_v32_tiny_cuda_host_latents_decode_as_in_vram() -> anyhow::Result<()> {
+    if inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    assert_host_kv_decodes_as_in_vram("cuda:0").await
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn deepseek_v32_tiny_vulkan_host_kv_decodes_as_in_vram() -> anyhow::Result<()> {
+    if inference_tensor::Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    assert_host_kv_decodes_as_in_vram("vulkan:0").await
+}

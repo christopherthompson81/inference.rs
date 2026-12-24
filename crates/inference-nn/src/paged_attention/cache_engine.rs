@@ -569,17 +569,11 @@ impl CacheEngine {
             } else {
                 requested_kv_cache_layout
             };
-            // CUDA's host K/V is fattn's HND layout; Vulkan reads its float caches in vLLM's
             #[cfg_attr(
                 not(any(feature = "cuda", feature = "vulkan")),
                 allow(unused_variables)
             )]
-            let on_host = (device.is_vulkan()
-                || (device.is_cuda() && matches!(kv_cache_layout, KvCacheLayout::FlashInferHnd)))
-                && ((kv_on_host
-                    && layer_idx
-                        < model_config.num_layers() - model_config.auxiliary_paged_layers())
-                    || model_config.layer_kv_on_host(layer_idx));
+            let on_host = super::layer_kv_is_on_host(model_config, device, kv_on_host, layer_idx);
             let empty = |shape: inference_tensor::Shape, dtype: DType| -> Result<Tensor> {
                 #[cfg(any(feature = "cuda", feature = "vulkan"))]
                 if on_host
@@ -839,13 +833,10 @@ impl CacheEngine {
                             unreachable!()
                         }
                     } else {
-                        unsafe {
-                            Tensor::empty(
-                                (num_gpu_blocks, cache_config.block_size, kv_lora_rank),
-                                dtype,
-                                device,
-                            )?
-                        }
+                        empty(
+                            (num_gpu_blocks, cache_config.block_size, kv_lora_rank).into(),
+                            dtype,
+                        )?
                     };
                     #[cfg_attr(not(feature = "metal"), allow(unused_variables))]
                     let value_blocks = if let Device::Metal(dev) = &device {
@@ -877,13 +868,10 @@ impl CacheEngine {
                             unreachable!()
                         }
                     } else {
-                        unsafe {
-                            Tensor::empty(
-                                (num_gpu_blocks, cache_config.block_size, kpe_head_dim),
-                                dtype,
-                                device,
-                            )?
-                        }
+                        empty(
+                            (num_gpu_blocks, cache_config.block_size, kpe_head_dim).into(),
+                            dtype,
+                        )?
                     };
                     (key_blocks, value_blocks)
                 }
@@ -1005,6 +993,85 @@ mod tests {
             v_head_dim: 128,
             kv_cache_layout: layout,
         }
+    }
+
+    // the sizing counts what the cache allocates on the device, whatever layout the layers have
+    #[cfg(all(feature = "cuda", target_family = "unix"))]
+    #[test]
+    fn a_host_cache_covers_every_layout_and_leaves_auxiliary_layers_counted() -> Result<()> {
+        use crate::paged_attention::{
+            AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers, PagedCacheLayers, cache_plan,
+            kv_bytes_per_token,
+        };
+        const BLOCKS: usize = 4;
+        const BLOCK_SIZE: usize = 32;
+        crate::skip_without_cuda!();
+        let device = Device::new_cuda(0)?;
+        let latents = KvCacheLayout::Mla {
+            kv_lora_rank: 512,
+            kpe_head_dim: 64,
+        };
+        // the CUDA kernels' HND rows need V no wider than K
+        for (layout, v_head_dim) in [
+            (latents, 128),
+            (KvCacheLayout::Standard, 128),
+            (KvCacheLayout::Standard, 160),
+        ] {
+            let mut own = model_config(layout);
+            own.v_head_dim = v_head_dim;
+            let config = AuxiliaryPagedKvCacheConfig::new(
+                Arc::new(own),
+                AuxiliaryPagedLayers {
+                    count: 1,
+                    num_attn_heads: 1,
+                    num_kv_heads: 1,
+                    head_dim: 128,
+                    attended: false,
+                    quantized: false,
+                    gathers_kept_cells: false,
+                    pooled_ratio: 0,
+                },
+            );
+            let plan = cache_plan(
+                PagedCacheType::Unquantized,
+                &PagedCacheLayers::default(),
+                &config,
+            );
+            for on_host in [false, true] {
+                let engine = CacheEngine::new(
+                    &config,
+                    &CacheConfig {
+                        block_size: BLOCK_SIZE,
+                        num_gpu_blocks: BLOCKS,
+                        sliding: None,
+                        cache_type: PagedCacheType::Unquantized,
+                        layer_types: Vec::new(),
+                        kv_cache_group_ids: vec![0],
+                    },
+                    DType::BF16,
+                    &device,
+                    vec![None; 3],
+                    on_host,
+                )?;
+                let cache = engine.get_kv_cache();
+                let in_vram = cache
+                    .iter()
+                    .flat_map(|(k, v)| [k, v])
+                    .filter(|t| !crate::cuda::qsa_cache::is_host_mapped(t))
+                    .map(|t| t.elem_count() * t.dtype().size_in_bytes())
+                    .sum::<usize>();
+                let (num, den) = kv_bytes_per_token(&plan, DType::BF16, &device, &config, on_host);
+                let counted = BLOCKS * BLOCK_SIZE * num / den;
+                let label = format!("{layout:?}, V {v_head_dim}, on host: {on_host}");
+                // K wider or narrower than V is counted at the wider of the two
+                if on_host || v_head_dim == 128 {
+                    assert_eq!(in_vram, counted, "{label}");
+                } else {
+                    assert!(in_vram <= counted, "{label}: {in_vram} of {counted}");
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

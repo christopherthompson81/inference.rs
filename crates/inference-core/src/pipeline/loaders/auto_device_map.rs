@@ -96,6 +96,16 @@ pub fn get_device_layers(
         inference_nn::paged_attention::cache_plan(cfg.cache_type, &cfg.cache_layers, &*model_cfg)
     });
     let cache_dtype = crate::paged_attention::cache_activation_dtype(dtype, &devices[0]);
+    let kv_on_host = paged_attn_config.as_ref().is_some_and(|cfg| cfg.kv_on_host);
+    let block_cache_bytes = cache_plan.as_ref().map_or(0, |plan| {
+        inference_nn::paged_attention::host_kv_block_cache_bytes(
+            plan,
+            dtype,
+            &devices[0],
+            &*model_cfg,
+            kv_on_host,
+        )
+    });
     let value_bytes = |idx: usize| {
         cache_plan
             .as_ref()
@@ -222,6 +232,16 @@ pub fn get_device_layers(
     // Per paged layer; hybrid models leave the recurrent/linear layers out of the cache entirely.
     // a paged layer's own elements (an MLA latent is far narrower than per-head K/V)
     let kv_bytes_for_layer = |idx: usize| {
+        if has_paged_attn
+            && inference_nn::paged_attention::layer_kv_is_on_host(
+                &*model_cfg,
+                &devices[0],
+                kv_on_host,
+                idx,
+            )
+        {
+            return 0;
+        }
         // a sliding group's layer holds its pool's blocks, not the whole-context ones
         let paged_kv_tokens = match &sliding_pool {
             Some((layers, tokens)) if layers.get(idx).copied().unwrap_or(false) => Some(*tokens),
@@ -240,7 +260,8 @@ pub fn get_device_layers(
     // Paged layers past the mapped stack (an MTP head) are charged to the non-mapped device.
     let extra_kv_bytes = (num_layers..model_cfg.num_layers())
         .map(kv_bytes_for_layer)
-        .sum::<usize>();
+        .sum::<usize>()
+        + block_cache_bytes;
 
     // prepare available memory per device, CPU fallback last (unless unified memory)
     let has_unified_memory = devices.iter().any(crate::utils::normal::is_integrated_gpu);

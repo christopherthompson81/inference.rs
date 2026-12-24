@@ -188,3 +188,24 @@ Stopped before the 983K prompt: parity over 0-262K comes first. From Runs 4-6 an
 CUDA): prefill 81% at 30K, 85% at 64K, 88% at 130K, 80% at 262K (97% at 12K with an f16 cache, speed log Run 54);
 decode 95%, 90%, ~89%, 96%. Next: profile the 64K prefill on both backends, the q8 prompt attention first suspect
 (`paged_prefill_cm2_quant` ~21-24 TFLOPS against the f16 kernel's ~29-39, speed log Run 49).
+
+## Run 8 - 2026-12-24 17:01
+
+Question: does `--pa-kv-on-host` move an MLA model's latents on CUDA, and do the planner and the cache count alike?
+
+Command: `cargo nextest run` over inference-nn, inference-core and inference with `cuda`, `-E 'test(a_host_cache) +
+test(host_latents)'`, first with the old rule, then with one rule for all; the same model tests with `vulkan`.
+
+- Old rule: no. The cache was mapped only in fattn's HND layout, so with the flag an MLA cache of 128 tokens kept 360,448
+  bytes in VRAM where 65,536 (its auxiliary layer) were due. The planner counted 0 for every model.
+- That 0 was also wrong for Qwen4 and Qwen3.8-Flash-Next: the indexer's keys and the block cache stay in VRAM (36 MiB for
+  one sparse layer at 64K). The planner read the wrong flag for the block cache, which it meant to count.
+- The automatic device map did the opposite and charged a host K/V to the GPU.
+- Now `layer_kv_is_on_host` decides for the cache, the planner, the cache sizing and the device map, in every layout. The
+  latent kernels only take pointers: DeepSeek V3.2 gives the same log-probabilities and tokens with its latents mapped
+  as in VRAM, with an indexer that keeps every token and one that does not. K/V in vLLM's layout (V wider than K, on
+  CUDA) is mapped too, which the allocation test checks; no model ran with it.
+- Discrete Vulkan mapped every layout already, and its cache is unchanged: 15 of 15 host K/V, DeepSeek and GLM tests pass.
+
+Left: K/V whose V is wider than its K is counted at twice the wider one, so more than it takes. An MLA model's decode speed
+over the bus was not measured.
