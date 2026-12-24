@@ -3227,6 +3227,7 @@ dependencies = [
  "rand_distr",
  "rand_isaac",
  "rayon",
+ "regex",
  "rustfft",
  "serde",
  "serde-saphyr",

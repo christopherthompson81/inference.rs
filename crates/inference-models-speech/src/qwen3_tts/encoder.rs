@@ -1,52 +1,17 @@
 //! The 12 Hz codec's encoder, a Mimi (transformers' `MimiModel.encode`): a causal SEANet encoder, a causal
 //! transformer, a stride-2 downsampler, and split residual vector quantization to the talker's codebooks.
 
-use inference_nn::attention::{FlashParams, SdpaParams};
-use inference_nn::layers::masker::{CausalMaskConfig, CausalMasker, NotACache};
-use inference_nn::layers::{RotaryEmbedding, Sdpa, apply_rotary_preselected_qk};
+use inference_nn::layers::Activation;
 use inference_quant::ShardedVarBuilder;
-use inference_tensor::nn::{LayerNorm, Linear, Module};
-use inference_tensor::{DType, Device, Result, Tensor};
+use inference_tensor::nn::Module;
+use inference_tensor::{Device, Result, Tensor};
 
-use super::codec::{CausalConv, linear};
 use super::config::CodecEncoderConfig;
+use crate::mimi::{CausalConv, Names, Seanet, SeanetShape, Transformer, TransformerShape};
 
 const CLUSTER_USAGE_EPS: f64 = 1e-5;
 // Mimi's 25 Hz transformer frames become the talker's 12.5 Hz ones
 const DOWNSAMPLE_STRIDE: usize = 2;
-
-struct ResnetBlock {
-    conv1: CausalConv,
-    conv2: CausalConv,
-}
-
-impl Module for ResnetBlock {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let ys = self.conv1.forward(&xs.elu(1.0)?)?;
-        let ys = self.conv2.forward(&ys.elu(1.0)?)?;
-        xs + ys
-    }
-}
-
-// the SEANet layers in order; ELUs sit before each downsampling conv and the last conv
-enum Layer {
-    Conv(CausalConv),
-    Resnet(ResnetBlock),
-    EluConv(CausalConv),
-}
-
-struct TransformerLayer {
-    input_norm: LayerNorm,
-    post_norm: LayerNorm,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    o: Linear,
-    fc1: Linear,
-    fc2: Linear,
-    attn_scale: Tensor,
-    mlp_scale: Tensor,
-}
 
 struct Rvq {
     input_proj: Tensor,
@@ -95,11 +60,8 @@ impl Rvq {
 }
 
 pub struct CodecEncoder {
-    layers: Vec<Layer>,
-    transformer: Vec<TransformerLayer>,
-    rotary: RotaryEmbedding,
-    heads: usize,
-    head_dim: usize,
+    seanet: Seanet,
+    transformer: Transformer,
     downsample: CausalConv,
     semantic: Rvq,
     acoustic: Rvq,
@@ -111,118 +73,42 @@ pub struct CodecEncoder {
 impl CodecEncoder {
     /// `vb` is the codec checkpoint's `encoder` prefix.
     pub fn new(cfg: &CodecEncoderConfig, vb: &ShardedVarBuilder, device: &Device) -> Result<Self> {
-        let evb = vb.pp("encoder").pp("layers");
-        let mut layers = Vec::new();
-        let mut at = 0;
-        let mut next = || {
-            let vb = evb.pp(at);
-            at += 1;
-            vb
-        };
-        let conv = |in_ch, out_ch, kernel, stride, vb: &ShardedVarBuilder| {
-            CausalConv::with(
-                in_ch,
-                out_ch,
-                (kernel, stride, 1, 1),
-                true,
-                false,
-                &vb.pp("conv"),
-            )
-        };
-        let filters = cfg.num_filters;
-        layers.push(Layer::Conv(conv(1, filters, cfg.kernel_size, 1, &next())?));
-        let mut scale = 1;
-        for &ratio in cfg.upsampling_ratios.iter().rev() {
-            let dim = scale * filters;
-            for j in 0..cfg.num_residual_layers {
-                let vb = next().pp("block");
-                let hidden = dim / cfg.compress;
-                let dilation = cfg.dilation_growth_rate.pow(u32::try_from(j).unwrap_or(0));
-                layers.push(Layer::Resnet(ResnetBlock {
-                    conv1: CausalConv::with(
-                        dim,
-                        hidden,
-                        (cfg.residual_kernel_size, 1, dilation, 1),
-                        true,
-                        false,
-                        &vb.pp(1).pp("conv"),
-                    )?,
-                    conv2: conv(hidden, dim, 1, 1, &vb.pp(3))?,
-                }));
-            }
-            next();
-            layers.push(Layer::EluConv(conv(
-                dim,
-                2 * dim,
-                2 * ratio,
-                ratio,
-                &next(),
-            )?));
-            scale *= 2;
-        }
-        next();
-        layers.push(Layer::EluConv(conv(
-            scale * filters,
-            cfg.hidden_size,
-            cfg.last_kernel_size,
-            1,
-            &next(),
-        )?));
-
         let hidden = cfg.hidden_size;
-        let inner = cfg.num_attention_heads * cfg.head_dim;
-        let kv = cfg.num_key_value_heads * cfg.head_dim;
-        let norm = |vb: ShardedVarBuilder| -> Result<LayerNorm> {
-            Ok(LayerNorm::new(
-                vb.get(hidden, "weight")?,
-                vb.get(hidden, "bias")?,
-                cfg.norm_eps,
-            ))
-        };
-        let transformer = (0..cfg.num_hidden_layers)
-            .map(|i| {
-                let vb = vb.pp("encoder_transformer").pp("layers").pp(i);
-                let attn = vb.pp("self_attn");
-                Ok(TransformerLayer {
-                    input_norm: norm(vb.pp("input_layernorm"))?,
-                    post_norm: norm(vb.pp("post_attention_layernorm"))?,
-                    q: linear(hidden, inner, false, &attn.pp("q_proj"))?,
-                    k: linear(hidden, kv, false, &attn.pp("k_proj"))?,
-                    v: linear(hidden, kv, false, &attn.pp("v_proj"))?,
-                    o: linear(inner, hidden, false, &attn.pp("o_proj"))?,
-                    fc1: linear(
-                        hidden,
-                        cfg.intermediate_size,
-                        false,
-                        &vb.pp("mlp").pp("fc1"),
-                    )?,
-                    fc2: linear(
-                        cfg.intermediate_size,
-                        hidden,
-                        false,
-                        &vb.pp("mlp").pp("fc2"),
-                    )?,
-                    attn_scale: vb.pp("self_attn_layer_scale").get(hidden, "scale")?,
-                    mlp_scale: vb.pp("mlp_layer_scale").get(hidden, "scale")?,
-                })
-            })
-            .collect::<Result<_>>()?;
-        #[allow(clippy::cast_possible_truncation)]
-        let theta = cfg.rope_theta as f32;
         let q = vb.pp("quantizer");
         Ok(Self {
-            layers,
-            transformer,
-            rotary: RotaryEmbedding::new(
-                theta,
-                cfg.head_dim,
-                cfg.max_position_embeddings,
-                device,
-                true,
-                vb.dtype(),
+            seanet: Seanet::encoder(
+                &SeanetShape {
+                    dimension: hidden,
+                    filters: cfg.num_filters,
+                    ratios: &cfg.upsampling_ratios,
+                    residual_layers: cfg.num_residual_layers,
+                    dilation_growth: cfg.dilation_growth_rate,
+                    kernel: cfg.kernel_size,
+                    residual_kernel: cfg.residual_kernel_size,
+                    last_kernel: cfg.last_kernel_size,
+                    compress: cfg.compress,
+                },
+                &vb.pp("encoder").pp("layers"),
             )?,
-            heads: cfg.num_attention_heads,
-            head_dim: cfg.head_dim,
+            transformer: Transformer::new(
+                &TransformerShape {
+                    hidden,
+                    intermediate: cfg.intermediate_size,
+                    layers: cfg.num_hidden_layers,
+                    heads: cfg.num_attention_heads,
+                    kv_heads: cfg.num_key_value_heads,
+                    head_dim: cfg.head_dim,
+                    act: Activation::Gelu,
+                    eps: cfg.norm_eps,
+                    theta: cfg.rope_theta,
+                    max_positions: cfg.max_position_embeddings,
+                    // the reference's `sliding_window` never reaches the attention
+                    window: None,
+                },
+                Names::Transformers,
+                &vb.pp("encoder_transformer"),
+                device,
+            )?,
             downsample: CausalConv::with(
                 hidden,
                 hidden,
@@ -246,70 +132,11 @@ impl CodecEncoder {
         })
     }
 
-    // the reference builds a full causal mask here: its `sliding_window` never reaches the attention
-    fn transformer(&self, xs: Tensor) -> Result<Tensor> {
-        let (b, seq, _) = xs.dims3()?;
-        let shape = Tensor::zeros((b, seq), DType::U32, xs.device())?;
-        let mask = CausalMasker.make_causal_mask(
-            &shape,
-            &NotACache,
-            xs.dtype(),
-            &CausalMaskConfig {
-                sliding_window: None,
-                force_custom: true,
-            },
-        )?;
-        let (cos, sin) = self.rotary.get_cos_sin()?;
-        let (cos, sin) = (cos.narrow(0, 0, seq)?, sin.narrow(0, 0, seq)?);
-        #[allow(clippy::cast_precision_loss)]
-        let params = SdpaParams {
-            n_kv_groups: 1,
-            sliding_window: None,
-            softcap: None,
-            softmax_scale: 1.0 / (self.head_dim as f32).sqrt(),
-            sinks: None,
-            chunk: None,
-        };
-        let heads = |t: Tensor| -> Result<Tensor> {
-            t.reshape((b, seq, (), self.head_dim))?
-                .transpose(1, 2)?
-                .contiguous()
-        };
-        let mut xs = xs;
-        for layer in &self.transformer {
-            let h = layer.input_norm.forward(&xs)?;
-            let (q, k) = apply_rotary_preselected_qk(
-                &heads(layer.q.forward(&h)?)?,
-                &heads(layer.k.forward(&h)?)?,
-                &cos,
-                &sin,
-                true,
-            )?;
-            let v = heads(layer.v.forward(&h)?)?;
-            let attn =
-                Sdpa.run_attention(&q, &k, &v, &mask, Some(&FlashParams::empty(false)), &params)?;
-            let attn = attn
-                .transpose(1, 2)?
-                .reshape((b, seq, self.heads * self.head_dim))?;
-            xs = (xs + layer.o.forward(&attn)?.broadcast_mul(&layer.attn_scale)?)?;
-            let h = layer.post_norm.forward(&xs)?;
-            let h = layer.fc2.forward(&layer.fc1.forward(&h)?.gelu_erf()?)?;
-            xs = (xs + h.broadcast_mul(&layer.mlp_scale)?)?;
-        }
-        Ok(xs)
-    }
-
     /// Mono 24 kHz samples to `quantizers` codebooks of codes, `(frames, quantizers)` row-major.
     pub fn encode(&self, pcm: &[f32], quantizers: usize, device: &Device) -> Result<Vec<Vec<u32>>> {
-        let mut xs = Tensor::from_slice(pcm, (1, 1, pcm.len()), device)?;
-        for layer in &self.layers {
-            xs = match layer {
-                Layer::Conv(conv) => conv.forward(&xs)?,
-                Layer::Resnet(block) => block.forward(&xs)?,
-                Layer::EluConv(conv) => conv.forward(&xs.elu(1.0)?)?,
-            };
-        }
-        let xs = self.transformer(xs.transpose(1, 2)?)?;
+        let xs = Tensor::from_slice(pcm, (1, 1, pcm.len()), device)?;
+        let xs = self.seanet.forward(&xs)?;
+        let xs = self.transformer.forward(&xs.transpose(1, 2)?)?;
         let xs = self.downsample.forward(&xs.transpose(1, 2)?)?;
         let frames = xs.squeeze(0)?.t()?.contiguous()?;
         let mut books = self.semantic.encode(&frames, self.semantic_count)?;

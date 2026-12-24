@@ -99,3 +99,67 @@ old condition is back for all others.
 
 Rerun after moving it: 964 tests pass on the CPU and 1011 in the CUDA suite (every decoder, drafter, paged-cache and speech
 test), the Gemma one among them.
+
+## Run 5 - 2026-12-23 18:57
+
+Question: does the rewritten Pocket TTS match its authors' code on tiny checkpoints of two releases, part by part?
+
+Command: `scripts/pocket_tts_tiny_reference.py --package <checkout>`, then
+`scripts/local_ci.sh --tests --cuda --filter='test(/^pocket_tts_tiny::/)'`.
+
+Finding:
+
+- The old module took a count of frames and never saw the text; it neither fed a frame back nor drew noise, and its codec
+  was one transposed convolution. Nothing of it was kept. The Mimi codec is now one module that Qwen3-TTS runs on too;
+  Qwen3-TTS's own goldens hold unchanged.
+- First run: the second sentence of a text was wrong by 1.0 while the first was right to 1e-6. The authors' code draws a
+  frame's noise before it checks for the end, so each sentence uses one draw more than it has frames.
+- The latents were off by 0.08 with the default f16 key/value cache on the CPU and by 1e-5 with an f32 one. The tests use
+  the f32 cache; the engine keeps the default.
+- After both: CPU latents within 1.8e-4, samples within 6.3e-4, the cloned voice's state within 2.5e-6, the codec within
+  5e-6. CUDA: codec 5e-6, the clip 1.5e-4, the first frames within 5e-3; over a whole sentence of the tiny model the f16
+  attention grows to 0.04, since each frame is fed back. Mistakes tried in the reference change 0.2 to 1.5.
+
+Implication: on CUDA the tests hold the codec, the clip and each sentence's opening, on the CPU everything.
+
+## Run 6 - 2026-12-23 19:11
+
+Question: do the published checkpoints speak as their authors' code does?
+
+Command: `scripts/pocket_tts_tiny_reference.py --package <checkout> --published <folder>`;
+`INFERENCE_TEST_POCKET_TTS=<folder> scripts/local_ci.sh --tests --cuda --filter='test(pocket_tts_speaks)'`.
+
+Finding, the largest difference over the largest value, same noise:
+
+| text | CPU latents | CPU samples | CUDA opening | CUDA latents |
+|---|---|---|---|---|
+| english, short | 3.7e-6 | 1.9e-5 | 3.3e-4 | 3.3e-4 |
+| english, numbers and punctuation | 1.5e-5 | 6.6e-5 | 3.5e-4 | 5.1e-3 |
+| english, long, 4 chunks | 6.2e-4 | 7.7e-3 | see below | see below |
+| english_2m_2026-10 | 5.2e-6 | 6.5e-5 | 8.6e-4 | 9.6e-4 |
+| french | 1.5e-3 | 8.3e-3 | 1.5e-3 | 0.14 |
+
+The CPU has every count of frames right. On CUDA the third chunk of the long text ends one frame early (115, not 116), and
+the last then takes other draws. With its attention in f16 the authors' code drifts from its own f32 run as far: 0.12 to
+0.20 in the last three chunks of the long text (samples by 1.2), 0.03 in the French one (samples by 0.87).
+
+Implication: rounding, as with OmniVoice. The CUDA test stops at a chunk of another length.
+
+## Run 7 - 2026-12-23 19:19
+
+Question: does default sampling speak clearly in each language and size, and how fast?
+
+Command: `inference serve -m <folder>` with `/v1/audio/speech`, transcribed by `inference serve -m nvidia/parakeet-tdt-0.6b-v3`.
+
+Finding:
+
+- English, numbers, 28 s of speech, French: word for word on the CPU and CUDA but for one word on CUDA ("year" for "or").
+  One sentence each of German, Italian, Portuguese, Spanish and Dutch is right too (one Dutch word heard as a
+  homophone), and of french_24l, english_2026-01 and the 18m, 7m and 2m sizes, both heads.
+- `english_drifting_26-09` cannot be loaded: the repository has no tokenizer for it.
+- Speed (dev profile): RTF 0.055 to 0.08 on an RTX 3090 and 0.26 on a desktop CPU for english; 0.04 on both for
+  english_2m_2026-10. The first CPU timing gave 1.2 to 4: other builds were running.
+- Cloning from a clip is checked on the tiny checkpoint alone: the ungated repository has no voice encoder and rejects a
+  clip, and the gated one's terms were not accepted here.
+
+Implication: Pocket TTS is listed. Chatterbox and WavTokenizer with OuteTTS are not started; both stay unlisted.

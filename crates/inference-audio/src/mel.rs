@@ -135,6 +135,53 @@ pub fn resample_hann(samples: &[f32], from_rate: u32, to_rate: u32) -> std::borr
     std::borrow::Cow::Owned((0..len).map(at).collect())
 }
 
+// scipy's `resample_poly` defaults: a Kaiser window of this shape over ten zero crossings each side
+const POLY_BETA: f64 = 5.0;
+const POLY_CROSSINGS: usize = 10;
+
+// the zeroth modified Bessel function of the first kind
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term, mut n) = (1.0, 1.0, 1.0);
+    while term > sum * f64::EPSILON {
+        term *= (x / 2.0 / n).powi(2);
+        sum += term;
+        n += 1.0;
+    }
+    sum
+}
+
+/// `scipy.signal.resample_poly` at its defaults (a Kaiser-windowed sinc), for a model whose own code resamples so.
+pub fn resample_poly(samples: &[f32], from_rate: u32, to_rate: u32) -> std::borrow::Cow<'_, [f32]> {
+    if from_rate == to_rate {
+        return std::borrow::Cow::Borrowed(samples);
+    }
+    let (down, up) = (from_rate as usize, to_rate as usize);
+    let common = gcd(down, up);
+    let (down, up) = (down / common, up / common);
+    let slower = down.max(up) as f64;
+    let half = POLY_CROSSINGS * down.max(up);
+    let mut filter = (0..=2 * half)
+        .map(|i| {
+            let at = i as f64 - half as f64;
+            let angle = at / slower * std::f64::consts::PI;
+            let sinc = if at == 0.0 { 1.0 } else { angle.sin() / angle };
+            sinc * bessel_i0(POLY_BETA * (1.0 - (at / half as f64).powi(2)).max(0.0).sqrt())
+        })
+        .collect::<Vec<_>>();
+    let gain = up as f64 / filter.iter().sum::<f64>();
+    filter.iter_mut().for_each(|x| *x *= gain);
+    let len = (samples.len() * up).div_ceil(down);
+    let at = |i: usize| {
+        let center = i * down + half;
+        let first = center.saturating_sub(2 * half).div_ceil(up);
+        let last = (center / up + 1).min(samples.len());
+        (first..last)
+            .map(|k| filter[center - k * up] * f64::from(samples[k]))
+            .sum::<f64>() as f32
+    };
+    std::borrow::Cow::Owned((0..len).map(at).collect())
+}
+
 /// [`resample`] over audio that arrives in pieces: rubato's sinc resampler fed fixed chunks, its state carried
 /// across pushes, so a stream at another rate reaches a model at its own.
 pub struct StreamResampler {

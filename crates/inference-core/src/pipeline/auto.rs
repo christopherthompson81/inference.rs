@@ -535,7 +535,20 @@ fn is_speechbrain_language_id(artifacts: &ConfigArtifacts) -> bool {
         .all(has)
 }
 
+// a repo of languages, each in a folder without a config
+fn is_pocket_tts(model_id: &str, artifacts: &ConfigArtifacts) -> bool {
+    use super::speech::{has_default_language, pocket_folder};
+    artifacts.contents.is_none()
+        && (pocket_folder(model_id).is_some() || has_default_language(&artifacts.repo_files))
+}
+
 fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
+    if is_pocket_tts(model_id, artifacts) {
+        info!("Detected a Pocket TTS checkpoint.");
+        return Ok(Detected::Speech(
+            crate::pipeline::SpeechLoaderType::PocketTts,
+        ));
+    }
     if super::loaders::decision_config(&artifacts.repo_files).is_some() {
         info!("Detected a decision checkpoint; using embedding loader `modernbertdecision`.");
         return Ok(Detected::Embedding(Some(

@@ -1,509 +1,537 @@
-//! Pocket TTS (Kyutai): continuous-latent autoregressive LM (CALM) with an AdaLN
-//! flow-matching head (LSD decoding) and a Mimi-style SEANet decoder producing 24 kHz PCM.
+//! Pocket TTS (`kyutai/pocket-tts`): a small language model over continuous Mimi latents, each frame drawn by a flow head
+//! from the model's state, in a voice whose keys and values come before the text.
 
-use inference_quant::ShardedVarBuilder;
-use inference_tensor::{
-    D, DType, Device, Module, Result, Tensor,
-    nn::{ConvTranspose1d, ConvTranspose1dConfig, LayerNorm, Linear},
+mod codec;
+mod flow;
+mod release;
+mod text;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use inference_audio::mel::resample_poly;
+use inference_nn::amoe::AnyMoeLoraTarget;
+use inference_nn::decoder::{
+    DecoderSpec, DecoderStack, EMBEDS_ONLY, MLP, MlpKind, ModuleNames, NormKind, NormNames,
+    RopeKind,
 };
+use inference_nn::model::NormalLoadingMetadata;
+use inference_nn::paged_attention::AttentionImplementation;
+use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
+use inference_tensor::nn::{Linear, Module};
+use inference_tensor::safetensors::MmapedSafetensors;
+use inference_tensor::{DType, Device, Result, Tensor};
+use rand::SeedableRng;
+use rand_distr::{Distribution, StandardNormal};
+use rand_isaac::Isaac64Rng;
+use tokenizers::Tokenizer;
 
-use crate::attention::{AttentionMask, FlashParams, SdpaParams};
-use crate::layers::{RotaryEmbedding, Sdpa, layer_norm, linear};
+pub use codec::{Codec, HOP, SAMPLE_RATE};
+use flow::FlowHead;
+pub use release::Release;
+pub use text::{Splitter, ids, prepare};
 
-fn conv_transpose1d(
-    in_c: usize,
-    out_c: usize,
-    kernel: usize,
-    cfg: ConvTranspose1dConfig,
-    vb: ShardedVarBuilder,
-) -> Result<ConvTranspose1d> {
-    let w = vb.get((in_c, out_c, kernel), "weight")?;
-    let b = vb.get(out_c, "bias").ok();
-    Ok(ConvTranspose1d::new(w, b, cfg))
-}
+use crate::layers::Activation;
+use crate::mimi::linear;
+use crate::stack::StackCache;
+use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
 
-#[derive(Debug, Clone, inference_json::FromJson)]
-pub struct PocketTtsConfig {
-    #[serde(default = "default_d_model")]
-    pub d_model: usize,
-    #[serde(default = "default_num_heads")]
-    pub num_heads: usize,
-    #[serde(default = "default_num_layers")]
-    pub num_layers: usize,
-    #[serde(default = "default_dim_ff")]
-    pub dim_feedforward: usize,
-    #[serde(default = "default_latent_dim")]
-    pub latent_dim: usize,
-    #[serde(default = "default_flow_dim")]
-    pub flow_dim: usize,
-    #[serde(default = "default_flow_depth")]
-    pub flow_depth: usize,
-    #[serde(default = "default_max_seq_len")]
-    pub max_seq_len: usize,
-    #[serde(default = "default_rope_theta")]
-    pub rope_theta: f32,
-    #[serde(default = "default_eos_threshold")]
-    pub eos_threshold: f32,
-    #[serde(default = "default_sample_rate")]
-    pub sample_rate: usize,
-    #[serde(default = "default_mimi_dim")]
-    pub mimi_dim: usize,
-}
+pub const WEIGHTS: &str = "model.safetensors";
+pub const TOKENIZER: &str = "tokenizer.json";
+/// The folder of a language's voices, each the language model's keys and values after a clip of it.
+pub const VOICES_DIR: &str = "embeddings";
+/// The folder of a repo's languages, and the one spoken when none is asked for.
+pub const LANGUAGES_DIR: &str = "languages";
+pub const DEFAULT_LANGUAGE: &str = "english";
+// a tensor no other checkpoint has
+const MARKER: &str = "flow_lm.bos_emb";
 
-fn default_d_model() -> usize {
-    1024
-}
-fn default_num_heads() -> usize {
-    16
-}
-fn default_num_layers() -> usize {
-    6
-}
-fn default_dim_ff() -> usize {
-    4096
-}
-fn default_latent_dim() -> usize {
-    32
-}
-fn default_flow_dim() -> usize {
-    512
-}
-fn default_flow_depth() -> usize {
-    6
-}
-fn default_max_seq_len() -> usize {
-    4096
-}
-fn default_rope_theta() -> f32 {
-    10_000.0
-}
-fn default_eos_threshold() -> f32 {
-    -4.0
-}
-fn default_sample_rate() -> usize {
-    24_000
-}
-fn default_mimi_dim() -> usize {
-    512
+const LAYERS: &str = "transformer.layers";
+const FINAL_NORM: &str = "out_norm";
+const HEAD_DIM: usize = 64;
+const EPS: f64 = 1e-5;
+const THETA: f32 = 10_000.0;
+const MAX_POSITIONS: usize = 8192;
+const PROJECTIONS: &[AnyMoeLoraTarget; 2] = &[
+    AnyMoeLoraTarget::up("linear1"),
+    AnyMoeLoraTarget::down("linear2"),
+];
+/// Tokens of text spoken at once.
+pub const CHUNK_TOKENS: usize = 50;
+const FRAME_RATE: f32 = 12.5;
+// speech is cut off after its estimated length, at this many tokens a second and so many seconds over
+const TOKENS_PER_SECOND: f32 = 3.0;
+const SPARE_SECONDS: f32 = 2.0;
+const MIN_FRAMES: usize = 6;
+// the fade over the codec's first samples, whose state starts empty
+const FADE_IN: usize = SAMPLE_RATE / 200;
+// a clip ends on this much silence, faded into, after its last 20 ms within 35 dB of its loudest
+const PAUSE: usize = SAMPLE_RATE * 8 / 100;
+const FADE_OUT: usize = SAMPLE_RATE / 50;
+const LEVEL_WINDOW: usize = SAMPLE_RATE / 50;
+const FLOOR_DB: f32 = 35.0;
+
+/// How frames are drawn; a temperature of 0 starts each from zeros.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PocketTtsSampling {
+    pub temperature: f32,
+    /// The flow's steps for a frame; the one-step checkpoints take no other count.
+    pub steps: usize,
+    /// Caps the frames of each chunk of text, below the length estimated for it.
+    pub max_frames: Option<usize>,
 }
 
-impl Default for PocketTtsConfig {
+impl Default for PocketTtsSampling {
     fn default() -> Self {
         Self {
-            d_model: default_d_model(),
-            num_heads: default_num_heads(),
-            num_layers: default_num_layers(),
-            dim_feedforward: default_dim_ff(),
-            latent_dim: default_latent_dim(),
-            flow_dim: default_flow_dim(),
-            flow_depth: default_flow_depth(),
-            max_seq_len: default_max_seq_len(),
-            rope_theta: default_rope_theta(),
-            eos_threshold: default_eos_threshold(),
-            sample_rate: default_sample_rate(),
-            mimi_dim: default_mimi_dim(),
+            temperature: 0.3,
+            steps: 1,
+            max_frames: None,
         }
     }
 }
 
-/// Pocket TTS's RMSNorm divides by the unbiased variance (`var * n / (n - 1)`).
-struct UnbiasedRmsNorm {
-    weight: Tensor,
-    eps: f64,
-}
+/// Fills a frame with standard normal draws.
+pub type Noise<'a> = &'a mut dyn FnMut(&mut [f32]);
 
-impl UnbiasedRmsNorm {
-    fn load(dim: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
-        Ok(Self {
-            weight: vb.get(dim, "alpha")?,
-            eps,
-        })
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let orig_dtype = xs.dtype();
-        let x = xs.to_dtype(DType::F32)?;
-        let n = x.dim(D::Minus1)? as f64;
-        let mean = x.mean_keepdim(D::Minus1)?;
-        let centered = x.broadcast_sub(&mean)?;
-        let var_sum = centered.sqr()?.sum_keepdim(D::Minus1)?;
-        let denom = (n - 1.0).max(1.0);
-        let var_unbiased = (var_sum / denom)?;
-        let inv_std = (var_unbiased + self.eps)?.sqrt()?.recip()?;
-        let normed = x.broadcast_mul(&inv_std)?;
-        normed
-            .broadcast_mul(&self.weight.to_dtype(DType::F32)?)?
-            .to_dtype(orig_dtype)
-    }
-}
-
-struct CalmLayer {
-    norm1: LayerNorm,
-    norm2: LayerNorm,
-    in_proj: Linear,
-    out_proj: Linear,
-    linear1: Linear,
-    linear2: Linear,
-    rotary_emb: RotaryEmbedding,
-    num_heads: usize,
-    head_dim: usize,
-    sdpa_params: SdpaParams,
-}
-
-impl CalmLayer {
-    #[allow(clippy::cast_precision_loss)]
-    fn load(cfg: &PocketTtsConfig, vb: ShardedVarBuilder, device: &Device) -> Result<Self> {
-        let d = cfg.d_model;
-        let head_dim = d / cfg.num_heads;
-        Ok(Self {
-            norm1: layer_norm(d, 1e-5, vb.pp("norm1"))?,
-            norm2: layer_norm(d, 1e-5, vb.pp("norm2"))?,
-            in_proj: linear(d, 3 * d, vb.pp("self_attn").pp("in_proj"))?,
-            out_proj: linear(d, d, vb.pp("self_attn").pp("out_proj"))?,
-            linear1: linear(d, cfg.dim_feedforward, vb.pp("linear1"))?,
-            linear2: linear(cfg.dim_feedforward, d, vb.pp("linear2"))?,
-            rotary_emb: RotaryEmbedding::new(
-                cfg.rope_theta,
-                head_dim,
-                cfg.max_seq_len,
-                device,
-                true,
-                DType::F32,
-            )?,
-            num_heads: cfg.num_heads,
-            head_dim,
-            sdpa_params: SdpaParams {
-                n_kv_groups: 1,
-                softcap: None,
-                softmax_scale: 1.0 / (head_dim as f32).sqrt(),
-                sliding_window: None,
-                sinks: None,
-                chunk: None,
-            },
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (bs, seq_len, d) = xs.dims3()?;
-        let h = self.norm1.forward(xs)?;
-        let qkv =
-            self.in_proj
-                .forward(&h)?
-                .reshape((bs, seq_len, 3, self.num_heads, self.head_dim))?;
-        let q = qkv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
-        let k = qkv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
-        let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?;
-        #[allow(clippy::cast_possible_truncation)]
-        let positions = Tensor::arange(0u32, seq_len as u32, xs.device())?
-            .unsqueeze(0)?
-            .expand((bs, seq_len))?
-            .to_dtype(DType::U32)?;
-        let (q, k) = self.rotary_emb.forward(&q, &k, &positions)?;
-        let flash = FlashParams::empty(true);
-        let attn = Sdpa.run_attention(
-            &q,
-            &k,
-            &v,
-            &AttentionMask::CausalFlash,
-            Some(&flash),
-            &self.sdpa_params,
-        )?;
-        let attn = attn
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((bs, seq_len, d))?;
-        let xs = (xs + self.out_proj.forward(&attn)?)?;
-        let h = self.norm2.forward(&xs)?;
-        let ffn = self.linear2.forward(&self.linear1.forward(&h)?.gelu()?)?;
-        xs + ffn
-    }
-}
-
-struct AdaLnBlock {
-    norm: UnbiasedRmsNorm,
-    mod_proj: Linear,
-    fc1: Linear,
-    fc2: Linear,
-}
-
-impl AdaLnBlock {
-    fn load(dim: usize, vb: ShardedVarBuilder) -> Result<Self> {
-        Ok(Self {
-            norm: UnbiasedRmsNorm::load(dim, 1e-5, vb.pp("in_ln"))?,
-            mod_proj: linear(dim, dim * 3, vb.pp("adaLN_modulation"))?,
-            fc1: linear(dim, dim, vb.pp("mlp").pp(0))?,
-            fc2: linear(dim, dim, vb.pp("mlp").pp(2))?,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor, cond: &Tensor) -> Result<Tensor> {
-        let m = self.mod_proj.forward(cond)?.silu()?;
-        let dim = xs.dim(D::Minus1)?;
-        let shift = m.narrow(D::Minus1, 0, dim)?;
-        let scale = m.narrow(D::Minus1, dim, dim)?;
-        let gate = m.narrow(D::Minus1, 2 * dim, dim)?;
-        let h = self
-            .norm
-            .forward(xs)?
-            .broadcast_mul(&(scale + 1.0)?)?
-            .broadcast_add(&shift)?;
-        let h = self.fc2.forward(&self.fc1.forward(&h)?.silu()?)?;
-        xs + h.broadcast_mul(&gate)?
-    }
-}
-
-/// Flow-matching velocity head integrated via LSD (Euler) steps into a 32-d latent.
-struct FlowNet {
-    input_proj: Linear,
-    cond_proj: Linear,
-    time_proj: Linear,
-    blocks: Vec<AdaLnBlock>,
-    final_norm: UnbiasedRmsNorm,
-    final_proj: Linear,
-}
-
-impl FlowNet {
-    fn load(cfg: &PocketTtsConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        let mut blocks = Vec::with_capacity(cfg.flow_depth);
-        for i in 0..cfg.flow_depth {
-            blocks.push(AdaLnBlock::load(cfg.flow_dim, vb.pp("res_blocks").pp(i))?);
-        }
-        Ok(Self {
-            input_proj: linear(cfg.latent_dim, cfg.flow_dim, vb.pp("input_proj"))?,
-            cond_proj: linear(cfg.d_model, cfg.flow_dim, vb.pp("cond_embed"))?,
-            time_proj: linear(1, cfg.flow_dim, vb.pp("time_embed"))?,
-            blocks,
-            final_norm: UnbiasedRmsNorm::load(cfg.flow_dim, 1e-5, vb.pp("final_ln"))?,
-            final_proj: linear(cfg.flow_dim, cfg.latent_dim, vb.pp("final_linear"))?,
-        })
-    }
-
-    fn velocity(&self, z: &Tensor, hidden: &Tensor, t: f32) -> Result<Tensor> {
-        let bs = z.dim(0)?;
-        let t_tensor = Tensor::full(t, (bs, 1), z.device())?;
-        let cond = (self.cond_proj.forward(hidden)? + self.time_proj.forward(&t_tensor)?)?;
-        let mut h = self.input_proj.forward(z)?;
-        for blk in &self.blocks {
-            h = blk.forward(&h, &cond)?;
-        }
-        self.final_proj.forward(&self.final_norm.forward(&h)?)
-    }
-
-    /// Integrate from `t = 0` to `t = 1` in `steps` Euler (LSD) steps.
-    fn sample(&self, hidden: &Tensor, steps: usize) -> Result<Tensor> {
-        let steps = steps.max(1);
-        let latent_dim = self.input_proj.weight().dim(1)?;
-        let bs = hidden.dim(0)?;
-        let mut z = Tensor::zeros((bs, latent_dim), DType::F32, hidden.device())?;
-        #[allow(clippy::cast_precision_loss)]
-        let dt = 1.0f32 / steps as f32;
-        for step in 0..steps {
-            #[allow(clippy::cast_precision_loss)]
-            let t = step as f32 * dt;
-            let v = self.velocity(&z, hidden, t)?;
-            z = (z + (v * f64::from(dt))?)?;
-        }
-        Ok(z)
-    }
-}
-
-struct MimiDecoder {
-    in_proj: ConvTranspose1d,
-    upsample: ConvTranspose1d,
-    out_proj: ConvTranspose1d,
-}
-
-impl MimiDecoder {
-    fn load(cfg: &PocketTtsConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        let mid = cfg.mimi_dim;
-        Ok(Self {
-            in_proj: conv_transpose1d(
-                cfg.latent_dim,
-                mid,
-                4,
-                ConvTranspose1dConfig {
-                    stride: 4,
-                    ..Default::default()
-                },
-                vb.pp("in_proj"),
-            )?,
-            upsample: conv_transpose1d(
-                mid,
-                mid / 2,
-                8,
-                ConvTranspose1dConfig {
-                    stride: 8,
-                    ..Default::default()
-                },
-                vb.pp("upsample"),
-            )?,
-            out_proj: conv_transpose1d(
-                mid / 2,
-                1,
-                4,
-                ConvTranspose1dConfig {
-                    stride: 4,
-                    ..Default::default()
-                },
-                vb.pp("out_proj"),
-            )?,
-        })
-    }
-
-    fn decode(&self, latents: &Tensor) -> Result<Vec<f32>> {
-        let h = self.in_proj.forward(latents)?.elu(1.0)?;
-        let h = self.upsample.forward(&h)?.elu(1.0)?;
-        let wav = self.out_proj.forward(&h)?.tanh()?;
-        wav.squeeze(0)?.squeeze(0)?.to_vec1::<f32>()
-    }
-}
-
-pub struct PocketTtsModel {
-    cfg: PocketTtsConfig,
+pub struct PocketTts {
+    stack: DecoderStack,
+    layers: usize,
+    heads: usize,
+    embed: Tensor,
+    input: Linear,
+    state_proj: Option<Tensor>,
+    end: Linear,
+    flow: FlowHead,
+    first_frame: Tensor,
+    before_voice: Option<Tensor>,
+    speaker: Tensor,
+    mean: Tensor,
+    std: Tensor,
+    codec: Codec,
+    tokenizer: Tokenizer,
+    release: Release,
+    voices: BTreeMap<String, PathBuf>,
     device: Device,
-    bos_emb: Tensor,
-    layers: Vec<CalmLayer>,
-    out_norm: LayerNorm,
-    eos_head: Linear,
-    flow_net: FlowNet,
-    mimi_decoder: MimiDecoder,
 }
 
-impl PocketTtsModel {
-    pub fn load(cfg: &PocketTtsConfig, vb: ShardedVarBuilder, device: &Device) -> Result<Self> {
-        let bos_emb = vb.get((1, 1, cfg.d_model), "bos_emb")?;
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        for i in 0..cfg.num_layers {
-            layers.push(CalmLayer::load(cfg, vb.pp("layers").pp(i), device)?);
-        }
-        let out_norm = layer_norm(cfg.d_model, 1e-5, vb.pp("out_norm"))?;
-        let eos_head = linear(cfg.d_model, 1, vb.pp("out_eos"))?;
-        let flow_net = FlowNet::load(cfg, vb.pp("flow_net"))?;
-        let mimi_decoder = MimiDecoder::load(cfg, vb.pp("mimi").pp("decoder"))?;
+/// Whether a local folder holds one language of Pocket TTS.
+pub fn is_language_dir(dir: &Path) -> bool {
+    // SAFETY: the header alone is read
+    unsafe { MmapedSafetensors::new(dir.join(WEIGHTS)) }.is_ok_and(|file| file.get(MARKER).is_ok())
+}
+
+// the checkpoint as f32, the language model's feed-forward layers named as the decoder stack reads them
+fn weights(dir: &Path, device: &Device) -> Result<HashMap<String, Tensor>> {
+    // SAFETY: the tensors are copied out before the file is let go
+    let file = unsafe { MmapedSafetensors::new(dir.join(WEIGHTS))? };
+    let layers = format!("flow_lm.{LAYERS}.");
+    file.tensors()
+        .iter()
+        .map(|(name, _)| {
+            let named = if name.starts_with(&layers) {
+                name.replace(".linear", ".mlp.linear")
+            } else {
+                name.clone()
+            };
+            Ok((named, file.load(name, device)?.to_dtype(DType::F32)?))
+        })
+        .collect()
+}
+
+/// Ends a clip in a pause: a prompt cut off in speech makes the model go on with it.
+fn end_on_pause(mut samples: Vec<f32>) -> Vec<f32> {
+    #[allow(clippy::cast_precision_loss)]
+    let levels = samples
+        .chunks(LEVEL_WINDOW)
+        .map(|w| {
+            20.0 * ((w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt() + 1e-12).log10()
+        })
+        .collect::<Vec<_>>();
+    if samples.len() < LEVEL_WINDOW {
+        return samples;
+    }
+    let loudest = levels.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let last = levels.iter().rposition(|&level| level > loudest - FLOOR_DB);
+    samples.truncate((last.unwrap_or(0) + 1) * LEVEL_WINDOW);
+    let fade = FADE_OUT.min(samples.len());
+    let start = samples.len() - fade;
+    for (i, x) in samples[start..].iter_mut().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let gain = 1.0 - i as f32 / (fade - 1).max(1) as f32;
+        *x *= gain;
+    }
+    samples.resize(samples.len() + PAUSE, 0.0);
+    samples
+}
+
+impl PocketTts {
+    /// One language's folder: the weights and tokenizer; `voices` are its `embeddings/` files.
+    pub fn load(dir: &Path, voices: &[PathBuf], device: &Device) -> anyhow::Result<Self> {
+        let tokenizer = Tokenizer::from_file(dir.join(TOKENIZER)).map_err(anyhow::Error::msg)?;
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        let release = Release::named(&name);
+        let vb = ShardedSafeTensors::wrap(weights(dir, device)?, DType::F32, device.clone());
+        let codec = Codec::new(&vb.pp("mimi"), device)?;
+        let vb = vb.pp("flow_lm");
+        let (stack, layers, heads) = Self::stack(&vb, device)?;
+        let hidden = vb.pp(FINAL_NORM).get_unchecked("weight")?.elem_count();
+        let embed = vb.pp("conditioner.embed").get_unchecked("weight")?;
+        let embed = if vb.contains_tensor("conditioner.proj.weight") {
+            let proj = vb.pp("conditioner.proj").get_unchecked("weight")?;
+            embed.matmul(&proj.t()?)?
+        } else {
+            embed
+        };
+        let state_proj = vb
+            .contains_tensor("z_proj.weight")
+            .then(|| vb.pp("z_proj").get_unchecked("weight"))
+            .transpose()?;
+        let state = state_proj.as_ref().map_or(Ok(hidden), |proj| proj.dim(0))?;
+        let first_frame = vb.get_unchecked("bos_emb")?;
         Ok(Self {
-            cfg: cfg.clone(),
-            device: device.clone(),
-            bos_emb,
+            stack,
             layers,
-            out_norm,
-            eos_head,
-            flow_net,
-            mimi_decoder,
+            heads,
+            embed,
+            input: linear(
+                first_frame.elem_count(),
+                hidden,
+                false,
+                &vb.pp("input_linear"),
+            )?,
+            state_proj,
+            end: linear(state, 1, true, &vb.pp("out_eos"))?,
+            flow: FlowHead::new(release.residual_flow, &vb.pp("flow_net"), device)?,
+            first_frame,
+            before_voice: vb
+                .contains_tensor("bos_before_voice")
+                .then(|| vb.get_unchecked("bos_before_voice"))
+                .transpose()?,
+            speaker: vb.get_unchecked("speaker_proj_weight")?,
+            mean: vb.get_unchecked("emb_mean")?,
+            std: vb.get_unchecked("emb_std")?,
+            codec,
+            tokenizer,
+            release,
+            voices: voices
+                .iter()
+                .filter_map(|path| {
+                    Some((
+                        path.file_stem()?.to_string_lossy().into_owned(),
+                        path.clone(),
+                    ))
+                })
+                .collect(),
+            device: device.clone(),
         })
     }
-
-    pub fn config(&self) -> &PocketTtsConfig {
-        &self.cfg
+    // the stack, its layers and its key/value heads, whose sizes the checkpoint tells and whose head width all share
+    fn stack(
+        vb: &ShardedVarBuilder,
+        device: &Device,
+    ) -> anyhow::Result<(DecoderStack, usize, usize)> {
+        let layers = (0..)
+            .take_while(|i| vb.pp(LAYERS).pp(i).contains_tensor("norm1.weight"))
+            .count();
+        let first = vb.pp(LAYERS).pp(0);
+        let (hidden, width) = first
+            .pp("self_attn.out_proj")
+            .get_unchecked("weight")?
+            .dims2()?;
+        let fused = first
+            .pp("self_attn.in_proj")
+            .get_unchecked("weight")?
+            .dim(0)?;
+        let heads = (fused - width) / 2 / HEAD_DIM;
+        let spec = DecoderSpec {
+            vocab_size: EMBEDS_ONLY,
+            hidden_size: hidden,
+            intermediate_size: first
+                .pp(MLP)
+                .pp("linear1")
+                .get_unchecked("weight")?
+                .dim(0)?,
+            num_heads: width / HEAD_DIM,
+            num_kv_heads: heads,
+            head_dim: HEAD_DIM,
+            hidden_act: Activation::GeluPytorchTanh,
+            rms_norm_eps: EPS,
+            rope: RopeKind::Partial {
+                theta: THETA,
+                rotary_dim: HEAD_DIM,
+                is_gpt_neox: Some(false),
+            },
+            max_position_embeddings: MAX_POSITIONS,
+            layer_windows: vec![None; layers],
+            norm: NormKind::Layer,
+            norm_names: NormNames {
+                input: Some("norm1"),
+                pre_ffn: Some("norm2"),
+                last: FINAL_NORM,
+                ..NormNames::PRE
+            },
+            module_names: ModuleNames {
+                layers: LAYERS,
+                qkv_proj: "in_proj",
+                ..ModuleNames::HF
+            },
+            o_proj_name: Some("out_proj"),
+            fused_qkv: true,
+            mlp: MlpKind::Plain {
+                projections: PROJECTIONS,
+                bias: false,
+            },
+            ..Default::default()
+        };
+        let stack = DecoderStack::new(
+            &spec,
+            vb.clone(),
+            None,
+            false,
+            NormalLoadingMetadata::single_device(device),
+            &AttentionImplementation::Eager,
+        )?;
+        Ok((stack, layers, heads))
     }
 
     pub fn device(&self) -> &Device {
         &self.device
     }
 
-    /// Generate `num_frames` latents and decode to 24 kHz mono PCM, stopping early if EOS fires.
-    pub fn synthesize(&self, num_frames: usize, lsd_steps: usize) -> Result<Vec<f32>> {
-        let mut xs = self.bos_emb.clone();
-        let mut latents = Vec::with_capacity(num_frames);
-        for _ in 0..num_frames {
-            let mut h = xs.clone();
-            for layer in &self.layers {
-                h = layer.forward(&h)?;
+    pub fn codec(&self) -> &Codec {
+        &self.codec
+    }
+
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
+    pub fn release(&self) -> &Release {
+        &self.release
+    }
+
+    fn voice_path(&self, name: Option<&str>) -> anyhow::Result<&PathBuf> {
+        let name = name.unwrap_or(self.release.voice);
+        self.voices.get(name).ok_or_else(|| {
+            let names = self.voices.keys().map(String::as_str).collect::<Vec<_>>();
+            anyhow::anyhow!(
+                "unknown Pocket TTS voice `{name}`; this checkpoint has {}",
+                names.join(", ")
+            )
+        })
+    }
+
+    /// Checks a request's options without generating.
+    pub fn validate(&self, options: &SpeechOptions) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            options.phonemes.is_none(),
+            "Pocket TTS speaks `input` text; it does not take `phonemes`"
+        );
+        anyhow::ensure!(
+            options.instructions.is_none(),
+            "Pocket TTS takes no `instructions`; pick a voice or give a clip of one"
+        );
+        anyhow::ensure!(
+            options.speed.is_none_or(|speed| speed == 1.0),
+            "Pocket TTS speaks at its voice's own speed; it does not take `speed`"
+        );
+        if let Some(asked) = &options.language {
+            anyhow::ensure!(
+                asked.eq_ignore_ascii_case(self.release.language),
+                "this Pocket TTS checkpoint speaks {}, not `{asked}`; load the language's own folder",
+                self.release.language
+            );
+        }
+        if options.reference.is_some() {
+            anyhow::ensure!(
+                self.codec.encodes(),
+                "this Pocket TTS checkpoint is published without its voice encoder; `kyutai/pocket-tts` has it"
+            );
+            return Ok(());
+        }
+        self.voice_path(options.voice.as_deref()).map(|_| ())
+    }
+
+    fn feed(&self, xs: Tensor, cache: &mut StackCache) -> Result<Tensor> {
+        let offset = cache.0[0].current_seq_len();
+        self.stack.forward_cached(xs, &mut cache.0, offset)
+    }
+
+    /// The state after a published voice.
+    pub fn voice(&self, name: Option<&str>) -> anyhow::Result<StackCache> {
+        let path = self.voice_path(name)?;
+        let state = inference_tensor::safetensors::load(path, &self.device)?;
+        let mut cache = StackCache::new(self.layers, MAX_POSITIONS);
+        for (layer, cache) in cache.0.iter_mut().enumerate() {
+            let state = state
+                .get(&format!("{LAYERS}.{layer}.self_attn/cache"))
+                .filter(|state| {
+                    state.dims().len() == 5 && state.dims()[3..] == [self.heads, HEAD_DIM]
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("`{}` is another checkpoint's voice", path.display())
+                })?
+                .to_dtype(DType::F32)?;
+            let half = |i: usize| state.get(i)?.transpose(1, 2)?.contiguous();
+            cache.append(&half(0)?, &half(1)?)?;
+        }
+        Ok(cache)
+    }
+
+    /// The state after a clip of a voice.
+    pub fn clip(&self, reference: &SpeechReference) -> anyhow::Result<StackCache> {
+        let rate = u32::try_from(SAMPLE_RATE)?;
+        let samples = resample_poly(&reference.pcm, reference.sample_rate, rate);
+        anyhow::ensure!(!samples.is_empty(), "the reference clip is empty");
+        let latents = self
+            .codec
+            .encode(&end_on_pause(samples.into_owned()), &self.device)?;
+        let mut prompt = latents.matmul(&self.speaker.t()?)?.unsqueeze(0)?;
+        if let Some(before) = &self.before_voice {
+            prompt = Tensor::cat(&[before, &prompt], 1)?;
+        }
+        let mut cache = StackCache::new(self.layers, MAX_POSITIONS);
+        self.feed(prompt, &mut cache)?;
+        Ok(cache)
+    }
+
+    /// The language model's state `(1, width)` after `xs`, and its end logit.
+    fn state(&self, xs: Tensor, cache: &mut StackCache) -> Result<(Tensor, f32)> {
+        let hidden = self.feed(xs, cache)?;
+        let mut state = hidden.narrow(1, hidden.dim(1)? - 1, 1)?.squeeze(1)?;
+        if let Some(proj) = &self.state_proj {
+            state = state.matmul(&proj.t()?)?;
+        }
+        let end = self.end.forward(&state)?.flatten_all()?.to_vec1::<f32>()?[0];
+        Ok((state, end))
+    }
+
+    /// The latents `(frames, latent)`, as the codec reads them, of a prepared chunk of text, spoken after what `cache` holds.
+    pub fn latents(
+        &self,
+        text: &str,
+        frames_after: usize,
+        cache: &mut StackCache,
+        sampling: &PocketTtsSampling,
+        noise: Noise,
+    ) -> anyhow::Result<Tensor> {
+        let ids = ids(&self.tokenizer, text)?;
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = ids.len() as f32 / TOKENS_PER_SECOND + SPARE_SECONDS;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let estimated = (seconds * FRAME_RATE).ceil() as usize;
+        let most = sampling
+            .max_frames
+            .map_or(estimated, |max| max.min(estimated));
+        anyhow::ensure!(
+            cache.0[0].current_seq_len() + ids.len() + most <= MAX_POSITIONS,
+            "the reference clip is too long"
+        );
+        let rows = self
+            .embed
+            .index_select(&Tensor::new(ids, &self.device)?, 0)?;
+        self.feed(rows.unsqueeze(0)?, cache)?;
+
+        let width = self.first_frame.elem_count();
+        let mut last = self.first_frame.unsqueeze(0)?;
+        let mut frames = Vec::new();
+        let mut end_at = None;
+        let mut draws = vec![0f32; width];
+        for frame in 0..most {
+            let xs = self.input.forward(&last)?.unsqueeze(0)?;
+            let (state, end) = self.state(xs, cache)?;
+            if end_at.is_none() && frame >= MIN_FRAMES && end > self.release.end_threshold {
+                end_at = Some(frame + frames_after);
             }
-            let normed = self.out_norm.forward(&h)?;
-            let last = normed.narrow(1, normed.dim(1)? - 1, 1)?.squeeze(1)?;
-            let eos = self.eos_head.forward(&last)?.to_vec2::<f32>()?[0][0];
-            if eos > self.cfg.eos_threshold && !latents.is_empty() {
+            // the package draws for the frame it stops at too
+            noise(&mut draws);
+            if end_at.is_some_and(|end| frame >= end) {
                 break;
             }
-            let latent = self.flow_net.sample(&last, lsd_steps)?;
-            latents.push(latent.unsqueeze(2)?);
-            // Keep sequence growing with bos placeholder when no latent input_linear is present.
-            xs = Tensor::cat(&[&xs, &self.bos_emb], 1)?;
+            for x in &mut draws {
+                *x *= sampling.temperature.sqrt();
+            }
+            let start = Tensor::from_slice(&draws, (1, width), &self.device)?;
+            last = self.flow.decode(&state, &start, sampling.steps)?;
+            frames.push(last.clone());
         }
-        let latent_seq = Tensor::cat(&latents, 2)?;
-        self.mimi_decoder.decode(&latent_seq)
+        anyhow::ensure!(!frames.is_empty(), "no frames were asked for");
+        if end_at.is_none() && sampling.max_frames.is_none_or(|max| max > estimated) {
+            tracing::warn!("Pocket TTS ran to its length limit without ending a chunk of text");
+        }
+        Ok(Tensor::cat(&frames, 0)?
+            .broadcast_mul(&self.std)?
+            .broadcast_add(&self.mean)?)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use inference_quant::ShardedSafeTensors;
-    use std::collections::HashMap;
+    /// The samples of one chunk's latents.
+    pub fn samples(&self, latents: &Tensor) -> Result<Vec<f32>> {
+        let mut samples = self.codec.decode(latents)?;
+        for (i, x) in samples.iter_mut().take(FADE_IN).enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let gain = i as f32 / (FADE_IN - 1) as f32;
+            *x *= gain;
+        }
+        Ok(samples)
+    }
 
-    #[test]
-    fn pocket_tts_tiny_synthesizes_pcm() -> Result<()> {
-        let device = Device::Cpu;
-        let cfg = PocketTtsConfig {
-            d_model: 16,
-            num_heads: 2,
-            num_layers: 1,
-            dim_feedforward: 32,
-            latent_dim: 4,
-            flow_dim: 8,
-            flow_depth: 1,
-            max_seq_len: 32,
-            rope_theta: 10_000.0,
-            eos_threshold: 10.0,
-            sample_rate: 24_000,
-            mimi_dim: 8,
+    /// The chunks `text` is spoken in, each as the model reads it and with the frames kept after its end.
+    pub fn chunks(&self, text: &str) -> anyhow::Result<Vec<(String, usize)>> {
+        let (prepared, _) = prepare(text, &self.release)?;
+        Splitter::new(&self.tokenizer, CHUNK_TOKENS)
+            .split(&prepared)?
+            .iter()
+            .map(|chunk| prepare(chunk, &self.release))
+            .collect()
+    }
+
+    /// Speaks `text` in the voice `cache` holds.
+    pub fn speak(
+        &self,
+        text: &str,
+        mut cache: StackCache,
+        sampling: &PocketTtsSampling,
+        noise: Noise,
+    ) -> anyhow::Result<Vec<f32>> {
+        let voice = cache.0[0].current_seq_len();
+        let mut samples = Vec::new();
+        for (chunk, frames_after) in self.chunks(text)? {
+            for layer in &mut cache.0 {
+                layer.set_len(voice)?;
+            }
+            let latents = self.latents(&chunk, frames_after, &mut cache, sampling, noise)?;
+            samples.extend(self.samples(&latents)?);
+        }
+        Ok(samples)
+    }
+
+    pub fn generate(
+        &self,
+        text: &str,
+        options: &SpeechOptions,
+        sampling: &PocketTtsSampling,
+        seed: u64,
+    ) -> anyhow::Result<SpeechGenerationOutput> {
+        self.validate(options)?;
+        anyhow::ensure!(
+            sampling.steps > 0,
+            "Pocket TTS needs at least one flow step"
+        );
+        let cache = match &options.reference {
+            Some(reference) => self.clip(reference)?,
+            None => self.voice(options.voice.as_deref())?,
         };
-        let z = |s: &[usize]| Tensor::zeros(s, DType::F32, &device).unwrap();
-        let o = |s: &[usize]| Tensor::ones(s, DType::F32, &device).unwrap();
-
-        let mut t = HashMap::new();
-        t.insert("bos_emb".into(), z(&[1, 1, 16]));
-        t.insert("layers.0.norm1.weight".into(), o(&[16]));
-        t.insert("layers.0.norm1.bias".into(), z(&[16]));
-        t.insert("layers.0.norm2.weight".into(), o(&[16]));
-        t.insert("layers.0.norm2.bias".into(), z(&[16]));
-        t.insert("layers.0.self_attn.in_proj.weight".into(), z(&[48, 16]));
-        t.insert("layers.0.self_attn.in_proj.bias".into(), z(&[48]));
-        t.insert("layers.0.self_attn.out_proj.weight".into(), z(&[16, 16]));
-        t.insert("layers.0.self_attn.out_proj.bias".into(), z(&[16]));
-        t.insert("layers.0.linear1.weight".into(), z(&[32, 16]));
-        t.insert("layers.0.linear1.bias".into(), z(&[32]));
-        t.insert("layers.0.linear2.weight".into(), z(&[16, 32]));
-        t.insert("layers.0.linear2.bias".into(), z(&[16]));
-        t.insert("out_norm.weight".into(), o(&[16]));
-        t.insert("out_norm.bias".into(), z(&[16]));
-        t.insert("out_eos.weight".into(), z(&[1, 16]));
-        t.insert("out_eos.bias".into(), z(&[1]));
-        t.insert("flow_net.input_proj.weight".into(), z(&[8, 4]));
-        t.insert("flow_net.input_proj.bias".into(), z(&[8]));
-        t.insert("flow_net.cond_embed.weight".into(), z(&[8, 16]));
-        t.insert("flow_net.cond_embed.bias".into(), z(&[8]));
-        t.insert("flow_net.time_embed.weight".into(), z(&[8, 1]));
-        t.insert("flow_net.time_embed.bias".into(), z(&[8]));
-        t.insert("flow_net.res_blocks.0.in_ln.alpha".into(), o(&[8]));
-        t.insert(
-            "flow_net.res_blocks.0.adaLN_modulation.weight".into(),
-            z(&[24, 8]),
-        );
-        t.insert(
-            "flow_net.res_blocks.0.adaLN_modulation.bias".into(),
-            z(&[24]),
-        );
-        t.insert("flow_net.res_blocks.0.mlp.0.weight".into(), z(&[8, 8]));
-        t.insert("flow_net.res_blocks.0.mlp.0.bias".into(), z(&[8]));
-        t.insert("flow_net.res_blocks.0.mlp.2.weight".into(), z(&[8, 8]));
-        t.insert("flow_net.res_blocks.0.mlp.2.bias".into(), z(&[8]));
-        t.insert("flow_net.final_ln.alpha".into(), o(&[8]));
-        t.insert("flow_net.final_linear.weight".into(), z(&[4, 8]));
-        t.insert("flow_net.final_linear.bias".into(), z(&[4]));
-        t.insert("mimi.decoder.in_proj.weight".into(), z(&[4, 8, 4]));
-        t.insert("mimi.decoder.in_proj.bias".into(), z(&[8]));
-        t.insert("mimi.decoder.upsample.weight".into(), z(&[8, 4, 8]));
-        t.insert("mimi.decoder.upsample.bias".into(), z(&[4]));
-        t.insert("mimi.decoder.out_proj.weight".into(), z(&[4, 1, 4]));
-        t.insert("mimi.decoder.out_proj.bias".into(), z(&[1]));
-
-        let vb = ShardedSafeTensors::wrap(t, DType::F32, device.clone());
-        let model = PocketTtsModel::load(&cfg, vb, &device)?;
-        let pcm = model.synthesize(3, 2)?;
-        assert_eq!(pcm.len(), 3 * 4 * 8 * 4);
-        assert!(pcm.iter().all(|s| s.is_finite()));
-        Ok(())
+        let mut rng = Isaac64Rng::seed_from_u64(seed);
+        let samples = self.speak(text, cache, sampling, &mut |draws| {
+            draws.fill_with(|| StandardNormal.sample(&mut rng));
+        })?;
+        Ok(SpeechGenerationOutput {
+            pcm: Arc::new(samples),
+            rate: SAMPLE_RATE,
+            channels: 1,
+            words: None,
+        })
     }
 }

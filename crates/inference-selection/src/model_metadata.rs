@@ -1308,7 +1308,7 @@ impl SupportedArch for DiarizationLoaderType {
 
 impl SupportedArch for SpeechLoaderType {
     fn is_listed(&self) -> bool {
-        !matches!(self, Self::PocketTts | Self::Chatterbox)
+        !matches!(self, Self::Chatterbox)
     }
 
     fn arch_metadata(&self) -> ArchMetadata {
@@ -1331,7 +1331,7 @@ impl SupportedArch for SpeechLoaderType {
             Self::PocketTts => ArchMetadata {
                 families: &["Pocket TTS"],
                 modalities: &[Text, Audio],
-                examples: &[ex!("kyutai/pocket-tts")],
+                examples: &[ex!("kyutai/pocket-tts-without-voice-cloning")],
             },
             Self::OmniVoice => ArchMetadata {
                 families: &["OmniVoice"],

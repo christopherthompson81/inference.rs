@@ -7,15 +7,21 @@ use inference_models_speech::SpeechReference;
 use inference_models_speech::omnivoice::{
     Codes, OmniVoice, OmniVoiceSampling, Utterance, language, voice_design,
 };
+use inference_models_speech::pocket_tts::{
+    LANGUAGES_DIR, PocketTts, PocketTtsSampling, VOICES_DIR,
+};
+use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::DType;
 use serde::de::DeserializeOwned;
 
 use crate::{
     lfm2_bidirectional_tiny::devices,
     omnivoice_tiny::differing,
+    pocket_tts_tiny::{KEPT_LATENTS, signed},
     speech_drawn::{samples_off_by, uniform},
 };
 
+const POCKET_TTS_ENV: &str = "INFERENCE_TEST_POCKET_TTS";
 const OMNIVOICE_ENV: &str = "INFERENCE_TEST_OMNIVOICE";
 const GOLDENS: &str = "speech.json";
 // of the largest sample
@@ -27,6 +33,9 @@ const CODES_TOL: f32 = 0.05;
 const PASS_TOL: f32 = 1e-2;
 // the log-probabilities compared: every so many
 const KEPT: usize = 997;
+// the values of the first 16 frames: CUDA's attention rounds to f16, which feeding each frame back then multiplies, in
+// the authors' code as here
+const OPENING: usize = 16 * 32;
 const OMNIVOICE_MASK: u32 = 1024;
 
 fn goldens<T: DeserializeOwned>(env: &str) -> anyhow::Result<Option<(PathBuf, T)>> {
@@ -151,6 +160,90 @@ fn omnivoice_speaks_as_its_code() -> anyhow::Result<()> {
                 || (device.is_cpu() && codes_off.iter().any(|off| *off > CODES_TOL))
             {
                 failures.push(line);
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct PocketSaid {
+    text: String,
+    voice: Option<String>,
+    seed: u64,
+    frames: Vec<usize>,
+    stride: usize,
+    latents: Vec<Vec<f32>>,
+    samples: Vec<f32>,
+}
+
+#[test]
+fn pocket_tts_speaks_as_its_code() -> anyhow::Result<()> {
+    // the default f16 cache rounds, and each frame is fed back
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some((root, golden)) =
+        goldens::<std::collections::BTreeMap<String, Vec<PocketSaid>>>(POCKET_TTS_ENV)?
+    else {
+        return Ok(());
+    };
+    let sampling = PocketTtsSampling::default();
+    let mut failures = Vec::new();
+    for device in devices() {
+        for (language, said) in &golden {
+            let dir = root.join(LANGUAGES_DIR).join(language);
+            let voices = std::fs::read_dir(dir.join(VOICES_DIR))?
+                .map(|entry| Ok(entry?.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let model = PocketTts::load(&dir, &voices, &device)?;
+            for said in said {
+                let voice = said.voice.as_deref();
+                let line = format!("{device:?} {language}: {:.20}", said.text);
+                let mut noise = signed(said.seed);
+                let mut frames = Vec::new();
+                let (mut opening_off, mut latents_off) = (0f32, 0f32);
+                for ((chunk, after), expected) in
+                    model.chunks(&said.text)?.iter().zip(&said.latents)
+                {
+                    // a chunk of another length takes other draws than its own from there on
+                    if !said.frames.starts_with(&frames) {
+                        break;
+                    }
+                    let mut cache = model.voice(voice)?;
+                    let latents =
+                        model.latents(chunk, *after, &mut cache, &sampling, &mut noise)?;
+                    frames.push(latents.dim(0)?);
+                    let latents = latents.flatten_all()?.to_vec1::<f32>()?;
+                    let opening = &latents[..OPENING.min(latents.len())];
+                    let kept = &expected[..opening.len().div_ceil(KEPT_LATENTS)];
+                    opening_off = opening_off.max(samples_off_by(opening, KEPT_LATENTS, kept)?);
+                    if said.frames.starts_with(&frames) {
+                        let off = samples_off_by(&latents, KEPT_LATENTS, expected)?;
+                        latents_off = latents_off.max(off);
+                    }
+                }
+                let line =
+                    format!("{line}: opening off by {opening_off}, latents by {latents_off}");
+                if !device.is_cpu() {
+                    eprintln!("{line}, {frames:?} frames for {:?}", said.frames);
+                    if opening_off > SAMPLES_TOL {
+                        failures.push(line);
+                    }
+                    continue;
+                }
+                if frames != said.frames {
+                    failures.push(format!("{line}: {frames:?} frames, not {:?}", said.frames));
+                    continue;
+                }
+                let mut noise = signed(said.seed);
+                let samples =
+                    model.speak(&said.text, model.voice(voice)?, &sampling, &mut noise)?;
+                let off = samples_off_by(&samples, said.stride, &said.samples)?;
+                let line = format!("{line}, samples by {off}");
+                eprintln!("{line}");
+                if latents_off > SAMPLES_TOL || off > SAMPLES_TOL {
+                    failures.push(line);
+                }
             }
         }
     }

@@ -69,12 +69,10 @@ impl SpeechGenerationSpec {
                 set(&mut sampling.top_k, self.top_k);
                 set(&mut sampling.max_frames, self.max_tokens);
             }
-            SpeechGenerationConfig::PocketTts {
-                max_frames,
-                lsd_steps,
-            } => {
-                set(max_frames, self.max_tokens);
-                set(lsd_steps, self.steps);
+            SpeechGenerationConfig::PocketTts { sampling } => {
+                sampling.max_frames = self.max_tokens.or(sampling.max_frames);
+                set(&mut sampling.temperature, self.temperature);
+                set(&mut sampling.steps, self.steps);
             }
             SpeechGenerationConfig::OmniVoice { sampling } => {
                 set(&mut sampling.steps, self.steps);
