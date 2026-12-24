@@ -13,3 +13,4 @@ pub mod qwen_vl;
 pub mod radio;
 pub mod sam;
 pub mod siglip;
+pub mod token_experts;

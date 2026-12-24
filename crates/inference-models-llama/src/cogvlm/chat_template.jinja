@@ -1,0 +1,32 @@
+{%- macro to_text(content) -%}
+{%- if content is string -%}
+{{- content -}}
+{%- else -%}
+{%- for part in content if part.type == 'text' -%}
+{{- part.text -}}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+{%- set ns = namespace(images=0, system='') -%}
+{%- for message in messages if message.content is not string -%}
+{%- for part in message.content if part.type == 'image' -%}
+{%- set ns.images = ns.images + 1 -%}
+{%- endfor -%}
+{%- endfor -%}
+{%- if ns.images > 1 -%}
+{{- raise_exception('CogVLM reads one image in a conversation') -}}
+{%- endif -%}
+{{- bos_token -}}
+{%- if ns.images == 1 -%}
+{{- 'IMAGE_TOKEN' -}}
+{%- endif -%}
+{%- for message in messages -%}
+{%- if message.role == 'system' -%}
+{%- set ns.system = ns.system + to_text(message.content) + '\n' -%}
+{%- elif message.role == 'user' -%}
+{{- 'Question: ' + ns.system + to_text(message.content) + ' Answer:' -}}
+{%- set ns.system = '' -%}
+{%- else -%}
+{{- ' ' + to_text(message.content) + '\n' -}}
+{%- endif -%}
+{%- endfor -%}

@@ -23,7 +23,7 @@ use crate::{
     },
     speculative::SpeculativeTargetMixin,
     utils::unvarbuilder::UnVarBuilder,
-    vision::mrope::text_decode_position_ids_from_context,
+    vision::{mrope::text_decode_position_ids_from_context, token_experts::TokenExperts},
 };
 
 const ENCODER_CACHE_IMAGES: usize = 32;
@@ -51,6 +51,7 @@ pub struct ImageTextModel<A = AttentionBlock, F = Ffn> {
     encoder_cache: Mutex<EncoderCacheManager>,
     position_planes: usize,
     image_attention: MultimodalAttentionPolicy,
+    token_experts: bool,
 }
 
 impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
@@ -62,6 +63,7 @@ impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
             encoder_cache: Mutex::new(EncoderCacheManager::new(ENCODER_CACHE_IMAGES)),
             position_planes: 0,
             image_attention: MultimodalAttentionPolicy::Causal,
+            token_experts: false,
         }
     }
 
@@ -74,6 +76,12 @@ impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
     /// An image's tokens attend to one another both ways.
     pub fn with_bidirectional_images(mut self) -> Self {
         self.image_attention = MultimodalAttentionPolicy::NonCausal;
+        self
+    }
+
+    /// The last position plane marks the tokens each layer's vision weights take.
+    pub fn with_token_experts(mut self) -> Self {
+        self.token_experts = true;
         self
     }
 
@@ -166,6 +174,15 @@ impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
     }
 }
 
+fn prompt_experts(positions: Option<&Tensor>) -> Result<Option<TokenExperts>> {
+    let Some(positions) = positions else {
+        return Ok(None);
+    };
+    let vision = positions.get(positions.dim(0)? - 1)?.to_vec1::<u32>()?;
+    let vision = vision.iter().map(|&of| of != 0).collect::<Vec<_>>();
+    TokenExperts::new(&vision, positions.device())
+}
+
 /// The ranges of `ids` that hold nothing but `token`.
 pub fn token_runs(ids: &[u32], token: u32) -> Vec<std::ops::Range<usize>> {
     let mut start = 0;
@@ -239,6 +256,9 @@ impl<A: LayerAttention, F: LayerFfn> MultimodalModel for ImageTextModel<A, F> {
             )?;
         }
         if self.position_planes > 0 {
+            if self.token_experts {
+                ctx.set_token_experts(prompt_experts(positions.as_ref())?);
+            }
             let planes = self.planes(input_ids, positions, ctx)?;
             let tables = self
                 .text

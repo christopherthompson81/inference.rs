@@ -524,6 +524,11 @@ pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedMode
     fn template_overrides_gguf(&self, _config: &str) -> bool {
         false
     }
+    /// Whether [`Self::default_chat_template`] also replaces the template of the checkpoint's own files: true for a
+    /// family published with another model's.
+    fn template_overrides_checkpoint(&self, _config: &str) -> bool {
+        false
+    }
     /// Return default (bos_token, eos_token) strings for models that don't ship a
     /// `tokenizer_config.json`. Used to populate the chat template context and
     /// EOS token detection. Returns `None` by default.

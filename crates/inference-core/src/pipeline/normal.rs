@@ -373,6 +373,7 @@ impl NormalLoader {
             super::loading::LoaderTemplates {
                 default: self.inner.default_chat_template(&config),
                 for_encoder: &|source| self.inner.encoder_chat_template(&config, source),
+                overrides_checkpoint: false,
             },
         );
 

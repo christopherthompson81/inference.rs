@@ -4,6 +4,7 @@ use inference_quant::{GgufArchive, GgufBindingMap};
 use inference_nn::loaders::MultimodalLoaderType;
 
 use super::{
+    cogvlm_bindings::{self, build_cogvlm_bindings, synthesize_cogvlm_config},
     deepseek_ocr_bindings::{self, build_deepseek_ocr_bindings, synthesize_deepseek_ocr_config},
     deepseek_v4_vision_bindings::{
         self, build_deepseek_v4_vision_bindings, synthesize_deepseek_v4_vision_config,
@@ -50,7 +51,6 @@ use super::{
     },
     sensenova_u1_bindings::{self, build_sensenova_u1_bindings, synthesize_sensenova_u1_config},
     ultravox_bindings::{self, build_ultravox_bindings, synthesize_ultravox_config},
-    vlm_bindings,
     voxtral_bindings::{self, build_voxtral_bindings, synthesize_voxtral_config},
     youtu_vl_bindings::{self, build_youtu_vl_bindings, synthesize_youtu_vl_config},
 };
@@ -153,6 +153,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::Lfm2Audio
                 | NativeMultimodalGgufFamily::JanusPro
                 | NativeMultimodalGgufFamily::SenseNovaU1
+                | NativeMultimodalGgufFamily::CogVlm
                 | NativeMultimodalGgufFamily::LightOnOcr
                 | NativeMultimodalGgufFamily::Sarashina2Vision
                 | NativeMultimodalGgufFamily::Qwen2Audio
@@ -236,6 +237,7 @@ impl NativeMultimodalGgufFamily {
             Self::Qwen2Audio => synthesize_qwen2_audio_config(archive).map(Some),
             Self::Ultravox => synthesize_ultravox_config(archive).map(Some),
             Self::VoxtralChat => synthesize_voxtral_config(archive).map(Some),
+            Self::CogVlm => synthesize_cogvlm_config(archive).map(Some),
             Self::SenseNovaU1 => synthesize_sensenova_u1_config(archive).map(Some),
             Self::YoutuVl => synthesize_youtu_vl_config(archive).map(Some),
             _ => Ok(None),
@@ -260,9 +262,9 @@ impl NativeMultimodalGgufFamily {
             | Self::PaddleOcrVl
             | Self::Qwen2Audio
             | Self::LightOnOcr
-            | Self::SenseNovaU1 => RopePairing::HalfSplit,
-            Self::CogVlm
-            | Self::Glm5NextVl
+            | Self::SenseNovaU1
+            | Self::CogVlm => RopePairing::HalfSplit,
+            Self::Glm5NextVl
             | Self::Glm5v
             | Self::GlmAsr
             | Self::DeepSeekV4Vl
@@ -336,7 +338,7 @@ impl NativeMultimodalGgufFamily {
             Self::VoxtralChat => build_voxtral_bindings(archive),
             Self::YoutuVl => build_youtu_vl_bindings(archive),
             Self::SenseNovaU1 => build_sensenova_u1_bindings(archive),
-            Self::CogVlm => vlm_bindings::build_passthrough_bindings(archive),
+            Self::CogVlm => build_cogvlm_bindings(archive),
         }
     }
 }
@@ -506,8 +508,8 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 40] = [
         NativeMultimodalGgufFamily::Sarashina2Vision,
     ),
     (
-        vlm_bindings::COGVLM_PROJECTOR,
-        vlm_bindings::COGVLM_TEXT_ARCH,
+        cogvlm_bindings::PROJECTOR,
+        cogvlm_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::CogVlm,
     ),
     (
@@ -756,7 +758,7 @@ mod tests {
                 "cogvlm",
                 "cogvlm",
                 NativeMultimodalGgufFamily::CogVlm,
-                RopePairing::Adjacent,
+                RopePairing::HalfSplit,
             ),
             (
                 "sensenova_u1",

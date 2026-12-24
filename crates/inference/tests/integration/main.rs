@@ -10,7 +10,6 @@ mod bailing_moe_v3_tiny;
 mod bert_embedding_tiny;
 mod bitnet_tiny;
 mod chameleon_tiny;
-mod cogvlm_tiny;
 mod cohere_asr_tiny;
 mod cohere_tiny;
 mod control_vectors_tiny;

@@ -303,6 +303,8 @@ pub(crate) fn hub_model_paths<P>(
 pub(crate) struct LoaderTemplates<'a> {
     pub default: Option<String>,
     pub for_encoder: &'a dyn Fn(&str) -> Option<String>,
+    /// `default` stands in for the checkpoint's own template too, though not for one the user names.
+    pub overrides_checkpoint: bool,
 }
 
 /// The chat template the files, the request or the prepared source give, else one of the loader's `built_in`, with
@@ -328,6 +330,11 @@ pub(crate) fn load_chat_template(
             .and_then(|source| source.chat_template.as_ref())
             .map(|embedded| (built_in.for_encoder)(embedded).unwrap_or_else(|| embedded.clone())),
     );
+    let named =
+        jinja_explicit.is_some() || chat_template_explicit.is_some() || chat_template.is_some();
+    if built_in.overrides_checkpoint && !named {
+        template.chat_template = None;
+    }
     if template.chat_template.is_none() {
         let encoder = paths
             .get_prompt_encoder()

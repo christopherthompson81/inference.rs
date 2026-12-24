@@ -138,8 +138,9 @@ def main():
                    "-c", str(CONTEXT), "-np", "1", "-ngl", "99", "--jinja", *args.reference_args.split()]
         expected = serve(command, args.port, lambda: [question(chat)[0] for chat in chats])
     else:
-        expected = reference_answers(args, chats)
-    torch.cuda.empty_cache()
+        # a process of its own, so that its memory is free again before the engine loads
+        with concurrent.futures.ProcessPoolExecutor(1) as alone:
+            expected = alone.submit(reference_answers, args, chats).result()
 
     def talk():
         alone = [question(chat) for chat in chats]

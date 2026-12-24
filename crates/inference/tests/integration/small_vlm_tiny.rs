@@ -12,6 +12,7 @@ use inference::{
 };
 use inference_models_deepseek::youtu_vl::{YoutuVlConfig, inputs_processor::YoutuImagePrompt};
 use inference_models_llama::{
+    cogvlm::{CogVlmConfig, inputs_processor::CogVlmImagePrompt},
     janus_pro::{JanusProConfig, inputs_processor::JanusProImagePrompt},
     sarashina2_vision::{Sarashina2VisionConfig, inputs_processor::SarashinaImagePrompt},
 };
@@ -338,4 +339,18 @@ async fn sensenova_u1_answers_as_published() -> anyhow::Result<()> {
     let name = "sensenova_u1";
     let config = SenseNovaU1Config::from_json(&config(name)?)?;
     answers_as_published(name, &SenseNovaImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn cogvlm_answers_as_published() -> anyhow::Result<()> {
+    let name = "cogvlm";
+    let config = CogVlmConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &CogVlmImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn cogvlm2_answers_as_published() -> anyhow::Result<()> {
+    let name = "cogvlm2";
+    let config = CogVlmConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &CogVlmImagePrompt::new(&config)).await
 }

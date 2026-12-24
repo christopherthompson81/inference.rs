@@ -32,6 +32,7 @@ use crate::{
         AttentionImplementation, KvCacheLayout, ModelConfigMetadata, PagedAttention,
     },
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
+    vision::token_experts::TokenExperts,
 };
 
 mod alibi;
@@ -737,6 +738,11 @@ pub trait LayerFfn: Send + Sync {
     const AMOE: bool = false;
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor>;
+
+    /// [`LayerFfn::forward`] of a step some of whose tokens go through a layer's vision weights.
+    fn forward_routed(&self, xs: &Tensor, _experts: Option<&TokenExperts>) -> Result<Tensor> {
+        self.forward(xs)
+    }
 
     /// The feed-forward's name in the layer.
     fn name(&self) -> &'static str {
@@ -1709,17 +1715,17 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
             if let Some((post_attn, post_ffn)) = &self.norms.post {
                 // post-norm: each sublayer's output is normed before its residual add
                 let xs = post_attn.forward_residual(&xs, residual)?;
-                let mlp_out = self.mlp.forward(&xs)?;
+                let mlp_out = self.mlp.forward_routed(&xs, ctx.token_experts())?;
                 return post_ffn.forward_residual(&mlp_out, &xs);
             }
-            return (xs + self.mlp.forward(&normed)?)? + residual;
+            return (xs + self.mlp.forward_routed(&normed, ctx.token_experts())?)? + residual;
         };
         let Some((post_attn, post_ffn)) = &self.norms.post else {
             let (residual, normed) = pre_ffn.forward_add(&xs, residual)?;
-            return residual + self.mlp.forward(&normed)?;
+            return residual + self.mlp.forward_routed(&normed, ctx.token_experts())?;
         };
         let (xs, mlp_in) = post_attn.forward_residual_then_norm(&xs, residual, pre_ffn)?;
-        let mlp_out = self.mlp.forward(&mlp_in)?;
+        let mlp_out = self.mlp.forward_routed(&mlp_in, ctx.token_experts())?;
         post_ffn.forward_residual(&mlp_out, &xs)
     }
 }

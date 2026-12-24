@@ -163,9 +163,22 @@ class SmallVlm:
         self.out, self.remote = out, remote
 
     @contextmanager
+    def text_source(self, llama):
+        """The checkpoint as the text conversion of the checkout `llama` can read it."""
+        yield self.out
+
+    @contextmanager
     def mmproj_source(self):
         """The checkpoint as llama.cpp's projector conversion can read it."""
         yield self.out
+
+    @contextmanager
+    def with_config(self, config):
+        """A copy of the checkpoint with another config."""
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(shutil.copytree(self.out, Path(folder) / self.out.name))
+            (source / "config.json").write_text(json.dumps(config))
+            yield source
 
     def token(self, name):
         return next(i for i, tiny in enumerate(llama_cpp.SPECIALS) if self.SPECIALS.get(tiny, tiny) == name)
@@ -193,7 +206,9 @@ class SmallVlm:
                                                 output_loading_info=True, **kwargs)
         missing = [key for key in info["missing_keys"] if not any(part in key for part in self.ABSENT)]
         assert not missing and not info["unexpected_keys"], info
-        self.model.to(device).eval()
+        if "device_map" not in kwargs:
+            self.model.to(device)
+        self.model.eval()
 
     def edit_tokenizer_config(self, **fields):
         path = self.out / "tokenizer_config.json"
@@ -822,15 +837,11 @@ class SenseNovaU1(SmallVlm):
             f"{tower}.dense_embedding.bias": rand(HIDDEN, std=0.1),
         }
 
-    @contextmanager
     def mmproj_source(self):
         # the conversion has already descended into the vision config when it looks for one
-        with tempfile.TemporaryDirectory() as folder:
-            source = Path(shutil.copytree(self.out, Path(folder) / self.out.name))
-            config = self.config()
-            config["vision_config"]["vision_config"] = dict(config["vision_config"])
-            (source / "config.json").write_text(json.dumps(config))
-            yield source
+        config = self.config()
+        config["vision_config"]["vision_config"] = dict(config["vision_config"])
+        return self.with_config(config)
 
     def write_processor(self):
         # published as the slow tokenizer's files alone
@@ -924,9 +935,289 @@ class SenseNovaU1(SmallVlm):
         }
 
 
+class CogVlm(SmallVlm):
+    """The first generation, whose repository leaves its tokenizer to Vicuna's."""
+
+    SPECIALS = {"<|begin|>": "<s>", "<|end|>": "</s>", "<|pad|>": "<unk>"}
+    GGUF_PRE = "qwen2"
+    TWO_IMAGES = False
+    # the rotary embedding computes its own
+    ABSENT = ("rotary_emb.inv_freq",)
+    # one image a conversation, in whichever turn
+    CHATS = [CHATS[0], CHATS[1], [CHATS[2][0][:1] + ([],) + CHATS[2][0][2:], *CHATS[2][1:]], [("user", [2], LONG)]]
+    IMAGE = "<unk>"
+    WIDTH, TOWER_HEADS, TOWER_FF, TOWER_LAYERS, PATCH, SIZE = 32, 2, 48, 3, 14, 84
+    TEXT = {"bos_token_id": 0, "eos_token_id": 1, "max_position_embeddings": 2048}
+    QKV_HEADS = 3 * HEADS
+    VISION_BIAS = False
+
+    def config(self):
+        return {
+            "architectures": ["CogVLMForCausalLM"],
+            "auto_map": {"AutoConfig": "configuration_cogvlm.CogVLMConfig",
+                         "AutoModelForCausalLM": "modeling_cogvlm.CogVLMForCausalLM"},
+            "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": FF,
+            "num_attention_heads": HEADS, "num_hidden_layers": LAYERS, "pad_token_id": self.token(self.IMAGE),
+            "rms_norm_eps": 1e-05, "template_version": "chat", "use_cache": True, "vocab_size": VOCAB,
+            "vision_config": {
+                "dropout_prob": 0.0, "hidden_act": "gelu", "hidden_size": self.WIDTH, "image_size": self.SIZE,
+                "in_channels": 3, "intermediate_size": self.TOWER_FF, "layer_norm_eps": 1e-06,
+                "num_heads": self.TOWER_HEADS, "num_hidden_layers": self.TOWER_LAYERS,
+                "num_positions": (self.SIZE // self.PATCH) ** 2 + 1, "patch_size": self.PATCH,
+            },
+        } | self.TEXT
+
+    def weights(self):
+        t = {"model.embed_tokens.weight": rand(VOCAB, HIDDEN, std=0.5), "model.norm.weight": norm(HIDDEN),
+             "lm_head.weight": rand(VOCAB, HIDDEN, std=0.5)}
+        qkv = self.QKV_HEADS * HEAD_DIM
+        for layer in range(LAYERS):
+            p = f"model.layers.{layer}"
+            t |= {f"{p}.input_layernorm.weight": norm(HIDDEN), f"{p}.post_attention_layernorm.weight": norm(HIDDEN)}
+            for expert in ["language", "vision"]:
+                attention, mlp = f"{p}.self_attn.{expert}_expert", f"{p}.mlp.{expert}_mlp"
+                shapes = {f"{attention}_query_key_value": (qkv, HIDDEN), f"{attention}_dense": (HIDDEN, HIDDEN),
+                          f"{mlp}.gate_proj": (FF, HIDDEN), f"{mlp}.up_proj": (FF, HIDDEN),
+                          f"{mlp}.down_proj": (HIDDEN, FF)}
+                t |= {f"{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+            if self.VISION_BIAS:
+                t[f"{p}.self_attn.vision_expert_query_key_value.bias"] = rand(qkv, std=0.1)
+        tower, width = "model.vision", self.WIDTH
+        embedding, projector = f"{tower}.patch_embedding", f"{tower}.linear_proj"
+        t |= {f"{embedding}.proj.weight": rand(width, 3, self.PATCH, self.PATCH, std=0.1),
+              f"{embedding}.proj.bias": rand(width, std=0.1), f"{embedding}.cls_embedding": rand(1, width, std=0.5),
+              f"{embedding}.position_embedding.weight": rand((self.SIZE // self.PATCH) ** 2 + 1, width, std=0.5),
+              f"{tower}.boi": rand(1, 1, HIDDEN, std=0.5), f"{tower}.eoi": rand(1, 1, HIDDEN, std=0.5),
+              f"{projector}.linear_proj.weight": rand(HIDDEN, width, std=0.3),
+              f"{projector}.dense_h_to_4h.weight": rand(FF, HIDDEN, std=0.3),
+              f"{projector}.gate_proj.weight": rand(FF, HIDDEN, std=0.3),
+              f"{projector}.dense_4h_to_h.weight": rand(HIDDEN, FF, std=0.3), **layer_norm(f"{projector}.norm1", HIDDEN)}
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.transformer.layers.{layer}"
+            t |= layer_norm(f"{p}.input_layernorm", width) | layer_norm(f"{p}.post_attention_layernorm", width)
+            # nothing norms what the scores are taken of: larger weights turn rounding into another answer
+            t |= linear_weights(f"{p}.attention.query_key_value", 3 * width, width, std=0.1)
+            t |= linear_weights(f"{p}.attention.dense", width, width, std=0.4)
+            t |= linear_weights(f"{p}.mlp.fc1", self.TOWER_FF, width, std=0.3)
+            t |= linear_weights(f"{p}.mlp.fc2", width, self.TOWER_FF, std=0.3)
+        return t
+
+    def write_processor(self):
+        self.edit_tokenizer_config(add_bos_token=False)
+
+    @contextmanager
+    def text_source(self, llama):
+        # the conversion of the published pairs kept the layers' `vision_` weights, which today's drops as a tower's; it
+        # also fails on the published config, which leaves the key heads to its code
+        sys.path[:0] = [str(llama), str(llama / "gguf-py")]
+        from conversion.cogvlm import CogVLMModel
+
+        def split(model, tensor, name, layer):
+            # nor did it leave q, k and v in one tensor
+            if "query_key_value" not in name:
+                return super(CogVLMModel, model).modify_tensors(tensor, name, layer)
+            source = "vis_attn" if "vision_expert" in name else "attn"
+            return [(f"blk.{layer}.{source}_{part}.weight", t) for part, t in zip("qkv", tensor.chunk(3))]
+
+        CogVLMModel.modify_tensors = split
+        CogVLMModel.filter_tensors = classmethod(
+            lambda _, item: None if item[0].startswith("model.vision.") else item)
+        with self.with_config(self.config() | {"num_key_value_heads": HEADS}) as source:
+            yield source
+
+    @contextmanager
+    def mmproj_source(self):
+        # nor is there a processor config, where the conversion looks for the normalization
+        with self.with_config(self.config()) as source:
+            processor = {"image_mean": CLIP_MEAN, "image_std": CLIP_STD}
+            (source / "preprocessor_config.json").write_text(json.dumps(processor))
+            yield source
+
+    def imported(self):
+        """The published modules, with their GPU-only attention computed by Torch."""
+        def attend(q, k, v, scale):
+            q, k, v = (x.transpose(1, 2) for x in (q, k, v))
+            return torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=scale).transpose(1, 2)
+
+        xformers, ops = types.ModuleType("xformers"), types.ModuleType("xformers.ops")
+        ops.memory_efficient_attention, xformers.ops = attend, ops
+        sys.modules |= {"xformers": xformers, "xformers.ops": ops}
+        package = f"published_{self.out.name}"
+        self.modeling = published(package, self.remote, "modeling_cogvlm")
+        self.vision = published(package, self.remote, "visual")
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import PreTrainedTokenizerFast
+
+        self.imported()
+        # the second generation's code fixes a padding id past the tiny vocabulary, which only training reads
+        unpadded = lambda kept: type("Embedding", (kept,), {
+            "__init__": lambda layer, rows, width, *_: kept.__init__(layer, rows, width)})
+        with patched(torch.nn, "Embedding", unpadded):
+            self.load_model(self.modeling.CogVLMForCausalLM, dtype, device, **kwargs)
+        for layer in self.model.model.layers:
+            rope = layer.self_attn.rotary_emb
+            rope.inv_freq = rope._compute_inv_freq(device)
+        self.tokenizer = PreTrainedTokenizerFast.from_pretrained(self.out)
+        self.image_token = self.model.config.pad_token_id
+
+    def stops(self):
+        ends = self.model.config.eos_token_id
+        return ends if isinstance(ends, list) else [ends]
+
+    def asked(self, turns, images):
+        history, question = [], turns[-1][2]
+        for (_, _, asked), (_, _, answered) in zip(turns[:-1:2], turns[1::2]):
+            history.append((asked, answered))
+        shown = [images[i] for _, indices, _ in turns for i in indices]
+        return self.model.build_conversation_input_ids(self.tokenizer, query=question, history=history, images=shown)
+
+    def pixels(self, image):
+        return self.asked([("user", [0], "")], [image])["images"][0]
+
+    def inputs(self, turns, images):
+        built = self.asked(turns, images)
+        inputs = {"input_ids": built["input_ids"][None], "token_type_ids": built["token_type_ids"][None]}
+        return inputs | ({"images": [built["images"]]} if built["images"] else {})
+
+    @torch.no_grad()
+    def answer(self, inputs, fed=None):
+        inputs, tokens, logits = dict(inputs), [], []
+        for step in range(STEPS):
+            logits.append(self.model(use_cache=False, **inputs).logits[0, -1].float())
+            tokens.append(int(logits[-1].argmax()) if fed is None else fed[step])
+            for name, value in [("input_ids", tokens[-1]), ("token_type_ids", self.modeling.LANGUAGE_TOKEN_TYPE)]:
+                inputs[name] = torch.cat([inputs[name], torch.tensor([[value]])], 1)
+        return tokens, torch.stack(logits)
+
+    def in_its_turn(self, inputs):
+        """The image where the last question starts, not ahead of the conversation."""
+        ids, kinds = inputs["input_ids"][0], inputs["token_type_ids"][0]
+        image = kinds == self.modeling.VISION_TOKEN_TYPE
+        text = ids[~image]
+        breaks = (text == self.tokenizer("\n")["input_ids"][-1]).nonzero()
+        at = int(breaks[-1]) + 1 if len(breaks) else 1
+        moved = lambda of: torch.cat([of[~image][:at], of[image], of[~image][at:]])[None]
+        return inputs | {"input_ids": moved(ids), "token_type_ids": moved(kinds)}
+
+    def adjacent_pairs(self):
+        def turned(_):
+            def apply(q, k, cos, sin, positions):
+                cos, sin = (t.squeeze(1)[positions] for t in (cos, sin))
+                return interleaved_rotary(q, k, cos, sin)
+            return apply
+        return patched(self.modeling, "apply_rotary_pos_emb_index_bhs", turned)
+
+    def mistakes(self):
+        from torchvision import transforms
+
+        def experts(change):
+            def masks(_):
+                def of(kinds):
+                    vision = change(kinds == self.modeling.VISION_TOKEN_TYPE)
+                    return vision, ~vision
+                return of
+            return lambda: patched(self.modeling, "get_expert_mask", masks)
+
+        def normalized(mean, std):
+            make = lambda kept: lambda *_: kept(mean, std)
+            return lambda: patched(transforms, "Normalize", make)
+
+        normed_first = lambda _: lambda layer, x: (
+            lambda x: x + layer.mlp(layer.post_attention_layernorm(x)))(x + layer.attention(layer.input_layernorm(x)))
+        bilinear = lambda kept: lambda size, interpolation: kept(size, transforms.InterpolationMode.BILINEAR)
+        counted = lambda _: lambda kinds, mask=None: torch.arange(kinds.shape[1])[None]
+        return {
+            "images in their own turn": self.in_its_turn,
+            "adjacent rotated pairs": self.adjacent_pairs,
+            "a position per image token": lambda: patched(self.modeling, "build_position_ids", counted),
+            "text weights for images": experts(torch.zeros_like),
+            "image weights for the closing edge": experts(lambda image: image),
+            "tower normed before its weights": lambda: patched(self.vision.TransformerLayer, "forward", normed_first),
+            "ImageNet normalization": normalized([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+            "a bilinear resize": lambda: patched(transforms, "Resize", bilinear),
+        }
+
+
+class CogVlm2(CogVlm):
+    # replaced in this order
+    SPECIALS = {"<|begin|>": "<|begin_of_text|>", "<|end|>": "<|end_of_text|>",
+                "<|pad|>": "<|reserved_special_token_0|>", "<|observation|>": "<|eot_id|>"}
+    # llama.cpp has the first generation's layers alone
+    GGUF_PRE = None
+    IMAGE = "<|reserved_special_token_0|>"
+    SIZE = 168
+    # the published config leaves the shared heads to its code, which has 8
+    TEXT = {"bos_token_id": 0, "eos_token_id": [1, 6], "max_position_embeddings": 8192, "num_multi_query_heads": KV_HEADS}
+    QKV_HEADS = HEADS + 2 * KV_HEADS
+    VISION_BIAS = True
+    # Llama 3's, which the model's own prompts do not follow
+    TEMPLATE = (
+        "{% if not add_generation_prompt is defined %}{% set add_generation_prompt = false %}{% endif %}{% set "
+        "loop_messages = messages %}{% for message in loop_messages %}{% set content = '<|start_header_id|>' + "
+        "message['role'] + '<|end_header_id|>\n\n'+ message['content'] | trim + '<|eot_id|>' %}{% if loop.index0 == 0 "
+        "%}{% set content = bos_token + content %}{% endif %}{{ content }}{% endfor %}{% if add_generation_prompt %}{{ "
+        "'<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% else %}{{ eos_token }}{% endif %}"
+    )
+
+    def weights(self):
+        width = self.WIDTH
+        return super().weights() | {"model.vision.conv.weight": rand(width, width, 2, 2, std=0.2),
+                                    "model.vision.conv.bias": rand(width, std=0.1)}
+
+    def write_processor(self):
+        self.edit_tokenizer_config(chat_template=self.TEMPLATE)
+
+    def imported(self):
+        super().imported()
+        # published as a Triton kernel: each half of a head is a half of its pairs
+        self.util = sys.modules[f"published_{self.out.name}.util"]
+        self.util.apply_rotary_emb_func = lambda x, cos, sin, **_: self.turned(x, cos[:, None], sin[:, None])
+
+    @staticmethod
+    def turned(x, cos, sin):
+        a, b = x.chunk(2, -1)
+        return torch.cat([a * cos - b * sin, a * sin + b * cos], -1)
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        super().load(dtype, device, **kwargs)
+        # the published conversation code writes the published id
+        build = self.model.build_conversation_input_ids
+        pad = self.image_token
+
+        def with_tiny_pad(tokenizer, **kwargs):
+            # the tokenizer itself refuses an id past its vocabulary
+            built = build(types.SimpleNamespace(bos_token_id=tokenizer.bos_token_id, encode=tokenizer.encode), **kwargs)
+            built["input_ids"][built["input_ids"] == 128002] = pad
+            return built
+
+        self.model.build_conversation_input_ids = with_tiny_pad
+
+    def adjacent_pairs(self):
+        def turn(x, cos, sin, **_):
+            cos, sin = (t.repeat_interleave(2, -1)[:, None] for t in (cos, sin))
+            return x * cos + torch.stack((-x[..., 1::2], x[..., ::2]), -1).flatten(-2) * sin
+        return patched(self.util, "apply_rotary_emb_func", lambda _: turn)
+
+    def mistakes(self):
+        @contextmanager
+        def first_base():
+            ropes = [layer.self_attn.rotary_emb for layer in self.model.model.layers]
+            kept = [(rope.base, rope.inv_freq) for rope in ropes]
+            for rope in ropes:
+                rope.base, rope._seq_len_cached = 10000, 0
+                rope.inv_freq = rope._compute_inv_freq()
+            yield
+            for rope, (base, inv_freq) in zip(ropes, kept):
+                rope.base, rope.inv_freq, rope._seq_len_cached = base, inv_freq, 0
+
+        return super().mistakes() | {"CogVLM's rotary base": first_base}
+
+
 MODELS = {"lighton_ocr": LightOnOcr, "janus_pro": JanusPro}
 # their published code is not in Transformers
-REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl, "sensenova_u1": SenseNovaU1}
+REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl, "sensenova_u1": SenseNovaU1,
+                 "cogvlm": CogVlm, "cogvlm2": CogVlm2}
 
 
 def answered(vlm, images):
@@ -975,7 +1266,8 @@ def record(vlm, llama):
     print({name: round(by, 3) for name, by in wrong.items()}, "largest", max(a[2].abs().max().item() for a in answers))
     print([(len(c["ids"]), c["tokens"]) for c in chats])
     if vlm.GGUF_PRE:
-        llama_cpp.convert(llama, vlm.out, vlm.GGUF_PRE, vlm.out / "model.gguf")
+        with vlm.text_source(llama) as source:
+            llama_cpp.convert(llama, source, vlm.GGUF_PRE, vlm.out / "model.gguf")
         with vlm.mmproj_source() as source:
             llama_cpp.convert(llama, source, vlm.GGUF_PRE, vlm.out / "mmproj.gguf", flags=["--mmproj"])
     return [f"{vlm.out.name}: {name} moves the logits by {by:.3g}" for name, by in wrong.items() if by < VISIBLE]

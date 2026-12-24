@@ -1,6 +1,7 @@
 pub mod audiocpp;
 pub mod base_model;
 mod chat_template;
+pub mod cogvlm_bindings;
 pub mod deepseek_ocr_bindings;
 pub mod deepseek_v4_vision_bindings;
 pub mod embedding_gguf;
@@ -55,7 +56,6 @@ mod sensenova_u1_bindings;
 pub mod sentencepiece_tokenizer;
 pub mod speech_bindings;
 pub mod ultravox_bindings;
-pub mod vlm_bindings;
 pub mod voxtral_bindings;
 mod whisper_audio_bindings;
 mod youtu_vl_bindings;

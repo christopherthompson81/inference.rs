@@ -26,6 +26,10 @@ pub trait TextLayerShape {
     fn elems(&self, weight_pack_factor: inference_quant::PackFactor) -> usize;
     /// The attention's quantizable projections, as alternatives of a regex.
     fn attention_projections(&self) -> &'static str;
+    /// The feed-forward's quantizable projections, as alternatives of a regex.
+    fn mlp_projections(&self) -> &'static str {
+        "gate_proj|up_proj|down_proj"
+    }
     fn model_config(&self, num_layers: usize, max_seq_len: usize) -> ModelConfigMetadata;
 }
 
@@ -78,6 +82,14 @@ pub trait ImageTextLoader: Send + Sync {
     fn layout(&self, config: &str) -> Result<ImageTextLayout>;
     /// What a turn opens with for each of its images, where the chat template takes plain text.
     fn image_text(&self) -> Option<&'static str> {
+        None
+    }
+    /// The model's own prompt format, where its checkpoints carry no template or another model's.
+    fn chat_template(&self, _config: &str) -> Option<String> {
+        None
+    }
+    /// The special tokens of a checkpoint without a tokenizer config.
+    fn bos_eos(&self, _config: &str) -> Option<(String, String)> {
         None
     }
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
@@ -147,6 +159,22 @@ impl<T: ImageTextLoader> MultimodalModelLoader for T {
         })
     }
 
+    fn default_chat_template(&self, config: &str) -> Option<String> {
+        self.chat_template(config)
+    }
+
+    fn template_overrides_gguf(&self, config: &str) -> bool {
+        self.chat_template(config).is_some()
+    }
+
+    fn template_overrides_checkpoint(&self, config: &str) -> bool {
+        self.chat_template(config).is_some()
+    }
+
+    fn default_bos_eos(&self, config: &str) -> Option<(String, String)> {
+        self.bos_eos(config)
+    }
+
     fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
         Arc::new(ImageTextPrefixer(self.image_text()))
     }
@@ -177,10 +205,11 @@ impl<T: ImageTextLoader> IsqModelLoader for T {
         let layout = self.layout(config)?;
         let text = regex::escape(layout.text);
         let attention = layout.layer.attention_projections();
+        let mlp = layout.layer.mlp_projections();
         isq_regexes(&[
             format!("^{}$", regex::escape(&layout.head())),
             format!(r"^{text}\.layers\.(\d+)\.self_attn\.({attention})\.weight$"),
-            format!(r"^{text}\.layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$"),
+            format!(r"^{text}\.layers\.(\d+)\.mlp\.({mlp})\.weight$"),
         ])
     }
 

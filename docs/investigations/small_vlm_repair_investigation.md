@@ -178,3 +178,62 @@ GGUF pairs with `--gguf TEXT,MMPROJ --gguf-reference llama-server`.
   `vision_config`); the script hands it a config that has one.
 
 **Implication**: next is a real GGUF against llama.cpp; the safetensors are 35 GB with the generation side.
+
+## Run 10 - 2026-12-23 19:26
+
+**Question**: do both CogVLM generations answer as their published code does?
+
+**Command**: `scripts/small_vlm_tiny_reference.py --only cogvlm --remote CODE` (and `cogvlm2`), then the tests.
+
+**Finding**:
+
+- The published configs leave the key heads, the rotary base and the biases to the code, and the two generations' files
+  differ in no field that says which one it is. CogVLM2 is told by its vocabulary or its `num_multi_query_heads`.
+- An image is one start embedding, the patches and one end embedding at the head of the prompt, whichever turn it was
+  attached to; its patches all take one position, so the whole image takes three. The patches go through a second set of
+  attention and MLP weights, its two edges through the text's.
+- The first CPU run agreed within 1.6e-3, but CUDA was off by up to 0.45 on images and 0.017 on text. The tower norms
+  after its weights, so nothing bounds what its first attention scores are taken of; random weights of the usual size
+  made every softmax one-hot, and rounding picked another key. With the tower's q, k and v weights a quarter of that,
+  CUDA is within 0.06 and every mistake still moves a logit by 10 or more.
+- llama.cpp's converter fails on the published config (no key heads, no processor config) and drops the vision
+  experts' weights, and its loader expects q, k and v in one tensor, which the published GGUF pair does not have. Its
+  graph also closes the image with the class token's position. The fixture's GGUF pair is written in the published
+  pair's layout, and is compared with the published code.
+- The CogVLM2 tokenizer carries Llama 3's chat template, which the model's own code does not use. A loader can now say
+  that its template replaces the checkpoint's; one the user names still wins.
+
+**Implication**: the published weights are 35 GB as F16 GGUFs, so a real run needs a smaller file.
+
+## Run 11 - 2026-12-23 19:23
+
+**Question**: does SenseNova U1.5 8B's Q6_K GGUF answer as llama.cpp does?
+
+**Command**: `scripts/small_vlm_parity.py sensenova_u1 DIR IMAGES --gguf TEXT,MMPROJ --gguf-reference llama-server`
+
+**Finding**:
+
+- The text prompt is the same for 32 of 48 tokens, off by 0.51 where they part.
+- Images cannot be compared: llama.cpp resizes to another grid (274 prompt tokens for 275, 489 for 933, 66 for 95).
+
+**Implication**: this proves little. The published weights without the generation side are 17.5 GB, so run the published
+code on those.
+
+## Run 12 - 2026-12-23 19:31
+
+**Question**: does Sarashina2-Vision 8B answer as its published code does?
+
+**Command**: `scripts/small_vlm_parity.py sarashina2_vision DIR IMAGES --remote CODE --dtype bf16 --max-tokens 48`, the
+reference and the engine each partly on the GPU.
+
+**Finding**:
+
+- Every prompt has the reference's length. Text, the page and the wide image are the same for 48 of 48 tokens; the
+  photo parts at token 31 and the tall image at 32 (at 13 over a cached prefix), off by at most 0.69 anywhere. The
+  model takes one image a chat.
+- The published answers degenerate after the first sentences on some images, and so do the engine's.
+- The run was wrong in another way: the script kept the reference on the GPU while the engine served, 22 GB together,
+  which made another suite on the shared card fail. The reference now runs in a process of its own, on the CPU unless
+  told otherwise, and has exited before the engine starts.
+
+**Implication**: bf16 rounding, as with the other models; F32 parity rests on the tiny checkpoint.

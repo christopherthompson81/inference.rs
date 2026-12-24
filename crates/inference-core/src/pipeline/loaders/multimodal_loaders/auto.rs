@@ -126,6 +126,10 @@ impl MultimodalModelLoader for AutoMultimodalLoader {
             .encoder_chat_template(config, source)
     }
 
+    fn template_overrides_checkpoint(&self, config: &str) -> bool {
+        Self::get_loader(config).is_ok_and(|loader| loader.template_overrides_checkpoint(config))
+    }
+
     fn default_bos_eos(&self, config: &str) -> Option<(String, String)> {
         Self::get_loader(config).ok()?.default_bos_eos(config)
     }
