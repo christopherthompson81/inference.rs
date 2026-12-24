@@ -51,6 +51,7 @@ use super::{
     ultravox_bindings::{self, build_ultravox_bindings, synthesize_ultravox_config},
     vlm_bindings,
     voxtral_bindings::{self, build_voxtral_bindings, synthesize_voxtral_config},
+    youtu_vl_bindings::{self, build_youtu_vl_bindings, synthesize_youtu_vl_config},
 };
 #[cfg(any(test, feature = "models-gemma"))]
 use super::{
@@ -155,6 +156,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::Qwen2Audio
                 | NativeMultimodalGgufFamily::Ultravox
                 | NativeMultimodalGgufFamily::VoxtralChat
+                | NativeMultimodalGgufFamily::YoutuVl
         ))
     )
 }
@@ -232,6 +234,7 @@ impl NativeMultimodalGgufFamily {
             Self::Qwen2Audio => synthesize_qwen2_audio_config(archive).map(Some),
             Self::Ultravox => synthesize_ultravox_config(archive).map(Some),
             Self::VoxtralChat => synthesize_voxtral_config(archive).map(Some),
+            Self::YoutuVl => synthesize_youtu_vl_config(archive).map(Some),
             _ => Ok(None),
         }
     }
@@ -254,8 +257,7 @@ impl NativeMultimodalGgufFamily {
             | Self::PaddleOcrVl
             | Self::Qwen2Audio
             | Self::LightOnOcr
-            | Self::SenseNovaU1
-            | Self::YoutuVl => RopePairing::HalfSplit,
+            | Self::SenseNovaU1 => RopePairing::HalfSplit,
             Self::CogVlm
             | Self::Glm5NextVl
             | Self::Glm5v
@@ -279,7 +281,8 @@ impl NativeMultimodalGgufFamily {
             | Self::NemotronV2Vl
             | Self::NemotronTranscribe
             | Self::Ultravox
-            | Self::VoxtralChat => RopePairing::Adjacent,
+            | Self::VoxtralChat
+            | Self::YoutuVl => RopePairing::Adjacent,
         }
     }
 
@@ -328,9 +331,8 @@ impl NativeMultimodalGgufFamily {
             Self::Qwen2Audio => build_qwen2_audio_bindings(archive),
             Self::Ultravox => build_ultravox_bindings(archive),
             Self::VoxtralChat => build_voxtral_bindings(archive),
-            Self::CogVlm | Self::SenseNovaU1 | Self::YoutuVl => {
-                vlm_bindings::build_passthrough_bindings(archive)
-            }
+            Self::YoutuVl => build_youtu_vl_bindings(archive),
+            Self::CogVlm | Self::SenseNovaU1 => vlm_bindings::build_passthrough_bindings(archive),
         }
     }
 }
@@ -485,8 +487,8 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 40] = [
         NativeMultimodalGgufFamily::LightOnOcr,
     ),
     (
-        vlm_bindings::YOUTU_VL_PROJECTOR,
-        vlm_bindings::YOUTU_VL_TEXT_ARCH,
+        youtu_vl_bindings::PROJECTOR,
+        youtu_vl_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::YoutuVl,
     ),
     (
@@ -732,7 +734,7 @@ mod tests {
                 "deepseek2",
                 "youtuvl",
                 NativeMultimodalGgufFamily::YoutuVl,
-                RopePairing::HalfSplit,
+                RopePairing::Adjacent,
             ),
             (
                 "llama",

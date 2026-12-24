@@ -4992,6 +4992,10 @@ fn build_inkling2_loop(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue
 
 fn build_deepseek(metadata: &MetadataView<'_>, is_v3: bool) -> SynthesisResult<JsonValue> {
     let mut config = deepseek_core_json(metadata, false)?;
+    // a dense model with latent attention
+    if metadata.optional_usize("expert_count")?.unwrap_or(0) == 0 {
+        return Ok(JsonValue::Object(config));
+    }
     let gating = metadata.expert_gating()?.unwrap_or(ExpertGating::Softmax);
     let group_count = metadata.optional_usize("expert_group_count")?.unwrap_or(1);
     let has_router_bias = metadata.has_tensor_marker(".exp_probs_b");

@@ -150,6 +150,8 @@ class SmallVlm:
     GGUF_PRE = None
     ATTENTION = "eager"
     CHATS = CHATS
+    # whether a chat takes more than one
+    TWO_IMAGES = True
     # prefixes of published tensors the fixture leaves out
     ABSENT = ()
     # what the converted pair answers instead, where the conversion loses something: a context
@@ -500,6 +502,7 @@ class Sarashina2Vision(SmallVlm):
     GGUF_PRE = "qwen2"
     WIDTH, TOWER_HEADS, TOWER_LAYERS, PATCH = 32, 2, 3, 14
     MAX_PIXELS = 1016064
+    TWO_IMAGES = False
     CHATS = [
         [("user", [], "Hello there")],
         [("user", [0], "Read this.")],

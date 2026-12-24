@@ -538,8 +538,6 @@ pub const COMMON_TENSOR_REQUIREMENTS: &[&str] = &["token_embd.weight"];
 const NO_REQUIREMENTS: &[&str] = &[];
 const MOE_METADATA: &[&str] = &["{arch}.expert_count", "{arch}.expert_used_count"];
 const MLA_METADATA: &[&str] = &[
-    "{arch}.expert_count",
-    "{arch}.expert_used_count",
     "{arch}.attention.kv_lora_rank",
     "{arch}.attention.key_length_mla",
     "{arch}.attention.value_length_mla",

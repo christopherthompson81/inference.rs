@@ -1,4 +1,4 @@
-//! One loader for every model that is an image tower in front of a standard text decoder.
+//! One loader for every model that is an image tower in front of a text decoder.
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use regex::Regex;
 use crate::device_map::{AutoDeviceMapParams, DeviceMapper};
 use crate::matformer::MatformerSliceConfig;
 use crate::model::{MultimodalModel, NormalLoadingMetadata};
-use crate::paged_attention::{AttentionImplementation, ModelConfigLike};
+use crate::paged_attention::{AttentionImplementation, ModelConfigLike, ModelConfigMetadata};
 use crate::utils::varbuilder_utils::DeviceForLoadTensor;
 
 use super::{
@@ -20,12 +20,39 @@ use super::{
     SupportedModality, isq_regexes, language_model_pack_factors, layer_indexed_device,
 };
 
+/// What sizing and quantizing need to know of a decoder's layers.
+pub trait TextLayerShape {
+    fn hidden_size(&self) -> usize;
+    fn elems(&self, weight_pack_factor: inference_quant::PackFactor) -> usize;
+    /// The attention's quantizable projections, as alternatives of a regex.
+    fn attention_projections(&self) -> &'static str;
+    fn model_config(&self, num_layers: usize, max_seq_len: usize) -> ModelConfigMetadata;
+}
+
+impl TextLayerShape for DecoderLayerShape {
+    fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    fn elems(&self, weight_pack_factor: inference_quant::PackFactor) -> usize {
+        self.elems(weight_pack_factor)
+    }
+
+    fn attention_projections(&self) -> &'static str {
+        "q_proj|k_proj|v_proj|o_proj"
+    }
+
+    fn model_config(&self, num_layers: usize, max_seq_len: usize) -> ModelConfigMetadata {
+        self.model_config(num_layers, max_seq_len, None)
+    }
+}
+
 /// What loading needs to know of a tower and a decoder.
 pub struct ImageTextLayout {
     /// The checkpoint prefix of the decoder's embeddings, layers and norm.
     pub text: &'static str,
     pub lm_head: &'static str,
-    pub layer: DecoderLayerShape,
+    pub layer: Box<dyn TextLayerShape>,
     pub num_layers: usize,
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
@@ -46,7 +73,7 @@ impl ImageTextLayout {
     }
 }
 
-/// A model of an image tower and a standard decoder; every loader trait follows from this one.
+/// A model of an image tower and a text decoder; every loader trait follows from this one.
 pub trait ImageTextLoader: Send + Sync {
     fn layout(&self, config: &str) -> Result<ImageTextLayout>;
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
@@ -134,9 +161,10 @@ impl<T: ImageTextLoader> IsqModelLoader for T {
     fn isq_layer_regexes(&self, config: &str) -> Result<Vec<Regex>> {
         let layout = self.layout(config)?;
         let text = regex::escape(layout.text);
+        let attention = layout.layer.attention_projections();
         isq_regexes(&[
             format!("^{}$", regex::escape(&layout.head())),
-            format!(r"^{text}\.layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight$"),
+            format!(r"^{text}\.layers\.(\d+)\.self_attn\.({attention})\.weight$"),
             format!(r"^{text}\.layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$"),
         ])
     }
@@ -173,12 +201,13 @@ impl<T: ImageTextLoader> DeviceMappedModelLoader for T {
             dtype,
             weight_pack_factor,
         )?;
-        let rows = layout.layer.hidden_size * layout.vocab_size;
+        let hidden_size = layout.layer.hidden_size();
+        let rows = hidden_size * layout.vocab_size;
         let head = match layout.tie_word_embeddings {
             true => 0,
             false => rows / head_pack,
         };
-        let elems = rows / embed_pack + head + layout.layer.hidden_size + layout.tower_elems;
+        let elems = rows / embed_pack + head + hidden_size + layout.tower_elems;
         Ok(elems * dtype.size_in_bytes())
     }
 
@@ -190,9 +219,8 @@ impl<T: ImageTextLoader> DeviceMappedModelLoader for T {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let layout = self.layout(config)?;
-        Ok(layout
-            .layer
-            .layer_sizes_in_bytes(layout.num_layers, dtype, weight_pack_factor))
+        let layer = layout.layer.elems(weight_pack_factor) * dtype.size_in_bytes();
+        Ok(vec![layer; layout.num_layers])
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
@@ -200,7 +228,6 @@ impl<T: ImageTextLoader> DeviceMappedModelLoader for T {
         Ok(Box::new(layout.layer.model_config(
             layout.num_layers,
             layout.max_position_embeddings,
-            None,
         )))
     }
 

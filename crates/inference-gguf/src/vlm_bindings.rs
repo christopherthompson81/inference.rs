@@ -1,11 +1,7 @@
-//! GGUF mmproj binding entries for the #590 VLM families:
-//! Youtu-VL, Janus Pro, Sarashina2-Vision, CogVLM, and SenseNova U1.
+//! GGUF mmproj binding entries for CogVLM and SenseNova U1.
 
 use anyhow::Result;
 use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding};
-
-pub const YOUTU_VL_PROJECTOR: &str = "youtuvl";
-pub const YOUTU_VL_TEXT_ARCH: &str = "deepseek2";
 
 pub const COGVLM_PROJECTOR: &str = "cogvlm";
 pub const COGVLM_TEXT_ARCH: &str = "cogvlm";

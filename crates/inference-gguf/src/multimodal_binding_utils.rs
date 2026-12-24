@@ -248,6 +248,16 @@ pub(super) fn bind_siglip_encoder(
         format!("{root}.embeddings.position_embedding.weight"),
         "v.position_embd.weight",
     )?;
+    bind_siglip_layers(inventory, bindings, root, family)
+}
+
+/// A SigLIP vision tower's layers and final norm under `root`.
+pub(super) fn bind_siglip_layers(
+    inventory: &TensorInventory<'_>,
+    bindings: &mut GgufBindingMap,
+    root: &str,
+    family: &str,
+) -> Result<()> {
     bind_required_linear(
         inventory,
         bindings,

@@ -14,7 +14,7 @@ impl ImageTextLoader for LightOnOcrLoader {
         Ok(ImageTextLayout {
             text: TEXT,
             lm_head: LM_HEAD,
-            layer: DecoderLayerShape {
+            layer: Box::new(DecoderLayerShape {
                 hidden_size: text.hidden_size,
                 num_attention_heads: text.num_attention_heads,
                 num_key_value_heads: text.num_key_value_heads,
@@ -26,7 +26,7 @@ impl ImageTextLoader for LightOnOcrLoader {
                 mlp: MlpShape::Gated {
                     intermediate_size: text.intermediate_size,
                 },
-            },
+            }),
             num_layers: text.num_hidden_layers,
             vocab_size: text.vocab_size,
             max_position_embeddings: text.max_position_embeddings,

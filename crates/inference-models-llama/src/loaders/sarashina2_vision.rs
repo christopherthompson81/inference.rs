@@ -15,7 +15,7 @@ impl ImageTextLoader for Sarashina2VisionLoader {
         Ok(ImageTextLayout {
             text: TEXT,
             lm_head: LM_HEAD,
-            layer: super::idefics3::decoder_shape(&text),
+            layer: Box::new(super::idefics3::decoder_shape(&text)),
             num_layers: text.num_hidden_layers,
             vocab_size: text.vocab_size,
             max_position_embeddings: text.max_position_embeddings,

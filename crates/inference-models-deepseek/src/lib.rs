@@ -4,7 +4,7 @@
 use inference_nn::serde_default_fn;
 use inference_nn::{
     amoe, attention, decoder, device_map, dsa, gdn, kv_cache, layers, media_inputs, mla, model,
-    moe, ops, paged_attention, speculative, utils,
+    moe, ops, paged_attention, speculative, utils, vision,
 };
 
 pub mod bailing_moe_v3;

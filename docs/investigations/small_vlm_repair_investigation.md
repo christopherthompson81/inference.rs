@@ -85,3 +85,52 @@ processor paired them with all images before skipping to the active ones. The se
 - `qwen2vl_merger` GGUFs record the text model's feed-forward width as the tower's; the real one is read off the tensor.
 
 **Implication**: all three stand on fixtures; next are the published weights.
+
+## Run 5 - 2026-12-23 18:33
+
+**Question**: do LightOnOCR and Janus Pro answer as published on their real weights?
+
+**Command**: `scripts/small_vlm_parity.py MODEL CHECKPOINT IMAGES`: a text prompt, a photo, a document page, a wide and
+a tall image, and a two-image chat; one at a time, the last again on a warm prefix cache, then all six at once.
+
+**Finding**:
+
+| run | texts | largest log-probability difference |
+|---|---|---|
+| LightOnOCR-2 1B, f32 | all as Transformers | 0.021 |
+| LightOnOCR-2 1B f16 GGUF pair, f32 | all as Transformers | 0.014 |
+| LightOnOCR-2 1B, bf16 | two answers part at near ties | 0.25 |
+| Janus Pro 1B, f32 | all as Transformers | 0.026 |
+| Janus Pro 1B, bf16 | some answers part at near ties | 0.51 |
+
+- llama.cpp gives LightOnOCR's images more tokens (386 for 361 on the photo): its Pixtral graph writes a row-break token
+  after each row, which the published processor does not. The text prompt agrees within 0.076. The engine follows
+  Transformers.
+- Sarashina2-Vision's GGUF answered the text prompt and three images, then failed on a page of 850x1100 with
+  CUDA's "invalid argument".
+
+**Implication**: the first two are done. The third is a kernel limit, below.
+
+## Run 6 - 2026-12-23 18:33
+
+**Question**: why does a large image fail on CUDA?
+
+**Finding**: the softmax kernel for rows over 4,096 long runs one block per row, and CUDA allows 65,535 blocks in a
+grid's y and z. A Qwen2-VL tower with 16 heads and over 4,096 patches has more rows. Any model on that tower fails the
+same way, before this work too.
+
+**Implication**: the launch is split into batches of rows, with a case of 65,535 + 8 rows in the tensor crate's tests.
+
+## Run 7 - 2026-12-23 18:33
+
+**Question**: does Youtu-VL (SigLIP2 tower, latent-attention text) answer as its published code does?
+
+**Commands**: `scripts/small_vlm_tiny_reference.py --only youtu_vl --remote CODE` under Transformers 4.56, then the tests.
+
+**Finding**:
+
+- Within 0.0035 on CPU and 0.048 on CUDA; each mistake the script tries moves a logit by 8.2 to 12.0.
+- A dense deepseek2 GGUF has no expert keys, which the registry demanded, and llama.cpp names a `youtu` split that the
+  GGUF tokenizer did not know. Both are added; the split is the published tokenizer.json's.
+
+**Implication**: next are its published weights.

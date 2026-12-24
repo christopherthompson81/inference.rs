@@ -10,6 +10,7 @@ use inference::{
     GgufModelBuilder, Model, ModelDType, MultimodalMessages, MultimodalModelBuilder,
     PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole,
 };
+use inference_models_deepseek::youtu_vl::{YoutuVlConfig, inputs_processor::YoutuImagePrompt};
 use inference_models_llama::{
     janus_pro::{JanusProConfig, inputs_processor::JanusProImagePrompt},
     sarashina2_vision::{Sarashina2VisionConfig, inputs_processor::SarashinaImagePrompt},
@@ -320,4 +321,11 @@ async fn sarashina2_vision_answers_as_published() -> anyhow::Result<()> {
     let name = "sarashina2_vision";
     let config = Sarashina2VisionConfig::from_json(&config(name)?)?;
     answers_as_published(name, &SarashinaImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn youtu_vl_answers_as_published() -> anyhow::Result<()> {
+    let name = "youtu_vl";
+    let config = YoutuVlConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &YoutuImagePrompt::new(&config)).await
 }

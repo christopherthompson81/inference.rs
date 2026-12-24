@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Parity of a small vision-language model with its published implementation, both greedy, on a published checkpoint: a
-text question, a question about each image, and one chat about two images with text between. Prompt lengths, tokens and
-each step's highest log-probabilities are compared; the engine answers one at a time, the last again on a warm prefix
-cache, then all at once.
+text question, a question about each image, and, where the model takes it, one chat about two images with text between.
+Prompt lengths, tokens and each step's highest log-probabilities are compared; the engine answers one at a time, the
+last again on a warm prefix cache, then all at once.
 
 Not part of local_ci.sh: it needs an `inference` build and the checkpoint in a local directory.
 
 usage: small_vlm_parity.py MODEL CHECKPOINT IMAGE... [--inference BINARY] [--port 18497] [--dtype f32]
          [--max-tokens 64] [--reference FILE] [--gguf MODEL,MMPROJ] [--gguf-reference LLAMA_SERVER] [--question TEXT]
+         [--remote CODE_DIR]
 """
 
 import argparse
@@ -24,7 +25,7 @@ import torch
 from PIL import Image
 
 from lfm2_embedding_parity import post, wait_ready
-from small_vlm_tiny_reference import MODELS
+from small_vlm_tiny_reference import MODELS, REMOTE_MODELS
 
 QUESTION = "Describe this image."
 TEXT_ONLY = "Name three rivers in Europe."
@@ -36,17 +37,17 @@ TOLERANCE = {"f32": 0.05, "bf16": 0.75}
 LOWEST = -10
 
 
-def chats_of(images, question):
+def chats_of(images, question, together):
     one = [[("user", [i], question)] for i in range(len(images))]
     two = [("user", [0], question), ("assistant", [], "A scene."), ("user", [1], SECOND)]
-    return [[("user", [], TEXT_ONLY)], *one, *([two] if len(images) > 1 else [])]
+    return [[("user", [], TEXT_ONLY)], *one, *([two] if together and len(images) > 1 else [])]
 
 
 def reference_answers(args, chats):
     """`(token, [(token, log-probability)])` steps, prompt length and text of each chat."""
     if args.reference and args.reference.exists():
         return json.loads(args.reference.read_text())
-    vlm = MODELS[args.model](args.checkpoint)
+    vlm = (MODELS | REMOTE_MODELS)[args.model](args.checkpoint, args.remote)
     vlm.load(torch.bfloat16 if args.dtype == "bf16" else torch.float32, args.reference_device)
     images = [Image.open(path).convert("RGB") for path in args.images]
     answers = []
@@ -54,7 +55,7 @@ def reference_answers(args, chats):
         inputs = vlm.inputs(turns, images)
         steps, stops = vlm.generate(inputs, args.max_tokens, TOP), vlm.stops()
         tokens = [step[0] for step in steps]
-        text = vlm.tokenizer.decode([t for t in tokens if t not in stops], skip_special_tokens=True)
+        text = vlm.processor.tokenizer.decode([t for t in tokens if t not in stops], skip_special_tokens=True)
         answers.append({"steps": steps, "prompt": inputs["input_ids"].shape[1], "text": text})
         print(f"reference: {answers[-1]['prompt']} tokens, {text!r}", flush=True)
     if args.reference:
@@ -108,7 +109,7 @@ def compare(label, ours, wanted, cached, tolerance, exact):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("model", choices=MODELS)
+    parser.add_argument("model", choices=MODELS | REMOTE_MODELS)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("images", nargs="+", type=Path)
     parser.add_argument("--inference", default="inference")
@@ -117,13 +118,15 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--reference", type=Path, help="keeps the reference's answers in this file, and reads them back")
     parser.add_argument("--reference-device", default="cpu")
+    parser.add_argument("--remote", type=Path, help="a directory with published code Transformers lacks")
     parser.add_argument("--question", default=QUESTION)
     parser.add_argument("--gguf", help="the text and projector GGUF paths, to serve in place of the checkpoint")
     parser.add_argument("--gguf-reference", help="llama.cpp's llama-server, to compare the GGUFs with")
     parser.add_argument("--serve-args", default="", help="more arguments for `inference serve`")
     args = parser.parse_args()
 
-    chats = chats_of(args.images, args.question)
+    together = (MODELS | REMOTE_MODELS)[args.model].TWO_IMAGES
+    chats = chats_of(args.images, args.question, together)
     model = ["-m", str(args.checkpoint)]
     if args.gguf:
         text_file, projector = map(Path, args.gguf.split(","))
