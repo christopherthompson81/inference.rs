@@ -33,7 +33,6 @@ pub use vision::MiniCpmVTower;
 
 pub const MODEL: &str = "MiniCPM-V";
 const ENCODER_CACHE_IMAGES: usize = 32;
-const POSITION_PLANES: usize = 3;
 
 pub struct MiniCpmVModel {
     tower: MiniCpmVTower,
@@ -104,10 +103,7 @@ impl MultimodalModel for MiniCpmVModel {
             embeds = place_token_features(&embeds, input_ids, image.token, &features, MODEL)?;
         }
         let positions = match positions {
-            Some(prompt) => {
-                let (batch, tokens) = input_ids.dims2()?;
-                Some(prompt.reshape((POSITION_PLANES, batch, tokens))?)
-            }
+            Some(prompt) => Some(prompt.for_input(input_ids)?),
             None => text_decode_position_ids_from_context(input_ids, ctx)?,
         };
         self.text.forward_prompt(input_ids, embeds, positions, ctx)

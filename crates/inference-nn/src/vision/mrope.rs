@@ -1,4 +1,4 @@
-use inference_tensor::{Result, Tensor};
+use inference_tensor::{Device, Result, Tensor};
 
 use crate::gdn::RecurrentBatchKind;
 
@@ -122,12 +122,65 @@ pub fn text_decode_position_ids_from_context(
     ))
 }
 
+/// A prompt step's positions, one sequence after another on each plane.
+pub struct PromptPlanes {
+    planes: Tensor,
+    lens: Vec<usize>,
+}
+
+impl PromptPlanes {
+    /// From each sequence's `(plane, tokens)` positions.
+    pub fn new(parts: &[Tensor], device: &Device) -> Result<Self> {
+        Ok(Self {
+            planes: Tensor::cat(parts, 1)?.to_device(device)?,
+            lens: parts
+                .iter()
+                .map(|part| part.dim(1))
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    /// `(plane, batch, tokens)` for `input_ids`, whose rows are packed into one or padded at the end to the longest.
+    pub fn for_input(&self, input_ids: &Tensor) -> Result<Tensor> {
+        let (batch, tokens) = input_ids.dims2()?;
+        if batch == 1 || self.lens.iter().all(|&len| len == tokens) {
+            return self.planes.reshape(((), batch, tokens));
+        }
+        let mut start = 0;
+        let mut rows = Vec::with_capacity(self.lens.len());
+        for &len in &self.lens {
+            let row = self.planes.narrow(1, start, len)?;
+            rows.push(row.pad_with_zeros(1, 0, tokens - len)?);
+            start += len;
+        }
+        Tensor::stack(&rows, 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::attention::FlashParams;
     use crate::model::{ForwardCache, ModelForwardContext};
     use inference_tensor::IndexOp;
+
+    #[test]
+    fn shorter_prompts_of_a_padded_batch_get_positions_at_their_ends() -> Result<()> {
+        let part = |from: u32, len: u32| {
+            let plane = Tensor::arange(from, from + len, &Device::Cpu)?;
+            Tensor::stack(&[&plane, &plane], 0)
+        };
+        let planes = PromptPlanes::new(&[part(5, 3)?, part(9, 1)?], &Device::Cpu)?;
+        let ids = |shape| Tensor::zeros(shape, inference_tensor::DType::U32, &Device::Cpu);
+        let padded = planes.for_input(&ids((2, 3))?)?;
+        assert_eq!(
+            padded.to_vec3::<u32>()?,
+            vec![vec![vec![5, 6, 7], vec![9, 0, 0]]; 2]
+        );
+        let packed = planes.for_input(&ids((1, 4))?)?;
+        assert_eq!(packed.to_vec3::<u32>()?, vec![vec![vec![5, 6, 7, 9]]; 2]);
+        Ok(())
+    }
 
     #[test]
     fn mrope_position_ends_are_decode_only() -> Result<()> {

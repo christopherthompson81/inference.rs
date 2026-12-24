@@ -38,6 +38,7 @@ use crate::paged_attention::{
     block_hash::{MultimodalAttentionPolicy, MultimodalKind},
 };
 use crate::qwen2vl::inputs_processor::validate_qwen_media_dimensions;
+use crate::vision::mrope::PromptPlanes;
 use crate::vision::qwen2_vl::smart_resize;
 
 use super::{OmniArgs, OmniClip, OmniVisual};
@@ -558,12 +559,12 @@ impl OmniInputsProcessor {
         }
     }
 
-    /// `(planes, tokens)` positions of the step's tokens, one sequence after another.
+    /// The positions of the step's tokens.
     fn step_positions(
         &self,
         seqs: &[&mut dyn MediaSequence],
         device: &Device,
-    ) -> anyhow::Result<Tensor> {
+    ) -> anyhow::Result<PromptPlanes> {
         let mut parts = Vec::with_capacity(seqs.len());
         for seq in seqs {
             let len = seq.whole_prompt_toks().len();
@@ -585,7 +586,7 @@ impl OmniInputsProcessor {
                 .collect::<Vec<_>>();
             parts.push(Tensor::from_vec(part, (PLANES, tokens), &Device::Cpu)?);
         }
-        Ok(Tensor::cat(&parts, 1)?.to_device(device)?)
+        Ok(PromptPlanes::new(&parts, device)?)
     }
 }
 

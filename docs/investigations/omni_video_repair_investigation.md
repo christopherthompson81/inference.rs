@@ -105,3 +105,50 @@ Question: does a test fail without each fix?
 
 The last break changes nothing (a grid of one frame has only a first frame), so it says nothing. The names (media token
 keys, separate q/k/v, special tokens, projector types) need no break: the checkpoint does not load without them.
+
+## Run 5 - 2026-12-24 11:35
+
+Command: `scripts/small_vlm_parity.py qwen3_omni` on the published Qwen3-Omni-30B-A3B Q4_K_M and its Q8_0 projector, on the
+GPU with `--moe-expert-cache 32 --pa-cache-type none`, against llama-server (`--n-cpu-moe 34`). Two images, two spoken clips.
+
+Question: do real weights answer as llama.cpp does?
+
+Finding:
+
+- The file did not load: its projector marks deepstack layers 8, 16 and 24 but holds no tensors for them, and the text file
+  says 0 deepstack layers. The marks are now dropped with a warning; llama.cpp runs the file the same way.
+- With the default K/V type under expert offload (q3) log probabilities are off by 1.2 to 6. Without K/V quantization by
+  0.57 to 1.29, both clips transcribe the same, every prompt is as long (14 to 294 tokens), and 5 of 7 answers are equal;
+  the other two part at near ties.
+
+## Run 6 - 2026-12-24 11:48
+
+Command: as Run 5, with a projector converted here (F16, deepstack tensors included) and
+`--override-kv qwen3vlmoe.n_deepstack_layers=int:3` for llama-server.
+
+Question: is deepstack right on real weights, where the published pair has none?
+
+Finding: 5 of 7 answers equal, off by 0.50 to 1.17; the two image descriptions part after 40 and 10 tokens. As close as
+without deepstack, so the difference is the 4-bit experts' kernels, not deepstack.
+
+## Run 7 - 2026-12-24 11:49
+
+Command: `scripts/small_vlm_parity.py qwen2_5_omni` on the published Qwen2.5-Omni-3B, f32 on the CPU, against Transformers
+(f32, CPU): text, images, two clips, a video, the video heard, two turns.
+
+Finding: all 19 answers equal token for token, alone, repeated and together; log probabilities within 0.042; prompts equal
+(25 to 952 tokens).
+
+## Run 8 - 2026-12-24 11:57
+
+Command: the same on the published Q8_0 GGUF pair, bf16 on the GPU (6.4 GiB).
+
+Finding, two failures that no tiny test had:
+
+- The projector stores one half of the patch embedding in F16 and the other in F32, and stacking the two failed. The
+  fallback to MLX's layout hid that error behind a shape mismatch. Parts of unequal types now meet in F32.
+- Prompts of unequal length batched after prefix cache hits failed: a padded batch (one not packed) was given positions
+  without padding. `ImagePromptArgs` had the same fault, so HunyuanVL, MiniCPM-V, SenseNova-U1 and CogVLM too.
+
+After both: prompts equal, 12 of 19 answers equal, off by at most 1.13, which is what Q8_0 against f32 gives. llama-server is
+no reference for this model: it pads a clip to 30 s (778 tokens for our and Transformers' 204) and enlarges the images.

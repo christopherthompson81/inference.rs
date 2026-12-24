@@ -21,7 +21,7 @@ use crate::{
         encoder_cache::{CacheModality, EncoderCacheBatchLookup, EncoderCacheManager},
     },
     utils::unvarbuilder::UnVarBuilder,
-    vision::mrope::text_decode_mrope_position_ids_from_context,
+    vision::mrope::{PromptPlanes, text_decode_mrope_position_ids_from_context},
 };
 use inputs::OmniTokens;
 
@@ -55,7 +55,7 @@ pub struct OmniArgs {
     pub images: Vec<OmniVisual>,
     pub videos: Vec<OmniVisual>,
     pub audio: Vec<OmniClip>,
-    pub positions: Option<Tensor>,
+    pub positions: Option<PromptPlanes>,
 }
 
 /// A thinker's encoders.
@@ -121,12 +121,12 @@ impl OmniThinker {
     fn positions(
         &self,
         input_ids: &Tensor,
-        prompt: Option<Tensor>,
+        prompt: Option<PromptPlanes>,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let (batch, tokens) = input_ids.dims2()?;
         if let Some(prompt) = prompt {
-            return prompt.reshape((PLANES, batch, tokens));
+            return prompt.for_input(input_ids);
         }
         if let Some(positions) = text_decode_mrope_position_ids_from_context(input_ids, ctx)? {
             return Ok(positions);
