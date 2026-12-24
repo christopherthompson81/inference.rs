@@ -9,7 +9,7 @@ pub mod dsp;
 pub mod g2p;
 mod gguf;
 mod istftnet;
-mod lstm;
+pub(crate) mod lstm;
 mod prosody;
 mod tts;
 mod weights;

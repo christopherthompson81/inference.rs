@@ -163,3 +163,150 @@ Finding:
   clip, and the gated one's terms were not accepted here.
 
 Implication: Pocket TTS is listed. Chatterbox and WavTokenizer with OuteTTS are not started; both stay unlisted.
+
+## Run 8 - 2026-12-23 20:42
+
+Question: do Chatterbox's parts, rewritten to the published layout, match Resemble AI's code on tiny drawn checkpoints?
+
+Command: `scripts/chatterbox_tiny_reference.py` with checkouts of `chatterbox`, `s3tokenizer` and `perth`, then
+`scripts/local_ci.sh --tests --cuda --filter='test(/^chatterbox_tiny::/)'`.
+
+Finding:
+
+- The old module read text as bytes, gave T3 a zero speaker, ran it without a cache, and had stand-ins for S3Gen, the S3
+  tokenizer and CAMPPlus. No tensor name of them is in the checkpoint. All of it is replaced.
+- What existed and now serves: the shared decoder for T3 (its cached forward takes a batch now, for guidance), HuBERT's
+  attention, Parakeet's relative-position attention, Kokoro's STFT, inverse STFT and LSTM, ECAPA's batch norm, Whisper's
+  log-mel, the Snake and weight-norm code. No CAMPPlus or Kaldi filterbank existed. The WeSpeaker and WavLM under
+  `diarization/diarizen` are stand-ins themselves (fed zeros) and could not serve. Mimi and DAC are other codecs.
+- Dead ends of the fixture: the upsampling encoder has 512 written into it, so shrinking the model needs a patch; T3 may
+  say ids the speech table does not hold and the authors' code then crashes, so the tiny table is cut; both T3s need
+  conditions of their own, since the authors' code keeps the prompt's embedding in them; loud samples saturate and hide
+  mistakes.
+- The authors resample clips with soxr. The script replaces it by a polyphase filter on both sides, so a real clip's
+  voice differs from theirs by the resampler.
+- CPU: ids and greedy tokens equal, speaker 3e-7, x-vector 2e-6, mels 1e-6, logits 2e-6, samples 1.4e-3. Mistakes tried
+  in the reference move a value by 0.086 or more.
+- CUDA: speaker 3e-7, x-vector 3e-6, logits 3.6e-3, mels 2.8e-4, but samples by 0.07 to 0.23. The vocoder sums the pitch
+  into a phase, so a pitch off by 1e-4 is a turn off after enough samples. Given the CPU's mels the CUDA vocoder is
+  within 5e-3.
+
+Implication: on CUDA the vocoder is compared from the CPU's mels, everything before it by itself.
+
+## Run 9 - 2026-12-23 21:38
+
+Question: does Chatterbox say what Resemble AI's code says with the published weights, and is the speech intelligible?
+
+Command: `scripts/chatterbox_tiny_reference.py --published DIR --clip examples/assets/sample_speech.wav`, then the deep
+test `speech_published::chatterbox_speaks_as_its_code` with `--cuda` (greedy choices, fixed noise; three English texts,
+French and Korean, in the built-in and in a cloned voice). Then requests to the server at the default
+sampling, read back by Parakeet, and Perth's own detector on the result.
+
+Finding:
+
+- CPU and CUDA: the clip's tokens and the 41 to 248 greedy tokens of each text are identical. CUDA's largest differences:
+  logits 1.0e-3, mels 1.8e-4, samples 1.4e-4 (from the CPU's mels), watermarked samples 1.4e-4, x-vector 1.5e-5.
+- Default sampling: five English clips (one cloned, one with numbers, one of 13 s) come back word for word; Spanish
+  exactly; French, German and Russian each with one or two words misheard. Perth's detector gives 1.0 on all nine.
+- With downloads off and no `perth_net_250000.pth.tar` the model does not load and says why. The download works; a first
+  try failed when the network stalled for two minutes.
+- CUDA: a real-time factor of 0.24 to 0.36 for more than 3 s of speech, 0.65 for shorter ones.
+- CPU: 40 to 90 times slower than real time while other jobs held the load average between 20 and 60, against 6 to 11
+  for the authors' code. T3 lost most of it to one cause: a guided step has two rows, and the shared F32 matmul packs the
+  whole weight on one thread unless there is one row. Each row now has a pass and a cache of its own on the CPU. The rest
+  is spread over every kernel, as threads that wait on each other lose their cores to other jobs.
+
+Implication: parity holds. The CPU speed needs a quiet machine to be measured. Widening the matmul's one-row path to a
+few rows would help every guided model but changes their rounding, so it is left as a proposal.
+
+## Run 10 - 2026-12-23 21:55
+
+Question: does Pocket TTS clone a voice as Kyutai's code does with the weights of the gated repository, which so far was
+only checked on drawn ones?
+
+Command: `scripts/pocket_tts_tiny_reference.py --published DIR --clip examples/assets/sample_speech.wav` on the English,
+French and 2M English folders of `kyutai/pocket-tts`, then `speech_published::pocket_tts_speaks_as_its_code` with
+`--cuda`, then cloned speech from the server read back by Parakeet.
+
+Finding:
+
+| | CPU | CUDA |
+|---|---|---|
+| encoder's latents of the clip | 1.6e-6 | 1.8e-6 |
+| last layer's keys and values after it | 3.4e-6 | 8.3e-4 |
+| latents, English / French / 2M | 1.2e-4 / 2.1e-4 / 1.5e-6 | 1.8e-3 / 7.5e-3 / 1.9e-4 |
+| samples | 7.8e-4 / 2.0e-3 / 1.1e-4 | not compared |
+
+Each cloned utterance has the reference's number of frames. The texts in named voices stay within the same
+limits on these weights (CPU: latents 1.5e-3, samples 8.3e-3 at most).
+Default sampling, cloned: the short, the long and the French text come back word for word, the one with a price and a
+time with the price misheard, more so from the 2M model. CUDA's real-time factor is 0.03 to 0.07 past 5 s of speech.
+
+Implication: no difference to fix. The deep test now reads its checkpoints from the gated repository's layout, which holds
+all that the open one does.
+
+## Run 11 - 2026-12-23 23:04
+
+Question: do WavTokenizer and OuteTTS, written to the published layout, match the authors' code on tiny drawn checkpoints?
+
+Command: `scripts/outetts_tiny_reference.py` with the `outetts` 0.3.3 package (0.2.3's prompt code is in it too) and the
+codec's decoder code, then `scripts/local_ci.sh --tests --cuda --filter='test(/^outetts_tiny::/)'`.
+
+Finding:
+
+- The old codec could load no checkpoint: invented tensor names, two of the four ResNet blocks before the ConvNeXt ones,
+  no closing group norm, plain norms where the checkpoint has one row per bandwidth, the tanh GELU, no cap on the
+  magnitudes, and Kokoro's inverse STFT, which takes the sine of the phase alone and pads the center. Nothing used it.
+- The `...large_speech_320_v2` checkpoint of the codec's authors holds another codebook and other weights than the
+  `wavtokenizer-large-75token-interface` that OuteTTS decodes with. The latter is the one to load.
+- Dead ends: a rule that made a square-ish convolution depthwise fitted the published widths and not the tiny ones; the
+  engine test spoke to the 4096th token, as drawn weights do not end; added tokens written in hash order got other ids.
+- 0.3 runs text through MeCab, a Japanese tokenizer, even for English. What that does to letters, digits and signs is
+  reproduced as rules: 1 of 4000 random strings of words, numbers and signs differs from the authors' processor (a run of
+  an ellipsis, a semicolon and a question mark after a space).
+- CPU: words, chunks, prompts and greedy tokens equal, logits 4e-6, samples 2.5e-6. CUDA: logits 1.8e-3, samples 1.1e-3.
+  Mistakes tried in the reference move a value by 0.95 or more; the tanh GELU only by 4e-4, which the CPU's tolerance
+  of 1e-4 still shows.
+
+Implication: ready for the published weights.
+
+## Run 12 - 2026-12-23 23:36
+
+Question: does OuteTTS say what the authors' code says with the published 0.2 and 0.3 500M weights, and is it intelligible?
+
+Command: `scripts/outetts_tiny_reference.py --published DIR`, `speech_published::outetts_speaks_as_its_code` with
+`--cuda` (greedy with the repetition penalty; a short, a numeric and a four-part text for each version, French and
+German for 0.3), then server requests at the default sampling read back by Parakeet.
+
+Finding:
+
+- CPU: prompts and all greedy tokens (112 to 820 for each part) are identical, logits 5.0e-6, samples 9.6e-6.
+- CUDA: logits 2.4e-3, samples 1.7e-4. The tokens are identical in 12 of 14 parts; the other two take another token at a
+  near tie (their scores differ by 4e-7 and 2e-5 of the largest logit) and go their own way from there.
+- Default sampling: the short, long and German texts come back right or with a word misheard, the French one with its
+  end misheard in two runs of two, the numeric one with "Platform" misheard by 0.2 and the price read as in the other
+  models. 0.2 reads no punctuation and adds a word after the short text. The authors' greedy speech has the same
+  tokens as ours, so this is the models' level.
+- CUDA first took 0.9 to 1.2 s for each second of audio: the shared sampler sorts all 160,000 logits. OuteTTS now drops
+  what is below the 50th first; 0.49 to 0.54 for more than 3 s of speech.
+- CPU: 30 to 37 times slower than real time with a load average of 20 from other jobs, F32 and BF16 alike.
+
+Implication: OuteTTS 0.2 and 0.3 500M can be listed. The CPU speed needs a quiet machine to be judged.
+
+## Run 13 - 2026-12-24 00:00
+
+Question: does Chatterbox still match on the CPU now that T3 gives each guided row its own pass, and what are the CPU
+speeds of Chatterbox and OuteTTS on a quiet machine?
+
+Command: `speech_published::chatterbox_speaks_as_its_code` on the CPU, then the server with `--cpu` and the authors' code
+one after the other.
+
+Finding:
+
+- The published weights still give the reference's tokens for all five texts; logits 1.2e-5, mels 2.6e-6, samples 1.4e-3,
+  marked samples 1.3e-3.
+- No quiet moment came. With a load average of 20 to 30 the authors' code took 58 times real time for the sentence it
+  spoke at 11 times before; ours did not finish two sentences in 150 s, nor OuteTTS one in 70 s.
+
+Implication: parity is settled. The CPU real-time factors of both models are not known, only that they are far from real
+time; time them against the authors' code on an idle machine before tuning anything.

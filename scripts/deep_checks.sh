@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Deep checks on real checkpoints, run on request rather than by local_ci.sh: parity with recorded reference outputs
 # (PaddleOCR-VL against transformers, IQ4_XS against llama.cpp) and end-to-end runs on real weights (Qwen3.5 MTP
-# drafting, FLUX image generation, LFM2 encoders and speech, OmniVoice, Pocket TTS, layout detection through the C
-# ABI). Each test skips unless its INFERENCE_TEST_* path is set in ~/.cargo/config.toml [env]; the set is the
-# `deep` profile in .config/nextest.toml.
+# drafting, FLUX image generation, LFM2 encoders and speech, OmniVoice, Pocket TTS, Chatterbox, OuteTTS, layout
+# detection through the C ABI). Each test skips unless its INFERENCE_TEST_* path is set in ~/.cargo/config.toml [env];
+# the set is the `deep` profile in .config/nextest.toml.
 #
 # Usage: scripts/deep_checks.sh [nextest args...]   (e.g. `-E 'test(/^qwen3_5_mtp::/)'` to narrow)
 set -euo pipefail

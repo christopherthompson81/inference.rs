@@ -15,6 +15,7 @@ use hf_hub::{
     Cache, Repo, RepoType,
     api::sync::{ApiError, ApiRepo},
 };
+use inference_models_speech::outetts;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -225,6 +226,8 @@ struct ConfigArtifacts {
     remote_access_issue: Option<RemoteAccessIssue>,
     /// The safetensors index, read only for a config whose architecture an image generator shares.
     weight_index: Option<String>,
+    /// The tokens a checkpoint adds to its tokenizer, read only for a config that a speech model shares.
+    added_tokens: Option<String>,
 }
 
 enum Detected {
@@ -356,12 +359,17 @@ impl AutoLoader {
         } else {
             None
         };
+        let added_tokens = (contents.as_deref().is_some_and(may_be_outetts)
+            && repo_files.iter().any(|f| f == outetts::ADDED_TOKENS))
+        .then(|| Self::try_get_file(&api, model_id, outetts::ADDED_TOKENS, &revision))
+        .and_then(|path| std::fs::read_to_string(path.ok()??).ok());
         Ok(ConfigArtifacts {
             contents,
             sentence_transformers_present,
             repo_files,
             remote_access_issue,
             weight_index,
+            added_tokens,
         })
     }
 
@@ -535,6 +543,12 @@ fn is_speechbrain_language_id(artifacts: &ConfigArtifacts) -> bool {
         .all(has)
 }
 
+// OuteTTS is a Qwen2 with tokens of its own
+fn may_be_outetts(config: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(config)
+        .is_ok_and(|config| config["model_type"] == "qwen2")
+}
+
 // a repo of languages, each in a folder without a config
 fn is_pocket_tts(model_id: &str, artifacts: &ConfigArtifacts) -> bool {
     use super::speech::{has_default_language, pocket_folder};
@@ -548,6 +562,23 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         return Ok(Detected::Speech(
             crate::pipeline::SpeechLoaderType::PocketTts,
         ));
+    }
+    if artifacts.contents.is_none()
+        && (super::speech::chatterbox_t3(model_id).is_some()
+            || super::speech::is_chatterbox(&artifacts.repo_files))
+    {
+        info!("Detected a Chatterbox checkpoint.");
+        return Ok(Detected::Speech(
+            crate::pipeline::SpeechLoaderType::Chatterbox,
+        ));
+    }
+    if artifacts
+        .added_tokens
+        .as_deref()
+        .is_some_and(outetts::is_outetts)
+    {
+        info!("Detected an OuteTTS checkpoint.");
+        return Ok(Detected::Speech(crate::pipeline::SpeechLoaderType::OuteTts));
     }
     if super::loaders::decision_config(&artifacts.repo_files).is_some() {
         info!("Detected a decision checkpoint; using embedding loader `modernbertdecision`.");
@@ -816,12 +847,21 @@ fn local_config_artifacts(
             std::fs::read_to_string(dir.join(DiffusionLoaderType::WEIGHT_INDEX)).ok()
         })
         .flatten();
+    let added_tokens = contents
+        .as_deref()
+        .is_some_and(may_be_outetts)
+        .then(|| {
+            let dir = config_path.parent()?;
+            std::fs::read_to_string(dir.join(outetts::ADDED_TOKENS)).ok()
+        })
+        .flatten();
     Ok(ConfigArtifacts {
         contents,
         sentence_transformers_present,
         repo_files,
         remote_access_issue: None,
         weight_index,
+        added_tokens,
     })
 }
 
@@ -985,6 +1025,7 @@ mod tests {
                 repo_files: repo_files.iter().map(|f| f.to_string()).collect(),
                 remote_access_issue: None,
                 weight_index: None,
+                added_tokens: None,
             },
         )
     }
@@ -1046,6 +1087,7 @@ mod tests {
                 repo_files: Vec::new(),
                 remote_access_issue: None,
                 weight_index: None,
+                added_tokens: None,
             },
         )
         .unwrap();
@@ -1067,6 +1109,7 @@ mod tests {
                 repo_files: Vec::new(),
                 remote_access_issue: None,
                 weight_index: None,
+                added_tokens: None,
             },
         )
         .unwrap();
@@ -1116,6 +1159,7 @@ mod tests {
                     repo_files: Vec::new(),
                     remote_access_issue: None,
                     weight_index: None,
+                    added_tokens: None,
                 },
             )
             .unwrap()

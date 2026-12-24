@@ -54,7 +54,6 @@ pub mod rwkv_tokenizer;
 mod sarashina2_vision_bindings;
 mod sensenova_u1_bindings;
 pub mod sentencepiece_tokenizer;
-pub mod speech_bindings;
 pub mod ultravox_bindings;
 pub mod voxtral_bindings;
 mod whisper_audio_bindings;

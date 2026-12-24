@@ -1297,10 +1297,6 @@ impl SupportedArch for DiarizationLoaderType {
 }
 
 impl SupportedArch for SpeechLoaderType {
-    fn is_listed(&self) -> bool {
-        !matches!(self, Self::Chatterbox)
-    }
-
     fn arch_metadata(&self) -> ArchMetadata {
         match self {
             Self::Dia => ArchMetadata {
@@ -1332,6 +1328,11 @@ impl SupportedArch for SpeechLoaderType {
                 families: &["Chatterbox"],
                 modalities: &[Text, Audio],
                 examples: &[ex!("ResembleAI/chatterbox")],
+            },
+            Self::OuteTts => ArchMetadata {
+                families: &["OuteTTS"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("OuteAI/OuteTTS-0.3-500M")],
             },
             Self::Lfm2Audio => ArchMetadata {
                 families: &["LFM2.5-Audio"],

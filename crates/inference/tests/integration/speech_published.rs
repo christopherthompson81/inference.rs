@@ -4,9 +4,11 @@
 use std::path::{Path, PathBuf};
 
 use inference_models_speech::SpeechReference;
+use inference_models_speech::chatterbox::{Chatterbox, ENGLISH_T3, MULTILINGUAL_T3, SPEECH_TOKENS};
 use inference_models_speech::omnivoice::{
     Codes, OmniVoice, OmniVoiceSampling, Utterance, language, voice_design,
 };
+use inference_models_speech::outetts::OuteTts;
 use inference_models_speech::pocket_tts::{
     LANGUAGES_DIR, PocketTts, PocketTtsSampling, VOICES_DIR,
 };
@@ -15,14 +17,21 @@ use inference_tensor::DType;
 use serde::de::DeserializeOwned;
 
 use crate::{
+    chatterbox_tiny::{Heard, Said, draws, files, tokens_off_by, values},
     lfm2_bidirectional_tiny::devices,
     omnivoice_tiny::differing,
+    outetts_tiny::{self, greedy, in_voice},
     pocket_tts_tiny::{KEPT_LATENTS, signed},
     speech_drawn::{samples_off_by, uniform},
 };
 
 const POCKET_TTS_ENV: &str = "INFERENCE_TEST_POCKET_TTS";
 const OMNIVOICE_ENV: &str = "INFERENCE_TEST_OMNIVOICE";
+const CHATTERBOX_ENV: &str = "INFERENCE_TEST_CHATTERBOX";
+// Perth's published `perth_net_250000.pth.tar`
+const PERTH_ENV: &str = "INFERENCE_TEST_PERTH";
+// a folder of both published sizes of 500M and `interface`, the codec's repo
+const OUTETTS_ENV: &str = "INFERENCE_TEST_OUTETTS";
 const GOLDENS: &str = "speech.json";
 // of the largest sample
 const SAMPLES_TOL: f32 = 1e-2;
@@ -36,6 +45,11 @@ const KEPT: usize = 997;
 // the values of the first 16 frames: CUDA's attention rounds to f16, which feeding each frame back then multiplies, in
 // the authors' code as here
 const OPENING: usize = 16 * 32;
+// the tokens of each part whose logits are compared one by one; the greedy choice is compared to the end
+const OUTETTS_OPENING: usize = 40;
+// twice what CUDA's rounding moves a logit, as a part of the largest
+const NEAR_TIE: f32 = 5e-3;
+const OUTETTS_KEPT_LOGITS: usize = 9973;
 const OMNIVOICE_MASK: u32 = 1024;
 
 fn goldens<T: DeserializeOwned>(env: &str) -> anyhow::Result<Option<(PathBuf, T)>> {
@@ -171,6 +185,8 @@ fn omnivoice_speaks_as_its_code() -> anyhow::Result<()> {
 struct PocketSaid {
     text: String,
     voice: Option<String>,
+    #[serde(default)]
+    clip: bool,
     seed: u64,
     frames: Vec<usize>,
     stride: usize,
@@ -178,26 +194,77 @@ struct PocketSaid {
     samples: Vec<f32>,
 }
 
+#[derive(serde::Deserialize)]
+struct Kept {
+    stride: usize,
+    samples: Vec<f32>,
+}
+
+#[derive(serde::Deserialize)]
+struct PocketLanguage {
+    heard: Kept,
+    state: Kept,
+    said: Vec<PocketSaid>,
+}
+
+#[derive(serde::Deserialize)]
+struct PocketClip {
+    samples: Vec<f32>,
+    rate: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct PocketGolden {
+    clip: PocketClip,
+    languages: std::collections::BTreeMap<String, PocketLanguage>,
+}
+
 #[test]
 fn pocket_tts_speaks_as_its_code() -> anyhow::Result<()> {
     // the default f16 cache rounds, and each frame is fed back
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let Some((root, golden)) =
-        goldens::<std::collections::BTreeMap<String, Vec<PocketSaid>>>(POCKET_TTS_ENV)?
-    else {
+    let Some((root, golden)) = goldens::<PocketGolden>(POCKET_TTS_ENV)? else {
         return Ok(());
+    };
+    let reference = SpeechReference {
+        pcm: golden.clip.samples,
+        sample_rate: golden.clip.rate,
+        text: None,
     };
     let sampling = PocketTtsSampling::default();
     let mut failures = Vec::new();
     for device in devices() {
-        for (language, said) in &golden {
+        for (language, golden) in &golden.languages {
             let dir = root.join(LANGUAGES_DIR).join(language);
             let voices = std::fs::read_dir(dir.join(VOICES_DIR))?
                 .map(|entry| Ok(entry?.path()))
                 .collect::<std::io::Result<Vec<_>>>()?;
             let model = PocketTts::load(&dir, &voices, &device)?;
-            for said in said {
-                let voice = said.voice.as_deref();
+            let cloned = model.clip(&reference)?.0;
+            let last = cloned.last().expect("a layer");
+            let mut state = Vec::new();
+            for half in [last.k()?, last.v()?] {
+                let half = half.expect("the clip was read");
+                state.extend(half.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?);
+            }
+            let heard = model.heard(&reference)?.flatten_all()?.to_vec1::<f32>()?;
+            let parts = [
+                ("clip", heard, &golden.heard),
+                ("state", state, &golden.state),
+            ];
+            for (what, ours, kept) in parts {
+                let off = samples_off_by(&ours, kept.stride, &kept.samples)?;
+                let line = format!("{device:?} {language}: the {what} off by {off}");
+                eprintln!("{line}");
+                if off > SAMPLES_TOL {
+                    failures.push(line);
+                }
+            }
+            for said in &golden.said {
+                let start = || match said.clip {
+                    true => model.clip(&reference),
+                    false => model.voice(said.voice.as_deref()),
+                };
                 let line = format!("{device:?} {language}: {:.20}", said.text);
                 let mut noise = signed(said.seed);
                 let mut frames = Vec::new();
@@ -209,7 +276,7 @@ fn pocket_tts_speaks_as_its_code() -> anyhow::Result<()> {
                     if !said.frames.starts_with(&frames) {
                         break;
                     }
-                    let mut cache = model.voice(voice)?;
+                    let mut cache = start()?;
                     let latents =
                         model.latents(chunk, *after, &mut cache, &sampling, &mut noise)?;
                     frames.push(latents.dim(0)?);
@@ -236,14 +303,203 @@ fn pocket_tts_speaks_as_its_code() -> anyhow::Result<()> {
                     continue;
                 }
                 let mut noise = signed(said.seed);
-                let samples =
-                    model.speak(&said.text, model.voice(voice)?, &sampling, &mut noise)?;
+                let samples = model.speak(&said.text, start()?, &sampling, &mut noise)?;
                 let off = samples_off_by(&samples, said.stride, &said.samples)?;
                 let line = format!("{line}, samples by {off}");
                 eprintln!("{line}");
                 if latents_off > SAMPLES_TOL || off > SAMPLES_TOL {
                     failures.push(line);
                 }
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct ChatterboxClip {
+    samples: Vec<f32>,
+    rate: u32,
+    #[serde(flatten)]
+    heard: Heard,
+}
+
+#[derive(serde::Deserialize)]
+struct ChatterboxGolden {
+    clip: ChatterboxClip,
+    said: Vec<Said>,
+}
+
+// every so many logits are kept, and the logits teacher forcing gives may differ by this part of the largest
+const KEPT_LOGITS: usize = 997;
+const LOGITS_TOL: f32 = 2e-2;
+
+#[test]
+fn chatterbox_speaks_as_its_code() -> anyhow::Result<()> {
+    // the default f16 cache rounds, and each token is fed back
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some((root, golden)) = goldens::<ChatterboxGolden>(CHATTERBOX_ENV)? else {
+        return Ok(());
+    };
+    let perth = PathBuf::from(std::env::var(PERTH_ENV)?);
+    let reference = SpeechReference {
+        pcm: golden.clip.samples.clone(),
+        sample_rate: golden.clip.rate,
+        text: None,
+    };
+    let mut failures = Vec::new();
+    let mut on_cpu = std::collections::HashMap::<u64, inference_tensor::Tensor>::new();
+    for device in devices() {
+        let mut check = |what: String, off: f32, tol: f32| {
+            eprintln!("{device:?}: {what} off by {off}");
+            if off > tol {
+                failures.push(format!("{device:?}: {what} off by {off}"));
+            }
+        };
+        for t3 in [ENGLISH_T3, MULTILINGUAL_T3] {
+            let model = Chatterbox::load(&files(&root, t3, perth.clone()), DType::F32, &device)?;
+            let heard = &golden.clip.heard;
+            let clip = model.voice(Some(&reference))?;
+            let prompt = tokens_off_by(&clip.prompt, &heard.prompt);
+            check("the clip's prompt".into(), prompt, CODES_TOL);
+            let tokens = tokens_off_by(&clip.tokens, &heard.tokens);
+            check("the clip's tokens".into(), tokens, CODES_TOL);
+            for (what, ours, stride, expected) in [
+                ("speaker", &clip.speaker, 1, &heard.speaker),
+                ("x-vector", &clip.xvector, 1, &heard.xvector),
+                ("mels", &clip.mel, heard.stride, &heard.mel),
+            ] {
+                let off = samples_off_by(&values(ours)?, stride, expected)?;
+                check(format!("the clip's {what}"), off, SAMPLES_TOL);
+            }
+            let said = golden.said.iter();
+            for said in said.filter(|said| said.language.is_some() == model.multilingual()) {
+                let of = |what: &str| format!("{what} of {:.20}", said.text);
+                let sampling = said.sampling();
+                let voice = model.voice(said.clip.then_some(&reference))?;
+                let ids = model.text_ids(&said.text, said.language.as_deref())?;
+                let prompt = model.t3().prompt(&ids, &voice, &sampling)?;
+                let (_, before) = said.tokens.split_last().expect("some tokens");
+                let read = model.t3().read(&prompt, before, sampling.cfg_weight)?;
+                let mut off = 0f32;
+                for (ours, expected) in read.iter().zip(&said.logits) {
+                    off = off.max(samples_off_by(ours, KEPT_LOGITS, expected)?);
+                }
+                check(of("logits"), off, LOGITS_TOL);
+                let (mut tokens, _) = model.t3().say(prompt, &sampling, 0)?;
+                let mut expected = said.tokens.clone();
+                for tokens in [&mut tokens, &mut expected] {
+                    tokens.retain(|&token| token < SPEECH_TOKENS);
+                }
+                let off = tokens_off_by(&tokens, &expected);
+                // one near tie on another device changes all after it
+                check(
+                    of("tokens"),
+                    off,
+                    if device.is_cpu() { 0.0 } else { f32::MAX },
+                );
+                let mut noise = draws(said.seed);
+                let mels = model
+                    .flow()
+                    .mels(&expected, &voice, sampling.steps, &mut noise)?;
+                let off = samples_off_by(&values(&mels)?, said.stride, &said.mels)?;
+                check(of("mels"), off, SAMPLES_TOL);
+                // the phase of the harmonics sums the pitch, and with it any difference of the mels
+                let mels = match on_cpu.get(&said.seed) {
+                    Some(mels) => mels.to_device(&device)?,
+                    None => mels,
+                };
+                let samples = model.samples(&mels, &mut noise)?;
+                on_cpu.insert(said.seed, mels);
+                let off = samples_off_by(&samples, said.stride, &said.samples)?;
+                check(of("samples"), off, SAMPLES_TOL);
+                let mut marked = model.watermark().apply(&samples, 24_000)?;
+                // the authors' code loses what its last frame does not fill
+                marked.truncate((said.marked.len() - 1) * said.stride + 1);
+                let off = samples_off_by(&marked, said.stride, &said.marked)?;
+                check(of("the mark"), off, SAMPLES_TOL);
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct OuteTtsGolden {
+    said: Vec<outetts_tiny::Said>,
+}
+
+#[test]
+fn outetts_speaks_as_its_code() -> anyhow::Result<()> {
+    // the default f16 cache rounds, and each token is fed back
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Ok(root) = std::env::var(OUTETTS_ENV) else {
+        eprintln!("skipping: {OUTETTS_ENV} is not set");
+        return Ok(());
+    };
+    let root = Path::new(&root);
+    let codec = root.join("interface/decoder/decoder_model.pt");
+    let mut failures = Vec::new();
+    for name in ["OuteTTS-0.2-500M", "OuteTTS-0.3-500M"] {
+        let dir = root.join(name);
+        let golden: OuteTtsGolden =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(GOLDENS))?)?;
+        for device in devices() {
+            let model = OuteTts::load(&dir, &codec, DType::F32, &device)?;
+            let mut check = |what: String, off: f32, tol: f32| {
+                eprintln!("{name}, {device:?}: {what} off by {off}");
+                if off > tol {
+                    failures.push(format!("{name}, {device:?}: {what} off by {off}"));
+                }
+            };
+            for said in &golden.said {
+                let options = in_voice(&said.voice);
+                let voice = model.voice(&options)?;
+                let mut codes = Vec::new();
+                for part in &said.parts {
+                    let prompt = model.prompt(&part.text, voice)?;
+                    assert_eq!(prompt, part.prompt, "{name}: {}", part.text);
+                    let opening = &part.tokens[..part.tokens.len().min(OUTETTS_OPENING)];
+                    let logits = model.read(&prompt, opening)?;
+                    let mut off = 0f32;
+                    for (ours, expected) in logits.iter().zip(&part.logits) {
+                        off = off.max(samples_off_by(ours, OUTETTS_KEPT_LOGITS, expected)?);
+                    }
+                    check(format!("logits of {:.20}", part.text), off, LOGITS_TOL);
+                    let sampling = greedy(part.tokens.len() + 1);
+                    let (tokens, _) = model.say(&prompt, &sampling, 0)?;
+                    let same = tokens.iter().zip(&part.tokens);
+                    let same = same.take_while(|(ours, expected)| ours == expected).count();
+                    if same < part.tokens.len() || same < tokens.len() {
+                        let (Some(&ours), Some(&expected)) =
+                            (tokens.get(same), part.tokens.get(same))
+                        else {
+                            anyhow::bail!("{name}: {:.20} ended after {same} tokens", part.text);
+                        };
+                        let before = &part.tokens[..same];
+                        let logits = model.read(&prompt, before)?.pop().expect("logits");
+                        let score = |token: u32| {
+                            let logit = logits[token as usize];
+                            match prompt.contains(&token) || before.contains(&token) {
+                                true if logit < 0.0 => logit * sampling.repetition_penalty,
+                                true => logit / sampling.repetition_penalty,
+                                false => logit,
+                            }
+                        };
+                        let largest = logits.iter().fold(0f32, |most, l| most.max(l.abs()));
+                        let tie = (score(ours) - score(expected)).abs() / largest;
+                        // one near tie on another device changes all after it
+                        let tol = if device.is_cpu() { 0.0 } else { NEAR_TIE };
+                        let what = format!("token {same} of {:.20}, by its score,", part.text);
+                        check(what, tie, tol);
+                    }
+                    codes.extend(model.codes(&part.tokens));
+                }
+                let samples = model.codec().decode(&codes)?;
+                let off = samples_off_by(&samples, said.stride, &said.samples)?;
+                check(format!("samples of {:.20}", said.text), off, SAMPLES_TOL);
             }
         }
     }

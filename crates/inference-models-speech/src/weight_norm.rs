@@ -7,8 +7,15 @@ use inference_tensor::{Result, Tensor};
 
 // https://pytorch.org/docs/stable/generated/torch.nn.utils.weight_norm.html, dim 0: one norm per leading channel
 fn folded(vb: &VarBuilder, lead: usize, rest: (usize, usize)) -> Result<Tensor> {
-    let g = vb.get((lead, 1, 1), "weight_g")?;
-    let v = vb.get((lead, rest.0, rest.1), "weight_v")?;
+    // torch's older names, and those of `torch.nn.utils.parametrizations`
+    let parametrized = vb.pp("parametrizations").pp("weight");
+    let (vb, g, v) = if vb.contains_tensor("weight_g") {
+        (vb, "weight_g", "weight_v")
+    } else {
+        (&parametrized, "original0", "original1")
+    };
+    let g = vb.get((lead, 1, 1), g)?;
+    let v = vb.get((lead, rest.0, rest.1), v)?;
     let norm = v.sqr()?.sum_keepdim((1, 2))?.sqrt()?;
     v.broadcast_mul(&g)?.broadcast_div(&norm)
 }

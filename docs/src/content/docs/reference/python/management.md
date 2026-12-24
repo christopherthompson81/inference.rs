@@ -921,6 +921,7 @@ Speech sampling for every generation of the loaded model; an unset field keeps t
 | Field | Type | Default |
 | --- | --- | --- |
 | `cfg_scale` | `float \| None` | optional |
+| `exaggeration` | `float \| None` | optional |
 | `max_tokens` | `int \| None` | optional |
 | `speed` | `float \| None` | optional |
 | `steps` | `int \| None` | optional |

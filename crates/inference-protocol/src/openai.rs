@@ -2228,11 +2228,12 @@ pub struct SpeechGenerationRequest {
     /// Other models ignore it.
     #[serde(default)]
     pub instructions: Option<String>,
-    /// The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice). Unset, the model picks it.
+    /// The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS).
+    /// Unset, the model picks it.
     #[serde(default)]
     pub language: Option<String>,
     /// A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,
-    /// OmniVoice).
+    /// OmniVoice, Chatterbox).
     #[serde(default)]
     pub reference_audio: Option<String>,
     /// What `reference_audio` says. With it the model continues the clip, which copies the voice most closely;

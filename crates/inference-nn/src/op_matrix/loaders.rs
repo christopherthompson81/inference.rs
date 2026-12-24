@@ -849,7 +849,7 @@ fn pth_cases() -> Vec<Case> {
     let file = Arc::new(NamedTempFile::new().expect("temp pth file"));
     {
         let out = std::fs::File::create(file.path()).expect("create pth file");
-        inference_tensor::pickle::write_pth(out, &[("weight", &raw)]).expect("write pth");
+        inference_tensor::pickle::write_pth(out, None, &[("weight", &raw)]).expect("write pth");
     }
     let loaded: Cache<DeviceKey, Tensor> = new_cache();
     ROWS.into_iter()

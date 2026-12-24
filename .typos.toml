@@ -4,6 +4,8 @@ extend-exclude = [
     "calibration_data/",
     # ISO 639 codes and language names
     "crates/inference-models-speech/src/omnivoice/languages.tsv",
+    # words of several languages with their audio tokens
+    "crates/inference-models-speech/src/outetts/voices/",
     "**/third_party/",
     # FlashAttention-3 sources copied unchanged (see crates/inference-flash-attn-v3/third_party/README.md)
     "crates/inference-flash-attn-v3/hkernel/",

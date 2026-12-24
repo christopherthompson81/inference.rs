@@ -989,6 +989,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `SpeechLoaderType.POCKET_TTS` | `'pocket_tts'` |
 | `SpeechLoaderType.OMNIVOICE` | `'omnivoice'` |
 | `SpeechLoaderType.CHATTERBOX` | `'chatterbox'` |
+| `SpeechLoaderType.OUTETTS` | `'outetts'` |
 | `SpeechLoaderType.LFM2_AUDIO` | `'lfm2_audio'` |
 
 

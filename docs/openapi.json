@@ -16300,7 +16300,7 @@
               "string",
               "null"
             ],
-            "description": "The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice). Unset, the model picks it."
+            "description": "The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS).\nUnset, the model picks it."
           },
           "model": {
             "type": "string",
@@ -16319,7 +16319,7 @@
               "string",
               "null"
             ],
-            "description": "A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,\nOmniVoice)."
+            "description": "A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,\nOmniVoice, Chatterbox)."
           },
           "reference_text": {
             "type": [
@@ -16375,12 +16375,20 @@
             "format": "float",
             "description": "Classifier-free guidance strength."
           },
+          "exaggeration": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "How expressive Chatterbox is, 0.5 being its own default and 1.0 dramatic."
+          },
           "max_tokens": {
             "type": [
               "integer",
               "null"
             ],
-            "description": "Dia's audio tokens, or Qwen3-TTS's and LFM2-Audio's 80 ms frames.",
+            "description": "Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, or Qwen3-TTS's and LFM2-Audio's 80 ms frames.",
             "minimum": 0
           },
           "speed": {
@@ -16396,7 +16404,7 @@
               "integer",
               "null"
             ],
-            "description": "OmniVoice's passes over the utterance, or Pocket TTS's steps for a frame.",
+            "description": "OmniVoice's passes over the utterance, Pocket TTS's steps for a frame, or Chatterbox's for the mels.",
             "minimum": 0
           },
           "temperature": {
@@ -16432,6 +16440,7 @@
           "pocket_tts",
           "omnivoice",
           "chatterbox",
+          "outetts",
           "lfm2_audio"
         ]
       },

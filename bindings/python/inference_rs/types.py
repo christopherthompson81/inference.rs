@@ -502,6 +502,7 @@ class SpeechLoaderType(str, Enum):
     POCKET_TTS = "pocket_tts"
     OMNIVOICE = "omnivoice"
     CHATTERBOX = "chatterbox"
+    OUTETTS = "outetts"
     LFM2_AUDIO = "lfm2_audio"
 
 
@@ -3589,6 +3590,7 @@ class SpeechGenerationSpec:
     """Speech sampling for every generation of the loaded model; an unset field keeps the architecture's default."""
 
     cfg_scale: float | None = None
+    exaggeration: float | None = None
     max_tokens: int | None = None
     speed: float | None = None
     steps: int | None = None

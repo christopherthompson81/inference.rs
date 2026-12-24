@@ -982,7 +982,7 @@ impl PthTensors {
 }
 
 // the pickle `torch.save` writes for a dict of tensors, each `_rebuild_tensor_v2` over its own storage
-fn state_dict_pickle(tensors: &[(&str, Vec<usize>)]) -> Vec<u8> {
+fn state_dict_pickle(under: Option<&str>, tensors: &[(&str, Vec<usize>)]) -> Vec<u8> {
     fn unicode(out: &mut Vec<u8>, s: &str) {
         out.push(OpCode::BinUnicode as u8);
         out.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -1003,12 +1003,13 @@ fn state_dict_pickle(tensors: &[(&str, Vec<usize>)]) -> Vec<u8> {
         }
         out.push(OpCode::Tuple as u8);
     }
-    let mut out = vec![
-        OpCode::Proto as u8,
-        2,
-        OpCode::EmptyDict as u8,
-        OpCode::Mark as u8,
-    ];
+    let dict = [OpCode::EmptyDict as u8, OpCode::Mark as u8];
+    let mut out = vec![OpCode::Proto as u8, 2];
+    if let Some(under) = under {
+        out.extend(dict);
+        unicode(&mut out, under);
+    }
+    out.extend(dict);
     for (key, (name, dims)) in tensors.iter().enumerate() {
         let numel = dims.iter().product::<usize>();
         let mut stride = vec![1; dims.len()];
@@ -1037,13 +1038,18 @@ fn state_dict_pickle(tensors: &[(&str, Vec<usize>)]) -> Vec<u8> {
         out.push(OpCode::Reduce as u8);
     }
     out.push(OpCode::SetItems as u8);
+    if under.is_some() {
+        out.push(OpCode::SetItems as u8);
+    }
     out.push(OpCode::Stop as u8);
     out
 }
 
-/// Writes `tensors` as a state dict in the layout `torch.save` uses, each as F32, for `PthTensors` to read.
+/// Writes `tensors` as a state dict, itself the entry `under` of a dict when that is given, in the layout `torch.save`
+/// uses, each as F32, for `PthTensors` to read.
 pub fn write_pth<W: std::io::Write + std::io::Seek>(
     out: W,
+    under: Option<&str>,
     tensors: &[(&str, &Tensor)],
 ) -> Result<()> {
     use std::io::Write;
@@ -1055,7 +1061,7 @@ pub fn write_pth<W: std::io::Write + std::io::Seek>(
     let options =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     zip.start_file("archive/data.pkl", options)?;
-    zip.write_all(&state_dict_pickle(&shapes))?;
+    zip.write_all(&state_dict_pickle(under, &shapes))?;
     for (key, (_, t)) in tensors.iter().enumerate() {
         zip.start_file(format!("archive/data/{key}"), options)?;
         let values = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
@@ -1108,6 +1114,7 @@ mod tests {
         let b = crate::Tensor::new(&[0.25f32], &crate::Device::Cpu)?;
         super::write_pth(
             std::fs::File::create(&path)?,
+            None,
             &[("layer.weight", &w), ("layer.bias", &b)],
         )?;
         let tensors = PthTensors::new(&path, None)?;
