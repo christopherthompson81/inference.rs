@@ -4909,6 +4909,18 @@
             "description": "Drop tokens below this fraction of the top token's probability.",
             "example": null
           },
+          "mm_processor_kwargs": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "vLLM-style media options: `use_audio_in_video` lets a model that hears take each video's own sound with its frames.",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            },
+            "example": null
+          },
           "model": {
             "type": "string",
             "description": "Model ID; \"default\" targets the only loaded model.",
