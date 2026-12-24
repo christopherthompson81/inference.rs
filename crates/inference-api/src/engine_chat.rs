@@ -685,7 +685,7 @@ async fn parse_request_inner(
                 for url_unparsed in video_urls {
                     let video = parse_video_url(
                         &url_unparsed,
-                        Some(video_sampling.unwrap_or_default()),
+                        video_sampling.unwrap_or_default(),
                         use_audio_in_video,
                         &media,
                     )

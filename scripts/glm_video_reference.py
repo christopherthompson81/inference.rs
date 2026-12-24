@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Regenerates tests/fixtures/glm_video.json of inference-models-deepseek: the frames GLM's published processors take from
+"""Regenerates tests/fixtures/glm_video.json of inference-models-deepseek: the frames the published processors of GLM and
+Kimi-K2.5 take from
 videos of several lengths and rates, and the patch grids they cut them into, beside the settings those come from.
 
-usage: glm_video_reference.py CONFIGS [--remote GLM_5V]
+usage: glm_video_reference.py CONFIGS --glm-5v DIR --kimi DIR
 
-CONFIGS holds a directory with the processor config files per model, as published; GLM_5V is the directory of
-baseten/GLM-5.2-Vision-FP8, whose processor is code of its own.
+CONFIGS holds a directory with the processor config files per model, as published. The other two hold the *.py and
+preprocessor_config.json of baseten/GLM-5.2-Vision-FP8 and moonshotai/Kimi-K2.5, whose processors are code of their own.
 """
 
 import argparse
 import importlib.util
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -35,7 +37,7 @@ SIZES = [(2, 240, 320), (6, 480, 640), (16, 1080, 1920), (64, 720, 1280), (600, 
 
 def remote_module(directory, name):
     """A module of the published code, which imports its neighbours by relative name."""
-    package = "glm5v_remote"
+    package = "remote_" + re.sub(r"\W", "_", directory.name)
     if package not in sys.modules:
         sys.modules[package] = types.ModuleType(package)
         sys.modules[package].__path__ = [str(directory)]
@@ -98,9 +100,12 @@ def reference(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("configs", type=Path)
-    parser.add_argument("--remote", type=Path, required=True)
+    parser.add_argument("--glm-5v", type=Path, required=True)
+    parser.add_argument("--kimi", type=Path, required=True)
+    parser.add_argument("--remote-only", action="store_true", help="keep the other models' answers")
     args = parser.parse_args()
-    golden = {model: reference(args.configs / model) for model in MODELS} | {"GLM-5V": moonvit(args.remote)}
+    golden = json.loads(OUT.read_text()) if args.remote_only else {m: reference(args.configs / m) for m in MODELS}
+    golden |= {"GLM-5V": moonvit(args.glm_5v), "Kimi-K2.5": moonvit(args.kimi)}
     for model, answers in golden.items():
         print(model, [len(sample["indices"]) for sample in answers["samples"]], [g["grid"] for g in answers["grids"]])
     OUT.parent.mkdir(parents=True, exist_ok=True)

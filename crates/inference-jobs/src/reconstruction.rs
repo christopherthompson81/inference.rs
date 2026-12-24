@@ -97,8 +97,7 @@ pub async fn reconstruct_on(
         ]);
         let first = format!("{}0", inference_api::media_source::ATTACHMENT_PREFIX);
         let decoded =
-            inference_api::video::parse_video_url(&first, Some(sampling), false, &attachments)
-                .await?;
+            inference_api::video::parse_video_url(&first, sampling, false, &attachments).await?;
         let source = VideoSource {
             path: path.to_string(),
             native_fps: decoded.fps,

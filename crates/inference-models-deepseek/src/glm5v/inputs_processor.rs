@@ -11,7 +11,7 @@ use crate::device_map::DeviceMapper;
 use crate::kimi_vl::config::KimiVlVariant;
 use crate::kimi_vl::preprocess::{
     DEFAULT_MEAN, DEFAULT_STD, KIMI_K25_IN_PATCH_LIMIT, MoonVitPreprocessParams, preprocess_image,
-    preprocess_video_chunk,
+    preprocess_video_chunk, video_sampling,
 };
 use crate::media_inputs::{
     preprocessor_config::PreProcessorConfig,
@@ -34,11 +34,8 @@ const FALLBACK_VIDEO_PLACEHOLDER: &str = "<|kimi_k25_video_placeholder|>";
 const LABEL: &str = "GLM-5V";
 /// As many as an image's, where Kimi-K2.5 gives a frame a quarter of them.
 pub(crate) const VIDEO_FRAME_PATCH_LIMIT: usize = KIMI_K25_IN_PATCH_LIMIT;
-/// The published rate; a video past half an hour or so is spread over as many frames.
-pub const SAMPLING: VideoFrameSampling = VideoFrameSampling::Ends {
-    fps: 2.0,
-    max_frames: 4096,
-};
+const CONTEXT: u64 = 1 << 20;
+pub const SAMPLING: VideoFrameSampling = video_sampling(CONTEXT);
 
 pub struct Glm5vInputsProcessor {
     config: Config,

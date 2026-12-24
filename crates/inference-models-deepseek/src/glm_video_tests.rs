@@ -1,4 +1,4 @@
-//! The frames and patch grids GLM's published processors make of a video, as `scripts/glm_video_reference.py` wrote them.
+//! The frames and patch grids the published processors of GLM and Kimi-K2.5 make of a video, as `scripts/glm_video_reference.py` wrote them.
 
 use inference_nn::loaders::MultimodalModelLoader;
 use serde_json::{Value, json};
@@ -8,14 +8,18 @@ use crate::glm4v::inputs_processor::{
     uses_seconds_timestamps,
 };
 use crate::glm5_next_vl::inputs_processor::video_size;
-use crate::kimi_vl::{config::KimiVlVariant, preprocess::target_dimensions};
-use crate::loaders::{Glm4vLoader, Glm4vMoeLoader, Glm5NextVlLoader, Glm5vLoader};
+use crate::kimi_vl::{
+    config::KimiVlVariant,
+    preprocess::{KIMI_K25_VIDEO_FRAME_PATCH_LIMIT, target_dimensions},
+};
+use crate::loaders::{Glm4vLoader, Glm4vMoeLoader, Glm5NextVlLoader, Glm5vLoader, KimiK25Loader};
 use crate::media_inputs::{preprocessor_config::PreProcessorConfig, video::VideoFrameSampling};
 
 const GOLDEN: &str = include_str!("../tests/fixtures/glm_video.json");
 const PATCH: usize = 14;
 const MERGE: usize = 2;
 const TEMPORAL: usize = 2;
+const RGB: u64 = 3;
 const PREPROCESSOR: &str = "preprocessor_config.json";
 const VIDEO_PREPROCESSOR: &str = "video_preprocessor_config.json";
 const PROCESSOR: &str = "processor_config.json";
@@ -94,6 +98,18 @@ fn videos_are_sampled_and_sized_as_published() {
             _ => Glm4vLoader.video_frame_sampling("{}", &config),
         };
         samples_as_published(name, sampling, &golden[name]);
+        // frames scaled down to what a video may take are still as large as the processor makes them
+        let kept = config
+            .video
+            .as_deref()
+            .unwrap_or(&config)
+            .size
+            .as_ref()
+            .unwrap();
+        assert!(
+            sampling.decoded_bytes() / RGB >= u64::from(kept["longest_edge"]),
+            "{name}"
+        );
         assert_eq!(
             uses_seconds_timestamps(&config, false),
             !matches!(name, "GLM-4.1V-9B-Thinking" | "GLM-4.5V"),
@@ -129,19 +145,32 @@ fn videos_are_sampled_and_sized_as_published() {
     let sampling = Glm5NextVlLoader.video_frame_sampling("{}", &config);
     samples_as_published(name, sampling, &golden[name]);
     let video = config.video.unwrap();
+    let kept = video.max_image_tokens.unwrap() * TEMPORAL * (PATCH * MERGE).pow(2);
+    assert!(sampling.decoded_bytes() / RGB >= kept as u64);
     let factors = (TEMPORAL, PATCH * MERGE);
     let size = |frames, size| video_size(&video, frames, size, factors).unwrap();
     sizes_as_published(name, size, &golden[name]);
 
-    let name = "GLM-5V";
-    let sampling = Glm5vLoader.video_frame_sampling("{}", &PreProcessorConfig::default());
-    samples_as_published(name, sampling, &golden[name]);
-    let size = |_, (height, width)| {
-        let limit = crate::glm5v::inputs_processor::VIDEO_FRAME_PATCH_LIMIT;
-        let merge = (MERGE, MERGE);
-        target_dimensions(width, height, PATCH, merge, limit, KimiVlVariant::KimiK25).1
-    };
-    sizes_as_published(name, size, &golden[name]);
+    let none = PreProcessorConfig::default();
+    for (name, sampling, limit) in [
+        (
+            "GLM-5V",
+            Glm5vLoader.video_frame_sampling("{}", &none),
+            crate::glm5v::inputs_processor::VIDEO_FRAME_PATCH_LIMIT,
+        ),
+        (
+            "Kimi-K2.5",
+            KimiK25Loader.video_frame_sampling("{}", &none),
+            KIMI_K25_VIDEO_FRAME_PATCH_LIMIT,
+        ),
+    ] {
+        samples_as_published(name, sampling, &golden[name]);
+        let size = |_, (height, width)| {
+            let merge = (MERGE, MERGE);
+            target_dimensions(width, height, PATCH, merge, limit, KimiVlVariant::KimiK25).1
+        };
+        sizes_as_published(name, size, &golden[name]);
+    }
 }
 
 #[test]

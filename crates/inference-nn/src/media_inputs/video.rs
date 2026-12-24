@@ -3,6 +3,9 @@ use inference_audio::AudioInput;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+// more pixels than any processor that limits a whole video keeps of one
+const MAX_DECODED_VIDEO_BYTES: u64 = 2 << 30;
+
 // a video whose rate is not known
 const DEFAULT_FPS: f64 = 24.0;
 
@@ -29,8 +32,13 @@ pub enum VideoFrameSampling {
         rates: &'static [(f64, f64)],
         max_frames: usize,
     },
-    /// Evenly from the first frame to the last, as many as a target rate gives (MoonViT's processors).
-    Ends { fps: f64, max_frames: usize },
+    /// Evenly from the first frame to the last, as many as a target rate gives (MoonViT's processors), decoded into at
+    /// most `bytes`.
+    Ends {
+        fps: f64,
+        max_frames: usize,
+        bytes: u64,
+    },
 }
 
 impl Default for VideoFrameSampling {
@@ -55,6 +63,14 @@ fn linspace(start: f64, stop: f64, count: usize) -> impl Iterator<Item = f64> {
     clippy::cast_sign_loss
 )]
 impl VideoFrameSampling {
+    /// The most bytes a video's decoded frames may hold; a video past it is scaled down to fit.
+    pub fn decoded_bytes(&self) -> u64 {
+        match *self {
+            Self::Ends { bytes, .. } => bytes,
+            _ => MAX_DECODED_VIDEO_BYTES,
+        }
+    }
+
     /// The ascending frames to take from a video with the given native frame count and rate.
     pub fn frame_indices(&self, total_frames: usize, native_fps: f64) -> Vec<usize> {
         let Some(last) = total_frames.checked_sub(1) else {
@@ -120,7 +136,9 @@ impl VideoFrameSampling {
                     _ => spread(0, last),
                 }
             }
-            Self::Ends { fps, max_frames } => {
+            Self::Ends {
+                fps, max_frames, ..
+            } => {
                 let count = total_frames as f64 * fps.min(native_fps) / native_fps;
                 let count = (count.round_ties_even() as usize).clamp(1, max_frames);
                 linspace(0.0, last as f64, count)

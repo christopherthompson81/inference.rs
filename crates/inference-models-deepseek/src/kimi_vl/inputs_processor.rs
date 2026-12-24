@@ -8,6 +8,7 @@ use inference_tensor::{Device, Result};
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
+use crate::media_inputs::video::VideoFrameSampling;
 use crate::media_inputs::{
     preprocessor_config::PreProcessorConfig,
     processor::{InputProcessorOutput, InputsHost, MediaSequence, MultimodalInputsProcessor},
@@ -24,11 +25,14 @@ use super::config::{Config, KimiVlVariant};
 use super::preprocess::{
     DEFAULT_MEAN, DEFAULT_STD, KIMI_K25_IN_PATCH_LIMIT, KIMI_K25_VIDEO_FRAME_PATCH_LIMIT,
     KIMI_VL_IN_TOKEN_LIMIT, MoonVitPreprocessParams, preprocess_image, preprocess_video_chunk,
+    video_sampling,
 };
 
 pub const MEDIA_PAD_TOKEN: &str = "<|media_pad|>";
 pub const DEFAULT_VIDEO_PLACEHOLDER: &str = "<|kimi_k25_video_placeholder|>";
 const LABEL: &str = "Kimi-VL";
+const CONTEXT: u64 = 1 << 18;
+pub const SAMPLING: VideoFrameSampling = video_sampling(CONTEXT);
 
 pub struct KimiVlInputsProcessor {
     config: Config,

@@ -65,6 +65,11 @@ use tracing::{debug, info, warn};
 const STREAM_TWIN_ENV: &str = "INFERENCE_STREAM_TWIN";
 // overlays (comma-separated) a streamed scoring run scores beside the model, each over it as its own variant
 const STREAM_CANDIDATES_ENV: &str = "INFERENCE_STREAM_CANDIDATES";
+const PROJECTOR_TYPE_KEYS: [&str; 3] = [
+    "clip.projector_type",
+    "clip.vision.projector_type",
+    "clip.audio.projector_type",
+];
 const GGUF_LAYER_PREFIX: &str = "blk.";
 const GGUF_EMBEDDING: &str = "token_embd.weight";
 const GGUF_HEAD: &str = "output.weight";
@@ -2125,12 +2130,6 @@ impl Loader for GGUFLoader {
 }
 
 // a text GGUF beside a projector whose metadata spells out the whole config needs no base repository
-const PROJECTOR_TYPE_KEYS: [&str; 3] = [
-    "clip.projector_type",
-    "clip.vision.projector_type",
-    "clip.audio.projector_type",
-];
-
 fn describes_own_config(
     model: &inference_quant::GgufArchive,
     projectors: &[inference_quant::GgufArchive],
