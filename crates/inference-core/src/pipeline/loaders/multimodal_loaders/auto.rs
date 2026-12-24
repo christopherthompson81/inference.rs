@@ -234,10 +234,8 @@ impl DeviceMappedModelLoader for AutoMultimodalLoader {
     fn residual_activations(&self, config: &str) -> bool {
         Self::get_loader(config).is_ok_and(|loader| loader.residual_activations(config))
     }
-    fn offload_cache_type(&self, config: &str) -> crate::PagedCacheType {
-        Self::get_loader(config).map_or(crate::PagedCacheType::Auto, |loader| {
-            loader.offload_cache_type(config)
-        })
+    fn quantizes_cache_on_offload(&self, config: &str) -> bool {
+        Self::get_loader(config).is_ok_and(|loader| loader.quantizes_cache_on_offload(config))
     }
     fn layer_sizes_in_bytes(
         &self,

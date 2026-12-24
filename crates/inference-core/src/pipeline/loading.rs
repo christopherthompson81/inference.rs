@@ -542,6 +542,11 @@ const VULKAN_HOST_MAPPING_BYTES_PER_GIB: usize = 1 << 20;
 // Layers whose uncached experts a long prompt holds staged on a Vulkan device at once: the computing one's, and the next
 // one's copying in beside it
 const VULKAN_STAGED_LAYERS: usize = 2;
+// What a load takes beside its weights (kernel modules, the allocator's rounding), which a cache sized to a context does
+// not give back: 70 MB measured on Qwen3-Omni (omni_video_repair investigation), about 100 on other models
+const OFFLOAD_LOAD_OVERHEAD_BYTES: usize = 128 << 20;
+// 8-bit K and V move a model's output no more than a change of its cached experts does; fewer bits move most models'
+const OFFLOAD_CACHE_TYPE: crate::PagedCacheType = crate::PagedCacheType::Quant { k: 8, v: 8 };
 // the untied output head as the weight sources name it (GGUF `output.weight`, an HF `lm_head`)
 const UNTIED_HEAD_TENSOR: &str = "lm_head.weight";
 
@@ -661,10 +666,12 @@ impl ExpertCachePlan<'_> {
             ),
         };
         let offloaded = match slots {
-            Some(slots) if primary.is_vulkan() => self.vulkan_offload_bytes(slots)?,
-            _ => 0,
+            Some(slots) if primary.is_vulkan() => Some(self.vulkan_offload_bytes(slots)?),
+            Some(_) => Some(0),
+            None => None,
         };
-        Ok(cap.checked_sub(sizes.total_model_size_in_bytes + reserved + cache + offloaded))
+        let taken = sizes.total_model_size_in_bytes + reserved + cache;
+        Ok(spare_beside(cap, taken, offloaded))
     }
 
     // What offloaded experts take of a Vulkan device beside their cache: the page tables mapping the host experts, and a
@@ -937,8 +944,15 @@ impl ExpertCachePlan<'_> {
     }
 }
 
-// The cache a requested one becomes: an `auto` cache of a model whose experts leave the GPU takes the type its loader
-// names, unless it cannot be quantized (an MLA latent cache, head dims the formats do not divide)
+// What a cap leaves beside `taken` and, when experts leave the GPU, what `offloaded` ones take of it and their load's
+// overhead; `None` when that does not fit
+fn spare_beside(cap: usize, taken: usize, offloaded: Option<usize>) -> Option<usize> {
+    let offload = offloaded.map_or(0, |bytes| bytes + OFFLOAD_LOAD_OVERHEAD_BYTES);
+    cap.checked_sub(taken + offload)
+}
+
+// The cache a requested one becomes: an `auto` cache of a model whose experts leave the GPU turns 8-bit, unless its
+// loader says otherwise or it cannot be quantized (an MLA latent cache, head dims the formats do not divide)
 fn offload_cache_type(
     cache: crate::PagedCacheType,
     experts_leave: bool,
@@ -948,12 +962,9 @@ fn offload_cache_type(
     if cache != crate::PagedCacheType::Auto || !experts_leave {
         return Ok(cache);
     }
-    let quantizable = crate::paged_attention::takes_quantized_cache(&*loader.model_config(config)?);
-    Ok(if quantizable {
-        loader.offload_cache_type(config)
-    } else {
-        cache
-    })
+    let quantizes = loader.quantizes_cache_on_offload(config)
+        && crate::paged_attention::takes_quantized_cache(&*loader.model_config(config)?);
+    Ok(if quantizes { OFFLOAD_CACHE_TYPE } else { cache })
 }
 
 // Whether the paged cache holds just the planned context, so the planner's slots take the rest: when it moves experts
@@ -2006,27 +2017,6 @@ pub(crate) fn load_model<L: BuildModel + ?Sized>(
 mod tests {
     use super::*;
 
-    // a Qwen3.5 MoE text model of `layers` layers and `experts` experts, with hyper-connections or without
-    #[cfg(feature = "models-qwen")]
-    fn hybrid_moe(layers: usize, experts: usize, hyper: bool) -> String {
-        let mut config = serde_json::json!({
-            "model_type": "qwen3_5_moe_text", "hidden_size": 2560, "num_hidden_layers": layers,
-            "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "vocab_size": 1024,
-            "num_experts": experts, "num_experts_per_tok": 8, "moe_intermediate_size": 640,
-            "shared_expert_intermediate_size": 640, "full_attention_interval": 4, "linear_conv_kernel_dim": 4,
-            "linear_key_head_dim": 128, "linear_num_key_heads": 16, "linear_num_value_heads": 48,
-            "linear_value_head_dim": 128, "max_position_embeddings": 262144, "rms_norm_eps": 1e-6,
-            "hidden_act": "silu", "tie_word_embeddings": false,
-            "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25,
-                "mrope_section": [11, 11, 10]}
-        });
-        if hyper {
-            config["hc_count"] = 4.into();
-            config["hc_lowrank"] = 320.into();
-        }
-        config.to_string()
-    }
-
     #[cfg(feature = "models-qwen")]
     fn dense_attention_moe(head_dim: usize) -> String {
         serde_json::json!({
@@ -2114,6 +2104,18 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn an_offload_plan_keeps_room_for_what_loading_takes_beside_the_weights() {
+        const MIB: usize = 1 << 20;
+        const CAP: usize = 19000 * MIB;
+        // a plan that left 6 MiB spare failed to load, 67 MiB short
+        assert_eq!(spare_beside(CAP, CAP - 6 * MIB, Some(0)), None);
+        assert!(spare_beside(CAP, CAP - 200 * MIB, Some(0)).is_some_and(|spare| spare >= 67 * MIB));
+        assert_eq!(spare_beside(CAP, CAP - 200 * MIB, Some(100 * MIB)), None);
+        // a resident model plans to the byte
+        assert_eq!(spare_beside(CAP, CAP - 6 * MIB, None), Some(6 * MIB));
+    }
+
     #[cfg(feature = "models-qwen")]
     #[test]
     fn a_context_sized_cache_shrinks_with_its_type() -> Result<()> {
@@ -2146,28 +2148,6 @@ mod tests {
         // a share of the GPU that was asked for stays that share
         let (_, after) = target(false)?;
         assert!(matches!(after, MemoryGpuConfig::Utilization(share) if share == 0.9));
-        Ok(())
-    }
-
-    #[cfg(feature = "models-qwen")]
-    #[test]
-    fn only_the_hybrid_measured_at_3_bits_takes_them() -> Result<()> {
-        use crate::PagedCacheType::{Auto, Quant};
-        let loader = inference_models_qwen::loaders::Qwen3_5MoeTextLoader;
-        for (layers, experts, hyper, bits) in [
-            (48, 512, true, 3),
-            // the 35B: a smaller sibling, and the generation before without hyper-connections
-            (40, 256, true, 8),
-            (40, 256, false, 8),
-            (48, 512, false, 8),
-        ] {
-            let config = hybrid_moe(layers, experts, hyper);
-            assert_eq!(
-                offload_cache_type(Auto, true, &loader, &config)?,
-                Quant { k: bits, v: bits },
-                "{layers} layers of {experts} experts, hyper-connections: {hyper}"
-            );
-        }
         Ok(())
     }
 

@@ -17,7 +17,6 @@ use inference_nn::media_inputs::{
 use inference_nn::model::{EmbeddingModel, MultimodalModel, NormalLoadingMetadata, NormalModel};
 use inference_nn::paged_attention::{
     AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
-    PagedCacheType,
 };
 use inference_nn::utils::varbuilder_utils::DeviceForLoadTensor;
 use inference_quant::ShardedVarBuilder;

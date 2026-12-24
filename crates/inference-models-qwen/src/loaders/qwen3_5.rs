@@ -276,20 +276,6 @@ pub(super) trait StackTower {
     }
 }
 
-// (layers, experts a layer) of Qwen3.8-Flash-Next: 3-bit K and V moved its decode perplexity by 0.7%, within the noise of
-// that measure (qwen4exp investigation Run 35); no other model of the stack has such a measurement
-const THREE_BIT_CACHE_SHAPE: (usize, usize) = (48, 512);
-
-/// What an `auto` cache becomes when `cfg`'s experts leave the GPU, `default` unless fewer bits were measured on it.
-pub(super) fn offload_cache_type(cfg: &TextConfig, default: PagedCacheType) -> PagedCacheType {
-    let shape = (cfg.num_hidden_layers, cfg.num_experts);
-    if cfg.hyper_connections().is_some() && shape == THREE_BIT_CACHE_SHAPE {
-        PagedCacheType::Quant { k: 3, v: 3 }
-    } else {
-        default
-    }
-}
-
 impl StackTower for Qwen3_5Config {
     fn weight_elems(&self) -> usize {
         self.vision_config.weight_elems()
@@ -340,11 +326,6 @@ macro_rules! qwen3_5_stack {
         }
 
         impl DeviceMappedModelLoader for $loader {
-            fn offload_cache_type(&self, config: &str) -> PagedCacheType {
-                let default = inference_nn::loaders::OFFLOAD_CACHE_TYPE;
-                ($parse)(config)
-                    .map_or(default, |cfg| offload_cache_type(&cfg.text_config, default))
-            }
             fn checkpoint_tensor_bytes(
                 &self,
                 config: &str,
