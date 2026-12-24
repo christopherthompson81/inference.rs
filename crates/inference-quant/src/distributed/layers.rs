@@ -146,7 +146,9 @@ fn shard(dim: usize, rank: usize, world_size: usize) -> Shard {
     }
 }
 
-fn load_weight_source_linear(vb: &ShardedVarBuilder) -> Result<Option<Arc<dyn QuantMethod>>> {
+pub(crate) fn load_weight_source_linear(
+    vb: &ShardedVarBuilder,
+) -> Result<Option<Arc<dyn QuantMethod>>> {
     load_weight_source_linear_shard(Shard::default(), vb)
 }
 
