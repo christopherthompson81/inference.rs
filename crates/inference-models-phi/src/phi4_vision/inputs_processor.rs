@@ -89,7 +89,7 @@ impl ImagePrompt for Phi4VisionImagePrompt {
             .reshape((grid.0 * grid.1, RGB * patch * patch))?;
         Ok(PreparedImage {
             pixels,
-            grid,
+            grid: grid.into(),
             tokens: vec![self.placeholder(); grid.0 * grid.1],
         })
     }

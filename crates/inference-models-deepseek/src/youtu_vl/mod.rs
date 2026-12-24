@@ -118,7 +118,7 @@ impl ImageTower for YoutuTower {
             .to_device(self.encoder.device())?
             .to_dtype(self.encoder.dtype())?;
         self.merger
-            .forward(&self.encoder.forward(&patches, image.grid)?)
+            .forward(&self.encoder.forward(&patches, image.grid.whole)?)
     }
 
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {

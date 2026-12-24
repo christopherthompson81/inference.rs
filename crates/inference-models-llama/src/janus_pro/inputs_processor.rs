@@ -87,7 +87,7 @@ impl ImagePrompt for JanusProImagePrompt {
         image::imageops::replace(&mut square, &resized, left.into(), top.into());
         Ok(PreparedImage {
             pixels: rgb_tensor(&square, config, &PIXELS)?,
-            grid: (self.patches_per_side, self.patches_per_side),
+            grid: (self.patches_per_side, self.patches_per_side).into(),
             tokens: self
                 .placeholder()
                 .run_between(self.patches_per_side.pow(2), [IMAGE_START, IMAGE_END]),

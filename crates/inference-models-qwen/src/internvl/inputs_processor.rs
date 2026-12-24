@@ -100,7 +100,7 @@ impl ImagePrompt for InternVlImagePrompt {
         let tokens = tiles.len() * self.tokens_per_tile;
         Ok(PreparedImage {
             pixels: Tensor::stack(&tiles, 0)?,
-            grid: (rows, cols),
+            grid: (rows, cols).into(),
             tokens: self
                 .image_token
                 .run_between(tokens, [IMAGE_START, IMAGE_END]),

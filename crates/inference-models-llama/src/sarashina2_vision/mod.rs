@@ -125,7 +125,8 @@ impl SarashinaTower {
 impl ImageTower for SarashinaTower {
     fn encode(&self, image: &PromptImage) -> Result<Tensor> {
         let side = |side| u32::try_from(side).map_err(inference_tensor::Error::wrap);
-        let grid = [1, side(image.grid.0)?, side(image.grid.1)?];
+        let (rows, columns) = image.grid.whole;
+        let grid = [1, side(rows)?, side(columns)?];
         let grid = Tensor::new(&[grid], &Device::Cpu)?;
         let features = self
             .encoder

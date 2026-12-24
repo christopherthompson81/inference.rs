@@ -54,7 +54,7 @@ impl ImageTower for Phi4VisionTower {
             .pixels
             .to_device(first.weight().device())?
             .unsqueeze(0)?;
-        let xs = self.tower.forward(&patches, None, &[image.grid])?;
+        let xs = self.tower.forward(&patches, None, &[image.grid.whole])?;
         second.forward(&first.forward(&xs)?.gelu_erf()?)?.squeeze(0)
     }
 

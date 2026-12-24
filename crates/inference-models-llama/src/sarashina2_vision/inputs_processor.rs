@@ -71,7 +71,7 @@ impl ImagePrompt for SarashinaImagePrompt {
             patchify_spatial_merge_tensor(&frames, height, width, patch, merge, &Device::Cpu)?;
         Ok(PreparedImage {
             pixels,
-            grid: (rows, columns),
+            grid: (rows, columns).into(),
             tokens: vec![self.placeholder(); rows * columns / merge.pow(2)],
         })
     }

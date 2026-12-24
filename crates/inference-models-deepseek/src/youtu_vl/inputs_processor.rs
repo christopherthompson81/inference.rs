@@ -88,7 +88,7 @@ impl ImagePrompt for YoutuImagePrompt {
             .reshape((grid.0 * grid.1, 3 * patch * patch))?;
         Ok(PreparedImage {
             pixels,
-            grid,
+            grid: grid.into(),
             tokens: vec![self.placeholder(); grid.0 * grid.1 / MERGE.pow(2)],
         })
     }

@@ -48,6 +48,9 @@ impl MediaSequence for Sequence {
     fn is_chunked_prefill_view(&self) -> bool {
         Sequence::is_chunked_prefill_view(self)
     }
+    fn whole_prompt_toks(&self) -> &[u32] {
+        Sequence::whole_toks(self)
+    }
     fn prompt_position_source_toks(&self) -> &[u32] {
         Sequence::prompt_position_source_toks(self)
     }
@@ -538,6 +541,10 @@ impl Processor for MediaProcessor {
 
     fn inputs_processor(&self) -> Arc<dyn InputsProcessor> {
         Arc::new(MediaInputsProcessor(self.inputs.clone()))
+    }
+
+    fn retain_prefix_cached_images(&self) -> bool {
+        self.inputs.retain_prefix_cached_images()
     }
 
     fn get_special_tokens(&self) -> &[&'static str] {

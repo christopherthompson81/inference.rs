@@ -69,7 +69,7 @@ impl ImagePrompt for LightOnOcrImagePrompt {
         }
         Ok(PreparedImage {
             pixels: rgb_pixels(image, (height, width), config, &PIXELS)?,
-            grid,
+            grid: grid.into(),
             tokens: vec![self.placeholder(); tokens],
         })
     }

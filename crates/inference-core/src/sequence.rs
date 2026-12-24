@@ -664,6 +664,10 @@ impl Sequence {
         &self.tokens
     }
 
+    pub(crate) fn whole_toks(&self) -> &[u32] {
+        &self.tokens
+    }
+
     pub fn is_chunked_prefill_view(&self) -> bool {
         self.prefill_prompt_toks.is_some() && !self.mm_features().is_empty()
     }
