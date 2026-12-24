@@ -1705,7 +1705,7 @@ class Phi4Vision(SmallVlm):
 
     # replaced in this order
     SPECIALS = {"<|endoftext|>": "<|im_sep|>", "<|begin|>": "<|endoftext|>", "<|end|>": "<|im_end|>",
-                "<|pad|>": "<|dummy_85|>", "<|user|>": "<|im_start|>", "<|observation|>": "<|dummy_84|>"}
+                "<|pad|>": "<|dummy_85|>", "<|user|>": "<|im_start|>", "<|observation|>": "<|dummy_83|>"}
     GGUF_PRE = "gpt-4o"
     WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, POSITIONS = 32, 2, 3, 48, 16, 256
     LEAST, MOST = 60, 90
@@ -1788,7 +1788,7 @@ class Phi4Vision(SmallVlm):
         self.model = self.modeling.Phi4ForCausalLMV.from_pretrained(self.out, torch_dtype=dtype, **kwargs)
         self.model.to(device=device, dtype=dtype).eval()
         self.tokenizer = AutoTokenizer.from_pretrained(self.out)
-        self.image_token = self.tokenizer.convert_tokens_to_ids("<|dummy_84|>")
+        self.image_token = self.tokenizer.convert_tokens_to_ids("<|dummy_83|>")
         settings = {k: v for k, v in self.read("preprocessor_config.json").items()
                     if k not in ("auto_map", "image_processor_type", "processor_class")}
         self.processor = processing.Phi4VisionRProcessor(

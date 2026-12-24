@@ -287,3 +287,55 @@ reference in f32 on the CPU, ours in bf16 on CUDA, from safetensors and from a b
 - Photos have no text, and both answer with nothing. Their first step's log-probabilities are within 0.251.
 - The chat without an image parts at token 15, a near tie.
 - The largest log-probability difference is 0.253 from safetensors, 0.304 from the GGUF pair.
+
+## Run 15 - 2026-12-24 01:21
+
+**Question**: how far is dots3-note from its published checkpoint?
+
+**Command**: our model read against the published config and tensor list of the 288B preview, and llama.cpp's converter and
+graph. Nothing was run.
+
+**Findings**, in the text model:
+- The gate is `g_proj` and the norm of the rotary keys `k_rope_only_layernorm`; ours looks for `o_gate_proj` and
+  `k_rope_layernorm`, so no published file loads.
+- The sliding layers' settings are `swa_*` and `sliding_window_size`; ours reads other names, so those layers would take the
+  full layers' geometry. Ours has no field for their own head sizes (192 + 64 of query, 128 of value, 64 heads).
+- `apply_mla_qkv_lora_rescale` multiplies the low-rank queries and keys by `sqrt(hidden size / rank)`. Ours does not.
+- The sparse attention's indexer has `wq_b` over the low-rank queries, `wk` with a LayerNorm, and `weights_proj`, with
+  rotary positions. Ours has two projections of its own, is off as `use_dsa` is not published, and stops at the prompt.
+- Experts run one token at a time, there is no paged attention, and a batch takes the first sequence's position.
+
+The encoders are missing: a vision tower of 42 layers of which 17 route among 4 to 64 experts, and an audio encoder of 32
+layers. So is the draft layer.
+
+**Implication**: this is a rewrite over the shared multi-head latent attention, plus two encoders, and belongs in a task of
+its own. The model is off the supported list until then.
+
+## Run 16 - 2026-12-24 02:08
+
+**Question**: does the published Phi-4-reasoning-vision-15B answer as its own code does?
+
+**Commands**: the reference in bf16 with its layers passed over the GPU one at a time, 24 tokens for each of the six chats
+(on the CPU in bf16 one image took over ten minutes). Ours, never at the same time: a Q8_0 GGUF pair split over GPU and CPU,
+the same cut to Q3_K_S and all on the GPU, and the safetensors quantized to Q8_0 on load, split over both.
+
+**Findings**:
+- The first image crashed the GPU with an illegal memory access. The placeholder for an image was `<|dummy_84|>`, which the
+  published tokenizer does not have: `<nothink>` took its place. It was added past the end of the vocabulary, and the
+  embedding was read outside its table. The placeholder is now `<|dummy_83|>`, and the tiny tokenizer has no 84 either. No
+  tiny test could show this, as its tokenizer had been written to hold the token.
+- An unquantized Phi-3 GGUF split over GPU and CPU failed at its first product. Replicated layers kept the model's dtype on
+  a CPU layer, which runs in F32. Fixed in the loader, with a test.
+- llama.cpp's converter writes the wrong `tokenizer.ggml.pre` (`granite-docling`) for this model under Transformers 5.19,
+  which reads the tokenizer as another class: 440 tokens for 431. Under 4.57 it writes `dbrx`.
+- From a GGUF each prompt is 3 tokens longer. A GGUF does not say that `<nothink>`, `<think>` and `</think>` take the space
+  before them. llama.cpp makes the same three more tokens.
+- Q3_K_S on the GPU describes every image correctly. Its answers part from bf16's at tokens 4, 24 (none), 5, 17, 15 and 1, and
+  log-probabilities are off by 1.35 to 3.17, as 3 bits would do.
+- Q8_0 from the safetensors, four chats: prompts of 431 / 726 / 662 / 1444 tokens, as the reference's. All tokens are the
+  same but for the last two of one answer. The largest log-probability differences are 0.189, 0.317, 0.259 and 0.385.
+- The Q8_0 GGUF pair, split, was stopped after 22 minutes with five of six chats answered: too slow to finish.
+- The Q3_K_S run took up to 11.1 GB of the GPU for some seconds, over the 10 GB meant for it.
+
+**Implication**: Phi-4-reasoning-vision goes on the supported list. Its answers begin with `<nothink>` or `<think>`, which the
+published code drops as special tokens.

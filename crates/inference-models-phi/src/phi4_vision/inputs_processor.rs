@@ -11,7 +11,7 @@ use crate::media_inputs::{
 use super::{MODEL, Phi4VisionConfig};
 
 /// A token no text uses: the published code splits a prompt where its images go and has no token for one.
-pub const IMAGE_TOKEN: &str = "<|dummy_84|>";
+pub const IMAGE_TOKEN: &str = "<|dummy_83|>";
 const RGB: usize = 3;
 const HALF: [f64; 3] = [0.5; 3];
 const PIXELS: PixelDefaults = PixelDefaults {
