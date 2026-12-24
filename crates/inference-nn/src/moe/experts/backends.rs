@@ -361,6 +361,11 @@ impl FastExpertsWeights {
                     expert0.pp(names.down),
                 )
             }
+            super::checkpoint::ExpertSourceLayout::Stacked => (
+                experts_vb.pp("gate_proj"),
+                experts_vb.pp("up_proj"),
+                experts_vb.pp("down_proj"),
+            ),
         };
 
         // When immediate ISQ is active, read on CPU to avoid creating large GPU buffers that
@@ -2441,8 +2446,9 @@ pub(super) fn moe_glu(act: Activation) -> Option<inference_quant::MoeGlu> {
             gate_cap: gate as f32,
             up_cap: up as f32,
         }),
-        Activation::ClampedSilu(limit) => Some(inference_quant::MoeGlu::ClampedSilu {
-            limit: limit as f32,
+        Activation::ClampedSilu(gate, up) => Some(inference_quant::MoeGlu::ClampedSilu {
+            gate_cap: gate as f32,
+            up_cap: up as f32,
         }),
         act => glu_activation(act).map(inference_quant::MoeGlu::Act),
     }

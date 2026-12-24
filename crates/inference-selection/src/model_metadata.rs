@@ -58,14 +58,7 @@ impl SupportedArch for NormalLoaderType {
     fn is_listed(&self) -> bool {
         !matches!(
             self,
-            Self::Mistral4
-                | Self::BailingMoeV3
-                | Self::Hy3
-                | Self::Hy4
-                | Self::Step3p5
-                | Self::MimoV2
-                | Self::Chameleon
-                | Self::Dots3Note
+            Self::Mistral4 | Self::BailingMoeV3 | Self::MimoV2 | Self::Chameleon | Self::Dots3Note
         )
     }
 
@@ -680,12 +673,7 @@ impl SupportedArch for MultimodalLoaderType {
     fn is_listed(&self) -> bool {
         !matches!(
             self,
-            Self::BailingMoeV3Vl
-                | Self::CogVlm
-                | Self::MuseSpark
-                | Self::Step3p7
-                | Self::MimoV2Mm
-                | Self::HunYuanVL
+            Self::BailingMoeV3Vl | Self::CogVlm | Self::MuseSpark | Self::MimoV2Mm
         )
     }
 
@@ -841,6 +829,11 @@ impl SupportedArch for MultimodalLoaderType {
                 families: &["Phi-4-multimodal"],
                 modalities: &[Text, Vision, Audio],
                 examples: &[ex!("microsoft/Phi-4-multimodal-instruct")],
+            },
+            Self::Step3Vl => ArchMetadata {
+                families: &["Step3-VL"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("stepfun-ai/Step3-VL-10B")],
             },
             Self::Phi4Vision => ArchMetadata {
                 families: &["Phi-4 Reasoning Vision"],

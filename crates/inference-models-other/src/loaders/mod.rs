@@ -35,6 +35,7 @@ mod gpt_oss;
 mod hunyuan_v1_dense;
 mod hunyuan_v1_moe;
 mod hunyuan_vl;
+mod hy3;
 mod jais;
 mod jais2;
 mod k2_horizon;
@@ -79,6 +80,7 @@ pub use gpt_oss::*;
 pub use hunyuan_v1_dense::*;
 pub use hunyuan_v1_moe::*;
 pub use hunyuan_vl::*;
+pub use hy3::*;
 pub use jais::*;
 pub use jais2::*;
 pub use k2_horizon::*;
@@ -122,6 +124,7 @@ inference_nn::boxed_loaders!(
     GptOssLoader,
     HunYuanDenseV1Loader,
     HunYuanMoEV1Loader,
+    Hy3Loader,
     Jais2Loader,
     JaisLoader,
     K2HorizonLoader,
@@ -150,6 +153,7 @@ inference_nn::boxed_loaders!(
     MimoV2MmLoader,
     MinimaxM3VlLoader,
     PaddleOcrVlLoader,
+    Step3VlLoader,
     Step3p7Loader,
 );
 inference_nn::boxed_loaders!(

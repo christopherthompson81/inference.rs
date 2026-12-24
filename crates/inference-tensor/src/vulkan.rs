@@ -1278,9 +1278,10 @@ pub enum GluAct {
         gate: f64,
         up: f64,
     },
-    /// `silu(min(a, limit)) * clamp(b, -limit, limit)`
+    /// `silu(min(a, gate)) * clamp(b, -up, up)`
     ClampedSilu {
-        limit: f64,
+        gate: f64,
+        up: f64,
     },
 }
 

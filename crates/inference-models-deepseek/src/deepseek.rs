@@ -171,6 +171,7 @@ impl DeepSeekConfig {
             interleaved_rope: false,
             index_kpool: 0,
             index_kpool_always_select_tail: false,
+            ..DsaConfig::DEEPSEEK
         })
     }
 
@@ -227,6 +228,8 @@ impl DeepSeekConfig {
             tie_word_embeddings: self.tie_word_embeddings,
             embed_scale: None,
             logit_scale: None,
+            streams: None,
+            mtp_names: None,
             hidden_act: self.hidden_act,
             quantization_config: self.quantization_config.clone(),
             moe: self.n_routed_experts.map(|n_routed_experts| MoeSpec {
@@ -242,6 +245,7 @@ impl DeepSeekConfig {
                 router: self.router_config(version),
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
                 latent_hidden_size: None,
+                expert_act: None,
             }),
             window: None,
             windowed: None,
@@ -260,6 +264,7 @@ impl DeepSeekConfig {
                 dsa: self.effective_dsa(version),
                 dsa_full_layers: Vec::new(),
                 output_gate: None,
+                sinks: None,
                 rescaled_latents: false,
                 rope_key_norm: false,
                 attention_temperature: None,

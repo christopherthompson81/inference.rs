@@ -11549,6 +11549,7 @@
           "glm5_next_vl",
           "cohere2_vision",
           "step3p7",
+          "step3vl",
           "mimo_v2_mm",
           "hunyuan_vl",
           "minimax_m3_vl"

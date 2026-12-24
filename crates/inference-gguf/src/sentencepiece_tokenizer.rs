@@ -20,12 +20,12 @@ use tokenizers::{
     AddedToken, DecoderWrapper, ModelWrapper, NormalizerWrapper, PreTokenizerWrapper, Tokenizer,
 };
 
+use crate::gguf_tokenizer::leading_bos;
 use crate::gguf_tokenizer::merges_by_score;
 use crate::hf_convert::vocab::{
     SpmPiece, TOKEN_BYTE, TOKEN_CONTROL, TOKEN_NORMAL, TOKEN_UNKNOWN, TOKEN_USER_DEFINED,
     parse_sentencepiece_model,
 };
-use crate::plamo_tokenizer::leading_bos;
 
 pub const SENTENCEPIECE_FILE: &str = "tokenizer.model";
 /// The name T5's checkpoints give it.

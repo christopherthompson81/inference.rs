@@ -1,0 +1,140 @@
+{
+ "architectures": [
+  "Step3p7ForConditionalGeneration"
+ ],
+ "model_type": "step3p7",
+ "im_end_token": "<im_end>",
+ "im_patch_token": "<im_patch>",
+ "im_start_token": "<im_start>",
+ "image_token_len": 169,
+ "patch_token_len": 81,
+ "image_token_id": 2,
+ "understand_projector_stride": 2,
+ "use_im_start_end": "true",
+ "vision_select_layer": -1,
+ "projector_bias": false,
+ "vision_config": {
+  "model_type": "perception_encoder",
+  "image_size": 728,
+  "patch_size": 14,
+  "width": 48,
+  "layers": 2,
+  "heads": 3,
+  "pool_type": "none",
+  "output_dim": null,
+  "use_cls_token": false,
+  "ls_init_value": 0.1,
+  "use_ln_post": false,
+  "hidden_act": "quick_gelu"
+ },
+ "text_config": {
+  "architectures": [
+   "Step3p5ForCausalLM"
+  ],
+  "att_impl_type": "GQA",
+  "attention_other_setting": {
+   "attention_type": "sliding_attention",
+   "head_dim": 16,
+   "num_attention_groups": 2,
+   "num_attention_heads": 6,
+   "true_head_dim": 16
+  },
+  "bos_token_id": 269,
+  "eos_token_id": [
+   5,
+   1
+  ],
+  "head_dim": 16,
+  "hidden_size": 32,
+  "intermediate_size": 96,
+  "layer_types": [
+   "full_attention",
+   "sliding_attention",
+   "sliding_attention",
+   "sliding_attention",
+   "full_attention",
+   "sliding_attention",
+   "sliding_attention",
+   "sliding_attention"
+  ],
+  "max_position_embeddings": 2048,
+  "max_seq_len": 2048,
+  "model_type": "step3p5",
+  "moe_every_n_layer": 1,
+  "moe_intermediate_size": 24,
+  "moe_layer_offset": 0,
+  "moe_layers_enum": "1,2,3,4",
+  "moe_num_experts": 2,
+  "moe_router_activation": "sigmoid",
+  "moe_router_scaling_factor": 3.0,
+  "moe_top_k": 2,
+  "need_fp32_gate": true,
+  "norm_expert_weight": true,
+  "num_attention_groups": 2,
+  "num_attention_heads": 4,
+  "num_hidden_layers": 5,
+  "num_nextn_predict_layers": 3,
+  "partial_rotary_factors": [
+   0.5,
+   1.0,
+   1.0,
+   1.0,
+   0.5,
+   1.0,
+   1.0,
+   1.0
+  ],
+  "rope_scaling": {
+   "factor": 2.0,
+   "high_freq_factor": 32.0,
+   "low_freq_factor": 1.0,
+   "original_max_position_embeddings": 32,
+   "rope_type": "llama3"
+  },
+  "rope_theta": [
+   5000000.0,
+   10000.0,
+   10000.0,
+   10000.0,
+   5000000.0,
+   10000.0,
+   10000.0,
+   10000.0
+  ],
+  "share_expert_dim": 24,
+  "sink": false,
+  "sliding_window": 8,
+  "swiglu_limits": [
+   0.0,
+   0.0,
+   0.0,
+   0.5,
+   0.5,
+   0.0,
+   0.0,
+   0.0
+  ],
+  "swiglu_limits_shared": [
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.75,
+   0.0,
+   0.0,
+   0.0
+  ],
+  "tie_word_embeddings": false,
+  "torch_dtype": "bfloat16",
+  "use_head_wise_attn_gate": true,
+  "use_moe": true,
+  "use_moe_router_bias": true,
+  "use_qk_norm": true,
+  "use_rope_layers": [],
+  "vocab_size": 272,
+  "yarn_only_types": [
+   "full_attention"
+  ],
+  "zero_centered": true
+ }
+}

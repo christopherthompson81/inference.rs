@@ -1867,12 +1867,12 @@ pub enum GluActivationType {
 }
 
 /// The GLU an expert matvec or the grouped GLU quantize fuses: an activation of the gate times the up, the
-/// softcapped SwiGLU, or the clamped SwiGLU `silu(min(g, limit)) * clamp(u, -limit, limit)`.
+/// softcapped SwiGLU, or the clamped SwiGLU `silu(min(g, gate_cap)) * clamp(u, -up_cap, up_cap)`.
 #[derive(Clone, Copy, Debug)]
 pub enum MoeGlu {
     Act(GluActivationType),
     SoftcapSilu { gate_cap: f32, up_cap: f32 },
-    ClampedSilu { limit: f32 },
+    ClampedSilu { gate_cap: f32, up_cap: f32 },
 }
 
 // the kernels' codes of the softcapped and clamped SwiGLUs (glu_activation.cuh), past GluActivationType's
@@ -1885,7 +1885,7 @@ impl MoeGlu {
         match self {
             Self::Act(act) => (act as i32, 0.0, 0.0),
             Self::SoftcapSilu { gate_cap, up_cap } => (GLU_SOFTCAP_SILU, gate_cap, up_cap),
-            Self::ClampedSilu { limit } => (GLU_CLAMPED_SILU, limit, limit),
+            Self::ClampedSilu { gate_cap, up_cap } => (GLU_CLAMPED_SILU, gate_cap, up_cap),
         }
     }
 
@@ -1896,7 +1896,9 @@ impl MoeGlu {
                 let gate = gate_cap * (gate / gate_cap).tanh() * cpu_sigmoid(gate);
                 gate * (up_cap * (up / up_cap).tanh())
             }
-            Self::ClampedSilu { limit } => cpu_silu(gate.min(limit)) * up.clamp(-limit, limit),
+            Self::ClampedSilu { gate_cap, up_cap } => {
+                cpu_silu(gate.min(gate_cap)) * up.clamp(-up_cap, up_cap)
+            }
         }
     }
 }
@@ -4061,7 +4063,11 @@ mod moe_glu_tests {
         for gate in [-20.0f32, -1.5, 0.0, 0.3, 2.0, 40.0] {
             for up in [-30.0f32, -0.4, 0.0, 0.7, 25.0] {
                 let (g, u) = (f64::from(gate), f64::from(up));
-                let clamped = MoeGlu::ClampedSilu { limit: 0.5 }.apply_cpu(gate, up);
+                let clamped = MoeGlu::ClampedSilu {
+                    gate_cap: 0.5,
+                    up_cap: 0.5,
+                }
+                .apply_cpu(gate, up);
                 let want = silu(g.min(0.5)) * u.clamp(-0.5, 0.5);
                 assert!((f64::from(clamped) - want).abs() < 1e-6, "{gate} {up}");
                 let softcapped = MoeGlu::SoftcapSilu {

@@ -26,6 +26,7 @@ use crate::{
         embedding_with_legacy_tied_uqff, layer_norm, masker::CausalMaskConfig,
         masker::PastKvLenCache,
     },
+    mhc::{HyperConnection, HyperHead, StreamSpec},
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
     moe::ExpertProjNames,
     paged_attention::{
@@ -51,22 +52,22 @@ pub use crate::ops::ExpertGroups;
 use alibi::AlibiBias;
 pub use alibi::{Alibi, AlibiScaling};
 pub use eagle3::{EAGLE3_TAPS, Eagle3Config, Eagle3Drafter, Eagle3Target};
-use moe::MoeParts;
+pub(crate) use moe::EXPERTS;
 pub use moe::{
     BLOCK_SPARSE_MOE, GroupExpertsSpec, MoeRouting, MoeSpec, RouterScore, RouterSpec,
     ScoredRouting, SelectionBias, SharedExpertSpec, SparseMoe,
 };
-pub use mtp::{MtpBlock, MtpHead, MtpHeadParts, MtpSpec, StandardMtpBlock};
-use output_gate::LoadedGate;
-pub use output_gate::{GateAct, OutputGate};
+pub use mtp::{MtpBlock, MtpHead, MtpHeadParts, MtpPlace, MtpSpec, StandardMtpBlock};
+pub use output_gate::{GateAct, GateShape, LoadedGate, OutputGate};
 pub use rope_parameters::{LayerRopeParameters, RopeParameters, RopeShape};
 use value_experts::ValueExperts;
 pub use value_experts::ValueExpertsSpec;
 
 /// A layer's feed-forward, dense or routed, as most checkpoints name it.
 pub const MLP: &str = "mlp";
-const FULL_ATTENTION: &str = "full_attention";
-const SLIDING_ATTENTION: &str = "sliding_attention";
+/// The entries of a config's `layer_types`.
+pub const FULL_ATTENTION: &str = "full_attention";
+pub const SLIDING_ATTENTION: &str = "sliding_attention";
 const DEFAULT_ROPE_THETA: f32 = 10_000.0;
 const MERGED_GATE_UP_CHUNKS: usize = 2;
 const O_PROJ: &str = "o_proj";
@@ -115,6 +116,12 @@ pub enum RopeKind {
         theta: f32,
         rotary_dim: usize,
     },
+    /// [`Self::Partial`] with Llama 3's scaling (Step-3.5's full-attention layers).
+    PartialLlama3 {
+        theta: f32,
+        rotary_dim: usize,
+        scaling: Option<Llama3RopeConfig>,
+    },
     /// Llama 3 or linear scaling, with the checkpoint's `rope_freqs.weight` factors when it has them.
     Llama3 {
         theta: f32,
@@ -128,7 +135,8 @@ pub enum RopeKind {
     },
     /// Phi's LongRoPE, switching to its long factors once a sequence outgrows the original context.
     Phi(PhiRopeConfig),
-    /// M-RoPE over (t, h, w) `sections`, chunked (Qwen2-VL/GLM-4V) or interleaved (Qwen3-VL); the model sets the tables.
+    /// M-RoPE, a `sections` entry for each position plane, chunked (Qwen2-VL, GLM-4V, HunyuanVL) or interleaved
+    /// (Qwen3-VL); the model sets the tables.
     MRope {
         theta: f32,
         sections: Vec<usize>,
@@ -305,6 +313,14 @@ pub enum MlpKind {
     },
 }
 
+/// A layer's activations, where they are not the stack's `hidden_act`.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerActs {
+    pub experts: Activation,
+    /// The dense MLP's, or the shared expert's.
+    pub mlp: Activation,
+}
+
 /// Mistral's position-dependent query scaling, `1 + scale * ln(1 + floor(pos / floor_scale))`.
 #[derive(Clone, Copy, Debug)]
 pub struct AttentionTemperature {
@@ -404,6 +420,8 @@ pub struct DecoderSpec {
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub hidden_act: Activation,
+    /// Each layer's activations (an MTP layer's after the stack's); a layer past the end takes `hidden_act`.
+    pub layer_acts: Vec<LayerActs>,
     /// The eps of every norm, whatever its [`NormKind`].
     pub rms_norm_eps: f64,
     pub rope: RopeKind,
@@ -421,7 +439,7 @@ pub struct DecoderSpec {
     pub local_rope: Option<RopeKind>,
     pub attention_temperature: Option<AttentionTemperature>,
     pub output_gate: Option<OutputGate>,
-    /// The sliding layers' heads, where they have their own count (Laguna).
+    /// The sliding layers' heads, where they have their own count (Laguna, Step-3.5).
     pub local_heads: Option<usize>,
     /// Routed experts in place of `v_proj`, on the layers whose feed-forward routes over experts too.
     pub value_experts: Option<ValueExpertsSpec>,
@@ -465,6 +483,8 @@ pub struct DecoderSpec {
     /// Experts in place of the dense MLP, except on the layers the spec lists as dense.
     pub moe: Option<MoeSpec>,
     pub router: RouterSpec,
+    /// The routed experts' module in the feed-forward, when not `experts`.
+    pub experts_name: Option<&'static str>,
     pub group_experts: Option<GroupExpertsSpec>,
     pub lm_head_bias: bool,
     /// The lm_head is stored unquantized even in a quantized checkpoint.
@@ -499,13 +519,20 @@ impl DecoderSpec {
         self.layer_windows.len()
     }
 
+    fn layer_acts(&self, layer: usize) -> LayerActs {
+        self.layer_acts.get(layer).copied().unwrap_or(LayerActs {
+            experts: self.hidden_act,
+            mlp: self.hidden_act,
+        })
+    }
+
     /// The window the stack's sliding layers share; the mask is built once for all of them.
     pub fn sliding_window(&self) -> Option<usize> {
         self.layer_windows.iter().flatten().next().copied()
     }
 
     /// The heads of layer `layer`.
-    fn heads(&self, layer: usize) -> usize {
+    pub(crate) fn heads(&self, layer: usize) -> usize {
         match self.local_heads {
             Some(heads) if self.layer_windows[layer].is_some() => heads,
             _ => self.num_heads,
@@ -589,18 +616,25 @@ impl DecoderSpec {
                 is_gptx,
                 dtype,
             ),
-            RopeKind::Llama3 { theta, scaling } => {
+            RopeKind::Llama3 { theta, scaling }
+            | RopeKind::PartialLlama3 { theta, scaling, .. } => {
+                let head_dim = match kind {
+                    RopeKind::PartialLlama3 { rotary_dim, .. } => *rotary_dim,
+                    _ => self.head_dim,
+                };
                 let freq_factors = vb_m
                     .contains_tensor(ROPE_FREQS)
                     .then(|| {
                         vb_m.clone()
                             .set_device(device.clone())
-                            .get_unchecked_dtype(ROPE_FREQS, DType::F32)
+                            .get_unchecked_dtype(ROPE_FREQS, DType::F32)?
+                            // llama.cpp pads a partial rotation's factors to the whole head
+                            .narrow(0, 0, head_dim / 2)
                     })
                     .transpose()?;
                 let spec = Llama3RopeSpec {
                     rope_theta: *theta,
-                    head_dim: self.head_dim,
+                    head_dim,
                     max_position_embeddings: self.max_position_embeddings,
                     scaling: scaling.as_ref(),
                 };
@@ -680,6 +714,7 @@ impl DecoderSpec {
             mlp: self.mlp,
             lm_head_bias: self.lm_head_bias,
             unquantized_lm_head: self.unquantized_lm_head,
+            streams: None,
         }
     }
 }
@@ -1008,6 +1043,8 @@ pub struct StackShape<'a> {
     pub mlp: MlpKind,
     pub lm_head_bias: bool,
     pub unquantized_lm_head: bool,
+    /// Residual streams in place of the one a layer adds to; for a pre-norm stack.
+    pub streams: Option<&'a StreamSpec>,
 }
 
 impl StackShape<'_> {
@@ -1077,20 +1114,15 @@ impl LayerBuilder for StandardLayers<'_> {
             .filter(|moe| !moe.dense_layers.contains(&load.layer_idx))
         {
             let experts = SparseMoe::new(
+                spec,
                 moe,
-                spec.hidden_size,
-                qc,
-                spec.hidden_act,
                 load,
                 place(moe.name),
-                MoeParts {
-                    router: spec.router,
-                    group_experts: spec.group_experts,
-                    layer_vb: load.mapper.set_device(load.layer_idx, vb.clone(), false),
-                },
+                load.mapper.set_device(load.layer_idx, vb.clone(), false),
             )?;
             return Ok((attention, Ffn::Moe(Box::new(experts))));
         }
+        let act = spec.layer_acts(load.layer_idx).mlp;
         let mlp_kind = match spec.mlp {
             MlpKind::MergedGateUp if qc.as_ref().is_some_and(|qc| !qc.loads_column_shards()) => {
                 MlpKind::FusedGateUp
@@ -1103,7 +1135,7 @@ impl LayerBuilder for StandardLayers<'_> {
                 place(ffn),
                 spec.hidden_size,
                 spec.intermediate_size,
-                spec.hidden_act,
+                act,
                 |in_dim, out_dim, vb| spec.replicated_linear(in_dim, out_dim, false, vb),
             )?),
             MlpKind::Gated => Box::new(Mlp::new_named(
@@ -1111,7 +1143,7 @@ impl LayerBuilder for StandardLayers<'_> {
                 spec.hidden_size,
                 spec.intermediate_size,
                 &spec.quantization_config,
-                spec.hidden_act,
+                act,
                 spec.mlp_bias,
                 spec.module_names.mlp,
                 load.comm,
@@ -1122,7 +1154,7 @@ impl LayerBuilder for StandardLayers<'_> {
                 spec.intermediate_size,
                 MERGED_GATE_UP_CHUNKS,
                 &spec.quantization_config,
-                spec.hidden_act,
+                act,
                 load.comm,
             )?),
             MlpKind::Plain { projections, bias } => Box::new(
@@ -1132,7 +1164,7 @@ impl LayerBuilder for StandardLayers<'_> {
                     projections,
                     bias,
                     &spec.quantization_config,
-                    spec.hidden_act,
+                    act,
                     load.comm,
                 )?
                 .with_xielu(spec.xielu.get(load.layer_idx).copied()),
@@ -1262,7 +1294,17 @@ impl AttentionBlock {
             .transpose()?;
         let output_gate = spec
             .output_gate
-            .map(|gate| LoadedGate::new(gate, spec, (num_heads, input), load, &vb))
+            .map(|gate| {
+                let shape = GateShape {
+                    input,
+                    heads: num_heads,
+                    head_dim,
+                    replicated: spec.fused_qkv,
+                };
+                LoadedGate::new(gate, shape, qc, comm, |isq| {
+                    mapper.set_device(layer_idx, vb.clone(), isq && loading_isq)
+                })
+            })
             .transpose()?;
         let num_heads = num_heads / world_size;
         let num_kv_heads = (spec.num_kv_heads / world_size).max(1);
@@ -1476,6 +1518,11 @@ impl AttentionBlock {
                 let tables = ctx.rope_tables(q.device())?;
                 return rope.apply_mrope(tables, q, k).expect("an M-RoPE layer");
             }
+            (LayerRope::MRope(_), Some((QkNorm::AfterRope { .. }, q_norm, k_norm))) => {
+                let tables = ctx.rope_tables(q.device())?;
+                let (q, k) = rope.apply_mrope(tables, q, k).expect("an M-RoPE layer")?;
+                return Ok((q_norm.forward(&q)?, k_norm.forward(&k)?));
+            }
             (
                 LayerRope::InterleavedMRope(rope),
                 Some((QkNorm::BeforeRope { .. }, q_norm, k_norm)),
@@ -1493,7 +1540,7 @@ impl AttentionBlock {
                 Some(_),
             ) => {
                 inference_tensor::bail!(
-                    "M-RoPE takes q/k norm only fused before interleaved M-RoPE"
+                    "M-RoPE takes q/k norm only fused before interleaved M-RoPE or after chunked M-RoPE"
                 )
             }
             _ => {}
@@ -1852,6 +1899,39 @@ pub struct LayerNorms {
     pub post: Option<(Norm, Norm)>,
 }
 
+/// The hyper-connections around a pre-norm layer's two blocks, over `(batch, tokens, streams, hidden)` in F32.
+pub struct LayerStreams {
+    attn: HyperConnection,
+    ffn: HyperConnection,
+    // what the blocks between them run in
+    dtype: DType,
+}
+
+impl LayerStreams {
+    fn new(
+        spec: &StreamSpec,
+        shape: &StackShape<'_>,
+        load: &LayerLoad<'_>,
+        vb: &ShardedVarBuilder,
+    ) -> Result<Self> {
+        let vb = load.mapper.set_device(load.layer_idx, vb.clone(), false);
+        let connection = |path: [&str; 2]| {
+            let vb = vb.pp(path[0]).pp(path[1]);
+            HyperConnection::load_independent(shape.hidden_size, spec, shape.rms_norm_eps, &vb)
+        };
+        Ok(Self {
+            attn: connection(spec.attn)?,
+            ffn: connection(spec.ffn)?,
+            dtype: vb.dtype(),
+        })
+    }
+}
+
+struct StackStreams {
+    spec: StreamSpec,
+    head: HyperHead,
+}
+
 thread_local! {
     // the layer a calibration pass on this thread may stop after (usize::MAX: none)
     static CALIBRATION_STOP: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
@@ -1950,6 +2030,7 @@ pub struct DecoderLayer<A, F> {
     pub self_attn: A,
     pub mlp: F,
     pub norms: LayerNorms,
+    pub streams: Option<LayerStreams>,
 }
 
 impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
@@ -1962,6 +2043,22 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
         layer_idx: usize,
         flash: Option<&FlashParams>,
     ) -> Result<Tensor> {
+        if let Some(streams) = &self.streams {
+            let norm = |norm: &Option<Norm>, xs: Tensor| match norm {
+                Some(norm) => norm.forward(&xs),
+                None => Ok(xs),
+            };
+            let (out, mix) = streams.attn.pre_collapse(xs)?;
+            let out = norm(&self.norms.input, out.to_dtype(streams.dtype)?)?;
+            let out =
+                self.self_attn
+                    .forward(&out, attention_mask, kv_cache, ctx, layer_idx, flash)?;
+            let xs = streams.attn.post_merge(&out, xs, &mix)?;
+            let (out, mix) = streams.ffn.pre_collapse(&xs)?;
+            let out = norm(&self.norms.pre_ffn, out.to_dtype(streams.dtype)?)?;
+            let out = self.mlp.forward_routed(&out, ctx.token_experts())?;
+            return streams.ffn.post_merge(&out, &xs, &mix);
+        }
         let residual = xs;
         let normed = match &self.norms.input {
             Some(input) => input.forward(xs)?,
@@ -2028,6 +2125,7 @@ pub struct DecoderStack<A = AttentionBlock, F = Ffn> {
     embeds_only: bool,
     pub layers: Vec<DecoderLayer<A, F>>,
     norm: Norm,
+    streams: Option<StackStreams>,
     loops: LayerLoops,
     norm_names: NormNames,
     module_names: ModuleNames,
@@ -2079,6 +2177,10 @@ fn build_layer<B: LayerBuilder>(
             pre_ffn: names.pre_ffn.map(norm).transpose()?,
             post,
         },
+        streams: shape
+            .streams
+            .map(|spec| LayerStreams::new(spec, shape, load, &vb))
+            .transpose()?,
     })
 }
 
@@ -2104,9 +2206,12 @@ impl DecoderStack {
                     spec.qk_norm_kind.unwrap_or(spec.norm),
                     NormKind::Rms | NormKind::Gemma
                 );
-            if spec.attention_temperature.is_some() || (spec.qk_norm.is_some() && !fused_qk_norm) {
+            let norm_after = !interleaved && matches!(spec.qk_norm, Some(QkNorm::AfterRope { .. }));
+            if spec.attention_temperature.is_some()
+                || (spec.qk_norm.is_some() && !fused_qk_norm && !norm_after)
+            {
                 inference_tensor::bail!(
-                    "M-RoPE takes no attention temperature, and q/k norm only fused before interleaved M-RoPE"
+                    "M-RoPE takes no attention temperature, and q/k norm only fused before interleaved M-RoPE or after chunked M-RoPE"
                 );
             }
         }
@@ -2261,6 +2366,21 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             shape.rms_norm_eps,
             mapper.set_nm_device(vb_m.pp(shape.norm_names.last), false),
         )?;
+        let streams = shape
+            .streams
+            .map(|spec| {
+                let vb = mapper.set_nm_device(vb_m.pp(spec.head), false);
+                let head = HyperHead::load(
+                    shape.hidden_size,
+                    spec.count,
+                    spec.eps,
+                    shape.rms_norm_eps,
+                    &vb,
+                    Some(spec.head_param),
+                )?;
+                Ok::<_, inference_tensor::Error>(StackStreams { spec: *spec, head })
+            })
+            .transpose()?;
         let layer_devices: Vec<Device> = (0..layers.len())
             .map(|layer| {
                 mapper
@@ -2288,6 +2408,7 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             embed_tokens,
             layers,
             norm,
+            streams,
             norm_names: shape.norm_names,
             module_names: shape.module_names,
             embed_scale: shape.embed_scale,
@@ -2425,6 +2546,14 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                 "this decoder stack was loaded to stream its layers, and holds none to run"
             );
         }
+        if let Some(streams) = &self.streams {
+            let (batch, tokens, hidden) = xs.dims3()?;
+            xs = xs
+                .to_dtype(DType::F32)?
+                .unsqueeze(2)?
+                .broadcast_as((batch, tokens, streams.spec.count, hidden))?
+                .contiguous()?;
+        }
         let passes = (0..self.loops.count).flat_map(|_| self.layers.iter().enumerate());
         for (kv_layer, (i, layer)) in passes.enumerate() {
             if i == 0 && kv_layer > 0 && self.loops.norm_each {
@@ -2454,7 +2583,14 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                 inference_tensor::bail!("{CALIBRATION_STOPPED}");
             }
         }
-        self.norm.forward(&self.mapper.cast_nm_device(&xs, false)?)
+        let xs = self.mapper.cast_nm_device(&xs, false)?;
+        match &self.streams {
+            Some(streams) => {
+                let xs = streams.head.forward(&xs)?.to_dtype(self.dtype)?;
+                self.norm.forward(&xs)
+            }
+            None => self.norm.forward(&xs),
+        }
     }
 
     /// The tensors ISQ leaves alone, under the stack's own prefix; `with_projections` for MoE-experts-only ISQ.
@@ -2464,9 +2600,19 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             uvb_m.pp(modules.embed_tokens).add(&self.embed_tokens);
         }
         self.norm.add_residual(&uvb_m.pp(self.norm_names.last));
+        if let Some(StackStreams { spec, head }) = &self.streams {
+            head.add_residual(&uvb_m.pp(spec.head), spec.head_param);
+        }
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let uvb_l = uvb_m.pp(modules.layers).pp(layer_idx);
             let names = self.norm_names;
+            if let (Some(StackStreams { spec, .. }), Some(streams)) =
+                (&self.streams, &layer.streams)
+            {
+                for (path, connection) in [(spec.attn, &streams.attn), (spec.ffn, &streams.ffn)] {
+                    connection.add_residual(&uvb_l.pp(path[0]).pp(path[1]), Some(spec.param));
+                }
+            }
             if let (Some(input), Some(name)) = (&layer.norms.input, names.input) {
                 input.add_residual(&uvb_l.pp(name));
             }
@@ -2583,8 +2729,9 @@ impl CausalLm {
             .transpose()?;
         let cfg = ModelConfigMetadata {
             max_seq_len: spec.max_position_embeddings,
-            // the head's attention is the paged layer after the stack's
-            num_layers: spec.num_layers() * spec.loops.count + usize::from(mtp.is_some()),
+            // each head's attention is a paged layer after the stack's
+            num_layers: spec.num_layers() * spec.loops.count
+                + mtp.as_ref().map_or(0, MtpHead::num_heads),
             hidden_size: spec.hidden_size,
             num_kv_heads: (spec.num_kv_heads / world_size).max(1),
             num_attn_heads: spec.num_heads / world_size,
@@ -2916,7 +3063,13 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         let cache = &mut self.cache.normal().0;
         let eagle3 = self.eagle3.as_deref().filter(|e| e.head.n_predict() > 0);
         let taps = std::sync::Mutex::new(Vec::new());
+        let mtp = self.mtp.as_deref().filter(|mtp| mtp.n_predict() > 0);
+        let last_layer = self.stack.layers.len().saturating_sub(1);
+        let pre_norm = std::sync::Mutex::new(None);
         let hook = |i: usize, xs: Tensor| -> Result<Tensor> {
+            if i == last_layer && mtp.is_some_and(|mtp| mtp.reads_pre_norm()) {
+                *pre_norm.lock().expect("mtp tap poisoned") = Some(xs.clone());
+            }
             if let Some(slot) = eagle3.and_then(|e| e.taps().iter().position(|&t| t == i)) {
                 taps.lock()
                     .expect("eagle3 taps poisoned")
@@ -2929,8 +3082,14 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             .forward_hooked(xs, masks, Some(cache), ctx, &hook)?;
         let full = xs;
         let xs = ctx.logits(&full)?;
-        if let Some(mtp) = &self.mtp {
-            mtp.record(&full, &xs);
+        if let Some(mtp) = mtp {
+            match pre_norm.into_inner().expect("mtp tap poisoned") {
+                Some(full) => {
+                    let full = full.to_device(&self.stack.device)?;
+                    mtp.record(&full, &ctx.logits(&full)?);
+                }
+                None => mtp.record(&full, &xs),
+            }
         }
         if let Some(eagle3) = eagle3 {
             let mut taps = taps.into_inner().expect("eagle3 taps poisoned");
@@ -3032,6 +3191,16 @@ impl<A: LayerAttention, F: LayerFfn> crate::speculative::SpeculativeTargetMixin 
         if n_predict == 0 {
             inference_tensor::bail!("MTP needs at least one draft token");
         }
+        let n_predict = match mtp.num_heads() {
+            1 => n_predict,
+            heads if n_predict > heads => {
+                tracing::warn!(
+                    "this model's {heads} MTP heads draft one token each; drafting {heads}, not {n_predict}"
+                );
+                heads
+            }
+            _ => n_predict,
+        };
         mtp.set_draft_lm_head(&self.lm_head, config.drafter_isq)?;
         mtp.set_n_predict(n_predict);
         Ok(Some(crate::speculative::SpeculativeAttachInfo::mtp(

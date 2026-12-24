@@ -21,6 +21,7 @@ use super::{
     granite_multimodal_bindings::{
         self, build_granite_speech_bindings, build_granite4_vision_bindings,
     },
+    hunyuan_vl_bindings::{self, build_hunyuan_vl_bindings, synthesize_hunyuan_vl_config},
     idefics3_bindings::build_idefics3_bindings,
     internvl_bindings::{self, build_internvl_bindings, synthesize_internvl_config},
     janus_pro_bindings::{self, build_janus_pro_bindings, synthesize_janus_pro_config},
@@ -58,6 +59,7 @@ use super::{
         self, build_sarashina2_vision_bindings, synthesize_sarashina2_vision_config,
     },
     sensenova_u1_bindings::{self, build_sensenova_u1_bindings, synthesize_sensenova_u1_config},
+    step3_vl_bindings::{self, build_step3_vl_bindings, synthesize_step3_vl_config},
     ultravox_bindings::{self, build_ultravox_bindings, synthesize_ultravox_config},
     voxtral_bindings::{self, build_voxtral_bindings, synthesize_voxtral_config},
     youtu_vl_bindings::{self, build_youtu_vl_bindings, synthesize_youtu_vl_config},
@@ -115,6 +117,9 @@ pub enum NativeMultimodalGgufFamily {
     Qwen2Audio,
     Sarashina2Vision,
     SenseNovaU1,
+    HunyuanVl,
+    Step3Vl,
+    Step3p7,
     Ultravox,
     VoxtralChat,
     YoutuVl,
@@ -173,6 +178,9 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::DotsOcr
                 | NativeMultimodalGgufFamily::JanusPro
                 | NativeMultimodalGgufFamily::SenseNovaU1
+                | NativeMultimodalGgufFamily::HunyuanVl
+                | NativeMultimodalGgufFamily::Step3Vl
+                | NativeMultimodalGgufFamily::Step3p7
                 | NativeMultimodalGgufFamily::CogVlm
                 | NativeMultimodalGgufFamily::LightOnOcr
                 | NativeMultimodalGgufFamily::MistralSmall4
@@ -230,6 +238,9 @@ impl NativeMultimodalGgufFamily {
             Self::Qwen2Audio => MultimodalLoaderType::Qwen2Audio,
             Self::Sarashina2Vision => MultimodalLoaderType::Sarashina2Vision,
             Self::SenseNovaU1 => MultimodalLoaderType::SenseNovaU1,
+            Self::HunyuanVl => MultimodalLoaderType::HunYuanVL,
+            Self::Step3Vl => MultimodalLoaderType::Step3Vl,
+            Self::Step3p7 => MultimodalLoaderType::Step3p7,
             Self::Ultravox => MultimodalLoaderType::Ultravox,
             Self::VoxtralChat => MultimodalLoaderType::VoxtralChat,
             Self::YoutuVl => MultimodalLoaderType::YoutuVl,
@@ -272,6 +283,8 @@ impl NativeMultimodalGgufFamily {
             Self::Cohere2Vision => synthesize_cohere2_vision_config(archive).map(Some),
             Self::Phi4Vision => synthesize_phi4_vision_config(archive).map(Some),
             Self::Qwen2Audio => synthesize_qwen2_audio_config(archive).map(Some),
+            Self::HunyuanVl => synthesize_hunyuan_vl_config(archive).map(Some),
+            Self::Step3Vl | Self::Step3p7 => synthesize_step3_vl_config(archive).map(Some),
             Self::Ultravox => synthesize_ultravox_config(archive).map(Some),
             Self::VoxtralChat => synthesize_voxtral_config(archive).map(Some),
             Self::CogVlm => synthesize_cogvlm_config(archive).map(Some),
@@ -304,6 +317,9 @@ impl NativeMultimodalGgufFamily {
             | Self::InternVl
             | Self::LightOnOcr
             | Self::SenseNovaU1
+            | Self::HunyuanVl
+            | Self::Step3Vl
+            | Self::Step3p7
             | Self::CogVlm => RopePairing::HalfSplit,
             Self::Glm5NextVl
             | Self::Glm5v
@@ -384,6 +400,8 @@ impl NativeMultimodalGgufFamily {
             Self::PaddleOcrVl => build_paddleocr_vl_bindings(archive),
             Self::Phi4Vision => build_phi4_vision_bindings(archive),
             Self::Qwen2Audio => build_qwen2_audio_bindings(archive),
+            Self::HunyuanVl => build_hunyuan_vl_bindings(archive),
+            Self::Step3Vl | Self::Step3p7 => build_step3_vl_bindings(archive),
             Self::Ultravox => build_ultravox_bindings(archive),
             Self::VoxtralChat => build_voxtral_bindings(archive),
             Self::YoutuVl => build_youtu_vl_bindings(archive),
@@ -394,7 +412,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 54] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 57] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,
@@ -640,6 +658,21 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 54] = [
         sensenova_u1_bindings::PROJECTOR,
         sensenova_u1_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::SenseNovaU1,
+    ),
+    (
+        hunyuan_vl_bindings::PROJECTOR,
+        hunyuan_vl_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::HunyuanVl,
+    ),
+    (
+        step3_vl_bindings::PROJECTOR,
+        step3_vl_bindings::QWEN_TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Step3Vl,
+    ),
+    (
+        step3_vl_bindings::PROJECTOR,
+        step3_vl_bindings::STEP_TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Step3p7,
     ),
 ];
 
@@ -930,6 +963,24 @@ mod tests {
                 "sensenova_u1",
                 "sensenova_u1",
                 NativeMultimodalGgufFamily::SenseNovaU1,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "hunyuan_vl",
+                "hunyuanvl",
+                NativeMultimodalGgufFamily::HunyuanVl,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "qwen3",
+                "step3vl",
+                NativeMultimodalGgufFamily::Step3Vl,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "step35",
+                "step3vl",
+                NativeMultimodalGgufFamily::Step3p7,
                 RopePairing::HalfSplit,
             ),
         ] {

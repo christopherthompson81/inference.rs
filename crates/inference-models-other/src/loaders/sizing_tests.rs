@@ -74,3 +74,62 @@ fn paddleocr_vl_text_sizing() {
         ((172544, 86528), (2, 32, 32), (256, 3, 64, 4))
     );
 }
+
+const FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../inference/tests/fixtures/published_tiny"
+);
+
+/// What a spec says of its layers against the published names and shapes: every byte counted, MTP heads included, and every
+/// projection quantized but the routers and the embeddings.
+#[test]
+fn decoder_specs_account_for_their_checkpoints() {
+    let loaders: [(&str, &dyn NormalModelLoader); 7] = [
+        ("hy3", &Hy3Loader),
+        ("step3p5", &Step3p5Loader),
+        ("kolibri", &AfmoeLoader),
+        ("laguna", &AfmoeLoader),
+        ("k2_horizon_mova", &K2HorizonLoader),
+        ("smallthinker", &SmallThinkerLoader),
+        ("spark2_5", &Spark2_5Loader),
+    ];
+    let mut wrong = Vec::new();
+    for (name, loader) in loaders {
+        let dir = std::path::Path::new(FIXTURES).join(name);
+        let config = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        let mut config: Value = serde_json::from_str(&config).unwrap();
+        config["_inference_mtp"] = json!(true);
+        let config = config.to_string();
+        let file = std::fs::read(dir.join("model.safetensors")).unwrap();
+        let tensors = safetensors::SafeTensors::deserialize(&file).unwrap();
+
+        let whole = inference_quant::PackFactor::ONE;
+        let layers = loader.layer_sizes_in_bytes(&config, DType::F32, whole, None);
+        let ends = loader.non_mapped_size_in_bytes(&config, DType::F32, whole, None, None);
+        let sized = layers.unwrap().iter().sum::<usize>() + ends.unwrap();
+        let elems = |(_, tensor): (_, safetensors::tensor::TensorView<'_>)| {
+            tensor.shape().iter().product::<usize>()
+        };
+        let stored = tensors.iter().map(elems).sum::<usize>() * DType::F32.size_in_bytes();
+        if sized != stored {
+            wrong.push(format!("{name}: {sized} bytes for {stored}"));
+        }
+
+        let quantized = loader.isq_layer_regexes(&config).unwrap();
+        for (tensor, view) in tensors.iter() {
+            let kept = [
+                "embed",
+                "norm",
+                "gate.weight",
+                "router.weight",
+                "primary_router",
+            ];
+            let wanted = view.shape().len() > 1
+                && (tensor.contains(".experts.") || !kept.iter().any(|part| tensor.contains(part)));
+            if quantized.iter().any(|regex| regex.is_match(tensor)) != wanted {
+                wrong.push(format!("{name}: {tensor} {:?}", view.shape()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

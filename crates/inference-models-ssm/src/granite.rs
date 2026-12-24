@@ -4390,7 +4390,7 @@ impl GraniteMoeHybrid {
             },
             final_norm,
             names: mtp.names,
-            chain_normed: true,
+            lm_head: None,
             kv_layer_idx,
             device,
             dtype: self.dtype,

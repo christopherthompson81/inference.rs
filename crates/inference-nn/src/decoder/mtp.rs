@@ -37,7 +37,7 @@ pub struct MtpSpec {
     pub hidden_norm: &'static str,
     /// `[2 * hidden, hidden]` over `concat(normed embedding, normed hidden)`.
     pub projection: &'static str,
-    /// One decoder layer, named as the stack's layers are inside.
+    /// One decoder layer, named as the stack's layers are inside; empty when its tensors sit beside the norms.
     pub block: &'static str,
     /// The head's norm before `lm_head` (DeepSeek's `shared_head.norm`); ERNIE's feeds the block's output straight in.
     pub final_norm: Option<&'static str>,
@@ -45,10 +45,53 @@ pub struct MtpSpec {
     pub dense_block: bool,
     /// Position 0 has no previous token, so its embedding is zeroed (vLLM's ERNIE and DeepSeek heads).
     pub mask_first_position: bool,
-    /// The names sit under the checkpoint's root, not the stack's prefix (EXAONE 4.5's `mtp.*`).
-    pub at_root: bool,
+    pub place: MtpPlace,
+    /// How many heads the checkpoint has, one a draft: each reads the head before it (Step-3.5's three). A single head
+    /// drafts every token of a chain.
+    pub heads: usize,
+    /// Each head's own `lm_head`; the target's without one.
+    pub lm_head: Option<&'static str>,
+    /// The next chained draft reads the final norm's output, not the block's.
+    pub chain_normed: bool,
+    /// The head reads the target's hidden states from before the stack's final norm.
+    pub reads_pre_norm: bool,
+    /// The block attends as the stack's sliding layers do.
+    pub sliding: bool,
 }
 
+/// What an [`MtpSpec`]'s names sit under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpPlace {
+    /// The stack's prefix.
+    Stack,
+    /// The checkpoint's root (EXAONE 4.5's `mtp.*`).
+    Root,
+    /// `layers.N` for the first head and on, N the stack's layer count.
+    LayersAfterStack,
+    /// `{0}.N` for head N (Hy4's `mtp_layers.0`).
+    Numbered(&'static str),
+}
+
+impl MtpSpec {
+    /// DeepSeek V3's names, in the layer after the stack's last.
+    pub const DEEPSEEK: Self = Self {
+        embedding_norm: "enorm",
+        hidden_norm: "hnorm",
+        projection: "eh_proj",
+        block: "",
+        final_norm: Some("shared_head.norm"),
+        dense_block: false,
+        mask_first_position: false,
+        place: MtpPlace::LayersAfterStack,
+        heads: 1,
+        lm_head: None,
+        chain_normed: true,
+        reads_pre_norm: false,
+        sliding: false,
+    };
+}
+
+#[derive(Clone, Copy)]
 struct DraftRow {
     seq_id: usize,
     position: usize,
@@ -60,14 +103,18 @@ enum RowTokens<'a> {
     Device(&'a Tensor),
 }
 
-// what a Vulkan sampled draft chain reads besides its first logits, draft and positions
-struct VulkanDraftCtx<'a> {
+/// What every forward of a head reads besides its rows.
+struct MtpPass<'a> {
     embed: &'a dyn Fn(&Tensor) -> Result<Tensor>,
-    lm_head: &'a dyn QuantMethod,
     kv_cache: &'a [(Tensor, Tensor)],
     paged_meta: &'a PagedAttentionMeta,
+}
+
+// what a Vulkan sampled draft chain reads besides its first logits, draft and positions
+struct VulkanDraftCtx<'a> {
+    pass: &'a MtpPass<'a>,
+    lm_head: &'a dyn QuantMethod,
     sequences: &'a [&'a dyn crate::speculative::DraftSequence],
-    seq_ids: &'a [usize],
     rng: &'a Arc<Mutex<rand_isaac::Isaac64Rng>>,
     n_predict: usize,
 }
@@ -228,8 +275,7 @@ pub struct MtpHeadParts<B> {
     pub final_norm: Option<Norm>,
     /// The norms' names under the head's prefix; `projection`, `block` and `dense_block` are the model's business.
     pub names: MtpSpec,
-    /// The next chained draft reads the final norm's output, as Nemotron-H's head does, not the block's.
-    pub chain_normed: bool,
+    pub lm_head: Option<Arc<dyn QuantMethod>>,
     /// The paged layer the block's attention writes, after the stack's.
     pub kv_layer_idx: usize,
     pub device: Device,
@@ -264,34 +310,72 @@ pub struct MtpConcatParts<B> {
     pub lm_head: Arc<dyn QuantMethod>,
     pub vocab: Option<DraftVocab>,
     pub names: MtpSpec,
-    /// Chained drafts read the final norm's output rather than the block's.
-    pub chain_normed: bool,
     pub kv_layer_idx: usize,
     pub device: Device,
     pub dtype: inference_tensor::DType,
 }
 
-pub struct MtpHead<B: MtpBlock = StandardMtpBlock> {
+/// One trained head: what turns an embedding and a hidden state into a draft's, with a paged layer of its own.
+struct MtpStage<B> {
     input: MtpInput,
     block: B,
     final_norm: Option<Norm>,
+    // the head's own `lm_head`
+    lm_head: Option<Arc<dyn QuantMethod>>,
+    kv_layer_idx: usize,
+    placeholder_kv: Mutex<KvCache>,
+    #[cfg(all(feature = "cuda", target_family = "unix"))]
+    graphs: crate::speculative::mtp_graph::MtpGraphs,
+}
+
+impl<B> MtpStage<B> {
+    fn new(
+        input: MtpInput,
+        block: B,
+        final_norm: Option<Norm>,
+        lm_head: Option<Arc<dyn QuantMethod>>,
+        kv_layer_idx: usize,
+    ) -> Self {
+        Self {
+            input,
+            block,
+            final_norm,
+            lm_head,
+            kv_layer_idx,
+            placeholder_kv: Mutex::new(KvCache::new_normal(PLACEHOLDER_KV_DIM, 1, 1)),
+            #[cfg(all(feature = "cuda", target_family = "unix"))]
+            graphs: Default::default(),
+        }
+    }
+}
+
+pub struct MtpHead<B: MtpBlock = StandardMtpBlock> {
+    // one head for every draft of a chain, or one a draft
+    stages: Vec<MtpStage<B>>,
     names: MtpSpec,
     prefix: Option<String>,
-    chain_normed: bool,
-    mask_first_position: bool,
-    kv_layer_idx: usize,
+    // the stack's layer count, which numbers `MtpPlace::LayersAfterStack`
+    first_layer: usize,
     device: Device,
     dtype: inference_tensor::DType,
-    placeholder_kv: Mutex<KvCache>,
     n_predict: usize,
-    // the target's `lm_head` at the drafts' own weight type, or a drafter's own head; verification keeps the target's
+    // the target's `lm_head` at the drafts' own weight type; verification keeps the target's
     draft_lm_head: Option<Arc<dyn QuantMethod>>,
     draft_vocab: Option<DraftVocab>,
     capture: Mutex<Option<Capture>>,
     // the last prompt row's hidden state, whose next token is only known once it is sampled
     pending_tails: Mutex<HashMap<usize, (usize, Tensor)>>,
-    #[cfg(all(feature = "cuda", target_family = "unix"))]
-    graphs: crate::speculative::mtp_graph::MtpGraphs,
+}
+
+/// A chain of drafts under way: what the rows of the later heads start from, and each sequence's last position.
+struct Chain {
+    refresh: Vec<DraftRow>,
+    refresh_tokens: Vec<u32>,
+    refresh_hidden: Tensor,
+    // each draft so far and the hidden state it is read with, `[batch]` and `[batch, hidden]`
+    drafts: Vec<(Tensor, Tensor)>,
+    seq_ids: Vec<usize>,
+    cursor: Vec<usize>,
 }
 
 impl MtpHead<StandardMtpBlock> {
@@ -307,90 +391,118 @@ impl MtpHead<StandardMtpBlock> {
     ) -> Result<Self> {
         let mapper = &*stack.mapper;
         let device = stack.device.clone();
-        let kv_layer_idx = spec.num_layers();
+        let first_layer = spec.num_layers();
+        let window = spec.sliding_window().filter(|_| mtp.sliding);
         let block_spec = DecoderSpec {
             moe: spec.moe.clone().filter(|_| !mtp.dense_block),
-            layer_windows: vec![None; kv_layer_idx + 1],
+            layer_windows: vec![window; first_layer + mtp.heads],
             ..spec.clone()
         };
         let dtype = vb_m.dtype();
-        let rope = spec.rope(&spec.rope, vb_m, &device, is_gptx, dtype)?;
+        let rope = match &spec.local_rope {
+            Some(local) if window.is_some() => local,
+            _ => &spec.rope,
+        };
+        let rope = spec.rope(rope, vb_m, &device, is_gptx, dtype)?;
         let builder = StandardLayers {
             spec: &block_spec,
             ropes: HashMap::from([(device.location(), Arc::new(rope))]),
             local_ropes: None,
         };
-        let comm = mapper.get_comm_for(kv_layer_idx)?;
-        let load = LayerLoad {
-            mapper,
-            layer_idx: kv_layer_idx,
-            loading_isq,
-            comm: &comm,
-            device: &device,
-            attention,
-        };
-        let vb_m = &if mtp.at_root {
-            vb_m.root()
-        } else {
-            vb_m.clone()
-        };
-        let vb_block = vb_m.pp(mtp.block);
-        let (self_attn, mlp) = builder.build(&load, vb_block.clone())?;
-        let names = spec.norm_names;
-        let norm = |vb: ShardedVarBuilder| {
-            Norm::new(
-                spec.norm,
-                spec.hidden_size,
-                spec.rms_norm_eps,
-                mapper.set_nm_device(vb, false),
-            )
-        };
-        let layer = DecoderLayer {
-            self_attn,
-            mlp,
-            norms: LayerNorms {
-                input: names
-                    .input
-                    .map(|name| norm(vb_block.pp(name)))
-                    .transpose()?,
-                pre_ffn: names
-                    .pre_ffn
-                    .map(|name| norm(vb_block.pp(name)))
-                    .transpose()?,
-                post: match (names.post_attn, names.post_ffn) {
-                    (Some(post_attn), Some(post_ffn)) => {
-                        Some((norm(vb_block.pp(post_attn))?, norm(vb_block.pp(post_ffn))?))
+        let stages = (0..mtp.heads)
+            .map(|head| {
+                let kv_layer_idx = first_layer + head;
+                let vb_m = match mtp.place {
+                    MtpPlace::Stack => vb_m.clone(),
+                    MtpPlace::Root => vb_m.root(),
+                    MtpPlace::LayersAfterStack => {
+                        vb_m.pp(spec.module_names.layers).pp(kv_layer_idx)
                     }
-                    (None, None) => None,
-                    _ => inference_tensor::bail!(
-                        "an MTP head's layer names both post norms or neither"
-                    ),
-                },
-            },
-        };
-        Ok(Self::from_parts(MtpHeadParts {
-            embedding_norm: norm(vb_m.pp(mtp.embedding_norm))?,
-            hidden_norm: norm(vb_m.pp(mtp.hidden_norm))?,
-            projection: spec.replicated_linear(
-                2 * spec.hidden_size,
-                spec.hidden_size,
-                false,
-                mapper.set_nm_device(vb_m.pp(mtp.projection), loading_isq),
-            )?,
-            block: StandardMtpBlock::new(
-                layer,
-                mtp.block,
-                names,
-                spec.module_names.self_attn,
-                true,
-            ),
-            final_norm: mtp.final_norm.map(|name| norm(vb_m.pp(name))).transpose()?,
-            names: *mtp,
-            chain_normed: false,
-            kv_layer_idx,
-            device,
-            dtype,
-        }))
+                    MtpPlace::Numbered(layers) => vb_m.pp(layers).pp(head),
+                };
+                let comm = mapper.get_comm_for(kv_layer_idx)?;
+                let load = LayerLoad {
+                    mapper,
+                    layer_idx: kv_layer_idx,
+                    loading_isq,
+                    comm: &comm,
+                    device: &device,
+                    attention,
+                };
+                let vb_block = vb_m.pp(mtp.block);
+                let (self_attn, mlp) = builder.build(&load, vb_block.clone())?;
+                let names = spec.norm_names;
+                let norm = |vb: ShardedVarBuilder| {
+                    Norm::new(
+                        spec.norm,
+                        spec.hidden_size,
+                        spec.rms_norm_eps,
+                        mapper.set_nm_device(vb, false),
+                    )
+                };
+                let layer = DecoderLayer {
+                    streams: None,
+                    self_attn,
+                    mlp,
+                    norms: LayerNorms {
+                        input: names
+                            .input
+                            .map(|name| norm(vb_block.pp(name)))
+                            .transpose()?,
+                        pre_ffn: names
+                            .pre_ffn
+                            .map(|name| norm(vb_block.pp(name)))
+                            .transpose()?,
+                        post: match (names.post_attn, names.post_ffn) {
+                            (Some(post_attn), Some(post_ffn)) => {
+                                Some((norm(vb_block.pp(post_attn))?, norm(vb_block.pp(post_ffn))?))
+                            }
+                            (None, None) => None,
+                            _ => inference_tensor::bail!(
+                                "an MTP head's layer names both post norms or neither"
+                            ),
+                        },
+                    },
+                };
+                let input = MtpInput::Projected {
+                    embedding_norm: norm(vb_m.pp(mtp.embedding_norm))?,
+                    hidden_norm: norm(vb_m.pp(mtp.hidden_norm))?,
+                    projection: spec.replicated_linear(
+                        2 * spec.hidden_size,
+                        spec.hidden_size,
+                        false,
+                        mapper.set_nm_device(vb_m.pp(mtp.projection), loading_isq),
+                    )?,
+                };
+                let block = StandardMtpBlock::new(
+                    layer,
+                    mtp.block,
+                    names,
+                    spec.module_names.self_attn,
+                    true,
+                );
+                let final_norm = mtp.final_norm.map(|name| norm(vb_m.pp(name))).transpose()?;
+                let lm_head = mtp
+                    .lm_head
+                    .map(|name| {
+                        spec.replicated_linear(
+                            spec.hidden_size,
+                            spec.vocab_size,
+                            false,
+                            mapper.set_nm_device(vb_m.pp(name), loading_isq),
+                        )
+                    })
+                    .transpose()?;
+                Ok(MtpStage::new(
+                    input,
+                    block,
+                    final_norm,
+                    lm_head,
+                    kv_layer_idx,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self::with_stages(stages, *mtp, device, dtype))
     }
 }
 
@@ -401,7 +513,7 @@ impl<B: MtpBlock> MtpHead<B> {
         ctx: VulkanDraftCtx<'_>,
         first: Tensor,
         mut draft: MtpDraft,
-        mut cursor: Vec<usize>,
+        chain: &mut Chain,
     ) -> Result<SpeculativeProposalBatch> {
         use rand::Rng;
         let batch = ctx.sequences.len();
@@ -439,27 +551,8 @@ impl<B: MtpBlock> MtpHead<B> {
             if step + 1 == ctx.n_predict {
                 break;
             }
-            let chained = ctx
-                .seq_ids
-                .iter()
-                .zip(cursor.iter_mut())
-                .map(|(&seq_id, position)| {
-                    *position += 1;
-                    DraftRow {
-                        seq_id,
-                        position: *position,
-                    }
-                })
-                .collect::<Vec<_>>();
-            draft = self.forward_rows(
-                ctx.embed,
-                &chained,
-                RowTokens::Device(&drafts),
-                &draft.chain_hidden,
-                ctx.kv_cache,
-                ctx.paged_meta,
-            )?;
-            step_logits = self.draft_logits(ctx.lm_head, &draft.logits_hidden)?;
+            draft = self.next_draft(ctx.pass, chain, RowTokens::Device(&drafts), &draft)?;
+            step_logits = self.draft_logits(step + 1, ctx.lm_head, &draft.logits_hidden)?;
         }
         // [batch, n_predict] tokens, [batch, n_predict, K] supports
         let tokens = Tensor::stack(&tokens, 1)?;
@@ -483,31 +576,46 @@ impl<B: MtpBlock> MtpHead<B> {
         Ok(SpeculativeProposalBatch::new(proposals))
     }
 
-    pub fn from_parts(parts: MtpHeadParts<B>) -> Self {
+    fn with_stages(
+        stages: Vec<MtpStage<B>>,
+        names: MtpSpec,
+        device: Device,
+        dtype: inference_tensor::DType,
+    ) -> Self {
         Self {
-            input: MtpInput::Projected {
-                embedding_norm: parts.embedding_norm,
-                hidden_norm: parts.hidden_norm,
-                projection: parts.projection,
-            },
-            block: parts.block,
-            final_norm: parts.final_norm,
-            mask_first_position: parts.names.mask_first_position,
-            names: parts.names,
+            first_layer: stages.first().map_or(0, |stage| stage.kv_layer_idx),
+            stages,
+            names,
             prefix: None,
-            chain_normed: parts.chain_normed,
-            kv_layer_idx: parts.kv_layer_idx,
-            device: parts.device,
-            dtype: parts.dtype,
-            placeholder_kv: Mutex::new(KvCache::new_normal(PLACEHOLDER_KV_DIM, 1, 1)),
+            device,
+            dtype,
             n_predict: 0,
             draft_lm_head: None,
             draft_vocab: None,
             capture: Mutex::new(None),
             pending_tails: Mutex::new(HashMap::new()),
-            #[cfg(all(feature = "cuda", target_family = "unix"))]
-            graphs: Default::default(),
         }
+    }
+
+    pub fn from_parts(parts: MtpHeadParts<B>) -> Self {
+        let input = MtpInput::Projected {
+            embedding_norm: parts.embedding_norm,
+            hidden_norm: parts.hidden_norm,
+            projection: parts.projection,
+        };
+        let stage = MtpStage::new(
+            input,
+            parts.block,
+            parts.final_norm,
+            parts.lm_head,
+            parts.kv_layer_idx,
+        );
+        Self::with_stages(vec![stage], parts.names, parts.device, parts.dtype)
+    }
+
+    /// The paged layers the heads write, one each.
+    pub fn num_heads(&self) -> usize {
+        self.stages.len()
     }
 
     /// A head whose block reads `concat(embedding, hidden)` itself and drafts through its own `lm_head`.
@@ -518,30 +626,15 @@ impl<B: MtpBlock> MtpHead<B> {
             lm_head,
             vocab,
             names,
-            chain_normed,
             kv_layer_idx,
             device,
             dtype,
         } = parts;
+        let input = MtpInput::Concat;
+        let stage = MtpStage::new(input, block, Some(final_norm), Some(lm_head), kv_layer_idx);
         Self {
-            input: MtpInput::Concat,
-            block,
-            final_norm: Some(final_norm),
-            mask_first_position: false,
-            names,
-            prefix: None,
-            chain_normed,
-            kv_layer_idx,
-            device,
-            dtype,
-            placeholder_kv: Mutex::new(KvCache::new_normal(PLACEHOLDER_KV_DIM, 1, 1)),
-            n_predict: 0,
-            draft_lm_head: Some(lm_head),
             draft_vocab: vocab,
-            capture: Mutex::new(None),
-            pending_tails: Mutex::new(HashMap::new()),
-            #[cfg(all(feature = "cuda", target_family = "unix"))]
-            graphs: Default::default(),
+            ..Self::with_stages(vec![stage], names, device, dtype)
         }
     }
 
@@ -551,12 +644,24 @@ impl<B: MtpBlock> MtpHead<B> {
         self
     }
 
+    /// The first head's block.
     pub fn block(&self) -> &B {
-        &self.block
+        &self.stages[0].block
+    }
+
+    // the head that writes draft `step`
+    fn stage(&self, step: usize) -> &MtpStage<B> {
+        &self.stages[step.min(self.stages.len() - 1)]
     }
 
     /// Draft logits over the target's vocabulary: through `lm_head`, then scattered from a reduced draft vocabulary.
-    fn draft_logits(&self, lm_head: &dyn QuantMethod, hidden: &Tensor) -> Result<Tensor> {
+    fn draft_logits(
+        &self,
+        step: usize,
+        lm_head: &dyn QuantMethod,
+        hidden: &Tensor,
+    ) -> Result<Tensor> {
+        let lm_head = self.stage(step).lm_head.as_deref().unwrap_or(lm_head);
         let logits = lm_head.forward(hidden)?;
         let Some(vocab) = &self.draft_vocab else {
             return Ok(logits);
@@ -571,7 +676,11 @@ impl<B: MtpBlock> MtpHead<B> {
     }
 
     pub fn at_root(&self) -> bool {
-        self.names.at_root
+        self.names.place == MtpPlace::Root
+    }
+
+    pub fn reads_pre_norm(&self) -> bool {
+        self.names.reads_pre_norm
     }
 
     pub fn n_predict(&self) -> usize {
@@ -584,21 +693,29 @@ impl<B: MtpBlock> MtpHead<B> {
         lm_head: &Arc<dyn QuantMethod>,
         isq: Option<IsqType>,
     ) -> Result<()> {
-        if matches!(self.input, MtpInput::Concat) {
+        if matches!(self.stages[0].input, MtpInput::Concat) {
             return Ok(());
         }
+        let Some(isq) = isq else {
+            self.draft_lm_head = None;
+            return Ok(());
+        };
         let device = lm_head.dtype_and_device().1;
-        self.draft_lm_head = isq
-            .map(|isq| {
-                lm_head.clone().apply_isq(
-                    Some(isq),
-                    device.clone(),
-                    &std::sync::atomic::AtomicUsize::new(0),
-                    None,
-                    QuantizeOntoGuard::new(),
-                )
-            })
-            .transpose()?;
+        let quantized = |head: &Arc<dyn QuantMethod>| {
+            head.clone().apply_isq(
+                Some(isq),
+                device.clone(),
+                &std::sync::atomic::AtomicUsize::new(0),
+                None,
+                QuantizeOntoGuard::new(),
+            )
+        };
+        if self.stages[0].lm_head.is_none() {
+            self.draft_lm_head = Some(quantized(lm_head)?);
+        }
+        for own in self.stages.iter_mut().filter_map(|s| s.lm_head.as_mut()) {
+            *own = quantized(own)?;
+        }
         Ok(())
     }
 
@@ -611,7 +728,7 @@ impl<B: MtpBlock> MtpHead<B> {
             .clear();
     }
 
-    /// Keeps the target's post-norm hidden states while drafting is on.
+    /// Keeps the target's hidden states the head reads while drafting is on.
     pub fn record(&self, full: &Tensor, selected: &Tensor) {
         if self.n_predict > 0 {
             *self.capture.lock().expect("mtp capture poisoned") = Some(Capture {
@@ -664,13 +781,17 @@ impl<B: MtpBlock> MtpHead<B> {
     /// each. A drafting step replays it from a CUDA graph per row count.
     fn forward_rows(
         &self,
-        embed: &dyn Fn(&Tensor) -> Result<Tensor>,
+        stage: &MtpStage<B>,
+        pass: &MtpPass<'_>,
         rows: &[DraftRow],
         tokens: RowTokens<'_>,
         hidden: &Tensor,
-        kv_cache: &[(Tensor, Tensor)],
-        paged_meta: &PagedAttentionMeta,
     ) -> Result<MtpDraft> {
+        let MtpPass {
+            embed,
+            kv_cache,
+            paged_meta,
+        } = *pass;
         let n = rows.len();
         let seq_ids = rows.iter().map(|row| row.seq_id).collect::<Vec<_>>();
         let starts = rows.iter().map(|row| row.position).collect::<Vec<_>>();
@@ -680,14 +801,15 @@ impl<B: MtpBlock> MtpHead<B> {
             .to_dtype(self.dtype)?
             .reshape((n, 1, ()))?
             .contiguous()?;
-        let forward = |inputs: MtpForwardInputs<'_>| self.forward_inputs(embed, inputs, kv_cache);
+        let forward =
+            |inputs: MtpForwardInputs<'_>| self.forward_inputs(stage, embed, inputs, kv_cache);
         // a position-0 row's zeroed embedding is masked on the host, which a graph would bake in
         #[cfg(all(feature = "cuda", target_family = "unix"))]
-        if self.block.cuda_decode_graphs()
+        if stage.block.cuda_decode_graphs()
             && paged_meta.sliding_window.is_none()
-            && !(self.mask_first_position && starts.contains(&0))
+            && !(self.names.mask_first_position && starts.contains(&0))
         {
-            let (k, v) = &kv_cache[self.kv_layer_idx];
+            let (k, v) = &kv_cache[stage.kv_layer_idx];
             let run = crate::speculative::mtp_graph::MtpGraphRun {
                 shape: (n, 1),
                 tokens: match &tokens {
@@ -710,7 +832,7 @@ impl<B: MtpBlock> MtpHead<B> {
                 )?,
                 kv: vec![k.id(), v.id()],
             };
-            if let Some(draft) = self.graphs.forward(&run, &forward)? {
+            if let Some(draft) = stage.graphs.forward(&run, &forward)? {
                 return Self::flatten(draft, n);
             }
         }
@@ -740,13 +862,14 @@ impl<B: MtpBlock> MtpHead<B> {
     /// target hidden states, roped from `inputs.metadata`'s positions or else `inputs.starts`.
     fn forward_inputs(
         &self,
+        stage: &MtpStage<B>,
         embed: &dyn Fn(&Tensor) -> Result<Tensor>,
         inputs: MtpForwardInputs<'_>,
         kv_cache: &[(Tensor, Tensor)],
     ) -> Result<MtpDraft> {
         let n = inputs.starts.len();
         let mut embeds = embed(inputs.tokens)?;
-        if self.mask_first_position && inputs.starts.contains(&0) {
+        if self.names.mask_first_position && inputs.starts.contains(&0) {
             let keep = inputs
                 .starts
                 .iter()
@@ -755,7 +878,7 @@ impl<B: MtpBlock> MtpHead<B> {
             let keep = Tensor::from_vec(keep, (n, 1, 1), &self.device)?.to_dtype(embeds.dtype())?;
             embeds = embeds.broadcast_mul(&keep)?;
         }
-        let xs = match &self.input {
+        let xs = match &stage.input {
             MtpInput::Projected {
                 embedding_norm,
                 hidden_norm,
@@ -778,15 +901,15 @@ impl<B: MtpBlock> MtpHead<B> {
             Some((kv_cache, inputs.metadata)),
             &flash,
         );
-        let mut placeholder = self.placeholder_kv.lock().expect("mtp cache poisoned");
-        let block_out = self
+        let mut placeholder = stage.placeholder_kv.lock().expect("mtp cache poisoned");
+        let block_out = stage
             .block
-            .forward(&xs, &mut placeholder, &mut ctx, self.kv_layer_idx)?;
-        let logits_hidden = match &self.final_norm {
+            .forward(&xs, &mut placeholder, &mut ctx, stage.kv_layer_idx)?;
+        let logits_hidden = match &stage.final_norm {
             Some(norm) => norm.forward(&block_out)?,
             None => block_out.clone(),
         };
-        let chain_hidden = if self.chain_normed {
+        let chain_hidden = if self.names.chain_normed {
             logits_hidden.clone()
         } else {
             block_out
@@ -797,7 +920,77 @@ impl<B: MtpBlock> MtpHead<B> {
         })
     }
 
-    /// Catches the head up over a prompt chunk: row p takes token p+1 and the target's hidden at p, except the last
+    // the heads the configured number of drafts goes through
+    fn active_stages(&self) -> &[MtpStage<B>] {
+        &self.stages[..self.stages.len().min(self.n_predict.max(1))]
+    }
+
+    /// The draft after `draft`, whose tokens are `drafts`. A lone head reads that one row more. The next of several has
+    /// K/V of its own, so it reads the kept rows and every draft so far.
+    fn next_draft(
+        &self,
+        pass: &MtpPass<'_>,
+        chain: &mut Chain,
+        drafts: RowTokens<'_>,
+        draft: &MtpDraft,
+    ) -> Result<MtpDraft> {
+        let batch = chain.seq_ids.len();
+        if self.stages.len() == 1 {
+            let rows = chain
+                .seq_ids
+                .iter()
+                .zip(chain.cursor.iter_mut())
+                .map(|(&seq_id, position)| {
+                    *position += 1;
+                    DraftRow {
+                        seq_id,
+                        position: *position,
+                    }
+                })
+                .collect::<Vec<_>>();
+            return self.forward_rows(&self.stages[0], pass, &rows, drafts, &draft.chain_hidden);
+        }
+        let drafts = match drafts {
+            RowTokens::Host(drafts) => Tensor::from_vec(drafts, (batch,), &self.device)?,
+            RowTokens::Device(drafts) => drafts.reshape((batch,))?,
+        };
+        chain.drafts.push((drafts, draft.chain_hidden.clone()));
+        let refresh = Tensor::from_vec(
+            chain.refresh_tokens.clone(),
+            (chain.refresh_tokens.len(),),
+            &self.device,
+        )?;
+        let (mut tokens, mut hidden) = (vec![&refresh], vec![&chain.refresh_hidden]);
+        let mut rows = chain.refresh.clone();
+        for (step, (drafts, states)) in chain.drafts.iter().enumerate() {
+            tokens.push(drafts);
+            hidden.push(states);
+            rows.extend(
+                chain
+                    .seq_ids
+                    .iter()
+                    .zip(&chain.cursor)
+                    .map(|(&seq_id, position)| DraftRow {
+                        seq_id,
+                        position: position + 1 + step,
+                    }),
+            );
+        }
+        let out = self.forward_rows(
+            self.stage(chain.drafts.len()),
+            pass,
+            &rows,
+            RowTokens::Device(&Tensor::cat(&tokens, 0)?),
+            &Tensor::cat(&hidden, 0)?,
+        )?;
+        let last = |t: Tensor| t.narrow(0, rows.len() - batch, batch)?.contiguous();
+        Ok(MtpDraft {
+            logits_hidden: last(out.logits_hidden)?,
+            chain_hidden: last(out.chain_hidden)?,
+        })
+    }
+
+    /// Catches the heads up over a prompt chunk: row p takes token p+1 and the target's hidden at p, except the last
     /// prompt row, kept until its next token is sampled.
     pub fn prefill(
         &self,
@@ -850,14 +1043,20 @@ impl<B: MtpBlock> MtpHead<B> {
             return Ok(());
         }
         let hidden = Tensor::cat(&hidden_rows, 0)?;
-        self.forward_rows(
+        let pass = MtpPass {
             embed,
-            &rows,
-            RowTokens::Host(tokens),
-            &hidden,
             kv_cache,
             paged_meta,
-        )?;
+        };
+        for stage in self.active_stages() {
+            self.forward_rows(
+                stage,
+                &pass,
+                &rows,
+                RowTokens::Host(tokens.clone()),
+                &hidden,
+            )?;
+        }
         Ok(())
     }
 
@@ -885,7 +1084,7 @@ impl<B: MtpBlock> MtpHead<B> {
             metadata: paged_meta,
             kv_cache,
         } = ctx.cache;
-        if kv_cache.len() <= self.kv_layer_idx {
+        if kv_cache.len() < self.first_layer + self.stages.len() {
             inference_tensor::bail!("the paged cache has no MTP layer");
         }
         let selected = match self.capture.lock().expect("mtp capture poisoned").as_ref() {
@@ -938,13 +1137,22 @@ impl<B: MtpBlock> MtpHead<B> {
         tails.retain(|seq_id, _| ctx.seq_ids.contains(seq_id));
         drop(tails);
         let hidden = Tensor::cat(&hidden_rows, 0)?;
-        let out = self.forward_rows(
+        let pass = MtpPass {
             embed,
-            &rows,
-            RowTokens::Host(row_tokens),
-            &hidden,
             kv_cache,
             paged_meta,
+        };
+        // the heads past this chain's drafts still have to read the rows it keeps
+        for stage in self.active_stages().iter().skip(n_predict) {
+            let tokens = RowTokens::Host(row_tokens.clone());
+            self.forward_rows(stage, &pass, &rows, tokens, &hidden)?;
+        }
+        let out = self.forward_rows(
+            &self.stages[0],
+            &pass,
+            &rows,
+            RowTokens::Host(row_tokens.clone()),
+            &hidden,
         )?;
         #[allow(clippy::cast_possible_truncation)]
         let last = Tensor::from_vec(
@@ -956,10 +1164,16 @@ impl<B: MtpBlock> MtpHead<B> {
             logits_hidden: out.logits_hidden.index_select(&last, 0)?,
             chain_hidden: out.chain_hidden.index_select(&last, 0)?,
         };
-        let mut cursor = last_rows
-            .iter()
-            .map(|&row| rows[row].position)
-            .collect::<Vec<_>>();
+        let mut chain = Chain {
+            cursor: last_rows.iter().map(|&row| rows[row].position).collect(),
+            seq_ids: ctx.seq_ids.to_vec(),
+            refresh: rows,
+            refresh_tokens: row_tokens,
+            refresh_hidden: hidden
+                .to_device(&self.device)?
+                .to_dtype(draft.chain_hidden.dtype())?,
+            drafts: Vec::new(),
+        };
 
         // drafts left on the device reach the verifier without a read-back of their own
         #[cfg(feature = "cuda")]
@@ -978,7 +1192,7 @@ impl<B: MtpBlock> MtpHead<B> {
                 let mut samples = Vec::with_capacity(n_predict);
                 let mut logits = Vec::with_capacity(n_predict);
                 for step in 0..n_predict {
-                    let step_logits = self.draft_logits(lm_head, &draft.logits_hidden)?;
+                    let step_logits = self.draft_logits(step, lm_head, &draft.logits_hidden)?;
                     let vocab = step_logits.dim(D::Minus1)?;
                     let drafts = match &sampler {
                         Some(sampler) => {
@@ -997,29 +1211,11 @@ impl<B: MtpBlock> MtpHead<B> {
                     if step + 1 == n_predict {
                         break;
                     }
-                    let chained = ctx
-                        .seq_ids
-                        .iter()
-                        .zip(cursor.iter_mut())
-                        .map(|(&seq_id, position)| {
-                            *position += 1;
-                            DraftRow {
-                                seq_id,
-                                position: *position,
-                            }
-                        })
-                        .collect::<Vec<_>>();
                     // a row with no finite logits drafts an invalid id, which the embedding must not read
                     #[allow(clippy::cast_possible_truncation)]
                     let drafts = drafts.clamp(0u32, (vocab - 1) as u32)?;
-                    draft = self.forward_rows(
-                        embed,
-                        &chained,
-                        RowTokens::Device(&drafts),
-                        &draft.chain_hidden,
-                        kv_cache,
-                        paged_meta,
-                    )?;
+                    draft =
+                        self.next_draft(&pass, &mut chain, RowTokens::Device(&drafts), &draft)?;
                 }
                 // [batch, n_predict]
                 let tokens = Tensor::stack(&steps, 1)?;
@@ -1073,7 +1269,7 @@ impl<B: MtpBlock> MtpHead<B> {
         if draft.chain_hidden.device().is_vulkan()
             && ctx.sequences.iter().all(|seq| !seq.sampler().is_argmax())
         {
-            let first = self.draft_logits(lm_head, &draft.logits_hidden)?;
+            let first = self.draft_logits(0, lm_head, &draft.logits_hidden)?;
             if ctx
                 .sequences
                 .iter()
@@ -1082,18 +1278,15 @@ impl<B: MtpBlock> MtpHead<B> {
                 return self
                     .vulkan_sampled_drafts(
                         VulkanDraftCtx {
-                            embed,
+                            pass: &pass,
                             lm_head,
-                            kv_cache,
-                            paged_meta,
                             sequences: ctx.sequences,
-                            seq_ids: ctx.seq_ids,
                             rng: &ctx.rng,
                             n_predict,
                         },
                         first,
                         draft,
-                        cursor,
+                        &mut chain,
                     )
                     .map(Some);
             }
@@ -1106,7 +1299,7 @@ impl<B: MtpBlock> MtpHead<B> {
             let mut steps = Vec::with_capacity(n_predict);
             let mut logits = Vec::with_capacity(n_predict);
             for step in 0..n_predict {
-                let step_logits = self.draft_logits(lm_head, &draft.logits_hidden)?;
+                let step_logits = self.draft_logits(step, lm_head, &draft.logits_hidden)?;
                 let drafts = step_logits
                     .argmax(D::Minus1)?
                     .to_dtype(inference_tensor::DType::U32)?;
@@ -1115,27 +1308,8 @@ impl<B: MtpBlock> MtpHead<B> {
                 if step + 1 == n_predict {
                     break;
                 }
-                let chained = ctx
-                    .seq_ids
-                    .iter()
-                    .zip(cursor.iter_mut())
-                    .map(|(&seq_id, position)| {
-                        *position += 1;
-                        DraftRow {
-                            seq_id,
-                            position: *position,
-                        }
-                    })
-                    .collect::<Vec<_>>();
                 // an argmax is always a vocabulary id, so no clamp (a host round trip on Vulkan)
-                draft = self.forward_rows(
-                    embed,
-                    &chained,
-                    RowTokens::Device(&drafts),
-                    &draft.chain_hidden,
-                    kv_cache,
-                    paged_meta,
-                )?;
+                draft = self.next_draft(&pass, &mut chain, RowTokens::Device(&drafts), &draft)?;
             }
             // [batch, n_predict] tokens, [batch, n_predict, vocab] logits
             let tokens = Tensor::stack(&steps, 1)?;
@@ -1169,7 +1343,7 @@ impl<B: MtpBlock> MtpHead<B> {
         let mut supports: Option<Vec<Vec<crate::sampler::RankedProbs>>> =
             Some((0..batch).map(|_| Vec::with_capacity(n_predict)).collect());
         for step in 0..n_predict {
-            let step_logits = self.draft_logits(lm_head, &draft.logits_hidden)?;
+            let step_logits = self.draft_logits(step, lm_head, &draft.logits_hidden)?;
             let (drafts, step_supports) = crate::speculative::proposer::sample_ranked_draft_rows(
                 &step_logits,
                 ctx.sequences,
@@ -1191,26 +1365,7 @@ impl<B: MtpBlock> MtpHead<B> {
             if step + 1 == n_predict {
                 break;
             }
-            let chained = ctx
-                .seq_ids
-                .iter()
-                .zip(cursor.iter_mut())
-                .map(|(&seq_id, position)| {
-                    *position += 1;
-                    DraftRow {
-                        seq_id,
-                        position: *position,
-                    }
-                })
-                .collect::<Vec<_>>();
-            draft = self.forward_rows(
-                embed,
-                &chained,
-                RowTokens::Host(drafts),
-                &draft.chain_hidden,
-                kv_cache,
-                paged_meta,
-            )?;
+            draft = self.next_draft(&pass, &mut chain, RowTokens::Host(drafts), &draft)?;
         }
         // the draws' own supports, on the host, so the verifier need not rank the draft logits again
         if let Some(rows) = supports
@@ -1247,25 +1402,41 @@ impl<B: MtpBlock> MtpHead<B> {
             }
             None => uvb_m,
         };
-        if let MtpInput::Projected {
-            embedding_norm,
-            hidden_norm,
-            ..
-        } = &self.input
-        {
-            embedding_norm.add_residual(&uvb_head.pp(self.names.embedding_norm));
-            hidden_norm.add_residual(&uvb_head.pp(self.names.hidden_norm));
+        for (head, stage) in self.stages.iter().enumerate() {
+            let owned_stage;
+            let uvb_head = match self.names.place {
+                MtpPlace::LayersAfterStack => {
+                    owned_stage = uvb_head.pp("layers").pp(self.first_layer + head);
+                    &owned_stage
+                }
+                MtpPlace::Numbered(layers) => {
+                    owned_stage = uvb_head.pp(layers).pp(head);
+                    &owned_stage
+                }
+                MtpPlace::Stack | MtpPlace::Root => uvb_head,
+            };
+            if let MtpInput::Projected {
+                embedding_norm,
+                hidden_norm,
+                ..
+            } = &stage.input
+            {
+                embedding_norm.add_residual(&uvb_head.pp(self.names.embedding_norm));
+                hidden_norm.add_residual(&uvb_head.pp(self.names.hidden_norm));
+            }
+            if let (Some(norm), Some(name)) = (&stage.final_norm, self.names.final_norm) {
+                norm.add_residual(&uvb_head.pp(name));
+            }
+            stage.block.add_residual(uvb_head);
         }
-        if let (Some(norm), Some(name)) = (&self.final_norm, self.names.final_norm) {
-            norm.add_residual(&uvb_head.pp(name));
-        }
-        self.block.add_residual(uvb_head);
     }
 }
 
 /// Built-in MTP head erased over its block type for storage inside [`super::CausalLm`].
 pub(super) trait BuiltinMtpHead: ChainHead {
     fn at_root(&self) -> bool;
+    fn num_heads(&self) -> usize;
+    fn reads_pre_norm(&self) -> bool;
     fn set_n_predict(&mut self, n_predict: usize);
     fn set_draft_lm_head(
         &mut self,
@@ -1280,6 +1451,12 @@ pub(super) trait BuiltinMtpHead: ChainHead {
 impl<B: MtpBlock + 'static> BuiltinMtpHead for MtpHead<B> {
     fn at_root(&self) -> bool {
         MtpHead::at_root(self)
+    }
+    fn num_heads(&self) -> usize {
+        MtpHead::num_heads(self)
+    }
+    fn reads_pre_norm(&self) -> bool {
+        MtpHead::reads_pre_norm(self)
     }
     fn set_n_predict(&mut self, n_predict: usize) {
         MtpHead::set_n_predict(self, n_predict);

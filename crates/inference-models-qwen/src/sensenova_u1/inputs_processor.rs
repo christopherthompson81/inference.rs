@@ -4,7 +4,7 @@ use inference_vision::PilFilter;
 use crate::media_inputs::{
     image_prompt::{
         ImageGrid, ImagePrompt, PixelDefaults, PreparedImage, PromptPositions, PromptToken,
-        rgb_pixels, unusable_image,
+        fitted_cells, rgb_pixels, unusable_image,
     },
     preprocessor_config::PreProcessorConfig,
 };
@@ -37,25 +37,6 @@ impl SenseNovaImagePrompt {
             image_token: cfg.image_token_id,
             patch_size: cfg.vision_config.patch_size,
         }
-    }
-}
-
-/// `(height, width)` in whole cells of `cell` pixels, scaled where they hold too few or too many pixels.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-#[allow(clippy::cast_precision_loss)]
-fn fitted((height, width): (usize, usize), cell: usize) -> (usize, usize) {
-    let sides = |scale: f64, round: fn(f64) -> f64| {
-        let side = |side: usize| (round(side as f64 * scale / cell as f64) as usize).max(1) * cell;
-        (side(height), side(width))
-    };
-    let (rows, cols) = sides(1., f64::round_ties_even);
-    let scale = |pixels: usize| (pixels as f64 / (height * width) as f64).sqrt();
-    if rows * cols > MAX_PIXELS {
-        sides(scale(MAX_PIXELS), f64::floor)
-    } else if rows * cols < MIN_PIXELS {
-        sides(scale(MIN_PIXELS), f64::ceil)
-    } else {
-        (rows, cols)
     }
 }
 
@@ -134,7 +115,7 @@ impl ImagePrompt for SenseNovaImagePrompt {
         if short == 0 || long > MAX_ASPECT_RATIO * short {
             return Err(unusable_image(MODEL, image));
         }
-        let (height, width) = fitted(size, self.patch_size * MERGE);
+        let (height, width) = fitted_cells(size, self.patch_size * MERGE, (MIN_PIXELS, MAX_PIXELS));
         let grid = (height / self.patch_size, width / self.patch_size);
         Ok(PreparedImage {
             pixels: rgb_pixels(&opaque(image), (height, width), config, &PIXELS)?,
@@ -172,6 +153,7 @@ mod tests {
 
     #[test]
     fn sides_are_whole_cells_within_the_pixel_limits() {
+        let fitted = |size, cell| fitted_cells(size, cell, (MIN_PIXELS, MAX_PIXELS));
         assert_eq!(fitted((427, 640), 32), (416, 640));
         assert_eq!(fitted((90, 150), 32), (224, 352));
         assert_eq!(fitted((4000, 3000), 32), (2336, 1760));

@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::attention::AttentionMask;
 use crate::decoder::{LayerAttention, LayerFfn};
 use crate::deepseek_family::{
-    FamilyConfig, LayerCtx, MlaAttention, MlaConfig, MoeOrMlp, MoeSpec, OutputGate, SharedExpert,
+    FamilyConfig, LayerCtx, MlaAttention, MlaConfig, MoeOrMlp, MoeSpec, SharedExpert, VALUE_GATE,
     mla_softmax_scale,
 };
 use crate::device_map::DeviceMappedMask;
@@ -219,6 +219,8 @@ impl Config {
             tie_word_embeddings: self.tie_word_embeddings,
             embed_scale: None,
             logit_scale: None,
+            streams: None,
+            mtp_names: None,
             hidden_act,
             quantization_config: self.quantization_config.clone(),
             moe: Some(MoeSpec {
@@ -242,6 +244,7 @@ impl Config {
                 },
                 expert_proj_names: crate::moe::ExpertProjNames::MIXTRAL,
                 latent_hidden_size: self.latent_hidden_size(),
+                expert_act: None,
             }),
             window: None,
             windowed: None,
@@ -259,7 +262,8 @@ impl Config {
                 qk_norm_eps: None,
                 dsa: None,
                 dsa_full_layers: Vec::new(),
-                output_gate: Some(OutputGate::PerValue),
+                output_gate: Some(VALUE_GATE),
+                sinks: None,
                 rescaled_latents: false,
                 rope_key_norm: false,
                 attention_temperature: None,

@@ -246,6 +246,7 @@ impl Config {
             interleaved_rope: true,
             index_kpool: self.index_kpool,
             index_kpool_always_select_tail: self.index_kpool_always_select_tail,
+            ..DsaConfig::DEEPSEEK
         }
     }
 
@@ -258,7 +259,7 @@ impl Config {
             if limit <= 0.0 {
                 inference_tensor::bail!("GLM-5.3-Flash swiglu_limit must be positive, got {limit}");
             }
-            return Ok(Activation::ClampedSilu(limit));
+            return Ok(Activation::silu_of_clamped(limit));
         }
         match self.hidden_act.as_str() {
             "silu" => Ok(Activation::Silu),
@@ -325,6 +326,8 @@ impl Config {
             tie_word_embeddings: self.tie_word_embeddings,
             embed_scale: None,
             logit_scale: None,
+            streams: None,
+            mtp_names: None,
             hidden_act,
             quantization_config: self.quantization_config.clone(),
             moe: (self.n_routed_experts > 0).then(|| MoeSpec {
@@ -348,6 +351,7 @@ impl Config {
                 },
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
                 latent_hidden_size: None,
+                expert_act: None,
             }),
             window: None,
             windowed: None,
@@ -366,6 +370,7 @@ impl Config {
                 dsa: Some(self.dsa_config()),
                 dsa_full_layers: self.dsa_full_layers(),
                 output_gate: None,
+                sinks: None,
                 rescaled_latents: false,
                 rope_key_norm: false,
                 attention_temperature: None,
@@ -963,6 +968,7 @@ fn build_mtp_head(
         )
     };
     let layer = DecoderLayer {
+        streams: None,
         self_attn,
         mlp,
         norms: LayerNorms {
@@ -986,14 +992,8 @@ fn build_mtp_head(
         mtp_mapper.set_nm_device(vb_mtp.pp("eh_proj"), loading_isq),
     )?;
     let names = MtpSpec {
-        embedding_norm: "enorm",
-        hidden_norm: "hnorm",
-        projection: "eh_proj",
-        block: "",
-        final_norm: has_shared_norm.then_some("shared_head.norm"),
-        dense_block: false,
-        mask_first_position: false,
-        at_root: false,
+        final_norm: MtpSpec::DEEPSEEK.final_norm.filter(|_| has_shared_norm),
+        ..MtpSpec::DEEPSEEK
     };
     Ok(MtpHead::from_parts(MtpHeadParts {
         embedding_norm: norm(vb_mtp.pp("enorm"))?,
@@ -1002,12 +1002,11 @@ fn build_mtp_head(
         block: StandardMtpBlock::new(layer, "", NormNames::PRE, "self_attn", false),
         final_norm: Some(final_norm),
         names,
-        chain_normed: true,
+        lm_head: None,
         kv_layer_idx: mtp_idx,
         device: device.clone(),
         dtype,
-    })
-    .with_prefix(format!("layers.{mtp_idx}")))
+    }))
 }
 
 impl IsqModel for Model {

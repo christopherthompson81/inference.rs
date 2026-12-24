@@ -53,7 +53,7 @@ inference_nn::json_config!(
     glm4_moe_lite::Glm4MoeLiteConfig,
     glm5v::config::Config,
     glm_moe_dsa::GlmMoeDsaConfig,
-    hy4::Hy4Config,
+    hy4::Config,
     kimi_linear::Config,
     kimi_vl::config::Config,
     minicpm3::MiniCpm3Config,

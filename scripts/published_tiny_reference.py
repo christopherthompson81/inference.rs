@@ -28,6 +28,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 import llama_cpp_tiny_reference as llama_cpp
+import published_tiny_mtp
 import torch
 from llama_cpp_tiny_reference import (
     DECODE_STEPS,
@@ -72,25 +73,25 @@ def restore_default_rope_init():
     ROPE_INIT_FUNCTIONS.setdefault("default", default)
 
 
-def greedy(model, prompt):
+def greedy(model, prompt, steps=DECODE_STEPS):
     ids, cache, tokens, rows = torch.tensor([prompt]), None, [], []
     with torch.no_grad():
-        for step in range(DECODE_STEPS + 1):
+        for step in range(steps + 1):
             out = model(input_ids=ids, past_key_values=cache, use_cache=True)
             cache = out.past_key_values
             rows += out.logits[0, -PROMPT_ROWS if step == 0 else -1 :].float().tolist()
             ids = torch.tensor([[int(out.logits[0, -1].argmax())]])
             tokens.append(int(ids))
-    return tokens[:DECODE_STEPS], rows
+    return tokens[:steps], rows
 
 
-def remote_model(checkpoint):
+def remote_model(checkpoint, config=None):
     """Built directly: `from_pretrained` starts on the meta device, where transformers 4 code loses its RoPE buffers."""
     from safetensors.torch import load_file
     from transformers import AutoConfig
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-    config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
+    config = config or AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
     model_class = get_class_from_dynamic_module(config.auto_map["AutoModelForCausalLM"], checkpoint)
     weights = {}
     for file in sorted(checkpoint.glob("*.safetensors")):
@@ -103,6 +104,10 @@ def remote_model(checkpoint):
         model_class._tied_weights_keys = {"lm_head.weight": embedding}
         weights["lm_head.weight"] = weights[embedding]
     model = model_class(config)
+    # Python code leaves the MTP layers after the stack to the serving engines
+    mtp = range(config.num_hidden_layers, config.num_hidden_layers + getattr(config, "num_nextn_predict_layers", 0))
+    weights = {name: weight for name, weight in weights.items()
+               if not name.startswith(tuple(f"model.layers.{layer}." for layer in mtp))}
     model.load_state_dict(weights, strict=True)
     return model.float().eval()
 
@@ -935,12 +940,207 @@ def dots3_model(checkpoint):
     return model.eval()
 
 
+HY3 = IDS | {
+    "architectures": ["HYV3ForCausalLM"], "dtype": "bfloat16", "enable_attention_fp32_softmax": False,
+    "enable_lm_head_fp32": True, "enable_moe_fp32_combine": False, "expert_hidden_dim": 24, "first_k_dense_replace": 1,
+    "head_dim": 16, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.006, "intermediate_size": 96,
+    "max_position_embeddings": 512, "model_type": "hy_v3", "moe_intermediate_size": 24,
+    "moe_router_enable_expert_bias": True, "moe_router_use_sigmoid": True, "num_attention_heads": 4, "num_experts": 6,
+    "num_experts_per_tok": 2, "num_hidden_layers": 3, "num_key_value_heads": 2, "num_nextn_predict_layers": 1,
+    "num_shared_experts": 1, "output_router_logits": True, "qk_norm": True, "rms_norm_eps": 1e-05,
+    "rope_parameters": {"rope_theta": 11158840.0, "rope_type": "default"}, "route_norm": True,
+    "router_scaling_factor": 2.826, "tie_word_embeddings": False, "use_cache": True, "use_grouped_mm": False,
+}
+
+
+def gated(name, hidden, ff, std=llama_cpp.STD):
+    shapes = {"gate_proj": (ff, hidden), "up_proj": (ff, hidden), "down_proj": (hidden, ff)}
+    return {f"{name}.{part}.weight": rand(*shape, std=std) for part, shape in shapes.items()}
+
+
+def uneven_norm(size):
+    """The weight of a stack's last norm that MTP heads can tell the two sides of."""
+    return (0.7 * torch.randn(size)).exp().to(BF16)
+
+
+def hy3_weights(c):
+    hidden, layers = c["hidden_size"], c["num_hidden_layers"]
+    blocks = layers + c["num_nextn_predict_layers"]
+    tensors = llama_weights(c | {"num_hidden_layers": blocks}, mlp=())
+    for layer in range(blocks):
+        p = f"model.layers.{layer}"
+        tensors |= {f"{p}.self_attn.{name}.weight": norm(c["head_dim"], BF16) for name in ["q_norm", "k_norm"]}
+        if layer < c["first_k_dense_replace"]:
+            tensors |= gated(f"{p}.mlp", hidden, c["intermediate_size"])
+            continue
+        tensors[f"{p}.mlp.router.gate.weight"] = rand(c["num_experts"], hidden)
+        tensors[f"{p}.mlp.expert_bias"] = rand(c["num_experts"], std=0.5)
+        for name in ["shared_mlp", *(f"experts.{expert}" for expert in range(c["num_experts"]))]:
+            tensors |= gated(f"{p}.mlp.{name}", hidden, c["moe_intermediate_size"])
+        if layer >= layers:
+            tensors[f"{p}.eh_proj.weight"] = rand(hidden, 2 * hidden)
+            tensors |= {f"{p}.{name}.weight": norm(hidden, BF16) for name in ["enorm", "hnorm", "final_layernorm"]}
+    return tensors
+
+
+def hy3_model(checkpoint):
+    from transformers import HYV3ForCausalLM
+
+    model, info = HYV3ForCausalLM.from_pretrained(
+        checkpoint, dtype=torch.float32, attn_implementation="eager", output_loading_info=True)
+    mtp = f"model.layers.{model.config.num_hidden_layers}."
+    unknown = [name for name in info["unexpected_keys"] if not name.startswith(mtp)]
+    assert not unknown and not info["missing_keys"] and not info["mismatched_keys"], info
+    return model.eval()
+
+
+# one full layer to three sliding ones, the MTP layers sliding, and caps the weights reach
+STEP3P5 = {
+    "architectures": ["Step3p5ForCausalLM"], "att_impl_type": "GQA",
+    "attention_other_setting": {"attention_type": "sliding_attention", "head_dim": 16, "num_attention_groups": 2,
+                                "num_attention_heads": 6, "true_head_dim": 16},
+    "auto_map": {"AutoConfig": "configuration_step3p5.Step3p5Config",
+                 "AutoModelForCausalLM": "modeling_step3p5.Step3p5ForCausalLM"},
+    "bos_token_id": 0, "eos_token_id": [1, 2, 5], "head_dim": 16, "hidden_size": HIDDEN, "intermediate_size": 96,
+    "layer_types": ["full_attention", *["sliding_attention"] * 3, "full_attention", *["sliding_attention"] * 3],
+    "max_position_embeddings": 512, "max_seq_len": 512, "model_type": "step3p5", "moe_every_n_layer": 1,
+    "moe_intermediate_size": 24, "moe_layer_offset": 0, "moe_layers_enum": "1,2,3,4", "moe_num_experts": 6,
+    "moe_router_activation": "sigmoid", "moe_router_scaling_factor": 3.0, "moe_top_k": 2, "need_fp32_gate": True,
+    "norm_expert_weight": True, "num_attention_groups": 2, "num_attention_heads": 4, "num_hidden_layers": 5,
+    "num_nextn_predict_layers": 3, "partial_rotary_factors": [0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0],
+    "rope_scaling": {"factor": 2.0, "high_freq_factor": 32.0, "low_freq_factor": 1.0,
+                     "original_max_position_embeddings": 32, "rope_type": "llama3"},
+    "rope_theta": [5000000.0, *[10000.0] * 3, 5000000.0, *[10000.0] * 3], "share_expert_dim": 24, "sink": False,
+    "sliding_window": 8, "swiglu_limits": [0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0],
+    "swiglu_limits_shared": [0.0, 0.0, 0.0, 0.0, 0.75, 0.0, 0.0, 0.0], "tie_word_embeddings": False,
+    "torch_dtype": "bfloat16", "use_head_wise_attn_gate": True, "use_moe": True, "use_moe_router_bias": True,
+    "use_qk_norm": True, "use_rope_layers": [], "vocab_size": VOCAB, "yarn_only_types": ["full_attention"],
+    "zero_centered": True,
+}
+
+
+def llama3_frequencies(config, device=None, **_):
+    """transformers 4's function, which reads the flat config the code below sets for each layer."""
+    dim = int(config.head_dim * config.partial_rotary_factor)
+    frequencies = 1.0 / config.rope_theta ** (torch.arange(0, dim, 2).float() / dim)
+    scaling = config.rope_parameters
+    factor, original = scaling["factor"], scaling["original_max_position_embeddings"]
+    low, high = scaling["low_freq_factor"], scaling["high_freq_factor"]
+    lengths = 2 * torch.pi / frequencies
+    share = (original / lengths - low) / (high - low)
+    smoothed = (1 - share) * frequencies / factor + share * frequencies
+    scaled = torch.where(lengths > original / low, frequencies / factor, smoothed)
+    return torch.where(lengths < original / high, frequencies, scaled), 1.0
+
+
+def step3p5_config(config_class, fields):
+    """Its code is written for transformers 4, which neither checks `layer_types` nor moves `rope_theta`."""
+    late = {name: fields[name] for name in ["layer_types", "rope_theta"]} | {"pad_token_id": None}
+    # one name for two things in transformers 5, where a layer that clears one would clear the other
+    config_class.rope_scaling = property(lambda _: fields["rope_scaling"], lambda *_: None)
+    config = config_class(**{k: v for k, v in fields.items() if k not in (*late, "rope_scaling")})
+    for name, value in late.items():
+        setattr(config, name, value)
+    config._attn_implementation = "eager"
+    return config
+
+
+def step3p5_built(build):
+    """`build`'s model, with what its code expects of transformers 4."""
+    from transformers import masking_utils
+    from transformers.initialization import no_init_weights
+    from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+
+    restore_default_rope_init()
+    llama3 = ROPE_INIT_FUNCTIONS["llama3"]
+    ROPE_INIT_FUNCTIONS["llama3"] = llama3_frequencies
+    # initializing would build every layer's frequencies again, from the config the last one left
+    with no_init_weights():
+        model = build()
+    ROPE_INIT_FUNCTIONS["llama3"] = llama3
+    code = sys.modules[type(model).__module__]
+    for name in ["create_causal_mask", "create_sliding_window_causal_mask"]:
+        # transformers 5 renamed one argument and dropped another
+        def renamed(mask=getattr(masking_utils, name), cache_position=None, **kwargs):
+            embeds = kwargs.pop("input_embeds", None)
+            return mask(**kwargs if embeds is None else kwargs | {"inputs_embeds": embeds})
+
+        setattr(code, name, renamed)
+    return model
+
+
+def step3p5_model(checkpoint):
+    from transformers import DynamicCache
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    config_class = get_class_from_dynamic_module("configuration_step3p5.Step3p5Config", checkpoint)
+    config = step3p5_config(config_class, json.loads((checkpoint / "config.json").read_text()))
+    model = step3p5_built(lambda: remote_model(checkpoint, config))
+
+    def forward(input_ids, past_key_values, use_cache):
+        # the code fills the cache it is given and returns none
+        cache = past_key_values or DynamicCache()
+        return types.SimpleNamespace(
+            logits=model(input_ids=input_ids, past_key_values=cache, use_cache=use_cache).logits, past_key_values=cache)
+
+    forward.model = model.model
+    return forward
+
+
+# norms scale by one more than these
+def centered(size):
+    return 0.5 * norm(size, BF16) - 0.5
+
+
+def step3p5_weights(c):
+    hidden, layers, head = c["hidden_size"], c["num_hidden_layers"], c["head_dim"]
+    # an answer has no token that the tokenizer lacks
+    lm_head = rand(VOCAB, hidden)
+    lm_head[VOCAB - 5:] = 0
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm.weight": uneven_norm(hidden) - 1,
+               "lm_head.weight": lm_head}
+    for layer in range(layers + c["num_nextn_predict_layers"]):
+        p = f"model.layers.{layer}"
+        sliding = c["layer_types"][layer] == "sliding_attention"
+        heads = c["attention_other_setting"]["num_attention_heads"] if sliding else c["num_attention_heads"]
+        q, kv = heads * head, c["num_attention_groups"] * head
+        shapes = {"q_proj": (q, hidden), "k_proj": (kv, hidden), "v_proj": (kv, hidden), "o_proj": (hidden, q),
+                  "g_proj": (heads, hidden)}
+        tensors |= {f"{p}.self_attn.{name}.weight": rand(*shape) for name, shape in shapes.items()}
+        tensors |= {f"{p}.self_attn.{name}.weight": centered(head) for name in ["q_norm", "k_norm"]}
+        tensors |= {f"{p}.{name}.weight": centered(hidden) for name in ["input_layernorm", "post_attention_layernorm"]}
+        if str(layer) not in c["moe_layers_enum"].split(","):
+            tensors |= gated(f"{p}.mlp", hidden, c["intermediate_size"])
+        else:
+            experts, ff = c["moe_num_experts"], c["moe_intermediate_size"]
+            tensors |= gated(f"{p}.share_expert", hidden, c["share_expert_dim"])
+            tensors |= {
+                f"{p}.moe.gate.weight": rand(experts, hidden), f"{p}.moe.router_bias": rand(experts, std=0.5).float(),
+                f"{p}.moe.gate_proj.weight": rand(experts, ff, hidden),
+                f"{p}.moe.up_proj.weight": rand(experts, ff, hidden),
+                f"{p}.moe.down_proj.weight": rand(experts, hidden, ff),
+            }
+        if layer >= layers:
+            tensors |= {
+                f"{p}.enorm.weight": centered(hidden), f"{p}.hnorm.weight": centered(hidden),
+                f"{p}.eh_proj.weight": rand(hidden, 2 * hidden),
+                f"{p}.transformer.shared_head.norm.weight": centered(hidden),
+                f"{p}.transformer.shared_head.output.weight": rand(VOCAB, hidden),
+            }
+    return tensors
+
+
 def patch_dots3_converter():
-    from conversion.base import ModelBase, TextModel
+    from conversion.base import TextModel
     from conversion.dots3 import Dots3NoteModel
 
     Dots3NoteModel.set_vocab = TextModel._set_vocab_gpt2
-    # a transformers that knows the model moves `rope_theta` where the converter misses it
+
+
+# transformers moves `rope_theta` where these converters miss it
+def patch_config_loading():
+    from conversion.base import ModelBase
+
     ModelBase.load_hparams = staticmethod(lambda folder, *_, **__: json.loads((folder / "config.json").read_text()))
 
 
@@ -1370,7 +1570,100 @@ def laguna_fp8_weights(c):
     return tensors
 
 
+# layers that share the selection before them, a dense layer with an indexer, and caps the routed experts reach
+HY4 = IDS | {
+    "architectures": ["HYV4ForCausalLM"], "attention_bias": False, "dtype": "bfloat16", "enable_ihc": True,
+    "enable_lm_head_fp32": True, "gated_mla": True, "gating_type": "elementwise", "hc_eps": 1e-06, "hc_magnitude": 2.0,
+    "hc_mult": 4, "head_dim": 8, "hidden_act": "silu", "hidden_size": HIDDEN, "index_head_dim": 24, "index_n_heads": 8,
+    "index_topk": 20, "indexer_types": ["full", "full", "shared", "shared"], "intermediate_size": 96, "kv_lora_rank": 24,
+    "layer_types": ["deepseek_sparse_attention"] * 4, "learnable_sink": True, "learnable_sink_init": 0.0,
+    "max_position_embeddings": 512, "mlp_layer_types": ["dense", *["sparse"] * 3], "model_type": "hy_v4",
+    "moe_intermediate_size": 24, "n_group": 1, "n_routed_experts": 6, "n_shared_experts": 1, "norm_topk_prob": True,
+    "num_attention_heads": 4, "num_experts_per_tok": 2, "num_hidden_layers": 4, "num_key_value_heads": 2,
+    "num_nextn_predict_layers": 1, "q_lora_rank": 32, "qk_head_dim": 16, "qk_nope_head_dim": 8, "qk_rope_head_dim": 8,
+    "rms_norm_eps": 1e-05, "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+    "routed_scaling_factor": 2.827, "swiglu_limit": 0.4, "tie_word_embeddings": False, "topk_group": 1,
+    "use_cache": True, "use_dsa": True, "use_mla": True, "v_head_dim": 16,
+}
+HY4_MTP = "model.mtp_layers.0"
+
+
+def hy4_weights(c):
+    hidden, heads, streams, layers = c["hidden_size"], c["num_attention_heads"], c["hc_mult"], c["num_hidden_layers"]
+    rope, latent = c["qk_rope_head_dim"], c["kv_lora_rank"]
+    q_out, kv_out = heads * c["qk_head_dim"], heads * (c["qk_nope_head_dim"] + c["v_head_dim"])
+    index_out = c["index_n_heads"] * c["index_head_dim"]
+
+    def connection(name, gates, scales):
+        return {f"{name}_fn": rand(gates, streams * hidden).float(), f"{name}_base": rand(gates, std=1.0).float(),
+                f"{name}_scale": 1 + rand(scales, std=0.5).float()}
+
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden, std=1.0), "model.norm.weight": uneven_norm(hidden),
+               "lm_head.weight": rand(VOCAB, hidden)} | connection("model.hc_head.hc_head", streams, 1)
+    for layer in range(layers + 1):
+        drafts = layer == layers
+        p = HY4_MTP if drafts else f"model.layers.{layer}"
+        attn = f"{p}.self_attn"
+        shapes = {"q_a_proj": (c["q_lora_rank"], hidden), "q_b_proj": (q_out, c["q_lora_rank"]),
+                  "kv_a_proj_with_mqa": (latent + rope, hidden), "kv_b_proj": (kv_out, latent),
+                  "o_proj": (hidden, heads * c["v_head_dim"]), "linear_gate": (heads * c["v_head_dim"], hidden)}
+        tensors |= {f"{attn}.{name}.weight": rand(*shape) for name, shape in shapes.items()}
+        tensors |= {f"{attn}.q_a_layernorm.weight": norm(c["q_lora_rank"], BF16),
+                    f"{attn}.kv_a_layernorm.weight": norm(latent, BF16),
+                    f"{attn}.learnable_sink_param": rand(heads, std=1.0).float()}
+        if drafts or c["indexer_types"][layer] == "full":
+            shapes = {"wq_b": (index_out, c["q_lora_rank"]), "wk": (c["index_head_dim"], hidden),
+                      "weights_proj": (c["index_n_heads"], hidden)}
+            tensors |= {f"{attn}.indexer.{name}.weight": rand(*shape) for name, shape in shapes.items()}
+            tensors |= {f"{attn}.indexer.k_norm.weight": norm(c["index_head_dim"], BF16).float(),
+                        f"{attn}.indexer.k_norm.bias": rand(c["index_head_dim"]).float()}
+        tensors |= {f"{p}.{name}.weight": norm(hidden, BF16) for name in ["input_layernorm", "post_attention_layernorm"]}
+        if drafts:
+            tensors[f"{p}.eh_proj.weight"] = rand(hidden, 2 * hidden)
+            tensors |= {f"{p}.{name}.weight": norm(hidden, BF16) for name in ["enorm", "hnorm", "final_layernorm"]}
+        else:
+            for name in ["attn", "mlp"]:
+                tensors |= connection(f"{p}.hc_{name}_layer.hc_pre.hc", 2 * streams, 2)
+        if layer < c["mlp_layer_types"].count("dense"):
+            tensors |= gated(f"{p}.mlp", hidden, c["intermediate_size"])
+            continue
+        experts, ff = c["n_routed_experts"], c["moe_intermediate_size"]
+        tensors |= gated(f"{p}.mlp.shared_experts", hidden, ff)
+        tensors |= {f"{p}.mlp.gate.weight": rand(experts, hidden),
+                    f"{p}.mlp.gate.e_score_correction_bias": rand(experts, std=0.5).float(),
+                    f"{p}.mlp.experts.gate_up_proj": rand(experts, 2 * ff, hidden, std=0.4),
+                    f"{p}.mlp.experts.down_proj": rand(experts, hidden, ff)}
+    return tensors
+
+
+def rotate_pairs(q, k, cos, sin, unsqueeze_dim=1):
+    """The published weights rotate neighbours, as llama.cpp and vLLM do; transformers rotates halves."""
+    half = cos.shape[-1] // 2
+    cos, sin = (xs[..., :half].repeat_interleave(2, -1).unsqueeze(unsqueeze_dim) for xs in (cos, sin))
+    turned = lambda xs: torch.stack([-xs[..., 1::2], xs[..., ::2]], -1).flatten(-2)
+    return q * cos + turned(q) * sin, k * cos + turned(k) * sin
+
+
+def hy4_model(checkpoint):
+    from transformers import HYV4ForCausalLM
+    from transformers.models.hy_v4 import modeling_hy_v4
+
+    modeling_hy_v4.apply_rotary_pos_emb = rotate_pairs
+    model, info = HYV4ForCausalLM.from_pretrained(
+        checkpoint, dtype=torch.float32, attn_implementation="eager", output_loading_info=True)
+    unknown = [name for name in info["unexpected_keys"] if not name.startswith("model.mtp_layers.")]
+    assert not unknown and not info["mismatched_keys"], info
+    # the block hy4_mtp_blocks appends has no hyper-connections
+    assert not [name for name in info["missing_keys"] if not name.startswith("model.layers.4.")], info
+    for layer in model.model.layers:
+        # and gives these two its default, where llama.cpp and vLLM take the config's
+        for norm_ in [layer.self_attn.q_a_layernorm, layer.self_attn.kv_a_layernorm]:
+            norm_.variance_epsilon = model.config.rms_norm_eps
+    return model.eval()
+
+
 CASES = {
+    "hy4": (HY4, hy4_weights, hy4_model, "hunyuan"),
     "maple": (MAPLE, maple_weights, maple_model, "qwen2"),
     "arcee": (ARCEE, llama_weights, transformers_model, "llama-bpe"),
     "jais2": (JAIS2, jais2_weights, transformers_model, "jais-2"),
@@ -1410,6 +1703,8 @@ CASES = {
                    dequantized(transformers_model), "laguna"),
     "spark2_5_fp8": (SPARK_FP8, fp8_weights(spark_weights, "weight_scale_inv", torch.float32, r"embedding|g_proj"),
                      dequantized(masks_model), "spark2_5"),
+    "hy3": (HY3, hy3_weights, hy3_model, "hunyuan"),
+    "step3p5": (STEP3P5, step3p5_weights, step3p5_model, "deepseek-v3"),
 }
 # llama.cpp has no truncate=false for YaRN's range
 # and rotates the dots3 indexer's keys in halves; SGLang and transformers rotate them in pairs
@@ -1417,10 +1712,13 @@ CASES = {
 # and rotates the first `rope_head_dim` of K2 Horizon's heads by a rotation of that width, where its own code turns the
 # fastest pairs of a rotation of the whole head
 LLAMA_CPP_DIFFERS = {"plamo3", "dots3", "smallthinker", "k2_horizon_moe"}
+LLAMA_CPP_DROPS_MTP = {"hy4"}
+RAW_CONFIG = {"dots3", "step3p5"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
 CLEAR_ROUTES = {"cohere2_moe", "dots3", "afmoe", "kolibri", "laguna", "laguna_m", "k2_horizon_moe", "k2_horizon_mova",
-                "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8"}
+                "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8",
+                "hy3", "hy4", "step3p5"}
 ROUTER_MARGIN = 0.01
 # the same for the last token a sparse layer selects, over the range of the selected scores
 SELECTION_MARGIN = 0.005
@@ -1428,6 +1726,97 @@ SELECTION_MARGIN = 0.005
 # and writes over the 8192 image tokens of the published Chameleon vocabulary, whatever the file's size
 # and reads Command R+'s q and k norms only where there are 64 layers or more
 PYTHON_ONLY = {"plamo2", "chameleon", "chameleon_swin", "cohere_plus"}
+
+
+def hy3_mtp_blocks(checkpoint, model):
+    """The MTP layer as the last one of a deeper stack, and how to run it."""
+    config = json.loads((checkpoint / "config.json").read_text())
+    config |= {"num_hidden_layers": config["num_hidden_layers"] + config["num_nextn_predict_layers"]}
+    with tempfile.TemporaryDirectory() as folder:
+        deeper = Path(folder)
+        shutil.copy(checkpoint / "model.safetensors", deeper)
+        (deeper / "config.json").write_text(json.dumps(config))
+        from transformers import HYV3ForCausalLM
+
+        stack = HYV3ForCausalLM.from_pretrained(deeper, dtype=torch.float32, attn_implementation="eager").eval().model
+
+    def run(layer, xs, positions, mask):
+        rope = stack.rotary_emb(xs, position_ids=positions)
+        return layer(xs, attention_mask=mask, position_ids=positions, position_embeddings=rope)
+
+    return [stack.layers[-1]], run
+
+
+def step3p5_mtp_blocks(checkpoint, model):
+    from safetensors.torch import load_file
+
+    config, kind = model.model.config, type(model.model.layers[0])
+    first = config.num_hidden_layers
+    weights = load_file(checkpoint / "model.safetensors")
+
+    def block(layer):
+        built = step3p5_built(lambda: kind(config, layer)).float().eval()
+        built.load_state_dict({name: weights[f"model.layers.{layer}.{name}"] for name in built.state_dict()})
+        return built
+
+    run = lambda layer, xs, positions, mask: layer(xs, attention_mask=mask, position_ids=positions)
+    return [block(first + i) for i in range(len(config.layer_types) - first)], run
+
+
+def hy4_mtp_blocks(checkpoint, model):
+    """The MTP layer as the last one of a deeper stack, run without its hyper-connections as vLLM does."""
+    from safetensors.torch import load_file, save_file
+
+    config = json.loads((checkpoint / "config.json").read_text())
+    last = config["num_hidden_layers"]
+    config |= {"num_hidden_layers": last + 1, "indexer_types": [*config["indexer_types"], "full"],
+               "mlp_layer_types": [*config["mlp_layer_types"], "sparse"],
+               "layer_types": [*config["layer_types"], config["layer_types"][-1]]}
+    outside = tuple(f"{HY4_MTP}.{name}." for name in ["eh_proj", "enorm", "hnorm", "final_layernorm"])
+    tensors = {name.replace(HY4_MTP, f"model.layers.{last}"): value
+               for name, value in load_file(checkpoint / "model.safetensors").items() if not name.startswith(outside)}
+    with tempfile.TemporaryDirectory() as folder:
+        deeper = Path(folder)
+        save_file(tensors, deeper / "model.safetensors", metadata={"format": "pt"})
+        (deeper / "config.json").write_text(json.dumps(config))
+        stack = hy4_model(deeper).model
+
+    def run(layer, xs, positions, mask):
+        rope = stack.rotary_emb(xs, position_ids=positions)
+        attended, *_ = layer.self_attn(layer.input_layernorm(xs), position_embeddings=rope, attention_mask=mask)
+        xs = xs + attended
+        return xs + layer.mlp(layer.post_attention_layernorm(xs))
+
+    return [stack.layers[-1]], run
+
+
+MTP = {
+    "hy4": (hy4_mtp_blocks, published_tiny_mtp.Heads("final_layernorm", None, False, None, True, 2, HY4_MTP)),
+    "hy3": (hy3_mtp_blocks, published_tiny_mtp.Heads("final_layernorm", None, False, None, True, 2)),
+    "step3p5": (step3p5_mtp_blocks, published_tiny_mtp.Heads(
+        "transformer.shared_head.norm", "transformer.shared_head.output", True, STEP3P5["sliding_window"], False, 3)),
+}
+
+
+def train_mtp(name, config, checkpoint, python_model, tensors):
+    """Fits the checkpoint's MTP heads to one greedy answer and writes them; the prompt and the answer."""
+    from safetensors.torch import save_file
+
+    blocks, heads = MTP[name]
+    model = python_model(checkpoint)
+    ends = config["eos_token_id"]
+    prompts = (torch.randint(len(SPECIALS), VOCAB - 5, (PROMPT_LEN,)).tolist() for _ in itertools.count())
+    prompt, tokens = published_tiny_mtp.answer(
+        lambda *args: greedy(*args, steps=published_tiny_mtp.ANSWER), model, prompts,
+        set(ends if isinstance(ends, list) else [ends]), VOCAB - 5)
+    layers, run = blocks(checkpoint, model)
+    for layer in layers:
+        layer.requires_grad_(False)
+    norm_class = type(layers[0].input_layernorm)
+    tensors |= published_tiny_mtp.fitted(
+        heads, layers, config["num_hidden_layers"], model, tensors, prompt + tokens, len(prompt), run, norm_class)
+    save_file(tensors, checkpoint / "model.safetensors", metadata={"format": "pt"})
+    return {"prompt": prompt, "tokens": tokens, "drafts": heads.drafts}
 
 
 def routes_are_clear(model, prompt):
@@ -1464,8 +1853,30 @@ def selections_are_clear(model, prompt):
     return min(margins) > SELECTION_MARGIN
 
 
+def hy4_selections_are_clear(model, prompt):
+    budget, topk, margins = model.config.index_topk, torch.Tensor.topk, []
+
+    def record(scores, k, *args, **kwargs):
+        # the router's scores have two dims
+        if scores.dim() == 3 and scores.shape[-1] > k == budget:
+            ranked = scores.sort(-1, descending=True).values
+            first, last, next_one = ranked[..., 0], ranked[..., budget - 1], ranked[..., budget]
+            some_left = next_one > torch.finfo(scores.dtype).min / 2
+            margins.extend(((last - next_one) / (first - next_one))[some_left].tolist())
+        return topk(scores, k, *args, **kwargs)
+
+    torch.Tensor.topk = record
+    greedy(model, prompt)
+    torch.Tensor.topk = topk
+    return min(margins) > SELECTION_MARGIN
+
+
+SELECTIONS_ARE_CLEAR = {"dots3": selections_are_clear, "hy4": hy4_selections_are_clear}
+
+
 def choices_are_clear(name, model, prompt):
-    return routes_are_clear(model, prompt) and (name != "dots3" or selections_are_clear(model, prompt))
+    selections = SELECTIONS_ARE_CLEAR.get(name, lambda *_: True)
+    return routes_are_clear(model, prompt) and selections(model, prompt)
 
 
 def main():
@@ -1499,6 +1910,7 @@ def main():
                     break
             if name.startswith("chameleon"):
                 name_image_tokens(checkpoint)
+            mtp = train_mtp(name, config, checkpoint, python_model, tensors) if name in MTP else None
             out = FIXTURES / name
             out.mkdir(exist_ok=True)
             for file in ["config.json", "model.safetensors"]:
@@ -1511,6 +1923,8 @@ def main():
                 patch_plamo_converter()
             if name == "dots3":
                 patch_dots3_converter()
+            if name in RAW_CONFIG:
+                patch_config_loading()
             if name.startswith(("internlm", "minicpm")):
                 patch_sentencepiece_converters()
             # the muP scales the converter multiplies in take a weight past bf16's digits
@@ -1528,10 +1942,19 @@ def main():
                     print(f"{name}: llama.cpp is within {worst:.3g} of Python, same tokens {python_tokens == tokens}")
                     failed |= not agrees and name not in LLAMA_CPP_DIFFERS
                 source, tokens, logits = "python", python_tokens, python_logits
+            golden = {}
+            if mtp and name in LLAMA_CPP_DROPS_MTP:
+                golden["mtp"] = mtp
+            elif mtp:
+                answer, made, taken = published_tiny_mtp.llama_cpp_acceptance(
+                    libs / "llama-server", wide, mtp["prompt"], mtp["tokens"], mtp["drafts"])
+                print(f"{name}: llama.cpp's server took {taken} of {made} MTP drafts, same tokens {answer == mtp['tokens']}")
+                failed |= answer != mtp["tokens"] or taken < made or not made
+                golden["mtp"] = mtp
             # the row after the last token has nothing to check it
             shown = [[round(x, SHOWN_DIGITS) for x in row] for row in logits[:-1]]
             (out / "logits.json").write_text(json.dumps(
-                {"source": source, "prompt": prompt, "tokens": tokens, "logits": shown}) + "\n")
+                {"source": source, "prompt": prompt, "tokens": tokens, "logits": shown} | golden) + "\n")
             sizes = {file.name: file.stat().st_size for file in sorted(out.iterdir())}
             print(f"{name}: {sizes}, generated {tokens}")
     sys.exit(failed)

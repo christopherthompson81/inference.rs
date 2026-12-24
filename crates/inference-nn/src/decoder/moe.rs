@@ -6,17 +6,19 @@ use inference_quant::{LoraSiteHandle, QuantMethod, ShardedVarBuilder};
 use inference_tensor::{D, DType, Module, Result, Tensor, nn::Linear};
 
 use crate::{
-    layers::{self, Activation, masker::masked_fill},
-    moe::{ExpertProjNames, MoEExperts, MoEExpertsConfig},
+    layers::{self, masker::masked_fill},
+    moe::{ExpertPlace, ExpertProjNames, MoEExperts, MoEExpertsConfig},
     ops::{ExpertGroups, MoeRouterScoreFunction, MoeRouterSelectedWeight, MoeRouterTopKConfig},
     utils::unvarbuilder::UnVarBuilder,
 };
 
-use super::LayerLoad;
+use super::{DecoderSpec, LayerLoad};
 
 /// Mixtral's and Phi-3.5-MoE's name for a layer's experts and router.
 pub const BLOCK_SPARSE_MOE: &str = "block_sparse_moe";
-pub(super) const ROUTER: &str = "gate";
+const ROUTER: &str = "gate";
+/// The routed experts' module in the feed-forward, where a spec names no other.
+pub(crate) const EXPERTS: &str = "experts";
 const SHARED_EXPERT_GATE: &str = "shared_expert_gate";
 const SELECTION_BIAS: (&str, &str) = ("moe_statics", "e_score_correction_bias");
 // DeepSeek V3's selection bias, a flat `[experts]` vector
@@ -224,6 +226,11 @@ impl MoeRouting {
         }
     }
 
+    /// Whether a bias, one an expert, moves the choice.
+    pub(crate) fn is_biased(self) -> bool {
+        matches!(self, Self::BiasedTopK { .. }) || self.selection_bias().is_some()
+    }
+
     // the flat bias of the kinds that name where it is
     fn selection_bias(self) -> Option<SelectionBias> {
         match self {
@@ -243,7 +250,8 @@ pub struct MoeSpec {
     /// The router is quantized like a projection; otherwise it stays a plain linear with a LoRA site.
     pub quantized_router: bool,
     pub expert_names: ExpertProjNames,
-    /// The feed-forward's name in the layer: `mlp`, or Mixtral's `block_sparse_moe`.
+    /// The feed-forward's name in the layer: `mlp`, Mixtral's `block_sparse_moe`, or none for one kept in the layer
+    /// itself (Step-3.5).
     pub name: &'static str,
     /// Layers that keep a dense MLP instead.
     pub dense_layers: Vec<usize>,
@@ -294,14 +302,6 @@ impl GroupExperts {
     }
 }
 
-/// The modules around a layer's feed-forward that [`SparseMoe`] reads.
-pub(super) struct MoeParts {
-    pub router: RouterSpec,
-    pub group_experts: Option<GroupExpertsSpec>,
-    /// The layer's own weights, for a bias outside the feed-forward.
-    pub layer_vb: ShardedVarBuilder,
-}
-
 /// A router and its experts, as [`MoeSpec`] describes them.
 pub struct SparseMoe {
     router: Router,
@@ -341,15 +341,17 @@ impl SharedExpert {
 
 impl SparseMoe {
     pub(super) fn new(
+        decoder: &DecoderSpec,
         spec: &MoeSpec,
-        hidden_size: usize,
-        quantization_config: &Option<inference_quant::QuantizedConfig>,
-        act: Activation,
         load: &LayerLoad<'_>,
         vb: ShardedVarBuilder,
-        parts: MoeParts,
+        // the layer's own weights, for a bias outside the feed-forward
+        layer_vb: ShardedVarBuilder,
     ) -> Result<Self> {
-        let router_name = parts.router.name;
+        let (hidden_size, quantization_config) =
+            (decoder.hidden_size, &decoder.quantization_config);
+        let router_name = decoder.router.name;
+        let acts = decoder.layer_acts(load.layer_idx);
         let router = if let MoeRouting::BiasedTopK { .. }
         | MoeRouting::SigmoidBiasedTopK { .. }
         | MoeRouting::Scored(_) = spec.routing
@@ -362,7 +364,7 @@ impl SparseMoe {
             let bias_vb = vb.clone().set_device(load.device.clone());
             let bias = match (spec.routing, spec.routing.selection_bias()) {
                 (_, Some(SelectionBias::InLayer(path))) => Some(load_bias(
-                    &parts.layer_vb.set_device(load.device.clone()),
+                    &layer_vb.set_device(load.device.clone()),
                     path,
                     spec.num_experts,
                 )?),
@@ -395,7 +397,7 @@ impl SparseMoe {
                 )?,
             }
         };
-        let experts = MoEExperts::new(
+        let experts = MoEExperts::new_in(
             &MoEExpertsConfig {
                 num_experts: spec.num_experts,
                 num_experts_per_tok: spec.routing.experts_per_token(),
@@ -404,12 +406,15 @@ impl SparseMoe {
                 expert_proj_names: spec.expert_names,
                 gated: true,
             },
-            vb.clone(),
-            load.device.clone(),
+            ExpertPlace {
+                vb: vb.clone(),
+                dir: decoder.experts_name.unwrap_or(EXPERTS),
+                layer_device: load.device.clone(),
+                loading_isq: load.loading_isq,
+            },
             load.comm,
-            load.loading_isq,
             quantization_config,
-            act,
+            acts.experts,
         )?;
         let shared_expert = spec
             .shared_expert
@@ -433,7 +438,7 @@ impl SparseMoe {
                         hidden_size,
                         shared.intermediate_size,
                         quantization_config,
-                        act,
+                        acts.mlp,
                         load.comm,
                     )?,
                     name: shared.name,
@@ -442,7 +447,7 @@ impl SparseMoe {
                 }))
             })
             .transpose()?;
-        let group_experts = parts
+        let group_experts = decoder
             .group_experts
             .map(|group| -> Result<_> {
                 if group.group == 0 || !spec.num_experts.is_multiple_of(group.group) {
@@ -469,7 +474,7 @@ impl SparseMoe {
                         load.comm,
                         load.loading_isq,
                         quantization_config,
-                        act,
+                        acts.experts,
                     )?,
                     groups: Tensor::from_vec(groups, spec.num_experts, load.device)?,
                     scale: group.scale,
@@ -480,7 +485,7 @@ impl SparseMoe {
             router,
             experts,
             group_experts,
-            router_spec: parts.router,
+            router_spec: decoder.router,
             routing: spec.routing,
             name: spec.name,
             cuda_decode_graphs: spec.cuda_decode_graphs,

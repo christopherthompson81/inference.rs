@@ -1,339 +1,240 @@
-//! HunyuanVL native-resolution ViT with bilinearly interpolated 2D learned position embeddings
-//! and a conv patch merger (2x2 stride-2 conv -> 1x1 conv -> linear) with `image_newline`,
-//! `image_begin`, and `image_end` embeddings.
-
-use inference_quant::{Convolution, ShardedVarBuilder};
-use inference_tensor::nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, Module};
-use inference_tensor::{D, DType, IndexOp, Result, Tensor};
+use inference_nn::vision::{
+    image_text::ImageTower,
+    moonvit::{PosInterpMode, interpolate_2d_pos_emb},
+    plain_vit::{VitLayer, VitLayerNames, VitQkvNames, VitShape},
+};
+use inference_quant::ShardedVarBuilder;
+use inference_tensor::nn::{Conv2d, Conv2dConfig, Linear, Module};
+use inference_tensor::{Result, Tensor};
 
 use crate::{
-    attention::{AttentionMask, FlashParams, Sdpa, SdpaParams},
-    layers::{self, Activation},
+    layers::{Activation, RmsNorm, conv2d, linear},
+    media_inputs::image_prompt::PromptImage,
+    serde_default_fn,
     utils::unvarbuilder::UnVarBuilder,
 };
 
-use super::config::HunYuanVLVisionConfig;
+const TOWER: &str = "vit";
+const PATCHES: &str = "embeddings.patch_embedding";
+const POSITIONS: &str = "embeddings.position_embedding.weight";
+const PROJECTOR: &str = "perceive";
+const LAYER: VitLayerNames = VitLayerNames {
+    qkv: VitQkvNames::Split(["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]),
+    output: "self_attn.o_proj",
+    norms: ["input_layernorm", "post_attention_layernorm"],
+    mlp: ["mlp.dense_h_to_4h", "mlp.dense_4h_to_h"],
+    layer_scales: None,
+};
+const RGB: usize = 3;
 
-struct VisionAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    out_proj: Linear,
-    num_heads: usize,
-    head_dim: usize,
-    scale: f32,
+serde_default_fn!(usize, default_patch_size, 16);
+serde_default_fn!(usize, default_merge_size, 2);
+serde_default_fn!(usize, default_max_image_size, 2048);
+serde_default_fn!(f64, default_eps, 1e-5);
+serde_default_fn!(bool, default_class_position, true);
+
+#[derive(Debug, Clone, inference_json::FromJson)]
+pub struct HunyuanVisionConfig {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub hidden_act: Activation,
+    #[serde(default = "default_patch_size")]
+    pub patch_size: usize,
+    #[serde(default = "default_merge_size")]
+    pub spatial_merge_size: usize,
+    /// The side the position table covers.
+    #[serde(default = "default_max_image_size")]
+    pub max_image_size: usize,
+    #[serde(default = "default_eps")]
+    pub rms_norm_eps: f64,
+    /// Whether the position table starts with a class token's row, which llama.cpp's files leave out.
+    #[serde(default = "default_class_position")]
+    pub class_position: bool,
+    /// The preprocessor config's limits, where a GGUF has them instead.
+    pub min_pixels: Option<usize>,
+    pub max_pixels: Option<usize>,
 }
 
-impl VisionAttention {
-    fn new(cfg: &HunYuanVLVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        let head_dim = cfg.head_dim();
-        let h = cfg.hidden_size;
-        let scale_f64 =
-            1.0 / f64::from(u32::try_from(head_dim).map_err(inference_tensor::Error::wrap)?).sqrt();
-        #[allow(clippy::cast_possible_truncation)]
-        let scale = scale_f64 as f32;
-        Ok(Self {
-            q_proj: layers::linear(h, h, vb.pp("q_proj"))?,
-            k_proj: layers::linear(h, h, vb.pp("k_proj"))?,
-            v_proj: layers::linear(h, h, vb.pp("v_proj"))?,
-            out_proj: layers::linear(h, h, vb.pp("out_proj"))?,
-            num_heads: cfg.num_attention_heads,
-            head_dim,
-            scale,
-        })
+impl HunyuanVisionConfig {
+    fn shape(&self) -> VitShape {
+        VitShape {
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_heads: self.num_attention_heads,
+            layer_norm_eps: self.rms_norm_eps,
+            act: self.hidden_act,
+        }
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (b, s, _) = xs.dims3()?;
-        let q = self
-            .q_proj
-            .forward(xs)?
-            .reshape((b, s, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = self
-            .k_proj
-            .forward(xs)?
-            .reshape((b, s, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = self
-            .v_proj
-            .forward(xs)?
-            .reshape((b, s, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let sdpa_params = SdpaParams {
-            n_kv_groups: 1,
-            softcap: None,
-            softmax_scale: self.scale,
-            sliding_window: None,
-            sinks: None,
-            chunk: None,
-        };
-        let attn = Sdpa.run_attention(
-            &q,
-            &k,
-            &v,
-            &AttentionMask::None,
-            Some(&FlashParams::empty(false)),
-            &sdpa_params,
-        )?;
-        let attn =
-            attn.transpose(1, 2)?
-                .contiguous()?
-                .reshape((b, s, self.num_heads * self.head_dim))?;
-        self.out_proj.forward(&attn)
+    fn side(&self) -> usize {
+        self.max_image_size / self.patch_size
     }
 
-    fn residual_tensors(&self, uvb: UnVarBuilder) {
-        uvb.pp("q_proj").add(&self.q_proj);
-        uvb.pp("k_proj").add(&self.k_proj);
-        uvb.pp("v_proj").add(&self.v_proj);
-        uvb.pp("out_proj").add(&self.out_proj);
+    pub(crate) fn tower_elems(&self, text_hidden_size: usize) -> usize {
+        let hidden = self.hidden_size;
+        hidden * RGB * self.patch_size.pow(2)
+            + self.side().pow(2) * hidden
+            + self.num_hidden_layers * self.shape().layer_elems()
+            + 2 * hidden * hidden * self.spatial_merge_size.pow(2)
+            + 8 * hidden * hidden
+            + 4 * hidden * text_hidden_size
+    }
+
+    /// The MLP's values, in and out, over the largest image.
+    pub(crate) fn tower_act_elems(&self) -> usize {
+        2 * self.side().pow(2) * self.intermediate_size
     }
 }
 
-struct VisionMlp {
-    fc1: Linear,
-    fc2: Linear,
-    act: Activation,
+pub(super) struct HunyuanTower {
+    cfg: HunyuanVisionConfig,
+    patches: Conv2d,
+    positions: Tensor,
+    layers: Vec<VitLayer>,
+    before: RmsNorm,
+    merge: Conv2d,
+    widen: Conv2d,
+    newline: Tensor,
+    projector: Linear,
+    begin: Tensor,
+    end: Tensor,
+    /// In the checkpoint, and in no forward.
+    separator: Tensor,
+    after: RmsNorm,
+    vb: ShardedVarBuilder,
 }
 
-impl VisionMlp {
-    fn new(cfg: &HunYuanVLVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        Ok(Self {
-            fc1: layers::linear(cfg.hidden_size, cfg.intermediate_size, vb.pp("fc1"))?,
-            fc2: layers::linear(cfg.intermediate_size, cfg.hidden_size, vb.pp("fc2"))?,
-            act: Activation::Gelu,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        self.fc2.forward(&self.fc1.forward(xs)?.apply(&self.act)?)
-    }
-
-    fn residual_tensors(&self, uvb: UnVarBuilder) {
-        uvb.pp("fc1").add(&self.fc1);
-        uvb.pp("fc2").add(&self.fc2);
-    }
-}
-
-struct VisionBlock {
-    ln1: LayerNorm,
-    attn: VisionAttention,
-    ln2: LayerNorm,
-    mlp: VisionMlp,
-}
-
-impl VisionBlock {
-    fn new(cfg: &HunYuanVLVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        Ok(Self {
-            ln1: layers::layer_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("layer_norm1"))?,
-            attn: VisionAttention::new(cfg, vb.pp("self_attn"))?,
-            ln2: layers::layer_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("layer_norm2"))?,
-            mlp: VisionMlp::new(cfg, vb.pp("mlp"))?,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let h = (xs + self.attn.forward(&self.ln1.forward(xs)?)?)?;
-        &h + self.mlp.forward(&self.ln2.forward(&h)?)?
-    }
-
-    fn residual_tensors(&self, uvb: UnVarBuilder) {
-        uvb.pp("layer_norm1").add(&self.ln1);
-        self.attn.residual_tensors(uvb.pp("self_attn"));
-        uvb.pp("layer_norm2").add(&self.ln2);
-        self.mlp.residual_tensors(uvb.pp("mlp"));
-    }
-}
-
-/// Conv patch merger: 2x2 stride-2 conv -> GELU -> 1x1 conv -> linear -> newline / begin / end.
-struct PatchMerger {
-    before_conv: Conv2d,
-    after_conv: Conv2d,
-    proj: Linear,
-    image_newline: Tensor,
-    image_begin: Tensor,
-    image_end: Tensor,
-    merge: usize,
-    add_newline: bool,
-}
-
-impl PatchMerger {
-    fn new(
-        cfg: &HunYuanVLVisionConfig,
-        out_hidden_size: usize,
-        vb: ShardedVarBuilder,
+impl HunyuanTower {
+    pub(super) fn new(
+        cfg: &HunyuanVisionConfig,
+        text_hidden_size: usize,
+        vb: &ShardedVarBuilder,
     ) -> Result<Self> {
-        let h = cfg.hidden_size;
-        let merge = cfg.spatial_merge_size.max(1);
-        let conv1_cfg = Conv2dConfig {
-            stride: merge,
+        let vb = vb.pp(TOWER);
+        let (hidden, side) = (cfg.hidden_size, cfg.side());
+        let strided = |stride: usize| Conv2dConfig {
+            stride,
             ..Default::default()
         };
-        let before_conv = layers::conv2d(h, h, merge, conv1_cfg, vb.pp("before_conv"))?;
-        let after_conv = layers::conv2d(h, h, 1, Conv2dConfig::default(), vb.pp("after_conv"))?;
-        let proj = layers::linear(h, out_hidden_size, vb.pp("proj"))?;
-        let image_newline = vb.get(out_hidden_size, "image_newline")?;
-        let image_begin = vb.get(out_hidden_size, "image_begin")?;
-        let image_end = vb.get(out_hidden_size, "image_end")?;
+        let positions = side * side + usize::from(cfg.class_position);
+        let positions = vb.get((positions, hidden), POSITIONS)?;
+        let layers = vb.pp("layers");
+        let projector = vb.pp(PROJECTOR);
+        let mark = |name: &str| projector.get(text_hidden_size, name);
+        let merge = cfg.spatial_merge_size;
         Ok(Self {
-            before_conv,
-            after_conv,
-            proj,
-            image_newline,
-            image_begin,
-            image_end,
-            merge,
-            add_newline: cfg.add_newline != 0,
+            cfg: cfg.clone(),
+            patches: conv2d(
+                RGB,
+                hidden,
+                cfg.patch_size,
+                strided(cfg.patch_size),
+                vb.pp(PATCHES),
+            )?,
+            positions,
+            layers: (0..cfg.num_hidden_layers)
+                .map(|layer| VitLayer::new(cfg.shape(), LAYER, &layers.pp(layer)))
+                .collect::<Result<_>>()?,
+            before: RmsNorm::new(hidden, cfg.rms_norm_eps, projector.pp("before_rms"))?,
+            merge: conv2d(
+                hidden,
+                2 * hidden,
+                merge,
+                strided(merge),
+                projector.pp("proj.0"),
+            )?,
+            widen: conv2d(
+                2 * hidden,
+                4 * hidden,
+                1,
+                strided(1),
+                projector.pp("proj.2"),
+            )?,
+            newline: projector.get(4 * hidden, "image_newline")?,
+            projector: linear(4 * hidden, text_hidden_size, projector.pp("mlp"))?,
+            begin: mark("image_begin")?,
+            end: mark("image_end")?,
+            separator: mark("image_sep")?,
+            after: RmsNorm::new(
+                text_hidden_size,
+                cfg.rms_norm_eps,
+                projector.pp("after_rms"),
+            )?,
+            vb,
         })
     }
 
-    /// Expects `xs` shaped `[grid_h * grid_w, hidden]`, returns `[merged_tokens, out_hidden]`.
-    fn forward(&self, xs: &Tensor, grid_h: usize, grid_w: usize) -> Result<Tensor> {
-        let d = xs.dim(D::Minus1)?;
-        let feat = xs
-            .reshape((1, grid_h, grid_w, d))?
-            .permute((0, 3, 1, 2))?
-            .contiguous()?;
-        let x = Convolution.forward_2d(&self.before_conv, &feat)?;
-        let x = x.gelu()?;
-        let x = Convolution.forward_2d(&self.after_conv, &x)?;
-        let (_, c, mh, mw) = x.dims4()?;
-        let tokens = x.permute((0, 2, 3, 1))?.reshape((mh, mw, c))?;
-        let projected = self.proj.forward(&tokens)?;
-        let out_d = projected.dim(D::Minus1)?;
-        let dtype = projected.dtype();
-        let newline = self.image_newline.to_dtype(dtype)?.reshape((1, out_d))?;
-        let begin = self.image_begin.to_dtype(dtype)?.reshape((1, out_d))?;
-        let end = self.image_end.to_dtype(dtype)?.reshape((1, out_d))?;
-        let _ = self.merge;
+    fn position_grid(&self, rows: usize, columns: usize) -> Result<Tensor> {
+        let side = self.cfg.side();
+        let grid = self
+            .positions
+            .narrow(0, usize::from(self.cfg.class_position), side * side)?
+            .reshape((side, side, self.cfg.hidden_size))?;
+        interpolate_2d_pos_emb(&grid, rows, columns, PosInterpMode::Bilinear)
+    }
+}
 
-        let mut parts = Vec::with_capacity(mh * 2 + 2);
-        parts.push(begin);
-        for row in 0..mh {
-            parts.push(projected.i(row)?);
-            if self.add_newline {
-                parts.push(newline.clone());
-            }
+impl ImageTower for HunyuanTower {
+    fn encode(&self, image: &PromptImage) -> Result<Tensor> {
+        let pixels = image
+            .pixels
+            .to_device(self.vb.device())?
+            .to_dtype(self.vb.dtype())?;
+        let xs = self.patches.forward(&pixels.unsqueeze(0)?)?;
+        let (batch, hidden, rows, columns) = xs.dims4()?;
+        let xs = xs.flatten_from(2)?.transpose(1, 2)?;
+        let mut xs = xs.broadcast_add(&self.position_grid(rows, columns)?)?;
+        for layer in &self.layers {
+            xs = layer.forward(&xs, None)?;
         }
-        parts.push(end);
-        Tensor::cat(&parts, 0)
-    }
-
-    fn residual_tensors(&self, uvb: UnVarBuilder) {
-        uvb.pp("before_conv").add(&self.before_conv);
-        uvb.pp("after_conv").add(&self.after_conv);
-        uvb.pp("proj").add(&self.proj);
-        uvb.add_tensor("image_newline", self.image_newline.clone());
-        uvb.add_tensor("image_begin", self.image_begin.clone());
-        uvb.add_tensor("image_end", self.image_end.clone());
-    }
-}
-
-pub struct HunYuanVLVisionModel {
-    patch_embedding: Conv2d,
-    position_embedding: Tensor,
-    base_grid: usize,
-    blocks: Vec<VisionBlock>,
-    post_layernorm: LayerNorm,
-    merger: PatchMerger,
-    patch_size: usize,
-}
-
-impl HunYuanVLVisionModel {
-    pub fn new(
-        cfg: &HunYuanVLVisionConfig,
-        out_hidden_size: usize,
-        vb: ShardedVarBuilder,
-    ) -> Result<Self> {
-        let h = cfg.hidden_size;
-        let base_grid = cfg.grid_size();
-        let patch_cfg = Conv2dConfig {
-            stride: cfg.patch_size,
-            ..Default::default()
-        };
-        let patch_embedding = layers::conv2d(
-            cfg.num_channels,
-            h,
-            cfg.patch_size,
-            patch_cfg,
-            vb.pp("patch_embedding"),
+        let xs = self
+            .before
+            .forward(&xs)?
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((batch, hidden, rows, columns))?;
+        let xs = self.cfg.hidden_act.forward(&self.merge.forward(&xs)?)?;
+        let xs = self.widen.forward(&xs)?.squeeze(0)?;
+        let (wide, rows, _) = xs.dims3()?;
+        let newlines = self
+            .newline
+            .reshape((wide, 1, 1))?
+            .broadcast_as((wide, rows, 1))?;
+        let xs = Tensor::cat(&[&xs, &newlines], 2)?;
+        let xs = xs.flatten_from(1)?.t()?.contiguous()?;
+        let xs = self.projector.forward(&xs)?;
+        let xs = Tensor::cat(
+            &[&self.begin.unsqueeze(0)?, &xs, &self.end.unsqueeze(0)?],
+            0,
         )?;
-        let position_embedding = vb.get((base_grid * base_grid, h), "position_embedding")?;
-        let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
-        let layers_vb = vb.pp("layers");
-        for i in 0..cfg.num_hidden_layers {
-            blocks.push(VisionBlock::new(cfg, layers_vb.pp(i))?);
-        }
-        let post_layernorm = layers::layer_norm(h, cfg.rms_norm_eps, vb.pp("post_layernorm"))?;
-        let merger = PatchMerger::new(cfg, out_hidden_size, vb.pp("merger"))?;
-        Ok(Self {
-            patch_embedding,
-            position_embedding,
-            base_grid,
-            blocks,
-            post_layernorm,
-            merger,
-            patch_size: cfg.patch_size,
-        })
+        self.after.forward(&xs)
     }
 
-    fn interpolated_pos_embed(&self, grid_h: usize, grid_w: usize, dtype: DType) -> Result<Tensor> {
-        let pos = self.position_embedding.to_dtype(dtype)?;
-        if grid_h == self.base_grid && grid_w == self.base_grid {
-            return pos.unsqueeze(0);
-        }
-        let d = pos.dim(D::Minus1)?;
-        let grid = pos
-            .reshape((1, self.base_grid, self.base_grid, d))?
-            .permute((0, 3, 1, 2))?
-            .contiguous()?;
-        let interp = grid.upsample_bilinear2d(grid_h, grid_w, false)?;
-        interp
-            .permute((0, 2, 3, 1))?
-            .reshape((1, grid_h * grid_w, d))
-    }
-
-    /// Encodes a batch of images shaped `[batch, 3, height, width]`, concatenating all merged tokens.
-    pub fn forward(&self, pixel_values: &Tensor) -> Result<Tensor> {
-        let (batch, _, height, width) = pixel_values.dims4()?;
-        let grid_h = height / self.patch_size;
-        let grid_w = width / self.patch_size;
-        let patches = Convolution.forward_2d(&self.patch_embedding, pixel_values)?;
-        let dtype = patches.dtype();
-        let (_, c, _, _) = patches.dims4()?;
-        let tokens = patches
-            .permute((0, 2, 3, 1))?
-            .reshape((batch, grid_h * grid_w, c))?;
-        let pos = self.interpolated_pos_embed(grid_h, grid_w, dtype)?;
-        let mut h = tokens.broadcast_add(&pos)?;
-        for block in &self.blocks {
-            h = block.forward(&h)?;
-        }
-        h = self.post_layernorm.forward(&h)?;
-        let mut out = Vec::with_capacity(batch);
-        for b in 0..batch {
-            out.push(self.merger.forward(&h.i(b)?, grid_h, grid_w)?);
-        }
-        if out.len() == 1 {
-            Ok(out.pop().expect("single image"))
-        } else {
-            Tensor::cat(&out, 0)
-        }
-    }
-
-    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        uvb.pp("patch_embedding").add(&self.patch_embedding);
-        uvb.add_tensor("position_embedding", self.position_embedding.clone());
-        for (i, block) in self.blocks.iter().enumerate() {
-            block.residual_tensors(uvb.pp("layers").pp(i));
+        let tower = uvb.pp(TOWER);
+        tower.pp(PATCHES).add(&self.patches);
+        tower.add_tensor(POSITIONS, self.positions.clone());
+        let layers = tower.pp("layers");
+        for (index, layer) in self.layers.iter().enumerate() {
+            layer.add_residual(&layers.pp(index));
         }
-        uvb.pp("post_layernorm").add(&self.post_layernorm);
-        self.merger.residual_tensors(uvb.pp("merger"));
+        let projector = tower.pp(PROJECTOR);
+        projector.pp("before_rms").add(&self.before);
+        projector.pp("proj.0").add(&self.merge);
+        projector.pp("proj.2").add(&self.widen);
+        projector.pp("mlp").add(&self.projector);
+        projector.pp("after_rms").add(&self.after);
+        for (name, tensor) in [
+            ("image_newline", &self.newline),
+            ("image_begin", &self.begin),
+            ("image_end", &self.end),
+            ("image_sep", &self.separator),
+        ] {
+            projector.add_tensor(name, tensor.clone());
+        }
         uvb.to_safetensors()
     }
 }

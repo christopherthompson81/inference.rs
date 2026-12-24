@@ -14,7 +14,7 @@ use inference_tensor::cuda_backend::CudaDType;
 use inference_tensor::{
     CudaDevice, CudaStorage, DType, Device, Result, Shape, Storage, Tensor,
     cuda::cudarc::driver::{CudaSlice, DevicePtr},
-    quantized::{GgmlDType, QMatMul, QTensor},
+    quantized::{GgmlDType, QTensor},
 };
 
 // Constants matching candle's quantized CUDA implementation
@@ -549,28 +549,6 @@ pub fn qtensor_indexed_moe_forward(qtensor: &QTensor, x: &Tensor, ids: &Tensor) 
     )?;
 
     Ok(Tensor::from((Storage::Cuda(storage), out_shape)))
-}
-
-/// Perform indexed MoE forward pass on a QMatMul.
-///
-/// This is the main entry point for GGUF quantized MoE forward.
-///
-/// # Arguments
-/// * `qmatmul` - The quantized weight matrix
-/// * `x` - Input tensor [batch, topk_or_1, k]
-/// * `ids` - Expert indices tensor [batch, topk]
-///
-/// # Returns
-/// Output tensor [batch, topk, n]
-pub fn qmatmul_indexed_moe_forward(qmatmul: &QMatMul, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
-    match qmatmul {
-        QMatMul::QTensor(qtensor) => qtensor_indexed_moe_forward(qtensor, x, ids),
-        QMatMul::Tensor(_) | QMatMul::TensorF16(_) => {
-            inference_tensor::bail!(
-                "indexed_moe_forward is only supported for quantized tensors (QTensor)"
-            )
-        }
-    }
 }
 
 // Grouped MoE (prefill-optimized)

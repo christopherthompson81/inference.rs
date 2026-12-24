@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use crate::{
     decoder::{
-        DecoderSpec, MoeRouting, MoeSpec, MtpSpec, NormNames, SelectionBias, SharedExpertSpec,
-        exaone4,
+        DecoderSpec, MoeRouting, MoeSpec, MtpPlace, MtpSpec, NormNames, SelectionBias,
+        SharedExpertSpec, exaone4,
     },
     moe::ExpertProjNames,
 };
@@ -26,7 +26,9 @@ const MTP: MtpSpec = MtpSpec {
     final_norm: Some("mtp.norm"),
     dense_block: true,
     mask_first_position: false,
-    at_root: true,
+    place: MtpPlace::Root,
+    chain_normed: false,
+    ..MtpSpec::DEEPSEEK
 };
 
 #[derive(Debug, Clone, Serialize, inference_json::FromJson)]

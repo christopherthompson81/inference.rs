@@ -1493,8 +1493,11 @@ mod tests {
             check_offloaded_against_cpu(
                 [ty; 3],
                 2 * HIDDEN,
-                Activation::ClampedSilu(f64::from(LIMIT)),
-                MoeGlu::ClampedSilu { limit: LIMIT },
+                Activation::silu_of_clamped(f64::from(LIMIT)),
+                MoeGlu::ClampedSilu {
+                    gate_cap: LIMIT,
+                    up_cap: LIMIT,
+                },
             )?;
         }
         Ok(())

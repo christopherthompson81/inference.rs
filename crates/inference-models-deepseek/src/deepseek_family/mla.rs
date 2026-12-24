@@ -8,7 +8,7 @@ use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 
 use super::{FamilyAttention, FamilyConfig, LayerCtx};
 use crate::attention::{AttentionMask, SdpaParams};
-use crate::decoder::LayerAttention;
+use crate::decoder::{GateAct, GateShape, LayerAttention, LoadedGate, OutputGate};
 use crate::dsa::{
     DsaConfig, DsaIndexer, DsaSharedSelection, DsaSharedState, sparse_mla_paged_attend,
     sparse_standard_paged_attend,
@@ -47,10 +47,13 @@ pub struct MlaConfig {
     /// Override epsilon for `q_a_layernorm` / `kv_a_layernorm` when distinct from `rms_norm_eps`.
     pub qk_norm_eps: Option<f64>,
     pub dsa: Option<DsaConfig>,
-    /// Per-layer `"full"` (`true`) vs `"shared"` (`false`) DSA schedule; empty means every layer is full.
+    /// Per-layer `"full"` (`true`) vs `"shared"` (`false`) DSA schedule, with the draft layer when that has an indexer; empty
+    /// means every layer is full.
     pub dsa_full_layers: Vec<bool>,
-    /// The sigmoid gate on the attention output before `o_proj` (`self_attn.g_proj`).
+    /// The sigmoid gate on the attention output before `o_proj`.
     pub output_gate: Option<OutputGate>,
+    /// The `[heads]` tensor of logits for a key of no value that every query also attends to; needs the DSA indexer.
+    pub sinks: Option<&'static str>,
     /// Scales each latent by `sqrt(hidden_size / rank)` after its norm.
     pub rescaled_latents: bool,
     /// Norms the rotated part of the key too (`k_rope_only_layernorm`), before its rotation.
@@ -61,12 +64,13 @@ pub struct MlaConfig {
     pub label: &'static str,
 }
 
-/// What one output of an attention gate scales.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputGate {
-    PerValue,
-    PerHead,
-}
+/// The usual sigmoid gate on what an attention's heads give, one a value.
+pub const VALUE_GATE: OutputGate = OutputGate {
+    proj: "g_proj",
+    act: GateAct::Sigmoid,
+    per_head: false,
+    bias: None,
+};
 
 impl MlaConfig {
     fn q_head_dim(&self) -> usize {
@@ -191,12 +195,13 @@ pub struct MlaAttention {
     kv_a_layernorm: LatentNorm,
     k_rope_only_layernorm: Option<RmsNorm>,
     kv_b_proj: MlaKvBProjection,
-    output_gate: Option<(OutputGate, Arc<dyn QuantMethod>)>,
+    output_gate: Option<LoadedGate>,
     o_proj: Arc<dyn QuantMethod>,
     // none for Kimi's MLA, whose rope part of the key carries no positions
     rotary_emb: Option<Arc<DeepSeekV2RotaryEmbedding>>,
     dsa: Option<DsaLayer>,
     dims: MlaDims,
+    sinks_name: Option<&'static str>,
     q_head_dim: usize,
     attention_temperature: Option<crate::decoder::AttentionTemperature>,
     paged_attn: Option<PagedAttention>,
@@ -352,7 +357,10 @@ impl LayerAttention for MlaAttention {
                             paged_attn,
                             input_metadata,
                         )?;
-                        if batch.max_total_len() > indexer.cfg().sparse_threshold() {
+                        // the dense kernels over the latents take no sinks, so those layers always read a selection
+                        if self.sdpa_params.sinks.is_some()
+                            || batch.max_total_len() > indexer.cfg().sparse_threshold()
+                        {
                             let topk = indexer.select_topk_paged(
                                 step,
                                 aux_key_cache,
@@ -407,6 +415,7 @@ impl LayerAttention for MlaAttention {
                         self.dims.qk_nope_head_dim,
                         self.dims.v_head_dim,
                         self.sdpa_params.softmax_scale,
+                        self.sdpa_params.sinks.as_ref(),
                     )?
                 } else {
                     let (k_nope, v) = self.kv_b_proj.expanded_kv(
@@ -450,6 +459,7 @@ impl LayerAttention for MlaAttention {
                         &batch,
                         self.dims.v_head_dim,
                         self.sdpa_params.softmax_scale,
+                        self.sdpa_params.sinks.as_ref(),
                     )?
                 };
                 let attn_out = attn_out.transpose(1, 2)?.reshape((bs, seq_len, ()))?;
@@ -770,6 +780,9 @@ impl LayerAttention for MlaAttention {
     }
 
     fn add_residual(&self, uvb: &UnVarBuilder) {
+        if let (Some(name), Some(sinks)) = (self.sinks_name, &self.sdpa_params.sinks) {
+            uvb.add_tensor(name, sinks.clone());
+        }
         uvb.pp("kv_a_layernorm").add(&self.kv_a_layernorm.norm);
         if let Some(norm) = &self.k_rope_only_layernorm {
             uvb.pp("k_rope_only_layernorm").add(norm);
@@ -799,8 +812,8 @@ impl LayerAttention for MlaAttention {
             uvb.pp("v_b_proj").add(value);
         }
         uvb.pp("o_proj").add(&self.o_proj);
-        if let Some((_, gate)) = &self.output_gate {
-            uvb.pp("g_proj").add(gate);
+        if let Some(gate) = &self.output_gate {
+            gate.add_projection(uvb);
         }
         if let Some(DsaLayer::Full { indexer, .. }) = &self.dsa {
             indexer.add_projections(&uvb.pp("indexer"));
@@ -847,10 +860,12 @@ impl FamilyAttention for MlaAttention {
         vb: ShardedVarBuilder,
         paged_attn: Option<PagedAttention>,
     ) -> Result<Self> {
-        // NextN/MTP layers run dense MLA without a DSA indexer.
         let mut mtp_cfg = ctx.cfg.clone();
-        mtp_cfg.attn.dsa = None;
-        mtp_cfg.attn.dsa_full_layers.clear();
+        // most NextN layers run dense MLA without a DSA indexer; one with its own is in the schedule
+        if mtp_cfg.attn.dsa_full_layers.get(ctx.layer_idx) != Some(&true) {
+            mtp_cfg.attn.dsa = None;
+            mtp_cfg.attn.dsa_full_layers.clear();
+        }
         let mtp_ctx = LayerCtx {
             cfg: &mtp_cfg,
             mapper: ctx.mapper,
@@ -877,7 +892,10 @@ impl FamilyAttention for MlaAttention {
         cfg: &FamilyConfig<MlaConfig>,
     ) -> Option<crate::paged_attention::AuxiliaryPagedLayers> {
         let dsa = cfg.attn.dsa?;
-        let full_count = cfg.attn.dsa_full_layer_count(cfg.num_hidden_layers);
+        let scheduled = cfg.attn.dsa_full_layers.len();
+        let full_count = cfg
+            .attn
+            .dsa_full_layer_count(cfg.num_hidden_layers.max(scheduled));
         (full_count > 0).then(|| dsa.auxiliary_paged_layers(full_count))
     }
 }
@@ -889,18 +907,8 @@ impl MlaAttention {
     }
 
     fn apply_output_gate_and_proj(&self, xs: &Tensor, mut attn_out: Tensor) -> Result<Tensor> {
-        if let Some((width, gate)) = &self.output_gate {
-            let g = inference_tensor::nn::ops::sigmoid(&gate.forward(xs)?)?;
-            attn_out = match width {
-                OutputGate::PerValue => (attn_out * g)?,
-                OutputGate::PerHead => {
-                    let (bs, seq_len, width) = attn_out.dims3()?;
-                    attn_out
-                        .reshape((bs, seq_len, self.num_attention_heads, ()))?
-                        .broadcast_mul(&g.unsqueeze(D::Minus1)?)?
-                        .reshape((bs, seq_len, width))?
-                }
-            };
+        if let Some(gate) = &self.output_gate {
+            attn_out = gate.forward(xs, &attn_out)?;
         }
         self.o_proj.forward(&attn_out)
     }
@@ -1034,19 +1042,15 @@ impl MlaAttention {
         let output_gate = mla
             .output_gate
             .map(|gate| {
-                let per_head = match gate {
-                    OutputGate::PerValue => mla.v_head_dim,
-                    OutputGate::PerHead => 1,
+                let shape = GateShape {
+                    input: cfg.hidden_size,
+                    heads: cfg.num_attention_heads,
+                    head_dim: mla.v_head_dim,
+                    replicated: false,
                 };
-                let proj = ColumnParallelLayer::new(
-                    cfg.hidden_size,
-                    cfg.num_attention_heads * per_head,
-                    &cfg.quantization_config,
-                    false,
-                    comm,
-                    mapper.set_device(layer_idx, vb.pp("g_proj"), loading_isq),
-                )?;
-                Ok::<_, inference_tensor::Error>((gate, proj))
+                LoadedGate::new(gate, shape, &cfg.quantization_config, comm, |isq| {
+                    mapper.set_device(layer_idx, vb.clone(), isq && loading_isq)
+                })
             })
             .transpose()?;
 
@@ -1096,6 +1100,18 @@ impl MlaAttention {
             None => None,
         };
 
+        if mla.sinks.is_some() && dsa.is_none() {
+            inference_tensor::bail!("{}: attention sinks need the DSA indexer", mla.label);
+        }
+        let sinks = mla
+            .sinks
+            .map(|name| {
+                let heads = cfg.num_attention_heads;
+                let vb = mapper.set_device(layer_idx, vb.clone(), false);
+                vb.get_with_hints_dtype(heads, name, Default::default(), DType::F32)
+            })
+            .transpose()?;
+
         let mla_weights = MlaWeights::new(
             paged_attn.is_some(),
             mapper.device_for(layer_idx, loading_isq),
@@ -1117,6 +1133,7 @@ impl MlaAttention {
                 qk_rope_head_dim: mla.qk_rope_head_dim,
                 v_head_dim: mla.v_head_dim,
             },
+            sinks_name: mla.sinks,
             q_head_dim,
             attention_temperature: mla.attention_temperature,
             paged_attn,
@@ -1126,7 +1143,7 @@ impl MlaAttention {
                 softcap: None,
                 softmax_scale: mla.softmax_scale,
                 sliding_window: cfg.window,
-                sinks: None,
+                sinks,
                 chunk: None,
             },
             mla_weights,

@@ -57,8 +57,8 @@ pub fn mul_and_act(a: &Tensor, b: &Tensor, act: Activation) -> Result<Tensor> {
     if let Activation::SoftcapSilu(gate, up) = act {
         return softcap_silu_mul(a, b, gate, up);
     }
-    if let Activation::ClampedSilu(limit) = act {
-        return clamped_silu_mul(a, b, limit);
+    if let Activation::ClampedSilu(gate, up) = act {
+        return clamped_silu_mul(a, b, gate, up);
     }
     if let Activation::SwigluOai(alpha, limit) = act {
         return swiglu_oai_mul(a, b, alpha, limit);
@@ -178,15 +178,15 @@ pub fn softcap_silu_mul(a: &Tensor, b: &Tensor, gate: f64, up: f64) -> Result<Te
     ((capped * inference_tensor::nn::ops::sigmoid(&a)?)? * up)?.to_dtype(dtype)
 }
 
-/// `silu(min(a, limit)) * clamp(b, -limit, limit)`, matching DeepSeek-V4 and GLM-5.3-Flash.
+/// `silu(min(a, gate)) * clamp(b, -up, up)`, matching DeepSeek-V4 and GLM-5.3-Flash.
 #[allow(clippy::cast_possible_truncation)]
-pub fn clamped_silu_mul(a: &Tensor, b: &Tensor, limit: f64) -> Result<Tensor> {
+pub fn clamped_silu_mul(a: &Tensor, b: &Tensor, gate: f64, up: f64) -> Result<Tensor> {
     let dtype = a.dtype();
-    let limit_t = Tensor::new(limit as f32, a.device())?
+    let gate_cap = Tensor::new(gate as f32, a.device())?
         .to_dtype(dtype)?
         .broadcast_as(a.shape())?;
-    let gate = a.minimum(&limit_t)?;
-    let up = b.clamp(-limit, limit)?;
+    let gate = a.minimum(&gate_cap)?;
+    let up = b.clamp(-up, up)?;
     inference_tensor::nn::ops::silu(&gate)? * up
 }
 

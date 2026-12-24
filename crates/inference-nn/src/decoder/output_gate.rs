@@ -2,10 +2,9 @@
 
 use std::sync::Arc;
 
-use inference_quant::{ColumnParallelLayer, QuantMethod};
+use inference_quant::{ColumnParallelLayer, Comm, QuantMethod, QuantizedConfig, ShardedVarBuilder};
 use inference_tensor::{DType, Result, Tensor};
 
-use super::{DecoderSpec, LayerLoad};
 use crate::utils::unvarbuilder::UnVarBuilder;
 
 /// The heads' output times `act(proj(x) + bias)`, `x` being what the attention reads.
@@ -44,7 +43,17 @@ impl GateAct {
     }
 }
 
-pub(super) struct LoadedGate {
+/// The attention a gate stands in.
+#[derive(Clone, Copy, Debug)]
+pub struct GateShape {
+    pub input: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    /// Every rank holds every head.
+    pub replicated: bool,
+}
+
+pub struct LoadedGate {
     spec: OutputGate,
     proj: Arc<dyn QuantMethod>,
     // `[heads, 1]`
@@ -53,38 +62,41 @@ pub(super) struct LoadedGate {
 }
 
 impl LoadedGate {
+    /// `place` gives the attention's weights on its device, for ISQ when asked.
     pub fn new(
         gate: OutputGate,
-        spec: &DecoderSpec,
-        (num_heads, input): (usize, usize),
-        load: &LayerLoad<'_>,
-        vb: &inference_quant::ShardedVarBuilder,
+        shape: GateShape,
+        qc: &Option<QuantizedConfig>,
+        comm: &Arc<Comm>,
+        place: impl Fn(bool) -> ShardedVarBuilder,
     ) -> Result<Self> {
-        let place = |name, isq| load.mapper.set_device(load.layer_idx, vb.pp(name), isq);
+        let GateShape {
+            input,
+            heads: num_heads,
+            head_dim,
+            replicated,
+        } = shape;
         let width = match gate.per_head {
             true => num_heads,
-            false => num_heads * spec.head_dim,
+            false => num_heads * head_dim,
         };
-        let qc = &spec.quantization_config;
-        let proj = place(gate.proj, load.loading_isq);
-        // beside a replicated q/k/v every rank holds every head
-        let (proj, heads) = if spec.fused_qkv {
+        let proj = place(true).pp(gate.proj);
+        let (proj, heads) = if replicated {
             (
                 inference_quant::linear_no_bias(input, width, qc, proj)?,
                 num_heads,
             )
         } else {
             (
-                ColumnParallelLayer::new(input, width, qc, false, load.comm, proj)?,
-                num_heads / load.comm.world_size(),
+                ColumnParallelLayer::new(input, width, qc, false, comm, proj)?,
+                num_heads / comm.world_size(),
             )
         };
         let bias = gate
             .bias
             .map(|name| {
-                let shard = crate::moe::shard(0, load.comm.rank(), load.comm.world_size());
-                load.mapper
-                    .set_device(load.layer_idx, vb.clone(), false)
+                let shard = crate::moe::shard(0, comm.rank(), comm.world_size());
+                place(false)
                     .get_with_hints(num_heads, name, shard)?
                     .unsqueeze(1)
             })

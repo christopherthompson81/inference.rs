@@ -191,6 +191,29 @@ pub fn rgb_pixels(
     )
 }
 
+/// `(height, width)` in whole cells of `cell` pixels, scaled where they hold fewer or more pixels than the two limits.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(clippy::cast_precision_loss)]
+pub fn fitted_cells(
+    (height, width): (usize, usize),
+    cell: usize,
+    (min_pixels, max_pixels): (usize, usize),
+) -> (usize, usize) {
+    let sides = |scale: f64, round: fn(f64) -> f64| {
+        let side = |side: usize| (round(side as f64 * scale / cell as f64) as usize).max(1) * cell;
+        (side(height), side(width))
+    };
+    let (rows, columns) = sides(1., f64::round_ties_even);
+    let scale = |pixels: usize| (pixels as f64 / (height * width) as f64).sqrt();
+    if rows * columns > max_pixels {
+        sides(scale(max_pixels), f64::floor)
+    } else if rows * columns < min_pixels {
+        sides(scale(min_pixels), f64::ceil)
+    } else {
+        (rows, columns)
+    }
+}
+
 /// The request error for an image too small, or too narrow, for its model.
 pub fn unusable_image(model: &str, image: &DynamicImage) -> anyhow::Error {
     let (width, height) = (image.width(), image.height());

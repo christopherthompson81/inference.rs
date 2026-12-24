@@ -74,6 +74,8 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `NemotronHPuzzleForCausalLM` | Nemotron-H | <details><summary><code>nvidia/NVIDIA-Nemotron-Labs-3-Puzzle-75B-A9B-BF16</code></summary><code>inference run -m nvidia/NVIDIA-Nemotron-Labs-3-Puzzle-75B-A9B-BF16</code></details> |
 | `HunYuanDenseV1ForCausalLM` | HunYuan | <details><summary><code>tencent/Hunyuan-7B-Instruct</code></summary><code>inference run -m tencent/Hunyuan-7B-Instruct</code></details> |
 | `HunYuanMoEV1ForCausalLM` | HunYuan MoE | <details><summary><code>tencent/Hunyuan-A13B-Instruct</code></summary><code>inference run -m tencent/Hunyuan-A13B-Instruct</code></details> |
+| `HYV3ForCausalLM` | Hy3 | <details><summary><code>tencent/Hy3</code></summary><code>inference run -m tencent/Hy3</code></details> |
+| `HYV4ForCausalLM` | Hy4 | <details><summary><code>tencent/Hy4-preview</code></summary><code>inference run -m tencent/Hy4-preview</code></details> |
 | `Qwen3NextForCausalLM` | Qwen3-Next, Qwen3-Coder-Next | <details><summary><code>Qwen/Qwen3-Next-80B-A3B-Instruct</code></summary><code>inference run -m Qwen/Qwen3-Next-80B-A3B-Instruct</code></details> |
 | `Qwen3_5ForCausalLM` | Qwen3.5 | No published example |
 | `Qwen3_5MoeForCausalLM` | Qwen3.5 MoE | No published example |
@@ -100,6 +102,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `BailingMoeForCausalLM` | Ling 1.x | <details><summary><code>inclusionAI/Ling-lite-1.5</code></summary><code>inference run -m inclusionAI/Ling-lite-1.5</code></details> |
 | `BailingMoeV2ForCausalLM` | Ling 2.0 | <details><summary><code>inclusionAI/Ling-flash-2.0</code></summary><code>inference run -m inclusionAI/Ling-flash-2.0</code></details> |
 | `SarvamMoEForCausalLM` | Sarvam MoE | <details><summary><code>sarvamai/sarvam-30b</code></summary><code>inference run -m sarvamai/sarvam-30b</code></details> |
+| `Step3p5ForCausalLM` | Step-3.5-Flash | <details><summary><code>stepfun-ai/Step-3.5-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.5-Flash</code></details> |
 | `InternLM2ForCausalLM` | InternLM 2, InternLM 2.5 | <details><summary><code>internlm/internlm2_5-7b-chat</code></summary><code>inference run -m internlm/internlm2_5-7b-chat</code></details> |
 | `InternLM3ForCausalLM` | InternLM 3 | <details><summary><code>internlm/internlm3-8b-instruct</code></summary><code>inference run -m internlm/internlm3-8b-instruct</code></details> |
 | `LLaDAModelLM` | LLaDA | <details><summary><code>GSAI-ML/LLaDA-8B-Instruct</code></summary><code>inference run -m GSAI-ML/LLaDA-8B-Instruct</code></details> |
@@ -192,6 +195,9 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Glm5vForConditionalGeneration` | GLM-5V | <details><summary><code>baseten/GLM-5.2-Vision-FP8</code></summary><code>inference run -m baseten/GLM-5.2-Vision-FP8</code></details> |
 | `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | <details><summary><code>zai-org/GLM-5.3-Flash</code></summary><code>inference run -m zai-org/GLM-5.3-Flash</code></details> |
 | `Cohere2VisionForConditionalGeneration` | Command A Vision | <details><summary><code>CohereLabs/command-a-vision-07-2025</code></summary><code>inference run -m CohereLabs/command-a-vision-07-2025</code></details> |
+| `Step3p7ForConditionalGeneration` | Step-3.7-Flash | <details><summary><code>stepfun-ai/Step-3.7-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.7-Flash</code></details> |
+| `StepVLForConditionalGeneration` | Step3-VL | <details><summary><code>stepfun-ai/Step3-VL-10B</code></summary><code>inference run -m stepfun-ai/Step3-VL-10B</code></details> |
+| `HunYuanVLForConditionalGeneration` | HunyuanVL, HunyuanOCR | <details><summary><code>tencent/HunyuanOCR</code></summary><code>inference run -m tencent/HunyuanOCR</code></details> |
 | `MiniMaxM3SparseForConditionalGeneration` | MiniMax-M3 | <details><summary><code>MiniMaxAI/MiniMax-M3</code></summary><code>inference run -m MiniMaxAI/MiniMax-M3</code></details> |
 
 ## Image generation

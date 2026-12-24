@@ -7,10 +7,7 @@ pub const NORMAL_LOADER_TYPE_COUNT: usize = 106;
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
 pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
-    NormalLoaderType::Hy3,
-    NormalLoaderType::Hy4,
     NormalLoaderType::BailingMoeV3,
-    NormalLoaderType::Step3p5,
     NormalLoaderType::MimoV2,
     NormalLoaderType::InternLm2,
     NormalLoaderType::InternLm3,
@@ -19,7 +16,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMoe,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 93;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 96;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -62,6 +59,9 @@ pub enum CanonicalGgufArchitecture {
     GptOss,
     HunYuanDense,
     HunYuanMoe,
+    HyV3,
+    HyV4,
+    Step35,
     Lfm2,
     Lfm2Moe,
     Inkling2Loop,
@@ -168,6 +168,9 @@ impl CanonicalGgufArchitecture {
             Self::Exaone => "exaone",
             Self::Exaone4 => "exaone4",
             Self::ExaoneMoe => "exaone-moe",
+            Self::HyV3 => "hy_v3",
+            Self::HyV4 => "hy_v4",
+            Self::Step35 => "step35",
             Self::CommandR => "command-r",
             Self::Cohere2 => "cohere2",
             Self::Cohere2Moe => "cohere2moe",
@@ -276,6 +279,9 @@ impl FromStr for CanonicalGgufArchitecture {
             "exaone" => Ok(Self::Exaone),
             "exaone4" => Ok(Self::Exaone4),
             "exaone-moe" => Ok(Self::ExaoneMoe),
+            "hy_v3" => Ok(Self::HyV3),
+            "hy_v4" => Ok(Self::HyV4),
+            "step35" => Ok(Self::Step35),
             "command-r" => Ok(Self::CommandR),
             "cohere2" => Ok(Self::Cohere2),
             "cohere2moe" => Ok(Self::Cohere2Moe),
@@ -789,6 +795,9 @@ const MAPLE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Maple];
 const BITNET_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::BitNet];
 const EXAONE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone];
 const EXAONE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone4];
+const HY3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Hy3];
+const HY4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Hy4];
+const STEP35_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Step3p5];
 const EXAONE_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ExaoneMoe];
 const COMMAND_R_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Cohere];
 const COHERE2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Cohere2];
@@ -1515,6 +1524,30 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
+        architecture: CanonicalGgufArchitecture::HyV3,
+        compatible_loaders: HY3_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::HyV4,
+        compatible_loaders: HY4_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: DSA_METADATA,
+        required_tensors: DSA_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Step35,
+        compatible_loaders: STEP35_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
         architecture: CanonicalGgufArchitecture::ExaoneMoe,
         compatible_loaders: EXAONE_MOE_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
@@ -2215,6 +2248,25 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         ],
     },
     NativeModelAdapter {
+        loader: NormalLoaderType::Hy3,
+        architectures: &[CanonicalGgufArchitecture::HyV3],
+        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Hy4,
+        architectures: &[CanonicalGgufArchitecture::HyV4],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::SplitMlaKvB,
+            GgufLayout::StackedExperts,
+        ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Step3p5,
+        architectures: &[CanonicalGgufArchitecture::Step35],
+        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
+    },
+    NativeModelAdapter {
         loader: NormalLoaderType::ExaoneMoe,
         architectures: &[CanonicalGgufArchitecture::ExaoneMoe],
         layouts: &[
@@ -2672,6 +2724,7 @@ mod tests {
             CanonicalGgufArchitecture::Glm4,
             CanonicalGgufArchitecture::GlmDsa,
             CanonicalGgufArchitecture::Glm5Next,
+            CanonicalGgufArchitecture::HyV4,
             CanonicalGgufArchitecture::SmolLm3,
             CanonicalGgufArchitecture::Granite,
             CanonicalGgufArchitecture::GraniteMoe,
@@ -2714,6 +2767,7 @@ mod tests {
             (NormalLoaderType::GlmMoeDsa, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::Glm5Next, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::Dots3Note, GgufLayout::SplitMlaKvB),
+            (NormalLoaderType::Hy4, GgufLayout::SplitMlaKvB),
             (
                 NormalLoaderType::GraniteMoeHybrid,
                 GgufLayout::GraniteSplitGateUp,

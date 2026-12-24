@@ -226,8 +226,8 @@ impl VulkanExperts {
                     inference_tensor::vulkan::GluAct::SoftcapSilu { gate, up } => {
                         crate::ops::softcap_silu_mul(&g, &u, gate, up)?
                     }
-                    inference_tensor::vulkan::GluAct::ClampedSilu { limit } => {
-                        crate::ops::clamped_silu_mul(&g, &u.contiguous()?, limit)?
+                    inference_tensor::vulkan::GluAct::ClampedSilu { gate, up } => {
+                        crate::ops::clamped_silu_mul(&g, &u.contiguous()?, gate, up)?
                     }
                     _ => (inference_tensor::nn::ops::silu(&g)? * u.contiguous()?)?,
                 }
@@ -350,11 +350,21 @@ fn vulkan_glu_act(act: Activation) -> Option<inference_tensor::vulkan::GluAct> {
         (Activation::SoftcapSilu(gate, up), _) => {
             inference_tensor::vulkan::GluAct::SoftcapSilu { gate, up }
         }
-        (Activation::ClampedSilu(limit), _) => {
-            inference_tensor::vulkan::GluAct::ClampedSilu { limit }
+        (Activation::ClampedSilu(gate, up), _) => {
+            inference_tensor::vulkan::GluAct::ClampedSilu { gate, up }
         }
         _ => return None,
     })
+}
+
+const EXPERTS: &str = "experts";
+
+/// Where a layer's experts are: `dir` under the feed-forward's `vb`, and the device they go to.
+pub struct ExpertPlace {
+    pub vb: ShardedVarBuilder,
+    pub dir: &'static str,
+    pub layer_device: Device,
+    pub loading_isq: bool,
 }
 
 impl MoEExperts {
@@ -368,12 +378,35 @@ impl MoEExperts {
         quantization_config: &Option<QuantizedConfig>,
         act: Activation,
     ) -> Result<Self> {
+        let place = ExpertPlace {
+            vb,
+            dir: EXPERTS,
+            layer_device,
+            loading_isq,
+        };
+        Self::new_in(cfg, place, comm, quantization_config, act)
+    }
+
+    /// As [`MoEExperts::new`] with the experts in another directory of the feed-forward.
+    pub fn new_in(
+        cfg: &MoEExpertsConfig,
+        place: ExpertPlace,
+        comm: &Arc<inference_quant::Comm>,
+        quantization_config: &Option<QuantizedConfig>,
+        act: Activation,
+    ) -> Result<Self> {
+        let ExpertPlace {
+            vb,
+            dir,
+            layer_device,
+            loading_isq,
+        } = place;
         if !cfg.gated {
             #[cfg(feature = "cuda")]
             if let (Some(slots), Some(device)) =
                 (vb.moe_expert_cache(), offload::cuda_device(&layer_device))
                 && let Some(offloaded) =
-                    Self::load_offloaded_ungated(cfg, &vb, comm, slots, device, act)?
+                    Self::load_offloaded_ungated(cfg, &vb.pp(dir), comm, slots, device, act)?
             {
                 return Ok(Self::from_backend(
                     MoEExpertsBackendImpl::Offloaded(offloaded),
@@ -383,14 +416,21 @@ impl MoEExperts {
                     act,
                 ));
             }
-            let experts_vb = vb.pp("experts").set_device(layer_device);
+            let experts_vb = vb.pp(dir).set_device(layer_device);
             return Self::new_ungated(cfg, experts_vb, comm, act);
         }
         #[cfg(feature = "cuda")]
         if let (Some(slots), Some(device)) =
             (vb.moe_expert_cache(), offload::cuda_device(&layer_device))
-            && let Some(offloaded) =
-                Self::load_offloaded(cfg, &vb, comm, slots, device, act, quantization_config)?
+            && let Some(offloaded) = Self::load_offloaded(
+                cfg,
+                &vb.pp(dir),
+                comm,
+                slots,
+                device,
+                act,
+                quantization_config,
+            )?
         {
             return Ok(Self::from_backend(
                 MoEExpertsBackendImpl::Offloaded(offloaded),
@@ -403,7 +443,7 @@ impl MoEExperts {
         if let Some(slots) = vb.moe_expert_cache().filter(|_| layer_device.is_vulkan())
             && let Some(offloaded) = Self::load_vulkan_offloaded(
                 cfg,
-                &vb,
+                &vb.pp(dir),
                 comm,
                 slots,
                 act,
@@ -419,7 +459,7 @@ impl MoEExperts {
                 act,
             ));
         }
-        let experts_vb = vb.pp("experts").set_device(layer_device.clone());
+        let experts_vb = vb.pp(dir).set_device(layer_device.clone());
         if layer_device.is_vulkan()
             && let Some(vulkan) = Self::load_vulkan(&experts_vb, comm, act, &layer_device)?
         {
@@ -501,6 +541,11 @@ impl MoEExperts {
             }
             MoEExpertsBackend::Fast => {
                 if experts_are_prequantized(quantization_config, &experts_vb) {
+                    if dir != EXPERTS {
+                        inference_tensor::bail!(
+                            "pre-quantized experts are read from `{EXPERTS}`, not from `{dir}`"
+                        );
+                    }
                     let fast = FastExpertsWeights::load_prequantized(cfg, vb, quantization_config)?;
                     match Self::vulkan_from_fast(&fast, act, experts_vb.device())? {
                         Some(vulkan) => MoEExpertsBackendImpl::Vulkan(Box::new(vulkan)),
@@ -750,7 +795,7 @@ impl MoEExperts {
     // gated GGUF experts in host memory the device reads over the bus, with a cache of `slots` each on a Vulkan device
     fn load_vulkan_offloaded(
         cfg: &MoEExpertsConfig,
-        vb: &ShardedVarBuilder,
+        experts_vb: &ShardedVarBuilder,
         comm: &Arc<inference_quant::Comm>,
         slots: usize,
         act: Activation,
@@ -768,11 +813,11 @@ impl MoEExperts {
         };
         if comm.world_size() > 1
             || inference_quant::get_immediate_isq().is_some()
-            || vb.lora_registry().is_some()
+            || experts_vb.lora_registry().is_some()
         {
             return Ok(None);
         }
-        let host_vb = vb.pp("experts").set_device(Device::Cpu);
+        let host_vb = experts_vb.clone().set_device(Device::Cpu);
         let Some(source) = host_vb.weight_source() else {
             return Self::load_vulkan_offloaded_checkpoint(
                 cfg,
@@ -902,7 +947,7 @@ impl MoEExperts {
     #[cfg(feature = "cuda")]
     fn load_offloaded_ungated(
         cfg: &MoEExpertsConfig,
-        vb: &ShardedVarBuilder,
+        experts_vb: &ShardedVarBuilder,
         comm: &Arc<inference_quant::Comm>,
         slots: usize,
         device: &inference_tensor::CudaDevice,
@@ -911,7 +956,7 @@ impl MoEExperts {
         if act != Activation::Relu2 || comm.world_size() > 1 {
             return Ok(None);
         }
-        let host_vb = vb.pp("experts").set_device(Device::Cpu);
+        let host_vb = experts_vb.clone().set_device(Device::Cpu);
         let Some(source) = host_vb.weight_source() else {
             return Ok(None);
         };
@@ -940,7 +985,7 @@ impl MoEExperts {
     #[cfg(feature = "cuda")]
     fn load_offloaded(
         cfg: &MoEExpertsConfig,
-        vb: &ShardedVarBuilder,
+        experts_vb: &ShardedVarBuilder,
         comm: &Arc<inference_quant::Comm>,
         slots: usize,
         device: &inference_tensor::CudaDevice,
@@ -953,7 +998,7 @@ impl MoEExperts {
         if comm.world_size() > 1 {
             return Ok(None);
         }
-        let host_vb = vb.pp("experts").set_device(Device::Cpu);
+        let host_vb = experts_vb.clone().set_device(Device::Cpu);
         // read in place from a GGUF mapping when the source holds the stacks there, sparing two copies of each
         if let Some(source) = host_vb.weight_source() {
             let keys = inference_quant::QuantizedExpertKeys::new(&host_vb.prefix());

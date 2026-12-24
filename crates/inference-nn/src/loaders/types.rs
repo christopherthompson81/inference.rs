@@ -282,7 +282,7 @@ macro_rules! normal_loader_table {
                 cli: "hy_v3",
                 hf: "HYV3ForCausalLM",
                 model_type: "hy_v3",
-                loader: HunYuanMoEV1Loader,
+                loader: Hy3Loader,
                 feature: "models-other",
             },
             Hy4 {
@@ -771,6 +771,12 @@ macro_rules! multimodal_loader_table {
                 loader: Step3p7Loader,
                 feature: "models-other",
             },
+            Step3Vl {
+                cli: "step3vl",
+                hf: "StepVLForConditionalGeneration",
+                loader: Step3VlLoader,
+                feature: "models-other",
+            },
             MimoV2Mm {
                 cli: "mimo_v2_mm",
                 hf: "MiMoV2VLForConditionalGeneration" | "MiMoV2OmniForConditionalGeneration",
@@ -815,6 +821,9 @@ impl NormalLoaderType {
                 | Self::Dots1
                 | Self::Dots3Note
                 | Self::Rnd1
+                | Self::Hy3
+                | Self::Hy4
+                | Self::Step3p5
         )
     }
 }
@@ -833,6 +842,7 @@ impl MultimodalLoaderType {
                 | Self::MinimaxM3Vl
                 | Self::MistralSmall4
                 | Self::Cohere2Vision
+                | Self::Step3p7
         )
     }
 }

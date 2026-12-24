@@ -42,6 +42,7 @@ fn spec(cfg: &Config) -> FamilyLoaderSpec {
             dsa_full_layers: Vec::new(),
         },
         windowed: None,
+        layer_extras: 0,
         moe: Some(MoeSizing {
             n_routed_experts: cfg.num_experts,
             moe_intermediate_size: cfg.moe_intermediate_size,

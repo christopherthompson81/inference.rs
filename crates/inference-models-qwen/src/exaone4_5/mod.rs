@@ -6,7 +6,7 @@ use inference_tensor::Result;
 use serde::Serialize;
 
 use crate::{
-    decoder::{CausalLm, MtpSpec, exaone4},
+    decoder::{CausalLm, MtpPlace, MtpSpec, exaone4},
     model::NormalLoadingMetadata,
     paged_attention::AttentionImplementation,
     qwen2vl::{QwenVlModel, QwenVlVision},
@@ -24,7 +24,9 @@ const MTP: MtpSpec = MtpSpec {
     final_norm: Some("mtp.norm"),
     dense_block: true,
     mask_first_position: false,
-    at_root: true,
+    place: MtpPlace::Root,
+    chain_normed: false,
+    ..MtpSpec::DEEPSEEK
 };
 
 #[derive(Debug, Clone, Serialize, inference_json::FromJson)]

@@ -2046,7 +2046,7 @@ impl ClampedSharedMlp {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let gate = self.gate_proj.forward(x)?;
         let up = self.up_proj.forward(x)?;
-        let hidden = clamped_silu_mul(&gate, &up, self.limit)?;
+        let hidden = clamped_silu_mul(&gate, &up, self.limit, self.limit)?;
         self.down_proj.forward(&hidden)
     }
 }
@@ -2088,7 +2088,7 @@ impl DeepseekV4SparseMoe {
             comm,
             loading_isq,
             &cfg.quantization_config,
-            Activation::ClampedSilu(cfg.swiglu_limit),
+            Activation::silu_of_clamped(cfg.swiglu_limit),
         )?;
         let shared_experts = if cfg.n_shared_experts > 0 {
             Some(ClampedSharedMlp::load(

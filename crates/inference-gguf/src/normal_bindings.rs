@@ -121,8 +121,21 @@ pub fn build_normal_bindings(
     if matches!(loader, NormalLoaderType::ExaoneMoe) {
         bind_root_mtp(archive, loader, architecture, block_count, &mut bindings)?;
     }
-    if matches!(loader, NormalLoaderType::GlmMoeDsa) {
-        bind_glm_dsa_mtp(archive, loader, architecture, block_count, &mut bindings)?;
+    let nextn_tensors = match loader {
+        NormalLoaderType::GlmMoeDsa => GLM_DSA_NEXTN_TENSORS,
+        NormalLoaderType::Hy3 => HY3_NEXTN_TENSORS,
+        NormalLoaderType::Step3p5 => STEP35_NEXTN_TENSORS,
+        _ => &[],
+    };
+    if !nextn_tensors.is_empty() {
+        bind_mtp_layers(
+            archive,
+            loader,
+            architecture,
+            block_count,
+            nextn_tensors,
+            &mut bindings,
+        )?;
     }
     let checkpoint_names = match loader {
         NormalLoaderType::Qwen => Some(QWEN1_RENAMES),
@@ -1168,7 +1181,7 @@ fn bind_root_mtp(
     Ok(())
 }
 
-// llama.cpp's `nextn` block after the GLM-DSA trunk, kept under `model.layers.{block_count}.*`
+// the `nextn` tensors of the blocks past the stack, which these checkpoints keep under `model.layers.{block}`
 const GLM_DSA_NEXTN_TENSORS: &[(&str, &str)] = &[
     ("nextn.eh_proj.weight", "eh_proj.weight"),
     ("nextn.enorm.weight", "enorm.weight"),
@@ -1178,45 +1191,70 @@ const GLM_DSA_NEXTN_TENSORS: &[(&str, &str)] = &[
     ("nextn.embed_tokens.weight", "embed_tokens.weight"),
 ];
 
-fn bind_glm_dsa_mtp(
+const HY3_NEXTN_TENSORS: &[(&str, &str)] = &[
+    ("nextn.eh_proj.weight", "eh_proj.weight"),
+    ("nextn.enorm.weight", "enorm.weight"),
+    ("nextn.hnorm.weight", "hnorm.weight"),
+    ("nextn.shared_head_norm.weight", "final_layernorm.weight"),
+];
+
+const STEP35_NEXTN_TENSORS: &[(&str, &str)] = &[
+    ("nextn.eh_proj.weight", "eh_proj.weight"),
+    ("nextn.enorm.weight", "enorm.weight"),
+    ("nextn.hnorm.weight", "hnorm.weight"),
+    (
+        "nextn.shared_head_norm.weight",
+        "transformer.shared_head.norm.weight",
+    ),
+    (
+        "nextn.shared_head_head.weight",
+        "transformer.shared_head.output.weight",
+    ),
+];
+
+fn bind_mtp_layers(
     archive: &GgufArchive,
     loader: &NormalLoaderType,
     architecture: CanonicalGgufArchitecture,
     block_count: usize,
+    nextn_tensors: &[(&str, &str)],
     bindings: &mut GgufBindingMap,
 ) -> Result<()> {
-    let block = format!("blk.{block_count}.");
-    let mut found = false;
+    let mut found = std::collections::BTreeSet::new();
     for name in archive.tensors().keys() {
-        let Some(rest) = name.strip_prefix(&block) else {
+        let Some((block, role, suffix)) = parse_block_tensor(name) else {
             continue;
         };
-        found = true;
-        if let Some((_, target)) = GLM_DSA_NEXTN_TENSORS
-            .iter()
-            .find(|(source, _)| *source == rest)
-        {
-            bindings.insert(
-                format!("model.layers.{block_count}.{target}"),
-                GgufTensorBinding::tensor(name),
-            );
+        if block < block_count {
             continue;
         }
-        if let Some((index, role, suffix)) = parse_block_tensor(name) {
-            bind_block_tensor(
-                archive,
-                loader,
-                architecture,
-                index,
-                role,
-                suffix,
-                name,
-                bindings,
-            )?;
+        found.insert(block);
+        let rest = name.strip_prefix(&format!("blk.{block}."));
+        let nextn = (nextn_tensors.iter()).find(|(source, _)| Some(*source) == rest);
+        if let Some((_, target)) = nextn {
+            let binding = GgufTensorBinding::tensor(name);
+            let binding = match target.contains("norm") {
+                true => norm_binding(architecture, name, binding),
+                false => binding,
+            };
+            bindings.insert(format!("model.layers.{block}.{target}"), binding);
+            continue;
         }
+        bind_block_tensor(
+            archive,
+            loader,
+            architecture,
+            block,
+            role,
+            suffix,
+            name,
+            bindings,
+        )?;
     }
-    if found {
-        bind_deepseek_kv_b(archive, block_count, bindings)?;
+    if matches!(loader, NormalLoaderType::GlmMoeDsa) {
+        for block in found {
+            bind_deepseek_kv_b(archive, block, bindings)?;
+        }
     }
     Ok(())
 }
@@ -1368,6 +1406,17 @@ fn bind_root_tensors(
     );
     bind(archive, bindings, "lm_head.weight", "output.weight");
     bind(archive, bindings, "lm_head.bias", "output.bias");
+    if matches!(loader, NormalLoaderType::Hy4) {
+        for part in ["fn", "base", "scale"] {
+            let native = format!("model.hc_head.hc_head_{part}");
+            bind(
+                archive,
+                bindings,
+                &native,
+                &format!("output_hc_{part}.weight"),
+            );
+        }
+    }
     // vllm-decision2's option head keeps llama.cpp's names, an added ERNIE MTP layer Hugging Face's
     for name in archive.tensors().keys() {
         let ernie_mtp = matches!(
@@ -1503,8 +1552,16 @@ fn bind_block_tensor(
         "attn_gate" if matches!(loader, NormalLoaderType::Minimax01) => {
             Some(format!("{p}.self_attn.output_gate.{suffix}"))
         }
-        "attn_gate" if matches!(loader, NormalLoaderType::Dots3Note) => {
+        "attn_gate"
+            if matches!(
+                loader,
+                NormalLoaderType::Dots3Note | NormalLoaderType::Step3p5
+            ) =>
+        {
             Some(format!("{p}.self_attn.g_proj.{suffix}"))
+        }
+        "attn_gate" if matches!(loader, NormalLoaderType::Hy4) => {
+            Some(format!("{p}.self_attn.linear_gate.{suffix}"))
         }
         "attn_gate" if matches!(loader, NormalLoaderType::Beam) => Some(match suffix {
             "bias" => format!("{p}.self_attn.gate_bias"),
@@ -1532,7 +1589,24 @@ fn bind_block_tensor(
         "attn_k_norm" => Some(format!("{p}.self_attn.{}.{suffix}", k_norm_name(loader))),
         "attn_sub_norm" => Some(format!("{p}.self_attn.attn_sub_norm.{suffix}")),
         "ffn_sub_norm" => Some(format!("{p}.mlp.ffn_sub_norm.{suffix}")),
+        "attn_sinks" if matches!(loader, NormalLoaderType::Hy4) => {
+            Some(format!("{p}.self_attn.learnable_sink_param"))
+        }
         "attn_sinks" => Some(format!("{p}.self_attn.sinks")),
+        "hc_attn_fn" | "hc_attn_base" | "hc_attn_scale"
+            if matches!(loader, NormalLoaderType::Hy4) =>
+        {
+            Some(format!(
+                "{p}.hc_attn_layer.hc_pre.{}",
+                role.replace("attn_", "")
+            ))
+        }
+        "hc_ffn_fn" | "hc_ffn_base" | "hc_ffn_scale" if matches!(loader, NormalLoaderType::Hy4) => {
+            Some(format!(
+                "{p}.hc_mlp_layer.hc_pre.{}",
+                role.replace("ffn_", "")
+            ))
+        }
         "ffn_gate" if !is_granite(loader) => dense_mlp_target(loader, &p, "gate", suffix),
         "ffn_up" if !is_granite(loader) => dense_mlp_target(loader, &p, "up", suffix),
         "ffn_down" if !is_granite(loader) => dense_mlp_target(loader, &p, "down", suffix),
@@ -1562,6 +1636,8 @@ fn bind_block_tensor(
             }
             NormalLoaderType::Ernie4_5Moe => format!("{p}.mlp.moe_statics.e_score_correction_bias"),
             NormalLoaderType::ExaoneMoe => format!("{p}.mlp.e_score_correction_bias"),
+            NormalLoaderType::Hy3 => format!("{p}.mlp.expert_bias"),
+            NormalLoaderType::Step3p5 => format!("{p}.moe.router_bias"),
             NormalLoaderType::MinimaxM2 | NormalLoaderType::MinimaxM3 => {
                 format!("{p}.block_sparse_moe.e_score_correction_bias")
             }
@@ -1681,6 +1757,7 @@ fn bind_composite_tensors(
             | NormalLoaderType::GLM4MoeLite
             | NormalLoaderType::GlmMoeDsa
             | NormalLoaderType::Mistral4
+            | NormalLoaderType::Hy4
             | NormalLoaderType::Dots3Note => {
                 bind_deepseek_kv_b(archive, layer, bindings)?;
             }
@@ -2199,11 +2276,16 @@ fn router_target(loader: &NormalLoaderType, p: &str, suffix: &str) -> String {
             format!("{p}.feed_forward.gate.{suffix}")
         }
         NormalLoaderType::GptOss => format!("{p}.mlp.router.{suffix}"),
+        NormalLoaderType::Hy3 => format!("{p}.mlp.router.gate.{suffix}"),
+        NormalLoaderType::Step3p5 => format!("{p}.moe.gate.{suffix}"),
         _ => format!("{p}.mlp.gate.{suffix}"),
     }
 }
 
 fn expert_target(loader: &NormalLoaderType, p: &str, projection: &str, suffix: &str) -> String {
+    if matches!(loader, NormalLoaderType::Step3p5) {
+        return format!("{p}.moe.{projection}_proj.{suffix}");
+    }
     let module = match loader {
         NormalLoaderType::Phi3_5MoE
         | NormalLoaderType::Mixtral
@@ -2225,9 +2307,12 @@ fn shared_expert_target(
     if matches!(loader, NormalLoaderType::MinimaxM3) {
         return format!("{p}.block_sparse_moe.shared_experts.{projection}_proj.{suffix}");
     }
+    if matches!(loader, NormalLoaderType::Step3p5) {
+        return format!("{p}.share_expert.{projection}_proj.{suffix}");
+    }
     let module = match loader {
         NormalLoaderType::GLM4Moe | NormalLoaderType::GLM4MoeLite => "shared_experts",
-        NormalLoaderType::HunYuanMoEV1 => "shared_mlp",
+        NormalLoaderType::HunYuanMoEV1 | NormalLoaderType::Hy3 => "shared_mlp",
         NormalLoaderType::Qwen2Moe | NormalLoaderType::Qwen3Next => "shared_expert",
         _ => "shared_experts",
     };
@@ -2267,6 +2352,7 @@ fn norm_binding(
                 | CanonicalGgufArchitecture::Gemma2
                 | CanonicalGgufArchitecture::Qwen3Next
                 | CanonicalGgufArchitecture::MinimaxM3
+                | CanonicalGgufArchitecture::Step35
         )
     {
         binding.affine(1.0, -1.0)
@@ -2461,11 +2547,12 @@ mod tests {
         let archive = GgufArchive::open_file(file.path()).unwrap();
 
         let mut bindings = GgufBindingMap::new();
-        bind_glm_dsa_mtp(
+        bind_mtp_layers(
             &archive,
             &NormalLoaderType::GlmMoeDsa,
             CanonicalGgufArchitecture::GlmDsa,
             2,
+            GLM_DSA_NEXTN_TENSORS,
             &mut bindings,
         )
         .unwrap();

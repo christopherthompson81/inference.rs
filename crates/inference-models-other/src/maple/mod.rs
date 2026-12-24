@@ -69,7 +69,7 @@ impl MapleConfig {
             num_heads: self.num_attention_heads,
             num_kv_heads: self.num_key_value_heads,
             head_dim: self.head_dim,
-            hidden_act: Activation::ClampedSilu(self.swiglu_limit),
+            hidden_act: Activation::silu_of_clamped(self.swiglu_limit),
             rms_norm_eps: self.rms_norm_eps,
             rope: RopeKind::Partial {
                 theta: self.rope_theta,

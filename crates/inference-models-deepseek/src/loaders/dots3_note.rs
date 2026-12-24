@@ -78,6 +78,7 @@ impl Dots3NoteLoader {
                     dsa_full_layers: Vec::new(),
                 },
             }),
+            layer_extras: 0,
             moe: Some(MoeSizing {
                 n_routed_experts: cfg.n_routed_experts,
                 moe_intermediate_size: cfg.moe_intermediate_size,

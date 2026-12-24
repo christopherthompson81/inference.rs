@@ -76,6 +76,8 @@ pub fn contains_tensor_or_uqff(vb: &ShardedVarBuilder, name: &str) -> bool {
 
 // an f32 token table past this size stays f16 on Vulkan
 const VULKAN_F16_EMBEDDING_MIN_BYTES: usize = 1 << 30;
+// Newton's steps, which converge quadratically from just above the root
+const SILU_INVERSE_STEPS: usize = 32;
 
 /// Whether an f32 model's token table of `elements` values loads as f16 on Vulkan.
 pub fn vulkan_embedding_reads_f16(elements: usize) -> bool {
@@ -1392,10 +1394,11 @@ impl Qwen2VLRotaryEmbedding {
 
     /// (cos, sin)
     pub fn compute_cos_sin(&self, position_ids: &Tensor, dtype: DType) -> Result<(Tensor, Tensor)> {
-        let inv_freq_expanded =
-            self.inv_freq
-                .reshape((1, 1, (), 1))?
-                .repeat((3, position_ids.dim(1)?, 1, 1))?;
+        let (planes, batch, _) = position_ids.dims3()?;
+        let inv_freq_expanded = self
+            .inv_freq
+            .reshape((1, 1, (), 1))?
+            .repeat((planes, batch, 1, 1))?;
         // the positions live on the main device, the table on whichever device holds this layer
         let position_ids_expanded = position_ids
             .to_device(self.inv_freq.device())?
@@ -1410,7 +1413,7 @@ impl Qwen2VLRotaryEmbedding {
             &cos.split(&self.mrope_section, D::Minus1)?
                 .into_iter()
                 .enumerate()
-                .map(|(i, m)| m.i(i % 3))
+                .map(|(i, m)| m.i(i % planes))
                 .collect::<Result<Vec<_>>>()?,
             D::Minus1,
         )?
@@ -1421,7 +1424,7 @@ impl Qwen2VLRotaryEmbedding {
             &sin.split(&self.mrope_section, D::Minus1)?
                 .into_iter()
                 .enumerate()
-                .map(|(i, m)| m.i(i % 3))
+                .map(|(i, m)| m.i(i % planes))
                 .collect::<Result<Vec<_>>>()?,
             D::Minus1,
         )?
@@ -2755,10 +2758,28 @@ pub enum Activation {
     /// A GLU's `g tanh(a / g) sigmoid(a) * u tanh(b / u)` over its gate `a` and up `b`, the caps `(g, u)`: it needs both
     /// halves (`crate::ops::mul_and_act`), so it is not a unary activation
     SoftcapSilu(f64, f64),
-    /// A GLU's `silu(min(a, limit)) * clamp(b, -limit, limit)` over its gate `a` and up `b`: needs both halves.
-    ClampedSilu(f64),
+    /// A GLU's `silu(min(a, g)) * clamp(b, -u, u)` over its gate `a` and up `b`, the caps `(g, u)`: needs both halves.
+    ClampedSilu(f64, f64),
     /// OpenAI-style SwiGLU `(clamp(b, -limit, limit) + 1) * g * sigmoid(g * alpha)` with `g = min(a, limit)`.
     SwigluOai(f64, f64),
+}
+
+impl Activation {
+    /// `silu(min(a, limit)) * clamp(b, -limit, limit)` (DeepSeek-V4).
+    pub fn silu_of_clamped(limit: f64) -> Self {
+        Self::ClampedSilu(limit, limit)
+    }
+
+    /// `min(silu(a), limit) * clamp(b, -limit, limit)` (Step-3.5), SiLU being monotone past zero.
+    pub fn clamp_of_silu(limit: f64) -> Self {
+        let mut gate = limit + 1.;
+        for _ in 0..SILU_INVERSE_STEPS {
+            let sigmoid = 1. / (1. + (-gate).exp());
+            let slope = sigmoid * (1. + gate * (1. - sigmoid));
+            gate -= (gate * sigmoid - limit) / slope;
+        }
+        Self::ClampedSilu(gate, limit)
+    }
 }
 
 impl Module for Activation {
@@ -2814,6 +2835,25 @@ impl TryInto<inference_tensor::nn::Activation> for Activation {
             | Self::SwigluOai(..) => {
                 inference_tensor::bail!("No mapping to inference_tensor::nn for {self:?}")
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+
+    #[test]
+    fn clamps_after_silu() {
+        for limit in [0.25, 7., 16.] {
+            let Activation::ClampedSilu(gate, up) = Activation::clamp_of_silu(limit) else {
+                unreachable!()
+            };
+            assert_eq!(up, limit);
+            assert!(
+                (gate / (1. + (-gate).exp()) - limit).abs() < 1e-12,
+                "{limit}: {gate}"
+            );
         }
     }
 }

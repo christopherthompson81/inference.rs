@@ -283,7 +283,7 @@ impl Glm4vVisionMlp {
     fn load(vb: ShardedVarBuilder, cfg: &Glm4vVisionConfig) -> Result<Self> {
         let act = cfg
             .swiglu_limit
-            .map(Activation::ClampedSilu)
+            .map(Activation::silu_of_clamped)
             .unwrap_or(Activation::Silu);
         Ok(Self {
             gate_proj: load_linear(
@@ -377,7 +377,7 @@ impl Glm4vPatchMerger {
         let proj_bias = contains_tensor_or_weight_source(&vb.pp("proj"), "bias");
         let act = cfg
             .swiglu_limit
-            .map(Activation::ClampedSilu)
+            .map(Activation::silu_of_clamped)
             .unwrap_or(Activation::Silu);
         Ok(Self {
             proj: load_linear(dim, dim, proj_bias, vb.pp("proj"))?,

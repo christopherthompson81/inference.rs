@@ -81,6 +81,8 @@ pub(super) struct FamilyLoaderSpec {
     pub v_head_dim: usize,
     pub attention: AttentionSizing,
     pub windowed: Option<WindowedSizing>,
+    /// Elements of every layer, at the weights' packing, that the other fields do not count.
+    pub layer_extras: usize,
     pub moe: Option<MoeSizing>,
     // in order, ahead of the per-layer MLP patterns
     pub isq_head: Vec<&'static str>,
@@ -165,11 +167,19 @@ impl FamilyLoaderSpec {
         }
         let h = self.hidden_size;
         let mtp_idx = self.num_hidden_layers;
-        let mtp_elems = self.attention_elems_with_dsa(mtp_idx, false, weight_pack_factor)
-            + self.mlp_elems(mtp_idx, weight_pack_factor)
-            + 2 * h * h / weight_pack_factor
-            + 5 * h;
+        let mtp_elems =
+            self.attention_elems_with_dsa(mtp_idx, self.draft_has_indexer(), weight_pack_factor)
+                + self.layer_extras / weight_pack_factor
+                + self.mlp_elems(mtp_idx, weight_pack_factor)
+                + 2 * h * h / weight_pack_factor
+                + 5 * h;
         Ok(ends + self.mtp_layers * mtp_elems * dtype.size_in_bytes())
+    }
+
+    // the DSA schedule goes past the stack only for a draft layer with an indexer of its own
+    fn draft_has_indexer(&self) -> bool {
+        matches!(&self.attention, AttentionSizing::Mla { dsa_full_layers, .. }
+            if dsa_full_layers.get(self.num_hidden_layers) == Some(&true))
     }
 
     pub(super) fn attention_elems(
@@ -317,7 +327,7 @@ impl FamilyLoaderSpec {
             let full_count = if dsa_full_layers.is_empty() {
                 self.num_hidden_layers
             } else {
-                (0..self.num_hidden_layers)
+                (0..self.num_hidden_layers.max(dsa_full_layers.len()))
                     .filter(|&i| dsa_full_layers.get(i).copied().unwrap_or(true))
                     .count()
             };
@@ -418,6 +428,7 @@ impl TextLayerShape for FamilyLoaderSpec {
         2 * self.hidden_size
             + self.attention_elems(layer, weight_pack_factor)
             + self.mlp_elems(layer, weight_pack_factor)
+            + self.layer_extras / weight_pack_factor
     }
 
     fn attention_projections(&self) -> &'static str {

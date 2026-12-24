@@ -30,7 +30,7 @@ use crate::{
 
 use super::{
     AttentionBlock, DecoderSpec, LayerAttention, LayerLoad, MlpKind, ModuleNames, MtpBlock,
-    MtpHead, MtpSpec, Norm, NormKind, NormNames, QkvProj, RopeKind, ValueProj,
+    MtpHead, MtpPlace, MtpSpec, Norm, NormKind, NormNames, QkvProj, RopeKind, ValueProj,
     mtp::{DraftVocab, MtpConcatParts},
 };
 
@@ -666,9 +666,10 @@ impl Eagle3Drafter {
                 final_norm: Some(FINAL_NORM),
                 dense_block: true,
                 mask_first_position: false,
-                at_root: false,
+                place: MtpPlace::Stack,
+                chain_normed: cfg.norm_output,
+                ..MtpSpec::DEEPSEEK
             },
-            chain_normed: cfg.norm_output,
             kv_layer_idx,
             device: target.device.clone(),
             dtype: target.dtype,

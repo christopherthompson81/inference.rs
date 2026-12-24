@@ -1,4 +1,4 @@
-//! Manifold-Constrained Hyper-Connections (mHC) shared by DeepSeek-V4 and GLM-5.3-Flash.
+//! Hyper-connections: manifold-constrained (DeepSeek-V4, GLM-5.3-Flash) and independent (Hy4).
 
 use std::sync::Arc;
 
@@ -47,6 +47,13 @@ impl HcLinear {
         Ok(Self::DenseF32(w))
     }
 
+    fn add_residual(&self, uvb: &crate::utils::unvarbuilder::UnVarBuilder, name: String) {
+        match self {
+            Self::DenseF32(w) => uvb.add_tensor(name, w.clone()),
+            Self::Quant { proj, .. } => uvb.pp(name).add(proj),
+        }
+    }
+
     // Input is F32 [..., in_dim]; returns F32 [..., out_dim].
     fn forward_f32(&self, x_f32: &Tensor) -> Result<Tensor> {
         match self {
@@ -83,13 +90,37 @@ impl HcLinear {
 /// Mixing weights produced by [`HyperConnection::pre_collapse`] and consumed by [`HyperConnection::post_merge`].
 pub struct HyperConnectionMix {
     pub post: Tensor,
-    pub comb: Tensor,
+    /// How the residual streams mix; an independent connection keeps them as they are.
+    pub comb: Option<Tensor>,
 }
 
-/// Manifold-constrained hyper-connection over `hc_mult` parallel residual streams.
+// how a connection returns a block's output to the streams
+enum StreamMixing {
+    Manifold { sinkhorn_iters: usize },
+    Independent { magnitude: f64 },
+}
+
+const MANIFOLD_MAGNITUDE: f64 = 2.0;
+
+/// The names and numbers of a decoder's independent hyper-connections, under each layer and under the stack.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamSpec {
+    pub count: usize,
+    /// What the output gates are multiplied with.
+    pub magnitude: f64,
+    pub eps: f64,
+    pub attn: [&'static str; 2],
+    pub ffn: [&'static str; 2],
+    /// `{param}_fn`, `{param}_base` and `{param}_scale` under each of a layer's two connections.
+    pub param: &'static str,
+    pub head: &'static str,
+    pub head_param: &'static str,
+}
+
+/// Hyper-connection over `hc_mult` parallel residual streams.
 pub struct HyperConnection {
     hc_mult: usize,
-    sinkhorn_iters: usize,
+    mixing: StreamMixing,
     hc_eps: f64,
     rms_norm_eps: f64,
     fn_proj: HcLinear,
@@ -120,12 +151,38 @@ impl HyperConnection {
         let scale = load_f32_param(vb, 3, &scale_name)?;
         Ok(Self {
             hc_mult,
-            sinkhorn_iters,
+            mixing: StreamMixing::Manifold { sinkhorn_iters },
             hc_eps,
             rms_norm_eps,
             fn_proj,
             base,
             scale,
+        })
+    }
+
+    /// An independent connection, `{param}_fn` with a gate a stream before the block and one after it.
+    pub fn load_independent(
+        hidden_size: usize,
+        spec: &StreamSpec,
+        rms_norm_eps: f64,
+        vb: &ShardedVarBuilder,
+    ) -> Result<Self> {
+        let StreamSpec {
+            count,
+            magnitude,
+            eps,
+            param,
+            ..
+        } = *spec;
+        let fn_name = format!("{param}_fn");
+        Ok(Self {
+            hc_mult: count,
+            mixing: StreamMixing::Independent { magnitude },
+            hc_eps: eps,
+            rms_norm_eps,
+            fn_proj: HcLinear::load(count * hidden_size, 2 * count, vb, &fn_name)?,
+            base: load_f32_param(vb, 2 * count, &format!("{param}_base"))?,
+            scale: load_f32_param(vb, 2, &format!("{param}_scale"))?,
         })
     }
 
@@ -145,28 +202,40 @@ impl HyperConnection {
 
         let pre_w = mixes.narrow(D::Minus1, 0, hc)?;
         let post_w = mixes.narrow(D::Minus1, hc, hc)?;
-        let comb_w = mixes
-            .narrow(D::Minus1, 2 * hc, hc * hc)?
-            .reshape((b, s, hc, hc))?;
 
         let pre_b = self.base.narrow(0, 0, hc)?;
         let post_b = self.base.narrow(0, hc, hc)?;
-        let comb_b = self.base.narrow(0, 2 * hc, hc * hc)?.reshape((hc, hc))?;
+
+        let magnitude = match self.mixing {
+            StreamMixing::Independent { magnitude } => magnitude,
+            StreamMixing::Manifold { .. } => MANIFOLD_MAGNITUDE,
+        };
 
         let pre_s = self.scale.narrow(0, 0, 1)?;
         let post_s = self.scale.narrow(0, 1, 1)?;
-        let comb_s = self.scale.narrow(0, 2, 1)?;
 
         let pre = (inference_tensor::nn::ops::sigmoid(
             &pre_w.broadcast_mul(&pre_s)?.broadcast_add(&pre_b)?,
         )? + self.hc_eps)?;
         let post = (inference_tensor::nn::ops::sigmoid(
             &post_w.broadcast_mul(&post_s)?.broadcast_add(&post_b)?,
-        )? * 2.0)?;
-
-        let comb_logits = comb_w.broadcast_mul(&comb_s)?.broadcast_add(&comb_b)?;
-        let mut comb = (inference_tensor::nn::ops::softmax_last_dim(&comb_logits)? + self.hc_eps)?;
-        comb = sinkhorn_knopp(comb, self.sinkhorn_iters, self.hc_eps)?;
+        )? * magnitude)?;
+        let (post, comb) = match self.mixing {
+            StreamMixing::Independent { .. } => ((post + self.hc_eps)?, None),
+            StreamMixing::Manifold { sinkhorn_iters } => {
+                let comb_w = mixes
+                    .narrow(D::Minus1, 2 * hc, hc * hc)?
+                    .reshape((b, s, hc, hc))?;
+                let comb_b = self.base.narrow(0, 2 * hc, hc * hc)?.reshape((hc, hc))?;
+                let comb_s = self.scale.narrow(0, 2, 1)?;
+                let logits = comb_w.broadcast_mul(&comb_s)?.broadcast_add(&comb_b)?;
+                let comb = (inference_tensor::nn::ops::softmax_last_dim(&logits)? + self.hc_eps)?;
+                (
+                    post,
+                    Some(sinkhorn_knopp(comb, sinkhorn_iters, self.hc_eps)?),
+                )
+            }
+        };
 
         let streams_f32 = if dtype == DType::F32 {
             hidden_streams.clone()
@@ -182,7 +251,7 @@ impl HyperConnection {
         Ok((collapsed, HyperConnectionMix { post, comb }))
     }
 
-    /// Merge block output `[B, S, D]` back into `[B, S, hc_mult, D]` streams using `comb.T @ residual`.
+    /// Merge block output `[B, S, D]` back into `[B, S, hc_mult, D]` streams using `comb.T @ residual`, in their dtype.
     pub fn post_merge(
         &self,
         block_out: &Tensor,
@@ -192,9 +261,11 @@ impl HyperConnection {
         let dtype = residual.dtype();
         let (b, s, hc, d) = residual.dims4()?;
         let post = mix.post.to_dtype(dtype)?.unsqueeze(D::Minus1)?;
-        let expanded = post.broadcast_mul(&block_out.unsqueeze(2)?)?;
-        let comb_t = mix
-            .comb
+        let expanded = post.broadcast_mul(&block_out.to_dtype(dtype)?.unsqueeze(2)?)?;
+        let Some(comb) = &mix.comb else {
+            return expanded + residual;
+        };
+        let comb_t = comb
             .to_dtype(dtype)?
             .transpose(2, 3)?
             .contiguous()?
@@ -214,10 +285,7 @@ impl HyperConnection {
             Some(p) => (format!("{p}_fn"), format!("{p}_base"), format!("{p}_scale")),
             None => ("fn".to_string(), "base".to_string(), "scale".to_string()),
         };
-        match &self.fn_proj {
-            HcLinear::DenseF32(w) => uvb.add_tensor(fn_name, w.clone()),
-            HcLinear::Quant { proj, .. } => uvb.pp(fn_name).add(proj),
-        }
+        self.fn_proj.add_residual(uvb, fn_name);
         uvb.add_tensor(base_name, self.base.clone());
         uvb.add_tensor(scale_name, self.scale.clone());
     }
@@ -262,6 +330,13 @@ impl HyperHead {
             base,
             scale,
         })
+    }
+
+    /// Exports the head's parameters as ISQ residuals under `flat_prefix`.
+    pub fn add_residual(&self, uvb: &crate::utils::unvarbuilder::UnVarBuilder, flat_prefix: &str) {
+        self.fn_proj.add_residual(uvb, format!("{flat_prefix}_fn"));
+        uvb.add_tensor(format!("{flat_prefix}_base"), self.base.clone());
+        uvb.add_tensor(format!("{flat_prefix}_scale"), self.scale.clone());
     }
 
     /// Collapse `hidden_streams` `[B, S, hc_mult, D]` into `[B, S, D]`.
