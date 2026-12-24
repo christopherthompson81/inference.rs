@@ -241,7 +241,7 @@ fn publish_error(context: String, error: std::io::Error, rollback: Result<()>) -
     }
 }
 
-// `tracked` maps each module to whether it has a bias; a router's `gate.bias` corrects its scores and is not the linear's
+// `tracked` maps each module to whether it has a bias; a router's `gate.bias` corrects scores and isn't the linear's
 fn is_tracked_module_tensor(name: &str, tracked: &HashMap<&str, bool>) -> bool {
     match name.strip_suffix(".bias") {
         Some(module) => tracked.get(module) == Some(&true),
