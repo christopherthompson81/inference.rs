@@ -853,6 +853,7 @@ impl MultimodalLoaderType {
                 | Self::Cohere2Vision
                 | Self::Step3p7
                 | Self::MimoV2Mm
+                | Self::MuseSpark
         )
     }
 }

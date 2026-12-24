@@ -376,6 +376,22 @@ pub struct Config {
 }
 
 impl Config {
+    /// Weights of the vision tower and the projection into the decoder.
+    pub fn vision_elems(&self) -> usize {
+        let vc = &self.vision_config;
+        let patch = vc.hidden_size * vc.patch_temporal * 3 * vc.patch_size.pow(2);
+        let position = vc.pos_emb_height * vc.pos_emb_width * vc.hidden_size;
+        let tower_norms = 4 * vc.hidden_size;
+        let vision_layer = 4 * vc.hidden_size.pow(2)
+            + 2 * vc.hidden_size * vc.intermediate_size
+            + vc.intermediate_size
+            + 9 * vc.hidden_size;
+        let adapter =
+            self.out_hidden_size * self.projector_hidden_size + self.projector_hidden_size.pow(2);
+        let projection = self.projector_hidden_size * self.text_config.hidden_size;
+        patch + position + tower_norms + vc.num_hidden_layers * vision_layer + adapter + projection
+    }
+
     pub fn validate(&self) -> inference_tensor::Result<()> {
         self.text_config.validate()?;
         self.vision_config.validate()?;

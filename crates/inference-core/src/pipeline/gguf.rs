@@ -142,6 +142,7 @@ const PROJECTOR_REQUIRED_ARCHITECTURES: &[&str] = &[
     "gemma4",
     "llama4",
     "muse-glimmer",
+    "muse-spark",
     "qwen2vl",
     "qwen3vl",
     "qwen3vlmoe",

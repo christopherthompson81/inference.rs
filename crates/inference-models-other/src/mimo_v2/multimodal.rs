@@ -105,8 +105,7 @@ impl MimoV2MmConfig {
             image: tokens.image_token_id,
             video: tokens.video_token_id,
             audio: tokens.audio_token_id,
-            audio_start: tokens.audio_start_token_id,
-            audio_end: tokens.audio_end_token_id,
+            sound_ends: Some([tokens.audio_start_token_id, tokens.audio_end_token_id]),
         }
     }
 }
@@ -223,12 +222,12 @@ pub fn inputs_processor(cfg: &MimoV2MmConfig, max_edge: Option<u32>) -> OmniInpu
                 mean: IMAGE_MEAN,
                 std: IMAGE_STD,
                 limits: (processor.image_min_pixels, processor.image_max_pixels),
-            },
-            video_pixels: VideoPixels {
-                min: processor.video_min_pixels,
-                max: processor.video_max_pixels,
-                total: processor.video_total_max_pixels as f64,
-                slack: 1.0,
+                video: VideoPixels {
+                    min: processor.video_min_pixels,
+                    max: processor.video_max_pixels,
+                    total: processor.video_total_max_pixels as f64,
+                    slack: 1.0,
+                },
             },
             positions: MediaPositions::Counted,
             video: VideoPrompt::Stamped(StampedVideo {
@@ -239,6 +238,7 @@ pub fn inputs_processor(cfg: &MimoV2MmConfig, max_edge: Option<u32>) -> OmniInpu
                 audio_tokens_per_second: processor.audio_input_id_per_second
                     / processor.audio_group_size as f64,
             }),
+            brackets: None,
             sample_rate,
             clip,
         },

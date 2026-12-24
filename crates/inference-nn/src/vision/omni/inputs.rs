@@ -63,6 +63,8 @@ pub enum VideoPrompt {
     Run(Interleave),
     /// Each grid between its own vision tokens, the time it shows before it and its stretch of the sound behind.
     Stamped(StampedVideo),
+    /// Each grid behind the time it shows, a separator between them.
+    Separated(SeparatedVideo),
 }
 
 /// The tokens around a video's grids. The template's own vision tokens around the placeholder make way for them.
@@ -74,6 +76,31 @@ pub struct StampedVideo {
     pub vision_end: u32,
     /// The tokens a second of sound encodes to.
     pub audio_tokens_per_second: f64,
+}
+
+/// The special tokens around a video's grids, which the processor writes and the template does not.
+#[derive(Clone, Copy, Debug)]
+pub struct SeparatedVideo {
+    pub start: &'static str,
+    pub separator: &'static str,
+    pub end: &'static str,
+}
+
+/// The special tokens around an image's and a clip's run, where the template leaves them to the processor.
+#[derive(Clone, Copy, Debug)]
+pub struct MediaBrackets {
+    pub image: [&'static str; 2],
+    pub audio: [&'static str; 2],
+}
+
+/// An image or a frame grid's patches, `(patches, features)`, and their `(t, h, w)` grid.
+pub type FramePatches = (Tensor, [u32; 3]);
+
+/// A model's own way from frames to patches.
+pub trait FrameReader: Send + Sync {
+    fn image(&self, image: &DynamicImage) -> anyhow::Result<FramePatches>;
+    /// The patches of a video, and the second each of its grids shows.
+    fn video(&self, video: &VideoInput) -> anyhow::Result<(FramePatches, Vec<f64>)>;
 }
 
 /// Where a prompt's media stand among the decoder's positions.
@@ -91,13 +118,16 @@ pub enum OmniPixels {
     Preprocessor {
         defaults: PixelDefaults,
         limits: (usize, usize),
+        video: VideoPixels,
     },
     /// PyTorch's plain bilinear interpolation, whatever the checkpoint's config of an image processor says.
     Interpolated {
         mean: [f64; 3],
         std: [f64; 3],
         limits: (usize, usize),
+        video: VideoPixels,
     },
+    Own(Box<dyn FrameReader>),
 }
 
 /// The pixels each frame of a video may have.
@@ -116,8 +146,8 @@ pub struct OmniTokens {
     pub image: u32,
     pub video: u32,
     pub audio: u32,
-    pub audio_start: u32,
-    pub audio_end: u32,
+    /// Around the sound of a video, for a model that hears it.
+    pub sound_ends: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -137,9 +167,9 @@ pub struct OmniSpec {
     pub tokens: OmniTokens,
     pub shape: PatchShape,
     pub pixels: OmniPixels,
-    pub video_pixels: VideoPixels,
     pub positions: MediaPositions,
     pub video: VideoPrompt,
+    pub brackets: Option<MediaBrackets>,
     pub sample_rate: u32,
     /// The log-mel and token count of a clip at `sample_rate`.
     pub clip: ClipFeatures,
@@ -241,27 +271,34 @@ impl OmniSpec {
             layout.text(tokens.vision_start);
             (0..self.grid_tokens(&video.seen)).for_each(|_| layout.text(self.tokens.video));
             layout.text(tokens.vision_end);
-            if *heard > 0 {
-                layout.text(self.tokens.audio_start);
+            if let Some([sound_start, sound_end]) = self.tokens.sound_ends.filter(|_| *heard > 0) {
+                layout.text(sound_start);
                 (0..*heard).for_each(|_| layout.text(self.tokens.audio));
-                layout.text(self.tokens.audio_end);
+                layout.text(sound_end);
             }
         }
         layout.text(tokens.video_end);
+    }
+
+    fn separated_video(&self, layout: &mut Layout, video: &OmniVideo) {
+        for stamp in &video.stamps {
+            stamp.iter().for_each(|&id| layout.text(id));
+            (0..self.grid_tokens(&video.seen)).for_each(|_| layout.text(self.tokens.video));
+        }
+        video.end.iter().for_each(|&id| layout.text(id));
     }
 
     fn video_with_sound(
         &self,
         layout: &mut Layout,
         interleave: Interleave,
+        [audio_start, audio_end]: [u32; 2],
         video: &OmniVisual,
         sound: &OmniClip,
     ) {
         let OmniTokens {
             video: video_id,
             audio: audio_id,
-            audio_start,
-            audio_end,
             ..
         } = self.tokens;
         if let Interleave::Stretches(_) = interleave {
@@ -336,9 +373,17 @@ impl OmniSpec {
                         media.images.len(),
                     ));
                 };
+                let ends = media.image_ends.as_ref();
+                ends.iter()
+                    .flat_map(|ends| &ends[0])
+                    .for_each(|&id| layout.text(id));
+                let start = layout.ids.len();
                 let positions = self.visual_positions(image, layout.next);
                 layout.run(id, &positions);
                 images.push((start, layout.ids.len() - start));
+                ends.iter()
+                    .flat_map(|ends| &ends[1])
+                    .for_each(|&id| layout.text(id));
             } else if id == self.tokens.video {
                 let Some(video) = media.videos.get(videos.len()) else {
                     return Err(self.miscounted(
@@ -349,17 +394,21 @@ impl OmniSpec {
                     ));
                 };
                 let mut start = start;
-                match (&self.video, &video.sound) {
+                match (
+                    &self.video,
+                    video.sound.as_ref().zip(self.tokens.sound_ends),
+                ) {
                     (VideoPrompt::Stamped(tokens), _) => {
                         layout.untext(tokens.vision_start);
                         ids_left.next_if_eq(&tokens.vision_end);
                         start = layout.ids.len();
                         self.stamped_video(&mut layout, tokens, video);
                     }
-                    (VideoPrompt::Run(interleave), Some(sound)) => {
-                        self.video_with_sound(&mut layout, *interleave, &video.seen, sound);
+                    (VideoPrompt::Separated(_), _) => self.separated_video(&mut layout, video),
+                    (VideoPrompt::Run(interleave), Some((sound, ends))) => {
+                        self.video_with_sound(&mut layout, *interleave, ends, &video.seen, sound);
                     }
-                    (VideoPrompt::Run(_), None) => {
+                    (VideoPrompt::Run(_), _) => {
                         let positions = self.visual_positions(&video.seen, layout.next);
                         layout.run(id, &positions);
                     }
@@ -369,8 +418,15 @@ impl OmniSpec {
                 let Some(clip) = media.clips.get(clips.len()) else {
                     return Err(self.miscounted(MultimodalKind::Audio, ids, id, media.clips.len()));
                 };
+                let ends = media.clip_ends.as_ref();
+                ends.iter()
+                    .flat_map(|ends| &ends[0])
+                    .for_each(|&id| layout.text(id));
+                clips.push((layout.ids.len(), clip.tokens));
                 (0..clip.tokens).for_each(|_| layout.text(id));
-                clips.push((start, clip.tokens));
+                ends.iter()
+                    .flat_map(|ends| &ends[1])
+                    .for_each(|&id| layout.text(id));
             } else {
                 layout.text(id);
             }
@@ -442,6 +498,7 @@ impl OmniSpec {
                     sides = (grown(sides.0), grown(sides.1));
                 }
             }
+            OmniPixels::Own(_) => unreachable!("such a model cuts its own patches"),
         }
         let (height, width) =
             smart_resize(sides, factor, min_pixels..=max_pixels, f64::round_ties_even)?;
@@ -457,6 +514,7 @@ impl OmniSpec {
                 OmniPixels::Interpolated { mean, std, .. } => {
                     Ok(interpolated(frame, (height, width), mean, std))
                 }
+                OmniPixels::Own(_) => unreachable!("such a model cuts its own patches"),
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let mut patches =
@@ -485,13 +543,13 @@ impl OmniSpec {
     }
 
     // a frame's pixel budget, which a long video's frames divide
-    fn video_pixels(&self, frames: usize) -> (usize, usize) {
+    fn video_pixels(&self, pixels: &VideoPixels, frames: usize) -> (usize, usize) {
         let VideoPixels {
             min,
             max,
             total,
             slack,
-        } = self.video_pixels;
+        } = *pixels;
         let share = total / frames.max(1) as f64 * self.shape.temporal as f64;
         (
             min,
@@ -507,17 +565,54 @@ impl OmniSpec {
         tokenizer: Option<&Tokenizer>,
     ) -> anyhow::Result<OmniVideo> {
         let hash = video_hash(video);
-        let pixels = self.video_pixels(video.frames.len());
-        let seen = self.patches(&video.frames, config, pixels, hash)?;
-        let sound = video.audio.as_ref();
+        let (seen, times) = match &self.pixels {
+            OmniPixels::Own(reader) => {
+                let ((patches, grid), times) = reader.video(video)?;
+                let seen = OmniVisual {
+                    patches,
+                    grid,
+                    hash,
+                };
+                (seen, times)
+            }
+            OmniPixels::Preprocessor { video: pixels, .. }
+            | OmniPixels::Interpolated { video: pixels, .. } => {
+                let pixels = self.video_pixels(pixels, video.frames.len());
+                let seen = self.patches(&video.frames, config, pixels, hash)?;
+                let times = video.timestamps_secs().into_iter();
+                (seen, times.step_by(self.shape.temporal).collect())
+            }
+        };
+        if let VideoPrompt::Separated(tokens) = &self.video {
+            let ids = |text: &str| self.ids_of(text, tokenizer);
+            let stamps = times.iter().enumerate().map(|(grid, secs)| {
+                let before = if grid == 0 {
+                    tokens.start
+                } else {
+                    tokens.separator
+                };
+                ids(&format!("{before}Time: {secs:.2}s"))
+            });
+            return Ok(OmniVideo {
+                seen,
+                sound: None,
+                stamps: stamps.collect::<anyhow::Result<_>>()?,
+                heard: Vec::new(),
+                end: ids(tokens.end)?,
+            });
+        }
+        let sound = video
+            .audio
+            .as_ref()
+            .filter(|_| self.tokens.sound_ends.is_some());
         let mut sound = sound.map(|sound| self.heard(sound, hash)).transpose()?;
         let (mut stamps, mut heard) = (Vec::new(), Vec::new());
         if let VideoPrompt::Stamped(tokens) = &self.video {
-            let times = video.timestamps_secs();
-            let starts = times.iter().copied().step_by(self.shape.temporal);
-            for start in starts.clone() {
+            for &start in &times {
                 stamps.push(self.stamp(start, tokenizer)?);
             }
+            let starts = times.into_iter();
+            let times = video.timestamps_secs();
             // a frame lasts until the next one, the last as long as the first
             let frame_secs = times.get(1).map_or(1.0, |second| second - times[0]);
             let end = times.last().map(|last| last + frame_secs);
@@ -539,6 +634,7 @@ impl OmniSpec {
             sound: sound.filter(|sound| sound.tokens > 0),
             stamps,
             heard,
+            end: Vec::new(),
         })
     }
 
@@ -546,11 +642,13 @@ impl OmniSpec {
     fn stamp(&self, secs: f64, tokenizer: Option<&Tokenizer>) -> anyhow::Result<Vec<u32>> {
         let secs = secs as u64;
         let (minutes, secs) = (secs / SECONDS_A_MINUTE, secs % SECONDS_A_MINUTE);
+        self.ids_of(&format!("{minutes:02}:{secs:02}"), tokenizer)
+    }
+
+    fn ids_of(&self, text: &str, tokenizer: Option<&Tokenizer>) -> anyhow::Result<Vec<u32>> {
         let tokenizer = tokenizer
-            .ok_or_else(|| anyhow::anyhow!("{} needs its tokenizer for videos", self.model))?;
-        let encoding = tokenizer
-            .encode(format!("{minutes:02}:{secs:02}"), false)
-            .map_err(anyhow::Error::msg)?;
+            .ok_or_else(|| anyhow::anyhow!("{} needs its tokenizer for media", self.model))?;
+        let encoding = tokenizer.encode(text, false).map_err(anyhow::Error::msg)?;
         Ok(encoding.get_ids().to_vec())
     }
 
@@ -578,12 +676,13 @@ impl OmniSpec {
             let size = config.size.as_ref().and_then(|size| size.get(edge));
             given.or(size.map(|&edge| edge as usize)).unwrap_or(default)
         };
-        let pixels = match self.pixels {
+        let pixels = match &self.pixels {
             OmniPixels::Preprocessor { limits, .. } => (
                 side(config.min_pixels, "shortest_edge", limits.0),
                 side(config.max_pixels, "longest_edge", limits.1),
             ),
-            OmniPixels::Interpolated { limits, .. } => limits,
+            OmniPixels::Interpolated { limits, .. } => *limits,
+            OmniPixels::Own(_) => (0, usize::MAX),
         };
         let mm = seq.multimodal();
         let mut images = mm.clone_images().unwrap_or_default();
@@ -593,7 +692,17 @@ impl OmniSpec {
         let images = images
             .iter()
             .zip(mm.image_hashes().unwrap_or_default())
-            .map(|(image, &hash)| self.patches(std::slice::from_ref(image), config, pixels, hash))
+            .map(|(image, &hash)| match &self.pixels {
+                OmniPixels::Own(reader) => {
+                    let (patches, grid) = reader.image(image)?;
+                    Ok(OmniVisual {
+                        patches,
+                        grid,
+                        hash,
+                    })
+                }
+                _ => self.patches(std::slice::from_ref(image), config, pixels, hash),
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let videos = mm.videos().unwrap_or_default().iter();
         let videos = videos.map(|video| self.video(video, config, tokenizer));
@@ -603,10 +712,19 @@ impl OmniSpec {
             .zip(mm.audio_hashes().unwrap_or_default())
             .map(|(audio, &hash)| self.heard(audio, hash))
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let ends = |ends: [&str; 2]| -> anyhow::Result<_> {
+            Ok([
+                self.ids_of(ends[0], tokenizer)?,
+                self.ids_of(ends[1], tokenizer)?,
+            ])
+        };
+        let ends = |names: Option<[&str; 2]>| names.map(ends).transpose();
         Ok(Media {
             images,
             videos,
             clips,
+            image_ends: ends(self.brackets.map(|brackets| brackets.image))?,
+            clip_ends: ends(self.brackets.map(|brackets| brackets.audio))?,
             layout: Layout::default(),
         })
     }
@@ -657,6 +775,8 @@ struct OmniVideo {
     stamps: Vec<Vec<u32>>,
     /// The tokens of the sound behind each grid.
     heard: Vec<usize>,
+    /// What the prompt says after the last grid.
+    end: Vec<u32>,
 }
 
 /// A sequence's media, preprocessed, and its prompt laid out around them.
@@ -664,6 +784,9 @@ struct Media {
     images: Vec<OmniVisual>,
     videos: Vec<OmniVideo>,
     clips: Vec<OmniClip>,
+    // the tokens before and after an image's run, and a clip's
+    image_ends: Option<[Vec<u32>; 2]>,
+    clip_ends: Option<[Vec<u32>; 2]>,
     layout: Layout,
 }
 

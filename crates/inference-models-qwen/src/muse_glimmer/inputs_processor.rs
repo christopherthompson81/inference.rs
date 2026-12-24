@@ -2,9 +2,9 @@ use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{any::Any, sync::Arc};
 
 use anyhow::{Context, Result};
-use image::{DynamicImage, GenericImageView, imageops::FilterType};
+use image::{DynamicImage, GenericImageView, RgbImage};
 use inference_tensor::{Device, Tensor};
-use inference_vision::{ApplyTransforms, ToTensorNoNorm, Transforms};
+use inference_vision::{ApplyTransforms, PilFilter, ToTensorNoNorm, Transforms, pil_resize};
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
@@ -13,12 +13,12 @@ use crate::media_inputs::{
     media::{
         build_mm_features_from_ranges, find_image_delimited_ranges, find_image_placeholder_ranges,
     },
-    preprocessor_config::{PreProcessorConfig, ToFilter},
+    preprocessor_config::PreProcessorConfig,
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
         ModelInputs, MultimodalInputsProcessor, TextInputs,
     },
-    video::VideoInput,
+    video::{VideoInput, evenly_spaced_frames},
 };
 use crate::paged_attention::{
     PagedAttentionMeta,
@@ -32,6 +32,7 @@ use crate::vision::multimodal_layout::{
     MultimodalEmbeddingMap, MultimodalEncoderKey, MultimodalItemLayout, PackedMultimodalLayout,
     RequestMultimodalLayout,
 };
+use crate::vision::omni::inputs::{FramePatches, FrameReader};
 
 use super::MuseGlimmerSpecificArgs;
 
@@ -43,6 +44,7 @@ pub const VIDEO_START: &str = "<|vid_start|>";
 pub const VIDEO_END: &str = "<|vid_end|>";
 pub const VIDEO_SEPARATOR: &str = "<|vid_frame_separator|>";
 
+const RGB: usize = 3;
 const DEFAULT_PATCH_SIZE: usize = 14;
 const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
 const DEFAULT_MERGE_SIZE: usize = 2;
@@ -70,7 +72,7 @@ struct MuseGlimmerProcessorSettings {
     do_resize: bool,
     do_rescale: bool,
     do_normalize: bool,
-    resampling: FilterType,
+    resampling: PilFilter,
     gguf_collapsed_temporal: bool,
 }
 
@@ -126,7 +128,12 @@ impl MuseGlimmerProcessorSettings {
             do_resize: config.do_resize.unwrap_or(true),
             do_rescale: config.do_rescale.unwrap_or(true),
             do_normalize: config.do_normalize.unwrap_or(true),
-            resampling: Some(config.resampling.unwrap_or(1)).to_filter()?,
+            resampling: match config.resampling {
+                None | Some(1) => PilFilter::Lanczos,
+                Some(2) => PilFilter::Bilinear,
+                Some(3) => PilFilter::Bicubic,
+                Some(other) => anyhow::bail!("Muse-Glimmer cannot resize by filter {other}"),
+            },
             gguf_collapsed_temporal,
         })
     }
@@ -321,13 +328,7 @@ fn sample_video(video: &VideoInput, temporal_patch_size: usize, max_frames: usiz
     count = count / temporal_patch_size * temporal_patch_size;
     count = count.min(total_frames).min(video.frames.len()).max(1);
 
-    let indices = if count == 1 {
-        vec![0]
-    } else {
-        (0..count)
-            .map(|index| index * (video.frames.len() - 1) / (count - 1))
-            .collect()
-    };
+    let indices = evenly_spaced_frames(video.frames.len(), count);
     SampledVideo {
         frames: indices
             .iter()
@@ -625,12 +626,16 @@ impl MuseGlimmerImageProcessor {
             let factor = self.settings.patch_size * self.settings.merge_size * pool_factor;
             let (target_h, target_w) =
                 Self::smart_resize(height as usize, width as usize, factor, max_tokens)?;
-            inference_vision::resize_exact(
-                &image,
-                target_w as u32,
-                target_h as u32,
+            let rgb = image.to_rgb8();
+            let resized = pil_resize(
+                rgb.as_raw(),
+                RGB,
+                (width as usize, height as usize),
+                (target_w, target_h),
                 self.settings.resampling,
-            )
+            );
+            let resized = RgbImage::from_raw(target_w as u32, target_h as u32, resized);
+            DynamicImage::ImageRgb8(resized.expect("the buffer holds width * height pixels"))
         } else {
             image
         };
@@ -687,6 +692,30 @@ impl MuseGlimmerImageProcessor {
         Ok((patches, [grid_t as u32, grid_h as u32, grid_w as u32]))
     }
 
+    fn image_patches(&self, image: DynamicImage, device: &Device) -> Result<(Tensor, [u32; 3])> {
+        let frame = self.transform_image(image, self.settings.max_image_tokens, 1)?;
+        self.patchify(vec![frame; self.settings.temporal_patch_size], device)
+    }
+
+    fn video_patches(&self, sampled: SampledVideo, device: &Device) -> Result<(Tensor, [u32; 3])> {
+        let frames = sampled.frames.into_iter().map(|frame| {
+            self.transform_image(
+                frame,
+                self.settings.max_video_frame_tokens,
+                self.settings.video_pool_factor,
+            )
+        });
+        self.patchify(frames.collect::<Result<_>>()?, device)
+    }
+
+    fn sampled(&self, video: &VideoInput) -> SampledVideo {
+        sample_video(
+            video,
+            self.settings.temporal_patch_size,
+            self.settings.max_video_frames,
+        )
+    }
+
     fn preprocess_images(
         &self,
         images: Vec<DynamicImage>,
@@ -695,10 +724,7 @@ impl MuseGlimmerImageProcessor {
         let mut pixels = Vec::with_capacity(images.len());
         let mut grids = Vec::with_capacity(images.len());
         for image in images {
-            let frame = self.transform_image(image, self.settings.max_image_tokens, 1)?;
-            let temporal = self.settings.temporal_patch_size;
-            let frames = (0..temporal).map(|_| frame.clone()).collect();
-            let (patches, grid) = self.patchify(frames, device)?;
+            let (patches, grid) = self.image_patches(image, device)?;
             pixels.push(patches);
             grids.push(Tensor::new(&grid, &Device::Cpu)?);
         }
@@ -726,20 +752,7 @@ impl MuseGlimmerImageProcessor {
         let mut pixels = Vec::with_capacity(videos.len());
         let mut grids = Vec::with_capacity(videos.len());
         for video in videos {
-            let sampled = sample_video(
-                &video,
-                self.settings.temporal_patch_size,
-                self.settings.max_video_frames,
-            );
-            let mut frames = Vec::with_capacity(sampled.frames.len());
-            for frame in sampled.frames {
-                frames.push(self.transform_image(
-                    frame,
-                    self.settings.max_video_frame_tokens,
-                    self.settings.video_pool_factor,
-                )?);
-            }
-            let (patches, grid) = self.patchify(frames, device)?;
+            let (patches, grid) = self.video_patches(self.sampled(&video), device)?;
             pixels.push(patches);
             grids.push(Tensor::new(&grid, &Device::Cpu)?);
         }
@@ -947,6 +960,24 @@ impl MuseGlimmerImageProcessor {
             per_seq_image_grids: image_grids,
             per_seq_video_grids: video_grids,
         })
+    }
+}
+
+/// How Muse Spark, which has the same eyes, reads its frames.
+impl FrameReader for MuseGlimmerImageProcessor {
+    fn image(&self, image: &DynamicImage) -> Result<FramePatches> {
+        self.image_patches(image.clone(), &Device::Cpu)
+    }
+
+    fn video(&self, video: &VideoInput) -> Result<(FramePatches, Vec<f64>)> {
+        if video.frames.is_empty() {
+            let empty = "a video without frames cannot be read".to_string();
+            return Err(InputsProcessorValidationError(empty).into());
+        }
+        let sampled = self.sampled(video);
+        let times = sampled.timestamps.iter().copied();
+        let times = times.step_by(self.settings.temporal_patch_size).collect();
+        Ok((self.video_patches(sampled, &Device::Cpu)?, times))
     }
 }
 
@@ -1219,7 +1250,7 @@ mod tests {
             do_resize: false,
             do_rescale: false,
             do_normalize: false,
-            resampling: FilterType::Lanczos3,
+            resampling: PilFilter::Lanczos,
             gguf_collapsed_temporal: false,
         }
     }

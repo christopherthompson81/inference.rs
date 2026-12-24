@@ -52,8 +52,7 @@ impl ThinkerConfig {
             image: self.image_token_id,
             video: self.video_token_id,
             audio: self.audio_token_id,
-            audio_start: self.audio_start_token_id,
-            audio_end: self.audio_end_token_id,
+            sound_ends: Some([self.audio_start_token_id, self.audio_end_token_id]),
         }
     }
 }

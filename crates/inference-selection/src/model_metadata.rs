@@ -673,7 +673,7 @@ impl SupportedArch for NormalLoaderType {
 
 impl SupportedArch for MultimodalLoaderType {
     fn is_listed(&self) -> bool {
-        !matches!(self, Self::CogVlm | Self::MuseSpark)
+        !matches!(self, Self::CogVlm)
     }
 
     fn arch_metadata(&self) -> ArchMetadata {
@@ -1018,7 +1018,7 @@ impl SupportedArch for MultimodalLoaderType {
             },
             Self::MuseSpark => ArchMetadata {
                 families: &["Muse Spark"],
-                modalities: &[Text, Vision, Audio],
+                modalities: &[Text, Vision, Video, Audio],
                 examples: &[ex!("meta-models/Muse-Spark-Open-816B-A42B")],
             },
             Self::DiffusionGemma => ArchMetadata {

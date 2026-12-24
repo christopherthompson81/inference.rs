@@ -611,6 +611,11 @@ async fn mimo_v2_mm_answers_as_published() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn muse_spark_answers_as_transformers() -> anyhow::Result<()> {
+    chats_as_published(&Path::new(FIXTURES).join("muse_spark")).await
+}
+
+#[tokio::test]
 async fn ling3_vl_answers_as_published() -> anyhow::Result<()> {
     let name = "ling3_vl";
     let config = BailingMoeV3VlConfig::from_json(&config(name)?)?;

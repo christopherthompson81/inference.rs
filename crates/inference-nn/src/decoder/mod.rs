@@ -39,7 +39,9 @@ use crate::{
 mod alibi;
 mod eagle3;
 pub mod exaone4;
+mod gated_residual;
 pub mod internlm;
+mod latent_experts;
 mod moe;
 mod mtp;
 mod output_gate;
@@ -52,6 +54,8 @@ pub use crate::ops::ExpertGroups;
 use alibi::AlibiBias;
 pub use alibi::{Alibi, AlibiScaling};
 pub use eagle3::{EAGLE3_TAPS, Eagle3Config, Eagle3Drafter, Eagle3Target};
+pub use gated_residual::{BranchNames, GatedResidual, GatedResiduals};
+pub use latent_experts::LatentExpertsSpec;
 pub(crate) use moe::EXPERTS;
 pub use moe::{
     BLOCK_SPARSE_MOE, GroupExpertsSpec, MoeRouting, MoeSpec, RouterScore, RouterSpec,
@@ -197,6 +201,8 @@ pub enum NormKind {
     GroupedRms {
         width: usize,
     },
+    /// An RMS norm with no weight (Muse Spark's q and k).
+    RmsNoWeight,
 }
 
 /// A layer's norm names; a sandwich adds post norms (Gemma 2, GLM4), no `pre_ffn` makes it parallel (Phi-2).
@@ -458,6 +464,8 @@ pub struct DecoderSpec {
     /// q, k and v clamped to `[-clip, clip]` after their projections (OLMo 1).
     pub clip_qkv: Option<f64>,
     pub qk_norm: Option<QkNorm>,
+    /// A weightless RMS norm of each head's output, before the gate and the output projection (Muse Spark).
+    pub heads_norm: bool,
     /// Layers that skip RoPE (NoPE).
     pub no_rope_layers: Vec<usize>,
     pub no_rope_scale: Option<NoRopeScale>,
@@ -487,6 +495,8 @@ pub struct DecoderSpec {
     pub tie_word_embeddings: bool,
     pub quantization_config: Option<QuantizedConfig>,
     pub norm: NormKind,
+    /// The final norm's kind, when not the layer norms'.
+    pub last_norm_kind: Option<NormKind>,
     /// The q/k norms' kind, when not the layer norms'.
     pub qk_norm_kind: Option<NormKind>,
     pub norm_names: NormNames,
@@ -508,6 +518,9 @@ pub struct DecoderSpec {
     pub final_logit_softcap: Option<f32>,
     /// Multiplies the token embeddings, as Gemma scales them by `sqrt(hidden_size)`.
     pub embed_scale: Option<f64>,
+    /// A weightless RMS norm of the token embeddings (Muse Spark).
+    pub embed_norm: bool,
+    pub gated_residuals: Option<GatedResiduals>,
     /// Multiplies the output logits.
     pub logit_scale: Option<f64>,
     /// Tokens the model is trained on and never writes: their logits become the lowest there is (Chameleon's images).
@@ -523,6 +536,7 @@ pub struct DecoderSpec {
     /// The routed experts' module in the feed-forward, when not `experts`.
     pub experts_name: Option<&'static str>,
     pub group_experts: Option<GroupExpertsSpec>,
+    pub latent_experts: Option<LatentExpertsSpec>,
     pub lm_head_bias: bool,
     pub head_weights: HeadWeights,
     /// A decision head after the stack (vllm-decision2); the model then outputs the normed hidden states.
@@ -799,9 +813,12 @@ impl DecoderSpec {
             tie_word_embeddings: self.tie_word_embeddings,
             quantization_config: &self.quantization_config,
             norm: self.norm,
+            last_norm_kind: self.last_norm_kind,
             norm_names: self.norm_names,
             module_names: self.module_names,
             embed_scale: self.embed_scale,
+            embed_norm: self.embed_norm,
+            gated_residuals: self.gated_residuals.as_ref(),
             final_logit_softcap: self.final_logit_softcap,
             mlp: self.mlp,
             lm_head_bias: self.lm_head_bias,
@@ -896,6 +913,7 @@ pub struct AttentionBlock {
     o_proj_name: &'static str,
     qkv_proj_name: &'static str,
     qk_norm: Option<(QkNorm, Norm, Norm)>,
+    heads_norm: Option<Norm>,
     clip_qkv: Option<f64>,
     num_heads: usize,
     num_kv_heads: usize,
@@ -1132,9 +1150,12 @@ pub struct StackShape<'a> {
     pub tie_word_embeddings: bool,
     pub quantization_config: &'a Option<QuantizedConfig>,
     pub norm: NormKind,
+    pub last_norm_kind: Option<NormKind>,
     pub norm_names: NormNames,
     pub module_names: ModuleNames,
     pub embed_scale: Option<f64>,
+    pub embed_norm: bool,
+    pub gated_residuals: Option<&'a GatedResiduals>,
     pub final_logit_softcap: Option<f32>,
     pub mlp: MlpKind,
     pub lm_head_bias: bool,
@@ -1421,6 +1442,13 @@ impl AttentionBlock {
                 })
             })
             .transpose()?;
+        let heads_norm = spec
+            .heads_norm
+            .then(|| {
+                let vb = mapper.set_device(layer_idx, vb.clone(), false);
+                Norm::new(NormKind::RmsNoWeight, value_dim, spec.rms_norm_eps, vb)
+            })
+            .transpose()?;
         let num_heads = num_heads / world_size;
         let num_kv_heads = (num_kv_heads / world_size).max(1);
         let sliding = spec.layer_windows[layer_idx].is_some();
@@ -1450,6 +1478,7 @@ impl AttentionBlock {
             o_proj_name,
             qkv_proj_name: spec.module_names.qkv_proj,
             qk_norm,
+            heads_norm,
             clip_qkv: spec.clip_qkv,
             num_heads,
             num_kv_heads,
@@ -1604,6 +1633,12 @@ impl AttentionBlock {
             attn_output.transpose(1, 2)?.reshape((b_sz, q_len, ()))?
         } else {
             attn_output.reshape((b_sz, q_len, ()))?
+        };
+        let attn_output = match &self.heads_norm {
+            Some(norm) => norm
+                .forward(&attn_output.reshape((b_sz, q_len, self.num_heads, ()))?)?
+                .reshape((b_sz, q_len, ()))?,
+            None => attn_output,
         };
         match &self.output_gate {
             Some(gate) => self.o_proj.forward(&gate.forward(xs, &attn_output)?),
@@ -1821,6 +1856,8 @@ pub enum Norm {
     F32Rms(F32RmsNorm),
     /// No stored weights: unit scale, zero shift.
     Bare(LayerNorm),
+    /// The same of an RMS norm.
+    BareRms(RmsNorm),
     /// Equal parts of the features, each with its own norm.
     Split(Vec<Self>),
     PerHead {
@@ -1851,6 +1888,10 @@ impl Norm {
                 Self::Layer(layer_norm(size, config, vb)?)
             }
             NormKind::F32Rms => Self::F32Rms(F32RmsNorm::new(size, eps, vb)?),
+            NormKind::RmsNoWeight => Self::BareRms(RmsNorm::from_w(
+                Tensor::ones(size, vb.dtype(), vb.device())?,
+                eps,
+            )?),
             NormKind::LayerNoAffine => Self::Bare(LayerNorm::new(
                 Tensor::ones(size, vb.dtype(), vb.device())?,
                 Tensor::zeros(size, vb.dtype(), vb.device())?,
@@ -1918,7 +1959,7 @@ impl Norm {
                 .broadcast_mul(&weight.to_dtype(DType::F32)?)?
                 .to_dtype(xs.dtype())
             }
-            Self::Rms(norm) => norm.forward(xs),
+            Self::Rms(norm) | Self::BareRms(norm) => norm.forward(xs),
             Self::Gemma(norm) => norm.forward(xs),
             Self::Layer(norm) | Self::Bare(norm) => norm.forward(xs),
             Self::F32Rms(norm) => norm.forward(xs),
@@ -1939,7 +1980,7 @@ impl Norm {
     /// `self(x) + residual`, fused for the RMS norms.
     fn forward_residual(&self, x: &Tensor, residual: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Rms(norm) => norm.forward_residual(x, residual),
+            Self::Rms(norm) | Self::BareRms(norm) => norm.forward_residual(x, residual),
             Self::Gemma(norm) => norm.forward_residual(x, residual),
             Self::F32Rms(norm) => norm.forward_residual(x, residual),
             Self::Layer(_)
@@ -1953,7 +1994,7 @@ impl Norm {
     /// `x + residual` and self of it, fused for the RMS norms.
     fn forward_add(&self, x: &Tensor, residual: &Tensor) -> Result<(Tensor, Tensor)> {
         match self {
-            Self::Rms(norm) => norm.forward_add_rms_norm(x, residual),
+            Self::Rms(norm) | Self::BareRms(norm) => norm.forward_add_rms_norm(x, residual),
             Self::Gemma(norm) => norm.forward_add_rms_norm(x, residual),
             Self::F32Rms(_)
             | Self::Layer(_)
@@ -1976,7 +2017,7 @@ impl Norm {
         next: &Self,
     ) -> Result<(Tensor, Tensor)> {
         match (self, next) {
-            (Self::Rms(norm), Self::Rms(next)) => {
+            (Self::Rms(norm), Self::Rms(next)) | (Self::BareRms(norm), Self::BareRms(next)) => {
                 norm.forward_residual_then_rms_norm(x, residual, next)
             }
             (Self::Gemma(norm), Self::Gemma(next)) => {
@@ -2002,7 +2043,7 @@ impl Norm {
             Self::Gemma(norm) => uvb.add(norm),
             Self::Layer(norm) => uvb.add(norm),
             Self::F32Rms(norm) => uvb.add(norm),
-            Self::Bare(_) => {}
+            Self::Bare(_) | Self::BareRms(_) => {}
             Self::GroupedRms { weight, .. } => uvb.add_tensor("weight", weight.clone()),
             Self::Split(_) => unreachable!("each part goes under its own name"),
             Self::PerHead { weight, bias, .. } => {
@@ -2018,7 +2059,7 @@ impl Norm {
     /// An RMS norm's multiplier (`1 + weight` for Gemma's) and eps, for the RoPE kernel that fuses it.
     fn rms_params(&self) -> Option<(&Tensor, f64)> {
         match self {
-            Self::Rms(norm) => Some((norm.weight(), norm.eps())),
+            Self::Rms(norm) | Self::BareRms(norm) => Some((norm.weight(), norm.eps())),
             Self::Gemma(norm) => Some((norm.weight(), norm.eps())),
             Self::Layer(_)
             | Self::F32Rms(_)
@@ -2169,6 +2210,8 @@ pub struct DecoderLayer<A, F> {
     pub mlp: F,
     pub norms: LayerNorms,
     pub streams: Option<LayerStreams>,
+    /// How the attention's and the feed-forward's outputs join the stream, in place of plain adds.
+    pub gated_residuals: Option<[GatedResidual; 2]>,
 }
 
 impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
@@ -2205,6 +2248,17 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
         let xs =
             self.self_attn
                 .forward(&normed, attention_mask, kv_cache, ctx, layer_idx, flash)?;
+        if let Some([attn, ffn]) = &self.gated_residuals {
+            let xs = attn.forward(&xs, residual)?;
+            let mlp_in = match &self.norms.pre_ffn {
+                Some(norm) => norm.forward(&xs)?,
+                None => xs.clone(),
+            };
+            let mlp_out = self
+                .mlp
+                .forward_in_layer(&mlp_in, residual, ctx.token_experts())?;
+            return ffn.forward(&mlp_out, &xs);
+        }
         let Some(pre_ffn) = &self.norms.pre_ffn else {
             if let Some((post_attn, post_ffn)) = &self.norms.post {
                 // post-norm: each sublayer's output is normed before its residual add
@@ -2268,6 +2322,7 @@ pub struct DecoderStack<A = AttentionBlock, F = Ffn> {
     norm_names: NormNames,
     module_names: ModuleNames,
     embed_scale: Option<f64>,
+    embed_norm: Option<Norm>,
     dtype: DType,
     sliding_window: Option<usize>,
     has_full_layers: bool,
@@ -2318,6 +2373,14 @@ fn build_layer<B: LayerBuilder>(
         streams: shape
             .streams
             .map(|spec| LayerStreams::new(spec, shape, load, &vb))
+            .transpose()?,
+        gated_residuals: shape
+            .gated_residuals
+            .map(|spec| -> Result<_> {
+                let vb = load.mapper.set_device(load.layer_idx, vb.clone(), false);
+                let branch = |names| GatedResidual::new(spec, names, shape.hidden_size, &vb);
+                Ok([branch(spec.attn)?, branch(spec.ffn)?])
+            })
             .transpose()?,
     })
 }
@@ -2499,11 +2562,18 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             build_layer(&builder, &shape, &load, vb_l.pp(layer_idx))
         })?;
         let norm = Norm::new(
-            shape.norm,
+            shape.last_norm_kind.unwrap_or(shape.norm),
             shape.hidden_size,
             shape.rms_norm_eps,
             mapper.set_nm_device(vb_m.pp(shape.norm_names.last), false),
         )?;
+        let embed_norm = shape
+            .embed_norm
+            .then(|| {
+                let vb = mapper.set_nm_device(vb_m.clone(), false);
+                Norm::new(NormKind::RmsNoWeight, embed_dim, shape.rms_norm_eps, vb)
+            })
+            .transpose()?;
         let streams = shape
             .streams
             .map(|spec| {
@@ -2550,6 +2620,7 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             norm_names: shape.norm_names,
             module_names: shape.module_names,
             embed_scale: shape.embed_scale,
+            embed_norm,
             dtype,
             sliding_window: shape.sliding_window(),
             has_full_layers: shape.window_keeps_prompt
@@ -2579,8 +2650,12 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
 
     pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
         let xs = self.embed_tokens.embedding_forward(input_ids, self.dtype)?;
-        match self.embed_scale {
-            Some(scale) => xs * scale,
+        let xs = match self.embed_scale {
+            Some(scale) => (xs * scale)?,
+            None => xs,
+        };
+        match &self.embed_norm {
+            Some(norm) => norm.forward(&xs),
             None => Ok(xs),
         }
     }
@@ -2762,6 +2837,9 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             {
                 post_attn.add_residual(&uvb_l.pp(attn_name));
                 post_ffn.add_residual(&uvb_l.pp(ffn_name));
+            }
+            for gated in layer.gated_residuals.iter().flatten() {
+                gated.add_residual(&uvb_l);
             }
             layer.self_attn.add_residual(&uvb_l.pp(modules.self_attn));
             let uvb_ffn = uvb_l.pp(layer.mlp.name());

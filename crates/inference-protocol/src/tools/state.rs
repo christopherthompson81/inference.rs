@@ -570,6 +570,20 @@ mod tests {
     }
 
     #[test]
+    fn atem_commentary_before_a_call_is_content() {
+        let tools = vec![tool("get_weather")];
+        let mut state =
+            ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(ToolCallFormat::Atem)).unwrap();
+        state.observe_token(0, b" to=commentary<|message|>Looking it up");
+        assert_eq!(state.content_delta().as_deref(), Some("Looking it up"));
+        state.observe_token(0, b"<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"></atem:invoke></atem:function_calls><|eot|>");
+        assert_eq!(state.content().as_deref(), Some("Looking it up"));
+        assert_eq!(state.reasoning_content(), None);
+        let parsed = state.parse_streaming(None, "", None, false, true).unwrap();
+        assert_eq!(parsed.tool_calls.len(), 1);
+    }
+
+    #[test]
     fn atem_streaming_buffers_a_split_multibyte_character() {
         let mut state =
             ToolCallState::new(ToolChoice::Auto, None, Some(ToolCallFormat::Atem)).unwrap();

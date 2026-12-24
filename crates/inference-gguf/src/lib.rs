@@ -48,6 +48,7 @@ mod multimodal_binding_utils;
 pub mod multimodal_bindings;
 pub mod multimodal_vision_registry;
 pub mod muse_glimmer_bindings;
+pub mod muse_spark_bindings;
 mod nemotron_h_bindings;
 pub mod nemotron_omni_bindings;
 pub mod nemotron_transcribe_bindings;

@@ -187,6 +187,11 @@ fn modules_within(spec: &DecoderSpec) -> Vec<String> {
         modules.push(format!(r"{}\.v_experts(\.\d+)?", names.self_attn));
     }
     if let Some(moe) = &spec.moe
+        && let Some(latent) = spec.latent_experts
+    {
+        modules.extend([latent.down, latent.up].map(|name| expert_dir(moe, name)));
+    }
+    if let Some(moe) = &spec.moe
         && let Some(shared) = moe.shared_expert
     {
         modules.push(format!(
@@ -327,6 +332,17 @@ fn block_bytes(
     }
     if let Some(moe) = moe {
         f32_elems += moe.num_experts * (hidden + usize::from(moe.routing.is_biased()));
+        if let Some(latent) = spec.latent_experts {
+            // the shape has the experts as wide as the hidden states
+            let stacks = 3 * moe.num_experts * moe.intermediate_size;
+            let (projections, norms) = latent.elems(hidden);
+            elems += projections / pack + norms;
+            elems += stacks * latent.width / pack;
+            elems -= stacks * hidden / pack;
+        }
+        if spec.gated_residuals.is_some() {
+            f32_elems += 2 * hidden;
+        }
         if let Some(group) = spec.group_experts {
             let experts = moe.num_experts / group.group;
             elems += 3 * experts * hidden * group.intermediate_size / pack;
@@ -363,11 +379,14 @@ pub fn spec_layer_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> V
 
 pub fn spec_prompt_bytes_per_token(spec: &DecoderSpec) -> Option<usize> {
     let moe = spec.moe.as_ref()?;
+    let width = spec
+        .latent_experts
+        .map_or(spec.hidden_size, |latent| latent.width);
     Some(moe_prompt_activation_bytes_per_token(
         moe.routing.experts_per_token(),
-        spec.hidden_size,
+        width,
         moe.intermediate_size,
-        spec.hidden_size,
+        width,
     ))
 }
 

@@ -122,6 +122,7 @@ impl SmallThinkerConfig {
             router: RouterSpec {
                 name: "primary_router",
                 reads_layer_input: true,
+                ..Default::default()
             },
             ..Default::default()
         })

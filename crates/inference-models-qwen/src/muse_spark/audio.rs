@@ -1,193 +1,143 @@
-//! Muse Spark audio tower: causal conv pyramid over the raw waveform with no spectrogram
-//! and no attention. Each stage folds `patch_sizes[i]` samples into channels, projects, and
-//! runs `depths[i]` residual blocks (depthwise causal conv, RMSNorm, GELU MLP), followed by
-//! a final RMSNorm and linear projection directly into the text hidden size.
+//! Muse Spark's ears: each stage folds samples into wider features and runs causal depthwise convolutions over them, with
+//! no spectrogram and no attention.
 
 use inference_quant::{Convolution, ShardedVarBuilder};
-use inference_tensor::nn::{Conv1d, Conv1dConfig, Linear, Module};
-use inference_tensor::{DType, Result, Tensor};
+use inference_tensor::nn::{Conv1d, Conv1dConfig, Linear};
+use inference_tensor::{Module, Result, Tensor};
 
-use crate::{layers, layers::RmsNorm, utils::unvarbuilder::UnVarBuilder};
+use crate::{
+    layers::{self, Activation, RmsNorm},
+    utils::unvarbuilder::UnVarBuilder,
+};
 
 use super::config::MuseSparkAudioConfig;
 
-struct CausalConvBlock {
-    dw_conv: Conv1d,
+struct ConvBlock {
+    conv: Conv1d,
     norm: RmsNorm,
     fc1: Linear,
     fc2: Linear,
+    act: Activation,
     pad: usize,
 }
 
-impl CausalConvBlock {
-    fn new(
-        channels: usize,
-        kernel_size: usize,
-        mlp_ratio: usize,
-        eps: f64,
-        vb: ShardedVarBuilder,
-    ) -> Result<Self> {
-        let conv_cfg = Conv1dConfig {
-            padding: 0,
-            stride: 1,
-            dilation: 1,
-            groups: channels,
+impl ConvBlock {
+    fn new(cfg: &MuseSparkAudioConfig, width: usize, vb: ShardedVarBuilder) -> Result<Self> {
+        let depthwise = Conv1dConfig {
+            groups: width,
+            ..Default::default()
         };
-        let dw_conv = layers::conv1d(channels, channels, kernel_size, conv_cfg, vb.pp("dw_conv"))?;
-        let hidden = channels * mlp_ratio;
+        let inner = cfg.mlp_width(width);
+        let kernel = cfg.conv_kernel_size;
         Ok(Self {
-            dw_conv,
-            norm: RmsNorm::new(channels, eps, vb.pp("norm"))?,
-            fc1: layers::linear(channels, hidden, vb.pp("fc1"))?,
-            fc2: layers::linear(hidden, channels, vb.pp("fc2"))?,
-            pad: kernel_size.saturating_sub(1),
+            conv: layers::conv1d(width, width, kernel, depthwise, vb.pp("conv"))?,
+            norm: RmsNorm::new(width, cfg.rms_norm_eps, vb.pp("norm"))?,
+            fc1: layers::linear(width, inner, vb.pp("mlp").pp("fc1"))?,
+            fc2: layers::linear(inner, width, vb.pp("mlp").pp("fc2"))?,
+            act: cfg.hidden_act,
+            pad: kernel - 1,
         })
     }
 
-    /// Input/output shape: `[batch, frames, channels]`.
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let mut h = xs.transpose(1, 2)?.contiguous()?;
-        if self.pad > 0 {
-            let (b, c, _) = h.dims3()?;
-            let left = Tensor::zeros((b, c, self.pad), h.dtype(), h.device())?;
-            h = Tensor::cat(&[left, h], 2)?.contiguous()?;
-        }
-        let conv = Convolution
-            .forward_1d(&self.dw_conv, &h)?
+        let padded = xs.transpose(1, 2)?.pad_with_zeros(2, self.pad, 0)?;
+        let mixed = Convolution
+            .forward_1d(&self.conv, &padded.contiguous()?)?
             .transpose(1, 2)?
             .contiguous()?;
-        let n = self.norm.forward(&conv)?;
-        let mlp = self.fc2.forward(&self.fc1.forward(&n)?.gelu()?)?;
-        xs + mlp
+        let inner = self.fc1.forward(&self.norm.forward(&mixed)?)?;
+        self.fc2.forward(&self.act.forward(&inner)?)? + xs
     }
 
-    fn residual_tensors(&self, uvb: UnVarBuilder) {
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        uvb.pp("conv").add(&self.conv);
         uvb.pp("norm").add(&self.norm);
+        uvb.pp("mlp").pp("fc1").add(&self.fc1);
+        uvb.pp("mlp").pp("fc2").add(&self.fc2);
     }
 }
 
-struct AudioStage {
-    patch_size: usize,
+struct Stage {
+    patch: usize,
     proj: Linear,
-    blocks: Vec<CausalConvBlock>,
+    norm: RmsNorm,
+    blocks: Vec<ConvBlock>,
 }
 
-impl AudioStage {
-    fn new(
-        in_channels: usize,
-        out_channels: usize,
-        patch_size: usize,
-        depth: usize,
-        cfg: &MuseSparkAudioConfig,
-        vb: ShardedVarBuilder,
-    ) -> Result<Self> {
-        let proj = layers::linear(in_channels * patch_size, out_channels, vb.pp("proj"))?;
-        let mut blocks = Vec::with_capacity(depth);
-        for d in 0..depth {
-            blocks.push(CausalConvBlock::new(
-                out_channels,
-                cfg.kernel_size,
-                cfg.mlp_ratio,
-                cfg.rms_norm_eps,
-                vb.pp("blocks").pp(d),
-            )?);
-        }
-        Ok(Self {
-            patch_size: patch_size.max(1),
-            proj,
-            blocks,
-        })
-    }
-
-    /// Input: `[batch, frames, in_channels]`, Output: `[batch, frames / patch_size, out_channels]`.
+impl Stage {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (b, t, c) = xs.dims3()?;
-        let p = self.patch_size;
-        let frames = t / p;
-        let usable = frames * p;
-        let trimmed = if usable == t {
-            xs.clone()
-        } else {
-            xs.narrow(1, 0, usable)?.contiguous()?
-        };
-        let folded = trimmed.reshape((b, frames, p * c))?;
-        let mut h = self.proj.forward(&folded)?;
-        for block in &self.blocks {
-            h = block.forward(&h)?;
-        }
-        Ok(h)
-    }
-
-    fn residual_tensors(&self, uvb: UnVarBuilder) {
-        for (d, block) in self.blocks.iter().enumerate() {
-            block.residual_tensors(uvb.pp("blocks").pp(d));
-        }
+        let (batch, frames, width) = xs.dims3()?;
+        let folded = xs.reshape((batch, frames / self.patch, self.patch * width))?;
+        let xs = self.norm.forward(&self.proj.forward(&folded)?)?;
+        self.blocks
+            .iter()
+            .try_fold(xs, |xs, block| block.forward(&xs))
     }
 }
 
 pub struct MuseSparkAudioTower {
-    stages: Vec<AudioStage>,
-    final_norm: RmsNorm,
-    out_proj: Linear,
+    stages: Vec<Stage>,
+    norm: RmsNorm,
+    proj: Linear,
+    post_proj_norm: RmsNorm,
 }
 
 impl MuseSparkAudioTower {
-    pub fn new(
-        cfg: &MuseSparkAudioConfig,
-        text_hidden_size: usize,
-        vb: ShardedVarBuilder,
-    ) -> Result<Self> {
-        let n_stages = cfg.patch_sizes.len();
-        if cfg.channels.len() != n_stages || cfg.depths.len() != n_stages || n_stages == 0 {
-            return Err(inference_tensor::Error::msg(
-                "MuseSparkAudioConfig requires non-empty matching patch_sizes/channels/depths",
-            ));
+    pub fn new(cfg: &MuseSparkAudioConfig, vb: ShardedVarBuilder) -> Result<Self> {
+        let count = cfg.patch_sizes.len();
+        if count == 0 || cfg.hidden_sizes.len() != count || cfg.depths.len() != count {
+            inference_tensor::bail!(
+                "each of Muse Spark's audio stages has a patch, width and depth"
+            );
         }
-        let mut stages = Vec::with_capacity(n_stages);
-        let mut in_ch = cfg.input_channels;
-        for i in 0..n_stages {
-            let out_ch = cfg.channels[i];
-            stages.push(AudioStage::new(
-                in_ch,
-                out_ch,
-                cfg.patch_sizes[i],
-                cfg.depths[i],
-                cfg,
-                vb.pp("stages").pp(i),
-            )?);
-            in_ch = out_ch;
+        let mut input = 1;
+        let mut stages = Vec::with_capacity(count);
+        for (i, &patch) in cfg.patch_sizes.iter().enumerate() {
+            let vb = vb.pp("layers").pp(i);
+            let (width, embedder) = (cfg.hidden_sizes[i], vb.pp("patch_embedder"));
+            stages.push(Stage {
+                patch,
+                proj: layers::linear(input * patch, width, embedder.pp("proj"))?,
+                norm: RmsNorm::new(width, cfg.rms_norm_eps, embedder.pp("norm"))?,
+                blocks: (0..cfg.depths[i])
+                    .map(|block| ConvBlock::new(cfg, width, vb.pp("conv_blocks").pp(block)))
+                    .collect::<Result<_>>()?,
+            });
+            input = width;
         }
-        let final_norm = RmsNorm::new(in_ch, cfg.rms_norm_eps, vb.pp("final_norm"))?;
-        let out_proj = layers::linear(in_ch, text_hidden_size, vb.pp("out_proj"))?;
+        let out = cfg.out_hidden_size;
         Ok(Self {
             stages,
-            final_norm,
-            out_proj,
+            norm: RmsNorm::new(input, cfg.rms_norm_eps, vb.pp("norm"))?,
+            proj: layers::linear(input, out, vb.pp("proj"))?,
+            post_proj_norm: RmsNorm::new(out, cfg.rms_norm_eps, vb.pp("post_proj_norm"))?,
         })
     }
 
-    /// Forward raw waveform `[batch, input_channels, samples]` -> `[batch * out_frames, text_hidden_size]`.
+    /// `(tokens, hidden)` of a `(1, samples)` waveform of whole tokens.
     pub fn forward(&self, waveform: &Tensor) -> Result<Tensor> {
-        let mut h = waveform.transpose(1, 2)?.contiguous()?;
-        for stage in &self.stages {
-            h = stage.forward(&h)?;
-        }
-        let h = self.final_norm.forward(&h)?;
-        let (b, t, c) = h.dims3()?;
-        let out = self.out_proj.forward(&h.reshape((b * t, c))?)?;
-        out.to_dtype(if waveform.dtype() == DType::F32 {
-            DType::F32
-        } else {
-            out.dtype()
-        })
+        let xs = waveform
+            .to_dtype(self.proj.weight().dtype())?
+            .unsqueeze(2)?;
+        let xs = self
+            .stages
+            .iter()
+            .try_fold(xs, |xs, stage| stage.forward(&xs))?;
+        let xs = self.proj.forward(&self.norm.forward(&xs)?)?;
+        self.post_proj_norm.forward(&xs)?.squeeze(0)
     }
 
-    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        let uvb = UnVarBuilder::new();
+    pub fn add_residual(&self, uvb: &UnVarBuilder) {
         for (i, stage) in self.stages.iter().enumerate() {
-            stage.residual_tensors(uvb.pp("stages").pp(i));
+            let uvb = uvb.pp("layers").pp(i);
+            uvb.pp("patch_embedder").pp("proj").add(&stage.proj);
+            uvb.pp("patch_embedder").pp("norm").add(&stage.norm);
+            for (block, conv_block) in stage.blocks.iter().enumerate() {
+                conv_block.add_residual(&uvb.pp("conv_blocks").pp(block));
+            }
         }
-        uvb.pp("final_norm").add(&self.final_norm);
-        uvb.to_safetensors()
+        uvb.pp("norm").add(&self.norm);
+        uvb.pp("proj").add(&self.proj);
+        uvb.pp("post_proj_norm").add(&self.post_proj_norm);
     }
 }

@@ -123,3 +123,89 @@ Question: is the tree ready to commit?
 - A projection saved over ranks is always written taken apart, so for it `q_proj` wins. 9 of 9 pass again.
 
 Implication: merging master over this branch must keep the longer condition.
+
+## Run 9 - 2026-12-24 15:28
+
+Command: `scripts/small_vlm_tiny_reference.py --only muse_spark` with the Transformers 5.22.2 of the vLLM environment (5.19
+has no Muse Spark), then `small_vlm_tiny::muse_spark_answers_as_transformers`. The tensor names are those of the published
+index, all of them and no others, in BF16.
+
+Question: does the rewritten Muse Spark answer as Transformers?
+
+- Text agreed at the first try (3.2e-4). Every chat with an image or a video was off by 6.5 to 11.6.
+- The wave and the audio features agreed to 7 digits, the pixels did not: Transformers resizes with Pillow's Lanczos, and
+  our Muse Glimmer processor used the `image` crate's. With `pil_resize` all six chats pick the reference's tokens.
+- Differences of up to 8e-3 were left. Stage by stage against an f64 run, our tower was as near as the reference's own
+  f32 one. Moving the embeddings by 1e-5 moved the fixture's logits by 8.4e-3.
+
+Implication: the rest is the fixture, whose weights amplify rounding.
+
+## Run 10 - 2026-12-24 15:49
+
+Command: the published chat template through Transformers and through us, with tool definitions; the reply format read
+against vLLM's `muse_reasoning_parser.py` and llama.cpp's `muse-spark.cpp`.
+
+Question: do the prompts and the replies agree?
+
+- The prompts agree in all 6 cases. The template prints the date, so it was compared with the date left out.
+- We dropped messages to `commentary`. The template calls them user-visible updates and writes the text before a tool call
+  there; vLLM and llama.cpp both return them as content, and so do we now.
+- The two disagree on a message without a recipient: reasoning in vLLM, the answer in llama.cpp and here. Left alone.
+
+## Run 11 - 2026-12-24 15:50
+
+Command: the first two layers, both towers and the codec of the published V2.5 (FP8, F32 on the CPU) on seven chats with
+published media sizes, against the authors' code on the same truncated files; then the same under `gdb`.
+
+Question: does anything differ at published sizes that the tiny checkpoint hides?
+
+- Chat 0 is off by 1.41e-4 and chat 1 (an image and a clip) by 8.96e-5. Chat 2, 1185 tokens, aborts: `memory allocation
+  of 312727306240 bytes failed`.
+- 312727306240 is 1165 tokens x 8 experts x 2048 x 4096 x 4 bytes. `BlockwiseFP8Linear::gather_forward_raw`, where the
+  FP8 kernel does not run (the CPU, or f32 inputs on CUDA), copied the whole weight of an expert for every routed token.
+- It now hands its dequantized weight to `UnquantLinear`, which multiplies each expert once by all of its rows. Chat 2
+  gives 1.21e-4, chat 3 (an image, a clip and a video with sound) 8.58e-5, and chats 4 to 6 at most 1.53e-4.
+
+Implication: every block-wise FP8 mixture on the CPU had this, not MiMo alone. A tiny prompt cannot show it.
+
+## Run 12 - 2026-12-24 15:50
+
+Command: the same with `--features cuda`; the reference in bf16 against itself in f32, over several initial weights.
+
+Question: why is CUDA off by 0.3 to 1.2, with a wrong token in one chat?
+
+- The reference in bf16 was off by 0.8 to 4.1 from its own f32 run, more than we were. A routing choice that flips moves
+  everything after it, and the norms without weights undo any scaling down.
+- Tried and not enough: a smaller head (too many near ties, 164 seeds without a fixture), a smaller query scale, calmer
+  tower weights alone, a calmer router alone. Gates around -0.4, which let less of each branch in, with calmer tower
+  weights bring the reference's own drift to 0.1 to 0.25.
+- "Features as the towers leave them" was then hidden (0.108), so the audio tower's last norm has a gain of about 5.
+
+| | not paged | paged |
+| --- | --- | --- |
+| CPU, safetensors | 2.0e-5 | 2.0e-5 |
+| CPU, GGUF pair | 2.5e-5 | 2.5e-5 |
+| CUDA, safetensors | 1.6e-2 | 6.5e-3 |
+| CUDA, GGUF pair | 1.3e-2 | 4.9e-3 |
+
+The logits reach 9.2, and each of the 18 mistakes moves them by 1.1 to 13. The UQFF reload passes too. The tolerances of
+the test are the shared ones.
+
+## Run 13 - 2026-12-24 15:58
+
+Command: one fix taken out at a time, the test run, the file put back.
+
+| taken out | result |
+| --- | --- |
+| norm of each head's output | off by 4.3 |
+| norm of the embeddings | another token, off by 9.0 |
+| query scale | another token, off by 5.7 |
+| router scale | another token, off by 5.0 |
+| Pillow's Lanczos | another token, off by 1.1 |
+| causal padding of the audio convolutions | off by 2.4 |
+| separators between video frames | 179 prompt tokens for 180 |
+| router scale of the GGUF binding | another token, off by 5.9 |
+
+The residual shares are held by the unit test `shares_keep_the_length`, the commentary by
+`atem_commentary_before_a_call_is_content`. The FP8 gather's memory has no test: one that fails without the fix has to ask
+for more memory than the machine has. `routed_rows_match_each_expert_alone` holds its values.
