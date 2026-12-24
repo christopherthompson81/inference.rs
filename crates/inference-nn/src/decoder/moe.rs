@@ -12,7 +12,7 @@ use crate::{
     utils::unvarbuilder::UnVarBuilder,
 };
 
-use super::{DecoderSpec, LayerLoad};
+use super::{DecoderSpec, LayerLoad, latent_experts::LatentExperts};
 
 /// Mixtral's and Phi-3.5-MoE's name for a layer's experts and router.
 pub const BLOCK_SPARSE_MOE: &str = "block_sparse_moe";
@@ -170,6 +170,8 @@ pub struct RouterSpec {
     pub name: &'static str,
     /// It reads the layer's own input, before any norm, not the feed-forward's (SmallThinker).
     pub reads_layer_input: bool,
+    /// Multiplies the router's logits (Muse Spark).
+    pub logit_scale: Option<f64>,
 }
 
 impl Default for RouterSpec {
@@ -177,6 +179,7 @@ impl Default for RouterSpec {
         Self {
             name: ROUTER,
             reads_layer_input: false,
+            logit_scale: None,
         }
     }
 }
@@ -311,6 +314,7 @@ pub struct SparseMoe {
     cuda_decode_graphs: bool,
     shared_expert: Option<Box<SharedExpert>>,
     group_experts: Option<Box<GroupExperts>>,
+    latent: Option<Box<LatentExperts>>,
     router_spec: RouterSpec,
 }
 
@@ -397,11 +401,24 @@ impl SparseMoe {
                 )?,
             }
         };
+        let latent = decoder
+            .latent_experts
+            .map(|latent| {
+                if spec.shared_expert.is_some() || decoder.group_experts.is_some() {
+                    inference_tensor::bail!("latent experts run with no others beside them");
+                }
+                LatentExperts::new(latent, decoder, load, &vb).map(Box::new)
+            })
+            .transpose()?;
+        let (experts_width, experts_per_row) = match decoder.latent_experts {
+            Some(latent) => (latent.width, 1),
+            None => (hidden_size, spec.routing.experts_per_token()),
+        };
         let experts = MoEExperts::new_in(
             &MoEExpertsConfig {
                 num_experts: spec.num_experts,
-                num_experts_per_tok: spec.routing.experts_per_token(),
-                hidden_size,
+                num_experts_per_tok: experts_per_row,
+                hidden_size: experts_width,
                 moe_intermediate_size: spec.intermediate_size,
                 expert_proj_names: spec.expert_names,
                 gated: true,
@@ -485,6 +502,7 @@ impl SparseMoe {
             router,
             experts,
             group_experts,
+            latent,
             router_spec: decoder.router,
             routing: spec.routing,
             name: spec.name,
@@ -516,7 +534,10 @@ impl SparseMoe {
                 }
                 Router::F32 { gate, .. } => gate.forward(&routed_by.to_dtype(DType::F32)?)?,
             };
-            inference_tensor::Result::Ok(logits)
+            match self.router_spec.logit_scale {
+                Some(scale) => logits * scale,
+                None => Ok(logits),
+            }
         })?;
         let (weights, experts) = match self.routing {
             MoeRouting::TopK { k, renormalize } | MoeRouting::SigmoidTopK { k, renormalize } => {
@@ -611,7 +632,10 @@ impl SparseMoe {
             .map(|group| group.forward(xs, &weights, &experts))
             .transpose()?;
         let Some(shared_expert) = &self.shared_expert else {
-            let routed = self.experts.forward(xs, weights, &experts)?;
+            let routed = match &self.latent {
+                Some(latent) => latent.forward(&self.experts, xs, &weights, &experts)?,
+                None => self.experts.forward(xs, weights, &experts)?,
+            };
             let routed = match grouped {
                 Some(grouped) => (routed + grouped)?,
                 None => routed,
@@ -666,6 +690,9 @@ impl SparseMoe {
             }
             Router::Quantized(_) => {}
         }
+        if let Some(latent) = &self.latent {
+            latent.add_residual(uvb);
+        }
         if let Some((gate, _)) = self
             .shared_expert
             .as_ref()
@@ -692,6 +719,9 @@ impl SparseMoe {
     pub(super) fn add_projections(&self, uvb: &UnVarBuilder) {
         if let Router::Quantized(gate) = &self.router {
             uvb.pp(self.router_spec.name).add(gate);
+        }
+        if let Some(latent) = &self.latent {
+            latent.add_projections(uvb);
         }
         if let Some(shared_expert) = &self.shared_expert {
             let uvb = uvb.pp(shared_expert.name);

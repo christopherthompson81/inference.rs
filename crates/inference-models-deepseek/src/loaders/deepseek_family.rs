@@ -373,6 +373,7 @@ impl FamilyLoaderSpec {
                 ..base
             },
             windowed: Some(own),
+            windowed_tail: false,
             layer_windows: layers.map(|&slides| window.filter(|_| slides)).collect(),
             prefix_features: None,
         }

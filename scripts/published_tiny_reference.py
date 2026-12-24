@@ -1053,9 +1053,20 @@ def step3p5_config(config_class, fields):
     return config
 
 
+def rename_mask_arguments(code):
+    from transformers import masking_utils
+
+    for name in ["create_causal_mask", "create_sliding_window_causal_mask"]:
+        # transformers 5 renamed one argument and dropped another
+        def renamed(mask=getattr(masking_utils, name), cache_position=None, **kwargs):
+            embeds = kwargs.pop("input_embeds", None)
+            return mask(**kwargs if embeds is None else kwargs | {"inputs_embeds": embeds})
+
+        setattr(code, name, renamed)
+
+
 def step3p5_built(build):
     """`build`'s model, with what its code expects of transformers 4."""
-    from transformers import masking_utils
     from transformers.initialization import no_init_weights
     from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
@@ -1066,14 +1077,7 @@ def step3p5_built(build):
     with no_init_weights():
         model = build()
     ROPE_INIT_FUNCTIONS["llama3"] = llama3
-    code = sys.modules[type(model).__module__]
-    for name in ["create_causal_mask", "create_sliding_window_causal_mask"]:
-        # transformers 5 renamed one argument and dropped another
-        def renamed(mask=getattr(masking_utils, name), cache_position=None, **kwargs):
-            embeds = kwargs.pop("input_embeds", None)
-            return mask(**kwargs if embeds is None else kwargs | {"inputs_embeds": embeds})
-
-        setattr(code, name, renamed)
+    rename_mask_arguments(sys.modules[type(model).__module__])
     return model
 
 
@@ -1138,11 +1142,211 @@ def step3p5_weights(c):
     return tensors
 
 
+# the published head sizes and K/V heads, which half-precision attention has a kernel of their own for
+MIMO_V2_FLASH = {
+    "add_full_attention_sink_bias": False, "add_swa_attention_sink_bias": True,
+    "architectures": ["MiMoV2FlashForCausalLM"], "attention_bias": False, "attention_chunk_size": 8,
+    "attention_dropout": 0.0, "attention_value_scale": 0.707, "head_dim": 192, "hidden_act": "silu", "hidden_size": 16,
+    "hybrid_layer_pattern": [0, 1, 1], "initializer_range": 0.02, "intermediate_size": 64, "layernorm_epsilon": 1e-05,
+    "max_position_embeddings": 512, "model_type": "mimo_v2_flash", "moe_intermediate_size": 32,
+    "moe_layer_freq": [0, 1, 1], "n_group": 1, "n_routed_experts": 8, "n_shared_experts": None, "norm_topk_prob": True,
+    "num_attention_heads": 16, "num_experts_per_tok": 3, "num_hidden_layers": 3, "num_key_value_heads": 1,
+    "partial_rotary_factor": 0.334, "rope_theta": 5000000, "routed_scaling_factor": None, "scoring_func": "sigmoid",
+    "sliding_window": 8, "sliding_window_size": 8, "swa_head_dim": 192, "swa_num_attention_heads": 16,
+    "swa_num_key_value_heads": 2, "swa_rope_theta": 10000, "swa_v_head_dim": 128, "tie_word_embeddings": False,
+    "topk_group": 1, "topk_method": "noaux_tc", "torch_dtype": "bfloat16", "use_cache": True, "v_head_dim": 128,
+    "vocab_size": VOCAB,
+}
+MIMO_V2 = IDS | MIMO_V2_FLASH | {
+    "architectures": ["MiMoV2ForCausalLM"], "attention_projection_layout": "fused_qkv",
+    "auto_map": {"AutoConfig": "configuration_mimo_v2.MiMoV2Config", "AutoModel": "modeling_mimo_v2.MiMoV2Model",
+                 "AutoModelForCausalLM": "modeling_mimo_v2.MiMoV2ForCausalLM"},
+    "head_dim": 24, "hidden_size": HIDDEN, "hybrid_layer_pattern": [0, 1, 1, 0], "model_type": "mimo_v2",
+    "moe_layer_freq": [0, 1, 1, 1], "num_attention_heads": 4, "num_hidden_layers": 4,
+    "rope_scaling": {"rope_type": "default", "type": "default"}, "rope_theta": 10000000, "swa_head_dim": 24,
+    "swa_num_attention_heads": 4, "swa_v_head_dim": 16, "v_head_dim": 16,
+}
+# a rank's rows of a full layer's q, k and v end within a block, as the published ones do
+MIMO_BLOCK = [128, 128]
+MXFP4_GROUP, MXFP4_VALUES, E8M0_BIAS = 32, torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6]), 127
+MIMO_V2_FP8 = MIMO_V2 | {
+    "head_dim": 192, "hybrid_layer_pattern": [0, 1, 1], "layernorm_epsilon": 1e-06, "moe_layer_freq": [0, 1, 1],
+    "num_attention_heads": 16, "num_hidden_layers": 3, "num_key_value_heads": 4, "num_nextn_predict_layers": 3,
+    "quantization_config": {
+        # as published, without the output head and the MTP layers' plain weights
+        "activation_scheme": "dynamic", "fmt": "e4m3",
+        "ignored_layers": [*(f"model.layers.{i}.self_attn.o_proj" for i in range(3)), "model.decoder.self_attn.o_proj"],
+        "mxfp4_block_size": MXFP4_GROUP, "quant_method": "fp8", "store_dtype": "mxfp4", "weight_block_size": MIMO_BLOCK},
+    "rope_parameters": {"partial_rotary_factor": 0.334, "rope_theta": 10000000.0, "rope_type": "default", "type": "default"},
+    "swa_head_dim": 192, "swa_num_attention_heads": 16, "swa_num_key_value_heads": 8, "swa_v_head_dim": 128,
+    "v_head_dim": 128,
+}
+del MIMO_V2_FP8["rope_scaling"]
+MIMO_MTP_LAYERS = 3
+
+
+def mimo_rows(c, sliding):
+    """The rows of a layer's q, k and v."""
+    kv = c["swa_num_key_value_heads" if sliding else "num_key_value_heads"]
+    return [c["num_attention_heads"] * c["head_dim"], kv * c["head_dim"], kv * c["v_head_dim"]]
+
+
+def mimo_weights(c, mtp=0):
+    hidden, heads = c["hidden_size"], c["num_attention_heads"]
+    # an answer has no token that the tokenizer lacks
+    lm_head = rand(VOCAB, hidden)
+    lm_head[VOCAB - 5:] = 0
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm.weight": uneven_norm(hidden),
+               "lm_head.weight": lm_head}
+    layers = [(f"model.layers.{i}", *kinds) for i, kinds in enumerate(zip(c["hybrid_layer_pattern"], c["moe_layer_freq"]))]
+    for p, sliding, moe in layers + [(f"model.mtp.layers.{i}", 1, 0) for i in range(mtp)]:
+        rows = mimo_rows(c, sliding)
+        if c.get("attention_projection_layout") == "fused_qkv":
+            tensors[f"{p}.self_attn.qkv_proj.weight"] = rand(sum(rows), hidden)
+        else:
+            tensors |= {f"{p}.self_attn.{name}_proj.weight": rand(size, hidden) for name, size in zip("qkv", rows)}
+        tensors[f"{p}.self_attn.o_proj.weight"] = rand(hidden, heads * c["v_head_dim"])
+        if sliding:
+            tensors[f"{p}.self_attn.attention_sink_bias"] = rand(heads, std=2.0)
+        drafts = ".mtp." in p
+        names = ["input_layernorm", "pre_mlp_layernorm", "enorm", "hnorm", "final_layernorm"] if drafts else PRE_NORMS
+        tensors |= norms(p, hidden, names)
+        if drafts:
+            tensors[f"{p}.eh_proj.weight"] = rand(hidden, 2 * hidden)
+        if not moe:
+            tensors |= gated(f"{p}.mlp", hidden, c["intermediate_size"])
+            continue
+        experts = c["n_routed_experts"]
+        tensors |= {f"{p}.mlp.gate.weight": rand(experts, hidden).float(),
+                    f"{p}.mlp.gate.e_score_correction_bias": rand(experts, std=0.5).float()}
+        for expert in range(experts):
+            tensors |= gated(f"{p}.mlp.experts.{expert}", hidden, c["moe_intermediate_size"])
+    return tensors
+
+
+def mimo_v2_weights(c):
+    return mimo_weights(c, MIMO_MTP_LAYERS)
+
+
+def mimo_ranked(weight, rows, ranks):
+    """[q | k | v] as `ranks` ranks save it, each its share of the three."""
+    shares = [part.chunk(ranks) for part in weight.split(rows)]
+    return torch.cat([share[rank] for rank in range(ranks) for share in shares])
+
+
+def mimo_whole(weight, rows, ranks):
+    shares = [of_rank.split([size // ranks for size in rows]) for of_rank in weight.chunk(ranks)]
+    return torch.cat([share[part] for part in range(len(rows)) for share in shares])
+
+
+def fp8_blocks(weight, block):
+    """E4M3 and the scale of each block, the last ones cut short by the weight's edge."""
+    (rows, cols), (high, wide) = weight.shape, block
+    padded = torch.nn.functional.pad(weight.float(), (0, -cols % wide, 0, -rows % high))
+    blocks = padded.unflatten(0, (-1, high)).unflatten(2, (-1, wide))
+    scales = (blocks.abs().amax((1, 3)) / F8E4M3_MAX).log2().ceil().exp2()
+    stored = (weight.float() / scaled_like(scales, weight, block)).clamp(-F8E4M3_MAX, F8E4M3_MAX)
+    return stored.to(torch.float8_e4m3fn), scales
+
+
+def scaled_like(scales, weight, block):
+    return scales.repeat_interleave(block[0], 0).repeat_interleave(block[1], 1)[: weight.shape[0], : weight.shape[1]]
+
+
+def mxfp4_packed(weight):
+    groups = weight.float().unflatten(1, (-1, MXFP4_GROUP))
+    exponents = (groups.abs().amax(-1) / MXFP4_VALUES[-1]).log2().ceil()
+    nearest = (groups.abs() / exponents.exp2()[..., None])[..., None].sub(MXFP4_VALUES).abs().argmin(-1)
+    codes = (nearest | (groups < 0) * 8).flatten(1).to(torch.uint8)
+    return codes[:, ::2] | codes[:, 1::2] << 4, (exponents + E8M0_BIAS).to(torch.uint8)
+
+
+def mxfp4_values(packed, scales):
+    codes = torch.stack([packed & 15, packed >> 4], -1).flatten(1).long()
+    values = MXFP4_VALUES[codes & 7] * (1 - 2 * (codes >> 3))
+    return values * (scales.float() - E8M0_BIAS).exp2().repeat_interleave(MXFP4_GROUP, 1)
+
+
+def mimo_v2_fp8_weights(c):
+    tensors, ranks = {}, c["num_key_value_heads"]
+    for name, weight in mimo_weights(c, c["num_nextn_predict_layers"]).items():
+        module = name.removesuffix(".weight")
+        if ".experts." in name:
+            tensors[name], tensors[f"{name}_scale"] = mxfp4_packed(weight)
+        elif module.endswith("qkv_proj"):
+            sliding = ".mtp." in name or c["hybrid_layer_pattern"][int(name.split(".")[2])]
+            saved = [fp8_blocks(of_rank, MIMO_BLOCK)
+                     for of_rank in mimo_ranked(weight, mimo_rows(c, sliding), ranks).chunk(ranks)]
+            tensors[name], tensors[f"{name}_scale_inv"] = (torch.cat(parts) for parts in zip(*saved))
+        elif re.search(r"mlp\.\w+_proj$", module):
+            tensors[name], tensors[f"{name}_scale_inv"] = fp8_blocks(weight, MIMO_BLOCK)
+        else:
+            tensors[name] = weight
+    return tensors
+
+
+def plain_beside(checkpoint):
+    return checkpoint.with_name(f"{checkpoint.name}_plain")
+
+
+def mimo_dequantized(checkpoint):
+    """The same model in BF16 with every projection whole, which the published code can read."""
+    config = json.loads((checkpoint / "config.json").read_text())
+    ranks = config["num_key_value_heads"]
+    stored = load_file(checkpoint / "model.safetensors")
+    tensors = {}
+    for name, weight in stored.items():
+        if f"{name}_scale" in stored:
+            weight = mxfp4_values(weight, stored[f"{name}_scale"])
+        elif f"{name}_scale_inv" in stored:
+            parts = ranks if "qkv_proj" in name else 1
+            scales = stored[f"{name}_scale_inv"].chunk(parts)
+            weight = torch.cat([of_rank.float() * scaled_like(scale, of_rank, MIMO_BLOCK)
+                                for of_rank, scale in zip(weight.chunk(parts), scales)])
+            if parts > 1:
+                sliding = ".mtp." in name or config["hybrid_layer_pattern"][int(name.split(".")[2])]
+                weight = mimo_whole(weight, mimo_rows(config, sliding), ranks)
+        elif "_scale" in name:
+            continue
+        tensors[name] = weight.contiguous()
+    out = plain_beside(checkpoint)
+    if not out.exists():
+        shutil.copytree(checkpoint, out)
+        save_file(tensors, out / "model.safetensors", metadata={"format": "pt"})
+        del config["quantization_config"]
+        (out / "config.json").write_text(json.dumps(config))
+    return mimo_v2_model(out)
+
+
+def mimo_v2_model(checkpoint, without=("model.mtp.",)):
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+    from transformers.initialization import no_init_weights
+
+    restore_default_rope_init()
+    config_class = get_class_from_dynamic_module("configuration_mimo_v2.MiMoV2Config", checkpoint)
+    config = config_class(**json.loads((checkpoint / "config.json").read_text()))
+    config._attn_implementation = "eager"
+    model_class = get_class_from_dynamic_module(config.auto_map["AutoModelForCausalLM"], checkpoint)
+    rename_mask_arguments(sys.modules[model_class.__module__])
+    with no_init_weights():
+        model = model_class(config)
+    weights = load_file(checkpoint / "model.safetensors")
+    model.load_state_dict({name: value for name, value in weights.items() if not name.startswith(without)}, strict=True)
+    return model.float().eval()
+
+
 def patch_dots3_converter():
     from conversion.base import TextModel
     from conversion.dots3 import Dots3NoteModel
 
     Dots3NoteModel.set_vocab = TextModel._set_vocab_gpt2
+
+
+# llama.cpp's converter takes every checkpoint for one with the published MTP layers and block sizes
+def patch_mimo_converter(mtp_layers):
+    from conversion.mimo import MimoV2Model
+
+    MimoV2Model._n_nextn = mtp_layers
 
 
 # transformers moves `rope_theta` where these converters miss it
@@ -1995,6 +2199,9 @@ CASES = {
     "ling3_flash": (LING3_FLASH, ling3_weights, ling3_model, "bailingmoe2"),
     "ling3_fp8": (LING3_FP8, fp8_weights(ling3_weights, "weight_scale_inv", torch.float8_e8m0fnu, LING3_PLAIN),
                   dequantized(ling3_model), "bailingmoe2"),
+    "mimo_v2_flash": (MIMO_V2_FLASH, mimo_weights, transformers_model, "qwen2"),
+    "mimo_v2": (MIMO_V2, mimo_v2_weights, mimo_v2_model, "qwen2"),
+    "mimo_v2_fp8": (MIMO_V2_FP8, mimo_v2_fp8_weights, mimo_dequantized, "qwen2"),
 }
 # llama.cpp has no truncate=false for YaRN's range
 # and rotates the dots3 indexer's keys in halves; SGLang and transformers rotate them in pairs
@@ -2003,12 +2210,13 @@ CASES = {
 # fastest pairs of a rotation of the whole head
 LLAMA_CPP_DIFFERS = {"plamo3", "dots3", "smallthinker", "k2_horizon_moe"}
 LLAMA_CPP_DROPS_MTP = {"hy4"}
-RAW_CONFIG = {"dots3", "step3p5"}
+RAW_CONFIG = {"dots3", "step3p5", "mimo_v2_flash"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
 CLEAR_ROUTES = {"cohere2_moe", "dots3", "afmoe", "kolibri", "laguna", "laguna_m", "k2_horizon_moe", "k2_horizon_mova",
                 "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8",
-                "hy3", "hy4", "step3p5", "ling", "ling2", "sarvam_mla", "ling3", "ling3_flash", "ling3_fp8"}
+                "hy3", "hy4", "step3p5", "ling", "ling2", "sarvam_mla", "ling3", "ling3_flash", "ling3_fp8",
+                "mimo_v2_flash", "mimo_v2", "mimo_v2_fp8"}
 ROUTER_MARGIN = 0.01
 # sixteen experts never leave as much between them
 LING_ROUTER_MARGIN = 0.001
@@ -2085,7 +2293,37 @@ def hy4_mtp_blocks(checkpoint, model):
     return [stack.layers[-1]], run
 
 
+def mimo_v2_mtp_blocks(checkpoint, model):
+    """The MTP layers as the last ones of a deeper stack."""
+    config = json.loads((checkpoint / "config.json").read_text())
+    layers = config["num_hidden_layers"]
+    config |= {"num_hidden_layers": layers + MIMO_MTP_LAYERS,
+               "hybrid_layer_pattern": config["hybrid_layer_pattern"] + [1] * MIMO_MTP_LAYERS,
+               "moe_layer_freq": config["moe_layer_freq"] + [0] * MIMO_MTP_LAYERS}
+    outside = r"\.mtp\.layers\.\d+\.(eh_proj|enorm|hnorm|final_layernorm)\."
+    tensors = {re.sub(r"mtp\.layers\.(\d+)", lambda m: f"layers.{layers + int(m[1])}", name)
+               .replace("pre_mlp_layernorm", "post_attention_layernorm"): value
+               for name, value in load_file(checkpoint / "model.safetensors").items() if not re.search(outside, name)}
+    with tempfile.TemporaryDirectory() as folder:
+        deeper = Path(folder)
+        for file in checkpoint.glob("*.py"):
+            shutil.copy(file, deeper)
+        save_file(tensors, deeper / "model.safetensors", metadata={"format": "pt"})
+        (deeper / "config.json").write_text(json.dumps(config))
+        stack = mimo_v2_model(deeper).model
+
+    def run(layer, xs, positions, mask):
+        rope = stack.swa_rotary_emb(xs, positions)
+        return layer(xs, attention_mask=mask, position_ids=positions, position_embeddings=rope)
+
+    return list(stack.layers[layers:]), run
+
+
+MIMO_V2_MTP = published_tiny_mtp.Heads(
+    "final_layernorm", None, True, MIMO_V2["sliding_window"], False, MIMO_MTP_LAYERS, "model.mtp.layers.{1}")
 MTP = {
+    "mimo_v2": (mimo_v2_mtp_blocks, MIMO_V2_MTP),
+    "mimo_v2_fp8": (lambda checkpoint, model: mimo_v2_mtp_blocks(plain_beside(checkpoint), model), MIMO_V2_MTP),
     "hy4": (hy4_mtp_blocks, published_tiny_mtp.Heads("final_layernorm", None, False, None, True, 2, HY4_MTP)),
     "hy3": (hy3_mtp_blocks, published_tiny_mtp.Heads("final_layernorm", None, False, None, True, 2)),
     "step3p5": (step3p5_mtp_blocks, published_tiny_mtp.Heads(
@@ -2237,6 +2475,8 @@ def main():
                 patch_plamo_converter()
             if name == "dots3":
                 patch_dots3_converter()
+            if name.startswith("mimo_v2"):
+                patch_mimo_converter(0 if name == "mimo_v2_flash" else MIMO_MTP_LAYERS)
             if name in RAW_CONFIG:
                 patch_config_loading()
             if name.startswith(("internlm", "minicpm")):

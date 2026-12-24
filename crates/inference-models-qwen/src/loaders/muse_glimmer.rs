@@ -196,24 +196,7 @@ impl DeviceMappedModelLoader for MuseGlimmerLoader {
             }
             + tc.hidden_size;
 
-        let vc = &cfg.vision_config;
-        let patch = vc.hidden_size * vc.patch_temporal * 3 * vc.patch_size.pow(2);
-        let position = vc.pos_emb_height * vc.pos_emb_width * vc.hidden_size;
-        let tower_norms = 4 * vc.hidden_size;
-        let vision_layer = 4 * vc.hidden_size.pow(2)
-            + 2 * vc.hidden_size * vc.intermediate_size
-            + vc.intermediate_size
-            + 9 * vc.hidden_size;
-        let adapter =
-            cfg.out_hidden_size * cfg.projector_hidden_size + cfg.projector_hidden_size.pow(2);
-        let projection = cfg.projector_hidden_size * tc.hidden_size;
-        let vision = patch
-            + position
-            + tower_norms
-            + vc.num_hidden_layers * vision_layer
-            + adapter
-            + projection;
-        Ok((text + vision) * dtype.size_in_bytes())
+        Ok((text + cfg.vision_elems()) * dtype.size_in_bytes())
     }
     fn layer_sizes_in_bytes(
         &self,
@@ -273,6 +256,7 @@ impl DeviceMappedModelLoader for MuseGlimmerLoader {
         };
         Ok(Box::new(crate::paged_attention::WindowedModelConfig {
             windowed: None,
+            windowed_tail: false,
             base,
             layer_windows,
             // no softcap, sinks or ALiBi: every layer's prefix prefill runs on the fused paged kernel

@@ -16,7 +16,7 @@ use inference_paged_attn::{
     DEFAULT_FP8_KV_CACHE_SCALES, Fa3DecodeParams, KvCacheScales as FlashInferKvCacheScales,
     fa3_fp8_decode, gather_kv_cache_flashinfer, reshape_and_cache_flashinfer,
 };
-use inference_tensor::{DType, Device, DeviceLocation, Result, Tensor};
+use inference_tensor::{D, DType, Device, DeviceLocation, Result, Tensor};
 
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 use crate::attention::{fattn_sinks, sliding_window_left};
@@ -310,6 +310,15 @@ fn write_kv_cache(
     value_cache: &mut Tensor,
     slot_mapping: &Tensor,
 ) -> Result<()> {
+    // values narrower than the keys fill the front of rows as wide
+    let value_padded;
+    let value = match key.dim(D::Minus1)? - value.dim(D::Minus1)? {
+        0 => value,
+        extra => {
+            value_padded = value.pad_with_zeros(D::Minus1, 0, extra)?;
+            &value_padded
+        }
+    };
     let key_packed;
     let key = if cache_input_can_write_directly(key)? {
         key
@@ -1105,6 +1114,8 @@ pub struct PagedAttention {
     fp8_v_scale: Tensor,
     // the window spares the sequence's prompt: prompt steps attend causally in full, decode sees prompt and window
     window_keeps_prompt: bool,
+    // a value's width, where the cache pads it to the head dim
+    value_dim: Option<usize>,
 }
 
 impl PagedAttention {
@@ -1144,7 +1155,57 @@ impl PagedAttention {
             fp8_k_scale: Tensor::new(fp8_attention_scales.k, device)?,
             fp8_v_scale: Tensor::new(fp8_attention_scales.v, device)?,
             window_keeps_prompt: false,
+            value_dim: None,
         })
+    }
+
+    /// Values of `value_dim`, where that is narrower than the keys: `forward` takes and returns them so.
+    pub fn with_value_dim(mut self, value_dim: usize) -> Self {
+        self.value_dim = Some(value_dim);
+        self
+    }
+
+    // the values themselves, of rows the cache or its kernels hand back padded
+    fn unpadded_values(&self, rows: Tensor) -> Result<Tensor> {
+        match self.value_dim {
+            Some(width) if width < rows.dim(D::Minus1)? => rows.narrow(D::Minus1, 0, width),
+            _ => Ok(rows),
+        }
+    }
+
+    // the value cache as fattn reads it: narrower rows on the padded ones' strides, which quantized rows cannot give
+    #[cfg(all(feature = "cuda", target_family = "unix"))]
+    fn fattn_value_cache(&self, value_cache: &Tensor) -> Result<Option<Tensor>> {
+        if self.value_dim.is_some() && kv_quant::is_quant_cache(value_cache.dtype()) {
+            return Ok(None);
+        }
+        self.unpadded_values(value_cache.clone()).map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_kv_cache(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        scales: CacheScales<'_>,
+        block_tables: &Tensor,
+        cu_kv: &Tensor,
+        num_tokens: usize,
+        head_dim: usize,
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let (k, v) = gather_kv_cache_for_layout(
+            key_cache,
+            value_cache,
+            scales,
+            block_tables,
+            cu_kv,
+            num_tokens,
+            head_dim,
+            dtype,
+        )?;
+        let v = self.unpadded_values(v)?.contiguous()?;
+        Ok((k, v))
     }
 
     /// A sliding window that spares each sequence's prompt (Unlimited-OCR's decode window).
@@ -1466,6 +1527,7 @@ impl PagedAttention {
             has_custom_mask: tensors.attention_mask.is_custom(),
             causality_known,
             head_size: ctx.dims.head_size,
+            value_size: self.value_dim.unwrap_or(ctx.dims.head_size),
             has_softcap: ctx.sdpa_params.softcap.is_some(),
             has_sliding_window: ctx.sdpa_params.sliding_window.is_some(),
             query_layout_is_dense,
@@ -1565,7 +1627,7 @@ impl PagedAttention {
 
         let key_cache_ref = key_cache.as_ref().unwrap();
         let scales = self.cache_scales(key_cache_ref);
-        let (k_gathered, v_gathered) = gather_kv_cache_for_layout(
+        let (k_gathered, v_gathered) = self.gather_kv_cache(
             key_cache_ref,
             value_cache.as_ref().unwrap(),
             scales,
@@ -1771,7 +1833,7 @@ impl PagedAttention {
             &v_gathered,
             &kv_lens,
             ctx.dims.key_value_heads,
-            ctx.dims.head_size,
+            v_gathered.dim(D::Minus1)?,
             device,
         )?;
         // `simple_full_causal` dropped the mask for the flash branch above; with no flash params the eager kernels
@@ -2117,7 +2179,7 @@ impl PagedAttention {
                 q_heads: ctx.dims.attention_heads,
                 kv_heads: ctx.dims.key_value_heads,
                 k_head_dim: ctx.dims.head_size,
-                v_head_dim: ctx.dims.head_size,
+                v_head_dim: self.value_dim.unwrap_or(ctx.dims.head_size),
             },
             has_alibi: ctx.alibi_slopes.is_some(),
             has_sliding_window: ctx.sdpa_params.sliding_window.is_some(),
@@ -2195,7 +2257,7 @@ impl PagedAttention {
         let num_kv_tokens = checked_sequence_token_count(&kv_lens)?;
         let cu_kv = cumulative_seqlens_from_lengths(&kv_lens, query.device())?;
         let scales = self.cache_scales(key_cache);
-        let (k_gathered, v_gathered) = gather_kv_cache_for_layout(
+        let (k_gathered, v_gathered) = self.gather_kv_cache(
             key_cache,
             value_cache,
             scales,
@@ -2258,7 +2320,7 @@ impl PagedAttention {
             &v_gathered,
             &kv_lens,
             ctx.dims.key_value_heads,
-            ctx.dims.head_size,
+            v_gathered.dim(D::Minus1)?,
             query.device(),
         )?;
         let max_kv = kv_lens.iter().copied().max().unwrap_or(0);
@@ -2420,9 +2482,12 @@ impl PagedAttention {
             Some((k, v, table)) => (k, v, table),
             None => (key_cache, value_cache, block_tables),
         };
+        let Some(value_cache) = self.fattn_value_cache(value_cache)? else {
+            return Ok(None);
+        };
         let kv = PagedKv {
             k_cache: key_cache,
-            v_cache: value_cache,
+            v_cache: &value_cache,
             block_table: block_tables,
             seq_lens: &seq_lens,
             full_lens: ctx.chunk_full_lens(&query.device().location())?,
@@ -2446,7 +2511,7 @@ impl PagedAttention {
             kv_bits: None,
             ..Default::default()
         };
-        let Some(opts) = with_quant_bits(opts, key_cache, value_cache, d) else {
+        let Some(opts) = with_quant_bits(opts, key_cache, &value_cache, d) else {
             return Ok(None);
         };
         let q = rotate_for_quant(&query.transpose(1, 2)?, &opts, kv_quant::k_rotation)?;
@@ -2474,8 +2539,12 @@ impl PagedAttention {
             if !inference_fattn::supported_paged_varlen(&q, &q_seqs, &kv, &opts)? {
                 return Ok(None);
             }
-            inference_fattn::flash_attn_paged_varlen(&q, &q_seqs, &kv, &opts)?
-                .reshape((b, s, h, d))?
+            inference_fattn::flash_attn_paged_varlen(&q, &q_seqs, &kv, &opts)?.reshape((
+                b,
+                s,
+                h,
+                (),
+            ))?
         };
         rotate_for_quant(&out, &opts, kv_quant::v_rotation)?
             .transpose(1, 2)
@@ -2527,9 +2596,12 @@ impl PagedAttention {
             Some((tables, lens)) => (tables, lens),
             None => (block_table, seq_lens),
         };
+        let Some(value_cache) = self.fattn_value_cache(value_cache)? else {
+            return Ok(None);
+        };
         let kv = PagedKv {
             k_cache: key_cache,
-            v_cache: value_cache,
+            v_cache: &value_cache,
             block_table,
             seq_lens,
             full_lens: ctx.chunk_full_lens(dev)?,
@@ -2552,12 +2624,8 @@ impl PagedAttention {
             kv_bits: None,
             ..Default::default()
         };
-        let Some(opts) = with_quant_bits(
-            opts,
-            key_cache,
-            value_cache,
-            query.dim(inference_tensor::D::Minus1)?,
-        ) else {
+        let Some(opts) = with_quant_bits(opts, key_cache, &value_cache, query.dim(D::Minus1)?)
+        else {
             return Ok(None);
         };
         let (n, h, d) = query.dims3()?;
@@ -2572,7 +2640,7 @@ impl PagedAttention {
             &opts,
             kv_quant::v_rotation,
         )?
-        .reshape((n, h, d))
+        .reshape((n, h, ()))
         .map(Some)
     }
 
@@ -2751,14 +2819,20 @@ impl PagedAttention {
             &mut value_cache,
             write_cache,
         )? {
-            return Ok(out);
+            return self.unpadded_values(out);
         }
         if let Some(out) =
             self.try_regular_prompt(&ctx, tensors, &mut key_cache, &mut value_cache, write_cache)?
         {
-            return Ok(out);
+            return self.unpadded_values(out);
         }
-        self.run_decode(&ctx, tensors, &mut key_cache, &mut value_cache, write_cache)
+        self.unpadded_values(self.run_decode(
+            &ctx,
+            tensors,
+            &mut key_cache,
+            &mut value_cache,
+            write_cache,
+        )?)
     }
 
     /// Standard paged attention forward: writes key/value to cache, then

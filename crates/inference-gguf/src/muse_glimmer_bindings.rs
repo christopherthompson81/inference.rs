@@ -127,7 +127,10 @@ fn bind_text(inventory: &TensorInventory<'_>, bindings: &mut GgufBindingMap) -> 
     Ok(())
 }
 
-fn bind_vision(inventory: &TensorInventory<'_>, bindings: &mut GgufBindingMap) -> Result<()> {
+pub(super) fn bind_vision(
+    inventory: &TensorInventory<'_>,
+    bindings: &mut GgufBindingMap,
+) -> Result<()> {
     let root = "model.vision_tower";
     let native_patch = format!("{root}.patch_embedder.patch_embedding.weight");
     if inventory.contains(TEMPORAL_PATCH_EMBED_SECOND) {
@@ -180,14 +183,17 @@ fn bind_vision(inventory: &TensorInventory<'_>, bindings: &mut GgufBindingMap) -
     Ok(())
 }
 
-fn bind_projector(inventory: &TensorInventory<'_>, bindings: &mut GgufBindingMap) -> Result<()> {
+pub(super) fn bind_projector(
+    inventory: &TensorInventory<'_>,
+    bindings: &mut GgufBindingMap,
+) -> Result<()> {
     bind_required_linear(inventory, bindings, "model.vision_adapter.fc1", "mm.0")?;
     bind_required_linear(inventory, bindings, "model.vision_adapter.fc2", "mm.1")?;
     bind_required_linear(inventory, bindings, "model.vision_projection", "mm.2")?;
     Ok(())
 }
 
-fn bind_shifted_norm(
+pub(super) fn bind_shifted_norm(
     inventory: &TensorInventory<'_>,
     bindings: &mut GgufBindingMap,
     native: impl Into<String>,

@@ -39,6 +39,13 @@ pub enum VideoFrameSampling {
         max_frames: usize,
         bytes: u64,
     },
+    /// Evenly from the first frame to the last, rounded down, a multiple of `step` of them (HF
+    /// `MuseGlimmerVideoProcessor`).
+    Stepped {
+        fps: f64,
+        step: usize,
+        max_frames: usize,
+    },
 }
 
 impl Default for VideoFrameSampling {
@@ -144,6 +151,15 @@ impl VideoFrameSampling {
                 linspace(0.0, last as f64, count)
                     .map(|i| i.round_ties_even() as usize)
                     .collect()
+            }
+            Self::Stepped {
+                fps,
+                step,
+                max_frames,
+            } => {
+                let count = ((total_frames as f64 * fps / native_fps) as usize).min(max_frames);
+                let count = (count / step * step).max(step).min(total_frames);
+                evenly_spaced_frames(total_frames, count)
             }
         };
         indices.dedup();
@@ -253,9 +269,39 @@ pub fn sample_frame_indices(total_frames: usize, num_frames: usize) -> Vec<usize
         .collect()
 }
 
+/// `torch.linspace(0, total_frames - 1, count).long()`, rounded as its single precision is.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn evenly_spaced_frames(total_frames: usize, count: usize) -> Vec<usize> {
+    let last = total_frames.saturating_sub(1) as f32;
+    let step = last / count.saturating_sub(1).max(1) as f32;
+    let at = |i: usize| match i < count / 2 || count == 1 {
+        true => step * i as f32,
+        false => last - step * (count - 1 - i) as f32,
+    };
+    (0..count).map(|i| at(i) as usize).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stepped_sampling_keeps_both_ends() {
+        let stepped = VideoFrameSampling::Stepped {
+            fps: 2.0,
+            step: 2,
+            max_frames: 600,
+        };
+        assert_eq!(stepped.frame_indices(61, 24.0), [0, 20, 40, 60]);
+        assert_eq!(stepped.frame_indices(30, 24.0), [0, 29]);
+        assert_eq!(stepped.frame_indices(1, 24.0), [0]);
+        assert_eq!(stepped.frame_indices(36_000, 30.0).len(), 600);
+        assert_eq!(evenly_spaced_frames(6, 6), [0, 1, 2, 3, 4, 5]);
+    }
 
     #[test]
     fn fps_sampling_matches_hf_sample_frames() {

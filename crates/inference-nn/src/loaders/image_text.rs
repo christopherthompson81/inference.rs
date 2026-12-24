@@ -11,6 +11,7 @@ use regex::Regex;
 use crate::decoder::ModuleNames;
 use crate::device_map::{AutoDeviceMapParams, DeviceMapper};
 use crate::matformer::MatformerSliceConfig;
+use crate::media_inputs::{preprocessor_config::PreProcessorConfig, video::VideoFrameSampling};
 use crate::model::{MultimodalModel, NormalLoadingMetadata};
 use crate::paged_attention::{AttentionImplementation, ModelConfigLike, ModelConfigMetadata};
 use crate::utils::varbuilder_utils::DeviceForLoadTensor;
@@ -57,6 +58,10 @@ pub trait TextLayerShape {
     /// The feed-forward's quantizable projections, as alternatives of a regex.
     fn mlp_projections(&self) -> &'static str {
         "gate_proj|up_proj|down_proj"
+    }
+    /// Where layers are, from the stack's prefix: the stack's own and an MTP head's.
+    fn layer_paths(&self) -> Vec<&'static str> {
+        vec!["layers"]
     }
     /// Every quantizable module of a layer, as regexes of their names within it.
     fn projections(&self) -> Vec<String> {
@@ -136,6 +141,14 @@ pub trait ImageTextLoader: Send + Sync {
     fn half_split_rope(&self) -> bool {
         true
     }
+    /// What a prompt may hold beside text.
+    fn media(&self, _config: &str) -> Result<Vec<SupportedModality>> {
+        Ok(vec![SupportedModality::Vision])
+    }
+    /// The frames of a video that a prompt takes.
+    fn frame_sampling(&self, _config: &str) -> VideoFrameSampling {
+        VideoFrameSampling::default()
+    }
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
     fn load_model(
         &self,
@@ -147,18 +160,25 @@ pub trait ImageTextLoader: Send + Sync {
     ) -> Result<Box<dyn MultimodalModel + Send + Sync>>;
 }
 
-struct ImageTextPrefixer(Option<&'static str>);
+struct ImageTextPrefixer {
+    image: Option<&'static str>,
+    hears: bool,
+}
 
 impl MultimodalPromptPrefixer for ImageTextPrefixer {
     fn prefix_image(&self, image_indices: Vec<usize>, prompt: &str) -> String {
-        match self.0 {
+        match self.image {
             Some(image) => format!("{image}\n").repeat(image_indices.len()) + prompt,
             None => prompt.to_string(),
         }
     }
 
     fn placed_image(&self) -> Option<&'static str> {
-        self.0
+        self.image
+    }
+
+    fn hears_video(&self) -> bool {
+        self.hears
     }
 }
 
@@ -200,9 +220,19 @@ impl<T: ImageTextLoader> MultimodalModelLoader for T {
         true
     }
 
-    fn modalities(&self, _config: &str) -> Result<Modalities> {
+    fn video_frame_sampling(
+        &self,
+        config: &str,
+        _processor: &PreProcessorConfig,
+    ) -> VideoFrameSampling {
+        self.frame_sampling(config)
+    }
+
+    fn modalities(&self, config: &str) -> Result<Modalities> {
+        let mut input = vec![SupportedModality::Text];
+        input.extend(self.media(config)?);
         Ok(Modalities {
-            input: vec![SupportedModality::Text, SupportedModality::Vision],
+            input,
             output: vec![SupportedModality::Text],
         })
     }
@@ -223,8 +253,12 @@ impl<T: ImageTextLoader> MultimodalModelLoader for T {
         self.bos_eos(config)
     }
 
-    fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
-        Arc::new(ImageTextPrefixer(self.image_text()))
+    fn prefixer(&self, config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
+        let media = self.media(config).unwrap_or_default();
+        Arc::new(ImageTextPrefixer {
+            image: self.image_text(),
+            hears: media.contains(&SupportedModality::Audio),
+        })
     }
 
     fn get_device_for_tensor(
@@ -253,8 +287,13 @@ impl<T: ImageTextLoader> IsqModelLoader for T {
         let layout = self.layout(config)?;
         let text = regex::escape(layout.text);
         let mut weights = vec![format!("^{}$", regex::escape(&layout.head()))];
-        let modules = layout.layer.projections().into_iter();
-        weights.extend(modules.map(|name| format!(r"^{text}\.layers\.(\d+)\.{name}\.weight$")));
+        let modules = layout.layer.projections();
+        for layers in layout.layer.layer_paths() {
+            let layers = regex::escape(layers);
+            weights.extend(
+                (modules.iter()).map(|name| format!(r"^{text}\.{layers}\.(\d+)\.{name}\.weight$")),
+            );
+        }
         isq_regexes(&weights)
     }
 

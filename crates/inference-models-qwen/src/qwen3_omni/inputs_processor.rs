@@ -4,12 +4,16 @@ use inference_tensor::Device;
 use inference_vision::PilFilter;
 
 use crate::media_inputs::image_prompt::PixelDefaults;
-use crate::omni::{
-    OmniClip,
-    inputs::{Interleave, OmniInputsProcessor, OmniSpec, PatchShape},
-};
+use crate::omni::{IMAGE_PIXELS, SAMPLE_RATE, video_pixels};
 use crate::qwen3_asr::{
     audio::audio_token_count, config::AudioConfig, inputs_processor::log_mel_chunks,
+};
+use crate::vision::omni::{
+    OmniClip,
+    inputs::{
+        Interleave, MediaPositions, OmniInputsProcessor, OmniPixels, OmniSpec, PatchShape,
+        VideoPrompt,
+    },
 };
 
 use super::{Config, MODEL};
@@ -47,13 +51,21 @@ pub fn inputs_processor(config: &Config, max_edge: Option<u32>) -> OmniInputsPro
                 merge: vision.spatial_merge_size,
                 temporal: vision.temporal_patch_size,
             },
-            pixels: PixelDefaults {
-                mean: [0.5; 3],
-                std: [0.5; 3],
-                filter: PilFilter::Bicubic,
+            pixels: OmniPixels::Preprocessor {
+                defaults: PixelDefaults {
+                    mean: [0.5; 3],
+                    std: [0.5; 3],
+                    filter: PilFilter::Bicubic,
+                },
+                limits: IMAGE_PIXELS,
+                video: video_pixels(vision.patch_size * vision.spatial_merge_size),
             },
-            grid_step: grid_seconds * thinker.position_id_per_seconds,
-            interleave: Interleave::Tokens,
+            positions: MediaPositions::Planes {
+                grid_step: grid_seconds * thinker.position_id_per_seconds,
+            },
+            video: VideoPrompt::Run(Interleave::Tokens),
+            brackets: None,
+            sample_rate: SAMPLE_RATE,
             clip: Box::new(move |samples| clip(&audio, samples)),
         },
         max_edge,

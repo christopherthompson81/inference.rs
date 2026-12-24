@@ -2281,6 +2281,7 @@ mod tests {
             chat_template_json_filename: None,
             companion_config: None,
             alignment_tokenizer: None,
+            audio_codec_config: None,
             prompt_encoder: None,
         }
     }

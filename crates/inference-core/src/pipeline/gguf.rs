@@ -142,6 +142,7 @@ const PROJECTOR_REQUIRED_ARCHITECTURES: &[&str] = &[
     "gemma4",
     "llama4",
     "muse-glimmer",
+    "muse-spark",
     "qwen2vl",
     "qwen3vl",
     "qwen3vlmoe",
@@ -2023,6 +2024,7 @@ impl GGUFLoader {
             chat_template_json_filename: paths.get_chat_template_explicit().clone(),
             companion_config: None,
             alignment_tokenizer: None,
+            audio_codec_config: None,
             prompt_encoder: None,
         }))
     }

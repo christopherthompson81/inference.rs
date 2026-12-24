@@ -3815,7 +3815,7 @@ fn fp8_checkpoint_linears_match_the_cpu(
         activation_scheme: None,
         fmt: None,
         modules_to_not_convert: Vec::new(),
-        mxfp4_experts: false,
+        mxfp4_experts: None,
     });
     let layer = |device: &Device| {
         let vb = ShardedSafeTensors::wrap(tensors.clone(), DType::F32, device.clone()).pp("layer");

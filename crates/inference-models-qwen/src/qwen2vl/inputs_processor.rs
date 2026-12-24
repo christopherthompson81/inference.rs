@@ -34,8 +34,6 @@ use crate::vision::multimodal_layout::MropePositionSource;
 
 use super::Qwen2VLVisionSpecificArgs;
 
-const MAX_MEDIA_ASPECT_RATIO: f64 = 200.0;
-
 pub const VISION_START: &str = "<|vision_start|>";
 pub const VISION_END: &str = "<|vision_end|>";
 pub const IMAGE_PAD: &str = "<|image_pad|>";
@@ -126,38 +124,6 @@ pub(crate) fn expand_media_placeholders(
         *text = replace_first_occurrence(text, pad, &placeholder.repeat(repetition));
     }
     *text = text.replace(placeholder, pad);
-    Ok(())
-}
-
-pub(crate) fn validate_qwen_media_dimensions(
-    images: &[DynamicImage],
-    resize_factor: Option<usize>,
-) -> Result<()> {
-    for image in images {
-        let (width, height) = image.dimensions();
-        if width == 0 || height == 0 {
-            return Err(InputsProcessorValidationError(
-                "Qwen media dimensions must be nonzero".to_string(),
-            )
-            .into());
-        }
-        let Some(factor) = resize_factor else {
-            continue;
-        };
-        if (height as usize) < factor || (width as usize) < factor {
-            return Err(InputsProcessorValidationError(format!(
-                "Qwen media height {height} or width {width} must be at least {factor}"
-            ))
-            .into());
-        }
-        let aspect_ratio = f64::from(height.max(width)) / f64::from(height.min(width));
-        if aspect_ratio > MAX_MEDIA_ASPECT_RATIO {
-            return Err(InputsProcessorValidationError(format!(
-                "Qwen media absolute aspect ratio must be smaller than {MAX_MEDIA_ASPECT_RATIO}, got {aspect_ratio:.2}"
-            ))
-            .into());
-        }
-    }
     Ok(())
 }
 
@@ -658,6 +624,7 @@ impl ImagePreProcessor for Qwen2VLImageProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_inputs::vision_common::validate_media_dimensions;
     use inference_tensor::DType;
 
     #[test]
@@ -782,18 +749,18 @@ mod tests {
     #[test]
     fn invalid_media_dimensions_are_validation_errors() {
         let too_small = DynamicImage::new_rgb8(14, 28);
-        let error = validate_qwen_media_dimensions(&[too_small], Some(28)).unwrap_err();
+        let error = validate_media_dimensions(&[too_small], Some(28)).unwrap_err();
         assert!(error.is::<InputsProcessorValidationError>());
 
         let extreme = DynamicImage::new_rgb8(201, 1);
-        let error = validate_qwen_media_dimensions(&[extreme], Some(1)).unwrap_err();
+        let error = validate_media_dimensions(&[extreme], Some(1)).unwrap_err();
         assert!(error.is::<InputsProcessorValidationError>());
 
         let frames = [
             DynamicImage::new_rgb8(28, 28),
             DynamicImage::new_rgb8(14, 28),
         ];
-        let error = validate_qwen_media_dimensions(&frames, Some(28)).unwrap_err();
+        let error = validate_media_dimensions(&frames, Some(28)).unwrap_err();
         assert!(error.is::<InputsProcessorValidationError>());
     }
 

@@ -173,6 +173,7 @@ impl DeviceMappedModelLoader for Qwen3MoELoader {
 
         Ok(Box::new(crate::paged_attention::WindowedModelConfig {
             windowed: None,
+            windowed_tail: false,
             base,
             layer_windows,
             prefix_features: None,

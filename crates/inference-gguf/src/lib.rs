@@ -38,6 +38,7 @@ mod llama4_bindings;
 #[cfg(any(test, feature = "models-gemma"))]
 pub mod meralion2_bindings;
 pub mod metadata;
+pub mod mimo_v2_mm_bindings;
 pub mod minicpm_v_bindings;
 pub mod minimax_m3_vision_bindings;
 mod mistral3_bindings;
@@ -47,6 +48,7 @@ mod multimodal_binding_utils;
 pub mod multimodal_bindings;
 pub mod multimodal_vision_registry;
 pub mod muse_glimmer_bindings;
+pub mod muse_spark_bindings;
 mod nemotron_h_bindings;
 pub mod nemotron_omni_bindings;
 pub mod nemotron_transcribe_bindings;

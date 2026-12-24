@@ -212,9 +212,9 @@ fn validate_quant(
             .unwrap_or(device);
         let head_dim = model_config.k_head_dim_for_layer(layer_idx);
         if layer_device.is_vulkan() || layer_device.is_cpu() {
-            if head_dim != model_config.v_head_dim_for_layer(layer_idx) {
+            if head_dim < model_config.v_head_dim_for_layer(layer_idx) {
                 return Err(format!(
-                    "a quantized KV cache needs equal K and V head dims; layer {layer_idx} differs"
+                    "a quantized KV cache needs V head dims no wider than K's; layer {layer_idx} differs"
                 ));
             }
         } else {
@@ -284,10 +284,10 @@ fn validate_cuda_quant_layer(
     let layout = model_config.kv_cache_layout_for_layer(layer_idx);
     if !matches!(layout, KvCacheLayout::FlashInferHnd)
         || model_config.k_head_dim_for_layer(layer_idx)
-            != model_config.v_head_dim_for_layer(layer_idx)
+            < model_config.v_head_dim_for_layer(layer_idx)
     {
         return Err(format!(
-            "a quantized KV cache needs equal K and V head dims in the HND cache layout; layer {layer_idx} uses {layout:?}"
+            "a quantized KV cache needs V head dims no wider than K's in the HND cache layout; layer {layer_idx} uses {layout:?}"
         ));
     }
     Ok(())
@@ -968,7 +968,9 @@ impl CacheEngine {
     ) -> (usize, usize, usize) {
         (
             model_config.num_kv_heads_for_layer(layer_idx),
-            model_config.v_head_dim_for_layer(layer_idx),
+            // narrower values sit in rows as wide as the keys', which every kernel reads
+            (model_config.v_head_dim_for_layer(layer_idx))
+                .max(model_config.k_head_dim_for_layer(layer_idx)),
             block_size,
         )
     }

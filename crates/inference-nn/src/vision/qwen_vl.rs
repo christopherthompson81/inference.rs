@@ -29,6 +29,7 @@ pub struct TowerShape {
     pub num_heads: usize,
     /// Fewer than `num_heads` for a GQA tower (EXAONE 4.5's), whose fused qkv is `q + 2 * kv` wide.
     pub num_kv_heads: usize,
+    pub head_dim: usize,
     pub patch_size: usize,
     pub temporal_patch_size: usize,
     pub spatial_merge_size: usize,
@@ -46,7 +47,7 @@ pub enum VisionNorm {
 }
 
 impl VisionNorm {
-    fn new(kind: NormKind, dim: usize, vb: ShardedVarBuilder) -> Result<Self> {
+    pub fn new(kind: NormKind, dim: usize, vb: ShardedVarBuilder) -> Result<Self> {
         Ok(match kind {
             NormKind::Layer => Self::Layer(layer_norm(dim, NORM_EPS, vb)?),
             NormKind::Rms => Self::Rms(RmsNorm::new(dim, NORM_EPS, vb)?),
@@ -114,7 +115,7 @@ impl PatchEmbed {
         xs.apply(&self.proj)?.reshape(((), s.hidden_size))
     }
 
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         let weight = self
             .proj
@@ -149,7 +150,7 @@ pub enum MlpKind {
 }
 
 impl VisionMlp {
-    fn new(
+    pub fn new(
         kind: MlpKind,
         dim: usize,
         vb: ShardedVarBuilder,
@@ -180,7 +181,7 @@ impl VisionMlp {
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+    pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let xs = xs.unsqueeze(0)?;
         match self {
             Self::Plain { fc1, fc2, act } => fc2.forward(&act.forward(&fc1.forward(&xs)?)?)?,
@@ -198,7 +199,7 @@ impl VisionMlp {
         .squeeze(0)
     }
 
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         match self {
             Self::Plain { fc1, fc2, .. } => {
@@ -426,10 +427,35 @@ impl PatchMerger {
         vb: ShardedVarBuilder,
     ) -> Result<Self> {
         let hidden_size = context_dim * spatial_merge_size.pow(2);
-        let mlp0 = layers::linear(hidden_size, hidden_size, vb.pp("mlp.0"))?;
-        let mlp2 = layers::linear(hidden_size, dim, vb.pp("mlp.2"))?;
+        let ln_q = |vb| VisionNorm::new(norm, context_dim, vb);
+        Self::with_linear(ln_q, [dim, hidden_size], vb, layers::linear)
+    }
+
+    /// Of a layer norm and linear layers without biases.
+    pub fn without_bias(
+        dim: usize,
+        context_dim: usize,
+        spatial_merge_size: usize,
+        vb: ShardedVarBuilder,
+    ) -> Result<Self> {
+        let hidden_size = context_dim * spatial_merge_size.pow(2);
+        let ln_q = |vb: ShardedVarBuilder| {
+            let weight = vb.get(context_dim, "weight")?;
+            Ok(VisionNorm::Layer(LayerNorm::new_no_bias(weight, NORM_EPS)))
+        };
+        Self::with_linear(ln_q, [dim, hidden_size], vb, layers::linear_no_bias)
+    }
+
+    fn with_linear(
+        ln_q: impl FnOnce(ShardedVarBuilder) -> Result<VisionNorm>,
+        [dim, hidden_size]: [usize; 2],
+        vb: ShardedVarBuilder,
+        linear: fn(usize, usize, ShardedVarBuilder) -> Result<Linear>,
+    ) -> Result<Self> {
+        let mlp0 = linear(hidden_size, hidden_size, vb.pp("mlp.0"))?;
+        let mlp2 = linear(hidden_size, dim, vb.pp("mlp.2"))?;
         Ok(Self {
-            ln_q: VisionNorm::new(norm, context_dim, vb.pp("ln_q"))?,
+            ln_q: ln_q(vb.pp("ln_q"))?,
             mlp0,
             mlp2,
             hidden_size,
@@ -468,7 +494,7 @@ pub struct VisionRotaryEmbedding {
 
 impl VisionRotaryEmbedding {
     pub fn new(shape: TowerShape, device: &Device) -> Result<Self> {
-        let dim = shape.hidden_size / shape.num_heads / 2;
+        let dim = shape.head_dim / 2;
         let inv_freq = (0..dim)
             .step_by(2)
             .map(|i| 1f32 / ROPE_THETA.powf(i as f32 / dim as f32))

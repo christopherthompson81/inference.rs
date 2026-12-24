@@ -9,12 +9,13 @@ use std::{
     sync::Arc,
 };
 
-use image::RgbImage;
+use image::{DynamicImage, GenericImageView, RgbImage};
 use inference_tensor::{Device, Result, Tensor};
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
 use crate::gdn::RecurrentBatchKind;
+use crate::media_inputs::processor::InputsProcessorValidationError;
 use crate::media_inputs::{
     media::find_image_placeholder_ranges,
     preprocessor_config::PreProcessorConfig,
@@ -43,6 +44,41 @@ pub fn format_hms_timestamp(secs: f64) -> String {
     let m = (total_s / 60) % 60;
     let h = total_s / 3600;
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+const MAX_MEDIA_ASPECT_RATIO: f64 = 200.0;
+
+/// Refuses images without pixels, longer than the patch grid allows, or smaller than `resize_factor`.
+pub fn validate_media_dimensions(
+    images: &[DynamicImage],
+    resize_factor: Option<usize>,
+) -> anyhow::Result<()> {
+    for image in images {
+        let (width, height) = image.dimensions();
+        if width == 0 || height == 0 {
+            return Err(InputsProcessorValidationError(
+                "media dimensions must be nonzero".to_string(),
+            )
+            .into());
+        }
+        let Some(factor) = resize_factor else {
+            continue;
+        };
+        if (height as usize) < factor || (width as usize) < factor {
+            return Err(InputsProcessorValidationError(format!(
+                "media height {height} or width {width} must be at least {factor}"
+            ))
+            .into());
+        }
+        let aspect_ratio = f64::from(height.max(width)) / f64::from(height.min(width));
+        if aspect_ratio > MAX_MEDIA_ASPECT_RATIO {
+            return Err(InputsProcessorValidationError(format!(
+                "media absolute aspect ratio must be smaller than {MAX_MEDIA_ASPECT_RATIO}, got {aspect_ratio:.2}"
+            ))
+            .into());
+        }
+    }
+    Ok(())
 }
 
 pub fn normalize_rgb_chw(frame: &RgbImage, mean: [f64; 3], std: [f64; 3]) -> Vec<f32> {

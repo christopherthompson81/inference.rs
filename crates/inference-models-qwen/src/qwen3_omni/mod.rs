@@ -10,10 +10,11 @@ use inference_tensor::{Device, Result, Tensor};
 use crate::{
     decoder::CausalLm,
     model::NormalLoadingMetadata,
-    omni::{LM_HEAD, OmniClip, OmniThinker, OmniTowers, TEXT, VISION_TOWER, inputs::OmniTokens},
+    omni::{LM_HEAD, TEXT, VISION_TOWER},
     paged_attention::AttentionImplementation,
     qwen3_asr::{audio::AudioEncoder, config::Layout as AudioLayout},
     utils::unvarbuilder::UnVarBuilder,
+    vision::omni::{OmniClip, OmniModel, OmniNames, OmniTowers, inputs::OmniTokens},
     vision::qwen3_vl::Qwen3VLVisionModel,
 };
 use config::ThinkerConfig;
@@ -53,8 +54,7 @@ impl ThinkerConfig {
             image: self.image_token_id,
             video: self.video_token_id,
             audio: self.audio_token_id,
-            audio_start: self.audio_start_token_id,
-            audio_end: self.audio_end_token_id,
+            sound_ends: Some([self.audio_start_token_id, self.audio_end_token_id]),
         }
     }
 }
@@ -65,7 +65,7 @@ pub fn thinker(
     is_gptx: bool,
     normal_loading_metadata: NormalLoadingMetadata,
     attention_mechanism: AttentionImplementation,
-) -> Result<OmniThinker> {
+) -> Result<OmniModel> {
     let thinker = &cfg.thinker_config;
     let device = normal_loading_metadata.real_device.clone();
     let tower_vb = vb
@@ -94,8 +94,11 @@ pub fn thinker(
         normal_loading_metadata,
         attention_mechanism,
     )?;
-    Ok(OmniThinker::new(
-        MODEL,
+    Ok(OmniModel::new(
+        OmniNames {
+            model: MODEL,
+            text: TEXT,
+        },
         thinker.tokens(),
         text,
         Box::new(towers),

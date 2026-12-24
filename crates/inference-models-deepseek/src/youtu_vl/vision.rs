@@ -213,6 +213,7 @@ impl YoutuVisionModel {
             hidden_size: cfg.hidden_size,
             num_heads: cfg.num_attention_heads,
             num_kv_heads: cfg.num_attention_heads,
+            head_dim: cfg.hidden_size / cfg.num_attention_heads,
             patch_size: cfg.patch_size,
             temporal_patch_size: 1,
             spatial_merge_size: MERGE,

@@ -5,7 +5,7 @@ use std::{cmp::Ordering, sync::Arc};
 
 use crate::QuantMethod;
 use inference_tensor::nn::Linear;
-use inference_tensor::{DType, Result as CandleResult, Tensor};
+use inference_tensor::{DType, Device, Result as CandleResult, Tensor};
 
 const FP8_BITS: u64 = 8;
 const NVFP4_BITS: u64 = 4;
@@ -256,6 +256,11 @@ impl Mxfp4TensorNames {
     pub const NATIVE: Self = Self {
         codes: "weight",
         scale: "scale",
+    };
+    /// MiMo V2.6's.
+    pub const SCALED_WEIGHT: Self = Self {
+        codes: "weight",
+        scale: "weight_scale",
     };
 }
 
@@ -769,13 +774,11 @@ pub(crate) fn checkpoint_linear_b(
     }
     let scale_name = match resolve_scale_name(&vb, spec.scale_names.weight, "weight")? {
         Some(name) => name,
-        None if matches!(
-            config,
-            crate::QuantizedConfig::Fp8 {
-                modules_to_not_convert,
-                ..
-            } if modules_to_not_convert.is_empty()
-        ) =>
+        // a list of excluded modules may leave some out (MiMo V2's omits the output head)
+        None if matches!(config, crate::QuantizedConfig::Fp8 { .. })
+            && vb
+                .stored_dtype("weight")
+                .is_some_and(|dtype| dtype.bitsize() > CODE_BITS) =>
         {
             return unquantized_linear_b(in_dim, out_dim, bias, hints, vb);
         }
@@ -799,9 +802,6 @@ pub(crate) fn checkpoint_linear_b(
         hints,
         fused_partitions,
     )?;
-    // Vulkan reads the E4M3 bytes with 16-bit-or-wider activations whatever the checkpoint's activation scheme
-    let vulkan_native = vb.device().is_vulkan()
-        && Fp8Storage::for_device(vb.device(), in_dim) == Fp8Storage::Native;
     let weight = vb.get_with_hints_dtype((out_dim, in_dim), "weight", hints, DType::F8E4M3)?;
     let weight_scale = vb.get_with_hints_dtype(scale_shape, scale_name, scale_hints, DType::F32)?;
     let weight_shape: [usize; 2] = weight.dims2().map(|(rows, cols)| [rows, cols])?;
@@ -841,6 +841,37 @@ pub(crate) fn checkpoint_linear_b(
             DType::F16 | DType::BF16 | DType::F32 => vb.dtype(),
             _ => DType::BF16,
         });
+    fp8_layer(Fp8Weights {
+        spec,
+        weight,
+        weight_scale,
+        activation_scale,
+        bias,
+        dequant_dtype,
+    })
+}
+
+struct Fp8Weights {
+    spec: Fp8LinearSpec,
+    weight: Tensor,
+    weight_scale: Tensor,
+    activation_scale: Option<Tensor>,
+    bias: Option<Tensor>,
+    dequant_dtype: DType,
+}
+
+fn fp8_layer(weights: Fp8Weights) -> CandleResult<Arc<dyn crate::QuantMethod>> {
+    let Fp8Weights {
+        spec,
+        weight,
+        weight_scale,
+        activation_scale,
+        bias,
+        dequant_dtype,
+    } = weights;
+    // Vulkan reads the E4M3 bytes with 16-bit-or-wider activations whatever the checkpoint's activation scheme
+    let vulkan_native = weight.device().is_vulkan()
+        && Fp8Storage::for_device(weight.device(), weight.dim(1)?) == Fp8Storage::Native;
     let layer: Arc<dyn crate::QuantMethod> = match spec.activation {
         Fp8ActivationMode::DynamicBlock(_) if vulkan_native => {
             crate::fp8_w8a16_linear(weight, weight_scale, spec.weight_scale, bias, dequant_dtype)?
@@ -876,6 +907,121 @@ pub(crate) fn checkpoint_linear_b(
         }
     };
     Ok(layer)
+}
+
+/// The rows of a fused FP8 projection as a run over several ranks saved it: each rank's share of every part in turn, and
+/// the scales of each rank's blocks after the last one's.
+pub(crate) struct RankedRows {
+    spec: Fp8LinearSpec,
+    block: [usize; 2],
+    weight: Tensor,
+    scale: Tensor,
+    // a rank's rows of each part
+    shares: Vec<usize>,
+    ranks: usize,
+}
+
+impl RankedRows {
+    pub(crate) fn load(
+        in_dim: usize,
+        fusion: &crate::RankedFusion<'_>,
+        config: &crate::QuantizedConfig,
+        vb: &crate::ShardedVarBuilder,
+    ) -> CandleResult<Option<Self>> {
+        let Some(spec) = config.resolve_fp8(&vb.prefix())? else {
+            return Ok(None);
+        };
+        let Fp8WeightScaleLayout::Block(block) = spec.weight_scale else {
+            return Ok(None);
+        };
+        let Some(scale_name) = resolve_scale_name(vb, spec.scale_names.weight, "weight")? else {
+            return Ok(None);
+        };
+        let ranks = fusion.ranks;
+        if fusion.parts.iter().any(|(_, rows)| rows % ranks != 0) {
+            inference_tensor::bail!(
+                "the parts of `{}` do not divide over {ranks} ranks",
+                vb.prefix()
+            );
+        }
+        let shares: Vec<_> = fusion.parts.iter().map(|(_, rows)| rows / ranks).collect();
+        let rank_rows: usize = shares.iter().sum();
+        let scales = [
+            ranks * rank_rows.div_ceil(block[0]),
+            in_dim.div_ceil(block[1]),
+        ];
+        // assembled on the host: each part goes to its device once
+        let vb = vb.clone().set_device(Device::Cpu);
+        let hints = crate::Shard::default();
+        let shape = (ranks * rank_rows, in_dim);
+        Ok(Some(Self {
+            spec,
+            block,
+            weight: vb.get_with_hints_dtype(shape, "weight", hints, DType::F8E4M3)?,
+            scale: vb.get_with_hints_dtype(&scales, scale_name, hints, DType::F32)?,
+            shares,
+            ranks,
+        }))
+    }
+
+    /// One part as a layer: its FP8 blocks where every rank's share is whole blocks, else its rows dequantized.
+    pub(crate) fn part(
+        &self,
+        part: usize,
+        device: &Device,
+        dtype: DType,
+    ) -> CandleResult<Arc<dyn crate::QuantMethod>> {
+        let dtype = match dtype {
+            DType::F16 | DType::BF16 | DType::F32 => dtype,
+            _ => DType::BF16,
+        };
+        let rank_rows: usize = self.shares.iter().sum();
+        let rank_blocks = rank_rows.div_ceil(self.block[0]);
+        let start: usize = self.shares[..part].iter().sum();
+        let rows = self.shares[part];
+        let over_ranks = |share: &dyn Fn(usize) -> CandleResult<Tensor>| {
+            Tensor::cat(
+                &(0..self.ranks)
+                    .map(share)
+                    .collect::<CandleResult<Vec<_>>>()?,
+                0,
+            )
+        };
+        if start.is_multiple_of(self.block[0]) && rows.is_multiple_of(self.block[0]) {
+            let weight = over_ranks(&|rank| self.weight.narrow(0, rank * rank_rows + start, rows))?;
+            let weight_scale = over_ranks(&|rank| {
+                let first = rank * rank_blocks + start / self.block[0];
+                self.scale.narrow(0, first, rows / self.block[0])
+            })?;
+            return fp8_layer(Fp8Weights {
+                spec: self.spec,
+                weight: weight.to_device(device)?,
+                weight_scale: weight_scale.to_device(device)?,
+                activation_scale: None,
+                bias: None,
+                dequant_dtype: dtype,
+            });
+        }
+        let weight = over_ranks(&|rank| {
+            crate::blockwise_fp8::ops::fp8_blockwise_dequantize(
+                &self
+                    .weight
+                    .narrow(0, rank * rank_rows, rank_rows)?
+                    .contiguous()?
+                    .copy()?,
+                &self
+                    .scale
+                    .narrow(0, rank * rank_blocks, rank_blocks)?
+                    .copy()?,
+                self.block.to_vec(),
+                dtype,
+            )?
+            .narrow(0, start, rows)
+        })?;
+        Ok(Arc::new(crate::UnquantLinear::new(
+            crate::QuantMethodConfig::Unquantized(Linear::new(weight.to_device(device)?, None)),
+        )?))
+    }
 }
 
 // the W8A16 GEMVs (CUDA's, Vulkan's) read 16 weight bytes a lane a step
@@ -2669,37 +2815,33 @@ mod tests {
     }
 
     #[test]
-    fn native_missing_scale_falls_back_only_without_an_exclusion_policy() -> CandleResult<()> {
+    fn native_missing_scale_falls_back_only_for_a_plain_weight() -> CandleResult<()> {
         let device = inference_tensor::Device::Cpu;
-        let vb = crate::ShardedSafeTensors::wrap(
-            HashMap::from([(
-                "layer.weight".to_string(),
-                Tensor::ones((2, 2), DType::F32, &device)?,
-            )]),
-            DType::F32,
-            device,
-        )
-        .pp("layer");
         let permissive = crate::QuantizedConfig::Fp8 {
             weight_block_size: None,
             activation_scheme: None,
             fmt: None,
             modules_to_not_convert: Vec::new(),
-            mxfp4_experts: false,
+            mxfp4_experts: None,
         };
-        let layer = checkpoint_linear_b(2, 2, &permissive, false, Default::default(), vb.clone())?;
-        assert_eq!(layer.dequantize_w()?.dtype(), DType::F32);
-
         let explicit = crate::QuantizedConfig::Fp8 {
             weight_block_size: None,
             activation_scheme: None,
             fmt: None,
             modules_to_not_convert: vec!["lm_head".to_string()],
-            mxfp4_experts: false,
+            mxfp4_experts: None,
         };
-        let error = checkpoint_linear_b(2, 2, &explicit, false, Default::default(), vb)
-            .expect_err("a non-excluded native FP8 module must have a scale");
-        assert!(error.to_string().contains("missing FP8 weight scale"));
+        for config in [permissive, explicit] {
+            let load = |dtype| {
+                let weight = Tensor::ones((2, 2), DType::F32, &device)?.to_dtype(dtype)?;
+                let tensors = HashMap::from([("layer.weight".to_string(), weight)]);
+                let vb = crate::ShardedSafeTensors::wrap(tensors, DType::F32, device.clone());
+                checkpoint_linear_b(2, 2, &config, false, Default::default(), vb.pp("layer"))
+            };
+            assert_eq!(load(DType::F32)?.dequantize_w()?.dtype(), DType::F32);
+            let error = load(DType::F8E4M3).expect_err("codes mean nothing without their scale");
+            assert!(error.to_string().contains("missing FP8 weight scale"));
+        }
         Ok(())
     }
 
@@ -2726,7 +2868,7 @@ mod tests {
             activation_scheme: None,
             fmt: None,
             modules_to_not_convert: vec!["layer".to_string()],
-            mxfp4_experts: false,
+            mxfp4_experts: None,
         };
         let error = checkpoint_linear_b(2, 2, &config, false, Default::default(), vb)
             .expect_err("an excluded native module must not retain a scale");

@@ -586,9 +586,12 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
         tie_word_embeddings: cfg.tie_word_embeddings,
         quantization_config: &cfg.quantization_config,
         norm: NormKind::Rms,
+        last_norm_kind: None,
         norm_names: NormNames::PRE,
         module_names,
         embed_scale: cfg.embed_scale,
+        embed_norm: false,
+        gated_residuals: None,
         final_logit_softcap: None,
         mlp: MlpKind::Gated,
         lm_head_bias: false,
@@ -745,6 +748,7 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
             post: None,
         },
         streams: None,
+        gated_residuals: None,
     };
     let shared_norm_vb = names
         .final_norm

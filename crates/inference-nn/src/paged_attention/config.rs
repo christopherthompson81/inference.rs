@@ -369,12 +369,15 @@ impl ModelConfigLike for ModelConfigMetadata {
 }
 
 /// A model's [`ModelConfigMetadata`] with each layer's attention window (`None` attends the whole context), so its
-/// sliding layers can form a group ([`sliding_kv_group`]); layers past `layer_windows` (a draft head's) attend whole.
+/// sliding layers can form a group ([`sliding_kv_group`]); layers past `layer_windows` (a draft head's) keep
+/// their whole context.
 #[derive(Clone)]
 pub struct WindowedModelConfig {
     pub base: ModelConfigMetadata,
     /// The windowed layers' own metadata, where their heads or K/V differ from the others'.
     pub windowed: Option<ModelConfigMetadata>,
+    /// The layers past `layer_windows` have the windowed ones' heads.
+    pub windowed_tail: bool,
     pub layer_windows: Vec<Option<usize>>,
     /// The attention features every layer's prefix prefill runs with (the window filled in per layer), where the model
     /// declares them; without, a prompt's workspace is planned for the gather fallback.
@@ -384,7 +387,12 @@ pub struct WindowedModelConfig {
 impl WindowedModelConfig {
     fn layer(&self, layer_idx: usize) -> &ModelConfigMetadata {
         match &self.windowed {
-            Some(windowed) if self.layer_sliding_window(layer_idx).is_some() => windowed,
+            Some(windowed)
+                if self.layer_sliding_window(layer_idx).is_some()
+                    || self.windowed_tail && layer_idx >= self.layer_windows.len() =>
+            {
+                windowed
+            }
             _ => &self.base,
         }
     }
@@ -850,6 +858,7 @@ mod tests {
         const WINDOW: usize = 4;
         let windowed = |windows: Vec<Option<usize>>, layers: usize| WindowedModelConfig {
             windowed: None,
+            windowed_tail: false,
             base: ModelConfigMetadata {
                 max_seq_len: 64,
                 num_layers: layers,

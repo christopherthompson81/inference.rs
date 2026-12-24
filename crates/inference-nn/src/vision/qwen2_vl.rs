@@ -132,6 +132,7 @@ impl Qwen2VLVisionModel {
             hidden_size: cfg.embed_dim,
             num_heads: cfg.num_heads,
             num_kv_heads: cfg.num_heads,
+            head_dim: cfg.embed_dim / cfg.num_heads,
             patch_size: cfg.patch_size,
             temporal_patch_size: cfg.temporal_patch_size,
             spatial_merge_size: cfg.spatial_merge_size,

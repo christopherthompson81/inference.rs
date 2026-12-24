@@ -121,8 +121,13 @@ pub async fn isq_and_uqff_reload_traces(
     anyhow::ensure!(!files.is_empty(), "no UQFF written");
     for entry in std::fs::read_dir(checkpoint)? {
         let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != WEIGHTS_EXTENSION) {
-            std::fs::copy(&path, uqff_dir.path().join(path.file_name().unwrap()))?;
+        let copy = uqff_dir.path().join(path.file_name().unwrap());
+        // the config the write leaves may say more than the checkpoint's
+        if path.is_file()
+            && !copy.exists()
+            && path.extension().is_none_or(|ext| ext != WEIGHTS_EXTENSION)
+        {
+            std::fs::copy(&path, copy)?;
         }
     }
     let reloaded = builder(uqff_dir.path())

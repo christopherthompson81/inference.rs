@@ -17,6 +17,8 @@ const MESSAGE_START: &str = "<|message|>";
 const MESSAGE_END: &str = "<|eom|>";
 const TURN_END: &str = "<|eot|>";
 const TEXT_END: &str = "<|end_of_text|>";
+/// The recipients that are no tool: the reasoning, updates the user sees while tools run, and the answer.
+const PROSE: [&str; 3] = ["self", "commentary", "user"];
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct AtemToolCall {
@@ -41,7 +43,7 @@ impl ToolFormatParser for AtemParser {
         if text[start + FUNCTION_CALLS_START.len()..].contains(FUNCTION_CALLS_END) {
             return false;
         }
-        !matches!(channel_recipient(text, start), Some("self" | "user"))
+        !channel_recipient(text, start).is_some_and(|recipient| PROSE.contains(&recipient))
     }
 
     fn format(&self) -> super::ToolCallFormat {
@@ -107,7 +109,7 @@ pub(crate) fn parse_atem_response(message: &str) -> Result<AtemResponse> {
 
         match recipient {
             Some("self") => response.reasoning.push_str(body),
-            Some("user") | None => response.content.push_str(body),
+            Some("user" | "commentary") | None => response.content.push_str(body),
             Some(_) => {}
         }
 
@@ -159,7 +161,7 @@ pub(crate) fn parse_atem_tool_calls(message: &str) -> Result<Option<Vec<AtemTool
         };
         let body_end = body_start + body_end_offset;
         let recipient = channel_recipient(message, block_start);
-        if !matches!(recipient, Some("self" | "user")) {
+        if !recipient.is_some_and(|recipient| PROSE.contains(&recipient)) {
             let Some(block_calls) = parse_atem_invocations(&message[body_start..body_end])? else {
                 return Ok(None);
             };
@@ -783,7 +785,7 @@ mod tests {
     #[test]
     fn ignores_atem_markup_inside_reasoning_or_final_content() {
         let markup = "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter></atem:invoke></atem:function_calls>";
-        for recipient in ["self", "user"] {
+        for recipient in PROSE {
             let message = format!(" to={recipient}<|message|>example: {markup}<|eot|>");
             assert!(parse_atem_tool_calls(&message).unwrap().is_none());
             assert!(!AtemParser.could_be_tool_call(&message));

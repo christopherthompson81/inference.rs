@@ -125,6 +125,7 @@ pub fn build_normal_bindings(
         NormalLoaderType::GlmMoeDsa => GLM_DSA_NEXTN_TENSORS,
         NormalLoaderType::Hy3 => HY3_NEXTN_TENSORS,
         NormalLoaderType::Step3p5 => STEP35_NEXTN_TENSORS,
+        NormalLoaderType::MimoV2 => MIMO2_NEXTN_TENSORS,
         _ => &[],
     };
     if !nextn_tensors.is_empty() {
@@ -136,6 +137,12 @@ pub fn build_normal_bindings(
             nextn_tensors,
             &mut bindings,
         )?;
+    }
+    if matches!(loader, NormalLoaderType::MimoV2) {
+        return Ok(bindings
+            .iter()
+            .map(|(name, binding)| (mimo2_name(name, block_count), binding.clone()))
+            .collect());
     }
     let checkpoint_names = match loader {
         NormalLoaderType::Qwen => Some(QWEN1_RENAMES),
@@ -1215,6 +1222,29 @@ const STEP35_NEXTN_TENSORS: &[(&str, &str)] = &[
     ),
 ];
 
+const MIMO2_NEXTN_TENSORS: &[(&str, &str)] = &[
+    ("nextn.eh_proj.weight", "eh_proj.weight"),
+    ("nextn.enorm.weight", "enorm.weight"),
+    ("nextn.hnorm.weight", "hnorm.weight"),
+    ("nextn.shared_head_norm.weight", "final_layernorm.weight"),
+    ("layer_output_norm.weight", "final_layernorm.weight"),
+];
+
+// the checkpoints keep the blocks past the stack apart, under names of their own
+fn mimo2_name(name: &str, block_count: usize) -> String {
+    let block = name
+        .strip_prefix("model.layers.")
+        .and_then(|rest| rest.split_once('.'));
+    match block.and_then(|(block, rest)| Some((block.parse::<usize>().ok()?, rest))) {
+        Some((block, rest)) if block >= block_count => format!(
+            "model.mtp.layers.{}.{}",
+            block - block_count,
+            rest.replace("post_attention_layernorm", "pre_mlp_layernorm")
+        ),
+        _ => name.to_string(),
+    }
+}
+
 fn bind_mtp_layers(
     archive: &GgufArchive,
     loader: &NormalLoaderType,
@@ -1545,6 +1575,7 @@ fn bind_block_tensor(
                     | NormalLoaderType::Minimax01
                     | NormalLoaderType::Jais
                     | NormalLoaderType::Plamo3
+                    | NormalLoaderType::MimoV2
             ) =>
         {
             Some(format!("{p}.self_attn.qkv_proj.{suffix}"))
@@ -1594,6 +1625,9 @@ fn bind_block_tensor(
         "ffn_sub_norm" => Some(format!("{p}.mlp.ffn_sub_norm.{suffix}")),
         "attn_sinks" if matches!(loader, NormalLoaderType::Hy4) => {
             Some(format!("{p}.self_attn.learnable_sink_param"))
+        }
+        "attn_sinks" if matches!(loader, NormalLoaderType::MimoV2) => {
+            Some(format!("{p}.self_attn.attention_sink_bias"))
         }
         "attn_sinks" => Some(format!("{p}.self_attn.sinks")),
         "hc_attn_fn" | "hc_attn_base" | "hc_attn_scale"

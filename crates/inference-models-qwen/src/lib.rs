@@ -68,7 +68,6 @@ inference_nn::json_config!(
     minicpmo::config::MiniCpmOConfig,
     minicpm_v::config::MiniCpmVConfig,
     muse_glimmer::config::Config,
-    muse_spark::config::MuseSparkConfig,
     qwen1::Config,
     qwen2::Config,
     qwen2_5_omni::config::Config,

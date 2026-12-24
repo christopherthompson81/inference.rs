@@ -64,6 +64,17 @@ fn bicubic_weights(input: usize, output: usize) -> Taps {
         .collect()
 }
 
+fn bilinear_weights(input: usize, output: usize) -> Taps {
+    let scale = input as f64 / output as f64;
+    (0..output)
+        .map(|i| {
+            let at = (scale * (i as f64 + 0.5) - 0.5).clamp(0., (input - 1) as f64);
+            let (first, share) = (at.floor() as usize, at.fract());
+            vec![(first, 1. - share), ((first + 1).min(input - 1), share)]
+        })
+        .collect()
+}
+
 /// Planar `[channels][height][width]` floats resampled to `(out_height, out_width)`, width first as PyTorch does.
 pub fn aa_bicubic_resize_planar(
     planes: &[f32],
@@ -97,6 +108,18 @@ pub fn bicubic_resize_planar(
 ) -> Vec<f32> {
     let cols = bicubic_weights(width, out_width);
     let rows = bicubic_weights(height, out_height);
+    resize_planar(planes, channels, (height, width), &rows, &cols)
+}
+
+/// As [`aa_bilinear_resize_planar`] without antialiasing: two taps whatever the scale.
+pub fn bilinear_resize_planar(
+    planes: &[f32],
+    channels: usize,
+    (height, width): (usize, usize),
+    (out_height, out_width): (usize, usize),
+) -> Vec<f32> {
+    let cols = bilinear_weights(width, out_width);
+    let rows = bilinear_weights(height, out_height);
     resize_planar(planes, channels, (height, width), &rows, &cols)
 }
 

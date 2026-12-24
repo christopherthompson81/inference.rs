@@ -5,10 +5,12 @@ use inference_tensor::{Device, Tensor};
 use inference_vision::PilFilter;
 
 use crate::media_inputs::image_prompt::PixelDefaults;
-use crate::omni::{
+use crate::omni::{IMAGE_PIXELS, SAMPLE_RATE, video_pixels};
+use crate::vision::omni::{
     OmniClip,
     inputs::{
-        HOP_LENGTH, Interleave, N_FFT, OmniInputsProcessor, OmniSpec, PatchShape, SAMPLE_RATE,
+        Interleave, MediaPositions, OmniInputsProcessor, OmniPixels, OmniSpec, PatchShape,
+        VideoPrompt,
     },
 };
 
@@ -21,6 +23,8 @@ pub const IMAGE_TOKEN: &str = "<|IMAGE|>";
 pub const VIDEO_TOKEN: &str = "<|VIDEO|>";
 pub const VISION_BOS: &str = "<|vision_bos|>";
 pub const VISION_EOS: &str = "<|vision_eos|>";
+const HOP_LENGTH: usize = 160;
+const N_FFT: usize = 400;
 // the published processor's rate for a video whose caller names none
 const VIDEO_FPS: f64 = 2.0;
 
@@ -68,13 +72,21 @@ pub fn inputs_processor(config: &Config, max_edge: Option<u32>) -> OmniInputsPro
                 merge: vision.spatial_merge_size,
                 temporal: vision.temporal_patch_size,
             },
-            pixels: PixelDefaults {
-                mean: [0.48145466, 0.4578275, 0.40821073],
-                std: [0.26862954, 0.26130258, 0.27577711],
-                filter: PilFilter::Bicubic,
+            pixels: OmniPixels::Preprocessor {
+                defaults: PixelDefaults {
+                    mean: [0.48145466, 0.4578275, 0.40821073],
+                    std: [0.26862954, 0.26130258, 0.27577711],
+                    filter: PilFilter::Bicubic,
+                },
+                limits: IMAGE_PIXELS,
+                video: video_pixels(vision.patch_size * vision.spatial_merge_size),
             },
-            grid_step: grid_seconds * thinker.position_id_per_seconds,
-            interleave,
+            positions: MediaPositions::Planes {
+                grid_step: grid_seconds * thinker.position_id_per_seconds,
+            },
+            video: VideoPrompt::Run(interleave),
+            brackets: None,
+            sample_rate: SAMPLE_RATE,
             clip: Box::new(move |samples| clip(&audio, samples)),
         },
         max_edge,

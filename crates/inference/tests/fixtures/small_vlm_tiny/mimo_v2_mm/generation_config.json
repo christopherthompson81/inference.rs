@@ -1,0 +1,1 @@
+{"do_sample": false, "eos_token_id": [5, 1], "max_new_tokens": 2048, "temperature": 1.0, "top_p": 0.95}

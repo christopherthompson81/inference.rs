@@ -187,6 +187,11 @@ fn modules_within(spec: &DecoderSpec) -> Vec<String> {
         modules.push(format!(r"{}\.v_experts(\.\d+)?", names.self_attn));
     }
     if let Some(moe) = &spec.moe
+        && let Some(latent) = spec.latent_experts
+    {
+        modules.extend([latent.down, latent.up].map(|name| expert_dir(moe, name)));
+    }
+    if let Some(moe) = &spec.moe
         && let Some(shared) = moe.shared_expert
     {
         modules.push(format!(
@@ -260,13 +265,18 @@ fn mtp_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> usize {
         Some(heads) if mtp.sliding => heads,
         _ => spec.num_heads,
     };
+    let heads = (heads, spec.kv_heads_of(mtp.sliding));
     let moe = spec.moe.as_ref().filter(|_| !mtp.dense_block);
     let head = mtp.lm_head.map_or(0, |_| hidden * spec.vocab_size / pack);
     let around = 2 * hidden * hidden / pack + MTP_NORMS * hidden + head;
     mtp.heads * (block_bytes(spec, heads, moe, dtype, pack) + around * dtype.size_in_bytes())
 }
 
-fn block_shape(spec: &DecoderSpec, heads: usize, moe: Option<&MoeSpec>) -> DecoderLayerShape {
+fn block_shape(
+    spec: &DecoderSpec,
+    (heads, kv_heads): (usize, usize),
+    moe: Option<&MoeSpec>,
+) -> DecoderLayerShape {
     let intermediate_size = match moe {
         Some(moe) => {
             moe.num_experts * moe.intermediate_size
@@ -280,7 +290,7 @@ fn block_shape(spec: &DecoderSpec, heads: usize, moe: Option<&MoeSpec>) -> Decod
     DecoderLayerShape {
         hidden_size: spec.hidden_size,
         num_attention_heads: heads,
-        num_key_value_heads: spec.num_kv_heads,
+        num_key_value_heads: kv_heads,
         head_dim: spec.head_dim,
         qkv_bias: spec.qkv_bias,
         o_bias: spec.o_bias,
@@ -301,30 +311,45 @@ fn block_shape(spec: &DecoderSpec, heads: usize, moe: Option<&MoeSpec>) -> Decod
 
 fn block_bytes(
     spec: &DecoderSpec,
-    heads: usize,
+    (heads, kv_heads): (usize, usize),
     moe: Option<&MoeSpec>,
     dtype: DType,
     pack: PackFactor,
 ) -> usize {
     let hidden = spec.hidden_size;
-    let mut elems = block_shape(spec, heads, moe).elems(pack);
+    let mut elems = block_shape(spec, (heads, kv_heads), moe).elems(pack);
+    // the shape's v and output projections are as wide as `head_dim`
+    for heads in [heads, kv_heads] {
+        elems -= hidden * heads * spec.head_dim / pack - hidden * heads * spec.value_width() / pack;
+    }
     let mut f32_elems = 0;
     if let Some(gate) = spec.output_gate {
         let width = match gate.per_head {
             true => heads,
-            false => heads * spec.head_dim,
+            false => heads * spec.value_width(),
         };
         elems += hidden * width / pack + gate.bias.map_or(0, |_| heads);
     }
     if let Some(moe) = moe {
         f32_elems += moe.num_experts * (hidden + usize::from(moe.routing.is_biased()));
+        if let Some(latent) = spec.latent_experts {
+            // the shape has the experts as wide as the hidden states
+            let stacks = 3 * moe.num_experts * moe.intermediate_size;
+            let (projections, norms) = latent.elems(hidden);
+            elems += projections / pack + norms;
+            elems += stacks * latent.width / pack;
+            elems -= stacks * hidden / pack;
+        }
+        if spec.gated_residuals.is_some() {
+            f32_elems += 2 * hidden;
+        }
         if let Some(group) = spec.group_experts {
             let experts = moe.num_experts / group.group;
             elems += 3 * experts * hidden * group.intermediate_size / pack;
         }
         if let Some(values) = spec.value_experts {
             // one projection of them is in the shape already
-            let kv = spec.num_kv_heads * spec.head_dim;
+            let kv = kv_heads * spec.value_width();
             elems += values.num_experts.saturating_sub(1) * hidden * kv / pack;
             f32_elems += values.num_experts * (hidden + 1);
         }
@@ -337,7 +362,13 @@ fn layer_bytes(spec: &DecoderSpec, layer: usize, dtype: DType, pack: PackFactor)
         .moe
         .as_ref()
         .filter(|moe| !moe.dense_layers.contains(&layer));
-    block_bytes(spec, spec.heads(layer), moe, dtype, pack)
+    block_bytes(
+        spec,
+        (spec.heads(layer), spec.kv_heads(layer)),
+        moe,
+        dtype,
+        pack,
+    )
 }
 
 pub fn spec_layer_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> Vec<usize> {
@@ -348,25 +379,28 @@ pub fn spec_layer_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> V
 
 pub fn spec_prompt_bytes_per_token(spec: &DecoderSpec) -> Option<usize> {
     let moe = spec.moe.as_ref()?;
+    let width = spec
+        .latent_experts
+        .map_or(spec.hidden_size, |latent| latent.width);
     Some(moe_prompt_activation_bytes_per_token(
         moe.routing.experts_per_token(),
-        spec.hidden_size,
+        width,
         moe.intermediate_size,
-        spec.hidden_size,
+        width,
     ))
 }
 
 /// The paged K/V metadata: the stack's layers for each of its passes, then one for each MTP head.
 pub fn spec_model_config(spec: &DecoderSpec) -> WindowedModelConfig {
-    let mut config = block_shape(spec, spec.num_heads, None).windowed_model_config(
-        spec.num_layers() * spec.loops.count + spec.mtp.map_or(0, |mtp| mtp.heads),
-        spec.max_position_embeddings,
-        spec.layer_windows.clone(),
-    );
-    config.windowed = spec.local_heads.map(|heads| ModelConfigMetadata {
-        num_attn_heads: heads,
-        ..config.base.clone()
-    });
+    let mut config = block_shape(spec, (spec.num_heads, spec.num_kv_heads), None)
+        .windowed_model_config(
+            spec.num_layers() * spec.loops.count + spec.mtp.map_or(0, |mtp| mtp.heads),
+            spec.max_position_embeddings,
+            spec.layer_windows.clone(),
+        );
+    config.base.v_head_dim = spec.value_width();
+    config.windowed = spec.windowed_metadata(&config.base, 1);
+    config.windowed_tail = spec.mtp.is_some_and(|mtp| mtp.sliding);
     config
 }
 
@@ -390,6 +424,14 @@ impl TextLayerShape for DecoderSpec {
 
     fn module_names(&self) -> ModuleNames {
         self.module_names
+    }
+
+    fn layer_paths(&self) -> Vec<&'static str> {
+        let mut paths = vec!["layers"];
+        if let Some(MtpPlace::Numbered(heads)) = self.mtp.map(|mtp| mtp.place) {
+            paths.push(heads);
+        }
+        paths
     }
 
     fn projections(&self) -> Vec<String> {

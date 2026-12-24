@@ -1,0 +1,32 @@
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is not none -%}
+        {%- for part in content -%}
+            {%- set part_type = part.get('type', '') -%}
+            {%- if part_type in ['image', 'input_image', 'image_url'] -%}
+                {{- '<|patch|>' -}}
+            {%- elif part_type in ['video', 'input_video', 'video_url'] -%}
+                {{- '<|video|>' -}}
+            {%- elif part_type in ['audio', 'input_audio', 'audio_url'] -%}
+                {{- '<|audio|>' -}}
+            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}
+                {{- part.get('text', '') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{%- for message in messages -%}
+    {%- if message['role'] == 'assistant' -%}
+        {{- '<|start|>assistant to=user<|message|>' -}}
+    {%- else -%}
+        {{- '<|start|>' + message['role'] + '<|message|>' -}}
+    {%- endif -%}
+    {{- render_content(message['content']) -}}
+    {{- '<|eot|>' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' -}}
+{%- endif -%}

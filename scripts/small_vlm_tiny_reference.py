@@ -23,7 +23,7 @@ import shutil
 import sys
 import tempfile
 import types
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 
@@ -34,7 +34,7 @@ import torch
 import transformers
 from PIL import Image
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 import llama_cpp_tiny_reference as llama_cpp
 import published_tiny_reference as published_tiny
@@ -42,6 +42,8 @@ from llama_cpp_tiny_reference import VOCAB, norm, rand
 
 FIXTURES = llama_cpp.ROOT / "crates/inference/tests/fixtures/small_vlm_tiny"
 SEED = 20261223
+# a prime: the hiss is as loud at every frequency
+HISS_PERIOD = 1009
 SHOWN_DIGITS = 5
 STEPS = 4
 # the least a mistake may move some logit, against the 6e-2 the CUDA test allows
@@ -81,10 +83,11 @@ def footage(size, frames):
     return np.stack([np.roll(whole, 9 * i, axis=1) for i in range(frames)])
 
 
-def sound(samples, pitch):
-    """`sound` of the test: a tone that rises."""
+def sound(samples, pitch, rate, hiss):
+    """`sound` of the test: a tone that rises, over a hiss."""
     i = np.arange(samples, dtype=np.float64)
-    return (0.3 * np.sin(2 * np.pi * (220 + 0.01 * (pitch + 1) * i) * i / 16000)).astype(np.float32)
+    noise = (np.arange(samples) ** 2 % HISS_PERIOD) / HISS_PERIOD - 0.5
+    return (0.3 * np.sin(2 * np.pi * (220 + 0.01 * (pitch + 1) * i) * i / rate) + hiss * noise).astype(np.float32)
 
 
 @contextmanager
@@ -95,6 +98,14 @@ def patched(target, name, value):
         yield
     finally:
         setattr(target, name, kept)
+
+
+@contextmanager
+def patched_all(targets, name, value):
+    with ExitStack() as stack:
+        for target in targets:
+            stack.enter_context(patched(target, name, value))
+        yield
 
 
 def published(package, folder, module):
@@ -220,6 +231,9 @@ class SmallVlm:
     IMAGES = IMAGES
     # samples and pitch
     CLIPS = []
+    SAMPLE_RATE = 16000
+    # how loud, for a model that hears silence as the rounding of its transform
+    HISS = 0.0
     VIDEOS = []
     # whether the test compares the images' pixels apart from the answers
     PIXELS = True
@@ -3440,7 +3454,7 @@ class Omni(SmallVlm):
         return [{"role": role, "media": shown, "text": text} for role, shown, text in turns]
 
     def clip(self, i):
-        return sound(*self.CLIPS[i])
+        return sound(*self.CLIPS[i], self.SAMPLE_RATE, self.HISS)
 
     def video(self, i):
         """Its frames, and its sound if it is heard."""
@@ -3856,16 +3870,648 @@ class Qwen3Omni(Omni):
         }
 
 
+class MimoV2Omni(Omni):
+    """V2.5's and V2.6's own code, beside a copy of vLLM's `processors/mimo_v2_omni.py`, which their authors wrote."""
+
+    SPECIALS = {"<|begin|>": "<|im_start|>", "<|end|>": "<|im_end|>", "<|pad|>": "<|audio_pad|>",
+                "[gMASK]": "<|mimo_audio_start|>", "<|user|>": "<|mimo_audio_end|>", "<|observation|>": "<|image_pad|>"}
+    ADDED = ["<|video_pad|>", "<|vision_start|>", "<|vision_end|>", "<|mimo_video_start|>", "<|mimo_video_end|>"]
+    MEDIA = ["<|image_pad|>", "<|audio_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>",
+             "<|mimo_audio_start|>", "<|mimo_audio_end|>", "<|mimo_video_start|>", "<|mimo_video_end|>"]
+    GGUF_PRE = "qwen2"
+    PATCH, TOWER_HEAD_DIM, TOWER_LAYERS = 16, 64, 6
+    SAMPLE_RATE, MELS = 24000, 32
+    HISS = 0.1
+    # one that shrinks by a third to a token across, and one smaller than a token
+    IMAGES = [(47, 290), (260, 180), (20, 50)]
+    # one shorter than a segment of the codec, and one of two
+    CLIPS = [(16800, 0), (60000, 1), (60000, 2)]
+    VIDEOS = [{"size": (120, 90), "frames": 5, "sound": None}, {"size": (100, 130), "frames": 6, "sound": 1},
+              # shorter than its sound
+              {"size": (100, 130), "frames": 3, "sound": 2}]
+    CHATS = Omni.CHATS + [[("user", [("image", 2), ("video", 2)], "And now?")]]
+    CODEBOOKS, SEGMENT = [32, 32, 16, 8], 200
+    TEMPLATE = r"""{%- macro render_value(value) -%}
+    {%- if value is string -%}
+        {{- value -}}
+    {%- else -%}
+        {{- value | tojson(ensure_ascii=False) -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_content(message_content) -%}
+    {%- if message_content is string -%}
+        {{- message_content -}}
+    {%- elif message_content is iterable -%}
+        {%- for part in message_content -%}
+            {%- if part is not mapping -%}
+                {{- part -}}
+            {%- elif part['type'] == 'image' or 'image' in part or 'image_url' in part -%}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+            {%- elif part['type'] == 'audio' or part['type'] == 'input_audio' or 'audio' in part or 'audio_url' in part or 'input_audio' in part -%}
+                {{- '<|mimo_audio_start|><|audio_pad|><|mimo_audio_end|>' -}}
+            {%- elif part['type'] == 'video' or 'video' in part or 'video_url' in part -%}
+                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+            {%- elif 'text' in part -%}
+                {{- part['text'] -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_tools(tools) -%}
+    {{- 'You are provided with the following tools:\n\n<tools>' -}}
+    {%- for tool in tools -%}
+        {{- '\n' ~ (tool | tojson(ensure_ascii=False)) -}}
+    {%- endfor -%}
+    {{- '\n</tools>' -}}
+{%- endmacro -%}
+
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- if tool_call.function is defined -%}
+            {%- set tool_call = tool_call.function -%}
+        {%- elif tool_call.custom is defined -%}
+            {%- set tool_call = tool_call.custom -%}
+        {%- endif -%}
+        {{- '<tool_call><function=' ~ tool_call.name ~ '>' -}}
+        {%- if tool_call.input is defined and tool_call.input is string -%}
+            {{- tool_call.input -}}
+        {%- elif tool_call.arguments -%}
+            {%- if tool_call.arguments is string -%}
+                {{- tool_call.arguments -}}
+            {%- else -%}
+                {%- for args_name, args_value in tool_call.arguments | items -%}
+                    {{- '<parameter=' ~ args_name ~ '>' ~ render_value(args_value) ~ '</parameter>' -}}
+                {%- endfor -%}
+            {%- endif -%}
+        {%- endif -%}
+        {{- '</function></tool_call>' -}}
+    {%- endfor -%}
+{%- endmacro -%}
+
+{%- macro render_assistant_message(message) -%}
+    {%- set content = render_content(message.content) -%}
+    {%- set reasoning = message.reasoning_content if message.reasoning_content is string else '' -%}
+    {{- '<|im_start|>assistant\n<think>' ~ reasoning ~ '</think>' ~ content -}}
+    {%- if message.tool_calls is defined and message.tool_calls is iterable and message.tool_calls | length > 0 -%}
+        {{- render_tool_calls(message.tool_calls) -}}
+    {%- endif -%}
+    {{- '<|im_end|>' -}}
+{%- endmacro -%}
+
+
+{%- if tools is defined and tools is iterable and tools | length > 0 -%}
+    {{- '<|im_start|>system\n' ~ render_tools(tools) ~ '<|im_end|>' -}}
+{%- endif -%}
+
+{%- for message in messages -%}
+    {%- if message.role == 'assistant' -%}
+        {{- render_assistant_message(message) -}}
+    {%- else -%}
+        {%- set body = render_content(message.content) -%}
+        {{- '<|im_start|>' ~ message.role ~ '\n' ~ body -}}
+        {%- if message.tools is defined and message.tools is iterable and message.tools | length > 0 -%}
+            {%- if body -%}
+                {{- '\n\n' -}}
+            {%- endif -%}
+            {{- render_tools(message.tools) -}}
+        {%- endif -%}
+        {{- '<|im_end|>' -}}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {%- if enable_thinking is false -%}
+        {{- '<think></think>' -}}
+    {%- endif -%}
+{%- endif -%}
+"""
+
+    def config(self):
+        text = {key: value for key, value in published_tiny.MIMO_V2.items() if key != "auto_map"}
+        ids = {"image_token_id": "<|image_pad|>", "video_token_id": "<|video_pad|>",
+               "vision_start_token_id": "<|vision_start|>", "vision_end_token_id": "<|vision_end|>"}
+        spoken = {"audio_token_id": "<|audio_pad|>", "audio_start_token_id": "<|mimo_audio_start|>",
+                  "audio_end_token_id": "<|mimo_audio_end|>"}
+        filmed = {"video_start_token_id": "<|mimo_video_start|>", "video_end_token_id": "<|mimo_video_end|>"}
+        numbered = lambda names: {key: self.token(name) for key, name in names.items()}
+        end, pad = self.token("<|im_end|>"), self.token("<|endoftext|>")
+        books = len(self.CODEBOOKS)
+        return text | numbered(ids | spoken) | {
+            "bos_token_id": None, "eos_token_id": end, "pad_token_id": pad, "num_nextn_predict_layers": 3,
+            "audio_config": {
+                "add_post_norm": True, "audio_channels": books, "audio_segment_size": self.SEGMENT, "group_size": 4,
+                "input_full_attention": True, "input_local_attn_heads": 2, "input_local_dim": self.AUDIO_WIDTH,
+                "input_local_head_dim": 16, "input_local_hidden_dropout": 0.0, "input_local_intermediate_size": 48,
+                "input_local_layers": 2, "out_hidden_size": text["hidden_size"], "partial_rotary_factor": 1.0,
+                "projection_layers": 2, "rope_theta": 640000, "speech_vocab_size": "40", "speech_zeroemb_idx": "32"},
+            "processor_config": numbered(ids | spoken | filmed) | {
+                "audio_avg_pooler": 2, "audio_channels": books, "audio_fmax": None, "audio_fmin": 0,
+                "audio_group_size": 4, "audio_hop_length": 240, "audio_input_id_per_second": 25.0,
+                "audio_kernel_size": 3, "audio_n_mels": self.MELS, "audio_nfft": 960,
+                "audio_sampling_rate": self.SAMPLE_RATE, "audio_segment_size": self.SEGMENT, "audio_stride_size": 2,
+                "audio_window_size": 960, "audio_zeroemb_idx": [32] * books, "fps": 1.0, "image_max_pixels": 8388608,
+                "image_min_pixels": 8192, "max_frames": 3600, "merge_size": 2, "min_frames": None, "num_frames": None,
+                "pad_token_id": pad, "patch_size": self.PATCH, "rope_type": "rope", "temporal_compression_ratio": 1,
+                "temporal_patch_size": 2, "use_per_grid_t_timestamps": False, "use_video_timestamps": True,
+                "video_audio_interleave_length": 0.0, "video_max_pixels": 8388608, "video_min_pixels": 8192,
+                "video_process_num_threads": 16, "video_tokens_per_second": 2, "video_total_max_pixels": 268435456},
+            "vision_config": {
+                "depth": self.TOWER_LAYERS, "fullatt_block_indexes": [0, 5], "hidden_act": "silu",
+                "hidden_size": self.WIDTH, "in_chans": 3, "intermediate_size": self.TOWER_FF, "num_heads": 4,
+                "num_key_value_heads": 2, "num_query_groups": 2, "out_hidden_size": text["hidden_size"],
+                "patch_size": self.PATCH, "spatial_merge_size": 2, "spatial_patch_size": self.PATCH,
+                "temporal_patch_size": 2, "tokens_per_second": 2, "use_sink": True, "visual_token_window_size": 64,
+                "vit_window_attn_types": [-1, 0, 1, 1, 1, -1], "window_size": 128},
+        }
+
+    def codec_config(self):
+        return {
+            "max_audio_seconds": 300, "stride_size": 2, "avg_pooler": 2, "d_model": self.AUDIO_WIDTH,
+            "scale_embedding": False, "kernel_size": 3, "activation_function": "gelu", "encoder_layers": 4,
+            "encoder_skip_layer_id": 3, "encoder_attention_heads": 2, "encoder_ffn_dim": 48, "encoder_causal": True,
+            "encoder_attn_window_size": [16, 0], "decoder_layers": 1, "decoder_attention_heads": 2,
+            "decoder_ffn_dim": 48, "decoder_kernel_size": 3, "decoder_stride_size": 2, "decoder_causal": True,
+            "decoder_attn_window_size": [16, 0], "nfft": 960, "n_mels": self.MELS, "sampling_rate": self.SAMPLE_RATE,
+            "hop_length": 240, "window_size": 960, "vocoder_padding": "same", "fmin": 0, "fmax": None,
+            "num_quantizers": len(self.CODEBOOKS), "codebook_size": self.CODEBOOKS, "threshold_ema_dead_code": 2,
+            "position_embedding_type": "rope", "rope_theta": 10000, "rope_type": "default", "ln_type": "LayerNorm",
+            "use_istft_only": True, "hybrid_attention": True, "hybrid_block_size": 8, "swa_per_block": 2}
+
+    def codec_weights(self):
+        width, encoder, t = self.AUDIO_WIDTH, "encoder", {}
+        for layer in range(4):
+            p = f"{encoder}.layers.{layer}"
+            for name in ["q_proj", "k_proj", "v_proj", "out_proj"]:
+                t |= linear_weights(f"{p}.self_attn.{name}", width, width, std=0.3)
+            del t[f"{p}.self_attn.k_proj.bias"]
+            t |= linear_weights(f"{p}.fc1", 48, width, std=0.3) | linear_weights(f"{p}.fc2", width, 48, std=0.3)
+            t |= layer_norm(f"{p}.self_attn_layer_norm", width) | layer_norm(f"{p}.final_layer_norm", width)
+        for i, size in enumerate(self.CODEBOOKS):
+            book = f"{encoder}.quantizer.vq.layers.{i}._codebook"
+            embed = rand(size, width, std=0.8 / (i + 1))
+            t |= {f"{book}.embed": embed, f"{book}.embed_avg": embed.clone(), f"{book}.cluster_size": torch.ones(size),
+                  f"{book}.inited": torch.ones(1)}
+        return t | layer_norm(f"{encoder}.layer_norm", width) | layer_norm(f"{encoder}.down_sample_norm", width) | {
+            f"{encoder}.conv1.weight": rand(width, self.MELS, 3, std=0.1), f"{encoder}.conv1.bias": rand(width, std=0.1),
+            f"{encoder}.conv2.weight": rand(width, width, 3, std=0.3), f"{encoder}.conv2.bias": rand(width, std=0.1),
+            f"{encoder}.down_sample_layer.0.weight": rand(width, width, 2, std=0.3),
+            # the half that speaks, which nothing here reads
+            "decoder.dconv1.conv.weight": rand(width, width, 2)}
+
+    def weights(self):
+        config, width, merged, tower = self.config(), self.WIDTH, 4 * self.WIDTH, "visual"
+        hidden = config["hidden_size"]
+        t = published_tiny.mimo_v2_weights(config)
+        t["lm_head.weight"] *= 2
+        # a media token in an answer would have no input
+        for name in self.MEDIA:
+            t["lm_head.weight"][self.token(name)] = 0
+        t[f"{tower}.patch_embed.proj.weight"] = rand(width, 3, 2, self.PATCH, self.PATCH, std=0.06)
+        heads, kv_heads = (config["vision_config"][key] * self.TOWER_HEAD_DIM for key in ["num_heads", "num_key_value_heads"])
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.blocks.{layer}"
+            t |= linear_weights(f"{p}.attn.qkv", heads + 2 * kv_heads, width, std=0.2)
+            t |= linear_weights(f"{p}.attn.proj", width, heads, std=0.2)
+            t |= linear_weights(f"{p}.mlp.gate_proj", self.TOWER_FF, width, std=0.3)
+            t |= linear_weights(f"{p}.mlp.up_proj", self.TOWER_FF, width, std=0.3)
+            t |= linear_weights(f"{p}.mlp.down_proj", width, self.TOWER_FF, std=0.3)
+            t |= {f"{p}.norm{i}.weight": norm(width) for i in (1, 2)}
+            if layer not in config["vision_config"]["fullatt_block_indexes"]:
+                t[f"{p}.attn.sinks"] = 3 + rand(4)
+        t |= {f"{tower}.merger.ln_q.weight": norm(width), f"{tower}.merger.mlp.0.weight": rand(merged, merged, std=0.2),
+              f"{tower}.merger.mlp.2.weight": rand(hidden, merged, std=0.2)}
+        sound, stack = self.AUDIO_WIDTH, "audio_encoder.input_local_transformer"
+        t |= {f"speech_embeddings.{i}.weight": rand(40, sound, std=0.5) for i in range(len(self.CODEBOOKS))}
+        for layer in range(2):
+            p = f"{stack}.layers.{layer}"
+            for name in ["q_proj", "k_proj", "v_proj", "o_proj"]:
+                t |= linear_weights(f"{p}.self_attn.{name}", sound, sound, std=0.3)
+            del t[f"{p}.self_attn.o_proj.bias"]
+            t |= {f"{p}.mlp.gate_proj.weight": rand(48, sound, std=0.3), f"{p}.mlp.up_proj.weight": rand(48, sound, std=0.3),
+                  f"{p}.mlp.down_proj.weight": rand(sound, 48, std=0.3), f"{p}.input_layernorm.weight": norm(sound),
+                  f"{p}.post_attention_layernorm.weight": norm(sound)}
+        return t | {f"{stack}.norm.weight": norm(sound),
+                    "audio_encoder.projection.mlp.0.weight": rand(16 * sound, 4 * sound, std=0.1),
+                    "audio_encoder.projection.mlp.2.weight": rand(hidden, 16 * sound, std=0.1)}
+
+    def stored(self, name, tensor):
+        return tensor.float() if ".mlp.gate." in name else tensor.to(torch.bfloat16)
+
+    def write_processor(self):
+        (self.out / "preprocessor_config.json").write_text(json.dumps({
+            "min_pixels": 8192, "max_pixels": 8388608, "patch_size": self.PATCH, "temporal_patch_size": 2,
+            "merge_size": 2, "image_mean": IMAGENET_MEAN, "image_std": IMAGENET_STD,
+            "image_processor_type": "Qwen2VLImageProcessor", "processor_class": "Qwen2_5_VLProcessor"}, indent=1) + "\n")
+        (self.out / "chat_template.jinja").write_text(self.TEMPLATE)
+        (self.out / "generation_config.json").write_text(json.dumps({
+            "do_sample": False, "eos_token_id": self.ends(), "max_new_tokens": 2048, "temperature": 1.0,
+            "top_p": 0.95}) + "\n")
+        self.edit_tokenizer_config(bos_token=None, eos_token="<|im_end|>", pad_token="<|endoftext|>",
+                                   tokenizer_class="Qwen2Tokenizer", add_bos_token=False)
+        codec = self.out / "audio_tokenizer"
+        codec.mkdir(exist_ok=True)
+        (codec / "config.json").write_text(json.dumps(self.codec_config(), indent=1) + "\n")
+        weights = {name: t.bfloat16().float().contiguous() for name, t in self.codec_weights().items()}
+        save_file(weights, codec / "model.safetensors", metadata={"format": "pt"})
+
+    def ends(self):
+        return [self.token("<|endoftext|>"), self.token("<|im_end|>")]
+
+    def stops(self):
+        return self.ends()
+
+    @contextmanager
+    def text_source(self, llama):
+        sys.path[:0] = [str(llama), str(llama / "gguf-py")]
+        published_tiny.patch_mimo_converter(published_tiny.MIMO_MTP_LAYERS)
+        yield self.out
+
+    def as_gguf(self):
+        """llama.cpp's converter leaves out the length of a segment, a minute in every published file."""
+        return patched(self.model.audio_encoder, "audio_segment_size", lambda _: 6000)
+
+    def load(self, dtype=torch.float32, device="cpu"):
+        from transformers import AutoTokenizer
+        from transformers.initialization import no_init_weights
+
+        self.modeling = published("mimo_code", self.remote, "modeling_mimo_v2")
+        self.processing = published("mimo_code", self.remote, "mimo_v2_omni")
+        published_tiny.restore_default_rope_init()
+        published_tiny.rename_mask_arguments(self.modeling)
+        config = self.modeling.MiMoV2Config(**self.read("config.json"))
+        config._attn_implementation = "eager"
+        with no_init_weights():
+            self.model = self.modeling.MiMoV2ForCausalLM(config)
+        weights = load_file(self.out / "model.safetensors")
+        weights = {name: value for name, value in weights.items() if not name.startswith("model.mtp.")}
+        info = self.model.load_state_dict(weights, strict=False)
+        # the class has biases there that the published files lack
+        merger = self.model.visual.merger
+        biases = [f"visual.merger.{name}.bias" for name in ["ln_q", "mlp.0", "mlp.2"]]
+        for part in [merger.ln_q, merger.mlp[0], merger.mlp[2]]:
+            torch.nn.init.zeros_(part.bias)
+        unused = "audio_encoder.input_local_transformer.embed_tokens.weight"
+        assert info.missing_keys == [*biases, unused] and not info.unexpected_keys, info
+        self.model.to(device, dtype).eval()
+        self.model.load_audio_tokenizer(self.out / "audio_tokenizer", dtype=dtype)
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        self.processor = self.processing.MiMoOmniProcessor.from_hf_config(
+            self.tokenizer, types.SimpleNamespace(**self.read("config.json")))
+        # its wrapper drops the sizes that are not the published ones
+        core, mel = self.processor.mimo_processor, self.codec_config()
+        core._mel_spec_kwargs["n_mels"] = mel["n_mels"]
+        self.image_token = self.token(self.MEDIA[0])
+
+    def video(self, i):
+        video = self.VIDEOS[i]
+        frames = torch.from_numpy(footage(video["size"], video["frames"])).permute(0, 3, 1, 2)
+        times = torch.arange(video["frames"], dtype=torch.float64) / 2
+        return (frames, times), None if video["sound"] is None else self.clip(video["sound"])
+
+    def inputs(self, turns, images):
+        text = self.tokenizer.apply_chat_template(self.messages(turns, images), tokenize=False,
+                                                  add_generation_prompt=True)
+        media = [item for _, shown, _ in turns for item in shown]
+        waveform = lambda clip: (torch.from_numpy(clip), self.SAMPLE_RATE)
+        videos = [self.video(i) for kind, i in media if kind == "video"]
+        heard = [self.processing.VideoAudioInput(video=film, audio=waveform(clip)) for film, clip in videos if clip is not None]
+        out = self.processor(
+            text=text, images=[images[i] for kind, i in media if kind == "image"],
+            videos=[film for film, clip in videos if clip is None],
+            audio=[waveform(self.clip(i)) for kind, i in media if kind == "audio"], video_audio=heard, return_tensors="pt")
+        inputs = {"input_ids": out["input_ids"].reshape(1, -1)}
+        names = {"pixel_values": "pixel_values", "image_grid_thw": "image_grid_thw",
+                 "pixel_values_videos": "video_pixel_values", "video_grid_thw": "video_grid_thw"}
+        inputs |= {name: out[theirs].long() if "grid" in name else out[theirs] for theirs, name in names.items() if theirs in out}
+        hear = lambda mel: self.model.audio_encoder.get_audio_feature(
+            [mel], self.model.speech_embeddings, self.model.audio_tokenizer.encoder)
+        clips, films = iter(out.get("audio_features", [])), iter(out.get("va_audio_features", []))
+        with torch.no_grad():
+            # a video's sound may outlast it
+            sounds = [hear(next(clips)) if kind == "audio" else hear(next(films))[: int(out["video_audio_seg_lens"].sum())]
+                      for kind, i in media if kind == "audio" or kind == "video" and self.VIDEOS[i]["sound"] is not None]
+        return inputs | ({"audio_embeds": torch.cat(sounds)} if sounds else {})
+
+    answer = SmallVlm.answer
+
+    def mistakes(self):
+        visual, encoder = self.model.visual, self.model.audio_tokenizer.encoder
+        every = lambda name, value: lambda: patched_all([block.attn for block in visual.blocks], name, value)
+
+        def antialiased(run):
+            return lambda *args, **kwargs: run(*args, antialias=True, **kwargs)
+
+        return {
+            "a clip heard in one segment": lambda: patched(self.model.audio_encoder, "audio_segment_size", lambda size: 100 * size),
+            "a wider window in the codec": lambda: patched_all(
+                [layer.self_attn for layer in encoder.layers], "window_size", lambda _: (-1, -1)),
+            "the codec's skip left out": lambda: patched(encoder, "skip_layer_idx", lambda _: None),
+            "groups of codes read forwards": lambda: patched(self.model.audio_encoder, "input_full_attention", lambda _: False),
+            "windows as wide as the image": every("window_size", lambda _: -1),
+            "no sinks": every("sinks", lambda _: None),
+            "every layer by rows": lambda: patched(visual, "vit_window_attn_types", lambda kinds: [0] * len(kinds)),
+            "an antialiased resize": lambda: patched(self.processing.F, "interpolate", antialiased),
+            "CLIP's normalization": lambda: patched(self.processing, "_mean_std_cache", lambda _: {
+                "cpu": tuple(255 * torch.tensor(row).view(1, -1, 1, 1) for row in (CLIP_MEAN, CLIP_STD))}),
+        }
+
+
+class MuseSpark(Omni):
+    """Transformers' classes, resizing with Pillow; the template without its date and what it says of tools."""
+
+    SPECIALS = {"<|begin|>": "<|begin_of_text|>", "<|end|>": "<|end_of_text|>", "<|pad|>": "<|finetune_right_pad|>",
+                "[gMASK]": "<|eom|>", "<|user|>": "<|eot|>", "<|endoftext|>": "<|start|>",
+                "<|observation|>": "<|message|>"}
+    ADDED = ["<|audio|>", "<|image_start|>", "<|image_end|>", "<|vid_start|>", "<|vid_end|>",
+             "<|vid_frame_separator|>", "<|video|>", "<|patch|>", "<|soft_audio_start|>", "<|soft_audio_end|>"]
+    VOCAB = len(llama_cpp.SPECIALS) + 256 + len(llama_cpp.MERGES) + len(ADDED)
+    GGUF_PRE = "gpt-4o"
+    UNREAD = ()
+    SAMPLE_RATE, HISS = 24000, 0.1
+    # one of a single token, and one that ends on a token's edge
+    CLIPS = [(1100, 0), (19200, 1), (30001, 2)]
+    # five frames are read as four, the last one among them
+    VIDEOS = [{"size": (120, 90), "frames": 5, "sound": None}, {"size": (100, 130), "frames": 6, "sound": None}]
+    LAYERS, TOWER_LAYERS, WINDOW = 5, 5, 12
+    MOE_HIDDEN, MOE_FF, EXPERTS = 32, 24, 6
+    AUDIO_WIDTHS, AUDIO_DEPTHS, ADAPTER = [8, 16, 24, 32], [2, 1, 1, 2], 48
+    TEMPLATE = r"""{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is not none -%}
+        {%- for part in content -%}
+            {%- set part_type = part.get('type', '') -%}
+            {%- if part_type in ['image', 'input_image', 'image_url'] -%}
+                {{- '<|patch|>' -}}
+            {%- elif part_type in ['video', 'input_video', 'video_url'] -%}
+                {{- '<|video|>' -}}
+            {%- elif part_type in ['audio', 'input_audio', 'audio_url'] -%}
+                {{- '<|audio|>' -}}
+            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}
+                {{- part.get('text', '') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{%- for message in messages -%}
+    {%- if message['role'] == 'assistant' -%}
+        {{- '<|start|>assistant to=user<|message|>' -}}
+    {%- else -%}
+        {{- '<|start|>' + message['role'] + '<|message|>' -}}
+    {%- endif -%}
+    {{- render_content(message['content']) -}}
+    {{- '<|eot|>' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' -}}
+{%- endif -%}
+"""
+
+    def config(self):
+        # full attention without a rotation at every fourth layer from the last
+        full = [(self.LAYERS - 1 - layer) % 4 == 0 for layer in range(self.LAYERS)]
+        return {
+            "architectures": ["MuseSparkForConditionalGeneration"], "dtype": "bfloat16", "model_type": "muse_spark",
+            "audio_config": {
+                "conv_kernel_size": 7, "depths": self.AUDIO_DEPTHS, "hidden_act": "gelu",
+                "hidden_sizes": self.AUDIO_WIDTHS, "initializer_range": 0.02, "mlp_ratio": 4.0,
+                "model_type": "muse_spark_audio", "num_hidden_layers": 4, "out_hidden_size": HIDDEN,
+                "patch_sizes": [16, 6, 5, 4], "rms_norm_eps": 1e-06},
+            "audio_token_id": self.token("<|audio|>"), "image_token_id": self.token("<|patch|>"),
+            "video_token_id": self.token("<|video|>"), "out_hidden_size": 4 * self.WIDTH,
+            "projector_hidden_act": "gelu", "projector_hidden_size": self.ADAPTER,
+            "text_config": {
+                "attention_bias": False, "attention_dropout": 0.0, "bos_token_id": self.token("<|begin_of_text|>"),
+                "eos_token_id": self.token("<|end_of_text|>"), "final_logit_softcapping": 20.0, "head_dim": HEAD_DIM,
+                "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": FF,
+                "layer_rope_theta": [0 if whole else 500000.0 for whole in full],
+                "layer_types": ["full_attention" if whole else "sliding_attention" for whole in full],
+                "max_position_embeddings": 4096, "mlp_layer_types": ["sparse"] * self.LAYERS,
+                "model_type": "muse_spark_text", "moe_hidden_size": self.MOE_HIDDEN,
+                "moe_intermediate_size": self.MOE_FF, "num_attention_heads": HEADS, "num_experts_per_tok": 2,
+                "num_hidden_layers": self.LAYERS, "num_key_value_heads": KV_HEADS, "num_local_experts": self.EXPERTS,
+                "num_shared_experts": 0, "output_multiplier": 0.17677669529663687,
+                "pad_token_id": self.token("<|finetune_right_pad|>"), "post_norm_eps": 1e-08,
+                "qk_scale_factor": 5.4730064863875, "residual_gate_temperature": 0.3, "rms_norm_eps": 1e-05,
+                "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "routed_scaling_factor": 1.0,
+                "sliding_window": self.WINDOW, "tie_word_embeddings": False, "use_cache": True,
+                "vocab_size": self.VOCAB},
+            "vision_config": {
+                "hidden_act": "gelu", "hidden_size": self.WIDTH, "intermediate_size": self.TOWER_FF,
+                "layer_norm_eps": 1e-05,
+                "layer_types": ["window_attention"] * 3 + ["full_attention"] * 2,
+                "max_position_embeddings": 1024, "merge_size": 2, "model_type": "muse_spark_vision",
+                "num_attention_heads": self.TOWER_HEADS, "num_hidden_layers": self.TOWER_LAYERS,
+                "patch_size": self.PATCH, "patch_temporal": 2, "pos_emb_height": 32, "pos_emb_width": 32,
+                "rope_parameters": {"rope_theta": 10000, "rope_type": "axial"}},
+        }
+
+    def weights(self):
+        shift = lambda size: 0.2 * torch.randn(size)
+        text, heads, kv_heads = "model.language_model", HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM
+        t = {"lm_head.weight": rand(self.VOCAB, HIDDEN, std=2.0), f"{text}.norm.weight": norm(HIDDEN),
+             f"{text}.embed_tokens.weight": rand(self.VOCAB, HIDDEN, std=0.02)}
+        # a media token in an answer would have no input
+        for name in self.ADDED:
+            t["lm_head.weight"][self.token(name)] = 0
+        for layer in range(self.LAYERS):
+            p = f"{text}.layers.{layer}"
+            shapes = {"q": (heads, HIDDEN), "k": (kv_heads, HIDDEN), "v": (kv_heads, HIDDEN), "o": (HIDDEN, heads),
+                      "gate": (heads, HIDDEN)}
+            t |= {f"{p}.self_attn.{name}_proj.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+            t |= {f"{p}.{name}_layernorm.weight": shift(HIDDEN)
+                  for name in ["input", "pre_feedforward", "post_feedforward"]}
+            # gates that let less in keep a 16-bit run near a 32-bit one
+            t |= {f"{p}.post_{name}_residual_gate.gate": 0.2 * torch.randn(HIDDEN) - 0.4
+                  for name in ["attention", "feedforward"]}
+            experts = f"{p}.mlp.experts"
+            t |= {f"{p}.mlp.gate.weight": rand(self.EXPERTS, HIDDEN, std=1.0),
+                  f"{p}.mlp.gate.e_score_correction_bias": 0.2 * torch.randn(self.EXPERTS),
+                  f"{p}.mlp.pre_expert_proj.weight": rand(self.MOE_HIDDEN, HIDDEN, std=0.3),
+                  f"{p}.mlp.pre_expert_norm.weight": shift(self.MOE_HIDDEN),
+                  f"{p}.mlp.post_expert_proj.weight": rand(HIDDEN, self.MOE_HIDDEN, std=0.3),
+                  f"{experts}.gate_up_proj": rand(self.EXPERTS, 2 * self.MOE_FF, self.MOE_HIDDEN, std=0.3),
+                  f"{experts}.down_proj": rand(self.EXPERTS, self.MOE_HIDDEN, self.MOE_FF, std=0.3),
+                  f"{experts}.post_expert_norm.weight": shift(self.MOE_HIDDEN)}
+        return t | self.vision_weights() | self.audio_weights()
+
+    def vision_weights(self):
+        tower, width, merged = "model.vision_tower", self.WIDTH, 4 * self.WIDTH
+        patches = f"{tower}.patch_embedder"
+        t = {f"{patches}.patch_embedding.weight": rand(width, 6 * self.PATCH ** 2, std=0.015),
+             f"{patches}.position_embedding_table.weight": rand(32 * 32, width, std=0.5),
+             "model.vision_adapter.fc1.weight": rand(self.ADAPTER, merged, std=0.2),
+             "model.vision_adapter.fc2.weight": rand(self.ADAPTER, self.ADAPTER, std=0.2),
+             "model.vision_projection.weight": rand(HIDDEN, self.ADAPTER, std=0.2)}
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.layers.{layer}"
+            for name in ["q_proj", "k_proj", "v_proj", "proj"]:
+                t |= linear_weights(f"{p}.attn.{name}", width, width, std=0.16)
+            t |= linear_weights(f"{p}.mlp.fc1", self.TOWER_FF, width, std=0.12)
+            t |= linear_weights(f"{p}.mlp.fc2", width, self.TOWER_FF, std=0.12)
+            t |= layer_norm(f"{p}.norm1", width) | layer_norm(f"{p}.norm2", width)
+        return t | layer_norm(f"{tower}.ln_pre", width) | layer_norm(f"{tower}.ln_post", width)
+
+    def audio_weights(self):
+        tower, before, t = "model.audio_tower", 1, {}
+        for stage, (patch, width, depth) in enumerate(zip([16, 6, 5, 4], self.AUDIO_WIDTHS, self.AUDIO_DEPTHS)):
+            p = f"{tower}.layers.{stage}"
+            t |= linear_weights(f"{p}.patch_embedder.proj", width, patch * before, std=0.5)
+            t[f"{p}.patch_embedder.norm.weight"] = norm(width)
+            for block in range(depth):
+                b = f"{p}.conv_blocks.{block}"
+                t |= {f"{b}.conv.weight": rand(width, 1, 7, std=0.4), f"{b}.conv.bias": rand(width, std=0.1),
+                      f"{b}.norm.weight": norm(width)}
+                t |= linear_weights(f"{b}.mlp.fc1", 4 * width, width, std=0.3)
+                t |= linear_weights(f"{b}.mlp.fc2", width, 4 * width, std=0.3)
+            before = width
+        return t | linear_weights(f"{tower}.proj", HIDDEN, before, std=0.3) | {
+            f"{tower}.norm.weight": norm(before), f"{tower}.post_proj_norm.weight": 5 * norm(HIDDEN)}
+
+    def write_processor(self):
+        frames = {"do_convert_rgb": True, "do_normalize": True, "do_rescale": True, "do_resize": True,
+                  "image_mean": [0.5] * 3, "image_std": [0.5] * 3, "merge_size": 2, "patch_size": self.PATCH,
+                  "resample": 1, "rescale_factor": 0.00392156862745098, "temporal_patch_size": 2}
+        (self.out / "processor_config.json").write_text(json.dumps({
+            "feature_extractor": {
+                "feature_extractor_type": "MuseSparkFeatureExtractor", "feature_size": 1, "padding_side": "right",
+                "padding_value": 0.0, "return_attention_mask": True, "samples_per_token": 1920,
+                "sampling_rate": self.SAMPLE_RATE},
+            "image_processor": frames | {"image_processor_type": "MuseGlimmerImageProcessor", "max_image_tokens": 4096},
+            "processor_class": "MuseSparkProcessor",
+            "video_processor": frames | {
+                "do_sample_frames": True, "fps": 2.0, "frame_timestamp_format": "Time: {timestamp:.2f}s",
+                "max_video_frame_tokens": 256, "num_frames": 600, "return_metadata": True,
+                "video_processor_type": "MuseGlimmerVideoProcessor"}}, indent=1) + "\n")
+        (self.out / "chat_template.jinja").write_text(self.TEMPLATE)
+        (self.out / "generation_config.json").write_text(json.dumps({
+            "bos_token_id": self.token("<|begin_of_text|>"), "eos_token_id": self.stops(),
+            "pad_token_id": self.token("<|finetune_right_pad|>"), "do_sample": False}) + "\n")
+        self.edit_tokenizer_config(bos_token="<|begin_of_text|>", eos_token="<|end_of_text|>",
+                                   pad_token="<|finetune_right_pad|>", extra_special_tokens={})
+
+    def stops(self):
+        return [self.token("<|end_of_text|>"), self.token("<|eot|>")]
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer
+        from transformers.models.muse_glimmer import image_processing_muse_glimmer, video_processing_muse_glimmer
+        from transformers.models.muse_spark import (feature_extraction_muse_spark, modeling_muse_spark,
+                                                    processing_muse_spark)
+
+        self.modeling = modeling_muse_spark
+        self.load_model(self.modeling.MuseSparkForConditionalGeneration, dtype, device, **kwargs)
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        settings = self.read("processor_config.json")
+        images, videos, sounds = (
+            {k: v for k, v in settings[key].items() if not k.endswith("_type")}
+            for key in ["image_processor", "video_processor", "feature_extractor"])
+
+        def pillow(_, images=None, size=None, image=None, **kwargs):
+            stack = images if image is None else image
+            whole = [Image.fromarray(frame.permute(1, 2, 0).byte().numpy()) for frame in stack.flatten(0, -4)]
+            resized = [frame.resize((size.width, size.height), Image.Resampling.LANCZOS) for frame in whole]
+            frames = torch.stack([torch.from_numpy(np.array(frame)).permute(2, 0, 1) for frame in resized])
+            return frames.unflatten(0, stack.shape[:-3])
+
+        image_processor = image_processing_muse_glimmer.MuseGlimmerImageProcessor(**images)
+        video_processor = video_processing_muse_glimmer.MuseGlimmerVideoProcessor(**videos)
+        for processor in [image_processor, video_processor]:
+            type(processor).__mro__[1].resize = pillow
+        self.processor = processing_muse_spark.MuseSparkProcessor(
+            image_processor, video_processor, self.tokenizer,
+            feature_extraction_muse_spark.MuseSparkFeatureExtractor(**sounds), chat_template=self.TEMPLATE)
+        self.image_token = self.token("<|patch|>")
+
+    def inputs(self, turns, images):
+        from transformers.video_utils import VideoMetadata
+
+        text = self.processor.apply_chat_template(self.messages(turns, images), tokenize=False,
+                                                  add_generation_prompt=True)
+        media = [item for _, shown, _ in turns for item in shown]
+        clips = [self.clip(i) for kind, i in media if kind == "audio"]
+        videos = [torch.from_numpy(self.video(i)[0]).permute(0, 3, 1, 2) for kind, i in media if kind == "video"]
+        filmed = [VideoMetadata(total_num_frames=len(video), fps=2.0) for video in videos]
+        given = {"images": [images[i] for kind, i in media if kind == "image"], "videos": videos, "audio": clips}
+        inputs = self.processor(text=[text], return_tensors="pt", add_special_tokens=False,
+                                **{name: items for name, items in given.items() if items},
+                                **({"sampling_rate": self.SAMPLE_RATE} if clips else {}),
+                                **({"video_metadata": filmed} if videos else {}))
+        kept = ["input_ids", "pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw",
+                "input_values", "input_values_mask"]
+        return {name: inputs[name] for name in kept if name in inputs}
+
+    answer = SmallVlm.answer
+
+    def mistakes(self):
+        modeling, language, tower = self.modeling, self.model.model.language_model, self.model.model.audio_tower
+        layers = language.layers
+        table = modeling.get_vision_interpolation_indices_and_weights
+        unswapped = lambda _: lambda grid, **kwargs: table(grid[:, [0, 2, 1]], **kwargs)
+        rotated = lambda forward: lambda attention, hidden_states, position_embeddings=None, **kwargs: forward(
+            attention, hidden_states, position_embeddings=position_embeddings or language.rotary_emb(
+                hidden_states, torch.arange(hidden_states.shape[1])[None]), **kwargs)
+        ends_only = lambda replace: lambda processor, media, **kwargs: replace(processor, media, **kwargs).replace(
+            self.processor.video_sep_token, "")
+        return {
+            "images before the text": self.images_first,
+            "embeddings as stored": lambda: patched(modeling.MuseSparkTextNormedEmbedding, "forward",
+                                                    lambda _: torch.nn.Embedding.forward),
+            "features as the towers leave them": lambda: patched(
+                language.embed_tokens.embed_norm, "forward",
+                lambda forward: lambda x: forward(x) if x.dim() == 3 else x),
+            "no scale on the queries": lambda: patched_all([layer.self_attn for layer in layers], "qk_scale_factor",
+                                                           lambda _: 1.0),
+            "a rotation on every layer": lambda: patched(modeling.MuseSparkTextAttention, "forward", rotated),
+            "heads without a norm": lambda: patched_all([layer.self_attn.o_norm for layer in layers], "forward",
+                                                        lambda _: lambda x: x),
+            "norms by the weight itself": lambda: patched(
+                modeling.MuseSparkTextCenteredRMSNorm, "forward",
+                lambda _: lambda norm, x: norm._norm(x.float()) * norm.weight),
+            "a norm before its scale": lambda: patched(
+                modeling.MuseSparkTextInputScaledRMSNorm, "forward",
+                lambda _: lambda norm, x: norm._norm(x.float()) * (1 + norm.weight)),
+            "experts without a norm": lambda: patched_all(
+                [layer.mlp.experts.post_expert_norm for layer in layers], "forward", lambda _: lambda x: x),
+            "a residual that keeps its size": lambda: patched(
+                modeling.MuseSparkResidualGate, "forward", lambda _: lambda gate, residual, x: residual
+                + torch.sigmoid(gate.gate / gate.temperature) * x),
+            "gates without a temperature": lambda: patched_all(
+                [gate for layer in layers for gate in (layer.post_attention_residual_gate,
+                                                       layer.post_feedforward_residual_gate)],
+                "temperature", lambda _: 1.0),
+            "a router without its bias": lambda: patched_all([layer.mlp.gate for layer in layers],
+                                                             "e_score_correction_bias", torch.zeros_like),
+            "an unscaled router": lambda: patched_all([layer.mlp.gate for layer in layers], "output_multiplier",
+                                                      lambda _: 1.0),
+            "positions by rows": lambda: patched(modeling, "get_vision_interpolation_indices_and_weights", unswapped),
+            "convolutions that see ahead": lambda: patched(
+                modeling.MuseSparkAudioCausalConv1d, "forward", lambda _: lambda conv, x, _=None: conv._conv_forward(
+                    torch.nn.functional.pad(x, (3, 3)), conv.weight, conv.bias)),
+            "a convolution block without its input": lambda: patched_all(
+                [block.mlp for stage in tower.layers for block in stage.conv_blocks], "forward",
+                lambda forward: lambda x: 0 * x),
+            "times to a tenth": lambda: patched(self.processor.video_processor, "frame_timestamp_format",
+                                                lambda _: "Time: {timestamp:.1f}s"),
+            "frames without separators": lambda: patched(type(self.processor), "replace_video_token", ends_only),
+        }
+
+
 MODELS = {"lighton_ocr": LightOnOcr, "mistral_small4": MistralSmall4, "command_a_plus": CommandAPlus,
           "janus_pro": JanusPro, "internvl_hf": InternVlHf, "minicpmv4_6": MiniCpmV46, "minicpmv4_7": MiniCpmV47,
           "hunyuan_vl": HunyuanVl, "qwen2_5_omni": Qwen25Omni, "qwen3_omni": Qwen3Omni}
 # later releases of Transformers have it
-LATER_MODELS = {"minicpm_ocr": MiniCpmOcr}
+LATER_MODELS = {"minicpm_ocr": MiniCpmOcr, "muse_spark": MuseSpark}
 # their published code is not in Transformers
 REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl, "sensenova_u1": SenseNovaU1,
                  "cogvlm": CogVlm, "cogvlm2": CogVlm2, "internvl": InternVl, "phi4_vision": Phi4Vision,
                  "internvl_internlm2": InternVlInternLm2, "dots_ocr": DotsOcr, "step3_vl": Step3Vl,
-                 "step3p7": Step3p7, "ling3_vl": Ling3Vl}
+                 "step3p7": Step3p7, "ling3_vl": Ling3Vl, "mimo_v2_mm": MimoV2Omni}
 
 
 def answered(vlm, images):
@@ -3909,7 +4555,7 @@ def record(vlm, llama):
                     _, moved = vlm.answer(vlm.inputs(turns, images), fed=tokens)
             wrong[name] = max(wrong[name], (moved - logits).abs().max().item())
     golden = {"image_token": vlm.image_token, "images": vlm.IMAGES, "pixels": pixels, "chats": chats, "wrong": wrong,
-              "clips": vlm.CLIPS, "videos": vlm.VIDEOS}
+              "clips": vlm.CLIPS, "sample_rate": vlm.SAMPLE_RATE, "hiss": vlm.HISS, "videos": vlm.VIDEOS}
     if vlm.as_gguf:
         with vlm.as_gguf():
             golden["gguf_chats"], _ = answered(vlm, images)

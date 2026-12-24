@@ -493,9 +493,9 @@ impl AttentionBackend for FlashInferAttentionBackend {
         AttentionBackendKind::FlashInfer
     }
 
-    // every CUDA layer of one K/V head dim: fattn decodes the shapes it can read, the gather the rest
+    // every CUDA layer, narrower values in rows as wide as K's: fattn decodes the shapes it can read, the gather the rest
     fn supports_layer(&self, spec: AttentionLayerSpec) -> bool {
-        cfg!(all(feature = "cuda", target_family = "unix")) && spec.k_head_dim == spec.v_head_dim
+        cfg!(all(feature = "cuda", target_family = "unix")) && spec.v_head_dim <= spec.k_head_dim
     }
 }
 

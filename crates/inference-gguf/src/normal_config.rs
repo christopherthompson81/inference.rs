@@ -471,6 +471,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_step35,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::MimoV2,
+        build: build_mimo2,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::ExaoneMoe,
         build: build_exaone_moe,
     },
@@ -1213,7 +1217,9 @@ impl<'a> MetadataView<'a> {
                 values
                     .iter()
                     .map(|value| {
-                        value_bool(value).ok_or_else(|| {
+                        // MiMo V2's are numbers
+                        let sliding = value_usize(value).map(|sliding| sliding != 0);
+                        value_bool(value).or(sliding).ok_or_else(|| {
                             NormalConfigSynthesisError::new(format!(
                                 "GGUF metadata `{key}` must contain only booleans"
                             ))
@@ -2403,6 +2409,77 @@ fn build_step35(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         "norm_expert_weight": normalized.unwrap_or(true),
         "swiglu_limits": limits("swiglu_clamp_exp")?,
         "swiglu_limits_shared": limits("swiglu_clamp_shexp")?,
+        "num_nextn_predict_layers": blocks - layers,
+        "tie_word_embeddings": metadata.tie_word_embeddings(),
+    }))
+}
+
+fn build_mimo2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let blocks = metadata.required_usize("block_count")?;
+    let missing = |key: &str| {
+        NormalConfigSynthesisError::new(format!("MiMo V2 requires `{}`", metadata.key(key)))
+    };
+    let pattern_key = "attention.sliding_window_pattern";
+    let pattern = metadata
+        .sliding_pattern(blocks)?
+        .ok_or_else(|| missing(pattern_key))?;
+    let kv_key = "attention.head_count_kv";
+    let key_values = metadata
+        .optional_usize_values(kv_key)?
+        .filter(|heads| !heads.is_empty())
+        .ok_or_else(|| missing(kv_key))?;
+    let heads_of = |sliding: bool| {
+        let mut heads = (pattern.iter().enumerate())
+            .filter(|(_, kind)| **kind == sliding)
+            .map(|(block, _)| key_values[block % key_values.len()]);
+        let first = heads.next();
+        match first.is_some_and(|first| heads.any(|other| other != first)) {
+            true => Err(NormalConfigSynthesisError::new(
+                "MiMo V2's layers of a type have as many K/V heads",
+            )),
+            false => Ok(first),
+        }
+    };
+    let (full_heads, sliding_heads) = (heads_of(false)?, heads_of(true)?);
+    let head_dim = metadata.required_usize("attention.key_length")?;
+    let rotary = metadata
+        .optional_usize("rope.dimension_count")?
+        .unwrap_or(head_dim);
+    let layers = transformer_block_count(metadata)?;
+    let theta = metadata.rope_theta(None)?;
+    let sliding_theta: Option<f64> = metadata.optional_f64("rope.freq_base_swa")?;
+    let value_scale: Option<f64> = metadata.optional_f64("attention.value_scale")?;
+    let scale: Option<f64> = metadata.optional_f64("expert_weights_scale")?;
+    Ok(json!({
+        "vocab_size": metadata.vocab_size()?,
+        "hidden_size": metadata.required_usize("embedding_length")?,
+        "intermediate_size": metadata.required_uniform_usize("feed_forward_length")?,
+        "num_hidden_layers": layers,
+        "num_attention_heads": metadata.required_uniform_nonzero_usize("attention.head_count")?,
+        "num_key_value_heads": full_heads.or(sliding_heads),
+        "swa_num_key_value_heads": sliding_heads,
+        "head_dim": head_dim,
+        "v_head_dim": metadata.optional_usize("attention.value_length")?,
+        "hybrid_layer_pattern": (pattern[..layers].iter())
+            .map(|&sliding| usize::from(sliding))
+            .collect::<Vec<_>>(),
+        "sliding_window": metadata.sliding_window()?,
+        // halfway past the rotated size, which the config's fraction rounds down to
+        "partial_rotary_factor": (rotary as f64 + 0.5).min(head_dim as f64) / head_dim as f64,
+        "rope_theta": theta,
+        "swa_rope_theta": sliding_theta,
+        "attention_value_scale": value_scale,
+        // either layout loads
+        "attention_projection_layout": "fused_qkv",
+        "layernorm_epsilon": metadata.norm_epsilon()?,
+        "max_position_embeddings": metadata.required_usize("context_length")?,
+        "n_routed_experts": metadata.required_usize("expert_count")?,
+        "num_experts_per_tok": metadata.required_usize("expert_used_count")?,
+        "moe_intermediate_size": metadata.required_uniform_usize("expert_feed_forward_length")?,
+        "moe_layer_freq": (0..layers)
+            .map(|layer| usize::from(metadata.layer_has_tensor(layer, ".ffn_gate_inp.")))
+            .collect::<Vec<_>>(),
+        "routed_scaling_factor": scale.filter(|scale| *scale != 0.0),
         "num_nextn_predict_layers": blocks - layers,
         "tie_word_embeddings": metadata.tie_word_embeddings(),
     }))
@@ -6121,6 +6198,7 @@ mod tests {
                 | NormalLoaderType::HunYuanMoEV1
                 | NormalLoaderType::Hy3
                 | NormalLoaderType::Step3p5
+                | NormalLoaderType::MimoV2
                 | NormalLoaderType::Qwen3Next
                 | NormalLoaderType::Qwen3_5Moe
                 | NormalLoaderType::Qwen4Exp
@@ -6592,6 +6670,16 @@ mod tests {
             );
         }
 
+        if matches!(loader, NormalLoaderType::MimoV2) {
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 128);
+            insert_u32(&mut metadata, architecture, "attention.value_length", 32);
+            for (key, values) in [
+                ("attention.sliding_window_pattern", [0, 1, 1, 0]),
+                ("attention.head_count_kv", [1, 2, 2, 1]),
+            ] {
+                insert_u32_array(&mut metadata, architecture, key, &values);
+            }
+        }
         if matches!(loader, NormalLoaderType::Step3p5) {
             insert_u32(&mut metadata, architecture, "attention.sliding_window", 512);
             let heads = [8, 12, 12, 12];

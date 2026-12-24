@@ -324,6 +324,12 @@ impl MultimodalLoader {
             )?,
             None => config,
         };
+        let config = match paths.get_audio_codec_config() {
+            Some(codec) => {
+                inference_nn::loaders::with_audio_codec(&config, &fs::read_to_string(codec)?)?
+            }
+            None => config,
+        };
         super::loaders::validate_lora_qk_rope_layout(&config, self.lora_adapters.is_some())?;
         let modalities = self.inner.modalities(&config)?;
         let residual_activations = self

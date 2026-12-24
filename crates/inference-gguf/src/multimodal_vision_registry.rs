@@ -34,6 +34,7 @@ use super::{
     lighton_ocr_bindings::{self, build_lighton_ocr_bindings, synthesize_lighton_ocr_config},
     ling3_vl_bindings::{self, build_ling3_vl_bindings, synthesize_ling3_vl_config},
     llama4_bindings::build_llama4_bindings,
+    mimo_v2_mm_bindings::{self, build_mimo_v2_mm_bindings, synthesize_mimo_v2_mm_config},
     minicpm_v_bindings::{self, build_minicpm_v_bindings, synthesize_minicpm_v_config},
     minimax_m3_vision_bindings::{
         self, build_minimax_m3_vl_bindings, synthesize_minimax_m3_vl_config,
@@ -42,6 +43,7 @@ use super::{
     mistral4_bindings::{self, build_mistral_small4_bindings, synthesize_mistral_small4_config},
     multimodal_binding_utils::{metadata_string, projector_type},
     muse_glimmer_bindings::{self, build_muse_glimmer_bindings},
+    muse_spark_bindings::{self, build_muse_spark_bindings, synthesize_muse_spark_config},
     nemotron_omni_bindings::{
         self, build_nemotron_omni_bindings, build_nemotron_omni_checkpoint_bindings,
         synthesize_nemotron_omni_config,
@@ -107,6 +109,7 @@ pub enum NativeMultimodalGgufFamily {
     MinimaxM3Vl,
     MERaLiON2,
     MuseGlimmer,
+    MuseSpark,
     NemotronOmni,
     /// Nemotron-H Omni's towers from the checkpoint's own safetensors shard (no published projector has Nano Omni's).
     NemotronOmniCheckpoint,
@@ -125,6 +128,7 @@ pub enum NativeMultimodalGgufFamily {
     VoxtralChat,
     YoutuVl,
     Ling3Vl,
+    MimoV2Mm,
 }
 
 pub struct NativeMultimodalGguf {
@@ -194,6 +198,8 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::VoxtralChat
                 | NativeMultimodalGgufFamily::YoutuVl
                 | NativeMultimodalGgufFamily::Ling3Vl
+                | NativeMultimodalGgufFamily::MimoV2Mm
+                | NativeMultimodalGgufFamily::MuseSpark
         ))
     )
 }
@@ -232,6 +238,7 @@ impl NativeMultimodalGgufFamily {
             Self::MinimaxM3Vl => MultimodalLoaderType::MinimaxM3Vl,
             Self::MERaLiON2 => MultimodalLoaderType::MERaLiON2,
             Self::MuseGlimmer => MultimodalLoaderType::MuseGlimmer,
+            Self::MuseSpark => MultimodalLoaderType::MuseSpark,
             Self::NemotronOmni | Self::NemotronOmniCheckpoint | Self::NemotronV2Vl => {
                 MultimodalLoaderType::NemotronOmni
             }
@@ -248,6 +255,7 @@ impl NativeMultimodalGgufFamily {
             Self::VoxtralChat => MultimodalLoaderType::VoxtralChat,
             Self::YoutuVl => MultimodalLoaderType::YoutuVl,
             Self::Ling3Vl => MultimodalLoaderType::BailingMoeV3Vl,
+            Self::MimoV2Mm => MultimodalLoaderType::MimoV2Mm,
         }
     }
 
@@ -295,6 +303,8 @@ impl NativeMultimodalGgufFamily {
             Self::SenseNovaU1 => synthesize_sensenova_u1_config(archive).map(Some),
             Self::YoutuVl => synthesize_youtu_vl_config(archive).map(Some),
             Self::Ling3Vl => synthesize_ling3_vl_config(archive).map(Some),
+            Self::MimoV2Mm => synthesize_mimo_v2_mm_config(archive).map(Some),
+            Self::MuseSpark => synthesize_muse_spark_config(archive).map(Some),
             _ => Ok(None),
         }
     }
@@ -325,6 +335,7 @@ impl NativeMultimodalGgufFamily {
             | Self::HunyuanVl
             | Self::Step3Vl
             | Self::Step3p7
+            | Self::MimoV2Mm
             | Self::CogVlm => RopePairing::HalfSplit,
             Self::Glm5NextVl
             | Self::Glm5v
@@ -345,6 +356,7 @@ impl NativeMultimodalGgufFamily {
             | Self::Llama4
             | Self::Sarashina2Vision
             | Self::MuseGlimmer
+            | Self::MuseSpark
             // NoPE attention: no rotary pairing applies
             | Self::NemotronOmni
             | Self::NemotronOmniCheckpoint
@@ -399,6 +411,7 @@ impl NativeMultimodalGgufFamily {
             Self::MiniCpmV => build_minicpm_v_bindings(archive),
             Self::MinimaxM3Vl => build_minimax_m3_vl_bindings(archive),
             Self::MuseGlimmer => build_muse_glimmer_bindings(archive),
+            Self::MuseSpark => build_muse_spark_bindings(archive),
             Self::NemotronOmni => build_nemotron_omni_bindings(archive),
             Self::NemotronOmniCheckpoint => build_nemotron_omni_checkpoint_bindings(archive),
             Self::NemotronV2Vl => nemotron_omni_bindings::build_nemotron_v2_vl_bindings(archive),
@@ -412,6 +425,7 @@ impl NativeMultimodalGgufFamily {
             Self::VoxtralChat => build_voxtral_bindings(archive),
             Self::YoutuVl => build_youtu_vl_bindings(archive),
             Self::Ling3Vl => build_ling3_vl_bindings(archive),
+            Self::MimoV2Mm => build_mimo_v2_mm_bindings(archive),
             Self::SenseNovaU1 => build_sensenova_u1_bindings(archive),
             Self::CogVlm => build_cogvlm_bindings(archive),
         }
@@ -419,7 +433,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 58] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 60] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,
@@ -537,6 +551,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 58] = [
         NativeMultimodalGgufFamily::MuseGlimmer,
     ),
     (
+        muse_glimmer_bindings::PROJECTOR,
+        muse_spark_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MuseSpark,
+    ),
+    (
         nemotron_omni_bindings::PROJECTOR,
         nemotron_omni_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::NemotronOmni,
@@ -595,6 +614,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 58] = [
         ling3_vl_bindings::PROJECTOR,
         ling3_vl_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::Ling3Vl,
+    ),
+    (
+        mimo_v2_mm_bindings::PROJECTOR,
+        mimo_v2_mm_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MimoV2Mm,
     ),
     (
         phi4_vision_bindings::PROJECTOR,
@@ -915,6 +939,18 @@ mod tests {
                 "bailingmoe3",
                 "ling3vl",
                 NativeMultimodalGgufFamily::Ling3Vl,
+                RopePairing::Adjacent,
+            ),
+            (
+                "mimo2",
+                "mimovl",
+                NativeMultimodalGgufFamily::MimoV2Mm,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "muse-spark",
+                "muse-glimmer",
+                NativeMultimodalGgufFamily::MuseSpark,
                 RopePairing::Adjacent,
             ),
             (

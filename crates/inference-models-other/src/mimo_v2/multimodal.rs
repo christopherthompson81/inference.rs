@@ -1,214 +1,247 @@
-//! Combined Xiaomi MiMo V2.5 multimodal model (`MiMoV2VLForConditionalGeneration` /
-//! `MiMoV2OmniForConditionalGeneration`): wires `MimoVlVisionModel` and optional
-//! `MimoAudioEncoder` into `MimoV2Model`.
+//! MiMo V2.5 and V2.6 with their eyes and ears: the text decoder behind a vision tower and an audio codec's encoder,
+//! every token of a prompt counted, and a video's grids each between the time they show and what is heard meanwhile.
 
-use std::any::Any;
-use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
-
-use inference_quant::{QuantizedConfig, ShardedVarBuilder};
+use inference_audio::mel::{MagnitudeLogMel, htk_filterbank};
+use inference_quant::ShardedVarBuilder;
 use inference_tensor::{Device, Result, Tensor};
 
 use crate::{
-    amoe::AnyMoeBaseModelMixin,
-    kv_cache::EitherCache,
-    media_inputs::media::place_token_features,
-    model::{IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata, NormalModel},
-    paged_attention::{
-        AttentionImplementation, ModelConfigMetadata, encoder_cache::EncoderCacheManager,
-    },
+    decoder::CausalLm,
+    model::NormalLoadingMetadata,
+    paged_attention::AttentionImplementation,
     utils::unvarbuilder::UnVarBuilder,
+    vision::omni::{
+        OmniClip, OmniModel, OmniNames, OmniTowers,
+        inputs::{
+            ClipFeatures, MediaPositions, OmniInputsProcessor, OmniPixels, OmniSpec, OmniTokens,
+            PatchShape, StampedVideo, VideoPixels, VideoPrompt,
+        },
+    },
 };
 
 use super::{
-    MimoV2Config, MimoV2Model, audio::MimoAudioConfig, audio::MimoAudioEncoder,
-    vision::MimoVlVisionConfig, vision::MimoVlVisionModel,
+    MimoV2Config,
+    audio::{MimoAudioConfig, MimoAudioTower, MimoCodecConfig, clip_features},
+    vision::{MimoVisionConfig, MimoVisionTower},
 };
 
-const MODEL: &str = "MiMoV2";
-const ENCODER_CACHE_ENTRIES: usize = 32;
+pub(crate) const MODEL: &str = "MiMo V2";
+pub(crate) const TEXT: &str = "model";
+pub(crate) const LM_HEAD: &str = "lm_head";
+pub const SPECIAL_TOKENS: &[&str] = &["<|image_pad|>", "<|video_pad|>", "<|audio_pad|>"];
+pub const IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+const VISION_TOWER: &str = "visual";
+const IMAGE_MEAN: [f64; 3] = [0.485, 0.456, 0.406];
+const IMAGE_STD: [f64; 3] = [0.229, 0.224, 0.225];
+// what a clip is resampled to before it is refused
+const DEAF_SAMPLE_RATE: u32 = 24_000;
+const MEL_FLOOR: f32 = 1e-7;
 
+/// The tokens and limits of the model's `processor_config`.
 #[derive(Debug, Clone, inference_json::FromJson)]
-pub struct MimoV2MmConfig {
+pub struct MimoProcessorConfig {
     pub image_token_id: u32,
-    #[serde(default)]
-    pub audio_token_id: Option<u32>,
-    pub vision_config: MimoVlVisionConfig,
-    #[serde(default)]
+    pub video_token_id: u32,
+    pub audio_token_id: u32,
+    pub vision_start_token_id: u32,
+    pub vision_end_token_id: u32,
+    pub video_start_token_id: u32,
+    pub video_end_token_id: u32,
+    pub audio_start_token_id: u32,
+    pub audio_end_token_id: u32,
+    pub image_min_pixels: usize,
+    pub image_max_pixels: usize,
+    pub video_min_pixels: usize,
+    pub video_max_pixels: usize,
+    pub video_total_max_pixels: usize,
+    pub audio_input_id_per_second: f64,
+    pub audio_group_size: usize,
+    pub fps: f64,
+    pub max_frames: usize,
+}
+
+/// What `config.json` says beside the text decoder.
+#[derive(Debug, Clone, inference_json::FromJson)]
+pub struct MimoMediaConfig {
+    pub vision_config: MimoVisionConfig,
     pub audio_config: Option<MimoAudioConfig>,
-    pub text_config: MimoV2Config,
-    #[serde(default)]
-    pub quantization_config: Option<QuantizedConfig>,
+    pub processor_config: MimoProcessorConfig,
+    /// The codec's own config, which loading adds from its folder.
+    pub audio_tokenizer: Option<MimoCodecConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MimoV2MmConfig {
+    pub text: MimoV2Config,
+    pub media: MimoMediaConfig,
 }
 
 impl MimoV2MmConfig {
-    pub fn propagate_quantization_config(&mut self) {
-        if self.text_config.quantization_config.is_none() && self.quantization_config.is_some() {
-            self.text_config.quantization_config = self.quantization_config.clone();
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct MimoV2MmSpecificArgs {
-    pub audio_mel: Option<Tensor>,
-}
-
-pub struct MimoV2MmModel {
-    vision: MimoVlVisionModel,
-    audio: Option<MimoAudioEncoder>,
-    text: MimoV2Model,
-    image_token_id: u32,
-    audio_token_id: Option<u32>,
-    encoder_cache: Arc<Mutex<EncoderCacheManager>>,
-}
-
-impl MimoV2MmModel {
-    pub fn new(
-        cfg: &MimoV2MmConfig,
-        vb: ShardedVarBuilder,
-        normal_loading_metadata: NormalLoadingMetadata,
-        attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
-        let mut cfg = cfg.clone();
-        cfg.propagate_quantization_config();
-        let dev = normal_loading_metadata.real_device.clone();
-        let tower_vb = vb.clone().without_lora_registry().set_device(dev);
-        let vision = MimoVlVisionModel::new(
-            &cfg.vision_config,
-            cfg.text_config.hidden_size,
-            tower_vb.pp("vision_tower"),
-        )?;
-        let audio = match &cfg.audio_config {
-            Some(acfg) => Some(MimoAudioEncoder::new(
-                acfg,
-                cfg.text_config.hidden_size,
-                tower_vb.pp("audio_tower"),
-            )?),
-            None => None,
-        };
-        let text = MimoV2Model::new(
-            &cfg.text_config,
-            vb.pp("language_model"),
-            normal_loading_metadata,
-            attention_mechanism,
-        )?;
+    pub fn from_json(config: &str) -> serde_json::Result<Self> {
         Ok(Self {
-            vision,
-            audio,
-            text,
-            image_token_id: cfg.image_token_id,
-            audio_token_id: cfg.audio_token_id,
-            encoder_cache: Arc::new(Mutex::new(EncoderCacheManager::new(ENCODER_CACHE_ENTRIES))),
+            text: MimoV2Config::from_json(config)?,
+            media: MimoMediaConfig::from_json(config)?,
         })
     }
 
-    pub fn num_mtp_layers(&self) -> usize {
-        self.text.num_mtp_layers()
+    /// The audio encoder and its codec, where the checkpoint has both.
+    pub(crate) fn hearing(&self) -> Option<(&MimoAudioConfig, &MimoCodecConfig)> {
+        self.media
+            .audio_config
+            .as_ref()
+            .zip(self.media.audio_tokenizer.as_ref())
     }
 
-    pub fn forward(
-        &self,
-        input_ids: &Tensor,
-        pixel_values: Option<Tensor>,
-        audio_mel: Option<Tensor>,
-        ctx: &mut ModelForwardContext<'_>,
-    ) -> Result<Tensor> {
-        let mut embeds = self.text.get_input_embeddings(input_ids)?;
-        let device = embeds.device().clone();
-        if let Some(pixel_values) = pixel_values {
-            let feats = self
-                .vision
-                .forward(&pixel_values)?
-                .to_device(&device)?
-                .to_dtype(embeds.dtype())?;
-            embeds = place_token_features(&embeds, input_ids, self.image_token_id, &feats, MODEL)?;
+    pub(crate) fn tower_elems(&self) -> usize {
+        self.media.vision_config.tower_elems()
+            + self
+                .hearing()
+                .map_or(0, |(audio, codec)| audio.elems() + codec.elems())
+    }
+
+    fn tokens(&self) -> OmniTokens {
+        let tokens = &self.media.processor_config;
+        OmniTokens {
+            image: tokens.image_token_id,
+            video: tokens.video_token_id,
+            audio: tokens.audio_token_id,
+            sound_ends: Some([tokens.audio_start_token_id, tokens.audio_end_token_id]),
         }
-        if let (Some(audio), Some(mel), Some(audio_tok)) =
-            (&self.audio, audio_mel, self.audio_token_id)
-        {
-            let feats = audio
-                .forward(&mel)?
-                .to_device(&device)?
-                .to_dtype(embeds.dtype())?;
-            embeds = place_token_features(&embeds, input_ids, audio_tok, &feats, MODEL)?;
-        }
-        self.text.forward_embeds(embeds, ctx)
     }
 }
 
-impl crate::speculative::SpeculativeTargetMixin for MimoV2MmModel {}
-
-impl crate::model::BlockDiffusionMixin for MimoV2MmModel {}
-
-impl MultimodalModel for MimoV2MmModel {
-    fn supports_packed_prefill(&self) -> bool {
-        false
-    }
-
-    fn supports_mixed_media_batches(&self) -> bool {
-        false
-    }
-
-    fn forward(
-        &self,
-        input_ids: &Tensor,
-        pixel_values: Option<Tensor>,
-        model_specific_args: Box<dyn Any>,
-        ctx: &mut ModelForwardContext<'_>,
-    ) -> Result<Tensor> {
-        let audio_mel = model_specific_args
-            .downcast_ref::<MimoV2MmSpecificArgs>()
-            .and_then(|a| a.audio_mel.clone());
-        self.forward(input_ids, pixel_values, audio_mel, ctx)
-    }
-
-    fn cache(&self) -> &EitherCache {
-        NormalModel::cache(&self.text)
-    }
-
-    fn device(&self) -> &Device {
-        NormalModel::device(&self.text)
-    }
-
-    fn max_seq_len(&self) -> usize {
-        NormalModel::max_seq_len(&self.text)
-    }
-
-    fn config(&self) -> &ModelConfigMetadata {
-        NormalModel::config(&self.text)
-    }
-
-    fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn Any> {
-        Box::new(MimoV2MmSpecificArgs::default())
-    }
-
-    fn encoder_cache(&self) -> Option<&Mutex<EncoderCacheManager>> {
-        Some(&self.encoder_cache)
-    }
-
-    fn encoder_cache_counters(&self) -> Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)> {
-        Some(
-            self.encoder_cache
-                .lock()
-                .expect("encoder cache poisoned")
-                .counters(),
-        )
-    }
+struct Towers {
+    vision: MimoVisionTower,
+    audio: Option<MimoAudioTower>,
 }
 
-impl IsqModel for MimoV2MmModel {
+impl OmniTowers for Towers {
+    fn see(&self, patches: &Tensor, grid: &Tensor) -> Result<Vec<Tensor>> {
+        let grid = grid.flatten_all()?.to_vec1::<u32>()?;
+        let [time, rows, columns] = grid[..] else {
+            inference_tensor::bail!("{MODEL} sees one image at a time");
+        };
+        Ok(vec![self.vision.forward(patches, [time, rows, columns])?])
+    }
+
+    fn hear(&self, clip: &OmniClip, device: &Device) -> Result<Tensor> {
+        let Some(audio) = &self.audio else {
+            inference_tensor::bail!("this {MODEL} checkpoint came without its audio tokenizer");
+        };
+        let features = audio.forward(&clip.mel.to_device(device)?)?;
+        // the sound of a video is cut where its last frame ends
+        features.narrow(0, 0, clip.tokens)
+    }
+
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        let mut tensors = self.text.residual_tensors();
-        uvb.pp("vision_tower")
-            .extend(self.vision.residual_tensors());
+        self.vision.add_residual(&uvb.pp(VISION_TOWER));
         if let Some(audio) = &self.audio {
-            uvb.pp("audio_tower").extend(audio.residual_tensors());
+            audio.add_residual(&uvb);
         }
-        tensors.extend(uvb.to_safetensors());
-        tensors
+        uvb.to_safetensors()
     }
 }
 
-impl AnyMoeBaseModelMixin for MimoV2MmModel {}
+pub(crate) fn model(
+    cfg: &MimoV2MmConfig,
+    vb: ShardedVarBuilder,
+    is_gptx: bool,
+    metadata: NormalLoadingMetadata,
+    attention: AttentionImplementation,
+) -> Result<OmniModel> {
+    let device = metadata.real_device.clone();
+    let tower_vb = vb.clone().without_lora_registry().set_device(device);
+    let comm = metadata.mapper.get_comm_for(0)?;
+    let towers = Towers {
+        vision: MimoVisionTower::new(&cfg.media.vision_config, tower_vb.pp(VISION_TOWER), &comm)?,
+        audio: cfg
+            .hearing()
+            .map(|(audio, codec)| MimoAudioTower::new(audio, codec, &tower_vb))
+            .transpose()?,
+    };
+    let text = CausalLm::new(&cfg.text.decoder_spec()?, vb, is_gptx, metadata, attention)?;
+    let names = OmniNames {
+        model: MODEL,
+        text: TEXT,
+    };
+    Ok(OmniModel::new(names, cfg.tokens(), text, Box::new(towers)).with_counted_positions())
+}
+
+/// The log-mel of a clip and the tokens it becomes.
+#[allow(clippy::cast_possible_truncation)]
+fn clip_reader(
+    audio: MimoAudioConfig,
+    codec: MimoCodecConfig,
+) -> impl Fn(&[f32]) -> anyhow::Result<OmniClip> + Send + Sync {
+    let mel = MagnitudeLogMel {
+        n_fft: codec.nfft,
+        hop: codec.hop_length,
+        pad: codec.nfft / 2,
+        magnitude_eps: 0.0,
+        floor: MEL_FLOOR,
+        filters: htk_filterbank(codec.sampling_rate as u32, codec.nfft, codec.n_mels),
+    };
+    move |samples| {
+        let frames = mel.frames(samples);
+        let count = frames.len();
+        let mel = Tensor::from_vec(frames.concat(), (count, codec.n_mels), &Device::Cpu)?;
+        Ok(OmniClip {
+            mel: mel.t()?.contiguous()?,
+            valid_frames: count,
+            tokens: clip_features(&codec, &audio, count),
+            hash: 0,
+        })
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+pub fn inputs_processor(cfg: &MimoV2MmConfig, max_edge: Option<u32>) -> OmniInputsProcessor {
+    let processor = &cfg.media.processor_config;
+    let vision = &cfg.media.vision_config;
+    let (sample_rate, clip): (u32, ClipFeatures) = match cfg.hearing() {
+        Some((audio, codec)) => (
+            codec.sampling_rate as u32,
+            Box::new(clip_reader(audio.clone(), codec.clone())),
+        ),
+        None => (
+            DEAF_SAMPLE_RATE,
+            Box::new(|_| anyhow::bail!("this {MODEL} checkpoint has no audio tokenizer")),
+        ),
+    };
+    OmniInputsProcessor {
+        spec: OmniSpec {
+            model: MODEL,
+            tokens: cfg.tokens(),
+            shape: PatchShape {
+                patch: vision.patch_size,
+                merge: vision.spatial_merge_size,
+                temporal: vision.temporal_patch_size,
+            },
+            pixels: OmniPixels::Interpolated {
+                mean: IMAGE_MEAN,
+                std: IMAGE_STD,
+                limits: (processor.image_min_pixels, processor.image_max_pixels),
+                video: VideoPixels {
+                    min: processor.video_min_pixels,
+                    max: processor.video_max_pixels,
+                    total: processor.video_total_max_pixels as f64,
+                    slack: 1.0,
+                },
+            },
+            positions: MediaPositions::Counted,
+            video: VideoPrompt::Stamped(StampedVideo {
+                video_start: processor.video_start_token_id,
+                video_end: processor.video_end_token_id,
+                vision_start: processor.vision_start_token_id,
+                vision_end: processor.vision_end_token_id,
+                audio_tokens_per_second: processor.audio_input_id_per_second
+                    / processor.audio_group_size as f64,
+            }),
+            brackets: None,
+            sample_rate,
+            clip,
+        },
+        max_edge,
+    }
+}

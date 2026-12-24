@@ -29,7 +29,7 @@ use inference_nn::{
     serde_default_fn,
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
-use inference_quant::{QuantMethod, QuantizedConfig, Shard, ShardedVarBuilder};
+use inference_quant::{Mxfp4TensorNames, QuantMethod, QuantizedConfig, Shard, ShardedVarBuilder};
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 
 const DEFAULT_VOCAB_SIZE: usize = 129_280;
@@ -208,8 +208,8 @@ impl DeepseekV4Config {
         let mut cfg = self.clone();
         if let Some(QuantizedConfig::Fp8 { mxfp4_experts, .. }) = &mut cfg.quantization_config {
             *mxfp4_experts = match self.expert_dtype.as_deref() {
-                Some("fp4") => true,
-                Some("fp8") | None => false,
+                Some("fp4") => Some(Mxfp4TensorNames::NATIVE),
+                Some("fp8") | None => None,
                 Some(other) => {
                     inference_tensor::bail!("unsupported DeepSeek-V4 expert_dtype `{other}`")
                 }

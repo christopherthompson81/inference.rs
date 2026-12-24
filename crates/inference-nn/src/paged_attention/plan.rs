@@ -23,6 +23,7 @@ pub struct PrefixPrefillPlanInput {
     pub has_custom_mask: bool,
     pub causality_known: bool,
     pub head_size: usize,
+    pub value_size: usize,
     pub has_softcap: bool,
     pub has_sliding_window: bool,
     pub query_layout_is_dense: bool,
@@ -120,6 +121,7 @@ pub fn fattn_paged_prefill_supported(input: PrefixPrefillPlanInput) -> bool {
         && matches!(input.attention_backend, AttentionBackendKind::FlashInfer)
         && crate::attention::fattn_paged_supports(
             input.head_size,
+            input.value_size,
             input.q_heads,
             input.kv_heads,
             input.has_softcap,
@@ -615,6 +617,7 @@ pub fn prompt_prefill_workspace(
                     has_custom_mask: true,
                     causality_known: false,
                     head_size: model.k_head_dim_for_layer(layer_idx),
+                    value_size: model.v_head_dim_for_layer(layer_idx),
                     has_softcap: false,
                     has_sliding_window: input.has_sliding_window,
                     query_layout_is_dense,
@@ -705,6 +708,7 @@ fn prompt_plan_input(
         has_custom_mask: input.has_custom_mask,
         causality_known: input.causality_known,
         head_size: model.k_head_dim_for_layer(layer_idx),
+        value_size: model.v_head_dim_for_layer(layer_idx),
         has_softcap: features.has_softcap,
         has_sliding_window: input.has_sliding_window || features.has_sliding_window,
         query_layout_is_dense,
@@ -770,6 +774,7 @@ impl DecodePlan {
             matches!(attention_backend, AttentionBackendKind::Standard)
                 || !inference_fattn::paged_shape_supported(
                     spec.k_head_dim,
+                    spec.v_head_dim,
                     spec.q_heads,
                     spec.kv_heads,
                 )
@@ -939,6 +944,7 @@ mod tests {
             has_custom_mask: false,
             causality_known: true,
             head_size,
+            value_size: head_size,
             has_softcap,
             has_sliding_window,
             query_layout_is_dense: true,
@@ -966,6 +972,7 @@ mod tests {
             has_custom_mask: false,
             causality_known: true,
             head_size: 128,
+            value_size: 128,
             has_softcap: false,
             has_sliding_window: true,
             query_layout_is_dense: true,
@@ -983,6 +990,7 @@ mod tests {
         // 512 runs both GQA-batched (Gemma 4's full layers, 16 over 1) and MHA (one KV head each)
         let wide = PrefixPrefillPlanInput {
             head_size: 512,
+            value_size: 512,
             q_heads: 16,
             kv_heads: 1,
             ..input
@@ -1037,6 +1045,7 @@ mod tests {
             has_custom_mask: false,
             causality_known: true,
             head_size: 128,
+            value_size: 128,
             has_softcap: false,
             has_sliding_window: false,
             query_layout_is_dense: true,
@@ -1070,6 +1079,7 @@ mod tests {
             has_custom_mask: false,
             causality_known: true,
             head_size: 256,
+            value_size: 256,
             has_softcap: false,
             has_sliding_window: false,
             query_layout_is_dense: true,
