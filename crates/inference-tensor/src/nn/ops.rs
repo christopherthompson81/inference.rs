@@ -412,14 +412,14 @@ impl crate::CustomOp1 for SoftmaxLastDim {
         use crate::cuda_backend::cudarc::driver::{
             CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg,
         };
-        use crate::cuda_backend::{Map1, WrapErr, kernel_name, kernels};
+        use crate::cuda_backend::{MAX_GRID_YZ, Map1, WrapErr, kernel_name, kernels};
         use crate::{CudaDevice, WithDType};
 
         // a row past one chunk: a (max, sum) a chunk in the kernels' accumulator `A`, then a write combining its row's
         fn softmax_split<T: DeviceRepr + WithDType, A: DeviceRepr>(
             dev: &CudaDevice,
             src: &crate::cuda_backend::cudarc::driver::CudaView<'_, T>,
-            dst: &CudaSlice<T>,
+            dst: &crate::cuda_backend::cudarc::driver::CudaView<'_, T>,
             cfg: LaunchConfig,
             cols: i32,
         ) -> Result<()> {
@@ -488,15 +488,20 @@ impl crate::CustomOp1 for SoftmaxLastDim {
                     return Ok(dst);
                 }
                 let chunks = n_cols.div_ceil(SOFTMAX_CHUNK);
-                let cfg = LaunchConfig {
-                    grid_dim: (chunks as u32, n_rows, 1),
-                    block_dim: (SOFTMAX_SPLIT_BLOCK as u32, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                if T::DTYPE == crate::DType::F64 {
-                    softmax_split::<T, f64>(dev, &src, &dst, cfg, cols)?;
-                } else {
-                    softmax_split::<T, f32>(dev, &src, &dst, cfg, cols)?;
+                // a vision tower's rows, its heads by its patches, can outgrow one grid
+                for start in (0..el).step_by(MAX_GRID_YZ * n_cols) {
+                    let end = el.min(start + MAX_GRID_YZ * n_cols);
+                    let cfg = LaunchConfig {
+                        grid_dim: (chunks as u32, ((end - start) / n_cols) as u32, 1),
+                        block_dim: (SOFTMAX_SPLIT_BLOCK as u32, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let (src, dst) = (src.slice(start..end), dst.slice(start..end));
+                    if T::DTYPE == crate::DType::F64 {
+                        softmax_split::<T, f64>(dev, &src, &dst, cfg, cols)?;
+                    } else {
+                        softmax_split::<T, f32>(dev, &src, &dst, cfg, cols)?;
+                    }
                 }
                 Ok(dst)
             }
@@ -1616,13 +1621,30 @@ fn softmax_long_rows_match_the_cpu(device: &crate::Device) -> Result<()> {
 
 #[cfg(all(test, feature = "cuda"))]
 mod cuda_softmax_tests {
-    crate::gpu_cases!(cuda_cases, [softmax_long_rows]);
+    crate::gpu_cases!(cuda_cases, [softmax_long_rows, softmax_many_long_rows]);
 
     fn softmax_long_rows() -> crate::Result<()> {
         let Ok(device) = crate::Device::new_cuda(0) else {
             return Ok(());
         };
         super::softmax_long_rows_match_the_cpu(&device)
+    }
+
+    // more split rows than one grid holds
+    fn softmax_many_long_rows() -> crate::Result<()> {
+        use crate::{DType, Tensor};
+        let Ok(device) = crate::Device::new_cuda(0) else {
+            return Ok(());
+        };
+        const ROWS: usize = crate::cuda_backend::MAX_GRID_YZ + 3;
+        const COLS: usize = super::SOFTMAX_CHUNK + 1;
+        let probs = super::softmax_last_dim(&Tensor::ones((ROWS, COLS), DType::BF16, &device)?)?;
+        let want = half::bf16::from_f32(1. / COLS as f32).to_f32();
+        for row in [0, ROWS - 4, ROWS - 3, ROWS - 1] {
+            let row = probs.get(row)?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+            assert!(row.iter().all(|&p| p == want), "{} is not {want}", row[0]);
+        }
+        Ok(())
     }
 }
 

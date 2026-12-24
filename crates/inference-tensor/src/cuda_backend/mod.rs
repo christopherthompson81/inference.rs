@@ -44,9 +44,8 @@ fn grid_stride_config(elem_count: usize) -> LaunchConfig {
         shared_mem_bytes: 0,
     }
 }
-// The largest y and z grid dims, which im2col spends on the patch rows and the batch
-#[cfg(not(feature = "cudnn"))]
-const MAX_GRID_YZ: usize = 65535;
+// The largest y and z grid dims, which im2col spends on the patch rows and the batch, and a split softmax on its rows
+pub(crate) const MAX_GRID_YZ: usize = 65535;
 
 type ParamCache = HashMap<(DeviceId, Vec<usize>), Arc<CudaSlice<usize>>>;
 
