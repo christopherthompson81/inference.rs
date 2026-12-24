@@ -418,7 +418,7 @@ fn text_encoder_matches_the_reference() -> Result<()> {
     let device = Device::new_cuda(0)?;
     let refs = inference_tensor::safetensors::load(dump, &Device::Cpu)?;
     let dir = wan.join("text_encoder");
-    let cfg: crate::t5::Config =
+    let cfg: inference_nn::t5::T5Config =
         serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)
             .map_err(inference_tensor::Error::wrap)?;
     let shards = (1..=5)

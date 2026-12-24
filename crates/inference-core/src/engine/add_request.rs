@@ -475,12 +475,20 @@ impl Engine {
         if request.response.is_closed() {
             return Ok(());
         }
-        let prompt_tokens = self.fit_prompt_to_context(
+        let mut prompt_tokens = self.fit_prompt_to_context(
             prompt_tokens,
             truncate_sequence,
             request.sampling_params.max_len,
             request.id,
         )?;
+        if let Some(start) = get_mut_arcmutex!(self.pipeline).decoder_start_token() {
+            if request.return_raw_logits {
+                return Err(Box::new(Response::ValidationError(
+                    "an encoder-decoder model gives no logits for its prompt.".into(),
+                )));
+            }
+            prompt_tokens.push(start);
+        }
         if let Some(OneShotParams::Embedding(EmbeddingParams {
             token_vectors: Some(vectors),
             ..

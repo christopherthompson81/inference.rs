@@ -126,6 +126,15 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn token_window(&self) -> Option<usize> {
         None
     }
+    /// Whether the forward reads `ModelForwardContext::sequence_rows`.
+    fn reads_sequence_rows(&self) -> bool {
+        false
+    }
+    /// The token an encoder-decoder model's decoder starts from, which the engine appends to every prompt: the prompt
+    /// before it is the encoder's, and what the sequence generates follows it.
+    fn decoder_start_token(&self) -> Option<u32> {
+        None
+    }
     /// Whether Vulkan replays this model's decode steps from a capture by default (the model was measured, and checked
     /// with `scripts/vulkan_replay_check.py`); `INFERENCE_VULKAN_REPLAY` overrides it either way.
     fn replays_vulkan_decode(&self) -> bool {

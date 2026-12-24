@@ -1,8 +1,21 @@
 use super::normal_registry::CanonicalGgufArchitecture;
 use anyhow::{Context, Result, bail};
 use inference_nn::loaders::NormalLoaderType;
+use inference_nn::t5::gguf_names::{T5_GGUF_GATE, t5_native_name};
 use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding};
 use inference_tensor::{DType, quantized::gguf_file::Value};
+
+pub(crate) fn t5_bindings(archive: &GgufArchive) -> GgufBindingMap {
+    let gated = archive.tensors().contains_key(T5_GGUF_GATE);
+    archive
+        .tensors()
+        .keys()
+        .filter_map(|name| {
+            let native = t5_native_name(name, gated)?;
+            Some((native, GgufTensorBinding::tensor(name.clone())))
+        })
+        .collect()
+}
 
 pub fn build_normal_bindings(
     archive: &GgufArchive,
@@ -73,6 +86,9 @@ pub fn build_normal_bindings(
                 (name, binding.clone())
             })
             .collect());
+    }
+    if matches!(loader, NormalLoaderType::T5) {
+        return Ok(t5_bindings(archive));
     }
     let mut bindings = GgufBindingMap::new();
     let block_count = native_block_count(archive, architecture)?;

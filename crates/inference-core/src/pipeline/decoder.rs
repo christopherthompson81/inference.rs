@@ -310,6 +310,13 @@ impl DecoderPipeline {
         }
     }
 
+    fn reads_sequence_rows(&self) -> bool {
+        match &self.model {
+            DecoderModel::Text(model) => model.reads_sequence_rows(),
+            DecoderModel::Multimodal(_) => false,
+        }
+    }
+
     // the model's host work around a Vulkan replay (`NormalModel::before_vulkan_replay` and `after_vulkan_replay`)
     #[cfg(feature = "vulkan")]
     fn before_vulkan_replay(&self) -> inference_tensor::Result<()> {
@@ -414,6 +421,7 @@ struct StepInputs {
     recurrent_batch_kind: RecurrentBatchKind,
     adapter_leases: Arc<[Option<crate::AdapterLease>]>,
     token_window: Option<crate::model::TokenWindow>,
+    sequence_rows: Vec<crate::model::SequenceRow>,
     switch_slots: Option<Vec<u32>>,
 }
 
@@ -436,6 +444,7 @@ impl StepInputs {
                     recurrent_batch_kind: inputs.recurrent_batch_kind,
                     adapter_leases: inputs.adapter_leases,
                     token_window: inputs.token_window,
+                    sequence_rows: inputs.sequence_rows,
                     switch_slots: inputs.switch_slots,
                 }
             }
@@ -453,6 +462,7 @@ impl StepInputs {
                     recurrent_batch_kind: inputs.recurrent_batch_kind,
                     adapter_leases: inputs.adapter_leases,
                     token_window: inputs.token_window,
+                    sequence_rows: Vec::new(),
                     switch_slots: None,
                 }
             }
@@ -482,6 +492,9 @@ impl PreProcessingMixin for DecoderPipeline {
                 .switch_adapters
                 .as_ref()
                 .map(|adapters| adapters.routing().clone() as Arc<dyn Any>),
+            (None, None) if self.reads_sequence_rows() => {
+                Some(Arc::new(crate::model::SequenceRowsRequest) as Arc<dyn Any>)
+            }
             (None, token_window) => token_window.map(|request| Arc::new(request) as Arc<dyn Any>),
         }
     }
@@ -1581,6 +1594,13 @@ impl DecoderPipeline {
 }
 
 impl Pipeline for DecoderPipeline {
+    fn decoder_start_token(&self) -> Option<u32> {
+        match &self.model {
+            DecoderModel::Text(model) => model.decoder_start_token(),
+            DecoderModel::Multimodal(_) => None,
+        }
+    }
+
     fn whole_prompt(&self) -> bool {
         match &self.model {
             DecoderModel::Text(model) => model.bidirectional_prompt(),
@@ -1819,6 +1839,7 @@ impl Pipeline for DecoderPipeline {
                 recurrent_batch_kind,
                 adapter_leases,
                 token_window,
+                sequence_rows,
                 switch_slots,
             } = StepInputs::from_processor_output(&self.model, inputs);
             let lora_execution = match (&self.core.switch_adapters, &switch_slots) {
@@ -1947,7 +1968,8 @@ impl Pipeline for DecoderPipeline {
                 &flash_meta,
             )
             .with_recurrent_cache(self.model.cache(), recurrent_batch_kind)
-            .with_token_window(token_window.as_ref());
+            .with_token_window(token_window.as_ref())
+            .with_sequence_rows(&sequence_rows);
             let eager_result = inference_quant::with_lora_execution(lora_execution, || {
                 self.model
                     .forward(&input_ids, pixel_values, model_specific_args, &mut ctx)

@@ -533,6 +533,7 @@ fn native_or_hf_tokenizer(repo: &RepoFiles<'_>) -> Result<PathBuf> {
         }
         if native == inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE
             || native == inference_gguf::sentencepiece_tokenizer::SENTENCEPIECE_FILE
+            || native == inference_gguf::sentencepiece_tokenizer::SPIECE_FILE
         {
             repo.get("tokenizer_config.json")?;
         }

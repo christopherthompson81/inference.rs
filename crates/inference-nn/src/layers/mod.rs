@@ -713,6 +713,10 @@ impl F32RmsNorm {
     pub fn weight(&self) -> &Tensor {
         &self.w
     }
+
+    pub fn from_weight(w: Tensor, eps: f64) -> Self {
+        Self { w, eps }
+    }
 }
 
 impl F32RmsNorm {

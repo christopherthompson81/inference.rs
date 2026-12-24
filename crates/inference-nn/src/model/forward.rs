@@ -259,6 +259,18 @@ pub struct TokenWindowRequest {
     pub preceding: usize,
 }
 
+/// One batch row's sequence as the engine holds it, for a model that needs more of it than the step's tokens.
+#[derive(Clone, Debug)]
+pub struct SequenceRow {
+    /// The whole sequence, prompt first
+    pub tokens: Vec<u32>,
+    pub prompt_len: usize,
+}
+
+/// What a model asks the text inputs processor for to get a [`SequenceRow`] for each batch row.
+#[derive(Clone, Copy, Debug)]
+pub struct SequenceRowsRequest;
+
 pub struct ModelForwardContext<'a> {
     cache: ForwardCache<'a>,
     positions: ForwardPositions<'a>,
@@ -272,6 +284,7 @@ pub struct ModelForwardContext<'a> {
     recurrent_batch_kind: Option<RecurrentBatchKind>,
     requires_full_prefill_queries: bool,
     token_window: Option<&'a TokenWindow>,
+    sequence_rows: &'a [SequenceRow],
     // a captured decode step's window, `[rows, TokenWindow::decode_width]` u32 on the device
     decode_token_window: Option<&'a Tensor>,
 }
@@ -297,6 +310,7 @@ impl<'a> ModelForwardContext<'a> {
             recurrent_batch_kind: None,
             requires_full_prefill_queries: false,
             token_window: None,
+            sequence_rows: &[],
             decode_token_window: None,
         }
     }
@@ -321,6 +335,7 @@ impl<'a> ModelForwardContext<'a> {
             recurrent_batch_kind: None,
             requires_full_prefill_queries: false,
             token_window: None,
+            sequence_rows: &[],
             decode_token_window: None,
         }
     }
@@ -436,6 +451,16 @@ impl<'a> ModelForwardContext<'a> {
 
     pub fn token_window(&self) -> Option<&TokenWindow> {
         self.token_window
+    }
+
+    pub fn with_sequence_rows(mut self, rows: &'a [SequenceRow]) -> Self {
+        self.sequence_rows = rows;
+        self
+    }
+
+    /// Each batch row's sequence, for a model whose [`crate::model::NormalModel::reads_sequence_rows`] holds.
+    pub fn sequence_rows(&self) -> &'a [SequenceRow] {
+        self.sequence_rows
     }
 
     pub fn with_decode_token_window(mut self, window: Option<&'a Tensor>) -> Self {

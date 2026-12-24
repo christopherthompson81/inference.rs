@@ -72,7 +72,6 @@ impl SupportedArch for NormalLoaderType {
                 | Self::K2Horizon
                 | Self::Chameleon
                 | Self::Dots3Note
-                | Self::T5
         )
     }
 
@@ -669,9 +668,10 @@ impl SupportedArch for NormalLoaderType {
                 families: &["T5", "FLAN-T5", "mT5", "UMT5"],
                 modalities: m,
                 examples: &[
-                    ex!("google/flan-t5-xl", "FLAN-T5"),
-                    ex!("google/mt5-base", "mT5"),
-                    ex!("google/umt5-xxl", "UMT5"),
+                    ex!("google-t5/t5-small", "T5"),
+                    ex!("google/flan-t5-small", "FLAN-T5"),
+                    ex!("google/mt5-small", "mT5"),
+                    ex!("google/umt5-small", "UMT5"),
                 ],
             },
         }
@@ -1187,9 +1187,9 @@ impl SupportedArch for EmbeddingLoaderType {
                 ],
             },
             Self::T5Encoder => ArchMetadata {
-                families: &["T5 Encoder"],
+                families: &["Sentence-T5"],
                 modalities: &[Embedding],
-                examples: &[ex!("google/t5-v1_1-xxl")],
+                examples: &[ex!("sentence-transformers/sentence-t5-base")],
             },
         }
     }

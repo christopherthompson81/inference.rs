@@ -14,13 +14,12 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::MimoV2,
     NormalLoaderType::InternLm2,
     NormalLoaderType::InternLm3,
-    NormalLoaderType::T5,
     NormalLoaderType::BailingMoe,
     NormalLoaderType::BailingMoeV2,
     NormalLoaderType::SarvamMoe,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 91;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 92;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -67,6 +66,7 @@ pub enum CanonicalGgufArchitecture {
     Lfm2Moe,
     Inkling2Loop,
     SeedOss,
+    T5,
     Exaone,
     Exaone4,
     ExaoneMoe,
@@ -163,6 +163,7 @@ impl CanonicalGgufArchitecture {
             Self::Lfm2Moe => "lfm2moe",
             Self::Inkling2Loop => "inkling2_loop",
             Self::SeedOss => "seed_oss",
+            Self::T5 => "t5",
             Self::Exaone => "exaone",
             Self::Exaone4 => "exaone4",
             Self::ExaoneMoe => "exaone-moe",
@@ -269,6 +270,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "lfm2moe" => Ok(Self::Lfm2Moe),
             "inkling2_loop" => Ok(Self::Inkling2Loop),
             "seed_oss" => Ok(Self::SeedOss),
+            "t5" => Ok(Self::T5),
             "exaone" => Ok(Self::Exaone),
             "exaone4" => Ok(Self::Exaone4),
             "exaone-moe" => Ok(Self::ExaoneMoe),
@@ -558,6 +560,8 @@ pub const COMMON_TENSOR_REQUIREMENTS: &[&str] = &["token_embd.weight"];
 
 const NO_REQUIREMENTS: &[&str] = &[];
 const MOE_METADATA: &[&str] = &["{arch}.expert_count", "{arch}.expert_used_count"];
+const T5_METADATA: &[&str] = &["{arch}.attention.relative_buckets_count"];
+const T5_TENSORS: &[&str] = &["enc.blk.", "dec.blk."];
 const MLA_METADATA: &[&str] = &[
     "{arch}.attention.kv_lora_rank",
     "{arch}.attention.key_length_mla",
@@ -755,6 +759,7 @@ const LFM2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Lfm2];
 const LFM2_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Lfm2Moe];
 const INKLING2_LOOP_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Inkling2Loop];
 const SEED_OSS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SeedOss];
+const T5_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::T5];
 const LLADA_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Llada];
 const LLADA_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::LladaMoe];
 const DREAM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Dream];
@@ -1232,6 +1237,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::T5,
+        compatible_loaders: T5_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: T5_METADATA,
+        required_tensors: T5_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -2021,6 +2034,11 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     NativeModelAdapter {
         loader: NormalLoaderType::SeedOss,
         architectures: &[CanonicalGgufArchitecture::SeedOss],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::T5,
+        architectures: &[CanonicalGgufArchitecture::T5],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {

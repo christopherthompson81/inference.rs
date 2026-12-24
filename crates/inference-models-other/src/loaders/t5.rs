@@ -1,20 +1,27 @@
 use super::*;
 
-use crate::t5::{T5Config, T5EncoderModel, T5ForConditionalGeneration};
+use crate::t5::{T5Config, T5EncoderModel, T5ForConditionalGeneration, model_config};
 use inference_nn::model::EmbeddingModel;
 
-fn t5_model_config(cfg: &T5Config) -> Box<dyn ModelConfigLike> {
-    Box::new(ModelConfigMetadata {
-        max_seq_len: cfg.max_position_embeddings,
-        num_layers: cfg.decoder_layers(),
-        hidden_size: cfg.d_model,
-        num_kv_heads: cfg.num_heads,
-        num_attn_heads: cfg.num_heads,
-        sliding_window: None,
-        k_head_dim: cfg.d_kv(),
-        v_head_dim: cfg.d_kv(),
-        kv_cache_layout: inference_nn::paged_attention::KvCacheLayout::Standard,
-    })
+// where llama.cpp and transformers find a decoder layer's tensors
+const DECODER_LAYER_PATTERN: &str = r"^decoder\.block\.(\d+)\.";
+const ENCODER_LAYER_PATTERN: &str = r"^encoder\.block\.(\d+)\.";
+// the checkpoints ship no template: the encoder reads a message's text as it is, ended by `</s>`
+const CHAT_TEMPLATE: &str = "{% for message in messages %}{{ message['content'] }}{% if not loop.last %}\n{% endif %}{% endfor %}";
+
+fn encoder_layer_size(cfg: &T5Config) -> usize {
+    let feed_forwards = if cfg.is_gated() { 3 } else { 2 };
+    4 * cfg.d_model * cfg.inner_dim() + feed_forwards * cfg.d_model * cfg.d_ff
+}
+
+fn checkpoint_layer(pattern: &str, tensor_name: &str) -> Option<usize> {
+    Regex::new(pattern)
+        .ok()?
+        .captures(tensor_name)?
+        .get(1)?
+        .as_str()
+        .parse()
+        .ok()
 }
 
 /// `NormalModelLoader` for T5 / FLAN-T5 / mT5 / UMT5 encoder-decoder generation.
@@ -37,8 +44,29 @@ impl NormalModelLoader for T5Loader {
         )?))
     }
 
+    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn default_chat_template(&self, _config: &str) -> Option<String> {
+        Some(CHAT_TEMPLATE.to_string())
+    }
+
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(T5Config::from_json(config)?))
+    }
+
+    fn get_device_for_tensor(
+        &self,
+        config: &str,
+        _mapper: &dyn DeviceMapper,
+        loading_isq: bool,
+    ) -> Result<Arc<dyn Fn(String) -> DeviceForLoadTensor + Send + Sync + 'static>> {
+        layer_indexed_device(
+            DECODER_LAYER_PATTERN,
+            T5Config::from_json(config)?.decoder_layers(),
+            loading_isq,
+        )
     }
 }
 
@@ -80,10 +108,9 @@ impl DeviceMappedModelLoader for T5Loader {
             dtype,
             weight_pack_factor,
         )?;
-        let inner = cfg.num_heads * cfg.d_kv();
-        let ffn_mul = if cfg.is_gated_ffn() { 3 } else { 2 };
-        let enc_per = 4 * cfg.d_model * inner + ffn_mul * cfg.d_model * cfg.d_ff;
-        Ok(ends + (cfg.num_layers * enc_per) / weight_pack_factor * dtype.size_in_bytes())
+        Ok(ends
+            + cfg.num_layers * encoder_layer_size(&cfg) / weight_pack_factor
+                * dtype.size_in_bytes())
     }
 
     fn layer_sizes_in_bytes(
@@ -94,16 +121,24 @@ impl DeviceMappedModelLoader for T5Loader {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = T5Config::from_json(config)?;
-        let inner = cfg.num_heads * cfg.d_kv();
-        let ffn_mul = if cfg.is_gated_ffn() { 3 } else { 2 };
-        // Decoder layers have self-attention + cross-attention + FFN.
-        let dec_per = 8 * cfg.d_model * inner + ffn_mul * cfg.d_model * cfg.d_ff;
-        let bytes = dec_per / weight_pack_factor * dtype.size_in_bytes();
+        // a decoder layer attends twice
+        let elems = encoder_layer_size(&cfg) + 4 * cfg.d_model * cfg.inner_dim();
+        let bytes = elems / weight_pack_factor * dtype.size_in_bytes();
         Ok(vec![bytes; cfg.decoder_layers()])
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
-        Ok(t5_model_config(&T5Config::from_json(config)?))
+        let cfg = T5Config::from_json(config)?;
+        Ok(Box::new(model_config(&cfg, cfg.decoder_layers())))
+    }
+
+    fn checkpoint_layer_index(&self, _config: &str, tensor_name: &str) -> Option<usize> {
+        checkpoint_layer(DECODER_LAYER_PATTERN, tensor_name)
+    }
+
+    // T5's outlier activations lose whole tokens to one 8-bit block's rounding
+    fn residual_activations(&self, _config: &str) -> bool {
+        true
     }
 }
 
@@ -116,14 +151,13 @@ impl EmbeddingModelLoader for T5EncoderLoader {
         config: &str,
         vb: ShardedVarBuilder,
         normal_loading_metadata: NormalLoadingMetadata,
-        attention_mechanism: AttentionImplementation,
+        _attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn EmbeddingModel + Send + Sync>> {
         let cfg = T5Config::from_json(config)?;
         Ok(Box::new(T5EncoderModel::new(
             &cfg,
             vb,
             normal_loading_metadata,
-            attention_mechanism,
         )?))
     }
 
@@ -183,14 +217,16 @@ impl DeviceMappedModelLoader for T5EncoderLoader {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = T5Config::from_json(config)?;
-        let inner = cfg.num_heads * cfg.d_kv();
-        let ffn_mul = if cfg.is_gated_ffn() { 3 } else { 2 };
-        let enc_per = 4 * cfg.d_model * inner + ffn_mul * cfg.d_model * cfg.d_ff;
-        let bytes = enc_per / weight_pack_factor * dtype.size_in_bytes();
+        let bytes = encoder_layer_size(&cfg) / weight_pack_factor * dtype.size_in_bytes();
         Ok(vec![bytes; cfg.num_layers])
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
-        Ok(t5_model_config(&T5Config::from_json(config)?))
+        let cfg = T5Config::from_json(config)?;
+        Ok(Box::new(model_config(&cfg, cfg.num_layers)))
+    }
+
+    fn checkpoint_layer_index(&self, _config: &str, tensor_name: &str) -> Option<usize> {
+        checkpoint_layer(ENCODER_LAYER_PATTERN, tensor_name)
     }
 }

@@ -1407,6 +1407,7 @@ pub mod text_models_inputs_processor {
         pub recurrent_batch_kind: RecurrentBatchKind,
         pub adapter_leases: Arc<[Option<AdapterLease>]>,
         pub token_window: Option<crate::model::TokenWindow>,
+        pub sequence_rows: Vec<crate::model::SequenceRow>,
         /// each flattened token row's switched adapter slot (granite-switch), 0 for the base model
         pub switch_slots: Option<Vec<u32>>,
     }
@@ -1472,6 +1473,23 @@ pub mod text_models_inputs_processor {
                 )
             })
             .transpose()
+    }
+
+    fn requested_sequence_rows(
+        other_config: Option<&Arc<dyn Any>>,
+        input_seqs: &[&mut Sequence],
+        seq_indices: &[usize],
+    ) -> Vec<crate::model::SequenceRow> {
+        if !other_config.is_some_and(|config| config.is::<crate::model::SequenceRowsRequest>()) {
+            return Vec::new();
+        }
+        seq_indices
+            .iter()
+            .map(|&index| crate::model::SequenceRow {
+                tokens: input_seqs[index].get_toks().to_vec(),
+                prompt_len: input_seqs[index].prompt_tokens(),
+            })
+            .collect()
     }
 
     /// granite-switch: each flattened token row's adapter slot, and the ids with control tokens read as their
@@ -1592,6 +1610,8 @@ pub mod text_models_inputs_processor {
                     &seqlen_offsets,
                     &position_ids,
                 )?;
+                let sequence_rows =
+                    requested_sequence_rows(other_config.as_ref(), input_seqs, &seq_indices);
                 let (input_ids, switch_slots) = switch_inputs(
                     other_config.as_ref(),
                     input_seqs,
@@ -1609,6 +1629,7 @@ pub mod text_models_inputs_processor {
                     recurrent_batch_kind: RecurrentBatchKind::Prefill,
                     adapter_leases,
                     token_window,
+                    sequence_rows,
                     switch_slots,
                 });
                 Ok(InputProcessorOutput {
@@ -1654,6 +1675,8 @@ pub mod text_models_inputs_processor {
                     &seqlen_offsets,
                     &position_ids,
                 )?;
+                let sequence_rows =
+                    requested_sequence_rows(other_config.as_ref(), input_seqs, &seq_indices);
                 let (input_ids, switch_slots) = switch_inputs(
                     other_config.as_ref(),
                     input_seqs,
@@ -1671,6 +1694,7 @@ pub mod text_models_inputs_processor {
                     recurrent_batch_kind,
                     adapter_leases,
                     token_window,
+                    sequence_rows,
                     switch_slots,
                 });
                 Ok(InputProcessorOutput {

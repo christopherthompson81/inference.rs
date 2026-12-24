@@ -132,7 +132,7 @@ pub(crate) const KIMI_TIKTOKEN_TOKENIZER: &str = "tiktoken.model";
 // a slow tokenizer's files: the vocabulary, with its merges and config beside it
 pub(crate) const BPE_VOCAB: &str = "vocab.json";
 pub(crate) const BPE_MERGES: &str = "merges.txt";
-pub(crate) const NATIVE_TOKENIZERS: [&str; 7] = [
+pub(crate) const NATIVE_TOKENIZERS: [&str; 8] = [
     TEKKEN_TOKENIZER,
     QWEN_TIKTOKEN_TOKENIZER,
     KIMI_TIKTOKEN_TOKENIZER,
@@ -140,6 +140,7 @@ pub(crate) const NATIVE_TOKENIZERS: [&str; 7] = [
     inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE,
     BPE_VOCAB,
     inference_gguf::sentencepiece_tokenizer::SENTENCEPIECE_FILE,
+    inference_gguf::sentencepiece_tokenizer::SPIECE_FILE,
 ];
 // the slow tokenizer classes whose files build the fast one transformers converts them to
 const QWEN2_TOKENIZER_CLASSES: [&str; 2] = ["Qwen2Tokenizer", "Qwen2TokenizerFast"];
@@ -449,6 +450,8 @@ fn added_bos(config: &Value) -> Option<&str> {
 
 // the slow tokenizers add their BOS unless the config says not to
 fn load_sentencepiece(path: &Path) -> Result<Tokenizer> {
+    use inference_gguf::sentencepiece_tokenizer::SentencePieceExtras;
+
     let config: Value =
         serde_json::from_slice(&std::fs::read(path.with_file_name(TOKENIZER_CONFIG))?)?;
     let bos = config["bos_token"]
@@ -461,10 +464,19 @@ fn load_sentencepiece(path: &Path) -> Result<Tokenizer> {
         .filter(|(_, token)| token["special"] == true)
         .filter_map(|(id, token)| Some((id.parse().ok()?, token["content"].as_str()?.to_string())))
         .collect();
+    let extra_ids = config["extra_ids"]
+        .as_u64()
+        .map(usize::try_from)
+        .transpose()?;
     inference_gguf::sentencepiece_tokenizer::sentencepiece_tokenizer(
         &std::fs::read(path)?,
-        bos,
-        &special,
+        SentencePieceExtras {
+            bos,
+            // T5Tokenizer's own, which always closes a text
+            eos: config["eos_token"].as_str().filter(|_| extra_ids.is_some()),
+            extra_ids: extra_ids.unwrap_or(0),
+            special,
+        },
     )
 }
 
@@ -481,9 +493,10 @@ pub(crate) fn get_tokenizer<P: AsRef<Path> + Clone>(
         Some(inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE) => {
             Some(load_plamo_vocab(p.as_ref())?)
         }
-        Some(inference_gguf::sentencepiece_tokenizer::SENTENCEPIECE_FILE) => {
-            Some(load_sentencepiece(p.as_ref())?)
-        }
+        Some(
+            inference_gguf::sentencepiece_tokenizer::SENTENCEPIECE_FILE
+            | inference_gguf::sentencepiece_tokenizer::SPIECE_FILE,
+        ) => Some(load_sentencepiece(p.as_ref())?),
         Some(BPE_VOCAB) => Some(load_qwen2_vocab(p.as_ref())?),
         _ => None,
     };

@@ -60,6 +60,7 @@ pub mod perf_flags;
 pub mod prompt_text;
 pub mod sampler;
 pub mod speculative;
+pub mod t5;
 #[doc(hidden)]
 pub mod testing;
 pub mod topology;

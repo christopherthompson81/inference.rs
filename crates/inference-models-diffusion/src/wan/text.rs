@@ -4,23 +4,23 @@ use inference_quant::ShardedVarBuilder;
 use inference_tensor::{DType, Device, Result, Tensor};
 use tokenizers::Tokenizer;
 
-use crate::t5::{Config, T5EncoderModel};
+use inference_nn::t5::{T5Config, T5Encoder, t5_token_embedding};
 
 /// Prompt tokens the pipeline encodes (and pads the states to)
 pub const MAX_PROMPT_TOKENS: usize = 512;
 
 pub struct WanTextEncoder {
-    model: T5EncoderModel,
+    model: T5Encoder,
     tokenizer: Tokenizer,
     device: Device,
 }
 
 impl WanTextEncoder {
     /// From the diffusers `text_encoder` weights (in the builder's dtype) and `tokenizer/tokenizer.json`.
-    pub fn new(vb: ShardedVarBuilder, cfg: &Config, tokenizer: Tokenizer) -> Result<Self> {
+    pub fn new(vb: ShardedVarBuilder, cfg: &T5Config, tokenizer: Tokenizer) -> Result<Self> {
         let device = vb.device().clone();
         Ok(Self {
-            model: T5EncoderModel::load(vb, cfg, &device, false)?,
+            model: T5Encoder::new(cfg, t5_token_embedding(cfg, &vb)?, &vb)?,
             tokenizer,
             device,
         })

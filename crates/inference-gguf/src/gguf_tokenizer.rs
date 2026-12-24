@@ -4,6 +4,7 @@ use std::{collections::HashMap, sync::atomic::Ordering};
 
 use crate::metadata::ContentMetadata;
 use crate::plamo_tokenizer::{PlamoRuns, PlamoToken, PlamoTokenKind, plamo_tokenizer};
+use crate::sentencepiece_tokenizer::read_as_words;
 use ahash::AHashMap;
 use anyhow::Result;
 use inference_nn::utils::debug::DEBUG;
@@ -104,6 +105,8 @@ const MMBERT_PRE_TOKENIZER: &str = "mmbert";
 const SENTENCEPIECE_UNDERLINE: &str = "\u{2581}";
 // SentencePiece numbers `<unk>` 0 when the GGUF names none
 const SPM_DEFAULT_UNK: u32 = 0;
+// what llama.cpp takes in a T5-style vocabulary that names none, as its converter leaves T5's
+const UGM_DEFAULT_UNK: u32 = 2;
 
 pub struct GgufTokenizerConversion {
     pub tokenizer: Tokenizer,
@@ -547,12 +550,12 @@ fn spm_unigram_tokenizer(
     use tokenizers::pre_tokenizers::metaspace::{Metaspace, PrependScheme};
     use tokenizers::processors::template::TemplateProcessing;
 
-    let flag = |key: &str| -> Result<bool> {
+    let flag = |key: &str, default: bool| -> Result<bool> {
         Ok(values
             .get(key)
             .map(|v| v.to_bool())
             .transpose()?
-            .unwrap_or(false))
+            .unwrap_or(default))
     };
     let Some(scores) = p.scores.as_ref() else {
         anyhow::bail!("a SentencePiece Unigram GGUF needs `tokenizer.ggml.scores`");
@@ -563,39 +566,25 @@ fn spm_unigram_tokenizer(
         .cloned()
         .zip(scores.iter().map(|&score| score as f64))
         .collect();
-    let model =
-        Unigram::from(vocab, p.unk.map(|id| id as usize), false).map_err(anyhow::Error::msg)?;
-    let mut normalizers = Vec::new();
-    if let Some(charsmap) = values.get(CHARSMAP_KEY) {
-        let bytes = charsmap
+    let model = Unigram::from(
+        vocab,
+        Some(p.unk.unwrap_or(UGM_DEFAULT_UNK) as usize),
+        false,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let charsmap = match values.get(CHARSMAP_KEY) {
+        Some(charsmap) => charsmap
             .to_vec()?
             .iter()
             .map(|v| v.to_u8())
-            .collect::<std::result::Result<Vec<u8>, _>>()?;
-        normalizers.push(NormalizerWrapper::Precompiled(
-            Precompiled::from(&bytes).map_err(anyhow::Error::msg)?,
-        ));
-    }
-    let merge_spaces = flag(REMOVE_EXTRA_WHITESPACES_KEY)?;
-    if merge_spaces {
-        normalizers.push(NormalizerWrapper::Replace(
-            Replace::new(
-                tokenizers::normalizers::replace::ReplacePattern::Regex(" {2,}".to_string()),
-                " ",
-            )
-            .map_err(anyhow::Error::msg)?,
-        ));
-    }
-    // llama.cpp's UGM normalizer prefixes the first word whenever it merges spaces, whatever add_space_prefix says
-    let prepend = if p.add_space_prefix.unwrap_or(true) || merge_spaces {
-        PrependScheme::Always
-    } else {
-        PrependScheme::Never
+            .collect::<std::result::Result<Vec<u8>, _>>()?,
+        None => Vec::new(),
     };
     let token = |id: u32| p.tokens[id as usize].clone();
     let (bos, eos) = (
         p.bos.filter(|_| p.add_bos).map(token),
-        flag(ADD_EOS_KEY)?.then(|| token(p.eos)),
+        // T5's files leave it unsaid
+        flag(ADD_EOS_KEY, true)?.then(|| token(p.eos)),
     );
     let wrap = |input: &str, type_id: u32, lead: bool| {
         let mut parts = Vec::new();
@@ -609,7 +598,7 @@ fn spm_unigram_tokenizer(
         parts.join(" ")
     };
     // XLM-R's pair repeats the separator before the second segment
-    let second = match (&eos, flag(ADD_SEP_KEY)?) {
+    let second = match (&eos, flag(ADD_SEP_KEY, false)?) {
         (Some(eos), true) => format!("{eos}:0 {}", wrap("$B", 0, false)),
         _ => wrap("$B", 1, false),
     };
@@ -629,17 +618,27 @@ fn spm_unigram_tokenizer(
         .build()
         .map_err(anyhow::Error::msg)?;
     let mut tokenizer = Tokenizer::new(ModelWrapper::Unigram(model));
-    if !normalizers.is_empty() {
+    tokenizer.with_post_processor(Some(processors::PostProcessorWrapper::Template(post)));
+    // llama.cpp's UGM normalizer prefixes the first word whenever it merges spaces, whatever add_space_prefix says
+    if flag(REMOVE_EXTRA_WHITESPACES_KEY, false)? {
+        read_as_words(&mut tokenizer, &charsmap)?;
+        return Ok((tokenizer, TokenizerKind::Unigram));
+    }
+    if !charsmap.is_empty() {
         tokenizer
-            .with_normalizer(Some(NormalizerWrapper::Sequence(
-                normalizers::Sequence::new(normalizers),
+            .with_normalizer(Some(NormalizerWrapper::Precompiled(
+                Precompiled::from(&charsmap).map_err(anyhow::Error::msg)?,
             )))
             .map_err(anyhow::Error::msg)?;
     }
+    let prepend = if p.add_space_prefix.unwrap_or(true) {
+        PrependScheme::Always
+    } else {
+        PrependScheme::Never
+    };
     tokenizer.with_pre_tokenizer(Some(PreTokenizerWrapper::Metaspace(Metaspace::new(
         METASPACE, prepend, true,
     ))));
-    tokenizer.with_post_processor(Some(processors::PostProcessorWrapper::Template(post)));
     tokenizer.with_decoder(Some(DecoderWrapper::Metaspace(
         decoders::metaspace::Metaspace::new(METASPACE, prepend, true),
     )));
@@ -2424,6 +2423,11 @@ mod tests {
             .encode("hello  world", true)
             .map_err(anyhow::Error::msg)?;
         assert_eq!(single.get_ids(), [0, 4, 5, 2]);
+        // spaces around the text are no pieces, as SentencePiece trims them
+        let trimmed = tokenizer
+            .encode(" hello world  ", true)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(trimmed.get_ids(), [0, 4, 5, 2]);
         let pair = tokenizer
             .encode(("hello", "world"), true)
             .map_err(anyhow::Error::msg)?;
