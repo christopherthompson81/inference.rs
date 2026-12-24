@@ -9,11 +9,14 @@ use inference_tensor::backend::BackendStorage;
 use inference_tensor::cuda_backend::cudarc::driver::DevicePtr;
 use inference_tensor::{CpuStorage, CudaStorage, DType, Layout, Result, Shape, Storage, Tensor};
 
+const BITS: i32 = 4;
+// 4-bit codes in a word
+const PACK: usize = 8;
+
 struct MarlinMatMul {
     workspace: Tensor,
+    // AWQ's; GPTQ's are all the middle code, which its kernel holds
     qzeros: Option<Tensor>,
-    bits: i32,
-    is_awq: bool,
 }
 
 impl MarlinMatMul {
@@ -32,16 +35,19 @@ impl MarlinMatMul {
         let dev = qweight.device();
         let x_shape = x_l.dims();
         let weight_shape = qweight_l.dims();
-        // let zero_shape = self.qzeros.shape().dims();
         let scale_shape = scale_l.dims();
 
-        let pack_factor: usize = 32 / self.bits as usize;
-        let size_m = x_shape[0] * x_shape[1];
-        let size_k = weight_shape[0] * pack_factor * 2; //marlin format
+        let size_k = weight_shape[0] * PACK * 2; //marlin format
         let size_n = weight_shape[1] / 2; //marlin format
 
-        let mut out_shape: Vec<usize> = x_shape.to_vec();
-        out_shape[x_shape.len() - 1] = size_n;
+        let (Some((&width, rows)), true) = (x_shape.split_last(), x_l.is_contiguous()) else {
+            inference_tensor::bail!("Marlin takes contiguous rows")
+        };
+        if width != size_k {
+            inference_tensor::bail!("Marlin layer of {size_k} inputs got {width}")
+        }
+        let size_m: usize = rows.iter().product();
+        let out_shape = [rows, &[size_n]].concat();
         let oshape: Shape = out_shape.into();
 
         // Get cuda slices for all tensors
@@ -96,7 +102,7 @@ impl MarlinMatMul {
             )
         }
         let status = unsafe {
-            match (x.dtype(), self.is_awq) {
+            match (x.dtype(), self.qzeros.is_some()) {
                 (DType::F16, true) => marlin_awq_4bit_f16(
                     in_ptr,
                     qw_ptr as *const i32,
@@ -207,23 +213,18 @@ pub fn marlin_matmul(
     scale: &Tensor,
     qzeros: &Option<Tensor>,
     workspace: &Tensor,
-    bits: i32,
-    is_awq: bool,
 ) -> Result<Tensor> {
     let op = MarlinMatMul {
         qzeros: qzeros.to_owned(),
         workspace: workspace.to_owned(),
-        bits,
-        is_awq,
     };
     x.apply_op3(qweight, scale, op)
 }
 
 struct MarlinRepack {
+    // GPTQ's inputs in the order of their groups; none for AWQ
     perm: Option<Tensor>,
     k: i32,
-    bits: i32,
-    is_awq: bool, //awq or gptq
 }
 
 impl MarlinRepack {
@@ -238,10 +239,9 @@ impl MarlinRepack {
         let dev = qweight.device();
         let q_shape = qweight_l.dims();
         let mut out_shape: Vec<usize> = q_shape.to_vec();
-        let pack_factor = (32 / self.bits) as usize;
-        if self.is_awq {
-            out_shape[0] = out_shape[0] / pack_factor / 2;
-            out_shape[1] = out_shape[1] * pack_factor * 2;
+        if self.perm.is_none() {
+            out_shape[0] = out_shape[0] / PACK / 2;
+            out_shape[1] = out_shape[1] * PACK * 2;
         } else {
             out_shape[0] /= 2;
             out_shape[1] *= 2;
@@ -273,14 +273,14 @@ impl MarlinRepack {
 
         if HAVE_MARLIN_KERNELS {
             unsafe {
-                if self.is_awq {
+                if self.perm.is_none() {
                     awq_marlin_repack(
                         q_ptr as *const core::ffi::c_void,
                         perm_ptr,
                         out_ptr as *const core::ffi::c_void,
                         q_shape[0] as i32,
                         q_shape[1] as i32,
-                        self.bits,
+                        BITS,
                         dev.cuda_stream().cu_stream() as i64,
                     )
                 } else {
@@ -290,7 +290,7 @@ impl MarlinRepack {
                         out_ptr as *const core::ffi::c_void,
                         self.k,
                         q_shape[1] as i32,
-                        self.bits,
+                        BITS,
                         dev.cuda_stream().cu_stream() as i64,
                     )
                 }
@@ -332,14 +332,10 @@ pub fn marlin_weight_repack(
     qweight: &Tensor,
     perm: &Option<Tensor>,
     size_k: usize,
-    bits: i32,
-    is_awq: bool,
 ) -> Result<Tensor> {
     let op = MarlinRepack {
-        bits,
         perm: perm.to_owned(),
         k: size_k as i32,
-        is_awq,
     };
     qweight.apply_op1(op)
 }
