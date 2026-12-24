@@ -274,9 +274,8 @@ fn parse_safetensor_index(contents: &str) -> Result<Vec<String>> {
 ///   Falls back to `chat_template_file` if it is invalid. *The user must add the bos/unk/eos tokens manually if this
 ///   is used.*
 ///
-/// THE FOLLOWING IS IGNORED:
-/// After this, if the `chat_template_explicit` filename is specified (a json with one field: "chat_template" OR a jinja file),
-///  the chat template is overwritten with this chat template.
+/// - `chat_template_explicit` (a json with one field, "chat_template", or a jinja file) stands in where there is no
+///   template yet, and replaces the one in `tokenizer_config.json` if the model has a processor.
 #[allow(clippy::borrowed_box)]
 pub(crate) fn get_chat_template(
     paths: &dyn ModelPaths,
@@ -311,6 +310,7 @@ pub(crate) fn get_chat_template(
         );
         None
     };
+    let has_literal_template = chat_template_ovrd.is_some();
     let mut template: ChatTemplate = match chat_template_ovrd {
         Some(chat_template) => {
             // In this case the override chat template is being used. The user must add the bos/eos/unk toks themselves.
@@ -402,8 +402,15 @@ pub(crate) fn get_chat_template(
             }
         }
     };
-    // Overwrite to use any present `chat_template.json`, only if there is not one present already.
-    if template.chat_template.is_none()
+    // As in Transformers, a processor's `chat_template.json` comes before the template in its tokenizer's config.
+    let from_tokenizer = chat_template_fallback.is_none()
+        && !has_literal_template
+        && paths.get_template_filename().as_ref().is_some_and(|file| {
+            file.extension()
+                .is_some_and(|extension| extension == "json")
+        });
+    if (template.chat_template.is_none()
+        || (from_tokenizer && paths.get_preprocessor_config().is_some()))
         && let Some(chat_template_explicit) = chat_template_explicit
     {
         let ct = fs::read_to_string(chat_template_explicit).expect("Loading chat template failed.");
@@ -1113,6 +1120,53 @@ mod tests {
         let template = get_chat_template(&paths, Some(&jinja_path), None, None, None);
 
         assert_eq!(template.get_template_contents(), ["explicit"]);
+    }
+
+    #[test]
+    fn a_processor_template_comes_before_its_tokenizers() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let tokenizer = write("tokenizer_config.json", r#"{"chat_template":"tokenizer"}"#);
+        let processor = write("chat_template.json", r#"{"chat_template":"processor"}"#);
+        let preprocessor = write("preprocessor_config.json", "{}");
+        let named = tokenizer.to_string_lossy().into_owned();
+        let processor_name = processor.to_string_lossy().into_owned();
+        let template = |preprocessor_config: Option<_>, given: Option<&String>, embedded| {
+            let paths = LocalModelPaths {
+                tokenizer_filename: dir.path().join("tokenizer.json"),
+                config_filename: dir.path().join("config.json"),
+                template_filename: Some(tokenizer.clone()),
+                filenames: Vec::new(),
+                adapter_paths: AdapterPaths::None,
+                gen_conf: None,
+                preprocessor_config,
+                video_preprocessor_config: None,
+                processor_config: None,
+                chat_template_json_filename: Some(processor.clone()),
+                companion_config: None,
+                alignment_tokenizer: None,
+                prompt_encoder: None,
+            };
+            get_chat_template(&paths, None, Some(&processor_name), given, embedded)
+                .get_template_contents()
+                .concat()
+        };
+
+        assert_eq!(
+            template(Some(preprocessor.clone()), None, None),
+            "processor"
+        );
+        assert_eq!(template(None, None, None), "tokenizer");
+        assert_eq!(
+            template(Some(preprocessor.clone()), Some(&named), None),
+            "tokenizer"
+        );
+        let embedded = Some("embedded".to_string());
+        assert_eq!(template(Some(preprocessor), None, embedded), "embedded");
     }
 
     #[test]
