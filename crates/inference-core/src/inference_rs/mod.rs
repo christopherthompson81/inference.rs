@@ -343,6 +343,7 @@ impl InferenceRs {
         let device = pipeline_guard.device();
         let modalities = metadata.modalities.clone();
         let label_decision = metadata.label_decision.clone();
+        let token_vector_width = metadata.token_vector_width;
         let audio_transcriber = metadata.audio_transcriber;
         let speech_sample_rate = metadata.speech_sample_rate;
         // a sequence can't outgrow the paged KV cache, however long the model itself reads
@@ -385,6 +386,7 @@ impl InferenceRs {
             max_seq_len,
             generation_defaults,
             label_decision,
+            token_vector_width,
             audio_transcriber,
             speech_sample_rate,
         };

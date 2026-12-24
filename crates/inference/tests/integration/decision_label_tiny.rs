@@ -22,7 +22,7 @@ const CHOICE_TEMPERATURE: f32 = 2.0;
 const STATE: &str = "the app closes on upload";
 const PROBABILITY_TOLERANCE: f64 = 1e-5;
 
-async fn model(family: &str) -> anyhow::Result<(Model, tempfile::TempDir)> {
+async fn model(family: &str) -> anyhow::Result<(Model, [tempfile::TempDir; 2])> {
     let checkpoint = tiny_llama_checkpoint()?;
     let dir = tempfile::tempdir()?;
     write_tiny_gguf(
@@ -46,7 +46,7 @@ async fn model(family: &str) -> anyhow::Result<(Model, tempfile::TempDir)> {
         .with_force_cpu()
         .build()
         .await?;
-    Ok((model, checkpoint))
+    Ok((model, [checkpoint, dir]))
 }
 
 async fn tokens(model: &Model, text: &str) -> anyhow::Result<Vec<u32>> {
@@ -125,7 +125,7 @@ fn assert_close(got: &[f64], want: &[f64], what: &str) {
 
 #[tokio::test]
 async fn a_gguf_decision_profile_answers_by_label_logits() -> anyhow::Result<()> {
-    let (model, _checkpoint) = model("nimble").await?;
+    let (model, _dirs) = model("nimble").await?;
     let request: DecisionRequest = serde_json::from_value(serde_json::json!({
         "state": STATE,
         "questions": {
@@ -134,6 +134,8 @@ async fn a_gguf_decision_profile_answers_by_label_logits() -> anyhow::Result<()>
             "angry": {"type": "noul", "instructions": "Is the writer angry?"},
         },
     }))?;
+    // the profile is read from the loaded model, so an unloaded one has to come back first
+    crate::tiny_harness::unload_default(&model)?;
     let response = model.decide(request).await?;
 
     let route = format!("{STATE}\nWhich team?\nA: billing\nB: shipping\nC: technical\nCode:");
@@ -163,7 +165,7 @@ async fn a_gguf_decision_profile_answers_by_label_logits() -> anyhow::Result<()>
 // lfm2-d1 picks its labels per question: a choice's single-letter keys are its codes, a score reads its level digits
 #[tokio::test]
 async fn per_question_labels_score_by_their_best_spelling() -> anyhow::Result<()> {
-    let (model, _checkpoint) = model("lfm2-d1").await?;
+    let (model, _dirs) = model("lfm2-d1").await?;
     let request: DecisionRequest = serde_json::from_value(serde_json::json!({
         "state": STATE,
         "questions": {

@@ -25,6 +25,9 @@ use crate::{DeviceMapSetting, PagedAttentionConfig, Pipeline, Topology, TryIntoD
 use anyhow::Result;
 use futures::future::BoxFuture;
 use inference_gguf::embedding_gguf::EmbeddingGgufPooling;
+use inference_nn::embedding::late_interaction::{
+    LATE_INTERACTION_CONFIG, LateInteraction, TOKENIZER_CONFIG,
+};
 use inference_quant::IsqType;
 use inference_quant::safetensors::MmapedSafetensors;
 use inference_tensor::nn::{Linear, Module};
@@ -69,6 +72,7 @@ pub struct EmbeddingPipeline {
     // the task adapters a model ships beside its weights, applied per row
     task_lora: Option<Arc<crate::DynamicLoraRuntime>>,
     decision_spec: Option<Arc<inference_nn::decision::DecisionSpec>>,
+    late_interaction: Option<Arc<LateInteraction>>,
 }
 
 /// A loader for an embedding (non-quantized) model.
@@ -304,14 +308,16 @@ impl EmbeddingLoader {
                 ),
                 "an embedding model's first module is its Transformer"
             );
-            anyhow::ensure!(
-                modules_config
-                    .iter()
-                    .any(|module| matches!(module, EmbeddingModulePaths::Pooling { .. }))
-                    || self.inner.pools_last_token(&config)?,
-                "this is a late-interaction model (ColBERT): it gives a vector per token, and embeddings requests return one vector an input"
-            );
         }
+        let gives_token_vectors = !modules_config.is_empty()
+            && !modules_config
+                .iter()
+                .any(|module| matches!(module, EmbeddingModulePaths::Pooling { .. }))
+            && !self.inner.pools_last_token(&config)?;
+        anyhow::ensure!(
+            !gives_token_vectors || self.inner.hides_tokens(&config)?,
+            "this is a late-interaction model (ColBERT), which this architecture does not support"
+        );
 
         let pools_last_token = self.prepared.is_none()
             && !is_classifier
@@ -340,6 +346,7 @@ impl EmbeddingLoader {
                 self.inner.model_config(&config)?.hidden_size(),
             )));
         }
+        let mut vector_width = self.inner.model_config(&config)?.hidden_size();
         for module in &modules_config {
             match module {
                 EmbeddingModulePaths::Transformer { .. } => (),
@@ -367,12 +374,16 @@ impl EmbeddingLoader {
                         anyhow::bail!("Expected Identity activation function.");
                     }
 
+                    vector_width = out_f;
                     modules.push(Box::new(Linear::new(weight, bias)));
                 }
                 EmbeddingModulePaths::Normalize { .. } => {
                     modules.push(Box::new(Normalize));
                 }
             }
+        }
+        if gives_token_vectors {
+            modules.push(Box::new(Normalize));
         }
         let (model, tracker, task_lora, _) = super::loading::load_model(
             &*self.inner,
@@ -401,6 +412,27 @@ impl EmbeddingLoader {
             Some(source) => source.tokenizer.clone(),
             None => get_tokenizer(paths.get_tokenizer_filename(), None)?,
         };
+        let settings_dir = paths.get_config_filename().parent();
+        let late_interaction = match settings_dir.filter(|_| gives_token_vectors) {
+            Some(dir) => Some(Arc::new(LateInteraction::read(
+                dir,
+                &tokenizer,
+                vector_width,
+            )?)),
+            None => None,
+        };
+        let sidecars = settings_dir
+            .into_iter()
+            .flat_map(|dir| {
+                [
+                    SENTENCE_BERT_CONFIG,
+                    LATE_INTERACTION_CONFIG,
+                    TOKENIZER_CONFIG,
+                ]
+                .map(|f| dir.join(f))
+            })
+            .filter(|path| path.is_file())
+            .collect::<Vec<_>>();
 
         let modules_json = EmbeddingModulePaths::serialize_modules(&modules_config);
         // cloned out so the tracker lock is not held through calibration and the UQFF write
@@ -434,6 +466,7 @@ impl EmbeddingLoader {
                     preprocessor_filename: &None,
                     modules: Some(&modules_json),
                     module_paths: Some(&modules_config),
+                    sidecars: &sidecars,
                 },
             }),
         })?;
@@ -444,8 +477,11 @@ impl EmbeddingLoader {
         let has_causal_attention = self.inner.has_causal_attention(&config)?;
         let decision_spec = self.inner.decision_spec(&config)?.map(Arc::new);
         let model_max_seq_len = self.inner.model_config(&config)?.max_seq_len();
-        let max_seq_len = sentence_max_seq_length(paths.get_config_filename())
-            .map_or(model_max_seq_len, |len| len.min(model_max_seq_len));
+        let max_seq_len = match &late_interaction {
+            Some(model) => Some(model.document_length),
+            None => sentence_max_seq_length(paths.get_config_filename()),
+        }
+        .map_or(model_max_seq_len, |len| len.min(model_max_seq_len));
         let tracked_modules = tracker.get().clone();
         // rank-sliced layers re-slice at source read; inexpressible slices fall back per layer
         let source_weight_files =
@@ -483,6 +519,7 @@ impl EmbeddingLoader {
                     },
                     loaded_only_to_write: uqff.write().is_some(),
                     label_decision: prepared.and_then(|source| source.label_decision.clone()),
+                    token_vector_width: late_interaction.as_ref().map(|model| model.width),
                     audio_transcriber: None,
                     prompt_activation_bytes_per_token: None,
                     residual_activations: false,
@@ -492,6 +529,7 @@ impl EmbeddingLoader {
                 }),
                 mapper: pipeline_mapper,
                 modules,
+                late_interaction,
                 processor: Arc::new(EmbeddingProcessor {
                     has_causal_attention,
                 }),
@@ -704,6 +742,9 @@ impl Pipeline for EmbeddingPipeline {
     }
     fn embedding_tasks(&self) -> Option<Arc<inference_nn::embedding::EmbeddingTasks>> {
         self.embedding_tasks.clone()
+    }
+    fn late_interaction(&self) -> Option<Arc<LateInteraction>> {
+        self.late_interaction.clone()
     }
     fn decision_spec(&self) -> Option<Arc<inference_nn::decision::DecisionSpec>> {
         self.decision_spec.clone()

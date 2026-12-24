@@ -573,6 +573,7 @@ impl MultimodalLoader {
                     preprocessor_filename: paths.get_preprocessor_config(),
                     modules: None,
                     module_paths: None,
+                    sidecars: &[],
                 },
             }),
         })?;

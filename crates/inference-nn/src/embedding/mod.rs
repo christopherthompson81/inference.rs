@@ -1,5 +1,7 @@
 //! What an embedding model takes beside its token ids: a pair's segment ids and each row's task adapter.
 
+pub mod late_interaction;
+
 use inference_tensor::{D, DType, Result, Tensor};
 
 const JINA_V5_MODEL_TYPE: &str = "jina_embeddings_v5";
@@ -79,6 +81,8 @@ pub struct EmbeddingExtras {
     pub tasks: Option<TaskRows>,
     /// A decision model's question type and option markers per row.
     pub decision: Option<crate::decision::DecisionRows>,
+    /// How many of each row's tokens attention may read, from the first; `None` when it is all of them.
+    pub attended: Option<Vec<usize>>,
 }
 
 /// A linear layer's adapters, one per task, stacked: `a` is `[tasks, rank, in]`, `b` `[tasks, out, rank]`.

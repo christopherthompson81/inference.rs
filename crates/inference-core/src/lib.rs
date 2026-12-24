@@ -82,6 +82,7 @@ macro_rules! skip_without_cuda {
 }
 
 pub use inference_nn::decision;
+pub use inference_nn::embedding::late_interaction::max_sim;
 use inference_nn::get_mut_arcmutex;
 pub use inference_nn::loaders::{
     AlignedWord, AudioTranscriber, SpeakerPrompt, TimedSegment, TranscriptText,

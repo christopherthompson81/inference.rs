@@ -162,11 +162,11 @@ pub(crate) fn transcription_events(
     let mut request: TranscriptionRequest = parse_json(&rest)?;
     check_beam(&request)?;
     let model = (request.model != DEFAULT_MODEL_ID).then_some(request.model.as_str());
-    let decodes = state
-        .audio_transcriber(model)
-        .map_err(|error| ApiError::from_error(&error, ApiErrorKind::InvalidRequest))?
-        .is_some();
-    if decodes {
+    state
+        .resolve_alias_or_default(model)
+        .map_err(|error| ApiError::from_error(&error, ApiErrorKind::InvalidRequest))?;
+    // an unloaded model has no settings to read, and the engine refuses it once it is back
+    if matches!(state.audio_transcriber(model), Ok(Some(_))) {
         return Err(ApiError::invalid_request(
             "this model transcribes a recording whole; it does not stream one",
         ));

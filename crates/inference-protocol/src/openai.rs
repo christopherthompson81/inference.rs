@@ -1907,7 +1907,7 @@ pub struct EmbeddingResponse {
     pub usage: EmbeddingUsage,
 }
 
-/// Rerank request: score each document against the query with a cross-encoder (Cohere / Jina shape).
+/// Rerank request: score each document against the query with a cross-encoder or a ColBERT model (Cohere / Jina shape).
 #[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
 pub struct RerankRequest {
     /// Model ID; "default" targets the only loaded model.
@@ -1928,11 +1928,12 @@ pub struct RerankRequest {
     #[schema(example = false)]
     #[serde(default)]
     pub return_documents: bool,
-    /// Return the classifier's logit instead of its sigmoid.
+    /// Return a cross-encoder's logit instead of its sigmoid, or a ColBERT model's MaxSim sum instead of its mean.
     #[schema(example = false)]
     #[serde(default)]
     pub raw_scores: bool,
-    /// Truncate query and document pairs that exceed the model's context length instead of erroring.
+    /// Truncate query and document pairs that exceed the model's context length instead of erroring. A ColBERT model
+    /// always cuts its query to the length it was trained with.
     #[schema(example = json!(Option::None::<bool>))]
     #[serde(default)]
     pub truncate_sequence: Option<bool>,
@@ -1947,7 +1948,8 @@ pub struct RerankDocument {
 pub struct RerankResult {
     /// The document's position in the request.
     pub index: usize,
-    /// The sigmoid of the cross-encoder's logit, or the logit itself with `raw_scores`.
+    /// The sigmoid of the cross-encoder's logit, or a ColBERT model's MaxSim averaged over the query's tokens; the logit
+    /// or the sum with `raw_scores`.
     pub relevance_score: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<RerankDocument>,

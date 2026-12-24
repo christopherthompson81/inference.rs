@@ -142,6 +142,11 @@ pub enum RequestMessage {
         first: String,
         second: String,
     },
+    /// A query or a document for a late-interaction model, answered with its scored tokens' vectors in one run.
+    LateInteraction {
+        text: String,
+        is_query: bool,
+    },
     /// One typed question about a state, for a decision model, which scores each of its options.
     Decision {
         state: String,

@@ -5,10 +5,11 @@ use crate::{
     pipeline::{KvCache, NormalCache, is_inputs_processor_validation_error},
     prefix_cacher::MatchingCache,
     request::{DetokenizationRequest, NormalRequest, TokenizationRequest},
-    sequence::{EmbeddingParams, OneShotParams, SeqPreallocatedCache, SeqStepType},
+    sequence::{EmbeddingParams, OneShotParams, SeqPreallocatedCache, SeqStepType, TokenVectors},
     tools::{ToolCallFormat, ToolCallState, ToolChoice},
 };
 use either::Either;
+use inference_nn::embedding::late_interaction::LateInteractionPrompt;
 use inference_tensor::Tensor;
 use std::{
     ops::Deref,
@@ -28,6 +29,9 @@ use super::{
     AGENTIC_LOOP_REENTRY_SENTINEL, Engine, TERMINATE_ALL_NEXT_STEP,
     registered_tool_active_for_request,
 };
+
+const LATE_INTERACTION_ONLY_RANKS: &str = "this is a late-interaction model (ColBERT): it gives a vector per token, \
+     where an embeddings request returns one vector an input. Send it `/v1/rerank` requests";
 
 fn tools_for_chat_template(
     tools: Option<&[crate::Tool]>,
@@ -180,6 +184,7 @@ impl MessageExtras {
             RequestMessage::Embedding { .. }
             | RequestMessage::EmbeddingTokens { .. }
             | RequestMessage::EmbeddingPair { .. }
+            | RequestMessage::LateInteraction { .. }
             | RequestMessage::Decision { .. }
             | RequestMessage::DecisionTokens { .. } => extras.seq_step_type = SeqStepType::OneShot,
         }
@@ -419,6 +424,17 @@ impl Engine {
                 }));
                 (tokens, text)
             }
+            RequestMessage::LateInteraction { text, is_query } => {
+                let prompt = self.encode_late_interaction(&text, is_query)?;
+                extras.one_shot = Some(OneShotParams::Embedding(EmbeddingParams {
+                    token_vectors: Some(TokenVectors {
+                        attended: prompt.attended,
+                        scored: prompt.scored,
+                    }),
+                    ..Default::default()
+                }));
+                (prompt.ids, text)
+            }
             RequestMessage::Decision { state, question } => {
                 let (tokens, input) = self.encode_decision(&state, &question)?;
                 extras.one_shot = Some(OneShotParams::Embedding(EmbeddingParams {
@@ -465,6 +481,15 @@ impl Engine {
             request.sampling_params.max_len,
             request.id,
         )?;
+        if let Some(OneShotParams::Embedding(EmbeddingParams {
+            token_vectors: Some(vectors),
+            ..
+        })) = &mut extras.one_shot
+        {
+            vectors
+                .scored
+                .retain(|row| (*row as usize) < prompt_tokens.len());
+        }
 
         if let Some(defaults) = get_mut_arcmutex!(self.pipeline).generation_defaults() {
             request.sampling_params.fill_model_defaults(&defaults);
@@ -744,6 +769,7 @@ impl Engine {
             } => pipeline.validate_image_params(generation_params),
             _ => Ok(()),
         };
+        let late_interaction = pipeline.late_interaction().is_some();
         drop(pipeline);
         match (category, &request.messages) {
             (
@@ -767,6 +793,10 @@ impl Engine {
             (ModelCategory::Speech, RequestMessage::SpeechGeneration { .. }) => {
                 options_check.map_err(|err| Box::new(Response::ValidationError(err.into())))
             }
+            (ModelCategory::Embedding, RequestMessage::LateInteraction { .. }) => Ok(()),
+            (ModelCategory::Embedding, _) if late_interaction => Err(Box::new(
+                Response::ValidationError(LATE_INTERACTION_ONLY_RANKS.into()),
+            )),
             (
                 ModelCategory::Embedding,
                 RequestMessage::Embedding { .. }
@@ -939,6 +969,31 @@ impl Engine {
     }
 
     /// A text pair through the tokenizer's pair template: its tokens, its text, and each token's segment id.
+    fn encode_late_interaction(
+        &self,
+        text: &str,
+        is_query: bool,
+    ) -> Result<LateInteractionPrompt, Box<Response>> {
+        let (model, tokenizer) = {
+            let pipeline = get_mut_arcmutex!(self.pipeline);
+            (pipeline.late_interaction(), pipeline.tokenizer())
+        };
+        let (Some(model), Some(tokenizer)) = (model, tokenizer) else {
+            return Err(Box::new(Response::ValidationError(
+                "this is not a late-interaction model".into(),
+            )));
+        };
+        let ids = tokenizer
+            .encode_fast(text, true)
+            .map_err(|e| Box::new(Response::InternalError(anyhow::Error::msg(e).into())))?
+            .get_ids()
+            .to_vec();
+        Ok(match is_query {
+            true => model.query(ids),
+            false => model.document(ids),
+        })
+    }
+
     fn encode_pair(
         &self,
         first: String,
@@ -1025,6 +1080,9 @@ impl Engine {
             | RequestMessage::VoiceActivity { .. }
             | RequestMessage::LanguageId { .. }
             | RequestMessage::Diarization { .. } => Ok((vec![u32::MAX], String::new())),
+            RequestMessage::LateInteraction { .. } => {
+                unreachable!("a late-interaction text is encoded by encode_late_interaction")
+            }
             RequestMessage::EmbeddingPair { .. } => {
                 unreachable!("a pair is encoded by encode_pair")
             }

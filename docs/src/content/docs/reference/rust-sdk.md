@@ -95,7 +95,7 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 ```
-Each document scored against `query` by a cross-encoder, most relevant first. Through the engine, `rerank(RerankRequest)` takes the full `/v1/rerank` request, and `decide(DecisionRequest)` answers typed questions (choice, score, noul) with a [decision model](/guides/models/use-decision-models/), as `/v1/decisions` does.
+Each document scored against `query` by a cross-encoder or a ColBERT model, most relevant first. Through the engine, `rerank(RerankRequest)` takes the full `/v1/rerank` request, and `decide(DecisionRequest)` answers typed questions (choice, score, noul) with a [decision model](/guides/models/use-decision-models/), as `/v1/decisions` does.
 
 ## Speech recognition
 

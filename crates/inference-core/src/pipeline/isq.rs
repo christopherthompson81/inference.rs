@@ -38,6 +38,8 @@ const UQFF_MANAGED_METADATA_FILES: &[&str] = &[
     "generation_config.json",
     "processor_config.json",
     "preprocessor_config.json",
+    crate::pipeline::embedding::SENTENCE_BERT_CONFIG,
+    inference_nn::embedding::late_interaction::LATE_INTERACTION_CONFIG,
     inference_quant::UQFF_REPORT_JSON,
 ];
 
@@ -520,6 +522,8 @@ pub struct UqffFullSer<'a> {
     pub effective_chat_template: Option<&'a ChatTemplate>,
     pub modules: Option<&'a String>,
     pub module_paths: Option<&'a [EmbeddingModulePaths]>,
+    /// An embedding model's settings files, copied beside its config.
+    pub sidecars: &'a [PathBuf],
     pub generation_config: Option<&'a PathBuf>,
     pub config: String,
     pub processor_filename: &'a Option<PathBuf>,
@@ -1094,6 +1098,7 @@ fn write_uqff_metadata(
         effective_chat_template,
         modules,
         module_paths,
+        sidecars,
         generation_config,
         config,
         processor_filename,
@@ -1148,6 +1153,15 @@ fn write_uqff_metadata(
         );
         let cfg = std::fs::read(preprocessor_config).map_err(inference_tensor::Error::msg)?;
         std::fs::write(&preprocessor_out, cfg).map_err(inference_tensor::Error::msg)?;
+    }
+
+    for path in sidecars {
+        let name = path.file_name().expect("a settings file has a name");
+        info!(
+            "Copying settings to `{}`.",
+            display_parent.join(name).display()
+        );
+        std::fs::copy(path, metadata_parent.join(name)).map_err(inference_tensor::Error::msg)?;
     }
 
     if let Some(modules) = modules {

@@ -1,4 +1,4 @@
-//! OpenAI-compatible embeddings endpoint, reranking with a cross-encoder, and answers from a decision model.
+//! OpenAI-compatible embeddings endpoint, reranking with a cross-encoder or a ColBERT model, and answers from a decision model.
 
 use axum::response::Response;
 

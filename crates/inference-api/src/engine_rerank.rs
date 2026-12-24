@@ -1,8 +1,9 @@
-//! Reranking as an engine operation: a cross-encoder scores each (query, document) pair.
+//! Reranking as an engine operation: a cross-encoder scores each (query, document) pair, or a late-interaction model
+//! reads each text once and scores a document by the query's best token matches in it.
 
 use anyhow::Error as AnyhowError;
 use futures::future::join_all;
-use inference_core::{InferenceRs, RequestMessage};
+use inference_core::{InferenceRs, RequestMessage, max_sim};
 
 use crate::{
     api_error::{ApiError, ApiErrorKind},
@@ -35,19 +36,34 @@ pub(crate) async fn rerank(
 
     let model_override = (request.model != "default").then(|| request.model.clone());
     let truncate_sequence = request.truncate_sequence.unwrap_or(false);
-    let futures = request.documents.iter().map(|document| {
-        let state = state.clone();
-        let model_override = model_override.clone();
-        let message = RequestMessage::EmbeddingPair {
+    let vector_width = match state.make_resident(model_override.as_deref()).await {
+        Ok(()) => state.token_vector_width(model_override.as_deref()),
+        Err(e) => Err(e),
+    }
+    .map_err(|e| EmbeddingError::Internal(e.into()))?;
+    let query = vector_width.map(|_| RequestMessage::LateInteraction {
+        text: request.query.clone(),
+        is_query: true,
+    });
+    let documents = request.documents.iter().map(|document| match vector_width {
+        Some(_) => RequestMessage::LateInteraction {
+            text: document.clone(),
+            is_query: false,
+        },
+        None => RequestMessage::EmbeddingPair {
             first: request.query.clone(),
             second: document.clone(),
-        };
+        },
+    });
+    let futures = query.into_iter().chain(documents).map(|message| {
+        let state = state.clone();
+        let model_override = model_override.clone();
         async move { fetch(state, message, model_override.as_deref(), truncate_sequence).await }
     });
 
-    let mut results = Vec::with_capacity(request.documents.len());
     let (mut prompt_tokens, mut total_tokens) = (0usize, 0usize);
-    for (index, result) in join_all(futures).await.into_iter().enumerate() {
+    let mut outputs = Vec::with_capacity(request.documents.len() + 1);
+    for result in join_all(futures).await {
         let EmbeddingWithUsage {
             embedding,
             prompt_tokens: item_prompt_tokens,
@@ -56,21 +72,37 @@ pub(crate) async fn rerank(
             InferenceRs::maybe_log_error(state.clone(), e.as_ref());
             EmbeddingError::Internal(e)
         })?;
-        let [logit] = embedding[..] else {
-            return Err(EmbeddingError::Validation(AnyhowError::new(ApiError::new(
-                ApiErrorKind::InvalidRequest,
-                format!(
-                    "Reranking needs a cross-encoder that scores each pair with one logit; this model returned {} values.",
-                    embedding.len()
-                ),
-                Some("model_not_a_reranker"),
-                Some("model"),
-            ))));
-        };
-        let relevance_score = if request.raw_scores {
-            logit
+        prompt_tokens = prompt_tokens.saturating_add(item_prompt_tokens);
+        total_tokens = total_tokens.saturating_add(item_total_tokens);
+        outputs.push(embedding);
+    }
+    let mut outputs = outputs.into_iter();
+    let query = vector_width.and_then(|width| Some((width, outputs.next()?)));
+
+    let mut results = Vec::with_capacity(request.documents.len());
+    for (index, embedding) in outputs.enumerate() {
+        let relevance_score = if let Some((width, query)) = &query {
+            let score = max_sim(query, &embedding, *width);
+            match request.raw_scores {
+                true => score,
+                false => score / (query.len() / width) as f32,
+            }
         } else {
-            1.0 / (1.0 + (-logit).exp())
+            let [logit] = embedding[..] else {
+                return Err(EmbeddingError::Validation(AnyhowError::new(ApiError::new(
+                    ApiErrorKind::InvalidRequest,
+                    format!(
+                        "Reranking needs a cross-encoder that scores each pair with one logit, or a late-interaction (ColBERT) model; this model returned {} values.",
+                        embedding.len()
+                    ),
+                    Some("model_not_a_reranker"),
+                    Some("model"),
+                ))));
+            };
+            match request.raw_scores {
+                true => logit,
+                false => 1.0 / (1.0 + (-logit).exp()),
+            }
         };
         results.push(RerankResult {
             index,
@@ -79,8 +111,6 @@ pub(crate) async fn rerank(
                 text: request.documents[index].clone(),
             }),
         });
-        prompt_tokens = prompt_tokens.saturating_add(item_prompt_tokens);
-        total_tokens = total_tokens.saturating_add(item_total_tokens);
     }
     results.sort_by(|a, b| b.relevance_score.total_cmp(&a.relevance_score));
     if let Some(top_n) = request.top_n {

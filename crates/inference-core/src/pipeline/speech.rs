@@ -781,6 +781,7 @@ impl SpeechPipeline {
                 },
                 loaded_only_to_write: false,
                 label_decision: None,
+                token_vector_width: None,
                 audio_transcriber: None,
                 prompt_activation_bytes_per_token: None,
                 residual_activations: false,

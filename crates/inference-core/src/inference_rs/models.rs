@@ -181,6 +181,22 @@ impl InferenceRs {
             .ok_or(InferenceRsError::EnginePoisoned)
     }
 
+    /// The length of a late-interaction model's token vectors; `None` for any other model.
+    pub fn token_vector_width(
+        &self,
+        model_id: Option<&str>,
+    ) -> Result<Option<usize>, InferenceRsError> {
+        let resolved_model_id = self.resolve_alias_or_default(model_id)?;
+        let engines = self
+            .engines
+            .read()
+            .map_err(|_| InferenceRsError::EnginePoisoned)?;
+        engines
+            .get(&resolved_model_id)
+            .map(|engine_instance| engine_instance.config.token_vector_width)
+            .ok_or(InferenceRsError::EnginePoisoned)
+    }
+
     /// How a model serves transcription requests by decoding, when it is an audio-in decoder that transcribes.
     pub fn audio_transcriber(
         &self,

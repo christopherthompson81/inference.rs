@@ -46,6 +46,15 @@ pub struct EmbeddingParams {
     pub task: Option<usize>,
     /// A decision question's type embedding row and where each option's marker sits.
     pub decision: Option<DecisionInput>,
+    /// A text for late interaction, answered with a vector per token.
+    pub token_vectors: Option<TokenVectors>,
+}
+
+/// Which of a late-interaction prompt's tokens attention reads, from the first, and whose vectors are returned.
+#[derive(Clone, Debug)]
+pub struct TokenVectors {
+    pub attended: usize,
+    pub scored: Vec<u32>,
 }
 
 /// A decision question as the model reads it beside its tokens.
@@ -1869,6 +1878,13 @@ impl Sequence {
     pub fn decision_input(&self) -> Option<&DecisionInput> {
         match &self.one_shot {
             Some(OneShotParams::Embedding(params)) => params.decision.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn token_vectors(&self) -> Option<&TokenVectors> {
+        match &self.one_shot {
+            Some(OneShotParams::Embedding(params)) => params.token_vectors.as_ref(),
             _ => None,
         }
     }
