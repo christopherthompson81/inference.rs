@@ -518,6 +518,7 @@ pub(crate) fn media_processor_with_placeholder(
         template_action,
         image_placeholder,
         user_control_tokens: &[],
+        prompt_prefix: "",
     })
 }
 
@@ -527,6 +528,7 @@ pub(crate) struct MediaProcessor {
     pub template_action: MessagesAction,
     pub image_placeholder: Option<String>,
     pub user_control_tokens: &'static [&'static str],
+    pub prompt_prefix: &'static str,
 }
 
 impl Processor for MediaProcessor {
@@ -548,5 +550,9 @@ impl Processor for MediaProcessor {
 
     fn user_control_tokens(&self) -> &[&'static str] {
         self.user_control_tokens
+    }
+
+    fn prompt_prefix(&self) -> &'static str {
+        self.prompt_prefix
     }
 }

@@ -25,6 +25,7 @@ impl Idefics3VisionConfig {
             patch_size: self.patch_size,
             hidden_act: self.hidden_act,
             layer_norm_eps: self.layer_norm_eps,
+            ..Default::default()
         }
     }
 }

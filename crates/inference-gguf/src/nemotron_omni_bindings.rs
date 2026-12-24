@@ -496,7 +496,7 @@ fn map_f64(metadata: &HashMap<String, Value>, key: &str) -> Result<f64> {
     }
 }
 
-fn map_f32_list(metadata: &HashMap<String, Value>, key: &str) -> Result<Vec<f32>> {
+pub(super) fn map_f32_list(metadata: &HashMap<String, Value>, key: &str) -> Result<Vec<f32>> {
     let Some(Value::Array(values)) = metadata.get(key) else {
         bail!("GGUF metadata `{key}` must be a float list");
     };

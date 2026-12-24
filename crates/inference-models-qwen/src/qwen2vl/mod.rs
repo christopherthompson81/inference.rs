@@ -9,7 +9,6 @@ use std::{
 
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::{Context, DType, Device, IndexOp, Result, Tensor};
-use vision::Qwen2VLVisionModel;
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
@@ -29,12 +28,12 @@ use crate::{
         MropePositionSource, MultimodalEncoderKey, MultimodalEncoderOutputs,
         PackedMultimodalLayout, gather_packed_mrope_positions,
     },
+    vision::qwen2_vl::Qwen2VLVisionModel,
 };
 
 pub mod config;
 pub mod inputs_processor;
 pub mod text;
-pub mod vision;
 
 pub use config::Config;
 

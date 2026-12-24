@@ -11,4 +11,5 @@ pub struct ProcessorConfig {
     pub pixel_shuffle_ratio: Option<f32>,
     pub audio_seq_length: Option<usize>,
     pub video_max_soft_tokens: Option<usize>,
+    pub use_default_system_prompt: Option<bool>,
 }

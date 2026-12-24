@@ -8,7 +8,7 @@ use super::multimodal_binding_utils::{
 };
 
 const FAMILY: &str = "Mistral 3/Pixtral";
-const VISION_HEAD_COUNT: &str = "clip.vision.attention.head_count";
+pub(super) const VISION_HEAD_COUNT: &str = "clip.vision.attention.head_count";
 
 pub fn build_mistral3_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     validate_architecture(archive, "mistral3")?;
@@ -31,54 +31,60 @@ fn build_mistral3_bindings_from_inventory(
         "language_model.lm_head",
         FAMILY,
     )?;
-    bind_required_linear(
-        inventory,
-        &mut bindings,
-        "multi_modal_projector.linear_1",
-        "mm.1",
-    )?;
-    bind_required_linear(
-        inventory,
-        &mut bindings,
-        "multi_modal_projector.linear_2",
-        "mm.2",
-    )?;
-    bind_required(
-        inventory,
-        &mut bindings,
-        "multi_modal_projector.norm.weight",
-        "mm.input_norm.weight",
-    )?;
-    bind_required(
-        inventory,
-        &mut bindings,
-        "multi_modal_projector.patch_merger.merging_layer.weight",
-        "mm.patch_merger.weight",
-    )?;
-    bind_pixtral_vision(inventory, &mut bindings, vision_heads)?;
+    let names = PixtralNames {
+        family: FAMILY,
+        tower: "vision_tower",
+        projector: "multi_modal_projector",
+    };
+    bind_pixtral(inventory, &mut bindings, &names, vision_heads)?;
     Ok(bindings)
 }
 
-fn bind_pixtral_vision(
+/// Where a model keeps Pixtral's tower and Mistral 3's projector.
+pub(super) struct PixtralNames {
+    pub family: &'static str,
+    pub tower: &'static str,
+    pub projector: &'static str,
+}
+
+/// llama.cpp's Pixtral tower and projector, with the Q/K order its converter changes put back.
+pub(super) fn bind_pixtral(
     inventory: &TensorInventory<'_>,
     bindings: &mut GgufBindingMap,
+    names: &PixtralNames,
     vision_heads: usize,
 ) -> Result<()> {
+    let PixtralNames {
+        family,
+        tower,
+        projector,
+    } = names;
+    for (native, source) in [("linear_1", "mm.1"), ("linear_2", "mm.2")] {
+        let native = format!("{projector}.{native}");
+        bind_required_linear(inventory, bindings, &native, source)?;
+    }
+    for (native, source) in [
+        ("norm", "mm.input_norm.weight"),
+        ("patch_merger.merging_layer", "mm.patch_merger.weight"),
+    ] {
+        let native = format!("{projector}.{native}.weight");
+        bind_required(inventory, bindings, native, source)?;
+    }
     bind_required(
         inventory,
         bindings,
-        "vision_tower.patch_conv.weight",
+        format!("{tower}.patch_conv.weight"),
         "v.patch_embd.weight",
     )?;
     bind_required(
         inventory,
         bindings,
-        "vision_tower.ln_pre.weight",
+        format!("{tower}.ln_pre.weight"),
         "v.pre_ln.weight",
     )?;
 
-    for layer in inventory.require_layers("v.blk.", FAMILY)? {
-        let native = format!("vision_tower.transformer.layers.{layer}");
+    for layer in inventory.require_layers("v.blk.", family)? {
+        let native = format!("{tower}.transformer.layers.{layer}");
         let source = format!("v.blk.{layer}");
         bind_inverse_linear(
             inventory,

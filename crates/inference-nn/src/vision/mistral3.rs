@@ -3,9 +3,9 @@ use std::sync::Arc;
 use inference_quant::{Convolution, QuantMethod, ShardedVarBuilder, linear_b};
 use inference_tensor::{D, DType, Device, IndexOp, Module, Result, Tensor};
 
-use crate::attention::AttentionMask;
+use crate::attention::{AttentionMask, FlashParams, SdpaParams};
 use crate::{
-    layers::{self, GetFloatInfo, RmsNorm},
+    layers::{self, GetFloatInfo, RmsNorm, Sdpa},
     model::NormalLoadingMetadata,
     utils::unvarbuilder::UnVarBuilder,
 };
@@ -74,6 +74,18 @@ impl Mistral3VisionConfig {
             .unwrap_or(self.hidden_size / self.num_attention_heads)
     }
 
+    /// Weight elements of the tower, for sizing.
+    pub fn weight_elems(&self) -> usize {
+        let h = self.hidden_size;
+        let layer = 3 * h * self.intermediate_size + 4 * h * h + 2 * h;
+        self.num_channels * h * self.patch_size.pow(2) + h + self.num_hidden_layers * layer
+    }
+
+    /// The most patches an image has.
+    pub fn max_patches(&self) -> usize {
+        (self.image_size / self.patch_size).pow(2)
+    }
+
     /// Get rope_theta from either flat field or rope_parameters
     pub fn get_rope_theta(&self) -> f64 {
         self.rope_parameters
@@ -116,6 +128,7 @@ impl Attention {
         })
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     fn forward(
         &self,
         xs: &Tensor,
@@ -134,21 +147,31 @@ impl Attention {
 
         let (query_states, key_states) =
             emb.apply_rotary_emb_qkv(&query_states, &key_states, subsampled_positions)?;
-        let attn_weights = (query_states.matmul(&key_states.t()?)? * self.scale)?;
-
-        let attn_weights = match attention_mask {
-            AttentionMask::None | AttentionMask::CausalFlash => attn_weights,
-            AttentionMask::Custom(mask) => attn_weights.broadcast_add(mask)?,
+        let attended = match attention_mask {
+            AttentionMask::Custom(mask) => {
+                let scores = (query_states.matmul(&key_states.t()?)? * self.scale)?;
+                let scores = scores.broadcast_add(mask)?;
+                inference_tensor::nn::ops::softmax_last_dim(&scores)?.matmul(&value_states)?
+            }
+            // one image's patches all see each other
+            AttentionMask::None | AttentionMask::CausalFlash => Sdpa.run_attention(
+                &query_states,
+                &key_states,
+                &value_states,
+                &AttentionMask::None,
+                Some(&FlashParams::empty(false)),
+                &SdpaParams {
+                    n_kv_groups: 1,
+                    softcap: None,
+                    softmax_scale: self.scale as f32,
+                    sliding_window: None,
+                    sinks: None,
+                    chunk: None,
+                },
+            )?,
         };
-
-        let attn_weights = inference_tensor::nn::ops::softmax_last_dim(&attn_weights)?;
-
-        self.o_proj.forward(
-            &attn_weights
-                .matmul(&value_states)?
-                .transpose(1, 2)?
-                .reshape((b, patches, ()))?,
-        )
+        self.o_proj
+            .forward(&attended.transpose(1, 2)?.reshape((b, patches, ()))?)
     }
 }
 
@@ -457,7 +480,12 @@ impl Mistral3VisionModel {
             .repeat((patch_embeds.dim(0)?, 1, 1, 1))
     }
 
-    pub fn forward(&self, xs: &Tensor, image_sizes: Vec<(u32, u32)>) -> Result<Tensor> {
+    // the images' patches one after another, normed, with their table positions and each image's patch count
+    fn embed_patches(
+        &self,
+        xs: &Tensor,
+        image_sizes: &[(u32, u32)],
+    ) -> Result<(Tensor, Tensor, Vec<usize>)> {
         let patch_embeds = Convolution.forward_2d(&self.patch_conv, xs)?;
         let patch_embeds_list = image_sizes
             .iter()
@@ -478,29 +506,49 @@ impl Mistral3VisionModel {
         )?
         .unsqueeze(0)?;
         let patch_embeds = patch_embeds.apply(&self.ln_pre)?;
+        let positions = self.position_ids_in_meshgrid(&patch_embeds_list, patch_embeds.device())?;
+        let counts = patch_embeds_list
+            .iter()
+            .map(|p| Ok(p.dim(D::Minus2)? * p.dim(D::Minus1)?))
+            .collect::<Result<Vec<usize>>>()?;
+        Ok((patch_embeds, positions, counts))
+    }
 
-        let subsampled_positions =
-            Some(self.position_ids_in_meshgrid(&patch_embeds_list, patch_embeds.device())?);
-
-        let attention_mask = self.generate_block_attention_mask(
-            patch_embeds_list
-                .iter()
-                .map(|p| Ok(p.dim(D::Minus2)? * p.dim(D::Minus1)?))
-                .collect::<Result<Vec<usize>>>()?,
-            &patch_embeds,
-        )?;
-
+    pub fn forward(&self, xs: &Tensor, image_sizes: Vec<(u32, u32)>) -> Result<Tensor> {
+        let (patch_embeds, positions, counts) = self.embed_patches(xs, &image_sizes)?;
+        let attention_mask = self.generate_block_attention_mask(counts, &patch_embeds)?;
         self.transformer.forward(
             &patch_embeds,
             &self.patch_positional_embedding,
-            subsampled_positions.as_ref(),
-            &AttentionMask::Custom(attention_mask.clone()),
+            Some(&positions),
+            &AttentionMask::Custom(attention_mask),
+        )
+    }
+
+    /// As [`Self::forward`] for one unpadded image `(1, 3, height, width)`, without a mask the size of its scores.
+    pub fn forward_image(&self, xs: &Tensor) -> Result<Tensor> {
+        let (_, _, height, width) = xs.dims4()?;
+        let size = (
+            u32::try_from(height).map_err(inference_tensor::Error::wrap)?,
+            u32::try_from(width).map_err(inference_tensor::Error::wrap)?,
+        );
+        let (patch_embeds, positions, _) = self.embed_patches(xs, &[size])?;
+        self.transformer.forward(
+            &patch_embeds,
+            &self.patch_positional_embedding,
+            Some(&positions),
+            &AttentionMask::None,
         )
     }
 
     pub fn dtype(&self) -> DType {
         self.dtype
     }
+
+    pub fn device(&self) -> &Device {
+        self.patch_conv.weight().device()
+    }
+
     pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
 
@@ -521,6 +569,40 @@ impl Mistral3VisionModel {
 
         uvb.to_safetensors()
     }
+}
+
+/// The `(height, width)` Pixtral's image processor resizes to: inside `max`, each side rounded up to whole patches.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+pub fn pixtral_resized_dimensions(
+    (mut height, mut width): (usize, usize),
+    (max_height, max_width): (usize, usize),
+    patch_size: usize,
+) -> Result<(usize, usize)> {
+    if height == 0 || width == 0 {
+        inference_tensor::bail!("Mistral 3 image dimensions must be nonzero");
+    }
+    if max_height == 0 || max_width == 0 || patch_size == 0 {
+        inference_tensor::bail!("Mistral 3 resize configuration must be nonzero");
+    }
+    let ratio = (height as f64 / max_height as f64).max(width as f64 / max_width as f64);
+    if ratio > 1. {
+        height = ((height as f64 / ratio).floor() as usize).max(1);
+        width = ((width as f64 / ratio).floor() as usize).max(1);
+    }
+
+    let num_height_tokens = height.div_ceil(patch_size);
+    let num_width_tokens = width.div_ceil(patch_size);
+    let height = num_height_tokens
+        .checked_mul(patch_size)
+        .ok_or_else(|| inference_tensor::Error::msg("Mistral 3 resized height overflow"))?;
+    let width = num_width_tokens
+        .checked_mul(patch_size)
+        .ok_or_else(|| inference_tensor::Error::msg("Mistral 3 resized width overflow"))?;
+    Ok((height, width))
 }
 
 /// Configuration for the Pixtral patch merger and multimodal projector.

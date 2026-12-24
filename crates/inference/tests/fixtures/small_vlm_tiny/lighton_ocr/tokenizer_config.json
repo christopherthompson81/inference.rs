@@ -1,0 +1,1 @@
+{"tokenizer_class": "PreTrainedTokenizerFast", "bos_token": null, "eos_token": "<|im_end|>", "pad_token": "<|reserved|>", "add_bos_token": false, "add_eos_token": false, "clean_up_tokenization_spaces": false, "image_token": "<|image_pad|>", "image_break_token": "<|vision_pad|>", "image_end_token": "<|vision_end|>"}

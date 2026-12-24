@@ -1,0 +1,323 @@
+//! Tiny vision-language models in their published layouts, as safetensors and as llama.cpp's converted pairs, answering
+//! chats with and without images as the published implementations do (scripts/small_vlm_tiny_reference.py regenerates the
+//! fixtures).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use image::{DynamicImage, Rgb, RgbImage};
+use inference::{
+    GgufModelBuilder, Model, ModelDType, MultimodalMessages, MultimodalModelBuilder,
+    PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole,
+};
+use inference_models_llama::{
+    janus_pro::{JanusProConfig, inputs_processor::JanusProImagePrompt},
+    sarashina2_vision::{Sarashina2VisionConfig, inputs_processor::SarashinaImagePrompt},
+};
+use inference_models_qwen::lighton_ocr::{
+    LightOnOcrConfig, inputs_processor::LightOnOcrImagePrompt,
+};
+use inference_nn::kv_cache::CPU_KV_F32_ENV;
+use inference_nn::media_inputs::{
+    image_prompt::ImagePrompt, preprocessor_config::PreProcessorConfig,
+};
+
+#[path = "../support/traces.rs"]
+mod traces;
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/small_vlm_tiny");
+const GOLDEN: &str = "golden.json";
+const GGUF: &str = "model.gguf";
+const MMPROJ: &str = "mmproj.gguf";
+const GGUF_EXTENSION: &str = "gguf";
+const CPU_TOL: f32 = 5e-3;
+const CUDA_TOL: f32 = 6e-2;
+// a mistake the script tried must move some logit by this much
+const VISIBLE: f32 = 5.0 * CUDA_TOL;
+// one of an image's 256 levels is 40 times this
+const PIXEL_TOL: f32 = 2e-4;
+// a reload computes as the load that wrote it, so only rounding parts them
+const UQFF_TOL: f32 = 1e-3;
+
+#[derive(serde::Deserialize)]
+struct Turn {
+    role: String,
+    images: Vec<usize>,
+    text: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Chat {
+    turns: Vec<Turn>,
+    ids: Vec<u32>,
+    tokens: Vec<u32>,
+    logits: Vec<Vec<f32>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Pixels {
+    shape: Vec<usize>,
+    stride: usize,
+    samples: Vec<f32>,
+}
+
+#[derive(serde::Deserialize)]
+struct Golden {
+    image_token: u32,
+    /// width and height
+    images: Vec<(u32, u32)>,
+    pixels: Vec<Pixels>,
+    chats: Vec<Chat>,
+    /// what the converted pair answers, where its conversion leaves something out
+    gguf_chats: Option<Vec<Chat>>,
+    /// how far each mistake moves some logit
+    wrong: BTreeMap<String, f32>,
+}
+
+/// `picture` of the script.
+fn picture((width, height): (u32, u32)) -> DynamicImage {
+    DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+        let checks = if (x / 5 + y / 7) % 2 == 0 {
+            230
+        } else {
+            x * y % 200
+        };
+        Rgb([7 * x + 3 * y, checks, x * x + 5 * y].map(|value| (value % 256) as u8))
+    }))
+}
+
+fn copied(fixture: &Path, gguf: bool) -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    for entry in std::fs::read_dir(fixture)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == GGUF_EXTENSION) == gguf {
+            std::fs::copy(&path, dir.path().join(path.file_name().unwrap()))?;
+        }
+    }
+    Ok(dir)
+}
+
+fn request(golden: &Golden, chat: &Chat) -> RequestBuilder {
+    chat.turns
+        .iter()
+        .fold(MultimodalMessages::new(), |messages, turn| {
+            let role = match turn.role.as_str() {
+                "assistant" => TextMessageRole::Assistant,
+                _ => TextMessageRole::User,
+            };
+            let images = turn.images.iter().map(|&i| picture(golden.images[i]));
+            match turn.images.is_empty() {
+                true => messages.add_message(role, &turn.text),
+                false => messages.add_image_message(role, &turn.text, images.collect()),
+            }
+        })
+        .into()
+}
+
+fn log_softmax(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum = logits.iter().map(|l| (l - max).exp()).sum::<f32>().ln() + max;
+    logits.iter().map(|l| l - sum).collect()
+}
+
+/// The largest difference of a greedy answer's log-probabilities from the reference's, every token at every step, and
+/// the prompt tokens the prefix cache served.
+async fn difference(model: &Model, golden: &Golden, chat: &Chat) -> anyhow::Result<(f32, usize)> {
+    let vocab = chat.logits[0].len();
+    let response = model
+        .send_chat_request(
+            request(golden, chat)
+                .set_sampler_max_len(chat.tokens.len())
+                .set_sampler_topk(1)
+                .return_logprobs(true)
+                .set_sampler_topn_logprobs(vocab),
+        )
+        .await?;
+    anyhow::ensure!(
+        response.usage.prompt_tokens == chat.ids.len(),
+        "{} prompt tokens for {}",
+        response.usage.prompt_tokens,
+        chat.ids.len()
+    );
+    let steps = response.choices[0]
+        .logprobs
+        .as_ref()
+        .and_then(|logprobs| logprobs.content.as_ref())
+        .ok_or_else(|| anyhow::anyhow!("no logprobs"))?;
+    anyhow::ensure!(steps.len() == chat.tokens.len(), "{} steps", steps.len());
+    let mut worst = 0f32;
+    for (step, (token, logits)) in steps.iter().zip(chat.tokens.iter().zip(&chat.logits)) {
+        anyhow::ensure!(
+            step.top_logprobs.len() == vocab,
+            "not every log-probability"
+        );
+        let expected = log_softmax(logits);
+        for entry in &step.top_logprobs {
+            worst = worst.max((entry.logprob - expected[entry.token_id as usize]).abs());
+        }
+        let ours = step.top_logprobs[0].token_id;
+        anyhow::ensure!(ours == *token, "{ours} for {token}, off by {worst}");
+    }
+    let cached = response
+        .usage
+        .prompt_tokens_details
+        .as_ref()
+        .map_or(0, |details| details.cached_tokens);
+    Ok((worst, cached))
+}
+
+async fn load(dir: &Path, gguf: bool, cuda: bool, paged: bool) -> anyhow::Result<Model> {
+    macro_rules! place {
+        ($builder:expr) => {{
+            let mut builder = $builder.with_dtype(ModelDType::F32);
+            builder = match cuda {
+                true => builder.with_device("cuda:0"),
+                false => builder.with_force_cpu(),
+            };
+            if paged {
+                builder = builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+            }
+            Ok(builder.build().await?)
+        }};
+    }
+    let id = dir.to_string_lossy();
+    match gguf {
+        true => place!(GgufModelBuilder::new(id, vec![GGUF]).with_mmproj_files(vec![MMPROJ])),
+        false => place!(MultimodalModelBuilder::new(id)),
+    }
+}
+
+/// Each image as its tower takes it, and the tokens that stand for it, against the published processor's.
+fn check_images(prompt: &dyn ImagePrompt, fixture: &Path, golden: &Golden) -> anyhow::Result<()> {
+    let config = ["preprocessor_config.json", "processor_config.json"]
+        .iter()
+        .find_map(|file| std::fs::read_to_string(fixture.join(file)).ok())
+        .ok_or_else(|| anyhow::anyhow!("no processor config"))?;
+    let config = PreProcessorConfig::from_processor_config_json(&config)?;
+    assert_eq!(prompt.placeholder(), golden.image_token);
+    let mut runs = Vec::new();
+    for (&size, expected) in golden.images.iter().zip(&golden.pixels) {
+        let prepared = prompt.prepare(&picture(size), &config)?;
+        assert_eq!(prepared.pixels.dims(), expected.shape, "{size:?}");
+        let ours = prepared.pixels.flatten_all()?.to_vec1::<f32>()?;
+        let ours = ours.iter().step_by(expected.stride);
+        assert_eq!(ours.len(), expected.samples.len());
+        let apart = ours.zip(&expected.samples).map(|(a, b)| (a - b).abs());
+        let worst = apart.fold(0f32, f32::max);
+        eprintln!("{size:?}: pixels off by {worst}");
+        assert!(worst < PIXEL_TOL, "{size:?} is off by {worst}");
+        runs.push(prepared.tokens);
+    }
+    for chat in &golden.chats {
+        // a template may write its placeholder without an image, which then stays a token as any other
+        if chat.turns.iter().all(|turn| turn.images.is_empty()) {
+            continue;
+        }
+        let mut ids = chat.ids.as_slice();
+        for &image in chat.turns.iter().flat_map(|turn| &turn.images) {
+            let run = &runs[image];
+            let at = ids.windows(run.len()).position(|window| window == run);
+            let at = at.ok_or_else(|| anyhow::anyhow!("image {image}'s tokens are missing"))?;
+            ids = &ids[at + run.len()..];
+        }
+        assert!(!ids.contains(&golden.image_token), "image tokens left over");
+    }
+    Ok(())
+}
+
+async fn answers_as_published(name: &str, prompt: &dyn ImagePrompt) -> anyhow::Result<()> {
+    // the default f16 cache rounds by more than CPU_TOL
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let fixture = Path::new(FIXTURES).join(name);
+    let golden: Golden = serde_json::from_str(&std::fs::read_to_string(fixture.join(GOLDEN))?)?;
+    for (mistake, by) in &golden.wrong {
+        anyhow::ensure!(*by > VISIBLE, "the fixture hides {mistake}: {by}");
+    }
+    check_images(prompt, &fixture, &golden)?;
+
+    let golden = &golden;
+    let has_cuda = cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok();
+    let has_gguf = fixture.join(GGUF).exists();
+    let mut failures = Vec::new();
+    for gguf in [false, true].into_iter().filter(|gguf| !gguf || has_gguf) {
+        let checkpoint = copied(&fixture, gguf)?;
+        let chats = match &golden.gguf_chats {
+            Some(chats) if gguf => chats,
+            _ => &golden.chats,
+        };
+        for cuda in [false, true].into_iter().filter(|cuda| !cuda || has_cuda) {
+            let tol = if cuda { CUDA_TOL } else { CPU_TOL };
+            for paged in [false, true] {
+                let label = format!("gguf={gguf} cuda={cuda} paged={paged}");
+                let model = load(checkpoint.path(), gguf, cuda, paged).await?;
+                // each alone, then all at once over the prefixes those left behind
+                let mut alone = Vec::new();
+                for chat in chats {
+                    alone.push(difference(&model, golden, chat).await);
+                }
+                let together = chats.iter().map(|chat| difference(&model, golden, chat));
+                let together = futures::future::join_all(together).await;
+                if let Some(Ok((_, 0))) = together.last()
+                    && paged
+                    && cuda
+                {
+                    failures.push(format!("{label}: the prefix cache served nothing"));
+                }
+                for (round, results) in [("alone", alone), ("together", together)] {
+                    for (i, result) in results.into_iter().enumerate() {
+                        eprintln!("{label} chat {i} {round}: {result:?}");
+                        match result {
+                            Ok((worst, _)) if worst < tol => {}
+                            other => failures.push(format!("{label} chat {i} {round}: {other:?}")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // the UQFF an ISQ load writes reloads, its residual tensors under the names the model reads, and decodes alike
+    let checkpoint = copied(&fixture, false)?;
+    let builder = |dir: &Path| {
+        MultimodalModelBuilder::new(dir.to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+    };
+    let chat = &golden.chats[1];
+    let request = || request(golden, chat);
+    let steps = chat.tokens.len();
+    let (written, read) =
+        traces::isq_and_uqff_reload_traces(checkpoint.path(), builder, request, steps).await?;
+    anyhow::ensure!(
+        traces::close(&written, &read, UQFF_TOL),
+        "the UQFF reload moved: {read:?} vs {written:?}"
+    );
+    Ok(())
+}
+
+fn config(name: &str) -> anyhow::Result<String> {
+    let path = Path::new(FIXTURES).join(name).join("config.json");
+    Ok(std::fs::read_to_string(path)?)
+}
+
+#[tokio::test]
+async fn lighton_ocr_answers_as_transformers() -> anyhow::Result<()> {
+    let name = "lighton_ocr";
+    let prompt = LightOnOcrImagePrompt::new(&LightOnOcrConfig::from_json(&config(name)?)?);
+    answers_as_published(name, &prompt).await
+}
+
+#[tokio::test]
+async fn janus_pro_answers_as_transformers() -> anyhow::Result<()> {
+    let name = "janus_pro";
+    let prompt = JanusProImagePrompt::new(&JanusProConfig::from_json(&config(name)?)?);
+    answers_as_published(name, &prompt).await
+}
+
+#[tokio::test]
+async fn sarashina2_vision_answers_as_published() -> anyhow::Result<()> {
+    let name = "sarashina2_vision";
+    let config = Sarashina2VisionConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &SarashinaImagePrompt::new(&config)).await
+}

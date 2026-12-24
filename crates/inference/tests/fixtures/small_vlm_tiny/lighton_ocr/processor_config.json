@@ -1,0 +1,36 @@
+{
+ "image_break_token": "<|vision_pad|>",
+ "image_end_token": "<|vision_end|>",
+ "image_processor": {
+  "crop_size": null,
+  "data_format": "channels_first",
+  "default_to_square": true,
+  "do_convert_rgb": true,
+  "do_normalize": true,
+  "do_pad": null,
+  "do_rescale": true,
+  "do_resize": true,
+  "image_mean": [
+   0.48145466,
+   0.4578275,
+   0.40821073
+  ],
+  "image_processor_type": "PixtralImageProcessorFast",
+  "image_std": [
+   0.26862954,
+   0.26130258,
+   0.27577711
+  ],
+  "patch_size": 14,
+  "processor_class": "PixtralProcessor",
+  "resample": 3,
+  "rescale_factor": 0.00392156862745098,
+  "size": {
+   "longest_edge": 196
+  }
+ },
+ "image_token": "<|image_pad|>",
+ "patch_size": 14,
+ "processor_class": "PixtralProcessor",
+ "spatial_merge_size": 2
+}

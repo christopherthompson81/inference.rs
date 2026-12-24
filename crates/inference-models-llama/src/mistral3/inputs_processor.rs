@@ -28,6 +28,7 @@ use crate::vision::multimodal_layout::{
 };
 
 use super::Mistral3SpecificArgs;
+use crate::vision::mistral3::pixtral_resized_dimensions;
 
 fn find_mistral3_image_ranges(
     tokens: &[u32],
@@ -437,37 +438,6 @@ impl MultimodalInputsProcessor for Mistral3ImageProcessor {
 }
 
 impl Mistral3ImageProcessor {
-    fn resized_dimensions(
-        &self,
-        mut height: usize,
-        mut width: usize,
-        max_height: usize,
-        max_width: usize,
-        patch_size: usize,
-    ) -> Result<(usize, usize)> {
-        if height == 0 || width == 0 {
-            inference_tensor::bail!("Mistral 3 image dimensions must be nonzero");
-        }
-        if max_height == 0 || max_width == 0 || patch_size == 0 {
-            inference_tensor::bail!("Mistral 3 resize configuration must be nonzero");
-        }
-        let ratio = (height as f64 / max_height as f64).max(width as f64 / max_width as f64);
-        if ratio > 1. {
-            height = ((height as f64 / ratio).floor() as usize).max(1);
-            width = ((width as f64 / ratio).floor() as usize).max(1);
-        }
-
-        let num_height_tokens = height.div_ceil(patch_size);
-        let num_width_tokens = width.div_ceil(patch_size);
-        let height = num_height_tokens
-            .checked_mul(patch_size)
-            .ok_or_else(|| inference_tensor::Error::msg("Mistral 3 resized height overflow"))?;
-        let width = num_width_tokens
-            .checked_mul(patch_size)
-            .ok_or_else(|| inference_tensor::Error::msg("Mistral 3 resized width overflow"))?;
-        Ok((height, width))
-    }
-
     fn planned_image_sizes(
         &self,
         images: &[DynamicImage],
@@ -527,11 +497,9 @@ impl Mistral3ImageProcessor {
                     )
                     .into());
                 }
-                let (height, width) = self.resized_dimensions(
-                    height as usize,
-                    width as usize,
-                    max_height,
-                    max_width,
+                let (height, width) = pixtral_resized_dimensions(
+                    (height as usize, width as usize),
+                    (max_height, max_width),
                     patch_size,
                 )?;
                 Ok((u32::try_from(height)?, u32::try_from(width)?))
@@ -688,11 +656,9 @@ impl ImagePreProcessor for Mistral3ImageProcessor {
             }
 
             if do_resize {
-                let (height, width) = self.resized_dimensions(
-                    height as usize,
-                    width as usize,
-                    max_height,
-                    max_width,
+                let (height, width) = pixtral_resized_dimensions(
+                    (height as usize, width as usize),
+                    (max_height, max_width),
                     patch_size,
                 )?;
                 *image =
@@ -750,7 +716,7 @@ mod tests {
 
     use super::{
         InputsProcessorValidationError, Mistral3ImageProcessor, cat_padded_mistral3_images,
-        find_mistral3_image_ranges,
+        find_mistral3_image_ranges, pixtral_resized_dimensions,
     };
 
     fn processor() -> Mistral3ImageProcessor {
@@ -802,14 +768,10 @@ mod tests {
     #[test]
     fn planned_resize_matches_patch_rounding() {
         assert_eq!(
-            processor()
-                .resized_dimensions(100, 200, 100, 100, 16)
-                .unwrap(),
+            pixtral_resized_dimensions((100, 200), (100, 100), 16).unwrap(),
             (64, 112)
         );
-        let error = processor()
-            .resized_dimensions(100, 200, 0, 100, 16)
-            .unwrap_err();
+        let error = pixtral_resized_dimensions((100, 200), (0, 100), 16).unwrap_err();
         assert!(!anyhow::Error::from(error).is::<InputsProcessorValidationError>());
         let error = processor().image_replacement(1, 1).unwrap_err();
         assert!(!error.is::<InputsProcessorValidationError>());

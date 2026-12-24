@@ -78,6 +78,10 @@ pub trait Processor {
     fn user_control_tokens(&self) -> &[&'static str] {
         &[]
     }
+    /// What the model's own processor writes ahead of every rendered prompt.
+    fn prompt_prefix(&self) -> &'static str {
+        ""
+    }
 }
 
 /// Helper function to extract token string from BeginEndUnkPadTok
@@ -254,14 +258,15 @@ pub(crate) fn apply_chat_template(
         PromptOrigin::Ranges(ranges) => TextOrigin::Ranges(ranges),
         PromptOrigin::Texts(texts) => TextOrigin::Texts(texts),
     };
-    guard_prompt(
+    let prompt = guard_prompt(
         &*prompt_tokenizer(pipeline)?,
         &rendered.text,
         &origin,
         &rendered.breaks,
         processor.user_control_tokens(),
     )
-    .map_err(|error| ChatTemplateRequestError(error.to_string()).into())
+    .map_err(|error| ChatTemplateRequestError(error.to_string()))?;
+    Ok(format!("{}{prompt}", processor.prompt_prefix()))
 }
 
 pub struct BasicProcessor;

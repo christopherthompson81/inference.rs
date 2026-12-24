@@ -1,0 +1,87 @@
+# Small vision-language models against their published checkpoints
+
+LightOnOCR, Sarashina2-Vision, Janus Pro, Youtu-VL, SenseNova U1, CogVLM and Chameleon were written from their papers and
+configs and tested on synthetic checkpoints in the layout the code expected. None ran its published weights. This log
+follows making each one do so, with an outside reference for every claim.
+
+## Run 1 - 2026-12-23 16:52
+
+**Question**: which of the reported faults are real, and what do the published files hold?
+
+**Commands**: reads of the seven models, their loaders and processor factories; `safetensors` and `gguf` header listings
+of LightOnOCR-2-1B and its GGUF pair; the configs, processors and templates of the seven repositories.
+
+**Finding**:
+
+- All six image models' factories return the text-only processor, so the first request, text or not, panics on the
+  downcast of the model arguments. Confirmed.
+- LightOnOCR has three more faults behind that: its text weights are at `model.language_model.layers.N`, where the code
+  asked for `language_model.model.layers.N`; the config's key is `image_token_id`, where the code read
+  `image_token_index`; and the text model's rotary pairs were taken as adjacent, where Hugging Face weights are half-split.
+- Its GGUF pair is a plain `qwen3` text file and a Pixtral projector; the bindings mapped every tensor to its own name.
+- Every model spliced image features row by row over one mask, and left the tower out of the tensors a UQFF keeps.
+- `sbintuitions/sarashina2.2-vision-3b` is gated and refuses the cached token; a public GGUF pair of it exists.
+- `tencent/Youtu-VL-4B-Instruct-GGUF` holds no GGUF, so that pair has to be converted.
+
+**Implication**: the input side (placeholder expansion, caching, chunk ranges) and the model side (encode, place, decode)
+are the same for the first four, so they get one shared implementation each and keep only a preprocessor and a tower.
+
+## Run 2 - 2026-12-23 17:04
+
+**Question**: does the shared input and tower code, with LightOnOCR on it, answer as Transformers does?
+
+**Command**: `scripts/small_vlm_tiny_reference.py --only lighton_ocr`, then the `small_vlm_tiny` tests on CPU and CUDA.
+
+**Finding**:
+
+- Pixels were off by up to 10 of 256 levels. The engine's SIMD resizer is not Pillow's; `pil_resize` matches to the bit.
+- Transformers' fast (Torchvision) processor is itself up to two levels from its Pillow one, so the reference uses the
+  Pillow one.
+- A client may send a turn's content as a string or as a list of parts, and LightOnOCR's template writes a different
+  newline for each. The reference sends what the engine's client sends: a string where a turn has no image.
+- Requests sent together without paged attention gave wrong tokens, each alone was right. Not the model: the default
+  scheduler moved a request it had passed over for another length bucket back as a prompt once the running ones ended,
+  though it was mid-decode, and prefilled its last token at position 0.
+
+**Implication**: the scheduler bug hits every model without paged attention, so it gets its own fix and test.
+
+## Run 3 - 2026-12-23 17:44
+
+**Question**: why does paged CUDA answer wrongly when a prompt has two or more images?
+
+**Command**: the LightOnOCR test with the forward pass's ids and image list printed.
+
+**Finding**: a long prompt is prefilled in chunks, and the chunk holding the second image got no image: its placeholder
+tokens stayed plain embeddings. A chunk's view of a sequence returns the hashes of that chunk's images only, and the new
+processor paired them with all images before skipping to the active ones. The sequence's full list is
+`seq.multimodal().image_hashes()`. No engine fault.
+
+**Implication**: two images of different sizes on paged CUDA stay in every fixture.
+
+## Run 4 - 2026-12-23 18:00
+
+**Question**: do Janus Pro and Sarashina2-Vision answer as published, and would the test see the reported mistakes?
+
+**Commands**: the reference script for each (Sarashina's published code under Transformers 4.47), then the tests.
+
+**Finding**: how far each mistake moves the largest logit difference:
+
+| Janus Pro | | Sarashina2-Vision | |
+|---|---|---|---|
+| images before the text | 13.3 | images before the text | 8.2 |
+| adjacent rotary pairs | 13.6 | adjacent rotary pairs | 11.6 |
+| rows read as columns | 10.6 | rows read as columns | 8.6 |
+| CLIP's normalization | 10.9 | SigLIP's normalization | 7.3 |
+| a bilinear resize | 5.3 | an antialiased resize | 8.8 |
+| black borders | 10.4 | no norm after the merger | 6.9 |
+| no default system prompt | 11.9 | | |
+
+- The engine is within 1e-4 on CPU for both. On CUDA it is within 0.02 for LightOnOCR and Sarashina2-Vision and 0.044 for
+  Janus Pro, whose first fixture gave less; the tolerance is 0.06 and the script refuses a mistake under 0.3.
+- A golden whose answer ends early is drawn again with the next seed: the engine stops at the end token, the script did not.
+- Sarashina normalizes first and then resizes the floats bicubically without antialiasing, unlike every other model here.
+- llama.cpp's conversion of Sarashina2-Vision drops the layer norm after the merger and the pixel limit. The converted
+  pair is therefore compared with the reference without that norm: its answers differ from the published weights'.
+- `qwen2vl_merger` GGUFs record the text model's feed-forward width as the tower's; the real one is read off the tensor.
+
+**Implication**: all three stand on fixtures; next are the published weights.

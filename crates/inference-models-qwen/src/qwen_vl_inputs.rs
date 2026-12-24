@@ -1153,7 +1153,7 @@ macro_rules! qwen_vl_inputs_processor {
 }
 pub(crate) use qwen_vl_inputs_processor;
 
-/// HF's Qwen-VL `smart_resize`: the closest multiple of `factor` on each side within the pixel budget.
+/// [`qwen2_vl::smart_resize`](crate::vision::qwen2_vl::smart_resize) with halves rounded away from zero.
 pub(crate) fn smart_resize(
     height: usize,
     width: usize,
@@ -1161,34 +1161,12 @@ pub(crate) fn smart_resize(
     min_pixels: usize,
     max_pixels: usize,
 ) -> inference_tensor::Result<(usize, usize)> {
-    if height < factor || width < factor {
-        inference_tensor::bail!(
-            "height:{} or width:{} must be larger than factor:{}",
-            height,
-            width,
-            factor
-        );
-    } else if (height.max(width) as f64 / height.min(width) as f64) > 200.0 {
-        inference_tensor::bail!(
-            "absolute aspect ratio must be smaller than 200, got {:.2}",
-            height.max(width) as f64 / height.min(width) as f64
-        );
-    }
-
-    let mut h_bar = (height as f64 / factor as f64).round() as usize * factor;
-    let mut w_bar = (width as f64 / factor as f64).round() as usize * factor;
-
-    if h_bar * w_bar > max_pixels {
-        let beta = ((height * width) as f64 / max_pixels as f64).sqrt();
-        h_bar = ((height as f64 / beta / factor as f64).floor() as usize) * factor;
-        w_bar = ((width as f64 / beta / factor as f64).floor() as usize) * factor;
-    } else if h_bar * w_bar < min_pixels {
-        let beta = (min_pixels as f64 / (height * width) as f64).sqrt();
-        h_bar = ((height as f64 * beta / factor as f64).ceil() as usize) * factor;
-        w_bar = ((width as f64 * beta / factor as f64).ceil() as usize) * factor;
-    }
-
-    Ok((h_bar, w_bar))
+    crate::vision::qwen2_vl::smart_resize(
+        (height, width),
+        factor,
+        min_pixels..=max_pixels,
+        f64::round,
+    )
 }
 
 /// The patch geometry and normalization a Qwen-VL processor cuts frames with.

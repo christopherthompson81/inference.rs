@@ -1,0 +1,210 @@
+//! One loader for every model that is an image tower in front of a standard text decoder.
+
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use anyhow::Result;
+use inference_quant::ShardedVarBuilder;
+use inference_tensor::DType;
+use regex::Regex;
+
+use crate::device_map::{AutoDeviceMapParams, DeviceMapper};
+use crate::matformer::MatformerSliceConfig;
+use crate::model::{MultimodalModel, NormalLoadingMetadata};
+use crate::paged_attention::{AttentionImplementation, ModelConfigLike};
+use crate::utils::varbuilder_utils::DeviceForLoadTensor;
+
+use super::{
+    AutoDeviceMapQuantization, DecoderLayerShape, DeviceMappedModelLoader, IsqModelLoader,
+    Modalities, MultimodalModelLoader, MultimodalPromptPrefixer, NonMappedSubModel,
+    SupportedModality, isq_regexes, language_model_pack_factors, layer_indexed_device,
+};
+
+/// What loading needs to know of a tower and a decoder.
+pub struct ImageTextLayout {
+    /// The checkpoint prefix of the decoder's embeddings, layers and norm.
+    pub text: &'static str,
+    pub lm_head: &'static str,
+    pub layer: DecoderLayerShape,
+    pub num_layers: usize,
+    pub vocab_size: usize,
+    pub max_position_embeddings: usize,
+    pub tie_word_embeddings: bool,
+    /// Weights of the tower and its projector.
+    pub tower_elems: usize,
+    /// The most values the tower holds at once.
+    pub tower_act_elems: usize,
+}
+
+impl ImageTextLayout {
+    fn embeddings(&self) -> String {
+        format!("{}.embed_tokens.weight", self.text)
+    }
+
+    fn head(&self) -> String {
+        format!("{}.weight", self.lm_head)
+    }
+}
+
+/// A model of an image tower and a standard decoder; every loader trait follows from this one.
+pub trait ImageTextLoader: Send + Sync {
+    fn layout(&self, config: &str) -> Result<ImageTextLayout>;
+    fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
+    fn load_model(
+        &self,
+        config: &str,
+        vb: ShardedVarBuilder,
+        is_gptx: bool,
+        normal_loading_metadata: NormalLoadingMetadata,
+        attention_mechanism: AttentionImplementation,
+    ) -> Result<Box<dyn MultimodalModel + Send + Sync>>;
+}
+
+struct ImageTextPrefixer;
+
+impl MultimodalPromptPrefixer for ImageTextPrefixer {}
+
+impl<T: ImageTextLoader> MultimodalModelLoader for T {
+    fn load(
+        &self,
+        config: &str,
+        vb: ShardedVarBuilder,
+        normal_loading_metadata: NormalLoadingMetadata,
+        attention_mechanism: AttentionImplementation,
+    ) -> Result<Box<dyn MultimodalModel + Send + Sync>> {
+        let is_gptx = self.is_gptx_for(config, &normal_loading_metadata)?;
+        self.load_model(
+            config,
+            vb,
+            is_gptx,
+            normal_loading_metadata,
+            attention_mechanism,
+        )
+    }
+
+    fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
+        self.config_repr(config)
+    }
+
+    fn supports_paged_attention(&self, _config: &str) -> bool {
+        true
+    }
+
+    fn supports_encoder_cache(&self, _config: &str) -> bool {
+        true
+    }
+
+    fn supports_prefix_cacher(&self, _config: &str) -> bool {
+        true
+    }
+
+    fn modalities(&self, _config: &str) -> Result<Modalities> {
+        Ok(Modalities {
+            input: vec![SupportedModality::Text, SupportedModality::Vision],
+            output: vec![SupportedModality::Text],
+        })
+    }
+
+    fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
+        Arc::new(ImageTextPrefixer)
+    }
+
+    fn get_device_for_tensor(
+        &self,
+        config: &str,
+        _mapper: &dyn DeviceMapper,
+        loading_isq: bool,
+    ) -> Result<Arc<dyn Fn(String) -> DeviceForLoadTensor + Send + Sync + 'static>> {
+        let layout = self.layout(config)?;
+        layer_indexed_device(
+            &format!(r"^{}\.layers\.(\d+)\.", regex::escape(layout.text)),
+            layout.num_layers,
+            loading_isq,
+        )
+    }
+}
+
+impl<T: ImageTextLoader> IsqModelLoader for T {
+    fn promoted_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
+        let layout = self.layout(config)?;
+        let exact = |name: String| format!("^{}$", regex::escape(&name));
+        isq_regexes(&[exact(layout.embeddings()), exact(layout.head())])
+    }
+
+    fn isq_layer_regexes(&self, config: &str) -> Result<Vec<Regex>> {
+        let layout = self.layout(config)?;
+        let text = regex::escape(layout.text);
+        isq_regexes(&[
+            format!("^{}$", regex::escape(&layout.head())),
+            format!(r"^{text}\.layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight$"),
+            format!(r"^{text}\.layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$"),
+        ])
+    }
+
+    fn immediate_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
+        self.isq_layer_regexes(config)
+    }
+}
+
+impl<T: ImageTextLoader> DeviceMappedModelLoader for T {
+    fn non_mapped_max_act_size_elems(
+        &self,
+        config: &str,
+        _params: &AutoDeviceMapParams,
+    ) -> Result<usize> {
+        // images are encoded one at a time
+        Ok(self.layout(config)?.tower_act_elems)
+    }
+
+    fn non_mapped_size_in_bytes(
+        &self,
+        config: &str,
+        dtype: DType,
+        weight_pack_factor: inference_quant::PackFactor,
+        quantization: Option<&AutoDeviceMapQuantization<'_>>,
+        _matformer_config: Option<&MatformerSliceConfig>,
+    ) -> Result<usize> {
+        let layout = self.layout(config)?;
+        let (embed_pack, head_pack) = language_model_pack_factors(
+            quantization,
+            &layout.embeddings(),
+            &layout.head(),
+            layout.tie_word_embeddings,
+            dtype,
+            weight_pack_factor,
+        )?;
+        let rows = layout.layer.hidden_size * layout.vocab_size;
+        let head = match layout.tie_word_embeddings {
+            true => 0,
+            false => rows / head_pack,
+        };
+        let elems = rows / embed_pack + head + layout.layer.hidden_size + layout.tower_elems;
+        Ok(elems * dtype.size_in_bytes())
+    }
+
+    fn layer_sizes_in_bytes(
+        &self,
+        config: &str,
+        dtype: DType,
+        weight_pack_factor: inference_quant::PackFactor,
+        _matformer_config: Option<&MatformerSliceConfig>,
+    ) -> Result<Vec<usize>> {
+        let layout = self.layout(config)?;
+        Ok(layout
+            .layer
+            .layer_sizes_in_bytes(layout.num_layers, dtype, weight_pack_factor))
+    }
+
+    fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
+        let layout = self.layout(config)?;
+        Ok(Box::new(layout.layer.model_config(
+            layout.num_layers,
+            layout.max_position_embeddings,
+            None,
+        )))
+    }
+
+    fn non_mapped_sub_models(&self) -> Option<Vec<NonMappedSubModel>> {
+        Some(vec![NonMappedSubModel::Vision])
+    }
+}

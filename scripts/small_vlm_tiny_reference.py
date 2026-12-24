@@ -1,0 +1,833 @@
+#!/usr/bin/env python3
+"""Regenerates the fixtures of tests/integration/small_vlm_tiny.rs.
+
+For each model it writes a tiny random checkpoint with the published config fields, tensor names, dtypes and chat
+template, and llama.cpp's conversion of it where llama.cpp has one. The published implementation then preprocesses a few
+synthetic images and answers a few chats greedily in F32; samples of the pixels and all the logits are recorded, with how
+far a set of mistakes moves the logits. It fails when a mistake is too close to be seen.
+
+The references are Transformers' own classes, with their Pillow image processors: Torchvision's rounds a resized pixel up
+to two levels away from Pillow's, which the logits would show.
+
+usage: small_vlm_tiny_reference.py --llama <llama.cpp checkout> [--only NAME] [--remote <its published code>]
+
+`--remote` goes with the models that Transformers does not have, one at a time.
+"""
+
+import argparse
+import importlib
+import importlib.util
+import itertools
+import json
+import sys
+import types
+from contextlib import contextmanager
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+import numpy as np
+import torch
+import transformers
+from PIL import Image
+from safetensors.torch import save_file
+
+import llama_cpp_tiny_reference as llama_cpp
+from llama_cpp_tiny_reference import VOCAB, norm, rand
+
+FIXTURES = llama_cpp.ROOT / "crates/inference/tests/fixtures/small_vlm_tiny"
+SEED = 20261223
+SHOWN_DIGITS = 5
+STEPS = 4
+# the least a mistake may move some logit, against the 6e-2 the CUDA test allows
+VISIBLE = 0.3
+# about this many samples of an image's pixels are recorded
+PIXEL_SAMPLES = 400
+HIDDEN, HEADS, KV_HEADS, HEAD_DIM, FF, LAYERS = 64, 4, 2, 16, 96, 2
+CLIP_MEAN = [0.48145466, 0.4578275, 0.40821073]
+CLIP_STD = [0.26862954, 0.26130258, 0.27577711]
+
+# width and height: one that grows a little, one that shrinks, a tall one
+IMAGES = [(150, 90), (260, 180), (70, 300)]
+LONG = "What does the left half of this page say about the total, and who signed under the second table?"
+# each turn is a role, the images it opens with and its text
+CHATS = [
+    [("user", [], "Hello there")],
+    [("user", [0], "Read this.")],
+    [("user", [1], "What is here?"), ("assistant", [], "Two lines"), ("user", [0], "And in this one?")],
+    [("user", [2, 0], LONG)],
+]
+
+
+def picture(width, height):
+    """`picture` of the test: enough fine detail that every resize filter differs."""
+    y, x = np.mgrid[0:height, 0:width]
+    planes = [(7 * x + 3 * y) % 256, np.where((x // 5 + y // 7) % 2 == 0, 230, (x * y) % 200), (x * x + 5 * y) % 256]
+    return Image.fromarray(np.stack(planes, axis=-1).astype(np.uint8))
+
+
+@contextmanager
+def patched(target, name, value):
+    kept = getattr(target, name)
+    setattr(target, name, value(kept))
+    try:
+        yield
+    finally:
+        setattr(target, name, kept)
+
+
+def published(package, folder, module):
+    """A module of a repository's own code, whose files import one another."""
+    if package not in sys.modules:
+        spec = importlib.util.spec_from_loader(package, None, is_package=True)
+        spec.submodule_search_locations = [str(folder)]
+        sys.modules[package] = importlib.util.module_from_spec(spec)
+    return importlib.import_module(f"{package}.{module}")
+
+
+def interleaved_rotary(q, k, cos, sin, unsqueeze_dim=1):
+    """The rotary embedding of weights whose rotated pairs sit side by side."""
+    half = cos.shape[-1] // 2
+    cos, sin = (t[..., :half].repeat_interleave(2, -1).unsqueeze(unsqueeze_dim) for t in (cos, sin))
+    turn = lambda x: torch.stack((-x[..., 1::2], x[..., ::2]), -1).flatten(-2)
+    return q * cos + turn(q) * sin, k * cos + turn(k) * sin
+
+
+def decoder_weights(prefix, qk_norm=False, layers=LAYERS):
+    """A Llama-shaped decoder under `prefix`."""
+    t = {f"{prefix}.embed_tokens.weight": rand(VOCAB, HIDDEN, std=0.5), f"{prefix}.norm.weight": norm(HIDDEN)}
+    for layer in range(layers):
+        p = f"{prefix}.layers.{layer}"
+        t |= {f"{p}.input_layernorm.weight": norm(HIDDEN), f"{p}.post_attention_layernorm.weight": norm(HIDDEN)}
+        shapes = {"self_attn.q_proj": (HEADS * HEAD_DIM, HIDDEN), "self_attn.k_proj": (KV_HEADS * HEAD_DIM, HIDDEN),
+                  "self_attn.v_proj": (KV_HEADS * HEAD_DIM, HIDDEN), "self_attn.o_proj": (HIDDEN, HEADS * HEAD_DIM),
+                  "mlp.gate_proj": (FF, HIDDEN), "mlp.up_proj": (FF, HIDDEN), "mlp.down_proj": (HIDDEN, FF)}
+        t |= {f"{p}.{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+        if qk_norm:
+            t |= {f"{p}.self_attn.{name}_norm.weight": norm(HEAD_DIM) for name in "qk"}
+    return t
+
+
+def linear_weights(name, rows, columns, std):
+    return {f"{name}.weight": rand(rows, columns, std=std), f"{name}.bias": rand(rows, std=0.1)}
+
+
+def layer_norm(name, size):
+    return {f"{name}.weight": norm(size), f"{name}.bias": rand(size, std=0.1)}
+
+
+def siglip_weights(tower, width, ff, layers, patch, positions, output):
+    """A SigLIP tower under `tower`, whose attention ends in `output`."""
+    t = {f"{tower}.embeddings.patch_embedding.weight": rand(width, 3, patch, patch, std=0.1),
+         f"{tower}.embeddings.patch_embedding.bias": rand(width, std=0.1),
+         f"{tower}.embeddings.position_embedding.weight": rand(positions, width, std=0.5),
+         **layer_norm(f"{tower}.post_layernorm", width)}
+    for layer in range(layers):
+        p = f"{tower}.encoder.layers.{layer}"
+        t |= layer_norm(f"{p}.layer_norm1", width) | layer_norm(f"{p}.layer_norm2", width)
+        for name in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", output]:
+            t |= linear_weights(f"{p}.{name}", width, width, std=0.4)
+        t |= linear_weights(f"{p}.mlp.fc1", ff, width, std=0.3) | linear_weights(f"{p}.mlp.fc2", width, ff, std=0.3)
+    return t
+
+
+def llama_text(**fields):
+    return {
+        "attention_bias": False, "attention_dropout": 0.0, "head_dim": HEAD_DIM, "hidden_act": "silu",
+        "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": FF, "max_position_embeddings": 1024,
+        "mlp_bias": False, "model_type": "llama", "num_attention_heads": HEADS, "num_hidden_layers": LAYERS,
+        "num_key_value_heads": KV_HEADS, "pretraining_tp": 1, "rms_norm_eps": 1e-06, "rope_scaling": None,
+        "rope_theta": 10000.0, "torch_dtype": "bfloat16", "use_cache": True, "vocab_size": VOCAB,
+    } | fields
+
+
+class SmallVlm:
+    """A model's fixture and its reference."""
+
+    # published special tokens at the tiny tokenizer's ids
+    SPECIALS = {}
+    # None where llama.cpp has no conversion; else the pre-tokenizer it writes
+    GGUF_PRE = None
+    ATTENTION = "eager"
+    CHATS = CHATS
+    # prefixes of published tensors the fixture leaves out
+    ABSENT = ()
+    # what the converted pair answers instead, where the conversion loses something: a context
+    as_gguf = None
+
+    def __init__(self, out, remote=None):
+        self.out, self.remote = out, remote
+
+    def token(self, name):
+        return next(i for i, tiny in enumerate(llama_cpp.SPECIALS) if self.SPECIALS.get(tiny, tiny) == name)
+
+    def write(self):
+        self.out.mkdir(parents=True, exist_ok=True)
+        (self.out / "config.json").write_text(json.dumps(self.config(), indent=1) + "\n")
+        weights = {name: t.to(torch.bfloat16).contiguous() for name, t in self.weights().items()}
+        save_file(weights, self.out / "model.safetensors", metadata={"format": "pt"})
+        llama_cpp.write_tokenizer(self.out)
+        for file in ["tokenizer.json", "tokenizer_config.json"]:
+            text = (self.out / file).read_text()
+            for tiny, published in self.SPECIALS.items():
+                text = text.replace(json.dumps(tiny), json.dumps(published))
+            (self.out / file).write_text(text)
+        self.write_processor()
+
+    def read(self, file):
+        return json.loads((self.out / file).read_text())
+
+    def load_model(self, kind, dtype, device, **kwargs):
+        self.dtype, self.device = dtype, device
+        dtype_name = "dtype" if transformers.__version__ >= "5" else "torch_dtype"
+        self.model, info = kind.from_pretrained(self.out, **{dtype_name: dtype}, attn_implementation=self.ATTENTION,
+                                                output_loading_info=True, **kwargs)
+        missing = [key for key in info["missing_keys"] if not key.startswith(self.ABSENT)]
+        assert not missing and not info["unexpected_keys"], info
+        self.model.to(device).eval()
+
+    def edit_tokenizer_config(self, **fields):
+        path = self.out / "tokenizer_config.json"
+        path.write_text(json.dumps(json.loads(path.read_text()) | fields))
+
+    def messages(self, turns, images):
+        # a turn without images is sent as a string, as clients do
+        content = lambda shown, text: [{"type": "image"} for _ in shown] + [{"type": "text", "text": text}] if shown else text
+        return [{"role": role, "content": content(shown, text)} for role, shown, text in turns]
+
+    def inputs(self, turns, images):
+        """The processor's token ids and tower inputs for a chat."""
+        messages = self.messages(turns, images)
+        text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        shown = [images[i] for _, indices, _ in turns for i in indices]
+        return dict(self.processor(text=[text], images=shown or None, return_tensors="pt"))
+
+    @torch.no_grad()
+    def answer(self, inputs, fed=None):
+        """Greedy tokens and the logits behind each; `fed` forces the tokens."""
+        inputs = dict(inputs)
+        inputs.pop("attention_mask", None)
+        ids, tokens, logits = inputs.pop("input_ids"), [], []
+        for step in range(STEPS):
+            logits.append(self.model(input_ids=ids, use_cache=False, **inputs).logits[0, -1].float())
+            tokens.append(int(logits[-1].argmax()) if fed is None else fed[step])
+            ids = torch.cat([ids, torch.tensor([[tokens[-1]]])], 1)
+        return tokens, torch.stack(logits)
+
+    def stops(self):
+        ends = self.model.generation_config.eos_token_id
+        return ends if isinstance(ends, list) else [ends]
+
+    @torch.no_grad()
+    def generate(self, inputs, steps, top):
+        """A greedy answer up to a stop token: each step's token and its `top` log-probabilities."""
+        inputs = {name: value.to(self.device) if torch.is_tensor(value) else value for name, value in inputs.items()}
+        if "pixel_values" in inputs:
+            inputs["pixel_values"] = inputs["pixel_values"].to(self.dtype)
+        out = self.model.generate(**inputs, max_new_tokens=steps, do_sample=False, output_logits=True,
+                                  return_dict_in_generate=True)
+        tokens = out.sequences[0, -len(out.logits):].tolist()
+        values = [logits[0].float().log_softmax(-1).topk(top) for logits in out.logits]
+        return [(token, list(zip(v.indices.tolist(), v.values.tolist()))) for token, v in zip(tokens, values)]
+
+    def pixels(self, image):
+        return self.processor.image_processor([image], return_tensors="pt")["pixel_values"][0]
+
+    def images_first(self, inputs):
+        """The chat with every image token ahead of the text."""
+        ids = inputs["input_ids"][0]
+        image = ids == self.image_token
+        return inputs | {"input_ids": torch.cat([ids[image], ids[~image]])[None]}
+
+    def mistakes(self):
+        """Mistake to a context, or to a function of a chat's inputs."""
+        return {"images before the text": self.images_first} | self.model_mistakes()
+
+
+class LightOnOcr(SmallVlm):
+    SPECIALS = {"<|begin|>": "<|im_start|>", "<|end|>": "<|im_end|>", "<|pad|>": "<|endoftext|>",
+                "[gMASK]": "<|vision_end|>", "<|user|>": "<|vision_pad|>", "<|endoftext|>": "<|reserved|>",
+                "<|observation|>": "<|image_pad|>"}
+    GGUF_PRE = "qwen2"
+    # llama.cpp's converter knows the numbered projector modules, up to 2, only below the layer count
+    WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, LONGEST = 32, 2, 3, 48, 14, 196
+    PROCESSOR = {
+        "image_break_token": "<|vision_pad|>", "image_end_token": "<|vision_end|>",
+        "image_processor": {
+            "crop_size": None, "data_format": "channels_first", "default_to_square": True, "do_convert_rgb": True,
+            "do_normalize": True, "do_pad": None, "do_rescale": True, "do_resize": True, "image_mean": CLIP_MEAN,
+            "image_processor_type": "PixtralImageProcessorFast", "image_std": CLIP_STD, "patch_size": PATCH,
+            "processor_class": "PixtralProcessor", "resample": 3, "rescale_factor": 0.00392156862745098,
+            "size": {"longest_edge": LONGEST},
+        },
+        "image_token": "<|image_pad|>", "patch_size": PATCH, "processor_class": "PixtralProcessor",
+        "spatial_merge_size": 2,
+    }
+    TEMPLATE = """{% set image_count = namespace(value=0) %}
+{% for message in messages %}
+{% if loop.first and message['role'] != 'system' %}
+<|im_start|>system<|im_end|>
+{% endif %}
+<|im_start|>{{ message['role'] }}
+{% if message['content'] is string %}
+{{ message['content'] }}<|im_end|>
+{% else %}
+{% for content in message['content'] %}
+{% if content['type'] == 'image' or 'image' in content or 'image_url' in content %}
+{% set image_count.value = image_count.value + 1 %}
+{% if add_vision_id %}
+Picture {{ image_count.value }}:
+{% endif -%}
+<|image_pad|>
+{%- elif 'text' in content %}
+{{ content['text'] }}
+{% endif %}
+{% endfor %}
+<|im_end|>
+{% endif %}
+{% endfor %}
+{% if add_generation_prompt %}
+<|im_start|>assistant
+{% endif %}"""
+
+    def config(self):
+        return {
+            "architectures": ["LightOnOCRForConditionalGeneration"], "dtype": "bfloat16",
+            "eos_token_id": self.token("<|im_end|>"), "image_token_id": self.token("<|image_pad|>"),
+            "model_type": "mistral3", "multimodal_projector_bias": False, "pad_token_id": self.token("<|endoftext|>"),
+            "projector_hidden_act": "gelu", "spatial_merge_size": 2,
+            "text_config": {
+                "architectures": ["Qwen3ForCausalLM"], "attention_bias": False, "attention_dropout": 0,
+                "dtype": "bfloat16", "head_dim": HEAD_DIM, "hidden_act": "silu", "hidden_size": HIDDEN,
+                "initializer_range": 0.02, "intermediate_size": FF, "layer_types": ["full_attention"] * LAYERS,
+                "max_position_embeddings": 1024, "max_window_layers": LAYERS, "model_type": "qwen3",
+                "num_attention_heads": HEADS, "num_hidden_layers": LAYERS, "num_key_value_heads": KV_HEADS,
+                "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 1000000, "rope_type": "default"},
+                "rope_theta": 1000000, "sliding_window": None, "use_cache": True, "use_sliding_window": False,
+                "tie_word_embeddings": True, "vocab_size": VOCAB, "use_qk_norm": True,
+            },
+            "use_cache": False,
+            "vision_config": {
+                "attention_dropout": 0, "dtype": "bfloat16", "head_dim": self.WIDTH // self.TOWER_HEADS,
+                "hidden_act": "silu", "hidden_size": self.WIDTH, "image_size": self.LONGEST,
+                "initializer_range": 0.02, "intermediate_size": self.TOWER_FF, "model_type": "pixtral",
+                "num_attention_heads": self.TOWER_HEADS, "num_channels": 3, "num_hidden_layers": self.TOWER_LAYERS,
+                "patch_size": self.PATCH, "rope_parameters": {"rope_theta": 10000, "rope_type": "default"},
+                "rope_theta": 10000,
+            },
+            "vision_feature_layer": -1,
+        }
+
+    def weights(self):
+        width, tower = self.WIDTH, "model.vision_encoder"
+        t = decoder_weights("model.language_model", qk_norm=True)
+        t |= {f"{tower}.patch_conv.weight": rand(width, 3, self.PATCH, self.PATCH, std=0.1),
+              f"{tower}.ln_pre.weight": norm(width)}
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.transformer.layers.{layer}"
+            t |= {f"{p}.attention_norm.weight": norm(width), f"{p}.ffn_norm.weight": norm(width)}
+            t |= {f"{p}.attention.{name}_proj.weight": rand(width, width, std=0.4) for name in "qkvo"}
+            shapes = {"gate": (self.TOWER_FF, width), "up": (self.TOWER_FF, width), "down": (width, self.TOWER_FF)}
+            t |= {f"{p}.feed_forward.{name}_proj.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+        return t | {
+            "model.vision_projection.norm.weight": norm(width),
+            "model.vision_projection.patch_merger.merging_layer.weight": rand(width, 4 * width, std=0.2),
+            "model.vision_projection.linear_1.weight": rand(HIDDEN, width, std=0.3),
+            "model.vision_projection.linear_2.weight": rand(HIDDEN, HIDDEN, std=0.3),
+        }
+
+    def write_processor(self):
+        (self.out / "processor_config.json").write_text(json.dumps(self.PROCESSOR, indent=1) + "\n")
+        (self.out / "chat_template.jinja").write_text(self.TEMPLATE)
+        self.edit_tokenizer_config(add_bos_token=False, bos_token=None, image_token="<|image_pad|>",
+                                   image_break_token="<|vision_pad|>", image_end_token="<|vision_end|>")
+
+    def load(self, dtype=torch.float32, device="cpu"):
+        from transformers import AutoTokenizer, LightOnOcrConfig, LightOnOcrForConditionalGeneration, LightOnOcrProcessor
+        from transformers.models.pixtral.image_processing_pil_pixtral import PixtralImageProcessorPil
+
+        # the published `model_type` is Mistral 3's
+        config = LightOnOcrConfig(**{k: v for k, v in self.read("config.json").items() if k != "model_type"})
+        self.image_token = config.image_token_id
+        self.load_model(LightOnOcrForConditionalGeneration, dtype, device, config=config)
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        settings = {k: v for k, v in self.read("processor_config.json")["image_processor"].items()
+                    if v is not None and k not in ("image_processor_type", "processor_class")}
+        self.processor = LightOnOcrProcessor(PixtralImageProcessorPil(**settings), self.tokenizer,
+                                             chat_template=(self.out / "chat_template.jinja").read_text())
+
+    def model_mistakes(self):
+        from transformers.models.pixtral import modeling_pixtral
+        from transformers.models.qwen3 import modeling_qwen3
+
+        processor = self.processor.image_processor
+        rotary = modeling_pixtral.PixtralVisionRotaryEmbedding
+        columns_first = lambda forward: lambda self, x, positions: forward(self, x, positions.flip(-1))
+        return {
+            "adjacent rotary pairs in the text": lambda: patched(modeling_qwen3, "apply_rotary_pos_emb",
+                                                                 lambda _: interleaved_rotary),
+            "adjacent rotary pairs in the tower": lambda: patched(modeling_pixtral, "apply_rotary_pos_emb",
+                                                                  lambda _: interleaved_rotary),
+            "rows read as columns": lambda: patched(rotary, "forward", columns_first),
+            "SigLIP's normalization": lambda: patched(processor, "image_mean", lambda _: [0.5] * 3),
+            "a bilinear resize": lambda: patched(processor, "resample", lambda _: 2),
+        }
+
+
+class JanusPro(SmallVlm):
+    BOS, EOS, PAD = "<\uff5cbegin\u2581of\u2581sentence\uff5c>", "<\uff5cend\u2581of\u2581sentence\uff5c>", "<\uff5c\u2581pad\u2581\uff5c>"
+    SPECIALS = {"<|begin|>": BOS, "<|end|>": EOS, "<|pad|>": PAD, "[gMASK]": "<begin_of_image>",
+                "<|user|>": "<end_of_image>", "<|endoftext|>": "<image_placeholder>",
+                "<|observation|>": "<patch_placeholder>"}
+    GGUF_PRE = "deepseek-llm"
+    ABSENT = ("model.vqmodel.", "model.generation_")
+    WIDTH, TOWER_HEADS, TOWER_LAYERS, PATCH, IMAGE = 32, 2, 3, 16, 96
+    TEMPLATE = (
+        "{%set seps=['\n\n','" + EOS + "']%}{%set i=0%}{%for message in messages%}"
+        "{%if message['role']|lower=='user'%}<|User|>: {%elif message['role']|lower=='assistant'%}<|Assistant|>:"
+        "{%if not (loop.last and not add_generation_prompt and message['content'][0]['type']=='text' and "
+        "message['content'][0]['text']=='')%} {%endif%}{%else%}{{message['role'].capitalize()}}: {%endif%}"
+        "{%for content in message['content']%}{%if content['type']=='image'%}{%if not loop.first%}{{'\n'}}{%endif%}"
+        "<image_placeholder>{%if not loop.last%}{{'\n'}}{%endif%}{%elif content['type']=='text'%}"
+        "{%set text=content['text']%}{%if loop.first%}{%set text=text.lstrip()%}{%endif%}"
+        "{%if loop.last%}{%set text=text.rstrip()%}{%endif%}"
+        "{%if not loop.first and message['content'][loop.index0-1]['type']=='text'%}{{' '+text}}{%else%}{{text}}"
+        "{%endif%}{%endif%}{%endfor%}{%if not loop.last or add_generation_prompt%}{%if message['role']|lower=='user'%}"
+        "{{seps[0]}}{%else%}{{seps[1]}}{%endif%}{%endif%}{%endfor%}{%if add_generation_prompt%}<|Assistant|>:{%endif%}"
+    )
+    PROCESSOR = {
+        "background_color": [127] * 3, "do_convert_rgb": None, "do_normalize": True, "do_rescale": True,
+        "do_resize": True, "image_mean": [0.5] * 3, "image_processor_type": "JanusImageProcessor",
+        "image_std": [0.5] * 3, "min_size": 14, "processor_class": "JanusProcessor", "resample": 3,
+        "rescale_factor": 0.00392156862745098, "size": {"height": IMAGE, "width": IMAGE},
+    }
+
+    def config(self):
+        ends = {"bos_token_id": self.token(self.BOS), "eos_token_id": self.token(self.EOS),
+                "pad_token_id": self.token(self.PAD)}
+        return {
+            "architectures": ["JanusForConditionalGeneration"], "image_token_id": self.token("<image_placeholder>"),
+            "model_type": "janus", "text_config": llama_text(**ends), "torch_dtype": "bfloat16",
+            "vision_config": {
+                "attention_bias": True, "attention_dropout": 0.0, "depth": 2, "hidden_act": "gelu",
+                "hidden_dropout_rate": 0.0, "hidden_size": self.WIDTH, "image_size": self.IMAGE,
+                "initializer_range": 0.02, "layer_norm_eps": 1e-06, "mlp_ratio": 4.0,
+                "model_type": "janus_vision_model", "num_attention_heads": self.TOWER_HEADS, "num_channels": 3,
+                "num_hidden_layers": self.TOWER_LAYERS, "num_image_tokens": (self.IMAGE // self.PATCH) ** 2,
+                "patch_size": self.PATCH, "projection_dim": HIDDEN, "projection_dropout": 0.0, "use_qk_norm": False,
+            },
+            "vq_config": {
+                "base_channels": 32, "channel_multiplier": [1], "depth": 2, "double_latent": False, "dropout": 0.0,
+                "embed_dim": 8, "hidden_act": "gelu", "image_token_embed_dim": HIDDEN, "in_channels": 3,
+                "initializer_range": 0.02, "latent_channels": 32, "model_type": "janus_vqgan", "num_embeddings": 32,
+                "num_hidden_layers": 2, "num_patches": 6, "num_res_blocks": 1, "out_channels": 3,
+                "projection_dim": HIDDEN,
+            },
+        }
+
+    def weights(self):
+        tower = "model.vision_model"
+        t = decoder_weights("model.language_model") | {"lm_head.weight": rand(VOCAB, HIDDEN, std=0.3)}
+        t |= siglip_weights(tower, self.WIDTH, 4 * self.WIDTH, self.TOWER_LAYERS, self.PATCH,
+                            (self.IMAGE // self.PATCH) ** 2, "self_attn.projection_layer")
+        return t | linear_weights("model.aligner.fc1", HIDDEN, self.WIDTH, std=0.3) \
+            | linear_weights("model.aligner.hidden_layers.0", HIDDEN, HIDDEN, std=0.3)
+
+    def write_processor(self):
+        (self.out / "preprocessor_config.json").write_text(json.dumps(self.PROCESSOR, indent=1) + "\n")
+        (self.out / "processor_config.json").write_text(json.dumps(
+            {"processor_class": "JanusProcessor", "use_default_system_prompt": True}) + "\n")
+        (self.out / "chat_template.jinja").write_text(self.TEMPLATE)
+        ends = {name: self.token(getattr(self, name[:3].upper())) for name in ["bos_token_id", "eos_token_id",
+                                                                               "pad_token_id"]}
+        (self.out / "generation_config.json").write_text(json.dumps(ends) + "\n")
+        self.edit_tokenizer_config(image_token="<image_placeholder>", boi_token="<begin_of_image>",
+                                   eoi_token="<end_of_image>")
+        path = self.out / "tokenizer.json"
+        tokenizer = json.loads(path.read_text())
+        opening = {"SpecialToken": {"id": self.BOS, "type_id": 0}}
+        tokenizer["post_processor"] = {
+            "type": "TemplateProcessing", "single": [opening, {"Sequence": {"id": "A", "type_id": 0}}],
+            "pair": [opening, {"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "special_tokens": {self.BOS: {"id": self.BOS, "ids": [self.token(self.BOS)], "tokens": [self.BOS]}},
+        }
+        path.write_text(json.dumps(tokenizer))
+
+    def load(self, dtype=torch.float32, device="cpu"):
+        from transformers import AutoTokenizer, JanusForConditionalGeneration, JanusProcessor
+        from transformers.models.janus.image_processing_pil_janus import JanusImageProcessorPil
+
+        self.load_model(JanusForConditionalGeneration, dtype, device)
+        self.image_token = self.model.config.image_token_id
+        settings = {k: v for k, v in self.read("preprocessor_config.json").items()
+                    if v is not None and k not in ("image_processor_type", "processor_class", "background_color")}
+        vision = self.model.config.vision_config
+        self.processor = JanusProcessor(
+            JanusImageProcessorPil(**settings), AutoTokenizer.from_pretrained(self.out),
+            chat_template=(self.out / "chat_template.jinja").read_text(), use_default_system_prompt=True,
+            num_image_tokens=(vision.image_size // vision.patch_size) ** 2)
+
+    def messages(self, turns, images):
+        # its template reads parts only
+        return [{"role": role, "content": [{"type": "image"} for _ in shown] + [{"type": "text", "text": text}]}
+                for role, shown, text in turns]
+
+    def model_mistakes(self):
+        from transformers.models.janus import modeling_janus
+        from transformers.models.llama import modeling_llama
+
+        processor = self.processor.image_processor
+        embeddings = modeling_janus.JanusVisionEmbeddings
+        columns_first = lambda forward: lambda self, pixels, **kwargs: \
+            forward(self, pixels.transpose(-1, -2), **kwargs)
+        return {
+            "adjacent rotary pairs in the text": lambda: patched(modeling_llama, "apply_rotary_pos_emb",
+                                                                 lambda _: interleaved_rotary),
+            "rows read as columns": lambda: patched(embeddings, "forward", columns_first),
+            "CLIP's normalization": lambda: patched(processor, "image_mean", lambda _: CLIP_MEAN),
+            "a bilinear resize": lambda: patched(processor, "resample", lambda _: 2),
+            "black borders": lambda: patched(processor, "background_color", lambda _: (0, 0, 0)),
+            "no default system prompt": lambda: patched(self.processor, "use_default_system_prompt", lambda _: False),
+        }
+
+
+class Sarashina2Vision(SmallVlm):
+    """The published 8B: its code, which `--remote` names a download of, needs Transformers 4.47."""
+
+    SPECIALS = {"<|begin|>": "<s>", "<|end|>": "</s>", "<|observation|>": "<|file|>", "<|user|>": "<|prefix|>",
+                "<|endoftext|>": "<|suffix|>"}
+    # the published pair has a SentencePiece vocabulary; any byte-level split reads this one alike
+    GGUF_PRE = "qwen2"
+    WIDTH, TOWER_HEADS, TOWER_LAYERS, PATCH = 32, 2, 3, 14
+    MAX_PIXELS = 1016064
+    CHATS = [
+        [("user", [], "Hello there")],
+        [("user", [0], "Read this.")],
+        [("user", [2], "Which side is torn?"), ("assistant", [], "The left."), ("user", [], LONG)],
+        [("user", [1], LONG)],
+    ]
+    PROCESSOR = {
+        "do_convert_rgb": True, "do_normalize": True, "do_rescale": True, "do_resize": True, "image_mean": CLIP_MEAN,
+        "image_processor_type": "Sarashina2VisionImageProcessor", "image_std": CLIP_STD, "max_pixels": 40000,
+        "merge_size": 2, "min_pixels": 3136, "patch_size": PATCH, "processor_class": "Srashina2VisionProcessor",
+        "resample": 3, "rescale_factor": 0.00392156862745098, "size": {"max_pixels": 40000, "min_pixels": 3136},
+        "temporal_patch_size": 2,
+    }
+    TEMPLATE = (
+        "{{ bos_token + '<|prefix|><|file|><|suffix|>A chat between a curious human and an artificial intelligence "
+        "assistant. The assistant gives helpful, detailed, and polite answers to the human\\'s questions.\\n\\n' }}"
+        "{% for message in messages %}{% if message['role'] == 'user' %}{{ '### Human: ' + message['content'] + '\\n' }}"
+        "{% elif message['role'] == 'assistant' %}{{ 'Assistant: ' + message['content'] + '\\n' }}{% endif %}"
+        "{% endfor %}{% if messages[-1]['role'] == 'user' %}{{ '### Assistant:' }}{% endif %}"
+    )
+
+    def config(self):
+        return {
+            "architectures": ["Sarashina2VisionForCausalLM"], "end_image_token_index": self.token("<|suffix|>"),
+            "image_token_index": self.token("<|file|>"), "model_type": "sarashina2_vision",
+            "start_image_token_index": self.token("<|prefix|>"),
+            "text_config": {
+                "architectures": ["LlamaForCausalLM"], "hidden_size": HIDDEN, "intermediate_size": FF,
+                "max_position_embeddings": 1024, "model_type": "llama", "num_attention_heads": HEADS,
+                "num_hidden_layers": LAYERS, "num_key_value_heads": KV_HEADS, "rms_norm_eps": 1e-05,
+                "torch_dtype": "bfloat16", "vocab_size": VOCAB,
+            },
+            "torch_dtype": "bfloat16",
+            "vision_config": {"depth": self.TOWER_LAYERS, "embed_dim": self.WIDTH, "hidden_size": HIDDEN,
+                              "in_chans": 3, "model_type": "qwen2_vl", "num_heads": self.TOWER_HEADS,
+                              "spatial_patch_size": self.PATCH},
+        }
+
+    def weights(self):
+        width, ff, merged = self.WIDTH, 4 * self.WIDTH, 4 * self.WIDTH
+        t = decoder_weights("llm.model") | {"llm.lm_head.weight": rand(VOCAB, HIDDEN, std=0.3)}
+        t |= layer_norm("norm", HIDDEN) | layer_norm("visual.merger.ln_q", width)
+        t["visual.patch_embed.proj.weight"] = rand(width, 3, 2, self.PATCH, self.PATCH, std=0.1)
+        for layer in range(self.TOWER_LAYERS):
+            p = f"visual.blocks.{layer}"
+            t |= layer_norm(f"{p}.norm1", width) | layer_norm(f"{p}.norm2", width)
+            t |= linear_weights(f"{p}.attn.qkv", 3 * width, width, std=0.4)
+            t |= linear_weights(f"{p}.attn.proj", width, width, std=0.4)
+            t |= linear_weights(f"{p}.mlp.fc1", ff, width, std=0.3) | linear_weights(f"{p}.mlp.fc2", width, ff, std=0.3)
+        return t | linear_weights("visual.merger.mlp.0", merged, merged, std=0.2) \
+            | linear_weights("visual.merger.mlp.2", HIDDEN, merged, std=0.2)
+
+    def write_processor(self):
+        (self.out / "preprocessor_config.json").write_text(json.dumps(self.PROCESSOR, indent=1) + "\n")
+        (self.out / "processor_config.json").write_text(json.dumps({"processor_class": "Srashina2VisionProcessor"}) + "\n")
+        (self.out / "chat_template.json").write_text(json.dumps({"chat_template": self.TEMPLATE}) + "\n")
+        (self.out / "generation_config.json").write_text(json.dumps(
+            {"bos_token_id": self.token("<s>"), "eos_token_id": self.token("</s>")}) + "\n")
+        self.edit_tokenizer_config(add_bos_token=False)
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer
+
+        modeling, self.processing = (published("published_sarashina2", self.remote, f"{kind}_sarashina2_vision")
+                                     for kind in ["modeling", "processing"])
+        self.load_model(modeling.Sarashina2VisionForCausalLM, dtype, device, **kwargs)
+        self.image_token = self.model.config.image_token_index
+        settings = {k: v for k, v in self.read("preprocessor_config.json").items()
+                    if k not in ("auto_map", "image_processor_type", "processor_class", "size")}
+        self.processing.Srashina2VisionProcessor.tokenizer_class = "PreTrainedTokenizerFast"
+        self.processor = self.processing.Srashina2VisionProcessor(
+            self.processing.Sarashina2VisionImageProcessor(**settings), AutoTokenizer.from_pretrained(self.out),
+            chat_template=self.read("chat_template.json")["chat_template"])
+
+    def messages(self, turns, images):
+        # the template places the one image itself
+        return [{"role": role, "content": text} for role, _, text in turns]
+
+    def pixels(self, image):
+        return self.processor.image_processor([image], return_tensors="pt")["pixel_values"]
+
+    def without_norm(self):
+        return patched(self.model, "norm", lambda _: torch.nn.Identity())
+
+    @contextmanager
+    def as_gguf(self):
+        # llama.cpp's converter leaves out the norm and the most pixels, which every published size shares
+        with self.without_norm(), patched(self.processor.image_processor, "max_pixels", lambda _: self.MAX_PIXELS):
+            yield
+
+    def model_mistakes(self):
+        from transformers.models.llama import modeling_llama
+
+        processor = self.processor.image_processor
+        columns_first = lambda angles: lambda grid: angles(grid).unflatten(-1, (2, -1)).flip(-2).flatten(-2)
+        smooth = lambda resize: lambda *args, **kwargs: resize(*args, antialias=True, **kwargs)
+        return {
+            "adjacent rotary pairs in the text": lambda: patched(modeling_llama, "apply_rotary_pos_emb",
+                                                                 lambda _: interleaved_rotary),
+            "rows read as columns": lambda: patched(self.model.visual, "rot_pos_emb", columns_first),
+            "SigLIP's normalization": lambda: patched(processor, "image_mean", lambda _: [0.5] * 3),
+            "an antialiased resize": lambda: patched(self.processing.F, "interpolate", smooth),
+            "no norm after the merger": self.without_norm,
+        }
+
+
+class YoutuVl(SmallVlm):
+    """Its published code needs Transformers 4.56."""
+
+    SPECIALS = {"<|begin|>": "<|begin_of_text|>", "<|end|>": "<|end_of_text|>", "[gMASK]": "<|vision_start|>",
+                "<|user|>": "<|vision_end|>", "<|observation|>": "<|image_pad|>"}
+    GGUF_PRE = "youtu"
+    WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, OUTPUT = 32, 2, 3, 48, 16, "self_attn.out_proj"
+    Q_RANK, KV_RANK, NOPE, ROPE, VALUE = 48, 32, 16, 8, 12
+    PROCESSOR = {
+        "processor_class": "YoutuVLProcessor", "do_convert_rgb": None, "do_normalize": True, "do_rescale": True,
+        "do_resize": True, "image_mean": [0.5] * 3, "image_processor_type": "Siglip2ImageProcessorFast",
+        "image_std": [0.5] * 3, "max_num_patches": 256, "patch_size": PATCH, "resample": 2,
+        "rescale_factor": 0.00392156862745098,
+    }
+    TEMPLATE = (
+        "{% set image_count = namespace(value=0) %}{% set video_count = namespace(value=0) %}"
+        "{% for message in messages %}{% if loop.first and message['role'] != 'system' %}<|begin_of_text|>system\n"
+        "You are a helpful assistant.<|end_of_text|>\n{% endif %}<|begin_of_text|>{{ message['role'] }}\n"
+        "{% if message['content'] is string %}{{ message['content'] }}<|end_of_text|>\n{% else %}"
+        "{% for content in message['content'] %}{% if content['type'] == 'image' or 'image' in content or "
+        "'image_url' in content %}{% set image_count.value = image_count.value + 1 %}{% if add_vision_id %}"
+        "Picture {{ image_count.value }}: {% endif %}<|vision_start|><|image_pad|><|vision_end|>{% endif %}"
+        "{% endfor %}{% for content in message['content'] %}{% if 'text' in content %}{{ content['text'] }}{% endif %}"
+        "{% endfor %}<|end_of_text|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|begin_of_text|>assistant\n"
+        "{% endif %}"
+    )
+
+    def config(self):
+        return {
+            "architectures": ["YoutuVLForConditionalGeneration"], "attention_bias": False, "attention_dropout": 0.0,
+            "bos_token_id": self.token("<|begin_of_text|>"), "eos_token_id": self.token("<|end_of_text|>"),
+            "head_dim": self.ROPE, "hidden_act": "silu", "hidden_size": HIDDEN,
+            "image_token_id": self.token("<|image_pad|>"), "intermediate_size": FF, "kv_lora_rank": self.KV_RANK,
+            "max_position_embeddings": 1024, "mlp_bias": False, "model_type": "youtu_vl", "num_attention_heads": HEADS,
+            "num_hidden_layers": LAYERS, "num_key_value_heads": HEADS, "pad_token_id": self.token("<|end_of_text|>"),
+            "q_lora_rank": self.Q_RANK, "qk_head_dim": self.NOPE + self.ROPE, "qk_nope_head_dim": self.NOPE,
+            "qk_rope_head_dim": self.ROPE, "rms_norm_eps": 1e-06, "rope_interleave": True, "rope_theta": 500000,
+            "tie_word_embeddings": True, "torch_dtype": "bfloat16", "use_cache": False, "v_head_dim": self.VALUE,
+            "vision_config": {
+                "attention_dropout": 0.0, "hidden_act": "gelu_pytorch_tanh", "hidden_size": self.WIDTH,
+                "intermediate_size": self.TOWER_FF, "layer_norm_eps": 1e-06, "model_type": "siglip2_vision_model",
+                "num_attention_heads": self.TOWER_HEADS, "num_channels": 3, "num_hidden_layers": self.TOWER_LAYERS,
+                "num_patches": 4096, "out_hidden_size": HIDDEN, "patch_size": self.PATCH, "tokens_per_second": 2,
+                "torch_dtype": "bfloat16", "vision_use_head": False, "window_size": 256,
+                "fullatt_block_indexes": [self.TOWER_LAYERS - 1],
+            },
+            "custom_tokens": {"<custom_1>": [VOCAB]}, "vocab_size": VOCAB,
+        }
+
+    def weights(self):
+        width, merged = self.WIDTH, 4 * self.WIDTH
+        t = {"model.embed_tokens.weight": rand(VOCAB, HIDDEN, std=0.3), "model.norm.weight": norm(HIDDEN)}
+        shapes = {
+            "self_attn.q_a_proj": (self.Q_RANK, HIDDEN),
+            "self_attn.q_b_proj": (HEADS * (self.NOPE + self.ROPE), self.Q_RANK),
+            "self_attn.kv_a_proj_with_mqa": (self.KV_RANK + self.ROPE, HIDDEN),
+            "self_attn.kv_b_proj": (HEADS * (self.NOPE + self.VALUE), self.KV_RANK),
+            "self_attn.o_proj": (HIDDEN, HEADS * self.VALUE),
+            "mlp.gate_proj": (FF, HIDDEN), "mlp.up_proj": (FF, HIDDEN), "mlp.down_proj": (HIDDEN, FF),
+        }
+        norms = {"input_layernorm": HIDDEN, "post_attention_layernorm": HIDDEN, "self_attn.q_a_layernorm": self.Q_RANK,
+                 "self_attn.kv_a_layernorm": self.KV_RANK}
+        for layer in range(LAYERS):
+            p = f"model.layers.{layer}"
+            t |= {f"{p}.{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+            t |= {f"{p}.{name}.weight": norm(size) for name, size in norms.items()}
+        tower = siglip_weights("siglip2.vision_model", width, self.TOWER_FF, self.TOWER_LAYERS, self.PATCH, 1,
+                               self.OUTPUT)
+        patches = "siglip2.vision_model.embeddings"
+        del tower[f"{patches}.position_embedding.weight"]
+        tower[f"{patches}.patch_embedding.weight"] = rand(width, 3 * self.PATCH ** 2, std=0.1)
+        t |= tower | {"merger.ln_q.weight": norm(width)}
+        return t | linear_weights("merger.mlp.0", merged, merged, std=0.2) \
+            | linear_weights("merger.mlp.2", HIDDEN, merged, std=0.2)
+
+    def write_processor(self):
+        (self.out / "preprocessor_config.json").write_text(json.dumps(self.PROCESSOR, indent=1) + "\n")
+        (self.out / "chat_template.json").write_text(json.dumps({"chat_template": self.TEMPLATE}) + "\n")
+        (self.out / "generation_config.json").write_text(json.dumps(
+            {"bos_token_id": self.token("<|begin_of_text|>"), "eos_token_id": self.token("<|end_of_text|>")}) + "\n")
+        self.edit_tokenizer_config(add_bos_token=False)
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer
+
+        # its masks from dense predictions need a package nothing here calls
+        for name in ["pydensecrf", "pydensecrf.densecrf", "pydensecrf.utils"]:
+            sys.modules[name] = types.ModuleType(name)
+        sys.modules["pydensecrf.utils"].unary_from_softmax = None
+        self.modeling = published("published_youtu", self.remote, "modeling_youtu_vl")
+        processing = published("published_youtu", self.remote, "processing_youtu_vl")
+        images = published("published_youtu", self.remote, "image_processing_siglip2_fast")
+        self.load_model(self.modeling.YoutuVLForConditionalGeneration, dtype, device, **kwargs)
+        self.image_token = self.model.config.image_token_id
+        settings = {k: v for k, v in self.read("preprocessor_config.json").items()
+                    if v is not None and k not in ("auto_map", "image_processor_type", "processor_class")}
+
+        class WithPillow(images.Siglip2ImageProcessorFast):
+            def resize(self, image, size, interpolation=None, **_):
+                pixels = Image.fromarray(image.permute(1, 2, 0).numpy())
+                resized = pixels.resize((size.width, size.height), Image.Resampling[interpolation.name])
+                return torch.from_numpy(np.array(resized)).permute(2, 0, 1)
+
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        # the processor's constructor looks its image processor's class up in Transformers
+        self.processor = object.__new__(processing.YoutuVLProcessor)
+        self.processor.image_processor, self.processor.tokenizer = WithPillow(**settings), self.tokenizer
+        self.processor.image_token, self.processor.video_token = "<|image_pad|>", "<|video_pad|>"
+        self.processor.chat_template = self.read("chat_template.json")["chat_template"]
+
+    def patches(self, image):
+        return self.processor.image_processor([image], max_num_patches=self.MAX_PATCHES, return_tensors="pt")
+
+    def pixels(self, image):
+        return self.patches(image)["pixel_values"][0]
+
+    MAX_PATCHES = 36864
+
+    def inputs(self, turns, images):
+        # the published processor stacks a chat's images, so it takes equal ones only; the model takes any
+        text = self.tokenizer.apply_chat_template(self.messages(turns, images), tokenize=False,
+                                                  add_generation_prompt=True, chat_template=self.processor.chat_template)
+        shown = [self.patches(images[i]) for _, indices, _ in turns for i in indices]
+        parts = text.split(self.processor.image_token)
+        for i, image in enumerate(shown):
+            rows, columns = image["spatial_shapes"][0].tolist()
+            parts[i] += self.processor.image_token * (rows * columns // 4)
+        inputs = dict(self.tokenizer("".join(parts), return_tensors="pt"))
+        inputs.pop("token_type_ids", None)
+        if shown:
+            inputs |= {"pixel_values": torch.cat([image["pixel_values"] for image in shown], 1),
+                       "spatial_shapes": torch.cat([image["spatial_shapes"] for image in shown])}
+        return inputs
+
+    def model_mistakes(self):
+        processor, encoder = self.processor.image_processor, self.model.siglip2.vision_model.encoder
+        columns_first = lambda angles: lambda shapes: angles(shapes).unflatten(-1, (2, -1)).flip(-2).flatten(-2)
+        return {
+            "half-split rotary pairs in the text": lambda: patched(self.modeling, "apply_rotary_pos_emb_interleave",
+                                                                   lambda _: self.modeling.apply_rotary_pos_emb),
+            "rows read as columns": lambda: patched(encoder, "rot_pos_emb", columns_first),
+            "no attention windows": lambda: patched(encoder, "window_size", lambda size: 64 * size),
+            "CLIP's normalization": lambda: patched(processor, "image_mean", lambda _: CLIP_MEAN),
+            "a bicubic resize": lambda: patched(processor, "resample", lambda _: 3),
+        }
+
+
+MODELS = {"lighton_ocr": LightOnOcr, "janus_pro": JanusPro}
+# their published code is not in Transformers
+REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl}
+
+
+def answered(vlm, images):
+    chats, answers = [], []
+    for turns in vlm.CHATS:
+        inputs = vlm.inputs(turns, images)
+        tokens, logits = vlm.answer(inputs)
+        answers.append((inputs, tokens, logits))
+        chats.append({
+            "turns": [{"role": role, "images": shown, "text": text} for role, shown, text in turns],
+            "ids": inputs["input_ids"][0].tolist(), "tokens": tokens,
+            "logits": [[round(x, SHOWN_DIGITS) for x in row] for row in logits.tolist()],
+        })
+    return chats, answers
+
+
+def record(vlm, llama):
+    """The mistakes the logits hide, or None when an answer ends early."""
+    images = [picture(*size) for size in IMAGES]
+    vlm.write()
+    vlm.load()
+    pixels = []
+    for image in images:
+        values = vlm.pixels(image)
+        stride = max(values.numel() // PIXEL_SAMPLES, 1) | 1
+        samples = [round(x, SHOWN_DIGITS) for x in values.flatten()[::stride].tolist()]
+        pixels.append({"shape": list(values.shape), "stride": stride, "samples": samples})
+    chats, answers = answered(vlm, images)
+    if any(stop in tokens for _, tokens, _ in answers for stop in vlm.stops()):
+        return None
+    wrong = {}
+    for name, mistake in vlm.mistakes().items():
+        wrong[name] = 0.0
+        for turns, (inputs, tokens, logits) in zip(vlm.CHATS, answers):
+            if name.startswith("images"):
+                _, moved = vlm.answer(mistake(inputs), fed=tokens)
+            else:
+                with mistake():
+                    _, moved = vlm.answer(vlm.inputs(turns, images), fed=tokens)
+            wrong[name] = max(wrong[name], (moved - logits).abs().max().item())
+    golden = {"image_token": vlm.image_token, "images": IMAGES, "pixels": pixels, "chats": chats, "wrong": wrong}
+    if vlm.as_gguf:
+        with vlm.as_gguf():
+            golden["gguf_chats"], _ = answered(vlm, images)
+    (vlm.out / "golden.json").write_text(json.dumps(golden) + "\n")
+    print({name: round(by, 3) for name, by in wrong.items()}, "largest", max(a[2].abs().max().item() for a in answers))
+    print([(len(c["ids"]), c["tokens"]) for c in chats])
+    if vlm.GGUF_PRE:
+        llama_cpp.convert(llama, vlm.out, vlm.GGUF_PRE, vlm.out / "model.gguf")
+        llama_cpp.convert(llama, vlm.out, vlm.GGUF_PRE, vlm.out / "mmproj.gguf", flags=["--mmproj"])
+    return [f"{vlm.out.name}: {name} moves the logits by {by:.3g}" for name, by in wrong.items() if by < VISIBLE]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--llama", type=Path, required=True)
+    parser.add_argument("--only", choices=MODELS | REMOTE_MODELS)
+    parser.add_argument("--remote", type=Path, help="a directory with the published code of `--only`")
+    args = parser.parse_args()
+    if (args.only in REMOTE_MODELS) != (args.remote is not None):
+        parser.error(f"--remote goes with --only and one of {', '.join(REMOTE_MODELS)}")
+    hidden = []
+    models = {k: v for k, v in (MODELS | REMOTE_MODELS).items() if k == args.only} if args.only else MODELS
+    for name, model in models.items():
+        for seed in itertools.count(SEED):
+            torch.manual_seed(seed)
+            found = record(model(FIXTURES / name, args.remote), args.llama)
+            if found is not None:
+                hidden += found
+                break
+    sys.exit("\n".join(hidden) or 0)
+
+
+if __name__ == "__main__":
+    main()

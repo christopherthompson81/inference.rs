@@ -23,8 +23,10 @@ pub use hf_convert::inkling2_checkpoint_metadata;
 pub use inkling2_bindings::{
     Inkling2GgufTensor, inkling2_gguf_tensor, official_checkpoint_experts,
 };
+mod janus_pro_bindings;
 pub mod lfm2_audio_bindings;
 pub mod lfm2_vl_bindings;
+mod lighton_ocr_bindings;
 pub mod llama4_bindings;
 #[cfg(any(test, feature = "models-gemma"))]
 pub mod meralion2_bindings;
@@ -48,6 +50,7 @@ pub mod plamo_tokenizer;
 pub mod qwen2_audio_bindings;
 pub mod qwen_multimodal_bindings;
 pub mod rwkv_tokenizer;
+mod sarashina2_vision_bindings;
 pub mod sentencepiece_tokenizer;
 pub mod speech_bindings;
 pub mod ultravox_bindings;
