@@ -22,6 +22,7 @@ use inference_models_phi::phi4_vision::{
 use inference_models_qwen::{
     internvl::{InternVlConfig, inputs_processor::InternVlImagePrompt},
     lighton_ocr::{LightOnOcrConfig, inputs_processor::LightOnOcrImagePrompt},
+    minicpm_v::{MiniCpmVConfig, inputs_processor::MiniCpmVImagePrompt},
     sensenova_u1::{SenseNovaU1Config, inputs_processor::SenseNovaImagePrompt},
 };
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
@@ -197,7 +198,7 @@ async fn load(dir: &Path, gguf: bool, cuda: bool, paged: bool) -> anyhow::Result
     }
 }
 
-/// The ids of a fixture's added tokens.
+/// The ids of a fixture's tokens.
 fn token_names(fixture: &Path) -> anyhow::Result<HashMap<String, u32>> {
     let read = |file: &str| -> anyhow::Result<serde_json::Value> {
         let text = std::fs::read_to_string(fixture.join(file)).unwrap_or_else(|_| "{}".to_string());
@@ -207,11 +208,16 @@ fn token_names(fixture: &Path) -> anyhow::Result<HashMap<String, u32>> {
     let listed = tokenizer["added_tokens"].as_array().into_iter().flatten();
     let listed = listed.map(|token| (token["id"].as_u64(), &token["content"]));
     let declared = config["added_tokens_decoder"].as_object();
+    let vocabulary = tokenizer["model"]["vocab"].as_object();
+    let spelled = vocabulary.into_iter().flatten();
+    let spelled = spelled.map(|(name, id)| Some((name.clone(), u32::try_from(id.as_u64()?).ok()?)));
     let declared = declared.into_iter().flatten();
     let declared = declared.map(|(id, token)| (id.parse().ok(), &token["content"]));
     Ok(listed
         .chain(declared)
-        .filter_map(|(id, name)| Some((name.as_str()?.to_string(), u32::try_from(id?).ok()?)))
+        .map(|(id, name)| Some((name.as_str()?.to_string(), u32::try_from(id?).ok()?)))
+        .chain(spelled)
+        .flatten()
         .collect())
 }
 
@@ -409,4 +415,25 @@ async fn phi4_vision_answers_as_published() -> anyhow::Result<()> {
     let name = "phi4_vision";
     let config = Phi4VisionConfig::from_json(&config(name)?)?;
     answers_as_published(name, &Phi4VisionImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn minicpmv4_6_answers_as_transformers() -> anyhow::Result<()> {
+    let name = "minicpmv4_6";
+    let config = MiniCpmVConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &MiniCpmVImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn minicpmv4_7_answers_as_transformers() -> anyhow::Result<()> {
+    let name = "minicpmv4_7";
+    let config = MiniCpmVConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &MiniCpmVImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn minicpm_ocr_answers_as_transformers() -> anyhow::Result<()> {
+    let name = "minicpm_ocr";
+    let config = MiniCpmVConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &MiniCpmVImagePrompt::new(&config)).await
 }

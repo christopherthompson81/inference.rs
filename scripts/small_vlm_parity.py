@@ -25,8 +25,9 @@ import torch
 from PIL import Image
 
 from lfm2_embedding_parity import post, wait_ready
-from small_vlm_tiny_reference import MODELS, REMOTE_MODELS
+from small_vlm_tiny_reference import LATER_MODELS, MODELS, REMOTE_MODELS
 
+ALL = MODELS | LATER_MODELS | REMOTE_MODELS
 QUESTION = "Describe this image."
 TEXT_ONLY = "Name three rivers in Europe."
 SECOND = "And what does this other image show?"
@@ -47,7 +48,7 @@ def reference_answers(args, chats):
     """`(token, [(token, log-probability)])` steps, prompt length and text of each chat."""
     if args.reference and args.reference.exists():
         return json.loads(args.reference.read_text())
-    vlm = (MODELS | REMOTE_MODELS)[args.model](args.checkpoint, args.remote)
+    vlm = ALL[args.model](args.checkpoint, args.remote)
     vlm.load(torch.bfloat16 if args.dtype == "bf16" else torch.float32, args.reference_device)
     images = [Image.open(path).convert("RGB") for path in args.images]
     answers = []
@@ -72,7 +73,7 @@ def ask(port, paths, turns, max_tokens):
         messages.append({"role": role, "content": parts + [{"type": "text", "text": text}] if parts else text})
     reply = post(port, "/v1/chat/completions", {
         "model": "default", "temperature": 0, "max_tokens": max_tokens, "messages": messages, "logprobs": True,
-        "top_logprobs": TOP})
+        "top_logprobs": TOP, "enable_thinking": False})
     choice = reply["choices"][0]
     steps = []
     for step in choice["logprobs"]["content"]:
@@ -109,7 +110,7 @@ def compare(label, ours, wanted, cached, tolerance, exact):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("model", choices=MODELS | REMOTE_MODELS)
+    parser.add_argument("model", choices=ALL)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("images", nargs="+", type=Path)
     parser.add_argument("--inference", default="inference")
@@ -126,7 +127,7 @@ def main():
     parser.add_argument("--serve-args", default="", help="more arguments for `inference serve`")
     args = parser.parse_args()
 
-    together = (MODELS | REMOTE_MODELS)[args.model].TWO_IMAGES
+    together = ALL[args.model].TWO_IMAGES
     chats = chats_of(args.images, args.question, together)
     model = ["-m", str(args.checkpoint)]
     if args.gguf:

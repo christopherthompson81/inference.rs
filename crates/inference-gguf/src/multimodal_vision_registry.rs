@@ -28,6 +28,7 @@ use super::{
     lfm2_vl_bindings::build_lfm2_vl_bindings,
     lighton_ocr_bindings::{self, build_lighton_ocr_bindings, synthesize_lighton_ocr_config},
     llama4_bindings::build_llama4_bindings,
+    minicpm_v_bindings::{self, build_minicpm_v_bindings, synthesize_minicpm_v_config},
     minimax_m3_vision_bindings::{
         self, build_minimax_m3_vl_bindings, synthesize_minimax_m3_vl_config,
     },
@@ -91,6 +92,7 @@ pub enum NativeMultimodalGgufFamily {
     Llama4,
     Lfm2Audio,
     Lfm2Vl,
+    MiniCpmV,
     MinimaxM3Vl,
     MERaLiON2,
     MuseGlimmer,
@@ -152,6 +154,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::KimiK25
                 | NativeMultimodalGgufFamily::KimiVl
                 | NativeMultimodalGgufFamily::MERaLiON2
+                | NativeMultimodalGgufFamily::MiniCpmV
                 | NativeMultimodalGgufFamily::MinimaxM3Vl
                 | NativeMultimodalGgufFamily::NemotronOmni
                 | NativeMultimodalGgufFamily::NemotronV2Vl
@@ -200,6 +203,7 @@ impl NativeMultimodalGgufFamily {
             Self::Llama4 => MultimodalLoaderType::Llama4,
             Self::Lfm2Audio => MultimodalLoaderType::Lfm2Audio,
             Self::Lfm2Vl => MultimodalLoaderType::Lfm2Vl,
+            Self::MiniCpmV => MultimodalLoaderType::MiniCpmV,
             Self::MinimaxM3Vl => MultimodalLoaderType::MinimaxM3Vl,
             Self::MERaLiON2 => MultimodalLoaderType::MERaLiON2,
             Self::MuseGlimmer => MultimodalLoaderType::MuseGlimmer,
@@ -234,6 +238,7 @@ impl NativeMultimodalGgufFamily {
             }
             Self::KimiK25 => synthesize_kimi_k25_config(archive).map(Some),
             Self::KimiVl => synthesize_kimi_vl_config(archive).map(Some),
+            Self::MiniCpmV => synthesize_minicpm_v_config(archive).map(Some),
             Self::MinimaxM3Vl => synthesize_minimax_m3_vl_config(archive).map(Some),
             #[cfg(any(test, feature = "models-gemma"))]
             Self::MERaLiON2 => synthesize_meralion2_config(archive).map(Some),
@@ -273,6 +278,7 @@ impl NativeMultimodalGgufFamily {
             | Self::Lfm2Audio
             | Self::Lfm2Vl
             | Self::MERaLiON2
+            | Self::MiniCpmV
             | Self::MinimaxM3Vl
             | Self::PaddleOcrVl
             | Self::Phi4Vision
@@ -345,6 +351,7 @@ impl NativeMultimodalGgufFamily {
             Self::JanusPro => build_janus_pro_bindings(archive),
             Self::Sarashina2Vision => build_sarashina2_vision_bindings(archive),
             Self::LightOnOcr => build_lighton_ocr_bindings(archive),
+            Self::MiniCpmV => build_minicpm_v_bindings(archive),
             Self::MinimaxM3Vl => build_minimax_m3_vl_bindings(archive),
             Self::MuseGlimmer => build_muse_glimmer_bindings(archive),
             Self::NemotronOmni => build_nemotron_omni_bindings(archive),
@@ -364,7 +371,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 46] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 50] = [
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,
@@ -521,6 +528,26 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 46] = [
         phi4_vision_bindings::PROJECTOR,
         phi4_vision_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::Phi4Vision,
+    ),
+    (
+        minicpm_v_bindings::PROJECTOR_4_6,
+        minicpm_v_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MiniCpmV,
+    ),
+    (
+        minicpm_v_bindings::PROJECTOR_4_7,
+        minicpm_v_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MiniCpmV,
+    ),
+    (
+        minicpm_v_bindings::PROJECTOR_4_7,
+        minicpm_v_bindings::MOE_TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MiniCpmV,
+    ),
+    (
+        minicpm_v_bindings::PROJECTOR_OCR,
+        minicpm_v_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MiniCpmV,
     ),
     (
         internvl_bindings::PROJECTOR,
@@ -799,6 +826,24 @@ mod tests {
                 RopePairing::HalfSplit,
             ),
             (
+                "qwen35",
+                "minicpmv4_6",
+                NativeMultimodalGgufFamily::MiniCpmV,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "qwen35moe",
+                "minicpmv4_7",
+                NativeMultimodalGgufFamily::MiniCpmV,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "qwen35",
+                "minicpm_ocr_1_0",
+                NativeMultimodalGgufFamily::MiniCpmV,
+                RopePairing::HalfSplit,
+            ),
+            (
                 "qwen3",
                 "internvl",
                 NativeMultimodalGgufFamily::InternVl,
@@ -862,7 +907,6 @@ mod tests {
     fn excludes_non_intersecting_converter_formats() {
         for (architecture, projector) in [
             ("qwen2", "resampler"),
-            ("qwen3", "minicpmv4_6"),
             ("phi3", "phi3v"),
             ("llama", "idefics2"),
         ] {

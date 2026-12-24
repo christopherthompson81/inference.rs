@@ -1,306 +1,217 @@
-//! MiniCPM-V 4.6 / 4.7 / MiniCPM-OCR 1.0 vision encoder:
-//! SigLIP body with an optional mid-layer 2x2 window self-attention + downsample MLP merger
-//! (inserted after `insert_layer_id`, skipped in `"4x"` mode), followed by a final
-//! `DownsampleMLP` merger with erf GELU.
+//! MiniCPM-V's SigLIP tower: patches of any grid, a merger of every 2x2 block among its layers and another behind them.
 
+use inference_nn::vision::siglip::{
+    Encoder, SiglipAttention, SiglipVisionConfig, nearest_positions,
+};
 use inference_quant::{Convolution, ShardedVarBuilder};
 use inference_tensor::nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, Module};
-use inference_tensor::{DType, Result, Tensor};
+use inference_tensor::{DType, Device, Result, Tensor};
 
 use crate::{
-    attention::{AttentionMask, FlashParams, Sdpa, SdpaParams},
-    layers,
+    attention::AttentionMask,
+    layers::{conv2d, layer_norm, linear},
+    media_inputs::image_prompt::PromptImage,
     utils::unvarbuilder::UnVarBuilder,
+    vision::image_text::ImageTower,
 };
 
-use super::config::MiniCpmVVisionConfig;
+use super::config::{DownsampleMode, MiniCpmVConfig};
 
-struct SiglipAttn {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    out_proj: Linear,
-    num_heads: usize,
-    head_dim: usize,
-    scale: f32,
+const BLOCK_SIDE: usize = 2;
+const BLOCK: usize = BLOCK_SIDE * BLOCK_SIDE;
+const PROJECTOR_NORM_EPS: f64 = 1e-6;
+
+/// `(grids, rows * columns, channels)` as `(grids, blocks, BLOCK, channels)`.
+fn blocks(xs: &Tensor, (rows, columns): (usize, usize)) -> Result<Tensor> {
+    let (grids, _, channels) = xs.dims3()?;
+    let side = BLOCK_SIDE;
+    xs.reshape((grids, rows / side, side, columns / side, side, channels))?
+        .permute((0, 1, 3, 2, 4, 5))?
+        .reshape((grids, rows * columns / BLOCK, BLOCK, channels))
 }
 
-impl SiglipAttn {
-    fn new(hidden: usize, num_heads: usize, vb: ShardedVarBuilder) -> Result<Self> {
-        let head_dim = hidden / num_heads;
-        let scale_f64 =
-            1.0 / f64::from(u32::try_from(head_dim).map_err(inference_tensor::Error::wrap)?).sqrt();
-        #[allow(clippy::cast_possible_truncation)]
-        let scale = scale_f64 as f32;
-        Ok(Self {
-            q_proj: layers::linear(hidden, hidden, vb.pp("q_proj"))?,
-            k_proj: layers::linear(hidden, hidden, vb.pp("k_proj"))?,
-            v_proj: layers::linear(hidden, hidden, vb.pp("v_proj"))?,
-            out_proj: layers::linear(hidden, hidden, vb.pp("out_proj"))?,
-            num_heads,
-            head_dim,
-            scale,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (b, s, _) = xs.dims3()?;
-        let q = self
-            .q_proj
-            .forward(xs)?
-            .reshape((b, s, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = self
-            .k_proj
-            .forward(xs)?
-            .reshape((b, s, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = self
-            .v_proj
-            .forward(xs)?
-            .reshape((b, s, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let params = SdpaParams {
-            n_kv_groups: 1,
-            softcap: None,
-            softmax_scale: self.scale,
-            sliding_window: None,
-            sinks: None,
-            chunk: None,
-        };
-        let attn = Sdpa
-            .run_attention(
-                &q,
-                &k,
-                &v,
-                &AttentionMask::None,
-                Some(&FlashParams::empty(false)),
-                &params,
-            )?
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, s, self.num_heads * self.head_dim))?;
-        self.out_proj.forward(&attn)
-    }
+struct BlockMlp {
+    pre_norm: LayerNorm,
+    linear_1: Linear,
+    linear_2: Linear,
 }
 
-struct SiglipLayer {
-    norm1: LayerNorm,
-    attn: SiglipAttn,
-    norm2: LayerNorm,
-    fc1: Linear,
-    fc2: Linear,
-}
-
-impl SiglipLayer {
-    fn new(cfg: &MiniCpmVVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        let h = cfg.hidden_size;
-        Ok(Self {
-            norm1: layers::layer_norm(h, cfg.layer_norm_eps, vb.pp("layer_norm1"))?,
-            attn: SiglipAttn::new(h, cfg.num_attention_heads, vb.pp("self_attn"))?,
-            norm2: layers::layer_norm(h, cfg.layer_norm_eps, vb.pp("layer_norm2"))?,
-            fc1: layers::linear(h, cfg.intermediate_size, vb.pp("mlp").pp("fc1"))?,
-            fc2: layers::linear(cfg.intermediate_size, h, vb.pp("mlp").pp("fc2"))?,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let h = (xs + self.attn.forward(&self.norm1.forward(xs)?)?)?;
-        let m = self
-            .fc2
-            .forward(&self.fc1.forward(&self.norm2.forward(&h)?)?.gelu_erf()?)?;
-        h + m
-    }
-
-    fn residual_tensors(&self, uvb: UnVarBuilder) {
-        uvb.pp("layer_norm1").add(&self.norm1);
-        uvb.pp("layer_norm2").add(&self.norm2);
-    }
-}
-
-/// 2x2 spatial downsample MLP with erf GELU.
-struct DownsampleMlp {
-    norm: LayerNorm,
-    fc1: Linear,
-    fc2: Linear,
-    in_dim: usize,
-}
-
-impl DownsampleMlp {
-    fn new(hidden: usize, out_dim: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
-        let merged = hidden * 4;
-        Ok(Self {
-            norm: layers::layer_norm(merged, eps, vb.pp("norm"))?,
-            fc1: layers::linear(merged, out_dim, vb.pp("fc1"))?,
-            fc2: layers::linear(out_dim, out_dim, vb.pp("fc2"))?,
-            in_dim: hidden,
-        })
-    }
-
-    /// `[b, gh * gw, c]` -> `[b, (gh/2) * (gw/2), out_dim]`, returning `(out, gh/2, gw/2)`.
-    fn forward(&self, xs: &Tensor, gh: usize, gw: usize) -> Result<(Tensor, usize, usize)> {
-        let b = xs.dim(0)?;
-        let mh = gh / 2;
-        let mw = gw / 2;
-        let merged = xs
-            .reshape((b, mh, 2, mw, 2, self.in_dim))?
-            .permute((0, 1, 3, 2, 4, 5))?
-            .contiguous()?
-            .reshape((b, mh * mw, self.in_dim * 4))?;
-        let h = self.fc1.forward(&self.norm.forward(&merged)?)?.gelu_erf()?;
-        Ok((self.fc2.forward(&h)?, mh, mw))
-    }
-
-    fn residual_tensors(&self, uvb: UnVarBuilder) {
-        uvb.pp("norm").add(&self.norm);
-    }
-}
-
-/// Mid-ViT merger: 2x2 window self-attention followed by a 2x2 downsample MLP.
-struct MidVitMerger {
-    norm: LayerNorm,
-    attn: SiglipAttn,
-    downsample: DownsampleMlp,
-    hidden_size: usize,
-}
-
-impl MidVitMerger {
-    fn new(cfg: &MiniCpmVVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        Ok(Self {
-            norm: layers::layer_norm(cfg.hidden_size, cfg.layer_norm_eps, vb.pp("norm"))?,
-            attn: SiglipAttn::new(cfg.hidden_size, cfg.num_attention_heads, vb.pp("attn"))?,
-            downsample: DownsampleMlp::new(
-                cfg.hidden_size,
-                cfg.hidden_size,
-                cfg.layer_norm_eps,
-                vb.pp("downsample"),
-            )?,
-            hidden_size: cfg.hidden_size,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor, gh: usize, gw: usize) -> Result<(Tensor, usize, usize)> {
-        let b = xs.dim(0)?;
-        let mh = gh / 2;
-        let mw = gw / 2;
-        let windowed = xs
-            .reshape((b, mh, 2, mw, 2, self.hidden_size))?
-            .permute((0, 1, 3, 2, 4, 5))?
-            .contiguous()?
-            .reshape((b * mh * mw, 4, self.hidden_size))?;
-        let w_out = (&windowed + self.attn.forward(&self.norm.forward(&windowed)?)?)?;
-        let restored = w_out
-            .reshape((b, mh, mw, 2, 2, self.hidden_size))?
-            .permute((0, 1, 3, 2, 4, 5))?
-            .contiguous()?
-            .reshape((b, gh * gw, self.hidden_size))?;
-        self.downsample.forward(&restored, gh, gw)
-    }
-
-    fn residual_tensors(&self, uvb: UnVarBuilder) {
-        uvb.pp("norm").add(&self.norm);
-        self.downsample.residual_tensors(uvb.pp("downsample"));
-    }
-}
-
-pub struct MiniCpmV4VisionModel {
-    patch_embed: Conv2d,
-    pos_embed: Tensor,
-    layers: Vec<SiglipLayer>,
-    insert_layer_id: Option<usize>,
-    mid_merger: Option<MidVitMerger>,
-    final_merger: DownsampleMlp,
-}
-
-impl MiniCpmV4VisionModel {
-    pub fn new(
-        cfg: &MiniCpmVVisionConfig,
-        text_hidden_size: usize,
-        vb: ShardedVarBuilder,
+impl BlockMlp {
+    fn new(
+        [channels, inner, out]: [usize; 3],
+        norm_eps: f64,
+        vb: &ShardedVarBuilder,
     ) -> Result<Self> {
-        let conv_cfg = Conv2dConfig {
-            padding: 0,
-            stride: cfg.patch_size,
-            dilation: 1,
-            groups: 1,
-        };
-        let vb_e = vb.pp("embeddings");
-        let patch_embed = layers::conv2d(
-            cfg.num_channels,
-            cfg.hidden_size,
-            cfg.patch_size,
-            conv_cfg,
-            vb_e.pp("patch_embedding"),
-        )?;
-        let side = cfg.grid_side();
-        let pos_embed = vb_e
-            .pp("position_embedding")
-            .get((1, side * side, cfg.hidden_size), "weight")?;
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(SiglipLayer::new(cfg, vb.pp("encoder").pp("layers").pp(i))?);
-        }
-        let mid_merger = if cfg.has_mid_merger() {
-            Some(MidVitMerger::new(cfg, vb.pp("mid_merger"))?)
-        } else {
-            None
-        };
-        let final_merger = DownsampleMlp::new(
-            cfg.hidden_size,
-            text_hidden_size,
-            cfg.layer_norm_eps,
-            vb.pp("final_merger"),
-        )?;
         Ok(Self {
-            patch_embed,
-            pos_embed,
-            layers,
-            insert_layer_id: cfg.insert_layer_id,
-            mid_merger,
-            final_merger,
+            pre_norm: layer_norm(channels, norm_eps, vb.pp("pre_norm"))?,
+            linear_1: linear(channels, inner, vb.pp("linear_1"))?,
+            linear_2: linear(inner, out, vb.pp("linear_2"))?,
         })
     }
 
-    /// Forward `[batch, channels, height, width]` -> `[batch * merged_tokens, text_hidden_size]`.
-    pub fn forward(&self, pixel_values: &Tensor) -> Result<Tensor> {
-        let conv = Convolution.forward_2d(&self.patch_embed, pixel_values)?;
-        let (b, c, mut gh, mut gw) = conv.dims4()?;
-        let mut xs =
-            conv.reshape((b, c, gh * gw))?
-                .transpose(1, 2)?
-                .contiguous()?
-                .broadcast_add(&self.pos_embed.to_dtype(
-                    if pixel_values.dtype() == DType::F32 {
-                        DType::F32
-                    } else {
-                        self.pos_embed.dtype()
-                    },
-                )?)?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            xs = layer.forward(&xs)?;
-            if self.insert_layer_id == Some(i)
-                && let Some(mid) = &self.mid_merger
-            {
-                (xs, gh, gw) = mid.forward(&xs, gh, gw)?;
-            }
-        }
-        let (out, _, _) = self.final_merger.forward(&xs, gh, gw)?;
-        let (ob, os, od) = out.dims3()?;
-        out.reshape((ob * os, od))
+    fn forward(&self, xs: &Tensor, activation: fn(&Tensor) -> Result<Tensor>) -> Result<Tensor> {
+        let xs = self.linear_1.forward(&self.pre_norm.forward(xs)?)?;
+        self.linear_2.forward(&activation(&xs)?)
     }
 
-    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        uvb.pp("pre_norm").add(&self.pre_norm);
+        uvb.pp("linear_1").add(&self.linear_1);
+        uvb.pp("linear_2").add(&self.linear_2);
+    }
+}
+
+/// Each block's patches attend to one another and become one.
+struct WindowMerger {
+    norm: LayerNorm,
+    attention: SiglipAttention,
+    mlp: BlockMlp,
+}
+
+impl WindowMerger {
+    fn new(cfg: &MiniCpmVConfig, vb: &ShardedVarBuilder) -> Result<Self> {
+        let vision = &cfg.vision_config;
+        let (hidden, eps) = (vision.hidden_size, vision.layer_norm_eps);
+        let sizes = [BLOCK * hidden, cfg.window_intermediate_size(), hidden];
+        Ok(Self {
+            norm: layer_norm(hidden, eps, vb.pp("layer_norm1"))?,
+            attention: SiglipAttention::new(vision.clone(), vb.pp("self_attn"))?,
+            mlp: BlockMlp::new(sizes, eps, vb)?,
+        })
+    }
+
+    fn forward(&self, xs: &Tensor, grid: (usize, usize)) -> Result<Tensor> {
+        let xs = blocks(xs, grid)?;
+        let (grids, windows, _, hidden) = xs.dims4()?;
+        let xs = xs.reshape((grids * windows, BLOCK, hidden))?;
+        let attended = self
+            .attention
+            .forward(&self.norm.forward(&xs)?, &AttentionMask::None)?;
+        let xs = (xs + attended)?;
+        let merged = self
+            .mlp
+            .forward(&xs.reshape((grids, windows, BLOCK * hidden))?, Tensor::gelu)?;
+        merged + xs.mean(1)?.reshape((grids, windows, hidden))?
+    }
+}
+
+pub struct MiniCpmVTower {
+    patch: Conv2d,
+    positions: Tensor,
+    side: usize,
+    layers: Encoder,
+    /// With the number of layers in front of it.
+    window_merger: Option<(usize, WindowMerger)>,
+    num_layers: usize,
+    norm: LayerNorm,
+    projector: BlockMlp,
+    device: Device,
+    dtype: DType,
+}
+
+impl MiniCpmVTower {
+    /// `vb` is at the checkpoint's `model`.
+    pub fn new(cfg: &MiniCpmVConfig, vb: &ShardedVarBuilder) -> Result<Self> {
+        let vision: &SiglipVisionConfig = &cfg.vision_config;
+        let (hidden, patch) = (vision.hidden_size, vision.patch_size);
+        let tower = vb.pp("vision_tower");
+        let embeddings = tower.pp("embeddings");
+        let side = vision.image_size / patch;
+        let stride = Conv2dConfig {
+            stride: patch,
+            ..Default::default()
+        };
+        let window_merger = match cfg.downsample_mode {
+            DownsampleMode::Four => None,
+            DownsampleMode::Sixteen => Some((
+                cfg.insert_layer_id + 1,
+                WindowMerger::new(cfg, &tower.pp("vit_merger"))?,
+            )),
+        };
+        let merged = BLOCK * hidden;
+        Ok(Self {
+            patch: conv2d(
+                vision.num_channels,
+                hidden,
+                patch,
+                stride,
+                embeddings.pp("patch_embedding"),
+            )?,
+            positions: embeddings.get((side * side, hidden), "position_embedding.weight")?,
+            side,
+            layers: Encoder::new(vision, tower.pp("encoder"))?,
+            window_merger,
+            num_layers: vision.num_hidden_layers,
+            norm: layer_norm(hidden, vision.layer_norm_eps, tower.pp("post_layernorm"))?,
+            projector: BlockMlp::new(
+                [merged, merged, cfg.text_config.hidden_size],
+                PROJECTOR_NORM_EPS,
+                &vb.pp("merger").pp("mlp").pp(0),
+            )?,
+            device: vb.device().clone(),
+            dtype: vb.dtype(),
+        })
+    }
+
+    /// The tokens of `(grids * rows * columns, 3, patch, patch)`, one grid after another.
+    fn encode_grids(&self, patches: &Tensor, grid: (usize, usize)) -> Result<Tensor> {
+        let (rows, columns) = grid;
+        let patches = patches.to_device(&self.device)?.to_dtype(self.dtype)?;
+        let ids = nearest_positions(grid, self.side);
+        let ids = Tensor::from_vec(ids, rows * columns, &self.device)?;
+        let xs = Convolution
+            .forward_2d(&self.patch, &patches)?
+            .reshape(((), rows * columns, self.positions.dim(1)?))?
+            .broadcast_add(&self.positions.index_select(&ids, 0)?)?;
+        let run =
+            |xs: &Tensor, layers| self.layers.forward_layers(xs, &AttentionMask::None, layers);
+        let (xs, grid) = match &self.window_merger {
+            None => (run(&xs, 0..self.num_layers)?, grid),
+            Some((front, merger)) => {
+                let merged = merger.forward(&run(&xs, 0..*front)?, grid)?;
+                let grid = (rows / BLOCK_SIDE, columns / BLOCK_SIDE);
+                (run(&merged, *front..self.num_layers)?, grid)
+            }
+        };
+        let xs = blocks(&self.norm.forward(&xs)?, grid)?;
+        let merged = xs.reshape(((), BLOCK * self.positions.dim(1)?))?;
+        self.projector.forward(&merged, Tensor::gelu_erf)
+    }
+}
+
+impl ImageTower for MiniCpmVTower {
+    fn encode(&self, image: &PromptImage) -> Result<Tensor> {
+        let (rows, columns) = image.grid.whole;
+        let whole = rows * columns;
+        let overview = self.encode_grids(&image.pixels.narrow(0, 0, whole)?, image.grid.whole)?;
+        let Some(slices) = image.grid.slices else {
+            return Ok(overview);
+        };
+        let rest = image.pixels.dim(0)? - whole;
+        let slices = self.encode_grids(&image.pixels.narrow(0, whole, rest)?, slices.patches)?;
+        Tensor::cat(&[overview, slices], 0)
+    }
+
+    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        for (i, layer) in self.layers.iter().enumerate() {
-            layer.residual_tensors(uvb.pp("encoder").pp("layers").pp(i));
+        let model = uvb.pp("model");
+        let tower = model.pp("vision_tower");
+        let embeddings = tower.pp("embeddings");
+        embeddings.pp("patch_embedding").add(&self.patch);
+        embeddings
+            .pp("position_embedding")
+            .add_tensor("weight", self.positions.clone());
+        tower.pp("encoder").extend(self.layers.residual_tensors());
+        if let Some((_, merger)) = &self.window_merger {
+            let uvb = tower.pp("vit_merger");
+            uvb.pp("layer_norm1").add(&merger.norm);
+            uvb.pp("self_attn")
+                .extend(merger.attention.residual_tensors());
+            merger.mlp.add_residual(&uvb);
         }
-        if let Some(mid) = &self.mid_merger {
-            mid.residual_tensors(uvb.pp("mid_merger"));
-        }
-        self.final_merger.residual_tensors(uvb.pp("final_merger"));
+        tower.pp("post_layernorm").add(&self.norm);
+        self.projector
+            .add_residual(&model.pp("merger").pp("mlp").pp(0));
         uvb.to_safetensors()
     }
 }

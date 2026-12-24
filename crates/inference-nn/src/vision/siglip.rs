@@ -121,6 +121,22 @@ fn bucketize_right(xs: &[f32], boundaries: &[f32], device: &Device) -> Result<Te
     Tensor::from_vec(result, (xs.len(),), device)
 }
 
+/// The learned positions nearest an image's `(rows, columns)` patches, in a table of `side` by `side`.
+pub fn nearest_positions((rows, columns): (usize, usize), side: usize) -> Vec<u32> {
+    let step = 1.0 / side as f64;
+    let boundaries = (0..side - 1)
+        .map(|i| (step + i as f64 * step) as f32)
+        .collect::<Vec<_>>();
+    let nearest = |at: usize, of: usize| {
+        let at = at as f32 / of as f32;
+        boundaries.partition_point(|&boundary| boundary <= at)
+    };
+    (0..rows)
+        .flat_map(|row| (0..columns).map(move |column| (row, column)))
+        .map(|(row, column)| (nearest(row, rows) * side + nearest(column, columns)) as u32)
+        .collect()
+}
+
 impl VisionEmbeddings {
     fn new(config: &SiglipVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
         let conv_config = Conv2dConfig {
@@ -253,7 +269,7 @@ impl VisionEmbeddings {
     }
 }
 
-struct Attention {
+pub struct SiglipAttention {
     embed_dim: usize,
     num_heads: usize,
     head_dim: usize,
@@ -265,8 +281,8 @@ struct Attention {
     output_projection: String,
 }
 
-impl Attention {
-    fn new(config: SiglipVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
+impl SiglipAttention {
+    pub fn new(config: SiglipVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
         let embed_dim = config.hidden_size;
         let num_heads = config.num_attention_heads;
         let head_dim = embed_dim / num_heads;
@@ -295,7 +311,7 @@ impl Attention {
         })
     }
 
-    fn forward(&self, xs: &Tensor, attention_mask: &AttentionMask) -> Result<Tensor> {
+    pub fn forward(&self, xs: &Tensor, attention_mask: &AttentionMask) -> Result<Tensor> {
         let (b_sz, q_len, _) = xs.dims3()?;
 
         let (mut q, mut k, mut v) =
@@ -343,7 +359,7 @@ impl Attention {
         ))?)
     }
 
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
 
         uvb.pp("q_proj").add(&self.q_proj);
@@ -400,7 +416,7 @@ impl VisionMLP {
 
 struct EncoderLayer {
     mlp: VisionMLP,
-    attn: Attention,
+    attn: SiglipAttention,
     layer_norm_1: LayerNorm,
     layer_norm_2: LayerNorm,
 }
@@ -408,7 +424,7 @@ struct EncoderLayer {
 impl EncoderLayer {
     fn new(config: SiglipVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
         let mlp = VisionMLP::new(config.clone(), vb.pp("mlp"))?;
-        let attn = Attention::new(config.clone(), vb.pp("self_attn"))?;
+        let attn = SiglipAttention::new(config.clone(), vb.pp("self_attn"))?;
         let layer_norm_1 = layer_norm(
             config.hidden_size,
             config.layer_norm_eps,
@@ -441,12 +457,12 @@ impl EncoderLayer {
     }
 }
 
-pub(super) struct Encoder {
+pub struct Encoder {
     layers: Vec<EncoderLayer>,
 }
 
 impl Encoder {
-    pub(super) fn new(config: &SiglipVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
+    pub fn new(config: &SiglipVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
         let mut layers = Vec::new();
         let vb_l = vb.pp("layers");
         for i in 0..config.num_hidden_layers {
@@ -455,15 +471,25 @@ impl Encoder {
         Ok(Self { layers })
     }
 
-    pub(super) fn forward(&self, xs: &Tensor, attention_mask: &AttentionMask) -> Result<Tensor> {
+    pub fn forward(&self, xs: &Tensor, attention_mask: &AttentionMask) -> Result<Tensor> {
+        self.forward_layers(xs, attention_mask, 0..self.layers.len())
+    }
+
+    /// `xs` through some of the layers.
+    pub fn forward_layers(
+        &self,
+        xs: &Tensor,
+        attention_mask: &AttentionMask,
+        layers: std::ops::Range<usize>,
+    ) -> Result<Tensor> {
         let mut xs = xs.clone();
-        for layer in &self.layers {
+        for layer in &self.layers[layers] {
             xs = layer.forward(&xs, attention_mask)?;
         }
         Ok(xs)
     }
 
-    pub(super) fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         for (i, layer) in self.layers.iter().enumerate() {
             let uvb_l = uvb.pp("layers").pp(i);

@@ -91,6 +91,7 @@ files when the repository and GGUF metadata identify them unambiguously. The dir
 | Granite Speech | `granite` (projector `granite_speech`) |
 | Idefics3 and SmolVLM | `llama` |
 | InternVL 2.5, 3 and 3.5 | `internlm2`, `llama`, `qwen2`, `qwen3`, `qwen3moe` (projector `internvl`) |
+| MiniCPM-V 4.6 and 4.7, MiniCPM-OCR 1.0 | `qwen35`, `qwen35moe` (projectors `minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr_1_0`) |
 | Mistral 3 and Pixtral | `mistral3` |
 | Llama 4 | `llama4` |
 | LFM2-Audio and LFM2.5-Audio | `lfm2` (projector `lfm2a`) |

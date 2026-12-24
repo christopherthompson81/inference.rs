@@ -166,7 +166,8 @@ pub struct RopeParameters {
     pub rope_type: RopeType,
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f64,
-    pub mrope_section: Vec<usize>,
+    #[serde(default)]
+    pub mrope_section: Option<Vec<usize>>,
     #[serde(default = "default_partial_rotary_factor")]
     pub partial_rotary_factor: f64,
     #[serde(default = "default_true")]
@@ -682,8 +683,14 @@ impl TextConfig {
         self.rope_parameters.partial_rotary_factor
     }
 
-    pub fn mrope_section(&self) -> &[usize] {
-        &self.rope_parameters.mrope_section
+    /// The rotated pairs that turn with time, height and width; dealt out in turn where the config is silent.
+    pub fn mrope_section(&self) -> Vec<usize> {
+        let pairs = self.rot_dim() / 2;
+        let dealt = || (0..3).map(|axis| (pairs + 2 - axis) / 3).collect();
+        self.rope_parameters
+            .mrope_section
+            .clone()
+            .unwrap_or_else(dealt)
     }
 
     pub fn layer_types(&self) -> Vec<LayerType> {

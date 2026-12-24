@@ -1581,12 +1581,12 @@ fn rotary_on(
     device: &Device,
 ) -> Result<Qwen3VLRotaryEmbedding> {
     match yarn {
-        Some(yarn) => Qwen3VLRotaryEmbedding::new_yarn(yarn, device, cfg.mrope_section().to_vec()),
+        Some(yarn) => Qwen3VLRotaryEmbedding::new_yarn(yarn, device, cfg.mrope_section()),
         None => Qwen3VLRotaryEmbedding::new(
             cfg.rope_theta() as f32,
             cfg.rot_dim(),
             device,
-            cfg.mrope_section().to_vec(),
+            cfg.mrope_section(),
         ),
     }
 }
@@ -3548,6 +3548,57 @@ impl Qwen3_5TextModel {
             .armed = None;
     }
 
+    /// `input_ids` whose embeddings are `input_embeds`, at `positions` where they are not a running count.
+    pub fn forward_prompt(
+        &self,
+        input_ids: &Tensor,
+        input_embeds: Tensor,
+        positions: Option<Tensor>,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
+        // later chunks attend through the paged cache, so only the first needs a mask
+        let attention_mask = if ctx.is_first_prompt_chunk() {
+            if ctx.is_paged() {
+                CausalMasker.make_causal_mask(
+                    input_ids,
+                    &ForwardMaskCache::Paged(ctx.seqlen_offsets()),
+                    self.dtype,
+                    &CausalMaskConfig::default(),
+                )?
+            } else {
+                let hybrid_cache = self.cache.hybrid();
+                CausalMasker.make_causal_mask(
+                    input_ids,
+                    &*hybrid_cache as &dyn PastKvLenCache,
+                    self.dtype,
+                    &CausalMaskConfig::default(),
+                )?
+            }
+        } else {
+            AttentionMask::None
+        };
+        let position_ids = match positions {
+            Some(positions) => positions,
+            None => {
+                let (batch_size, seq_len) = input_ids.dims2()?;
+                ctx.text_positions(input_ids.device(), seq_len)?
+                    .ok_or_else(|| {
+                        inference_tensor::Error::msg("Qwen3.5 is missing text positions")
+                    })?
+                    .reshape((batch_size, seq_len))?
+            }
+        };
+        self.forward_embeds(
+            input_embeds,
+            &attention_mask,
+            &position_ids,
+            ctx.seqlen_offsets(),
+            ctx,
+            None,
+            None,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_embeds(
         &self,
@@ -4166,43 +4217,7 @@ impl NormalModel for Qwen3_5TextModel {
     }
 
     fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        let input_embeds = self.embed_tokens(input_ids)?;
-        // later chunks attend through the paged cache, so only the first needs a mask
-        let attention_mask = if ctx.is_first_prompt_chunk() {
-            if ctx.is_paged() {
-                CausalMasker.make_causal_mask(
-                    input_ids,
-                    &ForwardMaskCache::Paged(ctx.seqlen_offsets()),
-                    self.dtype,
-                    &CausalMaskConfig::default(),
-                )?
-            } else {
-                let hybrid_cache = self.cache.hybrid();
-                CausalMasker.make_causal_mask(
-                    input_ids,
-                    &*hybrid_cache as &dyn PastKvLenCache,
-                    self.dtype,
-                    &CausalMaskConfig::default(),
-                )?
-            }
-        } else {
-            AttentionMask::None
-        };
-        let (batch_size, seq_len) = input_ids.dims2()?;
-        let text_positions = ctx
-            .text_positions(input_ids.device(), seq_len)?
-            .ok_or_else(|| inference_tensor::Error::msg("Qwen3.5 is missing text positions"))?
-            .clone();
-        let position_ids = text_positions.reshape((batch_size, seq_len))?;
-        self.forward_embeds(
-            input_embeds,
-            &attention_mask,
-            &position_ids,
-            ctx.seqlen_offsets(),
-            ctx,
-            None,
-            None,
-        )
+        self.forward_prompt(input_ids, self.embed_tokens(input_ids)?, None, ctx)
     }
 
     fn device(&self) -> &Device {

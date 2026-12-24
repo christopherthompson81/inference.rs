@@ -1,128 +1,91 @@
+use inference_nn::vision::siglip::SiglipVisionConfig;
 use inference_quant::QuantizedConfig;
 
-use crate::serde_default_fn;
+use crate::{qwen3_5::TextConfig, serde_default_fn};
 
-serde_default_fn!(usize, default_channels, 3);
-serde_default_fn!(usize, default_patch_size, 14);
-serde_default_fn!(usize, default_image_size, 448);
-serde_default_fn!(f64, default_ln_eps, 1e-6);
-serde_default_fn!(f64, default_rms_norm_eps, 1e-6);
-serde_default_fn!(f64, default_rope_theta, 1_000_000.0);
+serde_default_fn!(usize, default_insert_layer_id, 6);
+serde_default_fn!(u32, default_image_token_id, 248_056);
 serde_default_fn!(usize, default_scale_resolution, 448);
 serde_default_fn!(usize, default_max_slice_nums, 9);
-serde_default_fn!(usize, default_image_token_id, 151_655);
 
-#[derive(Debug, Clone, inference_json::FromJson)]
-pub struct MiniCpmVVisionConfig {
-    pub hidden_size: usize,
-    pub intermediate_size: usize,
-    pub num_hidden_layers: usize,
-    pub num_attention_heads: usize,
-    #[serde(default = "default_channels")]
-    pub num_channels: usize,
-    #[serde(default = "default_patch_size")]
-    pub patch_size: usize,
-    #[serde(default = "default_image_size")]
-    pub image_size: usize,
-    #[serde(default = "default_ln_eps")]
-    pub layer_norm_eps: f64,
-    /// Layer index after which the mid-ViT 2x2 window + downsample merger is inserted.
-    #[serde(default)]
-    pub insert_layer_id: Option<usize>,
-    /// When `true`, skip the mid-layer merger (`"4x"` mode).
-    #[serde(default)]
-    pub four_x_mode: bool,
+/// The patches one image token stands for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, inference_json::FromJson)]
+pub enum DownsampleMode {
+    #[default]
+    #[serde(rename = "16x")]
+    Sixteen,
+    /// Without the merger inside the tower.
+    #[serde(rename = "4x")]
+    Four,
 }
 
-impl MiniCpmVVisionConfig {
-    pub fn head_dim(&self) -> usize {
-        self.hidden_size / self.num_attention_heads
-    }
-
-    pub fn grid_side(&self) -> usize {
-        self.image_size / self.patch_size
-    }
-
-    pub fn has_mid_merger(&self) -> bool {
-        !self.four_x_mode && self.insert_layer_id.is_some()
+impl DownsampleMode {
+    /// The patches along one side of a token.
+    pub fn side(self) -> usize {
+        match self {
+            Self::Sixteen => 4,
+            Self::Four => 2,
+        }
     }
 }
 
-#[derive(Debug, Clone, inference_json::FromJson)]
-pub struct MiniCpmVTextConfig {
-    #[serde(default)]
-    pub model_type: Option<String>,
-    pub vocab_size: usize,
-    pub hidden_size: usize,
-    pub intermediate_size: usize,
-    pub num_hidden_layers: usize,
-    pub num_attention_heads: usize,
-    #[serde(default)]
-    pub num_key_value_heads: Option<usize>,
-    #[serde(default)]
-    pub head_dim: Option<usize>,
-    pub max_position_embeddings: usize,
-    #[serde(default = "default_rms_norm_eps")]
-    pub rms_norm_eps: f64,
-    #[serde(default = "default_rope_theta")]
-    pub rope_theta: f64,
-    #[serde(default)]
-    pub tie_word_embeddings: bool,
-    // Optional MoE fields for MiniCPM-V 4.7 (qwen3_5_moe_text)
-    #[serde(default, alias = "num_experts")]
-    pub n_routed_experts: usize,
-    #[serde(default, alias = "top_k")]
-    pub num_experts_per_tok: usize,
-    #[serde(default)]
-    pub moe_intermediate_size: Option<usize>,
-    #[serde(default)]
-    pub quantization_config: Option<QuantizedConfig>,
-}
-
-impl MiniCpmVTextConfig {
-    pub fn kv_heads(&self) -> usize {
-        self.num_key_value_heads.unwrap_or(self.num_attention_heads)
-    }
-
-    pub fn head_dim(&self) -> usize {
-        self.head_dim
-            .unwrap_or(self.hidden_size / self.num_attention_heads)
-    }
-
-    pub fn is_moe(&self) -> bool {
-        self.n_routed_experts > 1
-            || self
-                .model_type
-                .as_deref()
-                .is_some_and(|t| t == "qwen3_5_moe_text")
-    }
-
-    pub fn expert_intermediate_size(&self) -> usize {
-        self.moe_intermediate_size.unwrap_or(self.intermediate_size)
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, inference_json::FromJson)]
+#[serde(rename_all = "snake_case")]
+pub enum MropeMode {
+    /// An image's tokens take their row and column on it, and a slice's theirs on the whole image.
+    Canvas,
 }
 
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct MiniCpmVConfig {
+    pub text_config: TextConfig,
+    pub vision_config: SiglipVisionConfig,
+    /// The tower's layer the merger inside it follows.
+    #[serde(default = "default_insert_layer_id")]
+    pub insert_layer_id: usize,
+    #[serde(default)]
+    pub downsample_mode: DownsampleMode,
+    #[serde(default)]
+    pub mrope_mode: Option<MropeMode>,
     #[serde(default = "default_image_token_id")]
-    pub image_token_id: usize,
+    pub image_token_id: u32,
+    /// The line break, which a canvas's positions tell apart.
+    #[serde(default)]
+    pub newline_id: Option<u32>,
+    /// The side of a slice, and its most slices, where the preprocessor config gives none.
     #[serde(default = "default_scale_resolution")]
     pub scale_resolution: usize,
     #[serde(default = "default_max_slice_nums")]
     pub max_slice_nums: usize,
-    /// MiniCPM-V 4.7 ZYXT rope section order flag.
     #[serde(default)]
-    pub rope_zyxt: bool,
-    pub vision_config: MiniCpmVVisionConfig,
-    pub text_config: MiniCpmVTextConfig,
+    pub tie_word_embeddings: bool,
     #[serde(default)]
     pub quantization_config: Option<QuantizedConfig>,
+    #[serde(default, rename = "_inference_mtp")]
+    pub mtp: bool,
+    #[serde(default, rename = "_inference_mtp_checkpoint")]
+    pub mtp_checkpoint: Option<String>,
 }
 
+const MERGED_PATCHES: usize = 4;
+
 impl MiniCpmVConfig {
-    pub fn propagate_quantization_config(&mut self) {
-        if self.text_config.quantization_config.is_none() && self.quantization_config.is_some() {
-            self.text_config.quantization_config = self.quantization_config.clone();
-        }
+    /// The width of the merger's first linear inside the tower.
+    pub fn window_intermediate_size(&self) -> usize {
+        MERGED_PATCHES * self.vision_config.intermediate_size
+    }
+
+    pub fn tower_elems(&self) -> usize {
+        let hidden = self.vision_config.hidden_size;
+        let merged = MERGED_PATCHES * hidden;
+        let window = 4 * hidden * hidden + self.window_intermediate_size() * (merged + hidden);
+        let projector = merged * (merged + self.text_config.hidden_size);
+        self.vision_config.weight_elems() + window + projector
+    }
+
+    /// The most values the tower holds at once: an image's slices are encoded together.
+    pub fn tower_act_elems(&self) -> usize {
+        let patches = (self.scale_resolution / self.vision_config.patch_size).pow(2);
+        2 * self.max_slice_nums * patches * self.vision_config.intermediate_size
     }
 }

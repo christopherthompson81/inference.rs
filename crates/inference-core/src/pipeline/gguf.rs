@@ -9,6 +9,7 @@ use crate::gguf::{
     base_model::infer_hf_base_model_id,
     convert_gguf_metadata_to_hf_tokenizer, get_gguf_chat_template_from_metadata,
     kimi_vl_bindings::normalize_kimi_k25_config,
+    minicpm_v_bindings,
     multimodal_bindings::build_gemma4_bindings,
     multimodal_vision_registry::{self, resolve_native_multimodal_gguf},
     muse_glimmer_bindings::{TEMPORAL_PATCH_EMBED_SECOND, normalize_muse_glimmer_config},
@@ -1647,6 +1648,8 @@ impl GGUFLoader {
                 .merge_components(inference_quant::GgufArchive::open_components(mmproj_paths)?)?;
         }
         let archive = Arc::new(archive);
+        // MiniCPM-V puts another tower in front of Qwen3.5
+        let is_minicpm_v = minicpm_v_bindings::is_minicpm_v(&archive)?;
 
         let (loader_type, bindings, rope_pairing, synthesized_config) = match architecture.as_str()
         {
@@ -1658,12 +1661,16 @@ impl GGUFLoader {
             ),
             // `exaone4` reaches here only with a projector (EXAONE 4.5's); alone it is EXAONE 4.0's text model
             "qwen2vl" | "qwen3vl" | "qwen3vlmoe" | "qwen35" | "qwen35moe" | "qwen4exp"
-            | "exaone4" => (
-                qwen_multimodal_loader_type(&archive)?,
-                build_qwen_multimodal_bindings(&archive)?,
-                RopePairing::HalfSplit,
-                None,
-            ),
+            | "exaone4"
+                if !is_minicpm_v =>
+            {
+                (
+                    qwen_multimodal_loader_type(&archive)?,
+                    build_qwen_multimodal_bindings(&archive)?,
+                    RopePairing::HalfSplit,
+                    None,
+                )
+            }
             architecture => {
                 let Some(resolved) = resolve_native_multimodal_gguf(&archive)? else {
                     bail!(

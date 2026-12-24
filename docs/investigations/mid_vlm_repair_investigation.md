@@ -166,3 +166,69 @@ way, so its size can differ from the published one on some images.
 | MiniCPM-1B | 187 | 1.36e-07 | 1.79e-06 | 1.000 | 0.1371 | same |
 
 **Implication**: MiniCPM 3 4B was not run on its weights (an 8.2 GB pickle); its tiny checkpoint covers it.
+
+## Run 10 - 2026-12-24 00:37
+
+**Question**: do MiniCPM-V 4.6 and 4.7 and MiniCPM-OCR answer as Transformers does, on tiny checkpoints?
+
+**Commands**: `scripts/small_vlm_tiny_reference.py --only minicpmv4_6` and `minicpmv4_7` (Transformers 5.19), `minicpm_ocr`
+(5.25, which first has it), then the three tests on the CPU and CUDA, paged and not, from safetensors and GGUF pairs.
+
+**Findings**, what was wrong here:
+- The processor was the text-only one, so no image ever reached the model.
+- The old tiny test had tensor names and shapes no published file has.
+- Images were not sliced. An overview comes first, then the slices row by row with a line break between rows, each between
+  its markers, after the image's number.
+- 4.7 lays tokens out on a canvas of time, height and width. 4.6 and OCR count them in a row.
+- 4.6 and OCR publish no `mrope_section`, which the config parser required.
+- Paged attention and GGUF were not wired up.
+
+Two faults of the new code showed only on CUDA, paged. A prompt taken in chunks lost its images' grids in the chunks past
+the image, and the positions were those of plain text (off by 2.6 to 4.6). A later chunk also saw only its own tokens.
+
+How far each mistake moves a logit:
+
+| mistake | 4.6 | 4.7 | OCR |
+|---|---|---|---|
+| images before the text | 2.157 | 3.958 | 2.903 |
+| the tower's merger a layer late | 1.684 | 2.615 | |
+| no attention in the tower's merger | 1.903 | 2.072 | |
+| image sizes for the tower's merger | | | 2.608 |
+| no slices | 1.11 | 1.966 | 1.475 |
+| no numbers before the images | 2.381 | 5.58 | 2.168 |
+| no line break between rows of slices | 0.424 | 1.625 | 1.943 |
+| tower positions from the table's corner | 2.559 | 2.15 | 1.012 |
+| a bilinear resize | 2.77 | 1.354 | 0.53 |
+| CLIP's normalization | 1.824 | 2.965 | 1.31 |
+| adjacent rotary pairs | 2.539 | 5.183 | 3.563 |
+| positions in a row | | 3.267 | |
+| slices at the canvas's corner | | 0.814 | |
+
+CUDA was off by up to 0.27 at first: the towers' random queries and keys were large enough to amplify the attention
+kernel's 16-bit rounding. With smaller ones (0.6 of them for 4.7, 0.4 for OCR) all three are within the 0.06 allowed.
+
+## Run 11 - 2026-12-24 01:05
+
+**Question**: do the published MiniCPM-V weights answer as Transformers does?
+
+**Commands**: `scripts/small_vlm_parity.py`, with the six chats of run 4, 48 tokens each, thinking off on both sides. The
+reference is f32 on the CPU; ours is f32 on CUDA, whose attention kernel rounds to 16 bits, and once on the CPU.
+
+**Findings**:
+
+| model | prompt lengths | tokens | largest log-prob difference |
+|---|---|---|---|
+| MiniCPM-V-4.7-1B, CUDA | 18 / 222 / 477 / 90 / 82 / 708 | all equal | 0.0737 |
+| MiniCPM-V-4.6, CUDA | 18 / 222 / 477 / 90 / 82 / 704 | one chat parts at token 14, a near tie | 0.1293 |
+| MiniCPM-V-4.6, CPU | the same | all equal | 0.0116 |
+| MiniCPM-OCR-1.0, CUDA | 18 / 790 / 1818 / 260 / 262 / 2617 | all equal | 0.0566 |
+| MiniCPM-V-4.7-1B as a GGUF pair, f32, CUDA | as above | all equal | 0.0584 |
+| MiniCPM-V-4.7-1B as a GGUF pair, bf16, CUDA | as above | 4 of 13 answers part | 0.9481 |
+
+- The first run of 4.7 failed everywhere: two tokens were missing. The engine asks every template to think unless told
+  not to, while 4.7's template and Transformers do not think by default. The script now turns thinking off on both sides.
+- 4.6's difference on CUDA is the 16-bit attention: on the CPU all six chats are the same.
+- bf16 parts from the reference by more, from the same GGUF files that agree in f32, so the files are read correctly.
+
+**Implication**: MiniCPM-V goes on the supported list. The 35B mixture of experts of 4.7 was not run; its text model is
+Qwen3.5 MoE's.

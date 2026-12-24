@@ -33,6 +33,7 @@ pub mod llama4_bindings;
 #[cfg(any(test, feature = "models-gemma"))]
 pub mod meralion2_bindings;
 pub mod metadata;
+pub mod minicpm_v_bindings;
 pub mod minimax_m3_vision_bindings;
 mod mistral3_bindings;
 pub mod mmproj_writer;
