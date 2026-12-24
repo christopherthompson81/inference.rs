@@ -219,7 +219,10 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
             }
             (_, 0) => {
                 for seq in waiting.into_iter() {
-                    seq.set_state(SequenceState::RunningPrompt);
+                    // one passed over for another bucket is mid-decode
+                    if !seq.is_completion() {
+                        seq.set_state(SequenceState::RunningPrompt);
+                    }
                     self.running.push(seq);
                 }
                 self.waiting = Backer::new();
@@ -227,10 +230,7 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
                 self.running = self.bucket_and_waitlist_seqs(running);
                 logger.set_num_running(self.running.len());
                 logger.set_num_waiting(self.waiting.len());
-                return DefaultSchedulerOutput {
-                    prompt: self.running.iter_mut().collect::<Vec<_>>().into(),
-                    completion: vec![].into(),
-                };
+                return self.running_output();
             }
             (0, _) => {
                 self.running = self.bucket_and_waitlist_seqs(running);
@@ -282,16 +282,12 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
         logger.set_num_running(self.running.len());
         logger.set_num_waiting(self.waiting.len());
 
-        let mut completion = Vec::new();
-        let mut prompt = Vec::new();
-        for seq in &mut self.running {
-            if seq.is_completion() {
-                completion.push(seq);
-            } else {
-                prompt.push(seq);
-            }
-        }
+        self.running_output()
+    }
 
+    fn running_output(&mut self) -> DefaultSchedulerOutput<'_> {
+        let (completion, prompt): (Vec<_>, Vec<_>) =
+            self.running.iter_mut().partition(|seq| seq.is_completion());
         DefaultSchedulerOutput {
             completion: completion.into(),
             prompt: prompt.into(),
@@ -475,6 +471,18 @@ mod tests {
 
         assert_eq!(bucketed.running.len(), 1);
         assert_eq!(bucketed.waiting.len(), 1);
+    }
+
+    #[test]
+    fn a_waiting_completion_resumes_as_one_when_the_running_ones_finish() {
+        let mut scheduler: DefaultScheduler<VecDeque<Sequence>> =
+            DefaultScheduler::new(DefaultSchedulerMethod::Fixed(NonZeroUsize::new(2).unwrap()));
+        scheduler.waiting.push_back(test_sequence(0, None));
+        let output = scheduler.schedule(&IntervalLogger::new(
+            std::time::Duration::from_secs(1),
+            None,
+        ));
+        assert_eq!((output.prompt.len(), output.completion.len()), (0, 1));
     }
 
     #[test]
