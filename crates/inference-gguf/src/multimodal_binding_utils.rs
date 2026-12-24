@@ -206,6 +206,19 @@ pub(super) fn bind_required_linears(
     Ok(())
 }
 
+/// A text model's bindings where Transformers keeps the text of a multimodal one: `model.language_model`.
+pub(super) fn under_language_model(text: &GgufBindingMap) -> GgufBindingMap {
+    text.iter()
+        .map(|(native, binding)| {
+            let native = match native.strip_prefix("model.") {
+                Some(native) => format!("model.language_model.{native}"),
+                None => native.to_string(),
+            };
+            (native, binding.clone())
+        })
+        .collect()
+}
+
 /// A SigLIP vision tower under `root`, patch embedding included.
 pub(super) fn bind_siglip_vision(
     inventory: &TensorInventory<'_>,
@@ -235,6 +248,16 @@ pub(super) fn bind_siglip_encoder(
         format!("{root}.embeddings.position_embedding.weight"),
         "v.position_embd.weight",
     )?;
+    bind_siglip_layers(inventory, bindings, root, family)
+}
+
+/// A SigLIP vision tower's layers and final norm under `root`.
+pub(super) fn bind_siglip_layers(
+    inventory: &TensorInventory<'_>,
+    bindings: &mut GgufBindingMap,
+    root: &str,
+    family: &str,
+) -> Result<()> {
     bind_required_linear(
         inventory,
         bindings,
@@ -460,4 +483,27 @@ pub(super) fn binding_sources(bindings: &GgufBindingMap) -> BTreeSet<String> {
         collect(binding, &mut sources);
     }
     sources
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_names_move_under_the_language_model() {
+        let tensor = |name: &str| GgufTensorBinding::Tensor(name.to_string());
+        let text = GgufBindingMap::from_iter([
+            (
+                "model.norm.weight".to_string(),
+                tensor("output_norm.weight"),
+            ),
+            ("lm_head.weight".to_string(), tensor("output.weight")),
+        ]);
+        let moved = under_language_model(&text);
+        assert_eq!(
+            moved.get("model.language_model.norm.weight"),
+            Some(&tensor("output_norm.weight"))
+        );
+        assert_eq!(moved.get("lm_head.weight"), Some(&tensor("output.weight")));
+    }
 }

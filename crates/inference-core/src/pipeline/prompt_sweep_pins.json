@@ -335,6 +335,20 @@
     "tools offered": "10287136276475521054",
     "user": "17785414912120196439"
   },
+  "crates/inference-models-llama/src/cogvlm/chat_template.jinja": {
+    "awkward characters": "666499494216530373",
+    "awkward spaces": "16107680932372519899",
+    "awkward tools": "4533490531101076358",
+    "empty": "9515201794931293630",
+    "history": "13748687162250947524",
+    "history no thinking": "13748687162250947524",
+    "history thinking": "13748687162250947524",
+    "parts": "16152118642633187168",
+    "system": "5025591207529635117",
+    "tools": "8956941388626721001",
+    "tools offered": "13793551619910549859",
+    "user": "11725750435386735470"
+  },
   "crates/inference-models-llama/src/glm_asr/chat_template.jinja": {
     "awkward characters": "5767551613329636901",
     "awkward spaces": "9005261350855099335",

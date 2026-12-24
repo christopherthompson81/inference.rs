@@ -22,6 +22,7 @@ serde_default_fn!(usize, image_size, 224);
 serde_default_fn!(usize, patch_size, 16);
 serde_default_fn!(Activation, hidden_act, Activation::GeluPytorchTanh);
 serde_default_fn!(f64, layer_norm_eps, 1e-6);
+serde_default_fn!(String, output_projection, "out_proj".to_string());
 
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct SiglipVisionConfig {
@@ -43,6 +44,9 @@ pub struct SiglipVisionConfig {
     pub hidden_act: Activation,
     #[serde(default = "layer_norm_eps")]
     pub layer_norm_eps: f64,
+    /// The tensor name of the attention's output projection.
+    #[serde(default = "output_projection")]
+    pub output_projection: String,
 }
 
 impl Default for SiglipVisionConfig {
@@ -57,6 +61,7 @@ impl Default for SiglipVisionConfig {
             patch_size: 16,
             hidden_act: Activation::GeluPytorchTanh,
             layer_norm_eps: 1e-6,
+            output_projection: output_projection(),
         }
     }
 }
@@ -257,6 +262,7 @@ struct Attention {
     k_proj: Arc<dyn QuantMethod>,
     v_proj: Arc<dyn QuantMethod>,
     o_proj: Arc<dyn QuantMethod>,
+    output_projection: String,
 }
 
 impl Attention {
@@ -269,7 +275,12 @@ impl Attention {
         let q_proj = inference_quant::linear(embed_dim, embed_dim, &None, vb.pp("q_proj"))?;
         let k_proj = inference_quant::linear(embed_dim, embed_dim, &None, vb.pp("k_proj"))?;
         let v_proj = inference_quant::linear(embed_dim, embed_dim, &None, vb.pp("v_proj"))?;
-        let o_proj = inference_quant::linear(embed_dim, embed_dim, &None, vb.pp("out_proj"))?;
+        let o_proj = inference_quant::linear(
+            embed_dim,
+            embed_dim,
+            &None,
+            vb.pp(&config.output_projection),
+        )?;
 
         Ok(Self {
             embed_dim,
@@ -280,6 +291,7 @@ impl Attention {
             k_proj,
             v_proj,
             o_proj,
+            output_projection: config.output_projection,
         })
     }
 
@@ -337,7 +349,7 @@ impl Attention {
         uvb.pp("q_proj").add(&self.q_proj);
         uvb.pp("k_proj").add(&self.k_proj);
         uvb.pp("v_proj").add(&self.v_proj);
-        uvb.pp("out_proj").add(&self.o_proj);
+        uvb.pp(&self.output_projection).add(&self.o_proj);
 
         uvb.to_safetensors()
     }

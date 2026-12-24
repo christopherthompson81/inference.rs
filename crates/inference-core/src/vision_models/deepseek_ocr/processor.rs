@@ -21,5 +21,6 @@ processor_factory!(DeepseekOcrLoader => |model_config, _, _, _| {
         template_action: MessagesAction::Keep,
         image_placeholder: Some(IMAGE_TOKEN.to_string()),
         user_control_tokens: TASK_TOKENS,
+        prompt_prefix: "",
     })
 });

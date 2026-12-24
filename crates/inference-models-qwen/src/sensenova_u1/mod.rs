@@ -1,432 +1,237 @@
-//! SenseNova U1 (`NEOChatModel`): ViT-free native multimodal model (understanding branch).
-//!
-//! Replaces the ViT with a patch embedding, GELU, and 2x2 convolutional downsample straight
-//! into a Qwen3-shaped text decoder with three-axis RoPE (temporal `rope_theta` + spatial
-//! `rope_theta_hw`) and split temporal/spatial Q/K RMSNorm. Generation `_mot_gen` weights
-//! are dropped.
+//! SenseNova U1's understanding side (`NEOChatModel`): two convolutions in front of Qwen3, whose heads carry a count in
+//! one half and an image's rows and columns in the other. The generation weights are left in the checkpoint.
 
-use std::any::Any;
-use std::sync::Arc;
-
-use inference_quant::{QuantMethod, QuantizedConfig, ShardedVarBuilder, linear_no_bias};
+use inference_quant::{QuantizedConfig, ShardedVarBuilder};
 use inference_tensor::{
-    DType, Device, Module, Result, Tensor,
-    nn::{Conv2d, Conv2dConfig, Embedding},
+    D, DType, Result, Tensor,
+    nn::{Conv2d, Conv2dConfig, Module},
 };
 
 use crate::{
-    amoe::AnyMoeBaseModelMixin,
-    attention::{AttentionMask, Sdpa, SdpaParams},
-    device_map::DeviceMapper,
-    kv_cache::{EitherCache, NormalCache},
-    layers::{Activation, RmsNorm, RotaryEmbedding, conv2d},
-    model::{
-        BlockDiffusionMixin, IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata,
-    },
-    paged_attention::{AttentionImplementation, KvCacheLayout, ModelConfigMetadata},
+    decoder::{CausalLm, DecoderSpec, QkNorm, RopeKind},
+    layers::{Activation, RopeSection, conv2d},
+    media_inputs::image_prompt::PromptImage,
+    model::NormalLoadingMetadata,
+    paged_attention::AttentionImplementation,
     serde_default_fn,
-    speculative::SpeculativeTargetMixin,
+    utils::unvarbuilder::UnVarBuilder,
+    vision::image_text::{ImageTextModel, ImageTextNames, ImageTower},
 };
 
-serde_default_fn!(f64, default_rms_norm_eps, 1e-6);
-serde_default_fn!(f32, default_rope_theta, 1_000_000.0);
-serde_default_fn!(f32, default_rope_theta_hw, 10_000.0);
-serde_default_fn!(usize, default_max_pos, 8192);
-serde_default_fn!(usize, default_patch_size, 14);
-serde_default_fn!(usize, default_channels, 3);
-serde_default_fn!(bool, default_false, false);
+pub mod inputs_processor;
+
+pub const MODEL: &str = "SenseNova U1";
+pub(crate) const TEXT: &str = "language_model.model";
+pub(crate) const LM_HEAD: &str = "language_model.lm_head";
+const TOWER: &str = "vision_model.embeddings";
+const PATCHES: &str = "patch_embedding";
+const CELLS: &str = "dense_embedding";
+/// Patches a side of a cell, which one token stands for.
+pub(crate) const MERGE: usize = 2;
+/// A count, and an image's rows and columns.
+const POSITION_PLANES: usize = 3;
+// `<IMG_CONTEXT>`; the published config leaves it to the tokenizer
+serde_default_fn!(u32, default_image_token_id, 151_669);
+serde_default_fn!(usize, default_num_channels, 3);
 
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct SenseNovaVisionConfig {
     pub hidden_size: usize,
-    #[serde(default = "default_channels")]
-    pub in_channels: usize,
-    #[serde(default = "default_patch_size")]
+    #[serde(default = "default_num_channels")]
+    pub num_channels: usize,
     pub patch_size: usize,
+    pub rope_theta_vision: f32,
 }
 
+/// Qwen3's fields and the base of the image positions.
 #[derive(Debug, Clone, inference_json::FromJson)]
-pub struct SenseNovaU1Config {
+pub struct SenseNovaTextConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
-    #[serde(default)]
-    pub num_key_value_heads: Option<usize>,
-    #[serde(default)]
-    pub head_dim: Option<usize>,
-    #[serde(default = "default_max_pos")]
-    pub max_position_embeddings: usize,
-    #[serde(default = "default_rms_norm_eps")]
-    pub rms_norm_eps: f64,
-    #[serde(default = "default_rope_theta")]
-    pub rope_theta: f32,
-    #[serde(default = "default_rope_theta_hw")]
-    pub rope_theta_hw: f32,
-    #[serde(default)]
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
     pub hidden_act: Activation,
-    #[serde(default = "default_false")]
-    pub tie_word_embeddings: bool,
+    pub max_position_embeddings: usize,
+    pub rms_norm_eps: f64,
+    pub rope_theta: f32,
+    pub rope_theta_hw: f32,
+}
+
+#[derive(Debug, Clone, inference_json::FromJson)]
+pub struct SenseNovaU1Config {
+    pub llm_config: SenseNovaTextConfig,
     pub vision_config: SenseNovaVisionConfig,
     #[serde(default)]
+    pub tie_word_embeddings: bool,
+    #[serde(default = "default_image_token_id")]
+    pub image_token_id: u32,
     pub quantization_config: Option<QuantizedConfig>,
 }
 
 impl SenseNovaU1Config {
-    pub fn kv_heads(&self) -> usize {
-        self.num_key_value_heads.unwrap_or(self.num_attention_heads)
-    }
-
-    pub fn head_dim(&self) -> usize {
-        self.head_dim
-            .unwrap_or(self.hidden_size / self.num_attention_heads)
-    }
-}
-
-struct NeoPatchEncoder {
-    patch_embed: Conv2d,
-    downsample: Conv2d,
-}
-
-impl NeoPatchEncoder {
-    fn load(
-        v_cfg: &SenseNovaVisionConfig,
-        text_hidden: usize,
-        vb: ShardedVarBuilder,
-    ) -> Result<Self> {
-        let patch_embed = conv2d(
-            v_cfg.in_channels,
-            v_cfg.hidden_size,
-            v_cfg.patch_size,
-            Conv2dConfig {
-                stride: v_cfg.patch_size,
-                ..Default::default()
-            },
-            vb.pp("patch_embed"),
-        )?;
-        let downsample = conv2d(
-            v_cfg.hidden_size,
-            text_hidden,
-            2,
-            Conv2dConfig {
-                stride: 2,
-                ..Default::default()
-            },
-            vb.pp("downsample"),
-        )?;
-        Ok(Self {
-            patch_embed,
-            downsample,
-        })
-    }
-
-    fn forward(&self, pixel_values: &Tensor) -> Result<Tensor> {
-        let h = Activation::Gelu.forward(&self.patch_embed.forward(pixel_values)?)?;
-        let d = self.downsample.forward(&h)?;
-        d.flatten_from(2)?.transpose(1, 2)
-    }
-}
-
-struct SenseNovaLayer {
-    input_layernorm: RmsNorm,
-    post_attention_layernorm: RmsNorm,
-    q_proj: Arc<dyn QuantMethod>,
-    k_proj: Arc<dyn QuantMethod>,
-    v_proj: Arc<dyn QuantMethod>,
-    o_proj: Arc<dyn QuantMethod>,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    gate_proj: Arc<dyn QuantMethod>,
-    up_proj: Arc<dyn QuantMethod>,
-    down_proj: Arc<dyn QuantMethod>,
-    rope_t: Arc<RotaryEmbedding>,
-    rope_hw: Arc<RotaryEmbedding>,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    sdpa_params: SdpaParams,
-    act: Activation,
-}
-
-impl SenseNovaLayer {
-    #[allow(clippy::cast_precision_loss)]
-    fn load(
-        cfg: &SenseNovaU1Config,
-        vb: ShardedVarBuilder,
-        rope_t: Arc<RotaryEmbedding>,
-        rope_hw: Arc<RotaryEmbedding>,
-    ) -> Result<Self> {
-        let h = cfg.hidden_size;
-        let head_dim = cfg.head_dim();
-        let kv_heads = cfg.kv_heads();
-        let kv_dim = kv_heads * head_dim;
-        let qcfg = &cfg.quantization_config;
-        let attn = vb.pp("self_attn");
-        let mlp = vb.pp("mlp");
-        Ok(Self {
-            input_layernorm: RmsNorm::new(h, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
-            post_attention_layernorm: RmsNorm::new(
-                h,
-                cfg.rms_norm_eps,
-                vb.pp("post_attention_layernorm"),
-            )?,
-            q_proj: linear_no_bias(
-                h,
-                cfg.num_attention_heads * head_dim,
-                qcfg,
-                attn.pp("q_proj"),
-            )?,
-            k_proj: linear_no_bias(h, kv_dim, qcfg, attn.pp("k_proj"))?,
-            v_proj: linear_no_bias(h, kv_dim, qcfg, attn.pp("v_proj"))?,
-            o_proj: linear_no_bias(
-                cfg.num_attention_heads * head_dim,
-                h,
-                qcfg,
-                attn.pp("o_proj"),
-            )?,
-            q_norm: RmsNorm::new(head_dim, cfg.rms_norm_eps, attn.pp("q_norm"))?,
-            k_norm: RmsNorm::new(head_dim, cfg.rms_norm_eps, attn.pp("k_norm"))?,
-            gate_proj: linear_no_bias(h, cfg.intermediate_size, qcfg, mlp.pp("gate_proj"))?,
-            up_proj: linear_no_bias(h, cfg.intermediate_size, qcfg, mlp.pp("up_proj"))?,
-            down_proj: linear_no_bias(cfg.intermediate_size, h, qcfg, mlp.pp("down_proj"))?,
-            rope_t,
-            rope_hw,
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: kv_heads,
-            head_dim,
-            sdpa_params: SdpaParams {
-                n_kv_groups: cfg.num_attention_heads / kv_heads,
-                softcap: None,
-                softmax_scale: 1.0 / (head_dim as f32).sqrt(),
-                sliding_window: None,
-                sinks: None,
-                chunk: None,
-            },
-            act: cfg.hidden_act,
-        })
-    }
-
-    fn forward(
-        &self,
-        xs: &Tensor,
-        kv_cache: &mut crate::kv_cache::KvCache,
-        ctx: &ModelForwardContext<'_>,
-    ) -> Result<Tensor> {
-        let (bs, seq_len, _) = xs.dims3()?;
-        let h = self.input_layernorm.forward(xs)?;
-        let q = self
-            .q_proj
-            .forward(&h)?
-            .reshape((bs, seq_len, self.num_heads, self.head_dim))?;
-        let k =
-            self.k_proj
-                .forward(&h)?
-                .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?;
-        let v = self
-            .v_proj
-            .forward(&h)?
-            .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let q = self.q_norm.forward(&q)?.transpose(1, 2)?;
-        let k = self.k_norm.forward(&k)?.transpose(1, 2)?;
-
-        let half = self.head_dim / 2;
-        let offset = ctx.seqlen_offsets()[0];
-        #[allow(clippy::cast_possible_truncation)]
-        let positions = Tensor::arange(offset as u32, (offset + seq_len) as u32, xs.device())?
-            .unsqueeze(0)?
-            .expand((bs, seq_len))?
-            .to_dtype(DType::U32)?;
-        let (qt, kt) =
-            self.rope_t
-                .forward(&q.narrow(3, 0, half)?, &k.narrow(3, 0, half)?, &positions)?;
-        let (qhw, khw) = self.rope_hw.forward(
-            &q.narrow(3, half, half)?,
-            &k.narrow(3, half, half)?,
-            &positions,
-        )?;
-        let q = Tensor::cat(&[&qt, &qhw], 3)?;
-        let k = Tensor::cat(&[&kt, &khw], 3)?;
-        let (k, v) = kv_cache.append(&k.contiguous()?, &v.contiguous()?)?;
-        let attn = Sdpa.run_attention(
-            &q,
-            &k,
-            &v,
-            &AttentionMask::CausalFlash,
-            Some(ctx.flash_params()),
-            &self.sdpa_params,
-        )?;
-        let attn = attn.transpose(1, 2)?.contiguous()?.reshape((
-            bs,
-            seq_len,
-            self.num_heads * self.head_dim,
-        ))?;
-        let xs = (xs + self.o_proj.forward(&attn)?)?;
-
-        let h = self.post_attention_layernorm.forward(&xs)?;
-        let gate = self.act.forward(&self.gate_proj.forward(&h)?)?;
-        let up = self.up_proj.forward(&h)?;
-        xs + self.down_proj.forward(&(gate * up)?)?
-    }
-}
-
-pub struct SenseNovaU1Model {
-    vision: NeoPatchEncoder,
-    embed_tokens: Embedding,
-    layers: Vec<SenseNovaLayer>,
-    norm: RmsNorm,
-    lm_head: Arc<dyn QuantMethod>,
-    device: Device,
-    cache: EitherCache,
-    max_seq_len: usize,
-    meta: ModelConfigMetadata,
-    _mapper: Box<dyn DeviceMapper + Send + Sync>,
-}
-
-impl SenseNovaU1Model {
-    pub fn new(
-        cfg: &SenseNovaU1Config,
-        vb: ShardedVarBuilder,
-        _is_gptx: bool,
-        normal_loading_metadata: NormalLoadingMetadata,
-        _attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
-        let device = normal_loading_metadata.real_device;
-        let vision = NeoPatchEncoder::load(&cfg.vision_config, cfg.hidden_size, vb.pp("vision"))?;
-        let m = vb.pp("model");
-        let emb_w = m
-            .pp("embed_tokens")
-            .get((cfg.vocab_size, cfg.hidden_size), "weight")?;
-        let dtype = emb_w.dtype();
-        let embed_tokens = Embedding::new(emb_w.clone(), cfg.hidden_size);
-        let half = cfg.head_dim() / 2;
-        let rope_t = Arc::new(RotaryEmbedding::new(
-            cfg.rope_theta,
-            half,
-            cfg.max_position_embeddings,
-            &device,
-            true,
-            dtype,
-        )?);
-        let rope_hw = Arc::new(RotaryEmbedding::new(
-            cfg.rope_theta_hw,
-            half,
-            cfg.max_position_embeddings,
-            &device,
-            true,
-            dtype,
-        )?);
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(SenseNovaLayer::load(
-                cfg,
-                m.pp("layers").pp(i),
-                rope_t.clone(),
-                rope_hw.clone(),
-            )?);
-        }
-        let norm = RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, m.pp("norm"))?;
-        let lm_head: Arc<dyn QuantMethod> = if cfg.tie_word_embeddings {
-            Arc::new(inference_quant::UnquantLinear::new(
-                inference_quant::QuantMethodConfig::Unquantized(inference_tensor::nn::Linear::new(
-                    emb_w, None,
-                )),
-            )?)
-        } else {
-            linear_no_bias(
-                cfg.hidden_size,
-                cfg.vocab_size,
-                &cfg.quantization_config,
-                vb.pp("lm_head"),
-            )?
+    pub fn decoder_spec(&self) -> DecoderSpec {
+        let cfg = &self.llm_config;
+        let image = |dim| RopeSection {
+            dim,
+            theta: cfg.rope_theta_hw,
         };
-        let meta = ModelConfigMetadata {
-            max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
+        let count = RopeSection {
+            dim: cfg.head_dim / 2,
+            theta: cfg.rope_theta,
+        };
+        DecoderSpec {
+            vocab_size: cfg.vocab_size,
             hidden_size: cfg.hidden_size,
-            num_kv_heads: cfg.kv_heads(),
-            num_attn_heads: cfg.num_attention_heads,
-            sliding_window: None,
-            k_head_dim: cfg.head_dim(),
-            v_head_dim: cfg.head_dim(),
-            kv_cache_layout: KvCacheLayout::Standard,
+            intermediate_size: cfg.intermediate_size,
+            num_heads: cfg.num_attention_heads,
+            num_kv_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            hidden_act: cfg.hidden_act,
+            rms_norm_eps: cfg.rms_norm_eps,
+            rope: RopeKind::Sectioned(vec![
+                count,
+                image(cfg.head_dim / 4),
+                image(cfg.head_dim / 4),
+            ]),
+            max_position_embeddings: cfg.max_position_embeddings,
+            qk_norm: Some(QkNorm::HalvesBeforeRope {
+                q: ["q_norm", "q_norm_hw"],
+                k: ["k_norm", "k_norm_hw"],
+            }),
+            layer_windows: vec![None; cfg.num_hidden_layers],
+            tie_word_embeddings: self.tie_word_embeddings,
+            quantization_config: self.quantization_config.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+struct NeoTower {
+    patches: Conv2d,
+    cells: Conv2d,
+    inv_freq: Tensor,
+}
+
+impl NeoTower {
+    #[allow(clippy::cast_precision_loss)]
+    fn new(cfg: &SenseNovaVisionConfig, hidden_size: usize, vb: ShardedVarBuilder) -> Result<Self> {
+        let (patch, half) = (cfg.patch_size, cfg.hidden_size / 2);
+        let every = |stride| Conv2dConfig {
+            stride,
+            ..Default::default()
         };
+        let inv_freq = (0..half)
+            .step_by(2)
+            .map(|i| 1. / cfg.rope_theta_vision.powf(i as f32 / half as f32))
+            .collect::<Vec<_>>();
         Ok(Self {
-            vision,
-            embed_tokens,
-            layers,
-            norm,
-            lm_head,
-            device,
-            cache: EitherCache::Normal(NormalCache::new(
-                cfg.num_hidden_layers,
-                cfg.max_position_embeddings,
-            )),
-            max_seq_len: cfg.max_position_embeddings,
-            meta,
-            _mapper: normal_loading_metadata.mapper,
+            patches: conv2d(
+                cfg.num_channels,
+                cfg.hidden_size,
+                patch,
+                every(patch),
+                vb.pp(PATCHES),
+            )?,
+            cells: conv2d(
+                cfg.hidden_size,
+                hidden_size,
+                MERGE,
+                every(MERGE),
+                vb.pp(CELLS),
+            )?,
+            inv_freq: Tensor::from_vec(inv_freq, (1, half / 2), vb.device())?,
         })
     }
 
-    pub fn encode_images(&self, pixel_values: &Tensor) -> Result<Tensor> {
-        self.vision.forward(pixel_values)
+    // adjacent pairs, the first half of the features by column and the second by row
+    fn rotate(&self, xs: &Tensor, (rows, cols): (usize, usize)) -> Result<Tensor> {
+        let device = xs.device();
+        let index =
+            |len: usize| Tensor::arange(0u32, u32::try_from(len)?, device)?.to_dtype(DType::F32);
+        let half = self.inv_freq.dim(1)?;
+        let angles = |len| index(len)?.unsqueeze(1)?.broadcast_mul(&self.inv_freq);
+        let by_col = angles(cols)?
+            .unsqueeze(0)?
+            .broadcast_as((rows, cols, half))?;
+        let by_row = angles(rows)?
+            .unsqueeze(1)?
+            .broadcast_as((rows, cols, half))?;
+        let angles = Tensor::cat(&[by_col, by_row], D::Minus1)?.reshape((rows * cols, 2 * half))?;
+        let pairs = xs.reshape((rows * cols, 2 * half, 2))?;
+        let (a, b) = (
+            pairs.narrow(2, 0, 1)?.squeeze(2)?,
+            pairs.narrow(2, 1, 1)?.squeeze(2)?,
+        );
+        let (cos, sin) = (angles.cos()?, angles.sin()?);
+        let turned = [
+            ((&a * &cos)? - (&b * &sin)?)?,
+            ((&a * &sin)? + (&b * &cos)?)?,
+        ];
+        Tensor::stack(&turned, 2)?.reshape((rows * cols, 4 * half))
     }
 }
 
-impl IsqModel for SenseNovaU1Model {
+impl ImageTower for NeoTower {
+    fn encode(&self, image: &PromptImage) -> Result<Tensor> {
+        let weight = self.patches.weight();
+        let pixels = image
+            .pixels
+            .unsqueeze(0)?
+            .to_device(weight.device())?
+            .to_dtype(weight.dtype())?;
+        let (rows, cols) = image.grid;
+        let patches = Activation::Gelu.forward(&self.patches.forward(&pixels)?)?;
+        // (1, features, rows, cols) -> (patches, features)
+        let patches = patches.flatten_from(2)?.squeeze(0)?.t()?;
+        let patches = self
+            .rotate(&patches.to_dtype(DType::F32)?, image.grid)?
+            .to_dtype(weight.dtype())?;
+        let patches = patches.t()?.reshape((1, (), rows, cols))?;
+        let cells = self.cells.forward(&patches)?;
+        cells.flatten_from(2)?.squeeze(0)?.t()?.contiguous()
+    }
+
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        Vec::new()
+        let uvb = UnVarBuilder::new();
+        uvb.pp(TOWER).pp(PATCHES).add(&self.patches);
+        uvb.pp(TOWER).pp(CELLS).add(&self.cells);
+        uvb.to_safetensors()
     }
 }
 
-impl AnyMoeBaseModelMixin for SenseNovaU1Model {}
-
-impl SpeculativeTargetMixin for SenseNovaU1Model {}
-
-impl BlockDiffusionMixin for SenseNovaU1Model {}
-
-impl MultimodalModel for SenseNovaU1Model {
-    fn forward(
-        &self,
-        input_ids: &Tensor,
-        pixel_values: Option<Tensor>,
-        _model_specific_args: Box<dyn Any>,
-        ctx: &mut ModelForwardContext<'_>,
-    ) -> Result<Tensor> {
-        let mut xs = if let Some(pv) = pixel_values {
-            let img = self.encode_images(&pv)?;
-            let txt = self.embed_tokens.forward(input_ids)?;
-            Tensor::cat(&[&img, &txt], 1)?
-        } else {
-            self.embed_tokens.forward(input_ids)?
-        };
-        let cache = &mut self.cache.normal().0;
-        for (i, layer) in self.layers.iter().enumerate() {
-            xs = layer.forward(&xs, &mut cache[i], ctx)?;
-        }
-        let h = self.norm.forward(&xs)?;
-        let h = ctx.logits(&h)?;
-        self.lm_head.forward(&h)
-    }
-
-    fn device(&self) -> &Device {
-        &self.device
-    }
-
-    fn cache(&self) -> &EitherCache {
-        &self.cache
-    }
-
-    fn max_seq_len(&self) -> usize {
-        self.max_seq_len
-    }
-
-    fn config(&self) -> &ModelConfigMetadata {
-        &self.meta
-    }
-
-    fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn Any> {
-        Box::new(())
-    }
+pub fn load(
+    cfg: &SenseNovaU1Config,
+    vb: ShardedVarBuilder,
+    is_gptx: bool,
+    normal_loading_metadata: NormalLoadingMetadata,
+    attention_mechanism: AttentionImplementation,
+) -> Result<ImageTextModel> {
+    let tower_vb = vb
+        .clone()
+        .without_lora_registry()
+        .set_device(normal_loading_metadata.real_device.clone());
+    let tower = NeoTower::new(
+        &cfg.vision_config,
+        cfg.llm_config.hidden_size,
+        tower_vb.pp(TOWER),
+    )?;
+    let text = CausalLm::new_inner(
+        &cfg.decoder_spec(),
+        vb.pp(TEXT),
+        vb.pp(LM_HEAD),
+        is_gptx,
+        normal_loading_metadata,
+        attention_mechanism,
+    )?;
+    let names = ImageTextNames {
+        model: MODEL,
+        text: TEXT,
+        image_token: cfg.image_token_id,
+    };
+    Ok(ImageTextModel::new(names, Box::new(tower), text)
+        .with_position_planes(POSITION_PLANES)
+        .with_bidirectional_images())
 }

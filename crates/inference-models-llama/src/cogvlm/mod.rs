@@ -1,50 +1,68 @@
-//! CogVLM (`CogVLMForCausalLM` / CogVLM2-Llama3): Llama decoder with per-layer
-//! visual experts (separate QKV/O and gate/up/down for image positions) paired
-//! with an EVA-CLIP-style vision encoder, GLU projector, and BOI/EOI embeddings.
+//! CogVLM and CogVLM2: an EVA2-CLIP tower in front of a Llama whose layers hold a second set of attention and MLP
+//! weights for image tokens. The published configs do not say which generation they are; the vocabulary does.
 
-use std::any::Any;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
-use inference_quant::{QuantMethod, QuantizedConfig, ShardedVarBuilder, linear_no_bias};
+use inference_nn::loaders::{DecoderLayerShape, MlpShape, TextLayerShape};
+use inference_quant::{
+    Convolution, QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarBuilder,
+};
 use inference_tensor::{
-    DType, Device, Module, Result, Tensor,
-    nn::{Conv2d, Conv2dConfig, Embedding, LayerNorm, Linear},
+    D, DType, DeviceLocation, Result, Tensor,
+    nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, Module},
 };
 
 use crate::{
-    amoe::AnyMoeBaseModelMixin,
-    attention::{AttentionMask, Sdpa, SdpaParams},
-    device_map::DeviceMapper,
-    kv_cache::{EitherCache, NormalCache},
-    layers::{Activation, RmsNorm, RotaryEmbedding, conv2d, layer_norm, linear},
-    model::{
-        BlockDiffusionMixin, IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata,
+    attention::{AttentionDispatch, AttentionMask, FlashParams, Sdpa, SdpaParams},
+    decoder::{
+        CausalLm, DecoderStack, LayerAttention, LayerBuilder, LayerFfn, LayerLoad, MlpKind,
+        ModuleNames, NormKind, NormNames, StackShape,
     },
-    paged_attention::{AttentionImplementation, KvCacheLayout, ModelConfigMetadata},
-    serde_default_fn,
-    speculative::SpeculativeTargetMixin,
+    device_map::per_layer_device,
+    kv_cache::KvCache,
+    layers::{
+        Activation, Mlp, RopeSection, SectionedRotaryEmbedding, conv2d, layer_norm, linear,
+        linear_no_bias,
+    },
+    media_inputs::image_prompt::PromptImage,
+    model::{ModelForwardContext, NormalLoadingMetadata},
+    paged_attention::{AttentionImplementation, ModelConfigMetadata, PagedAttention},
+    utils::unvarbuilder::UnVarBuilder,
+    vision::{
+        image_text::{ImageTextModel, ImageTextNames, ImageTower},
+        token_experts::TokenExperts,
+    },
 };
 
-serde_default_fn!(f64, default_rms_norm_eps, 1e-5);
-serde_default_fn!(f32, default_rope_theta, 10_000.0);
-serde_default_fn!(usize, default_max_pos, 4096);
-serde_default_fn!(usize, default_patch_size, 14);
-serde_default_fn!(usize, default_channels, 3);
-serde_default_fn!(bool, default_false, false);
+pub mod inputs_processor;
+
+pub const MODEL: &str = "CogVLM";
+pub(crate) const TEXT: &str = "model";
+pub(crate) const LM_HEAD: &str = "lm_head";
+const TOWER: &str = "vision";
+const LLAMA3_VOCAB: usize = 128_256;
+// what the published code fills in
+const COGVLM2_KV_HEADS: usize = 8;
+const COGVLM2_ROPE_THETA: f32 = 500_000.;
+const COGVLM_ROPE_THETA: f32 = 10_000.;
+const PROJECTOR_NORM_EPS: f64 = 1e-5;
+// side of the patch squares CogVLM2's convolution merges
+const COGVLM2_MERGE: usize = 2;
+// a count, and whether the vision weights take the token
+const POSITION_PLANES: usize = 2;
 
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct CogVlmVisionConfig {
+    pub in_channels: usize,
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
-    pub num_attention_heads: usize,
-    #[serde(default = "default_channels")]
-    pub in_channels: usize,
-    #[serde(default = "default_patch_size")]
-    pub patch_size: usize,
+    pub num_heads: usize,
+    pub num_positions: usize,
     pub image_size: usize,
-    #[serde(default = "default_rms_norm_eps")]
+    pub patch_size: usize,
     pub layer_norm_eps: f64,
+    pub hidden_act: Activation,
 }
 
 #[derive(Debug, Clone, inference_json::FromJson)]
@@ -54,526 +72,589 @@ pub struct CogVlmConfig {
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
-    #[serde(default)]
-    pub num_key_value_heads: Option<usize>,
-    #[serde(default = "default_max_pos")]
+    pub num_multi_query_heads: Option<usize>,
     pub max_position_embeddings: usize,
-    #[serde(default = "default_rms_norm_eps")]
     pub rms_norm_eps: f64,
-    #[serde(default = "default_rope_theta")]
-    pub rope_theta: f32,
-    #[serde(default)]
     pub hidden_act: Activation,
-    #[serde(default = "default_false")]
-    pub tie_word_embeddings: bool,
-    pub vision_config: CogVlmVisionConfig,
     #[serde(default)]
+    pub tie_word_embeddings: bool,
+    /// Stands for the image in the prompt.
+    pub pad_token_id: u32,
+    pub vision_config: CogVlmVisionConfig,
     pub quantization_config: Option<QuantizedConfig>,
 }
 
 impl CogVlmConfig {
-    pub fn kv_heads(&self) -> usize {
-        self.num_key_value_heads.unwrap_or(self.num_attention_heads)
+    pub fn is_cogvlm2(&self) -> bool {
+        self.num_multi_query_heads.is_some() || self.vocab_size == LLAMA3_VOCAB
     }
 
-    pub fn head_dim(&self) -> usize {
+    pub(crate) fn num_kv_heads(&self) -> usize {
+        match self.num_multi_query_heads {
+            Some(heads) => heads,
+            None if self.is_cogvlm2() => COGVLM2_KV_HEADS,
+            None => self.num_attention_heads,
+        }
+    }
+
+    pub(crate) fn head_dim(&self) -> usize {
         self.hidden_size / self.num_attention_heads
     }
+
+    pub(crate) fn layer_shape(&self) -> ExpertLayerShape {
+        ExpertLayerShape(DecoderLayerShape {
+            hidden_size: self.hidden_size,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads(),
+            head_dim: self.head_dim(),
+            qkv_bias: false,
+            o_bias: false,
+            qk_norm: false,
+            norms: 1,
+            mlp: MlpShape::Gated {
+                intermediate_size: self.intermediate_size,
+            },
+        })
+    }
+
+    fn rope_theta(&self) -> f32 {
+        match self.is_cogvlm2() {
+            true => COGVLM2_ROPE_THETA,
+            false => COGVLM_ROPE_THETA,
+        }
+    }
+
+    /// `(rows, columns)` of features an image becomes, besides the two that enclose them.
+    pub(crate) fn image_grid(&self) -> (usize, usize) {
+        let vision = &self.vision_config;
+        let merge = if self.is_cogvlm2() { COGVLM2_MERGE } else { 1 };
+        let side = vision.image_size / vision.patch_size / merge;
+        (side, side)
+    }
+
+    pub(crate) fn tower_elems(&self) -> usize {
+        let vision = &self.vision_config;
+        let (hidden, ff) = (vision.hidden_size, vision.intermediate_size);
+        let patches = (vision.in_channels * vision.patch_size.pow(2) + 1) * hidden;
+        let layer = 4 * hidden + 4 * hidden * (hidden + 1) + (hidden + 1) * ff + (ff + 1) * hidden;
+        let merge = if self.is_cogvlm2() {
+            (hidden * COGVLM2_MERGE.pow(2) + 1) * hidden
+        } else {
+            0
+        };
+        let projector = (hidden + 2 + 2 + 3 * self.intermediate_size) * self.hidden_size;
+        patches
+            + (vision.num_positions + 1) * hidden
+            + vision.num_hidden_layers * layer
+            + merge
+            + projector
+    }
 }
 
-struct EvaClipLayer {
-    ln1: LayerNorm,
-    ln2: LayerNorm,
+/// One expert's share of a layer, which holds two.
+pub(crate) struct ExpertLayerShape(DecoderLayerShape);
+
+impl TextLayerShape for ExpertLayerShape {
+    fn hidden_size(&self) -> usize {
+        self.0.hidden_size
+    }
+
+    fn elems(&self, weight_pack_factor: inference_quant::PackFactor) -> usize {
+        2 * self.0.elems(weight_pack_factor)
+    }
+
+    fn attention_projections(&self) -> &'static str {
+        "(?:language|vision)_expert_(?:query_key_value|dense)"
+    }
+
+    fn mlp_projections(&self) -> &'static str {
+        r"(?:language|vision)_mlp\.(?:gate_proj|up_proj|down_proj)"
+    }
+
+    fn model_config(&self, num_layers: usize, max_seq_len: usize) -> ModelConfigMetadata {
+        self.0.model_config(num_layers, max_seq_len, None)
+    }
+}
+
+struct TowerLayer {
     qkv: Linear,
-    proj: Linear,
+    dense: Linear,
     fc1: Linear,
     fc2: Linear,
+    attention_norm: LayerNorm,
+    mlp_norm: LayerNorm,
+    act: Activation,
     num_heads: usize,
-    head_dim: usize,
-    sdpa_params: SdpaParams,
 }
 
-impl EvaClipLayer {
-    #[allow(clippy::cast_precision_loss)]
-    fn load(cfg: &CogVlmVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        let h = cfg.hidden_size;
-        let head_dim = h / cfg.num_attention_heads;
+impl TowerLayer {
+    fn new(cfg: &CogVlmVisionConfig, vb: &ShardedVarBuilder) -> Result<Self> {
+        let (hidden, ff) = (cfg.hidden_size, cfg.intermediate_size);
+        let (attention, mlp) = (vb.pp("attention"), vb.pp("mlp"));
+        let norm = |name| layer_norm(hidden, cfg.layer_norm_eps, vb.pp(name));
         Ok(Self {
-            ln1: layer_norm(h, cfg.layer_norm_eps, vb.pp("input_layernorm"))?,
-            ln2: layer_norm(h, cfg.layer_norm_eps, vb.pp("post_attention_layernorm"))?,
-            qkv: linear(h, 3 * h, vb.pp("self_attn").pp("query_key_value"))?,
-            proj: linear(h, h, vb.pp("self_attn").pp("dense"))?,
-            fc1: linear(h, cfg.intermediate_size, vb.pp("mlp").pp("fc1"))?,
-            fc2: linear(cfg.intermediate_size, h, vb.pp("mlp").pp("fc2"))?,
-            num_heads: cfg.num_attention_heads,
-            head_dim,
-            sdpa_params: SdpaParams {
-                n_kv_groups: 1,
-                softcap: None,
-                softmax_scale: 1.0 / (head_dim as f32).sqrt(),
-                sliding_window: None,
-                sinks: None,
-                chunk: None,
-            },
+            qkv: linear(hidden, 3 * hidden, attention.pp("query_key_value"))?,
+            dense: linear(hidden, hidden, attention.pp("dense"))?,
+            fc1: linear(hidden, ff, mlp.pp("fc1"))?,
+            fc2: linear(ff, hidden, mlp.pp("fc2"))?,
+            attention_norm: norm("input_layernorm")?,
+            mlp_norm: norm("post_attention_layernorm")?,
+            act: cfg.hidden_act,
+            num_heads: cfg.num_heads,
+        })
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn attend(&self, xs: &Tensor) -> Result<Tensor> {
+        let (batch, tokens, hidden) = xs.dims3()?;
+        let head_dim = hidden / self.num_heads;
+        let qkv = self.qkv.forward(xs)?;
+        let part = |i: usize| {
+            qkv.narrow(D::Minus1, i * hidden, hidden)?
+                .reshape((batch, tokens, self.num_heads, head_dim))?
+                .transpose(1, 2)?
+                .contiguous()
+        };
+        let params = SdpaParams {
+            n_kv_groups: 1,
+            softcap: None,
+            softmax_scale: 1. / (head_dim as f32).sqrt(),
+            sliding_window: None,
+            sinks: None,
+            chunk: None,
+        };
+        let out = Sdpa.run_attention(
+            &part(0)?,
+            &part(1)?,
+            &part(2)?,
+            &AttentionMask::None,
+            Some(&FlashParams::empty(false)),
+            &params,
+        )?;
+        self.dense
+            .forward(&out.transpose(1, 2)?.reshape((batch, tokens, hidden))?)
+    }
+
+    // each half is normed after its weights, not before
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let xs = (xs + self.attention_norm.forward(&self.attend(xs)?)?)?;
+        let mlp = self
+            .fc2
+            .forward(&self.act.forward(&self.fc1.forward(&xs)?)?)?;
+        xs + self.mlp_norm.forward(&mlp)?
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        let (attention, mlp) = (uvb.pp("attention"), uvb.pp("mlp"));
+        attention.pp("query_key_value").add(&self.qkv);
+        attention.pp("dense").add(&self.dense);
+        mlp.pp("fc1").add(&self.fc1);
+        mlp.pp("fc2").add(&self.fc2);
+        uvb.pp("input_layernorm").add(&self.attention_norm);
+        uvb.pp("post_attention_layernorm").add(&self.mlp_norm);
+    }
+}
+
+struct Projector {
+    linear_proj: Linear,
+    norm: LayerNorm,
+    up: Linear,
+    gate: Linear,
+    down: Linear,
+}
+
+impl Projector {
+    fn new(cfg: &CogVlmConfig, vb: &ShardedVarBuilder) -> Result<Self> {
+        let (hidden, ff) = (cfg.hidden_size, cfg.intermediate_size);
+        let project = |from, to, name| linear_no_bias(from, to, vb.pp(name));
+        Ok(Self {
+            linear_proj: project(cfg.vision_config.hidden_size, hidden, "linear_proj")?,
+            norm: layer_norm(hidden, PROJECTOR_NORM_EPS, vb.pp("norm1"))?,
+            up: project(hidden, ff, "dense_h_to_4h")?,
+            gate: project(hidden, ff, "gate_proj")?,
+            down: project(ff, hidden, "dense_4h_to_h")?,
         })
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (bs, seq_len, h) = xs.dims3()?;
-        let qkv = self
-            .qkv
-            .forward(xs)?
-            .reshape((bs, seq_len, 3, self.num_heads, self.head_dim))?;
-        let q = qkv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
-        let k = qkv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
-        let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?;
-        let flash = crate::attention::FlashParams::empty(false);
-        let attn = Sdpa.run_attention(
-            &q,
-            &k,
-            &v,
-            &AttentionMask::None,
-            Some(&flash),
-            &self.sdpa_params,
-        )?;
-        let attn = attn
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((bs, seq_len, h))?;
-        let attn = self.proj.forward(&attn)?;
-        let xs = (xs + self.ln1.forward(&attn)?)?;
-        let mlp = self
-            .fc2
-            .forward(&Activation::Gelu.forward(&self.fc1.forward(&xs)?)?)?;
-        xs + self.ln2.forward(&mlp)?
+        let xs = self.norm.forward(&self.linear_proj.forward(xs)?)?;
+        let xs = Activation::Gelu.forward(&xs)?;
+        let gate = self.gate.forward(&xs)?;
+        let xs = crate::ops::mul_and_act(&gate, &self.up.forward(&xs)?, Activation::Silu)?;
+        self.down.forward(&xs)
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        uvb.pp("linear_proj").add(&self.linear_proj);
+        uvb.pp("norm1").add(&self.norm);
+        uvb.pp("dense_h_to_4h").add(&self.up);
+        uvb.pp("gate_proj").add(&self.gate);
+        uvb.pp("dense_4h_to_h").add(&self.down);
     }
 }
 
-struct EvaClipEncoder {
-    patch_proj: Conv2d,
-    cls_embedding: Tensor,
-    pos_embedding: Tensor,
-    layers: Vec<EvaClipLayer>,
+struct CogVlmTower {
+    patches: Conv2d,
+    // `(1, width)`
+    class: Tensor,
+    positions: Tensor,
+    layers: Vec<TowerLayer>,
+    merge: Option<Conv2d>,
+    projector: Projector,
+    // `(1, 1, text width)`
+    start: Tensor,
+    end: Tensor,
 }
 
-impl EvaClipEncoder {
-    fn load(cfg: &CogVlmVisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
-        let emb = vb.pp("embeddings");
-        let patch_proj = conv2d(
-            cfg.in_channels,
-            cfg.hidden_size,
-            cfg.patch_size,
-            Conv2dConfig {
-                stride: cfg.patch_size,
+impl CogVlmTower {
+    fn new(cfg: &CogVlmConfig, vb: &ShardedVarBuilder) -> Result<Self> {
+        let vision = &cfg.vision_config;
+        let width = vision.hidden_size;
+        let embedding = vb.pp("patch_embedding");
+        let conv = |channels, side, vb| {
+            let config = Conv2dConfig {
+                stride: side,
                 ..Default::default()
-            },
-            emb.pp("patch_embedding"),
-        )?;
-        let n_patches = (cfg.image_size / cfg.patch_size).pow(2);
-        let cls_embedding = emb.get((1, 1, cfg.hidden_size), "cls_embedding")?;
-        let pos_embedding = emb.get((1, n_patches + 1, cfg.hidden_size), "position_embedding")?;
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(EvaClipLayer::load(
-                cfg,
-                vb.pp("transformer").pp("layers").pp(i),
-            )?);
-        }
+            };
+            conv2d(channels, width, side, config, vb)
+        };
+        let layers = vb.pp("transformer").pp("layers");
+        let edge = |name| vb.get((1, 1, cfg.hidden_size), name);
         Ok(Self {
-            patch_proj,
-            cls_embedding,
-            pos_embedding,
-            layers,
+            patches: conv(vision.in_channels, vision.patch_size, embedding.pp("proj"))?,
+            class: embedding.get((1, width), "cls_embedding")?,
+            positions: embedding
+                .pp("position_embedding")
+                .get((vision.num_positions, width), "weight")?,
+            layers: (0..vision.num_hidden_layers)
+                .map(|layer| TowerLayer::new(vision, &layers.pp(layer)))
+                .collect::<Result<_>>()?,
+            merge: cfg
+                .is_cogvlm2()
+                .then(|| conv(width, COGVLM2_MERGE, vb.pp("conv")))
+                .transpose()?,
+            projector: Projector::new(cfg, &vb.pp("linear_proj"))?,
+            start: edge("boi")?,
+            end: edge("eoi")?,
         })
     }
+}
 
-    fn forward(&self, pixel_values: &Tensor) -> Result<Tensor> {
-        let bs = pixel_values.dim(0)?;
-        let patches = self
-            .patch_proj
-            .forward(pixel_values)?
-            .flatten_from(2)?
-            .transpose(1, 2)?;
-        let cls = self.cls_embedding.broadcast_as((bs, 1, patches.dim(2)?))?;
-        let mut xs = (Tensor::cat(&[&cls, &patches], 1)? + &self.pos_embedding)?;
+impl ImageTower for CogVlmTower {
+    fn encode(&self, image: &PromptImage) -> Result<Tensor> {
+        let pixels = image
+            .pixels
+            .unsqueeze(0)?
+            .to_device(self.class.device())?
+            .to_dtype(self.class.dtype())?;
+        let patches = Convolution.forward_2d(&self.patches, &pixels)?;
+        let (_, width, rows, cols) = patches.dims4()?;
+        let patches = patches.flatten_from(2)?.transpose(1, 2)?;
+        let class = self.class.unsqueeze(0)?;
+        let mut xs = Tensor::cat(&[&class, &patches], 1)?.broadcast_add(&self.positions)?;
         for layer in &self.layers {
             xs = layer.forward(&xs)?;
         }
-        xs.narrow(1, 1, xs.dim(1)? - 1)
+        let mut xs = xs.narrow(1, 1, rows * cols)?;
+        if let Some(merge) = &self.merge {
+            let grid = xs
+                .transpose(1, 2)?
+                .reshape((1, width, rows, cols))?
+                .contiguous()?;
+            xs = Convolution
+                .forward_2d(merge, &grid)?
+                .flatten_from(2)?
+                .transpose(1, 2)?;
+        }
+        let xs = self.projector.forward(&xs.contiguous()?)?;
+        Tensor::cat(&[&self.start, &xs, &self.end], 1)?.squeeze(0)
+    }
+
+    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        let root = UnVarBuilder::new();
+        let uvb = root.pp(TEXT).pp(TOWER);
+        let embedding = uvb.pp("patch_embedding");
+        embedding.pp("proj").add(&self.patches);
+        embedding.add_tensor("cls_embedding", self.class.clone());
+        embedding
+            .pp("position_embedding")
+            .add_tensor("weight", self.positions.clone());
+        for (i, layer) in self.layers.iter().enumerate() {
+            layer.add_residual(&uvb.pp("transformer").pp("layers").pp(i));
+        }
+        if let Some(merge) = &self.merge {
+            uvb.pp("conv").add(merge);
+        }
+        self.projector.add_residual(&uvb.pp("linear_proj"));
+        uvb.add_tensor("boi", self.start.clone());
+        uvb.add_tensor("eoi", self.end.clone());
+        root.to_safetensors()
     }
 }
 
-struct GluProjector {
-    linear_proj: Linear,
-    norm1: LayerNorm,
-    dense_h_to_4h: Linear,
-    gate_proj: Linear,
-    dense_4h_to_h: Linear,
-    boi: Tensor,
-    eoi: Tensor,
-}
-
-impl GluProjector {
-    fn load(
-        v_hidden: usize,
-        t_hidden: usize,
-        t_inter: usize,
-        vision_vb: ShardedVarBuilder,
-    ) -> Result<Self> {
-        let vb = vision_vb.pp("linear_proj");
-        Ok(Self {
-            linear_proj: linear(v_hidden, t_hidden, vb.pp("linear_proj"))?,
-            norm1: layer_norm(t_hidden, 1e-5, vb.pp("norm1"))?,
-            dense_h_to_4h: linear_no_bias(t_hidden, t_inter, &None, vb.pp("dense_h_to_4h"))?
-                .to_linear()?,
-            gate_proj: linear_no_bias(t_hidden, t_inter, &None, vb.pp("gate_proj"))?.to_linear()?,
-            dense_4h_to_h: linear_no_bias(t_inter, t_hidden, &None, vb.pp("dense_4h_to_h"))?
-                .to_linear()?,
-            boi: vision_vb
-                .get((1, 1, t_hidden), "boi")
-                .or_else(|_| vb.get((1, 1, t_hidden), "boi"))?,
-            eoi: vision_vb
-                .get((1, 1, t_hidden), "eoi")
-                .or_else(|_| vb.get((1, 1, t_hidden), "eoi"))?,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let bs = xs.dim(0)?;
-        let h = self.norm1.forward(&self.linear_proj.forward(xs)?)?;
-        let h = Activation::Gelu.forward(&h)?;
-        let gate = Activation::Silu.forward(&self.gate_proj.forward(&h)?)?;
-        let up = self.dense_h_to_4h.forward(&h)?;
-        let out = self.dense_4h_to_h.forward(&(gate * up)?)?;
-        let boi = self.boi.broadcast_as((bs, 1, out.dim(2)?))?;
-        let eoi = self.eoi.broadcast_as((bs, 1, out.dim(2)?))?;
-        Tensor::cat(&[&boi, &out, &eoi], 1)
+fn routed(
+    experts: Option<&TokenExperts>,
+    xs: &Tensor,
+    language: &dyn QuantMethod,
+    vision: &dyn QuantMethod,
+) -> Result<Tensor> {
+    match experts {
+        Some(experts) => experts.run(xs, &|xs| language.forward(xs), &|xs| vision.forward(xs)),
+        None => language.forward(xs),
     }
 }
 
-trait ToLinear {
-    fn to_linear(&self) -> Result<Linear>;
-}
-
-impl ToLinear for Arc<dyn QuantMethod> {
-    fn to_linear(&self) -> Result<Linear> {
-        let w = self.dequantize_w()?;
-        Ok(Linear::new(w, None))
-    }
-}
-
-struct CogVlmExpertProj {
+struct ExpertProjections {
     qkv: Arc<dyn QuantMethod>,
-    o: Arc<dyn QuantMethod>,
-    gate: Arc<dyn QuantMethod>,
-    up: Arc<dyn QuantMethod>,
-    down: Arc<dyn QuantMethod>,
+    dense: Arc<dyn QuantMethod>,
 }
 
-struct CogVlmLayer {
-    input_layernorm: RmsNorm,
-    post_attention_layernorm: RmsNorm,
-    lang: CogVlmExpertProj,
-    vision: CogVlmExpertProj,
-    rotary_emb: Arc<RotaryEmbedding>,
+pub struct ExpertAttention {
+    language: ExpertProjections,
+    vision: ExpertProjections,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    rope: Arc<SectionedRotaryEmbedding>,
+    paged_attn: Option<PagedAttention>,
     sdpa_params: SdpaParams,
-    act: Activation,
 }
 
-impl CogVlmLayer {
+impl ExpertAttention {
     #[allow(clippy::cast_precision_loss)]
-    fn load(
+    fn new(
         cfg: &CogVlmConfig,
-        vb: ShardedVarBuilder,
-        rotary_emb: Arc<RotaryEmbedding>,
+        load: &LayerLoad<'_>,
+        rope: Arc<SectionedRotaryEmbedding>,
+        vb: &ShardedVarBuilder,
     ) -> Result<Self> {
-        let h = cfg.hidden_size;
-        let kv_dim = cfg.kv_heads() * cfg.head_dim();
-        let qkv_out = h + 2 * kv_dim;
-        let qcfg = &cfg.quantization_config;
-        let attn = vb.pp("self_attn");
-        let mlp = vb.pp("mlp");
-        let lang = CogVlmExpertProj {
-            qkv: linear_no_bias(h, qkv_out, qcfg, attn.pp("language_expert_query_key_value"))?,
-            o: linear_no_bias(h, h, qcfg, attn.pp("language_expert_dense"))?,
-            gate: linear_no_bias(
-                h,
-                cfg.intermediate_size,
-                qcfg,
-                mlp.pp("language_mlp").pp("gate_proj"),
-            )?,
-            up: linear_no_bias(
-                h,
-                cfg.intermediate_size,
-                qcfg,
-                mlp.pp("language_mlp").pp("up_proj"),
-            )?,
-            down: linear_no_bias(
-                cfg.intermediate_size,
-                h,
-                qcfg,
-                mlp.pp("language_mlp").pp("down_proj"),
-            )?,
+        let (hidden, head_dim) = (cfg.hidden_size, cfg.head_dim());
+        let (num_heads, num_kv_heads) = (cfg.num_attention_heads, cfg.num_kv_heads());
+        let qkv_size = (num_heads + 2 * num_kv_heads) * head_dim;
+        let project = |to, bias, name: String| {
+            let vb = load
+                .mapper
+                .set_device(load.layer_idx, vb.pp(name), load.loading_isq);
+            ReplicatedLayer::new(hidden, to, &cfg.quantization_config, bias, vb)
         };
-        let vis_qkv_vb = attn.pp("vision_expert_query_key_value");
-        let vis_qkv_bias = vis_qkv_vb.contains_tensor("bias");
-        let vision = CogVlmExpertProj {
-            qkv: inference_quant::linear_b(h, qkv_out, vis_qkv_bias, qcfg, vis_qkv_vb)?,
-            o: linear_no_bias(h, h, qcfg, attn.pp("vision_expert_dense"))?,
-            gate: linear_no_bias(
-                h,
-                cfg.intermediate_size,
-                qcfg,
-                mlp.pp("vision_mlp").pp("gate_proj"),
-            )?,
-            up: linear_no_bias(
-                h,
-                cfg.intermediate_size,
-                qcfg,
-                mlp.pp("vision_mlp").pp("up_proj"),
-            )?,
-            down: linear_no_bias(
-                cfg.intermediate_size,
-                h,
-                qcfg,
-                mlp.pp("vision_mlp").pp("down_proj"),
-            )?,
+        let expert = |name: &str, bias: bool| -> Result<_> {
+            Ok(ExpertProjections {
+                qkv: project(qkv_size, bias, format!("{name}_expert_query_key_value"))?,
+                dense: project(hidden, false, format!("{name}_expert_dense"))?,
+            })
+        };
+        let paged_attn = match load.attention {
+            AttentionImplementation::Eager => None,
+            AttentionImplementation::PagedAttention => {
+                Some(PagedAttention::new(head_dim, load.device, None)?)
+            }
         };
         Ok(Self {
-            input_layernorm: RmsNorm::new(h, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
-            post_attention_layernorm: RmsNorm::new(
-                h,
-                cfg.rms_norm_eps,
-                vb.pp("post_attention_layernorm"),
-            )?,
-            lang,
-            vision,
-            rotary_emb,
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: cfg.kv_heads(),
-            head_dim: cfg.head_dim(),
+            language: expert("language", false)?,
+            vision: expert("vision", cfg.is_cogvlm2())?,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rope,
+            paged_attn,
             sdpa_params: SdpaParams {
-                n_kv_groups: cfg.num_attention_heads / cfg.kv_heads(),
+                n_kv_groups: num_heads / num_kv_heads,
                 softcap: None,
-                softmax_scale: 1.0 / (cfg.head_dim() as f32).sqrt(),
+                softmax_scale: 1. / (head_dim as f32).sqrt(),
                 sliding_window: None,
                 sinks: None,
                 chunk: None,
             },
-            act: cfg.hidden_act,
         })
     }
+}
 
+impl LayerAttention for ExpertAttention {
     fn forward(
         &self,
         xs: &Tensor,
-        use_vision: bool,
-        kv_cache: &mut crate::kv_cache::KvCache,
-        ctx: &ModelForwardContext<'_>,
+        attention_mask: &AttentionMask,
+        kv_cache: Option<&mut KvCache>,
+        ctx: &mut ModelForwardContext<'_>,
+        layer_idx: usize,
+        flash: Option<&FlashParams>,
     ) -> Result<Tensor> {
-        let expert = if use_vision { &self.vision } else { &self.lang };
-        let (bs, seq_len, h_dim) = xs.dims3()?;
-        let h = self.input_layernorm.forward(xs)?;
-        let qkv = expert.qkv.forward(&h)?;
-        let kv_dim = self.num_kv_heads * self.head_dim;
-        let q = qkv
-            .narrow(2, 0, h_dim)?
-            .reshape((bs, seq_len, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let k = qkv
-            .narrow(2, h_dim, kv_dim)?
-            .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let v = qkv
-            .narrow(2, h_dim + kv_dim, kv_dim)?
-            .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-
-        let offset = ctx.seqlen_offsets()[0];
-        #[allow(clippy::cast_possible_truncation)]
-        let positions = Tensor::arange(offset as u32, (offset + seq_len) as u32, xs.device())?
-            .unsqueeze(0)?
-            .expand((bs, seq_len))?
-            .to_dtype(DType::U32)?;
-        let (q, k) = self.rotary_emb.forward(&q, &k, &positions)?;
-        let (k, v) = kv_cache.append(&k.contiguous()?, &v.contiguous()?)?;
-        let attn = Sdpa.run_attention(
-            &q,
-            &k,
-            &v,
-            &AttentionMask::CausalFlash,
-            Some(ctx.flash_params()),
-            &self.sdpa_params,
-        )?;
-        let attn = attn
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((bs, seq_len, h_dim))?;
-        let xs = (xs + expert.o.forward(&attn)?)?;
-
-        let h = self.post_attention_layernorm.forward(&xs)?;
-        let gate = self.act.forward(&expert.gate.forward(&h)?)?;
-        let up = expert.up.forward(&h)?;
-        xs + expert.down.forward(&(gate * up)?)?
-    }
-}
-
-pub struct CogVlmModel {
-    vision: EvaClipEncoder,
-    linear_proj: GluProjector,
-    embed_tokens: Embedding,
-    layers: Vec<CogVlmLayer>,
-    norm: RmsNorm,
-    lm_head: Arc<dyn QuantMethod>,
-    device: Device,
-    cache: EitherCache,
-    max_seq_len: usize,
-    meta: ModelConfigMetadata,
-    _mapper: Box<dyn DeviceMapper + Send + Sync>,
-}
-
-impl CogVlmModel {
-    pub fn new(
-        cfg: &CogVlmConfig,
-        vb: ShardedVarBuilder,
-        _is_gptx: bool,
-        normal_loading_metadata: NormalLoadingMetadata,
-        _attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
-        let device = normal_loading_metadata.real_device;
-        let m = vb.pp("model");
-        let vision = EvaClipEncoder::load(&cfg.vision_config, m.pp("vision").pp("model"))?;
-        let linear_proj = GluProjector::load(
-            cfg.vision_config.hidden_size,
-            cfg.hidden_size,
-            cfg.intermediate_size,
-            m.pp("vision"),
-        )?;
-        let emb_w = m
-            .pp("embed_tokens")
-            .get((cfg.vocab_size, cfg.hidden_size), "weight")?;
-        let dtype = emb_w.dtype();
-        let embed_tokens = Embedding::new(emb_w.clone(), cfg.hidden_size);
-        let rotary_emb = Arc::new(RotaryEmbedding::new(
-            cfg.rope_theta,
-            cfg.head_dim(),
-            cfg.max_position_embeddings,
-            &device,
-            true,
-            dtype,
-        )?);
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(CogVlmLayer::load(
-                cfg,
-                m.pp("layers").pp(i),
-                rotary_emb.clone(),
-            )?);
-        }
-        let norm = RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, m.pp("norm"))?;
-        let lm_head: Arc<dyn QuantMethod> = if cfg.tie_word_embeddings {
-            Arc::new(inference_quant::UnquantLinear::new(
-                inference_quant::QuantMethodConfig::Unquantized(Linear::new(emb_w, None)),
-            )?)
-        } else {
-            linear_no_bias(
-                cfg.hidden_size,
-                cfg.vocab_size,
-                &cfg.quantization_config,
-                vb.pp("lm_head"),
-            )?
+        let (batch, tokens, _) = xs.dims3()?;
+        let (language, vision) = (&self.language, &self.vision);
+        let qkv = routed(ctx.token_experts(), xs, &*language.qkv, &*vision.qkv)?;
+        let heads = |from: usize, heads: usize| {
+            qkv.narrow(D::Minus1, from * self.head_dim, heads * self.head_dim)?
+                .reshape((batch, tokens, heads, self.head_dim))?
+                .transpose(1, 2)?
+                .contiguous()
         };
-        let meta = ModelConfigMetadata {
-            max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
-            hidden_size: cfg.hidden_size,
-            num_kv_heads: cfg.kv_heads(),
-            num_attn_heads: cfg.num_attention_heads,
-            sliding_window: None,
-            k_head_dim: cfg.head_dim(),
-            v_head_dim: cfg.head_dim(),
-            kv_cache_layout: KvCacheLayout::Standard,
+        let q = heads(0, self.num_heads)?;
+        let k = heads(self.num_heads, self.num_kv_heads)?;
+        let v = heads(self.num_heads + self.num_kv_heads, self.num_kv_heads)?;
+        let tables = ctx.rope_tables(xs.device())?;
+        let (q, k) = (
+            self.rope.forward(tables, &q)?,
+            self.rope.forward(tables, &k)?,
+        );
+        let flash = flash.unwrap_or(ctx.flash_params());
+        let out = match kv_cache {
+            Some(kv_cache) => AttentionDispatch {
+                paged_attn: self.paged_attn.as_ref(),
+                paged_layer: ctx.paged_layer(layer_idx),
+                kv_cache,
+                sdpa_params: &self.sdpa_params,
+                flash_params: flash,
+            }
+            .run(&q, &k, &v, attention_mask)?,
+            None => {
+                Sdpa.run_attention(&q, &k, &v, attention_mask, Some(flash), &self.sdpa_params)?
+            }
+        };
+        let out = match attention_mask {
+            AttentionMask::None => out,
+            _ => out.transpose(1, 2)?,
+        };
+        let out = out.reshape((batch, tokens, ()))?;
+        routed(ctx.token_experts(), &out, &*language.dense, &*vision.dense)
+    }
+
+    fn rope_tables(&self, planes: &Tensor, dtype: DType) -> Option<Result<(Tensor, Tensor)>> {
+        Some(self.rope.compute_cos_sin(planes, dtype))
+    }
+
+    fn add_residual(&self, _uvb: &UnVarBuilder) {}
+}
+
+pub struct ExpertMlp {
+    language: Mlp,
+    vision: Mlp,
+}
+
+impl ExpertMlp {
+    fn new(cfg: &CogVlmConfig, load: &LayerLoad<'_>, vb: &ShardedVarBuilder) -> Result<Self> {
+        let mlp = |name| {
+            let vb = load
+                .mapper
+                .set_device(load.layer_idx, vb.pp(name), load.loading_isq);
+            Mlp::new(
+                vb,
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                &cfg.quantization_config,
+                cfg.hidden_act,
+                load.comm,
+            )
         };
         Ok(Self {
-            vision,
-            linear_proj,
-            embed_tokens,
-            layers,
-            norm,
-            lm_head,
-            device,
-            cache: EitherCache::Normal(NormalCache::new(
-                cfg.num_hidden_layers,
-                cfg.max_position_embeddings,
-            )),
-            max_seq_len: cfg.max_position_embeddings,
-            meta,
-            _mapper: normal_loading_metadata.mapper,
+            language: mlp("language_mlp")?,
+            vision: mlp("vision_mlp")?,
         })
     }
-
-    pub fn encode_images(&self, pixel_values: &Tensor) -> Result<Tensor> {
-        let feats = self.vision.forward(pixel_values)?;
-        self.linear_proj.forward(&feats)
-    }
 }
 
-impl IsqModel for CogVlmModel {
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        Vec::new()
+impl LayerFfn for ExpertMlp {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        self.language.forward(xs)
     }
-}
 
-impl AnyMoeBaseModelMixin for CogVlmModel {}
-
-impl SpeculativeTargetMixin for CogVlmModel {}
-
-impl BlockDiffusionMixin for CogVlmModel {}
-
-impl MultimodalModel for CogVlmModel {
-    fn forward(
-        &self,
-        input_ids: &Tensor,
-        pixel_values: Option<Tensor>,
-        _model_specific_args: Box<dyn Any>,
-        ctx: &mut ModelForwardContext<'_>,
-    ) -> Result<Tensor> {
-        let (mut xs, use_vision) = if let Some(pv) = pixel_values {
-            let img = self.encode_images(&pv)?;
-            let txt = self.embed_tokens.forward(input_ids)?;
-            (Tensor::cat(&[&img, &txt], 1)?, true)
-        } else {
-            (self.embed_tokens.forward(input_ids)?, false)
-        };
-        let cache = &mut self.cache.normal().0;
-        for (i, layer) in self.layers.iter().enumerate() {
-            xs = layer.forward(&xs, use_vision, &mut cache[i], ctx)?;
+    fn forward_routed(&self, xs: &Tensor, experts: Option<&TokenExperts>) -> Result<Tensor> {
+        match experts {
+            Some(experts) => experts.run(xs, &|xs| self.language.forward(xs), &|xs| {
+                self.vision.forward(xs)
+            }),
+            None => self.language.forward(xs),
         }
-        let h = self.norm.forward(&xs)?;
-        let h = ctx.logits(&h)?;
-        self.lm_head.forward(&h)
     }
+}
 
-    fn device(&self) -> &Device {
-        &self.device
-    }
+struct ExpertLayers<'a> {
+    cfg: &'a CogVlmConfig,
+    ropes: HashMap<DeviceLocation, Arc<SectionedRotaryEmbedding>>,
+}
 
-    fn cache(&self) -> &EitherCache {
-        &self.cache
-    }
+impl LayerBuilder for ExpertLayers<'_> {
+    type Attention = ExpertAttention;
+    type Ffn = ExpertMlp;
 
-    fn max_seq_len(&self) -> usize {
-        self.max_seq_len
+    fn build(
+        &self,
+        load: &LayerLoad<'_>,
+        vb: ShardedVarBuilder,
+    ) -> Result<(ExpertAttention, ExpertMlp)> {
+        let rope = self.ropes[&load.device.location()].clone();
+        Ok((
+            ExpertAttention::new(self.cfg, load, rope, &vb.pp("self_attn"))?,
+            ExpertMlp::new(self.cfg, load, &vb.pp("mlp"))?,
+        ))
     }
+}
 
-    fn config(&self) -> &ModelConfigMetadata {
-        &self.meta
-    }
-
-    fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn Any> {
-        Box::new(())
-    }
+pub fn load(
+    cfg: &CogVlmConfig,
+    vb: ShardedVarBuilder,
+    normal_loading_metadata: NormalLoadingMetadata,
+    attention_mechanism: AttentionImplementation,
+) -> Result<ImageTextModel<ExpertAttention, ExpertMlp>> {
+    let tower_vb = vb
+        .clone()
+        .without_lora_registry()
+        .set_device(normal_loading_metadata.real_device.clone());
+    let tower = CogVlmTower::new(cfg, &tower_vb.pp(TEXT).pp(TOWER))?;
+    let layer_windows = vec![None; cfg.num_hidden_layers];
+    let shape = StackShape {
+        vocab_size: cfg.vocab_size,
+        hidden_size: cfg.hidden_size,
+        embed_dim: None,
+        rms_norm_eps: cfg.rms_norm_eps,
+        layer_windows: &layer_windows,
+        loops: Default::default(),
+        window_keeps_prompt: false,
+        tie_word_embeddings: cfg.tie_word_embeddings,
+        quantization_config: &cfg.quantization_config,
+        norm: NormKind::Rms,
+        norm_names: NormNames::PRE,
+        module_names: ModuleNames::HF,
+        embed_scale: None,
+        final_logit_softcap: None,
+        mlp: MlpKind::Gated,
+        lm_head_bias: false,
+        unquantized_lm_head: false,
+    };
+    let loading_isq = normal_loading_metadata.loading_isq;
+    let sections = [RopeSection {
+        dim: cfg.head_dim(),
+        theta: cfg.rope_theta(),
+    }];
+    let stack = DecoderStack::new_with(
+        shape,
+        vb.pp(TEXT),
+        None,
+        normal_loading_metadata,
+        &attention_mechanism,
+        |mapper, device| {
+            Ok(ExpertLayers {
+                cfg,
+                ropes: per_layer_device(mapper, cfg.num_hidden_layers, device, |device| {
+                    SectionedRotaryEmbedding::new(&sections, device)
+                })?,
+            })
+        },
+    )?;
+    let text = CausalLm::with_stack(
+        stack,
+        shape,
+        vb.pp(LM_HEAD),
+        loading_isq,
+        cfg.max_position_embeddings,
+        cfg.layer_shape()
+            .model_config(cfg.num_hidden_layers, cfg.max_position_embeddings),
+    )?;
+    let names = ImageTextNames {
+        model: MODEL,
+        text: TEXT,
+        image_token: cfg.pad_token_id,
+    };
+    Ok(ImageTextModel::new(names, Box::new(tower), text)
+        .with_position_planes(POSITION_PLANES)
+        .with_token_experts())
 }

@@ -589,6 +589,55 @@ def beam_model(checkpoint):
     return forward
 
 
+CHAMELEON = IDS | {
+    "architectures": ["ChameleonForConditionalGeneration"], "attention_bias": False, "attention_dropout": 0.0,
+    "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 96,
+    "max_position_embeddings": 4096, "mlp_bias": False, "model_parallel_size": 1, "model_type": "chameleon",
+    "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 4, "rms_norm_eps": 1e-05,
+    "rope_scaling": None, "rope_theta": 10000.0, "swin_norm": False, "tie_word_embeddings": False,
+    "torch_dtype": "bfloat16", "use_cache": True,
+    "vocabulary_map": {"<image>": 6} | {f"IMGIMG{letter}Z": 267 + i for i, letter in enumerate("ABCDE")},
+    "vq_config": {"attn_resolutions": [], "ch": 32, "ch_mult": [1], "double_z": False, "embed_dim": 4,
+                  "model_type": "chameleon_vqgan", "n_embed": 5, "num_embeddings": 5, "num_res_blocks": 1, "out_ch": 3,
+                  "out_channels": 3, "resolution": 16, "z_channels": 4},
+}
+CHAMELEON_SWIN = CHAMELEON | {"swin_norm": True}
+
+
+def chameleon_weights(c):
+    head = c["hidden_size"] // c["num_attention_heads"]
+    tensors = llama_weights(c | {"head_dim": head}, mlp=("gate_proj", "up_proj", "down_proj"))
+    # what a text model leaves alone
+    tensors["model.vqmodel.quantize.embedding.weight"] = rand(c["vq_config"]["n_embed"], c["vq_config"]["embed_dim"])
+    for layer in range(c["num_hidden_layers"]):
+        for name in ["q_norm", "k_norm"]:
+            # one shard's values repeated for each head, which is how the 7B was published and all a GGUF keeps
+            for part, values in [("weight", 1 + 0.5 * torch.randn(1, head)), ("bias", torch.randn(1, head))]:
+                values = values.repeat(c["num_attention_heads"], 1).to(BF16)
+                tensors[f"model.layers.{layer}.self_attn.{name}.{part}"] = values
+    return tensors
+
+
+def chameleon_model(checkpoint):
+    from transformers import ChameleonForConditionalGeneration
+
+    model, info = ChameleonForConditionalGeneration.from_pretrained(
+        checkpoint, dtype=torch.float32, attn_implementation="eager", output_loading_info=True)
+    missing = [name for name in info["missing_keys"] if not name.startswith("model.vqmodel.")]
+    assert not missing and not info["unexpected_keys"] and not info["mismatched_keys"], info
+    return model.eval()
+
+
+def name_image_tokens(checkpoint):
+    path = checkpoint / "tokenizer.json"
+    tokenizer = json.loads(path.read_text())
+    names = {id: name for name, id in CHAMELEON["vocabulary_map"].items() if name.startswith("IMGIMG")}
+    vocab = tokenizer["model"]["vocab"]
+    tokenizer["model"]["vocab"] = {name: id for name, id in vocab.items() if id not in names} \
+        | {name: id for id, name in names.items()}
+    path.write_text(json.dumps(tokenizer))
+
+
 # llama.cpp's converter knows only the published shapes and vocabulary
 def patch_plamo_converter():
     from conversion.base import TextModel
@@ -611,11 +660,14 @@ CASES = {
     "apertus": (APERTUS, apertus_weights, transformers_model, "tekken"),
     "nanbeige": (NANBEIGE, nanbeige_weights, nanbeige_model, "llama-bpe"),
     "beam": (BEAM, beam_weights, beam_model, "qwen2"),
+    "chameleon": (CHAMELEON, chameleon_weights, chameleon_model, "chameleon"),
+    "chameleon_swin": (CHAMELEON_SWIN, chameleon_weights, chameleon_model, "chameleon"),
 }
 # llama.cpp has no truncate=false for YaRN's range
 LLAMA_CPP_DIFFERS = {"plamo3"}
 # llama.cpp has neither PLaMo 2's window nor its local RoPE base, and stops on a graph this small
-PYTHON_ONLY = {"plamo2"}
+# and writes over the 8192 image tokens of the published Chameleon vocabulary, whatever the file's size
+PYTHON_ONLY = {"plamo2", "chameleon", "chameleon_swin"}
 
 
 def main():
@@ -640,6 +692,8 @@ def main():
             tensors = {k: v.contiguous() for k, v in weights(config).items()}
             prompt = torch.randint(len(SPECIALS), VOCAB - 5, (PROMPT_LEN,)).tolist()
             checkpoint = llama_cpp.write_checkpoint(work / name, config, tensors)
+            if name.startswith("chameleon"):
+                name_image_tokens(checkpoint)
             out = FIXTURES / name
             out.mkdir(exist_ok=True)
             for file in ["config.json", "model.safetensors"]:

@@ -4,6 +4,7 @@ use inference_quant::{GgufArchive, GgufBindingMap};
 use inference_nn::loaders::MultimodalLoaderType;
 
 use super::{
+    cogvlm_bindings::{self, build_cogvlm_bindings, synthesize_cogvlm_config},
     deepseek_ocr_bindings::{self, build_deepseek_ocr_bindings, synthesize_deepseek_ocr_config},
     deepseek_v4_vision_bindings::{
         self, build_deepseek_v4_vision_bindings, synthesize_deepseek_v4_vision_config,
@@ -17,12 +18,14 @@ use super::{
         self, build_granite_speech_bindings, build_granite4_vision_bindings,
     },
     idefics3_bindings::build_idefics3_bindings,
+    janus_pro_bindings::{self, build_janus_pro_bindings, synthesize_janus_pro_config},
     kimi_vl_bindings::{
         self, build_glm5v_bindings, build_kimi_k25_bindings, build_kimi_vl_bindings,
         synthesize_glm5v_config, synthesize_kimi_k25_config, synthesize_kimi_vl_config,
     },
     lfm2_audio_bindings::{self, build_lfm2_audio_bindings, synthesize_lfm2_audio_config},
     lfm2_vl_bindings::build_lfm2_vl_bindings,
+    lighton_ocr_bindings::{self, build_lighton_ocr_bindings, synthesize_lighton_ocr_config},
     llama4_bindings::build_llama4_bindings,
     minimax_m3_vision_bindings::{
         self, build_minimax_m3_vl_bindings, synthesize_minimax_m3_vl_config,
@@ -43,9 +46,13 @@ use super::{
         self, build_audio_flamingo3_bindings, build_qwen2_audio_bindings,
         synthesize_audio_flamingo3_config, synthesize_qwen2_audio_config,
     },
+    sarashina2_vision_bindings::{
+        self, build_sarashina2_vision_bindings, synthesize_sarashina2_vision_config,
+    },
+    sensenova_u1_bindings::{self, build_sensenova_u1_bindings, synthesize_sensenova_u1_config},
     ultravox_bindings::{self, build_ultravox_bindings, synthesize_ultravox_config},
-    vlm_bindings,
     voxtral_bindings::{self, build_voxtral_bindings, synthesize_voxtral_config},
+    youtu_vl_bindings::{self, build_youtu_vl_bindings, synthesize_youtu_vl_config},
 };
 #[cfg(any(test, feature = "models-gemma"))]
 use super::{
@@ -144,9 +151,15 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::NemotronV2Vl
                 | NativeMultimodalGgufFamily::NemotronTranscribe
                 | NativeMultimodalGgufFamily::Lfm2Audio
+                | NativeMultimodalGgufFamily::JanusPro
+                | NativeMultimodalGgufFamily::SenseNovaU1
+                | NativeMultimodalGgufFamily::CogVlm
+                | NativeMultimodalGgufFamily::LightOnOcr
+                | NativeMultimodalGgufFamily::Sarashina2Vision
                 | NativeMultimodalGgufFamily::Qwen2Audio
                 | NativeMultimodalGgufFamily::Ultravox
                 | NativeMultimodalGgufFamily::VoxtralChat
+                | NativeMultimodalGgufFamily::YoutuVl
         ))
     )
 }
@@ -218,9 +231,15 @@ impl NativeMultimodalGgufFamily {
             }
             Self::NemotronTranscribe => nemotron_transcribe_config(archive).map(Some),
             Self::Lfm2Audio => synthesize_lfm2_audio_config(archive).map(Some),
+            Self::JanusPro => synthesize_janus_pro_config(archive).map(Some),
+            Self::Sarashina2Vision => synthesize_sarashina2_vision_config(archive).map(Some),
+            Self::LightOnOcr => synthesize_lighton_ocr_config(archive).map(Some),
             Self::Qwen2Audio => synthesize_qwen2_audio_config(archive).map(Some),
             Self::Ultravox => synthesize_ultravox_config(archive).map(Some),
             Self::VoxtralChat => synthesize_voxtral_config(archive).map(Some),
+            Self::CogVlm => synthesize_cogvlm_config(archive).map(Some),
+            Self::SenseNovaU1 => synthesize_sensenova_u1_config(archive).map(Some),
+            Self::YoutuVl => synthesize_youtu_vl_config(archive).map(Some),
             _ => Ok(None),
         }
     }
@@ -243,11 +262,9 @@ impl NativeMultimodalGgufFamily {
             | Self::PaddleOcrVl
             | Self::Qwen2Audio
             | Self::LightOnOcr
-            | Self::Sarashina2Vision
             | Self::SenseNovaU1
-            | Self::YoutuVl => RopePairing::HalfSplit,
-            Self::CogVlm
-            | Self::Glm5NextVl
+            | Self::CogVlm => RopePairing::HalfSplit,
+            Self::Glm5NextVl
             | Self::Glm5v
             | Self::GlmAsr
             | Self::DeepSeekV4Vl
@@ -261,6 +278,7 @@ impl NativeMultimodalGgufFamily {
             | Self::KimiVl
             | Self::Mistral3
             | Self::Llama4
+            | Self::Sarashina2Vision
             | Self::MuseGlimmer
             // NoPE attention: no rotary pairing applies
             | Self::NemotronOmni
@@ -268,7 +286,8 @@ impl NativeMultimodalGgufFamily {
             | Self::NemotronV2Vl
             | Self::NemotronTranscribe
             | Self::Ultravox
-            | Self::VoxtralChat => RopePairing::Adjacent,
+            | Self::VoxtralChat
+            | Self::YoutuVl => RopePairing::Adjacent,
         }
     }
 
@@ -304,6 +323,9 @@ impl NativeMultimodalGgufFamily {
             Self::Llama4 => build_llama4_bindings(archive),
             Self::Lfm2Audio => build_lfm2_audio_bindings(archive),
             Self::Lfm2Vl => build_lfm2_vl_bindings(archive),
+            Self::JanusPro => build_janus_pro_bindings(archive),
+            Self::Sarashina2Vision => build_sarashina2_vision_bindings(archive),
+            Self::LightOnOcr => build_lighton_ocr_bindings(archive),
             Self::MinimaxM3Vl => build_minimax_m3_vl_bindings(archive),
             Self::MuseGlimmer => build_muse_glimmer_bindings(archive),
             Self::NemotronOmni => build_nemotron_omni_bindings(archive),
@@ -314,12 +336,9 @@ impl NativeMultimodalGgufFamily {
             Self::Qwen2Audio => build_qwen2_audio_bindings(archive),
             Self::Ultravox => build_ultravox_bindings(archive),
             Self::VoxtralChat => build_voxtral_bindings(archive),
-            Self::CogVlm
-            | Self::JanusPro
-            | Self::LightOnOcr
-            | Self::Sarashina2Vision
-            | Self::SenseNovaU1
-            | Self::YoutuVl => vlm_bindings::build_passthrough_bindings(archive),
+            Self::YoutuVl => build_youtu_vl_bindings(archive),
+            Self::SenseNovaU1 => build_sensenova_u1_bindings(archive),
+            Self::CogVlm => build_cogvlm_bindings(archive),
         }
     }
 }
@@ -469,33 +488,33 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 40] = [
         NativeMultimodalGgufFamily::VoxtralChat,
     ),
     (
-        vlm_bindings::LIGHTON_OCR_PROJECTOR,
-        vlm_bindings::LIGHTON_OCR_TEXT_ARCH,
+        lighton_ocr_bindings::PROJECTOR,
+        lighton_ocr_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::LightOnOcr,
     ),
     (
-        vlm_bindings::YOUTU_VL_PROJECTOR,
-        vlm_bindings::YOUTU_VL_TEXT_ARCH,
+        youtu_vl_bindings::PROJECTOR,
+        youtu_vl_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::YoutuVl,
     ),
     (
-        vlm_bindings::JANUS_PRO_PROJECTOR,
-        vlm_bindings::JANUS_PRO_TEXT_ARCH,
+        janus_pro_bindings::PROJECTOR,
+        janus_pro_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::JanusPro,
     ),
     (
-        vlm_bindings::SARASHINA2_VISION_PROJECTOR,
-        vlm_bindings::SARASHINA2_VISION_TEXT_ARCH,
+        sarashina2_vision_bindings::PROJECTOR,
+        sarashina2_vision_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::Sarashina2Vision,
     ),
     (
-        vlm_bindings::COGVLM_PROJECTOR,
-        vlm_bindings::COGVLM_TEXT_ARCH,
+        cogvlm_bindings::PROJECTOR,
+        cogvlm_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::CogVlm,
     ),
     (
-        vlm_bindings::SENSENOVA_U1_PROJECTOR,
-        vlm_bindings::SENSENOVA_U1_TEXT_ARCH,
+        sensenova_u1_bindings::PROJECTOR,
+        sensenova_u1_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::SenseNovaU1,
     ),
 ];
@@ -721,7 +740,7 @@ mod tests {
                 "deepseek2",
                 "youtuvl",
                 NativeMultimodalGgufFamily::YoutuVl,
-                RopePairing::HalfSplit,
+                RopePairing::Adjacent,
             ),
             (
                 "llama",
@@ -731,15 +750,15 @@ mod tests {
             ),
             (
                 "llama",
-                "qwen2vl",
+                "qwen2vl_merger",
                 NativeMultimodalGgufFamily::Sarashina2Vision,
-                RopePairing::HalfSplit,
+                RopePairing::Adjacent,
             ),
             (
                 "cogvlm",
                 "cogvlm",
                 NativeMultimodalGgufFamily::CogVlm,
-                RopePairing::Adjacent,
+                RopePairing::HalfSplit,
             ),
             (
                 "sensenova_u1",

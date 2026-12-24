@@ -1,13 +1,16 @@
 pub mod clip;
 pub mod glm4v;
+pub mod image_text;
 pub mod llava_tiling;
 pub mod mistral3;
 pub mod moonvit;
 pub mod mrope;
 pub mod multimodal_layout;
 pub mod qwen2_5_vl;
+pub mod qwen2_vl;
 pub mod qwen3_vl;
 pub mod qwen_vl;
 pub mod radio;
 pub mod sam;
 pub mod siglip;
+pub mod token_experts;

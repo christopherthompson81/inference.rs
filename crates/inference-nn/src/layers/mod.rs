@@ -1,6 +1,7 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 pub mod masker;
+mod sectioned_rope;
 pub mod utils;
 mod xielu;
 
@@ -25,6 +26,7 @@ use serde::Serialize;
 
 pub use crate::attention::Sdpa;
 pub use crate::layers::masker::{CausalMaskConfig, CausalMasker};
+pub use crate::layers::sectioned_rope::{RopeSection, SectionedRotaryEmbedding};
 pub use crate::layers::utils::repeat_kv;
 pub use crate::layers::xielu::XIelu;
 use crate::{

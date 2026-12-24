@@ -380,3 +380,29 @@ async fn beam() -> anyhow::Result<()> {
     })
     .await
 }
+
+#[tokio::test]
+async fn chameleon() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "chameleon",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"swin_norm": true}),
+            json!({"vocabulary_map": {}}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn chameleon_swin() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "chameleon_swin",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"swin_norm": false})],
+    })
+    .await
+}

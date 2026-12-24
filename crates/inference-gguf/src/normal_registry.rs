@@ -538,8 +538,6 @@ pub const COMMON_TENSOR_REQUIREMENTS: &[&str] = &["token_embd.weight"];
 const NO_REQUIREMENTS: &[&str] = &[];
 const MOE_METADATA: &[&str] = &["{arch}.expert_count", "{arch}.expert_used_count"];
 const MLA_METADATA: &[&str] = &[
-    "{arch}.expert_count",
-    "{arch}.expert_used_count",
     "{arch}.attention.kv_lora_rank",
     "{arch}.attention.key_length_mla",
     "{arch}.attention.value_length_mla",
@@ -1234,7 +1232,7 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
     GgufSchema {
         architecture: CanonicalGgufArchitecture::Chameleon,
         compatible_loaders: CHAMELEON_LOADERS,
-        rope_pairing: RopePairing::HalfSplit,
+        rope_pairing: RopePairing::Adjacent,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
         unsupported_metadata: NO_REQUIREMENTS,
@@ -2501,6 +2499,7 @@ mod tests {
             CanonicalGgufArchitecture::Ernie45Moe,
             CanonicalGgufArchitecture::Arcee,
             CanonicalGgufArchitecture::Nanbeige,
+            CanonicalGgufArchitecture::Chameleon,
         ];
         for architecture in adjacent {
             assert_eq!(schema_for(architecture).rope_pairing, RopePairing::Adjacent);

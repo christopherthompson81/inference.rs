@@ -2,6 +2,7 @@
 
 pub mod audio_prompt;
 pub mod image_processor;
+pub mod image_prompt;
 pub mod media;
 pub mod preprocessor_config;
 pub mod processor;

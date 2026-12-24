@@ -2,7 +2,6 @@ use crate::tiny_harness::loading_meta;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use inference_models_llama::loaders::ChameleonLoader;
 use inference_models_other::loaders::{AfmoeLoader, BitNetLoader, CohereLoader, Exaone4Loader};
 use inference_nn::attention::FlashParams;
 use inference_nn::loaders::NormalModelLoader;
@@ -169,12 +168,6 @@ fn parity_vs_transformers_bitnet() {
 #[ignore]
 fn parity_vs_transformers_afmoe() {
     check_model("afmoe", &AfmoeLoader, 1e-4);
-}
-
-#[test]
-#[ignore]
-fn parity_vs_transformers_chameleon() {
-    check_model("chameleon", &ChameleonLoader, 1e-4);
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! What a model family knows about loading its models: the loader traits and their sizing and placement helpers.
 
+mod image_text;
 mod isq;
 mod mamba_ssm;
 mod non_finite;
@@ -8,6 +9,7 @@ mod rope;
 mod sizing;
 mod types;
 
+pub use image_text::*;
 pub use isq::*;
 pub use mamba_ssm::*;
 pub use non_finite::*;
@@ -520,6 +522,11 @@ pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedMode
     /// Whether [`Self::default_chat_template`] also replaces a template a GGUF embeds: true for a family whose
     /// published GGUFs carry another model's template.
     fn template_overrides_gguf(&self, _config: &str) -> bool {
+        false
+    }
+    /// Whether [`Self::default_chat_template`] also replaces the template of the checkpoint's own files: true for a
+    /// family published with another model's.
+    fn template_overrides_checkpoint(&self, _config: &str) -> bool {
         false
     }
     /// Return default (bos_token, eos_token) strings for models that don't ship a

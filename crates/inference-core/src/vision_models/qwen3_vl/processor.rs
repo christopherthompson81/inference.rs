@@ -26,6 +26,7 @@ processor_factory!(Qwen3VLLoader, Qwen3VLMoELoader => |_, _, _, max_edge| {
         template_action: MessagesAction::Keep,
         image_placeholder: image_placeholder(),
         user_control_tokens: GROUNDING_TOKENS,
+        prompt_prefix: "",
     })
 });
 

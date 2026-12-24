@@ -22,5 +22,6 @@ processor_factory!(Idefics3Loader => |_, processor_config, _, max_edge| {
         template_action: MessagesAction::Keep,
         image_placeholder: None,
         user_control_tokens: TASK_TOKENS,
+        prompt_prefix: "",
     })
 });

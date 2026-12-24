@@ -2,12 +2,10 @@
 
 use inference_quant::QuantizedConfig;
 
-use crate::layers::Activation;
+use crate::{layers::Activation, serde_default_fn};
 
-use crate::serde_default_fn;
+pub use crate::vision::qwen2_vl::VisionConfig;
 
-serde_default_fn!(Activation, default_vision_hidden_act, Activation::QuickGelu);
-serde_default_fn!(usize, default_in_channels, 3);
 serde_default_fn!(usize, default_max_window_layers, 28);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, inference_json::FromJson)]
@@ -15,22 +13,6 @@ serde_default_fn!(usize, default_max_window_layers, 28);
 pub enum AttentionType {
     FullAttention,
     SlidingAttention,
-}
-
-#[derive(Debug, Clone, inference_json::FromJson)]
-pub struct VisionConfig {
-    pub depth: usize,
-    pub embed_dim: usize,
-    pub hidden_size: usize,
-    #[serde(default = "default_vision_hidden_act")]
-    pub hidden_act: Activation,
-    pub mlp_ratio: f64,
-    pub num_heads: usize,
-    #[serde(default = "default_in_channels", alias = "in_chans")]
-    pub in_channels: usize,
-    pub patch_size: usize,
-    pub spatial_merge_size: usize,
-    pub temporal_patch_size: usize,
 }
 
 #[derive(Debug, Clone, inference_json::FromJson)]

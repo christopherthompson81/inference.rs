@@ -1589,15 +1589,29 @@ fn build_rnd1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(value)
 }
 
+// the config's whole vocabulary map serves only to name the tokens that start so
+const CHAMELEON_IMAGE_TOKEN: &str = "IMGIMG";
+
 fn build_chameleon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     let mut config = fields.rms_json();
     config.insert("hidden_act".into(), json!("silu"));
-    config.insert(
-        "qk_norm".into(),
-        json!(metadata.has_tensor_marker(".attn_q_norm.weight")),
-    );
-    config.insert("swin_norm".into(), json!(false));
+    let swin_norm = metadata.optional_bool("swin_norm")?.unwrap_or(false);
+    config.insert("swin_norm".into(), json!(swin_norm));
+    let tokens = match metadata.metadata.get("tokenizer.ggml.tokens") {
+        Some(GgufValue::Array(tokens)) => tokens.as_slice(),
+        _ => &[],
+    };
+    let image_tokens = (0u32..)
+        .zip(tokens)
+        .filter_map(|(id, token)| match token {
+            GgufValue::String(name) if name.starts_with(CHAMELEON_IMAGE_TOKEN) => {
+                Some((name.clone(), json!(id)))
+            }
+            _ => None,
+        })
+        .collect();
+    config.insert("vocabulary_map".into(), JsonValue::Object(image_tokens));
     Ok(JsonValue::Object(config))
 }
 
@@ -4992,6 +5006,10 @@ fn build_inkling2_loop(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue
 
 fn build_deepseek(metadata: &MetadataView<'_>, is_v3: bool) -> SynthesisResult<JsonValue> {
     let mut config = deepseek_core_json(metadata, false)?;
+    // a dense model with latent attention
+    if metadata.optional_usize("expert_count")?.unwrap_or(0) == 0 {
+        return Ok(JsonValue::Object(config));
+    }
     let gating = metadata.expert_gating()?.unwrap_or(ExpertGating::Softmax);
     let group_count = metadata.optional_usize("expert_group_count")?.unwrap_or(1);
     let has_router_bias = metadata.has_tensor_marker(".exp_probs_b");

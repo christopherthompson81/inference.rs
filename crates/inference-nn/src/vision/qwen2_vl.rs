@@ -1,14 +1,118 @@
-use std::sync::Arc;
+//! Qwen2-VL's tower and merger, and the size its processor gives an image.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+
+use std::{ops::RangeInclusive, sync::Arc};
 
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::{D, Result, Tensor};
 
-use crate::vision::qwen_vl::{
-    MlpKind, NormKind, PatchEmbed, PatchMerger, TowerShape, VisionBlock, VisionRotaryEmbedding,
-    block_diagonal_mask, item_cu_seqlens, tower_residual_tensors,
+use crate::{
+    layers::Activation,
+    serde_default_fn,
+    vision::qwen_vl::{
+        MlpKind, NormKind, PatchEmbed, PatchMerger, TowerShape, VisionBlock, VisionRotaryEmbedding,
+        block_diagonal_mask, item_cu_seqlens, tower_residual_tensors,
+    },
 };
 
-use super::config::VisionConfig;
+// the longest side ratio a published processor takes
+const MAX_ASPECT_RATIO: f64 = 200.0;
+
+serde_default_fn!(usize, default_depth, 32);
+serde_default_fn!(usize, default_embed_dim, 1280);
+serde_default_fn!(usize, default_hidden_size, 3584);
+serde_default_fn!(Activation, default_hidden_act, Activation::QuickGelu);
+serde_default_fn!(f64, default_mlp_ratio, 4.0);
+serde_default_fn!(usize, default_num_heads, 16);
+serde_default_fn!(usize, default_in_channels, 3);
+serde_default_fn!(usize, default_patch_size, 14);
+serde_default_fn!(usize, default_spatial_merge_size, 2);
+serde_default_fn!(usize, default_temporal_patch_size, 2);
+
+#[derive(Debug, Clone, inference_json::FromJson)]
+pub struct VisionConfig {
+    #[serde(default = "default_depth")]
+    pub depth: usize,
+    #[serde(default = "default_embed_dim")]
+    pub embed_dim: usize,
+    #[serde(default = "default_hidden_size")]
+    pub hidden_size: usize,
+    #[serde(default = "default_hidden_act")]
+    pub hidden_act: Activation,
+    #[serde(default = "default_mlp_ratio")]
+    pub mlp_ratio: f64,
+    #[serde(default = "default_num_heads")]
+    pub num_heads: usize,
+    #[serde(default = "default_in_channels", alias = "in_chans")]
+    pub in_channels: usize,
+    #[serde(default = "default_patch_size")]
+    pub patch_size: usize,
+    #[serde(default = "default_spatial_merge_size")]
+    pub spatial_merge_size: usize,
+    #[serde(default = "default_temporal_patch_size")]
+    pub temporal_patch_size: usize,
+}
+
+impl VisionConfig {
+    pub fn intermediate_size(&self) -> usize {
+        (self.embed_dim as f64 * self.mlp_ratio).round() as usize
+    }
+
+    /// Weights of the tower and its merger.
+    pub fn weight_elems(&self) -> usize {
+        let (embed, ff) = (self.embed_dim, self.intermediate_size());
+        let patch = self.in_channels * self.temporal_patch_size * self.patch_size.pow(2) * embed;
+        let attention = 4 * (embed + 1) * embed;
+        let mlp = (embed + 1) * ff + (ff + 1) * embed;
+        let norms = 4 * embed;
+        let merged = embed * self.spatial_merge_size.pow(2);
+        let merger = 2 * embed + (merged + 1) * (merged + self.hidden_size);
+        patch + self.depth * (attention + mlp + norms) + merger
+    }
+}
+
+/// HF's Qwen-VL `smart_resize`: the closest multiple of `factor` on each side within the pixel budget, with the sides
+/// rounded by `round`.
+pub fn smart_resize(
+    (height, width): (usize, usize),
+    factor: usize,
+    pixels: RangeInclusive<usize>,
+    round: fn(f64) -> f64,
+) -> Result<(usize, usize)> {
+    if height < factor || width < factor {
+        inference_tensor::bail!(
+            "height:{height} or width:{width} must be larger than factor:{factor}"
+        );
+    }
+    let ratio = height.max(width) as f64 / height.min(width) as f64;
+    if ratio > MAX_ASPECT_RATIO {
+        inference_tensor::bail!(
+            "absolute aspect ratio must be smaller than {MAX_ASPECT_RATIO}, got {ratio:.2}"
+        );
+    }
+    let (min_pixels, max_pixels) = (*pixels.start(), *pixels.end());
+    let sides = |scale: f64, round: fn(f64) -> f64| {
+        let side = |side: usize| round(side as f64 * scale / factor as f64) as usize * factor;
+        (side(height), side(width))
+    };
+    let (h, w) = sides(1.0, round);
+    if h * w > max_pixels {
+        let beta = ((height * width) as f64 / max_pixels as f64).sqrt();
+        let side = |side: usize| (side as f64 / beta / factor as f64).floor() as usize * factor;
+        return Ok((side(height), side(width)));
+    }
+    if h * w < min_pixels {
+        return Ok(sides(
+            (min_pixels as f64 / (height * width) as f64).sqrt(),
+            f64::ceil,
+        ));
+    }
+    Ok((h, w))
+}
 
 pub struct Qwen2VLVisionModel {
     blocks: Vec<VisionBlock>,
@@ -33,7 +137,7 @@ impl Qwen2VLVisionModel {
             spatial_merge_size: cfg.spatial_merge_size,
         };
         let mlp = MlpKind::Plain {
-            hidden_dim: (cfg.embed_dim as f64 * cfg.mlp_ratio) as usize,
+            hidden_dim: cfg.intermediate_size(),
             act: cfg.hidden_act,
         };
         let blocks = (0..cfg.depth)
@@ -91,7 +195,16 @@ mod tests {
     use inference_tensor::{DType, Device};
 
     use super::*;
-    use crate::layers::Activation;
+
+    #[test]
+    fn a_side_halfway_between_two_multiples_goes_where_the_caller_rounds() -> Result<()> {
+        let resized = |round| smart_resize((70, 140), 28, 0..=1_000_000, round);
+        assert_eq!(resized(f64::round)?, (84, 140));
+        assert_eq!(resized(f64::round_ties_even)?, (56, 140));
+        assert!(smart_resize((20, 140), 28, 0..=1_000_000, f64::round).is_err());
+        assert!(smart_resize((28, 5601), 28, 0..=1_000_000, f64::round).is_err());
+        Ok(())
+    }
 
     #[test]
     fn residual_tensors_cover_the_complete_vision_checkpoint() -> Result<()> {

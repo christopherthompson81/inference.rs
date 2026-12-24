@@ -1353,6 +1353,9 @@ fn log_softmax(logits: &[f32]) -> Vec<f32> {
     logits.iter().map(|l| l - log_sum).collect()
 }
 
+// the engine's exponentials end near here, so that a token that cannot come is given about this or less
+const LOWEST_LOGPROB: f32 = -80.;
+
 /// Compares every prompt position's logits, then every vocabulary entry's log-probability at each cached greedy decode
 /// step; returns the two largest differences.
 pub(crate) async fn assert_matches_reference_logits(
@@ -1409,7 +1412,8 @@ pub(crate) async fn assert_matches_reference_logits(
             .iter()
             .map(|entry| {
                 let id = entry["token_id"].as_u64().unwrap_or_default() as usize;
-                (entry["logprob"].as_f64().unwrap_or(f64::NAN) as f32 - wanted[id]).abs()
+                let logprob = entry["logprob"].as_f64().unwrap_or(f64::NAN) as f32;
+                (logprob.max(LOWEST_LOGPROB) - wanted[id].max(LOWEST_LOGPROB)).abs()
             })
             .fold(0f32, f32::max);
         anyhow::ensure!(

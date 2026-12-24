@@ -1,167 +1,168 @@
-//! Youtu-VL (`YoutuVLForConditionalGeneration` / `YoutuForCausalLM`).
-//!
-//! Dense DeepSeek-V2 MLA text decoder paired with a SigLIP2-style vision encoder
-//! (supporting an irregular `fullatt_block_indexes` list) and 2x2 spatial-merge projector.
-
-use std::any::Any;
-use std::sync::Arc;
+//! Youtu-VL (`YoutuVLForConditionalGeneration`): a windowed SigLIP2 tower and Qwen2-VL's merger in front of a dense
+//! decoder with DeepSeek's latent attention.
 
 use inference_quant::ShardedVarBuilder;
-use inference_tensor::{DType, Device, Module, Result, Tensor, nn::Linear};
+use inference_tensor::{Result, Tensor};
 
 use crate::{
-    amoe::AnyMoeBaseModelMixin,
-    attention::AttentionMask,
-    deepseek::{DeepSeekConfig, DeepSeekVersion},
-    deepseek_family::{FamilyModel, MlaAttention, new_family_model},
-    kv_cache::EitherCache,
-    layers::{Activation, linear},
-    model::{
-        BlockDiffusionMixin, IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata,
-        NormalModel,
+    deepseek_family::{
+        FamilyConfig, FamilyModel, MlaAttention, MlaConfig, MoeOrMlp, mla_softmax_scale,
+        new_family_model,
     },
-    paged_attention::{AttentionImplementation, ModelConfigLike, ModelConfigMetadata},
+    layers::Activation,
+    media_inputs::image_prompt::PromptImage,
+    model::NormalLoadingMetadata,
+    paged_attention::AttentionImplementation,
     serde_default_fn,
-    speculative::SpeculativeTargetMixin,
+    utils::unvarbuilder::UnVarBuilder,
+    vision::{
+        image_text::{ImageTextModel, ImageTextNames, ImageTower},
+        qwen_vl::{NormKind, PatchMerger},
+    },
 };
 
-serde_default_fn!(usize, default_spatial_merge_size, 2);
-serde_default_fn!(u32, default_image_token_id, 128_005);
+pub mod inputs_processor;
+mod vision;
 
-#[derive(Debug, Clone, inference_json::FromJson)]
-pub struct YoutuVisionConfig {
-    pub hidden_size: usize,
-    #[serde(default = "default_spatial_merge_size")]
-    pub spatial_merge_size: usize,
-    #[serde(default)]
-    pub fullatt_block_indexes: Vec<usize>,
-}
+use vision::YoutuVisionModel;
+pub use vision::{MERGE, YoutuVisionConfig};
+
+pub const MODEL: &str = "Youtu-VL";
+pub(crate) const TEXT: &str = "model";
+pub(crate) const LM_HEAD: &str = "lm_head";
+const TOWER: &str = "siglip2.vision_model";
+const MERGER: &str = "merger";
+
+serde_default_fn!(Activation, default_hidden_act, Activation::Silu);
+serde_default_fn!(bool, default_rope_interleave, true);
 
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct YoutuVlConfig {
-    #[serde(flatten)]
-    pub text_config: DeepSeekConfig,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub max_position_embeddings: usize,
+    pub rms_norm_eps: f64,
+    pub rope_theta: f32,
+    /// Whether rotated values sit side by side, the one layout the shared attention computes.
+    #[serde(default = "default_rope_interleave")]
+    pub rope_interleave: bool,
+    #[serde(default = "default_hidden_act")]
+    pub hidden_act: Activation,
+    #[serde(default)]
+    pub attention_bias: bool,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+    pub q_lora_rank: Option<usize>,
+    pub kv_lora_rank: usize,
+    pub qk_nope_head_dim: usize,
+    pub qk_rope_head_dim: usize,
+    pub v_head_dim: usize,
+    pub image_token_id: u32,
     pub vision_config: YoutuVisionConfig,
-    #[serde(default = "default_image_token_id")]
-    pub image_token_index: u32,
 }
 
-struct YoutuProjector {
-    fc1: Linear,
-    fc2: Linear,
-}
-
-impl YoutuProjector {
-    fn new(
-        vision_hidden: usize,
-        merge_size: usize,
-        text_hidden: usize,
-        vb: ShardedVarBuilder,
-    ) -> Result<Self> {
-        let in_dim = vision_hidden * merge_size * merge_size;
-        Ok(Self {
-            fc1: linear(in_dim, text_hidden, vb.pp("mlp").pp(0))?,
-            fc2: linear(text_hidden, text_hidden, vb.pp("mlp").pp(2))?,
-        })
-    }
-
-    fn forward(&self, merged_features: &Tensor) -> Result<Tensor> {
-        let h = Activation::Gelu.forward(&self.fc1.forward(merged_features)?)?;
-        self.fc2.forward(&h)
-    }
-}
-
-pub struct YoutuVlModel {
-    text: FamilyModel<MlaAttention>,
-    projector: YoutuProjector,
-    device: Device,
-    _fullatt_block_indexes: Vec<usize>,
-    _image_token_index: u32,
-}
-
-impl YoutuVlModel {
-    pub fn new(
-        cfg: &YoutuVlConfig,
-        vb: ShardedVarBuilder,
-        is_gptx: bool,
-        normal_loading_metadata: NormalLoadingMetadata,
-        attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
-        let device = normal_loading_metadata.real_device.clone();
-        let projector = YoutuProjector::new(
-            cfg.vision_config.hidden_size,
-            cfg.vision_config.spatial_merge_size,
-            cfg.text_config.hidden_size,
-            vb.pp("visual").pp("merger"),
-        )?;
-        let family_cfg = cfg.text_config.family(DeepSeekVersion::V2);
-        let text = new_family_model::<MlaAttention>(
-            &family_cfg,
-            vb.clone(),
-            is_gptx,
-            normal_loading_metadata,
-            attention_mechanism,
-        )?;
-        Ok(Self {
-            text,
-            projector,
-            device,
-            _fullatt_block_indexes: cfg.vision_config.fullatt_block_indexes.clone(),
-            _image_token_index: cfg.image_token_index,
-        })
-    }
-
-    pub fn project_features(&self, merged_features: &Tensor) -> Result<Tensor> {
-        let _ = AttentionMask::None;
-        self.projector
-            .forward(&merged_features.to_dtype(DType::F32)?)
+impl YoutuVlConfig {
+    fn family(&self) -> FamilyConfig<MlaConfig> {
+        FamilyConfig {
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            mtp_layers: 0,
+            num_attention_heads: self.num_attention_heads,
+            max_position_embeddings: self.max_position_embeddings,
+            rms_norm_eps: self.rms_norm_eps,
+            tie_word_embeddings: self.tie_word_embeddings,
+            hidden_act: self.hidden_act,
+            quantization_config: None,
+            moe: None,
+            attn: MlaConfig {
+                q_lora_rank: self.q_lora_rank,
+                kv_lora_rank: self.kv_lora_rank,
+                qk_nope_head_dim: self.qk_nope_head_dim,
+                qk_rope_head_dim: self.qk_rope_head_dim,
+                v_head_dim: self.v_head_dim,
+                attention_bias: self.attention_bias,
+                softmax_scale: mla_softmax_scale(
+                    self.qk_nope_head_dim + self.qk_rope_head_dim,
+                    None,
+                ),
+                rope_theta: self.rope_theta,
+                rope_scaling: None,
+                qk_norm_eps: None,
+                dsa: None,
+                dsa_full_layers: Vec::new(),
+                output_gate: false,
+                attention_temperature: None,
+                label: MODEL,
+            },
+        }
     }
 }
 
-impl IsqModel for YoutuVlModel {
+struct YoutuTower {
+    encoder: YoutuVisionModel,
+    merger: PatchMerger,
+}
+
+impl ImageTower for YoutuTower {
+    fn encode(&self, image: &PromptImage) -> Result<Tensor> {
+        let patches = image
+            .pixels
+            .to_device(self.encoder.device())?
+            .to_dtype(self.encoder.dtype())?;
+        self.merger
+            .forward(&self.encoder.forward(&patches, image.grid)?)
+    }
+
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        self.text.residual_tensors()
+        let uvb = UnVarBuilder::new();
+        uvb.pp(TOWER).extend(self.encoder.residual_tensors());
+        uvb.pp(MERGER).extend(self.merger.residual_tensors());
+        uvb.to_safetensors()
     }
 }
 
-impl AnyMoeBaseModelMixin for YoutuVlModel {}
-
-impl SpeculativeTargetMixin for YoutuVlModel {}
-
-impl BlockDiffusionMixin for YoutuVlModel {}
-
-impl MultimodalModel for YoutuVlModel {
-    fn forward(
-        &self,
-        input_ids: &Tensor,
-        _pixel_values: Option<Tensor>,
-        _model_specific_args: Box<dyn Any>,
-        ctx: &mut ModelForwardContext<'_>,
-    ) -> Result<Tensor> {
-        self.text.forward(input_ids, ctx)
+pub fn load(
+    cfg: &YoutuVlConfig,
+    vb: ShardedVarBuilder,
+    is_gptx: bool,
+    normal_loading_metadata: NormalLoadingMetadata,
+    attention_mechanism: AttentionImplementation,
+) -> Result<ImageTextModel<MlaAttention, MoeOrMlp>> {
+    if !cfg.rope_interleave {
+        inference_tensor::bail!(
+            "{MODEL} weights without interleaved rotary pairs are not supported"
+        );
     }
-
-    fn device(&self) -> &Device {
-        &self.device
-    }
-
-    fn cache(&self) -> &EitherCache {
-        self.text.cache()
-    }
-
-    fn max_seq_len(&self) -> usize {
-        self.text.max_seq_len()
-    }
-
-    fn config(&self) -> &ModelConfigMetadata {
-        self.text.config()
-    }
-
-    fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn Any> {
-        Box::new(())
-    }
-
-    fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
-        self.text.model_config()
-    }
+    let tower_vb = vb
+        .clone()
+        .without_lora_registry()
+        .set_device(normal_loading_metadata.real_device.clone());
+    let tower = YoutuTower {
+        encoder: YoutuVisionModel::new(&cfg.vision_config, &tower_vb.pp(TOWER))?,
+        merger: PatchMerger::new(
+            NormKind::Rms,
+            cfg.hidden_size,
+            cfg.vision_config.hidden_size,
+            MERGE,
+            tower_vb.pp(MERGER),
+        )?,
+    };
+    let text: FamilyModel<MlaAttention> = new_family_model(
+        &cfg.family(),
+        vb,
+        is_gptx,
+        normal_loading_metadata,
+        attention_mechanism,
+    )?;
+    let names = ImageTextNames {
+        model: MODEL,
+        text: TEXT,
+        image_token: cfg.image_token_id,
+    };
+    Ok(ImageTextModel::new(names, Box::new(tower), text))
 }

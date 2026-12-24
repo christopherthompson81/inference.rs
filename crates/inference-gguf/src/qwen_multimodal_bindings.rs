@@ -721,7 +721,7 @@ fn build_qwen_multimodal_bindings_from_inventory(
         }
     } else if family == QwenMultimodalFamily::Qwen25Omni {
         if inventory.contains("v.patch_embd.weight") {
-            bind_qwen2_vision(inventory, family, &mut bindings)?;
+            bind_qwen2_vision(inventory, family, family.vision_prefix(), &mut bindings)?;
         }
         if inventory.contains("a.conv1d.1.weight") {
             bind_qwen2_5_omni_audio(inventory, &mut bindings)?;
@@ -729,7 +729,7 @@ fn build_qwen_multimodal_bindings_from_inventory(
     } else if family.uses_qwen3_vision() {
         bind_qwen3_vision_at(inventory, "model.visual", deepstack_layers, &mut bindings)?;
     } else {
-        bind_qwen2_vision(inventory, family, &mut bindings)?;
+        bind_qwen2_vision(inventory, family, family.vision_prefix(), &mut bindings)?;
     }
     Ok(bindings)
 }
@@ -1025,12 +1025,22 @@ fn bind_gdn(
     Ok(())
 }
 
+/// Qwen2-VL's tower and merger under `prefix`, for a model that puts another text model behind them.
+pub(super) fn bind_qwen2_vl_tower(
+    archive: &GgufArchive,
+    prefix: &str,
+    bindings: &mut GgufBindingMap,
+) -> Result<()> {
+    let inventory = TensorInventory::from_archive(archive);
+    bind_qwen2_vision(&inventory, QwenMultimodalFamily::Qwen2Vl, prefix, bindings)
+}
+
 fn bind_qwen2_vision(
     inventory: &TensorInventory,
     family: QwenMultimodalFamily,
+    prefix: &str,
     bindings: &mut GgufBindingMap,
 ) -> Result<()> {
-    let prefix = family.vision_prefix();
     bind_patch_embedding(inventory, prefix, bindings)?;
     for layer in inventory.layer_indices("v.blk.") {
         let native = format!("{prefix}.blocks.{layer}");

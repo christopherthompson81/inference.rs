@@ -9,6 +9,7 @@ use crate::{
     kv_cache::KvCache,
     layers::masker::PastKvLenCache,
     paged_attention::{PagedAttentionInputMetadata, block_hash::MultimodalAttentionPolicy},
+    vision::token_experts::TokenExperts,
 };
 
 // rows of one sequence the head writes on the device at once when all of them do not fit (a 248K vocabulary: 64 MB of
@@ -263,6 +264,7 @@ pub struct ModelForwardContext<'a> {
     positions: ForwardPositions<'a>,
     rope_positions: HashMap<(DeviceLocation, usize), Tensor>,
     rope_tables: Option<RopeTables>,
+    token_experts: Option<TokenExperts>,
     context_lens: &'a [(usize, usize)],
     position_ids: &'a [usize],
     flash_params: &'a FlashParams,
@@ -287,6 +289,7 @@ impl<'a> ModelForwardContext<'a> {
             positions: ForwardPositions::Text { seqlen_offsets },
             rope_positions: HashMap::new(),
             rope_tables: None,
+            token_experts: None,
             context_lens,
             position_ids,
             flash_params,
@@ -310,6 +313,7 @@ impl<'a> ModelForwardContext<'a> {
             positions: ForwardPositions::Text { seqlen_offsets },
             rope_positions: HashMap::new(),
             rope_tables: None,
+            token_experts: None,
             context_lens,
             position_ids,
             flash_params,
@@ -367,6 +371,15 @@ impl<'a> ModelForwardContext<'a> {
             entry.insert((cos.to_device(device)?, sin.to_device(device)?));
         }
         Ok(&tables.on_device[&device.location()])
+    }
+
+    /// Which of the step's tokens each layer's vision weights take.
+    pub fn set_token_experts(&mut self, experts: Option<TokenExperts>) {
+        self.token_experts = experts;
+    }
+
+    pub fn token_experts(&self) -> Option<&TokenExperts> {
+        self.token_experts.as_ref()
     }
 
     pub fn require_full_prefill_queries(&mut self) {

@@ -225,7 +225,7 @@ fn rotate_half(xs: &Tensor) -> Result<Tensor> {
 }
 
 /// `freqs` is `(seq_len, head_dim)`.
-fn apply_rotary_pos_emb_vision(xs: &Tensor, freqs: &Tensor) -> Result<Tensor> {
+pub fn apply_rotary_pos_emb_vision(xs: &Tensor, freqs: &Tensor) -> Result<Tensor> {
     let cos = freqs.cos()?.unsqueeze(D::Minus2)?.to_dtype(xs.dtype())?;
     let sin = freqs.sin()?.unsqueeze(D::Minus2)?.to_dtype(xs.dtype())?;
 
@@ -431,7 +431,7 @@ impl PatchMerger {
             .squeeze(0)
     }
 
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         uvb.pp("ln_q").add(&self.ln_q);
         uvb.pp("mlp").pp(0).add(&self.mlp0);

@@ -19,11 +19,12 @@ use crate::{
     kv_cache::{EitherCache, KvCache, NormalCache, NormalCacheType},
     layers::{
         Activation, CausalMasker, F32RmsNorm, FusedGateUpMlp, Gemma3RopeScalingConfig,
-        Gemma3RopeSpec, Gemma3RotaryEmbedding, GemmaRmsNorm, Llama3RopeConfig, Llama3RopeSpec,
-        Llama3RotaryEmbedding, Mlp, PhiRopeConfig, PhiRotaryEmbedding, PlainMlp,
-        Qwen2VLRotaryEmbedding, Qwen3VLRotaryEmbedding, RmsNorm, RotaryEmbedding, XIelu,
-        YarnRopeConfig, embedding, embedding_with_legacy_tied_uqff, layer_norm,
-        masker::CausalMaskConfig, masker::PastKvLenCache,
+        Gemma3RopeSpec, Gemma3RotaryEmbedding, GemmaRmsNorm, GetFloatInfo, Llama3RopeConfig,
+        Llama3RopeSpec, Llama3RotaryEmbedding, Mlp, PhiRopeConfig, PhiRotaryEmbedding, PlainMlp,
+        Qwen2VLRotaryEmbedding, Qwen3VLRotaryEmbedding, RmsNorm, RopeSection, RotaryEmbedding,
+        SectionedRotaryEmbedding, XIelu, YarnRopeConfig, embedding,
+        embedding_with_legacy_tied_uqff, layer_norm, masker::CausalMaskConfig,
+        masker::PastKvLenCache,
     },
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
     moe::ExpertProjNames,
@@ -31,6 +32,7 @@ use crate::{
         AttentionImplementation, KvCacheLayout, ModelConfigMetadata, PagedAttention,
     },
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
+    vision::token_experts::TokenExperts,
 };
 
 mod alibi;
@@ -118,6 +120,8 @@ pub enum RopeKind {
         /// Optional pairing override for chunked M-RoPE; defaults to `is_gptx`.
         is_gpt_neox: Option<bool>,
     },
+    /// A plane of positions and a base for each section of a head (SenseNova U1); the model sets the tables.
+    Sectioned(Vec<RopeSection>),
 }
 
 impl Default for RopeKind {
@@ -138,6 +142,8 @@ pub enum NormKind {
     F32Rms,
     /// A LayerNorm with no weight or bias (OLMo 1).
     LayerNoAffine,
+    /// A LayerNorm of each head with that head's own weight and bias, for q and k alone (Chameleon).
+    LayerPerHead,
 }
 
 /// A layer's norm names; a sandwich adds post norms (Gemma 2, GLM4), no `pre_ffn` makes it parallel (Phi-2).
@@ -225,6 +231,11 @@ pub enum QkNorm {
         q: &'static str,
         k: &'static str,
     },
+    /// A norm of its own for each half of a head, before RoPE (SenseNova U1).
+    HalvesBeforeRope {
+        q: [&'static str; 2],
+        k: [&'static str; 2],
+    },
     /// One norm over the whole q and k projections, before the head split (OLMo 2, OLMoE).
     FullWidth {
         q: &'static str,
@@ -238,11 +249,13 @@ impl QkNorm {
         k: "k_norm",
     };
 
-    fn names(self) -> (&'static str, &'static str) {
+    /// The names of q's norms and of k's.
+    fn names(self) -> (Vec<&'static str>, Vec<&'static str>) {
         match self {
             Self::BeforeRope { q, k } | Self::AfterRope { q, k } | Self::FullWidth { q, k } => {
-                (q, k)
+                (vec![q], vec![k])
             }
+            Self::HalvesBeforeRope { q, k } => (q.to_vec(), k.to_vec()),
         }
     }
 }
@@ -367,6 +380,8 @@ pub struct DecoderSpec {
     pub embed_scale: Option<f64>,
     /// Multiplies the output logits.
     pub logit_scale: Option<f64>,
+    /// Tokens the model is trained on and never writes: their logits become the lowest there is (Chameleon's images).
+    pub muted_tokens: Vec<u32>,
     pub mlp: MlpKind,
     /// Each layer's learned activation, for the ungated MLP in place of `hidden_act`; empty for none.
     pub xielu: Vec<XIelu>,
@@ -443,6 +458,10 @@ impl DecoderSpec {
                     is_gpt_neox.unwrap_or(is_gptx),
                 )?)
             });
+        }
+        if let RopeKind::Sectioned(sections) = kind {
+            let rope = SectionedRotaryEmbedding::new(sections, device)?;
+            return Ok(LayerRope::Sectioned(rope));
         }
         if let RopeKind::Phi(cfg) = kind {
             let factor = |name| {
@@ -532,7 +551,9 @@ impl DecoderSpec {
                 };
                 Ok(Gemma3RotaryEmbedding::new(is_gptx, dtype, spec, device)?.into_inner())
             }
-            RopeKind::Phi(_) | RopeKind::MRope { .. } => unreachable!("built by `rope`"),
+            RopeKind::Phi(_) | RopeKind::MRope { .. } | RopeKind::Sectioned(_) => {
+                unreachable!("built by `rope`")
+            }
         }
     }
 
@@ -565,6 +586,7 @@ pub enum LayerRope {
     Phi(PhiRotaryEmbedding),
     MRope(Qwen2VLRotaryEmbedding),
     InterleavedMRope(Qwen3VLRotaryEmbedding),
+    Sectioned(SectionedRotaryEmbedding),
 }
 
 impl LayerRope {
@@ -577,6 +599,7 @@ impl LayerRope {
         match self {
             Self::MRope(rope) => Some(rope.compute_cos_sin(position_ids, dtype)),
             Self::InterleavedMRope(rope) => Some(rope.compute_cos_sin(position_ids, dtype)),
+            Self::Sectioned(rope) => Some(rope.compute_cos_sin(position_ids, dtype)),
             Self::Plain(_) | Self::Phi(_) => None,
         }
     }
@@ -591,6 +614,12 @@ impl LayerRope {
         let applied = match self {
             Self::MRope(rope) => rope.forward(tables, &mut q, &mut k),
             Self::InterleavedMRope(rope) => rope.forward(tables, &mut q, &mut k),
+            Self::Sectioned(rope) => {
+                return Some(
+                    rope.forward(tables, &q)
+                        .and_then(|q| Ok((q, rope.forward(tables, &k)?))),
+                );
+            }
             Self::Plain(_) | Self::Phi(_) => return None,
         };
         Some(applied.map(|()| (q, k)))
@@ -606,7 +635,7 @@ impl LayerRope {
         match self {
             Self::Plain(rope) => rope.forward(q, k, positions),
             Self::Phi(rope) => rope.forward(q, k, positions, position_ids),
-            Self::MRope(_) | Self::InterleavedMRope(_) => {
+            Self::MRope(_) | Self::InterleavedMRope(_) | Self::Sectioned(_) => {
                 unreachable!("M-RoPE reads the forward's tables")
             }
         }
@@ -695,6 +724,11 @@ pub trait LayerAttention: Send + Sync {
         Self::CUDA_DECODE_GRAPHS
     }
 
+    /// The (cos, sin) for a step's planes of positions, where the layer rotates by more than a count.
+    fn rope_tables(&self, _planes: &Tensor, _dtype: DType) -> Option<Result<(Tensor, Tensor)>> {
+        None
+    }
+
     /// The tensors ISQ leaves alone, under `self_attn`.
     fn add_residual(&self, uvb: &UnVarBuilder);
 
@@ -708,6 +742,11 @@ pub trait LayerFfn: Send + Sync {
     const AMOE: bool = false;
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor>;
+
+    /// [`LayerFfn::forward`] of a step some of whose tokens go through a layer's vision weights.
+    fn forward_routed(&self, xs: &Tensor, _experts: Option<&TokenExperts>) -> Result<Tensor> {
+        self.forward(xs)
+    }
 
     /// The feed-forward's name in the layer.
     fn name(&self) -> &'static str {
@@ -1045,13 +1084,36 @@ impl AttentionBlock {
                     QkNorm::FullWidth { .. } => (spec.num_heads * head_dim, spec.num_kv_heads * head_dim),
                     _ => (head_dim, head_dim),
                 };
-                let norm = |name, width| {
-                    Norm::new(
-                        spec.qk_norm_kind.unwrap_or(spec.norm),
-                        width,
-                        spec.rms_norm_eps,
-                        mapper.set_device(layer_idx, vb.pp(name), false),
-                    )
+                let kind = spec.qk_norm_kind.unwrap_or(spec.norm);
+                if kind == NormKind::LayerPerHead {
+                    if world_size > 1 {
+                        inference_tensor::bail!(
+                            "q/k norms with weights for each head do not split across tensor-parallel ranks"
+                        );
+                    }
+                    let norm = |names: &[&str], heads: usize| {
+                        let vb = mapper.set_device(layer_idx, vb.pp(names[0]), false);
+                        Norm::per_head(heads, head_dim, spec.rms_norm_eps, vb)
+                    };
+                    return Ok((placement, norm(&q, spec.num_heads)?, norm(&k, spec.num_kv_heads)?));
+                }
+                let norm = |names: Vec<&str>, width: usize| -> Result<Norm> {
+                    let width = width / names.len();
+                    let mut norms = names
+                        .into_iter()
+                        .map(|name| {
+                            Norm::new(
+                                kind,
+                                width,
+                                spec.rms_norm_eps,
+                                mapper.set_device(layer_idx, vb.pp(name), false),
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(match norms.len() {
+                        1 => norms.remove(0),
+                        _ => Norm::Split(norms),
+                    })
                 };
                 Ok((placement, norm(q, q_width)?, norm(k, k_width)?))
             })
@@ -1246,9 +1308,13 @@ impl AttentionBlock {
         let Some(rope) = &self.rotary_emb else {
             // a NoPE layer still norms each head (EXAONE 4's global layers)
             let (q, k) = match &self.qk_norm {
-                Some((QkNorm::BeforeRope { .. } | QkNorm::AfterRope { .. }, q_norm, k_norm)) => {
-                    (q_norm.forward(&q)?, k_norm.forward(&k)?)
-                }
+                Some((
+                    QkNorm::BeforeRope { .. }
+                    | QkNorm::HalvesBeforeRope { .. }
+                    | QkNorm::AfterRope { .. },
+                    q_norm,
+                    k_norm,
+                )) => (q_norm.forward(&q)?, k_norm.forward(&k)?),
                 Some((QkNorm::FullWidth { .. }, ..)) | None => (q, k),
             };
             let Some(scale) = self.no_rope_scale else {
@@ -1260,7 +1326,18 @@ impl AttentionBlock {
             return Ok((scale.apply(&q, positions)?, k));
         };
         match (&**rope, &self.qk_norm) {
-            (LayerRope::MRope(_) | LayerRope::InterleavedMRope(_), None) => {
+            (
+                LayerRope::Sectioned(_),
+                Some((QkNorm::BeforeRope { .. } | QkNorm::HalvesBeforeRope { .. }, q_norm, k_norm)),
+            ) => {
+                let (q, k) = (q_norm.forward(&q)?, k_norm.forward(&k)?);
+                let tables = ctx.rope_tables(q.device())?;
+                return rope.apply_mrope(tables, q, k).expect("a sectioned layer");
+            }
+            (
+                LayerRope::MRope(_) | LayerRope::InterleavedMRope(_) | LayerRope::Sectioned(_),
+                None,
+            ) => {
                 let tables = ctx.rope_tables(q.device())?;
                 return rope.apply_mrope(tables, q, k).expect("an M-RoPE layer");
             }
@@ -1276,7 +1353,10 @@ impl AttentionBlock {
                 let tables = ctx.rope_tables(q.device())?;
                 return rope.forward_qk_norm(tables, &q, &k, q_weight, k_weight, q_eps, k_eps);
             }
-            (LayerRope::MRope(_) | LayerRope::InterleavedMRope(_), Some(_)) => {
+            (
+                LayerRope::MRope(_) | LayerRope::InterleavedMRope(_) | LayerRope::Sectioned(_),
+                Some(_),
+            ) => {
                 inference_tensor::bail!(
                     "M-RoPE takes q/k norm only fused before interleaved M-RoPE"
                 )
@@ -1285,15 +1365,13 @@ impl AttentionBlock {
         }
         let position_ids = match **rope {
             LayerRope::Phi(_) => ctx.position_ids_vec(),
-            LayerRope::Plain(_) | LayerRope::MRope(_) | LayerRope::InterleavedMRope(_) => {
-                Vec::new()
-            }
+            _ => Vec::new(),
         };
         let positions = ctx
             .text_positions(q.device(), q.dim(2)?)?
             .ok_or_else(|| inference_tensor::Error::msg("missing RoPE positions"))?;
         let (q, k) = match &self.qk_norm {
-            Some((QkNorm::BeforeRope { .. }, q_norm, k_norm)) => {
+            Some((QkNorm::BeforeRope { .. } | QkNorm::HalvesBeforeRope { .. }, q_norm, k_norm)) => {
                 match (&**rope, q_norm.rms_params(), k_norm.rms_params()) {
                     (LayerRope::Plain(rope), Some((q_weight, q_eps)), Some((k_weight, k_eps))) => {
                         rope.forward_qk_norm(&q, &k, q_weight, k_weight, q_eps, k_eps, positions)?
@@ -1332,8 +1410,16 @@ impl AttentionBlock {
     fn qk_norm_residual(&self, uvb: &UnVarBuilder) {
         if let Some((placement, q_norm, k_norm)) = &self.qk_norm {
             let (q, k) = placement.names();
-            q_norm.add_residual(&uvb.pp(q));
-            k_norm.add_residual(&uvb.pp(k));
+            for (names, norm) in [(q, q_norm), (k, k_norm)] {
+                match norm {
+                    Norm::Split(norms) => {
+                        for (name, norm) in names.into_iter().zip(norms) {
+                            norm.add_residual(&uvb.pp(name));
+                        }
+                    }
+                    norm => norm.add_residual(&uvb.pp(names[0])),
+                }
+            }
         }
     }
 }
@@ -1364,8 +1450,16 @@ impl LayerAttention for AttentionBlock {
     fn cuda_decode_graphs(&self) -> bool {
         !matches!(
             self.rotary_emb.as_deref(),
-            Some(LayerRope::Phi(_) | LayerRope::MRope(_) | LayerRope::InterleavedMRope(_))
+            Some(
+                LayerRope::Phi(_)
+                    | LayerRope::MRope(_)
+                    | LayerRope::InterleavedMRope(_)
+                    | LayerRope::Sectioned(_)
+            )
         )
+    }
+    fn rope_tables(&self, planes: &Tensor, dtype: DType) -> Option<Result<(Tensor, Tensor)>> {
+        self.rotary_emb.as_deref()?.mrope_cos_sin(planes, dtype)
     }
     fn add_residual(&self, uvb: &UnVarBuilder) {
         self.qk_norm_residual(uvb);
@@ -1400,6 +1494,14 @@ pub enum Norm {
     F32Rms(F32RmsNorm),
     /// No stored weights: unit scale, zero shift.
     Bare(LayerNorm),
+    /// Equal parts of the features, each with its own norm.
+    Split(Vec<Self>),
+    PerHead {
+        bare: LayerNorm,
+        // `(heads, 1, head_dim)`
+        weight: Tensor,
+        bias: Tensor,
+    },
 }
 
 impl Norm {
@@ -1414,15 +1516,46 @@ impl Norm {
                 Tensor::zeros(size, vb.dtype(), vb.device())?,
                 eps,
             )),
+            NormKind::LayerPerHead => {
+                inference_tensor::bail!("only q and k have heads to norm apart")
+            }
+        })
+    }
+
+    /// Over `(batch, heads, tokens, head_dim)`.
+    fn per_head(heads: usize, head_dim: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
+        Ok(Self::PerHead {
+            weight: vb.get((heads, head_dim), "weight")?.unsqueeze(1)?,
+            bias: vb.get((heads, head_dim), "bias")?.unsqueeze(1)?,
+            bare: LayerNorm::new(
+                Tensor::ones(head_dim, vb.dtype(), vb.device())?,
+                Tensor::zeros(head_dim, vb.dtype(), vb.device())?,
+                eps,
+            ),
         })
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
+            Self::PerHead { bare, weight, bias } => bare
+                .forward(&xs.contiguous()?)?
+                .broadcast_mul(weight)?
+                .broadcast_add(bias),
             Self::Rms(norm) => norm.forward(xs),
             Self::Gemma(norm) => norm.forward(xs),
             Self::Layer(norm) | Self::Bare(norm) => norm.forward(xs),
             Self::F32Rms(norm) => norm.forward(xs),
+            Self::Split(norms) => {
+                let width = xs.dim(D::Minus1)? / norms.len();
+                let parts = norms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, norm)| {
+                        norm.forward(&xs.narrow(D::Minus1, i * width, width)?.contiguous()?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Tensor::cat(&parts, D::Minus1)
+            }
         }
     }
 
@@ -1432,7 +1565,9 @@ impl Norm {
             Self::Rms(norm) => norm.forward_residual(x, residual),
             Self::Gemma(norm) => norm.forward_residual(x, residual),
             Self::F32Rms(norm) => norm.forward_residual(x, residual),
-            Self::Layer(_) | Self::Bare(_) => self.forward(x)? + residual,
+            Self::Layer(_) | Self::Bare(_) | Self::Split(_) | Self::PerHead { .. } => {
+                self.forward(x)? + residual
+            }
         }
     }
 
@@ -1441,7 +1576,11 @@ impl Norm {
         match self {
             Self::Rms(norm) => norm.forward_add_rms_norm(x, residual),
             Self::Gemma(norm) => norm.forward_add_rms_norm(x, residual),
-            Self::F32Rms(_) | Self::Layer(_) | Self::Bare(_) => {
+            Self::F32Rms(_)
+            | Self::Layer(_)
+            | Self::Bare(_)
+            | Self::Split(_)
+            | Self::PerHead { .. } => {
                 let xs = (x + residual)?;
                 let normed = self.forward(&xs)?;
                 Ok((xs, normed))
@@ -1482,6 +1621,12 @@ impl Norm {
             Self::Layer(norm) => uvb.add(norm),
             Self::F32Rms(norm) => uvb.add(norm),
             Self::Bare(_) => {}
+            Self::Split(_) => unreachable!("each part goes under its own name"),
+            Self::PerHead { weight, bias, .. } => {
+                for (name, tensor) in [("weight", weight), ("bias", bias)] {
+                    uvb.add_tensor(name, tensor.squeeze(1).expect("one row a head"));
+                }
+            }
         }
     }
 
@@ -1490,7 +1635,11 @@ impl Norm {
         match self {
             Self::Rms(norm) => Some((norm.weight(), norm.eps())),
             Self::Gemma(norm) => Some((norm.weight(), norm.eps())),
-            Self::Layer(_) | Self::F32Rms(_) | Self::Bare(_) => None,
+            Self::Layer(_)
+            | Self::F32Rms(_)
+            | Self::Bare(_)
+            | Self::Split(_)
+            | Self::PerHead { .. } => None,
         }
     }
 }
@@ -1624,17 +1773,17 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
             if let Some((post_attn, post_ffn)) = &self.norms.post {
                 // post-norm: each sublayer's output is normed before its residual add
                 let xs = post_attn.forward_residual(&xs, residual)?;
-                let mlp_out = self.mlp.forward(&xs)?;
+                let mlp_out = self.mlp.forward_routed(&xs, ctx.token_experts())?;
                 return post_ffn.forward_residual(&mlp_out, &xs);
             }
-            return (xs + self.mlp.forward(&normed)?)? + residual;
+            return (xs + self.mlp.forward_routed(&normed, ctx.token_experts())?)? + residual;
         };
         let Some((post_attn, post_ffn)) = &self.norms.post else {
             let (residual, normed) = pre_ffn.forward_add(&xs, residual)?;
-            return residual + self.mlp.forward(&normed)?;
+            return residual + self.mlp.forward_routed(&normed, ctx.token_experts())?;
         };
         let (xs, mlp_in) = post_attn.forward_residual_then_norm(&xs, residual, pre_ffn)?;
-        let mlp_out = self.mlp.forward(&mlp_in)?;
+        let mlp_out = self.mlp.forward_routed(&mlp_in, ctx.token_experts())?;
         post_ffn.forward_residual(&mlp_out, &xs)
     }
 }
@@ -2138,6 +2287,7 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     option_head: Option<crate::option_head::OptionHead>,
     final_logit_softcap: Option<f32>,
     logit_scale: Option<f64>,
+    muted: Option<MutedTokens>,
     mlp: MlpKind,
     cache: EitherCache,
     max_seq_len: usize,
@@ -2237,8 +2387,44 @@ impl CausalLm {
             cfg,
         )?;
         model.logit_scale = spec.logit_scale;
+        model.muted = MutedTokens::new(&spec.muted_tokens, spec.vocab_size, &model.stack.device)?;
         model.mtp = mtp.map(|head| Box::new(head) as Box<dyn mtp::BuiltinMtpHead>);
         Ok(model)
+    }
+}
+
+/// Tokens whose logits are always the lowest finite value, so that their scores stay numbers.
+struct MutedTokens {
+    // `(vocab)`, one at a muted token
+    muted: Tensor,
+    kept: Tensor,
+}
+
+impl MutedTokens {
+    fn new(tokens: &[u32], vocab_size: usize, device: &Device) -> Result<Option<Self>> {
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let mut muted = vec![0f32; vocab_size];
+        for &token in tokens {
+            match muted.get_mut(token as usize) {
+                Some(muted) => *muted = 1.,
+                None => {
+                    inference_tensor::bail!("token {token} is past a vocabulary of {vocab_size}")
+                }
+            }
+        }
+        let muted = Tensor::from_vec(muted, vocab_size, device)?;
+        let kept = (1. - &muted)?;
+        Ok(Some(Self { muted, kept }))
+    }
+
+    fn apply(&self, logits: &Tensor) -> Result<Tensor> {
+        let dtype = logits.dtype();
+        let lowest = (self.muted.to_dtype(dtype)? * dtype.finfo()?.min)?;
+        logits
+            .broadcast_mul(&self.kept.to_dtype(dtype)?)?
+            .broadcast_add(&lowest)
     }
 }
 
@@ -2322,6 +2508,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             option_head: None,
             final_logit_softcap: shape.final_logit_softcap,
             logit_scale: None,
+            muted: None,
             mlp: shape.mlp,
             cache: EitherCache::Normal(NormalCache::from_types(cache_types)),
             max_seq_len: max_position_embeddings,
@@ -2537,8 +2724,12 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             Some(scale) => (logits * scale)?,
             None => logits,
         };
-        match self.final_logit_softcap {
-            Some(cap) => inference_quant::softcap(&logits, cap)?.to_dtype(logits.dtype()),
+        let logits = match self.final_logit_softcap {
+            Some(cap) => inference_quant::softcap(&logits, cap)?.to_dtype(logits.dtype())?,
+            None => logits,
+        };
+        match &self.muted {
+            Some(muted) => muted.apply(&logits),
             None => Ok(logits),
         }
     }
@@ -2854,6 +3045,43 @@ mod tests {
         for (got, want) in scaled.to_vec1::<f32>()?.into_iter().zip(expected) {
             assert!((got - want).abs() < 1e-6, "{got} != {want}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn muted_logits_stay_finite_in_every_dtype() -> Result<()> {
+        let muted = MutedTokens::new(&[1], 2, &Device::Cpu)?.expect("one muted token");
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let logits = Tensor::new(&[[-20f32, -60.]], &Device::Cpu)?.to_dtype(dtype)?;
+            let out = muted.apply(&logits)?.to_dtype(DType::F32)?;
+            let out = out.flatten_all()?.to_vec1::<f32>()?;
+            assert!(
+                out[0] == -20. && out[1] < -6e4 && out[1].is_finite(),
+                "{out:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_head_is_normed_with_its_own_weights() -> Result<()> {
+        let device = Device::Cpu;
+        let tensors = HashMap::from([
+            (
+                "weight".to_string(),
+                Tensor::new(&[[1f32, 1.], [2., 3.]], &device)?,
+            ),
+            (
+                "bias".to_string(),
+                Tensor::new(&[[0f32, 0.], [10., 20.]], &device)?,
+            ),
+        ]);
+        let vb = inference_quant::ShardedSafeTensors::wrap(tensors, DType::F32, device.clone());
+        let norm = Norm::per_head(2, 2, 0., vb)?;
+        // two heads of one token, normed to (-1, 1) and (1, -1)
+        let xs = Tensor::new(&[[[[1f32, 3.]], [[8., 4.]]]], &device)?;
+        let out = norm.forward(&xs)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(out, [-1., 1., 12., 17.]);
         Ok(())
     }
 

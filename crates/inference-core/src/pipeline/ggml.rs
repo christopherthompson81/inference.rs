@@ -217,6 +217,7 @@ impl Loader for GGMLLoader {
             super::loading::LoaderTemplates {
                 default: None,
                 for_encoder: &|_| None,
+                overrides_checkpoint: false,
             },
         );
 
