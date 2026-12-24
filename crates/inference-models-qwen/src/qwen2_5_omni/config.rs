@@ -93,17 +93,14 @@ pub struct ThinkerConfig {
     pub audio_config: AudioConfig,
     pub vision_config: VisionConfig,
     pub text_config: TextConfig,
+    #[serde(alias = "audio_token_index")]
     pub audio_token_id: u32,
+    #[serde(alias = "image_token_index")]
     pub image_token_id: u32,
+    #[serde(alias = "video_token_index")]
     pub video_token_id: u32,
-    #[serde(default)]
-    pub audio_start_token_id: Option<u32>,
-    #[serde(default)]
-    pub audio_end_token_id: Option<u32>,
-    #[serde(default)]
-    pub vision_start_token_id: Option<u32>,
-    #[serde(default)]
-    pub vision_end_token_id: Option<u32>,
+    pub audio_start_token_id: u32,
+    pub audio_end_token_id: u32,
     #[serde(default = "default_seconds_per_chunk")]
     pub seconds_per_chunk: f64,
     #[serde(default = "default_position_id_per_seconds")]

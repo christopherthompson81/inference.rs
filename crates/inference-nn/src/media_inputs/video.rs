@@ -1,4 +1,5 @@
 use image::DynamicImage;
+use inference_audio::AudioInput;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -63,6 +64,8 @@ pub struct VideoInput {
     /// Indices of the frames that were sampled from the original video.
     /// Length must equal `frames.len()`.
     pub sampled_indices: Vec<usize>,
+    /// The video's own sound, for a model that hears it along with the frames.
+    pub audio: Option<AudioInput>,
 }
 
 impl std::fmt::Debug for VideoInput {
@@ -93,6 +96,7 @@ impl VideoInput {
             fps,
             total_num_frames: *sampled_indices.last().unwrap_or(&0) + 1,
             sampled_indices,
+            audio: None,
         }
     }
 
@@ -197,6 +201,7 @@ mod tests {
             fps: 24.0,
             total_num_frames: 2880,
             sampled_indices: vec![0, 720, 1440, 2160],
+            audio: None,
         };
         let ts = vi.timestamp_strings();
         assert_eq!(ts, vec!["00:00", "00:30", "01:00", "01:30"]);

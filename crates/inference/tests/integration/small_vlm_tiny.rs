@@ -7,8 +7,8 @@ use std::path::Path;
 
 use image::{DynamicImage, Rgb, RgbImage};
 use inference::{
-    GgufModelBuilder, Model, ModelDType, MultimodalMessages, MultimodalModelBuilder,
-    PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole,
+    AudioInput, GgufModelBuilder, MessageMedia, Model, ModelDType, MultimodalMessages,
+    MultimodalModelBuilder, PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole,
 };
 use inference_models_deepseek::{
     mistral4::MistralSmall4Config,
@@ -41,6 +41,7 @@ use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_nn::media_inputs::{
     image_prompt::{ImagePrompt, PromptToken},
     preprocessor_config::PreProcessorConfig,
+    video::VideoInput,
 };
 
 #[path = "../support/traces.rs"]
@@ -53,6 +54,8 @@ const NO_PROCESSOR: &str = "{}";
 const GGUF: &str = "model.gguf";
 const MMPROJ: &str = "mmproj.gguf";
 const GGUF_EXTENSION: &str = "gguf";
+const SAMPLE_RATE: u32 = 16_000;
+const VIDEO_FPS: f64 = 2.0;
 const CPU_TOL: f32 = 5e-3;
 const CUDA_TOL: f32 = 6e-2;
 // a mistake the script tried must move some logit by this much
@@ -65,8 +68,21 @@ const UQFF_TOL: f32 = 1e-3;
 #[derive(serde::Deserialize)]
 struct Turn {
     role: String,
+    #[serde(default)]
     images: Vec<usize>,
+    /// an omni model's: each one's kind and which of its kind, images first, videos last
+    #[serde(default)]
+    media: Vec<(String, usize)>,
     text: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Footage {
+    /// width and height
+    size: (u32, u32),
+    frames: u32,
+    /// the clip that sounds along
+    sound: Option<usize>,
 }
 
 #[derive(serde::Deserialize)]
@@ -90,6 +106,11 @@ struct Golden {
     /// width and height
     images: Vec<(u32, u32)>,
     pixels: Vec<Pixels>,
+    /// samples and pitch
+    #[serde(default)]
+    clips: Vec<(u32, u32)>,
+    #[serde(default)]
+    videos: Vec<Footage>,
     chats: Vec<Chat>,
     /// what the converted pair answers, where its conversion leaves something out
     gguf_chats: Option<Vec<Chat>>,
@@ -107,6 +128,33 @@ fn picture((width, height): (u32, u32)) -> DynamicImage {
         };
         Rgb([7 * x + 3 * y, checks, x * x + 5 * y].map(|value| (value % 256) as u8))
     }))
+}
+
+/// `sound` of the script.
+fn sound((samples, pitch): (u32, u32)) -> AudioInput {
+    let sample = |i: f64| {
+        let turns = (220.0 + 0.01 * f64::from(pitch + 1) * i) * i / f64::from(SAMPLE_RATE);
+        (0.3 * (2.0 * std::f64::consts::PI * turns).sin()) as f32
+    };
+    AudioInput {
+        samples: (0..samples).map(|i| sample(f64::from(i))).collect(),
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+    }
+}
+
+/// `footage` of the script.
+fn footage(golden: &Golden, video: &Footage) -> VideoInput {
+    let whole = picture(video.size).into_rgb8();
+    let (width, height) = video.size;
+    let frames = (0..video.frames).map(|i| {
+        let moved = |x, y| *whole.get_pixel((x + width - 9 * i % width) % width, y);
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, moved))
+    });
+    VideoInput {
+        audio: video.sound.map(|clip| sound(golden.clips[clip])),
+        ..VideoInput::from_frames(frames.collect(), VIDEO_FPS, None)
+    }
 }
 
 fn copied(fixture: &Path, gguf: bool) -> anyhow::Result<tempfile::TempDir> {
@@ -129,6 +177,27 @@ fn request(golden: &Golden, chat: &Chat) -> RequestBuilder {
                 _ => TextMessageRole::User,
             };
             let images = turn.images.iter().map(|&i| picture(golden.images[i]));
+            if !turn.media.is_empty() {
+                let of = |kind: &str| {
+                    let mine = turn.media.iter().filter(move |(other, _)| other == kind);
+                    mine.map(|&(_, i)| i).collect::<Vec<_>>()
+                };
+                let media = MessageMedia {
+                    images: of("image")
+                        .iter()
+                        .map(|&i| picture(golden.images[i]))
+                        .collect(),
+                    audios: of("audio")
+                        .iter()
+                        .map(|&i| sound(golden.clips[i]))
+                        .collect(),
+                    videos: of("video")
+                        .iter()
+                        .map(|&i| footage(golden, &golden.videos[i]))
+                        .collect(),
+                };
+                return messages.add_multimodal_message(role, &turn.text, media);
+            }
             match turn.images.is_empty() {
                 true => messages.add_message(role, &turn.text),
                 false => messages.add_image_message(role, &turn.text, images.collect()),
@@ -276,22 +345,31 @@ fn check_images(prompt: &dyn ImagePrompt, fixture: &Path, golden: &Golden) -> an
     Ok(())
 }
 
+fn golden(fixture: &Path) -> anyhow::Result<Golden> {
+    let golden = std::fs::read_to_string(fixture.join(GOLDEN))?;
+    Ok(serde_json::from_str(&golden)?)
+}
+
 async fn answers_as_published(name: &str, prompt: &dyn ImagePrompt) -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURES).join(name);
+    check_images(prompt, &fixture, &golden(&fixture)?)?;
+    chats_as_published(&fixture).await
+}
+
+async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
     // the default f16 cache rounds by more than CPU_TOL
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let fixture = Path::new(FIXTURES).join(name);
-    let golden: Golden = serde_json::from_str(&std::fs::read_to_string(fixture.join(GOLDEN))?)?;
+    let golden = golden(fixture)?;
     for (mistake, by) in &golden.wrong {
         anyhow::ensure!(*by > VISIBLE, "the fixture hides {mistake}: {by}");
     }
-    check_images(prompt, &fixture, &golden)?;
 
     let golden = &golden;
     let has_cuda = cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok();
     let has_gguf = fixture.join(GGUF).exists();
     let mut failures = Vec::new();
     for gguf in [false, true].into_iter().filter(|gguf| !gguf || has_gguf) {
-        let checkpoint = copied(&fixture, gguf)?;
+        let checkpoint = copied(fixture, gguf)?;
         let chats = match &golden.gguf_chats {
             Some(chats) if gguf => chats,
             _ => &golden.chats,
@@ -329,7 +407,7 @@ async fn answers_as_published(name: &str, prompt: &dyn ImagePrompt) -> anyhow::R
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
 
     // the UQFF an ISQ load writes reloads, its residual tensors under the names the model reads, and decodes alike
-    let checkpoint = copied(&fixture, false)?;
+    let checkpoint = copied(fixture, false)?;
     let builder = |dir: &Path| {
         MultimodalModelBuilder::new(dir.to_string_lossy())
             .with_dtype(ModelDType::F32)
@@ -495,4 +573,14 @@ async fn hunyuan_vl_answers_as_published() -> anyhow::Result<()> {
     text["rope_theta"] = text["rope_scaling"]["rope_theta"].clone();
     let config = HunyuanVlConfig::read(&config.to_string())?;
     answers_as_published(name, &HunyuanImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn qwen2_5_omni_answers_as_transformers() -> anyhow::Result<()> {
+    chats_as_published(&Path::new(FIXTURES).join("qwen2_5_omni")).await
+}
+
+#[tokio::test]
+async fn qwen3_omni_answers_as_transformers() -> anyhow::Result<()> {
+    chats_as_published(&Path::new(FIXTURES).join("qwen3_omni")).await
 }

@@ -100,6 +100,10 @@ pub trait MultimodalPromptPrefixer: Send + Sync {
     fn prefix_video(&self, _video_indexes: Vec<usize>, prompt: &str) -> String {
         prompt.to_string()
     }
+    /// Whether the model hears a video's own sound along with its frames.
+    fn hears_video(&self) -> bool {
+        false
+    }
 }
 
 /// The media of one message by their indexes in the conversation.

@@ -19,7 +19,7 @@
 use anyhow::{Context, Result, bail};
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, Limits};
-use inference_core::{VideoFrameSampling, VideoInput, sample_frame_indices};
+use inference_core::{AudioInput, VideoFrameSampling, VideoInput, sample_frame_indices};
 use std::io::Cursor;
 use std::path::Path;
 use tokio::fs;
@@ -28,6 +28,9 @@ use crate::media_source::{LoadedMedia, Media, MediaAttachments, SERVER_VIDEO_FRA
 
 /// Default frames-per-second assumed when metadata is unavailable (e.g. GIF).
 const DEFAULT_FPS: f64 = 24.0;
+
+// what the models that hear a video take
+const SOUND_SAMPLE_RATE: u32 = 16_000;
 
 // every GIF frame is materialized as a full RGBA canvas before sampling
 const MAX_GIF_DIMENSION: u32 = 8192;
@@ -46,10 +49,11 @@ See https://github.com/christopherthompson81/inference.rs/blob/master/docs/src/c
 /// into sampled frames.
 ///
 /// GIF files are decoded with the `image` crate. All other formats require
-/// FFmpeg.
+/// FFmpeg. With `sound`, the video's own is decoded too, and a video without any is an error.
 pub async fn parse_video_url(
     source: &str,
     sampling: Option<VideoFrameSampling>,
+    sound: bool,
     attachments: &MediaAttachments,
 ) -> Result<VideoInput> {
     if let Some(Media::Video(video)) = attachments.attached(source, "video")? {
@@ -57,9 +61,12 @@ pub async fn parse_video_url(
     }
     let media = attachments.load(source, "video").await?;
     if is_gif_source(source, &media) {
+        if sound {
+            bail!("a GIF has no sound to use");
+        }
         decode_gif_frames(&media.bytes, sampling)
     } else {
-        decode_video_ffmpeg(&media.bytes, sampling, source).await
+        decode_video_ffmpeg(&media.bytes, sampling, sound, source).await
     }
 }
 
@@ -131,6 +138,7 @@ fn decode_gif_frames(bytes: &[u8], sampling: Option<VideoFrameSampling>) -> Resu
         fps,
         total_num_frames: total,
         sampled_indices: indices,
+        audio: None,
     })
 }
 
@@ -142,6 +150,7 @@ fn decode_gif_frames(bytes: &[u8], sampling: Option<VideoFrameSampling>) -> Resu
 async fn decode_video_ffmpeg(
     bytes: &[u8],
     sampling: Option<VideoFrameSampling>,
+    sound: bool,
     source_hint: &str,
 ) -> Result<VideoInput> {
     // Check ffmpeg availability
@@ -276,6 +285,11 @@ async fn decode_video_ffmpeg(
         frames.push(img);
     }
 
+    let audio = match sound {
+        true => Some(decode_sound(&input_path).await),
+        false => None,
+    };
+
     // Cleanup temp files
     let _ = fs::remove_file(&input_path).await;
     let _ = fs::remove_dir_all(&out_dir).await;
@@ -305,6 +319,31 @@ async fn decode_video_ffmpeg(
         fps,
         total_num_frames,
         sampled_indices: actual_indices,
+        audio: audio
+            .transpose()
+            .with_context(|| format!("no sound to use in '{source_hint}'"))?,
+    })
+}
+
+async fn decode_sound(path: &Path) -> Result<AudioInput> {
+    let output = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-ac", "1", "-ar"])
+        .arg(SOUND_SAMPLE_RATE.to_string())
+        .args(["-f", "f32le", "pipe:1"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .context("Failed to run ffmpeg")?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let (samples, _) = output.stdout.as_chunks::<{ size_of::<f32>() }>();
+    Ok(AudioInput {
+        samples: samples.iter().copied().map(f32::from_le_bytes).collect(),
+        sample_rate: SOUND_SAMPLE_RATE,
+        channels: 1,
     })
 }
 
@@ -415,7 +454,7 @@ mod tests {
     async fn a_video_path_needs_a_fetcher() {
         let none = MediaAttachments::default();
         assert!(
-            parse_video_url("resources/rust-logo-32x32.png", None, &none)
+            parse_video_url("resources/rust-logo-32x32.png", None, false, &none)
                 .await
                 .is_err()
         );

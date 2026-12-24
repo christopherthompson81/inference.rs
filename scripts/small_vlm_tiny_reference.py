@@ -75,6 +75,18 @@ def picture(width, height):
     return Image.fromarray(np.stack(planes, axis=-1).astype(np.uint8))
 
 
+def footage(size, frames):
+    """`footage` of the test: a picture that moves."""
+    whole = np.array(picture(*size))
+    return np.stack([np.roll(whole, 9 * i, axis=1) for i in range(frames)])
+
+
+def sound(samples, pitch):
+    """`sound` of the test: a tone that rises."""
+    i = np.arange(samples, dtype=np.float64)
+    return (0.3 * np.sin(2 * np.pi * (220 + 0.01 * (pitch + 1) * i) * i / 16000)).astype(np.float32)
+
+
 @contextmanager
 def patched(target, name, value):
     kept = getattr(target, name)
@@ -206,6 +218,11 @@ class SmallVlm:
     # whether a chat takes more than one
     TWO_IMAGES = True
     IMAGES = IMAGES
+    # samples and pitch
+    CLIPS = []
+    VIDEOS = []
+    # whether the test compares the images' pixels apart from the answers
+    PIXELS = True
     # parts of the names of published tensors the fixture leaves out
     ABSENT = ()
     # and parts of those the published class leaves unread
@@ -281,6 +298,10 @@ class SmallVlm:
     def edit_tokenizer_config(self, **fields):
         path = self.out / "tokenizer_config.json"
         path.write_text(json.dumps(json.loads(path.read_text()) | fields))
+
+    def described(self, turns):
+        """A chat as the test reads it."""
+        return [{"role": role, "images": shown, "text": text} for role, shown, text in turns]
 
     def messages(self, turns, images):
         # a turn without images is sent as a string, as clients do
@@ -3180,9 +3201,525 @@ class HunyuanVl(SmallVlm):
         }
 
 
+class Omni(SmallVlm):
+    """What the thinkers of the two Qwen omni models share."""
+
+    # the speaking half of the published checkpoints
+    UNREAD = ("talker.", "token2wav.", "code2wav.")
+    PATCH, WIDTH, TOWER_HEADS, TOWER_FF = 14, 32, 2, 48
+    MELS, AUDIO_WIDTH, AUDIO_LAYERS = 128, 32, 2
+    MAX_PIXELS = 12845056
+    CLIPS = [(11200, 0), (35400, 1), (35400, 2)]
+    # an odd number of frames, then sound that outlasts the first two seconds
+    VIDEOS = [{"size": (120, 90), "frames": 5, "sound": None}, {"size": (100, 130), "frames": 6, "sound": 1}]
+    # a message's images come first and its videos last
+    CHATS = [
+        [("user", [], "Hello there")],
+        [("user", [("image", 0), ("audio", 0)], "What is here?")],
+        [("user", [("audio", 1)], "Say it again."), ("assistant", [], "Two lines"),
+         ("user", [("image", 1)], "And in this one?")],
+        [("user", [("image", 0), ("audio", 0), ("video", 0)], LONG)],
+        [("user", [("video", 1)], LONG)],
+        [("user", [("video", 1)], "Who speaks?"), ("assistant", [], "Both"), ("user", [("audio", 2)], "And here?")],
+    ]
+    PIXELS = False
+
+    def audio_config(self, **fields):
+        return {"activation_dropout": 0.0, "activation_function": "gelu", "attention_dropout": 0.0,
+                "d_model": self.AUDIO_WIDTH, "dropout": 0.0, "encoder_attention_heads": 2, "encoder_ffn_dim": 48,
+                "encoder_layerdrop": 0.0, "encoder_layers": self.AUDIO_LAYERS, "max_source_positions": 1500,
+                "num_hidden_layers": self.AUDIO_LAYERS, "num_mel_bins": self.MELS, "output_dim": HIDDEN,
+                "scale_embedding": False} | fields
+
+    def text_config(self, **fields):
+        return {"attention_dropout": 0.0, "hidden_act": "silu", "hidden_size": HIDDEN, "num_attention_heads": HEADS,
+                "num_key_value_heads": KV_HEADS, "rms_norm_eps": 1e-06, "rope_theta": 1000000,
+                "tie_word_embeddings": False, "use_cache": True, "use_sliding_window": False, "vocab_size": VOCAB} | fields
+
+    def audio_layers(self, tower, k_bias):
+        width, t = self.AUDIO_WIDTH, {}
+        for layer in range(self.AUDIO_LAYERS):
+            p = f"{tower}.layers.{layer}"
+            t |= layer_norm(f"{p}.self_attn_layer_norm", width) | layer_norm(f"{p}.final_layer_norm", width)
+            for name in ["q_proj", "k_proj", "v_proj", "out_proj"]:
+                t |= linear_weights(f"{p}.self_attn.{name}", width, width, std=0.3)
+            t |= linear_weights(f"{p}.fc1", 48, width, std=0.3) | linear_weights(f"{p}.fc2", width, 48, std=0.3)
+            if not k_bias:
+                del t[f"{p}.self_attn.k_proj.bias"]
+        return t | layer_norm(f"{tower}.ln_post", width)
+
+    def head(self):
+        head = {"thinker.lm_head.weight": rand(VOCAB, HIDDEN, std=0.3)}
+        # a media token in an answer would have no input
+        for name in self.MEDIA:
+            head["thinker.lm_head.weight"][self.token(name)] = 0
+        return head
+
+    def write_processor(self, mean, std):
+        (self.out / "preprocessor_config.json").write_text(json.dumps({
+            "dither": 0.0, "feature_extractor_type": "WhisperFeatureExtractor", "feature_size": self.MELS,
+            "hop_length": 160, "image_mean": mean, "image_processor_type": "Qwen2VLImageProcessor", "image_std": std,
+            "max_pixels": self.MAX_PIXELS, "merge_size": 2, "min_pixels": 3136, "n_fft": 400, "n_samples": 4800000,
+            "nb_max_frames": 30000, "padding_side": "right", "padding_value": 0.0, "patch_size": self.PATCH,
+            "processor_class": self.PROCESSOR, "return_attention_mask": True, "sampling_rate": 16000,
+            "temporal_patch_size": 2} | self.FEATURES, indent=1) + "\n")
+        (self.out / "chat_template.json").write_text(json.dumps({"chat_template": self.TEMPLATE}) + "\n")
+        names = dict(zip(["image_token", "audio_token", "video_token", "vision_bos_token", "vision_eos_token",
+                          "audio_bos_token", "audio_eos_token"], self.MEDIA))
+        self.edit_tokenizer_config(bos_token=None, eos_token="<|im_end|>", pad_token="<|endoftext|>",
+                                   tokenizer_class="Qwen2Tokenizer", extra_special_tokens=names,
+                                   processor_class=self.PROCESSOR)
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer, Qwen2VLVideoProcessor, WhisperFeatureExtractor
+        from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
+
+        self.modeling = importlib.import_module(f"transformers.models.{self.MODULE}.modeling_{self.MODULE}")
+        processing = importlib.import_module(f"transformers.models.{self.MODULE}.processing_{self.MODULE}")
+        self.load_model(getattr(self.modeling, self.THINKER), dtype, device, **kwargs)
+        settings = self.read("preprocessor_config.json")
+        pick = lambda *names: {name: settings[name] for name in names if name in settings}
+        frames = pick("image_mean", "image_std", "merge_size", "patch_size", "temporal_patch_size")
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        videos = Qwen2VLVideoProcessor(**frames)
+
+        def pillow(_, image, size, **kwargs):
+            whole = [Image.fromarray(frame.permute(1, 2, 0).byte().numpy()) for frame in image.flatten(0, 1)]
+            resized = [frame.resize((size.width, size.height), Image.Resampling.BICUBIC) for frame in whole]
+            stacked = torch.stack([torch.from_numpy(np.array(frame)).permute(2, 0, 1) for frame in resized])
+            return stacked.unflatten(0, image.shape[:2])
+
+        type(videos).__mro__[1].resize = pillow
+        self.processor = getattr(processing, self.PROCESSOR)(
+            Qwen2VLImageProcessorPil(**frames, **pick("min_pixels", "max_pixels")), videos,
+            WhisperFeatureExtractor(**pick("feature_size", "hop_length", "n_fft", "sampling_rate", "dither",
+                                           "padding_value", "return_attention_mask", "chunk_length")),
+            self.tokenizer, chat_template=self.TEMPLATE)
+        self.image_token = self.token(self.MEDIA[0])
+
+    def described(self, turns):
+        return [{"role": role, "media": shown, "text": text} for role, shown, text in turns]
+
+    def clip(self, i):
+        return sound(*self.CLIPS[i])
+
+    def video(self, i):
+        """Its frames, and its sound if it is heard."""
+        video = self.VIDEOS[i]
+        return footage(video["size"], video["frames"]), None if video["sound"] is None else self.clip(video["sound"])
+
+    def messages(self, turns, images):
+        parts = lambda shown, text: [{"type": kind} for kind, _ in shown] + [{"type": "text", "text": text}]
+        return [{"role": role, "content": parts(shown, text) if shown else text} for role, shown, text in turns]
+
+    def inputs(self, turns, images):
+        text = self.processor.apply_chat_template(self.messages(turns, images), tokenize=False,
+                                                  add_generation_prompt=True)
+        media = [item for _, shown, _ in turns for item in shown]
+        pictures = [images[i] for kind, i in media if kind == "image"]
+        videos = [self.video(i) for kind, i in media if kind == "video"]
+        heard = [self.clip(i) if kind == "audio" else self.video(i)[1] for kind, i in media if kind != "image"]
+        audio = [clip for clip in heard if clip is not None]
+        in_video = any(clip is not None for _, clip in videos)
+        inputs = self.processor(text=[text], images=pictures or None, audio=audio or None, return_tensors="pt",
+                                videos=[frames for frames, _ in videos] or None,
+                                use_audio_in_video=in_video)
+        return dict(inputs) | {"use_audio_in_video": in_video}
+
+    @torch.no_grad()
+    def answer(self, inputs, fed=None):
+        prompt = inputs["input_ids"].shape[1]
+
+        class Force(transformers.LogitsProcessor):
+            def __call__(self, ids, scores):
+                if fed is None:
+                    return scores
+                forced = torch.full_like(scores, -torch.inf)
+                forced[:, fed[ids.shape[1] - prompt]] = 0
+                return forced
+
+        self.model.rope_deltas = None
+        out = self.model.generate(**inputs, max_new_tokens=STEPS, min_new_tokens=STEPS, do_sample=False,
+                                  output_logits=True, return_dict_in_generate=True, logits_processor=[Force()])
+        logits = torch.stack([step[0].float() for step in out.logits])
+        return logits.argmax(-1).tolist() if fed is None else fed, logits
+
+    def stops(self):
+        return self.tokenizer.convert_tokens_to_ids(["<|im_end|>", "<|endoftext|>"])
+
+    def generate(self, inputs, steps, top):
+        self.model.rope_deltas = None
+        # the published generation configs name no end of the thinker's turn
+        self.model.generation_config.eos_token_id = self.stops()
+        return super().generate(inputs, steps, top)
+
+    def mistakes(self):
+        def counted(_):
+            def positions(ids, *args, **kwargs):
+                return torch.arange(ids.shape[1]).expand(3, 1, -1), torch.zeros(1, 1, dtype=torch.long)
+            return positions
+
+        def halved(run):
+            half = lambda value: value * 0.5 if torch.is_tensor(value) and value.is_floating_point() else value
+            return lambda *args, **kwargs: run(*map(half, args), **{k: half(v) for k, v in kwargs.items()})
+
+        images = self.processor.image_processor
+        return {
+            "a count for every position": lambda: patched(self.model, "get_rope_index", counted),
+            "half the time between grids": lambda: patched(self.model, "get_rope_index", halved),
+            "adjacent rotary pairs in the text": lambda: patched(self.modeling, "apply_rotary_pos_emb",
+                                                                 lambda _: interleaved_rotary),
+            "a bilinear resize": lambda: patched(images, "resample", lambda _: 2),
+        } | self.model_mistakes()
+
+
+class Qwen25Omni(Omni):
+    # replaced in this order
+    SPECIALS = {"<|begin|>": "<|im_start|>", "<|end|>": "<|im_end|>", "<|pad|>": "<|AUDIO|>",
+                "[gMASK]": "<|audio_bos|>", "<|user|>": "<|audio_eos|>", "<|observation|>": "<|IMAGE|>"}
+    ADDED = ["<|VIDEO|>", "<|vision_bos|>", "<|vision_eos|>"]
+    MEDIA = ["<|IMAGE|>", "<|AUDIO|>", "<|VIDEO|>", "<|vision_bos|>", "<|vision_eos|>", "<|audio_bos|>", "<|audio_eos|>"]
+    GGUF_PRE = "qwen2"
+    UNREAD = (*Omni.UNREAD, "audio_bos_eos_token")
+    TOWER_LAYERS = 3
+    MODULE, THINKER = "qwen2_5_omni", "Qwen2_5OmniThinkerForConditionalGeneration"
+    PROCESSOR = "Qwen2_5OmniProcessor"
+    FEATURES = {"chunk_length": 300}
+    SECTIONS = [2, 3, 3]
+    TEMPLATE = (
+        "{% set audio_count = namespace(value=0) %}{% set image_count = namespace(value=0) %}"
+        "{% set video_count = namespace(value=0) %}{% for message in messages %}"
+        "{% if loop.first and message['role'] != 'system' %}<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+        "{% endif %}<|im_start|>{{ message['role'] }}\n{% if message['content'] is string %}{{ message['content'] }}"
+        "<|im_end|>\n{% else %}{% for content in message['content'] %}"
+        "{% if content['type'] == 'image' or 'image' in content or 'image_url' in content %}"
+        "{% set image_count.value = image_count.value + 1 %}{% if add_vision_id %}Picture {{ image_count.value }}: "
+        "{% endif %}<|vision_bos|><|IMAGE|><|vision_eos|>"
+        "{% elif content['type'] == 'audio' or 'audio' in content or 'audio_url' in content %}"
+        "{% set audio_count.value = audio_count.value + 1 %}{% if add_audio_id %}Audio {{ audio_count.value }}: "
+        "{% endif %}<|audio_bos|><|AUDIO|><|audio_eos|>{% elif content['type'] == 'video' or 'video' in content %}"
+        "{% set video_count.value = video_count.value + 1 %}{% if add_vision_id %}Video {{ video_count.value }}: "
+        "{% endif %}<|vision_bos|><|VIDEO|><|vision_eos|>{% elif 'text' in content %}{{ content['text'] }}{% endif %}"
+        "{% endfor %}<|im_end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+    )
+
+    def config(self):
+        return {
+            "architectures": ["Qwen2_5OmniModel"], "enable_audio_output": True, "enable_talker": True,
+            "model_type": "qwen2_5_omni", "torch_dtype": "bfloat16", "thinker_config": {
+                "architectures": ["Qwen2OmniNaViTThinkerForConditionalGeneration"],
+                "audio_config": self.audio_config(model_type="qwen2_5_omni_audio_encoder", n_window=100),
+                "audio_end_token_id": self.token("<|audio_eos|>"), "audio_start_token_id": self.token("<|audio_bos|>"),
+                "audio_token_index": self.token("<|AUDIO|>"), "bos_token_id": self.token("<|im_start|>"),
+                "eos_token_id": self.token("<|im_end|>"), "ignore_index": -100,
+                "image_token_index": self.token("<|IMAGE|>"), "init_std": 0.02, "model_type": "qwen2_5_omni_thinker",
+                "pad_token_id": self.token("<|endoftext|>"), "position_id_per_seconds": 25, "seconds_per_chunk": 2,
+                "text_config": self.text_config(
+                    init_std=0.02, intermediate_size=FF, max_position_embeddings=32768, max_window_layers=70,
+                    model_type="qwen2_5_omni_text", num_hidden_layers=LAYERS, sliding_window=32768,
+                    rope_scaling={"mrope_section": self.SECTIONS, "rope_type": "default", "type": "default"}),
+                "torch_dtype": "bfloat16", "user_token_id": 84, "video_token_index": self.token("<|VIDEO|>"),
+                "vision_config": {
+                    "depth": self.TOWER_LAYERS, "embed_dim": self.WIDTH, "fullatt_block_indexes": [1],
+                    "hidden_act": "silu", "hidden_size": self.WIDTH, "in_channels": 3, "in_chans": 3, "init_std": 0.02,
+                    "intermediate_size": self.TOWER_FF, "model_type": "qwen2_5_omni_vision_encoder",
+                    "num_heads": self.TOWER_HEADS, "out_hidden_size": HIDDEN, "patch_size": self.PATCH,
+                    "spatial_merge_size": 2, "spatial_patch_size": self.PATCH, "temporal_patch_size": 2,
+                    "tokens_per_second": 25, "window_size": 112,
+                },
+                "vision_end_token_id": self.token("<|vision_eos|>"),
+                "vision_start_token_id": self.token("<|vision_bos|>"),
+            },
+        }
+
+    def weights(self):
+        width, merged, audio, tower = self.WIDTH, 4 * self.WIDTH, "thinker.audio_tower", "thinker.visual"
+        t = decoder_weights("thinker.model") | self.head()
+        for layer in range(LAYERS):
+            for name, heads in {"q": HEADS, "k": KV_HEADS, "v": KV_HEADS}.items():
+                t[f"thinker.model.layers.{layer}.self_attn.{name}_proj.bias"] = rand(heads * HEAD_DIM, std=0.1)
+        sound = self.AUDIO_WIDTH
+        t |= self.audio_layers(audio, k_bias=False) | linear_weights(f"{audio}.proj", HIDDEN, sound, std=0.6)
+        t |= {f"{audio}.audio_bos_eos_token.weight": rand(2, HIDDEN),
+              f"{audio}.conv1.weight": rand(sound, self.MELS, 3, std=0.1), f"{audio}.conv1.bias": rand(sound, std=0.1),
+              f"{audio}.conv2.weight": rand(sound, sound, 3, std=0.3), f"{audio}.conv2.bias": rand(sound, std=0.1),
+              f"{tower}.patch_embed.proj.weight": rand(width, 3, 2, self.PATCH, self.PATCH, std=0.06),
+              f"{tower}.merger.ln_q.weight": norm(width)}
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.blocks.{layer}"
+            for name in ["q", "k", "v", "proj"]:
+                t |= linear_weights(f"{p}.attn.{name}", width, width, std=0.3)
+            t |= linear_weights(f"{p}.mlp.gate_proj", self.TOWER_FF, width, std=0.3)
+            t |= linear_weights(f"{p}.mlp.up_proj", self.TOWER_FF, width, std=0.3)
+            t |= linear_weights(f"{p}.mlp.down_proj", width, self.TOWER_FF, std=0.3)
+            t |= {f"{p}.norm{i}.weight": norm(width) for i in (1, 2)}
+        return t | linear_weights(f"{tower}.merger.mlp.0", merged, merged, std=0.2) \
+            | linear_weights(f"{tower}.merger.mlp.2", HIDDEN, merged, std=0.2)
+
+    def write_processor(self):
+        super().write_processor(CLIP_MEAN, CLIP_STD)
+        (self.out / "generation_config.json").write_text(json.dumps({"_from_model_config": True}) + "\n")
+
+    def model_mistakes(self):
+        tower, extractor = self.model.audio_tower, self.processor.feature_extractor
+        return {
+            "a clip as one chunk": lambda: patched(tower, "n_window", lambda window: 5 * window),
+            "SigLIP's normalization": lambda: patched(self.processor.image_processor, "image_std", lambda _: [0.5] * 3),
+            "a clip mirrored at its end": lambda: patched(
+                extractor, "_torch_extract_fbank_features", self.mirrored),
+        }
+
+    @staticmethod
+    def mirrored(run):
+        """Features of clips cut where their sound ends."""
+        def features(clips, device):
+            whole = np.zeros((len(clips), 128, clips.shape[1] // 160), dtype=np.float32)
+            for i, clip in enumerate(clips):
+                clip = np.trim_zeros(clip, "b")
+                part = run(clip[None], device)[0]
+                whole[i, :, :part.shape[1]] = part
+            return whole
+        return features
+
+
+class Qwen3Omni(Omni):
+    SPECIALS = {"<|begin|>": "<|im_start|>", "<|end|>": "<|im_end|>", "<|pad|>": "<|audio_pad|>",
+                "[gMASK]": "<|audio_start|>", "<|user|>": "<|audio_end|>", "<|observation|>": "<|image_pad|>"}
+    ADDED = ["<|video_pad|>", "<|vision_start|>", "<|vision_end|>"]
+    MEDIA = ["<|image_pad|>", "<|audio_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>", "<|audio_start|>",
+             "<|audio_end|>"]
+    GGUF_PRE = "qwen2"
+    PATCH, TOWER_LAYERS, DEEPSTACK, POSITIONS = 16, 4, [0, 1, 2], 2304
+    MODULE, THINKER = "qwen3_omni_moe", "Qwen3OmniMoeThinkerForConditionalGeneration"
+    PROCESSOR = "Qwen3OmniMoeProcessor"
+    FEATURES = {}
+    # longer than the encoder's attention window
+    CLIPS = [(11200, 0), (134920, 1), (134920, 2)]
+    # a decoder layer more than the tower hands features to
+    TEXT_LAYERS, EXPERTS, EXPERT_FF, CONV = 4, 4, 48, 8
+    SECTIONS = [4, 2, 2]
+    TEMPLATE = r"""{%- if tools %}
+    {{- '<|im_start|>system\n' }}
+    {%- if messages[0].role == 'system' %}
+        {%- if messages[0].content is string %}
+            {{- messages[0].content }}
+        {%- else %}
+            {%- for content in messages[0].content %}
+                {%- if content.type == 'image' or 'image' in content or 'image_url' in content %}
+                    {{- "<|vision_start|><|image_pad|><|vision_end|>" }}
+                {%- elif content.type == 'audio' or 'audio' in content or 'audio_url' in content %}
+                    {{- "<|audio_start|><|audio_pad|><|audio_end|>" }}
+                {%- elif content.type == 'video' or 'video' in content %}
+                    {{- "<|vision_start|><|video_pad|><|vision_end|>" }}
+                {%- elif content.type == 'text' %}
+                    {{- content.text }}
+                {%- endif %}
+            {%- endfor %}
+        {%- endif %}
+    {%- endif %}
+    {{- '\n\n' }}
+    {{- "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>" }}
+    {%- for tool in tools %}
+        {{- "\n" }}
+        {{- tool | tojson }}
+    {%- endfor %}
+    {{- "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n" }}
+{%- else %}
+    {%- if messages[0].role == 'system' %}
+        {%- if messages[0].content is string %}
+            {{- '<|im_start|>system\n' + messages[0].content + '<|im_end|>\n' }}
+        {%- else %}
+            {%- for content in messages[0].content %}
+                {%- if content.type == 'image' or 'image' in content or 'image_url' in content %}
+                    {{- '<|im_start|>system\n' +"<|vision_start|><|image_pad|><|vision_end|>"+ '<|im_end|>\n' }}
+                {%- elif content.type == 'audio' or 'audio' in content or 'audio_url' in content %}
+                    {{- '<|im_start|>system\n' +"<|audio_start|><|audio_pad|><|audio_end|>"+ '<|im_end|>\n' }}
+                {%- elif content.type == 'video' or 'video' in content %}
+                    {{- '<|im_start|>system\n' +"<|vision_start|><|video_pad|><|vision_end|>"+ '<|im_end|>\n' }}
+                {%- elif content.type == 'text' %}
+                    {{- '<|im_start|>system\n' +content.text+ '<|im_end|>\n' }}
+                {%- endif %}
+            {%- endfor %}
+        {%- endif %}
+    {%- endif %}
+{%- endif %}
+{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}
+{%- for message in messages[::-1] %}
+    {%- set index = (messages|length - 1) - loop.index0 %}
+    {%- if ns.multi_step_tool and message.role == "user" and message.content is string and not(message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>')) %}
+        {%- set ns.multi_step_tool = false %}
+        {%- set ns.last_query_index = index %}
+    {%- endif %}
+{%- endfor %}
+{%- for message in messages %}
+    {%- if message.content is string %}
+        {%- set content = message.content %}
+    {%- else %}
+        {%- set content = namespace(text="") %}
+        {%- for mcontent in message.content %}
+            {%- if mcontent.type == 'image' or 'image' in mcontent or 'image_url' in mcontent %}
+                {%- set content.text = content.text~"<|vision_start|><|image_pad|><|vision_end|>" %}
+            {%- elif mcontent.type == 'audio' or 'audio' in mcontent or 'audio_url' in mcontent %}
+                {%- set content.text = content.text~"<|audio_start|><|audio_pad|><|audio_end|>" %}
+            {%- elif mcontent.type == 'video' or 'video' in mcontent %}
+                {%- set content.text = content.text~"<|vision_start|><|video_pad|><|vision_end|>" %}
+            {%- elif mcontent.type == 'text' %}
+                {%- set content.text = content.text~mcontent.text %}
+            {%- endif %}
+        {%- endfor %}
+        {%- set content = content.text %}
+    {%- endif %}
+    {%- if (message.role == "user") or (message.role == "system" and not loop.first) %}
+        {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>' + '\n' }}
+    {%- elif message.role == "assistant" %}
+        {%- set reasoning_content = "" %}
+        {%- if message.reasoning_content is string %}
+            {%- set reasoning_content = message.reasoning_content %}
+        {%- else %}
+            {%- if '</think>' in content %}
+            {%- set reasoning_content = content.split('</think>')[0].rstrip('\n').split('<think>')[-1].lstrip('\n') %}
+            {%- set content = content.split('</think>')[-1].lstrip('\n') %}
+        {%- endif %}
+    {%- endif %}
+    {%- if loop.index0 > ns.last_query_index %}
+        {%- if loop.last or (not loop.last and reasoning_content) %}
+            {{- '<|im_start|>' + message.role + '\n<think>\n' + reasoning_content.strip("\n") + '\n</think>\n\n' + content.lstrip('\n') }}
+        {%- else %}
+            {{- '<|im_start|>' + message.role + '\n' + content }}
+        {%- endif %}
+    {%- else %}
+        {{- '<|im_start|>' + message.role + '\n' + content }}
+    {%- endif %}
+    {%- if message.tool_calls %}
+        {%- for tool_call in message.tool_calls %}
+            {%- if (loop.first and content) or (not loop.first) %}{{- '\n' }}{%- endif %}
+            {%- if tool_call.function %}
+                {%- set tool_call = tool_call.function %}
+            {%- endif %}
+            {{- '<tool_call>\n{"name": "' }}
+            {{- tool_call.name }}
+            {{- '", "arguments": ' }}
+            {%- if tool_call.arguments is string %}
+                {{- tool_call.arguments }}
+            {%- else %}
+                {{- tool_call.arguments | tojson }}
+            {%- endif %}
+            {{- '}\n</tool_call>' }}
+        {%- endfor %}
+    {%- endif %}
+    {{- '<|im_end|>\n' }}
+    {%- elif message.role == "tool" %}
+        {%- if loop.first or (messages[loop.index0 - 1].role != "tool") %}{{- '<|im_start|>user' }}{%- endif %}
+        {{- '\n<tool_response>\n' }}
+        {{- content }}
+        {{- '\n</tool_response>' }}
+        {%- if loop.last or (messages[loop.index0 + 1].role != "tool") %}{{- '<|im_end|>\n' }}{%- endif %}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}
+{%- endif %}"""
+
+    def config(self):
+        return {
+            "architectures": ["Qwen3OmniMoeForConditionalGeneration"], "assistant_token_id": 80, "dtype": "bfloat16",
+            "enable_audio_output": True, "im_end_token_id": self.token("<|im_end|>"),
+            "im_start_token_id": self.token("<|im_start|>"), "model_type": "qwen3_omni_moe", "thinker_config": {
+                "audio_config": self.audio_config(
+                    model_type="qwen3_omni_moe_audio_encoder", conv_chunksize=500, downsample_hidden_size=self.CONV,
+                    n_window=50, n_window_infer=800),
+                "audio_end_token_id": self.token("<|audio_end|>"), "audio_start_token_id": self.token("<|audio_start|>"),
+                "audio_token_id": self.token("<|audio_pad|>"), "dtype": "bfloat16",
+                "image_token_id": self.token("<|image_pad|>"), "initializer_range": 0.02,
+                "model_type": "qwen3_omni_moe_thinker", "position_id_per_seconds": 13, "seconds_per_chunk": 2,
+                "text_config": self.text_config(
+                    attention_bias=False, decoder_sparse_step=1, head_dim=HEAD_DIM, initializer_range=0.02,
+                    intermediate_size=self.EXPERT_FF, max_position_embeddings=65536, mlp_only_layers=[],
+                    model_type="qwen3_omni_moe_text", moe_intermediate_size=self.EXPERT_FF, norm_topk_prob=True,
+                    num_experts=self.EXPERTS, num_experts_per_tok=2, num_hidden_layers=self.TEXT_LAYERS,
+                    rope_scaling={"interleaved": True, "mrope_interleaved": True, "mrope_section": self.SECTIONS,
+                                  "rope_type": "default", "type": "default"},
+                    router_aux_loss_coef=0.001, shared_expert_intermediate_size=0, sliding_window=None,
+                    use_qk_norm=True),
+                "user_token_id": 84, "video_token_id": self.token("<|video_pad|>"),
+                "vision_config": {
+                    "apply_vit_abs_pos_embed": True, "deepstack_visual_indexes": self.DEEPSTACK,
+                    "depth": self.TOWER_LAYERS, "hidden_act": "gelu_pytorch_tanh", "hidden_size": self.WIDTH,
+                    "image_size": 768, "in_channels": 3, "in_chans": 3, "initializer_range": 0.02,
+                    "intermediate_size": self.TOWER_FF, "model_type": "qwen3_omni_moe_vision_encoder",
+                    "num_heads": self.TOWER_HEADS, "out_hidden_size": HIDDEN, "patch_size": self.PATCH,
+                    "spatial_merge_size": 2, "spatial_patch_size": self.PATCH, "temporal_patch_size": 2,
+                    "tokens_per_second": 2,
+                },
+                "vision_end_token_id": self.token("<|vision_end|>"),
+                "vision_start_token_id": self.token("<|vision_start|>"),
+            },
+        }
+
+    def weights(self):
+        width, merged, audio, tower = self.WIDTH, 4 * self.WIDTH, "thinker.audio_tower", "thinker.visual"
+        t = decoder_weights("thinker.model", qk_norm=True, layers=self.TEXT_LAYERS) | self.head()
+        for layer in range(self.TEXT_LAYERS):
+            p = f"thinker.model.layers.{layer}.mlp"
+            for name in ["gate_proj", "up_proj", "down_proj"]:
+                del t[f"{p}.{name}.weight"]
+                shape = (HIDDEN, self.EXPERT_FF) if name == "down_proj" else (self.EXPERT_FF, HIDDEN)
+                t |= {f"{p}.experts.{e}.{name}.weight": rand(*shape, std=0.3) for e in range(self.EXPERTS)}
+            t[f"{p}.gate.weight"] = rand(self.EXPERTS, HIDDEN, std=0.5)
+        sound = self.AUDIO_WIDTH
+        t |= self.audio_layers(audio, k_bias=True) | linear_weights(f"{audio}.proj1", sound, sound, std=0.3)
+        t |= linear_weights(f"{audio}.proj2", HIDDEN, sound, std=0.3)
+        t[f"{audio}.conv_out.weight"] = rand(sound, self.CONV * self.MELS // 8, std=0.2)
+        for i, channels in [(1, 1), (2, self.CONV), (3, self.CONV)]:
+            t |= {f"{audio}.conv2d{i}.weight": rand(self.CONV, channels, 3, 3, std=0.3),
+                  f"{audio}.conv2d{i}.bias": rand(self.CONV, std=0.1)}
+        t |= {f"{tower}.patch_embed.proj.weight": rand(width, 3, 2, self.PATCH, self.PATCH, std=0.05),
+              f"{tower}.patch_embed.proj.bias": rand(width, std=0.1),
+              f"{tower}.pos_embed.weight": rand(self.POSITIONS, width, std=0.5)}
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.blocks.{layer}"
+            t |= layer_norm(f"{p}.norm1", width) | layer_norm(f"{p}.norm2", width)
+            t |= linear_weights(f"{p}.attn.qkv", 3 * width, width, std=0.3)
+            t |= linear_weights(f"{p}.attn.proj", width, width, std=0.3)
+            t |= linear_weights(f"{p}.mlp.linear_fc1", self.TOWER_FF, width, std=0.3)
+            t |= linear_weights(f"{p}.mlp.linear_fc2", width, self.TOWER_FF, std=0.3)
+        # the last mergers norm the merged patches, the first each patch
+        mergers = {f"{tower}.merger": width} | {f"{tower}.merger_list.{i}": merged for i in range(len(self.DEEPSTACK))}
+        for merger, normed in mergers.items():
+            t |= layer_norm(f"{merger}.ln_q", normed) | linear_weights(f"{merger}.mlp.0", merged, merged, std=0.2)
+            t |= linear_weights(f"{merger}.mlp.2", HIDDEN, merged, std=0.2)
+        return t
+
+    def write_processor(self):
+        super().write_processor([0.5] * 3, [0.5] * 3)
+        (self.out / "generation_config.json").write_text(json.dumps(
+            {"talker_max_new_tokens": 4096, "talker_repetition_penalty": 1.05, "talker_temperature": 0.9,
+             "talker_top_k": 50, "talker_top_p": 1.0}) + "\n")
+        # published without a `tokenizer.json`
+        tokenizer = self.read("tokenizer.json")
+        (self.out / "tokenizer.json").unlink()
+        added = {token["id"]: token["content"] for token in tokenizer["added_tokens"]}
+        vocab = {name: i for name, i in tokenizer["model"]["vocab"].items()}
+        (self.out / "vocab.json").write_text(json.dumps(vocab))
+        (self.out / "merges.txt").write_text("\n".join(["#version: 0.2", *tokenizer["model"]["merges"]]) + "\n")
+        flags = {"lstrip": False, "normalized": False, "rstrip": False, "single_word": False, "special": True}
+        self.edit_tokenizer_config(add_bos_token=False, added_tokens_decoder={str(i): {"content": name} | flags for i, name in added.items()})
+
+    def model_mistakes(self):
+        text, tower = self.model.model, self.model.audio_tower
+        return {
+            "features for the first decoder layer alone": lambda: patched(
+                text, "_deepstack_process", lambda _: lambda states, *_: states),
+            "a clip attended as a whole": lambda: patched(
+                tower, "n_window_infer", lambda window: 4 * window),
+            "CLIP's normalization": lambda: patched(self.processor.image_processor, "image_std", lambda _: CLIP_STD),
+        }
+
+
 MODELS = {"lighton_ocr": LightOnOcr, "mistral_small4": MistralSmall4, "command_a_plus": CommandAPlus,
           "janus_pro": JanusPro, "internvl_hf": InternVlHf, "minicpmv4_6": MiniCpmV46, "minicpmv4_7": MiniCpmV47,
-          "hunyuan_vl": HunyuanVl}
+          "hunyuan_vl": HunyuanVl, "qwen2_5_omni": Qwen25Omni, "qwen3_omni": Qwen3Omni}
 # later releases of Transformers have it
 LATER_MODELS = {"minicpm_ocr": MiniCpmOcr}
 # their published code is not in Transformers
@@ -3199,7 +3736,7 @@ def answered(vlm, images):
         tokens, logits = vlm.answer(inputs)
         answers.append((inputs, tokens, logits))
         chats.append({
-            "turns": [{"role": role, "images": shown, "text": text} for role, shown, text in turns],
+            "turns": vlm.described(turns),
             "ids": inputs["input_ids"][0].tolist(), "tokens": tokens,
             "logits": [[round(x, SHOWN_DIGITS) for x in row] for row in logits.tolist()],
         })
@@ -3212,7 +3749,7 @@ def record(vlm, llama):
     vlm.write()
     vlm.load()
     pixels = []
-    for image in images:
+    for image in images if vlm.PIXELS else []:
         values = vlm.pixels(image)
         stride = max(values.numel() // PIXEL_SAMPLES, 1) | 1
         samples = [round(x, SHOWN_DIGITS) for x in values.flatten()[::stride].tolist()]
@@ -3232,7 +3769,8 @@ def record(vlm, llama):
                 with mistake():
                     _, moved = vlm.answer(vlm.inputs(turns, images), fed=tokens)
             wrong[name] = max(wrong[name], (moved - logits).abs().max().item())
-    golden = {"image_token": vlm.image_token, "images": vlm.IMAGES, "pixels": pixels, "chats": chats, "wrong": wrong}
+    golden = {"image_token": vlm.image_token, "images": vlm.IMAGES, "pixels": pixels, "chats": chats, "wrong": wrong,
+              "clips": vlm.CLIPS, "videos": vlm.VIDEOS}
     if vlm.as_gguf:
         with vlm.as_gguf():
             golden["gguf_chats"], _ = answered(vlm, images)

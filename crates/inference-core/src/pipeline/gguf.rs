@@ -21,8 +21,8 @@ use crate::gguf::{
     },
     normal_registry::{GgufDescriptor, RopePairing, resolve_native_adapter},
     qwen_multimodal_bindings::{
-        build_qwen_multimodal_bindings, normalize_qwen_multimodal_config,
-        qwen_multimodal_loader_type,
+        self, build_qwen_multimodal_bindings, normalize_qwen_multimodal_config,
+        qwen_multimodal_loader_type, synthesize_qwen_multimodal_config,
     },
     validate_external_gguf_tokenizer,
 };
@@ -1679,7 +1679,7 @@ impl GGUFLoader {
                     qwen_multimodal_loader_type(&archive)?,
                     build_qwen_multimodal_bindings(&archive)?,
                     RopePairing::HalfSplit,
-                    None,
+                    synthesize_qwen_multimodal_config(&archive)?,
                 )
             }
             architecture => {
@@ -2125,6 +2125,12 @@ impl Loader for GGUFLoader {
 }
 
 // a text GGUF beside a projector whose metadata spells out the whole config needs no base repository
+const PROJECTOR_TYPE_KEYS: [&str; 3] = [
+    "clip.projector_type",
+    "clip.vision.projector_type",
+    "clip.audio.projector_type",
+];
+
 fn describes_own_config(
     model: &inference_quant::GgufArchive,
     projectors: &[inference_quant::GgufArchive],
@@ -2139,11 +2145,12 @@ fn describes_own_config(
     };
     // a projector with both encoders names each one's type
     projectors.iter().any(|projector| {
-        ["clip.projector_type", "clip.vision.projector_type"]
+        PROJECTOR_TYPE_KEYS
             .iter()
             .filter_map(|key| text(projector, key))
             .any(|projector| {
                 multimodal_vision_registry::describes_own_config(&architecture, &projector)
+                    || qwen_multimodal_bindings::describes_own_config(&architecture, &projector)
             })
     })
 }

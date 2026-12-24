@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::qwen3_omni::{Config as Qwen3OmniConfig, Qwen3OmniMoeModel};
+use crate::qwen3_omni::{Config as Qwen3OmniConfig, thinker};
 
 const ATTENTION_ISQ: &str = r"\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.(weight|bias)$";
 const DENSE_MLP_ISQ: &str = r"\.mlp\.(gate_proj|up_proj|down_proj)\.(weight|bias)$";
@@ -14,7 +14,10 @@ pub struct Qwen3OmniMoeLoader;
 pub struct Qwen3OmniPrefixer;
 
 impl MultimodalPromptPrefixer for Qwen3OmniPrefixer {
-    // No-op: with `MessagesAction::Keep`, the chat template writes image, video, and audio tokens.
+    // with `MessagesAction::Keep`, the chat template writes image, video, and audio tokens
+    fn hears_video(&self) -> bool {
+        true
+    }
 }
 
 fn layer_regexes(patterns: &[&str]) -> Result<Vec<Regex>> {
@@ -131,7 +134,7 @@ impl MultimodalModelLoader for Qwen3OmniMoeLoader {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn MultimodalModel + Send + Sync>> {
         let cfg = parse_config(config)?;
-        Ok(Box::new(Qwen3OmniMoeModel::new(
+        Ok(Box::new(thinker(
             &cfg,
             vb,
             self.is_gptx_for(config, &normal_loading_metadata)?,

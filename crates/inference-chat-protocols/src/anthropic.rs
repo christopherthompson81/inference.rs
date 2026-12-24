@@ -701,6 +701,7 @@ impl AnthropicMessagesRequest {
             reasoning_effort: reasoning_effort.map(|effort| effort.to_string()),
             thinking_budget,
             chat_template_kwargs: None,
+            mm_processor_kwargs: None,
             max_tool_rounds: self.max_tool_rounds,
             truncate_sequence: self.truncate_sequence,
             prefix_cache_ttl_secs,

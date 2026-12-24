@@ -1410,6 +1410,7 @@ mod tests {
             fps: 4.0,
             total_num_frames: 12,
             sampled_indices: (0..12).collect(),
+            audio: None,
         };
         let sampled = sample_video(&video, 2, DEFAULT_MAX_VIDEO_FRAMES);
         assert_eq!(sampled.frames.len(), 6);
@@ -1465,6 +1466,7 @@ mod tests {
             fps: 2.0,
             total_num_frames: 4,
             sampled_indices: vec![0, 1, 2, 3],
+            audio: None,
         };
         let replacement = video_replacements(Some(&video_grid), &[video], &settings())?;
         assert_eq!(

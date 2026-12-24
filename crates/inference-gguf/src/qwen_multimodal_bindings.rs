@@ -6,6 +6,8 @@ use inference_tensor::quantized::gguf_file::Value;
 
 use inference_nn::{gdn::GDN_V_HEAD_LAYOUT_CONFIG_KEY, loaders::MultimodalLoaderType};
 
+use super::qwen_omni_config::{synthesize_qwen3_omni_config, synthesize_qwen25_omni_config};
+
 const GENERAL_ARCHITECTURE: &str = "general.architecture";
 const PROJECTOR_TYPE: &str = "clip.projector_type";
 const VISION_PROJECTOR_TYPE: &str = "clip.vision.projector_type";
@@ -544,6 +546,42 @@ pub fn is_qwen_multimodal_architecture(architecture: &str) -> bool {
     .any(|projector| qwen_family_from_names(architecture, Some(projector)).is_ok())
 }
 
+/// Whether a text GGUF of `architecture` beside a `projector` describes its own config.
+pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
+    matches!(
+        qwen_family_from_names(architecture, Some(projector)),
+        Ok(QwenMultimodalFamily::Qwen25Omni | QwenMultimodalFamily::Qwen3OmniMoe)
+    )
+}
+
+/// The config the merged GGUFs describe, for the families that need no base repository.
+pub fn synthesize_qwen_multimodal_config(archive: &GgufArchive) -> Result<Option<String>> {
+    match qwen_family(archive)? {
+        QwenMultimodalFamily::Qwen25Omni => synthesize_qwen25_omni_config(archive).map(Some),
+        QwenMultimodalFamily::Qwen3OmniMoe => {
+            let marked = metadata_bool_indices(archive, DEEPSTACK_LAYERS)?.unwrap_or_default();
+            let deepstack = written_deepstack_layers(marked, |name| archive.contains_tensor(name));
+            synthesize_qwen3_omni_config(archive, &deepstack).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+// llama.cpp's converter used to mark Qwen3-Omni's deepstack layers without writing their mergers
+fn written_deepstack_layers(marked: Vec<usize>, written: impl Fn(&str) -> bool) -> Vec<usize> {
+    let any = marked
+        .iter()
+        .any(|layer| written(&format!("v.deepstack.{layer}.norm.weight")));
+    if any || marked.is_empty() {
+        return marked;
+    }
+    tracing::warn!(
+        "This projector lacks the deepstack mergers its metadata names, so images and videos are seen less well than \
+         with the published checkpoint. Convert the checkpoint again with a current llama.cpp to have them."
+    );
+    Vec::new()
+}
+
 fn qwen_family_from_names(
     architecture: &str,
     projector: Option<&str>,
@@ -600,21 +638,17 @@ fn require_projector(projector: Option<&str>, expected: &str) -> Result<()> {
     }
 }
 
+// a projector with both encoders names each one's type, and the sound's tells the omni models apart
 fn projector_type(archive: &GgufArchive) -> Result<Option<&str>> {
-    let mut found: Option<(&str, &str)> = None;
-    for key in [PROJECTOR_TYPE, VISION_PROJECTOR_TYPE, AUDIO_PROJECTOR_TYPE] {
-        let Some(value) = metadata_string(archive, key)? else {
-            continue;
-        };
-        match found {
-            Some((first_key, first)) if first != value => bail!(
-                "GGUF projector metadata conflicts: `{first_key}` is `{first}`, `{key}` is `{value}`"
-            ),
-            Some(_) => {}
-            None => found = Some((key, value)),
-        }
+    let whole = metadata_string(archive, PROJECTOR_TYPE)?;
+    let vision = metadata_string(archive, VISION_PROJECTOR_TYPE)?;
+    let audio = metadata_string(archive, AUDIO_PROJECTOR_TYPE)?;
+    if let (Some(whole), Some(part)) = (whole, vision.or(audio))
+        && whole != part
+    {
+        bail!("GGUF projector metadata conflicts: `{whole}` and `{part}`");
     }
-    Ok(found.map(|(_, value)| value))
+    Ok(audio.or(whole).or(vision))
 }
 
 fn metadata_string<'a>(archive: &'a GgufArchive, key: &str) -> Result<Option<&'a str>> {
@@ -1870,6 +1904,13 @@ mod tests {
         }
         assert!(bindings.get("visual.blocks.0.mlp.fc1.weight").is_none());
         Ok(())
+    }
+
+    #[test]
+    fn deepstack_layers_marked_without_their_mergers_are_dropped() {
+        let written = |name: &str| name == "v.deepstack.8.norm.weight";
+        assert_eq!(written_deepstack_layers(vec![8, 16], written), [8, 16]);
+        assert!(written_deepstack_layers(vec![8, 16], |_| false).is_empty());
     }
 
     #[test]

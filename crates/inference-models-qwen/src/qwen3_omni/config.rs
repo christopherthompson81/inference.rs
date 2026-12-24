@@ -8,8 +8,7 @@ pub use crate::vision::qwen3_vl::VisionConfig;
 pub use inference_nn::decoder::qwen3_vl::{MRopeScaling, TextConfig};
 
 serde_default_fn!(bool, default_false, false);
-serde_default_fn!(f64, default_seconds_per_chunk, 2.0);
-serde_default_fn!(f64, default_position_id_per_seconds, 25.0);
+serde_default_fn!(f64, default_position_id_per_seconds, 13.0);
 
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct ThinkerConfig {
@@ -19,14 +18,8 @@ pub struct ThinkerConfig {
     pub audio_token_id: u32,
     pub image_token_id: u32,
     pub video_token_id: u32,
-    pub vision_start_token_id: u32,
-    pub vision_end_token_id: u32,
-    #[serde(default)]
-    pub audio_start_token_id: Option<u32>,
-    #[serde(default)]
-    pub audio_end_token_id: Option<u32>,
-    #[serde(default = "default_seconds_per_chunk")]
-    pub seconds_per_chunk: f64,
+    pub audio_start_token_id: u32,
+    pub audio_end_token_id: u32,
     #[serde(default = "default_position_id_per_seconds")]
     pub position_id_per_seconds: f64,
     #[serde(default = "default_false")]

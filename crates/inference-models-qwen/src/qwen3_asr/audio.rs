@@ -113,13 +113,14 @@ impl AudioEncoder {
         })
     }
 
-    /// One clip's `(n_mels, frames)` log-mel, `frames` a multiple of the chunk with the last `frames - valid` zero
-    /// padding, to its `(audio_token_count(valid), output_dim)` text-width embeddings.
+    /// One clip's `(n_mels, frames)` log-mel, `frames` a multiple of the chunk or fewer than one, with the last
+    /// `frames - valid` zero padding, to its `(audio_token_count(valid), output_dim)` text-width embeddings.
     pub fn forward(&self, mel: &Tensor, valid: usize) -> Result<Tensor> {
         let (n_mels, frames) = mel.dims2()?;
-        let chunks = frames / self.chunk;
+        let width = self.chunk.min(frames);
+        let chunks = frames / width;
         let mut xs = mel
-            .reshape((n_mels, chunks, self.chunk))?
+            .reshape((n_mels, chunks, width))?
             .transpose(0, 1)?
             .unsqueeze(1)?
             .contiguous()?
@@ -133,7 +134,8 @@ impl AudioEncoder {
             xs.permute((0, 3, 1, 2))?
                 .contiguous()?
                 .reshape((chunks, time, channels * freq))?;
-        let xs = self.conv_out.forward(&xs)?.broadcast_add(&self.positions)?;
+        let positions = self.positions.narrow(0, 0, time)?;
+        let xs = self.conv_out.forward(&xs)?.broadcast_add(&positions)?;
         // keep each chunk's valid positions, in order
         let kept = (0..chunks)
             .map(|chunk| {

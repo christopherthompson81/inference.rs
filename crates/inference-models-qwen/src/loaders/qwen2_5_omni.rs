@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::qwen2_5_omni::{Config as Qwen2_5OmniConfig, Qwen2_5OmniModel};
+use crate::qwen2_5_omni::{Config as Qwen2_5OmniConfig, thinker};
 
 /// `MultimodalLoader` for Qwen2.5-Omni (`Qwen2_5OmniModel` / `Qwen2_5OmniForConditionalGeneration`).
 pub struct Qwen2_5OmniLoader;
@@ -8,7 +8,10 @@ pub struct Qwen2_5OmniLoader;
 pub struct Qwen2_5OmniPrefixer;
 
 impl MultimodalPromptPrefixer for Qwen2_5OmniPrefixer {
-    // No-op: with `MessagesAction::Keep`, the chat template writes image, video, and audio tokens.
+    // with `MessagesAction::Keep`, the chat template writes image, video, and audio tokens
+    fn hears_video(&self) -> bool {
+        true
+    }
 }
 
 fn layer_regexes() -> Result<Vec<Regex>> {
@@ -80,7 +83,7 @@ impl MultimodalModelLoader for Qwen2_5OmniLoader {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn MultimodalModel + Send + Sync>> {
         let cfg = Qwen2_5OmniConfig::from_json(config)?;
-        Ok(Box::new(Qwen2_5OmniModel::new(
+        Ok(Box::new(thinker(
             &cfg,
             vb,
             self.is_gptx_for(config, &normal_loading_metadata)?,
@@ -102,6 +105,9 @@ impl MultimodalModelLoader for Qwen2_5OmniLoader {
     }
     fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
         Arc::new(Qwen2_5OmniPrefixer)
+    }
+    fn video_frame_sampling(&self, _config: &str) -> VideoFrameSampling {
+        QWEN3_VIDEO_SAMPLING
     }
     fn modalities(&self, _config: &str) -> Result<Modalities> {
         Ok(Modalities {

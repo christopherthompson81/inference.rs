@@ -4,7 +4,10 @@
 use crate::attention::AttentionMask;
 use std::sync::Arc;
 
-use inference_quant::{ColumnParallelLayer, QuantMethod, RowParallelLayer, ShardedVarBuilder};
+use inference_quant::{
+    ColumnParallelLayer, QuantMethod, QuantMethodConfig, RowParallelLayer, ShardedVarBuilder,
+    UnquantLinear,
+};
 use inference_tensor::nn::{LayerNorm, Linear, Module};
 use inference_tensor::{D, DType, Device, IndexOp, Result, Tensor};
 
@@ -241,6 +244,20 @@ struct VisionAttention {
     head_dim: usize,
 }
 
+// Qwen2.5-Omni's tower stores its three projections apart
+fn fused_qkv(dim: usize, vb: &ShardedVarBuilder) -> Result<Arc<dyn QuantMethod>> {
+    let parts = ["q", "k", "v"].map(|part| vb.pp(part));
+    let weights = parts.iter().map(|vb| vb.get((dim, dim), "weight"));
+    let biases = parts.iter().map(|vb| vb.get(dim, "bias"));
+    let linear = Linear::new(
+        Tensor::cat(&weights.collect::<Result<Vec<_>>>()?, 0)?,
+        Some(Tensor::cat(&biases.collect::<Result<Vec<_>>>()?, 0)?),
+    );
+    Ok(Arc::new(UnquantLinear::new(
+        QuantMethodConfig::Unquantized(linear),
+    )?))
+}
+
 impl VisionAttention {
     fn new(
         dim: usize,
@@ -250,12 +267,15 @@ impl VisionAttention {
     ) -> Result<Self> {
         let head_dim = dim / num_heads;
         Ok(Self {
-            qkv: inference_quant::linear(
-                dim,
-                dim + 2 * num_kv_heads * head_dim,
-                &None,
-                vb.pp("qkv"),
-            )?,
+            qkv: match vb.contains_tensor("q.weight") && !vb.contains_tensor("qkv.weight") {
+                true => fused_qkv(dim, &vb)?,
+                false => inference_quant::linear(
+                    dim,
+                    dim + 2 * num_kv_heads * head_dim,
+                    &None,
+                    vb.pp("qkv"),
+                )?,
+            },
             proj: inference_quant::linear(dim, dim, &None, vb.pp("proj"))?,
             num_heads,
             num_kv_heads,

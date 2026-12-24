@@ -150,6 +150,7 @@ impl SequenceVideos {
                         fps: video.fps,
                         total_num_frames: video.total_num_frames,
                         sampled_indices: video.sampled_indices[start..end].to_vec(),
+                        audio: video.audio.clone(),
                     });
                 }
             }
