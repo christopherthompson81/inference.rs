@@ -1451,6 +1451,9 @@ fn bind_block_tensor(
         "attn_gate" if matches!(loader, NormalLoaderType::Minimax01) => {
             Some(format!("{p}.self_attn.output_gate.{suffix}"))
         }
+        "attn_gate" if matches!(loader, NormalLoaderType::Dots3Note) => {
+            Some(format!("{p}.self_attn.g_proj.{suffix}"))
+        }
         "attn_gate" if matches!(loader, NormalLoaderType::Beam) => Some(match suffix {
             "bias" => format!("{p}.self_attn.gate_bias"),
             _ => format!("{p}.self_attn.gate_proj.{suffix}"),
@@ -1624,7 +1627,9 @@ fn bind_composite_tensors(
             | NormalLoaderType::DeepSeekV3
             | NormalLoaderType::DeepSeekV32
             | NormalLoaderType::GLM4MoeLite
-            | NormalLoaderType::GlmMoeDsa => {
+            | NormalLoaderType::GlmMoeDsa
+            | NormalLoaderType::Mistral4
+            | NormalLoaderType::Dots3Note => {
                 bind_deepseek_kv_b(archive, layer, bindings)?;
             }
             NormalLoaderType::Qwen3Next => bind_qwen3_next(archive, architecture, layer, bindings)?,
@@ -2193,6 +2198,7 @@ fn k_norm_name(loader: &NormalLoaderType) -> &'static str {
         NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe | NormalLoaderType::Phi2 => {
             "k_layernorm"
         }
+        NormalLoaderType::Dots3Note => "k_rope_only_layernorm",
         _ => "k_norm",
     }
 }

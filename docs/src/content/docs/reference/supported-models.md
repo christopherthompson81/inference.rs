@@ -184,6 +184,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Glm4vMoeForConditionalGeneration` | GLM-4.5V, GLM-4.6V | <details><summary><code>zai-org/GLM-4.5V</code> (4.5V), <code>zai-org/GLM-4.6V</code> (4.6V)</summary><code>inference run -m zai-org/GLM-4.5V</code><br><code>inference run -m zai-org/GLM-4.6V</code></details> |
 | `Glm5vForConditionalGeneration` | GLM-5V | <details><summary><code>baseten/GLM-5.2-Vision-FP8</code></summary><code>inference run -m baseten/GLM-5.2-Vision-FP8</code></details> |
 | `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | <details><summary><code>zai-org/GLM-5.3-Flash</code></summary><code>inference run -m zai-org/GLM-5.3-Flash</code></details> |
+| `Cohere2VisionForConditionalGeneration` | Command A Vision | <details><summary><code>CohereLabs/command-a-vision-07-2025</code></summary><code>inference run -m CohereLabs/command-a-vision-07-2025</code></details> |
 | `MiniMaxM3SparseForConditionalGeneration` | MiniMax-M3 | <details><summary><code>MiniMaxAI/MiniMax-M3</code></summary><code>inference run -m MiniMaxAI/MiniMax-M3</code></details> |
 
 ## Image generation

@@ -458,9 +458,11 @@ pub fn mla_cache_forward(
             })
             .collect();
 
+        // `block_tables` are the windowed layers' where the model has some
         let block_tables = input_metadata
-            .block_tables
+            .full_block_tables
             .as_ref()
+            .or(input_metadata.block_tables.as_ref())
             .and_then(|m| m.get(&device_location))
             .ok_or_else(|| inference_tensor::Error::msg("block tables missing"))?;
         let block_tables_cpu = block_tables.to_device(&Device::Cpu)?;

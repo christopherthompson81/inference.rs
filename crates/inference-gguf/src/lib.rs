@@ -25,6 +25,7 @@ pub use hf_convert::inkling2_checkpoint_metadata;
 pub use inkling2_bindings::{
     Inkling2GgufTensor, inkling2_gguf_tensor, official_checkpoint_experts,
 };
+mod cohere2_vision_bindings;
 mod internvl_bindings;
 mod janus_pro_bindings;
 pub mod lfm2_audio_bindings;
@@ -37,6 +38,7 @@ pub mod metadata;
 pub mod minicpm_v_bindings;
 pub mod minimax_m3_vision_bindings;
 mod mistral3_bindings;
+mod mistral4_bindings;
 pub mod mmproj_writer;
 mod multimodal_binding_utils;
 pub mod multimodal_bindings;

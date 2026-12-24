@@ -913,12 +913,7 @@ impl QuantMethod for BlockwiseFP8Linear {
         imatrix_weight: Option<Vec<f32>>,
         guard: QuantizeOntoGuard,
     ) -> Result<Arc<dyn QuantMethod>> {
-        let weight = ops::fp8_blockwise_dequantize(
-            &self.weight,
-            &self.weight_scale_inv,
-            self.weight_block_size.to_vec(),
-            self.dequant_dtype,
-        )?;
+        let weight = self.dequantize_w()?;
         Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
             Linear::new(weight, self.bias.clone()),
         ))?)

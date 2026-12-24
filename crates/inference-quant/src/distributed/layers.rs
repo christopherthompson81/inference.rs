@@ -2286,6 +2286,98 @@ impl CheckpointExpertLoad<'_> {
     }
 }
 
+const FUSED_GATE_UP: &str = "gate_up_proj";
+const FUSED_DOWN: &str = "down_proj";
+
+fn stacked_scale_name(projection: &str) -> String {
+    format!("{projection}_scale_inv")
+}
+
+/// Whether the experts under `vb` are stacked FP8 codes, whose scales sit beside them.
+pub fn has_stacked_fp8_experts(vb: &ShardedVarBuilder) -> bool {
+    vb.contains_tensor(&stacked_scale_name(FUSED_GATE_UP))
+}
+
+/// One stacked FP8 projection as `[experts, rows, columns]` with its scale per block and the blocks' size.
+fn stacked_fp8_projection(
+    vb: &ShardedVarBuilder,
+    name: &str,
+    (experts, rows, columns): (usize, usize, usize),
+    transposed: bool,
+) -> Result<(Tensor, Tensor, [usize; 2])> {
+    let scale_name = stacked_scale_name(name);
+    let Some(&[_, scale_rows, scale_columns]) = vb.tensor_shape(&scale_name) else {
+        inference_tensor::bail!("`{}.{name}` has no scale per block", vb.prefix());
+    };
+    let (stored, blocks) = match transposed {
+        true => ((experts, columns, rows), (scale_columns, scale_rows)),
+        false => ((experts, rows, columns), (scale_rows, scale_columns)),
+    };
+    let read = |name: &str, shape: (usize, usize, usize), dtype: DType| {
+        let tensor = vb.get_with_hints_dtype(shape, name, Default::default(), dtype)?;
+        match transposed {
+            true => tensor.transpose(1, 2)?.contiguous(),
+            false => Ok(tensor),
+        }
+    };
+    if !rows.is_multiple_of(blocks.0) || !columns.is_multiple_of(blocks.1) {
+        inference_tensor::bail!(
+            "`{}.{name}` of {rows}x{columns} has {}x{} scales",
+            vb.prefix(),
+            blocks.0,
+            blocks.1
+        );
+    }
+    Ok((
+        read(name, stored, DType::F8E4M3)?,
+        read(
+            &scale_name,
+            (experts, scale_rows, scale_columns),
+            DType::F32,
+        )?,
+        [rows / blocks.0, columns / blocks.1],
+    ))
+}
+
+/// The gate, up and down projections of stacked FP8 experts of `(experts, hidden, intermediate)`.
+fn stacked_fp8_experts(
+    config: &QuantizedConfig,
+    vb: &ShardedVarBuilder,
+    (experts, hidden, inter): (usize, usize, usize),
+) -> Result<[Arc<dyn QuantMethod>; 3]> {
+    let QuantizedConfig::Fp8 {
+        activation_scheme, ..
+    } = config
+    else {
+        inference_tensor::bail!("Unexpected quantization config.")
+    };
+    // the fused projection of a wide expert is square, so only this one tells the orientation
+    let transposed = match vb.tensor_shape(FUSED_DOWN) {
+        Some(shape) if shape == [experts, hidden, inter] => false,
+        Some(shape) if shape == [experts, inter, hidden] => true,
+        shape => inference_tensor::bail!("`{}.{FUSED_DOWN}` is {shape:?}", vb.prefix()),
+    };
+    let (gate_up, gate_up_scale, block) =
+        stacked_fp8_projection(vb, FUSED_GATE_UP, (experts, 2 * inter, hidden), transposed)?;
+    let (down, down_scale, down_block) =
+        stacked_fp8_projection(vb, FUSED_DOWN, (experts, hidden, inter), transposed)?;
+    let layer = |weight: Tensor, scale: Tensor, block: [usize; 2]| {
+        let scheme = *activation_scheme;
+        blockwise_fp8_moe(weight, scale, block.to_vec(), scheme, vb.dtype())
+    };
+    let half = |second: usize| {
+        let weight = gate_up.narrow(1, second * inter, inter)?.contiguous()?;
+        // a block that spans both halves gives them one scale
+        if block[0] > inter {
+            return layer(weight, gate_up_scale.clone(), [inter, block[1]]);
+        }
+        let rows = inter / block[0];
+        let scale = gate_up_scale.narrow(1, second * rows, rows)?;
+        layer(weight, scale.contiguous()?, block)
+    };
+    Ok([half(0)?, half(1)?, layer(down, down_scale, down_block)?])
+}
+
 #[derive(Debug)]
 pub struct PreQuantizedExperts {
     pub fused_gate_proj: Arc<dyn QuantMethod>,
@@ -2320,9 +2412,9 @@ impl PreQuantizedExperts {
         vb: ShardedVarBuilder,
     ) -> Result<Self> {
         let [gate_name, up_name, down_name] = names;
-        // Detect if weights are in stacked format (e.g., Qwen3 VL MoE):
-        // - experts.gate_up_proj: (num_experts, hidden_size, intermediate_size * 2)
-        // - experts.down_proj: (num_experts, intermediate_size, hidden_size)
+        // Detect if weights are in stacked format, as published (Mistral Small 4) or transposed (Qwen3 VL MoE):
+        // - experts.gate_up_proj: (num_experts, intermediate_size * 2, hidden_size)
+        // - experts.down_proj: (num_experts, hidden_size, intermediate_size)
         // Or per-expert format (e.g., Qwen3 MoE):
         // - experts.{i}.{gate_name,up_name,down_name}.weight
         let experts_vb = vb.pp("experts");
@@ -2370,126 +2462,11 @@ impl PreQuantizedExperts {
         } else if is_stacked_format
             && matches!(&quantization_config, Some(QuantizedConfig::Fp8 { .. }))
         {
-            // Stacked format with FP8 quantization
-            // Keep weights as FP8 using BlockwiseFP8 to leverage native FP8 GEMM in gather_forward
-            let has_fp8_scales = experts_vb.contains_tensor("gate_up_proj.weight_scale_inv");
-
-            if has_fp8_scales {
-                let (weight_block_size, activation_scheme) = match quantization_config {
-                    Some(QuantizedConfig::Fp8 {
-                        weight_block_size,
-                        activation_scheme,
-                        ..
-                    }) => (weight_block_size.clone(), *activation_scheme),
-                    _ => unreachable!(),
-                };
-
-                let Some(weight_block_size) = weight_block_size else {
-                    inference_tensor::bail!(
-                        "Blockwise FP8 for stacked experts requires weight_block_size to be set."
-                    )
-                };
-                if weight_block_size.len() != 2 {
-                    inference_tensor::bail!(
-                        "Expected weight_block_size to have length 2, got {weight_block_size:?}"
-                    );
-                }
-
-                // Load gate_up_proj FP8 tensor and scale
-                // Shape: [num_experts, hidden_size, intermediate_size * 2]
-                let gate_up_fp8 = experts_vb.get_with_hints_dtype(
-                    (num_experts, hidden_size, moe_intermediate_size * 2),
-                    "gate_up_proj",
-                    Default::default(),
-                    inference_tensor::DType::F8E4M3,
-                )?;
-                let gate_up_scale = experts_vb.get_with_hints_dtype(
-                    (
-                        num_experts,
-                        hidden_size.div_ceil(weight_block_size[0]),
-                        (moe_intermediate_size * 2).div_ceil(weight_block_size[1]),
-                    ),
-                    "gate_up_proj.weight_scale_inv",
-                    Default::default(),
-                    inference_tensor::DType::F32,
-                )?;
-
-                // Load down_proj FP8 tensor and scale
-                // Shape: [num_experts, intermediate_size, hidden_size]
-                let down_fp8 = experts_vb.get_with_hints_dtype(
-                    (num_experts, moe_intermediate_size, hidden_size),
-                    "down_proj",
-                    Default::default(),
-                    inference_tensor::DType::F8E4M3,
-                )?;
-                let down_scale = experts_vb.get_with_hints_dtype(
-                    (
-                        num_experts,
-                        moe_intermediate_size.div_ceil(weight_block_size[0]),
-                        hidden_size.div_ceil(weight_block_size[1]),
-                    ),
-                    "down_proj.weight_scale_inv",
-                    Default::default(),
-                    inference_tensor::DType::F32,
-                )?;
-
-                // Split gate_up into gate and up
-                let gate_fp8 = gate_up_fp8.narrow(2, 0, moe_intermediate_size)?;
-                let up_fp8 = gate_up_fp8.narrow(2, moe_intermediate_size, moe_intermediate_size)?;
-
-                // Split scales similarly
-                let gate_scale = gate_up_scale.narrow(
-                    2,
-                    0,
-                    moe_intermediate_size.div_ceil(weight_block_size[1]),
-                )?;
-                let up_scale = gate_up_scale.narrow(
-                    2,
-                    moe_intermediate_size.div_ceil(weight_block_size[1]),
-                    moe_intermediate_size.div_ceil(weight_block_size[1]),
-                )?;
-
-                // Transpose to match expected format: [num_experts, N, K]
-                // gate/up: [num_experts, hidden_size, intermediate_size] -> [num_experts, intermediate_size, hidden_size]
-                let gate_fp8 = gate_fp8.transpose(1, 2)?.contiguous()?;
-                let up_fp8 = up_fp8.transpose(1, 2)?.contiguous()?;
-                // down: [num_experts, intermediate_size, hidden_size] -> [num_experts, hidden_size, intermediate_size]
-                let down_fp8 = down_fp8.transpose(1, 2)?.contiguous()?;
-
-                // Transpose scales to match weight layout
-                let gate_scale = gate_scale.transpose(1, 2)?.contiguous()?;
-                let up_scale = up_scale.transpose(1, 2)?.contiguous()?;
-                let down_scale = down_scale.transpose(1, 2)?.contiguous()?;
-
-                // Create BlockwiseFP8Linear for each projection
-                let fused_gate_proj = blockwise_fp8_moe(
-                    gate_fp8,
-                    gate_scale,
-                    weight_block_size.clone(),
-                    activation_scheme,
-                    vb.dtype(),
-                )?;
-                let fused_up_proj = blockwise_fp8_moe(
-                    up_fp8,
-                    up_scale,
-                    weight_block_size.clone(),
-                    activation_scheme,
-                    vb.dtype(),
-                )?;
-                let fused_down_proj = blockwise_fp8_moe(
-                    down_fp8,
-                    down_scale,
-                    weight_block_size,
-                    activation_scheme,
-                    vb.dtype(),
-                )?;
-
-                (fused_gate_proj, fused_up_proj, fused_down_proj)
-            } else {
-                inference_tensor::bail!(
-                    "FP8 quantization config without scale tensors; load via the unquantized expert path."
-                );
-            }
+            let Some(config) = quantization_config.as_ref() else {
+                unreachable!()
+            };
+            let shape = (num_experts, hidden_size, moe_intermediate_size);
+            stacked_fp8_experts(config, &experts_vb, shape)?.into()
         } else if is_stacked_format
             && matches!(&quantization_config, Some(QuantizedConfig::MXFP4 {}))
         {
@@ -2736,6 +2713,97 @@ mod tests {
                 .all(|value| *value == 7.)
         );
         Ok(())
+    }
+
+    /// Stacked experts as Mistral Small 4 publishes them (a scale each) and as Qwen3-VL-MoE does (transposed, in blocks).
+    fn stacked_fp8_experts_keep_their_scales(
+        device: &Device,
+        dtype: DType,
+    ) -> inference_tensor::Result<()> {
+        const EXPERTS: usize = 3;
+        const HIDDEN: usize = 32;
+        const BLOCK: usize = 8;
+        const TOLERANCE: f32 = 1e-2;
+        let config = serde_json::from_value::<QuantizedConfig>(serde_json::json!({
+            "quant_method": "fp8",
+        }))
+        .map_err(inference_tensor::Error::msg)?;
+        for (transposed, inter, blocks) in [(false, 16, false), (true, 24, true)] {
+            let stack = |rows: usize, columns: usize, seed: usize| -> inference_tensor::Result<_> {
+                let value = |i: usize, step: usize| ((i * step + seed) % 23) as f32 - 11.;
+                let codes = (0..EXPERTS * rows * columns).map(|i| value(i, 7) / 4.);
+                let codes = Tensor::from_iter(codes, device)?.reshape((EXPERTS, rows, columns))?;
+                let grid = match blocks {
+                    true => (EXPERTS, rows / BLOCK, columns / BLOCK),
+                    false => (EXPERTS, 1, 1),
+                };
+                let scales = (0..grid.0 * grid.1 * grid.2).map(|i| (i % 6 + 1) as f32 / 8.);
+                let scales = Tensor::from_iter(scales, device)?.reshape(grid)?;
+                let (high, wide) = (rows / grid.1, columns / grid.2);
+                let spread = scales
+                    .reshape((EXPERTS, grid.1, 1, grid.2, 1))?
+                    .broadcast_as((EXPERTS, grid.1, high, grid.2, wide))?
+                    .reshape((EXPERTS, rows, columns))?;
+                Ok(((&codes * spread)?, codes, scales))
+            };
+            let (gate_up, gate_up_codes, gate_up_scales) = stack(2 * inter, HIDDEN, 3)?;
+            let (down, down_codes, down_scales) = stack(HIDDEN, inter, 5)?;
+            let mut tensors = HashMap::new();
+            for (name, codes, scales) in [
+                ("gate_up_proj", gate_up_codes, gate_up_scales),
+                ("down_proj", down_codes, down_scales),
+            ] {
+                let stored = |t: Tensor, dtype| match transposed {
+                    true => t.transpose(1, 2)?.contiguous()?.to_dtype(dtype),
+                    false => t.to_dtype(dtype),
+                };
+                tensors.insert(format!("experts.{name}"), stored(codes, DType::F8E4M3)?);
+                let scales = stored(scales, DType::BF16)?;
+                tensors.insert(format!("experts.{name}_scale_inv"), scales);
+            }
+            let vb = ShardedSafeTensors::wrap(tensors, dtype, device.clone());
+            let config = Some(config.clone());
+            let experts = super::PreQuantizedExperts::new(HIDDEN, inter, EXPERTS, &config, vb)?;
+            let routes = Tensor::new(&[[2u32, 0], [1, 2]], device)?;
+            for (layer, weight) in [
+                (&experts.fused_gate_proj, gate_up.narrow(1, 0, inter)?),
+                (&experts.fused_up_proj, gate_up.narrow(1, inter, inter)?),
+                (&experts.fused_down_proj, down),
+            ] {
+                let columns = weight.dim(2)?;
+                let x = Tensor::arange(0f32, (2 * columns) as f32, device)?;
+                let x = ((x.reshape((2, 1, columns))? / columns as f64)? - 0.7)?;
+                let ours = layer.gather_forward(&x.to_dtype(dtype)?, &routes)?;
+                let ours = ours.to_dtype(DType::F32)?.reshape((4, ()))?;
+                let each = weight
+                    .contiguous()?
+                    .index_select(&routes.flatten_all()?, 0)?;
+                let rows = Tensor::cat(&[&x, &x], 1)?.reshape((4, 1, columns))?;
+                let exact = rows.matmul(&each.transpose(1, 2)?.contiguous()?)?;
+                let exact = exact.reshape((4, ()))?;
+                let size = exact.abs()?.max_all()?.to_scalar::<f32>()?;
+                let apart = (ours - exact)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(
+                    apart < TOLERANCE * size,
+                    "transposed={transposed}: {apart} of {size}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stacked_fp8_experts_on_the_cpu() -> inference_tensor::Result<()> {
+        stacked_fp8_experts_keep_their_scales(&Device::Cpu, DType::F32)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn stacked_fp8_experts_on_cuda() -> inference_tensor::Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        stacked_fp8_experts_keep_their_scales(&device, DType::BF16)
     }
 
     #[test]

@@ -55,6 +55,7 @@ impl GLM4MoeLoader {
                 attention_bias: cfg.attention_bias,
                 qk_norm: cfg.use_qk_norm,
             },
+            windowed: None,
             moe: Some(MoeSizing {
                 n_routed_experts: cfg.n_routed_experts,
                 moe_intermediate_size: cfg.moe_intermediate_size,

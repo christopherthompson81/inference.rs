@@ -10,11 +10,6 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::Hy3,
     NormalLoaderType::Hy4,
     NormalLoaderType::BailingMoeV3,
-    NormalLoaderType::Dots1,
-    NormalLoaderType::Dots3Note,
-    NormalLoaderType::Cohere,
-    NormalLoaderType::Cohere2,
-    NormalLoaderType::Cohere2Moe,
     NormalLoaderType::Step3p5,
     NormalLoaderType::MimoV2,
     NormalLoaderType::InternLm2,
@@ -25,7 +20,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMoe,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 85;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 91;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -47,6 +42,8 @@ pub enum CanonicalGgufArchitecture {
     Qwen4Exp,
     Starcoder2,
     DeepSeek2,
+    /// DeepSeek-V2's tensors and metadata under its own name.
+    Mistral4,
     DeepSeek32,
     DeepSeek4,
     Glm4,
@@ -73,6 +70,11 @@ pub enum CanonicalGgufArchitecture {
     Exaone,
     Exaone4,
     ExaoneMoe,
+    CommandR,
+    Cohere2,
+    Cohere2Moe,
+    Dots1,
+    Dots3Note,
     Minimax01,
     MinimaxM2,
     MinimaxM3,
@@ -137,6 +139,7 @@ impl CanonicalGgufArchitecture {
             Self::Qwen4Exp => "qwen4exp",
             Self::Starcoder2 => "starcoder2",
             Self::DeepSeek2 => "deepseek2",
+            Self::Mistral4 => "mistral4",
             Self::DeepSeek32 => "deepseek32",
             Self::DeepSeek4 => "deepseek4",
             Self::Glm4 => "glm4",
@@ -163,6 +166,11 @@ impl CanonicalGgufArchitecture {
             Self::Exaone => "exaone",
             Self::Exaone4 => "exaone4",
             Self::ExaoneMoe => "exaone-moe",
+            Self::CommandR => "command-r",
+            Self::Cohere2 => "cohere2",
+            Self::Cohere2Moe => "cohere2moe",
+            Self::Dots1 => "dots1",
+            Self::Dots3Note => "dots3note",
             Self::Minimax01 => "minimax-01",
             Self::MinimaxM2 => "minimax-m2",
             Self::MinimaxM3 => "minimax-m3",
@@ -236,7 +244,8 @@ impl FromStr for CanonicalGgufArchitecture {
             "qwen35moe" => Ok(Self::Qwen35Moe),
             "qwen4exp" => Ok(Self::Qwen4Exp),
             "starcoder2" => Ok(Self::Starcoder2),
-            "deepseek2" | "mistral4" => Ok(Self::DeepSeek2),
+            "deepseek2" => Ok(Self::DeepSeek2),
+            "mistral4" => Ok(Self::Mistral4),
             "deepseek32" => Ok(Self::DeepSeek32),
             "deepseek4" => Ok(Self::DeepSeek4),
             "glm4" => Ok(Self::Glm4),
@@ -263,6 +272,11 @@ impl FromStr for CanonicalGgufArchitecture {
             "exaone" => Ok(Self::Exaone),
             "exaone4" => Ok(Self::Exaone4),
             "exaone-moe" => Ok(Self::ExaoneMoe),
+            "command-r" => Ok(Self::CommandR),
+            "cohere2" => Ok(Self::Cohere2),
+            "cohere2moe" => Ok(Self::Cohere2Moe),
+            "dots1" => Ok(Self::Dots1),
+            "dots3note" => Ok(Self::Dots3Note),
             "minimax-01" => Ok(Self::Minimax01),
             "minimax-m2" => Ok(Self::MinimaxM2),
             "minimax-m3" => Ok(Self::MinimaxM3),
@@ -685,8 +699,8 @@ const DEEPSEEK2_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::DeepSeekV2,
     NormalLoaderType::DeepSeekV3,
     NormalLoaderType::GLM4MoeLite,
-    NormalLoaderType::Mistral4,
 ];
+const MISTRAL4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Mistral4];
 const DEEPSEEK32_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV32];
 const DEEPSEEK4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV4];
 const GLM4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4];
@@ -768,6 +782,11 @@ const BITNET_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::BitNet];
 const EXAONE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone];
 const EXAONE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone4];
 const EXAONE_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ExaoneMoe];
+const COMMAND_R_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Cohere];
+const COHERE2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Cohere2];
+const COHERE2_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Cohere2Moe];
+const DOTS1_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Dots1];
+const DOTS3_NOTE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Dots3Note];
 const MINIMAX_01_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Minimax01];
 const MINIMAX_M2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MinimaxM2];
 const MINIMAX_M3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MinimaxM3];
@@ -912,6 +931,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
     GgufSchema {
         architecture: CanonicalGgufArchitecture::DeepSeek2,
         compatible_loaders: DEEPSEEK2_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: MLA_METADATA,
+        required_tensors: MLA_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Mistral4,
+        compatible_loaders: MISTRAL4_LOADERS,
         rope_pairing: RopePairing::Adjacent,
         required_metadata: MLA_METADATA,
         required_tensors: MLA_TENSORS,
@@ -1424,6 +1451,46 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
+        architecture: CanonicalGgufArchitecture::CommandR,
+        compatible_loaders: COMMAND_R_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Cohere2,
+        compatible_loaders: COHERE2_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Cohere2Moe,
+        compatible_loaders: COHERE2_MOE_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Dots1,
+        compatible_loaders: DOTS1_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Dots3Note,
+        compatible_loaders: DOTS3_NOTE_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: DSA_METADATA,
+        required_tensors: DSA_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
         architecture: CanonicalGgufArchitecture::ExaoneMoe,
         compatible_loaders: EXAONE_MOE_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
@@ -1555,9 +1622,10 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     },
     NativeModelAdapter {
         loader: NormalLoaderType::Mistral4,
-        architectures: &[CanonicalGgufArchitecture::DeepSeek2],
+        architectures: &[CanonicalGgufArchitecture::Mistral4],
         layouts: &[
             GgufLayout::Direct,
+            GgufLayout::FusedGateUp,
             GgufLayout::SplitMlaKvB,
             GgufLayout::StackedExperts,
         ],
@@ -2080,6 +2148,43 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
+        loader: NormalLoaderType::Cohere,
+        architectures: &[CanonicalGgufArchitecture::CommandR],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Cohere2,
+        architectures: &[CanonicalGgufArchitecture::Cohere2],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Cohere2Moe,
+        architectures: &[CanonicalGgufArchitecture::Cohere2Moe],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::FusedGateUp,
+            GgufLayout::StackedExperts,
+        ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Dots1,
+        architectures: &[CanonicalGgufArchitecture::Dots1],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::FusedGateUp,
+            GgufLayout::StackedExperts,
+        ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Dots3Note,
+        architectures: &[CanonicalGgufArchitecture::Dots3Note],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::SplitMlaKvB,
+            GgufLayout::StackedExperts,
+        ],
+    },
+    NativeModelAdapter {
         loader: NormalLoaderType::ExaoneMoe,
         architectures: &[CanonicalGgufArchitecture::ExaoneMoe],
         layouts: &[
@@ -2531,6 +2636,7 @@ mod tests {
             CanonicalGgufArchitecture::Llama,
             CanonicalGgufArchitecture::Mistral3,
             CanonicalGgufArchitecture::DeepSeek2,
+            CanonicalGgufArchitecture::Mistral4,
             CanonicalGgufArchitecture::DeepSeek32,
             CanonicalGgufArchitecture::DeepSeek4,
             CanonicalGgufArchitecture::Glm4,
@@ -2547,6 +2653,10 @@ mod tests {
             CanonicalGgufArchitecture::InternLm2,
             CanonicalGgufArchitecture::MiniCpm,
             CanonicalGgufArchitecture::Arcee,
+            CanonicalGgufArchitecture::CommandR,
+            CanonicalGgufArchitecture::Cohere2,
+            CanonicalGgufArchitecture::Cohere2Moe,
+            CanonicalGgufArchitecture::Dots3Note,
             CanonicalGgufArchitecture::Nanbeige,
             CanonicalGgufArchitecture::Chameleon,
         ];
@@ -2567,10 +2677,12 @@ mod tests {
             (NormalLoaderType::Gemma2, GgufLayout::ShiftedRmsNorm),
             (NormalLoaderType::DeepSeekV2, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::DeepSeekV3, GgufLayout::SplitMlaKvB),
+            (NormalLoaderType::Mistral4, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::DeepSeekV32, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::GLM4MoeLite, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::GlmMoeDsa, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::Glm5Next, GgufLayout::SplitMlaKvB),
+            (NormalLoaderType::Dots3Note, GgufLayout::SplitMlaKvB),
             (
                 NormalLoaderType::GraniteMoeHybrid,
                 GgufLayout::GraniteSplitGateUp,

@@ -22,6 +22,7 @@ const EXPERTS: &str = ".experts.";
 const HOST_EXPERT_TENSOR: &str = ".trellis";
 // an NVFP4 expert's second level (ModelOpt's, compressed-tensors'): experts CUDA and Vulkan keep in host memory
 const NVFP4_EXPERT_GLOBALS: [&str; 2] = [".weight_scale_2", ".weight_global_scale"];
+const EXPERT_STACK_DIMS: usize = 3;
 const BLOCK_SCALE: &str = "weight_scale";
 const PACKED_CODES: &str = "weight_packed";
 const PACKED_SCALE: &str = "weight_scale";
@@ -80,6 +81,10 @@ fn runtime_tensor_bytes(
     // NVFP4's E4M3 block scales stay a byte each, inside the blocks the kernels read
     let block_scale = e4m3 && name.rsplit('.').next() == Some(BLOCK_SCALE);
     if is_sub_byte(view.dtype()) || !is_float(view.dtype()) || block_scale {
+        return Ok(stored_bytes);
+    }
+    // stacked experts keep their codes on every device
+    if e4m3 && view.shape().len() == EXPERT_STACK_DIMS {
         return Ok(stored_bytes);
     }
     let elements = view
@@ -525,6 +530,7 @@ mod tests {
             vec![0u8; ROWS * COLS / NVFP4_GROUP],
         );
         const COL_BLOCKS: usize = 2;
+        let stack = vec![0u8; 2 * ROWS * COLS];
         let (fp8, tensor_scale, block_scales) = (
             vec![0u8; ROWS * COLS],
             vec![0u8; DType::F32.size_in_bytes()],
@@ -555,6 +561,10 @@ mod tests {
                 "model.layers.0.self_attn.k_proj.weight_scale_inv",
                 TensorView::new(SafeDtype::F32, vec![1, COL_BLOCKS], &block_scales)?,
             ),
+            (
+                "model.layers.0.mlp.experts.down_proj",
+                TensorView::new(SafeDtype::F8_E4M3, vec![2, ROWS, COLS], &stack)?,
+            ),
         ]);
         serialize_to_file(tensors, None, &path)?;
         let layer_bytes = |dtype, cuda, vulkan| -> Result<usize> {
@@ -569,7 +579,8 @@ mod tests {
             )?;
             Ok(sizes.unwrap().layer_sizes_in_bytes[0])
         };
-        let nvfp4 = nibbles.len() + scales.len();
+        // and what every device keeps as stored
+        let nvfp4 = nibbles.len() + scales.len() + stack.len();
         let scales = tensor_scale.len() + block_scales.len();
         let fp8_bf16 = fp8.len() * DType::BF16.size_in_bytes();
         // CUDA keeps both layouts' E4M3 bytes where its kernels are built, Vulkan always

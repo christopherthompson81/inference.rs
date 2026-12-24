@@ -164,6 +164,8 @@ impl Glm4MoeConfig {
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
                 latent_hidden_size: None,
             }),
+            window: None,
+            windowed: None,
             attn: Glm4MoeAttnConfig {
                 num_key_value_heads: self.num_key_value_heads,
                 head_dim: self.head_dim(),

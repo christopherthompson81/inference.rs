@@ -1291,12 +1291,10 @@ pub(crate) fn plan(rows: &[((&'static str, String), KernelStats)], peaks: &Peaks
                 bound_ns: bound.min(k.ns) / k.ns * all.ns,
                 overlapped: all.count.saturating_sub(all.alone_count.max(all.waited)),
                 paired_overlapped: all.paired_overlapped,
-                traffic: (k.traffic > 0 && k.bytes > 0).then(|| {
-                    (
-                        k.traffic as f64 / k.bytes as f64,
-                        k.traffic as f64 / k.ns / peaks.read_gbps,
-                    )
-                }),
+                traffic: (k.traffic > 0 && k.bytes > 0).then_some((
+                    k.traffic as f64 / k.bytes as f64,
+                    k.traffic as f64 / k.ns / peaks.read_gbps,
+                )),
                 waves: all
                     .resident
                     .map(|(resident, limit)| (all.wave_idle / all.ns, resident, limit))

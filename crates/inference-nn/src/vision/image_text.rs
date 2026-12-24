@@ -304,3 +304,54 @@ impl<A: LayerAttention, F: LayerFfn> MultimodalModel for ImageTextModel<A, F> {
         Some(&self.encoder_cache)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+    use crate::media_inputs::image_prompt::ImageGrid;
+
+    struct CountingTower(Arc<AtomicUsize>);
+
+    impl ImageTower for CountingTower {
+        fn encode(&self, image: &PromptImage) -> Result<Tensor> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(image.pixels.clone())
+        }
+
+        fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn an_image_seen_before_is_not_encoded_again() -> Result<()> {
+        let encoded = Arc::new(AtomicUsize::new(0));
+        let tower = CountingTower(encoded.clone());
+        let image = |hash: u8| -> Result<PromptImage> {
+            Ok(PromptImage {
+                pixels: Tensor::full(f32::from(hash), (1, 2), &Device::Cpu)?,
+                grid: ImageGrid {
+                    whole: (1, 1),
+                    slices: None,
+                },
+                hash: u64::from(hash),
+                token: 0,
+            })
+        };
+        let cache = Mutex::new(EncoderCacheManager::new(ENCODER_CACHE_IMAGES));
+        encode_images(&tower, &[image(1)?, image(2)?], &cache)?;
+        let again = encode_images(&tower, &[image(2)?, image(3)?, image(1)?], &cache)?;
+
+        assert_eq!(encoded.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            again.to_vec2::<f32>()?,
+            [[2f32, 2.], [3., 3.], [1., 1.]].map(Vec::from)
+        );
+        Ok(())
+    }
+}

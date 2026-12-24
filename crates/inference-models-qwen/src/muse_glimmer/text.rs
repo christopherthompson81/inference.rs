@@ -599,6 +599,7 @@ impl TextModel {
     // the sliding layers keep only their window's K/V, in a pool apart from the full-attention layers'
     pub(super) fn model_config_like(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         Arc::new(WindowedModelConfig {
+            windowed: None,
             base: self.cfg.clone(),
             layer_windows: self.layer_windows.clone(),
             prefix_features: Some(PrefixPrefillAttentionFeatures::default()),
@@ -938,6 +939,7 @@ mod tests {
     fn only_sliding_layers_are_windowed() {
         let config: TextConfig = serde_json::from_str("{}").unwrap();
         let windowed = WindowedModelConfig {
+            windowed: None,
             base: model_config_metadata(&config, 1),
             layer_windows: config.layer_windows().unwrap(),
             prefix_features: Some(PrefixPrefillAttentionFeatures::default()),

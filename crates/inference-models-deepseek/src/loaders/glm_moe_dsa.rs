@@ -62,6 +62,7 @@ impl GlmMoeDsaLoader {
                 dsa: Some(cfg.dsa_config()),
                 dsa_full_layers: cfg.dsa_full_layers(),
             },
+            windowed: None,
             moe: cfg.n_routed_experts.map(|n_routed_experts| MoeSizing {
                 n_routed_experts,
                 moe_intermediate_size: cfg.moe_intermediate_size,

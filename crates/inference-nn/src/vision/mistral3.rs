@@ -81,6 +81,11 @@ impl Mistral3VisionConfig {
         self.num_channels * h * self.patch_size.pow(2) + h + self.num_hidden_layers * layer
     }
 
+    /// The most values the tower holds at once: the feed-forward's gate and up projections outgrow the rest.
+    pub fn max_act_elems(&self) -> usize {
+        2 * self.max_patches() * self.intermediate_size
+    }
+
     /// The most patches an image has.
     pub fn max_patches(&self) -> usize {
         (self.image_size / self.patch_size).pow(2)
@@ -615,6 +620,14 @@ pub struct Mistral3ProjectorConfig {
     pub projector_hidden_act: crate::layers::Activation,
     pub spatial_merge_size: usize,
     pub patch_size: usize,
+}
+
+impl Mistral3ProjectorConfig {
+    /// Weight elements of the projector, for sizing.
+    pub fn weight_elems(&self) -> usize {
+        let (vision, text) = (self.vision_hidden_size, self.text_hidden_size);
+        vision + (vision * self.spatial_merge_size).pow(2) + (vision + text) * text
+    }
 }
 
 struct Mistral3PatchMerger {

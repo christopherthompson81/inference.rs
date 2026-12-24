@@ -11,7 +11,9 @@ use inference::{
 use inference_nn::{kv_cache::CPU_KV_F32_ENV, loaders::QK_ROPE_LAYOUT_CONFIG_KEY};
 use serde_json::{Value, json};
 
-use crate::tiny_harness::{ReferenceLogits, assert_matches_reference_logits, max_abs_diff};
+use crate::tiny_harness::{
+    ReferenceLogits, assert_matches_reference_logits, max_abs_diff, reference_decode_diff,
+};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/published_tiny");
 const TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
@@ -22,6 +24,8 @@ const CPU_TOL: f32 = 2e-4;
 const CUDA_TOL: f32 = 2e-2;
 // a wrong variant must miss the reference by this much for the fixture to count as able to see it
 const VISIBLE: f32 = 5.0 * CUDA_TOL;
+
+const GIVEN_TOKENS: [usize; 3] = [0, 2, 4];
 
 #[derive(serde::Deserialize)]
 struct Golden {
@@ -188,6 +192,43 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Prompts of different lengths together, each the golden one with some of its answer already given.
+#[tokio::test]
+async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let mut failures = Vec::new();
+    for name in ["cohere", "cohere2", "cohere2_moe", "dots1", "dots3"] {
+        let Golden { prompt, reference } = golden(name)?;
+        let rows = reference.logits.len() - reference.tokens.len();
+        let dir = checkpoint(name, None)?;
+        for device in devices() {
+            for paged in [false, true] {
+                let label = format!("{name} on {} paged={paged}", device.unwrap_or("cpu"));
+                let tol = if device.is_some() { CUDA_TOL } else { CPU_TOL };
+                let model = load_safetensors(dir.path(), device, paged).await?;
+                let answers = GIVEN_TOKENS.map(|given| {
+                    let (known, wanted) = reference.tokens.split_at(given);
+                    let prompt = [&prompt[..], known].concat();
+                    let logits = &reference.logits[rows + given..];
+                    let (label, model) = (&label, &model);
+                    async move { reference_decode_diff(label, model, &prompt, wanted, logits).await }
+                });
+                for (given, diff) in GIVEN_TOKENS
+                    .iter()
+                    .zip(futures::future::join_all(answers).await)
+                {
+                    match diff {
+                        Ok(diff) if diff < tol => {}
+                        other => failures.push(format!("{label}, {given} given: {other:?}")),
+                    }
+                }
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn maple() -> anyhow::Result<()> {
     check_published(Published {
@@ -212,6 +253,99 @@ async fn arcee() -> anyhow::Result<()> {
         paged: true,
         gguf_alone: true,
         wrong: vec![adjacent_rope(), json!({"rope_scaling": null})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cohere() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "cohere",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({QK_ROPE_LAYOUT_CONFIG_KEY: "half_split"}),
+            json!({"rope_theta": 10_000}),
+            json!({"logit_scale": 1.0}),
+        ],
+    })
+    .await
+}
+
+// q and k norms with weights for each head
+#[tokio::test]
+async fn cohere_plus() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "cohere_plus",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"use_qk_norm": false})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cohere2() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "cohere2",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"sliding_window": 9}),
+            json!({"sliding_window_pattern": 3}),
+            json!({"layer_types": vec!["sliding_attention"; 4]}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cohere2_moe() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "cohere2_moe",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"rms_norm_eps": null}),
+            json!({"expert_selection_fn": "softmax"}),
+            json!({"norm_topk_prob": true}),
+            json!({"prefix_dense_sliding_window_pattern": 2}),
+            json!({"layer_types": vec!["full_attention"; 5]}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dots1() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "dots1",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"rope_theta": 10000.0}),
+            json!({"norm_topk_prob": false}),
+            json!({"routed_scaling_factor": 1.0}),
+            json!({"num_experts_per_tok": 3}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dots3() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "dots3",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"apply_mla_qkv_lora_rescale": false}),
+            json!({"swa_rope_theta": 80_000_000.0}),
+            json!({"rope_theta": 50_000.0}),
+            json!({"sliding_window_size": 24}),
+            json!({"index_topk": 24}),
+            json!({"norm_topk_prob": false}),
+        ],
     })
     .await
 }

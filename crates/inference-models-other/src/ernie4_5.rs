@@ -150,6 +150,7 @@ impl MoeConfig {
             intermediate_size: self.moe_intermediate_size * self.moe_num_shared_experts,
             name: SHARED_EXPERTS,
             gated: false,
+            averaged: false,
         });
         Ok(DecoderSpec {
             moe: Some(MoeSpec {

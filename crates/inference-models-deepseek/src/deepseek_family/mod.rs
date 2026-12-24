@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::Arc};
 use inference_quant::{QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarBuilder};
 use inference_tensor::{DType, Device, DeviceLocation, Module, Result, Tensor};
 
-pub use mla::{MlaAttention, MlaConfig, mla_softmax_scale};
+pub use mla::{MlaAttention, MlaConfig, OutputGate, mla_softmax_scale};
 
 use crate::model::{NormalLoadingMetadata, NormalModel};
 use crate::{
@@ -42,6 +42,18 @@ pub struct FamilyConfig<A> {
     pub quantization_config: Option<QuantizedConfig>,
     pub moe: Option<MoeSpec>,
     pub attn: A,
+    /// The sliding window these layers attend over.
+    pub window: Option<usize>,
+    pub windowed: Option<WindowedLayers<A>>,
+}
+
+/// The layers of a stack that attend over a window, in a geometry of their own.
+#[derive(Clone, Debug)]
+pub struct WindowedLayers<A> {
+    /// One entry a layer, the draft layers after the stack's included.
+    pub layers: Vec<bool>,
+    /// The model's config as those layers read it.
+    pub cfg: Box<FamilyConfig<A>>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +82,14 @@ pub enum SharedExpert {
 }
 
 impl<A> FamilyConfig<A> {
+    /// The config layer `layer_idx` is built from.
+    pub fn for_layer(&self, layer_idx: usize) -> &Self {
+        match &self.windowed {
+            Some(windowed) if windowed.layers.get(layer_idx) == Some(&true) => &windowed.cfg,
+            _ => self,
+        }
+    }
+
     pub fn kv_layer_count(&self) -> usize {
         self.num_hidden_layers + self.mtp_layers
     }
@@ -437,6 +457,7 @@ impl LayerFfn for MoeOrMlp {
 struct FamilyLayers<'a, T: FamilyAttention> {
     cfg: &'a FamilyConfig<T::Config>,
     ropes: HashMap<DeviceLocation, Arc<T::Rope>>,
+    windowed_ropes: HashMap<DeviceLocation, Arc<T::Rope>>,
     real_device: Device,
     dsa_shared: Arc<crate::dsa::DsaSharedState>,
 }
@@ -446,7 +467,7 @@ impl<T: FamilyAttention> LayerBuilder for FamilyLayers<'_, T> {
     type Ffn = MoeOrMlp;
 
     fn build(&self, load: &LayerLoad<'_>, vb: ShardedVarBuilder) -> Result<(T, MoeOrMlp)> {
-        let cfg = self.cfg;
+        let cfg = self.cfg.for_layer(load.layer_idx);
         let ctx = LayerCtx {
             cfg,
             mapper: load.mapper,
@@ -456,8 +477,11 @@ impl<T: FamilyAttention> LayerBuilder for FamilyLayers<'_, T> {
             dsa_shared: Some(&self.dsa_shared),
             dsa_aux_layer_idx: None,
         };
-        let rotary_emb = self
-            .ropes
+        let ropes = match cfg.window {
+            Some(_) => &self.windowed_ropes,
+            None => &self.ropes,
+        };
+        let rotary_emb = ropes
             .get(&load.device.location())
             .expect("No RoPE for device location!")
             .clone();
@@ -521,7 +545,9 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
     attention_mechanism: AttentionImplementation,
     model_prefix: &'static str,
 ) -> Result<FamilyModel<T>> {
-    let layer_windows = vec![None; cfg.num_hidden_layers];
+    let layer_windows = (0..cfg.num_hidden_layers)
+        .map(|layer| cfg.for_layer(layer).window)
+        .collect::<Vec<_>>();
     let module_names = crate::decoder::ModuleNames {
         model: model_prefix,
         ..crate::decoder::ModuleNames::HF
@@ -557,22 +583,26 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
         normal_loading_metadata,
         &attention_mechanism,
         |mapper, real_device| {
-            let ropes = crate::device_map::per_layer_device(
-                mapper,
-                cfg.num_hidden_layers,
-                real_device,
-                |device| {
-                    T::rope(
-                        cfg,
-                        mapper.activation_dtype_on(device).unwrap_or(dtype),
-                        device,
-                        is_gptx,
-                    )
-                },
-            )?;
+            let ropes = |cfg: &FamilyConfig<T::Config>| {
+                crate::device_map::per_layer_device(
+                    mapper,
+                    cfg.num_hidden_layers,
+                    real_device,
+                    |device| {
+                        T::rope(
+                            cfg,
+                            mapper.activation_dtype_on(device).unwrap_or(dtype),
+                            device,
+                            is_gptx,
+                        )
+                    },
+                )
+            };
+            let windowed = cfg.windowed.as_ref().map(|windowed| ropes(&windowed.cfg));
             Ok(FamilyLayers::<T> {
                 cfg,
-                ropes,
+                ropes: ropes(cfg)?,
+                windowed_ropes: windowed.transpose()?.unwrap_or_default(),
                 real_device: real_device.clone(),
                 dsa_shared: Arc::new(crate::dsa::DsaSharedState::default()),
             })
@@ -589,6 +619,15 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
         metadata,
     )?
     .with_logit_scale(cfg.logit_scale);
+    if let Some(windowed) = &cfg.windowed {
+        let metadata = T::model_metadata(
+            &windowed.cfg,
+            &attention_mechanism,
+            model.device(),
+            world_size,
+        );
+        model = model.with_windowed_metadata(metadata);
+    }
     if let Some(aux) = T::auxiliary_paged_layers(cfg) {
         model = model.with_auxiliary_paged_layers(aux);
     }
@@ -620,6 +659,7 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
     stack_mapper: &dyn DeviceMapper,
 ) -> Result<MtpHead<StandardMtpBlock<T, MoeOrMlp>>> {
     let mtp_idx = cfg.num_hidden_layers;
+    let cfg = cfg.for_layer(mtp_idx);
     let vb_model = vb.pp("model");
     let vb_mtp = vb_model.pp("layers").pp(mtp_idx);
     if !crate::layers::contains_tensor_or_weight_source(&vb_mtp.pp("eh_proj"), "weight") {

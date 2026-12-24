@@ -156,6 +156,7 @@ impl DeviceMappedModelLoader for GptOssLoader {
             kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
         };
         Ok(Box::new(crate::paged_attention::WindowedModelConfig {
+            windowed: None,
             layer_windows: parsed.layer_windows(),
             prefix_features: None,
             base: cfg,

@@ -10,7 +10,6 @@ use inference_quant::{QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarB
 use inference_tensor::{D, DType, Device, IndexOp, Module, Result, Tensor, nn::LayerNorm};
 
 use crate::{
-    kv_cache::{NormalCache, SingleCache},
     layers::{DeepSeekV2RotaryEmbedding, layer_norm},
     mla::{MlaKvBProjection, MlaWeights},
     ops::SplitOp,
@@ -206,17 +205,12 @@ pub struct DsaIndexer {
     kpool_gate: Option<KpoolGate>,
     kpool_ape: Option<Tensor>,
     cfg: DsaConfig,
-    max_seq_len: usize,
-    // Non-paged indexer key and pool-gate caches (`[bs, seq_len, index_head_dim]`).
-    k_cache: Mutex<Option<SingleCache>>,
-    gate_cache: Mutex<Option<SingleCache>>,
 }
 
 impl DsaIndexer {
     pub fn load(
         hidden_size: usize,
         q_lora_rank: usize,
-        max_seq_len: usize,
         cfg: DsaConfig,
         quantization_config: &Option<QuantizedConfig>,
         vb: ShardedVarBuilder,
@@ -292,9 +286,6 @@ impl DsaIndexer {
             kpool_gate,
             kpool_ape,
             cfg,
-            max_seq_len,
-            k_cache: Mutex::new(None),
-            gate_cache: Mutex::new(None),
         })
     }
 
@@ -396,78 +387,89 @@ impl DsaIndexer {
         })
     }
 
-    fn append_non_paged_cache(
-        slot: &Mutex<Option<SingleCache>>,
-        max_seq_len: usize,
-        tensor: &Tensor,
-        prev_len: usize,
-        label: &str,
-    ) -> Result<Tensor> {
-        let bs = tensor.dim(0)?;
-        let mut guard = slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cache = guard.get_or_insert_with(|| {
-            SingleCache::new(
-                1,
-                max_seq_len,
-                NormalCache::CACHE_GROW_SIZE.min(max_seq_len).max(1),
-            )
-        });
-        let batch_changed = cache
-            .all_data()
-            .is_some_and(|buf| buf.dim(0).ok() != Some(bs));
-        if prev_len == 0 || batch_changed {
-            cache.reset();
-        } else if cache.current_seq_len() > prev_len {
-            cache.set_len(prev_len)?;
-        }
-        cache.append(tensor)?;
-        cache
-            .current_data()?
-            .ok_or_else(|| inference_tensor::Error::msg(format!("{label} empty after append")))
+    // the K cache's extra heads that hold a token's indexer key and pool gate
+    fn rider_heads(&self, head_dim: usize) -> usize {
+        let gate = if self.cfg.uses_kpool() {
+            self.cfg.index_head_dim
+        } else {
+            0
+        };
+        (self.cfg.index_head_dim + gate).div_ceil(head_dim)
     }
 
-    /// Updates the non-paged indexer key (and gate) caches (synced to `prev_len`) and returns an
-    /// additive `[bs, 1, seq_len, total_len]` sparse+causal mask past `sparse_threshold()`.
-    pub fn update_non_paged_and_mask(
+    /// `k` (`[bs, heads, seq_len, head_dim]`) with this step's indexer keys and gates as extra heads, so a non-paged cache
+    /// keeps them with their sequence.
+    pub fn with_riders(&self, step: &DsaStepInputs, k: &Tensor) -> Result<Tensor> {
+        let (bs, _, seq_len, head_dim) = k.dims4()?;
+        let heads = self.rider_heads(head_dim);
+        let riders = match &step.gate {
+            Some(gate) => Tensor::cat(&[&step.k, gate], D::Minus1)?,
+            None => step.k.clone(),
+        };
+        let padding = heads * head_dim - riders.dim(D::Minus1)?;
+        let riders = riders
+            .pad_with_zeros(D::Minus1, 0, padding)?
+            .reshape((bs, seq_len, heads, head_dim))?
+            .transpose(1, 2)?
+            .to_dtype(k.dtype())?;
+        Tensor::cat(&[k, &riders], 1)
+    }
+
+    /// Splits what the cache returned for `with_riders`' keys into the attention's keys and, past `sparse_threshold()`, an
+    /// additive `[bs, 1, seq_len, total_len]` sparse+causal mask.
+    pub fn split_riders(
         &self,
         step: &DsaStepInputs,
+        cached: &Tensor,
+        prev_len: usize,
+        mask_dtype: DType,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let (bs, all_heads, total_len, head_dim) = cached.dims4()?;
+        let riders = self.rider_heads(head_dim);
+        let k = cached.narrow(1, 0, all_heads - riders)?;
+        if total_len <= self.cfg.sparse_threshold() {
+            return Ok((k, None));
+        }
+        let riders = cached
+            .narrow(1, all_heads - riders, riders)?
+            .transpose(1, 2)?
+            .reshape((bs, total_len, riders * head_dim))?;
+        let width = self.cfg.index_head_dim;
+        let keys = riders.narrow(D::Minus1, 0, width)?;
+        let gate = match self.cfg.uses_kpool() {
+            true => Some(riders.narrow(D::Minus1, width, width)?),
+            false => None,
+        };
+        let mask = self.sparse_mask(step, &keys, gate.as_ref(), prev_len, mask_dtype)?;
+        Ok((k, mask))
+    }
+
+    /// Computes an additive sparse+causal mask `[bs, 1, seq_len, seq_len]` without touching any cache
+    /// (used when paged metadata is absent, e.g. imatrix calibration prompts).
+    pub fn uncached_mask(&self, step: &DsaStepInputs, mask_dtype: DType) -> Result<Option<Tensor>> {
+        self.sparse_mask(step, &step.k, step.gate.as_ref(), 0, mask_dtype)
+    }
+
+    fn sparse_mask(
+        &self,
+        step: &DsaStepInputs,
+        keys: &Tensor,
+        gates: Option<&Tensor>,
         prev_len: usize,
         mask_dtype: DType,
     ) -> Result<Option<Tensor>> {
         let (bs, seq_len, _) = step.k.dims3()?;
-        let k_all = Self::append_non_paged_cache(
-            &self.k_cache,
-            self.max_seq_len,
-            &step.k,
-            prev_len,
-            "DSA indexer cache",
-        )?;
-        let gate_all = match &step.gate {
-            Some(gate) => Some(Self::append_non_paged_cache(
-                &self.gate_cache,
-                self.max_seq_len,
-                gate,
-                prev_len,
-                "DSA k-pool gate cache",
-            )?),
-            None => None,
-        };
-
-        let total_len = k_all.dim(1)?;
+        let total_len = keys.dim(1)?;
         if total_len <= self.cfg.sparse_threshold() {
             return Ok(None);
         }
-
         let mut masks = Vec::with_capacity(bs);
         for b in 0..bs {
             let q_b = step.q.i(b)?;
-            let k_b = k_all.i(b)?;
+            let k_b = keys.i(b)?;
             let w_b = step.weights.i(b)?;
             let topk_b = if self.cfg.uses_kpool() {
-                let g_b = gate_all
-                    .as_ref()
+                let g_b = gates
                     .ok_or_else(|| {
                         inference_tensor::Error::msg("DSA k-pool gate missing for selection")
                     })?
@@ -478,41 +480,6 @@ impl DsaIndexer {
             };
             let mask_b =
                 build_sparse_causal_mask(&topk_b, seq_len, total_len, prev_len, mask_dtype)?;
-            masks.push(mask_b.unsqueeze(0)?.unsqueeze(1)?);
-        }
-        let mask = if masks.len() == 1 {
-            masks.pop().unwrap()
-        } else {
-            Tensor::cat(&masks, 0)?
-        };
-        Ok(Some(mask))
-    }
-
-    /// Computes an additive sparse+causal mask `[bs, 1, seq_len, seq_len]` without touching any cache
-    /// (used when paged metadata is absent, e.g. imatrix calibration prompts).
-    pub fn uncached_mask(&self, step: &DsaStepInputs, mask_dtype: DType) -> Result<Option<Tensor>> {
-        let (bs, seq_len, _) = step.k.dims3()?;
-        if seq_len <= self.cfg.sparse_threshold() {
-            return Ok(None);
-        }
-        let mut masks = Vec::with_capacity(bs);
-        for b in 0..bs {
-            let q_b = step.q.i(b)?;
-            let k_b = step.k.i(b)?;
-            let w_b = step.weights.i(b)?;
-            let topk_b = if self.cfg.uses_kpool() {
-                let g_b = step
-                    .gate
-                    .as_ref()
-                    .ok_or_else(|| {
-                        inference_tensor::Error::msg("DSA k-pool gate missing for selection")
-                    })?
-                    .i(b)?;
-                self.select_topk_seq_kpool(&q_b, &k_b, &g_b, &w_b, 0)?
-            } else {
-                self.select_topk_seq(&q_b, &k_b, &w_b, 0)?
-            };
-            let mask_b = build_sparse_causal_mask(&topk_b, seq_len, seq_len, 0, mask_dtype)?;
             masks.push(mask_b.unsqueeze(0)?.unsqueeze(1)?);
         }
         let mask = if masks.len() == 1 {
@@ -1549,7 +1516,7 @@ mod tests {
             make(cfg.index_n_heads, hidden, 1.3)?,
         );
         let vb = inference_quant::ShardedSafeTensors::wrap(tensors, DType::F32, dev);
-        DsaIndexer::load(hidden, q_lora, 64, cfg, &None, vb.clone(), vb)
+        DsaIndexer::load(hidden, q_lora, cfg, &None, vb.clone(), vb)
     }
 
     #[test]
@@ -1641,20 +1608,26 @@ mod tests {
         let qr0 = Tensor::randn(0f32, 1.0, (1, 3, 12), &dev)?;
         let pos0 = Tensor::arange(0u32, 3, &dev)?;
         let step0 = indexer.project_and_rotate(&hs0, &qr0, Some(&rope), Some(&pos0))?;
-        assert!(
-            indexer
-                .update_non_paged_and_mask(&step0, 0, DType::F32)?
-                .is_none()
+        // attention heads narrower than an indexer key, which then takes two of them
+        let k0 = Tensor::randn(0f32, 1.0, (1, 2, 3, 6), &dev)?;
+        let cached = indexer.with_riders(&step0, &k0)?;
+        assert_eq!(cached.dims(), &[1, 4, 3, 6]);
+        let (k, mask) = indexer.split_riders(&step0, &cached, 0, DType::F32)?;
+        assert_eq!(
+            k.flatten_all()?.to_vec1::<f32>()?,
+            k0.flatten_all()?.to_vec1::<f32>()?
         );
+        assert!(mask.is_none());
 
         // Second call: 4 more tokens -> total_len = 7 > index_topk (4) -> returns [1, 1, 4, 7] mask.
         let hs1 = Tensor::randn(0f32, 1.0, (1, 4, 16), &dev)?;
         let qr1 = Tensor::randn(0f32, 1.0, (1, 4, 12), &dev)?;
         let pos1 = Tensor::arange(3u32, 7, &dev)?;
         let step1 = indexer.project_and_rotate(&hs1, &qr1, Some(&rope), Some(&pos1))?;
-        let mask = indexer
-            .update_non_paged_and_mask(&step1, 3, DType::F32)?
-            .expect("sparse mask expected past index_topk");
+        let k1 = Tensor::randn(0f32, 1.0, (1, 2, 4, 6), &dev)?;
+        let cached = Tensor::cat(&[&cached, &indexer.with_riders(&step1, &k1)?], 2)?;
+        let (_, mask) = indexer.split_riders(&step1, &cached, 3, DType::F32)?;
+        let mask = mask.expect("sparse mask expected past index_topk");
         assert_eq!(mask.dims(), &[1, 1, 4, 7]);
         let rows = mask.i((0, 0))?.to_vec2::<f32>()?;
         for (r, row) in rows.iter().enumerate() {

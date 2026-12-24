@@ -144,181 +144,6 @@ pub fn block_aligned_sliding_window_start(
     ((full_len - retained_len) / block_size) * block_size
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        MemoryGpuConfig, PagedAttentionConfig, PagedCacheType, block_aligned_sliding_window_start,
-        fit_post_load_cache_budget, planned_vulkan_arena_cap, vulkan_activation_reserve_bytes,
-    };
-
-    #[test]
-    fn vulkan_measured_reserve_and_arena_cap_respect_headroom() {
-        const MIB: usize = 1024 * 1024;
-        // cold-start iGPU falls back to 2 GiB; discrete keeps requested reserve
-        assert_eq!(
-            vulkan_activation_reserve_bytes(false, 0, 512 * MIB),
-            2048 * MIB
-        );
-        assert_eq!(
-            vulkan_activation_reserve_bytes(true, 0, 512 * MIB),
-            512 * MIB
-        );
-        // measured high-water mark adds 12.5% headroom aligned to 64 MiB
-        assert_eq!(
-            vulkan_activation_reserve_bytes(false, 1024 * MIB, 512 * MIB),
-            1152 * MIB
-        );
-        // arena cap stays within planned activation budget and leaves CUDA-equivalent free floor
-        let cap = planned_vulkan_arena_cap(8192 * MIB, 24576 * MIB, 4096 * MIB, 2000 * MIB);
-        assert_eq!(cap, 2048 * MIB);
-        // when remaining headroom after KV + free floor is tighter, cap clamps to it (min 1 block)
-        let tight = planned_vulkan_arena_cap(4096 * MIB, 24576 * MIB, 3072 * MIB, 2000 * MIB);
-        assert_eq!(tight, 512 * MIB);
-    }
-
-    #[test]
-    fn sliding_window_retains_prior_window_and_whole_query() {
-        assert_eq!(block_aligned_sliding_window_start(100, 1, 4, 32), 96);
-        assert_eq!(block_aligned_sliding_window_start(100, 10, 4, 32), 64);
-        assert_eq!(block_aligned_sliding_window_start(8, 8, 4, 32), 0);
-
-        for full_len in 1..130 {
-            for query_len in 1..=full_len {
-                for window in [1, 2, 4, 31, 32, 33, 128] {
-                    let start = block_aligned_sliding_window_start(full_len, query_len, window, 32);
-                    let required_start =
-                        full_len.saturating_sub(window.saturating_sub(1).saturating_add(query_len));
-                    assert!(start <= required_start);
-                    assert!(required_start - start < 32);
-                }
-            }
-        }
-    }
-
-    // what the cache is built at, which the device map and the default cache's size must count too
-    #[cfg(feature = "vulkan")]
-    #[test]
-    fn a_vulkan_cache_under_f32_activations_is_sized_as_f16() {
-        use super::{
-            KvCacheLayout, ModelConfigMetadata, PagedCacheLayers, cache_plan, kv_bytes_per_token,
-        };
-        use inference_tensor::{DType, Device};
-        let Ok(vk) = Device::new_vulkan(0) else {
-            return;
-        };
-        let model = ModelConfigMetadata {
-            max_seq_len: 4096,
-            num_layers: 2,
-            hidden_size: 256,
-            num_kv_heads: 2,
-            num_attn_heads: 4,
-            sliding_window: None,
-            k_head_dim: 64,
-            v_head_dim: 64,
-            kv_cache_layout: KvCacheLayout::Standard,
-        };
-        let plan = cache_plan(PagedCacheType::Auto, &PagedCacheLayers::default(), &model);
-        assert_eq!(
-            kv_bytes_per_token(&plan, DType::F32, &vk, &model),
-            kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model)
-        );
-        assert_ne!(
-            kv_bytes_per_token(&plan, DType::F32, &Device::Cpu, &model),
-            kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model)
-        );
-    }
-
-    #[test]
-    fn base_device_reservation_rejects_additive_overflow() -> anyhow::Result<()> {
-        let config = PagedAttentionConfig::new(
-            Some(32),
-            MemoryGpuConfig::MbAmount(1),
-            PagedCacheType::Auto,
-        )?
-        .with_base_device_memory_reservation(usize::MAX)?;
-
-        let error = config
-            .with_base_device_memory_reservation(1)
-            .expect_err("reservation addition should overflow");
-        assert!(
-            error
-                .to_string()
-                .contains("paged attention device memory reservation overflow")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn recurrent_checkpoint_lanes_default_to_one_fixed_lane() -> anyhow::Result<()> {
-        let config = PagedAttentionConfig::new(
-            Some(32),
-            MemoryGpuConfig::MbAmount(1),
-            PagedCacheType::Auto,
-        )?;
-        assert_eq!(config.recurrent_checkpoint_lanes, 1);
-        assert!(!config.recurrent_checkpoint_lanes_auto);
-        Ok(())
-    }
-
-    #[test]
-    fn activation_reservation_is_idempotent_and_device_specific() -> anyhow::Result<()> {
-        let mut config = PagedAttentionConfig::new(
-            Some(32),
-            MemoryGpuConfig::Utilization(0.85),
-            PagedCacheType::Auto,
-        )?
-        .with_base_device_memory_reservation(4 * 1024 * 1024 * 1024)?;
-        config.reserve_activation_memory(512 * 1024 * 1024, 256 * 1024 * 1024);
-        config.reserve_activation_memory(256 * 1024 * 1024, 128 * 1024 * 1024);
-
-        let reservations = config.memory_reservations()?;
-        assert_eq!(
-            reservations.primary_device_bytes,
-            4 * 1024 * 1024 * 1024 + 512 * 1024 * 1024
-        );
-        assert_eq!(reservations.secondary_device_bytes, 256 * 1024 * 1024);
-        Ok(())
-    }
-
-    #[test]
-    fn post_load_cache_budget_preserves_memory_mode_semantics() -> anyhow::Result<()> {
-        assert_eq!(
-            fit_post_load_cache_budget(MemoryGpuConfig::Utilization(0.85), 40_000, 35_000)?,
-            35_000
-        );
-        assert_eq!(
-            fit_post_load_cache_budget(
-                MemoryGpuConfig::BestEffortMbAmount {
-                    target_mb: 40_000,
-                    min_mb: Some(30_000),
-                },
-                40_000,
-                35_000,
-            )?,
-            35_000
-        );
-        assert!(
-            fit_post_load_cache_budget(
-                MemoryGpuConfig::BestEffortMbAmount {
-                    target_mb: 40_000,
-                    min_mb: Some(36_000),
-                },
-                40_000,
-                35_000,
-            )
-            .is_err()
-        );
-        assert!(
-            fit_post_load_cache_budget(MemoryGpuConfig::MbAmount(40_000), 40_000, 35_000,).is_err()
-        );
-        assert!(
-            fit_post_load_cache_budget(MemoryGpuConfig::ContextSize(131_072), 40_000, 35_000,)
-                .is_err()
-        );
-        Ok(())
-    }
-}
-
 /// All memory counts in MB. Default for block size is 32.
 #[derive(Clone, Copy, Debug)]
 pub struct PagedAttentionConfig {
@@ -1101,4 +926,179 @@ pub fn calculate_cache_config(
         kv_cache_group_ids: config.kv_cache_group_ids(),
         sliding,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MemoryGpuConfig, PagedAttentionConfig, PagedCacheType, block_aligned_sliding_window_start,
+        fit_post_load_cache_budget, planned_vulkan_arena_cap, vulkan_activation_reserve_bytes,
+    };
+
+    #[test]
+    fn vulkan_measured_reserve_and_arena_cap_respect_headroom() {
+        const MIB: usize = 1024 * 1024;
+        // cold-start iGPU falls back to 2 GiB; discrete keeps requested reserve
+        assert_eq!(
+            vulkan_activation_reserve_bytes(false, 0, 512 * MIB),
+            2048 * MIB
+        );
+        assert_eq!(
+            vulkan_activation_reserve_bytes(true, 0, 512 * MIB),
+            512 * MIB
+        );
+        // measured high-water mark adds 12.5% headroom aligned to 64 MiB
+        assert_eq!(
+            vulkan_activation_reserve_bytes(false, 1024 * MIB, 512 * MIB),
+            1152 * MIB
+        );
+        // arena cap stays within planned activation budget and leaves CUDA-equivalent free floor
+        let cap = planned_vulkan_arena_cap(8192 * MIB, 24576 * MIB, 4096 * MIB, 2000 * MIB);
+        assert_eq!(cap, 2048 * MIB);
+        // when remaining headroom after KV + free floor is tighter, cap clamps to it (min 1 block)
+        let tight = planned_vulkan_arena_cap(4096 * MIB, 24576 * MIB, 3072 * MIB, 2000 * MIB);
+        assert_eq!(tight, 512 * MIB);
+    }
+
+    #[test]
+    fn sliding_window_retains_prior_window_and_whole_query() {
+        assert_eq!(block_aligned_sliding_window_start(100, 1, 4, 32), 96);
+        assert_eq!(block_aligned_sliding_window_start(100, 10, 4, 32), 64);
+        assert_eq!(block_aligned_sliding_window_start(8, 8, 4, 32), 0);
+
+        for full_len in 1..130 {
+            for query_len in 1..=full_len {
+                for window in [1, 2, 4, 31, 32, 33, 128] {
+                    let start = block_aligned_sliding_window_start(full_len, query_len, window, 32);
+                    let required_start =
+                        full_len.saturating_sub(window.saturating_sub(1).saturating_add(query_len));
+                    assert!(start <= required_start);
+                    assert!(required_start - start < 32);
+                }
+            }
+        }
+    }
+
+    // what the cache is built at, which the device map and the default cache's size must count too
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_vulkan_cache_under_f32_activations_is_sized_as_f16() {
+        use super::{
+            KvCacheLayout, ModelConfigMetadata, PagedCacheLayers, cache_plan, kv_bytes_per_token,
+        };
+        use inference_tensor::{DType, Device};
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return;
+        };
+        let model = ModelConfigMetadata {
+            max_seq_len: 4096,
+            num_layers: 2,
+            hidden_size: 256,
+            num_kv_heads: 2,
+            num_attn_heads: 4,
+            sliding_window: None,
+            k_head_dim: 64,
+            v_head_dim: 64,
+            kv_cache_layout: KvCacheLayout::Standard,
+        };
+        let plan = cache_plan(PagedCacheType::Auto, &PagedCacheLayers::default(), &model);
+        assert_eq!(
+            kv_bytes_per_token(&plan, DType::F32, &vk, &model),
+            kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model)
+        );
+        assert_ne!(
+            kv_bytes_per_token(&plan, DType::F32, &Device::Cpu, &model),
+            kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model)
+        );
+    }
+
+    #[test]
+    fn base_device_reservation_rejects_additive_overflow() -> anyhow::Result<()> {
+        let config = PagedAttentionConfig::new(
+            Some(32),
+            MemoryGpuConfig::MbAmount(1),
+            PagedCacheType::Auto,
+        )?
+        .with_base_device_memory_reservation(usize::MAX)?;
+
+        let error = config
+            .with_base_device_memory_reservation(1)
+            .expect_err("reservation addition should overflow");
+        assert!(
+            error
+                .to_string()
+                .contains("paged attention device memory reservation overflow")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recurrent_checkpoint_lanes_default_to_one_fixed_lane() -> anyhow::Result<()> {
+        let config = PagedAttentionConfig::new(
+            Some(32),
+            MemoryGpuConfig::MbAmount(1),
+            PagedCacheType::Auto,
+        )?;
+        assert_eq!(config.recurrent_checkpoint_lanes, 1);
+        assert!(!config.recurrent_checkpoint_lanes_auto);
+        Ok(())
+    }
+
+    #[test]
+    fn activation_reservation_is_idempotent_and_device_specific() -> anyhow::Result<()> {
+        let mut config = PagedAttentionConfig::new(
+            Some(32),
+            MemoryGpuConfig::Utilization(0.85),
+            PagedCacheType::Auto,
+        )?
+        .with_base_device_memory_reservation(4 * 1024 * 1024 * 1024)?;
+        config.reserve_activation_memory(512 * 1024 * 1024, 256 * 1024 * 1024);
+        config.reserve_activation_memory(256 * 1024 * 1024, 128 * 1024 * 1024);
+
+        let reservations = config.memory_reservations()?;
+        assert_eq!(
+            reservations.primary_device_bytes,
+            4 * 1024 * 1024 * 1024 + 512 * 1024 * 1024
+        );
+        assert_eq!(reservations.secondary_device_bytes, 256 * 1024 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn post_load_cache_budget_preserves_memory_mode_semantics() -> anyhow::Result<()> {
+        assert_eq!(
+            fit_post_load_cache_budget(MemoryGpuConfig::Utilization(0.85), 40_000, 35_000)?,
+            35_000
+        );
+        assert_eq!(
+            fit_post_load_cache_budget(
+                MemoryGpuConfig::BestEffortMbAmount {
+                    target_mb: 40_000,
+                    min_mb: Some(30_000),
+                },
+                40_000,
+                35_000,
+            )?,
+            35_000
+        );
+        assert!(
+            fit_post_load_cache_budget(
+                MemoryGpuConfig::BestEffortMbAmount {
+                    target_mb: 40_000,
+                    min_mb: Some(36_000),
+                },
+                40_000,
+                35_000,
+            )
+            .is_err()
+        );
+        assert!(
+            fit_post_load_cache_budget(MemoryGpuConfig::MbAmount(40_000), 40_000, 35_000,).is_err()
+        );
+        assert!(
+            fit_post_load_cache_budget(MemoryGpuConfig::ContextSize(131_072), 40_000, 35_000,)
+                .is_err()
+        );
+        Ok(())
+    }
 }

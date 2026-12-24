@@ -71,6 +71,11 @@ const DEEPSEEK_V3_REGEXES: &[&str] = &[
     "[\\x{4e00}-\\x{9fa5}\\x{3040}-\\x{309f}\\x{30a0}-\\x{30ff}]+",
     "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
 ];
+// Command A Plus and North Mini Code: digits in threes counted from the right, then GPT-4o's split with marks in its words
+const COHERE2_MOE_REGEXES: &[&str] = &[
+    r"\d{1,3}(?=(?:\d{3})*\b)",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
 const GPT4O_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const YOUTU_REGEXES: &[&str] = &[
     r"\p{Hangul}+|[\x{ff01}\x{2026}\x{201c}\x{201d}\x{2018}\x{2019}\x{2014}\x{ff1a}\x{ff1b}\x{ff0c}\x{3001}-\x{303f}\x{fe30}-\x{fe4f}]+|[\x{3105}-\x{312f}]+|[\x{4e00}-\x{9fa5}\x{3040}-\x{309f}\x{30a0}-\x{30ff}]+",
@@ -669,6 +674,7 @@ enum BpePreTokenizerKind {
     KimiK2,
     Youtu,
     Chameleon,
+    Cohere2Moe,
 }
 
 #[derive(Debug)]
@@ -758,6 +764,19 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         "starcoder" | "smollm" | "refact" | "exaone" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Starcoder,
             regexes: &["\\p{N}", GPT2_REGEX],
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
+        // Command R to Command A split as starcoder does, over composed characters
+        "command-r" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Starcoder,
+            regexes: &["\\p{N}", GPT2_REGEX],
+            ignore_merges: false,
+            normalize_nfc: true,
+        },
+        "cohere2moe" | "tiny_aya" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Cohere2Moe,
+            regexes: COHERE2_MOE_REGEXES,
             ignore_merges: false,
             normalize_nfc: false,
         },
@@ -1943,6 +1962,15 @@ mod tests {
             ("starcoder", BpePreTokenizerKind::Starcoder, false, false, 2),
             ("smollm", BpePreTokenizerKind::Starcoder, false, false, 2),
             ("refact", BpePreTokenizerKind::Starcoder, false, false, 2),
+            ("command-r", BpePreTokenizerKind::Starcoder, false, true, 2),
+            (
+                "cohere2moe",
+                BpePreTokenizerKind::Cohere2Moe,
+                false,
+                false,
+                2,
+            ),
+            ("tiny_aya", BpePreTokenizerKind::Cohere2Moe, false, false, 2),
             ("glm4", BpePreTokenizerKind::Glm4, false, false, 1),
             (
                 "deepseek-llm",

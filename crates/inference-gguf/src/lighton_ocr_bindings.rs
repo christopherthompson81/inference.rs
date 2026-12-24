@@ -6,9 +6,11 @@ use inference_quant::{GgufArchive, GgufBindingMap};
 use serde_json::json;
 
 use super::{
-    mistral3_bindings::{PixtralNames, VISION_HEAD_COUNT, bind_pixtral},
+    mistral3_bindings::{
+        PixtralNames, VISION_HEAD_COUNT, bind_pixtral, pixtral_config, spatial_merge_size,
+    },
     multimodal_binding_utils::{
-        TensorInventory, map_usize, metadata_usize, under_language_model, validate_architecture,
+        TensorInventory, metadata_usize, under_language_model, validate_architecture,
         validate_projector,
     },
     normal_bindings::build_normal_bindings,
@@ -50,21 +52,12 @@ pub fn synthesize_lighton_ocr_config(archive: &GgufArchive) -> Result<String> {
     let metadata = archive.metadata();
     let tensor_names = archive.tensors().keys().cloned().collect::<Vec<_>>();
     let text = synthesize_normal_config_value(&NormalLoaderType::Qwen3, metadata, &tensor_names)?;
-    let vision = |key: &str| map_usize(metadata, &format!("clip.vision.{key}"));
     let config = json!({
         "architectures": ["LightOnOCRForConditionalGeneration"],
         "image_token_id": token_id(metadata, IMAGE_TOKEN, FAMILY)?,
-        "spatial_merge_size": vision("spatial_merge_size")?,
+        "spatial_merge_size": spatial_merge_size(metadata)?,
         "text_config": text,
-        "vision_config": {
-            "hidden_size": vision("embedding_length")?,
-            "image_size": vision("image_size")?,
-            "patch_size": vision("patch_size")?,
-            "intermediate_size": vision("feed_forward_length")?,
-            "num_hidden_layers": vision("block_count")?,
-            "num_attention_heads": vision("attention.head_count")?,
-            "hidden_act": "silu",
-        },
+        "vision_config": pixtral_config(metadata)?,
     });
     Ok(config.to_string())
 }

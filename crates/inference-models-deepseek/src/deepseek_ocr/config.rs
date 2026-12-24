@@ -133,6 +133,7 @@ impl TextConfig {
                     intermediate_size: self.moe_intermediate_size * self.n_shared_experts,
                     name: SHARED_EXPERTS,
                     gated: false,
+                    averaged: false,
                 }),
             }),
             ..Default::default()

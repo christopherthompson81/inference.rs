@@ -1,6 +1,7 @@
 //! Shared helpers for tiny random-weight integration tests.
 #![allow(dead_code)]
 
+use anyhow::Context;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -1356,6 +1357,55 @@ fn log_softmax(logits: &[f32]) -> Vec<f32> {
 // the engine's exponentials end near here, so that a token that cannot come is given about this or less
 const LOWEST_LOGPROB: f32 = -80.;
 
+/// The largest difference of a greedy decode's log-probabilities from `logits`' rows, one before each of `tokens`.
+pub(crate) async fn reference_decode_diff(
+    label: &str,
+    model: &Model,
+    prompt: &[u32],
+    tokens: &[u32],
+    logits: &[Vec<f32>],
+) -> anyhow::Result<f32> {
+    let vocab = logits[0].len();
+    let request = serde_json::json!({
+        "model": "default",
+        "prompt": prompt,
+        "max_tokens": tokens.len(),
+        "temperature": 0.0,
+        "logprobs": vocab,
+        "ignore_eos": true,
+    });
+    let response: serde_json::Value = serde_json::from_str(
+        &model
+            .completion_json(request.to_string().as_bytes())
+            .await?,
+    )?;
+    let steps = response["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing logprobs in {response}"))?;
+    anyhow::ensure!(steps.len() == tokens.len(), "{label}: decode len");
+    let mut decode = 0f32;
+    for (i, (step, &expected)) in steps.iter().zip(tokens).enumerate() {
+        let top = step["top_logprobs"].as_array().expect("top_logprobs array");
+        anyhow::ensure!(top.len() == vocab, "{label}: {} logprobs", top.len());
+        let token = top[0]["token_id"].as_u64().unwrap_or_default() as u32;
+        let wanted = log_softmax(&logits[i]);
+        let diff = top
+            .iter()
+            .map(|entry| {
+                let id = entry["token_id"].as_u64().unwrap_or_default() as usize;
+                let logprob = entry["logprob"].as_f64().unwrap_or(f64::NAN) as f32;
+                (logprob.max(LOWEST_LOGPROB) - wanted[id].max(LOWEST_LOGPROB)).abs()
+            })
+            .fold(0f32, f32::max);
+        anyhow::ensure!(
+            token == expected,
+            "{label} step {i}: token {token} != {expected} (step diff {diff})"
+        );
+        decode = decode.max(diff);
+    }
+    Ok(decode)
+}
+
 /// Compares every prompt position's logits, then every vocabulary entry's log-probability at each cached greedy decode
 /// step; returns the two largest differences.
 pub(crate) async fn assert_matches_reference_logits(
@@ -1385,43 +1435,15 @@ pub(crate) async fn assert_matches_reference_logits(
         &reference.logits[..prompt_rows].concat(),
     );
 
-    let request = serde_json::json!({
-        "model": "default",
-        "prompt": prompt,
-        "max_tokens": reference.tokens.len(),
-        "temperature": 0.0,
-        "logprobs": vocab,
-        "ignore_eos": true,
-    });
-    let response: serde_json::Value = serde_json::from_str(
-        &model
-            .completion_json(request.to_string().as_bytes())
-            .await?,
-    )?;
-    let steps = response["choices"][0]["logprobs"]["content"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("missing logprobs in {response}"))?;
-    anyhow::ensure!(steps.len() == reference.tokens.len(), "{label}: decode len");
-    let mut decode = 0f32;
-    for (i, (step, &expected)) in steps.iter().zip(&reference.tokens).enumerate() {
-        let top = step["top_logprobs"].as_array().expect("top_logprobs array");
-        anyhow::ensure!(top.len() == vocab, "{label}: {} logprobs", top.len());
-        let token = top[0]["token_id"].as_u64().unwrap_or_default() as u32;
-        let wanted = log_softmax(&reference.logits[prompt_rows - 1 + i]);
-        let diff = top
-            .iter()
-            .map(|entry| {
-                let id = entry["token_id"].as_u64().unwrap_or_default() as usize;
-                let logprob = entry["logprob"].as_f64().unwrap_or(f64::NAN) as f32;
-                (logprob.max(LOWEST_LOGPROB) - wanted[id].max(LOWEST_LOGPROB)).abs()
-            })
-            .fold(0f32, f32::max);
-        anyhow::ensure!(
-            token == expected,
-            "{label} step {i}: token {token} != {expected} (prefill diff {prefill}, step diff {diff})"
-        );
-        decode = decode.max(diff);
-    }
+    let decode = reference_decode_diff(
+        label,
+        model,
+        prompt,
+        &reference.tokens,
+        &reference.logits[prompt_rows - 1..],
+    )
+    .await
+    .with_context(|| format!("prefill diff {prefill}"))?;
     eprintln!("{label}: max prefill diff {prefill:.3e}, max decode diff {decode:.3e}");
     anyhow::ensure!(
         prefill < tol && decode < tol,

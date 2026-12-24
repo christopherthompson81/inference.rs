@@ -25,6 +25,10 @@ use super::{
 pub trait TextLayerShape {
     fn hidden_size(&self) -> usize;
     fn elems(&self, weight_pack_factor: inference_quant::PackFactor) -> usize;
+    /// The elements of one layer, where the stack's layers differ.
+    fn layer_elems(&self, _layer: usize, weight_pack_factor: inference_quant::PackFactor) -> usize {
+        self.elems(weight_pack_factor)
+    }
     /// The checkpoint's names of the stack's modules.
     fn module_names(&self) -> ModuleNames {
         ModuleNames::HF
@@ -101,6 +105,10 @@ pub trait ImageTextLoader: Send + Sync {
     fn bos_eos(&self, _config: &str) -> Option<(String, String)> {
         None
     }
+    /// Whether rotary halves pair up across each head, as Transformers' Llama has it, rather than neighbour with neighbour.
+    fn half_split_rope(&self) -> bool {
+        true
+    }
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
     fn load_model(
         &self,
@@ -143,6 +151,10 @@ impl<T: ImageTextLoader> MultimodalModelLoader for T {
             normal_loading_metadata,
             attention_mechanism,
         )
+    }
+
+    fn is_gptx(&self, _config: &str) -> bool {
+        self.half_split_rope()
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
@@ -276,8 +288,9 @@ impl<T: ImageTextLoader> DeviceMappedModelLoader for T {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let layout = self.layout(config)?;
-        let layer = layout.layer.elems(weight_pack_factor) * dtype.size_in_bytes();
-        Ok(vec![layer; layout.num_layers])
+        let elems = |layer| layout.layer.layer_elems(layer, weight_pack_factor);
+        let layers = 0..layout.num_layers;
+        Ok(layers.map(|i| elems(i) * dtype.size_in_bytes()).collect())
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {

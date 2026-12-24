@@ -71,6 +71,7 @@ fn moe_family_spec(cfg: &Glm4vMoeConfig) -> FamilyLoaderSpec {
             attention_bias: t.attention_bias,
             qk_norm: t.use_qk_norm,
         },
+        windowed: None,
         moe: Some(MoeSizing {
             n_routed_experts: t.n_routed_experts,
             moe_intermediate_size: t.moe_intermediate_size,
