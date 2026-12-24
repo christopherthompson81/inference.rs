@@ -187,6 +187,22 @@ impl LocalAttention {
         })
     }
 
+    /// Gemma 4 leaves out the farthest frame each way, which Gemma 3n reads.
+    pub fn without_farthest(mut self) -> Result<Self> {
+        let device = self.local_causal_valid_mask.device().clone();
+        let past = self.max_past_horizon;
+        let ahead = self.max_future_horizon.max(1);
+        let mask = (0..self.chunk_size)
+            .flat_map(|query| {
+                (0..self.context_size)
+                    .map(move |key| u8::from(key > query && key < query + past + ahead))
+            })
+            .collect();
+        self.local_causal_valid_mask =
+            Tensor::from_vec(mask, (self.chunk_size, self.context_size), &device)?;
+        Ok(self)
+    }
+
     fn convert_to_block(&self, x: &Tensor) -> Result<Tensor> {
         let shape = x.dims();
         let (b, t) = (shape[0], shape[1]);
@@ -288,6 +304,44 @@ impl LocalAttention {
                 self.head_dim,
             ))?
             .narrow(1, 0, q_time)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHUNK: usize = 4;
+    const CONTEXT_LEFT: usize = 6;
+
+    fn reach(context_right: usize, farthest: bool) -> Result<Vec<Vec<u8>>> {
+        let attention = LocalAttention::new(
+            1,
+            2,
+            CHUNK,
+            CONTEXT_LEFT,
+            context_right,
+            50.0,
+            -1e9,
+            &Device::Cpu,
+        )?;
+        let attention = if farthest {
+            attention
+        } else {
+            attention.without_farthest()?
+        };
+        attention.local_causal_valid_mask.to_vec2()
+    }
+
+    // transformers' masks for these sizes; the first key is five frames before the block's first query
+    #[test]
+    fn gemma_4_reads_one_frame_less_than_gemma_3n() -> Result<()> {
+        assert_eq!(reach(0, true)?[0], [1, 1, 1, 1, 1, 1, 0, 0, 0]);
+        assert_eq!(reach(0, false)?[0], [0, 1, 1, 1, 1, 1, 0, 0, 0]);
+        assert_eq!(reach(0, false)?[3], [0, 0, 0, 0, 1, 1, 1, 1, 1]);
+        assert_eq!(reach(2, true)?[0], [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0]);
+        assert_eq!(reach(2, false)?[0], [0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]);
+        Ok(())
     }
 }
 
