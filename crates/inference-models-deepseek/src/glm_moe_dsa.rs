@@ -216,6 +216,8 @@ impl GlmMoeDsaConfig {
             max_position_embeddings: self.max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps,
             tie_word_embeddings: self.tie_word_embeddings,
+            embed_scale: None,
+            logit_scale: None,
             hidden_act: self.hidden_act,
             quantization_config: self.effective_quantization_config(),
             moe: self.n_routed_experts.map(|n_routed_experts| MoeSpec {
@@ -242,6 +244,7 @@ impl GlmMoeDsaConfig {
                 softmax_scale: mla_softmax_scale(self.q_head_dim(), rope_scaling.as_ref()),
                 rope_theta: self.effective_rope_theta(),
                 rope_scaling,
+                half_split_rope: false,
                 qk_norm_eps: Some(MLA_QK_NORM_EPS),
                 dsa: Some(self.dsa_config()),
                 dsa_full_layers: self.dsa_full_layers(),

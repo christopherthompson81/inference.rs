@@ -323,6 +323,8 @@ impl Config {
             max_position_embeddings: self.max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps,
             tie_word_embeddings: self.tie_word_embeddings,
+            embed_scale: None,
+            logit_scale: None,
             hidden_act,
             quantization_config: self.quantization_config.clone(),
             moe: (self.n_routed_experts > 0).then(|| MoeSpec {
@@ -357,6 +359,7 @@ impl Config {
                 softmax_scale: mla_softmax_scale(self.q_head_dim(), None),
                 rope_theta: 0.0,
                 rope_scaling: None,
+                half_split_rope: false,
                 qk_norm_eps: None,
                 dsa: Some(self.dsa_config()),
                 dsa_full_layers: self.dsa_full_layers(),

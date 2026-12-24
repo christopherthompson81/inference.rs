@@ -507,12 +507,81 @@ def internlm3_model(checkpoint):
     return legacy_cache_model(checkpoint)
 
 
-# InternLM's converters read SentencePiece's file
-def patch_internlm_converter():
+# their factors for the context they were trained on are the ones past it too; `tie_word_embeddings` is true when left out
+MINICPM = IDS | {
+    "architectures": ["MiniCPMForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_minicpm.MiniCPMConfig", "AutoModel": "modeling_minicpm.MiniCPMModel",
+                 "AutoModelForCausalLM": "modeling_minicpm.MiniCPMForCausalLM"},
+    "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.1, "intermediate_size": 96,
+    "max_position_embeddings": 512, "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 2,
+    "rms_norm_eps": 1e-05,
+    "rope_scaling": {"rope_type": "longrope", "long_factor": [1.0, 2.5, 6.0, 9.0], "short_factor": [1.0, 2.5, 6.0, 9.0],
+                     "original_max_position_embeddings": 512},
+    "torch_dtype": "bfloat16", "use_cache": True, "scale_emb": 12, "dim_model_base": 256, "scale_depth": 1.4,
+}
+MINICPM3 = IDS | {
+    "architectures": ["MiniCPM3ForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_minicpm.MiniCPM3Config", "AutoModel": "modeling_minicpm.MiniCPM3Model",
+                 "AutoModelForCausalLM": "modeling_minicpm.MiniCPM3ForCausalLM"},
+    "hidden_act": "silu", "initializer_range": 0.1, "hidden_size": HIDDEN, "num_hidden_layers": 2,
+    "intermediate_size": 96, "max_position_embeddings": 512, "model_type": "minicpm3", "num_attention_heads": 4,
+    "num_key_value_heads": 4, "qk_nope_head_dim": 8, "qk_rope_head_dim": 4, "q_lora_rank": 24, "kv_lora_rank": 16,
+    "rms_norm_eps": 1e-05,
+    "rope_scaling": {"type": "longrope", "long_factor": [1.0, 6.0], "short_factor": [1.0, 6.0],
+                     "original_max_position_embeddings": 512},
+    "torch_dtype": "bfloat16", "use_cache": True, "scale_emb": 12, "dim_model_base": 256, "scale_depth": 1.4,
+}
+
+
+def minicpm_weights(c):
+    heads = {"head_dim": c["hidden_size"] // c["num_attention_heads"]}
+    tensors = llama_weights(c | heads, mlp=("gate_proj", "up_proj", "down_proj"))
+    del tensors["lm_head.weight"]
+    # tied and scaled by 12, larger ones would answer each token with itself
+    tensors["model.embed_tokens.weight"] /= 8
+    return tensors
+
+
+def minicpm_model(checkpoint):
+    import transformers.utils.import_utils
+    from transformers import DynamicCache
+
+    transformers.utils.import_utils.is_torch_fx_available = lambda: False
+    DynamicCache.get_usable_length = lambda self, _, layer=0: self.get_seq_length(layer)
+    model = legacy_cache_model(checkpoint)
+
+    def forward(input_ids, past_key_values=None, use_cache=False):
+        if use_cache and past_key_values is None:
+            past_key_values = DynamicCache()
+        return model(input_ids=input_ids, past_key_values=past_key_values, use_cache=use_cache)
+
+    return forward
+
+
+def minicpm3_weights(c):
+    hidden, heads, q_rank, kv_rank = c["hidden_size"], c["num_attention_heads"], c["q_lora_rank"], c["kv_lora_rank"]
+    plain, rotary = c["qk_nope_head_dim"], c["qk_rope_head_dim"]
+    tensors = {k: v for k, v in minicpm_weights(c).items() if ".self_attn." not in k}
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}.self_attn"
+        tensors |= {
+            f"{p}.q_a_proj.weight": rand(q_rank, hidden), f"{p}.q_a_layernorm.weight": norm(q_rank, BF16),
+            f"{p}.q_b_proj.weight": rand(heads * (plain + rotary), q_rank),
+            f"{p}.kv_a_proj_with_mqa.weight": rand(kv_rank + rotary, hidden),
+            f"{p}.kv_a_layernorm.weight": norm(kv_rank, BF16),
+            f"{p}.kv_b_proj.weight": rand(heads * plain + hidden, kv_rank), f"{p}.o_proj.weight": rand(hidden, hidden),
+        }
+    return tensors
+
+
+# these converters read SentencePiece's file
+def patch_sentencepiece_converters():
     from conversion.base import TextModel
     from conversion.internlm import InternLM2Model, InternLM3Model
+    from conversion.minicpm import MiniCPM3Model, MiniCPMModel
 
-    InternLM2Model.set_vocab = InternLM3Model.set_vocab = TextModel._set_vocab_gpt2
+    for model in [InternLM2Model, InternLM3Model, MiniCPMModel, MiniCPM3Model]:
+        model.set_vocab = TextModel._set_vocab_gpt2
 
 
 BEAM = IDS | {
@@ -708,6 +777,8 @@ CASES = {
     "nanbeige": (NANBEIGE, nanbeige_weights, legacy_cache_model, "llama-bpe"),
     "internlm2": (INTERNLM2, llama_cpp.internlm2_weights, legacy_cache_model, "llama-bpe"),
     "internlm3": (INTERNLM3, internlm3_weights, internlm3_model, "llama-bpe"),
+    "minicpm": (MINICPM, minicpm_weights, minicpm_model, "llama-bpe"),
+    "minicpm3": (MINICPM3, minicpm3_weights, minicpm_model, "llama-bpe"),
     "beam": (BEAM, beam_weights, beam_model, "qwen2"),
     "chameleon": (CHAMELEON, chameleon_weights, chameleon_model, "chameleon"),
     "chameleon_swin": (CHAMELEON_SWIN, chameleon_weights, chameleon_model, "chameleon"),
@@ -751,8 +822,8 @@ def main():
             gguf = out / "model.gguf"
             if name.startswith("plamo"):
                 patch_plamo_converter()
-            if name.startswith("internlm"):
-                patch_internlm_converter()
+            if name.startswith(("internlm", "minicpm")):
+                patch_sentencepiece_converters()
             # the muP scales the converter multiplies in take a weight past bf16's digits
             llama_cpp.convert(llama, checkpoint, pre, gguf, "f32" if name == "jais" else "bf16")
             tokens = logits = None

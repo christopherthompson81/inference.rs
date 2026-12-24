@@ -1630,6 +1630,7 @@ mod tests {
                 max_position_embeddings: 64,
                 rope_theta: 10_000.0,
                 qk_rope_head_dim: 4,
+                half_split: false,
             },
             DType::F32,
             &dev,

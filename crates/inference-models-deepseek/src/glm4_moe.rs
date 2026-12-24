@@ -147,6 +147,8 @@ impl Glm4MoeConfig {
             max_position_embeddings: self.max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps,
             tie_word_embeddings: self.tie_word_embeddings,
+            embed_scale: None,
+            logit_scale: None,
             hidden_act: self.hidden_act,
             quantization_config: self.quantization_config.clone(),
             moe: Some(MoeSpec {

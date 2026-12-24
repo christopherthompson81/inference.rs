@@ -119,3 +119,50 @@ the page: it dropped token 1 as a stop, which is `"` in Qwen's vocabulary. The s
 
 **Implication**: InternVL goes on the supported list. InternLM 3 8B (17.6 GB) was not run: it is covered by its tiny
 checkpoint and its tokenizer.
+
+## Run 7 - 2026-12-23 23:46
+
+**Question**: does Phi-4-reasoning-vision answer as its published code does, on a tiny checkpoint?
+
+**Commands**: `scripts/small_vlm_tiny_reference.py --only phi4_vision --remote <its code>` (transformers 4.57.6) at 23:42, then
+the `phi4_vision` test on the CPU and CUDA, paged and not, from safetensors and from llama.cpp's converted pair.
+
+**Finding**: all pass. How far each mistake moves a logit: images before the text 11.2; the last layer read instead of the
+one before 11.8; positions resized corner to corner 6.9, or without antialiasing 5.1; patches a plane at a time 9.5; small
+images left small 9.8; every image scaled up to the most patches 11.0; the line break after an image dropped 11.9; a
+bicubic resize 6.2; CLIP's normalization 6.3; adjacent rotary pairs 13.5. llama.cpp searches for the image size in its own
+way, so its size can differ from the published one on some images.
+
+**Implication**: the published 15B weights still have to be run before the model is listed.
+
+## Run 8 - 2026-12-23 23:53
+
+**Question**: what kept the MiniCPM text models from answering as published?
+
+**Commands**: `scripts/published_tiny_reference.py --remote-code <their code> --only minicpm` and `--only minicpm3`, then
+`published_tiny`.
+
+**Findings**:
+- MiniCPM ties its embeddings unless told otherwise; ours did not, so checkpoints without `lm_head` could not load.
+- A batch used its first sequence's position for all of them, and paged attention was not wired up.
+- MiniCPM 3's attention is DeepSeek's MLA with halves rotated instead of neighbours, and norms at 1e-6 inside it.
+- MiniCPM 4.1's 8B has no `sparse_config`, so its InfLLM v2 attention is dense.
+- MiniCPM scales embeddings, residuals and logits. The residual scale now folds into the embedding scale and the norms'
+  eps, so MiniCPM runs in the shared decoder; MiniCPM 3 runs in the MLA family.
+- llama.cpp is within 2.9e-06 (`minicpm`) and 4.7e-05 (`minicpm3`) of the published code on the fixtures. Both GGUF
+  architectures load here and answer the same.
+
+## Run 9 - 2026-12-24 00:01
+
+**Question**: do the published MiniCPM weights answer as published?
+
+**Command**: `scripts/causal_lm_parity.py <checkpoint> --remote-code minicpm_model`, f32 on the CPU.
+
+**Finding**:
+
+| model | tokens | mean KL | worst KL | top-1 | largest logit difference | 24 greedy tokens |
+|---|---|---|---|---|---|---|
+| MiniCPM4-0.5B | 187 | 3.96e-07 | 3.97e-06 | 1.000 | 0.0101 | same |
+| MiniCPM-1B | 187 | 1.36e-07 | 1.79e-06 | 1.000 | 0.1371 | same |
+
+**Implication**: MiniCPM 3 4B was not run on its weights (an 8.2 GB pickle); its tiny checkpoint covers it.

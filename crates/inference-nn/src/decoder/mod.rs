@@ -69,7 +69,9 @@ pub const EMBEDS_ONLY: usize = 0;
 // Qwen3.8-Flash-Next and two lose (qwen4exp investigation Runs 43 and 52)
 pub const DEFAULT_MTP_N_PREDICT_OFFLOADED: usize = 1;
 // Phi-3 GGUFs carry their LongRoPE factors as tensors
-const PHI_ROPE_FACTORS: (&str, &str) = ("rope_factors_short.weight", "rope_factors_long.weight");
+/// The LongRoPE factors a GGUF stores as tensors, short then long.
+pub const PHI_ROPE_FACTORS: (&str, &str) =
+    ("rope_factors_short.weight", "rope_factors_long.weight");
 // Llama 3 checkpoints may carry per-frequency rope factors under this name
 const ROPE_FREQS: &str = "rope_freqs.weight";
 
@@ -305,6 +307,23 @@ impl NoRopeScale {
     }
 }
 
+/// A decoder that scales what each sublayer adds, as MiniCPM does, written as one that does not: every layer norm divides
+/// the hidden states' scale out again, so the embedding and the norms' eps can carry it.
+#[derive(Clone, Copy, Debug)]
+pub struct FoldedResiduals {
+    pub embed_scale: f64,
+    pub rms_norm_eps: f64,
+}
+
+impl FoldedResiduals {
+    pub fn new(embed_scale: f64, residual_scale: f64, rms_norm_eps: f64) -> Self {
+        Self {
+            embed_scale: embed_scale / residual_scale,
+            rms_norm_eps: rms_norm_eps / (residual_scale * residual_scale),
+        }
+    }
+}
+
 /// How often the stack's layers run, each pass with K/V of its own.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerLoops {
@@ -478,13 +497,14 @@ impl DecoderSpec {
                     .transpose()
             };
             let (short, long) = (factor(PHI_ROPE_FACTORS.0)?, factor(PHI_ROPE_FACTORS.1)?);
-            return Ok(LayerRope::Phi(PhiRotaryEmbedding::new_with_factors(
+            let rope = PhiRotaryEmbedding::new_with_factors(
                 dtype,
                 cfg.clone(),
                 device,
                 short.as_ref(),
                 long.as_ref(),
-            )?));
+            )?;
+            return Ok(LayerRope::Phi(rope.with_pairing(is_gptx)));
         }
         self.plain_rope(kind, vb_m, device, is_gptx, dtype)
             .map(LayerRope::Plain)
@@ -2524,6 +2544,12 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             eagle3: None,
             vocab_size: shape.vocab_size,
         })
+    }
+
+    /// Multiplies the output logits by `scale`.
+    pub fn with_logit_scale(mut self, scale: Option<f64>) -> Self {
+        self.logit_scale = scale;
+        self
     }
 
     pub fn get_input_embeddings(&self, input_ids: &Tensor) -> Result<Tensor> {

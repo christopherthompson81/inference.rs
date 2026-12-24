@@ -547,7 +547,7 @@ macro_rules! normal_loader_table {
                 hf: "MiniCPM3ForCausalLM",
                 model_type: "minicpm3",
                 loader: MiniCpm3Loader,
-                feature: "models-llama",
+                feature: "models-deepseek",
             },
             T5 {
                 cli: "t5",

@@ -95,7 +95,6 @@ inference_nn::boxed_loaders!(
     InternLm3Loader,
     LlamaLoader,
     LladaLoader,
-    MiniCpm3Loader,
     MiniCpmLoader,
     MistralLoader,
     MixtralLoader,

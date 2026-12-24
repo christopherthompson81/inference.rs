@@ -65,6 +65,8 @@ Fine-tunes and model sizes within a family use the same entry.
 | K-EXAONE | `exaone-moe` |
 | InternLM 2 and 2.5 | `internlm2` |
 | InternLM 3 | `llama` |
+| MiniCPM 1, 2 and 4 | `minicpm` |
+| MiniCPM 3 | `minicpm3` |
 
 Some GGUF architectures cover more than one model family. Repository files and GGUF metadata are
 used together to select the family. For a standalone file that cannot be identified unambiguously,

@@ -19,15 +19,13 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::MimoV2,
     NormalLoaderType::InternLm2,
     NormalLoaderType::InternLm3,
-    NormalLoaderType::MiniCpm,
-    NormalLoaderType::MiniCpm3,
     NormalLoaderType::T5,
     NormalLoaderType::BailingMoe,
     NormalLoaderType::BailingMoeV2,
     NormalLoaderType::SarvamMoe,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 83;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 85;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -103,6 +101,8 @@ pub enum CanonicalGgufArchitecture {
     GroveMoe,
     K2Horizon,
     InternLm2,
+    MiniCpm,
+    MiniCpm3,
     Arcee,
     Apertus,
     Nanbeige,
@@ -191,6 +191,8 @@ impl CanonicalGgufArchitecture {
             Self::GroveMoe => "grovemoe",
             Self::K2Horizon => "k2-horizon",
             Self::InternLm2 => "internlm2",
+            Self::MiniCpm => "minicpm",
+            Self::MiniCpm3 => "minicpm3",
             Self::Arcee => "arcee",
             Self::Apertus => "apertus",
             Self::Nanbeige => "nanbeige",
@@ -289,6 +291,8 @@ impl FromStr for CanonicalGgufArchitecture {
             "grovemoe" => Ok(Self::GroveMoe),
             "k2-horizon" => Ok(Self::K2Horizon),
             "internlm2" => Ok(Self::InternLm2),
+            "minicpm" => Ok(Self::MiniCpm),
+            "minicpm3" => Ok(Self::MiniCpm3),
             "arcee" => Ok(Self::Arcee),
             "apertus" => Ok(Self::Apertus),
             "nanbeige" => Ok(Self::Nanbeige),
@@ -748,6 +752,8 @@ const SMALLTHINKER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SmallThink
 const GROVEMOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GroveMoe];
 const K2_HORIZON_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::K2Horizon];
 const INTERNLM2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Llama];
+const MINICPM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MiniCpm];
+const MINICPM3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MiniCpm3];
 const ARCEE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Arcee];
 const APERTUS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Apertus];
 const NANBEIGE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Nanbeige];
@@ -1301,6 +1307,22 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         architecture: CanonicalGgufArchitecture::InternLm2,
         compatible_loaders: INTERNLM2_LOADERS,
         rope_pairing: RopePairing::Adjacent,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::MiniCpm,
+        compatible_loaders: MINICPM_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::MiniCpm3,
+        compatible_loaders: MINICPM3_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
         unsupported_metadata: NO_REQUIREMENTS,
@@ -1988,6 +2010,16 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
+        loader: NormalLoaderType::MiniCpm,
+        architectures: &[CanonicalGgufArchitecture::MiniCpm],
+        layouts: &[GgufLayout::ConverterPermutedQk],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::MiniCpm3,
+        architectures: &[CanonicalGgufArchitecture::MiniCpm3],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
         loader: NormalLoaderType::Arcee,
         architectures: &[CanonicalGgufArchitecture::Arcee],
         layouts: &[GgufLayout::Direct],
@@ -2513,6 +2545,7 @@ mod tests {
             CanonicalGgufArchitecture::Ernie45,
             CanonicalGgufArchitecture::Ernie45Moe,
             CanonicalGgufArchitecture::InternLm2,
+            CanonicalGgufArchitecture::MiniCpm,
             CanonicalGgufArchitecture::Arcee,
             CanonicalGgufArchitecture::Nanbeige,
             CanonicalGgufArchitecture::Chameleon,

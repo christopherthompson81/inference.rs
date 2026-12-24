@@ -352,6 +352,14 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_k2_horizon,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::MiniCpm,
+        build: build_minicpm,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::MiniCpm3,
+        build: build_minicpm3,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Arcee,
         build: build_arcee,
     },
@@ -1681,6 +1689,72 @@ fn build_k2_horizon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_dense_rms(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     Ok(JsonValue::Object(fields.rms_json()))
+}
+
+// llama.cpp's scales for a file that states none, which MiniCPM3's never does
+const MINICPM_EMBEDDING_SCALE: f64 = 12.0;
+const MINICPM_SCALE_DEPTH: f64 = 1.4;
+const MINICPM_BASE_WIDTH: f64 = 256.0;
+
+fn insert_minicpm_scales(
+    metadata: &MetadataView<'_>,
+    fields: &StandardFields,
+    config: &mut JsonMap<String, JsonValue>,
+) -> SynthesisResult<()> {
+    let depth = (fields.num_hidden_layers as f64).sqrt();
+    let scale = |key, default| Ok(metadata.optional_f64(key)?.unwrap_or(default));
+    let scale_emb: f64 = scale("embedding_scale", MINICPM_EMBEDDING_SCALE)?;
+    let residual: f64 = scale("residual_scale", MINICPM_SCALE_DEPTH / depth)?;
+    let width = fields.hidden_size as f64;
+    let logits: f64 = scale("logit_scale", width / MINICPM_BASE_WIDTH)?;
+    config.insert("scale_emb".into(), json!(scale_emb));
+    config.insert("scale_depth".into(), json!(residual * depth));
+    config.insert("dim_model_base".into(), json!(width / logits));
+    Ok(())
+}
+
+// LongRoPE's factors are tensors in the file, which the model reads there
+fn build_minicpm(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let mut config = fields.rms_json();
+    insert_minicpm_scales(metadata, &fields, &mut config)?;
+    if metadata.has_tensor_marker("rope_factors_short") {
+        config.insert(
+            "rope_scaling".into(),
+            json!({
+                "short_factor": [],
+                "long_factor": [],
+                "original_max_position_embeddings": metadata
+                    .optional_usize("rope.scaling.original_context_length")?
+                    .unwrap_or(fields.max_position_embeddings),
+            }),
+        );
+    }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_minicpm3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let mut config = fields.rms_json();
+    insert_minicpm_scales(metadata, &fields, &mut config)?;
+    let rotary = metadata.required_usize("rope.dimension_count")?;
+    let query = metadata.required_usize("attention.key_length")?;
+    let plain = query.checked_sub(rotary).ok_or_else(|| {
+        NormalConfigSynthesisError::new(format!(
+            "`{}` ({rotary}) exceeds `{}` ({query})",
+            metadata.key("rope.dimension_count"),
+            metadata.key("attention.key_length")
+        ))
+    })?;
+    config.insert("qk_rope_head_dim".into(), json!(rotary));
+    config.insert("qk_nope_head_dim".into(), json!(plain));
+    for (key, field) in [
+        ("attention.q_lora_rank", "q_lora_rank"),
+        ("attention.kv_lora_rank", "kv_lora_rank"),
+    ] {
+        config.insert(field.into(), json!(metadata.required_usize(key)?));
+    }
+    Ok(JsonValue::Object(config))
 }
 
 fn build_arcee(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -5530,7 +5604,7 @@ mod tests {
     mod models {
         pub use inference_models_deepseek::{
             bailing_moe_v3, deepseek, deepseek_v4, dots3_note, glm_moe_dsa, glm4, glm4_moe,
-            glm4_moe_lite, hy4, kimi_k3, kimi_linear, mistral4,
+            glm4_moe_lite, hy4, kimi_k3, kimi_linear, minicpm3, mistral4,
         };
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{
@@ -5712,6 +5786,11 @@ mod tests {
                 let values = vec![GgufValue::F32(0.5); LAYER_COUNT];
                 metadata.insert(key.to_string(), GgufValue::Array(values));
             }
+        }
+        if matches!(loader, NormalLoaderType::MiniCpm3) {
+            insert_u32(&mut metadata, architecture, "rope.dimension_count", 32);
+            insert_u32(&mut metadata, architecture, "attention.q_lora_rank", 64);
+            insert_u32(&mut metadata, architecture, "attention.kv_lora_rank", 32);
         }
         if is_moe(loader) {
             insert_u32(&mut metadata, architecture, "expert_count", 8);
@@ -6494,8 +6573,11 @@ mod tests {
             NormalLoaderType::BitNet => {
                 assert_deserializes(loader, config, models::bitnet::BitNetConfig::from_json)
             }
-            NormalLoaderType::MiniCpm | NormalLoaderType::MiniCpm3 => {
+            NormalLoaderType::MiniCpm => {
                 assert_deserializes(loader, config, models::minicpm::MiniCpmConfig::from_json)
+            }
+            NormalLoaderType::MiniCpm3 => {
+                assert_deserializes(loader, config, models::minicpm3::MiniCpm3Config::from_json)
             }
             NormalLoaderType::T5 => {
                 assert_deserializes(loader, config, models::t5::T5Config::from_json)

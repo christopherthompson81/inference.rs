@@ -35,6 +35,7 @@ pub mod kimi_k3_vl;
 pub mod kimi_linear;
 pub mod kimi_vl;
 pub mod loaders;
+pub mod minicpm3;
 pub mod mistral4;
 mod moonvit_inputs;
 pub mod prompts;
@@ -55,6 +56,7 @@ inference_nn::json_config!(
     hy4::Hy4Config,
     kimi_linear::Config,
     kimi_vl::config::Config,
+    minicpm3::MiniCpm3Config,
     mistral4::Mistral4Config,
     mistral4::MistralSmall4Config,
     youtu_vl::YoutuVlConfig,
