@@ -33,6 +33,9 @@ use super::{
 const LATE_INTERACTION_ONLY_RANKS: &str = "this is a late-interaction model (ColBERT): it gives a vector per token, \
      where an embeddings request returns one vector an input. Send it `/v1/rerank` requests";
 
+const NO_TOOLS_IN_TEMPLATE: &str =
+    "this model's chat template takes no tools, so `tool_choice` cannot ask for a call";
+
 fn tools_for_chat_template(
     tools: Option<&[crate::Tool]>,
     tool_choice: Option<&ToolChoice>,
@@ -1045,6 +1048,13 @@ impl Engine {
                 reasoning_effort,
             } => {
                 let pipeline = &*get_mut_arcmutex!(self.pipeline);
+                let must_call = tool_choice.is_some_and(ToolChoice::requires_tool_call);
+                let template = pipeline.get_chat_template();
+                if must_call && template.is_some_and(|template| !template.takes_tools()) {
+                    return Err(Box::new(Response::ValidationError(
+                        NO_TOOLS_IN_TEMPLATE.into(),
+                    )));
+                }
                 let tools = tools_for_chat_template(tools, tool_choice, preferred_tool_call_format);
                 let template = pipeline.get_processor().process(
                     pipeline,

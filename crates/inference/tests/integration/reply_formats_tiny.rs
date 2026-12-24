@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
+use inference::{ApiError, ApiErrorKind};
 use inference_api::media_source::MediaAttachments;
 use serde_json::{Value, json};
 
@@ -334,5 +335,32 @@ async fn kimi_vl_reasoning_leaves_the_content() -> anyhow::Result<()> {
         let parts = streamed(&model, &request).await?;
         anyhow::ensure!(parts == expected, "{text}, streamed: {parts:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_template_without_tools_refuses_a_forced_call() -> anyhow::Result<()> {
+    let dir = crate::minimax_m2_tiny::build_tiny_minimax_m2(0)?;
+    let markers = ["<tool_call>", "</tool_call>"];
+    publish_without_template(dir.path(), &markers)?;
+    std::fs::write(
+        dir.path().join(TEMPLATE_FILE),
+        "{{ messages[0].content }}<tool_call></tool_call>",
+    )?;
+    let model = load(dir.path()).await?;
+    let named = json!({ "type": "function", "function": { "name": "get_time" } });
+    for choice in [json!("required"), named] {
+        let Err(error) = reply(&model, &request(&choice)).await else {
+            anyhow::bail!("{choice}: answered");
+        };
+        let error = error.downcast::<ApiError>()?;
+        assert_eq!(
+            error.kind,
+            ApiErrorKind::InvalidRequest,
+            "{choice}: {error}"
+        );
+        assert!(error.message.contains("takes no tools"), "{error}");
+    }
+    reply(&model, &request(&json!("auto"))).await?;
     Ok(())
 }
