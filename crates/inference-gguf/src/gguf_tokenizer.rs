@@ -774,7 +774,7 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: false,
             normalize_nfc: true,
         },
-        "cohere2moe" => BpePreTokenizerSpec {
+        "cohere2moe" | "tiny_aya" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Cohere2Moe,
             regexes: COHERE2_MOE_REGEXES,
             ignore_merges: false,
@@ -1970,6 +1970,7 @@ mod tests {
                 false,
                 2,
             ),
+            ("tiny_aya", BpePreTokenizerKind::Cohere2Moe, false, false, 2),
             ("glm4", BpePreTokenizerKind::Glm4, false, false, 1),
             (
                 "deepseek-llm",
