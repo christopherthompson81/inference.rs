@@ -2127,7 +2127,9 @@ def install_flash_linear_attention():
         def forward(self, x, gate):
             return x * (x.square().mean(-1, keepdim=True) + self.eps).rsqrt() * self.weight * gate.sigmoid()
 
-    def recurrent_kda(q, k, v, g, beta, A_log, dt_bias, initial_state, lower_bound, **_):
+    def recurrent_kda(q, k, v, g, beta, A_log, dt_bias, initial_state, lower_bound, **flags):
+        if flags.get("use_beta_sigmoid_in_kernel"):
+            beta = beta.sigmoid()
         q, k = (x * (x.square().sum(-1, keepdim=True) + L2_NORM_EPS).rsqrt() for x in (q, k))
         heads, width = q.shape[-2:]
         decay = (lower_bound * (A_log.exp()[:, None] * (g + dt_bias.view(heads, width))).sigmoid()).exp()

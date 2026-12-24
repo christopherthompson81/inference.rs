@@ -596,6 +596,11 @@ async fn hunyuan_vl_answers_as_published() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn kimi_k3_answers_as_published() -> anyhow::Result<()> {
+    chats_as_published(&Path::new(FIXTURES).join("kimi_k3")).await
+}
+
+#[tokio::test]
 async fn qwen2_5_omni_answers_as_transformers() -> anyhow::Result<()> {
     chats_as_published(&Path::new(FIXTURES).join("qwen2_5_omni")).await
 }

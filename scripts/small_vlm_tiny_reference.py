@@ -257,6 +257,9 @@ class SmallVlm:
         """The checkpoint as llama.cpp's projector conversion can read it."""
         yield self.out
 
+    def finish_mmproj(self):
+        """What the published projector has otherwise than the converted one."""
+
     @contextmanager
     def with_config(self, config):
         """A copy of the checkpoint with another config."""
@@ -3354,6 +3357,247 @@ class Ling3Vl(SmallVlm):
         }
 
 
+class KimiK3(SmallVlm):
+    """Its published code needs a GPU package for KDA, for which `published_tiny_reference` has a stand-in, and encodes
+    chats without a template."""
+
+    # replaced in this order
+    SPECIALS = {"<|begin|>": "[BOS]", "<|end|>": "<|end_of_msg|>", "<|pad|>": "[PAD]", "[gMASK]": "<|open|>",
+                "<|user|>": "<|close|>", "<|endoftext|>": "<|sep|>", "<|observation|>": "<|media_pad|>"}
+    ADDED = ["<|media_begin|>", "<|media_content|>", "<|media_end|>"]
+    GGUF_PRE = "kimi-k2"
+    PIXELS = False
+    WIDTH, QKV_WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, POSITIONS = 32, 48, 3, 3, 64, 14, 6
+    # 128 wide heads as published are beyond a tiny file; the CUDA kernels take 64 too
+    KDA_HEADS, KDA_WIDTH, EXPERTS, EXPERT_FF, LATENT, TEXT_LAYERS = 2, 64, 6, 32, 32, 4
+    PROCESSOR = {"media_proc_cfg": {
+        "in_patch_limit": 65536, "patch_size": PATCH, "image_mean": [0.5] * 3, "image_std": [0.5] * 3,
+        "merge_kernel_size": 2, "fixed_output_tokens": None, "patch_limit_on_one_side": 512,
+        "in_patch_limit_each_frame": 16384, "in_patch_limit_video": 655360, "sample_fps": 8.0,
+        "max_num_frames_each_video": None, "temporal_merge_kernel_size": 4, "timestamp_mode": "hh:mm:ss.fff",
+        "transparent_bg_config": {"pattern": "chessboard", "chessboard_square_size": 8,
+                                  "chessboard_square_on_top_left": True, "chessboard_white_value": 255,
+                                  "chessboard_gray_value": 180},
+        "transparent_bg_fill_stage": "after_resize",
+        "config_type": "media_proc.processors.moonvit.MoonViTMediaProcessorConfig",
+    }}
+
+    def config(self):
+        return {
+            "architectures": ["KimiK3ForConditionalGeneration"], "bos_token_id": self.token("[BOS]"),
+            "dtype": "bfloat16", "eos_token_id": self.token("<|end_of_msg|>"), "ignore_index": -100,
+            "image_placeholder": "<|kimi_image_placeholder|>",
+            "media_placeholder_token_id": self.token("<|media_pad|>"), "model_type": "kimi_k3",
+            "pad_token_id": self.token("[PAD]"),
+            "text_config": {
+                "activation_situ_beta": 4.0, "activation_situ_linear_beta": 25.0,
+                "architectures": ["KimiLinearForCausalLM"], "attn_res_block_size": 3,
+                "bos_token_id": self.token("[BOS]"), "dtype": "bfloat16",
+                "eos_token_id": self.token("<|end_of_msg|>"), "first_k_dense_replace": 1, "hidden_act": "situ",
+                "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": FF, "kv_lora_rank": 32,
+                "latent_moe_use_norm": True,
+                "linear_attn_config": {
+                    "full_attn_layers": [2, 4], "gate_lower_bound": -5.0, "head_dim": self.KDA_WIDTH,
+                    "kda_layers": [1, 3], "num_heads": self.KDA_HEADS, "short_conv_kernel_size": 4,
+                    "use_full_rank_gate": True,
+                },
+                "max_position_embeddings": 1048576, "mla_use_nope": True, "mla_use_output_gate": True,
+                "model_type": "kimi_linear", "moe_intermediate_size": self.EXPERT_FF, "moe_layer_freq": 1,
+                "moe_renormalize": True, "moe_router_activation_func": "sigmoid", "num_attention_heads": self.KDA_HEADS,
+                "num_expert_group": 1, "num_experts": self.EXPERTS, "num_experts_per_token": 2,
+                "num_hidden_layers": self.TEXT_LAYERS, "num_key_value_heads": self.KDA_HEADS,
+                "num_nextn_predict_layers": 0, "num_shared_experts": 2, "pad_token_id": self.token("[PAD]"),
+                "q_lora_rank": 48, "qk_nope_head_dim": 16, "qk_rope_head_dim": 8, "rms_norm_eps": 1e-05,
+                "routed_expert_hidden_size": self.LATENT, "routed_scaling_factor": 1.0, "tie_word_embeddings": False,
+                "topk_group": 1, "topk_method": "noaux_tc", "use_cache": True, "use_grouped_topk": True,
+                "v_head_dim": 16, "vocab_size": VOCAB,
+            },
+            "tie_word_embeddings": False,
+            "vision_config": {
+                "_attn_implementation": "flash_attention_2", "activation_func": "gelu_pytorch_tanh", "attn_bias": False,
+                "init_pos_emb_height": self.POSITIONS, "init_pos_emb_time": 4, "init_pos_emb_width": self.POSITIONS,
+                "linear_bias": False, "merge_kernel_size": [2, 2], "merge_type": "sd2_tpool", "mlp_type": "mlp2",
+                "mm_hidden_size": self.WIDTH, "mm_projector_type": "patchmergerv2", "norm_type": "rmsnorm",
+                "patch_embed_proj_bias": False, "patch_size": self.PATCH, "pos_emb_interpolation_mode": "bilinear",
+                "pos_emb_type": "divided_fixed", "projector_hidden_act": "gelu", "projector_ln_eps": 1e-05,
+                "qkv_hidden_size": self.QKV_WIDTH, "text_hidden_size": HIDDEN, "vt_hidden_size": self.WIDTH,
+                "vt_intermediate_size": self.TOWER_FF, "vt_num_attention_heads": self.TOWER_HEADS,
+                "vt_num_hidden_layers": self.TOWER_LAYERS,
+            },
+        }
+
+    def stored(self, name, tensor):
+        full = ("A_log", "dt_bias", "conv1d.weight", "o_norm.weight", "e_score_correction_bias")
+        return tensor.float() if name.endswith(full) else super().stored(name, tensor)
+
+    def text_weights(self):
+        text = self.config()["text_config"]
+        root, lora, heads = "language_model.model", text["q_lora_rank"], text["num_attention_heads"]
+        query = heads * (text["qk_nope_head_dim"] + text["qk_rope_head_dim"])
+        value, wide = heads * text["v_head_dim"], self.KDA_HEADS * self.KDA_WIDTH
+        t = {f"{root}.embed_tokens.weight": rand(VOCAB, HIDDEN, std=0.5), f"{root}.norm.weight": norm(HIDDEN),
+             "language_model.lm_head.weight": rand(VOCAB, HIDDEN, std=0.4),
+             f"{root}.output_attn_res_norm.weight": norm(HIDDEN), f"{root}.output_attn_res_proj.weight": rand(1, HIDDEN)}
+
+        def mlp(name, width):
+            return {f"{name}.gate_proj.weight": rand(width, HIDDEN, std=0.3),
+                    f"{name}.up_proj.weight": rand(width, HIDDEN, std=0.3),
+                    f"{name}.down_proj.weight": rand(HIDDEN, width, std=0.3)}
+
+        for layer in range(self.TEXT_LAYERS):
+            p = f"{root}.layers.{layer}"
+            t |= {f"{p}.{name}.weight": norm(HIDDEN) for name in
+                  ["input_layernorm", "post_attention_layernorm", "self_attention_res_norm", "mlp_res_norm"]}
+            t |= {f"{p}.{name}_res_proj.weight": rand(1, HIDDEN) for name in ["self_attention", "mlp"]}
+            a = f"{p}.self_attn"
+            if layer + 1 in text["linear_attn_config"]["full_attn_layers"]:
+                shapes = {"q_a_proj": (lora, HIDDEN), "q_b_proj": (query, lora),
+                          "kv_a_proj_with_mqa": (text["kv_lora_rank"] + text["qk_rope_head_dim"], HIDDEN),
+                          "kv_b_proj": (heads * (text["qk_nope_head_dim"] + text["v_head_dim"]), text["kv_lora_rank"]),
+                          "g_proj": (value, HIDDEN), "o_proj": (HIDDEN, value)}
+                t |= {f"{a}.q_a_layernorm.weight": norm(lora), f"{a}.kv_a_layernorm.weight": norm(text["kv_lora_rank"])}
+            else:
+                shapes = {"f_a_proj": (self.KDA_WIDTH, HIDDEN), "f_b_proj": (wide, self.KDA_WIDTH),
+                          "b_proj": (self.KDA_HEADS, HIDDEN), "o_proj": (HIDDEN, wide)}
+                shapes |= {f"{name}_proj": (wide, HIDDEN) for name in "qkvg"}
+                t |= {f"{a}.{name}_conv1d.weight": rand(wide, 1, 4, std=0.5) for name in "qkv"}
+                t |= {f"{a}.A_log": rand(self.KDA_WIDTH, std=0.3)[:self.KDA_HEADS], f"{a}.dt_bias": rand(wide) - 3,
+                      f"{a}.o_norm.weight": norm(self.KDA_WIDTH)}
+            t |= {f"{a}.{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+            if layer == 0:
+                t |= mlp(f"{p}.mlp", FF)
+                continue
+            m = f"{p}.block_sparse_moe"
+            t |= mlp(f"{m}.shared_experts", 2 * self.EXPERT_FF)
+            t |= {f"{m}.gate.weight": rand(self.EXPERTS, HIDDEN, std=0.4),
+                  f"{m}.gate.e_score_correction_bias": rand(self.EXPERTS, std=0.2),
+                  f"{m}.routed_expert_down_proj.weight": rand(self.LATENT, HIDDEN, std=0.3),
+                  f"{m}.routed_expert_norm.weight": norm(self.LATENT),
+                  f"{m}.routed_expert_up_proj.weight": rand(HIDDEN, self.LATENT, std=0.3)}
+            for e in range(self.EXPERTS):
+                shapes = {"w1": (self.EXPERT_FF, self.LATENT), "w2": (self.LATENT, self.EXPERT_FF),
+                          "w3": (self.EXPERT_FF, self.LATENT)}
+                t |= {f"{m}.experts.{e}.{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+        return t
+
+    def weights(self):
+        width, wide, merged, tower = self.WIDTH, self.QKV_WIDTH, 4 * self.WIDTH, "vision_tower"
+        t = self.text_weights()
+        t["language_model.lm_head.weight"][self.token("<|media_pad|>")] = 0
+        t |= {f"{tower}.patch_embed.proj.weight": rand(width, 3, self.PATCH, self.PATCH, std=0.1),
+              f"{tower}.patch_embed.pos_emb.weight": rand(self.POSITIONS, self.POSITIONS, width, std=1.0),
+              f"{tower}.encoder.final_layernorm.weight": norm(width)}
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.encoder.blocks.{layer}"
+            shapes = {"wqkv": (3 * wide, width), "wo": (width, wide), "mlp.fc0": (self.TOWER_FF, width),
+                      "mlp.fc1": (width, self.TOWER_FF)}
+            t |= {f"{p}.{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+            t |= {f"{p}.norm0.weight": norm(width), f"{p}.norm1.weight": norm(width)}
+        return t | {"mm_projector.proj.0.weight": rand(merged, merged, std=0.2),
+                    "mm_projector.proj.2.weight": rand(HIDDEN, merged, std=0.2),
+                    "mm_projector.post_norm.weight": norm(HIDDEN)}
+
+    def write_processor(self):
+        (self.out / "preprocessor_config.json").write_text(json.dumps(self.PROCESSOR, indent=1) + "\n")
+        self.edit_tokenizer_config(add_bos_token=False, eos_token="[EOS]")
+
+    @contextmanager
+    def mmproj_source(self):
+        """llama.cpp converts Kimi K3.1's tower, whose layout is the same."""
+        with self.with_config(self.config() | {"architectures": ["KimiK31ForConditionalGeneration"]}) as source:
+            yield source
+
+    def finish_mmproj(self):
+        """The converted projector with the metadata of the published one."""
+        import gguf
+
+        path = self.out / "mmproj.gguf"
+        reader = gguf.GGUFReader(path)
+        writer = gguf.GGUFWriter(self.out / "published.gguf", "clip")
+        published = {"clip.projector_type": "kimik3", "clip.vision.attention.layer_norm_epsilon": 1e-05}
+        for name, field in reader.fields.items():
+            if not name.startswith(("GGUF.", "vision.pos_emb_")) and name != "general.architecture":
+                element = field.types[-1] if field.types[0] == gguf.GGUFValueType.ARRAY else None
+                writer.add_key_value(name, published.get(name, field.contents()), field.types[0], element)
+        for t in reader.tensors:
+            writer.add_tensor(t.name, t.data, raw_dtype=t.tensor_type)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        (self.out / "published.gguf").replace(path)
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer, masking_utils
+        from transformers.utils import generic, output_capturing
+
+        published_tiny.install_flash_linear_attention()
+        generic.OutputRecorder = output_capturing.OutputRecorder
+        create = masking_utils.create_causal_mask
+        renamed = lambda _: lambda input_embeds, cache_position, **fields: create(inputs_embeds=input_embeds, **fields)
+        with patched(torch, "compile", lambda _: lambda **_: lambda function: function), \
+                patched(masking_utils, "create_causal_mask", renamed):
+            self.modeling = published("published_kimi_k3", self.remote, "modeling_kimi_k3")
+        linear = sys.modules["published_kimi_k3.modeling_kimi_linear"]
+        # nothing is tied, and Transformers 5 asks for it another way
+        linear.KimiLinearForCausalLM._tied_weights_keys = {}
+        self.modeling.KimiK3ForConditionalGeneration.tie_weights = lambda *_, **__: None
+        self.load_model(self.modeling.KimiK3ForConditionalGeneration, dtype, device, **kwargs)
+        # both halves pick theirs as they are built, the text's flash attention whatever the config says
+        self.model.language_model.model.config._attn_implementation = "eager"
+        for block in self.model.vision_tower.encoder.blocks:
+            block.attn_implementation = "eager"
+        self.image_token = self.model.config.media_placeholder_token_id
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        self.encoding = published("published_kimi_k3", self.remote, "encoding_k3")
+        vision = published("published_kimi_k3", self.remote, "kimi_k3_vision_processing")
+        self.image_processor = vision.KimiK3VisionProcessor(**self.PROCESSOR)
+
+    def stops(self):
+        return [self.model.config.eos_token_id]
+
+    def inputs(self, turns, images):
+        shown = [images[i] for _, indices, _ in turns for i in indices]
+        seen = dict(self.image_processor.preprocess([{"type": "image", "image": image} for image in shown])) if shown else {}
+        prompts = [self.image_processor.make_image_prompt(*image.size) for image in shown]
+        segments = self.encoding.build_chat_segments(self.messages(turns, images), thinking_effort="max",
+                                                     image_prompts=prompts)
+        ids = [i for part in segments for i in self.tokenizer.encode(part.text, add_special_tokens=False)]
+        # the model makes room for each image's patches itself
+        room = iter([h * w // 4 for _, h, w in seen["grid_thws"].tolist()] if shown else [])
+        return {"input_ids": torch.tensor([[i for token in ids for i in [token] * (
+            next(room) if token == self.image_token else 1)]]), **seen}
+
+    @torch.no_grad()
+    def answer(self, inputs, fed=None):
+        ids, embed, tokens, logits = inputs["input_ids"], self.model.get_input_embeddings(), [], []
+        embeds = embed(ids)
+        if "pixel_values" in inputs:
+            seen = self.model._extract_image_features(inputs["pixel_values"], inputs["grid_thws"])
+            embeds[ids == self.image_token] = torch.cat(list(self.model.mm_projector(seen)))
+        for step in range(STEPS):
+            out = self.model.language_model(inputs_embeds=embeds, use_cache=False)
+            logits.append(out.logits[0, -1].float())
+            tokens.append(int(logits[-1].argmax()) if fed is None else fed[step])
+            embeds = torch.cat([embeds, embed(torch.tensor([[tokens[-1]]]))], 1)
+        return tokens, torch.stack(logits)
+
+    def model_mistakes(self):
+        kinds, tower = self.modeling, self.model.vision_tower
+        columns_first = lambda forward: lambda *args, **kwargs: forward(*args, **kwargs).unflatten(-1, (-1, 2)).flip(-1).flatten(-2)
+        return {
+            "rows read as columns in the tower": lambda: patched(tower.encoder.rope_2d, "get_freqs_cis", columns_first),
+            "bicubic positions": lambda: patched(tower.patch_embed.pos_emb, "interpolation_mode", lambda _: "bicubic"),
+            "no norm behind the projector": lambda: patched(self.model.mm_projector, "post_norm",
+                                                            lambda _: torch.nn.Identity()),
+            "scores scaled for heads of the tower's own width": lambda: patched(
+                kinds, "VL_VISION_ATTENTION_FUNCTIONS", lambda attend: {"eager": lambda q, k, v, **ends: attend["eager"](
+                    q * (self.QKV_WIDTH / self.WIDTH) ** 0.5, k, v, **ends)}),
+            "CLIP's normalization": lambda: patched(
+                self.image_processor, "media_proc_cfg", lambda cfg: cfg | {"image_mean": CLIP_MEAN, "image_std": CLIP_STD}),
+        }
+
+
 class Omni(SmallVlm):
     """What the thinkers of the two Qwen omni models share."""
 
@@ -4511,7 +4755,7 @@ LATER_MODELS = {"minicpm_ocr": MiniCpmOcr, "muse_spark": MuseSpark}
 REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl, "sensenova_u1": SenseNovaU1,
                  "cogvlm": CogVlm, "cogvlm2": CogVlm2, "internvl": InternVl, "phi4_vision": Phi4Vision,
                  "internvl_internlm2": InternVlInternLm2, "dots_ocr": DotsOcr, "step3_vl": Step3Vl,
-                 "step3p7": Step3p7, "ling3_vl": Ling3Vl, "mimo_v2_mm": MimoV2Omni}
+                 "step3p7": Step3p7, "ling3_vl": Ling3Vl, "mimo_v2_mm": MimoV2Omni, "kimi_k3": KimiK3}
 
 
 def answered(vlm, images):
@@ -4567,6 +4811,7 @@ def record(vlm, llama):
             llama_cpp.convert(llama, source, vlm.GGUF_PRE, vlm.out / "model.gguf")
         with vlm.mmproj_source() as source:
             llama_cpp.convert(llama, source, vlm.GGUF_PRE, vlm.out / "mmproj.gguf", flags=["--mmproj"])
+        vlm.finish_mmproj()
     return [f"{vlm.out.name}: {name} moves the logits by {by:.3g}" for name, by in wrong.items() if by < VISIBLE]
 
 

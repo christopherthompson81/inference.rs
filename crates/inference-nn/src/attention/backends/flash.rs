@@ -360,11 +360,9 @@ pub fn flash_attn(
                 pad_head_dim(v, padded)?,
             );
             if let Some(out) = try_fattn(&qp, &kp, &vp, flash_params, sdpa_params)? {
-                return Ok(Some(out.narrow(
-                    inference_tensor::D::Minus1,
-                    0,
-                    head_dim,
-                )?));
+                // MLA's values may be narrower than its keys
+                let width = v.dim(inference_tensor::D::Minus1)?;
+                return Ok(Some(out.narrow(inference_tensor::D::Minus1, 0, width)?));
             }
         }
         try_fattn(q, k, v, flash_params, sdpa_params)

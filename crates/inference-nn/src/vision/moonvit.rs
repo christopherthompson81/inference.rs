@@ -23,7 +23,7 @@ pub enum MoonVitRopeLayout {
     /// adjacent complex pairs `(2j, 2j+1)` with interleaved axes `[W_0, H_0, W_1, H_1, ...]`.
     #[default]
     InterleavedAxisAdjacent,
-    /// llama.cpp `kimik25` mmproj GGUF (permuted `(n_head, head_dim/4, 2, 2) -> (0, 2, 1, 3)`):
+    /// llama.cpp `kimik25` and `kimik3` mmproj GGUFs (permuted `(n_head, head_dim/4, 2, 2) -> (0, 2, 1, 3)`):
     /// adjacent complex pairs with W in `[0..head_dim/2)` and H in `[head_dim/2..head_dim)`.
     SplitAxisAdjacent,
     /// `transformers` `Kimi_K25` checkpoints (`PermuteForRope` on `q_proj`/`k_proj`):

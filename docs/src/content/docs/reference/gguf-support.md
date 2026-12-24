@@ -100,6 +100,7 @@ files when the repository and GGUF metadata identify them unambiguously. The dir
 | MiniCPM-V 4.6 and 4.7, MiniCPM-OCR 1.0 | `qwen35`, `qwen35moe` (projectors `minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr_1_0`) |
 | Mistral 3 and Pixtral | `mistral3` |
 | Llama 4 | `llama4` |
+| Kimi-K3 | `kimi-k3` (projector `kimik3`) |
 | LFM2-Audio and LFM2.5-Audio | `lfm2` (projector `lfm2a`) |
 | LFM2-VL and LFM2.5-VL | `lfm2` |
 | Muse Glimmer | `muse-glimmer` |

@@ -67,6 +67,17 @@ fn target_dimensions(
     )
 }
 
+/// What the published processor puts behind transparent pixels, for a GGUF pair, which carries no processor config.
+fn published_background() -> TransparentBgConfig {
+    TransparentBgConfig {
+        pattern: Some("chessboard".to_string()),
+        chessboard_square_size: Some(8),
+        chessboard_square_on_top_left: Some(true),
+        chessboard_white_value: Some(255),
+        chessboard_gray_value: Some(180),
+    }
+}
+
 fn bg_pixel(x: u32, y: u32, cfg: &TransparentBgConfig) -> [f32; 3] {
     match cfg.pattern.as_deref().unwrap_or("black") {
         "white" => [255.0; 3],
@@ -208,10 +219,12 @@ impl KimiK3VlInputsProcessor {
         let side_limit = media_cfg
             .and_then(|c| c.patch_limit_on_one_side)
             .unwrap_or(KIMI_K3_SIDE_LIMIT);
-        let bg_cfg = media_cfg.and_then(|c| c.transparent_bg_config.as_ref());
+        let bg_cfg = match media_cfg {
+            Some(c) => c.transparent_bg_config.clone(),
+            None => Some(published_background()),
+        };
         let fill_after_resize = media_cfg
-            .and_then(|c| c.transparent_bg_fill_stage.as_deref())
-            .is_some_and(|s| s == "after_resize");
+            .is_none_or(|c| c.transparent_bg_fill_stage.as_deref() == Some("after_resize"));
         let ps = self.config.vision_config.patch_size;
         let merge = self.config.merge_kernel_size();
 
@@ -228,7 +241,8 @@ impl KimiK3VlInputsProcessor {
                     max_patches,
                     side_limit,
                 );
-                let canvas = resize_and_pad(image, new_hw, pad_hw, bg_cfg, fill_after_resize);
+                let canvas =
+                    resize_and_pad(image, new_hw, pad_hw, bg_cfg.as_ref(), fill_after_resize);
                 let (patches, grid_h, grid_w) = patchify_rgb(&canvas, ps, mean, std, device)?;
                 let merged_tokens = self.config.merged_token_count(grid_h, grid_w);
                 clips.push(MoonVitClip {
@@ -328,5 +342,19 @@ impl MultimodalInputsProcessor for KimiK3VlInputsProcessor {
             &spec,
             |grids, clip_hashes| KimiK3VlSpecificArgs { grids, clip_hashes },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transparent_pixels_show_the_published_chessboard() {
+        let clear = DynamicImage::ImageRgba8(image::RgbaImage::new(17, 9));
+        let filled = composite_to_rgb(&clear, Some(&published_background()));
+        let squares = [(0, 0), (7, 7), (8, 0), (16, 0), (0, 8), (8, 8)];
+        let shades = squares.map(|(x, y)| filled.get_pixel(x, y).0[0]);
+        assert_eq!(shades, [255, 255, 180, 255, 180, 255]);
     }
 }
