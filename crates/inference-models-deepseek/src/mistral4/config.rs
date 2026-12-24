@@ -66,11 +66,10 @@ pub struct Mistral4Config {
     #[serde(default)]
     pub rope_theta: Option<f32>,
     #[serde(default)]
-    pub rope_scaling: Option<DeepSeekV2RopeScaling>,
-    #[serde(default)]
     pub rope_parameters: Option<RopeParameters>,
-    #[serde(default)]
-    pub llama_4_scaling_beta: Option<f32>,
+    /// Whether the values a rotation turns sit side by side.
+    #[serde(default = "default_true")]
+    pub rope_interleave: bool,
     #[serde(default = "default_false")]
     pub attention_bias: bool,
     pub q_lora_rank: Option<usize>,
@@ -94,9 +93,6 @@ impl Mistral4Config {
     }
 
     pub fn effective_rope_scaling(&self) -> Option<DeepSeekV2RopeScaling> {
-        if let Some(scaling) = &self.rope_scaling {
-            return Some(scaling.clone());
-        }
         let rp = self.rope_parameters.as_ref()?;
         match rp.rope_type.as_deref() {
             Some("yarn") => Some(DeepSeekV2RopeScaling::Yarn {
@@ -123,15 +119,10 @@ impl Mistral4Config {
     }
 
     pub fn attention_temperature(&self) -> Option<AttentionTemperature> {
-        let scale = self.llama_4_scaling_beta.or_else(|| {
-            self.rope_parameters
-                .as_ref()
-                .and_then(|p| p.llama_4_scaling_beta)
-        })?;
-        let floor_scale = self
-            .rope_parameters
-            .as_ref()
-            .and_then(|p| p.original_max_position_embeddings)
+        let rope = self.rope_parameters.as_ref()?;
+        let scale = rope.llama_4_scaling_beta?;
+        let floor_scale = rope
+            .original_max_position_embeddings
             .unwrap_or(self.max_position_embeddings)
             .max(1);
         Some(AttentionTemperature { scale, floor_scale })
@@ -190,7 +181,7 @@ impl Mistral4Config {
                 softmax_scale: mla_softmax_scale(self.q_head_dim(), rope_scaling.as_ref()),
                 rope_theta: self.effective_rope_theta(),
                 rope_scaling,
-                half_split_rope: false,
+                half_split_rope: !self.rope_interleave,
                 qk_norm_eps: None,
                 dsa: None,
                 dsa_full_layers: Vec::new(),

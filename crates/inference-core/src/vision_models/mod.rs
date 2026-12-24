@@ -90,6 +90,8 @@ pub(crate) mod minicpmo;
 pub(crate) mod minimax_m3_vl;
 #[cfg(feature = "models-llama")]
 pub(crate) mod mistral3;
+#[cfg(feature = "models-deepseek")]
+pub(crate) mod mistral4;
 #[cfg(feature = "models-llama")]
 pub(crate) mod mllama;
 #[cfg(feature = "models-qwen")]

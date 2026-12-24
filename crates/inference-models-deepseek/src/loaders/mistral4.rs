@@ -5,8 +5,7 @@ use crate::mistral4::Mistral4Config;
 /// `NormalLoader` for a Mistral 4 (`Mistral4ForCausalLM`) text model.
 pub struct Mistral4Loader;
 
-fn spec(config: &str) -> Result<FamilyLoaderSpec> {
-    let cfg = Mistral4Config::from_json(config)?;
+pub(super) fn spec(cfg: &Mistral4Config) -> FamilyLoaderSpec {
     let mut isq_head = vec![LM_HEAD];
     isq_head.extend(MLA_ATTENTION);
     isq_head.push(STACKED_EXPERTS);
@@ -15,7 +14,7 @@ fn spec(config: &str) -> Result<FamilyLoaderSpec> {
     } else {
         isq_head.push(Q_PROJ);
     }
-    Ok(FamilyLoaderSpec {
+    FamilyLoaderSpec {
         hidden_size: cfg.hidden_size,
         vocab_size: cfg.vocab_size,
         intermediate_size: cfg.intermediate_size,
@@ -49,7 +48,7 @@ fn spec(config: &str) -> Result<FamilyLoaderSpec> {
             correction_bias: false,
         }),
         isq_head,
-    })
+    }
 }
 
 impl NormalModelLoader for Mistral4Loader {
@@ -79,7 +78,7 @@ impl NormalModelLoader for Mistral4Loader {
 
 impl Mistral4Loader {
     fn spec(config: &str) -> Result<FamilyLoaderSpec> {
-        spec(config)
+        Ok(spec(&Mistral4Config::from_json(config)?))
     }
 }
 

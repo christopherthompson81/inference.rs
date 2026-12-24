@@ -282,13 +282,8 @@ impl FamilyLoaderSpec {
         dtype: DType,
         weight_pack_factor: inference_quant::PackFactor,
     ) -> Vec<usize> {
-        let layernorms = 2 * self.hidden_size;
         (0..self.num_hidden_layers)
-            .map(|layer_idx| {
-                let attention = self.attention_elems(layer_idx, weight_pack_factor);
-                (layernorms + attention + self.mlp_elems(layer_idx, weight_pack_factor))
-                    * dtype.size_in_bytes()
-            })
+            .map(|layer| self.layer_elems(layer, weight_pack_factor) * dtype.size_in_bytes())
             .collect()
     }
 
@@ -354,6 +349,39 @@ impl FamilyLoaderSpec {
             v_head_dim,
             kv_cache_layout,
         }
+    }
+}
+
+impl TextLayerShape for FamilyLoaderSpec {
+    fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    fn elems(&self, weight_pack_factor: inference_quant::PackFactor) -> usize {
+        self.layer_elems(0, weight_pack_factor)
+    }
+
+    fn layer_elems(&self, layer: usize, weight_pack_factor: inference_quant::PackFactor) -> usize {
+        2 * self.hidden_size
+            + self.attention_elems(layer, weight_pack_factor)
+            + self.mlp_elems(layer, weight_pack_factor)
+    }
+
+    fn attention_projections(&self) -> &'static str {
+        match self.attention {
+            AttentionSizing::Mla { .. } => {
+                "q_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|k_b_proj|v_b_proj|o_proj"
+            }
+            AttentionSizing::Gqa { .. } => "q_proj|k_proj|v_proj|o_proj",
+        }
+    }
+
+    fn mlp_projections(&self) -> &'static str {
+        r"(?:(?:shared_experts|experts|experts\.\d+)\.)?(?:gate_proj|up_proj|down_proj)"
+    }
+
+    fn model_config(&self, _num_layers: usize, _max_seq_len: usize) -> ModelConfigMetadata {
+        self.metadata()
     }
 }
 

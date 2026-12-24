@@ -4,6 +4,6 @@ pub mod config;
 pub mod vl;
 
 pub use config::Mistral4Config;
-pub use vl::{MistralSmall4Config, MistralSmall4Model};
+pub use vl::MistralSmall4Config;
 
 pub type Mistral4 = crate::deepseek_family::FamilyModel<crate::deepseek_family::MlaAttention>;

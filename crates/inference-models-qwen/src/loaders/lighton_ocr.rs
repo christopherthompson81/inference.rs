@@ -9,8 +9,6 @@ impl ImageTextLoader for LightOnOcrLoader {
     fn layout(&self, config: &str) -> Result<ImageTextLayout> {
         let cfg = LightOnOcrConfig::from_json(config)?;
         let (text, vision) = (&cfg.text_config, &cfg.vision_config);
-        let merger = (vision.hidden_size * cfg.spatial_merge_size).pow(2);
-        let projector = merger + (vision.hidden_size + text.hidden_size) * text.hidden_size;
         Ok(ImageTextLayout {
             text: TEXT,
             lm_head: LM_HEAD,
@@ -31,9 +29,8 @@ impl ImageTextLoader for LightOnOcrLoader {
             vocab_size: text.vocab_size,
             max_position_embeddings: text.max_position_embeddings,
             tie_word_embeddings: text.tie_word_embeddings,
-            tower_elems: vision.weight_elems() + projector,
-            // the feed-forward's gate and up projections outgrow the rest
-            tower_act_elems: 2 * vision.max_patches() * vision.intermediate_size,
+            tower_elems: vision.weight_elems() + cfg.projector().weight_elems(),
+            tower_act_elems: vision.max_act_elems(),
         })
     }
 

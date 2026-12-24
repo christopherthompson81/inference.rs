@@ -76,7 +76,6 @@ mod minimax_m2_tiny;
 mod minimax_m3_tiny;
 mod minimax_m3_vl_tiny;
 mod mistral4_tiny;
-mod mistral4_vl_tiny;
 mod model_matrix;
 mod muse_glimmer_tiny;
 mod muse_spark_tiny;
