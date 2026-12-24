@@ -418,6 +418,7 @@ mod tests {
             .map(|idx| ((idx + 1) % 4 != 0).then_some(2048))
             .collect();
         let glimmer = crate::paged_attention::config::WindowedModelConfig {
+            windowed: None,
             base,
             layer_windows,
             prefix_features: None,

@@ -373,10 +373,21 @@ impl ModelConfigLike for ModelConfigMetadata {
 #[derive(Clone)]
 pub struct WindowedModelConfig {
     pub base: ModelConfigMetadata,
+    /// The windowed layers' own metadata, where their heads or K/V differ from the others'.
+    pub windowed: Option<ModelConfigMetadata>,
     pub layer_windows: Vec<Option<usize>>,
     /// The attention features every layer's prefix prefill runs with (the window filled in per layer), where the model
     /// declares them; without, a prompt's workspace is planned for the gather fallback.
     pub prefix_features: Option<PrefixPrefillAttentionFeatures>,
+}
+
+impl WindowedModelConfig {
+    fn layer(&self, layer_idx: usize) -> &ModelConfigMetadata {
+        match &self.windowed {
+            Some(windowed) if self.layer_sliding_window(layer_idx).is_some() => windowed,
+            _ => &self.base,
+        }
+    }
 }
 
 impl ModelConfigLike for WindowedModelConfig {
@@ -401,17 +412,33 @@ impl ModelConfigLike for WindowedModelConfig {
     fn v_head_dim(&self) -> usize {
         self.base.v_head_dim()
     }
+    fn num_attn_heads_for_layer(&self, layer_idx: usize) -> usize {
+        self.layer(layer_idx).num_attn_heads()
+    }
+    fn num_kv_heads_for_layer(&self, layer_idx: usize) -> usize {
+        self.layer(layer_idx).num_kv_heads()
+    }
+    fn k_head_dim_for_layer(&self, layer_idx: usize) -> usize {
+        self.layer(layer_idx).k_head_dim()
+    }
+    fn v_head_dim_for_layer(&self, layer_idx: usize) -> usize {
+        self.layer(layer_idx).v_head_dim()
+    }
+    fn layer_kv_cache_elements_per_token(&self, layer_idx: usize) -> Option<usize> {
+        Some(self.layer(layer_idx).kv_cache_elements_per_token())
+    }
     fn attention_backend_kind(&self) -> AttentionBackendKind {
         self.base.attention_backend_kind()
     }
     fn attention_backend_kind_for_layer(&self, layer_idx: usize) -> AttentionBackendKind {
-        self.base.attention_backend_kind_for_layer(layer_idx)
+        self.layer(layer_idx)
+            .attention_backend_kind_for_layer(layer_idx)
     }
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.base.kv_cache_layout()
     }
     fn kv_cache_layout_for_layer(&self, layer_idx: usize) -> KvCacheLayout {
-        self.base.kv_cache_layout_for_layer(layer_idx)
+        self.layer(layer_idx).kv_cache_layout_for_layer(layer_idx)
     }
     fn kv_cache_elements_per_token(&self) -> usize {
         self.base.kv_cache_elements_per_token()
@@ -822,6 +849,7 @@ mod tests {
     fn windowed_configs_group_their_sliding_layers() {
         const WINDOW: usize = 4;
         let windowed = |windows: Vec<Option<usize>>, layers: usize| WindowedModelConfig {
+            windowed: None,
             base: ModelConfigMetadata {
                 max_seq_len: 64,
                 num_layers: layers,

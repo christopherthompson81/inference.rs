@@ -49,12 +49,23 @@ pub struct MlaConfig {
     pub dsa: Option<DsaConfig>,
     /// Per-layer `"full"` (`true`) vs `"shared"` (`false`) DSA schedule; empty means every layer is full.
     pub dsa_full_layers: Vec<bool>,
-    /// Kimi-K3 sigmoid output gate applied to attention output before `o_proj` (`self_attn.g_proj`).
-    pub output_gate: bool,
+    /// The sigmoid gate on the attention output before `o_proj` (`self_attn.g_proj`).
+    pub output_gate: Option<OutputGate>,
+    /// Scales each latent by `sqrt(hidden_size / rank)` after its norm.
+    pub rescaled_latents: bool,
+    /// Norms the rotated part of the key too (`k_rope_only_layernorm`), before its rotation.
+    pub rope_key_norm: bool,
     /// Optional Llama 4 / Mistral 4 position-dependent query scaling.
     pub attention_temperature: Option<crate::decoder::AttentionTemperature>,
     // names the model in load errors
     pub label: &'static str,
+}
+
+/// What one output of an attention gate scales.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputGate {
+    PerValue,
+    PerHead,
 }
 
 impl MlaConfig {
@@ -114,11 +125,37 @@ struct MlaDims {
     v_head_dim: usize,
 }
 
+/// A latent's norm and the scale after it.
+struct LatentNorm {
+    norm: RmsNorm,
+    scale: Option<f64>,
+}
+
+impl LatentNorm {
+    fn new(cfg: &FamilyConfig<MlaConfig>, rank: usize, vb: ShardedVarBuilder) -> Result<Self> {
+        let eps = cfg.attn.qk_norm_eps.unwrap_or(cfg.rms_norm_eps);
+        #[allow(clippy::cast_precision_loss)]
+        let scale = (cfg.hidden_size as f64 / rank as f64).sqrt();
+        Ok(Self {
+            norm: RmsNorm::new(rank, eps, vb)?,
+            scale: cfg.attn.rescaled_latents.then_some(scale),
+        })
+    }
+
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let xs = self.norm.forward(xs)?;
+        match self.scale {
+            Some(scale) => xs * scale,
+            None => Ok(xs),
+        }
+    }
+}
+
 enum QProj {
     Plain(Arc<dyn QuantMethod>),
     Lora {
         a: Arc<dyn QuantMethod>,
-        norm: RmsNorm,
+        norm: LatentNorm,
         b: Arc<dyn QuantMethod>,
     },
 }
@@ -151,9 +188,10 @@ enum DsaLayer {
 pub struct MlaAttention {
     q: QProj,
     kv_a_proj_with_mqa: Arc<dyn QuantMethod>,
-    kv_a_layernorm: RmsNorm,
+    kv_a_layernorm: LatentNorm,
+    k_rope_only_layernorm: Option<RmsNorm>,
     kv_b_proj: MlaKvBProjection,
-    output_gate: Option<Arc<dyn QuantMethod>>,
+    output_gate: Option<(OutputGate, Arc<dyn QuantMethod>)>,
     o_proj: Arc<dyn QuantMethod>,
     // none for Kimi's MLA, whose rope part of the key carries no positions
     rotary_emb: Option<Arc<DeepSeekV2RotaryEmbedding>>,
@@ -203,9 +241,12 @@ impl LayerAttention for MlaAttention {
                 D::Minus1,
             )?;
             compressed_kv = ckv_split[0].clone();
+            let rope_key = match &self.k_rope_only_layernorm {
+                Some(norm) => norm.forward(&ckv_split[1])?,
+                None => ckv_split[1].clone(),
+            };
             Some(
-                ckv_split[1]
-                    .clone()
+                rope_key
                     .reshape((bs, seq_len, 1, self.dims.qk_rope_head_dim))?
                     .transpose(1, 2)?,
             )
@@ -417,7 +458,8 @@ impl LayerAttention for MlaAttention {
         }
 
         // FlashInfer's MLA decode kernel is compiled specifically for (kv_lora_rank=512, kpe=64).
-        let use_mla_decode = self.dims.kv_lora_rank == 512
+        let use_mla_decode = self.keeps_latents()
+            && self.dims.kv_lora_rank == 512
             && self.dims.qk_rope_head_dim == 64
             && should_use_mla_decode(
                 attention_mask,
@@ -447,7 +489,8 @@ impl LayerAttention for MlaAttention {
                 seq_len,
             )?
         } else {
-            let use_mla_cache = self.dims.qk_rope_head_dim > 0
+            let use_mla_cache = self.keeps_latents()
+                && self.dims.qk_rope_head_dim > 0
                 && should_use_mla_cache(
                     self.paged_attn.is_some(),
                     q_nope.device(),
@@ -640,8 +683,16 @@ impl LayerAttention for MlaAttention {
                                 }),
                                 Some(step),
                             ) => {
-                                let mask =
-                                    indexer.update_non_paged_and_mask(step, prev_len, q.dtype())?;
+                                if prev_len == 0 {
+                                    // a preallocated buffer has no room for the indexer's keys
+                                    kv_cache.reset();
+                                }
+                                let (cached, values) =
+                                    kv_cache.append(&indexer.with_riders(step, &k)?, &v)?;
+                                let mask;
+                                (k, mask) =
+                                    indexer.split_riders(step, &cached, prev_len, q.dtype())?;
+                                v = values;
                                 if let Some(shared) = shared {
                                     shared.set(match &mask {
                                         Some(m) => DsaSharedSelection::AdditiveMask(m.clone()),
@@ -668,7 +719,9 @@ impl LayerAttention for MlaAttention {
                             },
                             _ => None,
                         };
-                        (k, v) = kv_cache.append(&k, &v)?;
+                        if !matches!(self.dsa, Some(DsaLayer::Full { .. })) {
+                            (k, v) = kv_cache.append(&k, &v)?;
+                        }
                         let effective_mask = match sparse_mask {
                             Some(mask) => AttentionMask::Custom(mask),
                             None => attention_mask.clone(),
@@ -701,18 +754,28 @@ impl LayerAttention for MlaAttention {
         self.apply_output_gate_and_proj(xs, attn_out)
     }
 
+    fn sliding_window(&self) -> Option<usize> {
+        self.sdpa_params.sliding_window
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         self.dsa.is_none()
     }
 
     fn cuda_decode_graphs(&self) -> bool {
-        self.dsa.is_none() && self.dims.kv_lora_rank == 512 && self.dims.qk_rope_head_dim == 64
+        self.dsa.is_none()
+            && self.keeps_latents()
+            && self.dims.kv_lora_rank == 512
+            && self.dims.qk_rope_head_dim == 64
     }
 
     fn add_residual(&self, uvb: &UnVarBuilder) {
-        uvb.pp("kv_a_layernorm").add(&self.kv_a_layernorm);
+        uvb.pp("kv_a_layernorm").add(&self.kv_a_layernorm.norm);
+        if let Some(norm) = &self.k_rope_only_layernorm {
+            uvb.pp("k_rope_only_layernorm").add(norm);
+        }
         if let QProj::Lora { norm, .. } = &self.q {
-            uvb.pp("q_a_layernorm").add(norm);
+            uvb.pp("q_a_layernorm").add(&norm.norm);
         }
         if let Some(DsaLayer::Full { indexer, .. }) = &self.dsa {
             indexer.add_residual(&uvb.pp("indexer"));
@@ -724,7 +787,7 @@ impl LayerAttention for MlaAttention {
             QProj::Plain(q) => uvb.pp("q_proj").add(q),
             QProj::Lora { a, norm, b } => {
                 uvb.pp("q_a_proj").add(a);
-                uvb.pp("q_a_layernorm").add(norm);
+                uvb.pp("q_a_layernorm").add(&norm.norm);
                 uvb.pp("q_b_proj").add(b);
             }
         }
@@ -736,7 +799,7 @@ impl LayerAttention for MlaAttention {
             uvb.pp("v_b_proj").add(value);
         }
         uvb.pp("o_proj").add(&self.o_proj);
-        if let Some(gate) = &self.output_gate {
+        if let Some((_, gate)) = &self.output_gate {
             uvb.pp("g_proj").add(gate);
         }
         if let Some(DsaLayer::Full { indexer, .. }) = &self.dsa {
@@ -820,10 +883,24 @@ impl FamilyAttention for MlaAttention {
 }
 
 impl MlaAttention {
+    // a windowed layer keeps the K/V of its window alone, which the usual paged attention reads
+    fn keeps_latents(&self) -> bool {
+        self.sdpa_params.sliding_window.is_none()
+    }
+
     fn apply_output_gate_and_proj(&self, xs: &Tensor, mut attn_out: Tensor) -> Result<Tensor> {
-        if let Some(gate) = &self.output_gate {
+        if let Some((width, gate)) = &self.output_gate {
             let g = inference_tensor::nn::ops::sigmoid(&gate.forward(xs)?)?;
-            attn_out = (attn_out * g)?;
+            attn_out = match width {
+                OutputGate::PerValue => (attn_out * g)?,
+                OutputGate::PerHead => {
+                    let (bs, seq_len, width) = attn_out.dims3()?;
+                    attn_out
+                        .reshape((bs, seq_len, self.num_attention_heads, ()))?
+                        .broadcast_mul(&g.unsqueeze(D::Minus1)?)?
+                        .reshape((bs, seq_len, width))?
+                }
+            };
         }
         self.o_proj.forward(&attn_out)
     }
@@ -845,7 +922,6 @@ impl MlaAttention {
             dsa_aux_layer_idx,
         } = *ctx;
         let mla = &cfg.attn;
-        let qk_norm_eps = mla.qk_norm_eps.unwrap_or(cfg.rms_norm_eps);
         let q_head_dim = mla.q_head_dim();
         let q = match mla.q_lora_rank {
             Some(lora_rank) => {
@@ -856,9 +932,9 @@ impl MlaAttention {
                     mla.attention_bias,
                     mapper.set_device(layer_idx, vb.pp("q_a_proj"), loading_isq),
                 )?;
-                let norm = RmsNorm::new(
+                let norm = LatentNorm::new(
+                    cfg,
                     lora_rank,
-                    qk_norm_eps,
                     mapper.set_device(layer_idx, vb.pp("q_a_layernorm"), false),
                 )?;
                 let b = ColumnParallelLayer::new(
@@ -888,11 +964,21 @@ impl MlaAttention {
             mla.attention_bias,
             mapper.set_device(layer_idx, vb.pp("kv_a_proj_with_mqa"), loading_isq),
         )?;
-        let kv_a_layernorm = RmsNorm::new(
+        let kv_a_layernorm = LatentNorm::new(
+            cfg,
             mla.kv_lora_rank,
-            qk_norm_eps,
             mapper.set_device(layer_idx, vb.pp("kv_a_layernorm"), false),
         )?;
+        let k_rope_only_layernorm = mla
+            .rope_key_norm
+            .then(|| {
+                RmsNorm::new(
+                    mla.qk_rope_head_dim,
+                    cfg.rms_norm_eps,
+                    mapper.set_device(layer_idx, vb.pp("k_rope_only_layernorm"), false),
+                )
+            })
+            .transpose()?;
         let layer_device = mapper.device_for(layer_idx, false).unwrap_or(vb.device());
         let kv_b_vb = if mla.qk_rope_head_dim > 0
             && crate::mla::uses_mla_paged_cache(paged_attn.is_some(), layer_device.is_cuda())
@@ -945,20 +1031,24 @@ impl MlaAttention {
             ),
         };
 
-        let output_gate = if mla.output_gate
-            && crate::layers::contains_tensor_or_weight_source(&vb.pp("g_proj"), "weight")
-        {
-            Some(ColumnParallelLayer::new(
-                cfg.hidden_size,
-                cfg.num_attention_heads * mla.v_head_dim,
-                &cfg.quantization_config,
-                false,
-                comm,
-                mapper.set_device(layer_idx, vb.pp("g_proj"), loading_isq),
-            )?)
-        } else {
-            None
-        };
+        let output_gate = mla
+            .output_gate
+            .map(|gate| {
+                let per_head = match gate {
+                    OutputGate::PerValue => mla.v_head_dim,
+                    OutputGate::PerHead => 1,
+                };
+                let proj = ColumnParallelLayer::new(
+                    cfg.hidden_size,
+                    cfg.num_attention_heads * per_head,
+                    &cfg.quantization_config,
+                    false,
+                    comm,
+                    mapper.set_device(layer_idx, vb.pp("g_proj"), loading_isq),
+                )?;
+                Ok::<_, inference_tensor::Error>((gate, proj))
+            })
+            .transpose()?;
 
         let o_proj = RowParallelLayer::new(
             cfg.num_attention_heads * mla.v_head_dim,
@@ -982,7 +1072,6 @@ impl MlaAttention {
                     let indexer = DsaIndexer::load(
                         cfg.hidden_size,
                         q_lora_rank,
-                        cfg.max_position_embeddings,
                         dsa,
                         &cfg.quantization_config,
                         mapper.set_device(layer_idx, vb_idx.clone(), loading_isq),
@@ -1016,6 +1105,7 @@ impl MlaAttention {
             q,
             kv_a_proj_with_mqa,
             kv_a_layernorm,
+            k_rope_only_layernorm,
             kv_b_proj,
             output_gate,
             o_proj,
@@ -1035,7 +1125,7 @@ impl MlaAttention {
                 n_kv_groups: 1,
                 softcap: None,
                 softmax_scale: mla.softmax_scale,
-                sliding_window: None,
+                sliding_window: cfg.window,
                 sinks: None,
                 chunk: None,
             },
@@ -1052,7 +1142,8 @@ impl MlaAttention {
     ) -> ModelConfigMetadata {
         let mla = &cfg.attn;
         let paged = matches!(attention_mechanism, AttentionImplementation::PagedAttention);
-        let mla_layout = mla.qk_rope_head_dim > 0
+        let mla_layout = cfg.window.is_none()
+            && mla.qk_rope_head_dim > 0
             && crate::mla::uses_mla_paged_cache(paged, real_device.is_cuda());
         ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
@@ -1060,7 +1151,9 @@ impl MlaAttention {
             hidden_size: cfg.hidden_size,
             num_kv_heads: (cfg.num_attention_heads / world_size).max(1),
             num_attn_heads: (cfg.num_attention_heads / world_size).max(1),
-            sliding_window: None,
+            sliding_window: cfg
+                .window
+                .or(cfg.windowed.as_ref().and_then(|layers| layers.cfg.window)),
             k_head_dim: mla.q_head_dim(),
             v_head_dim: if paged {
                 mla.q_head_dim()

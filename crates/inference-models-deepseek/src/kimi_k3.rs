@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::attention::AttentionMask;
 use crate::decoder::{LayerAttention, LayerFfn};
 use crate::deepseek_family::{
-    FamilyConfig, LayerCtx, MlaAttention, MlaConfig, MoeOrMlp, MoeSpec, SharedExpert,
+    FamilyConfig, LayerCtx, MlaAttention, MlaConfig, MoeOrMlp, MoeSpec, OutputGate, SharedExpert,
     mla_softmax_scale,
 };
 use crate::device_map::DeviceMappedMask;
@@ -243,6 +243,8 @@ impl Config {
                 expert_proj_names: crate::moe::ExpertProjNames::MIXTRAL,
                 latent_hidden_size: self.latent_hidden_size(),
             }),
+            window: None,
+            windowed: None,
             attn: MlaConfig {
                 q_lora_rank: self.q_lora_rank,
                 kv_lora_rank: self.kv_lora_rank,
@@ -257,7 +259,9 @@ impl Config {
                 qk_norm_eps: None,
                 dsa: None,
                 dsa_full_layers: Vec::new(),
-                output_gate: true,
+                output_gate: Some(OutputGate::PerValue),
+                rescaled_latents: false,
+                rope_key_norm: false,
                 attention_temperature: None,
                 label: "Kimi-K3",
             },

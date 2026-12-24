@@ -22,6 +22,7 @@ const FALCON_H1_FOLDED_MULTIPLIERS: [&str; 9] = [
     "mlp_multipliers",
 ];
 const INTERNLM_ARCHITECTURES: [&str; 2] = ["InternLM2ForCausalLM", "InternLM3ForCausalLM"];
+const DOTS3_LATENT_RESCALE_KEY: &str = "apply_mla_qkv_lora_rescale";
 const JAIS_FOLDED_MULTIPLIERS: [&str; 5] = [
     "mup_embeddings_scale",
     "embeddings_scale",
@@ -426,6 +427,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_dots1,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Dots3Note,
+        build: build_dots3_note,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::ExaoneMoe,
         build: build_exaone_moe,
     },
@@ -540,6 +545,9 @@ pub fn normalize_external_normal_config(
         };
         for key in folded {
             text_config.remove(*key);
+        }
+        if architecture == CanonicalGgufArchitecture::Dots3Note {
+            text_config.insert(DOTS3_LATENT_RESCALE_KEY.to_string(), json!(false));
         }
         // their dynamic scaling acts past the context only, and Llama's config has no such type
         if first_config_architecture(object)?
@@ -2870,6 +2878,101 @@ fn build_deepseek_v4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
         json!(num_nextn_predict_layers),
     );
     Ok(JsonValue::Object(config))
+}
+
+/// llama.cpp's converter multiplies the latents' scales into their norms, so the config turns them off.
+fn build_dots3_note(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    reject_unsupported_rope_scaling(metadata, "dots3-note")?;
+    let missing = |suffix: &str| {
+        let key = metadata.key(suffix);
+        NormalConfigSynthesisError::new(format!("missing GGUF metadata `{key}`"))
+    };
+    let layers = transformer_block_count(metadata)?;
+    let sliding = metadata
+        .bool_array("attention.sliding_window_pattern", layers)?
+        .ok_or_else(|| missing("attention.sliding_window_pattern"))?;
+    let heads = metadata
+        .per_layer_usize("attention.head_count", layers)?
+        .ok_or_else(|| missing("attention.head_count"))?;
+    let heads_where = |windowed: bool| {
+        let mut of_kind = (0..layers)
+            .filter(|&i| sliding[i] == windowed)
+            .map(|i| heads[i]);
+        let first = of_kind.next().unwrap_or(heads[0]);
+        if of_kind.any(|count| count != first) {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "`{}` differs between layers of one kind",
+                metadata.key("attention.head_count")
+            )));
+        }
+        Ok(first)
+    };
+    let (full_heads, sliding_heads) = (heads_where(false)?, heads_where(true)?);
+    let rope = metadata.required_usize("rope.dimension_count")?;
+    let sliding_rope = metadata
+        .optional_usize("rope.dimension_count_swa")?
+        .unwrap_or(rope);
+    let nope = |suffix: &str, rope: usize| {
+        metadata
+            .required_usize(suffix)?
+            .checked_sub(rope)
+            .ok_or_else(|| {
+                let key = metadata.key(suffix);
+                NormalConfigSynthesisError::new(format!(
+                    "`{key}` is smaller than its rotated part ({rope})"
+                ))
+            })
+    };
+    let q_lora_rank = metadata.required_usize("attention.q_lora_rank")?;
+    let kinds: Vec<_> = sliding
+        .iter()
+        .map(|sliding| {
+            if *sliding {
+                "sliding_attention"
+            } else {
+                "full_attention"
+            }
+        })
+        .collect();
+    let mut config = json!({
+        "vocab_size": metadata.vocab_size()?,
+        "hidden_size": metadata.required_uniform_usize("embedding_length")?,
+        "intermediate_size": metadata.required_uniform_usize("feed_forward_length")?,
+        "num_hidden_layers": layers,
+        "max_position_embeddings": metadata.required_usize("context_length")?,
+        "rms_norm_eps": metadata.norm_epsilon()?,
+        "tie_word_embeddings": metadata.tie_word_embeddings(),
+        "layer_types": kinds,
+        "num_attention_heads": full_heads,
+        "q_lora_rank": q_lora_rank,
+        "kv_lora_rank": metadata.required_usize("attention.kv_lora_rank")?,
+        "qk_nope_head_dim": nope("attention.key_length_mla", rope)?,
+        "qk_rope_head_dim": rope,
+        "v_head_dim": metadata.required_usize("attention.value_length_mla")?,
+        "rope_theta": metadata.rope_theta(None)?,
+        "index_n_heads": metadata.required_usize("attention.indexer.head_count")?,
+        "index_head_dim": metadata.required_usize("attention.indexer.key_length")?,
+        "index_topk": metadata.required_usize("attention.indexer.top_k")?,
+        "sliding_window_size": metadata.required_usize("attention.sliding_window")?,
+        "swa_num_attention_heads": sliding_heads,
+        "swa_q_lora_rank": q_lora_rank,
+        "swa_kv_lora_rank": metadata.required_usize("attention.kv_lora_rank_swa")?,
+        "swa_qk_nope_head_dim": nope("attention.key_length_mla_swa", sliding_rope)?,
+        "swa_qk_rope_head_dim": sliding_rope,
+        "swa_v_head_dim": metadata.required_usize("attention.value_length_mla_swa")?,
+        DOTS3_LATENT_RESCALE_KEY: false,
+        "n_routed_experts": metadata.required_usize("expert_count")?,
+        "num_experts_per_tok": metadata.required_usize("expert_used_count")?,
+        "n_shared_experts": metadata.required_usize("expert_shared_count")?,
+        "moe_intermediate_size": metadata.required_usize("expert_feed_forward_length")?,
+        "first_k_dense_replace": metadata.optional_usize("leading_dense_block_count")?.unwrap_or(0),
+        "routed_scaling_factor": metadata.optional_f64("expert_weights_scale")?.unwrap_or(1.0),
+        "norm_topk_prob": metadata.optional_bool("expert_weights_norm")?.unwrap_or(true),
+    });
+    if let Some(theta) = metadata.optional_f64("rope.freq_base_swa")? {
+        config["swa_rope_theta"] = json!(theta);
+    }
+    Ok(config)
 }
 
 fn build_glm_moe_dsa(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -6079,6 +6182,7 @@ mod tests {
                 NormalLoaderType::DeepSeekV32
                     | NormalLoaderType::GlmMoeDsa
                     | NormalLoaderType::Glm5Next
+                    | NormalLoaderType::Dots3Note
             ) {
                 insert_u32(
                     &mut metadata,
@@ -6103,6 +6207,24 @@ mod tests {
                     ]
                     .into_iter()
                     .map(str::to_string),
+                );
+            }
+            if matches!(loader, NormalLoaderType::Dots3Note) {
+                for (key, value) in [
+                    ("attention.sliding_window", 16),
+                    ("attention.kv_lora_rank_swa", 128),
+                    ("attention.key_length_mla_swa", 96),
+                    ("attention.value_length_mla_swa", 32),
+                ] {
+                    insert_u32(&mut metadata, architecture, key, value);
+                }
+                metadata.insert(
+                    format!("{}.attention.sliding_window_pattern", architecture.as_str()),
+                    GgufValue::Array(
+                        (0..LAYER_COUNT)
+                            .map(|layer| GgufValue::Bool(layer > 0))
+                            .collect(),
+                    ),
                 );
             }
         }
@@ -7241,6 +7363,9 @@ mod tests {
             )
             .unwrap();
             let mut expected = raw_value;
+            if loader == NormalLoaderType::Dots3Note {
+                expected[DOTS3_LATENT_RESCALE_KEY] = json!(false);
+            }
             expected["quantization_config"] = JsonValue::Null;
             expected["model_type"] = json!(loader.model_type_name());
             if matches!(

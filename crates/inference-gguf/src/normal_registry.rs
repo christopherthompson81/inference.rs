@@ -10,7 +10,6 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::Hy3,
     NormalLoaderType::Hy4,
     NormalLoaderType::BailingMoeV3,
-    NormalLoaderType::Dots3Note,
     NormalLoaderType::Step3p5,
     NormalLoaderType::MimoV2,
     NormalLoaderType::InternLm2,
@@ -21,7 +20,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMoe,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 90;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 91;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -75,6 +74,7 @@ pub enum CanonicalGgufArchitecture {
     Cohere2,
     Cohere2Moe,
     Dots1,
+    Dots3Note,
     Minimax01,
     MinimaxM2,
     MinimaxM3,
@@ -170,6 +170,7 @@ impl CanonicalGgufArchitecture {
             Self::Cohere2 => "cohere2",
             Self::Cohere2Moe => "cohere2moe",
             Self::Dots1 => "dots1",
+            Self::Dots3Note => "dots3note",
             Self::Minimax01 => "minimax-01",
             Self::MinimaxM2 => "minimax-m2",
             Self::MinimaxM3 => "minimax-m3",
@@ -275,6 +276,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "cohere2" => Ok(Self::Cohere2),
             "cohere2moe" => Ok(Self::Cohere2Moe),
             "dots1" => Ok(Self::Dots1),
+            "dots3note" => Ok(Self::Dots3Note),
             "minimax-01" => Ok(Self::Minimax01),
             "minimax-m2" => Ok(Self::MinimaxM2),
             "minimax-m3" => Ok(Self::MinimaxM3),
@@ -784,6 +786,7 @@ const COMMAND_R_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Cohere];
 const COHERE2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Cohere2];
 const COHERE2_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Cohere2Moe];
 const DOTS1_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Dots1];
+const DOTS3_NOTE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Dots3Note];
 const MINIMAX_01_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Minimax01];
 const MINIMAX_M2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MinimaxM2];
 const MINIMAX_M3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MinimaxM3];
@@ -1480,6 +1483,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
+        architecture: CanonicalGgufArchitecture::Dots3Note,
+        compatible_loaders: DOTS3_NOTE_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: DSA_METADATA,
+        required_tensors: DSA_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
         architecture: CanonicalGgufArchitecture::ExaoneMoe,
         compatible_loaders: EXAONE_MOE_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
@@ -2165,6 +2176,15 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         ],
     },
     NativeModelAdapter {
+        loader: NormalLoaderType::Dots3Note,
+        architectures: &[CanonicalGgufArchitecture::Dots3Note],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::SplitMlaKvB,
+            GgufLayout::StackedExperts,
+        ],
+    },
+    NativeModelAdapter {
         loader: NormalLoaderType::ExaoneMoe,
         architectures: &[CanonicalGgufArchitecture::ExaoneMoe],
         layouts: &[
@@ -2636,6 +2656,7 @@ mod tests {
             CanonicalGgufArchitecture::CommandR,
             CanonicalGgufArchitecture::Cohere2,
             CanonicalGgufArchitecture::Cohere2Moe,
+            CanonicalGgufArchitecture::Dots3Note,
             CanonicalGgufArchitecture::Nanbeige,
             CanonicalGgufArchitecture::Chameleon,
         ];
@@ -2661,6 +2682,7 @@ mod tests {
             (NormalLoaderType::GLM4MoeLite, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::GlmMoeDsa, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::Glm5Next, GgufLayout::SplitMlaKvB),
+            (NormalLoaderType::Dots3Note, GgufLayout::SplitMlaKvB),
             (
                 NormalLoaderType::GraniteMoeHybrid,
                 GgufLayout::GraniteSplitGateUp,

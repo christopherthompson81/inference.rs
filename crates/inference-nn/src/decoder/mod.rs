@@ -2345,6 +2345,8 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     auxiliary_paged_layers: Option<crate::paged_attention::AuxiliaryPagedLayers>,
     // each stack layer's paged window (none where a prompt-keeping window spares the prompt), for the sliding pool
     layer_windows: Vec<Option<usize>>,
+    // the windowed layers' paged metadata, where it differs from `cfg`
+    windowed_cfg: Option<ModelConfigMetadata>,
     mtp: Option<Box<dyn mtp::BuiltinMtpHead>>,
     eagle3: Option<Box<eagle3::Eagle3Drafter>>,
     vocab_size: usize,
@@ -2565,6 +2567,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             cfg,
             auxiliary_paged_layers: None,
             layer_windows: windows,
+            windowed_cfg: None,
             mtp: None,
             eagle3: None,
             vocab_size: shape.vocab_size,
@@ -2587,6 +2590,12 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         auxiliary: crate::paged_attention::AuxiliaryPagedLayers,
     ) -> Self {
         self.auxiliary_paged_layers = Some(auxiliary);
+        self
+    }
+
+    /// The paged metadata of the windowed layers, where their heads or K/V differ from the others'.
+    pub fn with_windowed_metadata(mut self, cfg: ModelConfigMetadata) -> Self {
+        self.windowed_cfg = Some(cfg);
         self
     }
 
@@ -2963,6 +2972,7 @@ impl<A: LayerAttention, F: LayerFfn> NormalModel for CausalLm<A, F> {
             } else {
                 Arc::new(crate::paged_attention::WindowedModelConfig {
                     base: self.cfg.clone(),
+                    windowed: self.windowed_cfg.clone(),
                     layer_windows: self.layer_windows.clone(),
                     prefix_features: None,
                 })

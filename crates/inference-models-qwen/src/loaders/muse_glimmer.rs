@@ -272,6 +272,7 @@ impl DeviceMappedModelLoader for MuseGlimmerLoader {
             kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
         };
         Ok(Box::new(crate::paged_attention::WindowedModelConfig {
+            windowed: None,
             base,
             layer_windows,
             // no softcap, sinks or ALiBi: every layer's prefix prefill runs on the fused paged kernel

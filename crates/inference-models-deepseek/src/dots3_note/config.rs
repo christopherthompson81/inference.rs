@@ -1,127 +1,203 @@
 use inference_quant::QuantizedConfig;
-use serde::Serialize;
 
-use crate::serde_default_fn;
+use crate::{
+    deepseek_family::{
+        FamilyConfig, MlaConfig, MoeSpec, OutputGate, SharedExpert, WindowedLayers,
+        mla_softmax_scale,
+    },
+    dsa::DsaConfig,
+    layers::Activation,
+    moe::{GroupedRouterConfig, RouterMethod, RouterRenorm, RouterScoring},
+    serde_default_fn,
+};
 
-serde_default_fn!(f64, default_rms_norm_eps, 1e-6);
-serde_default_fn!(f64, default_rope_theta, 10_000.0);
-serde_default_fn!(f64, default_routed_scaling, 1.0);
-serde_default_fn!(usize, default_shared_experts, 1);
-serde_default_fn!(usize, default_index_n_heads, 32);
-serde_default_fn!(usize, default_index_head_dim, 128);
-serde_default_fn!(usize, default_index_topk, 2048);
-serde_default_fn!(bool, default_norm_topk_prob, true);
+serde_default_fn!(f64, rms_norm_eps, 1e-5);
+serde_default_fn!(f32, rope_theta, 80_000_000.0);
+serde_default_fn!(f32, swa_rope_theta, 50_000.0);
+serde_default_fn!(f64, routed_scaling_factor, 1.0);
+serde_default_fn!(usize, n_shared_experts, 1);
+serde_default_fn!(usize, first_k_dense_replace, 1);
+serde_default_fn!(usize, index_n_heads, 64);
+serde_default_fn!(usize, index_head_dim, 128);
+serde_default_fn!(usize, index_topk, 2048);
+serde_default_fn!(bool, norm_topk_prob, true);
+serde_default_fn!(bool, apply_mla_qkv_lora_rescale, true);
 
-#[derive(Debug, Clone, Serialize, inference_json::FromJson)]
+const SLIDING_ATTENTION: &str = "sliding_attention";
+
+/// The published config, whose text fields are at its top level.
+#[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Dots3NoteConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
-    pub num_attention_heads: usize,
     pub max_position_embeddings: usize,
-    #[serde(default = "default_rms_norm_eps")]
+    #[serde(default = "rms_norm_eps")]
     pub rms_norm_eps: f64,
-    #[serde(default = "default_rope_theta")]
-    pub rope_theta: f64,
-    #[serde(default)]
-    pub sliding_rope_theta: Option<f64>,
     #[serde(default)]
     pub tie_word_embeddings: bool,
+    pub layer_types: Vec<String>,
+    pub quantization_config: Option<QuantizedConfig>,
 
-    // Dual-geometry MLA parameters
+    // the whole-context layers
+    pub num_attention_heads: usize,
     pub q_lora_rank: usize,
     pub kv_lora_rank: usize,
-    #[serde(default)]
-    pub sliding_kv_lora_rank: Option<usize>,
-    #[serde(default)]
-    pub sliding_num_attention_heads: Option<usize>,
-    #[serde(default)]
-    pub sliding_window: Option<usize>,
-    #[serde(default)]
-    pub layer_types: Option<Vec<String>>,
     pub qk_nope_head_dim: usize,
     pub qk_rope_head_dim: usize,
     pub v_head_dim: usize,
-
-    // DSA indexer on full-attention layers only
-    #[serde(default)]
-    pub use_dsa: bool,
-    #[serde(default = "default_index_n_heads")]
+    #[serde(default = "rope_theta")]
+    pub rope_theta: f32,
+    #[serde(default = "index_n_heads")]
     pub index_n_heads: usize,
-    #[serde(default = "default_index_head_dim")]
+    #[serde(default = "index_head_dim")]
     pub index_head_dim: usize,
-    #[serde(default = "default_index_topk")]
+    #[serde(default = "index_topk")]
     pub index_topk: usize,
 
-    // MoE fields (no grouped routing)
-    #[serde(default, alias = "num_experts")]
-    pub n_routed_experts: usize,
-    #[serde(default, alias = "top_k")]
-    pub num_experts_per_tok: usize,
-    #[serde(default = "default_shared_experts", alias = "num_shared_experts")]
-    pub n_shared_experts: usize,
-    #[serde(default)]
-    pub moe_intermediate_size: Option<usize>,
-    #[serde(default)]
-    pub first_k_dense_replace: usize,
-    #[serde(default = "default_routed_scaling")]
-    pub routed_scaling_factor: f64,
-    #[serde(default = "default_norm_topk_prob")]
-    pub norm_topk_prob: bool,
-    #[serde(default)]
-    pub num_nextn_predict_layers: usize,
+    // the sliding ones
+    #[serde(alias = "sliding_window")]
+    pub sliding_window_size: usize,
+    pub swa_num_attention_heads: usize,
+    pub swa_q_lora_rank: usize,
+    pub swa_kv_lora_rank: usize,
+    pub swa_qk_nope_head_dim: usize,
+    pub swa_qk_rope_head_dim: usize,
+    pub swa_v_head_dim: usize,
+    #[serde(default = "swa_rope_theta")]
+    pub swa_rope_theta: f32,
+    #[serde(default = "apply_mla_qkv_lora_rescale")]
+    pub apply_mla_qkv_lora_rescale: bool,
 
-    #[serde(default)]
-    pub quantization_config: Option<QuantizedConfig>,
+    pub n_routed_experts: usize,
+    pub num_experts_per_tok: usize,
+    #[serde(default = "n_shared_experts")]
+    pub n_shared_experts: usize,
+    pub moe_intermediate_size: usize,
+    #[serde(default = "first_k_dense_replace")]
+    pub first_k_dense_replace: usize,
+    #[serde(default = "routed_scaling_factor")]
+    pub routed_scaling_factor: f64,
+    #[serde(default = "norm_topk_prob")]
+    pub norm_topk_prob: bool,
 }
 
 impl Dots3NoteConfig {
-    pub fn is_sliding_layer(&self, layer_idx: usize) -> bool {
-        if let Some(types) = &self.layer_types {
-            return types
-                .get(layer_idx)
-                .is_some_and(|t| t == "sliding_attention");
-        }
-        false
+    /// Which layers attend over the window; the draft layer after the stack does too.
+    pub fn sliding_layers(&self) -> Vec<bool> {
+        let types = self.layer_types.iter().take(self.num_hidden_layers);
+        types
+            .map(|kind| kind == SLIDING_ATTENTION)
+            .chain([true])
+            .collect()
     }
 
-    pub fn heads_for_layer(&self, layer_idx: usize) -> usize {
-        if self.is_sliding_layer(layer_idx) {
-            self.sliding_num_attention_heads
-                .unwrap_or(self.num_attention_heads)
-        } else {
-            self.num_attention_heads
-        }
+    pub fn shared_intermediate_size(&self) -> usize {
+        self.moe_intermediate_size * self.n_shared_experts
     }
 
-    pub fn kv_lora_rank_for_layer(&self, layer_idx: usize) -> usize {
-        if self.is_sliding_layer(layer_idx) {
-            self.sliding_kv_lora_rank.unwrap_or(self.kv_lora_rank)
-        } else {
-            self.kv_lora_rank
-        }
-    }
-
-    pub fn window_for_layer(&self, layer_idx: usize) -> Option<usize> {
-        self.is_sliding_layer(layer_idx)
-            .then_some(self.sliding_window)
-            .flatten()
-    }
-
-    pub fn rope_theta_for_layer(&self, layer_idx: usize) -> f64 {
-        if self.is_sliding_layer(layer_idx) {
-            self.sliding_rope_theta.unwrap_or(self.rope_theta)
-        } else {
-            self.rope_theta
+    /// The indexer of the whole-context layers.
+    pub fn dsa_config(&self) -> DsaConfig {
+        DsaConfig {
+            index_n_heads: self.index_n_heads,
+            index_head_dim: self.index_head_dim,
+            index_topk: self.index_topk,
+            qk_rope_head_dim: self.qk_rope_head_dim,
+            interleaved_rope: true,
+            index_kpool: 0,
+            index_kpool_always_select_tail: false,
         }
     }
 
-    pub fn is_moe_layer(&self, layer_idx: usize) -> bool {
-        self.n_routed_experts > 1 && layer_idx >= self.first_k_dense_replace
+    fn attention(&self, sliding: bool) -> MlaConfig {
+        let pick = |full, windowed| if sliding { windowed } else { full };
+        let nope = pick(self.qk_nope_head_dim, self.swa_qk_nope_head_dim);
+        let rope = pick(self.qk_rope_head_dim, self.swa_qk_rope_head_dim);
+        MlaConfig {
+            q_lora_rank: Some(pick(self.q_lora_rank, self.swa_q_lora_rank)),
+            kv_lora_rank: pick(self.kv_lora_rank, self.swa_kv_lora_rank),
+            qk_nope_head_dim: nope,
+            qk_rope_head_dim: rope,
+            v_head_dim: pick(self.v_head_dim, self.swa_v_head_dim),
+            attention_bias: false,
+            softmax_scale: mla_softmax_scale(nope + rope, None),
+            rope_theta: if sliding {
+                self.swa_rope_theta
+            } else {
+                self.rope_theta
+            },
+            rope_scaling: None,
+            half_split_rope: false,
+            qk_norm_eps: None,
+            dsa: (!sliding).then(|| self.dsa_config()),
+            dsa_full_layers: if sliding {
+                Vec::new()
+            } else {
+                self.sliding_layers()
+                    .iter()
+                    .map(|sliding| !sliding)
+                    .collect()
+            },
+            output_gate: Some(OutputGate::PerHead),
+            rescaled_latents: self.apply_mla_qkv_lora_rescale,
+            rope_key_norm: true,
+            attention_temperature: None,
+            label: "dots3-note",
+        }
     }
 
-    pub fn expert_intermediate_size(&self) -> usize {
-        self.moe_intermediate_size.unwrap_or(self.intermediate_size)
+    pub fn family(&self) -> FamilyConfig<MlaConfig> {
+        let full = FamilyConfig {
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            mtp_layers: 0,
+            num_attention_heads: self.num_attention_heads,
+            max_position_embeddings: self.max_position_embeddings,
+            rms_norm_eps: self.rms_norm_eps,
+            tie_word_embeddings: self.tie_word_embeddings,
+            embed_scale: None,
+            logit_scale: None,
+            hidden_act: Activation::Silu,
+            quantization_config: self.quantization_config.clone(),
+            moe: Some(MoeSpec {
+                n_routed_experts: self.n_routed_experts,
+                num_experts_per_tok: Some(self.num_experts_per_tok),
+                moe_intermediate_size: self.moe_intermediate_size,
+                first_k_dense_replace: self.first_k_dense_replace,
+                moe_layer_freq: None,
+                shared_expert: Some(SharedExpert::Sharded(self.shared_intermediate_size())),
+                router: GroupedRouterConfig {
+                    scoring: RouterScoring::Sigmoid,
+                    method: RouterMethod::NoAuxTc,
+                    n_group: 1,
+                    topk_group: 1,
+                    routed_scaling_factor: self.routed_scaling_factor,
+                    renorm: RouterRenorm::TopkProb {
+                        norm_topk_prob: self.norm_topk_prob,
+                    },
+                },
+                expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
+                latent_hidden_size: None,
+            }),
+            attn: self.attention(false),
+            window: None,
+            windowed: None,
+        };
+        let sliding = FamilyConfig {
+            num_attention_heads: self.swa_num_attention_heads,
+            attn: self.attention(true),
+            window: Some(self.sliding_window_size),
+            ..full.clone()
+        };
+        FamilyConfig {
+            windowed: Some(WindowedLayers {
+                layers: self.sliding_layers(),
+                cfg: Box::new(sliding),
+            }),
+            ..full
+        }
     }
 }

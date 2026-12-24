@@ -58,6 +58,14 @@ pub(super) struct MoeSizing {
     pub correction_bias: bool,
 }
 
+/// The layers that attend over a window, in a geometry of their own.
+pub(super) struct WindowedSizing {
+    pub layers: Vec<bool>,
+    pub window: usize,
+    pub num_attention_heads: usize,
+    pub attention: AttentionSizing,
+}
+
 /// What the shared loader helpers read from one family config.
 pub(super) struct FamilyLoaderSpec {
     pub hidden_size: usize,
@@ -72,6 +80,7 @@ pub(super) struct FamilyLoaderSpec {
     pub k_head_dim: usize,
     pub v_head_dim: usize,
     pub attention: AttentionSizing,
+    pub windowed: Option<WindowedSizing>,
     pub moe: Option<MoeSizing>,
     // in order, ahead of the per-layer MLP patterns
     pub isq_head: Vec<&'static str>,
@@ -178,8 +187,13 @@ impl FamilyLoaderSpec {
         weight_pack_factor: inference_quant::PackFactor,
     ) -> usize {
         let h = self.hidden_size;
-        let heads = self.num_attention_heads;
-        match &self.attention {
+        let (heads, attention) = match &self.windowed {
+            Some(windowed) if windowed.layers.get(layer_idx) == Some(&true) => {
+                (windowed.num_attention_heads, &windowed.attention)
+            }
+            _ => (self.num_attention_heads, &self.attention),
+        };
+        match attention {
             AttentionSizing::Mla {
                 q_lora_rank,
                 q_head_dim,
@@ -289,7 +303,11 @@ impl FamilyLoaderSpec {
 
     /// KV planning sizes a paged cache, so MLA reports what the model does under paged attention on CUDA.
     pub fn model_config(&self) -> Box<dyn ModelConfigLike> {
-        let base = self.metadata();
+        let metadata = self.metadata();
+        let base: Arc<dyn ModelConfigLike + Send + Sync> = match &self.windowed {
+            Some(windowed) => Arc::new(self.windowed_metadata(windowed, metadata)),
+            None => Arc::new(metadata),
+        };
         if let AttentionSizing::Mla {
             dsa: Some(dsa),
             dsa_full_layers,
@@ -306,13 +324,48 @@ impl FamilyLoaderSpec {
             if full_count > 0 {
                 return Box::new(
                     inference_nn::paged_attention::AuxiliaryPagedKvCacheConfig::new(
-                        Arc::new(base),
+                        base,
                         dsa.auxiliary_paged_layers(full_count),
                     ),
                 );
             }
         }
-        Box::new(base)
+        match &self.windowed {
+            Some(windowed) => Box::new(self.windowed_metadata(windowed, self.metadata())),
+            None => Box::new(self.metadata()),
+        }
+    }
+
+    // a windowed layer keeps the K/V of its window, not latents
+    fn windowed_metadata(
+        &self,
+        windowed: &WindowedSizing,
+        base: ModelConfigMetadata,
+    ) -> crate::paged_attention::WindowedModelConfig {
+        let head_dim = match windowed.attention {
+            AttentionSizing::Mla { q_head_dim, .. } => q_head_dim,
+            AttentionSizing::Gqa { head_dim, .. } => head_dim,
+        };
+        let window = Some(windowed.window);
+        let own = ModelConfigMetadata {
+            num_kv_heads: windowed.num_attention_heads,
+            num_attn_heads: windowed.num_attention_heads,
+            sliding_window: window,
+            k_head_dim: head_dim,
+            v_head_dim: head_dim,
+            kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+            ..base.clone()
+        };
+        let layers = windowed.layers.iter().take(self.num_hidden_layers);
+        crate::paged_attention::WindowedModelConfig {
+            base: ModelConfigMetadata {
+                sliding_window: window,
+                ..base
+            },
+            windowed: Some(own),
+            layer_windows: layers.map(|&slides| window.filter(|_| slides)).collect(),
+            prefix_features: None,
+        }
     }
 
     pub(super) fn metadata(&self) -> ModelConfigMetadata {
