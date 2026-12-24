@@ -925,7 +925,6 @@ def dots3_model(checkpoint):
     return model.eval()
 
 
-# llama.cpp's converter knows only the published shapes and vocabulary
 def patch_dots3_converter():
     from conversion.base import ModelBase, TextModel
     from conversion.dots3 import Dots3NoteModel
@@ -935,6 +934,7 @@ def patch_dots3_converter():
     ModelBase.load_hparams = staticmethod(lambda folder, *_, **__: json.loads((folder / "config.json").read_text()))
 
 
+# llama.cpp's converter knows only the published shapes and vocabulary
 def patch_plamo_converter():
     from conversion.base import TextModel
     from conversion.plamo import Plamo2Model, Plamo3Model, PlamoModel
