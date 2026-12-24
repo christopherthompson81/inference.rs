@@ -20,6 +20,7 @@ pub use crate::media_inputs::vision_common::{OPENAI_CLIP_MEAN, OPENAI_CLIP_STD};
 use crate::media_inputs::{
     preprocessor_config::PreProcessorConfig,
     processor::{InputProcessorOutput, InputsHost, MediaSequence, MultimodalInputsProcessor},
+    video::VideoFrameSampling,
     vision_common::{
         cached_or_preprocess, finalize_vision_inputs, normalize_rgb_chw,
         patchify_spatial_merge_tensor, prepare_media_sequences,
@@ -34,6 +35,10 @@ use super::config::Config;
 pub const DEFAULT_MIN_IMAGE_TOKENS: usize = 16;
 pub const DEFAULT_MAX_IMAGE_TOKENS: usize = 14_745;
 pub const DEFAULT_MAX_VIDEO_TOKENS: usize = 240_000;
+pub const SAMPLING: VideoFrameSampling = VideoFrameSampling::ByLength {
+    rates: &[(f64::INFINITY, 2.0)],
+    max_frames: 2048,
+};
 const VIDEO_CLIP_HASH_TAG: u64 = 0x5649_4445_4f5f_434c;
 const LABEL: &str = "GLM-5.3-Flash";
 
@@ -103,6 +108,24 @@ fn smart_resize(
     }
 
     Ok((aligned_h, aligned_w))
+}
+
+/// The canvas a video's frames are resized into, by the video's own limits.
+pub(crate) fn video_size(
+    video: &PreProcessorConfig,
+    frames: usize,
+    (height, width): (usize, usize),
+    (temporal, factor): (usize, usize),
+) -> Result<(usize, usize)> {
+    smart_resize(
+        frames,
+        height,
+        width,
+        temporal,
+        factor,
+        video.min_image_tokens.unwrap_or(DEFAULT_MIN_IMAGE_TOKENS),
+        video.max_image_tokens.unwrap_or(DEFAULT_MAX_VIDEO_TOKENS),
+    )
 }
 
 fn resize_and_pad_frame(
@@ -203,8 +226,7 @@ impl Glm5NextVlInputsProcessor {
         let vid_cfg = pre_cfg.video.as_deref().unwrap_or(pre_cfg);
         let v_mean = vid_cfg.image_mean.unwrap_or(mean);
         let v_std = vid_cfg.image_std.unwrap_or(std);
-        let min_vid_toks = vid_cfg.min_image_tokens.unwrap_or(min_img_toks);
-        let max_vid_toks = vid_cfg.max_image_tokens.unwrap_or(DEFAULT_MAX_VIDEO_TOKENS);
+        let min_vid_toks = vid_cfg.min_image_tokens.unwrap_or(DEFAULT_MIN_IMAGE_TOKENS);
         let mut vid_clips = Vec::new();
         let video_hashes = seq.video_hashes().map(<[u64]>::to_vec).unwrap_or_default();
         let mut video_hash_cursor = 0usize;
@@ -222,22 +244,16 @@ impl Glm5NextVlInputsProcessor {
                     video.frames[0].width() as usize,
                     video.frames[0].height() as usize,
                 );
-                let (target_h, target_w) = smart_resize(
-                    num_frames,
-                    h,
-                    w,
-                    temporal,
-                    factor,
-                    min_vid_toks,
-                    max_vid_toks,
-                )?;
+                let paired_frames = num_frames.next_multiple_of(temporal);
+                let (target_h, target_w) =
+                    video_size(vid_cfg, paired_frames, (h, w), (temporal, factor))?;
                 let frames_chw: Vec<Vec<f32>> = video
                     .frames
                     .iter()
                     .map(|f| {
                         let canvas = resize_and_pad_frame(
                             f,
-                            num_frames,
+                            paired_frames,
                             target_h,
                             target_w,
                             temporal,

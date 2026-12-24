@@ -20,6 +20,7 @@ pub mod minicpm_v;
 pub mod minicpmo;
 pub mod muse_glimmer;
 pub mod muse_spark;
+pub mod omni;
 pub mod qwen1;
 #[cfg(test)]
 mod qwen1_tests;

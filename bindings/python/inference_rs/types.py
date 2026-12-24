@@ -998,6 +998,7 @@ class ChatCompletionRequest:
     max_tool_rounds: int | None = None
     messages: Union[list[Message], str]
     min_p: float | None = None
+    mm_processor_kwargs: dict[str, Any] | None = None
     model: str | None = None
     n: int | None = None
     parallel_tool_calls: bool | None = None

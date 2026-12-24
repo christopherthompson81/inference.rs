@@ -1305,6 +1305,10 @@ pub struct ChatCompletionRequest {
     /// vLLM-style template variables; `enable_thinking` and `reasoning_effort` map onto the fields above.
     #[schema(example = json!(Option::None::<HashMap<String, Value>>))]
     pub chat_template_kwargs: Option<HashMap<String, Value>>,
+    /// vLLM-style media options: `use_audio_in_video` lets a model that hears take each video's own sound with its frames.
+    #[schema(example = json!(Option::None::<HashMap<String, Value>>))]
+    #[serde(default)]
+    pub mm_processor_kwargs: Option<HashMap<String, Value>>,
     /// Maximum number of tool-call rounds the server will auto-execute.
     #[schema(example = json!(Option::None::<usize>))]
     pub max_tool_rounds: Option<usize>,

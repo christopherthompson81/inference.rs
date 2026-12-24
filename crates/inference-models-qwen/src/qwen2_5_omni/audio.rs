@@ -1,9 +1,9 @@
-//! Qwen2.5-Omni's Whisper-style audio encoder: two conv1d layers, fixed sinusoidal positions, windowed
-//! bidirectional transformer layers, stride-2 average pooling, final LayerNorm, and linear projection.
+//! Qwen2.5-Omni's Whisper-style audio encoder: two conv1d layers, fixed sinusoidal positions and bidirectional
+//! transformer layers over each chunk of the clip, then stride-2 average pooling, LayerNorm and a projection.
 
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::nn::{Conv1d, Conv1dConfig, LayerNorm, Linear, Module};
-use inference_tensor::{D, Device, Result, Tensor};
+use inference_tensor::{D, Result, Tensor};
 
 use crate::audio::whisper::{
     WhisperEncoderLayer, WhisperLayerConfig, WhisperLayerNames, sinusoid_positions,
@@ -18,13 +18,9 @@ const CONV_STRIDE: usize = 2;
 const POOL: usize = 2;
 const LAYER_NORM_EPS: f64 = 1e-5;
 
-/// Tokens emitted by Qwen2.5-Omni's audio tower for `mel_frames` input frames.
+/// Tokens the audio tower makes of `mel_frames` input frames: an odd last convolution output is dropped.
 pub fn audio_token_count(mel_frames: usize) -> usize {
-    if mel_frames == 0 {
-        return 0;
-    }
-    let after_conv2 = (mel_frames - 1) / CONV_STRIDE + 1;
-    (after_conv2 - 1) / POOL + 1
+    mel_frames.div_ceil(CONV_STRIDE) / POOL
 }
 
 pub struct AudioEncoder {
@@ -34,8 +30,8 @@ pub struct AudioEncoder {
     ln_post: LayerNorm,
     proj: Linear,
     activation: Activation,
-    d_model: usize,
-    n_window: usize,
+    positions: Tensor,
+    chunk: usize,
 }
 
 impl AudioEncoder {
@@ -57,6 +53,13 @@ impl AudioEncoder {
         let layers = (0..cfg.encoder_layers)
             .map(|i| WhisperEncoderLayer::new(&layer_cfg, vb.pp("layers").pp(i)))
             .collect::<Result<Vec<_>>>()?;
+        let chunk = CONV_STRIDE * cfg.n_window;
+        let positions = Tensor::from_vec(
+            sinusoid_positions(cfg.n_window, cfg.d_model),
+            (cfg.n_window, cfg.d_model),
+            vb.device(),
+        )?
+        .to_dtype(vb.dtype())?;
         Ok(Self {
             conv1: conv1d(
                 cfg.num_mel_bins,
@@ -76,60 +79,47 @@ impl AudioEncoder {
             ln_post: layer_norm(cfg.d_model, LAYER_NORM_EPS, vb.pp("ln_post"))?,
             proj: linear_b(cfg.d_model, cfg.output_dim, true, vb.pp("proj"))?,
             activation: cfg.activation_function,
-            d_model: cfg.d_model,
-            n_window: cfg.n_window,
+            positions,
+            chunk,
         })
     }
 
-    /// `(n_mels, frames)` log-mel to `(audio_token_count(frames), output_dim)` embeddings.
-    pub fn forward(&self, mel: &Tensor, device: &Device) -> Result<Tensor> {
-        let dtype = self.proj.weight().dtype();
-        let xs = mel.unsqueeze(0)?.to_dtype(dtype)?;
-        let xs = self.activation.forward(&self.conv1.forward(&xs)?)?;
+    // the convolutions, positions and attention all restart at each chunk
+    fn encode_chunk(&self, mel: &Tensor) -> Result<Tensor> {
+        let xs = self.activation.forward(&self.conv1.forward(mel)?)?;
         let xs = self.activation.forward(&self.conv2.forward(&xs)?)?;
         let xs = xs.transpose(1, 2)?;
-        let seq_len = xs.dim(1)?;
-        let positions = Tensor::from_vec(
-            sinusoid_positions(seq_len, self.d_model),
-            (1, seq_len, self.d_model),
-            device,
-        )?
-        .to_dtype(dtype)?;
-        let xs = xs.broadcast_add(&positions)?;
+        let positions = self.positions.narrow(0, 0, xs.dim(1)?)?;
+        let mut xs = xs.broadcast_add(&positions)?;
+        for layer in &self.layers {
+            xs = layer.forward(&xs)?;
+        }
+        xs.flatten_to(1)
+    }
 
-        // Windowed bidirectional attention over `n_window` encoder frames per window.
-        let window = self.n_window.max(1);
-        let full = seq_len / window;
-        let mut windows = Vec::with_capacity(2);
+    /// `(n_mels, frames)` log-mel to `(audio_token_count(frames), output_dim)` embeddings.
+    pub fn forward(&self, mel: &Tensor) -> Result<Tensor> {
+        let mel = mel.to_dtype(self.positions.dtype())?;
+        let (n_mels, frames) = mel.dims2()?;
+        let (full, rest) = (frames / self.chunk, frames % self.chunk);
+        let mut encoded = Vec::with_capacity(2);
         if full > 0 {
-            windows.push(
-                xs.narrow(1, 0, full * window)?
-                    .reshape((full, window, self.d_model))?,
-            );
+            let chunks = mel
+                .narrow(1, 0, full * self.chunk)?
+                .reshape((n_mels, full, self.chunk))?
+                .transpose(0, 1)?
+                .contiguous()?;
+            encoded.push(self.encode_chunk(&chunks)?);
         }
-        if seq_len % window != 0 {
-            windows.push(xs.narrow(1, full * window, seq_len % window)?);
+        if rest > 0 {
+            let last = mel.narrow(1, full * self.chunk, rest)?;
+            encoded.push(self.encode_chunk(&last.unsqueeze(0)?.contiguous()?)?);
         }
-        let encoded = windows
-            .into_iter()
-            .map(|mut w| {
-                for layer in &self.layers {
-                    w = layer.forward(&w)?;
-                }
-                w.flatten_to(1)
-            })
-            .collect::<Result<Vec<_>>>()?;
         let xs = Tensor::cat(&encoded, 0)?;
-        // Stride-2 average pool over time; repeat the final frame if length is odd so count matches `audio_token_count`.
-        let xs = if xs.dim(0)? % POOL != 0 {
-            let last = xs.narrow(0, xs.dim(0)? - 1, 1)?;
-            Tensor::cat(&[&xs, &last], 0)?
-        } else {
-            xs
-        };
-        let pooled_len = xs.dim(0)? / POOL;
+        let tokens = xs.dim(0)? / POOL;
         let xs = xs
-            .reshape((pooled_len, POOL, self.d_model))?
+            .narrow(0, 0, tokens * POOL)?
+            .reshape((tokens, POOL, ()))?
             .mean(D::Minus2)?;
         self.proj.forward(&self.ln_post.forward(&xs)?)
     }
@@ -142,5 +132,26 @@ impl AudioEncoder {
         }
         uvb.pp("ln_post").add(&self.ln_post);
         uvb.pp("proj").add(&self.proj);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::audio_token_count;
+
+    // transformers' ((frames - 1) // 2 + 1 - 2) // 2 + 1
+    #[test]
+    fn an_odd_last_convolution_output_makes_no_token() {
+        for (frames, tokens) in [
+            (3, 1),
+            (5, 1),
+            (7, 2),
+            (197, 49),
+            (200, 50),
+            (201, 50),
+            (3000, 750),
+        ] {
+            assert_eq!(audio_token_count(frames), tokens, "{frames} frames");
+        }
     }
 }

@@ -22,6 +22,7 @@ use crate::paged_attention::{
     PagedAttentionMeta,
     block_hash::{MultimodalAttentionPolicy, MultimodalKind},
 };
+use crate::vision::mrope::PromptPlanes;
 
 const RGB: usize = 3;
 
@@ -124,8 +125,7 @@ pub trait ImagePrompt: Send + Sync {
 #[derive(Default)]
 pub struct ImagePromptArgs {
     pub images: Vec<PromptImage>,
-    /// `(plane, every sequence's tokens)` of a prompt step
-    pub positions: Option<Tensor>,
+    pub positions: Option<PromptPlanes>,
 }
 
 /// How [`resized_rgb`] and [`rgb_tensor`] fill in what a preprocessor config leaves out.
@@ -330,7 +330,7 @@ impl ImagePromptProcessor {
         seqs: &mut [&mut dyn MediaSequence],
         config: Option<&Arc<dyn Any>>,
         device: &Device,
-    ) -> anyhow::Result<Option<Tensor>> {
+    ) -> anyhow::Result<Option<PromptPlanes>> {
         let mut parts = Vec::with_capacity(seqs.len());
         for seq in seqs {
             // the sequence's own accessor says no in a chunk without images
@@ -357,7 +357,7 @@ impl ImagePromptProcessor {
                 .collect::<Vec<_>>();
             parts.push(Tensor::from_vec(part, (planes.len(), len), &Device::Cpu)?);
         }
-        Ok(Some(Tensor::cat(&parts, 1)?.to_device(device)?))
+        Ok(Some(PromptPlanes::new(&parts, device)?))
     }
 
     // the images past the prefix cache's hits, or the active chunk's; after a hit the sequence may keep only its last

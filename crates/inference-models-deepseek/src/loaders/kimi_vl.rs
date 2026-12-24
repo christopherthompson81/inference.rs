@@ -122,6 +122,14 @@ macro_rules! impl_kimi_vl_loader {
                     output: vec![SupportedModality::Text],
                 })
             }
+            fn video_frame_sampling(
+                &self,
+                _config: &str,
+                _processor: &PreProcessorConfig,
+            ) -> VideoFrameSampling {
+                crate::kimi_vl::inputs_processor::SAMPLING
+            }
+
             fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
                 Arc::new(KimiVlPrefixer)
             }

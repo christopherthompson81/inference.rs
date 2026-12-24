@@ -137,16 +137,18 @@ pub fn mono_clips(seq: &dyn MediaSequence, sample_rate: u32) -> anyhow::Result<V
     seq.clone_audios()
         .unwrap_or_default()
         .iter()
-        .map(|audio: &AudioInput| {
-            let mono = audio.to_mono();
-            if audio.sample_rate == sample_rate {
-                Ok(mono)
-            } else {
-                inference_audio::mel::resample(&mono, audio.sample_rate, sample_rate)
-                    .map(std::borrow::Cow::into_owned)
-            }
-        })
+        .map(|audio| mono_clip(audio, sample_rate))
         .collect()
+}
+
+/// `audio` as mono samples at `sample_rate`.
+pub fn mono_clip(audio: &AudioInput, sample_rate: u32) -> anyhow::Result<Vec<f32>> {
+    let mono = audio.to_mono();
+    if audio.sample_rate == sample_rate {
+        return Ok(mono);
+    }
+    inference_audio::mel::resample(&mono, audio.sample_rate, sample_rate)
+        .map(std::borrow::Cow::into_owned)
 }
 
 /// One range per clip of the placeholder token's runs, in order; adjacent clips share a run.

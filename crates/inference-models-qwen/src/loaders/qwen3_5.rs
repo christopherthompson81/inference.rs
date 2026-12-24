@@ -529,7 +529,11 @@ macro_rules! qwen3_5_loader {
             fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
                 Arc::new(Qwen3_5Prefixer)
             }
-            fn video_frame_sampling(&self, _config: &str) -> VideoFrameSampling {
+            fn video_frame_sampling(
+                &self,
+                _config: &str,
+                _processor: &PreProcessorConfig,
+            ) -> VideoFrameSampling {
                 QWEN3_VIDEO_SAMPLING
             }
             fn modalities(&self, _config: &str) -> Result<Modalities> {

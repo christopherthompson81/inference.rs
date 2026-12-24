@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Parity of a small vision-language model with its published implementation, both greedy, on a published checkpoint: a
 text question, a question about each image, and, where the model takes it, one chat about two images with text between.
+For the omni models also a question about each clip and each video (seen alone, then heard too), and a chat about an image
+and a clip.
 Prompt lengths, tokens and each step's highest log-probabilities are compared; the engine answers one at a time, the
 last again on a warm prefix cache, then all at once.
 
@@ -8,7 +10,7 @@ Not part of local_ci.sh: it needs an `inference` build and the checkpoint in a l
 
 usage: small_vlm_parity.py MODEL CHECKPOINT IMAGE... [--inference BINARY] [--port 18497] [--dtype f32]
          [--max-tokens 64] [--reference FILE] [--gguf MODEL,MMPROJ] [--gguf-reference LLAMA_SERVER] [--question TEXT]
-         [--remote CODE_DIR]
+         [--remote CODE_DIR] [--clips WAV...] [--videos FILE...]
 """
 
 import argparse
@@ -21,6 +23,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+import numpy as np
 import torch
 from PIL import Image
 
@@ -31,6 +34,11 @@ ALL = MODELS | LATER_MODELS | REMOTE_MODELS
 QUESTION = "Describe this image."
 TEXT_ONLY = "Name three rivers in Europe."
 SECOND = "And what does this other image show?"
+ABOUT_CLIP = "What is said in this audio?"
+ABOUT_VIDEO = "Describe this video, and what is said in it if anything."
+SAMPLE_RATE = 16000
+# what the omni models sample a video at, and the fewest frames
+VIDEO_FPS, VIDEO_LEAST = 2, 4
 TOP = 20
 CONTEXT = 8192
 # past this a step's log-probability counts as different
@@ -44,6 +52,53 @@ def chats_of(images, question, together):
     return [[("user", [], TEXT_ONLY)], *one, *([two] if together and len(images) > 1 else [])]
 
 
+def media_chats(args):
+    """The omni models' chats: `video` is seen alone, `heard` with its sound."""
+    chats = [[("user", [("audio", i)], ABOUT_CLIP)] for i in range(len(args.clips))]
+    chats += [[("user", [(kind, i)], ABOUT_VIDEO)] for i in range(len(args.videos)) for kind in ["video", "heard"]]
+    if args.clips and args.images:
+        chats.append([("user", [("image", 0)], QUESTION), ("assistant", [], "A scene."),
+                      ("user", [("audio", 0)], ABOUT_CLIP)])
+    return chats
+
+
+def decoded(path, *options):
+    return subprocess.run(["ffmpeg", "-v", "error", "-i", path, *options, "pipe:1"], capture_output=True,
+                          check=True).stdout
+
+
+def heard_in(path):
+    return np.frombuffer(decoded(path, "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le"), dtype=np.float32)
+
+
+def all_frames(path):
+    """A video's frames and their rate."""
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
+                            "stream=width,height,r_frame_rate,nb_read_frames", "-of", "json", path],
+                           capture_output=True, check=True)
+    stream = json.loads(probe.stdout)["streams"][0]
+    rate, base = map(int, stream["r_frame_rate"].split("/"))
+    total = int(stream["nb_read_frames"])
+    frames = np.frombuffer(decoded(path, "-f", "rawvideo", "-pix_fmt", "rgb24"), dtype=np.uint8)
+    return frames.reshape(total, stream["height"], stream["width"], 3), rate / base
+
+
+def frames_of(path):
+    frames, rate = all_frames(path)
+    total = len(frames)
+    count = min(max(int(total / rate * VIDEO_FPS), VIDEO_LEAST), total)
+    return np.stack([frames[int(i * total / count)] for i in range(count)])
+
+
+def with_media(vlm, args, turns):
+    """The reference's turns, its clips and videos read from the files."""
+    vlm.clip = lambda i: heard_in(args.clips[i])
+    heard = any(kind == "heard" for _, shown, _ in turns for kind, _ in shown)
+    vlm.video = lambda i: (frames_of(args.videos[i]), heard_in(args.videos[i]) if heard else None)
+    return [(role, [("video" if kind == "heard" else kind, i) for kind, i in shown], text)
+            for role, shown, text in turns]
+
+
 def reference_answers(args, chats):
     """`(token, [(token, log-probability)])` steps, prompt length and text of each chat."""
     if args.reference and args.reference.exists():
@@ -53,6 +108,8 @@ def reference_answers(args, chats):
     images = [Image.open(path).convert("RGB") for path in args.images]
     answers = []
     for turns in chats:
+        if args.clips or args.videos:
+            turns = with_media(vlm, args, turns)
         inputs = vlm.inputs(turns, images)
         steps, stops = vlm.generate(inputs, args.max_tokens, TOP), vlm.stops()
         tokens = [step[0] for step in steps]
@@ -64,16 +121,31 @@ def reference_answers(args, chats):
     return answers
 
 
-def ask(port, paths, turns, max_tokens):
+def part(args, item):
+    """A content part: an image by its number, or a `(kind, number)` pair."""
+    kind, i = item if isinstance(item, tuple) else ("image", item)
+    path = {"image": args.images, "audio": args.clips}.get(kind, args.videos)[i]
+    data = base64.b64encode(Path(path).read_bytes()).decode()
+    if kind == "audio":
+        return {"type": "input_audio", "input_audio": {"data": data, "format": "wav"}}
+    if kind == "image":
+        return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}
+    return {"type": "video_url", "video_url": {"url": "data:video/x-matroska;base64," + data}}
+
+
+def ask(args, turns):
     """An OpenAI-compatible server's answer, in the shape of `reference_answers`, and its cached prompt tokens."""
-    url = lambda path: "data:image/png;base64," + base64.b64encode(Path(path).read_bytes()).decode()
     messages = []
     for role, shown, text in turns:
-        parts = [{"type": "image_url", "image_url": {"url": url(paths[i])}} for i in shown]
+        parts = [part(args, item) for item in shown]
         messages.append({"role": role, "content": parts + [{"type": "text", "text": text}] if parts else text})
-    reply = post(port, "/v1/chat/completions", {
-        "model": "default", "temperature": 0, "max_tokens": max_tokens, "messages": messages, "logprobs": True,
-        "top_logprobs": TOP, "enable_thinking": False})
+    heard = any(isinstance(item, tuple) and item[0] == "heard" for _, shown, _ in turns for item in shown)
+    options = {"mm_processor_kwargs": {"use_audio_in_video": True}} if heard else {}
+    # the omni models' templates write no empty thinking block unless asked
+    options |= {} if args.clips or args.videos else {"enable_thinking": False}
+    reply = post(args.port, "/v1/chat/completions", {
+        "model": "default", "temperature": 0, "max_tokens": args.max_tokens, "messages": messages, "logprobs": True,
+        "top_logprobs": TOP} | options)
     choice = reply["choices"][0]
     steps = []
     for step in choice["logprobs"]["content"]:
@@ -113,6 +185,8 @@ def main():
     parser.add_argument("model", choices=ALL)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("images", nargs="+", type=Path)
+    parser.add_argument("--clips", nargs="*", default=[], type=Path)
+    parser.add_argument("--videos", nargs="*", default=[], type=Path)
     parser.add_argument("--inference", default="inference")
     parser.add_argument("--port", type=int, default=18497)
     parser.add_argument("--dtype", choices=TOLERANCE, default="f32")
@@ -129,11 +203,14 @@ def main():
 
     together = ALL[args.model].TWO_IMAGES
     chats = chats_of(args.images, args.question, together)
+    if args.clips or args.videos:
+        chats = [[(role, [("image", i) for i in shown], text) for role, shown, text in turns] for turns in chats]
+        chats += media_chats(args)
     model = ["-m", str(args.checkpoint)]
     if args.gguf:
         text_file, projector = map(Path, args.gguf.split(","))
         model = ["--format", "gguf", "-m", str(text_file.parent), "-f", text_file.name, "--mmproj", projector.name]
-    question = lambda chat: ask(args.port, args.images, chat, args.max_tokens)
+    question = lambda chat: ask(args, chat)
     if args.gguf_reference:
         command = [args.gguf_reference, "-m", str(text_file), "--mmproj", str(projector), "--port", str(args.port),
                    "-c", str(CONTEXT), "-np", "1", "-ngl", "99", "--jinja", *args.reference_args.split()]

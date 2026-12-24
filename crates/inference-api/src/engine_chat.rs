@@ -45,6 +45,7 @@ use crate::{
 
 // OpenAI requires an `input_audio` part's `format`; one without it is read as WAV
 const DEFAULT_INPUT_AUDIO_FORMAT: &str = "wav";
+const USE_AUDIO_IN_VIDEO: &str = "use_audio_in_video";
 const ONLY_CHAT_IS_TOKENIZED: &str = "only chat messages can be tokenized as a chat";
 pub(crate) const ASK_REQUIRES_STREAMING: &str = "agent_permission \"ask\" requires stream=true, so approval requests can be delivered and answered.";
 
@@ -273,6 +274,14 @@ async fn parse_request_inner(
                 ("enable_thinking" | "reasoning_effort", _) => {}
                 _ => tracing::warn!("Ignoring unsupported chat_template_kwargs entry `{key}`"),
             }
+        }
+    }
+    let mut use_audio_in_video = false;
+    for (key, value) in oairequest.mm_processor_kwargs.iter().flatten() {
+        match (key.as_str(), value) {
+            (USE_AUDIO_IN_VIDEO, Value::Bool(flag)) => use_audio_in_video = *flag,
+            (USE_AUDIO_IN_VIDEO, _) => anyhow::bail!("`{USE_AUDIO_IN_VIDEO}` must be a boolean"),
+            _ => tracing::warn!("Ignoring unsupported mm_processor_kwargs entry `{key}`"),
         }
     }
     let (enable_thinking, reasoning_effort) =
@@ -661,15 +670,23 @@ async fn parse_request_inner(
                 }
 
                 // Parse videos
-                let video_sampling = match state.get_model_category(None) {
-                    Ok(ModelCategory::Multimodal { video_sampling, .. }) => Some(video_sampling),
-                    _ => None,
+                let (video_sampling, hears_video) = match state.get_model_category(None) {
+                    Ok(ModelCategory::Multimodal {
+                        video_sampling,
+                        prefixer,
+                        ..
+                    }) => (Some(video_sampling), prefixer.hears_video()),
+                    _ => (None, false),
                 };
+                if use_audio_in_video && !hears_video {
+                    anyhow::bail!("this model cannot use the audio of a video");
+                }
                 let mut videos = Vec::new();
                 for url_unparsed in video_urls {
                     let video = parse_video_url(
                         &url_unparsed,
-                        Some(video_sampling.unwrap_or_default()),
+                        video_sampling.unwrap_or_default(),
+                        use_audio_in_video,
                         &media,
                     )
                     .await

@@ -140,13 +140,23 @@ Send video with `--video` on the CLI or a `video_url` part over HTTP/SDKs:
 
 Non-GIF formats require FFmpeg on the server; install steps and troubleshooting are in [Set up video input](/guides/models/video-setup/).
 
-The engine decodes the file into sampled frames and feeds them through the model's vision path. Per-request frame-sampling controls are not currently exposed.
+The engine decodes the file into frames, sampled at the rate the model publishes (GLM-4.6V: 6, 2 or 1 a second by length, at most 640; a model that publishes none: 32 in all), and feeds them through the model's vision path. Per-request frame-sampling controls are not currently exposed.
 
-Qwen3-VL, Gemma 4, and the native Muse Glimmer safetensors checkpoint accept video; see the [supported models reference](/reference/supported-models/) for per-model modality support. [Full example](/examples/server/gemma4-video/).
+Qwen3-VL, Qwen2.5-Omni, Qwen3-Omni, Gemma 4, and the native Muse Glimmer safetensors checkpoint accept video; see the [supported models reference](/reference/supported-models/) for per-model modality support. [Full example](/examples/server/gemma4-video/).
+
+Qwen2.5-Omni and Qwen3-Omni can also hear a video. Ask for it with `mm_processor_kwargs`, as vLLM's server takes it; the
+sound of every video in the request is then read along with its frames, and a video without any is an error:
+
+```json
+{
+  "messages": [...],
+  "mm_processor_kwargs": {"use_audio_in_video": true}
+}
+```
 
 ## Audio
 
-Audio support is model-specific: Gemma 4, Gemma 3n, Phi 4 Multimodal, MiniCPM-O, Voxtral Mini and Small, Voxtral Realtime, Qwen2-Audio, Audio Flamingo 3, MERaLiON-2, Ultravox, Qwen3-ASR, GLM-ASR, LFM2-Audio, and Granite Speech accept audio parts (the Voxtral models, Qwen2-Audio, Audio Flamingo 3, MERaLiON-2, Ultravox, Qwen3-ASR, GLM-ASR, LFM2-Audio, and Granite Speech are dedicated audio models; see [speech models](/guides/models/use-speech-models/) and [model family notes](/guides/models/model-family-notes/)). The decision model d1-omni reads an audio clip through `/v1/decisions` instead; see [decision models](/guides/models/use-decision-models/#images-and-audio).
+Audio support is model-specific: Gemma 4, Gemma 3n, Phi 4 Multimodal, MiniCPM-O, Voxtral Mini and Small, Voxtral Realtime, Qwen2-Audio, Audio Flamingo 3, MERaLiON-2, Ultravox, Qwen3-ASR, GLM-ASR, LFM2-Audio, Granite Speech, Qwen2.5-Omni, and Qwen3-Omni accept audio parts (the Voxtral models, Qwen2-Audio, Audio Flamingo 3, MERaLiON-2, Ultravox, Qwen3-ASR, GLM-ASR, LFM2-Audio, and Granite Speech are dedicated audio models; see [speech models](/guides/models/use-speech-models/) and [model family notes](/guides/models/model-family-notes/)). The decision model d1-omni reads an audio clip through `/v1/decisions` instead; see [decision models](/guides/models/use-decision-models/#images-and-audio).
 
 ```json
 {

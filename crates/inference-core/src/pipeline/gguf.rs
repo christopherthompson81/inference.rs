@@ -21,8 +21,8 @@ use crate::gguf::{
     },
     normal_registry::{GgufDescriptor, RopePairing, resolve_native_adapter},
     qwen_multimodal_bindings::{
-        build_qwen_multimodal_bindings, normalize_qwen_multimodal_config,
-        qwen_multimodal_loader_type,
+        self, build_qwen_multimodal_bindings, normalize_qwen_multimodal_config,
+        qwen_multimodal_loader_type, synthesize_qwen_multimodal_config,
     },
     validate_external_gguf_tokenizer,
 };
@@ -65,6 +65,11 @@ use tracing::{debug, info, warn};
 const STREAM_TWIN_ENV: &str = "INFERENCE_STREAM_TWIN";
 // overlays (comma-separated) a streamed scoring run scores beside the model, each over it as its own variant
 const STREAM_CANDIDATES_ENV: &str = "INFERENCE_STREAM_CANDIDATES";
+const PROJECTOR_TYPE_KEYS: [&str; 3] = [
+    "clip.projector_type",
+    "clip.vision.projector_type",
+    "clip.audio.projector_type",
+];
 const GGUF_LAYER_PREFIX: &str = "blk.";
 const GGUF_EMBEDDING: &str = "token_embd.weight";
 const GGUF_HEAD: &str = "output.weight";
@@ -1679,7 +1684,7 @@ impl GGUFLoader {
                     qwen_multimodal_loader_type(&archive)?,
                     build_qwen_multimodal_bindings(&archive)?,
                     RopePairing::HalfSplit,
-                    None,
+                    synthesize_qwen_multimodal_config(&archive)?,
                 )
             }
             architecture => {
@@ -2139,11 +2144,12 @@ fn describes_own_config(
     };
     // a projector with both encoders names each one's type
     projectors.iter().any(|projector| {
-        ["clip.projector_type", "clip.vision.projector_type"]
+        PROJECTOR_TYPE_KEYS
             .iter()
             .filter_map(|key| text(projector, key))
             .any(|projector| {
                 multimodal_vision_registry::describes_own_config(&architecture, &projector)
+                    || qwen_multimodal_bindings::describes_own_config(&architecture, &projector)
             })
     })
 }

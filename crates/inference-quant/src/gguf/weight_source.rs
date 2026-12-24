@@ -444,6 +444,25 @@ impl GgufWeightSource {
         })
     }
 
+    // a file may store the parts of one tensor in different types
+    fn materialize_parts(
+        &self,
+        inputs: &[GgufTensorBinding],
+        device: &Device,
+    ) -> Result<Vec<Tensor>> {
+        let parts = inputs
+            .iter()
+            .map(|input| self.materialize_binding(input, device))
+            .collect::<Result<Vec<_>>>()?;
+        match parts
+            .windows(2)
+            .all(|pair| pair[0].dtype() == pair[1].dtype())
+        {
+            true => Ok(parts),
+            false => parts.iter().map(|part| part.to_dtype(DType::F32)).collect(),
+        }
+    }
+
     fn materialize_binding(&self, binding: &GgufTensorBinding, device: &Device) -> Result<Tensor> {
         match binding {
             GgufTensorBinding::Tensor(name)
@@ -502,24 +521,15 @@ impl GgufWeightSource {
                 .materialize_binding(input, device)?
                 .narrow(*dim, *start, *len),
             GgufTensorBinding::Concat { inputs, dim } => {
-                let tensors = inputs
-                    .iter()
-                    .map(|input| self.materialize_binding(input, device))
-                    .collect::<Result<Vec<_>>>()?;
+                let tensors = self.materialize_parts(inputs, device)?;
                 Tensor::cat(&tensors, *dim)
             }
             GgufTensorBinding::Stack { inputs, dim } => {
-                let tensors = inputs
-                    .iter()
-                    .map(|input| self.materialize_binding(input, device))
-                    .collect::<Result<Vec<_>>>()?;
+                let tensors = self.materialize_parts(inputs, device)?;
                 Tensor::stack(&tensors, *dim)
             }
             GgufTensorBinding::Interleave { inputs, dim } => {
-                let tensors = inputs
-                    .iter()
-                    .map(|input| self.materialize_binding(input, device))
-                    .collect::<Result<Vec<_>>>()?;
+                let tensors = self.materialize_parts(inputs, device)?;
                 let mut shape = tensors
                     .first()
                     .expect("interleave bindings are non-empty")
@@ -1961,6 +1971,7 @@ mod tests {
         let q_single_block = QTensor::quantize(&single_block, GgmlDType::Q4_0)?;
         let q_bias = QTensor::quantize(&bias, GgmlDType::F32)?;
         let q_norm = QTensor::quantize(&norm, GgmlDType::F32)?;
+        let half_norm = QTensor::quantize(&norm, GgmlDType::F16)?;
         let expected_weight = q_weight.dequantize(&Device::Cpu)?;
         let expected_other = q_other.dequantize(&Device::Cpu)?;
         let float_weight = QTensor::quantize(&expected_weight, GgmlDType::F32)?;
@@ -1976,6 +1987,7 @@ mod tests {
                 ("blk.float.weight", &float_weight),
                 ("blk.0.bias", &q_bias),
                 ("norm.weight", &q_norm),
+                ("norm.half.weight", &half_norm),
             ],
         )?;
         file.as_file_mut().flush().map_err(Error::wrap)?;
@@ -2015,6 +2027,16 @@ mod tests {
                     vec![
                         GgufTensorBinding::tensor("blk.0.weight"),
                         GgufTensorBinding::tensor("blk.1.weight"),
+                    ],
+                    0,
+                ),
+            )
+            .with_binding(
+                "model.mixed.weight",
+                GgufTensorBinding::stack(
+                    vec![
+                        GgufTensorBinding::tensor("norm.half.weight"),
+                        GgufTensorBinding::tensor("norm.weight"),
                     ],
                     0,
                 ),
@@ -2634,6 +2656,11 @@ mod tests {
         let reconstructed = inverse_softplus.exp()?.affine(1.0, 1.0)?.log()?;
         let original = Tensor::from_vec(vec![1f32, 2.0, 3.0, 4.0], OUT_DIM, &Device::Cpu)?;
         assert_close(&reconstructed, &original)?;
+        // llama.cpp's Qwen2.5-Omni projectors hold one half of the patch embedding in F16 and the other in F32
+        assert_close(
+            &source.materialize_tensor("model.mixed.weight", &Device::Cpu)?,
+            &Tensor::stack(&[&original, &original], 0)?,
+        )?;
         let vb = source.sharded_var_builder(Device::Cpu);
         assert_eq!(
             vb.tensor_shape("model.norm.weight"),

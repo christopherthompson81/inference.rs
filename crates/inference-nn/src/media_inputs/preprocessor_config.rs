@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 #[derive(inference_json::FromJson, Debug, Clone, Default)]
 pub struct PreProcessorConfig {
-    // Populated from video_preprocessor_config.json when the repo ships one; never deserialized from this file.
+    // from `video_preprocessor_config.json`, or `processor_config.json`'s own section
     #[serde(skip)]
     pub video: Option<Box<PreProcessorConfig>>,
     pub do_convert_rgb: Option<bool>,
@@ -158,38 +158,43 @@ fn square_side<'de, D: Deserializer<'de>>(
 }
 
 impl PreProcessorConfig {
+    /// The settings a `processor_config.json` holds, an image's over a video's of the same name; `video` keeps those.
     pub fn from_processor_config_json(json: &str) -> serde_json::Result<Self> {
         let value: Value = serde_json::from_str(json)?;
-        let mut merged = Map::new();
-
-        if let Some(obj) = value.as_object() {
-            for (key, value) in obj {
-                if key != "image_processor"
-                    && key != "video_processor"
-                    && key != "feature_extractor"
-                    && !value.is_null()
-                {
-                    merged.insert(key.clone(), value.clone());
-                }
-            }
-
-            if let Some(video_processor) = obj.get("video_processor").and_then(Value::as_object) {
-                Self::merge_processor_section(&mut merged, video_processor);
-            }
-            if let Some(image_processor) = obj.get("image_processor").and_then(Value::as_object) {
-                Self::merge_processor_section(&mut merged, image_processor);
-            }
-            if let Some(feature_extractor) = obj.get("feature_extractor").and_then(Value::as_object)
-            {
-                Self::merge_processor_section(&mut merged, feature_extractor);
-            }
+        let mut merged = Self::shared_settings(&value);
+        for section in ["video_processor", "image_processor", "feature_extractor"] {
+            Self::merge_processor_section(&mut merged, &value, section);
         }
-
-        serde_json::from_value(Value::Object(merged))
+        Ok(Self {
+            video: Self::video_section(json)?,
+            ..serde_json::from_value(Value::Object(merged))?
+        })
     }
 
-    fn merge_processor_section(target: &mut Map<String, Value>, source: &Map<String, Value>) {
-        for (key, value) in source {
+    /// The video settings a `processor_config.json` holds, if it has a section of them.
+    pub fn video_section(json: &str) -> serde_json::Result<Option<Box<Self>>> {
+        let value: Value = serde_json::from_str(json)?;
+        if !value.get("video_processor").is_some_and(Value::is_object) {
+            return Ok(None);
+        }
+        let mut video = Self::shared_settings(&value);
+        Self::merge_processor_section(&mut video, &value, "video_processor");
+        serde_json::from_value(Value::Object(video)).map(Some)
+    }
+
+    // what a `processor_config.json` says outside its sections
+    fn shared_settings(value: &Value) -> Map<String, Value> {
+        let sections = ["image_processor", "video_processor", "feature_extractor"];
+        let settings = value.as_object().into_iter().flatten();
+        settings
+            .filter(|(key, value)| !sections.contains(&key.as_str()) && !value.is_null())
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
+    fn merge_processor_section(target: &mut Map<String, Value>, value: &Value, section: &str) {
+        let settings = value.get(section).and_then(Value::as_object);
+        for (key, value) in settings.into_iter().flatten() {
             if !value.is_null() {
                 target.insert(key.clone(), value.clone());
             }
@@ -265,6 +270,21 @@ mod tests {
             assert!(message.contains(field), "{json}: {message}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_videos_limits_stay_apart_from_an_images() {
+        let json = r#"{"processor_class": "Glm5NextProcessor",
+            "image_processor": {"max_image_tokens": 8000, "min_image_tokens": 16},
+            "video_processor": {"max_image_tokens": 240000, "num_frames": 16}}"#;
+        let config = PreProcessorConfig::from_processor_config_json(json).unwrap();
+        assert_eq!(config.max_image_tokens, Some(8000));
+        assert_eq!(config.num_frames, Some(16));
+        let video = config.video.unwrap();
+        assert_eq!(video.max_image_tokens, Some(240_000));
+        assert_eq!(video.min_image_tokens, None);
+        assert_eq!(video.processor_class.as_deref(), Some("Glm5NextProcessor"));
+        assert!(PreProcessorConfig::video_section("{}").unwrap().is_none());
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub use crate::media_inputs::vision_common::{OPENAI_CLIP_MEAN, OPENAI_CLIP_STD};
 use crate::media_inputs::{
     preprocessor_config::PreProcessorConfig,
     processor::{InputProcessorOutput, InputsHost, MediaSequence, MultimodalInputsProcessor},
+    video::VideoFrameSampling,
     vision_common::{
         cached_or_preprocess, finalize_vision_inputs, normalize_rgb_chw,
         patchify_spatial_merge_tensor, prepare_media_sequences,
@@ -39,6 +40,18 @@ use super::rope_index::position_delta;
 pub const DEFAULT_MIN_PIXELS: usize = 112 * 112;
 pub const DEFAULT_MAX_IMAGE_PIXELS: usize = 9_633_792;
 pub const DEFAULT_MAX_VIDEO_PIXELS: usize = 47_040_000;
+/// GLM-4.6V-Flash's.
+pub const FLASH_MAX_VIDEO_PIXELS: usize = 100_352_000;
+/// GLM-4.1V's and GLM-4.5V's.
+pub const SAMPLING: VideoFrameSampling = VideoFrameSampling::Periods {
+    fps: 2.0,
+    max_seconds: 300.0,
+};
+/// GLM-4.6V's, both sizes.
+pub const SAMPLING_46: VideoFrameSampling = VideoFrameSampling::ByLength {
+    rates: &[(30.0, 6.0), (300.0, 2.0), (2400.0, 1.0)],
+    max_frames: 640,
+};
 const VIDEO_CLIP_HASH_TAG: u64 = 0x474c_4d34_565f_434c;
 const MAX_ASPECT_RATIO: f64 = 200.0;
 const LABEL: &str = "GLM-4V";
@@ -50,6 +63,26 @@ pub struct Glm4vProcessorMeta {
     pub temporal_patch_size: usize,
     pub image_token_id: u32,
     pub default_seconds_timestamps: bool,
+    pub max_video_pixels: usize,
+}
+
+/// Whether a video's frames are followed by `12.0 seconds`, as GLM-4.6V writes them, or by `12`.
+pub fn uses_seconds_timestamps(pre_cfg: &PreProcessorConfig, default: bool) -> bool {
+    let video = pre_cfg.video.as_deref();
+    let class = video.and_then(|video| video.processor_class.as_deref());
+    match class.or(pre_cfg.processor_class.as_deref()) {
+        Some("Glm46VProcessor") => true,
+        Some("Glm4vProcessor") => false,
+        _ => default,
+    }
+}
+
+/// How a video's frames are sampled, by the same rule.
+pub fn video_sampling(pre_cfg: &PreProcessorConfig, default_seconds: bool) -> VideoFrameSampling {
+    match uses_seconds_timestamps(pre_cfg, default_seconds) {
+        true => SAMPLING_46,
+        false => SAMPLING,
+    }
 }
 
 pub struct Glm4vInputsProcessor {
@@ -136,16 +169,32 @@ impl Glm4vInputsProcessor {
     }
 
     fn uses_seconds_timestamps(&self, pre_cfg: &PreProcessorConfig) -> bool {
-        let vid_class = pre_cfg
-            .video
-            .as_deref()
-            .and_then(|v| v.processor_class.as_deref());
-        let cls = vid_class.or(pre_cfg.processor_class.as_deref());
-        match cls {
-            Some("Glm46VProcessor") => true,
-            Some("Glm4vProcessor") => false,
-            _ => self.meta.default_seconds_timestamps,
-        }
+        uses_seconds_timestamps(pre_cfg, self.meta.default_seconds_timestamps)
+    }
+
+    /// The `(height, width)` a video's frames are resized to.
+    pub(crate) fn video_size(
+        &self,
+        pre_cfg: &PreProcessorConfig,
+        frames: usize,
+        (height, width): (usize, usize),
+    ) -> Result<(usize, usize)> {
+        let temporal = pre_cfg
+            .temporal_patch_size
+            .unwrap_or(self.meta.temporal_patch_size);
+        let factor = pre_cfg.patch_size.unwrap_or(self.meta.patch_size)
+            * pre_cfg.merge_size.unwrap_or(self.meta.spatial_merge_size);
+        let video = pre_cfg.video.as_deref().unwrap_or(pre_cfg);
+        let limit = |edge, flat, default| pixel_bound(video, edge, flat, default);
+        smart_resize(
+            frames.next_multiple_of(temporal),
+            height,
+            width,
+            temporal,
+            factor,
+            limit("shortest_edge", video.min_pixels, DEFAULT_MIN_PIXELS),
+            limit("longest_edge", video.max_pixels, self.meta.max_video_pixels),
+        )
     }
 
     fn preprocess_sequence(
@@ -204,13 +253,6 @@ impl Glm4vInputsProcessor {
         let vid_cfg = pre_cfg.video.as_deref().unwrap_or(pre_cfg);
         let v_mean = vid_cfg.image_mean.unwrap_or(mean);
         let v_std = vid_cfg.image_std.unwrap_or(std);
-        let min_vid_px = pixel_bound(vid_cfg, "shortest_edge", vid_cfg.min_pixels, min_img_px);
-        let max_vid_px = pixel_bound(
-            vid_cfg,
-            "longest_edge",
-            vid_cfg.max_pixels,
-            DEFAULT_MAX_VIDEO_PIXELS,
-        );
         let mut vid_clips = Vec::new();
         let video_hashes = seq.video_hashes().map(<[u64]>::to_vec).unwrap_or_default();
         let mut video_hash_cursor = 0usize;
@@ -228,16 +270,7 @@ impl Glm4vInputsProcessor {
                     video.frames[0].width() as usize,
                     video.frames[0].height() as usize,
                 );
-                let effective_frames = raw_len.div_ceil(temporal) * temporal;
-                let (target_h, target_w) = smart_resize(
-                    effective_frames,
-                    h,
-                    w,
-                    temporal,
-                    factor,
-                    min_vid_px,
-                    max_vid_px,
-                )?;
+                let (target_h, target_w) = self.video_size(pre_cfg, raw_len, (h, w))?;
                 let frames_chw: Vec<Vec<f32>> = video
                     .frames
                     .iter()

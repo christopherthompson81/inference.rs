@@ -32,6 +32,9 @@ serde_default_fn!(u32, default_image_end_token_id, 151_340);
 serde_default_fn!(u32, default_video_start_token_id, 151_341);
 serde_default_fn!(u32, default_video_end_token_id, 151_342);
 
+// GLM-4.6V's configs say `glm4v` and `glm4v_moe` as GLM-4.1V's and GLM-4.5V's do, and differ in the text window
+const GLM4V_WINDOW: usize = 65_536;
+
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Glm4vVisionJsonConfig {
     #[serde(default = "default_depth")]
@@ -315,14 +318,9 @@ impl Glm4vConfig {
                 .any(|arch| arch == "GlmOcrForConditionalGeneration")
     }
 
+    /// Whether a checkpoint without a processor config is GLM-4.6V-Flash or GLM-OCR.
     pub fn uses_seconds_timestamps(&self) -> bool {
-        matches!(self.model_type.as_deref(), Some("glm46v" | "glm_ocr"))
-            || self.architectures.iter().any(|arch| {
-                matches!(
-                    arch.as_str(),
-                    "Glm46VForConditionalGeneration" | "GlmOcrForConditionalGeneration"
-                )
-            })
+        self.is_glm_ocr() || self.text_config.max_position_embeddings > GLM4V_WINDOW
     }
 
     pub fn glm4v_vision_config(&self) -> Glm4vVisionConfig {
@@ -363,6 +361,11 @@ impl Glm4vMoeConfig {
 
     pub fn glm4v_vision_config(&self) -> Glm4vVisionConfig {
         self.vision_config.to_vision_config(false)
+    }
+
+    /// Whether a checkpoint without a processor config is GLM-4.6V.
+    pub fn uses_seconds_timestamps(&self) -> bool {
+        self.text_config.max_position_embeddings > GLM4V_WINDOW
     }
 
     pub fn effective_text_config(&self) -> Glm4MoeConfig {

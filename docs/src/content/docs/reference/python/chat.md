@@ -171,6 +171,7 @@ Chat completion request following OpenAI's specification
 | `max_tool_rounds` | `int \| None` | optional |
 | `messages` | `Union[list[Message], str]` | required |
 | `min_p` | `float \| None` | optional |
+| `mm_processor_kwargs` | `dict[str, Any] \| None` | optional |
 | `model` | `str \| None` | optional |
 | `n` | `int \| None` | optional |
 | `parallel_tool_calls` | `bool \| None` | optional |

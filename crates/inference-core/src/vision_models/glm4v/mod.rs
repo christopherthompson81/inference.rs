@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use inference_models_deepseek::glm4v::inputs_processor::{
-    Glm4vInputsProcessor, Glm4vProcessorMeta,
+    DEFAULT_MAX_VIDEO_PIXELS, FLASH_MAX_VIDEO_PIXELS, Glm4vInputsProcessor, Glm4vProcessorMeta,
 };
 use inference_models_deepseek::glm4v::{Glm4vConfig, Glm4vMoeConfig};
 use inference_models_deepseek::loaders::{Glm4vLoader, Glm4vMoeLoader};
@@ -57,6 +57,10 @@ processor_factory!(Glm4vLoader => |model_config, _, _, _| {
             temporal_patch_size: v.temporal_patch_size,
             image_token_id: cfg.image_token_id,
             default_seconds_timestamps: cfg.uses_seconds_timestamps(),
+            max_video_pixels: match cfg.uses_seconds_timestamps() && !cfg.is_glm_ocr() {
+                true => FLASH_MAX_VIDEO_PIXELS,
+                false => DEFAULT_MAX_VIDEO_PIXELS,
+            },
         })),
     })
 });
@@ -70,7 +74,8 @@ processor_factory!(Glm4vMoeLoader => |model_config, _, _, _| {
             spatial_merge_size: v.spatial_merge_size,
             temporal_patch_size: v.temporal_patch_size,
             image_token_id: cfg.image_token_id,
-            default_seconds_timestamps: false,
+            default_seconds_timestamps: cfg.uses_seconds_timestamps(),
+            max_video_pixels: DEFAULT_MAX_VIDEO_PIXELS,
         })),
     })
 });

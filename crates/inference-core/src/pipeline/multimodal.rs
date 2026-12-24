@@ -40,7 +40,7 @@ fn processor_configs(
     preprocessor: Option<(&Path, &str)>,
     processor: Option<(&Path, &str)>,
 ) -> Result<(PreProcessorConfig, Option<ProcessorConfig>)> {
-    let preprocessor_config = match (preprocessor, processor) {
+    let mut preprocessor_config = match (preprocessor, processor) {
         (Some((path, json)), _) => {
             serde_json::from_str(json).with_context(|| format!("parsing {}", path.display()))?
         }
@@ -48,6 +48,10 @@ fn processor_configs(
             .with_context(|| format!("parsing {}", path.display()))?,
         (None, None) => PreProcessorConfig::default(),
     };
+    if let Some((path, json)) = processor {
+        preprocessor_config.video = PreProcessorConfig::video_section(json)
+            .with_context(|| format!("parsing {}", path.display()))?;
+    }
     let processor_config = processor
         .map(|(path, json)| {
             serde_json::from_str(json).with_context(|| format!("parsing {}", path.display()))
@@ -380,7 +384,10 @@ impl MultimodalLoader {
                     )?
                 }
             };
-            if let Some(path) = paths.get_video_preprocessor_config() {
+            // a video section inside `processor_config.json` goes before a file of its own
+            if preprocessor_config.video.is_none()
+                && let Some(path) = paths.get_video_preprocessor_config()
+            {
                 let json = read_config(path)?;
                 let config = serde_json::from_str(&json)
                     .with_context(|| format!("parsing {}", path.display()))?;
@@ -660,7 +667,9 @@ impl MultimodalLoader {
                 Some(MediaState {
                     processor,
                     prefixer: self.inner.prefixer(&config),
-                    video_sampling: self.inner.video_frame_sampling(&config),
+                    video_sampling: self
+                        .inner
+                        .video_frame_sampling(&config, &preprocessor_config),
                     preprocessor_config: Arc::new(preprocessor_config),
                 }),
             ),

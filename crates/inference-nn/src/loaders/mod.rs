@@ -44,7 +44,7 @@ use inference_tensor::DType;
 use crate::attention::ATTENTION_CHUNK_SIZE;
 use crate::device_map::{AutoDeviceMapParams, DeviceMapper};
 use crate::matformer::MatformerSliceConfig;
-use crate::media_inputs::video::VideoFrameSampling;
+use crate::media_inputs::{preprocessor_config::PreProcessorConfig, video::VideoFrameSampling};
 use crate::model::{
     EmbeddingModel, MultimodalModel, NormalLoadingMetadata, NormalModel, RopePairing,
 };
@@ -99,6 +99,10 @@ pub trait MultimodalPromptPrefixer: Send + Sync {
     /// Prefix for inclusion in messages (may do nothing if the chat template handles it).
     fn prefix_video(&self, _video_indexes: Vec<usize>, prompt: &str) -> String {
         prompt.to_string()
+    }
+    /// Whether the model hears a video's own sound along with its frames.
+    fn hears_video(&self) -> bool {
+        false
     }
 }
 
@@ -506,7 +510,11 @@ pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedMode
         false
     }
     /// How to sample frames when decoding video inputs for this model.
-    fn video_frame_sampling(&self, _config: &str) -> VideoFrameSampling {
+    fn video_frame_sampling(
+        &self,
+        _config: &str,
+        _processor: &PreProcessorConfig,
+    ) -> VideoFrameSampling {
         VideoFrameSampling::default()
     }
     /// Return a default chat template (Jinja string) for models that don't ship a

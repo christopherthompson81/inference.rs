@@ -65,8 +65,17 @@ pub fn clip_features(
     clip: &[f32],
     device: &Device,
 ) -> anyhow::Result<AudioClip> {
+    log_mel_chunks(audio, &padded(clip), device)
+}
+
+/// [`clip_features`] of a clip as it is, however short.
+pub fn log_mel_chunks(
+    audio: &AudioConfig,
+    samples: &[f32],
+    device: &Device,
+) -> anyhow::Result<AudioClip> {
     let log_mel = log_mel(audio);
-    let frames = log_mel.frames(&padded(clip), LogMelMax::Clip);
+    let frames = log_mel.frames(samples, LogMelMax::Clip);
     let valid_frames = frames.len();
     let chunk = 2 * audio.n_window;
     let padded_frames = valid_frames.div_ceil(chunk) * chunk;

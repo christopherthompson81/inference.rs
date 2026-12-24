@@ -6,11 +6,27 @@ use image::{DynamicImage, Rgb, RgbImage, imageops::FilterType};
 use inference_tensor::{Device, Result, Tensor};
 
 use super::config::KimiVlVariant;
+use crate::media_inputs::video::VideoFrameSampling;
 
 pub const DEFAULT_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
 pub const DEFAULT_STD: [f64; 3] = [0.5, 0.5, 0.5];
 pub const KIMI_VL_IN_TOKEN_LIMIT: usize = 4096;
 pub const KIMI_K25_IN_PATCH_LIMIT: usize = 16384;
+// a token stands for 4 frames of 2x2 patches of 14x14 RGB pixels
+const VIDEO_TOKEN_BYTES: u64 = 4 * 2 * 2 * 14 * 14 * 3;
+// neither publisher sets one; half an hour at the published rate
+const MAX_VIDEO_FRAMES: usize = 4096;
+
+/// The published sampling of Kimi-K2.5 and GLM-5V. Neither limits a whole video, so its frames may take what fills the
+/// context: a video that is scaled down to fit would not have fitted the prompt either.
+pub const fn video_sampling(context: u64) -> VideoFrameSampling {
+    VideoFrameSampling::Ends {
+        fps: 2.0,
+        max_frames: MAX_VIDEO_FRAMES,
+        bytes: context * VIDEO_TOKEN_BYTES,
+    }
+}
+
 pub const KIMI_K25_VIDEO_FRAME_PATCH_LIMIT: usize = 4096;
 pub const KIMI_K25_SIDE_LIMIT: usize = 512;
 const PIXEL_SCALE: f64 = 255.0;

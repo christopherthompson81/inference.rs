@@ -2044,6 +2044,7 @@ fn parse_openresponses_request(
         reasoning_effort,
         thinking_budget: None,
         chat_template_kwargs: None,
+        mm_processor_kwargs: None,
         files: oairequest.files,
     };
 

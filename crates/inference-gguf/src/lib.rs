@@ -58,6 +58,7 @@ pub mod phi4_vision_bindings;
 pub mod plamo_tokenizer;
 mod qwen2_audio_bindings;
 pub mod qwen_multimodal_bindings;
+mod qwen_omni_config;
 pub mod rwkv_tokenizer;
 mod sarashina2_vision_bindings;
 mod sensenova_u1_bindings;

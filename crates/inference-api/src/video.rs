@@ -17,17 +17,32 @@
 //! See <https://github.com/christopherthompson81/inference.rs/blob/master/docs/src/content/docs/guides/models/video-setup.md> for full details.
 
 use anyhow::{Context, Result, bail};
-use image::codecs::gif::GifDecoder;
+use image::codecs::{gif::GifDecoder, png::PngDecoder};
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, Limits};
-use inference_core::{VideoFrameSampling, VideoInput, sample_frame_indices};
-use std::io::Cursor;
-use std::path::Path;
-use tokio::fs;
+use inference_core::{AudioInput, VideoFrameSampling, VideoInput, sample_frame_indices};
+use std::fs::File;
+use std::io::{BufReader, Cursor};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::{fs, io::AsyncWriteExt};
 
 use crate::media_source::{LoadedMedia, Media, MediaAttachments, SERVER_VIDEO_FRAME_LIMIT};
 
 /// Default frames-per-second assumed when metadata is unavailable (e.g. GIF).
 const DEFAULT_FPS: f64 = 24.0;
+
+// what the models that hear a video take
+const SOUND_SAMPLE_RATE: u32 = 16_000;
+// Qwen3-Omni's context holds 87 minutes, Qwen2.5-Omni's 22
+const MAX_SOUND_SECONDS: usize = 2 * 60 * 60;
+
+const RGB_BYTES_PER_PIXEL: u64 = 3;
+// 16-bit RGBA, for a pixel format not known to decode to plain RGB
+const DEEPEST_BYTES_PER_PIXEL: u64 = 8;
+const PLAIN_PIXEL_FORMATS: [&str; 10] = [
+    "yuv420p", "yuvj420p", "yuv422p", "yuvj422p", "yuv444p", "yuvj444p", "nv12", "rgb24", "bgr24",
+    "gbrp",
+];
 
 // every GIF frame is materialized as a full RGBA canvas before sampling
 const MAX_GIF_DIMENSION: u32 = 8192;
@@ -46,10 +61,11 @@ See https://github.com/christopherthompson81/inference.rs/blob/master/docs/src/c
 /// into sampled frames.
 ///
 /// GIF files are decoded with the `image` crate. All other formats require
-/// FFmpeg.
+/// FFmpeg. With `sound`, the video's own is decoded too, and a video without any is an error.
 pub async fn parse_video_url(
     source: &str,
-    sampling: Option<VideoFrameSampling>,
+    sampling: VideoFrameSampling,
+    sound: bool,
     attachments: &MediaAttachments,
 ) -> Result<VideoInput> {
     if let Some(Media::Video(video)) = attachments.attached(source, "video")? {
@@ -57,9 +73,13 @@ pub async fn parse_video_url(
     }
     let media = attachments.load(source, "video").await?;
     if is_gif_source(source, &media) {
+        if sound {
+            bail!("a GIF has no sound to use");
+        }
         decode_gif_frames(&media.bytes, sampling)
     } else {
-        decode_video_ffmpeg(&media.bytes, sampling, source).await
+        let budget = sampling.decoded_bytes();
+        decode_video_ffmpeg(&media.bytes, sampling, budget, sound, source).await
     }
 }
 
@@ -75,7 +95,7 @@ fn is_gif_source(source: &str, media: &LoadedMedia) -> bool {
 }
 
 /// Decode a GIF into frames using the `image` crate.
-fn decode_gif_frames(bytes: &[u8], sampling: Option<VideoFrameSampling>) -> Result<VideoInput> {
+fn decode_gif_frames(bytes: &[u8], sampling: VideoFrameSampling) -> Result<VideoInput> {
     let mut decoder = GifDecoder::new(Cursor::new(bytes)).context("Failed to decode GIF")?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_GIF_DIMENSION);
@@ -118,12 +138,15 @@ fn decode_gif_frames(bytes: &[u8], sampling: Option<VideoFrameSampling>) -> Resu
         DEFAULT_FPS
     };
 
-    let indices = sampling
-        .map(|sampling| sample_frame_indices(total, sampling.target_frames(total, fps)))
-        .unwrap_or_else(|| (0..total).collect());
-    let frames: Vec<DynamicImage> = indices
-        .iter()
-        .map(|&i| DynamicImage::ImageRgba8(raw_frames[i].buffer().clone()))
+    let indices = sampling.frame_indices(total, fps);
+    let mut wanted = indices.iter().copied().peekable();
+    let frames = raw_frames
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, frame)| {
+            wanted.next_if_eq(&i)?;
+            Some(DynamicImage::ImageRgba8(frame.into_buffer()))
+        })
         .collect();
 
     Ok(VideoInput {
@@ -131,227 +154,229 @@ fn decode_gif_frames(bytes: &[u8], sampling: Option<VideoFrameSampling>) -> Resu
         fps,
         total_num_frames: total,
         sampled_indices: indices,
+        audio: None,
     })
 }
 
-/// Decode a video file using FFmpeg subprocess.
-///
-/// 1. Probe with `ffprobe` for FPS and total frame count.
-/// 2. Extract frames with `ffmpeg`.
-/// 3. Load frames as images.
+/// What `ffprobe` says of a file's video; zeros for what it does not.
+struct Probe {
+    fps: f64,
+    frames: usize,
+    width: u64,
+    height: u64,
+    plain: bool,
+}
+
+impl Probe {
+    /// The `(width, height)` that `frames` frames are scaled down to so that they decode into `budget` bytes, or nothing
+    /// if they fit as they are.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    fn scaled_to(&self, frames: usize, budget: u64) -> Option<(u64, u64)> {
+        let pixels = frames as u64 * self.width * self.height;
+        let depth = if self.plain {
+            RGB_BYTES_PER_PIXEL
+        } else {
+            DEEPEST_BYTES_PER_PIXEL
+        };
+        if pixels.saturating_mul(depth) <= budget {
+            return None;
+        }
+        let scale = (budget as f64 / (pixels * RGB_BYTES_PER_PIXEL) as f64)
+            .sqrt()
+            .min(1.0);
+        let side = |side: u64| ((side as f64 * scale) as u64).max(1);
+        Some((side(self.width), side(self.height)))
+    }
+}
+
+/// An ffmpeg expression true at `frames`.
+fn select_expression(frames: &[usize]) -> String {
+    let terms = frames.iter().map(|frame| format!("eq(n,{frame})"));
+    terms.collect::<Vec<_>>().join("+")
+}
+
+/// Decode a video file's sampled frames with `ffprobe` and `ffmpeg`, scaled down where they would pass `budget` bytes.
 async fn decode_video_ffmpeg(
     bytes: &[u8],
-    sampling: Option<VideoFrameSampling>,
+    sampling: VideoFrameSampling,
+    budget: u64,
+    sound: bool,
     source_hint: &str,
 ) -> Result<VideoInput> {
-    // Check ffmpeg availability
     let ffmpeg_ok = tokio::process::Command::new("ffmpeg")
         .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .await
         .is_ok();
-
     if !ffmpeg_ok {
+        bail!("Cannot decode video '{source_hint}': FFmpeg not found.\n{FFMPEG_INSTALL_HELP}");
+    }
+
+    // removed when dropped, on every way out
+    let dir = tempfile::Builder::new()
+        .prefix("inference_video")
+        .tempdir()?;
+    let input_path = dir.path().join("input.video");
+    // `fs::write` would copy the whole file first
+    let mut input = fs::File::create(&input_path).await?;
+    input.write_all(bytes).await?;
+    input.flush().await?;
+    drop(input);
+    let probe = probe_video(&input_path).await?;
+
+    // Without a probed frame count, rate-based sampling cannot size itself; fall back to a fixed cap.
+    let indices = match (probe.frames, sampling) {
+        (0, VideoFrameSampling::Uniform(count)) => (0..count).collect(),
+        (0, _) => (0..SERVER_VIDEO_FRAME_LIMIT).collect(),
+        (total, _) => sampling.frame_indices(total, probe.fps),
+    };
+    let mut filter = format!("select='{}'", select_expression(&indices));
+    if let Some((width, height)) = probe.scaled_to(indices.len(), budget) {
+        tracing::warn!(
+            "{} frames of {}x{} take more than {} MiB decoded: scaled down to {width}x{height}",
+            indices.len(),
+            probe.width,
+            probe.height,
+            budget >> 20
+        );
+        // by area, as ffmpeg turns a rotated video's sides itself
+        let scale = format!("sqrt({}/(iw*ih))", width * height);
+        filter += &format!(",scale=w='trunc(iw*{scale})':h='trunc(ih*{scale})',format=rgb24");
+    }
+    let status = tokio::process::Command::new("ffmpeg")
+        .arg("-i")
+        .arg(&input_path)
+        .args(["-vf", &filter, "-vsync", "vfr", "-frames:v"])
+        .arg(indices.len().to_string())
+        .arg(dir.path().join("frame_%010d.png"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .context("Failed to run ffmpeg")?;
+    if !status.success() {
         bail!(
-            "Cannot decode video '{}': FFmpeg not found.\n{}",
-            source_hint,
-            FFMPEG_INSTALL_HELP
+            "FFmpeg failed to extract frames from '{source_hint}' (exit code: {:?})",
+            status.code()
         );
     }
 
-    // Write to temp file
-    let tmp_dir = std::env::temp_dir().join("inference_video");
-    fs::create_dir_all(&tmp_dir).await?;
-    let video_id = uuid::Uuid::new_v4();
-    let input_path = tmp_dir.join(format!("{video_id}.video"));
-    fs::write(&input_path, bytes).await?;
-
-    // Probe video metadata with ffprobe
-    let (fps, total_frames) = probe_video(&input_path).await.unwrap_or((DEFAULT_FPS, 0));
-
-    // Create output directory
-    let out_dir = tmp_dir.join(format!("{video_id}_frames"));
-    fs::create_dir_all(&out_dir).await?;
-    let output_pattern = format!("{}/frame_%010d.png", out_dir.display());
-
-    let mut requested_indices = None;
-    let effective_total = if let Some(sampling) = sampling {
-        // Without a probed frame count, fps-based sampling cannot size itself; fall back to a fixed cap.
-        let num_frames = if total_frames > 0 {
-            sampling.target_frames(total_frames, fps)
-        } else {
-            match sampling {
-                VideoFrameSampling::Uniform(count) => count,
-                VideoFrameSampling::Fps { .. } => SERVER_VIDEO_FRAME_LIMIT,
-            }
-        };
-        let effective_total = if total_frames > 0 {
-            total_frames
-        } else {
-            num_frames
-        };
-        let indices = sample_frame_indices(effective_total, num_frames);
-        let select_expr = indices
-            .iter()
-            .map(|i| format!("eq(n\\,{i})"))
-            .collect::<Vec<_>>()
-            .join("+");
-        let mut command = tokio::process::Command::new("ffmpeg");
-        command
-            .arg("-i")
-            .arg(input_path.to_str().unwrap())
-            .arg("-vf")
-            .arg(format!("select='{select_expr}'"))
-            .arg("-vsync")
-            .arg("vfr")
-            .arg("-frames:v")
-            .arg(indices.len().to_string())
-            .arg(&output_pattern);
-        requested_indices = Some(indices);
-        let status = command
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await
-            .context("Failed to run ffmpeg")?;
-        if !status.success() {
-            let _ = fs::remove_file(&input_path).await;
-            let _ = fs::remove_dir_all(&out_dir).await;
-            bail!(
-                "FFmpeg failed to extract frames from '{}' (exit code: {:?})",
-                source_hint,
-                status.code()
-            );
-        }
-        effective_total
-    } else {
-        let mut command = tokio::process::Command::new("ffmpeg");
-        command
-            .arg("-i")
-            .arg(input_path.to_str().unwrap())
-            .arg("-vsync")
-            .arg("vfr")
-            .arg(&output_pattern);
-        let status = command
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await
-            .context("Failed to run ffmpeg")?;
-        if !status.success() {
-            let _ = fs::remove_file(&input_path).await;
-            let _ = fs::remove_dir_all(&out_dir).await;
-            bail!(
-                "FFmpeg failed to extract frames from '{}' (exit code: {:?})",
-                source_hint,
-                status.code()
-            );
-        }
-        total_frames
-    };
-
     let mut frame_paths = Vec::new();
-    let mut entries = fs::read_dir(&out_dir).await?;
+    let mut entries = fs::read_dir(dir.path()).await?;
     while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("png"))
-        {
-            frame_paths.push(path);
+        if entry.path().extension().is_some_and(|ext| ext == "png") {
+            frame_paths.push(entry.path());
         }
     }
     frame_paths.sort();
-
-    // Load extracted frame images
-    let mut frames = Vec::with_capacity(frame_paths.len());
-    for frame_path in frame_paths {
-        let frame_bytes = fs::read(&frame_path).await?;
-        let img = image::load_from_memory(&frame_bytes).context(format!(
-            "Failed to load extracted frame {}",
-            frame_path.display()
-        ))?;
-        frames.push(img);
+    if frame_paths.is_empty() {
+        bail!("FFmpeg extracted 0 frames from '{source_hint}'. The file may be corrupt or empty.");
     }
+    let frames = load_frames(&frame_paths, budget)
+        .with_context(|| format!("Failed to load the frames of '{source_hint}'"))?;
 
-    // Cleanup temp files
-    let _ = fs::remove_file(&input_path).await;
-    let _ = fs::remove_dir_all(&out_dir).await;
-
-    if frames.is_empty() {
-        bail!(
-            "FFmpeg extracted 0 frames from '{}'. The file may be corrupt or empty.",
-            source_hint
-        );
-    }
-
-    let total_num_frames = if effective_total > 0 {
-        effective_total
-    } else {
-        frames.len()
+    let audio = match sound {
+        true => Some(
+            decode_sound(&input_path)
+                .await
+                .with_context(|| format!("no sound to use in '{source_hint}'"))?,
+        ),
+        false => None,
     };
-    let actual_indices = match requested_indices {
-        Some(indices) if frames.len() < indices.len() => {
-            sample_frame_indices(total_num_frames, frames.len())
-        }
-        Some(indices) => indices,
-        None => (0..frames.len()).collect(),
+    let total_num_frames = probe.frames.max(indices.len());
+    let sampled_indices = match frames.len() < indices.len() {
+        true => sample_frame_indices(total_num_frames, frames.len()),
+        false => indices,
     };
-
     Ok(VideoInput {
         frames,
-        fps,
+        fps: probe.fps,
         total_num_frames,
-        sampled_indices: actual_indices,
+        sampled_indices,
+        audio,
     })
 }
 
-/// Use `ffprobe` to get FPS and total frame count for a video file.
-async fn probe_video(path: &Path) -> Result<(f64, usize)> {
-    // Get FPS
-    let fps_output = tokio::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=r_frame_rate",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            path.to_str().unwrap(),
-        ])
+// the budget again, for a file whose frames are not what the probe said
+fn load_frames(paths: &[PathBuf], budget: u64) -> Result<Vec<DynamicImage>> {
+    let mut left = budget;
+    let mut frames = Vec::with_capacity(paths.len());
+    for path in paths {
+        let decoder = PngDecoder::new(BufReader::new(File::open(path)?))?;
+        left = left
+            .checked_sub(decoder.total_bytes())
+            .with_context(|| format!("they take more than {} MiB", budget >> 20))?;
+        frames.push(DynamicImage::from_decoder(decoder)?);
+    }
+    Ok(frames)
+}
+
+async fn decode_sound(path: &Path) -> Result<AudioInput> {
+    let output = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-ac", "1", "-ar"])
+        .arg(SOUND_SAMPLE_RATE.to_string())
+        .args(["-t", &(MAX_SOUND_SECONDS + 1).to_string()])
+        .args(["-f", "f32le", "pipe:1"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
-        .context("Failed to run ffprobe for FPS")?;
+        .context("Failed to run ffmpeg")?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let (samples, _) = output.stdout.as_chunks::<{ size_of::<f32>() }>();
+    if samples.len() > MAX_SOUND_SECONDS * SOUND_SAMPLE_RATE as usize {
+        bail!("it is longer than {MAX_SOUND_SECONDS} seconds");
+    }
+    Ok(AudioInput {
+        samples: samples.iter().copied().map(f32::from_le_bytes).collect(),
+        sample_rate: SOUND_SAMPLE_RATE,
+        channels: 1,
+    })
+}
 
-    let fps_str = String::from_utf8_lossy(&fps_output.stdout);
-    let fps = parse_fps_fraction(fps_str.trim()).unwrap_or(DEFAULT_FPS);
-
-    // Get total frame count
-    let count_output = tokio::process::Command::new("ffprobe")
+async fn probe_video(path: &Path) -> Result<Probe> {
+    let output = tokio::process::Command::new("ffprobe")
+        // counting frames decodes them all, by default on one thread
+        .args(["-v", "error", "-threads", "0"])
+        .args(["-select_streams", "v:0", "-count_frames"])
         .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-count_frames",
             "-show_entries",
-            "stream=nb_read_frames",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            path.to_str().unwrap(),
+            "stream=r_frame_rate,width,height,pix_fmt,nb_read_frames",
         ])
+        .args(["-of", "default=noprint_wrappers=1"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
-        .context("Failed to run ffprobe for frame count")?;
-
-    let count_str = String::from_utf8_lossy(&count_output.stdout);
-    let total_frames: usize = count_str.trim().parse().unwrap_or(0);
-
-    Ok((fps, total_frames))
+        .context("Failed to run ffprobe")?;
+    let output = String::from_utf8_lossy(&output.stdout);
+    let field = |name: &str| {
+        let mut fields = output.lines().filter_map(|line| line.split_once('='));
+        fields.find_map(|(key, value)| (key == name).then(|| value.trim()))
+    };
+    let count = |name| field(name).and_then(|value| value.parse::<u32>().ok());
+    Ok(Probe {
+        fps: field("r_frame_rate")
+            .and_then(parse_fps_fraction)
+            .unwrap_or(DEFAULT_FPS),
+        frames: count("nb_read_frames").unwrap_or(0) as usize,
+        width: count("width").unwrap_or(0).into(),
+        height: count("height").unwrap_or(0).into(),
+        plain: field("pix_fmt").is_some_and(|format| PLAIN_PIXEL_FORMATS.contains(&format)),
+    })
 }
 
 /// Parse a fractional FPS string like "30000/1001" or "30" into f64.
@@ -388,18 +413,126 @@ mod tests {
 
     #[test]
     fn gif_decodes_within_limits() {
-        let video = decode_gif_frames(&gif(1, 1, 3), None).unwrap();
+        let video = decode_gif_frames(&gif(1, 1, 3), VideoFrameSampling::default()).unwrap();
         assert_eq!(video.total_num_frames, 3);
     }
 
     #[test]
     fn gif_rejects_oversized_canvas() {
-        assert!(decode_gif_frames(&gif(u16::MAX, u16::MAX, 1), None).is_err());
+        assert!(
+            decode_gif_frames(&gif(u16::MAX, u16::MAX, 1), VideoFrameSampling::default()).is_err()
+        );
     }
 
     #[test]
     fn gif_rejects_too_many_frames() {
-        assert!(decode_gif_frames(&gif(1, 1, MAX_GIF_FRAMES + 1), None).is_err());
+        assert!(
+            decode_gif_frames(
+                &gif(1, 1, MAX_GIF_FRAMES + 1),
+                VideoFrameSampling::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_video_past_the_budget_is_scaled_to_it() {
+        let probe = |width, height, plain| Probe {
+            fps: 30.0,
+            frames: 0,
+            width,
+            height,
+            plain,
+        };
+        let budget = VideoFrameSampling::default().decoded_bytes();
+        let full_hd = probe(1920, 1080, true);
+        assert_eq!(full_hd.scaled_to(345, budget), None);
+        for frames in [346, 640, 4096] {
+            let (width, height) = full_hd.scaled_to(frames, budget).unwrap();
+            let bytes = |width, height| frames as u64 * width * height * RGB_BYTES_PER_PIXEL;
+            assert!(bytes(width, height) <= budget);
+            assert!(bytes(width + 2, height + 2) > budget);
+            assert!((width * 9).abs_diff(height * 16) <= 16);
+        }
+        // deeper pixels may only need to become plain ones
+        assert_eq!(
+            probe(1920, 1080, false).scaled_to(345, budget),
+            Some((1920, 1080))
+        );
+        assert_eq!(probe(0, 0, true).scaled_to(640, budget), None);
+    }
+
+    #[test]
+    fn the_longest_selection_fits_an_argument() {
+        const LINUX_ARGUMENT_BYTES: usize = 128 << 10;
+        let frames = (0..4096).map(|i| 1_000_000_000 + i).collect::<Vec<_>>();
+        assert!(select_expression(&frames).len() < LINUX_ARGUMENT_BYTES);
+    }
+
+    // three seconds at ten frames a second, each frame its own gray, or nothing without ffmpeg
+    fn clip(options: &[&str]) -> Option<Vec<u8>> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-t", "3", "-i"])
+            .arg("color=black:size=320x240:rate=10,geq=lum='16+7*N':cb=128:cr=128")
+            .args(["-c:v", "ffv1"])
+            .args(options)
+            .arg(&path)
+            .status()
+            .ok()?;
+        assert!(status.success());
+        Some(std::fs::read(path).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_clip_past_the_budget_decodes_small_and_whole() {
+        let Some(bytes) = clip(&["-pix_fmt", "yuv420p"]) else {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        };
+        let sampling = VideoFrameSampling::Uniform(20);
+        let decode = async |budget| {
+            decode_video_ffmpeg(&bytes, sampling, budget, false, "clip")
+                .await
+                .unwrap()
+        };
+        let whole = decode(20 * 320 * 240 * 3).await;
+        assert_eq!(
+            (whole.frames[0].width(), whole.frames[0].height()),
+            (320, 240)
+        );
+        let small = decode(20 * 160 * 120 * 3).await;
+        assert_eq!(
+            (small.frames[0].width(), small.frames[0].height()),
+            (160, 120)
+        );
+        assert_eq!(small.sampled_indices, sampling.frame_indices(30, 10.0));
+        for video in [&whole, &small] {
+            let shades = video.frames.iter().map(|frame| frame.to_luma8()[(9, 9)][0]);
+            let shades = shades.collect::<Vec<_>>();
+            assert_eq!(shades.len(), 20);
+            for (shade, &index) in shades.iter().zip(&video.sampled_indices) {
+                let wanted = index as f64 * 7.0 * 255.0 / 219.0;
+                assert!((f64::from(*shade) - wanted).abs() < 3.0, "{index}: {shade}");
+            }
+        }
+        // sixteen bits a channel fit as eight
+        let deep = clip(&["-pix_fmt", "yuv420p10le"]).unwrap();
+        let deep = decode_video_ffmpeg(&deep, sampling, 20 * 320 * 240 * 3, false, "deep");
+        assert_eq!(deep.await.unwrap().frames[0].width(), 320);
+        let none = decode_video_ffmpeg(b"not a video", sampling, 1, false, "text").await;
+        assert!(none.is_err());
+    }
+
+    #[test]
+    fn frames_the_probe_did_not_announce_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.png");
+        DynamicImage::new_rgb8(8, 8).save(&path).unwrap();
+        let paths = [path.clone(), path];
+        assert_eq!(load_frames(&paths, 2 * 8 * 8 * 3).unwrap().len(), 2);
+        assert!(load_frames(&paths, 2 * 8 * 8 * 3 - 1).is_err());
     }
 
     #[test]
@@ -415,9 +548,14 @@ mod tests {
     async fn a_video_path_needs_a_fetcher() {
         let none = MediaAttachments::default();
         assert!(
-            parse_video_url("resources/rust-logo-32x32.png", None, &none)
-                .await
-                .is_err()
+            parse_video_url(
+                "resources/rust-logo-32x32.png",
+                VideoFrameSampling::default(),
+                false,
+                &none
+            )
+            .await
+            .is_err()
         );
     }
 }

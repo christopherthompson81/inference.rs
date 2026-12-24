@@ -449,6 +449,7 @@ impl SerializedVideo {
             fps: self.fps,
             total_num_frames: self.total_num_frames,
             sampled_indices: self.sampled_indices,
+            audio: None,
         })
     }
 }

@@ -91,17 +91,9 @@ impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
         self
     }
 
-    /// `(plane, batch, tokens)` positions of this step.
-    fn planes(
-        &self,
-        input_ids: &Tensor,
-        prompt: Option<Tensor>,
-        ctx: &mut ModelForwardContext<'_>,
-    ) -> Result<Tensor> {
+    /// `(plane, batch, tokens)` positions of a step after the prompt.
+    fn planes(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
         let (batch, tokens) = input_ids.dims2()?;
-        if let Some(prompt) = prompt {
-            return prompt.reshape((self.position_planes, batch, tokens));
-        }
         let count = match text_decode_position_ids_from_context(input_ids, ctx)? {
             Some(count) => count,
             None => match ctx.text_positions(input_ids.device(), tokens)? {
@@ -188,7 +180,10 @@ fn prompt_experts(positions: Option<&Tensor>) -> Result<Option<TokenExperts>> {
     let Some(positions) = positions else {
         return Ok(None);
     };
-    let vision = positions.get(positions.dim(0)? - 1)?.to_vec1::<u32>()?;
+    let vision = positions
+        .get(positions.dim(0)? - 1)?
+        .flatten_all()?
+        .to_vec1::<u32>()?;
     let vision = vision.iter().map(|&of| of != 0).collect::<Vec<_>>();
     TokenExperts::new(&vision, positions.device())
 }
@@ -263,10 +258,16 @@ impl<A: LayerAttention, F: LayerFfn> MultimodalModel for ImageTextModel<A, F> {
                 place_token_features(&embeds, input_ids, image_token, &features, self.names.model)?;
         }
         if self.position_planes > 0 {
+            let prompt = positions
+                .map(|positions| positions.for_input(input_ids))
+                .transpose()?;
             if self.token_experts {
-                ctx.set_token_experts(prompt_experts(positions.as_ref())?);
+                ctx.set_token_experts(prompt_experts(prompt.as_ref())?);
             }
-            let planes = self.planes(input_ids, positions, ctx)?;
+            let planes = match prompt {
+                Some(prompt) => prompt,
+                None => self.planes(input_ids, ctx)?,
+            };
             let tables = self
                 .text
                 .mrope_tables_with(|attention| attention.rope_tables(&planes, embeds.dtype()))?;

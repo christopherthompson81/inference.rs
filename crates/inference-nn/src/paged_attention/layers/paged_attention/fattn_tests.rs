@@ -461,6 +461,9 @@ fn decode_over_a_quantized_cache_matches_attention_over_its_values() -> Result<(
     for (head_dim, bits, dtype, window, softcap, gather) in [
         (128, (8, 8), DType::F16, None, None, false),
         (128, (6, 4), DType::BF16, None, None, false),
+        // what an offloaded MoE's cache takes, its first layer and the others
+        (128, (8, 3), DType::BF16, None, None, false),
+        (128, (3, 3), DType::BF16, None, None, false),
         (64, (5, 3), DType::F16, Some(100), None, false),
         (256, (4, 2), DType::BF16, None, None, false),
         (512, (7, 5), DType::F16, None, None, false),
