@@ -102,10 +102,11 @@ pub fn shrink(image: &Rgba) -> Rgba {
     Rgba {
         width: w,
         height: h,
-        pixels: inference_vision::pil_resize_rgba_lanczos(
+        pixels: inference_vision::pil_resize_rgba(
             &image.pixels,
             (image.width, image.height),
             (w, h),
+            inference_vision::PilFilter::Lanczos,
         ),
     }
 }
@@ -145,10 +146,11 @@ pub fn prepare(image: &Rgba, fill: f32) -> Result<Rgba> {
     Ok(Rgba {
         width: IMAGE_SIZE,
         height: IMAGE_SIZE,
-        pixels: inference_vision::pil_resize_rgba_lanczos(
+        pixels: inference_vision::pil_resize_rgba(
             &canvas,
             (side, side),
             (IMAGE_SIZE, IMAGE_SIZE),
+            inference_vision::PilFilter::Lanczos,
         ),
     })
 }

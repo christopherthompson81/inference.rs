@@ -1,5 +1,7 @@
-//! PIL's `Image.resize` on 8-bit RGB (bicubic) and RGBA (Lanczos, through premultiplied alpha), bit for bit: the
+//! PIL's `Image.resize` on 8-bit RGB and RGBA (through premultiplied alpha), bit for bit: the
 //! reference pipelines this repo ports resize with Pillow, and the SIMD resizer's rounding differs by a few levels.
+
+use image::RgbImage;
 
 // PIL's fixed-point coefficient precision for 8-bit resampling: 32 bits less 8 for the pixel and 2 for headroom
 const PRECISION_BITS: u32 = 32 - 8 - 2;
@@ -48,12 +50,21 @@ pub fn pil_resize_bicubic(
     pil_resize(pixels, RGB, size, new_size, PilFilter::Bicubic)
 }
 
-/// RGBA pixels (four bytes a pixel) resized as PIL's `Image.resize(..., LANCZOS)` does an RGBA image: premultiplied
-/// by alpha, resampled, then divided back.
-pub fn pil_resize_rgba_lanczos(
+/// [`pil_resize_bicubic`] of an image. Torchvision's antialiased bicubic of 8-bit tensors is within two levels of it.
+pub fn pil_resize_rgb_bicubic(image: &RgbImage, width: usize, height: usize) -> RgbImage {
+    let size = (image.width() as usize, image.height() as usize);
+    let pixels = pil_resize_bicubic(image.as_raw(), size, (width, height));
+    RgbImage::from_raw(width as u32, height as u32, pixels)
+        .expect("the buffer holds width * height pixels")
+}
+
+/// RGBA pixels (four bytes a pixel) resized as PIL's `Image.resize` does an RGBA image: premultiplied by alpha,
+/// resampled, then divided back.
+pub fn pil_resize_rgba(
     pixels: &[u8],
     size: (usize, usize),
     new_size: (usize, usize),
+    filter: PilFilter,
 ) -> Vec<u8> {
     let mut premultiplied = pixels.to_vec();
     for px in premultiplied.as_chunks_mut::<RGBA>().0 {
@@ -63,7 +74,7 @@ pub fn pil_resize_rgba_lanczos(
             *c = (((t >> 8) + t) >> 8) as u8;
         }
     }
-    let mut out = pil_resize(&premultiplied, RGBA, size, new_size, PilFilter::Lanczos);
+    let mut out = pil_resize(&premultiplied, RGBA, size, new_size, filter);
     for px in out.as_chunks_mut::<RGBA>().0 {
         let alpha = u32::from(px[3]);
         if alpha != 0 && alpha != 255 {
@@ -208,4 +219,31 @@ fn resample_columns(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_with_transparency_resizes_as_in_pillow() {
+        const SIZE: (usize, usize) = (8, 6);
+        let color = |x: usize, y: usize| {
+            [37 * x + 11 * y, 90 * y + 5 * x, 9 * x * y, 60 * x + 40 * y].map(|c| (c % 256) as u8)
+        };
+        let pixels = (0..SIZE.0 * SIZE.1)
+            .flat_map(|i| color(i % SIZE.0, i / SIZE.0))
+            .collect::<Vec<_>>();
+        let resized = pil_resize_rgba(&pixels, SIZE, (3, 2), PilFilter::Bicubic);
+        // of `Image.fromarray(pixels, "RGBA").resize((3, 2), Image.BICUBIC)`
+        let expected = [
+            [63, 96, 16, 108],
+            [139, 73, 23, 121],
+            [144, 123, 73, 145],
+            [66, 100, 20, 134],
+            [191, 138, 142, 120],
+            [182, 145, 159, 123],
+        ];
+        assert_eq!(resized, expected.as_flattened());
+    }
 }

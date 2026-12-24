@@ -56,7 +56,12 @@ pub(crate) fn prepare(
         ((w as f64 * scale).round_ties_even() as usize).max(1),
         ((h as f64 * scale).round_ties_even() as usize).max(1),
     );
-    let mut pixels = inference_vision::pil_resize_rgba_lanczos(&image.pixels, (w, h), size);
+    let mut pixels = inference_vision::pil_resize_rgba(
+        &image.pixels,
+        (w, h),
+        size,
+        inference_vision::PilFilter::Lanczos,
+    );
     let (w, h) = size;
     if !has_real_alpha(&Rgba {
         width: w,
@@ -119,8 +124,12 @@ pub(crate) fn prepare(
             crop[(y * cw + x) * RGBA..][..RGBA].copy_from_slice(&pixels[src..src + RGBA]);
         }
     }
-    let resized =
-        inference_vision::pil_resize_rgba_lanczos(&crop, (cw, ch), (IMAGE_SIZE, IMAGE_SIZE));
+    let resized = inference_vision::pil_resize_rgba(
+        &crop,
+        (cw, ch),
+        (IMAGE_SIZE, IMAGE_SIZE),
+        inference_vision::PilFilter::Lanczos,
+    );
     // PIL's paste through the alpha onto black: its BLEND rounding of src * a / 255
     Ok(resized
         .as_chunks::<RGBA>()

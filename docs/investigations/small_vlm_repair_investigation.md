@@ -374,3 +374,33 @@ The references disagree in two places:
   move; the least visible one, a bilinear position embedding, moves 0.84.
 
 **Implication**: no fault on the GPU. All 440 tests of the families that share this code pass with `cuda`.
+
+## Run 20 - 2026-12-24 17:41
+
+**Question**: the other models that resized with the `image` crate's `CatmullRom`: what do their processors do?
+
+**Command**: read the published processors; `scripts/resize_pixels_reference.py` prints the pixels they make of one
+picture; `small_vlm_tiny_reference.py --only kimi_k3` with images past its limits; then the tests with the new resize and
+with the old one put back.
+
+**Finding**:
+
+| Model | its processor's resize |
+|---|---|
+| Kimi K3 | Pillow bicubic; with transparency, colors weighed by it |
+| MiniCPM-o | Pillow bicubic |
+| DeepSeek V4 | Pillow, its default for RGB (bicubic) |
+| GLM-4V, GLM-5 Next | Torchvision bicubic, or Pillow in their second processor |
+| MiniMax M3 | Torchvision bicubic |
+| Inkling 2 | none published: the engine's own limit on huge images |
+
+- Transformers hands Torchvision 8-bit tensors, and its 8-bit antialiased path is within two levels of Pillow's, on under 1%
+  of the values. On float tensors it is another function: up to 22 levels away, on a fifth of them.
+- So all seven take Pillow's bicubic. The pixels are then those of each processor, MiniMax M3's Torchvision ones too.
+- With the old resize every new test fails: colors a level or two off, and Kimi K3's resized image off by 0.19 in
+  log-probabilities (GLM-5V's by 0.09 with today's images).
+
+**Implication**: one function for all. The tests of these models pass (36 with `cuda`, 31 without). Still on
+`CatmullRom`, not checked: `qwen_vl_inputs.rs` (when the config names no filter), `llava_tiling.rs`, PaddleOCR-VL and the
+`resample: 3` of `preprocessor_config.rs`. DeepSeek V4's padding is `ImageOps.pad`, which may round the picture's side or
+offset a pixel away from ours.

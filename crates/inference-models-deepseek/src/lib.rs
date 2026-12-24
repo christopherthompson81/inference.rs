@@ -43,6 +43,8 @@ pub mod minicpm3;
 pub mod mistral4;
 mod moonvit_inputs;
 pub mod prompts;
+#[cfg(test)]
+mod resize_tests;
 pub mod sarvam_mla;
 pub mod youtu_vl;
 

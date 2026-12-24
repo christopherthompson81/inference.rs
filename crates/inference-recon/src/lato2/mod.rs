@@ -156,8 +156,12 @@ pub fn condition_image(image: &Rgba) -> Result<Vec<u8>> {
             crop[(y * w + x) * RGBA..][..RGBA].copy_from_slice(&image.pixels[src..src + RGBA]);
         }
     }
-    let resized =
-        inference_vision::pil_resize_rgba_lanczos(&crop, (w, h), (IMAGE_SIZE, IMAGE_SIZE));
+    let resized = inference_vision::pil_resize_rgba(
+        &crop,
+        (w, h),
+        (IMAGE_SIZE, IMAGE_SIZE),
+        inference_vision::PilFilter::Lanczos,
+    );
     Ok(resized
         .as_chunks::<RGBA>()
         .0
