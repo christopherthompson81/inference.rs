@@ -473,6 +473,7 @@ mod tests {
     inference_tensor::gpu_cases!(
         cuda_cases,
         [
+            fused_decode_adds_the_experts_in_one_order,
             grouped_prefill_activation_without_glu_kernel_matches_gather,
             grouped_prefill_matching_gate_up_matches_gather,
             grouped_prefill_mixed_gate_up_types_matches_gather,
@@ -483,6 +484,7 @@ mod tests {
             quantized_grouped_prefill_lora_f32_matches_gather_pipeline,
             ungated_grouped_prefill_matches_gather,
             ungated_indexed_decode_matches_gather,
+            mixed_gate_up_types_decode_matches_gather,
             unfused_activation_indexed_decode_matches_gather
         ]
     );
@@ -956,6 +958,100 @@ mod tests {
             )?;
         }
         Ok(())
+    }
+
+    // the fused decode against the gather path, and against itself: a sum in the order the experts finish moves by a bit
+    fn fused_decode_adds_the_experts_in_one_order() -> Result<()> {
+        const EXPERTS: usize = 12;
+        const TOKENS: usize = 16;
+        const REPEATS: usize = 32;
+        let device = Device::new_cuda(0)?;
+        let (hidden, inter) = (PREFILL_HIDDEN, PREFILL_INTERMEDIATE);
+        let project = |rows, cols, phase, dtype| {
+            let weight = (tensor((EXPERTS, rows, cols), phase)? * 4.0)?;
+            quant_method_as(weight, dtype, &device)
+        };
+        let xs = (tensor((1, TOKENS, hidden), 3.1)? * 4.0)?
+            .to_dtype(DType::BF16)?
+            .to_device(&device)?;
+        let xs_flat = xs.reshape((TOKENS, hidden))?;
+        for (dtype, topk) in [
+            (GgmlDType::Q4_0, 3),
+            (GgmlDType::Q4K, 8),
+            (GgmlDType::Q8_0, 11),
+        ] {
+            let fast = FastExpertsWeights {
+                fused_gate_proj: project(inter, hidden, 0.1, dtype)?,
+                fused_up_proj: project(inter, hidden, 0.7, dtype)?,
+                fused_down_proj: project(hidden, inter, 1.3, dtype)?,
+                sharded: false,
+            };
+            let routes =
+                (0..TOKENS).flat_map(|token| (0..topk).map(move |k| (token + k) % EXPERTS));
+            let topk_ids = routes
+                .map(|expert| u32::try_from(expert).expect("expert index is bounded"))
+                .collect::<Vec<_>>();
+            let topk_weights = (tensor((TOKENS, topk), 0.3)? * 5.0)?.to_device(&device)?;
+            let topk_ids = Tensor::from_vec(topk_ids, (TOKENS, topk), &device)?;
+            let forward = MoEForward {
+                xs: &xs,
+                xs_flat: &xs_flat,
+                topk_weights: &topk_weights,
+                topk_ids: &topk_ids,
+                original_dtype: DType::F32,
+                shape: MoEForwardShape {
+                    batch_size: 1,
+                    seq_len: TOKENS,
+                    hidden_dim: hidden,
+                    num_tokens: TOKENS,
+                    phase: MoEForwardPhase::Decode,
+                },
+                lora: None,
+            };
+            let config = MoEForwardConfig {
+                num_experts: EXPERTS,
+                num_experts_per_tok: topk,
+                act: Activation::Silu,
+            };
+            let run = || {
+                let out = fast.forward_decode(&forward, config)?;
+                Ok::<_, inference_tensor::Error>(out.expect("these types take the fused decode"))
+            };
+            let first = run()?;
+            let label = format!("fused decode {dtype:?} top {topk}");
+            assert_close(&first, &fast.forward_gather(&forward, config)?, &label)?;
+            let first = first.flatten_all()?.to_vec1::<f32>()?;
+            for repeat in 0..REPEATS {
+                let again = run()?.flatten_all()?.to_vec1::<f32>()?;
+                assert!(again == first, "{label}: repeat {repeat} differs");
+            }
+        }
+        Ok(())
+    }
+
+    // the fused decode reads the gate and up as one type, so a mix decodes elsewhere
+    fn mixed_gate_up_types_decode_matches_gather() -> Result<()> {
+        const DECODE_TOKENS: usize = 3;
+        let device = Device::new_cuda(0)?;
+        let (hidden, inter) = (PREFILL_HIDDEN, PREFILL_INTERMEDIATE);
+        let fast = FastExpertsWeights {
+            fused_gate_proj: prefill_projection(inter, hidden, 0.1, GgmlDType::Q4K, &device)?,
+            fused_up_proj: prefill_projection(inter, hidden, 0.7, GgmlDType::Q6K, &device)?,
+            fused_down_proj: prefill_projection(hidden, inter, 1.3, GgmlDType::Q6K, &device)?,
+            sharded: false,
+        };
+        let case = PrefillCase::with_tokens(&device, DECODE_TOKENS)?;
+        let mut forward = case.forward();
+        forward.shape.phase = MoEForwardPhase::Decode;
+        let config = PrefillCase::config(Activation::Silu);
+        let actual = fast
+            .forward_cuda(&forward, config)?
+            .expect("mixed types decode on the GPU");
+        assert_close(
+            &actual,
+            &fast.forward_gather(&forward, config)?,
+            "mixed gate and up decode",
+        )
     }
 
     // an activation the matvec does not fuse (Inkling 2's softcapped SwiGLU) through the indexed decode, its gate and up
@@ -1909,6 +2005,10 @@ impl FastExpertsWeights {
             Some(qt) => qt,
             None => return Ok(None),
         };
+
+        if gate_qt.dtype() != up_qt.dtype() {
+            return Ok(None);
+        }
 
         // Get topk_ids as contiguous u32 CudaSlice
         let topk_ids_flat = forward.topk_ids.flatten_all()?.contiguous()?;
