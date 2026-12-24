@@ -103,8 +103,8 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `BailingMoeForCausalLM` | Ling 1.x | <details><summary><code>inclusionAI/Ling-lite-1.5</code></summary><code>inference run -m inclusionAI/Ling-lite-1.5</code></details> |
 | `BailingMoeV2ForCausalLM` | Ling 2.0 | <details><summary><code>inclusionAI/Ling-mini-2.0</code></summary><code>inference run -m inclusionAI/Ling-mini-2.0</code></details> |
 | `SarvamMoEForCausalLM` | Sarvam MoE | <details><summary><code>sarvamai/sarvam-30b</code></summary><code>inference run -m sarvamai/sarvam-30b</code></details> |
-| `Step3p5ForCausalLM` | Step-3.5-Flash | <details><summary><code>stepfun-ai/Step-3.5-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.5-Flash</code></details> |
 | `SarvamMLAForCausalLM` | Sarvam MLA | <details><summary><code>sarvamai/sarvam-105b</code></summary><code>inference run -m sarvamai/sarvam-105b</code></details> |
+| `Step3p5ForCausalLM` | Step-3.5-Flash | <details><summary><code>stepfun-ai/Step-3.5-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.5-Flash</code></details> |
 | `InternLM2ForCausalLM` | InternLM 2, InternLM 2.5 | <details><summary><code>internlm/internlm2_5-7b-chat</code></summary><code>inference run -m internlm/internlm2_5-7b-chat</code></details> |
 | `InternLM3ForCausalLM` | InternLM 3 | <details><summary><code>internlm/internlm3-8b-instruct</code></summary><code>inference run -m internlm/internlm3-8b-instruct</code></details> |
 | `LLaDAModelLM` | LLaDA | <details><summary><code>GSAI-ML/LLaDA-8B-Instruct</code></summary><code>inference run -m GSAI-ML/LLaDA-8B-Instruct</code></details> |
