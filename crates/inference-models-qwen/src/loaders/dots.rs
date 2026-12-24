@@ -7,6 +7,30 @@ pub struct Dots1Loader;
 /// `MultimodalLoader` for dots.ocr (`DotsOCRForCausalLM`).
 pub struct DotsOcrLoader;
 
+const EXPERT_REGEXES: [&str; 2] = [
+    r"layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|bias)$",
+    r"layers\.(\d+)\.mlp\.experts\.(gate_up_proj|gate_proj|up_proj|down_proj)(\.weight)?$",
+];
+const LAYER_REGEXES: [&str; 3] = [
+    r"lm_head\.(weight|bias)$",
+    r"layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.(weight|bias)$",
+    r"layers\.(\d+)\.mlp\.(shared_experts\.)?(gate_proj|up_proj|down_proj)\.(weight|bias)$",
+];
+
+fn shape(cfg: &Dots1Config, intermediate_size: usize) -> DecoderLayerShape {
+    DecoderLayerShape {
+        hidden_size: cfg.hidden_size,
+        num_attention_heads: cfg.num_attention_heads,
+        num_key_value_heads: cfg.num_kv_heads(),
+        head_dim: cfg.head_dim(),
+        qkv_bias: cfg.attention_bias,
+        o_bias: cfg.attention_bias,
+        qk_norm: true,
+        norms: 2,
+        mlp: MlpShape::Gated { intermediate_size },
+    }
+}
+
 impl NormalModelLoader for Dots1Loader {
     fn load(
         &self,
@@ -17,15 +41,12 @@ impl NormalModelLoader for Dots1Loader {
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = Dots1Config::from_json(config)?;
         Ok(Box::new(Dots1Model::new(
-            &cfg,
+            &cfg.decoder_spec()?,
             vb,
+            self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
             attention_mechanism,
         )?))
-    }
-
-    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
-        Ok(false)
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
@@ -42,17 +63,21 @@ impl IsqModelLoader for Dots1Loader {
     }
 
     fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
-        isq_regexes(&[
-            r"lm_head\.(weight|bias)$",
-            r"layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight$",
-            r"layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$",
-            r"layers\.(\d+)\.mlp\.shared_experts\.(gate_proj|up_proj|down_proj)\.weight$",
-            r"layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$",
-        ])
+        let mut regexes = LAYER_REGEXES.to_vec();
+        regexes.extend(EXPERT_REGEXES);
+        isq_regexes(&regexes)
     }
 
     fn immediate_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
         self.isq_layer_regexes(config)
+    }
+
+    fn immediate_isq_predicates_moqe(&self, config: &str) -> Result<Vec<Regex>> {
+        self.isq_layer_regexes_moqe(config)
+    }
+
+    fn isq_layer_regexes_moqe(&self, _config: &str) -> Result<Vec<Regex>> {
+        isq_regexes(&EXPERT_REGEXES)
     }
 }
 
@@ -86,38 +111,27 @@ impl DeviceMappedModelLoader for Dots1Loader {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = Dots1Config::from_json(config)?;
-        let head_dim = cfg.head_dim();
-        let q = cfg.num_attention_heads * head_dim;
-        let kv = cfg.num_kv_heads() * head_dim;
-        let attn = cfg.hidden_size * (q + 2 * kv) + q * cfg.hidden_size;
-        let mut sizes = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            let mlp = if cfg.is_moe_layer(i) {
-                (cfg.n_routed_experts + cfg.n_shared_experts)
-                    * 3
-                    * cfg.hidden_size
-                    * cfg.expert_intermediate_size()
-            } else {
-                3 * cfg.hidden_size * cfg.intermediate_size
-            };
-            sizes.push((attn + mlp) / weight_pack_factor * dtype.size_in_bytes());
-        }
-        Ok(sizes)
+        let bytes = |intermediate_size: usize| {
+            shape(&cfg, intermediate_size).elems(weight_pack_factor) * dtype.size_in_bytes()
+        };
+        let experts = (cfg.n_routed_experts + cfg.n_shared_experts) * cfg.moe_intermediate_size;
+        // the router and its selection bias stay in f32
+        let router = cfg.n_routed_experts * (cfg.hidden_size + 1) * DType::F32.size_in_bytes();
+        Ok((0..cfg.num_hidden_layers)
+            .map(|layer| match layer < cfg.first_k_dense_replace {
+                true => bytes(cfg.intermediate_size),
+                false => bytes(experts) + router,
+            })
+            .collect())
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg = Dots1Config::from_json(config)?;
-        Ok(Box::new(ModelConfigMetadata {
-            max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
-            hidden_size: cfg.hidden_size,
-            num_kv_heads: cfg.num_kv_heads(),
-            num_attn_heads: cfg.num_attention_heads,
-            sliding_window: None,
-            k_head_dim: cfg.head_dim(),
-            v_head_dim: cfg.head_dim(),
-            kv_cache_layout: inference_nn::paged_attention::KvCacheLayout::Standard,
-        }))
+        Ok(Box::new(shape(&cfg, 0).windowed_model_config(
+            cfg.num_hidden_layers,
+            cfg.max_position_embeddings,
+            vec![None; cfg.num_hidden_layers],
+        )))
     }
 }
 
