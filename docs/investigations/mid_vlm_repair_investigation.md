@@ -232,3 +232,58 @@ reference is f32 on the CPU; ours is f32 on CUDA, whose attention kernel rounds 
 
 **Implication**: MiniCPM-V goes on the supported list. The 35B mixture of experts of 4.7 was not run; its text model is
 Qwen3.5 MoE's.
+
+## Run 12 - 2026-12-24 00:56
+
+**Question**: does dots.ocr answer as its published code does, on a tiny checkpoint?
+
+**Commands**: `scripts/small_vlm_tiny_reference.py --only dots_ocr` with the repository's own code and Transformers 4.57.6;
+then `dots_ocr_answers_as_published` on the CPU and CUDA, paged and not, from safetensors and a GGUF pair.
+
+**Findings**, what was wrong here:
+- The processor was the text-only one.
+- No published file would load: the tensor names and the config's keys were made up, and biases were expected where there
+  are none.
+- The tower had no rotary positions, no norm on the patches and none after its layers.
+- Patches were not taken in the order of the merger's blocks, and the merger used the tanh approximation of GELU.
+- Paged attention and GGUF were not wired up.
+
+How far each mistake moves a logit, of at most 8.39: images before the text 12.431; adjacent rotary pairs in the text
+13.599; no rotary in the tower 2.873; rows read as columns 2.784; positions row by row 2.015; no norm on the patches
+10.571; no norm before the merger 2.4; gate and up projections swapped 11.259; SigLIP's normalization 2.358; a bilinear
+resize 2.16.
+
+The first fixture was off by 0.136 on CUDA in one chat, again the 16-bit attention over a sharp random tower; with 0.4 of
+its queries and keys everything is within 0.06.
+
+The published template leaves out the `<|user|>` markers when a message's content is a list. The engine follows it.
+
+## Run 13 - 2026-12-24 01:00
+
+**Question**: the merger dots.ocr shares with Qwen2-VL used tanh GELU, and its tower rounded rotary angles to bf16. Are the
+others wrong too?
+
+**Command**: `a_half_precision_tower_keeps_far_columns_apart` and `the_merger_takes_the_exact_gelu` with and without the fix.
+
+**Findings**: yes. Transformers uses `nn.GELU()` in the merger of Qwen2-VL and Qwen2.5-VL. Their towers rounded the angles
+before the sine and cosine: past position 256 bf16 cannot tell two neighbours apart, and features of a wide image moved
+by 0.52 of at most 13.6. Both are fixed at the source. The change reaches Qwen2-VL, Qwen2.5-VL and EXAONE 4.5, and the
+merger also Sarashina2-Vision and Youtu-VL. Their own tests still pass.
+
+## Run 14 - 2026-12-24 01:14
+
+**Question**: does the published dots.ocr answer as its own code does?
+
+**Commands**: `scripts/small_vlm_parity.py dots_ocr ... --question "Extract the text content from this image."`, the
+reference in f32 on the CPU, ours in bf16 on CUDA, from safetensors and from a bf16 GGUF pair.
+
+**Findings**:
+- The first run failed on every image, with an error in the chat template. The repository publishes two: one in
+  `tokenizer_config.json` for text alone, one in `chat_template.json` for images. The engine took the first. Transformers
+  and llama.cpp take the second. This was wrong for any model with a processor; it is fixed where the template is read,
+  and the tiny checkpoint now publishes both.
+- Prompts are the same length: 9 / 357 / 1182 / 127 / 72 / 1543 tokens.
+- The page is read the same for all 48 tokens, alone, after another image and beside other requests.
+- Photos have no text, and both answer with nothing. Their first step's log-probabilities are within 0.251.
+- The chat without an image parts at token 15, a near tie.
+- The largest log-probability difference is 0.253 from safetensors, 0.304 from the GGUF pair.

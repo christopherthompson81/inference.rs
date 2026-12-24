@@ -20,6 +20,7 @@ use inference_models_phi::phi4_vision::{
     Phi4VisionConfig, inputs_processor::Phi4VisionImagePrompt,
 };
 use inference_models_qwen::{
+    dots::ocr::{DotsOcrConfig, inputs_processor::DotsOcrImagePrompt},
     internvl::{InternVlConfig, inputs_processor::InternVlImagePrompt},
     lighton_ocr::{LightOnOcrConfig, inputs_processor::LightOnOcrImagePrompt},
     minicpm_v::{MiniCpmVConfig, inputs_processor::MiniCpmVImagePrompt},
@@ -436,4 +437,11 @@ async fn minicpm_ocr_answers_as_transformers() -> anyhow::Result<()> {
     let name = "minicpm_ocr";
     let config = MiniCpmVConfig::from_json(&config(name)?)?;
     answers_as_published(name, &MiniCpmVImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn dots_ocr_answers_as_published() -> anyhow::Result<()> {
+    let name = "dots_ocr";
+    let config = DotsOcrConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &DotsOcrImagePrompt::new(&config)).await
 }

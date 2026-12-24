@@ -2145,6 +2145,148 @@ class MiniCpmOcr(MiniCpmV46):
             lambda kept: lambda *args, **kwargs: kept(*args, **kwargs | {"downsample_mode": "16x"}))}
 
 
+class DotsOcr(SmallVlm):
+    """Its published code needs Transformers 4.51 or a later 4."""
+
+    # replaced in this order
+    SPECIALS = {"<|pad|>": "<|assistant|>", "<|begin|>": "<|endofuser|>", "<|end|>": "<|endofassistant|>",
+                "[gMASK]": "<|img|>", "<|observation|>": "<|imgpad|>"}
+    ADDED = ["<|endofimg|>", "<|system|>", "<|endofsystem|>"]
+    GGUF_PRE = "qwen2"
+    WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH = 32, 2, 3, 48, 14
+    MIN_PIXELS, MAX_PIXELS = 3136, 40000
+    # the tokenizer has one of its own, which takes no images
+    TEXT_TEMPLATE = """\
+{%- for m in messages %}
+    {%- if m.role == 'system' %}
+        {{- '<|system|>' + m.content + '<|endofsystem|>\\n' }}
+    {%- elif m.role == 'user' %}
+        {{- '<|user|>' + m.content + '<|endofuser|>' }}
+    {%- elif m.role == 'assistant' %}
+        {{- '<|assistant|>' + m.content }}
+        {%- if not loop.last %}
+            {{- '<|endofassistant|>' }}
+        {%- endif %}
+    {%- endif %}
+{%- endfor %}
+{%- if messages[-1].role != 'assistant' %}
+    {{- '<|assistant|>' }}
+{%- endif %}"""
+    # list content leaves out the user's markers, as published
+    TEMPLATE = (
+        "{% set image_count = namespace(value=0) %}{%- for m in messages %}{%- if m.role == 'system' %}"
+        "{{- '<|system|>' + m.content + '<|endofsystem|>\n' }}{%- elif m.role == 'user' %}{% if m.content is string %}"
+        "{{- '<|user|>' + m.content + '<|endofuser|>' }}{% else %} {% for content in m.content %}"
+        "{% if content['type'] == 'image' or 'image' in content or 'image_url' in content %}"
+        "{% set image_count.value = image_count.value + 1 %}{% if add_vision_id %}Picture {{ image_count.value }}: "
+        "{% endif %}<|img|><|imgpad|><|endofimg|>{% elif 'text' in content %}{{ content['text'] }}{% endif %}"
+        "{% endfor %}{%- endif %}{%- elif m.role == 'assistant' %}{{- '<|assistant|>' + m.content }}"
+        "{%- if not loop.last %}{{- '<|endofassistant|>' }}{%- endif %}{%- endif %}{%- endfor %}"
+        "{%- if messages[-1].role != 'assistant' %}{{- '<|assistant|>' }}{%- endif %}"
+    )
+
+    def config(self):
+        return {
+            "architectures": ["DotsOCRForCausalLM"], "model_type": "dots_ocr", "attention_bias": True,
+            "attention_dropout": 0.0, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02,
+            "intermediate_size": FF, "max_position_embeddings": 131072, "max_window_layers": LAYERS,
+            "num_attention_heads": HEADS, "num_hidden_layers": LAYERS, "num_key_value_heads": KV_HEADS,
+            "rms_norm_eps": 1e-06, "rope_scaling": None, "rope_theta": 1000000, "sliding_window": 131072,
+            "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True, "use_sliding_window": False,
+            "vocab_size": VOCAB, "image_token_id": self.token("<|imgpad|>"), "video_token_id": 0,
+            "vision_config": {
+                "embed_dim": self.WIDTH, "hidden_size": HIDDEN, "intermediate_size": self.TOWER_FF,
+                "num_hidden_layers": self.TOWER_LAYERS, "num_attention_heads": self.TOWER_HEADS, "num_channels": 3,
+                "patch_size": self.PATCH, "post_norm": True, "rms_norm_eps": 1e-05, "spatial_merge_size": 2,
+                "temporal_patch_size": 1, "use_bias": False, "attn_implementation": "flash_attention_2",
+                "init_merger_std": 0.02, "initializer_range": 0.02, "is_causal": False,
+            },
+        }
+
+    def weights(self):
+        width, merged, tower = self.WIDTH, 4 * self.WIDTH, "vision_tower"
+        t = decoder_weights("model") | {"lm_head.weight": rand(VOCAB, HIDDEN, std=0.3)}
+        # an image token in an answer would have no image
+        t["lm_head.weight"][self.token("<|imgpad|>")] = 0
+        for layer in range(LAYERS):
+            for name, heads in {"q": HEADS, "k": KV_HEADS, "v": KV_HEADS}.items():
+                t[f"model.layers.{layer}.self_attn.{name}_proj.bias"] = rand(heads * HEAD_DIM, std=0.1)
+        patchifier = f"{tower}.patch_embed.patchifier"
+        t |= {f"{patchifier}.proj.weight": rand(width, 3, self.PATCH, self.PATCH, std=0.1),
+              f"{patchifier}.proj.bias": rand(width, std=0.1), f"{patchifier}.norm.weight": norm(width),
+              f"{tower}.post_trunk_norm.weight": norm(width)}
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.blocks.{layer}"
+            shapes = {"attn.qkv": (3 * width, width), "attn.proj": (width, width), "mlp.fc1": (self.TOWER_FF, width),
+                      "mlp.fc2": (width, self.TOWER_FF), "mlp.fc3": (self.TOWER_FF, width)}
+            t |= {f"{p}.{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+            t |= {f"{p}.norm{i}.weight": norm(width) for i in (1, 2)}
+            # attention any sharper amplifies the 16-bit rounding of the CUDA kernel
+            t[f"{p}.attn.qkv.weight"][:2 * width] *= 0.4
+        return t | layer_norm(f"{tower}.merger.ln_q", width) \
+            | linear_weights(f"{tower}.merger.mlp.0", merged, merged, std=0.2) \
+            | linear_weights(f"{tower}.merger.mlp.2", HIDDEN, merged, std=0.2)
+
+    def write_processor(self):
+        (self.out / "preprocessor_config.json").write_text(json.dumps({
+            "min_pixels": self.MIN_PIXELS, "max_pixels": self.MAX_PIXELS, "patch_size": self.PATCH,
+            "temporal_patch_size": 1, "merge_size": 2, "image_mean": CLIP_MEAN, "image_std": CLIP_STD,
+            "image_processor_type": "Qwen2VLImageProcessor", "processor_class": "DotsVLProcessor"}, indent=1) + "\n")
+        (self.out / "chat_template.json").write_text(json.dumps({"chat_template": self.TEMPLATE}) + "\n")
+        (self.out / "generation_config.json").write_text(json.dumps(
+            {"eos_token_id": [self.token("<|endoftext|>"), self.token("<|endofassistant|>")]}) + "\n")
+        self.edit_tokenizer_config(add_bos_token=False, bos_token=None, eos_token="<|endoftext|>", chat_template=self.TEXT_TEMPLATE,
+                                   pad_token="<|endoftext|>", tokenizer_class="Qwen2Tokenizer")
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer, Qwen2VLImageProcessor, Qwen2VLVideoProcessor
+
+        self.vision = published("published_dots", self.remote, "modeling_dots_vision")
+        configuration, modeling = (published("published_dots", self.remote, name)
+                                   for name in ["configuration_dots", "modeling_dots_ocr"])
+        self.load_model(modeling.DotsOCRForCausalLM, dtype, device, **kwargs)
+        # the published code always runs its tower in bf16
+        tower = self.model.vision_tower
+        run = tower.forward
+        tower.forward = lambda pixels, grid: run(pixels.to(tower.dtype), grid, bf16=False)
+        self.image_token = self.model.config.image_token_id
+        settings = {k: v for k, v in self.read("preprocessor_config.json").items()
+                    if k not in ("auto_map", "image_processor_type", "processor_class")}
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        self.processor = configuration.DotsVLProcessor.__mro__[1](
+            Qwen2VLImageProcessor(**settings), self.tokenizer, Qwen2VLVideoProcessor(),
+            chat_template=self.read("chat_template.json")["chat_template"])
+        self.processor.image_token, self.processor.image_token_id = "<|imgpad|>", self.image_token
+
+    def pixels(self, image):
+        return self.processor.image_processor([image], return_tensors="pt")["pixel_values"]
+
+    def model_mistakes(self):
+        from transformers.models.qwen2 import modeling_qwen2
+
+        images, tower = self.processor.image_processor, self.model.vision_tower
+        columns_first = lambda angles: lambda grid: angles(grid).unflatten(-1, (2, -1)).flip(-2).flatten(-2)
+        silu = torch.nn.functional.silu
+        swapped = lambda _: lambda block, x: block.fc2(silu(block.fc3(x)) * block.fc1(x))
+        rows = lambda angles: lambda grid: torch.cat([
+            torch.cat([tower.rotary_pos_emb(max(h, w))[torch.arange(h).repeat_interleave(w)],
+                       tower.rotary_pos_emb(max(h, w))[torch.arange(w).repeat(h)]], -1) for _, h, w in grid.tolist()])
+        return {
+            "adjacent rotary pairs in the text": lambda: patched(modeling_qwen2, "apply_rotary_pos_emb",
+                                                                 lambda _: interleaved_rotary),
+            "no rotary in the tower": lambda: patched(tower, "rot_pos_emb",
+                                                      lambda angles: lambda grid: 0 * angles(grid)),
+            "rows read as columns": lambda: patched(tower, "rot_pos_emb", columns_first),
+            "positions row by row, not by merged token": lambda: patched(tower, "rot_pos_emb", rows),
+            "no norm on the patches": lambda: patched(tower.patch_embed.patchifier, "norm",
+                                                      lambda _: torch.nn.Identity()),
+            "no norm before the merger": lambda: patched(tower, "post_trunk_norm", lambda _: torch.nn.Identity()),
+            "the gate and up projections swapped": lambda: patched(self.vision.DotsSwiGLUFFN, "forward", swapped),
+            "SigLIP's normalization": lambda: patched(images, "image_std", lambda _: [0.5] * 3),
+            "a bilinear resize": lambda: patched(images, "resample", lambda _: Image.Resampling.BILINEAR),
+        }
+
+
 MODELS = {"lighton_ocr": LightOnOcr, "janus_pro": JanusPro, "internvl_hf": InternVlHf,
           "minicpmv4_6": MiniCpmV46, "minicpmv4_7": MiniCpmV47}
 # later releases of Transformers have it
@@ -2152,7 +2294,7 @@ LATER_MODELS = {"minicpm_ocr": MiniCpmOcr}
 # their published code is not in Transformers
 REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl, "sensenova_u1": SenseNovaU1,
                  "cogvlm": CogVlm, "cogvlm2": CogVlm2, "internvl": InternVl, "phi4_vision": Phi4Vision,
-                 "internvl_internlm2": InternVlInternLm2}
+                 "internvl_internlm2": InternVlInternLm2, "dots_ocr": DotsOcr}
 
 
 def answered(vlm, images):

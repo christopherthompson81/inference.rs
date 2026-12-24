@@ -1,13 +1,11 @@
 use super::*;
 
-use crate::dots::ocr::{DotsOcrConfig, DotsOcrModel};
+use crate::dots::ocr::{self, DotsOcrConfig, LM_HEAD, TEXT, inputs_processor::MAX_PIXELS};
 use crate::dots::{Dots1Config, Dots1Model};
 
 pub struct Dots1Loader;
+/// `MultimodalLoader` for dots.ocr (`DotsOCRForCausalLM`).
 pub struct DotsOcrLoader;
-pub struct DotsOcrPrefixer;
-
-impl MultimodalPromptPrefixer for DotsOcrPrefixer {}
 
 impl NormalModelLoader for Dots1Loader {
     fn load(
@@ -123,187 +121,54 @@ impl DeviceMappedModelLoader for Dots1Loader {
     }
 }
 
-impl MultimodalModelLoader for DotsOcrLoader {
-    fn load(
-        &self,
-        config: &str,
-        vb: ShardedVarBuilder,
-        normal_loading_metadata: NormalLoadingMetadata,
-        attention_mechanism: AttentionImplementation,
-    ) -> Result<Box<dyn MultimodalModel + Send + Sync>> {
+impl ImageTextLoader for DotsOcrLoader {
+    fn layout(&self, config: &str) -> Result<ImageTextLayout> {
         let cfg = DotsOcrConfig::from_json(config)?;
-        Ok(Box::new(DotsOcrModel::new(
-            &cfg,
-            vb,
-            self.is_gptx_for(config, &normal_loading_metadata)?,
-            normal_loading_metadata,
-            attention_mechanism,
-        )?))
-    }
-
-    fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
-        Ok(Box::new(DotsOcrConfig::from_json(config)?))
-    }
-
-    fn supports_paged_attention(&self, _config: &str) -> bool {
-        false
-    }
-
-    fn supports_encoder_cache(&self, _config: &str) -> bool {
-        true
-    }
-
-    fn supports_prefix_cacher(&self, _config: &str) -> bool {
-        true
-    }
-
-    fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
-        Arc::new(DotsOcrPrefixer)
-    }
-
-    fn modalities(&self, _config: &str) -> Result<Modalities> {
-        Ok(Modalities {
-            input: vec![SupportedModality::Text, SupportedModality::Vision],
-            output: vec![SupportedModality::Text],
-        })
-    }
-}
-
-impl IsqModelLoader for DotsOcrLoader {
-    fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
-        isq_regexes(&[
-            r"^model\.embed_tokens\.weight$",
-            r"^lm_head\.(weight|bias)$",
-        ])
-    }
-
-    fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
-        isq_regexes(&[
-            r"lm_head\.(weight|bias)$",
-            r"layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.(weight|bias)$",
-            r"layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.(weight|bias)$",
-        ])
-    }
-
-    fn immediate_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
-        self.isq_layer_regexes(config)
-    }
-}
-
-impl DeviceMappedModelLoader for DotsOcrLoader {
-    fn mapped_max_act_size_elems(
-        &self,
-        config: &str,
-        params: &AutoDeviceMapParams,
-    ) -> Result<usize> {
-        let AutoDeviceMapParams::Multimodal {
-            max_seq_len,
-            max_batch_size,
-            ..
-        } = params
-        else {
-            anyhow::bail!("Expected multimodal AutoDeviceMapParams for this model!")
-        };
-        let cfg = DotsOcrConfig::from_json(config)?;
-        let seq = *max_seq_len.min(&ATTENTION_CHUNK_SIZE);
-        Ok(max_batch_size * cfg.text_config.num_attention_heads * seq * seq)
-    }
-
-    fn non_mapped_max_act_size_elems(
-        &self,
-        _config: &str,
-        params: &AutoDeviceMapParams,
-    ) -> Result<usize> {
-        let AutoDeviceMapParams::Multimodal {
-            max_batch_size,
-            max_image_shape,
-            max_num_images,
-            ..
-        } = params
-        else {
-            anyhow::bail!("Expected multimodal AutoDeviceMapParams for this model!")
-        };
-        Ok(max_batch_size * max_num_images * max_image_shape.0 * max_image_shape.1)
-    }
-
-    fn non_mapped_size_in_bytes(
-        &self,
-        config: &str,
-        dtype: DType,
-        weight_pack_factor: inference_quant::PackFactor,
-        quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
-        _matformer_config: Option<&MatformerSliceConfig>,
-    ) -> Result<usize> {
-        let cfg = DotsOcrConfig::from_json(config)?;
-        let text = &cfg.text_config;
-        let text_bytes = standard_non_mapped_size_in_bytes(
-            LanguageModelEnds {
+        let (text, vision) = (&cfg.text_config, &cfg.vision_config);
+        Ok(ImageTextLayout {
+            text: TEXT,
+            lm_head: LM_HEAD,
+            layer: Box::new(DecoderLayerShape {
                 hidden_size: text.hidden_size,
-                vocab_size: text.vocab_size,
-                tie_word_embeddings: text.tie_word_embeddings,
-            },
-            quantization,
-            dtype,
-            weight_pack_factor,
-        )?;
-        let v = &cfg.vision_config;
-        let vision_elems = v.num_hidden_layers
-            * (4 * v.hidden_size * v.hidden_size + 3 * v.hidden_size * v.intermediate_size);
-        Ok(text_bytes + vision_elems * dtype.size_in_bytes())
-    }
-
-    fn layer_sizes_in_bytes(
-        &self,
-        config: &str,
-        dtype: DType,
-        weight_pack_factor: inference_quant::PackFactor,
-        _matformer_config: Option<&MatformerSliceConfig>,
-    ) -> Result<Vec<usize>> {
-        let cfg = DotsOcrConfig::from_json(config)?;
-        let t = &cfg.text_config;
-        Ok(DecoderLayerShape {
-            hidden_size: t.hidden_size,
-            num_attention_heads: t.num_attention_heads,
-            num_key_value_heads: t.num_key_value_heads,
-            head_dim: t.hidden_size / t.num_attention_heads,
-            qkv_bias: true,
-            o_bias: false,
-            qk_norm: false,
-            norms: 2,
-            mlp: MlpShape::Gated {
-                intermediate_size: t.intermediate_size,
-            },
-        }
-        .layer_sizes_in_bytes(t.num_hidden_layers, dtype, weight_pack_factor))
-    }
-
-    fn num_layers(&self, config: &str) -> Result<usize> {
-        Ok(DotsOcrConfig::from_json(config)?
-            .text_config
-            .num_hidden_layers)
-    }
-
-    fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
-        let t = &DotsOcrConfig::from_json(config)?.text_config;
-        Ok(Box::new(
-            DecoderLayerShape {
-                hidden_size: t.hidden_size,
-                num_attention_heads: t.num_attention_heads,
-                num_key_value_heads: t.num_key_value_heads,
-                head_dim: t.hidden_size / t.num_attention_heads,
+                num_attention_heads: text.num_attention_heads,
+                num_key_value_heads: text.num_key_value_heads,
+                head_dim: text.hidden_size / text.num_attention_heads,
                 qkv_bias: true,
                 o_bias: false,
                 qk_norm: false,
                 norms: 2,
                 mlp: MlpShape::Gated {
-                    intermediate_size: t.intermediate_size,
+                    intermediate_size: text.intermediate_size,
                 },
-            }
-            .model_config(t.num_hidden_layers, t.max_position_embeddings, None),
-        ))
+            }),
+            num_layers: text.num_hidden_layers,
+            vocab_size: text.vocab_size,
+            max_position_embeddings: text.max_position_embeddings,
+            tie_word_embeddings: text.tie_word_embeddings,
+            tower_elems: vision.weight_elems(),
+            // the feed-forward's gate and up projections outgrow the rest
+            tower_act_elems: 2 * MAX_PIXELS / vision.patch_size.pow(2) * vision.intermediate_size,
+        })
     }
 
-    fn non_mapped_sub_models(&self) -> Option<Vec<NonMappedSubModel>> {
-        Some(vec![NonMappedSubModel::Vision])
+    fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
+        Ok(Box::new(DotsOcrConfig::from_json(config)?))
+    }
+
+    fn load_model(
+        &self,
+        config: &str,
+        vb: ShardedVarBuilder,
+        is_gptx: bool,
+        normal_loading_metadata: NormalLoadingMetadata,
+        attention_mechanism: AttentionImplementation,
+    ) -> Result<Box<dyn MultimodalModel + Send + Sync>> {
+        Ok(Box::new(ocr::load(
+            &DotsOcrConfig::from_json(config)?,
+            vb,
+            is_gptx,
+            normal_loading_metadata,
+            attention_mechanism,
+        )?))
     }
 }

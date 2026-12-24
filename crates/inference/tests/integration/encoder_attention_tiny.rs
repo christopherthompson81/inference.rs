@@ -10,9 +10,8 @@ use inference_models_gemma::embedding_gemma2::EmbeddingGemma2Model;
 use inference_models_other::hunyuan_vl::vision::HunYuanVLVisionModel;
 use inference_models_other::mimo_v2::{audio::MimoAudioEncoder, vision::MimoVlVisionModel};
 use inference_models_other::step3p5::vision::StepVisionModel;
-use inference_models_qwen::dots::ocr::DotsOcrVisionModel;
+use inference_models_qwen::dots::ocr::DotsOcrTower;
 use inference_models_qwen::internvl::{InternVlConfig, InternVlTower};
-use inference_models_qwen::minicpm_v::vision::MiniCpmV4VisionModel;
 use inference_nn::attention::flash_backend_supports_dense_sdpa;
 use inference_nn::device_map::DummyDeviceMapper;
 use inference_nn::media_inputs::image_prompt::PromptImage;
@@ -126,7 +125,7 @@ fn internvl(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
         config(json!({"vision_config": vision_config(json!({})), "llm_config": {}}))?;
     let image = PromptImage {
         pixels: image(dev)?,
-        grid: (1, 1),
+        grid: (1, 1).into(),
         hash: 0,
         token: 0,
     };
@@ -169,13 +168,11 @@ fn siglip2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
 }
 
 fn dots_ocr(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
-    let cfg = config(vision_config(json!({})))?;
-    Ok(DotsOcrVisionModel::new(&cfg, TEXT_HIDDEN, vb)?.forward(&image(dev)?)?)
-}
-
-fn minicpm_v(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
-    let cfg = config(vision_config(json!({})))?;
-    Ok(MiniCpmV4VisionModel::new(&cfg, TEXT_HIDDEN, vb)?.forward(&image(dev)?)?)
+    let side = IMAGE / PATCH;
+    let sizes = json!({"embed_dim": HIDDEN, "hidden_size": TEXT_HIDDEN});
+    let cfg = config(vision_config(sizes))?;
+    let patches = random_input(&[side * side, 3 * PATCH * PATCH], dev)?;
+    Ok(DotsOcrTower::new(&cfg, vb)?.forward(&patches, (side, side))?)
 }
 
 fn embedding_gemma2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
@@ -204,7 +201,7 @@ fn embedding_gemma2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tenso
 
 type Encoder = fn(ShardedVarBuilder, &Device) -> anyhow::Result<Tensor>;
 
-const ENCODERS: [(&str, Encoder); 9] = [
+const ENCODERS: [(&str, Encoder); 8] = [
     ("internvl", internvl),
     ("hunyuan_vl", hunyuan_vl),
     ("mimo_vision", mimo_vision),
@@ -212,7 +209,6 @@ const ENCODERS: [(&str, Encoder); 9] = [
     ("step3p7", step3p7),
     ("siglip2", siglip2),
     ("dots_ocr", dots_ocr),
-    ("minicpm_v", minicpm_v),
     ("embedding_gemma2", embedding_gemma2),
 ];
 

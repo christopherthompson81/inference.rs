@@ -71,6 +71,7 @@ impl SupportedArch for NormalLoaderType {
                 | Self::GroveMoe
                 | Self::K2Horizon
                 | Self::Chameleon
+                | Self::Dots3Note
                 | Self::T5
         )
     }
@@ -682,7 +683,6 @@ impl SupportedArch for MultimodalLoaderType {
         !matches!(
             self,
             Self::BailingMoeV3Vl
-                | Self::DotsOcr
                 | Self::CogVlm
                 | Self::Phi4Vision
                 | Self::MuseSpark
