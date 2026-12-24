@@ -146,10 +146,13 @@ impl<B: Backend> VarBuilderArgs<'_, B> {
     }
 
     /// Return a new `VarBuilder` adding `s` to the current prefix. This can be think of as `cd`
-    /// into a directory.
+    /// into a directory; an empty name stays where it is.
     pub fn push_prefix<S: ToString>(&self, s: S) -> Self {
         let mut path = self.path.clone();
-        path.push(s.to_string());
+        let name = s.to_string();
+        if !name.is_empty() {
+            path.push(name);
+        }
         Self {
             data: self.data.clone(),
             path,
@@ -469,5 +472,20 @@ impl<'a> VarBuilder<'a> {
             let tensors = crate::safetensors::MmapedSafetensors::multi(paths)?;
             Ok(Self::from_backend(Box::new(tensors), dtype, dev.clone()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_prefix_adds_no_dot() {
+        let root = VarBuilder::zeros(DType::F32, &Device::Cpu);
+        assert_eq!(
+            root.pp("model").pp("").pp("layers").prefix(),
+            "model.layers"
+        );
+        assert_eq!(root.pp("").pp("layers").prefix(), "layers");
     }
 }
