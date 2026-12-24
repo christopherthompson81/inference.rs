@@ -95,6 +95,9 @@ fn activate_required_tool_call_grammar(
         return;
     };
     crate::tools::specialize_tool_call_grammar(&mut grm, factory.tok_env().tok_trie());
+    if let Some(end) = seq.open_reasoning_end() {
+        crate::tools::end_reasoning_first(&mut grm, end, factory.tok_env().tok_trie());
+    }
     match crate::pipeline::llg::constraint_from_llg_grammar(factory, grm) {
         Ok(matcher) => {
             seq.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher));
@@ -1890,6 +1893,7 @@ pub async fn sample_sequence_with_first(
         None => first_lobprobs_response,
     };
 
+    let mut grammar_done = false;
     match seq.recognizer {
         SequenceRecognizer::Llguidance(ref mut llg) => {
             let ends_turn = eos_tok
@@ -1899,12 +1903,13 @@ pub async fn sample_sequence_with_first(
                 llg.consume_token(second_logprobs_response.token)
                     .map_err(inference_tensor::Error::msg)?;
             }
+            // a grammar that takes further calls never stops by itself
+            grammar_done = llg.is_stopped() || ends_turn;
         }
         SequenceRecognizer::None => {}
     }
 
-    if let SequenceRecognizer::Llguidance(ref llg) = seq.recognizer
-        && llg.is_stopped()
+    if grammar_done
         && let Some(state) = seq.tool_call_state.as_mut()
         && state.clear_active_grammar()
     {

@@ -1341,6 +1341,8 @@ impl Engine {
             TagReasoningContext::new_inkling()
         } else if chat_template.uses_seed_think_tags() {
             TagReasoningContext::new_seed_think_tags(seq.get_initial_prompt())
+        } else if chat_template.uses_ifm_think_tags() {
+            TagReasoningContext::new_ifm_think_tags(seq.get_initial_prompt())
         } else if chat_template.uses_think_tags() {
             // DeepSeek, QwQ, SmolLM3: <think>...</think>
             if seq

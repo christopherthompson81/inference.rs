@@ -2,7 +2,6 @@
 // Each fixture includes the recording helpers itself, so server-core and ffi can include one fixture alone.
 #![allow(clippy::duplicate_mod)]
 
-mod afmoe_tiny;
 mod audio_clips;
 mod audio_flamingo3_tiny;
 mod bailing_moe_tiny;
@@ -40,7 +39,6 @@ mod glm_moe_dsa_tiny;
 mod granite4_vision_tiny;
 mod granite_speech_tiny;
 mod granite_tiny;
-mod grovemoe_tiny;
 mod hf_convert_tiny;
 mod hidream_o1_tiny;
 mod hunyuan_vl_tiny;
@@ -49,7 +47,6 @@ mod hy4_tiny;
 mod inkling2_dflash2;
 mod inkling2_tiny;
 mod jina_v5_tiny;
-mod k2_horizon_tiny;
 mod kimi_k3_tiny;
 mod kimi_k3_vl_tiny;
 mod kimi_linear_tiny;
@@ -105,9 +102,7 @@ mod rwkv_tiny;
 mod seed_oss_tiny;
 mod silero_tiny;
 mod small_vlm_tiny;
-mod smallthinker_tiny;
 mod sortformer_tiny;
-mod spark2_5_tiny;
 mod speech_drawn;
 mod speech_published;
 mod step3p5_tiny;

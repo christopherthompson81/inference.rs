@@ -11,12 +11,14 @@ mod gemma4_strict;
 pub(crate) mod harmony;
 mod hunyuan;
 mod inkling;
+mod k2_horizon;
 mod kimi_k3;
 mod liquid;
 mod llama;
 mod minimax;
 mod mistral_nemo;
 mod qwen;
+mod tagged_args;
 
 pub(crate) use qwen::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN};
 
@@ -24,7 +26,7 @@ use anyhow::Result;
 use llguidance::api::TopLevelGrammar;
 
 use super::{
-    grammar::{specialize_strings, specialize_until_rules},
+    grammar::{lark_string, specialize_strings, specialize_until_rules},
     reply::{ReplyFormat, THINK_TAGS},
 };
 use crate::Tool;
@@ -62,7 +64,7 @@ const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
 pub enum ToolCallFormat {
     /// Muse Glimmer ATEM recipient message with XML-like function markup.
     Atem,
-    /// `<tool_call>{"name":"...","arguments":{...}}</tool_call>`
+    /// `<tool_call>{"name":"...","arguments":{...}}</tool_call>`, or the call as XML or as a name and tagged arguments
     Qwen,
     /// `<seed:tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></seed:tool_call>`
     Seed,
@@ -82,6 +84,8 @@ pub enum ToolCallFormat {
     Harmony,
     /// `<|message_model|>NAME<|content_invoke_tool_json|>{"name":"...","args":{...}}<|end_message|>`
     Inkling,
+    /// `<ifm|tool_calls>` around one `<ifm|tool_call>NAME<ifm|arg_key>KEY</ifm|arg_key>...</ifm|tool_call>` a line
+    K2Horizon,
     /// `<|open|>tools<|sep|><|open|>call tool="NAME" index="1"<|sep|>...<|close|>tools<|sep|>`
     KimiK3,
     /// `<｜DSML｜function_calls>` around DSML invocations
@@ -155,6 +159,7 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
             Box::new(llama::LlamaParser),
             Box::new(qwen::QwenParser::new(qwen::QWEN_WRAPPER)),
             Box::new(qwen::QwenParser::new(qwen::SEED_WRAPPER)),
+            Box::new(k2_horizon::K2HorizonParser),
             Box::new(hunyuan::HunyuanParser),
             Box::new(mistral_nemo::MistralNemoParser),
             Box::new(deepseek::DeepSeekParser),
@@ -165,6 +170,13 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
 /// format.
 pub fn contains_tool_call_prefix(text: &str) -> bool {
     PARSERS.iter().any(|p| p.could_be_tool_call(text))
+}
+
+/// Whether `text` ends partway into a marker that opens a call, as models without a token for the marker write it.
+pub fn ends_in_tool_call_start(text: &str) -> bool {
+    [qwen::QWEN_WRAPPER.open, k2_horizon::CALLS_OPEN]
+        .iter()
+        .any(|open| (1..open.len()).any(|len| text.ends_with(&open[..len])))
 }
 
 /// Build a tool call grammar for the first matching format detected in
@@ -201,6 +213,23 @@ pub fn build_required_tool_call_grammar(
     }
 
     qwen::tool_call_grammar(qwen::QWEN_WRAPPER, tools, true)
+}
+
+/// Makes `grammar` start with `end`, the marker of a reasoning block that the reply is still in.
+pub fn end_reasoning_first(grammar: &mut TopLevelGrammar, end: &str, tok_trie: &toktrie::TokTrie) {
+    let Some(lark) = grammar
+        .grammars
+        .first_mut()
+        .and_then(|grammar| grammar.lark_grammar.as_mut())
+    else {
+        return;
+    };
+    let end = match tok_trie.get_special_token(end) {
+        Some(id) => format!("<[{id}]>"),
+        None => lark_string(end),
+    };
+    let reply = lark.replacen("start:", "reply_after_reasoning:", 1);
+    *lark = format!("start: {end} \"\\n\"* reply_after_reasoning\n{reply}");
 }
 
 /// Wrapper tokens the tokenizer has as special tokens become token references in `grammar`; others stay text.
@@ -281,6 +310,9 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
         ToolCallFormat::MistralNemo => strip_from_first(message, "[TOOL_CALLS]"),
         ToolCallFormat::Hunyuan => {
             strip_delimited_segments(message, "<tool_calls>", "</tool_calls>")
+        }
+        ToolCallFormat::K2Horizon => {
+            strip_delimited_segments(message, k2_horizon::CALLS_OPEN, k2_horizon::CALLS_CLOSE)
         }
         ToolCallFormat::Llama => strip_from_first(message, "<|python_tag|>"),
         ToolCallFormat::Liquid => {

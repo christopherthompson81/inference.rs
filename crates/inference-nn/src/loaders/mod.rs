@@ -1,5 +1,6 @@
 //! What a model family knows about loading its models: the loader traits and their sizing and placement helpers.
 
+mod decoder;
 mod image_text;
 mod isq;
 mod mamba_ssm;
@@ -9,6 +10,7 @@ mod rope;
 mod sizing;
 mod types;
 
+pub use decoder::*;
 pub use image_text::*;
 pub use isq::*;
 pub use mamba_ssm::*;

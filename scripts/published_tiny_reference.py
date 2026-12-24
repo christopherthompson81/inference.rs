@@ -18,6 +18,7 @@ usage: published_tiny_reference.py <llama.cpp checkout> <its build dir> --remote
 import argparse
 import itertools
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -26,10 +27,18 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-import torch
-
 import llama_cpp_tiny_reference as llama_cpp
-from llama_cpp_tiny_reference import DECODE_STEPS, PROMPT_ROWS, SHOWN_DIGITS, SPECIALS, VOCAB, norm, rand
+import torch
+from llama_cpp_tiny_reference import (
+    DECODE_STEPS,
+    PROMPT_ROWS,
+    SHOWN_DIGITS,
+    SPECIALS,
+    VOCAB,
+    norm,
+    rand,
+)
+from safetensors.torch import load_file, save_file
 
 FIXTURES = llama_cpp.ROOT / "crates/inference/tests/fixtures/published_tiny"
 SEED = 20261223
@@ -90,8 +99,9 @@ def remote_model(checkpoint):
         weights |= torch.load(file, weights_only=True)
     if config.tie_word_embeddings:
         # transformers 5 maps each tied weight to its source, where transformers 4 code lists them
-        model_class._tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
-        weights["lm_head.weight"] = weights["model.embed_tokens.weight"]
+        embedding = next(name for name in weights if name.startswith("model.embed"))
+        model_class._tied_weights_keys = {"lm_head.weight": embedding}
+        weights["lm_head.weight"] = weights[embedding]
     model = model_class(config)
     model.load_state_dict(weights, strict=True)
     return model.float().eval()
@@ -913,14 +923,14 @@ def dots3_weights(c):
     return tensors
 
 
-# the text model alone; transformers has dots3-note from 5.27 on
+# the text model alone; transformers has dots3-note from 5.27 on, which looks for compiled kernels unless told not to
 def dots3_model(checkpoint):
     from transformers import Dots3NoteForCausalLM
 
     # the published config leaves these to defaults of the published sizes
     sizes = {"pad_token_id": None, "shared_experts_intermediate_size": DOTS3["moe_intermediate_size"]}
     model, info = Dots3NoteForCausalLM.from_pretrained(
-        checkpoint, dtype=torch.float32, attn_implementation="eager", output_loading_info=True, **sizes)
+        checkpoint, dtype=torch.float32, attn_implementation="eager", use_kernels=False, output_loading_info=True, **sizes)
     assert not any(info.values()), info
     return model.eval()
 
@@ -944,7 +954,422 @@ def patch_plamo_converter():
     PlamoModel.shuffle_attn_output_weight = lambda self, o: o.reshape(80, 2, 5, 8).permute(0, 2, 1, 3).reshape(80, 80)
 
 
+# code written for transformers 4.5x: the masks' arguments, the caches and the names 5 dropped
+def masks_model(checkpoint):
+    import transformers.cache_utils as cache_utils
+    import transformers.masking_utils as masking
+    import transformers.utils
+
+    def renamed(mask):
+        def call(*args, input_embeds, cache_position, **kwargs):
+            return mask(*args, inputs_embeds=input_embeds, **kwargs)
+        return call
+
+    # theirs are as long as the prompt; the masks alone keep the windows
+    class EmptyCache(cache_utils.DynamicCache):
+        def __init__(self, config, **_):
+            super().__init__()
+
+    kept = {name: getattr(masking, name) for name in ["create_causal_mask", "create_sliding_window_causal_mask"]}
+    static = cache_utils.StaticCache
+    transformers.utils.LossKwargs = transformers.utils.TransformersKwargs
+    cache_utils.HybridCache = cache_utils.StaticCache = EmptyCache
+    for name, mask in kept.items():
+        setattr(masking, name, renamed(mask))
+    restore_default_rope_init()
+    model = remote_model(checkpoint)
+    # its modules hold the wrappers now
+    cache_utils.StaticCache = static
+    for name, mask in kept.items():
+        setattr(masking, name, mask)
+    return model
+
+
+def linears(prefix, shapes, std=llama_cpp.STD):
+    return {f"{prefix}.{name}.weight": rand(*shape, std=std) for name, shape in shapes.items()}
+
+
+def gated_mlp(prefix, hidden, ff, names=("gate_proj", "up_proj", "down_proj"), std=llama_cpp.STD):
+    gate, up, down = names
+    return linears(prefix, {gate: (ff, hidden), up: (ff, hidden), down: (hidden, ff)}, std)
+
+
+def split_attention(prefix, hidden, heads, kv, head, qk_norm=True):
+    tensors = linears(prefix, {"q_proj": (heads * head, hidden), "k_proj": (kv * head, hidden),
+                               "v_proj": (kv * head, hidden), "o_proj": (hidden, heads * head)})
+    if qk_norm:
+        tensors |= {f"{prefix}.{name}.weight": norm(head, BF16) for name in ["q_norm", "k_norm"]}
+    return tensors
+
+
+def model_ends(c, embed="embed_tokens"):
+    hidden = c["hidden_size"]
+    tensors = {f"model.{embed}.weight": rand(VOCAB, hidden, std=0.5), "model.norm.weight": norm(hidden, BF16)}
+    if not c["tie_word_embeddings"]:
+        tensors["lm_head.weight"] = rand(VOCAB, hidden)
+    return tensors
+
+
+def norms(prefix, hidden, names):
+    return {f"{prefix}.{name}.weight": norm(hidden, BF16) for name in names}
+
+
+PRE_NORMS = ["input_layernorm", "post_attention_layernorm"]
+SLIDING, FULL = "sliding_attention", "full_attention"
+AFMOE = IDS | {
+    "architectures": ["AfmoeForCausalLM"], "attention_dropout": 0.0, "dtype": "bfloat16",
+    "global_attn_every_n_layers": 4, "head_dim": 16, "hidden_act": "silu", "hidden_size": HIDDEN,
+    "initializer_range": 0.02, "intermediate_size": 96, "layer_types": [SLIDING] * 3 + [FULL],
+    "load_balance_coeff": 5e-05, "max_position_embeddings": 512, "model_type": "afmoe", "moe_intermediate_size": 48,
+    "mup_enabled": True, "n_group": 1, "num_attention_heads": 4, "num_dense_layers": 1, "num_expert_groups": 1,
+    "num_experts": 6, "num_experts_per_tok": 2, "num_hidden_layers": 4, "num_key_value_heads": 2,
+    "num_limited_groups": 1, "num_shared_experts": 1, "rms_norm_eps": 1e-05, "rope_scaling": None, "rope_theta": 10000,
+    "route_norm": True, "route_scale": 2.826, "score_func": "sigmoid", "sliding_window": 6,
+    "tie_word_embeddings": False, "topk_group": 1, "use_cache": True, "use_grouped_mm": True,
+}
+
+
+def afmoe_weights(c):
+    hidden, heads, head = c["hidden_size"], c["num_attention_heads"], c["head_dim"]
+    tensors = model_ends(c)
+    # the embeddings are scaled up by the square root of the hidden size
+    tensors["model.embed_tokens.weight"] = rand(VOCAB, hidden, std=0.5 / hidden**0.5)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        tensors |= norms(p, hidden, [*PRE_NORMS, "pre_mlp_layernorm", "post_mlp_layernorm"])
+        tensors |= split_attention(f"{p}.self_attn", hidden, heads, c["num_key_value_heads"], head)
+        tensors |= linears(f"{p}.self_attn", {"gate_proj": (heads * head, hidden)}, std=0.5)
+        if layer < c["num_dense_layers"]:
+            tensors |= gated_mlp(f"{p}.mlp", hidden, c["intermediate_size"])
+            continue
+        tensors |= linears(f"{p}.mlp", {"router.gate": (c["num_experts"], hidden)}, std=0.5)
+        tensors[f"{p}.mlp.expert_bias"] = rand(c["num_experts"], std=0.3).float()
+        for expert in [*(f"experts.{e}" for e in range(c["num_experts"])), "shared_experts"]:
+            tensors |= gated_mlp(f"{p}.mlp.{expert}", hidden, c["moe_intermediate_size"])
+    return tensors
+
+
+KOLIBRI = {
+    "architectures": ["Kolibri1ForCausalLM"], "attention_bias": False, "attention_dropout": 0.0, "bos_token_id": None,
+    "dtype": "bfloat16", "eos_token_id": 1, "head_dim": 16, "head_dtype": "float32", "hidden_act": "silu",
+    "hidden_size": HIDDEN, "layer_types": [SLIDING] * 4 + [FULL], "max_position_embeddings": 512,
+    "model_type": "kolibri1", "moe_intermediate_size": 64, "norm_topk_prob": False, "num_attention_heads": 4,
+    "num_experts": 6, "num_experts_per_tok": 2, "num_hidden_layers": 5, "num_key_value_heads": 2, "pad_token_id": 2,
+    "rms_norm_eps": 1e-06, "rope_theta": 2000.0, "shared_expert_intermediate_size": 32, "sliding_window": 6,
+    "tie_word_embeddings": False, "use_cache": True, "use_sliding_window": True, "vocab_size": VOCAB,
+}
+
+
+def kolibri_weights(c):
+    hidden, tensors = c["hidden_size"], model_ends(c)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        tensors |= norms(p, hidden, [*PRE_NORMS, "post_attn_norm", "post_ffn_norm"])
+        tensors |= split_attention(
+            f"{p}.self_attn", hidden, c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"])
+        tensors |= linears(f"{p}.mlp", {"gate": (c["num_experts"], hidden)}, std=0.3)
+        tensors[f"{p}.moe.router.expert_bias"] = rand(c["num_experts"], std=1.0)
+        for e in range(c["num_experts"]):
+            tensors |= gated_mlp(f"{p}.mlp.experts.{e}", hidden, c["moe_intermediate_size"])
+        tensors |= gated_mlp(f"{p}.mlp.shared_experts", hidden, c["shared_expert_intermediate_size"])
+    return tensors
+
+
+# six heads on the sliding layers beside the full layers' four, as the published 64 beside 48
+LAGUNA = IDS | {
+    "architectures": ["LagunaForCausalLM"], "attention_bias": False, "attention_dropout": 0.0, "decoder_sparse_step": 1,
+    "eos_token_id": [0, 1], "gating": "per-head", "gating_types": ["per_head"] * 4, "head_dim": 16,
+    "hidden_size": HIDDEN, "intermediate_size": 96, "layer_types": [FULL] + [SLIDING] * 3,
+    "max_position_embeddings": 512, "mlp_layer_types": ["dense"] + ["sparse"] * 3, "mlp_only_layers": [0],
+    "model_type": "laguna", "moe_apply_router_weight_on_input": False, "moe_intermediate_size": 48,
+    "moe_routed_scaling_factor": 2.5, "norm_topk_prob": True, "num_attention_heads": 4,
+    "num_attention_heads_per_layer": [4, 6, 6, 6], "num_experts": 6, "num_experts_per_tok": 2, "num_hidden_layers": 4,
+    "num_key_value_heads": 2, "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+        FULL: {"attention_factor": 1.3465735902799727, "beta_fast": 64.0, "beta_slow": 1.0, "factor": 32.0,
+               "original_max_position_embeddings": 16, "partial_rotary_factor": 0.5, "rope_theta": 500000.0,
+               "rope_type": "yarn"},
+        SLIDING: {"partial_rotary_factor": 1.0, "rope_theta": 10000.0, "rope_type": "default"}},
+    "router_aux_loss_coef": 0.0, "shared_expert_intermediate_size": 32, "sliding_window": 6,
+    "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+}
+LAGUNA_M = {name: value for name, value in LAGUNA.items()
+            if name not in ["layer_types", "num_attention_heads_per_layer"]} | {
+    "gating": "per-element", "gating_types": ["per_element"] * 3, "mlp_layer_types": ["dense"] * 2 + ["sparse"],
+    "mlp_only_layers": [0, 1], "moe_routed_scaling_factor": 1.0, "num_hidden_layers": 3,
+    "rope_parameters": {FULL: LAGUNA["rope_parameters"][FULL] | {
+        "attention_factor": 1.4158883083359672, "factor": 64.0, "partial_rotary_factor": 1.0}},
+    "sliding_window": 0,
+}
+
+
+def laguna_weights(c):
+    hidden, head, tensors = c["hidden_size"], c["head_dim"], model_ends(c)
+    for layer, kind in enumerate(c["mlp_layer_types"]):
+        p = f"model.layers.{layer}"
+        heads = c.get("num_attention_heads_per_layer", [c["num_attention_heads"]] * c["num_hidden_layers"])[layer]
+        tensors |= norms(p, hidden, PRE_NORMS)
+        tensors |= split_attention(f"{p}.self_attn", hidden, heads, c["num_key_value_heads"], head)
+        gates = heads if c["gating"] == "per-head" else heads * head
+        tensors |= linears(f"{p}.self_attn", {"g_proj": (gates, hidden)}, std=0.5)
+        if kind == "dense":
+            tensors |= gated_mlp(f"{p}.mlp", hidden, c["intermediate_size"])
+            continue
+        tensors |= linears(f"{p}.mlp", {"gate": (c["num_experts"], hidden)}, std=0.5)
+        tensors[f"{p}.mlp.experts.e_score_correction_bias"] = rand(c["num_experts"], std=0.3)
+        for e in range(c["num_experts"]):
+            tensors |= gated_mlp(f"{p}.mlp.experts.{e}", hidden, c["moe_intermediate_size"])
+        tensors |= gated_mlp(f"{p}.mlp.shared_expert", hidden, c["shared_expert_intermediate_size"])
+    return tensors
+
+
+# transformers has it from 5.27 on
+def kolibri_model(checkpoint):
+    from transformers import Kolibri1ForCausalLM
+
+    model, info = Kolibri1ForCausalLM.from_pretrained(
+        checkpoint, dtype=torch.float32, attn_implementation="eager", use_kernels=False, output_loading_info=True)
+    assert not any(info.values()), info
+    return model.eval()
+
+
+def k2_auto_map():
+    return {"AutoConfig": "configuration_k2_horizon.K2HorizonConfig", "AutoModel": "modeling_k2_horizon.K2HorizonModel",
+            "AutoModelForCausalLM": "modeling_k2_horizon.K2HorizonForCausalLM"}
+
+
+# the dense models' layout
+K2_HORIZON = IDS | {
+    "architectures": ["K2HorizonForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+    "auto_map": k2_auto_map(), "decoder_sparse_step": 1, "dtype": "bfloat16", "head_dim": 16, "hidden_act": "silu",
+    "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 96, "layernorm_num_groups": 4,
+    "max_position_embeddings": 512, "mlp_only_layers": [0, 1], "model_type": "k2_horizon", "moe_gate_bias": False,
+    "moe_intermediate_size": 0, "norm_topk_prob": True, "num_attention_heads": 4, "num_experts": 0,
+    "num_experts_per_tok": 0, "num_hidden_layers": 2, "num_key_value_heads": 2, "num_shared_experts": 0,
+    "original_max_position_embeddings": 16, "output_router_logits": False, "query_key_norm": False,
+    "rms_norm_eps": 1e-06, "rope_head_dim": 16,
+    "rope_parameters": {"attention_factor": 1.2772588722239782, "beta_fast": 128.0, "beta_slow": 4.0, "factor": 16.0,
+                        "original_max_position_embeddings": 16, "rope_type": "yarn", "truncate": True},
+    "rope_theta": 1000000.0, "router_aux_loss_coef": 0.001, "router_scaling_factor": None,
+    "router_score_func": "sigmoid", "sliding_window": None, "tie_word_embeddings": False, "use_cache": True,
+    "use_sliding_window": False,
+}
+# the 375B's: half of each head rotates
+K2_HORIZON_MOE = {name: value for name, value in K2_HORIZON.items()
+                  if name not in ["original_max_position_embeddings", "rope_theta"]} | {
+    "attention_gate_func": None, "layernorm_num_groups": 1, "mlp_only_layers": [0], "moe_gate_bias": True,
+    "moe_intermediate_size": 48, "mova_num_experts": 0, "mova_num_experts_per_tok": 0, "num_experts": 6,
+    "num_experts_per_tok": 2, "num_hidden_layers": 3, "num_shared_experts": 1, "rope_head_dim": 8,
+    "rope_parameters": {"rope_theta": 10000000.0, "rope_type": "default"}, "router_scaling_factor": 2.5,
+}
+K2_HORIZON_MOVA = K2_HORIZON_MOE | {
+    "attention_gate_func": "softplus", "layernorm_num_groups": 2, "mova_num_experts": 5, "mova_num_experts_per_tok": 2,
+    "rope_head_dim": 16,
+}
+
+
+def k2_horizon_weights(c):
+    hidden, heads, head, kv = c["hidden_size"], c["num_attention_heads"], c["head_dim"], c["num_key_value_heads"]
+    tensors = model_ends(c)
+    for layer in range(c["num_hidden_layers"]):
+        p, dense = f"model.layers.{layer}", layer in c["mlp_only_layers"]
+        a = f"{p}.self_attn"
+        # features far apart in size, so that each group's norm is its own
+        spread = torch.linspace(0.3, 2.0, hidden).to(BF16)
+        tensors |= {name: tensor * spread for name, tensor in norms(p, hidden, PRE_NORMS).items()}
+        tensors |= split_attention(a, hidden, heads, kv, head, qk_norm=False)
+        if c.get("attention_gate_func"):
+            tensors |= linears(a, {"gate_proj": (heads * head, hidden)}, std=0.5)
+        if dense:
+            tensors |= gated_mlp(f"{p}.mlp", hidden, c["intermediate_size"])
+            continue
+        if c["mova_num_experts"]:
+            del tensors[f"{a}.v_proj.weight"]
+            values = {f"v_experts.{e}": (kv * head, hidden) for e in range(c["mova_num_experts"])}
+            tensors |= linears(a, values, std=0.5)
+            tensors |= linears(a, {"v_router": (c["mova_num_experts"], hidden)}, std=0.5)
+            tensors[f"{a}.v_router.bias"] = rand(c["mova_num_experts"], std=0.3)
+        tensors |= linears(f"{p}.mlp", {"gate": (c["num_experts"], hidden)}, std=0.5)
+        tensors[f"{p}.mlp.gate.bias"] = rand(c["num_experts"], std=0.3)
+        for expert in [*(f"experts.{e}" for e in range(c["num_experts"])), "shared_experts"]:
+            tensors |= gated_mlp(f"{p}.mlp.{expert}", hidden, c["moe_intermediate_size"])
+    return tensors
+
+
+# the 21B's layout; its config names no model type
+SMALLTHINKER = IDS | {
+    "architectures": ["SmallThinkerForCausalLM"], "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_smallthinker.SmallThinkerConfig",
+                 "AutoModel": "modeling_smallthinker.SmallThinkerForCausalLM",
+                 "AutoModelForCausalLM": "modeling_smallthinker.SmallThinkerForCausalLM"},
+    "eos_token_id": [0, 1], "head_dim": 16, "hidden_size": HIDDEN, "initializer_range": 0.02,
+    "max_position_embeddings": 512, "moe_ffn_hidden_size": 48, "moe_num_active_primary_experts": 2,
+    "moe_num_primary_experts": 6, "moe_primary_router_apply_softmax": True, "norm_topk_prob": True,
+    "num_attention_heads": 4, "num_hidden_layers": 5, "num_key_value_heads": 2, "output_router_logits": False,
+    "rms_norm_eps": 1e-06, "rope_layout": [0, 1, 1, 1, 0], "rope_scaling": None, "rope_theta": 1500000.0,
+    "sliding_window_layout": [0, 1, 1, 1, 0], "sliding_window_size": 6, "tie_word_embeddings": False,
+    "tokenizer_class": "Qwen2Tokenizer", "torch_dtype": "bfloat16", "use_cache": True,
+}
+# the 4B's: a sigmoid router, positions everywhere, no windows, one matrix for both ends
+SMALLTHINKER_4B = {name: value for name, value in SMALLTHINKER.items()
+                   if name != "moe_primary_router_apply_softmax"} | {
+    "model_type": "smallthinker", "num_hidden_layers": 2, "rope_layout": [1, 1], "sliding_window_layout": [0, 0],
+    "sliding_window_size": 4096, "tie_word_embeddings": True,
+}
+
+
+def smallthinker_weights(c):
+    hidden, tensors = c["hidden_size"], model_ends(c)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        m = f"{p}.block_sparse_moe"
+        tensors |= norms(p, hidden, PRE_NORMS)
+        tensors |= split_attention(
+            f"{p}.self_attn", hidden, c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"], qk_norm=False)
+        tensors |= linears(m, {"primary_router": (c["moe_num_primary_experts"], hidden)}, std=0.3)
+        for e in range(c["moe_num_primary_experts"]):
+            tensors |= gated_mlp(f"{m}.experts.{e}", hidden, c["moe_ffn_hidden_size"], ("gate", "up", "down"))
+    return tensors
+
+
+GROVE_MOE = IDS | {
+    "architectures": ["modeling_grove_moe.GroveMoeForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_qwen3_moe.Qwen3MoeConfig", "AutoModel": "modeling_grove_moe.GroveMoeModel",
+                 "AutoModelForCausalLM": "modeling_grove_moe.GroveMoeForCausalLM"},
+    "decoder_sparse_step": 1, "head_dim": 128, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02,
+    "intermediate_size": 96, "max_position_embeddings": 512, "max_window_layers": 2, "mlp_only_layers": [],
+    "model_type": "qwen3_moe", "moe_intermediate_size": 48, "norm_topk_prob": True, "num_attention_heads": 2,
+    "num_experts": 6, "num_experts_per_tok": 3, "num_hidden_layers": 2, "num_key_value_heads": 1,
+    "output_router_logits": False, "rms_norm_eps": 1e-06, "rope_scaling": None, "rope_theta": 1000000.0,
+    "router_aux_loss_coef": 0.001, "sliding_window": None, "tie_word_embeddings": False, "torch_dtype": "bfloat16",
+    "use_cache": True, "use_sliding_window": False,
+}
+GROVE_CHUNK = 128  # fixed in the published code; llama.cpp's converter writes `head_dim` for it
+
+
+def grove_moe_weights(c):
+    hidden, experts, tensors = c["hidden_size"], c["num_experts"], model_ends(c)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        tensors |= norms(p, hidden, PRE_NORMS)
+        tensors |= split_attention(
+            f"{p}.self_attn", hidden, c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"])
+        tensors |= linears(f"{p}.mlp", {"gate": (experts, hidden)}, std=0.3)
+        # what nothing reads
+        tensors[f"{p}.mlp.expert_bias"] = rand(experts, std=1.0)
+        for e in range(experts):
+            tensors |= gated_mlp(f"{p}.mlp.experts.{e}", hidden, c["moe_intermediate_size"])
+        for e in range(experts // 2):
+            # large enough to show through their scale of 0.05
+            tensors |= gated_mlp(f"{p}.mlp.chunk_experts.{e}", hidden, GROVE_CHUNK, std=0.4)
+    return tensors
+
+
+SPARK = IDS | {
+    "architectures": ["Spark2_5ForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_spark.Spark2_5Config", "AutoModel": "modeling_spark.Spark2_5Model",
+                 "AutoModelForCausalLM": "modeling_spark.Spark2_5ForCausalLM"},
+    "dtype": "bfloat16", "gate_attn_act_mode": "sigmoid", "head_dim": 16, "headwise_attn_output_gate": True,
+    "hidden_act": "gelu", "hidden_size": HIDDEN, "initializer_range": 0.0221, "intermediate_size": 96,
+    "layer_types": [SLIDING] * 3 + [FULL], "max_position_embeddings": 512, "mlp_bias": False,
+    "model_type": "spark2_5", "num_attention_heads": 4, "num_hidden_layers": 4, "num_key_value_heads": 2,
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {FULL: {"partial_rotary_factor": 0.25, "rope_theta": 5000000},
+                        SLIDING: {"partial_rotary_factor": 1.0, "rope_theta": 10000}},
+    "sliding_window": 6, "tie_word_embeddings": True, "use_cache": True,
+}
+
+
+def spark_weights(c):
+    hidden, heads, head, tensors = c["hidden_size"], c["num_attention_heads"], c["head_dim"], model_ends(c, "embedding")
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        tensors |= norms(p, hidden, PRE_NORMS)
+        tensors |= linears(f"{p}.self_attn", {
+            "q_k_v_proj": ((heads + 2 * c["num_key_value_heads"]) * head, hidden), "out_proj": (hidden, heads * head)})
+        tensors |= linears(f"{p}.self_attn", {"g_proj": (heads, hidden)}, std=0.5)
+        tensors |= gated_mlp(f"{p}.mlp", hidden, c["intermediate_size"])
+    return tensors
+
+
 # name: config, weights, the model Python runs (None when no Python code is published), pre-tokenizer
+FP8_BLOCK = 16
+F8E4M3_MAX = 448.0
+
+
+# `weights` in blockwise FP8: `scale` names each module's block scales, `plain` the modules left in BF16
+def fp8_weights(weights, scale, dtype, plain):
+    def stored(config):
+        tensors = {}
+        for name, weight in weights(config).items():
+            module = name.removesuffix(".weight")
+            if weight.dim() != 2 or re.search(plain, module):
+                tensors[name] = weight
+                continue
+            rows, cols = weight.shape
+            blocks = weight.float().unflatten(0, (rows // FP8_BLOCK, -1)).unflatten(2, (cols // FP8_BLOCK, -1))
+            # powers of two, so the values fit the bf16 a GPU turns them into
+            scales = (blocks.abs().amax((1, 3)) / F8E4M3_MAX).log2().ceil().exp2().to(dtype)
+            blocks = blocks / scales.float()[:, None, :, None]
+            tensors[name] = blocks.clamp(-F8E4M3_MAX, F8E4M3_MAX).reshape(rows, cols).to(torch.float8_e4m3fn)
+            tensors[f"{module}.{scale}"] = scales
+        return tensors
+    return stored
+
+
+# `model` over the values the FP8 weights stand for
+def dequantized(model):
+    def load(checkpoint):
+        out = checkpoint.with_name(f"{checkpoint.name}_plain")
+        if not out.exists():
+            shutil.copytree(checkpoint, out)
+            tensors = load_file(checkpoint / "model.safetensors")
+            scales = {name.rpartition(".")[0]: tensors.pop(name) for name in list(tensors) if ".weight_scale" in name}
+            for module, scale in scales.items():
+                blocks = scale.float().repeat_interleave(FP8_BLOCK, 0).repeat_interleave(FP8_BLOCK, 1)
+                tensors[f"{module}.weight"] = tensors[f"{module}.weight"].float() * blocks
+            for name in [n for n in tensors if n.endswith(("k_scale", "v_scale"))]:
+                del tensors[name]
+            save_file(tensors, out / "model.safetensors", metadata={"format": "pt"})
+            config = json.loads((checkpoint / "config.json").read_text())
+            del config["quantization_config"]
+            (out / "config.json").write_text(json.dumps(config))
+        return model(out)
+    return load
+
+
+KOLIBRI_FP8 = KOLIBRI | {"quantization_config": {
+    "activation_scheme": "dynamic", "quant_method": "fp8", "weight_block_size": [FP8_BLOCK] * 2,
+    "modules_to_not_convert": ["lm_head", *(f"model.layers.{layer}.mlp.gate" for layer in range(5))],
+}}
+FP8_ARGS = {
+    "actorder": None, "block_structure": None, "dynamic": True, "group_size": FP8_BLOCK, "num_bits": 8,
+    "observer": None, "observer_kwargs": {}, "scale_dtype": None, "strategy": "group", "symmetric": True,
+    "type": "float", "zp_dtype": None,
+}
+LAGUNA_FP8 = LAGUNA | {"quantization_config": {
+    "config_groups": {"group_0": {
+        "format": "float-quantized", "input_activations": FP8_ARGS, "output_activations": None, "targets": ["Linear"],
+        "weights": FP8_ARGS | {"block_structure": [FP8_BLOCK] * 2, "dynamic": False, "group_size": None,
+                               "observer": "memoryless_minmax", "strategy": "block"}}},
+    "format": "float-quantized", "global_compression_ratio": None,
+    "ignore": ["lm_head", *(f"re:.*\\.self_attn\\.{n}_proj$" for n in "qkvog"), "re:.*\\.mlp\\.gate$"],
+    "kv_cache_scheme": None, "quant_method": "compressed-tensors", "quantization_status": "compressed",
+    "sparsity_config": {}, "transform_config": {}, "version": "0.18.0",
+}}
+# names no module it leaves alone, though the gates and the tied head are plain
+SPARK_FP8 = SPARK | {"quantization_config": {
+    "activation_scheme": "dynamic", "quant_method": "fp8", "weight_block_size": [FP8_BLOCK] * 2}}
+
+
+# the published file's scales for a quantized K/V cache come along
+def laguna_fp8_weights(c):
+    tensors = laguna_weights(c)
+    for layer in range(c["num_hidden_layers"]):
+        tensors |= {f"model.layers.{layer}.self_attn.{n}_scale": torch.full((1,), 0.01, dtype=BF16) for n in "kv"}
+    return tensors
+
+
 CASES = {
     "maple": (MAPLE, maple_weights, maple_model, "qwen2"),
     "arcee": (ARCEE, llama_weights, transformers_model, "llama-bpe"),
@@ -968,13 +1393,34 @@ CASES = {
     "cohere2_moe": (COHERE2_MOE, cohere_weights, transformers_model, "cohere2moe"),
     "dots1": (DOTS1, dots1_weights, transformers_model, "qwen2"),
     "dots3": (DOTS3, dots3_weights, dots3_model, "qwen2"),
+    "afmoe": (AFMOE, afmoe_weights, transformers_model, "afmoe"),
+    "kolibri": (KOLIBRI, kolibri_weights, kolibri_model, "llama-bpe"),
+    "laguna": (LAGUNA, laguna_weights, transformers_model, "laguna"),
+    "laguna_m": (LAGUNA_M, laguna_weights, transformers_model, "laguna"),
+    "k2_horizon": (K2_HORIZON, k2_horizon_weights, remote_model, "k2-horizon"),
+    "k2_horizon_moe": (K2_HORIZON_MOE, k2_horizon_weights, remote_model, "k2-horizon"),
+    "k2_horizon_mova": (K2_HORIZON_MOVA, k2_horizon_weights, remote_model, "k2-horizon"),
+    "smallthinker": (SMALLTHINKER, smallthinker_weights, masks_model, "qwen2"),
+    "smallthinker_4b": (SMALLTHINKER_4B, smallthinker_weights, masks_model, "qwen2"),
+    "grove_moe": (GROVE_MOE, grove_moe_weights, masks_model, "qwen2"),
+    "spark2_5": (SPARK, spark_weights, masks_model, "spark2_5"),
+    "kolibri_fp8": (KOLIBRI_FP8, fp8_weights(kolibri_weights, "weight_scale_inv", torch.float32, r"lm_head|embed|mlp\.gate$"),
+                    dequantized(kolibri_model), "llama-bpe"),
+    "laguna_fp8": (LAGUNA_FP8, fp8_weights(laguna_fp8_weights, "weight_scale", BF16, r"lm_head|embed|self_attn|mlp\.gate$"),
+                   dequantized(transformers_model), "laguna"),
+    "spark2_5_fp8": (SPARK_FP8, fp8_weights(spark_weights, "weight_scale_inv", torch.float32, r"embedding|g_proj"),
+                     dequantized(masks_model), "spark2_5"),
 }
 # llama.cpp has no truncate=false for YaRN's range
 # and rotates the dots3 indexer's keys in halves; SGLang and transformers rotate them in pairs
-LLAMA_CPP_DIFFERS = {"plamo3", "dots3"}
+# and gives SmallThinker a window of 4096 whatever the file says
+# and rotates the first `rope_head_dim` of K2 Horizon's heads by a rotation of that width, where its own code turns the
+# fastest pairs of a rotation of the whole head
+LLAMA_CPP_DIFFERS = {"plamo3", "dots3", "smallthinker", "k2_horizon_moe"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
-CLEAR_ROUTES = {"cohere2_moe", "dots3"}
+CLEAR_ROUTES = {"cohere2_moe", "dots3", "afmoe", "kolibri", "laguna", "laguna_m", "k2_horizon_moe", "k2_horizon_mova",
+                "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8"}
 ROUTER_MARGIN = 0.01
 # the same for the last token a sparse layer selects, over the range of the selected scores
 SELECTION_MARGIN = 0.005
@@ -985,20 +1431,18 @@ PYTHON_ONLY = {"plamo2", "chameleon", "chameleon_swin", "cohere_plus"}
 
 
 def routes_are_clear(model, prompt):
-    gates = [layer.mlp.gate for layer in model.model.layers if hasattr(layer.mlp, "gate")]
-    margins = []
+    topk, margins = torch.topk, []
 
-    def record(gate, _, output):
-        logits = output[0]
-        if hasattr(gate, "e_score_correction_bias"):
-            logits = logits.sigmoid() + gate.e_score_correction_bias
-        logits = logits.sort(-1, descending=True).values
-        margins.append((logits[:, gate.top_k - 1] - logits[:, gate.top_k]).min().item())
+    def record(scores, k, *args, **kwargs):
+        # a router's are [tokens, experts]
+        if scores.dim() == 2 and k < scores.shape[-1]:
+            ranked = scores.float().sort(-1, descending=True).values
+            margins.append((ranked[:, k - 1] - ranked[:, k]).min().item())
+        return topk(scores, k, *args, **kwargs)
 
-    hooks = [gate.register_forward_hook(record) for gate in gates]
+    torch.topk = record
     greedy(model, prompt)
-    for hook in hooks:
-        hook.remove()
+    torch.topk = topk
     return min(margins) > ROUTER_MARGIN
 
 
@@ -1048,6 +1492,9 @@ def main():
                 prompt = torch.randint(len(SPECIALS), VOCAB - 5, (PROMPT_LEN,)).tolist()
                 (work / str(seed)).mkdir(exist_ok=True)
                 checkpoint = llama_cpp.write_checkpoint(work / str(seed) / name, config, tensors)
+                # empty for a model transformers has
+                for file in (args.remote_code / name).glob("*.py"):
+                    shutil.copy(file, checkpoint)
                 if name not in CLEAR_ROUTES or choices_are_clear(name, python_model(checkpoint), prompt):
                     break
             if name.startswith("chameleon"):
@@ -1057,7 +1504,9 @@ def main():
             for file in ["config.json", "model.safetensors"]:
                 shutil.copy(checkpoint / file, out / file)
 
-            gguf = out / "model.gguf"
+            fp8 = "quantization_config" in config
+            # stands for the same values as the case without FP8
+            gguf = (work if fp8 else out) / "model.gguf"
             if name.startswith("plamo"):
                 patch_plamo_converter()
             if name == "dots3":
@@ -1072,9 +1521,6 @@ def main():
                 wide = llama_cpp.retype(gguf, work / f"{name}.f32.gguf", llama_cpp.ROUNDED_TYPES, "F32")
                 _, tokens, logits = llama_cpp.run(program, wide, prompt)
             if python_model:
-                # empty for a model transformers has
-                for file in (args.remote_code / name).glob("*.py"):
-                    shutil.copy(file, checkpoint)
                 python_tokens, python_logits = greedy(python_model(checkpoint), prompt)
                 if logits:
                     worst = llama_cpp.largest_difference(python_logits, logits)

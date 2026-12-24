@@ -9,7 +9,7 @@ use crate::Constraint;
 mod byte_tokenizer;
 use byte_tokenizer::{ByteTokenizer, ByteTokenizerEnv};
 
-// an ended grammar allows only its EOS; a name-guessed one the model never stops on (a pad) is sampled as text
+// an ended grammar allows only its EOS tokens; a name-guessed one the model never stops on (a pad) is sampled as text
 pub fn build_llg_factory(mut tokenizer: Tokenizer, eos: &[u32]) -> Result<Arc<ParserFactory>> {
     let decoder = match tokenizer.get_decoder() {
         Some(DecoderWrapper::Sequence(sequence)) if sequence.get_decoders().len() == 1 => {
@@ -41,12 +41,7 @@ pub fn build_llg_factory(mut tokenizer: Tokenizer, eos: &[u32]) -> Result<Arc<Pa
         .collect();
 
     let bt = ByteTokenizer::from_tokenizer(tokenizer)?;
-    let mut info = bt.tokrx_info();
-    if let Some(&model_eos) = eos.first()
-        && !eos.contains(&info.tok_eos)
-    {
-        info.tok_eos = model_eos;
-    }
+    let info = bt.tokrx_info();
     let mut token_bytes = bt.token_bytes();
 
     // Fix up special tokens that from_tokenizer() may have missed.
@@ -73,7 +68,15 @@ pub fn build_llg_factory(mut tokenizer: Tokenizer, eos: &[u32]) -> Result<Arc<Pa
         }
     }
 
-    let tok_trie = toktrie::TokTrie::from(&info, &token_bytes);
+    let mut tok_trie = toktrie::TokTrie::from(&info, &token_bytes);
+    let eos: Vec<u32> = eos
+        .iter()
+        .copied()
+        .filter(|&id| (id as usize) < token_bytes.len())
+        .collect();
+    if !eos.is_empty() {
+        tok_trie = tok_trie.with_eos_tokens(&eos);
+    }
     let env = ByteTokenizerEnv {
         tokenizer: bt,
         tok_trie,
@@ -273,7 +276,7 @@ mod tests {
 
     // a grammar that has ended must end on the model's stop token, not the tokenizer's name-guessed `<|endoftext|>`
     #[test]
-    fn an_ended_grammar_allows_the_model_eos_not_a_pad() {
+    fn an_ended_grammar_allows_each_model_eos_not_a_pad() {
         use tokenizers::{
             AddedToken, decoders::byte_level::ByteLevel as ByteLevelDecoder,
             models::bpe::BpeBuilder,
@@ -288,16 +291,23 @@ mod tests {
         tok.add_tokens([
             AddedToken::from("<|endoftext|>", true),
             AddedToken::from("<|stop_here|>", true),
+            AddedToken::from("<|turn_over|>", true),
         ])
         .unwrap();
         let pad = tok.token_to_id("<|endoftext|>").unwrap();
         let stop = tok.token_to_id("<|stop_here|>").unwrap();
-        let factory = build_llg_factory(tok, &[stop]).unwrap();
+        let turn_over = tok.token_to_id("<|turn_over|>").unwrap();
+        let factory = build_llg_factory(tok, &[stop, turn_over]).unwrap();
         let mut matcher =
             constraint_from_llg_grammar(&factory, TopLevelGrammar::from_regex("a")).unwrap();
         matcher.consume_token(0).unwrap();
         let mask = matcher.compute_mask_or_eos().unwrap();
-        assert!(mask.is_allowed(stop), "the model's EOS ends the grammar");
+        for eos in [stop, turn_over] {
+            assert!(
+                mask.is_allowed(eos),
+                "each EOS of the model's ends the grammar"
+            );
+        }
         assert!(!mask.is_allowed(pad), "the pad is never sampled");
     }
 }

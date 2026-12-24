@@ -29,6 +29,7 @@ const SUPPORTED_ALTERNATE_EOS: &[&str] = &[
     "<|end_of_text|>",  // Hermes
     "<|end|>",          // Phi-3, Phi-3.5
     "<|eot_id|>",       // Llama 3
+    "<|ifm|im_end|>",   // K2 Horizon
 ];
 
 // a Harmony turn ends on its return or a tool call, as llama.cpp's and the checkpoints' generation configs end it;
@@ -482,6 +483,32 @@ mod tests {
         assert_eq!(
             calculate_eos_tokens(&template, Some(&gen_conf), &tokenizer).unwrap(),
             vec![5, 6]
+        );
+    }
+
+    // K2 Horizon's GGUFs name only `<|endoftext|>`
+    #[test]
+    fn a_k2_horizon_turn_ends_where_its_template_ends_one() {
+        use ahash::AHashMap;
+        use tokenizers::models::wordlevel::WordLevel;
+
+        const TURN_END: &str = "<|ifm|im_end|>";
+        let vocab = AHashMap::from([
+            ("<unk>".to_string(), 0),
+            ("<|endoftext|>".to_string(), 1),
+            (TURN_END.to_string(), 2),
+        ]);
+        let words = WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("<unk>".to_string());
+        let template: ChatTemplate = serde_json::from_value(serde_json::json!({
+            "eos_token": "<|endoftext|>",
+            "chat_template": format!("{{{{ x }}}}{TURN_END}")
+        }))
+        .unwrap();
+        assert_eq!(
+            calculate_eos_tokens(&template, None, &Tokenizer::new(words.build().unwrap())).unwrap(),
+            vec![1, 2]
         );
     }
 

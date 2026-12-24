@@ -41,25 +41,35 @@ pub mod exaone4;
 pub mod internlm;
 mod moe;
 mod mtp;
+mod output_gate;
 pub mod qwen3_vl;
 mod rope_parameters;
 mod stream;
+mod value_experts;
 
 pub use crate::ops::ExpertGroups;
 use alibi::AlibiBias;
 pub use alibi::{Alibi, AlibiScaling};
 pub use eagle3::{EAGLE3_TAPS, Eagle3Config, Eagle3Drafter, Eagle3Target};
-pub use moe::{BLOCK_SPARSE_MOE, MoeRouting, MoeSpec, SelectionBias, SharedExpertSpec, SparseMoe};
+use moe::MoeParts;
+pub use moe::{
+    BLOCK_SPARSE_MOE, GroupExpertsSpec, MoeRouting, MoeSpec, RouterScore, RouterSpec,
+    ScoredRouting, SelectionBias, SharedExpertSpec, SparseMoe,
+};
 pub use mtp::{MtpBlock, MtpHead, MtpHeadParts, MtpSpec, StandardMtpBlock};
-pub use rope_parameters::{RopeParameters, RopeShape};
+use output_gate::LoadedGate;
+pub use output_gate::{GateAct, OutputGate};
+pub use rope_parameters::{LayerRopeParameters, RopeParameters, RopeShape};
+use value_experts::ValueExperts;
+pub use value_experts::ValueExpertsSpec;
 
 /// A layer's feed-forward, dense or routed, as most checkpoints name it.
 pub const MLP: &str = "mlp";
+const FULL_ATTENTION: &str = "full_attention";
+const SLIDING_ATTENTION: &str = "sliding_attention";
 const DEFAULT_ROPE_THETA: f32 = 10_000.0;
 const MERGED_GATE_UP_CHUNKS: usize = 2;
 const O_PROJ: &str = "o_proj";
-const GATE_PROJ: &str = "gate_proj";
-const GATE_BIAS: &str = "gate_bias";
 const EXL3_TRELLIS: &str = "trellis";
 // draft tokens per step when `--mtp-n-predict` names none; one MTP layer chained this deep stays well accepted
 pub const DEFAULT_MTP_N_PREDICT: usize = 2;
@@ -99,6 +109,11 @@ pub enum RopeKind {
         theta: f32,
         rotary_dim: usize,
         is_gpt_neox: Option<bool>,
+    },
+    /// The `rotary_dim / 2` fastest pairs of a rotation over the whole head, the others left alone (K2 Horizon).
+    FastestPairs {
+        theta: f32,
+        rotary_dim: usize,
     },
     /// Llama 3 or linear scaling, with the checkpoint's `rope_freqs.weight` factors when it has them.
     Llama3 {
@@ -151,6 +166,10 @@ pub enum NormKind {
     LayerPerHead,
     /// The same without the bias (Command R+).
     LayerPerHeadNoBias,
+    /// An RMS norm of each run of `width` features, one weight over all of them (K2 Horizon).
+    GroupedRms {
+        width: usize,
+    },
 }
 
 /// A layer's norm names; a sandwich adds post norms (Gemma 2, GLM4), no `pre_ffn` makes it parallel (Phi-2).
@@ -345,6 +364,32 @@ impl Default for LayerLoops {
     }
 }
 
+/// A config's `layer_types` as [`DecoderSpec::layer_windows`].
+pub fn windows_by_type(
+    types: &[String],
+    num_layers: usize,
+    window: Option<usize>,
+) -> Result<Vec<Option<usize>>> {
+    if types.len() != num_layers {
+        inference_tensor::bail!(
+            "`layer_types` has {} entries for {num_layers} layers",
+            types.len()
+        );
+    }
+    let window = window.filter(|&window| window > 0);
+    types
+        .iter()
+        .map(|kind| match (kind.as_str(), window) {
+            (FULL_ATTENTION, _) => Ok(None),
+            (SLIDING_ATTENTION, Some(window)) => Ok(Some(window)),
+            (SLIDING_ATTENTION, None) => {
+                inference_tensor::bail!("sliding layers need a `sliding_window`")
+            }
+            (other, _) => inference_tensor::bail!("unknown layer type `{other}`"),
+        })
+        .collect()
+}
+
 /// The shape and switches of one decoder stack; a model's config builds it.
 #[derive(Clone, Debug, Default)]
 pub struct DecoderSpec {
@@ -375,8 +420,11 @@ pub struct DecoderSpec {
     /// The RoPE sliding layers take instead, as Gemma 3's local layers do.
     pub local_rope: Option<RopeKind>,
     pub attention_temperature: Option<AttentionTemperature>,
-    /// What the heads give is multiplied by `sigmoid(gate_proj(x) + gate_bias)`, one bias a head, before `o_proj` (Beam).
-    pub head_gate: bool,
+    pub output_gate: Option<OutputGate>,
+    /// The sliding layers' heads, where they have their own count (Laguna).
+    pub local_heads: Option<usize>,
+    /// Routed experts in place of `v_proj`, on the layers whose feed-forward routes over experts too.
+    pub value_experts: Option<ValueExpertsSpec>,
     /// One entry per layer: the sliding window it attends over, or `None` for full attention.
     pub layer_windows: Vec<Option<usize>>,
     pub loops: LayerLoops,
@@ -416,6 +464,8 @@ pub struct DecoderSpec {
     pub mlp_bias: bool,
     /// Experts in place of the dense MLP, except on the layers the spec lists as dense.
     pub moe: Option<MoeSpec>,
+    pub router: RouterSpec,
+    pub group_experts: Option<GroupExpertsSpec>,
     pub lm_head_bias: bool,
     /// The lm_head is stored unquantized even in a quantized checkpoint.
     pub unquantized_lm_head: bool,
@@ -452,6 +502,14 @@ impl DecoderSpec {
     /// The window the stack's sliding layers share; the mask is built once for all of them.
     pub fn sliding_window(&self) -> Option<usize> {
         self.layer_windows.iter().flatten().next().copied()
+    }
+
+    /// The heads of layer `layer`.
+    fn heads(&self, layer: usize) -> usize {
+        match self.local_heads {
+            Some(heads) if self.layer_windows[layer].is_some() => heads,
+            _ => self.num_heads,
+        }
     }
 
     fn rope(
@@ -569,6 +627,24 @@ impl DecoderSpec {
                 is_gpt_neox.unwrap_or(is_gptx),
                 dtype,
             ),
+            RopeKind::FastestPairs { theta, rotary_dim } => {
+                let pairs = self.head_dim / 2;
+                let rotated = rotary_dim / 2;
+                if rotated > pairs {
+                    inference_tensor::bail!("{rotary_dim} rotated features of {}", self.head_dim);
+                }
+                let mut inv_freq = vec![0f32; pairs];
+                for (i, freq) in inv_freq[..rotated].iter_mut().enumerate() {
+                    *freq = 1. / theta.powf((2 * i) as f32 / *rotary_dim as f32);
+                }
+                RotaryEmbedding::from_inv_freq(
+                    inv_freq,
+                    self.max_position_embeddings,
+                    device,
+                    is_gptx,
+                    dtype,
+                )
+            }
             RopeKind::Yarn(yarn) => RotaryEmbedding::new_yarn(yarn, device, is_gptx, dtype),
             RopeKind::Gemma3 { theta, scaling } => {
                 let spec = Gemma3RopeSpec {
@@ -675,9 +751,15 @@ enum QkvProj {
     Split {
         q: Arc<dyn QuantMethod>,
         k: Arc<dyn QuantMethod>,
-        v: Arc<dyn QuantMethod>,
+        v: ValueProj,
     },
     Fused(Arc<dyn QuantMethod>),
+}
+
+/// What makes the values: a projection, or experts a router picks.
+enum ValueProj {
+    Proj(Arc<dyn QuantMethod>),
+    Experts(Box<ValueExperts>),
 }
 
 /// Separate q/k/v/o projections, optional per-head q/k RMS norm, RoPE, and the engine's attention dispatch.
@@ -696,7 +778,7 @@ pub struct AttentionBlock {
     eager_attention_f32: bool,
     attention_temperature: Option<AttentionTemperature>,
     no_rope_scale: Option<NoRopeScale>,
-    head_gate: Option<HeadGate>,
+    output_gate: Option<LoadedGate>,
     paged_attn: Option<PagedAttention>,
     sdpa_params: SdpaParams,
 }
@@ -776,6 +858,16 @@ pub trait LayerFfn: Send + Sync {
         self.forward(xs)
     }
 
+    /// [`LayerFfn::forward_routed`] beside the layer's own input, before any norm, for a router that reads that.
+    fn forward_in_layer(
+        &self,
+        xs: &Tensor,
+        _layer_input: &Tensor,
+        experts: Option<&TokenExperts>,
+    ) -> Result<Tensor> {
+        self.forward_routed(xs, experts)
+    }
+
     /// The feed-forward's name in the layer.
     fn name(&self) -> &'static str {
         MLP
@@ -788,6 +880,9 @@ pub trait LayerFfn: Send + Sync {
 
     /// The tensors ISQ leaves alone, under [`LayerFfn::name`].
     fn add_residual(&self, _uvb: &UnVarBuilder) {}
+
+    /// The tensors ISQ leaves alone that this feed-forward keeps in the layer, outside its own module.
+    fn add_layer_residual(&self, _uvb_l: &UnVarBuilder) {}
 
     /// The tensors, under [`LayerFfn::name`], that a MoE-experts-only ISQ also leaves alone.
     fn add_projections(&self, _uvb: &UnVarBuilder) {}
@@ -819,7 +914,21 @@ impl LayerFfn for Ffn {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
             Self::Dense(mlp, _) => mlp.forward(xs),
-            Self::Moe(moe) => moe.forward(xs),
+            Self::Moe(moe) if moe.reads_layer_input() => {
+                inference_tensor::bail!("this router reads its layer's input")
+            }
+            Self::Moe(moe) => moe.forward(xs, xs),
+        }
+    }
+    fn forward_in_layer(
+        &self,
+        xs: &Tensor,
+        layer_input: &Tensor,
+        experts: Option<&TokenExperts>,
+    ) -> Result<Tensor> {
+        match self {
+            Self::Moe(moe) if moe.reads_layer_input() => moe.forward(xs, layer_input),
+            _ => self.forward_routed(xs, experts),
         }
     }
     fn name(&self) -> &'static str {
@@ -841,6 +950,11 @@ impl LayerFfn for Ffn {
         match self {
             Self::Dense(mlp, _) => mlp.add_residual(uvb),
             Self::Moe(moe) => moe.add_residual(uvb),
+        }
+    }
+    fn add_layer_residual(&self, uvb_l: &UnVarBuilder) {
+        if let Self::Moe(moe) = self {
+            moe.add_layer_residual(uvb_l);
         }
     }
     fn add_projections(&self, uvb: &UnVarBuilder) {
@@ -969,6 +1083,11 @@ impl LayerBuilder for StandardLayers<'_> {
                 spec.hidden_act,
                 load,
                 place(moe.name),
+                MoeParts {
+                    router: spec.router,
+                    group_experts: spec.group_experts,
+                    layer_vb: load.mapper.set_device(load.layer_idx, vb.clone(), false),
+                },
             )?;
             return Ok((attention, Ffn::Moe(Box::new(experts))));
         }
@@ -1023,27 +1142,6 @@ impl LayerBuilder for StandardLayers<'_> {
     }
 }
 
-// `sigmoid(gate_proj(x) + gate_bias)` on each head's output
-struct HeadGate {
-    proj: Arc<dyn QuantMethod>,
-    // `[heads, 1]`
-    bias: Tensor,
-}
-
-impl HeadGate {
-    fn forward(&self, xs: &Tensor, heads_out: &Tensor) -> Result<Tensor> {
-        let gate = self.proj.forward(xs)?;
-        let (b_sz, q_len, width) = gate.dims3()?;
-        let heads = self.bias.dim(0)?;
-        let gate = gate
-            .reshape((b_sz, q_len, heads, width / heads))?
-            .to_dtype(self.bias.dtype())?
-            .broadcast_add(&self.bias)?;
-        let gate = inference_tensor::nn::ops::sigmoid(&gate)?.reshape((b_sz, q_len, width))?;
-        heads_out * gate.to_dtype(heads_out.dtype())?
-    }
-}
-
 impl AttentionBlock {
     fn new(
         spec: &DecoderSpec,
@@ -1064,7 +1162,13 @@ impl AttentionBlock {
         let qc = &spec.quantization_config;
         let place = |name| mapper.set_device(layer_idx, vb.pp(name), loading_isq);
         let o_proj_name = spec.o_proj_name.unwrap_or(O_PROJ);
-        let (q_size, kv_size) = (spec.num_heads * head_dim, spec.num_kv_heads * head_dim);
+        let num_heads = spec.heads(layer_idx);
+        let (q_size, kv_size) = (num_heads * head_dim, spec.num_kv_heads * head_dim);
+        let value_experts = spec.value_experts.as_ref().filter(|_| {
+            spec.moe
+                .as_ref()
+                .is_some_and(|moe| !moe.dense_layers.contains(&layer_idx))
+        });
         let (qkv, o_proj, world_size, n_kv_groups) = if spec.fused_qkv {
             let qkv = spec.replicated_linear(
                 input,
@@ -1073,7 +1177,7 @@ impl AttentionBlock {
                 place(spec.module_names.qkv_proj),
             )?;
             let o_proj = spec.replicated_linear(q_size, hidden, spec.o_bias, place(o_proj_name))?;
-            let n_kv_groups = spec.num_heads / spec.num_kv_heads;
+            let n_kv_groups = num_heads / spec.num_kv_heads;
             (QkvProj::Fused(qkv), o_proj, 1, n_kv_groups)
         } else {
             let q =
@@ -1090,11 +1194,20 @@ impl AttentionBlock {
                     place(name),
                 )
             };
-            let (k, v) = (kv("k_proj")?, kv("v_proj")?);
+            let k = kv("k_proj")?;
+            let v = match value_experts {
+                Some(experts) => ValueProj::Experts(Box::new(ValueExperts::new(
+                    experts,
+                    (input, kv_size),
+                    load,
+                    &vb,
+                )?)),
+                None => ValueProj::Proj(kv("v_proj")?),
+            };
             let o_proj =
                 RowParallelLayer::new(q_size, hidden, qc, spec.o_bias, comm, place(o_proj_name))?;
             let n_kv_groups =
-                inference_quant::compute_n_kv_groups(spec.num_kv_heads, spec.num_heads, comm)?;
+                inference_quant::compute_n_kv_groups(spec.num_kv_heads, num_heads, comm)?;
             (
                 QkvProj::Split { q, k, v },
                 o_proj,
@@ -1110,7 +1223,7 @@ impl AttentionBlock {
                     QkNorm::FullWidth { .. } if world_size > 1 => inference_tensor::bail!(
                         "a q/k norm over the whole projection does not split across tensor-parallel ranks"
                     ),
-                    QkNorm::FullWidth { .. } => (spec.num_heads * head_dim, spec.num_kv_heads * head_dim),
+                    QkNorm::FullWidth { .. } => (q_size, kv_size),
                     _ => (head_dim, head_dim),
                 };
                 let kind = spec.qk_norm_kind.unwrap_or(spec.norm);
@@ -1124,7 +1237,7 @@ impl AttentionBlock {
                         let vb = mapper.set_device(layer_idx, vb.pp(names[0]), false);
                         Norm::per_head(kind, (heads, head_dim), spec.rms_norm_eps, vb)
                     };
-                    return Ok((placement, norm(&q, spec.num_heads)?, norm(&k, spec.num_kv_heads)?));
+                    return Ok((placement, norm(&q, num_heads)?, norm(&k, spec.num_kv_heads)?));
                 }
                 let norm = |names: Vec<&str>, width: usize| -> Result<Norm> {
                     let width = width / names.len();
@@ -1147,31 +1260,15 @@ impl AttentionBlock {
                 Ok((placement, norm(q, q_width)?, norm(k, k_width)?))
             })
             .transpose()?;
-        let num_heads = spec.num_heads / world_size;
+        let output_gate = spec
+            .output_gate
+            .map(|gate| LoadedGate::new(gate, spec, (num_heads, input), load, &vb))
+            .transpose()?;
+        let num_heads = num_heads / world_size;
         let num_kv_heads = (spec.num_kv_heads / world_size).max(1);
         if spec.alibi.is_some() && (paged_attn.is_some() || world_size > 1) {
             inference_tensor::bail!("ALiBi runs without PagedAttention and tensor parallelism");
         }
-        let head_gate = spec
-            .head_gate
-            .then(|| -> Result<_> {
-                let shard = crate::moe::shard(0, comm.rank(), comm.world_size());
-                let bias = mapper
-                    .set_device(layer_idx, vb.clone(), false)
-                    .get_with_hints(spec.num_heads, GATE_BIAS, shard)?;
-                Ok(HeadGate {
-                    proj: ColumnParallelLayer::new(
-                        input,
-                        q_size,
-                        qc,
-                        false,
-                        comm,
-                        place(GATE_PROJ),
-                    )?,
-                    bias: bias.unsqueeze(1)?,
-                })
-            })
-            .transpose()?;
         let alibi = spec
             .alibi
             .map(|alibi| {
@@ -1194,7 +1291,7 @@ impl AttentionBlock {
             eager_attention_f32: spec.eager_attention_f32,
             attention_temperature: spec.attention_temperature,
             no_rope_scale: spec.no_rope_scale,
-            head_gate,
+            output_gate,
             paged_attn,
             sdpa_params: SdpaParams {
                 n_kv_groups,
@@ -1220,7 +1317,16 @@ impl AttentionBlock {
     ) -> Result<Tensor> {
         let (b_sz, q_len, _) = xs.dims3()?;
         let (q, k, v) = match &self.qkv {
-            QkvProj::Split { q, k, v } => crate::ops::qkv_projections(xs, &**q, &**k, &**v)?,
+            QkvProj::Split {
+                q,
+                k,
+                v: ValueProj::Proj(v),
+            } => crate::ops::qkv_projections(xs, &**q, &**k, &**v)?,
+            QkvProj::Split {
+                q,
+                k,
+                v: ValueProj::Experts(v),
+            } => (q.forward(xs)?, k.forward(xs)?, v.forward(xs)?),
             QkvProj::Fused(qkv) => {
                 let qkv = qkv.forward(xs)?;
                 let q_size = self.num_heads * self.head_dim;
@@ -1322,7 +1428,7 @@ impl AttentionBlock {
         } else {
             attn_output.reshape((b_sz, q_len, ()))?
         };
-        match &self.head_gate {
+        match &self.output_gate {
             Some(gate) => self.o_proj.forward(&gate.forward(xs, &attn_output)?),
             None => self.o_proj.forward(&attn_output),
         }
@@ -1492,11 +1598,15 @@ impl LayerAttention for AttentionBlock {
     }
     fn add_residual(&self, uvb: &UnVarBuilder) {
         self.qk_norm_residual(uvb);
-        if let Some(gate) = &self.head_gate {
-            uvb.add_tensor(
-                GATE_BIAS,
-                gate.bias.flatten_all().expect("a contiguous bias"),
-            );
+        if let Some(gate) = &self.output_gate {
+            gate.add_residual(uvb);
+        }
+        if let QkvProj::Split {
+            v: ValueProj::Experts(v),
+            ..
+        } = &self.qkv
+        {
+            v.add_residual(uvb);
         }
     }
     fn add_projections(&self, uvb: &UnVarBuilder) {
@@ -1504,13 +1614,16 @@ impl LayerAttention for AttentionBlock {
             QkvProj::Split { q, k, v } => {
                 uvb.pp("q_proj").add(q);
                 uvb.pp("k_proj").add(k);
-                uvb.pp("v_proj").add(v);
+                match v {
+                    ValueProj::Proj(v) => uvb.pp("v_proj").add(v),
+                    ValueProj::Experts(v) => v.add_projection(uvb),
+                }
             }
             QkvProj::Fused(qkv) => uvb.pp(self.qkv_proj_name).add(qkv),
         }
         uvb.pp(self.o_proj_name).add(&self.o_proj);
-        if let Some(gate) = &self.head_gate {
-            uvb.pp(GATE_PROJ).add(&gate.proj);
+        if let Some(gate) = &self.output_gate {
+            gate.add_projection(uvb);
         }
     }
 }
@@ -1530,6 +1643,12 @@ pub enum Norm {
         // `(heads, 1, head_dim)`
         weight: Tensor,
         bias: Option<Tensor>,
+    },
+    GroupedRms {
+        // ones, `(width)`: the scale each run of features is normed with
+        bare: Tensor,
+        weight: Tensor,
+        eps: f64,
     },
 }
 
@@ -1552,6 +1671,16 @@ impl Norm {
                 Tensor::zeros(size, vb.dtype(), vb.device())?,
                 eps,
             )),
+            NormKind::GroupedRms { width } => {
+                if width == 0 || !size.is_multiple_of(width) {
+                    inference_tensor::bail!("a norm of {size} features in runs of {width}");
+                }
+                Self::GroupedRms {
+                    bare: Tensor::ones(width, DType::F32, vb.device())?,
+                    weight: vb.get(size, "weight")?,
+                    eps,
+                }
+            }
             NormKind::LayerPerHead | NormKind::LayerPerHeadNoBias => {
                 inference_tensor::bail!("only q and k have heads to norm apart")
             }
@@ -1589,6 +1718,21 @@ impl Norm {
                     None => Ok(scaled),
                 }
             }
+            Self::GroupedRms { bare, weight, eps } => {
+                let width = bare.dim(0)?;
+                let runs = xs.dim(D::Minus1)? / width;
+                let mut grouped = xs.dims().to_vec();
+                grouped.pop();
+                grouped.extend([runs, width]);
+                crate::ops::rms_norm(
+                    &xs.to_dtype(DType::F32)?.reshape(grouped)?,
+                    bare,
+                    *eps as f32,
+                )?
+                .reshape(xs.shape())?
+                .broadcast_mul(&weight.to_dtype(DType::F32)?)?
+                .to_dtype(xs.dtype())
+            }
             Self::Rms(norm) => norm.forward(xs),
             Self::Gemma(norm) => norm.forward(xs),
             Self::Layer(norm) | Self::Bare(norm) => norm.forward(xs),
@@ -1613,9 +1757,11 @@ impl Norm {
             Self::Rms(norm) => norm.forward_residual(x, residual),
             Self::Gemma(norm) => norm.forward_residual(x, residual),
             Self::F32Rms(norm) => norm.forward_residual(x, residual),
-            Self::Layer(_) | Self::Bare(_) | Self::Split(_) | Self::PerHead { .. } => {
-                self.forward(x)? + residual
-            }
+            Self::Layer(_)
+            | Self::Bare(_)
+            | Self::Split(_)
+            | Self::PerHead { .. }
+            | Self::GroupedRms { .. } => self.forward(x)? + residual,
         }
     }
 
@@ -1628,7 +1774,8 @@ impl Norm {
             | Self::Layer(_)
             | Self::Bare(_)
             | Self::Split(_)
-            | Self::PerHead { .. } => {
+            | Self::PerHead { .. }
+            | Self::GroupedRms { .. } => {
                 let xs = (x + residual)?;
                 let normed = self.forward(&xs)?;
                 Ok((xs, normed))
@@ -1653,7 +1800,9 @@ impl Norm {
             (Self::F32Rms(norm), Self::F32Rms(next)) => {
                 norm.forward_residual_then_rms_norm(x, residual, next)
             }
-            (Self::Layer(_), Self::Layer(_)) | (Self::Bare(_), Self::Bare(_)) => {
+            (Self::Layer(_), Self::Layer(_))
+            | (Self::Bare(_), Self::Bare(_))
+            | (Self::GroupedRms { .. }, Self::GroupedRms { .. }) => {
                 let xs = self.forward_residual(x, residual)?;
                 let normed = next.forward(&xs)?;
                 Ok((xs, normed))
@@ -1669,6 +1818,7 @@ impl Norm {
             Self::Layer(norm) => uvb.add(norm),
             Self::F32Rms(norm) => uvb.add(norm),
             Self::Bare(_) => {}
+            Self::GroupedRms { weight, .. } => uvb.add_tensor("weight", weight.clone()),
             Self::Split(_) => unreachable!("each part goes under its own name"),
             Self::PerHead { weight, bias, .. } => {
                 for (name, tensor) in [("weight", Some(weight)), ("bias", bias.as_ref())] {
@@ -1689,7 +1839,8 @@ impl Norm {
             | Self::F32Rms(_)
             | Self::Bare(_)
             | Self::Split(_)
-            | Self::PerHead { .. } => None,
+            | Self::PerHead { .. }
+            | Self::GroupedRms { .. } => None,
         }
     }
 }
@@ -1823,17 +1974,28 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
             if let Some((post_attn, post_ffn)) = &self.norms.post {
                 // post-norm: each sublayer's output is normed before its residual add
                 let xs = post_attn.forward_residual(&xs, residual)?;
-                let mlp_out = self.mlp.forward_routed(&xs, ctx.token_experts())?;
+                let mlp_out = self
+                    .mlp
+                    .forward_in_layer(&xs, residual, ctx.token_experts())?;
                 return post_ffn.forward_residual(&mlp_out, &xs);
             }
-            return (xs + self.mlp.forward_routed(&normed, ctx.token_experts())?)? + residual;
+            let mlp_out = self
+                .mlp
+                .forward_in_layer(&normed, residual, ctx.token_experts())?;
+            return (xs + mlp_out)? + residual;
         };
         let Some((post_attn, post_ffn)) = &self.norms.post else {
+            let layer_input = residual;
             let (residual, normed) = pre_ffn.forward_add(&xs, residual)?;
-            return residual + self.mlp.forward_routed(&normed, ctx.token_experts())?;
+            let mlp_out = self
+                .mlp
+                .forward_in_layer(&normed, layer_input, ctx.token_experts())?;
+            return residual + mlp_out;
         };
         let (xs, mlp_in) = post_attn.forward_residual_then_norm(&xs, residual, pre_ffn)?;
-        let mlp_out = self.mlp.forward_routed(&mlp_in, ctx.token_experts())?;
+        let mlp_out = self
+            .mlp
+            .forward_in_layer(&mlp_in, residual, ctx.token_experts())?;
         post_ffn.forward_residual(&mlp_out, &xs)
     }
 }
@@ -2320,6 +2482,7 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             layer.self_attn.add_residual(&uvb_l.pp(modules.self_attn));
             let uvb_ffn = uvb_l.pp(layer.mlp.name());
             layer.mlp.add_residual(&uvb_ffn);
+            layer.mlp.add_layer_residual(&uvb_l);
             if with_projections {
                 layer
                     .self_attn
@@ -2439,6 +2602,10 @@ impl CausalLm {
             cfg,
         )?;
         model.logit_scale = spec.logit_scale;
+        model.windowed_cfg = spec.local_heads.map(|heads| ModelConfigMetadata {
+            num_attn_heads: heads / world_size,
+            ..model.cfg.clone()
+        });
         model.muted = MutedTokens::new(&spec.muted_tokens, spec.vocab_size, &model.stack.device)?;
         model.mtp = mtp.map(|head| Box::new(head) as Box<dyn mtp::BuiltinMtpHead>);
         Ok(model)

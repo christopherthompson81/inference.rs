@@ -1,8 +1,10 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+bert_embed bf16 widened:convert_bf16
+bert_embed f16 widened:widen_f16
 jina_v3_embed bf16 widened:convert_bf16
-jina_v3_embed f16 widened:convert_f16
+jina_v3_embed f16 widened:convert_f16,widen_f16
 nomic_bert_embed bf16 widened:convert_bf16
-nomic_bert_embed f16 widened:convert_f16
+nomic_bert_embed f16 widened:convert_f16,widen_f16
 nomic_bert_moe_embed bf16 widened:convert_bf16
 nomic_bert_moe_embed f16 widened:convert_f16,widen_f16
 modern_bert_embed bf16 widened:convert_bf16
@@ -12,14 +14,14 @@ neo_bert_embed f16 widened:convert_f16
 llama_embed bf16 widened:convert_bf16
 llama_embed f16 widened:convert_f16,widen_f16
 qwen3_embed bf16 widened:convert_bf16
-qwen3_embed f16 widened:convert_f16
+qwen3_embed f16 widened:convert_f16,widen_f16
 laya_decision bf16 widened:convert_bf16
 laya_decision f16 widened:convert_f16,widen_f16
 gguf_bert_embed bf16 widened:convert_bf16,convert_f16_bf16
-gguf_bert_embed f16 widened:convert_f16_f16,convert_half_f16
+gguf_bert_embed f16 widened:convert_f16_f16,convert_half_f16,widen_f16
 gguf_modern_bert_embed bf16 widened:convert_bf16,convert_f16_bf16
 gguf_modern_bert_embed f16 widened:convert_f16_f16,widen_f16
 gguf_nomic_moe_embed bf16 widened:convert_bf16,convert_f16_bf16
 gguf_nomic_moe_embed f16 widened:convert_f16_f16,convert_half_f16,widen_f16
 gguf_qwen3_embed bf16 widened:convert_bf16,convert_f16_bf16
-gguf_qwen3_embed f16 widened:convert_f16_f16,convert_half_f16
+gguf_qwen3_embed f16 widened:convert_f16_f16,convert_half_f16,widen_f16

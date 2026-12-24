@@ -61,6 +61,8 @@ pub mod t5;
 
 inference_nn::json_config!(
     afmoe::AfmoeConfig,
+    afmoe::KolibriConfig,
+    afmoe::LagunaConfig,
     bailing_moe::BailingMoeConfig,
     beam::BeamConfig,
     bert::Config,

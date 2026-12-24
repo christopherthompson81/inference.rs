@@ -1,3 +1,5 @@
+mod routed_decoders;
+
 use super::normal_registry::CanonicalGgufArchitecture;
 use anyhow::{Context, Result, bail};
 use inference_nn::loaders::NormalLoaderType;
@@ -72,6 +74,10 @@ pub fn build_normal_bindings(
     }
     if matches!(loader, NormalLoaderType::DeepSeekV4) {
         return deepseek4_bindings(archive, architecture);
+    }
+    if let Some(bindings) = routed_decoders::routed_decoder_bindings(archive, loader, architecture)?
+    {
+        return Ok(bindings);
     }
     // Nemotron-H's tensors with no attention or feed-forward, under transformers' `backbone`
     if matches!(loader, NormalLoaderType::Mamba2) {

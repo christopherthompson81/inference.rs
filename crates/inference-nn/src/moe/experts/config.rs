@@ -66,8 +66,14 @@ impl ExpertProjNames {
         up: "up_proj",
         down: "down_proj",
     };
+    /// SmallThinker's.
+    pub const BARE: Self = Self {
+        gate: "gate",
+        up: "up",
+        down: "down",
+    };
     /// Every naming family any model uses; source-weight probing tries each.
-    pub const KNOWN: [Self; 2] = [Self::DEFAULT, Self::MIXTRAL];
+    pub const KNOWN: [Self; 3] = [Self::DEFAULT, Self::MIXTRAL, Self::BARE];
 }
 
 /// Which expert kernel runs the forward.

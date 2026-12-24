@@ -11,9 +11,6 @@ use crate::{
     layers::{Activation, Llama3RopeConfig},
 };
 
-const SLIDING_ATTENTION: &str = "sliding_attention";
-const FULL_ATTENTION: &str = "full_attention";
-
 #[derive(Debug, Clone, Serialize, inference_json::FromJson)]
 pub struct RopeScaling {
     #[serde(flatten)]
@@ -61,21 +58,7 @@ impl Config {
         let Some(layer_types) = &self.layer_types else {
             inference_tensor::bail!("EXAONE 4 with a sliding window needs `layer_types`")
         };
-        if layer_types.len() != self.num_hidden_layers {
-            inference_tensor::bail!(
-                "EXAONE 4 lists {} layer types for {} layers",
-                layer_types.len(),
-                self.num_hidden_layers
-            );
-        }
-        layer_types
-            .iter()
-            .map(|kind| match kind.as_str() {
-                SLIDING_ATTENTION => Ok(Some(window)),
-                FULL_ATTENTION => Ok(None),
-                other => inference_tensor::bail!("EXAONE 4 layer type `{other}` is not supported"),
-            })
-            .collect()
+        super::windows_by_type(layer_types, self.num_hidden_layers, Some(window))
     }
 
     pub fn rope_theta(&self) -> Result<f32> {

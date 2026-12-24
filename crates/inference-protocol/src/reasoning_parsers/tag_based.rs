@@ -21,6 +21,13 @@ pub const THINK_CLOSE_TAG: &str = "</think>";
 pub const SEED_THINK_OPEN_TAG: &str = "<seed:think>";
 pub const SEED_THINK_CLOSE_TAG: &str = "</seed:think>";
 
+/// K2 Horizon's reasoning tags at high, medium and low effort.
+pub const IFM_THINK_TAGS: [(&str, &str); 3] = [
+    ("<ifm|think>", "</ifm|think>"),
+    ("<ifm|think_fast>", "</ifm|think_fast>"),
+    ("<ifm|think_faster>", "</ifm|think_faster>"),
+];
+
 /// The bare channel token (used for template detection).
 pub const CHANNEL_OPEN_TOKEN: &str = "<|channel>";
 pub const CHANNEL_CLOSE_TOKEN: &str = "<channel|>";
@@ -114,6 +121,18 @@ impl TagReasoningContext {
     pub fn new_seed_think_tags(prompt: &str) -> Self {
         let mut ctx = Self::with_tags(SEED_THINK_OPEN_TAG, SEED_THINK_CLOSE_TAG);
         ctx.in_think_block = prompt.rfind(SEED_THINK_OPEN_TAG) > prompt.rfind(SEED_THINK_CLOSE_TAG);
+        ctx
+    }
+
+    /// K2 Horizon's tags, named after its effort: the prompt opens the block.
+    pub fn new_ifm_think_tags(prompt: &str) -> Self {
+        let prompt = prompt.trim_end();
+        let opened = IFM_THINK_TAGS
+            .iter()
+            .find(|(open, _)| prompt.ends_with(open));
+        let (open, close) = opened.unwrap_or(&IFM_THINK_TAGS[0]);
+        let mut ctx = Self::with_tags(open, close);
+        ctx.in_think_block = opened.is_some();
         ctx
     }
 
@@ -531,6 +550,10 @@ impl super::ReasoningParser for TagReasoningContext {
     fn reasoning_content(&self) -> Option<String> {
         Self::reasoning_content(self)
     }
+
+    fn open_block_end(&self) -> Option<&str> {
+        self.in_think_block.then_some(self.close_tag.as_str())
+    }
 }
 
 /// Check if a chat template uses `<think>...</think>` tags.
@@ -555,6 +578,10 @@ pub fn is_think_tag_template(template: &str) -> bool {
 
 pub fn is_inkling_template(template: &str) -> bool {
     template.contains("<|message_user|>") && template.contains(INKLING_THINKING_TAG)
+}
+
+pub fn is_ifm_think_template(template: &str) -> bool {
+    template.contains("ifm|think")
 }
 
 pub fn is_seed_think_template(template: &str) -> bool {
@@ -732,6 +759,19 @@ mod tests {
             )
         );
         assert_eq!(ctx.content().as_deref(), Some("The sum is 4."));
+    }
+
+    #[test]
+    fn k2_horizon_reasons_in_the_block_its_prompt_opens() {
+        for (open, close) in super::IFM_THINK_TAGS {
+            let prompt = format!("<|ifm|im_start|>assistant\n{open}\n");
+            let mut ctx = TagReasoningContext::new_ifm_think_tags(&prompt);
+            assert_eq!(ctx.tags(), (open, close));
+            ctx.process_text(&format!("Hm.{close}Yes."));
+            ctx.finalize();
+            assert_eq!(ctx.reasoning_content().as_deref(), Some("Hm."));
+            assert_eq!(ctx.content().as_deref(), Some("Yes."));
+        }
     }
 
     #[test]

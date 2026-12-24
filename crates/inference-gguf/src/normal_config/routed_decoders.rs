@@ -1,0 +1,463 @@
+//! Configs of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE and Spark 2.5 from their GGUFs' metadata.
+
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
+
+use super::{
+    CanonicalGgufArchitecture, ExpertGating, MetadataView, NormalConfigSynthesisError,
+    StandardFields, SynthesisResult, layer_type_names, linear_or_yarn_scaling, require_full_rotary,
+};
+
+// llama.cpp's own, for files that state no pattern
+const FULL_EVERY: usize = 4;
+
+type Config = JsonMap<String, JsonValue>;
+
+fn extend<const N: usize>(config: &mut Config, entries: [(&str, JsonValue); N]) {
+    config.extend(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value)),
+    );
+}
+
+fn error<T>(message: String) -> SynthesisResult<T> {
+    Err(NormalConfigSynthesisError::new(message))
+}
+
+fn insert_experts(metadata: &MetadataView<'_>, config: &mut Config) -> SynthesisResult<()> {
+    extend(
+        config,
+        [
+            (
+                "num_experts",
+                json!(metadata.required_usize("expert_count")?),
+            ),
+            (
+                "num_experts_per_tok",
+                json!(metadata.required_usize("expert_used_count")?),
+            ),
+            (
+                "moe_intermediate_size",
+                json!(metadata.required_uniform_usize("expert_feed_forward_length")?),
+            ),
+        ],
+    );
+    Ok(())
+}
+
+/// The gating function's name, sigmoid for a file that states none.
+fn score_name(metadata: &MetadataView<'_>) -> SynthesisResult<&'static str> {
+    Ok(match metadata.expert_gating()? {
+        Some(ExpertGating::Softmax) => "softmax",
+        Some(ExpertGating::Sigmoid) | None => "sigmoid",
+    })
+}
+
+fn require_sigmoid(metadata: &MetadataView<'_>, family: &str) -> SynthesisResult<()> {
+    match metadata.expert_gating()? {
+        Some(ExpertGating::Softmax) => error(format!(
+            "{family}'s router scores with a sigmoid, not a softmax"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn leading_layers(metadata: &MetadataView<'_>) -> SynthesisResult<usize> {
+    Ok(metadata
+        .optional_usize("leading_dense_block_count")?
+        .unwrap_or(0))
+}
+
+fn weights_scale(metadata: &MetadataView<'_>) -> SynthesisResult<f64> {
+    Ok(metadata
+        .optional_f64("expert_weights_scale")?
+        .unwrap_or(1.0))
+}
+
+fn weights_norm(metadata: &MetadataView<'_>) -> SynthesisResult<bool> {
+    Ok(metadata
+        .optional_bool("expert_weights_norm")?
+        .unwrap_or(false))
+}
+
+pub(super) fn build_afmoe_family(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    match metadata.architecture {
+        CanonicalGgufArchitecture::Laguna => build_laguna(metadata),
+        CanonicalGgufArchitecture::Kolibri1 | CanonicalGgufArchitecture::Bienenelfe1 => {
+            build_kolibri(metadata)
+        }
+        _ => build_afmoe(metadata),
+    }
+}
+
+fn build_afmoe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    if fields.sliding_window.is_none() {
+        return error("AFMoE needs the size of its sliding window".to_string());
+    }
+    let layers = fields.num_hidden_layers;
+    let slides = metadata.sliding_pattern(layers)?.unwrap_or_else(|| {
+        (1..=layers)
+            .map(|nth| !nth.is_multiple_of(FULL_EVERY))
+            .collect()
+    });
+    let mut config = fields.rms_json();
+    insert_experts(metadata, &mut config)?;
+    extend(
+        &mut config,
+        [
+            ("model_type", json!("afmoe")),
+            ("head_dim", json!(fields.head_dim)),
+            ("rope_scaling", linear_or_yarn_scaling(metadata, "AFMoE")?),
+            ("layer_types", json!(layer_type_names(slides))),
+            (
+                "num_shared_experts",
+                json!(metadata.required_usize("expert_shared_count")?),
+            ),
+            ("num_dense_layers", json!(leading_layers(metadata)?)),
+            ("score_func", json!(score_name(metadata)?)),
+            ("route_norm", json!(weights_norm(metadata)?)),
+            ("route_scale", json!(weights_scale(metadata)?)),
+            ("mup_enabled", json!(true)),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
+fn build_kolibri(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    require_sigmoid(metadata, "Kolibri-1")?;
+    let expert_size = metadata.required_uniform_usize("expert_feed_forward_length")?;
+    let fields = StandardFields::read_with_intermediate_size(metadata, None, expert_size)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let Some(slides) = metadata.sliding_pattern(fields.num_hidden_layers)? else {
+        return error("Kolibri-1 needs the sliding window pattern of its layers".to_string());
+    };
+    if fields.sliding_window.is_none() {
+        return error("Kolibri-1 needs the size of its sliding window".to_string());
+    }
+    let mut config = fields.rms_json();
+    insert_experts(metadata, &mut config)?;
+    extend(
+        &mut config,
+        [
+            ("model_type", json!("bienenelfe1")),
+            ("head_dim", json!(fields.head_dim)),
+            (
+                "rope_scaling",
+                linear_or_yarn_scaling(metadata, "Kolibri-1")?,
+            ),
+            ("layer_types", json!(layer_type_names(slides))),
+            (
+                "shared_expert_intermediate_size",
+                json!(metadata.required_usize("expert_shared_feed_forward_length")?),
+            ),
+            ("norm_topk_prob", json!(weights_norm(metadata)?)),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
+/// The `rope_parameters` entry of the layers whose keys end in `suffix`.
+fn layer_rope(
+    metadata: &MetadataView<'_>,
+    suffix: &str,
+    head_dim: usize,
+    scaling: JsonValue,
+) -> SynthesisResult<JsonValue> {
+    let theta = match metadata.optional_f64(&format!("rope.freq_base{suffix}"))? {
+        Some(theta) => theta,
+        None => metadata.rope_theta(None)?,
+    };
+    let rotary = match metadata.optional_usize(&format!("rope.dimension_count{suffix}"))? {
+        Some(rotary) => rotary,
+        None => metadata
+            .optional_usize("rope.dimension_count")?
+            .unwrap_or(head_dim),
+    };
+    let mut rope = match scaling {
+        JsonValue::Object(scaling) => scaling,
+        _ => Config::new(),
+    };
+    rope.insert("rope_theta".into(), json!(theta));
+    if rotary != head_dim {
+        let share = f64::from(count(rotary)?) / f64::from(count(head_dim)?);
+        rope.insert("partial_rotary_factor".into(), json!(share));
+    }
+    Ok(JsonValue::Object(rope))
+}
+
+fn count(value: usize) -> SynthesisResult<u32> {
+    u32::try_from(value).map_err(|error| NormalConfigSynthesisError::new(error.to_string()))
+}
+
+fn build_laguna(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    require_sigmoid(metadata, "Laguna")?;
+    if !weights_norm(metadata)? {
+        return error("Laguna normalizes its experts' weights".to_string());
+    }
+    let hidden = metadata.required_usize("embedding_length")?;
+    let layers = metadata.required_usize("block_count")?;
+    let Some(heads) = metadata.per_layer_usize("attention.head_count", layers)? else {
+        return error("Laguna needs its attention head counts".to_string());
+    };
+    let head_dim = metadata.required_usize("attention.key_length")?;
+    let window = metadata.sliding_window()?;
+    let slides = match (window, metadata.sliding_pattern(layers)?) {
+        (None, _) => vec![false; layers],
+        (Some(_), Some(slides)) => slides,
+        (Some(_), None) => (0..layers)
+            .map(|layer| !layer.is_multiple_of(FULL_EVERY))
+            .collect(),
+    };
+    let dense = leading_layers(metadata)?;
+    let mlp_types: Vec<_> = (0..layers)
+        .map(|layer| if layer < dense { "dense" } else { "sparse" })
+        .collect();
+    let mut full_scaling = linear_or_yarn_scaling(metadata, "Laguna")?;
+    // the publisher's own files say 1 where its configs have YaRN's factor, which llama.cpp works out itself
+    if full_scaling["attention_factor"] == json!(1.0) {
+        full_scaling["attention_factor"] = JsonValue::Null;
+    }
+    let mut config = Config::new();
+    insert_experts(metadata, &mut config)?;
+    let shared = match metadata.optional_usize("expert_shared_feed_forward_length")? {
+        Some(size) => json!(size),
+        None => config["moe_intermediate_size"].clone(),
+    };
+    extend(
+        &mut config,
+        [
+            ("model_type", json!("laguna")),
+            ("vocab_size", json!(metadata.vocab_size()?)),
+            ("hidden_size", json!(hidden)),
+            (
+                "intermediate_size",
+                json!(metadata.required_uniform_usize("feed_forward_length")?),
+            ),
+            ("num_hidden_layers", json!(layers)),
+            ("num_attention_heads", json!(heads.first())),
+            ("num_attention_heads_per_layer", json!(heads)),
+            (
+                "num_key_value_heads",
+                json!(metadata.required_uniform_usize("attention.head_count_kv")?),
+            ),
+            ("head_dim", json!(head_dim)),
+            (
+                "max_position_embeddings",
+                json!(metadata.required_usize("context_length")?),
+            ),
+            ("rms_norm_eps", json!(metadata.norm_epsilon()?)),
+            ("tie_word_embeddings", json!(metadata.tie_word_embeddings())),
+            ("sliding_window", json!(window)),
+            ("layer_types", json!(layer_type_names(slides))),
+            ("mlp_layer_types", json!(mlp_types)),
+            ("shared_expert_intermediate_size", shared),
+            ("moe_routed_scaling_factor", json!(weights_scale(metadata)?)),
+            (
+                "rope_parameters",
+                json!({
+                    "full_attention": layer_rope(metadata, "", head_dim, full_scaling)?,
+                    "sliding_attention": layer_rope(metadata, "_swa", head_dim, JsonValue::Null)?,
+                }),
+            ),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
+pub(super) fn build_spark2_5(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let layers = fields.num_hidden_layers;
+    let slides = match (fields.sliding_window, metadata.sliding_pattern(layers)?) {
+        (None, _) => vec![false; layers],
+        (Some(_), Some(slides)) => slides,
+        (Some(_), None) => {
+            return error("Spark 2.5 needs the sliding window pattern of its layers".to_string());
+        }
+    };
+    let head_dim = fields.head_dim;
+    let mut config = fields.rms_json();
+    extend(
+        &mut config,
+        [
+            ("head_dim", json!(head_dim)),
+            ("layer_types", json!(layer_type_names(slides))),
+            (
+                "headwise_attn_output_gate",
+                json!(metadata.has_tensor_marker(".attn_gate.")),
+            ),
+            (
+                "rope_parameters",
+                json!({
+                    "full_attention": layer_rope(
+                        metadata,
+                        "",
+                        head_dim,
+                        linear_or_yarn_scaling(metadata, "Spark 2.5")?,
+                    )?,
+                    "sliding_attention": layer_rope(metadata, "_swa", head_dim, JsonValue::Null)?,
+                }),
+            ),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
+pub(super) fn build_smallthinker(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let expert_size = match metadata.optional_usize("expert_feed_forward_length")? {
+        Some(size) => size,
+        None => metadata.required_uniform_usize("feed_forward_length")?,
+    };
+    let fields = StandardFields::read_with_intermediate_size(metadata, None, expert_size)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let mut config = fields.rms_json();
+    if let Some(window) = fields.sliding_window {
+        // the layers that slide are the ones with positions
+        let layout: Vec<_> = (0..fields.num_hidden_layers)
+            .map(|layer| usize::from(!layer.is_multiple_of(FULL_EVERY)))
+            .collect();
+        extend(
+            &mut config,
+            [
+                ("sliding_window_size", json!(window)),
+                ("sliding_window_layout", json!(layout)),
+                ("rope_layout", json!(layout)),
+            ],
+        );
+    }
+    let softmax = metadata.expert_gating()? != Some(ExpertGating::Sigmoid);
+    extend(
+        &mut config,
+        [
+            ("head_dim", json!(fields.head_dim)),
+            (
+                "rope_scaling",
+                linear_or_yarn_scaling(metadata, "SmallThinker")?,
+            ),
+            ("moe_ffn_hidden_size", json!(expert_size)),
+            (
+                "moe_num_primary_experts",
+                json!(metadata.required_usize("expert_count")?),
+            ),
+            (
+                "moe_num_active_primary_experts",
+                json!(metadata.required_usize("expert_used_count")?),
+            ),
+            ("moe_primary_router_apply_softmax", json!(softmax)),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
+pub(super) fn build_grovemoe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let mut config = fields.rms_json();
+    insert_experts(metadata, &mut config)?;
+    extend(
+        &mut config,
+        [
+            ("head_dim", json!(fields.head_dim)),
+            (
+                "rope_scaling",
+                linear_or_yarn_scaling(metadata, "GroveMoE")?,
+            ),
+            (
+                "chunk_expert_intermediate_size",
+                json!(metadata.required_usize("expert_chunk_feed_forward_length")?),
+            ),
+            (
+                "experts_per_group",
+                json!(metadata.required_usize("experts_per_group")?),
+            ),
+            (
+                "expert_group_scale",
+                json!(metadata.required_f64("expert_group_scale")?),
+            ),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
+pub(super) fn build_k2_horizon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let gate = metadata.has_tensor_marker(".attn_gate.");
+    let mut config = fields.rms_json();
+    extend(
+        &mut config,
+        [
+            ("head_dim", json!(fields.head_dim)),
+            (
+                "rope_scaling",
+                linear_or_yarn_scaling(metadata, "K2 Horizon")?,
+            ),
+            (
+                "rope_head_dim",
+                json!(metadata.optional_usize("rope.dimension_count")?),
+            ),
+            (
+                "layernorm_num_groups",
+                json!(
+                    metadata
+                        .optional_usize("attention.group_norm_groups")?
+                        .unwrap_or(1)
+                        .max(1)
+                ),
+            ),
+            (
+                "query_key_norm",
+                json!(metadata.has_tensor_marker(".attn_q_norm.")),
+            ),
+            ("attention_gate_func", json!(gate.then_some("softplus"))),
+        ],
+    );
+    if metadata.optional_usize("expert_count")?.unwrap_or(0) == 0 {
+        return Ok(JsonValue::Object(config));
+    }
+    insert_experts(metadata, &mut config)?;
+    let dense: Vec<_> = (0..leading_layers(metadata)?).collect();
+    extend(
+        &mut config,
+        [
+            ("mlp_only_layers", json!(dense)),
+            (
+                "decoder_sparse_step",
+                json!(
+                    metadata
+                        .optional_usize("moe_every_n_layers")?
+                        .unwrap_or(1)
+                        .max(1)
+                ),
+            ),
+            (
+                "num_shared_experts",
+                json!(metadata.optional_usize("expert_shared_count")?.unwrap_or(0)),
+            ),
+            ("norm_topk_prob", json!(weights_norm(metadata)?)),
+            (
+                "moe_gate_bias",
+                json!(metadata.has_tensor_marker(".exp_probs_b")),
+            ),
+            ("router_score_func", json!(score_name(metadata)?)),
+            ("router_scaling_factor", json!(weights_scale(metadata)?)),
+            (
+                "mova_num_experts",
+                json!(
+                    metadata
+                        .optional_usize("attention.value_expert_count")?
+                        .unwrap_or(0)
+                ),
+            ),
+            (
+                "mova_num_experts_per_tok",
+                json!(
+                    metadata
+                        .optional_usize("attention.value_expert_used_count")?
+                        .unwrap_or(0)
+                ),
+            ),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}

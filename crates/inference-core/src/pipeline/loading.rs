@@ -726,6 +726,25 @@ impl ExpertCachePlan<'_> {
         Ok((tokens * num).div_ceil(den))
     }
 
+    // What a sliding group's pool grows by for each token its sequences' prompt chunks hold
+    fn sliding_pool_bytes_per_token(&self, cfg: &PagedAttentionConfig) -> Result<usize> {
+        if cfg.kv_on_host {
+            return Ok(0);
+        }
+        let model = self.sizing.loader.model_config(self.sizing.config)?;
+        let plan = crate::paged_attention::cache_plan(cfg.cache_type, &cfg.cache_layers, &*model);
+        let (num, den) = crate::paged_attention::sliding_kv_bytes_per_token(
+            &plan,
+            self.dtype,
+            &self.devices[0],
+            &*model,
+        );
+        let sequences = cfg
+            .serving_capacity
+            .unwrap_or(crate::paged_attention::DEFAULT_SLIDING_SEQUENCES);
+        Ok((sequences * num).div_ceil(den))
+    }
+
     // Activations as the load reserves them, for the requested map rather than the longer planned context (prompts
     // run in chunks)
     fn activations(&self, params: &AutoDeviceMapParams) -> Result<usize> {
@@ -863,7 +882,9 @@ impl ExpertCachePlan<'_> {
             return Ok(None);
         };
         let quantum = crate::scheduler::DEFAULT_MAX_PREFILL_CHUNK_TOKENS;
-        let chunk = (spare / per_token).min(MAX_PLANNED_PROMPT_CHUNK) / quantum * quantum;
+        let pooled = self.sliding_pool_bytes_per_token(cfg)?;
+        let chunk =
+            (spare / (per_token + pooled)).min(MAX_PLANNED_PROMPT_CHUNK) / quantum * quantum;
         Ok((chunk > quantum).then_some((chunk, chunk * per_token)))
     }
 
@@ -1263,7 +1284,11 @@ pub(crate) fn resolve_map_setting(
                 "prompt chunks sized to the memory the expert cache leaves (`--max-prefill-chunk-tokens` chooses)"
             );
         }
-        *paged_attn_config = Some(cfg.with_base_device_memory_reservation(bytes)?);
+        // a sliding group's pool holds the chunk the scheduler will run
+        *paged_attn_config = Some(
+            cfg.with_prompt_chunk_tokens(Some(chunk))
+                .with_base_device_memory_reservation(bytes)?,
+        );
     }
     let sizing = super::isq_flow::AutoDeviceMapSizingInputs {
         moe_expert_cache: planned_moe_expert_cache.or(sizing.moe_expert_cache),

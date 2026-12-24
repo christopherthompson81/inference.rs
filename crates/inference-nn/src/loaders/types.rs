@@ -432,7 +432,7 @@ macro_rules! normal_loader_table {
             },
             Afmoe {
                 cli: "afmoe",
-                hf: "AfmoeForCausalLM" | "LagunaForCausalLM" | "Kolibri1ForCausalLM",
+                hf: "AfmoeForCausalLM" | "LagunaForCausalLM" | "Kolibri1ForCausalLM" | "Bienenelfe1ForCausalLM",
                 model_type: "afmoe",
                 loader: AfmoeLoader,
                 feature: "models-other",

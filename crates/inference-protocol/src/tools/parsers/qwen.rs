@@ -3,6 +3,7 @@
 //! Formats:
 //! `<tool_call>{"name":"...", "arguments":{...}}</tool_call>`
 //! `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`
+//! `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value></tool_call>`
 
 use anyhow::Result;
 use llguidance::api::TopLevelGrammar;
@@ -10,7 +11,10 @@ use regex::Regex;
 use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
-use super::{ToolCallFormat, ToolFormatParser};
+use super::{
+    ToolCallFormat, ToolFormatParser,
+    tagged_args::{self, ARG_TAGS, ParsedCall},
+};
 use crate::{Tool, tools::grammar::lark_string};
 
 static QWEN_FUNCTION_REGEX: OnceLock<Regex> = OnceLock::new();
@@ -103,7 +107,9 @@ fn tool_call_lark(wrapper: CallWrapper, tools: &[Tool], include_wrapper: bool) -
     let open = lark_string(wrapper.open);
     let close = lark_string(wrapper.close);
     // Parallel calls arrive as consecutive blocks; Nemotron-H ends the last one with a newline before EOS
-    let calls = format!(r#"(json_call | xml_call) ("\n"? {open} (json_call | xml_call))* "\n"?"#);
+    let calls = format!(
+        r#"(json_call | xml_call | arg_call) ("\n"? {open} (json_call | xml_call | arg_call))* "\n"?"#
+    );
     let start = if include_wrapper {
         format!("start: {open} {calls}")
     } else {
@@ -112,13 +118,16 @@ fn tool_call_lark(wrapper: CallWrapper, tools: &[Tool], include_wrapper: bool) -
 
     format!(
         r#"{start}
-json_call: @json_body {close}
+json_call: "\n"? @json_body "\n"? {close}
 xml_call: "\n"? xml_function ("\n"? xml_function)* "\n"? {close}
+arg_call: "\n"? tagged_call {close}
+{}
 {}
 xml_param_value: (xml_param_text | xml_param_lt)*
 xml_param_text: /[^<]+/
 xml_param_lt: {}
 {}"#,
+        tagged_args::lark_rules(tools, &ARG_TAGS),
         qwen_xml_function_rules(tools),
         xml_param_lt_rule(),
         qwen_xml_generic_rules(tools),
@@ -141,12 +150,6 @@ fn xml_param_lt_rule() -> String {
     alternatives.join(" | ")
 }
 
-#[derive(serde::Serialize)]
-struct QwenToolCall {
-    name: String,
-    arguments: Value,
-}
-
 impl QwenParser {
     fn parse_calls(&self, message: &str) -> Result<Option<String>> {
         let mut xml_calls = Vec::new();
@@ -161,6 +164,10 @@ impl QwenParser {
             let parsed_xml = parse_qwen_xml_tool_call(inner)?;
             if !parsed_xml.is_empty() {
                 xml_calls.extend(parsed_xml);
+                continue;
+            }
+            if let Some(call) = tagged_args::parse(inner, &ARG_TAGS) {
+                xml_calls.push(call);
                 continue;
             }
 
@@ -188,7 +195,7 @@ impl QwenParser {
     }
 }
 
-fn parse_qwen_xml_tool_call(inner: &str) -> Result<Vec<QwenToolCall>> {
+fn parse_qwen_xml_tool_call(inner: &str) -> Result<Vec<ParsedCall>> {
     let function_re = QWEN_FUNCTION_REGEX.get_or_init(|| {
         Regex::new(r"(?s)<function=(?P<name>[^>\n]+)>\s*(?P<body>.*?)\s*</function>").unwrap()
     });
@@ -206,7 +213,7 @@ fn parse_qwen_xml_tool_call(inner: &str) -> Result<Vec<QwenToolCall>> {
             let value = param_caps.name("value").unwrap().as_str();
             arguments.insert(key, qwen_xml_param_value(value));
         }
-        calls.push(QwenToolCall {
+        calls.push(ParsedCall {
             name,
             arguments: Value::Object(arguments),
         });
@@ -407,11 +414,11 @@ celsius
         let grammar = seed.required_tool_call_grammar(&[]);
         let lark = grammar.grammars[0].lark_grammar.as_ref().unwrap();
         assert!(
-            lark.starts_with(r#"start: "<seed:tool_call>" (json_call | xml_call)"#),
+            lark.starts_with(r#"start: "<seed:tool_call>" (json_call | xml_call | arg_call)"#),
             "{lark}"
         );
         assert!(
-            lark.contains(r#"json_call: @json_body "</seed:tool_call>""#),
+            lark.contains(r#"json_call: "\n"? @json_body "\n"? "</seed:tool_call>""#),
             "{lark}"
         );
         assert!(!lark.contains(r#""<tool_call>""#), "{lark}");
@@ -523,7 +530,7 @@ print(1 < 2)
             specialize_tool_call_grammar(&mut grammar, &trie);
             let lark = grammar.grammars[0].lark_grammar.clone().unwrap();
             assert_eq!(
-                lark.contains("@json_body </tool_call>"),
+                lark.contains(r#"@json_body "\n"? </tool_call>"#),
                 close_is_special,
                 "{lark}"
             );
@@ -565,8 +572,8 @@ print(1 < 2)
         specialize_tool_call_grammar(&mut grammar, factory.tok_env().tok_trie());
 
         let lark = grammar.grammars[0].lark_grammar.as_ref().unwrap();
-        assert!(lark.contains("start: <tool_call> (json_call | xml_call)"));
-        assert!(lark.contains("json_call: @json_body </tool_call>"));
+        assert!(lark.contains("start: <tool_call> (json_call | xml_call | arg_call)"));
+        assert!(lark.contains(r#"json_call: "\n"? @json_body "\n"? </tool_call>"#));
 
         let parser = factory.create_parser(grammar).unwrap();
         let mut matcher = llguidance::Matcher::new(Ok(parser));
@@ -627,5 +634,40 @@ print(1 < 2)
         );
         assert!(mask.is_allowed(start_token));
         matcher.consume_token(start_token).unwrap();
+    }
+
+    // the newlines are in the templates' own examples; what they shut out, a model does not get to write
+    #[test]
+    fn a_json_call_may_stand_on_a_line_of_its_own() {
+        let tool = crate::Tool::from(Function {
+            name: "get_weather".to_string(),
+            ..Default::default()
+        });
+        let grammar = qwen().tool_call_grammar(&[tool], "<tool_call>");
+        let env: toktrie::TokEnv = Arc::new(GreedyTokenizerEnv {
+            trie: plain_wrapper_token_trie(),
+        });
+        let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+        let call = r#"{"name": "get_weather", "arguments": {"city": "Paris"}}"#;
+        for text in [
+            format!("\n{call}\n</tool_call>\n<tool_call>\n{call}\n</tool_call>"),
+            format!("{call}</tool_call>"),
+        ] {
+            let parser = factory.create_parser(grammar.clone()).unwrap();
+            let mut matcher = llguidance::Matcher::new(Ok(parser));
+            for (index, token) in env
+                .tok_trie()
+                .greedy_tokenize(text.as_bytes())
+                .into_iter()
+                .enumerate()
+            {
+                assert!(
+                    matcher.compute_mask().unwrap().is_allowed(token),
+                    "{text:?} stops at token {index}"
+                );
+                matcher.consume_token(token).unwrap();
+            }
+            assert!(matcher.is_accepting().unwrap());
+        }
     }
 }
