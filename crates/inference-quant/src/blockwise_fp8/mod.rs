@@ -493,28 +493,19 @@ impl QuantMethod for BlockwiseFP8Linear {
             }
         }
 
-        // Fallback: dequantize the weights and multiply each route's row by its expert's
+        // Fallback: dequantized experts, each multiplied once by the rows routed to it
         let weight = self.dequantize_w()?.to_dtype(x.dtype())?;
         // `indices` is `[.., experts per token]`; the output is that with the weight's rows after
         let n_experts_per_tok = indices.dim(inference_tensor::D::Minus1)?;
         let n_tokens = indices.elem_count() / n_experts_per_tok;
         let (_n_experts, out_features, in_features) = weight.dims3()?;
-        let routes = n_tokens * n_experts_per_tok;
         // `x` holds a row per route, or one per token that each of its experts reads
-        let rows = if x.elem_count() == routes * in_features {
-            x.reshape((routes, 1, in_features))?
-        } else {
-            x.reshape((n_tokens, 1, in_features))?
-                .broadcast_as((n_tokens, n_experts_per_tok, in_features))?
-                .contiguous()?
-                .reshape((routes, 1, in_features))?
-        };
-        let weight_t = weight
-            .index_select(&indices.flatten_all()?, 0)?
-            .transpose(1, 2)?;
+        let x = x.reshape((n_tokens, (), in_features))?;
         let mut out_dims = indices.dims().to_vec();
         out_dims.push(out_features);
-        let result = rows.matmul(&weight_t)?.reshape(out_dims)?;
+        let result = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(weight, None)))?
+            .gather_forward_raw(&x, &indices.reshape((n_tokens, n_experts_per_tok))?)?
+            .reshape(out_dims)?;
 
         // Apply bias if present
         if let Some(ref bias) = self.bias {
@@ -2067,6 +2058,44 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("not aligned"));
+    }
+
+    // more routes than experts: each expert's weight is read once, for all of its rows
+    #[test]
+    fn routed_rows_match_each_expert_alone() -> Result<()> {
+        let device = Device::Cpu;
+        let (experts, out, inp, tokens, k) = (3, 4, 6, 50, 2);
+        let weight = Tensor::randn(0f32, 1., (experts, out, inp), &device)?;
+        let layer = BlockwiseFP8Linear::new(QuantMethodConfig::BlockwiseFP8 {
+            weight: weight.to_dtype(DType::F8E4M3)?,
+            weight_scale_inv: Tensor::new(&[[[0.5f32]], [[1.]], [[2.]]], &device)?,
+            bias: None,
+            dequant_dtype: DType::F32,
+            weight_block_size: vec![out, inp],
+            activation_scheme: None,
+        })?;
+        let ids = (0..tokens * k)
+            .map(|route| ((route * 5 + route / 7) % experts) as u32)
+            .collect::<Vec<_>>();
+        let indices = Tensor::from_vec(ids.clone(), (tokens, k), &device)?;
+        let dense = layer.dequantize_w()?;
+        for per_token in [1, k] {
+            let xs = Tensor::randn(0f32, 1., (tokens, per_token, inp), &device)?;
+            let rows = xs.reshape((tokens * per_token, inp))?;
+            let alone = (0..tokens * k)
+                .map(|route| {
+                    let row = if per_token == 1 { route / k } else { route };
+                    rows.narrow(0, row, 1)?
+                        .matmul(&dense.get(ids[route] as usize)?.t()?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let alone = Tensor::cat(&alone, 0)?.reshape((tokens, k, out))?;
+            let off = (layer.gather_forward(&xs, &indices)? - alone)?
+                .abs()?
+                .max_all()?;
+            assert!(off.to_scalar::<f32>()? < 1e-5, "{per_token} rows a token");
+        }
+        Ok(())
     }
 
     #[test]
