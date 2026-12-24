@@ -2,7 +2,9 @@ use image::DynamicImage;
 use inference_vision::PilFilter;
 
 use crate::media_inputs::{
-    image_prompt::{ImagePrompt, PixelDefaults, PreparedImage, rgb_pixels, unusable_image},
+    image_prompt::{
+        ImagePrompt, PixelDefaults, PreparedImage, PromptToken, rgb_pixels, unusable_image,
+    },
     preprocessor_config::PreProcessorConfig,
 };
 
@@ -56,8 +58,8 @@ impl ImagePrompt for YoutuImagePrompt {
         MODEL
     }
 
-    fn placeholder(&self) -> u32 {
-        self.image_token
+    fn placeholder(&self) -> PromptToken {
+        PromptToken::Id(self.image_token)
     }
 
     fn prepare(
@@ -87,7 +89,7 @@ impl ImagePrompt for YoutuImagePrompt {
         Ok(PreparedImage {
             pixels,
             grid,
-            tokens: vec![self.image_token; grid.0 * grid.1 / MERGE.pow(2)],
+            tokens: vec![self.placeholder(); grid.0 * grid.1 / MERGE.pow(2)],
         })
     }
 }

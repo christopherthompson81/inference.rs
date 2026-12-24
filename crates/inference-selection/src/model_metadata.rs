@@ -683,7 +683,6 @@ impl SupportedArch for MultimodalLoaderType {
             self,
             Self::BailingMoeV3Vl
                 | Self::DotsOcr
-                | Self::InternVl
                 | Self::CogVlm
                 | Self::MiniCpmV
                 | Self::Phi4Vision

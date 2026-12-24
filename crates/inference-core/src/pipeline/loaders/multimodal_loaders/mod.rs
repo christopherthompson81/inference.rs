@@ -139,9 +139,9 @@ pub use inference_models_gemma::loaders::{
 };
 #[cfg(feature = "models-llama")]
 pub use inference_models_llama::loaders::{
-    CogVlmLoader, GlmAsrLoader, Idefics2Loader, Idefics3Loader, InternVlLoader, JanusProLoader,
-    LLaVALoader, LLaVANextLoader, Mistral3Loader, Sarashina2VisionLoader, UltravoxLoader,
-    VLlama4Loader, VLlamaLoader, VoxtralChatLoader, VoxtralLoader,
+    CogVlmLoader, GlmAsrLoader, Idefics2Loader, Idefics3Loader, JanusProLoader, LLaVALoader,
+    LLaVANextLoader, Mistral3Loader, Sarashina2VisionLoader, UltravoxLoader, VLlama4Loader,
+    VLlamaLoader, VoxtralChatLoader, VoxtralLoader,
 };
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
@@ -152,10 +152,11 @@ pub use inference_models_other::loaders::{
 pub use inference_models_phi::loaders::{Phi3VLoader, Phi4MMLoader, Phi4VisionLoader};
 #[cfg(feature = "models-qwen")]
 pub use inference_models_qwen::loaders::{
-    AudioFlamingo3Loader, DotsOcrLoader, Exaone4_5Loader, LightOnOcrLoader, MiniCpmOLoader,
-    MiniCpmVLoader, MuseGlimmerLoader, MuseSparkLoader, Qwen2_5OmniLoader, Qwen2_5VLLoader,
-    Qwen2AudioLoader, Qwen2VLLoader, Qwen3_5Loader, Qwen3_5MoeLoader, Qwen3AsrLoader,
-    Qwen3OmniMoeLoader, Qwen3VLLoader, Qwen3VLMoELoader, SenseNovaU1Loader, VibeVoiceAsrLoader,
+    AudioFlamingo3Loader, DotsOcrLoader, Exaone4_5Loader, InternVlLoader, LightOnOcrLoader,
+    MiniCpmOLoader, MiniCpmVLoader, MuseGlimmerLoader, MuseSparkLoader, Qwen2_5OmniLoader,
+    Qwen2_5VLLoader, Qwen2AudioLoader, Qwen2VLLoader, Qwen3_5Loader, Qwen3_5MoeLoader,
+    Qwen3AsrLoader, Qwen3OmniMoeLoader, Qwen3VLLoader, Qwen3VLMoELoader, SenseNovaU1Loader,
+    VibeVoiceAsrLoader,
 };
 #[cfg(feature = "models-ssm")]
 pub use inference_models_ssm::loaders::{

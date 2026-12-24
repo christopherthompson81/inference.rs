@@ -63,6 +63,8 @@ Fine-tunes and model sizes within a family use the same entry.
 | EXAONE 3.0 and 3.5 | `exaone` |
 | EXAONE 4.0 | `exaone4` |
 | K-EXAONE | `exaone-moe` |
+| InternLM 2 and 2.5 | `internlm2` |
+| InternLM 3 | `llama` |
 
 Some GGUF architectures cover more than one model family. Repository files and GGUF metadata are
 used together to select the family. For a standalone file that cannot be identified unambiguously,
@@ -86,6 +88,7 @@ files when the repository and GGUF metadata identify them unambiguously. The dir
 | Granite 4 Vision | `granite` (projector `granite4_vision`) |
 | Granite Speech | `granite` (projector `granite_speech`) |
 | Idefics3 and SmolVLM | `llama` |
+| InternVL 2.5, 3 and 3.5 | `internlm2`, `llama`, `qwen2`, `qwen3`, `qwen3moe` (projector `internvl`) |
 | Mistral 3 and Pixtral | `mistral3` |
 | Llama 4 | `llama4` |
 | LFM2-Audio and LFM2.5-Audio | `lfm2` (projector `lfm2a`) |

@@ -18,6 +18,7 @@ use super::{
         self, build_granite_speech_bindings, build_granite4_vision_bindings,
     },
     idefics3_bindings::build_idefics3_bindings,
+    internvl_bindings::{self, build_internvl_bindings, synthesize_internvl_config},
     janus_pro_bindings::{self, build_janus_pro_bindings, synthesize_janus_pro_config},
     kimi_vl_bindings::{
         self, build_glm5v_bindings, build_kimi_k25_bindings, build_kimi_vl_bindings,
@@ -79,6 +80,9 @@ pub enum NativeMultimodalGgufFamily {
     Idefics3,
     Inkling2,
     JanusPro,
+    InternVl,
+    /// Its text ropes adjacent pairs, as Llama's does.
+    InternVlInternLm,
     KimiK25,
     KimiVl,
     LightOnOcr,
@@ -153,6 +157,8 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::Lfm2Audio
                 | NativeMultimodalGgufFamily::JanusPro
                 | NativeMultimodalGgufFamily::SenseNovaU1
+                | NativeMultimodalGgufFamily::InternVl
+                | NativeMultimodalGgufFamily::InternVlInternLm
                 | NativeMultimodalGgufFamily::CogVlm
                 | NativeMultimodalGgufFamily::LightOnOcr
                 | NativeMultimodalGgufFamily::Sarashina2Vision
@@ -185,6 +191,7 @@ impl NativeMultimodalGgufFamily {
             Self::JanusPro => MultimodalLoaderType::JanusPro,
             Self::KimiK25 => MultimodalLoaderType::KimiK25,
             Self::KimiVl => MultimodalLoaderType::KimiVl,
+            Self::InternVl | Self::InternVlInternLm => MultimodalLoaderType::InternVl,
             Self::LightOnOcr => MultimodalLoaderType::LightOnOcr,
             Self::Mistral3 => MultimodalLoaderType::Mistral3,
             Self::Llama4 => MultimodalLoaderType::Llama4,
@@ -235,6 +242,9 @@ impl NativeMultimodalGgufFamily {
             Self::Sarashina2Vision => synthesize_sarashina2_vision_config(archive).map(Some),
             Self::LightOnOcr => synthesize_lighton_ocr_config(archive).map(Some),
             Self::Qwen2Audio => synthesize_qwen2_audio_config(archive).map(Some),
+            Self::InternVl | Self::InternVlInternLm => {
+                synthesize_internvl_config(archive).map(Some)
+            }
             Self::Ultravox => synthesize_ultravox_config(archive).map(Some),
             Self::VoxtralChat => synthesize_voxtral_config(archive).map(Some),
             Self::CogVlm => synthesize_cogvlm_config(archive).map(Some),
@@ -267,6 +277,7 @@ impl NativeMultimodalGgufFamily {
             Self::Glm5NextVl
             | Self::Glm5v
             | Self::GlmAsr
+            | Self::InternVl
             | Self::DeepSeekV4Vl
             | Self::Granite4Vision
             | Self::GraniteSpeech
@@ -279,6 +290,7 @@ impl NativeMultimodalGgufFamily {
             | Self::Mistral3
             | Self::Llama4
             | Self::Sarashina2Vision
+            | Self::InternVlInternLm
             | Self::MuseGlimmer
             // NoPE attention: no rotary pairing applies
             | Self::NemotronOmni
@@ -329,6 +341,7 @@ impl NativeMultimodalGgufFamily {
             Self::MinimaxM3Vl => build_minimax_m3_vl_bindings(archive),
             Self::MuseGlimmer => build_muse_glimmer_bindings(archive),
             Self::NemotronOmni => build_nemotron_omni_bindings(archive),
+            Self::InternVl | Self::InternVlInternLm => build_internvl_bindings(archive),
             Self::NemotronOmniCheckpoint => build_nemotron_omni_checkpoint_bindings(archive),
             Self::NemotronV2Vl => nemotron_omni_bindings::build_nemotron_v2_vl_bindings(archive),
             Self::NemotronTranscribe => build_nemotron_transcribe_bindings(archive),
@@ -344,7 +357,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 40] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 46] = [
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,

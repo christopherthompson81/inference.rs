@@ -170,7 +170,6 @@ pub fn load(
     let names = ImageTextNames {
         model: MODEL,
         text: TEXT,
-        image_token: cfg.image_token_index,
     };
     Ok(ImageTextModel::new(names, Box::new(tower), text))
 }

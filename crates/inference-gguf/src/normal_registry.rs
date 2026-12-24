@@ -4,8 +4,8 @@ use std::{error::Error, fmt, str::FromStr};
 
 pub const NORMAL_LOADER_TYPE_COUNT: usize = 106;
 
-/// Models with no GGUF binding yet: their GGUFs carry an architecture of their own, so naming another's here would
-/// make that one ambiguous.
+/// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
+/// GGUFs load as Llama, whose layout llama.cpp converts them to.
 pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::Hy3,
     NormalLoaderType::Hy4,
@@ -27,7 +27,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMoe,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 82;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 83;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -102,6 +102,7 @@ pub enum CanonicalGgufArchitecture {
     SmallThinker,
     GroveMoe,
     K2Horizon,
+    InternLm2,
     Arcee,
     Apertus,
     Nanbeige,
@@ -189,6 +190,7 @@ impl CanonicalGgufArchitecture {
             Self::SmallThinker => "smallthinker",
             Self::GroveMoe => "grovemoe",
             Self::K2Horizon => "k2-horizon",
+            Self::InternLm2 => "internlm2",
             Self::Arcee => "arcee",
             Self::Apertus => "apertus",
             Self::Nanbeige => "nanbeige",
@@ -286,6 +288,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "smallthinker" => Ok(Self::SmallThinker),
             "grovemoe" => Ok(Self::GroveMoe),
             "k2-horizon" => Ok(Self::K2Horizon),
+            "internlm2" => Ok(Self::InternLm2),
             "arcee" => Ok(Self::Arcee),
             "apertus" => Ok(Self::Apertus),
             "nanbeige" => Ok(Self::Nanbeige),
@@ -744,6 +747,7 @@ const SPARK2_5_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Spark2_5];
 const SMALLTHINKER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SmallThinker];
 const GROVEMOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GroveMoe];
 const K2_HORIZON_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::K2Horizon];
+const INTERNLM2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Llama];
 const ARCEE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Arcee];
 const APERTUS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Apertus];
 const NANBEIGE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Nanbeige];
@@ -1294,6 +1298,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
+        architecture: CanonicalGgufArchitecture::InternLm2,
+        compatible_loaders: INTERNLM2_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
         architecture: CanonicalGgufArchitecture::Arcee,
         compatible_loaders: ARCEE_LOADERS,
         rope_pairing: RopePairing::Adjacent,
@@ -1456,7 +1468,10 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     },
     NativeModelAdapter {
         loader: NormalLoaderType::Llama,
-        architectures: &[CanonicalGgufArchitecture::Llama],
+        architectures: &[
+            CanonicalGgufArchitecture::Llama,
+            CanonicalGgufArchitecture::InternLm2,
+        ],
         layouts: &[GgufLayout::Direct, GgufLayout::ConverterPermutedQk],
     },
     NativeModelAdapter {
@@ -2497,6 +2512,7 @@ mod tests {
             CanonicalGgufArchitecture::Olmo,
             CanonicalGgufArchitecture::Ernie45,
             CanonicalGgufArchitecture::Ernie45Moe,
+            CanonicalGgufArchitecture::InternLm2,
             CanonicalGgufArchitecture::Arcee,
             CanonicalGgufArchitecture::Nanbeige,
             CanonicalGgufArchitecture::Chameleon,

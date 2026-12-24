@@ -1,21 +1,27 @@
-//! The unigram tokenizer of a checkpoint that ships SentencePiece's `tokenizer.model` alone (PLaMo 1).
+//! The tokenizer of a checkpoint that ships SentencePiece's `tokenizer.model` alone: PLaMo 1's unigram model, InternLM's
+//! BPE one.
 
+use std::collections::BTreeMap;
+
+use ahash::AHashMap;
 use anyhow::{Context, Result};
 use tokenizers::decoders::{
     byte_fallback::ByteFallback, fuse::Fuse, sequence::Sequence as Decoders,
 };
-use tokenizers::models::unigram::Unigram;
+use tokenizers::models::{bpe::BpeBuilder, unigram::Unigram};
 use tokenizers::normalizers::{Sequence, precompiled::Precompiled, replace::Replace};
 use tokenizers::{AddedToken, DecoderWrapper, ModelWrapper, NormalizerWrapper, Tokenizer};
 
+use crate::gguf_tokenizer::merges_by_score;
 use crate::hf_convert::vocab::{
-    SpmPiece, TOKEN_BYTE, TOKEN_CONTROL, TOKEN_UNKNOWN, TOKEN_USER_DEFINED,
+    SpmPiece, TOKEN_BYTE, TOKEN_CONTROL, TOKEN_NORMAL, TOKEN_UNKNOWN, TOKEN_USER_DEFINED,
     parse_sentencepiece_model,
 };
 use crate::plamo_tokenizer::leading_bos;
 
 pub const SENTENCEPIECE_FILE: &str = "tokenizer.model";
 const UNIGRAM: u64 = 1;
+const BPE: u64 = 2;
 const SPACE_MARK: &str = "\u{2581}";
 // what SentencePiece scores a user-defined piece for each byte past its first, whatever the file has
 const USER_DEFINED_BYTE_SCORE: f64 = 0.1;
@@ -35,24 +41,74 @@ fn replace(pattern: &str, content: &str) -> Result<Replace> {
     Replace::new(pattern, content).map_err(anyhow::Error::msg)
 }
 
-/// The tokenizer in the `tokenizer.model` file `bytes`, starting each text with the piece `bos` when given.
-pub fn sentencepiece_tokenizer(bytes: &[u8], bos: Option<&str>) -> Result<Tokenizer> {
-    let spm = parse_sentencepiece_model(bytes)?;
-    if spm.model_type != UNIGRAM || spm.add_dummy_prefix || spm.remove_extra_whitespaces {
-        anyhow::bail!(
-            "{SENTENCEPIECE_FILE} is not a unigram model over text as it is; this model needs a tokenizer.json"
-        );
-    }
-    let position = |found: &dyn Fn(&SpmPiece) -> bool| spm.pieces.iter().position(found);
-    let unknown = position(&|piece| piece.kind == TOKEN_UNKNOWN);
-    let byte_fallback = position(&|piece| piece.kind == TOKEN_BYTE).is_some();
-    let vocab = spm
-        .pieces
+fn unigram_model(pieces: &[SpmPiece]) -> Result<ModelWrapper> {
+    let unknown = pieces.iter().position(|piece| piece.kind == TOKEN_UNKNOWN);
+    let vocab = pieces
         .iter()
         .map(|piece| (piece.text.clone(), score(piece)))
         .collect();
-    let model = Unigram::from(vocab, unknown, byte_fallback).map_err(anyhow::Error::msg)?;
-    let mut tokenizer = Tokenizer::new(ModelWrapper::Unigram(model));
+    let model = Unigram::from(vocab, unknown, has_bytes(pieces)).map_err(anyhow::Error::msg)?;
+    Ok(ModelWrapper::Unigram(model))
+}
+
+fn bpe_model(pieces: &[SpmPiece]) -> Result<ModelWrapper> {
+    let vocab = pieces
+        .iter()
+        .map(|piece| piece.text.clone())
+        .zip(0..)
+        .collect::<AHashMap<String, u32>>();
+    // text spelling a user-defined piece is taken before any merge
+    let merged = pieces
+        .iter()
+        .filter(|piece| piece.kind == TOKEN_NORMAL)
+        .map(|piece| (piece.text.as_str(), piece.score))
+        .collect::<Vec<_>>();
+    let merges = merges_by_score(&merged, &vocab);
+    let mut model = BpeBuilder::new()
+        .vocab_and_merges(vocab, merges)
+        .fuse_unk(true)
+        .byte_fallback(has_bytes(pieces));
+    if let Some(unknown) = pieces.iter().find(|piece| piece.kind == TOKEN_UNKNOWN) {
+        model = model.unk_token(unknown.text.clone());
+    }
+    Ok(ModelWrapper::BPE(
+        model.build().map_err(anyhow::Error::msg)?,
+    ))
+}
+
+fn has_bytes(pieces: &[SpmPiece]) -> bool {
+    pieces.iter().any(|piece| piece.kind == TOKEN_BYTE)
+}
+
+/// The tokenizer in the `tokenizer.model` file `bytes`, starting each text with the piece `bos` when given. `special`
+/// is the tokenizer config's special tokens by id, which rename the file's pieces and follow them.
+pub fn sentencepiece_tokenizer(
+    bytes: &[u8],
+    bos: Option<&str>,
+    special: &BTreeMap<u32, String>,
+) -> Result<Tokenizer> {
+    let mut spm = parse_sentencepiece_model(bytes)?;
+    if spm.add_dummy_prefix || spm.remove_extra_whitespaces {
+        anyhow::bail!(
+            "{SENTENCEPIECE_FILE} is not a model over text as it is; this model needs a tokenizer.json"
+        );
+    }
+    for (&id, name) in special {
+        if let Some(piece) = spm.pieces.get_mut(id as usize) {
+            piece.text.clone_from(name);
+            if piece.kind != TOKEN_UNKNOWN {
+                piece.kind = TOKEN_CONTROL;
+            }
+        }
+    }
+    let position = |found: &dyn Fn(&SpmPiece) -> bool| spm.pieces.iter().position(found);
+    let bpe = spm.model_type == BPE;
+    let model = match spm.model_type {
+        UNIGRAM => unigram_model(&spm.pieces)?,
+        BPE => bpe_model(&spm.pieces)?,
+        other => anyhow::bail!("{SENTENCEPIECE_FILE} of model type {other} is not supported"),
+    };
+    let mut tokenizer = Tokenizer::new(model);
 
     let mut normalizers = Vec::new();
     if !spm.precompiled_charsmap.is_empty() {
@@ -75,24 +131,29 @@ pub fn sentencepiece_tokenizer(bytes: &[u8], bos: Option<&str>) -> Result<Tokeni
         tokenizer.with_post_processor(Some(leading_bos(u32::try_from(id)?, name)?));
     }
 
-    let added = |kind_of: &dyn Fn(&SpmPiece) -> bool, special: bool| {
-        spm.pieces
-            .iter()
-            .filter(|piece| kind_of(piece))
-            .map(|piece| AddedToken::from(piece.text.clone(), special).normalized(false))
-            .collect::<Vec<_>>()
+    // a line break is a piece of its own, which the charsmap would make a space; the unigram scores place marked ones
+    let literal = |piece: &&SpmPiece| {
+        piece.kind == TOKEN_USER_DEFINED && (bpe || !piece.text.contains(SPACE_MARK))
     };
-    // a line break is a piece of its own, which the charsmap would make a space
-    let literal =
-        |piece: &SpmPiece| piece.kind == TOKEN_USER_DEFINED && !piece.text.contains(SPACE_MARK);
+    let literals = spm.pieces.iter().filter(literal);
     tokenizer
-        .add_tokens(added(&literal, false))
+        .add_tokens(
+            literals.map(|piece| AddedToken::from(piece.text.clone(), false).normalized(bpe)),
+        )
         .map_err(anyhow::Error::msg)?;
+    let controls = spm
+        .pieces
+        .iter()
+        .filter(|piece| matches!(piece.kind, TOKEN_UNKNOWN | TOKEN_CONTROL))
+        .map(|piece| &piece.text);
+    let first_new = u32::try_from(spm.pieces.len())?;
+    let following = special.range(first_new..).map(|(_, name)| name);
     tokenizer
-        .add_special_tokens(added(
-            &|piece| matches!(piece.kind, TOKEN_UNKNOWN | TOKEN_CONTROL),
-            true,
-        ))
+        .add_special_tokens(
+            controls
+                .chain(following)
+                .map(|name| AddedToken::from(name.clone(), true).normalized(false)),
+        )
         .map_err(anyhow::Error::msg)?;
     Ok(tokenizer)
 }
@@ -100,7 +161,7 @@ pub fn sentencepiece_tokenizer(bytes: &[u8], bos: Option<&str>) -> Result<Tokeni
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hf_convert::vocab::{TOKEN_NORMAL, tests::encode_spm_model};
+    use crate::hf_convert::vocab::tests::encode_spm_model;
 
     // trainer_spec { model_type: UNIGRAM }, normalizer_spec { add_dummy_prefix, remove_extra_whitespaces: false }
     const SPECS: [u8; 10] = [0x12, 2, 0x18, 1, 0x1a, 4, 0x18, 0, 0x20, 0];
@@ -125,7 +186,7 @@ mod tests {
         pieces.extend(bytes.iter().map(|byte| (byte.as_str(), 0.0, TOKEN_BYTE)));
         let mut file = encode_spm_model(&pieces);
         file.extend(SPECS);
-        let tokenizer = sentencepiece_tokenizer(&file, Some("<s>"))?;
+        let tokenizer = sentencepiece_tokenizer(&file, Some("<s>"), &BTreeMap::new())?;
         // the ids are sentencepiece 0.2's for the same file
         for (text, expected) in [
             ("ab", vec![5, 6]),
@@ -147,9 +208,67 @@ mod tests {
         Ok(())
     }
 
+    // trainer_spec { model_type: BPE }, normalizer_spec as above
+    const BPE_SPECS: [u8; 10] = [0x12, 2, 0x18, 2, 0x1a, 4, 0x18, 0, 0x20, 0];
+
+    #[test]
+    fn a_bpe_file_encodes_as_sentencepiece_does() -> Result<()> {
+        let bytes: Vec<String> = (0..=u8::MAX)
+            .map(|byte| format!("<0x{byte:02X}>"))
+            .collect();
+        let mut pieces = vec![
+            ("<unk>", 0.0, TOKEN_UNKNOWN),
+            ("<s>", 0.0, TOKEN_CONTROL),
+            ("[SPARE_0]", 0.0, TOKEN_USER_DEFINED),
+            ("\u{2581}\u{2581}a", 0.0, TOKEN_USER_DEFINED),
+            ("\n", 0.0, TOKEN_USER_DEFINED),
+            ("bc", 0.0, TOKEN_USER_DEFINED),
+            ("ab", -1.0, TOKEN_NORMAL),
+            ("\u{2581}a", -2.0, TOKEN_NORMAL),
+            ("abb", -3.0, TOKEN_NORMAL),
+            ("\u{2581}b", -4.0, TOKEN_NORMAL),
+            ("cd", -0.5, TOKEN_NORMAL),
+            ("bcd", -0.6, TOKEN_NORMAL),
+            ("\u{2581}", -10.0, TOKEN_NORMAL),
+            ("a", -11.0, TOKEN_NORMAL),
+            ("b", -12.0, TOKEN_NORMAL),
+            ("c", -13.0, TOKEN_NORMAL),
+            ("d", -14.0, TOKEN_NORMAL),
+        ];
+        pieces.extend(bytes.iter().map(|byte| (byte.as_str(), 0.0, TOKEN_BYTE)));
+        let mut file = encode_spm_model(&pieces);
+        file.extend(BPE_SPECS);
+        let special = [(2, "<img>"), (273, "<box>")]
+            .map(|(id, name)| (id, name.to_string()))
+            .into();
+        let tokenizer = sentencepiece_tokenizer(&file, Some("<s>"), &special)?;
+        // the ids are sentencepiece 0.2.3's for the same file, the last one's specials its config's
+        for (text, expected) in [
+            ("ab", vec![6]),
+            (" ab b", vec![12, 6, 9]),
+            ("abb  ab", vec![8, 3, 14]),
+            ("bcd cd", vec![5, 16, 12, 10]),
+            ("a\n b", vec![13, 4, 9]),
+            ("\u{e9}a", vec![212, 186, 13]),
+            ("ab<img> b<box>", vec![6, 2, 9, 273]),
+        ] {
+            let encoding = tokenizer.encode(text, false).map_err(anyhow::Error::msg)?;
+            assert_eq!(encoding.get_ids(), expected, "{text:?}");
+            let decoded = tokenizer
+                .decode(&expected, false)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(decoded, text);
+        }
+        let started = tokenizer.encode("a", true).map_err(anyhow::Error::msg)?;
+        assert_eq!(started.get_ids(), [1, 13]);
+        Ok(())
+    }
+
     #[test]
     fn a_file_that_rewrites_spaces_is_refused() {
         let pieces = [("<unk>", 0.0, TOKEN_UNKNOWN), ("a", -1.0, TOKEN_NORMAL)];
-        assert!(sentencepiece_tokenizer(&encode_spm_model(&pieces), None).is_err());
+        assert!(
+            sentencepiece_tokenizer(&encode_spm_model(&pieces), None, &BTreeMap::new()).is_err()
+        );
     }
 }

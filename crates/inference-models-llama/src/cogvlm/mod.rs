@@ -652,7 +652,6 @@ pub fn load(
     let names = ImageTextNames {
         model: MODEL,
         text: TEXT,
-        image_token: cfg.pad_token_id,
     };
     Ok(ImageTextModel::new(names, Box::new(tower), text)
         .with_position_planes(POSITION_PLANES)

@@ -82,7 +82,11 @@ def remote_model(checkpoint):
 
     config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
     model_class = get_class_from_dynamic_module(config.auto_map["AutoModelForCausalLM"], checkpoint)
-    weights = load_file(checkpoint / "model.safetensors")
+    weights = {}
+    for file in sorted(checkpoint.glob("*.safetensors")):
+        weights |= load_file(file)
+    for file in sorted(checkpoint.glob("pytorch_model*.bin")) if not weights else []:
+        weights |= torch.load(file, weights_only=True)
     if config.tie_word_embeddings:
         # transformers 5 maps each tied weight to its source, where transformers 4 code lists them
         model_class._tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
@@ -457,7 +461,7 @@ def nanbeige_weights(c):
     return llama_weights(c, mlp=("gate_proj", "up_proj", "down_proj"))
 
 
-def nanbeige_model(checkpoint):
+def legacy_cache_model(checkpoint):
     from transformers import DynamicCache
 
     # what transformers 5 dropped: no cache starts an empty one, which stays a cache
@@ -466,6 +470,49 @@ def nanbeige_model(checkpoint):
     DynamicCache.get_max_length = lambda self: None
     restore_default_rope_init()
     return remote_model(checkpoint)
+
+
+INTERNLM2 = IDS | {
+    "architectures": ["InternLM2ForCausalLM"], "attn_implementation": "eager",
+    "auto_map": {"AutoConfig": "configuration_internlm2.InternLM2Config",
+                 "AutoModel": "modeling_internlm2.InternLM2ForCausalLM",
+                 "AutoModelForCausalLM": "modeling_internlm2.InternLM2ForCausalLM"},
+    "bias": False, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 96,
+    "max_position_embeddings": 512, "model_type": "internlm2", "num_attention_heads": 4, "num_hidden_layers": 2,
+    "num_key_value_heads": 2, "rms_norm_eps": 1e-05, "rope_scaling": {"type": "dynamic", "factor": 2.0},
+    "rope_theta": 1000000, "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+}
+INTERNLM3 = IDS | {
+    "architectures": ["InternLM3ForCausalLM"], "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_internlm3.InternLM3Config",
+                 "AutoModel": "modeling_internlm3.InternLM3Model",
+                 "AutoModelForCausalLM": "modeling_internlm3.InternLM3ForCausalLM"},
+    "bias": False, "head_dim": 8, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02,
+    "intermediate_size": 96, "max_position_embeddings": 512, "model_type": "internlm3", "num_attention_heads": 4,
+    "num_hidden_layers": 2, "num_key_value_heads": 2, "qkv_bias": False, "rms_norm_eps": 1e-05,
+    "rope_scaling": {"factor": 6.0, "rope_type": "dynamic"}, "rope_theta": 50000000, "tie_word_embeddings": False,
+    "torch_dtype": "bfloat16", "use_cache": True,
+}
+
+
+def internlm3_weights(c):
+    return llama_weights(c, mlp=("gate_proj", "up_proj", "down_proj"))
+
+
+def internlm3_model(checkpoint):
+    import transformers.utils
+
+    # what transformers 5 calls TransformersKwargs
+    transformers.utils.LossKwargs = transformers.utils.TransformersKwargs
+    return legacy_cache_model(checkpoint)
+
+
+# InternLM's converters read SentencePiece's file
+def patch_internlm_converter():
+    from conversion.base import TextModel
+    from conversion.internlm import InternLM2Model, InternLM3Model
+
+    InternLM2Model.set_vocab = InternLM3Model.set_vocab = TextModel._set_vocab_gpt2
 
 
 BEAM = IDS | {
@@ -658,7 +705,9 @@ CASES = {
     "plamo2": (PLAMO2, plamo2_weights, plamo2_model, "llama-bpe"),
     "plamo3": (PLAMO3, plamo3_weights, remote_model, "llama-bpe"),
     "apertus": (APERTUS, apertus_weights, transformers_model, "tekken"),
-    "nanbeige": (NANBEIGE, nanbeige_weights, nanbeige_model, "llama-bpe"),
+    "nanbeige": (NANBEIGE, nanbeige_weights, legacy_cache_model, "llama-bpe"),
+    "internlm2": (INTERNLM2, llama_cpp.internlm2_weights, legacy_cache_model, "llama-bpe"),
+    "internlm3": (INTERNLM3, internlm3_weights, internlm3_model, "llama-bpe"),
     "beam": (BEAM, beam_weights, beam_model, "qwen2"),
     "chameleon": (CHAMELEON, chameleon_weights, chameleon_model, "chameleon"),
     "chameleon_swin": (CHAMELEON_SWIN, chameleon_weights, chameleon_model, "chameleon"),
@@ -702,6 +751,8 @@ def main():
             gguf = out / "model.gguf"
             if name.startswith("plamo"):
                 patch_plamo_converter()
+            if name.startswith("internlm"):
+                patch_internlm_converter()
             # the muP scales the converter multiplies in take a weight past bf16's digits
             llama_cpp.convert(llama, checkpoint, pre, gguf, "f32" if name == "jais" else "bf16")
             tokens = logits = None

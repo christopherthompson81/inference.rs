@@ -575,7 +575,7 @@ macro_rules! multimodal_loader_table {
                 cli: "internvl",
                 hf: "InternVLChatModel" | "InternVLForConditionalGeneration",
                 loader: InternVlLoader,
-                feature: "models-llama",
+                feature: "models-qwen",
             },
             LLaVANext { cli: "llava_next", hf: "LlavaNextForConditionalGeneration", loader: LLaVANextLoader, feature: "models-llama" },
             LLaVA { cli: "llava", hf: "LlavaForConditionalGeneration", loader: LLaVALoader, feature: "models-llama" },

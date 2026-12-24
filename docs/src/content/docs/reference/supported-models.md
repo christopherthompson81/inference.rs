@@ -126,6 +126,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 |---|---|---|
 | `Phi3VForCausalLM` | Phi-3.5-Vision | <details><summary><code>microsoft/Phi-3.5-vision-instruct</code></summary><code>inference run -m microsoft/Phi-3.5-vision-instruct</code></details> |
 | `Idefics2ForConditionalGeneration` | Idefics2 | <details><summary><code>HuggingFaceM4/idefics2-8b</code></summary><code>inference run -m HuggingFaceM4/idefics2-8b</code></details> |
+| `InternVLChatModel` | InternVL 2.5, InternVL 3, InternVL 3.5 | <details><summary><code>OpenGVLab/InternVL3_5-8B</code></summary><code>inference run -m OpenGVLab/InternVL3_5-8B</code></details> |
 | `LlavaNextForConditionalGeneration` | LLaVA-NeXT | <details><summary><code>llava-hf/llava-v1.6-mistral-7b-hf</code></summary><code>inference run -m llava-hf/llava-v1.6-mistral-7b-hf</code></details> |
 | `LlavaForConditionalGeneration` | LLaVA 1.5 | <details><summary><code>llava-hf/llava-1.5-7b-hf</code></summary><code>inference run -m llava-hf/llava-1.5-7b-hf</code></details> |
 | `DeepseekOCRForCausalLM` | DeepSeek-OCR, DeepSeek-OCR-2, Unlimited-OCR | <details><summary><code>deepseek-ai/DeepSeek-OCR</code> (DeepSeek-OCR), <code>deepseek-ai/DeepSeek-OCR-2</code> (DeepSeek-OCR-2), <code>baidu/Unlimited-OCR</code> (Unlimited-OCR)</summary><code>inference run -m deepseek-ai/DeepSeek-OCR</code><br><code>inference run -m deepseek-ai/DeepSeek-OCR-2</code><br><code>inference run -m baidu/Unlimited-OCR</code></details> |

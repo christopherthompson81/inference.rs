@@ -918,7 +918,6 @@ fn unigram_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
     Ok((tokenizer, TokenizerKind::Unigram))
 }
 
-// SentencePiece BPE merges from piece scores, as transformers' SentencePieceExtractor recovers them (stable on ties)
 fn spm_merges(p: &PropsGGUF, vocab: &BpeVocab) -> Result<BpeMerges> {
     let Some(scores) = p.scores.as_ref() else {
         anyhow::bail!(
@@ -933,8 +932,18 @@ fn spm_merges(p: &PropsGGUF, vocab: &BpeVocab) -> Result<BpeMerges> {
         scores.len(),
         p.tokens.len()
     );
+    let pieces = p
+        .tokens
+        .iter()
+        .map(String::as_str)
+        .zip(scores.iter().copied());
+    Ok(merges_by_score(&pieces.collect::<Vec<_>>(), vocab))
+}
+
+/// SentencePiece BPE merges from piece scores, as transformers' SentencePieceExtractor recovers them (stable on ties).
+pub(crate) fn merges_by_score(pieces: &[(&str, f32)], vocab: &BpeVocab) -> BpeMerges {
     let mut merges = Vec::new();
-    for (piece, &score) in p.tokens.iter().zip(scores) {
+    for &(piece, score) in pieces {
         let mut local = piece
             .char_indices()
             .skip(1)
@@ -952,10 +961,10 @@ fn spm_merges(p: &PropsGGUF, vocab: &BpeVocab) -> Result<BpeMerges> {
     }
     // + 0.0 folds -0.0 into 0.0, which Python's sort treats as equal
     merges.sort_by(|a, b| (b.0 + 0.0).total_cmp(&(a.0 + 0.0)));
-    Ok(merges
+    merges
         .into_iter()
         .map(|(_, left, right)| (left, right))
-        .collect())
+        .collect()
 }
 
 // llama.cpp's SPM tokenizer merges the best-scoring adjacent pair first, which is BPE over the recovered merges

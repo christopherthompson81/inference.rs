@@ -25,6 +25,23 @@ use crate::paged_attention::{
 
 const RGB: usize = 3;
 
+/// A prompt token by its id, or by its text where only the checkpoint's tokenizer has the id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptToken {
+    Id(u32),
+    Text(&'static str),
+}
+
+impl PromptToken {
+    /// `count` of this token between two others.
+    pub fn run_between(self, count: usize, [before, after]: [&'static str; 2]) -> Vec<Self> {
+        let mut run = vec![self; count + 2];
+        run[0] = Self::Text(before);
+        run[count + 1] = Self::Text(after);
+        run
+    }
+}
+
 /// An image as its model's tower takes it.
 #[derive(Clone)]
 pub struct PromptImage {
@@ -32,13 +49,15 @@ pub struct PromptImage {
     /// patch rows and columns
     pub grid: (usize, usize),
     pub hash: u64,
+    /// the prompt token its features take the place of
+    pub token: u32,
 }
 
-/// An image's tower input and the tokens that stand for it in the prompt.
+/// An image's tower input and the tokens that stand for it in the prompt: its placeholders, and any text around them.
 pub struct PreparedImage {
     pub pixels: Tensor,
     pub grid: (usize, usize),
-    pub tokens: Vec<u32>,
+    pub tokens: Vec<PromptToken>,
 }
 
 /// A prompt's positions, one plane after another, and the position that follows it.
@@ -52,11 +71,7 @@ pub trait ImagePrompt: Send + Sync {
     /// The model name errors carry.
     fn model(&self) -> &'static str;
     /// The token the chat template writes once per image.
-    fn placeholder(&self) -> u32;
-    /// Tokens the published processor writes around each image's run.
-    fn enclosing(&self) -> Option<[&'static str; 2]> {
-        None
-    }
+    fn placeholder(&self) -> PromptToken;
     /// How an image's tokens attend to one another.
     fn attention(&self) -> MultimodalAttentionPolicy {
         MultimodalAttentionPolicy::Causal
@@ -153,10 +168,10 @@ pub fn unusable_image(model: &str, image: &DynamicImage) -> anyhow::Error {
     .into()
 }
 
-/// Prompt tokens and the `(start, length)` of each image's run.
+/// Prompt tokens and the `(start, length)` of each image's part, from its first placeholder to its last.
 type SplicedPrompt = (Vec<u32>, Vec<(usize, usize)>);
 
-/// `ids` with the `i`th `placeholder` replaced by `runs[i]`.
+/// `ids` with the `i`th `placeholder` replaced by `runs[i]`, which holds one at least.
 fn splice_runs(ids: &[u32], placeholder: u32, runs: &[&[u32]]) -> Option<SplicedPrompt> {
     let mut runs = runs.iter();
     let mut spliced = Vec::with_capacity(ids.len());
@@ -167,7 +182,9 @@ fn splice_runs(ids: &[u32], placeholder: u32, runs: &[&[u32]]) -> Option<Spliced
             continue;
         }
         let run = runs.next()?;
-        ranges.push((spliced.len(), run.len()));
+        let first = run.iter().position(|&id| id == placeholder)?;
+        let last = run.iter().rposition(|&id| id == placeholder)?;
+        ranges.push((spliced.len() + first, last + 1 - first));
         spliced.extend_from_slice(run);
     }
     runs.next().is_none().then_some((spliced, ranges))
@@ -191,19 +208,15 @@ impl ImagePromptProcessor {
         })
     }
 
-    fn enclosing_ids(
-        &self,
-        tokenizer: Option<&Tokenizer>,
-        tokens: [&str; 2],
-    ) -> anyhow::Result<[u32; 2]> {
-        let id = |token: &str| {
-            tokenizer
-                .and_then(|tokenizer| tokenizer.token_to_id(token))
+    fn token_id(&self, tokenizer: Option<&Tokenizer>, token: PromptToken) -> anyhow::Result<u32> {
+        match token {
+            PromptToken::Id(id) => Ok(id),
+            PromptToken::Text(text) => tokenizer
+                .and_then(|tokenizer| tokenizer.token_to_id(text))
                 .ok_or_else(|| {
-                    anyhow::anyhow!("the {} tokenizer has no {token} token", self.0.model())
-                })
-        };
-        Ok([id(tokens[0])?, id(tokens[1])?])
+                    anyhow::anyhow!("the {} tokenizer has no {text} token", self.0.model())
+                }),
+        }
     }
 
     fn expand_prompt(
@@ -216,19 +229,14 @@ impl ImagePromptProcessor {
         if seq.multimodal().has_changed_prompt {
             return Ok(());
         }
-        let placeholder = self.0.placeholder();
-        let enclosing = self
-            .0
-            .enclosing()
-            .map(|tokens| self.enclosing_ids(tokenizer, tokens))
-            .transpose()?;
+        let placeholder = self.token_id(tokenizer, self.0.placeholder())?;
         let runs = images
             .iter()
-            .map(|image| match enclosing {
-                Some([before, after]) => [&[before], image.tokens.as_slice(), &[after]].concat(),
-                None => image.tokens.clone(),
+            .map(|image| {
+                let ids = image.tokens.iter();
+                ids.map(|&token| self.token_id(tokenizer, token)).collect()
             })
-            .collect::<Vec<_>>();
+            .collect::<anyhow::Result<Vec<Vec<u32>>>>()?;
         let runs = runs.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let Some((ids, ranges)) = splice_runs(seq.get_toks(), placeholder, &runs) else {
             let placeholders = seq.get_toks().iter().filter(|&&id| id == placeholder);
@@ -240,12 +248,6 @@ impl ImagePromptProcessor {
             ))
             .into());
         };
-        // the enclosing tokens are the same for every image
-        let around = usize::from(enclosing.is_some());
-        let ranges = ranges
-            .into_iter()
-            .map(|(start, len)| (start + around, len - 2 * around))
-            .collect::<Vec<_>>();
         let features = build_mm_features_from_ranges_with_policy(
             &ranges,
             seq.image_hashes().unwrap_or_default(),
@@ -302,6 +304,7 @@ impl ImagePromptProcessor {
         &self,
         seq: &dyn MediaSequence,
         images: &[PreparedImage],
+        token: u32,
     ) -> anyhow::Result<Vec<PromptImage>> {
         // every image's hash; the sequence's own accessor gives a chunk's only
         let hashes = seq.multimodal().image_hashes().unwrap_or_default();
@@ -318,6 +321,7 @@ impl ImagePromptProcessor {
                     pixels: image.pixels.clone(),
                     grid: image.grid,
                     hash,
+                    token,
                 })
             })
             .collect()
@@ -383,7 +387,9 @@ impl MultimodalInputsProcessor for ImagePromptProcessor {
                     &images,
                     paged_attn_metadata.as_mut(),
                 )?;
-                args.images.extend(self.active_images(&**seq, &images)?);
+                let token = self.token_id(tokenizer.as_deref(), self.0.placeholder())?;
+                args.images
+                    .extend(self.active_images(&**seq, &images, token)?);
             }
             args.positions = self.step_positions(input_seqs, other_config.as_ref(), device)?;
         }
@@ -425,7 +431,7 @@ mod tests {
         let ids = [1, PAD, 2, PAD, 3];
         assert_eq!(
             splice_runs(&ids, PAD, &[&[7, PAD, PAD, 8], &[PAD]]),
-            Some((vec![1, 7, PAD, PAD, 8, 2, PAD, 3], vec![(1, 4), (6, 1)]))
+            Some((vec![1, 7, PAD, PAD, 8, 2, PAD, 3], vec![(2, 2), (6, 1)]))
         );
         assert_eq!(splice_runs(&ids, PAD, &[&[PAD]]), None);
         assert_eq!(splice_runs(&[1], PAD, &[&[PAD]]), None);

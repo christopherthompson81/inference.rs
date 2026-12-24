@@ -21,6 +21,7 @@ const FALCON_H1_FOLDED_MULTIPLIERS: [&str; 9] = [
     "ssm_multipliers",
     "mlp_multipliers",
 ];
+const INTERNLM_ARCHITECTURES: [&str; 2] = ["InternLM2ForCausalLM", "InternLM3ForCausalLM"];
 const JAIS_FOLDED_MULTIPLIERS: [&str; 5] = [
     "mup_embeddings_scale",
     "embeddings_scale",
@@ -514,6 +515,12 @@ pub fn normalize_external_normal_config(
         for key in folded {
             text_config.remove(*key);
         }
+        // their dynamic scaling acts past the context only, and Llama's config has no such type
+        if first_config_architecture(object)?
+            .is_some_and(|name| INTERNLM_ARCHITECTURES.contains(&name))
+        {
+            text_config.remove("rope_scaling");
+        }
         text_config.insert(
             "architectures".to_string(),
             json!([loader.causal_lm_name()]),
@@ -630,6 +637,8 @@ fn normal_loader_from_architecture(architecture: &str) -> anyhow::Result<NormalL
         "Qwen3_5MoeForConditionalGeneration" | "Qwen3_5MoeForCausalLM" => {
             return Ok(NormalLoaderType::Qwen3_5Moe);
         }
+        // converted to Llama's layout
+        name if INTERNLM_ARCHITECTURES.contains(&name) => return Ok(NormalLoaderType::Llama),
         _ => {}
     }
     NormalLoaderType::from_causal_lm_name(architecture).map_err(|_| {
@@ -5525,8 +5534,7 @@ mod tests {
         };
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{
-            apertus, arcee, chameleon, internlm, llada, llama, minicpm, mistral, mixtral, nanbeige,
-            smollm3,
+            apertus, arcee, chameleon, llada, llama, minicpm, mistral, mixtral, nanbeige, smollm3,
         };
         pub use inference_models_other::{
             afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4,
@@ -6412,9 +6420,11 @@ mod tests {
             NormalLoaderType::MimoV2 => {
                 assert_deserializes(loader, config, models::mimo_v2::MimoV2Config::from_json)
             }
-            NormalLoaderType::InternLm2 | NormalLoaderType::InternLm3 => {
-                assert_deserializes(loader, config, models::internlm::InternLmConfig::from_json)
-            }
+            NormalLoaderType::InternLm2 | NormalLoaderType::InternLm3 => assert_deserializes(
+                loader,
+                config,
+                inference_nn::decoder::internlm::Config::from_json,
+            ),
             NormalLoaderType::Llada => {
                 assert_deserializes(loader, config, models::llada::LladaConfig::from_json)
             }

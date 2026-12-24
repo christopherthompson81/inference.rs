@@ -38,6 +38,7 @@ use crate::{
 mod alibi;
 mod eagle3;
 pub mod exaone4;
+pub mod internlm;
 mod moe;
 mod mtp;
 pub mod qwen3_vl;
@@ -199,6 +200,8 @@ pub struct ModuleNames {
     pub self_attn: &'static str,
     /// The fused q/k/v projection, when [`DecoderSpec::fused_qkv`] is set.
     pub qkv_proj: &'static str,
+    /// The dense MLP's directory.
+    pub ffn: &'static str,
     /// The dense gated MLP's projections.
     pub mlp: ExpertProjNames,
 }
@@ -210,6 +213,7 @@ impl ModuleNames {
         layers: "layers",
         self_attn: "self_attn",
         qkv_proj: "qkv_proj",
+        ffn: MLP,
         mlp: ExpertProjNames::DEFAULT,
     };
 }
@@ -781,7 +785,7 @@ pub trait LayerFfn: Send + Sync {
 
 /// A layer's dense MLP or its experts.
 pub enum Ffn {
-    Dense(Box<dyn MlpLayer>),
+    Dense(Box<dyn MlpLayer>, &'static str),
     Moe(Box<SparseMoe>),
 }
 
@@ -790,13 +794,13 @@ impl LayerFfn for Ffn {
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Dense(mlp) => mlp.forward(xs),
+            Self::Dense(mlp, _) => mlp.forward(xs),
             Self::Moe(moe) => moe.forward(xs),
         }
     }
     fn name(&self) -> &'static str {
         match self {
-            Self::Dense(_) => MLP,
+            Self::Dense(_, name) => name,
             Self::Moe(moe) => moe.name(),
         }
     }
@@ -805,13 +809,13 @@ impl LayerFfn for Ffn {
     }
     fn cuda_decode_graphs(&self) -> bool {
         match self {
-            Self::Dense(_) => true,
+            Self::Dense(..) => true,
             Self::Moe(moe) => moe.cuda_decode_graphs(),
         }
     }
     fn add_residual(&self, uvb: &UnVarBuilder) {
         match self {
-            Self::Dense(mlp) => mlp.add_residual(uvb),
+            Self::Dense(mlp, _) => mlp.add_residual(uvb),
             Self::Moe(moe) => moe.add_residual(uvb),
         }
     }
@@ -822,13 +826,13 @@ impl LayerFfn for Ffn {
     }
     fn as_mlp(&self) -> Option<&dyn MlpLayer> {
         match self {
-            Self::Dense(mlp) => Some(&**mlp),
+            Self::Dense(mlp, _) => Some(&**mlp),
             Self::Moe(_) => None,
         }
     }
     fn as_mlp_mut(&mut self) -> Option<&mut Box<dyn MlpLayer>> {
         match self {
-            Self::Dense(mlp) => Some(mlp),
+            Self::Dense(mlp, _) => Some(mlp),
             Self::Moe(_) => None,
         }
     }
@@ -950,16 +954,17 @@ impl LayerBuilder for StandardLayers<'_> {
             }
             kind => kind,
         };
+        let ffn = spec.module_names.ffn;
         let mlp: Box<dyn MlpLayer> = match mlp_kind {
             MlpKind::FusedGateUp => Box::new(FusedGateUpMlp::new(
-                place(MLP),
+                place(ffn),
                 spec.hidden_size,
                 spec.intermediate_size,
                 spec.hidden_act,
                 |in_dim, out_dim, vb| spec.replicated_linear(in_dim, out_dim, false, vb),
             )?),
             MlpKind::Gated => Box::new(Mlp::new_named(
-                place(MLP),
+                place(ffn),
                 spec.hidden_size,
                 spec.intermediate_size,
                 &spec.quantization_config,
@@ -969,7 +974,7 @@ impl LayerBuilder for StandardLayers<'_> {
                 load.comm,
             )?),
             MlpKind::MergedGateUp => Box::new(Mlp::new_merged(
-                place(MLP),
+                place(ffn),
                 spec.hidden_size,
                 spec.intermediate_size,
                 MERGED_GATE_UP_CHUNKS,
@@ -979,7 +984,7 @@ impl LayerBuilder for StandardLayers<'_> {
             )?),
             MlpKind::Plain { projections, bias } => Box::new(
                 PlainMlp::new(
-                    place(MLP),
+                    place(ffn),
                     &[spec.hidden_size, spec.intermediate_size],
                     projections,
                     bias,
@@ -990,7 +995,7 @@ impl LayerBuilder for StandardLayers<'_> {
                 .with_xielu(spec.xielu.get(load.layer_idx).copied()),
             ),
         };
-        Ok((attention, Ffn::Dense(mlp)))
+        Ok((attention, Ffn::Dense(mlp, ffn)))
     }
 }
 

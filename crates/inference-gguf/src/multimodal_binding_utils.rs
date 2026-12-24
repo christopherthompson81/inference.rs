@@ -101,7 +101,7 @@ pub(super) fn metadata_string<'a>(archive: &'a GgufArchive, key: &str) -> Result
     }
 }
 
-fn required_metadata_string<'a>(archive: &'a GgufArchive, key: &str) -> Result<&'a str> {
+pub(crate) fn required_metadata_string<'a>(archive: &'a GgufArchive, key: &str) -> Result<&'a str> {
     metadata_string(archive, key)?.with_context(|| format!("GGUF metadata `{key}` is required"))
 }
 

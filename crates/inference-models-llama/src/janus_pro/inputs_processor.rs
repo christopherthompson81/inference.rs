@@ -3,7 +3,8 @@ use inference_vision::PilFilter;
 
 use crate::media_inputs::{
     image_prompt::{
-        ImagePrompt, PixelDefaults, PreparedImage, resized_rgb, rgb_tensor, unusable_image,
+        ImagePrompt, PixelDefaults, PreparedImage, PromptToken, resized_rgb, rgb_tensor,
+        unusable_image,
     },
     preprocessor_config::PreProcessorConfig,
 };
@@ -55,12 +56,8 @@ impl ImagePrompt for JanusProImagePrompt {
         MODEL
     }
 
-    fn placeholder(&self) -> u32 {
-        self.image_token
-    }
-
-    fn enclosing(&self) -> Option<[&'static str; 2]> {
-        Some([IMAGE_START, IMAGE_END])
+    fn placeholder(&self) -> PromptToken {
+        PromptToken::Id(self.image_token)
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -91,7 +88,9 @@ impl ImagePrompt for JanusProImagePrompt {
         Ok(PreparedImage {
             pixels: rgb_tensor(&square, config, &PIXELS)?,
             grid: (self.patches_per_side, self.patches_per_side),
-            tokens: vec![self.image_token; self.patches_per_side.pow(2)],
+            tokens: self
+                .placeholder()
+                .run_between(self.patches_per_side.pow(2), [IMAGE_START, IMAGE_END]),
         })
     }
 }

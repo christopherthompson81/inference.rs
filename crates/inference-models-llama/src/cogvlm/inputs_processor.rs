@@ -3,7 +3,8 @@ use inference_vision::PilFilter;
 
 use crate::media_inputs::{
     image_prompt::{
-        ImagePrompt, PixelDefaults, PreparedImage, PromptPositions, rgb_pixels, unusable_image,
+        ImagePrompt, PixelDefaults, PreparedImage, PromptPositions, PromptToken, rgb_pixels,
+        unusable_image,
     },
     preprocessor_config::PreProcessorConfig,
 };
@@ -45,8 +46,8 @@ impl ImagePrompt for CogVlmImagePrompt {
         MODEL
     }
 
-    fn placeholder(&self) -> u32 {
-        self.image_token
+    fn placeholder(&self) -> PromptToken {
+        PromptToken::Id(self.image_token)
     }
 
     // an image's cells share a position between those of its two edges; the vision weights take all but the last edge
@@ -92,7 +93,7 @@ impl ImagePrompt for CogVlmImagePrompt {
         Ok(PreparedImage {
             pixels: rgb_pixels(image, size, config, &PIXELS)?,
             grid: self.grid,
-            tokens: vec![self.image_token; self.tokens()],
+            tokens: vec![self.placeholder(); self.tokens()],
         })
     }
 }

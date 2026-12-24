@@ -1,0 +1,121 @@
+# InternVL, Phi-4 Vision, MiniCPM-V and dots.ocr against their published checkpoints
+
+These were written from papers and configs, tested on synthetic checkpoints in the layout the code expected, and merged
+without a run of their published weights. This log follows making each one answer as published, with an outside reference
+for every claim. It builds on `small_vlm_repair_investigation.md`.
+
+## Run 1 - 2026-12-23 22:20
+
+**Question**: which of the faults reported for InternVL and InternLM are real, and what do the published files hold?
+
+**Commands**: reads of the models, loaders and factories; the configs, remote code, tokenizers and `safetensors` headers
+of ten InternVL and InternLM repositories.
+
+**Finding**:
+
+- The processor factory returns the text-only one, so every request panics. Confirmed.
+- The text model was always InternLM 2. The published ones are Qwen 2.5 (2.5 1B, 3 1B and up), InternLM 2.5 (2.5 2B to
+  26B), InternLM 3 (3 9B), Qwen 3 and Qwen 3 MoE (3.5). The Transformers layout (`-HF`) was not read at all.
+- The 6B tower has RMS norms, norms on its queries and keys, and no bias on them. The code read none of these settings.
+- The activation in the tower and the projector was the tanh approximation. The published one is the exact GELU.
+- The config of the published repositories does not name the image token. Its id differs by text model (92546, 151667,
+  151671), so it has to come from the tokenizer.
+- InternLM 2 and 3 had layers of their own that took the first sequence's position for a whole batch, and no paged
+  attention.
+- InternLM repositories ship SentencePiece's `tokenizer.model` alone, a BPE one. The loader took unigram files only. New,
+  not in the audit.
+- The published `chat()` always adds a system prompt in Chinese. The chat templates of InternVL 2.5 (Qwen) and 3 write it
+  too; those of 3.5 and of the InternLM-based 2.5 do not. The engine follows the checkpoint's template.
+
+**Implication**: InternLM becomes a `DecoderSpec` over the shared decoder with a second set of module names, InternVL a
+tower and a processor over `ImageTextModel`, and an image's tokens may be named by text.
+
+## Run 2 - 2026-12-23 22:58
+
+**Question**: do the tiny checkpoints answer as the published code does, and do they show the plausible mistakes?
+
+**Commands**: `scripts/small_vlm_tiny_reference.py --only NAME` for `internvl` (repository layout, Qwen 3),
+`internvl_internlm2` (InternLM 2, the 6B tower's settings) and `internvl_hf` (Transformers layout, Qwen 2);
+`scripts/published_tiny_reference.py --only internlm2` and `internlm3`; then the tests on CPU and CUDA.
+
+**Finding**: how far each mistake moves the largest logit difference:
+
+| mistake | internvl | internvl_internlm2 | internvl_hf |
+|---|---|---|---|
+| images before the text | 3.1 | 10.9 | 6.6 |
+| the first release's transposed shuffle | 0.84 | 1.4 | |
+| rows read as columns | 6.4 | 6.4 | 6.4 |
+| a causal tower | 6.3 | 7.7 | |
+| no layer scale | 2.9 | 9.2 | |
+| no thumbnail | 2.3 | 8.9 | |
+| the thumbnail first | 1.4 | 4.0 | |
+| one tile | 10.1 | 10.3 | |
+| bare image tokens, no `<img>` around them | 2.4 | 5.7 | |
+| CLIP's normalization | 0.38 | 0.48 | 1.3 |
+| a bilinear resize | 2.8 | 2.3 | 4.0 |
+| no norms on the tower's queries and keys | | 10.2 | |
+| those norms a head at a time | | 3.8 | |
+| centered norms | | 3.4 | |
+| queries, keys and values one after another | | 10.8 | |
+| adjacent rotary pairs | | 11.1 | 8.3 |
+
+- Prompt ids and pixels match for every chat; logits are within 1.2e-4 on the CPU.
+- llama.cpp's own InternLM 2 and 3 graphs agree with the published code within 2.1e-6 on the converted fixtures.
+- llama.cpp cannot convert InternVL 2.5 over InternLM 2 as published: it asks SentencePiece for ids the file does not have,
+  then for an end token the config does not name. The fixture gives it a tokenizer file and a config that do.
+- The first `internvl_hf` fixture was off by 0.11 on CUDA, over the 0.06 allowed, and ten times the others on the CPU. Its
+  biases on queries and keys were large enough to amplify the 16-bit rounding of the attention kernel; smaller ones keep
+  every mistake visible.
+- CUDA is within 0.004 to 0.024 of the published logits, paged and not. The converted GGUF pairs answer the same.
+
+## Run 3 - 2026-12-23 23:26
+
+**Question**: does our reading of `tokenizer.model` give SentencePiece's ids for InternLM 2.5 and 3?
+
+**Command**: the tokenizers of `internlm2_5-1_8b-chat` and `internlm3-8b-instruct` over 207 texts (268,360 characters:
+code, several scripts, runs of spaces, control characters), ours against SentencePiece 0.2.3.
+
+**Finding**: every text gives the same ids, except texts that spell out `<unk>`, `<s>` or `</s>`: those become the special
+tokens here, as they do in transformers. SentencePiece 0.2.2 refuses InternLM 2.5's file outright. Loading takes 0.28 s
+and 0.85 s.
+
+**Implication**: the tokenizer can stand; the same reader now also serves PLaMo 1.
+
+## Run 4 - 2026-12-23 23:28
+
+**Question**: does InternVL answer as published on published weights?
+
+**Commands**: `scripts/small_vlm_parity.py`, reference in f32 on the CPU, ours in f32 on CUDA, 48 tokens for each of six
+chats (text; a photo; a page; a wide and a tall picture; two pictures with text between; all of them), alone, repeated and
+together. `InternVL3_5-1B` (Qwen 3) at 23:28 and `InternVL2_5-2B` (InternLM 2.5) at 23:39.
+
+**Finding**:
+
+| model | prompt lengths | tokens that differ | largest log-prob difference |
+|---|---|---|---|
+| InternVL3_5-1B | 14 / 1807 / 3343 / 1551 / 1295 / 5159 | none | 0.0494 |
+| InternVL2_5-2B | 16 / 1810 / 3346 / 1554 / 1298 / 5163 | none | 0.0449 |
+
+A repeated chat takes 5152 tokens from the prefix cache and answers the same. The script first reported a difference on
+the page: it dropped token 1 as a stop, which is `"` in Qwen's vocabulary. The script was wrong, not the model.
+
+## Run 5 - 2026-12-23 23:32
+
+**Question**: does the GGUF pair llama.cpp converts answer the same?
+
+**Command**: `InternVL3_5-1B` converted to a BF16 text file and an F16 projector, against the published code in f32.
+
+**Finding**: prompts equal, log-probs off by 0.18 to 0.34. Three of six chats keep all 48 tokens; the others part at tokens
+9, 14 and 16, where the top two are close. BF16 weights and activations explain this size.
+
+## Run 6 - 2026-12-23 23:47
+
+**Question**: does InternLM alone answer as published?
+
+**Command**: `scripts/causal_lm_parity.py internlm2_5-1_8b-chat --remote-code legacy_cache_model`, f32 on the CPU.
+
+**Finding**: 183 tokens, mean KL 2.9e-07 (worst 7.2e-06), top-1 agreement 1.000, largest logit difference 0.0104, and the
+24 greedy tokens are the same. The script said they differ: it read the token's text where it meant its id.
+
+**Implication**: InternVL goes on the supported list. InternLM 3 8B (17.6 GB) was not run: it is covered by its tiny
+checkpoint and its tokenizer.

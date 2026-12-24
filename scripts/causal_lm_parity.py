@@ -8,7 +8,7 @@ it needs transformers with torch and our library (`scripts/local_ci.sh --binding
 checkout's bindings.
 
 Usage: PYTHONPATH=bindings/python INFERENCE_NATIVE_DIR=target/debug python3 scripts/causal_lm_parity.py <checkpoint>
-           [--max-kl X] [--device cpu|cuda:0] [--dtype f32|bf16] [--multimodal]
+           [--max-kl X] [--device cpu|cuda:0] [--dtype f32|bf16] [--multimodal] [--remote-code NAME]
 """
 
 import argparse
@@ -32,6 +32,26 @@ PROMPT = (
     "later offset lithography made printing faster still. Summarise the main effects of the printing press in three "
     "short points:"
 )
+
+
+def remote_reference(checkpoint: Path, name: str):
+    import torch
+    from transformers import AutoTokenizer
+
+    import published_tiny_reference
+
+    # without the fast one's file the slow one needs no conversion
+    fast = (checkpoint / "tokenizer.json").exists()
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, trust_remote_code=True, use_fast=fast)
+    ids = tokenizer(PROMPT)["input_ids"]
+    model = getattr(published_tiny_reference, name)(checkpoint)
+    # published code of an older transformers may no longer run its own cache
+    logits = lambda ids: model(input_ids=torch.tensor([ids]), use_cache=False).logits[0].float()
+    with torch.no_grad():
+        prompt, generated = logits(ids), []
+        while len(generated) < GENERATED:
+            generated.append(logits(ids + generated)[-1].argmax().item())
+    return ids, prompt.tolist(), generated
 
 
 def reference(checkpoint: Path, multimodal: bool):
@@ -71,7 +91,7 @@ def ours(checkpoint: Path, ids: list[int], device: str, dtype: str, multimodal: 
     vocab = json.loads(scores)["vocab_size"]
     rows = [list(logits[i * vocab : (i + 1) * vocab]) for i in range(len(ids))]
     # greedy, so each step's top alternative is the token it chose, and that entry carries the id
-    continuation = [step["top_logprobs"][0]["token"] for step in choice["logprobs"]["content"]]
+    continuation = [step["top_logprobs"][0]["token_id"] for step in choice["logprobs"]["content"]]
     return rows, continuation
 
 
@@ -94,10 +114,13 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--dtype", choices=["f32", "bf16"])
     parser.add_argument("--multimodal", action="store_true", help="a vision-language checkpoint, scored on text alone")
+    parser.add_argument("--remote-code", metavar="NAME",
+                        help="the function of published_tiny_reference.py that loads the repository's own code")
     args = parser.parse_args()
     dtype = args.dtype or ("f32" if args.device == "cpu" else "bf16")
     max_kl = args.max_kl or (DEFAULT_MAX_KL if dtype == "f32" else BF16_MAX_KL)
-    ids, expected, generated = reference(args.checkpoint, args.multimodal)
+    ids, expected, generated = (remote_reference(args.checkpoint, args.remote_code) if args.remote_code
+                                else reference(args.checkpoint, args.multimodal))
     actual, continuation = ours(args.checkpoint, ids, args.device, dtype, args.multimodal)
     kl, worst, agree, max_diff = compare(expected, actual)
     print(f"{len(ids)} tokens: mean KL {kl:.2e} (worst {worst:.2e}), top-1 agreement {agree:.3f}, "

@@ -3,7 +3,8 @@ use inference_vision::PilFilter;
 
 use crate::media_inputs::{
     image_prompt::{
-        ImagePrompt, PixelDefaults, PreparedImage, PromptPositions, rgb_pixels, unusable_image,
+        ImagePrompt, PixelDefaults, PreparedImage, PromptPositions, PromptToken, rgb_pixels,
+        unusable_image,
     },
     preprocessor_config::PreProcessorConfig,
 };
@@ -81,12 +82,8 @@ impl ImagePrompt for SenseNovaImagePrompt {
         MODEL
     }
 
-    fn placeholder(&self) -> u32 {
-        self.image_token
-    }
-
-    fn enclosing(&self) -> Option<[&'static str; 2]> {
-        Some([IMAGE_START, IMAGE_END])
+    fn placeholder(&self) -> PromptToken {
+        PromptToken::Id(self.image_token)
     }
 
     fn attention(&self) -> MultimodalAttentionPolicy {
@@ -142,7 +139,9 @@ impl ImagePrompt for SenseNovaImagePrompt {
         Ok(PreparedImage {
             pixels: rgb_pixels(&opaque(image), (height, width), config, &PIXELS)?,
             grid,
-            tokens: vec![self.image_token; grid.0 * grid.1 / MERGE.pow(2)],
+            tokens: self
+                .placeholder()
+                .run_between(grid.0 * grid.1 / MERGE.pow(2), [IMAGE_START, IMAGE_END]),
         })
     }
 }

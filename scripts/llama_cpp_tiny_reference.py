@@ -267,6 +267,22 @@ def write_checkpoint(out, config, tensors):
     return out
 
 
+def internlm2_weights(c, prefix="", **kwargs):
+    """InternLM 2's decoder: each group's queries, key and value share rows of one projection."""
+    hidden, ff = c["hidden_size"], c["intermediate_size"]
+    heads, kv = c["num_attention_heads"], c["num_key_value_heads"]
+    head = hidden // heads
+    t = {f"{prefix}model.tok_embeddings.weight": rand(c["vocab_size"], hidden, std=0.5),
+         f"{prefix}model.norm.weight": norm(hidden), f"{prefix}output.weight": rand(c["vocab_size"], hidden, **kwargs)}
+    shapes = {"attention.wqkv": ((heads + 2 * kv) * head, hidden), "attention.wo": (hidden, heads * head),
+              "feed_forward.w1": (ff, hidden), "feed_forward.w2": (hidden, ff), "feed_forward.w3": (ff, hidden)}
+    for layer in range(c["num_hidden_layers"]):
+        p = f"{prefix}model.layers.{layer}"
+        t |= {f"{p}.attention_norm.weight": norm(hidden), f"{p}.ffn_norm.weight": norm(hidden)}
+        t |= {f"{p}.{name}.weight": rand(*shape, **kwargs) for name, shape in shapes.items()}
+    return t
+
+
 def convert(llama, checkpoint, pre, out, outtype="bf16", flags=()):
     sys.path[:0] = [str(llama), str(llama / "gguf-py")]
     import convert_hf_to_gguf

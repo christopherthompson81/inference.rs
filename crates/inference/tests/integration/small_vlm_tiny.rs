@@ -2,7 +2,7 @@
 //! chats with and without images as the published implementations do (scripts/small_vlm_tiny_reference.py regenerates the
 //! fixtures).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use image::{DynamicImage, Rgb, RgbImage};
@@ -20,9 +20,11 @@ use inference_models_qwen::{
     lighton_ocr::{LightOnOcrConfig, inputs_processor::LightOnOcrImagePrompt},
     sensenova_u1::{SenseNovaU1Config, inputs_processor::SenseNovaImagePrompt},
 };
+    internvl::{InternVlConfig, inputs_processor::InternVlImagePrompt},
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_nn::media_inputs::{
-    image_prompt::ImagePrompt, preprocessor_config::PreProcessorConfig,
+    image_prompt::{ImagePrompt, PromptToken},
+    preprocessor_config::PreProcessorConfig,
 };
 
 #[path = "../support/traces.rs"]
@@ -195,11 +197,34 @@ async fn load(dir: &Path, gguf: bool, cuda: bool, paged: bool) -> anyhow::Result
 /// Each image as its tower takes it, and the tokens that stand for it, against the published processor's.
 fn check_images(prompt: &dyn ImagePrompt, fixture: &Path, golden: &Golden) -> anyhow::Result<()> {
     let config = ["preprocessor_config.json", "processor_config.json"]
+/// The ids of a fixture's added tokens.
+fn token_names(fixture: &Path) -> anyhow::Result<HashMap<String, u32>> {
+    let read = |file: &str| -> anyhow::Result<serde_json::Value> {
+        let text = std::fs::read_to_string(fixture.join(file)).unwrap_or_else(|_| "{}".to_string());
+        Ok(serde_json::from_str(&text)?)
+    };
+    let (tokenizer, config) = (read("tokenizer.json")?, read("tokenizer_config.json")?);
+    let listed = tokenizer["added_tokens"].as_array().into_iter().flatten();
+    let listed = listed.map(|token| (token["id"].as_u64(), &token["content"]));
+    let declared = config["added_tokens_decoder"].as_object();
+    let declared = declared.into_iter().flatten();
+    let declared = declared.map(|(id, token)| (id.parse().ok(), &token["content"]));
+    Ok(listed
+        .chain(declared)
+        .filter_map(|(id, name)| Some((name.as_str()?.to_string(), u32::try_from(id?).ok()?)))
+        .collect())
+}
+
         .iter()
         .find_map(|file| std::fs::read_to_string(fixture.join(file)).ok())
         .unwrap_or_else(|| NO_PROCESSOR.to_string());
     let config = PreProcessorConfig::from_processor_config_json(&config)?;
-    assert_eq!(prompt.placeholder(), golden.image_token);
+    let names = token_names(fixture)?;
+    let id = |token: &PromptToken| match token {
+        PromptToken::Id(id) => *id,
+        PromptToken::Text(text) => names[*text],
+    };
+    assert_eq!(id(&prompt.placeholder()), golden.image_token);
     let mut runs = Vec::new();
     for (&size, expected) in golden.images.iter().zip(&golden.pixels) {
         let prepared = prompt.prepare(&picture(size), &config)?;
@@ -211,7 +236,7 @@ fn check_images(prompt: &dyn ImagePrompt, fixture: &Path, golden: &Golden) -> an
         let worst = apart.fold(0f32, f32::max);
         eprintln!("{size:?}: pixels off by {worst}");
         assert!(worst < PIXEL_TOL, "{size:?} is off by {worst}");
-        runs.push(prepared.tokens);
+        runs.push(prepared.tokens.iter().map(id).collect::<Vec<_>>());
     }
     for chat in &golden.chats {
         // a template may write its placeholder without an image, which then stays a token as any other

@@ -6,7 +6,7 @@ use inference_tensor::Result;
 use serde::Serialize;
 
 use crate::{
-    decoder::{DecoderSpec, ModuleNames, NormNames, RopeKind},
+    decoder::{DecoderSpec, MLP, ModuleNames, NormNames, RopeKind},
     layers::{Activation, Llama3RopeConfig},
     moe::ExpertProjNames,
 };
@@ -25,6 +25,7 @@ pub const MODULE_NAMES: ModuleNames = ModuleNames {
     layers: "h",
     self_attn: "attn.attention",
     qkv_proj: "qkv_proj",
+    ffn: MLP,
     mlp: ExpertProjNames {
         gate: "c_fc_0",
         up: "c_fc_1",

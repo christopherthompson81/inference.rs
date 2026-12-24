@@ -3,7 +3,7 @@ use inference_tensor::Device;
 use inference_vision::bicubic_resize_planar;
 
 use crate::media_inputs::{
-    image_prompt::{ImagePrompt, PreparedImage},
+    image_prompt::{ImagePrompt, PreparedImage, PromptToken},
     preprocessor_config::PreProcessorConfig,
     processor::InputsProcessorValidationError,
     vision_common::{
@@ -41,8 +41,8 @@ impl ImagePrompt for SarashinaImagePrompt {
         MODEL
     }
 
-    fn placeholder(&self) -> u32 {
-        self.image_token
+    fn placeholder(&self) -> PromptToken {
+        PromptToken::Id(self.image_token)
     }
 
     fn prepare(
@@ -72,7 +72,7 @@ impl ImagePrompt for SarashinaImagePrompt {
         Ok(PreparedImage {
             pixels,
             grid: (rows, columns),
-            tokens: vec![self.image_token; rows * columns / merge.pow(2)],
+            tokens: vec![self.placeholder(); rows * columns / merge.pow(2)],
         })
     }
 }

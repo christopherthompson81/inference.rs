@@ -43,11 +43,13 @@ SHOWN_DIGITS = 5
 STEPS = 4
 # the least a mistake may move some logit, against the 6e-2 the CUDA test allows
 VISIBLE = 0.3
+TIED = 0.12
 # about this many samples of an image's pixels are recorded
 PIXEL_SAMPLES = 400
 HIDDEN, HEADS, KV_HEADS, HEAD_DIM, FF, LAYERS = 64, 4, 2, 16, 96, 2
 CLIP_MEAN = [0.48145466, 0.4578275, 0.40821073]
 CLIP_STD = [0.26862954, 0.26130258, 0.27577711]
+IMAGENET_MEAN, IMAGENET_STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
 
 # width and height: one that grows a little, one that shrinks, a tall one
 IMAGES = [(150, 90), (260, 180), (70, 300)]
@@ -93,6 +95,46 @@ def interleaved_rotary(q, k, cos, sin, unsqueeze_dim=1):
     cos, sin = (t[..., :half].repeat_interleave(2, -1).unsqueeze(unsqueeze_dim) for t in (cos, sin))
     turn = lambda x: torch.stack((-x[..., 1::2], x[..., ::2]), -1).flatten(-2)
     return q * cos + turn(q) * sin, k * cos + turn(k) * sin
+
+
+def interleaved_rotary_at(q, k, cos, sin, positions, unsqueeze_dim=1):
+    """The same over the tables of every position."""
+    return interleaved_rotary(q, k, cos[positions], sin[positions], unsqueeze_dim)
+
+
+def write_internlm2_tokenizer(out, file_specials, added, template):
+    """InternLM 2's `tokenizer.model`: a BPE model with byte pieces, spare pieces that the config names, and the config."""
+    from sentencepiece import sentencepiece_model_pb2
+
+    model = sentencepiece_model_pb2.ModelProto()
+    kinds = sentencepiece_model_pb2.ModelProto.SentencePiece
+    add = lambda piece, score, kind: model.pieces.add(piece=piece, score=score, type=kind)
+    add("<unk>", 0, kinds.UNKNOWN)
+    add("<s>", 0, kinds.CONTROL)
+    add("</s>", 0, kinds.CONTROL)
+    for byte in range(256):
+        add(f"<0x{byte:02X}>", 0, kinds.BYTE)
+    spare = VOCAB - len(added) - len(file_specials) - len(model.pieces)
+    merged = ["he", "ll", "\u2581", "h", "e", "l", "o", "\u2581he"][:spare - 1]
+    for rank, piece in enumerate(merged):
+        add(piece, -rank, kinds.NORMAL)
+    add("\n\n", 0, kinds.USER_DEFINED)
+    for i, _ in enumerate(file_specials):
+        add(f"[UNUSED_TOKEN_{i}]", 0, kinds.USER_DEFINED)
+    model.trainer_spec.model_type, model.trainer_spec.byte_fallback = 2, True
+    model.trainer_spec.vocab_size = len(model.pieces)
+    model.normalizer_spec.name = "identity"
+    model.normalizer_spec.add_dummy_prefix = model.normalizer_spec.remove_extra_whitespaces = False
+    model.normalizer_spec.escape_whitespaces = True
+    (out / "tokenizer.model").write_bytes(model.SerializeToString())
+    names = {0: "<unk>", 1: "<s>", 2: "</s>"} | dict(enumerate(file_specials + added, len(model.pieces) - len(file_specials)))
+    plain = {"lstrip": False, "normalized": False, "rstrip": False, "single_word": False, "special": True}
+    (out / "tokenizer_config.json").write_text(json.dumps({
+        "added_tokens_decoder": {str(i): {"content": name} | plain for i, name in names.items()},
+        "additional_special_tokens": file_specials + added, "bos_token": "<s>", "chat_template": template,
+        "clean_up_tokenization_spaces": False, "eos_token": "</s>", "pad_token": "</s>",
+        "tokenizer_class": "InternLM2Tokenizer", "unk_token": "<unk>",
+    }) + "\n")
 
 
 def decoder_weights(prefix, qk_norm=False, layers=LAYERS):
@@ -1235,7 +1277,7 @@ def answered(vlm, images):
 
 
 def record(vlm, llama):
-    """The mistakes the logits hide, or None when an answer ends early."""
+    """The mistakes the logits hide, or None when an answer ends early or turns on a tie."""
     images = [picture(*size) for size in IMAGES]
     vlm.write()
     vlm.load()
@@ -1246,7 +1288,9 @@ def record(vlm, llama):
         samples = [round(x, SHOWN_DIGITS) for x in values.flatten()[::stride].tolist()]
         pixels.append({"shape": list(values.shape), "stride": stride, "samples": samples})
     chats, answers = answered(vlm, images)
-    if any(stop in tokens for _, tokens, _ in answers for stop in vlm.stops()):
+    # a tie the 16-bit kernels may break either way
+    leads = [step[0] - step[1] for _, _, logits in answers for step in logits.topk(2).values]
+    if min(leads) < TIED or any(stop in tokens for _, tokens, _ in answers for stop in vlm.stops()):
         return None
     wrong = {}
     for name, mistake in vlm.mistakes().items():

@@ -24,6 +24,7 @@ pub use hf_convert::inkling2_checkpoint_metadata;
 pub use inkling2_bindings::{
     Inkling2GgufTensor, inkling2_gguf_tensor, official_checkpoint_experts,
 };
+mod internvl_bindings;
 mod janus_pro_bindings;
 pub mod lfm2_audio_bindings;
 pub mod lfm2_vl_bindings;
@@ -48,7 +49,7 @@ pub mod normal_registry;
 pub mod paddleocr_vl_bindings;
 pub mod parakeet_audio_bindings;
 pub mod plamo_tokenizer;
-pub mod qwen2_audio_bindings;
+mod qwen2_audio_bindings;
 pub mod qwen_multimodal_bindings;
 pub mod rwkv_tokenizer;
 mod sarashina2_vision_bindings;

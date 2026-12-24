@@ -447,12 +447,24 @@ fn added_bos(config: &Value) -> Option<&str> {
         .filter(|_| config["add_bos_token"] == true)
 }
 
+// the slow tokenizers add their BOS unless the config says not to
 fn load_sentencepiece(path: &Path) -> Result<Tokenizer> {
     let config: Value =
         serde_json::from_slice(&std::fs::read(path.with_file_name(TOKENIZER_CONFIG))?)?;
+    let bos = config["bos_token"]
+        .as_str()
+        .filter(|_| config["add_bos_token"] != false);
+    let special = config[ADDED_TOKENS_DECODER]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, token)| token["special"] == true)
+        .filter_map(|(id, token)| Some((id.parse().ok()?, token["content"].as_str()?.to_string())))
+        .collect();
     inference_gguf::sentencepiece_tokenizer::sentencepiece_tokenizer(
         &std::fs::read(path)?,
-        added_bos(&config),
+        bos,
+        &special,
     )
 }
 
