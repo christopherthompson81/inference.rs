@@ -5,6 +5,7 @@
 //! mel spectrogram features.
 
 pub mod fft;
+pub mod kaldi;
 pub mod mel;
 pub mod nemo;
 pub mod whisper;

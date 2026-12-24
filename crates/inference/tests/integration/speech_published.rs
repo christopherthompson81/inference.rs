@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use inference_models_speech::SpeechReference;
+use inference_models_speech::chatterbox::{Chatterbox, ENGLISH_T3, MULTILINGUAL_T3, SPEECH_TOKENS};
 use inference_models_speech::omnivoice::{
     Codes, OmniVoice, OmniVoiceSampling, Utterance, language, voice_design,
 };
@@ -15,6 +16,7 @@ use inference_tensor::DType;
 use serde::de::DeserializeOwned;
 
 use crate::{
+    chatterbox_tiny::{Heard, Said, draws, files, tokens_off_by, values},
     lfm2_bidirectional_tiny::devices,
     omnivoice_tiny::differing,
     pocket_tts_tiny::{KEPT_LATENTS, signed},
@@ -23,6 +25,9 @@ use crate::{
 
 const POCKET_TTS_ENV: &str = "INFERENCE_TEST_POCKET_TTS";
 const OMNIVOICE_ENV: &str = "INFERENCE_TEST_OMNIVOICE";
+const CHATTERBOX_ENV: &str = "INFERENCE_TEST_CHATTERBOX";
+// Perth's published `perth_net_250000.pth.tar`
+const PERTH_ENV: &str = "INFERENCE_TEST_PERTH";
 const GOLDENS: &str = "speech.json";
 // of the largest sample
 const SAMPLES_TOL: f32 = 1e-2;
@@ -244,6 +249,115 @@ fn pocket_tts_speaks_as_its_code() -> anyhow::Result<()> {
                 if latents_off > SAMPLES_TOL || off > SAMPLES_TOL {
                     failures.push(line);
                 }
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct ChatterboxClip {
+    samples: Vec<f32>,
+    rate: u32,
+    #[serde(flatten)]
+    heard: Heard,
+}
+
+#[derive(serde::Deserialize)]
+struct ChatterboxGolden {
+    clip: ChatterboxClip,
+    said: Vec<Said>,
+}
+
+// every so many logits are kept, and the logits teacher forcing gives may differ by this part of the largest
+const KEPT_LOGITS: usize = 997;
+const LOGITS_TOL: f32 = 2e-2;
+
+#[test]
+fn chatterbox_speaks_as_its_code() -> anyhow::Result<()> {
+    // the default f16 cache rounds, and each token is fed back
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some((root, golden)) = goldens::<ChatterboxGolden>(CHATTERBOX_ENV)? else {
+        return Ok(());
+    };
+    let perth = PathBuf::from(std::env::var(PERTH_ENV)?);
+    let reference = SpeechReference {
+        pcm: golden.clip.samples.clone(),
+        sample_rate: golden.clip.rate,
+        text: None,
+    };
+    let mut failures = Vec::new();
+    let mut on_cpu = std::collections::HashMap::<u64, inference_tensor::Tensor>::new();
+    for device in devices() {
+        let mut check = |what: String, off: f32, tol: f32| {
+            eprintln!("{device:?}: {what} off by {off}");
+            if off > tol {
+                failures.push(format!("{device:?}: {what} off by {off}"));
+            }
+        };
+        for t3 in [ENGLISH_T3, MULTILINGUAL_T3] {
+            let model = Chatterbox::load(&files(&root, t3, perth.clone()), DType::F32, &device)?;
+            let heard = &golden.clip.heard;
+            let clip = model.voice(Some(&reference))?;
+            let prompt = tokens_off_by(&clip.prompt, &heard.prompt);
+            check("the clip's prompt".into(), prompt, CODES_TOL);
+            let tokens = tokens_off_by(&clip.tokens, &heard.tokens);
+            check("the clip's tokens".into(), tokens, CODES_TOL);
+            for (what, ours, stride, expected) in [
+                ("speaker", &clip.speaker, 1, &heard.speaker),
+                ("x-vector", &clip.xvector, 1, &heard.xvector),
+                ("mels", &clip.mel, heard.stride, &heard.mel),
+            ] {
+                let off = samples_off_by(&values(ours)?, stride, expected)?;
+                check(format!("the clip's {what}"), off, SAMPLES_TOL);
+            }
+            let said = golden.said.iter();
+            for said in said.filter(|said| said.language.is_some() == model.multilingual()) {
+                let of = |what: &str| format!("{what} of {:.20}", said.text);
+                let sampling = said.sampling();
+                let voice = model.voice(said.clip.then_some(&reference))?;
+                let ids = model.text_ids(&said.text, said.language.as_deref())?;
+                let prompt = model.t3().prompt(&ids, &voice, &sampling)?;
+                let (_, before) = said.tokens.split_last().expect("some tokens");
+                let read = model.t3().read(&prompt, before, sampling.cfg_weight)?;
+                let mut off = 0f32;
+                for (ours, expected) in read.iter().zip(&said.logits) {
+                    off = off.max(samples_off_by(ours, KEPT_LOGITS, expected)?);
+                }
+                check(of("logits"), off, LOGITS_TOL);
+                let (mut tokens, _) = model.t3().say(prompt, &sampling, 0)?;
+                let mut expected = said.tokens.clone();
+                for tokens in [&mut tokens, &mut expected] {
+                    tokens.retain(|&token| token < SPEECH_TOKENS);
+                }
+                let off = tokens_off_by(&tokens, &expected);
+                // one near tie on another device changes all after it
+                check(
+                    of("tokens"),
+                    off,
+                    if device.is_cpu() { 0.0 } else { f32::MAX },
+                );
+                let mut noise = draws(said.seed);
+                let mels = model
+                    .flow()
+                    .mels(&expected, &voice, sampling.steps, &mut noise)?;
+                let off = samples_off_by(&values(&mels)?, said.stride, &said.mels)?;
+                check(of("mels"), off, SAMPLES_TOL);
+                // the phase of the harmonics sums the pitch, and with it any difference of the mels
+                let mels = match on_cpu.get(&said.seed) {
+                    Some(mels) => mels.to_device(&device)?,
+                    None => mels,
+                };
+                let samples = model.samples(&mels, &mut noise)?;
+                on_cpu.insert(said.seed, mels);
+                let off = samples_off_by(&samples, said.stride, &said.samples)?;
+                check(of("samples"), off, SAMPLES_TOL);
+                let mut marked = model.watermark().apply(&samples, 24_000)?;
+                // the authors' code loses what its last frame does not fill
+                marked.truncate((said.marked.len() - 1) * said.stride + 1);
+                let off = samples_off_by(&marked, said.stride, &said.marked)?;
+                check(of("the mark"), off, SAMPLES_TOL);
             }
         }
     }

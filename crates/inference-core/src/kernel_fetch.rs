@@ -2,12 +2,8 @@
 
 use std::{
     collections::HashMap,
-    io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -16,7 +12,8 @@ use inference_tensor::kernel_library::{
     ARCH_DIR_PREFIX, BUILD_DIR_LOCK, Fetch, build_cache_root, download_dir, download_root,
     process_arch_dir, set_fetcher,
 };
-use sha2::{Digest, Sha256};
+
+use crate::verified_download::{Expected, PARTIAL_SUFFIX, download, get, on_thread};
 
 /// Overrides where kernel assets and their manifest download from: an https mirror, or a local http server for testing.
 pub const KERNEL_URL_ENV: &str = "INFERENCE_KERNEL_URL";
@@ -32,18 +29,11 @@ const RELEASE_URL: &str = concat!(
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 // package_kernels.py's MANIFEST_SCHEMA
 const MANIFEST_SCHEMA: u64 = 1;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-// how long a download may go without a byte before it fails
-const READ_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 // a partial download this old is from a process that died mid-download
 const PARTIAL_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-const PARTIAL_SUFFIX: &str = ".part";
 const BUILD_DIR_HASH_LEN: usize = 16;
 const VERSION_PARTS: usize = 3;
 const MIB: u64 = 1 << 20;
-const COPY_BUFFER: usize = 1 << 20;
-// plain http is only for a server on this machine
-const LOOPBACK_URLS: [&str; 3] = ["http://127.0.0.1", "http://localhost", "http://[::1]"];
 
 #[derive(inference_json::FromJson)]
 struct Manifest {
@@ -83,33 +73,6 @@ fn manifest_name() -> Result<String> {
     Ok(format!("kernels-cu{major}.json"))
 }
 
-// a blocking client on its own thread, since model loading can run inside an async runtime
-fn on_thread<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
-    std::thread::scope(|scope| {
-        scope
-            .spawn(work)
-            .join()
-            .unwrap_or_else(|_| bail!("the download thread panicked"))
-    })
-}
-
-fn get(url: &str) -> Result<reqwest::blocking::Response> {
-    let loopback = LOOPBACK_URLS.iter().any(|prefix| url.starts_with(prefix));
-    let client = crate::remote_fetch::blocking_http_client_builder()
-        .https_only(!loopback)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(READ_STALL_TIMEOUT)
-        .build()?;
-    let response = client
-        .get(url)
-        .send()
-        .with_context(|| format!("fetching {url}"))?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        bail!("{url} does not exist: no v{VERSION} release publishes this kernel file");
-    }
-    Ok(response.error_for_status()?)
-}
-
 // only a manifest that loaded is kept, so a failed fetch is retried by the next library that needs one
 fn manifest() -> Result<Arc<Manifest>> {
     static MANIFEST: Mutex<Option<Arc<Manifest>>> = Mutex::new(None);
@@ -119,7 +82,7 @@ fn manifest() -> Result<Arc<Manifest>> {
     }
     let url = format!("{}/{}", base_url(), manifest_name()?);
     let manifest: Manifest = on_thread(|| Ok(get(&url)?.json()?))
-        .with_context(|| format!("reading the kernel manifest {url}"))?;
+        .with_context(|| format!("reading the kernel manifest {url} of the v{VERSION} release"))?;
     if manifest.schema != MANIFEST_SCHEMA || manifest.version != VERSION {
         bail!(
             "{url} is schema {} for version {}, this binary reads schema {MANIFEST_SCHEMA} for {VERSION}",
@@ -179,74 +142,17 @@ fn fetch_inner(request: &Fetch<'_>) -> Result<()> {
         .dir
         .join(request.arch_dir)
         .join(format!("lib{name}.so"));
-    download(&format!("{}/{}", base_url(), file.asset), file, &target)
-}
-
-// to a file of its own beside the target, renamed into place once its size and hash match the manifest
-fn download(url: &str, file: &FileEntry, target: &Path) -> Result<()> {
-    static PARTIALS: AtomicUsize = AtomicUsize::new(0);
-    let dir = target.parent().context("a kernel library path has a dir")?;
-    let target_name = target
-        .file_name()
-        .context("a kernel library path has a file name")?
-        .to_string_lossy();
-    std::fs::create_dir_all(dir)?;
-    let partial = dir.join(format!(
-        ".{target_name}.{}.{}{PARTIAL_SUFFIX}",
-        std::process::id(),
-        PARTIALS.fetch_add(1, Ordering::Relaxed)
-    ));
+    let url = format!("{}/{}", base_url(), file.asset);
     tracing::info!(
         "Downloading CUDA kernel library {} ({} MiB) from {url}",
         file.asset,
         file.size.div_ceil(MIB)
     );
-    let written = on_thread(|| {
-        let mut response = get(url)?;
-        let mut out = std::fs::File::create(&partial)?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0u8; COPY_BUFFER];
-        let mut size = 0u64;
-        loop {
-            let read = response.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            size += read as u64;
-            if size > file.size {
-                bail!(
-                    "{url} is larger than the {} bytes the manifest gives",
-                    file.size
-                );
-            }
-            hasher.update(&buffer[..read]);
-            out.write_all(&buffer[..read])?;
-        }
-        out.sync_all()?;
-        Ok((size, hex(&hasher.finalize())))
-    })
-    .and_then(|(size, digest)| {
-        if size != file.size {
-            bail!("{url} is {size} bytes, the manifest says {}", file.size);
-        }
-        if digest != file.sha256 {
-            bail!(
-                "{url} has SHA-256 {digest}, the manifest says {}",
-                file.sha256
-            );
-        }
-        Ok(())
-    });
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&partial);
-        return Err(error);
-    }
-    std::fs::rename(&partial, target)?;
-    Ok(())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let expected = Expected {
+        sha256: &file.sha256,
+        size: file.size,
+    };
+    download(&url, &expected, &target)
 }
 
 /// The kernel libraries `inference kernels fetch` installs.

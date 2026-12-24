@@ -3,7 +3,7 @@
 
 mod config;
 mod decoder;
-mod encoder;
+pub(crate) mod encoder;
 mod gguf_checkpoint;
 mod gguf_writer;
 mod nemo_checkpoint;

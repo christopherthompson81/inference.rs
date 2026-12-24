@@ -1,392 +1,386 @@
-//! Chatterbox TTS (`ResembleAI/chatterbox`): T3 Llama-backbone speech-token LM with
-//! `AlignmentStreamAnalyzer` EOS guarding, followed by the S3Gen flow-matching
-//! token-to-mel decoder and HiFT ISTFT vocoder at 24 kHz.
+//! Chatterbox (`ResembleAI/chatterbox`): a Llama that says text as speech tokens in the voice of a clip, a flow that turns
+//! them into mels and a vocoder that speaks those, watermarked as the authors' code does.
 
-pub mod alignment;
-pub mod campplus;
-pub mod config;
-pub mod s3gen;
-pub mod s3tokenizer;
-pub mod t3;
-pub mod voice_encoder;
+mod campplus;
+mod flow;
+mod s3_tokenizer;
+mod t3;
+mod text;
+mod vocoder;
+mod voice_encoder;
+mod watermark;
 
-use inference_quant::ShardedVarBuilder;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use inference_audio::mel::{VocoderLogMel, resample_hann, resample_poly};
+use inference_quant::ShardedSafeTensors;
+use inference_tensor::nn::VarBuilder;
+use inference_tensor::pickle::PthTensors;
 use inference_tensor::{DType, Device, Result, Tensor};
+use rand::{Rng, SeedableRng};
+use rand_distr::{Distribution, StandardNormal};
+use rand_isaac::Isaac64Rng;
+use tokenizers::Tokenizer;
 
-pub use alignment::AlignmentStreamAnalyzer;
-pub use campplus::{CampPlusConfig, CampPlusEncoder};
-pub use config::{ChatterboxConfig, ChatterboxSampling, S3GenConfig, T3Config};
-pub use s3gen::S3GenModel;
-pub use s3tokenizer::{S3Tokenizer, S3TokenizerConfig};
-pub use t3::T3Model;
-pub use voice_encoder::{VoiceEncoder, VoiceEncoderConfig};
+pub use campplus::CamPlus;
+pub use flow::Flow;
+pub use s3_tokenizer::S3Tokenizer;
+pub use t3::T3;
+pub use text::{LANGUAGES, ids, language, tidied};
+pub use vocoder::Vocoder;
+pub use voice_encoder::VoiceEncoder;
+pub use watermark::Watermark;
 
-/// Combined Chatterbox synthesis model: T3 + S3Gen.
-pub struct ChatterboxModel {
-    cfg: ChatterboxConfig,
-    t3: T3Model,
-    s3gen: S3GenModel,
+use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
+
+pub const SAMPLE_RATE: usize = 24_000;
+const RATE_24K: u32 = 24_000;
+const RATE_16K: u32 = 16_000;
+pub const ENGLISH_T3: &str = "t3_cfg.safetensors";
+/// What the multilingual T3s' file names start with, and the one the authors' code loads unasked.
+pub const MULTILINGUAL_T3S: &str = "t3_mtl23ls_";
+pub const MULTILINGUAL_T3: &str = "t3_mtl23ls_v2.safetensors";
+pub const S3GEN: &str = "s3gen.safetensors";
+pub const VOICE_ENCODER: &str = "ve.safetensors";
+pub const BUILT_IN_VOICE: &str = "conds.pt";
+pub const ENGLISH_TOKENIZER: &str = "tokenizer.json";
+pub const MULTILINGUAL_TOKENIZER: &str = "grapheme_mtl_merged_expanded_v1.json";
+const ENGLISH_VOCAB: usize = 704;
+const MULTILINGUAL_VOCAB: usize = 2454;
+/// Speech tokens; T3's own come after.
+pub const SPEECH_TOKENS: u32 = 6561;
+const MEL: VocoderLogMel = VocoderLogMel {
+    sample_rate: RATE_24K,
+    n_fft: 1920,
+    hop: vocoder::FRAME,
+    n_mels: 80,
+    f_max: 8000.0,
+};
+// how much of a clip S3Gen continues, and how much of it T3 hears
+const FLOW_SECONDS: usize = 10;
+const PROMPT_SECONDS: usize = 6;
+const PROMPT_TOKENS: usize = 150;
+const LEAST_SECONDS: usize = 1;
+// the voice's own clip spills into the first samples: this many are silenced, and as many faded in
+const FADE: usize = SAMPLE_RATE / 50;
+
+/// Which numbers the model asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Draw {
+    /// Standard normal ones.
+    Normal,
+    /// From 0 to 1.
+    Uniform,
+}
+
+pub type Noise<'a> = &'a mut dyn FnMut(Draw, &mut [f32]);
+
+/// How speech is drawn; a temperature of 0 takes the likeliest tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChatterboxSampling {
+    pub temperature: f32,
+    pub min_p: f32,
+    pub top_p: f32,
+    pub repetition_penalty: f32,
+    /// How far to lead away from saying nothing; 0 does not.
+    pub cfg_weight: f32,
+    /// How expressive to be, 0.5 being the authors' default.
+    pub exaggeration: f32,
+    /// The flow's steps.
+    pub steps: usize,
+    /// Tokens of 40 ms each.
+    pub max_new_tokens: usize,
+}
+
+impl Default for ChatterboxSampling {
+    fn default() -> Self {
+        Self {
+            temperature: 0.8,
+            min_p: 0.05,
+            top_p: 1.0,
+            repetition_penalty: 1.2,
+            cfg_weight: 0.5,
+            exaggeration: 0.5,
+            steps: 10,
+            max_new_tokens: 1000,
+        }
+    }
+}
+
+/// A voice as each half of the model reads it.
+#[derive(Clone)]
+pub struct Voice {
+    /// T3's speaker embedding `(1, width)` and the speech tokens it hears.
+    pub speaker: Tensor,
+    pub prompt: Vec<u32>,
+    /// The tokens and mels `(frames, mels)` S3Gen continues, and its x-vector `(1, width)`.
+    pub tokens: Vec<u32>,
+    pub mel: Tensor,
+    pub xvector: Tensor,
+}
+
+/// Where a checkpoint's parts are.
+pub struct ChatterboxFiles {
+    /// The directory of everything but T3 and the watermark.
+    pub dir: PathBuf,
+    pub t3: PathBuf,
+    /// Perth's published `perth_net_250000.pth.tar`.
+    pub watermark: PathBuf,
+}
+
+pub struct Chatterbox {
+    t3: T3,
+    voice_encoder: VoiceEncoder,
+    s3_tokenizer: S3Tokenizer,
+    speaker_encoder: CamPlus,
+    flow: Flow,
+    vocoder: Vocoder,
+    watermark: Watermark,
+    tokenizer: Tokenizer,
+    multilingual: bool,
+    built_in: Option<Voice>,
     device: Device,
 }
 
-impl ChatterboxModel {
-    pub fn load(cfg: &ChatterboxConfig, vb: ShardedVarBuilder, device: &Device) -> Result<Self> {
-        let t3 = T3Model::load(&cfg.t3, vb.pp("t3"), device)?;
-        let s3gen = S3GenModel::load(&cfg.s3gen, vb.pp("s3gen"), device)?;
+impl Voice {
+    /// The `conds.pt` a checkpoint comes with.
+    pub fn load(path: &Path, device: &Device) -> anyhow::Result<Self> {
+        let part = |part: &'static str| -> anyhow::Result<_> {
+            let file = PthTensors::new(path, Some(part))?;
+            Ok(move |name: &str| -> anyhow::Result<Tensor> {
+                file.get(name)?
+                    .ok_or_else(|| anyhow::anyhow!("`{}` has no `{part}.{name}`", path.display()))
+            })
+        };
+        let ids =
+            |xs: Tensor| -> Result<Vec<u32>> { xs.flatten_all()?.to_dtype(DType::U32)?.to_vec1() };
+        let floats = |xs: Tensor| xs.to_dtype(DType::F32)?.to_device(device);
+        let (t3, flow) = (part("t3")?, part("gen")?);
         Ok(Self {
-            cfg: cfg.clone(),
-            t3,
-            s3gen,
-            device: device.clone(),
+            speaker: floats(t3("speaker_emb")?)?,
+            prompt: ids(t3("cond_prompt_speech_tokens")?)?,
+            tokens: ids(flow("prompt_token")?)?,
+            mel: floats(flow("prompt_feat")?)?.squeeze(0)?,
+            xvector: floats(flow("embedding")?)?,
         })
     }
+}
 
-    pub fn config(&self) -> &ChatterboxConfig {
-        &self.cfg
+impl Chatterbox {
+    pub fn load(files: &ChatterboxFiles, dtype: DType, device: &Device) -> anyhow::Result<Self> {
+        let dir = &files.dir;
+        // SAFETY: the weights are read-only for the model's life; a file changed underneath it is undefined
+        let (t3, s3gen, sharded, voice_encoder) = unsafe {
+            let sharded = |path: PathBuf, dtype| {
+                ShardedSafeTensors::sharded(&[path], dtype, device, None, Arc::new(|_| true))
+            };
+            let mapped = |name: &str, device: &Device| {
+                VarBuilder::from_mmaped_safetensors(&[dir.join(name)], DType::F32, device)
+            };
+            (
+                sharded(files.t3.clone(), dtype)?,
+                mapped(S3GEN, device)?,
+                sharded(dir.join(S3GEN), DType::F32)?,
+                mapped(VOICE_ENCODER, &Device::Cpu)?,
+            )
+        };
+        let t3 = T3::new(&t3, device)?;
+        let multilingual = match t3.text_vocab() {
+            ENGLISH_VOCAB => false,
+            MULTILINGUAL_VOCAB => true,
+            other => anyhow::bail!(
+                "`{}` reads {other} text tokens; the English Chatterbox reads {ENGLISH_VOCAB} and the multilingual \
+                 {MULTILINGUAL_VOCAB}",
+                files.t3.display()
+            ),
+        };
+        let tokenizer = dir.join(if multilingual {
+            MULTILINGUAL_TOKENIZER
+        } else {
+            ENGLISH_TOKENIZER
+        });
+        let built_in = dir.join(BUILT_IN_VOICE);
+        Ok(Self {
+            t3,
+            voice_encoder: VoiceEncoder::new(&voice_encoder)?,
+            s3_tokenizer: S3Tokenizer::new(&s3gen.pp("tokenizer"))?,
+            speaker_encoder: CamPlus::new(&sharded.pp("speaker_encoder"))?,
+            flow: Flow::new(&s3gen.pp("flow"))?,
+            vocoder: Vocoder::new(&s3gen.pp("mel2wav"))?,
+            watermark: Watermark::load(&files.watermark, device)?,
+            tokenizer: Tokenizer::from_file(tokenizer).map_err(anyhow::Error::msg)?,
+            multilingual,
+            built_in: built_in
+                .exists()
+                .then(|| Voice::load(&built_in, device))
+                .transpose()?,
+            device: device.clone(),
+        })
     }
 
     pub fn device(&self) -> &Device {
         &self.device
     }
 
-    pub fn t3(&self) -> &T3Model {
+    pub fn multilingual(&self) -> bool {
+        self.multilingual
+    }
+
+    pub fn t3(&self) -> &T3 {
         &self.t3
     }
 
-    pub fn s3gen(&self) -> &S3GenModel {
-        &self.s3gen
+    pub fn flow(&self) -> &Flow {
+        &self.flow
     }
 
-    /// Encodes text into token IDs bounded by `t3.text_tokens_dict_size` using a
-    /// byte-level fallback when no external tokenizer is provided.
-    pub fn encode_text(&self, text: &str) -> Vec<u32> {
-        let cap = self.cfg.t3.text_tokens_dict_size.saturating_sub(1).max(1);
-        #[allow(clippy::cast_possible_truncation)]
-        let out: Vec<u32> = text
-            .bytes()
-            .map(|b| (usize::from(b) % cap + 1) as u32)
-            .collect();
-        if out.is_empty() { vec![1] } else { out }
+    pub fn vocoder(&self) -> &Vocoder {
+        &self.vocoder
     }
 
-    /// Synthesizes mono 24 kHz PCM from `text` using optional speaker embedding,
-    /// reference prompt speech tokens, and CAMPPlus x-vector.
-    pub fn synthesize(
+    pub fn watermark(&self) -> &Watermark {
+        &self.watermark
+    }
+
+    /// Checks a request's options without generating.
+    pub fn validate(&self, options: &SpeechOptions) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            options.phonemes.is_none(),
+            "Chatterbox speaks `input` text; it does not take `phonemes`"
+        );
+        anyhow::ensure!(
+            options.instructions.is_none(),
+            "Chatterbox takes no `instructions`; give a clip of the voice to speak in"
+        );
+        anyhow::ensure!(
+            options.speed.is_none_or(|speed| speed == 1.0),
+            "Chatterbox speaks at its voice's own speed; it does not take `speed`"
+        );
+        if let Some(asked) = &options.language {
+            let code = language(asked)?;
+            anyhow::ensure!(
+                self.multilingual || code == "en",
+                "this Chatterbox speaks English, not `{asked}`; load `{MULTILINGUAL_T3}` for other languages"
+            );
+        }
+        anyhow::ensure!(
+            options.reference.is_some() || self.built_in.is_some(),
+            "this checkpoint has no `{BUILT_IN_VOICE}`, so it needs a clip of the voice to speak in"
+        );
+        Ok(())
+    }
+
+    /// The ids `text` is read as.
+    pub fn text_ids(&self, text: &str, language: Option<&str>) -> anyhow::Result<Vec<u32>> {
+        let text = tidied(text, self.multilingual);
+        ids(&self.tokenizer, &text, self.multilingual, language)
+    }
+
+    /// The voice of a clip, or the checkpoint's own.
+    pub fn voice(&self, reference: Option<&SpeechReference>) -> anyhow::Result<Voice> {
+        match reference {
+            Some(reference) => self.clip(reference),
+            None => self
+                .built_in
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no voice to speak in")),
+        }
+    }
+
+    fn clip(&self, reference: &SpeechReference) -> anyhow::Result<Voice> {
+        let wide = resample_poly(&reference.pcm, reference.sample_rate, RATE_24K);
+        let heard = resample_poly(&wide, RATE_24K, RATE_16K);
+        self.hear(&wide, &heard)
+    }
+
+    // one clip at 24 kHz and at 16 kHz
+    fn hear(&self, wide: &[f32], heard: &[f32]) -> anyhow::Result<Voice> {
+        anyhow::ensure!(
+            heard.len() >= LEAST_SECONDS * RATE_16K as usize,
+            "the reference clip is under {LEAST_SECONDS} s long; Chatterbox hears a voice best in 10 s"
+        );
+        let speaker = self.voice_encoder.embed(heard)?;
+        anyhow::ensure!(
+            speaker.sum_all()?.to_scalar::<f32>()?.is_finite(),
+            "the reference clip has no speech in it"
+        );
+        let prompt = &heard[..heard.len().min(PROMPT_SECONDS * RATE_16K as usize)];
+        let continued = &wide[..wide.len().min(FLOW_SECONDS * SAMPLE_RATE)];
+        // the authors' code resamples this half of the model's clip another way
+        let narrow = resample_hann(continued, RATE_24K, RATE_16K);
+        let mels = MEL.frames(continued);
+        let mut tokens = self.s3_tokenizer.encode(&narrow, None)?;
+        tokens.truncate(mels.len() / flow::FRAMES_PER_TOKEN);
+        let shape = (mels.len(), MEL.n_mels);
+        Ok(Voice {
+            speaker: speaker.to_device(&self.device)?,
+            prompt: self.s3_tokenizer.encode(prompt, Some(PROMPT_TOKENS))?,
+            tokens,
+            mel: Tensor::from_vec(mels.concat(), shape, &self.device)?,
+            xvector: self.speaker_encoder.embed(&narrow)?,
+        })
+    }
+
+    /// What the vocoder says of mels, without what the voice's own clip leaves at its start; not yet watermarked.
+    pub fn samples(&self, mels: &Tensor, noise: Noise) -> Result<Vec<f32>> {
+        let mut samples = self.vocoder.samples(mels, noise)?;
+        for (i, x) in samples.iter_mut().take(2 * FADE).enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let through = i.saturating_sub(FADE) as f32 / (FADE - 1) as f32;
+            *x *= f32::midpoint(1.0, -(std::f32::consts::PI * through).cos());
+        }
+        // the multilingual model's last token, said as it stops, is noise
+        if self.multilingual {
+            let token = flow::FRAMES_PER_TOKEN * vocoder::FRAME;
+            samples.truncate(samples.len().saturating_sub(token).max(token));
+        }
+        Ok(samples)
+    }
+
+    pub fn generate(
         &self,
         text: &str,
-        speaker_embed: Option<&Tensor>,
-        prompt_tokens: Option<&[u32]>,
-        xvector: Option<&Tensor>,
+        options: &SpeechOptions,
         sampling: &ChatterboxSampling,
         seed: u64,
-    ) -> Result<Vec<f32>> {
-        let text_ids = self.encode_text(text);
-        let default_spk;
-        let spk = if let Some(s) = speaker_embed {
-            s
-        } else {
-            default_spk =
-                Tensor::zeros((self.cfg.t3.speaker_embed_size,), DType::F32, &self.device)?;
-            &default_spk
-        };
-        let default_xvec;
-        let xvec = if let Some(x) = xvector {
-            x
-        } else {
-            default_xvec = Tensor::zeros((self.cfg.s3gen.xvector_dim,), DType::F32, &self.device)?;
-            &default_xvec
-        };
-        let tokens = self
+    ) -> anyhow::Result<SpeechGenerationOutput> {
+        self.validate(options)?;
+        anyhow::ensure!(
+            sampling.steps > 0,
+            "Chatterbox needs at least one flow step"
+        );
+        let voice = self.voice(options.reference.as_deref())?;
+        let code = options.language.as_deref().map(language).transpose()?;
+        let prompt = self
             .t3
-            .generate(&text_ids, spk, prompt_tokens, sampling, seed)?;
-        self.s3gen
-            .synthesize(&tokens, xvec, sampling.cfm_steps, sampling.cfg_weight, None)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-    use inference_quant::ShardedSafeTensors;
-
-    fn zeros(shape: &[usize], device: &Device) -> Tensor {
-        Tensor::zeros(shape, DType::F32, device).unwrap()
-    }
-
-    fn ones(shape: &[usize], device: &Device) -> Tensor {
-        Tensor::ones(shape, DType::F32, device).unwrap()
-    }
-
-    fn tiny_cfg() -> ChatterboxConfig {
-        ChatterboxConfig {
-            t3: T3Config {
-                hidden_size: 16,
-                intermediate_size: 24,
-                num_hidden_layers: 2,
-                num_attention_heads: 2,
-                head_dim: 8,
-                text_tokens_dict_size: 32,
-                speech_tokens_dict_size: 16,
-                start_speech_token: 14,
-                stop_speech_token: 15,
-                max_text_tokens: 32,
-                max_speech_tokens: 32,
-                speaker_embed_size: 8,
-                perceiver_query_tokens: 2,
-                rms_norm_eps: 1e-6,
-                rope_theta: 10_000.0,
-                alignment_layer: Some(1),
-            },
-            s3gen: S3GenConfig {
-                speech_vocab_size: 16,
-                hidden_size: 12,
-                num_cfm_layers: 1,
-                n_mels: 8,
-                xvector_dim: 6,
-                sample_rate: 24_000,
-                hop_size: 4,
-                istft_n_fft: 16,
-                cfm_steps: 2,
-                meanflow: false,
-            },
-        }
-    }
-
-    fn tiny_vb(cfg: &ChatterboxConfig, device: &Device) -> ShardedVarBuilder {
-        let mut t = HashMap::new();
-        let t3 = &cfg.t3;
-        t.insert(
-            "t3.text_emb.weight".to_string(),
-            zeros(&[t3.text_tokens_dict_size, t3.hidden_size], device),
-        );
-        t.insert(
-            "t3.text_pos_emb.weight".to_string(),
-            zeros(&[t3.max_text_tokens, t3.hidden_size], device),
-        );
-        t.insert(
-            "t3.speech_emb.weight".to_string(),
-            zeros(&[t3.speech_tokens_dict_size, t3.hidden_size], device),
-        );
-        t.insert(
-            "t3.speech_pos_emb.weight".to_string(),
-            zeros(&[t3.max_speech_tokens, t3.hidden_size], device),
-        );
-        t.insert(
-            "t3.speaker_proj.weight".to_string(),
-            zeros(&[t3.hidden_size, t3.speaker_embed_size], device),
-        );
-        t.insert(
-            "t3.emotion_proj.weight".to_string(),
-            zeros(&[t3.hidden_size, 1], device),
-        );
-        t.insert(
-            "t3.perceiver.queries".to_string(),
-            zeros(&[1, t3.perceiver_query_tokens, t3.hidden_size], device),
-        );
-        for name in ["q_proj", "k_proj", "v_proj", "o_proj"] {
-            t.insert(
-                format!("t3.perceiver.{name}.weight"),
-                zeros(&[t3.hidden_size, t3.hidden_size], device),
+            .prompt(&self.text_ids(text, code)?, &voice, sampling)?;
+        let mut rng = Isaac64Rng::seed_from_u64(seed);
+        let (mut tokens, ended) = self.t3.say(prompt, sampling, rng.random())?;
+        if !ended {
+            tracing::warn!(
+                "Chatterbox ran to its limit of {} tokens without ending the text",
+                tokens.len()
             );
         }
-        for i in 0..t3.num_hidden_layers {
-            let lp = format!("t3.layers.{i}");
-            t.insert(
-                format!("{lp}.input_layernorm.weight"),
-                ones(&[t3.hidden_size], device),
-            );
-            t.insert(
-                format!("{lp}.post_attention_layernorm.weight"),
-                ones(&[t3.hidden_size], device),
-            );
-            for name in ["q_proj", "k_proj", "v_proj", "o_proj"] {
-                t.insert(
-                    format!("{lp}.self_attn.{name}.weight"),
-                    zeros(&[t3.hidden_size, t3.hidden_size], device),
-                );
-            }
-            for name in ["gate_proj", "up_proj"] {
-                t.insert(
-                    format!("{lp}.mlp.{name}.weight"),
-                    zeros(&[t3.intermediate_size, t3.hidden_size], device),
-                );
-            }
-            t.insert(
-                format!("{lp}.mlp.down_proj.weight"),
-                zeros(&[t3.hidden_size, t3.intermediate_size], device),
-            );
-        }
-        t.insert(
-            "t3.norm.weight".to_string(),
-            ones(&[t3.hidden_size], device),
+        tokens.retain(|&token| token < SPEECH_TOKENS);
+        anyhow::ensure!(
+            !tokens.is_empty(),
+            "Chatterbox said nothing; try another seed"
         );
-        t.insert(
-            "t3.speech_head.weight".to_string(),
-            zeros(&[t3.speech_tokens_dict_size, t3.hidden_size], device),
-        );
-
-        let s3 = &cfg.s3gen;
-        t.insert(
-            "s3gen.token_emb.weight".to_string(),
-            zeros(&[s3.speech_vocab_size, s3.hidden_size], device),
-        );
-        t.insert(
-            "s3gen.upsample_proj.weight".to_string(),
-            zeros(&[s3.hidden_size * 2, s3.hidden_size], device),
-        );
-        t.insert(
-            "s3gen.xvec_proj.weight".to_string(),
-            zeros(&[s3.hidden_size, s3.xvector_dim], device),
-        );
-        t.insert(
-            "s3gen.time_proj.weight".to_string(),
-            zeros(&[s3.hidden_size, 1], device),
-        );
-        t.insert(
-            "s3gen.cfm_in.weight".to_string(),
-            zeros(&[s3.hidden_size, s3.n_mels + s3.hidden_size], device),
-        );
-        t.insert(
-            "s3gen.cfm_blocks.0.norm.weight".to_string(),
-            ones(&[s3.hidden_size], device),
-        );
-        t.insert(
-            "s3gen.cfm_blocks.0.in_proj.weight".to_string(),
-            zeros(&[s3.hidden_size * 2, s3.hidden_size], device),
-        );
-        t.insert(
-            "s3gen.cfm_blocks.0.out_proj.weight".to_string(),
-            zeros(&[s3.hidden_size, s3.hidden_size * 2], device),
-        );
-        t.insert(
-            "s3gen.cfm_out.weight".to_string(),
-            zeros(&[s3.n_mels, s3.hidden_size], device),
-        );
-        let n_bins = s3.istft_n_fft / 2 + 1;
-        t.insert(
-            "s3gen.hift_proj.weight".to_string(),
-            zeros(&[n_bins * 2, s3.n_mels], device),
-        );
-
-        ShardedSafeTensors::wrap(t, DType::F32, device.clone())
-    }
-
-    #[test]
-    fn alignment_analyzer_stops_on_long_tail_and_repetition() {
-        let mut a = AlignmentStreamAnalyzer::new(2);
-        let end_attn = [0.1_f32, 0.9];
-        let mut stopped = false;
-        for _ in 0..16 {
-            if a.step(&end_attn, 5) {
-                stopped = true;
-                break;
-            }
-        }
-        assert!(stopped);
-        assert!(a.is_completed());
-    }
-
-    #[test]
-    fn chatterbox_tiny_synthesize() {
-        let device = Device::Cpu;
-        let cfg = tiny_cfg();
-        let vb = tiny_vb(&cfg, &device);
-        let model = ChatterboxModel::load(&cfg, vb, &device).unwrap();
-        let sampling = ChatterboxSampling {
-            max_new_tokens: 4,
-            cfg_weight: 0.5,
-            temperature: 0.0,
-            top_p: 1.0,
-            min_p: 0.05,
-            repetition_penalty: 1.2,
-            exaggeration: 0.5,
-            cfm_steps: 2,
+        let mut noise = |draw, draws: &mut [f32]| match draw {
+            Draw::Normal => draws.fill_with(|| StandardNormal.sample(&mut rng)),
+            Draw::Uniform => draws.fill_with(|| rng.random()),
         };
-        let pcm = model
-            .synthesize("hello", None, Some(&[1, 2, 3]), None, &sampling, 7)
-            .unwrap();
-        assert!(!pcm.is_empty());
-    }
-
-    #[test]
-    fn voice_encoder_s3tokenizer_and_campplus_tiny() {
-        let device = Device::Cpu;
-
-        // VoiceEncoder
-        let ve_cfg = VoiceEncoderConfig {
-            num_mels: 8,
-            hidden_size: 8,
-            embed_dim: 6,
-            num_layers: 1,
-            partial_frames: 4,
-        };
-        let mut ve_t = HashMap::new();
-        ve_t.insert("lstm.0.ih.weight".to_string(), zeros(&[32, 8], &device));
-        ve_t.insert("lstm.0.ih.bias".to_string(), zeros(&[32], &device));
-        ve_t.insert("lstm.0.hh.weight".to_string(), zeros(&[32, 8], &device));
-        ve_t.insert("lstm.0.hh.bias".to_string(), zeros(&[32], &device));
-        ve_t.insert("proj.weight".to_string(), zeros(&[6, 8], &device));
-        ve_t.insert("proj.bias".to_string(), ones(&[6], &device));
-        let ve = VoiceEncoder::load(
-            &ve_cfg,
-            ShardedSafeTensors::wrap(ve_t, DType::F32, device.clone()),
-            &device,
-        )
-        .unwrap();
-        let emb = ve.encode_mel(&zeros(&[6, 8], &device)).unwrap();
-        assert_eq!(emb.dims(), &[6]);
-        let norm = emb
-            .sqr()
-            .unwrap()
-            .sum_all()
-            .unwrap()
-            .sqrt()
-            .unwrap()
-            .to_scalar::<f32>()
-            .unwrap();
-        assert!((norm - 1.0).abs() < 1e-4);
-
-        // S3Tokenizer
-        let s3_cfg = S3TokenizerConfig {
-            n_mels: 8,
-            hidden_size: 12,
-            fsq_dim: 4,
-            fsq_levels: vec![3, 3, 3, 3],
-        };
-        let mut s3_t = HashMap::new();
-        s3_t.insert("in_proj.weight".to_string(), zeros(&[12, 8], &device));
-        s3_t.insert("fsq_proj.weight".to_string(), zeros(&[4, 12], &device));
-        let s3 = S3Tokenizer::load(
-            &s3_cfg,
-            ShardedSafeTensors::wrap(s3_t, DType::F32, device.clone()),
-        )
-        .unwrap();
-        let tokens = s3.tokenize_mel(&zeros(&[5, 8], &device)).unwrap();
-        assert_eq!(tokens.len(), 5);
-        assert!(
-            tokens
-                .iter()
-                .all(|&tok| (tok as usize) < s3_cfg.codebook_size())
-        );
-
-        // CampPlusEncoder
-        let cp_cfg = CampPlusConfig {
-            fbank_dim: 8,
-            hidden_size: 10,
-            xvector_dim: 6,
-        };
-        let mut cp_t = HashMap::new();
-        cp_t.insert("in_proj.weight".to_string(), zeros(&[10, 8], &device));
-        cp_t.insert("norm.weight".to_string(), ones(&[10], &device));
-        cp_t.insert("out_proj.weight".to_string(), zeros(&[6, 20], &device));
-        let cp = CampPlusEncoder::load(
-            &cp_cfg,
-            ShardedSafeTensors::wrap(cp_t, DType::F32, device.clone()),
-        )
-        .unwrap();
-        let xvec = cp.encode_fbank(&zeros(&[5, 8], &device)).unwrap();
-        assert_eq!(xvec.dims(), &[6]);
+        let mels = self
+            .flow
+            .mels(&tokens, &voice, sampling.steps, &mut noise)?;
+        let samples = self.samples(&mels, &mut noise)?;
+        Ok(SpeechGenerationOutput {
+            pcm: Arc::new(self.watermark.apply(&samples, RATE_24K)?),
+            rate: SAMPLE_RATE,
+            channels: 1,
+            words: None,
+        })
     }
 }

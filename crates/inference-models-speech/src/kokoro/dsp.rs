@@ -102,6 +102,20 @@ pub fn harmonic_source(
 
 /// `torch.stft(center=True, reflect)` with a periodic Hann window: magnitudes then phases, (n_fft + 2) x frames flat.
 pub fn stft(xs: &[f32], n_fft: usize, hop: usize) -> (Vec<f32>, usize) {
+    stft_as(xs, n_fft, hop, |re, im| (re.hypot(im), im.atan2(re)))
+}
+
+/// [`stft`]'s real parts then imaginary parts.
+pub fn stft_parts(xs: &[f32], n_fft: usize, hop: usize) -> (Vec<f32>, usize) {
+    stft_as(xs, n_fft, hop, |re, im| (re, im))
+}
+
+fn stft_as(
+    xs: &[f32],
+    n_fft: usize,
+    hop: usize,
+    parts: fn(f64, f64) -> (f64, f64),
+) -> (Vec<f32>, usize) {
     let pad = n_fft / 2;
     let len = xs.len();
     let at = |i: isize| -> f32 {
@@ -135,8 +149,9 @@ pub fn stft(xs: &[f32], n_fft: usize, hop: usize) -> (Vec<f32>, usize) {
             if k == 0 || k == bins - 1 {
                 im = 0.;
             }
-            column[k] = re.hypot(im) as f32;
-            column[bins + k] = im.atan2(re) as f32;
+            let (first, second) = parts(re, im);
+            column[k] = first as f32;
+            column[bins + k] = second as f32;
         }
         column
     };

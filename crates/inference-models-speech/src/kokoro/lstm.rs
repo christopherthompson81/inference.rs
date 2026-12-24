@@ -1,9 +1,9 @@
 use inference_tensor::nn::{VarBuilder, ops};
 use inference_tensor::{DType, IndexOp, Result, Tensor};
 
-/// One direction of a single-layer PyTorch LSTM (gates i, f, g, o).
+/// One direction of one layer of a PyTorch LSTM (gates i, f, g, o).
 #[derive(Debug, Clone)]
-struct Direction {
+pub struct Direction {
     w_ih_t: Tensor,
     w_hh_t: Tensor,
     bias: Tensor,
@@ -12,12 +12,13 @@ struct Direction {
 }
 
 impl Direction {
-    fn new(in_dim: usize, hidden: usize, suffix: &str, vb: &VarBuilder) -> Result<Self> {
+    /// `cell` ends the tensors' names: `l0`, `l0_reverse`, `l1`.
+    pub fn new(in_dim: usize, hidden: usize, cell: &str, vb: &VarBuilder) -> Result<Self> {
         let gates = 4 * hidden;
-        let w_ih = vb.get((gates, in_dim), &format!("weight_ih_l0{suffix}"))?;
-        let w_hh = vb.get((gates, hidden), &format!("weight_hh_l0{suffix}"))?;
-        let bias = (vb.get(gates, &format!("bias_ih_l0{suffix}"))?
-            + vb.get(gates, &format!("bias_hh_l0{suffix}"))?)?;
+        let w_ih = vb.get((gates, in_dim), &format!("weight_ih_{cell}"))?;
+        let w_hh = vb.get((gates, hidden), &format!("weight_hh_{cell}"))?;
+        let bias = (vb.get(gates, &format!("bias_ih_{cell}"))?
+            + vb.get(gates, &format!("bias_hh_{cell}"))?)?;
         let w_hh_t = w_hh.t()?.contiguous()?;
         let w_hh_host = (vb.device().is_cpu() && w_hh_t.dtype() == DType::F32)
             .then(|| w_hh_t.flatten_all()?.to_vec1::<f32>())
@@ -31,7 +32,7 @@ impl Direction {
     }
 
     /// `xs` is (1, T, in); returns (1, T, hidden), run backwards in time when `reverse`.
-    fn run(&self, xs: &Tensor, reverse: bool) -> Result<Tensor> {
+    pub fn run(&self, xs: &Tensor, reverse: bool) -> Result<Tensor> {
         let hidden = self.w_hh_t.dim(0)?;
         let steps = xs.dim(1)?;
         let gx = xs.i(0)?.matmul(&self.w_ih_t)?.broadcast_add(&self.bias)?;
@@ -114,8 +115,8 @@ pub struct BiLstm {
 
 impl BiLstm {
     pub fn new(in_dim: usize, hidden: usize, vb: VarBuilder) -> Result<Self> {
-        let forward = Direction::new(in_dim, hidden, "", &vb)?;
-        let backward = Direction::new(in_dim, hidden, "_reverse", &vb)?;
+        let forward = Direction::new(in_dim, hidden, "l0", &vb)?;
+        let backward = Direction::new(in_dim, hidden, "l0_reverse", &vb)?;
         #[cfg(feature = "cuda")]
         let fused = (vb.device().is_cuda() && forward.w_hh_t.dtype() == DType::F32)
             .then(|| -> Result<Fused> {

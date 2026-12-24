@@ -163,3 +163,58 @@ Finding:
   clip, and the gated one's terms were not accepted here.
 
 Implication: Pocket TTS is listed. Chatterbox and WavTokenizer with OuteTTS are not started; both stay unlisted.
+
+## Run 8 - 2026-12-23 20:42
+
+Question: do Chatterbox's parts, rewritten to the published layout, match Resemble AI's code on tiny drawn checkpoints?
+
+Command: `scripts/chatterbox_tiny_reference.py` with checkouts of `chatterbox`, `s3tokenizer` and `perth`, then
+`scripts/local_ci.sh --tests --cuda --filter='test(/^chatterbox_tiny::/)'`.
+
+Finding:
+
+- The old module read text as bytes, gave T3 a zero speaker, ran it without a cache, and had stand-ins for S3Gen, the S3
+  tokenizer and CAMPPlus. No tensor name of them is in the checkpoint. All of it is replaced.
+- What existed and now serves: the shared decoder for T3 (its cached forward takes a batch now, for guidance), HuBERT's
+  attention, Parakeet's relative-position attention, Kokoro's STFT, inverse STFT and LSTM, ECAPA's batch norm, Whisper's
+  log-mel, the Snake and weight-norm code. No CAMPPlus or Kaldi filterbank existed. The WeSpeaker and WavLM under
+  `diarization/diarizen` are stand-ins themselves (fed zeros) and could not serve. Mimi and DAC are other codecs.
+- Dead ends of the fixture: the upsampling encoder has 512 written into it, so shrinking the model needs a patch; T3 may
+  say ids the speech table does not hold and the authors' code then crashes, so the tiny table is cut; both T3s need
+  conditions of their own, since the authors' code keeps the prompt's embedding in them; loud samples saturate and hide
+  mistakes.
+- The authors resample clips with soxr. The script replaces it by a polyphase filter on both sides, so a real clip's
+  voice differs from theirs by the resampler.
+- CPU: ids and greedy tokens equal, speaker 3e-7, x-vector 2e-6, mels 1e-6, logits 2e-6, samples 1.4e-3. Mistakes tried
+  in the reference move a value by 0.086 or more.
+- CUDA: speaker 3e-7, x-vector 3e-6, logits 3.6e-3, mels 2.8e-4, but samples by 0.07 to 0.23. The vocoder sums the pitch
+  into a phase, so a pitch off by 1e-4 is a turn off after enough samples. Given the CPU's mels the CUDA vocoder is
+  within 5e-3.
+
+Implication: on CUDA the vocoder is compared from the CPU's mels, everything before it by itself.
+
+## Run 9 - 2026-12-23 21:38
+
+Question: does Chatterbox say what Resemble AI's code says with the published weights, and is the speech intelligible?
+
+Command: `scripts/chatterbox_tiny_reference.py --published DIR --clip examples/assets/sample_speech.wav`, then the deep
+test `speech_published::chatterbox_speaks_as_its_code` with `--cuda` (greedy choices, fixed noise; three English texts,
+French and Korean, in the built-in and in a cloned voice). Then requests to the server at the default
+sampling, read back by Parakeet, and Perth's own detector on the result.
+
+Finding:
+
+- CPU and CUDA: the clip's tokens and the 41 to 248 greedy tokens of each text are identical. CUDA's largest differences:
+  logits 1.0e-3, mels 1.8e-4, samples 1.4e-4 (from the CPU's mels), watermarked samples 1.4e-4, x-vector 1.5e-5.
+- Default sampling: five English clips (one cloned, one with numbers, one of 13 s) come back word for word; Spanish
+  exactly; French, German and Russian each with one or two words misheard. Perth's detector gives 1.0 on all nine.
+- With downloads off and no `perth_net_250000.pth.tar` the model does not load and says why. The download works; a first
+  try failed when the network stalled for two minutes.
+- CUDA: a real-time factor of 0.24 to 0.36 for more than 3 s of speech, 0.65 for shorter ones.
+- CPU: 40 to 90 times slower than real time while other jobs held the load average between 20 and 60, against 6 to 11
+  for the authors' code. T3 lost most of it to one cause: a guided step has two rows, and the shared F32 matmul packs the
+  whole weight on one thread unless there is one row. Each row now has a pass and a cache of its own on the CPU. The rest
+  is spread over every kernel, as threads that wait on each other lose their cores to other jobs.
+
+Implication: parity holds. The CPU speed needs a quiet machine to be measured. Widening the matmul's one-row path to a
+few rows would help every guided model but changes their rounding, so it is left as a proposal.

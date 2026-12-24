@@ -549,6 +549,15 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
             crate::pipeline::SpeechLoaderType::PocketTts,
         ));
     }
+    if artifacts.contents.is_none()
+        && (super::speech::chatterbox_t3(model_id).is_some()
+            || super::speech::is_chatterbox(&artifacts.repo_files))
+    {
+        info!("Detected a Chatterbox checkpoint.");
+        return Ok(Detected::Speech(
+            crate::pipeline::SpeechLoaderType::Chatterbox,
+        ));
+    }
     if super::loaders::decision_config(&artifacts.repo_files).is_some() {
         info!("Detected a decision checkpoint; using embedding loader `modernbertdecision`.");
         return Ok(Detected::Embedding(Some(

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use inference_nn::{attention, layers, ops, utils as nn_utils};
 
+mod bidirectional;
 mod bs1770;
 pub mod chatterbox;
 pub mod cohere_asr;
@@ -142,9 +143,9 @@ pub struct SpeechOptions {
     pub seed: Option<u64>,
     /// How to speak, or for a voice design model the voice itself (Qwen3-TTS, OmniVoice).
     pub instructions: Option<String>,
-    /// The language to speak, by name (Qwen3-TTS, OmniVoice); unset lets the model pick.
+    /// The language to speak, by name (Qwen3-TTS, OmniVoice, multilingual Chatterbox); unset lets the model pick.
     pub language: Option<String>,
-    /// A clip of the voice to speak in, for a model that clones voices (Qwen3-TTS Base, OmniVoice).
+    /// A clip of the voice to speak in, for a model that clones voices (Qwen3-TTS Base, OmniVoice, Chatterbox).
     #[serde(skip)]
     pub reference: Option<Arc<SpeechReference>>,
 }

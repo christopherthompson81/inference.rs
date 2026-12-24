@@ -1297,10 +1297,6 @@ impl SupportedArch for DiarizationLoaderType {
 }
 
 impl SupportedArch for SpeechLoaderType {
-    fn is_listed(&self) -> bool {
-        !matches!(self, Self::Chatterbox)
-    }
-
     fn arch_metadata(&self) -> ArchMetadata {
         match self {
             Self::Dia => ArchMetadata {

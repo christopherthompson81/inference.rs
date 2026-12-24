@@ -1,5 +1,7 @@
 use anyhow::Result;
 
+use crate::fft::{Complex32, plan_forward_f32};
+
 const MIN_LOG_HERTZ: f32 = 1000.0;
 const MIN_LOG_MEL: f32 = 15.0;
 // 27 / ln(6.4) and its inverse, the Slaney scale's log steps above 1 kHz
@@ -27,12 +29,22 @@ pub fn mel_to_hertz(mel: f32) -> f32 {
 /// `[n_mels][n_fft / 2 + 1]` Slaney filters over 0 to Nyquist with Slaney area normalization, as librosa's
 /// `filters.mel(norm="slaney")` and `mistral_common`'s `mel_filter_bank` build them.
 pub fn slaney_filterbank(sample_rate: u32, n_fft: usize, n_mels: usize) -> Vec<Vec<f32>> {
+    slaney_filterbank_to(sample_rate, n_fft, n_mels, sample_rate as f32 / 2.0)
+}
+
+/// [`slaney_filterbank`] over 0 to `f_max`.
+pub fn slaney_filterbank_to(
+    sample_rate: u32,
+    n_fft: usize,
+    n_mels: usize,
+    f_max: f32,
+) -> Vec<Vec<f32>> {
     let n_freqs = n_fft / 2 + 1;
     let nyquist = sample_rate as f32 / 2.0;
     let fft_freqs: Vec<f32> = (0..n_freqs)
         .map(|i| i as f32 * nyquist / (n_freqs - 1) as f32)
         .collect();
-    let (mel_min, mel_max) = (hertz_to_mel(0.0), hertz_to_mel(nyquist));
+    let (mel_min, mel_max) = (hertz_to_mel(0.0), hertz_to_mel(f_max));
     let filter_freqs: Vec<f32> = (0..n_mels + 2)
         .map(|i| mel_to_hertz(mel_min + (mel_max - mel_min) * i as f32 / (n_mels + 1) as f32))
         .collect();
@@ -50,6 +62,77 @@ pub fn slaney_filterbank(sample_rate: u32, n_fft: usize, n_mels: usize) -> Vec<V
                 .collect()
         })
         .collect()
+}
+
+const MAGNITUDE_EPS: f32 = 1e-9;
+const LOG_MEL_FLOOR: f32 = 1e-5;
+
+/// HiFi-GAN's log-mel, which flow decoders and speaker encoders share: `(n_fft - hop) / 2` of reflect padding each side,
+/// uncentered periodic-Hann magnitudes, Slaney filters, natural log.
+#[derive(Clone, Copy, Debug)]
+pub struct VocoderLogMel {
+    pub sample_rate: u32,
+    pub n_fft: usize,
+    pub hop: usize,
+    pub n_mels: usize,
+    pub f_max: f32,
+}
+
+impl VocoderLogMel {
+    /// `[frames][n_mels]`.
+    pub fn frames(&self, pcm: &[f32]) -> Vec<Vec<f32>> {
+        let (n_fft, hop) = (self.n_fft, self.hop);
+        let pad = (n_fft - hop) / 2;
+        let len = pcm.len();
+        let at = |i: isize| -> f32 {
+            let last = len as isize - 1;
+            let i = if i < 0 {
+                -i
+            } else if i > last {
+                2 * last - i
+            } else {
+                i
+            };
+            pcm[i.clamp(0, last) as usize]
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let window: Vec<f32> = (0..n_fft)
+            .map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / n_fft as f32).cos())
+            .collect();
+        let filters = slaney_filterbank_to(self.sample_rate, n_fft, self.n_mels, self.f_max);
+        let fft = plan_forward_f32(n_fft);
+        let padded = len + 2 * pad;
+        let frames = if padded < n_fft {
+            0
+        } else {
+            (padded - n_fft) / hop + 1
+        };
+        let mut buffer = vec![Complex32::new(0f32, 0f32); n_fft];
+        (0..frames)
+            .map(|t| {
+                let start = (t * hop) as isize - pad as isize;
+                for (n, slot) in buffer.iter_mut().enumerate() {
+                    *slot = Complex32::new(at(start + n as isize) * window[n], 0.0);
+                }
+                fft.process(&mut buffer);
+                let mags: Vec<f32> = buffer[..n_fft / 2 + 1]
+                    .iter()
+                    .map(|c| (c.norm_sqr() + MAGNITUDE_EPS).sqrt())
+                    .collect();
+                filters
+                    .iter()
+                    .map(|f| {
+                        f.iter()
+                            .zip(&mags)
+                            .map(|(w, m)| w * m)
+                            .sum::<f32>()
+                            .max(LOG_MEL_FLOOR)
+                            .ln()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 // windowed-sinc settings every model's audio path has used: a long filter, cut just under Nyquist

@@ -16,13 +16,14 @@ use crate::sequence::Sequence;
 use crate::utils::progress::ProgressScopeGuard;
 use crate::utils::varbuilder_utils::DeviceForLoadTensor;
 use crate::utils::varbuilder_utils::from_mmaped_safetensors;
+use crate::verified_download::{Expected, download};
 use crate::{DeviceMapSetting, MessageContent, Pipeline, SpeechGenerationConfig, distributed};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use hf_hub::{Repo, RepoType};
 use indexmap::IndexMap;
 use inference_gguf::audiocpp::AudioCppGguf;
-use inference_models_speech::chatterbox::{ChatterboxConfig, ChatterboxModel};
+use inference_models_speech::chatterbox::{self, Chatterbox, ChatterboxFiles};
 use inference_models_speech::kokoro::{GGUF_EXTENSION, KokoroConfig, KokoroTts, is_kokoro_gguf};
 use inference_models_speech::omnivoice::{self, OmniVoice, OmniVoiceConfig};
 use inference_models_speech::pocket_tts::{self, PocketTts};
@@ -45,6 +46,12 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 
 const DIA_DAC_MODEL: &str = "EricB/dac_44khz";
+// the watermark network of the `resemble-perth` package that Chatterbox's own code loads
+const PERTH_FILE: &str = "perth_net_250000.pth.tar";
+const PERTH_URL: &str = "https://raw.githubusercontent.com/resemble-ai/Perth/ff1c8ac55a976971245cdd53c18d6131ca00d993/\
+                         src/perth/perth_net/pretrained/implicit/";
+const PERTH_SHA256: &str = "a15bce457ebc53ce5e6c9c3f11df78cf7ee2bf9cdab0a798902135b4c4027670";
+const PERTH_SIZE: u64 = 37_429_684;
 const KOKORO_VOICES_DIR: &str = "voices";
 const KOKORO_SAFETENSORS: &str = "model.safetensors";
 const KOKORO_CONFIG: &str = "config.json";
@@ -250,7 +257,7 @@ enum SpeechModel {
     Qwen3Tts(Box<Qwen3Tts>),
     PocketTts(Box<PocketTts>),
     OmniVoice(Box<OmniVoice>),
-    Chatterbox(Box<ChatterboxModel>),
+    Chatterbox(Box<Chatterbox>),
     #[cfg(feature = "models-ssm")]
     Lfm2Audio(Box<Lfm2AudioSpeaker>),
 }
@@ -384,6 +391,7 @@ impl Loader for SpeechLoader {
         let arch = match self.arch {
             Some(arch) => arch,
             None if pocket_named => SpeechLoaderType::PocketTts,
+            None if chatterbox_t3(&self.model_id).is_some() => SpeechLoaderType::Chatterbox,
             None => {
                 let api = crate::pipeline::hf::build_api(&token_source, !silent)?;
                 let rev = revision.clone().unwrap_or_else(|| "main".to_string());
@@ -395,13 +403,16 @@ impl Loader for SpeechLoader {
                 let id = std::path::Path::new(&self.model_id);
                 match crate::pipeline::hf::get_file(&api, id, "config.json", &rev) {
                     Ok(config) => detect_arch(&config)?,
-                    // a repo of Pocket TTS has no config, and its folder of languages tells it
+                    // these have no config, and are told by their files
                     Err(err) => {
                         let files = crate::pipeline::hf::list_repo_files(&api, id, false, &rev)?;
-                        if !has_default_language(&files) {
+                        if has_default_language(&files) {
+                            SpeechLoaderType::PocketTts
+                        } else if is_chatterbox(&files) {
+                            SpeechLoaderType::Chatterbox
+                        } else {
                             return Err(err);
                         }
-                        SpeechLoaderType::PocketTts
                     }
                 }
             }
@@ -412,6 +423,10 @@ impl Loader for SpeechLoader {
         }
         if arch == SpeechLoaderType::Qwen3Tts {
             let paths = qwen3_tts_paths(&self.model_id, revision, &token_source, silent)?;
+            return self.load_model_from_path(&paths, options);
+        }
+        if arch == SpeechLoaderType::Chatterbox {
+            let paths = chatterbox_paths(&self.model_id, revision, &token_source, silent)?;
             return self.load_model_from_path(&paths, options);
         }
         if arch == SpeechLoaderType::PocketTts {
@@ -658,23 +673,23 @@ impl Loader for SpeechLoader {
         }
 
         if arch == SpeechLoaderType::Chatterbox {
-            let config_str = std::fs::read_to_string(&paths.config)?;
-            let cfg: ChatterboxConfig = serde_json::from_str(&config_str)?;
-            let vb = from_mmaped_safetensors(
-                paths.get_weight_filenames().to_vec(),
-                Some(inference_tensor::DType::F32),
-                device,
-                Vec::new(),
-                false,
-                None,
-                |_| false,
-                Arc::new(|_| DeviceForLoadTensor::Base),
-            )?;
-            let model = ChatterboxModel::load(&cfg, vb, device)?;
+            if in_situ_quant.is_some() {
+                anyhow::bail!("Chatterbox does not support in-situ quantization.")
+            }
+            let (dir, dtype) = paths.dir_and_dtype(dtype, device)?;
+            let [t3, watermark] = paths.weights.as_slice() else {
+                anyhow::bail!("Chatterbox loads one T3 and a watermark")
+            };
+            let files = ChatterboxFiles {
+                dir: dir.to_path_buf(),
+                t3: t3.clone(),
+                watermark: watermark.clone(),
+            };
+            let model = Chatterbox::load(&files, dtype, device)?;
             return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
                 self.model_id.clone(),
                 SpeechModel::Chatterbox(Box::new(model)),
-                inference_tensor::DType::F32,
+                dtype,
                 match self.cfg {
                     None => SpeechGenerationConfig::chatterbox_default(),
                     Some(cfg @ SpeechGenerationConfig::Chatterbox { .. }) => cfg,
@@ -942,6 +957,105 @@ fn pocket_tts_paths(
     })
 }
 
+fn is_t3(name: &str) -> bool {
+    name == chatterbox::ENGLISH_T3
+        || (name.starts_with(chatterbox::MULTILINGUAL_T3S) && name.ends_with(".safetensors"))
+}
+
+/// Whether a repo's files are Chatterbox's; its Turbo has another T3, which this does not run.
+pub(crate) fn is_chatterbox(files: &[String]) -> bool {
+    let has = |file: &str| files.iter().any(|name| name == file);
+    has(chatterbox::S3GEN) && has(chatterbox::VOICE_ENCODER) && files.iter().any(|name| is_t3(name))
+}
+
+/// The repo or directory and the T3 in it that `<owner>/<repo>/<T3's file>` or a local path names; a local directory's T3
+/// is the English one where it has several.
+pub(crate) fn chatterbox_t3(model_id: &str) -> Option<(String, String)> {
+    let path = std::path::Path::new(model_id);
+    if path.is_dir() {
+        let mut files = std::fs::read_dir(path)
+            .ok()?
+            .map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+            .collect::<Option<Vec<_>>>()?;
+        files.sort();
+        return is_chatterbox(&files)
+            .then(|| files.into_iter().find(|name| is_t3(name)))?
+            .map(|t3| (model_id.to_string(), t3));
+    }
+    let (repo, t3) = model_id.rsplit_once('/')?;
+    is_t3(t3).then(|| (repo.to_string(), t3.to_string()))
+}
+
+/// Chatterbox's halves, voices and tokenizer beside the T3 that `model_id` names, and the watermark's weights.
+fn chatterbox_paths(
+    model_id: &str,
+    revision: Option<String>,
+    token_source: &TokenSource,
+    silent: bool,
+) -> Result<SpeechModelPaths> {
+    let (repo, t3) = chatterbox_t3(model_id)
+        .unwrap_or_else(|| (model_id.to_string(), chatterbox::ENGLISH_T3.to_string()));
+    let revision = revision.unwrap_or_else(|| "main".to_string());
+    let api = crate::pipeline::hf::build_api(token_source, !silent)?.repo(Repo::with_revision(
+        repo.clone(),
+        RepoType::Model,
+        revision.clone(),
+    ));
+    let id = std::path::Path::new(&repo);
+    let get = |file: &str| crate::pipeline::hf::get_file(&api, id, file, &revision);
+    let config = get(chatterbox::S3GEN)?;
+    get(chatterbox::VOICE_ENCODER)?;
+    get(if t3 == chatterbox::ENGLISH_T3 {
+        chatterbox::ENGLISH_TOKENIZER
+    } else {
+        chatterbox::MULTILINGUAL_TOKENIZER
+    })?;
+    // a checkpoint without it only speaks in the voice of a clip
+    if let Err(err) = get(chatterbox::BUILT_IN_VOICE) {
+        tracing::info!("This Chatterbox has no voice of its own: {err}");
+    }
+    let t3 = get(&t3)?;
+    let watermark = perth_weights(config.parent())?;
+    Ok(SpeechModelPaths {
+        weights: vec![t3, watermark],
+        config,
+        voices: Vec::new(),
+    })
+}
+
+/// Perth's weights beside a checkpoint, or its authors' own, downloaded once.
+fn perth_weights(beside: Option<&std::path::Path>) -> Result<PathBuf> {
+    if let Some(path) = beside
+        .map(|dir| dir.join(PERTH_FILE))
+        .filter(|path| path.exists())
+    {
+        return Ok(path);
+    }
+    let path = dirs::cache_dir()
+        .ok_or_else(|| anyhow::anyhow!("no cache directory for `{PERTH_FILE}`"))?
+        .join("inference-rs")
+        .join("perth")
+        .join(PERTH_FILE);
+    if !path.exists() {
+        anyhow::ensure!(
+            !crate::pipeline::hf::is_hf_hub_offline(),
+            "Chatterbox watermarks what it says, and downloads are off; put `{PERTH_FILE}` beside the checkpoint"
+        );
+        tracing::info!("Downloading Perth's watermark network from {PERTH_URL}{PERTH_FILE}");
+        let expected = Expected {
+            sha256: PERTH_SHA256,
+            size: PERTH_SIZE,
+        };
+        download(&format!("{PERTH_URL}{PERTH_FILE}"), &expected, &path).map_err(|err| {
+            anyhow::anyhow!(
+                "Chatterbox watermarks what it says, and its watermark's weights did not download ({err:#}); put \
+                 `{PERTH_FILE}` beside the checkpoint"
+            )
+        })?;
+    }
+    Ok(path)
+}
+
 /// Qwen3-TTS's files, all beside `config.json`: the talker, its tokenizer, and the codec under `speech_tokenizer/`.
 fn qwen3_tts_paths(
     model_id: &str,
@@ -1108,22 +1222,14 @@ impl Pipeline for SpeechPipeline {
                 (
                     SpeechModel::Chatterbox(model),
                     SpeechGenerationConfig::Chatterbox { sampling },
-                ) => {
-                    let pcm = model.synthesize(
+                ) => model
+                    .generate(
                         prompt,
-                        None,
-                        None,
-                        None,
+                        options,
                         &sampling,
                         options.seed.unwrap_or_else(rand::random),
-                    )?;
-                    inference_models_speech::SpeechGenerationOutput {
-                        pcm: Arc::new(pcm),
-                        rate: model.config().s3gen.sample_rate,
-                        channels: 1,
-                        words: None,
-                    }
-                }
+                    )
+                    .map_err(inference_tensor::Error::msg)?,
                 (SpeechModel::Chatterbox(_), _) => {
                     inference_tensor::bail!("Chatterbox was given another model's speech config")
                 }
@@ -1179,7 +1285,9 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::OmniVoice(_) => {
                 OmniVoice::validate(options).map_err(|err| err.to_string())
             }
-            SpeechModel::Chatterbox(_) => Ok(()),
+            SpeechModel::Chatterbox(model) => {
+                model.validate(options).map_err(|err| err.to_string())
+            }
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(_) => {
                 Lfm2AudioSpeaker::validate(options).map_err(|err| err.to_string())

@@ -1,168 +1,110 @@
-//! GE2E-style speaker voice encoder (`ve.safetensors`):
-//! Multi-layer LSTM over 40-bin mel features at 16 kHz, producing a 256-d
-//! L2-normalized speaker embedding averaged over partial windows.
+//! The speaker embedding T3 speaks from: a GE2E LSTM over overlapping windows of a clip's mel powers.
 
-use std::sync::Arc;
+use inference_audio::whisper::WhisperLogMel;
+use inference_tensor::nn::{Linear, Module, VarBuilder, linear};
+use inference_tensor::{D, Device, IndexOp, Result, Tensor};
+use rayon::prelude::*;
 
-use inference_quant::{QuantMethod, ShardedVarBuilder, linear};
-use inference_tensor::{DType, Device, Result, Tensor, nn::ops};
-use serde::{Deserialize, Serialize};
+use super::RATE_16K;
+use crate::kokoro::lstm::Direction;
 
-fn default_num_mels() -> usize {
-    40
-}
-fn default_hidden_size() -> usize {
-    256
-}
-fn default_embed_dim() -> usize {
-    256
-}
-fn default_num_layers() -> usize {
-    3
-}
-fn default_partial_frames() -> usize {
-    160
-}
+const LAYERS: usize = 3;
+const MEL: WhisperLogMel = WhisperLogMel {
+    sample_rate: RATE_16K,
+    n_fft: 400,
+    hop_length: 160,
+    n_mels: 40,
+};
+const WINDOW: usize = 160;
+// 1.3 windows a second
+const STEP: usize = 77;
+const MIN_COVERAGE: f32 = 0.8;
+// silence at either end more than this far under the loudest frame is cut, in librosa's frames
+const TRIM_DB: f32 = 20.0;
+const TRIM_FRAME: usize = 2048;
+const TRIM_HOP: usize = 512;
+const TRIM_FLOOR: f32 = 1e-5;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct VoiceEncoderConfig {
-    #[serde(default = "default_num_mels")]
-    pub num_mels: usize,
-    #[serde(default = "default_hidden_size")]
-    pub hidden_size: usize,
-    #[serde(default = "default_embed_dim")]
-    pub embed_dim: usize,
-    #[serde(default = "default_num_layers")]
-    pub num_layers: usize,
-    #[serde(default = "default_partial_frames")]
-    pub partial_frames: usize,
-}
-
-impl Default for VoiceEncoderConfig {
-    fn default() -> Self {
-        Self {
-            num_mels: default_num_mels(),
-            hidden_size: default_hidden_size(),
-            embed_dim: default_embed_dim(),
-            num_layers: default_num_layers(),
-            partial_frames: default_partial_frames(),
-        }
-    }
-}
-
-struct LstmCell {
-    w_ih: Arc<dyn QuantMethod>,
-    w_hh: Arc<dyn QuantMethod>,
-    hidden_size: usize,
-}
-
-impl LstmCell {
-    fn load(in_dim: usize, hidden_size: usize, vb: ShardedVarBuilder) -> Result<Self> {
-        Ok(Self {
-            w_ih: linear(in_dim, hidden_size * 4, &None, vb.pp("ih"))?,
-            w_hh: linear(hidden_size, hidden_size * 4, &None, vb.pp("hh"))?,
-            hidden_size,
-        })
-    }
-
-    fn forward_step(&self, x: &Tensor, h: &Tensor, c: &Tensor) -> Result<(Tensor, Tensor)> {
-        let gates = (self.w_ih.forward(x)? + self.w_hh.forward(h)?)?;
-        let d = self.hidden_size;
-        let i = ops::sigmoid(&gates.narrow(1, 0, d)?)?;
-        let f = ops::sigmoid(&gates.narrow(1, d, d)?)?;
-        let g = gates.narrow(1, d * 2, d)?.tanh()?;
-        let o = ops::sigmoid(&gates.narrow(1, d * 3, d)?)?;
-        let c_next = ((f * c)? + (i * g)?)?;
-        let h_next = (o * c_next.tanh()?)?;
-        Ok((h_next, c_next))
-    }
-}
-
-/// GE2E LSTM speaker voice encoder producing L2-normalized embeddings.
 pub struct VoiceEncoder {
-    cfg: VoiceEncoderConfig,
-    layers: Vec<LstmCell>,
-    proj: Arc<dyn QuantMethod>,
-    device: Device,
+    layers: Vec<Direction>,
+    proj: Linear,
+}
+
+/// `librosa.effects.trim`.
+fn trimmed(samples: &[f32]) -> &[f32] {
+    let pad = TRIM_FRAME / 2;
+    #[allow(clippy::cast_precision_loss)]
+    let level = |t: usize| {
+        let (start, end) = (t * TRIM_HOP, t * TRIM_HOP + TRIM_FRAME);
+        let inside =
+            &samples[start.saturating_sub(pad)..end.saturating_sub(pad).min(samples.len())];
+        let rms = (inside.iter().map(|x| x * x).sum::<f32>() / TRIM_FRAME as f32).sqrt();
+        20.0 * rms.max(TRIM_FLOOR).log10()
+    };
+    let levels = (0..=samples.len() / TRIM_HOP)
+        .map(level)
+        .collect::<Vec<_>>();
+    let loudest = levels.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let loud = |db: &f32| *db > loudest - TRIM_DB;
+    match (levels.iter().position(loud), levels.iter().rposition(loud)) {
+        (Some(first), Some(last)) => {
+            &samples[first * TRIM_HOP..((last + 1) * TRIM_HOP).min(samples.len())]
+        }
+        _ => samples,
+    }
+}
+
+// how many windows cover `frames`, the last one kept when enough of it is filled
+fn windows(frames: usize) -> usize {
+    let past = (frames + STEP).saturating_sub(WINDOW);
+    let (whole, rest) = (past / STEP, past % STEP);
+    #[allow(clippy::cast_precision_loss)]
+    let covered = (rest + WINDOW - STEP) as f32 / WINDOW as f32;
+    whole + usize::from(whole == 0 || covered >= MIN_COVERAGE)
 }
 
 impl VoiceEncoder {
-    pub fn load(cfg: &VoiceEncoderConfig, vb: ShardedVarBuilder, device: &Device) -> Result<Self> {
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        for i in 0..cfg.num_layers {
-            let in_dim = if i == 0 {
-                cfg.num_mels
-            } else {
-                cfg.hidden_size
-            };
-            layers.push(LstmCell::load(
-                in_dim,
-                cfg.hidden_size,
-                vb.pp("lstm").pp(i),
-            )?);
-        }
-        let proj = linear(cfg.hidden_size, cfg.embed_dim, &None, vb.pp("proj"))?;
+    /// Runs on the host, where its small recurrence is fastest: `vb` is on the CPU.
+    pub fn new(vb: &VarBuilder) -> Result<Self> {
+        let lstm = vb.pp("lstm");
+        let (out, hidden) = vb.pp("proj").get_unchecked("weight")?.dims2()?;
+        let layers = (0..LAYERS)
+            .map(|i| {
+                let from = if i == 0 { MEL.n_mels } else { hidden };
+                Direction::new(from, hidden, &format!("l{i}"), &lstm)
+            })
+            .collect::<Result<_>>()?;
         Ok(Self {
-            cfg: cfg.clone(),
             layers,
-            proj,
-            device: device.clone(),
+            proj: linear(hidden, out, vb.pp("proj"))?,
         })
     }
 
-    /// Encodes one mel window `[frames, num_mels]` into a raw `[embed_dim]` embedding.
-    fn encode_window(&self, mel_window: &Tensor) -> Result<Tensor> {
-        let frames = mel_window.dim(0)?;
-        let mut hs: Vec<Tensor> = (0..self.layers.len())
-            .map(|_| Tensor::zeros((1, self.cfg.hidden_size), DType::F32, &self.device))
-            .collect::<Result<_>>()?;
-        let mut cs: Vec<Tensor> = (0..self.layers.len())
-            .map(|_| Tensor::zeros((1, self.cfg.hidden_size), DType::F32, &self.device))
-            .collect::<Result<_>>()?;
-        for t in 0..frames {
-            let mut x = mel_window.narrow(0, t, 1)?.to_dtype(DType::F32)?;
-            for (li, cell) in self.layers.iter().enumerate() {
-                let (h_next, c_next) = cell.forward_step(&x, &hs[li], &cs[li])?;
-                hs[li] = h_next.clone();
-                cs[li] = c_next;
-                x = h_next;
-            }
+    fn window(&self, mels: &[Vec<f32>]) -> Result<Tensor> {
+        let mut rows = mels.concat();
+        rows.resize(WINDOW * MEL.n_mels, 0.0);
+        let mut xs = Tensor::from_vec(rows, (1, WINDOW, MEL.n_mels), &Device::Cpu)?;
+        for layer in &self.layers {
+            xs = layer.run(&xs, false)?;
         }
-        let last_h = hs.last().cloned().unwrap();
-        let emb = self.proj.forward(&last_h)?.relu()?.squeeze(0)?;
-        l2_normalize(&emb)
+        unit(&self.proj.forward(&xs.i((.., WINDOW - 1))?)?.relu()?)
     }
 
-    /// Encodes mel spectrogram `[frames, num_mels]` into an L2-normalized `[embed_dim]`
-    /// speaker embedding averaged across partial windows.
-    pub fn encode_mel(&self, mel: &Tensor) -> Result<Tensor> {
-        let frames = mel.dim(0)?;
-        let win = self.cfg.partial_frames.max(1);
-        let step = (win / 2).max(1);
-        let mut parts = Vec::new();
-        let mut start = 0usize;
-        while start + win <= frames {
-            parts.push(self.encode_window(&mel.narrow(0, start, win)?)?);
-            start += step;
-        }
-        if parts.is_empty() {
-            parts.push(self.encode_window(mel)?);
-        }
-        let mut sum = Tensor::zeros((self.cfg.embed_dim,), DType::F32, &self.device)?;
-        for p in &parts {
-            sum = (sum + p)?;
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let mean = (sum / parts.len() as f64)?;
-        l2_normalize(&mean)
+    /// The unit embedding `(1, width)` of 16 kHz samples.
+    pub fn embed(&self, samples: &[f32]) -> Result<Tensor> {
+        let samples = trimmed(samples);
+        let mels = MEL.powers(samples, 0..MEL.frame_count(samples.len()) + 1);
+        let embeds = (0..windows(mels.len()))
+            .into_par_iter()
+            .map(|i| {
+                let start = (i * STEP).min(mels.len());
+                self.window(&mels[start..(start + WINDOW).min(mels.len())])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        unit(&Tensor::cat(&embeds, 0)?.mean_keepdim(0)?)
     }
 }
 
-fn l2_normalize(v: &Tensor) -> Result<Tensor> {
-    let norm = v.to_dtype(DType::F32)?.sqr()?.sum_all()?.sqrt()?;
-    let norm_val = norm.to_scalar::<f32>()?;
-    if norm_val <= 1e-8 {
-        return Ok(v.clone());
-    }
-    v.to_dtype(DType::F32)? / f64::from(norm_val)
+fn unit(xs: &Tensor) -> Result<Tensor> {
+    xs.broadcast_div(&xs.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?)
 }

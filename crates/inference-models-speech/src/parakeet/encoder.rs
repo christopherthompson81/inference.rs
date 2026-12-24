@@ -285,9 +285,30 @@ pub fn query_blocks(
     Ok(blocks)
 }
 
+/// Whose names a relative attention's tensors have.
+pub struct RelPositionNames {
+    pub q: &'static str,
+    pub k: &'static str,
+    pub v: &'static str,
+    pub o: &'static str,
+    pub pos: &'static str,
+    pub bias_u: &'static str,
+    pub bias_v: &'static str,
+}
+
+const NAMES: RelPositionNames = RelPositionNames {
+    q: "q_proj",
+    k: "k_proj",
+    v: "v_proj",
+    o: "o_proj",
+    pos: "relative_k_proj",
+    bias_u: "bias_u",
+    bias_v: "bias_v",
+};
+
 // Transformer-XL attention: content scores against the keys with bias_u, position scores against the projected
 // relative embeddings with bias_v, shifted so each query lines up with its own offsets
-struct RelPositionAttention {
+pub struct RelPositionAttention {
     q: Linear,
     k: Linear,
     v: Linear,
@@ -300,21 +321,25 @@ struct RelPositionAttention {
 }
 
 impl RelPositionAttention {
-    fn new(cfg: &EncoderConfig, vb: VarBuilder) -> Result<Self> {
-        let (h, bias) = (cfg.hidden_size, cfg.attention_bias);
-        let heads = cfg.num_attention_heads;
+    pub fn new(
+        h: usize,
+        heads: usize,
+        bias: bool,
+        names: &RelPositionNames,
+        vb: VarBuilder,
+    ) -> Result<Self> {
         let head_dim = h / heads;
         Ok(Self {
-            q: linear_maybe_bias(h, h, bias, vb.pp("q_proj"))?,
-            k: linear_maybe_bias(h, h, bias, vb.pp("k_proj"))?,
-            v: linear_maybe_bias(h, h, bias, vb.pp("v_proj"))?,
-            o: linear_maybe_bias(h, h, bias, vb.pp("o_proj"))?,
-            pos: linear_maybe_bias(h, h, false, vb.pp("relative_k_proj"))?,
+            q: linear_maybe_bias(h, h, bias, vb.pp(names.q))?,
+            k: linear_maybe_bias(h, h, bias, vb.pp(names.k))?,
+            v: linear_maybe_bias(h, h, bias, vb.pp(names.v))?,
+            o: linear_maybe_bias(h, h, bias, vb.pp(names.o))?,
+            pos: linear_maybe_bias(h, h, false, vb.pp(names.pos))?,
             bias_u: vb
-                .get((heads, head_dim), "bias_u")?
+                .get((heads, head_dim), names.bias_u)?
                 .reshape((1, heads, 1, head_dim))?,
             bias_v: vb
-                .get((heads, head_dim), "bias_v")?
+                .get((heads, head_dim), names.bias_v)?
                 .reshape((1, heads, 1, head_dim))?,
             heads,
             head_dim,
@@ -330,7 +355,12 @@ impl RelPositionAttention {
     }
 
     /// `positions` is `(1, 2T - 1, hidden)`, offsets T-1 down to -(T-1).
-    fn forward(&self, xs: &Tensor, positions: &Tensor, blocks: &[QueryBlock]) -> Result<Tensor> {
+    pub fn forward(
+        &self,
+        xs: &Tensor,
+        positions: &Tensor,
+        blocks: &[QueryBlock],
+    ) -> Result<Tensor> {
         let (b, t, _) = xs.dims3()?;
         let scale = (self.head_dim as f64).powf(-0.5);
         let (q, k, v) = (
@@ -761,7 +791,13 @@ impl Block {
             norm_ff1: norm("norm_feed_forward1")?,
             ff1: FeedForward::new(cfg, vb.pp("feed_forward1"))?,
             norm_attn: norm("norm_self_att")?,
-            attn: RelPositionAttention::new(cfg, vb.pp("self_attn"))?,
+            attn: RelPositionAttention::new(
+                cfg.hidden_size,
+                cfg.num_attention_heads,
+                cfg.attention_bias,
+                &NAMES,
+                vb.pp("self_attn"),
+            )?,
             norm_conv: norm("norm_conv")?,
             conv: ConvModule::new(cfg, vb.pp("conv"))?,
             norm_ff2: norm("norm_feed_forward2")?,

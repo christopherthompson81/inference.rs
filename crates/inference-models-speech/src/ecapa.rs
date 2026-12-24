@@ -51,6 +51,18 @@ impl BatchNorm {
         })
     }
 
+    /// A norm without a scale and shift of its own: `vb` holds its `running_mean` and `running_var`.
+    pub fn plain(channels: usize, vb: &ShardedVarBuilder) -> Result<Self> {
+        let scale = (vb.get(channels, "running_var")? + BATCH_NORM_EPS)?
+            .sqrt()?
+            .recip()?;
+        let shift = vb.get(channels, "running_mean")?.mul(&scale)?.neg()?;
+        Ok(Self {
+            scale: scale.reshape((1, (), 1))?,
+            shift: shift.reshape((1, (), 1))?,
+        })
+    }
+
     /// `xs` is `(b, c, t)`.
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         xs.broadcast_mul(&self.scale.to_dtype(xs.dtype())?)?

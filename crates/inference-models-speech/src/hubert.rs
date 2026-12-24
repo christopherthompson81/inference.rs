@@ -1,12 +1,12 @@
 //! HuBERT (transformers' `HubertModel`, the group-normed post-norm kind) as a feature extractor: 16 kHz samples to the mean
 //! of every layer's hidden states.
 
-use inference_nn::attention::{AttentionMask, FlashParams, SdpaParams};
-use inference_nn::layers::Sdpa;
 use inference_tensor::nn::{
     Conv1dConfig, GroupNorm, LayerNorm, Linear, Module, VarBuilder, layer_norm, linear,
 };
 use inference_tensor::{Result, Tensor};
+
+use crate::bidirectional::Attention;
 
 const FEATURE_NORM_EPS: f64 = 1e-5;
 
@@ -29,10 +29,7 @@ pub struct HubertConfig {
 }
 
 struct Layer {
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    out: Linear,
+    attention: Attention,
     attention_norm: LayerNorm,
     ffn_in: Linear,
     ffn_out: Linear,
@@ -50,7 +47,6 @@ pub struct Hubert {
     positions_cfg: Conv1dConfig,
     norm: LayerNorm,
     layers: Vec<Layer>,
-    heads: usize,
 }
 
 impl Hubert {
@@ -100,10 +96,13 @@ impl Hubert {
                 let attention = vb.pp("attention");
                 let ffn = vb.pp("feed_forward");
                 Ok(Layer {
-                    q: linear(width, width, attention.pp("q_proj"))?,
-                    k: linear(width, width, attention.pp("k_proj"))?,
-                    v: linear(width, width, attention.pp("v_proj"))?,
-                    out: linear(width, width, attention.pp("out_proj"))?,
+                    attention: Attention {
+                        q: linear(width, width, attention.pp("q_proj"))?,
+                        k: linear(width, width, attention.pp("k_proj"))?,
+                        v: linear(width, width, attention.pp("v_proj"))?,
+                        out: linear(width, width, attention.pp("out_proj"))?,
+                        heads: cfg.num_attention_heads,
+                    },
                     attention_norm: layer_norm(width, eps, vb.pp("layer_norm"))?,
                     ffn_in: linear(width, cfg.intermediate_size, ffn.pp("intermediate_dense"))?,
                     ffn_out: linear(cfg.intermediate_size, width, ffn.pp("output_dense"))?,
@@ -126,38 +125,7 @@ impl Hubert {
             },
             norm: layer_norm(width, eps, encoder.pp("layer_norm"))?,
             layers,
-            heads: cfg.num_attention_heads,
         })
-    }
-
-    fn attend(&self, layer: &Layer, xs: &Tensor) -> Result<Tensor> {
-        let (batch, len, width) = xs.dims3()?;
-        let head_dim = width / self.heads;
-        let heads = |xs: Tensor| {
-            xs.reshape((batch, len, self.heads, head_dim))?
-                .transpose(1, 2)?
-                .contiguous()
-        };
-        #[allow(clippy::cast_precision_loss)]
-        let params = SdpaParams {
-            n_kv_groups: 1,
-            sliding_window: None,
-            softcap: None,
-            softmax_scale: 1.0 / (head_dim as f32).sqrt(),
-            sinks: None,
-            chunk: None,
-        };
-        let ys = Sdpa.run_attention(
-            &heads(layer.q.forward(xs)?)?,
-            &heads(layer.k.forward(xs)?)?,
-            &heads(layer.v.forward(xs)?)?,
-            &AttentionMask::None,
-            Some(&FlashParams::empty(false)),
-            &params,
-        )?;
-        layer
-            .out
-            .forward(&ys.transpose(1, 2)?.reshape((batch, len, width))?)
     }
 
     /// Samples `(1, n)` to `(1, frames, hidden)`: the mean of what enters the layers and of each layer's output.
@@ -187,7 +155,7 @@ impl Hubert {
         for layer in &self.layers {
             xs = layer
                 .attention_norm
-                .forward(&(&xs + self.attend(layer, &xs)?)?)?;
+                .forward(&(&xs + layer.attention.forward(&xs, &xs)?)?)?;
             let ffn = layer
                 .ffn_out
                 .forward(&layer.ffn_in.forward(&xs)?.gelu_erf()?)?;

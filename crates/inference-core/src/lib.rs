@@ -183,6 +183,7 @@ mod scheduler;
 mod sequence;
 pub(crate) mod sequence_macros;
 pub(crate) mod speculative;
+mod verified_download;
 use inference_protocol::tools;
 mod vision_models;
 

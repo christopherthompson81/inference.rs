@@ -85,8 +85,17 @@ impl WhisperLogMel {
         frames
     }
 
-    // log10 mel powers of frames `range`, each from the reflection-padded signal around it
     fn log_frames(&self, samples: &[f32], range: std::ops::Range<usize>) -> Vec<Vec<f32>> {
+        let mut frames = self.powers(samples, range);
+        for value in frames.iter_mut().flatten() {
+            *value = value.max(POWER_FLOOR).log10();
+        }
+        frames
+    }
+
+    /// Mel powers of frames `range`, each from the reflection-padded signal around it; the frame after the last that
+    /// [`Self::frame_count`] counts is there too.
+    pub fn powers(&self, samples: &[f32], range: std::ops::Range<usize>) -> Vec<Vec<f32>> {
         let n_fft = self.n_fft;
         let pad = n_fft / 2;
         let len = samples.len();
@@ -117,10 +126,7 @@ impl WhisperLogMel {
                 let power: Vec<f32> = buf[..n_freqs].iter().map(|c| c.norm_sqr()).collect();
                 filters
                     .iter()
-                    .map(|filter| {
-                        let sum: f32 = filter.iter().zip(&power).map(|(&c, &p)| p * c).sum();
-                        sum.max(POWER_FLOOR).log10()
-                    })
+                    .map(|filter| filter.iter().zip(&power).map(|(&c, &p)| p * c).sum())
                     .collect()
             })
             .collect()
