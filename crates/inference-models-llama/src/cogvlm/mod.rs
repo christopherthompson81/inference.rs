@@ -619,6 +619,7 @@ pub fn load(
         mlp: MlpKind::Gated,
         lm_head_bias: false,
         unquantized_lm_head: false,
+        streams: None,
     };
     let loading_isq = normal_loading_metadata.loading_isq;
     let sections = [RopeSection {

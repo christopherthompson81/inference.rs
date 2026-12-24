@@ -57,6 +57,9 @@ Fine-tunes and model sizes within a family use the same entry.
 | GPT-OSS | `gpt-oss` |
 | Hunyuan dense | `hunyuan-dense` |
 | Hunyuan MoE | `hunyuan-moe` |
+| Hy3 | `hy_v3` |
+| Hy4 | `hy_v4` |
+| Step-3.5-Flash | `step35` |
 | LFM2 and LFM2.5 dense | `lfm2` |
 | LFM2 and LFM2.5 MoE | `lfm2moe` |
 | Seed-OSS | `seed_oss` |
@@ -91,6 +94,7 @@ files when the repository and GGUF metadata identify them unambiguously. The dir
 | Gemma 4 dense and MoE | `gemma4` |
 | Granite 4 Vision | `granite` (projector `granite4_vision`) |
 | Granite Speech | `granite` (projector `granite_speech`) |
+| HunyuanVL and HunyuanOCR | `hunyuan_vl` (projector `hunyuanvl`) |
 | Idefics3 and SmolVLM | `llama` |
 | InternVL 2.5, 3 and 3.5 | `internlm2`, `llama`, `qwen2`, `qwen3`, `qwen3moe` (projector `internvl`) |
 | MiniCPM-V 4.6 and 4.7, MiniCPM-OCR 1.0 | `qwen35`, `qwen35moe` (projectors `minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr_1_0`) |
@@ -111,6 +115,8 @@ files when the repository and GGUF metadata identify them unambiguously. The dir
 | Qwen3-VL MoE | `qwen3vlmoe` |
 | Qwen3.5 and Qwen3.6 multimodal dense | `qwen35` |
 | Qwen3.5 and Qwen3.6 multimodal MoE | `qwen35moe` |
+| Step3-VL | `qwen3` (projector `step3vl`) |
+| Step-3.7-Flash | `step35` (projector `step3vl`) |
 | Audio Flamingo 3 and Music Flamingo | `qwen2` (projector `musicflamingo`) |
 | GLM-ASR | `llama` (projector `glma`) |
 | MERaLiON-2 | `gemma2` (projector `meralion`) |

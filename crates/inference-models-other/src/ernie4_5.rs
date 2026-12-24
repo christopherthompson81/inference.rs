@@ -7,7 +7,8 @@ use inference_tensor::Result;
 
 use crate::{
     decoder::{
-        DecoderSpec, MLP, MoeRouting, MoeSpec, MtpSpec, NormKind, RopeKind, SharedExpertSpec,
+        DecoderSpec, MLP, MoeRouting, MoeSpec, MtpPlace, MtpSpec, NormKind, RopeKind,
+        SharedExpertSpec,
     },
     layers::Activation,
     moe::ExpertProjNames,
@@ -31,7 +32,9 @@ const MTP: MtpSpec = MtpSpec {
     final_norm: None,
     dense_block: true,
     mask_first_position: true,
-    at_root: false,
+    place: MtpPlace::Stack,
+    chain_normed: false,
+    ..MtpSpec::DEEPSEEK
 };
 
 #[derive(Debug, Clone, Default, serde::Serialize, inference_json::FromJson)]

@@ -1,8 +1,13 @@
+use super::deepseek_family::*;
 use super::*;
+use crate::deepseek_family::MlaAttention;
+use crate::hy4::Config;
 
-use crate::hy4::{Hy4Config, Hy4Model};
+const GATE: &str = r"layers\.(\d+)\.self_attn\.linear_gate\.(weight|bias)$";
+const DRAFT: &str =
+    r"mtp_layers\.(\d+)\.(eh_proj|mlp\.shared_experts\.(gate|up|down)_proj)\.(weight|bias)$";
 
-/// `NormalModelLoader` for Tencent Hy4 preview (`HYV4ForCausalLM`, `hy_v4`).
+/// `NormalLoader` for Tencent Hy4 (`HYV4ForCausalLM`).
 pub struct Hy4Loader;
 
 impl NormalModelLoader for Hy4Loader {
@@ -13,9 +18,11 @@ impl NormalModelLoader for Hy4Loader {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
-        let cfg = Hy4Config::from_json(config)?;
-        Ok(Box::new(Hy4Model::new(
-            &cfg,
+        let cfg = Config::from_json(config)?;
+        Ok(Box::new(crate::deepseek_family::new_family_model::<
+            MlaAttention,
+        >(
+            &cfg.family()?,
             vb,
             self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
@@ -23,101 +30,54 @@ impl NormalModelLoader for Hy4Loader {
         )?))
     }
 
-    fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
-        Ok(false)
-    }
-
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
-        Ok(Box::new(Hy4Config::from_json(config)?))
+        Ok(Box::new(Config::from_json(config)?))
     }
 }
 
-impl IsqModelLoader for Hy4Loader {
-    fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
-        isq_regexes(&[
-            r"^model\.embed_tokens\.weight$",
-            r"^lm_head\.(weight|bias)$",
-        ])
-    }
-
-    fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
-        isq_regexes(&[
-            r"lm_head\.(weight|bias)$",
-            r"layers\.(\d+)\.self_attn\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|o_proj|o_gate_proj)\.weight$",
-            r"layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$",
-            r"layers\.(\d+)\.mlp\.shared_experts\.(gate_proj|up_proj|down_proj)\.weight$",
-            r"layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$",
-        ])
-    }
-
-    fn immediate_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
-        self.isq_layer_regexes(config)
-    }
-}
-
-impl DeviceMappedModelLoader for Hy4Loader {
-    fn non_mapped_size_in_bytes(
-        &self,
-        config: &str,
-        dtype: DType,
-        weight_pack_factor: inference_quant::PackFactor,
-        quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
-        _matformer_config: Option<&MatformerSliceConfig>,
-    ) -> Result<usize> {
-        let cfg = Hy4Config::from_json(config)?;
-        standard_non_mapped_size_in_bytes(
-            LanguageModelEnds {
-                hidden_size: cfg.hidden_size,
-                vocab_size: cfg.vocab_size,
-                tie_word_embeddings: cfg.tie_word_embeddings,
-            },
-            quantization,
-            dtype,
-            weight_pack_factor,
-        )
-    }
-
-    fn layer_sizes_in_bytes(
-        &self,
-        config: &str,
-        dtype: DType,
-        weight_pack_factor: inference_quant::PackFactor,
-        _matformer_config: Option<&MatformerSliceConfig>,
-    ) -> Result<Vec<usize>> {
-        let cfg = Hy4Config::from_json(config)?;
-        let q_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim;
-        let attn = cfg.hidden_size * cfg.q_lora_rank
-            + cfg.q_lora_rank * cfg.num_attention_heads * q_dim
-            + cfg.hidden_size * (cfg.kv_lora_rank + cfg.qk_rope_head_dim)
-            + cfg.kv_lora_rank * cfg.num_attention_heads * (cfg.qk_nope_head_dim + cfg.v_head_dim)
-            + cfg.num_attention_heads * cfg.v_head_dim * cfg.hidden_size;
-        let mut sizes = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            let mlp = if cfg.is_moe_layer(i) {
-                (cfg.n_routed_experts + cfg.n_shared_experts)
-                    * 3
-                    * cfg.hidden_size
-                    * cfg.moe_intermediate_size
-            } else {
-                3 * cfg.hidden_size * cfg.dense_intermediate_size()
-            };
-            sizes.push((attn + mlp) / weight_pack_factor * dtype.size_in_bytes());
-        }
-        Ok(sizes)
-    }
-
-    fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
-        let cfg = Hy4Config::from_json(config)?;
-        Ok(Box::new(ModelConfigMetadata {
-            max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
+impl Hy4Loader {
+    fn spec(config: &str) -> Result<FamilyLoaderSpec> {
+        let cfg = Config::from_json(config)?;
+        let mut isq_head = vec![LM_HEAD, GATE, DRAFT, STACKED_EXPERTS];
+        isq_head.extend(MLA_ATTENTION);
+        isq_head.extend(DSA_INDEXER);
+        isq_head.extend(Q_LORA);
+        Ok(FamilyLoaderSpec {
             hidden_size: cfg.hidden_size,
+            vocab_size: cfg.vocab_size,
+            intermediate_size: cfg.intermediate_size,
+            num_hidden_layers: cfg.num_hidden_layers,
+            mtp_layers: cfg.mtp_layers(),
+            num_attention_heads: cfg.num_attention_heads,
+            max_position_embeddings: cfg.max_position_embeddings,
+            tie_word_embeddings: cfg.tie_word_embeddings,
             num_kv_heads: cfg.num_attention_heads,
-            num_attn_heads: cfg.num_attention_heads,
-            sliding_window: None,
-            k_head_dim: cfg.qk_nope_head_dim + cfg.qk_rope_head_dim,
+            k_head_dim: cfg.q_head_dim(),
             v_head_dim: cfg.v_head_dim,
-            kv_cache_layout: inference_nn::paged_attention::KvCacheLayout::Standard,
-        }))
+            attention: AttentionSizing::Mla {
+                q_lora_rank: Some(cfg.q_lora_rank),
+                q_head_dim: cfg.q_head_dim(),
+                kv_lora_rank: cfg.kv_lora_rank,
+                qk_rope_head_dim: cfg.qk_rope_head_dim,
+                v_head_dim: cfg.v_head_dim,
+                attention_bias: cfg.attention_bias,
+                dsa: Some(cfg.dsa()),
+                dsa_full_layers: cfg.full_indexers(),
+            },
+            windowed: None,
+            layer_extras: cfg.hidden_size * cfg.num_attention_heads * cfg.v_head_dim,
+            moe: Some(MoeSizing {
+                n_routed_experts: cfg.n_routed_experts,
+                moe_intermediate_size: cfg.moe_intermediate_size,
+                first_k_dense_replace: cfg.dense_layers(),
+                moe_layer_freq: None,
+                shared_intermediate: (cfg.n_shared_experts > 0)
+                    .then_some(cfg.moe_intermediate_size * cfg.n_shared_experts),
+                correction_bias: true,
+            }),
+            isq_head,
+        })
     }
 }
+
+family_loader!(Hy4Loader);

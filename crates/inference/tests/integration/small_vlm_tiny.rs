@@ -19,8 +19,13 @@ use inference_models_llama::{
     janus_pro::{JanusProConfig, inputs_processor::JanusProImagePrompt},
     sarashina2_vision::{Sarashina2VisionConfig, inputs_processor::SarashinaImagePrompt},
 };
-use inference_models_other::cohere::{
-    inputs_processor::Cohere2ImagePrompt, vision::Cohere2VisionConfig,
+use inference_models_other::{
+    cohere::{inputs_processor::Cohere2ImagePrompt, vision::Cohere2VisionConfig},
+    hunyuan_vl::{HunyuanVlConfig, inputs_processor::HunyuanImagePrompt},
+    step3p5::{
+        inputs_processor::StepImagePrompt,
+        vision::{Step3VlConfig, Step3p7Config},
+    },
 };
 use inference_models_phi::phi4_vision::{
     Phi4VisionConfig, inputs_processor::Phi4VisionImagePrompt,
@@ -464,4 +469,30 @@ async fn dots_ocr_answers_as_published() -> anyhow::Result<()> {
     let name = "dots_ocr";
     let config = DotsOcrConfig::from_json(&config(name)?)?;
     answers_as_published(name, &DotsOcrImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn step3_vl_answers_as_published() -> anyhow::Result<()> {
+    let name = "step3_vl";
+    let config = Step3VlConfig::from_json(&config(name)?)?.step_vl()?;
+    answers_as_published(name, &StepImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn step3p7_answers_as_published() -> anyhow::Result<()> {
+    let name = "step3p7";
+    let config = Step3p7Config::from_json(&config(name)?)?.step_vl()?;
+    answers_as_published(name, &StepImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn hunyuan_vl_answers_as_published() -> anyhow::Result<()> {
+    let name = "hunyuan_vl";
+    // the engine lifts these out of `rope_parameters` as it loads
+    let mut config: serde_json::Value = serde_json::from_str(&config(name)?)?;
+    let text = &mut config["text_config"];
+    text["rope_scaling"] = text["rope_parameters"].take();
+    text["rope_theta"] = text["rope_scaling"]["rope_theta"].clone();
+    let config = HunyuanVlConfig::read(&config.to_string())?;
+    answers_as_published(name, &HunyuanImagePrompt::new(&config)).await
 }

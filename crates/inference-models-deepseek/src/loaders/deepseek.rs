@@ -40,6 +40,7 @@ fn spec(config: &str, version: DeepSeekVersion) -> Result<FamilyLoaderSpec> {
             dsa_full_layers: Vec::new(),
         },
         windowed: None,
+        layer_extras: 0,
         moe: cfg.n_routed_experts.map(|n_routed_experts| MoeSizing {
             n_routed_experts,
             moe_intermediate_size: cfg.moe_intermediate_size,

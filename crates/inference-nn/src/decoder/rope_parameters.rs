@@ -72,11 +72,6 @@ impl RopeParameters {
                 is_gpt_neox: None,
             }),
             Some(kind @ ("llama3" | "linear")) => {
-                if rotary_dim != shape.head_dim {
-                    inference_tensor::bail!(
-                        "RoPE type `{kind}` over part of a head is not supported"
-                    );
-                }
                 let llama3 = kind == "llama3";
                 if llama3 {
                     params.required(params.low_freq_factor, "low_freq_factor")?;
@@ -86,19 +81,24 @@ impl RopeParameters {
                         "original_max_position_embeddings",
                     )?;
                 }
-                Ok(RopeKind::Llama3 {
-                    theta,
-                    scaling: Some(Llama3RopeConfig {
-                        factor: params.required(params.factor, "factor")?,
-                        low_freq_factor: params.low_freq_factor,
-                        high_freq_factor: params.high_freq_factor,
-                        original_max_position_embeddings: params.original_max_position_embeddings,
-                        rope_type: if llama3 {
-                            Llama3RopeType::Llama3
-                        } else {
-                            Llama3RopeType::Linear
-                        },
-                    }),
+                let scaling = Some(Llama3RopeConfig {
+                    factor: params.required(params.factor, "factor")?,
+                    low_freq_factor: params.low_freq_factor,
+                    high_freq_factor: params.high_freq_factor,
+                    original_max_position_embeddings: params.original_max_position_embeddings,
+                    rope_type: if llama3 {
+                        Llama3RopeType::Llama3
+                    } else {
+                        Llama3RopeType::Linear
+                    },
+                });
+                Ok(match rotary_dim == shape.head_dim {
+                    true => RopeKind::Llama3 { theta, scaling },
+                    false => RopeKind::PartialLlama3 {
+                        theta,
+                        rotary_dim,
+                        scaling,
+                    },
                 })
             }
             Some("yarn") => {

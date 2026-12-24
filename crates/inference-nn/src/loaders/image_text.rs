@@ -29,17 +29,48 @@ pub trait TextLayerShape {
     fn layer_elems(&self, _layer: usize, weight_pack_factor: inference_quant::PackFactor) -> usize {
         self.elems(weight_pack_factor)
     }
+    /// The bytes of one layer, where some of its weights keep a dtype of their own.
+    fn layer_bytes(
+        &self,
+        layer: usize,
+        dtype: DType,
+        weight_pack_factor: inference_quant::PackFactor,
+    ) -> usize {
+        self.layer_elems(layer, weight_pack_factor) * dtype.size_in_bytes()
+    }
+    /// The bytes of what stands beside the stack and its two ends.
+    fn beside_bytes(
+        &self,
+        _dtype: DType,
+        _weight_pack_factor: inference_quant::PackFactor,
+    ) -> usize {
+        0
+    }
     /// The checkpoint's names of the stack's modules.
     fn module_names(&self) -> ModuleNames {
         ModuleNames::HF
     }
     /// The attention's quantizable projections, as alternatives of a regex.
-    fn attention_projections(&self) -> &'static str;
+    fn attention_projections(&self) -> &'static str {
+        "q_proj|k_proj|v_proj|o_proj"
+    }
     /// The feed-forward's quantizable projections, as alternatives of a regex.
     fn mlp_projections(&self) -> &'static str {
         "gate_proj|up_proj|down_proj"
     }
+    /// Every quantizable module of a layer, as regexes of their names within it.
+    fn projections(&self) -> Vec<String> {
+        let names = self.module_names();
+        vec![
+            format!(r"{}\.({})", names.self_attn, self.attention_projections()),
+            format!(r"{}\.({})", names.ffn, self.mlp_projections()),
+        ]
+    }
     fn model_config(&self, num_layers: usize, max_seq_len: usize) -> ModelConfigMetadata;
+    /// `model_config`, with the windows of layers that differ in theirs.
+    fn paged_config(&self, num_layers: usize, max_seq_len: usize) -> Box<dyn ModelConfigLike> {
+        Box::new(self.model_config(num_layers, max_seq_len))
+    }
 }
 
 impl TextLayerShape for DecoderLayerShape {
@@ -49,10 +80,6 @@ impl TextLayerShape for DecoderLayerShape {
 
     fn elems(&self, weight_pack_factor: inference_quant::PackFactor) -> usize {
         self.elems(weight_pack_factor)
-    }
-
-    fn attention_projections(&self) -> &'static str {
-        "q_proj|k_proj|v_proj|o_proj"
     }
 
     fn model_config(&self, num_layers: usize, max_seq_len: usize) -> ModelConfigMetadata {
@@ -225,17 +252,10 @@ impl<T: ImageTextLoader> IsqModelLoader for T {
     fn isq_layer_regexes(&self, config: &str) -> Result<Vec<Regex>> {
         let layout = self.layout(config)?;
         let text = regex::escape(layout.text);
-        let attention = layout.layer.attention_projections();
-        let mlp = layout.layer.mlp_projections();
-        let names = layout.layer.module_names();
-        isq_regexes(&[
-            format!("^{}$", regex::escape(&layout.head())),
-            format!(
-                r"^{text}\.layers\.(\d+)\.{}\.({attention})\.weight$",
-                names.self_attn
-            ),
-            format!(r"^{text}\.layers\.(\d+)\.{}\.({mlp})\.weight$", names.ffn),
-        ])
+        let mut weights = vec![format!("^{}$", regex::escape(&layout.head()))];
+        let modules = layout.layer.projections().into_iter();
+        weights.extend(modules.map(|name| format!(r"^{text}\.layers\.(\d+)\.{name}\.weight$")));
+        isq_regexes(&weights)
     }
 
     fn immediate_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
@@ -277,7 +297,7 @@ impl<T: ImageTextLoader> DeviceMappedModelLoader for T {
             false => rows / head_pack,
         };
         let elems = rows / embed_pack + head + hidden_size + layout.tower_elems;
-        Ok(elems * dtype.size_in_bytes())
+        Ok(elems * dtype.size_in_bytes() + layout.layer.beside_bytes(dtype, weight_pack_factor))
     }
 
     fn layer_sizes_in_bytes(
@@ -288,17 +308,15 @@ impl<T: ImageTextLoader> DeviceMappedModelLoader for T {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let layout = self.layout(config)?;
-        let elems = |layer| layout.layer.layer_elems(layer, weight_pack_factor);
-        let layers = 0..layout.num_layers;
-        Ok(layers.map(|i| elems(i) * dtype.size_in_bytes()).collect())
+        let bytes = |layer| layout.layer.layer_bytes(layer, dtype, weight_pack_factor);
+        Ok((0..layout.num_layers).map(bytes).collect())
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let layout = self.layout(config)?;
-        Ok(Box::new(layout.layer.model_config(
-            layout.num_layers,
-            layout.max_position_embeddings,
-        )))
+        Ok(layout
+            .layer
+            .paged_config(layout.num_layers, layout.max_position_embeddings))
     }
 
     fn non_mapped_sub_models(&self) -> Option<Vec<NonMappedSubModel>> {

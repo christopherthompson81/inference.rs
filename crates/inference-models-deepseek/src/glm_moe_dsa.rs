@@ -148,6 +148,7 @@ impl GlmMoeDsaConfig {
             interleaved_rope: true,
             index_kpool: 0,
             index_kpool_always_select_tail: false,
+            ..DsaConfig::DEEPSEEK
         }
     }
 
@@ -218,6 +219,8 @@ impl GlmMoeDsaConfig {
             tie_word_embeddings: self.tie_word_embeddings,
             embed_scale: None,
             logit_scale: None,
+            streams: None,
+            mtp_names: None,
             hidden_act: self.hidden_act,
             quantization_config: self.effective_quantization_config(),
             moe: self.n_routed_experts.map(|n_routed_experts| MoeSpec {
@@ -233,6 +236,7 @@ impl GlmMoeDsaConfig {
                 router: self.router_config(),
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
                 latent_hidden_size: None,
+                expert_act: None,
             }),
             window: None,
             windowed: None,
@@ -251,6 +255,7 @@ impl GlmMoeDsaConfig {
                 dsa: Some(self.dsa_config()),
                 dsa_full_layers: self.dsa_full_layers(),
                 output_gate: None,
+                sinks: None,
                 rescaled_latents: false,
                 rope_key_norm: false,
                 attention_temperature: None,

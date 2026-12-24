@@ -442,6 +442,18 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_dots3_note,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Hy4,
+        build: build_hy4,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Hy3,
+        build: build_hy3,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Step3p5,
+        build: build_step35,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::ExaoneMoe,
         build: build_exaone_moe,
     },
@@ -2255,6 +2267,130 @@ fn build_cohere2_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
     Ok(JsonValue::Object(config))
 }
 
+fn build_hy3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let count = |key| metadata.required_uniform_usize(key);
+    let expert_size = count("expert_feed_forward_length")?;
+    let shared_size = metadata.optional_usize("expert_shared_feed_forward_length")?;
+    let normalized = metadata.optional_bool("expert_weights_norm")?;
+    let scale: Option<f64> = metadata.optional_f64("expert_weights_scale")?;
+    let mut config = fields.rms_json();
+    for (key, value) in [
+        ("hidden_act", json!("silu")),
+        ("head_dim", json!(fields.head_dim)),
+        ("num_experts", json!(count("expert_count")?)),
+        ("num_experts_per_tok", json!(count("expert_used_count")?)),
+        ("moe_intermediate_size", json!(expert_size)),
+        (
+            "num_shared_experts",
+            json!(shared_size.map_or(1, |size| size / expert_size)),
+        ),
+        ("route_norm", json!(normalized.unwrap_or(true))),
+        ("router_scaling_factor", json!(scale.unwrap_or(1.0))),
+        (
+            "first_k_dense_replace",
+            json!(dense_layer_indices(metadata, fields.num_hidden_layers).len()),
+        ),
+        (
+            "num_nextn_predict_layers",
+            json!(
+                metadata
+                    .optional_usize("nextn_predict_layers")?
+                    .unwrap_or(0)
+            ),
+        ),
+    ] {
+        config.insert(key.into(), value);
+    }
+    Ok(JsonValue::Object(config))
+}
+
+// llama.cpp rotates half of a full-attention head, and keeps the Llama 3 scaling as `rope_freqs`
+fn build_step35(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    const FULL_ROTARY_FACTOR: f32 = 0.5;
+    let blocks = metadata.required_usize("block_count")?;
+    let missing = |key: &str| {
+        NormalConfigSynthesisError::new(format!("Step-3.5 requires `{}`", metadata.key(key)))
+    };
+    let pattern_key = "attention.sliding_window_pattern";
+    let pattern = metadata
+        .sliding_pattern(blocks)?
+        .ok_or_else(|| missing(pattern_key))?;
+    let heads_key = "attention.head_count";
+    let heads = metadata
+        .optional_usize_values(heads_key)?
+        .ok_or_else(|| missing(heads_key))?;
+    let heads_of = |sliding: bool| {
+        let mut heads = (pattern.iter().enumerate())
+            .filter(|(_, kind)| **kind == sliding)
+            .map(|(block, _)| heads[block % heads.len()]);
+        let first = heads.next();
+        match first {
+            Some(first) if heads.any(|other| other != first) => Err(
+                NormalConfigSynthesisError::new("Step-3.5's layers of a type have as many heads"),
+            ),
+            first => Ok(first),
+        }
+    };
+    let (full_heads, sliding_heads) = (heads_of(false)?, heads_of(true)?);
+    let key_values = metadata.required_uniform_nonzero_usize("attention.head_count_kv")?;
+    let head_dim = metadata.required_usize("attention.key_length")?;
+    let theta = metadata.rope_theta(None)?;
+    let sliding_theta: Option<f64> = metadata.optional_f64("rope.freq_base_swa")?;
+    let of_type = |full: f64, sliding: f64| -> Vec<f64> {
+        let values = pattern.iter();
+        values
+            .map(|&kind| if kind { sliding } else { full })
+            .collect()
+    };
+    let limits = |key: &str| metadata.optional_raw_f64_values(&metadata.key(key));
+    let dense = metadata.required_usize("leading_dense_block_count")?;
+    let every = metadata.optional_usize("moe_every_n_layers")?.unwrap_or(1);
+    if every != 1 {
+        return Err(NormalConfigSynthesisError::new(
+            "Step-3.5's layers past the leading dense ones are all MoE",
+        ));
+    }
+    let layers = transformer_block_count(metadata)?;
+    let scale: Option<f64> = metadata.optional_f64("expert_weights_scale")?;
+    let normalized = metadata.optional_bool("expert_weights_norm")?;
+    Ok(json!({
+        "vocab_size": metadata.vocab_size()?,
+        "hidden_size": metadata.required_usize("embedding_length")?,
+        "intermediate_size": metadata.required_uniform_usize("feed_forward_length")?,
+        "num_hidden_layers": layers,
+        "num_attention_heads": full_heads.or(sliding_heads),
+        "num_attention_groups": key_values,
+        "head_dim": head_dim,
+        "attention_other_setting": sliding_heads.map(|heads| json!({
+            "attention_type": "sliding_attention",
+            "num_attention_heads": heads,
+            "num_attention_groups": key_values,
+            "head_dim": head_dim,
+        })),
+        "max_position_embeddings": metadata.required_usize("context_length")?,
+        "rms_norm_eps": metadata.norm_epsilon()?,
+        "zero_centered": true,
+        "sliding_window": metadata.sliding_window()?,
+        "rope_theta": of_type(theta, sliding_theta.unwrap_or(theta)),
+        "partial_rotary_factors": of_type(f64::from(FULL_ROTARY_FACTOR), 1.0),
+        "layer_types": layer_type_names(pattern.iter().copied()),
+        "use_head_wise_attn_gate": metadata.has_tensor_marker("attn_gate"),
+        "moe_layers_enum": (dense..layers).collect::<Vec<_>>(),
+        "moe_num_experts": metadata.required_usize("expert_count")?,
+        "moe_top_k": metadata.required_usize("expert_used_count")?,
+        "moe_intermediate_size": metadata.required_uniform_usize("expert_feed_forward_length")?,
+        "share_expert_dim": metadata.required_usize("expert_shared_feed_forward_length")?,
+        "moe_router_scaling_factor": scale.unwrap_or(1.0),
+        "norm_expert_weight": normalized.unwrap_or(true),
+        "swiglu_limits": limits("swiglu_clamp_exp")?,
+        "swiglu_limits_shared": limits("swiglu_clamp_shexp")?,
+        "num_nextn_predict_layers": blocks - layers,
+        "tie_word_embeddings": metadata.tie_word_embeddings(),
+    }))
+}
+
 // K-EXAONE: EXAONE 4's attention fields under transformers' MoE names; llama.cpp keeps no MTP layer type, which
 // the checkpoints give as full attention
 fn build_exaone_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -2980,6 +3116,74 @@ fn build_dots3_note(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(config)
 }
 
+// which layers select their own keys and which read the selection before them
+fn indexer_types(
+    metadata: &MetadataView<'_>,
+    num_layers: usize,
+) -> SynthesisResult<Option<Vec<&'static str>>> {
+    let key = metadata.key("attention.indexer.types");
+    let items = match metadata.metadata.get(&key) {
+        Some(GgufValue::Array(items)) => items,
+        Some(other) => {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "`{key}` must be an array, got {other:?}"
+            )));
+        }
+        None => return Ok(None),
+    };
+    items
+        .iter()
+        .take(num_layers)
+        .map(|item| {
+            let full = match item {
+                GgufValue::Bool(full) => *full,
+                GgufValue::U32(n) => *n != 0,
+                GgufValue::I32(n) => *n != 0,
+                GgufValue::U8(n) => *n != 0,
+                other => {
+                    return Err(NormalConfigSynthesisError::new(format!(
+                        "unsupported `{key}` array element: {other:?}"
+                    )));
+                }
+            };
+            Ok(if full { "full" } else { "shared" })
+        })
+        .collect::<SynthesisResult<Vec<_>>>()
+        .map(Some)
+}
+
+fn build_hy4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut config = build_deepseek_v32(metadata)?;
+    let layers = transformer_block_count(metadata)?;
+    let dense = metadata
+        .optional_usize("leading_dense_block_count")?
+        .unwrap_or(0);
+    let kinds: Vec<_> = (0..layers)
+        .map(|layer| if layer < dense { "dense" } else { "sparse" })
+        .collect();
+    config["mlp_layer_types"] = json!(kinds);
+    config["indexer_types"] = json!(indexer_types(metadata, layers)?);
+    config["rope_parameters"] = json!({"rope_theta": metadata.rope_theta(None)?});
+    config["gated_mla"] = json!(metadata.has_tensor_marker(".attn_gate."));
+    config["learnable_sink"] = json!(metadata.has_tensor_marker(".attn_sinks."));
+    config["hc_mult"] = json!(metadata.required_usize("hyper_connection.count")?);
+    for (key, name) in [
+        ("hyper_connection.epsilon", "hc_eps"),
+        ("hyper_connection.magnitude", "hc_magnitude"),
+    ] {
+        if let Some(value) = metadata.optional_f64(key)? {
+            config[name] = json!(value);
+        }
+    }
+    let clamps = metadata.optional_raw_f64_values(&metadata.key("swiglu_clamp_exp"))?;
+    config["swiglu_limit"] = json!(
+        clamps
+            .and_then(|clamps| clamps.first().copied())
+            .unwrap_or(0.0)
+    );
+    Ok(config)
+}
+
 fn build_glm_moe_dsa(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let mut config = deepseek_core_json(metadata, true)?;
     let num_layers = transformer_block_count(metadata)?;
@@ -3017,30 +3221,8 @@ fn build_glm_moe_dsa(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
         json!(metadata.required_usize("attention.indexer.top_k")?),
     );
 
-    let indexer_types: Vec<&str> = match metadata
-        .metadata
-        .get(&metadata.key("attention.indexer.types"))
-    {
-        Some(GgufValue::Array(items)) => items
-            .iter()
-            .take(num_layers)
-            .map(|item| match item {
-                GgufValue::Bool(b) => Ok(if *b { "full" } else { "shared" }),
-                GgufValue::U32(n) => Ok(if *n != 0 { "full" } else { "shared" }),
-                GgufValue::I32(n) => Ok(if *n != 0 { "full" } else { "shared" }),
-                GgufValue::U8(n) => Ok(if *n != 0 { "full" } else { "shared" }),
-                other => Err(NormalConfigSynthesisError::new(format!(
-                    "unsupported `{}` array element: {other:?}",
-                    metadata.key("attention.indexer.types")
-                ))),
-            })
-            .collect::<SynthesisResult<Vec<_>>>()?,
-        Some(other) => {
-            return Err(NormalConfigSynthesisError::new(format!(
-                "`{}` must be an array, got {other:?}",
-                metadata.key("attention.indexer.types")
-            )));
-        }
+    let indexer_types = match indexer_types(metadata, num_layers)? {
+        Some(types) => types,
         None => {
             // Match llama.cpp glm-dsa.cpp: pre-5.2 (< 1M ctx) uses full indexers on every layer;
             // GLM-5.2+ (>= 1M ctx) defaults to full on layers 0, 1, 2, 6, 10, ... and shared elsewhere.
@@ -3127,32 +3309,8 @@ fn build_glm5_next(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         Some(ExpertGating::Softmax) => "softmax",
         Some(ExpertGating::Sigmoid) | None => "sigmoid",
     };
-    let indexer_types: Vec<&str> = match metadata
-        .metadata
-        .get(&metadata.key("attention.indexer.types"))
-    {
-        Some(GgufValue::Array(items)) => items
-            .iter()
-            .take(num_layers)
-            .map(|item| match item {
-                GgufValue::Bool(b) => Ok(if *b { "full" } else { "shared" }),
-                GgufValue::U32(n) => Ok(if *n != 0 { "full" } else { "shared" }),
-                GgufValue::I32(n) => Ok(if *n != 0 { "full" } else { "shared" }),
-                GgufValue::U8(n) => Ok(if *n != 0 { "full" } else { "shared" }),
-                other => Err(NormalConfigSynthesisError::new(format!(
-                    "unsupported `{}` array element: {other:?}",
-                    metadata.key("attention.indexer.types")
-                ))),
-            })
-            .collect::<SynthesisResult<Vec<_>>>()?,
-        Some(other) => {
-            return Err(NormalConfigSynthesisError::new(format!(
-                "`{}` must be an array, got {other:?}",
-                metadata.key("attention.indexer.types")
-            )));
-        }
-        None => vec!["full"; num_layers],
-    };
+    let indexer_types =
+        indexer_types(metadata, num_layers)?.unwrap_or_else(|| vec!["full"; num_layers]);
 
     let mut config = JsonMap::new();
     config.insert("vocab_size".into(), json!(metadata.vocab_size()?));
@@ -5835,9 +5993,9 @@ mod tests {
         };
         pub use inference_models_other::{
             afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4,
-            gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe, jais, jais2, k2_horizon, maple, mimo_v2,
-            minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo3, seed_oss, smallthinker,
-            spark2_5, starcoder2, step3p5, t5,
+            gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maple,
+            mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo3, seed_oss,
+            smallthinker, spark2_5, starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -5942,6 +6100,7 @@ mod tests {
                 | NormalLoaderType::GptOss
                 | NormalLoaderType::HunYuanMoEV1
                 | NormalLoaderType::Hy3
+                | NormalLoaderType::Step3p5
                 | NormalLoaderType::Qwen3Next
                 | NormalLoaderType::Qwen3_5Moe
                 | NormalLoaderType::Qwen4Exp
@@ -6219,6 +6378,7 @@ mod tests {
                     | NormalLoaderType::GlmMoeDsa
                     | NormalLoaderType::Glm5Next
                     | NormalLoaderType::Dots3Note
+                    | NormalLoaderType::Hy4
             ) {
                 insert_u32(
                     &mut metadata,
@@ -6244,6 +6404,9 @@ mod tests {
                     .into_iter()
                     .map(str::to_string),
                 );
+            }
+            if matches!(loader, NormalLoaderType::Hy4) {
+                insert_u32(&mut metadata, architecture, "hyper_connection.count", 4);
             }
             if matches!(loader, NormalLoaderType::Dots3Note) {
                 for (key, value) in [
@@ -6397,6 +6560,17 @@ mod tests {
                 architecture,
                 "attention.sliding_window",
                 1_024,
+            );
+        }
+
+        if matches!(loader, NormalLoaderType::Step3p5) {
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 512);
+            let heads = [8, 12, 12, 12];
+            insert_u32_array(&mut metadata, architecture, "attention.head_count", &heads);
+            let pattern = [false, true, true, true].map(GgufValue::Bool);
+            metadata.insert(
+                format!("{}.attention.sliding_window_pattern", architecture.as_str()),
+                GgufValue::Array(pattern.to_vec()),
             );
         }
 
@@ -6628,7 +6802,7 @@ mod tests {
                 assert_deserializes(loader, config, models::mistral4::Mistral4Config::from_json)
             }
             NormalLoaderType::Hy4 => {
-                assert_deserializes(loader, config, models::hy4::Hy4Config::from_json)
+                assert_deserializes(loader, config, models::hy4::Config::from_json)
             }
             NormalLoaderType::BailingMoeV3 => assert_deserializes(
                 loader,
@@ -6731,7 +6905,10 @@ mod tests {
             NormalLoaderType::HunYuanDenseV1 => {
                 assert_deserializes(loader, config, models::hunyuan_v1_dense::Config::from_json)
             }
-            NormalLoaderType::HunYuanMoEV1 | NormalLoaderType::Hy3 => {
+            NormalLoaderType::Hy3 => {
+                assert_deserializes(loader, config, models::hy3::Config::from_json)
+            }
+            NormalLoaderType::HunYuanMoEV1 => {
                 assert_deserializes(loader, config, models::hunyuan_v1_moe::Config::from_json)
             }
             NormalLoaderType::Qwen3Next => {

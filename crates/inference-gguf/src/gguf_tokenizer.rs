@@ -216,15 +216,7 @@ pub fn validate_external_gguf_tokenizer(
         && let Some(bos) = metadata.bos
         && !adds_bos(&tokenizer, bos)
     {
-        let bos_token = metadata.tokens[bos as usize].clone();
-        let template = processors::template::TemplateProcessing::builder()
-            .try_single(format!("{bos_token}:0 $A:0"))
-            .map_err(anyhow::Error::msg)?
-            .try_pair(format!("{bos_token}:0 $A:0 $B:1"))
-            .map_err(anyhow::Error::msg)?
-            .special_tokens(vec![(bos_token, bos)])
-            .build()
-            .map_err(anyhow::Error::msg)?;
+        let template = leading_bos(bos, &metadata.tokens[bos as usize])?;
         let template = processors::PostProcessorWrapper::Template(template);
         let post = match tokenizer.get_post_processor().cloned() {
             Some(existing) => processors::PostProcessorWrapper::Sequence(
@@ -1157,21 +1149,36 @@ fn bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
     Ok((tokenizer, TokenizerKind::Bpe))
 }
 
+const BOS_PIECE: &str = "bos";
+
+/// The post-processor that starts each text with `bos`.
+pub(crate) fn leading_bos(
+    bos: u32,
+    name: &str,
+) -> Result<processors::template::TemplateProcessing> {
+    // a template splits its pieces at `:` and spaces, which token names hold (PLaMo's, and DeepSeek's in a GGUF)
+    let special = processors::template::SpecialToken::new(
+        BOS_PIECE.to_string(),
+        vec![bos],
+        vec![name.to_string()],
+    )
+    .map_err(anyhow::Error::msg)?;
+    processors::template::TemplateProcessing::builder()
+        .try_single(format!("{BOS_PIECE}:0 $A:0"))
+        .map_err(anyhow::Error::msg)?
+        .try_pair(format!("{BOS_PIECE}:0 $A:0 $B:1"))
+        .map_err(anyhow::Error::msg)?
+        .special_tokens(vec![special])
+        .build()
+        .map_err(anyhow::Error::msg)
+}
+
 // `<bos> $A`, as a Llama tokenizer.json has it, when the GGUF asks for its BOS
 fn bos_template(p: &PropsGGUF) -> Result<Option<processors::template::TemplateProcessing>> {
     let Some(bos) = p.bos.filter(|_| p.add_bos) else {
         return Ok(None);
     };
-    let bos_token = p.tokens[bos as usize].to_string();
-    let template = processors::template::TemplateProcessing::builder()
-        .try_single(format!("{bos_token}:0 $A:0"))
-        .map_err(anyhow::Error::msg)?
-        .try_pair(format!("{bos_token}:0 $A:0 $B:1"))
-        .map_err(anyhow::Error::msg)?
-        .special_tokens(vec![(bos_token, bos)])
-        .build()
-        .map_err(anyhow::Error::msg)?;
-    Ok(Some(template))
+    leading_bos(bos, &p.tokens[bos as usize]).map(Some)
 }
 
 fn bpe_vocab_and_merges(p: &PropsGGUF) -> Result<(BpeVocab, BpeMerges)> {
@@ -1254,15 +1261,7 @@ fn gemma4_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
                 "`gemma4` tokenizer enables `tokenizer.ggml.add_bos_token` but has no `tokenizer.ggml.bos_token_id`"
             )
         })?;
-        let bos_token = p.tokens[bos as usize].clone();
-        processors::template::TemplateProcessing::builder()
-            .try_single(format!("{bos_token}:0 $A:0"))
-            .map_err(anyhow::Error::msg)?
-            .try_pair(format!("{bos_token}:0 $A:0 $B:1"))
-            .map_err(anyhow::Error::msg)?
-            .special_tokens(vec![(bos_token, bos)])
-            .build()
-            .map_err(anyhow::Error::msg)?
+        leading_bos(bos, &p.tokens[bos as usize])?
     } else {
         processors::template::TemplateProcessing::builder()
             .try_single("$A:0")
@@ -2192,7 +2191,7 @@ mod tests {
     #[test]
     fn a_bpe_gguf_adds_its_bos_when_it_asks() -> Result<()> {
         let mut props = test_bpe_props(Some("llama3"));
-        props.tokens.push("<s>".to_string());
+        props.tokens.push("<begin of text>".to_string());
         props.bos = Some(4);
         let ids = |props: &PropsGGUF, add_special| -> Result<Vec<u32>> {
             let (tokenizer, _) = bpe_tokenizer(props)?;

@@ -99,6 +99,19 @@ impl<'a> ExpertCheckpoint<'a> {
                     .collect::<Result<Vec<_>>>()?;
                 Tensor::stack(&slabs, 0)
             }
+            ExpertSourceLayout::Stacked => {
+                let (out, inner, shard_dim) = match proj {
+                    ExpertProj::Gate | ExpertProj::Up => {
+                        (cfg.moe_intermediate_size, cfg.hidden_size, 1)
+                    }
+                    ExpertProj::Down => (cfg.hidden_size, cfg.moe_intermediate_size, 2),
+                };
+                self.vb.pp(stacked_name(proj)).get_with_hints(
+                    (num_experts, out, inner),
+                    "weight",
+                    shard(shard_dim, self.rank, self.world_size),
+                )
+            }
         }
     }
 
@@ -106,6 +119,16 @@ impl<'a> ExpertCheckpoint<'a> {
     pub(super) fn stacked_enk(&self) -> Result<(Tensor, Tensor)> {
         let cfg = self.cfg;
         let num_experts = cfg.num_experts;
+        if let ExpertSourceLayout::Stacked = self.layout {
+            let gate_up = Tensor::cat(
+                &[
+                    &self.stacked_proj(ExpertProj::Gate)?,
+                    &self.stacked_proj(ExpertProj::Up)?,
+                ],
+                1,
+            )?;
+            return Ok((gate_up, self.stacked_proj(ExpertProj::Down)?));
+        }
         if let ExpertSourceLayout::Fused { .. } = self.layout {
             // gate_up concatenates gate and up along the inter dim, so a naive shard of that dim
             // would hand whole gate/up halves to different ranks. Shard each half separately.
@@ -332,6 +355,13 @@ pub(super) enum ExpertSourceLayout {
     },
     /// Fused 3D `gate_up_proj`/`down_proj`; `transposed` = conv-A `[E, in, out]` orientation.
     Fused { transposed: bool, inter: usize },
+    /// `{gate,up,down}_proj.weight`, each a `[E, out, in]` stack (Step-3.5).
+    Stacked,
+}
+
+// a stack's name is its canonical key's last part
+fn stacked_name(proj: ExpertProj) -> &'static str {
+    proj.name_in(&super::config::ExpertProjNames::DEFAULT)
 }
 
 impl ExpertSourceLayout {
@@ -348,6 +378,10 @@ impl ExpertSourceLayout {
                     .count();
                 return Some(Self::PerExpert { names, count });
             }
+        }
+
+        if shape_of(&format!("{}.weight", stacked_name(proj))).is_some_and(|dims| dims.len() == 3) {
+            return Some(Self::Stacked);
         }
 
         let gu = shape_of("gate_up_proj")?;
@@ -415,6 +449,11 @@ impl ExpertSourceLayout {
                     ExpertProj::Down => Ok(t),
                 }
             }
+            Self::Stacked => source.load(
+                &format!("{prefix}.{}.weight", stacked_name(proj)),
+                &inference_tensor::Device::Cpu,
+                None,
+            ),
         }
     }
 
@@ -477,6 +516,7 @@ impl ExpertSourceLayout {
                     ExpertProj::Down => Ok(Some(bias)),
                 }
             }
+            Self::Stacked => Ok(None),
         }
     }
 }
@@ -813,6 +853,31 @@ mod tests {
                 &gate_up.narrow(1, INTER, INTER)?,
             );
             assert_close(&ckpt.stacked_proj(ExpertProj::Down)?, &down);
+        }
+
+        // each projection's stack apart
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("model.safetensors");
+        let (gate, up) = (
+            gate_up.narrow(1, 0, INTER)?.contiguous()?,
+            gate_up.narrow(1, INTER, INTER)?.contiguous()?,
+        );
+        let stacks = [("gate_proj", &gate), ("up_proj", &up), ("down_proj", &down)];
+        write_st(
+            &file,
+            stacks
+                .map(|(name, stack)| (format!("moe.{name}.weight"), stack.clone()))
+                .to_vec(),
+        );
+        let ckpt = ExpertCheckpoint::new(&cfg, loader_vb(&file).pp("moe"), &comm)?;
+        let (gu, dn) = ckpt.stacked_enk()?;
+        assert_close(&gu, &gate_up);
+        assert_close(&dn, &down);
+        let (source, shapes) = open_source(&file);
+        for (name, stack) in stacks {
+            let rebuilt = rebuild_expert_projection(&source, &shapes, &format!("moe.{name}"))?
+                .expect("expert projection");
+            assert_close(&rebuilt.weight, stack);
         }
 
         // per-expert, both naming families

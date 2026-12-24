@@ -21,7 +21,6 @@ use crate::{
         block_hash::MultimodalAttentionPolicy,
         encoder_cache::{CacheModality, EncoderCacheBatchLookup, EncoderCacheManager},
     },
-    speculative::SpeculativeTargetMixin,
     utils::unvarbuilder::UnVarBuilder,
     vision::{mrope::text_decode_position_ids_from_context, token_experts::TokenExperts},
 };
@@ -49,6 +48,7 @@ pub struct ImageTextModel<A = AttentionBlock, F = Ffn> {
     text: CausalLm<A, F>,
     encoder_cache: Mutex<EncoderCacheManager>,
     position_planes: usize,
+    count_every_plane: bool,
     image_attention: MultimodalAttentionPolicy,
     token_experts: bool,
 }
@@ -61,6 +61,7 @@ impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
             text,
             encoder_cache: Mutex::new(EncoderCacheManager::new(ENCODER_CACHE_IMAGES)),
             position_planes: 0,
+            count_every_plane: false,
             image_attention: MultimodalAttentionPolicy::Causal,
             token_experts: false,
         }
@@ -70,6 +71,12 @@ impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
     pub fn with_position_planes(mut self, planes: usize) -> Self {
         self.position_planes = planes;
         self
+    }
+
+    /// The same, with every plane a count outside images.
+    pub fn with_counted_position_planes(mut self, planes: usize) -> Self {
+        self.count_every_plane = true;
+        self.with_position_planes(planes)
     }
 
     /// An image's tokens attend to one another both ways.
@@ -103,6 +110,9 @@ impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
             },
         };
         let count = count.to_dtype(DType::U32)?.unsqueeze(0)?;
+        if self.count_every_plane {
+            return count.repeat((self.position_planes, 1, 1));
+        }
         let rest = Tensor::zeros(
             (self.position_planes - 1, batch, tokens),
             DType::U32,
@@ -229,7 +239,9 @@ impl<A: LayerAttention, F: LayerFfn> IsqModel for ImageTextModel<A, F> {
 }
 
 impl<A: LayerAttention, F: LayerFfn> AnyMoeBaseModelMixin for ImageTextModel<A, F> {}
-impl<A: LayerAttention, F: LayerFfn> SpeculativeTargetMixin for ImageTextModel<A, F> {}
+crate::delegate_speculative_target!(
+    @generic [A: LayerAttention, F: LayerFfn] ImageTextModel<A, F>, text: CausalLm<A, F>
+);
 impl<A: LayerAttention, F: LayerFfn> BlockDiffusionMixin for ImageTextModel<A, F> {}
 
 impl<A: LayerAttention, F: LayerFfn> MultimodalModel for ImageTextModel<A, F> {

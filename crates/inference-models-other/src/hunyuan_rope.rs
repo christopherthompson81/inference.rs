@@ -17,7 +17,7 @@ pub struct RopeScalingConfig {
     pub mscale: Option<f64>,
     #[serde(default)]
     pub mscale_all_dim: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "mrope_section")]
     pub xdrope_section: Option<Vec<usize>>,
     #[serde(rename = "type", alias = "rope_type")]
     pub rope_type: String,

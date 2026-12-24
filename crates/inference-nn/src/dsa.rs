@@ -12,7 +12,6 @@ use inference_tensor::{D, DType, Device, IndexOp, Module, Result, Tensor, nn::La
 use crate::{
     layers::{DeepSeekV2RotaryEmbedding, layer_norm},
     mla::{MlaKvBProjection, MlaWeights},
-    ops::SplitOp,
     paged_attention::{
         _PAD_SLOT_ID, AuxiliaryPagedLayers, PagedAttention, PagedAttentionInputMetadata,
     },
@@ -25,7 +24,7 @@ const DSA_QUERY_SLICE: usize = 128;
 const DSA_ATTN_SLICE: usize = 64;
 
 /// Hyperparameters of a DSA lightning indexer layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DsaConfig {
     pub index_n_heads: usize,
     pub index_head_dim: usize,
@@ -37,9 +36,25 @@ pub struct DsaConfig {
     pub index_kpool: usize,
     /// When pooling, always append the incomplete trailing pool as raw tokens.
     pub index_kpool_always_select_tail: bool,
+    pub norm_eps: f64,
+    /// The rotated dims are a head's last (Hy4), not its first.
+    pub rope_last: bool,
 }
 
 impl DsaConfig {
+    /// What DeepSeek-V3.2 and its followers share.
+    pub const DEEPSEEK: Self = Self {
+        index_n_heads: 0,
+        index_head_dim: 0,
+        index_topk: 0,
+        qk_rope_head_dim: 0,
+        interleaved_rope: false,
+        index_kpool: 0,
+        index_kpool_always_select_tail: false,
+        norm_eps: INDEXER_LAYER_NORM_EPS,
+        rope_last: false,
+    };
+
     pub fn uses_kpool(&self) -> bool {
         self.index_kpool > 1
     }
@@ -237,11 +252,7 @@ impl DsaIndexer {
             false,
             vb.pp("wk"),
         )?;
-        let k_norm = layer_norm(
-            cfg.index_head_dim,
-            INDEXER_LAYER_NORM_EPS,
-            vb_norms.pp("k_norm"),
-        )?;
+        let k_norm = layer_norm(cfg.index_head_dim, cfg.norm_eps, vb_norms.pp("k_norm"))?;
         let weights_proj = ReplicatedLayer::new(
             hidden_size,
             cfg.index_n_heads,
@@ -352,13 +363,22 @@ impl DsaIndexer {
                 Ok((q_rot.transpose(1, 2)?, k_rot.transpose(1, 2)?))
             };
             if rope_dim < head_dim {
-                let q_parts = q.split(&[rope_dim, head_dim - rope_dim], D::Minus1)?;
-                let k_parts = k.split(&[rope_dim, head_dim - rope_dim], D::Minus1)?;
-                let (q_rot, k_rot) = apply_rope(&q_parts[0], &k_parts[0])?;
-                (
-                    Tensor::cat(&[&q_rot, &q_parts[1]], D::Minus1)?,
-                    Tensor::cat(&[&k_rot, &k_parts[1]], D::Minus1)?,
-                )
+                let still = head_dim - rope_dim;
+                let (rot_at, still_at) = match self.cfg.rope_last {
+                    true => (still, 0),
+                    false => (0, rope_dim),
+                };
+                let part = |xs: &Tensor, at, len| xs.narrow(D::Minus1, at, len);
+                let (q_rot, k_rot) =
+                    apply_rope(&part(&q, rot_at, rope_dim)?, &part(&k, rot_at, rope_dim)?)?;
+                let joined = |rot: &Tensor, xs: &Tensor| {
+                    let still = part(xs, still_at, still)?;
+                    match self.cfg.rope_last {
+                        true => Tensor::cat(&[&still, rot], D::Minus1),
+                        false => Tensor::cat(&[rot, &still], D::Minus1),
+                    }
+                };
+                (joined(&q_rot, &q)?, joined(&k_rot, &k)?)
             } else {
                 apply_rope(&q, &k)?
             }
@@ -426,7 +446,11 @@ impl DsaIndexer {
     ) -> Result<(Tensor, Option<Tensor>)> {
         let (bs, all_heads, total_len, head_dim) = cached.dims4()?;
         let riders = self.rider_heads(head_dim);
-        let k = cached.narrow(1, 0, all_heads - riders)?;
+        let mut k = cached.narrow(1, 0, all_heads - riders)?;
+        if bs > 1 {
+            // a matmul strides over batch and heads as one dim
+            k = k.contiguous()?;
+        }
         if total_len <= self.cfg.sparse_threshold() {
             return Ok((k, None));
         }
@@ -909,6 +933,7 @@ impl DsaIndexer {
             qk_nope_head_dim,
             v_head_dim,
             softmax_scale,
+            None,
         )
     }
 
@@ -940,6 +965,7 @@ impl DsaIndexer {
             batch,
             v_head_dim,
             softmax_scale,
+            None,
         )
     }
 }
@@ -962,6 +988,7 @@ pub fn sparse_mla_paged_attend(
     qk_nope_head_dim: usize,
     v_head_dim: usize,
     softmax_scale: f32,
+    sinks: Option<&Tensor>,
 ) -> Result<Tensor> {
     let (bs, num_heads, seq_len, _) = q_nope.dims4()?;
     let kv_lora_rank = ckv.dim(2)?;
@@ -1075,6 +1102,7 @@ pub fn sparse_mla_paged_attend(
             cells_t.as_ref(),
             cached_len,
             softmax_scale,
+            sinks,
         )?;
         let out_latent = pad_seq_output(out_latent, seq_len)?;
         seq_outputs.push(project_v(&out_latent.unsqueeze(0)?)?);
@@ -1100,6 +1128,7 @@ pub fn sparse_standard_paged_attend(
     batch: &DsaPagedBatch,
     v_head_dim: usize,
     softmax_scale: f32,
+    sinks: Option<&Tensor>,
 ) -> Result<Tensor> {
     let (bs, num_heads, seq_len, _) = q.dims4()?;
     let dtype = q.dtype();
@@ -1151,6 +1180,7 @@ pub fn sparse_standard_paged_attend(
             &topk_b,
             cached_len,
             softmax_scale,
+            sinks,
         )?;
         let out_b = pad_seq_output(out_b, seq_len)?;
         seq_outputs.push(out_b.unsqueeze(0)?);
@@ -1204,6 +1234,7 @@ fn build_sparse_causal_mask(
     mask.to_dtype(dtype)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sparse_mla_attend_seq(
     q_b: &Tensor,             // [H, cur_len, kv_lora_rank + kpe_dim]
     ckv_src: &Tensor,         // [N, kv_lora_rank]
@@ -1212,6 +1243,7 @@ fn sparse_mla_attend_seq(
     cells_t: Option<&Tensor>, // [total_len] U32 logical -> physical cell (None when cached_len == 0)
     offset: usize,
     softmax_scale: f32,
+    sinks: Option<&Tensor>,
 ) -> Result<Tensor> {
     let (num_heads, cur_len, q_dim) = q_b.dims3()?;
     let k = topk_b.dim(1)?;
@@ -1253,7 +1285,7 @@ fn sparse_mla_attend_seq(
 
         let scores = (q_slice.broadcast_matmul(&sel_k.transpose(2, 3)?)? * softmax_scale as f64)?; // [m, H, 1, K]
         let scores = apply_selected_causal_mask(&scores, &topk_slice, offset + r0)?;
-        let probs = inference_tensor::nn::ops::softmax_last_dim(&scores)?;
+        let probs = selected_probs(&scores, sinks)?;
         let sel_v = sel_ckv.to_dtype(DType::F32)?.unsqueeze(1)?; // [m, 1, K, kv_lora_rank]
         let out_slice = probs
             .broadcast_matmul(&sel_v)?
@@ -1279,6 +1311,7 @@ fn sparse_standard_attend_seq(
     topk_b: &Tensor,    // [cur_len, K] U32
     offset: usize,
     softmax_scale: f32,
+    sinks: Option<&Tensor>,
 ) -> Result<Tensor> {
     let (num_heads, cur_len, q_dim) = q_b.dims3()?;
     let k = topk_b.dim(1)?;
@@ -1317,7 +1350,7 @@ fn sparse_standard_attend_seq(
 
         let scores = (q_slice.matmul(&sel_k.transpose(2, 3)?)? * softmax_scale as f64)?;
         let scores = apply_selected_causal_mask(&scores, &topk_slice, offset + r0)?;
-        let probs = inference_tensor::nn::ops::softmax_last_dim(&scores)?;
+        let probs = selected_probs(&scores, sinks)?;
         let out_slice = probs
             .matmul(&sel_v)?
             .squeeze(2)?
@@ -1332,6 +1365,20 @@ fn sparse_standard_attend_seq(
     } else {
         Tensor::cat(&out_slices, 1)
     }
+}
+
+// the softmax over the selected keys and, with sinks (`[heads]` logits), over a key of no value a head
+fn selected_probs(scores: &Tensor, sinks: Option<&Tensor>) -> Result<Tensor> {
+    let Some(sinks) = sinks else {
+        return inference_tensor::nn::ops::softmax_last_dim(scores);
+    };
+    let (rows, heads, queries, keys) = scores.dims4()?;
+    let sinks = sinks
+        .to_dtype(scores.dtype())?
+        .reshape((1, heads, 1, 1))?
+        .broadcast_as((rows, heads, queries, 1))?;
+    let scores = Tensor::cat(&[scores, &sinks], D::Minus1)?.contiguous()?;
+    inference_tensor::nn::ops::softmax_last_dim(&scores)?.narrow(D::Minus1, 0, keys)
 }
 
 fn apply_selected_causal_mask(
@@ -1529,6 +1576,7 @@ mod tests {
             interleaved_rope: false,
             index_kpool: 0,
             index_kpool_always_select_tail: false,
+            ..DsaConfig::DEEPSEEK
         };
         let indexer = make_test_indexer(cfg)?;
         let dev = Device::Cpu;
@@ -1588,6 +1636,7 @@ mod tests {
             interleaved_rope: false,
             index_kpool: 0,
             index_kpool_always_select_tail: false,
+            ..DsaConfig::DEEPSEEK
         };
         let indexer = make_test_indexer(cfg)?;
         let dev = Device::Cpu;

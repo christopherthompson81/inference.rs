@@ -8,17 +8,18 @@ use inference_tensor::DType;
 use regex::Regex;
 
 use super::{
-    AutoDeviceMapQuantization, DecoderLayerShape, MlpShape, isq_regexes,
+    AutoDeviceMapQuantization, DecoderLayerShape, MlpShape, TextLayerShape, isq_regexes,
     language_model_pack_factors, moe_prompt_activation_bytes_per_token,
 };
 use crate::{
-    decoder::{DecoderSpec, MlpKind, MoeSpec},
+    decoder::{DecoderSpec, EXPERTS, MlpKind, ModuleNames, MoeSpec, MtpPlace},
     moe::ExpertProjNames,
-    paged_attention::{ModelConfigMetadata, WindowedModelConfig},
+    paged_attention::{ModelConfigLike, ModelConfigMetadata, WindowedModelConfig},
 };
 
 const O_PROJ: &str = "o_proj";
 const LM_HEAD: &str = "lm_head";
+const MTP_NORMS: usize = 3;
 
 /// Implements the loader traits of `$loader` through `$config`'s `from_json` and `decoder_spec`.
 #[macro_export]
@@ -146,30 +147,31 @@ pub fn spec_promoted_isq(spec: &DecoderSpec) -> Result<Vec<Regex>> {
     ])
 }
 
-fn expert_patterns(spec: &DecoderSpec) -> Vec<String> {
+fn expert_dir(moe: &MoeSpec, name: &str) -> String {
+    match moe.name {
+        // the experts are the layer's own modules
+        "" => regex::escape(name),
+        ffn => regex::escape(&format!("{ffn}.{name}")),
+    }
+}
+
+// the routed experts of a layer, by their names within it
+fn experts_within(spec: &DecoderSpec) -> Vec<String> {
     let Some(moe) = &spec.moe else {
         return Vec::new();
     };
-    let (ffn, names) = (moe.name, any_of(moe.expert_names));
-    std::iter::once("experts")
+    let names = any_of(moe.expert_names);
+    std::iter::once(spec.experts_name.unwrap_or(EXPERTS))
         .chain(spec.group_experts.map(|group| group.name))
-        .flat_map(|experts| {
-            [
-                format!(r"layers\.(\d+)\.{ffn}\.{experts}\.(\d+)\.({names})\.(weight|bias)$"),
-                format!(
-                    r"layers\.(\d+)\.{ffn}\.{experts}\.(gate_up_proj|gate_proj|up_proj|down_proj)(\.weight)?$"
-                ),
-            ]
+        .map(|experts| {
+            let dir = expert_dir(moe, experts);
+            format!(r"{dir}\.(?:\d+\.({names})|gate_up_proj|gate_proj|up_proj|down_proj)")
         })
         .collect()
 }
 
-/// The expert stacks alone, for a MoE-experts-only ISQ.
-pub fn spec_expert_isq(spec: &DecoderSpec) -> Result<Vec<Regex>> {
-    isq_regexes(&expert_patterns(spec))
-}
-
-pub fn spec_layer_isq(spec: &DecoderSpec) -> Result<Vec<Regex>> {
+// every other quantizable module of a layer, an MTP head's own included
+fn modules_within(spec: &DecoderSpec) -> Vec<String> {
     let names = spec.module_names;
     let mut attention = match spec.fused_qkv {
         true => vec![names.qkv_proj],
@@ -177,39 +179,55 @@ pub fn spec_layer_isq(spec: &DecoderSpec) -> Result<Vec<Regex>> {
     };
     attention.push(spec.o_proj_name.unwrap_or(O_PROJ));
     attention.extend(spec.output_gate.map(|gate| gate.proj));
-    let mut patterns = vec![
-        format!(r"{LM_HEAD}\.(weight|bias)$"),
-        format!(
-            r"layers\.(\d+)\.{}\.({})\.(weight|bias)$",
-            names.self_attn,
-            attention.join("|")
-        ),
-        format!(
-            r"layers\.(\d+)\.{}\.({})\.(weight|bias)$",
-            names.ffn,
-            any_of(names.mlp)
-        ),
+    let mut modules = vec![
+        format!(r"{}\.({})", names.self_attn, attention.join("|")),
+        format!(r"{}\.({})", names.ffn, any_of(names.mlp)),
     ];
     if spec.value_experts.is_some() {
-        patterns.push(format!(
-            r"layers\.(\d+)\.{}\.v_experts(\.\d+)?\.weight$",
-            names.self_attn
-        ));
+        modules.push(format!(r"{}\.v_experts(\.\d+)?", names.self_attn));
     }
-    if let Some((moe, shared)) = spec
-        .moe
-        .as_ref()
-        .and_then(|moe| Some((moe, moe.shared_expert?)))
+    if let Some(moe) = &spec.moe
+        && let Some(shared) = moe.shared_expert
     {
-        patterns.push(format!(
-            r"layers\.(\d+)\.{}\.{}\.({})\.(weight|bias)$",
-            moe.name,
-            shared.name,
+        modules.push(format!(
+            r"{}\.({})",
+            expert_dir(moe, shared.name),
             any_of(ExpertProjNames::DEFAULT)
         ));
     }
-    patterns.extend(expert_patterns(spec));
+    if let Some(mtp) = &spec.mtp
+        && let MtpPlace::LayersAfterStack | MtpPlace::Numbered(_) = mtp.place
+    {
+        modules.extend(
+            mtp.lm_head
+                .into_iter()
+                .chain([mtp.projection])
+                .map(regex::escape),
+        );
+    }
+    modules
+}
+
+/// The expert stacks alone, for a MoE-experts-only ISQ.
+pub fn spec_expert_isq(spec: &DecoderSpec) -> Result<Vec<Regex>> {
+    // a stack of experts may be a tensor without `.weight`
+    let within = experts_within(spec).into_iter();
+    let patterns: Vec<_> = within
+        .map(|name| format!(r"layers\.(\d+)\.{name}(\.(weight|bias))?$"))
+        .collect();
     isq_regexes(&patterns)
+}
+
+pub fn spec_layer_isq(spec: &DecoderSpec) -> Result<Vec<Regex>> {
+    let mut patterns = vec![format!(r"{LM_HEAD}\.(weight|bias)$")];
+    let within = modules_within(spec).into_iter();
+    patterns.extend(within.map(|name| format!(r"layers\.(\d+)\.{name}\.(weight|bias)$")));
+    if let Some(mtp) = spec.mtp.filter(|mtp| mtp.place == MtpPlace::Root) {
+        patterns.push(format!(r"^{}\.weight$", regex::escape(mtp.projection)));
+    }
+    let mut regexes = isq_regexes(&patterns)?;
+    regexes.extend(spec_expert_isq(spec)?);
+    Ok(regexes)
 }
 
 pub fn spec_non_mapped_bytes(
@@ -229,17 +247,27 @@ pub fn spec_non_mapped_bytes(
     )?;
     let rows = spec.hidden_size * spec.vocab_size;
     let head = if tied { 0 } else { rows / head_pack };
-    Ok((rows / embed_pack + head + spec.hidden_size) * dtype.size_in_bytes())
+    let ends = (rows / embed_pack + head + spec.hidden_size) * dtype.size_in_bytes();
+    Ok(ends + mtp_bytes(spec, dtype, pack))
 }
 
-fn is_moe(spec: &DecoderSpec, layer: usize) -> Option<&MoeSpec> {
-    spec.moe
-        .as_ref()
-        .filter(|moe| !moe.dense_layers.contains(&layer))
+fn mtp_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> usize {
+    let Some(mtp) = &spec.mtp else {
+        return 0;
+    };
+    let hidden = spec.hidden_size;
+    let heads = match spec.local_heads {
+        Some(heads) if mtp.sliding => heads,
+        _ => spec.num_heads,
+    };
+    let moe = spec.moe.as_ref().filter(|_| !mtp.dense_block);
+    let head = mtp.lm_head.map_or(0, |_| hidden * spec.vocab_size / pack);
+    let around = 2 * hidden * hidden / pack + MTP_NORMS * hidden + head;
+    mtp.heads * (block_bytes(spec, heads, moe, dtype, pack) + around * dtype.size_in_bytes())
 }
 
-fn layer_shape(spec: &DecoderSpec, layer: usize) -> DecoderLayerShape {
-    let intermediate_size = match is_moe(spec, layer) {
+fn block_shape(spec: &DecoderSpec, heads: usize, moe: Option<&MoeSpec>) -> DecoderLayerShape {
+    let intermediate_size = match moe {
         Some(moe) => {
             moe.num_experts * moe.intermediate_size
                 + moe
@@ -251,10 +279,7 @@ fn layer_shape(spec: &DecoderSpec, layer: usize) -> DecoderLayerShape {
     let names = spec.norm_names;
     DecoderLayerShape {
         hidden_size: spec.hidden_size,
-        num_attention_heads: match spec.local_heads {
-            Some(heads) if spec.layer_windows[layer].is_some() => heads,
-            _ => spec.num_heads,
-        },
+        num_attention_heads: heads,
         num_key_value_heads: spec.num_kv_heads,
         head_dim: spec.head_dim,
         qkv_bias: spec.qkv_bias,
@@ -274,35 +299,50 @@ fn layer_shape(spec: &DecoderSpec, layer: usize) -> DecoderLayerShape {
     }
 }
 
-pub fn spec_layer_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> Vec<usize> {
+fn block_bytes(
+    spec: &DecoderSpec,
+    heads: usize,
+    moe: Option<&MoeSpec>,
+    dtype: DType,
+    pack: PackFactor,
+) -> usize {
     let hidden = spec.hidden_size;
+    let mut elems = block_shape(spec, heads, moe).elems(pack);
+    let mut f32_elems = 0;
+    if let Some(gate) = spec.output_gate {
+        let width = match gate.per_head {
+            true => heads,
+            false => heads * spec.head_dim,
+        };
+        elems += hidden * width / pack + gate.bias.map_or(0, |_| heads);
+    }
+    if let Some(moe) = moe {
+        f32_elems += moe.num_experts * (hidden + usize::from(moe.routing.is_biased()));
+        if let Some(group) = spec.group_experts {
+            let experts = moe.num_experts / group.group;
+            elems += 3 * experts * hidden * group.intermediate_size / pack;
+        }
+        if let Some(values) = spec.value_experts {
+            // one projection of them is in the shape already
+            let kv = spec.num_kv_heads * spec.head_dim;
+            elems += values.num_experts.saturating_sub(1) * hidden * kv / pack;
+            f32_elems += values.num_experts * (hidden + 1);
+        }
+    }
+    elems * dtype.size_in_bytes() + f32_elems * DType::F32.size_in_bytes()
+}
+
+fn layer_bytes(spec: &DecoderSpec, layer: usize, dtype: DType, pack: PackFactor) -> usize {
+    let moe = spec
+        .moe
+        .as_ref()
+        .filter(|moe| !moe.dense_layers.contains(&layer));
+    block_bytes(spec, spec.heads(layer), moe, dtype, pack)
+}
+
+pub fn spec_layer_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> Vec<usize> {
     (0..spec.num_layers())
-        .map(|layer| {
-            let shape = layer_shape(spec, layer);
-            let mut elems = shape.elems(pack);
-            let mut f32_elems = 0;
-            if let Some(gate) = spec.output_gate {
-                let width = match gate.per_head {
-                    true => shape.num_attention_heads,
-                    false => shape.num_attention_heads * shape.head_dim,
-                };
-                elems += hidden * width / pack;
-            }
-            if let Some(moe) = is_moe(spec, layer) {
-                f32_elems += moe.num_experts * (hidden + 1);
-                if let Some(group) = spec.group_experts {
-                    let experts = moe.num_experts / group.group;
-                    elems += 3 * experts * hidden * group.intermediate_size / pack;
-                }
-                if let Some(values) = spec.value_experts {
-                    // one projection of them is in the shape already
-                    let kv = spec.num_kv_heads * spec.head_dim;
-                    elems += values.num_experts.saturating_sub(1) * hidden * kv / pack;
-                    f32_elems += values.num_experts * (hidden + 1);
-                }
-            }
-            elems * dtype.size_in_bytes() + f32_elems * DType::F32.size_in_bytes()
-        })
+        .map(|layer| layer_bytes(spec, layer, dtype, pack))
         .collect()
 }
 
@@ -316,13 +356,10 @@ pub fn spec_prompt_bytes_per_token(spec: &DecoderSpec) -> Option<usize> {
     ))
 }
 
+/// The paged K/V metadata: the stack's layers for each of its passes, then one for each MTP head.
 pub fn spec_model_config(spec: &DecoderSpec) -> WindowedModelConfig {
-    let shape = DecoderLayerShape {
-        num_attention_heads: spec.num_heads,
-        ..layer_shape(spec, 0)
-    };
-    let mut config = shape.windowed_model_config(
-        spec.num_layers(),
+    let mut config = block_shape(spec, spec.num_heads, None).windowed_model_config(
+        spec.num_layers() * spec.loops.count + spec.mtp.map_or(0, |mtp| mtp.heads),
         spec.max_position_embeddings,
         spec.layer_windows.clone(),
     );
@@ -331,4 +368,41 @@ pub fn spec_model_config(spec: &DecoderSpec) -> WindowedModelConfig {
         ..config.base.clone()
     });
     config
+}
+
+/// The text stack of an image model.
+impl TextLayerShape for DecoderSpec {
+    fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    fn elems(&self, pack: PackFactor) -> usize {
+        layer_bytes(self, 0, DType::U8, pack)
+    }
+
+    fn layer_bytes(&self, layer: usize, dtype: DType, pack: PackFactor) -> usize {
+        layer_bytes(self, layer, dtype, pack)
+    }
+
+    fn beside_bytes(&self, dtype: DType, pack: PackFactor) -> usize {
+        mtp_bytes(self, dtype, pack)
+    }
+
+    fn module_names(&self) -> ModuleNames {
+        self.module_names
+    }
+
+    fn projections(&self) -> Vec<String> {
+        let mut modules = modules_within(self);
+        modules.extend(experts_within(self));
+        modules
+    }
+
+    fn model_config(&self, _num_layers: usize, _max_seq_len: usize) -> ModelConfigMetadata {
+        spec_model_config(self).base
+    }
+
+    fn paged_config(&self, _num_layers: usize, _max_seq_len: usize) -> Box<dyn ModelConfigLike> {
+        Box::new(spec_model_config(self))
+    }
 }

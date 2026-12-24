@@ -154,12 +154,8 @@ pub struct Config {
     pub moe_router_enable_expert_bias: bool,
     #[serde(default = "moe_router_use_sigmoid_default")]
     pub moe_router_use_sigmoid: bool,
-    #[serde(default = "norm_topk_prob_default", alias = "route_norm")]
+    #[serde(default = "norm_topk_prob_default")]
     pub norm_topk_prob: bool,
-    #[serde(default)]
-    pub enable_lm_head_fp32: bool,
-    #[serde(default, alias = "num_mtp_layers")]
-    pub num_nextn_predict_layers: usize,
 
     #[serde(default = "use_cla_default")]
     pub use_cla: bool,
@@ -198,18 +194,6 @@ impl Config {
 
     pub fn uses_moe(&self) -> bool {
         DecoderMlpKind::for_num_experts(self.num_experts) == DecoderMlpKind::Moe
-    }
-
-    pub fn is_moe_layer(&self, layer_idx: usize) -> bool {
-        self.uses_moe() && layer_idx >= self.moe_layer_num_skipped
-    }
-
-    fn mlp_kind_for_layer(&self, layer_idx: usize) -> DecoderMlpKind {
-        if self.is_moe_layer(layer_idx) {
-            DecoderMlpKind::Moe
-        } else {
-            DecoderMlpKind::Dense
-        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -738,7 +722,7 @@ impl DecoderLayer {
             comm,
         )?;
         let mlp_vb = mapper.set_device(layer_idx, vb.pp("mlp"), loading_isq);
-        let mlp = match cfg.mlp_kind_for_layer(layer_idx) {
+        let mlp = match DecoderMlpKind::for_num_experts(cfg.num_experts) {
             DecoderMlpKind::Moe => MoeOrMlp::Moe(MoeBlock::new(
                 cfg.hidden_size,
                 cfg.num_experts,
@@ -824,73 +808,11 @@ impl DecoderLayer {
     }
 }
 
-pub struct Hy3MtpLayer {
-    enorm: RmsNorm,
-    hnorm: RmsNorm,
-    eh_proj: Arc<dyn QuantMethod>,
-    layer: DecoderLayer,
-    kv_cache: std::sync::Mutex<KvCache>,
-}
-
-impl Hy3MtpLayer {
-    fn new(
-        rotary_emb: Arc<RotaryEmbedding>,
-        cfg: &Config,
-        vb: ShardedVarBuilder,
-        mapper: &(dyn DeviceMapper + Send + Sync),
-        layer_idx: usize,
-        loading_isq: bool,
-        comm: &Arc<inference_quant::Comm>,
-    ) -> Result<Self> {
-        let enorm = RmsNorm::new(
-            cfg.hidden_size,
-            cfg.rms_norm_eps,
-            mapper.set_nm_device(vb.pp("enorm"), false),
-        )?;
-        let hnorm = RmsNorm::new(
-            cfg.hidden_size,
-            cfg.rms_norm_eps,
-            mapper.set_nm_device(vb.pp("hnorm"), false),
-        )?;
-        let eh_proj = ReplicatedLayer::new(
-            cfg.hidden_size * 2,
-            cfg.hidden_size,
-            &cfg.quantization_config,
-            false,
-            mapper.set_nm_device(vb.pp("eh_proj"), loading_isq),
-        )?;
-        let layer = DecoderLayer::new(
-            rotary_emb,
-            cfg,
-            vb,
-            mapper,
-            layer_idx,
-            loading_isq,
-            None,
-            comm,
-        )?;
-        let kv_cache = std::sync::Mutex::new(KvCache::new_normal(
-            2,
-            cfg.max_position_embeddings,
-            cfg.max_position_embeddings,
-        ));
-        Ok(Self {
-            enorm,
-            hnorm,
-            eh_proj,
-            layer,
-            kv_cache,
-        })
-    }
-}
-
 pub struct Model {
     embed_tokens: Arc<dyn QuantMethod>,
     layers: Vec<DecoderLayer>,
     norm: RmsNorm,
     lm_head: Arc<dyn QuantMethod>,
-    lm_head_fp32: bool,
-    mtp: Option<Hy3MtpLayer>,
     dtype: DType,
     device: Device,
     cache: EitherCache,
@@ -942,6 +864,9 @@ impl Model {
         }
         if cfg.add_classification_head {
             inference_tensor::bail!("HunYuanMoEV1 classification head is not implemented")
+        }
+        if cfg.moe_layer_num_skipped != 0 {
+            inference_tensor::bail!("HunYuanMoEV1 skipped MoE layers are not implemented")
         }
         let rope_theta = cfg.effective_rope_theta()? as f32;
         if let Some(quant_cfg) = &cfg.quantization_config {
@@ -1019,55 +944,21 @@ impl Model {
             mapper.set_nm_device(vb_m.pp("norm"), false),
         )?;
         let lm_head = if !cfg.tie_word_embeddings {
-            let vb_head = if cfg.enable_lm_head_fp32 {
-                vb_lm_head.set_dtype(DType::F32)
-            } else {
-                vb_lm_head
-            };
             ReplicatedLayer::new(
                 cfg.hidden_size,
                 cfg.vocab_size,
                 &cfg.quantization_config,
                 false,
-                mapper.set_nm_device(vb_head, normal_loading_metadata.loading_isq),
+                mapper.set_nm_device(vb_lm_head, normal_loading_metadata.loading_isq),
             )?
         } else {
             embed_tokens.clone()
-        };
-        let mtp = if cfg.num_nextn_predict_layers > 0 {
-            let mtp_idx = cfg.num_hidden_layers;
-            let mtp_vb = vb_l.pp(mtp_idx);
-            if crate::layers::contains_tensor_or_weight_source(&mtp_vb.pp("eh_proj"), "weight") {
-                let device = mapper
-                    .device_for(cfg.num_hidden_layers.saturating_sub(1), false)
-                    .unwrap_or(&normal_loading_metadata.real_device);
-                let rotary_emb = ropes
-                    .get(&device.location())
-                    .expect("No RoPE for device location!")
-                    .clone();
-                let comm = mapper.get_comm_for(cfg.num_hidden_layers.saturating_sub(1))?;
-                Some(Hy3MtpLayer::new(
-                    rotary_emb,
-                    cfg,
-                    mtp_vb,
-                    &*mapper,
-                    cfg.num_hidden_layers.saturating_sub(1),
-                    normal_loading_metadata.loading_isq,
-                    &comm,
-                )?)
-            } else {
-                None
-            }
-        } else {
-            None
         };
         Ok(Self {
             embed_tokens,
             layers,
             norm,
             lm_head,
-            lm_head_fp32: cfg.enable_lm_head_fp32,
-            mtp,
             dtype,
             device: normal_loading_metadata.real_device,
             cache: EitherCache::Normal(NormalCache::new(
@@ -1134,46 +1025,7 @@ impl Model {
         let xs = self.mapper.cast_nm_device(&xs, false)?;
         let xs = xs.apply(&self.norm)?;
         let xs = ctx.logits(&xs)?;
-        if self.lm_head_fp32 {
-            let orig = xs.dtype();
-            ctx.lm_head(&*self.lm_head, &xs.to_dtype(DType::F32)?)?
-                .to_dtype(orig)
-        } else {
-            ctx.lm_head(&*self.lm_head, &xs)
-        }
-    }
-
-    pub fn has_mtp(&self) -> bool {
-        self.mtp.is_some()
-    }
-
-    /// Runs the NextN/MTP draft layer over `(input_ids, hidden_states)` and returns draft logits.
-    pub fn mtp_forward(
-        &self,
-        input_ids: &Tensor,
-        hidden_states: &Tensor,
-        ctx: &mut ModelForwardContext<'_>,
-    ) -> Result<Tensor> {
-        let Some(mtp) = &self.mtp else {
-            inference_tensor::bail!("Model does not have an MTP layer loaded")
-        };
-        let embeds = self.embed_tokens.embedding_forward(input_ids, self.dtype)?;
-        let en = mtp.enorm.forward(&embeds)?;
-        let hn = mtp.hnorm.forward(hidden_states)?;
-        let joined = Tensor::cat(&[en, hn], inference_tensor::D::Minus1)?;
-        let xs = mtp.eh_proj.forward(&joined)?;
-        let mut cache = mtp.kv_cache.lock().expect("mtp kv cache poisoned");
-        let xs = mtp
-            .layer
-            .forward(&xs, &AttentionMask::None, &mut cache, ctx, 0)?;
-        let xs = xs.apply(&self.norm)?;
-        if self.lm_head_fp32 {
-            let orig = xs.dtype();
-            ctx.lm_head(&*self.lm_head, &xs.to_dtype(DType::F32)?)?
-                .to_dtype(orig)
-        } else {
-            ctx.lm_head(&*self.lm_head, &xs)
-        }
+        ctx.lm_head(&*self.lm_head, &xs)
     }
 }
 

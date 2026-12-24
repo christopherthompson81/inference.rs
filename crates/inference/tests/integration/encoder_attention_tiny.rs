@@ -7,17 +7,19 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use inference_models_gemma::embedding_gemma2::EmbeddingGemma2Model;
-use inference_models_other::hunyuan_vl::vision::HunYuanVLVisionModel;
 use inference_models_other::mimo_v2::{audio::MimoAudioEncoder, vision::MimoVlVisionModel};
-use inference_models_other::step3p5::vision::StepVisionModel;
 use inference_models_qwen::dots::ocr::DotsOcrTower;
 use inference_models_qwen::internvl::{InternVlConfig, InternVlTower};
 use inference_nn::attention::flash_backend_supports_dense_sdpa;
 use inference_nn::device_map::DummyDeviceMapper;
+use inference_nn::layers::Activation;
 use inference_nn::media_inputs::image_prompt::PromptImage;
 use inference_nn::model::NormalLoadingMetadata;
 use inference_nn::paged_attention::AttentionImplementation;
 use inference_nn::vision::image_text::ImageTower;
+use inference_nn::vision::plain_vit::{
+    VitLayer, VitLayerNames, VitQkvNames, VitShape, column_row_rope,
+};
 use inference_nn::vision::siglip2::Siglip2NaflexModel;
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder, TensorShapes};
 use inference_tensor::nn::{Init, var_builder::SimpleBackend};
@@ -132,11 +134,6 @@ fn internvl(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
     Ok(InternVlTower::new(&cfg, TEXT_HIDDEN, &vb)?.encode(&image)?)
 }
 
-fn hunyuan_vl(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
-    let cfg = config(vision_config(json!({})))?;
-    Ok(HunYuanVLVisionModel::new(&cfg, TEXT_HIDDEN, vb)?.forward(&image(dev)?)?)
-}
-
 fn mimo_vision(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
     let cfg = config(vision_config(json!({"num_key_value_heads": 1})))?;
     Ok(MimoVlVisionModel::new(&cfg, TEXT_HIDDEN, vb)?.forward(&image(dev)?)?)
@@ -154,9 +151,25 @@ fn mimo_audio(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
     Ok(MimoAudioEncoder::new(&cfg, TEXT_HIDDEN, vb)?.forward(&mel)?)
 }
 
-fn step3p7(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
-    let cfg = config(vision_config(json!({})))?;
-    Ok(StepVisionModel::new(&cfg, vb)?.forward(&image(dev)?)?.0)
+fn plain_vit(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
+    let side = IMAGE / PATCH;
+    let shape = VitShape {
+        hidden_size: HIDDEN,
+        intermediate_size: INTERMEDIATE,
+        num_heads: HEADS,
+        layer_norm_eps: 1e-5,
+        act: Activation::Gelu,
+    };
+    let names = VitLayerNames {
+        qkv: VitQkvNames::Split(["q", "k", "v"]),
+        output: "o",
+        norms: ["norm1", "norm2"],
+        mlp: ["up", "down"],
+        layer_scales: None,
+    };
+    let rope = column_row_rope((side, side), HEAD_DIM, 1e4, &vb)?;
+    let tokens = random_input(&[1, side * side, HIDDEN], dev)?;
+    Ok(VitLayer::new(shape, names, &vb)?.forward(&tokens, Some(&rope))?)
 }
 
 fn siglip2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
@@ -207,12 +220,11 @@ fn embedding_gemma2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tenso
 
 type Encoder = fn(ShardedVarBuilder, &Device) -> anyhow::Result<Tensor>;
 
-const ENCODERS: [(&str, Encoder); 8] = [
+const ENCODERS: [(&str, Encoder); 7] = [
     ("internvl", internvl),
-    ("hunyuan_vl", hunyuan_vl),
     ("mimo_vision", mimo_vision),
     ("mimo_audio", mimo_audio),
-    ("step3p7", step3p7),
+    ("plain_vit", plain_vit),
     ("siglip2", siglip2),
     ("dots_ocr", dots_ocr),
     ("embedding_gemma2", embedding_gemma2),

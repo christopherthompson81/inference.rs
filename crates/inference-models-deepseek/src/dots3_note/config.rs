@@ -1,8 +1,9 @@
 use inference_quant::QuantizedConfig;
 
 use crate::{
+    decoder::OutputGate,
     deepseek_family::{
-        FamilyConfig, MlaConfig, MoeSpec, OutputGate, SharedExpert, WindowedLayers,
+        FamilyConfig, MlaConfig, MoeSpec, SharedExpert, VALUE_GATE, WindowedLayers,
         mla_softmax_scale,
     },
     dsa::DsaConfig,
@@ -107,6 +108,7 @@ impl Dots3NoteConfig {
             interleaved_rope: true,
             index_kpool: 0,
             index_kpool_always_select_tail: false,
+            ..DsaConfig::DEEPSEEK
         }
     }
 
@@ -139,7 +141,11 @@ impl Dots3NoteConfig {
                     .map(|sliding| !sliding)
                     .collect()
             },
-            output_gate: Some(OutputGate::PerHead),
+            output_gate: Some(OutputGate {
+                per_head: true,
+                ..VALUE_GATE
+            }),
+            sinks: None,
             rescaled_latents: self.apply_mla_qkv_lora_rescale,
             rope_key_norm: true,
             attention_temperature: None,
@@ -160,6 +166,8 @@ impl Dots3NoteConfig {
             tie_word_embeddings: self.tie_word_embeddings,
             embed_scale: None,
             logit_scale: None,
+            streams: None,
+            mtp_names: None,
             hidden_act: Activation::Silu,
             quantization_config: self.quantization_config.clone(),
             moe: Some(MoeSpec {
@@ -181,6 +189,7 @@ impl Dots3NoteConfig {
                 },
                 expert_proj_names: crate::moe::ExpertProjNames::DEFAULT,
                 latent_hidden_size: None,
+                expert_act: None,
             }),
             attn: self.attention(false),
             window: None,

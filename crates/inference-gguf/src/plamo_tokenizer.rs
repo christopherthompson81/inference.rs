@@ -8,9 +8,10 @@ use tokenizers::decoders::{
 use tokenizers::models::unigram::Unigram;
 use tokenizers::pre_tokenizers::sequence::Sequence;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
-use tokenizers::processors::template::{SpecialToken, TemplateProcessing};
 use tokenizers::tokenizer::normalizer::SplitDelimiterBehavior;
 use tokenizers::{AddedToken, DecoderWrapper, ModelWrapper, PreTokenizerWrapper, Tokenizer};
+
+use crate::gguf_tokenizer::leading_bos;
 
 /// The vocabulary a PLaMo 2 or 3 checkpoint ships in place of a tokenizer.json.
 pub const PLAMO_VOCAB_FILE: &str = "tokenizer.jsonl";
@@ -21,7 +22,6 @@ const CONTROL_KIND: &str = "CONTROL";
 const SCORE_UNITS: f64 = 1e4;
 // PLaMo scores a character it has no token for -1000; the unigram model takes 10 off its lowest score
 const UNMATCHABLE_SCORE: f64 = -1000.0 * SCORE_UNITS + 10.0;
-const BOS_PIECE: &str = "bos";
 const SPECIAL_TOKEN_REGEX: &str = r"<\|plamo:[^|\s]{0,64}\|>";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,21 +85,6 @@ fn isolate(pattern: &str) -> Result<PreTokenizerWrapper> {
         )
         .map_err(anyhow::Error::msg)?,
     ))
-}
-
-/// The post-processor that starts each text with `bos`.
-pub(crate) fn leading_bos(bos: u32, name: &str) -> Result<TemplateProcessing> {
-    // a template splits its pieces at `:`, which PLaMo's token names hold
-    let special = SpecialToken::new(BOS_PIECE.to_string(), vec![bos], vec![name.to_string()])
-        .map_err(anyhow::Error::msg)?;
-    TemplateProcessing::builder()
-        .try_single(format!("{BOS_PIECE}:0 $A:0"))
-        .map_err(anyhow::Error::msg)?
-        .try_pair(format!("{BOS_PIECE}:0 $A:0 $B:1"))
-        .map_err(anyhow::Error::msg)?
-        .special_tokens(vec![special])
-        .build()
-        .map_err(anyhow::Error::msg)
 }
 
 /// The tokenizer over `tokens` (by id), starting each text with `bos` when given.

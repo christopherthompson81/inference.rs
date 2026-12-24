@@ -5,17 +5,18 @@ mod mla;
 
 use std::{collections::HashMap, sync::Arc};
 
+use inference_nn::mhc::StreamSpec;
 use inference_quant::{QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarBuilder};
 use inference_tensor::{DType, Device, DeviceLocation, Module, Result, Tensor};
 
-pub use mla::{MlaAttention, MlaConfig, OutputGate, mla_softmax_scale};
+pub use mla::{MlaAttention, MlaConfig, VALUE_GATE, mla_softmax_scale};
 
 use crate::model::{NormalLoadingMetadata, NormalModel};
 use crate::{
     decoder::{
         CausalLm, DecoderLayer, DecoderStack, LayerAttention, LayerBuilder, LayerFfn, LayerLoad,
-        LayerNorms, MlpKind, MtpHead, MtpHeadParts, MtpSpec, Norm, NormKind, NormNames, StackShape,
-        StandardMtpBlock,
+        LayerNorms, MlpKind, MtpHead, MtpHeadParts, MtpPlace, MtpSpec, Norm, NormKind, NormNames,
+        StackShape, StandardMtpBlock,
     },
     device_map::{DeviceMapper, DummyDeviceMapper},
     layers::{Activation, Mlp, RmsNorm},
@@ -38,6 +39,10 @@ pub struct FamilyConfig<A> {
     pub tie_word_embeddings: bool,
     pub embed_scale: Option<f64>,
     pub logit_scale: Option<f64>,
+    /// Residual streams with independent hyper-connections.
+    pub streams: Option<StreamSpec>,
+    /// The draft layer's names where they are not DeepSeek's.
+    pub mtp_names: Option<MtpSpec>,
     pub hidden_act: Activation,
     pub quantization_config: Option<QuantizedConfig>,
     pub moe: Option<MoeSpec>,
@@ -70,6 +75,8 @@ pub struct MoeSpec {
     /// When set (Kimi-K3 latent MoE), routed experts run in a down-projected latent space while the
     /// router and shared experts remain at `hidden_size`.
     pub latent_hidden_size: Option<usize>,
+    /// The routed experts' activation when it is not the dense and shared ones'.
+    pub expert_act: Option<Activation>,
 }
 
 /// The shared expert of a MoE layer and its intermediate size.
@@ -330,7 +337,7 @@ impl Moe {
             comm,
             loading_isq,
             &cfg.quantization_config,
-            cfg.hidden_act,
+            spec.expert_act.unwrap_or(cfg.hidden_act),
         )?;
 
         let (routed_down, routed_norm, routed_up) = if let Some(latent) = spec.latent_hidden_size {
@@ -570,6 +577,7 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
         mlp: MlpKind::Gated,
         lm_head_bias: false,
         unquantized_lm_head: false,
+        streams: cfg.streams.as_ref(),
     };
     let loading_isq = normal_loading_metadata.loading_isq;
     let dtype = vb.dtype();
@@ -661,10 +669,15 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
     let mtp_idx = cfg.num_hidden_layers;
     let cfg = cfg.for_layer(mtp_idx);
     let vb_model = vb.pp("model");
-    let vb_mtp = vb_model.pp("layers").pp(mtp_idx);
+    let names = cfg.mtp_names.unwrap_or(MtpSpec::DEEPSEEK);
+    let vb_mtp = match names.place {
+        MtpPlace::Numbered(layers) => vb_model.pp(layers).pp(0),
+        _ => vb_model.pp("layers").pp(mtp_idx),
+    };
     if !crate::layers::contains_tensor_or_weight_source(&vb_mtp.pp("eh_proj"), "weight") {
         inference_tensor::bail!(
-            "MTP enabled but NextN layer model.layers.{mtp_idx}.eh_proj.weight is missing"
+            "MTP enabled but the NextN layer {}.eh_proj.weight is missing",
+            vb_mtp.prefix()
         );
     }
     let mtp_mapper = DummyDeviceMapper::new(device.clone());
@@ -715,8 +728,13 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
             pre_ffn: Some(norm(vb_mtp.pp("post_attention_layernorm"))?),
             post: None,
         },
+        streams: None,
     };
-    let shared_norm_vb = vb_mtp.pp("shared_head").pp("norm");
+    let shared_norm_vb = names
+        .final_norm
+        .iter()
+        .flat_map(|name| name.split('.'))
+        .fold(vb_mtp.clone(), |vb, part| vb.pp(part));
     let has_shared_norm =
         crate::layers::contains_tensor_or_weight_source(&shared_norm_vb, "weight");
     let final_norm = if has_shared_norm {
@@ -732,14 +750,8 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
         mtp_mapper.set_nm_device(vb_mtp.pp("eh_proj"), loading_isq),
     )?;
     let names = MtpSpec {
-        embedding_norm: "enorm",
-        hidden_norm: "hnorm",
-        projection: "eh_proj",
-        block: "",
-        final_norm: has_shared_norm.then_some("shared_head.norm"),
-        dense_block: false,
-        mask_first_position: false,
-        at_root: false,
+        final_norm: names.final_norm.filter(|_| has_shared_norm),
+        ..names
     };
     Ok(MtpHead::from_parts(MtpHeadParts {
         embedding_norm: norm(vb_mtp.pp("enorm"))?,
@@ -748,12 +760,11 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
         block: StandardMtpBlock::new(layer, "", NormNames::PRE, "self_attn", false),
         final_norm: Some(final_norm),
         names,
-        chain_normed: true,
+        lm_head: None,
         kv_layer_idx: mtp_idx,
         device: device.clone(),
         dtype,
-    })
-    .with_prefix(format!("layers.{mtp_idx}")))
+    }))
 }
 
 /// A `moe_layer_freq` of 0 would make no layer past the first a MoE layer and divide by zero in the sizing.

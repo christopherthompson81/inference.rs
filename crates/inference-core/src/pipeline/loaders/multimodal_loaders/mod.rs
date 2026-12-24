@@ -146,7 +146,7 @@ pub use inference_models_llama::loaders::{
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
     Cohere2VisionLoader, HunYuanVLLoader, MimoV2MmLoader, MinimaxM3VlLoader, PaddleOcrVlLoader,
-    Step3p7Loader,
+    Step3VlLoader, Step3p7Loader,
 };
 #[cfg(feature = "models-phi")]
 pub use inference_models_phi::loaders::{Phi3VLoader, Phi4MMLoader, Phi4VisionLoader};

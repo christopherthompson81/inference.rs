@@ -20,10 +20,14 @@ use crate::tiny_harness::{
     reference_decode_diff,
 };
 
+#[path = "../support/traces.rs"]
+mod traces;
+
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/published_tiny");
 const TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
 const GGUF: &str = "model.gguf";
 const GGUF_ALONE: &str = "gguf";
+const UQFF_FILE: &str = "model.uqff";
 const CPU_TOL: f32 = 2e-4;
 // the prompt's attention kernel takes 16-bit operands
 const CUDA_TOL: f32 = 2e-2;
@@ -44,6 +48,16 @@ struct Golden {
     prompt: Vec<u32>,
     #[serde(flatten)]
     reference: ReferenceLogits,
+    #[serde(default)]
+    mtp: Option<MtpGolden>,
+}
+
+/// A greedy answer the MTP heads were trained to draft.
+#[derive(serde::Deserialize)]
+struct MtpGolden {
+    prompt: Vec<u32>,
+    tokens: Vec<u32>,
+    drafts: usize,
 }
 
 struct Published {
@@ -91,29 +105,189 @@ fn checkpoint(name: &str, edit: Option<&Value>) -> anyhow::Result<tempfile::Temp
     Ok(dir)
 }
 
+// one body for the two builders, which share no trait
+macro_rules! load {
+    ($builder:expr, $device:expr, $paged:expr, $drafts:expr) => {{
+        let mut builder = $builder.with_dtype(ModelDType::F32);
+        builder = match $device {
+            Some(device) => builder.with_device(device),
+            None => builder.with_force_cpu(),
+        };
+        if $paged {
+            builder = builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+        }
+        if let Some(drafts) = $drafts {
+            builder = builder.with_builtin_mtp(Some(drafts));
+        }
+        Ok(builder.build().await?)
+    }};
+}
+
 async fn load_safetensors(dir: &Path, device: Option<&str>, paged: bool) -> anyhow::Result<Model> {
-    let mut builder = TextModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::F32);
-    builder = match device {
-        Some(device) => builder.with_device(device),
-        None => builder.with_force_cpu(),
-    };
-    if paged {
-        builder = builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
-    }
-    Ok(builder.build().await?)
+    load_safetensors_drafting(dir, device, paged, None).await
 }
 
 async fn load_gguf(dir: &Path, device: Option<&str>, paged: bool) -> anyhow::Result<Model> {
-    let mut builder = GgufModelBuilder::new(dir.to_string_lossy(), vec![GGUF.to_string()])
-        .with_dtype(ModelDType::F32);
-    builder = match device {
-        Some(device) => builder.with_device(device),
-        None => builder.with_force_cpu(),
-    };
-    if paged {
-        builder = builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+    load_gguf_drafting(dir, device, paged, None).await
+}
+
+async fn load_safetensors_drafting(
+    dir: &Path,
+    device: Option<&str>,
+    paged: bool,
+    drafts: Option<usize>,
+) -> anyhow::Result<Model> {
+    let builder = TextModelBuilder::new(dir.to_string_lossy());
+    load!(builder, device, paged, drafts)
+}
+
+async fn load_gguf_drafting(
+    dir: &Path,
+    device: Option<&str>,
+    paged: bool,
+    drafts: Option<usize>,
+) -> anyhow::Result<Model> {
+    let builder = GgufModelBuilder::new(dir.to_string_lossy(), vec![GGUF.to_string()]);
+    load!(builder, device, paged, drafts)
+}
+
+/// The model's answer to the MTP golden's prompt, and the drafts it made and took.
+async fn drafted_answer(
+    model: &Model,
+    golden: &MtpGolden,
+) -> anyhow::Result<(Vec<u32>, usize, usize)> {
+    let request = json!({
+        "model": "default",
+        "prompt": golden.prompt,
+        "max_tokens": golden.tokens.len(),
+        "temperature": 0.0,
+        "logprobs": 1,
+        "ignore_eos": true,
+    });
+    let response: Value = serde_json::from_str(
+        &model
+            .completion_json(request.to_string().as_bytes())
+            .await?,
+    )?;
+    let tokens = response["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|step| Some(step["top_logprobs"][0]["token_id"].as_u64()? as u32))
+        .collect();
+    let stats = model.speculative_stats()?.data;
+    Ok((
+        tokens,
+        stats.iter().map(|stats| stats.draft_tokens_proposed).sum(),
+        stats.iter().map(|stats| stats.draft_tokens_accepted).sum(),
+    ))
+}
+
+/// Every draft of the trained MTP heads is taken, from both formats.
+#[tokio::test]
+async fn mtp_heads_draft_as_trained() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let mut failures = Vec::new();
+    // llama.cpp's converter leaves Hy4's heads out
+    let both = ["safetensors", "gguf"];
+    for (name, formats) in [("hy3", &both[..]), ("step3p5", &both), ("hy4", &both[..1])] {
+        let mtp = golden(name)?.mtp.expect("the fixture has MTP heads");
+        let drafts = Some(mtp.drafts);
+        let dir = checkpoint(name, None)?;
+        let gguf = Path::new(FIXTURES).join(name);
+        // drafting needs paged attention, which a CUDA build has on the GPU only
+        for device in devices().into_iter().flatten() {
+            for format in formats {
+                let model = match *format {
+                    "gguf" => load_gguf_drafting(&gguf, Some(device), true, drafts).await,
+                    _ => load_safetensors_drafting(dir.path(), Some(device), true, drafts).await,
+                };
+                let label = format!("{name} {format} on {device}");
+                let answer = match model {
+                    Ok(model) => drafted_answer(&model, &mtp).await,
+                    Err(e) => Err(e),
+                };
+                match answer {
+                    Ok((tokens, made, taken)) => {
+                        eprintln!("{label}: {taken} of {made} drafts taken");
+                        if tokens != mtp.tokens || made == 0 || taken < made {
+                            failures.push(format!("{label}: {taken} of {made}, {tokens:?}"));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{label}: {e:#}")),
+                }
+            }
+        }
     }
-    Ok(builder.build().await?)
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// The files an ISQ load writes answer as that load did, their MTP heads drafting the same.
+#[tokio::test]
+async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    for name in ["hy3", "step3p5", "hy4"] {
+        let golden = golden(name)?;
+        let mtp = golden.mtp.as_ref().expect("the fixture has MTP heads");
+        let checkpoint = checkpoint(name, None)?;
+        for device in devices() {
+            let drafts = device.map(|_| mtp.drafts);
+            let written = tempfile::tempdir()?;
+            let builder = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+                .with_isq(IsqType::Q8_0)
+                .write_uqff(written.path().join(UQFF_FILE));
+            let model: anyhow::Result<Model> = load!(builder, device, device.is_some(), drafts);
+            let model = model?;
+            let scored = prompt_logits(&model, &golden.prompt).await?;
+            let answer = match drafts {
+                Some(_) => Some(drafted_answer(&model, mtp).await?),
+                None => None,
+            };
+            drop(model);
+
+            for entry in std::fs::read_dir(checkpoint.path())? {
+                let path = entry?.path();
+                if path.extension().is_none_or(|ext| ext != "safetensors") {
+                    std::fs::copy(&path, written.path().join(path.file_name().unwrap()))?;
+                }
+            }
+            let files = traces::uqff_files(written.path())?;
+            let builder = TextModelBuilder::new(written.path().to_string_lossy())
+                .from_uqff(files[..1].to_vec());
+            let model: anyhow::Result<Model> = load!(builder, device, device.is_some(), drafts);
+            let model = model?;
+            let worst = max_abs_diff(&scored, &prompt_logits(&model, &golden.prompt).await?);
+            let label = format!("{name} on {}", device.unwrap_or("cpu"));
+            anyhow::ensure!(worst < CPU_TOL, "{label}: off by {worst:.3e}");
+            if let Some((answer, ..)) = answer {
+                let (reloaded, made, taken) = drafted_answer(&model, mtp).await?;
+                anyhow::ensure!(answer == reloaded, "{label}: {reloaded:?} for {answer:?}");
+                // the heads know this one answer
+                let known = answer == mtp.tokens;
+                anyhow::ensure!(
+                    made > 0 && (taken == made || !known),
+                    "{label}: {taken} of {made} drafts taken"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn prompt_logits(model: &Model, prompt: &[u32]) -> anyhow::Result<Vec<f32>> {
+    let scored = model
+        .prompt_logits(PromptLogitsRequest {
+            reference: None,
+            record_from: None,
+            decode_from: None,
+            model: None,
+            prompt: PromptInput::Tokens(prompt.to_vec()),
+            output: LogitsOutput::Logits,
+            audio: Vec::new(),
+        })
+        .await?;
+    Ok(scored.logits.expect("the request asked for logits"))
 }
 
 /// The largest difference of the prompt's last logits from the reference.
@@ -121,18 +295,7 @@ async fn prompt_difference(model: &Model, golden: &Golden) -> anyhow::Result<f32
     let reference = &golden.reference;
     let rows = reference.logits.len() + 1 - reference.tokens.len();
     let vocab = reference.logits[0].len();
-    let scored = model
-        .prompt_logits(PromptLogitsRequest {
-            reference: None,
-            record_from: None,
-            decode_from: None,
-            model: None,
-            prompt: PromptInput::Tokens(golden.prompt.clone()),
-            output: LogitsOutput::Logits,
-            audio: Vec::new(),
-        })
-        .await?;
-    let logits = scored.logits.expect("the request asked for logits");
+    let logits = prompt_logits(model, &golden.prompt).await?;
     Ok(max_abs_diff(
         &logits[(golden.prompt.len() - rows) * vocab..],
         &reference.logits[..rows].concat(),
@@ -231,8 +394,13 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "smallthinker",
         "grove_moe",
         "spark2_5",
+        "hy3",
+        "hy4",
+        "step3p5",
     ] {
-        let Golden { prompt, reference } = golden(name)?;
+        let Golden {
+            prompt, reference, ..
+        } = golden(name)?;
         let rows = reference.logits.len() - reference.tokens.len();
         let dir = checkpoint(name, None)?;
         for device in devices() {
@@ -904,4 +1072,67 @@ async fn windowed_layers_hold_the_prompt_chunks_of_offloaded_experts() -> anyhow
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn hy3() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "hy3",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_parameters": {"rope_theta": 100.0, "rope_type": "default"}}),
+            json!({"router_scaling_factor": 1.0}),
+            json!({"route_norm": false}),
+            json!({"num_shared_experts": 0}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn hy4() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "hy4",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"rope_parameters": {"rope_theta": 100.0, "rope_type": "default"}}),
+            json!({"routed_scaling_factor": 1.0}),
+            json!({"norm_topk_prob": false}),
+            json!({"n_shared_experts": 0}),
+            json!({"swiglu_limit": 0.0}),
+            json!({"hc_magnitude": 1.0}),
+            json!({"gated_mla": false}),
+            json!({"learnable_sink": false}),
+            json!({"index_topk": 64}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn step3p5() -> anyhow::Result<()> {
+    let both = ["full_attention", "sliding_attention"];
+    check_published(Published {
+        name: "step3p5",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"sliding_window": 9}),
+            json!({"partial_rotary_factors": vec![1.0; 8]}),
+            json!({"rope_theta": vec![10000.0; 8]}),
+            json!({"rope_scaling": null}),
+            json!({"yarn_only_types": both}),
+            json!({"zero_centered": false}),
+            json!({"use_head_wise_attn_gate": false}),
+            json!({"moe_router_scaling_factor": 1.0}),
+            json!({"norm_expert_weight": false}),
+            json!({"swiglu_limits": null}),
+            json!({"swiglu_limits_shared": null}),
+        ],
+    })
+    .await
 }

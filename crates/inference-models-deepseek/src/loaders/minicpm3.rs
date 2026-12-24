@@ -57,6 +57,7 @@ impl MiniCpm3Loader {
                 dsa_full_layers: Vec::new(),
             },
             windowed: None,
+            layer_extras: 0,
             moe: None,
             isq_head,
         })

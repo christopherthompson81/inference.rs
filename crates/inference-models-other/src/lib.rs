@@ -27,6 +27,7 @@ mod hunyuan_rope;
 pub mod hunyuan_v1_dense;
 pub mod hunyuan_v1_moe;
 pub mod hunyuan_vl;
+pub mod hy3;
 pub mod jais;
 pub mod jais2;
 pub mod jina_v3;
@@ -76,7 +77,7 @@ inference_nn::json_config!(
     gpt_oss::Config,
     hunyuan_v1_dense::Config,
     hunyuan_v1_moe::Config,
-    hunyuan_vl::HunYuanVLConfig,
+    hy3::Config,
     jais::JaisConfig,
     jais2::Jais2Config,
     jina_v3::Config,
@@ -102,5 +103,6 @@ inference_nn::json_config!(
     spark2_5::Spark2_5Config,
     starcoder2::Config,
     step3p5::Step3p5Config,
+    step3p5::vision::Step3VlConfig,
     step3p5::vision::Step3p7Config,
 );

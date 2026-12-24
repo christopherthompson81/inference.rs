@@ -66,10 +66,6 @@ impl TextLayerShape for CohereLayers {
             + cfg.num_experts * (expert + hidden)
     }
 
-    fn attention_projections(&self) -> &'static str {
-        "q_proj|k_proj|v_proj|o_proj"
-    }
-
     fn mlp_projections(&self) -> &'static str {
         r"(?:(?:shared_experts|experts|experts\.\d+)\.)?(?:gate_proj|up_proj|down_proj)"
     }
