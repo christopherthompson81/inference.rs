@@ -131,14 +131,11 @@ impl<'de> Deserialize<'de> for ReasoningEffort {
     }
 }
 
-/// Default thinking toggle when neither reasoning control is provided.
-pub const DEFAULT_ENABLE_THINKING: bool = true;
-
 /// Effective reasoning controls after validating their relationship.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedReasoningControls {
-    /// Effective thinking toggle.
-    pub enable_thinking: bool,
+    /// Effective thinking toggle; `None` leaves it to the model's chat template.
+    pub enable_thinking: Option<bool>,
     /// Explicit effort, if the caller selected one.
     pub reasoning_effort: Option<ReasoningEffort>,
 }
@@ -164,8 +161,8 @@ pub fn resolve_reasoning_controls(
         (Some(false), Some(effort)) if !effort.is_off() => {
             return Err(ReasoningControlError::EffortWithThinkingDisabled(effort));
         }
-        (_, Some(effort)) => !effort.is_off(),
-        (enable_thinking, None) => enable_thinking.unwrap_or(DEFAULT_ENABLE_THINKING),
+        (_, Some(effort)) => Some(!effort.is_off()),
+        (enable_thinking, None) => enable_thinking,
     };
 
     Ok(ResolvedReasoningControls {
@@ -326,31 +323,31 @@ mod tests {
     #[test]
     fn reasoning_controls_resolve_consistently() {
         let cases = [
-            (None, None, true, None),
-            (Some(true), None, true, None),
-            (Some(false), None, false, None),
+            (None, None, None, None),
+            (Some(true), None, Some(true), None),
+            (Some(false), None, Some(false), None),
             (
                 None,
                 Some(ReasoningEffort::Off),
-                false,
+                Some(false),
                 Some(ReasoningEffort::Off),
             ),
             (
                 Some(false),
                 Some(ReasoningEffort::Off),
-                false,
+                Some(false),
                 Some(ReasoningEffort::Off),
             ),
             (
                 None,
                 Some(ReasoningEffort::Low),
-                true,
+                Some(true),
                 Some(ReasoningEffort::Low),
             ),
             (
                 Some(true),
                 Some(ReasoningEffort::XHigh),
-                true,
+                Some(true),
                 Some(ReasoningEffort::XHigh),
             ),
         ];
