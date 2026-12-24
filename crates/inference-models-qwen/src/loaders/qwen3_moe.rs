@@ -166,8 +166,8 @@ impl DeviceMappedModelLoader for Qwen3MoELoader {
             num_kv_heads: cfg.num_key_value_heads,
             num_attn_heads: cfg.num_attention_heads,
             sliding_window: layer_windows.iter().flatten().next().copied(),
-            k_head_dim: cfg.hidden_size / cfg.num_attention_heads,
-            v_head_dim: cfg.hidden_size / cfg.num_attention_heads,
+            k_head_dim: cfg.head_dim(),
+            v_head_dim: cfg.head_dim(),
             kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
         };
 
@@ -177,5 +177,23 @@ impl DeviceMappedModelLoader for Qwen3MoELoader {
             layer_windows,
             prefix_features: None,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cache_is_planned_at_the_configs_own_head_dim() {
+        // Qwen3-30B-A3B's, whose heads are twice as wide as its hidden size over their number
+        let config = r#"{"architectures": ["Qwen3MoeForCausalLM"], "decoder_sparse_step": 1, "head_dim": 128,
+            "hidden_act": "silu", "hidden_size": 2048, "intermediate_size": 6144, "max_position_embeddings": 40960,
+            "max_window_layers": 48, "mlp_only_layers": [], "moe_intermediate_size": 768, "norm_topk_prob": true,
+            "num_attention_heads": 32, "num_experts": 128, "num_experts_per_tok": 8, "num_hidden_layers": 48,
+            "num_key_value_heads": 4, "rms_norm_eps": 1e-06, "rope_theta": 1000000.0, "sliding_window": null,
+            "tie_word_embeddings": false, "use_sliding_window": false, "vocab_size": 151936}"#;
+        let model = Qwen3MoELoader.model_config(config).unwrap();
+        assert_eq!((model.k_head_dim(), model.v_head_dim()), (128, 128));
     }
 }
