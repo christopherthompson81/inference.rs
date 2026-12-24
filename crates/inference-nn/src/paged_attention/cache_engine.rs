@@ -202,13 +202,7 @@ fn validate_quant(
             "a quantized KV cache requires f16, bf16, or f32 activations, got {act_dtype:?}"
         ));
     }
-    // auxiliary layers keep the model dtype unless their owner reads the model's q8
-    let quantized_layers = if model_config.auxiliary_layers_take_q8() {
-        model_config.num_layers()
-    } else {
-        model_config.num_layers() - model_config.auxiliary_paged_layers()
-    };
-    for layer_idx in 0..quantized_layers {
+    for layer_idx in 0..quantized_layers(model_config) {
         if !model_config.layer_has_paged_kv_cache(layer_idx) {
             continue;
         }
@@ -234,6 +228,29 @@ fn validate_quant(
         }
     }
     Ok(())
+}
+
+// How many layers, from the first, a quantized cache stores so: auxiliary ones keep the model dtype unless their owner
+// reads the model's q8
+fn quantized_layers(model: &dyn ModelConfigLike) -> usize {
+    if model.auxiliary_layers_take_q8() {
+        model.num_layers()
+    } else {
+        model.num_layers() - model.auxiliary_paged_layers()
+    }
+}
+
+/// Whether a model's K/V fits the quantized formats: an MLA latent cache does not, nor do head dims they do not divide.
+pub fn takes_quantized_cache(model: &dyn ModelConfigLike) -> bool {
+    (0..quantized_layers(model)).all(|layer| {
+        !matches!(
+            model.kv_cache_layout_for_layer(layer),
+            KvCacheLayout::Mla { .. }
+        ) && (!model.layer_has_paged_kv_cache(layer)
+            || model
+                .k_head_dim_for_layer(layer)
+                .is_multiple_of(inference_paged_attn::kv_quant::HEAD_DIM_MULTIPLE))
+    })
 }
 
 #[cfg(not(all(feature = "cuda", target_family = "unix")))]
@@ -986,6 +1003,20 @@ mod tests {
             v_head_dim: 128,
             kv_cache_layout: layout,
         }
+    }
+
+    #[test]
+    fn latents_and_odd_head_dims_take_no_quantized_cache() {
+        assert!(takes_quantized_cache(&model_config(
+            KvCacheLayout::Standard
+        )));
+        assert!(!takes_quantized_cache(&model_config(KvCacheLayout::Mla {
+            kv_lora_rank: 512,
+            kpe_head_dim: 64,
+        })));
+        let mut narrow = model_config(KvCacheLayout::Standard);
+        narrow.k_head_dim = 48;
+        assert!(!takes_quantized_cache(&narrow));
     }
 
     #[test]

@@ -542,9 +542,11 @@ const VULKAN_HOST_MAPPING_BYTES_PER_GIB: usize = 1 << 20;
 // Layers whose uncached experts a long prompt holds staged on a Vulkan device at once: the computing one's, and the next
 // one's copying in beside it
 const VULKAN_STAGED_LAYERS: usize = 2;
-// The paged cache an `auto` cache becomes when MoE experts leave the GPU: its room goes to cached experts, and 3-bit
-// K and V cost nothing measurable on the hybrid models tried (qwen4exp investigation Run 35)
-const OFFLOAD_CACHE_TYPE: crate::PagedCacheType = crate::PagedCacheType::Quant { k: 3, v: 3 };
+// What a load takes beside its weights (kernel modules, the allocator's rounding), which a cache sized to a context does
+// not give back: 70 MB measured on Qwen3-Omni (omni_video_repair investigation), about 100 on other models
+const OFFLOAD_LOAD_OVERHEAD_BYTES: usize = 128 << 20;
+// 8-bit K and V move a model's output no more than a change of its cached experts does; fewer bits move most models'
+const OFFLOAD_CACHE_TYPE: crate::PagedCacheType = crate::PagedCacheType::Quant { k: 8, v: 8 };
 // the untied output head as the weight sources name it (GGUF `output.weight`, an HF `lm_head`)
 const UNTIED_HEAD_TENSOR: &str = "lm_head.weight";
 
@@ -664,10 +666,12 @@ impl ExpertCachePlan<'_> {
             ),
         };
         let offloaded = match slots {
-            Some(slots) if primary.is_vulkan() => self.vulkan_offload_bytes(slots)?,
-            _ => 0,
+            Some(slots) if primary.is_vulkan() => Some(self.vulkan_offload_bytes(slots)?),
+            Some(_) => Some(0),
+            None => None,
         };
-        Ok(cap.checked_sub(sizes.total_model_size_in_bytes + reserved + cache + offloaded))
+        let taken = sizes.total_model_size_in_bytes + reserved + cache;
+        Ok(spare_beside(cap, taken, offloaded))
     }
 
     // What offloaded experts take of a Vulkan device beside their cache: the page tables mapping the host experts, and a
@@ -940,22 +944,26 @@ impl ExpertCachePlan<'_> {
     }
 }
 
-// The cache an `auto` paged cache becomes for a model whose experts can leave the GPU: the offload type when an expert
-// cache was asked for or the weights do not fit resident beside an unquantized cache, else unchanged
+// What a cap leaves beside `taken` and, when experts leave the GPU, what `offloaded` ones take of it and their load's
+// overhead; `None` when that does not fit
+fn spare_beside(cap: usize, taken: usize, offloaded: Option<usize>) -> Option<usize> {
+    let offload = offloaded.map_or(0, |bytes| bytes + OFFLOAD_LOAD_OVERHEAD_BYTES);
+    cap.checked_sub(taken + offload)
+}
+
+// The cache a requested one becomes: an `auto` cache of a model whose experts leave the GPU turns 8-bit, unless
+// it cannot be quantized (an MLA latent cache, head dims the formats do not divide)
 fn offload_cache_type(
     cache: crate::PagedCacheType,
-    offloadable: bool,
-    expert_cache_asked: bool,
-    fits_resident: impl FnOnce() -> Result<bool>,
+    experts_leave: bool,
+    loader: &dyn super::loaders::DeviceMappedModelLoader,
+    config: &str,
 ) -> Result<crate::PagedCacheType> {
-    if cache != crate::PagedCacheType::Auto || !offloadable {
+    if cache != crate::PagedCacheType::Auto || !experts_leave {
         return Ok(cache);
     }
-    Ok(if expert_cache_asked || !fits_resident()? {
-        OFFLOAD_CACHE_TYPE
-    } else {
-        cache
-    })
+    let quantizes = crate::paged_attention::takes_quantized_cache(&*loader.model_config(config)?);
+    Ok(if quantizes { OFFLOAD_CACHE_TYPE } else { cache })
 }
 
 // Whether the paged cache holds just the planned context, so the planner's slots take the rest: when it moves experts
@@ -1060,16 +1068,88 @@ fn need_sized_default_cache(
         cfg
     };
     let cfg = paged_attn_config.insert(cfg);
+    cfg.mem_gpu = one_context_cache(cfg, sizing, dtype, primary)?;
+    Ok(())
+}
+
+// The type `cfg`'s cache is stored in and, with it, its size: a best-effort cache keeps at least `floor_tokens`, so the
+// recurrent pool's KV floor is what the planner counted rather than a share of the device
+fn settle_offload_cache(
+    cfg: &mut PagedAttentionConfig,
+    experts_leave: bool,
+    floor_tokens: Option<usize>,
+    sizing: &super::isq_flow::AutoDeviceMapSizingInputs<'_>,
+    dtype: DType,
+    devices: &[Device],
+) -> Result<()> {
+    let chosen = offload_cache_type(cfg.cache_type, experts_leave, sizing.loader, sizing.config)?;
+    if chosen != cfg.cache_type {
+        info!(
+            cache = %chosen,
+            "MoE experts leave the GPU; quantizing the KV cache so more of them stay cached \
+             (`--pa-cache-type none` keeps the model's dtype)"
+        );
+        store_cache_as(cfg, chosen, sizing, dtype, &devices[0])?;
+    }
+    if let Some(tokens) = floor_tokens
+        && let crate::MemoryGpuConfig::BestEffortMbAmount {
+            target_mb,
+            min_mb: None,
+        } = cfg.mem_gpu
+    {
+        let probe = ExpertCachePlan {
+            sizing: *sizing,
+            devices,
+            dtype,
+            paged_attn_config: &None,
+        };
+        let floor_mb = probe
+            .kv_bytes(cfg, tokens)?
+            .div_ceil(crate::pipeline::BYTES_PER_MIB);
+        cfg.mem_gpu = crate::MemoryGpuConfig::BestEffortMbAmount {
+            target_mb,
+            min_mb: Some(floor_mb.min(target_mb)),
+        };
+    }
+    Ok(())
+}
+
+// `cfg` with its cache stored as `cache`: one sized to the model's context is sized again
+fn store_cache_as(
+    cfg: &mut PagedAttentionConfig,
+    cache: crate::PagedCacheType,
+    sizing: &super::isq_flow::AutoDeviceMapSizingInputs<'_>,
+    dtype: DType,
+    primary: &Device,
+) -> Result<()> {
+    cfg.cache_type = cache;
+    if cfg.default_memory
+        && matches!(
+            cfg.mem_gpu,
+            crate::MemoryGpuConfig::BestEffortMbAmount { .. }
+        )
+    {
+        cfg.mem_gpu = one_context_cache(cfg, sizing, dtype, primary)?;
+    }
+    Ok(())
+}
+
+// Room for one sequence at the model's context in the cache type `cfg` has
+fn one_context_cache(
+    cfg: &PagedAttentionConfig,
+    sizing: &super::isq_flow::AutoDeviceMapSizingInputs<'_>,
+    dtype: DType,
+    primary: &Device,
+) -> Result<crate::MemoryGpuConfig> {
     let model = sizing.loader.model_config(sizing.config)?;
     let plan = crate::paged_attention::cache_plan(cfg.cache_type, &cfg.cache_layers, &*model);
     let (num, den) = crate::paged_attention::kv_bytes_per_token(&plan, dtype, primary, &*model);
     let bytes = (model.max_seq_len() * num).div_ceil(den);
     let target_mb = bytes.div_ceil(crate::pipeline::BYTES_PER_MIB).max(1);
-    cfg.mem_gpu = crate::MemoryGpuConfig::BestEffortMbAmount {
+    Ok(crate::MemoryGpuConfig::BestEffortMbAmount {
         target_mb,
         min_mb: cfg.need_floor.then_some(target_mb),
-    };
-    Ok(())
+    })
 }
 
 // The share of the free floor `need_sized_default_cache` reserved that `device_memory_cap`'s reserve already holds back
@@ -1153,7 +1233,7 @@ pub(crate) fn resolve_map_setting(
         });
     };
     let max_kv_tokens = Some(params.max_seq_len() * params.max_batch_size());
-    if let Some(cache) = paged_attn_config.as_ref().map(|cfg| cfg.cache_type) {
+    if paged_attn_config.is_some() {
         let probe = ExpertCachePlan {
             sizing,
             devices: available_devices,
@@ -1185,14 +1265,20 @@ pub(crate) fn resolve_map_setting(
         let requested = probe.requested(params);
         let fits_planned = !offloadable || probe.fits(None, &planned, activations)?;
         let fits_resident = fits_planned || probe.fits(None, &requested, activations)?;
-        // resident only at the requested context: a best-effort cache keeps at least that, so the recurrent pool's
-        // KV floor is what the planner counted rather than a share of the device
-        let floor_bytes = match paged_attn_config.as_ref() {
-            Some(cfg) if !fits_planned && fits_resident => {
-                Some(probe.kv_bytes(cfg, requested.max_seq_len() * requested.max_batch_size())?)
-            }
-            _ => None,
-        };
+        if let Some(cfg) = paged_attn_config.as_mut() {
+            // resident only at the requested context
+            let floor_tokens = (!fits_planned && fits_resident)
+                .then(|| requested.max_seq_len() * requested.max_batch_size());
+            let experts_leave = offloadable && (asked || !fits_resident);
+            settle_offload_cache(
+                cfg,
+                experts_leave,
+                floor_tokens,
+                &sizing,
+                dtype,
+                available_devices,
+            )?;
+        }
         // experts leaving the GPU, by the planner or a requested cache: prompts then allocate beyond what is counted
         if (asked || !fits_resident)
             && let Some(cfg) = paged_attn_config.as_mut()
@@ -1200,59 +1286,22 @@ pub(crate) fn resolve_map_setting(
             cfg.base_device_memory_reservation_bytes +=
                 floor_overlap + OFFLOAD_RUNTIME_RESERVE_BYTES;
         }
-        if let Some(bytes) = floor_bytes
-            && let Some(cfg) = paged_attn_config.as_mut()
-            && let crate::MemoryGpuConfig::BestEffortMbAmount {
-                target_mb,
-                min_mb: None,
-            } = cfg.mem_gpu
+        if let Some(cfg) = paged_attn_config.as_mut()
+            && sizes_cache_to_context(asked, fits_resident, cfg.default_memory)
         {
-            cfg.mem_gpu = crate::MemoryGpuConfig::BestEffortMbAmount {
-                target_mb,
-                min_mb: Some(
-                    bytes
-                        .div_ceil(crate::pipeline::BYTES_PER_MIB)
-                        .min(target_mb),
-                ),
-            };
-        }
-        // an MLA latent cache keeps the model's dtype
-        let model_config = sizing.loader.model_config(sizing.config)?;
-        let latent = (0..model_config.num_layers()).any(|layer| {
-            matches!(
-                model_config.kv_cache_layout_for_layer(layer),
-                inference_nn::paged_attention::KvCacheLayout::Mla { .. }
-            )
-        });
-        let chosen = if latent || !sizing.loader.quantizes_cache_on_offload(sizing.config) {
-            cache
-        } else {
-            offload_cache_type(cache, offloadable, asked, || Ok(fits_resident))?
-        };
-        if let Some(cfg) = paged_attn_config.as_mut() {
-            if chosen != cache {
-                info!(
-                    cache = %chosen,
-                    "MoE experts leave the GPU; quantizing the KV cache so more of them stay cached \
-                     (`--pa-cache-type none` keeps the model's dtype)"
-                );
-                cfg.cache_type = chosen;
-            }
-            if sizes_cache_to_context(asked, fits_resident, cfg.default_memory) {
-                let tokens = planned.max_seq_len() * planned.max_batch_size();
-                info!(
-                    tokens,
-                    "MoE experts leave the GPU; the KV cache holds the planned context and the rest caches experts \
-                     (`--pa-context-len` or `--pa-memory-fraction` chooses)"
-                );
-                cfg.mem_gpu = crate::MemoryGpuConfig::ContextSize(tokens);
-                let snapshots = cfg
-                    .recurrent_snapshot_slots
-                    .map_or(OFFLOAD_PREFIX_SNAPSHOTS, |slots| {
-                        slots.min(OFFLOAD_PREFIX_SNAPSHOTS)
-                    });
-                cfg.recurrent_snapshot_slots = Some(snapshots);
-            }
+            let tokens = planned.max_seq_len() * planned.max_batch_size();
+            info!(
+                tokens,
+                "MoE experts leave the GPU; the KV cache holds the planned context and the rest caches experts \
+                 (`--pa-context-len` or `--pa-memory-fraction` chooses)"
+            );
+            cfg.mem_gpu = crate::MemoryGpuConfig::ContextSize(tokens);
+            let snapshots = cfg
+                .recurrent_snapshot_slots
+                .map_or(OFFLOAD_PREFIX_SNAPSHOTS, |slots| {
+                    slots.min(OFFLOAD_PREFIX_SNAPSHOTS)
+                });
+            cfg.recurrent_snapshot_slots = Some(snapshots);
         }
     }
     let plan = ExpertCachePlan {
@@ -1967,31 +2016,183 @@ pub(crate) fn load_model<L: BuildModel + ?Sized>(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "models-qwen")]
+    fn dense_attention_moe(head_dim: usize) -> String {
+        serde_json::json!({
+            "architectures": ["Qwen3MoeForCausalLM"], "hidden_size": 2048, "intermediate_size": 6144,
+            "num_hidden_layers": 4, "num_attention_heads": 32, "num_key_value_heads": 4, "head_dim": head_dim,
+            "vocab_size": 1024, "hidden_act": "silu", "max_position_embeddings": 40960, "rms_norm_eps": 1e-6,
+            "rope_theta": 1e6, "max_window_layers": 4, "use_sliding_window": false, "moe_intermediate_size": 768,
+            "num_experts": 128, "num_experts_per_tok": 8, "mlp_only_layers": [], "decoder_sparse_step": 1,
+            "norm_topk_prob": true
+        })
+        .to_string()
+    }
+
+    #[cfg(feature = "models-qwen")]
     #[test]
-    fn an_auto_cache_is_quantized_only_when_experts_leave_the_gpu() -> Result<()> {
-        use crate::PagedCacheType;
-        let resident = || Ok(true);
-        let crowded = || Ok(false);
-        let q8 = PagedCacheType::Quant { k: 8, v: 8 };
-        assert_eq!(
-            offload_cache_type(PagedCacheType::Auto, true, false, crowded)?,
-            OFFLOAD_CACHE_TYPE
-        );
-        assert_eq!(
-            offload_cache_type(PagedCacheType::Auto, true, true, resident)?,
-            OFFLOAD_CACHE_TYPE
-        );
-        assert_eq!(
-            offload_cache_type(PagedCacheType::Auto, true, false, resident)?,
-            PagedCacheType::Auto
-        );
-        assert_eq!(
-            offload_cache_type(PagedCacheType::Auto, false, true, crowded)?,
-            PagedCacheType::Auto
-        );
-        for pinned in [PagedCacheType::Unquantized, q8] {
-            assert_eq!(offload_cache_type(pinned, true, true, crowded)?, pinned);
+    fn an_auto_cache_turns_8_bit_only_when_experts_leave_the_gpu() -> Result<()> {
+        use crate::PagedCacheType::{Auto, F8E4M3, Quant, Unquantized};
+        let loader = inference_models_qwen::loaders::Qwen3MoELoader;
+        let config = dense_attention_moe(128);
+        let chosen = |cache, leave| offload_cache_type(cache, leave, &loader, &config);
+        assert_eq!(chosen(Auto, true)?, Quant { k: 8, v: 8 });
+        assert_eq!(chosen(Auto, false)?, Auto);
+        for asked in [Unquantized, F8E4M3, Quant { k: 3, v: 3 }] {
+            assert_eq!(chosen(asked, true)?, asked);
         }
+        // the formats store groups of a head's values, which these heads do not fill
+        let narrow = dense_attention_moe(48);
+        assert_eq!(offload_cache_type(Auto, true, &loader, &narrow)?, Auto);
+        Ok(())
+    }
+
+    // Qwen4's and Qwen3.8-Flash-Next's indexer keys are paged beside the K/V, in rows too narrow for the formats
+    #[cfg(feature = "models-qwen")]
+    #[test]
+    fn narrow_indexer_keys_do_not_keep_an_offloaded_cache_unquantized() -> Result<()> {
+        use crate::PagedCacheType::{Auto, Quant};
+        let config = serde_json::json!({
+            "model_type": "qwen3_5_moe_text", "hidden_size": 2560, "num_hidden_layers": 4,
+            "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "vocab_size": 1024,
+            "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 640,
+            "shared_expert_intermediate_size": 640, "full_attention_interval": 4, "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128, "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+            "linear_value_head_dim": 128, "max_position_embeddings": 262144, "rms_norm_eps": 1e-6,
+            "hidden_act": "silu", "tie_word_embeddings": false, "indexer_n_heads": 4, "indexer_kv_heads": 1,
+            "indexer_head_dim": 128, "indexer_budget": 2048, "indexer_compress_ratio": 4,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25,
+                "mrope_section": [11, 11, 10]}
+        })
+        .to_string();
+        let loader = inference_models_qwen::loaders::Qwen3_5MoeTextLoader;
+        assert_eq!(
+            offload_cache_type(Auto, true, &loader, &config)?,
+            Quant { k: 8, v: 8 }
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "models-qwen")]
+    fn moe_sizing(config: &str) -> super::super::isq_flow::AutoDeviceMapSizingInputs<'_> {
+        super::super::isq_flow::AutoDeviceMapSizingInputs {
+            loader: &inference_models_qwen::loaders::Qwen3MoELoader,
+            config,
+            sizing: super::super::isq_flow::AutoDeviceMapSizing::PreparedWeightSource,
+            weight_source: None,
+            prepared_weight_source: None,
+            topology: None,
+            organization: Default::default(),
+            weight_filenames: &[],
+            has_lora: false,
+            matformer: None,
+            non_mapped_unpacked: false,
+            moe_expert_cache: None,
+            embeddings_on_host: false,
+            vulkan: false,
+            cuda: false,
+        }
+    }
+
+    #[cfg(feature = "models-qwen")]
+    #[test]
+    fn a_caches_floor_is_counted_in_the_type_it_ends_up_with() -> Result<()> {
+        use crate::{MemoryGpuConfig, PagedCacheType};
+        const TOKENS: usize = 8192;
+        // 4 layers of K and V, 4 heads of 128
+        const VALUES: usize = 4 * 2 * 4 * 128 * TOKENS;
+        let config = dense_attention_moe(128);
+        let sizing = moe_sizing(&config);
+        let floor = |experts_leave| -> Result<_> {
+            let room = MemoryGpuConfig::BestEffortMbAmount {
+                target_mb: 4096,
+                min_mb: None,
+            };
+            let mut cfg = PagedAttentionConfig::new(Some(32), room, PagedCacheType::Auto)?;
+            let devices = [Device::Cpu];
+            settle_offload_cache(
+                &mut cfg,
+                experts_leave,
+                Some(TOKENS),
+                &sizing,
+                DType::BF16,
+                &devices,
+            )?;
+            match cfg.mem_gpu {
+                MemoryGpuConfig::BestEffortMbAmount { min_mb, .. } => Ok(min_mb),
+                _ => Ok(None),
+            }
+        };
+        let mib = |bytes: usize| Some(bytes.div_ceil(crate::pipeline::BYTES_PER_MIB));
+        assert_eq!(floor(false)?, mib(VALUES * 2));
+        assert_eq!(floor(true)?, mib(VALUES * 17 / 16));
+        Ok(())
+    }
+
+    #[test]
+    fn an_offload_plan_keeps_room_for_what_loading_takes_beside_the_weights() {
+        const MIB: usize = 1 << 20;
+        const CAP: usize = 19000 * MIB;
+        // a plan that left 6 MiB spare failed to load, 67 MiB short
+        assert_eq!(spare_beside(CAP, CAP - 6 * MIB, Some(0)), None);
+        assert!(spare_beside(CAP, CAP - 200 * MIB, Some(0)).is_some_and(|spare| spare >= 67 * MIB));
+        assert_eq!(spare_beside(CAP, CAP - 200 * MIB, Some(100 * MIB)), None);
+        // a resident model plans to the byte
+        assert_eq!(spare_beside(CAP, CAP - 6 * MIB, None), Some(6 * MIB));
+    }
+
+    #[cfg(feature = "models-qwen")]
+    #[test]
+    fn a_context_sized_cache_shrinks_with_its_type() -> Result<()> {
+        use crate::{MemoryGpuConfig, PagedCacheType};
+        // 4 layers of K and V, 4 heads of 128, over 40960 tokens
+        const VALUES: usize = 4 * 2 * 4 * 128 * 40960;
+        let config = dense_attention_moe(128);
+        let sizing = moe_sizing(&config);
+        let q8 = PagedCacheType::Quant { k: 8, v: 8 };
+        let target = |default_memory| -> Result<_> {
+            let asked = MemoryGpuConfig::Utilization(0.9);
+            let mut cfg = PagedAttentionConfig::new(Some(32), asked, PagedCacheType::Auto)?;
+            cfg.default_memory = default_memory;
+            let mut cfg = Some(cfg);
+            need_sized_default_cache(&mut cfg, &sizing, DType::BF16, &Device::Cpu)?;
+            let mut cfg = cfg.unwrap();
+            let before = cfg.mem_gpu;
+            store_cache_as(&mut cfg, q8, &sizing, DType::BF16, &Device::Cpu)?;
+            assert_eq!(cfg.cache_type, q8);
+            Ok((before, cfg.mem_gpu))
+        };
+        let mib = |bytes: usize| bytes.div_ceil(crate::pipeline::BYTES_PER_MIB);
+        let (before, after) = target(true)?;
+        assert!(
+            matches!(before, MemoryGpuConfig::BestEffortMbAmount { target_mb, .. } if target_mb == mib(VALUES * 2))
+        );
+        assert!(
+            matches!(after, MemoryGpuConfig::BestEffortMbAmount { target_mb, .. } if target_mb == mib(VALUES * 17 / 16))
+        );
+        // a share of the GPU that was asked for stays that share
+        let (_, after) = target(false)?;
+        assert!(matches!(after, MemoryGpuConfig::Utilization(share) if share == 0.9));
+        Ok(())
+    }
+
+    // only the CUDA kernels read latents, so other builds plan per-head K/V, which can be quantized
+    #[cfg(all(feature = "models-deepseek", feature = "cuda", target_family = "unix"))]
+    #[test]
+    fn a_latent_cache_keeps_the_models_dtype_under_offload() -> Result<()> {
+        use crate::PagedCacheType::Auto;
+        let loader = inference_models_deepseek::loaders::DeepSeekV2Loader;
+        // DeepSeek-V2-Lite's, whose head dims the formats would divide
+        let config = serde_json::json!({
+            "vocab_size": 102400, "hidden_size": 2048, "intermediate_size": 10944, "moe_intermediate_size": 1408,
+            "num_hidden_layers": 27, "num_attention_heads": 16, "n_shared_experts": 2, "n_routed_experts": 64,
+            "num_experts_per_tok": 6, "first_k_dense_replace": 1, "moe_layer_freq": 1, "max_position_embeddings": 163840,
+            "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "rope_scaling": null, "attention_bias": false,
+            "q_lora_rank": null, "qk_rope_head_dim": 64, "kv_lora_rank": 512, "v_head_dim": 128,
+            "qk_nope_head_dim": 128, "n_group": 1, "topk_group": 1
+        })
+        .to_string();
+        assert_eq!(offload_cache_type(Auto, true, &loader, &config)?, Auto);
         Ok(())
     }
 
