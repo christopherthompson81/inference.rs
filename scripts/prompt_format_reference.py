@@ -583,7 +583,6 @@ def tool_definitions(templates, output):
                         bos_token="<s>",
                         eos_token="</s>",
                         unk_token="<unk>",
-                        enable_thinking=True,
                         token_break="",
                     )
                     prompt = rendered[0]

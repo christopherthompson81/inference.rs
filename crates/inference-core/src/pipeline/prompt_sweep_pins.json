@@ -196,18 +196,18 @@
     "user": "9549010305131953594"
   },
   "crates/inference-gguf/templates/rwkv-world.jinja": {
-    "awkward characters": "17665549571654169524",
-    "awkward spaces": "6993358154562601078",
+    "awkward characters": "16554996816655557378",
+    "awkward spaces": "11437424427800307768",
     "awkward tools": "1413725624681336508",
-    "empty": "16233196339251885578",
-    "history": "8545286374624096891",
+    "empty": "7036991439018817116",
+    "history": "1097039122665966645",
     "history no thinking": "13872330523384967804",
     "history thinking": "8545286374624096891",
-    "parts": "11020885859622590539",
-    "system": "1978488065273499821",
-    "tools": "9119740929493572811",
+    "parts": "16364693677990690597",
+    "system": "10631295352548750187",
+    "tools": "7622487518853444517",
     "tools offered": "4353625462358807505",
-    "user": "7905568098909641963"
+    "user": "16936625560642826565"
   },
   "crates/inference-models-deepseek/src/deepseek_ocr/chat_template.jinja": {
     "awkward characters": "3691740389791114359",

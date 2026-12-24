@@ -136,12 +136,12 @@
    "null, system": "Be kind. USER: Hi ASSISTANT:"
   },
   "crates/inference-gguf/templates/rwkv-world.jinja": {
-   "unusual, user": "<s>User: Hi\n\nAssistant: <think>",
-   "unusual, system": "<s>System: Be kind.\n\nUser: Hi\n\nAssistant: <think>",
-   "sparse, user": "<s>User: Hi\n\nAssistant: <think>",
-   "sparse, system": "<s>System: Be kind.\n\nUser: Hi\n\nAssistant: <think>",
-   "null, user": "<s>User: Hi\n\nAssistant: <think>",
-   "null, system": "<s>System: Be kind.\n\nUser: Hi\n\nAssistant: <think>"
+   "unusual, user": "<s>User: Hi\n\nAssistant:",
+   "unusual, system": "<s>System: Be kind.\n\nUser: Hi\n\nAssistant:",
+   "sparse, user": "<s>User: Hi\n\nAssistant:",
+   "sparse, system": "<s>System: Be kind.\n\nUser: Hi\n\nAssistant:",
+   "null, user": "<s>User: Hi\n\nAssistant:",
+   "null, system": "<s>System: Be kind.\n\nUser: Hi\n\nAssistant:"
   },
   "crates/inference-models-deepseek/src/deepseek_ocr/chat_template.jinja": {
    "unusual, user": "<s>Hi",
@@ -214,6 +214,14 @@
    "sparse, system": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":\"\",\"name\":\"ping\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"The time\",\"name\":\"now\",\"parameters\":{},\"strict\":false},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>Be kind.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Hi<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>",
    "null, user": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":null,\"name\":\"ping\",\"parameters\":null,\"strict\":null},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Hi<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>",
    "null, system": "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|># Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n[{\"function\":{\"description\":null,\"name\":\"ping\",\"parameters\":null,\"strict\":null},\"type\":\"function\"}]\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\"<|sep|>Be kind.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>Hi<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+  },
+  "crates/inference-models-llama/src/cogvlm/chat_template.jinja": {
+   "unusual, user": "<s>Question: Hi Answer:",
+   "unusual, system": "<s>Question: Be kind.\nHi Answer:",
+   "sparse, user": "<s>Question: Hi Answer:",
+   "sparse, system": "<s>Question: Be kind.\nHi Answer:",
+   "null, user": "<s>Question: Hi Answer:",
+   "null, system": "<s>Question: Be kind.\nHi Answer:"
   },
   "crates/inference-models-llama/src/glm_asr/chat_template.jinja": {
    "unusual, user": "<|user|>\nHi<|assistant|>\n",

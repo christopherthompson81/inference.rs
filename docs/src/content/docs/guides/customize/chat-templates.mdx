@@ -137,7 +137,7 @@ Variables available at render time:
   that only reads parts (`message['content'][0]['text']`) gets every string as a list of one text part.
 - `add_generation_prompt`: true when building a prompt for generation.
 - `bos_token`, `eos_token`, `unk_token`: model special tokens.
-- `enable_thinking`: resolved thinking toggle; defaults to true when the request specifies neither control.
+- `enable_thinking`: resolved thinking toggle; undefined when the request specifies neither control, so the template's own default applies.
 - `reasoning_effort`, `reasoning_strength`: the same explicit `off`, `low`, `medium`, `high`, or `xhigh` value. Both are undefined when effort is omitted.
 - `tools` and `builtin_tools`: present only when the request carries tool schemas.
 - `token_break`: writes nothing, and the text before it is tokenized apart from the text after it, for models whose own encoder does so.

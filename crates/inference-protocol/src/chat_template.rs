@@ -962,13 +962,14 @@ pub fn render_chat_template(
     }
 
     let reasoning_controls = resolve_reasoning_controls(enable_thinking, reasoning_effort)?;
+    let thinking_off = reasoning_controls.enable_thinking == Some(false);
     let inkling = crate::reasoning_parsers::tag_based::is_inkling_template(&resolved_template);
     // Inkling reads only an effort, where off is `none`; unset it defaults to thinking
     let atem_effort =
         is_atem_tool_template(&resolved_template) && resolved_template.contains(ATEM_EFFORT_MARKER);
-    let reasoning_effort_value = if inkling && !reasoning_controls.enable_thinking {
+    let reasoning_effort_value = if inkling && thinking_off {
         Value::from(INKLING_NO_EFFORT)
-    } else if atem_effort && !reasoning_controls.enable_thinking {
+    } else if atem_effort && thinking_off {
         Value::from(ATEM_LEAST_EFFORT)
     } else {
         reasoning_controls
@@ -977,10 +978,10 @@ pub fn render_chat_template(
             .unwrap_or(Value::UNDEFINED)
     };
     // Seed-OSS reads thinking off as a zero budget; left undefined, its template thinks without one
-    let thinking_budget = if reasoning_controls.enable_thinking {
-        Value::UNDEFINED
-    } else {
+    let thinking_budget = if thinking_off {
         Value::from(NO_THINKING_BUDGET)
+    } else {
+        Value::UNDEFINED
     };
 
     // Detect builtin tools from the tools list
@@ -1034,7 +1035,8 @@ pub fn render_chat_template(
             eos_token => eos_tok,
             unk_token => unk_tok,
             builtin_tools => builtin_tools,
-            enable_thinking => reasoning_controls.enable_thinking,
+            // undefined where nobody asked, so the template's own default holds
+            enable_thinking => reasoning_controls.enable_thinking.map_or(Value::UNDEFINED, Value::from),
             reasoning_effort => &reasoning_effort_value,
             reasoning_strength => &reasoning_effort_value,
             thinking_budget => &thinking_budget,
@@ -1059,13 +1061,13 @@ pub fn render_chat_template(
         rendered.push_str("<|turn>model\n");
     }
     // Inkling opens a thinking block even at effort 0, so a reply without thinking starts in its text block
-    if inkling && add_generation_prompt && !reasoning_controls.enable_thinking {
+    if inkling && add_generation_prompt && thinking_off {
         rendered.push_str(INKLING_TEXT_REPLY);
     }
     // with a tool to call only the level drops: forbidding its reasoning message makes Glimmer call tools needlessly
     if atem_effort
         && add_generation_prompt
-        && !reasoning_controls.enable_thinking
+        && thinking_off
         && inputs.tools.is_empty()
         && rendered.ends_with(ATEM_GENERATION_PROMPT)
     {
@@ -1126,11 +1128,7 @@ mod tests {
         preprocess_gemma4_tool_messages, render_chat_template, template_tool_call_format,
     };
     use crate::text_origin::set_engine_text;
-    use crate::{
-        Function, Tool,
-        request::{DEFAULT_ENABLE_THINKING, MessageContent},
-        tools::ToolCallFormat,
-    };
+    use crate::{Function, Tool, request::MessageContent, tools::ToolCallFormat};
 
     /// What `template` writes itself for one user message of `content`, each piece apart, or `None` when unknown.
     fn written(template: &str, content: &str, engine: &[std::ops::Range<usize>]) -> Option<String> {
@@ -1404,7 +1402,7 @@ mod tests {
             apply_chat_template_to(
                 vec![user_text_message("a<b>c<b>")],
                 false,
-                Some(DEFAULT_ENABLE_THINKING),
+                None,
                 None,
                 &ChatTemplateValue(Either::Left(source.to_string())),
                 None,
@@ -1649,40 +1647,34 @@ mod tests {
     }
 
     #[test]
-    fn unspecified_thinking_enables_template_thinking() {
-        let template = ChatTemplateValue(Either::Left(
-            "{% if enable_thinking is defined and enable_thinking %}<|think|>{% endif %}{{ bos_token }}{{ messages[0]['content'] }}".to_string(),
-        ));
-        let messages = vec![user_text_message("hello")];
-
-        let rendered = apply_chat_template_to(
-            messages,
-            false,
-            None,
-            None,
-            &template,
-            Some("<bos>".to_string()),
-            None,
-            None,
-            vec![],
-        )
-        .unwrap();
-        let enabled = apply_chat_template_to(
-            vec![user_text_message("hello")],
-            false,
-            Some(true),
-            None,
-            &template,
-            Some("<bos>".to_string()),
-            None,
-            None,
-            vec![],
-        )
-        .unwrap();
-
-        const { assert!(DEFAULT_ENABLE_THINKING) };
-        assert_eq!(rendered, "<|think|><bos>hello");
-        assert_eq!(rendered, enabled);
+    fn unspecified_thinking_is_left_to_the_template() {
+        let render = |source: &str, enable_thinking, effort| {
+            apply_chat_template_to(
+                vec![user_text_message("hello")],
+                false,
+                enable_thinking,
+                effort,
+                &ChatTemplateValue(Either::Left(source.to_string())),
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap()
+        };
+        let off_unless_asked =
+            "{% if enable_thinking is defined and enable_thinking %}on{% else %}off{% endif %}";
+        let on_unless_told = "{% if enable_thinking is defined and enable_thinking is false %}off{% else %}on{% endif %}";
+        let on_by_default = "{% if enable_thinking | default(true) %}on{% else %}off{% endif %}";
+        assert_eq!(render(off_unless_asked, None, None), "off");
+        assert_eq!(render(on_unless_told, None, None), "on");
+        assert_eq!(render(on_by_default, None, None), "on");
+        for source in [off_unless_asked, on_unless_told, on_by_default] {
+            assert_eq!(render(source, Some(true), None), "on");
+            assert_eq!(render(source, Some(false), None), "off");
+            assert_eq!(render(source, None, Some(ReasoningEffort::Low)), "on");
+            assert_eq!(render(source, None, Some(ReasoningEffort::Off)), "off");
+        }
     }
 
     // EXAONE 4's template skips its system turn with `continue` and passes json.dumps' `ensure_ascii`
@@ -1800,7 +1792,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(rendered, "no-effort:no-strength:enabled");
+        assert_eq!(rendered, "no-effort:no-strength:disabled");
     }
 
     #[test]
