@@ -115,3 +115,110 @@ averaged shared expert.
   GPT-2's split, over composed characters. The second takes digits in threes from the right, then words with their marks.
 - A test's edit was no mistake: without `layer_types` the mixture of experts derives the published ones.
 - Quantizing Mistral Small 4 on load now stops at the stacked experts, which the FP8 layer dequantized as one matrix there.
+
+## Run 9 - 2026-12-24 03:46
+
+Command: `scripts/local_ci.sh --tests [--cuda] --filter=...` over the tests above, then `scripts/published_tiny_reference.py
+cohere2_moe` and `scripts/small_vlm_tiny_reference.py command_a_plus` with changed weights.
+
+Question: why do Cohere's mixtures of experts match Transformers on the CPU (1e-5) and not on CUDA (2.4 on `cohere2_moe`'s
+prefill, 1.5 on `command_a_plus`)?
+
+Finding: ties in the fixtures' routers. Transformers itself, run in bf16 on the CPU, picks other experts than in f32 at four
+positions of `cohere2_moe` and is off by up to 2.04 there; the margins between the last chosen expert and the next were as
+small as 0.0004. The generator now takes the first seed where every margin is above 0.01. In `command_a_plus`, with
+hundreds of image tokens, each of two experts is chosen instead, so that model's test no longer covers which experts are
+picked; `cohere2_moe` does. Then `command_a_plus` was still at 0.061 against a tolerance of 0.06; Transformers in f16 is off
+by up to 0.092 there, so the text weights were made smaller. No tolerance changed. All pass on the CPU and CUDA.
+
+Implication: a mixture-of-experts fixture has to be checked in half precision by its reference before our CUDA run says
+anything.
+
+## Run 10 - 2026-12-24 03:50
+
+Command: the same tests on the CPU with one fix at a time taken out, then `scripts/local_ci.sh --slim`.
+
+Question: does each test fail without its fix?
+
+Finding:
+
+| Taken out | Result |
+| --- | --- |
+| plain embedding of an FP8 checkpoint | `mistral_small4` does not load |
+| halved sum of routed and shared experts | `command_a_plus` off by 3.0 |
+| the same halving added to dots.llm1 | `dots1` off by 1.49 |
+| Command A's line breaks | `command_a_plus` finds no image tokens |
+| Mistral 4's query temperature in a GGUF | `mistral_small4` off by 0.39 to 2.5 from the GGUF alone |
+| Pixtral's cut to whole merges | `mistral_small4` fails |
+| Cohere2 MoE's pre-tokenizer | the tokenizer profile test fails |
+
+`--slim` passes for every family alone, `models-deepseek` included.
+
+## Run 11 - 2026-12-24 03:56
+
+Command: `llama-perplexity --kl-divergence-base` on the CPU, then the `perplexity` example with `--kld-base` on CUDA, over
+Command R7B's Q4_K_M GGUF: 4 chunks of 512 tokens, then 1 of 6144, past its window of 4096. Then a chat through the CLI.
+
+Question: does Cohere2 match llama.cpp on real weights, and does its window?
+
+Finding:
+
+| Context | PPL ours | PPL llama.cpp | KLD mean | KLD median | Same top token |
+| --- | --- | --- | --- | --- | --- |
+| 4 x 512 | 11.2752 | 11.2675 | 0.00101 | 0.00052 | 98.43% |
+| 6144 | 9.3523 | 9.3541 | 0.00042 | | 98.86% |
+
+The chat answers a question of fact and writes a correct small function.
+
+## Run 12 - 2026-12-24 04:06
+
+Command: the same over North-Mini-Code-1.0 (30B mixture of experts) in a 2-bit GGUF of 9.2 GiB, 4 x 512, then a chat on the CPU.
+
+Question: does Cohere2 MoE match llama.cpp on real weights?
+
+Finding: first, the file did not load: it names its pre-tokenizer `tiny_aya`, which llama.cpp reads with the same patterns as
+`cohere2moe`. With that name added: PPL 13.3985 against 13.4705, KLD mean 0.01275, median 0.00655, p99 0.102, same top token
+95.88%. On the CPU the chat answers an arithmetic question and one of fact. The larger KLD than Run 11's was not split into
+its causes; a 2-bit mixture of experts magnifies rounding.
+
+The scoring run peaked at 12.8 GB on the GPU, 11.6 of them its own: over the 10 GB meant for this work. A repeat needs
+expert offload.
+
+## Run 13 - 2026-12-24 04:16
+
+Command: `scripts/published_tiny_reference.py dots3` with transformers 5.27, then variants of it with attention, window or
+sparse selection taken out.
+
+Question: Transformers and llama.cpp were 4 to 8 logits apart on the tiny dots3-note. Which is wrong, and where?
+
+Finding: two causes, neither in the published weights.
+
+- The converter: with a transformers that knows the model, `AutoConfig` moves `rope_theta` into `rope_parameters`, and the
+  GGUF gets the window's theta for every layer. Reading `config.json` directly fixes the fixture. Then dense attention and the
+  window agree to 1e-5.
+- llama.cpp's graph rotates the indexer's queries and keys in halves; Transformers and SGLang rotate them in adjacent
+  pairs. With the indexer's rows reordered so that halves are pairs, llama.cpp matches Transformers at every position. So
+  llama.cpp selects other tokens than the reference once a prompt is longer than `index_topk` (2048).
+
+Implication: the golden is Transformers'. Our indexer already rotated in pairs.
+
+## Run 14 - 2026-12-24 04:34
+
+Command: `scripts/local_ci.sh --tests --cuda --filter='test(/^published_tiny::/)'` with a new `dots3` case and
+`answers_the_same_in_a_batch`, three requests of different lengths at once, each checked against the golden's own rows.
+
+Question: does dots3-note's text model match Transformers, and do these models answer the same in a batch?
+
+Finding: alone, dots3-note is within 1.4e-5 of Transformers on the CPU and 4e-3 on CUDA, paged or not, from safetensors and
+from the GGUF. One CUDA step was off by 0.067 at first: a near tie in the sparse selection, where Transformers itself in f16 or
+bf16 selects other tokens than in f32 and is off by up to 1.6. The generator now asks for a clear selection too.
+
+In a batch without paged attention, two older faults of shared code appeared:
+
+- A sliding cache's buffer size and write position follow how its sequence grew (one prompt of 26 tokens, or 24 and two
+  answers), and the batch took the first sequence's for all: a panic where the sizes differ, wrong tokens where only the
+  positions do. Every model with a sliding window was open to it.
+- The sparse indexer kept its keys in one cache per model, so any two requests at once read each other's. DeepSeek-V3.2 and
+  GLM-5 use the same indexer. Its keys now ride in the sequence's own K cache.
+
+Implication: paged attention, the default on CUDA, had neither fault, which is why nothing had shown them.

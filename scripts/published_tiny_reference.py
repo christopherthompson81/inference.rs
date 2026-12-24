@@ -852,7 +852,89 @@ def dots1_weights(c):
     return tensors
 
 
+# hidden_size over each rank is a square, as llama.cpp's converter rounds the latents' scales to bf16
+DOTS3 = {
+    "architectures": ["Dots3NoteForCausalLM"], "apply_mla_qkv_lora_rescale": True, "attention_bias": False,
+    "attention_dropout": 0.0, "attention_gate_type": "headwise", "bos_token_id": 0, "eos_token_id": 1,
+    "first_k_dense_replace": 1, "hidden_act": "silu", "hidden_size": 64, "index_head_dim": 64, "index_n_heads": 8,
+    "index_topk": 10, "initializer_range": 0.02, "intermediate_size": 96, "kv_lora_rank": 4,
+    "layer_types": ["full_attention"] + ["sliding_attention"] * 2 + ["full_attention"],
+    "max_position_embeddings": 512, "model_type": "dots3_note", "moe_intermediate_size": 48, "moe_layer_freq": 1,
+    "n_routed_experts": 6, "n_shared_experts": 1, "norm_topk_prob": True, "num_attention_heads": 4,
+    "num_experts_per_tok": 2, "num_hidden_layers": 4, "num_key_value_heads": 4, "pretraining_tp": 1, "q_lora_rank": 16,
+    "qk_nope_head_dim": 16, "qk_rope_head_dim": 8, "rms_norm_eps": 1e-05, "rope_scaling": None, "rope_theta": 80000000.0,
+    "routed_scaling_factor": 1.0, "scoring_func": "sigmoid", "sliding_window_size": 9,
+    "swa_attention_gate_type": "headwise", "swa_head_dim": 32, "swa_kv_lora_rank": 16, "swa_num_attention_heads": 2,
+    "swa_num_key_value_heads": 2, "swa_q_lora_rank": 16, "swa_qk_nope_head_dim": 24, "swa_qk_rope_head_dim": 8,
+    "swa_rope_theta": 50000.0, "swa_v_head_dim": 16, "tie_word_embeddings": False, "topk_method": "noaux_tc",
+    "torch_dtype": "bfloat16", "use_cache": True, "v_head_dim": 16, "vocab_size": VOCAB,
+    # the towers' widths alone, for transformers to accept the config
+    "vision_config": {"adapter_out_dim": 64}, "audio_config": {"whisper_adapter_out_dim": 64},
+}
+
+
+def dots3_attention(c, p, sliding):
+    of = lambda name: c[f"swa_{name}" if sliding else name]
+    hidden, heads, rope = c["hidden_size"], of("num_attention_heads"), of("qk_rope_head_dim")
+    q, kv, nope, value = of("q_lora_rank"), of("kv_lora_rank"), of("qk_nope_head_dim"), of("v_head_dim")
+    shapes = {"q_a_proj": (q, hidden), "q_b_proj": (heads * (nope + rope), q), "kv_a_proj_with_mqa": (kv + rope, hidden),
+              "kv_b_proj": (heads * (nope + value), kv), "o_proj": (hidden, heads * value), "g_proj": (heads, hidden)}
+    norms = {"q_a_layernorm": q, "kv_a_layernorm": kv, "k_rope_only_layernorm": rope}
+    if not sliding:
+        width, indexers = c["index_head_dim"], c["index_n_heads"]
+        shapes |= {"indexer.wk": (width, hidden), "indexer.wq_b": (indexers * width, q),
+                   "indexer.weights_proj": (indexers, hidden)}
+        norms["indexer.k_norm"] = width
+    tensors = {f"{p}.{name}.weight": rand(*shape) for name, shape in shapes.items()}
+    tensors |= {f"{p}.{name}.weight": norm(width, BF16) for name, width in norms.items()}
+    if not sliding:
+        tensors[f"{p}.indexer.k_norm.bias"] = rand(c["index_head_dim"])
+    return tensors
+
+
+def dots3_weights(c):
+    hidden = c["hidden_size"]
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden, std=1.0), "model.norm.weight": norm(hidden, BF16),
+               "lm_head.weight": rand(VOCAB, hidden)}
+    for layer, kind in enumerate(c["layer_types"]):
+        p = f"model.layers.{layer}"
+        tensors |= dots3_attention(c, f"{p}.self_attn", kind == "sliding_attention")
+        tensors |= {f"{p}.{name}.weight": norm(hidden, BF16) for name in ["input_layernorm", "post_attention_layernorm"]}
+        if layer < c["first_k_dense_replace"]:
+            blocks = {"mlp": c["intermediate_size"]}
+        else:
+            experts = [f"mlp.experts.{expert}" for expert in range(c["n_routed_experts"])]
+            blocks = dict.fromkeys([*experts, "mlp.shared_experts"], c["moe_intermediate_size"])
+            tensors[f"{p}.mlp.gate.weight"] = rand(c["n_routed_experts"], hidden)
+            tensors[f"{p}.mlp.gate.e_score_correction_bias"] = rand(c["n_routed_experts"], std=0.5).float()
+        for name, ff in blocks.items():
+            tensors |= {f"{p}.{name}.{part}.weight": rand(*shape) for part, shape in {
+                "gate_proj": (ff, hidden), "up_proj": (ff, hidden), "down_proj": (hidden, ff)}.items()}
+    return tensors
+
+
+# the text model alone; transformers has dots3-note from 5.27 on
+def dots3_model(checkpoint):
+    from transformers import Dots3NoteForCausalLM
+
+    # the published config leaves these to defaults of the published sizes
+    sizes = {"pad_token_id": None, "shared_experts_intermediate_size": DOTS3["moe_intermediate_size"]}
+    model, info = Dots3NoteForCausalLM.from_pretrained(
+        checkpoint, dtype=torch.float32, attn_implementation="eager", output_loading_info=True, **sizes)
+    assert not any(info.values()), info
+    return model.eval()
+
+
 # llama.cpp's converter knows only the published shapes and vocabulary
+def patch_dots3_converter():
+    from conversion.base import ModelBase, TextModel
+    from conversion.dots3 import Dots3NoteModel
+
+    Dots3NoteModel.set_vocab = TextModel._set_vocab_gpt2
+    # a transformers that knows the model moves `rope_theta` where the converter misses it
+    ModelBase.load_hparams = staticmethod(lambda folder, *_, **__: json.loads((folder / "config.json").read_text()))
+
+
 def patch_plamo_converter():
     from conversion.base import TextModel
     from conversion.plamo import Plamo2Model, Plamo3Model, PlamoModel
@@ -885,13 +967,17 @@ CASES = {
     "cohere2": (COHERE2, cohere_weights, transformers_model, "command-r"),
     "cohere2_moe": (COHERE2_MOE, cohere_weights, transformers_model, "cohere2moe"),
     "dots1": (DOTS1, dots1_weights, transformers_model, "qwen2"),
+    "dots3": (DOTS3, dots3_weights, dots3_model, "qwen2"),
 }
 # llama.cpp has no truncate=false for YaRN's range
-LLAMA_CPP_DIFFERS = {"plamo3"}
+# and rotates the dots3 indexer's keys in halves; SGLang and transformers rotate them in pairs
+LLAMA_CPP_DIFFERS = {"plamo3", "dots3"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
-CLEAR_ROUTES = {"cohere2_moe"}
+CLEAR_ROUTES = {"cohere2_moe", "dots3"}
 ROUTER_MARGIN = 0.01
+# the same for the last token a sparse layer selects, over the range of the selected scores
+SELECTION_MARGIN = 0.005
 # llama.cpp has neither PLaMo 2's window nor its local RoPE base, and stops on a graph this small
 # and writes over the 8192 image tokens of the published Chameleon vocabulary, whatever the file's size
 # and reads Command R+'s q and k norms only where there are 64 layers or more
@@ -903,7 +989,10 @@ def routes_are_clear(model, prompt):
     margins = []
 
     def record(gate, _, output):
-        logits = output[0].sort(-1, descending=True).values
+        logits = output[0]
+        if hasattr(gate, "e_score_correction_bias"):
+            logits = logits.sigmoid() + gate.e_score_correction_bias
+        logits = logits.sort(-1, descending=True).values
         margins.append((logits[:, gate.top_k - 1] - logits[:, gate.top_k]).min().item())
 
     hooks = [gate.register_forward_hook(record) for gate in gates]
@@ -911,6 +1000,28 @@ def routes_are_clear(model, prompt):
     for hook in hooks:
         hook.remove()
     return min(margins) > ROUTER_MARGIN
+
+
+def selections_are_clear(model, prompt):
+    code = sys.modules[type(model).__module__]
+    select, margins = code.select_topk_indices, []
+
+    def record(scores, budget, **kwargs):
+        if scores.shape[-1] > budget:
+            ranked = scores.sort(-1, descending=True).values
+            first, last, next_one = ranked[..., 0], ranked[..., budget - 1], ranked[..., budget]
+            some_left = next_one.isfinite()
+            margins.extend(((last - next_one) / (first - next_one))[some_left].tolist())
+        return select(scores, budget, **kwargs)
+
+    code.select_topk_indices = record
+    greedy(model, prompt)
+    code.select_topk_indices = select
+    return min(margins) > SELECTION_MARGIN
+
+
+def choices_are_clear(name, model, prompt):
+    return routes_are_clear(model, prompt) and (name != "dots3" or selections_are_clear(model, prompt))
 
 
 def main():
@@ -937,7 +1048,7 @@ def main():
                 prompt = torch.randint(len(SPECIALS), VOCAB - 5, (PROMPT_LEN,)).tolist()
                 (work / str(seed)).mkdir(exist_ok=True)
                 checkpoint = llama_cpp.write_checkpoint(work / str(seed) / name, config, tensors)
-                if name not in CLEAR_ROUTES or routes_are_clear(python_model(checkpoint), prompt):
+                if name not in CLEAR_ROUTES or choices_are_clear(name, python_model(checkpoint), prompt):
                     break
             if name.startswith("chameleon"):
                 name_image_tokens(checkpoint)
@@ -949,6 +1060,8 @@ def main():
             gguf = out / "model.gguf"
             if name.startswith("plamo"):
                 patch_plamo_converter()
+            if name == "dots3":
+                patch_dots3_converter()
             if name.startswith(("internlm", "minicpm")):
                 patch_sentencepiece_converters()
             # the muP scales the converter multiplies in take a weight past bf16's digits
