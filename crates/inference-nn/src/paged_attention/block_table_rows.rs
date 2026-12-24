@@ -22,7 +22,7 @@ impl BlockTableRows for [Vec<usize>] {
 
 impl BlockTableRows for Vec<Vec<usize>> {
     fn len(&self) -> usize {
-        self.as_slice().len()
+        self.len()
     }
 
     fn row(&self, index: usize) -> &[usize] {

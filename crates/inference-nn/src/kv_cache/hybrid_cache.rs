@@ -2996,6 +2996,197 @@ impl HybridCache {
     }
 }
 
+impl PastKvLenCache for HybridCache {
+    fn get_past_kv_len(&self) -> Result<usize> {
+        for cache in &self.caches {
+            if let HybridLayerCache::Attention(kv) = cache {
+                return Ok(kv.current_seq_len());
+            }
+        }
+        Ok(0)
+    }
+}
+
+/// Snapshot of a single recurrent layer's state for prefix caching.
+#[derive(Clone, Debug)]
+pub struct RecurrentStateSnapshot {
+    pub conv_state: Tensor,
+    pub recurrent_state: Tensor,
+    pub state_layout: RecurrentStateLayout,
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[derive(Clone, Debug)]
+pub struct RecurrentCheckpointStateSnapshot {
+    states: Vec<RecurrentStateSnapshot>,
+    checkpoint_lanes: usize,
+    speculative_storage: RecurrentSpeculativeStorage,
+    committed_lane: usize,
+}
+
+impl HybridCache {
+    #[cfg(test)]
+    fn restore_recurrent_state(
+        &mut self,
+        sequence_id: usize,
+        slot_idx: usize,
+        snapshots: &[RecurrentStateSnapshot],
+    ) -> Result<()> {
+        self.ensure_recurrent_slot_owned(slot_idx, RecurrentSlotOwner::Sequence(sequence_id))?;
+        self.clear_slot_for_restore(slot_idx)?;
+        let physical_slot = self.physical_slot(slot_idx, 0)?;
+        let physical_slot = u32::try_from(physical_slot).map_err(|_| {
+            inference_tensor::Error::msg(format!(
+                "recurrent physical slot {physical_slot} exceeds u32"
+            ))
+        })?;
+        let mut snap_iter = snapshots.iter();
+        for cache in &mut self.caches {
+            if let HybridLayerCache::Recurrent(pool) = cache {
+                let snap = snap_iter.next().expect("one snapshot per recurrent layer");
+                let conv = snap.conv_state.to_device(pool.device())?;
+                let recurrent = snap.recurrent_state.to_device(pool.device())?;
+                let idx_tensor = Tensor::from_vec(vec![physical_slot], (1,), pool.device())?;
+                pool.scatter_conv_state(&idx_tensor, &conv)?;
+                pool.scatter_recurrent_state(&idx_tensor, &recurrent)?;
+            }
+        }
+        self.initialized_slots[slot_idx] = true;
+        self.refresh_current_batch_mapping()
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    pub fn snapshot_recurrent_checkpoint_state(
+        &self,
+        slot_idx: usize,
+    ) -> Result<RecurrentCheckpointStateSnapshot> {
+        self.ensure_recurrent_slot_initialized(slot_idx)?;
+        let committed_lane = self.committed_lane(slot_idx)?;
+        let physical_slot = self.physical_slot(slot_idx, committed_lane)?;
+        let physical_slot = u32::try_from(physical_slot).map_err(|_| {
+            inference_tensor::Error::msg(format!(
+                "recurrent physical slot {physical_slot} exceeds u32"
+            ))
+        })?;
+        let mut states = Vec::new();
+        for cache in &self.caches {
+            if let HybridLayerCache::Recurrent(pool) = cache {
+                let idx_tensor = Tensor::from_vec(vec![physical_slot], (1,), pool.device())?;
+                states.push(RecurrentStateSnapshot {
+                    conv_state: pool
+                        .gather_conv_state(&idx_tensor)?
+                        .to_device(&Device::Cpu)?,
+                    recurrent_state: pool
+                        .gather_recurrent_state(&idx_tensor)?
+                        .to_device(&Device::Cpu)?,
+                    state_layout: pool.state_layout(),
+                });
+            }
+        }
+        Ok(RecurrentCheckpointStateSnapshot {
+            states,
+            checkpoint_lanes: self.checkpoint_lanes,
+            speculative_storage: self.speculative_storage,
+            committed_lane,
+        })
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    pub fn restore_recurrent_checkpoint_state(
+        &mut self,
+        slot_idx: usize,
+        snapshot: &RecurrentCheckpointStateSnapshot,
+    ) -> Result<()> {
+        self.ensure_recurrent_slot_initialized(slot_idx)?;
+        if snapshot.checkpoint_lanes != self.checkpoint_lanes {
+            inference_tensor::bail!(
+                "recurrent checkpoint lane mismatch: snapshot {}, pool {}",
+                snapshot.checkpoint_lanes,
+                self.checkpoint_lanes
+            );
+        }
+        if snapshot.speculative_storage != self.speculative_storage {
+            inference_tensor::bail!(
+                "recurrent checkpoint storage mismatch: snapshot {:?}, pool {:?}",
+                snapshot.speculative_storage,
+                self.speculative_storage
+            );
+        }
+        let physical_lanes = self.physical_checkpoint_lanes();
+        if snapshot.committed_lane >= physical_lanes {
+            inference_tensor::bail!(
+                "recurrent checkpoint committed lane {} exceeds physical lane count {}",
+                snapshot.committed_lane,
+                physical_lanes
+            );
+        }
+        let pools = self
+            .caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .collect::<Vec<_>>();
+        if snapshot.states.len() != pools.len() {
+            inference_tensor::bail!(
+                "recurrent checkpoint snapshot count mismatch: got {}, expected {}",
+                snapshot.states.len(),
+                pools.len()
+            );
+        }
+        for (pool, state) in pools.into_iter().zip(&snapshot.states) {
+            if state.state_layout != pool.state_layout() {
+                inference_tensor::bail!(
+                    "recurrent state layout mismatch: snapshot {:?}, pool {:?}",
+                    state.state_layout,
+                    pool.state_layout()
+                );
+            }
+            if state.conv_state.dim(0)? != 1 || state.recurrent_state.dim(0)? != 1 {
+                inference_tensor::bail!(
+                    "recurrent checkpoint snapshot must contain its active lane"
+                );
+            }
+        }
+
+        let physical_slot = self.physical_slot(slot_idx, snapshot.committed_lane)?;
+        let physical_slot = u32::try_from(physical_slot).map_err(|_| {
+            inference_tensor::Error::msg(format!(
+                "recurrent physical slot {physical_slot} exceeds u32"
+            ))
+        })?;
+        let logical_slot = u32::try_from(slot_idx).map_err(|_| {
+            inference_tensor::Error::msg(format!("recurrent logical slot {slot_idx} exceeds u32"))
+        })?;
+        self.initialized_slots[slot_idx] = false;
+        self.pristine_zero_slots[slot_idx] = false;
+        let mut states = snapshot.states.iter();
+        for cache in &mut self.caches {
+            if let HybridLayerCache::Recurrent(pool) = cache {
+                let state = states.next().expect("snapshot count checked above");
+                pool.clear_pending_transition_slot(slot_idx)?;
+                pool.clear_deferred_state_slot(slot_idx)?;
+                let idx_tensor = Tensor::from_vec(vec![physical_slot], (1,), pool.device())?;
+                let conv_state = state.conv_state.to_device(pool.device())?;
+                let recurrent_state = state.recurrent_state.to_device(pool.device())?;
+                pool.scatter_conv_state(&idx_tensor, &conv_state)?;
+                pool.scatter_recurrent_state(&idx_tensor, &recurrent_state)?;
+            }
+        }
+
+        let previous_lane = self.committed_lane(slot_idx)?;
+        self.committed_lanes[slot_idx] = snapshot.committed_lane;
+        self.initialized_slots[slot_idx] = true;
+        if previous_lane != snapshot.committed_lane
+            && self
+                .logical_state_indices_host
+                .as_ref()
+                .is_some_and(|slots| slots.contains(&logical_slot))
+        {
+            self.refresh_current_batch_mapping()?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation)]
 mod tests {
@@ -4705,199 +4896,6 @@ mod tests {
             unreachable!()
         };
         pool.conv_state = original_second;
-        Ok(())
-    }
-}
-
-impl PastKvLenCache for HybridCache {
-    fn get_past_kv_len(&self) -> Result<usize> {
-        for cache in &self.caches {
-            if let HybridLayerCache::Attention(kv) = cache {
-                return Ok(kv.current_seq_len());
-            }
-        }
-        Ok(0)
-    }
-}
-
-impl HybridCache {}
-
-/// Snapshot of a single recurrent layer's state for prefix caching.
-#[derive(Clone, Debug)]
-pub struct RecurrentStateSnapshot {
-    pub conv_state: Tensor,
-    pub recurrent_state: Tensor,
-    pub state_layout: RecurrentStateLayout,
-}
-
-#[cfg(any(feature = "cuda", test))]
-#[derive(Clone, Debug)]
-pub struct RecurrentCheckpointStateSnapshot {
-    states: Vec<RecurrentStateSnapshot>,
-    checkpoint_lanes: usize,
-    speculative_storage: RecurrentSpeculativeStorage,
-    committed_lane: usize,
-}
-
-impl HybridCache {
-    #[cfg(test)]
-    fn restore_recurrent_state(
-        &mut self,
-        sequence_id: usize,
-        slot_idx: usize,
-        snapshots: &[RecurrentStateSnapshot],
-    ) -> Result<()> {
-        self.ensure_recurrent_slot_owned(slot_idx, RecurrentSlotOwner::Sequence(sequence_id))?;
-        self.clear_slot_for_restore(slot_idx)?;
-        let physical_slot = self.physical_slot(slot_idx, 0)?;
-        let physical_slot = u32::try_from(physical_slot).map_err(|_| {
-            inference_tensor::Error::msg(format!(
-                "recurrent physical slot {physical_slot} exceeds u32"
-            ))
-        })?;
-        let mut snap_iter = snapshots.iter();
-        for cache in &mut self.caches {
-            if let HybridLayerCache::Recurrent(pool) = cache {
-                let snap = snap_iter.next().expect("one snapshot per recurrent layer");
-                let conv = snap.conv_state.to_device(pool.device())?;
-                let recurrent = snap.recurrent_state.to_device(pool.device())?;
-                let idx_tensor = Tensor::from_vec(vec![physical_slot], (1,), pool.device())?;
-                pool.scatter_conv_state(&idx_tensor, &conv)?;
-                pool.scatter_recurrent_state(&idx_tensor, &recurrent)?;
-            }
-        }
-        self.initialized_slots[slot_idx] = true;
-        self.refresh_current_batch_mapping()
-    }
-
-    #[cfg(any(feature = "cuda", test))]
-    pub fn snapshot_recurrent_checkpoint_state(
-        &self,
-        slot_idx: usize,
-    ) -> Result<RecurrentCheckpointStateSnapshot> {
-        self.ensure_recurrent_slot_initialized(slot_idx)?;
-        let committed_lane = self.committed_lane(slot_idx)?;
-        let physical_slot = self.physical_slot(slot_idx, committed_lane)?;
-        let physical_slot = u32::try_from(physical_slot).map_err(|_| {
-            inference_tensor::Error::msg(format!(
-                "recurrent physical slot {physical_slot} exceeds u32"
-            ))
-        })?;
-        let mut states = Vec::new();
-        for cache in &self.caches {
-            if let HybridLayerCache::Recurrent(pool) = cache {
-                let idx_tensor = Tensor::from_vec(vec![physical_slot], (1,), pool.device())?;
-                states.push(RecurrentStateSnapshot {
-                    conv_state: pool
-                        .gather_conv_state(&idx_tensor)?
-                        .to_device(&Device::Cpu)?,
-                    recurrent_state: pool
-                        .gather_recurrent_state(&idx_tensor)?
-                        .to_device(&Device::Cpu)?,
-                    state_layout: pool.state_layout(),
-                });
-            }
-        }
-        Ok(RecurrentCheckpointStateSnapshot {
-            states,
-            checkpoint_lanes: self.checkpoint_lanes,
-            speculative_storage: self.speculative_storage,
-            committed_lane,
-        })
-    }
-
-    #[cfg(any(feature = "cuda", test))]
-    pub fn restore_recurrent_checkpoint_state(
-        &mut self,
-        slot_idx: usize,
-        snapshot: &RecurrentCheckpointStateSnapshot,
-    ) -> Result<()> {
-        self.ensure_recurrent_slot_initialized(slot_idx)?;
-        if snapshot.checkpoint_lanes != self.checkpoint_lanes {
-            inference_tensor::bail!(
-                "recurrent checkpoint lane mismatch: snapshot {}, pool {}",
-                snapshot.checkpoint_lanes,
-                self.checkpoint_lanes
-            );
-        }
-        if snapshot.speculative_storage != self.speculative_storage {
-            inference_tensor::bail!(
-                "recurrent checkpoint storage mismatch: snapshot {:?}, pool {:?}",
-                snapshot.speculative_storage,
-                self.speculative_storage
-            );
-        }
-        let physical_lanes = self.physical_checkpoint_lanes();
-        if snapshot.committed_lane >= physical_lanes {
-            inference_tensor::bail!(
-                "recurrent checkpoint committed lane {} exceeds physical lane count {}",
-                snapshot.committed_lane,
-                physical_lanes
-            );
-        }
-        let pools = self
-            .caches
-            .iter()
-            .filter_map(HybridLayerCache::as_recurrent_pool)
-            .collect::<Vec<_>>();
-        if snapshot.states.len() != pools.len() {
-            inference_tensor::bail!(
-                "recurrent checkpoint snapshot count mismatch: got {}, expected {}",
-                snapshot.states.len(),
-                pools.len()
-            );
-        }
-        for (pool, state) in pools.into_iter().zip(&snapshot.states) {
-            if state.state_layout != pool.state_layout() {
-                inference_tensor::bail!(
-                    "recurrent state layout mismatch: snapshot {:?}, pool {:?}",
-                    state.state_layout,
-                    pool.state_layout()
-                );
-            }
-            if state.conv_state.dim(0)? != 1 || state.recurrent_state.dim(0)? != 1 {
-                inference_tensor::bail!(
-                    "recurrent checkpoint snapshot must contain its active lane"
-                );
-            }
-        }
-
-        let physical_slot = self.physical_slot(slot_idx, snapshot.committed_lane)?;
-        let physical_slot = u32::try_from(physical_slot).map_err(|_| {
-            inference_tensor::Error::msg(format!(
-                "recurrent physical slot {physical_slot} exceeds u32"
-            ))
-        })?;
-        let logical_slot = u32::try_from(slot_idx).map_err(|_| {
-            inference_tensor::Error::msg(format!("recurrent logical slot {slot_idx} exceeds u32"))
-        })?;
-        self.initialized_slots[slot_idx] = false;
-        self.pristine_zero_slots[slot_idx] = false;
-        let mut states = snapshot.states.iter();
-        for cache in &mut self.caches {
-            if let HybridLayerCache::Recurrent(pool) = cache {
-                let state = states.next().expect("snapshot count checked above");
-                pool.clear_pending_transition_slot(slot_idx)?;
-                pool.clear_deferred_state_slot(slot_idx)?;
-                let idx_tensor = Tensor::from_vec(vec![physical_slot], (1,), pool.device())?;
-                let conv_state = state.conv_state.to_device(pool.device())?;
-                let recurrent_state = state.recurrent_state.to_device(pool.device())?;
-                pool.scatter_conv_state(&idx_tensor, &conv_state)?;
-                pool.scatter_recurrent_state(&idx_tensor, &recurrent_state)?;
-            }
-        }
-
-        let previous_lane = self.committed_lane(slot_idx)?;
-        self.committed_lanes[slot_idx] = snapshot.committed_lane;
-        self.initialized_slots[slot_idx] = true;
-        if previous_lane != snapshot.committed_lane
-            && self
-                .logical_state_indices_host
-                .as_ref()
-                .is_some_and(|slots| slots.contains(&logical_slot))
-        {
-            self.refresh_current_batch_mapping()?;
-        }
         Ok(())
     }
 }

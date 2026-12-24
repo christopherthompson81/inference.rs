@@ -216,42 +216,6 @@ impl From<TextConfig> for mistral::Config {
     }
 }
 
-#[cfg(test)]
-mod quantization_config_tests {
-    use super::*;
-
-    #[test]
-    fn text_quantization_config_reaches_mistral_config() {
-        let text_config: TextConfig = serde_json::from_value(serde_json::json!({
-            "model_type": "mistral",
-            "quantization_config": {
-                "quant_method": "compressed-tensors",
-                "format": "float-quantized",
-                "config_groups": {
-                    "group_0": {
-                        "targets": ["Linear"],
-                        "weights": {
-                            "dynamic": false,
-                            "num_bits": 8,
-                            "strategy": "channel",
-                            "symmetric": true,
-                            "type": "float"
-                        },
-                        "input_activations": null
-                    }
-                }
-            }
-        }))
-        .unwrap();
-        let config: mistral::Config = text_config.into();
-
-        assert!(matches!(
-            config.quantization_config,
-            Some(QuantizedConfig::CompressedTensors { .. })
-        ));
-    }
-}
-
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Config {
     pub perceiver_config: PerceiverConfig,
@@ -928,5 +892,41 @@ impl MultimodalModel for Idefics2 {
                 .expect("encoder cache poisoned")
                 .counters(),
         )
+    }
+}
+
+#[cfg(test)]
+mod quantization_config_tests {
+    use super::*;
+
+    #[test]
+    fn text_quantization_config_reaches_mistral_config() {
+        let text_config: TextConfig = serde_json::from_value(serde_json::json!({
+            "model_type": "mistral",
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {
+                            "dynamic": false,
+                            "num_bits": 8,
+                            "strategy": "channel",
+                            "symmetric": true,
+                            "type": "float"
+                        },
+                        "input_activations": null
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let config: mistral::Config = text_config.into();
+
+        assert!(matches!(
+            config.quantization_config,
+            Some(QuantizedConfig::CompressedTensors { .. })
+        ));
     }
 }

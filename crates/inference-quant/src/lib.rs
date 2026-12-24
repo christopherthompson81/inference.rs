@@ -1196,9 +1196,9 @@ impl IsqBits {
     }
 }
 
-impl TryFrom<&str> for IsqBits {
-    type Error = ();
-    fn try_from(s: &str) -> std::result::Result<Self, ()> {
+impl std::str::FromStr for IsqBits {
+    type Err = ();
+    fn from_str(s: &str) -> std::result::Result<Self, ()> {
         match s {
             "2" => Ok(Self::Two),
             "3" => Ok(Self::Three),
@@ -1243,7 +1243,7 @@ pub fn parse_isq_value(s: &str, device: Option<&Device>) -> std::result::Result<
     let lowered = s.to_lowercase();
 
     // Numeric shorthands resolve via IsqBits
-    if let Ok(bits) = IsqBits::try_from(lowered.as_str()) {
+    if let Ok(bits) = lowered.parse::<IsqBits>() {
         let tp = match device {
             Some(dev) => bits.resolve(dev),
             None => bits.resolve(&Device::Cpu),

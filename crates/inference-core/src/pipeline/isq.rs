@@ -304,7 +304,7 @@ pub(crate) fn format_isq_types(types: &[IsqType]) -> String {
 /// Numeric shorthands (2-8) produce both the non-Metal and Metal variants;
 /// explicit method names resolve to a single variant.
 pub fn expand_isq_value(s: &str) -> anyhow::Result<Vec<IsqType>> {
-    if let Ok(bits) = IsqBits::try_from(s.to_lowercase().as_str()) {
+    if let Ok(bits) = s.to_lowercase().parse::<IsqBits>() {
         return Ok(bits.expand());
     }
     let isq = parse_isq_value(s, None).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -357,7 +357,7 @@ pub fn resolve_uqff_shorthand(input: &str, available_files: &[String]) -> Option
     let lowered = input.to_lowercase();
 
     // Try numeric shorthand first (2/3/4/5/6/8)
-    if let Ok(bits) = IsqBits::try_from(lowered.as_str()) {
+    if let Ok(bits) = lowered.parse::<IsqBits>() {
         for isq_type in bits.expand() {
             let candidate = format!("{isq_type}-0.uqff");
             if available_files.iter().any(|f| f == &candidate) {
