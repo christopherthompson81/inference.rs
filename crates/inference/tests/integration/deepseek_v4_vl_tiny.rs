@@ -38,6 +38,9 @@ use crate::tiny_harness::{
     float_plan, near_one as near_one_std, rand_tensor, synthetic_image, trace,
 };
 
+#[path = "../support/traces.rs"]
+mod traces;
+
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
 const TOKENIZER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -79,6 +82,7 @@ const V_MAX_TOK: usize = 64;
 const WEIGHT_STD: f32 = 0.12;
 const MAX_LEN: usize = 4;
 const LOGPROB_TOL: f32 = 5e-3;
+const UQFF_STEPS: usize = 6;
 #[cfg(feature = "cuda")]
 const CUDA_LOGPROB_TOL: f32 = 5e-3;
 #[cfg(feature = "vulkan")]
@@ -743,6 +747,34 @@ async fn deepseek_v4_vl_published_layout_matches_its_decoded_weights() -> anyhow
         &traces[1],
         LOGPROB_TOL,
     );
+    Ok(())
+}
+
+/// The vision tower is stored too, so a picture is answered from the UQFF alone as by the load that wrote it.
+#[tokio::test]
+async fn deepseek_v4_vl_uqff_reloads_as_written() -> anyhow::Result<()> {
+    let (dir, weights, mut config) = build_tiny_dsv4_vl(0xD504_7003, 0.0)?;
+    save_stored(&publish(&weights, ExpertDtype::Fp4)?.0, dir.path())?;
+    set_quantization(&mut config, ExpertDtype::Fp4);
+    std::fs::write(dir.path().join("config.json"), config.to_string())?;
+    let mut devices = vec!["cpu"];
+    if cfg!(feature = "cuda") && Device::new_cuda(0).is_ok() {
+        devices.push("cuda:0");
+    }
+    for device in devices {
+        let (written, read) = traces::isq_and_uqff_reload_traces(
+            dir.path(),
+            |dir| {
+                MultimodalModelBuilder::new(dir.to_string_lossy())
+                    .with_dtype(ModelDType::F32)
+                    .with_device(device)
+            },
+            || image_request(vec![synthetic_image(20, 28, 1)]),
+            UQFF_STEPS,
+        )
+        .await?;
+        assert_trace_matches("dsv4_vl from UQFF", &written, &read, LOGPROB_TOL);
+    }
     Ok(())
 }
 

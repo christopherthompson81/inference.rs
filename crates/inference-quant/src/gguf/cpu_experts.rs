@@ -60,6 +60,17 @@ pub fn supports(ty: GgufType, cols: usize) -> bool {
         || (cpu_dot::supports_32(ty) && cols.is_multiple_of(ty.block_size()))
 }
 
+/// Whether weights of this type that live on the CPU skip these kernels. They round activations to int8, which changes
+/// what DeepSeek V4's sparse attention selects; experts offloaded from a GPU take them, as its kernels round too.
+pub(super) fn resident_stays_exact(ty: GgufType) -> bool {
+    ty == GgufType::Mxfp4
+}
+
+/// [`supports`] for experts that live on the CPU rather than being offloaded from a GPU.
+pub fn supports_resident(ty: GgufType, cols: usize) -> bool {
+    !resident_stays_exact(ty) && supports(ty, cols)
+}
+
 /// One projection of every expert: `experts` matrices of `rows x cols`, expert-major, as GGUF stores `*_exps`.
 #[derive(Clone, Copy)]
 pub struct CpuExpertProjection<'a> {
@@ -664,6 +675,7 @@ mod tests {
     const PICKS: usize = 8;
     // a UE4M3 byte of exponent 1, mantissa 0
     const NVFP4_TEST_SCALE: u8 = 0x08;
+    const MXFP4_TEST_SCALE: u8 = 120;
 
     fn random_bytes(len: usize, seed: u32) -> Vec<u8> {
         let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(7);
@@ -694,6 +706,11 @@ mod tests {
                 if ty == GgufType::Nvfp4 {
                     // UE4M3 bytes of exponent 1: 0.008 to 0.013 against the doubled E2M1 values
                     block[..4].fill(NVFP4_TEST_SCALE + (r % 7) as u8);
+                    continue;
+                }
+                if ty == GgufType::Mxfp4 {
+                    // E8M0 bytes: 2^-7 and 2^-6
+                    block[0] = MXFP4_TEST_SCALE + (r % 2) as u8;
                     continue;
                 }
                 // the ternary types' scale ends the block
@@ -744,7 +761,7 @@ mod tests {
 
     // the expert types each test runs, with the experts' width: Unsloth's 35B-A3B mix, IQ4_KSS and IQ4_KS throughout
     // (their rows carry a scale), and Unsloth's Flash-Next mixes (IQ4_NL or Q8_0 down over 640)
-    const TYPE_SETS: [([GgufType; 2], usize); 11] = [
+    const TYPE_SETS: [([GgufType; 2], usize); 12] = [
         ([GgufType::Iq3S, GgufType::Iq4Xs], INTER),
         ([GgufType::Iq4Kss, GgufType::Iq4Kss], INTER),
         ([GgufType::Iq4Ks, GgufType::Iq4Ks], INTER),
@@ -758,6 +775,7 @@ mod tests {
         ([GgufType::Iq5Ks, GgufType::Iq6K], INTER),
         // ModelOpt NVFP4 checkpoints' experts, as llama.cpp's blocks
         ([GgufType::Nvfp4, GgufType::Nvfp4], INTER_32),
+        ([GgufType::Mxfp4, GgufType::Mxfp4], INTER_32),
         // the symmetric 1- and 2-bit types
         ([GgufType::Q1_0, GgufType::Q2_0], INTER_32),
         ([GgufType::Tq1_0, GgufType::Tq2_0], INTER),

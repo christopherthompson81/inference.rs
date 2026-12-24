@@ -576,6 +576,52 @@ Finding: V4-Flash-0731 and Vision-Exp hold a DSpark drafter there (`mtp.0.main_p
 refused with a message that names DSpark. V4-Flash-Base's two extra tensors equal the model's own in the 32 rows read
 of each, so using the model's own is right.
 
+## Run 76 - 2026-12-24 17:27
+
+Question: does a UQFF of the published layouts hold the whole model, MTP layer and vision tower included?
+
+Command: `cargo nextest run -p inference --features cuda --test integration -E 'test(/deepseek_v4/) & test(/uqff/)'`,
+each tensor of the checkpoint looked up in the written files, then the reloaded model against the one that wrote them
+
+Finding: no. The residual lacked the norms, the hyper-connections, `wo_a`, the compressors' `ape`, the MTP layer's own
+tensors and the vision tower. With those added the reload still stopped at `layers.2.ffn.gate.bias`: the residual drops
+the bias of every module the UQFF holds, but this one is the router's score correction and not the linear's bias. It now
+drops a bias only when the linear has one. This reaches every model that writes a UQFF.
+
+On CUDA the model that writes a UQFF is served by a reload that takes the residual from the checkpoint, under a config
+stripped of its packing, so `wo_a` came back as raw FP8 codes (a dtype error in the matmul). `wo_a` is now decoded there
+too. Reload against writer: 0 on the CPU and CUDA for FP4 and FP8, all layers or experts only. Against transformers with
+Q8_0 on the CPU: FP4 0.154, FP8 0.167, experts only 0.060 and 0.072.
+
+With MTP on the CPU one decoded token of the experts-only model moves by 1.7e-4, the same in every run: the
+others move by 1e-6, as FP8 weights come back as F32, and the Q8_0 kernel rounds activations to 8 bits.
+
+## Run 77 - 2026-12-24 17:31
+
+Question: can FP4 experts live in host memory, and do they answer as resident ones?
+
+Command: `cargo nextest run -p inference --features cuda --test integration -E 'test(/offloaded_fp4/)'`, 2 experts of
+each layer cached on the GPU
+
+Finding: they had no CPU kernel and loaded resident. The checkpoint's codes and scales are the GGUF MXFP4 block in
+another order, so they go to host memory as such blocks, with an int8 dot product for them. Largest difference from
+transformers, prompt and decode:
+
+| experts | K/V | prompt | decode |
+| --- | --- | --- | --- |
+| resident | F32 | 7.0e-2 | |
+| offloaded | not paged | 8.6e-2 | 7.9e-2 |
+| offloaded | F32 | 8.6e-2 | 8.6e-2 |
+| offloaded | 8 bits | 8.8e-2 | 1.3e-1 |
+
+With each block's scale doubled the test is off by 11.3, so the CPU does run them.
+
+Negative result: giving the CPU's resident MXFP4 experts the int8 kernel too put them 0.08 from transformers, where
+the exact path is at 6e-6, since the rounding moves what V4's sparse attention picks. Resident ones stay exact.
+
+An offloaded model stores its K/V at 8 bits by default, and V4 reads its window from the cache by itself, as floats: it
+failed with a shape error at the first cached step. It now reads quantized rows through the shared gather.
+
 ## Run 70 - 2026-12-23 10:13
 
 Question: how do the models that ship an encoder instead of a template write reasoning, text and calls, and does anything

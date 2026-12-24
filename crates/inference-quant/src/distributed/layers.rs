@@ -2090,8 +2090,8 @@ pub struct CheckpointExpertStack {
     pub scales: Option<Vec<f32>>,
 }
 
-/// A checkpoint's NVFP4 or packed int4 experts under `experts_vb` (`<expert>.<projection>`) as gate, up and down stacks
-/// of llama.cpp blocks, for a device to hold in host memory; None for other formats.
+/// A checkpoint's NVFP4, MXFP4 or packed int4 experts under `experts_vb` (`<expert>.<projection>`) as gate, up and down
+/// stacks of llama.cpp blocks, for a device to hold in host memory; None for other formats.
 pub fn checkpoint_expert_stacks(
     config: &QuantizedConfig,
     experts_vb: &ShardedVarBuilder,
@@ -2131,6 +2131,14 @@ pub fn checkpoint_expert_stacks(
                 crate::packed_int4::expert_blocks(in_dim, out_dim, &builders)?,
                 None,
             ),
+            Some(CheckpointLinearSpec::Mxfp4(names)) => {
+                let Some(bytes) =
+                    crate::mxfp4::MXFP4Layer::expert_blocks(in_dim, out_dim, names, &builders)?
+                else {
+                    return Ok(None);
+                };
+                (crate::GgufType::Mxfp4, bytes, None)
+            }
             _ => return Ok(None),
         };
         stacks.push(CheckpointExpertStack {

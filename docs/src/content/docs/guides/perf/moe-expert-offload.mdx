@@ -9,7 +9,7 @@ A mixture-of-experts model reads only a few of its experts per token, but the ex
 inference serve --format gguf -f Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --moe-expert-cache 64
 ```
 
-It applies to GGUF experts on a CUDA device whose type the CPU expert kernels run (IQ3_S, IQ4_XS, IQ4_KSS, IQ4_NL, Q2_K-Q6_K, Q8_0); other weights and backends load as before.
+It applies to GGUF experts on a CUDA device whose type the CPU expert kernels run (IQ3_S, IQ4_XS, IQ4_KSS, IQ4_NL, Q2_K-Q6_K, Q8_0, MXFP4), and to the FP4 or int4 experts of a safetensors checkpoint (NVFP4, int4, and the MXFP4 ones of DeepSeek V4); other weights and backends load as before.
 
 On a Vulkan device (`--vulkan`) the uncached experts stay in host memory the driver allocates, and the GPU reads a missed expert from there over PCIe rather than the CPU running it, so a step never waits on the host. Missed experts replace the least recently used ones in the cache between steps. It takes GGUF experts of any type the Vulkan expert kernels run except MXFP4, and the loader chooses a cache size as on CUDA. On a discrete GPU `--pa-kv-on-host` moves the attention K/V to host memory as well. On an RTX 3090, unsloth's Qwen4-35B-A3B UD-Q5_K_S (38.4 GiB) caches 196 of 256 experts a layer beside a 32K context and decodes at about 52 tok/s; the same model's UD-IQ4_XS decodes at about 55 tok/s offloaded and 61 resident.
 

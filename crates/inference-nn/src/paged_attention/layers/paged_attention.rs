@@ -452,6 +452,34 @@ fn gather_kv_cache_for_layout(
     }
 }
 
+/// A quantized cache's rows as `[num_tokens, kv heads, head_dim]` F32 keys and values.
+pub fn gather_quantized_kv(
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    block_tables: &Tensor,
+    cu_kv: &Tensor,
+    num_tokens: usize, // Must equal cu_kv[-1].
+    head_dim: usize,
+) -> Result<(Tensor, Tensor)> {
+    // quantized rows carry their scales
+    let scales = CacheScales {
+        #[cfg(all(feature = "cuda", target_family = "unix"))]
+        attention: Fp8AttentionScales::UNIT,
+        k: None,
+        v: None,
+    };
+    gather_kv_cache_for_layout(
+        key_cache,
+        value_cache,
+        scales,
+        block_tables,
+        cu_kv,
+        num_tokens,
+        head_dim,
+        DType::F32,
+    )
+}
+
 fn new_token_lens_from_slot_mapping(
     slot_mapping: &Tensor,
     batch_size: usize,

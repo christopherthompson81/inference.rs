@@ -241,10 +241,14 @@ fn publish_error(context: String, error: std::io::Error, rollback: Result<()>) -
     }
 }
 
-fn is_tracked_module_tensor(name: &str, tracked_keys: &HashSet<&str>) -> bool {
-    name.strip_suffix(".weight")
-        .or_else(|| name.strip_suffix(".bias"))
-        .is_some_and(|module| tracked_keys.contains(module))
+// `tracked` maps each module to whether it has a bias; a router's `gate.bias` corrects its scores and is not the linear's
+fn is_tracked_module_tensor(name: &str, tracked: &HashMap<&str, bool>) -> bool {
+    match name.strip_suffix(".bias") {
+        Some(module) => tracked.get(module) == Some(&true),
+        None => name
+            .strip_suffix(".weight")
+            .is_some_and(|module| tracked.contains_key(module)),
+    }
 }
 
 pub(crate) struct WeightLoadingState {
@@ -705,11 +709,16 @@ pub(crate) fn write_uqff_artifacts(request: UqffWriteRequest<'_>) -> Result<Vec<
         }
     }
     layers.sort_by(|a, b| a.key.cmp(&b.key));
-    let tracked_keys = layers
+    let tracked = layers
         .iter()
-        .map(|module| module.key.as_str())
-        .collect::<HashSet<_>>();
-    residual.retain(|(name, _)| !is_tracked_module_tensor(name, &tracked_keys));
+        .map(|module| {
+            (
+                module.key.as_str(),
+                inference_quant::QuantMethod::has_bias(&*module.ct),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    residual.retain(|(name, _)| !is_tracked_module_tensor(name, &tracked));
 
     let final_output_paths = if types.len() == 1 {
         if output.extension().is_none_or(|ext| ext != "uqff") {
@@ -1890,7 +1899,11 @@ mod tests {
 
     #[test]
     fn tracked_module_weights_are_not_written_as_residuals() {
-        let tracked = HashSet::from(["model.embed_tokens", "model.layers.0.self_attn.q_proj"]);
+        let tracked = HashMap::from([
+            ("model.embed_tokens", false),
+            ("model.layers.0.self_attn.q_proj", true),
+            ("model.layers.0.mlp.gate", false),
+        ]);
         assert!(is_tracked_module_tensor(
             "model.embed_tokens.weight",
             &tracked
@@ -1900,6 +1913,10 @@ mod tests {
             &tracked
         ));
         assert!(!is_tracked_module_tensor("model.norm.weight", &tracked));
+        assert!(!is_tracked_module_tensor(
+            "model.layers.0.mlp.gate.bias",
+            &tracked
+        ));
         assert!(!is_tracked_module_tensor(
             "model.embed_tokens.weight_scale",
             &tracked

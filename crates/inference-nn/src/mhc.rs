@@ -38,7 +38,7 @@ enum HcLinear {
 impl HcLinear {
     fn load(in_dim: usize, out_dim: usize, vb: &ShardedVarBuilder, name: &str) -> Result<Self> {
         let sub = vb.pp(name);
-        if sub.contains_tensor("weight") {
+        if crate::layers::contains_tensor_or_uqff(&sub, "weight") {
             let input_dtype = sub.dtype();
             let proj = inference_quant::linear_no_bias(in_dim, out_dim, &None, sub)?;
             return Ok(Self::Quant { proj, input_dtype });

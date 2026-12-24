@@ -251,7 +251,7 @@ impl UngatedExpertsWeights {
         forward: &MoEForward,
         config: MoEForwardConfig,
     ) -> Result<Option<Tensor>> {
-        use inference_quant::cpu_experts::{CpuExpertGate, CpuExperts, supports};
+        use inference_quant::cpu_experts::{CpuExpertGate, CpuExperts, supports_resident};
         // Vulkan runs the CPU's expert kernels on its host-visible activations until it has its own
         let device = forward.xs.device();
         if !(device.is_cpu() || device.is_vulkan())
@@ -269,7 +269,10 @@ impl UngatedExpertsWeights {
         ) else {
             return Ok(None);
         };
-        if ![up_proj, down_proj].iter().all(|p| supports(p.ty, p.cols)) {
+        if ![up_proj, down_proj]
+            .iter()
+            .all(|p| supports_resident(p.ty, p.cols))
+        {
             return Ok(None);
         }
         let experts = CpuExperts {

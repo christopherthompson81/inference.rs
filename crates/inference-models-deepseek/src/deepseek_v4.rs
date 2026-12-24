@@ -18,7 +18,7 @@ use inference_nn::{
         AuxiliaryRecurrent, Dsv4CsaStream, Dsv4LayerKind, Dsv4LayerState, EitherCache, HybridCache,
         HybridCacheConfig, HybridLayerType, KvCache, RecurrentLayerConfig, RecurrentStateSpec,
     },
-    layers::{Activation, RmsNorm, embedding_with_legacy_tied_uqff},
+    layers::{Activation, RmsNorm, contains_tensor_or_uqff, embedding_with_legacy_tied_uqff},
     mhc::{HyperConnection, HyperHead, unweighted_rms_norm},
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
     moe::{ExpertProjNames, MoEExperts, MoEExpertsConfig},
@@ -55,6 +55,7 @@ const DEFAULT_SWIGLU_LIMIT: f64 = 10.0;
 const DEFAULT_SLIDING_WINDOW: usize = 128;
 const DEFAULT_O_GROUPS: usize = 8;
 const DEFAULT_O_LORA_RANK: usize = 1024;
+const PUBLISHED_FP8_BLOCK: [usize; 2] = [128, 128];
 const DEFAULT_INDEX_N_HEADS: usize = 64;
 const DEFAULT_INDEX_HEAD_DIM: usize = 128;
 const DEFAULT_INDEX_TOPK: usize = 512;
@@ -580,8 +581,8 @@ pub(crate) struct Naming {
 
 impl Naming {
     pub(crate) fn detect(vb: &ShardedVarBuilder) -> Self {
-        let upstream =
-            vb.contains_tensor("embed.weight") && !vb.contains_tensor("model.embed_tokens.weight");
+        let upstream = contains_tensor_or_uqff(vb, "embed.weight")
+            && !contains_tensor_or_uqff(vb, "model.embed_tokens.weight");
         Self { upstream }
     }
 
@@ -630,6 +631,89 @@ impl Naming {
     }
 }
 
+struct CompressorNames {
+    kv: &'static str,
+    gate: &'static str,
+    position_bias: &'static str,
+    norm: &'static str,
+}
+
+struct AttentionNames {
+    q_a: &'static str,
+    q_a_norm: &'static str,
+    q_b: &'static str,
+    kv: &'static str,
+    kv_norm: &'static str,
+    o_a: &'static str,
+    o_b: &'static str,
+    sinks: &'static str,
+}
+
+impl Naming {
+    fn attention(&self) -> AttentionNames {
+        if self.upstream {
+            AttentionNames {
+                q_a: "wq_a",
+                q_a_norm: "q_norm",
+                q_b: "wq_b",
+                kv: "wkv",
+                kv_norm: "kv_norm",
+                o_a: "wo_a",
+                o_b: "wo_b",
+                sinks: "attn_sink",
+            }
+        } else {
+            AttentionNames {
+                q_a: "q_a_proj",
+                q_a_norm: "q_a_norm",
+                q_b: "q_b_proj",
+                kv: "kv_proj",
+                kv_norm: "kv_norm",
+                o_a: "o_a_proj",
+                o_b: "o_b_proj",
+                sinks: "sinks",
+            }
+        }
+    }
+
+    fn gate_bias(&self) -> &'static str {
+        if self.upstream {
+            "bias"
+        } else {
+            "e_score_correction_bias"
+        }
+    }
+
+    // a dense block's (gate, up, down)
+    fn mlp_projections(&self) -> [&'static str; 3] {
+        if self.upstream {
+            ["w1", "w3", "w2"]
+        } else {
+            ["gate_proj", "up_proj", "down_proj"]
+        }
+    }
+
+    fn compressor(&self) -> CompressorNames {
+        let [kv, gate, position_bias, norm] = if self.upstream {
+            ["wkv", "wgate", "ape", "norm"]
+        } else {
+            ["kv_proj", "gate_proj", "position_bias", "kv_norm"]
+        };
+        CompressorNames {
+            kv,
+            gate,
+            position_bias,
+            norm,
+        }
+    }
+}
+
+// a packed layer goes in by its values, since a UQFF's config no longer says how the checkpoint packed it
+pub(crate) fn add_layer(uvb: &UnVarBuilder, layer: &Arc<dyn QuantMethod>) {
+    let weight = layer.dequantize_w().expect("a loaded layer has a weight");
+    uvb.add_tensor("weight", weight);
+}
+
 enum GroupedLinear {
     Dense {
         // [o_groups, in_per_group, o_lora_rank]
@@ -674,24 +758,42 @@ impl GroupedLinear {
                 });
             }
         }
-        if let Some(config) = &cfg.quantization_config
-            && inference_quant::has_fp8_codes(&vb)
-        {
-            let groups = (0..o_groups)
-                .map(|g| {
-                    let rows = o_groups * o_lora_rank;
-                    inference_quant::checkpoint_row_group(
-                        in_per_group,
-                        rows,
-                        g,
-                        o_groups,
-                        config,
-                        &vb,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            return Ok(Self::QuantPerGroup {
-                groups,
+        if inference_quant::has_fp8_codes(&vb) {
+            let rows = o_groups * o_lora_rank;
+            let load = |config: &QuantizedConfig| {
+                (0..o_groups)
+                    .map(|g| {
+                        inference_quant::checkpoint_row_group(
+                            in_per_group,
+                            rows,
+                            g,
+                            o_groups,
+                            config,
+                            &vb,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()
+            };
+            if let Some(config) = &cfg.quantization_config {
+                return Ok(Self::QuantPerGroup {
+                    groups: load(config)?,
+                    in_per_group,
+                });
+            }
+            // serving a UQFF just written reads this from the checkpoint, by a config that no longer names its packing
+            let groups = load(&QuantizedConfig::Fp8 {
+                weight_block_size: Some(PUBLISHED_FP8_BLOCK.to_vec()),
+                activation_scheme: None,
+                fmt: None,
+                modules_to_not_convert: Vec::new(),
+                mxfp4_experts: None,
+            })?
+            .iter()
+            .map(|group| group.dequantize_w()?.to_dtype(vb.dtype()))
+            .collect::<Result<Vec<_>>>()?;
+            return Ok(Self::Dense {
+                w_t: Tensor::stack(&groups, 0)?.transpose(1, 2)?.contiguous()?,
+                o_groups,
                 in_per_group,
             });
         }
@@ -709,6 +811,18 @@ impl GroupedLinear {
             o_groups,
             in_per_group,
         })
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder) -> Result<()> {
+        let weight = match self {
+            Self::Dense { w_t, .. } => w_t.transpose(1, 2)?.contiguous()?.flatten(0, 1)?,
+            Self::QuantPerGroup { groups, .. } => {
+                let groups = groups.iter().map(|group| group.dequantize_w());
+                Tensor::cat(&groups.collect::<Result<Vec<_>>>()?, 0)?
+            }
+        };
+        uvb.add_tensor("weight", weight);
+        Ok(())
     }
 
     // Input `[B, S, o_groups, in_per_group]` -> output `[B, S, o_groups * o_lora_rank]`.
@@ -759,11 +873,12 @@ impl HcaCompressor {
         vb: ShardedVarBuilder,
         naming: Naming,
     ) -> Result<Self> {
-        let (kv_name, gate_name, ape_name, norm_name) = if naming.upstream {
-            ("wkv", "wgate", "ape", "norm")
-        } else {
-            ("kv_proj", "gate_proj", "position_bias", "kv_norm")
-        };
+        let CompressorNames {
+            kv: kv_name,
+            gate: gate_name,
+            position_bias: ape_name,
+            norm: norm_name,
+        } = naming.compressor();
         let kv_proj = inference_quant::linear_no_bias(
             cfg.hidden_size,
             cfg.head_dim,
@@ -786,6 +901,16 @@ impl HcaCompressor {
             position_bias,
             kv_norm,
         })
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder, naming: Naming, with_projections: bool) {
+        let names = naming.compressor();
+        uvb.add_tensor(names.position_bias, self.position_bias.clone());
+        uvb.pp(names.norm).add(&self.kv_norm);
+        if with_projections {
+            add_layer(&uvb.pp(names.kv), &self.kv_proj);
+            add_layer(&uvb.pp(names.gate), &self.gate_proj);
+        }
     }
 
     pub(crate) fn forward_seq(
@@ -837,11 +962,12 @@ impl OverlapStreamModule {
         vb: ShardedVarBuilder,
         naming: Naming,
     ) -> Result<Self> {
-        let (kv_name, gate_name, ape_name, norm_name) = if naming.upstream {
-            ("wkv", "wgate", "ape", "norm")
-        } else {
-            ("kv_proj", "gate_proj", "position_bias", "kv_norm")
-        };
+        let CompressorNames {
+            kv: kv_name,
+            gate: gate_name,
+            position_bias: ape_name,
+            norm: norm_name,
+        } = naming.compressor();
         let kv_proj =
             inference_quant::linear_no_bias(hidden_size, 2 * head_dim, quant_cfg, vb.pp(kv_name))?;
         let gate_proj = inference_quant::linear_no_bias(
@@ -860,6 +986,16 @@ impl OverlapStreamModule {
             position_bias,
             kv_norm,
         })
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder, naming: Naming, with_projections: bool) {
+        let names = naming.compressor();
+        uvb.add_tensor(names.position_bias, self.position_bias.clone());
+        uvb.pp(names.norm).add(&self.kv_norm);
+        if with_projections {
+            add_layer(&uvb.pp(names.kv), &self.kv_proj);
+            add_layer(&uvb.pp(names.gate), &self.gate_proj);
+        }
     }
 
     pub(crate) fn forward_seq(
@@ -1001,6 +1137,28 @@ impl CsaCompressor {
             indexer_q_b,
             indexer_weights_proj,
         })
+    }
+
+    fn add_residual(&self, uvb_attn: &UnVarBuilder, naming: Naming, with_projections: bool) {
+        let compressor = uvb_attn.pp("compressor");
+        let (indexer, indexer_stream, q_b, weights_proj) = if naming.upstream {
+            let indexer = uvb_attn.pp("indexer");
+            let stream = indexer.pp("compressor");
+            let weights_proj = indexer.pp("weights_proj");
+            (indexer, stream, "wq_b", weights_proj)
+        } else {
+            let indexer = compressor.pp("indexer");
+            let weights_proj = indexer.pp("scorer").pp("weights_proj");
+            (compressor.pp("indexer"), indexer, "q_b_proj", weights_proj)
+        };
+        self.main_stream
+            .add_residual(&compressor, naming, with_projections);
+        self.indexer_stream
+            .add_residual(&indexer_stream, naming, with_projections);
+        if with_projections {
+            add_layer(&indexer.pp(q_b), &self.indexer_q_b);
+            add_layer(&weights_proj, &self.indexer_weights_proj);
+        }
     }
 
     // Returns `(compressed_kv, per_query_bias)` where for `S == 1` with `T_comp > topk`,
@@ -1165,13 +1323,13 @@ pub(crate) struct DeepseekV4Attention {
     scaling: f64,
     use_compress_rope: bool,
     q_a_proj: Arc<dyn QuantMethod>,
-    pub(crate) q_a_norm: RmsNorm,
+    q_a_norm: RmsNorm,
     q_b_proj: Arc<dyn QuantMethod>,
     kv_proj: Arc<dyn QuantMethod>,
-    pub(crate) kv_norm: RmsNorm,
+    kv_norm: RmsNorm,
     o_a_proj: GroupedLinear,
     o_b_proj: Arc<dyn QuantMethod>,
-    pub(crate) sinks: Tensor,
+    sinks: Tensor,
     rms_norm_eps: f64,
     pub(crate) compressor: LayerCompressor,
     paged_attn: Option<PagedAttention>,
@@ -1186,60 +1344,47 @@ impl DeepseekV4Attention {
         naming: Naming,
         paged_attn: Option<PagedAttention>,
     ) -> Result<Self> {
-        let (qa_name, qa_norm_name, qb_name, kv_name, kv_norm_name, oa_name, ob_name, sinks_name) =
-            if naming.upstream {
-                (
-                    "wq_a",
-                    "q_norm",
-                    "wq_b",
-                    "wkv",
-                    "kv_norm",
-                    "wo_a",
-                    "wo_b",
-                    "attn_sink",
-                )
-            } else {
-                (
-                    "q_a_proj", "q_a_norm", "q_b_proj", "kv_proj", "kv_norm", "o_a_proj",
-                    "o_b_proj", "sinks",
-                )
-            };
+        let names = naming.attention();
         let q_a_proj = inference_quant::linear_no_bias(
             cfg.hidden_size,
             cfg.q_lora_rank,
             &cfg.quantization_config,
-            vb_attn.pp(qa_name),
+            vb_attn.pp(names.q_a),
         )?;
-        let q_a_norm = RmsNorm::new(cfg.q_lora_rank, cfg.rms_norm_eps, vb_attn.pp(qa_norm_name))?;
+        let q_a_norm = RmsNorm::new(
+            cfg.q_lora_rank,
+            cfg.rms_norm_eps,
+            vb_attn.pp(names.q_a_norm),
+        )?;
         let q_b_proj = inference_quant::linear_no_bias(
             cfg.q_lora_rank,
             cfg.num_attention_heads * cfg.head_dim,
             &cfg.quantization_config,
-            vb_attn.pp(qb_name),
+            vb_attn.pp(names.q_b),
         )?;
         let kv_proj = inference_quant::linear_no_bias(
             cfg.hidden_size,
             cfg.head_dim,
             &cfg.quantization_config,
-            vb_attn.pp(kv_name),
+            vb_attn.pp(names.kv),
         )?;
-        let kv_norm = RmsNorm::new(cfg.head_dim, cfg.rms_norm_eps, vb_attn.pp(kv_norm_name))?;
+        let kv_norm = RmsNorm::new(cfg.head_dim, cfg.rms_norm_eps, vb_attn.pp(names.kv_norm))?;
         let in_per_group = cfg.num_attention_heads * cfg.head_dim / cfg.o_groups;
         let o_a_proj = GroupedLinear::load(
             in_per_group,
             cfg.o_lora_rank,
             cfg.o_groups,
             cfg,
-            vb_attn.pp(oa_name),
+            vb_attn.pp(names.o_a),
         )?;
         let o_b_proj = inference_quant::linear_no_bias(
             cfg.o_groups * cfg.o_lora_rank,
             cfg.hidden_size,
             &cfg.quantization_config,
-            vb_attn.pp(ob_name),
+            vb_attn.pp(names.o_b),
         )?;
-        let sinks = if vb_attn.pp(sinks_name).contains_tensor("weight") {
-            vb_attn.pp(sinks_name).get_with_hints_dtype(
+        let sinks = if vb_attn.pp(names.sinks).contains_tensor("weight") {
+            vb_attn.pp(names.sinks).get_with_hints_dtype(
                 cfg.num_attention_heads,
                 "weight",
                 Default::default(),
@@ -1248,7 +1393,7 @@ impl DeepseekV4Attention {
         } else {
             vb_attn.get_with_hints_dtype(
                 cfg.num_attention_heads,
-                sinks_name,
+                names.sinks,
                 Default::default(),
                 DType::F32,
             )?
@@ -1287,6 +1432,30 @@ impl DeepseekV4Attention {
             compressor,
             paged_attn,
         })
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder, naming: Naming, with_projections: bool) {
+        let names = naming.attention();
+        uvb.pp(names.q_a_norm).add(&self.q_a_norm);
+        uvb.pp(names.kv_norm).add(&self.kv_norm);
+        uvb.add_tensor(names.sinks, self.sinks.clone());
+        // ISQ leaves the grouped projection alone
+        self.o_a_proj
+            .add_residual(&uvb.pp(names.o_a))
+            .expect("a loaded projection has its weights");
+        match &self.compressor {
+            LayerCompressor::Sliding => {}
+            LayerCompressor::Hca(hca) => {
+                hca.add_residual(&uvb.pp("compressor"), naming, with_projections)
+            }
+            LayerCompressor::Csa(csa) => csa.add_residual(uvb, naming, with_projections),
+        }
+        if with_projections {
+            add_layer(&uvb.pp(names.q_a), &self.q_a_proj);
+            add_layer(&uvb.pp(names.q_b), &self.q_b_proj);
+            add_layer(&uvb.pp(names.kv), &self.kv_proj);
+            add_layer(&uvb.pp(names.o_b), &self.o_b_proj);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1695,10 +1864,10 @@ fn gather_paged_window(
     .ok_or_else(|| {
         inference_tensor::Error::msg("missing block_tables for DeepSeek-V4 paged gather")
     })?;
-    let blk_size = if key_cache.dims().len() == 4 {
-        key_cache.dim(2)?
-    } else {
-        value_cache.dim(3)?
+    let blk_size = match meta.block_size {
+        Some(size) => size,
+        None if key_cache.dims().len() == 4 => key_cache.dim(2)?,
+        None => value_cache.dim(3)?,
     };
     let num_rows = block_tables.dim(0)?;
     let row_idx = if query_len > 1 && num_rows == batch_size * query_len {
@@ -1738,6 +1907,27 @@ fn gather_paged_window(
         .narrow(0, row_idx, 1)?
         .narrow(1, rel_start, n_blk)?
         .squeeze(0)?;
+    let offset_in_blk = win_start - start_blk * blk_size;
+    let take_len = total_len - win_start;
+    if inference_nn::paged_attention::is_quant_cache(key_cache.dtype()) {
+        let gathered = total_len - start_blk * blk_size;
+        let ends = [
+            0,
+            u32::try_from(gathered).map_err(inference_tensor::Error::wrap)?,
+        ];
+        let (rows, _) = inference_nn::paged_attention::gather_quantized_kv(
+            key_cache,
+            value_cache,
+            &row.unsqueeze(0)?,
+            &Tensor::new(&ends, device)?,
+            gathered,
+            head_dim,
+        )?;
+        return rows
+            .squeeze(1)?
+            .narrow(0, offset_in_blk, take_len)?
+            .to_dtype(target_dtype);
+    }
     let flat = if key_cache.dims().len() == 4 {
         // HND layout: [num_blocks, 1, block_size, head_dim]
         key_cache
@@ -1754,8 +1944,6 @@ fn gather_paged_window(
             .contiguous()?
             .reshape((n_blk * blk_size, head_dim))?
     };
-    let offset_in_blk = win_start - start_blk * blk_size;
-    let take_len = total_len - win_start;
     let window = flat.narrow(0, offset_in_blk, take_len)?;
     if window.dtype() == target_dtype {
         Ok(window)
@@ -1894,14 +2082,9 @@ impl V4Router {
             let tid2eid = tid2eid.to_dtype(DType::U32)?.to_device(&dev)?;
             V4RouterKind::Hash { tid2eid }
         } else {
-            let bias_name = if naming.upstream {
-                "bias"
-            } else {
-                "e_score_correction_bias"
-            };
             let bias = vb_gate.get_with_hints_dtype(
                 cfg.n_routed_experts,
-                bias_name,
+                naming.gate_bias(),
                 Default::default(),
                 DType::F32,
             )?;
@@ -1928,6 +2111,19 @@ impl V4Router {
             kind,
             bias_vl,
         })
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder, naming: Naming) {
+        add_layer(uvb, &self.weight);
+        match &self.kind {
+            V4RouterKind::Hash { tid2eid } => uvb.add_tensor("tid2eid", tid2eid.clone()),
+            V4RouterKind::TopK {
+                e_score_correction_bias,
+            } => uvb.add_tensor(naming.gate_bias(), e_score_correction_bias.clone()),
+        }
+        if let Some(bias) = &self.bias_vl {
+            uvb.add_tensor("bias_vl", bias.clone());
+        }
     }
 
     fn route(
@@ -2012,11 +2208,7 @@ struct ClampedSharedMlp {
 impl ClampedSharedMlp {
     fn load(cfg: &DeepseekV4Config, vb: ShardedVarBuilder, naming: Naming) -> Result<Self> {
         let inter = cfg.moe_intermediate_size * cfg.n_shared_experts;
-        let (gate_name, up_name, down_name) = if naming.upstream {
-            ("w1", "w3", "w2")
-        } else {
-            ("gate_proj", "up_proj", "down_proj")
-        };
+        let [gate_name, up_name, down_name] = naming.mlp_projections();
         let gate_proj = inference_quant::linear_no_bias(
             cfg.hidden_size,
             inter,
@@ -2106,6 +2298,17 @@ impl DeepseekV4SparseMoe {
         })
     }
 
+    fn add_residual(&self, uvb: &UnVarBuilder, naming: Naming, with_projections: bool) {
+        self.router.add_residual(&uvb.pp("gate"), naming);
+        if let Some(shared) = self.shared_experts.as_ref().filter(|_| with_projections) {
+            let uvb = uvb.pp("shared_experts");
+            let [gate, up, down] = naming.mlp_projections();
+            add_layer(&uvb.pp(gate), &shared.gate_proj);
+            add_layer(&uvb.pp(up), &shared.up_proj);
+            add_layer(&uvb.pp(down), &shared.down_proj);
+        }
+    }
+
     pub(crate) fn forward(
         &self,
         x: &Tensor,
@@ -2133,6 +2336,34 @@ pub(crate) struct DeepseekV4Layer {
     pub(crate) mlp: DeepseekV4SparseMoe,
 }
 
+impl DeepseekV4Layer {
+    /// What ISQ leaves alone, under the checkpoint's names; `with_projections` where it takes the experts alone.
+    pub(crate) fn add_residual(&self, uvb: &UnVarBuilder, naming: Naming, with_projections: bool) {
+        if naming.upstream {
+            self.attn_hc.add_residual(uvb, Some("hc_attn"));
+            self.ffn_hc.add_residual(uvb, Some("hc_ffn"));
+        } else {
+            self.attn_hc.add_residual(&uvb.pp("attn_hc"), None);
+            self.ffn_hc.add_residual(&uvb.pp("ffn_hc"), None);
+        }
+        uvb.pp(naming.attn_norm_name()).add(&self.input_layernorm);
+        uvb.pp(naming.ffn_norm_name())
+            .add(&self.post_attention_layernorm);
+        self.self_attn
+            .add_residual(&uvb.pp(naming.attn_name()), naming, with_projections);
+        self.mlp
+            .add_residual(&uvb.pp(naming.mlp_name()), naming, with_projections);
+    }
+}
+
+pub(crate) fn add_hyper_head(head: &HyperHead, uvb: &UnVarBuilder, naming: Naming) {
+    if naming.upstream {
+        head.add_residual(uvb, "hc_head");
+    } else {
+        head.add_residual(&uvb.pp("hc_head"), "hc");
+    }
+}
+
 pub(crate) struct Dsv4SpecCapture {
     pub(crate) hidden: Tensor,
     pub(crate) seqlen_offsets: Vec<usize>,
@@ -2144,6 +2375,7 @@ pub(crate) struct Dsv4PendingPromptTail {
 }
 
 pub struct DeepseekV4 {
+    naming: Naming,
     embed_tokens: Arc<dyn QuantMethod>,
     pub(crate) layers: Vec<DeepseekV4Layer>,
     pub(crate) hc_head: HyperHead,
@@ -2413,6 +2645,7 @@ impl DeepseekV4 {
         };
 
         Ok(Self {
+            naming,
             embed_tokens,
             layers,
             hc_head,
@@ -2559,27 +2792,35 @@ impl DeepseekV4 {
     }
 }
 
-impl IsqModel for DeepseekV4 {
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+impl DeepseekV4 {
+    // under the checkpoint's own names, which the quantized layers keep too
+    fn residual(&self, with_projections: bool) -> Vec<(String, Tensor)> {
+        let naming = self.naming;
         let uvb = UnVarBuilder::new();
-        let uvb_m = uvb.pp("model");
-        uvb_m.pp("embed_tokens").add(&self.embed_tokens);
-        uvb_m.pp("norm").add(&self.norm);
+        let root = uvb.pp(if naming.upstream { "" } else { "model" });
+        root.pp(naming.embed_name()).add(&self.embed_tokens);
+        root.pp("norm").add(&self.norm);
+        add_hyper_head(&self.hc_head, &root, naming);
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let uvb_l = uvb_m.pp("layers").pp(layer_idx);
-            uvb_l.pp("input_layernorm").add(&layer.input_layernorm);
-            uvb_l
-                .pp("post_attention_layernorm")
-                .add(&layer.post_attention_layernorm);
-            let attn = uvb_l.pp("self_attn");
-            attn.pp("q_a_norm").add(&layer.self_attn.q_a_norm);
-            attn.pp("kv_norm").add(&layer.self_attn.kv_norm);
-            attn.add_tensor("sinks", layer.self_attn.sinks.clone());
+            layer.add_residual(&root.pp("layers").pp(layer_idx), naming, with_projections);
+        }
+        if with_projections {
+            add_layer(&uvb.pp(naming.lm_head_name()), &self.lm_head);
         }
         if let Some(mtp) = &self.mtp {
-            mtp.add_residual_tensors(&uvb);
+            mtp.add_residual_tensors(&uvb, with_projections);
         }
         uvb.to_safetensors()
+    }
+}
+
+impl IsqModel for DeepseekV4 {
+    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        self.residual(false)
+    }
+
+    fn residual_tensors_moe_experts_only(&self) -> Option<Vec<(String, Tensor)>> {
+        Some(self.residual(true))
     }
 }
 

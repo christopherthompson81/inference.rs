@@ -5,9 +5,11 @@ use crate::deepseek_v4::{DeepseekV4, DeepseekV4Config};
 use crate::prompts::{self, DeepSeekV4Efforts};
 use inference_nn::kv_cache::Dsv4LayerKind;
 
-const ISQ: [&str; 12] = [
+// `wo_a` is applied a row group at a time, so it keeps its values
+const ISQ: [&str; 13] = [
     LM_HEAD,
-    r"layers\.(\d+)\.(self_attn|attn)\.(q_a_proj|q_b_proj|kv_proj|o_a_proj|o_b_proj|wq_a|wq_b|wkv|wo_a|wo_b)\.weight$",
+    r"^head\.weight$",
+    r"layers\.(\d+)\.(self_attn|attn)\.(q_a_proj|q_b_proj|kv_proj|o_b_proj|wq_a|wq_b|wkv|wo_b)\.weight$",
     r"layers\.(\d+)\.(self_attn|attn)\.compressor\.(kv_proj|gate_proj|wkv|wgate)\.weight$",
     r"layers\.(\d+)\.(self_attn|attn)\.compressor\.indexer\.(kv_proj|gate_proj|q_b_proj|scorer\.weights_proj)\.weight$",
     r"layers\.(\d+)\.(self_attn|attn)\.indexer\.(wq_b|weights_proj|compressor\.wkv|compressor\.wgate)\.weight$",
@@ -15,7 +17,7 @@ const ISQ: [&str; 12] = [
     r"layers\.(\d+)\.(mlp|ffn)\.experts\.(gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)\.weight$",
     r"layers\.(\d+)\.(mlp|ffn)\.shared_experts\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$",
     r"^mtp\.(\d+)\.(eh_proj|e_proj|h_proj)\.weight$",
-    r"^mtp\.(\d+)\.(self_attn|attn)\.(q_a_proj|q_b_proj|kv_proj|o_a_proj|o_b_proj|wq_a|wq_b|wkv|wo_a|wo_b)\.weight$",
+    r"^mtp\.(\d+)\.(self_attn|attn)\.(q_a_proj|q_b_proj|kv_proj|o_b_proj|wq_a|wq_b|wkv|wo_b)\.weight$",
     r"^mtp\.(\d+)\.(mlp|ffn)\.experts\.(\d+\.)?(gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)\.weight$",
     r"^mtp\.(\d+)\.(mlp|ffn)\.shared_experts\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$",
 ];

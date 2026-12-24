@@ -911,7 +911,6 @@ fn native_gguf_isq_predicates_match_model_linear_sites() -> Result<()> {
             "model.layers.0.self_attn.q_a_proj.weight",
             "model.layers.0.self_attn.q_b_proj.weight",
             "model.layers.0.self_attn.kv_proj.weight",
-            "model.layers.0.self_attn.o_a_proj.weight",
             "model.layers.0.self_attn.o_b_proj.weight",
             "model.layers.0.self_attn.compressor.kv_proj.weight",
             "model.layers.0.self_attn.compressor.gate_proj.weight",
@@ -920,6 +919,7 @@ fn native_gguf_isq_predicates_match_model_linear_sites() -> Result<()> {
         ],
         &[
             "model.layers.0.self_attn.q_a_norm.weight",
+            "model.layers.0.self_attn.o_a_proj.weight",
             "model.layers.0.self_attn.kv_norm.weight",
             "model.layers.0.self_attn.compressor.position_bias",
             "model.layers.0.mlp.gate.weight",

@@ -198,7 +198,15 @@ impl DeepSeekV4VlModel {
 
 impl IsqModel for DeepSeekV4VlModel {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        self.text.residual_tensors()
+        let mut tensors = self.text.residual_tensors();
+        tensors.extend(self.tower.residual_tensors());
+        tensors
+    }
+
+    fn residual_tensors_moe_experts_only(&self) -> Option<Vec<(String, Tensor)>> {
+        let mut tensors = self.text.residual_tensors_moe_experts_only()?;
+        tensors.extend(self.tower.residual_tensors());
+        Some(tensors)
     }
 }
 

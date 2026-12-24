@@ -33,6 +33,7 @@ use inference_tensor::{D, DType, Device, IndexOp, Module, Result, Tensor};
 use crate::deepseek_v4::{
     DeepseekV4, DeepseekV4Attention, DeepseekV4Config, DeepseekV4Layer, DeepseekV4SparseMoe,
     Dsv4PendingPromptTail, Dsv4RopeSpec, Dsv4Rotary, Dsv4SpecCapture, LayerCompressor, Naming,
+    add_hyper_head, add_layer,
 };
 
 pub const DEFAULT_MTP_N_PREDICT: usize = 2;
@@ -58,6 +59,7 @@ pub struct DeepseekV4MtpHead {
     hnorm: RmsNorm,
     input: MtpInput,
     layer: DeepseekV4Layer,
+    naming: Naming,
     rotary: Dsv4Rotary,
     hc_head: Option<HyperHead>,
     norm: Option<RmsNorm>,
@@ -294,6 +296,7 @@ impl DeepseekV4MtpHead {
             hnorm,
             input,
             layer,
+            naming,
             rotary,
             hc_head,
             norm,
@@ -362,20 +365,32 @@ impl DeepseekV4MtpHead {
         self.dtype
     }
 
-    pub(crate) fn add_residual_tensors(&self, uvb: &UnVarBuilder) {
+    pub(crate) fn add_residual_tensors(&self, uvb: &UnVarBuilder, with_projections: bool) {
         let m = uvb.pp("mtp").pp(0);
         m.pp("enorm").add(&self.enorm);
         m.pp("hnorm").add(&self.hnorm);
+        self.layer.add_residual(&m, self.naming, with_projections);
+        if let Some(head) = &self.hc_head {
+            add_hyper_head(head, &m, self.naming);
+        }
         if let Some(norm) = &self.norm {
             m.pp("norm").add(norm);
         }
-        m.pp("input_layernorm").add(&self.layer.input_layernorm);
-        m.pp("post_attention_layernorm")
-            .add(&self.layer.post_attention_layernorm);
-        let attn = m.pp("self_attn");
-        attn.pp("q_a_norm").add(&self.layer.self_attn.q_a_norm);
-        attn.pp("kv_norm").add(&self.layer.self_attn.kv_norm);
-        attn.add_tensor("sinks", self.layer.self_attn.sinks.clone());
+        if let Some(embed_tokens) = &self.embed_tokens {
+            m.pp("embed_tokens").add(embed_tokens);
+        }
+        if let Some(lm_head) = &self.lm_head {
+            add_layer(&m.pp("shared_head").pp("head"), lm_head);
+        }
+        if with_projections {
+            match &self.input {
+                MtpInput::Concat(eh_proj) => add_layer(&m.pp("eh_proj"), eh_proj),
+                MtpInput::Split { e_proj, h_proj } => {
+                    add_layer(&m.pp("e_proj"), e_proj);
+                    add_layer(&m.pp("h_proj"), h_proj);
+                }
+            }
+        }
     }
 
     /// Runs the NextN MTP block on `embeds: [B, S, hidden]` and `target_hidden: [B, S, hc_mult, hidden]`.
