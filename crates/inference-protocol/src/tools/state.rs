@@ -318,6 +318,13 @@ impl ToolCallState {
         let parse_text = parser_text.unwrap_or(&visible_text);
         let (tool_use_still_possible, tool_use_is_done) =
             self.matcher.prefix_could_be_tool(parse_text)?;
+        // text before the call that is still owed
+        if !is_done && self.required_tool_call_unsatisfied() && !tool_use_is_done {
+            return Ok(ToolCallParse {
+                tool_use_still_possible,
+                ..ToolCallParse::empty(Some(visible_text))
+            });
+        }
         let (mut content, tool_calls) = self.matcher.get_call_with_content(parse_text)?;
         if parser_text.is_some() && tool_calls.is_empty() {
             content = self.matcher.get_call_with_content(&visible_text)?.0;
@@ -767,6 +774,19 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(names, vec!["search"]);
+    }
+
+    #[test]
+    fn text_before_an_owed_call_streams_as_content() {
+        let tools = vec![tool("get_weather")];
+        let mut state = ToolCallState::new(ToolChoice::Required, Some(&tools), None).unwrap();
+
+        let parsed = state
+            .parse_streaming(None, "Before ", None, false, false)
+            .unwrap();
+
+        assert_eq!(parsed.content, Some("Before ".to_string()));
+        assert!(state.required_tool_call_unsatisfied());
     }
 
     #[test]

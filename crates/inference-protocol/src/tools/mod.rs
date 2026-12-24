@@ -10,7 +10,7 @@ pub(crate) mod strategy;
 
 use anyhow::Result;
 pub use parsers::ToolCallFormat;
-pub use parsers::specialize_tool_call_grammar;
+pub use parsers::{end_reasoning_first, specialize_tool_call_grammar};
 pub use request::*;
 pub use response::*;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
@@ -220,7 +220,11 @@ impl ToolCallingMatcher {
                 None
             }
         })
-        .unwrap_or((contains_tool_call_prefix(&message_prefix), false));
+        .unwrap_or_else(|| {
+            let could_be_tool = contains_tool_call_prefix(&message_prefix)
+                || parsers::ends_in_tool_call_start(raw_prefix);
+            (could_be_tool, false)
+        });
         // Qwen emits parallel calls as consecutive blocks; keep buffering until the model closes the turn
         if is_complete_tool && qwen_more_calls_possible(raw_prefix) {
             return Ok((true, false));
@@ -566,6 +570,21 @@ mod tests {
         assert_eq!(args["units"], "\"C\"");
         assert_eq!(args["detailed"], true);
         assert_eq!(args["coords"], json!([1, 2]));
+    }
+
+    #[test]
+    fn a_marker_spelled_over_several_tokens_is_held_back_from_its_start() {
+        let tools = vec![test_tool("get_weather")];
+        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, Some(&tools)).unwrap();
+        for (text, held) in [
+            ("Sure.<tool", true),
+            ("Sure.<ifm|tool_", true),
+            ("Sure.<table", false),
+            ("Sure.", false),
+        ] {
+            let (could_be_tool, _) = matcher.prefix_could_be_tool(text).unwrap();
+            assert_eq!(could_be_tool, held, "{text}");
+        }
     }
 
     #[test]

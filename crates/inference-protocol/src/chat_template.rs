@@ -168,6 +168,12 @@ impl ChatTemplate {
             .any(|t| crate::reasoning_parsers::tag_based::is_seed_think_template(t))
     }
 
+    pub fn uses_ifm_think_tags(&self) -> bool {
+        self.get_template_contents()
+            .iter()
+            .any(|t| crate::reasoning_parsers::tag_based::is_ifm_think_template(t))
+    }
+
     pub fn uses_inkling_blocks(&self) -> bool {
         self.get_template_contents()
             .iter()
@@ -314,6 +320,24 @@ fn iterates_tool_call_arguments(template: &str) -> bool {
     compact.contains("arguments|items") || compact.contains("arguments.items()")
 }
 
+/// K2 Horizon's template refuses an assistant message without reasoning, which clients may leave out.
+fn add_missing_reasoning(messages: &mut [IndexMap<String, MessageContent>]) {
+    for message in messages {
+        let answers =
+            matches!(message.get("role"), Some(Either::Left(role)) if role == "assistant");
+        if answers
+            && !IFM_REASONING_FIELDS
+                .iter()
+                .any(|field| message.contains_key(*field))
+        {
+            message.insert(
+                IFM_REASONING_FIELDS[0].to_string(),
+                Either::Left(String::new()),
+            );
+        }
+    }
+}
+
 fn normalize_minijinja_compatibility(template: &str) -> String {
     template
         .replace(
@@ -327,6 +351,16 @@ const INKLING_NO_EFFORT: &str = "none";
 const INKLING_TEXT_REPLY: &str = "<|message_model|><|content_text|>";
 // Muse Glimmer's least effort (its template has no off and raises on unknown levels)
 const ATEM_LEAST_EFFORT: &str = "low";
+// K2 Horizon's three efforts (its template has no off either, and raises on other levels)
+const IFM_REASONING_FIELDS: [&str; 5] = [
+    "reasoning_content",
+    "reasoning",
+    "think",
+    "think_fast",
+    "think_faster",
+];
+const IFM_LEAST_EFFORT: &str = "low";
+const IFM_MOST_EFFORT: &str = "high";
 /// What a Muse Glimmer prompt ends with when the reply must open as the user's message, so it cannot think first.
 pub const ATEM_USER_REPLY: &str = " to=user<|message|>";
 const ATEM_GENERATION_PROMPT: &str = "<|start|>assistant";
@@ -349,6 +383,8 @@ pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat
         Some(ToolCallFormat::MiniMaxM2)
     } else if template.contains("<beginning_of_sentence>") && template.contains("<tool_calls>") {
         Some(ToolCallFormat::MiniMaxM1)
+    } else if template.contains("<ifm|tool_calls>") {
+        Some(ToolCallFormat::K2Horizon)
     } else if template.contains("function_setting=functions") {
         Some(ToolCallFormat::MiniMaxText01)
     } else if template.contains("<|content_invoke_tool_json|>") {
@@ -897,6 +933,9 @@ pub fn render_chat_template(
     if resolved_template.contains(ARGUMENT_LITERALS) {
         add_argument_literals(&mut messages);
     }
+    if crate::reasoning_parsers::tag_based::is_ifm_think_template(&resolved_template) {
+        add_missing_reasoning(&mut messages);
+    }
     // HF templates expect tool_calls[].function.arguments as a mapping, not the OpenAI wire string
     parse_tool_call_arguments(&mut messages);
     if is_gemma4_template {
@@ -925,8 +964,14 @@ pub fn render_chat_template(
         template = template.replace("{%- set meta = message.get(\"metadata\", \"\") %}", "");
         template = template.replace("{{ meta }}", "");
     }
-    let generation_re = Regex::new(r"\{%-?\s*(?:end)?generation\s*-?%\}").unwrap();
-    template = generation_re.replace_all(&template, "").into_owned();
+    // transformers' training tags, as a block that keeps the lines around them as they are
+    let generation_re = Regex::new(r"\{%(-?)\s*(end)?generation\s*(-?)%\}").unwrap();
+    template = generation_re
+        .replace_all(&template, |tag: &regex::Captures| {
+            let block = tag.get(2).map_or("if true", |_| "endif");
+            format!("{{%{} {block} {}%}}", &tag[1], &tag[3])
+        })
+        .into_owned();
 
     let now = chrono::Local::now();
     let mut env = template_environment(now);
@@ -967,7 +1012,12 @@ pub fn render_chat_template(
     // Inkling reads only an effort, where off is `none`; unset it defaults to thinking
     let atem_effort =
         is_atem_tool_template(&resolved_template) && resolved_template.contains(ATEM_EFFORT_MARKER);
-    let reasoning_effort_value = if inkling && thinking_off {
+    let ifm = crate::reasoning_parsers::tag_based::is_ifm_think_template(&resolved_template);
+    let reasoning_effort_value = if ifm && thinking_off {
+        Value::from(IFM_LEAST_EFFORT)
+    } else if ifm && reasoning_controls.reasoning_effort == Some(ReasoningEffort::XHigh) {
+        Value::from(IFM_MOST_EFFORT)
+    } else if inkling && thinking_off {
         Value::from(INKLING_NO_EFFORT)
     } else if atem_effort && thinking_off {
         Value::from(ATEM_LEAST_EFFORT)
@@ -1513,6 +1563,62 @@ mod tests {
     }
 
     #[test]
+    fn generation_tags_leave_the_lines_around_them() {
+        let render = |source: &str| {
+            let template = ChatTemplateValue(Either::Left(source.to_string()));
+            let messages = vec![user_text_message("hi")];
+            apply_chat_template_to(
+                messages,
+                true,
+                None,
+                None,
+                &template,
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap()
+        };
+        let bare =
+            "{{- 'a' }}\n  {% generation %}\n  {{- 'b' }}\n  {% endgeneration %}\n  {{- 'c' }}";
+        assert_eq!(render(bare), "a\nb\nc");
+        let dashed = bare.replace("{% ", "{%- ").replace(" %}", " -%}");
+        assert_eq!(render(&dashed), "abc");
+    }
+
+    #[test]
+    fn k2_horizon_gets_an_effort_and_a_reasoning_field_it_takes() {
+        let source = "{% for m in messages %}{% if m.role == 'assistant' %}<ifm|think>{{ m.reasoning_content is string }}{% endif %}{% endfor %}{{ reasoning_effort | default('high') }}";
+        let template = ChatTemplateValue(Either::Left(source.to_string()));
+        for (thinking, effort, expected) in [
+            (None, None, "high"),
+            (Some(false), None, "low"),
+            (None, Some(ReasoningEffort::Medium), "medium"),
+            (None, Some(ReasoningEffort::XHigh), "high"),
+        ] {
+            let answer = IndexMap::from([
+                ("role".to_string(), Either::Left("assistant".to_string())),
+                ("content".to_string(), Either::Left("hi".to_string())),
+            ]);
+            let messages = vec![user_text_message("hi"), answer];
+            let rendered = apply_chat_template_to(
+                messages,
+                true,
+                thinking,
+                effort,
+                &template,
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap();
+            assert_eq!(rendered, format!("<ifm|think>True{expected}"));
+        }
+    }
+
+    #[test]
     fn detects_tool_call_format_from_template() {
         let cases = [
             (
@@ -1534,6 +1640,10 @@ mod tests {
             (
                 "<seed:tool_call>{{ tool }}</seed:tool_call>",
                 ToolCallFormat::Seed,
+            ),
+            (
+                "<ifm|tool_calls>{{ tool }}</ifm|tool_calls>",
+                ToolCallFormat::K2Horizon,
             ),
             (
                 "<|start|>assistant<|channel|>commentary<|message|>",

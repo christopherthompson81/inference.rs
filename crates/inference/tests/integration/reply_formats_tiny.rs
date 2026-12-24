@@ -249,6 +249,68 @@ async fn minimax_m3_forces_its_own_calls() -> anyhow::Result<()> {
     assert_forces_calls(&model, &["<tool_call>", "</mm:think>"]).await
 }
 
+// the prompt opens the reasoning, and a model left to itself would write its call in there
+#[tokio::test]
+async fn a_forced_call_ends_the_reasoning_the_prompt_opened() -> anyhow::Result<()> {
+    let think = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
+    let ifm = [
+        "<ifm|think>",
+        "</ifm|think>",
+        "<ifm|tool_calls>",
+        "</ifm|tool_calls>",
+        "<ifm|tool_call>",
+        "</ifm|tool_call>",
+    ];
+    for markers in [&think[..], &ifm[..]] {
+        let dir = crate::minimax_m2_tiny::build_tiny_minimax_m2(0)?;
+        let opened = format!("{}\n", markers[0]);
+        for plain in [false, true] {
+            publish_without_template(dir.path(), markers)?;
+            if plain {
+                publish_plain_markers(dir.path(), markers)?;
+            }
+            let template = format!(
+                "{{{{ messages[0].content ~ tools | tojson }}}}{}{opened}",
+                markers[2..].concat()
+            );
+            std::fs::write(dir.path().join(TEMPLATE_FILE), template)?;
+            let model = load(dir.path()).await?;
+            assert_forces_calls(&model, &markers[1..]).await?;
+        }
+    }
+    Ok(())
+}
+
+// the grammar takes any number of calls, and the end of the turn must not show after the last
+#[tokio::test]
+async fn a_turn_ends_after_one_forced_call() -> anyhow::Result<()> {
+    const TURN_END: &str = "<|im_end|>";
+    let dir = crate::minimax_m2_tiny::build_tiny_minimax_m2(0)?;
+    let markers = ["<tool_call>", "</tool_call>", TURN_END];
+    publish_without_template(dir.path(), &markers)?;
+    let template = format!(
+        "{{{{ messages[0].content ~ tools | tojson }}}}{}",
+        markers.concat()
+    );
+    std::fs::write(dir.path().join(TEMPLATE_FILE), template)?;
+    let tokenizer: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("tokenizer.json"))?)?;
+    let added = tokenizer["added_tokens"].as_array().into_iter().flatten();
+    let turn_end = added
+        .filter(|token| token["content"] == TURN_END)
+        .find_map(|token| token["id"].as_u64())
+        .ok_or_else(|| anyhow::anyhow!("no {TURN_END}"))?;
+    let model = load(dir.path()).await?;
+    let mut request = request(&json!("required"));
+    request["logit_bias"] = json!({ turn_end.to_string(): 100.0 });
+    let (parts, _) = reply(&model, &request).await?;
+    let (_, content, calls) = &parts;
+    anyhow::ensure!(content.is_empty() && calls.len() == 1, "{parts:?}");
+    let streamed = streamed(&model, &request).await?;
+    anyhow::ensure!(streamed == parts, "{parts:?}\nstreamed {streamed:?}");
+    Ok(())
+}
+
 // the tags are plain text here, a byte a token, and the grammar makes the model write them
 #[tokio::test]
 async fn kimi_vl_reasoning_leaves_the_content() -> anyhow::Result<()> {

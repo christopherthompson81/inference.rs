@@ -2068,6 +2068,11 @@ impl Sequence {
         self.reasoning_mode = Some(mode);
     }
 
+    /// What ends the reasoning block the reply is in, for models whose reasoning is split off by its tags.
+    pub fn open_reasoning_end(&self) -> Option<&str> {
+        self.reasoning_parser.as_ref()?.open_block_end()
+    }
+
     pub fn has_reasoning_state(&self) -> bool {
         self.reasoning_parser.is_some()
             || self

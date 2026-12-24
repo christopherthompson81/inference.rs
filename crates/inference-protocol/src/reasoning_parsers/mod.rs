@@ -31,6 +31,10 @@ pub trait ReasoningParser: Send + Sync {
     fn content(&self) -> Option<String>;
     /// Get all accumulated reasoning.
     fn reasoning_content(&self) -> Option<String>;
+    /// What ends the reasoning block the reply is in.
+    fn open_block_end(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// The active reasoning format for a sequence.
