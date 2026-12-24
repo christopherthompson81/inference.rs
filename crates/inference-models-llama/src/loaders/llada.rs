@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::llada::{LladaConfig, LladaModel};
+use crate::llada::LladaConfig;
 
 /// `NormalModelLoader` for LLaDA masked-diffusion text model (`LLaDAModelLM`).
 pub struct LladaLoader;
@@ -14,10 +14,11 @@ impl NormalModelLoader for LladaLoader {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = LladaConfig::from_json(config)?;
-        Ok(Box::new(LladaModel::new(
+        let is_gptx = self.is_gptx_for(config, &normal_loading_metadata)?;
+        Ok(Box::new(crate::llada::load(
             &cfg,
             vb,
-            false,
+            is_gptx,
             normal_loading_metadata,
             attention_mechanism,
         )?))
@@ -32,14 +33,14 @@ impl IsqModelLoader for LladaLoader {
     fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
         isq_regexes(&[
             r"^model\.transformer\.wte\.weight$",
-            r"^model\.transformer\.ff_out\.weight$",
+            r"^model\.transformer\.ff_out\.(weight|bias)$",
         ])
     }
 
     fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
         isq_regexes(&[
-            r"ff_out\.weight$",
-            r"blocks\.(\d+)\.(q_proj|k_proj|v_proj|attn_out|ff_proj|up_proj)\.weight$",
+            r"transformer\.ff_out\.(weight|bias)$",
+            r"blocks\.(\d+)\.(q_proj|k_proj|v_proj|attn_out|ff_proj|up_proj|ff_out)\.(weight|bias)$",
         ])
     }
 

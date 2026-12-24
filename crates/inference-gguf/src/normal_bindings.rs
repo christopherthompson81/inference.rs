@@ -130,6 +130,12 @@ pub fn build_normal_bindings(
             .map(|(name, binding)| (transformer_h_name(name, renames), binding.clone()))
             .collect());
     }
+    if matches!(loader, NormalLoaderType::Llada) {
+        return Ok(bindings
+            .iter()
+            .map(|(name, binding)| (llada_name(name), binding.clone()))
+            .collect());
+    }
     if matches!(loader, NormalLoaderType::Apertus) {
         return Ok(bindings
             .iter()
@@ -1230,6 +1236,30 @@ const EXAONE_RENAMES: &[(&str, &str)] = &[
     (".mlp.up_proj.", ".mlp.c_fc_1."),
     (".mlp.down_proj.", ".mlp.c_proj."),
 ];
+
+const LLADA_RENAMES: &[(&str, &str)] = &[
+    (".input_layernorm.", ".attn_norm."),
+    (".post_attention_layernorm.", ".ff_norm."),
+    (".self_attn.o_proj.", ".attn_out."),
+    (".self_attn.", "."),
+    (".mlp.gate_proj.", ".ff_proj."),
+    (".mlp.up_proj.", ".up_proj."),
+    (".mlp.down_proj.", ".ff_out."),
+];
+
+fn llada_name(name: &str) -> String {
+    let roots = [
+        ("model.embed_tokens.", "model.transformer.wte."),
+        ("model.norm.", "model.transformer.ln_f."),
+        ("lm_head.", "model.transformer.ff_out."),
+        ("model.layers.", "model.transformer.blocks."),
+    ];
+    let name = roots
+        .iter()
+        .find_map(|(from, to)| Some(format!("{to}{}", name.strip_prefix(from)?)))
+        .unwrap_or_else(|| name.to_string());
+    renamed(&name, LLADA_RENAMES)
+}
 
 // as the checkpoint's SwiGLU applies SiLU to `c_fc2`
 const JAIS_RENAMES: &[(&str, &str)] = &[

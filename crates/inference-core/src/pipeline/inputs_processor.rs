@@ -1477,6 +1477,7 @@ pub mod text_models_inputs_processor {
 
     fn requested_sequence_rows(
         other_config: Option<&Arc<dyn Any>>,
+        tokenizer: Option<&Arc<Tokenizer>>,
         input_seqs: &[&mut Sequence],
         seq_indices: &[usize],
     ) -> Vec<crate::model::SequenceRow> {
@@ -1485,9 +1486,19 @@ pub mod text_models_inputs_processor {
         }
         seq_indices
             .iter()
-            .map(|&index| crate::model::SequenceRow {
-                tokens: input_seqs[index].get_toks().to_vec(),
-                prompt_len: input_seqs[index].prompt_tokens(),
+            .enumerate()
+            .map(|(row, &index)| {
+                let seq = &*input_seqs[index];
+                crate::model::SequenceRow {
+                    tokens: seq.get_toks().to_vec(),
+                    prompt_len: seq.prompt_tokens(),
+                    sampler: seq.sampler(),
+                    rng: seq.own_sampling_rng(),
+                    remaining: seq.remaining_tokens(),
+                    progress: tokenizer.and_then(|tokenizer| {
+                        crate::block_diffusion::progress_emitter(tokenizer, seq, row)
+                    }),
+                }
             })
             .collect()
     }
@@ -1563,7 +1574,7 @@ pub mod text_models_inputs_processor {
     impl InputsProcessor for TextInputsProcessor {
         fn process_inputs(
             &self,
-            _: Option<Arc<Tokenizer>>,
+            tokenizer: Option<Arc<Tokenizer>>,
             input_seqs: &mut [&mut Sequence],
             is_prompt: bool,
             device: &Device,
@@ -1610,8 +1621,12 @@ pub mod text_models_inputs_processor {
                     &seqlen_offsets,
                     &position_ids,
                 )?;
-                let sequence_rows =
-                    requested_sequence_rows(other_config.as_ref(), input_seqs, &seq_indices);
+                let sequence_rows = requested_sequence_rows(
+                    other_config.as_ref(),
+                    tokenizer.as_ref(),
+                    input_seqs,
+                    &seq_indices,
+                );
                 let (input_ids, switch_slots) = switch_inputs(
                     other_config.as_ref(),
                     input_seqs,
@@ -1675,8 +1690,12 @@ pub mod text_models_inputs_processor {
                     &seqlen_offsets,
                     &position_ids,
                 )?;
-                let sequence_rows =
-                    requested_sequence_rows(other_config.as_ref(), input_seqs, &seq_indices);
+                let sequence_rows = requested_sequence_rows(
+                    other_config.as_ref(),
+                    tokenizer.as_ref(),
+                    input_seqs,
+                    &seq_indices,
+                );
                 let (input_ids, switch_slots) = switch_inputs(
                     other_config.as_ref(),
                     input_seqs,

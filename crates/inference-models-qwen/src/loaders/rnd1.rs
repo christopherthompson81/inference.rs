@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::rnd1::{Rnd1Config, Rnd1Model};
+use crate::rnd1::Rnd1Config;
 
 /// `NormalModelLoader` for Radical Numerics RND1 (`RND1`).
 pub struct Rnd1Loader;
@@ -14,16 +14,14 @@ impl NormalModelLoader for Rnd1Loader {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = Rnd1Config::from_json(config)?;
-        Ok(Box::new(
-            Rnd1Model::new(
-                &cfg,
-                vb,
-                false,
-                normal_loading_metadata,
-                attention_mechanism,
-            )?
-            .0,
-        ))
+        let is_gptx = self.is_gptx_for(config, &normal_loading_metadata)?;
+        Ok(Box::new(crate::rnd1::load(
+            &cfg,
+            vb,
+            is_gptx,
+            normal_loading_metadata,
+            attention_mechanism,
+        )?))
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

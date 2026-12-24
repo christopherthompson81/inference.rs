@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::{
     decoder::{CausalLm, DecoderSpec, MLP, MoeRouting, MoeSpec, QkNorm, RopeKind},
     layers::Activation,
-    masked_diffusion::{MaskedDiffusionLm, MaskedDiffusionSpec},
+    masked_diffusion::{DenoisingSchedule, MaskedDiffusionLm, MaskedDiffusionSpec},
     model::NormalLoadingMetadata,
     moe::ExpertProjNames,
     paged_attention::AttentionImplementation,
@@ -20,8 +20,7 @@ use crate::{
 pub const LLADA_MOE_MASK_TOKEN_ID: u32 = 156_895;
 
 serde_default_fn!(bool, default_false, false);
-serde_default_fn!(bool, default_true, true);
-serde_default_fn!(f64, default_rms_norm_eps, 1e-6);
+serde_default_fn!(f64, default_rms_norm_eps, 1e-5);
 serde_default_fn!(f64, default_rope_theta, 50_000.0);
 serde_default_fn!(usize, default_max_pos, 4096);
 serde_default_fn!(u32, default_mask_token_id, LLADA_MOE_MASK_TOKEN_ID);
@@ -30,7 +29,8 @@ serde_default_fn!(u32, default_mask_token_id, LLADA_MOE_MASK_TOKEN_ID);
 pub struct LladaMoeConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,
-    #[serde(default)]
+    /// The width of a dense layer, `dense_intermediate_size` as published
+    #[serde(default, alias = "dense_intermediate_size")]
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
@@ -47,13 +47,20 @@ pub struct LladaMoeConfig {
     pub rope_theta: f64,
     #[serde(default = "default_false")]
     pub tie_word_embeddings: bool,
+    /// `expert_intermediate_size` as published
+    #[serde(alias = "expert_intermediate_size")]
     pub moe_intermediate_size: usize,
     pub num_experts: usize,
     pub num_experts_per_tok: usize,
-    #[serde(default = "default_true")]
-    pub norm_topk_prob: bool,
+    /// Per layer, zero where it is dense
     #[serde(default)]
-    pub mlp_only_layers: Vec<usize>,
+    pub moe_layer_freq: Vec<usize>,
+    #[serde(default)]
+    pub clip_qkv: Option<f64>,
+    #[serde(default)]
+    pub shared_expert_intermediate_size: Option<usize>,
+    #[serde(default)]
+    pub moe_router_enable_expert_bias: Option<bool>,
     #[serde(default = "default_mask_token_id")]
     pub mask_token_id: u32,
     #[serde(default)]
@@ -69,8 +76,15 @@ impl LladaMoeConfig {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    pub fn decoder_spec(&self) -> DecoderSpec {
-        DecoderSpec {
+    pub fn decoder_spec(&self) -> Result<DecoderSpec> {
+        if self.shared_expert_intermediate_size.is_some()
+            || self.moe_router_enable_expert_bias == Some(true)
+        {
+            inference_tensor::bail!(
+                "LLaDA-MoE with a shared expert or an expert bias is not supported"
+            );
+        }
+        Ok(DecoderSpec {
             vocab_size: self.vocab_size,
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
@@ -92,44 +106,46 @@ impl LladaMoeConfig {
                 intermediate_size: self.moe_intermediate_size,
                 routing: MoeRouting::TopK {
                     k: self.num_experts_per_tok,
-                    renormalize: self.norm_topk_prob,
+                    // the reference sets its `norm_topk_prob` to false whatever the config says
+                    renormalize: false,
                 },
                 quantized_router: false,
                 expert_names: ExpertProjNames::DEFAULT,
                 name: MLP,
-                dense_layers: self.mlp_only_layers.clone(),
+                dense_layers: (0..self.num_hidden_layers)
+                    .filter(|&layer| self.moe_layer_freq.get(layer) == Some(&0))
+                    .collect(),
                 cuda_decode_graphs: false,
                 shared_expert: None,
             }),
+            clip_qkv: self.clip_qkv,
             ..Default::default()
-        }
+        })
     }
 }
 
-pub struct LladaMoeModel(pub MaskedDiffusionLm);
-
-impl LladaMoeModel {
-    pub fn new(
-        cfg: &LladaMoeConfig,
-        vb: ShardedVarBuilder,
-        is_gptx: bool,
-        normal_loading_metadata: NormalLoadingMetadata,
-        attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
-        let spec = cfg.decoder_spec();
-        let lm = CausalLm::new(
-            &spec,
-            vb,
-            is_gptx,
-            normal_loading_metadata,
-            attention_mechanism,
-        )?;
-        Ok(Self(MaskedDiffusionLm::new(
-            lm,
-            MaskedDiffusionSpec {
-                mask_token_id: cfg.mask_token_id,
-                shift_logits: cfg.shift_logits.unwrap_or(false),
-            },
-        )))
-    }
+/// The published decoder as the engine runs it.
+pub fn load(
+    cfg: &LladaMoeConfig,
+    vb: ShardedVarBuilder,
+    is_gptx: bool,
+    normal_loading_metadata: NormalLoadingMetadata,
+    attention_mechanism: AttentionImplementation,
+) -> Result<MaskedDiffusionLm> {
+    let lm = CausalLm::new(
+        &cfg.decoder_spec()?,
+        vb,
+        is_gptx,
+        normal_loading_metadata,
+        attention_mechanism,
+    )?;
+    Ok(MaskedDiffusionLm::new(
+        lm,
+        MaskedDiffusionSpec {
+            mask_token_id: cfg.mask_token_id,
+            shift_logits: cfg.shift_logits.unwrap_or(false),
+            schedule: DenoisingSchedule::llada(),
+            closing_token: None,
+        },
+    ))
 }

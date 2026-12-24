@@ -46,6 +46,24 @@ impl BlockDenoisingProgressSink for ResponseProgressSink {
     }
 }
 
+/// Where `seq`'s denoising steps are reported, when its request streams.
+pub(crate) fn progress_emitter(
+    tokenizer: &Arc<Tokenizer>,
+    seq: &Sequence,
+    batch_index: usize,
+) -> Option<BlockDenoisingProgressEmitter> {
+    seq.get_mut_group().is_streaming.then(|| {
+        BlockDenoisingProgressEmitter::new(
+            batch_index,
+            Arc::new(ResponseProgressSink {
+                response_index: seq.get_response_index(),
+                tokenizer: tokenizer.clone(),
+                response: seq.responder(),
+            }),
+        )
+    })
+}
+
 pub(crate) fn block_denoising_progress_emitters<S: std::ops::Deref<Target = Sequence>>(
     tokenizer: Option<Arc<Tokenizer>>,
     input_seqs: &[S],
@@ -60,18 +78,7 @@ pub(crate) fn block_denoising_progress_emitters<S: std::ops::Deref<Target = Sequ
         .iter()
         .enumerate()
         .filter_map(|(batch_index, seq_idx)| {
-            let seq = input_seqs.get(*seq_idx)?;
-            if !seq.get_mut_group().is_streaming {
-                return None;
-            }
-            Some(BlockDenoisingProgressEmitter::new(
-                batch_index,
-                Arc::new(ResponseProgressSink {
-                    response_index: seq.get_response_index(),
-                    tokenizer: tokenizer.clone(),
-                    response: seq.responder(),
-                }),
-            ))
+            progress_emitter(&tokenizer, input_seqs.get(*seq_idx)?, batch_index)
         })
         .collect::<Vec<_>>();
     (!emitters.is_empty()).then_some(emitters)

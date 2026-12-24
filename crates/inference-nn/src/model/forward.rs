@@ -1,14 +1,17 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use inference_quant::QuantMethod;
 use inference_tensor::{DType, Device, DeviceLocation, Tensor};
+use rand_isaac::Isaac64Rng;
 
 use crate::{
     attention::FlashParams,
     gdn::RecurrentBatchKind,
     kv_cache::KvCache,
     layers::masker::PastKvLenCache,
+    model::BlockDenoisingProgressEmitter,
     paged_attention::{PagedAttentionInputMetadata, block_hash::MultimodalAttentionPolicy},
+    sampler::Sampler,
     vision::token_experts::TokenExperts,
 };
 
@@ -260,11 +263,18 @@ pub struct TokenWindowRequest {
 }
 
 /// One batch row's sequence as the engine holds it, for a model that needs more of it than the step's tokens.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SequenceRow {
     /// The whole sequence, prompt first
     pub tokens: Vec<u32>,
     pub prompt_len: usize,
+    pub sampler: Arc<Sampler>,
+    /// The request's own random stream, when it named a seed
+    pub rng: Option<Arc<std::sync::Mutex<Isaac64Rng>>>,
+    /// How many tokens the request may still generate, when it named a limit
+    pub remaining: Option<usize>,
+    /// Where a block-diffusion model reports its steps, when the request streams
+    pub progress: Option<BlockDenoisingProgressEmitter>,
 }
 
 /// What a model asks the text inputs processor for to get a [`SequenceRow`] for each batch row.

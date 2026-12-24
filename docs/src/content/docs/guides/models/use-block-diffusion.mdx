@@ -1,6 +1,6 @@
 ---
 title: Block-diffusion models
-description: Run diffusion text generation models like DiffusionGemma.
+description: Run diffusion text generation models like DiffusionGemma, LLaDA and Dream.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -15,6 +15,7 @@ Because each pass commits many tokens at once, decode throughput is higher than 
 
 Currently supported:
 - **DiffusionGemma** (`google/diffusiongemma-26B-A4B-it`), a 26B-A4B [MoE (Mixture of Experts)](/guides/models/model-family-notes/) model with vision input, built on the Gemma 4 architecture.
+- **Masked-diffusion text models**: LLaDA, LLaDA-MoE and Dream, described [below](#masked-diffusion-text-models).
 
 ## Quick start
 
@@ -93,11 +94,37 @@ println!("{}", response.choices[0].message.content.as_ref().unwrap());
 
 ## What behaves differently
 
+This section is about DiffusionGemma.
+
 - **Streaming is bursty.** Output arrives one block (256 tokens by default, set by the checkpoint's `canvas_length`) at a time, after that block's denoising loop converges, rather than token by token.
 - **Sampling is the diffusion schedule.** The temperature ramp, entropy-bound acceptance, and stopping thresholds come from the checkpoint's `generation_config.json`. Request-level `temperature`, `top_p`, and penalties are ignored. `max_tokens` still caps output length.
 - **Stats split differently.** Prompt T/s measures the encoder prefill alone; decode T/s is the effective denoising throughput (committed tokens over denoising time).
 - **Thinking is off unless asked for.** Pass `enable_thinking: true`. DiffusionGemma's channel-tag reasoning is parsed into the reasoning field, like other thinking models.
 - **Tool calling** works through the model's native format, including calls spanning block boundaries. Grammar-constrained generation is NOT enforced during denoising, so `tool_choice: required`, named tools, and JSON schema outputs are unconstrained: the model relies on its trained formatting instead. (Per-token grammars are incompatible with parallel token refinement.)
 - **Concurrency batches by context length.** Concurrent requests with equal context lengths batch together and denoise their blocks in lockstep, amortizing the per-block MoE computation across requests. Requests with different prompt lengths run as separate groups.
+
+## Masked-diffusion text models
+
+These read the prompt and a canvas of mask tokens together, each token seeing all the others, and replace the masks over many passes. There is no KV cache: every pass reads the whole text again.
+
+| Model | Loads from | Canvas when a request sets no `max_tokens` |
+|---|---|---|
+| LLaDA (`GSAI-ML/LLaDA-8B-Instruct`) | safetensors, GGUF | 128 tokens, in blocks of 32 |
+| LLaDA-MoE (`inclusionAI/LLaDA-MoE-7B-A1B-Instruct`) | safetensors, GGUF | 128 tokens, in blocks of 32 |
+| Dream (`Dream-org/Dream-v0-Instruct-7B`) | safetensors, GGUF | 512 tokens |
+| RND1 (`radicalnumerics/RND1-Base-0910`), a base model | safetensors, GGUF | 256 tokens |
+
+```bash
+inference serve -m Dream-org/Dream-v0-Instruct-7B
+```
+
+LLaDA, LLaDA-MoE and Dream were compared with their authors' code on published weights. RND1 is too large for that here: only a tiny model with its layout was.
+
+- **`max_tokens` is the size of the canvas**, and the model fits its answer to it. A small one gets a short answer, not a cut one.
+- **Sampling follows the request**: `temperature`, `top_k`, `top_p`, `min_p` and `seed` apply to the choice of each token. Penalties, `logit_bias` and grammars do not, and neither do the log probabilities of the tokens, which are placeholders.
+- **The schedule comes from `generation_config.json`**, with the names the authors' code uses: `steps`, `gen_length`, `block_length`, `cfg_scale` and `remasking` for LLaDA; `steps`, `eps`, `alg` and `alg_temp` for Dream. A GGUF takes the file from its own directory or from the repository given with `--tok-model-id`. RND1 takes `num_diffusion_steps` from its config.
+- **Dream's published `alg` is `origin`**, which picks the places to fill at random, so greedy requests differ from one another. Set a `seed`, or `"alg": "entropy"` in the file, for repeatable text.
+- **Streaming** shows the canvas's steps as they happen; the text itself arrives a block at a time.
+- Infilling, a prompt with text after the masks, is not offered.
 
 See also: [model family notes](/guides/models/model-family-notes/) and the [supported models reference](/reference/supported-models/).

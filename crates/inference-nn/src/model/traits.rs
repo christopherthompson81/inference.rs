@@ -471,11 +471,14 @@ pub enum RopePairing {
     HalfSplit,
 }
 
+/// Fills a row of a block-diffusion model's tokens past the end of its block.
+pub const BLOCK_PADDING: u32 = u32::MAX;
+
 /// Mixin for block-diffusion models. Defaults describe an ordinary autoregressive model;
 /// diffusion models override all three.
 pub trait BlockDiffusionMixin {
     /// When true, `forward` returns committed block token ids as a u32 tensor
-    /// [bs, block_len] rather than logits.
+    /// [bs, block_len] rather than logits, a shorter block padded with [`BLOCK_PADDING`].
     fn is_block_diffusion(&self) -> bool {
         false
     }

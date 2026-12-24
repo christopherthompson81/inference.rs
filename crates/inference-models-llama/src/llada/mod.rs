@@ -1,32 +1,41 @@
-//! LLaDA (8B) masked-diffusion text model (`LLaDAModelLM`).
-//!
-//! Uses an OLMo-style checkpoint layout (`model.transformer.wte`, `blocks.{i}`,
-//! `ln_f`, `ff_out`) with RMSNorm, SwiGLU, RoPE (theta 5e5), bidirectional
-//! uncached attention, and no logit shift (`shift_logits = false`).
+//! LLaDA (`LLaDAModelLM`), a masked-diffusion text model: a Llama decoder under OLMo's names that reads both ways.
 
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
-
-use inference_quant::{
-    QuantMethod, QuantMethodConfig, QuantizedConfig, ShardedVarBuilder, UnquantLinear, linear,
-    linear_no_bias,
-};
-use inference_tensor::{
-    DType, Device, Module, Result, Tensor,
-    nn::{Embedding, Linear},
-};
+use inference_quant::{QuantizedConfig, ShardedVarBuilder};
+use inference_tensor::Result;
 
 use crate::{
-    amoe::AnyMoeBaseModelMixin,
-    attention::{AttentionMask, FlashParams, Sdpa, SdpaParams},
-    kv_cache::{EitherCache, NormalCache},
-    layers::{Activation, RmsNorm, RotaryEmbedding},
-    masked_diffusion::{MaskedDiffusionParams, MaskedDiffusionSpec, denoise_sequence},
-    model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
-    paged_attention::{AttentionImplementation, ModelConfigMetadata},
+    decoder::{CausalLm, DecoderSpec, ModuleNames, NormNames, RopeKind},
+    layers::Activation,
+    masked_diffusion::{DenoisingSchedule, MaskedDiffusionLm, MaskedDiffusionSpec},
+    model::NormalLoadingMetadata,
+    moe::ExpertProjNames,
+    paged_attention::AttentionImplementation,
     serde_default_fn,
-    speculative::SpeculativeTargetMixin,
 };
+
+const NORM_NAMES: NormNames = NormNames {
+    input: Some("attn_norm"),
+    pre_ffn: Some("ff_norm"),
+    post_attn: None,
+    post_ffn: None,
+    last: "ln_f",
+};
+const MODULE_NAMES: ModuleNames = ModuleNames {
+    model: "model.transformer",
+    embed_tokens: "wte",
+    layers: "blocks",
+    self_attn: "",
+    qkv_proj: "",
+    ffn: "",
+    mlp: ExpertProjNames {
+        gate: "ff_proj",
+        up: "up_proj",
+        down: "ff_out",
+    },
+};
+const O_PROJ: &str = "attn_out";
+const HEAD: &str = "ff_out";
+const BLOCK_TYPE: &str = "llama";
 
 pub const LLADA_MASK_TOKEN_ID: u32 = 126_336;
 
@@ -64,8 +73,17 @@ pub struct LladaConfig {
     pub weight_tying: bool,
     #[serde(default = "default_false")]
     pub include_qkv_bias: bool,
-    #[serde(default)]
     pub activation_type: Activation,
+    #[serde(default)]
+    pub block_type: Option<String>,
+    #[serde(default)]
+    pub attention_layer_norm: Option<bool>,
+    #[serde(default)]
+    pub alibi: Option<bool>,
+    #[serde(default)]
+    pub input_emb_norm: Option<bool>,
+    #[serde(default)]
+    pub scale_logits: Option<bool>,
     #[serde(default)]
     pub quantization_config: Option<QuantizedConfig>,
 }
@@ -92,276 +110,69 @@ impl LladaConfig {
             raw.div_ceil(256) * 256
         }
     }
-}
 
-struct LladaBlock {
-    attn_norm: RmsNorm,
-    q_proj: Arc<dyn QuantMethod>,
-    k_proj: Arc<dyn QuantMethod>,
-    v_proj: Arc<dyn QuantMethod>,
-    attn_out: Arc<dyn QuantMethod>,
-    ff_norm: RmsNorm,
-    ff_proj: Arc<dyn QuantMethod>,
-    up_proj: Arc<dyn QuantMethod>,
-    ff_out: Arc<dyn QuantMethod>,
-    rotary_emb: Arc<RotaryEmbedding>,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    sdpa_params: SdpaParams,
-    act: Activation,
-}
-
-impl LladaBlock {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    fn load(
-        cfg: &LladaConfig,
-        vb: ShardedVarBuilder,
-        rotary_emb: Arc<RotaryEmbedding>,
-    ) -> Result<Self> {
-        let head_dim = cfg.head_dim();
-        let n_kv_heads = cfg.n_kv_heads();
-        let kv_dim = n_kv_heads * head_dim;
-        let qcfg = &cfg.quantization_config;
-        let make_proj = |in_d, out_d, name| {
-            if cfg.include_qkv_bias {
-                linear(in_d, out_d, qcfg, vb.pp(name))
-            } else {
-                linear_no_bias(in_d, out_d, qcfg, vb.pp(name))
-            }
-        };
-        let mlp_dim = cfg.mlp_hidden_size();
-        Ok(Self {
-            attn_norm: RmsNorm::new(cfg.d_model, cfg.rms_norm_eps, vb.pp("attn_norm"))?,
-            q_proj: make_proj(cfg.d_model, cfg.d_model, "q_proj")?,
-            k_proj: make_proj(cfg.d_model, kv_dim, "k_proj")?,
-            v_proj: make_proj(cfg.d_model, kv_dim, "v_proj")?,
-            attn_out: linear_no_bias(cfg.d_model, cfg.d_model, qcfg, vb.pp("attn_out"))?,
-            ff_norm: RmsNorm::new(cfg.d_model, cfg.rms_norm_eps, vb.pp("ff_norm"))?,
-            ff_proj: linear_no_bias(cfg.d_model, mlp_dim, qcfg, vb.pp("ff_proj"))?,
-            up_proj: linear_no_bias(cfg.d_model, mlp_dim, qcfg, vb.pp("up_proj"))?,
-            ff_out: linear_no_bias(mlp_dim, cfg.d_model, qcfg, vb.pp("ff_out"))?,
-            rotary_emb,
-            num_heads: cfg.n_heads,
-            num_kv_heads: n_kv_heads,
-            head_dim,
-            sdpa_params: SdpaParams {
-                n_kv_groups: cfg.n_heads / n_kv_heads,
-                softcap: None,
-                softmax_scale: 1.0 / (head_dim as f32).sqrt(),
-                sliding_window: None,
-                sinks: None,
-                chunk: None,
+    pub fn decoder_spec(&self) -> Result<DecoderSpec> {
+        let options = [
+            ("attention_layer_norm", self.attention_layer_norm),
+            ("alibi", self.alibi),
+            ("input_emb_norm", self.input_emb_norm),
+            ("scale_logits", self.scale_logits),
+        ];
+        if let Some((name, _)) = options.iter().find(|(_, set)| *set == Some(true)) {
+            inference_tensor::bail!("LLaDA with `{name}` is not supported");
+        }
+        if let Some(block) = self.block_type.as_deref().filter(|&t| t != BLOCK_TYPE) {
+            inference_tensor::bail!("LLaDA with `block_type` {block:?} is not supported");
+        }
+        Ok(DecoderSpec {
+            vocab_size: self.vocab_size(),
+            hidden_size: self.d_model,
+            intermediate_size: self.mlp_hidden_size(),
+            num_heads: self.n_heads,
+            num_kv_heads: self.n_kv_heads(),
+            head_dim: self.head_dim(),
+            hidden_act: self.activation_type,
+            rms_norm_eps: self.rms_norm_eps,
+            rope: RopeKind::Default {
+                theta: self.rope_theta,
             },
-            act: cfg.activation_type,
+            max_position_embeddings: self.max_sequence_length,
+            qkv_bias: self.include_qkv_bias,
+            o_proj_name: Some(O_PROJ),
+            norm_names: NORM_NAMES,
+            module_names: MODULE_NAMES,
+            layer_windows: vec![None; self.n_layers],
+            tie_word_embeddings: self.weight_tying,
+            quantization_config: self.quantization_config.clone(),
+            ..Default::default()
         })
     }
-
-    fn forward(&self, xs: &Tensor, flash: &FlashParams) -> Result<Tensor> {
-        let (bs, seq_len, _) = xs.dims3()?;
-        let h = self.attn_norm.forward(xs)?;
-        let q = self
-            .q_proj
-            .forward(&h)?
-            .reshape((bs, seq_len, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let k = self
-            .k_proj
-            .forward(&h)?
-            .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let v = self
-            .v_proj
-            .forward(&h)?
-            .reshape((bs, seq_len, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        #[allow(clippy::cast_possible_truncation)]
-        let positions = Tensor::arange(0u32, seq_len as u32, xs.device())?
-            .unsqueeze(0)?
-            .expand((bs, seq_len))?
-            .to_dtype(DType::U32)?;
-        let (q, k) = self.rotary_emb.forward(&q, &k, &positions)?;
-        let attn = Sdpa.run_attention(
-            &q,
-            &k,
-            &v,
-            &AttentionMask::None,
-            Some(flash),
-            &self.sdpa_params,
-        )?;
-        let attn = attn.transpose(1, 2)?.contiguous()?.reshape((
-            bs,
-            seq_len,
-            self.num_heads * self.head_dim,
-        ))?;
-        let xs = (xs + self.attn_out.forward(&attn)?)?;
-
-        let h = self.ff_norm.forward(&xs)?;
-        let gate = self.act.forward(&self.ff_proj.forward(&h)?)?;
-        let up = self.up_proj.forward(&h)?;
-        let mlp = self.ff_out.forward(&(gate * up)?)?;
-        xs + mlp
-    }
 }
 
-pub struct LladaModel {
-    wte: Embedding,
-    blocks: Vec<LladaBlock>,
-    ln_f: RmsNorm,
-    ff_out: Arc<dyn QuantMethod>,
-    device: Device,
-    cache: EitherCache,
-    max_seq_len: usize,
-    meta: ModelConfigMetadata,
-    spec: MaskedDiffusionSpec,
-    params: RwLock<MaskedDiffusionParams>,
-    last_denoise_time: Mutex<Option<Duration>>,
-}
-
-impl LladaModel {
-    pub fn new(
-        cfg: &LladaConfig,
-        vb: ShardedVarBuilder,
-        _is_gptx: bool,
-        normal_loading_metadata: NormalLoadingMetadata,
-        _attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
-        let device = normal_loading_metadata.real_device;
-        let tr = vb.pp("model").pp("transformer");
-        let vocab_size = cfg.vocab_size();
-        let wte_vb = tr.pp("wte");
-        let wte_weight = wte_vb.get((vocab_size, cfg.d_model), "weight")?;
-        let wte = Embedding::new(wte_weight, cfg.d_model);
-        let rotary_emb = Arc::new(RotaryEmbedding::new(
-            cfg.rope_theta,
-            cfg.head_dim(),
-            cfg.max_sequence_length,
-            &device,
-            true,
-            wte.embeddings().dtype(),
-        )?);
-        let blocks_vb = tr.pp("blocks");
-        let mut blocks = Vec::with_capacity(cfg.n_layers);
-        for i in 0..cfg.n_layers {
-            blocks.push(LladaBlock::load(cfg, blocks_vb.pp(i), rotary_emb.clone())?);
-        }
-        let ln_f = RmsNorm::new(cfg.d_model, cfg.rms_norm_eps, tr.pp("ln_f"))?;
-        let ff_out: Arc<dyn QuantMethod> = if cfg.weight_tying {
-            Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
-                Linear::new(wte.embeddings().clone(), None),
-            ))?)
-        } else {
-            linear_no_bias(
-                cfg.d_model,
-                vocab_size,
-                &cfg.quantization_config,
-                tr.pp("ff_out"),
-            )?
-        };
-        let meta = ModelConfigMetadata {
-            max_seq_len: cfg.max_sequence_length,
-            num_layers: cfg.n_layers,
-            hidden_size: cfg.d_model,
-            num_kv_heads: cfg.n_kv_heads(),
-            num_attn_heads: cfg.n_heads,
-            sliding_window: None,
-            k_head_dim: cfg.head_dim(),
-            v_head_dim: cfg.head_dim(),
-            kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
-        };
-        Ok(Self {
-            wte,
-            blocks,
-            ln_f,
-            ff_out,
-            device,
-            cache: EitherCache::Normal(NormalCache::new(cfg.n_layers, cfg.max_sequence_length)),
-            max_seq_len: cfg.max_sequence_length,
-            meta,
-            spec: MaskedDiffusionSpec {
-                mask_token_id: cfg.mask_token_id,
-                shift_logits: cfg.shift_logits.unwrap_or(false),
-            },
-            params: RwLock::new(MaskedDiffusionParams::default()),
-            last_denoise_time: Mutex::new(None),
-        })
-    }
-
-    pub fn forward_bidirectional(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let mut xs = self.wte.forward(input_ids)?;
-        let flash = FlashParams::empty(false);
-        for block in &self.blocks {
-            xs = block.forward(&xs, &flash)?;
-        }
-        let h = self.ln_f.forward(&xs)?;
-        self.ff_out.forward(&h)
-    }
-}
-
-impl IsqModel for LladaModel {
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        Vec::new()
-    }
-}
-
-impl AnyMoeBaseModelMixin for LladaModel {}
-
-impl SpeculativeTargetMixin for LladaModel {}
-
-impl NormalModel for LladaModel {
-    fn forward(&self, input_ids: &Tensor, _ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
-        let params = self
-            .params
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let (tokens, elapsed) =
-            denoise_sequence(input_ids, &params, self.spec, &self.device, |seq| {
-                self.forward_bidirectional(seq)
-            })?;
-        *self
-            .last_denoise_time
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(elapsed);
-        Ok(tokens)
-    }
-
-    fn device(&self) -> &Device {
-        &self.device
-    }
-
-    fn cache(&self) -> &EitherCache {
-        &self.cache
-    }
-
-    fn max_seq_len(&self) -> usize {
-        self.max_seq_len
-    }
-
-    fn config(&self) -> &ModelConfigMetadata {
-        &self.meta
-    }
-
-    fn bidirectional_prompt(&self) -> bool {
-        true
-    }
-
-    fn is_block_diffusion(&self) -> bool {
-        true
-    }
-
-    fn configure_block_diffusion(&self, generation_config_json: &str) {
-        let parsed = MaskedDiffusionParams::from_generation_config(generation_config_json);
-        *self
-            .params
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = parsed;
-    }
-
-    fn take_block_denoise_time(&self) -> Option<Duration> {
-        self.last_denoise_time
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    }
+/// The published decoder as the engine runs it.
+pub fn load(
+    cfg: &LladaConfig,
+    vb: ShardedVarBuilder,
+    is_gptx: bool,
+    normal_loading_metadata: NormalLoadingMetadata,
+    attention_mechanism: AttentionImplementation,
+) -> Result<MaskedDiffusionLm> {
+    let vb_m = vb.pp(MODULE_NAMES.model);
+    let lm = CausalLm::new_inner(
+        &cfg.decoder_spec()?,
+        vb_m.clone(),
+        vb_m.pp(HEAD),
+        is_gptx,
+        normal_loading_metadata,
+        attention_mechanism,
+    )?;
+    Ok(MaskedDiffusionLm::new(
+        lm,
+        MaskedDiffusionSpec {
+            mask_token_id: cfg.mask_token_id,
+            shift_logits: cfg.shift_logits.unwrap_or(false),
+            schedule: DenoisingSchedule::llada(),
+            closing_token: None,
+        },
+    ))
 }

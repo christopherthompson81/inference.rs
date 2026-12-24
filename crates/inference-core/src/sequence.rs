@@ -1031,6 +1031,18 @@ impl Sequence {
         self.sampler.clone()
     }
 
+    /// The random stream of a request that named a seed.
+    pub(crate) fn own_sampling_rng(&self) -> Option<Arc<std::sync::Mutex<Isaac64Rng>>> {
+        self.sampling_rng.clone()
+    }
+
+    /// How many tokens the request may still generate, `None` without a limit.
+    pub(crate) fn remaining_tokens(&self) -> Option<usize> {
+        let generated = self.tokens.len().saturating_sub(self.prompt_len);
+        self.max_len
+            .map(|max_len| max_len.saturating_sub(generated))
+    }
+
     pub(crate) fn sampling_rng(
         &self,
         fallback: &Arc<std::sync::Mutex<Isaac64Rng>>,

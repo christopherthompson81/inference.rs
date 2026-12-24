@@ -1986,7 +1986,13 @@ impl Pipeline for DecoderPipeline {
                     ForwardInputsResult::BlockGeneration {
                         token_blocks: logits
                             .to_dtype(inference_tensor::DType::U32)?
-                            .to_vec2::<u32>()?,
+                            .to_vec2::<u32>()?
+                            .into_iter()
+                            .map(|mut block| {
+                                block.retain(|&token| token != crate::model::BLOCK_PADDING);
+                                block
+                            })
+                            .collect(),
                         denoise_time: self.model.take_block_denoise_time().unwrap_or_default(),
                     },
                 ));

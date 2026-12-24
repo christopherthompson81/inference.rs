@@ -1610,6 +1610,7 @@ fn build_llada(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         "include_qkv_bias".into(),
         json!(metadata.has_tensor_marker(".attn_q.bias")),
     );
+    config.insert("activation_type".into(), json!("silu"));
     insert_diffusion_fields(&mut config, metadata, 126_336, false)?;
     Ok(JsonValue::Object(config))
 }
@@ -1626,6 +1627,13 @@ fn build_llada_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let mut value = build_qwen3_moe(metadata)?;
     if let Some(config) = value.as_object_mut() {
         insert_diffusion_fields(config, metadata, 156_895, false)?;
+        if let Some(JsonValue::Array(dense)) = config.remove("mlp_only_layers") {
+            let layers = metadata.required_usize("block_count")?;
+            let frequencies: Vec<usize> = (0..layers)
+                .map(|layer| usize::from(!dense.contains(&json!(layer))))
+                .collect();
+            config.insert("moe_layer_freq".into(), json!(frequencies));
+        }
     }
     Ok(value)
 }
@@ -1633,7 +1641,10 @@ fn build_llada_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_rnd1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let mut value = build_qwen3_moe(metadata)?;
     if let Some(config) = value.as_object_mut() {
-        insert_diffusion_fields(config, metadata, 151_669, false)?;
+        insert_diffusion_fields(config, metadata, 151_669, true)?;
+        if let Some(eos) = metadata.optional_token_id("tokenizer.ggml.eos_token_id")? {
+            config.insert("eos_token_id".into(), json!(eos));
+        }
     }
     Ok(value)
 }

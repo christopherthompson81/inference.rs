@@ -143,7 +143,8 @@ pub(crate) const NATIVE_TOKENIZERS: [&str; 8] = [
     inference_gguf::sentencepiece_tokenizer::SPIECE_FILE,
 ];
 // the slow tokenizer classes whose files build the fast one transformers converts them to
-const QWEN2_TOKENIZER_CLASSES: [&str; 2] = ["Qwen2Tokenizer", "Qwen2TokenizerFast"];
+const QWEN2_TOKENIZER_CLASSES: [&str; 3] =
+    ["Qwen2Tokenizer", "Qwen2TokenizerFast", "DreamTokenizer"];
 const MERGES_HEADER: &str = "#version";
 // tokenization_kimi.py: the specials follow the ranks, two past its reserved count
 const KIMI_SPECIALS: usize = 256 + 2;
@@ -328,8 +329,8 @@ fn bpe_from_ranks(
     Ok(tokenizer)
 }
 
-// transformers' conversion of `Qwen2Tokenizer`: NFC, Qwen's split, byte-level BPE over `vocab.json` and `merges.txt`,
-// and the config's added tokens at their ids
+// transformers' conversion of `Qwen2Tokenizer`, whose code Dream's copies: NFC, Qwen's split, byte-level BPE over
+// `vocab.json` and `merges.txt`, and the config's added tokens at their ids
 fn load_qwen2_vocab(path: &Path) -> Result<Tokenizer> {
     let config: Value =
         serde_json::from_slice(&std::fs::read(path.with_file_name(TOKENIZER_CONFIG))?)?;
@@ -637,6 +638,8 @@ mod tests {
                 .map_err(anyhow::Error::msg)?,
             "ab b<text>"
         );
+        std::fs::write(&config_path, config("DreamTokenizer"))?;
+        assert!(load_qwen2_vocab(&vocab).is_ok());
         // another class's vocabulary splits its own way
         std::fs::write(&config_path, config("GPT2Tokenizer"))?;
         assert!(load_qwen2_vocab(&vocab).is_err());
