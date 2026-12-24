@@ -8,75 +8,145 @@ fn include_prompt() -> bool {
     true
 }
 
-/// Pooling layer
-#[derive(inference_json::FromJson, Debug, Clone)]
-pub struct Pooling {
-    pub word_embedding_dimension: usize,
-    pub pooling_mode_cls_token: bool,
-    pub pooling_mode_mean_tokens: bool,
-    pub pooling_mode_max_tokens: bool,
-    pub pooling_mode_mean_sqrt_len_tokens: bool,
-    // older sentence-transformers configs predate these fields
+/// How a pooling layer reduces the tokens, by sentence-transformers' names.
+#[derive(inference_json::FromJson, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolingMode {
+    Cls,
+    Max,
+    Mean,
+    MeanSqrtLenTokens,
+    #[serde(rename = "weightedmean")]
+    WeightedMean,
+    #[serde(rename = "lasttoken")]
+    LastToken,
+}
+
+#[derive(inference_json::FromJson)]
+#[serde(untagged)]
+enum PoolingModes {
+    One(PoolingMode),
+    Several(Vec<PoolingMode>),
+}
+
+// sentence-transformers 6 names its modes in `pooling_mode`; earlier versions set a flag for each
+#[derive(inference_json::FromJson)]
+struct PoolingConfig {
+    #[serde(alias = "word_embedding_dimension")]
+    embedding_dimension: usize,
+    pooling_mode: Option<PoolingModes>,
     #[serde(default)]
-    pub pooling_mode_weightedmean_tokens: bool,
+    pooling_mode_cls_token: bool,
     #[serde(default)]
-    pub pooling_mode_lasttoken: bool,
+    pooling_mode_max_tokens: bool,
+    #[serde(default)]
+    pooling_mode_mean_tokens: bool,
+    #[serde(default)]
+    pooling_mode_mean_sqrt_len_tokens: bool,
+    #[serde(default)]
+    pooling_mode_weightedmean_tokens: bool,
+    #[serde(default)]
+    pooling_mode_lasttoken: bool,
     #[serde(default = "include_prompt")]
-    pub include_prompt: bool,
+    include_prompt: bool,
+}
+
+impl PoolingConfig {
+    fn modes(&self) -> Vec<PoolingMode> {
+        match &self.pooling_mode {
+            Some(PoolingModes::One(mode)) => return vec![*mode],
+            Some(PoolingModes::Several(modes)) => return modes.clone(),
+            None => {}
+        }
+        let modes: Vec<_> = [
+            (self.pooling_mode_cls_token, PoolingMode::Cls),
+            (self.pooling_mode_max_tokens, PoolingMode::Max),
+            (self.pooling_mode_mean_tokens, PoolingMode::Mean),
+            (
+                self.pooling_mode_mean_sqrt_len_tokens,
+                PoolingMode::MeanSqrtLenTokens,
+            ),
+            (
+                self.pooling_mode_weightedmean_tokens,
+                PoolingMode::WeightedMean,
+            ),
+            (self.pooling_mode_lasttoken, PoolingMode::LastToken),
+        ]
+        .into_iter()
+        .filter_map(|(set, mode)| set.then_some(mode))
+        .collect();
+        if modes.is_empty() {
+            vec![PoolingMode::Mean]
+        } else {
+            modes
+        }
+    }
+}
+
+/// Pooling layer: each mode's vector, side by side.
+#[derive(Debug, Clone)]
+pub struct Pooling {
+    embedding_dimension: usize,
+    modes: Vec<PoolingMode>,
+    include_prompt: bool,
 }
 
 impl Pooling {
+    pub fn from_json(config: &str) -> serde_json::Result<Self> {
+        let config: PoolingConfig = serde_json::from_str(config)?;
+        Ok(Self {
+            embedding_dimension: config.embedding_dimension,
+            modes: config.modes(),
+            include_prompt: config.include_prompt,
+        })
+    }
+
     /// Mean pooling over every token, the module sentence-transformers adds to a model that ships none.
-    pub fn mean(word_embedding_dimension: usize) -> Self {
-        Self::from_gguf(EmbeddingGgufPooling::Mean, word_embedding_dimension)
+    pub fn mean(embedding_dimension: usize) -> Self {
+        Self::from_gguf(EmbeddingGgufPooling::Mean, embedding_dimension)
     }
 
     /// The one pooling a GGUF's `pooling_type` names.
-    pub fn from_gguf(pooling: EmbeddingGgufPooling, word_embedding_dimension: usize) -> Self {
+    pub fn from_gguf(pooling: EmbeddingGgufPooling, embedding_dimension: usize) -> Self {
+        let modes = match pooling {
+            EmbeddingGgufPooling::Cls => vec![PoolingMode::Cls],
+            EmbeddingGgufPooling::Mean => vec![PoolingMode::Mean],
+            EmbeddingGgufPooling::Last => vec![PoolingMode::LastToken],
+            EmbeddingGgufPooling::Rank => Vec::new(),
+        };
         Self {
-            word_embedding_dimension,
-            pooling_mode_cls_token: pooling == EmbeddingGgufPooling::Cls,
-            pooling_mode_mean_tokens: pooling == EmbeddingGgufPooling::Mean,
-            pooling_mode_max_tokens: false,
-            pooling_mode_mean_sqrt_len_tokens: false,
-            pooling_mode_weightedmean_tokens: false,
-            pooling_mode_lasttoken: pooling == EmbeddingGgufPooling::Last,
+            embedding_dimension,
+            modes,
             include_prompt: true,
         }
     }
 }
 
 impl Module for Pooling {
-    // https://github.com/huggingface/sentence-transformers/blob/85ec64559f4414aa536eca4bf53538291e0a333f/sentence_transformers/models/Pooling.py#L26
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         if !self.include_prompt {
             inference_tensor::bail!("Only support include_prompt==true");
         }
-        if xs.dim(D::Minus1)? != self.word_embedding_dimension {
+        if xs.dim(D::Minus1)? != self.embedding_dimension {
             inference_tensor::bail!("xs does not match the expected embedding dimension.");
         }
 
         // batches hold equal-length prompts, so every token is real and the mask is all ones
         let seq_len = xs.dim(1)?;
-        let mut outputs = Vec::new();
-        if self.pooling_mode_cls_token {
-            outputs.push(xs.i((.., 0, ..))?);
-        }
-        if self.pooling_mode_mean_tokens {
-            outputs.push((xs.sum(1)? / seq_len as f64)?);
-        }
-        if self.pooling_mode_max_tokens {
-            outputs.push(xs.max(1)?);
-        }
-        if self.pooling_mode_mean_sqrt_len_tokens {
-            outputs.push((xs.sum(1)? / (seq_len as f64).sqrt())?);
-        }
-        if self.pooling_mode_weightedmean_tokens {
-            inference_tensor::bail!("weighted-mean pooling is not supported");
-        }
-        if self.pooling_mode_lasttoken {
-            outputs.push(xs.i((.., seq_len - 1, ..))?);
-        }
+        let outputs = self
+            .modes
+            .iter()
+            .map(|mode| match mode {
+                PoolingMode::Cls => xs.i((.., 0, ..)),
+                PoolingMode::Max => xs.max(1),
+                PoolingMode::Mean => xs.sum(1)? / seq_len as f64,
+                PoolingMode::MeanSqrtLenTokens => xs.sum(1)? / (seq_len as f64).sqrt(),
+                PoolingMode::WeightedMean => {
+                    inference_tensor::bail!("weighted-mean pooling is not supported")
+                }
+                PoolingMode::LastToken => xs.i((.., seq_len - 1, ..)),
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         Tensor::cat(&outputs, 1)
     }
@@ -122,7 +192,7 @@ mod tests {
     const WIDTH: usize = 2;
 
     fn pooled(config: &str) -> Vec<f32> {
-        let pooling: Pooling = serde_json::from_str(config).unwrap();
+        let pooling = Pooling::from_json(config).unwrap();
         let xs = Tensor::from_slice(&STATES, (1, SEQ_LEN, WIDTH), &Device::Cpu).unwrap();
         pooling
             .forward(&xs)
@@ -158,6 +228,24 @@ mod tests {
             "{got:?}"
         );
         assert_eq!(pooled(&config("pooling_mode_lasttoken")), [5.0, 8.0]);
+    }
+
+    #[test]
+    fn a_config_names_its_modes_or_flags_them() {
+        let named = |mode: serde_json::Value| {
+            serde_json::json!({"embedding_dimension": WIDTH, "pooling_mode": mode}).to_string()
+        };
+        assert_eq!(pooled(&named("mean".into())), [3.0, 2.0]);
+        assert_eq!(pooled(&named("lasttoken".into())), [5.0, 8.0]);
+        assert_eq!(
+            pooled(&named(serde_json::json!(["mean", "cls"]))),
+            [3.0, 2.0, 1.0, -4.0]
+        );
+        // flags concatenate in sentence-transformers' own order, max before mean
+        let mut both: serde_json::Value =
+            serde_json::from_str(&config("pooling_mode_mean_tokens")).unwrap();
+        both["pooling_mode_max_tokens"] = true.into();
+        assert_eq!(pooled(&both.to_string()), [5.0, 8.0, 3.0, 2.0]);
     }
 
     #[test]
