@@ -2,7 +2,7 @@
 
 use inference_gguf::embedding_gguf::EmbeddingGgufPooling;
 use inference_tensor::nn::Module;
-use inference_tensor::{D, IndexOp, Result, Tensor};
+use inference_tensor::{D, DType, IndexOp, Result, Tensor};
 
 fn include_prompt() -> bool {
     true
@@ -88,6 +88,8 @@ pub struct Normalize;
 
 impl Module for Normalize {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        // bf16 rounds a unit vector's length by half a percent
+        let xs = xs.to_dtype(DType::F32)?;
         let norm = (xs.sqr()?.sum(D::Minus1)? + 1e-12)?.sqrt()?;
 
         xs.broadcast_div(&norm.unsqueeze(D::Minus1)?)
@@ -156,5 +158,16 @@ mod tests {
             "{got:?}"
         );
         assert_eq!(pooled(&config("pooling_mode_lasttoken")), [5.0, 8.0]);
+    }
+
+    #[test]
+    fn a_bf16_embedding_normalizes_to_length_one() -> Result<()> {
+        let xs = Tensor::arange(1f32, 769f32, &Device::Cpu)?
+            .sin()?
+            .reshape((1, 768))?;
+        let unit = Normalize.forward(&xs.to_dtype(DType::BF16)?)?;
+        let length = unit.sqr()?.sum_all()?.sqrt()?.to_scalar::<f32>()?;
+        assert!((length - 1.0).abs() < 1e-5, "{length}");
+        Ok(())
     }
 }

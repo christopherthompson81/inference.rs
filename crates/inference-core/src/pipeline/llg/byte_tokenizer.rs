@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use tokenizers::{NormalizerWrapper, Tokenizer, normalizers::Sequence};
+use tokenizers::{DecoderWrapper, NormalizerWrapper, Tokenizer, normalizers::Sequence};
 use toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use tracing::warn;
 
@@ -40,7 +40,7 @@ fn build_char_map() -> HashMap<char, u8> {
 impl ByteTokenizer {
     pub(crate) fn from_tokenizer(mut hft: Tokenizer) -> Result<ByteTokenizer> {
         let mut is_byte_level = false;
-        let mut is_byte_fallback = false;
+        let mut is_spelled_out = false;
         let mut space_ch = ' ';
 
         // the "prepend space" normalizer would add a space to every encoded fragment
@@ -65,12 +65,15 @@ impl ByteTokenizer {
             let v = serde_json::to_value(d)?;
             if v["type"].as_str() == Some("ByteLevel") {
                 is_byte_level = true;
+            } else if let DecoderWrapper::Metaspace(metaspace) = d {
+                is_spelled_out = true;
+                space_ch = metaspace.get_replacement();
             } else if v["type"].as_str() == Some("Sequence")
                 && let Some(decoders) = v["decoders"].as_array()
             {
                 for decoder in decoders {
                     if decoder["type"].as_str() == Some("ByteFallback") {
-                        is_byte_fallback = true;
+                        is_spelled_out = true;
                     } else if decoder["type"].as_str() == Some("Replace")
                         && decoder["content"].as_str() == Some(" ")
                         && let Some(s) = decoder["pattern"]["String"].as_str()
@@ -84,7 +87,7 @@ impl ByteTokenizer {
             }
         }
 
-        if !is_byte_fallback && !is_byte_level {
+        if !is_spelled_out && !is_byte_level {
             bail!("can't determine decoder type: {:?}", hft.get_decoder());
         }
 
@@ -135,7 +138,7 @@ impl ByteTokenizer {
                 let mut bytes = tok_name.as_bytes().to_vec();
                 bytes.insert(0, TokTrie::SPECIAL_TOKEN_MARKER);
                 bytes
-            } else if is_byte_fallback {
+            } else if is_spelled_out {
                 if tok_name.len() == 6 && tok_name.starts_with("<0x") && tok_name.ends_with('>') {
                     vec![u8::from_str_radix(&tok_name[3..5], 16)?]
                 } else {
@@ -278,5 +281,21 @@ mod tests {
         let json = MINIMAL_TOKENIZER_JSON.replace(r#""a": 0"#, r#""a": 0, "Ġb": 1"#);
         let bt = ByteTokenizer::from_tokenizer(Tokenizer::from_str(&json).unwrap()).unwrap();
         assert_eq!(bt.token_bytes(), vec![b"a".to_vec(), b" b".to_vec()]);
+    }
+
+    #[test]
+    fn a_metaspace_vocab_decodes_its_marks_to_spaces() {
+        let metaspace = r#""type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always", "split": true"#;
+        let byte_level = r#""type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": true"#;
+        let json = MINIMAL_TOKENIZER_JSON
+            .replace(byte_level, metaspace)
+            .replace(r#""a": 0"#, r#""a": 0, "\u2581b\u00e9": 1"#);
+        let bt = ByteTokenizer::from_tokenizer(Tokenizer::from_str(&json).unwrap()).unwrap();
+        assert_eq!(
+            bt.token_bytes(),
+            vec![b"a".to_vec(), " b\u{e9}".as_bytes().to_vec()]
+        );
     }
 }
