@@ -625,3 +625,82 @@ pub fn gptq_linear(
     };
     Ok(Arc::new(GptqLayer::new(config)?))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use inference_tensor::{DType, Device, Result, Tensor};
+
+    use crate::{QuantizedConfig, ShardedSafeTensors};
+
+    const IN: usize = 4096;
+    const OUT: usize = 1024;
+    const GROUP: usize = 128;
+    const REPEATS: usize = 32;
+
+    // words of pseudo-random bits
+    fn words(n: usize) -> Vec<i32> {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u32 as i32
+            })
+            .collect()
+    }
+
+    // wide enough that several thread blocks sum into each output
+    #[test]
+    fn repeated_calls_give_the_same_bits() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let groups = IN / GROUP;
+        for bits in [2, 4, 8] {
+            let pack = 32 / bits;
+            let g_idx = (0..IN).map(|i| (i / GROUP) as i32).collect::<Vec<_>>();
+            let scales = Tensor::full(1e-3f32, (groups, OUT), &Device::Cpu)?;
+            let tensors = HashMap::from([
+                (
+                    "qweight".to_string(),
+                    Tensor::from_vec(words(IN / pack * OUT), (IN / pack, OUT), &Device::Cpu)?,
+                ),
+                (
+                    "qzeros".to_string(),
+                    Tensor::zeros((groups, OUT / pack), DType::I32, &Device::Cpu)?,
+                ),
+                ("scales".to_string(), scales.to_dtype(DType::F16)?),
+                (
+                    "g_idx".to_string(),
+                    Tensor::from_vec(g_idx, IN, &Device::Cpu)?,
+                ),
+            ]);
+            let config = QuantizedConfig::GptqAwq {
+                bits,
+                group_size: GROUP,
+                checkpoint_format: None,
+                is_awq: false,
+            };
+            let vb = ShardedSafeTensors::wrap(tensors, DType::F16, device.clone());
+            let layer = super::gptq_linear(IN, OUT, &config, false, vb)?;
+            for rows in [1, 7, 100] {
+                let xs = Tensor::randn(0f32, 1f32, (1, rows, IN), &device)?.to_dtype(DType::F16)?;
+                let run = || -> Result<Vec<u16>> {
+                    let ys = layer
+                        .forward_raw(&xs)?
+                        .flatten_all()?
+                        .to_vec1::<half::f16>()?;
+                    Ok(ys.into_iter().map(half::f16::to_bits).collect())
+                };
+                let first = run()?;
+                for repeat in 1..REPEATS {
+                    assert!(first == run()?, "{bits} bits, {rows} rows, repeat {repeat}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
