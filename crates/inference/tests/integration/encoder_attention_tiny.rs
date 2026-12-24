@@ -187,16 +187,22 @@ fn embedding_gemma2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tenso
             "head_dim": HEAD_DIM,
             "layer_types": ["sliding_attention", "full_attention"],
             "sliding_window": 2,
+            "rope_parameters": {
+                "full_attention": {"rope_theta": 1000000.0}, "sliding_attention": {"rope_theta": 10000.0},
+            },
+            "hidden_size_per_layer_input": HIDDEN,
+            "embedding_dim": HIDDEN,
             "max_position_embeddings": 64,
         }
     }))?;
     let model = EmbeddingGemma2Model::new(
         &cfg,
         vb,
+        true,
         loading_metadata(dev),
         AttentionImplementation::Eager,
     )?;
-    Ok(model.forward(&token_ids(dev)?)?)
+    Ok(model.forward_embeds(model.embed(&token_ids(dev)?)?)?)
 }
 
 type Encoder = fn(ShardedVarBuilder, &Device) -> anyhow::Result<Tensor>;

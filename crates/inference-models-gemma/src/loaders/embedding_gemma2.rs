@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::embedding_gemma2::{EmbeddingGemma2Config, EmbeddingGemma2Model};
+use crate::embedding_gemma2::{EmbeddingGemma2Config, EmbeddingGemma2Model, MAX_TOKENS};
 
 /// `EmbeddingModelLoader` for Google EmbeddingGemma 2 (`EmbeddingGemma2Model`).
 pub struct EmbeddingGemma2Loader;
@@ -17,6 +17,7 @@ impl EmbeddingModelLoader for EmbeddingGemma2Loader {
         Ok(Box::new(EmbeddingGemma2Model::new(
             &cfg,
             vb,
+            self.is_gptx(config)?,
             normal_loading_metadata,
             attention_mechanism,
         )?))
@@ -26,6 +27,12 @@ impl EmbeddingModelLoader for EmbeddingGemma2Loader {
         Ok(false)
     }
 
+    fn state_width(&self, config: &str) -> Result<usize> {
+        Ok(EmbeddingGemma2Config::from_json(config)?
+            .text_config
+            .embedding_dim)
+    }
+
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(EmbeddingGemma2Config::from_json(config)?))
     }
@@ -33,13 +40,14 @@ impl EmbeddingModelLoader for EmbeddingGemma2Loader {
 
 impl IsqModelLoader for EmbeddingGemma2Loader {
     fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
-        isq_regexes(&[r"^embed_tokens\.weight$", r"^embedding_proj\.weight$"])
+        isq_regexes(&[r"embed_tokens\.weight$", r"embedding_projection\.weight$"])
     }
 
     fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
         isq_regexes(&[
             r"layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight$",
             r"layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$",
+            r"layers\.(\d+)\.ple_block\.(per_layer_input_gate|per_layer_projection)\.weight$",
         ])
     }
 
@@ -69,7 +77,8 @@ impl DeviceMappedModelLoader for EmbeddingGemma2Loader {
             dtype,
             weight_pack_factor,
         )?;
-        let proj = tc.hidden_size * tc.output_dim();
+        let per_layer = tc.num_hidden_layers * tc.hidden_size_per_layer_input;
+        let proj = tc.hidden_size * (tc.embedding_dim + per_layer);
         Ok(ends + proj / weight_pack_factor * dtype.size_in_bytes())
     }
 
@@ -84,11 +93,12 @@ impl DeviceMappedModelLoader for EmbeddingGemma2Loader {
         let mut sizes = Vec::with_capacity(tc.num_hidden_layers);
         for i in 0..tc.num_hidden_layers {
             let nq = tc.num_attention_heads;
-            let nkv = tc.kv_heads_for_layer(i);
-            let hd = tc.head_dim_for_layer(i);
+            let shape = tc.layer_shape(i);
+            let (nkv, hd) = (shape.num_key_value_heads, shape.head_dim);
             let attn = tc.hidden_size * ((nq + 2 * nkv) * hd) + nq * hd * tc.hidden_size;
             let mlp = 3 * tc.hidden_size * tc.intermediate_size;
-            sizes.push((attn + mlp) / weight_pack_factor * dtype.size_in_bytes());
+            let per_layer = 2 * tc.hidden_size * tc.hidden_size_per_layer_input;
+            sizes.push((attn + mlp + per_layer) / weight_pack_factor * dtype.size_in_bytes());
         }
         Ok(sizes)
     }
@@ -96,7 +106,7 @@ impl DeviceMappedModelLoader for EmbeddingGemma2Loader {
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let tc = &EmbeddingGemma2Config::from_json(config)?.text_config;
         Ok(Box::new(ModelConfigMetadata {
-            max_seq_len: tc.max_position_embeddings,
+            max_seq_len: tc.max_position_embeddings.min(MAX_TOKENS),
             num_layers: tc.num_hidden_layers,
             hidden_size: tc.hidden_size,
             num_kv_heads: tc.num_key_value_heads,

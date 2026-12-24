@@ -1115,10 +1115,6 @@ impl SupportedArch for MultimodalLoaderType {
 }
 
 impl SupportedArch for EmbeddingLoaderType {
-    fn is_listed(&self) -> bool {
-        !matches!(self, Self::EmbeddingGemma2)
-    }
-
     fn arch_metadata(&self) -> ArchMetadata {
         match self {
             Self::EmbeddingGemma => ArchMetadata {

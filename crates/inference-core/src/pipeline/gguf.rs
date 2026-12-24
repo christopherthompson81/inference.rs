@@ -179,6 +179,16 @@ fn is_text_only_multimodal(weights: &[PathBuf]) -> Result<bool> {
     ))
 }
 
+// an embedder whose requests carry text alone, so a projector found beside it has no use
+fn is_text_encoder(weights: &[PathBuf]) -> Result<bool> {
+    let archive = inference_quant::GgufArchive::open(weights)?;
+    Ok(matches!(
+        archive.metadata_value("general.architecture"),
+        Some(inference_tensor::quantized::gguf_file::Value::String(architecture))
+            if EmbeddingGgufArchitecture::from_architecture(architecture).is_some()
+    ))
+}
+
 // a text-only load of a multimodal model: its config without the towers it has no weights for
 fn without_tower_configs(config: &str) -> Result<String> {
     let mut value: serde_json::Value = serde_json::from_str(config)?;
@@ -1417,6 +1427,7 @@ impl GGUFLoader {
             }
             EmbeddingGgufArchitecture::ModernBert => EmbeddingLoaderType::ModernBert,
             EmbeddingGgufArchitecture::NeoBert => EmbeddingLoaderType::NeoBert,
+            EmbeddingGgufArchitecture::GemmaEmbedding2 => EmbeddingLoaderType::EmbeddingGemma2,
         };
         self.load_prepared_embedding(loader_type, source, pooling, paths, options)
     }
@@ -2058,6 +2069,13 @@ impl Loader for GGUFLoader {
             }
         }
         let mmproj_paths = match self.mmproj_filenames.as_ref() {
+            Some(mmproj_filenames) if is_text_encoder(paths.get_weight_filenames())? => {
+                warn!(
+                    "Embedding requests carry text only; `{}` is not loaded",
+                    mmproj_filenames.join("`, `")
+                );
+                None
+            }
             Some(mmproj_filenames) => Some(
                 super::paths::get_paths_gguf(request(mmproj_filenames), None)?
                     .get_weight_filenames()

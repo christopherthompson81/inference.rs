@@ -26,7 +26,8 @@ const EOS_KEY: &str = "tokenizer.ggml.eos_token_id";
 const ADD_BOS_KEY: &str = "tokenizer.ggml.add_bos_token";
 const ADD_EOS_KEY: &str = "tokenizer.ggml.add_eos_token";
 // the BPE vocabulary, whose conversion leaves an encoder's [CLS] / [SEP] to the caller
-const BPE_TOKENIZER_MODEL: &str = "gpt2";
+// BPE vocabularies, whose conversion leaves the special tokens out
+const WRAPPED_TOKENIZER_MODELS: [&str; 2] = ["gpt2", "gemma4"];
 // a reranker's head: an optional dense layer (`cls`) and the label projection (`cls.output`)
 const CLASSIFIER_DENSE: &str = "cls.weight";
 const CLASSIFIER_OUTPUT: &str = "cls.output.weight";
@@ -50,6 +51,8 @@ pub enum EmbeddingGgufArchitecture {
     JinaBertV3,
     ModernBert,
     NeoBert,
+    /// EmbeddingGemma 2's text encoder; its towers are in an mmproj file.
+    GemmaEmbedding2,
 }
 
 /// How the encoder's last hidden states become one vector; `Rank` is a reranker's classifier head instead.
@@ -71,6 +74,7 @@ impl EmbeddingGgufArchitecture {
             "jina-bert-v3" => Some(Self::JinaBertV3),
             "modern-bert" => Some(Self::ModernBert),
             "neo-bert" => Some(Self::NeoBert),
+            "gemma-embedding2" => Some(Self::GemmaEmbedding2),
             _ => None,
         }
     }
@@ -84,6 +88,7 @@ impl EmbeddingGgufArchitecture {
             Self::JinaBertV3 => "jina-bert-v3",
             Self::ModernBert => "modern-bert",
             Self::NeoBert => "neo-bert",
+            Self::GemmaEmbedding2 => "gemma-embedding2",
         }
     }
 
@@ -94,6 +99,7 @@ impl EmbeddingGgufArchitecture {
             Self::NomicBert | Self::NomicBertMoe | Self::JinaBertV3 => "encoder.layers",
             Self::ModernBert => "layers",
             Self::NeoBert => "transformer_encoder",
+            Self::GemmaEmbedding2 => "language_model.layers",
         }
     }
 }
@@ -293,6 +299,7 @@ pub fn synthesize_embedding_config(
             "norm_eps": meta.f32("attention.layer_norm_rms_epsilon")?,
             "max_length": context,
         }),
+        EmbeddingGgufArchitecture::GemmaEmbedding2 => gemma_embedding2_config(&meta, vocab_size)?,
         EmbeddingGgufArchitecture::JinaBertV3 => unreachable!("Jina v3's config is built above"),
     };
     if is_classifier(archive) {
@@ -312,6 +319,71 @@ pub fn synthesize_embedding_config(
             .into();
     }
     Ok(serde_json::to_string(&config)?)
+}
+
+/// EmbeddingGemma 2's config: the full-attention layers have their own head size and K/V heads.
+fn gemma_embedding2_config(meta: &Metadata<'_>, vocab_size: usize) -> Result<Json> {
+    let sliding = meta
+        .value("attention.sliding_window_pattern")?
+        .to_vec()?
+        .iter()
+        .map(|sliding| sliding.to_bool())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let kv_heads = meta
+        .value("attention.head_count_kv")?
+        .to_vec()?
+        .iter()
+        .map(|heads| heads.to_u32().or_else(|_| heads.to_i32().map(|v| v as u32)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let head_dims = (
+        meta.u32("attention.key_length_swa")?,
+        meta.u32("attention.key_length")?,
+    );
+    let layer_types: Vec<_> = sliding
+        .iter()
+        .map(|&sliding| {
+            if sliding {
+                "sliding_attention"
+            } else {
+                "full_attention"
+            }
+        })
+        .collect();
+    let shapes: serde_json::Map<_, _> = sliding
+        .iter()
+        .zip(&kv_heads)
+        .enumerate()
+        .map(|(layer, (&sliding, &kv_heads))| {
+            let head_dim = if sliding { head_dims.0 } else { head_dims.1 };
+            let shape = json!({"head_dim": head_dim, "num_key_value_heads": kv_heads});
+            (layer.to_string(), shape)
+        })
+        .collect();
+    Ok(json!({
+        "architectures": ["EmbeddingGemma2Model"],
+        "model_type": "embedding_gemma2",
+        "text_config": {
+            "vocab_size": vocab_size,
+            "hidden_size": meta.u32("embedding_length")?,
+            "hidden_size_per_layer_input": meta.u32("embedding_length_per_layer_input")?,
+            "embedding_dim": meta.u32("embedding_length_out")?,
+            "intermediate_size": meta.u32("feed_forward_length")?,
+            "num_hidden_layers": meta.u32("block_count")?,
+            "num_attention_heads": meta.u32("attention.head_count")?,
+            "num_key_value_heads": meta.u32("attention.head_count_kv")?,
+            "head_dim": head_dims.0,
+            "per_layer_config": shapes,
+            "layer_types": layer_types,
+            // the converter writes the whole window, both ways
+            "sliding_window": meta.u32("attention.sliding_window")? / 2,
+            "rope_parameters": {
+                "full_attention": {"rope_theta": meta.f32("rope.freq_base")?},
+                "sliding_attention": {"rope_theta": meta.f32("rope.freq_base_swa")?},
+            },
+            "rms_norm_eps": meta.f32("attention.layer_norm_rms_epsilon")?,
+            "max_position_embeddings": meta.u32("context_length")?,
+        },
+    }))
 }
 
 /// The pooling the GGUF's `<arch>.pooling_type` asks for; a reranker without one ranks.
@@ -435,6 +507,22 @@ fn root_tensors(
             ("encoder.weight", "token_embd.weight"),
             ("layer_norm.weight", "enc.output_norm.weight"),
         ],
+        A::GemmaEmbedding2 => &[
+            ("language_model.embed_tokens.weight", "token_embd.weight"),
+            (
+                "language_model.ple.per_layer_model_projection.weight",
+                "per_layer_model_proj.weight",
+            ),
+            (
+                "language_model.ple.per_layer_projection_norm.weight",
+                "per_layer_proj_norm.weight",
+            ),
+            ("language_model.norm.weight", "output_norm.weight"),
+            (
+                "language_model.embedding_projection.weight",
+                "output.weight",
+            ),
+        ],
     }
 }
 
@@ -502,6 +590,24 @@ fn block_tensors(
             ("ffn.w12", "ffn_up"),
             ("ffn.w3", "ffn_down"),
         ],
+        A::GemmaEmbedding2 => &[
+            ("input_layernorm", "attn_norm"),
+            ("self_attn.q_proj", "attn_q"),
+            ("self_attn.k_proj", "attn_k"),
+            ("self_attn.v_proj", "attn_v"),
+            ("self_attn.o_proj", "attn_output"),
+            ("self_attn.q_norm", "attn_q_norm"),
+            ("self_attn.k_norm", "attn_k_norm"),
+            ("post_attention_layernorm", "post_attention_norm"),
+            ("pre_feedforward_layernorm", "ffn_norm"),
+            ("mlp.gate_proj", "ffn_gate"),
+            ("mlp.up_proj", "ffn_up"),
+            ("mlp.down_proj", "ffn_down"),
+            ("post_feedforward_layernorm", "post_ffw_norm"),
+            ("ple_block.per_layer_input_gate", "inp_gate"),
+            ("ple_block.per_layer_projection", "proj"),
+            ("ple_block.post_per_layer_input_norm", "post_norm"),
+        ],
     }
 }
 
@@ -552,6 +658,14 @@ pub fn build_embedding_bindings(
         }
         if architecture == EmbeddingGgufArchitecture::NomicBertMoe {
             bind_nomic_experts(archive, block, &mut bindings)?;
+        }
+        if architecture == EmbeddingGgufArchitecture::GemmaEmbedding2 {
+            bind(
+                archive,
+                &mut bindings,
+                format!("{layers}.{block}.layer_scalar"),
+                format!("blk.{block}.layer_output_scale.weight"),
+            );
         }
     }
     // a reranker's head (XLM-R's): the dense layer, then the label projection
@@ -618,7 +732,7 @@ pub fn add_encoder_specials(
         .get(TOKENIZER_MODEL_KEY)
         .map(|v| v.to_string())
         .transpose()?;
-    if model.is_none_or(|model| model != BPE_TOKENIZER_MODEL) {
+    if model.is_none_or(|model| !WRAPPED_TOKENIZER_MODELS.contains(&model.as_str())) {
         return Ok(());
     }
     let flag = |key: &str| -> Result<bool> {
