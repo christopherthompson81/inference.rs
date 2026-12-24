@@ -951,8 +951,8 @@ fn spare_beside(cap: usize, taken: usize, offloaded: Option<usize>) -> Option<us
     cap.checked_sub(taken + offload)
 }
 
-// The cache a requested one becomes: an `auto` cache of a model whose experts leave the GPU turns 8-bit, unless its
-// loader says otherwise or it cannot be quantized (an MLA latent cache, head dims the formats do not divide)
+// The cache a requested one becomes: an `auto` cache of a model whose experts leave the GPU turns 8-bit, unless
+// it cannot be quantized (an MLA latent cache, head dims the formats do not divide)
 fn offload_cache_type(
     cache: crate::PagedCacheType,
     experts_leave: bool,
@@ -962,8 +962,7 @@ fn offload_cache_type(
     if cache != crate::PagedCacheType::Auto || !experts_leave {
         return Ok(cache);
     }
-    let quantizes = loader.quantizes_cache_on_offload(config)
-        && crate::paged_attention::takes_quantized_cache(&*loader.model_config(config)?);
+    let quantizes = crate::paged_attention::takes_quantized_cache(&*loader.model_config(config)?);
     Ok(if quantizes { OFFLOAD_CACHE_TYPE } else { cache })
 }
 
@@ -2174,23 +2173,6 @@ mod tests {
         // a share of the GPU that was asked for stays that share
         let (_, after) = target(false)?;
         assert!(matches!(after, MemoryGpuConfig::Utilization(share) if share == 0.9));
-        Ok(())
-    }
-
-    #[cfg(feature = "models-other")]
-    #[test]
-    fn maple_keeps_its_unquantized_cache_under_offload() -> Result<()> {
-        use crate::PagedCacheType::{Auto, Quant};
-        let loader = inference_models_other::loaders::MapleLoader;
-        let config =
-            include_str!("../../../inference/tests/fixtures/published_tiny/maple/config.json");
-        // heads the formats take, so only the loader's word keeps the cache
-        let mut config: serde_json::Value = serde_json::from_str(config)?;
-        config["head_dim"] = 128.into();
-        let config = config.to_string();
-        assert_eq!(offload_cache_type(Auto, true, &loader, &config)?, Auto);
-        let q8 = Quant { k: 8, v: 8 };
-        assert_eq!(offload_cache_type(q8, true, &loader, &config)?, q8);
         Ok(())
     }
 

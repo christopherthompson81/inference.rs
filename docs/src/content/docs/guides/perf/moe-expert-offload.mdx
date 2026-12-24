@@ -26,7 +26,7 @@ inference serve --format gguf -f Qwen3.6-35B-A3B-IQ4_KSS-mtp.gguf --max-seq-len 
 
 Pass `--moe-expert-cache N` to choose the size yourself; several GPUs are mapped layer by layer as before.
 
-With experts in host memory, the default `--pa-cache-type auto` stores the KV cache at 8 bits (`q8`), about half its size, so the room it frees holds cached experts instead. An explicit `--pa-cache-type` always wins: `none` keeps the model's dtype. Fewer bits cost most models accuracy (see [KV cache quantization](/guides/perf/paged-attention/#kv-cache-quantization)). Maple and models with an MLA latent cache keep the model's dtype, as does a model that fits resident.
+With experts in host memory, the default `--pa-cache-type auto` stores the KV cache at 8 bits (`q8`), about half its size, so the room it frees holds cached experts instead. An explicit `--pa-cache-type` always wins: `none` keeps the model's dtype. Fewer bits cost most models accuracy (see [KV cache quantization](/guides/perf/paged-attention/#kv-cache-quantization)). Models whose cache cannot be quantized (an MLA latent cache, for one) keep the model's dtype, as does a model that fits resident.
 
 For a long context on Qwen4 or Qwen3.8-Flash-Next, `--pa-kv-on-host` frees more VRAM than quantizing further. It works together with offloaded experts: the K/V moves to host memory, and their sparse attention reads only the part it keeps at each step. Other models take the flag too, but read all the K/V they attend to over PCIe at every step.
 

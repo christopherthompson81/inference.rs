@@ -242,11 +242,6 @@ pub trait DeviceMappedModelLoader {
     fn residual_activations(&self, _config: &str) -> bool {
         false
     }
-    /// Whether an `auto` paged cache turns 8-bit when the model's MoE experts leave the GPU; else it keeps the model's
-    /// dtype.
-    fn quantizes_cache_on_offload(&self, _config: &str) -> bool {
-        true
-    }
     /// weight_pack_factor only applies to quantized weights.
     fn layer_sizes_in_bytes(
         &self,

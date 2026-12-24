@@ -454,3 +454,8 @@ Flash-Next by default printed "cache type is auto (BF16)": the check that a cach
 attention's indexer keys, whose rows are too narrow but are never quantized, so Qwen4 and Flash-Next kept BF16. It now
 counts only the layers a quantized cache covers. The comparison of its K/V in VRAM and on the host was stopped before the
 host half, so no cost is stated.
+
+## Run 24 - 2026-12-24 15:30
+
+Decision, no run: Maple's exception goes too. It rested on q3 (KLD 0.10 to 0.25), and q8 was at the noise on every model
+measured, so the loader hook that carried it is removed. Maple's own q8 loss was not measured.
