@@ -104,7 +104,6 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `InternLM2ForCausalLM` | InternLM 2, InternLM 2.5 | <details><summary><code>internlm/internlm2_5-7b-chat</code></summary><code>inference run -m internlm/internlm2_5-7b-chat</code></details> |
 | `InternLM3ForCausalLM` | InternLM 3 | <details><summary><code>internlm/internlm3-8b-instruct</code></summary><code>inference run -m internlm/internlm3-8b-instruct</code></details> |
 | `LLaDAModelLM` | LLaDA | <details><summary><code>GSAI-ML/LLaDA-8B-Instruct</code></summary><code>inference run -m GSAI-ML/LLaDA-8B-Instruct</code></details> |
-| `ChameleonForCausalLM` | Chameleon | <details><summary><code>facebook/chameleon-7b</code></summary><code>inference run -m facebook/chameleon-7b</code></details> |
 | `ArceeForCausalLM` | Arcee AFM | <details><summary><code>arcee-ai/AFM-4.5B</code></summary><code>inference run -m arcee-ai/AFM-4.5B</code></details> |
 | `ApertusForCausalLM` | Apertus | <details><summary><code>swiss-ai/Apertus-8B-Instruct-2509</code></summary><code>inference run -m swiss-ai/Apertus-8B-Instruct-2509</code></details> |
 | `NanbeigeForCausalLM` | Nanbeige 4.2 | <details><summary><code>Nanbeige/Nanbeige4.2-3B</code></summary><code>inference run -m Nanbeige/Nanbeige4.2-3B</code></details> |
@@ -143,6 +142,11 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Qwen2VLForConditionalGeneration` | Qwen2-VL | <details><summary><code>Qwen/Qwen2-VL-7B-Instruct</code></summary><code>inference run -m Qwen/Qwen2-VL-7B-Instruct</code></details> |
 | `Idefics3ForConditionalGeneration` | Idefics3, SmolVLM | <details><summary><code>HuggingFaceM4/Idefics3-8B-Llama3</code></summary><code>inference run -m HuggingFaceM4/Idefics3-8B-Llama3</code></details> |
 | `MiniCPMO` | MiniCPM-o | <details><summary><code>openbmb/MiniCPM-o-2_6</code></summary><code>inference run -m openbmb/MiniCPM-o-2_6</code></details> |
+| `LightOnOCRForConditionalGeneration` | LightOnOCR | <details><summary><code>lightonai/LightOnOCR-2-1B</code></summary><code>inference run -m lightonai/LightOnOCR-2-1B</code></details> |
+| `JanusForConditionalGeneration` | Janus Pro | <details><summary><code>deepseek-community/Janus-Pro-1B</code></summary><code>inference run -m deepseek-community/Janus-Pro-1B</code></details> |
+| `Sarashina2VisionForCausalLM` | Sarashina2-Vision | <details><summary><code>sbintuitions/sarashina2-vision-8b</code></summary><code>inference run -m sbintuitions/sarashina2-vision-8b</code></details> |
+| `YoutuVLForConditionalGeneration` | Youtu-VL | <details><summary><code>tencent/Youtu-VL-4B-Instruct</code></summary><code>inference run -m tencent/Youtu-VL-4B-Instruct</code></details> |
+| `NEOChatModel` | SenseNova U1 | <details><summary><code>sensenova/SenseNova-U1.5-8B-MoT</code></summary><code>inference run -m sensenova/SenseNova-U1.5-8B-MoT</code></details> |
 | `Phi4MMForCausalLM` | Phi-4-multimodal | <details><summary><code>microsoft/Phi-4-multimodal-instruct</code></summary><code>inference run -m microsoft/Phi-4-multimodal-instruct</code></details> |
 | `Qwen2_5_VLForConditionalGeneration` | Qwen2.5-VL | <details><summary><code>Qwen/Qwen2.5-VL-7B-Instruct</code></summary><code>inference run -m Qwen/Qwen2.5-VL-7B-Instruct</code></details> |
 | `Qwen2_5OmniForConditionalGeneration` | Qwen2.5-Omni | <details><summary><code>Qwen/Qwen2.5-Omni-7B</code></summary><code>inference run -m Qwen/Qwen2.5-Omni-7B</code></details> |

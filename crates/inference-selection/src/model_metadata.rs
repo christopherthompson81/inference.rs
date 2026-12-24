@@ -70,6 +70,7 @@ impl SupportedArch for NormalLoaderType {
                 | Self::SmallThinker
                 | Self::GroveMoe
                 | Self::K2Horizon
+                | Self::Chameleon
                 | Self::T5
         )
     }
@@ -683,12 +684,7 @@ impl SupportedArch for MultimodalLoaderType {
             Self::BailingMoeV3Vl
                 | Self::DotsOcr
                 | Self::InternVl
-                | Self::JanusPro
-                | Self::LightOnOcr
-                | Self::Sarashina2Vision
-                | Self::YoutuVl
                 | Self::CogVlm
-                | Self::SenseNovaU1
                 | Self::MiniCpmV
                 | Self::Phi4Vision
                 | Self::MuseSpark
@@ -804,23 +800,17 @@ impl SupportedArch for MultimodalLoaderType {
             Self::JanusPro => ArchMetadata {
                 families: &["Janus Pro"],
                 modalities: &[Text, Vision],
-                examples: &[
-                    ex!("deepseek-community/Janus-Pro-1B"),
-                    ex!("deepseek-ai/Janus-Pro-7B"),
-                ],
+                examples: &[ex!("deepseek-community/Janus-Pro-1B")],
             },
             Self::LightOnOcr => ArchMetadata {
                 families: &["LightOnOCR"],
                 modalities: &[Text, Vision],
-                examples: &[
-                    ex!("lightonai/LightOnOCR-2-1B"),
-                    ex!("lightonai/LightOnOCR-3-4B"),
-                ],
+                examples: &[ex!("lightonai/LightOnOCR-2-1B")],
             },
             Self::Sarashina2Vision => ArchMetadata {
                 families: &["Sarashina2-Vision"],
                 modalities: &[Text, Vision],
-                examples: &[ex!("sbintuitions/sarashina2.2-vision-3b")],
+                examples: &[ex!("sbintuitions/sarashina2-vision-8b")],
             },
             Self::YoutuVl => ArchMetadata {
                 families: &["Youtu-VL"],

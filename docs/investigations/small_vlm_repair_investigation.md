@@ -258,3 +258,41 @@ reference and the engine each partly on the GPU.
   feeds a `swin_norm` layer's MLP the normed attention output without the residual, which Transformers does not.
 
 **Implication**: next, a public GGUF against llama.cpp.
+
+## Run 14 - 2026-12-23 20:21
+
+**Question**: does a published Chameleon GGUF answer as llama.cpp does?
+
+**Command**: a public Q4_K_M of a 7B fine-tune (the original weights are gated), served in turn by llama-server and the
+engine, over raw completions: the first token after 23 prefixes of a text that mixes prose, code, digits and accents.
+
+**Finding**:
+
+- All 23 prefixes have llama.cpp's token count, the same first token and its top 20 within 0.095, alone and together.
+- This fine-tune writes no text: after any of them it opens an image and stops. Longer answers could only be compared
+  past the end token, where llama.cpp's cached steps disagree with its own prompt processing of the same tokens (its
+  prompt pass gives -0.18 and -6.54 for the first two tokens, its decode 0 and -15.3); the engine gives its prompt
+  pass's numbers both ways.
+
+**Implication**: the text side is right as far as public weights show. The original stays gated, so the model leaves the
+supported page.
+
+## Run 15 - 2026-12-23 21:05
+
+**Question**: Run 11 left SenseNova U1's images open, since llama.cpp sizes them otherwise. Do the published weights
+answer as the published code does?
+
+**Command**: the understanding half of the published 8B weights, bf16, on the CPU: first the engine (a text prompt, a
+photo, a document page, a wide and a tall picture, a two-image chat, the last again on a warm cache, four at once), then
+the repository's own code over the engine's 24 tokens a chat.
+
+**Finding**:
+
+- Every prompt has the published length: 14, 275, 933, 95, 95 and 1217 tokens.
+- The published code's likeliest token is the engine's in 143 of 144 steps; the other is an exact tie. Log-probabilities
+  are within 0.44, both sides in bf16.
+- The warm repeat (1216 of 1217 tokens cached) and the four at once give the same tokens, within 0.50.
+- The answers name what is in the pictures (the page's title, for one).
+
+**Implication**: it works as published and goes on the supported page. The differences with llama.cpp in Run 11 are its
+own image sizes.
