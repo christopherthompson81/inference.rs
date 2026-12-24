@@ -4,7 +4,7 @@ use inference_quant::QuantizedConfig;
 use inference_tensor::Result;
 
 use crate::{
-    decoder::{DecoderSpec, ModuleNames, NormNames, RopeKind},
+    decoder::{DecoderSpec, MLP, ModuleNames, NormNames, RopeKind},
     layers::Activation,
     moe::ExpertProjNames,
     serde_default_fn,
@@ -31,6 +31,7 @@ const MODULE_NAMES: ModuleNames = ModuleNames {
     layers: "h",
     self_attn: "attn",
     qkv_proj: "c_attn",
+    ffn: MLP,
     mlp: ExpertProjNames {
         gate: "w2",
         up: "w1",

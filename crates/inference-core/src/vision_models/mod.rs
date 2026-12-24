@@ -60,7 +60,7 @@ pub(crate) mod idefics2;
 pub(crate) mod idefics3;
 #[cfg(feature = "models-ssm")]
 pub(crate) mod inkling2;
-#[cfg(feature = "models-llama")]
+#[cfg(feature = "models-qwen")]
 pub(crate) mod internvl;
 #[cfg(feature = "models-llama")]
 pub(crate) mod janus_pro;

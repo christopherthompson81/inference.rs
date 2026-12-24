@@ -36,6 +36,8 @@ pub struct FamilyConfig<A> {
     pub max_position_embeddings: usize,
     pub rms_norm_eps: f64,
     pub tie_word_embeddings: bool,
+    pub embed_scale: Option<f64>,
+    pub logit_scale: Option<f64>,
     pub hidden_act: Activation,
     pub quantization_config: Option<QuantizedConfig>,
     pub moe: Option<MoeSpec>,
@@ -537,7 +539,7 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
         norm: NormKind::Rms,
         norm_names: NormNames::PRE,
         module_names,
-        embed_scale: None,
+        embed_scale: cfg.embed_scale,
         final_logit_softcap: None,
         mlp: MlpKind::Gated,
         lm_head_bias: false,
@@ -585,7 +587,8 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
         loading_isq,
         cfg.max_position_embeddings,
         metadata,
-    )?;
+    )?
+    .with_logit_scale(cfg.logit_scale);
     if let Some(aux) = T::auxiliary_paged_layers(cfg) {
         model = model.with_auxiliary_paged_layers(aux);
     }

@@ -547,7 +547,7 @@ macro_rules! normal_loader_table {
                 hf: "MiniCPM3ForCausalLM",
                 model_type: "minicpm3",
                 loader: MiniCpm3Loader,
-                feature: "models-llama",
+                feature: "models-deepseek",
             },
             T5 {
                 cli: "t5",
@@ -575,7 +575,7 @@ macro_rules! multimodal_loader_table {
                 cli: "internvl",
                 hf: "InternVLChatModel" | "InternVLForConditionalGeneration",
                 loader: InternVlLoader,
-                feature: "models-llama",
+                feature: "models-qwen",
             },
             LLaVANext { cli: "llava_next", hf: "LlavaNextForConditionalGeneration", loader: LLaVANextLoader, feature: "models-llama" },
             LLaVA { cli: "llava", hf: "LlavaForConditionalGeneration", loader: LLaVALoader, feature: "models-llama" },

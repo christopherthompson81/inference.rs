@@ -40,7 +40,6 @@ mod glm_asr;
 mod idefics2;
 mod idefics3;
 mod internlm;
-mod internvl;
 mod janus_pro;
 mod llada;
 mod llama;
@@ -69,7 +68,6 @@ pub use glm_asr::*;
 pub use idefics2::*;
 pub use idefics3::*;
 pub use internlm::*;
-pub use internvl::*;
 pub use janus_pro::*;
 pub use llada::*;
 pub use llama::*;
@@ -97,7 +95,6 @@ inference_nn::boxed_loaders!(
     InternLm3Loader,
     LlamaLoader,
     LladaLoader,
-    MiniCpm3Loader,
     MiniCpmLoader,
     MistralLoader,
     MixtralLoader,
@@ -110,7 +107,6 @@ inference_nn::boxed_loaders!(
     CogVlmLoader,
     Idefics2Loader,
     Idefics3Loader,
-    InternVlLoader,
     JanusProLoader,
     LLaVALoader,
     LLaVANextLoader,

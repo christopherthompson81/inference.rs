@@ -39,7 +39,6 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Gemma2ForCausalLM` | Gemma 2 | <details><summary><code>google/gemma-2-9b-it</code></summary><code>inference run -m google/gemma-2-9b-it</code></details> |
 | `Starcoder2ForCausalLM` | Starcoder2 | <details><summary><code>bigcode/starcoder2-7b</code></summary><code>inference run -m bigcode/starcoder2-7b</code></details> |
 | `PhiMoEForCausalLM` | Phi-3.5-MoE | <details><summary><code>microsoft/Phi-3.5-MoE-instruct</code></summary><code>inference run -m microsoft/Phi-3.5-MoE-instruct</code></details> |
-| `Dots3NoteForCausalLM` | dots3-note | <details><summary><code>dots-studio/dots3-note-prev</code></summary><code>inference run -m dots-studio/dots3-note-prev</code></details> |
 | `DeepseekV2ForCausalLM` | DeepSeek-V2 | <details><summary><code>deepseek-ai/DeepSeek-V2-Chat</code></summary><code>inference run -m deepseek-ai/DeepSeek-V2-Chat</code></details> |
 | `DeepseekV3ForCausalLM` | DeepSeek-V3, DeepSeek-R1 | <details><summary><code>deepseek-ai/DeepSeek-V3</code> (V3), <code>deepseek-ai/DeepSeek-R1</code> (R1)</summary><code>inference run -m deepseek-ai/DeepSeek-V3</code><br><code>inference run -m deepseek-ai/DeepSeek-R1</code></details> |
 | `DeepseekV32ForCausalLM` | DeepSeek-V3.2 | <details><summary><code>deepseek-ai/DeepSeek-V3.2-Exp</code></summary><code>inference run -m deepseek-ai/DeepSeek-V3.2-Exp</code></details> |
@@ -126,6 +125,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 |---|---|---|
 | `Phi3VForCausalLM` | Phi-3.5-Vision | <details><summary><code>microsoft/Phi-3.5-vision-instruct</code></summary><code>inference run -m microsoft/Phi-3.5-vision-instruct</code></details> |
 | `Idefics2ForConditionalGeneration` | Idefics2 | <details><summary><code>HuggingFaceM4/idefics2-8b</code></summary><code>inference run -m HuggingFaceM4/idefics2-8b</code></details> |
+| `InternVLChatModel` | InternVL 2.5, InternVL 3, InternVL 3.5 | <details><summary><code>OpenGVLab/InternVL3_5-8B</code></summary><code>inference run -m OpenGVLab/InternVL3_5-8B</code></details> |
 | `LlavaNextForConditionalGeneration` | LLaVA-NeXT | <details><summary><code>llava-hf/llava-v1.6-mistral-7b-hf</code></summary><code>inference run -m llava-hf/llava-v1.6-mistral-7b-hf</code></details> |
 | `LlavaForConditionalGeneration` | LLaVA 1.5 | <details><summary><code>llava-hf/llava-1.5-7b-hf</code></summary><code>inference run -m llava-hf/llava-1.5-7b-hf</code></details> |
 | `DeepseekOCRForCausalLM` | DeepSeek-OCR, DeepSeek-OCR-2, Unlimited-OCR | <details><summary><code>deepseek-ai/DeepSeek-OCR</code> (DeepSeek-OCR), <code>deepseek-ai/DeepSeek-OCR-2</code> (DeepSeek-OCR-2), <code>baidu/Unlimited-OCR</code> (Unlimited-OCR)</summary><code>inference run -m deepseek-ai/DeepSeek-OCR</code><br><code>inference run -m deepseek-ai/DeepSeek-OCR-2</code><br><code>inference run -m baidu/Unlimited-OCR</code></details> |
@@ -139,15 +139,18 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `KimiK3ForConditionalGeneration` | Kimi-K3 | <details><summary><code>moonshotai/Kimi-K3</code></summary><code>inference run -m moonshotai/Kimi-K3</code></details> |
 | `Inkling2LoopForConditionalGeneration` | Inkling 2 | <details><summary><code>thinkingmachines/Inkling-2-Mini</code></summary><code>inference run -m thinkingmachines/Inkling-2-Mini</code></details> |
 | `MllamaForConditionalGeneration` | Llama 3.2 Vision | <details><summary><code>meta-llama/Llama-3.2-11B-Vision-Instruct</code></summary><code>inference run -m meta-llama/Llama-3.2-11B-Vision-Instruct</code></details> |
+| `DotsOCRForCausalLM` | dots.ocr | <details><summary><code>dots-studio/dots.ocr</code></summary><code>inference run -m dots-studio/dots.ocr</code></details> |
 | `Qwen2VLForConditionalGeneration` | Qwen2-VL | <details><summary><code>Qwen/Qwen2-VL-7B-Instruct</code></summary><code>inference run -m Qwen/Qwen2-VL-7B-Instruct</code></details> |
 | `Idefics3ForConditionalGeneration` | Idefics3, SmolVLM | <details><summary><code>HuggingFaceM4/Idefics3-8B-Llama3</code></summary><code>inference run -m HuggingFaceM4/Idefics3-8B-Llama3</code></details> |
 | `MiniCPMO` | MiniCPM-o | <details><summary><code>openbmb/MiniCPM-o-2_6</code></summary><code>inference run -m openbmb/MiniCPM-o-2_6</code></details> |
+| `MiniCPMV4_6ForConditionalGeneration` | MiniCPM-V 4.6, MiniCPM-V 4.7, MiniCPM-OCR 1.0 | <details><summary><code>openbmb/MiniCPM-V-4.7-35B-A3B</code> (MiniCPM-V-4.7-35B-A3B), <code>openbmb/MiniCPM-V-4.7-1B</code> (MiniCPM-V-4.7-1B)</summary><code>inference run -m openbmb/MiniCPM-V-4.7-35B-A3B</code><br><code>inference run -m openbmb/MiniCPM-V-4.7-1B</code></details> |
 | `LightOnOCRForConditionalGeneration` | LightOnOCR | <details><summary><code>lightonai/LightOnOCR-2-1B</code></summary><code>inference run -m lightonai/LightOnOCR-2-1B</code></details> |
 | `JanusForConditionalGeneration` | Janus Pro | <details><summary><code>deepseek-community/Janus-Pro-1B</code></summary><code>inference run -m deepseek-community/Janus-Pro-1B</code></details> |
 | `Sarashina2VisionForCausalLM` | Sarashina2-Vision | <details><summary><code>sbintuitions/sarashina2-vision-8b</code></summary><code>inference run -m sbintuitions/sarashina2-vision-8b</code></details> |
 | `YoutuVLForConditionalGeneration` | Youtu-VL | <details><summary><code>tencent/Youtu-VL-4B-Instruct</code></summary><code>inference run -m tencent/Youtu-VL-4B-Instruct</code></details> |
 | `NEOChatModel` | SenseNova U1 | <details><summary><code>sensenova/SenseNova-U1.5-8B-MoT</code></summary><code>inference run -m sensenova/SenseNova-U1.5-8B-MoT</code></details> |
 | `Phi4MMForCausalLM` | Phi-4-multimodal | <details><summary><code>microsoft/Phi-4-multimodal-instruct</code></summary><code>inference run -m microsoft/Phi-4-multimodal-instruct</code></details> |
+| `Phi4ForCausalLMV` | Phi-4 Reasoning Vision | <details><summary><code>microsoft/Phi-4-reasoning-vision-15B</code></summary><code>inference run -m microsoft/Phi-4-reasoning-vision-15B</code></details> |
 | `Qwen2_5_VLForConditionalGeneration` | Qwen2.5-VL | <details><summary><code>Qwen/Qwen2.5-VL-7B-Instruct</code></summary><code>inference run -m Qwen/Qwen2.5-VL-7B-Instruct</code></details> |
 | `Qwen2_5OmniForConditionalGeneration` | Qwen2.5-Omni | <details><summary><code>Qwen/Qwen2.5-Omni-7B</code></summary><code>inference run -m Qwen/Qwen2.5-Omni-7B</code></details> |
 | `Exaone4_5_ForConditionalGeneration` | EXAONE 4.5 | <details><summary><code>LGAI-EXAONE/EXAONE-4.5-33B</code></summary><code>inference run -m LGAI-EXAONE/EXAONE-4.5-33B</code></details> |

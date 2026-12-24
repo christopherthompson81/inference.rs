@@ -1,11 +1,11 @@
-use anyhow::{Context, Result, bail};
-use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding};
+use anyhow::Result;
+use inference_quant::{GgufArchive, GgufBindingMap};
 
 use inference_nn::loaders::NormalLoaderType;
 
 use super::{
     multimodal_binding_utils::{
-        TensorInventory, bind, bind_required_linear, bind_required_with, bind_siglip_encoder,
+        TensorInventory, bind_flattened_patch_embedding, bind_required_linear, bind_siglip_encoder,
         validate_architecture, validate_projector,
     },
     normal_bindings::build_normal_bindings,
@@ -76,38 +76,15 @@ fn bind_lfm2_projector(
 
 fn bind_lfm2_vision(inventory: &TensorInventory<'_>, bindings: &mut GgufBindingMap) -> Result<()> {
     let root = "model.vision_tower.vision_model";
-    bind_required_with(
-        inventory,
-        bindings,
-        format!("{root}.embeddings.patch_embedding.weight"),
-        "v.patch_embd.weight",
-        inverse_lfm2_patch_layout,
-    )?;
-    bind(
-        inventory,
-        bindings,
-        format!("{root}.embeddings.patch_embedding.bias"),
-        "v.patch_embd.bias",
-    );
+    bind_flattened_patch_embedding(inventory, bindings, root)?;
     bind_siglip_encoder(inventory, bindings, root, FAMILY)
-}
-
-fn inverse_lfm2_patch_layout(source: String, shape: &[usize]) -> Result<GgufTensorBinding> {
-    if shape.len() != 4 {
-        bail!("{FAMILY} GGUF patch embedding `{source}` must have rank 4, found {shape:?}");
-    }
-    let input_size = shape[1]
-        .checked_mul(shape[2])
-        .and_then(|size| size.checked_mul(shape[3]))
-        .context("LFM2-VL patch embedding input size overflow")?;
-    Ok(GgufTensorBinding::tensor(source)
-        .permute(vec![0, 2, 3, 1])
-        .reshape(vec![shape[0], input_size]))
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+
+    use inference_quant::GgufTensorBinding;
 
     use super::*;
     use crate::multimodal_binding_utils::{binding_sources, siglip_test_tensors};

@@ -224,7 +224,7 @@ fn rotate_half(xs: &Tensor) -> Result<Tensor> {
     Tensor::cat(&[&xs2.neg()?, &xs1], D::Minus1)
 }
 
-/// `freqs` is `(seq_len, head_dim)`.
+/// `freqs` is `(seq_len, head_dim)`, in f32: a half-precision position past 256 is another patch's.
 pub fn apply_rotary_pos_emb_vision(xs: &Tensor, freqs: &Tensor) -> Result<Tensor> {
     let cos = freqs.cos()?.unsqueeze(D::Minus2)?.to_dtype(xs.dtype())?;
     let sin = freqs.sin()?.unsqueeze(D::Minus2)?.to_dtype(xs.dtype())?;
@@ -426,7 +426,7 @@ impl PatchMerger {
             .apply(&self.ln_q)?
             .reshape(((), self.hidden_size))?
             .apply(&self.mlp0)?
-            .gelu()?
+            .gelu_erf()?
             .apply(&self.mlp2)?
             .squeeze(0)
     }
@@ -543,4 +543,45 @@ pub fn tower_residual_tensors(
     }
     uvb.pp("merger").extend(merger.residual_tensors());
     uvb.to_safetensors()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use inference_quant::ShardedSafeTensors;
+    use inference_tensor::{DType, Device, Result, Tensor};
+
+    use super::{NormKind, PatchMerger};
+
+    #[test]
+    fn the_merger_takes_the_exact_gelu() -> Result<()> {
+        const WIDTH: usize = 2;
+        let device = Device::Cpu;
+        let identity = Tensor::eye(WIDTH, DType::F32, &device)?;
+        let zeros = Tensor::zeros(WIDTH, DType::F32, &device)?;
+        // the norm's zero weight leaves its bias, whatever the input
+        let tensors = [
+            ("ln_q.weight", zeros.clone()),
+            ("ln_q.bias", Tensor::new(&[1f32, -1.0], &device)?),
+            ("mlp.0.weight", identity.clone()),
+            ("mlp.0.bias", zeros.clone()),
+            ("mlp.2.weight", identity),
+            ("mlp.2.bias", zeros),
+        ];
+        let tensors = tensors.map(|(name, tensor)| (name.to_string(), tensor));
+        let vb = ShardedSafeTensors::wrap(HashMap::from(tensors), DType::F32, device.clone());
+        let merger = PatchMerger::new(NormKind::Layer, WIDTH, WIDTH, 1, vb)?;
+        let out = merger.forward(&Tensor::zeros((1, WIDTH), DType::F32, &device)?)?;
+        // the tanh approximation is off by 1.5e-4
+        for (ours, exact) in out
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .zip([0.841_344_7, -0.158_655_3])
+        {
+            assert!((ours - exact).abs() < 1e-5, "{ours} for {exact}");
+        }
+        Ok(())
+    }
 }

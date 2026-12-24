@@ -90,6 +90,8 @@ impl Glm4MoeLiteConfig {
             max_position_embeddings: self.max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps,
             tie_word_embeddings: self.tie_word_embeddings,
+            embed_scale: None,
+            logit_scale: None,
             hidden_act: self.hidden_act,
             quantization_config: self.quantization_config.clone(),
             moe: Some(MoeSpec {
@@ -115,6 +117,7 @@ impl Glm4MoeLiteConfig {
                 softmax_scale: mla_softmax_scale(self.q_head_dim(), None),
                 rope_theta: self.rope_theta,
                 rope_scaling: None,
+                half_split_rope: false,
                 qk_norm_eps: None,
                 dsa: None,
                 dsa_full_layers: Vec::new(),

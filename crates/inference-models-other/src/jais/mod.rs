@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::{
     decoder::{
-        Alibi, AlibiScaling, DecoderSpec, MlpKind, ModuleNames, NormKind, NormNames, RopeKind,
+        Alibi, AlibiScaling, DecoderSpec, MLP, MlpKind, ModuleNames, NormKind, NormNames, RopeKind,
     },
     layers::Activation,
     moe::ExpertProjNames,
@@ -140,6 +140,7 @@ impl JaisConfig {
                 layers: "h",
                 self_attn: "attn",
                 qkv_proj: "c_attn",
+                ffn: MLP,
                 mlp: ExpertProjNames {
                     gate: "c_fc2",
                     up: "c_fc",

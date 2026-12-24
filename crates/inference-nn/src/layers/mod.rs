@@ -775,6 +775,7 @@ pub struct PhiRotaryEmbedding {
     long_cos: Option<Tensor>,
     long_sin: Option<Tensor>,
     original_max_position_embeddings: usize,
+    is_gpt_neox: bool,
 }
 
 #[derive(Debug, Clone, inference_json::FromJson, Serialize)]
@@ -879,6 +880,7 @@ impl PhiRotaryEmbedding {
             long_sin: Some(long_freqs.sin()?.mul(scaling_factor)?.to_dtype(dtype)?),
             long_cos: Some(long_freqs.cos()?.mul(scaling_factor)?.to_dtype(dtype)?),
             original_max_position_embeddings: cfg.original_max_position_embeddings,
+            is_gpt_neox: true,
         })
     }
 
@@ -948,6 +950,7 @@ impl PhiRotaryEmbedding {
             long_cos: Some(long_cos),
             long_sin: Some(long_sin),
             original_max_position_embeddings: cfg.original_max_position_embeddings,
+            is_gpt_neox: true,
         })
     }
 
@@ -973,6 +976,7 @@ impl PhiRotaryEmbedding {
             long_cos: None,
             long_sin: None,
             original_max_position_embeddings: cfg.original_max_position_embeddings,
+            is_gpt_neox: true,
         })
     }
 
@@ -1050,6 +1054,7 @@ impl PhiRotaryEmbedding {
             long_cos: Some(cos_long),
             long_sin: Some(sin_long),
             original_max_position_embeddings: cfg.original_max_position_embeddings,
+            is_gpt_neox: true,
         })
     }
 
@@ -1113,6 +1118,12 @@ impl PhiRotaryEmbedding {
         }
     }
 
+    /// Rotates half against half, or neighbours as a GGUF's permuted queries and keys need.
+    pub fn with_pairing(mut self, is_gpt_neox: bool) -> Self {
+        self.is_gpt_neox = is_gpt_neox;
+        self
+    }
+
     /// Returns (sin, cos) taking into account LongRope
     fn get_long_or_short_sin_cos(&self, position_ids: &[usize]) -> (&Tensor, &Tensor) {
         if self.long_cos.is_none() {
@@ -1137,7 +1148,7 @@ impl PhiRotaryEmbedding {
         position_ids: &[usize],
     ) -> Result<(Tensor, Tensor)> {
         let (sin, cos) = self.get_long_or_short_sin_cos(position_ids);
-        apply_rotary_qk(q, k, cos, sin, positions, true)
+        apply_rotary_qk(q, k, cos, sin, positions, self.is_gpt_neox)
     }
 }
 
@@ -1654,6 +1665,7 @@ impl Qwen3VLRotaryEmbedding {
 pub struct DeepSeekV2RotaryEmbedding {
     sin: Tensor,
     cos: Tensor,
+    half_split: bool,
 }
 
 #[derive(Debug, Clone, inference_json::FromJson, Serialize)]
@@ -1674,6 +1686,8 @@ pub enum DeepSeekV2RopeScaling {
         scaling_type: ScaledRopeType,
         factor: f64,
     },
+    /// One divisor for each frequency: LongRoPE within its original context.
+    Factors { factors: Vec<f32> },
 }
 
 pub struct DeepSeekV2RopeConfig {
@@ -1681,16 +1695,30 @@ pub struct DeepSeekV2RopeConfig {
     pub max_position_embeddings: usize,
     pub rope_theta: f32,
     pub qk_rope_head_dim: usize,
+    pub half_split: bool,
 }
 
 impl DeepSeekV2RotaryEmbedding {
-    fn new_unscaled(cfg: &DeepSeekV2RopeConfig, dtype: DType, dev: &Device) -> Result<Self> {
+    /// `factors` divide the frequencies; empty for none.
+    fn new_plain(
+        cfg: &DeepSeekV2RopeConfig,
+        factors: &[f32],
+        dtype: DType,
+        dev: &Device,
+    ) -> Result<Self> {
         let max_seq_len = cfg.max_position_embeddings;
         let dim = cfg.qk_rope_head_dim;
+        if !factors.is_empty() && factors.len() != dim / 2 {
+            inference_tensor::bail!("{} rope factors for {dim} dimensions", factors.len());
+        }
 
         let inv_freq: Vec<_> = (0..dim)
             .step_by(2)
-            .map(|i| 1f32 / cfg.rope_theta.powf(i as f32 / dim as f32))
+            .enumerate()
+            .map(|(k, i)| {
+                let factor = factors.get(k).copied().unwrap_or(1.);
+                1f32 / (factor * cfg.rope_theta.powf(i as f32 / dim as f32))
+            })
             .collect();
         let inv_freq_len = inv_freq.len();
         let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?;
@@ -1702,7 +1730,11 @@ impl DeepSeekV2RotaryEmbedding {
         let sin = freqs.sin()?.to_dtype(dtype)?;
         let cos = freqs.cos()?.to_dtype(dtype)?;
 
-        Ok(Self { sin, cos })
+        Ok(Self {
+            sin,
+            cos,
+            half_split: cfg.half_split,
+        })
     }
 
     fn yarn_find_correction_dim(
@@ -1797,7 +1829,11 @@ impl DeepSeekV2RotaryEmbedding {
         let sin = (freqs.sin()? * mscale as f64)?.to_dtype(dtype)?;
         let cos = (freqs.cos()? * mscale as f64)?.to_dtype(dtype)?;
 
-        Ok(Self { sin, cos })
+        Ok(Self {
+            sin,
+            cos,
+            half_split: cfg.half_split,
+        })
     }
 
     pub fn new(cfg: &DeepSeekV2RopeConfig, dtype: DType, dev: &Device) -> Result<Self> {
@@ -1825,12 +1861,15 @@ impl DeepSeekV2RotaryEmbedding {
                 *mscale,
                 *mscale_all_dim,
             ),
-            None => Self::new_unscaled(cfg, dtype, dev),
+            Some(DeepSeekV2RopeScaling::Factors { factors }) => {
+                Self::new_plain(cfg, factors, dtype, dev)
+            }
+            None => Self::new_plain(cfg, &[], dtype, dev),
         }
     }
 
     pub fn forward(&self, q: &Tensor, k: &Tensor, positions: &Tensor) -> Result<(Tensor, Tensor)> {
-        apply_rotary_qk(q, k, &self.cos, &self.sin, positions, false)
+        apply_rotary_qk(q, k, &self.cos, &self.sin, positions, self.half_split)
     }
 
     /// Half-split (NeoX) RoPE sharing the same frequency tables, used by DeepSeek V3.2's DSA indexer.

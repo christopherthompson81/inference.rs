@@ -225,6 +225,8 @@ impl DeepSeekConfig {
             max_position_embeddings: self.max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps,
             tie_word_embeddings: self.tie_word_embeddings,
+            embed_scale: None,
+            logit_scale: None,
             hidden_act: self.hidden_act,
             quantization_config: self.quantization_config.clone(),
             moe: self.n_routed_experts.map(|n_routed_experts| MoeSpec {
@@ -251,6 +253,7 @@ impl DeepSeekConfig {
                 softmax_scale: mla_softmax_scale(self.q_head_dim(), rope_scaling.as_ref()),
                 rope_theta: self.effective_rope_theta(),
                 rope_scaling,
+                half_split_rope: false,
                 qk_norm_eps: None,
                 dsa: self.effective_dsa(version),
                 dsa_full_layers: Vec::new(),

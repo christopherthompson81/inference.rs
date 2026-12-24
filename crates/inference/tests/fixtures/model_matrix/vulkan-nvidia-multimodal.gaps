@@ -2,7 +2,7 @@
 gemma3_vl f16 widened:convert_f16,widen_f16
 qwen2_vl bf16 widened:convert_bf16
 qwen2_vl f16 widened:convert_f16,widen_f16
-qwen2_5_vl bf16 off widened:convert_bf16
+qwen2_5_vl bf16 widened:convert_bf16
 qwen2_5_vl f16 widened:convert_f16,widen_f16
 qwen3_vl f32 off
 qwen3_vl f16 widened:convert_f16,widen_f16

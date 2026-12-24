@@ -2,7 +2,9 @@ use image::DynamicImage;
 use inference_vision::PilFilter;
 
 use crate::media_inputs::{
-    image_prompt::{ImagePrompt, PixelDefaults, PreparedImage, rgb_pixels, unusable_image},
+    image_prompt::{
+        ImagePrompt, PixelDefaults, PreparedImage, PromptToken, rgb_pixels, unusable_image,
+    },
     preprocessor_config::PreProcessorConfig,
     vision_common::{OPENAI_CLIP_MEAN, OPENAI_CLIP_STD},
 };
@@ -40,8 +42,8 @@ impl ImagePrompt for LightOnOcrImagePrompt {
         MODEL
     }
 
-    fn placeholder(&self) -> u32 {
-        self.image_token
+    fn placeholder(&self) -> PromptToken {
+        PromptToken::Id(self.image_token)
     }
 
     fn prepare(
@@ -67,8 +69,8 @@ impl ImagePrompt for LightOnOcrImagePrompt {
         }
         Ok(PreparedImage {
             pixels: rgb_pixels(image, (height, width), config, &PIXELS)?,
-            grid,
-            tokens: vec![self.image_token; tokens],
+            grid: grid.into(),
+            tokens: vec![self.placeholder(); tokens],
         })
     }
 }

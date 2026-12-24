@@ -387,6 +387,9 @@ pub enum StoredLayout {
         repeats: usize,
         groups: usize,
     },
+    /// A fused q/k/v projection's rows as each K/V head's queries, key and value, one K/V head after another; read as
+    /// all queries, then all keys, then all values (InternLM 2).
+    QkvByKvHead { kv_heads: usize, queries: usize },
     /// Less this, which the module adds (PLaMo's norms).
     Offset(f64),
 }
@@ -409,6 +412,21 @@ impl StoredLayout {
                     .reshape(split)?
                     .transpose(dim, dim + 1)?
                     .reshape(dims)
+            }
+            Self::QkvByKvHead { kv_heads, queries } => {
+                let (rows, input) = stored.dims2()?;
+                let head_dim = rows / (kv_heads * (queries + 2));
+                let heads = stored.reshape((kv_heads, queries + 2, head_dim, input))?;
+                let part = |start, len| {
+                    heads
+                        .narrow(1, start, len)?
+                        .contiguous()?
+                        .reshape((kv_heads * len * head_dim, input))
+                };
+                Tensor::cat(
+                    &[part(0, queries)?, part(queries, 1)?, part(queries + 1, 1)?],
+                    0,
+                )
             }
         }
     }
@@ -759,6 +777,21 @@ mod tests {
                 [0., 2., 4., 1., 3., 5.]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn qkv_by_kv_head_reads_as_queries_keys_values() -> Result<()> {
+        // two K/V heads of two queries, one-wide heads
+        let stored = Tensor::arange(0f32, 8., &Device::Cpu)?.reshape((8, 1))?;
+        let layout = StoredLayout::QkvByKvHead {
+            kv_heads: 2,
+            queries: 2,
+        };
+        assert_eq!(
+            layout.read(&stored)?.flatten_all()?.to_vec1::<f32>()?,
+            [0., 1., 4., 5., 2., 6., 3., 7.]
+        );
         Ok(())
     }
 

@@ -12,6 +12,7 @@ pub mod dots;
 pub mod dream;
 pub mod exaone4_5;
 pub mod grove_moe;
+pub mod internvl;
 pub mod lighton_ocr;
 pub mod llada_moe;
 pub mod loaders;
@@ -60,6 +61,7 @@ inference_nn::json_config!(
     dots::ocr::DotsOcrConfig,
     dream::DreamConfig,
     grove_moe::GroveMoeConfig,
+    internvl::InternVlConfig,
     lighton_ocr::LightOnOcrConfig,
     llada_moe::LladaMoeConfig,
     minicpmo::config::MiniCpmOConfig,

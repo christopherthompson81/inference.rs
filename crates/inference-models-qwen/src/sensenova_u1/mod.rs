@@ -182,12 +182,12 @@ impl ImageTower for NeoTower {
             .unsqueeze(0)?
             .to_device(weight.device())?
             .to_dtype(weight.dtype())?;
-        let (rows, cols) = image.grid;
+        let (rows, cols) = image.grid.whole;
         let patches = Activation::Gelu.forward(&self.patches.forward(&pixels)?)?;
         // (1, features, rows, cols) -> (patches, features)
         let patches = patches.flatten_from(2)?.squeeze(0)?.t()?;
         let patches = self
-            .rotate(&patches.to_dtype(DType::F32)?, image.grid)?
+            .rotate(&patches.to_dtype(DType::F32)?, image.grid.whole)?
             .to_dtype(weight.dtype())?;
         let patches = patches.t()?.reshape((1, (), rows, cols))?;
         let cells = self.cells.forward(&patches)?;
@@ -229,7 +229,6 @@ pub fn load(
     let names = ImageTextNames {
         model: MODEL,
         text: TEXT,
-        image_token: cfg.image_token_id,
     };
     Ok(ImageTextModel::new(names, Box::new(tower), text)
         .with_position_planes(POSITION_PLANES)

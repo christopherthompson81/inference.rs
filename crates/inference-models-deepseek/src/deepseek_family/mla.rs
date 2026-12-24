@@ -42,6 +42,8 @@ pub struct MlaConfig {
     pub softmax_scale: f32,
     pub rope_theta: f32,
     pub rope_scaling: Option<DeepSeekV2RopeScaling>,
+    /// Rotates half against half as Llama does (MiniCPM3), not neighbours as DeepSeek does.
+    pub half_split_rope: bool,
     /// Override epsilon for `q_a_layernorm` / `kv_a_layernorm` when distinct from `rms_norm_eps`.
     pub qk_norm_eps: Option<f64>,
     pub dsa: Option<DsaConfig>,
@@ -751,13 +753,14 @@ impl FamilyAttention for MlaAttention {
         cfg: &FamilyConfig<MlaConfig>,
         dtype: DType,
         device: &Device,
-        _is_gptx: bool,
+        is_gptx: bool,
     ) -> Result<DeepSeekV2RotaryEmbedding> {
         let rope_cfg = DeepSeekV2RopeConfig {
             rope_scaling: cfg.attn.rope_scaling.clone(),
             max_position_embeddings: cfg.max_position_embeddings,
             rope_theta: cfg.attn.rope_theta,
             qk_rope_head_dim: cfg.attn.qk_rope_head_dim,
+            half_split: cfg.attn.half_split_rope && is_gptx,
         };
         DeepSeekV2RotaryEmbedding::new(&rope_cfg, dtype, device)
     }

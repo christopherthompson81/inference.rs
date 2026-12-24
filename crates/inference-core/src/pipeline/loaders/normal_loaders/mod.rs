@@ -66,15 +66,14 @@ pub use auto::*;
 pub use inference_models_deepseek::loaders::{
     BailingMoeV3Loader, DeepSeekV2Loader, DeepSeekV3Loader, DeepSeekV4Loader, DeepSeekV32Loader,
     Dots3NoteLoader, GLM4Loader, GLM4MoeLiteLoader, GLM4MoeLoader, Glm5NextLoader, GlmMoeDsaLoader,
-    Hy4Loader, KimiK3Loader, KimiLinearLoader, Mistral4Loader,
+    Hy4Loader, KimiK3Loader, KimiLinearLoader, MiniCpm3Loader, Mistral4Loader,
 };
 #[cfg(feature = "models-gemma")]
 pub use inference_models_gemma::loaders::{Gemma2Loader, GemmaLoader};
 #[cfg(feature = "models-llama")]
 pub use inference_models_llama::loaders::{
     ApertusLoader, ArceeLoader, ChameleonLoader, InternLm2Loader, InternLm3Loader, LladaLoader,
-    LlamaLoader, MiniCpm3Loader, MiniCpmLoader, MistralLoader, MixtralLoader, NanbeigeLoader,
-    SmolLm3Loader,
+    LlamaLoader, MiniCpmLoader, MistralLoader, MixtralLoader, NanbeigeLoader, SmolLm3Loader,
 };
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{

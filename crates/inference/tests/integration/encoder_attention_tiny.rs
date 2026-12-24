@@ -7,17 +7,18 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use inference_models_gemma::embedding_gemma2::EmbeddingGemma2Model;
-use inference_models_llama::internvl::vision::InternVitModel;
 use inference_models_other::hunyuan_vl::vision::HunYuanVLVisionModel;
 use inference_models_other::mimo_v2::{audio::MimoAudioEncoder, vision::MimoVlVisionModel};
 use inference_models_other::step3p5::vision::StepVisionModel;
-use inference_models_phi::phi4_vision::vision::Siglip2NaflexVisionModel;
-use inference_models_qwen::dots::ocr::DotsOcrVisionModel;
-use inference_models_qwen::minicpm_v::vision::MiniCpmV4VisionModel;
+use inference_models_qwen::dots::ocr::DotsOcrTower;
+use inference_models_qwen::internvl::{InternVlConfig, InternVlTower};
 use inference_nn::attention::flash_backend_supports_dense_sdpa;
 use inference_nn::device_map::DummyDeviceMapper;
+use inference_nn::media_inputs::image_prompt::PromptImage;
 use inference_nn::model::NormalLoadingMetadata;
 use inference_nn::paged_attention::AttentionImplementation;
+use inference_nn::vision::image_text::ImageTower;
+use inference_nn::vision::siglip2::Siglip2NaflexModel;
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder, TensorShapes};
 use inference_tensor::nn::{Init, var_builder::SimpleBackend};
 use inference_tensor::{DType, Device, Result, Shape, Tensor};
@@ -120,11 +121,15 @@ fn loading_metadata(device: &Device) -> NormalLoadingMetadata {
 }
 
 fn internvl(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
-    let cfg = config(vision_config(json!({})))?;
-    Ok(
-        InternVitModel::new(&cfg, TEXT_HIDDEN, vb.pp("vit"), vb.pp("mlp"))?
-            .forward(&image(dev)?)?,
-    )
+    let cfg: InternVlConfig =
+        config(json!({"vision_config": vision_config(json!({})), "llm_config": {}}))?;
+    let image = PromptImage {
+        pixels: image(dev)?,
+        grid: (1, 1).into(),
+        hash: 0,
+        token: 0,
+    };
+    Ok(InternVlTower::new(&cfg, TEXT_HIDDEN, &vb)?.encode(&image)?)
 }
 
 fn hunyuan_vl(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
@@ -154,23 +159,20 @@ fn step3p7(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
     Ok(StepVisionModel::new(&cfg, vb)?.forward(&image(dev)?)?.0)
 }
 
-fn phi4_vision(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
+fn siglip2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
     let side = IMAGE / PATCH;
-    let cfg = config(vision_config(
-        json!({"num_hidden_layers": 3, "base_grid_side": side}),
-    ))?;
+    let cfg = config(vision_config(json!({})))?;
     let patches = random_input(&[1, side * side, 3 * PATCH * PATCH], dev)?;
-    Ok(Siglip2NaflexVisionModel::new(&cfg, vb)?.forward(&patches, side, side)?)
+    let tower = Siglip2NaflexModel::without_last(&cfg, 1, vb)?;
+    Ok(tower.forward(&patches, None, &[(side, side)])?)
 }
 
 fn dots_ocr(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
-    let cfg = config(vision_config(json!({})))?;
-    Ok(DotsOcrVisionModel::new(&cfg, TEXT_HIDDEN, vb)?.forward(&image(dev)?)?)
-}
-
-fn minicpm_v(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
-    let cfg = config(vision_config(json!({})))?;
-    Ok(MiniCpmV4VisionModel::new(&cfg, TEXT_HIDDEN, vb)?.forward(&image(dev)?)?)
+    let side = IMAGE / PATCH;
+    let sizes = json!({"embed_dim": HIDDEN, "hidden_size": TEXT_HIDDEN});
+    let cfg = config(vision_config(sizes))?;
+    let patches = random_input(&[side * side, 3 * PATCH * PATCH], dev)?;
+    Ok(DotsOcrTower::new(&cfg, vb)?.forward(&patches, (side, side))?)
 }
 
 fn embedding_gemma2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
@@ -199,15 +201,14 @@ fn embedding_gemma2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tenso
 
 type Encoder = fn(ShardedVarBuilder, &Device) -> anyhow::Result<Tensor>;
 
-const ENCODERS: [(&str, Encoder); 9] = [
+const ENCODERS: [(&str, Encoder); 8] = [
     ("internvl", internvl),
     ("hunyuan_vl", hunyuan_vl),
     ("mimo_vision", mimo_vision),
     ("mimo_audio", mimo_audio),
     ("step3p7", step3p7),
-    ("phi4_vision", phi4_vision),
+    ("siglip2", siglip2),
     ("dots_ocr", dots_ocr),
-    ("minicpm_v", minicpm_v),
     ("embedding_gemma2", embedding_gemma2),
 ];
 

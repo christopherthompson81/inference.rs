@@ -3,7 +3,8 @@ use inference_vision::PilFilter;
 
 use crate::media_inputs::{
     image_prompt::{
-        ImagePrompt, PixelDefaults, PreparedImage, PromptPositions, rgb_pixels, unusable_image,
+        ImageGrid, ImagePrompt, PixelDefaults, PreparedImage, PromptPositions, PromptToken,
+        rgb_pixels, unusable_image,
     },
     preprocessor_config::PreProcessorConfig,
 };
@@ -81,12 +82,8 @@ impl ImagePrompt for SenseNovaImagePrompt {
         MODEL
     }
 
-    fn placeholder(&self) -> u32 {
-        self.image_token
-    }
-
-    fn enclosing(&self) -> Option<[&'static str; 2]> {
-        Some([IMAGE_START, IMAGE_END])
+    fn placeholder(&self) -> PromptToken {
+        PromptToken::Id(self.image_token)
     }
 
     fn attention(&self) -> MultimodalAttentionPolicy {
@@ -95,7 +92,7 @@ impl ImagePrompt for SenseNovaImagePrompt {
 
     // an image takes one step of the count, and its cells their row and column
     #[allow(clippy::cast_possible_truncation)]
-    fn positions(&self, ids: &[u32], grids: &[(usize, usize)]) -> Option<PromptPositions> {
+    fn positions(&self, ids: &[u32], grids: &[ImageGrid]) -> Option<PromptPositions> {
         let mut planes = vec![vec![0u32; ids.len()]; 3];
         let runs = token_runs(ids, self.image_token);
         // images the prefix cache served may be gone, and their positions with them
@@ -108,8 +105,8 @@ impl ImagePrompt for SenseNovaImagePrompt {
             }
             planes[0][run.clone()].fill(next);
             next += 1;
-            if let Some((_, cols)) = i.checked_sub(gone).and_then(|i| grids.get(i)) {
-                let cols = cols / MERGE;
+            if let Some(grid) = i.checked_sub(gone).and_then(|i| grids.get(i)) {
+                let cols = grid.whole.1 / MERGE;
                 for cell in 0..run.len() {
                     planes[1][run.start + cell] = (cell / cols) as u32;
                     planes[2][run.start + cell] = (cell % cols) as u32;
@@ -141,8 +138,10 @@ impl ImagePrompt for SenseNovaImagePrompt {
         let grid = (height / self.patch_size, width / self.patch_size);
         Ok(PreparedImage {
             pixels: rgb_pixels(&opaque(image), (height, width), config, &PIXELS)?,
-            grid,
-            tokens: vec![self.image_token; grid.0 * grid.1 / MERGE.pow(2)],
+            grid: grid.into(),
+            tokens: self
+                .placeholder()
+                .run_between(grid.0 * grid.1 / MERGE.pow(2), [IMAGE_START, IMAGE_END]),
         })
     }
 }
@@ -159,12 +158,14 @@ mod tests {
             patch_size: 16,
         };
         let ids = [1, 9, 9, 9, 9, 2, 3, 9, 9, 4];
-        let positions = prompt.positions(&ids, &[(4, 4), (2, 4)]).unwrap();
+        let positions = prompt
+            .positions(&ids, &[(4, 4).into(), (2, 4).into()])
+            .unwrap();
         assert_eq!(positions.next, 6);
         assert_eq!(positions.planes[0], [0, 1, 1, 1, 1, 2, 3, 4, 4, 5]);
         assert_eq!(positions.planes[1], [0, 0, 0, 1, 1, 0, 0, 0, 0, 0]);
         assert_eq!(positions.planes[2], [0, 0, 1, 0, 1, 0, 0, 0, 1, 0]);
-        let last_only = prompt.positions(&ids, &[(2, 4)]).unwrap();
+        let last_only = prompt.positions(&ids, &[(2, 4).into()]).unwrap();
         assert_eq!(last_only.planes[0], positions.planes[0]);
         assert_eq!(last_only.planes[2][7..], positions.planes[2][7..]);
     }

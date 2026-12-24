@@ -217,7 +217,7 @@ impl Qwen2_5VLVisionModel {
         };
         let mut xs = by_window(&xs)?;
         let rotary_pos_emb = by_window(&rotary_pos_emb)?;
-        let rotary_pos_emb = Tensor::cat(&[&rotary_pos_emb; 2], D::Minus1)?.to_dtype(xs.dtype())?;
+        let rotary_pos_emb = Tensor::cat(&[&rotary_pos_emb; 2], D::Minus1)?;
 
         let full_mask = block_diagonal_mask(
             &item_cu_seqlens(grid_thw)?,

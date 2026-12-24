@@ -3,7 +3,8 @@ use inference_vision::PilFilter;
 
 use crate::media_inputs::{
     image_prompt::{
-        ImagePrompt, PixelDefaults, PreparedImage, PromptPositions, rgb_pixels, unusable_image,
+        ImageGrid, ImagePrompt, PixelDefaults, PreparedImage, PromptPositions, PromptToken,
+        rgb_pixels, unusable_image,
     },
     preprocessor_config::PreProcessorConfig,
 };
@@ -45,13 +46,13 @@ impl ImagePrompt for CogVlmImagePrompt {
         MODEL
     }
 
-    fn placeholder(&self) -> u32 {
-        self.image_token
+    fn placeholder(&self) -> PromptToken {
+        PromptToken::Id(self.image_token)
     }
 
     // an image's cells share a position between those of its two edges; the vision weights take all but the last edge
     #[allow(clippy::cast_possible_truncation)]
-    fn positions(&self, ids: &[u32], _grids: &[(usize, usize)]) -> Option<PromptPositions> {
+    fn positions(&self, ids: &[u32], _grids: &[ImageGrid]) -> Option<PromptPositions> {
         let mut count = (0..ids.len() as u32).collect::<Vec<_>>();
         let mut vision = vec![0; ids.len()];
         let mut shared = 0;
@@ -91,8 +92,8 @@ impl ImagePrompt for CogVlmImagePrompt {
         let size = (self.image_size, self.image_size);
         Ok(PreparedImage {
             pixels: rgb_pixels(image, size, config, &PIXELS)?,
-            grid: self.grid,
-            tokens: vec![self.image_token; self.tokens()],
+            grid: self.grid.into(),
+            tokens: vec![self.placeholder(); self.tokens()],
         })
     }
 }

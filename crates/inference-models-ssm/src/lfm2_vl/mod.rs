@@ -2,12 +2,10 @@
 
 pub mod config;
 pub mod inputs_processor;
-pub mod vision;
 
 use inference_quant::{NonZeroOp, ShardedVarBuilder};
 use inference_tensor::nn::{LayerNorm, Linear, Module};
 use inference_tensor::{D, DType, Device, Result, Tensor};
-use vision::VisionModel;
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
@@ -16,6 +14,7 @@ use crate::{
     model::{IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata, NormalModel},
     paged_attention::{AttentionImplementation, ModelConfigMetadata},
     utils::unvarbuilder::UnVarBuilder,
+    vision::siglip2::Siglip2NaflexModel,
 };
 
 pub use config::Config;
@@ -123,15 +122,13 @@ impl MultiModalProjector {
 
 /// Each crop's tower states, cut to its patches, through the projector: `[image tokens, hidden]`, crops in order.
 pub fn image_features(
-    vision_tower: &VisionModel,
+    vision_tower: &Siglip2NaflexModel,
     projector: &MultiModalProjector,
     pixel_values: &Tensor,
     pixel_attention_mask: &Tensor,
     spatial_shapes: &Tensor,
     hidden: usize,
 ) -> Result<Tensor> {
-    let last_hidden_state =
-        vision_tower.forward(pixel_values, pixel_attention_mask, spatial_shapes)?;
     let mask_lengths = pixel_attention_mask
         .sum(1)?
         .to_dtype(DType::U32)?
@@ -140,12 +137,16 @@ pub fn image_features(
     let shapes = spatial_shapes
         .to_dtype(DType::U32)?
         .to_device(&Device::Cpu)?
-        .to_vec2::<u32>()?;
+        .to_vec2::<u32>()?
+        .iter()
+        .map(|shape| (shape[0] as usize, shape[1] as usize))
+        .collect::<Vec<_>>();
+    let last_hidden_state =
+        vision_tower.forward(pixel_values, Some(pixel_attention_mask), &shapes)?;
     let mut features = Vec::with_capacity(last_hidden_state.dim(0)?);
     for image_idx in 0..last_hidden_state.dim(0)? {
         let feature_len = mask_lengths[image_idx] as usize;
-        let height = shapes[image_idx][0] as usize;
-        let width = shapes[image_idx][1] as usize;
+        let (height, width) = shapes[image_idx];
         let feature = last_hidden_state
             .get(image_idx)?
             .narrow(0, 0, feature_len)?
@@ -157,7 +158,7 @@ pub fn image_features(
 
 pub struct Lfm2VlModel {
     language_model: crate::lfm2::Model,
-    vision_tower: VisionModel,
+    vision_tower: Siglip2NaflexModel,
     multi_modal_projector: MultiModalProjector,
     image_token_id: usize,
 }
@@ -172,8 +173,8 @@ impl Lfm2VlModel {
     ) -> Result<Self> {
         let device = normal_loading_metadata.real_device.clone();
         let non_text_vb = vb.clone().without_lora_registry();
-        let vision_tower = VisionModel::new(
-            &config.vision_config,
+        let vision_tower = Siglip2NaflexModel::new(
+            &config.vision_config.siglip(),
             non_text_vb
                 .pp("model")
                 .pp("vision_tower")

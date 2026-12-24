@@ -142,6 +142,8 @@ impl Config {
             max_position_embeddings: self.model_max_length,
             rms_norm_eps: self.rms_norm_eps,
             tie_word_embeddings: self.tie_word_embeddings,
+            embed_scale: None,
+            logit_scale: None,
             hidden_act: Activation::Silu,
             quantization_config: self.quantization_config.clone(),
             moe: Some(MoeSpec {
@@ -176,6 +178,7 @@ impl Config {
                 softmax_scale: mla_softmax_scale(q_head_dim, None),
                 rope_theta: self.rope_theta,
                 rope_scaling: None,
+                half_split_rope: false,
                 qk_norm_eps: None,
                 dsa: None,
                 dsa_full_layers: Vec::new(),

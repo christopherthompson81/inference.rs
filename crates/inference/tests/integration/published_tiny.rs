@@ -406,3 +406,59 @@ async fn chameleon_swin() -> anyhow::Result<()> {
     })
     .await
 }
+
+#[tokio::test]
+async fn internlm2() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "internlm2",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 10_000})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn internlm3() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "internlm3",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 10_000})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn minicpm() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "minicpm",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_scaling": null}),
+            json!({"scale_emb": 1}),
+            json!({"scale_depth": 1}),
+            json!({"dim_model_base": 1}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn minicpm3() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "minicpm3",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_scaling": null}),
+            json!({"scale_emb": 1}),
+            json!({"scale_depth": 1}),
+            json!({"dim_model_base": 1}),
+        ],
+    })
+    .await
+}

@@ -8,6 +8,7 @@ use inference_quant::ShardedVarBuilder;
 use inference_tensor::DType;
 use regex::Regex;
 
+use crate::decoder::ModuleNames;
 use crate::device_map::{AutoDeviceMapParams, DeviceMapper};
 use crate::matformer::MatformerSliceConfig;
 use crate::model::{MultimodalModel, NormalLoadingMetadata};
@@ -24,6 +25,10 @@ use super::{
 pub trait TextLayerShape {
     fn hidden_size(&self) -> usize;
     fn elems(&self, weight_pack_factor: inference_quant::PackFactor) -> usize;
+    /// The checkpoint's names of the stack's modules.
+    fn module_names(&self) -> ModuleNames {
+        ModuleNames::HF
+    }
     /// The attention's quantizable projections, as alternatives of a regex.
     fn attention_projections(&self) -> &'static str;
     /// The feed-forward's quantizable projections, as alternatives of a regex.
@@ -69,7 +74,11 @@ pub struct ImageTextLayout {
 
 impl ImageTextLayout {
     fn embeddings(&self) -> String {
-        format!("{}.embed_tokens.weight", self.text)
+        format!(
+            "{}.{}.weight",
+            self.text,
+            self.layer.module_names().embed_tokens
+        )
     }
 
     fn head(&self) -> String {
@@ -206,10 +215,14 @@ impl<T: ImageTextLoader> IsqModelLoader for T {
         let text = regex::escape(layout.text);
         let attention = layout.layer.attention_projections();
         let mlp = layout.layer.mlp_projections();
+        let names = layout.layer.module_names();
         isq_regexes(&[
             format!("^{}$", regex::escape(&layout.head())),
-            format!(r"^{text}\.layers\.(\d+)\.self_attn\.({attention})\.weight$"),
-            format!(r"^{text}\.layers\.(\d+)\.mlp\.({mlp})\.weight$"),
+            format!(
+                r"^{text}\.layers\.(\d+)\.{}\.({attention})\.weight$",
+                names.self_attn
+            ),
+            format!(r"^{text}\.layers\.(\d+)\.{}\.({mlp})\.weight$", names.ffn),
         ])
     }
 

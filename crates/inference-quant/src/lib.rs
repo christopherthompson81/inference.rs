@@ -3266,14 +3266,9 @@ pub fn linear_b(
 ) -> Result<Arc<dyn QuantMethod>> {
     let base_vb = vb.clone();
     let spec = LoraLinearSpec::replicated(in_dim, out_dim);
-    if let Some(source) = base_vb.weight_source() {
-        let load_device = weight_source_load_device(&base_vb);
-        if let Some(layer) =
-            source.load_linear(&base_vb.prefix(), &load_device, Shard::default())?
-        {
-            let layer = maybe_wrap_dynamic_lora(&base_vb, layer, spec)?;
-            return apply_immediate_isq_sharded(layer, base_vb, Some(Shard::default()));
-        }
+    if let Some(layer) = distributed::layers::load_weight_source_linear(&base_vb)? {
+        let layer = maybe_wrap_dynamic_lora(&base_vb, layer, spec)?;
+        return apply_immediate_isq_sharded(layer, base_vb, Some(Shard::default()));
     }
     let vb = if should_apply_immediate_isq(&vb) {
         vb.set_device(Device::Cpu)
@@ -4159,6 +4154,17 @@ mod tests {
         assert_eq!(tracker.get().len(), 1);
         assert_eq!(tracker.get()[0].key, "foo");
         assert_eq!(tracker.get()[0].ty, ty);
+        Ok(())
+    }
+
+    // as beside a GPU, where a CPU layer runs in F32 whatever the model's dtype
+    #[test]
+    fn a_source_gives_a_plain_linear_in_the_dtype_asked_for() -> Result<()> {
+        let vb = empty_vb(None)
+            .with_weight_source(Arc::new(DenseWeightSource))
+            .pp("foo");
+        let layer = linear_no_bias(2, 3, &None, vb.set_dtype(DType::BF16))?;
+        assert_eq!(layer.dtype_and_device().0, DType::BF16);
         Ok(())
     }
 

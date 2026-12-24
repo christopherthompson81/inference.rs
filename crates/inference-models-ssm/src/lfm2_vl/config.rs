@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use crate::{layers::Activation, serde_default_fn};
+use inference_nn::vision::siglip::SiglipVisionConfig;
 
 serde_default_fn!(usize, default_image_token_id, 396);
 serde_default_fn!(usize, default_projector_hidden_size, 2560);
@@ -118,6 +119,23 @@ impl Default for Tiling {
             encoder_patch_size: default_encoder_patch_size(),
             tile_size: default_tile_size(),
             max_pixels_tolerance: default_max_pixels_tolerance(),
+        }
+    }
+}
+
+impl VisionConfig {
+    pub fn siglip(&self) -> SiglipVisionConfig {
+        SiglipVisionConfig {
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_channels: self.num_channels,
+            image_size: self.num_patches.isqrt() * self.patch_size,
+            patch_size: self.patch_size,
+            hidden_act: self.hidden_act,
+            layer_norm_eps: self.layer_norm_eps,
+            ..Default::default()
         }
     }
 }

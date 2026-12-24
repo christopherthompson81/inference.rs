@@ -218,7 +218,7 @@ pub(super) fn embedding_and_head_elems(
     Ok((embed_tokens, lm_head))
 }
 
-const MULTIMODAL_EMBEDDING_NAMES: [&str; 2] = [
+pub(super) const MULTIMODAL_EMBEDDING_NAMES: [&str; 2] = [
     "language_model.model.embed_tokens.weight",
     "model.language_model.embed_tokens.weight",
 ];
@@ -256,6 +256,237 @@ pub(super) fn mtp_head_elems(
     Ok(fc + cfg.hidden_size * 3 + layer * cfg.mtp_num_hidden_layers)
 }
 
+pub(super) fn runtime_config(config: &str, max_model_len: Option<usize>) -> Result<Cow<'_, str>> {
+    let Some(max_model_len) = max_model_len else {
+        return Ok(Cow::Borrowed(config));
+    };
+    let config = crate::qwen3_5::config::apply_max_model_len(config, max_model_len)?;
+    Ok(Cow::Owned(config))
+}
+
+/// A tower in front of the Qwen3.5 text stack, as loading sizes it.
+pub(super) trait StackTower {
+    fn weight_elems(&self) -> usize;
+    /// What a text layer's attention holds at once.
+    fn mapped_act_elems(&self, params: &AutoDeviceMapParams) -> Result<usize>;
+    /// What the tower holds at once, in `act_dtype`.
+    fn act_elems(&self, params: &AutoDeviceMapParams) -> Result<usize>;
+    fn act_dtype(dtype: DType, _device: &inference_tensor::Device) -> DType {
+        dtype
+    }
+}
+
+impl StackTower for Qwen3_5Config {
+    fn weight_elems(&self) -> usize {
+        self.vision_config.weight_elems()
+    }
+
+    fn mapped_act_elems(&self, params: &AutoDeviceMapParams) -> Result<usize> {
+        super::qwen3vl::qwen3_vision_mapped_act_elems(
+            &self.vision_config,
+            self.text_config.num_attention_heads,
+            params,
+        )
+    }
+
+    fn act_elems(&self, params: &AutoDeviceMapParams) -> Result<usize> {
+        super::qwen3vl::qwen3_vision_non_mapped_act_elems(&self.vision_config, params)
+    }
+
+    fn act_dtype(dtype: DType, device: &inference_tensor::Device) -> DType {
+        inference_nn::vision::qwen3_vl::compute_dtype(device, dtype)
+    }
+}
+
+/// Quantizing and sizing for a loader whose text model is the Qwen3.5 stack: `$parse` reads its config, a
+/// [`StackTower`] with the stack's fields, and `$moe` says from it whether the feed-forward is experts.
+macro_rules! qwen3_5_stack {
+    ($loader:ident, $config:ty, $parse:expr, $moe:expr) => {
+        impl IsqModelLoader for $loader {
+            fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
+                let mut regexes = isq_regexes(&[
+                    r"^(language_model\.model|model\.language_model)\.embed_tokens\.weight$",
+                    r"^lm_head\.(weight|bias)$",
+                ])?;
+                regexes.extend(flash_next_promoted_regexes()?);
+                Ok(regexes)
+            }
+            fn isq_layer_regexes(&self, config: &str) -> Result<Vec<Regex>> {
+                isq_layer_regexes(($moe)(config)?)
+            }
+            fn immediate_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
+                self.isq_layer_regexes(config)
+            }
+            fn isq_layer_regexes_moqe(&self, config: &str) -> Result<Vec<Regex>> {
+                isq_layer_regexes_moqe(($moe)(config)?)
+            }
+            fn immediate_isq_predicates_moqe(&self, config: &str) -> Result<Vec<Regex>> {
+                self.isq_layer_regexes_moqe(config)
+            }
+        }
+
+        impl DeviceMappedModelLoader for $loader {
+            fn checkpoint_tensor_bytes(
+                &self,
+                config: &str,
+            ) -> inference_nn::loaders::CheckpointTensorBytes {
+                let mtp = ($parse)(config).is_ok_and(|cfg| cfg.mtp);
+                Box::new(move |tensor_name, _, _| skipped_tensor_bytes(tensor_name, mtp, true))
+            }
+            fn mapped_max_act_size_elems(
+                &self,
+                config: &str,
+                params: &AutoDeviceMapParams,
+            ) -> Result<usize> {
+                let cfg = ($parse)(config)?;
+                StackTower::mapped_act_elems(&cfg, params)
+            }
+            fn non_mapped_act_dtype(
+                &self,
+                dtype: DType,
+                device: &inference_tensor::Device,
+            ) -> DType {
+                <$config as StackTower>::act_dtype(dtype, device)
+            }
+            fn non_mapped_max_act_size_elems(
+                &self,
+                config: &str,
+                params: &AutoDeviceMapParams,
+            ) -> Result<usize> {
+                ($parse)(config)?.act_elems(params)
+            }
+            fn non_mapped_size_in_bytes(
+                &self,
+                config: &str,
+                dtype: DType,
+                weight_pack_factor: inference_quant::PackFactor,
+                _quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
+                _matformer_config: Option<&MatformerSliceConfig>,
+            ) -> Result<usize> {
+                let cfg = ($parse)(config)?;
+                let tie = cfg.tie_word_embeddings;
+                let text_elems = {
+                    let (embed_tokens, lm_head) = embedding_and_head_elems(
+                        &cfg.text_config,
+                        tie,
+                        &MULTIMODAL_EMBEDDING_NAMES,
+                        _quantization,
+                        dtype,
+                        weight_pack_factor,
+                    )?;
+                    embed_tokens + lm_head + cfg.text_config.hidden_size
+                };
+
+                let mtp_head = if cfg.mtp {
+                    mtp_head_elems(&cfg.text_config, weight_pack_factor)?
+                } else {
+                    0
+                };
+
+                let elems = text_elems + mtp_head + cfg.weight_elems();
+
+                Ok(elems * dtype.size_in_bytes())
+            }
+            fn untied_embedding_size_in_bytes(
+                &self,
+                config: &str,
+                dtype: DType,
+                weight_pack_factor: inference_quant::PackFactor,
+                quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
+            ) -> Result<Option<usize>> {
+                let cfg = ($parse)(config)?;
+                if cfg.tie_word_embeddings {
+                    return Ok(None);
+                }
+                let (embed_tokens, _) = embedding_and_head_elems(
+                    &cfg.text_config,
+                    false,
+                    &MULTIMODAL_EMBEDDING_NAMES,
+                    quantization,
+                    dtype,
+                    weight_pack_factor,
+                )?;
+                Ok(Some(embed_tokens * dtype.size_in_bytes()))
+            }
+            fn prompt_activation_bytes_per_token(&self, config: &str) -> Result<Option<usize>> {
+                let cfg = ($parse)(config)?;
+                Ok(Some(prompt_activation_bytes_per_token(&cfg.text_config)))
+            }
+            fn mtp_head_expert_weights(&self, config: &str) -> Result<Vec<String>> {
+                let cfg = ($parse)(config)?;
+                Ok(mtp_head_expert_weights(
+                    cfg.mtp && cfg.text_config.num_experts > 0,
+                ))
+            }
+            fn non_mapped_layer_sizes_in_bytes(
+                &self,
+                config: &str,
+                dtype: DType,
+                weight_pack_factor: inference_quant::PackFactor,
+            ) -> Result<Vec<usize>> {
+                let cfg = ($parse)(config)?;
+                if !cfg.mtp {
+                    return Ok(Vec::new());
+                }
+                let head = mtp_head_elems(&cfg.text_config, weight_pack_factor)?;
+                Ok(vec![head * dtype.size_in_bytes()])
+            }
+            fn layer_sizes_in_bytes(
+                &self,
+                config: &str,
+                dtype: DType,
+                weight_pack_factor: inference_quant::PackFactor,
+                _matformer_config: Option<&MatformerSliceConfig>,
+            ) -> Result<Vec<usize>> {
+                let cfg = ($parse)(config)?.text_config;
+                cfg.layer_types()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(layer_idx, layer_type)| {
+                        Ok((decoder_layer_elems(&cfg, layer_type, weight_pack_factor)?
+                            + layer_extra_elems(&cfg, layer_idx)?)
+                            * dtype.size_in_bytes())
+                    })
+                    .collect()
+            }
+            fn num_layers(&self, config: &str) -> Result<usize> {
+                let cfg = ($parse)(config)?;
+                Ok(cfg.text_config.num_hidden_layers)
+            }
+            fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
+                let cfg = ($parse)(config)?;
+                let mtp = cfg.mtp;
+                let cfg = &cfg.text_config;
+
+                let base = ModelConfigMetadata {
+                    max_seq_len: cfg.supported_context_len(true),
+                    num_layers: cfg.num_hidden_layers + cfg.mtp_layers(mtp),
+                    hidden_size: cfg.hidden_size,
+                    num_kv_heads: cfg.num_key_value_heads,
+                    num_attn_heads: cfg.num_attention_heads,
+                    sliding_window: None,
+                    k_head_dim: cfg.head_dim,
+                    v_head_dim: cfg.head_dim,
+                    kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+                };
+
+                Ok(with_qsa_layers(
+                    cfg,
+                    mtp,
+                    HybridPagedKvCacheConfig::new(base, cfg.paged_kv_layers(mtp))
+                        .with_uniform_prefix_prefill_attention_features(Default::default())
+                        .with_recurrent_state_bytes(cfg.recurrent_state_bytes()),
+                ))
+            }
+
+            fn non_mapped_sub_models(&self) -> Option<Vec<NonMappedSubModel>> {
+                Some(vec![NonMappedSubModel::Vision])
+            }
+        }
+    };
+}
+pub(super) use qwen3_5_stack;
+
 macro_rules! qwen3_5_loader {
     ($loader:ident, $moe:expr) => {
         impl MultimodalModelLoader for $loader {
@@ -264,12 +495,7 @@ macro_rules! qwen3_5_loader {
                 config: &'a str,
                 max_model_len: Option<usize>,
             ) -> Result<Cow<'a, str>> {
-                match max_model_len {
-                    Some(max_model_len) => Ok(Cow::Owned(
-                        crate::qwen3_5::config::apply_max_model_len(config, max_model_len)?,
-                    )),
-                    None => Ok(Cow::Borrowed(config)),
-                }
+                runtime_config(config, max_model_len)
             }
 
             fn load(
@@ -318,194 +544,12 @@ macro_rules! qwen3_5_loader {
             }
         }
 
-        impl IsqModelLoader for $loader {
-            fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
-                let mut regexes = isq_regexes(&[
-                    r"^(language_model\.model|model\.language_model)\.embed_tokens\.weight$",
-                    r"^lm_head\.(weight|bias)$",
-                ])?;
-                regexes.extend(flash_next_promoted_regexes()?);
-                Ok(regexes)
-            }
-            fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
-                isq_layer_regexes($moe)
-            }
-            fn immediate_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
-                self.isq_layer_regexes(config)
-            }
-            fn isq_layer_regexes_moqe(&self, _config: &str) -> Result<Vec<Regex>> {
-                isq_layer_regexes_moqe($moe)
-            }
-            fn immediate_isq_predicates_moqe(&self, config: &str) -> Result<Vec<Regex>> {
-                self.isq_layer_regexes_moqe(config)
-            }
-        }
-
-        impl DeviceMappedModelLoader for $loader {
-            fn checkpoint_tensor_bytes(
-                &self,
-                config: &str,
-            ) -> inference_nn::loaders::CheckpointTensorBytes {
-                let mtp = parse_config(config, $moe).is_ok_and(|cfg| cfg.mtp);
-                Box::new(move |tensor_name, _, _| skipped_tensor_bytes(tensor_name, mtp, true))
-            }
-            fn mapped_max_act_size_elems(
-                &self,
-                config: &str,
-                params: &AutoDeviceMapParams,
-            ) -> Result<usize> {
-                let cfg = parse_config(config, $moe)?;
-                super::qwen3vl::qwen3_vision_mapped_act_elems(
-                    &cfg.vision_config,
-                    cfg.text_config.num_attention_heads,
-                    params,
-                )
-            }
-            fn non_mapped_act_dtype(
-                &self,
-                dtype: DType,
-                device: &inference_tensor::Device,
-            ) -> DType {
-                inference_nn::vision::qwen3_vl::compute_dtype(device, dtype)
-            }
-            fn non_mapped_max_act_size_elems(
-                &self,
-                config: &str,
-                params: &AutoDeviceMapParams,
-            ) -> Result<usize> {
-                super::qwen3vl::qwen3_vision_non_mapped_act_elems(
-                    &parse_config(config, $moe)?.vision_config,
-                    params,
-                )
-            }
-            fn non_mapped_size_in_bytes(
-                &self,
-                config: &str,
-                dtype: DType,
-                weight_pack_factor: inference_quant::PackFactor,
-                _quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
-                _matformer_config: Option<&MatformerSliceConfig>,
-            ) -> Result<usize> {
-                let cfg = parse_config(config, $moe)?;
-                let tie = cfg.tie_word_embeddings;
-                let text_elems = {
-                    let (embed_tokens, lm_head) = embedding_and_head_elems(
-                        &cfg.text_config,
-                        tie,
-                        &MULTIMODAL_EMBEDDING_NAMES,
-                        _quantization,
-                        dtype,
-                        weight_pack_factor,
-                    )?;
-                    embed_tokens + lm_head + cfg.text_config.hidden_size
-                };
-
-                let mtp_head = if cfg.mtp {
-                    mtp_head_elems(&cfg.text_config, weight_pack_factor)?
-                } else {
-                    0
-                };
-
-                let elems = text_elems + mtp_head + cfg.vision_config.weight_elems();
-
-                Ok(elems * dtype.size_in_bytes())
-            }
-            fn untied_embedding_size_in_bytes(
-                &self,
-                config: &str,
-                dtype: DType,
-                weight_pack_factor: inference_quant::PackFactor,
-                quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
-            ) -> Result<Option<usize>> {
-                let cfg = parse_config(config, $moe)?;
-                if cfg.tie_word_embeddings {
-                    return Ok(None);
-                }
-                let (embed_tokens, _) = embedding_and_head_elems(
-                    &cfg.text_config,
-                    false,
-                    &MULTIMODAL_EMBEDDING_NAMES,
-                    quantization,
-                    dtype,
-                    weight_pack_factor,
-                )?;
-                Ok(Some(embed_tokens * dtype.size_in_bytes()))
-            }
-            fn prompt_activation_bytes_per_token(&self, config: &str) -> Result<Option<usize>> {
-                let cfg = parse_config(config, $moe)?;
-                Ok(Some(prompt_activation_bytes_per_token(&cfg.text_config)))
-            }
-            fn mtp_head_expert_weights(&self, config: &str) -> Result<Vec<String>> {
-                let cfg = parse_config(config, $moe)?;
-                Ok(mtp_head_expert_weights(
-                    cfg.mtp && cfg.text_config.num_experts > 0,
-                ))
-            }
-            fn non_mapped_layer_sizes_in_bytes(
-                &self,
-                config: &str,
-                dtype: DType,
-                weight_pack_factor: inference_quant::PackFactor,
-            ) -> Result<Vec<usize>> {
-                let cfg = parse_config(config, $moe)?;
-                if !cfg.mtp {
-                    return Ok(Vec::new());
-                }
-                let head = mtp_head_elems(&cfg.text_config, weight_pack_factor)?;
-                Ok(vec![head * dtype.size_in_bytes()])
-            }
-            fn layer_sizes_in_bytes(
-                &self,
-                config: &str,
-                dtype: DType,
-                weight_pack_factor: inference_quant::PackFactor,
-                _matformer_config: Option<&MatformerSliceConfig>,
-            ) -> Result<Vec<usize>> {
-                let cfg = parse_config(config, $moe)?.text_config;
-                cfg.layer_types()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(layer_idx, layer_type)| {
-                        Ok((decoder_layer_elems(&cfg, layer_type, weight_pack_factor)?
-                            + layer_extra_elems(&cfg, layer_idx)?)
-                            * dtype.size_in_bytes())
-                    })
-                    .collect()
-            }
-            fn num_layers(&self, config: &str) -> Result<usize> {
-                let cfg = parse_config(config, $moe)?;
-                Ok(cfg.text_config.num_hidden_layers)
-            }
-            fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
-                let cfg = parse_config(config, $moe)?;
-                let mtp = cfg.mtp;
-                let cfg = &cfg.text_config;
-
-                let base = ModelConfigMetadata {
-                    max_seq_len: cfg.supported_context_len(true),
-                    num_layers: cfg.num_hidden_layers + cfg.mtp_layers(mtp),
-                    hidden_size: cfg.hidden_size,
-                    num_kv_heads: cfg.num_key_value_heads,
-                    num_attn_heads: cfg.num_attention_heads,
-                    sliding_window: None,
-                    k_head_dim: cfg.head_dim,
-                    v_head_dim: cfg.head_dim,
-                    kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
-                };
-
-                Ok(with_qsa_layers(
-                    cfg,
-                    mtp,
-                    HybridPagedKvCacheConfig::new(base, cfg.paged_kv_layers(mtp))
-                        .with_uniform_prefix_prefill_attention_features(Default::default())
-                        .with_recurrent_state_bytes(cfg.recurrent_state_bytes()),
-                ))
-            }
-
-            fn non_mapped_sub_models(&self) -> Option<Vec<NonMappedSubModel>> {
-                Some(vec![NonMappedSubModel::Vision])
-            }
-        }
+        qwen3_5_stack!(
+            $loader,
+            Qwen3_5Config,
+            |config: &str| parse_config(config, $moe),
+            |_: &str| anyhow::Ok($moe)
+        );
     };
 }
 

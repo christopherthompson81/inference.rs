@@ -9,6 +9,7 @@ use super::{
     deepseek_v4_vision_bindings::{
         self, build_deepseek_v4_vision_bindings, synthesize_deepseek_v4_vision_config,
     },
+    dots_ocr_bindings::{self, build_dots_ocr_bindings, synthesize_dots_ocr_config},
     glm_asr_bindings::{self, build_glm_asr_bindings, synthesize_glm_asr_config},
     glm4v_vision_bindings::{
         self, build_glm4v_bindings, build_glm4v_moe_bindings, build_glm5_next_vl_bindings,
@@ -18,6 +19,7 @@ use super::{
         self, build_granite_speech_bindings, build_granite4_vision_bindings,
     },
     idefics3_bindings::build_idefics3_bindings,
+    internvl_bindings::{self, build_internvl_bindings, synthesize_internvl_config},
     janus_pro_bindings::{self, build_janus_pro_bindings, synthesize_janus_pro_config},
     kimi_vl_bindings::{
         self, build_glm5v_bindings, build_kimi_k25_bindings, build_kimi_vl_bindings,
@@ -27,6 +29,7 @@ use super::{
     lfm2_vl_bindings::build_lfm2_vl_bindings,
     lighton_ocr_bindings::{self, build_lighton_ocr_bindings, synthesize_lighton_ocr_config},
     llama4_bindings::build_llama4_bindings,
+    minicpm_v_bindings::{self, build_minicpm_v_bindings, synthesize_minicpm_v_config},
     minimax_m3_vision_bindings::{
         self, build_minimax_m3_vl_bindings, synthesize_minimax_m3_vl_config,
     },
@@ -42,6 +45,7 @@ use super::{
     },
     normal_registry::RopePairing,
     paddleocr_vl_bindings::{self, build_paddleocr_vl_bindings},
+    phi4_vision_bindings::{self, build_phi4_vision_bindings, synthesize_phi4_vision_config},
     qwen2_audio_bindings::{
         self, build_audio_flamingo3_bindings, build_qwen2_audio_bindings,
         synthesize_audio_flamingo3_config, synthesize_qwen2_audio_config,
@@ -78,6 +82,10 @@ pub enum NativeMultimodalGgufFamily {
     GraniteSpeech,
     Idefics3,
     Inkling2,
+    InternVl,
+    /// Its text ropes adjacent pairs, as Llama's does.
+    InternVlInternLm,
+    DotsOcr,
     JanusPro,
     KimiK25,
     KimiVl,
@@ -86,6 +94,7 @@ pub enum NativeMultimodalGgufFamily {
     Llama4,
     Lfm2Audio,
     Lfm2Vl,
+    MiniCpmV,
     MinimaxM3Vl,
     MERaLiON2,
     MuseGlimmer,
@@ -96,6 +105,7 @@ pub enum NativeMultimodalGgufFamily {
     NemotronV2Vl,
     NemotronTranscribe,
     PaddleOcrVl,
+    Phi4Vision,
     Qwen2Audio,
     Sarashina2Vision,
     SenseNovaU1,
@@ -146,16 +156,21 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::KimiK25
                 | NativeMultimodalGgufFamily::KimiVl
                 | NativeMultimodalGgufFamily::MERaLiON2
+                | NativeMultimodalGgufFamily::MiniCpmV
                 | NativeMultimodalGgufFamily::MinimaxM3Vl
                 | NativeMultimodalGgufFamily::NemotronOmni
                 | NativeMultimodalGgufFamily::NemotronV2Vl
                 | NativeMultimodalGgufFamily::NemotronTranscribe
                 | NativeMultimodalGgufFamily::Lfm2Audio
+                | NativeMultimodalGgufFamily::InternVl
+                | NativeMultimodalGgufFamily::InternVlInternLm
+                | NativeMultimodalGgufFamily::DotsOcr
                 | NativeMultimodalGgufFamily::JanusPro
                 | NativeMultimodalGgufFamily::SenseNovaU1
                 | NativeMultimodalGgufFamily::CogVlm
                 | NativeMultimodalGgufFamily::LightOnOcr
                 | NativeMultimodalGgufFamily::Sarashina2Vision
+                | NativeMultimodalGgufFamily::Phi4Vision
                 | NativeMultimodalGgufFamily::Qwen2Audio
                 | NativeMultimodalGgufFamily::Ultravox
                 | NativeMultimodalGgufFamily::VoxtralChat
@@ -182,6 +197,8 @@ impl NativeMultimodalGgufFamily {
             Self::GraniteSpeech => MultimodalLoaderType::GraniteSpeech,
             Self::Idefics3 => MultimodalLoaderType::Idefics3,
             Self::Inkling2 => MultimodalLoaderType::Inkling2Vl,
+            Self::InternVl | Self::InternVlInternLm => MultimodalLoaderType::InternVl,
+            Self::DotsOcr => MultimodalLoaderType::DotsOcr,
             Self::JanusPro => MultimodalLoaderType::JanusPro,
             Self::KimiK25 => MultimodalLoaderType::KimiK25,
             Self::KimiVl => MultimodalLoaderType::KimiVl,
@@ -190,6 +207,7 @@ impl NativeMultimodalGgufFamily {
             Self::Llama4 => MultimodalLoaderType::Llama4,
             Self::Lfm2Audio => MultimodalLoaderType::Lfm2Audio,
             Self::Lfm2Vl => MultimodalLoaderType::Lfm2Vl,
+            Self::MiniCpmV => MultimodalLoaderType::MiniCpmV,
             Self::MinimaxM3Vl => MultimodalLoaderType::MinimaxM3Vl,
             Self::MERaLiON2 => MultimodalLoaderType::MERaLiON2,
             Self::MuseGlimmer => MultimodalLoaderType::MuseGlimmer,
@@ -198,6 +216,7 @@ impl NativeMultimodalGgufFamily {
             }
             Self::NemotronTranscribe => MultimodalLoaderType::NemotronTranscribe,
             Self::PaddleOcrVl => MultimodalLoaderType::PaddleOcrVl,
+            Self::Phi4Vision => MultimodalLoaderType::Phi4Vision,
             Self::Qwen2Audio => MultimodalLoaderType::Qwen2Audio,
             Self::Sarashina2Vision => MultimodalLoaderType::Sarashina2Vision,
             Self::SenseNovaU1 => MultimodalLoaderType::SenseNovaU1,
@@ -223,6 +242,7 @@ impl NativeMultimodalGgufFamily {
             }
             Self::KimiK25 => synthesize_kimi_k25_config(archive).map(Some),
             Self::KimiVl => synthesize_kimi_vl_config(archive).map(Some),
+            Self::MiniCpmV => synthesize_minicpm_v_config(archive).map(Some),
             Self::MinimaxM3Vl => synthesize_minimax_m3_vl_config(archive).map(Some),
             #[cfg(any(test, feature = "models-gemma"))]
             Self::MERaLiON2 => synthesize_meralion2_config(archive).map(Some),
@@ -231,9 +251,14 @@ impl NativeMultimodalGgufFamily {
             }
             Self::NemotronTranscribe => nemotron_transcribe_config(archive).map(Some),
             Self::Lfm2Audio => synthesize_lfm2_audio_config(archive).map(Some),
+            Self::InternVl | Self::InternVlInternLm => {
+                synthesize_internvl_config(archive).map(Some)
+            }
+            Self::DotsOcr => synthesize_dots_ocr_config(archive).map(Some),
             Self::JanusPro => synthesize_janus_pro_config(archive).map(Some),
             Self::Sarashina2Vision => synthesize_sarashina2_vision_config(archive).map(Some),
             Self::LightOnOcr => synthesize_lighton_ocr_config(archive).map(Some),
+            Self::Phi4Vision => synthesize_phi4_vision_config(archive).map(Some),
             Self::Qwen2Audio => synthesize_qwen2_audio_config(archive).map(Some),
             Self::Ultravox => synthesize_ultravox_config(archive).map(Some),
             Self::VoxtralChat => synthesize_voxtral_config(archive).map(Some),
@@ -258,9 +283,13 @@ impl NativeMultimodalGgufFamily {
             | Self::Lfm2Audio
             | Self::Lfm2Vl
             | Self::MERaLiON2
+            | Self::MiniCpmV
             | Self::MinimaxM3Vl
             | Self::PaddleOcrVl
+            | Self::Phi4Vision
             | Self::Qwen2Audio
+            | Self::DotsOcr
+            | Self::InternVl
             | Self::LightOnOcr
             | Self::SenseNovaU1
             | Self::CogVlm => RopePairing::HalfSplit,
@@ -273,6 +302,7 @@ impl NativeMultimodalGgufFamily {
             | Self::Idefics3
             // no rotary positions in the text model
             | Self::Inkling2
+            | Self::InternVlInternLm
             | Self::JanusPro
             | Self::KimiK25
             | Self::KimiVl
@@ -323,9 +353,12 @@ impl NativeMultimodalGgufFamily {
             Self::Llama4 => build_llama4_bindings(archive),
             Self::Lfm2Audio => build_lfm2_audio_bindings(archive),
             Self::Lfm2Vl => build_lfm2_vl_bindings(archive),
+            Self::InternVl | Self::InternVlInternLm => build_internvl_bindings(archive),
+            Self::DotsOcr => build_dots_ocr_bindings(archive),
             Self::JanusPro => build_janus_pro_bindings(archive),
             Self::Sarashina2Vision => build_sarashina2_vision_bindings(archive),
             Self::LightOnOcr => build_lighton_ocr_bindings(archive),
+            Self::MiniCpmV => build_minicpm_v_bindings(archive),
             Self::MinimaxM3Vl => build_minimax_m3_vl_bindings(archive),
             Self::MuseGlimmer => build_muse_glimmer_bindings(archive),
             Self::NemotronOmni => build_nemotron_omni_bindings(archive),
@@ -333,6 +366,7 @@ impl NativeMultimodalGgufFamily {
             Self::NemotronV2Vl => nemotron_omni_bindings::build_nemotron_v2_vl_bindings(archive),
             Self::NemotronTranscribe => build_nemotron_transcribe_bindings(archive),
             Self::PaddleOcrVl => build_paddleocr_vl_bindings(archive),
+            Self::Phi4Vision => build_phi4_vision_bindings(archive),
             Self::Qwen2Audio => build_qwen2_audio_bindings(archive),
             Self::Ultravox => build_ultravox_bindings(archive),
             Self::VoxtralChat => build_voxtral_bindings(archive),
@@ -344,7 +378,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 40] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 51] = [
     (
         deepseek_ocr_bindings::PROJECTOR,
         deepseek_ocr_bindings::TEXT_ARCHITECTURE,
@@ -498,9 +532,64 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 40] = [
         NativeMultimodalGgufFamily::YoutuVl,
     ),
     (
+        phi4_vision_bindings::PROJECTOR,
+        phi4_vision_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Phi4Vision,
+    ),
+    (
+        minicpm_v_bindings::PROJECTOR_4_6,
+        minicpm_v_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MiniCpmV,
+    ),
+    (
+        minicpm_v_bindings::PROJECTOR_4_7,
+        minicpm_v_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MiniCpmV,
+    ),
+    (
+        minicpm_v_bindings::PROJECTOR_4_7,
+        minicpm_v_bindings::MOE_TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MiniCpmV,
+    ),
+    (
+        minicpm_v_bindings::PROJECTOR_OCR,
+        minicpm_v_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MiniCpmV,
+    ),
+    (
+        internvl_bindings::PROJECTOR,
+        "qwen2",
+        NativeMultimodalGgufFamily::InternVl,
+    ),
+    (
+        internvl_bindings::PROJECTOR,
+        "qwen3",
+        NativeMultimodalGgufFamily::InternVl,
+    ),
+    (
+        internvl_bindings::PROJECTOR,
+        "qwen3moe",
+        NativeMultimodalGgufFamily::InternVl,
+    ),
+    (
+        internvl_bindings::PROJECTOR,
+        "internlm2",
+        NativeMultimodalGgufFamily::InternVlInternLm,
+    ),
+    (
+        internvl_bindings::PROJECTOR,
+        "llama",
+        NativeMultimodalGgufFamily::InternVlInternLm,
+    ),
+    (
         janus_pro_bindings::PROJECTOR,
         janus_pro_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::JanusPro,
+    ),
+    (
+        dots_ocr_bindings::PROJECTOR,
+        dots_ocr_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::DotsOcr,
     ),
     (
         sarashina2_vision_bindings::PROJECTOR,
@@ -743,6 +832,48 @@ mod tests {
                 RopePairing::Adjacent,
             ),
             (
+                "phi3",
+                "phi4",
+                NativeMultimodalGgufFamily::Phi4Vision,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "qwen35",
+                "minicpmv4_6",
+                NativeMultimodalGgufFamily::MiniCpmV,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "qwen35moe",
+                "minicpmv4_7",
+                NativeMultimodalGgufFamily::MiniCpmV,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "qwen35",
+                "minicpm_ocr_1_0",
+                NativeMultimodalGgufFamily::MiniCpmV,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "qwen3",
+                "internvl",
+                NativeMultimodalGgufFamily::InternVl,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "internlm2",
+                "internvl",
+                NativeMultimodalGgufFamily::InternVlInternLm,
+                RopePairing::Adjacent,
+            ),
+            (
+                "qwen2",
+                "dots_ocr",
+                NativeMultimodalGgufFamily::DotsOcr,
+                RopePairing::HalfSplit,
+            ),
+            (
                 "llama",
                 "janus_pro",
                 NativeMultimodalGgufFamily::JanusPro,
@@ -794,7 +925,6 @@ mod tests {
     fn excludes_non_intersecting_converter_formats() {
         for (architecture, projector) in [
             ("qwen2", "resampler"),
-            ("qwen3", "minicpmv4_6"),
             ("phi3", "phi3v"),
             ("llama", "idefics2"),
         ] {

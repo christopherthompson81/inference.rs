@@ -76,6 +76,8 @@ impl YoutuVlConfig {
             max_position_embeddings: self.max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps,
             tie_word_embeddings: self.tie_word_embeddings,
+            embed_scale: None,
+            logit_scale: None,
             hidden_act: self.hidden_act,
             quantization_config: None,
             moe: None,
@@ -92,6 +94,7 @@ impl YoutuVlConfig {
                 ),
                 rope_theta: self.rope_theta,
                 rope_scaling: None,
+                half_split_rope: false,
                 qk_norm_eps: None,
                 dsa: None,
                 dsa_full_layers: Vec::new(),
@@ -115,7 +118,7 @@ impl ImageTower for YoutuTower {
             .to_device(self.encoder.device())?
             .to_dtype(self.encoder.dtype())?;
         self.merger
-            .forward(&self.encoder.forward(&patches, image.grid)?)
+            .forward(&self.encoder.forward(&patches, image.grid.whole)?)
     }
 
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
@@ -162,7 +165,6 @@ pub fn load(
     let names = ImageTextNames {
         model: MODEL,
         text: TEXT,
-        image_token: cfg.image_token_id,
     };
     Ok(ImageTextModel::new(names, Box::new(tower), text))
 }

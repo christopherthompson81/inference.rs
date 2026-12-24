@@ -122,6 +122,8 @@ pub trait MediaSequence {
         self.len() == 0
     }
     fn get_toks(&self) -> &[u32];
+    /// Every token, whatever part of the prompt a step sees.
+    fn whole_prompt_toks(&self) -> &[u32];
     fn is_chunked_prefill_view(&self) -> bool;
     fn prompt_position_source_toks(&self) -> &[u32];
     fn active_prompt_query_range(&self) -> Option<Range<usize>>;
@@ -323,6 +325,11 @@ impl NoncausalMmContext for PagedAttentionMeta {
 
 /// A model's multimodal input preprocessing: media into tensors, and the prompt rewritten around it.
 pub trait MultimodalInputsProcessor: Send + Sync {
+    /// Whether a sequence keeps the images its prefix cache hit already covers.
+    fn retain_prefix_cached_images(&self) -> bool {
+        false
+    }
+
     fn prepare_for_paged_prompt_planning(
         &self,
         _tokenizer: Option<Arc<Tokenizer>>,

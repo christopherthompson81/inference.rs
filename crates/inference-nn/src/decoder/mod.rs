@@ -38,6 +38,7 @@ use crate::{
 mod alibi;
 mod eagle3;
 pub mod exaone4;
+pub mod internlm;
 mod moe;
 mod mtp;
 pub mod qwen3_vl;
@@ -68,7 +69,9 @@ pub const EMBEDS_ONLY: usize = 0;
 // Qwen3.8-Flash-Next and two lose (qwen4exp investigation Runs 43 and 52)
 pub const DEFAULT_MTP_N_PREDICT_OFFLOADED: usize = 1;
 // Phi-3 GGUFs carry their LongRoPE factors as tensors
-const PHI_ROPE_FACTORS: (&str, &str) = ("rope_factors_short.weight", "rope_factors_long.weight");
+/// The LongRoPE factors a GGUF stores as tensors, short then long.
+pub const PHI_ROPE_FACTORS: (&str, &str) =
+    ("rope_factors_short.weight", "rope_factors_long.weight");
 // Llama 3 checkpoints may carry per-frequency rope factors under this name
 const ROPE_FREQS: &str = "rope_freqs.weight";
 
@@ -199,6 +202,8 @@ pub struct ModuleNames {
     pub self_attn: &'static str,
     /// The fused q/k/v projection, when [`DecoderSpec::fused_qkv`] is set.
     pub qkv_proj: &'static str,
+    /// The dense MLP's directory.
+    pub ffn: &'static str,
     /// The dense gated MLP's projections.
     pub mlp: ExpertProjNames,
 }
@@ -210,6 +215,7 @@ impl ModuleNames {
         layers: "layers",
         self_attn: "self_attn",
         qkv_proj: "qkv_proj",
+        ffn: MLP,
         mlp: ExpertProjNames::DEFAULT,
     };
 }
@@ -298,6 +304,23 @@ impl NoRopeScale {
         q.to_dtype(DType::F32)?
             .broadcast_mul(&scales)?
             .to_dtype(q.dtype())
+    }
+}
+
+/// A decoder that scales what each sublayer adds, as MiniCPM does, written as one that does not: every layer norm divides
+/// the hidden states' scale out again, so the embedding and the norms' eps can carry it.
+#[derive(Clone, Copy, Debug)]
+pub struct FoldedResiduals {
+    pub embed_scale: f64,
+    pub rms_norm_eps: f64,
+}
+
+impl FoldedResiduals {
+    pub fn new(embed_scale: f64, residual_scale: f64, rms_norm_eps: f64) -> Self {
+        Self {
+            embed_scale: embed_scale / residual_scale,
+            rms_norm_eps: rms_norm_eps / (residual_scale * residual_scale),
+        }
     }
 }
 
@@ -474,13 +497,14 @@ impl DecoderSpec {
                     .transpose()
             };
             let (short, long) = (factor(PHI_ROPE_FACTORS.0)?, factor(PHI_ROPE_FACTORS.1)?);
-            return Ok(LayerRope::Phi(PhiRotaryEmbedding::new_with_factors(
+            let rope = PhiRotaryEmbedding::new_with_factors(
                 dtype,
                 cfg.clone(),
                 device,
                 short.as_ref(),
                 long.as_ref(),
-            )?));
+            )?;
+            return Ok(LayerRope::Phi(rope.with_pairing(is_gptx)));
         }
         self.plain_rope(kind, vb_m, device, is_gptx, dtype)
             .map(LayerRope::Plain)
@@ -781,7 +805,7 @@ pub trait LayerFfn: Send + Sync {
 
 /// A layer's dense MLP or its experts.
 pub enum Ffn {
-    Dense(Box<dyn MlpLayer>),
+    Dense(Box<dyn MlpLayer>, &'static str),
     Moe(Box<SparseMoe>),
 }
 
@@ -790,13 +814,13 @@ impl LayerFfn for Ffn {
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Dense(mlp) => mlp.forward(xs),
+            Self::Dense(mlp, _) => mlp.forward(xs),
             Self::Moe(moe) => moe.forward(xs),
         }
     }
     fn name(&self) -> &'static str {
         match self {
-            Self::Dense(_) => MLP,
+            Self::Dense(_, name) => name,
             Self::Moe(moe) => moe.name(),
         }
     }
@@ -805,13 +829,13 @@ impl LayerFfn for Ffn {
     }
     fn cuda_decode_graphs(&self) -> bool {
         match self {
-            Self::Dense(_) => true,
+            Self::Dense(..) => true,
             Self::Moe(moe) => moe.cuda_decode_graphs(),
         }
     }
     fn add_residual(&self, uvb: &UnVarBuilder) {
         match self {
-            Self::Dense(mlp) => mlp.add_residual(uvb),
+            Self::Dense(mlp, _) => mlp.add_residual(uvb),
             Self::Moe(moe) => moe.add_residual(uvb),
         }
     }
@@ -822,13 +846,13 @@ impl LayerFfn for Ffn {
     }
     fn as_mlp(&self) -> Option<&dyn MlpLayer> {
         match self {
-            Self::Dense(mlp) => Some(&**mlp),
+            Self::Dense(mlp, _) => Some(&**mlp),
             Self::Moe(_) => None,
         }
     }
     fn as_mlp_mut(&mut self) -> Option<&mut Box<dyn MlpLayer>> {
         match self {
-            Self::Dense(mlp) => Some(mlp),
+            Self::Dense(mlp, _) => Some(mlp),
             Self::Moe(_) => None,
         }
     }
@@ -950,16 +974,17 @@ impl LayerBuilder for StandardLayers<'_> {
             }
             kind => kind,
         };
+        let ffn = spec.module_names.ffn;
         let mlp: Box<dyn MlpLayer> = match mlp_kind {
             MlpKind::FusedGateUp => Box::new(FusedGateUpMlp::new(
-                place(MLP),
+                place(ffn),
                 spec.hidden_size,
                 spec.intermediate_size,
                 spec.hidden_act,
                 |in_dim, out_dim, vb| spec.replicated_linear(in_dim, out_dim, false, vb),
             )?),
             MlpKind::Gated => Box::new(Mlp::new_named(
-                place(MLP),
+                place(ffn),
                 spec.hidden_size,
                 spec.intermediate_size,
                 &spec.quantization_config,
@@ -969,7 +994,7 @@ impl LayerBuilder for StandardLayers<'_> {
                 load.comm,
             )?),
             MlpKind::MergedGateUp => Box::new(Mlp::new_merged(
-                place(MLP),
+                place(ffn),
                 spec.hidden_size,
                 spec.intermediate_size,
                 MERGED_GATE_UP_CHUNKS,
@@ -979,7 +1004,7 @@ impl LayerBuilder for StandardLayers<'_> {
             )?),
             MlpKind::Plain { projections, bias } => Box::new(
                 PlainMlp::new(
-                    place(MLP),
+                    place(ffn),
                     &[spec.hidden_size, spec.intermediate_size],
                     projections,
                     bias,
@@ -990,7 +1015,7 @@ impl LayerBuilder for StandardLayers<'_> {
                 .with_xielu(spec.xielu.get(load.layer_idx).copied()),
             ),
         };
-        Ok((attention, Ffn::Dense(mlp)))
+        Ok((attention, Ffn::Dense(mlp, ffn)))
     }
 }
 
@@ -2519,6 +2544,12 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             eagle3: None,
             vocab_size: shape.vocab_size,
         })
+    }
+
+    /// Multiplies the output logits by `scale`.
+    pub fn with_logit_scale(mut self, scale: Option<f64>) -> Self {
+        self.logit_scale = scale;
+        self
     }
 
     pub fn get_input_embeddings(&self, input_ids: &Tensor) -> Result<Tensor> {

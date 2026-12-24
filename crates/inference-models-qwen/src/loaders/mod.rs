@@ -40,6 +40,7 @@ mod dots;
 mod dream;
 mod exaone4_5;
 mod grove_moe;
+mod internvl;
 mod lighton_ocr;
 mod llada_moe;
 mod minicpm_o;
@@ -72,6 +73,7 @@ pub use dots::*;
 pub use dream::*;
 pub use exaone4_5::*;
 pub use grove_moe::*;
+pub use internvl::*;
 pub use lighton_ocr::*;
 pub use llada_moe::*;
 pub use minicpm_o::*;
@@ -118,6 +120,7 @@ inference_nn::boxed_loaders!(
     MultimodalModelLoader:
     DotsOcrLoader,
     Exaone4_5Loader,
+    InternVlLoader,
     LightOnOcrLoader,
     MiniCpmOLoader,
     MiniCpmVLoader,

@@ -225,6 +225,7 @@ pub fn normalize_qwen_multimodal_config(
         MultimodalLoaderType::Qwen3_5
             | MultimodalLoaderType::Qwen3_5Moe
             | MultimodalLoaderType::Qwen4Exp
+            | MultimodalLoaderType::MiniCpmV
     ) {
         return Ok(config.to_string());
     }

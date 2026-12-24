@@ -41,7 +41,6 @@ pub struct ImageTextNames {
     pub model: &'static str,
     /// The text stack's prefix in the checkpoint.
     pub text: &'static str,
-    pub image_token: u32,
 }
 
 pub struct ImageTextModel<A = AttentionBlock, F = Ffn> {
@@ -117,16 +116,17 @@ impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
     fn image_masks(
         &self,
         input_ids: &Tensor,
+        image_token: Option<u32>,
         dtype: DType,
         ctx: &ModelForwardContext<'_>,
     ) -> Result<Option<LayerMasks>> {
-        if self.image_attention == MultimodalAttentionPolicy::Causal || input_ids.dim(1)? == 1 {
+        if self.image_attention == MultimodalAttentionPolicy::Causal {
             return Ok(None);
         }
+        let Some(image_token) = image_token else {
+            return Ok(None);
+        };
         let ids = input_ids.to_dtype(DType::U32)?.to_vec2::<u32>()?;
-        if !ids.iter().flatten().any(|&id| id == self.names.image_token) {
-            return Ok(None);
-        }
         let paged_ranges = ctx
             .paged_input_metadata()
             .is_some_and(|metadata| metadata.has_noncausal_mm_context);
@@ -156,7 +156,7 @@ impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
         for ids in &ids {
             let row = masks.len();
             masks.extend_from_slice(&causal);
-            for run in token_runs(ids, self.names.image_token) {
+            for run in token_runs(ids, image_token) {
                 for query in run.clone() {
                     let start = row + query * keys + past;
                     masks[start + run.start..start + run.end].fill(0.);
@@ -244,16 +244,11 @@ impl<A: LayerAttention, F: LayerFfn> MultimodalModel for ImageTextModel<A, F> {
             .downcast()
             .expect("an image model's arguments are `ImagePromptArgs`");
         let mut embeds = self.text.embed(input_ids)?;
-        if !images.is_empty() {
+        let image_token = images.first().map(|image| image.token);
+        if let Some(image_token) = image_token {
             let features = encode_images(&*self.tower, &images, &self.encoder_cache)?;
-            let names = &self.names;
-            embeds = place_token_features(
-                &embeds,
-                input_ids,
-                names.image_token,
-                &features,
-                names.model,
-            )?;
+            embeds =
+                place_token_features(&embeds, input_ids, image_token, &features, self.names.model)?;
         }
         if self.position_planes > 0 {
             if self.token_experts {
@@ -265,7 +260,7 @@ impl<A: LayerAttention, F: LayerFfn> MultimodalModel for ImageTextModel<A, F> {
                 .mrope_tables_with(|attention| attention.rope_tables(&planes, embeds.dtype()))?;
             ctx.set_rope_tables(tables.0, tables.1);
         }
-        match self.image_masks(input_ids, embeds.dtype(), ctx)? {
+        match self.image_masks(input_ids, image_token, embeds.dtype(), ctx)? {
             Some(masks) => self.text.forward_with_masks(embeds, &masks, ctx),
             None => self.text.forward_embeds(input_ids, embeds, ctx),
         }

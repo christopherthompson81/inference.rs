@@ -38,6 +38,7 @@ mod kimi_k3;
 mod kimi_k3_vl;
 mod kimi_linear;
 mod kimi_vl;
+mod minicpm3;
 mod mistral4;
 mod mistral4_vl;
 mod youtu_vl;
@@ -64,6 +65,7 @@ pub use kimi_k3::*;
 pub use kimi_k3_vl::*;
 pub use kimi_linear::*;
 pub use kimi_vl::*;
+pub use minicpm3::*;
 pub use mistral4::*;
 pub use mistral4_vl::*;
 pub use youtu_vl::*;
@@ -84,6 +86,7 @@ inference_nn::boxed_loaders!(
     Hy4Loader,
     KimiK3Loader,
     KimiLinearLoader,
+    MiniCpm3Loader,
     Mistral4Loader,
 );
 inference_nn::boxed_loaders!(

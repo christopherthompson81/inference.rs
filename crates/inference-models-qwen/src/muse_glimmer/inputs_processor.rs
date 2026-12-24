@@ -1242,6 +1242,9 @@ mod tests {
         fn is_chunked_prefill_view(&self) -> bool {
             false
         }
+        fn whole_prompt_toks(&self) -> &[u32] {
+            unreachable!()
+        }
         fn prompt_position_source_toks(&self) -> &[u32] {
             unreachable!()
         }
