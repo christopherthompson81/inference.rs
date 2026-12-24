@@ -1222,7 +1222,8 @@ impl AttentionBlock {
         let (qkv, o_proj, world_size, n_kv_groups) = if spec.fused_qkv {
             let part = |name, size| spec.replicated_linear(input, size, spec.qkv_bias, place(name));
             // llama.cpp's converter takes some fused projections apart
-            let qkv = if crate::layers::contains_tensor_or_weight_source(&vb.pp("q_proj"), WEIGHT) {
+            let has = |name| crate::layers::contains_tensor_or_weight_source(&vb.pp(name), WEIGHT);
+            let qkv = if has("q_proj") && !has(spec.module_names.qkv_proj) {
                 QkvProj::Split {
                     q: part("q_proj", q_size)?,
                     k: part("k_proj", kv_size)?,
