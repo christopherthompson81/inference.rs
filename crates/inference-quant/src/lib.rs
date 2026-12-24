@@ -246,7 +246,8 @@ pub use distributed::{
     layers::{
         CheckpointExpertStack, ColumnParallelLayer, PackedColumnParallel, PackedLinear,
         PackedOutputLayout, PreQuantizedExperts, ReplicatedLayer, RowParallelLayer,
-        checkpoint_expert_stacks, compute_kv_shard, compute_n_kv_groups, validate_tp_head_layout,
+        checkpoint_expert_stacks, compute_kv_shard, compute_n_kv_groups, has_stacked_fp8_experts,
+        validate_tp_head_layout,
     },
     socket::{Client, Server},
 };

@@ -243,7 +243,7 @@ pub(super) fn experts_are_prequantized(
         None => false,
         Some(QuantizedConfig::Fp8 { .. }) => {
             let expert = experts_vb.pp("0");
-            experts_vb.contains_tensor("gate_up_proj.weight_scale_inv")
+            inference_quant::has_stacked_fp8_experts(experts_vb)
                 || crate::moe::ExpertProjNames::KNOWN
                     .iter()
                     .any(|names| inference_quant::has_fp8_codes(&expert.pp(names.gate)))
