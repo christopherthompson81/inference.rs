@@ -9,6 +9,9 @@ use inference_nn::bias_if;
 use inference_nn::device_map::{AutoDeviceMapParams, DeviceMapper};
 use inference_nn::loaders::*;
 use inference_nn::matformer::MatformerSliceConfig;
+use inference_nn::media_inputs::{
+    preprocessor_config::PreProcessorConfig, video::VideoFrameSampling,
+};
 use inference_nn::model::{MultimodalModel, NormalLoadingMetadata, NormalModel};
 use inference_nn::paged_attention::{
     AttentionImplementation, ModelConfigLike, ModelConfigMetadata,

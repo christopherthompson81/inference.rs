@@ -70,6 +70,14 @@ impl MultimodalModelLoader for Glm5NextVlLoader {
         })
     }
 
+    fn video_frame_sampling(
+        &self,
+        _config: &str,
+        _processor: &PreProcessorConfig,
+    ) -> VideoFrameSampling {
+        crate::glm5_next_vl::inputs_processor::SAMPLING
+    }
+
     fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
         Arc::new(Glm5NextVlPrefixer)
     }

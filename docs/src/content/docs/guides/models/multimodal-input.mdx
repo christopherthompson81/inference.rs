@@ -140,7 +140,7 @@ Send video with `--video` on the CLI or a `video_url` part over HTTP/SDKs:
 
 Non-GIF formats require FFmpeg on the server; install steps and troubleshooting are in [Set up video input](/guides/models/video-setup/).
 
-The engine decodes the file into sampled frames and feeds them through the model's vision path. Per-request frame-sampling controls are not currently exposed.
+The engine decodes the file into frames, sampled at the rate the model publishes (GLM-4.6V: 6, 2 or 1 a second by length, at most 640; a model that publishes none: 32 in all), and feeds them through the model's vision path. Per-request frame-sampling controls are not currently exposed.
 
 Qwen3-VL, Qwen2.5-Omni, Qwen3-Omni, Gemma 4, and the native Muse Glimmer safetensors checkpoint accept video; see the [supported models reference](/reference/supported-models/) for per-model modality support. [Full example](/examples/server/gemma4-video/).
 

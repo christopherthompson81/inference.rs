@@ -71,7 +71,8 @@ def heard_in(path):
     return np.frombuffer(decoded(path, "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le"), dtype=np.float32)
 
 
-def frames_of(path):
+def all_frames(path):
+    """A video's frames and their rate."""
     probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
                             "stream=width,height,r_frame_rate,nb_read_frames", "-of", "json", path],
                            capture_output=True, check=True)
@@ -79,8 +80,13 @@ def frames_of(path):
     rate, base = map(int, stream["r_frame_rate"].split("/"))
     total = int(stream["nb_read_frames"])
     frames = np.frombuffer(decoded(path, "-f", "rawvideo", "-pix_fmt", "rgb24"), dtype=np.uint8)
-    frames = frames.reshape(total, stream["height"], stream["width"], 3)
-    count = min(max(int(total * base / rate * VIDEO_FPS), VIDEO_LEAST), total)
+    return frames.reshape(total, stream["height"], stream["width"], 3), rate / base
+
+
+def frames_of(path):
+    frames, rate = all_frames(path)
+    total = len(frames)
+    count = min(max(int(total / rate * VIDEO_FPS), VIDEO_LEAST), total)
     return np.stack([frames[int(i * total / count)] for i in range(count)])
 
 

@@ -16,7 +16,8 @@ const SEEN: usize = 3 * 144 + 2;
 // what each model makes of 300 mel frames, and the two marks around them
 const SOUNDS: [(&str, usize); 2] = [("qwen2_5_omni", 75 + 2), ("qwen3_omni", 39 + 2)];
 
-fn video(sound: bool) -> anyhow::Result<Option<String>> {
+/// Three seconds of 112x112 at ten frames a second, or nothing without ffmpeg.
+pub(crate) fn video(sound: bool) -> anyhow::Result<Option<String>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("clip.mkv");
     let mut command = Command::new("ffmpeg");
@@ -39,7 +40,11 @@ fn video(sound: bool) -> anyhow::Result<Option<String>> {
     Ok(Some(format!("data:video/x-matroska;base64,{bytes}")))
 }
 
-async fn prompt_tokens(model: &Model, video: &str, with_sound: bool) -> anyhow::Result<usize> {
+pub(crate) async fn prompt_tokens(
+    model: &Model,
+    video: &str,
+    with_sound: bool,
+) -> anyhow::Result<usize> {
     let mut request = RequestBuilder::new()
         .add_media_url_message(
             TextMessageRole::User,

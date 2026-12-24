@@ -10,12 +10,13 @@ use tokenizers::Tokenizer;
 use crate::device_map::DeviceMapper;
 use crate::kimi_vl::config::KimiVlVariant;
 use crate::kimi_vl::preprocess::{
-    DEFAULT_MEAN, DEFAULT_STD, KIMI_K25_IN_PATCH_LIMIT, KIMI_K25_VIDEO_FRAME_PATCH_LIMIT,
-    MoonVitPreprocessParams, preprocess_image, preprocess_video_chunk,
+    DEFAULT_MEAN, DEFAULT_STD, KIMI_K25_IN_PATCH_LIMIT, MoonVitPreprocessParams, preprocess_image,
+    preprocess_video_chunk,
 };
 use crate::media_inputs::{
     preprocessor_config::PreProcessorConfig,
     processor::{InputProcessorOutput, InputsHost, MediaSequence, MultimodalInputsProcessor},
+    video::VideoFrameSampling,
     vision_common::{cached_or_preprocess, prepare_media_sequences},
 };
 use crate::moonvit_inputs::{
@@ -31,6 +32,13 @@ pub const IMAGE_TOKEN: &str = "<|image|>";
 pub const DEFAULT_VIDEO_PLACEHOLDER: &str = "<|glm5v_video_placeholder|>";
 const FALLBACK_VIDEO_PLACEHOLDER: &str = "<|kimi_k25_video_placeholder|>";
 const LABEL: &str = "GLM-5V";
+/// As many as an image's, where Kimi-K2.5 gives a frame a quarter of them.
+pub(crate) const VIDEO_FRAME_PATCH_LIMIT: usize = KIMI_K25_IN_PATCH_LIMIT;
+/// The published rate; a video past half an hour or so is spread over as many frames.
+pub const SAMPLING: VideoFrameSampling = VideoFrameSampling::Ends {
+    fps: 2.0,
+    max_frames: 4096,
+};
 
 pub struct Glm5vInputsProcessor {
     config: Config,
@@ -81,7 +89,7 @@ impl Glm5vInputsProcessor {
         {
             let temporal_chunk = self.config.vision_config.init_pos_emb_time.max(1);
             let video_params = MoonVitPreprocessParams {
-                max_patches: KIMI_K25_VIDEO_FRAME_PATCH_LIMIT,
+                max_patches: VIDEO_FRAME_PATCH_LIMIT,
                 ..image_params
             };
             for (v_idx, video) in videos.iter().enumerate() {

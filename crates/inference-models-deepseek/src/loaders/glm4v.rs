@@ -1,7 +1,7 @@
 use super::deepseek_family::*;
 use super::*;
 
-use crate::glm4v::inputs_processor::DEFAULT_MAX_IMAGE_PIXELS;
+use crate::glm4v::inputs_processor::{DEFAULT_MAX_IMAGE_PIXELS, video_sampling};
 use crate::glm4v::{Glm4vConfig, Glm4vModel, Glm4vMoeConfig, Glm4vMoeModel};
 use crate::moe::RouterMethod;
 
@@ -129,6 +129,15 @@ impl MultimodalModelLoader for Glm4vLoader {
             input,
             output: vec![SupportedModality::Text],
         })
+    }
+
+    fn video_frame_sampling(
+        &self,
+        config: &str,
+        processor: &PreProcessorConfig,
+    ) -> VideoFrameSampling {
+        let seconds = Glm4vConfig::from_json(config).is_ok_and(|cfg| cfg.uses_seconds_timestamps());
+        video_sampling(processor, seconds)
     }
 
     fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
@@ -324,6 +333,16 @@ impl MultimodalModelLoader for Glm4vMoeLoader {
             ],
             output: vec![SupportedModality::Text],
         })
+    }
+
+    fn video_frame_sampling(
+        &self,
+        config: &str,
+        processor: &PreProcessorConfig,
+    ) -> VideoFrameSampling {
+        let seconds =
+            Glm4vMoeConfig::from_json(config).is_ok_and(|cfg| cfg.uses_seconds_timestamps());
+        video_sampling(processor, seconds)
     }
 
     fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {

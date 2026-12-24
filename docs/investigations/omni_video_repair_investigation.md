@@ -152,3 +152,52 @@ Finding, two failures that no tiny test had:
 
 After both: prompts equal, 12 of 19 answers equal, off by at most 1.13, which is what Q8_0 against f32 gives. llama-server is
 no reference for this model: it pads a clip to 30 s (778 tokens for our and Transformers' 204) and enlarges the images.
+
+## Run 9 - 2026-12-24 11:49
+
+Command: `scripts/glm_video_reference.py`, which asks Transformers' processors (and the code GLM-5V publishes) for the frames
+they take from 13 videos (1 to 80000 frames, 1 to 30 fps) and the patch grids of 6 sizes, with each model's published files;
+then `videos_are_sampled_and_sized_as_published` against it, and once more for each of five breaks.
+
+Question: which of the suspected GLM differences are real?
+
+Finding, all of them, and one more:
+
+- GLM-4.1V and 4.5V take 2 frames a second (600 past 5 minutes), GLM-4.6V, 4.6V-Flash and GLM-OCR 6, 2 or 1 a second by
+  length up to 640, GLM-5.3-Flash 2 a second up to 2048, GLM-5V 2 a second from first frame to last. We took 32 of any video.
+- GLM-5.3-Flash's video limit is 240000 tokens; the image's 8000 replaced it. Its size also depends on the frame count with
+  the repeated last frame, where we used the count without.
+- GLM-5V allows a frame 16384 patches, we 4096. GLM-4.6V-Flash allows a video 100352000 pixels, twice its siblings; a GGUF,
+  which has no processor files, now gets that too.
+- GLM-4.6V and 4.5V share a `model_type`; without a processor class (a GGUF) the text window tells them apart (131072 or
+  65536), and with it `12.0 seconds` or `12`.
+- The references fail on a video shorter than one sampling period; we take its first frame.
+
+Every break fails the test: GLM-5V's limit, Flash's limit, the window rule, merged sections, and the stepping rule.
+
+## Run 10 - 2026-12-24 12:03
+
+Command: `a_video_file_follows_its_own_processor_section` (a video file through the chat request, a `processor_config.json` with
+a video section beside a `video_preprocessor_config.json`), whole and with each of three breaks.
+
+Finding: passes; fails with the nested section ignored, with 4.1V's sampling for 4.6V, and with 32 frames taken by ffmpeg.
+
+## Run 11 - 2026-12-24 12:08
+
+Command: `scripts/glm_video_parity.py` on a 6 s video (320x240, 10 fps) and two images.
+
+| model | reference | finding |
+| --- | --- | --- |
+| GLM-OCR, f32, CPU | Transformers f32, CPU | 3 of 3 answers equal, off by at most 0.013; prompts 1913, 183, 210 |
+| GLM-4.6V-Flash Q4_K_M, GPU | Transformers' processor | prompts equal (1913, 183, 210), the video described correctly |
+| GLM-4.6V-Flash Q4_K_M, GPU | llama-server, images only | 2 of 3 equal, off by 0.40 and 0.63; the third parts at a near tie after 32 tokens, off by up to 3.0 in tokens under 0.2 % |
+| GLM-OCR Q8_0, GPU | Transformers' processor | every prompt 5 tokens short: the GGUF carries a shorter template, without the empty thinking block |
+
+## Run 12 - 2026-12-24 12:10
+
+Command: ffmpeg's `select` with 256 to 4096 `eq(n,i)` terms on a 7 minute clip.
+
+Question: does frame selection bear the counts the GLM samplers ask for?
+
+Finding: every count comes back whole, 0.1 s at 640 and 1.6 s at 4096. The frames are held in memory at the file's own size,
+so a long 1080p video costs about 6 MB a frame: 4 GB at GLM-4.6V's 640, more at GLM-5.3-Flash's 2048 and GLM-5V's 4096.

@@ -126,7 +126,7 @@ fn decode_gif_frames(bytes: &[u8], sampling: Option<VideoFrameSampling>) -> Resu
     };
 
     let indices = sampling
-        .map(|sampling| sample_frame_indices(total, sampling.target_frames(total, fps)))
+        .map(|sampling| sampling.frame_indices(total, fps))
         .unwrap_or_else(|| (0..total).collect());
     let frames: Vec<DynamicImage> = indices
         .iter()
@@ -188,20 +188,16 @@ async fn decode_video_ffmpeg(
     let mut requested_indices = None;
     let effective_total = if let Some(sampling) = sampling {
         // Without a probed frame count, fps-based sampling cannot size itself; fall back to a fixed cap.
-        let num_frames = if total_frames > 0 {
-            sampling.target_frames(total_frames, fps)
+        let indices = if total_frames > 0 {
+            sampling.frame_indices(total_frames, fps)
         } else {
-            match sampling {
+            let count = match sampling {
                 VideoFrameSampling::Uniform(count) => count,
-                VideoFrameSampling::Fps { .. } => SERVER_VIDEO_FRAME_LIMIT,
-            }
+                _ => SERVER_VIDEO_FRAME_LIMIT,
+            };
+            (0..count).collect()
         };
-        let effective_total = if total_frames > 0 {
-            total_frames
-        } else {
-            num_frames
-        };
-        let indices = sample_frame_indices(effective_total, num_frames);
+        let effective_total = total_frames.max(indices.len());
         let select_expr = indices
             .iter()
             .map(|i| format!("eq(n\\,{i})"))

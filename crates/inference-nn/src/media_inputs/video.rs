@@ -3,6 +3,9 @@ use inference_audio::AudioInput;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+// a video whose rate is not known
+const DEFAULT_FPS: f64 = 24.0;
+
 /// Frame count cap applied when a model does not declare its own sampling policy.
 pub const DEFAULT_VIDEO_FRAME_LIMIT: usize = 32;
 
@@ -17,6 +20,17 @@ pub enum VideoFrameSampling {
         min_frames: usize,
         max_frames: usize,
     },
+    /// The first frame at or after each period of a target rate (HF `Glm4vVideoProcessor`); a video past `max_seconds`
+    /// gives as many frames as one that long, spread over all of it.
+    Periods { fps: f64, max_seconds: f64 },
+    /// As `Periods`, at a rate the video's length chooses (HF `Glm46VVideoProcessor`): the first of the ascending
+    /// `(seconds, fps)` it fits in, the last one's seconds bounding its length.
+    ByLength {
+        rates: &'static [(f64, f64)],
+        max_frames: usize,
+    },
+    /// Evenly from the first frame to the last, as many as a target rate gives (MoonViT's processors).
+    Ends { fps: f64, max_frames: usize },
 }
 
 impl Default for VideoFrameSampling {
@@ -25,25 +39,97 @@ impl Default for VideoFrameSampling {
     }
 }
 
+// numpy's `linspace(start, stop, count)`
+#[allow(clippy::cast_precision_loss)]
+fn linspace(start: f64, stop: f64, count: usize) -> impl Iterator<Item = f64> {
+    let step = (stop - start) / count.saturating_sub(1).max(1) as f64;
+    (0..count).map(move |i| match i + 1 == count && count > 1 {
+        true => stop,
+        false => i as f64 * step + start,
+    })
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 impl VideoFrameSampling {
-    /// Number of frames to sample from a video with the given native frame count and rate.
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    pub fn target_frames(&self, total_frames: usize, native_fps: f64) -> usize {
-        match *self {
-            Self::Uniform(count) => count.min(total_frames),
+    /// The ascending frames to take from a video with the given native frame count and rate.
+    pub fn frame_indices(&self, total_frames: usize, native_fps: f64) -> Vec<usize> {
+        let Some(last) = total_frames.checked_sub(1) else {
+            return Vec::new();
+        };
+        let native_fps = if native_fps > 0.0 {
+            native_fps
+        } else {
+            DEFAULT_FPS
+        };
+        let seconds = total_frames as f64 / native_fps;
+        let mut indices = match *self {
+            Self::Uniform(count) => sample_frame_indices(total_frames, count),
             Self::Fps {
                 fps,
                 min_frames,
                 max_frames,
             } => {
-                let count = if native_fps > 0.0 {
-                    (total_frames as f64 / native_fps * fps) as usize
-                } else {
-                    total_frames
-                };
-                count.max(min_frames).min(max_frames).min(total_frames)
+                let count = (seconds * fps) as usize;
+                sample_frame_indices(total_frames, count.max(min_frames).min(max_frames))
             }
-        }
+            Self::Periods { fps, max_seconds } if seconds <= max_seconds => {
+                let count = ((seconds * fps) as usize).max(1);
+                let frame = |i| (i as f64 * native_fps / fps).ceil() as usize;
+                (0..count).map(|i| frame(i).min(last)).collect()
+            }
+            Self::Periods { fps, max_seconds } => {
+                let count = (max_seconds * fps) as usize;
+                match count >= total_frames {
+                    true => (0..total_frames).collect(),
+                    false => linspace(0.0, seconds, count)
+                        .map(|t| ((t * native_fps).ceil() as usize).min(last))
+                        .collect(),
+                }
+            }
+            Self::ByLength { rates, max_frames } => {
+                let (longest, slowest) = rates.last().copied().unwrap_or((seconds, native_fps));
+                let read = seconds.min(longest);
+                let rate = rates.iter().find(|(limit, _)| read <= *limit);
+                let fps = rate.map_or(slowest, |(_, fps)| *fps);
+                let count = ((read * fps) as usize).clamp(1, max_frames);
+                let spread = |from: usize, to: usize| {
+                    linspace(from as f64, to as f64, count)
+                        .map(|i| i as usize)
+                        .collect()
+                };
+                let mut stepped = Vec::new();
+                if total_frames >= count {
+                    let (mut second, end) = (0.0, seconds.trunc());
+                    for frame in 0..total_frames {
+                        if frame as f64 * (1.0 / native_fps) >= second {
+                            second += 1.0 / fps;
+                            stepped.push(frame);
+                            if second >= end {
+                                break;
+                            }
+                        }
+                    }
+                }
+                match (stepped.first(), stepped.last()) {
+                    (Some(&from), Some(&to)) if stepped.len() < count => spread(from, to),
+                    (Some(_), _) if stepped.len() == count => stepped,
+                    _ => spread(0, last),
+                }
+            }
+            Self::Ends { fps, max_frames } => {
+                let count = total_frames as f64 * fps.min(native_fps) / native_fps;
+                let count = (count.round_ties_even() as usize).clamp(1, max_frames);
+                linspace(0.0, last as f64, count)
+                    .map(|i| i.round_ties_even() as usize)
+                    .collect()
+            }
+        };
+        indices.dedup();
+        indices
     }
 }
 
@@ -160,17 +246,24 @@ mod tests {
             min_frames: 4,
             max_frames: 768,
         };
-        assert_eq!(fps.target_frames(240, 24.0), 20);
-        assert_eq!(fps.target_frames(16, 8.0), 4);
+        assert_eq!(fps.frame_indices(240, 24.0).len(), 20);
+        assert_eq!(fps.frame_indices(16, 8.0).len(), 4);
         // min_frames floor clamps back down to the actual frame count.
-        assert_eq!(fps.target_frames(3, 24.0), 3);
-        assert_eq!(fps.target_frames(18000, 30.0), 768);
-        assert_eq!(fps.target_frames(6, 2.0), 6);
+        assert_eq!(fps.frame_indices(3, 24.0).len(), 3);
+        assert_eq!(fps.frame_indices(18000, 30.0).len(), 768);
+        assert_eq!(fps.frame_indices(6, 2.0).len(), 6);
         assert_eq!(
-            VideoFrameSampling::Uniform(32).target_frames(1000, 30.0),
+            VideoFrameSampling::Uniform(32)
+                .frame_indices(1000, 30.0)
+                .len(),
             32
         );
-        assert_eq!(VideoFrameSampling::Uniform(32).target_frames(10, 30.0), 10);
+        assert_eq!(
+            VideoFrameSampling::Uniform(32)
+                .frame_indices(10, 30.0)
+                .len(),
+            10
+        );
     }
 
     #[test]

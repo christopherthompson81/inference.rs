@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::media_inputs::video::VideoFrameSampling;
+use crate::media_inputs::{preprocessor_config::PreProcessorConfig, video::VideoFrameSampling};
 use crate::nemotron_omni::{Config, LANGUAGE_MODEL, NemotronOmniModel};
 
 /// `MultimodalLoader` for Nemotron-H Omni (`NemotronH_Omni_Reasoning_V3`): images through C-RADIO into Nemotron-H.
@@ -46,7 +46,11 @@ impl MultimodalModelLoader for NemotronOmniLoader {
     fn supports_prefix_cacher(&self, _config: &str) -> bool {
         true
     }
-    fn video_frame_sampling(&self, _config: &str) -> VideoFrameSampling {
+    fn video_frame_sampling(
+        &self,
+        _config: &str,
+        _processor: &PreProcessorConfig,
+    ) -> VideoFrameSampling {
         VIDEO_SAMPLING
     }
     fn modalities(&self, config: &str) -> Result<Modalities> {

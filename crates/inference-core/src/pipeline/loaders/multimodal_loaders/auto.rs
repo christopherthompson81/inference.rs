@@ -110,10 +110,14 @@ impl MultimodalModelLoader for AutoMultimodalLoader {
         Self::get_loader(config).is_ok_and(|loader| loader.aligns_with_own_tokenizer(config))
     }
 
-    fn video_frame_sampling(&self, config: &str) -> crate::VideoFrameSampling {
+    fn video_frame_sampling(
+        &self,
+        config: &str,
+        processor: &crate::vision_models::preprocessor_config::PreProcessorConfig,
+    ) -> crate::VideoFrameSampling {
         Self::get_loader(config)
             .expect("AutoMultimodalLoader")
-            .video_frame_sampling(config)
+            .video_frame_sampling(config, processor)
     }
 
     fn default_chat_template(&self, config: &str) -> Option<String> {

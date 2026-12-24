@@ -21,6 +21,7 @@ use inference_nn::paged_attention::AttentionImplementation;
 use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 
+use crate::qwen_omni_tiny::{prompt_tokens, video};
 use crate::tiny_harness::{
     GlmMmprojExportSpec, assert_max_diff, assert_trace_matches, chat_request, export_glm_vl_gguf,
     near_one as near_one_std, patchify_rgb_frames, rand_tensor, run_transformers_reference, trace,
@@ -939,6 +940,60 @@ fn glm4v_glm_ocr_and_glm4v_moe_match_transformers() -> anyhow::Result<()> {
     eprintln!(
         "glm4v parity ok: 4v img={d4i:.3e} vid={d4v:.3e}, ocr img={d_ocr:.3e}, moe img={dmi:.3e} vid={dmv:.3e}"
     );
+    Ok(())
+}
+
+/// A video file is sampled as the processor's class says, and sized by the limits of `processor_config.json`'s own section.
+#[tokio::test]
+async fn a_video_file_follows_its_own_processor_section() -> anyhow::Result<()> {
+    const EDGE: u32 = 112;
+    const RATE: f64 = 10.0;
+    let Some(file) = video(false)? else {
+        eprintln!("skipped: no ffmpeg");
+        return Ok(());
+    };
+    // three seconds: at six frames a second for GLM-4.6V, at two for GLM-4.1V
+    let sampled = [
+        (
+            "Glm46VProcessor",
+            vec![
+                0, 2, 4, 5, 7, 9, 10, 12, 14, 15, 17, 19, 20, 22, 24, 25, 27, 29,
+            ],
+        ),
+        ("Glm4vProcessor", vec![0, 5, 10, 15, 20, 25]),
+    ];
+    for (class, indices) in sampled {
+        let (dir, _, _) = build_tiny_glm4v(false, 0x4100_0055)?;
+        let nested = serde_json::json!({
+            "processor_class": class,
+            "image_processor": {"size": {"shortest_edge": 64, "longest_edge": 9_633_792}},
+            "video_processor": {
+                "patch_size": V_PATCH, "merge_size": V_MERGE, "temporal_patch_size": V_TEMPORAL,
+                "size": {"shortest_edge": 64, "longest_edge": indices.len() * 32 * 32}
+            }
+        });
+        std::fs::write(dir.path().join("processor_config.json"), nested.to_string())?;
+        let model = MultimodalModelBuilder::new(dir.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .build()
+            .await?;
+        let grids = indices.len() / V_TEMPORAL;
+        let frames = vec![image::DynamicImage::new_rgb8(EDGE, EDGE); indices.len()];
+        let frames = VideoInput::from_frames(frames, RATE, Some(indices));
+        let request = crate::tiny_harness::video_request("Look", vec![frames], 1);
+        let wanted = model.send_chat_request(request).await?.usage.prompt_tokens;
+        assert_eq!(
+            prompt_tokens(&model, &file, false).await?,
+            wanted,
+            "{class}"
+        );
+        // sixteen tokens a grid, where the image's limit gives 196
+        assert!(
+            (grids * 16..grids * 50).contains(&wanted),
+            "{class}: {wanted}"
+        );
+    }
     Ok(())
 }
 
