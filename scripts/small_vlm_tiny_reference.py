@@ -19,6 +19,7 @@ import importlib
 import importlib.util
 import itertools
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -3598,6 +3599,198 @@ class KimiK3(SmallVlm):
         }
 
 
+@contextmanager
+def patched_item(table, key, value):
+    kept = table[key]
+    table[key] = value(kept)
+    try:
+        yield
+    finally:
+        table[key] = kept
+
+
+class Glm5v(SmallVlm):
+    """Its repository has the processor alone: the tower and the projector are Kimi K2.5's published code, which goes in
+    `kimi` beneath `--remote`, and the text model is Transformers' GLM MoE DSA."""
+
+    SPECIALS = {"<|begin|>": "<|begin_of_image|>", "<|end|>": "<|end_of_image|>", "<|pad|>": "<|image|>"}
+    GGUF_PRE = "glm4"
+    WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, SIDE = 32, 2, 3, 48, 14, 8
+    FP8_BLOCK = (128, 128)
+    # the middle one is past the 512 patches a side may have, the only published limit a small test can reach
+    IMAGES = [(150, 90), (7200, 26), (70, 300)]
+    PIXELS = False
+
+    def text_config(self):
+        ends = [self.token(name) for name in ("<|endoftext|>", "<|user|>", "<|observation|>")]
+        # past every prompt: a GPU's rounding would swap which tokens the indexer keeps, and the text model has its own test
+        return llama_cpp.GLM_MOE_DSA | {
+            "dtype": "bfloat16", "eos_token_id": ends, "pad_token_id": ends[0], "index_topk": 512,
+            "mlp_layer_types": ["dense", "sparse", "sparse"], "max_position_embeddings": 1024}
+
+    def config(self):
+        size = {"num_attention_heads": self.TOWER_HEADS, "num_hidden_layers": self.TOWER_LAYERS,
+                "hidden_size": self.WIDTH, "intermediate_size": self.TOWER_FF}
+        fp8 = {"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8",
+               "modules_to_not_convert": ["lm_head", "model.embed_tokens"], "weight_block_size": self.FP8_BLOCK}
+        return {
+            "architectures": ["Glm5vForConditionalGeneration"], "encoder_only": False, "ignore_index": -100,
+            "language_only": False, "media_placeholder_token_id": self.token("<|image|>"), "model_type": "glm5v",
+            "pad_token_id": self.token("<|endoftext|>"), "quantization_config": fp8,
+            "text_config": self.text_config() | {"quantization_config": fp8}, "tie_word_embeddings": False,
+            "use_unified_vision_chunk": True, "video_placeholder": "<|glm5v_video_placeholder|>",
+            "vision_config": size | {f"vt_{name}": value for name, value in size.items()} | {
+                "init_pos_emb_height": self.SIDE, "init_pos_emb_time": 4, "init_pos_emb_width": self.SIDE,
+                "merge_kernel_size": [2, 2], "merge_type": "sd2_tpool", "mm_hidden_size": self.WIDTH,
+                "mm_projector_type": "patchmerger", "patch_size": self.PATCH, "pos_emb_type": "divided_fixed",
+                "projector_hidden_act": "gelu", "projector_ln_eps": 1e-05, "text_hidden_size": llama_cpp.HIDDEN,
+                "video_attn_type": "spatial_temporal"},
+        }
+
+    def stored(self, name, tensor):
+        kept = tensor.dtype == torch.float8_e4m3fn or name.endswith(("_scale_inv", "score_correction_bias"))
+        return tensor if kept else super().stored(name, tensor)
+
+    def weights(self):
+        width, blocks = self.WIDTH, "vision_tower.encoder.blocks"
+        t = {}
+        for name, weight in llama_cpp.mla_weights(self.text_config(), False).items():
+            if re.search(r"_proj\.weight$|indexer\.w", name) and not re.search(r"eh_proj|weights_proj", name):
+                t[name], t[f"{name}_scale_inv"] = published_tiny.fp8_blocks(weight, self.FP8_BLOCK)
+            else:
+                t[name] = weight
+        t["lm_head.weight"][self.token("<|image|>")] = 0
+        t["lm_head.weight"] *= 3
+        t |= {"vision_tower.patch_embed.proj.weight": rand(width, 3, self.PATCH, self.PATCH, std=0.1),
+              "vision_tower.patch_embed.proj.bias": rand(width, std=0.1),
+              "vision_tower.patch_embed.pos_emb.weight": rand(self.SIDE, self.SIDE, width, std=0.5)}
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{blocks}.{layer}"
+            shapes = {"wqkv": (3 * width, width), "wo": (width, width), "mlp.fc0": (self.TOWER_FF, width),
+                      "mlp.fc1": (width, self.TOWER_FF)}
+            for name, shape in shapes.items():
+                t |= linear_weights(f"{p}.{name}", *shape, std=0.4)
+            t |= layer_norm(f"{p}.norm0", width) | layer_norm(f"{p}.norm1", width)
+        return t | layer_norm("vision_tower.encoder.final_layernorm", width) | layer_norm("mm_projector.pre_norm", width) \
+            | linear_weights("mm_projector.linear_1", 4 * width, 4 * width, std=0.2) \
+            | linear_weights("mm_projector.linear_2", llama_cpp.HIDDEN, 4 * width, std=0.2)
+
+    def text_source(self, llama):
+        # its text conversion counts the layers before it looks into `text_config`
+        return self.with_config(self.config()["text_config"])
+
+    def write_processor(self):
+        for file in ["chat_template.jinja", "preprocessor_config.json"]:
+            shutil.copy(self.remote / file, self.out / file)
+        ends = self.text_config()["eos_token_id"]
+        (self.out / "generation_config.json").write_text(json.dumps({"eos_token_id": ends}) + "\n")
+        self.edit_tokenizer_config(add_bos_token=False, eos_token="<|endoftext|>", pad_token="<|endoftext|>")
+
+    def load(self, dtype=torch.float32, device="cpu"):
+        from transformers import AutoTokenizer, GlmMoeDsaForCausalLM
+
+        self.dtype, self.device = dtype, device
+        # only the class that its own text model is built from
+        sys.modules["published_kimi_k25.modeling_deepseek"] = types.SimpleNamespace(DeepseekV3ForCausalLM=None)
+        sys.modules["published_kimi_k25.configuration_deepseek"] = types.SimpleNamespace(DeepseekV3Config=None)
+        with patched(torch, "compile", lambda _: lambda **_: lambda function: function):
+            self.kimi = published("published_kimi_k25", self.remote / "kimi", "modeling_kimi_k25")
+        self.kimi.VL_VISION_ATTENTION_FUNCTIONS["eager"] = self.each_alone
+        config, stored = self.config(), load_file(self.out / "model.safetensors")
+        tensors = {}
+        for name, weight in stored.items():
+            if not name.endswith("_scale_inv"):
+                scales = stored.get(f"{name}_scale_inv")
+                tensors[name] = weight.float() if scales is None else \
+                    weight.float() * published_tiny.scaled_like(scales, weight, self.FP8_BLOCK)
+
+        seen = types.SimpleNamespace(**config["vision_config"], _attn_implementation="eager")
+        tower_config = self.kimi.VisionTowerConfig(seen)
+        tower_config._attn_implementation = "eager"
+        self.tower = self.kimi.MoonViT3dPretrainedModel(tower_config)
+        self.projector = self.kimi.PatchMergerMLP(self.kimi.ProjectorConfig(seen))
+        take = lambda prefix: {n.removeprefix(prefix): tensors.pop(n) for n in list(tensors) if n.startswith(prefix)}
+        self.tower.load_state_dict(take("vision_tower."))
+        renamed = {"linear_1": "proj.0", "linear_2": "proj.2", "pre_norm": "pre_norm"}
+        self.projector.load_state_dict({f"{renamed[n.split('.')[0]]}.{n.split('.')[1]}": weight
+                                        for n, weight in take("mm_projector.").items()})
+        take(f"model.layers.{config['text_config']['num_hidden_layers']}.")
+        with tempfile.TemporaryDirectory() as folder:
+            save_file({n: weight.contiguous() for n, weight in tensors.items()}, Path(folder) / "model.safetensors",
+                      metadata={"format": "pt"})
+            (Path(folder) / "config.json").write_text(json.dumps(self.text_config()))
+            self.text, info = GlmMoeDsaForCausalLM.from_pretrained(folder, dtype=dtype, attn_implementation="eager",
+                                                                   output_loading_info=True)
+        assert not any(info.values()), info
+        self.image_token = config["media_placeholder_token_id"]
+        self.model = self.joined
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        self.processing = published("published_glm5v", self.remote, "kimi_k25_vision_processing")
+        self.image_processor = self.processing.KimiK25VisionProcessor.from_dict(self.read("preprocessor_config.json"))
+        for part in (self.tower, self.projector, self.text):
+            part.to(device, dtype).eval()
+
+    def stops(self):
+        return self.text_config()["eos_token_id"]
+
+    @staticmethod
+    def each_alone(q, k, v, q_cu_seqlens, **_):
+        """What FlashAttention gives: the eager code adds its mask to the scores, so images see one another."""
+        ends = q_cu_seqlens.tolist()
+        alone = [torch.nn.functional.scaled_dot_product_attention(*(x[a:b].transpose(0, 1) for x in (q, k, v)))
+                 for a, b in zip(ends, ends[1:])]
+        return torch.cat(alone, 1).transpose(0, 1).flatten(1)
+
+    def joined(self, input_ids, use_cache, pixel_values=None, grid_thws=None):
+        embeds = self.text.get_input_embeddings()(input_ids)
+        if pixel_values is not None:
+            seen = torch.cat(self.projector(self.tower(pixel_values, grid_thws)))
+            embeds[input_ids == self.image_token] = seen
+        return self.text(inputs_embeds=embeds, use_cache=use_cache)
+
+    def pixels(self, image):
+        return self.image_processor.preprocess([{"type": "image", "image": image}], return_tensors="pt")["pixel_values"]
+
+    def inputs(self, turns, images):
+        text = self.tokenizer.apply_chat_template(self.messages(turns, images), tokenize=False, add_generation_prompt=True)
+        medias = [{"type": "image", "image": images[i]} for _, indices, _ in turns for i in indices]
+        # as the published processor's `__call__` does
+        first, *rest = text.split("<|image|>")
+        assert len(rest) == len(medias)
+        runs = ["<|image|>" * self.image_processor.media_tokens_calculator(media) for media in medias]
+        text = first + "".join(run + part for run, part in zip(runs, rest))
+        seen = dict(self.image_processor.preprocess(medias, return_tensors="pt")) if medias else {}
+        return {"input_ids": self.tokenizer(text, return_tensors="pt")["input_ids"]} | seen
+
+    def model_mistakes(self):
+        kimi, functional = self.kimi, torch.nn.functional
+        projection = self.projector.proj
+        columns_first = lambda get: lambda rope, *args, **kwargs: get(rope, *args, **kwargs).unflatten(
+            -1, (-1, 2)).flip(-1).flatten(-2)
+        resized = lambda **changed: lambda whole: lambda x, **kwargs: whole(x, **(kwargs | changed))
+        together = lambda _: lambda q, k, v, **_: functional.scaled_dot_product_attention(
+            *(x.transpose(0, 1) for x in (q, k, v))).transpose(0, 1).flatten(1)
+        by_rows = lambda merge: lambda x, grids, **_: list(torch.cat(
+            [part.flatten(0, 1) for part in merge(x, grids)]).unflatten(0, (-1, 2, 2)).transpose(1, 2).flatten(1, 2)
+            .split([int(t * h * w) // 4 for t, h, w in grids]))
+        stretched = lambda _: lambda image, w, h, pad_w, pad_h: np.asarray(
+            image.resize((w + pad_w, h + pad_h), Image.Resampling.BICUBIC))
+        return {
+            "rows read as columns in the tower": lambda: patched(kimi.Rope2DPosEmbRepeated, "get_freqs_cis",
+                                                                 columns_first),
+            "a bilinear position embedding": lambda: patched(functional, "interpolate", resized(mode="bilinear")),
+            "aligned corners": lambda: patched(functional, "interpolate", resized(align_corners=True)),
+            "attention across images": lambda: patched_item(kimi.VL_VISION_ATTENTION_FUNCTIONS, "eager", together),
+            "patches merged by columns": lambda: patched(kimi, "tpool_patch_merger", by_rows),
+            "no norm before the projector": lambda: patched(self.projector, "pre_norm", lambda _: torch.nn.Identity()),
+            "ReLU in the projector": lambda: patched(projection, "forward", lambda _: lambda x: projection[2](
+                functional.relu(projection[0](x)))),
+            "a stretched image": lambda: patched(self.image_processor, "resize_image", stretched),
+            "CLIP's normalization": lambda: patched(self.image_processor, "media_proc_cfg", lambda kept: kept | {
+                "image_mean": CLIP_MEAN, "image_std": CLIP_STD}),
+        }
+
+
 class Omni(SmallVlm):
     """What the thinkers of the two Qwen omni models share."""
 
@@ -4755,7 +4948,8 @@ LATER_MODELS = {"minicpm_ocr": MiniCpmOcr, "muse_spark": MuseSpark}
 REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl, "sensenova_u1": SenseNovaU1,
                  "cogvlm": CogVlm, "cogvlm2": CogVlm2, "internvl": InternVl, "phi4_vision": Phi4Vision,
                  "internvl_internlm2": InternVlInternLm2, "dots_ocr": DotsOcr, "step3_vl": Step3Vl,
-                 "step3p7": Step3p7, "ling3_vl": Ling3Vl, "mimo_v2_mm": MimoV2Omni, "kimi_k3": KimiK3}
+                 "step3p7": Step3p7, "ling3_vl": Ling3Vl, "mimo_v2_mm": MimoV2Omni, "kimi_k3": KimiK3,
+                 "glm5v": Glm5v}
 
 
 def answered(vlm, images):

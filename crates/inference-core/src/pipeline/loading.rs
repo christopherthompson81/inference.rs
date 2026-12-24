@@ -704,30 +704,27 @@ impl ExpertCachePlan<'_> {
         Ok(mapping + VULKAN_STAGED_LAYERS * staged)
     }
 
-    // The paged cache's bytes on the GPU for `tokens`: a host K/V keeps there only the blocks a sparse attention gathers
+    // The paged cache's bytes on the GPU for `tokens`: a host K/V keeps there its auxiliary layers (an indexer's keys)
+    // and the blocks a sparse attention gathers
     fn kv_bytes(&self, cfg: &PagedAttentionConfig, tokens: usize) -> Result<usize> {
-        let tokens =
-            if cfg.kv_on_host && inference_nn::paged_attention::maps_host_kv(&self.devices[0]) {
-                if cfg
-                    .auxiliary_layers
-                    .is_some_and(|layers| layers.gathers_kept_cells)
-                {
-                    inference_nn::paged_attention::QSA_BLOCK_CACHE_TOKENS
-                } else {
-                    0
-                }
-            } else {
-                tokens
-            };
         let model = self.sizing.loader.model_config(self.sizing.config)?;
         let plan = crate::paged_attention::cache_plan(cfg.cache_type, &cfg.cache_layers, &*model);
+        let primary = &self.devices[0];
         let (num, den) = crate::paged_attention::kv_bytes_per_token(
             &plan,
             self.dtype,
-            &self.devices[0],
+            primary,
             &*model,
+            cfg.kv_on_host,
         );
-        Ok((tokens * num).div_ceil(den))
+        let block_cache = inference_nn::paged_attention::host_kv_block_cache_bytes(
+            &plan,
+            self.dtype,
+            primary,
+            &*model,
+            cfg.kv_on_host,
+        );
+        Ok((tokens * num).div_ceil(den) + block_cache)
     }
 
     // What a sliding group's pool grows by for each token its sequences' prompt chunks hold
@@ -987,7 +984,7 @@ fn planned_offload_context(
 ) -> usize {
     let planned = match (requested, host_kv) {
         (0, false) => PLANNED_OFFLOAD_CONTEXT.min(window),
-        // a host K/V keeps a fixed block cache on the GPU however long the context: the whole window costs no more
+        // a host K/V leaves at most an indexer's keys on the GPU, so the whole window costs little more
         (0, true) => window,
         _ => requested,
     };
@@ -1143,7 +1140,8 @@ fn one_context_cache(
 ) -> Result<crate::MemoryGpuConfig> {
     let model = sizing.loader.model_config(sizing.config)?;
     let plan = crate::paged_attention::cache_plan(cfg.cache_type, &cfg.cache_layers, &*model);
-    let (num, den) = crate::paged_attention::kv_bytes_per_token(&plan, dtype, primary, &*model);
+    let (num, den) =
+        crate::paged_attention::kv_bytes_per_token(&plan, dtype, primary, &*model, cfg.kv_on_host);
     let bytes = (model.max_seq_len() * num).div_ceil(den);
     let target_mb = bytes.div_ceil(crate::pipeline::BYTES_PER_MIB).max(1);
     Ok(crate::MemoryGpuConfig::BestEffortMbAmount {
@@ -2047,12 +2045,9 @@ mod tests {
         Ok(())
     }
 
-    // Qwen4's and Qwen3.8-Flash-Next's indexer keys are paged beside the K/V, in rows too narrow for the formats
     #[cfg(feature = "models-qwen")]
-    #[test]
-    fn narrow_indexer_keys_do_not_keep_an_offloaded_cache_unquantized() -> Result<()> {
-        use crate::PagedCacheType::{Auto, Quant};
-        let config = serde_json::json!({
+    fn sparse_attention_moe() -> String {
+        serde_json::json!({
             "model_type": "qwen3_5_moe_text", "hidden_size": 2560, "num_hidden_layers": 4,
             "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "vocab_size": 1024,
             "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 640,
@@ -2064,7 +2059,15 @@ mod tests {
             "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25,
                 "mrope_section": [11, 11, 10]}
         })
-        .to_string();
+        .to_string()
+    }
+
+    // Qwen4's and Qwen3.8-Flash-Next's indexer keys are paged beside the K/V, in rows too narrow for the formats
+    #[cfg(feature = "models-qwen")]
+    #[test]
+    fn narrow_indexer_keys_do_not_keep_an_offloaded_cache_unquantized() -> Result<()> {
+        use crate::PagedCacheType::{Auto, Quant};
+        let config = sparse_attention_moe();
         let loader = inference_models_qwen::loaders::Qwen3_5MoeTextLoader;
         assert_eq!(
             offload_cache_type(Auto, true, &loader, &config)?,
@@ -2092,6 +2095,44 @@ mod tests {
             vulkan: false,
             cuda: false,
         }
+    }
+
+    #[cfg(all(feature = "models-qwen", feature = "cuda"))]
+    #[test]
+    fn a_host_cache_still_counts_its_indexer_keys_and_block_cache() -> Result<()> {
+        use crate::PagedCacheType::Unquantized;
+        const TOKENS: usize = 65536;
+        // one QSA layer in four: K and V of 2 heads of 256, and an indexer key of 128 pooled over 4 tokens
+        const KV_VALUES: usize = 2 * 2 * 256;
+        const POOLED_VALUES: usize = 128 / 4;
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let config = sparse_attention_moe();
+        let sizing = super::super::isq_flow::AutoDeviceMapSizingInputs {
+            loader: &inference_models_qwen::loaders::Qwen3_5MoeTextLoader,
+            ..moe_sizing(&config)
+        };
+        let devices = [device];
+        let probe = ExpertCachePlan {
+            sizing,
+            devices: &devices,
+            dtype: DType::BF16,
+            paged_attn_config: &None,
+        };
+        let memory = crate::MemoryGpuConfig::ContextSize(TOKENS);
+        let mut cfg = PagedAttentionConfig::new(Some(32), memory, Unquantized)?;
+        assert_eq!(
+            probe.kv_bytes(&cfg, TOKENS)?,
+            2 * TOKENS * (KV_VALUES + POOLED_VALUES)
+        );
+        cfg.kv_on_host = true;
+        let block_cache = inference_nn::paged_attention::QSA_BLOCK_CACHE_TOKENS;
+        assert_eq!(
+            probe.kv_bytes(&cfg, TOKENS)?,
+            2 * (TOKENS * POOLED_VALUES + block_cache * KV_VALUES)
+        );
+        Ok(())
     }
 
     #[cfg(feature = "models-qwen")]

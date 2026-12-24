@@ -475,17 +475,47 @@ pub fn maps_host_kv(device: &Device) -> bool {
     device.is_cuda() || inference_tensor::vulkan::is_discrete(device)
 }
 
+/// Whether layer `idx`'s K/V lives in host memory `device` maps, in any cache layout: the model's own layers under
+/// `kv_on_host`, and those its config keeps there. The cache and everything that sizes it follow this one rule.
+pub fn layer_kv_is_on_host(
+    config: &dyn ModelConfigLike,
+    device: &Device,
+    kv_on_host: bool,
+    idx: usize,
+) -> bool {
+    maps_host_kv(device)
+        && (config.layer_kv_on_host(idx)
+            || kv_on_host && idx < config.num_layers() - config.auxiliary_paged_layers())
+}
+
 /// A token's paged cache bytes in `device`'s memory over every layer, each at its own type, as (numerator,
-/// denominator), for a cache under activations of `dtype`; layers the device maps from host memory are left out.
+/// denominator), for a cache under activations of `dtype`; layers in host memory are left out.
 pub fn kv_bytes_per_token(
     plan: &CachePlan,
     dtype: DType,
     device: &Device,
     config: &dyn ModelConfigLike,
+    kv_on_host: bool,
 ) -> (usize, usize) {
     kv_bytes_per_token_in(plan, dtype, device, config, |idx| {
-        !(maps_host_kv(device) && config.layer_kv_on_host(idx))
+        !layer_kv_is_on_host(config, device, kv_on_host, idx)
     })
+}
+
+/// The device memory beside a host K/V that holds the blocks a sparse attention lately gathered from it.
+pub fn host_kv_block_cache_bytes(
+    plan: &CachePlan,
+    dtype: DType,
+    device: &Device,
+    config: &dyn ModelConfigLike,
+    kv_on_host: bool,
+) -> usize {
+    if !(kv_on_host && maps_host_kv(device) && config.gathers_kept_cells()) {
+        return 0;
+    }
+    let own_layers = config.num_layers() - config.auxiliary_paged_layers();
+    let token_bytes = kv_bytes_per_token_in(plan, dtype, device, config, |idx| idx < own_layers);
+    ctxt_to_blocks!(QSA_BLOCK_CACHE_TOKENS, token_bytes)
 }
 
 // As `kv_bytes_per_token`, over the layers `keep` takes.
@@ -627,10 +657,7 @@ pub fn calculate_cache_config(
         );
     }
     let kv_on_host = kv_on_host && maps_host_kv(device);
-    // layers in host memory: the model's own with its K/V there, and any its config keeps there
-    let on_host = |idx: usize| {
-        maps_host_kv(device) && ((kv_on_host && idx < own_layers) || config.layer_kv_on_host(idx))
-    };
+    let on_host = |idx: usize| layer_kv_is_on_host(config, device, kv_on_host, idx);
     // a sliding group's layers keep their windows in a pool of their own, sized apart (one device, K/V on it)
     let one_device = layer_devices
         .iter()
@@ -685,9 +712,7 @@ pub fn calculate_cache_config(
     let sliding = sliding_pool.map(|(pool, _)| pool);
     let host_token_bytes = Some(kv_bytes_per_token_in(&plan, dtype, device, config, on_host))
         .filter(|bytes| bytes.0 > 0);
-    // the model's own K/V's share, which the gathered blocks' cache in VRAM holds
-    let own_host_token_bytes = kv_on_host
-        .then(|| kv_bytes_per_token_in(&plan, dtype, device, config, |idx| idx < own_layers));
+    let block_cache_bytes = host_kv_block_cache_bytes(&plan, dtype, device, config, kv_on_host);
     let host_blocks = host_token_bytes
         .map(|host_token_bytes| -> anyhow::Result<usize> {
             let budget =
@@ -895,13 +920,8 @@ pub fn calculate_cache_config(
 
     // a host K/V that a sparse attention gathers keeps its lately kept blocks in VRAM, out of a budget the memory set
     // (a context-sized cache asks for its tokens alone)
-    if let Some(own_host_token_bytes) = own_host_token_bytes
-        && config.gathers_kept_cells()
-        && !matches!(mem_gpu_requested, MemoryGpuConfig::ContextSize(_))
-    {
-        mem_gpu = mem_gpu.saturating_sub(
-            ctxt_to_blocks!(QSA_BLOCK_CACHE_TOKENS, own_host_token_bytes).div_ceil(SIZE_IN_MB),
-        );
+    if !matches!(mem_gpu_requested, MemoryGpuConfig::ContextSize(_)) {
+        mem_gpu = mem_gpu.saturating_sub(block_cache_bytes.div_ceil(SIZE_IN_MB));
     }
     let num_gpu_blocks = mb_to_blocks!(mem_gpu * SIZE_IN_MB, token_bytes, block_size)
         .min(host_blocks.unwrap_or(usize::MAX));
@@ -1020,12 +1040,12 @@ mod tests {
         };
         let plan = cache_plan(PagedCacheType::Auto, &PagedCacheLayers::default(), &model);
         assert_eq!(
-            kv_bytes_per_token(&plan, DType::F32, &vk, &model),
-            kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model)
+            kv_bytes_per_token(&plan, DType::F32, &vk, &model, false),
+            kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model, false)
         );
         assert_ne!(
-            kv_bytes_per_token(&plan, DType::F32, &Device::Cpu, &model),
-            kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model)
+            kv_bytes_per_token(&plan, DType::F32, &Device::Cpu, &model, false),
+            kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model, false)
         );
     }
 

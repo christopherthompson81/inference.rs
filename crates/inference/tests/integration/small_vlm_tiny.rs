@@ -60,6 +60,8 @@ const HISS_PERIOD: u64 = 1009;
 const VIDEO_FPS: f64 = 2.0;
 const CPU_TOL: f32 = 5e-3;
 const CUDA_TOL: f32 = 6e-2;
+// the blockwise FP8 kernels read and write BF16; the reference moves by 0.15 when its FP8 linears do
+const BLOCKWISE_FP8_CUDA_TOL: f32 = 2.5e-1;
 // a mistake the script tried must move some logit by this much
 const VISIBLE: f32 = 5.0 * CUDA_TOL;
 // one of an image's 256 levels is 40 times this
@@ -387,6 +389,8 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
     let golden = &golden;
     let has_cuda = cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok();
     let has_gguf = fixture.join(GGUF).exists();
+    let blockwise_fp8 =
+        std::fs::read_to_string(fixture.join("config.json"))?.contains("weight_block_size");
     let mut failures = Vec::new();
     for gguf in [false, true].into_iter().filter(|gguf| !gguf || has_gguf) {
         let checkpoint = copied(fixture, gguf)?;
@@ -395,7 +399,11 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
             _ => &golden.chats,
         };
         for cuda in [false, true].into_iter().filter(|cuda| !cuda || has_cuda) {
-            let tol = if cuda { CUDA_TOL } else { CPU_TOL };
+            let tol = match cuda {
+                true if blockwise_fp8 && !gguf => BLOCKWISE_FP8_CUDA_TOL,
+                true => CUDA_TOL,
+                false => CPU_TOL,
+            };
             for paged in [false, true] {
                 let label = format!("gguf={gguf} cuda={cuda} paged={paged}");
                 let model = load(checkpoint.path(), gguf, cuda, paged).await?;
@@ -625,4 +633,9 @@ async fn ling3_vl_answers_as_published() -> anyhow::Result<()> {
     let name = "ling3_vl";
     let config = BailingMoeV3VlConfig::from_json(&config(name)?)?;
     answers_as_published(name, &LingImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn glm5v_answers_as_published() -> anyhow::Result<()> {
+    chats_as_published(&Path::new(FIXTURES).join("glm5v")).await
 }

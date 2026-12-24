@@ -516,8 +516,13 @@ fn paged_kv_bytes_per_token(
         &paged_attn_config.cache_layers,
         model_config,
     );
-    let (numerator, denominator) =
-        inference_nn::paged_attention::kv_bytes_per_token(&plan, dtype, device, model_config);
+    let (numerator, denominator) = inference_nn::paged_attention::kv_bytes_per_token(
+        &plan,
+        dtype,
+        device,
+        model_config,
+        paged_attn_config.kv_on_host,
+    );
     Ok(numerator.div_ceil(denominator))
 }
 

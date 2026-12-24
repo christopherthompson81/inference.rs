@@ -289,3 +289,18 @@ Finding: 1081 of 1081 pass with `cuda` and 955 of 955 on the CPU, once the suppo
 clean. An expert layer whose gate and up have different types stopped the fused decode at an assertion; it now takes the
 indexed matvec, with a test. GPTQ's fallback kernels in `q_gemm.cu` also sum with `atomicAdd` and were left as they are.
 Not run: the whole suite, Vulkan, Metal.
+
+## Run 19 - 2026-12-24 16:48
+
+Question: do the `atomicAdd` sums of GPTQ's kernels (`q_gemm.cu`), left in Run 18, make identical requests differ?
+
+Command: read `gptq_cuda.rs` and the kernels, then `cargo nextest run -p inference-quant --features cuda -E
+'test(repeated_calls_give)'`: a 4096 to 1024 layer at 2, 4 and 8 bits, 1, 7 and 100 rows, 32 calls each on the 3090.
+
+Finding: every call gives the same bits, because no layer reaches those kernels. `gptq_linear` always repacks 4 and 8 bits
+to Marlin, whose thread blocks add their parts in turn (each waits for its slice's index on a lock); 2 and 3 bits are
+expanded to F16 for cuBLAS. `gemm_half_q_half_alt` needs 4 or 8 bits outside Marlin and `gemm_half_q_half_cuda_part`
+needs `use_exllama`, which every constructor sets to false.
+
+Implication: nothing to fix; the kernels stay as they are and the test stays as a guard. Were they ever called, the order
+is not their only fault: they add into an output that is allocated without being zeroed.
