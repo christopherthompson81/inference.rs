@@ -14,8 +14,8 @@ use super::{
 use crate::{
     BiasShard, Fp8Storage, Fp8WeightScaleLayout, QuantMethod, QuantMethodConfig,
     QuantizedWeightSource, Shard, ShardedSafeTensors, ShardedVarBuilder, TensorShapes,
-    UnquantLinear, bias_shard, block_pack_factor, blockwise_fp8_moe, fp8_w8a16_linear, shard_range,
-    slice_blocked_data,
+    UnquantLinear, bias_shard, block_pack_factor, blockwise_fp8::row_scaled_fp8_moe,
+    fp8_w8a16_linear, shard_range, slice_blocked_data,
 };
 
 // llama.cpp's routed expert stacks (`ffn_gate_exps.weight`, ...); the shared expert is `_shexp`
@@ -681,14 +681,7 @@ impl GgufWeightSource {
                 let scale = fp8.scale.flatten_all()?.to_device(device)?;
                 fp8_w8a16_linear(codes, scale, layout, bias, dtype)
             }
-            [experts, rows, cols] if bias.is_none() => {
-                let scale = fp8
-                    .scale
-                    .broadcast_as((experts, rows, 1))?
-                    .contiguous()?
-                    .to_device(device)?;
-                blockwise_fp8_moe(codes, scale, vec![1, cols], None, dtype)
-            }
+            [_, _, _] if bias.is_none() => row_scaled_fp8_moe(codes, &fp8.scale, dtype),
             _ => inference_tensor::bail!(
                 "GGUF F8_E4M3 `{key}` of shape {:?} cannot run as a linear",
                 codes.dims()
