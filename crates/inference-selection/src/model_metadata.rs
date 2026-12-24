@@ -1261,10 +1261,6 @@ impl SupportedArch for TranscriptionLoaderType {
 }
 
 impl SupportedArch for DiarizationLoaderType {
-    fn is_listed(&self) -> bool {
-        !matches!(self, Self::DiariZen)
-    }
-
     fn arch_metadata(&self) -> ArchMetadata {
         match self {
             Self::Nemotron3 => ArchMetadata {
@@ -1276,11 +1272,6 @@ impl SupportedArch for DiarizationLoaderType {
                 families: &["Streaming Sortformer v2 (`.nemo`)"],
                 modalities: &[Audio, Text],
                 examples: &[ex!("nvidia/diar_streaming_sortformer_4spk-v2.1")],
-            },
-            Self::DiariZen => ArchMetadata {
-                families: &["DiariZen (WavLM-Conformer + WeSpeaker + VBx)"],
-                modalities: &[Audio, Text],
-                examples: &[ex!("BUT-FIT/diarizen-wavlm-large-s80-md")],
             },
         }
     }

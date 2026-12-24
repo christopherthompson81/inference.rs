@@ -279,3 +279,12 @@ Command: `scripts/local_ci.sh --lint`, then `--tests --cuda` without `a_full_dev
 
 Lint is clean. 3990 tests pass on the CPU, 4247 on CUDA, 3 more on their own. No quantization or Vulkan code changed, so
 `--vulkan` was not run. The Gemma 4 audio correction is shared with Vulkan and was not measured there.
+
+## Run 12 - 2026-12-24 08:06
+
+Question: port DiariZen, or take the stand-in out?
+
+Decision: out. The Nemotron-3 and Sortformer diarizers cover the task, the published weights are non-commercial, and no
+request reached the code. `diarization/diarizen` and its loader type are gone; a port would start from Run 10's list.
+
+Command: `scripts/local_ci.sh --lint`. Clean.
