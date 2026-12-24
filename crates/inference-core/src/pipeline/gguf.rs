@@ -996,7 +996,8 @@ impl GGUFLoader {
         let dtype = options.dtype.try_into_dtype(&[options.device])?;
         let source = Arc::new(
             inference_quant::GgufWeightSource::new(archive.clone(), bindings, dtype)?
-                .with_multi_row_decode(options.multi_row_decode),
+                .with_multi_row_decode(options.multi_row_decode)
+                .with_device(options.device.clone()),
         );
         // a streamed run's second checkpoint of the same model (a quantization of this one), bound alike
         if let Some(twin) = std::env::var_os(STREAM_TWIN_ENV) {

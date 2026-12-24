@@ -138,6 +138,7 @@ impl GgufDType {
             40 => "NVFP4",
             41 => "Q1_0",
             42 => "Q2_0",
+            43 => "F8_E4M3",
             137 => "IQ2_K",
             138 => "IQ3_K",
             139 => "IQ4_K",
@@ -217,7 +218,7 @@ impl GgufDType {
 
     pub const fn block_size(self) -> Option<usize> {
         match self.sized_as() {
-            0 | 1 | 24..=28 | 30 => Some(1),
+            0 | 1 | 24..=28 | 30 | 43 => Some(1),
             2 | 3 | 6..=9 | 20 | 39 => Some(32),
             40 | 42 => Some(64),
             41 => Some(128),
@@ -250,7 +251,7 @@ impl GgufDType {
             21 => Some(110),
             22 => Some(82),
             23 => Some(136),
-            24 => Some(1),
+            24 | 43 => Some(1),
             25 | 30 => Some(2),
             26 => Some(4),
             27 | 28 => Some(8),

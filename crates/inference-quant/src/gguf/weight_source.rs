@@ -12,19 +12,22 @@ use super::{
     raw::{GgufRawMatMul, RawGgufTensor},
 };
 use crate::{
-    BiasShard, QuantMethod, QuantMethodConfig, QuantizedWeightSource, Shard, ShardedSafeTensors,
-    ShardedVarBuilder, TensorShapes, UnquantLinear, bias_shard, block_pack_factor, shard_range,
+    BiasShard, Fp8Storage, Fp8WeightScaleLayout, QuantMethod, QuantMethodConfig,
+    QuantizedWeightSource, Shard, ShardedSafeTensors, ShardedVarBuilder, TensorShapes,
+    UnquantLinear, bias_shard, block_pack_factor, blockwise_fp8_moe, fp8_w8a16_linear, shard_range,
     slice_blocked_data,
 };
 
 // llama.cpp's routed expert stacks (`ffn_gate_exps.weight`, ...); the shared expert is `_shexp`
 const EXPERT_TENSOR_SUFFIX: &str = "_exps.weight";
+// one E4M3 byte per element, scaled by the F32 tensor the file must store beside it
+const GGML_TYPE_F8_E4M3: u32 = 43;
 // the language model's token embedding and output head, by the end of their bound names
 const EMBEDDING_SUFFIX: &str = "embed_tokens.weight";
 const HEAD_SUFFIX: &str = "lm_head.weight";
 // No per-rank column count is a multiple of this, so tensor parallelism replicates row-scaled weights
 const ROW_SCALED_SHARD_ALIGNMENT: usize = usize::MAX;
-const DIRECT_GGUF_DTYPES: &str = "F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K through Q8_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, NVFP4, MXFP4, IQ1_KT through IQ4_KT, IQ2_K through IQ6_K, and the IQ*_KS / IQ4_KSS / IQ2_KL types";
+const DIRECT_GGUF_DTYPES: &str = "F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K through Q8_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, NVFP4, MXFP4, F8_E4M3, IQ1_KT through IQ4_KT, IQ2_K through IQ6_K, and the IQ*_KS / IQ4_KSS / IQ2_KL types";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GgufTensorBinding {
@@ -305,12 +308,32 @@ pub struct GgufWeightSource {
     output_dtypes: HashMap<String, DType>,
     dtype: DType,
     multi_row_decode: bool,
+    // where the weights are meant to go, for sizing them before they load
+    device: Device,
 }
 
 struct PackedBinding<'a> {
     dtype: GgufType,
     dims: Vec<usize>,
     data: std::borrow::Cow<'a, [u8]>,
+}
+
+/// F8_E4M3 codes on the host, with the F32 scale that broadcasts over them.
+struct Fp8Tensor {
+    codes: Tensor,
+    scale: Tensor,
+}
+
+// the expert kernel reads half-precision inputs on CUDA; elsewhere a stack would be dequantized each call
+fn fp8_stays_codes(dims: &[usize], dtype: DType, device: &Device) -> bool {
+    let native = |cols| Fp8Storage::for_device(device, cols) == Fp8Storage::Native;
+    match *dims {
+        [_, cols] => native(cols),
+        [_, _, cols] => {
+            native(cols) && device.is_cuda() && matches!(dtype, DType::BF16 | DType::F16)
+        }
+        _ => false,
+    }
 }
 
 impl std::fmt::Debug for GgufWeightSource {
@@ -366,6 +389,7 @@ impl GgufWeightSource {
             output_dtypes,
             dtype,
             multi_row_decode: false,
+            device: Device::Cpu,
         })
     }
 
@@ -373,6 +397,12 @@ impl GgufWeightSource {
     /// which suits speculative verification but costs single-row decode some speed.
     pub fn with_multi_row_decode(mut self, multi_row_decode: bool) -> Self {
         self.multi_row_decode = multi_row_decode;
+        self
+    }
+
+    /// The device the sizes this source reports are for: some types load as stored on one and dense on another.
+    pub fn with_device(mut self, device: Device) -> Self {
+        self.device = device;
         self
     }
 
@@ -472,6 +502,13 @@ impl GgufWeightSource {
                 let bytes = self.archive.tensor_data(name)?.into_bytes();
                 Tensor::from_raw_buffer(&bytes, DType::I32, info.shape(), device)
             }
+            GgufTensorBinding::Tensor(name) if self.is_fp8(name)? => {
+                let fp8 = self.fp8_tensor(name)?;
+                fp8.codes
+                    .to_dtype(DType::F32)?
+                    .broadcast_mul(&fp8.scale)?
+                    .to_device(device)
+            }
             GgufTensorBinding::Tensor(name)
                 if self
                     .archive
@@ -569,6 +606,93 @@ impl GgufWeightSource {
             GgufTensorBinding::Cast { input, dtype } => {
                 self.materialize_binding(input, device)?.to_dtype(*dtype)
             }
+        }
+    }
+
+    fn is_fp8(&self, name: &str) -> Result<bool> {
+        Ok(self.archive.tensor_info(name)?.dtype().raw() == GGML_TYPE_F8_E4M3)
+    }
+
+    /// Whether a tensor's values are loaded at the model's dtype on `device`, rather than as the file stores them.
+    fn loads_dense(&self, name: &str, dtype: DType, device: &Device) -> Result<bool> {
+        let info = self.archive.tensor_info(name)?;
+        Ok(match info.dtype().raw() {
+            0 | 1 | 30 => true,
+            GGML_TYPE_F8_E4M3 => !fp8_stays_codes(info.shape(), dtype, device),
+            _ => false,
+        })
+    }
+
+    fn fp8_tensor(&self, name: &str) -> Result<Fp8Tensor> {
+        let info = self.archive.tensor_info(name)?;
+        let dims = at_least_rank(info.shape().to_vec(), 2);
+        let scale_name = format!("{}.scale", name.strip_suffix(".weight").unwrap_or(name));
+        if self.archive.tensor_info(&scale_name).is_err() {
+            inference_tensor::bail!("GGUF F8_E4M3 tensor `{name}` has no `{scale_name}`");
+        }
+        let scale = self
+            .materialize_binding(&GgufTensorBinding::Tensor(scale_name.clone()), &Device::Cpu)?
+            .to_dtype(DType::F32)?;
+        // one a tensor, one an output row, one a stacked expert, or one a row of each expert
+        let scale_dims = match (scale.dims(), &dims[..]) {
+            (one, _) if one.iter().product::<usize>() == 1 => vec![1; dims.len()],
+            ([n], [rows, _]) if n == rows => vec![*n, 1],
+            ([n], [experts, _, _]) if n == experts => vec![*n, 1, 1],
+            ([e, n], [experts, rows, _]) if e == experts && n == rows => vec![*e, *n, 1],
+            (shape, _) => inference_tensor::bail!(
+                "GGUF tensor `{scale_name}` of shape {shape:?} does not scale a weight of shape {dims:?}"
+            ),
+        };
+        Ok(Fp8Tensor {
+            codes: Tensor::from_raw_buffer(
+                self.archive.tensor_data(name)?.bytes(),
+                DType::F8E4M3,
+                &dims,
+                &Device::Cpu,
+            )?,
+            scale: scale.reshape(scale_dims)?,
+        })
+    }
+
+    fn load_fp8_linear(
+        &self,
+        key: &str,
+        source_name: &str,
+        dtype: DType,
+        device: &Device,
+        shard: Shard,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        let mut fp8 = self.fp8_tensor(source_name)?;
+        let range = shard_range(shard, fp8.codes.dims())?;
+        if let Some((dim, start, len)) = range {
+            fp8.codes = fp8.codes.narrow(dim, start, len)?.contiguous()?;
+            if fp8.scale.dim(dim)? > 1 {
+                fp8.scale = fp8.scale.narrow(dim, start, len)?.contiguous()?;
+            }
+        }
+        let codes = fp8.codes.to_device(device)?;
+        let bias = self.load_bias(key, device, range, codes.rank())?;
+        match *codes.dims() {
+            [_, _] => {
+                let layout = match fp8.scale.elem_count() {
+                    1 => Fp8WeightScaleLayout::Tensor,
+                    _ => Fp8WeightScaleLayout::Channel,
+                };
+                let scale = fp8.scale.flatten_all()?.to_device(device)?;
+                fp8_w8a16_linear(codes, scale, layout, bias, dtype)
+            }
+            [experts, rows, cols] if bias.is_none() => {
+                let scale = fp8
+                    .scale
+                    .broadcast_as((experts, rows, 1))?
+                    .contiguous()?
+                    .to_device(device)?;
+                blockwise_fp8_moe(codes, scale, vec![1, cols], None, dtype)
+            }
+            _ => inference_tensor::bail!(
+                "GGUF F8_E4M3 `{key}` of shape {:?} cannot run as a linear",
+                codes.dims()
+            ),
         }
     }
 
@@ -731,7 +855,7 @@ impl GgufWeightSource {
         match binding {
             GgufTensorBinding::Tensor(name) => {
                 let info = self.archive.tensor_info(name)?;
-                if matches!(info.dtype().raw(), 0 | 1 | 30) {
+                if matches!(info.dtype().raw(), 0 | 1 | 30 | GGML_TYPE_F8_E4M3) {
                     return Ok(None);
                 }
                 let dtype = quant_type(info.dtype(), name)?;
@@ -783,7 +907,7 @@ impl GgufWeightSource {
         match binding {
             GgufTensorBinding::Tensor(name) => {
                 let info = self.archive.tensor_info(name)?;
-                if matches!(info.dtype().raw(), 0 | 1 | 30) {
+                if matches!(info.dtype().raw(), 0 | 1 | 30 | GGML_TYPE_F8_E4M3) {
                     Ok(None)
                 } else {
                     Ok(info.dtype().gguf_type())
@@ -851,7 +975,7 @@ impl GgufWeightSource {
         let resident_bytes = match binding.direct_tensor() {
             Some(source_name) => {
                 let info = self.archive.tensor_info(source_name)?;
-                if matches!(info.dtype().raw(), 0 | 1 | 30) {
+                if self.loads_dense(source_name, dtype, &self.device)? {
                     logical_elements
                         .checked_mul(dtype.size_in_bytes())
                         .ok_or_else(|| Error::msg("GGUF dense resident byte estimate overflow"))?
@@ -902,16 +1026,17 @@ impl QuantizedWeightSource for GgufWeightSource {
         let Some(binding) = self.bindings.get(&weight_name) else {
             return Ok(None);
         };
+        let dtype = *self
+            .output_dtypes
+            .get(&weight_name)
+            .expect("every GGUF binding has an output dtype");
         match binding.direct_tensor() {
-            Some(source_name)
-                if matches!(
-                    self.archive.tensor_info(source_name)?.dtype().raw(),
-                    0 | 1 | 30
-                ) =>
-            {
-                self.load_dense_linear(key, binding, device, shard)
-                    .map(Some)
-            }
+            Some(source_name) if self.loads_dense(source_name, dtype, device)? => self
+                .load_dense_linear(key, binding, device, shard)
+                .map(Some),
+            Some(source_name) if self.is_fp8(source_name)? => self
+                .load_fp8_linear(key, source_name, dtype, device, shard)
+                .map(Some),
             Some(source_name) => self
                 .load_direct_linear(key, source_name, device, shard)
                 .map(Some),
@@ -1001,9 +1126,7 @@ impl QuantizedWeightSource for GgufWeightSource {
                 layers.resize(layer + 1, 0);
             }
             let stays_packed = match binding.direct_tensor() {
-                Some(source) => {
-                    !matches!(self.archive.tensor_info(source)?.dtype().raw(), 0 | 1 | 30)
-                }
+                Some(source) => !self.loads_dense(source, dtype, &self.device)?,
                 None => self.structural_quant_dtype(binding)?.is_some(),
             };
             let resident = if stays_packed {
@@ -1493,7 +1616,8 @@ fn validate_binding_storage(
     match binding {
         GgufTensorBinding::Tensor(name) => {
             let dtype = archive.tensor_info(name)?.dtype();
-            if dtype.raw() != GGML_TYPE_I32 && dtype.gguf_type().is_none() {
+            let own_path = matches!(dtype.raw(), GGML_TYPE_I32 | GGML_TYPE_F8_E4M3);
+            if !own_path && dtype.gguf_type().is_none() {
                 inference_tensor::bail!(
                     "GGUF tensor `{name}` uses dtype {} ({}) for native binding `{native_name}`; \
                      direct GGUF loading currently supports {DIRECT_GGUF_DTYPES}",

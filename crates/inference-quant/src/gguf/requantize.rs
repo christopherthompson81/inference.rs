@@ -63,6 +63,8 @@ const DIRECT_MIN_BYTES: usize = 32 << 20;
 const GGUF_ALIGNMENT: u64 = 32;
 const GENERAL_ARCHITECTURE: &str = "general.architecture";
 const GENERAL_TYPE: &str = "general.type";
+const TOKEN_EMBEDDING: &str = "token_embd.weight";
+const F8E4M3_MAX: f32 = 448.0;
 
 // the formats `QTensor` encodes, each matching llama.cpp's encoder byte for byte
 const CANDLE_WRITABLE: [GgmlDType; 13] = [
@@ -81,7 +83,7 @@ const CANDLE_WRITABLE: [GgmlDType; 13] = [
     GgmlDType::Q6K,
 ];
 
-/// The types this module writes.
+/// The types this module writes whose blocks hold all of a tensor; `f8_e4m3` is the one that takes a second.
 pub fn writable_types() -> impl Iterator<Item = GgufType> {
     let raw = GgufType::RAW_BLOCKS
         .into_iter()
@@ -91,10 +93,11 @@ pub fn writable_types() -> impl Iterator<Item = GgufType> {
 
 /// A tensor type by its llama.cpp name (`q4_k`, `iq4_ks`), if this module writes it.
 pub fn writable_type(name: &str) -> Result<GgufType> {
-    writable_types()
+    let types = || writable_types().chain([GgufType::F8E4M3]);
+    types()
         .find(|ty| GgufDType::new(ty.id()).name().eq_ignore_ascii_case(name))
         .ok_or_else(|| {
-            let known = writable_types()
+            let known = types()
                 .map(|ty| GgufDType::new(ty.id()).name().to_ascii_lowercase())
                 .collect::<Vec<_>>();
             inference_tensor::Error::Msg(format!("`{name}` is not one of {known:?}"))
@@ -153,6 +156,29 @@ fn quantize_slice(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(chunks.concat())
+}
+
+/// Rows of `cols` floats as E4M3 bytes and the F32 each row's are multiplied by.
+fn quantize_fp8_rows(cols: usize, values: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let mut codes = vec![0u8; values.len()];
+    let scales = values
+        .par_chunks(cols)
+        .zip(codes.par_chunks_mut(cols))
+        .map(|(row, codes)| {
+            let largest = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let scale = if largest > 0.0 {
+                largest / F8E4M3_MAX
+            } else {
+                1.0
+            };
+            for (code, value) in codes.iter_mut().zip(row) {
+                let value = (value / scale).clamp(-F8E4M3_MAX, F8E4M3_MAX);
+                *code = float8::F8E4M3::from_f32(value).to_bits();
+            }
+            scale
+        })
+        .collect();
+    (codes, scales)
 }
 
 /// Where `quantize gguf --hessians` finds a tensor's input Hessian (`X^T X / n`, `[cols, cols]` f32 row-major).
@@ -280,8 +306,10 @@ struct Planned<'a> {
     input_bytes: usize,
     target: Option<GgufType>,
     size: usize,
-    // the checkpoint's NVFP4 blocks in place of the source's, its scales the entry after it
+    // the checkpoint's NVFP4 blocks in place of the source's
     from_nvfp4: bool,
+    // the `<weight>.scale` entry after it: one an expert of an NVFP4 stack, one a row of an FP8 matrix or expert
+    scale_dims: Option<Vec<usize>>,
     // quantized from the checkpoint's values (F32 in memory) in place of the source's
     from_values: bool,
 }
@@ -340,8 +368,17 @@ fn plan_tensor<'a>(name: &'a str, header: &Header, plan: &RequantizePlan) -> Res
         }
         None => source_bytes,
     };
+    let scale_dims = match target {
+        _ if from_nvfp4 => Some(vec![dims[0]]),
+        Some(GgufType::F8E4M3) if name == TOKEN_EMBEDDING => {
+            inference_tensor::bail!("{name}: llama.cpp reads F8_E4M3 in matmuls only")
+        }
+        Some(GgufType::F8E4M3) => Some(dims[..dims.len() - 1].to_vec()),
+        _ => None,
+    };
     Ok(Planned {
         name,
+        scale_dims,
         dims,
         source_type,
         source_bytes,
@@ -353,7 +390,6 @@ fn plan_tensor<'a>(name: &'a str, header: &Header, plan: &RequantizePlan) -> Res
     })
 }
 
-// the `<weight>.scale` entry an NVFP4 source's stack carries
 // a stack's values from the checkpoint: an NVFP4 one's blocks dequantized, each expert times its scale
 fn checkpoint_values(source: &dyn CheckpointSource, name: &str, cols: usize) -> Result<Vec<f32>> {
     if !source.holds_nvfp4(name) {
@@ -366,6 +402,17 @@ fn checkpoint_values(source: &dyn CheckpointSource, name: &str, cols: usize) -> 
         expert.iter_mut().for_each(|v| *v *= scale);
     }
     Ok(values)
+}
+
+// a `<weight>.scale` tensor's bytes, padded, and how many they are
+fn write_scales(writer: &mut impl Write, scales: &[f32]) -> Result<usize> {
+    let bytes = scales
+        .iter()
+        .flat_map(|s| s.to_le_bytes())
+        .collect::<Vec<_>>();
+    writer.write_all(&bytes)?;
+    write_tensor_padding(writer, bytes.len())?;
+    Ok(bytes.len())
 }
 
 fn scale_name(weight: &str) -> String {
@@ -1038,11 +1085,9 @@ pub fn requantize_source(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut writer = WriterThread::new(File::create(dst)?);
-    // an NVFP4 source's stack is followed by its experts' scales
     let scales = tensors
         .iter()
-        .filter(|t| t.from_nvfp4)
-        .map(|t| (scale_name(t.name), vec![t.dims[0]]))
+        .filter_map(|t| Some((scale_name(t.name), t.scale_dims.clone()?)))
         .collect::<Vec<_>>();
     let mut scale_entries = scales.iter();
     let mut entries = Vec::with_capacity(tensors.len() + scales.len());
@@ -1053,13 +1098,13 @@ pub fn requantize_source(
             ggml_dtype: t.target.map_or(t.source_type, |ty| ty.id()),
             size_in_bytes: t.size,
         });
-        if t.from_nvfp4 {
-            let (name, dims) = scale_entries.next().expect("one a stack");
+        if t.scale_dims.is_some() {
+            let (name, dims) = scale_entries.next().expect("one a scaled tensor");
             entries.push(TensorEntry {
                 name,
                 dims,
                 ggml_dtype: GGML_F32,
-                size_in_bytes: dims[0] * std::mem::size_of::<f32>(),
+                size_in_bytes: dims.iter().product::<usize>() * std::mem::size_of::<f32>(),
             });
         }
     }
@@ -1133,14 +1178,14 @@ pub fn requantize_source(
             let cols = *t.dims.last().unwrap_or(&1);
             let rows = t.dims.iter().product::<usize>() / cols.max(1);
             let source_row = t.source_bytes / rows.max(1);
-            // an NVFP4 source's stack is written as stored, which no imatrix weighs
+            // no imatrix weighs an NVFP4 source's stack, written as stored, nor FP8's rounding
             let imatrix = t
                 .target
-                .filter(|_| !t.from_nvfp4)
+                .filter(|_| t.scale_dims.is_none())
                 .and(plan.imatrix.as_ref())
                 .and_then(|m| m.get(t.name));
             if t.target.is_some() {
-                if plan.imatrix.is_some() && imatrix.is_none() && !t.from_nvfp4 {
+                if plan.imatrix.is_some() && imatrix.is_none() && t.scale_dims.is_none() {
                     summary.without_imatrix.push(t.name.to_string());
                 }
                 summary.quantized += 1;
@@ -1169,20 +1214,14 @@ pub fn requantize_source(
                 }
                 writer.write_all(&blocks)?;
                 write_tensor_padding(&mut writer, t.size)?;
-                let scale_bytes = scales
-                    .iter()
-                    .flat_map(|s| s.to_le_bytes())
-                    .collect::<Vec<_>>();
-                writer.write_all(&scale_bytes)?;
-                write_tensor_padding(&mut writer, scale_bytes.len())?;
                 summary.bytes_in += t.input_bytes as u64;
-                summary.bytes_out += (t.size + scale_bytes.len()) as u64;
+                summary.bytes_out += (t.size + write_scales(&mut writer, &scales)?) as u64;
                 let entry = by_type.entry(GgufType::Nvfp4.id()).or_default();
                 entry.0 += 1;
                 entry.1 += t.size as u64;
                 continue;
             }
-            let reused = t.target.and_then(|ty| {
+            let reused = t.target.filter(|_| t.scale_dims.is_none()).and_then(|ty| {
                 reuse.iter_mut().find(|(_, h)| {
                     h.tensor_infos.get(t.name).is_some_and(|info| {
                         info.ggml_dtype == ty.id() && info.shape.dims() == t.dims.as_slice()
@@ -1258,6 +1297,7 @@ pub fn requantize_source(
                 (false, None) => (SLICE_BYTES / source_row.max(1)).clamp(1, rows.max(1)),
             };
             let mut written = 0usize;
+            let mut row_scales = Vec::new();
             let mut bytes = Vec::new();
             let mut values = match t.from_values {
                 true => {
@@ -1327,6 +1367,14 @@ pub fn requantize_source(
                     None,
                 );
                 let out = match gpu {
+                    _ if ty == GgufType::F8E4M3 => {
+                        let values = to_f32(t.source_type, &bytes);
+                        values.map(|values| {
+                            let (codes, scales) = quantize_fp8_rows(cols, &values);
+                            row_scales.extend(scales);
+                            codes
+                        })
+                    }
                     Some(dev) => {
                         let (w, per) = match expert_rows {
                             Some(e) => (
@@ -1356,6 +1404,9 @@ pub fn requantize_source(
                 inference_tensor::bail!("{}: wrote {written} bytes, planned {}", t.name, t.size);
             }
             write_tensor_padding(&mut writer, t.size)?;
+            if t.scale_dims.is_some() {
+                summary.bytes_out += write_scales(&mut writer, &row_scales)? as u64;
+            }
             summary.bytes_in += t.input_bytes as u64;
             summary.bytes_out += t.size as u64;
             let entry = by_type
@@ -1516,6 +1567,7 @@ pub fn save_legacy_imatrix(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inference_tensor::DType;
     use inference_tensor::quantized::gguf_file::Value;
 
     // direct reads at unaligned offsets, across pieces and readers, up to the file's end
@@ -1782,6 +1834,170 @@ mod tests {
         save_legacy_imatrix(&imatrix, "synthetic", &dat)?;
         assert_eq!(load_imatrix(&dat)?, imatrix);
         Ok(())
+    }
+
+    // the largest difference of `layer`'s weight or `out` from the exact values, over the largest value
+    fn worst(a: &Tensor, b: &Tensor) -> Result<f32> {
+        let read = |t: &Tensor| {
+            t.to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()
+        };
+        let (a, b) = (read(a)?, read(b)?);
+        assert_eq!(a.len(), b.len());
+        let largest = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        Ok(a.iter()
+            .zip(&b)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()))
+            / largest)
+    }
+
+    fn check_written_fp8(device: &Device, dtype: DType) -> Result<()> {
+        // half of the step between E4M3's largest values
+        const ROUNDING: f32 = 16.5 / F8E4M3_MAX;
+        // of bf16 in and out
+        const KERNEL_TOL: f32 = 2e-2;
+        const EXPERTS: usize = 3;
+        const ROWS: usize = 4;
+        const COLS: usize = 64;
+        let dir = tempfile::tempdir()?;
+        let (src, dst) = (dir.path().join("src.gguf"), dir.path().join("dst.gguf"));
+        // each row on its own scale, so a scale read for another row shows
+        let values = (0..EXPERTS * ROWS * COLS)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 64.0 * (1 + i / COLS) as f32)
+            .collect::<Vec<_>>();
+        let stack = Tensor::from_slice(&values, (EXPERTS, ROWS, COLS), &Device::Cpu)?;
+        let matrix = stack.reshape((EXPERTS * ROWS, COLS))?;
+        let norm = Tensor::ones(COLS, DType::F32, &Device::Cpu)?;
+        let names = [
+            "blk.0.attn_q.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.attn_norm.weight",
+        ];
+        let tensors = [&matrix, &stack, &norm]
+            .map(|t| QTensor::quantize(t, GgmlDType::F32))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let arch = Value::String("tiny".into());
+        gguf_file::write(
+            &mut File::create(&src)?,
+            &[("general.architecture", &arch)],
+            &names.into_iter().zip(&tensors).collect::<Vec<_>>(),
+        )?;
+        let plan = RequantizePlan {
+            rules: vec![(Regex::new(r".*").unwrap(), writable_type("f8_e4m3")?)],
+            imatrix: None,
+            quantizer: Quantizer::LlamaCpp,
+            reuse: Vec::new(),
+            only: None,
+            gpu: None,
+            hessians: None,
+            hessian_weights_only: false,
+            gptq_damp: 0.0,
+            report_hessians: None,
+            checkpoint: None,
+        };
+        assert_eq!(
+            requantize_gguf(&src, &dst, &plan, |_, _, _| {})?.quantized,
+            2
+        );
+
+        let archive = std::sync::Arc::new(super::super::archive::GgufArchive::open_file(&dst)?);
+        assert_eq!(
+            archive.tensors()["blk.0.ffn_up_exps.scale"].shape(),
+            [EXPERTS, ROWS]
+        );
+        let bindings = super::super::GgufBindingMap::new()
+            .with_binding(
+                "q.weight",
+                super::super::GgufTensorBinding::tensor(names[0]),
+            )
+            .with_binding(
+                "up.weight",
+                super::super::GgufTensorBinding::tensor(names[1]),
+            )
+            .with_binding(
+                "half.weight",
+                super::super::GgufTensorBinding::tensor(names[0]).slice(0, ROWS, 2 * ROWS),
+            );
+        let source = super::super::GgufWeightSource::new(archive, &bindings, dtype)?
+            .with_device(device.clone());
+        let exact = source.materialize_tensor("half.weight", device)?;
+        assert!(worst(&exact, &matrix.narrow(0, ROWS, 2 * ROWS)?)? < ROUNDING);
+
+        let load = |key: &str, shard| {
+            crate::QuantizedWeightSource::load_linear(&source, key, device, shard)
+                .map(|layer| layer.expect("bound"))
+        };
+        let xs = Tensor::from_slice(
+            &(0..EXPERTS * COLS)
+                .map(|i| ((i * 53 % 89) as f32 - 44.0) / 32.0)
+                .collect::<Vec<_>>(),
+            (EXPERTS, COLS),
+            &Device::Cpu,
+        )?;
+        let on_device = xs.to_dtype(dtype)?.to_device(device)?;
+        let layer = load("q", crate::Shard::default())?;
+        assert!(worst(&layer.dequantize_w()?, &matrix)? < ROUNDING);
+        let whole = xs.matmul(
+            &layer
+                .dequantize_w()?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .t()?,
+        )?;
+        assert!(worst(&layer.forward(&on_device)?, &whole)? < KERNEL_TOL);
+        let last = crate::Shard::Simple {
+            dim: 0,
+            rank: 1,
+            world_size: 2,
+        };
+        let half = EXPERTS * ROWS / 2;
+        assert!(
+            worst(
+                &load("q", last)?.forward(&on_device)?,
+                &whole.narrow(1, half, half)?
+            )? < KERNEL_TOL
+        );
+
+        let layer = load("up", crate::Shard::default())?;
+        assert!(worst(&layer.dequantize_w()?, &stack)? < ROUNDING);
+        // a token an expert, in another order
+        let order = [2u32, 0, 1];
+        let routed = layer.gather_forward(
+            &on_device.reshape((EXPERTS, 1, COLS))?,
+            &Tensor::from_slice(&order, (EXPERTS, 1), device)?,
+        )?;
+        let experts = order
+            .iter()
+            .enumerate()
+            .map(|(token, &e)| whole.get(token)?.narrow(0, e as usize * ROWS, ROWS))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(worst(&routed, &Tensor::stack(&experts, 0)?)? < KERNEL_TOL);
+        // the bytes a device map counts are the ones loaded
+        let sizes = crate::QuantizedWeightSource::layer_resident_bytes(&source, dtype)?;
+        let elements = values.len();
+        let stored = |native: bool| elements * if native { 1 } else { dtype.size_in_bytes() };
+        let half = elements * 2 / EXPERTS * dtype.size_in_bytes();
+        let (matrix, stack) = (!device.is_cpu(), device.is_cuda() && dtype == DType::BF16);
+        assert_eq!(sizes, Some(vec![stored(matrix) + stored(stack) + half]));
+        Ok(())
+    }
+
+    #[test]
+    fn written_fp8_reads_back_with_its_scales() -> Result<()> {
+        check_written_fp8(&Device::Cpu, DType::F32)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn written_fp8_stays_e4m3_on_cuda() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        check_written_fp8(&device, DType::BF16)?;
+        check_written_fp8(&device, DType::F32)
     }
 
     // an NVFP4 source's fixed blocks and scales for one expert stack

@@ -278,6 +278,10 @@ row's length must be a whole number of the type's blocks (256 values for the K a
 `iq4_ks` formats, 32 for the others); a rule that breaks this is refused before anything is
 written.
 
+`f8_e4m3` writes llama.cpp's FP8 instead: one E4M3 byte per weight and a `<weight>.scale` tensor with a
+factor for each output row (of each expert). It uses no imatrix, and llama.cpp takes it for weight
+matrices and expert stacks only, so a rule that gives it to `token_embd.weight` is refused.
+
 `--quantizer` picks whose search writes the bytes. The default, `ik-llama`, is ik_llama.cpp's: it
 tries more scales per block and then moves single values a step while the fit improves (and for
 `iq2_xs` and `iq1_m` searches the splits of a block's sorted values exhaustively), and matches
