@@ -368,6 +368,7 @@ class NormalLoaderType(str, Enum):
     BAILING_MOE = "bailing_moe"
     BAILING_MOE_V2 = "bailing_moe_v2"
     SARVAM_MOE = "sarvam_moe"
+    SARVAM_MLA = "sarvam_mla"
     STEP3P5 = "step3p5"
     MIMO_V2 = "mimo_v2"
     INTERNLM2 = "internlm2"

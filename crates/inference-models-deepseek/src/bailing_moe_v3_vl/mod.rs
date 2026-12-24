@@ -201,7 +201,10 @@ impl MultimodalModel for BailingMoeV3VlModel {
             embeds = place_token_features(&embeds, input_ids, image.token, &features, MODEL)?;
         }
         let tables = match positions {
-            Some(planes) => self.rope.prompt(&planes, embeds.dtype())?,
+            Some(planes) => {
+                let planes = planes.for_input(input_ids)?.flatten_from(1)?;
+                self.rope.prompt(&planes, embeds.dtype())?
+            }
             None => {
                 let count = match text_decode_position_ids_from_context(input_ids, ctx)? {
                     Some(count) => Some(count),
