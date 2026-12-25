@@ -10,6 +10,11 @@ use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
 use crate::model_matrix::{Build, architectures};
+#[cfg(feature = "vulkan")]
+use crate::tiny_models::{
+    Fault, Load, Medium, TinyModel, Tolerances, VULKAN, assert_no_new_faults, differing,
+    media_answer, tolerance, vulkan_at_once,
+};
 use crate::{local_attention_tiny, published_tiny};
 
 const TOP: usize = 8;
@@ -18,7 +23,7 @@ pub(crate) const TOLERANCE: f64 = if cfg!(feature = "cuda") { 5e-2 } else { 1e-2
 // the FP8 kernels read and write bf16 on CUDA
 const FP8_CUDA_TOLERANCE: f64 = 1.5e-1;
 // past the tiny models' windows and the blocks a prefix is kept in
-const PROMPT_LEN: usize = 75;
+pub(crate) const PROMPT_LEN: usize = 75;
 const TURN: usize = 20;
 const TEXT: &str = "Describe what the picture shows from left to right, then from top to bottom. ";
 const TEXT_REPEATS: usize = 12;
@@ -27,6 +32,33 @@ const KEPT_PREFIXES: usize = 16;
 const AT_ONCE: usize = 4;
 // recurrent state alone, which only paged attention keeps, in prompts longer than these
 const KEEPS_NOTHING: [&str; 4] = ["rwkv7", "rwkv6", "arwkv", "qrwkv6"];
+#[cfg(feature = "vulkan")]
+const VULKAN_TOLERANCE: f32 = 1e-3;
+// a tail reads the kept keys and values from the f16 cache: these models move as far on the CPU between an f16 and an
+// f32 one
+#[cfg(feature = "vulkan")]
+const VULKAN_TOLERANCES: Tolerances = &[
+    (5e-3, &["deepseek_v32", "glm_moe_dsa", "glm_moe_dsa_fp8"]),
+    (1e-1, &["dots3"]),
+];
+// its loader takes no prefix cache
+#[cfg(feature = "vulkan")]
+const KEEPS_NO_PREFIX: &str = "llama4";
+#[cfg(feature = "vulkan")]
+const VULKAN_GAPS: &[(&str, &str)] = &[];
+#[cfg(feature = "vulkan")]
+const MEDIA_STEPS: usize = 3;
+// their configs end at 64 tokens
+#[cfg(feature = "vulkan")]
+const SHORT_CONTEXTS: [&str; 4] = [
+    "deepseek_v32",
+    "glm5_next",
+    "glm_moe_dsa",
+    "glm_moe_dsa_fp8",
+];
+// still past a block of 32
+#[cfg(feature = "vulkan")]
+const SHORT_PROMPT_LEN: usize = 40;
 
 struct Scored {
     // the most likely tokens' log probabilities, in order
@@ -56,22 +88,33 @@ async fn text_tokens(model: &Model) -> anyhow::Result<Vec<u32>> {
     )?)
 }
 
-/// What `keeping` scores otherwise than `plain`, which keeps no prefix, or fails to keep where it `keeps` any end.
+/// What of a prompt is kept: all up to its end, whole blocks, or what is not checked.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Keeps {
+    Ends,
+    #[cfg(feature = "vulkan")]
+    Blocks,
+    Unchecked,
+}
+
+/// What `keeping` scores otherwise than `plain`, which keeps no prefix, or fails to keep of what it `keeps`, in prompts
+/// that go on from one of `len` tokens.
 pub(crate) async fn faults(
     plain: &Model,
     keeping: &Model,
-    keeps: bool,
+    keeps: Keeps,
+    len: usize,
     tolerance: f64,
 ) -> anyhow::Result<Vec<String>> {
     let text = text_tokens(plain).await?;
-    let (longer, longest) = (PROMPT_LEN + 1, PROMPT_LEN + 1 + TURN);
+    let (longer, longest) = (len + 1, len + 1 + TURN);
     anyhow::ensure!(text.len() > longest, "a text of {} tokens", text.len());
-    let mut other = text[..PROMPT_LEN - 1].to_vec();
+    let mut other = text[..len - 1].to_vec();
     other.extend(text[..TURN].iter().rev());
     // recurrent state and full windows are kept at a prompt's end alone, which the third one goes on from
     let prompts = [
-        ("a first prompt", &text[..PROMPT_LEN], 0),
-        ("one token more", &text[..longer], PROMPT_LEN),
+        ("a first prompt", &text[..len], 0),
+        ("one token more", &text[..longer], len),
         ("a turn more", &text[..longest], longer),
         ("the same again", &text[..longest], 0),
         ("another end", &other[..], 0),
@@ -94,8 +137,13 @@ pub(crate) async fn faults(
                 reply.cached, reply.top, expected.top
             ));
         }
-        // paged attention keeps whole blocks, and no recurrent state for prompts this short
-        if keeps && reply.cached < shared as u64 {
+        let least = match keeps {
+            Keeps::Ends => shared,
+            #[cfg(feature = "vulkan")]
+            Keeps::Blocks => shared.min(1),
+            Keeps::Unchecked => 0,
+        };
+        if reply.cached < least as u64 {
             faults.push(format!("{what}: {} kept", reply.cached));
         }
     }
@@ -181,10 +229,11 @@ async fn text_faults(
     } else {
         TOLERANCE
     };
-    for paged in [false, true] {
+    // paged attention keeps whole blocks, and no recurrent state for prompts this short
+    for (paged, keeps) in [(false, Keeps::Ends), (true, Keeps::Unchecked)] {
         let plain = load(dir.path(), multimodal, None, paged).await?;
         let keeping = load(dir.path(), multimodal, Some(KEPT_PREFIXES), paged).await?;
-        let faults = faults(&plain, &keeping, !paged, tolerance).await?;
+        let faults = faults(&plain, &keeping, keeps, PROMPT_LEN, tolerance).await?;
         found.extend(
             faults
                 .iter()
@@ -221,4 +270,68 @@ async fn a_kept_prefix_changes_no_text_models_scores() -> anyhow::Result<()> {
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
     Ok(())
+}
+
+// a picture or a clip asked about again is kept whole
+#[cfg(feature = "vulkan")]
+async fn media_faults(
+    plain: &Model,
+    keeping: &Model,
+    medium: Medium,
+    tolerance: f32,
+) -> Vec<String> {
+    if !medium.is_read() {
+        return Vec::new();
+    }
+    let expected = media_answer(plain, medium, MEDIA_STEPS).await;
+    let mut faults = Vec::new();
+    for what in ["media", "the same media"] {
+        let answer = media_answer(keeping, medium, MEDIA_STEPS).await;
+        faults.extend(
+            differing(&expected, &answer, tolerance).map(|fault| format!("{what}: {fault}")),
+        );
+    }
+    faults
+}
+
+#[cfg(feature = "vulkan")]
+async fn vulkan_faults(model: TinyModel) -> Vec<Fault> {
+    let how = Load::paged(Some(VULKAN));
+    let found = async {
+        let dir = (model.build)()?;
+        let plain = model.load(&dir, how.clone()).await?;
+        let keeping = Load {
+            kept_prefixes: Some(KEPT_PREFIXES),
+            ..how
+        };
+        let keeping = model.load(&dir, keeping).await?;
+        let tolerance = tolerance(VULKAN_TOLERANCES, &model.name, VULKAN_TOLERANCE);
+        let keeps = if model.name == KEEPS_NO_PREFIX {
+            Keeps::Unchecked
+        } else {
+            Keeps::Blocks
+        };
+        let len = if SHORT_CONTEXTS.contains(&model.name.as_str()) {
+            SHORT_PROMPT_LEN
+        } else {
+            PROMPT_LEN
+        };
+        let mut found = faults(&plain, &keeping, keeps, len, f64::from(tolerance)).await?;
+        found.extend(media_faults(&plain, &keeping, model.medium, tolerance).await);
+        anyhow::Ok(found)
+    };
+    let found = found.await.unwrap_or_else(|e| vec![format!("{e:#}")]);
+    found
+        .into_iter()
+        .map(|what| (model.name.clone(), what))
+        .collect()
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_prefix_changes_no_scores_on_vulkan() -> anyhow::Result<()> {
+    let Some(at_once) = vulkan_at_once() else {
+        return Ok(());
+    };
+    assert_no_new_faults(at_once, VULKAN_GAPS, vulkan_faults).await
 }

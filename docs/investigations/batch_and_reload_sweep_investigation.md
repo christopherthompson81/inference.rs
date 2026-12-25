@@ -119,3 +119,160 @@ Finding: rounding. `mimo_v2`, the same architecture in F32, stays within 1.4e-6 
 of a value. The seven other FP8 models stay under 7e-4, but for `glm_moe_dsa_fp8` (3.2e-2, its limit is 5e-2).
 
 Implication: `mimo_v2_fp8` gets a CUDA limit of 5e-3.
+
+## Run 10 - 2026-12-25 10:28
+
+`cargo nextest run -p inference --test integration --features vulkan -E 'test(/_on_vulkan$/) & ...'`: three sweeps on
+the 3090 through Vulkan, paged, four models at once: batches (also against the CPU's F32 scores), a kept prefix, and
+prompts read in chunks of 8 and 13 tokens against whole. Which models does Vulkan answer otherwise?
+
+| sweep | wall | faults |
+|---|---|---|
+| batches | 20.0 s | 253 |
+| chunks | 29.7 s | 1220 |
+| kept prefix | 7.8 s | 200 |
+
+No model is refused at load. Requests fail or are wrong by whole tokens, in 54 cases with a server error, among them
+models that answer when the device is theirs alone. That points at the models sharing the device, not at the models.
+
+## Run 11 - 2026-12-25 10:50
+
+The chunk sweep on the CPU, with a later chunk's positions restarted at 0 on purpose. Does it notice?
+
+It passes, with the break and without it, alone and beside others. The scheduler reads a prompt in chunks on CUDA and
+Vulkan only, so `with_max_prefill_chunk_tokens` does nothing on the CPU and the sweep compared a prompt with itself.
+At 10:54, with that gate forced open, the CPU's chunks score as the whole prompt for all 167 models (162 s). The CPU
+sweep is dropped; the chunk sweep runs on the GPUs.
+
+## Run 12 - 2026-12-25 10:57
+
+A Vulkan capture (a decode step recorded once and replayed) belonged to the stream, which every engine of a process
+records on. While one engine captured, another's work landed in its capture and never ran, or was refused. The capture
+now belongs to the thread that began it; other threads' work on the stream is submitted as usual. The kit's device
+tests: 62 pass with a new one, `a_capture_leaves_other_threads_work_alone`; `a_work_probe_names_the_work_that_bounds_a_kernel`
+timed out beside the other work on the machine and passes in 3.3 s at 12:10.
+
+## Run 13 - 2026-12-25 10:58 and 11:10
+
+The three sweeps again, as they are and with `INFERENCE_VULKAN_NO_COOPMAT=1` (exact f32 products in place of the matrix
+cores' f16 ones). What is left, and how much of it is rounding?
+
+| | batches | chunks | kept prefix |
+|---|---|---|---|
+| matrix cores | 18.4 s | 37.6 s | 8.8 s |
+| without | 13.9 s | 31.1 s | 8.0 s |
+
+`deepseek_v3`, `minicpm3` and `mimo_v2_flash` fail every request. Without the matrix cores only six models are left past
+1e-3 in chunks (`dots3` 2.3e-1, `glm_moe_dsa_fp8` 1.2e-1, `glm_moe_dsa` 1.3e-2, `hy4` 3.8e-3, `deepseek_v32` 1.7e-3,
+`deepseek_v4` 1.0e-3) and one with a kept prefix (`dots3` 5.6e-2), so the rest was the matrix cores' rounding. The sweeps
+run without them, to hold the engine to 1e-3. `deepseek_v32`, `glm5_next`, `glm_moe_dsa` and `glm_moe_dsa_fp8` refuse the
+kept prefix's 75-token prompt: their configs end at 64. They get one of 40.
+
+## Run 14 - 2026-12-25 11:14
+
+Every model's answers written out per setting and compared with the CPU's in F32. Where does a drift come from?
+
+| Vulkan setting | off the CPU |
+|---|---|
+| unpaged, no matrix cores | within 1e-4, but for the rows below |
+| `mimo_v2_fp8` | 4e-3, its FP8 kernels |
+| `qwen3_vl_moe`, `small_vlm/lighton_ocr3`, `small_vlm/ling3_vl` with a picture | 1e-1, 2e-1, 9e-1; an F32 tower: 2e-5 to 2e-4 |
+| `glm5_next`, `glm5_next_vl`, the long prompt's step 3 | 8e-2, 1e-1; CUDA 8e-2 too |
+| paged, no matrix cores | mostly up to 4e-2, and whole tokens for `smallthinker` and `small_vlm/ling3_vl` |
+
+- The tower: Vulkan runs it in BF16 by design. The CPU with a BF16 tower drifts by 1e-2 to 3e-1 as well.
+- `glm5_next`: its sparse attention cuts scores to 0 and keeps some of the equal ones, which the sorts order otherwise.
+- Paged: the cache is F16. The CPU with an F16 cache against an F32 one drifts by the same amount model by model
+  (`olmo` 2.7e-2, `kimi_k3_text` 6e-2, `dots3` 1.1e-1), and `smallthinker` answers with the same other token.
+
+## Run 15 - 2026-12-25 11:19
+
+The models that failed, one at a time, with warnings on. Each a fault of its own:
+
+| models | cause | change |
+|---|---|---|
+| `llama4` | a prompt's first chunk ignored the chunk masks and attended over a plain window: wrong past `attention_chunk_size` tokens (8192 in published models) | the masked prompt goes to SDPA |
+| `mimo_v2_flash` | paged decode refused 16 query heads of 192 over one KV head | the query heads are summed in two parts |
+| `deepseek_v3`, `minicpm3` | heads of 12, where the paged kernels take multiples of 8 | loads without PagedAttention, with a warning |
+
+At 11:21 all four match the CPU.
+
+## Run 16 - 2026-12-25 11:35
+
+CUDA's chunk sweep (run at 11:12: 32.8 s, 100 models past 1e-3, `sarvam_mla` 3.1e-1) against the CPU's scores. Is a
+chunk wrong, or the whole prompt?
+
+The chunked answers are the closer ones: `apertus` 3e-4 off the CPU in chunks and 2e-2 whole, `olmo` 8e-3 and 1e-2,
+`sarvam_mla` 1e-3 and 3e-1. A whole prompt runs on the half-precision fused attention, a later chunk on the paged one.
+Nothing to fix; CUDA's paged path stays as it is.
+
+## Run 17 - 2026-12-25 11:43
+
+`mimo_v2` and `mimo_v2_flash` beside others are wrong from the first token on Vulkan. Attention alone, layer by layer:
+off by 4.7 with a batch of 3 and one KV head, exact with a batch of 1 or with two KV heads. `Tensor::contiguous` leaves a
+transposed tensor as it is when the stray stride is on a dim of one, and Vulkan's matmul took its batch stride from
+that dim. It now skips dims of one. After it both models are within 2.3e-3 (11:46).
+
+## Run 18 - 2026-12-25 11:49
+
+`flash_next` and `flash_next_vl` part from their own answer at a decode step beside others, and not with
+`INFERENCE_VULKAN_REPLAY=0`. Ruled out: the replay's one-token lookahead, the batched captures (with either off the
+fault stays), and the state pool growing (it does not). Leaving out the captures of a lone sequence fixes it.
+
+A lone sequence's recurrent layers work on its row of the state in place, so the capture holds that row's offset. The
+sequence that decoded alone after the others had finished sat in slot 2, and replayed slot 0's capture: it read and
+advanced another sequence's state. The slot is now part of what a capture is found by. At 11:50 both models pass.
+
+## Run 19 - 2026-12-25 11:51 to 11:58
+
+What is still over the tolerances, against Run 14's drift between an F16 and an F32 cache on the CPU:
+
+| sweep on Vulkan | models past 1e-3 | not covered by the F16 cache's own drift |
+|---|---|---|
+| batches | 38 | none but `smallthinker`, whose expert flips on the CPU too |
+| chunks | 7 | none |
+| kept prefix | 4 | none |
+
+Two whole-token differences needed more than sizes, so the router's scores were printed:
+
+- `small_vlm/ling3_vl`, step 3: experts 4 and 11 score 1.01092 and 1.01043 on the CPU, and change places on Vulkan.
+- `sarvam_mla` on CUDA: experts 3 and 7 are 2.4e-4 apart in one row of the whole prompt, and change places in chunks.
+
+`llama4` keeps no prefix: its loader takes no prefix cache.
+
+## Run 20 - 2026-12-25 11:59 to 12:03
+
+With tolerances per model and flips on the gap lists, six models at once on Vulkan and the chunk sweep down to three
+loads a model (whole, chunks of 8 alone, chunks of 13 beside others):
+
+| sweep | Vulkan | CUDA |
+|---|---|---|
+| batches | 14.1 s | 9.5 s |
+| chunks | 17.9 s | 18.3 s |
+| kept prefix | 7.9 s | the test there before, 8.4 s |
+
+## Run 21 - 2026-12-25 12:03
+
+Broken on purpose, does each sweep fail?
+
+| break | seen in |
+|---|---|
+| a later chunk's positions restart at 0 | chunks: 144 models on CUDA; chunks and kept prefix on Vulkan: 136 |
+| two rows of a step's logits swapped | batches on Vulkan: 164 models |
+
+The models left take no positions or make their own, as in Run 4.
+
+## Run 22 - 2026-12-25 12:06
+
+The Vulkan sweeps once with the matrix cores on, a user's default. No request fails. Past 1e-1 are `sarvam_mla` (3.2e-1),
+`inkling2` with a clip or picture (2.2e-1), `small_vlm/minicpmv4_7_moe`, `minimax_m3_vl` and `kimi_k3_text`; and
+`deepseek_v4_vl`, `glm_moe_dsa`, `kimi_k3_text` and `small_vlm/ling3_vl` part by a token. All are within
+their tolerances without the cores. They are mixtures of experts, so flips are likely, but only `ling3_vl` and `sarvam_mla` were looked at.
+
+## Run 23 - 2026-12-25 12:09 to 12:13
+
+The device tests of the kernel kit, `inference-vulkan`, `inference-tensor` and `inference-nn` for captures, replays and
+paged attention (199, then 336 with every attention, decode and matmul test, then 188). Why did no test show that decode
+refuses 16 heads of 192? `every_decode_attention_build_matches_its_reference` skipped what the op refuses. It now has
+that head size, and an F16 cache may refuse only 9 query heads a KV head, which split unevenly. It passes; so does all
+the rest. Quantized and F32 caches have builds missing at 192 for some shapes, which it still skips.

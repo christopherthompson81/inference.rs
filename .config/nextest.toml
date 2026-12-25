@@ -46,6 +46,11 @@ threads-required = 'num-test-threads'
 filter = 'test(=op_matrix::vulkan_quantized_op_matrix_matches_its_gap_list)'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
+# A sweep over every tiny checkpoint: up to 20 s alone on a 3090, longer beside the CUDA suite
+[[profile.default.overrides]]
+filter = 'package(inference) & test(/^(batches|chunks|kept_prefix)_tiny::.*_on_vulkan$/)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 # Vulkan tests finish in seconds; one stuck on a fence that never signals (a GPU reset after a ring timeout) fails the
 # run instead of stalling it. Not the speed column, a benchmark of minutes.
 [[profile.default.overrides]]
@@ -67,6 +72,12 @@ not (
 [[profile.igpu.overrides]]
 filter = 'package(inference-vulkan) & test(every_prompt_attention_build_matches_its_reference)'
 threads-required = 'num-test-threads'
+
+# A sweep loads its checkpoints one after another here
+[[profile.igpu.overrides]]
+filter = 'package(inference) & test(/^(batches|chunks|kept_prefix)_tiny::.*_on_vulkan$/)'
+slow-timeout = { period = "60s", terminate-after = 15 }
+test-group = 'vulkan-gpu'
 
 [[profile.igpu.overrides]]
 filter = '(package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan)) & !test(/op_matrix::speed::/)'
