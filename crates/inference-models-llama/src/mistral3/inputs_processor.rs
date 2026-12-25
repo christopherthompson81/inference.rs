@@ -5,14 +5,16 @@ use std::{any::Any, sync::Arc};
 
 use image::{DynamicImage, GenericImageView};
 use inference_tensor::{Device, Result, Tensor};
-use inference_vision::{ApplyTransforms, Normalize, Rescale, ToTensorNoNorm, Transforms};
+use inference_vision::{
+    ApplyTransforms, Normalize, PilFilter, Rescale, ToTensorNoNorm, Transforms,
+};
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{ImagePreProcessor, PreprocessedImages},
     media::build_mm_features_from_ranges,
-    preprocessor_config::{PreProcessorConfig, ToFilter},
+    preprocessor_config::PreProcessorConfig,
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
         ModelInputs, MultimodalInputsProcessor, TextInputs,
@@ -629,7 +631,7 @@ impl ImagePreProcessor for Mistral3ImageProcessor {
         let do_convert_rgb = config.do_convert_rgb.unwrap_or(true);
         let patch_size = config.patch_size.unwrap();
         let size = config.size.as_ref().unwrap();
-        let resample = config.resampling.to_filter()?;
+        let resample = config.filter(PilFilter::Bicubic)?;
 
         let default_to_square = config.default_to_square.unwrap();
         assert!(default_to_square);

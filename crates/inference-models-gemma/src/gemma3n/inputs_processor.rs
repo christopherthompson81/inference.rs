@@ -5,14 +5,16 @@ use std::{any::Any, collections::HashSet, ops::Range, sync::Arc};
 
 use image::DynamicImage;
 use inference_tensor::{Device, Result, Tensor};
-use inference_vision::{ApplyTransforms, Normalize, Rescale, ToTensorNoNorm, Transforms};
+use inference_vision::{
+    ApplyTransforms, Normalize, PilFilter, Rescale, ToTensorNoNorm, Transforms,
+};
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{ImagePreProcessor, PreprocessedImages},
     media::{build_mm_features_from_ranges, find_image_placeholder_ranges},
-    preprocessor_config::{PreProcessorConfig, ToFilter},
+    preprocessor_config::PreProcessorConfig,
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
         ModelInputs, MultimodalInputsProcessor, TextInputs,
@@ -671,7 +673,7 @@ impl ImagePreProcessor for Gemma3nImageProcessor {
             // Default to 768x768 for Gemma3n (based on test files)
             (768, 768)
         };
-        let resample = config.resampling.to_filter()?;
+        let resample = config.filter(PilFilter::Bicubic)?;
         let do_rescale = config.do_rescale.unwrap_or(true);
         let rescale_factor = config.rescale_factor.unwrap_or(1.0 / 255.0);
         let do_normalize = config.do_normalize.unwrap_or(true);

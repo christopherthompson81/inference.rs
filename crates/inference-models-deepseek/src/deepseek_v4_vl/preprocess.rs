@@ -144,20 +144,20 @@ fn safe_resize(
     (best_height, best_width)
 }
 
+// Pillow's `ImageOps.pad`
 fn resize_with_padding(img: &RgbImage, target_w: usize, target_h: usize) -> RgbImage {
-    let (orig_w, orig_h) = (img.width() as f64, img.height() as f64);
-    let scale = (target_w as f64 / orig_w).min(target_h as f64 / orig_h);
-    let new_w = ((orig_w * scale).round() as u32)
-        .max(1)
-        .min(target_w as u32);
-    let new_h = ((orig_h * scale).round() as u32)
-        .max(1)
-        .min(target_h as u32);
+    let (orig_w, orig_h) = (f64::from(img.width()), f64::from(img.height()));
+    let (target_wf, target_hf) = (target_w as f64, target_h as f64);
+    let (new_w, new_h) = if orig_w / orig_h > target_wf / target_hf {
+        (target_wf, (orig_h / orig_w * target_wf).round_ties_even())
+    } else {
+        ((orig_w / orig_h * target_hf).round_ties_even(), target_hf)
+    };
     let resized = pil_resize_rgb_bicubic(img, new_w as usize, new_h as usize);
     let mut canvas = RgbImage::from_pixel(target_w as u32, target_h as u32, Rgb(PAD_COLOR));
-    let x_off = (target_w as u32 - new_w) / 2;
-    let y_off = (target_h as u32 - new_h) / 2;
-    image::imageops::overlay(&mut canvas, &resized, i64::from(x_off), i64::from(y_off));
+    let offset = |room: f64| (room * 0.5).round_ties_even() as i64;
+    let (x, y) = (offset(target_wf - new_w), offset(target_hf - new_h));
+    image::imageops::overlay(&mut canvas, &resized, x, y);
     canvas
 }
 

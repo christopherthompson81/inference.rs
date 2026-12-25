@@ -1,8 +1,9 @@
 //! Image preprocessing mirroring transformers' (torchvision-backed) `PaddleOCRVLImageProcessor`.
-//! torchvision BICUBIC+antialias is not byte-reproducible with CatmullRom, so resized pixels differ slightly.
+//! torchvision's 8-bit bicubic is within two levels of Pillow's, which this resizes with.
 
-use image::{DynamicImage, GenericImageView, imageops::FilterType};
+use image::{DynamicImage, GenericImageView};
 use inference_tensor::{Device, Result, Tensor};
+use inference_vision::pil_resize_rgb_bicubic;
 
 pub const PATCH: usize = 14;
 pub const MERGE: usize = 2;
@@ -46,8 +47,8 @@ pub fn smart_resize_bounded(
     let (min_px, max_px) = (min_pixels as f64, max_pixels as f64);
     if h_bar * w_bar > max_px {
         let beta = (h * w / max_px).sqrt();
-        h_bar = (h / beta / f).floor() * f;
-        w_bar = (w / beta / f).floor() * f;
+        h_bar = f.max((h / beta / f).floor() * f);
+        w_bar = f.max((w / beta / f).floor() * f);
     } else if h_bar * w_bar < min_px {
         let beta = (min_px / (h * w)).sqrt();
         h_bar = (h * beta / f).ceil() * f;
@@ -69,15 +70,13 @@ pub fn normalize_patchify(resized: &Tensor) -> Result<Tensor> {
         .reshape((gh * gw, c, PATCH, PATCH))
 }
 
-// CatmullRom is our `resample=3` path; see the module note on resize divergence.
 pub fn preprocess_decoded(
     img: &DynamicImage,
     dev: &Device,
 ) -> Result<(Tensor, (usize, usize, usize))> {
     let (w0, h0) = img.dimensions();
     let (h_bar, w_bar) = smart_resize(h0 as usize, w0 as usize)?;
-    let resized =
-        inference_vision::resize_rgb8(img, w_bar as u32, h_bar as u32, FilterType::CatmullRom);
+    let resized = pil_resize_rgb_bicubic(&img.to_rgb8(), w_bar, h_bar);
     let buf: Vec<f32> = resized.as_raw().iter().map(|&v| v as f32).collect();
     let chw = Tensor::from_vec(buf, (h_bar, w_bar, 3), dev)?
         .permute((2, 0, 1))?

@@ -484,9 +484,9 @@ impl OmniSpec {
         let (width, height) = first.dimensions();
         let mut sides = (height as usize, width as usize);
         match self.pixels {
-            OmniPixels::Preprocessor { .. } => validate_media_dimensions(frames, Some(factor))?,
+            OmniPixels::Preprocessor { .. } => validate_media_dimensions(frames, true)?,
             OmniPixels::Interpolated { .. } => {
-                validate_media_dimensions(frames, None)?;
+                validate_media_dimensions(frames, false)?;
                 // the short side of an image smaller than a token grows to one
                 let (short, long) = (sides.0.min(sides.1), sides.0.max(sides.1));
                 if short < factor {

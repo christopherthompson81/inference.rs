@@ -74,23 +74,6 @@ impl ImageTransform for Normalize {
     }
 }
 
-/// Resize the image via nearest interpolation.
-pub struct InterpolateResize {
-    pub target_w: usize,
-    pub target_h: usize,
-}
-
-impl ImageTransform for InterpolateResize {
-    type Input = Tensor;
-    type Output = Self::Input;
-
-    fn map(&self, x: &Self::Input, _: &Device) -> Result<Self::Output> {
-        x.unsqueeze(0)?
-            .interpolate2d(self.target_h, self.target_w)?
-            .squeeze(0)
-    }
-}
-
 impl<T: ImageTransform<Input = E, Output = E>, E: Clone> ImageTransform for Option<T> {
     type Input = T::Input;
     type Output = T::Output;

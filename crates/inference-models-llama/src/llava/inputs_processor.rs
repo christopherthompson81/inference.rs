@@ -7,6 +7,7 @@ use std::{any::Any, ops::Range};
 use image::{DynamicImage, GenericImageView, Rgb};
 use inference_tensor::Result;
 use inference_tensor::{DType, Device, Tensor};
+use inference_vision::PilFilter;
 use itertools::Itertools;
 use regex_automata::meta::Regex;
 use tokenizers::Tokenizer;
@@ -21,7 +22,7 @@ use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{self, ImagePreProcessor, PreprocessedImages},
     media::build_mm_features_from_ranges,
-    preprocessor_config::{self, PreProcessorConfig, ToFilter},
+    preprocessor_config::{self, PreProcessorConfig},
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
         ModelInputs, MultimodalInputsProcessor, ProcessInputsCall, TextInputs,
@@ -587,7 +588,7 @@ impl ImagePreProcessor for LLaVAInputProcessor {
         let resized_size = *config.size.as_ref().unwrap().get("shortest_edge").unwrap() as usize;
         let image = &images[0];
         let original_size = image.dimensions();
-        let filter = config.resampling.to_filter()?;
+        let filter = config.filter(PilFilter::Bicubic)?;
         let image_mean = config
             .image_mean
             .unwrap_or(Self::DEFAULT_MEAN)
@@ -599,7 +600,7 @@ impl ImagePreProcessor for LLaVAInputProcessor {
         let samples = if self.anyres {
             let image_grid_pinpoints = self.model_config.image_grid_pinpoints.clone().unwrap();
             let best_resolution = select_best_resolution(original_size, &image_grid_pinpoints);
-            let image_padded = resize_and_pad_image(image, best_resolution);
+            let image_padded = resize_and_pad_image(image, best_resolution, filter);
             let mut samples = vec![inference_vision::resize_exact(
                 image,
                 resized_size as u32,

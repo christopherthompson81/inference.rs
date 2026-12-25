@@ -154,13 +154,7 @@ pub fn resized_rgb(
     config: &PreProcessorConfig,
     defaults: &PixelDefaults,
 ) -> anyhow::Result<RgbImage> {
-    let filter = match config.resampling {
-        None => defaults.filter,
-        Some(1) => PilFilter::Lanczos,
-        Some(2) => PilFilter::Bilinear,
-        Some(3) => PilFilter::Bicubic,
-        Some(other) => anyhow::bail!("resize filter {other} is not supported"),
-    };
+    let filter = config.filter(defaults.filter)?;
     let rgb = image.to_rgb8();
     let size = (rgb.width() as usize, rgb.height() as usize);
     let resized = pil_resize(rgb.as_raw(), RGB, size, (width, height), filter);

@@ -1,0 +1,57 @@
+# Resizing images as Pillow does
+
+Whether every image processor resizes as its published one, and what it costs. The published ones use Pillow, or
+Torchvision's antialiased resize of 8-bit tensors, which is within two levels of Pillow's.
+
+## Run 1 - 2026-12-24 20:41
+
+`tmp_resize_speed`, a release example deleted since: a photo-sized 4000 x 3000 RGB image to 1000 x 750, the median of 15,
+on 16 threads with other builds running. Old: `fast_image_resize` behind `resize_exact`. New: the loops of `pil.rs` with
+i32 sums, rows in parallel.
+
+| filter | old, 16 threads | new, 16 threads | old, 1 thread | new, 1 thread | Pillow 10.2 |
+|---|---|---|---|---|---|
+| bilinear | 7.0 ms | 4.5 ms | 11.3 ms | 35.5 ms | 48 ms |
+| bicubic | 8.6 ms | 7.3 ms | 10.1 ms | 43.6 ms | 76 ms |
+| Lanczos | 12.4 ms | 10.8 ms | 13.7 ms | 60.2 ms | 102 ms |
+
+The `image` crate takes 123 ms for bicubic. The new path is faster on the pool, 3 to 4 times slower on one thread. One
+implementation is enough: `resize.rs` and the `fast_image_resize` dependency go.
+
+## Run 2 - 2026-12-24 21:01
+
+`scripts/image_processors_reference.py` writes the pixel values of 14 published processors for a 1250 x 730 and a
+301 x 347 picture, both resized; `image_processor_tests` of inference-core compares ours. Pillow-backed ones have to
+agree to 2e-4, BF16 and Torchvision ones to their rounding. First on the code before the change (largest difference among
+40 samples, in normalized units; one level of 255 is 0.004 to 0.015):
+
+| processor | 1250 x 730 | 301 x 347 | cause |
+|---|---|---|---|
+| Gemma 3, 3n, Idefics 2, Mllama | 0.008 | 0.008 | one level of rounding in `fast_image_resize` |
+| Gemma 4 | 0.004 | 0.024 | the same, up to 6 levels |
+| Mistral 3 | - | 0.015 | the same |
+| PaddleOCR-VL | 0.008 | 0.031 | the same |
+| Idefics 3 | 0.024 | 0.118 | the same, and f32 aspect ratios rounded where Python truncates |
+| LLaVA 1.5 | 0.016 | 0.088 | the same, and `ceil` where Python truncates |
+| LLaVA-NeXT | 1.20 | 0.10 | the picture pasted a pixel off: the offset rounded up |
+| Llama 4 | 0.81 | 0.59 | nearest instead of bilinear |
+| Phi-3-V | 3.72 | 3.72 | nearest, and the picture pasted at the top of its white padding, not in the middle |
+| Phi-4-MM | 0.64 | 0.56 | nearest, and the global view nearest instead of plain bicubic |
+
+LFM2-VL was within Torchvision's rounding. After the change all 28 pass.
+
+A 101 x 167 picture still differed for LLaVA-NeXT: two resolutions tie, and the published processor reads
+`image_grid_pinpoints` as (height, width) where ours reads (width, height), so each takes another. Not a resize; left as
+is, and the picture replaced.
+
+`smart_resize` now follows Transformers 5.19: sides below one factor are enlarged to it, and shrinking stops at one
+factor.
+
+## Run 3 - 2026-12-24 21:10
+
+`cargo nextest run --profile cuda -p inference -p inference-core --features cuda` over the vision modules of the
+integration tests (Gemma 3, LLaVA, Granite 4 Vision, PaddleOCR-VL, the small VLMs, Qwen-VL, Muse-Glimmer, the model
+matrix and others): 153 pass, and no recorded value moved. Those pins
+do not see the change (which of their images are resized at all was not checked one by one), so the pixel test of run 2 is
+what holds it. With the changes undone by hand
+that test, DeepSeek V4's padding, MiniCPM-o's and LFM2-VL's sides and `smart_resize` fail.

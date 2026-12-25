@@ -11,7 +11,9 @@ use std::{
 
 use image::{DynamicImage, GenericImageView};
 use inference_tensor::{Device, Result, Tensor};
-use inference_vision::{ApplyTransforms, Normalize, Rescale, ToTensorNoNorm, Transforms};
+use inference_vision::{
+    ApplyTransforms, Normalize, PilFilter, Rescale, ToTensorNoNorm, Transforms,
+};
 use itertools::Itertools;
 use regex::Regex;
 use tokenizers::Tokenizer;
@@ -20,7 +22,7 @@ use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{ImagePreProcessor, PreprocessedImages},
     media::find_image_placeholder_ranges,
-    preprocessor_config::{PreProcessorConfig, ToFilter},
+    preprocessor_config::PreProcessorConfig,
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
         ModelInputs, MultimodalInputsProcessor, TextInputs,
@@ -748,7 +750,7 @@ impl ImagePreProcessor for Gemma3ImageProcessor {
         let do_resize = config.do_resize.unwrap();
         let size = config.size.as_ref().unwrap();
         let (height, width) = (size["height"], size["width"]);
-        let resample = config.resampling.to_filter()?;
+        let resample = config.filter(PilFilter::Bilinear)?;
         let do_rescale = config.do_rescale.unwrap();
         let rescale_factor = config.rescale_factor.unwrap();
         let do_normalize = config.do_normalize.unwrap();

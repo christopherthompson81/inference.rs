@@ -3,9 +3,11 @@
 use inference_nn::prompt_text::{encode_prompt, sequence_prompt, sequence_prompts};
 use std::{any::Any, sync::Arc};
 
-use image::{DynamicImage, GenericImage, GenericImageView, Rgba, imageops::FilterType};
+use image::{DynamicImage, GenericImage, GenericImageView, Rgba};
 use inference_tensor::{Device, Result, Tensor};
-use inference_vision::{ApplyTransforms, Normalize, ToTensor, Transforms};
+use inference_vision::{
+    ApplyTransforms, Normalize, PilFilter, ToTensor, Transforms, bicubic_resize, resize_exact,
+};
 use itertools::Itertools;
 use regex_automata::meta::Regex;
 use tokenizers::Tokenizer;
@@ -495,9 +497,8 @@ impl Phi3InputsProcessor {
             }
         }
 
-        // Paste the original image into the center of the new image
         new_image
-            .copy_from(image, 0, 0)
+            .copy_from(image, left, top)
             .expect("Failed to copy image");
 
         new_image
@@ -506,7 +507,7 @@ impl Phi3InputsProcessor {
     fn padding_336(img: &DynamicImage) -> DynamicImage {
         let (_width, height) = img.dimensions();
         let tar = ((height as f64 / 336.0).ceil() * 336.0) as u32;
-        let top_padding = ((tar as f64 - height as f64 + 1.) / 2.) as u32;
+        let top_padding = (tar - height) / 2;
         let bottom_padding = tar - height - top_padding;
         let left_padding = 0u32;
         let right_padding = 0u32;
@@ -545,7 +546,7 @@ impl Phi3InputsProcessor {
         let new_width = (scale * 336.0) as u32;
         let new_height = (new_width as f64 / ratio) as u32;
 
-        let resized_img = img.resize_exact(new_width, new_height, FilterType::Nearest);
+        let resized_img = resize_exact(&img, new_width, new_height, PilFilter::Bilinear);
         let padded_img = Self::padding_336(&resized_img);
 
         if transposed {
@@ -587,21 +588,6 @@ impl ImagePreProcessor for Phi3InputsProcessor {
         let mut image_sizes = Vec::new();
         let mut padded_images = Vec::new();
         let mut num_img_tokens = Vec::new();
-        // If >1 images, resize them all to the largest, potentially destroying aspect ratio
-        let mut max_size = None;
-        for image in images.iter() {
-            if max_size.is_none() {
-                max_size = Some((image.dimensions().0 as usize, image.dimensions().1 as usize))
-            } else if max_size.is_some_and(|(x, _)| image.dimensions().0 as usize > x) {
-                max_size = Some((image.dimensions().0 as usize, max_size.unwrap().1));
-            } else if max_size.is_some_and(|(_, y)| image.dimensions().1 as usize > y) {
-                max_size = Some((max_size.unwrap().0, image.dimensions().1 as usize));
-            }
-        }
-        let (max_w, max_h) = max_size.unwrap();
-        for image in images.iter_mut() {
-            *image = image.resize_exact(max_w as u32, max_h as u32, FilterType::Nearest);
-        }
 
         for image in images.iter_mut() {
             // Convert to rgb, default to true
@@ -622,11 +608,9 @@ impl ImagePreProcessor for Phi3InputsProcessor {
             };
 
             // (3,h,w)
-            let hd_image = hd_image.apply(transforms_hd, device)?;
+            let hd_image = hd_image.apply(transforms_hd, &Device::Cpu)?;
 
-            // Resize with bicubic interpolation
-            // (3,336,336)
-            let global_image = hd_image.unsqueeze(0)?.interpolate2d(336, 336)?;
+            let global_image = bicubic_resize(&hd_image, (336, 336))?.unsqueeze(0)?;
 
             let (_, h, w) = hd_image.dims3()?;
             let num_image_tokens = ((h as f32 / 336. * w as f32 / 336. + 1.) * 144.
@@ -644,7 +628,8 @@ impl ImagePreProcessor for Phi3InputsProcessor {
                 ))?
                 .permute((0, 2, 4, 1, 3, 5))?
                 .reshape(((), 3, 336, 336))?;
-            let hd_image_reshape = Tensor::cat(&[global_image, hd_image_reshape], 0)?;
+            let hd_image_reshape =
+                Tensor::cat(&[global_image, hd_image_reshape], 0)?.to_device(device)?;
             let image_transformed = pad_to_max_num_crops_tensor(
                 &hd_image_reshape,
                 config.num_crops.expect("Need `num_crops`") + 1,

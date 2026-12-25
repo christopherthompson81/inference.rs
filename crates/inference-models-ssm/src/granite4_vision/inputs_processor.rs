@@ -8,13 +8,14 @@ use inference_nn::vision::llava_tiling::{
     LLaVAImageProcessor, divide_to_samples, resize_and_pad_image, select_best_resolution,
 };
 use inference_tensor::{DType, Device, Result, Tensor};
+use inference_vision::PilFilter;
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{ImagePreProcessor, PreprocessedImages},
     media::build_mm_features_from_ranges,
-    preprocessor_config::{PreProcessorConfig, ToFilter},
+    preprocessor_config::PreProcessorConfig,
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
         ModelInputs, MultimodalInputsProcessor, TextInputs,
@@ -82,13 +83,13 @@ impl Granite4VisionInputsProcessor {
         image: &DynamicImage,
         config: &PreProcessorConfig,
     ) -> Result<Vec<DynamicImage>> {
-        let filter = config.resampling.to_filter()?;
+        let filter = config.filter(PilFilter::Bicubic)?;
         let tile = self.config.vision_config.image_size as u32;
         let image = DynamicImage::ImageRgb8(image.to_rgb8());
         let (width, height) = image.dimensions();
         let (best_height, best_width) =
             select_best_resolution((height, width), &self.config.image_grid_pinpoints);
-        let padded = resize_and_pad_image(&image, (best_width, best_height));
+        let padded = resize_and_pad_image(&image, (best_width, best_height), filter);
         let mut crops = vec![inference_vision::resize_exact(&image, tile, tile, filter)];
         crops.extend(divide_to_samples(&padded, (tile, tile)));
         Ok(crops)
@@ -380,7 +381,7 @@ impl ImagePreProcessor for Granite4VisionInputsProcessor {
         _batch_info: (usize, usize),
     ) -> Result<PreprocessedImages> {
         assert!(videos.is_empty());
-        let filter = config.resampling.to_filter()?;
+        let filter = config.filter(PilFilter::Bicubic)?;
         let tile = self.config.vision_config.image_size as u32;
         let mean = config
             .image_mean

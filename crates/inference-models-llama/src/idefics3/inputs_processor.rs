@@ -3,15 +3,16 @@
 use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{any::Any, cmp, collections::HashMap, sync::Arc};
 
-use image::{DynamicImage, GenericImageView, imageops::FilterType};
+use image::{DynamicImage, GenericImageView};
 use inference_tensor::{Device, Result, Tensor};
+use inference_vision::PilFilter;
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{ImagePreProcessor, PreprocessedImages},
     media::build_mm_features_from_ranges,
-    preprocessor_config::{PreProcessorConfig, ToFilter},
+    preprocessor_config::PreProcessorConfig,
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
         ModelInputs, MultimodalInputsProcessor, TextInputs,
@@ -656,18 +657,18 @@ fn resize_output_size_rescale_to_max_len(
 ) -> (usize, usize) {
     let min_len = min_len.unwrap_or(1);
     let max_len = max_len.unwrap_or_else(|| cmp::max(height, width));
-    let aspect_ratio = width as f32 / height as f32;
+    let aspect_ratio = width as f64 / height as f64;
     let (mut height, mut width) = (height, width);
 
     if width >= height {
         width = max_len;
-        height = (width as f32 / aspect_ratio).round() as usize;
+        height = (width as f64 / aspect_ratio) as usize;
         if height % 2 != 0 {
             height += 1;
         }
     } else {
         height = max_len;
-        width = (height as f32 * aspect_ratio).round() as usize;
+        width = (height as f64 * aspect_ratio) as usize;
         if width % 2 != 0 {
             width += 1;
         }
@@ -686,15 +687,15 @@ fn resize_output_size_scale_below_upper_bound(
     max_len: Option<usize>,
 ) -> (usize, usize) {
     let max_len = max_len.unwrap_or_else(|| cmp::max(height, width));
-    let aspect_ratio = width as f32 / height as f32;
+    let aspect_ratio = width as f64 / height as f64;
     let (mut height, mut width) = (height, width);
 
     if width >= height && width > max_len {
         width = max_len;
-        height = (width as f32 / aspect_ratio).round() as usize;
+        height = (width as f64 / aspect_ratio) as usize;
     } else if height > width && height > max_len {
         height = max_len;
-        width = (height as f32 * aspect_ratio).round() as usize;
+        width = (height as f64 * aspect_ratio) as usize;
     }
 
     height = cmp::max(height, 1);
@@ -717,21 +718,21 @@ fn resize_for_vision_encoder(
     (h, w): (usize, usize),
     vision_encoder_max_size: usize,
 ) -> (usize, usize) {
-    let aspect_ratio = w as f32 / h as f32;
+    let aspect_ratio = w as f64 / h as f64;
 
     let (new_h, new_w) = if w >= h {
-        let new_w = ((w as f32 / vision_encoder_max_size as f32).ceil()
-            * vision_encoder_max_size as f32) as usize;
-        let mut new_h = (new_w as f32 / aspect_ratio) as usize;
-        new_h = ((new_h as f32 / vision_encoder_max_size as f32).ceil()
-            * vision_encoder_max_size as f32) as usize;
+        let new_w = ((w as f64 / vision_encoder_max_size as f64).ceil()
+            * vision_encoder_max_size as f64) as usize;
+        let mut new_h = (new_w as f64 / aspect_ratio) as usize;
+        new_h = ((new_h as f64 / vision_encoder_max_size as f64).ceil()
+            * vision_encoder_max_size as f64) as usize;
         (new_h, new_w)
     } else {
-        let new_h = ((h as f32 / vision_encoder_max_size as f32).ceil()
-            * vision_encoder_max_size as f32) as usize;
-        let mut new_w = (new_h as f32 * aspect_ratio) as usize;
-        new_w = ((new_w as f32 / vision_encoder_max_size as f32).ceil()
-            * vision_encoder_max_size as f32) as usize;
+        let new_h = ((h as f64 / vision_encoder_max_size as f64).ceil()
+            * vision_encoder_max_size as f64) as usize;
+        let mut new_w = (new_h as f64 * aspect_ratio) as usize;
+        new_w = ((new_w as f64 / vision_encoder_max_size as f64).ceil()
+            * vision_encoder_max_size as f64) as usize;
         (new_h, new_w)
     };
 
@@ -741,7 +742,7 @@ fn resize_for_vision_encoder(
 fn resize(
     image: &DynamicImage,
     size: &HashMap<String, u32>,
-    resampling: FilterType,
+    filter: PilFilter,
 ) -> Result<DynamicImage> {
     let (h, w) = resize_dimensions(
         (image.dimensions().1 as usize, image.dimensions().0 as usize),
@@ -749,9 +750,8 @@ fn resize(
     )?;
 
     Ok(inference_vision::resize_exact(
-        image, w as u32, h as u32, resampling,
+        image, w as u32, h as u32, filter,
     ))
-    // Ok(image.resize_exact(w as u32, h as u32,  FilterType::Nearest))
 }
 
 fn resize_dimensions(
@@ -774,6 +774,7 @@ fn resize_dimensions(
 fn split_image(
     image: &DynamicImage,
     longest_edge: usize,
+    filter: PilFilter,
 ) -> Result<(Vec<DynamicImage>, usize, usize)> {
     let (width, height) = image.dimensions();
     let mut frames = Vec::new();
@@ -807,7 +808,7 @@ fn split_image(
                 ("height".to_string(), longest_edge as u32),
                 ("width".to_string(), longest_edge as u32),
             ]),
-            FilterType::Lanczos3,
+            filter,
         )?;
         frames.push(resized_image);
 
@@ -838,6 +839,7 @@ impl ImagePreProcessor for Idefics3ImageProcessor {
             images = inference_vision::pad_to_max_edge(&images, max_edge);
         }
 
+        let filter = config.filter(PilFilter::Lanczos)?;
         for image in images.iter_mut() {
             // Convert to rgb
             if config.do_convert_rgb.is_some_and(|x| x) {
@@ -846,11 +848,7 @@ impl ImagePreProcessor for Idefics3ImageProcessor {
 
             // Resize
             if config.do_resize.is_some_and(|x| x) {
-                *image = resize(
-                    image,
-                    config.size.as_ref().unwrap(),
-                    config.resampling.to_filter()?,
-                )?;
+                *image = resize(image, config.size.as_ref().unwrap(), filter)?;
             }
         }
 
@@ -868,14 +866,9 @@ impl ImagePreProcessor for Idefics3ImageProcessor {
                     max_image_size,
                 );
 
-                *image = inference_vision::resize_exact(
-                    image,
-                    new_w as u32,
-                    new_h as u32,
-                    config.resampling.to_filter()?,
-                );
+                *image = inference_vision::resize_exact(image, new_w as u32, new_h as u32, filter);
 
-                let (split_image_array, rows, cols) = split_image(image, max_image_size)?;
+                let (split_image_array, rows, cols) = split_image(image, max_image_size, filter)?;
                 new_images.extend(split_image_array);
                 image_rows.push(rows);
                 image_cols.push(cols);
@@ -889,7 +882,7 @@ impl ImagePreProcessor for Idefics3ImageProcessor {
                         ("height".to_string(), max_image_size as u32),
                         ("width".to_string(), max_image_size as u32),
                     ]),
-                    FilterType::Lanczos3,
+                    filter,
                 )?);
             }
             image_rows = vec![0; images.len()];

@@ -4,13 +4,14 @@ use std::{any::Any, ops::Range, sync::Arc};
 
 use image::{DynamicImage, GenericImageView};
 use inference_tensor::{Device, Result, Tensor};
+use inference_vision::PilFilter;
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{ImagePreProcessor, PreprocessedImages},
     media::find_image_placeholder_ranges,
-    preprocessor_config::{PreProcessorConfig, ToFilter},
+    preprocessor_config::PreProcessorConfig,
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
         ModelInputs, MultimodalInputsProcessor, TextInputs,
@@ -560,6 +561,12 @@ impl ImagePreProcessor for Idefics2ImageProcessor {
     ) -> Result<PreprocessedImages> {
         assert!(videos.is_empty());
 
+        if config.do_convert_rgb.is_some_and(|x| x) {
+            for image in images.iter_mut() {
+                *image = DynamicImage::ImageRgb8(image.to_rgb8());
+            }
+        }
+
         // Image splitting
         if config.do_image_splitting.is_some_and(|x| x) {
             let mut new_images = Vec::new();
@@ -602,7 +609,7 @@ impl ImagePreProcessor for Idefics2ImageProcessor {
                     image,
                     w as u32,
                     h as u32,
-                    config.resampling.to_filter()?,
+                    config.filter(PilFilter::Bilinear)?,
                 );
             }
         }
@@ -611,11 +618,6 @@ impl ImagePreProcessor for Idefics2ImageProcessor {
             images = inference_vision::pad_to_max_edge(&images, max_edge);
         }
 
-        if config.do_convert_rgb.is_some_and(|x| x) {
-            for image in images.iter_mut() {
-                *image = DynamicImage::ImageRgb8(image.to_rgb8());
-            }
-        }
         let (pixel_values, pixel_attention_mask) = crate::idefics_common::normalize_and_pad(
             &images,
             config,

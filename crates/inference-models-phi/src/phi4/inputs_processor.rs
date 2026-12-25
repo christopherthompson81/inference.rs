@@ -9,11 +9,13 @@ use std::{
     sync::Arc,
 };
 
-use image::{DynamicImage, GenericImage, GenericImageView, Rgba, imageops::FilterType};
+use image::{DynamicImage, GenericImage, GenericImageView, Rgba};
 use inference_audio::AudioInput;
 use inference_audio::fft::{Complex32, Complex64, plan_forward_f64};
 use inference_tensor::{DType, Device, IndexOp, Result, Tensor};
-use inference_vision::{ApplyTransforms, Normalize, ToTensor, Transforms};
+use inference_vision::{
+    ApplyTransforms, Normalize, PilFilter, ToTensor, Transforms, bicubic_resize, resize_exact,
+};
 use regex::Regex;
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
@@ -1457,7 +1459,12 @@ impl Phi4MMInputsProcessor {
             inference_tensor::bail!("dynamic_preprocess produced an attention mask with zero sum",);
         }
 
-        image = image.resize_exact(new_size.0 as u32, new_size.1 as u32, FilterType::Nearest);
+        image = resize_exact(
+            &image,
+            new_size.0 as u32,
+            new_size.1 as u32,
+            PilFilter::Bilinear,
+        );
         image = Self::pad_image(
             &image,
             0,
@@ -1522,14 +1529,12 @@ impl ImagePreProcessor for Phi4MMInputsProcessor {
                 device,
             )?;
 
-            let hd_image = elem.apply(transforms, device)?;
+            let hd_image = elem.apply(transforms, &Device::Cpu)?;
             let (img_h, img_w) = (hd_image.dim(1)?, hd_image.dim(2)?);
             let (mask_h, mask_w) = (attention_mask.dim(0)?, attention_mask.dim(1)?);
 
-            // Resize with bicubic interpolation
-            let global_image = hd_image
-                .unsqueeze(0)?
-                .interpolate2d(base_resolution, base_resolution)?;
+            let global_image =
+                bicubic_resize(&hd_image, (base_resolution, base_resolution))?.unsqueeze(0)?;
             let global_attention_mask =
                 Tensor::ones((1, mask_resolution, mask_resolution), DType::U32, device)?;
 
@@ -1586,7 +1591,8 @@ impl ImagePreProcessor for Phi4MMInputsProcessor {
                     .to_scalar::<u32>()? as usize
                 + 16;
 
-            let hd_image_reshape = Tensor::cat(&[global_image, hd_image_reshape], 0)?;
+            let hd_image_reshape =
+                Tensor::cat(&[global_image, hd_image_reshape], 0)?.to_device(device)?;
             let hd_mask_reshape = Tensor::cat(&[global_attention_mask, attention_mask_reshape], 0)?;
 
             image_sizes.push((img_h as u32, img_w as u32));

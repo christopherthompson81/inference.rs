@@ -5,7 +5,7 @@ use std::{any::Any, sync::Arc};
 
 use image::{DynamicImage, GenericImageView, Rgba, RgbaImage, imageops};
 use inference_tensor::{Device, Result, Tensor};
-use inference_vision::{ApplyTransforms, Rescale, ToTensorNoNorm, Transforms};
+use inference_vision::{ApplyTransforms, PilFilter, Rescale, ToTensorNoNorm, Transforms};
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
@@ -15,7 +15,7 @@ use crate::media_inputs::{
         build_mm_features_from_ranges, build_mm_features_from_ranges_with_policy,
         find_image_placeholder_ranges,
     },
-    preprocessor_config::{PreProcessorConfig, ToFilter},
+    preprocessor_config::PreProcessorConfig,
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
         ModelInputs, MultimodalInputsProcessor, NoncausalMmContext, TextInputs,
@@ -264,7 +264,7 @@ impl Gemma4ImageProcessor {
         let do_rescale = config.do_rescale.unwrap_or(true);
         let rescale_factor = config.rescale_factor.unwrap_or(1.0 / 255.0);
         let do_convert_rgb = config.do_convert_rgb.unwrap_or(true);
-        let resample = config.resampling.to_filter()?;
+        let resample = config.filter(PilFilter::Bicubic)?;
         let model_patch_size = self.patch_size * self.pooling_kernel_size;
         let patch_dim = model_patch_size * model_patch_size * 3;
 
@@ -1274,7 +1274,7 @@ impl MultimodalInputsProcessor for Gemma4ImageProcessor {
                             let do_rescale = preprocessor_config.do_rescale.unwrap_or(true);
                             let rescale_factor =
                                 preprocessor_config.rescale_factor.unwrap_or(1.0 / 255.0);
-                            let resample = preprocessor_config.resampling.to_filter()?;
+                            let resample = preprocessor_config.filter(PilFilter::Bicubic)?;
 
                             for frame in &video.frames {
                                 let frame_rgb = convert_to_rgb(frame);
@@ -1587,7 +1587,7 @@ impl ImagePreProcessor for Gemma4ImageProcessor {
         let do_rescale = config.do_rescale.unwrap_or(true);
         let rescale_factor = config.rescale_factor.unwrap_or(1.0 / 255.0);
         let do_convert_rgb = config.do_convert_rgb.unwrap_or(true);
-        let resample = config.resampling.to_filter()?;
+        let resample = config.filter(PilFilter::Bicubic)?;
 
         for image in images.iter_mut() {
             if do_convert_rgb {
@@ -1602,7 +1602,6 @@ impl ImagePreProcessor for Gemma4ImageProcessor {
             let (w, h) = image.dimensions();
             let (new_h, new_w) = self.compute_resize_dims(h as usize, w as usize)?;
 
-            // resize_exact takes (width, height, filter)
             let resized =
                 inference_vision::resize_exact(&image, new_w as u32, new_h as u32, resample);
 

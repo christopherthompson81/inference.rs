@@ -128,12 +128,7 @@ impl MuseGlimmerProcessorSettings {
             do_resize: config.do_resize.unwrap_or(true),
             do_rescale: config.do_rescale.unwrap_or(true),
             do_normalize: config.do_normalize.unwrap_or(true),
-            resampling: match config.resampling {
-                None | Some(1) => PilFilter::Lanczos,
-                Some(2) => PilFilter::Bilinear,
-                Some(3) => PilFilter::Bicubic,
-                Some(other) => anyhow::bail!("Muse-Glimmer cannot resize by filter {other}"),
-            },
+            resampling: config.filter(PilFilter::Lanczos)?,
             gguf_collapsed_temporal,
         })
     }
@@ -576,8 +571,8 @@ impl MuseGlimmerImageProcessor {
         }
         if candidates.is_empty() {
             candidates.push((
-                ideal_h.round().max(1.0) as usize,
-                ideal_w.round().max(1.0) as usize,
+                ideal_h.round_ties_even().max(1.0) as usize,
+                ideal_w.round_ties_even().max(1.0) as usize,
             ));
         }
         let source_ratio = height as f64 / width as f64;

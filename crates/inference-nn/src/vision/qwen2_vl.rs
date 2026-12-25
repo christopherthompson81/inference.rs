@@ -82,11 +82,6 @@ pub fn smart_resize(
     factor: usize,
     pixels: RangeInclusive<usize>,
 ) -> Result<(usize, usize)> {
-    if height < factor || width < factor {
-        inference_tensor::bail!(
-            "height:{height} or width:{width} must be larger than factor:{factor}"
-        );
-    }
     let ratio = height.max(width) as f64 / height.min(width) as f64;
     if ratio > MAX_ASPECT_RATIO {
         inference_tensor::bail!(
@@ -101,7 +96,9 @@ pub fn smart_resize(
     let (h, w) = sides(1.0, f64::round_ties_even);
     if h * w > max_pixels {
         let beta = ((height * width) as f64 / max_pixels as f64).sqrt();
-        let side = |side: usize| (side as f64 / beta / factor as f64).floor() as usize * factor;
+        let side = |side: usize| {
+            ((side as f64 / beta / factor as f64).floor() as usize * factor).max(factor)
+        };
         return Ok((side(height), side(width)));
     }
     if h * w < min_pixels {
@@ -109,6 +106,9 @@ pub fn smart_resize(
             (min_pixels as f64 / (height * width) as f64).sqrt(),
             f64::ceil,
         ));
+    }
+    if h * w == 0 {
+        inference_tensor::bail!("an image of {width}x{height} leaves no patches of {factor}");
     }
     Ok((h, w))
 }
@@ -196,11 +196,19 @@ mod tests {
 
     use super::*;
 
+    // of Transformers' `smart_resize`
     #[test]
-    fn a_side_halfway_between_two_multiples_goes_to_the_even_one() -> Result<()> {
+    fn sides_come_out_as_in_transformers() -> Result<()> {
+        // halfway between two multiples goes to the even one
         assert_eq!(smart_resize((70, 98), 28, 0..=1_000_000)?, (56, 112));
-        assert!(smart_resize((20, 140), 28, 0..=1_000_000).is_err());
+        // a side below one factor
+        assert_eq!(smart_resize((20, 140), 28, 0..=1_000_000)?, (28, 140));
+        assert_eq!(smart_resize((10, 50), 28, 3136..=1_000_000)?, (28, 140));
+        // shrunk no further than one factor
+        assert_eq!(smart_resize((30, 3000), 28, 0..=20_000)?, (28, 1400));
         assert!(smart_resize((28, 5601), 28, 0..=1_000_000).is_err());
+        // rounds to nothing, and no lower bound enlarges it
+        assert!(smart_resize((10, 10), 28, 0..=1_000_000).is_err());
         Ok(())
     }
 

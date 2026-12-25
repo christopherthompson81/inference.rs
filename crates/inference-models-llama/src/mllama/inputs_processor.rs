@@ -6,11 +6,11 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use image::{DynamicImage, imageops::FilterType};
+use image::DynamicImage;
 use inference_tensor::{Context, DType, Device, Result, Tensor};
 use inference_vision::{
-    ApplyTensorTransforms, ApplyTransforms, Normalize, Rescale, TensorTransforms, ToTensorNoNorm,
-    Transforms,
+    ApplyTensorTransforms, ApplyTransforms, Normalize, PilFilter, Rescale, TensorTransforms,
+    ToTensorNoNorm, Transforms,
 };
 use itertools::Itertools;
 use tokenizers::Tokenizer;
@@ -19,7 +19,7 @@ use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{ImagePreProcessor, PreprocessedImages},
     media::{build_mm_features_from_ranges, find_image_placeholder_ranges},
-    preprocessor_config::{PreProcessorConfig, ToFilter},
+    preprocessor_config::PreProcessorConfig,
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
         ModelInputs, MultimodalInputsProcessor, TextInputs,
@@ -756,18 +756,18 @@ impl MLlamaImageProcessor {
         let target_width = (image_width as usize).clamp(tile_size, canvas_width);
         let target_height = (image_height as usize).clamp(tile_size, canvas_height);
 
-        let scale_h = (target_height as f32) / (image_height as f32);
-        let scale_w = (target_width as f32) / (image_width as f32);
+        let scale_h = target_height as f64 / f64::from(image_height);
+        let scale_w = target_width as f64 / f64::from(image_width);
 
         if scale_w < scale_h {
             (
-                target_height.min((image_height as f32 * scale_w).floor() as usize),
+                target_height.min(((f64::from(image_height) * scale_w) as usize).max(1)),
                 target_width,
             )
         } else {
             (
                 target_height,
-                target_width.min((image_width as f32 * scale_h).floor() as usize),
+                target_width.min(((f64::from(image_width) * scale_h) as usize).max(1)),
             )
         }
     }
@@ -780,7 +780,7 @@ impl MLlamaImageProcessor {
         image: DynamicImage,
         size: &HashMap<String, u32>,
         max_image_tiles: usize,
-        filter: FilterType,
+        filter: PilFilter,
     ) -> Result<(DynamicImage, (usize, usize))> {
         let image_height = image.height();
         let image_width = image.width();
@@ -971,8 +971,12 @@ impl ImagePreProcessor for MLlamaImageProcessor {
                 .as_ref()
                 .context("`do_resize=false` is not supported, need `size`!")?;
 
-            let (image, aspect_ratio) =
-                self.resize(image, size, max_image_tiles, config.resampling.to_filter()?)?;
+            let (image, aspect_ratio) = self.resize(
+                image,
+                size,
+                max_image_tiles,
+                config.filter(PilFilter::Bilinear)?,
+            )?;
 
             // In transformers they rescale from [0, 255] to [0, 1]
             // at the end of resize:

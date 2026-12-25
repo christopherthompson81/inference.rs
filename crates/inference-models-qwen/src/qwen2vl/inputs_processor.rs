@@ -462,17 +462,9 @@ impl QwenVlSpec for Qwen2VLImageProcessor {
         self.preprocess(images, videos, config, device, (usize::MAX, usize::MAX))
     }
 
-    fn media_resize_factors(&self, config: &PreProcessorConfig) -> (Option<usize>, Option<usize>) {
-        let factor = if config.do_resize.is_none_or(|resize| resize) {
-            config
-                .patch_size
-                .zip(config.merge_size)
-                .and_then(|(patch_size, merge_size)| patch_size.checked_mul(merge_size))
-                .filter(|factor| *factor > 0)
-        } else {
-            None
-        };
-        (factor.filter(|_| self.max_edge.is_none()), factor)
+    fn resizes_media(&self, config: &PreProcessorConfig) -> (bool, bool) {
+        let resizes = config.do_resize.unwrap_or(true);
+        (resizes && self.max_edge.is_none(), resizes)
     }
 
     fn spatial_merge_size(&self, config: &PreProcessorConfig) -> Result<usize> {
@@ -746,19 +738,17 @@ mod tests {
 
     #[test]
     fn invalid_media_dimensions_are_validation_errors() {
-        let too_small = DynamicImage::new_rgb8(14, 28);
-        let error = validate_media_dimensions(&[too_small], Some(28)).unwrap_err();
-        assert!(error.is::<InputsProcessorValidationError>());
-
-        let extreme = DynamicImage::new_rgb8(201, 1);
-        let error = validate_media_dimensions(&[extreme], Some(1)).unwrap_err();
+        let empty = DynamicImage::new_rgb8(0, 28);
+        let error = validate_media_dimensions(&[empty], false).unwrap_err();
         assert!(error.is::<InputsProcessorValidationError>());
 
         let frames = [
-            DynamicImage::new_rgb8(28, 28),
             DynamicImage::new_rgb8(14, 28),
+            DynamicImage::new_rgb8(201, 1),
         ];
-        let error = validate_media_dimensions(&frames, Some(28)).unwrap_err();
+        validate_media_dimensions(&frames, false).unwrap();
+        validate_media_dimensions(&frames[..1], true).unwrap();
+        let error = validate_media_dimensions(&frames, true).unwrap_err();
         assert!(error.is::<InputsProcessorValidationError>());
     }
 
