@@ -6,7 +6,7 @@ use rubato::Resampler;
 
 use crate::media_inputs::preprocessor_config::PreProcessorConfig;
 
-pub(super) const MAX_AUDIO_SAMPLES: usize = 480_000;
+const MAX_AUDIO_SAMPLES: usize = 480_000;
 const DEFAULT_PAD_TO_MULTIPLE_OF: usize = 128;
 
 pub struct AudioProcessor {
@@ -23,7 +23,6 @@ pub struct AudioProcessor {
     padding_value: f32,
     per_bin_mean: Option<Vec<f64>>,
     per_bin_stddev: Option<Vec<f64>>,
-    max_audio_samples: usize,
     pad_to_multiple_of: usize,
     window: Vec<f32>,
     mel_filters: Vec<Vec<f32>>,
@@ -74,7 +73,6 @@ impl AudioProcessor {
             padding_value: config.padding_value.unwrap_or(0.0) as f32,
             per_bin_mean: config.per_bin_mean.clone(),
             per_bin_stddev: config.per_bin_stddev.clone(),
-            max_audio_samples: MAX_AUDIO_SAMPLES,
             pad_to_multiple_of: DEFAULT_PAD_TO_MULTIPLE_OF,
             window,
             mel_filters,
@@ -88,7 +86,11 @@ impl AudioProcessor {
     ) -> Result<(Tensor, Tensor, Vec<usize>)> {
         let processed = audio_inputs
             .iter()
-            .map(|audio| self.prepare_audio(audio))
+            .map(|audio| {
+                let mut samples = self.prepare_audio(audio)?;
+                samples.truncate(MAX_AUDIO_SAMPLES);
+                Ok(samples)
+            })
             .collect::<Result<Vec<_>>>()?;
 
         let max_len = processed.iter().map(std::vec::Vec::len).max().unwrap_or(0);
@@ -146,6 +148,7 @@ impl AudioProcessor {
         Ok((mel_tensor, mask_tensor, valid_frame_counts))
     }
 
+    /// The unified model's frames, of the whole clip: its published processor cuts none.
     pub fn process_raw_frame_audios(
         &self,
         audio_inputs: &[AudioInput],
@@ -209,21 +212,15 @@ impl AudioProcessor {
             dithered_samples
         };
 
-        let mut resampled = if audio_input.sample_rate != self.target_sample_rate {
+        if audio_input.sample_rate != self.target_sample_rate {
             self.resample(
                 &scaled_samples,
                 audio_input.sample_rate,
                 self.target_sample_rate,
-            )?
+            )
         } else {
-            scaled_samples
-        };
-
-        if resampled.len() > self.max_audio_samples {
-            resampled.truncate(self.max_audio_samples);
+            Ok(scaled_samples)
         }
-
-        Ok(resampled)
     }
 
     fn round_up_to_multiple(&self, value: usize, multiple: usize) -> usize {

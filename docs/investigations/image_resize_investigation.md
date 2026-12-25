@@ -186,3 +186,17 @@ file alone whenever it exists.
 
 Change: the sections go before the file, in the load and in the tuner. Where Transformers drops the rest of the file we keep it, as
 one struct holds the image and the audio settings; no published checkpoint has a key there that its section lacks.
+
+## Run 10 - 2026-12-25 01:43
+
+Question: does Gemma 4 12B cut a clip at 30 s?
+
+Command: `Gemma4UnifiedAudioFeatureExtractor` with the published settings on clips of 30, 45 and 600 s;
+`gemma4_sliding_pool_holds_the_longest_clip` (400 s).
+
+Finding: a fault. It gives 750, 1125 and 15001 tokens, and the prompt gets one placeholder for each; the `audio_seq_length` of
+750 in the published file is read by nothing. We gave 750 for all three. The other Gemma 4 models do cut at 480000 samples.
+
+Change: the 12B takes the whole clip. The sliding cache pool is still made for a clip of `audio_seq_length` tokens, as room for any
+clip would take 0.3 MB a token. A longer one runs where the pool holds it, about 5000 tokens (200 s) with the default four
+sequences, and is refused otherwise by the message that names its tokens, the room and the flags that enlarge it.

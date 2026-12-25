@@ -2,7 +2,6 @@ use serde::Deserialize;
 
 use inference_quant::QuantizedConfig;
 
-use super::audio_processing::MAX_AUDIO_SAMPLES;
 use crate::media_inputs::preprocessor_config::PreProcessorConfig;
 use crate::{layers::Activation, serde_default_fn};
 
@@ -501,13 +500,8 @@ impl Gemma4Config {
             }
             None => None,
         };
-        let heard = self.audio_config.as_ref().map(|audio| {
-            // the unified model takes one frame a token of all the processor keeps of a clip
-            match self.is_unified() {
-                true => MAX_AUDIO_SAMPLES.div_ceil(audio.input_feat_size()),
-                false => clip_soft_tokens(processor),
-            }
-        });
+        // the unified model's clips have no limit: the pool is made for the usual one, and refuses what it cannot hold
+        let heard = (self.audio_config.as_ref()).map(|_| clip_soft_tokens(processor));
         Ok(seen.max(heard))
     }
 
