@@ -422,10 +422,12 @@ pub struct CudaCapture {
 
 impl CudaCapture {
     pub fn begin(stream: &Arc<CudaStream>) -> inference_tensor::Result<Self> {
+        // taken first: another engine's capture restores the tracking before it lets go
+        let scope = capture_scope();
         let capture = Self {
             stream: stream.clone(),
             restore_event_tracking: disable_event_tracking_for_capture(stream),
-            _scope: capture_scope(),
+            _scope: scope,
         };
         stream
             .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
