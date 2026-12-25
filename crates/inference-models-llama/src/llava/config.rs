@@ -25,8 +25,6 @@ pub struct LLaVATextConfig {
     pub hidden_size: usize,
     #[serde(default = "default_intermediate_size")]
     pub intermediate_size: usize,
-    #[serde(default = "default_max_length")]
-    pub max_length: usize,
     pub max_position_embeddings: usize,
     pub model_type: String,
     #[serde(default = "default_num_attention_heads")]
@@ -57,7 +55,6 @@ impl LLaVATextConfig {
 serde_default_fn!(usize, default_num_hidden_layers, 32);
 serde_default_fn!(usize, default_hidden_size, 4096);
 serde_default_fn!(usize, default_intermediate_size, 11008);
-serde_default_fn!(usize, default_max_length, 4096);
 serde_default_fn!(usize, default_num_attention_heads, 32);
 serde_default_fn!(usize, default_num_key_value_heads, 32);
 serde_default_fn!(f32, default_rope_theta, 10000.0);

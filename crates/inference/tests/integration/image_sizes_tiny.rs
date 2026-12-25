@@ -4,10 +4,12 @@
 use std::path::Path;
 use std::time::Duration;
 
+use image::DynamicImage;
 use inference::error::Error;
 use inference::{
-    ApiErrorKind, EmbeddingModelBuilder, EmbeddingPart, Model, ModelDType, MultimodalModelBuilder,
-    VideoInput,
+    ApiErrorKind, AudioInput, EmbeddingModelBuilder, EmbeddingPart, Model, ModelDType,
+    MultimodalMessages, MultimodalModelBuilder, PagedAttentionMetaBuilder, RequestBuilder,
+    TextMessageRole, TextModelBuilder, VideoInput,
 };
 use tokio::task::JoinSet;
 
@@ -20,6 +22,8 @@ mod deepseek_ocr;
 mod gemma3;
 #[path = "../support/granite4_vision_tiny.rs"]
 mod granite4_vision;
+#[path = "../support/llama_tiny.rs"]
+mod llama;
 #[path = "../support/llava_tiny.rs"]
 mod llava;
 #[path = "../support/muse_glimmer_tiny.rs"]
@@ -28,6 +32,8 @@ mod muse_glimmer;
 mod paddleocr_vl;
 #[path = "../support/qwen_vl_tiny.rs"]
 mod qwen_vl;
+#[path = "../support/traces.rs"]
+mod traces;
 
 type Size = (u32, u32);
 type Build = fn() -> anyhow::Result<tempfile::TempDir>;
@@ -41,10 +47,30 @@ const MANY_TOKENS: [&str; 2] = ["step3p7", "step3_vl"];
 const SHORTER: [Size; 2] = [(1, 1000), (1000, 1)];
 const FRAMES: usize = 2;
 const FPS: f64 = 2.0;
+const SAMPLE_RATE: u32 = 16_000;
 const PATIENCE: Duration = Duration::from_secs(120);
 // what the thin pictures' tokens fit in
 const CONTEXT: usize = 4096;
 const AT_ONCE: usize = 4;
+const KEPT_PREFIXES: usize = 16;
+// the others' windows or recurrent state keep these short prompts out of the cache in one of the two modes
+const KEEPING: [&str; 8] = [
+    "minimax_m3_vl",
+    "llava15",
+    "llava_next",
+    "glm4v",
+    "kimi_vl",
+    "qwen2_vl",
+    "internvl",
+    "step3_vl",
+];
+// what LLaVA's tiny tokenizer spells `<image>` in, more than its picture takes
+const SPELLED_PLACEHOLDER: usize = 8;
+const SHORT_REPLY: usize = 3;
+// longer than the blocks a prefix is kept in
+const LONG_PROMPT: &str =
+    "Describe what the picture shows from left to right, then from top to bottom.";
+const KEPT_TOLERANCE: f32 = 1e-3;
 
 const VIDEO_MODELS: [&str; 19] = [
     "qwen2_vl",
@@ -67,6 +93,9 @@ const VIDEO_MODELS: [&str; 19] = [
     "minicpmv4_7_moe",
     "mimo_v2_mm",
 ];
+
+// the model reads video, but this checkpoint's chat template gives it no place
+const UNPLACED_VIDEO: [&str; 3] = ["glm5v", "lighton_ocr3", "minicpmv4_7"];
 
 // what a model's published processor refuses; every other size has an answer
 fn refused(name: &str, video: bool) -> Vec<Size> {
@@ -127,25 +156,38 @@ fn built() -> Vec<(&'static str, Build)> {
     ]
 }
 
-fn lengthen(config: &mut serde_json::Value) {
+fn set_context(config: &mut serde_json::Value, context: usize) {
     for (key, value) in config.as_object_mut().into_iter().flatten() {
-        if key == "max_position_embeddings" {
-            *value = CONTEXT.into();
+        if ["max_position_embeddings", "model_max_length"].contains(&key.as_str()) {
+            *value = context.into();
         }
-        lengthen(value);
+        set_context(value, context);
     }
 }
 
-// a prefix kept from one picture's prompt would change how the next is prepared
-async fn load(dir: &Path) -> anyhow::Result<Model> {
+async fn load(dir: &Path, kept_prefixes: Option<usize>, paged_attn: bool) -> anyhow::Result<Model> {
+    load_with_context(dir, CONTEXT, kept_prefixes, paged_attn).await
+}
+
+async fn load_with_context(
+    dir: &Path,
+    context: usize,
+    kept_prefixes: Option<usize>,
+    paged_attn: bool,
+) -> anyhow::Result<Model> {
     let path = dir.join("config.json");
     let mut config = serde_json::from_slice(&std::fs::read(&path)?)?;
-    lengthen(&mut config);
+    set_context(&mut config, context);
     std::fs::write(path, config.to_string())?;
     let builder = MultimodalModelBuilder::new(dir.to_string_lossy())
         .with_dtype(ModelDType::F32)
-        .with_prefix_cache_n(None)
+        .with_prefix_cache_n(kept_prefixes)
         .with_force_cpu();
+    let builder = if paged_attn {
+        builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+    } else {
+        builder
+    };
     Ok(builder.build().await?)
 }
 
@@ -175,7 +217,8 @@ async fn fault(model: &Model, size: Size, video: bool, refused: bool) -> Option<
 
 async fn faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
     let mut faults = Vec::new();
-    let model = load(dir.path()).await?;
+    // a prefix kept from one picture's prompt would change how the next is prepared
+    let model = load(dir.path(), None, false).await?;
     let long = if MANY_TOKENS.contains(&name.as_str()) {
         &SHORTER[..]
     } else {
@@ -196,9 +239,142 @@ async fn faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<Stri
     Ok(faults)
 }
 
-async fn assert_faultless(
+fn asking(turns: &[Vec<&DynamicImage>]) -> RequestBuilder {
+    let mut messages = MultimodalMessages::new();
+    for (turn, pictures) in turns.iter().enumerate() {
+        if turn > 0 {
+            messages = messages.add_message(TextMessageRole::Assistant, "A picture.");
+        }
+        let pictures = pictures.iter().copied().cloned().collect();
+        messages = messages.add_image_message(TextMessageRole::User, LONG_PROMPT, pictures);
+    }
+    RequestBuilder::from(messages)
+}
+
+// Prompts that share a prefix ahead of new pictures, behind the first of them, and all through: with prefixes kept they
+// are answered as without.
+async fn prefix_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
+    let first = picture(PLAIN);
+    let (second, third) = (first.rotate180(), first.fliph());
+    let asked = [
+        ("one", vec![vec![&first]]),
+        ("another", vec![vec![&second]]),
+        ("a second turn", vec![vec![&first], vec![&second]]),
+        ("two", vec![vec![&first, &second]]),
+        ("one kept, one new", vec![vec![&first, &third]]),
+        ("both kept", vec![vec![&first, &third]]),
+    ];
+    let mut faults = Vec::new();
+    for paged_attn in [false, true] {
+        let plain = load(dir.path(), None, paged_attn).await?;
+        let keeping = load(dir.path(), Some(KEPT_PREFIXES), paged_attn).await?;
+        let mut kept = 0;
+        for (what, turns) in &asked {
+            let reply = traces::greedy(&plain, asking(turns), SHORT_REPLY).await;
+            // some templates take one picture, or one turn with pictures
+            let Ok((expected, _)) = reply else {
+                continue;
+            };
+            let place = format!("{name} {what}, paged {paged_attn}");
+            match traces::greedy(&keeping, asking(turns), SHORT_REPLY).await {
+                Ok((reply, cached)) => {
+                    kept += cached;
+                    if !traces::close(&reply, &expected, KEPT_TOLERANCE) {
+                        faults.push(format!(
+                            "{place}, {cached} kept: {reply:?}, without: {expected:?}"
+                        ));
+                    }
+                }
+                Err(e) => faults.push(format!("{place}: {e:#}")),
+            }
+        }
+        if kept == 0 && KEEPING.contains(&name.as_str()) {
+            faults.push(format!("{name}, paged {paged_attn}: no prefix kept"));
+        }
+    }
+    Ok(faults)
+}
+
+// A prompt that its picture takes one token past the context is refused, one that fits is not.
+async fn context_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
+    let request = || image_request("Describe.", vec![picture(PLAIN)], 1);
+    let model = load(dir.path(), None, false).await?;
+    let tokens = model
+        .send_chat_request(request())
+        .await?
+        .usage
+        .prompt_tokens;
+    let mut faults = Vec::new();
+    for context in [tokens + SPELLED_PLACEHOLDER, tokens - 1] {
+        let model = load_with_context(dir.path(), context, None, false).await?;
+        let answer = model.send_chat_request(request()).await;
+        let right = match &answer {
+            Ok(_) => context > tokens,
+            Err(Error::Api(e)) => {
+                let named = format!("tokens exceed the {context}-token context");
+                context < tokens
+                    && e.kind == ApiErrorKind::InvalidRequest
+                    && e.message.contains(&named)
+            }
+            Err(_) => false,
+        };
+        if !right {
+            let answer = answer.map(|_| "answered");
+            faults.push(format!("{name}, {tokens} tokens in {context}: {answer:?}"));
+        }
+    }
+    Ok(faults)
+}
+
+// A medium the model's card does not list is refused by name, and the card lists video where the model reads it.
+async fn media_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
+    let model = load(dir.path(), None, false).await?;
+    let card = serde_json::to_value(model.models()?)?;
+    let read = card["data"][0]["modalities"]["input"].clone();
+    let reads = |medium: &str| read.as_array().unwrap().iter().any(|m| m == medium);
+    let clip = VideoInput::from_frames(vec![picture(PLAIN); FRAMES], FPS, None);
+    let sound = AudioInput {
+        samples: vec![0.1; SAMPLE_RATE as usize],
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+    };
+    let heard =
+        MultimodalMessages::new().add_audio_message(TextMessageRole::User, "Hear.", vec![sound]);
+    let mut faults = Vec::new();
+    let unplaced = UNPLACED_VIDEO.contains(&name.as_str());
+    if reads("video") != (unplaced || VIDEO_MODELS.contains(&name.as_str())) {
+        faults.push(format!("{name} lists {read}"));
+    }
+    for (medium, request) in [
+        ("video", video_request("Watch.", vec![clip], 1)),
+        ("audio", RequestBuilder::from(heard).set_sampler_max_len(1)),
+    ] {
+        let answer = model.send_chat_request(request).await;
+        let right = match &answer {
+            Ok(_) => reads(medium) && !(medium == "video" && unplaced),
+            Err(Error::Api(e)) => {
+                let named = e.message.contains(&format!("takes no {medium} input"));
+                e.kind == ApiErrorKind::InvalidRequest
+                    && named != reads(medium)
+                    && (named || (medium == "video" && unplaced))
+            }
+            Err(_) => false,
+        };
+        if !right {
+            let answer = answer.map(|_| "answered");
+            faults.push(format!("{name} {medium}: {answer:?}"));
+        }
+    }
+    Ok(faults)
+}
+
+async fn assert_faultless<F>(
     checkpoints: Vec<(String, anyhow::Result<tempfile::TempDir>)>,
-) -> anyhow::Result<()> {
+    faults: fn(String, tempfile::TempDir) -> F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<Vec<String>>> + Send + 'static,
+{
     let mut found = Vec::new();
     let mut running = JoinSet::new();
     for (name, dir) in checkpoints {
@@ -214,26 +390,72 @@ async fn assert_faultless(
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn built_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
+fn built_checkpoints() -> Vec<(String, anyhow::Result<tempfile::TempDir>)> {
     let checkpoints = built().into_iter();
-    assert_faultless(
-        checkpoints
-            .map(|(name, build)| (name.to_string(), build()))
-            .collect(),
-    )
-    .await
+    checkpoints
+        .map(|(name, build)| (name.to_string(), build()))
+        .collect()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn fixture_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
+fn fixture_checkpoints() -> anyhow::Result<Vec<(String, anyhow::Result<tempfile::TempDir>)>> {
     let mut checkpoints = Vec::new();
     for entry in std::fs::read_dir(FIXTURES)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         checkpoints.push((name, copied(&entry.path(), false)));
     }
-    assert_faultless(checkpoints).await
+    Ok(checkpoints)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn built_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
+    assert_faultless(built_checkpoints(), faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fixture_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
+    assert_faultless(fixture_checkpoints()?, faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_prefix_changes_no_built_models_answer() -> anyhow::Result<()> {
+    assert_faultless(built_checkpoints(), prefix_faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_prefix_changes_no_fixture_models_answer() -> anyhow::Result<()> {
+    assert_faultless(fixture_checkpoints()?, prefix_faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_past_the_context_is_refused() -> anyhow::Result<()> {
+    let mut checkpoints = built_checkpoints();
+    checkpoints.extend(fixture_checkpoints()?);
+    assert_faultless(checkpoints, context_faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_medium_the_model_does_not_read_is_refused() -> anyhow::Result<()> {
+    let mut checkpoints = built_checkpoints();
+    checkpoints.extend(fixture_checkpoints()?);
+    assert_faultless(checkpoints, media_faults).await?;
+
+    let dir = llama::tiny_llama_checkpoint()?;
+    let model = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_force_cpu()
+        .build()
+        .await?;
+    let answer = model.send_chat_request(image_request("Describe.", vec![picture(PLAIN)], 1));
+    match answer.await {
+        Err(Error::Api(e)) if e.kind == ApiErrorKind::InvalidRequest => {
+            assert!(e.message.contains("takes no image input"), "{}", e.message)
+        }
+        answer => panic!(
+            "a text model and a picture: {:?}",
+            answer.map(|_| "answered")
+        ),
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

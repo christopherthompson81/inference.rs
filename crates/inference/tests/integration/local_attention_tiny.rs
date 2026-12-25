@@ -463,7 +463,7 @@ async fn a_gpt_oss_eagle3_drafter_keeps_paged_output() -> anyhow::Result<()> {
 }
 
 // Gemma 4's 31B layout in miniature: sliding layers beside a global one with K as V and a proportional partial RoPE
-fn tiny_gemma4() -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn tiny_gemma4() -> anyhow::Result<tempfile::TempDir> {
     let layer_types = (0..GEMMA4_LAYERS)
         .map(|layer| {
             if layer + 1 == GEMMA4_LAYERS {

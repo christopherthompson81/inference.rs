@@ -1,7 +1,8 @@
 use inference_protocol::chat_template::{ChatTemplate, is_chat_template_request_error};
 
 use crate::{
-    AudioInput, ModelCategory, RequestMessage, Response, VideoInput,
+    AudioInput, ModelCategory, RequestMessage, Response, SupportedModality, VideoInput,
+    panics::contain_panic,
     pipeline::{
         KvCache, NormalCache, is_inputs_processor_validation_error,
         llg::llg_grammar_from_constraint,
@@ -142,6 +143,42 @@ fn take_audio(audio: &mut AudioInput) -> AudioInput {
         sample_rate: audio.sample_rate,
         channels: audio.channels,
     }
+}
+
+fn is_generative(category: &ModelCategory) -> bool {
+    matches!(
+        category,
+        ModelCategory::Text | ModelCategory::Multimodal { .. }
+    )
+}
+
+// The first medium the messages hold that is not among what the model reads.
+fn unread_medium(messages: &RequestMessage, read: &[SupportedModality]) -> Option<&'static str> {
+    let (images, audios, videos) = match messages {
+        RequestMessage::MultimodalChat {
+            images,
+            audios,
+            videos,
+            ..
+        } => (images.len(), audios.len(), videos.len()),
+        RequestMessage::MultimodalTokens { images, audios, .. } => (images.len(), audios.len(), 0),
+        _ => return None,
+    };
+    [
+        (images, SupportedModality::Vision, "image"),
+        (audios, SupportedModality::Audio, "audio"),
+        (videos, SupportedModality::Video, "video"),
+    ]
+    .into_iter()
+    .find(|(held, modality, _)| *held > 0 && !read.contains(modality))
+    .map(|(.., medium)| medium)
+}
+
+fn over_context(tokens: usize, max_len: usize) -> String {
+    format!(
+        "the prompt's {tokens} tokens exceed the {max_len}-token context the model was loaded with (a device or setting \
+         can cap it below the model's window; the load log says which)"
+    )
 }
 
 // Fields of the request message the per-choice loop needs after the message itself is consumed for the prompt.
@@ -880,6 +917,18 @@ impl Engine {
             _ => Ok(()),
         };
         let late_interaction = pipeline.late_interaction().is_some();
+        if is_text_generation && is_generative(&category) {
+            let read = &pipeline.get_metadata().modalities.input;
+            if let Some(medium) = unread_medium(&request.messages, read) {
+                return Err(Box::new(Response::ValidationError(
+                    format!(
+                        "the model `{}` as loaded takes no {medium} input",
+                        pipeline.name()
+                    )
+                    .into(),
+                )));
+            }
+        }
         drop(pipeline);
         match (category, &request.messages) {
             (
@@ -1302,10 +1351,7 @@ impl Engine {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             (pipeline.category(), pipeline.get_metadata().max_seq_len)
         };
-        let is_generative = matches!(
-            category,
-            ModelCategory::Text | ModelCategory::Multimodal { .. }
-        );
+        let is_generative = is_generative(&category);
         if !(is_generative || matches!(category, ModelCategory::Embedding))
             || prompt_tokens.len() <= max_len
         {
@@ -1314,10 +1360,8 @@ impl Engine {
         if !truncate_sequence {
             return Err(Box::new(Response::ValidationError(
                 format!(
-                    "the prompt's {} tokens exceed the {max_len}-token context the model was loaded with (a device or \
-                     setting can cap it below the model's window; the load log says which), perhaps consider using \
-                     `truncate_sequence`?",
-                    prompt_tokens.len()
+                    "{}, perhaps consider using `truncate_sequence`?",
+                    over_context(prompt_tokens.len(), max_len)
                 )
                 .into(),
             )));
@@ -1620,23 +1664,38 @@ impl Engine {
         pipeline
             .encode_prompt_media(seq)
             .map_err(|error| Box::new(Response::InternalError(error.into())))?;
-        pipeline
-            .get_processor()
-            .inputs_processor()
-            .prepare_for_paged_prompt_planning(
-                pipeline.tokenizer(),
-                &mut [&mut *seq],
-                &pipeline.device(),
-                pipeline.get_input_processor_config(),
-                None,
-            )
-            .map_err(|error| {
-                Box::new(if is_inputs_processor_validation_error(&error) {
-                    Response::ValidationError(error.into())
-                } else {
-                    Response::InternalError(error.into())
-                })
+        // what a panic leaves half done is this sequence's, which no scheduler, cache or slot holds yet
+        contain_panic("reading a request's media", || {
+            pipeline
+                .get_processor()
+                .inputs_processor()
+                .prepare_for_paged_prompt_planning(
+                    pipeline.tokenizer(),
+                    &mut [&mut *seq],
+                    &pipeline.device(),
+                    pipeline.get_input_processor_config(),
+                    None,
+                )
+        })
+        .map_err(|error| {
+            Box::new(if is_inputs_processor_validation_error(&error) {
+                Response::ValidationError(error.into())
+            } else {
+                Response::InternalError(error.into())
             })
+        })?;
+        // the prompt was fitted to the context before its placeholders became the media's tokens
+        let (len, max_len) = (seq.get_toks().len(), pipeline.get_metadata().max_seq_len);
+        if is_generative(&pipeline.category()) && len > max_len {
+            return Err(Box::new(Response::ValidationError(
+                format!(
+                    "{}, and a prompt is not truncated within its images, audio and video",
+                    over_context(len, max_len)
+                )
+                .into(),
+            )));
+        }
+        Ok(())
     }
 
     fn assign_recurrent_slot(&self, seq: &mut Sequence) -> Result<(), Box<Response>> {

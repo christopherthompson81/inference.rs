@@ -603,6 +603,9 @@ impl MetadataMixin for DecoderPipeline {
         }
     }
     fn cleanup_cuda_graphs(&self) {
+        // also runs after a step that panicked
+        self.core.clear_poison();
+        self.model.cache().clear_poison();
         #[cfg(feature = "vulkan")]
         self.core
             .vulkan_replay
@@ -1242,6 +1245,11 @@ impl DecoderPipeline {
         ) else {
             return Ok(());
         };
+        // before the pad slot, which only a captured graph would give back
+        let graphs = self.core.cuda_decode_graph.lock();
+        if graphs.expect("CUDA graph mutex poisoned").disabled() {
+            return Ok(());
+        }
         let speculative = self.model.has_speculative_proposer();
         let graph_plans = self
             .model
@@ -1282,9 +1290,6 @@ impl DecoderPipeline {
             .cuda_decode_graph
             .lock()
             .expect("CUDA graph mutex poisoned");
-        if state.disabled() {
-            return Ok(());
-        }
         let start = std::time::Instant::now();
         let mut captured = 0usize;
         let runtime_max_bucket =
@@ -2082,6 +2087,23 @@ impl Pipeline for DecoderPipeline {
         {
             self.model.log_speculative_attach(&info);
         }
+        Ok(())
+    }
+
+    fn release_ended_engine(&mut self, sequence_ids: &[usize]) -> inference_tensor::Result<()> {
+        self.cleanup_cuda_graphs();
+        self.reclaim_cuda_graph_memory(usize::MAX);
+        // before the drafters, whose release would write into slots that are owned still
+        self.model.cache().release_ended_engine()?;
+        self.model.release_speculative_sequences(sequence_ids)?;
+        if let Some(model) = self.model.multimodal() {
+            model.reset_model_specific_state();
+        }
+        self.last_prompt_attention.clear_poison();
+        *self
+            .last_prompt_attention
+            .lock()
+            .expect("prompt attention mutex poisoned") = None;
         Ok(())
     }
 

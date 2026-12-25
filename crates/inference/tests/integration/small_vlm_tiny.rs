@@ -1171,7 +1171,7 @@ async fn dots3_note_refuses_videos_and_answers_on() -> anyhow::Result<()> {
         MultimodalMessages::new().add_multimodal_message(TextMessageRole::User, "What?", media);
     let refusal = model.send_chat_request(messages).await.unwrap_err();
     let refusal = refusal.to_string();
-    anyhow::ensure!(refusal.contains("takes no videos"), "{refusal}");
+    anyhow::ensure!(refusal.contains("takes no video input"), "{refusal}");
     difference(&model, &golden, &golden.chats[1]).await?;
     Ok(())
 }

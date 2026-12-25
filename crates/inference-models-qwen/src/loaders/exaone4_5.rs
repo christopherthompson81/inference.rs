@@ -61,7 +61,11 @@ impl MultimodalModelLoader for Exaone4_5Loader {
     }
     fn modalities(&self, _config: &str) -> Result<Modalities> {
         Ok(Modalities {
-            input: vec![SupportedModality::Text, SupportedModality::Vision],
+            input: vec![
+                SupportedModality::Text,
+                SupportedModality::Vision,
+                SupportedModality::Video,
+            ],
             output: vec![SupportedModality::Text],
         })
     }

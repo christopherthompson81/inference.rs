@@ -1281,16 +1281,16 @@ fn stream_step(
             Ok(update(String::new(), None))
         }
         TranscriptionStreamOp::Push(pcm) => {
-            let session = sessions.get_mut(&id).ok_or_else(|| unknown_session(id))?;
+            // back only once the push has succeeded, which also drops it if the push panics
+            let mut session = sessions.remove(&id).ok_or_else(|| unknown_session(id))?;
             session.last_used = Instant::now();
             let delta = session
                 .resampler
                 .push(pcm)
-                .and_then(|pcm| asr.push(&mut session.stream, &pcm));
-            if delta.is_err() {
-                sessions.remove(&id);
-            }
-            Ok(update(delta.map_err(|e| e.to_string())?, None))
+                .and_then(|pcm| asr.push(&mut session.stream, &pcm))
+                .map_err(|e| e.to_string())?;
+            sessions.insert(id, session);
+            Ok(update(delta, None))
         }
         TranscriptionStreamOp::Finish => {
             let mut session = sessions.remove(&id).ok_or_else(|| unknown_session(id))?;

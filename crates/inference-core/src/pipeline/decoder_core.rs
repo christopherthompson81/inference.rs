@@ -42,6 +42,20 @@ pub(crate) struct DecoderCore {
     pub switch_adapters: Option<Arc<crate::adapter::SwitchAdapters>>,
 }
 
+impl DecoderCore {
+    /// Makes the locks usable again after a step that panicked holding one.
+    pub fn clear_poison(&self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.cuda_decode_graph.clear_poison();
+            self.cuda_sparse_rejection.clear_poison();
+        }
+        #[cfg(feature = "vulkan")]
+        self.vulkan_replay.clear_poison();
+        self.speculative_autotuner.clear_poison();
+    }
+}
+
 /// What the constructor reads from a loaded model.
 pub(crate) struct LoadedModelView<'a> {
     pub target: &'a dyn SpeculativeTargetMixin,

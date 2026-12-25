@@ -21,6 +21,7 @@ mod eagle3_tiny;
 mod embedding_gemma2_tiny;
 mod embedding_tiny;
 mod encoder_attention_tiny;
+mod engine_recovery_tiny;
 mod ernie4_5_tiny;
 mod exaone_tiny;
 mod falcon_h1_tiny;

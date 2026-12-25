@@ -35,7 +35,7 @@ const VOCAB: usize = 266;
 const HIDDEN: usize = 64;
 pub(crate) const HEAD_DIM: usize = 32;
 // 32 decodes through the gather, which a graph cannot capture
-const GRAPH_HEAD_DIM: usize = 64;
+pub(crate) const GRAPH_HEAD_DIM: usize = 64;
 const PARTIAL_ROTARY_FACTOR: f64 = 0.25;
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
@@ -436,7 +436,7 @@ async fn hybrid_builtin_mtp_replays_verify_graphs() -> anyhow::Result<()> {
 }
 
 // A v1 DFlash drafter sized to the graph fixture: it reuses the target's embeddings and head, and taps two layers.
-fn tiny_dflash(window: usize) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn tiny_dflash(window: usize) -> anyhow::Result<tempfile::TempDir> {
     tiny_drafter::tiny_drafter(
         &DRAFTER_TARGET,
         serde_json::json!({

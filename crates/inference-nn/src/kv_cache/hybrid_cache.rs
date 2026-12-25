@@ -2703,6 +2703,43 @@ impl HybridCache {
         Ok(())
     }
 
+    /// Frees every slot, whoever owns it and however far its allocation got: the engine that knew the owners has ended.
+    pub fn release_ended_engine(&mut self) -> Result<()> {
+        for slot_idx in 0..self.slot_owners.len() {
+            let mut held = self.slot_owners[slot_idx].is_some();
+            for cache in &mut self.caches {
+                if let HybridLayerCache::Recurrent(pool) = cache
+                    && pool.is_allocated(slot_idx)
+                {
+                    pool.clear_pending_transition_slot(slot_idx)?;
+                    pool.clear_deferred_state_slot(slot_idx)?;
+                    pool.free(slot_idx);
+                    held = true;
+                }
+            }
+            if held {
+                self.pristine_zero_slots[slot_idx] = false;
+            }
+        }
+        for cache in &mut self.caches {
+            if let HybridLayerCache::Attention(kv) = cache {
+                kv.reset();
+            }
+        }
+        if let Some(dsv4) = &mut self.dsv4_compressor {
+            dsv4.reset_all();
+        }
+        self.slot_owners.fill(None);
+        self.initialized_slots.fill(false);
+        self.last_released_sequence_owners.fill(None);
+        self.committed_lanes.fill(0);
+        self.graph_pad_slot = None;
+        self.clear_recurrent_captures();
+        self.clear_state_indices();
+        self.publish_recurrent_slot_metrics();
+        Ok(())
+    }
+
     /// Reset the attention caches and only the given recurrent slots; other sequences keep their state.
     pub fn reset_attention_and_slots(&mut self, slots: &[usize]) -> Result<()> {
         for &slot in slots {
@@ -4395,6 +4432,55 @@ mod tests {
         let late = cache.allocate_seq(capacity + 1)?;
         assert!(!cache.restore_recurrent_snapshot(capacity + 1, late, snapshot)?);
         assert_eq!(cache.recurrent_capacity(), 2 * capacity);
+        Ok(())
+    }
+
+    // What a panic leaves: owned slots of every kind, one allocated by a pool alone, and a poisoned lock.
+    #[test]
+    fn releasing_an_ended_engine_frees_every_slot_and_the_lock() -> Result<()> {
+        let cache = HybridCache::new(
+            config(vec![HybridLayerType::Recurrent, HybridLayerType::Recurrent]),
+            DType::F32,
+            &[Device::Cpu, Device::Cpu],
+        )?;
+        let capacity = cache.recurrent_capacity();
+        let shared =
+            crate::kv_cache::EitherCache::Hybrid(std::sync::Arc::new(std::sync::Mutex::new(cache)));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cache = shared.hybrid();
+            let slot = cache.allocate_seq(1).unwrap();
+            let ones = RecurrentStateSnapshot {
+                conv_state: Tensor::ones((1, 2, 3), DType::F32, &Device::Cpu).unwrap(),
+                recurrent_state: Tensor::ones((1, 2, 2), DType::F32, &Device::Cpu).unwrap(),
+                state_layout: RecurrentStateLayout::Opaque,
+            };
+            cache
+                .restore_recurrent_state(1, slot, &[ones.clone(), ones])
+                .unwrap();
+            cache
+                .store_recurrent_snapshot(1, slot, SNAPSHOT_TOKENS)
+                .unwrap()
+                .expect("an idle slot");
+            cache.graph_pad_slot().unwrap().expect("a pad slot");
+            cache.install_sequence_state_indices(&[(1, slot)]).unwrap();
+            let idle = cache.slot_owners.iter().position(Option::is_none).unwrap();
+            let HybridLayerCache::Recurrent(pool) = cache.get_mut(0).unwrap() else {
+                unreachable!()
+            };
+            pool.allocate_at(idle).unwrap();
+            panic!("a forward holding the cache");
+        }));
+        assert!(panicked.is_err());
+
+        shared.release_ended_engine()?;
+        let mut cache = shared.hybrid();
+        assert_eq!(cache.recurrent_slots_used(), 0);
+        assert!(cache.state_indices().is_none());
+        for sequence_id in 0..capacity {
+            let slot = cache.allocate_seq(sequence_id)?;
+            assert_eq!(slot_sums(&cache, slot)?, (0.0, 0.0));
+        }
+        assert_eq!(cache.recurrent_capacity(), capacity);
         Ok(())
     }
 

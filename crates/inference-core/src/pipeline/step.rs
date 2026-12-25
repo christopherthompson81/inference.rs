@@ -21,6 +21,7 @@ use super::{
 use crate::{
     IntervalLogger, Response,
     paged_attention::PagedAttentionMeta,
+    panics::contain_panic,
     pipeline::text_models_inputs_processor::NoncausalMmContext,
     prefix_cacher::PrefixCacheManagerV2,
     sequence::{SeqStepType, Sequence, SequenceState, StopReason},
@@ -254,19 +255,22 @@ impl dyn Pipeline {
         ctx: &StepCtx<'_>,
         paged_metadata: Option<PagedAttentionMeta>,
     ) -> anyhow::Result<InputProcessorOutput> {
-        self.get_processor().inputs_processor().process_inputs(
-            self.tokenizer(),
-            seqs,
-            ctx.is_prompt,
-            &self.device(),
-            self.get_metadata().no_kv_cache,
-            None,
-            ctx.return_raw_logits,
-            self.get_metadata().sliding_window,
-            self.get_input_processor_config(),
-            paged_metadata,
-            self.device_mapper(),
-        )
+        // before the forward, so a panic has touched only these sequences, which the step's failure ends
+        contain_panic("preparing a step's inputs", || {
+            self.get_processor().inputs_processor().process_inputs(
+                self.tokenizer(),
+                seqs,
+                ctx.is_prompt,
+                &self.device(),
+                self.get_metadata().no_kv_cache,
+                None,
+                ctx.return_raw_logits,
+                self.get_metadata().sliding_window,
+                self.get_input_processor_config(),
+                paged_metadata,
+                self.device_mapper(),
+            )
+        })
     }
 
     /// Whether a forward keeps its causal logits batched for device-side sampling or verification.

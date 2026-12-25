@@ -30,6 +30,7 @@ uuid.workspace = true
 inference-json.workspace = true
 inference-tensor.workspace = true
 futures.workspace = true
+metrics-exporter-prometheus.workspace = true
 metrics-util.workspace = true
 indicatif.workspace = true
 inference-audio.workspace = true

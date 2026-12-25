@@ -306,6 +306,10 @@ impl Pipeline for AnyMoePipeline {
         get_mut_arcmutex!(self.target).attach_speculative_with_runtime(config, runtime)
     }
 
+    fn release_ended_engine(&mut self, sequence_ids: &[usize]) -> inference_tensor::Result<()> {
+        get_mut_arcmutex!(self.target).release_ended_engine(sequence_ids)
+    }
+
     fn release_speculative_sequences(&mut self, seq_ids: &[usize]) -> inference_tensor::Result<()> {
         get_mut_arcmutex!(self.target).release_speculative_sequences(seq_ids)
     }

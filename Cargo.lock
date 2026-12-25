@@ -2497,6 +2497,7 @@ dependencies = [
  "inference-quant",
  "inference-recon",
  "inference-tensor",
+ "metrics-exporter-prometheus",
  "metrics-util",
  "rand 0.9.4",
  "rand_distr",

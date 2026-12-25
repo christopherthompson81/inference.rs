@@ -1599,6 +1599,16 @@ pub trait Pipeline:
         Ok(())
     }
 
+    /// Frees whatever the sequences of an engine that ended without finishing them held, `sequence_ids` being all it
+    /// ever numbered, so that the next engine starts as on a freshly loaded model.
+    fn release_ended_engine(&mut self, sequence_ids: &[usize]) -> inference_tensor::Result<()> {
+        // the graphs' pad slot goes with the slots below, and speculative state is flushed into slots no longer owned
+        self.cleanup_cuda_graphs();
+        self.reclaim_cuda_graph_memory(usize::MAX);
+        self.cache().release_ended_engine()?;
+        self.release_speculative_sequences(sequence_ids)
+    }
+
     fn flush_recurrent_speculative_transitions(
         &self,
         _seq_ids: &[usize],

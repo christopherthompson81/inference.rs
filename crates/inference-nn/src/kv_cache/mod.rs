@@ -486,6 +486,11 @@ impl Cache {
         get_mut_arcmutex!(self.cache)
     }
 
+    fn clear_poison(&self) {
+        self.cache.clear_poison();
+        self.draft_cache.clear_poison();
+    }
+
     pub fn draft_lock(&self) -> MutexGuard<'_, LayerCaches> {
         get_mut_arcmutex!(self.draft_cache)
     }

@@ -1,7 +1,7 @@
 //! An MTP head's drafter forward replayed from a CUDA graph per row shape: eager, its ~100 launches cost more host
 //! time than its kernels take (qwen4exp investigation Run 57). Qwen3.5's head and the shared decoder's use it.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use inference_tensor::cuda_backend::cudarc::driver::sys;
 use inference_tensor::{Device, Result, Tensor, TensorId, Var};
@@ -397,7 +397,7 @@ impl Graphs for CapturedGraphs {
             decode_rows: run.decode_rows.graph_key(),
             kv: run.kv.clone(),
         };
-        let mut state = self.0.lock().expect("MTP graphs poisoned");
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.failed.contains(&key) {
             return Ok(None);
         }
@@ -454,7 +454,7 @@ impl Graphs for CapturedGraphs {
     }
 
     fn evict_lru(&self, max_entries: usize) -> usize {
-        let mut state = self.0.lock().expect("MTP graphs poisoned");
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let count = max_entries.min(state.entries.len());
         let evicted = state.entries.drain(..count).collect::<Vec<_>>();
         record_cuda_graph_resident_entries(CudaGraphComponent::Mtp, state.entries.len());
@@ -472,7 +472,8 @@ impl Graphs for CapturedGraphs {
 
 impl Drop for CapturedGraphs {
     fn drop(&mut self) {
-        let entries = std::mem::take(&mut self.0.get_mut().expect("MTP graphs poisoned").entries);
+        let state = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let entries = std::mem::take(&mut state.entries);
         record_cuda_graph_resident_entries(CudaGraphComponent::Mtp, 0);
         release(entries);
     }

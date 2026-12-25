@@ -23,7 +23,6 @@ fn llava_llama_prefill() -> Result<()> {
         "text_config": {
             "hidden_size": 32,
             "intermediate_size": 48,
-            "max_length": 64,
             "max_position_embeddings": 64,
             "model_type": "llama",
             "num_attention_heads": 4,

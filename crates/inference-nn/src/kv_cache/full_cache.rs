@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use inference_tensor::Tensor;
+use inference_tensor::{Result, Tensor};
 
 use super::{Cache, HybridCache, NormalCache};
 use crate::gdn::RecurrentBatchKind;
@@ -41,6 +41,33 @@ impl EitherCache {
             Self::Normal(_) => panic!("Got normal cache, expected hybrid cache."),
             Self::Full(_) => panic!("Got full cache, expected hybrid cache."),
         }
+    }
+
+    /// Makes the locks usable again after a forward that panicked holding one.
+    pub fn clear_poison(&self) {
+        match self {
+            Self::Normal(normal) => normal.clear_poison(),
+            Self::Full(full) => full.clear_poison(),
+            Self::Hybrid(hybrid) => hybrid.clear_poison(),
+        }
+    }
+
+    /// Empties the cache of what an ended engine's sequences left.
+    pub fn release_ended_engine(&self) -> Result<()> {
+        self.clear_poison();
+        match self {
+            Self::Normal(_) => {
+                for layer in &mut self.normal().0 {
+                    layer.reset();
+                }
+            }
+            Self::Full(full) => {
+                full.lock().fill(None);
+                full.draft_lock().fill(None);
+            }
+            Self::Hybrid(_) => self.hybrid().release_ended_engine()?,
+        }
+        Ok(())
     }
 
     pub fn is_hybrid(&self) -> bool {

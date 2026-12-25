@@ -119,14 +119,13 @@ impl MultimodalModelLoader for Glm4vLoader {
         true
     }
 
-    fn modalities(&self, config: &str) -> Result<Modalities> {
-        let cfg = Glm4vConfig::from_json(config)?;
-        let mut input = vec![SupportedModality::Text, SupportedModality::Vision];
-        if !cfg.is_glm_ocr() {
-            input.push(SupportedModality::Video);
-        }
+    fn modalities(&self, _config: &str) -> Result<Modalities> {
         Ok(Modalities {
-            input,
+            input: vec![
+                SupportedModality::Text,
+                SupportedModality::Vision,
+                SupportedModality::Video,
+            ],
             output: vec![SupportedModality::Text],
         })
     }
