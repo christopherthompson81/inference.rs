@@ -4,7 +4,7 @@ use super::isq::{UqffFullSer, UqffWriteConfig};
 use super::loaders::MultimodalLoaderTypeExt;
 use super::{
     AutoMultimodalLoader, Loader, ModelKind, ModelPaths, MultimodalLoaderType,
-    MultimodalModelLoader, TokenSource,
+    MultimodalModelLoader, SupportedModality, TokenSource,
 };
 use crate::attention::ATTENTION_CHUNK_SIZE;
 use crate::pipeline::LoadOptions;
@@ -331,7 +331,7 @@ impl MultimodalLoader {
             None => config,
         };
         super::loaders::validate_lora_qk_rope_layout(&config, self.lora_adapters.is_some())?;
-        let modalities = self.inner.modalities(&config)?;
+        let mut modalities = self.inner.modalities(&config)?;
         let residual_activations = self
             .config
             .residual_activations
@@ -346,6 +346,10 @@ impl MultimodalLoader {
         let runtime_config = self
             .inner
             .runtime_config(&config, self.config.max_model_len)?;
+        let runtime_config = inference_nn::loaders::with_audio_detokenizer_beside(
+            runtime_config,
+            paths.get_config_filename(),
+        )?;
 
         if !self.inner.supports_paged_attention(&config) {
             paged_attn_config = None;
@@ -506,6 +510,9 @@ impl MultimodalLoader {
             ..
         } = session;
         let load_device = plan.load_device.clone();
+        if model.speaks_replies() {
+            modalities.output.push(SupportedModality::Audio);
+        }
 
         if let Some(max_bytes) = self
             .encoder_cache_memory_bytes

@@ -708,6 +708,8 @@ impl AnthropicMessagesRequest {
             logits_processors: self.logits_processors,
             stop_token_ids: None,
             host_tools: self.host_tools,
+            modalities: None,
+            audio: None,
             parallel_tool_calls: None,
         })
     }
@@ -998,6 +1000,7 @@ fn append_anthropic_blocks(
             tool_calls,
             tool_call_id: None,
             reasoning_content: (!thinking_parts.is_empty()).then(|| thinking_parts.join("\n")),
+            audio: None,
         });
         return Ok(());
     }
@@ -1079,6 +1082,7 @@ fn flush_user_content(
         tool_calls: None,
         tool_call_id: None,
         reasoning_content: None,
+        audio: None,
     });
 }
 
@@ -1090,6 +1094,7 @@ fn message_with_text(role: impl Into<String>, text: String) -> Message {
         tool_calls: None,
         tool_call_id: None,
         reasoning_content: None,
+        audio: None,
     }
 }
 
@@ -1143,6 +1148,7 @@ fn tool_result_message_from_block(block: AnthropicContentBlock) -> Result<Messag
         tool_calls: None,
         tool_call_id: Some(tool_call_id),
         reasoning_content: None,
+        audio: None,
     })
 }
 
@@ -1782,6 +1788,7 @@ mod tests {
                     role: "assistant".to_string(),
                     tool_calls,
                     reasoning_content: reasoning.map(str::to_string),
+                    audio: None,
                 },
                 logprobs: None,
             }],
@@ -2266,6 +2273,7 @@ mod tests {
                         },
                     }]),
                     reasoning_content: Some("private reasoning".to_string()),
+                    audio: None,
                 },
                 logprobs: None,
             }],

@@ -16,6 +16,7 @@ use crate::sampler::{
     CudaTop1BatchSubmission, CudaTopKBatchSubmission, DeviceSamplingKind, Sampler,
 };
 use crate::{
+    audio_reply::{audio_deltas, finished_audio},
     prefix_cacher::PrefixCacheManagerV2,
     sampler::Logprobs,
     sequence::{Sequence, SequenceRecognizer, SequenceState, StopReason},
@@ -174,7 +175,7 @@ pub(crate) fn cache_finished_sequence(
     prefix_cacher: &mut PrefixCacheManagerV2,
     seq: &mut Sequence,
 ) -> Result<()> {
-    if !prefix_cacher.accepts_sequence_cache() {
+    if !prefix_cacher.accepts_sequence_cache() || seq.spoken.is_some() {
         return Ok(());
     }
     let recurrent_snapshot = if this.cache().is_hybrid() {
@@ -338,6 +339,9 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                 }
             } else if is_done.is_some() {
                 Ok(Some(seq.get_final_delta()))
+            } else if seq.spoken.is_some() {
+                // a frame writes nothing and still makes audio
+                seq.get_delta().map(|delta| Some(delta.unwrap_or_default()))
             } else {
                 seq.get_delta()
             };
@@ -410,6 +414,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                     role: "assistant".to_string(),
                                     tool_calls: None,
                                     reasoning_content: None,
+                                    audio: None,
                                 },
                                 index: seq.get_response_index(),
                                 finish_reason: if idx + 1 == emission_count {
@@ -438,6 +443,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                         role: "assistant".to_string(),
                                         tool_calls: None,
                                         reasoning_content: None,
+                                        audio: None,
                                     },
                                     index: seq.get_response_index(),
                                     finish_reason: None,
@@ -450,18 +456,44 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                 });
                             }
                         }
-                        seq.add_streaming_chunk_choice_to_group(crate::ChunkChoice {
-                            delta: crate::Delta {
-                                content: fixup_sentencepiece!(Option content_delta),
-                                role: "assistant".to_string(),
-                                tool_calls: Some(tool_calls).filter(|v| !v.is_empty()),
-                                reasoning_content: reasoning_delta,
-                            },
-                            index: seq.get_response_index(),
-                            finish_reason: is_done.map(|reason| reason.to_string()),
-                            stop_sequence: response_stop_sequence(is_done, hidden_stop.as_deref()),
-                            logprobs: None,
-                        });
+                        let spoken = seq.spoken.is_some();
+                        if spoken {
+                            let text =
+                                fixup_sentencepiece!(content_delta.take().unwrap_or_default());
+                            for audio in audio_deltas(seq, &text, is_done.is_some())? {
+                                seq.add_streaming_chunk_choice_to_group(crate::ChunkChoice {
+                                    delta: crate::Delta {
+                                        content: None,
+                                        role: "assistant".to_string(),
+                                        tool_calls: None,
+                                        reasoning_content: None,
+                                        audio: Some(audio),
+                                    },
+                                    index: seq.get_response_index(),
+                                    finish_reason: None,
+                                    stop_sequence: None,
+                                    logprobs: None,
+                                });
+                            }
+                        }
+                        if !spoken || is_done.is_some() {
+                            seq.add_streaming_chunk_choice_to_group(crate::ChunkChoice {
+                                delta: crate::Delta {
+                                    content: fixup_sentencepiece!(Option content_delta),
+                                    role: "assistant".to_string(),
+                                    tool_calls: Some(tool_calls).filter(|v| !v.is_empty()),
+                                    reasoning_content: reasoning_delta,
+                                    audio: None,
+                                },
+                                index: seq.get_response_index(),
+                                finish_reason: is_done.map(|reason| reason.to_string()),
+                                stop_sequence: response_stop_sequence(
+                                    is_done,
+                                    hidden_stop.as_deref(),
+                                ),
+                                logprobs: None,
+                            });
+                        }
                     }
                 } else {
                     if seq.return_logprobs() {
@@ -642,7 +674,11 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                         tool_use_is_done: false,
                     }
                 };
-                let text_new = parsed.content;
+                let mut text_new = parsed.content;
+                let audio = match seq.spoken {
+                    Some(_) => finished_audio(seq, &text_new.take().unwrap_or_default())?,
+                    None => None,
+                };
                 let tool_calls = parsed.tool_calls;
                 let reasoning_content = parsed.reasoning_content;
 
@@ -659,6 +695,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                         role: "assistant".to_string(),
                         tool_calls: Some(tool_calls).filter(|v| !v.is_empty()),
                         reasoning_content,
+                        audio,
                     },
                     logprobs: logprobs.map(|l| crate::Logprobs { content: Some(l) }),
                 };

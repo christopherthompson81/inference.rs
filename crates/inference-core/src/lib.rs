@@ -88,6 +88,7 @@ pub use inference_nn::loaders::{
     AlignedWord, AudioTranscriber, SpeakerPrompt, TimedSegment, TranscriptText,
 };
 pub use inference_nn::logits_reference;
+pub use inference_nn::media_inputs::audio_reply::{AudioReplyOptions, AudioReplyOrder};
 pub use inference_nn::metal::warmup_metal_kernels;
 /// Model-load progress for hosts that show it: register a sink, get each stage's counts.
 pub mod load_progress {
@@ -102,6 +103,7 @@ use inference_nn::{
 
 mod adapter;
 mod agent_approval;
+mod audio_reply;
 mod chat_collector;
 mod engine;
 mod gguf_imatrix;
@@ -202,6 +204,7 @@ pub use agent_approval::{
     AgentToolApprovalDecision, AgentToolApprovalHandler,
 };
 pub use amoe::{AnyMoeConfig, AnyMoeExpertType};
+pub use audio_reply::AudioReplyRequest;
 pub use chat_collector::{ChatResponseCollector, encode_agentic_tool_images};
 pub use device_map::{DeviceLayerMapMetadata, DeviceMapMetadata, DeviceMapSetting};
 pub use files::{
@@ -283,7 +286,7 @@ pub use pipeline::{
 #[cfg(feature = "models-phi")]
 pub use pipeline::{Phi2Loader, Phi3Loader, Phi3VLoader};
 pub use request::{
-    ApproximateUserLocation, CalibrationAction, CalibrationRequest, Constraint,
+    ApproximateUserLocation, AudioReplyFormat, CalibrationAction, CalibrationRequest, Constraint,
     ControlVectorRequest, DetokenizationRequest, DiarizationProgressHook, EmbeddingPart,
     FINISH_REASON_CANCELED, FINISH_REASON_LENGTH, ImageGenerationResponseFormat,
     JointDecisionRequest, LlguidanceGrammar, MessageContent, NormalRequest, ReasoningEffort,

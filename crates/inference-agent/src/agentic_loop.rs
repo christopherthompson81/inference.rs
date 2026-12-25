@@ -1602,6 +1602,7 @@ mod tests {
                     role: "assistant".to_string(),
                     tool_calls: Some(vec![tool_call]),
                     reasoning_content: None,
+                    audio: None,
                 },
                 logprobs: None,
             }],

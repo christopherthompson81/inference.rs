@@ -282,6 +282,7 @@ pub struct Sequence {
 
     // Multimodal data (images, diffusion settings, pixel caches)
     pub multimodal: MultimodalData,
+    pub(crate) spoken: Option<crate::audio_reply::SpokenReply>,
     one_shot: Option<OneShotParams>,
 
     // Completion requests
@@ -494,6 +495,7 @@ impl Sequence {
             scheduling_urgency: 0,
             // Multimodal data
             multimodal: MultimodalData::new(input_images, input_audios, input_videos),
+            spoken: None,
             one_shot,
             tool_call_state,
             sequence_stepping_type,
@@ -589,20 +591,23 @@ impl Sequence {
         self.block_hash_revision = self.block_hash_revision.wrapping_add(1);
     }
 
-    /// What the sequence's cached states depend on beyond its tokens and media: its adapter, its control vectors.
+    /// What the sequence's cached states depend on beyond its tokens and media: its adapter, its control vectors, the
+    /// audio it speaks.
     pub fn block_hash_keys(&self) -> Vec<inference_nn::paged_attention::block_hash::ExtraHashKey> {
         use inference_nn::paged_attention::block_hash::ExtraHashKey;
         self.adapter_generation()
             .map(ExtraHashKey::AdapterGeneration)
             .into_iter()
             .chain(self.control_vector_hash.map(ExtraHashKey::ControlVectors))
+            .chain(self.spoken.as_ref().map(|spoken| spoken.block_hash_key()))
             .collect()
     }
 
-    /// Whether a store that outlives the model's settings may keep the sequence's states: no adapter, and control
-    /// vectors only where their key fixes the states (the store's keys carry it).
+    /// Whether a store that outlives the model's settings may keep the sequence's states: no adapter, no spoken reply,
+    /// and control vectors only where their key fixes the states (the store's keys carry it).
     pub fn storable_states(&self) -> bool {
-        self.adapter_generation().is_none()
+        self.spoken.is_none()
+            && self.adapter_generation().is_none()
             && (self.control_vector_hash.is_none() || self.control_vectors_storable)
     }
 
@@ -2655,6 +2660,7 @@ mod tests {
                 role: "assistant".to_string(),
                 tool_calls: None,
                 reasoning_content: None,
+                audio: None,
             },
             logprobs: None,
         }

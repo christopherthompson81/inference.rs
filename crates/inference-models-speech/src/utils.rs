@@ -57,6 +57,14 @@ impl Sample for i16 {
     }
 }
 
+/// `samples` as headerless 16-bit little-endian PCM.
+pub fn pcm16_bytes(samples: &[f32]) -> Vec<u8> {
+    samples
+        .iter()
+        .flat_map(|sample| sample.to_i16().to_le_bytes())
+        .collect()
+}
+
 pub fn write_pcm_as_wav<W: Write, S: Sample>(
     w: &mut W,
     samples: &[S],

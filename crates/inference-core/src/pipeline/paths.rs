@@ -734,6 +734,10 @@ pub(crate) fn get_paths(
         };
     if !request.loading_uqff {
         filenames.extend(repo.get_listed(inference_nn::loaders::AUDIO_CODEC_WEIGHTS_FILE)?);
+        // found beside config.json by the loader
+        for file in inference_nn::loaders::AUDIO_DETOKENIZER_FILES {
+            repo.get_listed(file)?;
+        }
     }
     let adapter_paths = get_adapter_paths(lora_adapters, request.token_source)?;
     let processor_configs = ProcessorConfigs::fetch(&repo)?;

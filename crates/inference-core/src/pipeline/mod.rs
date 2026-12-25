@@ -1455,6 +1455,17 @@ pub trait Pipeline:
         Ok(())
     }
 
+    /// The state of a spoken reply (`MultimodalModel::start_audio_reply`); `None` for a model that only writes.
+    fn start_audio_reply(
+        &self,
+        _options: &crate::AudioReplyOptions,
+    ) -> Result<
+        Option<inference_nn::media_inputs::audio_reply::AudioReplyHandle>,
+        inference_tensor::Error,
+    > {
+        Ok(None)
+    }
+
     fn adapter_runtime(&self) -> Option<Arc<crate::DynamicLoraRuntime>> {
         None
     }

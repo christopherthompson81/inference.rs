@@ -316,6 +316,19 @@ pub trait MultimodalModel:
     ) -> inference_tensor::Result<()> {
         Ok(())
     }
+    /// Whether `start_audio_reply` starts one.
+    fn speaks_replies(&self) -> bool {
+        false
+    }
+    /// The state of a reply spoken beside its text, which the model fills as it decodes the sequence that carries it;
+    /// `None` where it only writes.
+    fn start_audio_reply(
+        &self,
+        _options: &crate::media_inputs::audio_reply::AudioReplyOptions,
+        _tokenizer: &tokenizers::Tokenizer,
+    ) -> inference_tensor::Result<Option<crate::media_inputs::audio_reply::AudioReplyHandle>> {
+        Ok(None)
+    }
     /// As `NormalModel::joint_decision`, for a text model under a vision tower.
     fn joint_decision(
         &self,

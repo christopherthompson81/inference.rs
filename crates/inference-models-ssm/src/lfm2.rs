@@ -1185,6 +1185,17 @@ impl Model {
         input_embeds: Tensor,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
+        let hidden = self.hidden_embeds(input_ids, input_embeds, ctx)?;
+        ctx.lm_head(&*self.lm_head, &hidden)
+    }
+
+    /// The normed hidden states the head reads: the positions of `ctx` that need logits.
+    pub(crate) fn hidden_embeds(
+        &self,
+        input_ids: &Tensor,
+        input_embeds: Tensor,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
         let mut x = input_embeds;
         let recurrent_metadata = ctx.recurrent_metadata().cloned();
         let has_conv_layers = self
@@ -1310,8 +1321,11 @@ impl Model {
 
         let x = self.mapper.cast_nm_device(&x, false)?;
         let x = self.embedding_norm.forward(&x)?;
-        let x = ctx.logits(&x)?;
-        ctx.lm_head(&*self.lm_head, &x)
+        ctx.logits(&x)
+    }
+
+    pub(crate) fn head(&self) -> &dyn QuantMethod {
+        &*self.lm_head
     }
 
     pub fn residual_tensors_m(&self, uvb_m: UnVarBuilder) -> Vec<(String, Tensor)> {

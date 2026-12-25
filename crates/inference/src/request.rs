@@ -8,8 +8,8 @@ use inference_api::{
     logits_processors::CustomLogitsProcessor,
     media_source::{ATTACHMENT_PREFIX, Media, MediaAttachment, MediaAttachments},
     openai::{
-        AdapterSelection, ChatCompletionRequest, Grammar, OpenAiShellSkillReference, OpenAiTool,
-        StopTokens,
+        AdapterSelection, ChatAudioParams, ChatCompletionRequest, Grammar,
+        OpenAiShellSkillReference, OpenAiTool, ReplyModality, StopTokens,
     },
     sdk::ToolChoice,
 };
@@ -538,6 +538,14 @@ impl RequestBuilder {
     /// Runs a round's tool calls one at a time, in the model's order.
     pub fn with_sequential_tool_calls(mut self) -> Self {
         self.request.parallel_tool_calls = Some(false);
+        self
+    }
+
+    /// Asks for the reply spoken as well as written, from a model that can: its `message.audio`, or `delta.audio` as it
+    /// streams.
+    pub fn with_audio_reply(mut self, audio: ChatAudioParams) -> Self {
+        self.request.modalities = Some(vec![ReplyModality::Text, ReplyModality::Audio]);
+        self.request.audio = Some(audio);
         self
     }
 

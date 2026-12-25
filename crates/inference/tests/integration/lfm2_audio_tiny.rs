@@ -22,7 +22,7 @@ use crate::{
 #[path = "../support/traces.rs"]
 mod traces;
 
-const FIXTURES: &str = concat!(
+pub const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/lfm2_audio_tiny"
 );
@@ -36,22 +36,22 @@ const CHECKPOINT_FILES: [&str; 5] = [
 const GGUF: &str = "model.gguf";
 const MMPROJ: &str = "mmproj.gguf";
 // rounding the clip's samples once more moves the reference by 3e-3
-const CPU_TOL: f32 = 5e-3;
-const CUDA_TOL: f32 = 2e-2;
+pub const CPU_TOL: f32 = 5e-3;
+pub const CUDA_TOL: f32 = 2e-2;
 // a mistake the script tried must move some logit by this much
 const VISIBLE: f32 = 5.0 * CUDA_TOL;
 // a reload computes as the load that wrote it, so only rounding parts them
 const UQFF_TOL: f32 = 1e-3;
 // of the largest sample
-const CPU_SPEECH_TOL: f32 = 1e-4;
-const CUDA_SPEECH_TOL: f32 = 5e-3;
+pub const CPU_SPEECH_TOL: f32 = 1e-4;
+pub const CUDA_SPEECH_TOL: f32 = 5e-3;
 // a mistake the script tried must change this part of the codes, or move a sample by this part of the largest
-const SPEECH_VISIBLE: f32 = 10.0 * CUDA_SPEECH_TOL;
+pub const SPEECH_VISIBLE: f32 = 10.0 * CUDA_SPEECH_TOL;
 const DETOKENIZER: &str = "audio_detokenizer";
-const PCM_PEAK: f32 = 32768.0;
+pub const PCM_PEAK: f32 = 32768.0;
 
 #[derive(serde::Deserialize)]
-struct Chat {
+pub struct Chat {
     system: Option<String>,
     /// the samples of the clip each audio part takes
     clips: Vec<usize>,
@@ -62,13 +62,13 @@ struct Chat {
 }
 
 #[derive(serde::Deserialize)]
-struct Golden {
-    chats: Vec<Chat>,
+pub struct Golden {
+    pub chats: Vec<Chat>,
     /// how far each mistake moves some logit
     wrong: std::collections::BTreeMap<String, f32>,
 }
 
-fn golden() -> anyhow::Result<Golden> {
+pub fn golden() -> anyhow::Result<Golden> {
     let path = Path::new(FIXTURES).join("golden.json");
     Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
 }
@@ -110,7 +110,7 @@ fn log_softmax(logits: &[f32]) -> Vec<f32> {
 
 /// The largest difference of a greedy answer's log-probabilities from the reference's, every token at every step, and
 /// the prompt tokens the prefix cache served.
-async fn difference(model: &Model, chat: &Chat) -> anyhow::Result<(f32, usize)> {
+pub async fn difference(model: &Model, chat: &Chat) -> anyhow::Result<(f32, usize)> {
     let vocab = chat.logits[0].len();
     let response = model
         .send_chat_request(
@@ -253,7 +253,7 @@ struct LongRun {
 }
 
 #[derive(serde::Deserialize)]
-struct Speech {
+pub struct Speech {
     voice: String,
     text: String,
     prompt_tokens: usize,
@@ -270,8 +270,13 @@ struct Speech {
     wrong: std::collections::BTreeMap<String, f32>,
 }
 
+pub fn speech() -> anyhow::Result<Speech> {
+    let path = Path::new(FIXTURES).join("speech.json");
+    Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+}
+
 /// The tiny checkpoint with the audio-output weights the script drew.
-fn speaking_checkpoint(speech: &Speech) -> anyhow::Result<tempfile::TempDir> {
+pub fn speaking_checkpoint(speech: &Speech) -> anyhow::Result<tempfile::TempDir> {
     let dir = copied(&CHECKPOINT_FILES)?;
     let config = dir.path().join("config.json");
     let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config)?)?;
@@ -331,8 +336,7 @@ pub fn check_frames(
 
 #[tokio::test]
 async fn speech_is_what_the_published_code_says() -> anyhow::Result<()> {
-    let path = Path::new(FIXTURES).join("speech.json");
-    let speech: Speech = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let speech = speech()?;
     for (mistake, by) in &speech.wrong {
         anyhow::ensure!(*by > SPEECH_VISIBLE, "the fixture hides {mistake}: {by}");
     }

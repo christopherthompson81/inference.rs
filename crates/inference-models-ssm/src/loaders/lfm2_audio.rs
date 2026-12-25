@@ -1,6 +1,8 @@
 use super::*;
 
-use crate::lfm2_audio::{Lfm2AudioConfig, Lfm2AudioModel, inputs_processor::AUDIO_TOKEN};
+use crate::lfm2_audio::{
+    Lfm2AudioConfig, Lfm2AudioModel, inputs_processor::AUDIO_TOKEN, speech::CODES,
+};
 
 const TEXT_LAYER_INDEX_PATTERN: &str = r"^lfm\.layers\.(\d+)\.";
 // the longest clip the encoder's activations are budgeted for, in its frames of 80 ms
@@ -8,6 +10,38 @@ const MAX_CLIP_FRAMES: usize = 30 * 1000 / 80;
 
 /// `MultimodalLoader` for LiquidAI's LFM2-Audio and LFM2.5-Audio (`Lfm2AudioForConditionalGeneration`).
 pub struct Lfm2AudioLoader;
+
+// a depthformer layer's q, k, v, o and feed-forward weights over its width squared, rounded up
+const DEPTH_LAYER_SQUARES: usize = 11;
+
+/// What a chat model that speaks its replies holds beside LFM2 and the tower.
+#[derive(inference_json::FromJson)]
+struct SpeechSizes {
+    codebooks: Option<usize>,
+    depthformer: Option<DepthformerSizes>,
+    audio_detokenizer: Option<std::path::PathBuf>,
+}
+
+#[derive(inference_json::FromJson)]
+struct DepthformerSizes {
+    layers: usize,
+    dim: usize,
+}
+
+fn speech_bytes(config: &str, hidden: usize, dtype: DType) -> Result<usize> {
+    let SpeechSizes {
+        codebooks: Some(codebooks),
+        depthformer: Some(DepthformerSizes { layers, dim }),
+        audio_detokenizer: Some(detokenizer),
+    } = serde_json::from_str(config)?
+    else {
+        return Ok(0);
+    };
+    let codes = codebooks * CODES * (dim + hidden);
+    let weights = codes + codebooks * dim * hidden + layers * DEPTH_LAYER_SQUARES * dim * dim;
+    let detokenizer = std::fs::metadata(detokenizer.join("model.safetensors"))?.len();
+    Ok(weights * dtype.size_in_bytes() + usize::try_from(detokenizer)?)
+}
 
 pub struct Lfm2AudioPrefixer;
 
@@ -36,6 +70,7 @@ impl MultimodalModelLoader for Lfm2AudioLoader {
     ) -> Result<Box<dyn MultimodalModel + Send + Sync>> {
         Ok(Box::new(Lfm2AudioModel::new(
             &Lfm2AudioConfig::from_json(config)?,
+            config,
             vb,
             self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
@@ -158,7 +193,7 @@ impl DeviceMappedModelLoader for Lfm2AudioLoader {
         let adapter = (h + text.hidden_size) * text.hidden_size;
         // the tower stays in f32
         let tower = (e.n_layers * layer + subsampling + adapter) * DType::F32.size_in_bytes();
-        Ok(text_bytes + tower)
+        Ok(text_bytes + tower + speech_bytes(config, text.hidden_size, dtype)?)
     }
 
     fn layer_sizes_in_bytes(

@@ -7,11 +7,12 @@ use either::Either;
 use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use inference_core::{
-    AgentPermission, AgentToolApprovalHandler, AgentToolApprovalNotifier,
-    ChatCompletionChunkResponse, ChatCompletionResponse, ChatResponseCollector, Constraint,
-    InferenceRs, MessageContent, MessageMedia, ModelCategory, NormalRequest, Request,
-    RequestMessage, SamplingParams, TokenizationRequest, encode_agentic_tool_images,
-    is_chat_template_request_error, prefix_media, set_engine_text,
+    AgentPermission, AgentToolApprovalHandler, AgentToolApprovalNotifier, AudioReplyFormat,
+    AudioReplyOptions, AudioReplyOrder, AudioReplyRequest, ChatCompletionChunkResponse,
+    ChatCompletionResponse, ChatResponseCollector, Constraint, InferenceRs, MessageContent,
+    MessageMedia, ModelCategory, NormalRequest, Request, RequestMessage, SamplingParams,
+    TokenizationRequest, encode_agentic_tool_images, is_chat_template_request_error, prefix_media,
+    set_engine_text,
 };
 pub use inference_core::{
     FINISH_REASON_CANCELED, FINISH_REASON_LENGTH, ReasoningEffort, resolve_reasoning_controls,
@@ -32,9 +33,9 @@ use crate::{
     lora_routing::{DEFAULT_MODEL_ID, resolve_lora_adapter_model},
     media_source::MediaAttachments,
     openai::{
-        ChatCompletionRequest, Grammar, JsonSchemaResponseFormat, Message, OpenAiToolSurface,
-        ResponseFormat, normalize_chat_completion_tools, normalize_responses_tools,
-        validate_openai_tool_choice,
+        ChatAudioParams, ChatCompletionRequest, Grammar, JsonSchemaResponseFormat, Message,
+        OpenAiToolSurface, ReplyAudioOrder, ReplyModality, ResponseFormat,
+        normalize_chat_completion_tools, normalize_responses_tools, validate_openai_tool_choice,
     },
     registry::HostTools,
     sampling::{convert_stop_tokens, get_dry_sampling_params},
@@ -45,6 +46,7 @@ use crate::{
 };
 
 const USE_AUDIO_IN_VIDEO: &str = "use_audio_in_video";
+const DEFAULT_VOICE: &str = "default";
 const ONLY_CHAT_IS_TOKENIZED: &str = "only chat messages can be tokenized as a chat";
 pub(crate) const ASK_REQUIRES_STREAMING: &str = "agent_permission \"ask\" requires stream=true, so approval requests can be delivered and answered.";
 
@@ -306,6 +308,11 @@ async fn parse_request_inner(
         Some(store.resolve_references(&normalized_tools.shell_skill_references, owner.as_deref())?)
     };
 
+    let audio_reply = audio_reply(
+        oairequest.modalities.as_deref(),
+        oairequest.audio,
+        oairequest.stream.unwrap_or(false),
+    )?;
     let stop_toks = convert_stop_tokens(oairequest.stop_seqs, oairequest.stop_token_ids);
     let mut input_files = Vec::new();
 
@@ -316,6 +323,10 @@ async fn parse_request_inner(
             let mut audio_urls = Vec::new();
             let mut video_urls = Vec::new();
             for message in req_messages {
+                anyhow::ensure!(
+                    message.audio.is_none(),
+                    "Spoken replies are not kept, so a message cannot name one by `audio.id`; send its transcript as `content`."
+                );
                 let content = match message.content.as_deref() {
                     Some(content) => content.clone(),
                     None => {
@@ -703,6 +714,7 @@ async fn parse_request_inner(
             prefix_cache_ttl: oairequest
                 .prefix_cache_ttl_secs
                 .map(std::time::Duration::from_secs),
+            audio_reply,
             ..NormalRequest::new_simple(
                 messages,
                 sampling_params,
@@ -714,6 +726,44 @@ async fn parse_request_inner(
         })),
         is_streaming,
     ))
+}
+
+/// The spoken reply a request's `modalities` and `audio` ask for; whether the model can is the engine's to say.
+fn audio_reply(
+    modalities: Option<&[ReplyModality]>,
+    audio: Option<ChatAudioParams>,
+    is_streaming: bool,
+) -> Result<Option<AudioReplyRequest>> {
+    let modalities = modalities.unwrap_or(&[ReplyModality::Text]);
+    if !modalities.contains(&ReplyModality::Audio) {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        modalities.contains(&ReplyModality::Text),
+        "`modalities` must be [\"text\"] or [\"text\", \"audio\"]; a spoken reply always has its text."
+    );
+    let audio = audio.unwrap_or_default();
+    if let Some(voice) = audio.voice.filter(|voice| voice != DEFAULT_VOICE) {
+        anyhow::bail!(
+            "`audio.voice` is `{voice}`, and chat replies have one voice; leave it out or send `{DEFAULT_VOICE}`."
+        );
+    }
+    let format = audio.format.unwrap_or(match is_streaming {
+        true => AudioReplyFormat::Pcm16,
+        false => AudioReplyFormat::Wav,
+    });
+    Ok(Some(AudioReplyRequest {
+        format,
+        options: AudioReplyOptions {
+            order: match audio.order {
+                None | Some(ReplyAudioOrder::Interleaved) => AudioReplyOrder::Interleaved,
+                Some(ReplyAudioOrder::Sequential) => AudioReplyOrder::Sequential,
+            },
+            temperature: audio.temperature,
+            top_k: audio.top_k,
+            seed: None,
+        },
+    }))
 }
 
 /// The prompt tokens `oairequest` renders to, with its tools, reasoning controls and the model's chat template.

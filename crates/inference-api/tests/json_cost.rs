@@ -21,6 +21,7 @@ fn per_chunk_json_cost() {
                 role: "assistant".to_string(),
                 tool_calls: None,
                 reasoning_content: None,
+                audio: None,
             },
             logprobs: None,
         }],

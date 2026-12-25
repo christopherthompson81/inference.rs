@@ -5,9 +5,10 @@ use std::{collections::HashMap, ops::Deref};
 use crate::{
     AgentPermission, CodeExecutionPermission, Tool, ToolType,
     request::{
-        ApproximateUserLocation, ImageGenerationResponseFormat, LlguidanceGrammar, ReasoningEffort,
-        SearchContextSize, WebSearchContentType, WebSearchFilters, WebSearchImageSettings,
-        WebSearchOptions, WebSearchReturnTokenBudget, WebSearchUserLocation,
+        ApproximateUserLocation, AudioReplyFormat, ImageGenerationResponseFormat,
+        LlguidanceGrammar, ReasoningEffort, SearchContextSize, WebSearchContentType,
+        WebSearchFilters, WebSearchImageSettings, WebSearchOptions, WebSearchReturnTokenBudget,
+        WebSearchUserLocation,
     },
     tools::{AllowedToolChoice, ToolChoice},
 };
@@ -347,6 +348,49 @@ pub struct Message {
     /// Reasoning emitted with an assistant message (`reasoning` is the OpenAI-compatible alias).
     #[serde(default, alias = "reasoning", skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// An earlier spoken reply, by its id. Replies are not kept, so this is refused; send the transcript as `content`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<MessageAudio>,
+}
+
+/// An earlier spoken reply, named by the `id` of its `message.audio`.
+#[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
+pub struct MessageAudio {
+    pub id: String,
+}
+
+/// What a chat reply is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, inference_json::FromJson, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplyModality {
+    Text,
+    Audio,
+}
+
+/// How a spoken reply orders its text and its audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, inference_json::FromJson, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplyAudioOrder {
+    /// A few tokens of text, then a few frames of audio, in turn.
+    Interleaved,
+    /// Text until the model starts to speak.
+    Sequential,
+}
+
+/// How a chat reply with `modalities: ["text", "audio"]` is spoken.
+#[derive(Debug, Clone, Default, inference_json::FromJson, Serialize, ToSchema)]
+pub struct ChatAudioParams {
+    /// Only `default`, or nothing: the models that speak their replies have one voice.
+    #[schema(example = "default")]
+    pub voice: Option<String>,
+    /// `wav` unless given, or `pcm16` when streaming, which takes nothing else.
+    pub format: Option<AudioReplyFormat>,
+    /// inference.rs additional: `interleaved` unless given.
+    pub order: Option<ReplyAudioOrder>,
+    /// inference.rs additional: the temperature of the audio, apart from the text's; 0 takes the likeliest codes.
+    pub temperature: Option<f32>,
+    /// inference.rs additional: the likeliest codes the audio is sampled from.
+    pub top_k: Option<usize>,
 }
 
 /// Stop token configuration for generation
@@ -1351,6 +1395,14 @@ pub struct ChatCompletionRequest {
     #[schema(example = json!(Option::None::<Vec<String>>))]
     #[serde(default)]
     pub host_tools: Option<Vec<String>>,
+    /// `["text"]`, as when left out, or `["text", "audio"]` for a reply that is spoken too, from a model that can.
+    #[schema(example = json!(Option::None::<Vec<ReplyModality>>))]
+    #[serde(default)]
+    pub modalities: Option<Vec<ReplyModality>>,
+    /// How a spoken reply sounds and is encoded.
+    #[schema(example = json!(Option::None::<ChatAudioParams>))]
+    #[serde(default)]
+    pub audio: Option<ChatAudioParams>,
 }
 
 /// Function for ChatCompletionRequest.messages Schema generation to handle `Either`

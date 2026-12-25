@@ -91,6 +91,7 @@ pub(crate) fn report_pipeline_forward_error<'a>(
                         role: "assistant".to_string(),
                         tool_calls: None,
                         reasoning_content: None,
+                        audio: None,
                     },
                     logprobs: None,
                 };

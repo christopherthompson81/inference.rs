@@ -25,6 +25,34 @@ pub struct ResponseMessage {
     /// This contains chain-of-thought reasoning that is not intended for end users.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// The spoken reply, whose text is its transcript and not in `content`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<ReplyAudio>,
+}
+
+/// A spoken chat reply.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplyAudio {
+    pub id: String,
+    /// base64 in the format the request asked for
+    pub data: String,
+    pub transcript: String,
+    /// Unix seconds; the audio is not kept, so this is when the reply was made
+    pub expires_at: u64,
+}
+
+/// The next part of a streamed spoken reply. The first has the `id`, the last only `expires_at`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReplyAudioDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+    /// base64 of headerless 16-bit samples, each part decodable by itself
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,6 +65,8 @@ pub struct Delta {
     /// This contains incremental chain-of-thought reasoning.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<ReplyAudioDelta>,
 }
 
 #[derive(Debug, Clone, Serialize)]

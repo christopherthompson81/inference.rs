@@ -252,6 +252,7 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
                     tool_calls: None,
                     tool_call_id: None,
                     reasoning_content: None,
+                    audio: None,
                 });
             }
             TaggedInputItem::ItemReference { id: _ } => {
@@ -280,6 +281,7 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
                     }]),
                     tool_call_id: None,
                     reasoning_content: None,
+                    audio: None,
                 });
             }
             TaggedInputItem::Reasoning { .. } => {}
@@ -292,6 +294,7 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
                     tool_calls: None,
                     tool_call_id: Some(call_id),
                     reasoning_content: None,
+                    audio: None,
                 });
             }
         }
@@ -1111,6 +1114,7 @@ impl OpenResponsesStreamer {
                 tool_call_id: None,
                 reasoning_content: (!self.accumulated_reasoning.is_empty())
                     .then(|| self.accumulated_reasoning.clone()),
+                audio: None,
             });
         }
         let conversation = StoredConversation {
@@ -1943,6 +1947,7 @@ fn parse_openresponses_request(
                 tool_calls: None,
                 tool_call_id: None,
                 reasoning_content: None,
+                audio: None,
             });
         }
     }
@@ -1957,6 +1962,7 @@ fn parse_openresponses_request(
                 tool_calls: None,
                 tool_call_id: None,
                 reasoning_content: None,
+                audio: None,
             },
         );
     }
@@ -2043,6 +2049,8 @@ fn parse_openresponses_request(
         parallel_tool_calls: oairequest.parallel_tool_calls,
         reasoning_effort,
         thinking_budget: None,
+        modalities: None,
+        audio: None,
         chat_template_kwargs: None,
         mm_processor_kwargs: None,
         files: oairequest.files,
@@ -2239,6 +2247,7 @@ async fn run_to_end(
                             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
                             tool_call_id: None,
                             reasoning_content: choice.message.reasoning_content.clone(),
+                            audio: None,
                         });
                     }
                 }
@@ -2665,6 +2674,7 @@ mod tests {
                 role: "assistant".to_string(),
                 tool_calls: None,
                 reasoning_content: Some("thinking".to_string()),
+                audio: None,
             },
             logprobs: None,
         }

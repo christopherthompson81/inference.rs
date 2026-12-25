@@ -26,6 +26,13 @@ class ApprovalDecision(str, Enum):
     DENY = "deny"
 
 
+class AudioReplyFormat(str, Enum):
+    """How a spoken chat reply's audio is encoded; `pcm16` is headerless 16-bit little-endian samples."""
+
+    WAV = "wav"
+    PCM16 = "pcm16"
+
+
 class AudioResponseFormat(str, Enum):
     """Audio format options for speech generation responses."""
 
@@ -451,6 +458,20 @@ class ReasoningSummary(str, Enum):
     CONCISE = "concise"
     DETAILED = "detailed"
     AUTO = "auto"
+
+
+class ReplyAudioOrder(str, Enum):
+    """How a spoken reply orders its text and its audio."""
+
+    INTERLEAVED = "interleaved"
+    SEQUENTIAL = "sequential"
+
+
+class ReplyModality(str, Enum):
+    """What a chat reply is made of."""
+
+    TEXT = "text"
+    AUDIO = "audio"
 
 
 class ResponseStatus(str, Enum):
@@ -946,6 +967,17 @@ class CalibrationStatus:
 
 
 @dataclass(kw_only=True)
+class ChatAudioParams:
+    """How a chat reply with `modalities: [\"text\", \"audio\"]` is spoken."""
+
+    format: AudioReplyFormat | None = None
+    order: ReplyAudioOrder | None = None
+    temperature: float | None = None
+    top_k: int | None = None
+    voice: str | None = None
+
+
+@dataclass(kw_only=True)
 class ChatCompletionChunkChoice:
     delta: ChatCompletionChunkDelta
     finish_reason: str | None = None
@@ -980,6 +1012,7 @@ class ChatCompletionRequest:
 
     adapter: AdapterSelection | None = None
     agent_permission: str | None = None
+    audio: ChatAudioParams | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     code_execution_permission: str | None = None
     dry_allowed_length: int | None = None
@@ -1001,6 +1034,7 @@ class ChatCompletionRequest:
     messages: Union[list[Message], str]
     min_p: float | None = None
     mm_processor_kwargs: dict[str, Any] | None = None
+    modalities: list[ReplyModality] | None = None
     model: str | None = None
     n: int | None = None
     parallel_tool_calls: bool | None = None
@@ -2062,12 +2096,20 @@ class McpToolObject:
 class Message:
     """Represents a single message in a conversation"""
 
+    audio: MessageAudio | None = None
     content: MessageContent | None = None
     name: str | None = None
     reasoning_content: str | None = None
     role: str
     tool_call_id: str | None = None
     tool_calls: list[ToolCall] | None = None
+
+
+@dataclass(kw_only=True)
+class MessageAudio:
+    """An earlier spoken reply, named by the `id` of its `message.audio`."""
+
+    id: str
 
 
 @dataclass(kw_only=True)
