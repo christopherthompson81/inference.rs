@@ -3466,6 +3466,14 @@ class Ling3Vl(SmallVlm):
     WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, POSITIONS = 32, 2, 3, 48, 16, 144
     MTP = "model.layers.4."
     MTP_STEPS, MTP_RATE, MTP_LEAD = 600, 3e-3, 2.0
+    # the last pair of the first lacks a frame
+    VIDEOS = [{"size": (120, 90), "frames": 5, "sound": None}, {"size": (260, 180), "frames": 4, "sound": None}]
+    # a message with a video names each one's kind, images first
+    CHATS = CHATS + [
+        [("user", [("video", 0)], LONG)],
+        [("user", [0], "What is here?"), ("assistant", [], "Two lines"),
+         ("user", [("image", 1), ("video", 1)], "And in this one?")],
+    ]
     PROCESSOR = {
         "min_pixels": 4096, "max_pixels": 4194304, "patch_size": PATCH, "temporal_patch_size": 2, "merge_size": 2,
         "image_mean": CLIP_MEAN, "image_std": CLIP_STD, "image_token": "<|image_pad|>", "video_token": "<|video_pad|>",
@@ -3508,7 +3516,7 @@ class Ling3Vl(SmallVlm):
     def weights(self):
         width, tower = self.WIDTH, "model.visual"
         t = published_tiny.ling3_weights(self.text_config() | {"num_nextn_predict_layers": 0})
-        t["lm_head.weight"][self.token("<|image_pad|>")] = 0
+        t["lm_head.weight"][[self.token("<|image_pad|>"), self.token("<|video_pad|>")]] = 0
         t["lm_head.weight"] *= 3
         # answers that turn on the image: sharp attention, over positions first
         for layer in [1, 3]:
@@ -3540,6 +3548,15 @@ class Ling3Vl(SmallVlm):
         self.edit_tokenizer_config(add_bos_token=False, bos_token="<|startoftext|>", eos_token="<|role_end|>",
                                    pad_token="<|endoftext|>")
 
+    def described(self, turns):
+        named = lambda shown: "media" if any(isinstance(item, tuple) for item in shown) else "images"
+        return [{"role": role, named(shown): shown, "text": text} for role, shown, text in turns]
+
+    def messages(self, turns, images):
+        kind = lambda item: item[0] if isinstance(item, tuple) else "image"
+        parts = lambda shown, text: [{"type": kind(item)} for item in shown] + [{"type": "text", "text": text}]
+        return [{"role": role, "content": parts(shown, text) if shown else text} for role, shown, text in turns]
+
     def load(self, dtype=torch.float32, device="cpu", **kwargs):
         from transformers import AutoTokenizer
 
@@ -3549,6 +3566,9 @@ class Ling3Vl(SmallVlm):
             self.modeling = published("published_ling3_vl", self.remote, "modeling_bailing_moe_v3_vl")
         self.images = published("published_ling3_vl", self.remote, "image_processing_bailingmm2")
         processing = published("published_ling3_vl", self.remote, "processing_bailingmm2")
+        self.films = published("published_ling3_vl", self.remote, "bailingmm_utils_video")
+        # its rounding is not OpenCV's own
+        self.films.cv2.ipp.setUseIPP(False)
 
         def with_pillow(images, size, resample):
             resized = [Image.fromarray(image.permute(1, 2, 0).numpy()).resize(size[::-1], resample) for image in images]
@@ -3561,8 +3581,11 @@ class Ling3Vl(SmallVlm):
         self.tokenizer = AutoTokenizer.from_pretrained(self.out)
         self.image_processor = self.images.BailingMM2ImageProcessor(**settings)
         self.expand = processing.BailingMM2Processor._expand_image_tokens
-        self.processor = types.SimpleNamespace(image_token="<|image_pad|>", vision_start_token="<|vision_start|>",
-                                               vision_end_token="<|vision_end|>", image_processor=self.image_processor)
+        self.expand_videos = processing.BailingMM2Processor._expand_video_tokens
+        self.processor = types.SimpleNamespace(
+            image_token="<|image_pad|>", video_token="<|video_pad|>", vision_start_token="<|vision_start|>",
+            vision_end_token="<|vision_end|>", video_start_token="<|video_start|>", video_end_token="<|video_end|>",
+            image_processor=self.image_processor)
 
     def draft_leads(self, answers):
         """For each answer a function of the MTP layer, whose rows lead by this much with the token to draft."""
@@ -3617,12 +3640,25 @@ class Ling3Vl(SmallVlm):
     def pixels(self, image):
         return self.image_processor(images=[image], return_tensors="pt")["pixel_values"]
 
+    def film(self, video):
+        """The published resize, padding and times of a video read whole."""
+        frames = torch.from_numpy(footage(video["size"], video["frames"]))
+        with patched(self.films, "load_video", lambda _: lambda path, sampler: (frames, self.films.FPS)):
+            return self.films.v1_fetch_video({"video": "footage.mp4"}, return_video_timestamp=True)
+
     def inputs(self, turns, images):
         text = self.tokenizer.apply_chat_template(self.messages(turns, images), tokenize=False, add_generation_prompt=True)
-        shown = [images[i] for _, indices, _ in turns for i in indices]
+        media = [item if isinstance(item, tuple) else ("image", item) for _, shown, _ in turns for item in shown]
+        shown = [images[i] for kind, i in media if kind == "image"]
+        films = [self.film(self.VIDEOS[i]) for kind, i in media if kind == "video"]
         seen = dict(self.image_processor(images=shown, return_tensors="pt")) if shown else {}
         if shown:
             text, = self.expand(self.processor, [text], seen["image_grid_thw"])
+        if films:
+            filmed = self.image_processor(images=None, videos=[frames for frames, _ in films], do_resize=False,
+                                          videos_timestamps_seconds=[times for _, times in films], return_tensors="pt")
+            text, = self.expand_videos(self.processor, [text], filmed)
+            seen |= dict(filmed)
         return {"input_ids": self.tokenizer(text, return_tensors="pt")["input_ids"], **seen}
 
     def model_mistakes(self):
@@ -3636,6 +3672,7 @@ class Ling3Vl(SmallVlm):
             torch.arange(ids.shape[1]).expand(3, 1, -1), torch.zeros(1, 1, dtype=torch.long))
         columns_first = lambda forward: lambda tower, grid: tuple(
             table.unflatten(-1, (2, -1)).flip(-2).flatten(-2) for table in forward(tower, grid))
+        filmed = lambda change: lambda: patched(self, "film", lambda film: lambda video: change(*film(video)))
         return {
             "every token a position of its own": lambda: patched(model, "get_rope_index", text_only),
             "rows and columns counted from the frame on": lambda: patched(model, "get_rope_index", shifted),
@@ -3646,6 +3683,8 @@ class Ling3Vl(SmallVlm):
                                                               lambda _: torch.nn.Identity()),
             "SigLIP's normalization": lambda: patched(self.image_processor, "image_mean", lambda _: [0.5] * 3),
             "a bilinear resize": lambda: patched(self.image_processor, "resample", lambda _: Image.Resampling.BILINEAR),
+            "frames backwards": filmed(lambda frames, times: (frames.flip(0), times)),
+            "a pair's last time": filmed(lambda frames, times: (frames, np.repeat(times[1::2], 2))),
         }
 
 

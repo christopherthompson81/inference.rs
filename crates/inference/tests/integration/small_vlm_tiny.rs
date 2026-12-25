@@ -400,11 +400,16 @@ fn check_images(prompt: &dyn ImagePrompt, fixture: &Path, golden: &Golden) -> an
     }
     for chat in &golden.chats {
         // a template may write its placeholder without an image, which then stays a token as any other
-        if chat.turns.iter().all(|turn| turn.images.is_empty()) {
+        let shown = chat.turns.iter().flat_map(|turn| {
+            let media = turn.media.iter().filter(|(kind, _)| kind == "image");
+            turn.images.iter().chain(media.map(|(_, image)| image))
+        });
+        let shown = shown.copied().collect::<Vec<_>>();
+        if shown.is_empty() {
             continue;
         }
         let mut ids = chat.ids.as_slice();
-        for &image in chat.turns.iter().flat_map(|turn| &turn.images) {
+        for image in shown {
             let run = &runs[image];
             let at = ids.windows(run.len()).position(|window| window == run);
             let at = at.ok_or_else(|| anyhow::anyhow!("image {image}'s tokens are missing"))?;

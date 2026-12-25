@@ -4,7 +4,8 @@ use super::kda_mla::{
 use super::*;
 
 use crate::bailing_moe_v3_vl::{
-    BailingMoeV3VlConfig, BailingMoeV3VlModel, inputs_processor::MAX_PIXELS,
+    BailingMoeV3VlConfig, BailingMoeV3VlModel,
+    inputs_processor::{MAX_PIXELS, VIDEO_SAMPLING},
 };
 use crate::kda_mla::KdaMlaSpec;
 
@@ -57,9 +58,24 @@ impl MultimodalModelLoader for BailingMoeV3VlLoader {
         Arc::new(BailingMoeV3VlPrefixer)
     }
 
-    fn modalities(&self, _config: &str) -> Result<Modalities> {
+    fn video_frame_sampling(
+        &self,
+        _config: &str,
+        _processor: &PreProcessorConfig,
+    ) -> VideoFrameSampling {
+        VIDEO_SAMPLING
+    }
+
+    fn modalities(&self, config: &str) -> Result<Modalities> {
+        let mut input = vec![SupportedModality::Text, SupportedModality::Vision];
+        if BailingMoeV3VlConfig::from_json(config)?
+            .video_token_id
+            .is_some()
+        {
+            input.push(SupportedModality::Video);
+        }
         Ok(Modalities {
-            input: vec![SupportedModality::Text, SupportedModality::Vision],
+            input,
             output: vec![SupportedModality::Text],
         })
     }

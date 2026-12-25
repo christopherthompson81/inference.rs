@@ -51,6 +51,7 @@ pub struct BailingMoeV3VlConfig {
     pub text_config: BailingMoeV3Config,
     pub vision_config: VisionConfig,
     pub image_token_id: u32,
+    pub video_token_id: Option<u32>,
     pub quantization_config: Option<QuantizedConfig>,
     #[serde(default, rename = "_inference_mtp")]
     pub mtp: bool,
@@ -204,13 +205,17 @@ impl MultimodalModel for BailingMoeV3VlModel {
         model_specific_args: Box<dyn Any>,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        let ImagePromptArgs { images, positions } = *model_specific_args
+        let ImagePromptArgs {
+            mut images,
+            positions,
+        } = *model_specific_args
             .downcast()
             .expect("an image model's arguments are `ImagePromptArgs`");
         let mut embeds = self.text.embed(input_ids)?;
-        if let Some(image) = images.first() {
-            let features = encode_images(&self.tower, &images, &self.encoder_cache)?;
-            embeds = place_token_features(&embeds, input_ids, image.token, &features, MODEL)?;
+        images.sort_by_key(|image| image.token);
+        for images in images.chunk_by(|a, b| a.token == b.token) {
+            let features = encode_images(&self.tower, images, &self.encoder_cache)?;
+            embeds = place_token_features(&embeds, input_ids, images[0].token, &features, MODEL)?;
         }
         let planes = positions
             .map(|planes| {

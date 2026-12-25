@@ -23,6 +23,7 @@
 use image::DynamicImage;
 use inference_tensor::{Device, Result, Tensor};
 mod inpaint;
+mod opencv;
 mod ops;
 mod pad;
 mod pil;
@@ -31,6 +32,7 @@ mod transforms;
 pub(crate) mod utils;
 
 pub use inpaint::{TeleaSchedule, inpaint_telea, telea_schedules};
+pub use opencv::cv_resize_cubic;
 pub use ops::{get_resize_image_size, make_pixel_mask, over_white, pad};
 pub use pad::{pad_to_max_edge, pad_to_max_image_size};
 pub use pil::{

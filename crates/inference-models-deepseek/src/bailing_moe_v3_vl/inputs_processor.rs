@@ -1,13 +1,14 @@
-use image::DynamicImage;
+use image::{DynamicImage, RgbImage};
 use inference_tensor::Tensor;
-use inference_vision::PilFilter;
+use inference_vision::{PilFilter, cv_resize_cubic};
 
 use crate::media_inputs::{
     image_prompt::{
-        ImageGrid, ImagePrompt, PixelDefaults, PreparedImage, PromptPositions, PromptToken,
-        rgb_pixels, unusable_image,
+        ImageGrid, ImagePrompt, PixelDefaults, PreparedFrame, PreparedImage, PromptPositions,
+        PromptToken, fitted_cells, resized_rgb, rgb_tensor, unusable_image,
     },
     preprocessor_config::PreProcessorConfig,
+    video::{VideoFrameSampling, VideoInput},
 };
 use crate::vision::image_text::token_runs;
 
@@ -19,6 +20,19 @@ pub(crate) const MAX_PIXELS: usize = 2048 * 2048;
 const MIN_PIXELS: usize = 64 * 64;
 const MAX_ASPECT_RATIO: usize = 200;
 const RGB: usize = 3;
+const MAX_VIDEO_FRAMES: usize = 32;
+// of a frame
+const VIDEO_MIN_PIXELS: usize = 43008;
+const VIDEO_LEAST_MAX_PIXELS: usize = 45158;
+// of a whole video, whose frames count by pairs
+const VIDEO_TOTAL_PIXELS: usize = 4_718_592;
+const VISION_START: &str = "<|vision_start|>";
+const VISION_END: &str = "<|vision_end|>";
+pub(crate) const VIDEO_SAMPLING: VideoFrameSampling = VideoFrameSampling::Stepped {
+    fps: 2.0,
+    step: 1,
+    max_frames: MAX_VIDEO_FRAMES,
+};
 // "\n" as byte-level BPE writes it
 const NEWLINE: &str = "\u{10a}";
 const PIXELS: PixelDefaults = PixelDefaults {
@@ -29,6 +43,7 @@ const PIXELS: PixelDefaults = PixelDefaults {
 
 pub struct LingImagePrompt {
     image_token: u32,
+    video_token: Option<u32>,
     patch_size: usize,
     merge: usize,
     frames: usize,
@@ -38,11 +53,61 @@ impl LingImagePrompt {
     pub fn new(cfg: &BailingMoeV3VlConfig) -> Self {
         Self {
             image_token: cfg.image_token_id,
+            video_token: cfg.video_token_id,
             patch_size: cfg.vision_config.patch_size,
             merge: cfg.vision_config.spatial_merge_size,
             frames: cfg.vision_config.temporal_patch_size,
         }
     }
+
+    /// The patches of a picture whose sides are whole cells, cell by cell.
+    fn patches(&self, rgb: &RgbImage, config: &PreProcessorConfig) -> anyhow::Result<Tensor> {
+        let (patch, merge) = (self.patch_size, self.merge);
+        let (rows, columns) = self.grid(rgb);
+        // (cell row, cell column, row in cell, column in cell, channel, y, x)
+        Ok(rgb_tensor(rgb, config, &PIXELS)?
+            .reshape(&[
+                RGB,
+                rows / merge,
+                merge,
+                patch,
+                columns / merge,
+                merge,
+                patch,
+            ])?
+            .permute(vec![1, 4, 2, 5, 0, 3, 6])?
+            .reshape((rows * columns, RGB, patch * patch))?)
+    }
+
+    fn grid(&self, rgb: &RgbImage) -> (usize, usize) {
+        let patches = |side: u32| side as usize / self.patch_size;
+        (patches(rgb.height()), patches(rgb.width()))
+    }
+
+    /// The tower's input for one temporal patch, whose frames are `patches`.
+    fn seen(&self, patches: &[Tensor], grid: (usize, usize)) -> anyhow::Result<PreparedImage> {
+        let count = grid.0 * grid.1 / (self.merge * self.merge);
+        Ok(PreparedImage {
+            pixels: Tensor::stack(patches, 2)?.flatten_from(1)?,
+            grid: grid.into(),
+            tokens: vec![self.placeholder(); count],
+        })
+    }
+
+    fn check_sides(image: &DynamicImage) -> anyhow::Result<(usize, usize)> {
+        let (height, width) = (image.height() as usize, image.width() as usize);
+        if height.min(width) == 0 || height.max(width) > MAX_ASPECT_RATIO * height.min(width) {
+            return Err(unusable_image(MODEL, image));
+        }
+        Ok((height, width))
+    }
+}
+
+/// When each of a video's sampled frames is, taken as evenly spread from its start.
+#[allow(clippy::cast_precision_loss)]
+fn frame_seconds(video: &VideoInput) -> impl Fn(usize) -> f64 {
+    let spacing = video.total_num_frames as f64 / video.fps / video.frames.len() as f64;
+    move |frame| frame as f64 * spacing
 }
 
 /// `(height, width)` to the nearest multiples of `factor`, scaled to have between `min` and `max` pixels.
@@ -86,7 +151,11 @@ impl ImagePrompt for LingImagePrompt {
         let mut planes = vec![Vec::new(); 3];
         let mut next = POSITION_ORIGIN;
         let mut read = 0;
-        let runs = token_runs(ids, self.image_token);
+        let mut runs = token_runs(ids, self.image_token);
+        if let Some(video_token) = self.video_token {
+            runs.extend(token_runs(ids, video_token));
+            runs.sort_by_key(|run| run.start);
+        }
         // images the prefix cache served may be gone, and their positions with them
         let gone = runs.len().saturating_sub(grids.len());
         for (i, run) in runs.into_iter().enumerate() {
@@ -126,6 +195,10 @@ impl ImagePrompt for LingImagePrompt {
         })
     }
 
+    fn video_placeholder(&self) -> Option<PromptToken> {
+        self.video_token.map(PromptToken::Id)
+    }
+
     fn after_marker(&self) -> Vec<PromptToken> {
         vec![PromptToken::Text(NEWLINE)]
     }
@@ -135,39 +208,60 @@ impl ImagePrompt for LingImagePrompt {
         image: &DynamicImage,
         config: &PreProcessorConfig,
     ) -> anyhow::Result<PreparedImage> {
-        let (patch, merge) = (self.patch_size, self.merge);
-        let (height, width) = (image.height() as usize, image.width() as usize);
-        if height.min(width) == 0 || height.max(width) > MAX_ASPECT_RATIO * height.min(width) {
-            return Err(unusable_image(MODEL, image));
-        }
-        let (height, width) = smart_resize(
-            (height, width),
-            patch * merge,
+        let size = smart_resize(
+            Self::check_sides(image)?,
+            self.patch_size * self.merge,
             config.min_pixels.unwrap_or(MIN_PIXELS),
             config.max_pixels.unwrap_or(MAX_PIXELS),
         );
-        let grid = (height / patch, width / patch);
-        // (cell row, cell column, row in cell, column in cell, channel, y, x)
-        let pixels = rgb_pixels(image, (height, width), config, &PIXELS)?
-            .reshape(&[
-                RGB,
-                grid.0 / merge,
-                merge,
-                patch,
-                grid.1 / merge,
-                merge,
-                patch,
-            ])?
-            .permute(vec![1, 4, 2, 5, 0, 3, 6])?
-            .reshape((grid.0 * grid.1, RGB, patch * patch))?;
+        let rgb = resized_rgb(image, size, config, &PIXELS)?;
         // a still image is every frame of its temporal patch
-        let pixels = Tensor::stack(&vec![pixels; self.frames], 2)?.flatten_from(1)?;
-        let count = grid.0 * grid.1 / (merge * merge);
-        Ok(PreparedImage {
-            pixels,
-            grid: grid.into(),
-            tokens: vec![self.placeholder(); count],
-        })
+        let patches = vec![self.patches(&rgb, config)?; self.frames];
+        self.seen(&patches, self.grid(&rgb))
+    }
+
+    fn prepare_video(
+        &self,
+        video: &VideoInput,
+        config: &PreProcessorConfig,
+    ) -> anyhow::Result<Vec<PreparedFrame>> {
+        let Some(first) = video.frames.first() else {
+            return Ok(Vec::new());
+        };
+        let sides = Self::check_sides(first)?;
+        let max_pixels = VIDEO_TOTAL_PIXELS * self.frames / video.frames.len();
+        let limits = (VIDEO_MIN_PIXELS, max_pixels.max(VIDEO_LEAST_MAX_PIXELS));
+        let (height, width) = fitted_cells(sides, self.patch_size * self.merge, limits);
+        let (new_width, new_height) = (u32::try_from(width)?, u32::try_from(height)?);
+        let resized = |frame: &DynamicImage| -> anyhow::Result<RgbImage> {
+            let (own_height, own_width) = Self::check_sides(frame)?;
+            let rgb = frame.to_rgb8();
+            let size = (own_width, own_height);
+            let pixels = cv_resize_cubic(rgb.as_raw(), RGB, size, (width, height));
+            Ok(RgbImage::from_raw(new_width, new_height, pixels)
+                .expect("the buffer holds width * height pixels"))
+        };
+        let seconds = frame_seconds(video);
+        let mut runs = Vec::new();
+        for (run, frames) in video.frames.chunks(self.frames).enumerate() {
+            let patches = frames
+                .iter()
+                .map(|frame| self.patches(&resized(frame)?, config));
+            let mut patches = patches.collect::<anyhow::Result<Vec<_>>>()?;
+            let last = patches[frames.len() - 1].clone();
+            patches.resize(self.frames, last);
+            let grid = (height / self.patch_size, width / self.patch_size);
+            let mut image = self.seen(&patches, grid)?;
+            image.tokens.insert(0, PromptToken::Text(VISION_START));
+            image.tokens.push(PromptToken::Text(VISION_END));
+            let first = run * self.frames;
+            let middle = (seconds(first) + seconds(first + frames.len() - 1)) / 2.0;
+            runs.push(PreparedFrame {
+                caption: format!("<{middle:.1} seconds>"),
+                image,
+            });
+        }
+        Ok(runs)
     }
 }
 
@@ -190,6 +284,7 @@ mod tests {
     fn an_images_rows_and_columns_center_on_its_frame() {
         let prompt = LingImagePrompt {
             image_token: IMAGE,
+            video_token: None,
             patch_size: 16,
             merge: 2,
             frames: 2,

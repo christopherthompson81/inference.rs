@@ -145,7 +145,7 @@ Non-GIF formats require FFmpeg on the server; install steps and troubleshooting 
 
 The engine decodes the file into frames, sampled at the rate the model publishes (GLM-4.6V: 6, 2 or 1 a second by length, at most 640; a model that publishes none: 32 in all), and feeds them through the model's vision path. Per-request frame-sampling controls are not currently exposed.
 
-Qwen3-VL, Qwen2.5-Omni, Qwen3-Omni, Gemma 4, MiniCPM-V 4.7, and the native Muse Glimmer safetensors checkpoint accept video; see the [supported models reference](/reference/supported-models/) for per-model modality support. [Full example](/examples/server/gemma4-video/).
+Qwen3-VL, Qwen2.5-Omni, Qwen3-Omni, Gemma 4, MiniCPM-V 4.7, Ling 3.0 VL, and the native Muse Glimmer safetensors checkpoint accept video; see the [supported models reference](/reference/supported-models/) for per-model modality support. [Full example](/examples/server/gemma4-video/).
 
 Qwen2.5-Omni and Qwen3-Omni can also hear a video. Ask for it with `mm_processor_kwargs`, as vLLM's server takes it; the
 sound of every video in the request is then read along with its frames, and a video without any is an error:
