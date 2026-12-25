@@ -23,6 +23,7 @@ use inference_nn::paged_attention::{self, SlidingDemand};
 const CONFIG_FILE: &str = "config.json";
 const SENTENCE_TRANSFORMERS_CONFIG: &str = "config_sentence_transformers.json";
 const PREPROCESSOR_CONFIG: &str = "preprocessor_config.json";
+const PROCESSOR_CONFIG: &str = "processor_config.json";
 const TOKENIZER_FILE: &str = "tokenizer.json";
 
 #[derive(Debug, Clone, Copy, Serialize, inference_json::FromJson)]
@@ -239,6 +240,10 @@ fn load_config_artifacts(
     let preprocessor = read(model_id, hf_revision.clone(), PREPROCESSOR_CONFIG)
         .ok()
         .and_then(|json| serde_json::from_str(&json).ok())
+        .or_else(|| {
+            let json = read(model_id, hf_revision.clone(), PROCESSOR_CONFIG).ok()?;
+            PreProcessorConfig::from_processor_config_json(&json).ok()
+        })
         .unwrap_or_default();
     let sentence_transformers =
         read(model_id, hf_revision.clone(), SENTENCE_TRANSFORMERS_CONFIG).is_ok();
@@ -770,4 +775,20 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
         warnings,
         notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_settings_are_read_from_a_processor_config_too() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE), "{}").unwrap();
+        let settings = r#"{"image_processor": {"max_soft_tokens": 1120}}"#;
+        std::fs::write(dir.path().join(PROCESSOR_CONFIG), settings).unwrap();
+        let model = dir.path().to_str().unwrap();
+        let artifacts = load_config_artifacts(model, &TokenSource::None, None, None).unwrap();
+        assert_eq!(artifacts.preprocessor.max_soft_tokens, Some(1120));
+    }
 }

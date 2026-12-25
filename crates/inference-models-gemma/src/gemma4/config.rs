@@ -2,7 +2,11 @@ use serde::Deserialize;
 
 use inference_quant::QuantizedConfig;
 
+use crate::media_inputs::preprocessor_config::PreProcessorConfig;
 use crate::{layers::Activation, serde_default_fn};
+
+// what the published image and video processors accept as `max_soft_tokens`
+const SOFT_TOKEN_BUDGETS: &[usize] = &[70, 140, 280, 560, 1120];
 
 // Rope parameter structs
 
@@ -211,7 +215,23 @@ pub struct Gemma4VisionConfig {
     pub rope_parameters: Option<Gemma4RopeParameters>,
 }
 
+/// The `max_soft_tokens` of a processor config's image or video settings, refused where the published processor does.
+pub fn max_soft_tokens(settings: &PreProcessorConfig) -> anyhow::Result<Option<usize>> {
+    if let Some(tokens) = settings.max_soft_tokens
+        && !SOFT_TOKEN_BUDGETS.contains(&tokens)
+    {
+        anyhow::bail!("`max_soft_tokens` must be one of {SOFT_TOKEN_BUDGETS:?}, got {tokens}");
+    }
+    Ok(settings.max_soft_tokens)
+}
+
 impl Gemma4VisionConfig {
+    /// The most tokens an image takes: the processor config's value, the only one the published processor reads, or
+    /// this config's without one.
+    pub fn image_soft_tokens(&self, processor: &PreProcessorConfig) -> anyhow::Result<usize> {
+        Ok(max_soft_tokens(processor)?.unwrap_or(self.default_output_length))
+    }
+
     pub fn hidden_size(&self) -> usize {
         self.mm_embed_dim.unwrap_or(self.hidden_size)
     }

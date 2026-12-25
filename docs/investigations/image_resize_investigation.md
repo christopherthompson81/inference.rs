@@ -121,3 +121,32 @@ Finding:
   so not done: the load now says that `siglip_vision_model` is not supported, and a size without a shortest edge is an error.
 
 Implication: LLaVA-NeXT's answers change for those sizes alone.
+
+## Run 7 - 2026-12-25 01:08
+
+Question: what does Transformers 5.19 do with `max_soft_tokens` in Gemma 4's published processor config, and do we?
+
+Command: a script that loads `Gemma4ImageProcessor` and `Gemma4VideoProcessor` from E2B's `processor_config.json`, as
+published and changed, and gives them a 3000 x 2000 image; then `a_processor_configs_soft_tokens_go_before_the_models`.
+
+Finding: a fault. Transformers reads the processor config alone, and never the model config's value; we read the model
+config alone.
+
+| processor config | image budget | tokens made | a video frame's budget |
+|---|---|---|---|
+| published (280, 70) | 280 | 260 | 70 |
+| 1120, 140 | 1120 | 1080 | 140 |
+| no image value, 140 | 280 | 260 | 140 |
+| a `preprocessor_config.json` with 1120 beside a nested 560 | 560 | 532 | 70 |
+| 300 | refused: one of 70, 140, 280, 560, 1120 | | |
+
+- A frame's budget was read from a key no published file has (`video_max_soft_tokens`), so it was always 70.
+- Published E2B, E4B, 12B, 26B, 31B and DiffusionGemma name 280 and 70 in both places: nothing moves for them.
+
+Change: the processor config's values go first, for Gemma 4 and DiffusionGemma, and the ones Transformers refuses fail the
+load. The loader's longest image comes from the same function. Without the key the model config's value stays, where
+Transformers takes 280. The tuner read image settings from `preprocessor_config.json` only, which these models do not have; it
+falls back to `processor_config.json` as the load does.
+
+Not covered: the activation estimate of the device map still sizes the vision tower by the model config's value, and
+EmbeddingGemma 2 takes its budget from the model config (published: 280 in both).
