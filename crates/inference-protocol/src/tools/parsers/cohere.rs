@@ -85,6 +85,7 @@ const fn cohere(answer_open: &'static str, leave: fn(Section) -> &'static str) -
         calls_gap: 0,
         framed_reasoning: true,
         reasoning_tags: Some((THINK_OPEN, THINK_CLOSE)),
+        cites: true,
         answer_open: Some(answer_open),
         leave,
         read_calls,
@@ -103,6 +104,69 @@ pub(crate) const COMMAND_4: ReplyFormat = cohere(TEXT_OPEN, |section| match sect
     Section::Content => TEXT_CLOSE,
     _ => "",
 });
+
+const CITE_OPEN: &str = "<co>";
+const CITE_CLOSE: &str = "</co: ";
+const CITE_END: char = '>';
+
+/// Leaves out the tags of `<co>text</co: 0:[1,2],1:[0]>`, a grounded reply's way to cite tool results, as Cohere's
+/// parser does: the cited text is passed on as it arrives, so an opener counts before its closer is there.
+#[derive(Default)]
+pub(crate) struct CitationFilter {
+    is_open: bool,
+    held: String,
+}
+
+impl CitationFilter {
+    pub(crate) fn read(&mut self, text: &str, out: &mut String) {
+        self.held.push_str(text);
+        while let Some(at) = self.held.find('<') {
+            out.extend(self.held.drain(..at));
+            match self.tag_len() {
+                Ok(0) => out.extend(self.held.drain(..1)),
+                Ok(len) => {
+                    self.held.drain(..len);
+                    self.is_open = !self.is_open;
+                }
+                Err(_) => return,
+            }
+        }
+        out.push_str(&std::mem::take(&mut self.held));
+    }
+
+    /// The section has ended: a closer cut short is dropped, anything else held is text.
+    pub(crate) fn finish(&mut self, out: &mut String) {
+        let held = std::mem::take(&mut self.held);
+        if !(self.is_open && held.starts_with(CITE_CLOSE.trim_end_matches([':', ' ']))) {
+            out.push_str(&held);
+        }
+        self.is_open = false;
+    }
+
+    /// The length of the tag that the held text starts with, zero if it is none.
+    fn tag_len(&self) -> Result<usize, Unread> {
+        let mut cursor = Cursor::new(&self.held);
+        if !self.is_open {
+            return Ok(if cursor.take(CITE_OPEN)? {
+                cursor.position()
+            } else {
+                0
+            });
+        }
+        if !cursor.take(CITE_CLOSE)? {
+            return Ok(0);
+        }
+        let sources = &self.held[CITE_CLOSE.len()..];
+        let is_source = |c: char| c.is_ascii_digit() || matches!(c, ' ' | ',' | ':' | '[' | ']');
+        match sources.find(|c| !is_source(c)) {
+            Some(end) if sources[end..].starts_with(CITE_END) => {
+                Ok(CITE_CLOSE.len() + end + CITE_END.len_utf8())
+            }
+            Some(_) => Ok(0),
+            None => Err(Unread::Incomplete),
+        }
+    }
+}
 
 /// Reads the array one element at a time, its brackets and commas on the way.
 fn read_calls(text: &str, _tools: &[Tool]) -> ReadCalls {

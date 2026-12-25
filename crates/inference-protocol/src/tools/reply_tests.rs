@@ -50,6 +50,8 @@ const COHERE_TOKENS: &[&str] = &[
     "<|END_TEXT|>",
     "<|START_ACTION|>",
     "<|END_ACTION|>",
+    "<co>",
+    "</co: ",
 ];
 
 const MODELS: &[Model] = &[
@@ -287,8 +289,9 @@ fn a_reply_cut_off_anywhere_shows_no_markup() {
                 markers.any(|marker| marker.starts_with(tail) || marker.starts_with(in_tag))
             };
             let is_start = |part: &str, whole: &str| {
+                let mut splits = part.char_indices().map(|(at, _)| part.split_at(at));
                 whole.starts_with(part)
-                    || part.strip_prefix(whole).is_some_and(begins_marker)
+                    || splits.any(|(head, tail)| whole.starts_with(head) && begins_marker(tail))
                     || part == text && begins_marker(text)
             };
             assert!(

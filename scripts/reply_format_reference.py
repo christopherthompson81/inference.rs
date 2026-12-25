@@ -705,6 +705,30 @@ def cohere(version, section, opened):
         ("cut off in the reasoning", hm, unthink[:-4]),
         ("cut off in the answer", f"{hm}{unthink}{start}Hi.", end[:-4]),
         ("cut off after the first call", f"{hm}{unthink}{several[:first]}", ""),
+        (
+            "citations",
+            (
+                f"{think}So <co>it rained</co: 0:[0]>.{unthink}{start}<co>Oslo</co: 0:[1,2],1:[0]> had "
+                f"<co>{UNICODE}\n* rain</co: 1:[0]><co>, and wind</co: 0:[0]>.{end}"
+            ),
+            "",
+        ),
+        (
+            "what looks like a citation",
+            f"{hm}{unthink}{start}a <co: 1>, <code>, </co>, <co2> < b </co: 0:[1]> <c{end}",
+            "",
+        ),
+        (
+            "what looks like a citation in one",
+            f"{hm}{unthink}{start}<<co>b</co></code>, <co><c</co: 0:[1]>{end}",
+            "",
+        ),
+        ("a citation left open", f"{hm}{unthink}{start}It <co>rained.{end}", ""),
+        (
+            "cut off in the end of a citation",
+            f"{hm}{unthink}{start}It <co>rained",
+            "</co: 0:[",
+        ),
     ]
     for name, kept, lost in others:
         found = read(kept, "")

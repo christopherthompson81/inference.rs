@@ -433,3 +433,21 @@ the clips the pool test fails at 280 for 750 tokens, and at 146 blocks for 162.
 
 Not covered: MiMo V2, dots3-note and Muse Spark set no limit to a clip, so nothing can be said for them; one too long is still
 refused with the flags that help. Muse Spark's and MiMo's pools hold their images, of 4096 and 8192 tokens.
+
+## Run 26 - 2026-12-25 08:08
+
+Question: what does a client get for `<co>Oslo</co: 0:[1,2]>`, the citations of a grounded Cohere reply?
+
+Command: `cohere_melody` 0.15.3 over replies with citations (`scripts/reply_format_reference.py --command-3 --command-4`, five new
+cases); vLLM's `cohere_command` parser and llama.cpp's chat code, read.
+
+Finding: a fault. Ours left the tags in the reasoning and the answer.
+
+- melody takes them out of both and returns the citations apart. An opener goes as soon as it is there, so one never closed is lost
+  too; a closer without an opener, `<co: 1>` and `</co>` stay text.
+- vLLM passes on melody's text. The citations go to a message class for Cohere's own v2 endpoint; its OpenAI routes drop them.
+- llama.cpp knows nothing of them: the tags stay in the content.
+- No OpenAI-compatible server was found with a settled field for them, so the API gets none.
+
+Two things melody does that ours does not, left out of the goldens: a stray closer ahead of the first opener makes it leave every
+later tag in, and a `<` as the last character of an answer is lost.

@@ -92,6 +92,7 @@ pub(crate) const KIMI_K3: ReplyFormat = ReplyFormat {
     calls_gap: 0,
     framed_reasoning: false,
     reasoning_tags: Some((THINK_OPEN, THINK_CLOSE)),
+    cites: false,
     answer_open: None,
     leave: |section| match section {
         Section::Reasoning => {
