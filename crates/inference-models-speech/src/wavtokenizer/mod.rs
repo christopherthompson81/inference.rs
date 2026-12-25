@@ -1,6 +1,8 @@
 //! WavTokenizer's decoder, the 75 token a second codec of OuteTTS 0.2 and 0.3: a codebook, a ResNet with one attention,
 //! ConvNeXt blocks and a Vocos head.
 
+mod gguf;
+
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -12,6 +14,8 @@ use inference_tensor::{DType, Device, Result, Tensor};
 
 use crate::bidirectional::Attention;
 use crate::kokoro::dsp::istft_same;
+
+pub use gguf::is_wavtokenizer_gguf;
 
 pub const SAMPLE_RATE: usize = 24_000;
 /// Samples of one token.
@@ -148,8 +152,12 @@ pub struct WavTokenizer {
 }
 
 impl WavTokenizer {
-    /// The `decoder_model.pt` that OuteTTS's own code decodes with.
+    /// The `decoder_model.pt` that OuteTTS's own code decodes with, or llama.cpp's GGUF of it.
     pub fn load(path: &Path, device: &Device) -> Result<Self> {
+        if is_wavtokenizer_gguf(path) {
+            let tensors = gguf::tensors(path, device)?;
+            return Self::new(&VarBuilder::from_tensors(tensors, DType::F32, device));
+        }
         let file = PthTensors::new(path, Some(STATE_DICT))?;
         let tensors = file
             .tensor_infos()

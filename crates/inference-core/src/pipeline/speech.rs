@@ -29,6 +29,7 @@ use inference_models_speech::omnivoice::{self, OmniVoice, OmniVoiceConfig};
 use inference_models_speech::outetts::{self, OuteTts};
 use inference_models_speech::pocket_tts::{self, PocketTts};
 use inference_models_speech::qwen3_tts::{self, Qwen3Tts, Qwen3TtsConfig};
+use inference_models_speech::wavtokenizer::is_wavtokenizer_gguf;
 use inference_models_speech::{DiaConfig, DiaPipeline, SpeechOptions};
 #[cfg(feature = "models-ssm")]
 use inference_models_ssm::lfm2_audio::speech::{self as lfm2_speech, Lfm2AudioSpeaker};
@@ -1073,6 +1074,20 @@ fn has_outetts_tokens(api: &ApiRepo, id: &std::path::Path, revision: &str) -> bo
         .is_some_and(|tokens| outetts::is_outetts(&tokens))
 }
 
+/// The codec beside a local OuteTTS: the authors' file, or a GGUF of it.
+fn codec_beside(dir: &std::path::Path) -> Option<PathBuf> {
+    let name = std::path::Path::new(outetts::CODEC_FILE).file_name()?;
+    let published = dir.join(name);
+    if published.exists() {
+        return Some(published);
+    }
+    let files = std::fs::read_dir(dir).ok()?.flatten();
+    files
+        .map(|entry| entry.path())
+        .filter(|path| is_wavtokenizer_gguf(path))
+        .min()
+}
+
 /// OuteTTS's files, then its codec's decoder: beside a local checkpoint, or from the authors' repo.
 fn outetts_paths(
     model_id: &str,
@@ -1082,22 +1097,18 @@ fn outetts_paths(
 ) -> Result<SpeechModelPaths> {
     let files = outetts::FILES;
     let mut paths = beside_config(model_id, revision, token_source, silent, &files)?;
-    let codec = std::path::Path::new(outetts::CODEC_FILE);
-    let beside = paths.config.parent().zip(codec.file_name());
-    let beside = beside.map(|(dir, name)| dir.join(name));
-    paths
-        .weights
-        .push(match beside.filter(|path| path.exists()) {
-            Some(path) => path,
-            None => {
-                let revision = "main".to_string();
-                let repo = outetts::CODEC_REPO.to_string();
-                let repo = Repo::with_revision(repo, RepoType::Model, revision.clone());
-                let api = crate::pipeline::hf::build_api(token_source, !silent)?.repo(repo);
-                let id = std::path::Path::new(outetts::CODEC_REPO);
-                crate::pipeline::hf::get_file(&api, id, outetts::CODEC_FILE, &revision)?
-            }
-        });
+    let beside = paths.config.parent().and_then(codec_beside);
+    paths.weights.push(match beside {
+        Some(path) => path,
+        None => {
+            let revision = "main".to_string();
+            let repo = outetts::CODEC_REPO.to_string();
+            let repo = Repo::with_revision(repo, RepoType::Model, revision.clone());
+            let api = crate::pipeline::hf::build_api(token_source, !silent)?.repo(repo);
+            let id = std::path::Path::new(outetts::CODEC_REPO);
+            crate::pipeline::hf::get_file(&api, id, outetts::CODEC_FILE, &revision)?
+        }
+    });
     Ok(paths)
 }
 

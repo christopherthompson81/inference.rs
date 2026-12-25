@@ -14,8 +14,9 @@ use inference_models_speech::outetts::OuteTts;
 use inference_models_speech::pocket_tts::{
     LANGUAGES_DIR, PocketTts, PocketTtsSampling, VOICES_DIR,
 };
+use inference_models_speech::wavtokenizer::WavTokenizer;
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
-use inference_tensor::DType;
+use inference_tensor::{DType, Device};
 use serde::de::DeserializeOwned;
 
 use crate::{
@@ -439,6 +440,44 @@ fn chatterbox_speaks(env: &str, t3s: &[&str]) -> anyhow::Result<()> {
                 marked.truncate((said.marked.len() - 1) * said.stride + 1);
                 let off = samples_off_by(&marked, said.stride, &said.marked)?;
                 check(of("the mark"), off, SAMPLES_TOL);
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+// ggml-org's GGUFs of WavTokenizer, in a folder beside the codec's repo, and how far their rounding may move a sample
+const GGUF_CODECS: [(&str, f32); 2] = [
+    ("WavTokenizer-GGUF/WavTokenizer-Large-75-F16.gguf", 1e-2),
+    ("WavTokenizer-GGUF/WavTokenizer-Large-75-Q5_1.gguf", 0.3),
+];
+
+#[test]
+fn wavtokenizer_ggufs_say_what_its_checkpoint_does() -> anyhow::Result<()> {
+    let Ok(root) = std::env::var(OUTETTS_ENV) else {
+        eprintln!("skipping: {OUTETTS_ENV} is not set");
+        return Ok(());
+    };
+    let root = Path::new(&root);
+    let dir = root.join("OuteTTS-0.3-500M");
+    let golden: OuteTtsGolden = serde_json::from_str(&std::fs::read_to_string(dir.join(GOLDENS))?)?;
+    let codec = root.join("interface/decoder/decoder_model.pt");
+    let model = OuteTts::load(&dir, &codec, DType::F32, &Device::Cpu)?;
+    let mut failures = Vec::new();
+    for device in devices() {
+        for (file, tol) in GGUF_CODECS {
+            let codec = WavTokenizer::load(&root.join(file), &device)?;
+            for said in &golden.said {
+                let parts = said.parts.iter();
+                let codes = parts.flat_map(|part| model.codes(&part.tokens));
+                let samples = codec.decode(&codes.collect::<Vec<_>>())?;
+                let off = samples_off_by(&samples, said.stride, &said.samples)?;
+                let what = format!("{device:?}, {file}: {:.20} off by {off}", said.text);
+                eprintln!("{what}");
+                if off > tol {
+                    failures.push(what);
+                }
             }
         }
     }

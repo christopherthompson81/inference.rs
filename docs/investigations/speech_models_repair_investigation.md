@@ -415,3 +415,23 @@ Finding:
 - 0.17 to 0.35 seconds for each second of audio of a sentence or more on an RTX 3090.
 
 Implication: Flash can be listed.
+
+## Run 19 - 2026-12-24 23:55
+
+Question: does WavTokenizer from a GGUF decode what the authors' checkpoint does?
+
+Command: both files of `ggml-org/WavTokenizer` compared tensor by tensor with `decoder_model.pt`; the tiny OuteTTS test with its
+codec written as a GGUF; `speech_published::wavtokenizer_ggufs_say_what_its_checkpoint_does` on the codes of the kept
+OuteTTS goldens; then OuteTTS 0.3 served from a folder that holds the Q5_1 file and no `decoder_model.pt`.
+
+Finding:
+
+- All 161 tensors are there, in the checkpoint's own numbering and without llama.cpp's reordering of anything. Beyond names they
+  differ in: vectors beside a convolution stored as columns, only the first of each adaptive norm's four bandwidth rows (the
+  one OuteTTS uses), and type. The window of the inverse transform is left out; it is a Hann window.
+- F16 weights are within 4.6e-4 of the checkpoint's largest value, Q5_1 within 3.2e-2.
+- Samples for the same codes, five texts, CPU and CUDA alike: F16 within 4.2e-3 of the largest, Q5_1 within 0.19. The latter
+  is the file's own rounding.
+- Speech with the Q5_1 codec comes back word for word from Parakeet.
+
+Implication: bindings were enough. A codec read from a GGUF is held as F32, so the smaller file saves disk and not memory.

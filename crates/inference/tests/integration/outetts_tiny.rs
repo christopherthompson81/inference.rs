@@ -12,7 +12,12 @@ use inference_models_speech::SpeechOptions;
 use inference_models_speech::outetts::{
     ADDED_TOKENS, CONFIG, OuteTts, OuteTtsSampling, TOKENIZER, WEIGHTS, chunks,
 };
+use inference_models_speech::wavtokenizer::WavTokenizer;
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
+use inference_tensor::quantized::{
+    GgmlDType, QTensor,
+    gguf_file::{self, Value as GgufValue},
+};
 use inference_tensor::{DType, Tensor, pickle, safetensors};
 use serde_json::{Value, json};
 
@@ -25,6 +30,30 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/oute
 // drawn weights seldom end a text themselves
 const SPOKEN: usize = 20;
 const CODEC: &str = "decoder_model.pt";
+const GGUF_CODEC: &str = "WavTokenizer-Tiny-75-F16.gguf";
+// its matrices and kernels are F16
+const GGUF_TOL: f32 = 1e-2;
+// what llama.cpp's converter calls the codec's modules, in the order it tries them
+const GGUF_NAMES: [(&str, &str); 18] = [
+    ("codebook_weights", "token_embd.weight"),
+    (".scale.weight", ".weight"),
+    (".shift.weight", ".bias"),
+    ("backbone.embed.", "conv1d."),
+    ("backbone.norm.", "token_embd_norm."),
+    ("backbone.final_layer_norm.", "output_norm."),
+    ("head.out.", "output."),
+    ("backbone.convnext.", "convnext."),
+    (".gamma", ".gamma.weight"),
+    (".dwconv.", ".dw."),
+    (".pwconv", ".pw"),
+    ("backbone.pos_net.5.", "posnet.5.attn_norm."),
+    ("backbone.pos_net.2.norm.", "posnet.2.attn_norm."),
+    ("backbone.pos_net.2.proj_out.", "posnet.2.attn_output."),
+    ("backbone.pos_net.2.q.", "posnet.2.attn_q."),
+    ("backbone.pos_net.2.k.", "posnet.2.attn_k."),
+    ("backbone.pos_net.2.v.", "posnet.2.attn_v."),
+    ("backbone.pos_net.", "posnet."),
+];
 // of the largest value
 const CPU_TOL: f32 = 1e-4;
 const CUDA_TOL: f32 = 5e-3;
@@ -112,6 +141,39 @@ fn golden() -> anyhow::Result<Golden> {
     Ok(serde_json::from_str(&json)?)
 }
 
+// the codec as the published GGUF has it: vectors beside a convolution as columns, and one row of each norm for bandwidths
+fn write_gguf_codec(path: &Path, golden: &Golden) -> anyhow::Result<()> {
+    let mut tensors = Vec::new();
+    for (name, tensor) in drawn(&golden.codec)? {
+        let stored = GGUF_NAMES
+            .iter()
+            .fold(name.clone(), |name, (from, to)| name.replace(from, to));
+        let rows = name.ends_with(".scale.weight") || name.ends_with(".shift.weight");
+        let column = ["conv1d", "posnet", ".dw."]
+            .iter()
+            .any(|part| stored.contains(part));
+        let dtype = if tensor.rank() > 1 && !rows {
+            GgmlDType::F16
+        } else {
+            GgmlDType::F32
+        };
+        let tensor = match tensor.rank() {
+            2 if rows => tensor.get(0)?,
+            1 if column => tensor.unsqueeze(1)?,
+            _ => tensor,
+        };
+        tensors.push((stored, QTensor::quantize(&tensor, dtype)?));
+    }
+    let architecture = GgufValue::String("wavtokenizer-dec".to_string());
+    let tensors = tensors.iter().map(|(name, tensor)| (name.as_str(), tensor));
+    gguf_file::write(
+        &mut std::fs::File::create(path)?,
+        &[("general.architecture", &architecture)],
+        &tensors.collect::<Vec<_>>(),
+    )?;
+    Ok(())
+}
+
 fn written(dir: &Path, version: &str, golden: &Golden) -> anyhow::Result<()> {
     let tiny = &golden.models[version];
     std::fs::write(dir.join(CONFIG), tiny.config.to_string())?;
@@ -175,14 +237,17 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
     for (version, tiny) in &golden.models {
         let root = tempfile::tempdir()?;
         written(root.path(), version, &golden)?;
+        let gguf = root.path().join(GGUF_CODEC);
+        write_gguf_codec(&gguf, &golden)?;
         for device in devices() {
             let tol = if device.is_cpu() { CPU_TOL } else { CUDA_TOL };
-            let mut check = |what: String, off: f32| {
+            let mut check = |what: String, off: f32, tol: f32| {
                 eprintln!("0.{version}, {device:?}: {what} off by {off}");
                 if off > tol {
                     failures.push(format!("0.{version}, {device:?}: {what} off by {off}"));
                 }
             };
+            let gguf = WavTokenizer::load(&gguf, &device)?;
             let model = OuteTts::load(root.path(), &root.path().join(CODEC), DType::F32, &device)?;
             for (text, expected) in &tiny.words {
                 let words = model.version().words(text);
@@ -200,7 +265,7 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
                     let logits = model.read(&prompt, before)?;
                     for (i, (ours, expected)) in logits.iter().zip(&part.logits).enumerate() {
                         let off = samples_off_by(ours, KEPT_LOGITS, expected)?;
-                        check(format!("logits {i}"), off);
+                        check(format!("logits {i}"), off, tol);
                     }
                     let (tokens, ended) = model.say(&prompt, &greedy(part.tokens.len()), 0)?;
                     assert_eq!((&tokens, ended), (&part.tokens, part.ended), "{device:?}");
@@ -208,7 +273,9 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
                 }
                 let samples = model.codec().decode(&codes)?;
                 let off = samples_off_by(&samples, said.stride, &said.samples)?;
-                check("samples".to_string(), off);
+                check("samples".to_string(), off, tol);
+                let off = samples_off_by(&gguf.decode(&codes)?, said.stride, &said.samples)?;
+                check("the GGUF codec's samples".to_string(), off, GGUF_TOL);
             }
         }
     }
@@ -222,6 +289,10 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
     for (version, spoken, refused) in [("2", "English", "fr"), ("3", "German", "Klingon")] {
         let root = tempfile::tempdir()?;
         written(root.path(), version, &golden)?;
+        if version == "3" {
+            std::fs::remove_file(root.path().join(CODEC))?;
+            write_gguf_codec(&root.path().join(GGUF_CODEC), &golden)?;
+        }
         let dir = root.path().to_string_lossy().to_string();
         let model = SpeechModelBuilder::new(dir, SpeechLoaderType::OuteTts)
             .with_force_cpu()

@@ -1391,7 +1391,7 @@ inference serve -m OuteAI/OuteTTS-0.2-500M      # English
 
 OuteTTS is a Qwen2 language model that goes on from a transcript and the audio tokens of a voice. Its codec, WavTokenizer's
 decoder, comes from the authors' `OuteAI/wavtokenizer-large-75token-interface` (260 MB, downloaded the first time), or from a
-`decoder_model.pt` beside a local checkpoint. It speaks 24 kHz audio.
+`decoder_model.pt` or a WavTokenizer GGUF (such as those of `ggml-org/WavTokenizer`) beside a local checkpoint. It speaks 24 kHz audio.
 
 Request fields OuteTTS reads:
 
