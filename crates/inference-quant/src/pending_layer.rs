@@ -156,6 +156,10 @@ impl QuantMethod for PendingIsqLayer {
         self.resolve()?.embedding_forward_raw(ids)
     }
 
+    fn weight_dims(&self) -> Option<Vec<usize>> {
+        self.resolve().ok()?.weight_dims()
+    }
+
     #[cfg(feature = "cuda")]
     fn get_qtensor(&self) -> Option<Arc<inference_tensor::quantized::QTensor>> {
         self.resolve().ok()?.get_qtensor()

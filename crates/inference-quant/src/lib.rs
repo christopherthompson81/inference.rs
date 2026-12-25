@@ -2315,7 +2315,7 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
         false
     }
 
-    /// The weight's shape where the layer holds it in blocks only (no full-precision tensor, no QTensor).
+    /// The weight's shape where neither [`Self::get_qtensor`] nor [`Self::unquant_weight_bias`] gives it.
     fn weight_dims(&self) -> Option<Vec<usize>> {
         None
     }
