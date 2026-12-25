@@ -364,6 +364,10 @@ fn reasoning_field(template: &str) -> Option<&'static str> {
 
 /// Gives earlier turns' reasoning under the name `template` reads, or as a content part where it reads only those.
 fn name_reasoning(template: &str, messages: &mut [IndexMap<String, MessageContent>]) {
+    let reasons = |message: &IndexMap<String, MessageContent>| matches!(message.get(REASONING_FIELDS[0]), Some(Either::Left(text)) if !text.is_empty());
+    if !messages.iter().any(reasons) {
+        return;
+    }
     let source = Regex::new(r"(?s)\{#.*?#\}")
         .unwrap()
         .replace_all(template, "");
