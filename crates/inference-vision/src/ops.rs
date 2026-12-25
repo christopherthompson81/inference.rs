@@ -1,4 +1,23 @@
+use image::{DynamicImage, Rgb, RgbImage};
 use inference_tensor::{Result, Tensor};
+
+/// `image` in RGB, flattened over white as Pillow's `alpha_composite` does.
+pub fn over_white(image: &DynamicImage) -> DynamicImage {
+    if !image.color().has_alpha() {
+        return DynamicImage::ImageRgb8(image.to_rgb8());
+    }
+    let rgba = image.to_rgba8();
+    let flat = RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, alpha] = rgba.get_pixel(x, y).0;
+        let alpha = u16::from(alpha);
+        let over = |value: u8| {
+            let sum = u16::from(value) * alpha + 255 * (255 - alpha);
+            u8::try_from((sum + 127) / 255).unwrap_or(u8::MAX)
+        };
+        Rgb([r, g, b].map(over))
+    });
+    DynamicImage::ImageRgb8(flat)
+}
 
 /// Pad an image of shape (c, h, w) to (c, max_h, max_w) by padding with zeros on the right and bottom.
 pub fn pad(image: &Tensor, max_h: usize, max_w: usize) -> Result<Tensor> {

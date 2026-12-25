@@ -563,7 +563,7 @@ impl ImagePreProcessor for Idefics2ImageProcessor {
 
         if config.do_convert_rgb.is_some_and(|x| x) {
             for image in images.iter_mut() {
-                *image = DynamicImage::ImageRgb8(image.to_rgb8());
+                *image = inference_vision::over_white(image);
             }
         }
 

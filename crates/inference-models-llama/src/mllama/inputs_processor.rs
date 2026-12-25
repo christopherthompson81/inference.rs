@@ -963,7 +963,7 @@ impl ImagePreProcessor for MLlamaImageProcessor {
         for mut image in images {
             // Convert to rgb, default to true
             if config.do_convert_rgb.unwrap_or(true) {
-                image = DynamicImage::ImageRgb8(image.to_rgb8());
+                image = inference_vision::over_white(&image);
             }
 
             let size = config

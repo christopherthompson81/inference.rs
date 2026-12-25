@@ -39,7 +39,7 @@ use crate::vision::multimodal_layout::{
 
 type LLaVAPromptTokens = (Vec<i64>, Vec<(usize, usize)>);
 
-/// LLaVA 1.5 pads each image to a square, one encoder sample; LLaVA-Next (`anyres`) adds tiles over the best
+/// LLaVA 1.5 crops each image to its middle square, or pads it if `do_pad`, one encoder sample; LLaVA-Next (`anyres`) adds tiles over the best
 /// `image_grid_pinpoints` resolution after a resized base view.
 pub struct LLaVAInputProcessor {
     image_tag_splitter: Regex,
@@ -586,7 +586,7 @@ impl ImagePreProcessor for LLaVAInputProcessor {
         assert!(videos.is_empty());
 
         let resized_size = *config.size.as_ref().unwrap().get("shortest_edge").unwrap() as usize;
-        let image = &images[0];
+        let image = &DynamicImage::ImageRgb8(images[0].to_rgb8());
         let original_size = image.dimensions();
         let filter = config.filter(PilFilter::Bicubic)?;
         let image_mean = config
@@ -599,8 +599,9 @@ impl ImagePreProcessor for LLaVAInputProcessor {
             .map(|x| x as f32);
         let samples = if self.anyres {
             let image_grid_pinpoints = self.model_config.image_grid_pinpoints.clone().unwrap();
-            let best_resolution = select_best_resolution(original_size, &image_grid_pinpoints);
-            let image_padded = resize_and_pad_image(image, best_resolution, filter);
+            let (height, width) =
+                select_best_resolution((original_size.1, original_size.0), &image_grid_pinpoints);
+            let image_padded = resize_and_pad_image(image, (width, height), filter);
             let mut samples = vec![inference_vision::resize_exact(
                 image,
                 resized_size as u32,
@@ -615,9 +616,11 @@ impl ImagePreProcessor for LLaVAInputProcessor {
                 ),
             ));
             samples
-        } else {
+        } else if config.do_pad.unwrap_or(false) {
             let mean_color = image_mean.map(|x| (x * 255.0) as u8);
             vec![expand2square(image, Rgb::from(mean_color))]
+        } else {
+            vec![image.clone()]
         };
         let pixel_values = samples
             .iter()

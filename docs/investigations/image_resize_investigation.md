@@ -68,3 +68,33 @@ opaque picture exactly, and miss the blended one by up to 1.0 of a range of 1. G
 loading of the chat path (their configs leave `do_convert_rgb` unset), and ours already did.
 
 Change: Gemma 4 keeps the colors. The test failed before, for both of its patch layouts.
+
+## Run 4 - 2026-12-24 22:36
+
+Question: do the four faults seen while the resize was replaced exist against Transformers 5.19, and are they gone?
+
+Command: `scripts/image_processors_reference.py`, now with four pictures (1250 x 730, 301 x 347, 101 x 167, 1380 x 1400)
+for each processor, and one with an alpha gradient (640 x 410) for Idefics 2, LLaVA 1.5, LLaVA-NeXT and Mllama. Then
+`image_processor_tests` on the old code and on the new.
+
+Finding, on the old code:
+
+| processor | what fails | by |
+|---|---|---|
+| LLaVA-NeXT | 101 x 167: `image_grid_pinpoints` read as (width, height), so a tie takes another tiling | 3.18 |
+| LLaVA-NeXT | alpha: blended onto black, where the published processor drops it | 3.12 |
+| LLaVA 1.5 | every picture: padded to a square, where the published one resizes and crops the center | 1.90 to 3.46 |
+| Mllama, Idefics 2 | alpha: dropped, where the published ones composite on white | 2.0 |
+| Llama 4 | 1380 x 1400: 12 tiles, as no canvas had 16; the published one takes 4 x 4 | 13 images for 17 |
+
+- LLaVA: the `preprocessor_config.json` of llava-1.5-7b, 13b, BakLLaVA, ViP-LLaVA and the Llama 3, Phi 3 and Gemma 2
+  builds all say `do_center_crop: true` and none names `do_pad`, so none asks for the padding. A config with `do_pad: true`
+  still gets it (case `llava_padded`).
+- Pillow's `alpha_composite` over white is the nearest rounding for all 65,536 pairs of a value and an alpha, so the
+  function SenseNova-U1 had is enough for all three (`inference_vision::over_white`).
+- After the change every picture of every processor passes. The first two pictures' values did not move for any other
+  processor.
+
+Implication: the tiny VLM tests and their recorded values do not see any of this; the pixel test does.
+Checks: 69 image processing unit tests and the 38 tests of the tiny LLaVA, Granite 4 Vision and small VLM checkpoints pass on
+the CPU; those 38 and the pixel test pass on CUDA.

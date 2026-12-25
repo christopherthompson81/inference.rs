@@ -1,4 +1,4 @@
-//! The pixel values of each image processor against its published one's, over two pictures that both get resized.
+//! The pixel values of each image processor against its published one's, over pictures that all get resized.
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use image::{DynamicImage, Rgb, RgbImage};
@@ -27,7 +27,9 @@ use serde_json::{Value, json};
 
 // written by scripts/image_processors_reference.py
 const REFERENCE: &str = include_str!("image_processor_tests.json");
-const PICTURES: [(u32, u32); 2] = [(1250, 730), (301, 347)];
+const PICTURES: [(u32, u32); 4] = [(1250, 730), (301, 347), (101, 167), (1380, 1400)];
+// the one with an alpha, for the processors that are given it
+const SHEER: (u32, u32) = (640, 410);
 // the reference's rounding, and rescaling in another order
 const TOLERANCE: f32 = 2e-4;
 // half a step of BF16 at 2, the largest normalized value
@@ -48,6 +50,14 @@ fn picture((width, height): (u32, u32)) -> DynamicImage {
         Rgb([7 * x + 3 * y, blocks, x * x + 5 * y].map(|c| (c % 256) as u8))
     });
     DynamicImage::ImageRgb8(rgb)
+}
+
+fn sheer((width, height): (u32, u32)) -> DynamicImage {
+    let mut rgba = picture((width, height)).into_rgba8();
+    for (x, y, pixel) in rgba.enumerate_pixels_mut() {
+        pixel.0[3] = ((x + 2 * y) % 256) as u8;
+    }
+    DynamicImage::ImageRgba8(rgba)
 }
 
 fn llava(config: &Value, anyres: bool) -> LLaVAInputProcessor {
@@ -125,7 +135,7 @@ fn preprocess(name: &str, config: &Value, image: DynamicImage, device: &Device) 
             &settings
         )),
         "llama4" => pixels!(Llama4ImageProcessor::new(None, None)),
-        "llava" => pixels!(llava(config, false)),
+        "llava" | "llava_padded" => pixels!(llava(config, false)),
         "llava_next" => pixels!(llava(config, true)),
         "mistral3" => {
             let token = String::new;
@@ -181,14 +191,15 @@ fn images_come_out_as_their_published_processors_make_them() -> Result<()> {
     for (name, case) in reference.as_object().unwrap() {
         let tolerance = match name.as_str() {
             "lfm2_vl" | "llama4" => TORCHVISION_TOLERANCE,
-            "llava" | "llava_next" => BF16_TOLERANCE,
+            "llava" | "llava_padded" | "llava_next" => BF16_TOLERANCE,
             _ => TOLERANCE,
         };
-        for (size, expected) in PICTURES
+        let pictures = PICTURES
+            .map(|size| (size, picture as fn(_) -> _))
             .into_iter()
-            .zip(case["outputs"].as_array().unwrap())
-        {
-            let pixels = preprocess(name, &case["config"], picture(size), &device)?;
+            .chain([(SHEER, sheer as fn(_) -> _)]);
+        for ((size, drawn), expected) in pictures.zip(case["outputs"].as_array().unwrap()) {
+            let pixels = preprocess(name, &case["config"], drawn(size), &device)?;
             if let Some(difference) = difference(&pixels, expected, tolerance)? {
                 failures.push(format!("{name} {size:?} {difference}"));
             }
