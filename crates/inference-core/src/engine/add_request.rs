@@ -1,7 +1,7 @@
 use inference_protocol::chat_template::{ChatTemplate, is_chat_template_request_error};
 
 use crate::{
-    AudioInput, ModelCategory, RequestMessage, Response, VideoInput,
+    AudioInput, ModelCategory, RequestMessage, Response, SupportedModality, VideoInput,
     panics::contain_panic,
     pipeline::{
         KvCache, NormalCache, is_inputs_processor_validation_error,
@@ -150,6 +150,28 @@ fn is_generative(category: &ModelCategory) -> bool {
         category,
         ModelCategory::Text | ModelCategory::Multimodal { .. }
     )
+}
+
+// The first medium the messages hold that is not among what the model reads.
+fn unread_medium(messages: &RequestMessage, read: &[SupportedModality]) -> Option<&'static str> {
+    let (images, audios, videos) = match messages {
+        RequestMessage::MultimodalChat {
+            images,
+            audios,
+            videos,
+            ..
+        } => (images.len(), audios.len(), videos.len()),
+        RequestMessage::MultimodalTokens { images, audios, .. } => (images.len(), audios.len(), 0),
+        _ => return None,
+    };
+    [
+        (images, SupportedModality::Vision, "image"),
+        (audios, SupportedModality::Audio, "audio"),
+        (videos, SupportedModality::Video, "video"),
+    ]
+    .into_iter()
+    .find(|(held, modality, _)| *held > 0 && !read.contains(modality))
+    .map(|(.., medium)| medium)
 }
 
 fn over_context(tokens: usize, max_len: usize) -> String {
@@ -895,6 +917,18 @@ impl Engine {
             _ => Ok(()),
         };
         let late_interaction = pipeline.late_interaction().is_some();
+        if is_text_generation && is_generative(&category) {
+            let read = &pipeline.get_metadata().modalities.input;
+            if let Some(medium) = unread_medium(&request.messages, read) {
+                return Err(Box::new(Response::ValidationError(
+                    format!(
+                        "the model `{}` as loaded takes no {medium} input",
+                        pipeline.name()
+                    )
+                    .into(),
+                )));
+            }
+        }
         drop(pipeline);
         match (category, &request.messages) {
             (

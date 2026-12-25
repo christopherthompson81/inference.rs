@@ -7,8 +7,9 @@ use std::time::Duration;
 use image::DynamicImage;
 use inference::error::Error;
 use inference::{
-    ApiErrorKind, EmbeddingModelBuilder, EmbeddingPart, Model, ModelDType, MultimodalMessages,
-    MultimodalModelBuilder, PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole, VideoInput,
+    ApiErrorKind, AudioInput, EmbeddingModelBuilder, EmbeddingPart, Model, ModelDType,
+    MultimodalMessages, MultimodalModelBuilder, PagedAttentionMetaBuilder, RequestBuilder,
+    TextMessageRole, TextModelBuilder, VideoInput,
 };
 use tokio::task::JoinSet;
 
@@ -21,6 +22,8 @@ mod deepseek_ocr;
 mod gemma3;
 #[path = "../support/granite4_vision_tiny.rs"]
 mod granite4_vision;
+#[path = "../support/llama_tiny.rs"]
+mod llama;
 #[path = "../support/llava_tiny.rs"]
 mod llava;
 #[path = "../support/muse_glimmer_tiny.rs"]
@@ -44,6 +47,7 @@ const MANY_TOKENS: [&str; 2] = ["step3p7", "step3_vl"];
 const SHORTER: [Size; 2] = [(1, 1000), (1000, 1)];
 const FRAMES: usize = 2;
 const FPS: f64 = 2.0;
+const SAMPLE_RATE: u32 = 16_000;
 const PATIENCE: Duration = Duration::from_secs(120);
 // what the thin pictures' tokens fit in
 const CONTEXT: usize = 4096;
@@ -89,6 +93,9 @@ const VIDEO_MODELS: [&str; 19] = [
     "minicpmv4_7_moe",
     "mimo_v2_mm",
 ];
+
+// the model reads video, but this checkpoint's chat template gives it no place
+const UNPLACED_VIDEO: [&str; 3] = ["glm5v", "lighton_ocr3", "minicpmv4_7"];
 
 // what a model's published processor refuses; every other size has an answer
 fn refused(name: &str, video: bool) -> Vec<Size> {
@@ -319,6 +326,48 @@ async fn context_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<
     Ok(faults)
 }
 
+// A medium the model's card does not list is refused by name, and the card lists video where the model reads it.
+async fn media_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
+    let model = load(dir.path(), None, false).await?;
+    let card = serde_json::to_value(model.models()?)?;
+    let read = card["data"][0]["modalities"]["input"].clone();
+    let reads = |medium: &str| read.as_array().unwrap().iter().any(|m| m == medium);
+    let clip = VideoInput::from_frames(vec![picture(PLAIN); FRAMES], FPS, None);
+    let sound = AudioInput {
+        samples: vec![0.1; SAMPLE_RATE as usize],
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+    };
+    let heard =
+        MultimodalMessages::new().add_audio_message(TextMessageRole::User, "Hear.", vec![sound]);
+    let mut faults = Vec::new();
+    let unplaced = UNPLACED_VIDEO.contains(&name.as_str());
+    if reads("video") != (unplaced || VIDEO_MODELS.contains(&name.as_str())) {
+        faults.push(format!("{name} lists {read}"));
+    }
+    for (medium, request) in [
+        ("video", video_request("Watch.", vec![clip], 1)),
+        ("audio", RequestBuilder::from(heard).set_sampler_max_len(1)),
+    ] {
+        let answer = model.send_chat_request(request).await;
+        let right = match &answer {
+            Ok(_) => reads(medium) && !(medium == "video" && unplaced),
+            Err(Error::Api(e)) => {
+                let named = e.message.contains(&format!("takes no {medium} input"));
+                e.kind == ApiErrorKind::InvalidRequest
+                    && named != reads(medium)
+                    && (named || (medium == "video" && unplaced))
+            }
+            Err(_) => false,
+        };
+        if !right {
+            let answer = answer.map(|_| "answered");
+            faults.push(format!("{name} {medium}: {answer:?}"));
+        }
+    }
+    Ok(faults)
+}
+
 async fn assert_faultless<F>(
     checkpoints: Vec<(String, anyhow::Result<tempfile::TempDir>)>,
     faults: fn(String, tempfile::TempDir) -> F,
@@ -383,6 +432,30 @@ async fn a_picture_past_the_context_is_refused() -> anyhow::Result<()> {
     let mut checkpoints = built_checkpoints();
     checkpoints.extend(fixture_checkpoints()?);
     assert_faultless(checkpoints, context_faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_medium_the_model_does_not_read_is_refused() -> anyhow::Result<()> {
+    let mut checkpoints = built_checkpoints();
+    checkpoints.extend(fixture_checkpoints()?);
+    assert_faultless(checkpoints, media_faults).await?;
+
+    let dir = llama::tiny_llama_checkpoint()?;
+    let model = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_force_cpu()
+        .build()
+        .await?;
+    let answer = model.send_chat_request(image_request("Describe.", vec![picture(PLAIN)], 1));
+    match answer.await {
+        Err(Error::Api(e)) if e.kind == ApiErrorKind::InvalidRequest => {
+            assert!(e.message.contains("takes no image input"), "{}", e.message)
+        }
+        answer => panic!(
+            "a text model and a picture: {:?}",
+            answer.map(|_| "answered")
+        ),
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
