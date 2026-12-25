@@ -5938,17 +5938,24 @@ pub(crate) fn paged_decode(op: &crate::vulkan::PagedDecode<'_>) -> Result<Tensor
 
 // the stride between batches of a matmul operand whose batch dims (all but its last two) collapse into one
 fn batch_stride(l: &Layout, batch: usize) -> Option<usize> {
-    let (dims, strides) = (l.shape().dims(), l.stride());
-    let rank = dims.len();
-    if rank <= 2 || batch == 1 {
+    if batch == 1 {
         return Some(0);
     }
-    for d in 0..rank - 3 {
-        if dims[d + 1] != 1 && strides[d] != strides[d + 1] * dims[d + 1] {
+    let batch_dims = l.dims().len().saturating_sub(2);
+    // a dim of one has any stride
+    let mut dims = std::iter::zip(l.dims(), l.stride())
+        .take(batch_dims)
+        .filter(|&(&dim, _)| dim != 1)
+        .rev();
+    let (&inner, &stride) = dims.next()?;
+    let mut span = inner * stride;
+    for (&dim, &outer) in dims {
+        if outer != span {
             return None;
         }
+        span *= dim;
     }
-    Some(strides[rank - 3])
+    Some(stride)
 }
 
 /// `xs`'s rows of `k` (laid out by `l`, contiguous) times the `n x k` weight of `ty` blocks in `weights`, transposed,
@@ -9434,6 +9441,22 @@ mod tests {
                 let got = a.to_device(&vk)?.matmul(&b.to_device(&vk)?)?;
                 assert_close(&got, &rounded(&a)?.matmul(&rounded(&b)?)?, DOT_TOLERANCE)?;
             }
+        }
+        Ok(())
+    }
+
+    // one head a batch: a transposed operand counts as contiguous whatever stride its dim of one carries
+    #[test]
+    fn vulkan_matmul_reads_each_batch_of_a_single_head() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        for (batch, heads) in [(3usize, 1usize), (3, 2), (1, 2)] {
+            let a = Tensor::randn(0f32, 1.0, (batch, heads, 5, 7), &Device::Cpu)?;
+            let b = Tensor::randn(0f32, 1.0, (batch, 7, heads, 6), &Device::Cpu)?;
+            let product = |device: &Device| -> Result<Tensor> {
+                let b = b.to_device(device)?.transpose(1, 2)?.contiguous()?;
+                a.to_device(device)?.matmul(&b)
+            };
+            assert_close(&product(&vk)?, &product(&Device::Cpu)?, DOT_TOLERANCE)?;
         }
         Ok(())
     }
