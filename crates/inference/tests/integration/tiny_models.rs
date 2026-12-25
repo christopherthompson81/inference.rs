@@ -332,6 +332,7 @@ pub(crate) struct Chunks {
 
 /// The first so many layers on one device and the rest on the other, beside a head on `Load::device`.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) enum Split {
     /// As `--device-layers` maps a model that does not fit.
     GpuFirst(usize),
@@ -339,6 +340,7 @@ pub(crate) enum Split {
     CpuFirst(usize),
 }
 
+#[cfg(feature = "cuda")]
 const LAYER_COUNTS: [&str; 6] = [
     "num_hidden_layers",
     "n_layer",
@@ -348,6 +350,7 @@ const LAYER_COUNTS: [&str; 6] = [
     "decoder_layers",
 ];
 // a token a model rules out has the lowest logit of its dtype, or none
+#[cfg(feature = "cuda")]
 const MASKED_LOGIT: f32 = 1e30;
 
 const TOPOLOGY_FILE: &str = "topology.yml";
@@ -495,6 +498,7 @@ pub(crate) async fn media_answer(
 }
 
 /// The decoder's layers, which a multimodal config has beside its towers'.
+#[cfg(feature = "cuda")]
 pub(crate) fn layers(dir: &Path) -> anyhow::Result<usize> {
     let config = std::fs::read_to_string(dir.join("config.json"))?;
     let config: Value = serde_json::from_str(&config.replace("Infinity", "0"))?;
@@ -547,6 +551,7 @@ pub(crate) fn scores_apart(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// How far each of `tokens` positions' logits are from another load's, as a share of their own spread.
+#[cfg(feature = "cuda")]
 pub(crate) fn positions_apart(a: &[f32], b: &[f32], tokens: usize) -> Vec<f32> {
     if a.len() != b.len() || a.is_empty() {
         return vec![f32::INFINITY; tokens];

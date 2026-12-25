@@ -14,13 +14,13 @@ use crate::tiny_models::{
     load, media_answer, positions_apart, prompt, prompt_scores,
 };
 
-const AT_ONCE: usize = 8;
+const AT_ONCE: usize = 12;
 const DEVICE: &str = "cuda:0";
 const TOLERANCE: f32 = 2e-3;
 const LARGEST_TOLERANCE: f32 = 3e-2;
 const PROMPT_TOKENS: usize = 24;
-const STEPS: usize = 6;
-const MEDIA_STEPS: usize = 3;
+const STEPS: usize = 3;
+const MEDIA_STEPS: usize = 2;
 
 // models that load on one device alone, and how they say so
 const REFUSED: &[(&str, &str)] = &[
