@@ -404,3 +404,19 @@ with the old one put back.
 `CatmullRom`, not checked: `qwen_vl_inputs.rs` (when the config names no filter), `llava_tiling.rs`, PaddleOCR-VL and the
 `resample: 3` of `preprocessor_config.rs`. DeepSeek V4's padding is `ImageOps.pad`, which may round the picture's side or
 offset a pixel away from ours.
+
+## Run 21 - 2026-12-24 18:08
+
+**Question**: the tiny EXAONE 4.5 VL model answered "Internal server error" in F16 on Vulkan when its random weights were
+drawn in another order. Overflow, or our F16 path there?
+
+**Command**: `PatchMerger::with_linear` loading `ln_q` first, for the time of the run; the one checkpoint it records, on the
+CPU, CUDA and Vulkan, printing the largest value after each part of a layer.
+
+**Finding**: overflow. In F32 the first text layer's MLP puts out up to 75237 for the image prompt and the second's up to
+92283; F16 ends at 65504. In F16 the same two values of the first layer are infinite on the CPU, CUDA and Vulkan alike, the
+next attention makes NaN of them, and all three refuse with "argmax received invalid logits". Vulkan's F32 and BF16 are right
+(first log-probability 0.2264 and 0.2339, the CPU's F32 0.2266).
+
+**Implication**: nothing to fix. The model norms after its layers, not before, so random weights reach the MLP's product
+unscaled. The change that reordered the load is undone.
