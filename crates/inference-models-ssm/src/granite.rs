@@ -3951,6 +3951,8 @@ impl crate::model::StreamedLayer for StreamedBlock {
 }
 
 pub struct GraniteMoeHybrid {
+    // where the decoder's tensors are in the checkpoint
+    root: String,
     wte: Arc<dyn QuantMethod>,
     layout: HybridLayout,
     layers: Vec<DecoderLayer>,
@@ -4047,6 +4049,7 @@ impl GraniteMoeHybrid {
         }
         let mapper = normal_loading_metadata.mapper;
         let dtype = vb_m.dtype();
+        let root = vb_m.prefix();
         let vb_lm_head_prefix = vb_lm_head.prefix();
 
         let wte = embedding_with_legacy_tied_uqff(
@@ -4255,6 +4258,7 @@ impl GraniteMoeHybrid {
             recurrent_state_bytes,
             mtp: None,
             mamba_replay: Mutex::new(Vec::new()),
+            root,
             drafter: Mutex::new(None),
             tap_points: Vec::new(),
             draft_lm_head: None,
@@ -4821,7 +4825,7 @@ impl IsqModel for GraniteMoeHybrid {
         if let Some(mtp) = &self.mtp {
             mtp.add_residual(&uvb.pp(MTP_PREFIX));
         }
-        self.residual_tensors_m(uvb.pp("model"))
+        self.residual_tensors_m(uvb.pp(&self.root))
     }
 }
 
