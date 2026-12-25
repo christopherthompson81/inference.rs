@@ -487,14 +487,12 @@ pub(crate) fn lora_runtime(
 fn plain_weight_files(
     paths: &dyn super::ModelPaths,
     uqff_files: Option<&[PathBuf]>,
-    sliced: bool,
 ) -> Result<Vec<PathBuf>> {
     let checkpoint = paths.get_weight_filenames();
     let residual = uqff_files
         .and_then(<[PathBuf]>::first)
         .map(|shard| shard.with_file_name(super::isq::UQFF_RESIDUAL_SAFETENSORS))
-        // a MatFormer slice was written under its own layer numbers
-        .filter(|residual| !sliced && residual.is_file());
+        .filter(|residual| residual.is_file());
     let Some(residual) = residual else {
         return Ok(checkpoint.to_vec());
     };
@@ -1653,7 +1651,7 @@ pub(crate) fn open_load_session(
     let moe_expert_cache = moe_expert_cache
         .filter(|_| (device.is_cuda() || device.is_vulkan()) && !write_uqff && !distributed);
     let own_uqff_files = uqff_files.filter(|_| prepared_weight_source.is_none());
-    let weight_files = plain_weight_files(paths, own_uqff_files, matformer.is_some())?;
+    let weight_files = plain_weight_files(paths, own_uqff_files)?;
     let WeightSources {
         uqff_reader,
         prepared: prepared_weight_source,

@@ -1185,6 +1185,13 @@ fn load_per_layer_token_embedding(
     quantization_config: &Option<inference_quant::QuantizedConfig>,
 ) -> Result<(PerLayerTokenEmbedding, bool)> {
     if let Some(kept_layers_indices) = kept_layers_indices {
+        // what a UQFF of the slice keeps: only the slice's layers
+        let sliced = hidden_size_per_layer * kept_layers_indices.elem_count();
+        if vb.tensor_shape("weight") == Some(&[vocab_size, sliced]) {
+            let embedding = dense_embedding(vocab_size, sliced, vb, quantization_config)?;
+            let embedding = ScaledEmbedding::new(scale, embedding);
+            return Ok((PerLayerTokenEmbedding::Dense(embedding), true));
+        }
         let mut embedding = ScaledEmbedding::new(
             scale,
             dense_embedding(
@@ -1232,6 +1239,8 @@ pub struct TextModel {
     embed_tokens_per_layer_scale: f64,
     embed_tokens_per_layer_in_residual: bool,
     layers: Vec<DecoderLayer>,
+    /// Each layer's number in the checkpoint, which a MatFormer slice leaves gaps in.
+    checkpoint_layers: Vec<usize>,
     norm: RmsNorm,
     lm_head: Arc<dyn QuantMethod>,
     device: Device,
@@ -1419,17 +1428,19 @@ impl TextModel {
 
         let vb_l = vb.pp("layers");
 
+        let checkpoint_layers = (0..orig_num_hidden_layers)
+            .filter(|layer_idx| {
+                !layers_skipped
+                    .as_ref()
+                    .is_some_and(|layers_skipped| layers_skipped.contains(layer_idx))
+            })
+            .collect::<Vec<_>>();
         let layers = NiceProgressBar::<_, 'b'>(
-            0..orig_num_hidden_layers,
+            checkpoint_layers.iter().copied(),
             "Loading repeating layers",
             &normal_loading_metadata.multi_progress,
         )
         .into_iter()
-        .filter(|layer_idx| {
-            !layers_skipped
-                .as_ref()
-                .is_some_and(|layers_skipped| layers_skipped.contains(layer_idx))
-        })
         .map(|layer_idx| {
             let layer_idx_effective = if let Some(layer_rename_map) = &layer_rename_map {
                 layer_rename_map[&layer_idx]
@@ -1574,6 +1585,7 @@ impl TextModel {
             embed_tokens_per_layer_scale: per_layer_embed_scale,
             embed_tokens_per_layer_in_residual,
             layers,
+            checkpoint_layers,
             norm,
             lm_head,
             device: normal_loading_metadata.real_device,
@@ -1951,7 +1963,7 @@ impl IsqModel for TextModel {
         }
 
         // Layer components
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
+        for (layer_idx, layer) in self.checkpoint_layers.iter().zip(&self.layers) {
             let layer_uvb = uvb.pp(format!("layers.{layer_idx}"));
 
             // Layer norms

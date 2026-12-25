@@ -10,21 +10,26 @@ use inference_tensor::{DType, Device, Result, Tensor};
 use inference_vision::{PilFilter, resize_exact};
 use std::cmp::min;
 
-pub fn calculate_unpad(size: (u32, u32), original_size: (u32, u32)) -> (u32, u32) {
-    let (original_width, original_height) = original_size;
-    let (current_width, current_height) = size;
-    let original_aspect_ratio = (original_width as f32) / (original_height as f32);
-    let current_aspect_ratio = (current_width as f32) / (current_height as f32);
-    if original_aspect_ratio > current_aspect_ratio {
-        let scale_factor = (current_width as f32) / (original_width as f32);
-        let new_height = (original_height as f32 * scale_factor).floor() as u32;
-        let padding = (current_height - new_height) / 2;
-        (current_width, current_height - 2 * padding) // as it is in unpad_image
+// transformers' unpad rounds to 7 decimals before truncating
+const UNPAD_ROUNDING: f64 = 1e7;
+
+/// Python's `int(round(x, 7))`.
+fn round7_trunc(x: f64) -> usize {
+    ((x * UNPAD_ROUNDING).round() / UNPAD_ROUNDING).trunc() as usize
+}
+
+/// The feature grid's `(rows, cols)` once LLaVA-Next unpads the tiles' `(rows, cols)` to an `(height, width)` image.
+pub fn unpadded_grid(grid: (usize, usize), image: (usize, usize)) -> (usize, usize) {
+    let (rows, cols) = grid;
+    let (height, width) = (image.0 as f64, image.1 as f64);
+    if width / height > cols as f64 / rows as f64 {
+        let new_rows = round7_trunc(height * (cols as f64 / width));
+        let padding = (rows - new_rows) / 2;
+        (rows - 2 * padding, cols)
     } else {
-        let scale_factor = (current_height as f32) / (original_height as f32);
-        let new_width = (original_width as f32 * scale_factor).floor() as u32;
-        let padding = (current_width - new_width) / 2;
-        (current_width - 2 * padding, current_height)
+        let new_cols = round7_trunc(width * (rows as f64 / height));
+        let padding = (cols - new_cols) / 2;
+        (rows, cols - 2 * padding)
     }
 }
 
@@ -245,7 +250,22 @@ pub fn select_best_resolution(
 
 #[cfg(test)]
 mod tests {
-    use super::select_best_resolution;
+    use super::{select_best_resolution, unpadded_grid};
+
+    // transformers' `_get_unpadded_features` on sizes whose scaled edge is a whole number, or a rounding away from one
+    #[test]
+    fn unpadding_matches_transformers() {
+        for (grid, image, expected) in [
+            ((48, 48), (205, 656), (16, 48)),
+            ((48, 48), (333, 592), (28, 48)),
+            ((48, 24), (205, 328), (16, 24)),
+            ((24, 48), (296, 333), (24, 28)),
+            ((24, 72), (296, 703), (24, 58)),
+            ((48, 48), (480, 640), (36, 48)),
+        ] {
+            assert_eq!(unpadded_grid(grid, image), expected, "{grid:?} {image:?}");
+        }
+    }
 
     // transformers' `select_best_resolution` on these sizes; both sides read `(height, width)`
     #[test]

@@ -6,7 +6,7 @@ pub mod config;
 pub mod inputs_processor;
 pub mod qformer;
 
-use inference_nn::vision::llava_tiling::select_best_resolution;
+use inference_nn::vision::llava_tiling::{select_best_resolution, unpadded_grid};
 use inference_nn::vision::siglip::SiglipVisionTransformer;
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::{D, DType, Device, IndexOp, Result, Tensor};
@@ -22,29 +22,7 @@ use crate::{
 pub use config::Config;
 use qformer::WindowQFormerDownsampler;
 
-// transformers' unpad rounds to 7 decimals before truncating
-const UNPAD_ROUNDING: f64 = 1e7;
 const SPATIAL_OFFSETS: usize = 4;
-
-/// Python's `int(round(x, 7))`.
-fn round7_trunc(x: f64) -> usize {
-    ((x * UNPAD_ROUNDING).round() / UNPAD_ROUNDING).trunc() as usize
-}
-
-/// The feature grid's `(rows, cols)` once LLaVA-Next unpads the tiles' `(rows, cols)` to an `(height, width)` image.
-pub fn unpadded_grid(grid: (usize, usize), image: (usize, usize)) -> (usize, usize) {
-    let (rows, cols) = grid;
-    let (height, width) = (image.0 as f64, image.1 as f64);
-    if width / height > cols as f64 / rows as f64 {
-        let new_rows = round7_trunc(height * (cols as f64 / width));
-        let padding = (rows - new_rows) / 2;
-        (rows - 2 * padding, cols)
-    } else {
-        let new_cols = round7_trunc(width * (rows as f64 / height));
-        let padding = (cols - new_cols) / 2;
-        (rows, cols - 2 * padding)
-    }
-}
 
 /// The tile grid `(rows, cols)` LLaVA-Next picks for an `(height, width)` image; the pinpoints are `[height, width]`.
 pub fn tile_grid(config: &Config, image: (usize, usize)) -> (usize, usize) {

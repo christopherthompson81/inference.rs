@@ -98,3 +98,26 @@ opaque picture exactly, and miss the blended one by up to 1.0 of a range of 1. G
 loading of the chat path (their configs leave `do_convert_rgb` unset), and ours already did.
 
 Change: Gemma 4 keeps the colors. The test failed before, for both of its patch layouts.
+
+## Run 6 - 2026-12-25 00:24
+
+Question: does unpadding in f32 give LLaVA-NeXT another number of image tokens than Transformers for any size, and what
+does a llava-interleave checkpoint do?
+
+Command: a script over every size up to 2000 x 2000 for the five published grids, with `_get_unpadded_features` of
+Transformers 5.19 as the reference; `unpadding_matches_transformers`; `llava_interleave_is_refused_by_name`.
+
+Finding:
+
+- 68 to 127 of the 4 million sizes of a grid differ, always by two rows or columns: 656 x 205, 592 x 333 (tiles 2 x 2),
+  333 x 296 (tiles 3 x 1). f64 without the reference's rounding to 7 places still misses 32 to 67. The scaled edge is a
+  whole number there and falls just short of it. Placeholder and features agreed with each other, so nothing failed: the
+  model was shown an image without its outer rows.
+- Granite 4 Vision had the right function already; LLaVA uses it now, and both copies of its own are gone.
+- The three published interleave checkpoints put a SigLIP tower before Qwen2, and their text config has no `rms_norm_eps`.
+  Making the processor panicked on that, before `shortest_edge` was ever read. A CLIP checkpoint whose processor config
+  gives `size` as height and width did panic there, at its first image.
+- Supporting them needs a SigLIP tower and a Qwen2 decoder in this model, their sizing and their weights' names. Not small,
+  so not done: the load now says that `siglip_vision_model` is not supported, and a size without a shortest edge is an error.
+
+Implication: LLaVA-NeXT's answers change for those sizes alone.

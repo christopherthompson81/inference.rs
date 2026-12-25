@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use crate::amoe::{AnyMoeBaseModelMixin, AnyMoeConfig, AnyMoeExpertType, MlpLayer};
 use crate::decoder::CausalLm;
 use crate::layers;
-use crate::llava::anyres::get_anyres_image_grid_shape;
+use crate::llava::anyres::{get_anyres_image_grid_shape, unpadded_grid};
 use crate::llava::config::Config;
 use crate::model::{
     IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata, NormalModel,
@@ -228,22 +228,14 @@ impl Model {
             .forward(&self.clip_vision_tower.forward(x)?)
     }
 
-    fn unpad_image(tensor: &Tensor, original_size: (u32, u32)) -> Result<Tensor> {
-        let (original_width, original_height) = original_size;
-        let (_, current_height, current_width) = tensor.dims3()?;
-        let original_aspect_ratio = (original_width as f32) / (original_height as f32);
-        let current_aspect_ratio = (current_width as f32) / (current_height as f32);
-        if original_aspect_ratio > current_aspect_ratio {
-            let scale_factor = (current_width as f32) / (original_width as f32);
-            let new_height = (original_height as f32 * scale_factor).floor() as usize;
-            let padding = (current_height - new_height) / 2;
-            tensor.i((.., padding..current_height - padding, ..))
-        } else {
-            let scale_factor = (current_height as f32) / (original_height as f32);
-            let new_width = (original_width as f32 * scale_factor).floor() as usize;
-            let padding = (current_width - new_width) / 2;
-            tensor.i((.., .., padding..current_width - padding))
-        }
+    fn unpad_image(tensor: &Tensor, (width, height): (u32, u32)) -> Result<Tensor> {
+        let (_, rows, cols) = tensor.dims3()?;
+        let (kept_rows, kept_cols) = unpadded_grid((rows, cols), (height as usize, width as usize));
+        tensor.narrow(1, (rows - kept_rows) / 2, kept_rows)?.narrow(
+            2,
+            (cols - kept_cols) / 2,
+            kept_cols,
+        )
     }
 
     // each image's encoded samples, from the encoder cache where its hash is there

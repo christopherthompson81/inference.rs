@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use inference_models_speech::SpeechReference;
 use inference_models_speech::chatterbox::{
-    Chatterbox, ENGLISH_T3, Edition, FLASH_T3, MULTILINGUAL_T3, NANO_T3, TURBO_T3,
+    Chatterbox, ENGLISH_T3, Edition, FLASH_T3, MULTILINGUAL_T3, NANO_T3, STOP_SPEECH, TURBO_T3,
 };
 use inference_models_speech::omnivoice::{
     Codes, OmniVoice, OmniVoiceSampling, Utterance, language, voice_design,
@@ -337,6 +337,25 @@ struct ChatterboxGolden {
     said: Vec<Said>,
 }
 
+/// How far apart two tokens score where a repetition penalty holds for those `seen`, as a part of the largest logit.
+fn apart(
+    logits: &[f32],
+    [ours, expected]: [u32; 2],
+    seen: impl Fn(u32) -> bool,
+    penalty: f32,
+) -> f32 {
+    let score = |token: u32| {
+        let logit = logits[token as usize];
+        match seen(token) {
+            true if logit < 0.0 => logit * penalty,
+            true => logit / penalty,
+            false => logit,
+        }
+    };
+    let largest = logits.iter().fold(0f32, |most, l| most.max(l.abs()));
+    (score(ours) - score(expected)).abs() / largest
+}
+
 // every so many logits are kept, and the logits teacher forcing gives may differ by this part of the largest
 const KEPT_LOGITS: usize = 997;
 const LOGITS_TOL: f32 = 2e-2;
@@ -407,18 +426,35 @@ fn chatterbox_speaks(env: &str, t3s: &[&str]) -> anyhow::Result<()> {
                     off = off.max(samples_off_by(ours, KEPT_LOGITS, expected)?);
                 }
                 check(of("logits"), off, LOGITS_TOL);
-                let (mut tokens, _) = model.t3().say(prompt, &sampling, 0)?;
+                let (mut tokens, ended) = model.t3().say(prompt, &sampling, 0)?;
                 let mut expected = said.tokens.clone();
+                // one near tie on another device changes all after it
+                let tie = match model.t3().mask() {
+                    // the first tokens of each block, as Flash also ranks its places by near ties
+                    Some(mask) => said.choices_off_by(&read, mask),
+                    None => {
+                        let same = tokens.iter().zip(&expected);
+                        let same = same.take_while(|(ours, expected)| ours == expected);
+                        let same = same.count();
+                        let end = ended.then_some(STOP_SPEECH);
+                        let seen = |token| expected[..same].contains(&token);
+                        let penalty = sampling.repetition_penalty;
+                        match (tokens.get(same).copied().or(end), expected.get(same)) {
+                            (Some(ours), Some(&expected)) => {
+                                apart(&read[same], [ours, expected], seen, penalty)
+                            }
+                            (None, None) => 0.0,
+                            _ => f32::INFINITY,
+                        }
+                    }
+                };
+                check(of("the first other token, by its score,"), tie, NEAR_TIE);
                 for tokens in [&mut tokens, &mut expected] {
                     model.end(tokens);
                 }
                 let off = tokens_off_by(&tokens, &expected);
-                // one near tie on another device changes all after it
-                check(
-                    of("tokens"),
-                    off,
-                    if device.is_cpu() { 0.0 } else { f32::MAX },
-                );
+                let tol = if device.is_cpu() { 0.0 } else { f32::INFINITY };
+                check(of("tokens"), off, tol);
                 let mut noise = draws(said.seed);
                 let mels =
                     model
@@ -539,16 +575,9 @@ fn outetts_speaks_as_its_code() -> anyhow::Result<()> {
                         };
                         let before = &part.tokens[..same];
                         let logits = model.read(&prompt, before)?.pop().expect("logits");
-                        let score = |token: u32| {
-                            let logit = logits[token as usize];
-                            match prompt.contains(&token) || before.contains(&token) {
-                                true if logit < 0.0 => logit * sampling.repetition_penalty,
-                                true => logit / sampling.repetition_penalty,
-                                false => logit,
-                            }
-                        };
-                        let largest = logits.iter().fold(0f32, |most, l| most.max(l.abs()));
-                        let tie = (score(ours) - score(expected)).abs() / largest;
+                        let seen = |token| prompt.contains(&token) || before.contains(&token);
+                        let penalty = sampling.repetition_penalty;
+                        let tie = apart(&logits, [ours, expected], seen, penalty);
                         // one near tie on another device changes all after it
                         let tol = if device.is_cpu() { 0.0 } else { NEAR_TIE };
                         let what = format!("token {same} of {:.20}, by its score,", part.text);

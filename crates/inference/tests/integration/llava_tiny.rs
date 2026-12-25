@@ -181,3 +181,29 @@ async fn llava_spelled_placeholders_stay_text() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+fn edit_json(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) -> anyhow::Result<()> {
+    let mut json = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    edit(&mut json);
+    Ok(std::fs::write(path, json.to_string())?)
+}
+
+// llava-interleave: a SigLIP tower before Qwen2, whose published text config leaves `rms_norm_eps` out
+#[tokio::test]
+async fn llava_interleave_is_refused_by_name() -> anyhow::Result<()> {
+    let checkpoint = tiny_llava15()?;
+    edit_json(&checkpoint.path().join("config.json"), |config| {
+        config["vision_config"]["model_type"] = "siglip_vision_model".into();
+        config["text_config"]["model_type"] = "qwen2".into();
+        let text = config["text_config"].as_object_mut();
+        text.expect("a text config").remove("rms_norm_eps");
+    })?;
+    let Err(error) = builder(checkpoint.path()).build().await else {
+        anyhow::bail!("an interleave checkpoint loaded as LLaVA 1.5");
+    };
+    assert!(
+        format!("{error:#}").contains("siglip_vision_model"),
+        "{error:#}"
+    );
+    Ok(())
+}

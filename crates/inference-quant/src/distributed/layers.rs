@@ -169,10 +169,10 @@ fn load_weight_source_linear_shard(
     Ok(Some(layer.unquantized_in(vb.dtype())?.unwrap_or(layer)))
 }
 
-fn load_weight_source_dense(
-    vb: &ShardedVarBuilder,
-    bias: bool,
-) -> Result<Option<(Tensor, Option<Tensor>)>> {
+/// A source's layer, its weight in full precision and its bias.
+type SourceLayer = (Arc<dyn QuantMethod>, Tensor, Option<Tensor>);
+
+fn load_weight_source_dense(vb: &ShardedVarBuilder, bias: bool) -> Result<Option<SourceLayer>> {
     let Some(layer) = load_weight_source_linear(vb)? else {
         return Ok(None);
     };
@@ -187,7 +187,17 @@ fn load_weight_source_dense(
     } else {
         None
     };
-    Ok(Some((weight, bias)))
+    Ok(Some((layer, weight, bias)))
+}
+
+/// A source's layer as the file quantizes it, where it has the MatFormer slice's shape already.
+fn sliced_weight_source(
+    layer: Arc<dyn QuantMethod>,
+    lora_spec: LoraLinearSpec,
+    vb: &ShardedVarBuilder,
+) -> Result<Arc<dyn QuantMethod>> {
+    let layer = maybe_wrap_dynamic_lora(vb, layer, lora_spec)?;
+    apply_immediate_isq_sharded(layer, vb.clone(), None)
 }
 
 fn checkpoint_parallel_linear(
@@ -947,13 +957,17 @@ impl RowParallelLayer {
         let shard = shard(1, rank, world_size);
 
         let base_vb = vb.clone();
-        if let Some((weight, bias)) = load_weight_source_dense(&base_vb, bias)? {
+        if let Some((layer, weight, bias)) = load_weight_source_dense(&base_vb, bias)? {
             if weight.rank() != 2 || weight.dim(0)? != out_dim {
                 inference_tensor::bail!(
                     "row-parallel MatFormer source at `{}` has shape {:?}, expected [{out_dim}, {orig_intermediate_size}] or [{out_dim}, {in_dim}]",
                     base_vb.prefix(),
                     weight.dims()
                 );
+            }
+            let lora_spec = LoraLinearSpec::row(in_dim, out_dim, shard);
+            if world_size == 1 && weight.dims() == [out_dim, in_dim] {
+                return sliced_weight_source(layer, lora_spec, &base_vb);
             }
             let weight = matformer_narrow(
                 weight,
@@ -966,11 +980,7 @@ impl RowParallelLayer {
             let weight = Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
                 Linear::new(weight, None),
             ))?) as Arc<dyn QuantMethod>;
-            let weight = maybe_wrap_dynamic_lora(
-                &base_vb,
-                weight,
-                LoraLinearSpec::row(in_dim, out_dim, shard),
-            )?;
+            let weight = maybe_wrap_dynamic_lora(&base_vb, weight, lora_spec)?;
             let layer = Arc::new(Self {
                 weight,
                 bias,
@@ -1315,13 +1325,17 @@ impl ColumnParallelLayer {
         let shard = shard(0, rank, world_size);
 
         let base_vb = vb.clone();
-        if let Some((weight, bias)) = load_weight_source_dense(&base_vb, bias)? {
+        if let Some((layer, weight, bias)) = load_weight_source_dense(&base_vb, bias)? {
             if weight.rank() != 2 || weight.dim(1)? != in_dim {
                 inference_tensor::bail!(
                     "column-parallel MatFormer source at `{}` has shape {:?}, expected [{orig_intermediate_size}, {in_dim}] or [{out_dim}, {in_dim}]",
                     base_vb.prefix(),
                     weight.dims()
                 );
+            }
+            let lora_spec = LoraLinearSpec::column(in_dim, out_dim, shard);
+            if world_size == 1 && weight.dims() == [out_dim, in_dim] {
+                return sliced_weight_source(layer, lora_spec, &base_vb);
             }
             let weight = matformer_narrow(
                 weight,
@@ -1347,11 +1361,7 @@ impl ColumnParallelLayer {
             let weight = Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
                 Linear::new(weight, None),
             ))?) as Arc<dyn QuantMethod>;
-            let weight = maybe_wrap_dynamic_lora(
-                &base_vb,
-                weight,
-                LoraLinearSpec::column(in_dim, out_dim, shard),
-            )?;
+            let weight = maybe_wrap_dynamic_lora(&base_vb, weight, lora_spec)?;
             let layer = Arc::new(Self { weight, bias });
             return apply_immediate_isq_sharded(layer, base_vb, None);
         }
@@ -1927,7 +1937,9 @@ impl ReplicatedLayer {
         vb: ShardedVarBuilder,
     ) -> Result<Arc<dyn QuantMethod>> {
         let base_vb = vb.clone();
-        if let Some((mut weight, mut bias_tensor)) = load_weight_source_dense(&base_vb, bias)? {
+        if let Some((layer, mut weight, mut bias_tensor)) =
+            load_weight_source_dense(&base_vb, bias)?
+        {
             if weight.rank() != 2 || weight.dim(1)? != in_dim {
                 inference_tensor::bail!(
                     "replicated MatFormer source at `{}` has shape {:?}, expected [{out_dim}, {in_dim}]",
@@ -1935,54 +1947,45 @@ impl ReplicatedLayer {
                     weight.dims()
                 );
             }
-            if let Some(kept_layers_indices) = kept_layers_indices {
-                if !out_dim.is_multiple_of(orig_num_hidden_layers) {
-                    inference_tensor::bail!(
-                        "replicated MatFormer output dimension {out_dim} is not divisible by {orig_num_hidden_layers} layers"
-                    );
-                }
-                let per_layer = out_dim / orig_num_hidden_layers;
-                let selected_out = kept_layers_indices.elem_count() * per_layer;
-                weight = match weight.dim(0)? {
-                    size if size == out_dim => weight
-                        .reshape((orig_num_hidden_layers, per_layer, in_dim))?
-                        .index_select(&kept_layers_indices.to_device(weight.device())?, 0)?
-                        .reshape((selected_out, in_dim))?
-                        .contiguous()?,
-                    size if size == selected_out => weight,
-                    size => inference_tensor::bail!(
-                        "replicated MatFormer source output has size {size}, expected {out_dim} or {selected_out}"
-                    ),
-                };
-                bias_tensor = bias_tensor
-                    .map(|bias| -> Result<Tensor> {
-                        match bias.dim(0)? {
-                            size if size == out_dim => bias
-                                .reshape((orig_num_hidden_layers, per_layer))?
-                                .index_select(&kept_layers_indices.to_device(bias.device())?, 0)?
-                                .reshape(selected_out)?
-                                .contiguous(),
-                            size if size == selected_out => Ok(bias),
-                            size => inference_tensor::bail!(
-                                "replicated MatFormer bias has size {size}, expected {out_dim} or {selected_out}"
-                            ),
-                        }
-                    })
-                    .transpose()?;
-            } else if weight.dim(0)? != out_dim {
+            let kept_layers =
+                kept_layers_indices.map_or(orig_num_hidden_layers, Tensor::elem_count);
+            if !out_dim.is_multiple_of(orig_num_hidden_layers) {
                 inference_tensor::bail!(
-                    "replicated MatFormer source output has size {}, expected {out_dim}",
-                    weight.dim(0)?
+                    "replicated MatFormer output dimension {out_dim} is not divisible by {orig_num_hidden_layers} layers"
                 );
             }
-            let runtime_out = weight.dim(0)?;
+            let per_layer = out_dim / orig_num_hidden_layers;
+            let selected_out = kept_layers * per_layer;
+            let size = weight.dim(0)?;
+            if size == selected_out {
+                let lora_spec = LoraLinearSpec::replicated(in_dim, selected_out);
+                return sliced_weight_source(layer, lora_spec, &base_vb);
+            }
+            let Some(kept_layers_indices) = kept_layers_indices.filter(|_| size == out_dim) else {
+                inference_tensor::bail!(
+                    "replicated MatFormer source output has size {size}, expected {out_dim} or {selected_out}"
+                );
+            };
+            weight = weight
+                .reshape((orig_num_hidden_layers, per_layer, in_dim))?
+                .index_select(&kept_layers_indices.to_device(weight.device())?, 0)?
+                .reshape((selected_out, in_dim))?
+                .contiguous()?;
+            bias_tensor = bias_tensor
+                .map(|bias| -> Result<Tensor> {
+                    bias.reshape((orig_num_hidden_layers, per_layer))?
+                        .index_select(&kept_layers_indices.to_device(bias.device())?, 0)?
+                        .reshape(selected_out)?
+                        .contiguous()
+                })
+                .transpose()?;
             let layer = Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
                 Linear::new(weight, bias_tensor),
             ))?) as Arc<dyn QuantMethod>;
             let layer = maybe_wrap_dynamic_lora(
                 &base_vb,
                 layer,
-                LoraLinearSpec::replicated(in_dim, runtime_out),
+                LoraLinearSpec::replicated(in_dim, selected_out),
             )?;
             let layer = Arc::new(Self(layer));
             return apply_immediate_isq_sharded(layer, base_vb, None);

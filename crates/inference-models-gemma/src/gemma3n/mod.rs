@@ -34,6 +34,8 @@ mod audio_processing;
 pub mod config;
 pub mod inputs_processor;
 mod multimodal_embedding;
+#[cfg(test)]
+mod slice_tests;
 pub mod text;
 pub mod vision;
 

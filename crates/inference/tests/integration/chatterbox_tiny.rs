@@ -136,6 +136,28 @@ impl Said {
         let (_, before) = self.tokens.split_last().expect("some tokens");
         Ok(t3.read(prompt, before, guidance)?)
     }
+
+    /// How far below the likeliest, as a part of the largest logit, `read` puts a token that a block's steps unmask.
+    pub fn choices_off_by(&self, read: &[Vec<f32>], mask: u32) -> f32 {
+        let mut rows = read.iter();
+        let mut off = 0f32;
+        for block in &self.reads {
+            for (step, seen) in block.seen.iter().enumerate() {
+                let next = block.seen.get(step + 1);
+                for (place, (&token, row)) in seen.iter().zip(&mut rows).enumerate() {
+                    let Some(&chosen) = next.map(|next| &next[place]) else {
+                        continue;
+                    };
+                    if token == mask && chosen != mask {
+                        let likeliest = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let largest = row.iter().fold(0f32, |most, l| most.max(l.abs()));
+                        off = off.max((likeliest - row[chosen as usize]) / largest);
+                    }
+                }
+            }
+        }
+        off
+    }
 }
 
 // a text, its language and its ids
@@ -360,6 +382,10 @@ fn matches(root: &Path, golden: &Golden, t3s: &[(&str, &str)]) -> anyhow::Result
                 assert_eq!(logits.len(), said.logits.len());
                 for (i, (ours, expected)) in logits.iter().zip(&said.logits).enumerate() {
                     check(tol, of(&format!("logits {i}")), ours, KEPT_LOGITS, expected)?;
+                }
+                if let Some(mask) = model.t3().mask() {
+                    let off = said.choices_off_by(&logits, mask);
+                    assert!(off <= tol, "{device:?}: Flash's choices off by {off}");
                 }
                 if device.is_cpu() {
                     let (tokens, ended) = model.t3().say(prompt, &sampling, 0)?;

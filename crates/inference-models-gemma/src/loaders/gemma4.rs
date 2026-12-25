@@ -259,6 +259,16 @@ impl IsqModelLoader for Gemma4Loader {
 }
 
 impl DeviceMappedModelLoader for Gemma4Loader {
+    fn longest_image_tokens(
+        &self,
+        config: &str,
+        _preprocessor: &PreProcessorConfig,
+        _max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        // images are scaled up to the budget too, and a strip fills it
+        let vision = Gemma4Config::from_json(config)?.vision_config;
+        Ok(vision.map(|vision| vision.default_output_length))
+    }
     // normed activations reach ~800: q8_1 alone cost 12B q4_0 decode KLD 0.10 against f32, its residual 0.006
     fn residual_activations(&self, _config: &str) -> bool {
         true

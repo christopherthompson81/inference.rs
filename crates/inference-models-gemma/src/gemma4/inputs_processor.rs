@@ -152,14 +152,18 @@ pub(crate) fn audio_soft_tokens(mel_frames: usize) -> usize {
 impl Gemma4ImageProcessor {
     /// Compute how many vision soft tokens a single image will produce after
     /// aspect-ratio-preserving resize + patch embedding + pooling.
-    fn output_tokens_for_size(&self, new_h: usize, new_w: usize) -> usize {
+    pub(crate) fn output_tokens_for_size(&self, new_h: usize, new_w: usize) -> usize {
         let ph = new_h / self.patch_size;
         let pw = new_w / self.patch_size;
         let pool_area = self.pooling_kernel_size * self.pooling_kernel_size;
         (ph * pw) / pool_area
     }
 
-    fn compute_resize_dims(&self, orig_h: usize, orig_w: usize) -> Result<(usize, usize)> {
+    pub(crate) fn compute_resize_dims(
+        &self,
+        orig_h: usize,
+        orig_w: usize,
+    ) -> Result<(usize, usize)> {
         let (patch, pool) = (self.patch_size, self.pooling_kernel_size);
         resize_dims((orig_h, orig_w), patch, pool, self.max_patches)
     }
