@@ -375,7 +375,10 @@ const REASONING_BUDGET_ARM_AHEAD: usize = 16;
 // A reasoning budget and where the open reasoning block began; the budget's processor joins the sampler only near
 // the budget, since any processor takes the step off the fast sampling paths
 struct ReasoningBudgetState {
-    processor: Arc<inference_nn::sampler::ReasoningBudget>,
+    // None when a marker has several tokens: the reply's parser then tells when a block is open
+    open: Option<u32>,
+    close: Vec<u32>,
+    budget: usize,
     unbudgeted: Arc<Sampler>,
     // the token count when the open reasoning block began, None outside one
     block_start: Option<usize>,
@@ -1961,20 +1964,22 @@ impl Sequence {
                 .is_some_and(|state| state.requires_special_tokens())
     }
 
-    /// Pushes the end-of-reasoning token `close` up once a block `open` began has run `budget` tokens.
-    pub fn set_reasoning_budget(&mut self, open: u32, close: u32, budget: usize) {
-        let block_start = self
-            .tokens
-            .iter()
-            .rposition(|&token| token == open)
-            .filter(|&at| !self.tokens[at + 1..].contains(&close))
-            .map(|at| at + 1);
+    /// Pushes the end-of-reasoning marker `close` up once a reasoning block has run `budget` tokens. Without `open`, the
+    /// token that begins one, the reply's reasoning parser tells, which has to be set by then.
+    pub fn set_reasoning_budget(&mut self, open: Option<u32>, close: Vec<u32>, budget: usize) {
+        let block_start = match open {
+            Some(open) => self
+                .tokens
+                .iter()
+                .rposition(|&token| token == open)
+                .filter(|&at| !self.tokens[at + 1..].iter().any(|token| close == [*token]))
+                .map(|at| at + 1),
+            None => self.is_reasoning().then_some(self.tokens.len()),
+        };
         self.reasoning_budget = Some(ReasoningBudgetState {
-            processor: Arc::new(inference_nn::sampler::ReasoningBudget {
-                open,
-                close,
-                budget,
-            }),
+            open,
+            close,
+            budget,
             unbudgeted: self.sampler.clone(),
             block_start,
             armed: false,
@@ -1983,13 +1988,18 @@ impl Sequence {
     }
 
     fn observe_reasoning_budget(&mut self, token: u32) {
+        let is_reasoning = self.is_reasoning();
         let Some(state) = self.reasoning_budget.as_mut() else {
             return;
         };
-        if token == state.processor.open {
-            state.block_start = Some(self.tokens.len());
-        } else if token == state.processor.close {
-            state.block_start = None;
+        match state.open {
+            Some(open) if token == open => state.block_start = Some(self.tokens.len()),
+            Some(_) if state.close == [token] => state.block_start = None,
+            Some(_) => {}
+            None if is_reasoning => {
+                state.block_start.get_or_insert(self.tokens.len());
+            }
+            None => state.block_start = None,
         }
         self.observe_reasoning_budget_at(self.tokens.len());
     }
@@ -1999,17 +2009,21 @@ impl Sequence {
         let Some(state) = self.reasoning_budget.as_mut() else {
             return;
         };
-        let near = state.block_start.is_some_and(|start| {
-            len - start + REASONING_BUDGET_ARM_AHEAD >= state.processor.budget
-        });
-        if near && !state.armed {
-            self.sampler = Arc::new(
-                state
-                    .unbudgeted
-                    .with_logits_processor(state.processor.clone()),
-            );
+        let near = state
+            .block_start
+            .filter(|start| len - start + REASONING_BUDGET_ARM_AHEAD >= state.budget);
+        if let Some(start) = near
+            && !state.armed
+        {
+            let processor = inference_nn::sampler::ReasoningBudget {
+                start,
+                open: state.open,
+                close: state.close.clone(),
+                budget: state.budget,
+            };
+            self.sampler = Arc::new(state.unbudgeted.with_logits_processor(Arc::new(processor)));
             state.armed = true;
-        } else if !near && state.armed {
+        } else if near.is_none() && state.armed {
             self.sampler = state.unbudgeted.clone();
             state.armed = false;
         }
@@ -2087,6 +2101,14 @@ impl Sequence {
     /// What ends the reasoning block the reply is in, for models whose reasoning is split off by its tags.
     pub fn open_reasoning_end(&self) -> Option<&str> {
         self.reasoning_parser.as_ref()?.open_block_end()
+    }
+
+    fn is_reasoning(&self) -> bool {
+        self.open_reasoning_end().is_some()
+            || self
+                .tool_call_state
+                .as_ref()
+                .is_some_and(|state| state.is_reasoning())
     }
 
     pub fn has_reasoning_state(&self) -> bool {

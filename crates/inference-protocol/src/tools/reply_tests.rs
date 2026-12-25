@@ -627,6 +627,34 @@ fn a_required_call_is_due_once_the_response_is_closed() {
 }
 
 #[test]
+fn a_reply_may_reason_ahead_of_its_grammar() {
+    let schema = json!({ "type": "object", "properties": { "a": { "type": "integer" } }, "required": ["a"] });
+    let answers = [
+        TopLevelGrammar::from_json_schema(schema),
+        TopLevelGrammar::from_regex(r#"\{"a": ?1\}"#),
+        TopLevelGrammar::from_lark("start: \"{\" key \" 1}\"\nkey: \"\\\"a\\\":\"".to_string()),
+    ];
+    let grammar = Grammar {
+        tokens: &[],
+        special: false,
+    };
+    for mut answer in answers {
+        super::allow_reasoning_first(&mut answer, "[think]", "[/think]");
+        for (reply, fits) in [
+            (r#"{"a": 1}"#, true),
+            (r#"[think]Hm {"b"} [/t[/think]{"a": 1}"#, true),
+            (r#"[think][/think]{"a": 1}"#, true),
+            (r#"[think]Hm {"a": 1}"#, false),
+            (r#"[think]Hm[/think]{"b": 1}"#, false),
+            (r#"Hm[/think]{"a": 1}"#, false),
+        ] {
+            let (accepted, all, done) = grammar.accepts(answer.clone(), reply);
+            assert_eq!(accepted == all && done, fits, "{reply}");
+        }
+    }
+}
+
+#[test]
 fn a_strict_call_writes_its_arguments_in_the_schemas_order() {
     let tool: Tool = serde_json::from_str(
         r#"{"type": "function", "function": {"name": "find", "strict": true, "parameters": {"type": "object",

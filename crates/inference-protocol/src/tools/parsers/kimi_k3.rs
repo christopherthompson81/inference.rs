@@ -18,6 +18,8 @@ pub(crate) const OPEN: &str = "<|open|>";
 pub(crate) const CLOSE: &str = "<|close|>";
 pub(crate) const SEP: &str = "<|sep|>";
 
+const THINK_OPEN: &str = "<|open|>think<|sep|>";
+const THINK_CLOSE: &str = "<|close|>think<|sep|>";
 const TOOLS_OPEN: &str = "<|open|>tools<|sep|>";
 const TOOLS_CLOSE: &str = "<|close|>tools<|sep|>";
 const CALL_CLOSE: &str = "<|close|>call<|sep|>";
@@ -36,12 +38,12 @@ pub(crate) const KIMI_K3: ReplyFormat = ReplyFormat {
     marks: &[
         Mark {
             from: &[Section::Start, Section::Between],
-            text: "<|open|>think<|sep|>",
+            text: THINK_OPEN,
             to: Section::Reasoning,
         },
         Mark {
             from: &[Section::Reasoning],
-            text: "<|close|>think<|sep|>",
+            text: THINK_CLOSE,
             to: Section::Start,
         },
         // also ends reasoning that the model left open
@@ -89,7 +91,7 @@ pub(crate) const KIMI_K3: ReplyFormat = ReplyFormat {
     before_calls: "",
     calls_gap: 0,
     framed_reasoning: false,
-    reasoning_tags: None,
+    reasoning_tags: Some((THINK_OPEN, THINK_CLOSE)),
     leave: |section| match section {
         Section::Reasoning => {
             "<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|>"

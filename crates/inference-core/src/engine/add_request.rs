@@ -2,11 +2,14 @@ use inference_protocol::chat_template::is_chat_template_request_error;
 
 use crate::{
     AudioInput, ModelCategory, RequestMessage, Response, VideoInput,
-    pipeline::{KvCache, NormalCache, is_inputs_processor_validation_error},
+    pipeline::{
+        KvCache, NormalCache, is_inputs_processor_validation_error,
+        llg::llg_grammar_from_constraint,
+    },
     prefix_cacher::MatchingCache,
-    request::{DetokenizationRequest, NormalRequest, TokenizationRequest},
+    request::{Constraint, DetokenizationRequest, NormalRequest, TokenizationRequest},
     sequence::{EmbeddingParams, OneShotParams, SeqPreallocatedCache, SeqStepType, TokenVectors},
-    tools::{ToolCallFormat, ToolCallState, ToolChoice},
+    tools::{ToolCallFormat, ToolCallState, ToolChoice, allow_reasoning_first},
 };
 use either::Either;
 use inference_nn::embedding::late_interaction::LateInteractionPrompt;
@@ -61,14 +64,33 @@ fn set_reasoning_budget(
     let (Some(budget), Some(tokenizer)) = (budget, tokenizer) else {
         return;
     };
-    match (tokenizer.token_to_id(open), tokenizer.token_to_id(close)) {
-        (Some(open), Some(close)) => seq.set_reasoning_budget(open, close, budget),
-        _ => tracing::warn!(
-            open,
-            close,
-            "A thinking budget needs reasoning markers that are single tokens; ignoring it"
-        ),
+    if let (Some(open), Some(close)) = (tokenizer.token_to_id(open), tokenizer.token_to_id(close)) {
+        seq.set_reasoning_budget(Some(open), vec![close], budget);
+        return;
     }
+    match tokenizer.encode_fast(close, false) {
+        Ok(close) if !close.is_empty() => {
+            seq.set_reasoning_budget(None, close.get_ids().to_vec(), budget);
+        }
+        _ => warn!("The tokenizer cannot write `{close}`; ignoring the thinking budget"),
+    }
+}
+
+fn is_thinking_off(messages: &RequestMessage) -> bool {
+    let (RequestMessage::Chat {
+        enable_thinking,
+        reasoning_effort,
+        ..
+    }
+    | RequestMessage::MultimodalChat {
+        enable_thinking,
+        reasoning_effort,
+        ..
+    }) = messages
+    else {
+        return false;
+    };
+    *enable_thinking == Some(false) || reasoning_effort.is_some_and(|effort| effort.is_off())
 }
 
 fn choice_seed(seed: Option<u64>, response_index: usize) -> Option<u64> {
@@ -429,6 +451,12 @@ impl Engine {
         );
         let reads_whole_reply =
             is_chat && preferred_tool_call_format.is_some_and(ToolCallFormat::reads_whole_reply);
+        if is_chat && !is_thinking_off(&request.messages) {
+            self.let_reply_reason_first(&mut request.constraint)
+                .map_err(|err| {
+                    Response::ValidationError(format!("Invalid grammar. {err}").into())
+                })?;
+        }
         let needs_tool_call_state = has_tools
             || uses_channel_tool_call_strategy
             || validates_forced_tool_choice
@@ -1403,7 +1431,27 @@ impl Engine {
         Ok(Some(layer_caches))
     }
 
-    // `thinking_budget`: reasoning tokens before the template's closing marker is pushed up, when it is one token
+    /// Kimi-VL's prompt opens no reasoning and does not tell whether its model reasons: the grammar leaves it the choice.
+    fn let_reply_reason_first(&self, constraint: &mut Constraint) -> anyhow::Result<()> {
+        use crate::reasoning_parsers::tag_based::{
+            KIMI_VL_THINK_CLOSE_TAG, KIMI_VL_THINK_OPEN_TAG,
+        };
+
+        let reasons_by_choice = get_mut_arcmutex!(self.pipeline)
+            .get_chat_template()
+            .is_some_and(|template| template.uses_kimi_vl_turns());
+        if reasons_by_choice && let Some(mut grammar) = llg_grammar_from_constraint(constraint)? {
+            allow_reasoning_first(
+                &mut grammar,
+                KIMI_VL_THINK_OPEN_TAG,
+                KIMI_VL_THINK_CLOSE_TAG,
+            );
+            *constraint = Constraint::Llguidance(grammar);
+        }
+        Ok(())
+    }
+
+    // `thinking_budget`: reasoning tokens before the template's closing marker is pushed up
     fn enable_template_reasoning(&self, seq: &mut Sequence, thinking_budget: Option<usize>) {
         use crate::reasoning_parsers::{
             ReasoningMode, TagReasoningContext,
@@ -1467,8 +1515,10 @@ impl Engine {
                 seq.defer_recognizer_through_reasoning(open, close);
             }
         }
-        set_reasoning_budget(seq, pipeline.tokenizer(), ctx.tags(), thinking_budget);
+        let (open, close) = ctx.tags();
+        let (open, close) = (open.to_string(), close.to_string());
         seq.enable_reasoning(ReasoningMode::TagBased, Box::new(ctx));
+        set_reasoning_budget(seq, pipeline.tokenizer(), (&open, &close), thinking_budget);
     }
 
     fn start_audio_reply(

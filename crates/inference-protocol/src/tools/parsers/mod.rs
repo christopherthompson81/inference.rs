@@ -26,7 +26,7 @@ use anyhow::Result;
 use llguidance::api::TopLevelGrammar;
 
 use super::{
-    grammar::{lark_string, specialize_strings, specialize_until_rules},
+    grammar::{ReplyGrammar, lark_string, specialize_strings, specialize_until_rules},
     reply::{ReplyFormat, THINK_TAGS},
 };
 use crate::Tool;
@@ -232,6 +232,22 @@ pub fn end_reasoning_first(grammar: &mut TopLevelGrammar, end: &str, tok_trie: &
     };
     let reply = lark.replacen("start:", "reply_after_reasoning:", 1);
     *lark = format!("start: {end} \"\\n\"* reply_after_reasoning\n{reply}");
+}
+
+const ANSWER_GRAMMAR: &str = "answer_after_reasoning";
+
+/// Lets a reply under `grammar` open with a reasoning block of its own, which `grammar` does not shape.
+pub fn allow_reasoning_first(grammar: &mut TopLevelGrammar, open: &str, close: &str) {
+    let Some(answer) = grammar.grammars.first_mut() else {
+        return;
+    };
+    let name = answer.name.get_or_insert_with(|| ANSWER_GRAMMAR.into());
+    let mut reply = ReplyGrammar::default();
+    let block = format!("{} {}", lark_string(open), reply.until(close));
+    let mut reply = reply.build(&format!("({block})? @{name}"));
+    // names are unique, and the answer's own rules may refer to its name
+    reply.grammars[0].name = None;
+    grammar.grammars.splice(0..0, reply.grammars);
 }
 
 /// Wrapper tokens the tokenizer has as special tokens become token references in `grammar`; others stay text.
