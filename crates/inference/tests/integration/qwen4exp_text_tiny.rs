@@ -1102,6 +1102,49 @@ async fn dflash_keeps_greedy_output(budget: usize, hyper_tap: &str) -> anyhow::R
     same_up_to_ties(&actual, &expected, &format!("DFlash, budget {budget}"))
 }
 
+// A full-attention drafter keeps its context in paged layers after the indexer's, at the cache's q8 where it is q8,
+// while the indexer's stay floats.
+#[tokio::test]
+async fn flash_next_full_attention_dflash_has_paged_layers_of_its_own() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;
+    let target = tiny_drafter::DrafterTarget {
+        hidden: HIDDEN,
+        vocab: VOCAB,
+        taps: &DFLASH_TAPS,
+    };
+    let config = serde_json::json!({
+        "architectures": ["DFlashDraftModel"],
+        "block_size": DFLASH_BLOCK,
+        "layer_types": ["full_attention"],
+    });
+    let drafter = tiny_drafter::tiny_drafter(&target, config, None)?;
+    for cache_type in [PagedCacheType::Auto, PagedCacheType::Quant { k: 8, v: 8 }] {
+        let builder = || -> anyhow::Result<TextModelBuilder> {
+            let paged = inference::PagedAttentionMetaBuilder::default()
+                .with_paged_cache_type(cache_type)
+                .build()?;
+            Ok(TextModelBuilder::new(checkpoint.path().to_string_lossy())
+                .with_dtype(ModelDType::BF16)
+                .with_paged_attn(paged))
+        };
+        let plain = builder()?.build().await?;
+        let (expected, _) = complete(&plain, &PROMPT, GENERATED).await?;
+        drop(plain);
+        let model = builder()?
+            .with_mtp_model(drafter.path().to_string_lossy(), Some(DFLASH_N_PREDICT))
+            .build()
+            .await?;
+        let (actual, _) = complete(&model, &PROMPT, GENERATED).await?;
+        let drafts = crate::tiny_harness::total_drafts(&model)?;
+        anyhow::ensure!(drafts > 0, "{cache_type}: DFlash never drafted");
+        same_up_to_ties(&actual, &expected, &format!("DFlash over {cache_type} K/V"))?;
+    }
+    Ok(())
+}
+
 // A speculative trace matches plain decode's until both pick different tokens at near-equal logprobs (a BF16 tie
 // that verification's batching breaks the other way).
 fn same_up_to_ties(

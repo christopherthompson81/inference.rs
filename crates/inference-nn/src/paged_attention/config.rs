@@ -175,8 +175,9 @@ pub trait ModelConfigLike {
     fn auxiliary_paged_layers(&self) -> usize {
         0
     }
-    /// Whether the auxiliary layers' owner reads and writes a q8 cache, so they may take the model's.
-    fn auxiliary_layers_take_q8(&self) -> bool {
+    /// Whether `layer_idx` is a drafter's that fattn alone attends over: it takes the model's q8 cache, and halves
+    /// beside an f32 one.
+    fn auxiliary_layer_on_fattn(&self, _layer_idx: usize) -> bool {
         false
     }
     /// Whether an attention kernel reads `layer_idx`'s paged cache, so its shape decides the attention backend.
@@ -612,8 +613,8 @@ pub struct AuxiliaryPagedLayers {
     pub head_dim: usize,
     // false for layers no attention kernel reads (QSA's indexer keys, which it copies out cell by cell)
     pub attended: bool,
-    // the drafter writes and reads a q8 cache, so its layers take the model's when that is q8
-    pub quantized: bool,
+    // fattn alone attends over these layers, reading q8 and half caches: they take the model's q8, never its f32
+    pub on_fattn: bool,
     // the model's attention gathers the cells these layers select (QSA's), a few a step, rather than reading its cache
     pub gathers_kept_cells: bool,
     // above 1, each layer's rows pool by this many cells (QSA's indexer): the per-token rows move to host memory and a
@@ -709,8 +710,12 @@ impl ModelConfigLike for AuxiliaryPagedKvCacheConfig {
     fn attends_paged_cache_in_place(&self) -> bool {
         self.base.attends_paged_cache_in_place()
     }
-    fn auxiliary_layers_take_q8(&self) -> bool {
-        self.auxiliary.quantized
+    fn auxiliary_layer_on_fattn(&self, layer_idx: usize) -> bool {
+        if self.is_auxiliary(layer_idx) {
+            self.auxiliary.on_fattn
+        } else {
+            self.base.auxiliary_layer_on_fattn(layer_idx)
+        }
     }
     fn num_layers(&self) -> usize {
         self.base.num_layers() + self.auxiliary.layers()
@@ -921,7 +926,7 @@ mod tests {
                 num_kv_heads: 4,
                 head_dim: 64,
                 attended: true,
-                quantized: false,
+                on_fattn: false,
                 gathers_kept_cells: false,
                 pooled_ratio: 0,
             },

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use inference_nn::paged_attention::ModelConfigLike;
 use inference_nn::speculative::{
     MtpConfig, MtpDraftSamplingMethod, MtpRuntimeConfig, SpeculativeAttachInfo,
     SpeculativeBatchPlan, SpeculativeCommitRow, SpeculativeFollowCtx, SpeculativeGraphPlan,
@@ -57,8 +58,8 @@ pub struct DrafterAttach<'a> {
     pub checkpoint_lanes: usize,
     pub recurrent_capacity: usize,
     pub serving_capacity: usize,
-    /// The first paged-cache layer after the target's own (and any MTP head's).
-    pub paged_first_layer: usize,
+    /// The target's paged cache: the drafter's layers come after all of its, a built-in head's and indexers' included.
+    pub cache_config: &'a dyn ModelConfigLike,
     pub runtime: MtpRuntimeConfig,
     pub recurrent_pad_slots: usize,
 }
@@ -274,15 +275,11 @@ impl ExternalDrafter {
             target.recurrent_capacity,
             target.runtime.prefix_cache_capacity(),
         );
+        let paged_first_layer = target.cache_config.num_layers();
         let windowed_kv = drafter.enable_windowed_kv(sequence_capacity, retained_prefixes)?;
         let mixed_kv = !windowed_kv
-            && drafter.enable_mixed_kv(
-                target.paged_first_layer,
-                sequence_capacity,
-                retained_prefixes,
-            )?;
-        let paged_kv =
-            mixed_kv || (!windowed_kv && drafter.enable_paged_kv(target.paged_first_layer));
+            && drafter.enable_mixed_kv(paged_first_layer, sequence_capacity, retained_prefixes)?;
+        let paged_kv = mixed_kv || (!windowed_kv && drafter.enable_paged_kv(paged_first_layer));
         let adaptive = config.n_predict.is_none() && windowed_kv && dflash_adaptive_requested();
         let max_live_sequences = sequence_capacity.saturating_sub(target.recurrent_pad_slots);
         let adaptive = adaptive && drafter.enable_adaptive(n_predict, max_live_sequences);

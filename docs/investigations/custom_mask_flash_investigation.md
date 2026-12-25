@@ -103,3 +103,28 @@ places, or that have none, alone and together, paged and not, whole and in chunk
 - On CUDA the largest difference is 1.6e-3, on a prompt that has the same difference alone, so batching is not its cause; what
   is was not looked for. The bound there was set from this run (3e-3), after 1e-4 and 5e-4 failed. Causal image
   tokens would be 0.0235 off.
+
+## Run 5 - 2026-12-25 04:48
+
+Question: which operation puts Gemma 3 in F32 on CUDA 1.6e-3 off the published log-probabilities (Run 4)?
+
+Command: `gemma3_batched_images_answer_as_published` with a temporary switch (not committed) in `run_attention` that keeps an
+F32 prompt out of the f16 rounding for fattn, for the vision tower's calls, the causal ones, or both; and, at each such call,
+the output against the unfused F32 attention on the same inputs, once as fattn gives it and once with only Q, K and V rounded.
+
+Raw, the largest difference of a prompt alone, paged or not, whole or in chunks:
+
+| F32 kept in | four prompts with images | the prompt without one |
+|---|---|---|
+| neither (as shipped) | 2.0e-4 | 1.6e-3 |
+| the vision tower | 1.3e-4 | 1.6e-3 |
+| causal prompt attention | 1.1e-4 | 3.8e-5 |
+| both | 4.0e-5 | 3.8e-5 |
+
+- The prompt at 1.6e-3 has no image, so no custom mask: those already run unfused in F32 and are not the cause.
+- Causal text layers: off by 1.1e-2 to 1.7e-2 where the outputs reach 14 to 18. Rounding Q, K and V to f16 alone gives 6e-3 to
+  9e-3 of it, the kernel's f16 sums the rest. The vision tower's calls are off by 1.4e-3 to 3.2e-3 on outputs up to 5.
+
+Implication: the cause is `run_attention`'s own rule: fattn takes 16-bit K and V, so an F32 prompt is rounded to f16 for it, a
+known 1e-3, since the unfused F32 path takes 8 to 10 times as long. f32 value sums would remove only the smaller part. It is
+a chosen trade and not a wrong precision, so nothing changes, and the test's 3e-3 bound on CUDA stands.

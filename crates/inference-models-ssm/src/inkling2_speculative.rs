@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use inference_drafters::dflash::DFlashLoadTarget;
 use inference_drafters::host::{DrafterAttach, DrafterTarget, ExternalDrafter};
+use inference_nn::model::NormalModel;
 use inference_quant::QuantMethod;
 use inference_tensor::{DType, Module, Result, Tensor};
 
@@ -231,7 +232,7 @@ impl Model {
                 checkpoint_lanes,
                 recurrent_capacity,
                 serving_capacity,
-                paged_first_layer: self.meta.num_layers,
+                cache_config: &*self.model_config(),
                 runtime,
                 recurrent_pad_slots: crate::kv_cache::RECURRENT_GRAPH_PAD_SLOTS,
             },

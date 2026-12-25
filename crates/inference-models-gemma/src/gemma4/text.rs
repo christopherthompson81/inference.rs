@@ -1985,7 +1985,7 @@ impl TextModel {
             hidden_size: self.cfg.hidden_size,
             num_layers: self.layers.len(),
             vocab_size: self.vocab_size,
-            kv_layer_idx: self.cfg.num_layers,
+            cache_config: &*self.model_config,
             mapper: &*self.mapper,
             device: &self.device,
             dtype: self.dtype,

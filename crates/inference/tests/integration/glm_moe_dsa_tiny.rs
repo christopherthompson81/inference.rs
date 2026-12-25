@@ -22,6 +22,10 @@ use crate::tiny_harness::{
     transformers_golden,
 };
 
+#[cfg(feature = "cuda")]
+#[path = "../support/tiny_eagle3.rs"]
+mod tiny_eagle3;
+
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
 const TOKENIZER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -63,6 +67,18 @@ const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
 const SPARSE_PROMPT: [u32; 14] = [11, 57, 203, 4, 98, 140, 33, 77, 19, 64, 222, 5, 180, 91];
 const CROSSING_PROMPT: [u32; 4] = [11, 57, 203, 4];
+
+#[cfg(feature = "cuda")]
+const EAGLE3_HEAD_DIM: usize = 32;
+#[cfg(feature = "cuda")]
+const EAGLE3_DRAFT_VOCAB: usize = 64;
+#[cfg(feature = "cuda")]
+const EAGLE3_TAPS: [usize; 3] = [1, 2, 4];
+#[cfg(feature = "cuda")]
+const EAGLE3_STEPS: usize = 12;
+// a verify step's rows run batched where plain decode runs them one by one
+#[cfg(feature = "cuda")]
+const EAGLE3_TOL: f32 = 5e-2;
 
 // two 128-wide blocks and a last block of 16 rows (`kv_a_proj_with_mqa`), as the published 576 rows end in half a block
 const FP8_HIDDEN: usize = 256;
@@ -688,6 +704,43 @@ async fn glm_moe_dsa_tiny_mtp_vulkan_paged_matches_target() -> anyhow::Result<()
 
 // The published GLM-5.2-FP8 and GLM-5.3: the tensor names (the MTP layer's too), dtypes, schedule and exclusions, with
 // small sizes
+// An EAGLE-3 drafter's paged layer comes after the indexers', so it writes over none of their keys.
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn glm_moe_dsa_tiny_eagle3_cuda_matches_target() -> anyhow::Result<()> {
+    if inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let dir = build_tiny_glm_dsa(SPARSE_TOPK, true)?;
+    let drafter = tiny_eagle3::tiny_eagle3(&tiny_eagle3::Eagle3Shape {
+        hidden: HIDDEN,
+        // the indexer's own geometry, so sharing its layer would fail by the answers alone
+        heads: INDEX_HEAD_DIM / EAGLE3_HEAD_DIM,
+        kv_heads: 1,
+        head_dim: EAGLE3_HEAD_DIM,
+        intermediate: INTERMEDIATE,
+        vocab: VOCAB,
+        draft_vocab: EAGLE3_DRAFT_VOCAB,
+        tap_layer_ids: EAGLE3_TAPS,
+        eagle31: false,
+    })?;
+    let builder = || -> anyhow::Result<TextModelBuilder> {
+        Ok(TextModelBuilder::new(dir.path().to_string_lossy())
+            .with_dtype(ModelDType::BF16)
+            .with_device("cuda:0")
+            .with_paged_attn(PagedAttentionMetaBuilder::default().build()?))
+    };
+    let plain = builder()?.build().await?;
+    let drafting = builder()?
+        .with_mtp_model(drafter.path().to_string_lossy(), Some(MTP_N_PREDICT))
+        .build()
+        .await?;
+    let expected = greedy_decode(&plain, &SPARSE_PROMPT, EAGLE3_STEPS).await?;
+    let drafted = greedy_decode(&drafting, &SPARSE_PROMPT, EAGLE3_STEPS).await?;
+    anyhow::ensure!(total_drafts(&drafting)? > 0, "EAGLE-3 never drafted");
+    assert_decode_close("eagle3 vs target", &expected, &drafted, EAGLE3_TOL)
+}
+
 fn build_tiny_glm_dsa_fp8() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {

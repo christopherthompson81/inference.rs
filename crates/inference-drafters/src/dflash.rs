@@ -474,7 +474,7 @@ impl DFlashConfig {
                 num_kv_heads: self.num_key_value_heads,
                 head_dim: self.head_dim(),
                 attended: true,
-                quantized: true,
+                on_fattn: true,
                 gathers_kept_cells: false,
                 pooled_ratio: 0,
             }
@@ -2080,7 +2080,8 @@ impl DFlashCudaGraphOutput {
     }
 }
 
-/// Rows `[tokens, kv_heads, head_dim]` into a drafter's paged layer at `slots`: a q8 cache quantizes (and rotates) them.
+/// Rows `[tokens, kv_heads, head_dim]` into a drafter's paged layer at `slots`: a q8 cache quantizes (and rotates) them,
+/// and a cache of halves rounds f32 ones.
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 fn write_paged_rows(
     k: &Tensor,
@@ -2092,9 +2093,10 @@ fn write_paged_rows(
     if key_cache.dtype() == DType::U8 {
         return inference_paged_attn::reshape_and_cache_quant(k, v, key_cache, value_cache, slots);
     }
+    let dtype = key_cache.dtype();
     inference_paged_attn::reshape_and_cache_flashinfer(
-        k,
-        v,
+        &k.to_dtype(dtype)?,
+        &v.to_dtype(dtype)?,
         key_cache,
         value_cache,
         slots,

@@ -195,7 +195,7 @@ impl TextModel {
                 // no recurrent pool: the windows follow the served sequences alone
                 recurrent_capacity: 0,
                 serving_capacity: serving,
-                paged_first_layer: self.cfg.num_layers,
+                cache_config: &*self.model_config_like(),
                 runtime,
                 recurrent_pad_slots: crate::kv_cache::RECURRENT_GRAPH_PAD_SLOTS,
             },

@@ -355,9 +355,7 @@ impl Qwen3_5TextModel {
                 checkpoint_lanes: self.cache.hybrid().checkpoint_lanes(),
                 recurrent_capacity,
                 serving_capacity,
-                // the target's own paged layers (and the MTP head's) come first; the speculative config put the
-                // drafter's after
-                paged_first_layer: self.cfg.num_layers,
+                cache_config: &*self.paged_kv_config(),
                 runtime,
                 recurrent_pad_slots: crate::kv_cache::RECURRENT_GRAPH_PAD_SLOTS,
             },
@@ -393,7 +391,7 @@ impl Qwen3_5TextModel {
         self.dflash.lock().expect("dflash poisoned").clone()
     }
 
-    // an EAGLE-3 drafter in the paged layer after the target's own (and the MTP head's); `None` for another drafter
+    // an EAGLE-3 drafter in the paged layer after the target's; `None` for another drafter
     fn attach_eagle3(
         &mut self,
         config: &crate::speculative::MtpConfig,
@@ -404,7 +402,7 @@ impl Qwen3_5TextModel {
                 hidden_size: self.cfg.hidden_size,
                 num_layers: self.layer_types.len(),
                 vocab_size: self.vocab_size,
-                kv_layer_idx: self.cfg.num_layers,
+                cache_config: &*self.paged_kv_config(),
                 mapper: &*self.mapper,
                 device: &self.device,
                 dtype: self.dtype,

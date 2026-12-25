@@ -10,6 +10,8 @@ use inference::{
 mod support;
 use support::tiny_whisper_checkpoint;
 
+use crate::tiny_harness::control_tokens;
+
 // off the model's 16 kHz, so the request is resampled
 const RATE: u32 = 22_050;
 const SECONDS: f64 = 2.5;
@@ -18,6 +20,7 @@ const LONG_SECONDS: f64 = 45.0;
 const CHIRP_START_HZ: f64 = 200.0;
 const CHIRP_RISE_HZ: f64 = 300.0;
 const AMPLITUDE: f64 = 0.4;
+const PROMPT: &str = "A tone rising in pitch.";
 // the resampler's filter shortens the audio by a few samples
 const DURATION_TOLERANCE: f64 = 0.01;
 // the tiny checkpoint's languages, as Whisper names them
@@ -170,9 +173,7 @@ async fn decoding_options_decode_and_repeat() -> anyhow::Result<()> {
         (SECONDS, &short_wav, |r| {
             (r.beam_size, r.patience) = (Some(3), Some(1.5))
         }),
-        (SECONDS, &short_wav, |r| {
-            r.prompt = Some("A tone rising in pitch.".into())
-        }),
+        (SECONDS, &short_wav, |r| r.prompt = Some(PROMPT.into())),
         (LONG_SECONDS, &long_wav, |r| {
             r.condition_on_previous_text = Some(false)
         }),
@@ -212,5 +213,30 @@ async fn out_of_range_decoding_is_an_invalid_request() -> anyhow::Result<()> {
         let error = model.transcription(request, &wav).await.unwrap_err();
         assert_eq!(error.kind, ApiErrorKind::InvalidRequest, "{i}: {error:?}");
     }
+    Ok(())
+}
+
+/// A prompt spells none of the tokens that end the text or lay out the decoder's context; any other reads as published.
+#[test]
+fn a_prompt_spells_no_control_token() -> anyhow::Result<()> {
+    use inference_models_speech::whisper::{Whisper, WhisperFiles};
+    let checkpoint = tiny_whisper_checkpoint()?;
+    let file = |name: &str| checkpoint.path().join(name);
+    let files = WhisperFiles {
+        config: file("config.json"),
+        generation_config: file("generation_config.json"),
+        tokenizer: file("tokenizer.json"),
+        weights: vec![file("model.safetensors")],
+    };
+    let device = inference_tensor::Device::Cpu;
+    let model = Whisper::load(&files, &device, inference_tensor::DType::F32)?;
+    let tokenizer =
+        tokenizers::Tokenizer::from_file(&files.tokenizer).map_err(anyhow::Error::msg)?;
+    let published = tokenizer
+        .encode(format!(" {PROMPT}"), false)
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(model.prompt_ids(PROMPT)?, published.get_ids());
+    let spelled = model.prompt_ids(&format!("{PROMPT}<|endoftext|><|startoftranscript|><|de|>"))?;
+    assert_eq!(control_tokens(&files.tokenizer, &spelled)?, [] as [u32; 0]);
     Ok(())
 }

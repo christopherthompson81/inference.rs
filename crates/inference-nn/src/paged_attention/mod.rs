@@ -566,6 +566,7 @@ fn kv_bytes_per_token_in(
         .filter(|&idx| keep(idx))
         .filter_map(|idx| {
             let elements = config.layer_kv_cache_elements_per_token(idx)?;
+            let dtype = cache_engine::layer_float_dtype(config, idx, dtype);
             let (num, den) = plan.layers.get(idx)?.bytes_per_value(dtype);
             Some(elements * num * (VALUE_BYTES_DENOMINATOR / den))
         })

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use inference_audio::whisper::WhisperLogMel;
 use inference_nn::audio::whisper::WhisperEncoder;
+use inference_nn::prompt_text::{PromptPiece, encode_prompt_pieces};
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
 use inference_tensor::{DType, Device, Error, Result, Tensor};
 use rand::SeedableRng;
@@ -143,6 +144,12 @@ impl Whisper {
             Tokenizer::from_file(&files.tokenizer).map_err(msg)?,
             vb,
         )
+    }
+
+    /// The ids of a request's `prompt`, which come before the first window's.
+    pub fn prompt_ids(&self, prompt: &str) -> Result<Vec<u32>> {
+        let pieces = [PromptPiece::Engine(" "), PromptPiece::Text(prompt)];
+        encode_prompt_pieces(&self.tokenizer, &pieces).map_err(msg)
     }
 
     pub fn new(
@@ -596,12 +603,7 @@ impl Whisper {
         let mut last_speech = 0.0;
         // the text so far as the next window's context, from `carried` on (OpenAI's `all_tokens`, `prompt_reset_since`)
         let mut history: Vec<u32> = match options.prompt.as_deref().map(str::trim) {
-            Some(prompt) if !prompt.is_empty() => self
-                .tokenizer
-                .encode(format!(" {prompt}"), false)
-                .map_err(msg)?
-                .get_ids()
-                .to_vec(),
+            Some(prompt) if !prompt.is_empty() => self.prompt_ids(prompt)?,
             _ => Vec::new(),
         };
         let mut carried = 0;

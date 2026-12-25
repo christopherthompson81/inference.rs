@@ -284,12 +284,11 @@ pub fn plan(
     }
     // a drafter's auxiliary layers stay at the model dtype, but a drafter that reads q8 keeps a q8 cache's type
     let own = model.num_layers() - model.auxiliary_paged_layers();
-    let auxiliary = match base {
-        PagedCacheType::Quant { k: 8, v: 8 } if model.auxiliary_layers_take_q8() => base,
-        _ => PagedCacheType::Auto,
-    };
-    for slot in &mut types[own..] {
-        *slot = auxiliary;
+    for (layer, slot) in types.iter_mut().enumerate().skip(own) {
+        *slot = match base {
+            PagedCacheType::Quant { k: 8, v: 8 } if model.auxiliary_layer_on_fattn(layer) => base,
+            _ => PagedCacheType::Auto,
+        };
     }
     CachePlan {
         layers: types,
@@ -299,8 +298,16 @@ pub fn plan(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use inference_tensor::DType;
+
     use super::*;
-    use crate::paged_attention::config::{KvCacheLayout, ModelConfigMetadata};
+    use crate::paged_attention::{
+        AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers,
+        cache_engine::layer_float_dtype,
+        config::{KvCacheLayout, ModelConfigMetadata},
+    };
 
     fn model(
         layers: usize,
@@ -337,7 +344,7 @@ mod tests {
                 num_kv_heads: 8,
                 head_dim: 128,
                 attended: true,
-                quantized: false,
+                on_fattn: false,
                 gathers_kept_cells: false,
                 pooled_ratio: 0,
             },
@@ -356,6 +363,39 @@ mod tests {
                 .iter()
                 .all(|cache| *cache == PagedCacheType::Auto)
         );
+    }
+
+    // an indexer's layers stay floats beside a drafter's that take the model's q8, or halves beside f32
+    #[test]
+    fn a_drafter_after_an_indexer_has_layers_of_its_own() {
+        const OWN: usize = 4;
+        const INDEXED: usize = 2;
+        const DRAFTER: usize = 3;
+        let auxiliary = |count: usize, on_fattn: bool| AuxiliaryPagedLayers {
+            count,
+            num_attn_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 64,
+            attended: on_fattn,
+            on_fattn,
+            gathers_kept_cells: false,
+            pooled_ratio: 0,
+        };
+        let indexed = AuxiliaryPagedKvCacheConfig::new(
+            Arc::new(model(OWN, 1024, 16, 4, 128)),
+            auxiliary(INDEXED, false),
+        );
+        let first = indexed.num_layers();
+        assert_eq!(first, OWN + INDEXED);
+        let config = AuxiliaryPagedKvCacheConfig::new(Arc::new(indexed), auxiliary(DRAFTER, true));
+        let plan = plan(Q8, &PagedCacheLayers::default(), &config);
+        for (layer, cache) in plan.layers.iter().enumerate() {
+            let indexer = (OWN..first).contains(&layer);
+            assert_eq!(*cache == PagedCacheType::Auto, indexer, "layer {layer}");
+            let dtype = layer_float_dtype(&config, layer, DType::F32);
+            assert_eq!(dtype == DType::F16, layer >= first, "layer {layer}");
+        }
+        assert_eq!(plan.layers.len(), first + DRAFTER);
     }
 
     #[test]
