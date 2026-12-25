@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use inference::{
-    GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, PromptInput, PromptLogitsRequest,
-    TextModelBuilder,
+    GgufModelBuilder, MemoryGpuConfig, ModelDType, PagedAttentionMetaBuilder, PagedCacheType,
+    PromptInput, PromptLogitsRequest, TextModelBuilder,
 };
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 use inference_tensor::Device;
@@ -17,8 +17,8 @@ use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
 
 use crate::tiny_harness::{
-    assert_max_diff, assert_trace_matches, convert_hf_to_gguf_tempdir, rand_tensor,
-    run_transformers_reference, trace, transformers_golden,
+    assert_decode_close, assert_max_diff, assert_trace_matches, convert_hf_to_gguf_tempdir,
+    greedy_decode, rand_tensor, run_transformers_reference, trace, transformers_golden,
 };
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
@@ -43,7 +43,7 @@ const MOE_LAYER_FREQ: [u8; LAYERS] = [0, 1, 1, 1];
 const SPARSE_ATTENTION_FREQ: [u8; LAYERS] = [0, 1, 1, 1];
 const HEADS: usize = 4;
 const KV_HEADS: usize = 2;
-const HEAD_DIM: usize = 32;
+pub(crate) const HEAD_DIM: usize = 32;
 const ROTARY_DIM: usize = 16;
 const INDEX_HEADS: usize = 2;
 const INDEX_DIM: usize = 32;
@@ -67,14 +67,24 @@ const MAX_LEN: usize = 4;
 const PROMPT_IDS: [u32; 16] = [
     1, 11, 42, 57, 9, 101, 203, 4, 15, 77, 88, 120, 31, 65, 19, 145,
 ];
+// what a quantized K/V cache takes
+const QUANT_HEAD_DIM: usize = 64;
+const PUBLISHED_BLOCK_SIZE: usize = 128;
+const PUBLISHED_TOPK_BLOCKS: usize = 16;
+const LONG_MAX_POS: usize = 4_096;
+const LONG_PROMPT: usize = 2_600;
+// four prompt lengths under one checkpoint, all past what its two blocks of four tokens keep
+const BATCH_PROMPTS: [usize; 4] = [16, 13, 10, 12];
+const BATCH_TOKENS: usize = 12;
 const PARITY_TOL: f32 = 2e-3;
+const QUANT_TOL: f32 = 1e-1;
 const LOGPROB_TOL: f32 = 5e-3;
 #[cfg(feature = "cuda")]
 const CUDA_LOGPROB_TOL: f32 = 1e-2;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
-pub(crate) fn minimax_m3_text_config(vocab: usize) -> serde_json::Value {
+pub(crate) fn minimax_m3_text_config(vocab: usize, head_dim: usize) -> serde_json::Value {
     serde_json::json!({
         "model_type": "minimax_m3_vl_text",
         "vocab_size": vocab,
@@ -85,7 +95,7 @@ pub(crate) fn minimax_m3_text_config(vocab: usize) -> serde_json::Value {
         "num_hidden_layers": LAYERS,
         "num_attention_heads": HEADS,
         "num_key_value_heads": KV_HEADS,
-        "head_dim": HEAD_DIM,
+        "head_dim": head_dim,
         "hidden_act": "swigluoai",
         "swiglu_alpha": SWIGLU_ALPHA,
         "swiglu_limit": SWIGLU_LIMIT,
@@ -116,12 +126,12 @@ pub(crate) fn minimax_m3_text_config(vocab: usize) -> serde_json::Value {
 pub(crate) fn insert_minimax_m3_text_weights(
     rng: &mut StdRng,
     weights: &mut HashMap<String, Tensor>,
-    vocab: usize,
+    [vocab, head_dim]: [usize; 2],
     weight_std: f32,
 ) -> anyhow::Result<()> {
     let near_zero = |rng: &mut StdRng, shape: &[usize]| rand_tensor(rng, shape, 0.05);
-    let q_width = HEADS * HEAD_DIM;
-    let kv_width = KV_HEADS * HEAD_DIM;
+    let q_width = HEADS * head_dim;
+    let kv_width = KV_HEADS * head_dim;
 
     weights.insert(
         "language_model.model.embed_tokens.weight".into(),
@@ -164,11 +174,11 @@ pub(crate) fn insert_minimax_m3_text_weights(
         );
         weights.insert(
             format!("{p}.self_attn.q_norm.weight"),
-            near_zero(rng, &[HEAD_DIM])?,
+            near_zero(rng, &[head_dim])?,
         );
         weights.insert(
             format!("{p}.self_attn.k_norm.weight"),
-            near_zero(rng, &[HEAD_DIM])?,
+            near_zero(rng, &[head_dim])?,
         );
 
         if SPARSE_ATTENTION_FREQ[layer] != 0 {
@@ -246,13 +256,29 @@ pub(crate) fn insert_minimax_m3_text_weights(
 }
 
 pub(crate) fn build_tiny_minimax_m3(seed: u64) -> anyhow::Result<tempfile::TempDir> {
+    build_tiny(seed, minimax_m3_text_config(VOCAB, HEAD_DIM), HEAD_DIM)
+}
+
+/// The published sparsity: 16 blocks of 128 tokens, so that a prompt past 2,048 tokens drops some.
+fn build_published_sparsity() -> anyhow::Result<tempfile::TempDir> {
+    let mut config = minimax_m3_text_config(VOCAB, QUANT_HEAD_DIM);
+    config["max_position_embeddings"] = LONG_MAX_POS.into();
+    config["sparse_attention_config"]["sparse_block_size"] = PUBLISHED_BLOCK_SIZE.into();
+    config["sparse_attention_config"]["sparse_topk_blocks"] = PUBLISHED_TOPK_BLOCKS.into();
+    build_tiny(WEIGHT_SEED + 4, config, QUANT_HEAD_DIM)
+}
+
+fn build_tiny(
+    seed: u64,
+    mut config: serde_json::Value,
+    head_dim: usize,
+) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {
         std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;
     }
     std::fs::copy(TOKENIZER, dir.path().join("tokenizer.json"))?;
 
-    let mut config = minimax_m3_text_config(VOCAB);
     config["architectures"] = serde_json::json!(["MiniMaxM3VLForCausalLM"]);
     std::fs::write(
         dir.path().join("config.json"),
@@ -261,7 +287,7 @@ pub(crate) fn build_tiny_minimax_m3(seed: u64) -> anyhow::Result<tempfile::TempD
 
     let mut rng = StdRng::seed_from_u64(seed);
     let mut weights: HashMap<String, Tensor> = HashMap::new();
-    insert_minimax_m3_text_weights(&mut rng, &mut weights, VOCAB, WEIGHT_STD)?;
+    insert_minimax_m3_text_weights(&mut rng, &mut weights, [VOCAB, head_dim], WEIGHT_STD)?;
     inference_tensor::safetensors::save(&weights, dir.path().join("model.safetensors"))?;
     Ok(dir)
 }
@@ -333,6 +359,115 @@ async fn minimax_m3_matches_transformers() -> anyhow::Result<()> {
         );
     }
     eprintln!("minimax_m3 parity ok: prefill max_diff={diff:.3e}");
+    Ok(())
+}
+
+fn devices() -> Vec<&'static str> {
+    #[cfg(feature = "cuda")]
+    if Device::new_cuda(0).is_ok() {
+        return vec!["cpu", "cuda:0"];
+    }
+    vec!["cpu"]
+}
+
+async fn load(
+    dir: &Path,
+    device: &str,
+    paged: Option<PagedCacheType>,
+) -> anyhow::Result<inference::Model> {
+    let mut builder = TextModelBuilder::new(dir.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device(device);
+    if let Some(cache) = paged {
+        builder = builder.with_paged_attn(
+            PagedAttentionMetaBuilder::default()
+                .with_paged_cache_type(cache)
+                .with_gpu_memory(MemoryGpuConfig::ContextSize(2 * LONG_PROMPT))
+                .build()?,
+        );
+    }
+    Ok(builder.build().await?)
+}
+
+/// Every sequence keeps its own indexer keys, among others answered at the same time and after an earlier prompt it
+/// extends.
+#[tokio::test]
+async fn minimax_m3_sequences_keep_their_own_index() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let dir = build_tiny_minimax_m3(WEIGHT_SEED)?;
+    let mut failures = Vec::new();
+    for device in devices() {
+        for paged in [None, Some(PagedCacheType::Unquantized)] {
+            let tol = if device == "cpu" { PARITY_TOL } else { 2e-2 };
+            let mut alone = Vec::new();
+            for len in BATCH_PROMPTS {
+                let model = load(dir.path(), device, paged).await?;
+                alone.push(greedy_decode(&model, &PROMPT_IDS[..len], BATCH_TOKENS).await?);
+            }
+            let model = load(dir.path(), device, paged).await?;
+            let together = futures::future::join_all(
+                BATCH_PROMPTS.map(|len| greedy_decode(&model, &PROMPT_IDS[..len], BATCH_TOKENS)),
+            )
+            .await;
+            for ((len, alone), together) in BATCH_PROMPTS.iter().zip(&alone).zip(together) {
+                let label = format!("minimax_m3 {device} paged={} {len} tokens", paged.is_some());
+                let checked = together.and_then(|t| assert_decode_close(&label, alone, &t, tol));
+                failures.extend(checked.err().map(|e| e.to_string()));
+            }
+            let again = greedy_decode(&model, &PROMPT_IDS, BATCH_TOKENS).await;
+            let label = format!("minimax_m3 {device} paged={} again", paged.is_some());
+            let checked = again.and_then(|t| assert_decode_close(&label, &alone[0], &t, tol));
+            failures.extend(checked.err().map(|e| e.to_string()));
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// The published sparsity past its 2,048 tokens, on every cache.
+#[tokio::test]
+async fn minimax_m3_long_prompts_match_transformers() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let dir = build_published_sparsity()?;
+    let prompt: Vec<u32> = (0..LONG_PROMPT)
+        .map(|i| ((i * 7 + i / 5 * 31 + 3) % (VOCAB - 2) + 2) as u32)
+        .collect();
+    let (logits, trace): (Vec<f32>, Vec<(u32, f32)>) =
+        transformers_golden("minimax_m3_long", || {
+            run_transformers_reference(
+                "minimax_m3",
+                &serde_json::json!({
+                    "ckpt_dir": dir.path().to_string_lossy(),
+                    "prompt_ids": prompt,
+                    "decode_steps": MAX_LEN,
+                }),
+            )
+        })?;
+    let mut failures = Vec::new();
+    for device in devices() {
+        for (cache, tol) in [
+            (None, PARITY_TOL),
+            (Some(PagedCacheType::Unquantized), PARITY_TOL),
+            (Some(PagedCacheType::Quant { k: 8, v: 8 }), QUANT_TOL),
+        ] {
+            let label = format!("minimax_m3 {LONG_PROMPT} tokens {device} {cache:?}");
+            let checked = async {
+                let model = load(dir.path(), device, cache).await?;
+                let last = last_token_logits(&model, &prompt).await?;
+                let diff = assert_max_diff(&label, &last, &logits, tol)?;
+                eprintln!("{label}: off by {diff:.3e}");
+                let answer = greedy_decode(&model, &prompt, MAX_LEN).await?;
+                assert_decode_close(&label, &trace, &answer, tol)
+            }
+            .await;
+            failures.extend(
+                checked
+                    .err()
+                    .map(|e: anyhow::Error| format!("{label}: {e:#}")),
+            );
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
 

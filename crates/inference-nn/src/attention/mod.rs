@@ -369,6 +369,7 @@ fn packed_attention_backend_is_available(q: &Tensor, sdpa_params: &SdpaParams) -
         })
 }
 
+#[derive(Clone)]
 pub struct SdpaParams {
     pub n_kv_groups: usize,
     pub softcap: Option<f32>,

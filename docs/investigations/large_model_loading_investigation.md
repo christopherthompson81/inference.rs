@@ -62,6 +62,44 @@ M3's `[672, 672]` is not a bound: the published `smart_resize` works between 313
 
 Implication: the parser takes all these forms, an unreadable file is an error that names it, and M3 keeps its own bounds.
 
+## Run 78 - 2026-12-24 17:05
+
+Question: are the sparse indexer's cache slots, its host-built masks and a quantized K/V cache past 2,048 tokens really
+wrong?
+
+Command: `cargo nextest run -p inference --test integration -E 'test(/minimax_m3/)'` on the code as it was: four prompts
+at once past a small sparsity threshold, and a 2,600-token prompt with the published 16 blocks of 128 against transformers
+
+Finding:
+
+- Slots: wrong without paged attention only. Four sequences at once all failed there, and gave the right answers paged.
+- Masks: right, but built on the host as one F32 score per head, query and key. An 8,000-token prompt with 4 heads peaked
+  at 1.95 GB; the published 64 heads would need about 17 GB.
+- Quantized K/V: refused past 2,048 tokens.
+
+## Run 79 - 2026-12-24 17:31
+
+Question: the same with the indexer's keys kept in the K cache as extra heads, the masks made on the device in slices, and
+the sparse gather reading quantized rows?
+
+Command: Run 78's, with and without `--features cuda`
+
+Finding: all pass, on the CPU and CUDA. The 8,000-token prompt peaks at 0.91 GB with the same logits.
+Largest difference from transformers at 2,600 tokens, last prompt position:
+
+| K/V | CPU | CUDA |
+| --- | --- | --- |
+| not paged | 2.6e-6 | 1.8e-3 |
+| paged, F32 | 2.6e-6 | 2.8e-4 |
+| paged, 8 bits | 2.6e-6 | 1.1e-2 |
+
+The CPU runs a scored prompt in one step, so only its decoded tokens read the 8-bit rows; they agree within 0.1.
+
+On CUDA the 2,600-token prompt with an F32 cache failed at first in the dense layer: "prompt KV gather requires 31981568
+bytes, exceeding its preflight workspace limit of 0". A prompt scored whole is split inside its step, and the memory
+check counted it as one chunk with no cached prefix. The check now counts the last chunk over the whole prefix. This is
+not M3's: any model with a cache the flash kernels do not read (F32) had it.
+
 # GLM-5 and MiniMax-M2 in blockwise FP8 (#555, #557)
 
 Every test command is `scripts/local_ci.sh --tests [--cuda] --filter='<expression>'`; only the expression is given.
@@ -575,6 +613,52 @@ Finding: V4-Flash-0731 and Vision-Exp hold a DSpark drafter there (`mtp.0.main_p
 `confidence_head`). A tiny model with those tensors loads, runs and converts as without them, and asking for MTP is
 refused with a message that names DSpark. V4-Flash-Base's two extra tensors equal the model's own in the 32 rows read
 of each, so using the model's own is right.
+
+## Run 76 - 2026-12-24 17:27
+
+Question: does a UQFF of the published layouts hold the whole model, MTP layer and vision tower included?
+
+Command: `cargo nextest run -p inference --features cuda --test integration -E 'test(/deepseek_v4/) & test(/uqff/)'`,
+each tensor of the checkpoint looked up in the written files, then the reloaded model against the one that wrote them
+
+Finding: no. The residual lacked the norms, the hyper-connections, `wo_a`, the compressors' `ape`, the MTP layer's own
+tensors and the vision tower. With those added the reload still stopped at `layers.2.ffn.gate.bias`: the residual drops
+the bias of every module the UQFF holds, but this one is the router's score correction and not the linear's bias. It now
+drops a bias only when the linear has one. This reaches every model that writes a UQFF.
+
+On CUDA the model that writes a UQFF is served by a reload that takes the residual from the checkpoint, under a config
+stripped of its packing, so `wo_a` came back as raw FP8 codes (a dtype error in the matmul). `wo_a` is now decoded there
+too. Reload against writer: 0 on the CPU and CUDA for FP4 and FP8, all layers or experts only. Against transformers with
+Q8_0 on the CPU: FP4 0.154, FP8 0.167, experts only 0.060 and 0.072.
+
+With MTP on the CPU one decoded token of the experts-only model moves by 1.7e-4, the same in every run: the
+others move by 1e-6, as FP8 weights come back as F32, and the Q8_0 kernel rounds activations to 8 bits.
+
+## Run 77 - 2026-12-24 17:31
+
+Question: can FP4 experts live in host memory, and do they answer as resident ones?
+
+Command: `cargo nextest run -p inference --features cuda --test integration -E 'test(/offloaded_fp4/)'`, 2 experts of
+each layer cached on the GPU
+
+Finding: they had no CPU kernel and loaded resident. The checkpoint's codes and scales are the GGUF MXFP4 block in
+another order, so they go to host memory as such blocks, with an int8 dot product for them. Largest difference from
+transformers, prompt and decode:
+
+| experts | K/V | prompt | decode |
+| --- | --- | --- | --- |
+| resident | F32 | 7.0e-2 | |
+| offloaded | not paged | 8.6e-2 | 7.9e-2 |
+| offloaded | F32 | 8.6e-2 | 8.6e-2 |
+| offloaded | 8 bits | 8.8e-2 | 1.3e-1 |
+
+With each block's scale doubled the test is off by 11.3, so the CPU does run them.
+
+Negative result: giving the CPU's resident MXFP4 experts the int8 kernel too put them 0.08 from transformers, where
+the exact path is at 6e-6, since the rounding moves what V4's sparse attention picks. Resident ones stay exact.
+
+An offloaded model stores its K/V at 8 bits by default, and V4 reads its window from the cache by itself, as floats: it
+failed with a shape error at the first cached step. It now reads quantized rows through the shared gather.
 
 ## Run 70 - 2026-12-23 10:13
 

@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
-use inference_nn::layers::RmsNorm;
+use inference_nn::{
+    layers::{RmsNorm, contains_tensor_or_uqff},
+    utils::unvarbuilder::UnVarBuilder,
+};
 use inference_quant::{QuantMethod, ShardedVarBuilder};
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 
@@ -25,7 +28,7 @@ impl VitMlp {
             &None,
             vb.pp("w2"),
         )?;
-        if vb.pp("w1").contains_tensor("weight") {
+        if contains_tensor_or_uqff(&vb, "w1.weight") {
             let fused = inference_quant::linear_no_bias(
                 cfg.vision_dim,
                 2 * cfg.vision_inter_dim,
@@ -233,6 +236,38 @@ impl DeepseekV4VisionTower {
             downsample_ratio: cfg.vision_downsample_ratio,
             dtype,
         })
+    }
+
+    pub(super) fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        let uvb = UnVarBuilder::new();
+        let vision = uvb.pp("vision");
+        vision.pp("patch_embed").pp("proj").add(&self.patch_embed);
+        vision.pp("norm").add(&self.norm);
+        for (i, block) in self.blocks.iter().enumerate() {
+            let uvb = vision.pp("blocks").pp(i);
+            uvb.pp("norm1").add(&block.norm1);
+            uvb.pp("norm2").add(&block.norm2);
+            uvb.pp("attn").pp("wqkv").add(&block.attn.wqkv);
+            uvb.pp("attn").pp("wo").add(&block.attn.wo);
+            let mlp = uvb.pp("mlp");
+            mlp.pp("w2").add(&block.mlp.w2);
+            for (name, layer) in [
+                ("w1", &block.mlp.fused_w1),
+                ("w1_gate", &block.mlp.gate_proj),
+                ("w1_up", &block.mlp.up_proj),
+            ] {
+                if let Some(layer) = layer {
+                    mlp.pp(name).add(layer);
+                }
+            }
+        }
+        uvb.pp("aligner").pp("w1").add(&self.aligner_w1);
+        uvb.pp("aligner").pp("w2").add(&self.aligner_w2);
+        uvb.add_tensor("image_start", self.image_start.clone());
+        uvb.add_tensor("image_end", self.image_end.clone());
+        uvb.add_tensor("image_newline", self.image_newline.clone());
+        uvb.add_tensor("image_pad", self.image_pad.clone());
+        uvb.to_safetensors()
     }
 
     /// Encode patches `[n_vit_h * n_vit_w, 3 * p * p]` into aligner rows `[n_llm_h * n_llm_w, text_hidden]`.

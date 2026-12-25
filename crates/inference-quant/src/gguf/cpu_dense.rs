@@ -1,7 +1,9 @@
 //! A dense GGUF projection in a 32-value block type or a ternary one, dotted on the CPU straight from its blocks.
 
 use super::cpu_dot::{self, QK32};
-use super::cpu_experts::{Disjoint, for_each_parallel, quantize_rows, quantize_rows_32};
+use super::cpu_experts::{
+    Disjoint, for_each_parallel, quantize_rows, quantize_rows_32, resident_stays_exact,
+};
 use super::kernel::GgufType;
 use inference_tensor::quantized::k_quants::QK_K;
 
@@ -15,7 +17,7 @@ const ITEM_ROWS: usize = 64;
 
 /// Whether [`matmul`] runs a `ty` weight `cols` wide.
 pub(crate) fn supports(ty: GgufType, cols: usize) -> bool {
-    (cpu_dot::supports_32(ty) && cols.is_multiple_of(QK32))
+    (cpu_dot::supports_32(ty) && !resident_stays_exact(ty) && cols.is_multiple_of(QK32))
         || (is_ternary(ty) && cols.is_multiple_of(QK_K))
 }
 

@@ -868,20 +868,21 @@ async fn blockwise_fp8() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Qwen3-MoE's FP8 files, compressed-tensors' and ModelOpt's: their GGUFs keep the E4M3 bytes, with a scale per output
-/// row, per tensor and per expert.
+/// Qwen3-MoE's FP8 files, compressed-tensors' with a scale per output row and ModelOpt's with one per tensor, and their
+/// GGUFs, which keep the E4M3 bytes.
 #[tokio::test]
-async fn fp8_gguf() -> anyhow::Result<()> {
+async fn fp8_scaled_by_row_or_tensor() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     for name in ["qwen3_moe_fp8", "qwen3_moe_modelopt_fp8"] {
         let golden = golden(name)?;
+        let safetensors = checkpoint(name, None)?;
         let dir = tempfile::tempdir()?;
         std::fs::copy(
             Path::new(FIXTURES).join(name).join(GGUF),
             dir.path().join(GGUF),
         )?;
         for device in devices() {
-            // expert stacks keep their bytes only under 16-bit activations
+            // the experts' kernel reads 16-bit activations only
             let dtypes: &[(ModelDType, f32)] = match device {
                 Some(_) => &[
                     (ModelDType::F32, CUDA_TOL),
@@ -892,13 +893,17 @@ async fn fp8_gguf() -> anyhow::Result<()> {
             for &(dtype, tol) in dtypes {
                 for paged in [false, true] {
                     let on = device.unwrap_or("cpu");
-                    let label = format!("{name} on {on} in {dtype} paged={paged}");
-                    let builder =
-                        GgufModelBuilder::new(dir.path().to_string_lossy(), vec![GGUF.to_string()]);
-                    let model: anyhow::Result<Model> = load!(builder, device, paged, None, dtype);
-                    let worst = prompt_difference(&model?, &golden).await?;
-                    eprintln!("{label}: off by {worst:.3e}");
-                    anyhow::ensure!(worst < tol, "{label}: off by {worst:.3e}");
+                    let path = dir.path().to_string_lossy();
+                    let builder = GgufModelBuilder::new(path, vec![GGUF.to_string()]);
+                    let gguf: anyhow::Result<Model> = load!(builder, device, paged, None, dtype);
+                    let builder = TextModelBuilder::new(safetensors.path().to_string_lossy());
+                    let hf: anyhow::Result<Model> = load!(builder, device, paged, None, dtype);
+                    for (format, model) in [("gguf", gguf?), ("safetensors", hf?)] {
+                        let label = format!("{name} {format} on {on} in {dtype} paged={paged}");
+                        let worst = prompt_difference(&model, &golden).await?;
+                        eprintln!("{label}: off by {worst:.3e}");
+                        anyhow::ensure!(worst < tol, "{label}: off by {worst:.3e}");
+                    }
                 }
             }
         }
@@ -906,37 +911,59 @@ async fn fp8_gguf() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The UQFF an ISQ load of an FP8 GGUF writes answers as that load did.
+/// The UQFF an ISQ load of an FP8 checkpoint or GGUF writes answers as that load did.
 #[tokio::test]
-async fn fp8_gguf_reloads_from_uqff() -> anyhow::Result<()> {
+async fn fp8_scaled_by_row_or_tensor_reloads_from_uqff() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let name = "qwen3_moe_modelopt_fp8";
-    let prompt = golden(name)?.prompt;
-    let checkpoint = checkpoint(name, None)?;
-    let gguf = Path::new(FIXTURES).join(name);
-    for device in devices() {
-        let written = tempfile::tempdir()?;
-        let builder = || {
-            GgufModelBuilder::new(gguf.to_string_lossy(), vec![GGUF.to_string()])
-                .with_isq(IsqType::Q8_0)
-        };
-        let model: anyhow::Result<Model> = load!(builder(), device, true, None);
-        let scored = prompt_logits(&model?, &prompt).await?;
-        // on a GPU a load that writes does not serve
-        let builder = builder().write_uqff(written.path().join(UQFF_FILE));
-        let model: anyhow::Result<Model> = async { load!(builder, device, true, None) }.await;
-        anyhow::ensure!(model.is_ok() == device.is_none(), "{:?}", model.err());
-        for file in [&TOKENIZER_FILES[..], &["config.json"]].concat() {
-            std::fs::copy(checkpoint.path().join(file), written.path().join(file))?;
+    for (name, format) in [
+        ("qwen3_moe_modelopt_fp8", "gguf"),
+        ("qwen3_moe_modelopt_fp8", "safetensors"),
+        ("qwen3_moe_fp8", "safetensors"),
+    ] {
+        let prompt = golden(name)?.prompt;
+        let checkpoint = checkpoint(name, None)?;
+        let gguf = Path::new(FIXTURES).join(name);
+        for device in devices() {
+            let written = tempfile::tempdir()?;
+            let load = async |write: bool| -> anyhow::Result<Model> {
+                let uqff = written.path().join(UQFF_FILE);
+                if format == "gguf" {
+                    let path = gguf.to_string_lossy();
+                    let mut builder =
+                        GgufModelBuilder::new(path, vec![GGUF.to_string()]).with_isq(IsqType::Q8_0);
+                    if write {
+                        builder = builder.write_uqff(uqff);
+                    }
+                    return load!(builder, device, true, None);
+                }
+                let mut builder = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+                    .with_isq(IsqType::Q8_0);
+                if write {
+                    builder = builder.write_uqff(uqff);
+                }
+                load!(builder, device, true, None)
+            };
+            let scored = prompt_logits(&load(false).await?, &prompt).await?;
+            // on a GPU a GGUF load that writes does not serve
+            let writer = load(true).await;
+            let serves = device.is_none() || format != "gguf";
+            anyhow::ensure!(writer.is_ok() == serves, "{:?}", writer.err());
+            drop(writer);
+            for file in [&TOKENIZER_FILES[..], &["config.json"]].concat() {
+                let copy = written.path().join(file);
+                if !copy.exists() {
+                    std::fs::copy(checkpoint.path().join(file), copy)?;
+                }
+            }
+            let files = traces::uqff_files(written.path())?;
+            let builder = TextModelBuilder::new(written.path().to_string_lossy())
+                .from_uqff(files[..1].to_vec());
+            let model: anyhow::Result<Model> = load!(builder, device, true, None);
+            let worst = max_abs_diff(&scored, &prompt_logits(&model?, &prompt).await?);
+            let label = format!("{name} {format} on {}", device.unwrap_or("cpu"));
+            eprintln!("{label} from UQFF: off by {worst:.3e}");
+            anyhow::ensure!(worst < CPU_TOL, "{label}: off by {worst:.3e}");
         }
-        let files = traces::uqff_files(written.path())?;
-        let builder =
-            TextModelBuilder::new(written.path().to_string_lossy()).from_uqff(files[..1].to_vec());
-        let model: anyhow::Result<Model> = load!(builder, device, true, None);
-        let worst = max_abs_diff(&scored, &prompt_logits(&model?, &prompt).await?);
-        let on = device.unwrap_or("cpu");
-        eprintln!("{name} from UQFF on {on}: off by {worst:.3e}");
-        anyhow::ensure!(worst < CPU_TOL, "{name} on {on}: off by {worst:.3e}");
     }
     Ok(())
 }

@@ -57,3 +57,19 @@ llama.cpp and so is Transformers in F32: llama.cpp rounds the activations that m
 llama.cpp's helper prints one more row than the fixtures keep.
 
 **Implication**: the writer's layout is right.
+
+## Run 4 - 2026-12-24 17:20
+
+**Command**: `cargo nextest run -p inference --features cuda --test integration -E 'test(/published_tiny::fp8/)'`, which
+now loads the safetensors beside the GGUFs made from them.
+
+**Question**: does a safetensors mixture of experts with an FP8 scale per row (compressed-tensors) or per tensor
+(ModelOpt) load, and answer as its GGUF does?
+
+**Finding**: it was refused ("require blockwise weight scales"); it now builds the GGUF path's layer, and gives the
+numbers of Run 2's table to every digit, paged or not. Its UQFF then failed to reload ("missing FP8 weight scale at
+prefix model.embed_tokens"): under these configs the embedding table was read as a packed weight even where it is stored
+plain. It is now read plain unless it holds codes, and the reload is off by 0 on both devices. Each fix undone fails the
+test with the message above.
+
+**Implication**: the usual FP8 releases load from both file formats through one layer.

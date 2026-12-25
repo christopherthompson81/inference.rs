@@ -3,26 +3,34 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use inference::{Model, ModelDType, PagedAttentionMetaBuilder, TextModelBuilder};
+#[cfg(feature = "cuda")]
+use inference::PagedCacheType;
+use inference::{IsqType, Model, ModelDType, PagedAttentionMetaBuilder, TextModelBuilder};
 use inference_models_deepseek::deepseek_v4::{DeepseekV4, DeepseekV4Config};
+use inference_models_deepseek::loaders::DeepSeekV4Loader;
 use inference_nn::{
     device_map::DummyDeviceMapper,
-    model::NormalLoadingMetadata,
+    loaders::IsqModelLoader,
+    model::{IsqModel, NormalLoadingMetadata},
     paged_attention::AttentionImplementation,
     utils::varbuilder_utils::{DeviceForLoadTensor, from_mmaped_safetensors},
 };
 use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
+use regex::Regex;
 use safetensors::{Dtype, View};
 
 use crate::tiny_harness::{
-    ReferenceLogits, assert_matches_reference_logits, convert_hf_to_gguf, load_gguf_cpu,
-    load_hf_cpu, max_abs_diff, near_one as near_one_std, rand_tensor, run_transformers_reference,
-    transformers_golden,
+    ReferenceLogits, assert_decode_close, assert_matches_reference_logits, convert_hf_to_gguf,
+    greedy_decode, load_gguf_cpu, load_hf_cpu, max_abs_diff, near_one as near_one_std,
+    prompt_logprobs, rand_tensor, run_transformers_reference, total_drafts, transformers_golden,
 };
+
+#[path = "../support/traces.rs"]
+mod traces;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
 const TOKENIZER: &str = concat!(
@@ -78,8 +86,19 @@ const CUDA_TOL: f32 = 1e-1;
 #[cfg(feature = "vulkan")]
 const VULKAN_TOL: f32 = 1e-1;
 const DECODED_TOL: f32 = 1e-4;
+const UQFF_FILE: &str = "model.uqff";
+const UQFF_DRAFTS: usize = 2;
+// Q8_0 against the reference's own weights
+const Q8_0_TOL: f32 = 3e-1;
+// FP8 weights reload as f32, and Q8_0 kernels round the activations that differ in their last bits
+const Q8_0_DECODE_TOL: f32 = 1e-3;
+// 8-bit K/V moves the sparse attention's picks a little further than f32 K/V on CUDA does
+#[cfg(feature = "cuda")]
+const QUANTIZED_KV_TOL: f32 = 2e-1;
 #[cfg(feature = "cuda")]
 const DECODED_CUDA_TOL: f32 = 1e-3;
+#[cfg(feature = "cuda")]
+const CACHED_EXPERTS: usize = 2;
 #[cfg(feature = "vulkan")]
 const DECODED_VULKAN_TOL: f32 = 2e-2;
 
@@ -618,6 +637,36 @@ async fn published_layout_cuda_matches_transformers() -> anyhow::Result<()> {
     check_on_gpu("cuda:0", CUDA_TOL, DECODED_CUDA_TOL).await
 }
 
+/// FP4 experts in host memory: the CPU runs the ones the GPU does not cache.
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn offloaded_fp4_experts_match_transformers() -> anyhow::Result<()> {
+    if Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let tiny = build_tiny(ExpertDtype::Fp4, DENSE_TOPK)?;
+    let reference = reference(ExpertDtype::Fp4, DENSE_TOPK, tiny.published.path())?;
+    for (cache, tol) in [
+        (None, CUDA_TOL),
+        (Some(PagedCacheType::Unquantized), CUDA_TOL),
+        // what an offloaded model stores by default
+        (Some(PagedCacheType::Auto), QUANTIZED_KV_TOL),
+    ] {
+        let mut builder = TextModelBuilder::new(tiny.published.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_device("cuda:0")
+            .with_moe_expert_cache(CACHED_EXPERTS);
+        if let Some(cache) = cache {
+            let paged = PagedAttentionMetaBuilder::default().with_paged_cache_type(cache);
+            builder = builder.with_paged_attn(paged.build()?);
+        }
+        let model = builder.build().await?;
+        let label = format!("deepseek_v4 fp4 offloaded, K/V {cache:?}");
+        assert_matches_reference_logits(&label, &model, &prompt(), &reference, tol).await?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "vulkan")]
 #[tokio::test]
 async fn published_layout_vulkan_matches_transformers() -> anyhow::Result<()> {
@@ -679,6 +728,132 @@ fn load_model(dir: &Path) -> anyhow::Result<DeepseekV4> {
     )?)
 }
 
+/// Every tensor of the checkpoint goes into a UQFF, quantized or beside those that are, under its own name.
+#[test]
+fn uqff_leaves_no_tensor_out() -> anyhow::Result<()> {
+    let loader = DeepSeekV4Loader;
+    for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
+        let tiny = build_tiny(experts, SPARSE_TOPK)?;
+        let model = load_model(tiny.published.path())?;
+        let experts_only = model.residual_tensors_moe_experts_only();
+        for (quantized, residual) in [
+            (loader.isq_layer_regexes("")?, model.residual_tensors()),
+            (
+                loader.isq_layer_regexes_moqe("")?,
+                experts_only.expect("a mixture of experts"),
+            ),
+        ] {
+            assert_residual_is_the_rest(tiny.decoded.path(), &quantized, residual)?;
+        }
+    }
+    Ok(())
+}
+
+/// `residual` holds each of the checkpoint's tensors that `quantized` does not name, and no other.
+pub(crate) fn assert_residual_is_the_rest(
+    checkpoint: &Path,
+    quantized: &[Regex],
+    residual: Vec<(String, Tensor)>,
+) -> anyhow::Result<()> {
+    let mut residual = residual.into_iter().collect::<HashMap<_, _>>();
+    let stored =
+        inference_tensor::safetensors::load(checkpoint.join("model.safetensors"), &Device::Cpu)?;
+    for (name, tensor) in stored {
+        // V4-Flash-Base's second copies of the embeddings and the head
+        let copy = ["mtp.0.emb.tok_emb.weight", "mtp.0.head.weight"].contains(&name.as_str());
+        if copy || quantized.iter().any(|layer| layer.is_match(&name)) {
+            continue;
+        }
+        let kept = residual
+            .remove(&name)
+            .ok_or_else(|| anyhow::anyhow!("{name} is left out"))?;
+        anyhow::ensure!(kept.dims() == tensor.dims(), "{name}: {:?}", kept.shape());
+        let values = |t: &Tensor| t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+        anyhow::ensure!(values(&kept)? == values(&tensor)?, "{name} changed");
+    }
+    anyhow::ensure!(residual.is_empty(), "not stored: {:?}", residual.keys());
+    Ok(())
+}
+
+async fn uqff_reload_on(device: &str) -> anyhow::Result<()> {
+    f32_cpu_cache();
+    // a GPU build has no paged attention on the CPU, which MTP needs
+    let paged = device != "cpu"
+        || cfg!(not(any(
+            feature = "cuda",
+            feature = "metal",
+            feature = "vulkan"
+        )));
+    for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
+        let tiny = build_tiny(experts, DENSE_TOPK)?;
+        let reference = reference(experts, DENSE_TOPK, tiny.published.path())?;
+        for experts_only in [false, true] {
+            let written = tempfile::tempdir()?;
+            let load = async |dir: &Path, uqff: Option<PathBuf>| -> anyhow::Result<Model> {
+                let mut builder = TextModelBuilder::new(dir.to_string_lossy())
+                    .with_dtype(ModelDType::F32)
+                    .with_device(device);
+                builder = match uqff {
+                    Some(file) => builder.from_uqff(vec![file]),
+                    None => builder
+                        .with_isq(IsqType::Q8_0)
+                        .write_uqff(written.path().join(UQFF_FILE)),
+                };
+                if experts_only {
+                    builder = builder.with_mixture_qexperts_isq();
+                }
+                if paged {
+                    builder = builder
+                        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+                        .with_builtin_mtp(Some(UQFF_DRAFTS));
+                }
+                Ok(builder.build().await?)
+            };
+            let label = format!(
+                "deepseek_v4 {} UQFF {device} experts_only={experts_only}",
+                experts.name()
+            );
+            let model = load(tiny.published.path(), None).await?;
+            assert_matches_reference_logits(&label, &model, &prompt(), &reference, Q8_0_TOL)
+                .await?;
+            let logits = prompt_logprobs(&model, &prompt()).await?;
+            let answer = greedy_decode(&model, &prompt(), DECODE_STEPS).await?;
+            drop(model);
+
+            for entry in std::fs::read_dir(tiny.published.path())? {
+                let path = entry?.path();
+                let copy = written.path().join(path.file_name().expect("a file"));
+                if !copy.exists() && path.extension().is_none_or(|ext| ext != "safetensors") {
+                    std::fs::copy(&path, copy)?;
+                }
+            }
+            let file = traces::uqff_files(written.path())?[0].clone();
+            let model = load(written.path(), Some(file)).await?;
+            let diff = max_abs_diff(&logits, &prompt_logprobs(&model, &prompt()).await?);
+            eprintln!("{label}: reload off by {diff:.3e}");
+            anyhow::ensure!(diff < CPU_TOL, "{label}: reload off by {diff}");
+            let reloaded = greedy_decode(&model, &prompt(), DECODE_STEPS).await?;
+            assert_decode_close(&label, &answer, &reloaded, Q8_0_DECODE_TOL)?;
+            anyhow::ensure!(!paged || total_drafts(&model)? > 0, "{label}: no drafts");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn uqff_reloads_as_written() -> anyhow::Result<()> {
+    uqff_reload_on("cpu").await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn uqff_reloads_as_written_cuda() -> anyhow::Result<()> {
+    if Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    uqff_reload_on("cuda:0").await
+}
+
 /// The MTP layer has no reference in transformers, so its packed weights are held to the same values unpacked.
 #[test]
 fn published_mtp_layer_matches_its_decoded_weights() -> anyhow::Result<()> {
@@ -708,8 +883,6 @@ fn published_mtp_layer_matches_its_decoded_weights() -> anyhow::Result<()> {
 
 #[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 async fn drafts_change_nothing_on(device: &str, tol: f32) -> anyhow::Result<()> {
-    use crate::tiny_harness::{assert_decode_close, greedy_decode};
-
     for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
         let tiny = build_tiny(experts, DENSE_TOPK)?;
         let dir = tiny.published.path();

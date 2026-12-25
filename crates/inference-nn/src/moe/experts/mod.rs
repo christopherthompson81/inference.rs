@@ -886,7 +886,11 @@ impl MoEExperts {
         else {
             return Ok(None);
         };
-        let Some(kind) = stacks[0].ty.vulkan_block_kind() else {
+        let Some(kind) = stacks[0]
+            .ty
+            .vulkan_block_kind()
+            .filter(|&kind| kind != inference_tensor::vulkan::BlockKind::Mxfp4)
+        else {
             return Ok(None);
         };
         fn host(
@@ -934,7 +938,7 @@ impl MoEExperts {
         let [gate, up, down] = [&keys.gate, &keys.up, &keys.down].map(|key| {
             source.mapped_blocks(key).filter(|blocks| {
                 blocks.dims.len() == 3
-                    && inference_quant::cpu_experts::supports(blocks.ty, blocks.dims[2])
+                    && inference_quant::cpu_experts::supports_resident(blocks.ty, blocks.dims[2])
             })
         });
         Some(MappedCpuExperts {
@@ -1067,7 +1071,7 @@ impl MoEExperts {
         .map(|experts| Some(Box::new(experts)))
     }
 
-    // a checkpoint's NVFP4 or int4 experts as llama.cpp's blocks in pinned memory, NVFP4 with its second-level scales
+    // a checkpoint's FP4 or int4 experts as llama.cpp's blocks in pinned memory, NVFP4 with its second-level scales
     #[cfg(feature = "cuda")]
     fn load_offloaded_checkpoint(
         cfg: &MoEExpertsConfig,

@@ -84,8 +84,6 @@ pub fn vulkan_embedding_reads_f16(elements: usize) -> bool {
     elements * DType::F32.size_in_bytes() > VULKAN_F16_EMBEDDING_MIN_BYTES
 }
 
-const FP8_SCALES: [&str; 2] = ["weight_scale_inv", "weight_scale"];
-
 pub fn embedding(
     in_size: usize,
     out_size: usize,
@@ -94,8 +92,14 @@ pub fn embedding(
 ) -> Result<Arc<dyn QuantMethod>> {
     let on_host = vb.embeddings_on_host();
     // FP8 checkpoints convert linears alone, and list only those they left out
-    let plain = matches!(config, Some(QuantizedConfig::Fp8 { .. }))
-        && !FP8_SCALES.iter().any(|scale| vb.contains_tensor(scale));
+    let plain = matches!(
+        config,
+        Some(
+            QuantizedConfig::Fp8 { .. }
+                | QuantizedConfig::CompressedTensors { .. }
+                | QuantizedConfig::ModelOpt { .. }
+        )
+    ) && !inference_quant::has_fp8_codes(&vb);
     let config = if plain { &None } else { config };
     let layer: Arc<dyn QuantMethod> = if matches!(config, Some(QuantizedConfig::Exl3 { .. }))
         && vb.contains_tensor("signs")

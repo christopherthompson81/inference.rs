@@ -643,6 +643,36 @@ impl MXFP4Layer {
                 )),
             )?));
         }
+        let (blocks, scales) = Self::stacked_experts(in_dim, out_dim, names, builders)?;
+        Self::on_device(
+            blocks,
+            scales,
+            None,
+            &[builders.len(), out_dim, in_dim],
+            device,
+        )
+    }
+
+    /// The same experts as one stack of GGUF blocks on the host; None where the checkpoint holds plain weights.
+    pub(crate) fn expert_blocks(
+        in_dim: usize,
+        out_dim: usize,
+        names: Mxfp4TensorNames,
+        builders: &[ShardedVarBuilder],
+    ) -> Result<Option<Vec<u8>>> {
+        if !builders.iter().all(|vb| vb.contains_tensor(names.codes)) {
+            return Ok(None);
+        }
+        let (blocks, scales) = Self::stacked_experts(in_dim, out_dim, names, builders)?;
+        Self::gguf_blocks(&blocks, &scales).map(Some)
+    }
+
+    fn stacked_experts(
+        in_dim: usize,
+        out_dim: usize,
+        names: Mxfp4TensorNames,
+        builders: &[ShardedVarBuilder],
+    ) -> Result<(Tensor, Tensor)> {
         if !in_dim.is_multiple_of(MXFP4_BLOCK_SIZE) {
             inference_tensor::bail!(
                 "MXFP4 input dimension {in_dim} must be divisible by {MXFP4_BLOCK_SIZE}"
@@ -664,13 +694,7 @@ impl MXFP4Layer {
                 DType::U8,
             )?);
         }
-        Self::on_device(
-            Tensor::stack(&blocks, 0)?,
-            Tensor::stack(&scales, 0)?,
-            None,
-            &[builders.len(), out_dim, in_dim],
-            device,
-        )
+        Ok((Tensor::stack(&blocks, 0)?, Tensor::stack(&scales, 0)?))
     }
 
     /// Load GPT-OSS style MXFP4 experts (combined gate_up_proj format).

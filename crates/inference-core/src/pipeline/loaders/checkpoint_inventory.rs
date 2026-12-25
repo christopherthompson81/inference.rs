@@ -215,7 +215,8 @@ pub(crate) fn checkpoint_device_map_sizes(
             let int4 = name.ends_with(PACKED_CODES) && view.dtype() == SafeDtype::I32;
             host_experts |= int4
                 || NVFP4_EXPERT_GLOBALS.iter().any(|g| name.ends_with(g))
-                || (cuda && name.ends_with(HOST_EXPERT_TENSOR));
+                || (cuda
+                    && (name.ends_with(HOST_EXPERT_TENSOR) || view.dtype() == SafeDtype::F8_E8M0));
         }
         if let Some(layer_idx) = layer_index(&name) {
             let Some(layer_size) = layer_sizes_in_bytes.get_mut(layer_idx) else {
@@ -390,7 +391,7 @@ mod tests {
             assert_eq!(sizes.layer_experts, [1]);
             assert_eq!(sizes.layer_expert_bytes, [12]);
         }
-        // DeepSeek V4's MXFP4 experts have no host-memory path; their E8M0 scales stay a byte each
+        // DeepSeek V4's MXFP4 experts, whose E8M0 scales stay a byte each, offload on CUDA only
         let fp4 = [
             (
                 "model.layers.0.mlp.experts.0.w1.weight",
@@ -407,7 +408,9 @@ mod tests {
         ];
         let sizes = inventory(false, &fp4)?;
         assert_eq!(sizes.layer_sizes_in_bytes, [12]);
-        assert_eq!(sizes.layer_experts, [0]);
+        assert_eq!(sizes.layer_experts, [1]);
+        assert_eq!(sizes.layer_expert_bytes, [12]);
+        assert_eq!(inventory(true, &fp4)?.layer_experts, [0]);
         let dense = inventory(
             false,
             &[

@@ -9,7 +9,7 @@ use crate::{
     QuantizeOntoGuard, QuantizedActivation, QuantizedConfig, QuantizedSerde, Shard,
     ShardedVarBuilder, UnquantLinear,
     blockwise_fp8::{
-        BlockwiseFp8ModuleKind, blockwise_fp8_module_kind, blockwise_fp8_moe,
+        BlockwiseFp8ModuleKind, blockwise_fp8_module_kind, blockwise_fp8_moe, row_scaled_fp8_moe,
         scale_shard_from_weight_shard,
     },
     checkpoint_linear, distributed,
@@ -2090,8 +2090,8 @@ pub struct CheckpointExpertStack {
     pub scales: Option<Vec<f32>>,
 }
 
-/// A checkpoint's NVFP4 or packed int4 experts under `experts_vb` (`<expert>.<projection>`) as gate, up and down stacks
-/// of llama.cpp blocks, for a device to hold in host memory; None for other formats.
+/// A checkpoint's NVFP4, MXFP4 or packed int4 experts under `experts_vb` (`<expert>.<projection>`) as gate, up and down
+/// stacks of llama.cpp blocks, for a device to hold in host memory; None for other formats.
 pub fn checkpoint_expert_stacks(
     config: &QuantizedConfig,
     experts_vb: &ShardedVarBuilder,
@@ -2131,6 +2131,14 @@ pub fn checkpoint_expert_stacks(
                 crate::packed_int4::expert_blocks(in_dim, out_dim, &builders)?,
                 None,
             ),
+            Some(CheckpointLinearSpec::Mxfp4(names)) => {
+                let Some(bytes) =
+                    crate::mxfp4::MXFP4Layer::expert_blocks(in_dim, out_dim, names, &builders)?
+                else {
+                    return Ok(None);
+                };
+                (crate::GgufType::Mxfp4, bytes, None)
+            }
             _ => return Ok(None),
         };
         stacks.push(CheckpointExpertStack {
@@ -2177,7 +2185,9 @@ impl CheckpointExpertLoad<'_> {
         out_dim: usize,
         name: &str,
     ) -> Result<Arc<dyn QuantMethod>> {
-        use crate::fp8_config::{CheckpointLinearSpec, Fp8ActivationMode, Fp8WeightScaleLayout};
+        use crate::fp8_config::{
+            CheckpointLinearSpec, Fp8ActivationMode, Fp8Storage, Fp8WeightScaleLayout,
+        };
 
         let (builders, first) = self.resolve(name)?;
         let first = &first;
@@ -2220,21 +2230,6 @@ impl CheckpointExpertLoad<'_> {
                 Ok(Arc::new(crate::nvfp4::Nvfp4Layer::stack(layers)?))
             }
             Some(CheckpointLinearSpec::Fp8(spec)) => {
-                let Fp8WeightScaleLayout::Block(block_size) = spec.weight_scale else {
-                    inference_tensor::bail!(
-                        "Checkpoint FP8 experts at `{}.*.{name}` require blockwise weight scales",
-                        self.experts_vb.prefix()
-                    );
-                };
-                let activation_scheme = match spec.activation {
-                    Fp8ActivationMode::None => None,
-                    Fp8ActivationMode::DynamicBlock(_) => Some(crate::Fp8ActivationScheme::Dynamic),
-                    _ => inference_tensor::bail!(
-                        "Checkpoint FP8 experts at `{}.*.{name}` do not support {:?} activation quantization",
-                        self.experts_vb.prefix(),
-                        spec.activation
-                    ),
-                };
                 let mut weights = Vec::with_capacity(self.num_experts);
                 let mut scales = Vec::with_capacity(self.num_experts);
                 for vb in builders {
@@ -2259,12 +2254,38 @@ impl CheckpointExpertLoad<'_> {
                         [out_dim, in_dim],
                     )?);
                 }
+                let weights = Tensor::stack(&weights, 0)?;
+                let scales = Tensor::stack(&scales, 0)?;
+                let dtype = self.experts_vb.dtype();
+                let Fp8WeightScaleLayout::Block(block_size) = spec.weight_scale else {
+                    // as the linears of such a checkpoint, whatever its activation scheme
+                    let scales = scales.reshape((self.num_experts, (), 1))?;
+                    let layer = row_scaled_fp8_moe(weights, &scales, dtype)?;
+                    return match Fp8Storage::for_device(self.experts_vb.device(), in_dim) {
+                        Fp8Storage::Native => Ok(layer),
+                        Fp8Storage::Dequantized => Ok(Arc::new(UnquantLinear::new(
+                            QuantMethodConfig::Unquantized(Linear::new(
+                                layer.dequantize_w()?,
+                                None,
+                            )),
+                        )?)),
+                    };
+                };
+                let activation_scheme = match spec.activation {
+                    Fp8ActivationMode::None => None,
+                    Fp8ActivationMode::DynamicBlock(_) => Some(crate::Fp8ActivationScheme::Dynamic),
+                    _ => inference_tensor::bail!(
+                        "Checkpoint FP8 experts at `{}.*.{name}` do not support {:?} activation quantization",
+                        self.experts_vb.prefix(),
+                        spec.activation
+                    ),
+                };
                 blockwise_fp8_moe(
-                    Tensor::stack(&weights, 0)?,
-                    Tensor::stack(&scales, 0)?,
+                    weights,
+                    scales,
                     block_size.to_vec(),
                     activation_scheme,
-                    self.experts_vb.dtype(),
+                    dtype,
                 )
             }
             None => {

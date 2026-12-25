@@ -7,7 +7,7 @@ use inference_tensor::quantized::k_quants::{
 
 use super::iq_tables::{IQ2XXS_GRID, IQ3S_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
 use super::kernel::GgufType;
-use super::raw::{KVALUES_FP4, KVALUES_IQ4NL, NVFP4_SCALES, NVFP4_SUB_BLOCK};
+use super::raw::{KVALUES_FP4, KVALUES_IQ4NL, NVFP4_SCALES, NVFP4_SUB_BLOCK, e8m0_to_f32_half};
 
 #[path = "grid_dot.rs"]
 mod grid;
@@ -225,6 +225,8 @@ pub(crate) fn vec_dot(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
 /// Values per block of the 32-wide family (IQ4_NL, Q8_0), whose rows need not fill a Q8_K super-block.
 pub(crate) const QK32: usize = 32;
 const IQ4_NL_BYTES: usize = 18;
+// an E8M0 scale, then the nibbles as IQ4_NL packs them
+const MXFP4_BYTES: usize = 17;
 const Q4_0_BYTES: usize = 18;
 // an f16 scale, the 32 values' fifth bits, their low nibbles
 const Q5_0_BYTES: usize = 22;
@@ -259,6 +261,7 @@ pub(crate) fn supports_32(ty: GgufType) -> bool {
             | GgufType::Q4_1
             | GgufType::Q5_1
             | GgufType::Nvfp4
+            | GgufType::Mxfp4
             | GgufType::Q1_0
             | GgufType::Q2_0
     )
@@ -300,6 +303,7 @@ pub(crate) fn vec_dot_32_x4(ty: GgufType, row: &[u8], ys: [&[Q8Block32]; 4]) -> 
             GgufType::Q5_0 => return unsafe { avx2::q5_0_32_x4(row, ys) },
             GgufType::Q8_0 => return unsafe { avx2::q8_0_32_x4(row, ys) },
             GgufType::Nvfp4 => return unsafe { avx2::nvfp4_32_x4(row, ys) },
+            GgufType::Mxfp4 => return unsafe { avx2::mxfp4_32(row, ys) },
             GgufType::Q1_0 => return unsafe { avx2::lowbit_32::<1, 4>(row, ys) },
             GgufType::Q2_0 => return unsafe { avx2::lowbit_32::<2, 4>(row, ys) },
             _ => {}
@@ -340,6 +344,7 @@ pub(crate) fn vec_dot_32(ty: GgufType, row: &[u8], ys: &[Q8Block32]) -> f32 {
             GgufType::Q5_0 => return unsafe { avx2::q5_0_32(row, ys) },
             GgufType::Q8_0 => return unsafe { avx2::q8_0_32(row, ys) },
             GgufType::Nvfp4 => return unsafe { avx2::nvfp4_32(row, ys) },
+            GgufType::Mxfp4 => return unsafe { avx2::mxfp4_32(row, [ys]) }[0],
             GgufType::Q1_0 => return unsafe { avx2::lowbit_32::<1, 1>(row, [ys]) }[0],
             GgufType::Q2_0 => return unsafe { avx2::lowbit_32::<2, 1>(row, [ys]) }[0],
             _ => {}
@@ -356,6 +361,24 @@ fn vec_dot_32_generic(ty: GgufType, row: &[u8], ys: &[Q8Block32]) -> f32 {
             .iter()
             .zip(ys.as_chunks::<2>().0)
             .map(|(block, ys)| nvfp4_block_generic(block, ys))
+            .sum(),
+        GgufType::Mxfp4 => row
+            .as_chunks::<MXFP4_BYTES>()
+            .0
+            .iter()
+            .zip(ys)
+            .map(|(block, y)| {
+                let (low, high) = y.qs.split_at(QK32 / 2);
+                let sum = block[1..]
+                    .iter()
+                    .zip(low.iter().zip(high))
+                    .map(|(q, (&lo, &hi))| {
+                        i32::from(KVALUES_FP4[usize::from(q & 0x0F)]) * i32::from(lo)
+                            + i32::from(KVALUES_FP4[usize::from(q >> 4)]) * i32::from(hi)
+                    })
+                    .sum::<i32>();
+                e8m0_to_f32_half(block[0]) * y.d * sum as f32
+            })
             .sum(),
         GgufType::Q1_0 => lowbit_generic::<1>(row, ys),
         GgufType::Q2_0 => lowbit_generic::<2>(row, ys),
@@ -885,10 +908,11 @@ mod avx2 {
         BLOCK32_QS, IQ2_XXS_BYTES, IQ2_XXS_SCALE, IQ2_XXS_SIGNS, IQ2XXS_GRID, IQ3_S_BYTES,
         IQ3_S_QH, IQ3_S_QS, IQ3_S_SCALES, IQ3_S_SIGNS, IQ3S_GRID, IQ4_KS_BYTES, IQ4_KSS_BYTES,
         IQ4_KSS_ROW_SCALE, IQ4_KSS_SHIFT, IQ4_NL_BYTES, IQ4_XS_BYTES, IQ4_XS_QS, KVALUES_FP4,
-        KVALUES_IQ4NL, LOWBIT_BYTES, NVFP4_BYTES, NVFP4_SCALES, NVFP4_SUB_BLOCK, PREFETCH_AHEAD,
-        Q4_0_BYTES, Q4_0_OFFSET, Q5_0_BYTES, Q5_0_OFFSET, Q5_0_QH, Q5_0_QS, Q8_0_BYTES, Q8Block32,
-        TQ1_0_BYTES, TQ1_0_D, TQ1_0_QH, TQ1_0_QS16, TQ2_0_BYTES, TQ2_0_D, TRIT_ONE, TRIT_TWO,
-        TileRow, UE4M3_HALF, f16_at, iq2_xxs_words, iq4_xs_sub_scale, row_scale,
+        KVALUES_IQ4NL, LOWBIT_BYTES, MXFP4_BYTES, NVFP4_BYTES, NVFP4_SCALES, NVFP4_SUB_BLOCK,
+        PREFETCH_AHEAD, Q4_0_BYTES, Q4_0_OFFSET, Q5_0_BYTES, Q5_0_OFFSET, Q5_0_QH, Q5_0_QS,
+        Q8_0_BYTES, Q8Block32, TQ1_0_BYTES, TQ1_0_D, TQ1_0_QH, TQ1_0_QS16, TQ2_0_BYTES, TQ2_0_D,
+        TRIT_ONE, TRIT_TWO, TileRow, UE4M3_HALF, e8m0_to_f32_half, f16_at, iq2_xxs_words,
+        iq4_xs_sub_scale, row_scale,
     };
 
     // byte b of each 32-bit sign word spread over lanes 8b..8b+8, then each lane's bit
@@ -1271,6 +1295,35 @@ mod avx2 {
                     let scales = [block[2 * h], block[2 * h + 1]];
                     acc[t] = nvfp4_half(w[h], &ys[t][2 * b + h], scales, acc[t]);
                 }
+            }
+        }
+        acc.map(|a| hsum(a))
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn mxfp4_32<const T: usize>(row: &[u8], ys: [&[Q8Block32]; T]) -> [f32; T] {
+        // SAFETY: the codebook holds 16 bytes
+        let values = unsafe { _mm_loadu_si128(KVALUES_FP4.as_ptr().cast()) };
+        let m4 = _mm_set1_epi8(0x0f);
+        let mut acc = [_mm256_setzero_ps(); T];
+        for (b, block) in row.as_chunks::<MXFP4_BYTES>().0.iter().enumerate() {
+            prefetch_ahead(block, 1);
+            // SAFETY: a block holds 16 nibble bytes past its scale
+            let bits = unsafe { _mm_loadu_si128(block[1..].as_ptr().cast()) };
+            let lo = _mm_shuffle_epi8(values, _mm_and_si128(bits, m4));
+            let hi = _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4));
+            let w = _mm256_set_m128i(hi, lo);
+            let scale = e8m0_to_f32_half(block[0]);
+            for t in 0..T {
+                let y = &ys[t][b];
+                // |w| <= 12 against |y| <= 127: a pair sum stays within i16
+                let p16 = _mm256_maddubs_epi16(
+                    _mm256_sign_epi8(w, w),
+                    _mm256_sign_epi8(load_q8(&y.qs), w),
+                );
+                let sum = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+                let d = _mm256_set1_ps(scale * y.d);
+                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), d, acc[t]);
             }
         }
         acc.map(|a| hsum(a))
@@ -2549,6 +2602,44 @@ mod tests {
                 "seed {seed}: {got} vs {expected}"
             );
             let quad = vec_dot_32_x4(GgufType::Nvfp4, &row, [&ys[..]; 4]);
+            assert!(
+                quad.iter().all(|q| q.to_bits() == got.to_bits()),
+                "seed {seed}: {quad:?} vs {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn mxfp4_dots_match_dequantized_rows() {
+        let xs = (0..BLOCKS * QK32)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 13.0)
+            .collect::<Vec<_>>();
+        let mut ys = vec![Q8Block32::ZERO; BLOCKS];
+        Q8Block32::quantize(&xs, &mut ys);
+        let values = ys
+            .iter()
+            .flat_map(|y| y.qs.iter().map(move |&q| y.d * f32::from(q)))
+            .collect::<Vec<_>>();
+        assert!(supports_32(GgufType::Mxfp4));
+        for seed in 0..8 {
+            let mut row = bytes(BLOCKS * MXFP4_BYTES, seed);
+            for (i, block) in row.as_chunks_mut::<MXFP4_BYTES>().0.iter_mut().enumerate() {
+                block[0] = 118 + (i % 9) as u8;
+            }
+            let weights =
+                super::super::raw::dequantize_rows(GgufType::Mxfp4, BLOCKS * QK32, &row).unwrap();
+            let products = weights.iter().zip(&values).map(|(w, x)| w * x);
+            let expected: f32 = products.clone().sum();
+            let tolerance = 1e-4 * products.map(f32::abs).sum::<f32>();
+            let generic = vec_dot_32_generic(GgufType::Mxfp4, &row, &ys);
+            let got = vec_dot_32(GgufType::Mxfp4, &row, &ys);
+            for (name, dot) in [("generic", generic), ("dispatched", got)] {
+                assert!(
+                    (dot - expected).abs() <= tolerance,
+                    "seed {seed} {name}: {dot} vs {expected}"
+                );
+            }
+            let quad = vec_dot_32_x4(GgufType::Mxfp4, &row, [&ys[..]; 4]);
             assert!(
                 quad.iter().all(|q| q.to_bits() == got.to_bits()),
                 "seed {seed}: {quad:?} vs {got}"
