@@ -48,6 +48,8 @@ use inference_nn::media_inputs::{
 #[path = "../support/traces.rs"]
 mod traces;
 
+const COUNT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+const COUNT_POLLS: usize = 500;
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/small_vlm_tiny");
 const GOLDEN: &str = "golden.json";
 // what a checkpoint without a processor config reads as
@@ -850,7 +852,15 @@ async fn ling3_vl_drafts_after_images() -> anyhow::Result<()> {
         for (i, chat) in golden.chats.iter().enumerate() {
             let (before, _) = counts()?;
             let (worst, _) = difference(&model, &golden, chat).await?;
-            let (made, taken) = counts()?;
+            // an answer leaves before its last step is counted
+            let (mut made, mut taken) = counts()?;
+            for _ in 0..COUNT_POLLS {
+                if made > before {
+                    break;
+                }
+                tokio::time::sleep(COUNT_POLL).await;
+                (made, taken) = counts()?;
+            }
             eprintln!("{label} chat {i}: off by {worst}, {taken} of {made} drafts taken so far");
             anyhow::ensure!(worst < tol, "{label} chat {i}: {worst}");
             anyhow::ensure!(
