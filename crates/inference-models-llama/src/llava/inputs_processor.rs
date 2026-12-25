@@ -450,12 +450,12 @@ impl MultimodalInputsProcessor for LLaVAInputProcessor {
                 continue;
             }
             if seq.multimodal().has_changed_prompt {
-                let query = seq
-                    .active_prompt_query_range()
-                    .unwrap_or(0..seq.get_toks().len());
-                let local_query = seq
-                    .active_prompt_local_query_range()
-                    .unwrap_or(0..seq.get_toks().len());
+                // a paged prefix hit leaves the whole prompt here, without a view of what is left of it
+                let len = seq.get_toks().len();
+                let uncached = seq.prefix_cache_len().min(len)..len;
+                let query = seq.active_prompt_query_range();
+                let query = query.unwrap_or(uncached.clone());
+                let local_query = seq.active_prompt_local_query_range().unwrap_or(uncached);
                 toks.push(restore_llava_image_markers(
                     seq.get_toks(),
                     seq.mm_features(),

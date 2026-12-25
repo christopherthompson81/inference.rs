@@ -302,6 +302,11 @@ impl Glm5NextVlInputsProcessor {
 }
 
 impl MultimodalInputsProcessor for Glm5NextVlInputsProcessor {
+    // the clips are read off the prompt before its placeholders are expanded, so they cannot be read again after a hit
+    fn retain_prefix_cached_images(&self) -> bool {
+        true
+    }
+
     fn prepare_for_paged_prompt_planning(
         &self,
         tokenizer: Option<Arc<Tokenizer>>,

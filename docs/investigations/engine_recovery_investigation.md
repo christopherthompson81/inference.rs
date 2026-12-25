@@ -100,3 +100,23 @@ Command: the ten tests on CUDA again, then with nothing released at a restart; b
 
 Finding: 10 of 10 pass. Without the release the 5 with recurrent state fail, as on the CPU. Gemma 4's prefix hits (128 and 96
 tokens) answer as without one, in F32 and BF16, so the NaN of Run 5 is the CPU's alone.
+
+## Run 10 - 2026-12-25 07:50
+
+Command: `image_sizes_tiny::a_kept_prefix_changes_no_built_models_answer` and the same for the fixtures: six chat requests
+whose prompts share a prefix ahead of, behind and through their pictures, with a prefix cache and without, on the CPU with
+paged attention and without; 53 tiny checkpoints that read pictures.
+
+Question: which models fail when a prompt with a new picture hits the prefix cache?
+
+Finding: MiniMax M3 VL without paged attention (it counts the placeholders of the expanded prompt again), and LLaVA 1.5 and
+LLaVA-NeXT with paged attention (a hit behind one of two pictures: "2 image placeholders but 1 images"). GLM-5.3-Flash reads
+its clips off the prompt as MiniMax does, but its short prompts never hit here. The others answer as without a cache.
+
+With replies of one token more prompts hit, and other faults show, all of them with plain text too:
+
+- EXAONE 4.5, Muse Spark and dots3-note without paged attention: the second turn of a chat fails with `argmax received
+  invalid logits`.
+- Inkling 2: the second turn answers with other tokens than without a cache (-3.08 for the first against -3.14, another id).
+
+Implies: the first two are fixed with the pictures; those two faults are of the prefix cache itself and stay open.

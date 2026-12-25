@@ -4,10 +4,11 @@
 use std::path::Path;
 use std::time::Duration;
 
+use image::DynamicImage;
 use inference::error::Error;
 use inference::{
-    ApiErrorKind, EmbeddingModelBuilder, EmbeddingPart, Model, ModelDType, MultimodalModelBuilder,
-    VideoInput,
+    ApiErrorKind, EmbeddingModelBuilder, EmbeddingPart, Model, ModelDType, MultimodalMessages,
+    MultimodalModelBuilder, PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole, VideoInput,
 };
 use tokio::task::JoinSet;
 
@@ -28,6 +29,8 @@ mod muse_glimmer;
 mod paddleocr_vl;
 #[path = "../support/qwen_vl_tiny.rs"]
 mod qwen_vl;
+#[path = "../support/traces.rs"]
+mod traces;
 
 type Size = (u32, u32);
 type Build = fn() -> anyhow::Result<tempfile::TempDir>;
@@ -45,6 +48,23 @@ const PATIENCE: Duration = Duration::from_secs(120);
 // what the thin pictures' tokens fit in
 const CONTEXT: usize = 4096;
 const AT_ONCE: usize = 4;
+const KEPT_PREFIXES: usize = 16;
+// the others' windows or recurrent state keep these short prompts out of the cache in one of the two modes
+const KEEPING: [&str; 8] = [
+    "minimax_m3_vl",
+    "llava15",
+    "llava_next",
+    "glm4v",
+    "kimi_vl",
+    "qwen2_vl",
+    "internvl",
+    "step3_vl",
+];
+const SHORT_REPLY: usize = 3;
+// longer than the blocks a prefix is kept in
+const LONG_PROMPT: &str =
+    "Describe what the picture shows from left to right, then from top to bottom.";
+const KEPT_TOLERANCE: f32 = 1e-3;
 
 const VIDEO_MODELS: [&str; 19] = [
     "qwen2_vl",
@@ -136,16 +156,20 @@ fn lengthen(config: &mut serde_json::Value) {
     }
 }
 
-// a prefix kept from one picture's prompt would change how the next is prepared
-async fn load(dir: &Path) -> anyhow::Result<Model> {
+async fn load(dir: &Path, kept_prefixes: Option<usize>, paged_attn: bool) -> anyhow::Result<Model> {
     let path = dir.join("config.json");
     let mut config = serde_json::from_slice(&std::fs::read(&path)?)?;
     lengthen(&mut config);
     std::fs::write(path, config.to_string())?;
     let builder = MultimodalModelBuilder::new(dir.to_string_lossy())
         .with_dtype(ModelDType::F32)
-        .with_prefix_cache_n(None)
+        .with_prefix_cache_n(kept_prefixes)
         .with_force_cpu();
+    let builder = if paged_attn {
+        builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+    } else {
+        builder
+    };
     Ok(builder.build().await?)
 }
 
@@ -175,7 +199,8 @@ async fn fault(model: &Model, size: Size, video: bool, refused: bool) -> Option<
 
 async fn faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
     let mut faults = Vec::new();
-    let model = load(dir.path()).await?;
+    // a prefix kept from one picture's prompt would change how the next is prepared
+    let model = load(dir.path(), None, false).await?;
     let long = if MANY_TOKENS.contains(&name.as_str()) {
         &SHORTER[..]
     } else {
@@ -196,9 +221,69 @@ async fn faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<Stri
     Ok(faults)
 }
 
-async fn assert_faultless(
+fn asking(turns: &[Vec<&DynamicImage>]) -> RequestBuilder {
+    let mut messages = MultimodalMessages::new();
+    for (turn, pictures) in turns.iter().enumerate() {
+        if turn > 0 {
+            messages = messages.add_message(TextMessageRole::Assistant, "A picture.");
+        }
+        let pictures = pictures.iter().copied().cloned().collect();
+        messages = messages.add_image_message(TextMessageRole::User, LONG_PROMPT, pictures);
+    }
+    RequestBuilder::from(messages)
+}
+
+// Prompts that share a prefix ahead of new pictures, behind the first of them, and all through: with prefixes kept they
+// are answered as without.
+async fn prefix_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
+    let first = picture(PLAIN);
+    let (second, third) = (first.rotate180(), first.fliph());
+    let asked = [
+        ("one", vec![vec![&first]]),
+        ("another", vec![vec![&second]]),
+        ("a second turn", vec![vec![&first], vec![&second]]),
+        ("two", vec![vec![&first, &second]]),
+        ("one kept, one new", vec![vec![&first, &third]]),
+        ("both kept", vec![vec![&first, &third]]),
+    ];
+    let mut faults = Vec::new();
+    for paged_attn in [false, true] {
+        let plain = load(dir.path(), None, paged_attn).await?;
+        let keeping = load(dir.path(), Some(KEPT_PREFIXES), paged_attn).await?;
+        let mut kept = 0;
+        for (what, turns) in &asked {
+            let reply = traces::greedy(&plain, asking(turns), SHORT_REPLY).await;
+            // some templates take one picture, or one turn with pictures
+            let Ok((expected, _)) = reply else {
+                continue;
+            };
+            let place = format!("{name} {what}, paged {paged_attn}");
+            match traces::greedy(&keeping, asking(turns), SHORT_REPLY).await {
+                Ok((reply, cached)) => {
+                    kept += cached;
+                    if !traces::close(&reply, &expected, KEPT_TOLERANCE) {
+                        faults.push(format!(
+                            "{place}, {cached} kept: {reply:?}, without: {expected:?}"
+                        ));
+                    }
+                }
+                Err(e) => faults.push(format!("{place}: {e:#}")),
+            }
+        }
+        if kept == 0 && KEEPING.contains(&name.as_str()) {
+            faults.push(format!("{name}, paged {paged_attn}: no prefix kept"));
+        }
+    }
+    Ok(faults)
+}
+
+async fn assert_faultless<F>(
     checkpoints: Vec<(String, anyhow::Result<tempfile::TempDir>)>,
-) -> anyhow::Result<()> {
+    faults: fn(String, tempfile::TempDir) -> F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<Vec<String>>> + Send + 'static,
+{
     let mut found = Vec::new();
     let mut running = JoinSet::new();
     for (name, dir) in checkpoints {
@@ -214,26 +299,41 @@ async fn assert_faultless(
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn built_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
+fn built_checkpoints() -> Vec<(String, anyhow::Result<tempfile::TempDir>)> {
     let checkpoints = built().into_iter();
-    assert_faultless(
-        checkpoints
-            .map(|(name, build)| (name.to_string(), build()))
-            .collect(),
-    )
-    .await
+    checkpoints
+        .map(|(name, build)| (name.to_string(), build()))
+        .collect()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn fixture_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
+fn fixture_checkpoints() -> anyhow::Result<Vec<(String, anyhow::Result<tempfile::TempDir>)>> {
     let mut checkpoints = Vec::new();
     for entry in std::fs::read_dir(FIXTURES)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         checkpoints.push((name, copied(&entry.path(), false)));
     }
-    assert_faultless(checkpoints).await
+    Ok(checkpoints)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn built_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
+    assert_faultless(built_checkpoints(), faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fixture_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
+    assert_faultless(fixture_checkpoints()?, faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_prefix_changes_no_built_models_answer() -> anyhow::Result<()> {
+    assert_faultless(built_checkpoints(), prefix_faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_prefix_changes_no_fixture_models_answer() -> anyhow::Result<()> {
+    assert_faultless(fixture_checkpoints()?, prefix_faults).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
