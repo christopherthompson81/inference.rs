@@ -190,6 +190,10 @@ impl crate::model::BlockDiffusionMixin for Qwen3AsrModel {}
 impl AnyMoeBaseModelMixin for Qwen3AsrModel {}
 
 impl MultimodalModel for Qwen3AsrModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        crate::model::NormalModel::layer_stream(&self.text)
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

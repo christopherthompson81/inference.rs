@@ -130,6 +130,10 @@ impl crate::model::BlockDiffusionMixin for VoxtralChatModel {}
 impl AnyMoeBaseModelMixin for VoxtralChatModel {}
 
 impl MultimodalModel for VoxtralChatModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

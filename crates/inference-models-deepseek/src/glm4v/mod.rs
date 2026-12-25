@@ -339,6 +339,10 @@ impl crate::speculative::SpeculativeTargetMixin for Glm4vModel {}
 impl crate::model::BlockDiffusionMixin for Glm4vModel {}
 
 impl MultimodalModel for Glm4vModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,
@@ -466,6 +470,10 @@ impl crate::speculative::SpeculativeTargetMixin for Glm4vMoeModel {}
 impl crate::model::BlockDiffusionMixin for Glm4vMoeModel {}
 
 impl MultimodalModel for Glm4vMoeModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

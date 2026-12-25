@@ -49,6 +49,7 @@ mod output_gate;
 pub mod qwen3_vl;
 mod rope_parameters;
 mod stream;
+pub use stream::{BuildLayer, TextPlanes};
 mod value_experts;
 
 pub use crate::ops::ExpertGroups;
@@ -956,7 +957,7 @@ fn cache_types(layer_windows: &[Option<usize>], max_seq_len: usize) -> Vec<Norma
 }
 
 /// The attention half of a decoder layer.
-pub trait LayerAttention: Send + Sync {
+pub trait LayerAttention: Send + Sync + 'static {
     const CUDA_DECODE_GRAPHS: bool = false;
 
     /// Without a `kv_cache` the layer attends over this call's tokens only; `flash` overrides the ctx's flash params.
@@ -990,6 +991,11 @@ pub trait LayerAttention: Send + Sync {
         None
     }
 
+    /// Whether the layer attends only over a K/V cache.
+    fn needs_cache(&self) -> bool {
+        false
+    }
+
     /// The tensors ISQ leaves alone, under `self_attn`.
     fn add_residual(&self, uvb: &UnVarBuilder);
 
@@ -998,7 +1004,7 @@ pub trait LayerAttention: Send + Sync {
 }
 
 /// The feed-forward half of a decoder layer.
-pub trait LayerFfn: Send + Sync {
+pub trait LayerFfn: Send + Sync + 'static {
     /// Whether AnyMoE can wrap this feed-forward in experts.
     const AMOE: bool = false;
 
@@ -1814,6 +1820,9 @@ impl LayerAttention for AttentionBlock {
     fn rope_tables(&self, planes: &Tensor, dtype: DType) -> Option<Result<(Tensor, Tensor)>> {
         self.rotary_emb.as_deref()?.mrope_cos_sin(planes, dtype)
     }
+    fn needs_cache(&self) -> bool {
+        self.alibi.is_some()
+    }
     fn add_residual(&self, uvb: &UnVarBuilder) {
         self.qk_norm_residual(uvb);
         if let (Some(name), Some(sinks)) = (self.sinks_name, &self.sdpa_params.sinks) {
@@ -2329,15 +2338,15 @@ pub struct DecoderStack<A = AttentionBlock, F = Ffn> {
     has_full_layers: bool,
     pub device: Device,
     pub mapper: Box<dyn DeviceMapper + Send + Sync>,
-    // a standard stack rebuilds any one of its layers on a device of a converter's choosing
-    rebuild: Option<stream::LayerRebuild>,
+    // rebuilds any of the layers on a device of a converter's choosing
+    rebuild: Option<stream::LayerRebuild<A, F>>,
     control_vectors: crate::control_vectors::ControlVectorSlot,
     hidden_size: usize,
     layer_devices: Vec<Device>,
 }
 
-// one layer from its weights under `vb`: the builder's halves and the norms around them
-fn build_layer<B: LayerBuilder>(
+/// One layer from its weights under `vb`: the builder's halves and the norms around them.
+pub fn build_layer<B: LayerBuilder>(
     builder: &B,
     shape: &StackShape<'_>,
     load: &LayerLoad<'_>,
@@ -2426,20 +2435,28 @@ impl DecoderStack {
         }
         let dtype = vb_m.dtype();
         let vb_rope = vb_m.clone();
-        let rebuild = stream::LayerRebuild {
-            spec: spec.clone(),
-            vb_m: vb_m.clone(),
-            is_gptx,
-            attention: *attention_mechanism,
-            dtype,
+        let rebuild = {
+            let (spec, vb_rope) = (spec.clone(), vb_m.clone());
+            Box::new(move |load: &LayerLoad<'_>, vb: ShardedVarBuilder| {
+                let rope = |kind| -> Result<_> {
+                    let rope = spec.rope(kind, &vb_rope, load.device, is_gptx, dtype)?;
+                    Ok(HashMap::from([(load.device.location(), Arc::new(rope))]))
+                };
+                let builder = StandardLayers {
+                    spec: &spec,
+                    ropes: rope(&spec.rope)?,
+                    local_ropes: spec.local_rope.as_ref().map(rope).transpose()?,
+                };
+                build_layer(&builder, &spec.shape(), load, vb)
+            })
         };
-        let mut stack = Self::new_with_layers(
+        Self::new_rebuilding(
             spec.shape(),
             vb_m,
             tied_lm_head,
             normal_loading_metadata,
             attention_mechanism,
-            !STREAM_LAYERS.get(),
+            rebuild,
             |mapper, real_device| {
                 let ropes_of = |kind: &RopeKind| {
                     crate::device_map::per_layer_device(
@@ -2458,9 +2475,7 @@ impl DecoderStack {
                     local_ropes: spec.local_rope.as_ref().map(ropes_of).transpose()?,
                 })
             },
-        )?;
-        stack.rebuild = Some(rebuild);
-        Ok(stack)
+        )
     }
 }
 
@@ -2483,6 +2498,54 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             true,
             make,
         )
+    }
+
+    /// As [`Self::new_with`], for a stack whose layers `build` also builds one at a time: none are loaded while
+    /// [`stream_layers`] is on.
+    pub fn new_rebuilding<B: LayerBuilder<Attention = A, Ffn = F>>(
+        shape: StackShape<'_>,
+        vb_m: ShardedVarBuilder,
+        tied_lm_head: Option<ShardedVarBuilder>,
+        normal_loading_metadata: NormalLoadingMetadata,
+        attention_mechanism: &AttentionImplementation,
+        build: stream::BuildLayer<A, F>,
+        make: impl FnOnce(&dyn DeviceMapper, &Device) -> Result<B>,
+    ) -> Result<Self> {
+        // the passes over a loop each read the layers the last one left
+        let rebuilds = shape.loops.count == 1;
+        let rebuild = stream::LayerRebuild {
+            build,
+            units: (0..shape.layer_windows.len())
+                .map(|layer| layer..layer + 1)
+                .collect(),
+            vb_m: vb_m.clone(),
+            attention: *attention_mechanism,
+            names: shape.module_names,
+            quantization_config: shape.quantization_config.clone(),
+            vocab_size: shape.vocab_size,
+            embed_dim: shape.embed_dim.unwrap_or(shape.hidden_size),
+            hidden_size: shape.hidden_size,
+            head: None,
+            planes: Default::default(),
+        };
+        let mut stack = Self::new_with_layers(
+            shape,
+            vb_m,
+            tied_lm_head,
+            normal_loading_metadata,
+            attention_mechanism,
+            !(rebuilds && STREAM_LAYERS.get()),
+            make,
+        )?;
+        stack.rebuild = rebuilds.then_some(rebuild);
+        Ok(stack)
+    }
+
+    /// Builds and runs the layers of each of `units` together when they are built one at a time.
+    pub fn stream_together(&mut self, units: Vec<std::ops::Range<usize>>) {
+        if let Some(rebuild) = &mut self.rebuild {
+            rebuild.units = units;
+        }
     }
 
     fn new_with_layers<B: LayerBuilder<Attention = A, Ffn = F>>(
@@ -2598,11 +2661,6 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                     .clone()
             })
             .collect();
-        if shape.loops.count > 1 && !with_layers {
-            inference_tensor::bail!(
-                "a stack that loops over its layers cannot be converted a layer at a time"
-            );
-        }
         // the K/V of the passes after the first is on the non-mapped device
         if shape.loops.count > 1
             && layer_devices
@@ -2650,7 +2708,11 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
     }
 
     pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let xs = self.embed_tokens.embedding_forward(input_ids, self.dtype)?;
+        self.embed_with(&*self.embed_tokens, input_ids)
+    }
+
+    fn embed_with(&self, table: &dyn QuantMethod, input_ids: &Tensor) -> Result<Tensor> {
+        let xs = table.embedding_forward(input_ids, self.dtype)?;
         let xs = match self.embed_scale {
             Some(scale) => (xs * scale)?,
             None => xs,
@@ -2779,14 +2841,7 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                 "this decoder stack was loaded to stream its layers, and holds none to run"
             );
         }
-        if let Some(streams) = &self.streams {
-            let (batch, tokens, hidden) = xs.dims3()?;
-            xs = xs
-                .to_dtype(DType::F32)?
-                .unsqueeze(2)?
-                .broadcast_as((batch, tokens, streams.spec.count, hidden))?
-                .contiguous()?;
-        }
+        xs = self.spread(xs)?;
         let passes = (0..self.loops.count).flat_map(|_| self.layers.iter().enumerate());
         for (kv_layer, (i, layer)) in passes.enumerate() {
             if i == 0 && kv_layer > 0 && self.loops.norm_each {
@@ -2816,13 +2871,29 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                 inference_tensor::bail!("{CALIBRATION_STOPPED}");
             }
         }
-        let xs = self.mapper.cast_nm_device(&xs, false)?;
+        self.collapse_and_norm(&self.mapper.cast_nm_device(&xs, false)?)
+    }
+
+    // the embeddings as the first layer reads them: in each residual stream, where the stack has several
+    fn spread(&self, xs: Tensor) -> Result<Tensor> {
+        let Some(streams) = &self.streams else {
+            return Ok(xs);
+        };
+        let (batch, tokens, hidden) = xs.dims3()?;
+        xs.to_dtype(DType::F32)?
+            .unsqueeze(2)?
+            .broadcast_as((batch, tokens, streams.spec.count, hidden))?
+            .contiguous()
+    }
+
+    // the last layer's states, on the final norm's device, as the head reads them
+    fn collapse_and_norm(&self, xs: &Tensor) -> Result<Tensor> {
         match &self.streams {
             Some(streams) => {
-                let xs = streams.head.forward(&xs)?.to_dtype(self.dtype)?;
+                let xs = streams.head.forward(xs)?.to_dtype(self.dtype)?;
                 self.norm.forward(&xs)
             }
-            None => self.norm.forward(&xs),
+            None => self.norm.forward(xs),
         }
     }
 
@@ -3023,9 +3094,10 @@ impl MutedTokens {
 
     fn apply(&self, logits: &Tensor) -> Result<Tensor> {
         let dtype = logits.dtype();
-        let lowest = (self.muted.to_dtype(dtype)? * dtype.finfo()?.min)?;
+        let on = |mask: &Tensor| mask.to_device(logits.device())?.to_dtype(dtype);
+        let lowest = (on(&self.muted)? * dtype.finfo()?.min)?;
         logits
-            .broadcast_mul(&self.kept.to_dtype(dtype)?)?
+            .broadcast_mul(&on(&self.kept)?)?
             .broadcast_add(&lowest)
     }
 }
@@ -3067,7 +3139,7 @@ impl<F: LayerFfn> CausalLm<AttentionBlock, F> {
 impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
     /// The stack's model, with the `lm_head` (or the tied embedding) and the KV cache its layers' windows need.
     pub fn with_stack(
-        stack: DecoderStack<A, F>,
+        mut stack: DecoderStack<A, F>,
         shape: StackShape<'_>,
         vb_lm_head: ShardedVarBuilder,
         loading_isq: bool,
@@ -3085,6 +3157,9 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             }
             stack.embed_tokens.clone()
         } else {
+            if let Some(rebuild) = &mut stack.rebuild {
+                rebuild.head = Some((vb_lm_head.prefix(), shape.lm_head_bias));
+            }
             let vb = stack.mapper.set_nm_device(vb_lm_head, loading_isq);
             let size = (shape.vocab_size, shape.hidden_size);
             match shape.head_weights {
@@ -3521,10 +3596,7 @@ impl<A: LayerAttention, F: LayerFfn> NormalModel for CausalLm<A, F> {
         self.stack.control_vectors.take_capture()
     }
     fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
-        self.stack
-            .rebuild
-            .is_some()
-            .then_some(self as &dyn crate::model::LayerStream)
+        self.layer_stream()
     }
     fn joint_decision(
         &self,

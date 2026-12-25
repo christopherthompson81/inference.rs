@@ -185,6 +185,10 @@ impl crate::model::BlockDiffusionMixin for KimiVlModel {}
 impl AnyMoeBaseModelMixin for KimiVlModel {}
 
 impl MultimodalModel for KimiVlModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

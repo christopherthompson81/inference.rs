@@ -216,6 +216,10 @@ pub struct MlaAttention {
 }
 
 impl LayerAttention for MlaAttention {
+    fn needs_cache(&self) -> bool {
+        true
+    }
+
     fn forward(
         &self,
         xs: &Tensor,
@@ -897,6 +901,20 @@ impl FamilyAttention for MlaAttention {
         world_size: usize,
     ) -> ModelConfigMetadata {
         Self::metadata(cfg, attention_mechanism, real_device, world_size)
+    }
+
+    fn layers_together(cfg: &FamilyConfig<MlaConfig>) -> Vec<std::ops::Range<usize>> {
+        let full = &cfg.attn.dsa_full_layers;
+        let selects =
+            |layer: usize| cfg.attn.dsa.is_none() || full.get(layer).copied().unwrap_or(true);
+        let mut together: Vec<std::ops::Range<usize>> = Vec::new();
+        for layer in 0..cfg.num_hidden_layers {
+            match together.last_mut() {
+                Some(run) if !selects(layer) => run.end = layer + 1,
+                _ => together.push(layer..layer + 1),
+            }
+        }
+        together
     }
 
     fn auxiliary_paged_layers(

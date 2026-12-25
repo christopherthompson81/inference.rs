@@ -3873,8 +3873,11 @@ impl BlockRebuild {
             None,
         )?;
         let modules = vb_m.tracker().get().split_off(before);
+        let sliding =
+            self.cfg.layer_types().get(layer_idx) == Some(&GraniteLayerType::SlidingAttention);
         Ok(StreamedBlock {
             block,
+            sliding_window: self.cfg.sliding_window.filter(|_| sliding),
             cfg: self.cfg.clone(),
             modules,
         })
@@ -3902,6 +3905,7 @@ impl BlockRebuild {
 // one block a streamed run built: run alone over whole sequences, from no state and no cache
 struct StreamedBlock {
     block: DecoderLayer,
+    sliding_window: Option<usize>,
     cfg: Config,
     modules: Vec<inference_quant::TrackedModule>,
 }
@@ -3909,40 +3913,48 @@ struct StreamedBlock {
 impl crate::model::StreamedLayer for StreamedBlock {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let (batch, tokens) = (xs.dim(0)?, xs.dim(1)?);
-        match &self.block {
-            DecoderLayer::Mamba(block) => {
-                let mut cache = create_mamba_cache(batch, &self.cfg, xs.dtype(), xs.device())?;
-                block.forward(
-                    block.input(xs)?,
-                    &mut cache,
-                    RecurrentBatchKind::Prefill,
-                    None,
-                )
-            }
+        let attend = |attn: &dyn Fn(
+            &AttentionMask,
+            &mut KvCache,
+            &mut ModelForwardContext<'_>,
+        ) -> Result<Tensor>| {
+            let ids = Tensor::zeros((batch, tokens), DType::U32, xs.device())?;
+            let mask = CausalMasker.make_causal_mask(
+                &ids,
+                &crate::layers::masker::NotACache,
+                xs.dtype(),
+                &CausalMaskConfig {
+                    sliding_window: self.sliding_window,
+                    ..Default::default()
+                },
+            )?;
+            let mask = DeviceMappedMask::from_single(mask).get(xs.device());
+            let (offsets, context_lens, position_ids) = (
+                vec![0; batch],
+                vec![(0, tokens); batch],
+                vec![tokens; batch],
+            );
+            let flash = crate::attention::FlashParams::empty(true);
+            let mut ctx =
+                ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash);
+            let mut kv_cache = KvCache::new_normal(KV_SEQ_DIM, tokens, tokens);
+            attn(&mask, &mut kv_cache, &mut ctx)
+        };
+        let (block, input) = match &self.block {
             DecoderLayer::Attention(block) => {
-                let ids = Tensor::zeros((batch, tokens), DType::U32, xs.device())?;
-                let mask = CausalMasker.make_causal_mask(
-                    &ids,
-                    &crate::layers::masker::NotACache,
-                    xs.dtype(),
-                    &CausalMaskConfig::default(),
-                )?;
-                let mask = DeviceMappedMask::from_single(mask).get(xs.device());
-                let (offsets, context_lens, position_ids) = (
-                    vec![0; batch],
-                    vec![(0, tokens); batch],
-                    vec![tokens; batch],
-                );
-                let flash = crate::attention::FlashParams::empty(true);
-                let mut ctx =
-                    ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash);
-                let mut kv_cache = KvCache::new_normal(KV_SEQ_DIM, tokens, tokens);
-                block.forward(xs, &mask, &mut kv_cache, &mut ctx, 0)
+                return attend(&|mask, kv_cache, ctx| block.forward(xs, mask, kv_cache, ctx, 0));
             }
-            DecoderLayer::Parallel(_) => {
-                inference_tensor::bail!("a parallel attention and Mamba block does not stream")
+            DecoderLayer::Mamba(block) => (block, block.input(xs)?),
+            DecoderLayer::Parallel(ParallelBlock { mamba, attn, .. }) => {
+                let mut input = mamba.input(xs)?;
+                input.side = Some(attend(&|mask, kv_cache, ctx| {
+                    attn.forward(&input.normed, mask, kv_cache, ctx, 0)
+                })?);
+                (mamba, input)
             }
-        }
+        };
+        let mut cache = create_mamba_cache(batch, &self.cfg, xs.dtype(), xs.device())?;
+        block.forward(input, &mut cache, RecurrentBatchKind::Prefill, None)
     }
 
     fn modules(&self) -> &[inference_quant::TrackedModule] {
@@ -5250,9 +5262,8 @@ impl NormalModel for GraniteMoeHybrid {
     fn device(&self) -> &Device {
         &self.device
     }
-    // the streamed runners read the head's logits as they are, so a model that scales them does not stream
     fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
-        (self.logits_scaling == 1.0).then_some(self as &dyn crate::model::LayerStream)
+        Some(self)
     }
     fn max_seq_len(&self) -> usize {
         self.max_seq_len
@@ -5408,6 +5419,10 @@ impl crate::model::LayerStream for GraniteMoeHybrid {
             )?);
         }
         norm.as_ref().expect("built above").forward(xs)
+    }
+
+    fn finish_logits(&self, logits: Tensor) -> Result<Tensor> {
+        scale_tensor(logits, self.logits_scaling)
     }
 
     fn head(&self) -> Arc<dyn QuantMethod> {

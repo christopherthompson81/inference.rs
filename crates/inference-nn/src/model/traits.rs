@@ -64,6 +64,10 @@ pub trait LayerStream: Sync {
     fn final_norm(&self, xs: &Tensor) -> inference_tensor::Result<Tensor>;
     /// The output head.
     fn head(&self) -> Arc<dyn inference_quant::QuantMethod>;
+    /// The model's logits from the head's, where it scales or bounds them.
+    fn finish_logits(&self, logits: Tensor) -> inference_tensor::Result<Tensor> {
+        Ok(logits)
+    }
 }
 
 /// One layer a [`LayerStream`] built.
@@ -263,6 +267,10 @@ pub trait MultimodalModel:
         model_specific_args: Box<dyn Any>, // pixel attention mask, or image sizes, or anything else
         ctx: &mut ModelForwardContext<'_>,
     ) -> inference_tensor::Result<Tensor>;
+    /// The text model as layers a converter can build one at a time, over text alone, where it supports that.
+    fn layer_stream(&self) -> Option<&dyn LayerStream> {
+        None
+    }
     /// As [`NormalModel::set_control_vectors`], for a model whose text stack takes them.
     fn set_control_vectors(
         &self,

@@ -1063,6 +1063,10 @@ impl crate::speculative::SpeculativeTargetMixin for Qwen3VLModel {}
 impl crate::model::BlockDiffusionMixin for Qwen3VLModel {}
 
 impl MultimodalModel for Qwen3VLModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         true
     }

@@ -26,6 +26,9 @@ use crate::model::IsqModel;
 use crate::model::ModelForwardContext;
 use crate::model::NormalLoadingMetadata;
 use crate::model::NormalModel;
+use crate::model::{
+    BuildOn, LayerSite, LayerStream, OuterWeights, RunLayer, StackStream, one_by_one, unchanged,
+};
 use crate::{
     amoe::AnyMoeBaseModelMixin,
     attention::{AttentionDispatch, AttentionMask, SdpaParams},
@@ -682,9 +685,117 @@ impl DecoderLayer {
     }
 }
 
+fn build_layer(
+    cfg: &Config,
+    site: LayerSite<'_>,
+    rope: Option<&Arc<RotaryEmbedding>>,
+) -> Result<DecoderLayer> {
+    let LayerSite {
+        vb: vb_layer,
+        mapper,
+        layer_idx,
+        device,
+        loading_isq,
+        attention,
+    } = site;
+    let comm = mapper.get_comm_for(layer_idx)?;
+    let layer_impl = match &cfg.layer_types()[layer_idx] {
+        LayerType::FullAttention => {
+            let rotary_emb = rope.expect("no RoPE for the layer's device").clone();
+            let paged_attn = matches!(attention, AttentionImplementation::PagedAttention)
+                .then(|| PagedAttention::new(cfg.head_dim, &device, None))
+                .transpose()?;
+            LayerImpl::FullAttention(FullAttention::load(
+                vb_layer.clone(),
+                cfg,
+                mapper,
+                layer_idx,
+                loading_isq,
+                rotary_emb,
+                paged_attn,
+                &comm,
+            )?)
+        }
+        LayerType::LinearAttention => {
+            let vb_linear_attn = vb_layer.pp("linear_attn");
+            let projection_kind = gdn_input_projection_kind(&vb_linear_attn);
+            LayerImpl::LinearAttention(GatedDeltaNet::load(
+                vb_layer.clone(),
+                cfg as &dyn GdnConfig,
+                mapper,
+                layer_idx,
+                loading_isq,
+                &comm,
+                projection_kind,
+            )?)
+        }
+    };
+
+    let input_layernorm = GemmaRmsNorm::new(
+        cfg.hidden_size,
+        cfg.rms_norm_eps,
+        mapper.set_device(layer_idx, vb_layer.pp("input_layernorm"), false),
+    )?;
+    let post_attention_layernorm = GemmaRmsNorm::new(
+        cfg.hidden_size,
+        cfg.rms_norm_eps,
+        mapper.set_device(layer_idx, vb_layer.pp("post_attention_layernorm"), false),
+    )?;
+
+    let moe = SparseMoeBlock::new(
+        cfg,
+        mapper.set_device(layer_idx, vb_layer.pp("mlp"), loading_isq),
+        mapper,
+        layer_idx,
+        loading_isq,
+        &comm,
+        device.clone(),
+    )?;
+
+    Ok(DecoderLayer {
+        layer_impl,
+        input_layernorm,
+        post_attention_layernorm,
+        moe,
+    })
+}
+
+// the attention layers' partial rotary
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn rope(cfg: &Config, device: &Device, is_gptx: bool, dtype: DType) -> Result<RotaryEmbedding> {
+    RotaryEmbedding::new_partial(
+        cfg.rope_theta as f32,
+        (cfg.head_dim as f64 * cfg.partial_rotary_factor) as usize,
+        cfg.max_position_embeddings,
+        device,
+        is_gptx,
+        dtype,
+    )
+}
+
 // Top-level Model
 
+// one layer a run streams, from no state
+fn stream_layer(cfg: &Config, on: &BuildOn<'_>, is_gptx: bool, dtype: DType) -> Result<RunLayer> {
+    let layer_idx = on.unit.start;
+    let rope = Arc::new(rope(cfg, on.device, is_gptx, dtype)?);
+    let layer = build_layer(cfg, on.site(layer_idx), Some(&rope))?;
+    let cfg = cfg.clone();
+    Ok(Box::new(move |xs, run| match &layer.layer_impl {
+        LayerImpl::FullAttention(_) => {
+            let mask = run.mask(None)?;
+            layer.forward_attention(xs, &mask, &mut run.cache(), &mut run.ctx, layer_idx)
+        }
+        LayerImpl::LinearAttention(_) => {
+            let mut cache = GdnLayerCache::with_batch(&cfg, run.batch, run.dtype, run.device)?;
+            layer.forward_linear(xs, &mut cache, RecurrentBatchKind::Prefill, None)
+        }
+    }))
+}
+
 pub struct Model {
+    // where a run builds the layers one at a time, and none are loaded
+    stream: Option<StackStream>,
     embed_tokens: Arc<dyn QuantMethod>,
     layers: Vec<DecoderLayer>,
     layer_types: Vec<LayerType>,
@@ -756,8 +867,6 @@ impl Model {
 
         let layer_types = cfg.layer_types();
 
-        // Build RoPE for attention layers (partial rotary)
-        let rot_dim = (cfg.head_dim as f64 * cfg.partial_rotary_factor) as usize;
         let mut ropes = HashMap::new();
         for (i, layer_type) in layer_types.iter().enumerate().take(cfg.num_hidden_layers) {
             if matches!(layer_type, LayerType::FullAttention) {
@@ -766,15 +875,7 @@ impl Model {
                     .unwrap_or(&normal_loading_metadata.real_device);
                 if let std::collections::hash_map::Entry::Vacant(e) = ropes.entry(device.location())
                 {
-                    let rope = RotaryEmbedding::new_partial(
-                        cfg.rope_theta as f32,
-                        rot_dim,
-                        cfg.max_position_embeddings,
-                        device,
-                        is_gptx,
-                        vb_m.dtype(),
-                    )?;
-                    e.insert(Arc::new(rope));
+                    e.insert(Arc::new(rope(cfg, device, is_gptx, vb_m.dtype())?));
                 }
             }
         }
@@ -794,10 +895,10 @@ impl Model {
             num_linear
         );
 
-        // Build layers
         let vb_l = vb_m.pp("layers");
+        let streamed = crate::decoder::layers_streamed();
         let layers = NiceProgressBar::<_, 'b'>(
-            0..cfg.num_hidden_layers,
+            0..if streamed { 0 } else { cfg.num_hidden_layers },
             "Loading repeating layers",
             &normal_loading_metadata.multi_progress,
         )
@@ -805,74 +906,18 @@ impl Model {
             let device = mapper
                 .device_for(i, false)
                 .unwrap_or(&normal_loading_metadata.real_device);
-            let comm = mapper.get_comm_for(i)?;
-            let vb_layer = vb_l.pp(i);
-
-            let layer_impl = match &layer_types[i] {
-                LayerType::FullAttention => {
-                    let rotary_emb = ropes
-                        .get(&device.location())
-                        .expect("No RoPE for device location!")
-                        .clone();
-                    let paged_attn = match &attention_mechanism {
-                        AttentionImplementation::Eager => None,
-                        AttentionImplementation::PagedAttention => {
-                            Some(PagedAttention::new(cfg.head_dim, device, None)?)
-                        }
-                    };
-                    LayerImpl::FullAttention(FullAttention::load(
-                        vb_layer.clone(),
-                        cfg,
-                        &*mapper,
-                        i,
-                        normal_loading_metadata.loading_isq,
-                        rotary_emb,
-                        paged_attn,
-                        &comm,
-                    )?)
-                }
-                LayerType::LinearAttention => {
-                    let vb_linear_attn = vb_layer.pp("linear_attn");
-                    let projection_kind = gdn_input_projection_kind(&vb_linear_attn);
-                    LayerImpl::LinearAttention(GatedDeltaNet::load(
-                        vb_layer.clone(),
-                        cfg as &dyn GdnConfig,
-                        &*mapper,
-                        i,
-                        normal_loading_metadata.loading_isq,
-                        &comm,
-                        projection_kind,
-                    )?)
-                }
-            };
-
-            let input_layernorm = GemmaRmsNorm::new(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                mapper.set_device(i, vb_layer.pp("input_layernorm"), false),
-            )?;
-            let post_attention_layernorm = GemmaRmsNorm::new(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                mapper.set_device(i, vb_layer.pp("post_attention_layernorm"), false),
-            )?;
-
-            let moe = SparseMoeBlock::new(
+            build_layer(
                 cfg,
-                mapper.set_device(i, vb_layer.pp("mlp"), normal_loading_metadata.loading_isq),
-                &*mapper,
-                i,
-                normal_loading_metadata.loading_isq,
-                &comm,
-                normal_loading_metadata.real_device.clone(),
-            )?;
-
-            Ok(DecoderLayer {
-                layer_impl,
-                input_layernorm,
-                post_attention_layernorm,
-                moe,
-            })
+                LayerSite {
+                    vb: vb_l.pp(i),
+                    mapper: &*mapper,
+                    layer_idx: i,
+                    device: device.clone(),
+                    loading_isq: normal_loading_metadata.loading_isq,
+                    attention: attention_mechanism,
+                },
+                ropes.get(&device.location()),
+            )
         })?;
 
         // Create pipeline hybrid cache config
@@ -915,9 +960,33 @@ impl Model {
             })?,
         ));
 
+        let stream = streamed.then(|| {
+            let (norm, build_cfg) = (norm.clone(), cfg.clone());
+            StackStream {
+                units: one_by_one(cfg.num_hidden_layers),
+                vb_l: vb_l.clone(),
+                build: Box::new(move |on| stream_layer(&build_cfg, on, is_gptx, dtype)),
+                weights: OuterWeights {
+                    vocab_size: cfg.vocab_size,
+                    hidden_size: cfg.hidden_size,
+                    quantization_config: cfg.quantization_config.clone(),
+                    embed_prefix: Some(vb_m.pp("embed_tokens").prefix()),
+                    head_prefix: (!cfg.tie_word_embeddings).then(|| vb.pp("lm_head").prefix()),
+                },
+                device: normal_loading_metadata.real_device.clone(),
+                dtype,
+                embed_tokens: embed_tokens.clone(),
+                embedded: unchanged(),
+                norm: Box::new(move |xs| norm.forward(&xs)),
+                lm_head: lm_head.clone(),
+                finish: unchanged(),
+            }
+        });
+
         let num_attention_heads = cfg.num_attention_heads / mapper.get_comm_for(0)?.world_size();
 
         Ok(Self {
+            stream,
             embed_tokens,
             layers,
             layer_types,
@@ -1162,6 +1231,10 @@ impl IsqModel for Model {
 impl crate::speculative::SpeculativeTargetMixin for Model {}
 
 impl NormalModel for Model {
+    fn layer_stream(&self) -> Option<&dyn LayerStream> {
+        self.stream.as_ref().map(|stream| stream as _)
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

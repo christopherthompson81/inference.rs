@@ -249,6 +249,10 @@ impl crate::speculative::SpeculativeTargetMixin for Gemma3Model {}
 impl crate::model::BlockDiffusionMixin for Gemma3Model {}
 
 impl MultimodalModel for Gemma3Model {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.language_model.layer_stream()
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         self.language_model.supports_packed_prefill()
     }

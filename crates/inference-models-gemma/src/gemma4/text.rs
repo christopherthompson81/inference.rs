@@ -16,7 +16,7 @@ use inference_quant::{
     ShardedVarBuilder, UnquantLinear, softcap,
 };
 use inference_tensor::nn::Linear;
-use inference_tensor::{DType, Device, Module, Result, Tensor};
+use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 
 use crate::kv_cache::EitherCache;
 use crate::kv_cache::KvCache;
@@ -27,6 +27,9 @@ use crate::model::ModelForwardContext;
 use crate::model::MultimodalModel;
 use crate::model::NormalLoadingMetadata;
 use crate::model::extract_logits;
+use crate::model::{
+    BuildOn, LayerStream, OuterWeights, RunLayer, StackStream, WholeRun, one_by_one,
+};
 use crate::{
     amoe::AnyMoeBaseModelMixin,
     attention::{AttentionMask, SdpaParams, flash_backend_supports},
@@ -43,6 +46,8 @@ use crate::{
     },
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
+
+const PER_LAYER_INPUT_SCALE: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
 use super::config::{Gemma4BidirectionalAttention, Gemma4TextConfig};
 
@@ -1519,7 +1524,141 @@ impl ModelConfigLike for Gemma4ModelConfigLike {
     }
 }
 
+#[derive(Clone)]
+struct LayerRopes {
+    global: Arc<ProportionalRotaryEmbedding>,
+    local: Arc<RotaryEmbedding>,
+}
+
+impl LayerRopes {
+    fn new(cfg: &Gemma4TextConfig, device: &Device, is_gptx: bool, dtype: DType) -> Result<Self> {
+        Ok(Self {
+            global: Arc::new(ProportionalRotaryEmbedding::new(
+                cfg.rope_theta as f32,
+                cfg.global_head_dim,
+                cfg.partial_rotary_factor(),
+                cfg.max_position_embeddings,
+                device,
+                is_gptx,
+                dtype,
+            )?),
+            local: Arc::new(RotaryEmbedding::new(
+                cfg.rope_local_base_freq() as f32,
+                cfg.head_dim,
+                cfg.max_position_embeddings,
+                device,
+                is_gptx,
+                dtype,
+            )?),
+        })
+    }
+}
+
+// what the layers' own inputs are made of, on the host
+struct StreamedPerLayer {
+    embed_tokens: Arc<dyn QuantMethod>,
+    table: Arc<dyn QuantMethod>,
+    projection: Tensor,
+    norm: RmsNorm,
+    dim: usize,
+    dtype: DType,
+}
+
+impl StreamedPerLayer {
+    // layer `layer_idx`'s slice of the projection and the norm, on `device`
+    fn on(&self, layer_idx: usize, device: &Device) -> Result<(Linear, RmsNorm)> {
+        let projection = self.projection.narrow(0, layer_idx * self.dim, self.dim)?;
+        Ok((
+            Linear::new(projection.to_dtype(self.dtype)?.to_device(device)?, None),
+            RmsNorm::from_w(self.norm.weight().to_device(device)?, self.norm.eps())?,
+        ))
+    }
+
+    // the token half of layer `layer_idx`'s input, and the embeddings the other half projects
+    fn looked_up(&self, layer_idx: usize, run: &WholeRun<'_>) -> Result<(Tensor, Tensor)> {
+        let Some(rows) = run.ids else {
+            inference_tensor::bail!("a layer with per-layer embeddings streams with its token ids");
+        };
+        let ids = Tensor::new(rows.concat(), &Device::Cpu)?.reshape((run.batch, run.tokens))?;
+        let hidden = self.projection.dim(1)?;
+        let embeds = self.embed_tokens.embedding_forward(&ids, self.dtype)?;
+        let own = self.table.embedding_forward(&ids, self.dtype)?;
+        let own = own.narrow(D::Minus1, layer_idx * self.dim, self.dim)?;
+        Ok((
+            (own.to_device(run.device)? * (self.dim as f64).sqrt())?,
+            (embeds.to_device(run.device)? * (hidden as f64).sqrt())?,
+        ))
+    }
+}
+
+// the layers of `on.unit` as a run streams them
+fn stream_layers(
+    cfg: &Gemma4TextConfig,
+    on: &BuildOn<'_>,
+    per_layer: Option<Arc<StreamedPerLayer>>,
+    is_gptx: bool,
+    dtype: DType,
+) -> Result<RunLayer> {
+    let ropes = LayerRopes::new(cfg, on.device, is_gptx, dtype)?;
+    let layers = on.unit.clone().map(|layer_idx| {
+        let layer = DecoderLayer::new(
+            ropes.global.clone(),
+            ropes.local.clone(),
+            cfg,
+            on.vb_l.pp(layer_idx),
+            on.mapper,
+            layer_idx,
+            false,
+            None,
+            &on.mapper.get_comm_for(layer_idx)?,
+            kv_shared_layer_index(cfg, layer_idx)?,
+        )?;
+        let own = per_layer.as_ref().map(|own| own.on(layer_idx, on.device));
+        Ok((layer_idx, layer, own.transpose()?))
+    });
+    let layers = layers.collect::<Result<Vec<_>>>()?;
+    let (window, all_layers) = (cfg.effective_sliding_window(), cfg.num_hidden_layers);
+    Ok(Box::new(move |xs, run| {
+        let mut xs = xs.clone();
+        let flash = FlashParams::empty(true);
+        let positions = run.positions()?.flatten_all()?;
+        let sliding = run.mask(Some(window))?;
+        let mut caches = vec![run.cache(); all_layers];
+        for (layer_idx, layer, own) in &layers {
+            let own = match (&per_layer, own) {
+                (Some(per_layer), Some((projection, norm))) => {
+                    let (looked_up, embeds) = per_layer.looked_up(*layer_idx, run)?;
+                    let scale = (embeds.dim(D::Minus1)? as f64).powf(-0.5);
+                    let projected = norm.forward(&(projection.forward(&embeds)? * scale)?)?;
+                    Some(((projected + looked_up)? * PER_LAYER_INPUT_SCALE)?)
+                }
+                _ => None,
+            };
+            let mask = run.mask_with(&CausalMaskConfig {
+                force_custom: layer.self_attn.force_eager_prefill(),
+                ..Default::default()
+            })?;
+            (xs, _) = layer.forward(
+                &xs,
+                None,
+                None,
+                own.as_ref(),
+                &mask,
+                &sliding,
+                &positions,
+                &mut caches,
+                None,
+                Some(&flash),
+                None,
+            )?;
+        }
+        Ok(xs)
+    }))
+}
+
 pub struct TextModel {
+    // where a run builds the layers one at a time, and none are loaded
+    stream: Option<StackStream>,
     embed_tokens: Arc<dyn QuantMethod>,
     embed_tokens_scale: f64,
     embed_tokens_in_residual: bool,
@@ -1654,49 +1793,15 @@ impl TextModel {
             )?
         };
 
-        // Build RoPE instances per device
-        let _partial_rotary_dim =
-            (cfg.global_head_dim as f64 * cfg.partial_rotary_factor()) as usize;
-
-        let mut global_ropes = HashMap::new();
+        let mut ropes = HashMap::new();
         for layer_idx in 0..cfg.num_hidden_layers {
             let device = mapper
                 .device_for(layer_idx, false)
                 .unwrap_or(&normal_loading_metadata.real_device);
-            global_ropes.entry(device.location()).or_insert_with(|| {
-                Arc::new(
-                    ProportionalRotaryEmbedding::new(
-                        cfg.rope_theta as f32,
-                        cfg.global_head_dim,
-                        cfg.partial_rotary_factor(),
-                        cfg.max_position_embeddings,
-                        device,
-                        is_gptx,
-                        vb_m.dtype(),
-                    )
-                    .expect("Failed to create global ProportionalRotaryEmbedding"),
-                )
-            });
-        }
-
-        let mut local_ropes = HashMap::new();
-        for layer_idx in 0..cfg.num_hidden_layers {
-            let device = mapper
-                .device_for(layer_idx, false)
-                .unwrap_or(&normal_loading_metadata.real_device);
-            local_ropes.entry(device.location()).or_insert_with(|| {
-                Arc::new(
-                    RotaryEmbedding::new(
-                        cfg.rope_local_base_freq() as f32,
-                        cfg.head_dim,
-                        cfg.max_position_embeddings,
-                        device,
-                        is_gptx,
-                        vb_m.dtype(),
-                    )
-                    .expect("Failed to create local RotaryEmbedding"),
-                )
-            });
+            if let std::collections::hash_map::Entry::Vacant(entry) = ropes.entry(device.location())
+            {
+                entry.insert(LayerRopes::new(cfg, device, is_gptx, vb_m.dtype())?);
+            }
         }
         if cfg.enable_moe_block {
             crate::moe::prelog_moe_backend(
@@ -1708,8 +1813,11 @@ impl TextModel {
             )?;
         }
         let vb_l = vb_m.pp("layers");
+        // a canvas or an encoder attends both ways, which a streamed layer does not
+        let streamed = crate::decoder::layers_streamed()
+            && cfg.bidirectional_attention() != Gemma4BidirectionalAttention::All;
         let layers = NiceProgressBar::<_, 'b'>(
-            0..cfg.num_hidden_layers,
+            0..if streamed { 0 } else { cfg.num_hidden_layers },
             "Loading repeating layers",
             &normal_loading_metadata.multi_progress,
         )
@@ -1717,13 +1825,9 @@ impl TextModel {
             let device = mapper
                 .device_for(layer_idx, false)
                 .unwrap_or(&normal_loading_metadata.real_device);
-            let rotary_emb_global = global_ropes
+            let LayerRopes { global, local } = ropes
                 .get(&device.location())
-                .expect("No global RoPE for device location!")
-                .clone();
-            let rotary_emb_local = local_ropes
-                .get(&device.location())
-                .expect("No local RoPE for device location!")
+                .expect("No RoPE for device location!")
                 .clone();
             let paged_attn = match &attention_mechanism {
                 AttentionImplementation::Eager => None,
@@ -1740,8 +1844,8 @@ impl TextModel {
             let kv_shared_layer_index = kv_shared_layer_index(cfg, layer_idx)?;
 
             DecoderLayer::new(
-                rotary_emb_global,
-                rotary_emb_local,
+                global,
+                local,
                 cfg,
                 vb_l.pp(layer_idx),
                 &*mapper,
@@ -1811,7 +1915,7 @@ impl TextModel {
         // Donor layers must use a full (non-rotating) cache so that shared consumers
         // see the complete sequence, even when the donor itself is a sliding-window layer.
         let first_shared = first_kv_shared_layer_idx(cfg);
-        let mut donor_layers = std::collections::HashSet::<usize>::new();
+        let mut donor_layers = std::collections::BTreeSet::<usize>::new();
         if first_shared < cfg.num_hidden_layers {
             for shared_idx in first_shared..cfg.num_hidden_layers {
                 let attention_type = &cfg.layer_types[shared_idx];
@@ -1850,6 +1954,60 @@ impl TextModel {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let stream = if streamed {
+            // the layers from the first donor on run together, over the K/V the donors leave
+            let alone = donor_layers.first().copied();
+            let mut units = one_by_one(alone.unwrap_or(cfg.num_hidden_layers));
+            units.extend(alone.map(|donor| donor..cfg.num_hidden_layers));
+            let per_layer = match (
+                &embed_tokens_per_layer,
+                &per_layer_model_projection,
+                &per_layer_projection_norm,
+            ) {
+                (Some(table), Some(projection), Some(norm)) => Some(StreamedPerLayer {
+                    embed_tokens: embed_tokens.clone(),
+                    table: table.clone(),
+                    projection: projection.dequantize_w()?,
+                    norm: norm.clone(),
+                    dim: ple_dim,
+                    dtype: vb_m.dtype(),
+                }),
+                _ => None,
+            };
+            let per_layer = per_layer.map(Arc::new);
+            let (norm, build_cfg, dtype) = (norm.clone(), cfg.clone(), vb_m.dtype());
+            let cap = cfg.final_logit_softcapping;
+            Some(StackStream {
+                units,
+                vb_l: vb_l.clone(),
+                weights: OuterWeights {
+                    vocab_size: cfg.vocab_size,
+                    hidden_size: cfg.hidden_size,
+                    quantization_config: cfg.quantization_config.clone(),
+                    // the layers' own inputs come of the embedding too
+                    embed_prefix: per_layer
+                        .is_none()
+                        .then(|| vb_m.pp("embed_tokens").prefix()),
+                    head_prefix: (!cfg.tie_word_embeddings).then(|| vb_m.pp("lm_head").prefix()),
+                },
+                build: Box::new(move |on| {
+                    stream_layers(&build_cfg, on, per_layer.clone(), is_gptx, dtype)
+                }),
+                device: normal_loading_metadata.real_device.clone(),
+                dtype,
+                embed_tokens: embed_tokens.clone(),
+                embedded: Box::new(move |xs| xs * embed_tokens_scale),
+                norm: Box::new(move |xs| norm.forward(&xs)),
+                lm_head: lm_head.clone(),
+                finish: Box::new(move |logits| match cap {
+                    Some(cap) => softcap(&logits, cap as f32),
+                    None => Ok(logits),
+                }),
+            })
+        } else {
+            None
+        };
+
         let model_config = gemma4_kv_model_config(cfg, &|layer_idx| {
             Ok(mapper.get_comm_for(layer_idx)?.world_size())
         })?;
@@ -1857,6 +2015,7 @@ impl TextModel {
         let model_config: Arc<dyn ModelConfigLike + Send + Sync> = Arc::new(model_config);
 
         Ok(Self {
+            stream,
             embed_tokens,
             embed_tokens_scale,
             embed_tokens_in_residual,
@@ -1869,7 +2028,7 @@ impl TextModel {
             per_layer_projection_norm,
             hidden_size_per_layer_input: ple_dim,
             num_hidden_layers: cfg.num_hidden_layers,
-            per_layer_input_scale: 2f64.powf(-0.5),
+            per_layer_input_scale: PER_LAYER_INPUT_SCALE,
             per_layer_projection_scalar: (cfg.hidden_size as f64).powf(-0.5),
             device: normal_loading_metadata.real_device,
             dtype: vb_m.dtype(),
@@ -2698,6 +2857,10 @@ impl TextModel {
 }
 
 impl MultimodalModel for TextModel {
+    fn layer_stream(&self) -> Option<&dyn LayerStream> {
+        self.stream.as_ref().map(|stream| stream as _)
+    }
+
     fn forward(
         &self,
         _input_ids: &Tensor,

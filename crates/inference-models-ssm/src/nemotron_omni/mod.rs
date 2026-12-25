@@ -313,6 +313,10 @@ impl crate::model::BlockDiffusionMixin for NemotronOmniModel {}
 impl AnyMoeBaseModelMixin for NemotronOmniModel {}
 
 impl MultimodalModel for NemotronOmniModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        crate::model::NormalModel::layer_stream(&self.text)
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

@@ -262,6 +262,10 @@ impl crate::speculative::SpeculativeTargetMixin for TextModel {}
 impl crate::model::BlockDiffusionMixin for TextModel {}
 
 impl MultimodalModel for TextModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.lm.layer_stream()
+    }
+
     fn forward(
         &self,
         _input_ids: &Tensor,

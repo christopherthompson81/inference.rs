@@ -7,7 +7,7 @@ use inference_tensor::{DType, Device, Result, Tensor};
 use crate::{
     amoe::AnyMoeBaseModelMixin,
     attention::{AttentionMask, FlashParams},
-    decoder::{AttentionBlock, CausalLm, Ffn, LayerAttention, LayerFfn, LayerMasks},
+    decoder::{AttentionBlock, CausalLm, Ffn, LayerAttention, LayerFfn, LayerMasks, TextPlanes},
     device_map::DeviceMappedMask,
     kv_cache::EitherCache,
     layers::{CausalMasker, masker::CausalMaskConfig},
@@ -70,6 +70,10 @@ impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
     /// The decoder rotates by `planes` planes of positions, the first a count and the rest zero outside images.
     pub fn with_position_planes(mut self, planes: usize) -> Self {
         self.position_planes = planes;
+        self.text.set_text_planes(TextPlanes {
+            count: planes,
+            every_counts: self.count_every_plane,
+        });
         self
     }
 
@@ -256,6 +260,10 @@ crate::delegate_speculative_target!(
 impl<A: LayerAttention, F: LayerFfn> BlockDiffusionMixin for ImageTextModel<A, F> {}
 
 impl<A: LayerAttention, F: LayerFfn> MultimodalModel for ImageTextModel<A, F> {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

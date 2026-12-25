@@ -22,9 +22,12 @@ use crate::kda_mla_common::{
 };
 use crate::kv_cache::{EitherCache, HybridLayerCache};
 use crate::layers::masker::{CausalMaskConfig, PastKvLenCache};
-use crate::layers::{CausalMasker, RmsNorm, embedding_with_legacy_tied_uqff};
+use crate::layers::{
+    CausalMasker, DeepSeekV2RotaryEmbedding, RmsNorm, embedding_with_legacy_tied_uqff,
+};
 use crate::model::{
-    ForwardMaskCache, IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel,
+    BuildOn, ForwardMaskCache, IsqModel, LayerSite, ModelForwardContext, NormalLoadingMetadata,
+    NormalModel, OuterWeights, RunLayer, StackStream, one_by_one, unchanged,
 };
 use crate::paged_attention::{
     AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
@@ -86,9 +89,101 @@ struct Layer {
     ffn_name: &'static str,
 }
 
+impl Layer {
+    fn load(
+        spec: &KdaMlaSpec,
+        site: LayerSite<'_>,
+        rope: Option<Arc<DeepSeekV2RotaryEmbedding>>,
+    ) -> Result<Self> {
+        let cfg = &spec.family;
+        let LayerSite {
+            vb,
+            mapper,
+            layer_idx,
+            device,
+            loading_isq,
+            attention,
+        } = site;
+        let comm = mapper.get_comm_for(layer_idx)?;
+        let ctx = LayerCtx {
+            cfg,
+            mapper,
+            layer_idx,
+            loading_isq,
+            comm: &comm,
+            dsa_shared: None,
+            dsa_aux_layer_idx: None,
+        };
+        let norm = |name: &str| {
+            RmsNorm::new(
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+                mapper.set_device(layer_idx, vb.pp(name), false),
+            )
+        };
+        let mixer = load_kda_mla_mixer(
+            spec.full_layers[layer_idx],
+            rope,
+            attention,
+            &device,
+            &ctx,
+            &spec.kda,
+            vb.pp(spec.names.attention),
+            loading_isq,
+        )?;
+        let (ffn, ffn_name) = load_kda_moe_or_mlp(
+            cfg.is_moe_layer(layer_idx),
+            &ctx,
+            cfg,
+            &vb,
+            spec.names.moe,
+            MLP,
+            cfg.hidden_act,
+            device.clone(),
+            loading_isq,
+        )?;
+        Ok(Layer {
+            input_layernorm: norm("input_layernorm")?,
+            post_attention_layernorm: norm("post_attention_layernorm")?,
+            mixer,
+            ffn,
+            ffn_name,
+        })
+    }
+
+    fn forward(
+        &self,
+        x: &Tensor,
+        mix: impl FnOnce(&KdaMlaMixer, &Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let x_attn = (x + mix(&self.mixer, &self.input_layernorm.forward(x)?)?)?;
+        let ffn = self
+            .ffn
+            .forward(&self.post_attention_layernorm.forward(&x_attn)?)?;
+        x_attn + ffn
+    }
+
+    // the layer a run streams
+    fn streamed(spec: &KdaMlaSpec, on: &BuildOn<'_>, dtype: DType) -> Result<RunLayer> {
+        let layer_idx = on.unit.start;
+        let rope = spec
+            .rotary
+            .then(|| MlaAttention::rope(&spec.family, dtype, on.device, false).map(Arc::new));
+        let layer = Self::load(spec, on.site(layer_idx), rope.transpose()?)?;
+        let kda_config = spec.kda.clone();
+        Ok(Box::new(move |xs, run| {
+            layer.forward(xs, |mixer, xn| {
+                mixer.forward_alone(xn, &kda_config, layer_idx, run)
+            })
+        }))
+    }
+}
+
 pub type KdaMlaMtp = MtpHead<StandardMtpBlock<MlaAttention, MoeOrMlp>>;
 
 pub struct KdaMlaModel {
+    // where a run builds the layers one at a time, and none are loaded
+    stream: Option<StackStream>,
     embed_tokens: Arc<dyn QuantMethod>,
     layers: Vec<Layer>,
     norm: RmsNorm,
@@ -163,62 +258,30 @@ impl KdaMlaModel {
             }
         }
         let vb_l = vb_m.pp("layers");
+        let streamed = crate::decoder::layers_streamed();
         let layers = NiceProgressBar::<_, 'b'>(
-            0..cfg.num_hidden_layers,
+            0..if streamed { 0 } else { cfg.num_hidden_layers },
             "Loading repeating layers",
             &normal_loading_metadata.multi_progress,
         )
         .par_iter_if_isq(|layer_idx| {
-            let vb = vb_l.pp(layer_idx);
             let device = mapper
                 .device_for(layer_idx, false)
                 .unwrap_or(&real_device)
                 .clone();
-            let comm = mapper.get_comm_for(layer_idx)?;
-            let ctx = LayerCtx {
-                cfg,
-                mapper: &*mapper,
-                layer_idx,
-                loading_isq,
-                comm: &comm,
-                dsa_shared: None,
-                dsa_aux_layer_idx: None,
-            };
-            let norm = |name: &str| {
-                RmsNorm::new(
-                    cfg.hidden_size,
-                    cfg.rms_norm_eps,
-                    mapper.set_device(layer_idx, vb.pp(name), false),
-                )
-            };
-            let mixer = load_kda_mla_mixer(
-                full_layers[layer_idx],
-                ropes.get(&device.location()).cloned(),
-                attention_mechanism,
-                &device,
-                &ctx,
-                kda,
-                vb.pp(names.attention),
-                loading_isq,
-            )?;
-            let (ffn, ffn_name) = load_kda_moe_or_mlp(
-                cfg.is_moe_layer(layer_idx),
-                &ctx,
-                cfg,
-                &vb,
-                names.moe,
-                MLP,
-                cfg.hidden_act,
-                real_device.clone(),
-                loading_isq,
-            )?;
-            Ok(Layer {
-                input_layernorm: norm("input_layernorm")?,
-                post_attention_layernorm: norm("post_attention_layernorm")?,
-                mixer,
-                ffn,
-                ffn_name,
-            })
+            let rope = ropes.get(&device.location()).cloned();
+            Layer::load(
+                spec,
+                LayerSite {
+                    vb: vb_l.pp(layer_idx),
+                    mapper: &*mapper,
+                    layer_idx,
+                    device,
+                    loading_isq,
+                    attention: attention_mechanism,
+                },
+                rope,
+            )
         })?;
         let mtp = (cfg.mtp_layers > 0)
             .then(|| {
@@ -244,9 +307,32 @@ impl KdaMlaModel {
             STATE_DTYPE,
             dtype,
         )?;
+        let stream = streamed.then(|| {
+            let (norm, build_spec) = (norm.clone(), spec.clone());
+            StackStream {
+                units: one_by_one(cfg.num_hidden_layers),
+                vb_l: vb_l.clone(),
+                build: Box::new(move |on| Layer::streamed(&build_spec, on, dtype)),
+                weights: OuterWeights {
+                    vocab_size: cfg.vocab_size,
+                    hidden_size: cfg.hidden_size,
+                    quantization_config: cfg.quantization_config.clone(),
+                    embed_prefix: Some(vb_m.pp(names.embed_tokens).prefix()),
+                    head_prefix: (!cfg.tie_word_embeddings).then(|| vb.pp("lm_head").prefix()),
+                },
+                device: real_device.clone(),
+                dtype,
+                embed_tokens: embed_tokens.clone(),
+                embedded: unchanged(),
+                norm: Box::new(move |xs| norm.forward(&xs)),
+                lm_head: lm_head.clone(),
+                finish: unchanged(),
+            }
+        });
         let world_size = mapper.get_comm_for(0)?.world_size();
         let metadata = MlaAttention::metadata(cfg, &attention_mechanism, &real_device, world_size);
         Ok(Self {
+            stream,
             embed_tokens,
             layers,
             norm,
@@ -315,29 +401,23 @@ impl KdaMlaModel {
         let mask = DeviceMappedMask::new(mask, &*self.mapper)?;
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             x = self.mapper.map(x, layer_idx)?;
-            let xn = layer.input_layernorm.forward(&x)?;
-            let out = match &layer.mixer {
+            x = layer.forward(&x, |mixer, xn| match mixer {
                 KdaMlaMixer::Mla(attn) => {
                     let Some(HybridLayerCache::Attention(kv_cache)) = cache.get_mut(layer_idx)
                     else {
                         inference_tensor::bail!("{} layer {layer_idx} has no KV cache", self.label);
                     };
                     attn.forward(
-                        &xn,
+                        xn,
                         &mask.get(xn.device()),
                         Some(kv_cache),
                         ctx,
                         layer_idx,
                         None,
-                    )?
+                    )
                 }
-                KdaMlaMixer::Kda(kda) => kda_pass.forward(kda, layer_idx, &xn, &mut cache)?,
-            };
-            let x_attn = (x + out)?;
-            let ffn = layer
-                .ffn
-                .forward(&layer.post_attention_layernorm.forward(&x_attn)?)?;
-            x = (x_attn + ffn)?;
+                KdaMlaMixer::Kda(kda) => kda_pass.forward(kda, layer_idx, xn, &mut cache),
+            })?;
         }
         self.kda_replays.keep(kda_pass);
         let x = self.mapper.cast_nm_device(&x, false)?;
@@ -449,6 +529,10 @@ impl SpeculativeTargetMixin for KdaMlaModel {
 }
 
 impl NormalModel for KdaMlaModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.stream.as_ref().map(|stream| stream as _)
+    }
+
     fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
         self.forward_embeds(input_ids, self.embed(input_ids)?, ctx)
     }

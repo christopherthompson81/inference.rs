@@ -27,6 +27,7 @@ pub fn unweighted_rms_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
     }
 }
 
+#[derive(Clone)]
 enum HcLinear {
     DenseF32(Tensor),
     Quant {
@@ -292,6 +293,7 @@ impl HyperConnection {
 }
 
 /// Final mHC collapse head before the output RMSNorm and LM head.
+#[derive(Clone)]
 pub struct HyperHead {
     hc_mult: usize,
     hc_eps: f64,

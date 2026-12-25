@@ -134,6 +134,10 @@ impl crate::model::BlockDiffusionMixin for DeepseekOcrModel {}
 impl AnyMoeBaseModelMixin for DeepseekOcrModel {}
 
 impl MultimodalModel for DeepseekOcrModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

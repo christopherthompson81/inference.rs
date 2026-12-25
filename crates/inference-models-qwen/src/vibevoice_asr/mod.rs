@@ -227,6 +227,10 @@ impl crate::model::BlockDiffusionMixin for VibeVoiceAsrModel {}
 impl AnyMoeBaseModelMixin for VibeVoiceAsrModel {}
 
 impl MultimodalModel for VibeVoiceAsrModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

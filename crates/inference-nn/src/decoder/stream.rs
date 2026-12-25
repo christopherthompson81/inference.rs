@@ -1,108 +1,85 @@
-//! A standard decoder stack's layers built one at a time, on any device, from the checkpoint: for a converter that
-//! streams a model larger than its device through it (exllamav3's way of writing EXL3), the model itself loaded on
-//! the host.
+//! A decoder stack's layers built one at a time, on any device, from the checkpoint: for a run that streams a model
+//! larger than its device through it (a KL-divergence score, a Hessian collection, exllamav3's way of writing EXL3), the
+//! model itself loaded on the host.
 
-use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
-use inference_quant::{QuantMethod, ShardedVarBuilder, TrackedModule};
+use inference_quant::{
+    QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarBuilder, TrackedModule,
+};
 use inference_tensor::{DType, Device, Result, Tensor};
 
-use super::{
-    AttentionBlock, CausalLm, DecoderLayer, DecoderSpec, Ffn, LayerAttention, LayerFfn, LayerLoad,
-    StandardLayers, build_layer,
-};
-use crate::attention::FlashParams;
-use crate::device_map::{DeviceMappedMask, DeviceMapper, DummyDeviceMapper};
-use crate::layers::masker::NotACache;
-use crate::layers::{CausalMaskConfig, CausalMasker};
-use crate::model::{LayerStream, ModelForwardContext, StreamedLayer};
+use super::{CausalLm, DecoderLayer, LayerAttention, LayerFfn, LayerLoad, ModuleNames};
+use crate::device_map::{DeviceMapper, DummyDeviceMapper};
+use crate::layers::embedding;
+use crate::model::{LayerStream, StreamedLayer, WholeRun};
 use crate::paged_attention::AttentionImplementation;
 
-/// What rebuilds one layer of a stack [`super::DecoderStack::new`] made.
-pub(super) struct LayerRebuild {
-    pub spec: DecoderSpec,
-    pub vb_m: ShardedVarBuilder,
-    pub is_gptx: bool,
-    pub attention: AttentionImplementation,
-    pub dtype: DType,
+/// Text's positions repeat in each plane of the usual M-RoPE.
+const MROPE_PLANES: usize = 3;
+
+/// Builds a stack's layer from its weights, whole, for the device `LayerLoad` names.
+pub type BuildLayer<A, F> =
+    Box<dyn Fn(&LayerLoad<'_>, ShardedVarBuilder) -> Result<DecoderLayer<A, F>> + Send + Sync>;
+
+/// The planes of positions a stack's M-RoPE reads over text.
+#[derive(Clone, Copy)]
+pub struct TextPlanes {
+    pub count: usize,
+    /// Whether each plane counts the tokens, or the first alone and the rest are zero.
+    pub every_counts: bool,
 }
 
-impl LayerRebuild {
-    // layer `layer_idx` on `device` from `vb_m` (the stack's own, or another checkpoint's under the same path), with
-    // the modules it added to its tracker taken back out of it
-    fn layer(
-        &self,
-        layer_idx: usize,
-        device: &Device,
-        vb_m: &ShardedVarBuilder,
-    ) -> Result<(DecoderLayer<AttentionBlock, Ffn>, Vec<TrackedModule>)> {
-        let mapper = DummyDeviceMapper::new(device.clone());
-        let vb_m = vb_m.clone().set_device(device.clone());
-        let rope = |kind| -> Result<_> {
-            let rope = self
-                .spec
-                .rope(kind, &vb_m, device, self.is_gptx, self.dtype)?;
-            Ok(HashMap::from([(device.location(), Arc::new(rope))]))
-        };
-        let builder = StandardLayers {
-            spec: &self.spec,
-            ropes: rope(&self.spec.rope)?,
-            local_ropes: self.spec.local_rope.as_ref().map(rope).transpose()?,
-        };
-        let comm = mapper.get_comm_for(layer_idx)?;
-        let load = LayerLoad {
-            mapper: &mapper,
-            layer_idx,
-            loading_isq: false,
-            comm: &comm,
-            device,
-            attention: &self.attention,
-        };
-        let shape = self.spec.shape();
-        let before = vb_m.tracker().get().len();
-        let layer = build_layer(
-            &builder,
-            &shape,
-            &load,
-            vb_m.pp(shape.module_names.layers).pp(layer_idx),
-        )?;
-        let modules = vb_m.tracker().get().split_off(before);
-        Ok((layer, modules))
+impl Default for TextPlanes {
+    fn default() -> Self {
+        Self {
+            count: MROPE_PLANES,
+            every_counts: true,
+        }
     }
 }
 
-struct Layer {
-    layer: DecoderLayer<AttentionBlock, Ffn>,
-    layer_idx: usize,
-    window: Option<usize>,
-    modules: Vec<TrackedModule>,
+/// What rebuilds a stack's layers.
+pub(super) struct LayerRebuild<A, F> {
+    pub build: BuildLayer<A, F>,
+    /// The layers built and run together: one each, or a layer with those that read what it leaves them.
+    pub units: Vec<Range<usize>>,
+    pub vb_m: ShardedVarBuilder,
+    pub attention: AttentionImplementation,
+    pub names: ModuleNames,
+    pub quantization_config: Option<QuantizedConfig>,
+    pub vocab_size: usize,
+    pub embed_dim: usize,
+    pub hidden_size: usize,
+    /// The untied head's prefix, and whether it has a bias.
+    pub head: Option<(String, bool)>,
+    pub planes: TextPlanes,
 }
 
-impl StreamedLayer for Layer {
+struct Unit<A, F> {
+    layers: Vec<(usize, DecoderLayer<A, F>)>,
+    modules: Vec<TrackedModule>,
+    planes: TextPlanes,
+}
+
+impl<A: LayerAttention, F: LayerFfn> StreamedLayer for Unit<A, F> {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (batch, tokens) = (xs.dim(0)?, xs.dim(1)?);
-        let ids = Tensor::zeros((batch, tokens), DType::U32, xs.device())?;
-        let mask = CausalMasker.make_causal_mask(
-            &ids,
-            &NotACache,
-            xs.dtype(),
-            &CausalMaskConfig {
-                sliding_window: self.window,
-                ..Default::default()
-            },
-        )?;
-        let mask = DeviceMappedMask::from_single(mask).get(xs.device());
-        let (offsets, context_lens, position_ids) = (
-            vec![0; batch],
-            vec![(0, tokens); batch],
-            vec![tokens; batch],
-        );
-        let flash = FlashParams::empty(true);
-        let mut ctx =
-            ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash);
-        self.layer
-            .forward(xs, &mask, None, &mut ctx, self.layer_idx, None)
+        WholeRun::over(xs, None, |run| {
+            let mut xs = xs.clone();
+            for (layer_idx, layer) in &self.layers {
+                let attn = &layer.self_attn;
+                let mask = run.mask(attn.sliding_window())?;
+                let planes = self.planes.of_text(run)?;
+                if let Some(tables) = attn.rope_tables(&planes, run.dtype) {
+                    let (cos, sin) = tables?;
+                    run.ctx.set_rope_tables(cos, sin);
+                }
+                let mut cache = attn.needs_cache().then(|| run.cache());
+                xs = layer.forward(&xs, &mask, cache.as_mut(), &mut run.ctx, *layer_idx, None)?;
+            }
+            Ok(xs)
+        })
     }
 
     fn modules(&self) -> &[TrackedModule] {
@@ -110,25 +87,76 @@ impl StreamedLayer for Layer {
     }
 }
 
-impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
-    // layer `layer` rebuilt from `vb_m`, the stack's module root or another checkpoint's at its path
-    fn layer_from(
+impl TextPlanes {
+    // `(plane, batch, tokens)` positions
+    fn of_text(&self, run: &WholeRun<'_>) -> Result<Tensor> {
+        let count = run.positions()?.unsqueeze(0)?;
+        if self.every_counts {
+            return count.repeat((self.count, 1, 1));
+        }
+        let rest = Tensor::zeros(
+            (self.count - 1, run.batch, run.tokens),
+            DType::U32,
+            run.device,
+        )?;
+        Tensor::cat(&[&count, &rest], 0)
+    }
+}
+
+impl<A: LayerAttention, F: LayerFfn> LayerRebuild<A, F> {
+    // unit `unit` on `device` from `vb_m` (the stack's own, or another checkpoint's under the same path), with the
+    // modules it added to its tracker taken back out of it
+    fn unit(
         &self,
-        layer: usize,
+        unit: usize,
         device: &Device,
         vb_m: &ShardedVarBuilder,
     ) -> Result<Box<dyn StreamedLayer>> {
-        let Some(rebuild) = &self.stack.rebuild else {
-            inference_tensor::bail!("this decoder stack does not rebuild its layers");
-        };
-        let (built, modules) = rebuild.layer(layer, device, vb_m)?;
-        let window = built.self_attn.sliding_window();
-        Ok(Box::new(Layer {
-            layer: built,
-            layer_idx: layer,
-            window,
+        let mapper = DummyDeviceMapper::new(device.clone());
+        let vb_l = vb_m
+            .clone()
+            .set_device(device.clone())
+            .pp(self.names.layers);
+        let before = vb_l.tracker().get().len();
+        let mut layers = Vec::new();
+        for layer_idx in self.units[unit].clone() {
+            let comm = mapper.get_comm_for(layer_idx)?;
+            let load = LayerLoad {
+                mapper: &mapper,
+                layer_idx,
+                loading_isq: false,
+                comm: &comm,
+                device,
+                attention: &self.attention,
+            };
+            layers.push((layer_idx, (self.build)(&load, vb_l.pp(layer_idx))?));
+        }
+        let modules = vb_l.tracker().get().split_off(before);
+        Ok(Box::new(Unit {
+            layers,
             modules,
+            planes: self.planes,
         }))
+    }
+}
+
+impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
+    fn rebuild(&self) -> Result<&LayerRebuild<A, F>> {
+        self.stack.rebuild.as_ref().ok_or_else(|| {
+            inference_tensor::Error::msg("this decoder stack does not rebuild its layers")
+        })
+    }
+
+    /// The planes of positions this model gives its M-RoPE over text, for a run that streams its layers.
+    pub fn set_text_planes(&mut self, planes: TextPlanes) {
+        if let Some(rebuild) = &mut self.stack.rebuild {
+            rebuild.planes = planes;
+        }
+    }
+
+    /// The model as the layers a run builds one at a time, where its stack rebuilds them.
+    pub fn layer_stream(&self) -> Option<&dyn LayerStream> {
+        self.stack.rebuild.as_ref().map(|_| self as _)
     }
 }
 
@@ -137,18 +165,23 @@ impl<A: LayerAttention, F: LayerFfn> LayerStream for CausalLm<A, F> {
         self.stack
             .rebuild
             .as_ref()
-            .map_or(self.stack.layers.len(), |rebuild| rebuild.spec.num_layers())
+            .map_or(0, |rebuild| rebuild.units.len())
+    }
+
+    fn checkpoint_layers(&self, layer: usize) -> Vec<usize> {
+        self.stack.rebuild.as_ref().map_or_else(
+            || vec![layer],
+            |rebuild| rebuild.units[layer].clone().collect(),
+        )
     }
 
     fn embed(&self, ids: &Tensor) -> Result<Tensor> {
-        self.stack.embed(ids)
+        self.stack.spread(self.stack.embed(ids)?)
     }
 
     fn build_layer(&self, layer: usize, device: &Device) -> Result<Box<dyn StreamedLayer>> {
-        let Some(rebuild) = &self.stack.rebuild else {
-            inference_tensor::bail!("this decoder stack does not rebuild its layers");
-        };
-        self.layer_from(layer, device, &rebuild.vb_m)
+        let rebuild = self.rebuild()?;
+        rebuild.unit(layer, device, &rebuild.vb_m)
     }
 
     fn build_layer_from(
@@ -157,17 +190,58 @@ impl<A: LayerAttention, F: LayerFfn> LayerStream for CausalLm<A, F> {
         device: &Device,
         weights: &ShardedVarBuilder,
     ) -> Result<Box<dyn StreamedLayer>> {
-        let Some(rebuild) = &self.stack.rebuild else {
-            inference_tensor::bail!("this decoder stack does not rebuild its layers");
-        };
-        self.layer_from(layer, device, &weights.pp(rebuild.vb_m.prefix()))
+        let rebuild = self.rebuild()?;
+        rebuild.unit(layer, device, &weights.pp(rebuild.vb_m.prefix()))
+    }
+
+    fn embed_from(&self, ids: &[Tensor], weights: &ShardedVarBuilder) -> Result<Vec<Tensor>> {
+        let rebuild = self.rebuild()?;
+        let table = rebuild.embedding(weights)?;
+        ids.iter()
+            .map(|ids| self.stack.spread(self.stack.embed_with(&*table, ids)?))
+            .collect()
+    }
+
+    fn head_from(
+        &self,
+        device: &Device,
+        weights: &ShardedVarBuilder,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        let rebuild = self.rebuild()?;
+        let weights = weights.clone().set_device(device.clone());
+        match &rebuild.head {
+            Some((prefix, bias)) => ReplicatedLayer::new(
+                rebuild.hidden_size,
+                rebuild.vocab_size,
+                &rebuild.quantization_config,
+                *bias,
+                weights.pp(prefix),
+            ),
+            None => rebuild.embedding(&weights),
+        }
     }
 
     fn final_norm(&self, xs: &Tensor) -> Result<Tensor> {
-        self.stack.norm.forward(&xs.to_device(&self.stack.device)?)
+        self.stack
+            .collapse_and_norm(&xs.to_device(&self.stack.device)?)
     }
 
     fn head(&self) -> Arc<dyn QuantMethod> {
         self.lm_head.clone()
+    }
+
+    fn finish_logits(&self, logits: Tensor) -> Result<Tensor> {
+        self.finish_logits(logits)
+    }
+}
+
+impl<A, F> LayerRebuild<A, F> {
+    fn embedding(&self, weights: &ShardedVarBuilder) -> Result<Arc<dyn QuantMethod>> {
+        embedding(
+            self.vocab_size,
+            self.embed_dim,
+            weights.pp(self.vb_m.prefix()).pp(self.names.embed_tokens),
+            &self.quantization_config,
+        )
     }
 }
