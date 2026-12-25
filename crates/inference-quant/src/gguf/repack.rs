@@ -1,6 +1,8 @@
 //! Inverses of ik_llama.cpp's `repack_*`: its `_R4` / `_R8` types interleave 4 or 8 rows of a base type's blocks.
 
+use half::f16;
 use inference_tensor::Result;
+use inference_tensor::quantized::{q1_q2, tq};
 
 const QK: usize = 32;
 const QK_K: usize = 256;
@@ -29,6 +31,8 @@ const IQ2_K: u32 = 137;
 const IQ3_K: u32 = 138;
 const IQ4_K: u32 = 139;
 const IQ5_K: u32 = 140;
+const PQ2_0: u32 = 142;
+const PTQ1_0: u32 = 143;
 const IQ4_KS: u32 = 144;
 const IQ5_KS: u32 = 152;
 // IQ4_KS / IQ5_KS rows lead with an f32 scale; a repacked group leads with its rows' scales
@@ -50,8 +54,10 @@ const fn r8(id: u32, base: u32) -> Repacked {
     Repacked { id, base, rows: 8 }
 }
 
-const REPACKED: [Repacked; 24] = [
+const REPACKED: [Repacked; 26] = [
     r8(159, Q1_0),
+    r8(160, PQ2_0),
+    r8(161, PTQ1_0),
     r8(202, Q4_0),
     r4(206, Q5_0),
     r8(208, Q8_0),
@@ -116,6 +122,8 @@ fn layout(base: u32) -> Layout {
             MXFP4 => (QK, MXFP4_BYTES, 0, mxfp4),
             Q1_0 => (QK1_0, Q1_0_BYTES, 0, q1_0),
             Q2_0 => (QK2_0, Q2_0_BYTES, 0, q2_0),
+            PQ2_0 => (q1_q2::QK_PQ2_0, q1_q2::PQ2_0_BLOCK_BYTES, 0, q2_0),
+            PTQ1_0 => (tq::QK_PTQ1_0, tq::PTQ1_0_BLOCK_BYTES, 0, ptq1_0),
             IQ2_K => (QK_K, IQ2_K_BYTES, 0, iq2_k),
             IQ3_K => (QK_K, IQ3_K_BYTES, 0, iq3_k),
             IQ4_K => (QK_K, IQ4_K_BYTES, 0, iq4_k),
@@ -677,16 +685,46 @@ const QK2_0: usize = 64;
 const Q2_0_BYTES: usize = HALF + QK2_0 / 4;
 const Q2_0_R8_QS: usize = 8 * HALF;
 
-// repack_q2_0 transposes the 2-bit codes of each 4 source bytes: packed byte i's code t is code i of source byte t
+// repack_q2_0 (and repack_pq2_0_r8) transposes the 2-bit codes of each 4 source bytes: packed byte i's code t is code i
+// of source byte t
 fn q2_0(src: &[u8], k: usize, dst: &mut [u8]) {
     dst[..HALF].copy_from_slice(&src[HALF * k..HALF * (k + 1)]);
-    for l in 0..4 {
+    for l in 0..(dst.len() - HALF) / 4 {
         let packed = &src[Q2_0_R8_QS + 32 * l + 4 * k..][..4];
         for t in 0..4 {
             dst[HALF + 4 * l + t] =
                 (0..4).fold(0, |byte, i| byte | (packed[i] >> (2 * t) & 3) << (2 * i));
         }
     }
+}
+
+const PTQ1_0_R8_QS: usize = 8 * HALF;
+// An IQ1_BN block: 64 trits as 12 bytes of five and one of four, whose digit i is element 16 * i + 15
+const IQ1_BN_ELEMS: usize = 64;
+const IQ1_BN_BYTES: usize = 13;
+const IQ1_BN_EXTRA: usize = 12;
+const IQ1_BN_POW3: [u8; 5] = [81, 27, 9, 3, 1];
+
+fn iq1_bn_trit(block: &[u8], i: usize) -> u8 {
+    let (group, at) = (i / 16, i % 16);
+    let (byte, digit) = match at {
+        15 => (IQ1_BN_EXTRA, group),
+        _ => (3 * group + at / 5, at % 5),
+    };
+    let v = u16::from(block[byte].wrapping_mul(IQ1_BN_POW3[digit]));
+    ((3 * v) >> 8) as u8
+}
+
+// repack_ptq1_0_r8 interleaves the rows' codes four at a time and packs them as IQ1_BN blocks
+fn ptq1_0(src: &[u8], k: usize, dst: &mut [u8]) {
+    let d = f16::from_le_bytes([src[HALF * k], src[HALF * k + 1]]);
+    let blocks = &src[PTQ1_0_R8_QS..];
+    let codes = std::array::from_fn(|i| {
+        let at = 32 * (i / 4) + 4 * k + i % 4;
+        let block = &blocks[at / IQ1_BN_ELEMS * IQ1_BN_BYTES..][..IQ1_BN_BYTES];
+        iq1_bn_trit(block, at % IQ1_BN_ELEMS)
+    });
+    super::iq_quantize::write_ptq1_0(&tq::pack_ptq1_0(d, &codes), dst);
 }
 
 const IQ4_XS_BYTES: usize = 2 * HALF + QK_K / 64 + QK_K / 2;

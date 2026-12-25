@@ -88,7 +88,11 @@ pub fn writable_types() -> impl Iterator<Item = GgufType> {
     let raw = GgufType::RAW_BLOCKS
         .into_iter()
         .filter(|ty| iq_quantize::can_quantize(*ty));
-    CANDLE_WRITABLE.into_iter().map(GgufType::from).chain(raw)
+    CANDLE_WRITABLE
+        .into_iter()
+        .map(GgufType::from)
+        .chain(raw)
+        .chain([GgufType::Pq2_0])
 }
 
 /// A tensor type by its llama.cpp name (`q4_k`, `iq4_ks`), if this module writes it.

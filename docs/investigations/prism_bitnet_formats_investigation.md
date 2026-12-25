@@ -1,0 +1,118 @@
+# Prism's ternary types and the rest of ik_llama.cpp's
+
+`PTQ1_0`, `PQ2_0`, the BitNet types, the `_R16` layouts and the other types ik_llama.cpp defines that this engine does not
+read. The four low-bit types before them (Q1_0, Q2_0, TQ1_0, TQ2_0) are in `vulkan_low_bit_kernels_investigation.md`.
+
+## Run 1 - 2026-12-25 15:03
+
+**Question:** which of these types occur in files people have published?
+
+**Command:** a script over Hugging Face's public search API and each GGUF's header (range requests of 4 MB), counting tensor
+types; about 60 repositories found by the types' and families' names. References: llama.cpp `db5c038`, ik_llama.cpp
+`e311981` (both of today).
+
+**Finding:**
+
+| type | id | published in |
+| --- | --- | --- |
+| `PTQ1_0` | 143 | Prism's Ternary-Bonsai 2 and 2.5 (2B to 27B, millions of downloads) and many finetunes; a drafter's embedding |
+| `PQ2_0` | 142 | the same families, and the first Ternary-Bonsai (1.7B to 27B) |
+| `I2_S` | 36 | microsoft/bitnet-b1.58-2B-4T, bitnet-embedding-0.6b, VibeVoice-ASR; tiiuae's Falcon3 and Falcon-E 1.58bit (`llama`) |
+| `IQ2_BN`, `IQ2_BN_R4` | 135, 335 | one BitNet 2B repository, one file each |
+| `IQ4_KS_R16` | 345 | an Inkling 2 Mini file (24 tensors beside 25 IQ4_KS) |
+| `Q6_0` | 133 | one Qwen4 35B file: its per-layer embedding |
+| `NVFP4_KS`, `F8_E4M3_KS`, `F8_E4M3_B128` | 168-170 | FP4/FP8 conversions of Qwen3, LFM2.5, Qwen3.8, Qwen4 and Inkling 2 (8.8 GB and up) |
+| `IQ4_NT`, `IQ3_NT` | 171, 172 | one repository: Llama 3.1 8B (3.5 GB and up), Qwen3.8 27B, Inkling 2 Mini |
+| Agention's six trellis types | 144-149 in the files | "Gyro" files of Qwen3.8-Flash-Next, Qwen4 35B, Inkling 2 (7.7 GB and up), millions of downloads |
+| `IQ1_BN`, `IQ3_KS_R16`, `IQ5_KS_R16`, `Q8_0_R16`, `BF16_R16`, `PTQ1_0_R8`, `PQ2_0_R8`, `IQ1_S_R4`, `IQ1_M_R4` | | no file found |
+
+Two traps in the ids. Agention's files store their types under 144 to 149, which are IQ4_KS, IQ2_KS, IQ4_KSS and three
+activation types in ik_llama.cpp; the key `agention.trellis.state_bits` tells the two apart. And the files named `Q2_0` in
+the first Ternary-Bonsai repositories have PQ2_0's size under Q2_0's id (42): blocks of 128 written by a fork before the id
+was settled; the same repositories have a `PQ2_0` file and a `Q2_0_g64` one.
+
+**Implies:** PTQ1_0 deserves kernels of its own (its scale spans 128 values, so it is no TQ1_0). PQ2_0's packing is Q2_0's with
+one scale for two blocks: it converts without loss, 34 bytes to 36. An Agention file must not be read as IQ4_KS.
+
+## Run 2 - 2026-12-25 15:33
+
+**Question:** do PTQ1_0 and PQ2_0 encode, load and multiply right on every backend that builds here?
+
+**Commands:** `make_goldens.py` (the references' own quantizers, compiled out of the two checkouts: 1024 values, thresholds
+included) and `make_low_bit_goldens.py` (ik_llama.cpp's repack functions); then
+`cargo nextest run -p inference-quant -p inference-tensor --features cuda --profile cuda` and
+`cargo nextest run -p inference-vulkan -p inference-tensor -p inference-nn --features vulkan`.
+
+**Finding:** the CUDA run passed whole (614 tests). The Vulkan run passed but for the two op matrix tests: they build a layer from
+the bytes the encoder wrote, and PQ2_0 has no dequantizer, since a PQ2_0 tensor turns into Q2_0 while the archive reads
+it. The helper that builds those layers now converts as the archive does.
+
+Making the goldens turned up a fault in the encoders already there: llama.cpp divides by the f32 maximum and only then
+rounds the scale to f16, while the TQ1_0 and TQ2_0 encoders here (CPU, CUDA and Vulkan) divided by the rounded scale. A
+value just past half the maximum became 0 instead of 1. Two of the goldens' values sit there.
+
+The CUDA instance adds a library of 715 KB (sm86, uncompressed; TQ1_0's is 703 KB, Q1_0's 674 KB).
+
+**Implies:** no Vulkan or CPU shape is left out; the published file's logits come next.
+
+## Run 3 - 2026-12-25 15:39
+
+**Question:** do the published files give the reference's logits?
+
+**Commands:** ik_llama.cpp's `llama-perplexity --kl-divergence-base` (CPU, wikitext-2, chunks of 512) on Ternary-Bonsai-2-2B,
+then `inference quantize kld --resident --device {cuda:0,vulkan:0,cpu}`; and a script comparing the dequantized values of the
+repository's Q2_0, PQ2_0 and PTQ1_0 files.
+
+**Finding:** the three files hold the same values, bit for bit (151 of 151 tensors). But every one of them scores as noise here: mean KLD
+11.9, perplexity 1.6 million against 20.8, and the PTQ1_0 file scores exactly as the Q2_0 file does, which loaded before
+this work. The type is not at fault: the second generation's files list `prism.hadamard.*` keys. Their weights are stored
+rotated, and each matmul's input must be multiplied by signs and a Walsh-Hadamard matrix of 512 first (the embedding's
+output by the inverse). Headers read: Ternary-Bonsai-2 2B, 4B, 27B and 2.5 27B have the keys, the first Ternary-Bonsai
+(1.7B, 27B) does not.
+
+**Implies:** the rotation is a feature of the models, not of the types, and is not built here. Such a file loaded without a
+word and answered noise; it is now refused with the key's name. The logits are checked on the first generation instead.
+
+## Run 4 - 2026-12-25 15:42
+
+**Question:** would a GPU encoder for Q1_0 and Q2_0 pay?
+
+**Command:** `inference quantize gguf` on a 2.0 GB BF16 file (page cache warm), its blocks' matrices to each type, twice.
+
+**Finding:** seconds for the whole command: Q1_0 on the CPU 3.5 and 3.3, Q2_0 on the CPU 3.0 and 3.2, TQ2_0 on the CPU 3.6 and 3.0,
+TQ2_0 on CUDA 4.6 and 3.9.
+
+**Implies:** no. These encoders are one pass without a search; the GPU's start costs more than they do. Nothing calls Vulkan's
+encoders of these types but their tests.
+
+## Run 5 - 2026-12-25 15:58
+
+**Question:** do PQ2_0 and PTQ1_0 give the reference's logits on a model without the rotation?
+
+**Commands:** Ternary-Bonsai-1.7B, the published PQ2_0 file and a PTQ1_0 one whose codes a script repacked from it without loss;
+ik_llama.cpp's `llama-perplexity --kl-divergence-base` on the CPU, then `inference quantize kld` against that. Our side needs
+`--tok-model-id` here, since the files state a YaRN scaling that Qwen3's config synthesis refuses.
+
+**Finding:** the first scores were a mean KLD of 0.024 (8 chunks, CUDA, Vulkan and CPU within 0.0005 of each other, PTQ1_0 the same as
+PQ2_0). That is 50 times our int8 activations' own noise, so something else differed. The files ask for YaRN with a factor
+of 4; the Qwen3 model here has no YaRN at all and drops the config's `rope_scaling` without a word (removing it from the config
+changes no digit). With the factor and the type patched out of both files, 4 chunks, against ik_llama.cpp's PTQ1_0:
+
+| file | CUDA | Vulkan | CPU |
+|---|---|---|---|
+| PTQ1_0 | 0.00051 | 0.00023 | 0.00017 |
+| PQ2_0 | 0.00051 | 0.00023 | 0.00017 |
+
+Perplexity 16.4095 against 16.4070. The earlier 0.024 is the missing YaRN and nothing of the types.
+
+Vulkan's PQ2_0 expert stacks convert BF16 and F16 activations once more than Q2_0's: the fused Vulkan loader copies stacks out
+of the file's mapping, and a converted tensor has none, as with every CPU-repacked file. The int8 kernels are the same. Recorded
+in the op matrix's gap lists.
+
+**Break probes:** a flipped bit in the PQ2_0 conversion, and the f16-rounded maximum in the encoders, each fail their tests. A
+wrong power of three in the Vulkan unpacking passes inference-vulkan's tests, which compare a kernel with the embedding shader
+over the same unpacking, and inference-tensor's, which compare two kernels; inference-nn's
+`vulkan_gguf_block_weights_match_their_dequantized_rows` covers it, and fails with the wrong
+power.
+
+**Implies:** the two types are done. YaRN for Qwen3 is a separate fault.

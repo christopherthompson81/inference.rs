@@ -3321,6 +3321,7 @@ pub(crate) fn block_type(kind: crate::vulkan::BlockKind) -> BlockType {
         K::Tq2_0 => BlockType::TQ2_0,
         K::Q1_0 => BlockType::Q1_0,
         K::Q2_0 => BlockType::Q2_0,
+        K::Ptq1_0 => BlockType::PTQ1_0,
     }
 }
 
@@ -3368,6 +3369,7 @@ pub(crate) fn block_kind(ty: BlockType) -> crate::vulkan::BlockKind {
         BlockType::TQ2_0 => K::Tq2_0,
         BlockType::Q1_0 => K::Q1_0,
         BlockType::Q2_0 => K::Q2_0,
+        BlockType::PTQ1_0 => K::Ptq1_0,
     }
 }
 
@@ -8651,6 +8653,7 @@ mod tests {
             BlockKind::Tq2_0,
             BlockKind::Q1_0,
             BlockKind::Q2_0,
+            BlockKind::Ptq1_0,
         ] {
             let ty = super::block_type(kind);
             let file_row = super::file_row_bytes(ty, cols);

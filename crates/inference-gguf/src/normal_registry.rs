@@ -694,6 +694,8 @@ const QWEN4EXP_TENSORS: &[&str] = QWEN35_MOE_TENSORS;
 const SHORTCONV_TENSORS: &[&str] = &[".shortconv.conv.", ".shortconv.in_proj."];
 
 const GLM_MROPE_UNSUPPORTED: &[&str] = &[];
+// weights stored under a signed Hadamard rotation (Ternary-Bonsai 2): without rotating the activations they give noise
+const COMMON_UNSUPPORTED: &[&str] = &["prism.hadamard.version"];
 
 const LLAMA_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::Llama,
@@ -2420,7 +2422,7 @@ impl GgufSchema {
             }
         }
 
-        for pattern in self.unsupported_metadata {
+        for pattern in COMMON_UNSUPPORTED.iter().chain(self.unsupported_metadata) {
             if descriptor.has_metadata(pattern) {
                 return Err(NormalGgufRegistryError::UnsupportedMetadata {
                     architecture: self.architecture,
@@ -3003,6 +3005,17 @@ mod tests {
             valid_fixture(schema, &["{arch}.attention.temperature_scale"], &[]);
         let descriptor = descriptor_from_fixture(schema, &metadata, &tensors);
         assert!(schema.validate(&descriptor).is_ok());
+
+        let schema = schema_for(CanonicalGgufArchitecture::Qwen3);
+        let (metadata, tensors) = valid_fixture(schema, &["prism.hadamard.version"], &[]);
+        let descriptor = descriptor_from_fixture(schema, &metadata, &tensors);
+        assert!(matches!(
+            schema.validate(&descriptor),
+            Err(NormalGgufRegistryError::UnsupportedMetadata {
+                pattern: "prism.hadamard.version",
+                ..
+            })
+        ));
     }
 
     #[test]

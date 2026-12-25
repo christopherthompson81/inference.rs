@@ -1488,6 +1488,21 @@ fn quant_linear(
     Ok(Arc::new(layer))
 }
 
+// a weight stored as `ty`, as the archive would hand it over
+fn stored_binding(ty: GgufType, dims: &[usize], bytes: Vec<u8>) -> Result<PackedBinding<'static>> {
+    let stored = GgufDType::new(ty.id());
+    let cols = dims.last().copied().unwrap_or(1);
+    let (dtype, data) = match stored.loaded_as().gguf_type() {
+        Some(loaded) if loaded != ty => (loaded, super::archive::as_loaded(stored, cols, &bytes)?),
+        _ => (ty, bytes),
+    };
+    Ok(PackedBinding {
+        dtype,
+        dims: dims.to_vec(),
+        data: data.into(),
+    })
+}
+
 /// A linear layer over GGUF blocks of `ty`, built as the GGUF loader builds one (no bias or scale).
 pub fn gguf_linear(
     ty: GgufType,
@@ -1496,12 +1511,13 @@ pub fn gguf_linear(
     device: &Device,
     multi_row_decode: bool,
 ) -> Result<Arc<dyn QuantMethod>> {
-    let weight = PackedBinding {
-        dtype: ty,
-        dims: dims.to_vec(),
-        data: bytes.into(),
-    };
-    quant_linear(weight, None, None, device, multi_row_decode)
+    quant_linear(
+        stored_binding(ty, dims, bytes)?,
+        None,
+        None,
+        device,
+        multi_row_decode,
+    )
 }
 
 /// As [`gguf_linear`], with a bias (`(experts, rows)` for an expert stack).
@@ -1512,12 +1528,7 @@ pub fn gguf_linear_b(
     bias: Option<Tensor>,
     device: &Device,
 ) -> Result<Arc<dyn QuantMethod>> {
-    let weight = PackedBinding {
-        dtype: ty,
-        dims: dims.to_vec(),
-        data: bytes.into(),
-    };
-    quant_linear(weight, bias, None, device, false)
+    quant_linear(stored_binding(ty, dims, bytes)?, bias, None, device, false)
 }
 
 // A row-scaled row keeps one scale for its whole length, so no column split lines up with it
@@ -1967,7 +1978,7 @@ mod tests {
         bytes.extend_from_slice(&2u32.to_le_bytes());
         bytes.extend_from_slice(&256u64.to_le_bytes());
         bytes.extend_from_slice(&1u64.to_le_bytes());
-        bytes.extend_from_slice(&161u32.to_le_bytes());
+        bytes.extend_from_slice(&219u32.to_le_bytes());
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.resize(align(bytes.len(), 32), 0);
         bytes.extend_from_slice(&[0; 66]);
@@ -3000,10 +3011,10 @@ mod tests {
             GgufTensorBinding::tensor("unsupported.weight"),
         );
         let error = GgufWeightSource::new(archive, &bindings, DType::F32)
-            .expect_err("PTQ1_0_R8 must be rejected before model construction")
+            .expect_err("IQ1_S_R4 must be rejected before model construction")
             .to_string();
         assert!(error.contains("unsupported.weight"));
-        assert!(error.contains("PTQ1_0_R8 (161)"));
+        assert!(error.contains("IQ1_S_R4 (219)"));
         assert!(error.contains("Q2_K through Q8_K"));
         Ok(())
     }

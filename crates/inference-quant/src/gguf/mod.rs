@@ -1,4 +1,5 @@
 pub mod archive;
+mod convert;
 pub mod cpu;
 mod cpu_dense;
 mod cpu_dot;

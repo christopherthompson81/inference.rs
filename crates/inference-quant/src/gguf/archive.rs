@@ -22,7 +22,7 @@ use inference_tensor::{
 };
 use memmap2::{Mmap, MmapOptions};
 
-use super::repack;
+use super::{convert, repack};
 
 pub(crate) const DEFAULT_ALIGNMENT: usize = 32;
 // an MTP head file's keys that describe the model it extends
@@ -144,6 +144,8 @@ impl GgufDType {
             139 => "IQ4_K",
             140 => "IQ5_K",
             141 => "IQ6_K",
+            142 => "PQ2_0",
+            143 => "PTQ1_0",
             144 => "IQ4_KS",
             145 => "IQ2_KS",
             146 => "IQ4_KSS",
@@ -203,10 +205,19 @@ impl GgufDType {
 
     // ik_llama.cpp's CPU-repacked types without an inverse here (IQ1_S_R4 / IQ1_M_R4 are their own quantizations)
     pub const fn is_unsupported_repack(self) -> bool {
-        matches!(
-            self.0,
-            160 | 161 | 219 | 229 | 230 | 233 | 335 | 345 | 397..=399
-        )
+        matches!(self.0, 219 | 229 | 230 | 233 | 335 | 345 | 397..=399)
+    }
+
+    /// The type a tensor of this stored type is read as.
+    pub const fn loaded_as(self) -> Self {
+        let plain = match self.repacked_base() {
+            Some(base) => base,
+            None => self,
+        };
+        match convert::loaded_as(plain.0) {
+            Some(id) => Self(id),
+            None => plain,
+        }
     }
 
     const fn sized_as(self) -> u32 {
@@ -221,7 +232,7 @@ impl GgufDType {
             0 | 1 | 24..=28 | 30 | 43 => Some(1),
             2 | 3 | 6..=9 | 20 | 39 => Some(32),
             40 | 42 => Some(64),
-            41 => Some(128),
+            41 | 142 | 143 => Some(128),
             10..=19 | 21..=23 | 29 | 34 | 35 | 137..=141 | 144..=146 | 152..=158 => Some(256),
             _ => None,
         }
@@ -266,6 +277,8 @@ impl GgufDType {
             139 => Some(144),
             140 => Some(176),
             141 => Some(212),
+            142 => Some(34),
+            143 => Some(28),
             144 => Some(136),
             145 => Some(70),
             146 => Some(128),
@@ -408,7 +421,7 @@ pub struct GgufTensorInfo {
     relative_offset: u64,
     data_range: Option<Range<usize>>,
     storage_range: Range<usize>,
-    // differs from `dtype` for a CPU-repacked tensor, whose rows are de-interleaved on every read
+    // differs from `dtype` for a CPU-repacked tensor or one of a type that converts, which every read does
     stored_dtype: GgufDType,
 }
 
@@ -425,7 +438,7 @@ impl GgufTensorInfo {
         self.dtype
     }
 
-    /// The dtype as written in the file, which differs from `dtype` for CPU-repacked tensors.
+    /// The dtype as written in the file, which differs from `dtype` where reading converts it.
     pub const fn stored_dtype(&self) -> GgufDType {
         self.stored_dtype
     }
@@ -454,10 +467,12 @@ impl GgufTensorInfo {
         self.data_range.as_ref().map(Range::len)
     }
 
-    /// The tensor's byte length, or why it has none.
+    /// The bytes the tensor is read as, or why it has none.
     pub fn exact_byte_len(&self) -> Result<usize> {
-        if let Some(range) = &self.data_range {
-            return Ok(range.len());
+        if self.data_range.is_some()
+            && let Some(len) = self.dtype.tensor_byte_len(&self.name, &self.shape)?
+        {
+            return Ok(len);
         }
         let dtype = self.stored_dtype;
         if dtype.is_unsupported_repack() {
@@ -476,7 +491,7 @@ impl GgufTensorInfo {
     }
 }
 
-/// A tensor's bytes: borrowed from the mapping, or owned when they were unpacked from a CPU-repacked layout.
+/// A tensor's bytes: borrowed from the mapping, or owned when reading converted them.
 #[derive(Clone, Debug)]
 pub struct GgufTensorData<'a> {
     info: &'a GgufTensorInfo,
@@ -968,15 +983,15 @@ impl GgufArchive {
             Cow::Borrowed(stored)
         } else {
             let cols = info.shape.last().copied().unwrap_or(1);
-            let unpacked = repack::unpack(info.stored_dtype.raw(), cols, stored)
+            let converted = as_loaded(info.stored_dtype, cols, stored)
                 .map_err(|err| err.context(format!("GGUF tensor `{name}`")))?;
-            Cow::Owned(unpacked)
+            Cow::Owned(converted)
         };
         Ok(GgufTensorData { info, bytes })
     }
 
     /// A tensor's blocks as they sit in its shard's mapping (shard, byte range), when stored as read: little-endian
-    /// and not CPU-repacked.
+    /// and not converted.
     pub fn mapped_range(&self, name: &str) -> Option<(usize, Range<usize>)> {
         let info = self.tensors.get(name)?;
         let little = self.shards.get(info.shard_index)?.endian == GgufEndian::Little;
@@ -1007,6 +1022,18 @@ impl GgufArchive {
             device,
         )
     }
+}
+
+// `stored`, rows of `cols` elements of a type that loads as another, as that type
+pub(super) fn as_loaded(ty: GgufDType, cols: usize, stored: &[u8]) -> Result<Vec<u8>> {
+    let (plain, bytes) = match ty.repacked_base() {
+        Some(base) => (base, Cow::Owned(repack::unpack(ty.raw(), cols, stored)?)),
+        None => (ty, Cow::Borrowed(stored)),
+    };
+    if convert::loaded_as(plain.raw()).is_none() {
+        return Ok(bytes.into_owned());
+    }
+    convert::convert(plain.raw(), cols, &bytes)
 }
 
 pub(super) fn qtensor_from_gguf_data(
@@ -1269,7 +1296,7 @@ impl ParsedShard {
             tensors.push(GgufTensorInfo {
                 name: raw.name.clone(),
                 shape: raw.shape.clone(),
-                dtype: raw.dtype.repacked_base().unwrap_or(raw.dtype),
+                dtype: raw.dtype.loaded_as(),
                 shard_index,
                 relative_offset: raw.offset,
                 data_range,
@@ -2175,6 +2202,7 @@ pub(crate) mod tests {
             "Q4_K_R4" => Some("q4_k_r4.weight"),
             "Q8_0_R8" => Some("q8_0_r8.weight"),
             "IQ4_KS_R4" => Some("iq4_ks_r4.weight"),
+            "PTQ1_0_R8" => Some("ptq1_0_r8.weight"),
             _ => None,
         };
         let goldens = repack::tests::goldens()
@@ -2191,7 +2219,7 @@ pub(crate) mod tests {
                 offset: None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(tensors.len(), 3);
+        assert_eq!(tensors.len(), 4);
         let file = write_test_gguf(&base_metadata(), &tensors, DEFAULT_ALIGNMENT);
         let archive = GgufArchive::open_file(file.path())?;
         for (name, g) in &goldens {
@@ -2210,6 +2238,51 @@ pub(crate) mod tests {
                 assert_eq!(qtensor.dtype(), dtype);
                 assert_eq!(qtensor.shape().dims(), [repack::tests::GOLDEN_ROWS, g.cols]);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pq2_0_tensors_read_as_q2_0_with_the_same_values() -> Result<()> {
+        let golden = repack::tests::goldens()
+            .into_iter()
+            .find(|g| g.ty == "PQ2_0_R8")
+            .expect("a PQ2_0_R8 golden");
+        let plain = golden.plain();
+        let shape = vec![repack::tests::GOLDEN_ROWS as u64, golden.cols as u64];
+        let tensor = |name, dtype, data| TestTensor {
+            name,
+            shape: shape.clone(),
+            dtype,
+            data,
+            offset: None,
+        };
+        let tensors = [
+            tensor("plain.weight", golden.base, plain.clone()),
+            tensor("repacked.weight", golden.id, golden.repacked()),
+        ];
+        let file = write_test_gguf(&base_metadata(), &tensors, DEFAULT_ALIGNMENT);
+        let archive = GgufArchive::open_file(file.path())?;
+        // d first, then four codes to a byte, the first lowest
+        let want = plain
+            .as_chunks::<34>()
+            .0
+            .iter()
+            .flat_map(|block| {
+                let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+                (0..128).map(move |j| d * (f32::from(block[2 + j / 4] >> (2 * (j % 4)) & 3) - 1.0))
+            })
+            .collect::<Vec<_>>();
+        for tensor in &tensors {
+            let info = archive.tensor_info(tensor.name)?;
+            assert_eq!(info.dtype().name(), "Q2_0");
+            assert_eq!(info.stored_dtype().raw(), tensor.dtype);
+            assert_eq!(info.byte_len(), Some(plain.len()));
+            let data = archive.tensor_data(tensor.name)?;
+            assert_eq!(info.exact_byte_len()?, data.bytes().len());
+            let ty = crate::GgufType::Q2_0;
+            assert_eq!(crate::dequantize_rows(ty, golden.cols, data.bytes())?, want);
+            assert!(archive.mapped_range(tensor.name).is_none());
         }
         Ok(())
     }

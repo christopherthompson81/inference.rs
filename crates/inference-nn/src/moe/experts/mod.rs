@@ -1368,7 +1368,7 @@ mod vulkan_block_tests {
             return bytes;
         }
         // where the type keeps its f16 d: first for the i-quants, last for Q3_K and the ternary types
-        let d_at = if matches!(ty, GgufType::Q3K | GgufType::Tq1_0 | GgufType::Tq2_0) {
+        let d_at = if ty == GgufType::Q3K || ty.scale_ends_block() {
             ty.type_size() - 2
         } else {
             0
@@ -1471,6 +1471,7 @@ mod vulkan_block_tests {
             (GgufType::Iq5Ks, BlockKind::Iq5Ks),
             (GgufType::Tq1_0, BlockKind::Tq1_0),
             (GgufType::Tq2_0, BlockKind::Tq2_0),
+            (GgufType::Ptq1_0, BlockKind::Ptq1_0),
             (GgufType::Q1_0, BlockKind::Q1_0),
             (GgufType::Q2_0, BlockKind::Q2_0),
         ] {
@@ -1525,6 +1526,7 @@ mod vulkan_block_tests {
         for (ty, kind, widths) in [
             (GgufType::Tq1_0, BlockKind::Tq1_0, [256usize, 768]),
             (GgufType::Tq2_0, BlockKind::Tq2_0, [256, 768]),
+            (GgufType::Ptq1_0, BlockKind::Ptq1_0, [128, 640]),
             (GgufType::Q1_0, BlockKind::Q1_0, [128, 640]),
             (GgufType::Q2_0, BlockKind::Q2_0, [64, 704]),
         ] {
@@ -1601,6 +1603,7 @@ mod vulkan_block_tests {
             GgufType::Iq4Ks,
             GgufType::Tq1_0,
             GgufType::Tq2_0,
+            GgufType::Ptq1_0,
             GgufType::Q1_0,
             GgufType::Q2_0,
         ] {
@@ -1757,6 +1760,7 @@ mod vulkan_block_tests {
             GgufType::Iq5Ks,
             GgufType::Tq1_0,
             GgufType::Tq2_0,
+            GgufType::Ptq1_0,
             GgufType::Q1_0,
             GgufType::Q2_0,
         ] {

@@ -1623,6 +1623,7 @@ gguf_iq_types!(
     (q2_0, "Q2_0"),
     (tq1_0, "TQ1_0"),
     (tq2_0, "TQ2_0"),
+    (ptq1_0, "PTQ1_0"),
     (iq4_xs, "IQ4_XS"),
     (iq2_xxs, "IQ2_XXS"),
     (iq2_xs, "IQ2_XS"),
@@ -1804,6 +1805,11 @@ pub(crate) const TYPE_LIBRARIES: &[(&str, super::kernel::GgufType, fn() -> Resul
         "tq2_0",
         super::kernel::GgufType::Tq2_0,
         tq2_0::ensure_loaded,
+    ),
+    (
+        "ptq1_0",
+        super::kernel::GgufType::Ptq1_0,
+        ptq1_0::ensure_loaded,
     ),
     (
         "iq4_xs",

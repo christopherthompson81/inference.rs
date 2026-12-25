@@ -123,7 +123,7 @@ mod tests {
             .collect();
         for (b, block) in bytes.chunks_exact_mut(size).enumerate() {
             let d = 0.002 + 0.0001 * (b % 7) as f32;
-            let at = if is_ternary(ty) { size - 2 } else { 0 };
+            let at = if ty.scale_ends_block() { size - 2 } else { 0 };
             block[at..at + 2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
         }
         bytes
@@ -153,6 +153,7 @@ mod tests {
             (GgufType::Q8_0, 3 * QK32),
             (GgufType::Tq1_0, 3 * QK_K),
             (GgufType::Tq2_0, 3 * QK_K),
+            (GgufType::Ptq1_0, 3 * QK_K / 2),
         ];
         for (seed, (ty, cols)) in types.into_iter().enumerate() {
             let bytes = weight(ty, cols, seed as u32);

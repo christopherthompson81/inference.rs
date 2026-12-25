@@ -1522,6 +1522,23 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     return d1 * d8 * sumi;
 }
 
+#include "../ptq1_0.cuh"
+#define VDR_PTQ1_0_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_ptq1_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_ptq1_0 * bq = (const block_ptq1_0 *) vbq + kbx;
+    const block_q8_1 * chunk = bq8_1 + iqs;
+    int w[8];
+    ptq1_0_chunk(bq, iqs, w);
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        sumi = ggml_cuda_dp4a(w[j], get_int_b4(chunk->qs, j), sumi);
+    }
+    return (float) bq->d * __low2float(chunk->ds) * sumi;
+}
+
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -2664,6 +2681,22 @@ static __global__ void dequantize_block_tq2_0(const void *__restrict__ vx, dst_t
     const int j = n * threadIdx.x + k;
     const int q = (xb.qs[32 * (j / 128) + j % 32] >> (2 * (j % 128 / 32))) & 3;
     yy[(int64_t)blockIdx.x * QK_K + j] = ggml_cuda_cast<dst_t>(d * (q - 1));
+  }
+}
+
+template <typename dst_t>
+static __global__ void dequantize_block_ptq1_0(const void *__restrict__ vx, dst_t *__restrict__ yy) {
+  static constexpr int pow3[5] = {1, 3, 9, 27, 81};
+  const block_ptq1_0 &xb = ((const block_ptq1_0 *)vx)[blockIdx.x];
+  const float d = xb.d;
+  constexpr int n = QK_PTQ1_0 / WARP_SIZE;
+#pragma unroll
+  for (int k = 0; k < n; ++k) {
+    const int j = n * threadIdx.x + k;
+    const uint8_t q = j < 80    ? xb.qs[j % 16] * pow3[j / 16]
+                      : j < 120 ? xb.qs[16 + j % 8] * pow3[(j - 80) / 8]
+                                : xb.qh[j % 2] * pow3[(j - 120) / 2];
+    yy[(int64_t)blockIdx.x * QK_PTQ1_0 + j] = ggml_cuda_cast<dst_t>(d * (((q * 3) >> 8) - 1));
   }
 }
 

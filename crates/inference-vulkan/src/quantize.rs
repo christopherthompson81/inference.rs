@@ -120,13 +120,14 @@ pub enum TqQuantKind {
     Tq2_0,
     Q1_0,
     Q2_0,
+    Ptq1_0,
 }
 
 impl TqQuantKind {
     pub fn block_values(self) -> usize {
         match self {
             Self::Tq1_0 | Self::Tq2_0 => 256,
-            Self::Q1_0 => 128,
+            Self::Q1_0 | Self::Ptq1_0 => 128,
             Self::Q2_0 => 64,
         }
     }
@@ -136,6 +137,7 @@ impl TqQuantKind {
             Self::Tq1_0 => 54,
             Self::Tq2_0 => 66,
             Self::Q1_0 | Self::Q2_0 => 18,
+            Self::Ptq1_0 => 28,
         }
     }
 
@@ -145,6 +147,7 @@ impl TqQuantKind {
             Self::Tq2_0 => 1,
             Self::Q1_0 => 2,
             Self::Q2_0 => 3,
+            Self::Ptq1_0 => 4,
         }
     }
 }
@@ -2070,38 +2073,23 @@ mod tests {
             for blk in values.chunks_exact(kind.block_values()) {
                 let amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                 let d = half::f16::from_f32(amax);
-                let df = d.to_f32();
-                let inv_d = if df > 0.0 { 1.0 / df } else { 0.0 };
+                let inv_d = if amax > 0.0 { 1.0 / amax } else { 0.0 };
                 match kind {
-                    TqQuantKind::Tq1_0 => {
-                        let mut qs = [0u8; 48];
-                        let mut off = 0usize;
-                        for m in 0..32 {
-                            let mut q = 0u16;
-                            for n in 0..5 {
-                                q = q * 3 + to_trit(blk[off + m + n * 32], inv_d);
+                    TqQuantKind::Tq1_0 | TqQuantKind::Ptq1_0 => {
+                        let run = blk.len() / 8;
+                        let mut at = 0;
+                        // bytes of a run, base-3 digits a byte, 3 to their count
+                        for (bytes, digits, pow3) in
+                            [(run, 5, 243), (run / 2, 5, 243), (run / 8, 4, 81)]
+                        {
+                            for m in 0..bytes {
+                                let q = (0..digits).fold(0u16, |q, n| {
+                                    q * 3 + to_trit(blk[at + m + n * bytes], inv_d)
+                                });
+                                out.push((q * 256).div_ceil(pow3) as u8);
                             }
-                            qs[m] = (q * 256).div_ceil(243) as u8;
+                            at += digits * bytes;
                         }
-                        off += 160;
-                        for m in 0..16 {
-                            let mut q = 0u16;
-                            for n in 0..5 {
-                                q = q * 3 + to_trit(blk[off + m + n * 16], inv_d);
-                            }
-                            qs[32 + m] = (q * 256).div_ceil(243) as u8;
-                        }
-                        off += 80;
-                        let mut qh = [0u8; 4];
-                        for (j, slot) in qh.iter_mut().enumerate() {
-                            let mut q = 0u16;
-                            for n in 0..4 {
-                                q = q * 3 + to_trit(blk[off + j + n * 4], inv_d);
-                            }
-                            *slot = (q * 256).div_ceil(81) as u8;
-                        }
-                        out.extend_from_slice(&qs);
-                        out.extend_from_slice(&qh);
                         out.extend_from_slice(&d.to_le_bytes());
                     }
                     TqQuantKind::Tq2_0 => {
@@ -2128,13 +2116,13 @@ mod tests {
                         }
                     }
                     TqQuantKind::Q2_0 => {
-                        let inv = if amax > 0.0 { 1.0 / amax } else { 0.0 };
                         out.extend_from_slice(&d.to_le_bytes());
                         for four in blk.as_chunks::<4>().0 {
                             let codes = four.iter().enumerate();
                             out.push(
-                                codes
-                                    .fold(0, |b, (i, &v)| b | ((to_trit(v, inv) as u8) << (2 * i))),
+                                codes.fold(0, |b, (i, &v)| {
+                                    b | ((to_trit(v, inv_d) as u8) << (2 * i))
+                                }),
                             );
                         }
                     }
@@ -2154,6 +2142,7 @@ mod tests {
             TqQuantKind::Tq2_0,
             TqQuantKind::Q1_0,
             TqQuantKind::Q2_0,
+            TqQuantKind::Ptq1_0,
         ] {
             let blocks = raw.len() / kind.block_values();
             let out_bytes = blocks * kind.block_bytes();

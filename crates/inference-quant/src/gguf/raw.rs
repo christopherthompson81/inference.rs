@@ -738,6 +738,7 @@ fn metal_tag(ty: GgufType) -> Result<&'static str> {
         GgufType::Tq2_0 => inference_tensor::bail!("TQ2_0 GGUF tensors have no Metal kernel"),
         GgufType::Q1_0 => inference_tensor::bail!("Q1_0 GGUF tensors have no Metal kernel"),
         GgufType::Q2_0 => inference_tensor::bail!("Q2_0 GGUF tensors have no Metal kernel"),
+        GgufType::Ptq1_0 => inference_tensor::bail!("PTQ1_0 GGUF tensors have no Metal kernel"),
         other => inference_tensor::bail!("{other:?} is held by Candle, not as raw GGUF blocks"),
     })
 }
@@ -814,6 +815,7 @@ pub fn dequantize_rows(ty: GgufType, cols: usize, bytes: &[u8]) -> Result<Vec<f3
         GgufType::Tq2_0 => dequantize_tq2_0_block,
         GgufType::Q1_0 => dequantize_q1_0_block,
         GgufType::Q2_0 => dequantize_q2_0_block,
+        GgufType::Ptq1_0 => dequantize_ptq1_0_block,
         other => return dequantize_candle_rows(other, cols, bytes),
     };
     let mut out = vec![0f32; bytes.len() / size * block];
@@ -891,6 +893,20 @@ fn dequantize_tq2_0_block(block: &[u8], values: &mut [f32]) {
     let blk = BlockTq2_0 { qs, d };
     let out: &mut [f32; QK_TQ] = values.try_into().expect("a whole TQ2_0 output block");
     dequantize_tq2_0(&blk, out);
+}
+
+fn dequantize_ptq1_0_block(block: &[u8], values: &mut [f32]) {
+    use inference_tensor::quantized::tq::{BlockPtq1_0, dequantize_ptq1_0};
+    let (qs, rest) = block.split_at(24);
+    let blk = BlockPtq1_0 {
+        qs: qs.try_into().expect("a whole PTQ1_0 block"),
+        qh: rest[..2].try_into().expect("a whole PTQ1_0 block"),
+        d: half::f16::from_le_bytes([rest[2], rest[3]]),
+    };
+    dequantize_ptq1_0(
+        &blk,
+        values.try_into().expect("a whole PTQ1_0 output block"),
+    );
 }
 
 fn dequantize_q1_0_block(block: &[u8], values: &mut [f32]) {
@@ -1491,7 +1507,7 @@ mod tests {
                 } else if ty == GgufType::Mxfp4 {
                     // E8M0 scales of 2^-9 to 2^-6 (halved), the order of the others' f16 scales
                     block[0] = MXFP4_TEST_EXPONENT + (i % 4) as u8;
-                } else if matches!(ty, GgufType::Tq1_0 | GgufType::Tq2_0) {
+                } else if ty.scale_ends_block() {
                     // the ternary blocks close with their f16 scale
                     let at = block.len() - 2;
                     block[at..].copy_from_slice(&scale.to_le_bytes());

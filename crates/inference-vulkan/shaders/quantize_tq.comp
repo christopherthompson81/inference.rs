@@ -1,5 +1,6 @@
 #version 450
-// GGUF TQ1_0 (54 B / 256), TQ2_0 (66 B / 256), Q1_0 (18 B / 128) and Q2_0 (18 B / 64) weight encoders on Vulkan.
+// GGUF TQ1_0 (54 B / 256), PTQ1_0 (28 B / 128), TQ2_0 (66 B / 256), Q1_0 (18 B / 128) and Q2_0 (18 B / 64) weight
+// encoders on Vulkan.
 // Matches crates/inference-tensor/src/quantized/{tq,q1_q2}.rs byte for byte.
 // The block sizes are even, so output is written as uint16_t words.
 // Source dtype: 0 = F32, 1 = F16, 2 = BF16.
@@ -13,6 +14,7 @@ const uint KIND_TQ1_0 = 0u;
 const uint KIND_TQ2_0 = 1u;
 const uint KIND_Q1_0 = 2u;
 const uint KIND_Q2_0 = 3u;
+const uint KIND_PTQ1_0 = 4u;
 
 const uint SRC_F32  = 0u;
 const uint SRC_F16  = 1u;
@@ -76,61 +78,60 @@ uint to_trit(float v, float inv_d) {
     return uint(int(q) + 1);
 }
 
-void write_tq1_0(uint blk) {
-    uint base_x = blk * 256u;
+// the largest magnitude of `n` values from `base_x`
+float abs_max(uint base_x, uint n) {
     float amax = 0.0;
-    for (uint i = 0u; i < 256u; ++i) {
+    for (uint i = 0u; i < n; ++i) {
         amax = max(amax, abs(read_val(base_x + i)));
     }
-    uint dh = f32_to_f16_bits(amax);
-    float d = unpackHalf2x16(dh).x;
-    precise float inv_d = d > 0.0 ? fdiv_rn(1.0, d) : 0.0;
+    return amax;
+}
 
-    uint qs[48];
-    uint off = 0u;
-    for (uint m = 0u; m < 32u; ++m) {
-        uint q = 0u;
-        for (uint n = 0u; n < 5u; ++n) {
-            q = q * 3u + to_trit(read_val(base_x + off + m + n * 32u), inv_d);
-        }
-        qs[m] = ((q * 256u) + 242u) / 243u;
-    }
-    off += 160u;
-    for (uint m = 0u; m < 16u; ++m) {
-        uint q = 0u;
-        for (uint n = 0u; n < 5u; ++n) {
-            q = q * 3u + to_trit(read_val(base_x + off + m + n * 16u), inv_d);
-        }
-        qs[32u + m] = ((q * 256u) + 242u) / 243u;
-    }
-    off += 80u;
-    uint qh[4];
-    for (uint j = 0u; j < 4u; ++j) {
-        uint q = 0u;
-        for (uint n = 0u; n < 4u; ++n) {
-            q = q * 3u + to_trit(read_val(base_x + off + j + n * 4u), inv_d);
-        }
-        qh[j] = ((q * 256u) + 80u) / 81u;
-    }
+// the inverse of the f32 maximum, not of the f16 one the block holds
+float inverse(float amax) {
+    precise float inv = amax > 0.0 ? fdiv_rn(1.0, amax) : 0.0;
+    return inv;
+}
 
-    uint o = blk * 27u; // 54 bytes
-    for (uint i = 0u; i < 24u; ++i) {
-        out16[o + i] = uint16_t((qs[2u * i] & 0xffu) | ((qs[2u * i + 1u] & 0xffu) << 8u));
+// `digits` ternary values `stride` apart from `at` as a byte, `pow3` 3 to their count
+uint trit_byte(uint at, uint stride, uint digits, uint pow3, float inv_d) {
+    uint q = 0u;
+    for (uint n = 0u; n < digits; ++n) {
+        q = q * 3u + to_trit(read_val(at + n * stride), inv_d);
     }
-    out16[o + 24u] = uint16_t((qh[0] & 0xffu) | ((qh[1] & 0xffu) << 8u));
-    out16[o + 25u] = uint16_t((qh[2] & 0xffu) | ((qh[3] & 0xffu) << 8u));
-    out16[o + 26u] = uint16_t(dh);
+    return (q * 256u + pow3 - 1u) / pow3;
+}
+
+// `run` bytes of five values, half as many again, and `heads` of four
+void write_trits(uint blk, uint values, uint run, uint heads) {
+    uint base_x = blk * values;
+    float amax = abs_max(base_x, values);
+    float inv_d = inverse(amax);
+    uint bytes = run + run / 2u + heads;
+    uint o = blk * (bytes / 2u + 1u);
+    uint pair = 0u;
+    for (uint i = 0u; i < bytes; ++i) {
+        uint b;
+        if (i < run) {
+            b = trit_byte(base_x + i, run, 5u, 243u, inv_d);
+        } else if (i < bytes - heads) {
+            b = trit_byte(base_x + 5u * run + i - run, run / 2u, 5u, 243u, inv_d);
+        } else {
+            b = trit_byte(base_x + values - 4u * heads + i - (bytes - heads), heads, 4u, 81u, inv_d);
+        }
+        pair |= b << (8u * (i & 1u));
+        if ((i & 1u) == 1u) {
+            out16[o + i / 2u] = uint16_t(pair);
+            pair = 0u;
+        }
+    }
+    out16[o + bytes / 2u] = uint16_t(f32_to_f16_bits(amax));
 }
 
 void write_tq2_0(uint blk) {
     uint base_x = blk * 256u;
-    float amax = 0.0;
-    for (uint i = 0u; i < 256u; ++i) {
-        amax = max(amax, abs(read_val(base_x + i)));
-    }
-    uint dh = f32_to_f16_bits(amax);
-    float d = unpackHalf2x16(dh).x;
-    precise float inv_d = d > 0.0 ? fdiv_rn(1.0, d) : 0.0;
+    float amax = abs_max(base_x, 256u);
+    float inv_d = inverse(amax);
 
     uint qs[64];
     for (uint j = 0u; j < 64u; j += 32u) {
@@ -148,7 +149,7 @@ void write_tq2_0(uint blk) {
     for (uint i = 0u; i < 32u; ++i) {
         out16[o + i] = uint16_t((qs[2u * i] & 0xffu) | ((qs[2u * i + 1u] & 0xffu) << 8u));
     }
-    out16[o + 32u] = uint16_t(dh);
+    out16[o + 32u] = uint16_t(f32_to_f16_bits(amax));
 }
 
 void write_q1_0(uint blk) {
@@ -170,12 +171,8 @@ void write_q1_0(uint blk) {
 
 void write_q2_0(uint blk) {
     uint base_x = blk * 64u;
-    float amax = 0.0;
-    for (uint i = 0u; i < 64u; ++i) {
-        amax = max(amax, abs(read_val(base_x + i)));
-    }
-    // the inverse of the f32 maximum, where the ternary types take it of the f16 one
-    precise float inv_d = amax > 0.0 ? fdiv_rn(1.0, amax) : 0.0;
+    float amax = abs_max(base_x, 64u);
+    float inv_d = inverse(amax);
     uint o = blk * 9u;
     out16[o] = uint16_t(f32_to_f16_bits(amax));
     for (uint w = 0u; w < 8u; ++w) {
@@ -190,7 +187,8 @@ void write_q2_0(uint blk) {
 void main() {
     uint blk = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
     if (blk >= pc.blocks) return;
-    if (pc.kind == KIND_TQ1_0) write_tq1_0(blk);
+    if (pc.kind == KIND_TQ1_0) write_trits(blk, 256u, 32u, 4u);
+    else if (pc.kind == KIND_PTQ1_0) write_trits(blk, 128u, 16u, 2u);
     else if (pc.kind == KIND_TQ2_0) write_tq2_0(blk);
     else if (pc.kind == KIND_Q1_0) write_q1_0(blk);
     else if (pc.kind == KIND_Q2_0) write_q2_0(blk);
