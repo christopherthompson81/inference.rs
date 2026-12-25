@@ -41,8 +41,17 @@ fn processor_configs(
     processor: Option<(&Path, &str)>,
 ) -> Result<(PreProcessorConfig, Option<ProcessorConfig>)> {
     let mut preprocessor_config = match (preprocessor, processor) {
-        (Some((path, json)), _) => {
+        (Some((path, json)), None) => {
             serde_json::from_str(json).with_context(|| format!("parsing {}", path.display()))?
+        }
+        (Some((path, json)), Some((processor_path, processor_json))) => {
+            PreProcessorConfig::from_both_json(json, processor_json).with_context(|| {
+                format!(
+                    "parsing {} and {}",
+                    path.display(),
+                    processor_path.display()
+                )
+            })?
         }
         (None, Some((path, json))) => PreProcessorConfig::from_processor_config_json(json)
             .with_context(|| format!("parsing {}", path.display()))?,
@@ -787,6 +796,33 @@ mod tests {
         for preprocessor in [None, Some((Path::new("preprocessor_config.json"), "{}"))] {
             let (config, _) = processor_configs(preprocessor, processor)?;
             assert_eq!(config.audio_seq_length, Some(300));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_processor_configs_sections_go_before_a_preprocessor_config() -> Result<()> {
+        let preprocessor = Some((
+            Path::new("preprocessor_config.json"),
+            r#"{"norm_mean": [0.5, 0.5, 0.5], "patch_size": 14, "max_pixels": 100, "sampling_rate": 8000}"#,
+        ));
+        fn processor(json: &str) -> Option<(&Path, &str)> {
+            Some((Path::new("processor_config.json"), json))
+        }
+        let image = r#"{"patch_size": 7,
+            "image_processor": {"image_mean": [0.1, 0.1, 0.1], "patch_size": 16, "max_pixels": null}}"#;
+        let (config, _) = processor_configs(preprocessor, processor(image))?;
+        assert_eq!(config.image_mean, Some([0.1; 3]));
+        assert_eq!(config.patch_size, Some(16));
+        assert_eq!(config.max_pixels, None);
+        assert_eq!(config.sampling_rate, Some(8000));
+
+        for section in ["feature_extractor", "audio_processor"] {
+            let audio = format!(r#"{{"patch_size": 7, "{section}": {{"sampling_rate": 16000}}}}"#);
+            let (config, _) = processor_configs(preprocessor, processor(&audio))?;
+            assert_eq!(config.sampling_rate, Some(16000), "{section}");
+            assert_eq!(config.patch_size, Some(14));
+            assert_eq!(config.image_mean, Some([0.5; 3]));
         }
         Ok(())
     }

@@ -298,3 +298,45 @@ Question: can a drafter be attached to LFM2-Audio, whose spoken replies make the
 No. `Lfm2AudioModel` takes the trait's defaults, so `--mtp` with or without a drafter model stops the load with "This model
 does not support speculative decoding." Every drafter goes through that attach. Implication: spoken replies need no refusal
 of their own; whoever adds a drafter to this model has to add one, or draft in text only.
+
+## Run 19 - 2026-12-25 01:52
+
+Command: `scripts/lfm2_audio_mimi_reference.py --package <liquid_audio>`, then
+`cargo nextest run -p inference --test integration -E 'test(/^lfm2_audio/)'`.
+Question: what does LFM2-Audio's first release need to speak, and does the workspace's Mimi give its samples?
+
+- The releases' `config.json`, tokenizer and chat template are equal. The first has no `audio_detokenizer/`; its card decodes with
+  `processor.mimi`, the file `tokenizer-e351c8d8-checkpoint125.safetensors`. LFM2.5-Audio ships the same file and its card does not
+  use it. So the folder goes first, and the file is read (and downloaded) only where there is no folder.
+- Pocket TTS and Qwen3-TTS already share Mimi's SEANet, transformer and convolutions, whole sequences only and under two other sets
+  of tensor names. Added there: the names of Kyutai's own file, the split quantizer (moved from Qwen3-TTS's codec) and a `step` for
+  each part that carries its past. No second decoder.
+- Tiny checkpoint, the fixture's frames through a small Mimi: samples within 1.1e-6 of the largest on the CPU, fed 1, 5, 12 or all of
+  170 frames at a time. The seven replies of Run 15 agree within 1.3e-4 (16-bit rounding), alone, together, streamed.
+- First attempt at the fixture held the package's own names for the attention matrices (`in_projs.0.weight`), which it renames on
+  loading; the published file has `in_proj_weight`. The names and ranks are now checked against the published file.
+- The package's streamed decode is not its whole decode past 125 frames (0.04 of the largest here): its ring holds 250 steps and two
+  go in at once, so a frame's first step has lost one. We give the whole decode, the card's, however the frames are split.
+- Broken on purpose, each failing the tests: the tanh GELU (2.5e-5); a window one step short; transposed convolutions, or the frame
+  upsampler, forgetting; the wrong codebook as the semantic one; Mimi taken before LFM2.5-Audio's folder.
+
+## Run 20 - 2026-12-25 02:33
+
+Command: `scripts/lfm2_audio_speech_reference.py --published <checkpoint>` and `lfm2_audio_reply_reference.py` likewise on the RTX 3090,
+then `INFERENCE_TEST_LFM2_AUDIO=<checkpoint> cargo nextest run -P deep -p inference --features cuda --test integration -E
+'test(/^lfm2_published::the_published_audio/)'`.
+Question: does LiquidAI/LFM2-Audio-1.5B speak and reply as the published code, greedily in F32?
+
+- Four sentences (252 frames) and three replies (321 frames): every code, transcript and count equal on CPU and CUDA, streamed alike.
+- Samples were off by up to 4.5e-3 of the largest, by the same amount on both devices. The published code run on the CPU over the same
+  frames differs from its own GPU run by that much: torch convolves in TF32 there unless told not to. With that off the two agree within
+  9e-6; the script now turns it off.
+
+## Run 21 - 2026-12-25 03:42
+
+Command: the tests of Run 20 again over goldens recorded without TF32, and the speech one over LFM2.5-Audio's own.
+Question: how close are the real weights now, how fast is a reply, and is LFM2.5-Audio as it was?
+
+- LFM2-Audio: speech within 4.6e-6 of the largest sample, replies within 2.0e-4 (16-bit rounding), CPU and CUDA.
+- RTX 3090, F32: 13.5 s of audio in 2.6 s (RTF 0.19). i7-10700K, other builds running: in 57 s (RTF 4).
+- LFM2.5-Audio, whose directory holds Mimi's file too: every code equal, samples within 4.3e-5.

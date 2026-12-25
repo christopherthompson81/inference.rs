@@ -30,7 +30,7 @@ use decode_graphs::Counters;
 const TEXT_END: &str = "<|text_end|>";
 // the tiny tokenizer's first free ids, as the script gives them
 const ADDED: [(u32, &str); 2] = [(267, TEXT_END), (268, FRAME_TOKEN)];
-const SAMPLES_PER_FRAME: usize = 1920;
+pub const SAMPLES_PER_FRAME: usize = 1920;
 const RATE: u32 = 24_000;
 /// Frames a stream turns into samples at a time.
 const STREAMED_FRAMES: usize = 12;
@@ -44,7 +44,7 @@ const PREEMPTIONS: &str = "inference_paged_preemptions_total";
 const CROWDED_BLOCK: usize = 16;
 
 #[derive(serde::Deserialize)]
-struct Row {
+pub struct Row {
     tensor: String,
     row: usize,
     values: Vec<f32>,
@@ -68,7 +68,7 @@ pub struct Reply {
     frames: Frames,
     transcript: String,
     stride: usize,
-    samples: Vec<f32>,
+    pub samples: Vec<f32>,
 }
 
 impl Reply {
@@ -80,15 +80,15 @@ impl Reply {
 }
 
 #[derive(serde::Deserialize)]
-struct Replies {
-    rows: Vec<Row>,
-    replies: Vec<Reply>,
+pub struct Replies {
+    pub rows: Vec<Row>,
+    pub replies: Vec<Reply>,
     /// a chat that only writes
-    written: Chat,
+    pub written: Chat,
     wrong: std::collections::BTreeMap<String, f32>,
 }
 
-fn replies() -> anyhow::Result<Replies> {
+pub fn replies() -> anyhow::Result<Replies> {
     let path = Path::new(FIXTURES).join("replies.json");
     let replies: Replies = serde_json::from_str(&std::fs::read_to_string(path)?)?;
     for (mistake, by) in &replies.wrong {
@@ -98,7 +98,7 @@ fn replies() -> anyhow::Result<Replies> {
 }
 
 /// The speaking checkpoint with the tokens a reply needs and the rows that end its parts.
-fn replying_checkpoint(rows: &[Row]) -> anyhow::Result<tempfile::TempDir> {
+pub fn replying_checkpoint(rows: &[Row]) -> anyhow::Result<tempfile::TempDir> {
     let dir = speaking_checkpoint(&speech()?)?;
     let tokenizer = dir.path().join("tokenizer.json");
     let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tokenizer)?)?;
@@ -133,7 +133,7 @@ pub fn clip(path: &Path) -> anyhow::Result<AudioInput> {
 }
 
 /// The chat of `reply`, answered greedily.
-fn request(reply: &Reply, clip: &AudioInput) -> RequestBuilder {
+pub fn request(reply: &Reply, clip: &AudioInput) -> RequestBuilder {
     let request = reply
         .turns
         .iter()
@@ -281,15 +281,20 @@ pub async fn load(dir: &Path, cuda: bool, paged: Option<Option<usize>>) -> anyho
 
 #[tokio::test]
 async fn replies_are_what_the_published_code_says() -> anyhow::Result<()> {
+    let replies = replies()?;
+    let checkpoint = replying_checkpoint(&replies.rows)?;
+    assert_replies(checkpoint.path(), &replies).await
+}
+
+/// Answers every chat alone, streamed, and all at once, on each device and cache.
+pub async fn assert_replies(checkpoint: &Path, expected: &Replies) -> anyhow::Result<()> {
     // the default f16 cache rounds by more than the text's tolerance
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let Replies {
-        rows,
         replies,
         written: chat,
         ..
-    } = replies()?;
-    let checkpoint = replying_checkpoint(&rows)?;
+    } = expected;
     let clip = clip(&Path::new(FIXTURES).join("clip.wav"))?;
     let has_cuda = cfg!(feature = "cuda") && Device::new_cuda(0).is_ok();
     let mut failures = Vec::new();
@@ -306,7 +311,7 @@ async fn replies_are_what_the_published_code_says() -> anyhow::Result<()> {
             true => CUDA_SPEECH_TOL,
             false => CPU_SPEECH_TOL,
         };
-        let model = load(checkpoint.path(), cuda, paged).await?;
+        let model = load(checkpoint, cuda, paged).await?;
         let label = format!("cuda={cuda} paged={}", paged.is_some());
         for (i, reply) in replies.iter().enumerate() {
             let tol = reply.tolerance(tol);
@@ -331,7 +336,7 @@ async fn replies_are_what_the_published_code_says() -> anyhow::Result<()> {
         // every reply at once, beside chats that only write
         let spoken = futures::future::join_all(replies.iter().map(|r| off_by(&model, r, &clip)));
         let text_tol = if cuda { CUDA_TOL } else { CPU_TOL };
-        let (spoken, written) = futures::future::join(spoken, difference(&model, &chat)).await;
+        let (spoken, written) = futures::future::join(spoken, difference(&model, chat)).await;
         for (i, result) in spoken.into_iter().enumerate() {
             match result {
                 Ok((off, _)) if off < replies[i].tolerance(tol) => {}

@@ -35,6 +35,7 @@ macro_rules! boxed_loaders {
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -273,6 +274,15 @@ pub trait DeviceMappedModelLoader {
         Ok(self.model_config(config)?.num_layers())
     }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>>;
+
+    /// [`Self::model_config`] of a MatFormer slice, which may leave layers of the config out.
+    fn sliced_model_config(
+        &self,
+        config: &str,
+        _slice: &MatformerSliceConfig,
+    ) -> Result<Box<dyn ModelConfigLike>> {
+        self.model_config(config)
+    }
 
     /// [`Self::model_config`] for a load onto `device` with this paged cache, which a model may lay its cache out
     /// for (Inkling 2's sliding layers keep a window of their own on CUDA).
@@ -605,32 +615,39 @@ pub fn with_audio_codec(config: &str, codec: &str) -> Result<String> {
 
 /// The model that turns LFM2.5-Audio's frames into samples, in a folder beside the config. Its tensors share names with
 /// the model's own, so the model reads the folder itself, whose path the runtime config carries under
-/// [`AUDIO_DETOKENIZER_KEY`].
+/// [`AUDIO_DETOKENIZER_KEY`]. LFM2-Audio has [`MIMI_FILE`] in its place, and LFM2.5-Audio both.
 pub const AUDIO_DETOKENIZER_FILES: [&str; 2] = [
     "audio_detokenizer/config.json",
     "audio_detokenizer/model.safetensors",
 ];
 pub const AUDIO_DETOKENIZER_KEY: &str = "audio_detokenizer";
+/// Kyutai's Mimi, under the name its own repositories give it.
+pub const MIMI_FILE: &str = "tokenizer-e351c8d8-checkpoint125.safetensors";
 
-/// `config` naming the detokenizer's folder, where `config_file` has a whole one beside it.
+/// The detokenizer's folder where `dir` holds a whole one, else Mimi's file.
+pub fn audio_detokenizer_beside(dir: &std::path::Path) -> Option<PathBuf> {
+    if AUDIO_DETOKENIZER_FILES
+        .iter()
+        .all(|file| dir.join(file).is_file())
+    {
+        return Some(dir.join(AUDIO_DETOKENIZER_KEY));
+    }
+    Some(dir.join(MIMI_FILE)).filter(|file| file.is_file())
+}
+
+/// `config` naming what `audio_detokenizer_beside` finds in `config_file`'s directory.
 pub fn with_audio_detokenizer_beside<'a>(
     config: Cow<'a, str>,
     config_file: &std::path::Path,
 ) -> Result<Cow<'a, str>> {
-    let Some(dir) = config_file.parent() else {
+    let Some(path) = config_file.parent().and_then(audio_detokenizer_beside) else {
         return Ok(config);
     };
-    if !AUDIO_DETOKENIZER_FILES
-        .iter()
-        .all(|file| dir.join(file).is_file())
-    {
-        return Ok(config);
-    }
-    let dir = serde_json::to_string(&dir.join(AUDIO_DETOKENIZER_KEY))?;
+    let path = serde_json::to_string(&path)?;
     Ok(Cow::Owned(with_config_at(
         &config,
         AUDIO_DETOKENIZER_KEY,
-        &dir,
+        &path,
     )?))
 }
 

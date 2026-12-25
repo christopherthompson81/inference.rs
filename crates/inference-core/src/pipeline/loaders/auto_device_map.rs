@@ -1,4 +1,5 @@
 use crate::device_map::AutoDeviceMapParams;
+use crate::matformer::MatformerSliceConfig;
 use crate::paged_attention::{
     CacheMemoryReservations, DEFAULT_PAGED_ATTENTION_BLOCK_SIZE, MemoryGpuConfig,
     calculate_cache_config, device_memory_cap, device_reservation_bytes,
@@ -51,6 +52,7 @@ pub fn get_device_layers(
     loader: &dyn DeviceMappedModelLoader,
     config: &str,
     num_layers: usize,
+    matformer: Option<&MatformerSliceConfig>,
     mut layer_sizes_in_bytes: Vec<usize>,
     non_mapped_size_in_bytes: usize,
     total_model_size_in_bytes: usize,
@@ -82,11 +84,14 @@ pub fn get_device_layers(
         | AutoDeviceMapParams::Multimodal { max_batch_size, .. } => *max_batch_size,
     };
 
-    let model_cfg = loader.model_config_for(
-        config,
-        &devices[0],
-        paged_attn_config.as_ref().map(|cfg| cfg.kv_layout()),
-    )?;
+    let model_cfg = match matformer {
+        Some(slice) => loader.sliced_model_config(config, slice)?,
+        None => loader.model_config_for(
+            config,
+            &devices[0],
+            paged_attn_config.as_ref().map(|cfg| cfg.kv_layout()),
+        )?,
+    };
     let has_paged_attn = paged_attn_config.is_some();
     let base_device_memory_reservation_bytes = paged_attn_config
         .as_ref()
@@ -420,6 +425,7 @@ pub fn get_device_layers(
             loader,
             config,
             num_layers,
+            matformer,
             original_layers,
             non_mapped_size_in_bytes,
             total_model_size_in_bytes,

@@ -1,17 +1,18 @@
-//! LFM2.5-Audio as a speaker: LFM2 writes audio frames after `<|audio_start|>`, the depthformer spells each frame's eight
-//! codes, and LiquidAI's detokenizer, a small LFM2 with an inverse STFT, turns the frames into samples.
+//! LFM2-Audio as a speaker: LFM2 writes audio frames after `<|audio_start|>`, the depthformer spells each frame's eight
+//! codes, and a codec turns the frames into samples: LiquidAI's detokenizer, a small LFM2 with an inverse STFT, for
+//! LFM2.5-Audio, and Mimi for the release before.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use inference_models_speech::{
-    Lfm2AudioSampling, SpeechGenerationOutput, SpeechOptions, kokoro::dsp::istft_same,
+    Lfm2AudioSampling, SpeechGenerationOutput, SpeechOptions, kokoro::dsp::istft_same, mimi,
     utils::sample_token,
 };
 use inference_nn::{
     device_map::DummyDeviceMapper,
-    loaders::{AUDIO_DETOKENIZER_FILES, AUDIO_DETOKENIZER_KEY},
+    loaders::{AUDIO_DETOKENIZER_KEY, MIMI_FILE, audio_detokenizer_beside},
 };
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
 use inference_tensor::nn::{Linear, Module};
@@ -26,15 +27,8 @@ use crate::{
     lfm2_bidirectional::{CausalState, HF_NAMES, LayerShape, Trunk, config_shapes},
 };
 
-/// What a repo must hold beside `config.json`.
-pub const FILES: [&str; 4] = [
-    WEIGHTS,
-    TOKENIZER,
-    AUDIO_DETOKENIZER_FILES[0],
-    AUDIO_DETOKENIZER_FILES[1],
-];
-/// Why a repo without one of `FILES` does not speak.
-pub const NEEDS_DETOKENIZER: &str = "LFM2-Audio speaks through `audio_detokenizer/`, which LFM2.5-Audio has; the older release needs Mimi";
+/// What a repo must hold beside `config.json` and an audio detokenizer.
+pub const FILES: [&str; 2] = [WEIGHTS, TOKENIZER];
 const CONFIG: &str = "config.json";
 const WEIGHTS: &str = "model.safetensors";
 const TOKENIZER: &str = "tokenizer.json";
@@ -43,8 +37,8 @@ pub(super) const SAMPLE_RATE: usize = 24_000;
 const HOP: usize = 320;
 /// The detokenizer's positions for a frame of codes.
 const UPSAMPLE: usize = 6;
-/// Frames of a finished recording run through the detokenizer at once; its attention window carries over between them.
-const DETOKENIZER_FRAMES: usize = 85;
+/// Frames of a finished recording run through the codec at once; its state carries over between them.
+const CODEC_FRAMES: usize = 85;
 /// A sample is whole once the frames of the spectrogram that overlap it, this many before its own, are in.
 const OVERLAP: usize = 3;
 /// A codebook's codes; one more ends the audio.
@@ -281,27 +275,17 @@ impl Detokenizer {
         let ys = self.trunk.forward_causal(xs, state, Some(self.window))?;
         self.head.forward(&ys)?.squeeze(0)?.t()?.to_vec2::<f32>()
     }
-
-    fn samples(&self, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
-        let mut stream = SampleStream::default();
-        let mut samples = Vec::new();
-        for frames in frames.chunks(DETOKENIZER_FRAMES) {
-            samples.extend(stream.push(self, frames)?);
-        }
-        samples.extend(stream.finish(self));
-        Ok(samples)
-    }
 }
 
-/// The samples of frames that arrive a few at a time, the same whatever the split of their spectrogram.
+/// The detokenizer's samples of frames that arrive a few at a time, the same whatever the split of their spectrogram.
 #[derive(Default)]
-pub(super) struct SampleStream {
+struct SpectrumStream {
     state: CausalState,
     /// the newest positions' spectra, which the next samples overlap
     kept: Vec<Vec<f32>>,
 }
 
-impl SampleStream {
+impl SpectrumStream {
     /// The samples no later frame adds to.
     fn push(&mut self, detokenizer: &Detokenizer, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
         if frames.is_empty() {
@@ -338,6 +322,58 @@ impl SampleStream {
     }
 }
 
+/// What turns frames into samples.
+enum Codec {
+    Detokenizer(Detokenizer),
+    Mimi(Box<mimi::Decoder>),
+}
+
+/// The samples of frames that arrive a few at a time: what the codec in use keeps of them.
+#[derive(Default)]
+pub(super) struct SampleStream {
+    spectrum: SpectrumStream,
+    mimi: mimi::DecoderStream,
+}
+
+impl Codec {
+    /// `path` is LiquidAI's detokenizer where it is a folder, else Mimi's weights. Both are published in f32.
+    fn new(path: &Path, codebooks: usize, device: &Device) -> anyhow::Result<Self> {
+        Ok(match path.is_dir() {
+            true => Self::Detokenizer(Detokenizer::new(path, codebooks, device)?),
+            false => {
+                let vb = weights(path, DType::F32, device)?;
+                Self::Mimi(Box::new(mimi::Decoder::new(codebooks, &vb)?))
+            }
+        })
+    }
+
+    /// The samples no later frame adds to.
+    fn push(&self, stream: &mut SampleStream, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
+        match self {
+            Self::Detokenizer(detokenizer) => stream.spectrum.push(detokenizer, frames),
+            Self::Mimi(mimi) => mimi.push(&mut stream.mimi, frames),
+        }
+    }
+
+    fn finish(&self, stream: SampleStream) -> Vec<f32> {
+        match self {
+            Self::Detokenizer(detokenizer) => stream.spectrum.finish(detokenizer),
+            Self::Mimi(_) => Vec::new(),
+        }
+    }
+
+    /// The samples of `frames` run `at_once` at a time.
+    fn samples(&self, frames: &[Vec<u32>], at_once: usize) -> Result<Vec<f32>> {
+        let mut stream = SampleStream::default();
+        let mut samples = Vec::new();
+        for frames in frames.chunks(at_once) {
+            samples.extend(self.push(&mut stream, frames)?);
+        }
+        samples.extend(self.finish(stream));
+        Ok(samples)
+    }
+}
+
 /// Every code of `frames` as its row in a table of all codebooks, `rows` to each.
 fn codebook_rows(frames: &[Vec<u32>], rows: usize, device: &Device) -> Result<Tensor> {
     let ids = frames
@@ -358,14 +394,14 @@ fn weights(file: &Path, dtype: DType, device: &Device) -> Result<ShardedVarBuild
 pub(super) struct AudioOutput {
     depthformer: Depthformer,
     codes: Tensor,
-    detokenizer: Detokenizer,
+    codec: Codec,
 }
 
 impl AudioOutput {
     pub(super) fn new(
         cfg: &SpeechConfig,
         vb: &ShardedVarBuilder,
-        detokenizer: &Path,
+        codec: &Path,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             codes: vb
@@ -373,7 +409,7 @@ impl AudioOutput {
                 .pp("embedding")
                 .get((cfg.codebooks * (CODES + 1), cfg.lfm.hidden_size), "weight")?,
             depthformer: Depthformer::new(cfg, vb)?,
-            detokenizer: Detokenizer::new(detokenizer, cfg.codebooks, vb.device())?,
+            codec: Codec::new(codec, cfg.codebooks, vb.device())?,
         })
     }
 
@@ -395,17 +431,25 @@ impl AudioOutput {
     }
 
     pub(super) fn push(&self, stream: &mut SampleStream, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
-        stream.push(&self.detokenizer, frames)
+        self.codec.push(stream, frames)
     }
 
     pub(super) fn finish(&self, stream: SampleStream) -> Vec<f32> {
-        stream.finish(&self.detokenizer)
+        self.codec.finish(stream)
     }
 }
 
 /// Whether `frame` ended the audio.
 pub(super) fn ends_audio(frame: &[u32]) -> bool {
     frame[0] == AUDIO_END
+}
+
+/// Why `model` does not speak.
+pub fn needs_detokenizer(model: &dyn std::fmt::Display) -> String {
+    format!(
+        "`{model}` has nothing that turns LFM2-Audio's frames into samples: neither `{AUDIO_DETOKENIZER_KEY}/` \
+         (LFM2.5-Audio) nor `{MIMI_FILE}` (LFM2-Audio)"
+    )
 }
 
 pub struct Lfm2AudioSpeaker {
@@ -419,7 +463,7 @@ pub struct Lfm2AudioSpeaker {
 }
 
 impl Lfm2AudioSpeaker {
-    /// A checkpoint directory: the config, weights and tokenizer, and `audio_detokenizer/`.
+    /// A checkpoint directory: the config, weights and tokenizer, and what `audio_detokenizer_beside` finds.
     pub fn load(dir: &Path, dtype: DType, device: &Device) -> anyhow::Result<Self> {
         let cfg: SpeechConfig = serde_json::from_str(&std::fs::read_to_string(dir.join(CONFIG))?)?;
         let tokenizer = Tokenizer::from_file(dir.join(TOKENIZER)).map_err(anyhow::Error::msg)?;
@@ -428,6 +472,8 @@ impl Lfm2AudioSpeaker {
                 .token_to_id(token)
                 .ok_or_else(|| anyhow::anyhow!("the tokenizer has no `{token}`"))
         };
+        let codec = audio_detokenizer_beside(dir)
+            .ok_or_else(|| anyhow::anyhow!("{}", needs_detokenizer(&dir.display())))?;
         let vb = weights(&dir.join(WEIGHTS), dtype, device)?;
         let text = vb.pp(TEXT);
         let lfm = &cfg.lfm;
@@ -442,7 +488,7 @@ impl Lfm2AudioSpeaker {
                 &text.pp("layers"),
                 Some(text.pp("embedding_norm")),
             )?,
-            output: AudioOutput::new(&cfg, &vb, &dir.join(AUDIO_DETOKENIZER_KEY))?,
+            output: AudioOutput::new(&cfg, &vb, &codec)?,
             tokenizer,
             device: device.clone(),
         })
@@ -475,10 +521,7 @@ impl Lfm2AudioSpeaker {
             (options.instructions.is_some(), "instructions"),
             (options.reference.is_some(), "reference_audio"),
         ] {
-            anyhow::ensure!(
-                !given,
-                "LFM2.5-Audio speaks text; it does not take `{name}`"
-            );
+            anyhow::ensure!(!given, "LFM2-Audio speaks text; it does not take `{name}`");
         }
         Self::voice(options).map(|_| ())
     }
@@ -545,7 +588,12 @@ impl Lfm2AudioSpeaker {
 
     /// Frames of codes to samples.
     pub fn samples(&self, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
-        self.output.detokenizer.samples(frames)
+        self.samples_by(frames, CODEC_FRAMES)
+    }
+
+    /// `samples`, the frames reaching the codec `at_once` at a time.
+    pub fn samples_by(&self, frames: &[Vec<u32>], at_once: usize) -> Result<Vec<f32>> {
+        self.output.codec.samples(frames, at_once)
     }
 
     /// Speaks `text`; `seed` drives the audio's sampling.

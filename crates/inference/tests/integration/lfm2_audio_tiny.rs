@@ -47,7 +47,7 @@ pub const CPU_SPEECH_TOL: f32 = 1e-4;
 pub const CUDA_SPEECH_TOL: f32 = 5e-3;
 // a mistake the script tried must change this part of the codes, or move a sample by this part of the largest
 pub const SPEECH_VISIBLE: f32 = 10.0 * CUDA_SPEECH_TOL;
-const DETOKENIZER: &str = "audio_detokenizer";
+pub const DETOKENIZER: &str = "audio_detokenizer";
 pub const PCM_PEAK: f32 = 32768.0;
 
 #[derive(serde::Deserialize)]
@@ -246,26 +246,26 @@ async fn an_isq_load_writes_a_uqff_that_reloads_and_decodes_alike() -> anyhow::R
 }
 
 #[derive(serde::Deserialize)]
-struct LongRun {
-    frames: Frames,
-    stride: usize,
-    samples: Vec<f32>,
+pub struct LongRun {
+    pub frames: Frames,
+    pub stride: usize,
+    pub samples: Vec<f32>,
 }
 
 #[derive(serde::Deserialize)]
 pub struct Speech {
-    voice: String,
-    text: String,
-    prompt_tokens: usize,
+    pub voice: String,
+    pub text: String,
+    pub prompt_tokens: usize,
     depthformer: serde_json::Value,
     detokenizer: serde_json::Value,
     weights: Vec<Weight>,
     detokenizer_weights: Vec<Weight>,
     /// the embedding that makes the model speak after the prompt
     audio_start_row: Vec<f32>,
-    frames: Frames,
-    stride: usize,
-    samples: Vec<f32>,
+    pub frames: Frames,
+    pub stride: usize,
+    pub samples: Vec<f32>,
     long: LongRun,
     wrong: std::collections::BTreeMap<String, f32>,
 }

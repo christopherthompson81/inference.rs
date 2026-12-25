@@ -268,6 +268,13 @@ impl DeviceMappedModelLoader for AutoMultimodalLoader {
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         Self::get_loader(config)?.model_config(config)
     }
+    fn sliced_model_config(
+        &self,
+        config: &str,
+        slice: &MatformerSliceConfig,
+    ) -> Result<Box<dyn ModelConfigLike>> {
+        Self::get_loader(config)?.sliced_model_config(config, slice)
+    }
 }
 
 #[derive(inference_json::FromJson)]

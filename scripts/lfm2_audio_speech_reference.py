@@ -6,8 +6,8 @@ file lists their names, shapes and scales, and both sides draw them from `noise`
 a sentence greedily in F32. Its codes and samples are recorded, with those of a longer run of drawn codes, and how far a
 set of mistakes moves them; it fails when one is too close to be seen.
 
-With `--published DIR` it speaks as the real checkpoint `DIR` instead, in every voice, and writes `DIR/speech.json` for the
-`lfm2_published` test.
+With `--published DIR` it speaks as the real checkpoint `DIR` instead, in every voice, through LFM2.5-Audio's detokenizer or
+LFM2-Audio's Mimi, and writes `DIR/speech.json` for the `lfm2_published` test.
 
 `liquid_audio` comes from its wheel, unpacked in `--package`. Read it first: it runs as you.
 
@@ -173,12 +173,28 @@ def load_detokenizer(config, tensors):
     return detokenizer
 
 
+def published_codec(checkpoint, reference):
+    """What the checkpoint's model card turns frames into samples with."""
+    directory = checkpoint / "audio_detokenizer"
+    if not directory.is_dir():
+        from liquid_audio.moshi.utils.compile import no_compile
+
+        # torch rounds a GPU's convolutions to 10 bits otherwise, which moves a sample by 5e-3 of the largest
+        torch.backends.cudnn.allow_tf32 = False
+
+        def mimi(codes):
+            with no_compile():
+                return reference.processor.mimi.decode(codes)[0]
+
+        return mimi
+    config = json.loads((directory / "config.json").read_text())
+    return load_detokenizer(config, load_file(directory / "model.safetensors")).to(reference.device)
+
+
 def published(checkpoint):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     reference = Reference(checkpoint, device)
-    directory = checkpoint / "audio_detokenizer"
-    config = json.loads((directory / "config.json").read_text())
-    speaker = Speaker(reference, load_detokenizer(config, load_file(directory / "model.safetensors")).to(device))
+    speaker = Speaker(reference, published_codec(checkpoint, reference))
     spoken = []
     for voice, text in SPOKEN:
         prompt = reference.chat(PROMPT.format(voice), [], text)

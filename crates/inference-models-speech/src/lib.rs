@@ -16,7 +16,7 @@ pub mod diarization;
 pub mod ecapa;
 mod hubert;
 pub mod kokoro;
-mod mimi;
+pub mod mimi;
 pub mod nemo;
 pub mod omnivoice;
 pub mod outetts;

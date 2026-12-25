@@ -77,6 +77,7 @@ fn seanet(first: &Tensor, dimension: usize, filters: usize) -> Result<SeanetShap
         residual_kernel: 3,
         last_kernel: 3,
         compress: 2,
+        names: Names::Kyutai,
     })
 }
 

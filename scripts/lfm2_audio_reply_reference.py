@@ -31,7 +31,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from lfm2_audio_speech_reference import (AUDIO_START, CODEBOOKS, CODES, DEPTH, DETOKENIZER, detokenizer_shapes,
-                                         load_detokenizer, model_shapes)
+                                         load_detokenizer, model_shapes, published_codec)
 from lfm2_audio_tiny_reference import CONFIG, FIXTURES, SAMPLE_RATE, SHOWN_DIGITS, Reference, write_clip
 from speech_reference import draw, rounded
 
@@ -214,10 +214,7 @@ def published(checkpoint, question):
     shutil.copy(question, checkpoint / QUESTION)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     reference = Reference(checkpoint, device)
-    directory = checkpoint / "audio_detokenizer"
-    config = json.loads((directory / "config.json").read_text())
-    detokenizer = load_detokenizer(config, load_file(directory / "model.safetensors")).to(device)
-    replier = Replier(reference, detokenizer, {})
+    replier = Replier(reference, published_codec(checkpoint, reference), {})
     with wave.open(str(question)) as file:
         assert (file.getframerate(), file.getnchannels(), file.getsampwidth()) == (SAMPLE_RATE, 1, 2)
         clip = torch.frombuffer(bytearray(file.readframes(file.getnframes())), dtype=torch.int16).float()[None] / 32768

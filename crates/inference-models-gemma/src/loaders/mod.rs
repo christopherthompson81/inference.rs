@@ -22,7 +22,7 @@ use crate::diffusion_gemma::{DiffusionGemmaConfig, DiffusionGemmaModel};
 use crate::gemma3::Gemma3Model;
 use crate::gemma3::config::Gemma3Config;
 use crate::gemma3n::Gemma3nModel;
-use crate::gemma3n::config::{Gemma3nConfig, IntermediateSize};
+use crate::gemma3n::config::{Gemma3nConfig, Gemma3nTextConfig, IntermediateSize};
 use crate::gemma4::Gemma4Model;
 use crate::gemma4::config::Gemma4Config;
 

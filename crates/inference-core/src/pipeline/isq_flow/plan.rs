@@ -13,6 +13,7 @@ use crate::{
     Topology, TryIntoDType,
     device_map::DeviceMapper,
     matformer::MatformerSliceConfig,
+    paged_attention::ModelConfigLike,
     pipeline::loaders::{
         AutoDeviceMapQuantization, DeviceMappedModelLoader, QuantizationConfigShim,
     },
@@ -123,6 +124,24 @@ pub(crate) struct AutoDeviceMapSizingInputs<'a> {
     pub vulkan: bool,
     // CUDA keeps FP8 checkpoint linears as their E4M3 bytes
     pub cuda: bool,
+}
+
+impl AutoDeviceMapSizingInputs<'_> {
+    /// The loader's model config, of the MatFormer slice if one loads.
+    pub fn model_config(&self) -> Result<Box<dyn ModelConfigLike>> {
+        match self.matformer {
+            Some(slice) => self.loader.sliced_model_config(self.config, slice),
+            None => self.loader.model_config(self.config),
+        }
+    }
+
+    /// The layers the device map places.
+    pub fn num_layers(&self) -> Result<usize> {
+        match self.matformer {
+            Some(_) => Ok(self.model_config()?.num_layers()),
+            None => self.loader.num_layers(self.config),
+        }
+    }
 }
 
 impl AutoDeviceMapSizes {

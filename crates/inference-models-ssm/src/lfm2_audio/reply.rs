@@ -1,4 +1,4 @@
-//! LFM2.5-Audio answering a chat in text and audio, in the orders `liquid_audio` generates them: `generate_interleaved`
+//! LFM2-Audio answering a chat in text and audio, in the orders `liquid_audio` generates them: `generate_interleaved`
 //! and `generate_sequential`.
 
 use std::any::Any;
@@ -28,7 +28,7 @@ const TEXT_END: &str = "<|text_end|>";
 // the published chat demo's sampling of the codes
 const TEMPERATURE: f32 = 1.0;
 const TOP_K: usize = 4;
-/// Frames through the detokenizer at once: the published interleaving's run of audio.
+/// Frames through the codec at once: the published interleaving's run of audio.
 const STREAMED_FRAMES: usize = 12;
 
 #[derive(Clone, Debug, inference_json::FromJson)]
@@ -114,7 +114,7 @@ pub(super) struct ReplySpeaker {
 }
 
 impl ReplySpeaker {
-    /// `None` for a checkpoint without the depthformer or the detokenizer (a UQFF, a GGUF, LFM2-Audio's first release).
+    /// `None` for a checkpoint without the depthformer or a codec beside it (a UQFF, a GGUF).
     pub(super) fn new(config: &str, vb: &ShardedVarBuilder) -> anyhow::Result<Option<Self>> {
         if !vb.contains_tensor("depth_linear.weight") {
             return Ok(None);
@@ -122,14 +122,14 @@ impl ReplySpeaker {
         let ReplyConfig {
             interleaved_n_text,
             interleaved_n_audio,
-            audio_detokenizer: Some(detokenizer),
+            audio_detokenizer: Some(codec),
         } = serde_json::from_str(config)?
         else {
             return Ok(None);
         };
         let speech: SpeechConfig = serde_json::from_str(config)?;
         Ok(Some(Self {
-            output: Arc::new(AudioOutput::new(&speech, vb, &detokenizer)?),
+            output: Arc::new(AudioOutput::new(&speech, vb, &codec)?),
             interleaved_n_text,
             interleaved_n_audio,
             vocab: speech.vocab_size(),
@@ -289,7 +289,7 @@ struct Lfm2AudioReply {
     /// each frame's codes and position, one that ends the audio included
     frames: Vec<(usize, Vec<u32>)>,
     stream: SampleStream,
-    /// frames the detokenizer has not read
+    /// frames the codec has not read
     queued: Vec<Vec<u32>>,
 }
 

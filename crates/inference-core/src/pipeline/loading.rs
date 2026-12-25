@@ -728,7 +728,7 @@ impl ExpertCachePlan<'_> {
     // The paged cache's bytes on the GPU for `tokens`: a host K/V keeps there its auxiliary layers (an indexer's keys)
     // and the blocks a sparse attention gathers
     fn kv_bytes(&self, cfg: &PagedAttentionConfig, tokens: usize) -> Result<usize> {
-        let model = self.sizing.loader.model_config(self.sizing.config)?;
+        let model = self.sizing.model_config()?;
         let plan = crate::paged_attention::cache_plan(cfg.cache_type, &cfg.cache_layers, &*model);
         let primary = &self.devices[0];
         let (num, den) = crate::paged_attention::kv_bytes_per_token(
@@ -753,7 +753,7 @@ impl ExpertCachePlan<'_> {
         if cfg.kv_on_host {
             return Ok(0);
         }
-        let model = self.sizing.loader.model_config(self.sizing.config)?;
+        let model = self.sizing.model_config()?;
         let plan = crate::paged_attention::cache_plan(cfg.cache_type, &cfg.cache_layers, &*model);
         let (num, den) = crate::paged_attention::sliding_kv_bytes_per_token(
             &plan,
@@ -1159,7 +1159,7 @@ fn one_context_cache(
     dtype: DType,
     primary: &Device,
 ) -> Result<crate::MemoryGpuConfig> {
-    let model = sizing.loader.model_config(sizing.config)?;
+    let model = sizing.model_config()?;
     let plan = crate::paged_attention::cache_plan(cfg.cache_type, &cfg.cache_layers, &*model);
     let (num, den) =
         crate::paged_attention::kv_bytes_per_token(&plan, dtype, primary, &*model, cfg.kv_on_host);
@@ -1368,7 +1368,8 @@ pub(crate) fn resolve_map_setting(
         sizing.config,
         &available_devices[0],
     )?;
-    let (loader, config) = (sizing.loader, sizing.config);
+    let (loader, config, matformer) = (sizing.loader, sizing.config, sizing.matformer);
+    let num_layers = sizing.num_layers()?;
     let super::isq_flow::AutoDeviceMapSizes {
         layer_sizes_in_bytes,
         non_mapped_size_in_bytes,
@@ -1378,7 +1379,8 @@ pub(crate) fn resolve_map_setting(
     let map = super::loaders::auto_device_map::get_device_layers(
         loader,
         config,
-        loader.num_layers(config)?,
+        num_layers,
+        matformer,
         layer_sizes_in_bytes,
         non_mapped_size_in_bytes,
         total_model_size_in_bytes,
@@ -1691,6 +1693,28 @@ pub(crate) fn open_load_session(
     {
         mapper = DeviceMapSetting::Auto(adjust(params)?);
     }
+    let sizing = super::isq_flow::AutoDeviceMapSizingInputs {
+        loader: mapped,
+        config,
+        sizing: super::isq_flow::resolve_auto_device_map_sizing(
+            uqff_reader.is_some(),
+            prepared_weight_source.is_some(),
+            in_situ_quant,
+        ),
+        weight_source: weight_source.as_ref(),
+        prepared_weight_source: prepared_weight_source.as_ref(),
+        topology: settings.topology,
+        organization: settings.organization,
+        weight_filenames: &weight_files,
+        has_lora,
+        matformer: matformer.as_ref().filter(|_| matformer_sizing),
+        non_mapped_unpacked,
+        embeddings_on_host,
+        moe_expert_cache,
+        vulkan: available_devices.first().is_some_and(Device::is_vulkan),
+        cuda: available_devices.first().is_some_and(Device::is_cuda),
+    };
+    let num_layers = sizing.num_layers()?;
     let ResolvedMapSetting {
         setting: mapper,
         max_kv_tokens,
@@ -1703,27 +1727,7 @@ pub(crate) fn open_load_session(
             distributed,
             available_devices: &available_devices,
             dtype,
-            sizing: super::isq_flow::AutoDeviceMapSizingInputs {
-                loader: mapped,
-                config,
-                sizing: super::isq_flow::resolve_auto_device_map_sizing(
-                    uqff_reader.is_some(),
-                    prepared_weight_source.is_some(),
-                    in_situ_quant,
-                ),
-                weight_source: weight_source.as_ref(),
-                prepared_weight_source: prepared_weight_source.as_ref(),
-                topology: settings.topology,
-                organization: settings.organization,
-                weight_filenames: &weight_files,
-                has_lora,
-                matformer: matformer.as_ref().filter(|_| matformer_sizing),
-                non_mapped_unpacked,
-                embeddings_on_host,
-                moe_expert_cache,
-                vulkan: available_devices.first().is_some_and(Device::is_vulkan),
-                cuda: available_devices.first().is_some_and(Device::is_cuda),
-            },
+            sizing,
         },
         paged_attn_config,
     )?;
@@ -1736,7 +1740,7 @@ pub(crate) fn open_load_session(
     } = materialize_device_mapper(
         DeviceMapperInputs {
             setting: &mapper,
-            num_layers: mapped.num_layers(config)?,
+            num_layers,
             device: &device,
             available_devices: &available_devices,
             topology: settings.topology,
@@ -2120,6 +2124,71 @@ mod tests {
             vulkan: false,
             cuda: false,
         }
+    }
+
+    #[cfg(feature = "models-gemma")]
+    #[test]
+    fn a_matformer_slice_is_mapped_and_cached_by_its_own_layers() -> Result<()> {
+        use crate::matformer::Slice;
+        const LAYERS: usize = 24;
+        const SKIPPED: [usize; 2] = [20, 21];
+        const MIB_PER_LAYER: usize = 64;
+        // K and V of one 256-wide head in BF16, 1024 bytes a token
+        const TOKENS: usize = MIB_PER_LAYER * 1024;
+        let layer_types = (0..LAYERS).map(|layer| match layer % 5 {
+            4 => "full_attention",
+            _ => "sliding_attention",
+        });
+        let config = serde_json::json!({
+            "architectures": ["Gemma3nForConditionalGeneration"], "vision_config": {}, "audio_config": {},
+            "audio_soft_tokens_per_image": 0,
+            "text_config": {
+                "hidden_size": 256, "head_dim": 256, "num_attention_heads": 1, "num_key_value_heads": 1,
+                "intermediate_size": 64, "num_hidden_layers": LAYERS, "num_kv_shared_layers": 4,
+                "layer_types": layer_types.collect::<Vec<_>>(), "vocab_size": 24, "vocab_size_per_layer_input": 24,
+                "hidden_size_per_layer_input": 6, "sliding_window": 16, "max_position_embeddings": TOKENS,
+                "altup_num_inputs": 2, "altup_active_idx": 0, "altup_coef_clip": null, "altup_correct_scale": true,
+                "laurel_rank": 4, "activation_sparsity_pattern": vec![0.0; LAYERS], "final_logit_softcapping": null,
+            }
+        })
+        .to_string();
+        let slice = Slice {
+            effective_params: 1.0,
+            ffn_hidden_dimensions: vec![64; LAYERS - SKIPPED.len()],
+            layers_skipped: Some(SKIPPED.to_vec()),
+        };
+        let slices = std::collections::HashMap::from([("small".to_string(), slice)]);
+        let slice =
+            MatformerSliceConfig::new("small".to_string(), Arc::new(MatformerConfig { slices }));
+        for (matformer, layers) in [(None, LAYERS), (Some(&slice), LAYERS - SKIPPED.len())] {
+            let sizing = super::super::isq_flow::AutoDeviceMapSizingInputs {
+                loader: &crate::pipeline::AutoMultimodalLoader,
+                config: &config,
+                sizing: super::super::isq_flow::AutoDeviceMapSizing::Checkpoint,
+                weight_source: None,
+                prepared_weight_source: None,
+                topology: None,
+                organization: Default::default(),
+                weight_filenames: &[],
+                has_lora: false,
+                matformer,
+                non_mapped_unpacked: true,
+                moe_expert_cache: None,
+                embeddings_on_host: false,
+                vulkan: false,
+                cuda: false,
+            };
+            assert_eq!(sizing.num_layers()?, layers);
+            let room = crate::MemoryGpuConfig::ContextSize(TOKENS);
+            let cfg = PagedAttentionConfig::new(Some(32), room, crate::PagedCacheType::Auto)?;
+            let cache = one_context_cache(&cfg, &sizing, DType::BF16, &Device::Cpu)?;
+            assert!(
+                matches!(cache, crate::MemoryGpuConfig::BestEffortMbAmount { target_mb, .. }
+                    if target_mb == layers * MIB_PER_LAYER),
+                "{cache:?} for {layers} layers"
+            );
+        }
+        Ok(())
     }
 
     #[cfg(all(feature = "models-qwen", feature = "cuda"))]

@@ -1426,8 +1426,8 @@ supported.
 
 ## LFM2.5-Audio: text to speech
 
-LFM2.5-Audio loads as a chat model that [hears audio](/guides/models/model-family-notes/#lfm2-and-lfm25). Named as a
-speech model it speaks instead:
+LFM2.5-Audio and LFM2-Audio load as chat models that [hear audio](/guides/models/model-family-notes/#lfm2-and-lfm25). Named as a
+speech model they speak instead:
 
 ```bash
 inference serve speech -m LiquidAI/LFM2.5-Audio-1.5B
@@ -1453,9 +1453,13 @@ curl http://localhost:1234/v1/audio/speech \
 It loads from safetensors. A sentence takes about a fifth of its length to speak on an RTX 3090, and several times its length on
 a desktop CPU. This load only reads text aloud; for conversation, load it as a chat model.
 
+LFM2-Audio, the release before, takes the same requests: `-m LiquidAI/LFM2-Audio-1.5B`. It turns its frames into samples with
+Kyutai's Mimi (CC BY 4.0), the `tokenizer-e351c8d8-checkpoint125.safetensors` of its repository, where LFM2.5-Audio uses its
+`audio_detokenizer` folder. A checkpoint with neither is refused as a speech model and chats in text only.
+
 ### Spoken chat replies
 
-Loaded as a chat model, LFM2.5-Audio can speak its answers. `modalities` and `audio` are OpenAI's fields:
+Loaded as a chat model, LFM2.5-Audio or LFM2-Audio can speak its answers. `modalities` and `audio` are OpenAI's fields:
 
 ```bash
 inference serve -m LiquidAI/LFM2.5-Audio-1.5B
@@ -1490,5 +1494,4 @@ The text of the reply is `message.audio.transcript`, and `message.content` is nu
 - Tools, web search, response formats and grammars, `logprobs` and `n` above 1 are refused together with audio.
 
 In Rust, `RequestBuilder::with_audio_reply(ChatAudioParams::default())` asks for the same. Replies are spoken from the
-safetensors checkpoint; a UQFF or GGUF of it writes only. LFM2-Audio, the release before, needs a codec that is not implemented
-and only writes.
+safetensors checkpoint; a UQFF or GGUF of it writes only.

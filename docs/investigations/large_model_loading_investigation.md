@@ -919,3 +919,19 @@ bias, HQQ and several ranks still go the dense way. Taking the narrowing out, or
 Left: `per_layer_model_projection` (15.7 M elements, 31 MB in BF16) stays dense, as its rows are picked layer by layer. So
 does the per-layer embedding of any slice, whatever the source: 2.0 G elements, 4.0 GB in BF16, and the loader's estimate
 counts it so.
+
+## Run 82 - 2026-12-25 01:43
+
+Question: does the load count a MatFormer slice's own layers when it maps them and sizes the K/V cache?
+
+Command: `a_matformer_slice_is_mapped_and_cached_by_its_own_layers` (24 layers, two left out), before and after the change.
+
+Finding: a fault. The layers' sizes were the slice's (22), but the device map, the layer count the mapper is made for and the
+K/V of one context came from the config (24). E4B cut to E2B counts 35 layers for 30: a sixth more cache reserved than used, and
+five layers mapped that nothing loads.
+
+Change: the loader gives the model config of a slice (`sliced_model_config`); the map, the cache sizes and the mapper read it.
+Only Gemma 3n overrides it, and without a slice nothing moves.
+
+Left: a tensor-parallel load still makes its mapper for the whole count, where every layer has the same device. The tuner takes
+no slice at all.

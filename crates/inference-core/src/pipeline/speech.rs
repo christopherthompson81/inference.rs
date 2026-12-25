@@ -451,9 +451,7 @@ impl Loader for SpeechLoader {
         }
         #[cfg(feature = "models-ssm")]
         if arch == SpeechLoaderType::Lfm2Audio {
-            let files = lfm2_speech::FILES;
-            let paths = beside_config(&self.model_id, revision, &token_source, silent, &files)
-                .map_err(|err| err.context(lfm2_speech::NEEDS_DETOKENIZER))?;
+            let paths = lfm2_audio_paths(&self.model_id, revision, &token_source, silent)?;
             return self.load_model_from_path(&paths, options);
         }
         let paths: anyhow::Result<Box<dyn ModelPaths>> = {
@@ -1165,6 +1163,23 @@ fn qwen3_tts_paths(
     silent: bool,
 ) -> Result<SpeechModelPaths> {
     beside_config(model_id, revision, token_source, silent, &qwen3_tts::FILES)
+}
+
+#[cfg(feature = "models-ssm")]
+fn lfm2_audio_paths(
+    model_id: &str,
+    revision: Option<String>,
+    token_source: &TokenSource,
+    silent: bool,
+) -> Result<SpeechModelPaths> {
+    let repo =
+        super::paths::RepoFiles::open_strict(model_id, token_source, revision.clone(), silent)?;
+    anyhow::ensure!(
+        repo.fetch_audio_detokenizer()?,
+        lfm2_speech::needs_detokenizer(&model_id)
+    );
+    let files = lfm2_speech::FILES;
+    beside_config(model_id, revision, token_source, silent, &files)
 }
 
 /// A checkpoint's `config.json` and the `files` that load from its directory.
