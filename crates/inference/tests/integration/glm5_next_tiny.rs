@@ -321,7 +321,7 @@ pub(crate) fn insert_glm5_next_text_weights(
     Ok(())
 }
 
-fn build_tiny_glm5_next(with_mtp: bool) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn build_tiny_glm5_next(with_mtp: bool) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {
         std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;

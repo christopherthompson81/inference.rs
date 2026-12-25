@@ -5,6 +5,7 @@
 
 use crate::attention::{AttentionMask, FlashParams, SdpaParams};
 use crate::layers::{Sdpa, layer_norm, linear, linear_no_bias};
+use crate::utils::unvarbuilder::UnVarBuilder;
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::nn::{LayerNorm, Linear, Module};
 use inference_tensor::{DType, Device, Result, Tensor};
@@ -186,6 +187,13 @@ impl Attention {
         })
     }
 
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        uvb.pp("q_proj").add(&self.q_proj);
+        uvb.pp("k_proj").add(&self.k_proj);
+        uvb.pp("v_proj").add(&self.v_proj);
+        uvb.pp("out_proj").add(&self.out_proj);
+    }
+
     fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         let n = x.dim(0)?;
         let heads = |t: Tensor| {
@@ -249,6 +257,17 @@ impl Layer {
             ls_1: f32.pp("ls_1").get(d, "gamma")?,
             ls_2: f32.pp("ls_2").get(d, "gamma")?,
         })
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        uvb.pp("ln_1").add(&self.ln_1);
+        self.self_attn.add_residual(&uvb.pp("self_attn"));
+        uvb.pp("ln_2").add(&self.ln_2);
+        let mlp = uvb.pp("mlp");
+        mlp.pp("c_fc").add(&self.c_fc);
+        mlp.pp("c_proj").add(&self.c_proj);
+        uvb.pp("ls_1").add_tensor("gamma", self.ls_1.clone());
+        uvb.pp("ls_2").add_tensor("gamma", self.ls_2.clone());
     }
 
     // the residual stays f32; the norms hand the projections the weights' dtype
@@ -319,6 +338,27 @@ impl VisionTower {
             cfg: cfg.clone(),
             dtype,
         })
+    }
+
+    /// The tower's tensors under `model.visual`.
+    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        let uvb = UnVarBuilder::new();
+        let backbone = uvb.pp("backbone");
+        let emb = backbone.pp("embeddings");
+        // loaded as one sum
+        let cls = self.cls.squeeze(0).expect("the CLS row is one row");
+        let zeros = cls.zeros_like().expect("a CLS row of zeros");
+        emb.add_tensor("class_embedding", cls);
+        emb.add_tensor("cls_position_embedding", zeros);
+        emb.add_tensor("position_embedding", self.position_grid.clone());
+        emb.pp("patch_embedding").add(&self.patch_embedding);
+        backbone.pp("ln_pre").add(&self.ln_pre);
+        for (i, layer) in self.layers.iter().enumerate() {
+            layer.add_residual(&backbone.pp("layers").pp(i));
+        }
+        uvb.pp("proj_in").add(&self.proj_in);
+        uvb.pp("proj_out").add(&self.proj_out);
+        uvb.to_safetensors()
     }
 
     pub fn config(&self) -> &VisionConfig {

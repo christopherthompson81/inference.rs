@@ -49,6 +49,12 @@ const ROUTE_NORM_MIN: f32 = 1e-20;
 // the controllers per looped layer, in their message order
 const CONTROLLERS: [&str; 4] = ["q", "k", "v", "ffn"];
 const FFN_CONTROLLER: usize = 3;
+// a global layer's, in the q, k, v order
+const GLOBAL_NORMS: [&str; 3] = [
+    "q_input_layernorm",
+    "k_input_layernorm",
+    "v_input_layernorm",
+];
 // the projections fused by their input where the checkpoint stores them so (as the GGUF bindings name them)
 const Q_GROUP: &str = "q_group";
 const K_GROUP: &str = "k_group";
@@ -606,6 +612,10 @@ impl ShortConv {
         vb.get((channels, width), "weight")?.to_dtype(DType::F32)
     }
 
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        uvb.add_tensor("weight", self.weight.clone());
+    }
+
     // `out_dtype`: the output's, f32 or x's; the new states from gathered rows (a pool updates in place)
     fn forward(
         &self,
@@ -939,6 +949,20 @@ impl Attention {
             extent,
             sliding,
         })
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        // without the zero column past the extent
+        let proj = self
+            .rel_bias
+            .narrow(1, 0, self.extent)
+            .expect("the relative bias has a column per distance");
+        uvb.pp("rel_logits_proj").add_tensor("proj", proj);
+        uvb.pp("q_l2_clip").add_tensor("scale", self.q_clip.clone());
+        uvb.pp("rel_l2_clip")
+            .add_tensor("scale", self.rel_clip.clone());
+        self.k_conv.add_residual(&uvb.pp("k_sconv"));
+        self.v_conv.add_residual(&uvb.pp("v_sconv"));
     }
 
     fn forward(
@@ -1281,6 +1305,12 @@ impl Moe {
         })
     }
 
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        let gate = uvb.pp("gate");
+        gate.add(&self.gate);
+        gate.add_tensor("e_score_correction_bias", self.selection_bias.clone());
+    }
+
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let (b, t, hidden) = xs.dims3()?;
         let flat = xs.reshape((b * t, hidden))?;
@@ -1340,6 +1370,20 @@ impl Controller {
             gain_forget: proj(gain_forget)?,
             hidden,
         })
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        uvb.pp("down").add(&self.down);
+        let (gain_forget, _) = self
+            .gain_forget
+            .unquant_weight_bias()
+            .expect("the controllers stay unquantized");
+        for (name, start) in [("gain", 0), ("forget", self.hidden)] {
+            let rows = gain_forget
+                .narrow(0, start, self.hidden)
+                .expect("the gain's rows, then the forget's");
+            uvb.pp(name).add_tensor("weight", rows);
+        }
     }
 
     // the gain's and the forget's pre-activations, from the gate's down projection
@@ -1458,9 +1502,9 @@ impl DecoderLayer {
             AttentionNorms::Sliding(RmsNorm::new(hidden, eps, vb.pp("input_layernorm"))?)
         } else {
             AttentionNorms::Global([
-                RmsNorm::new(hidden, eps, vb.pp("q_input_layernorm"))?,
-                RmsNorm::new(hidden, eps, vb.pp("k_input_layernorm"))?,
-                RmsNorm::new(hidden, eps, vb.pp("v_input_layernorm"))?,
+                RmsNorm::new(hidden, eps, vb.pp(GLOBAL_NORMS[0]))?,
+                RmsNorm::new(hidden, eps, vb.pp(GLOBAL_NORMS[1]))?,
+                RmsNorm::new(hidden, eps, vb.pp(GLOBAL_NORMS[2]))?,
             ])
         };
         let lc = &cfg.loop_config;
@@ -1500,6 +1544,36 @@ impl DecoderLayer {
             block_start: layer.is_multiple_of(cfg.n_layers_per_attn_res_block),
             loop_layer,
         })
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        if let Some(query) = &self.attention_query {
+            uvb.pp("attention_input").add_tensor("query", query.clone());
+        }
+        uvb.pp("mlp_input")
+            .add_tensor("query", self.mlp_query.clone());
+        match &self.norms {
+            AttentionNorms::Sliding(norm) => uvb.pp("input_layernorm").add(norm),
+            AttentionNorms::Global(norms) => {
+                for (name, norm) in GLOBAL_NORMS.into_iter().zip(norms) {
+                    uvb.pp(name).add(norm);
+                }
+            }
+        }
+        self.attn.add_residual(&uvb.pp("self_attn"));
+        self.post_attention_conv
+            .add_residual(&uvb.pp("post_attention_convolution"));
+        uvb.pp("post_attention_layernorm").add(&self.ffn_norm);
+        self.moe.add_residual(&uvb.pp("mlp"));
+        self.post_mlp_conv
+            .add_residual(&uvb.pp("post_mlp_convolution"));
+        if let Some(looped) = &self.loop_layer {
+            let uvb = uvb.pp("loop");
+            uvb.add_tensor("msg_query", looped.queries.clone());
+            for (name, controller) in CONTROLLERS.iter().zip(&looped.controllers) {
+                controller.add_residual(&uvb.pp(name));
+            }
+        }
     }
 
     fn forward(
@@ -2345,6 +2419,12 @@ impl IsqModel for Model {
         uvb_m.pp("embed_tokens").add(&self.embed_tokens);
         uvb_m.pp("embed_norm").add(&self.embed_norm);
         uvb_m.pp("norm").add(&self.norm);
+        uvb_m
+            .pp("final_input")
+            .add_tensor("query", self.final_query.clone());
+        for (i, layer) in self.layers.iter().enumerate() {
+            layer.add_residual(&uvb_m.pp("layers").pp(i));
+        }
         uvb.to_safetensors()
     }
 }

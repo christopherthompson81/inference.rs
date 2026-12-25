@@ -25,8 +25,7 @@ use crate::{
     },
     utils::unvarbuilder::UnVarBuilder,
     vision::multimodal_layout::{
-        MropePositionSource, MultimodalEncoderKey, MultimodalEncoderOutputs,
-        PackedMultimodalLayout, gather_packed_mrope_positions,
+        MultimodalEncoderKey, MultimodalEncoderOutputs, PackedMultimodalLayout,
     },
     vision::qwen2_vl::Qwen2VLVisionModel,
 };
@@ -215,8 +214,6 @@ pub struct QwenVlModel<V> {
     vision: V,
     vision_prefix: &'static str,
     spatial_merge_size: usize,
-    image_token_id: u32,
-    video_token_id: u32,
     encoder_cache: Arc<Mutex<EncoderCacheManager>>,
 }
 
@@ -262,7 +259,6 @@ impl<V: QwenVlVision> QwenVlModel<V> {
             vision,
             vision_prefix,
             V::spatial_merge_size(&cfg.vision_config),
-            (cfg.image_token_id, cfg.video_token_id),
         ))
     }
 
@@ -294,7 +290,6 @@ impl<V: QwenVlVision> QwenVlModel<V> {
         vision: V,
         vision_prefix: &'static str,
         spatial_merge_size: usize,
-        (image_token_id, video_token_id): (u32, u32),
     ) -> Self {
         Self {
             sliding_window: NormalModel::config(&text).sliding_window,
@@ -303,8 +298,6 @@ impl<V: QwenVlVision> QwenVlModel<V> {
             vision,
             vision_prefix,
             spatial_merge_size,
-            image_token_id,
-            video_token_id,
             encoder_cache: Arc::new(Mutex::new(EncoderCacheManager::new(32))),
         }
     }
@@ -397,25 +390,20 @@ impl<V: QwenVlVision> QwenVlModel<V> {
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let Qwen2VLVisionSpecificArgs {
-            input_ids_full,
             pixel_values_videos,
             image_grid_thw,
             video_grid_thw,
             rope_img_grid_thw,
             rope_vid_grid_thw,
-            seqlens,
             continuous_img_pad,
             continuous_vid_pad,
             image_hashes,
             video_hashes,
             packed_layout,
             prompt_position_ids,
+            ..
         } = args;
-        let (input_ids_full, image_hashes, video_hashes) = (
-            &input_ids_full,
-            image_hashes.as_slice(),
-            video_hashes.as_slice(),
-        );
+        let (image_hashes, video_hashes) = (image_hashes.as_slice(), video_hashes.as_slice());
         let (packed_layout, prompt_position_ids) =
             (packed_layout.as_ref(), prompt_position_ids.as_ref());
 
@@ -543,7 +531,6 @@ impl<V: QwenVlVision> QwenVlModel<V> {
                 ..Default::default()
             },
         )?;
-        let has_mask = !matches!(attention_mask, AttentionMask::None);
         let mapper = self.text.stack_mapper();
         let masks = LayerMasks::new(
             Some(DeviceMappedMask::new(attention_mask, mapper)?),
@@ -560,53 +547,8 @@ impl<V: QwenVlVision> QwenVlModel<V> {
         } else if let Some(position_ids) = decode_position_ids {
             position_ids
         } else {
-            let mut ropeidx_attn_mask_bs = Vec::new();
-            let max_seqlens = *seqlens.iter().max().unwrap();
-            for len in &seqlens {
-                ropeidx_attn_mask_bs.push(Tensor::new(
-                    [vec![1f32; *len], vec![0f32; max_seqlens - len]].concat(),
-                    input_ids.device(),
-                )?);
-            }
-            let ropeidx_attn_mask = Tensor::stack(&ropeidx_attn_mask_bs, 0)?;
-            let ropeidx_input_ids = if packed_layout.is_some() {
-                input_ids_full
-            } else if has_mask {
-                input_ids
-            } else {
-                input_ids_full
-            };
-            let (position_ids, mrope_position_deltas) = compute_rope_index(
-                ropeidx_input_ids,
-                rope_img_grid_thw.as_ref(),
-                rope_vid_grid_thw.as_ref(),
-                &AttentionMask::Custom(ropeidx_attn_mask),
-                self.spatial_merge_size,
-                self.image_token_id,
-                self.video_token_id,
-            )?;
-
-            if packed_layout.is_some() {
-                let sources = (0..seqlens.len())
-                    .map(|batch| {
-                        Ok(MropePositionSource {
-                            position_ids: position_ids.i((.., batch, ..))?.unsqueeze(1)?,
-                            delta: mrope_position_deltas.i((batch, 0))?.to_scalar::<i64>()?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let queries = seqlens.iter().map(|len| 0..*len).collect::<Vec<_>>();
-                gather_packed_mrope_positions(&sources, &queries, input_ids.device())?
-            } else if has_mask {
-                position_ids
-            } else {
-                crate::vision::mrope::mrope_position_ids_for_input(
-                    &position_ids,
-                    &mrope_position_deltas,
-                    input_ids,
-                    seqlen_offsets,
-                )?
-            }
+            // no picture or video anywhere in these prompts, or the processor would have laid out their positions
+            crate::vision::mrope::text_mrope_position_ids(input_ids, ctx)?
         };
         let (cos, sin) = self
             .text

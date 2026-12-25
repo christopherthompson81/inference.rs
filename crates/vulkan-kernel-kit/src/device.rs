@@ -1417,8 +1417,31 @@ impl Device {
     /// stream submitting again.
     pub fn end_capture(self: &Arc<Self>) -> Result<Capture> {
         let index = self.current_stream();
+        let stream = self.lanes[index]
+            .stream
+            .lock()
+            .expect("vulkan stream poisoned");
+        self.end_capture_on(index, stream)
+    }
+
+    /// Ends this thread's capture, if it has one, and discards it; safe to call while a panic unwinds.
+    pub fn discard_capture(self: &Arc<Self>) {
+        let index = self.current_stream();
+        // a panic under the lock has lost the stream anyway
+        if let Ok(stream) = self.lanes[index].stream.lock()
+            && stream.captured.is_some()
+        {
+            // the caller has the failure that led here
+            let _ = self.end_capture_on(index, stream);
+        }
+    }
+
+    fn end_capture_on(
+        self: &Arc<Self>,
+        index: usize,
+        mut stream: std::sync::MutexGuard<'_, Stream>,
+    ) -> Result<Capture> {
         let lane = &self.lanes[index];
-        let mut stream = lane.stream.lock().expect("vulkan stream poisoned");
         lane.capturing.store(false, Ordering::Release);
         let waits = !stream.open_waits().is_empty();
         let batches = stream.end_capture(&self.device)?;

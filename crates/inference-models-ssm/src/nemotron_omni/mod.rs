@@ -296,9 +296,13 @@ impl NemotronOmniModel {
 }
 
 impl IsqModel for NemotronOmniModel {
-    // the vision tower stays as the checkpoint has it
+    // the towers stay as the checkpoint has them
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = crate::utils::unvarbuilder::UnVarBuilder::new();
+        uvb.extend(self.vision.residual_tensors());
+        if let Some((sound, _)) = &self.sound {
+            uvb.extend(sound.residual_tensors());
+        }
         self.text
             .residual_tensors_m(uvb.pp(LANGUAGE_MODEL).pp(self.text_root))
     }

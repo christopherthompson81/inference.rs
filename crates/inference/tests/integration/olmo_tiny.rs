@@ -112,21 +112,26 @@ pub(crate) fn tiny_olmoe() -> anyhow::Result<tempfile::TempDir> {
     checkpoint(olmoe, olmoe_spec, expert_shapes(EXPERTS))
 }
 
-#[tokio::test]
-async fn every_olmo_class_loads_and_generates() -> anyhow::Result<()> {
+pub(crate) fn tiny_olmo() -> anyhow::Result<tempfile::TempDir> {
     let mut olmo = common("OlmoForCausalLM", "olmo");
     olmo["clip_qkv"] = 8.0.into();
-    let olmo_spec =
-        serde_json::from_value::<inference_models_other::olmo::OlmoConfig>(olmo.clone())?
-            .decoder_spec();
+    let cfg: inference_models_other::olmo::OlmoConfig = serde_json::from_value(olmo.clone())?;
+    checkpoint(olmo, cfg.decoder_spec(), HashMap::new())
+}
 
+fn olmo2() -> serde_json::Value {
     let mut olmo2 = common("Olmo2ForCausalLM", "olmo2");
     olmo2["rms_norm_eps"] = 1e-6.into();
-    let olmo2_spec =
-        serde_json::from_value::<inference_models_other::olmo::Olmo2Config>(olmo2.clone())?
-            .decoder_spec()?;
+    olmo2
+}
 
-    let mut olmo3 = olmo2.clone();
+pub(crate) fn tiny_olmo2() -> anyhow::Result<tempfile::TempDir> {
+    let cfg: inference_models_other::olmo::Olmo2Config = serde_json::from_value(olmo2())?;
+    checkpoint(olmo2(), cfg.decoder_spec()?, HashMap::new())
+}
+
+pub(crate) fn tiny_olmo3() -> anyhow::Result<tempfile::TempDir> {
+    let mut olmo3 = olmo2();
     olmo3["architectures"] = serde_json::json!(["Olmo3ForCausalLM"]);
     olmo3["model_type"] = "olmo3".into();
     olmo3["sliding_window"] = SLIDING_WINDOW.into();
@@ -140,29 +145,22 @@ async fn every_olmo_class_loads_and_generates() -> anyhow::Result<()> {
         "rope_type": "yarn", "factor": 2.0, "original_max_position_embeddings": 256,
         "beta_fast": 32.0, "beta_slow": 1.0, "attention_factor": 1.1,
     });
-    let olmo3_spec =
-        serde_json::from_value::<inference_models_other::olmo::Olmo2Config>(olmo3.clone())?
-            .decoder_spec()?;
-    assert!(olmo3_spec.local_rope.is_some());
-    assert_eq!(olmo3_spec.layer_windows[0], Some(SLIDING_WINDOW));
-    assert_eq!(olmo3_spec.layer_windows[3], None);
+    let cfg: inference_models_other::olmo::Olmo2Config = serde_json::from_value(olmo3.clone())?;
+    let spec = cfg.decoder_spec()?;
+    assert!(spec.local_rope.is_some());
+    assert_eq!(spec.layer_windows[0], Some(SLIDING_WINDOW));
+    assert_eq!(spec.layer_windows[3], None);
+    checkpoint(olmo3, spec, HashMap::new())
+}
 
-    let mut olmoe = common("OlmoeForCausalLM", "olmoe");
-    olmoe["rms_norm_eps"] = 1e-5.into();
-    olmoe["num_experts"] = EXPERTS.into();
-    olmoe["num_experts_per_tok"] = 2.into();
-    let olmoe_spec =
-        serde_json::from_value::<inference_models_other::olmo::OlmoeConfig>(olmoe.clone())?
-            .decoder_spec();
-
-    for (config, spec, shapes) in [
-        (olmo, olmo_spec, HashMap::new()),
-        (olmo2, olmo2_spec, HashMap::new()),
-        (olmo3, olmo3_spec, HashMap::new()),
-        (olmoe, olmoe_spec, expert_shapes(EXPERTS)),
+#[tokio::test]
+async fn every_olmo_class_loads_and_generates() -> anyhow::Result<()> {
+    for (name, dir) in [
+        ("olmo", tiny_olmo()?),
+        ("olmo2", tiny_olmo2()?),
+        ("olmo3", tiny_olmo3()?),
+        ("olmoe", tiny_olmoe()?),
     ] {
-        let name = config["model_type"].clone();
-        let dir = checkpoint(config, spec, shapes)?;
         generates(&dir)
             .await
             .map_err(|error| anyhow::anyhow!("{name}: {error}"))?;

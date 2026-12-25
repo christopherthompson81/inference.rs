@@ -12,6 +12,7 @@ use inference_tensor::{DType, Result, Tensor};
 use serde::Serialize;
 
 use crate::layers::RmsNorm;
+use crate::utils::unvarbuilder::UnVarBuilder;
 
 pub const ENCODER_PREFIX: &str = "sound_encoder.encoder";
 pub const PROJECTION_PREFIX: &str = "sound_projection";
@@ -119,6 +120,8 @@ pub struct SoundTower {
     linear1: Arc<dyn QuantMethod>,
     linear2: Arc<dyn QuantMethod>,
     dtype: DType,
+    // the encoder's tensors as loaded, kept only for a UQFF to store
+    encoder_weights: HashMap<String, Tensor>,
 }
 
 // the encoder takes the plain var builder its speech models load through
@@ -136,6 +139,10 @@ impl SoundTower {
     pub fn new(cfg: &SoundConfig, vb: ShardedVarBuilder, lm_hidden: usize) -> Result<Self> {
         let dtype = vb.dtype();
         let weights = prefixed_tensors(&vb, ENCODER_PREFIX)?;
+        let encoder_weights = match inference_quant::captures_all_layers() {
+            true => weights.clone(),
+            false => HashMap::new(),
+        };
         let encoder = Encoder::new(
             &cfg.encoder(),
             VarBuilder::from_tensors(weights, dtype, vb.device()),
@@ -151,7 +158,20 @@ impl SoundTower {
             linear1: linear(h, cfg.projection_hidden_size, "linear1")?,
             linear2: linear(cfg.projection_hidden_size, lm_hidden, "linear2")?,
             dtype,
+            encoder_weights,
         })
+    }
+
+    /// The encoder's and the projection's tensors under their checkpoint names.
+    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        let uvb = UnVarBuilder::new();
+        uvb.pp(ENCODER_PREFIX)
+            .extend(self.encoder_weights.clone().into_iter().collect());
+        let projection = uvb.pp(PROJECTION_PREFIX);
+        projection.pp("norm").add(&self.norm);
+        projection.pp("linear1").add(&self.linear1);
+        projection.pp("linear2").add(&self.linear2);
+        uvb.to_safetensors()
     }
 
     /// The encoder's `(encoder frames, hidden)` output for one clip's `(frames, mels)` normalized log-mel.

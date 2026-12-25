@@ -87,12 +87,10 @@ fn exaone3_config() -> serde_json::Value {
     })
 }
 
-async fn loads_and_generates(
-    config: serde_json::Value,
-    spec: inference_nn::decoder::DecoderSpec,
-    expected: &[&str],
-    unexpected: &str,
-) -> anyhow::Result<()> {
+fn checkpoint(
+    config: &serde_json::Value,
+    spec: &inference_nn::decoder::DecoderSpec,
+) -> anyhow::Result<tempfile::TempDir> {
     let staging = tempfile::tempdir()?;
     let config_path = staging.path().join("config.json");
     std::fs::write(&config_path, config.to_string())?;
@@ -104,7 +102,7 @@ async fn loads_and_generates(
         .iter()
         .map(|path| path.as_path())
         .collect::<Vec<&Path>>();
-    let dir = recording::record_checkpoint_seeded_with_shapes(
+    recording::record_checkpoint_seeded_with_shapes(
         &files,
         LAYERS,
         // llama.cpp's precomputed llama3 factors; a safetensors checkpoint has none
@@ -112,7 +110,7 @@ async fn loads_and_generates(
         HashMap::new(),
         |vb, metadata| {
             inference_nn::decoder::CausalLm::new(
-                &spec,
+                spec,
                 vb,
                 true,
                 metadata,
@@ -120,7 +118,26 @@ async fn loads_and_generates(
             )
             .map(|_| ())
         },
-    )?;
+    )
+}
+
+pub(crate) fn tiny_exaone4() -> anyhow::Result<tempfile::TempDir> {
+    let config = config(true, false);
+    let cfg: inference_models_other::exaone4::Config = serde_json::from_value(config.clone())?;
+    checkpoint(&config, &cfg.decoder_spec()?)
+}
+
+pub(crate) fn tiny_exaone3() -> anyhow::Result<tempfile::TempDir> {
+    let config = exaone3_config();
+    let cfg: inference_models_other::exaone::Config = serde_json::from_value(config.clone())?;
+    checkpoint(&config, &cfg.decoder_spec()?)
+}
+
+async fn loads_and_generates(
+    dir: tempfile::TempDir,
+    expected: &[&str],
+    unexpected: &str,
+) -> anyhow::Result<()> {
     let tensors = inference_tensor::safetensors::load(
         dir.path().join("model.safetensors"),
         &inference_tensor::Device::Cpu,
@@ -167,8 +184,7 @@ async fn exaone4_sliding_and_windowless_layouts_load_and_generate() -> anyhow::R
             serde_json::from_value::<inference_models_other::exaone4::Config>(config.clone())?
                 .decoder_spec()?;
         loads_and_generates(
-            config,
-            spec,
+            checkpoint(&config, &spec)?,
             &[
                 "model.layers.0.self_attn.q_norm.weight",
                 "model.layers.0.post_attention_layernorm.weight",
@@ -184,12 +200,8 @@ async fn exaone4_sliding_and_windowless_layouts_load_and_generate() -> anyhow::R
 
 #[tokio::test]
 async fn exaone3_loads_under_its_checkpoint_names_and_generates() -> anyhow::Result<()> {
-    let config = exaone3_config();
-    let spec = serde_json::from_value::<inference_models_other::exaone::Config>(config.clone())?
-        .decoder_spec()?;
     loads_and_generates(
-        config,
-        spec,
+        tiny_exaone3()?,
         &[
             "transformer.wte.weight",
             "transformer.ln_f.weight",

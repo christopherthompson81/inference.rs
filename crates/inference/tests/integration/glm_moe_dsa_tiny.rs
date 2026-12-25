@@ -107,7 +107,10 @@ fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
     near_one_std(rng, shape, 0.1)
 }
 
-fn build_tiny_glm_dsa(index_topk: usize, shared: bool) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn build_tiny_glm_dsa(
+    index_topk: usize,
+    shared: bool,
+) -> anyhow::Result<tempfile::TempDir> {
     build_tiny_glm_dsa_with_mtp(index_topk, shared, false)
 }
 
@@ -741,7 +744,7 @@ async fn glm_moe_dsa_tiny_eagle3_cuda_matches_target() -> anyhow::Result<()> {
     assert_decode_close("eagle3 vs target", &expected, &drafted, EAGLE3_TOL)
 }
 
-fn build_tiny_glm_dsa_fp8() -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn build_tiny_glm_dsa_fp8() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {
         std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;

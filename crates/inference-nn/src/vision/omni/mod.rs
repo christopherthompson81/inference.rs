@@ -20,12 +20,13 @@ use crate::{
         encoder_cache::{CacheModality, EncoderCacheBatchLookup, EncoderCacheManager},
     },
     utils::unvarbuilder::UnVarBuilder,
-    vision::mrope::{PromptPlanes, text_decode_mrope_position_ids_from_context},
+    vision::mrope::{
+        PromptPlanes, text_decode_mrope_position_ids_from_context, text_mrope_position_ids,
+    },
 };
 use inputs::OmniTokens;
 
 const ENCODER_CACHE_ITEMS: usize = 32;
-const PLANES: usize = 3;
 
 /// An image's or a video's patches, with its `(t, h, w)` grid of them.
 #[derive(Clone)]
@@ -149,19 +150,13 @@ impl<A: LayerAttention, F: LayerFfn> OmniModel<A, F> {
         prompt: Option<PromptPlanes>,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        let (batch, tokens) = input_ids.dims2()?;
         if let Some(prompt) = prompt {
             return prompt.for_input(input_ids);
         }
         if let Some(positions) = text_decode_mrope_position_ids_from_context(input_ids, ctx)? {
             return Ok(positions);
         }
-        match ctx.text_positions(input_ids.device(), tokens)? {
-            Some(positions) => positions
-                .reshape((1, batch, tokens))?
-                .repeat((PLANES, 1, 1)),
-            None => inference_tensor::bail!("{} got no positions", self.names.model),
-        }
+        text_mrope_position_ids(input_ids, ctx)
     }
 }
 

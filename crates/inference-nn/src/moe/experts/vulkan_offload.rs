@@ -747,9 +747,9 @@ mod tests {
         };
         let ids = Tensor::from_vec(ids_at(0), (1, TOPK), &vk)?;
         let xs = Tensor::randn(0f32, 1., (1, HIDDEN), &vk)?;
-        inference_tensor::vulkan::begin_capture(&vk)?;
+        let capturing = inference_tensor::vulkan::begin_capture(&vk)?;
         let out = run(&offload, &xs, &ids);
-        let capture = inference_tensor::vulkan::end_capture(&vk)?;
+        let capture = capturing.finish()?;
         let out = out?;
         let serial = inference_tensor::vulkan::capture_serial();
         for step in 1..8 {

@@ -7832,9 +7832,9 @@ mod tests {
         let values: Vec<i64> = (0..24i64).map(|i| i * (1 << 40) - 7).collect();
         let x = Tensor::from_vec(values, (4, 6), &Device::Cpu)?;
         let dst = Tensor::zeros((4, 6), DType::I64, &vk)?;
-        crate::vulkan::begin_capture(&vk)?;
+        let capturing = crate::vulkan::begin_capture(&vk)?;
         let read = dst.copy();
-        let capture = crate::vulkan::end_capture(&vk)?;
+        let capture = capturing.finish()?;
         dst.slice_set(&x.to_device(&vk)?, 0, 0)?;
         crate::vulkan::replay(&capture)?;
         assert_eq!(read?.to_vec2::<i64>()?, x.to_vec2::<i64>()?);
@@ -7842,6 +7842,31 @@ mod tests {
             x.to_device(&vk)?.t()?.contiguous()?.to_vec2::<i64>()?,
             x.t()?.contiguous()?.to_vec2::<i64>()?
         );
+        Ok(())
+    }
+
+    // the thread's stream runs its work again, and captures again
+    #[test]
+    fn vulkan_captures_end_with_a_panic_or_an_error() -> Result<()> {
+        let Some(vk) = device() else { return Ok(()) };
+        let ones = Tensor::ones((4, 6), DType::F32, &vk)?;
+        let fail = |panics: bool| -> Result<()> {
+            let _capturing = crate::vulkan::begin_capture(&vk)?;
+            let _ = (&ones + &ones)?;
+            assert!(!panics, "inside a capture");
+            crate::bail!("inside a capture")
+        };
+        for panics in [true, false] {
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fail(panics)));
+            assert!(!matches!(failed, Ok(Ok(()))));
+            assert!(!crate::vulkan::is_capturing(&vk));
+            let twos = (&ones + &ones)?;
+            assert_eq!(twos.to_vec2::<f32>()?, vec![vec![2f32; 6]; 4]);
+        }
+        let capturing = crate::vulkan::begin_capture(&vk)?;
+        let twos = (&ones + &ones)?;
+        crate::vulkan::replay(&capturing.finish()?)?;
+        assert_eq!(twos.to_vec2::<f32>()?, vec![vec![2f32; 6]; 4]);
         Ok(())
     }
 

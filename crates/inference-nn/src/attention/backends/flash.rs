@@ -141,7 +141,7 @@ fn try_fattn(
 ) -> Result<Option<Tensor>> {
     use inference_fattn::{FattnOptions, Packed};
 
-    let (b_sz, seq_len, _n_attn_heads, _head_dim) = q.dims4()?;
+    let (b_sz, seq_len, n_attn_heads, _head_dim) = q.dims4()?;
     // one query per sequence sees the same keys causal or not (decode over gathered K/V passes causal false)
     let causal = flash_params.map_or(seq_len > 1, |p| p.causal) || seq_len == 1;
     if !q.device().is_cuda() {
@@ -176,7 +176,13 @@ fn try_fattn(
             return Ok(None);
         }
         return inference_fattn::flash_attn_varlen(&qf, &kf, &vf, &q_seqs, &kv_seqs, &opts)?
-            .reshape(q.shape())
+            // the values may be narrower than the queries
+            .reshape((
+                b_sz,
+                seq_len,
+                n_attn_heads,
+                v.dim(inference_tensor::D::Minus1)?,
+            ))
             .map(Some);
     }
     if !inference_fattn::supported(q, k, v, &opts)? {
