@@ -66,7 +66,7 @@ fn cuda_sm_count() -> usize {
 
 /// Smallest chunk the planner can pick, in pages: tile plans are sized for it so their shape stays
 /// fixed while the live chunk size varies with context.
-pub fn decode_split_capacity_pages(block_size: usize) -> usize {
+fn decode_split_capacity_pages(block_size: usize) -> usize {
     DECODE_SPLIT_MIN_TOKENS.div_ceil(block_size).max(1)
 }
 
@@ -81,6 +81,26 @@ pub fn decode_split_pages(
     decode_split_tokens(batch_size, num_kv_heads, cuda_sm_count(), max_context_len)
         .div_ceil(block_size)
         .max(1)
+}
+
+/// The split KV chunk and the tiles a row may take: the standard backend's MLA decode reads one unsplit tile a row,
+/// whether the step is a decode or a prompt's last token.
+pub fn decode_tiles(
+    standard_backend: bool,
+    block_size: usize,
+    batch_size: usize,
+    num_kv_heads: usize,
+    max_context_len: usize,
+    max_block_table_len: usize,
+) -> (Option<usize>, usize) {
+    if standard_backend {
+        return (None, 1);
+    }
+    let split_pages = decode_split_pages(block_size, batch_size, num_kv_heads, max_context_len);
+    let tiles_per_row = max_block_table_len
+        .max(1)
+        .div_ceil(decode_split_capacity_pages(block_size));
+    (Some(split_pages), tiles_per_row)
 }
 
 fn decode_split_tokens(

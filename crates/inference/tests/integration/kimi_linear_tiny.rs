@@ -56,6 +56,9 @@ const CUDA_LOGPROB_TOLERANCE: f32 = 5e-3;
 const LONG_PROMPT_REPEATS: usize = 12;
 // prompt chunk that puts the long prompt's later chunks behind a cached prefix
 const PREFIX_CHUNK_TOKENS: usize = 16;
+const SPLIT_PROMPT_REPEATS: usize = 24;
+// the context from which a decode plan may split a row's K/V
+const SPLIT_CONTEXT_TOKENS: usize = 256;
 const BF16_LOGPROB_TOLERANCE: f32 = 5e-2;
 // split kv_b attends in the 512-wide latent, fused per head: f32 sums in another order
 const SPLIT_LOGPROB_TOLERANCE: f32 = 5e-3;
@@ -396,5 +399,46 @@ async fn bf16_prompt_chunks_over_a_cached_prefix_score_as_one_chunk_on_cuda() ->
             "{kind:?}: one chunk {expected_token} {expected}, chunked {actual_token} {actual}"
         );
     }
+    Ok(())
+}
+
+// a prompt step of one token runs the decode kernel, behind enough context for the other backends to split it
+#[tokio::test]
+async fn a_prompt_chunk_of_one_token_scores_as_one_chunk_on_cuda() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let dir = checkpoint(KIND)?;
+    let build = |chunk: Option<usize>| -> anyhow::Result<_> {
+        let builder = TextModelBuilder::new(dir.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_prefix_cache_n(None)
+            .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
+        Ok(match chunk {
+            Some(tokens) => builder.with_max_prefill_chunk_tokens(tokens),
+            None => builder,
+        }
+        .build())
+    };
+    let whole = build(None)?.await?;
+    let prompt = "say something long ".repeat(SPLIT_PROMPT_REPEATS);
+    let prompt_tokens = whole
+        .tokenize_chat(ChatRequest::from(plain_chat(&prompt)).request)
+        .await?
+        .tokens
+        .len();
+    anyhow::ensure!(
+        prompt_tokens > SPLIT_CONTEXT_TOKENS,
+        "{prompt_tokens} prompt tokens"
+    );
+    let chunked = build(Some(prompt_tokens - 1))?.await?;
+    let (expected, _) = traces::greedy(&whole, plain_chat(&prompt), MAX_LEN).await?;
+    let (actual, _) = traces::greedy(&chunked, plain_chat(&prompt), MAX_LEN).await?;
+    crate::tiny_harness::assert_trace_matches(
+        "one token left",
+        &expected,
+        &actual,
+        CUDA_LOGPROB_TOLERANCE,
+    );
     Ok(())
 }

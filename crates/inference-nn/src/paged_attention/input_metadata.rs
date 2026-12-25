@@ -8,9 +8,9 @@ use inference_tensor::{Device, DeviceLocation, Tensor, WithDType};
 use crate::{
     flashinfer::{
         FlashInferMetadata, FlashInferPagedAttentionView, FlashInferPagedAttentionViews,
-        decode_split_capacity_pages as flashinfer_decode_split_capacity_pages,
-        decode_split_pages as flashinfer_decode_split_pages, flashinfer_metadata,
-        flashinfer_paged_kv, flashinfer_tile_plan, flashinfer_view, make_paged_kv_decode_tensors,
+        decode_split_pages as flashinfer_decode_split_pages,
+        decode_tiles as flashinfer_decode_tiles, flashinfer_metadata, flashinfer_paged_kv,
+        flashinfer_tile_plan, flashinfer_view, make_paged_kv_decode_tensors,
         make_paged_kv_decode_tensors_from_lens, make_paged_kv_tensors,
     },
     paged_attention::{
@@ -898,29 +898,6 @@ impl DecodePagedRows {
         rows
     }
 
-    // the split KV chunk and the tiles a row may take: the standard backend's MLA decode reads one unsplit tile a row
-    fn decode_tiles(
-        &self,
-        block_size: usize,
-        batch_size: usize,
-        max_context_len: usize,
-        max_block_table_len: usize,
-    ) -> (Option<usize>, usize) {
-        if self.use_standard_metadata {
-            return (None, 1);
-        }
-        let split_pages = flashinfer_decode_split_pages(
-            block_size,
-            batch_size,
-            self.num_kv_heads,
-            max_context_len,
-        );
-        let tiles_per_row = max_block_table_len
-            .max(1)
-            .div_ceil(flashinfer_decode_split_capacity_pages(block_size));
-        (Some(split_pages), tiles_per_row)
-    }
-
     fn graph_block_table_len(
         &self,
         blocks: usize,
@@ -1142,8 +1119,14 @@ impl DecodePagedRows {
         let tile_plan = requirements
             .flashinfer_tile_plan
             .then(|| {
-                let (split_pages, tiles_per_row) =
-                    self.decode_tiles(block_size, batch_size, max_context_len, max_block_table_len);
+                let (split_pages, tiles_per_row) = flashinfer_decode_tiles(
+                    self.use_standard_metadata,
+                    block_size,
+                    batch_size,
+                    self.num_kv_heads,
+                    max_context_len,
+                    max_block_table_len,
+                );
                 make_paged_kv_decode_tensors(
                     &block_tables,
                     paged_attn_context_lens,
@@ -1224,9 +1207,11 @@ impl DecodePagedRows {
             let tile_plan = requirements
                 .flashinfer_tile_plan
                 .then(|| {
-                    let (split_pages, tiles_per_row) = self.decode_tiles(
+                    let (split_pages, tiles_per_row) = flashinfer_decode_tiles(
+                        self.use_standard_metadata,
                         block_size,
                         batch_size,
+                        self.num_kv_heads,
                         full_max_context_len,
                         full_max_block_table_len,
                     );

@@ -23,7 +23,7 @@ pub use metadata::{
     register_fa3_prefill_caches, with_fa3_prefill_workspace,
 };
 pub use metadata::{
-    decode_split_capacity_pages, decode_split_pages, flashinfer_metadata, flashinfer_paged_kv,
+    decode_split_pages, decode_tiles, flashinfer_metadata, flashinfer_paged_kv,
     flashinfer_tile_plan, flashinfer_view, make_paged_kv_decode_tensors,
     make_paged_kv_decode_tensors_from_lens, make_paged_kv_tensors,
 };
