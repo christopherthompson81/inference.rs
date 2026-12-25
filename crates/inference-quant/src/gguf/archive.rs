@@ -521,15 +521,17 @@ fn is_overlay(shard: &ParsedShard) -> bool {
         .is_some_and(|ty| ty == OVERLAY_GGUF_TYPE)
 }
 
-fn parse_shards<I, P>(paths: I) -> Result<Vec<ParsedShard>>
-where
-    I: IntoIterator<Item = P>,
-    P: AsRef<Path>,
-{
+fn owned_paths(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .map(|path| path.as_ref().to_path_buf())
+        .collect()
+}
+
+fn parse_shards(paths: Vec<PathBuf>) -> Result<Vec<ParsedShard>> {
     paths
         .into_iter()
         .map(|path| {
-            let path = path.as_ref().to_path_buf();
             let file = File::open(&path)
                 .map_err(Error::wrap)
                 .map_err(|err| err.with_path(&path))?;
@@ -565,7 +567,10 @@ impl GgufArchive {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
-        let parsed = parse_shards(paths)?;
+        Self::open_shards(parse_shards(owned_paths(paths))?)
+    }
+
+    fn open_shards(parsed: Vec<ParsedShard>) -> Result<Self> {
         let (overlays, parsed): (Vec<_>, Vec<_>) = if parsed.len() > 1 {
             parsed.into_iter().partition(is_overlay)
         } else {

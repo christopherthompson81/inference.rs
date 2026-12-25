@@ -24,6 +24,10 @@ use crate::{
     paged_attention::{
         AttentionImplementation, AuxiliaryPagedLayers, ModelConfigLike, PagedAttention,
     },
+    speculative::{
+        SpeculativeGraphState, SpeculativePrefillCtx, SpeculativeProposalBatch,
+        SpeculativeProposeBatchCtx,
+    },
     utils::{
         unvarbuilder::UnVarBuilder,
         varbuilder_utils::{DeviceForLoadTensor, from_mmaped_safetensors},
@@ -33,7 +37,7 @@ use crate::{
 use super::{
     AttentionBlock, DecoderSpec, LayerAttention, LayerLoad, MlpKind, ModuleNames, MtpBlock,
     MtpHead, MtpPlace, MtpSpec, Norm, NormKind, NormNames, QkvProj, RopeKind, ValueProj,
-    mtp::{DraftVocab, MtpConcatParts},
+    mtp::{ChainHead, DraftVocab, MtpConcatParts},
 };
 
 const CONFIG_FILE: &str = "config.json";
@@ -440,9 +444,67 @@ enum FcInput {
     Concat(Norm),
 }
 
+/// The drafter's [`MtpHead`], whose generic methods would otherwise compile again in every crate that calls them.
+// inline(never), as rustc inlines small functions across crates, and the generic call inside with them
+pub struct Eagle3Head(MtpHead<Eagle3Block>);
+
+impl Eagle3Head {
+    pub fn n_predict(&self) -> usize {
+        self.0.n_predict()
+    }
+
+    pub fn set_n_predict(&mut self, n_predict: usize) {
+        self.0.set_n_predict(n_predict);
+    }
+
+    #[inline(never)]
+    pub fn record(&self, full: &Tensor, selected: &Tensor) {
+        self.0.record(full, selected);
+    }
+
+    #[inline(never)]
+    pub fn take_graph_state(&self) -> Option<Box<dyn SpeculativeGraphState>> {
+        self.0.take_graph_state()
+    }
+
+    #[inline(never)]
+    pub fn install(&self, state: &dyn SpeculativeGraphState) -> Result<()> {
+        self.0.install(state)
+    }
+
+    #[inline(never)]
+    pub fn target_hiddens(&self, rows: &[(usize, usize)]) -> Result<Option<Tensor>> {
+        self.0.target_hiddens(rows)
+    }
+
+    #[inline(never)]
+    pub fn prefill(
+        &self,
+        embed: &dyn Fn(&Tensor) -> Result<Tensor>,
+        ctx: SpeculativePrefillCtx<'_>,
+    ) -> Result<()> {
+        self.0.prefill(embed, ctx)
+    }
+
+    #[inline(never)]
+    pub fn propose(
+        &self,
+        embed: &dyn Fn(&Tensor) -> Result<Tensor>,
+        lm_head: &dyn QuantMethod,
+        ctx: SpeculativeProposeBatchCtx<'_>,
+    ) -> Result<Option<SpeculativeProposalBatch>> {
+        self.0.propose(embed, lm_head, ctx)
+    }
+
+    #[inline(never)]
+    pub(super) fn as_chain(&self) -> &dyn ChainHead {
+        &self.0
+    }
+}
+
 /// A loaded EAGLE-3 drafter: the chained head over its layer, and the fusion of the target's taps it reads.
 pub struct Eagle3Drafter {
-    pub head: MtpHead<Eagle3Block>,
+    pub head: Eagle3Head,
     fc: Arc<dyn QuantMethod>,
     fc_input: FcInput,
     taps: [usize; EAGLE3_TAPS],
@@ -469,6 +531,27 @@ impl Eagle3Drafter {
             FcInput::Concat(norm) => norm.forward(&Tensor::cat(taps, D::Minus1)?)?,
         };
         self.fc.forward(&fused)
+    }
+
+    /// Records the head's target states from `taps`, each with its place in [`Eagle3Drafter::taps`]; without all of them,
+    /// nothing.
+    pub(super) fn record_taps(
+        &self,
+        mut taps: Vec<(usize, Tensor)>,
+        device: &Device,
+        logits_rows: &dyn Fn(&Tensor) -> Result<Tensor>,
+    ) -> Result<()> {
+        if taps.len() != EAGLE3_TAPS {
+            return Ok(());
+        }
+        taps.sort_by_key(|(slot, _)| *slot);
+        let taps = taps
+            .iter()
+            .map(|(_, tap)| tap.to_device(device))
+            .collect::<Result<Vec<_>>>()?;
+        let fused = self.fuse(&taps)?;
+        self.head.record(&fused, &logits_rows(&fused)?);
+        Ok(())
     }
 
     /// As [`Eagle3Drafter::fuse`], over taps recorded in layer order.
@@ -677,7 +760,7 @@ impl Eagle3Drafter {
             dtype: target.dtype,
         });
         Ok(Self {
-            head,
+            head: Eagle3Head(head),
             fc,
             fc_input,
             taps,

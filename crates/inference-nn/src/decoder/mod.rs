@@ -3169,7 +3169,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
     // the head drafting now: an attached EAGLE-3 drafter, else the built-in MTP head when it is on
     fn drafting(&self) -> Option<&dyn mtp::ChainHead> {
         if let Some(eagle3) = self.eagle3.as_deref().filter(|e| e.head.n_predict() > 0) {
-            return Some(&eagle3.head);
+            return Some(eagle3.head.as_chain());
         }
         self.mtp
             .as_deref()
@@ -3339,16 +3339,8 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             }
         }
         if let Some(eagle3) = eagle3 {
-            let mut taps = taps.into_inner().expect("eagle3 taps poisoned");
-            taps.sort_by_key(|(slot, _)| *slot);
-            let taps = taps
-                .into_iter()
-                .map(|(_, tap)| tap.to_device(&self.stack.device))
-                .collect::<Result<Vec<_>>>()?;
-            if taps.len() == EAGLE3_TAPS {
-                let fused = eagle3.fuse(&taps)?;
-                eagle3.head.record(&fused, &ctx.logits(&fused)?);
-            }
+            let taps = taps.into_inner().expect("eagle3 taps poisoned");
+            eagle3.record_taps(taps, &self.stack.device, &|fused| ctx.logits(fused))?;
         }
         if self.option_head.is_some() {
             return Ok(xs);

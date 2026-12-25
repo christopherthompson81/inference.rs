@@ -341,14 +341,47 @@ struct MtpGraphState {
     failed: Vec<MtpGraphKey>,
 }
 
-/// An MTP head's captured drafter forwards, most recently used last.
-#[derive(Default)]
-pub struct MtpGraphs(Mutex<MtpGraphState>);
+trait Graphs: Send + Sync {
+    fn forward(
+        &self,
+        run: &MtpGraphRun<'_>,
+        forward: &dyn Fn(MtpForwardInputs<'_>) -> Result<MtpDraft>,
+    ) -> Result<Option<MtpDraft>>;
+    fn evict_lru(&self, max_entries: usize) -> usize;
+}
+
+/// An MTP head's captured drafter forwards, most recently used last. Boxed as a trait object so that the code that drops
+/// the captured graphs is compiled here, not in every crate with a model that drafts.
+pub struct MtpGraphs(Box<dyn Graphs>);
+
+impl Default for MtpGraphs {
+    fn default() -> Self {
+        Self(Box::new(CapturedGraphs::default()))
+    }
+}
 
 impl MtpGraphs {
     /// The drafter forward over `run` from its shape's graph, capturing it on the shape's second use; `None` runs
     /// it eagerly.
     pub fn forward(
+        &self,
+        run: &MtpGraphRun<'_>,
+        forward: &dyn Fn(MtpForwardInputs<'_>) -> Result<MtpDraft>,
+    ) -> Result<Option<MtpDraft>> {
+        self.0.forward(run, forward)
+    }
+
+    /// Drops up to `max_entries` least recently used graphs, returning how many went.
+    pub fn evict_lru(&self, max_entries: usize) -> usize {
+        self.0.evict_lru(max_entries)
+    }
+}
+
+#[derive(Default)]
+struct CapturedGraphs(Mutex<MtpGraphState>);
+
+impl Graphs for CapturedGraphs {
+    fn forward(
         &self,
         run: &MtpGraphRun<'_>,
         forward: &dyn Fn(MtpForwardInputs<'_>) -> Result<MtpDraft>,
@@ -420,8 +453,7 @@ impl MtpGraphs {
         Ok(Some(draft))
     }
 
-    /// Drops up to `max_entries` least recently used graphs, returning how many went.
-    pub fn evict_lru(&self, max_entries: usize) -> usize {
+    fn evict_lru(&self, max_entries: usize) -> usize {
         let mut state = self.0.lock().expect("MTP graphs poisoned");
         let count = max_entries.min(state.entries.len());
         let evicted = state.entries.drain(..count).collect::<Vec<_>>();
@@ -438,7 +470,7 @@ impl MtpGraphs {
     }
 }
 
-impl Drop for MtpGraphs {
+impl Drop for CapturedGraphs {
     fn drop(&mut self) {
         let entries = std::mem::take(&mut self.0.get_mut().expect("MTP graphs poisoned").entries);
         record_cuda_graph_resident_entries(CudaGraphComponent::Mtp, 0);
@@ -510,7 +542,7 @@ mod tests {
     fn replays_take_each_runs_inputs() -> Result<()> {
         crate::skip_without_cuda!();
         let device = Device::new_cuda(0)?;
-        let graphs = MtpGraphs::default();
+        let graphs = CapturedGraphs::default();
         let shape = (2, 1);
         for (step, start) in [40usize, 41, 70, 99].into_iter().enumerate() {
             let tokens = vec![start as u32 * 3, start as u32 * 5];

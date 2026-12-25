@@ -334,27 +334,30 @@ pub trait Dims: Sized {
     fn to_indexes_internal(self, shape: &Shape, op: &'static str) -> Result<Vec<usize>>;
 
     fn to_indexes(self, shape: &Shape, op: &'static str) -> Result<Vec<usize>> {
-        let dims = self.to_indexes_internal(shape, op)?;
-        for (i, &dim) in dims.iter().enumerate() {
-            if dims[..i].contains(&dim) {
-                Err(Error::DuplicateDimIndex {
-                    shape: shape.clone(),
-                    dims: dims.clone(),
-                    op,
-                }
-                .bt())?
-            }
-            if dim >= shape.rank() {
-                Err(Error::DimOutOfRange {
-                    shape: shape.clone(),
-                    dim: dim as i32,
-                    op,
-                }
-                .bt())?
-            }
-        }
-        Ok(dims)
+        checked_indexes(self.to_indexes_internal(shape, op)?, shape, op)
     }
+}
+
+fn checked_indexes(dims: Vec<usize>, shape: &Shape, op: &'static str) -> Result<Vec<usize>> {
+    for (i, &dim) in dims.iter().enumerate() {
+        if dims[..i].contains(&dim) {
+            Err(Error::DuplicateDimIndex {
+                shape: shape.clone(),
+                dims: dims.clone(),
+                op,
+            }
+            .bt())?
+        }
+        if dim >= shape.rank() {
+            Err(Error::DimOutOfRange {
+                shape: shape.clone(),
+                dim: dim as i32,
+                op,
+            }
+            .bt())?
+        }
+    }
+    Ok(dims)
 }
 
 impl Dims for Vec<usize> {
