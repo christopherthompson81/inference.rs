@@ -94,7 +94,7 @@ impl DeviceMapMetadata {
         all_devices: &[Device],
     ) -> Result<MapperBox> {
         if let Some(topology) = topology {
-            return self.topology_mapper(topology, device);
+            return self.topology_mapper(topology, model_layers, device);
         }
 
         let Some(device_layers) = &self.device_layers else {
@@ -128,12 +128,17 @@ impl DeviceMapMetadata {
         layer_mapper(mappings, device)
     }
 
-    fn topology_mapper(&self, topology: &Topology, device: &Device) -> Result<MapperBox> {
+    fn topology_mapper(
+        &self,
+        topology: &Topology,
+        model_layers: usize,
+        device: &Device,
+    ) -> Result<MapperBox> {
         if topology.layers.iter().all(|x| x.is_none()) {
             return Ok(dummy_mapper(device));
         }
 
-        let mappings = topology
+        let mut mappings = topology
             .layers
             .iter()
             .map(|layer| {
@@ -143,6 +148,8 @@ impl DeviceMapMetadata {
                     .unwrap_or(device.clone())
             })
             .collect::<Vec<_>>();
+        // layers past the last the topology names stay with the head
+        mappings.resize(mappings.len().max(model_layers), device.clone());
 
         info!(
             "Loading model according to the following repeating layer mappings based on topology:"
@@ -519,6 +526,15 @@ mod tests {
         assert_eq!(built, 1);
         assert_eq!(map.len(), 1);
         assert_eq!(*map[&DeviceLocation::Cpu], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_topology_of_fewer_layers_maps_the_rest_too() -> anyhow::Result<()> {
+        let topology = crate::topology::Topology::from_str("0-2:\n  device: cpu\n")?;
+        let map = super::DeviceMapSetting::dummy();
+        let mapper = map.into_mapper(5, &Device::Cpu, Some(&topology), &[])?;
+        assert!((0..5).all(|layer| mapper.device_for(layer, false).is_some()));
         Ok(())
     }
 
