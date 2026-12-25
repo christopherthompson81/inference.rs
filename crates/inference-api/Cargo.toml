@@ -50,7 +50,16 @@ rand_distr.workspace = true
 
 [features]
 default = ["all-models"]
-all-models = ["inference-core/all-models"]
+all-models = [
+    "inference-core/all-models",
+    "models-deepseek",
+    "models-gemma",
+    "models-llama",
+    "models-other",
+    "models-phi",
+    "models-qwen",
+    "models-ssm",
+]
 models-deepseek = ["inference-core/models-deepseek"]
 models-gemma = ["inference-core/models-gemma"]
 models-llama = ["inference-core/models-llama"]
