@@ -23,7 +23,7 @@ const EXPERTS: usize = 4;
 const MOE_INTERMEDIATE: usize = 64;
 const MAX_LEN: usize = 4;
 
-fn tiny_mistral4(scaling_beta: Option<f32>) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn tiny_mistral4(scaling_beta: Option<f32>) -> anyhow::Result<tempfile::TempDir> {
     let config = serde_json::json!({
         "architectures": ["Mistral4ForCausalLM"],
         "model_type": "mistral4",

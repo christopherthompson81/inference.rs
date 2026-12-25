@@ -98,24 +98,31 @@ fn expert_shapes(num_layers: usize, hidden: usize) -> HashMap<String, Vec<usize>
         .collect()
 }
 
-// Records one checkpoint, then decodes it under configs that name a window: only one that applies it may differ.
-async fn assert_window_reaches_only_sliding_layers(
-    config: serde_json::Value,
+fn checkpoint(
+    config: &serde_json::Value,
     num_layers: usize,
     shapes: HashMap<String, Vec<usize>>,
     build: Build<'_>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<tempfile::TempDir> {
     let staging = tempfile::tempdir()?;
     let config_path = staging.path().join("config.json");
-    std::fs::write(&config_path, serde_json::to_string(&config)?)?;
+    std::fs::write(&config_path, serde_json::to_string(config)?)?;
 
     let mut files = recording::fixture_files(LLAMA)?;
     files.retain(|path| path.file_name().is_some_and(|name| name != "config.json"));
     files.push(config_path);
     files.push(TOKENIZER.into());
     let files = files.iter().map(|path| path.as_path()).collect::<Vec<_>>();
-    let checkpoint =
-        recording::record_checkpoint_with_shapes(&files, num_layers, &[], shapes, build)?;
+    recording::record_checkpoint_with_shapes(&files, num_layers, &[], shapes, build)
+}
+
+// Decodes a checkpoint under configs that name a window: only one that applies it may differ.
+async fn assert_window_reaches_only_sliding_layers(
+    checkpoint: tempfile::TempDir,
+) -> anyhow::Result<()> {
+    let config = std::fs::read_to_string(checkpoint.path().join("config.json"))?;
+    let config: serde_json::Value = serde_json::from_str(&config)?;
+    let num_layers = config["num_hidden_layers"].as_u64().unwrap() as usize;
     let expected = greedy_trace(checkpoint.path()).await?;
 
     // (use_sliding_window, max_window_layers, the window reaches some layer)
@@ -146,12 +153,11 @@ async fn assert_window_reaches_only_sliding_layers(
     Ok(())
 }
 
-#[tokio::test]
-async fn a_qwen3_window_reaches_only_its_sliding_layers() -> anyhow::Result<()> {
+pub(crate) fn tiny_qwen3() -> anyhow::Result<tempfile::TempDir> {
     let config = tiny_config()?;
     let cfg: qwen3::Config = serde_json::from_value(config.clone())?;
-    assert_window_reaches_only_sliding_layers(
-        config,
+    checkpoint(
+        &config,
         cfg.num_hidden_layers,
         HashMap::new(),
         &|vb, metadata| {
@@ -165,11 +171,14 @@ async fn a_qwen3_window_reaches_only_its_sliding_layers() -> anyhow::Result<()> 
             .map(|_| ())
         },
     )
-    .await
 }
 
 #[tokio::test]
-async fn a_qwen3_moe_window_reaches_only_its_sliding_layers() -> anyhow::Result<()> {
+async fn a_qwen3_window_reaches_only_its_sliding_layers() -> anyhow::Result<()> {
+    assert_window_reaches_only_sliding_layers(tiny_qwen3()?).await
+}
+
+pub(crate) fn tiny_qwen3_moe() -> anyhow::Result<tempfile::TempDir> {
     let mut config = tiny_config()?;
     config["architectures"] = serde_json::json!([MOE_ARCHITECTURE]);
     config["model_type"] = MOE_MODEL_TYPE.into();
@@ -181,22 +190,21 @@ async fn a_qwen3_moe_window_reaches_only_its_sliding_layers() -> anyhow::Result<
     config["norm_topk_prob"] = true.into();
     let cfg: qwen3_moe::Config = serde_json::from_value(config.clone())?;
     let shapes = expert_shapes(cfg.num_hidden_layers, cfg.hidden_size);
-    assert_window_reaches_only_sliding_layers(
-        config,
-        cfg.num_hidden_layers,
-        shapes,
-        &|vb, metadata| {
-            qwen3_moe::Model::new(
-                &cfg.decoder_spec(),
-                vb,
-                true,
-                metadata,
-                AttentionImplementation::Eager,
-            )
-            .map(|_| ())
-        },
-    )
-    .await
+    checkpoint(&config, cfg.num_hidden_layers, shapes, &|vb, metadata| {
+        qwen3_moe::Model::new(
+            &cfg.decoder_spec(),
+            vb,
+            true,
+            metadata,
+            AttentionImplementation::Eager,
+        )
+        .map(|_| ())
+    })
+}
+
+#[tokio::test]
+async fn a_qwen3_moe_window_reaches_only_its_sliding_layers() -> anyhow::Result<()> {
+    assert_window_reaches_only_sliding_layers(tiny_qwen3_moe()?).await
 }
 
 // within the tiny model's 32-wide hidden state, so each prompt token indexes a row

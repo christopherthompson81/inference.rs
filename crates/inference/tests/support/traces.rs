@@ -117,11 +117,20 @@ pub async fn isq_and_uqff_reload_traces(
         .await?;
     let (written, _) = greedy(&quantized, request(), max_len).await?;
     drop(quantized);
-    let files = uqff_files(uqff_dir.path())?;
+    let files = published_uqff(checkpoint, uqff_dir.path())?;
+    let reloaded = builder(uqff_dir.path()).from_uqff(files).build().await?;
+    let (read, _) = greedy(&reloaded, request(), max_len).await?;
+    Ok((written, read))
+}
+
+/// Puts `checkpoint`'s files but its weights beside the UQFF written into `dir`, and names the file to load.
+pub fn published_uqff(checkpoint: &Path, dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut files = uqff_files(dir)?;
     anyhow::ensure!(!files.is_empty(), "no UQFF written");
+    files.truncate(1);
     for entry in std::fs::read_dir(checkpoint)? {
         let path = entry?.path();
-        let copy = uqff_dir.path().join(path.file_name().unwrap());
+        let copy = dir.join(path.file_name().unwrap());
         // the config the write leaves may say more than the checkpoint's
         if path.is_file()
             && !copy.exists()
@@ -130,10 +139,5 @@ pub async fn isq_and_uqff_reload_traces(
             std::fs::copy(&path, copy)?;
         }
     }
-    let reloaded = builder(uqff_dir.path())
-        .from_uqff(vec![files[0].clone()])
-        .build()
-        .await?;
-    let (read, _) = greedy(&reloaded, request(), max_len).await?;
-    Ok((written, read))
+    Ok(files)
 }

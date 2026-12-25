@@ -183,8 +183,7 @@ async fn assert_converted_matches_checkpoint(
 }
 
 // Exercises rotary permute on Q/K projections, generated `rope_freqs.weight`, and `general.sampling.*`.
-#[tokio::test]
-async fn converted_llama3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn llama3() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let config = serde_json::json!({
@@ -260,12 +259,16 @@ async fn converted_llama3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> 
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_llama3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(llama3()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises Qwen3 metadata and Q/K RMSNorms without rotary permutation.
-#[tokio::test]
-async fn converted_qwen3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn qwen3() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let config = serde_json::json!({
@@ -344,12 +347,16 @@ async fn converted_qwen3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_qwen3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(qwen3()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises per-expert 3D stacking (`gate_proj`/`up_proj`/`down_proj`) and F32 router gate weights.
-#[tokio::test]
-async fn converted_qwen3moe_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn qwen3moe() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let config = serde_json::json!({
@@ -440,12 +447,16 @@ async fn converted_qwen3moe_gguf_scores_as_its_checkpoint() -> anyhow::Result<()
         }
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_qwen3moe_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(qwen3moe()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises Gemma 2's 4 shifted (+1.0) RMSNorms, softcapping, sliding window, tied embeddings, and SPM vocab writer.
-#[tokio::test]
-async fn converted_gemma2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn gemma2() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     write_synthetic_spm(dir.path(), VOCAB)?;
@@ -527,12 +538,16 @@ async fn converted_gemma2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> 
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), None).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_gemma2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(gemma2()?.path(), None).await
 }
 
 // Exercises Qwen v1 (`transformer.h.*`, fused QKV `c_attn` + bias, `w1`/`w2`/`c_proj`).
-#[tokio::test]
-async fn converted_qwen1_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn qwen1() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let config = serde_json::json!({
@@ -590,13 +605,17 @@ async fn converted_qwen1_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_qwen1_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(qwen1()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises Qwen3.5 linear-attention GDN (V-head reorder with LK=2 != LV=4, shared-input merges,
 // `-exp(A_log)`, `+1.0` shifted norms, MRoPE sections) alongside a full-attention layer.
-#[tokio::test]
-async fn converted_qwen35_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn qwen35() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let (lk, lv, lkd, lvd, ck, hd) = (2usize, 4usize, 8usize, 8usize, 4usize, 16usize);
@@ -734,12 +753,16 @@ async fn converted_qwen35_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> 
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_qwen35_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(qwen35()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises Phi-3 / Phi-4 fused `qkv_proj` + `gate_up_proj`, GPT2Tokenizer path, and `sliding_window`.
-#[tokio::test]
-async fn converted_phi3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn phi3() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let mut tok_cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
@@ -805,12 +828,16 @@ async fn converted_phi3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_phi3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(phi3()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises StarCoder2 LayerNorm biases, QKV/O biases, and `mlp.c_fc`/`mlp.c_proj`.
-#[tokio::test]
-async fn converted_starcoder2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn starcoder2() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let config = serde_json::json!({
@@ -899,12 +926,16 @@ async fn converted_starcoder2_gguf_scores_as_its_checkpoint() -> anyhow::Result<
         weights.insert(format!("{p}.mlp.c_proj.bias"), random(rng, &[HIDDEN])?);
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_starcoder2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(starcoder2()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises OLMo 2 post-attention/post-FFN norms and full-width Q/K RMSNorms.
-#[tokio::test]
-async fn converted_olmo2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn olmo2() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let config = serde_json::json!({
@@ -980,12 +1011,16 @@ async fn converted_olmo2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_olmo2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(olmo2()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises Granite multipliers (embedding/attention/residual/logits) and rotary Q/K permutation.
-#[tokio::test]
-async fn converted_granite_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn granite() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let config = serde_json::json!({
@@ -1057,12 +1092,16 @@ async fn converted_granite_gguf_scores_as_its_checkpoint() -> anyhow::Result<()>
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_granite_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(granite()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises ERNIE 4.5 dense fused `qkv_proj`/`up_gate_proj` splitting and SentencePiece vocab.
-#[tokio::test]
-async fn converted_ernie45_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn ernie45() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     write_synthetic_spm(dir.path(), VOCAB)?;
@@ -1131,12 +1170,16 @@ async fn converted_ernie45_gguf_scores_as_its_checkpoint() -> anyhow::Result<()>
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), None).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_ernie45_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(ernie45()?.path(), None).await
 }
 
 // Exercises LFM2 hybrid conv + full_attention, per-layer `head_count_kv`, shortconv squeeze, and tied embeddings.
-#[tokio::test]
-async fn converted_lfm2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn lfm2() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let l_cache = 3usize;
@@ -1248,12 +1291,16 @@ async fn converted_lfm2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
         ),
     ]);
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_lfm2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(lfm2()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises EXAONE 4.0 post-norm layers, per-head Q/K RMSNorms, and sliding/full attention pattern.
-#[tokio::test]
-async fn converted_exaone4_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn exaone4() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let config = serde_json::json!({
@@ -1332,7 +1379,12 @@ async fn converted_exaone4_gguf_scores_as_its_checkpoint() -> anyhow::Result<()>
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_exaone4_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(exaone4()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises GPT-OSS 3D packed experts (`gate_up_proj` transpose+deinterleave, `down_proj` transpose),
@@ -1510,8 +1562,7 @@ async fn converted_gpt_oss_gguf_scores_as_its_checkpoint() -> anyhow::Result<()>
 }
 
 // Exercises GLM-4 sandwich norms, partial RoPE (`partial_rotary_factor`), QKV biases, and fused `gate_up_proj`.
-#[tokio::test]
-async fn converted_glm4_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn glm4() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let config = serde_json::json!({
@@ -1598,13 +1649,17 @@ async fn converted_glm4_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_glm4_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(glm4()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises DeepSeek-V3 MLA (`kv_b_proj` split into transposed `attn_k_b` + `attn_v_b`),
 // dense + MoE layers, shared experts, and `e_score_correction_bias`.
-#[tokio::test]
-async fn converted_deepseek2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn deepseek2() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let (q_lora, kv_lora, qk_nope, qk_rope, v_hd) = (16usize, 16usize, 8usize, 4usize, 8usize);
@@ -1739,13 +1794,17 @@ async fn converted_deepseek2_gguf_scores_as_its_checkpoint() -> anyhow::Result<(
         }
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_deepseek2_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(deepseek2()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises HunYuan Dense post-RoPE Q/K norms (`query_layernorm`/`key_layernorm`),
 // dynamic NTK-alpha RoPE scaling, and tied embeddings.
-#[tokio::test]
-async fn converted_hunyuan_dense_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn hunyuan_dense() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let config = serde_json::json!({
@@ -1822,12 +1881,16 @@ async fn converted_hunyuan_dense_gguf_scores_as_its_checkpoint() -> anyhow::Resu
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_hunyuan_dense_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(hunyuan_dense()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises Mamba 1 (`backbone.*`, `A_log` -> `-exp`, `conv1d` squeeze, and tied `lm_head` deduplication).
-#[tokio::test]
-async fn converted_mamba_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn mamba() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let (d_inner, d_state, d_conv, dt_rank) = (2 * HIDDEN, 16usize, 4usize, 2usize);
@@ -1888,13 +1951,17 @@ async fn converted_mamba_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_mamba_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(mamba()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises Falcon-H1 parallel Attention + Mamba-2, bare `ffn_norm`, `ssm_norm` group reshape,
 // and folded muP multipliers (including 5-band `mamba.in_proj`).
-#[tokio::test]
-async fn converted_falcon_h1_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn falcon_h1() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let (d_ssm, d_head, d_state, d_conv, n_groups) = (32usize, 8usize, 16usize, 4usize, 2usize);
@@ -2002,13 +2069,17 @@ async fn converted_falcon_h1_gguf_scores_as_its_checkpoint() -> anyhow::Result<(
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_falcon_h1_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(falcon_h1()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
 // Exercises Jamba hybrid Mamba 1 (with dt/B/C RMSNorms) + NoPE Attention + Dense/MoE layers
 // and SentencePiece vocabulary.
-#[tokio::test]
-async fn converted_jamba_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn jamba() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     write_synthetic_spm(dir.path(), VOCAB)?;
@@ -2163,7 +2234,12 @@ async fn converted_jamba_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), None).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_jamba_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(jamba()?.path(), None).await
 }
 
 fn write_synthetic_rwkv_vocab(dir: &Path, vocab: usize) -> anyhow::Result<()> {
@@ -2182,8 +2258,7 @@ fn write_synthetic_rwkv_vocab(dir: &Path, vocab: usize) -> anyhow::Result<()> {
 
 // Exercises RWKV-6 Finch (`rwkv.blocks.*`, 5-way fused lerp, transposed `time_maa_w1/w2`,
 // `time_decay_w1/w2`, and RWKV World tokenizer).
-#[tokio::test]
-async fn converted_rwkv6_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn rwkv6() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     write_synthetic_rwkv_vocab(dir.path(), VOCAB)?;
@@ -2300,13 +2375,17 @@ async fn converted_rwkv6_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
         );
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), None).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_rwkv6_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(rwkv6()?.path(), None).await
 }
 
 // Exercises RWKV-7 Goose in fla-hub layout (`_lora.lora.*`, 6-way fused lerp, layer-0 dummy `v`
 // mirrored from `a`, flattened `r_k`, and RWKV World tokenizer).
-#[tokio::test]
-async fn converted_rwkv7_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn rwkv7() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     write_synthetic_rwkv_vocab(dir.path(), VOCAB)?;
@@ -2400,5 +2479,10 @@ async fn converted_rwkv7_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
         weights.insert(format!("{p}.ffn.value.weight"), random(rng, &[HIDDEN, ff])?);
     }
     save_weights(dir.path(), weights)?;
-    assert_converted_matches_checkpoint(dir.path(), None).await
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn converted_rwkv7_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    assert_converted_matches_checkpoint(rwkv7()?.path(), None).await
 }

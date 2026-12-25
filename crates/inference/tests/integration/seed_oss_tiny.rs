@@ -44,8 +44,7 @@ fn config() -> serde_json::Value {
     })
 }
 
-#[tokio::test]
-async fn seed_oss_loads_and_generates() -> anyhow::Result<()> {
+pub(crate) fn tiny_seed_oss() -> anyhow::Result<tempfile::TempDir> {
     let config = config();
     let spec = serde_json::from_value::<inference_models_other::seed_oss::Config>(config.clone())?
         .decoder_spec()?;
@@ -63,7 +62,7 @@ async fn seed_oss_loads_and_generates() -> anyhow::Result<()> {
         .iter()
         .map(|path| path.as_path())
         .collect::<Vec<&Path>>();
-    let dir = recording::record_checkpoint_seeded_with_shapes(
+    recording::record_checkpoint_seeded_with_shapes(
         &files,
         LAYERS,
         &[],
@@ -78,7 +77,12 @@ async fn seed_oss_loads_and_generates() -> anyhow::Result<()> {
             )
             .map(|_| ())
         },
-    )?;
+    )
+}
+
+#[tokio::test]
+async fn seed_oss_loads_and_generates() -> anyhow::Result<()> {
+    let dir = tiny_seed_oss()?;
     let tensors = inference_tensor::safetensors::load(
         dir.path().join("model.safetensors"),
         &inference_tensor::Device::Cpu,

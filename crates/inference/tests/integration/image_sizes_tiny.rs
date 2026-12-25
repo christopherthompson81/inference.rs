@@ -37,7 +37,7 @@ mod qwen_vl;
 mod traces;
 
 type Size = (u32, u32);
-type Build = fn() -> anyhow::Result<tempfile::TempDir>;
+pub(crate) type Build = fn() -> anyhow::Result<tempfile::TempDir>;
 
 const PLAIN: Size = (56, 56);
 const THIN: [Size; 3] = [(1, 4000), (4000, 1), (2, 3000)];
@@ -116,7 +116,7 @@ fn refused(name: &str, video: bool) -> Vec<Size> {
     }
 }
 
-fn built() -> Vec<(&'static str, Build)> {
+pub(crate) fn built() -> Vec<(&'static str, Build)> {
     vec![
         ("gemma3", gemma3::tiny_gemma3),
         ("qwen2_vl", qwen_vl::tiny_qwen2_vl),

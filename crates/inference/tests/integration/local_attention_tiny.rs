@@ -32,7 +32,7 @@ const MAX_LEN: usize = 24;
 const HEAD_DIM: usize = 64;
 const VOCAB: usize = 266;
 const WINDOW: usize = 8;
-const GPT_OSS_LAYERS: usize = 2;
+pub(crate) const GPT_OSS_LAYERS: usize = 2;
 // enough layers for an EAGLE-3 drafter's three distinct taps
 const GPT_OSS_EAGLE3_LAYERS: usize = 4;
 const EAGLE3_N_PREDICT: usize = 2;
@@ -203,7 +203,7 @@ fn llama4_expert_shapes() -> HashMap<String, Vec<usize>> {
         .collect()
 }
 
-fn tiny_llama4() -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn tiny_llama4() -> anyhow::Result<tempfile::TempDir> {
     let config = serde_json::json!({
         "architectures": ["Llama4ForConditionalGeneration"],
         "model_type": "llama4",

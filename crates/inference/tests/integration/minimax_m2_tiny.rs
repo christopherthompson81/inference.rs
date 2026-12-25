@@ -357,7 +357,7 @@ async fn minimax_m2_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
 }
 
 // The published M2, M2.5 and M2.7: the config's keys, tensor names, dtypes and exclusions, with small sizes
-fn build_tiny_minimax_m2_fp8() -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn build_tiny_minimax_m2_fp8() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {
         std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;

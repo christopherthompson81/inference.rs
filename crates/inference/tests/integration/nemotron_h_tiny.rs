@@ -377,6 +377,10 @@ pub(crate) fn checkpoint() -> anyhow::Result<tempfile::TempDir> {
     checkpoint_with(Shape::BASE)
 }
 
+pub(crate) fn puzzle_checkpoint() -> anyhow::Result<tempfile::TempDir> {
+    checkpoint_with(Shape::PUZZLE)
+}
+
 fn checkpoint_with(shape: Shape) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {

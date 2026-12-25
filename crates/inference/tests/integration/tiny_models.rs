@@ -1,0 +1,488 @@
+//! The tiny generative checkpoints the sweeps go over, one row a model, and what the sweeps share: requests, the
+//! comparison of answers, and lists of known gaps.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures::StreamExt;
+use inference::{
+    AudioInput, Model, ModelDType, MultimodalMessages, MultimodalModelBuilder, PagedCacheSpec,
+    RequestBuilder, TextMessageRole, TextModelBuilder, UqffWriteConfig,
+};
+use serde_json::{Value, json};
+use tokio::sync::{Semaphore, oneshot};
+use tokio::task::JoinSet;
+
+use crate::small_vlm_tiny::{self, picture};
+use crate::{hf_convert_tiny as converted, mamba_tiny, published_tiny, rwkv_tiny};
+
+#[path = "../support/audio_flamingo3_tiny.rs"]
+mod audio_flamingo3;
+#[path = "../support/glm_asr_tiny.rs"]
+mod glm_asr;
+#[path = "../support/granite_speech_tiny.rs"]
+mod granite_speech;
+#[path = "../support/llama_tiny.rs"]
+mod llama;
+#[path = "../support/meralion2_tiny.rs"]
+mod meralion2;
+#[path = "../support/qwen2_audio_tiny.rs"]
+mod qwen2_audio;
+#[path = "../support/qwen3_asr_tiny.rs"]
+mod qwen3_asr;
+#[path = "../support/qwen_vl_tiny.rs"]
+mod qwen_vl;
+#[path = "../support/ultravox_tiny.rs"]
+mod ultravox;
+#[path = "../support/voxtral_chat_tiny.rs"]
+mod voxtral_chat;
+
+type Build = Box<dyn Fn() -> anyhow::Result<tempfile::TempDir> + Send + Sync>;
+
+/// The most likely tokens of each step, best first.
+pub(crate) type Steps = Vec<Vec<(u32, f32)>>;
+
+// each step's tokens asked for, and how many of them have to be in the other answer too
+// tokens the paged cache holds, enough for a sweep's requests together
+const PAGED_CONTEXT: usize = 1024;
+const TOP: usize = 16;
+const COMPARED: usize = 8;
+// a token that cannot come is given about this or less
+const LOWEST_LOGPROB: f32 = -80.0;
+const PICTURE: (u32, u32) = (56, 56);
+const SAMPLE_RATE: u32 = 16_000;
+const CLIP_SAMPLES: usize = 16_000;
+const TONE_HZ: f32 = 440.0;
+// below every tiny vocabulary and its media tokens
+const TOKEN_SPAN: usize = 47;
+const FIRST_TOKEN: usize = 10;
+const SPARSE_TOPK: usize = 6;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Medium {
+    Nothing,
+    /// A multimodal model whose checkpoint has no tower.
+    Left,
+    Picture,
+    Clip,
+}
+
+impl Medium {
+    pub(crate) fn is_read(self) -> bool {
+        matches!(self, Self::Picture | Self::Clip)
+    }
+}
+
+pub(crate) struct TinyModel {
+    pub(crate) name: String,
+    pub(crate) medium: Medium,
+    pub(crate) build: Build,
+}
+
+/// The models whose checkpoints are built in code; those of the fixture directories need no row.
+type Row = (
+    &'static str,
+    Medium,
+    fn() -> anyhow::Result<tempfile::TempDir>,
+);
+
+fn built() -> Vec<Row> {
+    use Medium::{Clip, Left, Nothing, Picture};
+    vec![
+        ("llama", Nothing, llama::tiny_llama_checkpoint),
+        ("llama3", Nothing, converted::llama3),
+        ("qwen1", Nothing, converted::qwen1),
+        ("gemma2", Nothing, converted::gemma2),
+        ("phi3", Nothing, converted::phi3),
+        ("starcoder2", Nothing, converted::starcoder2),
+        ("granite", Nothing, converted::granite),
+        ("ernie4_5", Nothing, converted::ernie45),
+        ("lfm2", Nothing, converted::lfm2),
+        ("glm4", Nothing, converted::glm4),
+        ("deepseek_v3", Nothing, converted::deepseek2),
+        ("hunyuan_dense", Nothing, converted::hunyuan_dense),
+        ("mamba", Nothing, converted::mamba),
+        (
+            "qwen3",
+            Nothing,
+            crate::qwen3_sliding_window_tiny::tiny_qwen3,
+        ),
+        (
+            "qwen3_moe",
+            Nothing,
+            crate::qwen3_sliding_window_tiny::tiny_qwen3_moe,
+        ),
+        ("exaone3", Nothing, crate::exaone_tiny::tiny_exaone3),
+        ("exaone4", Nothing, crate::exaone_tiny::tiny_exaone4),
+        ("k_exaone", Nothing, crate::exaone_tiny::tiny_k_exaone),
+        ("seed_oss", Nothing, crate::seed_oss_tiny::tiny_seed_oss),
+        ("olmo", Nothing, crate::olmo_tiny::tiny_olmo),
+        ("olmo2", Nothing, crate::olmo_tiny::tiny_olmo2),
+        ("olmo3", Nothing, crate::olmo_tiny::tiny_olmo3),
+        ("olmoe", Nothing, crate::olmo_tiny::tiny_olmoe),
+        (
+            "granite_moe",
+            Nothing,
+            crate::granite_tiny::tiny_granite_moe_shared,
+        ),
+        (
+            "ernie4_5_moe",
+            Nothing,
+            crate::ernie4_5_tiny::tiny_ernie4_5_moe,
+        ),
+        ("mistral4", Nothing, || {
+            crate::mistral4_tiny::tiny_mistral4(None)
+        }),
+        ("gpt_oss", Nothing, || {
+            crate::local_attention_tiny::tiny_gpt_oss(crate::local_attention_tiny::GPT_OSS_LAYERS)
+        }),
+        ("llama4", Left, crate::local_attention_tiny::tiny_llama4),
+        ("gemma4", Left, crate::local_attention_tiny::tiny_gemma4),
+        ("deepseek_v32", Nothing, || {
+            crate::deepseek_v32_tiny::build_tiny_v32(SPARSE_TOPK, false)
+        }),
+        ("deepseek_v4", Nothing, || {
+            crate::deepseek_v4_tiny::build_tiny_deepseek_v4(SPARSE_TOPK)
+        }),
+        ("glm_moe_dsa", Nothing, || {
+            crate::glm_moe_dsa_tiny::build_tiny_glm_dsa(SPARSE_TOPK, true)
+        }),
+        (
+            "glm_moe_dsa_fp8",
+            Nothing,
+            crate::glm_moe_dsa_tiny::build_tiny_glm_dsa_fp8,
+        ),
+        ("glm5_next", Nothing, || {
+            crate::glm5_next_tiny::build_tiny_glm5_next(false)
+        }),
+        ("minimax_01", Nothing, || {
+            use crate::minimax_01_tiny::{M1_ALPHA, PARTIAL_ROTARY_DIM, build_tiny_minimax_01};
+            build_tiny_minimax_01(0, true, PARTIAL_ROTARY_DIM, M1_ALPHA)
+        }),
+        ("minimax_m2", Nothing, || {
+            crate::minimax_m2_tiny::build_tiny_minimax_m2(0)
+        }),
+        (
+            "minimax_m2_fp8",
+            Nothing,
+            crate::minimax_m2_tiny::build_tiny_minimax_m2_fp8,
+        ),
+        ("minimax_m3", Nothing, || {
+            crate::minimax_m3_tiny::build_tiny_minimax_m3(0)
+        }),
+        ("kimi_linear", Nothing, || {
+            crate::kimi_linear_tiny::checkpoint(crate::kimi_linear_tiny::KIND)
+        }),
+        ("kimi_k3_text", Nothing, || {
+            crate::kimi_k3_tiny::build_tiny_kimi_k3(2, None)
+        }),
+        ("mamba2", Nothing, || {
+            mamba_tiny::checkpoint(mamba_tiny::Kind::Mamba2)
+        }),
+        ("falcon_mamba", Nothing, || {
+            mamba_tiny::checkpoint(mamba_tiny::Kind::FalconMamba)
+        }),
+        ("jamba", Nothing, || {
+            mamba_tiny::checkpoint(mamba_tiny::Kind::Jamba)
+        }),
+        ("falcon_h1", Nothing, || {
+            use crate::falcon_h1_tiny::{checkpoint, config, weights};
+            checkpoint(config(false, false), &weights(false)?)
+        }),
+        ("nemotron_h", Nothing, crate::nemotron_h_tiny::checkpoint),
+        (
+            "nemotron_h_puzzle",
+            Nothing,
+            crate::nemotron_h_tiny::puzzle_checkpoint,
+        ),
+        ("rwkv7", Nothing, || {
+            rwkv_tiny::checkpoint(rwkv_tiny::Kind::Rwkv7)
+        }),
+        ("rwkv6", Nothing, || {
+            rwkv_tiny::checkpoint(rwkv_tiny::Kind::Rwkv6)
+        }),
+        ("arwkv", Nothing, || {
+            rwkv_tiny::checkpoint(rwkv_tiny::Kind::Arwkv)
+        }),
+        ("qrwkv6", Nothing, || {
+            rwkv_tiny::checkpoint(rwkv_tiny::Kind::Qrwkv6)
+        }),
+        ("inkling2_text", Nothing, crate::inkling2_tiny::checkpoint),
+        ("qwen3_5_text", Nothing, || {
+            crate::qwen3_5_text_tiny::tiny_qwen3_5_text(crate::qwen3_5_text_tiny::HEAD_DIM, false)
+        }),
+        ("flash_next", Nothing, || {
+            crate::qwen4exp_text_tiny::tiny_flash_next(crate::qwen4exp_text_tiny::DENSE_BUDGET)
+        }),
+        ("flash_next_vl", Picture, qwen_vl::tiny_flash_next_vl),
+        ("audio_flamingo3", Clip, audio_flamingo3::tiny_checkpoint),
+        ("glm_asr", Clip, glm_asr::tiny_checkpoint),
+        ("granite_speech", Clip, granite_speech::tiny_checkpoint),
+        ("meralion2", Clip, meralion2::tiny_checkpoint),
+        ("qwen2_audio", Clip, qwen2_audio::tiny_checkpoint),
+        ("qwen3_asr", Clip, qwen3_asr::tiny_checkpoint),
+        ("ultravox", Clip, ultravox::tiny_checkpoint),
+        ("voxtral_chat", Clip, voxtral_chat::tiny_checkpoint),
+    ]
+}
+
+fn directories(path: &str) -> anyhow::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            names.push(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+pub(crate) fn tiny_models() -> anyhow::Result<Vec<TinyModel>> {
+    let images = crate::image_sizes_tiny::built().into_iter();
+    let images = images.map(|(name, build)| (name, Medium::Picture, build));
+    let mut models: Vec<TinyModel> = built()
+        .into_iter()
+        .chain(images)
+        .map(|(name, medium, build)| TinyModel {
+            name: name.to_string(),
+            medium,
+            build: Box::new(build),
+        })
+        .collect();
+    for name in directories(published_tiny::FIXTURES)? {
+        let checkpoint = name.clone();
+        models.push(TinyModel {
+            name,
+            medium: Medium::Nothing,
+            build: Box::new(move || published_tiny::checkpoint(&checkpoint, None)),
+        });
+    }
+    for name in directories(small_vlm_tiny::FIXTURES)? {
+        let fixture = Path::new(small_vlm_tiny::FIXTURES).join(&name);
+        models.push(TinyModel {
+            name: format!("small_vlm/{name}"),
+            medium: Medium::Picture,
+            build: Box::new(move || small_vlm_tiny::copied(&fixture, false)),
+        });
+    }
+    Ok(models)
+}
+
+/// How a checkpoint is loaded: in F32, each answer from its own prefill, as no prefix is kept.
+#[derive(Clone, Default)]
+pub(crate) struct Load {
+    /// The CPU where none is named.
+    pub(crate) device: Option<&'static str>,
+    pub(crate) paged: bool,
+    pub(crate) write_uqff: Option<UqffWriteConfig>,
+    pub(crate) from_uqff: Option<Vec<PathBuf>>,
+}
+
+pub(crate) async fn load(dir: &Path, medium: Medium, how: Load) -> anyhow::Result<Model> {
+    // one body for the two builders, which share no trait
+    macro_rules! load {
+        ($builder:ident) => {{
+            let mut builder = $builder::new(dir.to_string_lossy())
+                .with_dtype(ModelDType::F32)
+                .with_load_recipes(false)
+                .with_prefix_cache_n(None);
+            builder = match how.device {
+                Some(device) => builder.with_device(device),
+                None => builder.with_force_cpu(),
+            };
+            if how.paged {
+                builder = builder.with_paged_attn(PagedCacheSpec {
+                    context_len: Some(PAGED_CONTEXT),
+                    ..PagedCacheSpec::default()
+                });
+            }
+            if let Some(config) = how.write_uqff {
+                builder = builder.write_uqff(config);
+            }
+            if let Some(files) = how.from_uqff {
+                builder = builder.from_uqff(files);
+            }
+            Ok(builder.build().await?)
+        }};
+    }
+    match medium {
+        Medium::Nothing => load!(TextModelBuilder),
+        _ => load!(MultimodalModelBuilder),
+    }
+}
+
+pub(crate) fn prompt(first: usize, len: usize) -> Vec<u32> {
+    let ids = (first..first + len).map(|i| FIRST_TOKEN + i * i * 7 % TOKEN_SPAN);
+    ids.map(|id| id as u32).collect()
+}
+
+fn completion(prompt: &[u32], steps: usize) -> Vec<u8> {
+    let request = json!({
+        "model": "default",
+        "prompt": prompt,
+        "max_tokens": steps,
+        "temperature": 0.0,
+        "logprobs": TOP,
+        "ignore_eos": true,
+    });
+    request.to_string().into_bytes()
+}
+
+fn steps_of(response: &Value) -> Steps {
+    let content = &response["choices"][0]["logprobs"]["content"];
+    let step = |step: &Value| {
+        let top = step["top_logprobs"].as_array().into_iter().flatten();
+        top.filter_map(|top| {
+            let logprob = top["logprob"].as_f64()? as f32;
+            Some((top["token_id"].as_u64()? as u32, logprob))
+        })
+        .collect::<Vec<_>>()
+    };
+    let steps = content.as_array().into_iter().flatten().map(step);
+    steps.filter(|top| !top.is_empty()).collect()
+}
+
+/// The greedy answer to a prompt of token ids.
+pub(crate) async fn answer(model: &Model, prompt: &[u32], steps: usize) -> anyhow::Result<Steps> {
+    let response = model.completion_json(&completion(prompt, steps)).await?;
+    Ok(steps_of(&serde_json::from_str(&response)?))
+}
+
+/// Answers a prompt as a stream, which tells `decoding` once its first text is out.
+// a stream leaves out the steps that add no text, so its answer is compared with nothing
+pub(crate) async fn streamed(
+    model: &Model,
+    prompt: &[u32],
+    steps: usize,
+    decoding: oneshot::Sender<()>,
+) -> anyhow::Result<()> {
+    let request = completion(prompt, steps);
+    let mut stream = model.completion_stream_json(&request).await?;
+    let mut decoding = Some(decoding);
+    while let Some(event) = stream.next().await {
+        let event = event.to_json();
+        anyhow::ensure!(!event.contains(r#""event":"error""#), event);
+        if let Some(decoding) = decoding.take() {
+            let _ = decoding.send(());
+        }
+    }
+    Ok(())
+}
+
+/// The greedy answer to a chat turn with a picture or a clip.
+pub(crate) async fn media_answer(
+    model: &Model,
+    medium: Medium,
+    steps: usize,
+) -> anyhow::Result<Steps> {
+    let messages = MultimodalMessages::new();
+    let messages = match medium {
+        Medium::Clip => {
+            let tone = |i: usize| i as f32 * TONE_HZ * std::f32::consts::TAU / SAMPLE_RATE as f32;
+            let sound = AudioInput {
+                samples: (0..CLIP_SAMPLES).map(|i| 0.3 * tone(i).sin()).collect(),
+                sample_rate: SAMPLE_RATE,
+                channels: 1,
+            };
+            messages.add_audio_message(TextMessageRole::User, "Hear.", vec![sound])
+        }
+        _ => messages.add_image_message(TextMessageRole::User, "Look.", vec![picture(PICTURE)]),
+    };
+    let request = RequestBuilder::from(messages)
+        .set_sampler_max_len(steps)
+        .set_sampler_topk(1)
+        .return_logprobs(true)
+        .set_sampler_topn_logprobs(TOP);
+    let response = model.send_chat_request(request).await?;
+    Ok(steps_of(&serde_json::to_value(response)?))
+}
+
+/// The largest difference of two answers' log-probabilities, up to where a tie sends them apart.
+pub(crate) fn apart(a: &Steps, b: &Steps) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return f32::INFINITY;
+    }
+    let mut worst = 0f32;
+    for (a, b) in a.iter().zip(b) {
+        for (id, logprob) in a.iter().take(COMPARED) {
+            let other = b.iter().find(|(other, _)| other == id);
+            let other = other.map_or(f32::INFINITY, |(_, logprob)| logprob.max(LOWEST_LOGPROB));
+            let difference = (logprob.max(LOWEST_LOGPROB) - other).abs();
+            // a NaN is no agreement
+            worst = worst.max(if difference.is_nan() {
+                f32::INFINITY
+            } else {
+                difference
+            });
+        }
+        if a[0].0 != b[0].0 {
+            return worst;
+        }
+    }
+    if a.len() == b.len() {
+        worst
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// A fault: the case it is of, as the gap list names it, and what was seen.
+pub(crate) type Fault = (String, String);
+
+/// Runs `faults` over every model, `at_once` of them side by side, and holds what it finds to `gaps` (case, reason).
+pub(crate) async fn assert_no_new_faults<F>(
+    at_once: usize,
+    gaps: &[(&str, &str)],
+    faults: fn(TinyModel) -> F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = Vec<Fault>> + Send + 'static,
+{
+    let permits = Arc::new(Semaphore::new(at_once));
+    let mut running = JoinSet::new();
+    let mut names = std::collections::HashMap::new();
+    let only = std::env::var("INFERENCE_TEST_CASE").ok();
+    for model in tiny_models()? {
+        if only.as_ref().is_some_and(|only| !model.name.contains(only)) {
+            continue;
+        }
+        let name = model.name.clone();
+        let permits = Arc::clone(&permits);
+        let task = running.spawn(async move {
+            let _permit = permits.acquire_owned().await;
+            let start = std::time::Instant::now();
+            let name = model.name.clone();
+            let found = faults(model).await;
+            eprintln!("{name}: {} faults in {:.2?}", found.len(), start.elapsed());
+            found
+        });
+        names.insert(task.id(), name);
+    }
+    let mut found = Vec::new();
+    while let Some(done) = running.join_next_with_id().await {
+        match done {
+            Ok((_, faults)) => found.extend(faults),
+            Err(e) => found.push((names[&e.id()].clone(), format!("panicked: {e}"))),
+        }
+    }
+    let new = found
+        .iter()
+        .filter(|(case, _)| gaps.iter().all(|(gap, _)| gap != case));
+    let mut wrong: Vec<String> = new.map(|(case, what)| format!("{case}: {what}")).collect();
+    for (gap, reason) in gaps {
+        if only.is_none() && found.iter().all(|(case, _)| case != gap) {
+            wrong.push(format!(
+                "{gap}: no longer a gap ({reason}), take it off the list"
+            ));
+        }
+    }
+    wrong.sort();
+    anyhow::ensure!(
+        wrong.is_empty(),
+        "{} faults\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    Ok(())
+}
