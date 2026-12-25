@@ -418,7 +418,7 @@ mod tests {
 
     /// Helper: parse through the full registry (same as the real code path).
     fn parse(msg: &str) -> String {
-        crate::tools::parsers::process_model_specific_message(msg).unwrap()
+        crate::tools::parsers::process_model_specific_message(msg, None).unwrap()
     }
 
     #[test]

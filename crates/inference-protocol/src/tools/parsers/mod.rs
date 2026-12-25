@@ -20,7 +20,7 @@ mod mistral_nemo;
 mod qwen;
 mod tagged_args;
 
-pub(crate) use qwen::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN};
+pub(crate) use qwen::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN, has_bare_values};
 
 use anyhow::Result;
 use llguidance::api::TopLevelGrammar;
@@ -66,6 +66,8 @@ pub enum ToolCallFormat {
     Atem,
     /// `<tool_call>{"name":"...","arguments":{...}}</tool_call>`, or the call as XML or as a name and tagged arguments
     Qwen,
+    /// Qwen's XML calls with every value as it is: `<parameter=KEY>VALUE</parameter>`
+    MiMo,
     /// `<seed:tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></seed:tool_call>`
     Seed,
     /// `<|python_tag|>{"name":"...","parameters":{...}}`
@@ -160,6 +162,7 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
             Box::new(liquid::LiquidParser),
             Box::new(llama::LlamaParser),
             Box::new(qwen::QwenParser::new(qwen::QWEN_WRAPPER)),
+            Box::new(qwen::QwenParser::new(qwen::MIMO_WRAPPER)),
             Box::new(qwen::QwenParser::new(qwen::SEED_WRAPPER)),
             Box::new(k2_horizon::K2HorizonParser),
             Box::new(hunyuan::HunyuanParser),
@@ -295,10 +298,23 @@ pub(crate) fn reply_format(format: ToolCallFormat) -> Option<&'static ReplyForma
     }
 }
 
+/// The parsers in order, after the one of the model's own format: MiMo's calls look like Qwen's.
+fn parsers_for(
+    format: Option<ToolCallFormat>,
+) -> impl Iterator<Item = &'static dyn ToolFormatParser> {
+    let own = PARSERS
+        .iter()
+        .filter(move |parser| Some(parser.format()) == format);
+    own.chain(PARSERS.iter()).map(AsRef::as_ref)
+}
+
 /// Try each parser in order to extract tool calls from `message`.
 /// Returns the original message unchanged if no parser matches.
-pub fn process_model_specific_message(message: &str) -> Result<String> {
-    for parser in PARSERS.iter() {
+pub fn process_model_specific_message(
+    message: &str,
+    format: Option<ToolCallFormat>,
+) -> Result<String> {
+    for parser in parsers_for(format) {
         if let Some(json) = parser.parse(message)? {
             return Ok(json);
         }
@@ -306,8 +322,11 @@ pub fn process_model_specific_message(message: &str) -> Result<String> {
     Ok(message.to_string())
 }
 
-pub fn extract_model_specific_message(message: &str) -> Result<Option<(String, String)>> {
-    for parser in PARSERS.iter() {
+pub fn extract_model_specific_message(
+    message: &str,
+    format: Option<ToolCallFormat>,
+) -> Result<Option<(String, String)>> {
+    for parser in parsers_for(format) {
         if let Some(json) = parser.parse(message)? {
             let text = strip_tool_call_segments(message, parser.format());
             return Ok(Some((json, text)));
@@ -318,7 +337,9 @@ pub fn extract_model_specific_message(message: &str) -> Result<Option<(String, S
 
 fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
     match format {
-        ToolCallFormat::Qwen => strip_delimited_segments(message, "<tool_call>", "</tool_call>"),
+        ToolCallFormat::Qwen | ToolCallFormat::MiMo => {
+            strip_delimited_segments(message, "<tool_call>", "</tool_call>")
+        }
         ToolCallFormat::Seed => {
             strip_delimited_segments(message, SEED_TOOL_CALL_OPEN, SEED_TOOL_CALL_CLOSE)
         }

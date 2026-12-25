@@ -209,3 +209,24 @@ Command: one fix taken out at a time, the test run, the file put back.
 The residual shares are held by the unit test `shares_keep_the_length`, the commentary by
 `atem_commentary_before_a_call_is_content`. The FP8 gather's memory has no test: one that fails without the fix has to ask
 for more memory than the machine has. `routed_rows_match_each_expert_alone` holds its values.
+
+## Run 14 - 2026-12-25 04:13
+
+Command: the config, tensor index, tokenizer and chat template of MiMo-V2.6-Distill-Qwen-9B against those of Qwen3.5-9B; its config
+through our parser; a call rendered by its template and read by our tool parser.
+
+Question: does the distilled 9B load, and do its tool calls come back as written?
+
+- It is Qwen3.5-9B: the config differs in fields at their defaults, the 760 tensors are Qwen's 775 without the MTP layer. The config
+  still says `mtp_num_hidden_layers: 1`; `--mtp` answers that the checkpoint has no built-in MTP head. The weights were not downloaded.
+- Its template is that of V2.6, not Qwen's. A value stands between its tags as it is, where Qwen puts a newline on either side.
+  We took those newlines off MiMo's values too: a text that begins or ends with a line break lost it. So "the parser already reads"
+  them in Run 6 held for the names and most values only. V2-Flash and V2.5 say in their prompt that a value is preserved
+  exactly, newlines included, and vLLM's MiMo parser keeps them.
+- The template also has `custom` tools, whose input is raw text in place of the parameters. Requests here have function
+  tools only, for every model, so there is nothing to attach it to.
+- `tokenizer.json` splits words by `\p{L}+`, while `tokenizer_config.json` and Qwen's own file have `[\p{L}\p{M}]+`. We follow
+  `tokenizer.json`; text with combining marks is split otherwise. Which one the model was trained with is not published.
+
+Implication: a format of its own for MiMo in the shared XML parser, chosen by whether the template writes a newline after
+the parameter tag.

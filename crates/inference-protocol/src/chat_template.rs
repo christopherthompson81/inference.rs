@@ -24,7 +24,7 @@ use crate::{
     },
     tools::{
         ToolCallFormat,
-        parsers::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN},
+        parsers::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN, has_bare_values},
     },
 };
 
@@ -412,6 +412,8 @@ pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat
         Some(ToolCallFormat::DeepSeek)
     } else if template.contains(SEED_TOOL_CALL_OPEN) && template.contains(SEED_TOOL_CALL_CLOSE) {
         Some(ToolCallFormat::Seed)
+    } else if template.contains("</tool_call>") && has_bare_values(template) {
+        Some(ToolCallFormat::MiMo)
     } else if template.contains("<tool_call>") && template.contains("</tool_call>") {
         Some(ToolCallFormat::Qwen)
     } else {

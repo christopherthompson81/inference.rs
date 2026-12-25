@@ -137,7 +137,9 @@ mod tests {
     #[test]
     fn parses_a_call_whose_name_runs_on_from_the_text() {
         let message = r#"Let me look.bash<|content_invoke_tool_json|>{"name":"bash","args":{"command":"ls"}}<|end_message|>"#;
-        let (calls, content) = extract_model_specific_message(message).unwrap().unwrap();
+        let (calls, content) = extract_model_specific_message(message, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(calls, r#"[{"name":"bash","arguments":{"command":"ls"}}]"#);
         assert_eq!(content, "Let me look.");
     }
