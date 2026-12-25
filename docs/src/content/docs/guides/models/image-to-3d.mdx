@@ -266,6 +266,9 @@ Idol ships its own BiRefNet, which removes an opaque image's background at 1024^
 its own outline. The denoiser's blocks run in f16 as the reference's do, its attention summing values in f32 (12,294
 tokens of f16 sums drift the velocity by 4%).
 
+A very long and narrow image is refused: the image scaled to a short side of 1024, or the square cut around its object,
+would have more than 179 million pixels, the limit at which PIL refuses the published code's crop.
+
 ```
 chair/
   splat.ply      standard 3DGS PLY (degree-0 color, logit opacity, log scales), y down as 3DGS viewers expect
