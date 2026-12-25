@@ -1058,8 +1058,12 @@ impl OffloadedExperts {
                     stack.view(host.ty(), group.len(), rows, cols)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            // an expert whose cache fill landed after the prefetch is in the group too, and ran from its slot above
             let pass = self.staged_pass(forward, config, &ids, &weights, group.len(), |e| {
-                group.binary_search(&e).ok()
+                uncached
+                    .binary_search(&e)
+                    .and_then(|_| group.binary_search(&e))
+                    .ok()
             })?;
             let scales =
                 self.pass_scales(group.len(), |p| group.get(p).copied(), forward.xs.device())?;
@@ -1923,6 +1927,26 @@ mod tests {
                 "the {pass} staging runs the same kernels"
             );
         }
+
+        // a slot given up before the prefetch, its new expert landing after it
+        let (slot, expert) = (MISS_SLOT as usize + 1, EXPERTS - 1);
+        {
+            let mut state = second.shared.state.lock().expect("expert cache poisoned");
+            let old = state.expert_in[slot].replace(expert).expect("a full cache");
+            state.slot_of[old] = None;
+        }
+        first.forward(&run.forward(), config, None)?;
+        second.shared.clone().fill(slot, expert)?;
+        second
+            .shared
+            .copy_stream
+            .synchronize()
+            .map_err(inference_tensor::Error::wrap)?;
+        let (actual, _) = second.forward(&run.forward(), config, None)?;
+        assert!(
+            relative_error(&actual, &expected)? < 1e-5,
+            "an expert in a slot and in the prefetched group runs once"
+        );
         Ok(())
     }
 
