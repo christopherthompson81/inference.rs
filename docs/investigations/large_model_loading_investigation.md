@@ -935,3 +935,29 @@ Only Gemma 3n overrides it, and without a slice nothing moves.
 
 Left: a tensor-parallel load still makes its mapper for the whole count, where every layer has the same device. The tuner takes
 no slice at all.
+
+## Run 83 - 2026-12-25 03:44
+
+Question: should the MTP layer of the GLM-5 family select its keys through the sparse-attention indexer its checkpoint has?
+
+Command: reading the published configs and weight indexes of GLM-5, 5.1, 5.2, 5.3 and 5.3-Flash and vLLM's
+`deepseek_v32` and `glm5next` models; then `*_mtp_selects_keys_through_its_indexer` in `glm_moe_dsa_tiny` and `glm5_next_tiny`.
+
+Finding: yes.
+- Every index has `self_attn.indexer.*` for the MTP layer (78; 45 in Flash), though `indexer_types` lists the stack only.
+- 5.2, 5.3 and Flash set `index_share_for_mtp_iteration`: the first draft selects and the ones chained to it reuse its keys.
+  That has no meaning for a layer that reads all keys. vLLM gives the MTP layer an indexer of its own.
+- llama.cpp disagrees: its GLM-5 head "runs dense MLA (no DSA indexer)". It leaves the tensors unread, as we did.
+
+Change: the MTP layer is in the schedule as a layer with its own indexer, as Hy4's was, and the stack's code runs it. A
+file without that indexer (a conversion may leave it out) loads and drafts over all keys as before.
+
+Test: with two possible tokens a draft is taken about every other time; turning the indexer's scores round changes how many,
+answers stay, and a GGUF drafts as its checkpoint. GLM-5.3-Flash's first version showed nothing (20 of 38 with every variant)
+because random attention hardly moved a draft; its output is scaled up in the test.
+
+Implication: drafts change only past `index_topk` (2048) keys, answers never. The extra keys take paged memory of one more
+indexer layer while `--mtp` is on.
+
+Not done: chained drafts select anew instead of reusing the first draft's keys (Hy4 the same). DeepSeek-V3.2 has no MTP
+support here. Nothing was measured on published weights.

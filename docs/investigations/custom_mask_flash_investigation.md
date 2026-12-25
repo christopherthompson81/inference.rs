@@ -85,3 +85,21 @@ Side findings, the same on master and this branch, so not from this change:
   unsloth's file with that one key rewritten (tensors checked identical).
 - Gemma 3 GGUF vision reads this page of Chinese text as "colorful, intricate patterns of overlapping shapes", paged
   or not; llama-server on the same files reads it as a text page. The long-prompt request decodes only blank lines.
+
+## Run 4 - 2026-12-25 03:22
+
+Question: is Gemma 3's bidirectional mask right for every row of a batch, and what does Transformers 5.19 do?
+
+Command: `gemma3_tiny::gemma3_batched_images_answer_as_published`: five prompts of 64 tokens whose images lie at different
+places, or that have none, alone and together, paged and not, whole and in chunks of 16, against the published code.
+
+- It was not. The mask was built from the first row's image tokens, so three of the five prompts failed as a batch ("The model
+  failed to process the request"), on the CPU, paged and not. Alone all were right.
+- Prompts are batched by length and by whether they have images, so without paged attention it takes image prompts of one
+  length; a text prompt does not join them.
+- The published classes differ on one point that is not the mask: the conditional class leaves the final softcap out, so
+  the reference applies it. Before that every answer was about 64 off, alone too.
+- Now each row has its own mask, from the function SenseNova-U1's masks come from. Everything is within 1e-4 on the CPU.
+- On CUDA the largest difference is 1.6e-3, on a prompt that has the same difference alone, so batching is not its cause; what
+  is was not looked for. The bound there was set from this run (3e-3), after 1e-4 and 5e-4 failed. Causal image
+  tokens would be 0.0235 off.

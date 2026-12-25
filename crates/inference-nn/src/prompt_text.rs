@@ -15,7 +15,7 @@ use tokenizers::{
 use crate::media_inputs::processor::MediaSequence;
 
 /// Inside a control token's spelling that is text. Unicode reserves U+FDD0 to U+FDEF for a program's own use.
-const TEXT_GUARD: char = '\u{fdd0}';
+pub const TEXT_GUARD: char = '\u{fdd0}';
 /// Where the text on both sides is tokenized apart.
 const TOKEN_BREAK: char = '\u{fdd1}';
 /// Each round guards every spelling it finds, and more only appear when spellings overlap.
@@ -221,6 +221,63 @@ fn spells_control(tokenizer: &Tokenizer, normalized: &str, allowed: &[&str]) -> 
             let content = token.content.as_str();
             is_control(token) && !is_allowed(allowed, content) && !UNKNOWN_TOKENS.contains(&content)
         })
+}
+
+/// The spellings of the tokenizer's control tokens, longest first.
+pub fn control_spellings(tokenizer: &Tokenizer) -> Vec<String> {
+    let tokens = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
+    let mut spellings = tokens
+        .values()
+        .filter(|token| is_control(token) && token.content.trim().chars().count() > 1)
+        .map(|token| token.content.trim().to_string())
+        .collect::<Vec<_>>();
+    spellings.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    spellings
+}
+
+/// `text` with a guard in each of `spellings` it has, for a prompt laid out where the tokenizer is not at hand.
+pub fn guard_spellings(text: &str, spellings: &[String]) -> String {
+    let mut text = without_marks(text, '\u{fffd}').into_owned();
+    for spelling in spellings {
+        let mut guarded = spelling.clone();
+        guarded.insert(
+            spelling.chars().next().map_or(0, char::len_utf8),
+            TEXT_GUARD,
+        );
+        // one that overlaps another is left for the next pass
+        while text.contains(spelling.as_str()) {
+            text = text.replace(spelling.as_str(), &guarded);
+        }
+    }
+    text
+}
+
+/// A piece of a prompt put together without a chat template.
+#[derive(Debug, Clone, Copy)]
+pub enum PromptPiece<'a> {
+    /// What the engine writes, control tokens included
+    Engine(&'a str),
+    /// What a user wrote, in which nothing is a control token
+    Text(&'a str),
+}
+
+/// The token ids of `pieces` joined, without the tokenizer's own tokens around them.
+pub fn encode_prompt_pieces(tokenizer: &Tokenizer, pieces: &[PromptPiece<'_>]) -> Result<Vec<u32>> {
+    let mut prompt = String::new();
+    let mut texts = Vec::new();
+    for piece in pieces {
+        let start = prompt.len();
+        match piece {
+            PromptPiece::Engine(text) => prompt.push_str(text),
+            PromptPiece::Text(text) => {
+                // marks a user wrote are replaced here, so that the ranges hold
+                prompt.push_str(&without_marks(text, '\u{fffd}'));
+                texts.push(start..prompt.len());
+            }
+        }
+    }
+    let prompt = guard_prompt(tokenizer, &prompt, &TextOrigin::Ranges(texts), &[], &[])?;
+    encode_prompt(tokenizer, &prompt, false)
 }
 
 /// Fails when one of `texts` spells a control token or enough of one that the prompt could complete it.

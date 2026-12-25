@@ -1,6 +1,7 @@
 //! Gemma 3's text model on the shared decoder; it builds its own masks so image tokens attend to each other both ways.
 
-use inference_tensor::{Device, Result, Tensor};
+use inference_nn::vision::image_text::open_token_runs;
+use inference_tensor::{DType, Device, Result, Tensor};
 
 use crate::{
     amoe::{AnyMoeBaseModelMixin, AnyMoeLoraTarget, MlpLayer},
@@ -169,34 +170,16 @@ impl TextModel {
                 },
             )?;
 
-            // Apply bidirectional override for image tokens
-            let attention_mask = match causal_mask {
-                AttentionMask::Custom(m) => AttentionMask::Custom(
-                    Self::apply_image_bidirectional_mask(&m, input_ids, image_token_index, None)?,
-                ),
-                other => other,
-            };
-            let sliding_attention_mask = match sliding_mask {
-                AttentionMask::Custom(m) => {
-                    AttentionMask::Custom(Self::apply_image_bidirectional_mask(
-                        &m,
-                        input_ids,
-                        image_token_index,
-                        Some(self.sliding_window),
-                    )?)
+            let ids = input_ids.to_dtype(DType::U32)?.to_vec2::<u32>()?;
+            let open_images = |mask, window| match mask {
+                AttentionMask::Custom(mask) => {
+                    open_token_runs(&mask, &ids, image_token_index as u32, window)
+                        .map(AttentionMask::Custom)
                 }
-                other => other,
+                other => Ok(other),
             };
-
-            // Move to CPU (same optimization as normal path)
-            let attention_mask = match attention_mask {
-                AttentionMask::Custom(m) => AttentionMask::Custom(m.to_device(&Device::Cpu)?),
-                other => other,
-            };
-            let sliding_attention_mask = match sliding_attention_mask {
-                AttentionMask::Custom(m) => AttentionMask::Custom(m.to_device(&Device::Cpu)?),
-                other => other,
-            };
+            let attention_mask = open_images(causal_mask, None)?;
+            let sliding_attention_mask = open_images(sliding_mask, Some(self.sliding_window))?;
 
             // PagedAttention prompt chunking filter
             let keep_mask = ctx.is_first_prompt_chunk() || is_non_causal_media_chunk;
@@ -265,75 +248,6 @@ impl TextModel {
             layer_flash_params,
         );
         self.lm.forward_with_masks(xs, &masks, ctx)
-    }
-
-    /// Apply bidirectional attention override for image tokens within the same image group.
-    /// Where both query and key positions are image tokens in the same contiguous group,
-    /// the mask value is set to 0.0 (attend) instead of -inf (mask).
-    fn apply_image_bidirectional_mask(
-        causal_mask: &Tensor,
-        input_ids: &Tensor,
-        image_token_index: usize,
-        sliding_window: Option<usize>,
-    ) -> Result<Tensor> {
-        // input_ids: (1, seq_len), causal_mask: (seq_len, total_len) where total_len = seq_len + past_kv_len
-        let (_, seq_len) = input_ids.dims2()?;
-        let total_len = causal_mask.dim(1)?;
-        let past_kv_len = total_len - seq_len;
-
-        // Flatten input_ids to 1D: (seq_len,)
-        let input_ids_1d = input_ids.squeeze(0)?;
-
-        // is_image: (seq_len,) boolean - true where token is an image token
-        let is_image = input_ids_1d
-            .eq(image_token_index as f64)?
-            .to_dtype(inference_tensor::DType::U32)?;
-
-        // Compute image group IDs via contiguous block detection
-        // is_prev_image: shift right by 1, pad left with 0
-        let is_image_vec: Vec<u32> = is_image.to_vec1()?;
-        let mut group_ids = vec![-1i64; seq_len];
-        let mut current_group: i64 = -1;
-        for i in 0..seq_len {
-            if is_image_vec[i] == 1 {
-                // Start new group if previous token is not an image token
-                if i == 0 || is_image_vec[i - 1] == 0 {
-                    current_group += 1;
-                }
-                group_ids[i] = current_group;
-            }
-        }
-
-        // Build the bidirectional override mask on CPU as f32
-        // For efficiency, we compute this as a Vec and create the tensor once
-        let device = causal_mask.device();
-        let dtype = causal_mask.dtype();
-
-        // The mask covers (seq_len, total_len). Positions 0..past_kv_len are past KV cache
-        // tokens (no image tokens there during image prefill since past_kv_len=0 typically).
-        // Positions past_kv_len..total_len correspond to current input_ids.
-        let mut override_vals = vec![0f32; seq_len * total_len];
-        for qi in 0..seq_len {
-            if group_ids[qi] < 0 {
-                continue; // Not an image token query
-            }
-            for ki in 0..seq_len {
-                let within_window = sliding_window.is_none_or(|window| qi.abs_diff(ki) < window);
-                if group_ids[ki] >= 0 && group_ids[qi] == group_ids[ki] && within_window {
-                    // Both are image tokens in the same group: mark for bidirectional override
-                    let col = ki + past_kv_len;
-                    override_vals[qi * total_len + col] = 1.0;
-                }
-            }
-        }
-
-        let override_mask = Tensor::from_vec(override_vals, (seq_len, total_len), device)?;
-
-        // Where override is 1, set mask to 0.0 (attend); otherwise keep original causal mask.
-        // We use where_cond instead of multiplication to avoid NaN from -inf * 0.
-        let zero = Tensor::zeros((seq_len, total_len), dtype, device)?;
-        let override_bool = override_mask.to_dtype(inference_tensor::DType::U8)?;
-        override_bool.where_cond(&zero, causal_mask)
     }
 }
 
@@ -405,9 +319,7 @@ impl AnyMoeBaseModelMixin for TextModel {
 
 #[cfg(test)]
 mod tests {
-    use inference_tensor::{Device, Tensor};
-
-    use super::{TextModel, select_paged_mm_prefix_path};
+    use super::select_paged_mm_prefix_path;
 
     #[test]
     fn paged_mm_prefix_requires_range_metadata() {
@@ -415,38 +327,5 @@ mod tests {
         assert!(select_paged_mm_prefix_path(true, true, true, true, true, false).is_err());
         assert!(select_paged_mm_prefix_path(true, true, true, true, true, true).unwrap());
         assert!(!select_paged_mm_prefix_path(false, true, true, true, true, false).unwrap());
-    }
-
-    #[test]
-    fn image_attention_is_global_only_on_full_layers() {
-        let causal = Tensor::from_vec(
-            vec![
-                0f32,
-                f32::NEG_INFINITY,
-                f32::NEG_INFINITY,
-                0.,
-                0.,
-                f32::NEG_INFINITY,
-                0.,
-                0.,
-                0.,
-            ],
-            (3, 3),
-            &Device::Cpu,
-        )
-        .unwrap();
-        let input_ids = Tensor::from_vec(vec![9u32, 9, 9], (1, 3), &Device::Cpu).unwrap();
-        let full = TextModel::apply_image_bidirectional_mask(&causal, &input_ids, 9, None)
-            .unwrap()
-            .to_vec2::<f32>()
-            .unwrap();
-        let sliding = TextModel::apply_image_bidirectional_mask(&causal, &input_ids, 9, Some(2))
-            .unwrap()
-            .to_vec2::<f32>()
-            .unwrap();
-
-        assert_eq!(full[0][2], 0.);
-        assert_eq!(sliding[0][1], 0.);
-        assert!(sliding[0][2].is_infinite() && sliding[0][2].is_sign_negative());
     }
 }

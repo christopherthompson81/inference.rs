@@ -106,8 +106,8 @@ pub struct InferenceRsConfig {
     pub modalities: Modalities,
     pub max_seq_len: Option<usize>,
     pub generation_defaults: Option<ModelGenerationDefaults>,
-    /// A block-diffusion model that applies its checkpoint's schedule and none of a request's sampling options.
-    pub denoises_by_schedule: bool,
+    /// The sampling options a block-diffusion model applies; `None` for every other model.
+    pub denoiser_sampling: Option<crate::model::DenoiserSampling>,
     pub label_decision: Option<Arc<crate::decision::LabelDecision>>,
     /// The length of the vector a late-interaction model gives each token.
     pub token_vector_width: Option<usize>,

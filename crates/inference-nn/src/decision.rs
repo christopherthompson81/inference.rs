@@ -532,6 +532,11 @@ impl LabelFamily {
         matches!(self, Self::VllmD3 | Self::H2oLightning)
     }
 
+    /// The published code keeps control tokens spelled in a request's texts from being read as such.
+    pub fn escapes_texts(self) -> bool {
+        self.prepares_texts() || self.renders_text() || self.scores_markers()
+    }
+
     /// The template takes the state, instructions and option texts flattened to text (kev's `render`).
     pub fn renders_text(self) -> bool {
         self == Self::Kev
@@ -560,6 +565,9 @@ pub struct LabelDecision {
     pub option_end: Option<u32>,
     /// the texts of the tokenizer's added tokens, longest first, which h2o-lightning quotes in its input
     pub quoted_spellings: Vec<String>,
+    /// the spellings of the control tokens, which the texts of a request are guarded against; empty for the families
+    /// whose published code has an escape of its own
+    pub control_spellings: Vec<String>,
     /// the token a family that scores markers reads each option at (d1-omni's `[MASK]`)
     pub marker: Option<u32>,
     /// the text one image takes in the rendered prompt, when the model loaded with its projector
@@ -605,6 +613,7 @@ impl LabelDecision {
             label_texts,
             option_end: None,
             quoted_spellings: Vec::new(),
+            control_spellings: Vec::new(),
             single_tokens: HashMap::new(),
             marker: None,
             image_placeholder: None,

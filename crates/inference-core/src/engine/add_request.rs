@@ -13,6 +13,7 @@ use inference_nn::embedding::late_interaction::LateInteractionPrompt;
 use inference_nn::embedding::media::{
     EmbeddingMediaProcessor, EmbeddingPart, PlacedMedia, encode_parts,
 };
+use inference_nn::prompt_text::{PromptPiece, encode_prompt, encode_prompt_pieces};
 use inference_tensor::Tensor;
 use std::{
     ops::Deref,
@@ -1041,11 +1042,10 @@ impl Engine {
             mask: special(&spec.mask_token)?,
             mask_text: spec.mask_token.clone(),
         };
+        // the special tokens between the fields are the engine's, so none comes from a field's text
         let encode = |text: &str| {
-            tokenizer
-                .encode_fast(text, false)
-                .map(|encoding| encoding.get_ids().to_vec())
-                .map_err(|e| Box::new(Response::InternalError(anyhow::Error::msg(e).into())))
+            encode_prompt_pieces(&tokenizer, &[PromptPiece::Text(text)])
+                .map_err(|e| Box::new(Response::InternalError(e.into())))
         };
         let Some(prompt) = spec.prompt(question, state, &tokens, encode)? else {
             return Err(validation(format!(
@@ -1670,13 +1670,14 @@ impl Engine {
                         return;
                     }
                 };
-                let toks = tokenizer.encode_fast(text, request.add_special_tokens);
+                // text a decision prompt has guarded stays text
+                let toks = encode_prompt(&tokenizer, &text, request.add_special_tokens);
                 let toks = match toks {
                     Ok(tokenizer) => tokenizer,
                     Err(e) => {
                         request
                             .response
-                            .send(Err(anyhow::Error::msg(e)))
+                            .send(Err(e))
                             .await
                             .unwrap_or_else(|_| warn!("Receiver disconnected"));
                         return;
@@ -1684,7 +1685,7 @@ impl Engine {
                 };
                 request
                     .response
-                    .send(Ok(toks.get_ids().to_vec()))
+                    .send(Ok(toks))
                     .await
                     .unwrap_or_else(|_| warn!("Receiver disconnected"));
             }

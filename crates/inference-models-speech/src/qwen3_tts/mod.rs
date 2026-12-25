@@ -14,6 +14,7 @@ mod tokenizer;
 use std::path::Path;
 use std::sync::Arc;
 
+use inference_nn::prompt_text::{PromptPiece, encode_prompt_pieces};
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
 use inference_tensor::{DType, Device, Tensor};
 use rand::SeedableRng;
@@ -342,13 +343,14 @@ impl Qwen3Tts {
         self.voice(options).map(|_| ())
     }
 
-    fn ids(&self, text: &str) -> anyhow::Result<Vec<u32>> {
-        Ok(self
-            .tokenizer
-            .encode(text, false)
-            .map_err(anyhow::Error::msg)?
-            .get_ids()
-            .to_vec())
+    /// The ids of `text` between what the model's template writes around it.
+    fn ids(&self, before: &str, text: &str, after: &str) -> anyhow::Result<Vec<u32>> {
+        let pieces = [
+            PromptPiece::Engine(before),
+            PromptPiece::Text(text),
+            PromptPiece::Engine(after),
+        ];
+        encode_prompt_pieces(&self.tokenizer, &pieces)
     }
 
     fn tensor(&self, ids: &[u32]) -> inference_tensor::Result<Tensor> {
@@ -381,7 +383,7 @@ impl Qwen3Tts {
             .filter(|t| !t.is_empty())
         {
             Some(text) => {
-                let ids = self.ids(&format!("<|im_start|>assistant\n{text}<|im_end|>\n"))?;
+                let ids = self.ids("<|im_start|>assistant\n", text, "<|im_end|>\n")?;
                 anyhow::ensure!(
                     ids.len() > ROLE_TOKENS + REF_TAIL_TOKENS,
                     "the reference text is empty"
@@ -420,9 +422,7 @@ impl Qwen3Tts {
     /// it in the prompt), streaming text for Base (one text row per frame, the rest added as frames decode).
     fn prompt(&self, text: &str, voice: &Voice) -> anyhow::Result<Prompt> {
         let talker = &self.cfg.talker_config;
-        let ids = self.ids(&format!(
-            "<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
-        ))?;
+        let ids = self.prompt_ids(text)?;
         anyhow::ensure!(ids.len() > ROLE_TOKENS + TAIL_TOKENS, "nothing to speak");
         let specials = self.talker.text(&self.tensor(&[
             self.cfg.tts_bos_token_id,
@@ -472,7 +472,7 @@ impl Qwen3Tts {
         let body = &ids[ROLE_TOKENS..ids.len() - TAIL_TOKENS];
         let mut parts = Vec::new();
         if let Some(instruction) = &voice.instruction {
-            let ids = self.ids(&format!("<|im_start|>user\n{instruction}<|im_end|>\n"))?;
+            let ids = self.ids("<|im_start|>user\n", instruction, "<|im_end|>\n")?;
             parts.push(self.talker.text(&self.tensor(&ids)?)?);
         }
         parts.push(self.talker.text(&self.tensor(&ids[..ROLE_TOKENS])?)?);
@@ -680,11 +680,13 @@ impl Qwen3Tts {
         Ok((embedding, cloned.context.map(|(_, codes)| codes)))
     }
 
-    /// The prompt's text ids, as the reference tokenizes them (for parity checks).
+    /// The prompt's text ids, as the reference tokenizes them but for control tokens spelled in `text`.
     pub fn prompt_ids(&self, text: &str) -> anyhow::Result<Vec<u32>> {
-        self.ids(&format!(
-            "<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
-        ))
+        self.ids(
+            "<|im_start|>assistant\n",
+            text,
+            "<|im_end|>\n<|im_start|>assistant\n",
+        )
     }
 
     /// Greedy codes for `text` (for parity checks).

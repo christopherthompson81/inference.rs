@@ -17,7 +17,7 @@ use rand::{SeedableRng, rngs::StdRng};
 use crate::tiny_harness::total_drafts;
 use crate::tiny_harness::{
     DsaIndexerDims, MlaDims, PackedMoeDims, assert_decode_close, assert_logprobs_close,
-    convert_hf_to_gguf_tempdir, greedy_decode, insert_dense_swiglu_weights,
+    check_mtp_indexer, convert_hf_to_gguf_tempdir, greedy_decode, insert_dense_swiglu_weights,
     insert_dsa_indexer_weights, insert_mla_weights, insert_packed_moe_weights, near_one,
     prompt_logprobs, rand_tensor, run_transformers_reference, transformers_golden,
 };
@@ -316,6 +316,7 @@ pub(crate) fn insert_glm5_next_text_weights(
         );
         insert_mla_weights(rng, weights, &p, mla)?;
         insert_packed_moe_weights(rng, weights, &p, moe)?;
+        insert_dsa_indexer_weights(rng, weights, &p, indexer)?;
     }
     Ok(())
 }
@@ -461,6 +462,17 @@ async fn glm5_next_tiny_cpu_sparse_and_gguf_roundtrip() -> anyhow::Result<()> {
     let gguf_dec = greedy_decode(&gguf, &CROSSING_PROMPT, 8).await?;
     assert_decode_close("cpu gguf crossing decode", &hf_dec, &gguf_dec, LOGPROB_TOL)?;
     Ok(())
+}
+
+#[tokio::test]
+async fn glm5_next_tiny_mtp_selects_keys_through_its_indexer() -> anyhow::Result<()> {
+    let device = cfg!(feature = "cuda").then_some("cuda:0");
+    if device.is_some() && inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let dir = build_tiny_glm5_next(true)?;
+    let mtp = format!("model.language_model.layers.{LAYERS}");
+    check_mtp_indexer(dir.path(), &mtp, device, &CROSSING_PROMPT).await
 }
 
 // GPU builds disable CPU PagedAttention, which MTP requires.

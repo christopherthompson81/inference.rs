@@ -223,16 +223,16 @@ impl Config {
                 .is_none_or(|t| t == "full")
     }
 
+    /// The layers that select keys through an indexer of their own; the MTP layer, which no schedule lists, does.
     pub fn dsa_full_layers(&self) -> Vec<bool> {
         (0..self.num_hidden_layers)
             .map(|i| self.dsa_is_full_layer(i))
+            .chain(std::iter::repeat_n(true, self.mtp_layers()))
             .collect()
     }
 
     pub fn dsa_full_layer_count(&self) -> usize {
-        (0..self.num_hidden_layers)
-            .filter(|&i| self.dsa_is_full_layer(i))
-            .count()
+        self.dsa_full_layers().iter().filter(|full| **full).count()
     }
 
     pub fn dsa_config(&self) -> DsaConfig {
@@ -798,11 +798,14 @@ fn build_mtp_head(
     }
     let mtp_mapper = DummyDeviceMapper::new(device.clone());
     let comm = stack_mapper.get_comm_for(0)?;
-    let mut dense_cfg = family.clone();
-    dense_cfg.attn.dsa = None;
-    dense_cfg.attn.dsa_full_layers.clear();
+    let mut mtp_cfg = family.clone();
+    // conversions may leave the layer's indexer out, and then it reads every key
+    if !MlaAttention::has_indexer(&vb_mtp.pp("self_attn")) {
+        mtp_cfg.attn.dsa = None;
+        mtp_cfg.attn.dsa_full_layers.clear();
+    }
     let ctx = LayerCtx {
-        cfg: &dense_cfg,
+        cfg: &mtp_cfg,
         mapper: &mtp_mapper,
         layer_idx: mtp_idx,
         loading_isq,

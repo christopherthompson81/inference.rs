@@ -20,8 +20,8 @@ use crate::amoe::AnyMoeBaseModelMixin;
 use crate::decoder::{AttentionBlock, CausalLm, Ffn, LayerAttention, LayerFfn};
 use crate::kv_cache::EitherCache;
 use crate::model::{
-    BLOCK_PADDING, BlockDenoisingProgressEmitter, IsqModel, ModelForwardContext, NormalModel,
-    SequenceRow,
+    BLOCK_PADDING, BlockDenoisingProgressEmitter, DenoiserSampling, IsqModel, ModelForwardContext,
+    NormalModel, SequenceRow,
 };
 use crate::paged_attention::{ModelConfigLike, ModelConfigMetadata};
 use crate::sampler::Sampler;
@@ -797,6 +797,10 @@ impl<A: LayerAttention, F: LayerFfn> NormalModel for MaskedDiffusionLm<A, F> {
 
     fn is_block_diffusion(&self) -> bool {
         true
+    }
+
+    fn denoiser_sampling(&self) -> Option<DenoiserSampling> {
+        Some(DenoiserSampling::EachToken)
     }
 
     fn configure_block_diffusion(&self, generation_config_json: &str) {

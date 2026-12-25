@@ -871,8 +871,9 @@ impl FamilyAttention for MlaAttention {
         paged_attn: Option<PagedAttention>,
     ) -> Result<Self> {
         let mut mtp_cfg = ctx.cfg.clone();
-        // most NextN layers run dense MLA without a DSA indexer; one with its own is in the schedule
-        if mtp_cfg.attn.dsa_full_layers.get(ctx.layer_idx) != Some(&true) {
+        let scheduled = mtp_cfg.attn.dsa_full_layers.get(ctx.layer_idx) == Some(&true);
+        // conversions may leave the layer's indexer out, and then it reads every key
+        if !(scheduled && Self::has_indexer(&vb)) {
             mtp_cfg.attn.dsa = None;
             mtp_cfg.attn.dsa_full_layers.clear();
         }
@@ -911,6 +912,10 @@ impl FamilyAttention for MlaAttention {
 }
 
 impl MlaAttention {
+    pub fn has_indexer(vb: &ShardedVarBuilder) -> bool {
+        crate::layers::contains_tensor_or_weight_source(&vb.pp("indexer").pp("wk"), "weight")
+    }
+
     // a windowed layer keeps the K/V of its window alone, which the usual paged attention reads
     fn keeps_latents(&self) -> bool {
         self.sdpa_params.sliding_window.is_none()

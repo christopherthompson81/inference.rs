@@ -8,6 +8,7 @@ use std::sync::Arc;
 use inference_quant::{NonZeroOp, QuantMethod, ShardedVarBuilder};
 use inference_tensor::{D, DType, Module, Result, Tensor};
 
+use crate::model::DenoiserSampling;
 use crate::model::ModelForwardContext;
 use crate::model::NormalLoadingMetadata;
 use crate::{
@@ -458,8 +459,8 @@ impl crate::model::BlockDiffusionMixin for DiffusionGemmaModel {
     }
 
     // as the published `generate`, which takes a schedule and refuses sampling arguments
-    fn denoises_by_schedule(&self) -> bool {
-        true
+    fn denoiser_sampling(&self) -> Option<DenoiserSampling> {
+        Some(DenoiserSampling::Schedule)
     }
 
     fn configure_block_diffusion(&self, generation_config_json: &str) {

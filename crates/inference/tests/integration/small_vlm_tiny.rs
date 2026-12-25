@@ -45,6 +45,8 @@ use inference_nn::media_inputs::{
     video::VideoInput,
 };
 
+#[path = "../support/tiny_drafter.rs"]
+mod tiny_drafter;
 #[path = "../support/traces.rs"]
 mod traces;
 
@@ -52,6 +54,9 @@ const COUNT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 const COUNT_POLLS: usize = 500;
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/small_vlm_tiny");
 const GOLDEN: &str = "golden.json";
+const MINICPM_DRAFTS: usize = 3;
+const MINICPM_DRAFTED_STEPS: usize = 24;
+const DRAFTER_WINDOW: usize = 32;
 // what a checkpoint without a processor config reads as
 const NO_PROCESSOR: &str = "{}";
 const GGUF: &str = "model.gguf";
@@ -800,6 +805,79 @@ async fn dots3_note_drafts_change_no_answer() -> anyhow::Result<()> {
             .map(|stats| stats.draft_tokens_proposed)
             .sum();
         anyhow::ensure!(made > 0, "gguf={gguf}: no drafts were made");
+    }
+    Ok(())
+}
+
+/// Refused drafts leave MiniCPM-V's recurrent layers as plain decoding does, over prompts with and without images.
+#[tokio::test]
+async fn minicpmv_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let cuda = cfg!(feature = "cuda");
+    if cuda && inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let fixture = Path::new(FIXTURES).join("minicpmv4_7");
+    let golden = golden(&fixture)?;
+    let checkpoint = copied(&fixture, false)?;
+    let config = serde_json::from_str::<serde_json::Value>(&config("minicpmv4_7")?)?;
+    let size = |key: &str| config["text_config"][key].as_u64().unwrap() as usize;
+    let drafter = tiny_drafter::tiny_drafter(
+        &tiny_drafter::DrafterTarget {
+            hidden: size("hidden_size"),
+            vocab: size("vocab_size"),
+            taps: &[0, 1],
+        },
+        serde_json::json!({
+            "architectures": ["DFlashDraftModel"],
+            "block_size": MINICPM_DRAFTS + 1,
+            "layer_types": ["sliding_attention"],
+            "sliding_window": DRAFTER_WINDOW,
+        }),
+        None,
+    )?;
+    let builder = || -> anyhow::Result<_> {
+        let builder = MultimodalModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+        Ok(match cuda {
+            true => builder.with_device("cuda:0"),
+            false => builder.with_force_cpu(),
+        })
+    };
+    let plain = builder()?.build().await?;
+    let drafting = builder()?
+        .with_mtp_model(drafter.path().to_string_lossy(), Some(MINICPM_DRAFTS))
+        .build()
+        .await?;
+    let tol = if cuda { CUDA_TOL } else { CPU_TOL };
+    let counts = || -> anyhow::Result<(usize, usize)> {
+        let stats = drafting.speculative_stats()?.data;
+        Ok((
+            stats.iter().map(|stats| stats.draft_tokens_proposed).sum(),
+            stats.iter().map(|stats| stats.draft_tokens_accepted).sum(),
+        ))
+    };
+    for (i, chat) in golden.chats.iter().enumerate() {
+        let steps = MINICPM_DRAFTED_STEPS;
+        let (made_before, taken_before) = counts()?;
+        let (expected, _) = traces::greedy(&plain, request(&golden, chat), steps).await?;
+        let (drafted, _) = traces::greedy(&drafting, request(&golden, chat), steps).await?;
+        // an answer leaves before its last step is counted
+        for _ in 0..COUNT_POLLS {
+            if counts()?.0 > made_before {
+                break;
+            }
+            tokio::time::sleep(COUNT_POLL).await;
+        }
+        let (made, taken) = counts()?;
+        let (made, taken) = (made - made_before, taken - taken_before);
+        eprintln!("chat {i}: {taken} of {made} drafts taken");
+        anyhow::ensure!(
+            traces::close(&drafted, &expected, tol),
+            "chat {i}: {drafted:?} with drafts, {expected:?} without"
+        );
+        anyhow::ensure!(taken < made, "chat {i}: no draft was refused");
     }
     Ok(())
 }

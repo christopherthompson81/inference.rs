@@ -2,6 +2,7 @@
 //! authors' models and denoising loops. scripts/masked_diffusion_reference.py regenerates the fixtures.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use inference::{GgufModelBuilder, Model, ModelDType, TextModelBuilder};
 use inference_nn::masked_diffusion::MaskedDiffusionLm;
@@ -25,6 +26,7 @@ const CUDA_LOGIT_TOL: f32 = 1e-2;
 const VISIBLE: f32 = 0.05;
 // requests enough for some of one length to share a batch
 const COPIES: usize = 6;
+const LEFT_OUT: &str = "does not apply a request's";
 
 #[derive(serde::Deserialize)]
 struct Case {
@@ -315,6 +317,50 @@ async fn dream_denoises_as_the_reference() -> anyhow::Result<()> {
 #[tokio::test]
 async fn rnd1_denoises_as_the_reference() -> anyhow::Result<()> {
     check_family(Family::Rnd1).await
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The log names what a request asked for and the loop leaves out, and nothing it applies.
+#[tokio::test]
+async fn options_the_loop_leaves_out_are_logged() -> anyhow::Result<()> {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt().with_ansi(false);
+    let subscriber = subscriber.with_writer(move || writer.clone());
+    subscriber.try_init().map_err(anyhow::Error::from_boxed)?;
+    for gguf in [false, true] {
+        let model = match gguf {
+            true => load_gguf(Family::Llada, None).await?,
+            false => load(Family::Llada, &json!({}), None).await?,
+        };
+        let mut request = json!({
+            "model": "default", "prompt": [1, 2, 3], "max_tokens": 4, "temperature": 0.7, "top_p": 0.9, "seed": 7,
+            "logprobs": 1,
+        });
+        let logged = || String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        generate(&model, &request).await?;
+        anyhow::ensure!(!logged().contains(LEFT_OUT), "{}", logged());
+        request["presence_penalty"] = json!(0.5);
+        request["logit_bias"] = json!({"5": 2.0});
+        generate(&model, &request).await?;
+        let expected = format!("{LEFT_OUT} presence_penalty, logit_bias;");
+        anyhow::ensure!(logged().contains(&expected), "{}", logged());
+        log.0.lock().unwrap().clear();
+    }
+    Ok(())
 }
 
 /// The request's own temperature, filters and seed reach the loop.
