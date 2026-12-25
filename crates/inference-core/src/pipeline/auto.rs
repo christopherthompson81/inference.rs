@@ -25,6 +25,8 @@ use tracing::{debug, info, warn};
 
 const SORTFORMER_NAME: &str = "sortformer";
 const GGUF_EXTENSION: &str = "gguf";
+// the `model_type` of DeepSeek's own Janus repositories
+const JANUS_ORIGINAL: &str = "multi_modality";
 // a SpeechBrain repo's `config.json` names the inference class that reads it
 const SPEECHBRAIN_INTERFACE: &str = "speechbrain_interface";
 const SPEECHBRAIN_ENCODER_CLASSIFIER: &str = "EncoderClassifier";
@@ -738,6 +740,13 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         }
     })?;
     let cfg: AutoConfig = serde_json::from_str(config)?;
+    // the 1B names its class, the 7B only this
+    if cfg.model_type.as_deref() == Some(JANUS_ORIGINAL) {
+        anyhow::bail!(
+            "`{model_id}` holds Janus Pro in DeepSeek's original layout, which is not supported. Load the converted \
+             weights instead: `deepseek-community/Janus-Pro-7B` or `deepseek-community/Janus-Pro-1B`."
+        );
+    }
     if cfg.architectures.is_empty()
         && let Some(tp) = cfg
             .model_type
@@ -1101,6 +1110,31 @@ mod tests {
             detected,
             Detected::Normal(NormalLoaderType::Mamba2)
         ));
+    }
+
+    #[test]
+    fn janus_pro_in_its_original_layout_names_the_converted_weights() {
+        for config in [
+            r#"{"model_type":"multi_modality","language_config":{"model_type":"llama"}}"#,
+            r#"{"architectures":["MultiModalityCausalLM"],"model_type":"multi_modality"}"#,
+        ] {
+            let artifacts = ConfigArtifacts {
+                contents: Some(config.to_string()),
+                sentence_transformers_present: false,
+                repo_files: Vec::new(),
+                remote_access_issue: None,
+                weight_index: None,
+                added_tokens: None,
+            };
+            let Err(error) = detect("deepseek-ai/Janus-Pro-7B", &artifacts) else {
+                panic!("the original layout is taken for another model");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("deepseek-community/Janus-Pro-7B")
+            );
+        }
     }
 
     #[test]

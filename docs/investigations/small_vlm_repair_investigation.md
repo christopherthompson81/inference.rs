@@ -460,3 +460,16 @@ in f32 on the CPU for the top of the page.
 - bf16: the same text, off by at most 0.62; two answers name a box corner one unit away.
 
 **Implication**: checked. It is listed as an example of Qwen3.5.
+
+## Run 22 - 2026-12-24 18:40
+
+**Question**: can Janus-Pro-7B load from DeepSeek's own repository?
+
+**Command**: read its config, the 1B's, and the names in the `.bin` index.
+
+**Finding**: `.bin` files only. The 7B's config names no architecture, just `model_type: multi_modality`, and leaves the text
+model's sizes to defaults in DeepSeek's code. The tower has timm's names with q, k and v joined, the projector numbered
+`aligner.layers`, and there is no chat template.
+
+**Implication**: refused at detection, naming `deepseek-community/Janus-Pro-7B` and `-1B`, the same weights converted. With
+an explicit `--arch` the config still fails on its missing `text_config`.
