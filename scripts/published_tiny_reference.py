@@ -936,6 +936,17 @@ def dots3_weights(c):
     return tensors
 
 
+def dots3_mtp_weights(c):
+    """The draft layer: one that slides, with a dense MLP and token embeddings of its own."""
+    hidden, ff = c["hidden_size"], c["intermediate_size"]
+    p = f"model.layers.{c['num_hidden_layers']}"
+    norms = ["input_layernorm", "post_attention_layernorm", "enorm", "hnorm", "shared_head.norm"]
+    return dots3_attention(c, f"{p}.self_attn", True) | {f"{p}.{name}.weight": norm(hidden, BF16) for name in norms} | {
+        f"{p}.mlp.gate_proj.weight": rand(ff, hidden), f"{p}.mlp.up_proj.weight": rand(ff, hidden),
+        f"{p}.mlp.down_proj.weight": rand(hidden, ff), f"{p}.eh_proj.weight": rand(hidden, 2 * hidden),
+        "model.mtp.embed_tokens.weight": rand(VOCAB, hidden, std=1.0)}
+
+
 # the text model alone; transformers has dots3-note from 5.27 on, which looks for compiled kernels unless told not to
 def dots3_model(checkpoint):
     from transformers import Dots3NoteForCausalLM

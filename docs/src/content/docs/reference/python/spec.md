@@ -692,6 +692,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.COHERE2_VISION` | `'cohere2_vision'` |
 | `MultimodalLoaderType.STEP3P7` | `'step3p7'` |
 | `MultimodalLoaderType.STEP3VL` | `'step3vl'` |
+| `MultimodalLoaderType.DOTS3_NOTE_MM` | `'dots3_note_mm'` |
 | `MultimodalLoaderType.MIMO_V2_MM` | `'mimo_v2_mm'` |
 | `MultimodalLoaderType.HUNYUAN_VL` | `'hunyuan_vl'` |
 | `MultimodalLoaderType.MINIMAX_M3_VL` | `'minimax_m3_vl'` |

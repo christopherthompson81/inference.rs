@@ -165,7 +165,12 @@ pub(crate) fn model(
         model: MODEL,
         text: TEXT,
     };
-    Ok(OmniModel::new(names, cfg.tokens(), text, Box::new(towers)).with_counted_positions())
+    Ok(OmniModel::counted(
+        names,
+        cfg.tokens(),
+        text,
+        Box::new(towers),
+    ))
 }
 
 /// The log-mel of a clip and the tokens it becomes.

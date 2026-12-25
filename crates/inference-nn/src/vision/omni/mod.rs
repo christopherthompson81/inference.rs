@@ -9,7 +9,7 @@ use inference_tensor::{DType, Device, Result, Tensor};
 use crate::{
     amoe::AnyMoeBaseModelMixin,
     attention::AttentionMask,
-    decoder::{CausalLm, LayerMasks},
+    decoder::{AttentionBlock, CausalLm, Ffn, LayerAttention, LayerFfn, LayerMasks},
     device_map::DeviceMappedMask,
     kv_cache::EitherCache,
     layers::{CausalMasker, masker::CausalMaskConfig},
@@ -69,20 +69,40 @@ pub struct OmniNames {
     pub text: &'static str,
 }
 
-pub struct OmniModel {
+// a decoder's rotary tables at `(3, batch, tokens)` positions
+type PlaneTables<A, F> = fn(&CausalLm<A, F>, &Tensor, DType) -> Result<(Tensor, Tensor)>;
+
+pub struct OmniModel<A = AttentionBlock, F = Ffn> {
     names: OmniNames,
     tokens: OmniTokens,
-    text: CausalLm,
+    text: CausalLm<A, F>,
     towers: Box<dyn OmniTowers>,
     encoder_cache: Mutex<EncoderCacheManager>,
-    counted_positions: bool,
+    // None where the decoder counts
+    plane_tables: Option<PlaneTables<A, F>>,
 }
 
-impl OmniModel {
+impl<F: LayerFfn> OmniModel<AttentionBlock, F> {
+    /// A model that places its media on three planes of positions.
     pub fn new(
         names: OmniNames,
         tokens: OmniTokens,
-        text: CausalLm,
+        text: CausalLm<AttentionBlock, F>,
+        towers: Box<dyn OmniTowers>,
+    ) -> Self {
+        Self {
+            plane_tables: Some(CausalLm::<AttentionBlock, F>::mrope_tables),
+            ..Self::counted(names, tokens, text, towers)
+        }
+    }
+}
+
+impl<A: LayerAttention, F: LayerFfn> OmniModel<A, F> {
+    /// A model whose decoder counts every token of a prompt.
+    pub fn counted(
+        names: OmniNames,
+        tokens: OmniTokens,
+        text: CausalLm<A, F>,
         towers: Box<dyn OmniTowers>,
     ) -> Self {
         Self {
@@ -91,14 +111,8 @@ impl OmniModel {
             text,
             towers,
             encoder_cache: Mutex::new(EncoderCacheManager::new(ENCODER_CACHE_ITEMS)),
-            counted_positions: false,
+            plane_tables: None,
         }
-    }
-
-    /// The decoder counts every token of a prompt, rather than place its media on three planes of positions.
-    pub fn with_counted_positions(mut self) -> Self {
-        self.counted_positions = true;
-        self
     }
 
     // each item's outputs, from the cache where it has them, joined over the items
@@ -151,7 +165,7 @@ impl OmniModel {
     }
 }
 
-impl MultimodalModel for OmniModel {
+impl<A: LayerAttention, F: LayerFfn> MultimodalModel for OmniModel<A, F> {
     fn forward(
         &self,
         input_ids: &Tensor,
@@ -212,11 +226,9 @@ impl MultimodalModel for OmniModel {
             )?;
         }
 
-        if !self.counted_positions {
+        if let Some(tables) = self.plane_tables {
             let positions = self.positions(input_ids, positions, ctx)?;
-            let (cos, sin) = self
-                .text
-                .mrope_tables(&positions.to_dtype(DType::I64)?, embeds.dtype())?;
+            let (cos, sin) = tables(&self.text, &positions.to_dtype(DType::I64)?, embeds.dtype())?;
             ctx.set_rope_tables(cos, sin);
         }
         if added.is_empty() {
@@ -280,7 +292,7 @@ impl MultimodalModel for OmniModel {
     }
 }
 
-impl IsqModel for OmniModel {
+impl<A: LayerAttention, F: LayerFfn> IsqModel for OmniModel<A, F> {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let text = UnVarBuilder::new().pp(self.names.text);
         let mut tensors = self.text.residual_tensors_m(text);
@@ -289,6 +301,8 @@ impl IsqModel for OmniModel {
     }
 }
 
-impl AnyMoeBaseModelMixin for OmniModel {}
-crate::delegate_speculative_target!(OmniModel, text: CausalLm);
-impl crate::model::BlockDiffusionMixin for OmniModel {}
+impl<A: LayerAttention, F: LayerFfn> AnyMoeBaseModelMixin for OmniModel<A, F> {}
+crate::delegate_speculative_target!(
+    @generic [A: LayerAttention, F: LayerFfn] OmniModel<A, F>, text: CausalLm<A, F>
+);
+impl<A: LayerAttention, F: LayerFfn> crate::model::BlockDiffusionMixin for OmniModel<A, F> {}

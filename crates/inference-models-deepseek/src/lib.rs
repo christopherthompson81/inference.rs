@@ -55,6 +55,7 @@ inference_nn::json_config!(
     deepseek_ocr::config::Config,
     deepseek_v4::DeepseekV4Config,
     dots3_note::Dots3NoteConfig,
+    dots3_note::multimodal::Dots3NoteMediaConfig,
     glm4::Config,
     glm4_moe::Glm4MoeConfig,
     glm4_moe_lite::Glm4MoeLiteConfig,

@@ -784,6 +784,12 @@ macro_rules! multimodal_loader_table {
                 loader: Step3VlLoader,
                 feature: "models-other",
             },
+            Dots3NoteMm {
+                cli: "dots3_note_mm",
+                hf: "Dots3NoteForCausalLM" | "Dots3NoteForConditionalGeneration",
+                loader: Dots3NoteMmLoader,
+                feature: "models-deepseek",
+            },
             MimoV2Mm {
                 cli: "mimo_v2_mm",
                 hf: "MiMoV2ForCausalLM",
@@ -853,6 +859,7 @@ impl MultimodalLoaderType {
                 | Self::Cohere2Vision
                 | Self::Step3p7
                 | Self::MimoV2Mm
+                | Self::Dots3NoteMm
                 | Self::MuseSpark
         )
     }

@@ -1086,6 +1086,11 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("stepfun-ai/Step-3.7-Flash")],
             },
+            Self::Dots3NoteMm => ArchMetadata {
+                families: &["dots3-note"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("dots-studio/dots3-note-prev")],
+            },
             Self::MimoV2Mm => ArchMetadata {
                 families: &["MiMo-V2.5", "MiMo-V2.6"],
                 modalities: &[Text, Vision, Audio, Video],

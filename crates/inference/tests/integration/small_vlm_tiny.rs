@@ -70,6 +70,8 @@ const VISIBLE: f32 = 5.0 * CUDA_TOL;
 const PIXEL_TOL: f32 = 2e-4;
 // a reload computes as the load that wrote it, so only rounding parts them
 const UQFF_TOL: f32 = 1e-3;
+// a block of the paged cache, so that images straddle the chunks
+const SHORT_CHUNK: usize = 32;
 
 #[derive(serde::Deserialize)]
 struct Turn {
@@ -289,6 +291,17 @@ async fn load(
     cuda: bool,
     paged: bool,
 ) -> anyhow::Result<Model> {
+    load_chunked(fixture, dir, gguf, cuda, paged, None).await
+}
+
+async fn load_chunked(
+    fixture: &Path,
+    dir: &Path,
+    gguf: bool,
+    cuda: bool,
+    paged: bool,
+    chunk: Option<usize>,
+) -> anyhow::Result<Model> {
     macro_rules! place {
         ($builder:expr) => {{
             let mut builder = $builder.with_dtype(ModelDType::F32);
@@ -298,6 +311,9 @@ async fn load(
             };
             if paged {
                 builder = builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+            }
+            if let Some(tokens) = chunk {
+                builder = builder.with_max_prefill_chunk_tokens(tokens);
             }
             Ok(builder.build().await?)
         }};
@@ -464,6 +480,33 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
         traces::close(&written, &read, UQFF_TOL),
         "the UQFF reload moved: {read:?} vs {written:?}"
     );
+    Ok(())
+}
+
+/// The same answers from prompts that go in a few tokens at a time.
+async fn chunked_chats_as_published(fixture: &Path) -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let golden = golden(fixture)?;
+    let checkpoint = copied(fixture, false)?;
+    let has_cuda = cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok();
+    for cuda in [false, true].into_iter().filter(|cuda| !cuda || has_cuda) {
+        let tol = if cuda { CUDA_TOL } else { CPU_TOL };
+        // longest first, or the prefix cache would serve what the chunks should read
+        let model = load_chunked(
+            &fixture,
+            checkpoint.path(),
+            false,
+            cuda,
+            true,
+            Some(SHORT_CHUNK),
+        )
+        .await?;
+        for (i, chat) in golden.chats.iter().enumerate().rev() {
+            let (worst, _) = difference(&model, &golden, chat).await?;
+            eprintln!("cuda={cuda} chat {i} in chunks: {worst}");
+            anyhow::ensure!(worst < tol, "cuda={cuda} chat {i} in chunks: {worst}");
+        }
+    }
     Ok(())
 }
 
@@ -647,6 +690,36 @@ async fn qwen3_omni_answers_as_transformers() -> anyhow::Result<()> {
 #[tokio::test]
 async fn mimo_v2_mm_answers_as_published() -> anyhow::Result<()> {
     chats_as_published(&Path::new(FIXTURES).join("mimo_v2_mm")).await
+}
+
+#[tokio::test]
+async fn dots3_note_answers_as_transformers() -> anyhow::Result<()> {
+    chats_as_published(&Path::new(FIXTURES).join("dots3_note")).await
+}
+
+#[tokio::test]
+async fn dots3_note_reads_prompts_in_chunks() -> anyhow::Result<()> {
+    chunked_chats_as_published(&Path::new(FIXTURES).join("dots3_note")).await
+}
+
+#[tokio::test]
+async fn dots3_note_refuses_videos_and_answers_on() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURES).join("dots3_note");
+    let golden = golden(&fixture)?;
+    let checkpoint = copied(&fixture, false)?;
+    let model = load(&fixture, checkpoint.path(), false, false, false).await?;
+    let video = VideoInput::from_frames(vec![picture(golden.images[0])], VIDEO_FPS, None);
+    let media = MessageMedia {
+        videos: vec![video],
+        ..Default::default()
+    };
+    let messages =
+        MultimodalMessages::new().add_multimodal_message(TextMessageRole::User, "What?", media);
+    let refusal = model.send_chat_request(messages).await.unwrap_err();
+    let refusal = refusal.to_string();
+    anyhow::ensure!(refusal.contains("takes no videos"), "{refusal}");
+    difference(&model, &golden, &golden.chats[1]).await?;
+    Ok(())
 }
 
 #[tokio::test]

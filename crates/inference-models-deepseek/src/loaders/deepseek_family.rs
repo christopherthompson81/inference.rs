@@ -435,7 +435,8 @@ impl TextLayerShape for FamilyLoaderSpec {
     fn attention_projections(&self) -> &'static str {
         match self.attention {
             AttentionSizing::Mla { .. } => {
-                "q_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|k_b_proj|v_b_proj|o_proj"
+                "q_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|k_b_proj|v_b_proj|o_proj|g_proj|\
+                 indexer\\.wq_b|indexer\\.wk|indexer\\.weights_proj"
             }
             AttentionSizing::Gqa { .. } => "q_proj|k_proj|v_proj|o_proj",
         }
@@ -447,6 +448,10 @@ impl TextLayerShape for FamilyLoaderSpec {
 
     fn model_config(&self, _num_layers: usize, _max_seq_len: usize) -> ModelConfigMetadata {
         self.metadata()
+    }
+
+    fn paged_config(&self, _num_layers: usize, _max_seq_len: usize) -> Box<dyn ModelConfigLike> {
+        self.model_config()
     }
 }
 

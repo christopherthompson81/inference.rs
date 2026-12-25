@@ -254,3 +254,26 @@ and passed alone after it; nothing it builds on changed here, and what disturbed
 
 Left of dots3-note: its vision tower (42 blocks with routed experts), its audio encoder and its draft layer. Images need its
 loader moved to the multimodal table.
+
+## Run 17 - 2026-12-24 18:59
+
+Command: `scripts/dots3_note_tiny_reference.py --llama`, which writes a tiny checkpoint of the published layout, both
+towers and the draft layer included, and Transformers 5.27.1's answers; `small_vlm_tiny::dots3_note` on the CPU and CUDA.
+
+Question: does dots3-note see as published?
+
+Finding: the first fixture was off by 4 in a chat without images. Its tokenizer had one name twice, so Transformers
+numbered the special tokens otherwise; the model was right. Then the CPU is within 2.4e-5 of the log-probabilities and CUDA
+within 0.029, from safetensors and from llama.cpp's pair, alone, batched, and with the prompt in chunks of 32 tokens. The
+text loader could not read a GGUF that holds the draft layer: its head counts have an entry more than its layers.
+
+| Taken out | Result |
+| --- | --- |
+| a patch's second expert | off by 0.69 |
+| the norms of queries and keys | off by 0.94 |
+| the image limits nested in the processor config | nothing failed at first, as the fixture had the default ones; now 193 prompt tokens for 174 |
+
+Then `dots3_note_published::vision_tower`: the published tower (13.7 GB) in f32 on the CPU over a photo of 600x476, 357
+tokens. Off by 4.4e-6 of the largest value, in 55 s.
+
+Implication: the vision tower is done. A prompt takes no videos: they are refused.

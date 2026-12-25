@@ -202,6 +202,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Cohere2VisionForConditionalGeneration` | Command A Vision | <details><summary><code>CohereLabs/command-a-vision-07-2025</code></summary><code>inference run -m CohereLabs/command-a-vision-07-2025</code></details> |
 | `Step3p7ForConditionalGeneration` | Step-3.7-Flash | <details><summary><code>stepfun-ai/Step-3.7-Flash</code></summary><code>inference run -m stepfun-ai/Step-3.7-Flash</code></details> |
 | `StepVLForConditionalGeneration` | Step3-VL | <details><summary><code>stepfun-ai/Step3-VL-10B</code></summary><code>inference run -m stepfun-ai/Step3-VL-10B</code></details> |
+| `Dots3NoteForCausalLM` | dots3-note | <details><summary><code>dots-studio/dots3-note-prev</code></summary><code>inference run -m dots-studio/dots3-note-prev</code></details> |
 | `MiMoV2ForCausalLM` | MiMo-V2.5, MiMo-V2.6 | <details><summary><code>XiaomiMiMo/MiMo-V2.5</code>, <code>XiaomiMiMo/MiMo-V2.6-Flash-RL</code></summary><code>inference run -m XiaomiMiMo/MiMo-V2.5</code><br><code>inference run -m XiaomiMiMo/MiMo-V2.6-Flash-RL</code></details> |
 | `HunYuanVLForConditionalGeneration` | HunyuanVL, HunyuanOCR | <details><summary><code>tencent/HunyuanOCR</code></summary><code>inference run -m tencent/HunyuanOCR</code></details> |
 | `MiniMaxM3SparseForConditionalGeneration` | MiniMax-M3 | <details><summary><code>MiniMaxAI/MiniMax-M3</code></summary><code>inference run -m MiniMaxAI/MiniMax-M3</code></details> |

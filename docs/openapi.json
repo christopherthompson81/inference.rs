@@ -11562,6 +11562,7 @@
           "cohere2_vision",
           "step3p7",
           "step3vl",
+          "dots3_note_mm",
           "mimo_v2_mm",
           "hunyuan_vl",
           "minimax_m3_vl"

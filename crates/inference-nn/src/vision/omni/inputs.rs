@@ -59,6 +59,8 @@ pub enum Interleave {
 /// How a prompt writes a video out.
 #[derive(Clone, Copy, Debug)]
 pub enum VideoPrompt {
+    /// The model takes none.
+    Unsupported,
     /// As one run, the tokens of its sound among it.
     Run(Interleave),
     /// Each grid between its own vision tokens, the time it shows before it and its stretch of the sound behind.
@@ -408,7 +410,7 @@ impl OmniSpec {
                     (VideoPrompt::Run(interleave), Some((sound, ends))) => {
                         self.video_with_sound(&mut layout, *interleave, ends, &video.seen, sound);
                     }
-                    (VideoPrompt::Run(_), _) => {
+                    (VideoPrompt::Run(_) | VideoPrompt::Unsupported, _) => {
                         let positions = self.visual_positions(&video.seen, layout.next);
                         layout.run(id, &positions);
                     }
@@ -563,6 +565,11 @@ impl OmniSpec {
         config: &PreProcessorConfig,
         tokenizer: Option<&Tokenizer>,
     ) -> anyhow::Result<OmniVideo> {
+        if matches!(self.video, VideoPrompt::Unsupported) {
+            return Err(
+                InputsProcessorValidationError(format!("{} takes no videos", self.model)).into(),
+            );
+        }
         let hash = video_hash(video);
         let (seen, times) = match &self.pixels {
             OmniPixels::Own(reader) => {

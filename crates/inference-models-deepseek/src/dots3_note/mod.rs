@@ -2,6 +2,7 @@
 //! their keys with a sparse-attention indexer, the others slide.
 
 mod config;
+pub mod multimodal;
 
 pub use config::Dots3NoteConfig;
 
