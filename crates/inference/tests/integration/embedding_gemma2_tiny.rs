@@ -208,6 +208,65 @@ async fn items_embed_as_the_reference() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn a_processor_configs_image_budget_goes_before_the_models() -> anyhow::Result<()> {
+    const BUDGET: usize = 70;
+    let fixture = Path::new(FIXTURE);
+    let mut cases = golden(fixture)?;
+    cases.retain(|case| matches!(case.parts[..], [Part::Image(_)]));
+    let settings = |tokens: usize| {
+        json!({"image_processor": {"max_soft_tokens": tokens}, "video_processor": {"max_soft_tokens": 140}})
+            .to_string()
+    };
+
+    let asked = checkpoint(&json!({}))?;
+    std::fs::write(asked.path().join("processor_config.json"), settings(BUDGET))?;
+    // the published repository has one too, of audio settings alone
+    let audio = json!({"feature_size": 128, "hop_length": 160}).to_string();
+    std::fs::write(asked.path().join("preprocessor_config.json"), audio)?;
+    let own = checkpoint(&json!({}))?;
+    let path = own.path().join("config.json");
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    config["vision_config"]["default_output_length"] = json!(BUDGET);
+    std::fs::write(path, config.to_string())?;
+
+    let uqff = tempfile::tempdir()?;
+    let written = builder(asked.path(), None)
+        .with_isq(IsqType::Q8_0)
+        .write_uqff(uqff.path().join("model.uqff"))
+        .build()
+        .await?;
+    drop(written);
+    assert_eq!(
+        std::fs::read_to_string(uqff.path().join("processor_config.json"))?,
+        settings(BUDGET)
+    );
+
+    let asked_model = builder(asked.path(), None).build().await?;
+    let own_model = builder(own.path(), None).build().await?;
+    for case in &cases {
+        let ours = asked_model.embed_parts(case.load(fixture)?).await?;
+        assert_eq!(ours, own_model.embed_parts(case.load(fixture)?).await?);
+        let off = max_abs_diff(&ours, &case.embedding);
+        anyhow::ensure!(
+            off > TOL,
+            "{} tokens: only {off} from the config's budget",
+            case.tokens
+        );
+    }
+
+    std::fs::write(asked.path().join("processor_config.json"), settings(300))?;
+    let refused = builder(asked.path(), None).build().await;
+    let error = format!(
+        "{:#}",
+        refused
+            .err()
+            .expect("a budget the published processor refuses")
+    );
+    anyhow::ensure!(error.contains("got 300"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_request_mixes_texts_and_items_of_parts() -> anyhow::Result<()> {
     let fixture = Path::new(FIXTURE);
     let cases = golden(fixture)?;

@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use anyhow::Context;
 use image::{DynamicImage, Rgb, RgbImage};
 use inference::{
     AudioInput, GgufModelBuilder, MessageMedia, Model, ModelDType, MultimodalLoaderType,
@@ -45,6 +46,9 @@ use inference_nn::media_inputs::{
     preprocessor_config::PreProcessorConfig,
     video::VideoInput,
 };
+use inference_tensor::{DType, Device, Tensor};
+use rand::{SeedableRng, rngs::StdRng};
+use rand_distr::{Distribution, Normal};
 
 #[path = "../support/tiny_drafter.rs"]
 mod tiny_drafter;
@@ -57,6 +61,8 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/smal
 const GOLDEN: &str = "golden.json";
 const MINICPM_DRAFTS: usize = 3;
 const MINICPM_DRAFTED_STEPS: usize = 24;
+const MTP_SEED: u64 = 0x6d74_7031;
+const MTP_STD: f32 = 0.02;
 // a verify step's rows round apart from plain decoding's in half precision
 const HALF_DRAFTED_TOL: f32 = 1.5e-1;
 const DRAFTER_WINDOW: usize = 32;
@@ -428,7 +434,7 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
     }
 
     let golden = &golden;
-    let has_cuda = cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok();
+    let has_cuda = cfg!(feature = "cuda") && Device::new_cuda(0).is_ok();
     let has_gguf = fixture.join(GGUF).exists();
     let blockwise_fp8 =
         std::fs::read_to_string(fixture.join("config.json"))?.contains("weight_block_size");
@@ -499,7 +505,7 @@ async fn chunked_chats_as_published(fixture: &Path) -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let golden = golden(fixture)?;
     let checkpoint = copied(fixture, false)?;
-    let has_cuda = cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok();
+    let has_cuda = cfg!(feature = "cuda") && Device::new_cuda(0).is_ok();
     for cuda in [false, true].into_iter().filter(|cuda| !cuda || has_cuda) {
         let tol = if cuda { CUDA_TOL } else { CPU_TOL };
         // longest first, or the prefix cache would serve what the chunks should read
@@ -759,7 +765,7 @@ async fn dots3_note_refuses_a_clip_past_the_sliding_pool() -> anyhow::Result<()>
         .with_max_num_seqs(2);
     // a CUDA build pages on the GPU only
     let (model, tol) = match cfg!(feature = "cuda") {
-        true if inference_tensor::Device::new_cuda(0).is_err() => return Ok(()),
+        true if Device::new_cuda(0).is_err() => return Ok(()),
         true => (builder.with_device("cuda:0").build().await?, CUDA_TOL),
         false => (builder.with_force_cpu().build().await?, CPU_TOL),
     };
@@ -798,7 +804,7 @@ async fn dots3_note_refuses_a_clip_past_the_sliding_pool() -> anyhow::Result<()>
 /// Drafts of the untrained draft layer are mostly refused, over images and clips too, and leave the answers alone.
 #[tokio::test]
 async fn dots3_note_drafts_change_no_answer() -> anyhow::Result<()> {
-    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
         return Ok(());
     }
     let fixture = Path::new(FIXTURES).join("dots3_note");
@@ -849,7 +855,7 @@ async fn dots3_note_drafts_change_no_answer() -> anyhow::Result<()> {
 async fn minicpmv_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let cuda = cfg!(feature = "cuda");
-    if cuda && inference_tensor::Device::new_cuda(0).is_err() {
+    if cuda && Device::new_cuda(0).is_err() {
         return Ok(());
     }
     let fixture = Path::new(FIXTURES).join("minicpmv4_7");
@@ -910,6 +916,131 @@ async fn minicpmv_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Adds an MTP head to the checkpoint in `dir`: one that knows what follows each token of the answers.
+fn add_mtp_head(dir: &Path, text: &serde_json::Value, chats: &[Chat]) -> anyhow::Result<()> {
+    let size = |key: &str| text[key].as_u64().unwrap() as usize;
+    let (hidden, mlp) = (size("hidden_size"), size("intermediate_size"));
+    let head = size("head_dim");
+    let (queries, keys) = (
+        size("num_attention_heads") * head,
+        size("num_key_value_heads") * head,
+    );
+    let mut rng = StdRng::seed_from_u64(MTP_SEED);
+    let normal = Normal::new(0.0, MTP_STD)?;
+    let mut drawn = |rows: usize, columns: usize| {
+        let values: Vec<f32> = (0..rows * columns)
+            .map(|_| normal.sample(&mut rng))
+            .collect();
+        Tensor::from_vec(values, (rows, columns), &Device::Cpu)
+    };
+    let ones = |len: usize| Tensor::ones(len, DType::F32, &Device::Cpu);
+    let path = dir.join("model.safetensors");
+    let mut tensors = inference_tensor::safetensors::load(&path, &Device::Cpu)?;
+    let embeddings = &tensors["model.language_model.embed_tokens.weight"];
+    let head_rows = tensors.get("lm_head.weight").unwrap_or(embeddings);
+    let mut learned = Tensor::zeros((hidden, hidden), DType::F32, &Device::Cpu)?;
+    let answers = chats.iter().flat_map(|chat| chat.tokens.windows(2));
+    for (token, next) in answers
+        .map(|pair| (pair[0], pair[1]))
+        .collect::<BTreeMap<_, _>>()
+    {
+        let from = embeddings.get(token as usize)?.to_dtype(DType::F32)?;
+        let to = head_rows.get(next as usize)?.to_dtype(DType::F32)?;
+        let norm = from.sqr()?.sum_all()?.to_scalar::<f32>()?;
+        let pair = to.unsqueeze(1)?.matmul(&from.unsqueeze(0)?)?;
+        learned = (learned + pair / f64::from(norm))?;
+    }
+    // the token's embedding, then the hidden state
+    let fc = Tensor::cat(&[learned, drawn(hidden, hidden)?], 1)?;
+    let layer = "mtp.layers.0";
+    for (name, tensor) in [
+        ("mtp.fc.weight".to_string(), fc),
+        (
+            "mtp.pre_fc_norm_embedding.weight".to_string(),
+            ones(hidden)?,
+        ),
+        ("mtp.pre_fc_norm_hidden.weight".to_string(), ones(hidden)?),
+        ("mtp.norm.weight".to_string(), ones(hidden)?),
+        (format!("{layer}.input_layernorm.weight"), ones(hidden)?),
+        (
+            format!("{layer}.post_attention_layernorm.weight"),
+            ones(hidden)?,
+        ),
+        (format!("{layer}.self_attn.q_norm.weight"), ones(head)?),
+        (format!("{layer}.self_attn.k_norm.weight"), ones(head)?),
+        // the output gate's share too
+        (
+            format!("{layer}.self_attn.q_proj.weight"),
+            drawn(2 * queries, hidden)?,
+        ),
+        (
+            format!("{layer}.self_attn.k_proj.weight"),
+            drawn(keys, hidden)?,
+        ),
+        (
+            format!("{layer}.self_attn.v_proj.weight"),
+            drawn(keys, hidden)?,
+        ),
+        (
+            format!("{layer}.self_attn.o_proj.weight"),
+            drawn(hidden, queries)?,
+        ),
+        (format!("{layer}.mlp.gate_proj.weight"), drawn(mlp, hidden)?),
+        (format!("{layer}.mlp.up_proj.weight"), drawn(mlp, hidden)?),
+        (format!("{layer}.mlp.down_proj.weight"), drawn(hidden, mlp)?),
+    ] {
+        tensors.insert(name, tensor);
+    }
+    inference_tensor::safetensors::save(&tensors, path)?;
+    Ok(())
+}
+
+/// An MTP head beside MiniCPM-V's weights, as in checkpoints with Qwen3.5's own put back, changes no answer.
+#[tokio::test]
+async fn minicpmv_answers_the_same_with_its_mtp_head() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let cuda = cfg!(feature = "cuda");
+    if cuda && Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let tol = if cuda { CUDA_TOL } else { CPU_TOL };
+    for name in ["minicpmv4_6", "minicpmv4_7"] {
+        let fixture = Path::new(FIXTURES).join(name);
+        let golden = golden(&fixture)?;
+        anyhow::ensure!(
+            [true, false].iter().all(|&seen| {
+                let sees = |chat: &Chat| chat.turns.iter().any(|turn| !turn.images.is_empty());
+                golden.chats.iter().any(|chat| sees(chat) == seen)
+            }),
+            "{name}: the chats are all with images or all without"
+        );
+        let checkpoint = copied(&fixture, false)?;
+        let config = serde_json::from_str::<serde_json::Value>(&config(name)?)?;
+        add_mtp_head(checkpoint.path(), &config["text_config"], &golden.chats)?;
+        let builder = || -> anyhow::Result<_> {
+            let builder = MultimodalModelBuilder::new(checkpoint.path().to_string_lossy())
+                .with_dtype(ModelDType::F32)
+                .with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+            Ok(match cuda {
+                true => builder.with_device("cuda:0"),
+                false => builder.with_force_cpu(),
+            })
+        };
+        let plain = builder()?.build().await?;
+        let drafting = builder()?
+            .with_builtin_mtp(Some(MINICPM_DRAFTS))
+            .build()
+            .await?;
+        refused_drafts_change_nothing(&golden, &plain, &drafting, tol)
+            .await
+            .context(name)?;
+        let stats = drafting.speculative_stats()?.data;
+        let taken: usize = stats.iter().map(|stats| stats.draft_tokens_accepted).sum();
+        anyhow::ensure!(taken > 0, "{name}: no draft was taken");
+    }
+    Ok(())
+}
+
 async fn refused_drafts_change_nothing(
     golden: &Golden,
     plain: &Model,
@@ -953,7 +1084,7 @@ async fn refused_drafts_change_nothing(
 async fn ling3_vl_drafts_after_images() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let cuda = cfg!(feature = "cuda");
-    if cuda && inference_tensor::Device::new_cuda(0).is_err() {
+    if cuda && Device::new_cuda(0).is_err() {
         return Ok(());
     }
     let fixture = Path::new(FIXTURES).join("ling3_vl");

@@ -1051,3 +1051,20 @@ not honored.
 
 Dead end: the test's reply `no` starts with a character the schema refuses, and the masked draw then fell on the opening marker by
 the random weights. It is `"no` now, whose first character fits.
+
+## Run 87 - 2026-12-25 05:21
+
+Question: why does a Gemma 3n slice keep its per-layer embedding dense under ISQ (Run 81), and must it?
+
+Command: reading `load_per_layer_token_embedding`; then `a_slice_quantizes_the_rows_it_keeps` and
+`a_slices_per_layer_embedding_is_quantized`, with and without the change.
+
+Finding: only because the slice had a load path of its own, which cut the columns out of a dense tensor and never asked for ISQ.
+Rows quantized whole cannot be cut in general, as a layer's columns need not end on a block, but dense ones can be cut first.
+
+Change: the kept columns are cut in host memory and then take the path of the whole table. A UQFF written from a slice holds the
+narrow table quantized and loads it so; one written before, with the table plain, still loads. The loader's estimate follows. By
+size, E2B out of E4B goes from 4.0 GB in BF16 to 1.6 GB with Q4K (which makes this table Q6_K) or 2.1 GB with Q8_0.
+
+Left: a slice of a GGUF or of a whole model's UQFF is still made dense and counted so, unless ISQ is asked for on top.
+Nothing was measured on published weights.

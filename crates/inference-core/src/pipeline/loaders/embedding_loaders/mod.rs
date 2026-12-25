@@ -12,6 +12,7 @@ use crate::{
     pipeline::isq::IsqModelLoader,
 };
 use anyhow::Result;
+use inference_nn::media_inputs::preprocessor_config::PreProcessorConfig;
 use inference_quant::log::once_log_debug;
 use inference_tensor::DType;
 
@@ -473,9 +474,10 @@ impl EmbeddingModelLoader for AutoEmbeddingLoader {
     fn media_processor(
         &self,
         config: &str,
+        preprocessor: &dyn Fn() -> Result<PreProcessorConfig>,
     ) -> Result<Option<std::sync::Arc<dyn inference_nn::embedding::media::EmbeddingMediaProcessor>>>
     {
-        Self::get_loader(config)?.media_processor(config)
+        Self::get_loader(config)?.media_processor(config, preprocessor)
     }
 }
 

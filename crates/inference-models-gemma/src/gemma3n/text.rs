@@ -25,8 +25,8 @@ use crate::{
     attention::{AttentionMask, SdpaParams},
     device_map::{DeviceMappedMask, DeviceMapper},
     layers::{
-        self, Activation, CausalMasker, Gemma3RotaryEmbedding, RmsNorm, RotaryEmbedding,
-        ScaledEmbedding, Sdpa, dense_embedding, embedding, embedding_with_legacy_tied_uqff,
+        self, Activation, CausalMasker, Gemma3RotaryEmbedding, RmsNorm, RotaryEmbedding, Sdpa,
+        embedding, embedding_with_legacy_tied_uqff,
     },
     matformer::MatformerSliceConfig,
     paged_attention::{
@@ -1154,88 +1154,39 @@ pub fn handle_matformer_slicing(
     }
 }
 
-enum PerLayerTokenEmbedding {
-    Method(Arc<dyn QuantMethod>),
-    Dense(ScaledEmbedding),
-}
-
-impl PerLayerTokenEmbedding {
-    fn forward(&self, input_ids: &Tensor, dtype: DType, scale: f64) -> Result<Tensor> {
-        match self {
-            Self::Method(embedding) => embedding.embedding_forward(input_ids, dtype)? * scale,
-            Self::Dense(embedding) => embedding.forward(input_ids),
-        }
-    }
-
-    fn dequantize_w(&self) -> Result<Tensor> {
-        match self {
-            Self::Method(embedding) => embedding.dequantize_w(),
-            Self::Dense(embedding) => Ok(embedding.embedding.clone()),
-        }
-    }
-}
-
+/// The per-layer embedding, with a slice's layers alone, and whether a UQFF keeps it among its plain tensors.
 fn load_per_layer_token_embedding(
     vocab_size: usize,
     hidden_size_per_layer: usize,
     orig_num_hidden_layers: usize,
     kept_layers_indices: Option<&Tensor>,
-    scale: f64,
     vb: ShardedVarBuilder,
     quantization_config: &Option<inference_quant::QuantizedConfig>,
-) -> Result<(PerLayerTokenEmbedding, bool)> {
-    if let Some(kept_layers_indices) = kept_layers_indices {
-        // what a UQFF of the slice keeps: only the slice's layers
-        let sliced = hidden_size_per_layer * kept_layers_indices.elem_count();
-        if vb.tensor_shape("weight") == Some(&[vocab_size, sliced]) {
-            let embedding = dense_embedding(vocab_size, sliced, vb, quantization_config)?;
-            let embedding = ScaledEmbedding::new(scale, embedding);
-            return Ok((PerLayerTokenEmbedding::Dense(embedding), true));
-        }
-        let mut embedding = ScaledEmbedding::new(
-            scale,
-            dense_embedding(
-                vocab_size,
-                hidden_size_per_layer * orig_num_hidden_layers,
-                vb,
-                quantization_config,
-            )?,
-        );
-        let weight = embedding.embedding.clone();
-        let weight = weight.reshape((
-            weight.dim(0)?,
-            orig_num_hidden_layers,
-            weight.dim(1)? / orig_num_hidden_layers,
-        ))?;
-        embedding.embedding = weight
-            .index_select(&kept_layers_indices.to_device(weight.device())?, 1)?
-            .reshape((weight.dim(0)?, ()))?
-            .contiguous()?;
-        return Ok((PerLayerTokenEmbedding::Dense(embedding), true));
-    }
-
+) -> Result<(Arc<dyn QuantMethod>, bool)> {
     let weight_name = format!("{}.weight", vb.prefix());
     let source_has_weight = vb
         .weight_source()
         .is_some_and(|source| source.contains(&weight_name));
     let tracked = inference_quant::should_apply_immediate_isq(&vb);
-    let embedding = embedding(
-        vocab_size,
-        hidden_size_per_layer * orig_num_hidden_layers,
-        vb,
-        quantization_config,
-    )?;
-    Ok((
-        PerLayerTokenEmbedding::Method(embedding),
-        !source_has_weight && !tracked,
-    ))
+    let columns = hidden_size_per_layer * orig_num_hidden_layers;
+    let embedding = match kept_layers_indices {
+        Some(kept) => ReplicatedLayer::new_matformer_columns(
+            vocab_size,
+            columns,
+            kept,
+            orig_num_hidden_layers,
+            vb,
+        )?,
+        None => embedding(vocab_size, columns, vb, quantization_config)?,
+    };
+    Ok((embedding, !source_has_weight && !tracked))
 }
 
 pub struct TextModel {
     embed_tokens: Arc<dyn QuantMethod>,
     embed_tokens_scale: f64,
     dtype: DType,
-    embed_tokens_per_layer: PerLayerTokenEmbedding,
+    embed_tokens_per_layer: Arc<dyn QuantMethod>,
     embed_tokens_per_layer_scale: f64,
     embed_tokens_per_layer_in_residual: bool,
     layers: Vec<DecoderLayer>,
@@ -1371,7 +1322,6 @@ impl TextModel {
                 cfg.hidden_size_per_layer_input,
                 orig_num_hidden_layers,
                 kept_layers_indices.as_ref(),
-                per_layer_embed_scale,
                 embed_tokens_per_layer_vb,
                 &cfg.quantization_config,
             )?;
@@ -1627,20 +1577,15 @@ impl TextModel {
         // Only cast to CPU if not using Metal
         let per_layer_embeds = if input_ids_device.is_metal() {
             // On Metal, use input_ids directly
-            self.embed_tokens_per_layer.forward(
-                input_ids,
-                self.dtype,
-                self.embed_tokens_per_layer_scale,
-            )?
+            self.embed_tokens_per_layer
+                .embedding_forward(input_ids, self.dtype)?
         } else {
             // On non-Metal devices, cast input to CPU for embedding computation
             let input_ids_cpu = input_ids.to_device(&Device::Cpu)?;
-            self.embed_tokens_per_layer.forward(
-                &input_ids_cpu,
-                self.dtype,
-                self.embed_tokens_per_layer_scale,
-            )?
+            self.embed_tokens_per_layer
+                .embedding_forward(&input_ids_cpu, self.dtype)?
         };
+        let per_layer_embeds = (per_layer_embeds * self.embed_tokens_per_layer_scale)?;
 
         let original_dtype = per_layer_embeds.dtype();
         // Move result back to original device after computation (if needed)
@@ -1957,7 +1902,7 @@ impl IsqModel for TextModel {
             let weight = self
                 .embed_tokens_per_layer
                 .dequantize_w()
-                .expect("dense Gemma3n PLE embedding missing");
+                .expect("plain per-layer embedding");
             uvb.pp("embed_tokens_per_layer")
                 .add_tensor("weight", weight);
         }
@@ -2092,9 +2037,9 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::{
-        KvCacheTopology, PagedAttentionInputMetadata, PerLayerTokenEmbedding,
-        PrefillQuerySelection, is_paged_decode_forward, kv_shared_layer_index_for_layout,
-        load_per_layer_token_embedding, sliding_decode_kv_window,
+        KvCacheTopology, PagedAttentionInputMetadata, PrefillQuerySelection,
+        is_paged_decode_forward, kv_shared_layer_index_for_layout, load_per_layer_token_embedding,
+        sliding_decode_kv_window,
     };
 
     #[derive(Debug)]
@@ -2193,26 +2138,21 @@ mod tests {
         let vb = source
             .sharded_var_builder(Device::Cpu)
             .pp("model.language_model.embed_tokens_per_layer");
-        let (embedding, in_residual) =
-            load_per_layer_token_embedding(3, 16, 2, None, 2.0, vb, &None)?;
+        let (embedding, in_residual) = load_per_layer_token_embedding(3, 16, 2, None, vb, &None)?;
 
-        let PerLayerTokenEmbedding::Method(method) = &embedding else {
-            panic!("default Gemma3n PLE embedding was materialized dense");
-        };
         assert!(!in_residual);
-        assert_eq!(method.name(), "gguf");
-        let packed = method
+        assert_eq!(embedding.name(), "gguf");
+        let packed = embedding
             .get_qtensor()
             .expect("GGUF PLE embedding lost its packed QTensor");
         assert_eq!(packed.dtype(), GgmlDType::Q4_0);
         assert_eq!(packed.shape().dims(), &[3, 32]);
         let ids = Tensor::new(&[2u32, 0], &Device::Cpu)?;
         assert_eq!(
-            embedding.forward(&ids, DType::F32, 2.0)?.to_vec2::<f32>()?,
-            expected_weight
-                .index_select(&ids, 0)?
-                .affine(2.0, 0.0)?
-                .to_vec2::<f32>()?
+            embedding
+                .embedding_forward(&ids, DType::F32)?
+                .to_vec2::<f32>()?,
+            expected_weight.index_select(&ids, 0)?.to_vec2::<f32>()?
         );
         Ok(())
     }
@@ -2229,15 +2169,59 @@ mod tests {
         .pp(prefix);
         let kept = Tensor::new(&[0u32, 2], &Device::Cpu)?;
         let (embedding, in_residual) =
-            load_per_layer_token_embedding(3, 2, 3, Some(&kept), 1.0, vb, &None)?;
+            load_per_layer_token_embedding(3, 2, 3, Some(&kept), vb, &None)?;
 
-        assert!(matches!(&embedding, PerLayerTokenEmbedding::Dense(_)));
         assert!(in_residual);
         let ids = Tensor::new(&[1u32], &Device::Cpu)?;
         assert_eq!(
-            embedding.forward(&ids, DType::F32, 1.0)?.to_vec2::<f32>()?,
+            embedding
+                .embedding_forward(&ids, DType::F32)?
+                .to_vec2::<f32>()?,
             vec![vec![6.0, 7.0, 10.0, 11.0]]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_slice_quantizes_the_rows_it_keeps() -> inference_tensor::Result<()> {
+        const ROWS: usize = 3;
+        const LAYER: usize = 32;
+        const LAYERS: usize = 3;
+        let prefix = "model.language_model.embed_tokens_per_layer";
+        let weight = per_layer_weight(ROWS, LAYERS * LAYER)?;
+        let kept = Tensor::new(&[0u32, 2], &Device::Cpu)?;
+        let sliced = weight
+            .reshape((ROWS, LAYERS, LAYER))?
+            .index_select(&kept, 1)?
+            .reshape((ROWS, 2 * LAYER))?;
+        let expected = QTensor::quantize(&sliced, GgmlDType::Q8_0)?;
+        let all = vec![regex::Regex::new(".*").unwrap()];
+        // whole rows, and what a UQFF of the slice may hold plain
+        for stored in [weight, sliced] {
+            let vb = ShardedSafeTensors::wrap(
+                HashMap::from([(format!("{prefix}.weight"), stored)]),
+                DType::F32,
+                Device::Cpu,
+            )
+            .pp(prefix);
+            let tracker = vb.tracker().clone();
+            let isq = Some(inference_quant::IsqType::Q8_0);
+            let (executor, _) = create_isq_executor(IsqExecutorConfig::new(isq));
+            inference_quant::set_immediate_isq_config(
+                ImmediateIsqConfig::new(isq, all.clone(), IsqCaptureMode::Immediate),
+                executor,
+            );
+            let loaded =
+                load_per_layer_token_embedding(ROWS, LAYER, LAYERS, Some(&kept), vb, &None);
+            inference_quant::clear_immediate_isq();
+            let (embedding, in_residual) = loaded?;
+            assert!(!in_residual);
+            assert_eq!(tracker.get().len(), 1);
+            let embedding = tracker.get()[0].ct.resolve().unwrap_or(embedding);
+            let quantized = embedding.get_qtensor().unwrap();
+            assert_eq!(quantized.shape(), expected.shape());
+            assert_eq!(quantized.data()?, expected.data()?);
+        }
         Ok(())
     }
 
@@ -2258,10 +2242,8 @@ mod tests {
         )
         .with_weight_source(source)
         .pp(prefix);
-        let (embedding, in_residual) =
-            load_per_layer_token_embedding(3, 2, 2, None, 1.0, vb, &None)?;
+        let (embedding, in_residual) = load_per_layer_token_embedding(3, 2, 2, None, vb, &None)?;
 
-        assert!(matches!(&embedding, PerLayerTokenEmbedding::Method(_)));
         assert!(in_residual);
         assert_eq!(
             embedding.dequantize_w()?.to_vec2::<f32>()?,
@@ -2286,7 +2268,7 @@ mod tests {
             ImmediateIsqConfig::new(None, Vec::new(), IsqCaptureMode::CaptureAll),
             executor,
         );
-        let result = load_per_layer_token_embedding(3, 2, 2, None, 1.0, vb, &None);
+        let result = load_per_layer_token_embedding(3, 2, 2, None, vb, &None);
         inference_quant::clear_immediate_isq();
         let (embedding, in_residual) = result?;
 
@@ -2296,7 +2278,9 @@ mod tests {
         assert_eq!(tracked[0].key, prefix);
         let ids = Tensor::new(&[1u32], &Device::Cpu)?;
         assert_eq!(
-            embedding.forward(&ids, DType::F32, 1.0)?.to_vec2::<f32>()?,
+            embedding
+                .embedding_forward(&ids, DType::F32)?
+                .to_vec2::<f32>()?,
             vec![vec![4.0, 5.0, 6.0, 7.0]]
         );
         Ok(())

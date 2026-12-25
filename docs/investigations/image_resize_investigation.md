@@ -200,3 +200,19 @@ Finding: a fault. It gives 750, 1125 and 15001 tokens, and the prompt gets one p
 Change: the 12B takes the whole clip. The sliding cache pool is still made for a clip of `audio_seq_length` tokens, as room for any
 clip would take 0.3 MB a token. A longer one runs where the pool holds it, about 5000 tokens (200 s) with the default four
 sequences, and is refused otherwise by the message that names its tokens, the room and the flags that enlarge it.
+
+## Run 11 - 2026-12-25 05:21
+
+Question: does DeepSeek V4 VL paste the picture a pixel off where `ImageOps.pad` rounds otherwise?
+
+Command: Pillow's sizes and offsets against ours, both as formulas in Python, for 3 million random picture and target sizes;
+then `scripts/image_pad_reference.py`, which runs the published processor on 121 sizes, against
+`deepseek_v4_pads_as_its_processor`.
+
+Finding: no. Not one differs. The rounding was corrected before, with the resize: half to even, for the side and the offset.
+Rounding the offset half up instead fails the test. DeepSeek-OCR's `pad_square` has the same formula. By reading, Janus centers
+with floor division as its own code does, and Kimi and GLM pad on the right and below, so none of them needs it.
+
+Change: none but the test, which only the resize had before.
+
+Left: a picture so thin that its short side rounds to 0 (1 x 4000) panics in `pil.rs`. Pillow raises an error there.

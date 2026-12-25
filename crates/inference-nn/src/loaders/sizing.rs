@@ -55,6 +55,14 @@ impl<'a> AutoDeviceMapQuantization<'a> {
         }
     }
 
+    /// Whether the weights come quantized from a GGUF or UQFF file.
+    pub fn reads_a_source(&self) -> bool {
+        matches!(
+            self.source,
+            AutoDeviceMapQuantizationSource::WeightSource(_)
+        )
+    }
+
     #[cfg(test)]
     fn unpromoted_pack_factor_for(
         &self,

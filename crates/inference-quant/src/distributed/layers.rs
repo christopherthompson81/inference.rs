@@ -1965,6 +1965,63 @@ impl ReplicatedLayer {
         }))
     }
 
+    /// A `[rows, cols]` table whose columns are `layers` groups side by side, with the `kept` groups alone, quantized as
+    /// the load asks once it is cut.
+    pub fn new_matformer_columns(
+        rows: usize,
+        cols: usize,
+        kept: &Tensor,
+        layers: usize,
+        vb: ShardedVarBuilder,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        if !cols.is_multiple_of(layers) {
+            inference_tensor::bail!(
+                "{cols} MatFormer columns are not divisible by {layers} layers"
+            );
+        }
+        let width = cols / layers;
+        let sliced = kept.elem_count() * width;
+        let spec = LoraLinearSpec::replicated(sliced, rows);
+        let weight = match load_weight_source_linear(&vb)? {
+            Some(layer) => {
+                let dims = layer
+                    .get_qtensor()
+                    .map(|weight| weight.shape().dims().to_vec())
+                    .or_else(|| layer.weight_dims());
+                if dims.is_some_and(|dims| dims == [rows, sliced]) {
+                    return sliced_weight_source(layer, spec, &vb);
+                }
+                let weight = layer.dequantize_w()?.to_dtype(vb.dtype())?;
+                if weight.dims() == [rows, sliced] {
+                    return sliced_weight_source(layer, spec, &vb);
+                }
+                weight
+            }
+            None => {
+                let vb = match should_apply_immediate_isq(&vb) {
+                    true => vb.clone().set_device(Device::Cpu),
+                    false => vb.clone(),
+                };
+                let cols = match vb.tensor_shape("weight") {
+                    Some(&[_, stored]) if stored == sliced => sliced,
+                    _ => cols,
+                };
+                vb.get_with_hints((rows, cols), "weight", Default::default())?
+            }
+        };
+        let weight = match weight.dims2()? {
+            (_, stored) if stored == sliced => weight,
+            _ => weight
+                .reshape((rows, layers, width))?
+                .index_select(&kept.to_device(weight.device())?, 1)?
+                .reshape((rows, sliced))?
+                .contiguous()?,
+        };
+        let layer = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(weight, None)))?;
+        let layer = maybe_wrap_dynamic_lora(&vb, Arc::new(layer), spec)?;
+        apply_immediate_isq_sharded(layer, vb, None)
+    }
+
     #[allow(clippy::new_ret_no_self)]
     pub fn new_layers_matformer_indices(
         in_dim: usize,

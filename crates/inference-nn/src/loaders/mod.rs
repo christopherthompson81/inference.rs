@@ -479,6 +479,15 @@ pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedMode
         }
         Ok(Cow::Borrowed(config))
     }
+    /// The config with the processor config's media budgets in place of its own, where the activation estimates count
+    /// tokens the processor makes.
+    fn with_processor_budgets<'a>(
+        &self,
+        config: &'a str,
+        _preprocessor: &PreProcessorConfig,
+    ) -> Result<Cow<'a, str>> {
+        Ok(Cow::Borrowed(config))
+    }
     fn is_gptx(&self, _config: &str) -> bool {
         true
     }
@@ -732,10 +741,12 @@ pub trait EmbeddingModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModel
     fn decision_spec(&self, _config: &str) -> Result<Option<crate::decision::DecisionSpec>> {
         Ok(None)
     }
-    /// How the model reads images and audio; `None` for one that embeds text only.
+    /// How the model reads images and audio; `None` for one that embeds text only, which leaves the processor config
+    /// unread.
     fn media_processor(
         &self,
         _config: &str,
+        _preprocessor: &dyn Fn() -> Result<PreProcessorConfig>,
     ) -> Result<Option<Arc<dyn crate::embedding::media::EmbeddingMediaProcessor>>> {
         Ok(None)
     }

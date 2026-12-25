@@ -16,16 +16,20 @@ use crate::media_inputs::preprocessor_config::PreProcessorConfig;
 /// The published processor: Gemma 4's image resize and mel spectrogram, with no cap on a clip's tokens but its 30 s.
 pub struct EmbeddingGemma2Processor {
     config: EmbeddingGemma2Config,
+    image_tokens: usize,
     audio: AudioProcessor,
 }
 
 impl EmbeddingGemma2Processor {
-    pub fn new(config: EmbeddingGemma2Config) -> Self {
-        Self {
+    pub fn new(config: EmbeddingGemma2Config, settings: &PreProcessorConfig) -> Result<Self> {
+        let image_tokens = (config.vision_config.as_ref())
+            .map_or(Ok(0), |vision| vision.image_soft_tokens(settings))?;
+        Ok(Self {
             config,
+            image_tokens,
             // its settings are the extractor's defaults
             audio: AudioProcessor::new(&PreProcessorConfig::default()),
-        }
+        })
     }
 
     fn vision(&self) -> Result<&Gemma4VisionConfig> {
@@ -47,7 +51,7 @@ impl EmbeddingMediaProcessor for EmbeddingGemma2Processor {
         let vision = self.vision()?;
         let (patch, pool) = (vision.patch_size, vision.pooling_kernel_size);
         let (width, height) = image.dimensions();
-        let max_patches = vision.default_output_length * pool * pool;
+        let max_patches = self.image_tokens * pool * pool;
         let size = (height as usize, width as usize);
         let (height, width) = resize_dims(size, patch, pool, max_patches)?;
         // as PIL's `convert("RGB")`, which drops the alpha channel rather than blending it

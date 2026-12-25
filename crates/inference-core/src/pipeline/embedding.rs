@@ -464,8 +464,8 @@ impl EmbeddingLoader {
                     effective_chat_template: None,
                     generation_config: paths.get_gen_conf_filename(),
                     config: config.clone(),
-                    processor_filename: &None,
-                    preprocessor_filename: &None,
+                    processor_filename: paths.get_processor_config(),
+                    preprocessor_filename: paths.get_preprocessor_config(),
                     modules: Some(&modules_json),
                     module_paths: Some(&modules_config),
                     sidecars: &sidecars,
@@ -478,7 +478,9 @@ impl EmbeddingLoader {
 
         let has_causal_attention = self.inner.has_causal_attention(&config)?;
         let decision_spec = self.inner.decision_spec(&config)?.map(Arc::new);
-        let media = self.inner.media_processor(&config)?;
+        let media = self.inner.media_processor(&config, &|| {
+            Ok(super::multimodal::model_processor_configs(None, paths)?.0)
+        })?;
         let mut input = vec![SupportedModality::Text];
         if media.as_ref().is_some_and(|media| media.reads_images()) {
             input.push(SupportedModality::Vision);

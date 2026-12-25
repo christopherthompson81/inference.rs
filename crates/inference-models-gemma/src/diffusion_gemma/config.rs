@@ -18,7 +18,6 @@ pub struct DiffusionGemmaConfig {
     pub image_token_id: usize,
     pub boi_token_id: usize,
     pub eoi_token_id: usize,
-    pub vision_soft_tokens_per_image: Option<usize>,
 }
 
 #[derive(inference_json::FromJson)]
@@ -33,7 +32,6 @@ struct DiffusionGemmaRawConfig {
     boi_token_id: usize,
     #[serde(default = "eoi_token_id")]
     eoi_token_id: usize,
-    vision_soft_tokens_per_image: Option<usize>,
 }
 
 impl<'de> Deserialize<'de> for DiffusionGemmaConfig {
@@ -56,7 +54,6 @@ impl<'de> Deserialize<'de> for DiffusionGemmaConfig {
             image_token_id: raw.image_token_id,
             boi_token_id: raw.boi_token_id,
             eoi_token_id: raw.eoi_token_id,
-            vision_soft_tokens_per_image: raw.vision_soft_tokens_per_image,
         })
     }
 }
