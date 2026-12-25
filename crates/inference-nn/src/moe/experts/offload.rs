@@ -67,9 +67,23 @@ struct Staging {
     ring: Mutex<BounceRing>,
     copy_stream: Arc<CudaStream>,
     buffers: Mutex<[StagingBuffer; 2]>,
+    // held while a layer queues its fills and passes: the engines of a process share the buffers
+    passes: Mutex<()>,
     // how many of `LAYOUTS` and how many experts the stacks have room for
     layouts: usize,
     experts: usize,
+}
+
+impl Drop for Staging {
+    // another engine's stream may still read the stacks, and a prefetch copy into them
+    fn drop(&mut self) {
+        let _ = self.copy_stream.synchronize();
+        if let Ok(buffers) = self.buffers.get_mut() {
+            for released in buffers.iter().filter_map(|b| b.released.as_ref()) {
+                let _ = released.synchronize();
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -95,11 +109,8 @@ fn staging(
         if held.layouts >= layouts.len() && held.experts >= experts {
             return Ok(held.clone());
         }
-        // a model loaded since may have larger experts; a prefetch may still be copying into the stacks let go here
+        // a model loaded since may have larger experts
         experts = experts.max(held.experts);
-        held.copy_stream
-            .synchronize()
-            .map_err(inference_tensor::Error::wrap)?;
         all.swap_remove(at);
     }
     let stack = |p: usize| {
@@ -120,9 +131,15 @@ fn staging(
             .new_stream()
             .map_err(inference_tensor::Error::wrap)?,
         buffers: Mutex::new(Default::default()),
+        passes: Mutex::new(()),
         layouts: layouts.len(),
         experts,
     });
+    // the stacks are allocated and zeroed on this engine's stream, which another's does not wait for
+    device
+        .cuda_stream()
+        .synchronize()
+        .map_err(inference_tensor::Error::wrap)?;
     all.push((ordinal, staging.clone()));
     Ok(staging)
 }
@@ -999,8 +1016,15 @@ impl OffloadedExperts {
         let (cached, uncached): (Vec<usize>, Vec<usize>) =
             used.iter().partition(|&&e| slot_of[e].is_some());
 
+        let _passes = staging.passes.lock().expect("staging passes poisoned");
         let buffer = (self.shared.id % 2) as usize;
         let capacity = experts.min(self.staging_experts);
+        // the buffer's last readers may be on another engine's stream
+        if let Some(released) =
+            &staging.buffers.lock().expect("staging buffers poisoned")[buffer].released
+        {
+            main.wait(released).map_err(inference_tensor::Error::wrap)?;
+        }
         // the next layer's host experts copy into the other buffer while this one computes
         self.prefetch_next(&staging, capacity)?;
         let prefetched = {
