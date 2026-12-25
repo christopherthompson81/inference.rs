@@ -1,4 +1,5 @@
-//! Inverses of ik_llama.cpp's `repack_*`: its `_R4` / `_R8` types interleave 4 or 8 rows of a base type's blocks.
+//! Inverses of ik_llama.cpp's `repack_*`: its `_R4` / `_R8` / `_R16` types interleave that many rows of a base type's
+//! blocks.
 
 use half::f16;
 use inference_tensor::Result;
@@ -24,9 +25,11 @@ const IQ4_NL: u32 = 20;
 const IQ3_S: u32 = 21;
 const IQ2_S: u32 = 22;
 const IQ4_XS: u32 = 23;
+const BF16: u32 = 30;
 const MXFP4: u32 = 39;
 const Q1_0: u32 = 41;
 const Q2_0: u32 = 42;
+const Q6_0: u32 = 133;
 const IQ2_BN: u32 = 135;
 const IQ2_K: u32 = 137;
 const IQ3_K: u32 = 138;
@@ -55,7 +58,11 @@ const fn r8(id: u32, base: u32) -> Repacked {
     Repacked { id, base, rows: 8 }
 }
 
-const REPACKED: [Repacked; 27] = [
+const fn r16(id: u32, base: u32) -> Repacked {
+    Repacked { id, base, rows: 16 }
+}
+
+const REPACKED: [Repacked; 31] = [
     r8(159, Q1_0),
     r8(160, PQ2_0),
     r8(161, PTQ1_0),
@@ -74,12 +81,16 @@ const REPACKED: [Repacked; 27] = [
     r4(221, IQ3_S),
     r4(222, IQ2_S),
     r8(223, IQ4_XS),
+    r16(230, BF16),
+    r4(233, Q6_0),
     r4(335, IQ2_BN),
     r4(337, IQ2_K),
     r4(338, IQ3_K),
     r4(339, IQ4_K),
     r4(340, IQ5_K),
     r4(344, IQ4_KS),
+    r16(345, IQ4_KS),
+    r16(347, IQ5_KS),
     r4(352, IQ5_KS),
     r8(353, MXFP4),
     r8(354, Q2_0),
@@ -103,9 +114,9 @@ struct Layout {
     unpack_block: UnpackBlock,
 }
 
-fn layout(base: u32) -> Layout {
+fn layout(ty: Repacked) -> Layout {
     let (block_elems, block_bytes, row_meta, unpack_block): (usize, usize, usize, UnpackBlock) =
-        match base {
+        match ty.base {
             Q4_0 => (QK, Q4_0_BYTES, 0, q4_0),
             Q5_0 => (QK, Q5_0_BYTES, 0, q5_0),
             Q8_0 => (QK, Q8_0_BYTES, 0, q8_0),
@@ -131,6 +142,10 @@ fn layout(base: u32) -> Layout {
             IQ3_K => (QK_K, IQ3_K_BYTES, 0, iq3_k),
             IQ4_K => (QK_K, IQ4_K_BYTES, 0, iq4_k),
             IQ5_K => (QK_K, IQ5_K_BYTES, 0, iq5_k),
+            BF16 => (BF16_PAIR, BF16_PAIR * HALF, 0, bf16_pair),
+            Q6_0 => (QK, Q6_0_BYTES, 0, q6_0),
+            IQ4_KS if ty.rows == 16 => (QK_K, IQ4_KS_BYTES, ROW_SCALE_BYTES, iq4_ks_r16),
+            IQ5_KS if ty.rows == 16 => (QK_K, IQ5_KS_BYTES, ROW_SCALE_BYTES, iq5_ks_r16),
             IQ4_KS => (QK_K, IQ4_KS_BYTES, ROW_SCALE_BYTES, iq4_ks),
             _ => (QK_K, IQ5_KS_BYTES, ROW_SCALE_BYTES, iq5_ks),
         };
@@ -152,7 +167,7 @@ pub fn unpack(id: u32, cols: usize, bytes: &[u8]) -> Result<Vec<u8>> {
         block_bytes,
         row_meta,
         unpack_block,
-    } = layout(ty.base);
+    } = layout(ty);
     if cols == 0 || !cols.is_multiple_of(block_elems) {
         inference_tensor::bail!(
             "repacked type {id} needs rows of whole {block_elems}-element blocks, got {cols}"
@@ -209,6 +224,36 @@ fn iq2_bn(src: &[u8], k: usize, dst: &mut [u8]) {
         *byte = (0..4).fold(0, |b, l| {
             b | ((src[16 * l + 4 * k + i] >> (2 * part)) & 3) << (2 * l)
         });
+    }
+}
+
+const BF16_PAIR: usize = 2;
+
+fn bf16_pair(src: &[u8], k: usize, dst: &mut [u8]) {
+    let at = BF16_PAIR * HALF * k;
+    dst.copy_from_slice(&src[at..at + BF16_PAIR * HALF]);
+}
+
+const Q6_0_BYTES: usize = HALF + QK / 4 + QK / 2;
+const Q6_0_QS: usize = HALF + QK / 4;
+const Q6_0_R4_QH: usize = 4 * HALF;
+const Q6_0_R4_QS: usize = Q6_0_R4_QH + QK;
+
+fn q6_0(src: &[u8], k: usize, dst: &mut [u8]) {
+    dst[..HALF].copy_from_slice(&src[HALF * k..HALF * (k + 1)]);
+    let mut q = [0u8; QK];
+    for l in 0..4 {
+        let l1 = 4 * (l / 2) + 16 * (l % 2);
+        for i in 0..4 {
+            let qs = src[Q6_0_R4_QS + 4 * k + i + 16 * l];
+            let qh = src[Q6_0_R4_QH + 4 * k + i + 16 * (l % 2)] >> (2 * (l / 2));
+            q[i + l1] = (qs & 0xf) | ((qh & 3) << 4);
+            q[i + l1 + 8] = (qs >> 4) | (((qh >> 4) & 3) << 4);
+        }
+    }
+    for j in 0..QK / 2 {
+        dst[Q6_0_QS + j] = (q[j] & 0xf) | (q[j + QK / 2] & 0xf) << 4;
+        dst[HALF + j % 8] |= ((q[j] >> 4) | (q[j + QK / 2] >> 4) << 2) << (4 * (j / 8));
     }
 }
 
@@ -911,6 +956,40 @@ fn iq5_ks(src: &[u8], k: usize, dst: &mut [u8]) {
     encode_bit_planes(&q, NIBBLE_BITS, &mut dst[IQ5_KS_QH..]);
 }
 
+const R16_SCALES: usize = 16;
+const R16_QS_BYTES: usize = 8 * QK;
+const IQ4_KS_R16_SUB: usize = R16_SCALES + R16_QS_BYTES;
+
+// an R16 sub-block's nibbles for row k: byte 4m + i of its 16 is byte 64m + 4k + i of the group's
+fn nibbles_r16(qs: &[u8], k: usize) -> [u8; QK / 2] {
+    std::array::from_fn(|j| qs[64 * (j / 4) + 4 * k + j % 4])
+}
+
+fn iq4_ks_r16(src: &[u8], k: usize, dst: &mut [u8]) {
+    for (ib, sub) in src.chunks_exact(IQ4_KS_R16_SUB).enumerate() {
+        dst[ib] = sub[k];
+        dst[IQ4_KS_QS + 16 * ib..][..16].copy_from_slice(&nibbles_r16(&sub[R16_SCALES..], k));
+    }
+}
+
+fn iq5_ks_r16(src: &[u8], k: usize, dst: &mut [u8]) {
+    for (ib, sub) in src.chunks_exact(IQ4_KS_R16_SUB + 2 * QK).enumerate() {
+        dst[ib] = sub[k];
+        // a pair of sub-blocks shares 32 bytes: the even one's values in the low nibbles, the odd one's in the high
+        let (pair, shift) = (IQ4_KS_QS + 32 * (ib / 2), 4 * (ib % 2));
+        for (j, byte) in nibbles_r16(&sub[R16_SCALES..], k).into_iter().enumerate() {
+            dst[pair + j] |= (byte & 0xf) << shift;
+            dst[pair + 16 + j] |= (byte >> 4) << shift;
+        }
+        for i in 0..4 {
+            let high = sub[IQ4_KS_R16_SUB + 4 * k + i];
+            for j in 0..8 {
+                dst[IQ5_KS_QH + 4 * j + i] |= ((high >> j) & 1) << ib;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -941,6 +1020,7 @@ pub(crate) mod tests {
         }
     }
 
+    // of the goldens of 4- and 8-row types
     pub(crate) const GOLDEN_ROWS: usize = 8;
 
     pub(crate) fn goldens() -> Vec<Golden> {

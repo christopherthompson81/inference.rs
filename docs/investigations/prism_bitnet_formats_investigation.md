@@ -145,3 +145,21 @@ Two things besides the types kept the files from loading: their architectures, `
 missing `tokenizer.ggml.pre`. The tokenizer is Llama 3's, which these two architectures now default to.
 
 **Implies:** no new kernels. IQ1_BN, which no published file uses, came with it: the same conversion with base-3 digits.
+
+## Run 7 - 2026-12-25 16:14
+
+**Question:** which of the other repacked layouts, and `Q6_0`, can be unpacked while loading?
+
+**Commands:** `make_low_bit_goldens.py` and `make_converted_goldens.py` (ik_llama.cpp's `repack_*` and `dequantize_row_*`), then
+`nextest -p inference-quant -p inference-gguf -E 'test(/repack|converted|pq2_0|archive|convert|weight_source/)'`: 105 passed.
+
+**Finding:** `BF16_R16`, `IQ4_KS_R16` and `IQ5_KS_R16` only reorder their base type's blocks, and go back to them byte for byte;
+`Q6_0_R4` likewise, and `Q6_0` (f16 scale, 6-bit integers) is a Q8_0 with smaller integers, exact.
+
+The one published `IQ4_KS_R16` file has it on 24 expert stacks with rows of 1152 values: whole blocks of 32, but not of the 256
+that IQ4_KS has, so its base type cannot hold them. Those rows are read as Q8_0, whose blocks are of 32 too: the table's values are
+integers that fit, and a block's scale is rounded to f16 (1 part in 2048). That costs twice the bytes; a kernel for
+tails of IQ4_KS would not be worth it for 24 tensors of one file. The file itself (14.5 GB) was not run.
+
+Left, refused by name: `IQ3_KS_R16` keeps an f32 row scale where `IQ3_KS` has an f16 one and has a quantizer of its own, `Q8_0_R16` is
+made at run time only, `IQ1_S_R4` and `IQ1_M_R4` are quantizations of their own. No published file has any of the four.

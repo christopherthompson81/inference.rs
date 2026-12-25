@@ -60,6 +60,7 @@ const GGML_F32: u32 = 0;
 const GGML_F16: u32 = 1;
 const GGML_BF16: u32 = 30;
 const GGML_I2_S: u32 = 36;
+const GGML_IQ4_KS_R16: u32 = 345;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GgufEndian {
@@ -141,6 +142,7 @@ impl GgufDType {
             41 => "Q1_0",
             42 => "Q2_0",
             43 => "F8_E4M3",
+            133 => "Q6_0",
             134 => "IQ1_BN",
             135 => "IQ2_BN",
             137 => "IQ2_K",
@@ -188,10 +190,13 @@ impl GgufDType {
             339 => "IQ4_K_R4",
             340 => "IQ5_K_R4",
             344 => "IQ4_KS_R4",
-            345 => "IQ4_KS_R16",
+            GGML_IQ4_KS_R16 => "IQ4_KS_R16",
+            346 => "IQ3_KS_R16",
+            347 => "IQ5_KS_R16",
             352 => "IQ5_KS_R4",
             354 => "Q2_0_R8",
             353 => "MXFP4_R8",
+            396 => "Q8_0_R16",
             397 => "Q8_K_R16",
             398 => "Q8_KV_R8",
             399 => "Q8_K_R8",
@@ -209,16 +214,19 @@ impl GgufDType {
 
     // ik_llama.cpp's CPU-repacked types without an inverse here (IQ1_S_R4 / IQ1_M_R4 are their own quantizations)
     pub const fn is_unsupported_repack(self) -> bool {
-        matches!(self.0, 219 | 229 | 230 | 233 | 345 | 397..=399)
+        matches!(self.0, 219 | 229 | 346 | 396..=399)
     }
 
-    /// The type a tensor of this stored type is read as.
-    pub const fn loaded_as(self) -> Self {
+    /// The type a tensor of this stored type is read as, by the length of its rows.
+    pub const fn loaded_as(self, cols: usize) -> Self {
+        if let Some(id) = convert::loaded_as(self.0, cols) {
+            return Self(id);
+        }
         let plain = match self.repacked_base() {
             Some(base) => base,
             None => self,
         };
-        match convert::loaded_as(plain.0) {
+        match convert::loaded_as(plain.0, cols) {
             Some(id) => Self(id),
             None => plain,
         }
@@ -226,6 +234,8 @@ impl GgufDType {
 
     const fn sized_as(self) -> u32 {
         match self.repacked_base() {
+            // rows of whole 32-value blocks, where IQ4_KS's are of 256
+            Some(_) if self.0 == GGML_IQ4_KS_R16 => self.0,
             Some(base) => base.0,
             None => self.0,
         }
@@ -234,7 +244,7 @@ impl GgufDType {
     pub const fn block_size(self) -> Option<usize> {
         match self.sized_as() {
             0 | 1 | 24..=28 | 30 | 43 => Some(1),
-            2 | 3 | 6..=9 | 20 | 39 => Some(32),
+            2 | 3 | 6..=9 | 20 | 39 | 133 | GGML_IQ4_KS_R16 => Some(32),
             40 | 42 | 134 | 135 => Some(64),
             GGML_I2_S | 41 | 142 | 143 => Some(128),
             10..=19 | 21..=23 | 29 | 34 | 35 | 137..=141 | 144..=146 | 152..=158 => Some(256),
@@ -277,6 +287,7 @@ impl GgufDType {
             39 => Some(17),
             40 => Some(36),
             41 | 42 => Some(18),
+            133 => Some(26),
             134 => Some(13),
             135 => Some(16),
             137 => Some(76),
@@ -296,6 +307,7 @@ impl GgufDType {
             154 => Some(100),
             155 => Some(128),
             158 => Some(56),
+            GGML_IQ4_KS_R16 => Some(17),
             _ => None,
         }
     }
@@ -303,7 +315,7 @@ impl GgufDType {
     // ik_llama.cpp's trellis and `_KS` / `_KSS` / `_KL` types start each row with an f32 or f16 scale
     pub const fn row_meta_size(self) -> usize {
         match self.sized_as() {
-            135 | 144 | 146 | 152..=155 | 158 => F32_ROW_META_BYTES,
+            135 | 144 | 146 | 152..=155 | 158 | GGML_IQ4_KS_R16 => F32_ROW_META_BYTES,
             134 | 145 | 156 | 157 => F16_ROW_META_BYTES,
             _ => 0,
         }
@@ -1057,11 +1069,14 @@ impl GgufArchive {
 
 // `stored`, rows of `cols` elements of a type that loads as another, as that type
 pub(super) fn as_loaded(ty: GgufDType, cols: usize, stored: &[u8]) -> Result<Vec<u8>> {
+    if convert::loaded_as(ty.raw(), cols).is_some() {
+        return convert::convert(ty.raw(), cols, stored);
+    }
     let (plain, bytes) = match ty.repacked_base() {
         Some(base) => (base, Cow::Owned(repack::unpack(ty.raw(), cols, stored)?)),
         None => (ty, Cow::Borrowed(stored)),
     };
-    if convert::loaded_as(plain.raw()).is_none() {
+    if convert::loaded_as(plain.raw(), cols).is_none() {
         return Ok(bytes.into_owned());
     }
     convert::convert(plain.raw(), cols, &bytes)
@@ -1327,7 +1342,7 @@ impl ParsedShard {
             tensors.push(GgufTensorInfo {
                 name: raw.name.clone(),
                 shape: raw.shape.clone(),
-                dtype: raw.dtype.loaded_as(),
+                dtype: raw.dtype.loaded_as(raw.shape.last().copied().unwrap_or(1)),
                 shard_index,
                 relative_offset: raw.offset,
                 data_range,
@@ -2273,12 +2288,12 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    // Rows and values from ik_llama.cpp (tests/fixtures/gguf_low_bit/make_bitnet_goldens.py)
-    const BITNET_GOLDENS: &str =
-        include_str!("../../tests/fixtures/gguf_low_bit/bitnet_goldens.json");
+    // Rows and values from ik_llama.cpp (tests/fixtures/gguf_low_bit/make_converted_goldens.py)
+    const CONVERTED_GOLDENS: &str =
+        include_str!("../../tests/fixtures/gguf_low_bit/converted_goldens.json");
 
     #[derive(inference_json::FromJson)]
-    struct BitnetGolden {
+    struct ConvertedGolden {
         ty: String,
         id: u32,
         cols: usize,
@@ -2287,15 +2302,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bitnet_tensors_read_as_q2_0_and_their_layers_keep_the_whole_scale() -> Result<()> {
+    fn converted_tensors_hold_the_references_values() -> Result<()> {
         use super::super::weight_source::{GgufBindingMap, GgufTensorBinding, GgufWeightSource};
         use crate::QuantizedWeightSource;
         use base64::{Engine, prelude::BASE64_STANDARD};
         let decode = |text: &str| BASE64_STANDARD.decode(text).expect("base64");
-        let goldens: Vec<BitnetGolden> =
-            serde_json::from_str(BITNET_GOLDENS).expect("valid goldens");
-        assert_eq!(goldens.len(), 4);
+        let goldens: Vec<ConvertedGolden> =
+            serde_json::from_str(CONVERTED_GOLDENS).expect("valid goldens");
+        assert_eq!(goldens.len(), 6);
         for golden in goldens {
+            let (bitnet, loaded) = match golden.ty.as_str() {
+                "Q6_0" | "IQ4_KS_R16" => (false, crate::GgufType::Q8_0),
+                _ => (true, crate::GgufType::Q2_0),
+            };
             let want = decode(&golden.decoded)
                 .as_chunks::<4>()
                 .0
@@ -2315,15 +2334,21 @@ pub(crate) mod tests {
             let archive = Arc::new(GgufArchive::open_file(file.path())?);
             let info = archive.tensor_info(name)?;
             assert_eq!(info.stored_dtype().name(), golden.ty);
-            assert_eq!(info.dtype().name(), "Q2_0");
+            assert_eq!(info.dtype().gguf_type(), Some(loaded), "{}", golden.ty);
             let data = archive.tensor_data(name)?;
-            let blocks = crate::dequantize_rows(crate::GgufType::Q2_0, cols, data.bytes())?;
+            let blocks = crate::dequantize_rows(loaded, cols, data.bytes())?;
             // the blocks alone are an f16's rounding away
             let rounded = blocks
                 .iter()
                 .zip(&want)
                 .all(|(a, b)| (a - b).abs() <= b.abs() / 2048.0);
             assert!(rounded, "{} blocks hold other values", golden.ty);
+            if golden.ty == "Q6_0" {
+                assert_eq!(blocks, want);
+            }
+            if !bitnet {
+                continue;
+            }
 
             let binding = GgufTensorBinding::tensor(name);
             let bindings = GgufBindingMap::new().with_binding("w.weight", binding);

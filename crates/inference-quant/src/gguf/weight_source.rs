@@ -1504,7 +1504,7 @@ fn quant_linear(
 fn stored_binding(ty: GgufType, dims: &[usize], bytes: Vec<u8>) -> Result<PackedBinding<'static>> {
     let stored = GgufDType::new(ty.id());
     let cols = dims.last().copied().unwrap_or(1);
-    let (dtype, data) = match stored.loaded_as().gguf_type() {
+    let (dtype, data) = match stored.loaded_as(cols).gguf_type() {
         Some(loaded) if loaded != ty => (loaded, super::archive::as_loaded(stored, cols, &bytes)?),
         _ => (ty, bytes),
     };

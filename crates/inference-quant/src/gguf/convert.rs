@@ -1,13 +1,18 @@
-//! Stored GGUF types no kernel reads, whose blocks another type holds without loss: they convert while they are read.
+//! Stored GGUF types no kernel reads, whose values another type holds: they convert while they are read.
 
 use half::f16;
 use inference_tensor::Result;
 
+use super::iqk_dequant::IQ4K_VALUES;
+
+const Q8_0: u32 = 8;
 const I2_S: u32 = 36;
 const Q2_0: u32 = 42;
+const Q6_0: u32 = 133;
 const IQ1_BN: u32 = 134;
 const IQ2_BN: u32 = 135;
 const PQ2_0: u32 = 142;
+const IQ4_KS_R16: u32 = 345;
 
 const SCALE: usize = size_of::<f16>();
 const F32_SCALE: usize = size_of::<f32>();
@@ -15,9 +20,12 @@ const Q2_0_ELEMS: usize = 64;
 const PQ2_0_ELEMS: usize = 128;
 const PQ2_0_BYTES: usize = SCALE + PQ2_0_ELEMS / 4;
 
-/// The ggml type id rows of type `id` load as, where that is another one.
-pub const fn loaded_as(id: u32) -> Option<u32> {
+/// The ggml type id that rows of `cols` elements of type `id` load as, where that is another one.
+pub const fn loaded_as(id: u32, cols: usize) -> Option<u32> {
     match id {
+        Q6_0 => Some(Q8_0),
+        // its blocks are of 32, IQ4_KS's of 256
+        IQ4_KS_R16 if !cols.is_multiple_of(IQ4_KS_ELEMS) => Some(Q8_0),
         I2_S | IQ1_BN | IQ2_BN | PQ2_0 => Some(Q2_0),
         _ => None,
     }
@@ -30,6 +38,11 @@ pub fn convert(id: u32, cols: usize, bytes: &[u8]) -> Result<Vec<u8>> {
         IQ1_BN => (BN_ELEMS, SCALE + cols / BN_ELEMS * IQ1_BN_BYTES),
         IQ2_BN => (BN_ELEMS, F32_SCALE + cols / BN_ELEMS * IQ2_BN_BYTES),
         PQ2_0 => (PQ2_0_ELEMS, cols / PQ2_0_ELEMS * PQ2_0_BYTES),
+        Q6_0 => (Q8_0_ELEMS, cols / Q8_0_ELEMS * Q6_0_BYTES),
+        IQ4_KS_R16 => {
+            let group = GROUP_ROWS * F32_SCALE + cols / Q8_0_ELEMS * IQ4_KS_R16_BYTES;
+            (Q8_0_ELEMS, group)
+        }
         _ => inference_tensor::bail!("ggml type {id} is not converted while loading"),
     };
     let (rows, tail) = match id {
@@ -43,6 +56,17 @@ pub fn convert(id: u32, cols: usize, bytes: &[u8]) -> Result<Vec<u8>> {
     }
     let mut out = Vec::new();
     match id {
+        Q6_0 => {
+            for block in rows.as_chunks::<Q6_0_BYTES>().0 {
+                let scale = f16::from_le_bytes([block[0], block[1]]);
+                push_q8_0(scale, |j| q6_0_value(block, j), &mut out);
+            }
+        }
+        IQ4_KS_R16 => {
+            for group in rows.chunks_exact(row_bytes) {
+                iq4_ks_r16(group, &mut out);
+            }
+        }
         I2_S => i2_s(rows, f16::from_f32(f32_at(tail)), &mut out),
         PQ2_0 => {
             for block in rows.chunks_exact(PQ2_0_BYTES) {
@@ -105,6 +129,48 @@ fn push_q2_0(scale: f16, code: impl Fn(usize) -> u8, out: &mut Vec<u8>) {
     out.extend_from_slice(&scale.to_le_bytes());
     for j in (0..Q2_0_ELEMS).step_by(4) {
         out.push((0..4).fold(0, |byte, k| byte | code(j + k) << (2 * k)));
+    }
+}
+
+const Q8_0_ELEMS: usize = 32;
+
+fn push_q8_0(scale: f16, value: impl Fn(usize) -> i8, out: &mut Vec<u8>) {
+    out.extend_from_slice(&scale.to_le_bytes());
+    out.extend((0..Q8_0_ELEMS).map(|j| value(j).cast_unsigned()));
+}
+
+// ik_llama.cpp's Q6_0: an f16 scale, the two high bits of values j, j + 8, j + 16 and j + 24, then nibbles as Q4_0's
+const Q6_0_BYTES: usize = 26;
+const Q6_0_QH: usize = SCALE;
+const Q6_0_QS: usize = Q6_0_QH + Q8_0_ELEMS / 4;
+
+fn q6_0_value(block: &[u8; Q6_0_BYTES], j: usize) -> i8 {
+    // bits 0..1 and 4..5 hold the first 16 values', 2..3 and 6..7 the others'
+    let (half, j) = (j / 16, j % 16);
+    let low = (block[Q6_0_QS + j] >> (4 * half)) & 0xf;
+    let high = (block[Q6_0_QH + j % 8] >> (4 * (j / 8) + 2 * half)) & 3;
+    (low | high << 4).cast_signed() - 32
+}
+
+const IQ4_KS_ELEMS: usize = 256;
+const GROUP_ROWS: usize = 16;
+const IQ4_KS_R16_BYTES: usize = GROUP_ROWS + GROUP_ROWS * Q8_0_ELEMS / 2;
+
+// 16 interleaved rows, a block's scale rounded to the f16 Q8_0 keeps
+fn iq4_ks_r16(group: &[u8], out: &mut Vec<u8>) {
+    let (scales, blocks) = group.split_at(GROUP_ROWS * F32_SCALE);
+    for (k, row_scale) in scales.chunks_exact(F32_SCALE).enumerate() {
+        for block in blocks.as_chunks::<IQ4_KS_R16_BYTES>().0 {
+            let ls = block[k];
+            let scale = f32_at(row_scale) * f32::from(i16::from(ls & 254) - 127);
+            let table = usize::from(ls & 1) << 4;
+            let value = |j: usize| {
+                let (half, j) = (j / 16, j % 16);
+                let byte = block[GROUP_ROWS + 4 * GROUP_ROWS * (j / 4) + 4 * k + j % 4];
+                IQ4K_VALUES[table + usize::from((byte >> (4 * half)) & 0xf)]
+            };
+            push_q8_0(f16::from_f32(scale), value, out);
+        }
     }
 }
 
