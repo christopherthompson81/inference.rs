@@ -475,7 +475,7 @@ fn m2_invoke_rule(tools: &[Tool], grammar: &mut ReplyGrammar) -> String {
         .iter()
         .map(|tool| {
             let open = lark_string(&format!("<invoke name=\"{}\">\n", tool.function.name));
-            let arguments = grammar.arguments(tool, m2_parameter_rule);
+            let arguments = grammar.arguments(tool, &m2_parameter_rule);
             let close = lark_string(&format!("{M2_INVOKE_CLOSE}\n"));
             format!("{open} {arguments} {close}")
         })
@@ -528,7 +528,7 @@ fn m3_invoke_rule(tools: &[Tool], grammar: &mut ReplyGrammar) -> String {
                 r#"{M3_NAMESPACE}<invoke name="{}">"#,
                 tool.function.name
             ));
-            let arguments = grammar.arguments(tool, m3_element_rule);
+            let arguments = grammar.arguments(tool, &m3_element_rule);
             let close = lark_string(&format!("{M3_INVOKE_CLOSE}\n"));
             format!("{open} {arguments} {close}")
         })
@@ -556,7 +556,7 @@ fn m3_element_rule(
         }
         Some((false, schema)) if schema.get("properties").is_some_and(Value::is_object) => {
             let properties = schema["properties"].as_object().expect("checked above");
-            let members = grammar.members(properties, schema, m3_element_rule);
+            let members = grammar.members(properties, schema, &m3_element_rule);
             format!("{members} {}", lark_string(&close))
         }
         Some(_) => grammar.until(&close),

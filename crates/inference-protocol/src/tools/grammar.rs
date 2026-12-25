@@ -116,7 +116,8 @@ pub(crate) struct ReplyGrammar {
 }
 
 /// Writes one parameter of a call: its name, unless any is allowed, and its schema when that is enforced.
-pub(crate) type ParameterRule = fn(&mut ReplyGrammar, Option<&str>, Option<&Value>) -> String;
+pub(crate) type ParameterRule<'a> =
+    &'a dyn Fn(&mut ReplyGrammar, Option<&str>, Option<&Value>) -> String;
 
 impl ReplyGrammar {
     fn named(&mut self, prefix: &str, body: &str) -> String {
@@ -164,7 +165,7 @@ impl ReplyGrammar {
 
     /// The arguments of `tool` in a format that writes each on its own: any number of them, or what a strict schema
     /// asks for in its order.
-    pub(crate) fn arguments(&mut self, tool: &Tool, parameter: ParameterRule) -> String {
+    pub(crate) fn arguments(&mut self, tool: &Tool, parameter: ParameterRule<'_>) -> String {
         let strict = tool.function.strict_parameters_schema();
         let properties = tool
             .function
@@ -192,7 +193,7 @@ impl ReplyGrammar {
         &mut self,
         properties: &serde_json::Map<String, Value>,
         schema: &Value,
-        parameter: ParameterRule,
+        parameter: ParameterRule<'_>,
     ) -> String {
         let required = schema.get("required").and_then(Value::as_array);
         properties

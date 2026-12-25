@@ -315,36 +315,52 @@ impl<T: Fn(&Tensor, &[u32]) -> Result<Tensor> + Send + Sync> CustomLogitsProcess
 const REASONING_BUDGET_BIAS_PER_TOKEN: f32 = 0.5;
 const REASONING_BUDGET_MAX_BIAS: f32 = 30.0;
 
-/// Pushes up `close` once the reasoning block `open` began has run `budget` tokens without it, so the model ends its
-/// thinking at a point of its choosing soon after rather than mid-word.
+/// Pushes up `close` once the open reasoning block has run `budget` tokens without it, so the model ends its thinking
+/// at a point of its choosing soon after rather than mid-word.
 pub struct ReasoningBudget {
-    pub open: u32,
-    pub close: u32,
+    /// Where the block's text begins in the context.
+    pub start: usize,
+    /// The marker that opens another block, when it is one token.
+    pub open: Option<u32>,
+    pub close: Vec<u32>,
     pub budget: usize,
 }
 
 impl ReasoningBudget {
-    /// The bias on `close` for the position after `context`; None outside a reasoning block or within the budget.
-    pub fn bias(&self, context: &[u32]) -> Option<f32> {
-        let open = context.iter().rposition(|&token| token == self.open)?;
-        let thought = &context[open + 1..];
-        if thought.contains(&self.close) {
+    /// The token of `close` due after `context` and its bias; None outside a reasoning block or within the budget.
+    pub fn bias(&self, context: &[u32]) -> Option<(u32, f32)> {
+        let thought = context.get(self.start..)?;
+        let reopened = thought
+            .iter()
+            .rposition(|&token| Some(token) == self.open)
+            .map_or(0, |at| at + 1);
+        let thought = &thought[reopened..];
+        if thought
+            .windows(self.close.len())
+            .any(|tokens| tokens == self.close)
+        {
             return None;
         }
         let past = thought.len().checked_sub(self.budget)?;
+        let written = (1..self.close.len())
+            .rev()
+            .find(|&len| thought.ends_with(&self.close[..len]));
+        if let Some(written) = written {
+            return Some((self.close[written], REASONING_BUDGET_MAX_BIAS));
+        }
         #[allow(clippy::cast_precision_loss)]
         let bias = (past + 1) as f32 * REASONING_BUDGET_BIAS_PER_TOKEN;
-        Some(bias.min(REASONING_BUDGET_MAX_BIAS))
+        Some((self.close[0], bias.min(REASONING_BUDGET_MAX_BIAS)))
     }
 }
 
 impl CustomLogitsProcessor for ReasoningBudget {
     fn apply(&self, logits: &Tensor, context: &[u32]) -> Result<Tensor> {
-        let Some(bias) = self.bias(context) else {
+        let Some((close, bias)) = self.bias(context) else {
             return Ok(logits.clone());
         };
         let mut values = logits.to_vec1::<f32>()?;
-        if let Some(value) = values.get_mut(self.close as usize) {
+        if let Some(value) = values.get_mut(close as usize) {
             *value += bias;
         }
         Tensor::from_vec(values, logits.shape(), logits.device())
@@ -3257,26 +3273,31 @@ mod tests {
         const OPEN: u32 = 7;
         const CLOSE: u32 = 8;
         let budget = super::ReasoningBudget {
-            open: OPEN,
-            close: CLOSE,
+            start: 2,
+            open: Some(OPEN),
+            close: vec![CLOSE],
             budget: 3,
         };
+        let bias = |context: &[u32]| budget.bias(context).map(|(_, bias)| bias);
         let thought = |n: usize| {
             [1, OPEN]
                 .into_iter()
                 .chain(std::iter::repeat_n(2, n))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(budget.bias(&thought(2)), None);
-        let at_budget = budget.bias(&thought(3)).unwrap();
-        let past = budget.bias(&thought(4)).unwrap();
+        assert_eq!(bias(&thought(2)), None);
+        let at_budget = bias(&thought(3)).unwrap();
+        let past = bias(&thought(4)).unwrap();
         assert!(at_budget > 0.0 && past > at_budget);
-        assert!(budget.bias(&thought(10_000)).unwrap() <= super::REASONING_BUDGET_MAX_BIAS);
-        // a closed block, and no block at all, are left alone
+        assert!(bias(&thought(10_000)).unwrap() <= super::REASONING_BUDGET_MAX_BIAS);
+        // a closed block is left alone, and another one opened after it counts from its own start
         let mut closed = thought(10);
         closed.push(CLOSE);
-        assert_eq!(budget.bias(&closed), None);
-        assert_eq!(budget.bias(&[1, 2, 3, 4, 5]), None);
+        assert_eq!(bias(&closed), None);
+        closed.extend([OPEN, 2, 2]);
+        assert_eq!(bias(&closed), None);
+        closed.push(2);
+        assert_eq!(bias(&closed), Some(at_budget));
         let logits = Tensor::new(&[0f32; 10], &Device::Cpu).unwrap();
         let pushed = budget
             .apply(&logits, &thought(4))
@@ -3290,6 +3311,26 @@ mod tests {
                 .enumerate()
                 .all(|(i, v)| i == CLOSE as usize || *v == 0.0)
         );
+    }
+
+    #[test]
+    fn a_reasoning_budget_writes_a_close_marker_of_several_tokens_to_its_end() {
+        const CLOSE: [u32; 3] = [8, 9, 8];
+        let budget = super::ReasoningBudget {
+            start: 1,
+            open: None,
+            close: CLOSE.to_vec(),
+            budget: 2,
+        };
+        // within the budget even a marker the model began is its own affair
+        assert_eq!(budget.bias(&[1, 8]), None);
+        let (token, bias) = budget.bias(&[1, 2, 2]).unwrap();
+        assert!(token == CLOSE[0] && bias < super::REASONING_BUDGET_MAX_BIAS);
+        let forced = |token| Some((token, super::REASONING_BUDGET_MAX_BIAS));
+        assert_eq!(budget.bias(&[1, 2, 2, 8]), forced(CLOSE[1]));
+        assert_eq!(budget.bias(&[1, 2, 2, 8, 9]), forced(CLOSE[2]));
+        assert_eq!(budget.bias(&[1, 2, 2, 8, 9, 8]), None);
+        assert_eq!(budget.bias(&[1, 2, 2, 8, 9, 8, 2, 2]), None);
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Qwen tool call parser, and Seed-OSS's, which wraps the same XML body in `<seed:tool_call>`.
+//! Qwen tool call parser, MiMo's, whose XML values have no newlines around them, and Seed-OSS's, which wraps such an
+//! XML body in `<seed:tool_call>`.
 //!
 //! Formats:
 //! `<tool_call>{"name":"...", "arguments":{...}}</tool_call>`
@@ -29,19 +30,39 @@ pub(crate) struct CallWrapper {
     pub open: &'static str,
     pub close: &'static str,
     format: ToolCallFormat,
+    /// Whether the newline after a parameter's tag and the one before its end are the format's, not the value's.
+    framed_values: bool,
 }
 
 pub(crate) const QWEN_WRAPPER: CallWrapper = CallWrapper {
     open: "<tool_call>",
     close: "</tool_call>",
     format: ToolCallFormat::Qwen,
+    framed_values: true,
+};
+
+pub(crate) const MIMO_WRAPPER: CallWrapper = CallWrapper {
+    format: ToolCallFormat::MiMo,
+    framed_values: false,
+    ..QWEN_WRAPPER
 };
 
 pub(crate) const SEED_WRAPPER: CallWrapper = CallWrapper {
     open: SEED_TOOL_CALL_OPEN,
     close: SEED_TOOL_CALL_CLOSE,
     format: ToolCallFormat::Seed,
+    framed_values: true,
 };
+
+/// Whether `template` writes the values of XML calls as they are: Qwen's ends every parameter tag with a newline.
+pub(crate) fn has_bare_values(template: &str) -> bool {
+    let mut openers = template.split("<parameter=").skip(1).peekable();
+    openers.peek().is_some()
+        && openers.all(|rest| {
+            let value = rest.split_once('>').map_or("", |(_, value)| value);
+            !value.starts_with('\n') && !value.starts_with(r"\n")
+        })
+}
 
 pub struct QwenParser {
     wrapper: CallWrapper,
@@ -161,7 +182,7 @@ impl QwenParser {
                 continue;
             }
 
-            let parsed_xml = parse_qwen_xml_tool_call(inner)?;
+            let parsed_xml = parse_qwen_xml_tool_call(inner, self.wrapper.framed_values)?;
             if !parsed_xml.is_empty() {
                 xml_calls.extend(parsed_xml);
                 continue;
@@ -195,7 +216,7 @@ impl QwenParser {
     }
 }
 
-fn parse_qwen_xml_tool_call(inner: &str) -> Result<Vec<ParsedCall>> {
+fn parse_qwen_xml_tool_call(inner: &str, framed_values: bool) -> Result<Vec<ParsedCall>> {
     let function_re = QWEN_FUNCTION_REGEX.get_or_init(|| {
         Regex::new(r"(?s)<function=(?P<name>[^>\n]+)>\s*(?P<body>.*?)\s*</function>").unwrap()
     });
@@ -211,7 +232,12 @@ fn parse_qwen_xml_tool_call(inner: &str) -> Result<Vec<ParsedCall>> {
         for param_caps in parameter_re.captures_iter(body) {
             let key = param_caps.name("key").unwrap().as_str().trim().to_string();
             let value = param_caps.name("value").unwrap().as_str();
-            arguments.insert(key, qwen_xml_param_value(value));
+            let value = if framed_values {
+                without_frame(value)
+            } else {
+                value
+            };
+            arguments.insert(key, Value::from(value));
         }
         calls.push(ParsedCall {
             name,
@@ -222,10 +248,9 @@ fn parse_qwen_xml_tool_call(inner: &str) -> Result<Vec<ParsedCall>> {
 }
 
 // Values are kept verbatim minus the template's single framing newlines; types come from the tool schema later
-fn qwen_xml_param_value(raw: &str) -> Value {
+fn without_frame(raw: &str) -> &str {
     let value = raw.strip_prefix('\n').unwrap_or(raw);
-    let value = value.strip_suffix('\n').unwrap_or(value);
-    Value::String(value.to_string())
+    value.strip_suffix('\n').unwrap_or(value)
 }
 
 fn qwen_xml_function_rules(tools: &[Tool]) -> String {
@@ -316,8 +341,15 @@ qwen_xml_generic_param: "<parameter=" /[a-zA-Z_][a-zA-Z0-9_]*/ ">" "\n"? xml_par
 
 #[cfg(test)]
 mod tests {
-    use super::{QWEN_WRAPPER, QwenParser, SEED_WRAPPER};
+    use super::{MIMO_WRAPPER, QWEN_WRAPPER, QwenParser, SEED_WRAPPER};
+    use crate::Tool;
+    use crate::chat_template::{
+        ChatTemplateValue, apply_chat_template_to, template_tool_call_format,
+    };
     use crate::tools::parsers::{ToolFormatParser, specialize_tool_call_grammar};
+    use crate::tools::{ToolCallFormat, ToolCallingMatcher, ToolChoice};
+    use either::Either;
+    use indexmap::IndexMap;
     use inference_mcp::Function;
     use serde_json::Value;
     use serde_json::json;
@@ -406,7 +438,7 @@ celsius
         assert_eq!(value[0]["name"], "get_weather");
         assert_eq!(value[0]["arguments"]["city"], "Paris");
 
-        let (_, text) = super::super::extract_model_specific_message(message)
+        let (_, text) = super::super::extract_model_specific_message(message, None)
             .unwrap()
             .unwrap();
         assert_eq!(text, "Let me check.\n");
@@ -422,6 +454,112 @@ celsius
             "{lark}"
         );
         assert!(!lark.contains(r#""<tool_call>""#), "{lark}");
+    }
+
+    // what MiMo's published template writes for a call is read back as the same call, on its own and beside others
+    #[test]
+    fn mimo_calls_come_back_from_its_own_template_as_they_were() {
+        let template = include_str!("../../../testdata/mimo_v26.jinja");
+        assert_eq!(
+            template_tool_call_format(template),
+            Some(ToolCallFormat::MiMo)
+        );
+        let tools: Vec<Tool> = serde_json::from_value(json!([
+            { "type": "function", "function": { "name": "write", "parameters": { "type": "object", "properties": {
+                "path": { "type": "string" }, "text": { "type": "string" }, "mode": { "type": "integer" },
+                "tags": { "type": "array" }, "force": { "type": "boolean" }
+            } } } },
+            { "type": "function", "function": { "name": "list", "parameters": {
+                "type": "object", "properties": {}
+            } } }
+        ]))
+        .unwrap();
+        let calls = [
+            json!({ "name": "write", "arguments": {
+                "path": "a.txt", "text": "\n  if a < b && c > d:\n\tpass\n\n", "mode": 420, "tags": ["x", {"y": null}],
+                "force": true
+            } }),
+            json!({ "name": "write", "arguments": { "path": "", "text": "\n" } }),
+            json!({ "name": "list", "arguments": {} }),
+        ];
+        let text = |text: &str| Either::Left(text.to_string());
+        let written = calls.iter().map(|call| {
+            IndexMap::from([
+                ("type".to_string(), json!("function")),
+                (
+                    "function".to_string(),
+                    json!({ "name": call["name"], "arguments": call["arguments"].to_string() }),
+                ),
+            ])
+        });
+        let messages = vec![
+            IndexMap::from([
+                ("role".to_string(), text("user")),
+                ("content".to_string(), text("Write it.")),
+            ]),
+            IndexMap::from([
+                ("role".to_string(), text("assistant")),
+                ("content".to_string(), text("Here.")),
+                ("tool_calls".to_string(), Either::Right(written.collect())),
+            ]),
+        ];
+        let prompt = apply_chat_template_to(
+            messages,
+            false,
+            None,
+            None,
+            &ChatTemplateValue(Either::Left(template.to_string())),
+            None,
+            None,
+            None,
+            tools.clone(),
+        )
+        .unwrap();
+        let (_, reply) = prompt.rsplit_once("</think>").unwrap();
+        let reply = reply.strip_suffix("<|im_end|>").unwrap();
+
+        let read = |choice, format| {
+            let matcher =
+                ToolCallingMatcher::new_with_format(choice, Some(&tools), format).unwrap();
+            let (content, calls) = matcher.get_call_with_content(reply).unwrap();
+            assert_eq!(content.as_deref(), Some("Here."));
+            let calls = calls.into_iter().map(|call| {
+                let arguments: Value = serde_json::from_str(&call.function.arguments).unwrap();
+                json!({ "name": call.function.name, "arguments": arguments })
+            });
+            calls.collect::<Vec<_>>()
+        };
+        assert_eq!(read(ToolChoice::Auto, Some(ToolCallFormat::MiMo)), calls);
+        // Qwen's own calls frame their values
+        let framed = read(ToolChoice::Auto, Some(ToolCallFormat::Qwen));
+        assert_eq!(
+            framed[0]["arguments"]["text"],
+            "  if a < b && c > d:\n\tpass\n"
+        );
+
+        let (_, call) = reply.split_once("Here.").unwrap();
+        let env: toktrie::TokEnv = Arc::new(GreedyTokenizerEnv {
+            trie: plain_wrapper_token_trie(),
+        });
+        let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+        let grammar = QwenParser::new(MIMO_WRAPPER).required_tool_call_grammar(&tools);
+        let mut matcher = llguidance::Matcher::new(factory.create_parser(grammar));
+        for token in env.tok_trie().greedy_tokenize(call.as_bytes()) {
+            matcher.consume_token(token).unwrap();
+        }
+        assert!(matcher.is_accepting().unwrap());
+
+        // a reply cut anywhere is an error or fewer calls
+        for end in (0..=reply.len()).filter(|end| reply.is_char_boundary(*end)) {
+            let format = Some(ToolCallFormat::MiMo);
+            let matcher =
+                ToolCallingMatcher::new_with_format(ToolChoice::Auto, Some(&tools), format)
+                    .unwrap();
+            let _ = matcher.prefix_could_be_tool(&reply[..end]);
+            if let Ok((_, read)) = matcher.get_call_with_content(&reply[..end]) {
+                assert!(read.len() <= calls.len());
+            }
+        }
     }
 
     #[test]

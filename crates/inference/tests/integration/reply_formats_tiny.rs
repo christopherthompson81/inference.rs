@@ -193,8 +193,17 @@ async fn deepseek_v4_forces_its_own_calls() -> anyhow::Result<()> {
     assert_forces_calls(&load(dir.path()).await?, &["DSML", "</think>"]).await
 }
 
-/// Loads a tiny MiniMax whose template says no more than what tells its format, before `opened`.
-async fn load_minimax(
+// the architecture is V4's: only the template tells the format
+#[tokio::test]
+async fn deepseek_v41_forces_its_own_calls() -> anyhow::Result<()> {
+    let dir = crate::deepseek_v4_tiny::build_tiny_deepseek_v4(DSA_TOPK)?;
+    let format = "{# <\u{ff5c}DSML\u{ff5c} calls> #}";
+    let model = load_in_format(dir.path(), &DEEPSEEK_MARKERS, format, "<think>").await?;
+    assert_forces_calls(&model, &["DSML", "</think>"]).await
+}
+
+/// Loads a tiny model whose template says no more than what tells its format, before `opened`.
+async fn load_in_format(
     dir: &Path,
     markers: &[&str],
     format: &str,
@@ -217,7 +226,7 @@ async fn minimax_text_01_and_m1_force_their_own_calls() -> anyhow::Result<()> {
     let formats = ["function_setting=functions", "<tool_calls></tool_calls>"];
     for (format, is_m1) in formats.into_iter().zip([false, true]) {
         let dir = build_tiny_minimax_01(0, is_m1, PARTIAL_ROTARY_DIM, M1_ALPHA)?;
-        let model = load_minimax(dir.path(), &markers, format, opened).await?;
+        let model = load_in_format(dir.path(), &markers, format, opened).await?;
         assert_forces_calls(
             &model,
             &["<function_call>", "<tool_calls>", "</tool_calls>"],
@@ -237,7 +246,7 @@ async fn minimax_m2_forces_its_own_calls() -> anyhow::Result<()> {
         "</think>",
     ];
     let format = "<minimax:tool_call></minimax:tool_call>";
-    let model = load_minimax(dir.path(), &markers, format, "]~b]ai\n<think>\n").await?;
+    let model = load_in_format(dir.path(), &markers, format, "]~b]ai\n<think>\n").await?;
     assert_forces_calls(&model, &["minimax:tool_call>", "</think>"]).await
 }
 
@@ -246,7 +255,7 @@ async fn minimax_m3_forces_its_own_calls() -> anyhow::Result<()> {
     let dir = crate::minimax_m3_tiny::build_tiny_minimax_m3(0)?;
     let markers = ["]<]minimax[>[", "<mm:think>", "</mm:think>"];
     let format = "]<]minimax[>[<tool_call></tool_call>";
-    let model = load_minimax(dir.path(), &markers, format, "]~b]ai\n").await?;
+    let model = load_in_format(dir.path(), &markers, format, "]~b]ai\n").await?;
     assert_forces_calls(&model, &["<tool_call>", "</mm:think>"]).await
 }
 
@@ -327,6 +336,8 @@ async fn kimi_vl_reasoning_leaves_the_content() -> anyhow::Result<()> {
             "model": "default",
             "messages": [{ "role": "user", "content": "Go." }],
             "max_tokens": max_tokens,
+            // else the grammar shapes only what follows the reasoning
+            "enable_thinking": false,
             "grammar": { "type": "regex", "value": text.replace('.', "\\.") },
         });
         let expected = (reasoning.to_string(), content.to_string(), Vec::new());
@@ -334,6 +345,124 @@ async fn kimi_vl_reasoning_leaves_the_content() -> anyhow::Result<()> {
         anyhow::ensure!(parts == expected, "{text}, {max_tokens} tokens: {parts:?}");
         let parts = streamed(&model, &request).await?;
         anyhow::ensure!(parts == expected, "{text}, streamed: {parts:?}");
+    }
+    Ok(())
+}
+
+// the byte tokens of the tiny tokenizer follow three special ones
+const FIRST_BYTE: usize = 3;
+// and the markers of a turn follow them
+const LAST_BYTE: u32 = 258;
+const SCRIPT_BIAS: f32 = 15.0;
+const THINK_BUDGET: usize = 6;
+// the budget's push grows by 0.5 a token, so it overcomes the script's soon after this many
+const MOST_REASONING: usize = 64;
+
+/// Makes a model want to write `text` after the last marker, its last byte over and over.
+fn script(text: &'static str) -> std::sync::Arc<dyn inference::CustomLogitsProcessor> {
+    inference::in_place(move |logits, context| {
+        let written = context.iter().rev().position(|id| *id > LAST_BYTE);
+        let written = written.unwrap_or(context.len());
+        let bytes = text.as_bytes();
+        let next = usize::from(bytes[written.min(bytes.len() - 1)]);
+        logits[FIRST_BYTE + next] += SCRIPT_BIAS;
+        Ok(())
+    })
+}
+
+// only the model knows whether it reasons: the prompt is the same for the Thinking and the Instruct model
+#[tokio::test]
+async fn kimi_vl_keeps_a_budget_and_a_schema_beside_its_reasoning() -> anyhow::Result<()> {
+    let dir = crate::kimi_vl_tiny::build_tiny_kimi_vl()?;
+    let model = crate::kimi_vl_tiny::build_hf_cpu(dir.path(), false).await?;
+    let thinks = "\u{25c1}think\u{25b7}Hm";
+    let closes = "\u{25c1}think\u{25b7}Hm.\u{25c1}/think\u{25b7}no";
+    for (name, text, off, budget, schema) in [
+        ("schema", closes, false, None, true),
+        ("schema, no reasoning", "no", false, None, true),
+        ("schema, thinking off", thinks, true, None, true),
+        ("budget", thinks, false, Some(THINK_BUDGET), false),
+        ("budget and schema", thinks, false, Some(THINK_BUDGET), true),
+        (
+            "budget and schema, no reasoning",
+            "no",
+            false,
+            Some(THINK_BUDGET),
+            true,
+        ),
+    ] {
+        let mut request = json!({
+            "model": "default",
+            "messages": [{ "role": "user", "content": "Go." }],
+            "max_tokens": 2 * MOST_REASONING,
+            "temperature": 0.0,
+            "logits_processors": ["script"],
+        });
+        if off {
+            request["enable_thinking"] = false.into();
+        }
+        if let Some(budget) = budget {
+            request["thinking_budget"] = budget.into();
+        }
+        if schema {
+            request["response_format"] = json!({ "type": "json_schema", "json_schema": {
+                "name": "answer", "schema": { "enum": ["yes"] },
+            } });
+        }
+        model.register_logits_processor("script", script(text))?;
+        let (parts, _) = reply(&model, &request).await?;
+        model.unregister_logits_processor("script")?;
+        let (reasoning, content, _) = &parts;
+        let is_reasoned = if off || text == "no" {
+            reasoning.is_empty()
+        } else if budget.is_some() {
+            reasoning.starts_with("Hm") && (THINK_BUDGET..MOST_REASONING).contains(&reasoning.len())
+        } else {
+            reasoning == "Hm."
+        };
+        let is_answered = if schema {
+            content == ANSWER
+        } else {
+            content.starts_with("mm")
+        };
+        anyhow::ensure!(is_reasoned && is_answered, "{name}: {parts:?}");
+        model.register_logits_processor("script", script(text))?;
+        let streamed = streamed(&model, &request).await?;
+        model.unregister_logits_processor("script")?;
+        anyhow::ensure!(
+            streamed == parts,
+            "{name}: {parts:?}\nstreamed {streamed:?}"
+        );
+    }
+    Ok(())
+}
+
+// K3's markers are sections of three tokens each
+#[tokio::test]
+async fn a_thinking_budget_ends_kimi_k3s_reasoning() -> anyhow::Result<()> {
+    let dir = crate::kimi_k3_tiny::build_tiny_kimi_k3(2, None)?;
+    publish_without_template(dir.path(), &KIMI_K3_MARKERS)?;
+    let model = load(dir.path()).await?;
+    let mut request = json!({
+        "model": "default",
+        "messages": [{ "role": "user", "content": "Go." }],
+        "enable_thinking": true,
+        "max_tokens": 4 * MOST_REASONING,
+        "temperature": 0.0,
+        "logits_processors": ["script"],
+    });
+    for budget in [None, Some(THINK_BUDGET)] {
+        if let Some(budget) = budget {
+            request["thinking_budget"] = budget.into();
+        }
+        model.register_logits_processor("script", script("m"))?;
+        let ((reasoning, content, _), _) = reply(&model, &request).await?;
+        model.unregister_logits_processor("script")?;
+        let is_ended = reasoning.len() < MOST_REASONING && content.starts_with("mm");
+        anyhow::ensure!(
+            reasoning.starts_with("mm") && is_ended == budget.is_some(),
+            "{budget:?}: `{reasoning}`, then `{content}`"
+        );
     }
     Ok(())
 }

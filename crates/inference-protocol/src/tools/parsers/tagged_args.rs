@@ -162,7 +162,7 @@ mod tests {
                 matcher.consume_token(token).unwrap();
             }
             assert!(matcher.is_accepting().unwrap(), "{format:?}");
-            let (json, text) = super::super::extract_model_specific_message(reply)
+            let (json, text) = super::super::extract_model_specific_message(reply, None)
                 .unwrap()
                 .unwrap();
             let json: serde_json::Value = serde_json::from_str(&json).unwrap();

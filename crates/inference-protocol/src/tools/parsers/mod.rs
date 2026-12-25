@@ -20,13 +20,13 @@ mod mistral_nemo;
 mod qwen;
 mod tagged_args;
 
-pub(crate) use qwen::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN};
+pub(crate) use qwen::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN, has_bare_values};
 
 use anyhow::Result;
 use llguidance::api::TopLevelGrammar;
 
 use super::{
-    grammar::{lark_string, specialize_strings, specialize_until_rules},
+    grammar::{ReplyGrammar, lark_string, specialize_strings, specialize_until_rules},
     reply::{ReplyFormat, THINK_TAGS},
 };
 use crate::Tool;
@@ -66,6 +66,8 @@ pub enum ToolCallFormat {
     Atem,
     /// `<tool_call>{"name":"...","arguments":{...}}</tool_call>`, or the call as XML or as a name and tagged arguments
     Qwen,
+    /// Qwen's XML calls with every value as it is: `<parameter=KEY>VALUE</parameter>`
+    MiMo,
     /// `<seed:tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></seed:tool_call>`
     Seed,
     /// `<|python_tag|>{"name":"...","parameters":{...}}`
@@ -92,6 +94,8 @@ pub enum ToolCallFormat {
     DeepSeekV32,
     /// `<｜DSML｜tool_calls>` around DSML invocations
     DeepSeekV4,
+    /// `<｜DSML｜ calls>` around DSML invocations whose tag names follow a space
+    DeepSeekV41,
     /// `<function_call>` before a TypeScript block of `functions.NAME({...})`
     MiniMaxText01,
     /// `<tool_calls>` around one `{"name":"...","arguments":{...}}` a line
@@ -158,6 +162,7 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
             Box::new(liquid::LiquidParser),
             Box::new(llama::LlamaParser),
             Box::new(qwen::QwenParser::new(qwen::QWEN_WRAPPER)),
+            Box::new(qwen::QwenParser::new(qwen::MIMO_WRAPPER)),
             Box::new(qwen::QwenParser::new(qwen::SEED_WRAPPER)),
             Box::new(k2_horizon::K2HorizonParser),
             Box::new(hunyuan::HunyuanParser),
@@ -232,6 +237,22 @@ pub fn end_reasoning_first(grammar: &mut TopLevelGrammar, end: &str, tok_trie: &
     *lark = format!("start: {end} \"\\n\"* reply_after_reasoning\n{reply}");
 }
 
+const ANSWER_GRAMMAR: &str = "answer_after_reasoning";
+
+/// Lets a reply under `grammar` open with a reasoning block of its own, which `grammar` does not shape.
+pub fn allow_reasoning_first(grammar: &mut TopLevelGrammar, open: &str, close: &str) {
+    let Some(answer) = grammar.grammars.first_mut() else {
+        return;
+    };
+    let name = answer.name.get_or_insert_with(|| ANSWER_GRAMMAR.into());
+    let mut reply = ReplyGrammar::default();
+    let block = format!("{} {}", lark_string(open), reply.until(close));
+    let mut reply = reply.build(&format!("({block})? @{name}"));
+    // names are unique, and the answer's own rules may refer to its name
+    reply.grammars[0].name = None;
+    grammar.grammars.splice(0..0, reply.grammars);
+}
+
 /// Wrapper tokens the tokenizer has as special tokens become token references in `grammar`; others stay text.
 pub fn specialize_tool_call_grammar(grammar: &mut TopLevelGrammar, tok_trie: &toktrie::TokTrie) {
     let Some(lark) = grammar
@@ -268,6 +289,7 @@ pub(crate) fn reply_format(format: ToolCallFormat) -> Option<&'static ReplyForma
         ToolCallFormat::KimiK3 => Some(&kimi_k3::KIMI_K3),
         ToolCallFormat::DeepSeekV32 => Some(&dsml::DEEPSEEK_V32),
         ToolCallFormat::DeepSeekV4 => Some(&dsml::DEEPSEEK_V4),
+        ToolCallFormat::DeepSeekV41 => Some(&dsml::DEEPSEEK_V41),
         ToolCallFormat::MiniMaxText01 => Some(&minimax::MINIMAX_TEXT_01),
         ToolCallFormat::MiniMaxM1 => Some(&minimax::MINIMAX_M1),
         ToolCallFormat::MiniMaxM2 => Some(&minimax::MINIMAX_M2),
@@ -276,10 +298,23 @@ pub(crate) fn reply_format(format: ToolCallFormat) -> Option<&'static ReplyForma
     }
 }
 
+/// The parsers in order, after the one of the model's own format: MiMo's calls look like Qwen's.
+fn parsers_for(
+    format: Option<ToolCallFormat>,
+) -> impl Iterator<Item = &'static dyn ToolFormatParser> {
+    let own = PARSERS
+        .iter()
+        .filter(move |parser| Some(parser.format()) == format);
+    own.chain(PARSERS.iter()).map(AsRef::as_ref)
+}
+
 /// Try each parser in order to extract tool calls from `message`.
 /// Returns the original message unchanged if no parser matches.
-pub fn process_model_specific_message(message: &str) -> Result<String> {
-    for parser in PARSERS.iter() {
+pub fn process_model_specific_message(
+    message: &str,
+    format: Option<ToolCallFormat>,
+) -> Result<String> {
+    for parser in parsers_for(format) {
         if let Some(json) = parser.parse(message)? {
             return Ok(json);
         }
@@ -287,8 +322,11 @@ pub fn process_model_specific_message(message: &str) -> Result<String> {
     Ok(message.to_string())
 }
 
-pub fn extract_model_specific_message(message: &str) -> Result<Option<(String, String)>> {
-    for parser in PARSERS.iter() {
+pub fn extract_model_specific_message(
+    message: &str,
+    format: Option<ToolCallFormat>,
+) -> Result<Option<(String, String)>> {
+    for parser in parsers_for(format) {
         if let Some(json) = parser.parse(message)? {
             let text = strip_tool_call_segments(message, parser.format());
             return Ok(Some((json, text)));
@@ -299,7 +337,9 @@ pub fn extract_model_specific_message(message: &str) -> Result<Option<(String, S
 
 fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
     match format {
-        ToolCallFormat::Qwen => strip_delimited_segments(message, "<tool_call>", "</tool_call>"),
+        ToolCallFormat::Qwen | ToolCallFormat::MiMo => {
+            strip_delimited_segments(message, "<tool_call>", "</tool_call>")
+        }
         ToolCallFormat::Seed => {
             strip_delimited_segments(message, SEED_TOOL_CALL_OPEN, SEED_TOOL_CALL_CLOSE)
         }

@@ -24,7 +24,7 @@ use crate::{
     },
     tools::{
         ToolCallFormat,
-        parsers::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN},
+        parsers::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN, has_bare_values},
     },
 };
 
@@ -384,6 +384,8 @@ pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat
         Some(ToolCallFormat::DeepSeekV32)
     } else if template.contains("DSML") && template.contains("tool_calls>") {
         Some(ToolCallFormat::DeepSeekV4)
+    } else if template.contains("DSML") && template.contains(" calls>") {
+        Some(ToolCallFormat::DeepSeekV41)
     } else if template.contains("]<]minimax[>[") {
         Some(ToolCallFormat::MiniMaxM3)
     } else if template.contains("<minimax:tool_call>") {
@@ -410,6 +412,8 @@ pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat
         Some(ToolCallFormat::DeepSeek)
     } else if template.contains(SEED_TOOL_CALL_OPEN) && template.contains(SEED_TOOL_CALL_CLOSE) {
         Some(ToolCallFormat::Seed)
+    } else if template.contains("</tool_call>") && has_bare_values(template) {
+        Some(ToolCallFormat::MiMo)
     } else if template.contains("<tool_call>") && template.contains("</tool_call>") {
         Some(ToolCallFormat::Qwen)
     } else {
@@ -1654,6 +1658,7 @@ mod tests {
                 ToolCallFormat::DeepSeekV32,
             ),
             ("<｜DSML｜tool_calls>", ToolCallFormat::DeepSeekV4),
+            ("<｜DSML｜ calls>", ToolCallFormat::DeepSeekV41),
             (
                 "{% set ns = ']<]minimax[>[' %}{{ ns }}<tool_call></tool_call>",
                 ToolCallFormat::MiniMaxM3,

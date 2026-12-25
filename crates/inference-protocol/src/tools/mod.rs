@@ -10,7 +10,7 @@ pub(crate) mod strategy;
 
 use anyhow::Result;
 pub use parsers::ToolCallFormat;
-pub use parsers::{end_reasoning_first, specialize_tool_call_grammar};
+pub use parsers::{allow_reasoning_first, end_reasoning_first, specialize_tool_call_grammar};
 pub use request::*;
 pub use response::*;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
@@ -35,14 +35,11 @@ fn contains_tool_call_prefix(prefix: &str) -> bool {
     parsers::contains_tool_call_prefix(prefix)
 }
 
-fn process_model_specific_message(message: &str) -> Result<String> {
-    parsers::process_model_specific_message(message)
-}
-
 pub struct ToolCallingMatcher {
     tool_choice: ToolChoice,
     known_tool_names: Option<std::collections::HashSet<String>>,
     tools: Option<Arc<Vec<crate::Tool>>>,
+    format: Option<ToolCallFormat>,
 }
 
 // Same as CalledFunction, but has different cases for variations on the names
@@ -117,7 +114,7 @@ impl ToolCallingMatcher {
     pub fn new_with_format(
         tool_choice: ToolChoice,
         tools: Option<&[crate::Tool]>,
-        _preferred_tool_call_format: Option<ToolCallFormat>,
+        format: Option<ToolCallFormat>,
     ) -> anyhow::Result<Self> {
         let selected_tools = match &tool_choice {
             ToolChoice::Builtin(choice) => {
@@ -177,6 +174,7 @@ impl ToolCallingMatcher {
             tool_choice,
             known_tool_names,
             tools: tools_arc,
+            format,
         })
     }
 
@@ -203,7 +201,7 @@ impl ToolCallingMatcher {
             return Ok((false, false));
         }
         let raw_prefix = message_prefix;
-        let message_prefix = process_model_specific_message(message_prefix)?;
+        let message_prefix = parsers::process_model_specific_message(message_prefix, self.format)?;
         let message_prefix = fix_broken_json(&message_prefix)?;
 
         // Check if the prefix could be a JSON serialization of any of the following types.
@@ -243,18 +241,22 @@ impl ToolCallingMatcher {
         if matches!(self.tool_choice, ToolChoice::None) {
             return Ok((Some(message.to_string()), Vec::new()));
         }
-        let (message, content) =
-            if let Some((message, content)) = parsers::extract_model_specific_message(message)? {
-                let content = content.trim_start().to_string();
-                let content = if content.is_empty() {
-                    None
-                } else {
-                    Some(content)
-                };
-                (message, content)
+        let (message, content) = if let Some((message, content)) =
+            parsers::extract_model_specific_message(message, self.format)?
+        {
+            let content = content.trim_start().to_string();
+            let content = if content.is_empty() {
+                None
             } else {
-                (process_model_specific_message(message)?, None)
+                Some(content)
             };
+            (message, content)
+        } else {
+            (
+                parsers::process_model_specific_message(message, self.format)?,
+                None,
+            )
+        };
         let message = fix_broken_json(&message)?;
 
         let mut calls = if let Ok(deser) =

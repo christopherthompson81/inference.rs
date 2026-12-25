@@ -7,8 +7,9 @@ use std::path::Path;
 
 use image::{DynamicImage, Rgb, RgbImage};
 use inference::{
-    AudioInput, GgufModelBuilder, MessageMedia, Model, ModelDType, MultimodalMessages,
-    MultimodalModelBuilder, PagedAttentionMetaBuilder, RequestBuilder, TextMessageRole,
+    AudioInput, GgufModelBuilder, MessageMedia, Model, ModelDType, MultimodalLoaderType,
+    MultimodalMessages, MultimodalModelBuilder, PagedAttentionMetaBuilder, RequestBuilder,
+    TextMessageRole,
 };
 use inference_models_deepseek::{
     bailing_moe_v3_vl::{BailingMoeV3VlConfig, inputs_processor::LingImagePrompt},
@@ -554,6 +555,37 @@ async fn janus_pro_answers_as_transformers() -> anyhow::Result<()> {
     let name = "janus_pro";
     let prompt = JanusProImagePrompt::new(&JanusProConfig::from_json(&config(name)?)?);
     answers_as_published(name, &prompt).await
+}
+
+// told which model it is, the loader has not looked at the config before
+#[tokio::test]
+async fn janus_pro_in_its_original_layout_names_the_converted_weights() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURES).join("janus_pro");
+    let checkpoint = tempfile::tempdir()?;
+    for file in [
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "model.safetensors",
+    ] {
+        std::fs::copy(fixture.join(file), checkpoint.path().join(file))?;
+    }
+    let original = r#"{"architectures": ["MultiModalityCausalLM"], "model_type": "multi_modality",
+        "language_config": {"model_type": "llama"}, "vision_config": {"cls": "CLIPVisionTower"}}"#;
+    std::fs::write(checkpoint.path().join("config.json"), original)?;
+    for arch in [None, Some(MultimodalLoaderType::JanusPro)] {
+        let mut builder =
+            MultimodalModelBuilder::new(checkpoint.path().to_string_lossy()).with_force_cpu();
+        if let Some(arch) = arch {
+            builder = builder.with_loader_type(arch);
+        }
+        let error = builder.build().await.err();
+        let error = format!("{:#}", error.expect("the layout is not supported"));
+        assert!(
+            error.contains("original layout") && error.contains("deepseek-community/Janus-Pro-7B"),
+            "{error}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

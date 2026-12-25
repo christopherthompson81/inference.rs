@@ -96,7 +96,9 @@ mod tests {
         let open = "Let me check.\n<ifm|tool_calls>\n<ifm|tool_call>get_weather\n<ifm|arg_key>city</ifm|arg_key>\n<ifm|arg_value>Paris</ifm|arg_value>\n</ifm|tool_call>\n<ifm|tool_call>{\"name\": \"now\", \"arguments\": {}}</ifm|tool_call>";
         assert_eq!(K2HorizonParser.parse(open).unwrap(), None);
         let closed = format!("{open}\n</ifm|tool_calls>");
-        let (calls, text) = extract_model_specific_message(&closed).unwrap().unwrap();
+        let (calls, text) = extract_model_specific_message(&closed, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&calls).unwrap(),
             json!([

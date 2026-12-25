@@ -53,8 +53,10 @@ pub(crate) struct ReplyFormat {
     /// Reads the calls that `text`, inside a calls section, starts with, and how much of it they took.
     pub read_calls: fn(&str, &[Tool]) -> ReadCalls,
     /// The grammar expression of one call.
-    pub call_rule: fn(&[Tool], &mut ReplyGrammar) -> String,
+    pub call_rule: CallRule,
 }
+
+pub(crate) type CallRule = fn(&[Tool], &mut ReplyGrammar) -> String;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReplyCall {

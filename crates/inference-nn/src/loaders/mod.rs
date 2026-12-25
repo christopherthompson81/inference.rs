@@ -589,6 +589,25 @@ pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedMode
     }
 }
 
+// the `model_type` of DeepSeek's own Janus repositories
+const JANUS_ORIGINAL: &str = "multi_modality";
+
+/// Refuses the config of a Janus Pro repository in DeepSeek's own layout, naming the converted ones.
+pub fn refuse_original_janus(config: &str) -> Result<()> {
+    #[derive(inference_json::FromJson)]
+    struct Layout {
+        model_type: Option<String>,
+    }
+    let layout: Layout = serde_json::from_str(config)?;
+    if layout.model_type.as_deref() == Some(JANUS_ORIGINAL) {
+        anyhow::bail!(
+            "This is Janus Pro in DeepSeek's original layout, which is not supported. Load the converted weights \
+             instead: `deepseek-community/Janus-Pro-7B` or `deepseek-community/Janus-Pro-1B`."
+        );
+    }
+    Ok(())
+}
+
 /// A checkpoint's CTC alignment tokenizer (Nemotron 3.5 Transcribe's word timestamp head), which the loaders carry
 /// inside the model's config under [`ALIGNMENT_TOKENIZER_KEY`].
 pub const ALIGNMENT_TOKENIZER_FILE: &str = "alignment_tokenizer/tokenizer.json";

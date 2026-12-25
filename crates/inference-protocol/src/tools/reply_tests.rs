@@ -61,6 +61,12 @@ const MODELS: &[Model] = &[
         tokens: DSML_TOKENS,
     },
     Model {
+        golden: "deepseek_v41",
+        format: ToolCallFormat::DeepSeekV41,
+        template: Some("inference-protocol/testdata/reply_goldens/deepseek_v41.jinja"),
+        tokens: DSML_TOKENS,
+    },
+    Model {
         golden: "minimax_text_01",
         format: ToolCallFormat::MiniMaxText01,
         template: None,
@@ -579,6 +585,26 @@ fn strict_arguments_follow_the_schema() {
     }
 }
 
+#[test]
+fn deepseek_v41_calls_are_read_in_the_spellings_of_v4_too() {
+    let model = MODELS.iter().find(|m| m.golden == "deepseek_v41").unwrap();
+    let golden = golden(model);
+    let written = golden.replies.iter().find(|r| r.name == "several calls");
+    let written = written.unwrap();
+    for (from, to) in [
+        ("DSML｜ calls>", "DSML｜ tool_calls>"),
+        ("DSML｜ ", "DSML｜"),
+    ] {
+        let reply = written.reply.replace(from, to);
+        let reply = reply.replace("DSML｜calls>", "DSML｜tool_calls>");
+        for size in [1, reply.len()] {
+            let state = state(model, ToolChoice::Auto, &golden.tools, &written.opened);
+            let read = stream(state, reply.as_bytes().chunks(size));
+            assert_eq!(read, written.parts(), "{to}, {size} bytes at a time");
+        }
+    }
+}
+
 // after its response K3 can only call a tool or end, and it may not end
 #[test]
 fn a_required_call_is_due_once_the_response_is_closed() {
@@ -598,6 +624,34 @@ fn a_required_call_is_due_once_the_response_is_closed() {
             .maybe_force_required_grammar(9_000, 10_000, false)
             .is_some()
     );
+}
+
+#[test]
+fn a_reply_may_reason_ahead_of_its_grammar() {
+    let schema = json!({ "type": "object", "properties": { "a": { "type": "integer" } }, "required": ["a"] });
+    let answers = [
+        TopLevelGrammar::from_json_schema(schema),
+        TopLevelGrammar::from_regex(r#"\{"a": ?1\}"#),
+        TopLevelGrammar::from_lark("start: \"{\" key \" 1}\"\nkey: \"\\\"a\\\":\"".to_string()),
+    ];
+    let grammar = Grammar {
+        tokens: &[],
+        special: false,
+    };
+    for mut answer in answers {
+        super::allow_reasoning_first(&mut answer, "[think]", "[/think]");
+        for (reply, fits) in [
+            (r#"{"a": 1}"#, true),
+            (r#"[think]Hm {"b"} [/t[/think]{"a": 1}"#, true),
+            (r#"[think][/think]{"a": 1}"#, true),
+            (r#"[think]Hm {"a": 1}"#, false),
+            (r#"[think]Hm[/think]{"b": 1}"#, false),
+            (r#"Hm[/think]{"a": 1}"#, false),
+        ] {
+            let (accepted, all, done) = grammar.accepts(answer.clone(), reply);
+            assert_eq!(accepted == all && done, fits, "{reply}");
+        }
+    }
 }
 
 #[test]

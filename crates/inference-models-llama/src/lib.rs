@@ -51,7 +51,6 @@ inference_nn::json_config!(
     glm_asr::GlmAsrConfig,
     idefics2::Config,
     idefics3::config::Idefics3Config,
-    janus_pro::JanusProConfig,
     llama4::config::Llama4Config,
     llama::Config,
     llada::LladaConfig,

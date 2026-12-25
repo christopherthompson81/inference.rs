@@ -16,6 +16,7 @@ use hf_hub::{
     api::sync::{ApiError, ApiRepo},
 };
 use inference_models_speech::outetts;
+use inference_nn::loaders::refuse_original_janus;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -25,8 +26,6 @@ use tracing::{debug, info, warn};
 
 const SORTFORMER_NAME: &str = "sortformer";
 const GGUF_EXTENSION: &str = "gguf";
-// the `model_type` of DeepSeek's own Janus repositories
-const JANUS_ORIGINAL: &str = "multi_modality";
 const GPT_OSS: &str = "gpt_oss";
 // a SpeechBrain repo's `config.json` names the inference class that reads it
 const SPEECHBRAIN_INTERFACE: &str = "speechbrain_interface";
@@ -741,13 +740,7 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         }
     })?;
     let cfg: AutoConfig = serde_json::from_str(config)?;
-    // the 1B names its class, the 7B only this
-    if cfg.model_type.as_deref() == Some(JANUS_ORIGINAL) {
-        anyhow::bail!(
-            "`{model_id}` holds Janus Pro in DeepSeek's original layout, which is not supported. Load the converted \
-             weights instead: `deepseek-community/Janus-Pro-7B` or `deepseek-community/Janus-Pro-1B`."
-        );
-    }
+    refuse_original_janus(config).map_err(|error| anyhow::anyhow!("`{model_id}`: {error}"))?;
     if cfg.architectures.is_empty()
         && let Some(tp) = cfg
             .model_type
