@@ -358,3 +358,8 @@ image waited for that. It mixes them now.
 
 What stays: a prompt that goes in whole, without the chunk plan, has nothing reserved. Short of blocks its step fails with
 an error, which takes the other prompts of that step with it.
+
+## Run 22 - 2026-12-24 21:15
+
+The sliding pool now holds the longest image the processor allows, for one request: MiMo V2 (8192 tokens) goes from 85 to 262 blocks, dots3-note (1296 tokens) keeps 137 at 4 sequences and goes from 35 to 59 when serving 1.
+Sizing, planner and tuner take the size from one function, and a memory set too small for it keeps the usual pool. Lib tests 1332 passed, dots3-note, MiMo and Gemma on the CPU and the first two on CUDA pass; the long clip is still refused.

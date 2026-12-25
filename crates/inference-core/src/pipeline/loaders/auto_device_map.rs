@@ -191,7 +191,10 @@ pub fn get_device_layers(
 
             let cache = calculate_cache_config(
                 effective_mem_gpu,
-                CacheMemoryReservations::default(),
+                CacheMemoryReservations {
+                    sliding: cfg.sliding_demand(),
+                    ..Default::default()
+                },
                 Some(cfg.block_size.unwrap_or(DEFAULT_PAGED_ATTENTION_BLOCK_SIZE)),
                 dtype,
                 cfg.cache_type,

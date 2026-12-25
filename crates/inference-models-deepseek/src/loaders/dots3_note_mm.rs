@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::dots3_note::multimodal::{Dots3NoteMmConfig, LM_HEAD, TEXT, model};
+use crate::dots3_note::multimodal::{Dots3NoteMmConfig, LM_HEAD, TEXT, inputs_processor, model};
 
 /// `MultimodalLoader` for dots3-note (`Dots3NoteForCausalLM` with its towers).
 pub struct Dots3NoteMmLoader;
@@ -24,6 +24,17 @@ impl ImageTextLoader for Dots3NoteMmLoader {
 
     fn media(&self, _config: &str) -> Result<Vec<SupportedModality>> {
         Ok(vec![SupportedModality::Vision, SupportedModality::Audio])
+    }
+
+    fn longest_image(
+        &self,
+        config: &str,
+        preprocessor: &PreProcessorConfig,
+        max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        let cfg = Dots3NoteMmConfig::from_json(config)?;
+        let processor = inputs_processor(&cfg, preprocessor, max_edge);
+        Ok(Some(processor.longest_image_tokens(preprocessor)))
     }
 
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

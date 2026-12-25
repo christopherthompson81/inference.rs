@@ -55,3 +55,20 @@ fn glm4_sizing() {
         ((173056, 87040), (2, 32, 32), (256, 3, 64, 4))
     );
 }
+
+#[test]
+fn dots3_note_names_its_longest_image() {
+    let config = include_str!("../dots3_note/published_config.json");
+    let longest = |preprocessor: &str, max_edge| {
+        let preprocessor = serde_json::from_str(preprocessor).unwrap();
+        Dots3NoteMmLoader
+            .longest_image_tokens(config, &preprocessor, max_edge)
+            .unwrap()
+    };
+    assert_eq!(longest("{}", None), Some(1296));
+    let published = r#"{"vision_config": {"max_pixels": 1016064}}"#;
+    assert_eq!(longest(published, None), Some(1296));
+    let halved = r#"{"vision_config": {"max_pixels": 508032}}"#;
+    assert_eq!(longest(halved, None), Some(648));
+    assert_eq!(longest(published, Some(448)), Some(256));
+}

@@ -17,10 +17,12 @@ use inference_core::{GLOBAL_HF_CACHE, IsqType, Topology, TryIntoDType, paged_att
 use inference_nn::loaders::{
     AutoDeviceMapQuantization, DeviceMappedModelLoader, MultimodalModelLoader, companion_model_id,
 };
-use inference_nn::paged_attention;
+use inference_nn::media_inputs::preprocessor_config::PreProcessorConfig;
+use inference_nn::paged_attention::{self, SlidingDemand};
 
 const CONFIG_FILE: &str = "config.json";
 const SENTENCE_TRANSFORMERS_CONFIG: &str = "config_sentence_transformers.json";
+const PREPROCESSOR_CONFIG: &str = "preprocessor_config.json";
 const TOKENIZER_FILE: &str = "tokenizer.json";
 
 #[derive(Debug, Clone, Copy, Serialize, inference_json::FromJson)]
@@ -215,12 +217,18 @@ fn topology_from_model(model: &ModelSelected) -> Result<Option<Topology>> {
     Topology::from_option_path(path)
 }
 
+struct ConfigArtifacts {
+    config: String,
+    sentence_transformers: bool,
+    preprocessor: PreProcessorConfig,
+}
+
 fn load_config_artifacts(
     model_id: &str,
     token_source: &TokenSource,
     hf_revision: Option<String>,
     hf_cache_path: Option<PathBuf>,
-) -> Result<(String, bool)> {
+) -> Result<ConfigArtifacts> {
     let cache = hf_cache_path
         .map(Cache::new)
         .unwrap_or_else(Cache::from_env);
@@ -228,6 +236,10 @@ fn load_config_artifacts(
         read_model_file(model_id, revision, file, token_source, &cache)
     };
     let config = read(model_id, hf_revision.clone(), CONFIG_FILE)?;
+    let preprocessor = read(model_id, hf_revision.clone(), PREPROCESSOR_CONFIG)
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
     let sentence_transformers =
         read(model_id, hf_revision.clone(), SENTENCE_TRANSFORMERS_CONFIG).is_ok();
     // sized as it loads: with the config of the text model it names merged in
@@ -239,7 +251,11 @@ fn load_config_artifacts(
         )?,
         None => config,
     };
-    Ok((config, sentence_transformers))
+    Ok(ConfigArtifacts {
+        config,
+        sentence_transformers,
+        preprocessor,
+    })
 }
 
 // `file` from the directory `model_id` names, or from the Hub through `cache`
@@ -411,6 +427,7 @@ fn calculate_max_context(
     available_vram_bytes: u64,
     dtype: DType,
     paged_attn: bool,
+    longest_image_tokens: Option<usize>,
 ) -> Result<(usize, bool)> {
     let model_cfg = loader.model_config(config)?;
     let native_max_seq_len = model_cfg.max_seq_len();
@@ -437,21 +454,22 @@ fn calculate_max_context(
                 .filter_map(|idx| model_cfg.layer_kv_cache_elements_per_token(idx))
                 .sum::<usize>()
         };
-        let pool_tokens = group.as_ref().map_or(0, |group| {
-            let block = paged_attention::DEFAULT_PAGED_ATTENTION_BLOCK_SIZE;
-            paged_attention::DEFAULT_SLIDING_SEQUENCES
-                * paged_attention::sliding_blocks_per_sequence(
-                    group.window,
-                    paged_attention::DEFAULT_PROMPT_CHUNK_TOKENS,
-                    0,
-                    block,
-                )
-                * block
+        let block = paged_attention::DEFAULT_PAGED_ATTENTION_BLOCK_SIZE;
+        let per_token = elems(false) * dtype_size;
+        let pool_bytes = |longest_image_tokens| {
+            let demand = SlidingDemand {
+                longest_image_tokens,
+                ..Default::default()
+            };
+            group.as_ref().map_or(0, |group| {
+                elems(true) * dtype_size * demand.pool_blocks(group.window, block) * block
+            })
+        };
+        // the load sizes the pool for the image only where the image's own context fits beside it
+        let image = longest_image_tokens.filter(|&image| {
+            pool_bytes(Some(image)) + image * per_token <= remaining_bytes as usize
         });
-        (
-            elems(false) * dtype_size,
-            elems(true) * dtype_size * pool_tokens,
-        )
+        (per_token, pool_bytes(image))
     } else {
         let per_layer =
             2 * model_cfg.num_kv_heads() * model_cfg.k_head_dim().max(model_cfg.v_head_dim());
@@ -523,7 +541,11 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
     }
 
     let hf_cache_path = hf_cache_path_from_model(&req.model);
-    let (config, sentence_transformers) = load_config_artifacts(
+    let ConfigArtifacts {
+        config,
+        sentence_transformers,
+        preprocessor,
+    } = load_config_artifacts(
         &model_id,
         &req.token_source,
         req.hf_revision.clone(),
@@ -560,6 +582,14 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
         TuneKind::Multimodal => &loader_multimodal,
         TuneKind::Embedding => &loader_embedding,
     };
+
+    let max_edge = match &req.model {
+        ModelSelected::MultimodalPlain { max_edge, .. } | ModelSelected::Run { max_edge, .. } => {
+            *max_edge
+        }
+        _ => None,
+    };
+    let longest_image_tokens = loader.longest_image_tokens(&config, &preprocessor, max_edge)?;
 
     // Get preferred candidates based on profile (for determining recommendation)
     let preferred_candidates: Vec<Option<IsqType>> =
@@ -648,6 +678,7 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
             avail_vram_bytes,
             dtype,
             paged_attn,
+            longest_image_tokens,
         )
         .unwrap_or((0, false));
 
