@@ -120,7 +120,7 @@ fn record(
     recording::record_checkpoint_with_shapes(&files, num_layers, absent, shapes, build)
 }
 
-fn tiny_gpt_oss(layers: usize) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn tiny_gpt_oss(layers: usize) -> anyhow::Result<tempfile::TempDir> {
     // Alternating from a sliding layer, as the released checkpoints do.
     let layer_types = (0..layers)
         .map(|layer| ["sliding_attention", "full_attention"][layer % 2])

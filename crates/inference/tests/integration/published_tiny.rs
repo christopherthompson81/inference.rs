@@ -23,7 +23,8 @@ use crate::tiny_harness::{
 #[path = "../support/traces.rs"]
 mod traces;
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/published_tiny");
+pub(crate) const FIXTURES: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/published_tiny");
 const TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
 const GGUF: &str = "model.gguf";
 const GGUF_ALONE: &str = "gguf";
@@ -88,7 +89,7 @@ fn golden(name: &str) -> anyhow::Result<Golden> {
 }
 
 /// The fixture's safetensors checkpoint with `edit` applied to its config.
-fn checkpoint(name: &str, edit: Option<&Value>) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn checkpoint(name: &str, edit: Option<&Value>) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let source = Path::new(FIXTURES);
     for file in TOKENIZER_FILES {

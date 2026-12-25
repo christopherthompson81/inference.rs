@@ -273,7 +273,7 @@ fn k_exaone_expert_shapes() -> HashMap<String, Vec<usize>> {
 }
 
 // recorded with the MTP layer, so the checkpoint carries it at its root
-fn tiny_k_exaone() -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn tiny_k_exaone() -> anyhow::Result<tempfile::TempDir> {
     let staging = tempfile::tempdir()?;
     let config_path = staging.path().join("config.json");
     std::fs::write(&config_path, k_exaone_config().to_string())?;

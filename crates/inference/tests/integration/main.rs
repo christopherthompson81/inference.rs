@@ -46,6 +46,7 @@ mod image_sizes_tiny;
 mod inkling2_dflash2;
 mod inkling2_tiny;
 mod jina_v5_tiny;
+mod kept_prefix_tiny;
 mod kimi_k3_tiny;
 mod kimi_k3_vl_tiny;
 mod kimi_linear_tiny;
