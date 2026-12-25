@@ -38,7 +38,8 @@ const EXAONE_SLIDING_WINDOW: usize = 2;
 // From qwen3_5_moe/ and qwen3_vl_moe/config.json, written by make_tiny.py.
 const MOE_LAYERS: usize = 4;
 const MOE_EXPERTS: usize = 4;
-const MOE_HIDDEN: usize = 128;
+pub const MOE_HIDDEN: usize = 128;
+pub const QWEN3_5_MOE_VOCAB: usize = 265;
 // moe_gemm takes expert widths in multiples of 64
 const MOE_INTERMEDIATE: usize = 64;
 const DENSE_INTERMEDIATE: usize = 128;

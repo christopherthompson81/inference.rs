@@ -404,3 +404,38 @@ Question: what runs an MLA decode with `request indices [2]` for one row?
   a reply ends and whose answer nobody reads. Inferred from the code, not watched.
 - Both builders now share `decode_tiles`. After it the three completions answer, the log has no error, and the test's
   answer after a one-token chunk is that of the whole prompt.
+
+## Run 24 - 2026-12-25 03:31
+
+Question: Run 21's label fault also reached MiniCPM-V over Qwen3.5. Does drafting with it leave the answers alone now, and
+which other models that read media keep recurrent state and draft?
+
+Command: `small_vlm_tiny::minicpmv_answers_the_same_with_refused_drafts` (an external DFlash drafter of random weights, 3
+drafts, 24 tokens, prompts with and without images), then the same with `image_prompt.rs` calling a verify step a decode.
+
+- With the label right the answers are those without drafts, and every prompt has refused drafts. With it wrong the first
+  drafted request fails ("The model failed to process the request"), so the fault gave errors rather than wrong text.
+- MiniCPM-V's config can also turn on Qwen3.5's own MTP head; the tiny checkpoint has no weights for one, so only the external
+  drafter is tested.
+- The others, all through `recurrent_batch_kind_for_input`: Qwen3.5 / 3.6 VL and EXAONE 4.5 (one processor, tested on the GPU
+  after an image), Qwen3.8-Flash-Next VL (the same processor, no test until `flash_next_dflash_keeps_greedy_output`),
+  GLM-5.3-Flash VL, Inkling 2 VL and Ling 3 VL (tested after images).
+- Nemotron Omni, Granite 4 Vision, Granite Speech, LFM2-VL, LFM2-Audio, Kimi K3 VL and the ASR models with recurrent layers label
+  a step prompt or decode only, and take no drafter.
+
+## Run 25 - 2026-12-25 04:10
+
+Question: do the two drafting tests of Run 24 hold on the GPU?
+
+Command: `minicpmv_answers_the_same_with_refused_drafts` and `qwen_vl_tiny::concurrent_cases` with `cuda`, in F32, first with a
+drafter of one full-attention layer, then of one sliding layer (window 32), then with the verify label wrong.
+
+- With the full-attention drafter both failed, for reasons that are not the label:
+  - Qwen3.8-Flash-Next: "cache shape [189, 1, 32, 16] incompatible with key [5, 1, 64]". The drafter's paged layers start at
+    `paged_first_layer: self.cfg.num_layers` (`qwen3_5/speculative.rs`), which is where the QSA indexer's own auxiliary layers
+    start (`qsa_cache_layers_at`), so the drafter writes into the indexer's. Not fixed.
+  - MiniCPM-V: "fattn takes f16, bf16, fp8 e4m3 or quantized (u8) K and V", got F32. A full-attention drafter's paged layers
+    do not run in F32. Not fixed; F32 is a test's dtype, and other dtypes were not tried here.
+- With the sliding drafter, which keeps its K/V in a pool of its own, both pass. The tests use that one, so neither covers a
+  full-attention drafter.
+- With the label wrong MiniCPM-V and the Qwen3.5 MTP cases fail to process, and Flash-Next answers with other tokens.

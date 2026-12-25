@@ -14,9 +14,12 @@ use inference_tensor::{Device, Tensor};
 mod concurrent_cases;
 #[path = "../support/qwen_vl_tiny.rs"]
 mod support;
+#[path = "../support/tiny_drafter.rs"]
+mod tiny_drafter;
 use support::{
-    tiny_exaone4_5, tiny_exaone4_5_mtp, tiny_flash_next_vl, tiny_qwen2_5_vl, tiny_qwen2_vl,
-    tiny_qwen3_5_moe, tiny_qwen3_5_moe_mtp, tiny_qwen3_5_mtp, tiny_qwen3_vl, tiny_qwen3_vl_moe,
+    MOE_HIDDEN, QWEN3_5_MOE_VOCAB, tiny_exaone4_5, tiny_exaone4_5_mtp, tiny_flash_next_vl,
+    tiny_qwen2_5_vl, tiny_qwen2_vl, tiny_qwen3_5_moe, tiny_qwen3_5_moe_mtp, tiny_qwen3_5_mtp,
+    tiny_qwen3_vl, tiny_qwen3_vl_moe,
 };
 
 const PROMPT: &str = "describe";
@@ -40,6 +43,9 @@ const BF16_LOGPROB_TOLERANCE: f32 = 0.25;
 // Long enough for several draft-and-verify rounds.
 const MTP_MAX_LEN: usize = 16;
 const MTP_N_PREDICT: usize = 2;
+const DFLASH_N_PREDICT: usize = 3;
+const DRAFTER_WINDOW: usize = 32;
+const DFLASH_TAPS: [usize; 2] = [1, 3];
 // The verify and decode kernels move BF16 logprobs by up to 0.035 on the tiny Qwen3.5-MoE; a closer top two can swap.
 const MTP_TIE_MARGIN: f32 = 0.1;
 // So a run that parts at once fails instead of comparing nothing.
@@ -461,17 +467,18 @@ async fn mtp_trace(model: &Model, request: RequestBuilder) -> anyhow::Result<Vec
     Ok(steps)
 }
 
-// Greedy verification keeps the target's own tokens, so drafting with the MTP head may only swap a token where the
+// Greedy verification keeps the target's own tokens, so drafting may only swap a token where the
 // target's top two are within rounding (verification runs the multi-token kernels), and the runs part there.
-// The head reads and writes paged KV, so only GPU builds run it.
-async fn builtin_mtp_keeps_greedy_output(checkpoint: tempfile::TempDir) -> anyhow::Result<()> {
-    let plain = builder(checkpoint.path())
+// Drafting reads and writes paged KV, so only GPU builds run it.
+async fn drafts_keep_greedy_output(
+    checkpoint: &Path,
+    drafting: impl FnOnce(MultimodalModelBuilder) -> MultimodalModelBuilder,
+) -> anyhow::Result<()> {
+    let plain = builder(checkpoint)
         .with_dtype(ModelDType::BF16)
         .build()
         .await?;
-    let mtp = builder(checkpoint.path())
-        .with_dtype(ModelDType::BF16)
-        .with_builtin_mtp(Some(MTP_N_PREDICT))
+    let mtp = drafting(builder(checkpoint).with_dtype(ModelDType::BF16))
         .build()
         .await?;
     let requests = || {
@@ -500,7 +507,7 @@ async fn builtin_mtp_keeps_greedy_output(checkpoint: tempfile::TempDir) -> anyho
         };
         anyhow::ensure!(
             close && swap_is_a_tie && agreed >= MTP_MIN_AGREED.min(expected.len()),
-            "MTP drafting changed the greedy output at step {agreed}: {drafted:?} vs {expected:?}"
+            "drafting changed the greedy output at step {agreed}: {drafted:?} vs {expected:?}"
         );
     }
     let verified = |model: &Model| -> anyhow::Result<(usize, usize)> {
@@ -514,9 +521,42 @@ async fn builtin_mtp_keeps_greedy_output(checkpoint: tempfile::TempDir) -> anyho
     let (drafts, proposed) = verified(&mtp)?;
     anyhow::ensure!(
         drafts > 0 && proposed >= drafts,
-        "MTP verified {drafts} drafts of {proposed} tokens"
+        "verified {drafts} drafts of {proposed} tokens"
     );
     Ok(())
+}
+
+async fn builtin_mtp_keeps_greedy_output(checkpoint: tempfile::TempDir) -> anyhow::Result<()> {
+    drafts_keep_greedy_output(checkpoint.path(), |builder| {
+        builder.with_builtin_mtp(Some(MTP_N_PREDICT))
+    })
+    .await
+}
+
+// Refused drafts have the linear attention, the PLE convolutions and the indexer caches to undo after an image too
+async fn flash_next_dflash_keeps_greedy_output() -> anyhow::Result<()> {
+    if !ON_GPU {
+        return Ok(());
+    }
+    let checkpoint = tiny_flash_next_vl()?;
+    let drafter = tiny_drafter::tiny_drafter(
+        &tiny_drafter::DrafterTarget {
+            hidden: MOE_HIDDEN,
+            vocab: QWEN3_5_MOE_VOCAB,
+            taps: &DFLASH_TAPS,
+        },
+        serde_json::json!({
+            "architectures": ["DFlashDraftModel"],
+            "block_size": DFLASH_N_PREDICT + 1,
+            "layer_types": ["sliding_attention"],
+            "sliding_window": DRAFTER_WINDOW,
+        }),
+        None,
+    )?;
+    drafts_keep_greedy_output(checkpoint.path(), |builder| {
+        builder.with_mtp_model(drafter.path().to_string_lossy(), Some(DFLASH_N_PREDICT))
+    })
+    .await
 }
 
 async fn qwen3_5_builtin_mtp_keeps_greedy_output() -> anyhow::Result<()> {
@@ -723,6 +763,7 @@ concurrent_cases!(
         qwen3_5_moe_text_and_image: 388,
         qwen3_5_prompts_sharing_a_cached_prefix_prefill_together: 388,
         flash_next_text_and_image: 394,
+        flash_next_dflash_keeps_greedy_output: 534,
         qwen3_5_builtin_mtp_keeps_greedy_output: 534,
         exaone4_5_builtin_mtp_keeps_greedy_output: 534,
         qwen3_5_moe_builtin_mtp_keeps_greedy_output: 514,
