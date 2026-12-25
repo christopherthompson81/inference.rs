@@ -24,7 +24,8 @@ use crate::utils::{keep_top, penalize, sample_token};
 const START_TEXT: u32 = 255;
 const STOP_TEXT: u32 = 0;
 const START_SPEECH: u32 = 6561;
-const STOP_SPEECH: u32 = 6562;
+/// What T3 says last.
+pub const STOP_SPEECH: u32 = 6562;
 const HEAD_DIM: usize = 64;
 const PERCEIVER_HEADS: usize = 4;
 const EPS: f64 = 1e-5;

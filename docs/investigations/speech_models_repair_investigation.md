@@ -435,3 +435,26 @@ Finding:
 - Speech with the Q5_1 codec comes back word for word from Parakeet.
 
 Implication: bindings were enough. A codec read from a GGUF is held as F32, so the smaller file saves disk and not memory.
+
+## Run 20 - 2026-12-25 00:56
+
+Question: what may the tokens of the deep Chatterbox test differ by on CUDA? It had no limit there, so a pass said nothing.
+
+Command: `speech_published::chatterbox_speaks_as_its_code` on the original model, on the CPU and on CUDA.
+
+Finding:
+
+- The limit is OuteTTS's: where our greedy tokens first leave the reference's, the two tokens' scores, read with the
+  reference's tokens fed and the repetition penalty applied, may be 5e-3 of the largest logit apart. An end that comes
+  early or late counts as a token. The CPU's tokens still have to be equal.
+- Flash cannot be held to its first other token, as it also ranks the places of a block by near ties (Run 18). Each token
+  the reference unmasks in the steps the golden keeps has to be the likeliest of ours, within the same 5e-3.
+- CPU: passes in 872 s. CUDA: all 631 tokens of the five texts are equal, the logits within 1.0e-3. The whole test with both devices
+  passes in 531 s.
+- Broken on purpose, with the penalty left out of the choice: four of the five texts fail at 0.028 to 0.147. The fifth leaves
+  the reference at a near tie of 2e-4 and passes, so one text alone would not do.
+- On CUDA with the CPU left out, three of the five texts go over the limit of the samples, at 0.013 to 0.086: the vocoder's
+  phases sum the small differences of the mels. The test gives CUDA the CPU's mels for that reason and needs both.
+
+Implication: Turbo, Nano and Flash have no recorded reference on this machine any more, so the new limit has not met their
+published weights. Flash's ran on the tiny checkpoint, where a token shifted by one fails it.

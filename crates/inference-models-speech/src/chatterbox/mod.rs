@@ -30,7 +30,7 @@ pub use campplus::CamPlus;
 pub use flow::Flow;
 pub use s3_tokenizer::S3Tokenizer;
 pub use spelled::spelled;
-pub use t3::T3;
+pub use t3::{STOP_SPEECH, T3};
 pub use text::{LANGUAGES, ids, language, tidied};
 pub use vocoder::Vocoder;
 pub use voice_encoder::VoiceEncoder;
