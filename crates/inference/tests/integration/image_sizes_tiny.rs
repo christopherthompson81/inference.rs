@@ -60,6 +60,8 @@ const KEEPING: [&str; 8] = [
     "internvl",
     "step3_vl",
 ];
+// what LLaVA's tiny tokenizer spells `<image>` in, more than its picture takes
+const SPELLED_PLACEHOLDER: usize = 8;
 const SHORT_REPLY: usize = 3;
 // longer than the blocks a prefix is kept in
 const LONG_PROMPT: &str =
@@ -147,19 +149,28 @@ fn built() -> Vec<(&'static str, Build)> {
     ]
 }
 
-fn lengthen(config: &mut serde_json::Value) {
+fn set_context(config: &mut serde_json::Value, context: usize) {
     for (key, value) in config.as_object_mut().into_iter().flatten() {
-        if key == "max_position_embeddings" {
-            *value = CONTEXT.into();
+        if ["max_position_embeddings", "model_max_length"].contains(&key.as_str()) {
+            *value = context.into();
         }
-        lengthen(value);
+        set_context(value, context);
     }
 }
 
 async fn load(dir: &Path, kept_prefixes: Option<usize>, paged_attn: bool) -> anyhow::Result<Model> {
+    load_with_context(dir, CONTEXT, kept_prefixes, paged_attn).await
+}
+
+async fn load_with_context(
+    dir: &Path,
+    context: usize,
+    kept_prefixes: Option<usize>,
+    paged_attn: bool,
+) -> anyhow::Result<Model> {
     let path = dir.join("config.json");
     let mut config = serde_json::from_slice(&std::fs::read(&path)?)?;
-    lengthen(&mut config);
+    set_context(&mut config, context);
     std::fs::write(path, config.to_string())?;
     let builder = MultimodalModelBuilder::new(dir.to_string_lossy())
         .with_dtype(ModelDType::F32)
@@ -277,6 +288,37 @@ async fn prefix_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<V
     Ok(faults)
 }
 
+// A prompt that its picture takes one token past the context is refused, one that fits is not.
+async fn context_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
+    let request = || image_request("Describe.", vec![picture(PLAIN)], 1);
+    let model = load(dir.path(), None, false).await?;
+    let tokens = model
+        .send_chat_request(request())
+        .await?
+        .usage
+        .prompt_tokens;
+    let mut faults = Vec::new();
+    for context in [tokens + SPELLED_PLACEHOLDER, tokens - 1] {
+        let model = load_with_context(dir.path(), context, None, false).await?;
+        let answer = model.send_chat_request(request()).await;
+        let right = match &answer {
+            Ok(_) => context > tokens,
+            Err(Error::Api(e)) => {
+                let named = format!("tokens exceed the {context}-token context");
+                context < tokens
+                    && e.kind == ApiErrorKind::InvalidRequest
+                    && e.message.contains(&named)
+            }
+            Err(_) => false,
+        };
+        if !right {
+            let answer = answer.map(|_| "answered");
+            faults.push(format!("{name}, {tokens} tokens in {context}: {answer:?}"));
+        }
+    }
+    Ok(faults)
+}
+
 async fn assert_faultless<F>(
     checkpoints: Vec<(String, anyhow::Result<tempfile::TempDir>)>,
     faults: fn(String, tempfile::TempDir) -> F,
@@ -334,6 +376,13 @@ async fn a_kept_prefix_changes_no_built_models_answer() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_prefix_changes_no_fixture_models_answer() -> anyhow::Result<()> {
     assert_faultless(fixture_checkpoints()?, prefix_faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_past_the_context_is_refused() -> anyhow::Result<()> {
+    let mut checkpoints = built_checkpoints();
+    checkpoints.extend(fixture_checkpoints()?);
+    assert_faultless(checkpoints, context_faults).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

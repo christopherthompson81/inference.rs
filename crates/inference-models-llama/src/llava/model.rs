@@ -461,13 +461,7 @@ impl Model {
                 .collect::<MultimodalEncoderOutputs>();
             return layout.splice_embeddings(&result, &encoder_outputs);
         }
-        result =
-            splice_llava_image_embeddings(result, input_ids, &image_features, num_image_tokens)?;
-        let (_, seq_len) = input_ids.dims2()?;
-        if seq_len > self.config.text_config.max_length {
-            result = result.i((.., ..self.config.text_config.max_length, ..))?
-        }
-        Ok(result)
+        splice_llava_image_embeddings(result, input_ids, &image_features, num_image_tokens)
     }
 }
 
@@ -550,7 +544,7 @@ impl MultimodalModel for Model {
         self.llm.cache()
     }
     fn max_seq_len(&self) -> usize {
-        self.config.text_config.max_length
+        self.config.text_config.max_position_embeddings
     }
 
     fn config(&self) -> &ModelConfigMetadata {

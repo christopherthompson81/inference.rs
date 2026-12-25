@@ -145,6 +145,20 @@ fn take_audio(audio: &mut AudioInput) -> AudioInput {
     }
 }
 
+fn is_generative(category: &ModelCategory) -> bool {
+    matches!(
+        category,
+        ModelCategory::Text | ModelCategory::Multimodal { .. }
+    )
+}
+
+fn over_context(tokens: usize, max_len: usize) -> String {
+    format!(
+        "the prompt's {tokens} tokens exceed the {max_len}-token context the model was loaded with (a device or setting \
+         can cap it below the model's window; the load log says which)"
+    )
+}
+
 // Fields of the request message the per-choice loop needs after the message itself is consumed for the prompt.
 struct MessageExtras {
     is_chat: bool,
@@ -1303,10 +1317,7 @@ impl Engine {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             (pipeline.category(), pipeline.get_metadata().max_seq_len)
         };
-        let is_generative = matches!(
-            category,
-            ModelCategory::Text | ModelCategory::Multimodal { .. }
-        );
+        let is_generative = is_generative(&category);
         if !(is_generative || matches!(category, ModelCategory::Embedding))
             || prompt_tokens.len() <= max_len
         {
@@ -1315,10 +1326,8 @@ impl Engine {
         if !truncate_sequence {
             return Err(Box::new(Response::ValidationError(
                 format!(
-                    "the prompt's {} tokens exceed the {max_len}-token context the model was loaded with (a device or \
-                     setting can cap it below the model's window; the load log says which), perhaps consider using \
-                     `truncate_sequence`?",
-                    prompt_tokens.len()
+                    "{}, perhaps consider using `truncate_sequence`?",
+                    over_context(prompt_tokens.len(), max_len)
                 )
                 .into(),
             )));
@@ -1640,7 +1649,19 @@ impl Engine {
             } else {
                 Response::InternalError(error.into())
             })
-        })
+        })?;
+        // the prompt was fitted to the context before its placeholders became the media's tokens
+        let (len, max_len) = (seq.get_toks().len(), pipeline.get_metadata().max_seq_len);
+        if is_generative(&pipeline.category()) && len > max_len {
+            return Err(Box::new(Response::ValidationError(
+                format!(
+                    "{}, and a prompt is not truncated within its images, audio and video",
+                    over_context(len, max_len)
+                )
+                .into(),
+            )));
+        }
+        Ok(())
     }
 
     fn assign_recurrent_slot(&self, seq: &mut Sequence) -> Result<(), Box<Response>> {
