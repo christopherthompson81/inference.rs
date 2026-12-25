@@ -14,6 +14,8 @@ const AT_ONCE: usize = 8;
 #[cfg(feature = "cuda")]
 const AT_ONCE_ON_CUDA: usize = 4;
 const TOLERANCE: f32 = 1e-3;
+// the FP8 kernels read and write BF16: alone, a CUDA prefill and decode of the same tokens already differ by 2e-2
+const CUDA_TOLERANCES: &[(&str, f32)] = &[("glm_moe_dsa_fp8", 5e-2)];
 const REQUESTS: [&str; 4] = ["short", "long", "late", "media"];
 // each prompt's first position in the token sequence, its length and the steps asked for
 const SHORT: (usize, usize, usize) = (3, 4, 4);
@@ -96,6 +98,10 @@ async fn faults_on(model: &TinyModel, device: Option<&'static str>, paged: bool)
         Ok(loaded) => loaded,
         Err(e) => return vec![(case("load"), format!("{e:#}"))],
     };
+    let wider = CUDA_TOLERANCES.iter().find(|(name, _)| *name == model.name);
+    let tolerance = wider
+        .filter(|_| device.is_some())
+        .map_or(TOLERANCE, |(_, tolerance)| *tolerance);
     let alone = alone(&loaded, model.medium).await;
     let together = together(&loaded, model.medium).await;
     let mut faults = Vec::new();
@@ -103,7 +109,7 @@ async fn faults_on(model: &TinyModel, device: Option<&'static str>, paged: bool)
         let what = match (alone, together) {
             (Ok(alone), Ok(together)) => {
                 let apart = apart(&alone, &together);
-                if apart < TOLERANCE {
+                if apart < tolerance {
                     continue;
                 }
                 let tokens = |steps: &Steps| steps.iter().map(|top| top[0]).collect::<Vec<_>>();
