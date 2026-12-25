@@ -10,7 +10,7 @@ use crate::vision_models::media_host::media_processor_with_placeholder;
 const SPECIAL_TOKENS: &[&str] = &[];
 
 processor_factory!(DeepSeekV4VlLoader => |model_config, _, _, _| {
-    let cfg = Config::parse(model_config).expect("invalid DeepSeek-V4 vision config");
+    let cfg = Config::parse(model_config)?;
     let inputs = DeepSeekV4VlInputsProcessor::new(cfg);
     let placeholder = Some(IMAGE_PLACEHOLDER.to_string());
     media_processor_with_placeholder(inputs, SPECIAL_TOKENS, MessagesAction::Keep, placeholder)

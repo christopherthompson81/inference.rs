@@ -34,7 +34,7 @@ pub(crate) trait MultimodalProcessorFactory {
         processor_config: Option<ProcessorConfig>,
         preprocessor_config: PreProcessorConfig,
         max_edge: Option<u32>,
-    ) -> Arc<dyn Processor + Send + Sync>;
+    ) -> Result<Arc<dyn Processor + Send + Sync>>;
 }
 
 pub use inference_nn::loaders::MultimodalLoaderType;
@@ -102,12 +102,15 @@ macro_rules! multimodal_loader_dispatch {
                 match self {
                     $(
                         $(#[cfg(feature = $feature)])?
-                        Self::$variant => Ok($loader.get_processor(
-                            model_config,
-                            processor_config,
-                            preprocessor_config,
-                            max_edge,
-                        )),
+                        Self::$variant => anyhow::Context::with_context(
+                            $loader.get_processor(
+                                model_config,
+                                processor_config,
+                                preprocessor_config,
+                                max_edge,
+                            ),
+                            || format!("reading the configs of a `{self}` model"),
+                        ),
                         $(
                             #[cfg(not(feature = $feature))]
                             Self::$variant => anyhow::bail!(

@@ -124,14 +124,12 @@ fn diffusion_gemma_processor(
 }
 
 processor_factory!(Gemma4Loader => |model_config, processor_config, preprocessor_config, _| {
-    let inputs = gemma4_processor(model_config, processor_config, &preprocessor_config)
-        .expect("Failed to read the Gemma 4 configs");
+    let inputs = gemma4_processor(model_config, processor_config, &preprocessor_config)?;
     media_processor(inputs, SPECIAL_TOKENS, TEMPLATE_ACTION)
 });
 
 processor_factory!(DiffusionGemmaLoader => |model_config, processor_config, preprocessor_config, _| {
-    let inputs = diffusion_gemma_processor(model_config, processor_config, &preprocessor_config)
-        .expect("Failed to read the DiffusionGemma configs");
+    let inputs = diffusion_gemma_processor(model_config, processor_config, &preprocessor_config)?;
     media_processor(inputs, SPECIAL_TOKENS, TEMPLATE_ACTION)
 });
 

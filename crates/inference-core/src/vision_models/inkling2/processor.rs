@@ -8,7 +8,7 @@ use crate::vision_models::media_host::media_processor_with_placeholder;
 const SPECIAL_TOKENS: &[&str] = &[IMAGE_PAD_TOKEN];
 
 processor_factory!(Inkling2VlLoader => |model_config, _, _, _| {
-    let cfg = Config::parse(model_config).expect("Failed to parse Inkling 2 config");
+    let cfg = Config::parse(model_config)?;
     let inputs = Inkling2VlInputsProcessor::new(&cfg, MAX_IMAGE_CELLS);
     // the chat template writes one pad a picture, which the inputs processor expands to one a cell
     let placeholder = Some(IMAGE_PAD_TOKEN.to_string());

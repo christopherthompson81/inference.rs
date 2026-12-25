@@ -14,7 +14,7 @@ const KIMI_K3_SPECIAL_TOKENS: &[&str] = &[
 const KIMI_K3_IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
 
 processor_factory!(KimiK3VlLoader => |model_config, _, _, _| {
-    let cfg = Config::from_json(model_config).expect("Failed to parse Kimi-K3 config");
+    let cfg = Config::from_json(model_config)?;
     media_processor_with_placeholder(
         KimiK3VlInputsProcessor::new(cfg),
         KIMI_K3_SPECIAL_TOKENS,

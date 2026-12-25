@@ -13,7 +13,7 @@ const MINIMAX_M3_SPECIAL_TOKENS: &[&str] = &[
 const MINIMAX_M3_IMAGE_PLACEHOLDER: &str = "]<]image[>[";
 
 processor_factory!(MinimaxM3VlLoader => |model_config, _, _, _| {
-    let cfg = Config::from_json(model_config).expect("Failed to parse MiniMax-M3 VL config");
+    let cfg = Config::from_json(model_config)?;
     media_processor_with_placeholder(
         MinimaxM3VlInputsProcessor::new(cfg),
         MINIMAX_M3_SPECIAL_TOKENS,

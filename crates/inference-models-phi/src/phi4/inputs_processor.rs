@@ -9,6 +9,7 @@ use std::{
     sync::Arc,
 };
 
+use anyhow::Context;
 use image::{DynamicImage, GenericImage, GenericImageView, Rgba};
 use inference_audio::AudioInput;
 use inference_audio::fft::{Complex32, Complex64, plan_forward_f64};
@@ -263,19 +264,20 @@ pub struct Phi4MMInputsProcessor {
 }
 
 impl Phi4MMInputsProcessor {
-    pub fn new(pre_processor_config: &PreProcessorConfig) -> Self {
-        Self {
-            audio_compression_rate: pre_processor_config
-                .audio_compression_rate
-                .expect("audio_compression_rate"),
-            audio_downsample_rate: pre_processor_config
-                .audio_downsample_rate
-                .expect("audio_downsample_rate"),
-            audio_feat_stride: pre_processor_config
-                .audio_feat_stride
-                .expect("audio_feat_stride"),
+    pub fn new(pre_processor_config: &PreProcessorConfig) -> anyhow::Result<Self> {
+        let needed = |setting: Option<usize>, key| {
+            setting.with_context(|| format!("the preprocessor config has no `{key}`"))
+        };
+        let config = pre_processor_config;
+        Ok(Self {
+            audio_compression_rate: needed(
+                config.audio_compression_rate,
+                "audio_compression_rate",
+            )?,
+            audio_downsample_rate: needed(config.audio_downsample_rate, "audio_downsample_rate")?,
+            audio_feat_stride: needed(config.audio_feat_stride, "audio_feat_stride")?,
             eightk_method: "fillzero".to_string(),
-        }
+        })
     }
 }
 

@@ -13,10 +13,7 @@ use crate::vision_models::media_host::media_processor;
 macro_rules! step_vl_processor {
     ($loader:ty, $config:ty) => {
         processor_factory!($loader => |model_config, _, _, _| {
-            let cfg = <$config>::from_json(model_config)
-                .expect("Failed to parse the Step vision config")
-                .step_vl()
-                .expect("The loader checked the Step vision config");
+            let cfg = <$config>::from_json(model_config)?.step_vl()?;
             let prompt = StepImagePrompt::new(&cfg);
             media_processor(ImagePromptProcessor(Box::new(prompt)), &[], MessagesAction::Keep)
         });

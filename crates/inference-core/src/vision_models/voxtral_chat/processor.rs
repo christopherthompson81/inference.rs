@@ -8,7 +8,7 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor;
 
 processor_factory!(VoxtralChatLoader => |model_config, _, _, _| {
-    let cfg = VoxtralChatConfig::from_json(model_config).expect("Failed to parse Voxtral config");
+    let cfg = VoxtralChatConfig::from_json(model_config)?;
     media_processor(
         VoxtralChatInputsProcessor::new(cfg),
         &[AUDIO_TOKEN],

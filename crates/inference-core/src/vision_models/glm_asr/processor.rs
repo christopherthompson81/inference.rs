@@ -6,7 +6,7 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor;
 
 processor_factory!(GlmAsrLoader => |model_config, _, _, _| {
-    let cfg = GlmAsrConfig::from_json(model_config).expect("Failed to parse GLM-ASR config");
+    let cfg = GlmAsrConfig::from_json(model_config)?;
     // the repo's template writes each audio part's placeholders itself
     media_processor(
         GlmAsrInputsProcessor::new(cfg),

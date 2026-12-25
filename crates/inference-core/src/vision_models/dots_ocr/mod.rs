@@ -8,7 +8,7 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor;
 
 processor_factory!(DotsOcrLoader => |model_config, _, _, _| {
-    let cfg = DotsOcrConfig::from_json(model_config).expect("Failed to parse dots.ocr config");
+    let cfg = DotsOcrConfig::from_json(model_config)?;
     let prompt = DotsOcrImagePrompt::new(&cfg);
     media_processor(ImagePromptProcessor(Box::new(prompt)), &[], MessagesAction::Keep)
 });

@@ -8,7 +8,7 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor;
 
 processor_factory!(GraniteSpeechLoader => |model_config, _, _, _| {
-    let cfg = Config::from_json(model_config).expect("Failed to parse Granite Speech config");
+    let cfg = Config::from_json(model_config)?;
     // its chat template renders a message's text only
     media_processor(
         GraniteSpeechInputsProcessor::new(cfg),

@@ -8,7 +8,7 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor;
 
 processor_factory!(YoutuVlLoader => |model_config, _, _, _| {
-    let cfg = YoutuVlConfig::from_json(model_config).expect("Failed to parse Youtu-VL config");
+    let cfg = YoutuVlConfig::from_json(model_config)?;
     let prompt = YoutuImagePrompt::new(&cfg);
     media_processor(ImagePromptProcessor(Box::new(prompt)), &[], MessagesAction::Keep)
 });

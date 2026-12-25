@@ -13,7 +13,7 @@ use crate::vision_models::media_host::MediaProcessor;
 const TASK_TOKENS: &[&str] = &["<|grounding|>", "<|ref|>", "<|/ref|>"];
 
 processor_factory!(DeepseekOcrLoader => |model_config, _, _, _| {
-    let cfg = Config::from_json(model_config).expect("Failed to parse DeepSeek-OCR config");
+    let cfg = Config::from_json(model_config)?;
     // the chat template writes one `<image>` per image, which the inputs processor expands to its tokens
     Arc::new(MediaProcessor {
         inputs: Arc::new(DeepseekOcrInputsProcessor::new(cfg)),

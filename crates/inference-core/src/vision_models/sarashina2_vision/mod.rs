@@ -11,8 +11,7 @@ use crate::vision_models::media_host::media_processor;
 const TEMPLATE_IMAGE_PART: &str = "'image'";
 
 processor_factory!(Sarashina2VisionLoader => |model_config, _, _, _| {
-    let cfg = Sarashina2VisionConfig::from_json(model_config)
-        .expect("Failed to parse Sarashina2-Vision config");
+    let cfg = Sarashina2VisionConfig::from_json(model_config)?;
     media_processor(
         ImagePromptProcessor(Box::new(SarashinaImagePrompt::new(&cfg))),
         &[],

@@ -48,7 +48,7 @@ impl Processor for Glm4vProcessor {
 }
 
 processor_factory!(Glm4vLoader => |model_config, _, _, _| {
-    let cfg = Glm4vConfig::from_json(model_config).expect("Failed to parse GLM-4V config");
+    let cfg = Glm4vConfig::from_json(model_config)?;
     let v = &cfg.vision_config;
     Arc::new(Glm4vProcessor {
         inputs: Arc::new(Glm4vInputsProcessor::new(Glm4vProcessorMeta {
@@ -66,7 +66,7 @@ processor_factory!(Glm4vLoader => |model_config, _, _, _| {
 });
 
 processor_factory!(Glm4vMoeLoader => |model_config, _, _, _| {
-    let cfg = Glm4vMoeConfig::from_json(model_config).expect("Failed to parse GLM-4V-MoE config");
+    let cfg = Glm4vMoeConfig::from_json(model_config)?;
     let v = &cfg.vision_config;
     Arc::new(Glm4vProcessor {
         inputs: Arc::new(Glm4vInputsProcessor::new(Glm4vProcessorMeta {

@@ -150,3 +150,17 @@ falls back to `processor_config.json` as the load does.
 
 Not covered: the activation estimate of the device map still sizes the vision tower by the model config's value, and
 EmbeddingGemma 2 takes its budget from the model config (published: 280 in both).
+
+## Run 8 - 2026-12-25 01:17
+
+Question: which models crash on a config their input processor cannot parse, as llava-interleave did in Run 6?
+
+Command: `a_config_no_processor_can_read_is_an_error_that_names_the_model`: every multimodal model's processor is made from
+`{}` and from a config whose text, vision and audio parts are numbers.
+
+Finding: all that parse the config, more than 45 of them (55 places that panicked), and by missing settings Idefics 2,
+Mistral 3 and Phi-4 multimodal.
+
+Change: the factories return an error, and the one place that picks a model's factory adds the model's name. The LLaVA
+loaders no longer parse the config early for this; `llava_interleave_is_refused_by_name` still passes. Making one factory
+panic again, or leaving the name out, fails the test. Tiny LLaVA, Gemma 3 and MERaLiON-2 pass on the CPU.

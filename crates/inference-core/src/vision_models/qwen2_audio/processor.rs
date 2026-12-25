@@ -8,7 +8,7 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor;
 
 processor_factory!(Qwen2AudioLoader => |model_config, _, _, _| {
-    let cfg = Qwen2AudioConfig::from_json(model_config).expect("Failed to parse Qwen2-Audio config");
+    let cfg = Qwen2AudioConfig::from_json(model_config)?;
     media_processor(
         Qwen2AudioInputsProcessor::new(cfg.spec(), AUDIO_TOKEN),
         &[AUDIO_TOKEN],
@@ -17,8 +17,7 @@ processor_factory!(Qwen2AudioLoader => |model_config, _, _, _| {
 });
 
 processor_factory!(AudioFlamingo3Loader => |model_config, _, _, _| {
-    let cfg = AudioFlamingo3Config::from_json(model_config)
-        .expect("Failed to parse Audio Flamingo 3 config");
+    let cfg = AudioFlamingo3Config::from_json(model_config)?;
     // the repo's template writes `<sound>` for each audio part
     media_processor(
         Qwen2AudioInputsProcessor::new(cfg.spec(), SOUND_TOKEN),
