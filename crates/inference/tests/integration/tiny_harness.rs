@@ -8,9 +8,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use inference::{
-    ChatRequest, Model, ModelDType, MultimodalMessages, PagedAttentionMetaBuilder, PromptInput,
-    PromptLogitsRequest, RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder,
-    VideoInput,
+    ChatRequest, GgufModelBuilder, Model, ModelDType, MultimodalMessages,
+    PagedAttentionMetaBuilder, PromptInput, PromptLogitsRequest, RequestBuilder, TextMessageRole,
+    TextMessages, TextModelBuilder, VideoInput,
 };
 use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
 use inference_quant::requantize::{
@@ -711,6 +711,125 @@ pub(crate) fn insert_dsa_indexer_weights(
             rand_tensor(rng, &[kpool, dims.index_head_dim], 0.2)?,
         );
     }
+    Ok(())
+}
+
+/// The two tokens [`check_mtp_indexer`]'s models choose between, so that a draft is taken about every other time.
+const INDEXER_ANSWERS: [usize; 2] = [5, 6];
+const INDEXER_STEPS: usize = 40;
+const INDEXER_DRAFTS: usize = 2;
+/// What scales the MTP layer's attention, whose share in a draft is small with random weights.
+const INDEXER_ATTENTION: f64 = 20.0;
+const COUNT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+const COUNT_POLLS: usize = 25;
+
+/// The MTP layer at `mtp` reads the keys its own indexer selects: turning the selection round changes which drafts are
+/// taken and no answer, a GGUF drafts as its checkpoint, and a checkpoint without that indexer still drafts.
+pub(crate) async fn check_mtp_indexer(
+    dir: &Path,
+    mtp: &str,
+    device: Option<&str>,
+    prompt: &[u32],
+) -> anyhow::Result<()> {
+    let weights = inference_tensor::safetensors::load(dir.join("model.safetensors"), &Device::Cpu)?;
+    let head = weights["lm_head.weight"].clone();
+    let (vocab, hidden) = head.dims2()?;
+    let row = head.get(0)?.to_vec1::<f32>()?;
+    let mut two = vec![0f32; vocab * hidden];
+    for (token, sign) in std::iter::zip(INDEXER_ANSWERS, [1.0, -1.0]) {
+        for (to, from) in two[token * hidden..].iter_mut().zip(&row) {
+            *to = sign * from;
+        }
+    }
+    let indexer = format!("{mtp}.self_attn.indexer.");
+    let scorer = format!("{indexer}weights_proj.weight");
+    let mut counts = Vec::new();
+    let mut answers = Vec::new();
+    for variant in ["plain", "own", "turned", "gguf", "without"] {
+        let mut weights = weights.clone();
+        weights.insert(
+            "lm_head.weight".to_string(),
+            Tensor::from_vec(two.clone(), (vocab, hidden), &Device::Cpu)?,
+        );
+        let output = weights[&format!("{mtp}.self_attn.o_proj.weight")].clone();
+        weights.insert(
+            format!("{mtp}.self_attn.o_proj.weight"),
+            (output * INDEXER_ATTENTION)?,
+        );
+        match variant {
+            "turned" => {
+                let turned = weights[&scorer].neg()?;
+                weights.insert(scorer.clone(), turned);
+            }
+            "without" => weights.retain(|name, _| !name.starts_with(&indexer)),
+            _ => {}
+        }
+        let copy = tempfile::tempdir()?;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            std::fs::copy(entry.path(), copy.path().join(entry.file_name()))?;
+        }
+        inference_tensor::safetensors::save(&weights, copy.path().join("model.safetensors"))?;
+        let place = copy.path().to_string_lossy().into_owned();
+        macro_rules! built {
+            ($builder:expr) => {{
+                let builder = $builder
+                    .with_dtype(ModelDType::F32)
+                    .with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+                let builder = match device {
+                    Some(device) => builder.with_device(device),
+                    None => builder.with_force_cpu(),
+                };
+                match variant {
+                    "plain" => builder.build().await?,
+                    _ => {
+                        let builder = builder.with_builtin_mtp(Some(INDEXER_DRAFTS));
+                        builder.build().await?
+                    }
+                }
+            }};
+        }
+        let model = if variant == "gguf" {
+            let gguf = convert_hf_to_gguf_tempdir(copy.path(), "indexer.gguf", "default")?;
+            let files = vec!["indexer.gguf"];
+            built!(
+                GgufModelBuilder::new(gguf.path().to_string_lossy(), files)
+                    .with_tok_model_id(place)
+            )
+        } else {
+            built!(TextModelBuilder::new(place))
+        };
+        let answer = greedy_decode(&model, prompt, INDEXER_STEPS).await?;
+        answers.push(answer.iter().map(|(token, _)| *token).collect::<Vec<_>>());
+        if variant == "plain" {
+            continue;
+        }
+        // the last step is counted after the answer leaves
+        let mut count = (0, 0);
+        for _ in 0..COUNT_POLLS {
+            tokio::time::sleep(COUNT_POLL).await;
+            let stats = model.speculative_stats()?.data;
+            count = (
+                stats.iter().map(|stats| stats.draft_tokens_proposed).sum(),
+                stats.iter().map(|stats| stats.draft_tokens_accepted).sum(),
+            );
+        }
+        eprintln!("{variant}: {} of {} drafts taken", count.1, count.0);
+        counts.push(count);
+    }
+    anyhow::ensure!(
+        answers.iter().all(|answer| *answer == answers[0]),
+        "drafts changed the answer: {answers:?}"
+    );
+    let [own, turned, gguf, without] = counts[..] else {
+        anyhow::bail!("four models draft");
+    };
+    anyhow::ensure!(own != turned, "the MTP layer's selection changes nothing");
+    anyhow::ensure!(
+        own == gguf,
+        "a GGUF drafts {gguf:?}, its checkpoint {own:?}"
+    );
+    anyhow::ensure!(without.0 > 0, "no draft without the MTP layer's indexer");
     Ok(())
 }
 

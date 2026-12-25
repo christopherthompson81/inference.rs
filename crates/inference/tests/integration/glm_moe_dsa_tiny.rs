@@ -16,7 +16,7 @@ use crate::tiny_harness::total_drafts;
 use crate::tiny_harness::{
     DsaIndexerDims, MlaDims, PackedMoeDims, ReferenceLogits, assert_decode_close,
     assert_logprobs_close, assert_matches_reference_logits, blockwise_fp8_weights,
-    convert_hf_to_gguf_tempdir, greedy_decode, insert_dense_swiglu_weights,
+    check_mtp_indexer, convert_hf_to_gguf_tempdir, greedy_decode, insert_dense_swiglu_weights,
     insert_dsa_indexer_weights, insert_mla_weights, insert_packed_moe_weights, load_hf_cpu,
     near_one as near_one_std, prompt_logprobs, rand_tensor, run_transformers_reference,
     transformers_golden,
@@ -291,6 +291,21 @@ fn build_tiny_glm_dsa_with_mtp(
                 weight_std: WEIGHT_STD,
             },
         )?;
+        insert_dsa_indexer_weights(
+            rng,
+            &mut weights,
+            &p,
+            DsaIndexerDims {
+                hidden: HIDDEN,
+                q_lora: Q_LORA,
+                index_heads: INDEX_HEADS,
+                index_head_dim: INDEX_HEAD_DIM,
+                weight_std: WEIGHT_STD,
+                norm_std: 0.1,
+                bias_std: 0.1,
+                kpool: None,
+            },
+        )?;
     }
 
     let f32_weights = weights
@@ -522,6 +537,17 @@ async fn glm_moe_dsa_tiny_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
 
 #[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 const MTP_N_PREDICT: usize = 2;
+
+#[tokio::test]
+async fn glm_moe_dsa_tiny_mtp_selects_keys_through_its_indexer() -> anyhow::Result<()> {
+    let device = cfg!(feature = "cuda").then_some("cuda:0");
+    if device.is_some() && inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let dir = build_tiny_glm_dsa_with_mtp(SPARSE_TOPK, true, true)?;
+    let mtp = format!("model.layers.{LAYERS}");
+    check_mtp_indexer(dir.path(), &mtp, device, &SPARSE_PROMPT).await
+}
 
 // GPU builds disable CPU PagedAttention, which MTP requires.
 #[cfg(not(any(all(feature = "cuda", target_family = "unix"), feature = "metal")))]

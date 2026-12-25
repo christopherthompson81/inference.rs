@@ -152,8 +152,16 @@ impl GlmMoeDsaConfig {
         }
     }
 
-    /// Resolves per-layer `"full"` (`true`) vs `"shared"` (`false`) indexer schedule.
+    /// The layers that select keys through an indexer of their own; the MTP layer, which no schedule lists, does.
     pub fn dsa_full_layers(&self) -> Vec<bool> {
+        let mut full = self.stack_full_layers();
+        full.resize(self.num_hidden_layers, true);
+        full.extend(std::iter::repeat_n(true, self.mtp_layers()));
+        full
+    }
+
+    /// Resolves per-layer `"full"` (`true`) vs `"shared"` (`false`) indexer schedule.
+    fn stack_full_layers(&self) -> Vec<bool> {
         if let Some(types) = &self.indexer_types {
             return types
                 .iter()
