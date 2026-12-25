@@ -16049,7 +16049,7 @@
       },
       "SerializedSession": {
         "type": "object",
-        "description": "Wire format. Images and video frames are base64 PNGs.",
+        "description": "Wire format. Images and video frames are base64 PNGs, a video's sound a base64 WAV of 32-bit floats.",
         "required": [
           "messages"
         ],
@@ -16085,6 +16085,13 @@
           "sampled_indices"
         ],
         "properties": {
+          "audio": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The video's own sound, absent when it had none."
+          },
           "fps": {
             "type": "number",
             "format": "double"

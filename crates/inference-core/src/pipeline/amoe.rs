@@ -236,6 +236,9 @@ impl MetadataMixin for AnyMoePipeline {
     fn generation_defaults(&self) -> Option<crate::ModelGenerationDefaults> {
         get_mut_arcmutex!(self.target).generation_defaults()
     }
+    fn denoises_by_schedule(&self) -> bool {
+        get_mut_arcmutex!(self.target).denoises_by_schedule()
+    }
     fn tokenizer(&self) -> Option<Arc<tokenizers::Tokenizer>> {
         get_mut_arcmutex!(self.target).tokenizer()
     }

@@ -1002,12 +1002,13 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 
 ## `SerializedVideo`
 
-| Field | Type |
-| --- | --- |
-| `fps` | `float` |
-| `frames` | `list[str]` |
-| `sampled_indices` | `list[int]` |
-| `total_num_frames` | `int` |
+| Field | Type | Default |
+| --- | --- | --- |
+| `audio` | `str \| None` | optional |
+| `fps` | `float` | required |
+| `frames` | `list[str]` | required |
+| `sampled_indices` | `list[int]` | required |
+| `total_num_frames` | `int` | required |
 
 
 ## `SpeculativeUsageResponse`

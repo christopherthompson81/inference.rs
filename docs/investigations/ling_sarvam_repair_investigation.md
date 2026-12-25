@@ -386,3 +386,21 @@ The moves do not grow along an answer. Implication: rounding between kernels, no
 
 Seen beside it, with and without `--mtp`: stopping the server logs `step - Model failed with error: flashinfer_mla_decode
 metadata for 1 rows has request indices [2] ...` once, after the last answer. Not looked into.
+
+## Run 23 - 2026-12-25 03:13
+
+Command: `inference serve --format gguf` on the Ling-3.0-tiny-base Q4_K_M GGUF (RTX 3090), three completions of one prompt of
+40 repeated sentences, then SIGINT; `kimi_linear_tiny::a_prompt_chunk_of_one_token_scores_as_one_chunk_on_cuda`.
+Question: what runs an MLA decode with `request indices [2]` for one row?
+
+- Not the shutdown. Before the fix all three completions fail with that error and the client gets a 500; nothing is logged at
+  the stop. The tiny test fails too ("The model failed to process the request").
+- The step is a prompt step of one token. MLA layers take it through the decode kernel, which reads one unsplit tile a row.
+  The metadata of decode steps plans that for the standard backend, but a prompt step's still planned tiles of 256 tokens of
+  K/V, so any row holding more than 256 tokens had two or more.
+- A prompt step has one token when a prompt chunk or a prefix cache hit leaves one: hybrid models (Ling 3, Kimi-Linear) end a
+  chunk at the last full block, so there a prompt one token longer than its blocks is enough.
+- The error seen "once, after the last answer" was most likely the prefill of the finished reply, which the engine queues when
+  a reply ends and whose answer nobody reads. Inferred from the code, not watched.
+- Both builders now share `decode_tiles`. After it the three completions answer, the log has no error, and the test's
+  answer after a one-token chunk is that of the whole prompt.

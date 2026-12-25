@@ -496,6 +496,11 @@ pub trait BlockDiffusionMixin {
         false
     }
 
+    /// Whether the checkpoint's schedule alone decides how tokens are drawn, so a request's sampling options do nothing.
+    fn denoises_by_schedule(&self) -> bool {
+        false
+    }
+
     /// Hand the model the checkpoint's raw `generation_config.json` (the source of truth
     /// for denoising parameters). No-op for other models.
     fn configure_block_diffusion(&self, _generation_config_json: &str) {}

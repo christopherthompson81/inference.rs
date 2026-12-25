@@ -770,7 +770,7 @@ The loads the manager keeps, by model id.
 
 ## `SerializedSession`
 
-Wire format. Images and video frames are base64 PNGs.
+Wire format. Images and video frames are base64 PNGs, a video's sound a base64 WAV of 32-bit floats.
 
 | Field | Type | Default |
 | --- | --- | --- |

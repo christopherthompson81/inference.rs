@@ -97,7 +97,7 @@ println!("{}", response.choices[0].message.content.as_ref().unwrap());
 This section is about DiffusionGemma.
 
 - **Streaming is bursty.** Output arrives one block (256 tokens by default, set by the checkpoint's `canvas_length`) at a time, after that block's denoising loop converges, rather than token by token.
-- **Sampling is the diffusion schedule.** The temperature ramp, entropy-bound acceptance, and stopping thresholds come from the checkpoint's `generation_config.json`. Request-level `temperature`, `top_p`, and penalties are ignored. `max_tokens` still caps output length.
+- **Sampling is the diffusion schedule.** The temperature ramp, entropy-bound acceptance, and stopping thresholds come from the checkpoint's `generation_config.json`. A request's `temperature`, `top_p`, `seed`, penalties and the like are ignored, and the log names those it set (once per combination). `max_tokens` still caps output length.
 - **Stats split differently.** Prompt T/s measures the encoder prefill alone; decode T/s is the effective denoising throughput (committed tokens over denoising time).
 - **Thinking is off unless asked for.** Pass `enable_thinking: true`. DiffusionGemma's channel-tag reasoning is parsed into the reasoning field, like other thinking models.
 - **Tool calling** works through the model's native format, including calls spanning block boundaries. Grammar-constrained generation is NOT enforced during denoising, so `tool_choice: required`, named tools, and JSON schema outputs are unconstrained: the model relies on its trained formatting instead. (Per-token grammars are incompatible with parallel token refinement.)

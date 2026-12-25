@@ -97,10 +97,9 @@ pub mod text_models_inputs_processor {
         },
         device_map::DeviceMapper,
         flashinfer::{
-            decode_split_capacity_pages as flashinfer_decode_split_capacity_pages,
-            decode_split_pages as flashinfer_decode_split_pages, flashinfer_metadata,
-            flashinfer_paged_kv, flashinfer_tile_plan, flashinfer_view,
-            make_paged_kv_decode_tensors, make_paged_kv_tensors,
+            decode_tiles as flashinfer_decode_tiles, flashinfer_metadata, flashinfer_paged_kv,
+            flashinfer_tile_plan, flashinfer_view, make_paged_kv_decode_tensors,
+            make_paged_kv_tensors,
         },
         gdn::RecurrentBatchKind,
         get_mut_arcmutex,
@@ -475,21 +474,22 @@ pub mod text_models_inputs_processor {
                     block_size,
                     block_tables.len() * max_block_table_len,
                 )?;
-            let decode_split_pages = flashinfer_decode_split_pages(
+            let standard_backend =
+                paged_attn_metadata.attention_backend == AttentionBackendKind::Standard;
+            let (split_pages, tiles_per_row) = flashinfer_decode_tiles(
+                standard_backend,
                 block_size,
                 block_tables.len(),
                 paged_attn_metadata.prefill_key_value_heads,
                 paged_context_lens_for_fi.iter().copied().max().unwrap_or(0),
+                max_block_table_len,
             );
-            let tiles_per_row = max_block_table_len
-                .max(1)
-                .div_ceil(flashinfer_decode_split_capacity_pages(block_size));
             let (request_indices, kv_tile_indices, o_indptr, kv_chunk_size, block_valid_mask) =
                 make_paged_kv_decode_tensors(
                     &block_tables,
                     &paged_context_lens_for_fi,
                     block_size,
-                    Some(decode_split_pages),
+                    split_pages,
                     block_tables.len() * tiles_per_row,
                 )?;
             let block_tables = _make_tensor_with_pad(
@@ -574,20 +574,19 @@ pub mod text_models_inputs_processor {
                     block_size,
                     full_block_tables.len() * full_max_block_table_len,
                 )?);
-                let full_decode_split_pages = flashinfer_decode_split_pages(
+                let (full_split_pages, full_tiles_per_row) = flashinfer_decode_tiles(
+                    standard_backend,
                     block_size,
                     full_block_tables.len(),
                     paged_attn_metadata.prefill_key_value_heads,
                     full_context_lens_for_fi.iter().copied().max().unwrap_or(0),
+                    full_max_block_table_len,
                 );
-                let full_tiles_per_row = full_max_block_table_len
-                    .max(1)
-                    .div_ceil(flashinfer_decode_split_capacity_pages(block_size));
                 let full_decode_tensors = Some(make_paged_kv_decode_tensors(
                     &full_block_tables,
                     &full_paged_attn_context_lens,
                     block_size,
-                    Some(full_decode_split_pages),
+                    full_split_pages,
                     full_block_tables.len() * full_tiles_per_row,
                 )?);
                 let full_block_tables_tensor = _make_tensor_with_pad(
