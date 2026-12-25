@@ -22,6 +22,9 @@ pub struct ToolCallResponse {
     #[serde(rename = "type")]
     pub tp: ToolCallType,
     pub function: CalledFunction,
+    /// The `namespace` of the tool's definition, where the model called the tool by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[cfg(test)]
@@ -38,6 +41,7 @@ mod tests {
                 name: "foo".to_string(),
                 arguments: "{}".to_string(),
             },
+            namespace: None,
         };
 
         let json = serde_json::to_value(&resp).unwrap();

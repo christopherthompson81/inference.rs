@@ -605,6 +605,76 @@ fn deepseek_v41_calls_are_read_in_the_spellings_of_v4_too() {
     }
 }
 
+// the published encoder writes such a tool as `ns::name` and splits the called name again
+#[test]
+fn deepseek_v41_calls_a_tool_by_its_namespace() {
+    let model = MODELS.iter().find(|m| m.golden == "deepseek_v41").unwrap();
+    let template = ChatTemplateValue(Either::Left(crates_file(model.template.unwrap())));
+    let tools: Vec<Tool> = serde_json::from_value(json!([
+        {"type": "function", "namespace": "sky", "function": {"name": "look"}},
+        {"type": "function", "function": {"name": "find", "namespace": {"name": "maps", "description": "Places"}}},
+        {"type": "function", "function": {"name": "plain::spelled"}},
+        {"type": "function", "function": {"name": "bare"}},
+    ]))
+    .unwrap();
+    let user = IndexMap::from([
+        ("role".to_string(), Either::Left("user".to_string())),
+        ("content".to_string(), Either::Left("Hi".to_string())),
+    ]);
+    let prompt = apply_chat_template_to(
+        vec![user],
+        true,
+        Some(false),
+        None,
+        &template,
+        None,
+        None,
+        None,
+        tools.clone(),
+    )
+    .unwrap();
+    let called = [
+        ("sky::look", Some(("look", Some("sky")))),
+        ("maps::find", Some(("find", Some("maps")))),
+        ("plain::spelled", Some(("plain::spelled", None))),
+        ("bare", Some(("bare", None))),
+        ("maps::look", None),
+        ("sky::bare", None),
+    ];
+    for (written, expected) in called {
+        let block = format!(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{written}\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        );
+        let mut read = state(model, ToolChoice::Auto, &tools, "</think>");
+        feed(&mut read, format!("\n\n{block}").as_bytes());
+        read.finalize();
+        let parsed = read
+            .finalize_for_response("", Some(String::new()), None, None)
+            .unwrap();
+        let calls = parsed.tool_calls.iter();
+        let calls = calls.map(|call| (call.function.name.as_str(), call.namespace.as_deref()));
+        assert_eq!(
+            calls.collect::<Vec<_>>(),
+            Vec::from_iter(expected),
+            "{written}"
+        );
+
+        assert_eq!(
+            prompt.contains(&format!("\"name\": \"{written}\"")),
+            expected.is_some()
+        );
+        let mut required = state(model, ToolChoice::Required, &tools, "</think>");
+        feed(&mut required, b"\n\n");
+        let required = required.maybe_force_required_grammar(9, 9, true).unwrap();
+        let grammar = Grammar {
+            tokens: model.tokens,
+            special: false,
+        };
+        let (accepted, all, _) = grammar.accepts(required, &block);
+        assert_eq!(accepted == all, expected.is_some(), "{written}");
+    }
+}
+
 // after its response K3 can only call a tool or end, and it may not end
 #[test]
 fn a_required_call_is_due_once_the_response_is_closed() {

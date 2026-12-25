@@ -273,6 +273,7 @@ impl ToolCallingMatcher {
                     name: deser.name,
                     arguments: serde_json::to_string(&deser.parameters)?,
                 },
+                namespace: None,
             }]
         } else if let Ok(deser) = serde_json::from_str::<Vec<CalledFunctionParameters>>(&message) {
             deser
@@ -288,6 +289,7 @@ impl ToolCallingMatcher {
                             name: deser.name,
                             arguments: serde_json::to_string(&deser.parameters)?,
                         },
+                        namespace: None,
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?

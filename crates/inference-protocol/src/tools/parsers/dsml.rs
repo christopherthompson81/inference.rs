@@ -12,7 +12,7 @@ use crate::{
         grammar::{JSON_TYPES, ReplyGrammar, lark_string, string_choices},
         reply::{
             Arguments, CallRule, Cursor, Mark, ReadCalls, ReplyCall, ReplyFormat, Section, THINK,
-            THINK_CLOSE, THINK_TAGS, Unread,
+            THINK_CLOSE, THINK_TAGS, Unread, qualified_name,
         },
     },
 };
@@ -71,7 +71,7 @@ pub(crate) const DEEPSEEK_V32: ReplyFormat = dsml(
         calls_open("<｜DSML｜function_calls>"),
         calls_close("</｜DSML｜function_calls>"),
     ],
-    |tools, grammar| call_rule("", tools, grammar),
+    |tools, grammar| call_rule("", bare_name, tools, grammar),
 );
 
 pub(crate) const DEEPSEEK_V4: ReplyFormat = dsml(
@@ -81,7 +81,7 @@ pub(crate) const DEEPSEEK_V4: ReplyFormat = dsml(
         calls_open("<｜DSML｜tool_calls>"),
         calls_close("</｜DSML｜tool_calls>"),
     ],
-    |tools, grammar| call_rule("", tools, grammar),
+    |tools, grammar| call_rule("", bare_name, tools, grammar),
 );
 
 pub(crate) const DEEPSEEK_V41: ReplyFormat = dsml(
@@ -96,7 +96,7 @@ pub(crate) const DEEPSEEK_V41: ReplyFormat = dsml(
         calls_open("<｜DSML｜tool_calls>"),
         calls_close("</｜DSML｜tool_calls>"),
     ],
-    |tools, grammar| call_rule(TAG_SPACE, tools, grammar),
+    |tools, grammar| call_rule(TAG_SPACE, qualified_name, tools, grammar),
 );
 
 /// Reads a tag's start and gives the space before its name, which the closing tag repeats.
@@ -137,8 +137,17 @@ fn read_calls(text: &str, _tools: &[Tool]) -> ReadCalls {
     Ok((vec![ReplyCall { name, arguments }], cursor.position()))
 }
 
-/// `space` stands before the tag names.
-fn call_rule(space: &str, tools: &[Tool], grammar: &mut ReplyGrammar) -> String {
+fn bare_name(tool: &Tool) -> String {
+    tool.function.name.clone()
+}
+
+/// `space` stands before the tag names, and `name` is what the prompt calls a tool.
+fn call_rule(
+    space: &str,
+    name: fn(&Tool) -> String,
+    tools: &[Tool],
+    grammar: &mut ReplyGrammar,
+) -> String {
     let parameter = |grammar: &mut ReplyGrammar, name: Option<&str>, schema: Option<&Value>| {
         parameter_rule(space, grammar, name, schema)
     };
@@ -147,7 +156,7 @@ fn call_rule(space: &str, tools: &[Tool], grammar: &mut ReplyGrammar) -> String 
         .map(|tool| {
             let open = lark_string(&format!(
                 "{TAG_OPEN}{space}invoke name=\"{}\">\n",
-                tool.function.name
+                name(tool)
             ));
             let arguments = grammar.arguments(tool, &parameter);
             let close = lark_string(&format!("{TAG_CLOSE}{space}invoke>\n"));

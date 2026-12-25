@@ -164,6 +164,7 @@ fn tool_call(id: &str, name: &str) -> ToolCallResponse {
             name: name.to_string(),
             arguments: "{\"word\":\"ok\"}".to_string(),
         },
+        namespace: None,
     }
 }
 

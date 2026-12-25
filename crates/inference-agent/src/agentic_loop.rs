@@ -1569,6 +1569,7 @@ mod tests {
                 name: "get_weather".to_string(),
                 arguments: r#"{"city":"Paris"}"#.to_string(),
             },
+            namespace: None,
         };
         append_assistant_tool_calls(&mut messages, std::slice::from_ref(&tool_call));
 
@@ -1590,6 +1591,7 @@ mod tests {
                 name: "lookup".to_string(),
                 arguments: "{}".to_string(),
             },
+            namespace: None,
         };
         let chunk = inference_core::ChatCompletionChunkResponse {
             id: "chunk".to_string(),

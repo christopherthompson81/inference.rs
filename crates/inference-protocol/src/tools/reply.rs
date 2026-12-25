@@ -458,6 +458,28 @@ pub(crate) struct ReplyToolCallStrategy {
     sent_content: usize,
 }
 
+/// Stands between a tool's namespace and its name where a model writes both.
+const NAMESPACE_SEPARATOR: &str = "::";
+
+/// The `namespace` that a client gave beside a tool's function or in it, as a name or an object with one.
+fn tool_namespace(tool: &Tool) -> Option<&str> {
+    let namespace = [&tool.extra, &tool.function.extra]
+        .into_iter()
+        .find_map(|fields| fields.get("namespace").filter(|value| !value.is_null()))?;
+    namespace.get("name").unwrap_or(namespace).as_str()
+}
+
+/// A tool's name with its namespace, as models that know namespaces are shown it.
+pub(crate) fn qualified_name(tool: &Tool) -> String {
+    let name = &tool.function.name;
+    match tool_namespace(tool) {
+        Some(namespace) if !name.contains(NAMESPACE_SEPARATOR) => {
+            format!("{namespace}{NAMESPACE_SEPARATOR}{name}")
+        }
+        _ => name.clone(),
+    }
+}
+
 impl ReplyToolCallStrategy {
     /// `tools` are the ones that may be called.
     pub(crate) fn new(format: &'static ReplyFormat, tools: &[Tool]) -> Self {
@@ -470,11 +492,17 @@ impl ReplyToolCallStrategy {
         }
     }
 
-    fn may_call(&self, name: &str) -> bool {
-        self.reader
-            .tools
-            .iter()
-            .any(|tool| tool.function.name == name)
+    /// The tool's own name and the namespace that `called` gives with it; `None` where it is no tool here.
+    fn resolve<'a>(&self, called: &'a str) -> Option<(&'a str, Option<&'a str>)> {
+        let mut tools = self.reader.tools.iter();
+        if tools.any(|tool| tool.function.name == called) {
+            return Some((called, None));
+        }
+        let (namespace, name) = called.split_once(NAMESPACE_SEPARATOR)?;
+        let mut tools = self.reader.tools.iter();
+        tools
+            .any(|tool| tool.function.name == name && tool_namespace(tool) == Some(namespace))
+            .then_some((name, Some(namespace)))
     }
 
     /// Calls and the end of their section, after `opening`.
@@ -592,7 +620,7 @@ impl ToolCallStrategy for ReplyToolCallStrategy {
         self.reader
             .calls
             .iter()
-            .any(|call| self.may_call(&call.name))
+            .any(|call| self.resolve(&call.name).is_some())
     }
 
     fn stops_after_complete_tool_call(&self) -> bool {
@@ -602,22 +630,25 @@ impl ToolCallStrategy for ReplyToolCallStrategy {
     fn finalize_tool_calls(&mut self) -> Vec<ToolCallResponse> {
         std::mem::take(&mut self.reader.calls)
             .into_iter()
-            .filter(|call| {
-                let known = self.may_call(&call.name);
-                if !known {
+            .filter_map(|call| {
+                let resolved = self.resolve(&call.name);
+                if resolved.is_none() {
                     tracing::warn!("Dropping a call of `{}`, which is no tool here", call.name);
                 }
-                known
+                let (name, namespace) = resolved?;
+                let function = CalledFunction {
+                    name: name.to_string(),
+                    arguments: call.arguments,
+                };
+                Some((function, namespace.map(str::to_string)))
             })
             .enumerate()
-            .map(|(index, call)| ToolCallResponse {
+            .map(|(index, (function, namespace))| ToolCallResponse {
                 index,
                 id: format!("call-{}", Uuid::new_v4()),
                 tp: ToolCallType::Function,
-                function: CalledFunction {
-                    name: call.name,
-                    arguments: call.arguments,
-                },
+                function,
+                namespace,
             })
             .collect()
     }

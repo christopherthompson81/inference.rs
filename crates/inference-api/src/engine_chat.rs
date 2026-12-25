@@ -34,7 +34,7 @@ use crate::{
     media_source::MediaAttachments,
     openai::{
         ChatAudioParams, ChatCompletionRequest, Grammar, JsonSchemaResponseFormat, Message,
-        OpenAiToolSurface, ReplyAudioOrder, ReplyModality, ResponseFormat,
+        OpenAiToolSurface, ReplyAudioOrder, ReplyModality, ResponseFormat, ToolCall,
         normalize_chat_completion_tools, normalize_responses_tools, validate_openai_tool_choice,
     },
     registry::HostTools,
@@ -200,6 +200,21 @@ fn parse_reasoning_controls(
     Ok((enable_thinking, effort))
 }
 
+/// A call of the conversation's history as templates read it.
+fn template_tool_call(call: &ToolCall) -> IndexMap<String, Value> {
+    let id = call.id.as_ref().unwrap_or(&call.function.name);
+    let function = json!({ "name": call.function.name, "arguments": call.function.arguments });
+    let mut fields = IndexMap::from([
+        ("id".to_string(), Value::from(id.as_str())),
+        ("type".to_string(), Value::from("function")),
+        ("function".to_string(), function),
+    ]);
+    if let Some(namespace) = &call.namespace {
+        fields.insert("namespace".to_string(), Value::from(namespace.as_str()));
+    }
+    fields
+}
+
 fn insert_reasoning_content(output: &mut IndexMap<String, MessageContent>, message: &Message) {
     if let Some(reasoning_content) = &message.reasoning_content {
         output.insert(
@@ -351,34 +366,8 @@ async fn parse_request_inner(
                         // Add tool_calls for assistant messages that have them
                         if let Some(ref tool_calls) = message.tool_calls {
                             // Convert tool_calls to Vec<IndexMap<String, Value>> for Jinja template
-                            let tool_calls_vec: Vec<IndexMap<String, Value>> = tool_calls
-                                .iter()
-                                .map(|tc| {
-                                    let mut tc_map = IndexMap::new();
-                                    // Use provided ID or fallback to function name
-                                    let id =
-                                        tc.id.clone().unwrap_or_else(|| tc.function.name.clone());
-                                    tc_map.insert("id".to_string(), Value::String(id));
-                                    tc_map.insert(
-                                        "type".to_string(),
-                                        Value::String("function".to_string()),
-                                    );
-                                    let mut function_map = serde_json::Map::new();
-                                    function_map.insert(
-                                        "name".to_string(),
-                                        Value::String(tc.function.name.clone()),
-                                    );
-                                    function_map.insert(
-                                        "arguments".to_string(),
-                                        Value::String(tc.function.arguments.clone()),
-                                    );
-                                    tc_map.insert(
-                                        "function".to_string(),
-                                        Value::Object(function_map),
-                                    );
-                                    tc_map
-                                })
-                                .collect();
+                            let tool_calls_vec: Vec<IndexMap<String, Value>> =
+                                tool_calls.iter().map(template_tool_call).collect();
                             message_map
                                 .insert("tool_calls".to_string(), Either::Right(tool_calls_vec));
                         }
@@ -1350,6 +1339,22 @@ mod tests {
         assert!(parse_reasoning_controls(None, Some("extreme")).is_err());
         assert!(parse_reasoning_controls(Some(true), Some("off")).is_err());
         assert!(parse_reasoning_controls(Some(false), Some("high")).is_err());
+    }
+
+    #[test]
+    fn a_called_tool_keeps_its_namespace_in_the_history() {
+        let call = json!({
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "find", "arguments": "{}"},
+            "namespace": "maps"
+        });
+        let read: ToolCall = serde_json::from_value(call.clone()).unwrap();
+        assert_eq!(json!(template_tool_call(&read)), call);
+        let mut call = call;
+        call.as_object_mut().unwrap().shift_remove("namespace");
+        let read: ToolCall = serde_json::from_value(call.clone()).unwrap();
+        assert_eq!(json!(template_tool_call(&read)), call);
     }
 
     #[test]
