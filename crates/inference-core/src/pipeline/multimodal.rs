@@ -430,6 +430,14 @@ impl MultimodalLoader {
             (processor, preprocessor_config, tokenizer)
         };
 
+        if let Some(cfg) = paged_attn_config.as_mut() {
+            cfg.longest_image_tokens = self.inner.longest_image_tokens(
+                &config,
+                &preprocessor_config,
+                self.config.max_edge,
+            )?;
+        }
+
         let matformer = super::loading::load_matformer_slice(
             self.config.matformer_config_path.as_deref(),
             self.config.matformer_slice_name.as_deref(),

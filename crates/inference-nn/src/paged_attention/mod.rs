@@ -175,6 +175,9 @@ pub struct PagedAttentionConfig {
     /// The prompt chunk the scheduler was told to run (`--max-prefill-chunk-tokens`), which a load sizes for in place
     /// of planning one.
     pub prompt_chunk_tokens: Option<usize>,
+    /// The longest image the model's processor makes, which a sliding group's pool holds whole; `None` where its usual
+    /// size does.
+    pub longest_image_tokens: Option<usize>,
     /// The rows a speculative verify step runs a sequence (the anchor and its drafts), 1 without a proposer: the load
     /// reserves what each row past the first holds in its captured graphs.
     pub speculative_query_rows: usize,
@@ -230,6 +233,29 @@ pub struct SlidingDemand {
     pub sequences: Option<usize>,
     pub prompt_chunk_tokens: Option<usize>,
     pub verify_rows: usize,
+    pub longest_image_tokens: Option<usize>,
+}
+
+impl SlidingDemand {
+    /// The pool's blocks: the sequences' own, or as many as one request holds while its longest image goes in whole.
+    pub fn pool_blocks(&self, window: usize, block_size: usize) -> usize {
+        // shorter chunks leave the pool its size: an image or a clip goes in whole and borrows what they do not need
+        let prompt_chunk = (self.prompt_chunk_tokens)
+            .map_or(DEFAULT_PROMPT_CHUNK_TOKENS, |tokens| {
+                tokens.max(DEFAULT_PROMPT_CHUNK_TOKENS)
+            });
+        let per_sequence =
+            sliding_blocks_per_sequence(window, prompt_chunk, self.verify_rows, block_size);
+        let image = (self.longest_image_tokens).map_or(0, |tokens| {
+            sliding_blocks_per_sequence(window, tokens, 0, block_size)
+        });
+        // and the pool's null block
+        (self.sequences() * per_sequence).max(image) + 1
+    }
+
+    fn sequences(&self) -> usize {
+        self.sequences.unwrap_or(DEFAULT_SLIDING_SEQUENCES).max(1)
+    }
 }
 
 /// The tokens a scheduler's prompt chunk holds unless set otherwise.
@@ -272,6 +298,7 @@ impl PagedAttentionConfig {
             need_floor: false,
             draft_head_isq: None,
             prompt_chunk_tokens: None,
+            longest_image_tokens: None,
             speculative_query_rows: 1,
             speculative_auto_depth: false,
             drafter_windows: None,
@@ -412,12 +439,17 @@ impl PagedAttentionConfig {
             primary_device_bytes,
             secondary_device_bytes: self.mapped_activation_memory_reservation_bytes,
             late_weight_bytes: 0,
-            sliding: SlidingDemand {
-                sequences: self.serving_capacity,
-                prompt_chunk_tokens: self.prompt_chunk_tokens,
-                verify_rows: self.speculative_query_rows,
-            },
+            sliding: self.sliding_demand(),
         })
+    }
+
+    pub fn sliding_demand(&self) -> SlidingDemand {
+        SlidingDemand {
+            sequences: self.serving_capacity,
+            prompt_chunk_tokens: self.prompt_chunk_tokens,
+            verify_rows: self.speculative_query_rows,
+            longest_image_tokens: self.longest_image_tokens,
+        }
     }
 }
 
@@ -601,8 +633,66 @@ pub const KV_CACHE_NOT_ENOUGH_MEMORY: &str = "not enough memory is left";
 /// Unlike CUDA with dedicated VRAM where unused memory is wasted, Metal's wired buffers
 /// compete with the OS and CPU for the same physical RAM. On CUDA this is ignored.
 /// If `None` on Metal, falls back to `config.max_seq_len()`.
+///
+/// A sliding pool made larger for the model's longest image goes back to its usual size where the memory set does not
+/// hold both it and that image's own context.
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_cache_config(
+    mem_gpu: MemoryGpuConfig,
+    memory_reservations: CacheMemoryReservations,
+    block_size: Option<usize>,
+    dtype: DType,
+    cache_type: PagedCacheType,
+    cache_layers: &PagedCacheLayers,
+    config: &dyn ModelConfigLike,
+    device: &Device,
+    layer_devices: &[Option<Device>],
+    silent: bool,
+    model_weight_size_in_bytes: Option<usize>,
+    max_num_tokens: Option<usize>,
+    kv_on_host: bool,
+) -> anyhow::Result<CacheConfig> {
+    let sized = |longest_image_tokens, silent| {
+        let mut reservations = memory_reservations;
+        reservations.sliding.longest_image_tokens = longest_image_tokens;
+        sized_cache_config(
+            mem_gpu,
+            reservations,
+            block_size,
+            dtype,
+            cache_type,
+            cache_layers,
+            config,
+            device,
+            layer_devices,
+            silent,
+            model_weight_size_in_bytes,
+            max_num_tokens,
+            kv_on_host,
+        )
+    };
+    let image = memory_reservations.sliding.longest_image_tokens;
+    if let Some(image) = image.filter(|_| sliding_kv_group(config).is_some()) {
+        // no image is longer than the context asked for
+        let image = match mem_gpu {
+            MemoryGpuConfig::ContextSize(tokens) => image.min(tokens),
+            _ => image,
+        };
+        let fits = |cache: &CacheConfig| cache.num_gpu_blocks * cache.block_size >= image;
+        if sized(Some(image), true).as_ref().is_ok_and(fits) {
+            return sized(Some(image), silent);
+        }
+        if !silent {
+            info!(
+                "No memory for a sliding-window pool that holds the longest image, {image} tokens"
+            );
+        }
+    }
+    sized(None, silent)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sized_cache_config(
     mem_gpu: MemoryGpuConfig,
     memory_reservations: CacheMemoryReservations,
     block_size: Option<usize>,
@@ -681,23 +771,16 @@ pub fn calculate_cache_config(
     });
     let sliding_pool = sliding_group.as_ref().map(|group| {
         let demand = memory_reservations.sliding;
-        let per_sequence = sliding_blocks_per_sequence(
-            group.window,
-            demand.prompt_chunk_tokens.unwrap_or(DEFAULT_PROMPT_CHUNK_TOKENS),
-            demand.verify_rows,
-            block_size,
-        );
-        let sequences = demand.sequences.unwrap_or(DEFAULT_SLIDING_SEQUENCES).max(1);
-        // the pool's null block besides the sequences'
-        let blocks = sequences * per_sequence + 1;
+        let blocks = demand.pool_blocks(group.window, block_size);
         let group_token_bytes = kv_bytes_per_token_in(&plan, dtype, device, config, in_group);
         let bytes = ctxt_to_blocks!(blocks * block_size, group_token_bytes);
         if !silent {
             info!(
                 "Sliding-window layers keep their {}-token windows in a pool of their own: {blocks} blocks, {} MB, for \
-                 {sequences} sequences",
+                 {} sequences",
                 group.window,
-                bytes / SIZE_IN_MB
+                bytes / SIZE_IN_MB,
+                demand.sequences()
             );
         }
         (

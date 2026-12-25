@@ -254,3 +254,112 @@ and passed alone after it; nothing it builds on changed here, and what disturbed
 
 Left of dots3-note: its vision tower (42 blocks with routed experts), its audio encoder and its draft layer. Images need its
 loader moved to the multimodal table.
+
+## Run 17 - 2026-12-24 18:59
+
+Command: `scripts/dots3_note_tiny_reference.py --llama`, which writes a tiny checkpoint of the published layout, both
+towers and the draft layer included, and Transformers 5.27.1's answers; `small_vlm_tiny::dots3_note` on the CPU and CUDA.
+
+Question: does dots3-note see as published?
+
+Finding: the first fixture was off by 4 in a chat without images. Its tokenizer had one name twice, so Transformers
+numbered the special tokens otherwise; the model was right. Then the CPU is within 2.4e-5 of the log-probabilities and CUDA
+within 0.029, from safetensors and from llama.cpp's pair, alone, batched, and with the prompt in chunks of 32 tokens. The
+text loader could not read a GGUF that holds the draft layer: its head counts have an entry more than its layers.
+
+| Taken out | Result |
+| --- | --- |
+| a patch's second expert | off by 0.69 |
+| the norms of queries and keys | off by 0.94 |
+| the image limits nested in the processor config | nothing failed at first, as the fixture had the default ones; now 193 prompt tokens for 174 |
+
+Then `dots3_note_published::vision_tower`: the published tower (13.7 GB) in f32 on the CPU over a photo of 600x476, 357
+tokens. Off by 4.4e-6 of the largest value, in 55 s.
+
+Implication: the vision tower is done. A prompt takes no videos: they are refused.
+
+## Run 18 - 2026-12-24 19:39
+
+Command: `small_vlm_tiny::dots3_note` with a clip of 85 seconds (1063 tokens) among the chats.
+
+Question: does a long clip answer as in Transformers?
+
+Finding: eager and in a fresh prompt on the CPU yes; paged, behind a cached prefix of 32 tokens, off by 0.16 to 0.70 and by
+another amount each run; on CUDA always, whatever the prompt chunk below the clip's length. `INFERENCE_RS_SLIDING_POOL=0`
+mends it. The pool of the sliding-window layers keeps a sequence's window and one prompt chunk (512 tokens unless set), but
+an image or a clip goes in whole: past a first chunk or a cached prefix, its first rows read and write blocks the pool had
+already given up. No model with such layers was safe from it, with an image or a clip longer than a chunk.
+
+Implication: `advance_sliding_over` borrows the blocks such a chunk reads from what the pool has to spare and gives them back
+at the next step.
+
+That alone was not enough. In prompt chunks of 32 tokens the clip was still off by 0.39 on CUDA, by the same amount each run,
+0.35 at 64, 0.25 at 128 and 0.018 from 512 on; with the pool off 0.018 at every length. It looked like rounding (this tiny
+model has close calls among its experts) and was not: the pool was sized by the chunk, 13 blocks or 416 tokens for all four
+sequences, so one clip did not fit in all of it. CPU runs of a CUDA build do not page, so they did not show it. The pool now
+keeps the size of the default chunk when chunks are shorter.
+
+What stays: a pool with too little to spare still loses the start of the window, with a warning in the log and a wrong
+answer. With dots3-note's window of 513 tokens and the default four sequences it holds about 4200 tokens, which a clip of
+five to six minutes behind an earlier turn exceeds; `--max-seqs` or `--max-prefill-chunk-tokens` enlarge it, and
+`INFERENCE_RS_SLIDING_POOL=0` turns it off. A whole mend is for attention to take the chunk's own rows from the chunk and
+not from the pool, in the paged kernels of every backend.
+
+## Run 19 - 2026-12-24 20:24
+
+Commands: `scripts/dots3_note_tiny_reference.py --llama DIR`, `small_vlm_tiny::dots3_note` on the CPU and on CUDA,
+`dots3_note_published::audio_tower` on the published encoder (1.77 GB).
+
+Question: does dots3-note hear as in Transformers 5.27.1?
+
+Finding: yes. Six chats (text, one image, two images over turns, several images, images with a clip, a clip of 85 s that is
+heard a minute at a time) from safetensors and from the GGUF pair, alone, at once and in prompt chunks of 32 tokens: within
+2.2e-5 on the CPU and 0.014 on CUDA. The published encoder over a public recording of 9.4 s of speech gives 117 tokens,
+off by 5.0e-5 of the largest value, in 6.5 s on the CPU. Broken on purpose, the logits move by 1.49 with the gate and the
+values swapped, 0.43 without the norm before the adapter, 0.17 with the padding not zeroed, and the long clip answers with
+another token when two minutes are heard at once.
+
+Dead end: random weights put some seeds next to a tie between two experts, where a relative error of 1e-4 in a layer moves
+the logits by 0.3. The script now refuses such seeds: it nudges every layer and wants the answer to stay. A stricter nudge
+(3e-4) found no seed in 4000.
+
+## Run 20 - 2026-12-24 20:45
+
+Commands: `scripts/published_tiny_reference.py ... --only dots3`, `published_tiny::{mtp_heads,uqff_reloads}` and
+`small_vlm_tiny::dots3_note_drafts_change_no_answer` on CUDA.
+
+Question: does the draft layer draft as trained, and leave the answers alone?
+
+Finding: yes. The layer is a sliding one with a dense MLP, token embeddings of its own and the stack's head. Neither
+Transformers nor llama.cpp runs it (both skip its tensors), so the reference is a loop over Transformers' own decoder layer,
+wired as vLLM wires it, that trains the layer on one answer. From safetensors and from GGUF 16 of 16 drafts are taken; with
+the stack's embeddings in place of its own 4 of 38. With two drafts a step the six chats with images and clips answer as
+without, alone and at once, and a UQFF reload drafts the same.
+
+Not covered: vLLM zeroes the embedding of the first position. With and without that, all 16 drafts are taken, so no test
+holds it.
+
+## Run 21 - 2026-12-24 21:02
+
+Commands: `small_vlm_tiny::dots3_note_refuses_a_clip_past_the_sliding_pool` on the CPU and on CUDA,
+`a_long_image_is_refused_or_waits_for_the_sliding_pool`, `a_long_sliding_chunk_has_every_block_it_reads_or_fails`.
+
+Question: can a pool too small for an image or a clip (what Run 18 left open) still give a wrong answer?
+
+Finding: not for a prompt read in chunks. Where such an item starts and ends does not depend on the other chunks, so its
+blocks are known when the prompt is admitted. They are reserved there: a prompt whose blocks others hold waits as it does
+for ordinary ones, and one that never fits is refused with its length, the limit and the two flags. With 32-token chunks and
+two sequences (1152 tokens) a clip of 1329 tokens is refused, the six chats sent with it answer within 2.2e-5 on the CPU and
+0.014 on CUDA, the clip of 1063 tokens among them after a wait, and the engine answers on. Each part undone fails a test: no
+refusal, no reservation, nothing given back after the prompt, and all as in Run 18.
+
+The first version of the scheduler test passed without the reservation: its scheduler kept text and images apart, so the
+image waited for that. It mixes them now.
+
+What stays: a prompt that goes in whole, without the chunk plan, has nothing reserved. Short of blocks its step fails with
+an error, which takes the other prompts of that step with it.
+
+## Run 22 - 2026-12-24 21:15
+
+The sliding pool now holds the longest image the processor allows, for one request: MiMo V2 (8192 tokens) goes from 85 to 262 blocks, dots3-note (1296 tokens) keeps 137 at 4 sequences and goes from 35 to 59 when serving 1.
+Sizing, planner and tuner take the size from one function, and a memory set too small for it keeps the usual pool. Lib tests 1332 passed, dots3-note, MiMo and Gemma on the CPU and the first two on CUDA pass; the long clip is still refused.

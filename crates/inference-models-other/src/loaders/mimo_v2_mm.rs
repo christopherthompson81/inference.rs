@@ -1,8 +1,10 @@
 use super::*;
 
-use inference_nn::media_inputs::video::VideoFrameSampling;
+use inference_nn::media_inputs::{
+    preprocessor_config::PreProcessorConfig, video::VideoFrameSampling,
+};
 
-use crate::mimo_v2::multimodal::{LM_HEAD, MimoV2MmConfig, TEXT, model};
+use crate::mimo_v2::multimodal::{LM_HEAD, MimoV2MmConfig, TEXT, inputs_processor, model};
 
 /// `MultimodalLoader` for MiMo V2.5 and V2.6 (`MiMoV2ForCausalLM` with a vision tower).
 pub struct MimoV2MmLoader;
@@ -23,6 +25,17 @@ impl ImageTextLoader for MimoV2MmLoader {
             tower_act_elems: vision.tower_act_elems(cfg.media.processor_config.image_max_pixels),
             layer: Box::new(spec),
         })
+    }
+
+    fn longest_image(
+        &self,
+        config: &str,
+        preprocessor: &PreProcessorConfig,
+        max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        let cfg = MimoV2MmConfig::from_json(config)?;
+        let processor = inputs_processor(&cfg, max_edge);
+        Ok(Some(processor.longest_image_tokens(preprocessor)))
     }
 
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

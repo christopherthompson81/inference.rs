@@ -231,6 +231,14 @@ impl DeviceMappedModelLoader for AutoMultimodalLoader {
     fn prompt_activation_bytes_per_token(&self, config: &str) -> Result<Option<usize>> {
         Self::get_loader(config)?.prompt_activation_bytes_per_token(config)
     }
+    fn longest_image_tokens(
+        &self,
+        config: &str,
+        preprocessor: &PreProcessorConfig,
+        max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        Self::get_loader(config)?.longest_image_tokens(config, preprocessor, max_edge)
+    }
     fn residual_activations(&self, config: &str) -> bool {
         Self::get_loader(config).is_ok_and(|loader| loader.residual_activations(config))
     }

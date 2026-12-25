@@ -4,6 +4,7 @@ mod chat_template;
 pub mod cogvlm_bindings;
 pub mod deepseek_ocr_bindings;
 pub mod deepseek_v4_vision_bindings;
+mod dots3_note_bindings;
 mod dots_ocr_bindings;
 pub mod embedding_gguf;
 #[cfg(any(test, feature = "models-gemma"))]

@@ -3126,8 +3126,12 @@ fn build_dots3_note(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let sliding = metadata
         .bool_array("attention.sliding_window_pattern", layers)?
         .ok_or_else(|| missing("attention.sliding_window_pattern"))?;
+    // counts the draft layer too, which the pattern does not
     let heads = metadata
-        .per_layer_usize("attention.head_count", layers)?
+        .per_layer_usize(
+            "attention.head_count",
+            metadata.required_usize("block_count")?,
+        )?
         .ok_or_else(|| missing("attention.head_count"))?;
     let heads_where = |windowed: bool| {
         let mut of_kind = (0..layers)

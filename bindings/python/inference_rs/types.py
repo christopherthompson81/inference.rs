@@ -274,6 +274,7 @@ class MultimodalLoaderType(str, Enum):
     COHERE2_VISION = "cohere2_vision"
     STEP3P7 = "step3p7"
     STEP3VL = "step3vl"
+    DOTS3_NOTE_MM = "dots3_note_mm"
     MIMO_V2_MM = "mimo_v2_mm"
     HUNYUAN_VL = "hunyuan_vl"
     MINIMAX_M3_VL = "minimax_m3_vl"

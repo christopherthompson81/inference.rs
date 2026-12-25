@@ -2,7 +2,15 @@
 
 use serde_json::{Value, json};
 
-use inference_nn::testing::{LoaderSizing, loader_sizing};
+use inference_nn::{
+    media_inputs::preprocessor_config::PreProcessorConfig,
+    paged_attention::{
+        CacheMemoryReservations, MemoryGpuConfig, PagedCacheLayers, PagedCacheType, SlidingDemand,
+        calculate_cache_config,
+    },
+    testing::{LoaderSizing, loader_sizing},
+};
+use inference_tensor::{DType, Device};
 
 use super::*;
 
@@ -132,4 +140,54 @@ fn decoder_specs_account_for_their_checkpoints() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const MIMO_V2_5: &str = include_str!("../mimo_v2/published_config.json");
+const BLOCK: usize = 32;
+
+fn mimo_v2_pool(mem: MemoryGpuConfig, max_edge: Option<u32>) -> usize {
+    let image = MimoV2MmLoader
+        .longest_image_tokens(MIMO_V2_5, &PreProcessorConfig::default(), max_edge)
+        .unwrap();
+    let reservations = CacheMemoryReservations {
+        sliding: SlidingDemand {
+            longest_image_tokens: image,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let config = MimoV2MmLoader.model_config(MIMO_V2_5).unwrap();
+    let cache = calculate_cache_config(
+        mem,
+        reservations,
+        Some(BLOCK),
+        DType::BF16,
+        PagedCacheType::Auto,
+        &PagedCacheLayers::default(),
+        &*config,
+        &Device::Cpu,
+        &[],
+        true,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    cache.sliding.unwrap().blocks
+}
+
+#[test]
+fn a_sliding_pool_holds_the_longest_image() {
+    // 4 sequences of a 128-token window and a 512-token chunk
+    const USUAL: usize = 4 * 21 + 1;
+    const ROOMY: MemoryGpuConfig = MemoryGpuConfig::ContextSize(16384);
+
+    // 8388608 pixels at 32 * 32 a token: 8192 tokens after the window, a block they straddle, the null block
+    assert_eq!(mimo_v2_pool(ROOMY, None), (128 + 8192) / BLOCK + 2);
+    assert_eq!(mimo_v2_pool(ROOMY, Some(2048)), (128 + 4096) / BLOCK + 2);
+    assert_eq!(mimo_v2_pool(ROOMY, Some(1024)), USUAL);
+    let short = MemoryGpuConfig::ContextSize(4096);
+    assert_eq!(mimo_v2_pool(short, None), (128 + 4096) / BLOCK + 2);
+    // memory for fewer tokens than the image has
+    assert_eq!(mimo_v2_pool(MemoryGpuConfig::MbAmount(64), None), USUAL);
 }

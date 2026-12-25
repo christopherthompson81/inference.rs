@@ -38,7 +38,7 @@ impl GlmMoeDsaLoader {
         isq_head.push(STACKED_EXPERTS);
         isq_head.extend(Q_LORA);
         if cfg.mtp_layers() > 0 {
-            isq_head.push(r"layers\.(\d+)\.eh_proj\.(weight|bias)$");
+            isq_head.push(EH_PROJ);
         }
         FamilyLoaderSpec {
             hidden_size: cfg.hidden_size,

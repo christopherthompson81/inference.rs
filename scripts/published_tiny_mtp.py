@@ -42,6 +42,8 @@ class Heads:
     drafts: int
     # a head's name, from its layer's number and its own
     name: str = "model.layers.{}"
+    # the token embeddings the heads read, where they have some of their own
+    embeddings: str | None = None
 
 
 def answer(greedy, model, prompts, stops, tokens_known):
@@ -63,7 +65,8 @@ def fitted(heads, layers, first, model, tensors, tokens, prompt_len, run_block, 
         model(input_ids=ids[None], past_key_values=None, use_cache=True)
         before, after = seen[0][0].float(), seen[1][0].float()
         # row p of a head pairs the state of token p with the embedding of the next
-        whole = stack.embed_tokens(ids).float()[1:]
+        table = tensors[f"{heads.embeddings}.weight"] if heads.embeddings else stack.embed_tokens.weight
+        whole = table[ids].float()[1:]
         masked = whole.clone()
         masked[0] = 0
         embeddings = [masked, whole] if heads.masks_first else [whole]

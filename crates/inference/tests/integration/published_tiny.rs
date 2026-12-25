@@ -197,6 +197,7 @@ async fn mtp_heads_draft_as_trained() -> anyhow::Result<()> {
         ("hy3", &both[..]),
         ("step3p5", &both),
         ("hy4", &both[..1]),
+        ("dots3", &both),
         ("mimo_v2", &both),
         ("mimo_v2_fp8", &both[..1]),
     ] {
@@ -236,7 +237,7 @@ async fn mtp_heads_draft_as_trained() -> anyhow::Result<()> {
 #[tokio::test]
 async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    for name in ["hy3", "step3p5", "hy4", "mimo_v2", "mimo_v2_fp8"] {
+    for name in ["hy3", "step3p5", "hy4", "dots3", "mimo_v2", "mimo_v2_fp8"] {
         let golden = golden(name)?;
         let mtp = golden.mtp.as_ref().expect("the fixture has MTP heads");
         let checkpoint = checkpoint(name, None)?;

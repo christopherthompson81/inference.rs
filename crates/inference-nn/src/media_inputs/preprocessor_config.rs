@@ -97,6 +97,17 @@ pub struct PreProcessorConfig {
 
     // Nested MoonViT media processor settings used by Kimi-K3.
     pub media_proc_cfg: Option<MoonVitMediaProcConfig>,
+
+    // dots3-note keeps its image settings in here
+    pub vision_config: Option<NestedImageConfig>,
+}
+
+#[derive(inference_json::FromJson, Debug, Clone, Default)]
+pub struct NestedImageConfig {
+    pub min_pixels: Option<usize>,
+    pub max_pixels: Option<usize>,
+    pub image_mean: Option<[f64; 3]>,
+    pub image_std: Option<[f64; 3]>,
 }
 
 #[derive(inference_json::FromJson, Debug, Clone, Default)]

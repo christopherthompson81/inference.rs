@@ -1,7 +1,7 @@
 use inference_quant::QuantizedConfig;
 
 use crate::{
-    decoder::OutputGate,
+    decoder::{MtpSpec, OutputGate},
     deepseek_family::{
         FamilyConfig, MlaConfig, MoeSpec, SharedExpert, VALUE_GATE, WindowedLayers,
         mla_softmax_scale,
@@ -25,6 +25,13 @@ serde_default_fn!(bool, norm_topk_prob, true);
 serde_default_fn!(bool, apply_mla_qkv_lora_rescale, true);
 
 const SLIDING_ATTENTION: &str = "sliding_attention";
+
+const MTP: MtpSpec = MtpSpec {
+    dense_block: true,
+    mask_first_position: true,
+    embeddings: Some("mtp.embed_tokens"),
+    ..MtpSpec::DEEPSEEK
+};
 
 /// The published config, whose text fields are at its top level.
 #[derive(Debug, Clone, inference_json::FromJson)]
@@ -82,6 +89,9 @@ pub struct Dots3NoteConfig {
     pub routed_scaling_factor: f64,
     #[serde(default = "norm_topk_prob")]
     pub norm_topk_prob: bool,
+    /// Set when drafting is asked for: the published config does not tell of the draft layer.
+    #[serde(default, rename = "_inference_mtp")]
+    pub mtp: bool,
 }
 
 impl Dots3NoteConfig {
@@ -92,6 +102,10 @@ impl Dots3NoteConfig {
             .map(|kind| kind == SLIDING_ATTENTION)
             .chain([true])
             .collect()
+    }
+
+    pub fn mtp_layers(&self) -> usize {
+        usize::from(self.mtp)
     }
 
     pub fn shared_intermediate_size(&self) -> usize {
@@ -160,7 +174,7 @@ impl Dots3NoteConfig {
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
             num_hidden_layers: self.num_hidden_layers,
-            mtp_layers: 0,
+            mtp_layers: self.mtp_layers(),
             num_attention_heads: self.num_attention_heads,
             max_position_embeddings: self.max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps,
@@ -168,7 +182,7 @@ impl Dots3NoteConfig {
             embed_scale: None,
             logit_scale: None,
             streams: None,
-            mtp_names: None,
+            mtp_names: Some(MTP),
             hidden_act: Activation::Silu,
             quantization_config: self.quantization_config.clone(),
             moe: Some(MoeSpec {

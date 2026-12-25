@@ -3139,6 +3139,12 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
     }
 
     /// Attaches a built-in MTP head (placed in the paged KV layer immediately after the stack).
+    /// Whether the MTP heads attend as the layers of [`Self::with_windowed_metadata`] do.
+    pub fn with_windowed_heads(mut self, windowed: bool) -> Self {
+        self.windowed_heads = windowed;
+        self
+    }
+
     pub fn with_mtp<B: MtpBlock + 'static>(mut self, mtp: MtpHead<B>) -> Self {
         self.mtp = Some(Box::new(mtp));
         self

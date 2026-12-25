@@ -49,7 +49,7 @@ const GROUP_LAYER: &[(&str, &str)] = &[
     ("post_attention_layernorm", "ln2"),
 ];
 
-fn integers(archive: &GgufArchive, key: &str) -> Result<Vec<i32>> {
+pub(super) fn integers(archive: &GgufArchive, key: &str) -> Result<Vec<i32>> {
     let (path_prefix, key) = key
         .rsplit_once('.')
         .context("a metadata key has a prefix")?;

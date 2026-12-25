@@ -69,7 +69,10 @@ const VISIBLE: f32 = 5.0 * CUDA_TOL;
 // one of an image's 256 levels is 40 times this
 const PIXEL_TOL: f32 = 2e-4;
 // a reload computes as the load that wrote it, so only rounding parts them
+const DRAFTS: usize = 2;
 const UQFF_TOL: f32 = 1e-3;
+// a block of the paged cache, so that images straddle the chunks
+const SHORT_CHUNK: usize = 32;
 
 #[derive(serde::Deserialize)]
 struct Turn {
@@ -289,6 +292,17 @@ async fn load(
     cuda: bool,
     paged: bool,
 ) -> anyhow::Result<Model> {
+    load_chunked(fixture, dir, gguf, cuda, paged, None).await
+}
+
+async fn load_chunked(
+    fixture: &Path,
+    dir: &Path,
+    gguf: bool,
+    cuda: bool,
+    paged: bool,
+    chunk: Option<usize>,
+) -> anyhow::Result<Model> {
     macro_rules! place {
         ($builder:expr) => {{
             let mut builder = $builder.with_dtype(ModelDType::F32);
@@ -298,6 +312,9 @@ async fn load(
             };
             if paged {
                 builder = builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+            }
+            if let Some(tokens) = chunk {
+                builder = builder.with_max_prefill_chunk_tokens(tokens);
             }
             Ok(builder.build().await?)
         }};
@@ -464,6 +481,33 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
         traces::close(&written, &read, UQFF_TOL),
         "the UQFF reload moved: {read:?} vs {written:?}"
     );
+    Ok(())
+}
+
+/// The same answers from prompts that go in a few tokens at a time.
+async fn chunked_chats_as_published(fixture: &Path) -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let golden = golden(fixture)?;
+    let checkpoint = copied(fixture, false)?;
+    let has_cuda = cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok();
+    for cuda in [false, true].into_iter().filter(|cuda| !cuda || has_cuda) {
+        let tol = if cuda { CUDA_TOL } else { CPU_TOL };
+        // longest first, or the prefix cache would serve what the chunks should read
+        let model = load_chunked(
+            fixture,
+            checkpoint.path(),
+            false,
+            cuda,
+            true,
+            Some(SHORT_CHUNK),
+        )
+        .await?;
+        for (i, chat) in golden.chats.iter().enumerate().rev() {
+            let (worst, _) = difference(&model, &golden, chat).await?;
+            eprintln!("cuda={cuda} chat {i} in chunks: {worst}");
+            anyhow::ensure!(worst < tol, "cuda={cuda} chat {i} in chunks: {worst}");
+        }
+    }
     Ok(())
 }
 
@@ -647,6 +691,135 @@ async fn qwen3_omni_answers_as_transformers() -> anyhow::Result<()> {
 #[tokio::test]
 async fn mimo_v2_mm_answers_as_published() -> anyhow::Result<()> {
     chats_as_published(&Path::new(FIXTURES).join("mimo_v2_mm")).await
+}
+
+#[tokio::test]
+async fn dots3_note_answers_as_transformers() -> anyhow::Result<()> {
+    chats_as_published(&Path::new(FIXTURES).join("dots3_note")).await
+}
+
+#[tokio::test]
+async fn dots3_note_reads_prompts_in_chunks() -> anyhow::Result<()> {
+    chunked_chats_as_published(&Path::new(FIXTURES).join("dots3_note")).await
+}
+
+/// A clip goes in whole, and with short chunks and two sequences the sliding-window layers' pool is small: a clip that
+/// never fits is refused while the others are answered, one that fits alone waits for them.
+#[tokio::test]
+async fn dots3_note_refuses_a_clip_past_the_sliding_pool() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let fixture = Path::new(FIXTURES).join("dots3_note");
+    let golden = golden(&fixture)?;
+    let checkpoint = copied(&fixture, false)?;
+    let builder = MultimodalModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_max_prefill_chunk_tokens(SHORT_CHUNK)
+        .with_max_num_seqs(2);
+    // a CUDA build pages on the GPU only
+    let (model, tol) = match cfg!(feature = "cuda") {
+        true if inference_tensor::Device::new_cuda(0).is_err() => return Ok(()),
+        true => (builder.with_device("cuda:0").build().await?, CUDA_TOL),
+        false => (builder.with_force_cpu().build().await?, CPU_TOL),
+    };
+
+    let samples = golden.clips.iter().map(|&(samples, _)| samples).max();
+    let too_long = (samples.expect("the fixture has clips") * 5 / 4, 0);
+    let media = MessageMedia {
+        audios: vec![sound(too_long, &golden)],
+        ..Default::default()
+    };
+    let messages =
+        MultimodalMessages::new().add_multimodal_message(TextMessageRole::User, "What?", media);
+    let answers = golden
+        .chats
+        .iter()
+        .map(|chat| difference(&model, &golden, chat));
+    let (refused, answers) = futures::join!(
+        model.send_chat_request(messages),
+        futures::future::join_all(answers)
+    );
+    let refused = format!("{:#}", refused.expect_err("the clip does not fit"));
+    eprintln!("refused: {refused}");
+    for part in ["--max-seqs", "--max-prefill-chunk-tokens"] {
+        anyhow::ensure!(refused.contains(part), "no {part} in {refused}");
+    }
+    for (i, answer) in answers.into_iter().enumerate() {
+        let (worst, _) = answer?;
+        eprintln!("chat {i} beside it: {worst}");
+        anyhow::ensure!(worst < tol, "chat {i} beside it: {worst}");
+    }
+    let (worst, _) = difference(&model, &golden, &golden.chats[0]).await?;
+    anyhow::ensure!(worst < tol, "after the refusal: {worst}");
+    Ok(())
+}
+
+/// Drafts of the untrained draft layer are mostly refused, over images and clips too, and leave the answers alone.
+#[tokio::test]
+async fn dots3_note_drafts_change_no_answer() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let fixture = Path::new(FIXTURES).join("dots3_note");
+    let golden = golden(&fixture)?;
+    for gguf in [false, true] {
+        let checkpoint = copied(&fixture, gguf)?;
+        let id = checkpoint.path().to_string_lossy();
+        macro_rules! drafting {
+            ($builder:expr) => {
+                $builder
+                    .with_dtype(ModelDType::F32)
+                    .with_device("cuda:0")
+                    .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+                    .with_builtin_mtp(Some(DRAFTS))
+                    .build()
+                    .await?
+            };
+        }
+        let model = match gguf {
+            true => {
+                drafting!(GgufModelBuilder::new(id, vec![GGUF]).with_mmproj_files(vec![MMPROJ]))
+            }
+            false => drafting!(MultimodalModelBuilder::new(id)),
+        };
+        for (i, chat) in golden.chats.iter().enumerate() {
+            let (worst, _) = difference(&model, &golden, chat).await?;
+            eprintln!("gguf={gguf} chat {i} with drafts: {worst}");
+            anyhow::ensure!(worst < CUDA_TOL, "gguf={gguf} chat {i}: {worst}");
+        }
+        let together = golden
+            .chats
+            .iter()
+            .map(|chat| difference(&model, &golden, chat));
+        for (worst, _) in futures::future::try_join_all(together).await? {
+            anyhow::ensure!(worst < CUDA_TOL, "gguf={gguf} together: {worst}");
+        }
+        let made: usize = (model.speculative_stats()?.data.iter())
+            .map(|stats| stats.draft_tokens_proposed)
+            .sum();
+        anyhow::ensure!(made > 0, "gguf={gguf}: no drafts were made");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dots3_note_refuses_videos_and_answers_on() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURES).join("dots3_note");
+    let golden = golden(&fixture)?;
+    let checkpoint = copied(&fixture, false)?;
+    let model = load(&fixture, checkpoint.path(), false, false, false).await?;
+    let video = VideoInput::from_frames(vec![picture(golden.images[0])], VIDEO_FPS, None);
+    let media = MessageMedia {
+        videos: vec![video],
+        ..Default::default()
+    };
+    let messages =
+        MultimodalMessages::new().add_multimodal_message(TextMessageRole::User, "What?", media);
+    let refusal = model.send_chat_request(messages).await.unwrap_err();
+    let refusal = refusal.to_string();
+    anyhow::ensure!(refusal.contains("takes no videos"), "{refusal}");
+    difference(&model, &golden, &golden.chats[1]).await?;
+    Ok(())
 }
 
 #[tokio::test]

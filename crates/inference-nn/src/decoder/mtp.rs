@@ -59,6 +59,9 @@ pub struct MtpSpec {
     pub sliding: bool,
     /// The block's norm before its feed-forward, when not named as the stack's layers name theirs.
     pub pre_ffn_norm: Option<&'static str>,
+    /// The heads' own token embeddings under the stack's prefix, where they read some (dots3-note's); such a head comes
+    /// from [`MtpHead::from_parts`] and [`MtpHead::with_embeddings`].
+    pub embeddings: Option<&'static str>,
 }
 
 /// What an [`MtpSpec`]'s names sit under.
@@ -91,6 +94,7 @@ impl MtpSpec {
         reads_pre_norm: false,
         sliding: false,
         pre_ffn_norm: None,
+        embeddings: None,
     };
 }
 
@@ -357,6 +361,8 @@ pub struct MtpHead<B: MtpBlock = StandardMtpBlock> {
     stages: Vec<MtpStage<B>>,
     names: MtpSpec,
     prefix: Option<String>,
+    // the heads' own, named by `names.embeddings`
+    embeddings: Option<Arc<dyn QuantMethod>>,
     // the stack's layer count, which numbers `MtpPlace::LayersAfterStack`
     first_layer: usize,
     device: Device,
@@ -594,6 +600,7 @@ impl<B: MtpBlock> MtpHead<B> {
             stages,
             names,
             prefix: None,
+            embeddings: None,
             device,
             dtype,
             n_predict: 0,
@@ -618,6 +625,11 @@ impl<B: MtpBlock> MtpHead<B> {
             parts.kv_layer_idx,
         );
         Self::with_stages(vec![stage], parts.names, parts.device, parts.dtype)
+    }
+
+    pub fn with_embeddings(mut self, embeddings: Option<Arc<dyn QuantMethod>>) -> Self {
+        self.embeddings = embeddings;
+        self
     }
 
     /// The paged layers the heads write, one each.
@@ -875,7 +887,10 @@ impl<B: MtpBlock> MtpHead<B> {
         kv_cache: &[(Tensor, Tensor)],
     ) -> Result<MtpDraft> {
         let n = inputs.starts.len();
-        let mut embeds = embed(inputs.tokens)?;
+        let mut embeds = match &self.embeddings {
+            Some(own) => own.embedding_forward(inputs.tokens, self.dtype)?,
+            None => embed(inputs.tokens)?,
+        };
         if self.names.mask_first_position && inputs.starts.contains(&0) {
             let keep = inputs
                 .starts
@@ -1409,6 +1424,9 @@ impl<B: MtpBlock> MtpHead<B> {
             }
             None => uvb_m,
         };
+        if let (Some(own), Some(name)) = (&self.embeddings, self.names.embeddings) {
+            uvb_head.pp(name).add(own);
+        }
         for (head, stage) in self.stages.iter().enumerate() {
             let owned_stage;
             let uvb_head = match self.names.place {

@@ -777,6 +777,9 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         if tp == MultimodalLoaderType::MimoV2Mm && !has_vision_config(config) {
             return Ok(Detected::Normal(NormalLoaderType::MimoV2));
         }
+        if tp == MultimodalLoaderType::Dots3NoteMm && !has_vision_config(config) {
+            return Ok(Detected::Normal(NormalLoaderType::Dots3Note));
+        }
         if tp == MultimodalLoaderType::Glm5NextVl && !has_vision_config(config) {
             return Ok(Detected::Normal(NormalLoaderType::Glm5Next));
         }

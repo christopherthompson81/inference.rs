@@ -149,6 +149,15 @@ pub trait ImageTextLoader: Send + Sync {
     fn frame_sampling(&self, _config: &str) -> VideoFrameSampling {
         VideoFrameSampling::default()
     }
+    /// What [`DeviceMappedModelLoader::longest_image_tokens`] says.
+    fn longest_image(
+        &self,
+        _config: &str,
+        _preprocessor: &PreProcessorConfig,
+        _max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        Ok(None)
+    }
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
     fn load_model(
         &self,
@@ -303,6 +312,15 @@ impl<T: ImageTextLoader> IsqModelLoader for T {
 }
 
 impl<T: ImageTextLoader> DeviceMappedModelLoader for T {
+    fn longest_image_tokens(
+        &self,
+        config: &str,
+        preprocessor: &PreProcessorConfig,
+        max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        self.longest_image(config, preprocessor, max_edge)
+    }
+
     fn non_mapped_max_act_size_elems(
         &self,
         config: &str,

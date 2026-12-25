@@ -59,6 +59,8 @@ pub enum Interleave {
 /// How a prompt writes a video out.
 #[derive(Clone, Copy, Debug)]
 pub enum VideoPrompt {
+    /// The model takes none.
+    Unsupported,
     /// As one run, the tokens of its sound among it.
     Run(Interleave),
     /// Each grid between its own vision tokens, the time it shows before it and its stretch of the sound behind.
@@ -408,7 +410,7 @@ impl OmniSpec {
                     (VideoPrompt::Run(interleave), Some((sound, ends))) => {
                         self.video_with_sound(&mut layout, *interleave, ends, &video.seen, sound);
                     }
-                    (VideoPrompt::Run(_), _) => {
+                    (VideoPrompt::Run(_) | VideoPrompt::Unsupported, _) => {
                         let positions = self.visual_positions(&video.seen, layout.next);
                         layout.run(id, &positions);
                     }
@@ -563,6 +565,11 @@ impl OmniSpec {
         config: &PreProcessorConfig,
         tokenizer: Option<&Tokenizer>,
     ) -> anyhow::Result<OmniVideo> {
+        if matches!(self.video, VideoPrompt::Unsupported) {
+            return Err(
+                InputsProcessorValidationError(format!("{} takes no videos", self.model)).into(),
+            );
+        }
         let hash = video_hash(video);
         let (seen, times) = match &self.pixels {
             OmniPixels::Own(reader) => {
@@ -664,6 +671,21 @@ impl OmniSpec {
         Ok(clip)
     }
 
+    fn image_pixels(&self, config: &PreProcessorConfig) -> (usize, usize) {
+        let side = |given: Option<usize>, edge: &str, default| {
+            let size = config.size.as_ref().and_then(|size| size.get(edge));
+            given.or(size.map(|&edge| edge as usize)).unwrap_or(default)
+        };
+        match &self.pixels {
+            OmniPixels::Preprocessor { limits, .. } => (
+                side(config.min_pixels, "shortest_edge", limits.0),
+                side(config.max_pixels, "longest_edge", limits.1),
+            ),
+            OmniPixels::Interpolated { limits, .. } => *limits,
+            OmniPixels::Own(_) => (0, usize::MAX),
+        }
+    }
+
     fn preprocess(
         &self,
         seq: &dyn MediaSequence,
@@ -671,18 +693,7 @@ impl OmniSpec {
         max_edge: Option<u32>,
         tokenizer: Option<&Tokenizer>,
     ) -> anyhow::Result<Media> {
-        let side = |given: Option<usize>, edge: &str, default| {
-            let size = config.size.as_ref().and_then(|size| size.get(edge));
-            given.or(size.map(|&edge| edge as usize)).unwrap_or(default)
-        };
-        let pixels = match &self.pixels {
-            OmniPixels::Preprocessor { limits, .. } => (
-                side(config.min_pixels, "shortest_edge", limits.0),
-                side(config.max_pixels, "longest_edge", limits.1),
-            ),
-            OmniPixels::Interpolated { limits, .. } => *limits,
-            OmniPixels::Own(_) => (0, usize::MAX),
-        };
+        let pixels = self.image_pixels(config);
         let mm = seq.multimodal();
         let mut images = mm.clone_images().unwrap_or_default();
         if let Some(max_edge) = max_edge {
@@ -795,6 +806,14 @@ pub struct OmniInputsProcessor {
 }
 
 impl OmniInputsProcessor {
+    /// The tokens of the longest image these settings let through.
+    pub fn longest_image_tokens(&self, config: &PreProcessorConfig) -> usize {
+        let factor = self.spec.shape.patch * self.spec.shape.merge;
+        let (_, max_pixels) = self.spec.image_pixels(config);
+        let edge = self.max_edge.map_or(usize::MAX, |edge| edge as usize);
+        (max_pixels / factor.pow(2)).min(edge.div_ceil(factor).saturating_pow(2))
+    }
+
     // once per sequence, before any of its media is cached or dropped
     fn expand_prompt(
         &self,

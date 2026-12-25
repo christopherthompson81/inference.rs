@@ -1,4 +1,5 @@
 pub mod clip;
+pub mod dots;
 pub mod glm4v;
 pub mod image_text;
 pub mod llava_tiling;

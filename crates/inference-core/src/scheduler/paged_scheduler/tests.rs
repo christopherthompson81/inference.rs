@@ -3263,6 +3263,98 @@ fn a_latency_target_moves_the_chunk_toward_its_gap() {
     assert_eq!(next(4000, 5), 4096);
 }
 
+/// An image goes in whole, so it needs its rows and the window before them in the sliding pool at once: one that never
+/// fits is refused, one that fits beside nothing else waits for the others to finish.
+#[test]
+fn a_long_image_is_refused_or_waits_for_the_sliding_pool() {
+    const BLOCK: usize = 8;
+    const WINDOW: usize = 16;
+    const CHUNK: usize = 8;
+    const KEEP: usize = 4;
+    const SLIDING_POOL: usize = 13;
+    const IMAGE_START: usize = 24;
+
+    let mut scheduler = test_scheduler();
+    scheduler.kv_cache_manager = Arc::new(tokio::sync::Mutex::new(
+        KVCacheManager::new(128, BLOCK, true, vec![0]).with_sliding(SLIDING_POOL, KEEP, WINDOW),
+    ));
+    scheduler.sliding_prompt_chunk = Some(CHUNK);
+    // or an image waits for a text prompt anyway
+    scheduler.requires_uniform_prompt_batch = false;
+    scheduler.scheduler_visible_prompt_chunks = true;
+    scheduler.config.max_prefill_chunk_tokens = CHUNK;
+    let logger = IntervalLogger::new(std::time::Duration::from_secs(3600), None);
+    let with_image = |id, tokens: usize| {
+        let len = IMAGE_START + tokens + BLOCK;
+        let (seq, rx) = test_sequence_with_media_and_receiver(id, len, None, None, None);
+        let mut guard = get_mut_arcmutex!(seq);
+        guard.set_state(SequenceState::Waiting);
+        guard.set_mm_features(vec![MultiModalFeature {
+            kind: MultimodalKind::Image,
+            item_range: 0..1,
+            hashes: vec![id as u64],
+            offset: IMAGE_START,
+            length: tokens,
+            attention_policy: crate::paged_attention::block_hash::MultimodalAttentionPolicy::Causal,
+            splittable: false,
+        }]);
+        drop(guard);
+        (seq, rx)
+    };
+
+    // 12 usable blocks: the first image reads 13, the second 11
+    let (refused, mut refusal) = with_image(0, 11 * BLOCK);
+    let (text, _text_rx) = test_sequence_with_media_and_receiver(1, BLOCK, None, None, None);
+    get_mut_arcmutex!(text).set_state(SequenceState::Waiting);
+    let (waits, mut answer) = with_image(2, 9 * BLOCK);
+    scheduler.waiting.extend([refused, text.clone(), waits]);
+
+    let out = scheduler.schedule(&logger, None);
+    let Ok(Response::ValidationError(error)) = refusal.try_recv() else {
+        panic!("the first image was not refused");
+    };
+    let error = error.to_string();
+    for part in [
+        "88 tokens",
+        "104 tokens",
+        "holds 96",
+        "--max-seqs",
+        "--max-prefill-chunk-tokens",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert_eq!(out.scheduled.len(), 1);
+    assert_eq!(*get_mut_arcmutex!(out.scheduled[0]).id(), 1);
+    assert_eq!(scheduler.waiting.len(), 1);
+
+    get_mut_arcmutex!(text).set_num_computed_tokens(BLOCK);
+    let out = scheduler.schedule(&logger, None);
+    assert_eq!(*get_mut_arcmutex!(out.scheduled[0]).id(), 1);
+    assert_eq!(scheduler.waiting.len(), 1);
+
+    get_mut_arcmutex!(text).set_state(SequenceState::Done(StopReason::Eos));
+    scheduler.free_finished_sequence_groups();
+    let out = scheduler.schedule(&logger, None);
+    assert_eq!(*get_mut_arcmutex!(out.scheduled[0]).id(), 2);
+    assert!(scheduler.waiting.is_empty());
+    assert!(answer.try_recv().is_err());
+
+    // its prompt computed, the image gives back what it was due past a window
+    let image = out.scheduled[0].clone();
+    let len = get_mut_arcmutex!(image).len();
+    get_mut_arcmutex!(scheduler.kv_cache_manager)
+        .allocate_slots(2, len, &[])
+        .unwrap();
+    get_mut_arcmutex!(image).set_num_computed_tokens(len);
+    let (text, _text_rx) = test_sequence_with_media_and_receiver(3, BLOCK, None, None, None);
+    get_mut_arcmutex!(text).set_state(SequenceState::Waiting);
+    scheduler.waiting.push_back(text);
+    let out = scheduler.schedule(&logger, None);
+    assert_eq!(*get_mut_arcmutex!(out.scheduled[0]).id(), 2);
+    let out = scheduler.schedule(&logger, None);
+    assert_eq!(*get_mut_arcmutex!(out.scheduled[0]).id(), 3);
+}
+
 #[test]
 fn chunked_sliding_prompt_caches_blocks_for_windowed_drafter_reuse() {
     const BLOCK: usize = 8;

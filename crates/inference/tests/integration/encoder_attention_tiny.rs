@@ -7,7 +7,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use inference_models_gemma::embedding_gemma2::EmbeddingGemma2Model;
-use inference_models_qwen::dots::ocr::DotsOcrTower;
 use inference_models_qwen::internvl::{InternVlConfig, InternVlTower};
 use inference_nn::attention::flash_backend_supports_dense_sdpa;
 use inference_nn::device_map::DummyDeviceMapper;
@@ -15,6 +14,7 @@ use inference_nn::layers::Activation;
 use inference_nn::media_inputs::image_prompt::PromptImage;
 use inference_nn::model::NormalLoadingMetadata;
 use inference_nn::paged_attention::AttentionImplementation;
+use inference_nn::vision::dots::{DotsTower, DotsTowerNames};
 use inference_nn::vision::image_text::ImageTower;
 use inference_nn::vision::plain_vit::{
     VitLayer, VitLayerNames, VitQkvNames, VitShape, column_row_rope,
@@ -165,7 +165,7 @@ fn dots_ocr(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
     let sizes = json!({"embed_dim": HIDDEN, "hidden_size": TEXT_HIDDEN});
     let cfg = config(vision_config(sizes))?;
     let patches = random_input(&[side * side, 3 * PATCH * PATCH], dev)?;
-    Ok(DotsOcrTower::new(&cfg, vb)?.forward(&patches, (side, side))?)
+    Ok(DotsTower::new(DotsTowerNames::OCR, &cfg, vb)?.forward(&patches, (side, side))?)
 }
 
 fn embedding_gemma2(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {

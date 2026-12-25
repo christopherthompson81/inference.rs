@@ -34,61 +34,68 @@ impl NormalModelLoader for Dots3NoteLoader {
 
 impl Dots3NoteLoader {
     fn spec(config: &str) -> Result<FamilyLoaderSpec> {
-        let cfg = Dots3NoteConfig::from_json(config)?;
-        let mut isq_head = vec![LM_HEAD, GATE];
-        isq_head.extend(MLA_ATTENTION);
-        isq_head.extend(DSA_INDEXER);
-        isq_head.push(STACKED_EXPERTS);
-        isq_head.extend(Q_LORA);
-        let sliding = cfg.sliding_layers();
-        Ok(FamilyLoaderSpec {
-            hidden_size: cfg.hidden_size,
-            vocab_size: cfg.vocab_size,
-            intermediate_size: cfg.intermediate_size,
-            num_hidden_layers: cfg.num_hidden_layers,
-            mtp_layers: 0,
-            num_attention_heads: cfg.num_attention_heads,
-            max_position_embeddings: cfg.max_position_embeddings,
-            tie_word_embeddings: cfg.tie_word_embeddings,
-            num_kv_heads: cfg.num_attention_heads,
-            k_head_dim: cfg.qk_nope_head_dim + cfg.qk_rope_head_dim,
+        Ok(dots3_note_spec(&Dots3NoteConfig::from_json(config)?))
+    }
+}
+
+pub(super) fn dots3_note_spec(cfg: &Dots3NoteConfig) -> FamilyLoaderSpec {
+    let mut isq_head = vec![LM_HEAD, GATE];
+    isq_head.extend(MLA_ATTENTION);
+    isq_head.extend(DSA_INDEXER);
+    isq_head.push(STACKED_EXPERTS);
+    isq_head.extend(Q_LORA);
+    if cfg.mtp_layers() > 0 {
+        isq_head.push(EH_PROJ);
+    }
+    let sliding = cfg.sliding_layers();
+    FamilyLoaderSpec {
+        hidden_size: cfg.hidden_size,
+        vocab_size: cfg.vocab_size,
+        intermediate_size: cfg.intermediate_size,
+        num_hidden_layers: cfg.num_hidden_layers,
+        mtp_layers: cfg.mtp_layers(),
+        num_attention_heads: cfg.num_attention_heads,
+        max_position_embeddings: cfg.max_position_embeddings,
+        tie_word_embeddings: cfg.tie_word_embeddings,
+        num_kv_heads: cfg.num_attention_heads,
+        k_head_dim: cfg.qk_nope_head_dim + cfg.qk_rope_head_dim,
+        v_head_dim: cfg.v_head_dim,
+        attention: AttentionSizing::Mla {
+            q_lora_rank: Some(cfg.q_lora_rank),
+            q_head_dim: cfg.qk_nope_head_dim + cfg.qk_rope_head_dim,
+            kv_lora_rank: cfg.kv_lora_rank,
+            qk_rope_head_dim: cfg.qk_rope_head_dim,
             v_head_dim: cfg.v_head_dim,
+            attention_bias: false,
+            dsa: Some(cfg.dsa_config()),
+            dsa_full_layers: sliding.iter().map(|sliding| !sliding).collect(),
+        },
+        windowed: Some(WindowedSizing {
+            layers: sliding,
+            window: cfg.sliding_window_size,
+            standalone_draft: true,
+            num_attention_heads: cfg.swa_num_attention_heads,
             attention: AttentionSizing::Mla {
-                q_lora_rank: Some(cfg.q_lora_rank),
-                q_head_dim: cfg.qk_nope_head_dim + cfg.qk_rope_head_dim,
-                kv_lora_rank: cfg.kv_lora_rank,
-                qk_rope_head_dim: cfg.qk_rope_head_dim,
-                v_head_dim: cfg.v_head_dim,
+                q_lora_rank: Some(cfg.swa_q_lora_rank),
+                q_head_dim: cfg.swa_qk_nope_head_dim + cfg.swa_qk_rope_head_dim,
+                kv_lora_rank: cfg.swa_kv_lora_rank,
+                qk_rope_head_dim: cfg.swa_qk_rope_head_dim,
+                v_head_dim: cfg.swa_v_head_dim,
                 attention_bias: false,
-                dsa: Some(cfg.dsa_config()),
-                dsa_full_layers: sliding.iter().map(|sliding| !sliding).collect(),
+                dsa: None,
+                dsa_full_layers: Vec::new(),
             },
-            windowed: Some(WindowedSizing {
-                layers: sliding,
-                window: cfg.sliding_window_size,
-                num_attention_heads: cfg.swa_num_attention_heads,
-                attention: AttentionSizing::Mla {
-                    q_lora_rank: Some(cfg.swa_q_lora_rank),
-                    q_head_dim: cfg.swa_qk_nope_head_dim + cfg.swa_qk_rope_head_dim,
-                    kv_lora_rank: cfg.swa_kv_lora_rank,
-                    qk_rope_head_dim: cfg.swa_qk_rope_head_dim,
-                    v_head_dim: cfg.swa_v_head_dim,
-                    attention_bias: false,
-                    dsa: None,
-                    dsa_full_layers: Vec::new(),
-                },
-            }),
-            layer_extras: 0,
-            moe: Some(MoeSizing {
-                n_routed_experts: cfg.n_routed_experts,
-                moe_intermediate_size: cfg.moe_intermediate_size,
-                first_k_dense_replace: cfg.first_k_dense_replace,
-                moe_layer_freq: None,
-                shared_intermediate: Some(cfg.shared_intermediate_size()),
-                correction_bias: true,
-            }),
-            isq_head,
-        })
+        }),
+        layer_extras: 0,
+        moe: Some(MoeSizing {
+            n_routed_experts: cfg.n_routed_experts,
+            moe_intermediate_size: cfg.moe_intermediate_size,
+            first_k_dense_replace: cfg.first_k_dense_replace,
+            moe_layer_freq: None,
+            shared_intermediate: Some(cfg.shared_intermediate_size()),
+            correction_bias: true,
+        }),
+        isq_head,
     }
 }
 

@@ -237,6 +237,16 @@ pub trait DeviceMappedModelLoader {
     fn prompt_activation_bytes_per_token(&self, _config: &str) -> Result<Option<usize>> {
         Ok(None)
     }
+    /// The tokens of the longest image the processor makes, for a model whose sliding pool at its usual size may be too
+    /// short for one.
+    fn longest_image_tokens(
+        &self,
+        _config: &str,
+        _preprocessor: &PreProcessorConfig,
+        _max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        Ok(None)
+    }
     /// Whether the model's quantized matmuls take residual activation blocks unless the load says otherwise
     /// (`inference_tensor::residual`): measured where int8 activations alone cost it real divergence.
     fn residual_activations(&self, _config: &str) -> bool {

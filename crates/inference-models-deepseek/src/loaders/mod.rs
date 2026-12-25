@@ -28,6 +28,7 @@ mod deepseek_ocr;
 mod deepseek_v4;
 mod deepseek_v4_vl;
 mod dots3_note;
+mod dots3_note_mm;
 mod glm4;
 mod glm4_moe;
 mod glm4_moe_lite;
@@ -56,6 +57,7 @@ pub use deepseek_ocr::*;
 pub use deepseek_v4::*;
 pub use deepseek_v4_vl::*;
 pub use dots3_note::*;
+pub use dots3_note_mm::*;
 pub use glm_moe_dsa::*;
 pub use glm4::*;
 pub use glm4_moe::*;
@@ -100,6 +102,7 @@ inference_nn::boxed_loaders!(
     BailingMoeV3VlLoader,
     DeepSeekV4VlLoader,
     DeepseekOcrLoader,
+    Dots3NoteMmLoader,
     Glm4vLoader,
     Glm4vMoeLoader,
     Glm5NextVlLoader,
