@@ -5357,6 +5357,24 @@ fn unrotate(
     }
 }
 
+pub(crate) fn takes_paged_heads(
+    device: &crate::Device,
+    heads: usize,
+    kv_heads: usize,
+    head_size: usize,
+) -> Result<bool> {
+    let shape = inference_vulkan::CacheShape {
+        kv_heads,
+        head_size,
+        block_size: PROMPT_CACHE_BLOCK,
+        x: PAGED_X_F16,
+        f16: true,
+        quant: None,
+    };
+    let context = &device.as_vulkan_device()?.context;
+    Ok(head_size.is_multiple_of(PAGED_X_F16) && context.takes_paged_prefill(shape, heads))
+}
+
 pub(crate) fn paged_prefill(op: &crate::vulkan::PagedPrefill<'_>) -> Result<Tensor> {
     let unified = op.q.device().as_vulkan_device()?.context.is_unified();
     let work = if unified {

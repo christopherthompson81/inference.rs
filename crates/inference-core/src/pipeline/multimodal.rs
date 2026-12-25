@@ -390,6 +390,13 @@ impl MultimodalLoader {
         if !self.inner.supports_paged_attention(&config) {
             paged_attn_config = None;
         }
+        if device.is_vulkan() && paged_attn_config.is_some() {
+            super::loading::drop_paged_attention_vulkan_lacks(
+                device,
+                &*self.inner.model_config(&config)?,
+                &mut paged_attn_config,
+            )?;
+        }
         let supports_encoder_cache = self.inner.supports_encoder_cache(&config);
         if self.encoder_cache_memory_bytes.is_some() && !supports_encoder_cache {
             inference_quant::log::once_log_warn(

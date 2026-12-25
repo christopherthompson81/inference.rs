@@ -88,6 +88,30 @@ pub(crate) fn materialize_device_mapper(
     })
 }
 
+/// Turns PagedAttention off for a model whose heads Vulkan's paged kernels do not take, which its plain cache serves.
+pub(crate) fn drop_paged_attention_vulkan_lacks(
+    device: &Device,
+    model: &dyn ModelConfigLike,
+    paged_attn_config: &mut Option<PagedAttentionConfig>,
+) -> Result<()> {
+    for layer in (0..model.num_layers()).filter(|&layer| model.layer_is_attended(layer)) {
+        let (heads, kv_heads, head_size) = (
+            model.num_attn_heads_for_layer(layer),
+            model.num_kv_heads_for_layer(layer),
+            model.k_head_dim_for_layer(layer),
+        );
+        if !inference_tensor::vulkan::takes_paged_heads(device, heads, kv_heads, head_size)? {
+            warn!(
+                "Vulkan's PagedAttention does not take {heads} heads of {head_size} over {kv_heads} KV heads (layer \
+                 {layer}), disabling PagedAttention."
+            );
+            *paged_attn_config = None;
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// The prepared or on-disk config.json, sanitized for UQFF sources, with HF overrides and the MTP flag applied.
 pub(crate) fn prepare_model_config(
     prepared: Option<&PreparedSource>,

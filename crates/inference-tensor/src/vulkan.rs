@@ -1973,6 +1973,23 @@ pub struct PagedPrefill<'a> {
     pub bidirectional: bool,
 }
 
+/// Whether the paged attention kernels take `heads` query heads of `head_size` over `kv_heads` on `device`, in the f16
+/// cache an unquantized load keeps.
+pub fn takes_paged_heads(
+    device: &crate::Device,
+    heads: usize,
+    kv_heads: usize,
+    head_size: usize,
+) -> Result<bool> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::takes_paged_heads(device, heads, kv_heads, head_size);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (device, heads, kv_heads, head_size);
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 pub fn paged_prefill(op: &PagedPrefill<'_>) -> Result<Tensor> {
     #[cfg(feature = "vulkan")]
     return crate::vulkan_backend::paged_prefill(op);
