@@ -28,6 +28,7 @@ use inference_gguf::embedding_gguf::EmbeddingGgufPooling;
 use inference_nn::embedding::late_interaction::{
     LATE_INTERACTION_CONFIG, LateInteraction, TOKENIZER_CONFIG,
 };
+use inference_nn::embedding::media::EmbeddingMediaProcessor;
 use inference_quant::IsqType;
 use inference_quant::safetensors::MmapedSafetensors;
 use inference_tensor::nn::{Linear, Module};
@@ -73,6 +74,7 @@ pub struct EmbeddingPipeline {
     task_lora: Option<Arc<crate::DynamicLoraRuntime>>,
     decision_spec: Option<Arc<inference_nn::decision::DecisionSpec>>,
     late_interaction: Option<Arc<LateInteraction>>,
+    media: Option<Arc<dyn EmbeddingMediaProcessor>>,
 }
 
 /// A loader for an embedding (non-quantized) model.
@@ -476,6 +478,14 @@ impl EmbeddingLoader {
 
         let has_causal_attention = self.inner.has_causal_attention(&config)?;
         let decision_spec = self.inner.decision_spec(&config)?.map(Arc::new);
+        let media = self.inner.media_processor(&config)?;
+        let mut input = vec![SupportedModality::Text];
+        if media.as_ref().is_some_and(|media| media.reads_images()) {
+            input.push(SupportedModality::Vision);
+        }
+        if media.as_ref().is_some_and(|media| media.reads_audio()) {
+            input.push(SupportedModality::Audio);
+        }
         let model_max_seq_len = self.inner.model_config(&config)?.max_seq_len();
         let max_seq_len = match &late_interaction {
             Some(model) => Some(model.document_length),
@@ -514,7 +524,7 @@ impl EmbeddingLoader {
                     cache_engine: None,
                     model_metadata: None,
                     modalities: Modalities {
-                        input: vec![SupportedModality::Text],
+                        input,
                         output: vec![SupportedModality::Embedding],
                     },
                     loaded_only_to_write: uqff.write().is_some(),
@@ -530,6 +540,7 @@ impl EmbeddingLoader {
                 mapper: pipeline_mapper,
                 modules,
                 late_interaction,
+                media,
                 processor: Arc::new(EmbeddingProcessor {
                     has_causal_attention,
                 }),
@@ -742,6 +753,9 @@ impl Pipeline for EmbeddingPipeline {
     }
     fn embedding_tasks(&self) -> Option<Arc<inference_nn::embedding::EmbeddingTasks>> {
         self.embedding_tasks.clone()
+    }
+    fn embedding_media(&self) -> Option<Arc<dyn EmbeddingMediaProcessor>> {
+        self.media.clone()
     }
     fn late_interaction(&self) -> Option<Arc<LateInteraction>> {
         self.late_interaction.clone()

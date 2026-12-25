@@ -95,6 +95,65 @@ fn convert_to_rgb(image: &DynamicImage) -> DynamicImage {
     DynamicImage::ImageRgba8(background).into_rgb8().into()
 }
 
+/// The height and width the published processor resizes an image to: its aspect ratio within `max_patches` patches, in
+/// whole pooling cells (`get_aspect_ratio_preserving_size`).
+pub(crate) fn resize_dims(
+    (orig_h, orig_w): (usize, usize),
+    patch_size: usize,
+    pooling_kernel_size: usize,
+    max_patches: usize,
+) -> Result<(usize, usize)> {
+    if orig_h == 0 || orig_w == 0 {
+        inference_tensor::bail!(
+            "Gemma4 image resize: input dimensions must be non-zero, got {orig_h}x{orig_w}"
+        );
+    }
+
+    let target_px = max_patches * patch_size * patch_size;
+    let grid_unit = pooling_kernel_size * patch_size; // 48
+    let pool_area = pooling_kernel_size * pooling_kernel_size;
+    let max_side_length = (max_patches / pool_area) * grid_unit;
+
+    let factor = (target_px as f64 / (orig_h as f64 * orig_w as f64)).sqrt();
+
+    let ideal_h = orig_h as f64 * factor;
+    let ideal_w = orig_w as f64 * factor;
+
+    let mut new_h = (ideal_h / grid_unit as f64).floor() as usize * grid_unit;
+    let mut new_w = (ideal_w / grid_unit as f64).floor() as usize * grid_unit;
+
+    if new_h == 0 && new_w == 0 {
+        inference_tensor::bail!(
+            "Gemma4 image resize: both dimensions round to 0 for input {orig_h}x{orig_w}"
+        );
+    }
+
+    if new_h == 0 {
+        new_h = grid_unit;
+        new_w = ((orig_w / orig_h) * grid_unit).min(max_side_length);
+        new_w = (new_w / grid_unit).max(1) * grid_unit;
+    } else if new_w == 0 {
+        new_w = grid_unit;
+        new_h = ((orig_h / orig_w) * grid_unit).min(max_side_length);
+        new_h = (new_h / grid_unit).max(1) * grid_unit;
+    }
+
+    if new_h * new_w > target_px {
+        inference_tensor::bail!(
+            "Gemma4 image resize: {new_h}x{new_w} = {} pixels exceeds patch budget of {target_px} \
+             for input {orig_h}x{orig_w}",
+            new_h * new_w
+        );
+    }
+
+    Ok((new_h, new_w))
+}
+
+/// The soft tokens of a clip's `mel_frames` unpadded frames: two convolutions of stride 2.
+pub(crate) fn audio_soft_tokens(mel_frames: usize) -> usize {
+    mel_frames.div_ceil(2).div_ceil(2)
+}
+
 impl Gemma4ImageProcessor {
     /// Compute how many vision soft tokens a single image will produce after
     /// aspect-ratio-preserving resize + patch embedding + pooling.
@@ -105,58 +164,9 @@ impl Gemma4ImageProcessor {
         (ph * pw) / pool_area
     }
 
-    /// Aspect-ratio-preserving resize: compute (new_h, new_w) for a given
-    /// original image size, ensuring that the result is a multiple of
-    /// `grid_unit = pooling_kernel_size * patch_size` and does not exceed
-    /// `max_patches` patches.
-    ///
-    /// Matches HuggingFace `get_aspect_ratio_preserving_size` including edge
-    /// case handling for extreme aspect ratios.
     fn compute_resize_dims(&self, orig_h: usize, orig_w: usize) -> Result<(usize, usize)> {
-        if orig_h == 0 || orig_w == 0 {
-            inference_tensor::bail!(
-                "Gemma4 image resize: input dimensions must be non-zero, got {orig_h}x{orig_w}"
-            );
-        }
-
-        let target_px = self.max_patches * self.patch_size * self.patch_size;
-        let grid_unit = self.pooling_kernel_size * self.patch_size; // 48
-        let pool_area = self.pooling_kernel_size * self.pooling_kernel_size;
-        let max_side_length = (self.max_patches / pool_area) * grid_unit;
-
-        let factor = (target_px as f64 / (orig_h as f64 * orig_w as f64)).sqrt();
-
-        let ideal_h = orig_h as f64 * factor;
-        let ideal_w = orig_w as f64 * factor;
-
-        let mut new_h = (ideal_h / grid_unit as f64).floor() as usize * grid_unit;
-        let mut new_w = (ideal_w / grid_unit as f64).floor() as usize * grid_unit;
-
-        if new_h == 0 && new_w == 0 {
-            inference_tensor::bail!(
-                "Gemma4 image resize: both dimensions round to 0 for input {orig_h}x{orig_w}"
-            );
-        }
-
-        if new_h == 0 {
-            new_h = grid_unit;
-            new_w = ((orig_w / orig_h) * grid_unit).min(max_side_length);
-            new_w = (new_w / grid_unit).max(1) * grid_unit;
-        } else if new_w == 0 {
-            new_w = grid_unit;
-            new_h = ((orig_h / orig_w) * grid_unit).min(max_side_length);
-            new_h = (new_h / grid_unit).max(1) * grid_unit;
-        }
-
-        if new_h * new_w > target_px {
-            inference_tensor::bail!(
-                "Gemma4 image resize: {new_h}x{new_w} = {} pixels exceeds patch budget of {target_px} \
-                 for input {orig_h}x{orig_w}",
-                new_h * new_w
-            );
-        }
-
-        Ok((new_h, new_w))
+        let (patch, pool) = (self.patch_size, self.pooling_kernel_size);
+        resize_dims((orig_h, orig_w), patch, pool, self.max_patches)
     }
 
     /// Build the expanded token sequence for a single image:
@@ -326,15 +336,7 @@ impl Gemma4ImageProcessor {
     }
 
     fn compute_audio_num_tokens(&self, num_mel_frames: usize) -> usize {
-        if num_mel_frames == 0 {
-            return 0;
-        }
-
-        let mut t = num_mel_frames;
-        for _ in 0..2 {
-            t = (t + 2 - 3) / 2 + 1;
-        }
-        t.min(self.audio_seq_length)
+        audio_soft_tokens(num_mel_frames).min(self.audio_seq_length)
     }
 
     /// Build the expanded token sequence for audio:
@@ -384,50 +386,8 @@ impl Gemma4ImageProcessor {
 
     /// Compute resize dimensions for a video frame (uses smaller patch budget).
     fn compute_video_resize_dims(&self, orig_h: usize, orig_w: usize) -> Result<(usize, usize)> {
-        if orig_h == 0 || orig_w == 0 {
-            inference_tensor::bail!(
-                "Gemma4 video resize: input dimensions must be non-zero, got {orig_h}x{orig_w}"
-            );
-        }
-
-        let target_px = self.video_max_patches * self.patch_size * self.patch_size;
-        let grid_unit = self.pooling_kernel_size * self.patch_size;
-        let pool_area = self.pooling_kernel_size * self.pooling_kernel_size;
-        let max_side_length = (self.video_max_patches / pool_area) * grid_unit;
-
-        let factor = (target_px as f64 / (orig_h as f64 * orig_w as f64)).sqrt();
-
-        let ideal_h = orig_h as f64 * factor;
-        let ideal_w = orig_w as f64 * factor;
-
-        let mut new_h = (ideal_h / grid_unit as f64).floor() as usize * grid_unit;
-        let mut new_w = (ideal_w / grid_unit as f64).floor() as usize * grid_unit;
-
-        if new_h == 0 && new_w == 0 {
-            inference_tensor::bail!(
-                "Gemma4 video resize: both dimensions round to 0 for input {orig_h}x{orig_w}"
-            );
-        }
-
-        if new_h == 0 {
-            new_h = grid_unit;
-            new_w = ((orig_w / orig_h) * grid_unit).min(max_side_length);
-            new_w = (new_w / grid_unit).max(1) * grid_unit;
-        } else if new_w == 0 {
-            new_w = grid_unit;
-            new_h = ((orig_h / orig_w) * grid_unit).min(max_side_length);
-            new_h = (new_h / grid_unit).max(1) * grid_unit;
-        }
-
-        if new_h * new_w > target_px {
-            inference_tensor::bail!(
-                "Gemma4 video resize: {new_h}x{new_w} = {} pixels exceeds patch budget of {target_px} \
-                 for input {orig_h}x{orig_w}",
-                new_h * new_w
-            );
-        }
-
-        Ok((new_h, new_w))
+        let (patch, pool) = (self.patch_size, self.pooling_kernel_size);
+        resize_dims((orig_h, orig_w), patch, pool, self.video_max_patches)
     }
 
     /// Video soft tokens per frame after resize + patch + pool.

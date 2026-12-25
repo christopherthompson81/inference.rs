@@ -300,9 +300,9 @@ pub use inference_api::{
     sdk::{
         AllowedToolChoice, AllowedToolsMode, AllowedToolsToolChoice, AllowedToolsToolChoiceType,
         AnyMoeConfig, AnyMoeExpertType, AudioInput, DiffusionGenerationParams, EmbeddingLoaderType,
-        File, Function, ImageGenerationResponseFormat, LlguidanceGrammar, MultimodalLoaderType,
-        ReasoningEffort, RequestedFile, ToolCallResponse, ToolChoice, ToolType, VideoInput,
-        WebSearchOptions, fetch_url, llguidance,
+        EmbeddingPart, File, Function, ImageGenerationResponseFormat, LlguidanceGrammar,
+        MultimodalLoaderType, ReasoningEffort, RequestedFile, ToolCallResponse, ToolChoice,
+        ToolType, VideoInput, WebSearchOptions, fetch_url, llguidance,
     },
 };
 pub use inference_macros::tool;

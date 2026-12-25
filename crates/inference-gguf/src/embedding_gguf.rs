@@ -21,6 +21,16 @@ const PADDING_KEY: &str = "tokenizer.ggml.padding_token_id";
 const XLM_R_PAD: u32 = 1;
 const TOKEN_TYPE_COUNT_KEY: &str = "tokenizer.ggml.token_type_count";
 const TOKENIZER_MODEL_KEY: &str = "tokenizer.ggml.model";
+const TOKENS_KEY: &str = "tokenizer.ggml.tokens";
+// the config fields of the tokens around and in place of media
+const GEMMA4_MEDIA_TOKENS: [(&str, &str); 6] = [
+    ("image_token_id", "<|image|>"),
+    ("boi_token_id", "<|image>"),
+    ("eoi_token_id", "<image|>"),
+    ("audio_token_id", "<|audio|>"),
+    ("boa_token_id", "<|audio>"),
+    ("eoa_token_index", "<audio|>"),
+];
 const BOS_KEY: &str = "tokenizer.ggml.bos_token_id";
 const EOS_KEY: &str = "tokenizer.ggml.eos_token_id";
 const ADD_BOS_KEY: &str = "tokenizer.ggml.add_bos_token";
@@ -51,7 +61,7 @@ pub enum EmbeddingGgufArchitecture {
     JinaBertV3,
     ModernBert,
     NeoBert,
-    /// EmbeddingGemma 2's text encoder; its towers are in an mmproj file.
+    /// EmbeddingGemma 2; its towers are in an mmproj file, without which it embeds text only.
     GemmaEmbedding2,
 }
 
@@ -77,6 +87,11 @@ impl EmbeddingGgufArchitecture {
             "gemma-embedding2" => Some(Self::GemmaEmbedding2),
             _ => None,
         }
+    }
+
+    /// Whether a projector beside the encoder holds towers its requests can use.
+    pub fn takes_projector(self) -> bool {
+        self == Self::GemmaEmbedding2
     }
 
     fn prefix(self) -> &'static str {
@@ -359,7 +374,7 @@ fn gemma_embedding2_config(meta: &Metadata<'_>, vocab_size: usize) -> Result<Jso
             (layer.to_string(), shape)
         })
         .collect();
-    Ok(json!({
+    let mut config = json!({
         "architectures": ["EmbeddingGemma2Model"],
         "model_type": "embedding_gemma2",
         "text_config": {
@@ -383,6 +398,68 @@ fn gemma_embedding2_config(meta: &Metadata<'_>, vocab_size: usize) -> Result<Jso
             "rms_norm_eps": meta.f32("attention.layer_norm_rms_epsilon")?,
             "max_position_embeddings": meta.u32("context_length")?,
         },
+    });
+    let fields = config.as_object_mut().expect("the config is an object");
+    let archive = meta.archive;
+    for (tower, present, tower_config) in [
+        (
+            "vision_config",
+            "v.patch_embd.weight",
+            gemma4_vision_config as fn(&GgufArchive) -> Result<Json>,
+        ),
+        ("audio_config", "a.conv1d.0.weight", gemma4_audio_config),
+    ] {
+        if archive.contains_tensor(present) {
+            fields.insert(tower.to_string(), tower_config(archive)?);
+        }
+    }
+    if fields.contains_key("vision_config") || fields.contains_key("audio_config") {
+        let tokens = archive.metadata_value(TOKENS_KEY);
+        let tokens = tokens.context("the GGUF has no tokens")?.to_vec()?;
+        for (field, token) in GEMMA4_MEDIA_TOKENS {
+            let id = (tokens.iter())
+                .position(|known| matches!(known, Value::String(known) if known == token))
+                .with_context(|| format!("the GGUF's vocabulary has no `{token}`"))?;
+            fields.insert(field.to_string(), json!(id));
+        }
+    }
+    Ok(config)
+}
+
+fn clip_u32(archive: &GgufArchive, key: &str) -> Result<u32> {
+    let value = archive.metadata_value(key);
+    let value = value.with_context(|| format!("the projector's metadata is missing `{key}`"))?;
+    Ok(value.to_u32()?)
+}
+
+/// A projector's Gemma 4 vision tower. What its metadata leaves out is Gemma 4's own, as llama.cpp takes it.
+fn gemma4_vision_config(archive: &GgufArchive) -> Result<Json> {
+    let heads = clip_u32(archive, "clip.vision.attention.head_count")?;
+    Ok(json!({
+        "hidden_size": clip_u32(archive, "clip.vision.embedding_length")?,
+        "intermediate_size": clip_u32(archive, "clip.vision.feed_forward_length")?,
+        "num_hidden_layers": clip_u32(archive, "clip.vision.block_count")?,
+        "num_attention_heads": heads,
+        "num_key_value_heads": heads,
+        "head_dim": archive.tensor_info("v.blk.0.attn_q_norm.weight")?.shape()[0],
+        "patch_size": clip_u32(archive, "clip.vision.patch_size")?,
+        "position_embedding_size": archive.tensor_info("v.position_embd.weight")?.shape()[1],
+        "standardize": archive.contains_tensor("v.std_bias"),
+        "use_clipped_linears": archive.contains_tensor("v.blk.0.attn_q.input_max"),
+    }))
+}
+
+/// A projector's Gemma 4 audio tower, as [`gemma4_vision_config`].
+fn gemma4_audio_config(archive: &GgufArchive) -> Result<Json> {
+    let width = |tensor: &str| Ok::<_, anyhow::Error>(archive.tensor_info(tensor)?.shape()[0]);
+    Ok(json!({
+        "hidden_size": clip_u32(archive, "clip.audio.embedding_length")?,
+        "num_hidden_layers": clip_u32(archive, "clip.audio.block_count")?,
+        "num_attention_heads": clip_u32(archive, "clip.audio.attention.head_count")?,
+        "output_proj_dims": width("a.pre_encode.out.weight")?,
+        "subsampling_conv_channels": [width("a.conv1d.0.weight")?, width("a.conv1d.1.weight")?],
+        "conv_kernel_size": archive.tensor_info("a.blk.0.conv_dw.weight")?.shape()[1],
+        "use_clipped_linears": archive.contains_tensor("a.blk.0.attn_q.input_max"),
     }))
 }
 
@@ -667,6 +744,9 @@ pub fn build_embedding_bindings(
                 format!("blk.{block}.layer_output_scale.weight"),
             );
         }
+    }
+    if architecture.takes_projector() {
+        crate::multimodal_bindings::bind_gemma4_towers(archive, &mut bindings)?;
     }
     // a reranker's head (XLM-R's): the dense layer, then the label projection
     for (native, gguf) in [

@@ -17,7 +17,7 @@ use crate::{
     sequence::Sequence,
 };
 use inference_nn::decision::DecisionRows;
-use inference_nn::embedding::{EmbeddingExtras, TaskRows};
+use inference_nn::embedding::{EmbeddingExtras, TaskRows, media::PlacedMedia};
 
 fn _make_tensor_with_pad<D: WithDType>(
     x: Vec<Vec<D>>,
@@ -188,6 +188,16 @@ fn attended_tokens(input_seqs: &[&mut Sequence]) -> Option<Vec<usize>> {
         .then(|| input_seqs.iter().map(|seq| attended(seq)).collect())
 }
 
+/// Each row's images and audio; empty when no row has any.
+fn row_media(input_seqs: &[&mut Sequence]) -> Vec<Option<Arc<Vec<PlacedMedia>>>> {
+    let rows = input_seqs.iter().map(|seq| seq.embedding_media().cloned());
+    let rows: Vec<_> = rows.collect();
+    if rows.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    rows
+}
+
 /// The batch's segment ids, padded and truncated like its tokens; `None` when no sequence is a pair.
 fn token_type_ids(input_seqs: &[&mut Sequence], device: &Device) -> Result<Option<Tensor>> {
     if input_seqs.iter().all(|seq| seq.token_type_ids().is_none()) {
@@ -257,6 +267,7 @@ impl InputsProcessor for EmbeddingInputsProcessor {
             tasks: task_rows(input_seqs, device)?,
             decision: decision_rows(input_seqs)?,
             attended: attended_tokens(input_seqs),
+            media: row_media(input_seqs),
         };
         let inputs: Box<dyn Any> = Box::new(ModelInputs {
             input_ids,

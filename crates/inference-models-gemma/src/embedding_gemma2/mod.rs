@@ -3,6 +3,7 @@
 
 pub mod config;
 mod media;
+mod processor;
 
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use crate::{
     amoe::AnyMoeBaseModelMixin,
     attention::{AttentionMask, FlashParams, Sdpa, SdpaParams},
     device_map::DeviceMapper,
-    embedding::EmbeddingExtras,
+    embedding::{EmbeddingExtras, media::PlacedMedia},
     layers::{Activation, Mlp, RmsNorm, RotaryEmbedding, embedding, masker::BidirectionalMasker},
     model::{EmbeddingModel, IsqModel, NormalLoadingMetadata, text_positions_tensor},
     paged_attention::AttentionImplementation,
@@ -22,6 +23,7 @@ use crate::{
 
 pub use config::{EmbeddingGemma2Config, EmbeddingGemma2TextConfig};
 pub use media::EmbeddingGemma2Media;
+pub use processor::EmbeddingGemma2Processor;
 
 /// The context the model card states; config.json keeps Gemma 4's 262,144 positions.
 pub const MAX_TOKENS: usize = 8192;
@@ -220,6 +222,7 @@ pub struct EmbeddingGemma2Model {
     layers: Vec<Layer>,
     norm: RmsNorm,
     embedding_projection: Arc<dyn QuantMethod>,
+    media: EmbeddingGemma2Media,
     hidden_size: usize,
     sliding_window: usize,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -248,6 +251,7 @@ impl EmbeddingGemma2Model {
             real_device,
             ..
         } = normal_loading_metadata;
+        let towers = mapper.set_nm_device(vb.clone(), false);
         let vb = vb.pp(LANGUAGE_MODEL);
         let dtype = vb.dtype();
         let max_tokens = text.max_position_embeddings.min(MAX_TOKENS);
@@ -312,6 +316,7 @@ impl EmbeddingGemma2Model {
                 &cfg.quantization_config,
                 quantized.pp("embedding_projection"),
             )?,
+            media: EmbeddingGemma2Media::new(cfg, towers)?,
             hidden_size: text.hidden_size,
             sliding_window: text.sliding_window,
             mapper,
@@ -327,6 +332,30 @@ impl EmbeddingGemma2Model {
 
     pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
         self.embed_tokens.embedding_forward(input_ids, self.dtype)? * self.embed_scale()
+    }
+
+    /// [`Self::embed`] with the features of each row's media in place of their tokens.
+    fn embed_with_media(
+        &self,
+        input_ids: &Tensor,
+        media: &[Option<Arc<Vec<PlacedMedia>>>],
+    ) -> Result<Tensor> {
+        let text = self.embed(input_ids)?;
+        let mut rows = Vec::with_capacity(media.len());
+        for (row, placed) in media.iter().enumerate() {
+            let text = text.narrow(0, row, 1)?;
+            let mut pieces = Vec::new();
+            let mut done = 0;
+            for item in placed.iter().flat_map(|placed| placed.iter()) {
+                pieces.push(text.narrow(1, done, item.start - done)?);
+                let features = self.media.embed(&item.input, item.tokens)?;
+                pieces.push(features.to_device(text.device())?.to_dtype(text.dtype())?);
+                done = item.start + item.tokens;
+            }
+            pieces.push(text.narrow(1, done, text.dim(1)? - done)?);
+            rows.push(Tensor::cat(&pieces, 1)?);
+        }
+        Tensor::cat(&rows, 0)
     }
 
     /// `[batch, tokens, embedding_dim]` states of `[batch, tokens, hidden]` embeddings, to be mean pooled.
@@ -366,10 +395,14 @@ impl EmbeddingModel for EmbeddingGemma2Model {
     fn forward(
         &self,
         input_ids: &Tensor,
-        _extras: &EmbeddingExtras,
+        extras: &EmbeddingExtras,
         _flash_params: &FlashParams,
     ) -> Result<Tensor> {
-        self.forward_embeds(self.embed(input_ids)?)
+        self.forward_embeds(if extras.media.is_empty() {
+            self.embed(input_ids)?
+        } else {
+            self.embed_with_media(input_ids, &extras.media)?
+        })
     }
 
     fn device(&self) -> &Device {
@@ -397,6 +430,7 @@ impl IsqModel for EmbeddingGemma2Model {
                 .add(&layer.per_layer.norm);
             uvb.add_tensor(LAYER_SCALAR, layer.scalar.clone());
         }
+        self.media.add_tensors(&root);
         root.to_safetensors()
     }
 }

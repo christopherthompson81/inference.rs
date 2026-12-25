@@ -1,4 +1,6 @@
 use super::*;
+use crate::gemma4::config::{Gemma4AudioConfig, Gemma4VisionConfig};
+use crate::gemma4::{AUDIO_TOWER_DTYPE, vision_tower_dtype};
 
 // Gemma4
 
@@ -38,6 +40,111 @@ fn gemma4_runtime_config(config: &str, max_model_len: Option<usize>) -> Result<C
     }
 
     Ok(Cow::Owned(serde_json::to_string(&value)?))
+}
+
+/// The vision and audio towers with their projections to `text_hidden`, in the dtypes they load in.
+pub(super) fn towers_size_in_bytes(
+    vision: Option<&Gemma4VisionConfig>,
+    audio: Option<&Gemma4AudioConfig>,
+    unified: bool,
+    text_hidden: usize,
+    dtype: DType,
+) -> usize {
+    let vision_elems = vision.map_or(0, |vc| {
+        if unified {
+            let hidden_size = vc.hidden_size();
+            let patch_dim = vc.patch_size() * vc.patch_size() * 3;
+            let patch_norms = 2 * patch_dim + 4 * hidden_size;
+            let patch_dense = hidden_size * patch_dim + hidden_size;
+            let pos_embedding = 2 * vc.position_embedding_size * hidden_size;
+            let embed_vision = hidden_size * text_hidden;
+            patch_norms + patch_dense + pos_embedding + embed_vision
+        } else {
+            let vision_layer_elems = {
+                let quantized = vc.hidden_size * vc.num_attention_heads * vc.head_dim
+                    + 3 * (vc.hidden_size * vc.num_key_value_heads * vc.head_dim)
+                    + 2 * (vc.hidden_size * vc.intermediate_size)
+                    + vc.intermediate_size * vc.hidden_size;
+                let norms = 2 * vc.head_dim + 4 * vc.hidden_size;
+                quantized + norms
+            };
+            let patch_embed = vc.patch_size * vc.patch_size * 3 * vc.hidden_size;
+            let position_embedding_table = 2 * vc.position_embedding_size * vc.hidden_size;
+            let patch_embedder = patch_embed + position_embedding_table;
+            let encoder = vc.num_hidden_layers * vision_layer_elems;
+            let embed_vision = vc.hidden_size * text_hidden;
+
+            patch_embedder + encoder + embed_vision
+        }
+    });
+
+    let audio_elems = audio.map_or(0, |audio_cfg| {
+        if unified {
+            audio_cfg.input_feat_size() * text_hidden
+        } else {
+            let mut f_out = audio_cfg.input_feat_size();
+            for i in 0..2 {
+                let kernel_w = audio_cfg.sscp_conv_kernel_size[i][1];
+                let stride_w = audio_cfg.sscp_conv_stride_size[i][1];
+                let pad_left = 1;
+                let pad_right = 1;
+                f_out = (f_out + pad_left + pad_right + stride_w - kernel_w) / stride_w;
+            }
+
+            let subsample_conv_projection = {
+                let conv_0 = audio_cfg.sscp_conv_channel_size[0]
+                    * audio_cfg.sscp_conv_kernel_size[0][0]
+                    * audio_cfg.sscp_conv_kernel_size[0][1];
+                let conv_1 = audio_cfg.sscp_conv_channel_size[0]
+                    * audio_cfg.sscp_conv_channel_size[1]
+                    * audio_cfg.sscp_conv_kernel_size[1][0]
+                    * audio_cfg.sscp_conv_kernel_size[1][1];
+                let norms =
+                    audio_cfg.sscp_conv_channel_size[0] + audio_cfg.sscp_conv_channel_size[1];
+                let input_proj =
+                    audio_cfg.sscp_conv_channel_size[1] * f_out * audio_cfg.hidden_size;
+                conv_0 + conv_1 + norms + input_proj
+            };
+
+            let conformer_block = {
+                let attention = 5 * (audio_cfg.hidden_size * audio_cfg.hidden_size)
+                    + 2 * audio_cfg.hidden_size
+                    + audio_cfg.hidden_size / audio_cfg.conf_num_attention_heads
+                    + audio_cfg.hidden_size / 2
+                    + (audio_cfg.conf_attention_context_left
+                        + audio_cfg.conf_attention_context_right
+                        + 1)
+                    + (audio_cfg.conf_attention_chunk_size
+                        * (audio_cfg.conf_attention_chunk_size
+                            + audio_cfg.conf_attention_context_left
+                            - 1
+                            + audio_cfg.conf_attention_context_right))
+                    + 1;
+                let ffw = 2
+                    * (2 * audio_cfg.hidden_size
+                        + 2 * (audio_cfg.hidden_size * (audio_cfg.hidden_size * 4)));
+                let conv = 2 * audio_cfg.hidden_size
+                    + audio_cfg.hidden_size * (audio_cfg.hidden_size * 2)
+                    + audio_cfg.hidden_size * audio_cfg.hidden_size
+                    + audio_cfg.hidden_size * audio_cfg.conf_conv_kernel_size;
+                attention + ffw + conv + audio_cfg.hidden_size
+            };
+
+            let output_proj = audio_cfg.output_proj_dims.map_or(0, |output_dim| {
+                audio_cfg.hidden_size * output_dim + output_dim
+            });
+            let audio_embed_hidden = audio_cfg.output_proj_dims.unwrap_or(audio_cfg.hidden_size);
+            let embed_audio = audio_embed_hidden * text_hidden;
+
+            subsample_conv_projection
+                + audio_cfg.conf_num_hidden_layers * conformer_block
+                + output_proj
+                + embed_audio
+        }
+    });
+
+    vision_elems * vision_tower_dtype(dtype).size_in_bytes()
+        + audio_elems * AUDIO_TOWER_DTYPE.size_in_bytes()
 }
 
 impl MultimodalModelLoader for Gemma4Loader {
@@ -321,109 +428,14 @@ impl DeviceMappedModelLoader for Gemma4Loader {
                 + per_layer_projection_norm
         };
 
-        let vision_elems = cfg.vision_config.as_ref().map_or(0, |vc| {
-            if cfg.is_unified() {
-                let hidden_size = vc.hidden_size();
-                let patch_dim = vc.patch_size() * vc.patch_size() * 3;
-                let patch_norms = 2 * patch_dim + 4 * hidden_size;
-                let patch_dense = hidden_size * patch_dim + hidden_size;
-                let pos_embedding = 2 * vc.position_embedding_size * hidden_size;
-                let embed_vision = hidden_size * tc.hidden_size;
-                patch_norms + patch_dense + pos_embedding + embed_vision
-            } else {
-                let vision_layer_elems = {
-                    let quantized = vc.hidden_size * vc.num_attention_heads * vc.head_dim
-                        + 3 * (vc.hidden_size * vc.num_key_value_heads * vc.head_dim)
-                        + 2 * (vc.hidden_size * vc.intermediate_size)
-                        + vc.intermediate_size * vc.hidden_size;
-                    let norms = 2 * vc.head_dim + 4 * vc.hidden_size;
-                    quantized + norms
-                };
-                let patch_embed = vc.patch_size * vc.patch_size * 3 * vc.hidden_size;
-                let position_embedding_table = 2 * vc.position_embedding_size * vc.hidden_size;
-                let patch_embedder = patch_embed + position_embedding_table;
-                let encoder = vc.num_hidden_layers * vision_layer_elems;
-                let embed_vision = vc.hidden_size * tc.hidden_size;
-
-                patch_embedder + encoder + embed_vision
-            }
-        });
-
-        let audio_elems = cfg.audio_config.as_ref().map_or(0, |audio_cfg| {
-            if cfg.is_unified() {
-                audio_cfg.input_feat_size() * tc.hidden_size
-            } else {
-                let mut f_out = audio_cfg.input_feat_size();
-                for i in 0..2 {
-                    let kernel_w = audio_cfg.sscp_conv_kernel_size[i][1];
-                    let stride_w = audio_cfg.sscp_conv_stride_size[i][1];
-                    let pad_left = 1;
-                    let pad_right = 1;
-                    f_out = (f_out + pad_left + pad_right + stride_w - kernel_w) / stride_w;
-                }
-
-                let subsample_conv_projection = {
-                    let conv_0 = audio_cfg.sscp_conv_channel_size[0]
-                        * audio_cfg.sscp_conv_kernel_size[0][0]
-                        * audio_cfg.sscp_conv_kernel_size[0][1];
-                    let conv_1 = audio_cfg.sscp_conv_channel_size[0]
-                        * audio_cfg.sscp_conv_channel_size[1]
-                        * audio_cfg.sscp_conv_kernel_size[1][0]
-                        * audio_cfg.sscp_conv_kernel_size[1][1];
-                    let norms =
-                        audio_cfg.sscp_conv_channel_size[0] + audio_cfg.sscp_conv_channel_size[1];
-                    let input_proj =
-                        audio_cfg.sscp_conv_channel_size[1] * f_out * audio_cfg.hidden_size;
-                    conv_0 + conv_1 + norms + input_proj
-                };
-
-                let conformer_block = {
-                    let attention = 5 * (audio_cfg.hidden_size * audio_cfg.hidden_size)
-                        + 2 * audio_cfg.hidden_size
-                        + audio_cfg.hidden_size / audio_cfg.conf_num_attention_heads
-                        + audio_cfg.hidden_size / 2
-                        + (audio_cfg.conf_attention_context_left
-                            + audio_cfg.conf_attention_context_right
-                            + 1)
-                        + (audio_cfg.conf_attention_chunk_size
-                            * (audio_cfg.conf_attention_chunk_size
-                                + audio_cfg.conf_attention_context_left
-                                - 1
-                                + audio_cfg.conf_attention_context_right))
-                        + 1;
-                    let ffw = 2
-                        * (2 * audio_cfg.hidden_size
-                            + 2 * (audio_cfg.hidden_size * (audio_cfg.hidden_size * 4)));
-                    let conv = 2 * audio_cfg.hidden_size
-                        + audio_cfg.hidden_size * (audio_cfg.hidden_size * 2)
-                        + audio_cfg.hidden_size * audio_cfg.hidden_size
-                        + audio_cfg.hidden_size * audio_cfg.conf_conv_kernel_size;
-                    attention + ffw + conv + audio_cfg.hidden_size
-                };
-
-                let output_proj = audio_cfg.output_proj_dims.map_or(0, |output_dim| {
-                    audio_cfg.hidden_size * output_dim + output_dim
-                });
-                let audio_embed_hidden =
-                    audio_cfg.output_proj_dims.unwrap_or(audio_cfg.hidden_size);
-                let embed_audio = audio_embed_hidden * tc.hidden_size;
-
-                subsample_conv_projection
-                    + audio_cfg.conf_num_hidden_layers * conformer_block
-                    + output_proj
-                    + embed_audio
-            }
-        });
-
-        let vision_dtype = if dtype == DType::F16 {
-            DType::F32
-        } else {
-            dtype
-        };
-
         Ok(text_elems * dtype.size_in_bytes()
-            + vision_elems * vision_dtype.size_in_bytes()
-            + audio_elems * DType::F32.size_in_bytes())
+            + towers_size_in_bytes(
+                cfg.vision_config.as_ref(),
+                cfg.audio_config.as_ref(),
+                cfg.is_unified(),
+                tc.hidden_size,
+                dtype,
+            ))
     }
     fn layer_sizes_in_bytes(
         &self,

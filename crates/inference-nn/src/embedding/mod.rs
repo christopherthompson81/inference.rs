@@ -1,6 +1,7 @@
-//! What an embedding model takes beside its token ids: a pair's segment ids and each row's task adapter.
+//! What an embedding model takes beside its token ids: a pair's segment ids, each row's task adapter and its media.
 
 pub mod late_interaction;
+pub mod media;
 
 use inference_tensor::{D, DType, Result, Tensor};
 
@@ -83,6 +84,8 @@ pub struct EmbeddingExtras {
     pub decision: Option<crate::decision::DecisionRows>,
     /// How many of each row's tokens attention may read, from the first; `None` when it is all of them.
     pub attended: Option<Vec<usize>>,
+    /// Each row's images and audio; empty when no row has any.
+    pub media: Vec<Option<std::sync::Arc<Vec<media::PlacedMedia>>>>,
 }
 
 /// A linear layer's adapters, one per task, stacked: `a` is `[tasks, rank, in]`, `b` `[tasks, out, rank]`.

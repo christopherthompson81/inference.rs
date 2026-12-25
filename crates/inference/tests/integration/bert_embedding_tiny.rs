@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use inference::{
-    EmbeddingModelBuilder, EmbeddingRequestBuilder, IsqType, Model, ModelDType, RerankRequest,
-    RerankResponse, UqffEmbeddingModelBuilder,
+    EmbeddingModelBuilder, EmbeddingPart, EmbeddingRequestBuilder, IsqType, Model, ModelDType,
+    RerankRequest, RerankResponse, UqffEmbeddingModelBuilder,
 };
 
 #[macro_use]
@@ -74,6 +74,20 @@ async fn an_encoder_class_is_detected_and_embeds_to_unit_length() -> anyhow::Res
     assert_eq!(embedding.len(), HIDDEN_SIZE);
     let norm = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
     assert!((norm - 1.0).abs() < NORM_TOLERANCE, "norm {norm}");
+    Ok(())
+}
+
+async fn a_picture_is_refused() -> anyhow::Result<()> {
+    let dir = tiny_bert_checkpoint(|_| ())?;
+    let model = cpu_embedding_builder(dir.path()).build().await?;
+    let picture = EmbeddingPart::Image(image::DynamicImage::new_rgb8(8, 8));
+    let error = model.embed_parts(vec![picture]).await.unwrap_err();
+    let name = dir.path().to_string_lossy();
+    assert!(
+        error.to_string().contains("has no image encoder"),
+        "{error}"
+    );
+    assert!(error.to_string().contains(&*name), "{error}");
     Ok(())
 }
 
@@ -624,6 +638,7 @@ concurrent_cases!(
     concurrent_cases,
     [
         an_encoder_class_is_detected_and_embeds_to_unit_length: 0,
+        a_picture_is_refused: 0,
         the_first_token_attends_to_later_ones: 0,
         a_saved_tokenizer_padding_does_not_reach_the_prompt: 0,
         sentence_transformers_max_seq_length_limits_the_prompt: 0,

@@ -10,6 +10,12 @@ const SLIDING_ATTENTION: &str = "sliding_attention";
 
 serde_default_fn!(f64, default_rms_norm_eps, 1e-6);
 serde_default_fn!(Activation, default_activation, Activation::GeluPytorchTanh);
+serde_default_fn!(u32, image_token_id, 258880);
+serde_default_fn!(u32, audio_token_id, 258881);
+serde_default_fn!(u32, boi_token_id, 255999);
+serde_default_fn!(u32, eoi_token_id, 258882);
+serde_default_fn!(u32, boa_token_id, 256000);
+serde_default_fn!(u32, eoa_token_index, 258883);
 
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct RopeTheta {
@@ -88,5 +94,17 @@ pub struct EmbeddingGemma2Config {
     pub text_config: EmbeddingGemma2TextConfig,
     pub vision_config: Option<Gemma4VisionConfig>,
     pub audio_config: Option<Gemma4AudioConfig>,
+    #[serde(default = "image_token_id")]
+    pub image_token_id: u32,
+    #[serde(default = "audio_token_id")]
+    pub audio_token_id: u32,
+    #[serde(default = "boi_token_id")]
+    pub boi_token_id: u32,
+    #[serde(default = "eoi_token_id")]
+    pub eoi_token_id: u32,
+    #[serde(default = "boa_token_id")]
+    pub boa_token_id: u32,
+    #[serde(default = "eoa_token_index")]
+    pub eoa_token_index: u32,
     pub quantization_config: Option<QuantizedConfig>,
 }

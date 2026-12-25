@@ -4,7 +4,7 @@ use anyhow::{Context, Error as AnyhowError, Result, anyhow};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures::future::{BoxFuture, join_all};
 use inference_core::{
-    InferenceRs, NormalRequest, Request, RequestMessage, Response, SamplingParams,
+    EmbeddingPart, InferenceRs, NormalRequest, Request, RequestMessage, Response, SamplingParams,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -229,6 +229,18 @@ fn normalize_inputs(input: EmbeddingInput) -> Result<Inputs> {
         EmbeddingInput::Multiple(items) => Ok(Inputs::Prompt(items)),
         EmbeddingInput::Tokens(t) => Ok(Inputs::Tokens(vec![t])),
         EmbeddingInput::TokensBatch(batch) => Ok(Inputs::Tokens(batch)),
+    }
+}
+
+/// An item's request: texts alone are one prompt, which every embedding model reads.
+pub(crate) fn parts_message(parts: Vec<EmbeddingPart>, task: Option<String>) -> RequestMessage {
+    let texts = parts.iter().map(|part| match part {
+        EmbeddingPart::Text(text) => Some(text.as_str()),
+        _ => None,
+    });
+    match texts.collect::<Option<String>>() {
+        Some(prompt) => RequestMessage::Embedding { prompt, task },
+        None => RequestMessage::EmbeddingParts { parts, task },
     }
 }
 

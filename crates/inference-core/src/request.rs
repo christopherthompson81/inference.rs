@@ -2,6 +2,7 @@ use either::Either;
 use image::DynamicImage;
 use indexmap::IndexMap;
 use inference_audio::AudioInput;
+pub use inference_nn::embedding::media::EmbeddingPart;
 use inference_quant::IsqType;
 use serde::Serialize;
 
@@ -135,6 +136,12 @@ pub enum RequestMessage {
     },
     EmbeddingTokens {
         prompt: Vec<u32>,
+        task: Option<String>,
+    },
+    /// An item that holds images or audio beside its text, for a model with towers for them.
+    EmbeddingParts {
+        #[serde(skip)]
+        parts: Vec<EmbeddingPart>,
         task: Option<String>,
     },
     /// A text pair encoded as one input with its segment ids, as a cross-encoder scores it.
