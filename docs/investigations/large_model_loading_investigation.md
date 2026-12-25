@@ -1018,7 +1018,7 @@ Real weights: `kimi_vl_thinking` with the Q4_K_M GGUF, on the CPU as the GPU was
 thinks for about 80 tokens, stops where a sentence begins, and answers `{"sum": 42}`; 100 tokens in all. The push needs that long
 as this model is sure of its words: it grows by 0.5 a token, and that is the same for every model.
 
-## Run 85 - 2026-12-25 04:52
+## Run 86 - 2026-12-25 04:52
 
 Question: with thinking on, which formats answer a response schema without the reasoning they would write otherwise?
 
