@@ -5,10 +5,11 @@ use inference_nn::prompt_text::{encode_prompt, sequence_prompts};
 use std::{any::Any, ops::Range, sync::Arc};
 
 use anyhow::Result;
-use image::{DynamicImage, imageops::FilterType};
+use image::DynamicImage;
 use inference_tensor::{DType, Device, IndexOp, Tensor};
 use inference_vision::{
-    ApplyTensorTransforms, ApplyTransforms, Normalize, TensorTransforms, ToTensor, Transforms,
+    ApplyTensorTransforms, ApplyTransforms, Normalize, PilFilter, TensorTransforms, ToTensor,
+    Transforms,
 };
 use tokenizers::Tokenizer;
 
@@ -17,8 +18,9 @@ use crate::gdn::RecurrentBatchKind;
 use crate::media_inputs::vision_common::validate_media_dimensions;
 use crate::media_inputs::{
     image_processor::PreprocessedImages,
+    image_prompt::{PixelDefaults, resized_rgb},
     media::find_placeholder_delimited_ranges,
-    preprocessor_config::{PreProcessorConfig, ToFilter},
+    preprocessor_config::PreProcessorConfig,
     processor::{
         InnerInputProcessorOutput, InputMetadata, InputProcessorOutput, InputsHost,
         InputsProcessorValidationError, MediaSequence, ModelInputs, TextInputs,
@@ -1154,22 +1156,6 @@ macro_rules! qwen_vl_inputs_processor {
 }
 pub(crate) use qwen_vl_inputs_processor;
 
-/// [`qwen2_vl::smart_resize`](crate::vision::qwen2_vl::smart_resize) with halves rounded away from zero.
-pub(crate) fn smart_resize(
-    height: usize,
-    width: usize,
-    factor: usize,
-    min_pixels: usize,
-    max_pixels: usize,
-) -> inference_tensor::Result<(usize, usize)> {
-    crate::vision::qwen2_vl::smart_resize(
-        (height, width),
-        factor,
-        min_pixels..=max_pixels,
-        f64::round,
-    )
-}
-
 /// The patch geometry and normalization a Qwen-VL processor cuts frames with.
 pub(crate) struct PatchLayout {
     pub patch_size: usize,
@@ -1198,26 +1184,24 @@ pub(crate) fn frames_to_patches(
     if temporal_patch_size == 0 || patch_size == 0 || merge_size == 0 {
         inference_tensor::bail!("patch, merge and temporal patch sizes must be nonzero");
     }
-    let filter = || {
-        config
-            .resampling
-            .map(|resample| Some(resample).to_filter())
-            .unwrap_or(Ok(FilterType::CatmullRom))
+    let defaults = PixelDefaults {
+        mean: layout.mean,
+        std: layout.std,
+        filter: PilFilter::Bicubic,
+    };
+    let resized = |image: &DynamicImage, size| {
+        resized_rgb(image, size, config, &defaults)
+            .map(DynamicImage::ImageRgb8)
+            .map_err(inference_tensor::Error::msg)
     };
     let mut processed_images = Vec::new();
     for mut image in images {
-        image = inference_vision::resize_exact(&image, width, height, filter()?);
-        image = DynamicImage::ImageRgb8(image.to_rgb8());
+        image = resized(&image, (height as usize, width as usize))?;
         if config.do_resize.is_none() || config.do_resize.is_some_and(|x| x) {
             let (resized_height, resized_width) = resize(height as usize, width as usize)?;
             height = resized_height as u32;
             width = resized_width as u32;
-            image = inference_vision::resize_exact(
-                &image,
-                resized_width as u32,
-                resized_height as u32,
-                filter()?,
-            );
+            image = resized(&image, (resized_height, resized_width))?;
         }
         let to_tensor_rescale = Transforms {
             input: &ToTensor,

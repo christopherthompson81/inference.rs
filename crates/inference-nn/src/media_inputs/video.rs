@@ -32,6 +32,9 @@ pub enum VideoFrameSampling {
         rates: &'static [(f64, f64)],
         max_frames: usize,
     },
+    /// The frame each second begins with; of a video with more seconds than `max_frames`, that many of the frames at
+    /// its tenths of a second, spread evenly (HF `MiniCPMV4_6VideoProcessor`).
+    Seconds { max_frames: usize },
     /// Evenly from the first frame to the last, as many as a target rate gives (MoonViT's processors), decoded into at
     /// most `bytes`.
     Ends {
@@ -142,6 +145,19 @@ impl VideoFrameSampling {
                     (Some(_), _) if stepped.len() == count => stepped,
                     _ => spread(0, last),
                 }
+            }
+            Self::Seconds { max_frames } if seconds <= max_frames as f64 => {
+                let frame = |second| (second as f64 * native_fps) as usize;
+                (0..seconds.ceil() as usize)
+                    .map(|second| frame(second).min(last))
+                    .collect()
+            }
+            Self::Seconds { max_frames } => {
+                let tenths = (seconds / 0.1) as usize;
+                let frame = |tenth: usize| (tenth as f64 / 10.0 * native_fps) as usize;
+                linspace(0.0, tenths.saturating_sub(1) as f64, max_frames)
+                    .map(|tenth| frame(tenth as usize).min(last))
+                    .collect()
             }
             Self::Ends {
                 fps, max_frames, ..
@@ -301,6 +317,23 @@ mod tests {
         assert_eq!(stepped.frame_indices(1, 24.0), [0]);
         assert_eq!(stepped.frame_indices(36_000, 30.0).len(), 600);
         assert_eq!(evenly_spaced_frames(6, 6), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_frame_for_each_second_matches_hf_minicpm_v() {
+        let seconds = VideoFrameSampling::Seconds { max_frames: 128 };
+        assert_eq!(seconds.frame_indices(10, 24.0), [0]);
+        assert_eq!(seconds.frame_indices(61, 24.0), [0, 24, 48]);
+        assert_eq!(seconds.frame_indices(100, 29.97), [0, 29, 59, 89]);
+        // the frames, their number and their sum
+        for (frames, fps, sum) in [
+            (3840, 30.0, 243_840),
+            (9000, 30.0, 575_616),
+            (5000, 29.97, 319_491),
+        ] {
+            let sampled = seconds.frame_indices(frames, fps);
+            assert_eq!((sampled.len(), sampled.iter().sum()), (128, sum));
+        }
     }
 
     #[test]

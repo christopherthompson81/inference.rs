@@ -75,13 +75,12 @@ impl VisionConfig {
     }
 }
 
-/// HF's Qwen-VL `smart_resize`: the closest multiple of `factor` on each side within the pixel budget, with the sides
-/// rounded by `round`.
+/// HF's Qwen-VL `smart_resize`: the closest multiple of `factor` on each side within the pixel budget. A side halfway
+/// between two goes to the even one, as Python rounds.
 pub fn smart_resize(
     (height, width): (usize, usize),
     factor: usize,
     pixels: RangeInclusive<usize>,
-    round: fn(f64) -> f64,
 ) -> Result<(usize, usize)> {
     if height < factor || width < factor {
         inference_tensor::bail!(
@@ -99,7 +98,7 @@ pub fn smart_resize(
         let side = |side: usize| round(side as f64 * scale / factor as f64) as usize * factor;
         (side(height), side(width))
     };
-    let (h, w) = sides(1.0, round);
+    let (h, w) = sides(1.0, f64::round_ties_even);
     if h * w > max_pixels {
         let beta = ((height * width) as f64 / max_pixels as f64).sqrt();
         let side = |side: usize| (side as f64 / beta / factor as f64).floor() as usize * factor;
@@ -198,12 +197,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_side_halfway_between_two_multiples_goes_where_the_caller_rounds() -> Result<()> {
-        let resized = |round| smart_resize((70, 140), 28, 0..=1_000_000, round);
-        assert_eq!(resized(f64::round)?, (84, 140));
-        assert_eq!(resized(f64::round_ties_even)?, (56, 140));
-        assert!(smart_resize((20, 140), 28, 0..=1_000_000, f64::round).is_err());
-        assert!(smart_resize((28, 5601), 28, 0..=1_000_000, f64::round).is_err());
+    fn a_side_halfway_between_two_multiples_goes_to_the_even_one() -> Result<()> {
+        assert_eq!(smart_resize((70, 98), 28, 0..=1_000_000)?, (56, 112));
+        assert!(smart_resize((20, 140), 28, 0..=1_000_000).is_err());
+        assert!(smart_resize((28, 5601), 28, 0..=1_000_000).is_err());
         Ok(())
     }
 

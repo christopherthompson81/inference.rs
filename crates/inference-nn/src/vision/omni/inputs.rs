@@ -500,8 +500,7 @@ impl OmniSpec {
             }
             OmniPixels::Own(_) => unreachable!("such a model cuts its own patches"),
         }
-        let (height, width) =
-            smart_resize(sides, factor, min_pixels..=max_pixels, f64::round_ties_even)?;
+        let (height, width) = smart_resize(sides, factor, min_pixels..=max_pixels)?;
         let planes = frames
             .iter()
             .map(|frame| match &self.pixels {

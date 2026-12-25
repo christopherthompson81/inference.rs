@@ -49,6 +49,8 @@ pub struct MiniCpmVConfig {
     pub mrope_mode: Option<MropeMode>,
     #[serde(default = "default_image_token_id")]
     pub image_token_id: u32,
+    #[serde(default)]
+    pub video_token_id: Option<u32>,
     /// The line break, which a canvas's positions tell apart.
     #[serde(default)]
     pub newline_id: Option<u32>,
@@ -70,6 +72,11 @@ pub struct MiniCpmVConfig {
 const MERGED_PATCHES: usize = 4;
 
 impl MiniCpmVConfig {
+    /// The token that stands for a video, in the generation whose frames are laid out as images are.
+    pub fn video_token(&self) -> Option<u32> {
+        self.mrope_mode.and(self.video_token_id)
+    }
+
     /// The width of the merger's first linear inside the tower.
     pub fn window_intermediate_size(&self) -> usize {
         MERGED_PATCHES * self.vision_config.intermediate_size

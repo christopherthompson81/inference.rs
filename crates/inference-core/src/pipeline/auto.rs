@@ -25,6 +25,9 @@ use tracing::{debug, info, warn};
 
 const SORTFORMER_NAME: &str = "sortformer";
 const GGUF_EXTENSION: &str = "gguf";
+// the `model_type` of DeepSeek's own Janus repositories
+const JANUS_ORIGINAL: &str = "multi_modality";
+const GPT_OSS: &str = "gpt_oss";
 // a SpeechBrain repo's `config.json` names the inference class that reads it
 const SPEECHBRAIN_INTERFACE: &str = "speechbrain_interface";
 const SPEECHBRAIN_ENCODER_CLASSIFIER: &str = "EncoderClassifier";
@@ -738,6 +741,13 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         }
     })?;
     let cfg: AutoConfig = serde_json::from_str(config)?;
+    // the 1B names its class, the 7B only this
+    if cfg.model_type.as_deref() == Some(JANUS_ORIGINAL) {
+        anyhow::bail!(
+            "`{model_id}` holds Janus Pro in DeepSeek's original layout, which is not supported. Load the converted \
+             weights instead: `deepseek-community/Janus-Pro-7B` or `deepseek-community/Janus-Pro-1B`."
+        );
+    }
     if cfg.architectures.is_empty()
         && let Some(tp) = cfg
             .model_type
@@ -773,6 +783,15 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         if tp == MultimodalLoaderType::MinimaxM3Vl && !has_vision_config(config) {
             return Ok(Detected::Normal(NormalLoaderType::MinimaxM3));
         }
+        // before its 42 GB are fetched
+        if tp == MultimodalLoaderType::InternVl
+            && internvl_text_model(config).as_deref() == Some(GPT_OSS)
+        {
+            anyhow::bail!(
+                "`{model_id}` is an InternVL with a GPT-OSS text model, which is not supported. InternVL 3.5 with a \
+                 Qwen3 text model is, such as `OpenGVLab/InternVL3_5-8B`."
+            );
+        }
         return Ok(Detected::Multimodal(tp));
     }
     match NormalLoaderType::from_causal_lm_name(name) {
@@ -790,6 +809,13 @@ fn has_vision_config(config: &str) -> bool {
             .get("vision_config")
             .is_some_and(|vision| !vision.is_null())
     })
+}
+
+/// The text model of an InternVL config, in either layout.
+fn internvl_text_model(config: &str) -> Option<String> {
+    let config: serde_json::Value = serde_json::from_str(config).ok()?;
+    let text = config.get("llm_config").or(config.get("text_config"))?;
+    Some(text["model_type"].as_str()?.to_string())
 }
 
 fn has_deepseek_v4_vision(config: &str) -> bool {
@@ -1101,6 +1127,52 @@ mod tests {
             detected,
             Detected::Normal(NormalLoaderType::Mamba2)
         ));
+    }
+
+    #[test]
+    fn janus_pro_in_its_original_layout_names_the_converted_weights() {
+        for config in [
+            r#"{"model_type":"multi_modality","language_config":{"model_type":"llama"}}"#,
+            r#"{"architectures":["MultiModalityCausalLM"],"model_type":"multi_modality"}"#,
+        ] {
+            let artifacts = ConfigArtifacts {
+                contents: Some(config.to_string()),
+                sentence_transformers_present: false,
+                repo_files: Vec::new(),
+                remote_access_issue: None,
+                weight_index: None,
+                added_tokens: None,
+            };
+            let Err(error) = detect("deepseek-ai/Janus-Pro-7B", &artifacts) else {
+                panic!("the original layout is taken for another model");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("deepseek-community/Janus-Pro-7B")
+            );
+        }
+    }
+
+    #[test]
+    fn internvl_over_gpt_oss_is_refused_in_both_layouts() {
+        for config in [
+            r#"{"architectures":["InternVLChatModel"],"llm_config":{"model_type":"gpt_oss"}}"#,
+            r#"{"architectures":["InternVLForConditionalGeneration"],"text_config":{"model_type":"gpt_oss"}}"#,
+        ] {
+            let artifacts = ConfigArtifacts {
+                contents: Some(config.to_string()),
+                sentence_transformers_present: false,
+                repo_files: Vec::new(),
+                remote_access_issue: None,
+                weight_index: None,
+                added_tokens: None,
+            };
+            let Err(error) = detect("local/internvl", &artifacts) else {
+                panic!("an unsupported text model is taken for a supported one");
+            };
+            assert!(error.to_string().contains("GPT-OSS"), "{error}");
+        }
     }
 
     #[test]

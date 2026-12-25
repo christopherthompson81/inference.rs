@@ -15,6 +15,8 @@ pub struct MiniCpmVLoader;
 
 struct MiniCpmVPrefixer;
 
+const MAX_VIDEO_FRAMES: usize = 128;
+
 // the chat template places the images
 impl MultimodalPromptPrefixer for MiniCpmVPrefixer {}
 
@@ -92,9 +94,23 @@ impl MultimodalModelLoader for MiniCpmVLoader {
         Arc::new(MiniCpmVPrefixer)
     }
 
-    fn modalities(&self, _config: &str) -> Result<Modalities> {
+    fn video_frame_sampling(
+        &self,
+        _config: &str,
+        _processor: &PreProcessorConfig,
+    ) -> VideoFrameSampling {
+        VideoFrameSampling::Seconds {
+            max_frames: MAX_VIDEO_FRAMES,
+        }
+    }
+
+    fn modalities(&self, config: &str) -> Result<Modalities> {
+        let mut input = vec![SupportedModality::Text, SupportedModality::Vision];
+        if parse_config(config)?.video_token().is_some() {
+            input.push(SupportedModality::Video);
+        }
         Ok(Modalities {
-            input: vec![SupportedModality::Text, SupportedModality::Vision],
+            input,
             output: vec![SupportedModality::Text],
         })
     }

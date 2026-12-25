@@ -19,12 +19,12 @@ use crate::media_inputs::{
 use crate::paged_attention::PagedAttentionMeta;
 use crate::qwen_vl_inputs::{
     PatchLayout, QwenMropeConfig, QwenVlSpec, frames_to_patches, preprocessed_media,
-    qwen_vl_inputs_processor, smart_resize,
+    qwen_vl_inputs_processor,
 };
 use crate::qwen2vl::inputs_processor::{
     PLACEHOLDER, VIDEO_PAD, VISION_END, VISION_START, replace_first_occurrence,
 };
-use crate::vision::multimodal_layout::MropePositionSource;
+use crate::vision::{multimodal_layout::MropePositionSource, qwen2_vl::smart_resize};
 
 pub struct Qwen3VLImageProcessor {
     max_edge: Option<u32>,
@@ -312,10 +312,10 @@ impl Qwen3VLImageProcessor {
             );
         }
 
-        let mut h_bar = (height as f64 / factor as f64).round() as usize * factor;
-        let mut w_bar = (width as f64 / factor as f64).round() as usize * factor;
+        let mut h_bar = (height as f64 / factor as f64).round_ties_even() as usize * factor;
+        let mut w_bar = (width as f64 / factor as f64).round_ties_even() as usize * factor;
         let t_bar = (num_frames as f64 / temporal_factor as f64)
-            .round()
+            .round_ties_even()
             .max(1.0) as usize
             * temporal_factor;
 
@@ -356,11 +356,9 @@ impl Qwen3VLImageProcessor {
                 self.smart_resize_video(sizing, height, width, factor, layout.temporal_patch_size)
             }
             None => smart_resize(
-                height,
-                width,
+                (height, width),
                 factor,
-                Self::min_pixels(config),
-                Self::max_pixels(config),
+                Self::min_pixels(config)..=Self::max_pixels(config),
             ),
         };
         frames_to_patches(images, config, &layout, device, size, &resize)

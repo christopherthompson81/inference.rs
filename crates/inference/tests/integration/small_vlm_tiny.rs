@@ -55,6 +55,8 @@ const NO_PROCESSOR: &str = "{}";
 const GGUF: &str = "model.gguf";
 const MMPROJ: &str = "mmproj.gguf";
 const GGUF_EXTENSION: &str = "gguf";
+// fixtures whose GGUF pair loads with the original config
+const WITH_CONFIG: &[&str] = &["lighton_ocr3"];
 const DEFAULT_SAMPLE_RATE: u32 = 16_000;
 const HISS_PERIOD: u64 = 1009;
 const VIDEO_FPS: f64 = 2.0;
@@ -280,7 +282,13 @@ async fn difference(model: &Model, golden: &Golden, chat: &Chat) -> anyhow::Resu
     Ok((worst, cached))
 }
 
-async fn load(dir: &Path, gguf: bool, cuda: bool, paged: bool) -> anyhow::Result<Model> {
+async fn load(
+    fixture: &Path,
+    dir: &Path,
+    gguf: bool,
+    cuda: bool,
+    paged: bool,
+) -> anyhow::Result<Model> {
     macro_rules! place {
         ($builder:expr) => {{
             let mut builder = $builder.with_dtype(ModelDType::F32);
@@ -296,7 +304,13 @@ async fn load(dir: &Path, gguf: bool, cuda: bool, paged: bool) -> anyhow::Result
     }
     let id = dir.to_string_lossy();
     match gguf {
-        true => place!(GgufModelBuilder::new(id, vec![GGUF]).with_mmproj_files(vec![MMPROJ])),
+        true => {
+            let mut builder = GgufModelBuilder::new(id, vec![GGUF]).with_mmproj_files(vec![MMPROJ]);
+            if WITH_CONFIG.iter().any(|name| fixture.ends_with(name)) {
+                builder = builder.with_tok_model_id(fixture.to_string_lossy());
+            }
+            place!(builder)
+        }
         false => place!(MultimodalModelBuilder::new(id)),
     }
 }
@@ -406,7 +420,7 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
             };
             for paged in [false, true] {
                 let label = format!("gguf={gguf} cuda={cuda} paged={paged}");
-                let model = load(checkpoint.path(), gguf, cuda, paged).await?;
+                let model = load(fixture, checkpoint.path(), gguf, cuda, paged).await?;
                 // each alone, then all at once over the prefixes those left behind
                 let mut alone = Vec::new();
                 for chat in chats {
@@ -463,6 +477,11 @@ async fn lighton_ocr_answers_as_transformers() -> anyhow::Result<()> {
     let name = "lighton_ocr";
     let config = LightOnOcrConfig::from_json(&config(name)?)?;
     answers_as_published(name, &config.image_prompt()).await
+}
+
+#[tokio::test]
+async fn lighton_ocr3_answers_as_transformers() -> anyhow::Result<()> {
+    chats_as_published(&Path::new(FIXTURES).join("lighton_ocr3")).await
 }
 
 #[tokio::test]
@@ -559,6 +578,13 @@ async fn minicpmv4_6_answers_as_transformers() -> anyhow::Result<()> {
 #[tokio::test]
 async fn minicpmv4_7_answers_as_transformers() -> anyhow::Result<()> {
     let name = "minicpmv4_7";
+    let config = MiniCpmVConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &MiniCpmVImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn minicpmv4_7_moe_answers_as_transformers() -> anyhow::Result<()> {
+    let name = "minicpmv4_7_moe";
     let config = MiniCpmVConfig::from_json(&config(name)?)?;
     answers_as_published(name, &MiniCpmVImagePrompt::new(&config)).await
 }

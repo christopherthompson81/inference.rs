@@ -34,6 +34,7 @@ const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 pub struct MiniCpmVImagePrompt {
     image_token: u32,
+    video_token: Option<u32>,
     newline_id: Option<u32>,
     patch_size: usize,
     // patches along one side of a token
@@ -124,6 +125,7 @@ impl MiniCpmVImagePrompt {
     pub fn new(cfg: &MiniCpmVConfig) -> Self {
         Self {
             image_token: cfg.image_token_id,
+            video_token: cfg.video_token(),
             newline_id: cfg.newline_id,
             patch_size: cfg.vision_config.patch_size,
             token_side: cfg.downsample_mode.side(),
@@ -233,6 +235,10 @@ impl ImagePrompt for MiniCpmVImagePrompt {
         PromptToken::Id(self.image_token)
     }
 
+    fn video_placeholder(&self) -> Option<PromptToken> {
+        self.video_token.map(PromptToken::Id)
+    }
+
     fn positions(&self, ids: &[u32], grids: &[ImageGrid]) -> Option<PromptPositions> {
         if !self.canvas {
             return None;
@@ -241,7 +247,13 @@ impl ImagePrompt for MiniCpmVImagePrompt {
             planes: std::array::from_fn(|_| vec![0; ids.len()]),
             next: 0,
         };
-        let runs = token_runs(ids, self.image_token);
+        // a frame is laid out as an image is
+        let as_image = |&id: &u32| match Some(id) == self.video_token {
+            true => self.image_token,
+            false => id,
+        };
+        let runs = ids.iter().map(as_image).collect::<Vec<_>>();
+        let runs = token_runs(&runs, self.image_token);
         let (mut runs, mut at) = (runs.as_slice(), 0);
         for grid in grids {
             let count = grid.slices.map_or(0, |s| s.layout.0 * s.layout.1);

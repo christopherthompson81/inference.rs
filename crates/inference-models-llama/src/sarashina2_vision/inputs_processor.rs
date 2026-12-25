@@ -56,7 +56,6 @@ impl ImagePrompt for SarashinaImagePrompt {
             size,
             patch * merge,
             config.min_pixels.unwrap_or(MIN_PIXELS)..=config.max_pixels.unwrap_or(MAX_PIXELS),
-            f64::round_ties_even,
         )
         .map_err(|error| InputsProcessorValidationError(error.to_string()))?;
         // the published processor normalizes first, then resizes the floats without antialiasing

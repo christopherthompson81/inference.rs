@@ -353,3 +353,87 @@ without `a_full_device_evicts_the_idle_model`; `--vulkan`.
 - Vulkan passed 269 of 270. The other was a list of known gaps, one of which is closed: Qwen2.5-VL in bf16 was off by more than
   its bound and no longer is, now that its tower does not round the rotary angles. The list is updated for NVIDIA. AMD's was
   not run here.
+
+## Run 18 - 2026-12-24 18:41
+
+**Question**: how much is missing for InternVL 3.5 with the GPT-OSS text model?
+
+**Command**: read the configs and tensor headers of `OpenGVLab/InternVL3_5-GPT-OSS-20B-A4B-Preview` and its `-HF` copy
+(42 GB in BF16) beside our `internvl` and `gpt_oss`. No weights were fetched.
+
+**Finding**: the tower and projector are the ones we run. The text half is not:
+
+- GPT-OSS has a model of its own, not the shared decoder: it embeds its tokens itself, has no way in for embeddings, and
+  writes its tensors under a fixed `model` prefix. It lives in another crate than InternVL's tower, and neither depends on
+  the other.
+- The published experts are one BF16 `gate_up_proj` of [32, 2880, 5760], transposed, with gate and up in alternating
+  columns, and biases beside it. We read MXFP4 blocks or separate projections; the stacked layout we split is halves.
+- The loader needs the sizes, ISQ names and sliding windows of that text model behind an image prompt, and Harmony's
+  template and parser with images. GGUF pairs exist and would need bindings.
+
+**Implication**: more than a tower over our stack, so it stays refused. The refusal now comes from the config, in both
+layouts, before the weights are fetched. The wrapper would be a `MultimodalModel` over `gpt_oss::Model` with a forward from
+embeddings, after the expert layout.
+
+## Run 19 - 2026-12-24 20:04
+
+**Question**: do MiniCPM3-4B and InternLM3-8B answer as published on their real weights?
+
+**Commands**: `scripts/causal_lm_parity.py <checkpoint> --remote-code minicpm_model` and `internlm3_model`, f32 on the CPU, with
+the script's prompt and with `--prompt` on a longer text (part of this repository's documentation), then two greedy chat
+questions. The script now takes `--prompt` and `--steps`, and compares tensors in place of nested lists. The published code
+runs without a cache, so each decoded token is a pass over the whole prompt: 6 steps on the long one were stopped after 12
+minutes, and 2 took 13 with everything else.
+
+**Findings**:
+
+| model | prompt | mean KL | worst KL | top-1 | max logit difference | greedy |
+|---|---|---|---|---|---|---|
+| MiniCPM3-4B | 187 | 9.87e-09 | 3.51e-07 | 1.000 | 0.0001 | 24 the same |
+| MiniCPM3-4B | 2486 | 2.05e-09 | 4.59e-07 | 1.000 | 0.0012 | 2 the same |
+| InternLM3-8B | 205 | -1.07e-08 | 3.93e-07 | 1.000 | 0.0001 | 8 the same |
+| InternLM3-8B | 1929 | 2.17e-09 | 6.37e-07 | 1.000 | 0.0006 | 2 the same |
+- Transformers 5.19's own MiniCPM3 class cannot read the published config: it looks for `factor`, which this `longrope` block
+  does not have. The reference is the repository's code, its CUDA pickle mapped onto the CPU.
+- InternLM3 publishes SentencePiece's model file alone. Our tokens equal its tokenizer's on the long text, on a line of odd
+  spaces, Chinese and an emoji, and on a rendered chat.
+- Both answer the chat questions sensibly (MiniCPM3 in bf16 on CUDA, InternLM3 in bf16 on the CPU). InternLM3's second
+  answer was cut by the 120 token limit, correct as far as it went.
+
+**Implication**: nothing to fix; both stay listed.
+
+## Run 20 - 2026-12-24 20:28
+
+**Question**: does MiniCPM-V 4.7 take video, and does its 35B answer as published?
+
+**Commands**: `scripts/small_vlm_tiny_reference.py --only minicpmv4_7_moe` (Transformers 5.19) and the test of that name;
+`scripts/small_vlm_parity.py minicpmv4_7` on the published IQ3_XS and projector GGUFs (15.6 GB) in bf16 on CUDA, llama.cpp on
+the CPU as the reference; a script over the same functions for llama.cpp on the GPU, and for the 1B's weights with a video.
+
+**Findings**:
+- The 35B has the 1B's tower, merger, preprocessor, template and token ids. Its text half is `qwen3_5_moe_text`: 256 experts, 8 a
+  token, 32 linear value heads to 16 key heads.
+- The published processor reads a video as one frame a second, up to 128, each cut into slices as an image is and laid out on
+  its own canvas. `ImagePrompt` models can now take videos; 4.7 does. 4.6 and MiniCPM-OCR number their frames differently and
+  still take none. Stacked frames (`stack_frames` over 1, not the default) are not supported either.
+- The tiny 35B, with images and videos, is within 1.4e-4 on the CPU (safetensors, GGUF, UQFF) and 4.6e-2 on CUDA. The mistakes
+  tried move a logit by 0.73 to 19.5. Videos were off by up to 0.15 at first: torchvision's bicubic on bytes is up to 2 levels
+  from Pillow's. The reference resizes frames with Pillow, as it does for the omni models, so that gap to the published video
+  processor stays. Transformers cannot batch two videos of different lengths, so both have 3 frames.
+- The 1B on a 5 second test pattern, alone and behind an image: Transformers' 48 tokens both times, prompts of 342 and 617,
+  largest log-probability difference 0.0587 and 0.0941 (f32 on CUDA). Both are over the script's 0.05,
+  as run 11's were on CUDA, whose attention rounds to 16 bits.
+- The 35B on a rendered page of text, its top, and both in one chat:
+
+| against llama.cpp on the CPU | text | page top | both |
+|---|---|---|---|
+| ours, bf16, CUDA | 0.93, parts at 21 | 1.94, same 32 tokens | 1.68, parts at 3 |
+| ours, f32, CPU | 0.81, same | 1.68, same | 1.84, parts at 3 |
+| llama.cpp on the GPU | 0.66, same | 1.09, parts at 0 | 2.43, same |
+
+- So we are as far from llama.cpp as it is from itself on 3-bit experts. The page is transcribed correctly.
+- llama.cpp leaves out the line break behind an image, one token each. Transformers' processor gives our 481, 286 and 772. The
+  table's runs give llama.cpp that line break in the text.
+- GPU memory peaked at 15.6 GiB for a context of 8192.
+
+**Implication**: 4.7's video goes in the docs. The 35B's published BF16 weights (70 GB) were not run.

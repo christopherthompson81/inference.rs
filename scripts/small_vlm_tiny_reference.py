@@ -84,6 +84,14 @@ def footage(size, frames):
     return np.stack([np.roll(whole, 9 * i, axis=1) for i in range(frames)])
 
 
+def resized_frames(_, videos, size, **kwargs):
+    """Every frame as Pillow resizes it; torchvision's coarser weights leave it up to two levels away."""
+    whole = [Image.fromarray(frame.permute(1, 2, 0).byte().numpy()) for frame in videos.flatten(0, 1)]
+    resized = [frame.resize((size.width, size.height), Image.Resampling.BICUBIC) for frame in whole]
+    stacked = torch.stack([torch.from_numpy(np.array(frame)).permute(2, 0, 1) for frame in resized])
+    return stacked.unflatten(0, videos.shape[:2])
+
+
 def sound(samples, pitch, rate, hiss):
     """`sound` of the test: a tone that rises, over a hiss."""
     i = np.arange(samples, dtype=np.float64)
@@ -225,6 +233,8 @@ class SmallVlm:
     ADDED = []
     # None where llama.cpp has no conversion; else the pre-tokenizer it writes
     GGUF_PRE = None
+    # for the text conversion
+    TEXT_FLAGS = ()
     ATTENTION = "eager"
     CHATS = CHATS
     # whether a chat takes more than one
@@ -2325,7 +2335,211 @@ class Phi4Vision(SmallVlm):
         }
 
 
-class MiniCpmV46(SmallVlm):
+class Qwen35Vlm(SmallVlm):
+    """A model over Qwen3.5's text half: a recurrent layer, then an attention layer."""
+
+    TIED_HEAD = True
+    TEXT_HEAD_DIM, LINEAR_HEADS, LINEAR_VALUE_HEADS, LINEAR_HEAD_DIM, CONV = 32, 4, 4, 16, 4
+    TEXT_MODULE = "qwen3_5"
+    # the rotated pairs that turn with time, height and width
+    SECTIONS = [2, 1, 1]
+
+    def text_config(self):
+        return {
+            "attention_bias": False, "attention_dropout": 0.0, "attn_output_gate": True, "dtype": "bfloat16",
+            "eos_token_id": self.token("<|im_end|>"), "full_attention_interval": 2, "head_dim": self.TEXT_HEAD_DIM,
+            "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": FF,
+            "layer_types": ["linear_attention", "full_attention"], "linear_conv_kernel_dim": self.CONV,
+            "linear_key_head_dim": self.LINEAR_HEAD_DIM, "linear_num_key_heads": self.LINEAR_HEADS,
+            "linear_num_value_heads": self.LINEAR_VALUE_HEADS, "linear_value_head_dim": self.LINEAR_HEAD_DIM,
+            "mamba_ssm_dtype": "float32", "max_position_embeddings": 262144, "mlp_only_layers": [],
+            "model_type": "qwen3_5_text", "mtp_num_hidden_layers": 1, "mtp_use_dedicated_embeddings": False,
+            "num_attention_heads": HEADS, "num_hidden_layers": LAYERS, "num_key_value_heads": KV_HEADS,
+            "partial_rotary_factor": 0.25, "rms_norm_eps": 1e-06, "rope_parameters": self.rope(),
+            "tie_word_embeddings": self.TIED_HEAD, "vocab_size": VOCAB,
+        }
+
+    def rope(self):
+        return {"partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"}
+
+    def text_weights(self):
+        text = "model.language_model"
+        t = {f"{text}.embed_tokens.weight": rand(VOCAB, HIDDEN, std=0.3), f"{text}.norm.weight": norm(HIDDEN)}
+        if not self.TIED_HEAD:
+            t["lm_head.weight"] = rand(VOCAB, HIDDEN, std=0.3)
+            # an image token in an answer would have no image
+            t["lm_head.weight"][self.token("<|image_pad|>")] = 0
+        keys, values = self.LINEAR_HEADS * self.LINEAR_HEAD_DIM, self.LINEAR_VALUE_HEADS * self.LINEAR_HEAD_DIM
+        mixed, wide, narrow = 2 * keys + values, HEADS * self.TEXT_HEAD_DIM, KV_HEADS * self.TEXT_HEAD_DIM
+        mixers = [
+            {"linear_attn.in_proj_qkv": (mixed, HIDDEN), "linear_attn.in_proj_z": (values, HIDDEN),
+             "linear_attn.in_proj_a": (self.LINEAR_VALUE_HEADS, HIDDEN),
+             "linear_attn.in_proj_b": (self.LINEAR_VALUE_HEADS, HIDDEN),
+             "linear_attn.conv1d": (mixed, 1, self.CONV), "linear_attn.out_proj": (HIDDEN, values)},
+            {"self_attn.q_proj": (2 * wide, HIDDEN), "self_attn.k_proj": (narrow, HIDDEN),
+             "self_attn.v_proj": (narrow, HIDDEN), "self_attn.o_proj": (HIDDEN, wide)},
+        ]
+        for layer, mixer in enumerate(mixers):
+            p = f"{text}.layers.{layer}"
+            t |= {f"{p}.{name}.weight": rand(*shape, std=0.3) for name, shape in mixer.items()}
+            t |= self.mlp_weights(f"{p}.mlp")
+            t |= {f"{p}.input_layernorm.weight": norm(HIDDEN), f"{p}.post_attention_layernorm.weight": norm(HIDDEN)}
+        t |= {f"{text}.layers.1.self_attn.{name}_norm.weight": norm(self.TEXT_HEAD_DIM) for name in "qk"}
+        linear = f"{text}.layers.0.linear_attn"
+        t |= {f"{linear}.A_log": 1 + rand(self.LINEAR_VALUE_HEADS), f"{linear}.dt_bias": rand(self.LINEAR_VALUE_HEADS) - 2,
+              f"{linear}.norm.weight": norm(self.LINEAR_HEAD_DIM)}
+        return t
+
+    def mlp_weights(self, mlp):
+        shapes = {"gate_proj": (FF, HIDDEN), "up_proj": (FF, HIDDEN), "down_proj": (HIDDEN, FF)}
+        return {f"{mlp}.{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
+
+    def answer(self, inputs, fed=None):
+        inputs = dict(inputs)
+        kinds = inputs.pop("mm_token_type_ids", None)
+        if kinds is None or not any(name.startswith("pixel_values") for name in inputs):
+            return super().answer(inputs, fed)
+        forward = self.model.forward
+        grown = lambda input_ids, **rest: forward(
+            input_ids=input_ids, **rest,
+            mm_token_type_ids=torch.nn.functional.pad(kinds, (0, input_ids.shape[1] - kinds.shape[1])))
+        with patched(self.model, "forward", lambda _: grown):
+            return super().answer(inputs, fed)
+
+    def generate(self, inputs, steps, top):
+        return super().generate({k: v for k, v in inputs.items() if k != "attention_mask"}, steps, top)
+
+    def text_mistakes(self):
+        modeling = importlib.import_module(f"transformers.models.{self.TEXT_MODULE}.modeling_{self.TEXT_MODULE}")
+        return {"adjacent rotary pairs": lambda: patched(modeling, "apply_rotary_pos_emb", lambda _: interleaved_rotary)}
+
+
+class LightOnOcr3(Qwen35Vlm):
+    """The 4B of LightOnOCR 3, a Qwen3.5 in all but name: its smaller siblings are laid out as LightOnOCR 2."""
+
+    # replaced in this order
+    SPECIALS = {"<|endoftext|>": "<|image_pad|>", "<|pad|>": "<|endoftext|>", "<|begin|>": "<|im_start|>",
+                "<|end|>": "<|im_end|>", "[gMASK]": "<|vision_start|>", "<|user|>": "<|vision_end|>",
+                "<|observation|>": "<|video_pad|>"}
+    GGUF_PRE = "qwen35"
+    # it has no draft layers
+    TEXT_FLAGS = ("--no-mtp",)
+    WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, MERGE, TABLE = 32, 2, 3, 48, 16, 2, 6
+    # compared through the logits
+    PIXELS = False
+    # the first is halfway between two widths
+    IMAGES = [(144, 124), *IMAGES[1:]]
+    IMAGE_PROCESSOR = {"merge_size": MERGE, "patch_size": PATCH, "temporal_patch_size": 2, "image_mean": [0.5] * 3,
+                       "image_std": [0.5] * 3, "size": {"longest_edge": 192 * 192, "shortest_edge": 96 * 96}}
+    TEMPLATE = (
+        "{%- macro render_content(content) %}{%- if content is string %}{{- content }}{%- else %}"
+        "{%- for item in content %}{%- if 'image' in item or 'image_url' in item or item.type == 'image' %}"
+        "{{- '<|vision_start|><|image_pad|><|vision_end|>' }}{%- elif 'text' in item %}{{- item.text }}{%- endif %}"
+        "{%- endfor %}{%- endif %}{%- endmacro %}"
+        "{%- for message in messages %}{%- set content = render_content(message.content)|trim %}"
+        "{{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>\\n' }}{%- endfor %}"
+        "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}"
+        "{%- if enable_thinking is not defined or enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}"
+        "{%- else %}{{- '<think>\\n' }}{%- endif %}{%- endif %}"
+    )
+
+    def text_config(self):
+        return super().text_config() | {"mtp_num_hidden_layers": 0, "bos_token_id": None, "pad_token_id": None,
+                                        "eos_token_id": self.token("<|endoftext|>")}
+
+    def rope(self):
+        # the published 1e7 leaves rows and columns next to no turn in a head this small
+        return super().rope() | {"mrope_interleaved": True, "mrope_section": self.SECTIONS, "rope_theta": 10}
+
+    def config(self):
+        return {
+            "architectures": ["Qwen3_5ForConditionalGeneration"], "bos_token_id": None, "dtype": "bfloat16",
+            "eos_token_id": self.token("<|im_end|>"), "image_token_id": self.token("<|image_pad|>"),
+            "model_type": "qwen3_5", "pad_token_id": self.token("<|endoftext|>"), "text_config": self.text_config(),
+            "tie_word_embeddings": True, "video_token_id": self.token("<|video_pad|>"),
+            "vision_config": {
+                "deepstack_visual_indexes": [], "depth": self.TOWER_LAYERS, "dtype": "bfloat16",
+                "hidden_act": "gelu_pytorch_tanh", "hidden_size": self.WIDTH, "in_channels": 3,
+                "initializer_range": 0.02, "intermediate_size": self.TOWER_FF, "model_type": "qwen3_5",
+                "num_heads": self.TOWER_HEADS, "num_position_embeddings": self.TABLE**2, "out_hidden_size": HIDDEN,
+                "patch_size": self.PATCH, "spatial_merge_size": self.MERGE, "temporal_patch_size": 2,
+            },
+            "vision_end_token_id": self.token("<|vision_end|>"),
+            "vision_start_token_id": self.token("<|vision_start|>"),
+        }
+
+    def weights(self):
+        tower, width, merged = "model.visual", self.WIDTH, self.MERGE**2 * self.WIDTH
+        t = self.text_weights() | {
+            f"{tower}.patch_embed.proj.weight": rand(width, 3, 2, self.PATCH, self.PATCH, std=0.07),
+            f"{tower}.patch_embed.proj.bias": rand(width, std=0.1),
+            f"{tower}.pos_embed.weight": rand(self.TABLE**2, width, std=0.5),
+        }
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.blocks.{layer}"
+            t |= layer_norm(f"{p}.norm1", width) | layer_norm(f"{p}.norm2", width)
+            t |= linear_weights(f"{p}.attn.qkv", 3 * width, width, std=0.3) \
+                | linear_weights(f"{p}.attn.proj", width, width, std=0.4) \
+                | linear_weights(f"{p}.mlp.linear_fc1", self.TOWER_FF, width, std=0.3) \
+                | linear_weights(f"{p}.mlp.linear_fc2", width, self.TOWER_FF, std=0.3)
+        return t | layer_norm(f"{tower}.merger.norm", width) \
+            | linear_weights(f"{tower}.merger.linear_fc1", merged, merged, std=0.2) \
+            | linear_weights(f"{tower}.merger.linear_fc2", HIDDEN, merged, std=0.2)
+
+    def write_processor(self):
+        # published in both places
+        (self.out / "preprocessor_config.json").write_text(json.dumps(
+            self.IMAGE_PROCESSOR | {"image_processor_type": "Qwen2VLImageProcessorFast",
+                                    "processor_class": "Qwen3VLProcessor"}, indent=1) + "\n")
+        (self.out / "processor_config.json").write_text(json.dumps({
+            "image_processor": self.IMAGE_PROCESSOR | {
+                "do_convert_rgb": True, "do_normalize": True, "do_rescale": True, "do_resize": True, "resample": 3,
+                "image_processor_type": "Qwen2VLImageProcessor", "rescale_factor": 0.00392156862745098},
+            "processor_class": "Qwen3VLProcessor"}, indent=1) + "\n")
+        (self.out / "chat_template.jinja").write_text(self.TEMPLATE)
+        self.edit_tokenizer_config(add_bos_token=False, bos_token=None, image_token="<|image_pad|>",
+                                   video_token="<|video_pad|>", vision_bos_token="<|vision_start|>",
+                                   vision_eos_token="<|vision_end|>")
+
+    def load(self, dtype=torch.float32, device="cpu"):
+        from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration, Qwen3VLProcessor
+        from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
+        from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
+
+        self.load_model(Qwen3_5ForConditionalGeneration, dtype, device)
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        settings = {k: v for k, v in self.read("preprocessor_config.json").items()
+                    if k not in ("image_processor_type", "processor_class")}
+        # Transformers has no Pillow processor for videos, and asks for one
+        self.processor = Qwen3VLProcessor(Qwen2VLImageProcessorPil(**settings), self.tokenizer, Qwen3VLVideoProcessor(),
+                                          chat_template=(self.out / "chat_template.jinja").read_text())
+        self.image_token = self.model.config.image_token_id
+
+    def images_first(self, inputs):
+        ids = inputs["input_ids"][0]
+        # the markers go along: images are told apart by them
+        markers = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
+        image = torch.isin(ids, torch.tensor([self.token(name) for name in markers]))
+        reorder = lambda row: torch.cat([row[image], row[~image]])[None]
+        return inputs | {name: reorder(inputs[name][0]) for name in ["input_ids", "mm_token_type_ids"]}
+
+    def model_mistakes(self):
+        from transformers.models.qwen3_5 import modeling_qwen3_5
+
+        images, model = self.processor.image_processor, self.model.model
+        columns_first = lambda forward: lambda rotary, x, positions: forward(rotary, x, positions.flip(-1))
+        return self.text_mistakes() | {
+            "rows read as columns in the tower": lambda: patched(modeling_qwen3_5.Qwen3_5VisionRotaryEmbedding, "forward",
+                                                                 columns_first),
+            "position embeddings resized without their corners": lambda: patched(
+                model.visual, "interpolation_align_corners", lambda _: False),
+            "positions in a row": lambda: patched(model, "compute_3d_position_ids", lambda _: lambda **_: None),
+            "CLIP's normalization": lambda: patched_all([images], "image_std", lambda _: CLIP_STD),
+            "a bilinear resize": lambda: patched(images, "resample", lambda _: Image.Resampling.BILINEAR),
+        }
+
+
+class MiniCpmV46(Qwen35Vlm):
     """Qwen3.5 behind a SigLIP tower that merges patches halfway, over an image and its slices."""
 
     # replaced in this order
@@ -2339,10 +2553,6 @@ class MiniCpmV46(SmallVlm):
     INSERT = 1
     # an image of no more pixels than a slice has none
     SLICE, MAX_SLICES = 120, 9
-    TIED_HEAD = True
-    TEXT_HEAD_DIM, LINEAR_HEADS, LINEAR_HEAD_DIM, CONV = 32, 4, 16, 4
-    # the rotated pairs that turn with time, height and width
-    SECTIONS = [2, 1, 1]
     # in front of an assistant's turn; 4.7 and OCR write an empty one
     THOUGHT = ""
     # scales the tower's queries and keys: attention too sharp amplifies the 16-bit rounding of the CUDA kernel
@@ -2374,19 +2584,7 @@ class MiniCpmV46(SmallVlm):
             "architectures": [f"{self.CLASS}ForConditionalGeneration"], "model_type": self.NAME,
             "tie_word_embeddings": self.TIED_HEAD, "image_token_id": self.token("<|image_pad|>"),
             "video_token_id": self.token("<|video_pad|>"), "insert_layer_id": self.INSERT,
-            "text_config": {
-                "attention_bias": False, "attention_dropout": 0.0, "attn_output_gate": True, "dtype": "bfloat16",
-                "eos_token_id": self.token("<|im_end|>"), "full_attention_interval": 2, "head_dim": self.TEXT_HEAD_DIM,
-                "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": FF,
-                "layer_types": ["linear_attention", "full_attention"], "linear_conv_kernel_dim": self.CONV,
-                "linear_key_head_dim": self.LINEAR_HEAD_DIM, "linear_num_key_heads": self.LINEAR_HEADS,
-                "linear_num_value_heads": self.LINEAR_HEADS, "linear_value_head_dim": self.LINEAR_HEAD_DIM,
-                "mamba_ssm_dtype": "float32", "max_position_embeddings": 262144, "mlp_only_layers": [],
-                "model_type": "qwen3_5_text", "mtp_num_hidden_layers": 1, "mtp_use_dedicated_embeddings": False,
-                "num_attention_heads": HEADS, "num_hidden_layers": LAYERS, "num_key_value_heads": KV_HEADS,
-                "partial_rotary_factor": 0.25, "rms_norm_eps": 1e-06, "rope_parameters": self.rope(),
-                "tie_word_embeddings": self.TIED_HEAD, "vocab_size": VOCAB,
-            },
+            "text_config": self.text_config(),
             "vision_config": {
                 "attention_dropout": 0.0, "hidden_act": "gelu_pytorch_tanh", "hidden_size": self.WIDTH,
                 "image_size": self.TABLE * self.PATCH, "intermediate_size": self.TOWER_FF, "layer_norm_eps": 1e-06,
@@ -2395,36 +2593,11 @@ class MiniCpmV46(SmallVlm):
             },
         } | self.own_config()
 
-    def rope(self):
-        return {"partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"}
-
     def own_config(self):
         return {"drop_vision_last_layer": False, "image_size": 280}
 
     def weights(self):
-        text = "model.language_model"
-        t = {f"{text}.embed_tokens.weight": rand(VOCAB, HIDDEN, std=0.3), f"{text}.norm.weight": norm(HIDDEN)}
-        if not self.TIED_HEAD:
-            t["lm_head.weight"] = rand(VOCAB, HIDDEN, std=0.3)
-            # an image token in an answer would have no image
-            t["lm_head.weight"][self.token("<|image_pad|>")] = 0
-        inner, wide, narrow = self.LINEAR_HEADS * self.LINEAR_HEAD_DIM, HEADS * self.TEXT_HEAD_DIM, KV_HEADS * self.TEXT_HEAD_DIM
-        mixers = [
-            {"linear_attn.in_proj_qkv": (3 * inner, HIDDEN), "linear_attn.in_proj_z": (inner, HIDDEN),
-             "linear_attn.in_proj_a": (self.LINEAR_HEADS, HIDDEN), "linear_attn.in_proj_b": (self.LINEAR_HEADS, HIDDEN),
-             "linear_attn.conv1d": (3 * inner, 1, self.CONV), "linear_attn.out_proj": (HIDDEN, inner)},
-            {"self_attn.q_proj": (2 * wide, HIDDEN), "self_attn.k_proj": (narrow, HIDDEN),
-             "self_attn.v_proj": (narrow, HIDDEN), "self_attn.o_proj": (HIDDEN, wide)},
-        ]
-        for layer, mixer in enumerate(mixers):
-            p = f"{text}.layers.{layer}"
-            shapes = mixer | {"mlp.gate_proj": (FF, HIDDEN), "mlp.up_proj": (FF, HIDDEN), "mlp.down_proj": (HIDDEN, FF)}
-            t |= {f"{p}.{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()}
-            t |= {f"{p}.input_layernorm.weight": norm(HIDDEN), f"{p}.post_attention_layernorm.weight": norm(HIDDEN)}
-        t |= {f"{text}.layers.1.self_attn.{name}_norm.weight": norm(self.TEXT_HEAD_DIM) for name in "qk"}
-        linear = f"{text}.layers.0.linear_attn"
-        t |= {f"{linear}.A_log": 1 + rand(self.LINEAR_HEADS), f"{linear}.dt_bias": rand(self.LINEAR_HEADS) - 2,
-              f"{linear}.norm.weight": norm(self.LINEAR_HEAD_DIM)}
+        t = self.text_weights()
         tower, width, merged = "model.vision_tower", self.WIDTH, 4 * self.WIDTH
         t |= siglip_weights(tower, width, self.TOWER_FF, self.TOWER_LAYERS, self.PATCH, self.TABLE**2, "self_attn.out_proj")
         halfway, last = f"{tower}.vit_merger", "model.merger.mlp.0"
@@ -2470,7 +2643,7 @@ class MiniCpmV46(SmallVlm):
                     if k not in ("image_processor_type", "processor_class", "mrope_mode")}
         processing = importlib.import_module(f"{family}.processing_{self.NAME}")
         self.processor = getattr(processing, f"{self.CLASS}Processor")(
-            MiniCPMV4_6ImageProcessorPil(**settings), getattr(video, video_class)(), self.tokenizer,
+            MiniCPMV4_6ImageProcessorPil(**settings), getattr(video, video_class)(**settings), self.tokenizer,
             chat_template=(self.out / "chat_template.jinja").read_text())
         self.image_token = self.model.config.image_token_id
 
@@ -2478,25 +2651,10 @@ class MiniCpmV46(SmallVlm):
         strip = self.processor.image_processor([image], return_tensors="pt")["pixel_values"][0]
         return strip.reshape(3, self.PATCH, -1, self.PATCH).permute(2, 0, 1, 3)
 
-    def answer(self, inputs, fed=None):
-        inputs = dict(inputs)
-        kinds = inputs.pop("mm_token_type_ids", None)
-        if "pixel_values" not in inputs or kinds is None:
-            return super().answer(inputs, fed)
-        forward = self.model.forward
-        grown = lambda input_ids, **rest: forward(
-            input_ids=input_ids, **rest,
-            mm_token_type_ids=torch.nn.functional.pad(kinds, (0, input_ids.shape[1] - kinds.shape[1])))
-        with patched(self.model, "forward", lambda _: grown):
-            return super().answer(inputs, fed)
-
-    def generate(self, inputs, steps, top):
-        return super().generate({k: v for k, v in inputs.items() if k != "attention_mask"}, steps, top)
-
     def images_first(self, inputs):
         ids = inputs["input_ids"][0]
         # the markers go along: the canvas is laid out by them
-        markers = ["<|image_pad|>", "<image>", "</image>", "<slice>", "</slice>"]
+        markers = ["<|image_pad|>", "<|video_pad|>", "<image>", "</image>", "<slice>", "</slice>"]
         image = torch.isin(ids, torch.tensor([self.token(name) for name in markers]))
         reorder = lambda row: torch.cat([row[image], row[~image]])[None]
         return inputs | {name: reorder(inputs[name][0]) for name in ["input_ids", "mm_token_type_ids"] if name in inputs}
@@ -2511,20 +2669,13 @@ class MiniCpmV46(SmallVlm):
         }
 
     def model_mistakes(self):
-        from transformers.models.qwen3_5 import modeling_qwen3_5
-
         images, processor = self.processor.image_processor, self.processor
-
-        def adjacent(q, k, cos, sin, unsqueeze_dim=1):
-            turned = cos.shape[-1]
-            q_turned, k_turned = interleaved_rotary(q[..., :turned], k[..., :turned], cos, sin, unsqueeze_dim)
-            return torch.cat([q_turned, q[..., turned:]], -1), torch.cat([k_turned, k[..., turned:]], -1)
 
         def counted(sizes, side, kwargs=None):
             grids = [torch.arange(h)[:, None] * side + torch.arange(w)[None] for h, w in sizes.tolist()]
             return torch.cat([grid.flatten() for grid in grids])
 
-        return self.merger_mistakes() | {
+        return self.merger_mistakes() | self.text_mistakes() | {
             "no slices": lambda: patched(images, "slice_mode", lambda _: False),
             "no numbers before the images": lambda: patched(processor, "default_use_image_id", lambda _: False),
             "the line break between rows of slices dropped": lambda: patched(
@@ -2534,7 +2685,6 @@ class MiniCpmV46(SmallVlm):
                 self.modeling, "get_vision_nearest_position_ids", lambda _: counted),
             "a bilinear resize": lambda: patched(images, "resample", lambda _: Image.Resampling.BILINEAR),
             "CLIP's normalization": lambda: patched(images, "image_std", lambda _: CLIP_STD),
-            "adjacent rotary pairs": lambda: patched(modeling_qwen3_5, "apply_rotary_pos_emb", lambda _: adjacent),
         }
 
 
@@ -2569,6 +2719,89 @@ class MiniCpmV47(MiniCpmV46):
             "slices at the canvas's corner": lambda: patched(
                 model, "get_vision_position_ids",
                 lambda kept: lambda *args, **k: kept(*args, **k | {"h_offset": 0, "w_offset": 0})),
+        }
+
+
+class MiniCpmV47Moe(MiniCpmV47):
+    """Its 35B, whose text half has experts, over images and videos."""
+
+    TEXT_MODULE = "qwen3_5_moe"
+    LINEAR_VALUE_HEADS = 8
+    EXPERTS, EXPERTS_PER_TOKEN, EXPERT_FF = 4, 2, 32
+    TEMPLATE = MiniCpmV47.TEMPLATE.replace(
+        "{%- elif 'text' in item -%}", "{%- elif 'video' in item or item.type == 'video' -%}"
+        "{%- set ns.parts = ns.parts + ['<|video_pad|>'] -%}{%- elif 'text' in item -%}")
+    # frames of no more pixels than a slice, and of two slices; Transformers takes only videos of one length together
+    VIDEOS = [{"size": (120, 90), "frames": 3, "sound": None}, {"size": (200, 130), "frames": 3, "sound": None}]
+    # a message's images come first and its videos last
+    CHATS = [
+        [("user", [], "Hello there")],
+        [("user", [("image", 0)], "Read this.")],
+        [("user", [("video", 0)], LONG)],
+        [("user", [("video", 1)], "What is here?"), ("assistant", [], "Two lines"),
+         ("user", [("image", 1)], "And in this one?")],
+        [("user", [("image", 2), ("video", 0), ("video", 1)], LONG)],
+    ]
+
+    def text_config(self):
+        config = super().text_config() | {
+            "model_type": "qwen3_5_moe_text", "moe_intermediate_size": self.EXPERT_FF, "num_experts": self.EXPERTS,
+            "num_experts_per_tok": self.EXPERTS_PER_TOKEN, "output_router_logits": False, "router_aux_loss_coef": 0.001,
+            "shared_expert_intermediate_size": self.EXPERT_FF}
+        del config["intermediate_size"]
+        return config
+
+    def text_weights(self):
+        t = super().text_weights()
+        t["lm_head.weight"][self.token("<|video_pad|>")] = 0
+        return t
+
+    def mlp_weights(self, mlp):
+        ff = self.EXPERT_FF
+        shapes = {"shared_expert.gate_proj": (ff, HIDDEN), "shared_expert.up_proj": (ff, HIDDEN),
+                  "shared_expert.down_proj": (HIDDEN, ff), "shared_expert_gate": (1, HIDDEN)}
+        return {f"{mlp}.{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()} | {
+            # apart enough that no rounding changes a token's experts
+            f"{mlp}.gate.weight": rand(self.EXPERTS, HIDDEN, std=1.0),
+            f"{mlp}.experts.gate_up_proj": rand(self.EXPERTS, 2 * ff, HIDDEN, std=0.3),
+            f"{mlp}.experts.down_proj": rand(self.EXPERTS, HIDDEN, ff, std=0.3)}
+
+    def described(self, turns):
+        return [{"role": role, "media": shown, "text": text} for role, shown, text in turns]
+
+    def messages(self, turns, images):
+        parts = lambda shown, text: [{"type": kind} for kind, _ in shown] + [{"type": "text", "text": text}]
+        return [{"role": role, "content": parts(shown, text) if shown else text} for role, shown, text in turns]
+
+    def load(self, *args, **kwargs):
+        super().load(*args, **kwargs)
+        type(self.processor.video_processor).resize = resized_frames
+
+    def inputs(self, turns, images):
+        text = self.processor.apply_chat_template(self.messages(turns, images), tokenize=False,
+                                                  add_generation_prompt=True, enable_thinking=False)
+        media = [item for _, shown, _ in turns for item in shown]
+        videos = [self.VIDEOS[i] for kind, i in media if kind == "video"]
+        return dict(self.processor(
+            text=[text], images=[images[i] for kind, i in media if kind == "image"] or None, return_tensors="pt",
+            videos=[self.frames(video) for video in videos] or None, do_sample_frames=False))
+
+    def frames(self, video):
+        return torch.from_numpy(footage(video["size"], video["frames"])).permute(0, 3, 1, 2)
+
+    def mistakes(self):
+        experts = [layer.mlp for layer in self.model.model.language_model.layers]
+        halves = lambda kept: torch.nn.Parameter(torch.cat(kept.chunk(2, dim=1)[::-1], 1))
+        videos = self.processor.video_processor
+        return super().mistakes() | {
+            "one expert for each token": lambda: patched_all([mlp.gate for mlp in experts], "top_k", lambda _: 1),
+            "the experts' gates and values exchanged": lambda: patched_all(
+                [mlp.experts for mlp in experts], "gate_up_proj", halves),
+            "no slices of frames": lambda: patched(videos, "max_slice_nums", lambda _: 1),
+            "frames backwards": lambda: patched(self, "frames", lambda kept: lambda video: kept(video).flip(0)),
+            "numbers before the videos": lambda: patched(
+                self.processor, "_prepend_local_ids",
+                lambda kept: lambda text, runs, token: [f"<image_id>{i}</image_id>{run}" for i, run in enumerate(runs)]),
         }
 
 
@@ -3874,14 +4107,7 @@ class Omni(SmallVlm):
         frames = pick("image_mean", "image_std", "merge_size", "patch_size", "temporal_patch_size")
         self.tokenizer = AutoTokenizer.from_pretrained(self.out)
         videos = Qwen2VLVideoProcessor(**frames)
-
-        def pillow(_, image, size, **kwargs):
-            whole = [Image.fromarray(frame.permute(1, 2, 0).byte().numpy()) for frame in image.flatten(0, 1)]
-            resized = [frame.resize((size.width, size.height), Image.Resampling.BICUBIC) for frame in whole]
-            stacked = torch.stack([torch.from_numpy(np.array(frame)).permute(2, 0, 1) for frame in resized])
-            return stacked.unflatten(0, image.shape[:2])
-
-        type(videos).__mro__[1].resize = pillow
+        type(videos).__mro__[1].resize = resized_frames
         self.processor = getattr(processing, self.PROCESSOR)(
             Qwen2VLImageProcessorPil(**frames, **pick("min_pixels", "max_pixels")), videos,
             WhisperFeatureExtractor(**pick("feature_size", "hop_length", "n_fft", "sampling_rate", "dither",
@@ -4941,8 +5167,9 @@ class MuseSpark(Omni):
         }
 
 
-MODELS = {"lighton_ocr": LightOnOcr, "mistral_small4": MistralSmall4, "command_a_plus": CommandAPlus,
-          "janus_pro": JanusPro, "internvl_hf": InternVlHf, "minicpmv4_6": MiniCpmV46, "minicpmv4_7": MiniCpmV47,
+MODELS = {"lighton_ocr": LightOnOcr, "lighton_ocr3": LightOnOcr3, "mistral_small4": MistralSmall4,
+          "command_a_plus": CommandAPlus, "janus_pro": JanusPro, "internvl_hf": InternVlHf, "minicpmv4_6": MiniCpmV46, "minicpmv4_7": MiniCpmV47,
+          "minicpmv4_7_moe": MiniCpmV47Moe,
           "hunyuan_vl": HunyuanVl, "qwen2_5_omni": Qwen25Omni, "qwen3_omni": Qwen3Omni}
 # later releases of Transformers have it
 LATER_MODELS = {"minicpm_ocr": MiniCpmOcr, "muse_spark": MuseSpark}
@@ -5004,7 +5231,7 @@ def record(vlm, llama):
     print([(len(c["ids"]), c["tokens"]) for c in chats])
     if vlm.GGUF_PRE:
         with vlm.text_source(llama) as source:
-            llama_cpp.convert(llama, source, vlm.GGUF_PRE, vlm.out / "model.gguf")
+            llama_cpp.convert(llama, source, vlm.GGUF_PRE, vlm.out / "model.gguf", flags=vlm.TEXT_FLAGS)
         with vlm.mmproj_source() as source:
             llama_cpp.convert(llama, source, vlm.GGUF_PRE, vlm.out / "mmproj.gguf", flags=["--mmproj"])
         vlm.finish_mmproj()

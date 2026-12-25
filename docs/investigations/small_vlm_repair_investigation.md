@@ -420,3 +420,56 @@ next attention makes NaN of them, and all three refuse with "argmax received inv
 
 **Implication**: nothing to fix. The model norms after its layers, not before, so random weights reach the MLP's product
 unscaled. The change that reordered the load is undone.
+
+## Run 22 - 2026-12-24 18:15
+
+**Question**: is LightOnOCR-3-4B laid out as LightOnOCR-2, and does it read images as Transformers does?
+
+**Command**: its config, tensor names and processor beside those of LightOnOCR-2-1B; then
+`small_vlm_tiny_reference.py --only lighton_ocr3` and `cargo nextest run -p inference --test integration -E 'test(lighton_ocr3)'`.
+
+**Finding**:
+
+- It is another model: `Qwen3_5ForConditionalGeneration`, a dense Qwen3.5 with a tied head and no draft layer, Qwen3-VL's
+  tower without its deep layers, and `Qwen3VLProcessor`. LightOnOCR-3-1B has the layout of LightOnOCR-2.
+- Text agreed to 7e-5, images were off by 0.38 to 1.19. The shared Qwen-VL path resized with the `image` crate, where the
+  published processor uses Pillow. With `pil_resize` every answer is within 1.5e-4 on the CPU, from safetensors and from
+  llama.cpp's converted pair.
+- `smart_resize` rounded a side halfway between two multiples away from zero, Python rounds it to the even one. A picture
+  of 144x124 gave 70 prompt tokens for 66. Undoing either fix fails the test.
+- With CUDA the test passes within its 6e-2, and so do 59 tests of models beside and on this path. No recorded trace moved
+  past its bound.
+
+**Implication**: the path had no outside reference with images for the dense Qwen3.5. The two faults reached Qwen2-VL,
+Qwen2.5-VL, Qwen3-VL, Qwen3.5 to 3.8, Qwen4 and EXAONE 4.5, images and videos.
+
+## Run 23 - 2026-12-24 18:37
+
+**Question**: does the published LightOnOCR-3-4B read a page as Transformers does?
+
+**Command**: `scripts/small_vlm_parity.py lighton_ocr3 <checkpoint> <page> <its top> --question grounding`, with a rendered
+page of text, against Transformers in f32 on the CPU. The engine in bf16 on the 3090, in f32 with 18 of 32 layers on it, and
+in f32 on the CPU for the top of the page.
+
+**Finding**:
+
+- f32 on the CPU: every token the same, log-probabilities within 1e-4. All chats at 48 tokens did not finish in 20 minutes,
+  so this run had the smaller picture and 12 tokens.
+- f32 split over GPU and CPU: every token the same in all nine answers, off by at most 0.18. The script calls that a
+  failure at its bound of 0.05. The CPU run says it is the GPU's 16-bit K/V cache and kernels, not the model.
+- bf16: the same text, off by at most 0.62; two answers name a box corner one unit away.
+
+**Implication**: checked. It is listed as an example of Qwen3.5.
+
+## Run 24 - 2026-12-24 18:40
+
+**Question**: can Janus-Pro-7B load from DeepSeek's own repository?
+
+**Command**: read its config, the 1B's, and the names in the `.bin` index.
+
+**Finding**: `.bin` files only. The 7B's config names no architecture, just `model_type: multi_modality`, and leaves the text
+model's sizes to defaults in DeepSeek's code. The tower has timm's names with q, k and v joined, the projector numbered
+`aligner.layers`, and there is no chat template.
+
+**Implication**: refused at detection, naming `deepseek-community/Janus-Pro-7B` and `-1B`, the same weights converted. With
+an explicit `--arch` the config still fails on its missing `text_config`.
