@@ -367,6 +367,17 @@ impl FastExpertsWeights {
                 experts_vb.pp("down_proj"),
             ),
         };
+        // a model's predicates may name the experts in another layout than the checkpoint's
+        let selected = |source: ShardedVarBuilder, name: &str| {
+            [&experts_vb, &experts_vb.pp("0")]
+                .map(|vb| vb.pp(name))
+                .into_iter()
+                .find(|vb| !should_apply_immediate_isq(&source) && should_apply_immediate_isq(vb))
+                .unwrap_or(source)
+        };
+        let vb_gate = selected(vb_gate, "gate_proj");
+        let vb_up = selected(vb_up, "up_proj");
+        let vb_down = selected(vb_down, "down_proj");
 
         // When immediate ISQ is active, read on CPU to avoid creating large GPU buffers that
         // would be immediately copied back for quantization (critical on unified memory).
@@ -389,12 +400,11 @@ impl FastExpertsWeights {
                     vb: ShardedVarBuilder,
                     key: String|
          -> Result<Arc<dyn QuantMethod>> {
-            apply_immediate_isq_with_key(
-                wrap(checkpoint.stacked_proj(proj)?)?,
-                vb,
-                Some(key),
-                shard,
-            )
+            let mut stack = checkpoint.stacked_proj(proj)?;
+            if !should_apply_immediate_isq(&vb) {
+                stack = stack.to_device(experts_vb.device())?;
+            }
+            apply_immediate_isq_with_key(wrap(stack)?, vb, Some(key), shard)
         };
 
         let fused_gate_proj = load(ExpertProj::Gate, vb_gate, keys.gate)?;
