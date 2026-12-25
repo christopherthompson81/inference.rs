@@ -289,3 +289,12 @@ Question: is a sampled reply what its transcript says, and how fast is it?
 - The recognizer hears the 6.9 s reply word for word but for "Tienes" and "pole" (tides, pull). Of the 30.4 s one, cut off by
   `max_tokens`, it misses one clause in the middle; the audio trails the text, so the last sentences are only in the transcript.
 - Tools and an unknown voice are refused with 400.
+
+## Run 18 - 2026-12-25 03:04
+
+Command: none, reading `SpeculativeTargetMixin` and `DecoderPipeline::attach_speculative_with_runtime`.
+Question: can a drafter be attached to LFM2-Audio, whose spoken replies make their frames inside the forward pass?
+
+No. `Lfm2AudioModel` takes the trait's defaults, so `--mtp` with or without a drafter model stops the load with "This model
+does not support speculative decoding." Every drafter goes through that attach. Implication: spoken replies need no refusal
+of their own; whoever adds a drafter to this model has to add one, or draft in text only.
