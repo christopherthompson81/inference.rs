@@ -446,13 +446,18 @@ impl EmbeddingLoader {
             in_situ_quant,
             imatrix,
             calibration_file,
-            hessians_out: None,
+            measure: None,
             exl3_out: None,
-            exl3_source: None,
+            source: super::isq_flow::CheckpointFiles {
+                weights: paths.get_weight_filenames(),
+                config: paths.get_config_filename(),
+                overlays: None,
+            },
             calibration: super::isq_flow::CalibrationCtx {
                 tokenizer: &tokenizer,
                 bos_tok_id: None,
                 load_device: &load_device,
+                stream_device: None,
                 mapper: Some(pipeline_mapper.as_ref()),
             },
             uqff: uqff.write().map(|write| super::isq_flow::UqffArtifact {

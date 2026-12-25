@@ -304,11 +304,12 @@ inference quantize exl3 [OPTIONS] --model-id <MODEL_ID> --calibration-file <CALI
 | `--bits <BITS>` | required | Bits per weight: 1 to 8, or 1.5, 2.5, 3.5 (mul1 codebook) |
 | `--head-bits <HEAD_BITS>` |  | Bits per weight of the output head [default: 6] |
 | `--codebook <CODEBOOK>` |  | Codebook: mul1, mcg or 3inst [default: mul1] |
-| `--resident` | `false` | Load the model on the GPU and run it whole per layer, for models whose layers don't stream (the default loads it on the host and streams one layer at a time through the GPU, so the model may exceed its memory) |
+| `--resident` | `false` | Load the model whole on the GPU and run it whole per layer (the default loads it on the host and streams one layer at a time through the GPU, so the model may exceed its memory; a model that cannot stream falls back) |
+| `--device <DEVICE>` |  | The GPU to run on (`cuda:N`) [default: the first] |
 
 ## inference quantize hessians
 
-Each linear's input Hessian (`X^T X / n`) of a text model over a calibration file, for `quantize gguf --hessians` (and exllamav3's converter): a layer at a time through the GPU, the model on the host
+Each linear's input Hessian (`X^T X / n`) of a text model over a calibration file, for `quantize gguf --hessians` (and exllamav3's converter): a layer at a time through the device, the model on the host
 
 ```
 inference quantize hessians [OPTIONS] --model-id <MODEL_ID> --calibration-file <CALIBRATION_FILE> --output <OUTPUT_PATH>
@@ -319,10 +320,17 @@ inference quantize hessians [OPTIONS] --model-id <MODEL_ID> --calibration-file <
 | `-m, --model-id <MODEL_ID>` | required | Hugging Face model ID, local model directory or full-precision GGUF file (BF16/F16/F32) |
 | `--calibration-file <CALIBRATION_FILE>` | required | Calibration text, varied (several domains): GPTQ fit to one domain loses on others |
 | `-o, --output <OUTPUT_PATH>` | required | Output directory (one `<linear>.safetensors` each, holding `hin`) |
+| `--tok-model-id <TOK_MODEL_ID>` |  | For a GGUF, the original model whose `config.json` and tokenizer a multimodal GGUF needs |
+| `--chunk-size <CHUNK_SIZE>` | `1024` | Tokens the model reads at once, besides the BOS |
+| `--per-expert` | `false` | Give a MoE layer's experts each their own Hessian for the gate and up projections, from the tokens routed to them, instead of the shared expert's for all |
+| `--twin <TWIN>` |  | A GGUF quantization of the model to run beside it: Hessians of its inputs, with their cross moment with the drift from the model's, for GPTAQ (`-m` a GGUF, streamed) |
+| `--twin-free-routes` | `false` | Route the twin's experts by its own router instead of the model's routes |
+| `--resident` | `false` | Load the model whole onto its device and collect over it, instead of a layer at a time (which a model that cannot stream falls back to) |
+| `--device <DEVICE>` |  | The device to run on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available] |
 
 ## inference quantize kld
 
-A model's KL divergence from a llama-perplexity base (`--kl-divergence-base`) over the base's own chunks, a layer at a time through the GPU with the model on the host: models too large for the GPU score in minutes
+A model's KL divergence from llama-perplexity bases (`--kl-divergence-base`) over each base's own chunks, a layer at a time through the device with the model on the host: models too large for the GPU score in minutes
 
 ```
 inference quantize kld [OPTIONS] --model-id <MODEL_ID> --kld-base <KLD_BASE>
@@ -331,15 +339,17 @@ inference quantize kld [OPTIONS] --model-id <MODEL_ID> --kld-base <KLD_BASE>
 | Option | Default | Description |
 |---|---|---|
 | `-m, --model-id <MODEL_ID>` | required | Hugging Face model ID, local model directory or GGUF file (a split one's shards `;`-separated) |
-| `--tok-model-id <TOK_MODEL_ID>` |  | With `--resident` and a GGUF, the original model whose `config.json` and tokenizer a multimodal GGUF needs |
-| `--kld-base <KLD_BASE>` | required | The llama-perplexity KL divergence base to score against, or with `--text` the base to write |
+| `--tok-model-id <TOK_MODEL_ID>` |  | For a GGUF, the original model whose `config.json` and tokenizer a multimodal GGUF needs |
+| `--kld-base <KLD_BASE>` | required | The llama-perplexity KL divergence base to score against, or with `--text` the base to write. Repeatable: all are scored in one pass over the model |
+| `--candidate <CANDIDATE>` |  | An overlay GGUF (`quantize gguf --only`) scored as the model with its tensors in place of the model's, beside the model itself. Repeatable |
+| `--scores-out <SCORES_OUT>` |  | Write the scores to this file as JSON: `[{name, scores: [{kld_base, kld, chunk_klds, ...}]}]`, the model first, then each candidate, each with a score a base |
 | `--text <TEXT>` |  | Write `--kld-base` from this model over this text (special tokens parsed, as a chat template writes them), in llama-perplexity's format, instead of scoring against it |
 | `--ctx <CTX>` | `512` | With `--text`, the tokens a chunk (each chunk's second half is recorded) |
 | `--chunks <CHUNKS>` | `40` | With `--text`, the most chunks written (fewer when the text runs out) |
-| `--resident` | `false` | Load the model whole onto its device and score through it, for a model that fits and the streamed load cannot run a layer at a time (a looped core) |
+| `--resident` | `false` | Load the model whole onto its device and score through it, instead of a layer at a time (which a model that cannot stream falls back to) |
 | `--pa-cache-type <CACHE_TYPE>` |  | With `--resident`, score through a paged KV cache of this storage (`q8`, `f8e4m3`, ...), sized for one chunk, to measure what the cache's quantization costs |
-| `--device <DEVICE>` |  | With `--resident`, the device to score on (`cuda:N`, `vulkan:N`, ...) [default: the best available] |
+| `--device <DEVICE>` |  | The device to run on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available] |
 | `--decode` | `false` | With `--resident`, score the base's rows through decode steps over a paged cache, each token fed one at a time as generation feeds its sampled ones (teacher forcing), instead of through one prompt pass: what the decode path's kernels cost |
-| `--dtype <DTYPE>` | `auto` | With `--resident`, the activation dtype to score in (`auto` is the engine's for the device) |
-| `--residual-activations <true\|false>` |  | With `--resident`, whether quantized matmuls also read each int8 activation block's residual [default: the model's choice]. Possible values: `true`, `false`. |
+| `--dtype <DTYPE>` |  | The activation dtype to score in [default: bf16 streamed; with `--resident` `auto`, the engine's for the device] |
+| `--residual-activations <true\|false>` |  | Whether quantized matmuls also read each int8 activation block's residual [default: the model's choice]. Possible values: `true`, `false`. |
 

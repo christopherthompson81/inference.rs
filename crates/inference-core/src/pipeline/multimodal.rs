@@ -144,6 +144,8 @@ pub struct MultimodalSpecificConfig {
     pub hf_config_overrides: Option<super::HfConfigOverrides>,
     pub imatrix: Option<PathBuf>,
     pub calibration_file: Option<PathBuf>,
+    /// What the load measures of its text model, in place of serving.
+    pub measure: Option<super::isq::MeasureConfig>,
     pub hf_cache_path: Option<PathBuf>,
     pub matformer_config_path: Option<PathBuf>,
     pub matformer_slice_name: Option<String>,
@@ -311,6 +313,7 @@ impl MultimodalLoader {
         uqff: super::loading::UqffLoad<'_>,
         embeddings_on_host: bool,
         moe_expert_cache: Option<usize>,
+        stream_device: Option<&Device>,
     ) -> Result<super::loading::LoadOutcome> {
         let _progress_guard = ProgressScopeGuard::new(silent);
         let serve_written = uqff.serves_written(device);
@@ -485,8 +488,8 @@ impl MultimodalLoader {
                     write_uqff: uqff.write(),
                     from_uqff: uqff.reads(),
                     has_imatrix: imatrix.is_some(),
-                    has_calibration: calibration_file.is_some(),
-                    calibrated_write: false,
+                    has_calibration: calibration_file.is_some() || self.config.measure.is_some(),
+                    calibrated_write: self.config.measure.is_some(),
                 },
                 paths,
                 device,
@@ -507,6 +510,7 @@ impl MultimodalLoader {
             &mut paged_attn_config,
         )?;
         trace!("Model config: {:?}", self.inner.get_config_repr(&config)?);
+        let _stream = stream_device.map(|_| inference_nn::decoder::stream_layers());
         let (model, tracker, dynamic_lora, _) = super::loading::load_model(
             &*self.inner,
             &session,
@@ -608,13 +612,21 @@ impl MultimodalLoader {
             in_situ_quant,
             imatrix,
             calibration_file,
-            hessians_out: None,
+            measure: self.config.measure.as_ref(),
             exl3_out: None,
-            exl3_source: None,
+            source: super::isq_flow::CheckpointFiles {
+                weights: self
+                    .prepared_source
+                    .as_ref()
+                    .map_or(paths.get_weight_filenames(), |s| &s.source_weight_files),
+                config: paths.get_config_filename(),
+                overlays: self.prepared_source.as_ref().map(|s| &s.overlays),
+            },
             calibration: super::isq_flow::CalibrationCtx {
                 tokenizer: &tokenizer,
                 bos_tok_id: super::isq_flow::added_bos(&tokenizer),
                 load_device: &load_device,
+                stream_device,
                 mapper: Some(pipeline_mapper.as_ref()),
             },
             uqff: uqff.write().map(|write| super::isq_flow::UqffArtifact {
@@ -690,7 +702,7 @@ impl MultimodalLoader {
             kind: self.kind.clone(),
             model_id: self.model_id.clone(),
             modalities,
-            loaded_only_to_write: uqff.write().is_some(),
+            loaded_only_to_write: uqff.write().is_some() || stream_device.is_some(),
             tracked_modules,
             source_weight_files,
             source_weight_source: weight_source,
@@ -770,6 +782,7 @@ impl Loader for MultimodalLoader {
             paged_attn_config,
             embeddings_on_host,
             moe_expert_cache,
+            stream_device,
             ..
         } = options;
         let uqff = super::loading::UqffLoad::new(
@@ -788,6 +801,7 @@ impl Loader for MultimodalLoader {
                 uqff,
                 embeddings_on_host,
                 moe_expert_cache,
+                stream_device,
             )
         })
     }

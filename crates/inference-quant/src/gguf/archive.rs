@@ -671,6 +671,24 @@ impl GgufArchive {
         Ok(archive)
     }
 
+    /// This archive mapped again with the tensors of the GGUF at `path` (an overlay, or a quantization of the model)
+    /// in place of its own.
+    pub fn with_overlay(&self, path: impl AsRef<Path>) -> Result<Self> {
+        let map = |shard: &GgufShardInfo| {
+            let file = File::open(&shard.path)?;
+            // The mapping is read-only and remains owned by the archive.
+            Ok(unsafe { MmapOptions::new().map(&file) }?)
+        };
+        let mut archive = Self {
+            mappings: self.shards.iter().map(map).collect::<Result<_>>()?,
+            shards: self.shards.clone(),
+            metadata: self.metadata.clone(),
+            tensors: self.tensors.clone(),
+        };
+        archive.apply_overlay(Self::open_file(path)?)?;
+        Ok(archive)
+    }
+
     // An overlay's tensors take the place of the model's same-named, same-shaped ones; its metadata is not read.
     fn apply_overlay(&mut self, overlay: Self) -> Result<()> {
         let shard_offset = self.shards.len();

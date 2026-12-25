@@ -69,7 +69,6 @@ use crate::{
 };
 
 // The vocabulary of a spec and of the selection that builds one, so a client names it without depending on core.
-pub use inference_core::Exl3WriteConfig;
 pub use inference_core::{
     AgentPermission, AnyMoeSpec, AutoDeviceMapParams, CodeExecutionConfig, CodeExecutionPermission,
     DEFAULT_CODE_EXEC_TIMEOUT_SECS, DEFAULT_LORA_MAX_ADAPTERS, DEFAULT_LORA_MAX_BYTES,
@@ -80,6 +79,9 @@ pub use inference_core::{
     NormalLoaderType, PagedCacheLayers, PagedCacheType, SandboxMode, SandboxProfile,
     SearchEmbeddingModel, ShellConfig, SpeechLoaderType, TokenSource, TranscriptionLoaderType,
     UqffWriteConfig, expand_isq_value, parse_isq_value,
+};
+pub use inference_core::{
+    DEFAULT_CALIBRATION_CHUNK, Exl3WriteConfig, HessiansConfig, KldScoreConfig, MeasureConfig,
 };
 pub use inference_selection::{
     MmprojSelection, ModelSelected, SpeechGenerationSpec, get_auto_device_map_params,
@@ -131,7 +133,7 @@ pub const DEFAULT_MAX_SEQS: usize = 4;
 
 /// What to load and how to run it: the JSON form of the options `inference serve` takes. With neither `model` nor
 /// `models` the engine starts empty, and `add_model` loads what it serves.
-#[derive(Debug, Default, inference_json::FromJson, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, inference_json::FromJson, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EngineSpec {
     /// The one model to serve; give `models` instead to serve several.
@@ -160,7 +162,7 @@ pub struct EngineSpec {
 }
 
 /// One of several models an engine serves; unset settings fall back to `runtime`'s.
-#[derive(Debug, inference_json::FromJson, utoipa::ToSchema)]
+#[derive(Debug, Clone, inference_json::FromJson, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSpec {
     pub model: ModelSelected,
@@ -306,7 +308,7 @@ impl ModelSpec {
 }
 
 /// Where uploaded skills are kept; requests reference them from the shell tool.
-#[derive(Debug, Default, inference_json::FromJson, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, inference_json::FromJson, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SkillsSpec {
     /// Kept across loads and shareable between engines, each reading it as it was at load; without a root the engine
@@ -349,7 +351,7 @@ pub use inference_core::load_progress::{
 };
 
 /// Runtime LoRA adapter management; listing adapters is always allowed.
-#[derive(Debug, Default, inference_json::FromJson, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, inference_json::FromJson, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdapterSpec {
     /// Allow loading and unloading adapters while the engine runs.
@@ -373,7 +375,7 @@ impl AdapterSpec {
     }
 }
 
-#[derive(Debug, Default, inference_json::FromJson, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, inference_json::FromJson, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeSpec {
     /// `auto` (the best available), `cpu`, `cuda:N`, `metal:N` or `vulkan:N`.
@@ -511,7 +513,7 @@ fn nonzero(field: &str, value: usize) -> Result<std::num::NonZeroUsize, EngineLo
 }
 
 /// How much the paged-attention KV cache holds; at most one of `context_len`, `memory_mb` and `memory_fraction`.
-#[derive(Debug, Default, inference_json::FromJson, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, inference_json::FromJson, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PagedCacheSpec {
     /// Tokens of context to allocate for; without a size the cache takes 90% of free device memory.
@@ -642,7 +644,7 @@ impl MtpSpec {
     }
 }
 
-#[derive(Debug, Default, inference_json::FromJson, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, inference_json::FromJson, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgenticSpec {
     #[serde(default)]
@@ -720,7 +722,7 @@ fn default_policy(
     Some(policy)
 }
 
-#[derive(Debug, Default, inference_json::FromJson, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, inference_json::FromJson, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchSpec {
     #[serde(default)]

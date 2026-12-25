@@ -37,6 +37,8 @@ use crate::gguf::{
 use crate::pipeline::LoadOptions;
 use crate::pipeline::chat_template::GenerationConfig;
 use crate::pipeline::hf::{build_api, get_file, hf_api_error, list_repo_files, try_get_file};
+use crate::pipeline::isq::{HessiansConfig, MeasureConfig};
+use crate::pipeline::isq_flow::{MeasureOverlays, StreamCandidate};
 use crate::pipeline::loaders::{
     MultimodalLoaderTypeExt, NormalLoaderTypeExt, stamp_qk_rope_layout,
 };
@@ -52,7 +54,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use hf_hub::{Repo, RepoType};
-use inference_tensor::Device;
+use inference_tensor::{DType, Device};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -60,11 +62,6 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-// the architecture whose full-attention layers can read a prompt bidirectionally
-// the second GGUF a streamed run builds each layer from beside the model's own (a diagnostic, and GPTAQ's pairing)
-const STREAM_TWIN_ENV: &str = "INFERENCE_STREAM_TWIN";
-// overlays (comma-separated) a streamed scoring run scores beside the model, each over it as its own variant
-const STREAM_CANDIDATES_ENV: &str = "INFERENCE_STREAM_CANDIDATES";
 const PROJECTOR_TYPE_KEYS: [&str; 3] = [
     "clip.projector_type",
     "clip.vision.projector_type",
@@ -79,6 +76,7 @@ const DETOKENIZER_FILE_PREFIX: &str = "tokenizer-";
 const GGUF_LAYER_PREFIX: &str = "blk.";
 const GGUF_EMBEDDING: &str = "token_embd.weight";
 const GGUF_HEAD: &str = "output.weight";
+// the architecture whose full-attention layers can read a prompt bidirectionally
 const BIDIRECTIONAL_ARCHITECTURE: &str = "qwen35";
 // clef's GGUF is Qwen3.5 under its own name, with a joint decision head after the trunk
 const CLEF_ARCHITECTURE: &str = "clef";
@@ -237,8 +235,8 @@ pub struct GGUFSpecificConfig {
     pub write_uqff: Option<UqffWriteConfig>,
     pub imatrix: Option<PathBuf>,
     pub calibration_file: Option<PathBuf>,
-    /// A directory to write each linear's input Hessian to (as the normal loader's), in place of loading to serve.
-    pub hessians_out: Option<PathBuf>,
+    /// What the load measures, in place of serving.
+    pub measure: Option<MeasureConfig>,
     pub max_edge: Option<u32>,
     pub max_model_len: Option<usize>,
     pub hf_cache_path: Option<PathBuf>,
@@ -263,6 +261,7 @@ impl GGUFSpecificConfig {
             write_uqff: self.write_uqff.clone(),
             imatrix: self.imatrix.clone(),
             calibration_file: self.calibration_file.clone(),
+            measure: self.measure.clone(),
             max_edge: self.max_edge,
             max_model_len: self.max_model_len,
             hf_cache_path: self.hf_cache_path.clone(),
@@ -1030,62 +1029,7 @@ impl GGUFLoader {
                 .with_multi_row_decode(options.multi_row_decode)
                 .with_device(options.device.clone()),
         );
-        // a streamed run's second checkpoint of the same model (a quantization of this one), bound alike
-        if let Some(twin) = std::env::var_os(STREAM_TWIN_ENV) {
-            let twin = Arc::new(inference_quant::GgufArchive::open([
-                std::path::PathBuf::from(twin),
-            ])?);
-            let twin = inference_quant::GgufWeightSource::new(twin, bindings, dtype)?;
-            inference_nn::decoder::set_stream_twin(Arc::new(twin).sharded_var_builder(Device::Cpu));
-        }
-        if let Some(list) = std::env::var_os(STREAM_CANDIDATES_ENV) {
-            let model_paths = archive
-                .shards()
-                .iter()
-                .map(|shard| shard.path().to_path_buf())
-                .collect::<Vec<_>>();
-            let mut candidates = Vec::new();
-            for overlay in list.to_string_lossy().split(',').filter(|p| !p.is_empty()) {
-                let overlay = std::path::PathBuf::from(overlay);
-                let mut candidate = inference_nn::decoder::StreamCandidate {
-                    name: overlay.display().to_string(),
-                    weights: Arc::new(inference_quant::GgufWeightSource::new(
-                        Arc::new(inference_quant::GgufArchive::open(
-                            model_paths.iter().cloned().chain([overlay.clone()]),
-                        )?),
-                        bindings,
-                        dtype,
-                    )?)
-                    .sharded_var_builder(Device::Cpu),
-                    layers: std::collections::BTreeSet::new(),
-                    embed: false,
-                    head: false,
-                };
-                for name in inference_quant::GgufArchive::open([&overlay])?
-                    .tensors()
-                    .keys()
-                {
-                    if let Some(layer) = name
-                        .strip_prefix(GGUF_LAYER_PREFIX)
-                        .and_then(|rest| rest.split('.').next())
-                        .and_then(|n| n.parse().ok())
-                    {
-                        candidate.layers.insert(layer);
-                    } else if name == GGUF_EMBEDDING {
-                        candidate.embed = true;
-                    } else if name == GGUF_HEAD {
-                        candidate.head = true;
-                    } else {
-                        anyhow::bail!(
-                            "overlay `{}` replaces `{name}`, which a candidate cannot",
-                            overlay.display()
-                        );
-                    }
-                }
-                candidates.push(candidate);
-            }
-            inference_nn::decoder::set_stream_candidates(candidates);
-        }
+        let overlays = self.measure_overlays(archive, bindings, dtype)?;
         let tokenizer = self.resolve_tokenizer(paths, archive.metadata())?;
         let generation_config = self
             .resolve_generation_config(paths, &tokenizer)
@@ -1127,7 +1071,67 @@ impl GGUFLoader {
             rope_pairing,
             label_decision,
             switch: None,
+            overlays,
         })
+    }
+
+    /// The checkpoints a streamed measurement runs beside the model, bound as the model is.
+    fn measure_overlays(
+        &self,
+        archive: &inference_quant::GgufArchive,
+        bindings: &dyn inference_quant::GgufBindingResolver,
+        dtype: DType,
+    ) -> Result<MeasureOverlays> {
+        let mut overlays = MeasureOverlays::default();
+        let weights = |archive| -> Result<_> {
+            let source =
+                inference_quant::GgufWeightSource::new(Arc::new(archive), bindings, dtype)?;
+            Ok(Arc::new(source).sharded_var_builder(Device::Cpu))
+        };
+        let candidates = match &self.config.measure {
+            Some(MeasureConfig::Hessians(HessiansConfig {
+                twin: Some(twin), ..
+            })) => {
+                overlays.twin = Some(weights(archive.with_overlay(twin)?)?);
+                return Ok(overlays);
+            }
+            Some(MeasureConfig::Score(score)) => &score.candidates,
+            _ => return Ok(overlays),
+        };
+        for path in candidates {
+            let mut candidate = StreamCandidate {
+                name: path.display().to_string(),
+                weights: weights(archive.with_overlay(path)?)?,
+                layers: std::collections::BTreeSet::new(),
+                embed: false,
+                head: false,
+            };
+            for name in inference_quant::GgufArchive::open_file(path)?
+                .tensors()
+                .keys()
+            {
+                let layer = name
+                    .strip_prefix(GGUF_LAYER_PREFIX)
+                    .and_then(|rest| rest.split('.').next())
+                    .and_then(|n| n.parse().ok());
+                match (layer, name.as_str()) {
+                    (Some(layer), _) => {
+                        candidate.layers.insert(layer);
+                    }
+                    (None, GGUF_EMBEDDING) => candidate.embed = true,
+                    (None, GGUF_HEAD) => candidate.head = true,
+                    _ => bail!(
+                        "candidate `{}` replaces `{name}`; a streamed one replaces layers, the embedding or the head \
+                         (`--resident` takes any)",
+                        path.display()
+                    ),
+                }
+            }
+            // tied, the embedding is the head too
+            candidate.head |= candidate.embed && !archive.tensors().contains_key(GGUF_HEAD);
+            overlays.candidates.push(candidate);
+        }
+        Ok(overlays)
     }
 
     fn resolve_tokenizer(
@@ -1411,7 +1415,7 @@ impl GGUFLoader {
                 write_uqff: self.config.write_uqff.clone(),
                 imatrix: self.config.imatrix.clone(),
                 calibration_file: self.config.calibration_file.clone(),
-                hessians_out: self.config.hessians_out.clone(),
+                measure: self.config.measure.clone(),
                 exl3_out: None,
                 hf_cache_path: self.config.hf_cache_path.clone(),
                 matformer_config_path: self.config.matformer_config_path.clone(),

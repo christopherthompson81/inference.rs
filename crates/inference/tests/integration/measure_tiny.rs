@@ -1,0 +1,498 @@
+//! Every tiny model measured a layer at a time scores and collects as it does loaded whole.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use inference::{
+    GgufModelBuilder, HessiansConfig, KldScoreConfig, MeasureConfig, Model, ModelBuilder,
+    ModelDType,
+};
+use inference_api::engine::EngineSpec;
+use inference_api::engine_logits::{KldBaseWriter, KldRun};
+use inference_api::measure::{Placement, ScoringPath, measure, score_bases};
+use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
+use inference_nn::kv_cache::CPU_KV_F32_ENV;
+use inference_quant::GgufType;
+use inference_quant::requantize::{RequantizePlan, requantize_source};
+use inference_tensor::{Device, Tensor};
+
+use crate::tiny_harness::{convert_hf_to_gguf, float_plan};
+#[cfg(feature = "cuda")]
+use crate::tiny_models::{AT_ONCE_ON_CUDA, CUDA, Tolerances, tolerance};
+use crate::tiny_models::{
+    Fault, TinyModel, assert_no_new_faults, prompt, prompt_scores, tiny_models,
+};
+#[cfg(feature = "vulkan")]
+use crate::tiny_models::{VULKAN, vulkan_at_once};
+
+const AT_ONCE: usize = 8;
+// two bases of different chunk lengths, scored in one pass
+const BASES: [(usize, usize); 2] = [(24, 2), (40, 1)];
+// how far the base's logits are from the model's, so its divergence moves with the model's error and not its square
+const BASE_SHIFT: f32 = 0.5;
+const BASE_SHIFT_PERIOD: usize = 7;
+// of a mean divergence of about 0.01
+const KLD_TOLERANCE: f32 = 1e-4;
+#[cfg(feature = "cuda")]
+const CUDA_TOLERANCES: Tolerances =
+    &[(2e-3, &["gemma4", "small_vlm/glm5v", "small_vlm/muse_spark"])];
+// the engine's fused kernels for these read and write BF16 and are the further from the CPU (0.15 for GLM's), so the
+// CPU's scores are the reference
+const FP8: &str = "_fp8";
+#[cfg(feature = "cuda")]
+const FP8_ON_CUDA_TOLERANCE: f32 = 1e-3;
+// a Hessian's largest difference as a share of its largest entry
+const HESSIAN_TOLERANCE: f32 = 1e-3;
+const CALIBRATION_CHUNK: usize = 32;
+const CALIBRATION_TEXT: &str =
+    "The quick brown fox jumps over the lazy dog, then naps beside the warm stove. ";
+const CALIBRATION_REPEATS: usize = 2;
+const SCORES: &str = "scores.json";
+const PRE_TOKENIZER: &str = "default";
+const GGUF: &str = "model.gguf";
+// the tensors a candidate replaces: a layer's, the embedding, the head
+const REPLACED: [&str; 3] = [
+    r"^blk\.1\.ffn_down_exps\.weight$",
+    r"^token_embd\.weight$",
+    r"^output\.weight$",
+];
+// a model that loads whole instead of streaming
+const TWIN: &str = r"^blk\.1\..*(attn_output|_exps)\.weight$";
+const LOOPED: &str = "nanbeige";
+const DENSE_INPUT: &str = "model.layers.1.self_attn.o_proj.safetensors";
+
+// these load whole instead
+const RWKV: &str = "an RWKV layer reads the token shift and state of its own cache";
+const EARLIER: &str = "its layers mix in the outputs of all earlier ones";
+const LOOPS: &str = "it passes over its layers more than once";
+const OWN: &str = "a stack of its own, which has no stream yet";
+const GAPS: &[(&str, &str)] = &[
+    ("arwkv kld", RWKV),
+    ("rwkv6 kld", RWKV),
+    ("rwkv7 kld", RWKV),
+    ("qrwkv6 kld", RWKV),
+    ("inkling2 kld", EARLIER),
+    ("inkling2_text kld", EARLIER),
+    ("kimi_k3 kld", EARLIER),
+    ("kimi_k3_text kld", EARLIER),
+    ("small_vlm/kimi_k3 kld", EARLIER),
+    ("nanbeige kld", LOOPS),
+    ("lfm2 kld", OWN),
+    ("llama4 kld", OWN),
+    ("minimax_01 kld", OWN),
+    ("minimax_m3 kld", OWN),
+    ("minimax_m3_vl kld", OWN),
+    ("muse_glimmer kld", OWN),
+];
+
+fn builder(dir: &Path) -> ModelBuilder {
+    ModelBuilder::new(dir.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_load_recipes(false)
+}
+
+fn on(builder: ModelBuilder, device: Option<&str>) -> ModelBuilder {
+    match device {
+        Some(device) => builder.with_device(device),
+        None => builder.with_force_cpu(),
+    }
+}
+
+/// Bases of the model's own logits shifted by a fixed pattern, over tokens every tiny vocabulary has.
+async fn write_bases(model: &Model, dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut bases = Vec::new();
+    for (i, (n_ctx, chunks)) in BASES.into_iter().enumerate() {
+        let tokens = prompt(i, n_ctx * chunks);
+        let path = dir.join(format!("{i}.kld"));
+        let mut writer = None;
+        for chunk in tokens.chunks(n_ctx) {
+            let mut logits = prompt_scores(model, chunk.to_vec()).await?;
+            let vocab = logits.len() / n_ctx;
+            for (at, logit) in logits.iter_mut().enumerate() {
+                *logit += BASE_SHIFT * (at % BASE_SHIFT_PERIOD) as f32 / BASE_SHIFT_PERIOD as f32;
+            }
+            let writer = match &mut writer {
+                Some(writer) => writer,
+                None => writer.insert(KldBaseWriter::create(&path, n_ctx, vocab, &tokens)?),
+            };
+            // a base records the second half of its chunks but the last row
+            writer.write_chunk(&logits[n_ctx / 2 * vocab..(n_ctx - 1) * vocab])?;
+        }
+        if let Some(writer) = writer {
+            writer.finish()?;
+        }
+        bases.push(path);
+    }
+    Ok(bases)
+}
+
+fn scores_apart(resident: &KldRun, streamed: &KldRun) -> f64 {
+    if resident.scores.len() != streamed.scores.len() {
+        return f64::INFINITY;
+    }
+    let chunks = |run: &KldRun| {
+        let scores = run.scores.iter();
+        scores
+            .flat_map(|score| {
+                let summary = [score.kld, score.ppl.ln(), score.base_ppl.ln()];
+                score
+                    .chunk_klds
+                    .iter()
+                    .copied()
+                    .chain(summary)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (chunks(resident), chunks(streamed));
+    if a.len() != b.len() {
+        return f64::INFINITY;
+    }
+    let apart = a.iter().zip(&b).map(|(a, b)| (a - b).abs());
+    apart.max_by(f64::total_cmp).unwrap_or(f64::INFINITY)
+}
+
+fn hessians(dir: &Path) -> anyhow::Result<BTreeMap<String, Tensor>> {
+    let mut hessians = BTreeMap::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        for (name, tensor) in inference_tensor::safetensors::load(&path, &Device::Cpu)? {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            hessians.insert(format!("{file} {name}"), tensor);
+        }
+    }
+    Ok(hessians)
+}
+
+fn hessians_apart(resident: &Path, streamed: &Path) -> anyhow::Result<()> {
+    let (a, b) = (hessians(resident)?, hessians(streamed)?);
+    anyhow::ensure!(!a.is_empty(), "no Hessians");
+    let only = |a: &BTreeMap<String, Tensor>, b: &BTreeMap<String, Tensor>| {
+        let missing = a.keys().filter(|key| !b.contains_key(*key));
+        missing.take(3).cloned().collect::<Vec<_>>()
+    };
+    let (resident_only, streamed_only) = (only(&a, &b), only(&b, &a));
+    anyhow::ensure!(
+        resident_only.is_empty() && streamed_only.is_empty(),
+        "only resident: {resident_only:?}, only streamed: {streamed_only:?}"
+    );
+    let mut worst = (0f32, String::new());
+    for (name, a) in &a {
+        let (a, b) = (
+            a.to_dtype(inference_tensor::DType::F32)?,
+            b[name].to_dtype(inference_tensor::DType::F32)?,
+        );
+        anyhow::ensure!(
+            a.dims() == b.dims(),
+            "{name}: {:?}, {:?}",
+            a.dims(),
+            b.dims()
+        );
+        let largest = |t: &Tensor| t.abs()?.max_all()?.to_scalar::<f32>();
+        let apart = largest(&(&a - &b)?)? / largest(&a)?.max(f32::MIN_POSITIVE);
+        if apart.is_nan() || apart > worst.0 {
+            worst = (apart, name.clone());
+        }
+    }
+    anyhow::ensure!(
+        worst.0 < HESSIAN_TOLERANCE,
+        "{} off by {:.1e}",
+        worst.1,
+        worst.0
+    );
+    Ok(())
+}
+
+fn kld_tolerance(name: &str, device: Option<&str>) -> f32 {
+    #[cfg(feature = "cuda")]
+    if device == Some(CUDA) {
+        return match name.ends_with(FP8) {
+            true => FP8_ON_CUDA_TOLERANCE,
+            false => tolerance(CUDA_TOLERANCES, name, KLD_TOLERANCE),
+        };
+    }
+    let _ = (name, device);
+    KLD_TOLERANCE
+}
+
+async fn compare(
+    model: &TinyModel,
+    device: Option<&'static str>,
+) -> Result<(), Vec<(&'static str, anyhow::Error)>> {
+    let failed = |at| move |e: anyhow::Error| vec![(at, e)];
+    let checkpoint = (model.build)().map_err(failed("build"))?;
+    let out = tempfile::tempdir().map_err(|e| failed("build")(e.into()))?;
+    let resident = async {
+        let reference = device.filter(|on| !(on.starts_with("cuda") && model.name.ends_with(FP8)));
+        let resident = on(builder(checkpoint.path()), reference).build().await?;
+        let bases = write_bases(&resident, out.path()).await?;
+        let run = score_bases(&resident, String::new(), &bases, ScoringPath::Prompt).await?;
+        anyhow::Ok((bases, run))
+    };
+    let (bases, resident) = resident.await.map_err(failed("resident"))?;
+    let streamed = async {
+        let scores = out.path().join(SCORES);
+        let config = MeasureConfig::Score(KldScoreConfig {
+            bases,
+            candidates: Vec::new(),
+            scores_out: Some(scores.clone()),
+        });
+        on(builder(checkpoint.path()), device)
+            .with_measurement(config)
+            .build()
+            .await?;
+        let runs: Vec<KldRun> = serde_json::from_str(&std::fs::read_to_string(scores)?)?;
+        let apart = scores_apart(&resident, &runs[0]);
+        let tolerance = kld_tolerance(&model.name, device);
+        anyhow::ensure!(apart < f64::from(tolerance), "off by {apart:.1e}");
+        Ok(())
+    };
+    streamed.await.map_err(failed("kld"))?;
+    let collected = async {
+        let text = out.path().join("calibration.txt");
+        std::fs::write(&text, CALIBRATION_TEXT.repeat(CALIBRATION_REPEATS))?;
+        let dirs = ["resident", "streamed"].map(|name| out.path().join(name));
+        for (dir, resident) in dirs.iter().zip([true, false]) {
+            let config = MeasureConfig::Hessians(HessiansConfig {
+                chunk_size: CALIBRATION_CHUNK,
+                resident,
+                ..HessiansConfig::new(text.clone(), dir.clone())
+            });
+            on(builder(checkpoint.path()), device)
+                .with_measurement(config)
+                .build()
+                .await?;
+        }
+        hessians_apart(&dirs[0], &dirs[1])
+    };
+    collected.await.map_err(failed("hessians"))
+}
+
+async fn faults_on(model: TinyModel, device: Option<&'static str>) -> Vec<Fault> {
+    let Err(faults) = compare(&model, device).await else {
+        return Vec::new();
+    };
+    let faults = faults.into_iter();
+    faults
+        .map(|(at, e)| (format!("{} {at}", model.name), format!("{e:#}")))
+        .collect()
+}
+
+async fn faults(model: TinyModel) -> Vec<Fault> {
+    faults_on(model, None).await
+}
+
+#[cfg(feature = "cuda")]
+async fn cuda_faults(model: TinyModel) -> Vec<Fault> {
+    faults_on(model, Some(CUDA)).await
+}
+
+#[cfg(feature = "vulkan")]
+async fn vulkan_faults(model: TinyModel) -> Vec<Fault> {
+    faults_on(model, Some(VULKAN)).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_measurement_is_the_resident_one_on_cuda() -> anyhow::Result<()> {
+    if Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    assert_no_new_faults(AT_ONCE_ON_CUDA, GAPS, cuda_faults).await
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_measurement_is_the_resident_one_on_vulkan() -> anyhow::Result<()> {
+    let Some(at_once) = vulkan_at_once() else {
+        return Ok(());
+    };
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    assert_no_new_faults(at_once, GAPS, vulkan_faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_measurement_is_the_resident_one() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    assert_no_new_faults(AT_ONCE, GAPS, faults).await
+}
+
+/// `checkpoint` as a GGUF in `dir`, and beside it an overlay for each of `replaced` at Q8_0.
+fn gguf_with_overlays(
+    checkpoint: &tempfile::TempDir,
+    dir: &Path,
+    replaced: &[&str],
+) -> anyhow::Result<Vec<PathBuf>> {
+    convert_hf_to_gguf(checkpoint.path(), &dir.join(GGUF), PRE_TOKENIZER)?;
+    let mut overlays = Vec::new();
+    for (i, tensor) in replaced.iter().enumerate() {
+        let path = dir.join(format!("overlay-{i}.gguf"));
+        requantized(checkpoint.path(), &path, tensor, true)?;
+        overlays.push(path);
+    }
+    Ok(overlays)
+}
+
+fn requantized(checkpoint: &Path, out: &Path, tensors: &str, alone: bool) -> anyhow::Result<()> {
+    let options = ConvertOptions {
+        outtype: Some(FloatType::F32),
+        tokenizer_pre: Some(PRE_TOKENIZER.to_string()),
+    };
+    let tensors = regex::Regex::new(tensors)?;
+    let plan = RequantizePlan {
+        only: alone.then(|| tensors.clone()),
+        rules: vec![(tensors, GgufType::Q8_0)],
+        ..float_plan()
+    };
+    let source = HfGgufSource::open(checkpoint, &options)?;
+    requantize_source(&source, out, &plan, |_, _, _| {})?;
+    Ok(())
+}
+
+fn gguf_builder(dir: &Path, checkpoint: &Path) -> GgufModelBuilder {
+    GgufModelBuilder::new(dir.to_string_lossy(), vec![GGUF])
+        .with_tok_model_id(checkpoint.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_load_recipes(false)
+        .with_force_cpu()
+}
+
+async fn scored(
+    spec: &EngineSpec,
+    bases: &[PathBuf],
+    candidates: &[PathBuf],
+    placement: Placement,
+    dir: &Path,
+) -> anyhow::Result<Vec<KldRun>> {
+    let scores = dir.join(SCORES);
+    let config = MeasureConfig::Score(KldScoreConfig {
+        bases: bases.to_vec(),
+        candidates: candidates.to_vec(),
+        scores_out: Some(scores.clone()),
+    });
+    measure(spec.clone(), config, placement, ScoringPath::Prompt).await?;
+    let runs = serde_json::from_str(&std::fs::read_to_string(&scores)?)?;
+    std::fs::remove_file(scores)?;
+    Ok(runs)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn candidates_score_against_every_base_as_they_do_loaded_whole() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    candidates_score_alike(&crate::hf_convert_tiny::deepseek2()?, &REPLACED).await?;
+    // its embedding is its head
+    candidates_score_alike(&crate::hf_convert_tiny::gemma2()?, &REPLACED[1..2]).await
+}
+
+async fn candidates_score_alike(
+    checkpoint: &tempfile::TempDir,
+    replaced: &[&str],
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let overlays = gguf_with_overlays(checkpoint, dir.path(), replaced)?;
+    let builder = || gguf_builder(dir.path(), checkpoint.path());
+    let bases = write_bases(&builder().build().await?, dir.path()).await?;
+    let (spec, _) = builder().into_spec();
+    let mut both = Vec::new();
+    for placement in [Placement::Streamed, Placement::Resident] {
+        both.push(scored(&spec, &bases, &overlays, placement, dir.path()).await?);
+    }
+    let (streamed, resident) = (&both[0], &both[1]);
+    assert_eq!(streamed.len(), 1 + overlays.len());
+    assert_eq!(resident.len(), streamed.len());
+    for (i, (streamed, resident)) in streamed.iter().zip(resident).enumerate() {
+        assert_eq!(streamed.name, resident.name);
+        assert_eq!(streamed.scores.len(), BASES.len());
+        let apart = scores_apart(resident, streamed);
+        let moved = scores_apart(&both[1][0], resident);
+        // Q8_0's own error is above what the two paths may differ by
+        assert!(
+            apart < moved.max(f64::EPSILON) / 10.0 || i == 0,
+            "{i}: {apart:.1e} of {moved:.1e}"
+        );
+        assert!(apart < f64::from(KLD_TOLERANCE), "{i}: {apart:.1e}");
+    }
+    Ok(())
+}
+
+async fn collected(
+    spec: &EngineSpec,
+    config: HessiansConfig,
+    placement: Placement,
+) -> anyhow::Result<BTreeMap<String, Tensor>> {
+    let out = config.output.clone();
+    let config = MeasureConfig::Hessians(config);
+    measure(spec.clone(), config, placement, ScoringPath::Prompt).await?;
+    hessians(&out)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hessians_are_collected_per_expert_and_beside_a_twin() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let dir = tempfile::tempdir()?;
+    let checkpoint = crate::hf_convert_tiny::deepseek2()?;
+    gguf_with_overlays(&checkpoint, dir.path(), &[])?;
+    let twin = dir.path().join("twin.gguf");
+    requantized(checkpoint.path(), &twin, TWIN, false)?;
+    let text = dir.path().join("calibration.txt");
+    std::fs::write(&text, CALIBRATION_TEXT.repeat(CALIBRATION_REPEATS))?;
+    let (spec, _) = gguf_builder(dir.path(), checkpoint.path()).into_spec();
+    let config = |name: &str| HessiansConfig {
+        chunk_size: CALIBRATION_CHUNK,
+        ..HessiansConfig::new(text.clone(), dir.path().join(name))
+    };
+    let gate =
+        |expert: usize| format!("model.layers.1.mlp.experts.{expert}.gate_proj.safetensors hin");
+    let shared = collected(&spec, config("shared"), Placement::Streamed).await?;
+    assert!(!shared.contains_key(&gate(0)), "{:?}", shared.keys());
+    for (name, placement) in [
+        ("each", Placement::Streamed),
+        ("each-whole", Placement::Resident),
+    ] {
+        let config = HessiansConfig {
+            per_expert: true,
+            ..config(name)
+        };
+        let each = collected(&spec, config, placement).await?;
+        assert!(
+            each.contains_key(&gate(0)) && each.contains_key(&gate(1)),
+            "{:?}",
+            each.keys()
+        );
+    }
+    hessians_apart(&dir.path().join("each-whole"), &dir.path().join("each"))?;
+
+    let twin = |name: &str, twin_free_routes: bool| HessiansConfig {
+        twin: Some(twin.clone()),
+        twin_free_routes,
+        ..config(name)
+    };
+    let paired = collected(&spec, twin("twin", false), Placement::Streamed).await?;
+    assert!(
+        paired.contains_key(&format!("{DENSE_INPUT} dxx")),
+        "{:?}",
+        paired.keys()
+    );
+    collected(&spec, twin("free", true), Placement::Streamed).await?;
+    let refused = collected(&spec, twin("whole", false), Placement::Resident).await;
+    assert!(refused.is_err_and(|e| format!("{e:#}").contains("twin")));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_does_not_stream_is_measured_whole() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let looped = tiny_models()?
+        .into_iter()
+        .find(|model| model.name == LOOPED);
+    let checkpoint = (looped.expect("a tiny model loops").build)()?;
+    let dir = tempfile::tempdir()?;
+    let builder = || builder(checkpoint.path()).with_force_cpu();
+    let bases = write_bases(&builder().build().await?, dir.path()).await?;
+    let (spec, _) = builder().into_spec();
+    let runs = scored(&spec, &bases, &[], Placement::Streamed, dir.path()).await?;
+    assert_eq!(runs[0].scores.len(), BASES.len());
+    assert!(runs[0].scores.iter().all(|score| score.kld > 0.0));
+    Ok(())
+}

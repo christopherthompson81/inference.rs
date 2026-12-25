@@ -7,9 +7,9 @@ use inference_core::{
     EmbeddingLoaderBuilder, EmbeddingSpecificConfig, Exl3WriteConfig, GGMLLoaderBuilder,
     GGMLSpecificConfig, GGUF_MULTI_FILE_DELIMITER, GGUFLoaderBuilder, GGUFSpecificConfig,
     HfConfigOverrides, IsqOrganization, LanguageIdLoader, LoadOverrides, Loader, LoaderSource,
-    ModelDType, ModelLoaderConfig, MtpConfig, MultimodalLoaderBuilder, MultimodalSpecificConfig,
-    NormalLoaderBuilder, NormalSpecificConfig, SpeechLoader, Topology, TranscriptionLoader,
-    UQFF_MULTI_FILE_DELIMITER, UqffWriteConfig, VoiceActivityLoader,
+    MeasureConfig, ModelDType, ModelLoaderConfig, MtpConfig, MultimodalLoaderBuilder,
+    MultimodalSpecificConfig, NormalLoaderBuilder, NormalSpecificConfig, SpeechLoader, Topology,
+    TranscriptionLoader, UQFF_MULTI_FILE_DELIMITER, UqffWriteConfig, VoiceActivityLoader,
 };
 
 const UNRESOLVED_SOURCE: &str = "the spec's `quant`, empty GGUF filename or projector choice has to be resolved before loading; \
@@ -105,7 +105,34 @@ impl LoaderBuilder {
     }
 }
 
+impl ModelSelected {
+    /// What the load measures in place of serving, for a source that can.
+    pub fn measure_mut(&mut self) -> Option<&mut Option<MeasureConfig>> {
+        match self {
+            Self::Plain { measure, .. }
+            | Self::Run { measure, .. }
+            | Self::GGUF { measure, .. } => Some(measure),
+            _ => None,
+        }
+    }
+}
+
 impl LoaderSource for ModelSelected {
+    fn streams_layers(&self) -> bool {
+        let (measure, exl3_out) = match self {
+            Self::Plain {
+                measure, exl3_out, ..
+            }
+            | Self::Run {
+                measure, exl3_out, ..
+            } => (measure, exl3_out.as_ref()),
+            Self::GGUF { measure, .. } => (measure, None),
+            _ => return false,
+        };
+        measure.as_ref().is_some_and(MeasureConfig::streams)
+            || exl3_out.is_some_and(|config| !config.resident)
+    }
+
     fn build_loader(
         &self,
         config: &ModelLoaderConfig,
@@ -185,7 +212,7 @@ struct SafetensorsOptions {
     from_uqff: Option<Vec<PathBuf>>,
     imatrix: Option<PathBuf>,
     calibration_file: Option<PathBuf>,
-    hessians_out: Option<PathBuf>,
+    measure: Option<MeasureConfig>,
     exl3_out: Option<Exl3WriteConfig>,
     hf_cache_path: Option<PathBuf>,
     matformer_config_path: Option<PathBuf>,
@@ -213,7 +240,7 @@ impl SafetensorsOptions {
             from_uqff: self.from_uqff.clone(),
             imatrix: self.imatrix.clone(),
             calibration_file: self.calibration_file.clone(),
-            hessians_out: self.hessians_out.clone(),
+            measure: self.measure.clone(),
             exl3_out: self.exl3_out.clone(),
             hf_cache_path: self.hf_cache_path.clone(),
             hf_config_overrides: self.hf_config_overrides.clone(),
@@ -235,6 +262,7 @@ impl SafetensorsOptions {
             hf_config_overrides: self.hf_config_overrides.clone(),
             imatrix: self.imatrix.clone(),
             calibration_file: self.calibration_file.clone(),
+            measure: self.measure.clone(),
             hf_cache_path: self.hf_cache_path.clone(),
             matformer_config_path: self.matformer_config_path.clone(),
             matformer_slice_name: self.matformer_slice_name.clone(),
@@ -348,7 +376,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
             from_uqff,
             imatrix,
             calibration_file,
-            hessians_out,
+            measure,
             exl3_out,
             max_seq_len: _,
             max_batch_size: _,
@@ -363,7 +391,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                 from_uqff: uqff_paths(from_uqff),
                 imatrix,
                 calibration_file,
-                hessians_out,
+                measure,
                 exl3_out,
                 hf_cache_path,
                 matformer_config_path,
@@ -393,7 +421,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
             from_uqff,
             imatrix,
             calibration_file,
-            hessians_out,
+            measure,
             exl3_out,
             max_edge,
             max_seq_len: _,
@@ -411,7 +439,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                 from_uqff: uqff_paths(from_uqff),
                 imatrix,
                 calibration_file,
-                hessians_out,
+                measure,
                 exl3_out,
                 hf_cache_path: hf_cache_path.clone(),
                 matformer_config_path,
@@ -602,7 +630,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
             write_uqff,
             imatrix,
             calibration_file,
-            hessians_out,
+            measure,
             max_edge,
             hf_cache_path,
             matformer_config_path,
@@ -623,7 +651,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                     write_uqff,
                     imatrix,
                     calibration_file,
-                    hessians_out,
+                    measure,
                     max_edge,
                     max_model_len: args.max_model_len,
                     residual_activations: args.residual_activations,

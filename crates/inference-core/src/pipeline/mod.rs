@@ -79,14 +79,18 @@ use image::DynamicImage;
 pub use inference_nn::loaders::{Modalities, MultimodalPromptPrefixer, SupportedModality};
 use inference_protocol::chat_template::ChatTemplate;
 pub use inputs_processor::InputProcessorOutput;
-pub use isq::Exl3WriteConfig;
 pub(crate) use isq::IsqModelLoader;
 #[cfg(feature = "utoipa")]
 pub use isq::UqffWriteSpec;
 pub use isq::{
+    DEFAULT_CALIBRATION_CHUNK, Exl3WriteConfig, HessiansConfig, KldScoreConfig, LayersNotStreamed,
+    MeasureConfig,
+};
+pub use isq::{
     IsqOrganization, UQFF_MULTI_FILE_DELIMITER, UqffWriteConfig, expand_isq_value,
     expand_uqff_shards, parse_uqff_shard, resolve_uqff_report_output, resolve_uqff_shorthand,
 };
+pub use isq_flow::{MODEL_RUN, report_kld_runs};
 use llguidance::toktrie::TokEnv;
 #[cfg(feature = "models-gemma")]
 pub use loaders::GemmaLoader;
