@@ -4,8 +4,8 @@
 pub use crate::model::BlockDenoisingProgressEmitter;
 use {
     crate::{
-        Response, model::BlockDenoisingProgressSink, response::BlockDenoisingProgress,
-        sequence::Sequence,
+        NormalRequest, Response, model::BlockDenoisingProgressSink, request::Constraint,
+        response::BlockDenoisingProgress, sequence::Sequence,
     },
     std::sync::Arc,
     tokenizers::Tokenizer,
@@ -82,4 +82,98 @@ pub(crate) fn block_denoising_progress_emitters<S: std::ops::Deref<Target = Sequ
         })
         .collect::<Vec<_>>();
     (!emitters.is_empty()).then_some(emitters)
+}
+
+/// What `request` asks of the choice of tokens, which a model that denoises by its checkpoint's schedule does not apply.
+pub(crate) fn options_left_to_schedule(request: &NormalRequest) -> Vec<&'static str> {
+    let params = &request.sampling_params;
+    let penalizes = |penalty: Option<f32>, none: f32| penalty.is_some_and(|value| value != none);
+    [
+        (params.temperature.is_some(), "temperature"),
+        (params.top_k.is_some(), "top_k"),
+        (params.top_p.is_some_and(|p| p < 1.0), "top_p"),
+        (params.min_p.is_some_and(|p| p > 0.0), "min_p"),
+        (request.seed.is_some(), "seed"),
+        (
+            penalizes(params.frequency_penalty, 0.0),
+            "frequency_penalty",
+        ),
+        (penalizes(params.presence_penalty, 0.0), "presence_penalty"),
+        (
+            penalizes(params.repetition_penalty, 1.0),
+            "repetition_penalty",
+        ),
+        (params.dry_params.is_some(), "DRY"),
+        (
+            params.no_repeat_ngram_size.is_some(),
+            "no_repeat_ngram_size",
+        ),
+        (
+            params
+                .logits_bias
+                .as_ref()
+                .is_some_and(|bias| !bias.is_empty()),
+            "logit_bias",
+        ),
+        (
+            request
+                .logits_processors
+                .as_ref()
+                .is_some_and(|processors| !processors.is_empty()),
+            "logits processors",
+        ),
+        (params.thinking_budget.is_some(), "a thinking budget"),
+        (
+            !matches!(request.constraint, Constraint::None),
+            "a grammar or response format",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(asked, name)| asked.then_some(name))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::options_left_to_schedule;
+    use crate::{NormalRequest, RequestMessage, SamplingParams, request::Constraint};
+
+    fn request(sampling: SamplingParams) -> NormalRequest {
+        let (response, _) = tokio::sync::mpsc::channel(1);
+        let prompt = RequestMessage::CompletionTokens(vec![1]);
+        NormalRequest::new_simple(prompt, sampling, response, 0, None, None)
+    }
+
+    #[test]
+    fn only_options_that_would_change_the_choice_of_tokens_are_named() {
+        let neutral = SamplingParams {
+            top_p: Some(1.0),
+            min_p: Some(0.0),
+            frequency_penalty: Some(0.0),
+            presence_penalty: Some(0.0),
+            repetition_penalty: Some(1.0),
+            max_len: Some(8),
+            ..SamplingParams::neutral()
+        };
+        assert!(options_left_to_schedule(&request(neutral)).is_empty());
+
+        let mut asked = request(SamplingParams {
+            temperature: Some(0.0),
+            top_p: Some(0.9),
+            presence_penalty: Some(0.5),
+            ..SamplingParams::neutral()
+        });
+        asked.seed = Some(7);
+        asked.constraint = Constraint::Regex("a+".to_string());
+        assert_eq!(
+            options_left_to_schedule(&asked),
+            [
+                "temperature",
+                "top_p",
+                "seed",
+                "presence_penalty",
+                "a grammar or response format"
+            ]
+        );
+    }
 }

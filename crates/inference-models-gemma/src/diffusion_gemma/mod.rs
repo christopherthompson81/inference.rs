@@ -457,6 +457,11 @@ impl crate::model::BlockDiffusionMixin for DiffusionGemmaModel {
         true
     }
 
+    // as the published `generate`, which takes a schedule and refuses sampling arguments
+    fn denoises_by_schedule(&self) -> bool {
+        true
+    }
+
     fn configure_block_diffusion(&self, generation_config_json: &str) {
         self.set_diffusion_params(generation::DiffusionParams::from_generation_config(
             generation_config_json,

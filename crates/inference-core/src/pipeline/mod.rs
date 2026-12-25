@@ -1028,6 +1028,10 @@ pub trait MetadataMixin {
     fn generation_defaults(&self) -> Option<crate::ModelGenerationDefaults> {
         None
     }
+    /// See [`crate::model::BlockDiffusionMixin::denoises_by_schedule`].
+    fn denoises_by_schedule(&self) -> bool {
+        false
+    }
     fn device_mapper(&self) -> Option<&dyn DeviceMapper>;
     fn execution_devices(&self) -> Vec<Device> {
         let primary = self.device();
