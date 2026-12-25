@@ -27,13 +27,8 @@ const KEPT_PREFIXES: usize = 16;
 const AT_ONCE: usize = 4;
 // recurrent state alone, which only paged attention keeps, in prompts longer than these
 const KEEPS_NOTHING: [&str; 4] = ["rwkv7", "rwkv6", "arwkv", "qrwkv6"];
-// known faults without paged attention: Flash-Next looks for its token window in a prompt cut to the tail, and CUDA's
-// attention gives a tail's values, narrower than the queries here, the queries' shape
-const FAILS: &[&str] = if cfg!(feature = "cuda") {
-    &["flash_next", "mimo_v2_flash"]
-} else {
-    &["flash_next"]
-};
+// known fault without paged attention: Flash-Next looks for its token window in a prompt cut to the tail
+const FAILS: &[&str] = &["flash_next"];
 
 struct Scored {
     // the most likely tokens' log probabilities, in order

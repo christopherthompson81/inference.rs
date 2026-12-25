@@ -1124,9 +1124,89 @@ mod tests {
             custom_masks_at_unaligned_key_lengths_match_the_cpu,
             custom_masks_on_cuda_run_fattn_and_match_the_cpu,
             head_512_maskless_on_cuda_runs_fattn_and_matches_the_cpu,
+            queries_behind_a_cache_with_narrower_values_match_the_cpu,
             sinks_prefill_on_cuda_matches_the_cpu
         ]
     );
+
+    // MiMo V2's widths. One prompt's tail behind its cache, and two requests' chunks over packed keys, as the paged
+    // layer gathers them for requests that share a step
+    #[cfg(feature = "cuda")]
+    fn queries_behind_a_cache_with_narrower_values_match_the_cpu() -> CandleResult<()> {
+        crate::skip_without_cuda!();
+        let dev = Device::new_cuda(0)?;
+        let (h, kv_h, d, v_d) = (16, 2, 192, 128);
+        let rand = |heads, len, d| {
+            Tensor::randn(0f32, 1., (1, heads, len, d), &Device::Cpu)?
+                .to_dtype(DType::BF16)?
+                .to_dtype(DType::F32)
+        };
+        let sdpa_params = SdpaParams {
+            n_kv_groups: h / kv_h,
+            softcap: None,
+            softmax_scale: 1. / (d as f32).sqrt(),
+            sliding_window: None,
+            sinks: None,
+            chunk: None,
+        };
+        let with_start = |lens: &[usize]| -> Vec<u32> {
+            std::iter::once(0)
+                .chain(lens.iter().map(|&len| len as u32))
+                .collect()
+        };
+        for (tail, key_lens) in [(20, vec![95]), (4, vec![95, 60])] {
+            let (mut queries, mut keys, mut values, mut expected) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for &len in &key_lens {
+                let (q, k, v) = (
+                    rand(h, tail, d)?,
+                    rand(kv_h, len, d)?,
+                    rand(kv_h, len, v_d)?,
+                );
+                let mask = eager_attention_mask(tail, len, true, None, DType::F32, &Device::Cpu)?;
+                let mask = AttentionMask::Custom(mask.unwrap());
+                expected.push(Sdpa.run_attention(&q, &k, &v, &mask, None, &sdpa_params)?);
+                queries.push(q);
+                keys.push(k);
+                values.push(v);
+            }
+            let on_gpu = |rows: &[Tensor], dim| {
+                Tensor::cat(rows, dim)?
+                    .to_device(&dev)?
+                    .to_dtype(DType::BF16)
+            };
+            let flash_params = flash_params::make_flash_params(
+                &dev,
+                None,
+                &with_start(&vec![tail; key_lens.len()]),
+                &with_start(&key_lens),
+                None,
+                true,
+                false,
+            )
+            .map_err(inference_tensor::Error::wrap)?;
+            let out = Sdpa.run_attention(
+                &on_gpu(&queries, 0)?,
+                &on_gpu(&keys, 2)?,
+                &on_gpu(&values, 2)?,
+                &AttentionMask::CausalFlash,
+                Some(&flash_params),
+                &sdpa_params,
+            )?;
+            assert_eq!(out.dims(), [key_lens.len(), h, tail, v_d]);
+            let expected = Tensor::cat(&expected, 0)?;
+            let diff = (out.to_dtype(DType::F32)?.to_device(&Device::Cpu)? - expected)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar::<f32>()?;
+            assert!(
+                diff < SINKS_BF16_TOLERANCE,
+                "keys {key_lens:?}: max abs diff {diff}"
+            );
+        }
+        Ok(())
+    }
 
     // gpt-oss's prompt shape: GQA at head dim 64, a sink per head, every other layer windowed
     #[cfg(feature = "cuda")]
