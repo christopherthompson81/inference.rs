@@ -494,7 +494,7 @@ async fn chunked_chats_as_published(fixture: &Path) -> anyhow::Result<()> {
         let tol = if cuda { CUDA_TOL } else { CPU_TOL };
         // longest first, or the prefix cache would serve what the chunks should read
         let model = load_chunked(
-            &fixture,
+            fixture,
             checkpoint.path(),
             false,
             cuda,
