@@ -463,7 +463,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 
 ## `EmbeddingInput`
 
-One of: `Union[str, list[str], list[int], list[list[int]]]`.
+One of: `Union[str, list[str], list[int], list[list[int]], list[Union[str, list[dict[str, MessageInnerContent]]]]]`.
 
 
 ## `EmbeddingRequest`

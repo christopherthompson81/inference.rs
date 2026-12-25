@@ -1,25 +1,29 @@
 //! OpenAI embeddings as an engine operation.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Error as AnyhowError, Result, anyhow};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures::future::{BoxFuture, join_all};
 use inference_core::{
-    InferenceRs, NormalRequest, Request, RequestMessage, Response, SamplingParams,
+    EmbeddingPart, InferenceRs, NormalRequest, Request, RequestMessage, Response, SamplingParams,
 };
 use tokio::sync::mpsc::Receiver;
 
 use crate::{
     api_error::{ApiError, ApiErrorKind, ModelErrorMessage},
+    content_parts::ContentPart,
     dispatch::{
         base_process_non_streaming_response, create_response_channel, response_model_id,
         send_request_with_model,
     },
+    media_source::MediaAttachments,
     openai::{
-        EmbeddingData, EmbeddingEncodingFormat, EmbeddingInput, EmbeddingRequest,
-        EmbeddingResponse, EmbeddingUsage, EmbeddingVector,
+        EmbeddingData, EmbeddingEncodingFormat, EmbeddingInput, EmbeddingItem, EmbeddingRequest,
+        EmbeddingResponse, EmbeddingUsage, EmbeddingVector, MessageInnerContent,
     },
     types::SharedInferenceRsState,
-    util::validate_model_name,
+    util::{parse_audio_url, parse_image_url, validate_model_name},
 };
 
 pub(crate) struct EmbeddingWithUsage {
@@ -38,13 +42,15 @@ pub enum EmbeddingError {
 pub(crate) fn embed(
     state: SharedInferenceRsState,
     oairequest: EmbeddingRequest,
+    media: MediaAttachments,
 ) -> BoxFuture<'static, Result<EmbeddingResponse, EmbeddingError>> {
-    Box::pin(embed_inner(state, oairequest))
+    Box::pin(embed_inner(state, oairequest, media))
 }
 
 async fn embed_inner(
     state: SharedInferenceRsState,
     oairequest: EmbeddingRequest,
+    media: MediaAttachments,
 ) -> Result<EmbeddingResponse, EmbeddingError> {
     let repr =
         serde_json::to_string(&oairequest).expect("Serialization of embedding request failed.");
@@ -63,18 +69,14 @@ async fn embed_inner(
         )));
     }
 
-    let inputs = match normalize_inputs(oairequest.input) {
-        Ok(inputs) => inputs,
-        Err(e) => return validation_error(e),
+    let truncate = oairequest.truncate_sequence.unwrap_or(false);
+    let messages = match messages(oairequest.input, oairequest.task, &media).await {
+        Ok(messages) => messages,
+        Err(e) => return validation_error(invalid_input(format!("{e:#}"))),
     };
 
-    if inputs.is_empty() {
-        return validation_error(AnyhowError::new(ApiError::new(
-            ApiErrorKind::InvalidRequest,
-            "input must contain at least one entry.",
-            Some("invalid_input"),
-            Some("input"),
-        )));
+    if messages.is_empty() {
+        return validation_error(invalid_input("input must contain at least one entry."));
     }
 
     let model_override = if oairequest.model == "default" {
@@ -86,102 +88,33 @@ async fn embed_inner(
     let encoding = oairequest.encoding_format.unwrap_or_default();
     let return_base64 = matches!(encoding, EmbeddingEncodingFormat::Base64);
 
-    let mut data = Vec::with_capacity(inputs.len());
+    let mut data = Vec::with_capacity(messages.len());
     let mut total_prompt_tokens: usize = 0;
     let mut total_tokens: usize = 0;
 
-    match inputs {
-        Inputs::Prompt(prompts) => {
-            let futures = prompts.into_iter().map(|prompt| {
-                let state = state.clone();
-                let model_override = model_override.clone();
-                let task = oairequest.task.clone();
-                async move {
-                    fetch(
-                        state,
-                        RequestMessage::Embedding { prompt, task },
-                        model_override.as_deref(),
-                        oairequest.truncate_sequence.unwrap_or(false),
-                    )
-                    .await
-                }
-            });
-
-            let results = join_all(futures).await;
-            for (index, result) in results.into_iter().enumerate() {
-                match result {
-                    Ok(EmbeddingWithUsage {
-                        embedding,
-                        prompt_tokens,
-                        total_tokens: item_total_tokens,
-                    }) => {
-                        let embedding = if return_base64 {
-                            EmbeddingVector::Base64(encode_embedding_base64(&embedding))
-                        } else {
-                            EmbeddingVector::Float(embedding)
-                        };
-                        data.push(EmbeddingData {
-                            object: "embedding",
-                            embedding,
-                            index,
-                        });
-                        total_prompt_tokens = total_prompt_tokens.saturating_add(prompt_tokens);
-                        total_tokens = total_tokens.saturating_add(item_total_tokens);
-                    }
-                    Err(e) => {
-                        InferenceRs::maybe_log_error(state.clone(), e.as_ref());
-                        return internal_error(e);
-                    }
-                }
+    let model = model_override.as_deref();
+    let futures = messages
+        .into_iter()
+        .map(|message| fetch(state.clone(), message, model, truncate));
+    for (index, result) in join_all(futures).await.into_iter().enumerate() {
+        let item = match result {
+            Ok(item) => item,
+            Err(e) => {
+                InferenceRs::maybe_log_error(state.clone(), e.as_ref());
+                return internal_error(e);
             }
-        }
-        Inputs::Tokens(batches) => {
-            let futures = batches.into_iter().map(|tokens| {
-                let state = state.clone();
-                let model_override = model_override.clone();
-                let task = oairequest.task.clone();
-                async move {
-                    fetch(
-                        state,
-                        RequestMessage::EmbeddingTokens {
-                            prompt: tokens,
-                            task,
-                        },
-                        model_override.as_deref(),
-                        oairequest.truncate_sequence.unwrap_or(false),
-                    )
-                    .await
-                }
-            });
-
-            let results = join_all(futures).await;
-            for (index, result) in results.into_iter().enumerate() {
-                match result {
-                    Ok(EmbeddingWithUsage {
-                        embedding,
-                        prompt_tokens,
-                        total_tokens: item_total_tokens,
-                    }) => {
-                        let embedding = if return_base64 {
-                            EmbeddingVector::Base64(encode_embedding_base64(&embedding))
-                        } else {
-                            EmbeddingVector::Float(embedding)
-                        };
-                        data.push(EmbeddingData {
-                            object: "embedding",
-                            embedding,
-                            index,
-                        });
-                        total_prompt_tokens = total_prompt_tokens.saturating_add(prompt_tokens);
-                        total_tokens = total_tokens.saturating_add(item_total_tokens);
-                    }
-                    Err(e) => {
-                        InferenceRs::maybe_log_error(state.clone(), e.as_ref());
-                        return internal_error(e);
-                    }
-                }
-            }
-        }
+        };
+        data.push(EmbeddingData {
+            object: "embedding",
+            embedding: if return_base64 {
+                EmbeddingVector::Base64(encode_embedding_base64(&item.embedding))
+            } else {
+                EmbeddingVector::Float(item.embedding)
+            },
+            index,
+        });
+        total_prompt_tokens = total_prompt_tokens.saturating_add(item.prompt_tokens);
+        total_tokens = total_tokens.saturating_add(item.total_tokens);
     }
 
     let usage = EmbeddingUsage {
@@ -202,33 +135,84 @@ async fn embed_inner(
     Ok(response)
 }
 
-enum Inputs {
-    Prompt(Vec<String>),
-    Tokens(Vec<Vec<u32>>),
+fn invalid_input(message: impl Into<String>) -> ApiError {
+    ApiError::new(
+        ApiErrorKind::InvalidRequest,
+        message,
+        Some("invalid_input"),
+        Some("input"),
+    )
 }
 
-impl Inputs {
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Prompt(x) => x.is_empty(),
-            Self::Tokens(x) => x.is_empty(),
-        }
+/// Each item's request, its media loaded one at a time as a chat request's are.
+async fn messages(
+    input: EmbeddingInput,
+    task: Option<String>,
+    media: &MediaAttachments,
+) -> Result<Vec<RequestMessage>> {
+    let text = |prompt| RequestMessage::Embedding {
+        prompt,
+        task: task.clone(),
+    };
+    let tokens = |prompt| RequestMessage::EmbeddingTokens {
+        prompt,
+        task: task.clone(),
+    };
+    let items = match input {
+        EmbeddingInput::Single(prompt) => return Ok(vec![text(prompt)]),
+        EmbeddingInput::Multiple(prompts) => return Ok(prompts.into_iter().map(text).collect()),
+        EmbeddingInput::Tokens(prompt) => return Ok(vec![tokens(prompt)]),
+        EmbeddingInput::TokensBatch(batch) => return Ok(batch.into_iter().map(tokens).collect()),
+        EmbeddingInput::Items(items) => items,
+    };
+    let mut messages = Vec::with_capacity(items.len());
+    for (index, item) in items.into_iter().enumerate() {
+        messages.push(match item {
+            EmbeddingItem::Text(prompt) => text(prompt),
+            EmbeddingItem::Parts(parts) => {
+                let parts = load_parts(&parts, media).await;
+                let parts = parts.with_context(|| format!("input item {index}"))?;
+                parts_message(parts, task.clone())
+            }
+        });
     }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Prompt(x) => x.len(),
-            Self::Tokens(x) => x.len(),
-        }
-    }
+    Ok(messages)
 }
 
-fn normalize_inputs(input: EmbeddingInput) -> Result<Inputs> {
-    match input {
-        EmbeddingInput::Single(s) => Ok(Inputs::Prompt(vec![s])),
-        EmbeddingInput::Multiple(items) => Ok(Inputs::Prompt(items)),
-        EmbeddingInput::Tokens(t) => Ok(Inputs::Tokens(vec![t])),
-        EmbeddingInput::TokensBatch(batch) => Ok(Inputs::Tokens(batch)),
+async fn load_parts(
+    parts: &[HashMap<String, MessageInnerContent>],
+    media: &MediaAttachments,
+) -> Result<Vec<EmbeddingPart>> {
+    anyhow::ensure!(!parts.is_empty(), "the item has no parts");
+    let mut loaded = Vec::with_capacity(parts.len());
+    for part in parts {
+        loaded.push(match ContentPart::parse(part)? {
+            ContentPart::Text(text) => EmbeddingPart::Text(text),
+            ContentPart::Image(url) => {
+                let image = parse_image_url(&url, media).await;
+                EmbeddingPart::Image(image.context("Failed to parse image resource")?)
+            }
+            ContentPart::Audio(url) => {
+                let audio = parse_audio_url(&url, media).await;
+                EmbeddingPart::Audio(audio.context("Failed to parse audio resource")?)
+            }
+            ContentPart::Video(_) | ContentPart::File(_) => {
+                anyhow::bail!("embeddings take text, image and audio parts only")
+            }
+        });
+    }
+    Ok(loaded)
+}
+
+/// An item's request: texts alone are one prompt, which every embedding model reads.
+pub(crate) fn parts_message(parts: Vec<EmbeddingPart>, task: Option<String>) -> RequestMessage {
+    let texts = parts.iter().map(|part| match part {
+        EmbeddingPart::Text(text) => Some(text.as_str()),
+        _ => None,
+    });
+    match texts.collect::<Option<String>>() {
+        Some(prompt) => RequestMessage::Embedding { prompt, task },
+        None => RequestMessage::EmbeddingParts { parts, task },
     }
 }
 

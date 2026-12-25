@@ -29,7 +29,7 @@ use crate::{
 };
 
 pub mod audio;
-mod audio_processing;
+pub(crate) mod audio_processing;
 pub mod config;
 pub mod inputs_processor;
 mod mtp;
@@ -197,6 +197,16 @@ impl Gemma4AudioPath {
     }
 }
 
+pub(crate) const AUDIO_TOWER_DTYPE: DType = DType::F32;
+
+/// The vision tower's dtype beside a text model in `dtype`, which overflows in F16.
+pub(crate) fn vision_tower_dtype(dtype: DType) -> DType {
+    match dtype {
+        DType::F16 => DType::F32,
+        dtype => dtype,
+    }
+}
+
 pub struct Gemma4Model {
     language_model: TextModel,
     vision: Option<Gemma4VisionPath>,
@@ -229,12 +239,8 @@ impl Gemma4Model {
         let vb = vb.pp("model");
         let non_text_vb = vb.clone().without_lora_registry();
 
-        let vision_dtype = if vb.dtype() == DType::F16 {
-            DType::F32
-        } else {
-            vb.dtype()
-        };
-        let audio_dtype = DType::F32;
+        let vision_dtype = vision_tower_dtype(vb.dtype());
+        let audio_dtype = AUDIO_TOWER_DTYPE;
 
         let text_hidden = cfg.text_config.hidden_size;
         let vision = if let Some(ref vision_cfg) = cfg.vision_config {

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use futures::StreamExt;
 use inference_core::{
     CalibrationAction, CalibrationStatus, ChatCompletionResponse, CompletionResponse,
-    ImageGenerationResponse, InferenceRs, MtpConfig, MtpDraftSamplingMethod, Response,
-    SandboxPolicy, SerializedSession,
+    EmbeddingPart, ImageGenerationResponse, InferenceRs, MtpConfig, MtpDraftSamplingMethod,
+    Response, SandboxPolicy, SerializedSession,
 };
 use inference_selection::quant;
 use inference_tensor::Device;
@@ -19,7 +19,7 @@ use crate::{
     api_error::{ApiError, ApiErrorKind, ModelErrorMessage},
     engine_chat::{ChatEngine, ChatStream, ChatStreamEvent, collect_chat, tokenize_chat},
     engine_completion::{CompletionStream, collect_completion, prepare_completion},
-    engine_embeddings::{EmbeddingError, embed},
+    engine_embeddings::{EmbeddingError, embed, parts_message},
     engine_logits::{PromptLogits, PromptLogitsRequest, prompt_logits},
     files::{
         self, ContainerFileListObject, ContainerFileMetadata, FileBody, FileDeleted,
@@ -2303,7 +2303,7 @@ impl Engine {
         request: EmbeddingRequest,
     ) -> Result<EmbeddingResponse, ApiError> {
         let state = self.state().clone();
-        embed(state.clone(), request)
+        embed(state, request, self.media(MediaAttachments::default()))
             .await
             .map_err(|error| match error {
                 EmbeddingError::Validation(error) => {
@@ -2313,6 +2313,16 @@ impl Engine {
                     ApiError::from_error(error.as_ref(), ApiErrorKind::Internal)
                 }
             })
+    }
+
+    /// The default model's embedding of one item whose images and audio the caller decoded.
+    pub async fn embed_parts(&self, parts: Vec<EmbeddingPart>) -> Result<Vec<f32>, ApiError> {
+        let message = parts_message(parts, None);
+        let embedded = crate::engine_embeddings::fetch(self.state().clone(), message, None, false);
+        embedded
+            .await
+            .map(|item| item.embedding)
+            .map_err(|error| ApiError::from_error(error.as_ref(), ApiErrorKind::Internal))
     }
 
     pub async fn embeddings_json(&self, request: &[u8]) -> Result<String, ApiError> {

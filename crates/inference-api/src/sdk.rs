@@ -6,7 +6,7 @@ pub use inference_core::remote_fetch::fetch_url;
 pub use inference_core::{
     AllowedToolChoice, AllowedToolsMode, AllowedToolsToolChoice, AllowedToolsToolChoiceType,
     AnyMoeConfig, AnyMoeExpertType, AudioInput, DiffusionGenerationParams, EmbeddingLoaderType,
-    File, FileContent, FileSource, Function, GGUF_MULTI_FILE_DELIMITER,
+    EmbeddingPart, File, FileContent, FileSource, Function, GGUF_MULTI_FILE_DELIMITER,
     ImageGenerationResponseFormat, LlguidanceGrammar, McpServerConfig, McpServerSource,
     ModelCategory, MultimodalLoaderType, MultimodalToolCallback, ReasoningEffort, RequestedFile,
     SandboxPolicy, SerializedSession, ShellOptions, ToolCallResponse, ToolCallType, ToolCallback,

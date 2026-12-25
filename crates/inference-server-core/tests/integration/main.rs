@@ -32,6 +32,7 @@ mod hidream_support;
 
 mod cancel;
 mod chat_route;
+mod embeddings_route;
 mod flux;
 mod image_edit_route;
 mod jobs_route;

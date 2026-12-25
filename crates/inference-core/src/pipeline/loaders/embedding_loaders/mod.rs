@@ -470,6 +470,13 @@ impl EmbeddingModelLoader for AutoEmbeddingLoader {
     fn is_gptx(&self, config: &str) -> Result<bool> {
         Self::get_loader(config)?.is_gptx(config)
     }
+    fn media_processor(
+        &self,
+        config: &str,
+    ) -> Result<Option<std::sync::Arc<dyn inference_nn::embedding::media::EmbeddingMediaProcessor>>>
+    {
+        Self::get_loader(config)?.media_processor(config)
+    }
 }
 
 impl IsqModelLoader for AutoEmbeddingLoader {

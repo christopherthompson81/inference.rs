@@ -1,6 +1,10 @@
 use super::*;
 
-use crate::embedding_gemma2::{EmbeddingGemma2Config, EmbeddingGemma2Model, MAX_TOKENS};
+use super::gemma4::towers_size_in_bytes;
+use crate::embedding_gemma2::{
+    EmbeddingGemma2Config, EmbeddingGemma2Model, EmbeddingGemma2Processor, MAX_TOKENS,
+};
+use inference_nn::embedding::media::EmbeddingMediaProcessor;
 
 /// `EmbeddingModelLoader` for Google EmbeddingGemma 2 (`EmbeddingGemma2Model`).
 pub struct EmbeddingGemma2Loader;
@@ -33,6 +37,12 @@ impl EmbeddingModelLoader for EmbeddingGemma2Loader {
             .embedding_dim)
     }
 
+    fn media_processor(&self, config: &str) -> Result<Option<Arc<dyn EmbeddingMediaProcessor>>> {
+        let cfg = EmbeddingGemma2Config::from_json(config)?;
+        let has_tower = cfg.vision_config.is_some() || cfg.audio_config.is_some();
+        Ok(has_tower.then(|| Arc::new(EmbeddingGemma2Processor::new(cfg)) as Arc<_>))
+    }
+
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(EmbeddingGemma2Config::from_json(config)?))
     }
@@ -40,14 +50,17 @@ impl EmbeddingModelLoader for EmbeddingGemma2Loader {
 
 impl IsqModelLoader for EmbeddingGemma2Loader {
     fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
-        isq_regexes(&[r"embed_tokens\.weight$", r"embedding_projection\.weight$"])
+        isq_regexes(&[
+            r"^language_model\.embed_tokens\.weight$",
+            r"^language_model\.embedding_projection\.weight$",
+        ])
     }
 
     fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
         isq_regexes(&[
-            r"layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight$",
-            r"layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$",
-            r"layers\.(\d+)\.ple_block\.(per_layer_input_gate|per_layer_projection)\.weight$",
+            r"^language_model\.layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight$",
+            r"^language_model\.layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$",
+            r"^language_model\.layers\.(\d+)\.ple_block\.(per_layer_input_gate|per_layer_projection)\.weight$",
         ])
     }
 
@@ -79,7 +92,14 @@ impl DeviceMappedModelLoader for EmbeddingGemma2Loader {
         )?;
         let per_layer = tc.num_hidden_layers * tc.hidden_size_per_layer_input;
         let proj = tc.hidden_size * (tc.embedding_dim + per_layer);
-        Ok(ends + proj / weight_pack_factor * dtype.size_in_bytes())
+        let towers = towers_size_in_bytes(
+            cfg.vision_config.as_ref(),
+            cfg.audio_config.as_ref(),
+            false,
+            tc.hidden_size,
+            dtype,
+        );
+        Ok(ends + proj / weight_pack_factor * dtype.size_in_bytes() + towers)
     }
 
     fn layer_sizes_in_bytes(

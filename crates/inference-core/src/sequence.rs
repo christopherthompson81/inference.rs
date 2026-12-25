@@ -48,6 +48,8 @@ pub struct EmbeddingParams {
     pub decision: Option<DecisionInput>,
     /// A text for late interaction, answered with a vector per token.
     pub token_vectors: Option<TokenVectors>,
+    /// The images and audio among its tokens.
+    pub media: Option<std::sync::Arc<Vec<inference_nn::embedding::media::PlacedMedia>>>,
 }
 
 /// Which of a late-interaction prompt's tokens attention reads, from the first, and whose vectors are returned.
@@ -1901,6 +1903,15 @@ impl Sequence {
     pub fn token_vectors(&self) -> Option<&TokenVectors> {
         match &self.one_shot {
             Some(OneShotParams::Embedding(params)) => params.token_vectors.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn embedding_media(
+        &self,
+    ) -> Option<&std::sync::Arc<Vec<inference_nn::embedding::media::PlacedMedia>>> {
+        match &self.one_shot {
+            Some(OneShotParams::Embedding(params)) => params.media.as_ref(),
             _ => None,
         }
     }

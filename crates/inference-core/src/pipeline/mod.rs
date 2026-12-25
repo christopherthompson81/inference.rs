@@ -1491,6 +1491,12 @@ pub trait Pipeline:
     fn embedding_tasks(&self) -> Option<Arc<inference_nn::embedding::EmbeddingTasks>> {
         None
     }
+    /// How an embedding model reads images and audio; `None` for one that reads text only.
+    fn embedding_media(
+        &self,
+    ) -> Option<Arc<dyn inference_nn::embedding::media::EmbeddingMediaProcessor>> {
+        None
+    }
     /// How a late-interaction model reads its texts; `None` for every other model.
     fn late_interaction(
         &self,

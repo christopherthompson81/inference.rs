@@ -1,19 +1,27 @@
 //! A tiny EmbeddingGemma 2 checkpoint with the published config fields, tensor names and tokenizer parts, against
-//! transformers' embeddings. scripts/embedding_gemma2_reference.py regenerates the fixture. The published towers are
-//! checked when `INFERENCE_TEST_EMBEDDING_GEMMA2` is the checkpoint with the script's `published` output as golden.json.
+//! transformers' embeddings of texts, pictures, clips and items that mix them, prepared by the published processor.
+//! scripts/embedding_gemma2_reference.py regenerates the fixture. The published weights are checked when
+//! `INFERENCE_TEST_EMBEDDING_GEMMA2` is a checkpoint into which the script's `published` wrote its golden.json,
+//! and `INFERENCE_TEST_EMBEDDING_GEMMA2_GGUF` the directory of its GGUF pair.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use inference::{EmbeddingModelBuilder, GgufModelBuilder, IsqType, Model, ModelDType};
-use inference_models_gemma::embedding_gemma2::{
-    EmbeddingGemma2Config, EmbeddingGemma2Media, EmbeddingGemma2Model,
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use inference::{
+    AudioInput, EmbeddingModelBuilder, EmbeddingPart, EmbeddingRequestBuilder, EmbeddingUrlPart,
+    EmbeddingVector, GgufModelBuilder, IsqType, Model, ModelDType, UqffEmbeddingModelBuilder,
 };
-use inference_nn::paged_attention::AttentionImplementation;
-use inference_quant::ShardedSafeTensors;
-use inference_tensor::{D, DType, Device, Tensor};
+use inference_models_gemma::loaders::EmbeddingGemma2Loader;
+use inference_nn::loaders::DeviceMappedModelLoader;
+use inference_quant::PackFactor;
+use inference_tensor::{DType, Device};
 use serde_json::{Value, json};
 
-use crate::tiny_harness::{loading_meta, max_abs_diff};
+#[path = "../support/traces.rs"]
+mod traces;
+
+use crate::tiny_harness::max_abs_diff;
+use traces::uqff_files;
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -29,8 +37,7 @@ const CHECKPOINT_FILES: [&str; 8] = [
     "tokenizer.json",
     "tokenizer_config.json",
 ];
-// what a load from a repository picks up beside the encoder
-const UNREAD_PROJECTOR: &str = "mmproj.gguf";
+const PROJECTOR: &str = "mmproj.gguf";
 const GGUF: &str = "model.gguf";
 const TOL: f32 = 2e-5;
 // flash attention takes f32 states as f16
@@ -39,43 +46,66 @@ const CUDA_TOL: f32 = 5e-3;
 const VISIBLE: f32 = 0.02;
 const Q8_MIN_COSINE: f32 = 0.99;
 const COPIES: usize = 4;
+// between the items of clips and those of images
+const SHORT_CONTEXT: usize = 100;
 const PUBLISHED_ENV: &str = "INFERENCE_TEST_EMBEDDING_GEMMA2";
+// the directory of llama.cpp's conversion
+const PUBLISHED_GGUF_ENV: &str = "INFERENCE_TEST_EMBEDDING_GEMMA2_GGUF";
+const PUBLISHED_GGUF: &str = "embeddinggemma-2-BF16.gguf";
+const PUBLISHED_PROJECTOR: &str = "mmproj-embeddinggemma-2-BF16.gguf";
 const PUBLISHED_TOL: f32 = 2e-4;
 const PUBLISHED_CUDA_TOL: f32 = 2e-3;
-const MELS: usize = 128;
+const NO_IMAGES: &str = "has no image encoder";
+
+/// A text, or the file of a picture or a clip beside the golden.
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Part {
+    Text(String),
+    Image(String),
+    Audio(String),
+}
 
 #[derive(serde::Deserialize)]
-struct TextCase {
-    text: String,
+struct Case {
+    parts: Vec<Part>,
+    tokens: usize,
     embedding: Vec<f32>,
 }
 
-#[derive(serde::Deserialize)]
-struct ImageCase {
-    /// Rows and columns
-    patches: [usize; 2],
-    ids: Vec<u32>,
-    embedding: Vec<f32>,
+impl Case {
+    /// A text-only item's text.
+    fn text(&self) -> Option<&str> {
+        match self.parts.as_slice() {
+            [Part::Text(text)] => Some(text),
+            _ => None,
+        }
+    }
+
+    fn load(&self, dir: &Path) -> anyhow::Result<Vec<EmbeddingPart>> {
+        let load = |part: &Part| {
+            anyhow::Ok(match part {
+                Part::Text(text) => EmbeddingPart::Text(text.clone()),
+                Part::Image(name) => EmbeddingPart::Image(image::open(dir.join(name))?),
+                Part::Audio(name) => {
+                    let clip = std::fs::read(dir.join(name))?;
+                    EmbeddingPart::Audio(AudioInput::from_bytes(&clip)?)
+                }
+            })
+        };
+        self.parts.iter().map(load).collect()
+    }
 }
 
-#[derive(serde::Deserialize)]
-struct AudioCase {
-    /// The last quarter of them padding
-    frames: usize,
-    ids: Vec<u32>,
-    embedding: Vec<f32>,
-}
-
-#[derive(serde::Deserialize)]
-struct Golden {
-    texts: Vec<TextCase>,
-    image: ImageCase,
-    audio: AudioCase,
-}
-
-fn golden(dir: &Path) -> anyhow::Result<Golden> {
+fn golden(dir: &Path) -> anyhow::Result<Vec<Case>> {
     let path = dir.join("golden.json");
     Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+}
+
+fn golden_texts() -> anyhow::Result<Vec<Case>> {
+    let mut cases = golden(Path::new(FIXTURE))?;
+    cases.retain(|case| case.text().is_some());
+    Ok(cases)
 }
 
 /// The fixture's checkpoint, with `edit` merged into its text config.
@@ -103,10 +133,17 @@ fn builder(dir: &Path, device: Option<&str>) -> EmbeddingModelBuilder {
     }
 }
 
-async fn load_gguf(device: Option<&str>) -> anyhow::Result<Model> {
-    let builder = GgufModelBuilder::new(FIXTURE, vec![GGUF.to_string()])
-        .with_mmproj_files(vec![UNREAD_PROJECTOR])
+async fn load_gguf(
+    dir: &Path,
+    model: &str,
+    projector: Option<&str>,
+    device: Option<&str>,
+) -> anyhow::Result<Model> {
+    let mut builder = GgufModelBuilder::new(dir.to_string_lossy(), vec![model.to_string()])
         .with_dtype(ModelDType::F32);
+    if let Some(projector) = projector {
+        builder = builder.with_mmproj_files(vec![projector]);
+    }
     let builder = match device {
         Some(device) => builder.with_device(device),
         None => builder.with_force_cpu(),
@@ -114,25 +151,31 @@ async fn load_gguf(device: Option<&str>) -> anyhow::Result<Model> {
     Ok(builder.build().await?)
 }
 
-/// The largest difference of `model` over the golden texts, alone and all at once.
-async fn text_difference(model: &Model, texts: &[TextCase]) -> anyhow::Result<f32> {
+/// The largest difference of `model` over the golden items of `dir`, each alone and then `copies` of all at once.
+async fn difference(
+    model: &Model,
+    dir: &Path,
+    cases: &[Case],
+    copies: usize,
+) -> anyhow::Result<f32> {
     let mut worst = 0f32;
-    for case in texts {
-        let ours = model.generate_embedding(&case.text).await?;
-        worst = worst.max(max_abs_diff(&ours, &case.embedding));
+    for case in cases {
+        let ours = model.embed_parts(case.load(dir)?).await?;
+        let off = max_abs_diff(&ours, &case.embedding);
+        eprintln!("  {} tokens: off by {off:.2e}", case.tokens);
+        worst = worst.max(off);
     }
-    let cases: Vec<_> = texts.iter().cycle().take(COPIES * texts.len()).collect();
-    let together = cases
-        .iter()
-        .map(|case| model.generate_embedding(&case.text));
-    for (ours, case) in futures::future::try_join_all(together)
-        .await?
-        .iter()
-        .zip(cases)
-    {
-        worst = worst.max(max_abs_diff(ours, &case.embedding));
-    }
-    Ok(worst)
+    let cases: Vec<_> = cases.iter().cycle().take(copies * cases.len()).collect();
+    let items = (cases.iter())
+        .map(|case| case.load(dir))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let together = items.into_iter().map(|parts| model.embed_parts(parts));
+    let ours = futures::future::try_join_all(together).await?;
+    let together = (ours.iter().zip(&cases))
+        .map(|(ours, case)| max_abs_diff(ours, &case.embedding))
+        .fold(0f32, f32::max);
+    eprintln!("  together: off by {together:.2e}");
+    Ok(worst.max(together))
 }
 
 fn places() -> Vec<(Option<&'static str>, f32)> {
@@ -144,16 +187,20 @@ fn places() -> Vec<(Option<&'static str>, f32)> {
 }
 
 #[tokio::test]
-async fn texts_embed_as_the_reference() -> anyhow::Result<()> {
-    let texts = golden(Path::new(FIXTURE))?.texts;
+async fn items_embed_as_the_reference() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURE);
+    let cases = golden(fixture)?;
     let dir = checkpoint(&json!({}))?;
     for (device, tolerance) in places() {
         for (format, model) in [
             ("safetensors", builder(dir.path(), device).build().await?),
-            ("GGUF", load_gguf(device).await?),
+            (
+                "GGUF",
+                load_gguf(fixture, GGUF, Some(PROJECTOR), device).await?,
+            ),
         ] {
-            let off = text_difference(&model, &texts).await?;
-            eprintln!("{format} on {device:?}: off by {off:.2e}");
+            eprintln!("{format} on {device:?}");
+            let off = difference(&model, fixture, &cases, COPIES).await?;
             anyhow::ensure!(off < tolerance, "{format} on {device:?}: off by {off}");
         }
     }
@@ -161,8 +208,78 @@ async fn texts_embed_as_the_reference() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn a_request_mixes_texts_and_items_of_parts() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURE);
+    let cases = golden(fixture)?;
+    let url = |mime: &str, name: &str| {
+        let data = BASE64_STANDARD.encode(std::fs::read(fixture.join(name))?);
+        anyhow::Ok(format!("data:{mime};base64,{data}"))
+    };
+    let mut request = EmbeddingRequestBuilder::new();
+    for case in &cases {
+        if let Some(text) = case.text() {
+            request = request.add_prompt(text);
+            continue;
+        }
+        let parts = case.parts.iter().map(|part| {
+            anyhow::Ok(match part {
+                Part::Text(text) => EmbeddingUrlPart::Text(text.clone()),
+                Part::Image(name) => EmbeddingUrlPart::Image(url("image/png", name)?),
+                Part::Audio(name) => EmbeddingUrlPart::Audio(url("audio/wav", name)?),
+            })
+        });
+        request = request.add_parts(parts.collect::<anyhow::Result<Vec<_>>>()?);
+    }
+    let model = load_gguf(fixture, GGUF, Some(PROJECTOR), None).await?;
+    let response = model.generate_embeddings(request.build()?).await?;
+    assert_eq!(response.data.len(), cases.len());
+    for (ours, case) in response.data.iter().zip(&cases) {
+        let EmbeddingVector::Float(ours) = &ours.embedding else {
+            anyhow::bail!("not floats");
+        };
+        let off = max_abs_diff(ours, &case.embedding);
+        anyhow::ensure!(off < TOL, "{} tokens: off by {off}", case.tokens);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_item_too_long_for_the_context_is_refused() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURE);
+    let dir = checkpoint(&json!({}))?;
+    let limit = json!({ "max_seq_length": SHORT_CONTEXT }).to_string();
+    std::fs::write(dir.path().join("sentence_bert_config.json"), limit)?;
+    let model = builder(dir.path(), None).build().await?;
+    for case in golden(fixture)? {
+        let embedded = model.embed_parts(case.load(fixture)?).await;
+        if case.tokens <= SHORT_CONTEXT {
+            embedded?;
+            continue;
+        }
+        let error = embedded.unwrap_err().to_string();
+        let expected = format!("{} tokens exceed the {SHORT_CONTEXT}-token", case.tokens);
+        anyhow::ensure!(error.contains(&expected), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gguf_without_its_projector_embeds_text_only() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURE);
+    let model = load_gguf(fixture, GGUF, None, None).await?;
+    let off = difference(&model, fixture, &golden_texts()?, COPIES).await?;
+    anyhow::ensure!(off < TOL, "off by {off}");
+    let cases = golden(fixture)?;
+    let picture = (cases.iter()).find(|case| matches!(case.parts[..], [Part::Image(_)]));
+    let picture = picture.expect("a picture alone").load(fixture)?;
+    let error = model.embed_parts(picture).await.unwrap_err().to_string();
+    anyhow::ensure!(error.contains(NO_IMAGES), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_wrong_config_shows_in_the_texts() -> anyhow::Result<()> {
-    let texts = golden(Path::new(FIXTURE))?.texts;
+    let texts = golden_texts()?;
     let same_rope = json!({"rope_theta": 10000.0});
     for edit in [
         json!({"sliding_window": 3}),
@@ -172,7 +289,7 @@ async fn a_wrong_config_shows_in_the_texts() -> anyhow::Result<()> {
     ] {
         let dir = checkpoint(&edit)?;
         let model = builder(dir.path(), None).build().await?;
-        let off = text_difference(&model, &texts).await?;
+        let off = difference(&model, Path::new(FIXTURE), &texts, COPIES).await?;
         eprintln!("{edit}: off by {off:.2e}");
         anyhow::ensure!(off > VISIBLE, "{edit} moves the embeddings by only {off}");
     }
@@ -181,154 +298,125 @@ async fn a_wrong_config_shows_in_the_texts() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn a_quantized_encoder_embeds_close_to_the_reference() -> anyhow::Result<()> {
-    let texts = golden(Path::new(FIXTURE))?.texts;
+    let fixture = Path::new(FIXTURE);
     let dir = checkpoint(&json!({}))?;
     let model = builder(dir.path(), None)
         .with_isq(IsqType::Q8_0)
         .build()
         .await?;
-    for case in &texts {
-        let ours = model.generate_embedding(&case.text).await?;
+    for case in &golden(fixture)? {
+        let ours = model.embed_parts(case.load(fixture)?).await?;
         let cosine: f32 = ours.iter().zip(&case.embedding).map(|(a, b)| a * b).sum();
-        anyhow::ensure!(cosine > Q8_MIN_COSINE, "{}: cosine {cosine}", case.text);
+        anyhow::ensure!(
+            cosine > Q8_MIN_COSINE,
+            "{} tokens: cosine {cosine}",
+            case.tokens
+        );
     }
     Ok(())
 }
 
-struct Encoder {
-    patch: usize,
-    text: EmbeddingGemma2Model,
-    media: EmbeddingGemma2Media,
-    device: Device,
-}
-
-impl Encoder {
-    fn load(dir: &Path, device: Device) -> anyhow::Result<Self> {
-        let config = std::fs::read_to_string(dir.join("config.json"))?;
-        let patch = serde_json::from_str::<Value>(&config)?["vision_config"]["patch_size"].as_u64();
-        let config = EmbeddingGemma2Config::from_json(&config)?;
-        let weights = dir.join("model.safetensors");
-        let weights = inference_tensor::safetensors::load(weights, &Device::Cpu)?;
-        let vb = ShardedSafeTensors::wrap(weights, DType::F32, device.clone());
-        Ok(Self {
-            patch: usize::try_from(patch.expect("a patch size"))?,
-            media: EmbeddingGemma2Media::new(&config, &vb)?,
-            text: EmbeddingGemma2Model::new(
-                &config,
-                vb,
-                true,
-                loading_meta(&device),
-                AttentionImplementation::Eager,
-            )?,
-            device,
-        })
+#[tokio::test]
+async fn a_uqff_keeps_the_towers() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURE);
+    let cases = golden(fixture)?;
+    let dir = checkpoint(&json!({}))?;
+    let uqff = tempfile::tempdir()?;
+    let quantized = builder(dir.path(), None)
+        .with_isq(IsqType::Q8_0)
+        .write_uqff(uqff.path().join("model.uqff"))
+        .build()
+        .await?;
+    let mut expected = Vec::new();
+    for case in &cases {
+        expected.push(quantized.embed_parts(case.load(fixture)?).await?);
     }
-
-    /// The pooled unit vector of `ids`, whose `soft.len()` media tokens from `start` hold `soft` instead.
-    fn embed(&self, ids: &[u32], start: usize, soft: &Tensor) -> anyhow::Result<Vec<f32>> {
-        let text = Tensor::from_slice(ids, (1, ids.len()), &self.device)?;
-        let text = self.text.embed(&text)?;
-        let after = start + soft.dim(1)?;
-        let states = Tensor::cat(
-            &[
-                &text.narrow(1, 0, start)?,
-                soft,
-                &text.narrow(1, after, ids.len() - after)?,
-            ],
-            1,
-        )?;
-        let pooled = self.text.forward_embeds(states)?.mean(1)?;
-        let norm = pooled.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?;
-        Ok(pooled.broadcast_div(&norm)?.squeeze(0)?.to_vec1()?)
-    }
-}
-
-/// Where the longest run of one id starts, and its length.
-fn media_run(ids: &[u32]) -> (usize, usize) {
-    let mut start = 0;
-    ids.chunk_by(|a, b| a == b)
-        .map(|run| {
-            start += run.len();
-            (start - run.len(), run.len())
-        })
-        .max_by_key(|(_, len)| *len)
-        .expect("a prompt has tokens")
-}
-
-fn grid(numbers: impl Iterator<Item = usize>, modulus: usize) -> Vec<f32> {
-    numbers
-        .map(|n| f32::from(u8::try_from(n % modulus).expect("a small modulus")))
-        .collect()
-}
-
-fn image(case: &ImageCase, encoder: &Encoder) -> anyhow::Result<Vec<f32>> {
-    let [height, width] = case.patches.map(|patches| patches * encoder.patch);
-    let pixels = (0..3 * height * width).map(|i| {
-        let (channel, y, x) = (i / (height * width), i / width % height, i % width);
-        channel * 7 + y * 3 + x * 5
-    });
-    let pixels =
-        (Tensor::from_vec(grid(pixels, 17), (1, 3, height, width), &encoder.device)? / 16.)?;
-    let soft = encoder.media.embed_images(&[pixels])?;
-    let (start, len) = media_run(&case.ids);
-    assert_eq!(soft.dim(1)?, len);
-    encoder.embed(&case.ids, start, &soft)
-}
-
-fn audio(case: &AudioCase, encoder: &Encoder) -> anyhow::Result<Vec<f32>> {
-    let frames = case.frames;
-    let heard = frames * 3 / 4;
-    let mel = (0..frames * MELS).map(|i| i / MELS * 3 + i % MELS * 5);
-    let mel = Tensor::from_vec(grid(mel, 23), (1, frames, MELS), &encoder.device)?;
-    let padding: Vec<f32> = (0..frames)
-        .map(|t| if t < heard { 0. } else { 1. })
-        .collect();
-    let padding = Tensor::from_vec(padding, (1, frames), &encoder.device)?;
-    let kept = (1. - padding.unsqueeze(2)?)?;
-    let mel = ((mel / 11.)? - 1.)?.broadcast_mul(&kept)?;
-    let (soft, _) = encoder.media.embed_audio(&mel, &padding)?;
-    let (start, len) = media_run(&case.ids);
-    encoder.embed(&case.ids, start, &soft.narrow(1, 0, len)?)
-}
-
-fn check_media(dir: &Path, tolerances: [f32; 2]) -> anyhow::Result<()> {
-    let golden = golden(dir)?;
-    for ((place, _), tolerance) in places().into_iter().zip(tolerances) {
-        let device = match place {
-            Some(_) => Device::new_cuda(0)?,
-            None => Device::Cpu,
-        };
-        let encoder = Encoder::load(dir, device)?;
-        for (kind, ours, theirs) in [
-            (
-                "picture",
-                image(&golden.image, &encoder)?,
-                &golden.image.embedding,
-            ),
-            (
-                "clip",
-                audio(&golden.audio, &encoder)?,
-                &golden.audio.embedding,
-            ),
-        ] {
-            let off = max_abs_diff(&ours, theirs);
-            eprintln!("{kind} on {place:?}: off by {off:.2e}");
-            anyhow::ensure!(off < tolerance, "{kind} on {place:?}: off by {off}");
-        }
+    drop(quantized);
+    let files = uqff_files(uqff.path())?;
+    let reloaded =
+        UqffEmbeddingModelBuilder::new(uqff.path().to_string_lossy(), vec![files[0].clone()])
+            .into_inner()
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .build()
+            .await?;
+    for (case, expected) in cases.iter().zip(&expected) {
+        let ours = reloaded.embed_parts(case.load(fixture)?).await?;
+        assert_eq!(&ours, expected, "{} tokens", case.tokens);
+        anyhow::ensure!(max_abs_diff(&ours, &case.embedding) > TOL, "not quantized");
     }
     Ok(())
 }
 
 #[test]
-fn pictures_and_clips_embed_as_the_reference() -> anyhow::Result<()> {
-    check_media(Path::new(FIXTURE), [TOL, CUDA_TOL])
+fn the_towers_are_counted_in_the_size() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURE);
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture.join("config.json"))?)?;
+    let size = |config: &Value| {
+        let pack = PackFactor::ONE;
+        let config = config.to_string();
+        EmbeddingGemma2Loader.non_mapped_size_in_bytes(&config, DType::F32, pack, None, None)
+    };
+    let whole = size(&config)?;
+    for tower in ["vision_config", "audio_config"] {
+        config[tower] = Value::Null;
+    }
+    let counted = whole - size(&config)?;
+    let weights =
+        inference_tensor::safetensors::load(fixture.join("model.safetensors"), &Device::Cpu)?;
+    let actual: usize = (weights.iter())
+        .filter(|(name, _)| !name.starts_with("language_model."))
+        .map(|(_, tensor)| tensor.elem_count() * DType::F32.size_in_bytes())
+        .sum();
+    let off = counted.abs_diff(actual);
+    anyhow::ensure!(
+        off * 100 < actual,
+        "counted {counted} bytes, the towers take {actual}"
+    );
+    Ok(())
 }
 
-#[test]
-fn published_pictures_and_clips_embed_as_the_reference() -> anyhow::Result<()> {
-    let Some(dir) = std::env::var_os(PUBLISHED_ENV) else {
-        eprintln!("skipped: {PUBLISHED_ENV} is not set");
+/// Checks the published weights of `variable`, as `build` loads them, by the golden of the safetensors checkpoint.
+async fn published<F>(
+    variable: &str,
+    build: impl Fn(PathBuf, Option<&'static str>) -> F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<Model>>,
+{
+    let (Some(golden_dir), Some(weights)) =
+        (std::env::var_os(PUBLISHED_ENV), std::env::var_os(variable))
+    else {
+        eprintln!("skipped: {PUBLISHED_ENV} or {variable} is not set");
         return Ok(());
     };
-    check_media(Path::new(&dir), [PUBLISHED_TOL, PUBLISHED_CUDA_TOL])
+    let golden_dir = Path::new(&golden_dir);
+    let cases = golden(golden_dir)?;
+    for ((device, _), tolerance) in places()
+        .into_iter()
+        .zip([PUBLISHED_TOL, PUBLISHED_CUDA_TOL])
+    {
+        let model = build(PathBuf::from(&weights), device).await?;
+        eprintln!("published weights on {device:?}");
+        let off = difference(&model, golden_dir, &cases, 1).await?;
+        anyhow::ensure!(off < tolerance, "{device:?}: off by {off}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn published_items_embed_as_the_reference() -> anyhow::Result<()> {
+    published(PUBLISHED_ENV, |dir, device| async move {
+        Ok(builder(&dir, device).build().await?)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn published_gguf_embeds_as_the_reference() -> anyhow::Result<()> {
+    published(PUBLISHED_GGUF_ENV, |dir, device| async move {
+        load_gguf(&dir, PUBLISHED_GGUF, Some(PUBLISHED_PROJECTOR), device).await
+    })
+    .await
 }

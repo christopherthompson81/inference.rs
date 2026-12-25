@@ -10,6 +10,9 @@ use crate::{
 };
 use either::Either;
 use inference_nn::embedding::late_interaction::LateInteractionPrompt;
+use inference_nn::embedding::media::{
+    EmbeddingMediaProcessor, EmbeddingPart, PlacedMedia, encode_parts,
+};
 use inference_tensor::Tensor;
 use std::{
     ops::Deref,
@@ -186,6 +189,7 @@ impl MessageExtras {
             }
             RequestMessage::Embedding { .. }
             | RequestMessage::EmbeddingTokens { .. }
+            | RequestMessage::EmbeddingParts { .. }
             | RequestMessage::EmbeddingPair { .. }
             | RequestMessage::LateInteraction { .. }
             | RequestMessage::Decision { .. }
@@ -427,6 +431,15 @@ impl Engine {
                 }));
                 (tokens, text)
             }
+            RequestMessage::EmbeddingParts { parts, .. } => {
+                let (tokens, media) = self.encode_embedding_parts(&parts)?;
+                extras.one_shot = Some(OneShotParams::Embedding(EmbeddingParams {
+                    task: embedding_task,
+                    media: Some(Arc::new(media)),
+                    ..Default::default()
+                }));
+                (tokens, String::new())
+            }
             RequestMessage::LateInteraction { text, is_query } => {
                 let prompt = self.encode_late_interaction(&text, is_query)?;
                 extras.one_shot = Some(OneShotParams::Embedding(EmbeddingParams {
@@ -464,7 +477,7 @@ impl Engine {
                 preferred_tool_call_format,
             )?,
         };
-        if embedding_task.is_some() {
+        if embedding_task.is_some() && extras.one_shot.is_none() {
             extras.one_shot = Some(OneShotParams::Embedding(EmbeddingParams {
                 task: embedding_task,
                 ..Default::default()
@@ -812,6 +825,7 @@ impl Engine {
                 ModelCategory::Embedding,
                 RequestMessage::Embedding { .. }
                 | RequestMessage::EmbeddingTokens { .. }
+                | RequestMessage::EmbeddingParts { .. }
                 | RequestMessage::EmbeddingPair { .. }
                 | RequestMessage::Decision { .. }
                 | RequestMessage::DecisionTokens { .. },
@@ -899,14 +913,13 @@ impl Engine {
         &self,
         messages: &mut RequestMessage,
     ) -> Result<Option<usize>, Box<Response>> {
-        let (task, prompt) = match messages {
-            RequestMessage::Embedding {
-                task: Some(task),
-                prompt,
-            } => (task.clone(), Some(prompt)),
-            RequestMessage::EmbeddingTokens {
-                task: Some(task), ..
-            } => (task.clone(), None),
+        let task = match messages {
+            RequestMessage::Embedding { task, .. }
+            | RequestMessage::EmbeddingTokens { task, .. }
+            | RequestMessage::EmbeddingParts { task, .. } => match task {
+                Some(task) => task.clone(),
+                None => return Ok(None),
+            },
             _ => return Ok(None),
         };
         let validation = |message: String| Box::new(Response::ValidationError(message.into()));
@@ -921,10 +934,68 @@ impl Engine {
                 tasks.names.join(", ")
             )));
         };
-        if let Some(prompt) = prompt {
-            prompt.insert_str(0, &tasks.instructions[index]);
+        let instruction = &tasks.instructions[index];
+        match messages {
+            RequestMessage::Embedding { prompt, .. } => prompt.insert_str(0, instruction),
+            RequestMessage::EmbeddingParts { parts, .. } => {
+                parts.insert(0, EmbeddingPart::Text(instruction.clone()));
+            }
+            _ => {}
         }
         Ok(Some(index))
+    }
+
+    /// The tokens of an item with images or audio, and its media where their features go.
+    fn encode_embedding_parts(
+        &self,
+        parts: &[EmbeddingPart],
+    ) -> Result<(Vec<u32>, Vec<PlacedMedia>), Box<Response>> {
+        let validation = |message: String| Box::new(Response::ValidationError(message.into()));
+        let (name, processor, tokenizer, max_len) = {
+            let pipeline = get_mut_arcmutex!(self.pipeline);
+            (
+                pipeline.name(),
+                pipeline.embedding_media(),
+                pipeline.tokenizer(),
+                pipeline.get_metadata().max_seq_len,
+            )
+        };
+        let has = |kind: fn(&EmbeddingPart) -> bool| parts.iter().any(kind);
+        let reads =
+            |kind: fn(&dyn EmbeddingMediaProcessor) -> bool| processor.as_deref().is_some_and(kind);
+        for (what, given, read) in [
+            (
+                "image",
+                has(|part| matches!(part, EmbeddingPart::Image(_))),
+                reads(|media| media.reads_images()),
+            ),
+            (
+                "audio",
+                has(|part| matches!(part, EmbeddingPart::Audio(_))),
+                reads(|media| media.reads_audio()),
+            ),
+        ] {
+            if given && !read {
+                return Err(validation(format!(
+                    "the embedding model `{name}` as loaded has no {what} encoder, so its inputs cannot hold {what} parts"
+                )));
+            }
+        }
+        let (Some(processor), Some(tokenizer)) = (processor, tokenizer) else {
+            return Err(validation(format!(
+                "the embedding model `{name}` takes no list of parts"
+            )));
+        };
+        let (tokens, media) = encode_parts(&*processor, &tokenizer, parts)
+            .map_err(|error| Box::new(Response::ValidationError(error.into())))?;
+        if tokens.len() > max_len {
+            return Err(validation(format!(
+                "the input's {} tokens exceed the {max_len}-token context, and an input with images or audio is not \
+                 truncated",
+                tokens.len()
+            )));
+        }
+        Ok((tokens, media))
     }
 
     /// A decision question's tokens within the model's budgets, with its type and option markers.
@@ -1100,6 +1171,9 @@ impl Engine {
             | RequestMessage::Diarization { .. } => Ok((vec![u32::MAX], String::new())),
             RequestMessage::LateInteraction { .. } => {
                 unreachable!("a late-interaction text is encoded by encode_late_interaction")
+            }
+            RequestMessage::EmbeddingParts { .. } => {
+                unreachable!("an item of parts is encoded by encode_embedding_parts")
             }
             RequestMessage::EmbeddingPair { .. } => {
                 unreachable!("a pair is encoded by encode_pair")

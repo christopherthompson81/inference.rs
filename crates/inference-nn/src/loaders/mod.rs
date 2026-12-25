@@ -665,6 +665,13 @@ pub trait EmbeddingModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModel
     fn decision_spec(&self, _config: &str) -> Result<Option<crate::decision::DecisionSpec>> {
         Ok(None)
     }
+    /// How the model reads images and audio; `None` for one that embeds text only.
+    fn media_processor(
+        &self,
+        _config: &str,
+    ) -> Result<Option<Arc<dyn crate::embedding::media::EmbeddingMediaProcessor>>> {
+        Ok(None)
+    }
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
     fn get_device_for_tensor(
         &self,

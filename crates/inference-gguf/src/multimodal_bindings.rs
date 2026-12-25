@@ -59,6 +59,27 @@ pub fn build_gemma4_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     )
 }
 
+/// The towers of a Gemma 4 projector merged into `archive`, for a model that names them at its root.
+pub(crate) fn bind_gemma4_towers(
+    archive: &GgufArchive,
+    bindings: &mut GgufBindingMap,
+) -> Result<()> {
+    let tensors = archive.tensors().iter();
+    let inventory = TensorInventory::new(tensors.map(|(name, info)| (name.as_str(), info.shape())));
+    let mut towers = GgufBindingMap::new();
+    bind_towers(
+        &inventory,
+        &mut towers,
+        metadata_string(archive, VISION_PROJECTOR_TYPE)?,
+        metadata_string(archive, AUDIO_PROJECTOR_TYPE)?,
+    )?;
+    for (native, binding) in towers.iter() {
+        let native = native.strip_prefix("model.").unwrap_or(native);
+        bindings.insert(native, binding.clone());
+    }
+    Ok(())
+}
+
 fn build_gemma4_bindings_from_inventory<'a>(
     tensors: impl IntoIterator<Item = (&'a str, &'a [usize])>,
     vision_projector: Option<&str>,
@@ -67,19 +88,29 @@ fn build_gemma4_bindings_from_inventory<'a>(
     let inventory = TensorInventory::new(tensors);
     let mut bindings = GgufBindingMap::new();
     bind_text(&inventory, &mut bindings)?;
+    bind_towers(&inventory, &mut bindings, vision_projector, audio_projector)?;
+    Ok(bindings)
+}
+
+fn bind_towers(
+    inventory: &TensorInventory<'_>,
+    bindings: &mut GgufBindingMap,
+    vision_projector: Option<&str>,
+    audio_projector: Option<&str>,
+) -> Result<()> {
     match vision_projector {
-        Some("gemma4v") => bind_vision(&inventory, &mut bindings)?,
-        Some("gemma4uv") => bind_unified_vision(&inventory, &mut bindings)?,
+        Some("gemma4v") => bind_vision(inventory, bindings)?,
+        Some("gemma4uv") => bind_unified_vision(inventory, bindings)?,
         Some(projector) => bail!("unsupported Gemma 4 vision projector `{projector}`"),
         None => {}
     }
     match audio_projector {
-        Some("gemma4a") => bind_audio(&inventory, &mut bindings)?,
-        Some("gemma4ua") => bind_unified_audio(&inventory, &mut bindings),
+        Some("gemma4a") => bind_audio(inventory, bindings)?,
+        Some("gemma4ua") => bind_unified_audio(inventory, bindings),
         Some(projector) => bail!("unsupported Gemma 4 audio projector `{projector}`"),
         None => {}
     }
-    Ok(bindings)
+    Ok(())
 }
 
 fn metadata_string<'a>(archive: &'a GgufArchive, key: &str) -> Result<Option<&'a str>> {
