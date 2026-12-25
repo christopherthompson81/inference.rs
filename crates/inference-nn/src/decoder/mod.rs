@@ -1246,7 +1246,11 @@ impl LayerBuilder for StandardLayers<'_> {
         }
         let act = spec.layer_acts(load.layer_idx).mlp;
         let mlp_kind = match spec.mlp {
-            MlpKind::MergedGateUp if qc.as_ref().is_some_and(|qc| !qc.loads_column_shards()) => {
+            // the halves share a key, so a UQFF can only store them whole
+            MlpKind::MergedGateUp
+                if qc.as_ref().is_some_and(|qc| !qc.loads_column_shards())
+                    || inference_quant::captures_all_layers() =>
+            {
                 MlpKind::FusedGateUp
             }
             kind => kind,

@@ -526,6 +526,16 @@ pub fn clear_immediate_isq() {
     });
 }
 
+/// Whether this load keeps every layer unquantized to serialize it under its checkpoint key, as writing a UQFF does.
+pub fn captures_all_layers() -> bool {
+    get_immediate_isq().is_some_and(|params| {
+        matches!(
+            params.capture,
+            IsqCaptureMode::CaptureAll | IsqCaptureMode::CaptureAllResident
+        )
+    })
+}
+
 pub fn should_apply_immediate_isq(vb: &ShardedVarBuilder) -> bool {
     immediate_isq_match(vb).is_some()
 }
