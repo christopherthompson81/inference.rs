@@ -301,11 +301,16 @@ pub mod text_models_inputs_processor {
                     continue;
                 }
                 let table: Vec<usize> = block_ids.unwrap().to_vec();
+                // non-causal media reads its rows back from the cache, in a prompt's first chunk too
+                let reads_pool = (paged_attn_metadata.mm_prefix_ranges_by_seq_id)
+                    .get(seq_id)
+                    .is_some_and(|ranges| !ranges.is_empty());
                 kv_mgr.advance_sliding_over(
                     *seq_id,
                     cached + chunk_offset_toks,
                     full_prompt_len + chunk_offset_toks,
-                );
+                    reads_pool,
+                )?;
                 // the windowed layers' blocks, a block outside the window the pool's null block
                 let sliding_table = kv_mgr
                     .sliding_table(*seq_id)

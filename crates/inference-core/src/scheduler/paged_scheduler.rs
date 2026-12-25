@@ -215,6 +215,21 @@ impl PagedAttentionSchedulerOutput {
     }
 }
 
+struct WideSlidingChunk {
+    tokens: usize,
+    blocks: usize,
+    limit: usize,
+    window: usize,
+}
+
+struct PromptAllocation<'a> {
+    seq_id: usize,
+    num_tokens: usize,
+    computed_blocks: &'a [usize],
+    sliding_blocks: usize,
+    lazy: bool,
+}
+
 /// A latency target's prompt chunk after a decode waited `gap`: smaller past the target, larger well under it,
 /// block-aligned between `MIN_LATENCY_CHUNK_TOKENS` and the step budget.
 fn next_latency_chunk(
@@ -517,6 +532,56 @@ impl PagedAttentionScheduler {
             seq.mm_features(),
             seq.checkpoint_hints(),
         )
+    }
+
+    /// The prompt chunk of `seq` from `computed` on that takes the most of the sliding pool, with the blocks it takes and
+    /// the pool's. An image or a clip goes in whole wherever the other chunks end, so its chunk is known beforehand.
+    fn widest_sliding_chunk(&self, seq: &Sequence, computed: usize) -> Option<WideSlidingChunk> {
+        if seq.mm_features().is_empty() {
+            return None;
+        }
+        let chunks = build_prompt_chunk_plan(
+            seq.get_toks().len(),
+            computed,
+            self.sliding_prompt_chunk?,
+            None,
+            self.prefix_policy.replay_for(),
+            seq.mm_features(),
+            seq.checkpoint_hints(),
+        );
+        let kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+        chunks
+            .into_iter()
+            .filter_map(|chunk| {
+                let (blocks, limit) = kv_mgr.sliding_chunk_blocks(chunk.start, chunk.end)?;
+                Some(WideSlidingChunk {
+                    tokens: chunk.end - chunk.start,
+                    blocks,
+                    limit,
+                    window: kv_mgr.sliding_window()?,
+                })
+            })
+            .max_by_key(|chunk| chunk.blocks)
+    }
+
+    // blocks for a waiting prompt behind its prefix hit, `sliding_blocks` of them due in the sliding pool; false when
+    // it has to wait for some
+    fn allocate_prompt(&self, prompt: &PromptAllocation<'_>) -> bool {
+        let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+        kv_mgr.reserve_sliding(prompt.seq_id, prompt.sliding_blocks);
+        let allocated = if prompt.lazy {
+            kv_mgr
+                .reserve_prompt(prompt.seq_id, prompt.num_tokens, prompt.computed_blocks)
+                .is_some()
+        } else {
+            kv_mgr
+                .allocate_slots(prompt.seq_id, prompt.num_tokens, prompt.computed_blocks)
+                .is_some()
+        };
+        if !allocated {
+            kv_mgr.reserve_sliding(prompt.seq_id, 0);
+        }
+        allocated
     }
 
     fn prompt_chunks_use_block_alignment(&self) -> bool {
@@ -1431,24 +1496,40 @@ impl PagedAttentionScheduler {
                     validation: prefix_validation.as_ref().map(|v| (v.reason(), v.cause())),
                 });
             }
+            let widest = self.widest_sliding_chunk(&*get_mut_arcmutex!(seq), num_computed);
+            if let Some(chunk) = widest.as_ref().filter(|chunk| chunk.blocks > chunk.limit) {
+                let block_size = self.block_size;
+                self.reject_front_of_waiting(
+                    format!(
+                        "An image, video or recording of {} tokens is too long: with the attention window of {} tokens \
+                         before it, it takes {} tokens of the sliding-window cache, which holds {}. Send a shorter one, \
+                         or raise `--max-seqs` or `--max-prefill-chunk-tokens`, which enlarge that cache.",
+                        chunk.tokens,
+                        chunk.window,
+                        chunk.blocks * block_size,
+                        chunk.limit * block_size,
+                    ),
+                    "over_sliding_capacity",
+                    &mut prefix_validator,
+                );
+                continue;
+            }
             let computed_block_count = num_computed / self.block_size;
             let computed_blocks = &computed.block_ids[..computed_block_count];
-            let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-            let alloc_result = if lazy_prompt_allocation {
-                kv_mgr
-                    .reserve_prompt(seq_id, num_tokens, computed_blocks)
-                    .map(|()| Vec::new())
-            } else {
-                kv_mgr.allocate_slots(seq_id, num_tokens, computed_blocks)
+            let allocation = PromptAllocation {
+                seq_id,
+                num_tokens,
+                computed_blocks,
+                sliding_blocks: widest.map_or(0, |chunk| chunk.blocks),
+                lazy: lazy_prompt_allocation,
             };
-            drop(kv_mgr);
 
-            match alloc_result {
-                Some(_) => {
+            match self.allocate_prompt(&allocation) {
+                true => {
                     // Reset waiting count on successful allocation
                     self.waiting_counts.remove(&seq_id);
                 }
-                None => {
+                false => {
                     // Not enough blocks, check starvation
                     let count = self.waiting_counts.entry(seq_id).or_insert(0);
                     *count += 1;
@@ -1469,16 +1550,7 @@ impl PagedAttentionScheduler {
                             self.waiting.push_front(waiting_seq);
                             scheduled.retain(|seq| *get_mut_arcmutex!(seq).id() != preempted_id);
 
-                            let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-                            let retry = if lazy_prompt_allocation {
-                                kv_mgr
-                                    .reserve_prompt(seq_id, num_tokens, computed_blocks)
-                                    .map(|()| Vec::new())
-                            } else {
-                                kv_mgr.allocate_slots(seq_id, num_tokens, computed_blocks)
-                            };
-                            drop(kv_mgr);
-                            if retry.is_some() {
+                            if self.allocate_prompt(&allocation) {
                                 allocated = true;
                                 break;
                             }
@@ -1596,6 +1668,7 @@ impl PagedAttentionScheduler {
             let seq_guard = get_mut_arcmutex!(seq);
             let seq_id = *seq_guard.id();
             let staged_speculative = seq_guard.active_staged_speculative_len();
+            let prompt_is_computed = seq_guard.num_uncomputed_tokens() <= 1;
             let num_tokens = if staged_speculative > 0 {
                 seq_guard.len() + staged_speculative
             } else if seq_guard.num_uncomputed_tokens() > 0 {
@@ -1609,6 +1682,9 @@ impl PagedAttentionScheduler {
             loop {
                 let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
                 if kv_mgr.allocate_slots(seq_id, num_tokens, &[]).is_some() {
+                    if prompt_is_computed {
+                        kv_mgr.settle_sliding(seq_id);
+                    }
                     break;
                 }
                 drop(kv_mgr);

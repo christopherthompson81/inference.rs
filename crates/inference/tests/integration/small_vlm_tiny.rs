@@ -703,6 +703,57 @@ async fn dots3_note_reads_prompts_in_chunks() -> anyhow::Result<()> {
     chunked_chats_as_published(&Path::new(FIXTURES).join("dots3_note")).await
 }
 
+/// A clip goes in whole, and with short chunks and two sequences the sliding-window layers' pool is small: a clip that
+/// never fits is refused while the others are answered, one that fits alone waits for them.
+#[tokio::test]
+async fn dots3_note_refuses_a_clip_past_the_sliding_pool() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let fixture = Path::new(FIXTURES).join("dots3_note");
+    let golden = golden(&fixture)?;
+    let checkpoint = copied(&fixture, false)?;
+    let builder = MultimodalModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_max_prefill_chunk_tokens(SHORT_CHUNK)
+        .with_max_num_seqs(2);
+    // a CUDA build pages on the GPU only
+    let (model, tol) = match cfg!(feature = "cuda") {
+        true if inference_tensor::Device::new_cuda(0).is_err() => return Ok(()),
+        true => (builder.with_device("cuda:0").build().await?, CUDA_TOL),
+        false => (builder.with_force_cpu().build().await?, CPU_TOL),
+    };
+
+    let samples = golden.clips.iter().map(|&(samples, _)| samples).max();
+    let too_long = (samples.expect("the fixture has clips") * 5 / 4, 0);
+    let media = MessageMedia {
+        audios: vec![sound(too_long, &golden)],
+        ..Default::default()
+    };
+    let messages =
+        MultimodalMessages::new().add_multimodal_message(TextMessageRole::User, "What?", media);
+    let answers = golden
+        .chats
+        .iter()
+        .map(|chat| difference(&model, &golden, chat));
+    let (refused, answers) = futures::join!(
+        model.send_chat_request(messages),
+        futures::future::join_all(answers)
+    );
+    let refused = format!("{:#}", refused.expect_err("the clip does not fit"));
+    eprintln!("refused: {refused}");
+    for part in ["--max-seqs", "--max-prefill-chunk-tokens"] {
+        anyhow::ensure!(refused.contains(part), "no {part} in {refused}");
+    }
+    for (i, answer) in answers.into_iter().enumerate() {
+        let (worst, _) = answer?;
+        eprintln!("chat {i} beside it: {worst}");
+        anyhow::ensure!(worst < tol, "chat {i} beside it: {worst}");
+    }
+    let (worst, _) = difference(&model, &golden, &golden.chats[0]).await?;
+    anyhow::ensure!(worst < tol, "after the refusal: {worst}");
+    Ok(())
+}
+
 /// Drafts of the untrained draft layer are mostly refused, over images and clips too, and leave the answers alone.
 #[tokio::test]
 async fn dots3_note_drafts_change_no_answer() -> anyhow::Result<()> {

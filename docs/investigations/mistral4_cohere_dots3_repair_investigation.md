@@ -338,3 +338,23 @@ without, alone and at once, and a UQFF reload drafts the same.
 
 Not covered: vLLM zeroes the embedding of the first position. With and without that, all 16 drafts are taken, so no test
 holds it.
+
+## Run 21 - 2026-12-24 21:02
+
+Commands: `small_vlm_tiny::dots3_note_refuses_a_clip_past_the_sliding_pool` on the CPU and on CUDA,
+`a_long_image_is_refused_or_waits_for_the_sliding_pool`, `a_long_sliding_chunk_has_every_block_it_reads_or_fails`.
+
+Question: can a pool too small for an image or a clip (what Run 18 left open) still give a wrong answer?
+
+Finding: not for a prompt read in chunks. Where such an item starts and ends does not depend on the other chunks, so its
+blocks are known when the prompt is admitted. They are reserved there: a prompt whose blocks others hold waits as it does
+for ordinary ones, and one that never fits is refused with its length, the limit and the two flags. With 32-token chunks and
+two sequences (1152 tokens) a clip of 1329 tokens is refused, the six chats sent with it answer within 2.2e-5 on the CPU and
+0.014 on CUDA, the clip of 1063 tokens among them after a wait, and the engine answers on. Each part undone fails a test: no
+refusal, no reservation, nothing given back after the prompt, and all as in Run 18.
+
+The first version of the scheduler test passed without the reservation: its scheduler kept text and images apart, so the
+image waited for that. It mixes them now.
+
+What stays: a prompt that goes in whole, without the chunk plan, has nothing reserved. Short of blocks its step fails with
+an error, which takes the other prompts of that step with it.
