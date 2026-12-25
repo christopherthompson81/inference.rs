@@ -2,10 +2,10 @@ use super::hf::{
     RemoteAccessIssue, build_api_with_cache, hf_access_error, remote_issue_from_api_error,
 };
 use super::{
-    DiffusionLoaderBuilder, DiffusionLoaderType, EmbeddingLoaderBuilder, EmbeddingLoaderType,
-    EmbeddingSpecificConfig, Loader, ModelKind, ModelPaths, MultimodalLoaderBuilder,
-    MultimodalLoaderType, MultimodalSpecificConfig, NormalLoaderBuilder, NormalLoaderType,
-    NormalSpecificConfig, SpeechLoader, TokenSource,
+    AutoMultimodalLoader, DiffusionLoaderBuilder, DiffusionLoaderType, EmbeddingLoaderBuilder,
+    EmbeddingLoaderType, EmbeddingSpecificConfig, Loader, ModelKind, ModelPaths,
+    MultimodalLoaderBuilder, MultimodalLoaderType, MultimodalSpecificConfig, NormalLoaderBuilder,
+    NormalLoaderType, NormalSpecificConfig, SpeechLoader, TokenSource,
 };
 use crate::pipeline::LoadOptions;
 use crate::utils::progress::ProgressScopeGuard;
@@ -16,7 +16,7 @@ use hf_hub::{
     api::sync::{ApiError, ApiRepo},
 };
 use inference_models_speech::outetts;
-use inference_nn::loaders::refuse_original_janus;
+use inference_nn::loaders::{encode_non_finite_floats, refuse_original_janus};
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -328,7 +328,7 @@ impl AutoLoader {
         let model_id = Path::new(&self.model_id);
         let mut remote_access_issue = None;
         let contents = match Self::try_get_file(&api, model_id, "config.json", &revision) {
-            Ok(Some(path)) => Some(std::fs::read_to_string(&path)?),
+            Ok(Some(path)) => Some(encode_non_finite_floats(&std::fs::read_to_string(&path)?)),
             Ok(None) => None,
             Err(err) => {
                 let issue =
@@ -775,7 +775,7 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         anyhow::bail!("Expected exactly one architecture in config");
     }
     let name = &cfg.architectures[0];
-    if let Ok(tp) = MultimodalLoaderType::from_causal_lm_name(name) {
+    if let Ok(tp) = AutoMultimodalLoader::loader_type(config) {
         // Inkling 2, DeepSeek-V4, and Kimi-K3 share one class name across text-only and multimodal checkpoints
         if tp == MultimodalLoaderType::Inkling2Vl
             && !has_vision_config(config)
@@ -870,7 +870,7 @@ fn local_config_artifacts(
         _ => (model_root, config_path),
     };
     let contents = match std::fs::read_to_string(config_path) {
-        Ok(contents) => Some(contents),
+        Ok(contents) => Some(encode_non_finite_floats(&contents)),
         // a model that is one file has no config beside it
         Err(err)
             if matches!(
