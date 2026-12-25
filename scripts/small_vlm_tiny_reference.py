@@ -2561,8 +2561,7 @@ class MiniCpmV46(Qwen35Vlm):
         "{%- macro render_content(content) -%}{%- if content is string -%}{{- content -}}{%- else -%}"
         "{%- set ns = namespace(parts=[]) -%}{%- for item in content -%}"
         "{%- if 'image' in item or 'image_url' in item or item.type == 'image' -%}"
-        "{%- set ns.parts = ns.parts + ['<|image_pad|>'] -%}{%- elif 'video' in item or item.type == 'video' -%}"
-        "{%- set ns.parts = ns.parts + ['<|video_pad|>'] -%}{%- elif 'text' in item -%}"
+        "{%- set ns.parts = ns.parts + ['<|image_pad|>'] -%}{%- elif 'text' in item -%}"
         "{%- set ns.parts = ns.parts + [item.text] -%}{%- endif -%}{%- endfor -%}{{- ns.parts | join('\\n') -}}"
         "{%- endif -%}{%- endmacro -%}"
         "{%- for message in messages %}{%- set content = render_content(message.content)|trim %}"
@@ -2720,6 +2719,89 @@ class MiniCpmV47(MiniCpmV46):
             "slices at the canvas's corner": lambda: patched(
                 model, "get_vision_position_ids",
                 lambda kept: lambda *args, **k: kept(*args, **k | {"h_offset": 0, "w_offset": 0})),
+        }
+
+
+class MiniCpmV47Moe(MiniCpmV47):
+    """Its 35B, whose text half has experts, over images and videos."""
+
+    TEXT_MODULE = "qwen3_5_moe"
+    LINEAR_VALUE_HEADS = 8
+    EXPERTS, EXPERTS_PER_TOKEN, EXPERT_FF = 4, 2, 32
+    TEMPLATE = MiniCpmV47.TEMPLATE.replace(
+        "{%- elif 'text' in item -%}", "{%- elif 'video' in item or item.type == 'video' -%}"
+        "{%- set ns.parts = ns.parts + ['<|video_pad|>'] -%}{%- elif 'text' in item -%}")
+    # frames of no more pixels than a slice, and of two slices; Transformers takes only videos of one length together
+    VIDEOS = [{"size": (120, 90), "frames": 3, "sound": None}, {"size": (200, 130), "frames": 3, "sound": None}]
+    # a message's images come first and its videos last
+    CHATS = [
+        [("user", [], "Hello there")],
+        [("user", [("image", 0)], "Read this.")],
+        [("user", [("video", 0)], LONG)],
+        [("user", [("video", 1)], "What is here?"), ("assistant", [], "Two lines"),
+         ("user", [("image", 1)], "And in this one?")],
+        [("user", [("image", 2), ("video", 0), ("video", 1)], LONG)],
+    ]
+
+    def text_config(self):
+        config = super().text_config() | {
+            "model_type": "qwen3_5_moe_text", "moe_intermediate_size": self.EXPERT_FF, "num_experts": self.EXPERTS,
+            "num_experts_per_tok": self.EXPERTS_PER_TOKEN, "output_router_logits": False, "router_aux_loss_coef": 0.001,
+            "shared_expert_intermediate_size": self.EXPERT_FF}
+        del config["intermediate_size"]
+        return config
+
+    def text_weights(self):
+        t = super().text_weights()
+        t["lm_head.weight"][self.token("<|video_pad|>")] = 0
+        return t
+
+    def mlp_weights(self, mlp):
+        ff = self.EXPERT_FF
+        shapes = {"shared_expert.gate_proj": (ff, HIDDEN), "shared_expert.up_proj": (ff, HIDDEN),
+                  "shared_expert.down_proj": (HIDDEN, ff), "shared_expert_gate": (1, HIDDEN)}
+        return {f"{mlp}.{name}.weight": rand(*shape, std=0.3) for name, shape in shapes.items()} | {
+            # apart enough that no rounding changes a token's experts
+            f"{mlp}.gate.weight": rand(self.EXPERTS, HIDDEN, std=1.0),
+            f"{mlp}.experts.gate_up_proj": rand(self.EXPERTS, 2 * ff, HIDDEN, std=0.3),
+            f"{mlp}.experts.down_proj": rand(self.EXPERTS, HIDDEN, ff, std=0.3)}
+
+    def described(self, turns):
+        return [{"role": role, "media": shown, "text": text} for role, shown, text in turns]
+
+    def messages(self, turns, images):
+        parts = lambda shown, text: [{"type": kind} for kind, _ in shown] + [{"type": "text", "text": text}]
+        return [{"role": role, "content": parts(shown, text) if shown else text} for role, shown, text in turns]
+
+    def load(self, *args, **kwargs):
+        super().load(*args, **kwargs)
+        type(self.processor.video_processor).resize = resized_frames
+
+    def inputs(self, turns, images):
+        text = self.processor.apply_chat_template(self.messages(turns, images), tokenize=False,
+                                                  add_generation_prompt=True, enable_thinking=False)
+        media = [item for _, shown, _ in turns for item in shown]
+        videos = [self.VIDEOS[i] for kind, i in media if kind == "video"]
+        return dict(self.processor(
+            text=[text], images=[images[i] for kind, i in media if kind == "image"] or None, return_tensors="pt",
+            videos=[self.frames(video) for video in videos] or None, do_sample_frames=False))
+
+    def frames(self, video):
+        return torch.from_numpy(footage(video["size"], video["frames"])).permute(0, 3, 1, 2)
+
+    def mistakes(self):
+        experts = [layer.mlp for layer in self.model.model.language_model.layers]
+        halves = lambda kept: torch.nn.Parameter(torch.cat(kept.chunk(2, dim=1)[::-1], 1))
+        videos = self.processor.video_processor
+        return super().mistakes() | {
+            "one expert for each token": lambda: patched_all([mlp.gate for mlp in experts], "top_k", lambda _: 1),
+            "the experts' gates and values exchanged": lambda: patched_all(
+                [mlp.experts for mlp in experts], "gate_up_proj", halves),
+            "no slices of frames": lambda: patched(videos, "max_slice_nums", lambda _: 1),
+            "frames backwards": lambda: patched(self, "frames", lambda kept: lambda video: kept(video).flip(0)),
+            "numbers before the videos": lambda: patched(
+                self.processor, "_prepend_local_ids",
+                lambda kept: lambda text, runs, token: [f"<image_id>{i}</image_id>{run}" for i, run in enumerate(runs)]),
         }
 
 
@@ -5087,6 +5169,7 @@ class MuseSpark(Omni):
 
 MODELS = {"lighton_ocr": LightOnOcr, "lighton_ocr3": LightOnOcr3, "mistral_small4": MistralSmall4,
           "command_a_plus": CommandAPlus, "janus_pro": JanusPro, "internvl_hf": InternVlHf, "minicpmv4_6": MiniCpmV46, "minicpmv4_7": MiniCpmV47,
+          "minicpmv4_7_moe": MiniCpmV47Moe,
           "hunyuan_vl": HunyuanVl, "qwen2_5_omni": Qwen25Omni, "qwen3_omni": Qwen3Omni}
 # later releases of Transformers have it
 LATER_MODELS = {"minicpm_ocr": MiniCpmOcr, "muse_spark": MuseSpark}

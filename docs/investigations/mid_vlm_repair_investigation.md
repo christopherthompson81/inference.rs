@@ -401,3 +401,39 @@ minutes, and 2 took 13 with everything else.
   answer was cut by the 120 token limit, correct as far as it went.
 
 **Implication**: nothing to fix; both stay listed.
+
+## Run 20 - 2026-12-24 20:28
+
+**Question**: does MiniCPM-V 4.7 take video, and does its 35B answer as published?
+
+**Commands**: `scripts/small_vlm_tiny_reference.py --only minicpmv4_7_moe` (Transformers 5.19) and the test of that name;
+`scripts/small_vlm_parity.py minicpmv4_7` on the published IQ3_XS and projector GGUFs (15.6 GB) in bf16 on CUDA, llama.cpp on
+the CPU as the reference; a script over the same functions for llama.cpp on the GPU, and for the 1B's weights with a video.
+
+**Findings**:
+- The 35B has the 1B's tower, merger, preprocessor, template and token ids. Its text half is `qwen3_5_moe_text`: 256 experts, 8 a
+  token, 32 linear value heads to 16 key heads.
+- The published processor reads a video as one frame a second, up to 128, each cut into slices as an image is and laid out on
+  its own canvas. `ImagePrompt` models can now take videos; 4.7 does. 4.6 and MiniCPM-OCR number their frames differently and
+  still take none. Stacked frames (`stack_frames` over 1, not the default) are not supported either.
+- The tiny 35B, with images and videos, is within 1.4e-4 on the CPU (safetensors, GGUF, UQFF) and 4.6e-2 on CUDA. The mistakes
+  tried move a logit by 0.73 to 19.5. Videos were off by up to 0.15 at first: torchvision's bicubic on bytes is up to 2 levels
+  from Pillow's. The reference resizes frames with Pillow, as it does for the omni models, so that gap to the published video
+  processor stays. Transformers cannot batch two videos of different lengths, so both have 3 frames.
+- The 1B on a 5 second test pattern, alone and behind an image: Transformers' 48 tokens both times, prompts of 342 and 617,
+  largest log-probability difference 0.0587 and 0.0941 (f32 on CUDA). Both are over the script's 0.05,
+  as run 11's were on CUDA, whose attention rounds to 16 bits.
+- The 35B on a rendered page of text, its top, and both in one chat:
+
+| against llama.cpp on the CPU | text | page top | both |
+|---|---|---|---|
+| ours, bf16, CUDA | 0.93, parts at 21 | 1.94, same 32 tokens | 1.68, parts at 3 |
+| ours, f32, CPU | 0.81, same | 1.68, same | 1.84, parts at 3 |
+| llama.cpp on the GPU | 0.66, same | 1.09, parts at 0 | 2.43, same |
+
+- So we are as far from llama.cpp as it is from itself on 3-bit experts. The page is transcribed correctly.
+- llama.cpp leaves out the line break behind an image, one token each. Transformers' processor gives our 481, 286 and 772. The
+  table's runs give llama.cpp that line break in the text.
+- GPU memory peaked at 15.6 GiB for a context of 8192.
+
+**Implication**: 4.7's video goes in the docs. The 35B's published BF16 weights (70 GB) were not run.

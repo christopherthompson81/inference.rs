@@ -583,6 +583,13 @@ async fn minicpmv4_7_answers_as_transformers() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn minicpmv4_7_moe_answers_as_transformers() -> anyhow::Result<()> {
+    let name = "minicpmv4_7_moe";
+    let config = MiniCpmVConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &MiniCpmVImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
 async fn minicpm_ocr_answers_as_transformers() -> anyhow::Result<()> {
     let name = "minicpm_ocr";
     let config = MiniCpmVConfig::from_json(&config(name)?)?;

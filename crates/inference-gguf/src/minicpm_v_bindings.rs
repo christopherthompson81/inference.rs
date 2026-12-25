@@ -27,6 +27,7 @@ const ARCHITECTURE_KEY: &str = "general.architecture";
 // the converter borrows this key for the layer the tower's own merger follows
 const INSERT_LAYER_KEY: &str = "clip.vision.wa_layer_indexes";
 const IMAGE_TOKEN: &str = "<|image_pad|>";
+const VIDEO_TOKEN: &str = "<|video_pad|>";
 const NEWLINE_TOKEN: &str = "\u{10a}";
 const TOWER: &str = "model.vision_tower";
 const TOWER_MERGER: &str = "model.vision_tower.vit_merger";
@@ -123,6 +124,7 @@ pub fn synthesize_minicpm_v_config(archive: &GgufArchive) -> Result<String> {
         "architectures": [architecture],
         "tie_word_embeddings": text["tie_word_embeddings"],
         "image_token_id": token_id(metadata, IMAGE_TOKEN, FAMILY)?,
+        "video_token_id": token_id(metadata, VIDEO_TOKEN, FAMILY)?,
         "newline_id": token_id(metadata, NEWLINE_TOKEN, FAMILY)?,
         "insert_layer_id": insert_layer,
         "downsample_mode": downsample,
