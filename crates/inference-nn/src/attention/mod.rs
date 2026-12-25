@@ -2,7 +2,7 @@
 
 use crate::attention::backends::cpu;
 
-use inference_tensor::{DType, Device, Result, Tensor};
+use inference_tensor::{D, DType, Device, Result, Tensor};
 
 /// Attention mask passed to [`Sdpa::run_attention`].
 ///
@@ -242,6 +242,14 @@ fn eager_attention_mask(
         .map(Some)
 }
 
+/// `mask` over its newest `keys` columns: a window's cache drops keys that the mask still counts.
+pub(crate) fn mask_of_newest_keys(mask: &Tensor, keys: usize) -> Result<Tensor> {
+    match mask.dims() {
+        &[.., columns] if columns > keys => mask.narrow(D::Minus1, columns - keys, keys),
+        _ => Ok(mask.clone()),
+    }
+}
+
 /// Generic chunked attention computation that can be used by different backends
 pub fn chunked_attention<F>(
     q: &Tensor,
@@ -474,10 +482,18 @@ impl Sdpa {
                 _ => None,
             };
             let mask_tensor = match mask {
-                AttentionMask::Custom(t) => Some(t),
-                _ => causal_mask.as_ref(),
+                AttentionMask::Custom(t) => Some(mask_of_newest_keys(t, k.dim(2)?)?),
+                _ => causal_mask,
             };
-            return sinks_attn(q, k, v, sinks, mask_tensor, flash_params, sdpa_params);
+            return sinks_attn(
+                q,
+                k,
+                v,
+                sinks,
+                mask_tensor.as_ref(),
+                flash_params,
+                sdpa_params,
+            );
         }
 
         // The mask carries causality already; the kernel-level do_causal
@@ -485,6 +501,7 @@ impl Sdpa {
         let do_causal = flash_params.is_some_and(|p| p.causal);
 
         if let AttentionMask::Custom(mask_tensor) = mask {
+            let mask_tensor = &mask_of_newest_keys(mask_tensor, k.dim(2)?)?;
             if q.device().is_cpu() {
                 let q = q.transpose(1, 2)?;
                 let k = k.transpose(1, 2)?;
@@ -969,6 +986,33 @@ mod tests {
         let expected = inference_tensor::nn::ops::softmax(&logits, D::Minus1)?.matmul(&v)?;
 
         assert_eq!(out.shape().dims(), &[b, h, q_len, d]);
+        assert_close(&out, &expected)
+    }
+
+    // a rotating cache holds the newest keys, a causal mask every key's columns
+    #[test]
+    fn a_mask_wider_than_the_keys_masks_the_newest() -> CandleResult<()> {
+        let (b, h, q_len, kv_len, dropped, d) = (1, 2, 3, 6, 4, 8);
+        let rand = |len: usize| Tensor::randn(0f32, 1., (b, h, len, d), &Device::Cpu);
+        let (q, k, v) = (rand(q_len)?, rand(kv_len)?, rand(kv_len)?);
+        let mask = (0..q_len * (dropped + kv_len))
+            .map(|i| if i % 3 == 0 { f32::NEG_INFINITY } else { 0.0 })
+            .collect::<Vec<_>>();
+        let mask = Tensor::from_vec(mask, (q_len, dropped + kv_len), &Device::Cpu)?;
+        let sdpa_params = SdpaParams {
+            n_kv_groups: 1,
+            softcap: None,
+            softmax_scale: 1.0,
+            sliding_window: None,
+            sinks: None,
+            chunk: None,
+        };
+        let flash = FlashParams::empty(true);
+        let wide = AttentionMask::Custom(mask.clone());
+        let out = Sdpa.run_attention(&q, &k, &v, &wide, Some(&flash), &sdpa_params)?;
+        let newest = mask.narrow(1, dropped, kv_len)?;
+        let logits = q.matmul(&k.transpose(2, 3)?)?.broadcast_add(&newest)?;
+        let expected = inference_tensor::nn::ops::softmax(&logits, D::Minus1)?.matmul(&v)?;
         assert_close(&out, &expected)
     }
 

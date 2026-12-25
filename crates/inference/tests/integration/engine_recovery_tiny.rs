@@ -217,8 +217,7 @@ async fn a_model_with_a_sliding_pool_recovers() -> anyhow::Result<()> {
         let builder = if cfg!(feature = "cuda") {
             builder
         } else {
-            // a cached prefix over the sliding pool gives NaN logits on the CPU, on a fresh engine as well
-            builder.with_force_cpu().with_prefix_cache_n(None)
+            builder.with_force_cpu()
         };
         Ok(builder.build().await?)
     })

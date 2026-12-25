@@ -136,11 +136,13 @@ where
         inference_tensor::bail!("Expected CPU storage for v");
     };
 
+    // the rows are read by the mask's dims alone, so a view of a wider mask needs its own copy
+    let mask = mask.map(Tensor::contiguous).transpose()?;
     let mut mask_guard = None;
     let mut mask_dtype = None;
     let mut mask_start_offset = 0;
     let mut mask_dims = None;
-    if let Some(mask_tensor) = mask {
+    if let Some(mask_tensor) = &mask {
         mask_dims = Some(mask_tensor.shape().dims().to_vec());
         let (guard, layout) = mask_tensor.storage_and_layout();
         mask_dtype = Some(mask_tensor.dtype());

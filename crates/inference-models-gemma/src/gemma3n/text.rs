@@ -559,27 +559,7 @@ impl Attention {
                     v = v.narrow(2, start, len)?;
                 }
 
-                let mask = if let AttentionMask::Custom(mask) = mask {
-                    let kv_len = k.dim(2)?;
-                    let mask_dims = mask.dims();
-                    let narrowed = match mask.rank() {
-                        2 if mask_dims[1] > kv_len => {
-                            mask.narrow(1, mask_dims[1] - kv_len, kv_len)?
-                        }
-                        3 if mask_dims[2] > kv_len => {
-                            mask.narrow(2, mask_dims[2] - kv_len, kv_len)?
-                        }
-                        4 if mask_dims[3] > kv_len => {
-                            mask.narrow(3, mask_dims[3] - kv_len, kv_len)?
-                        }
-                        _ => mask.clone(),
-                    };
-                    AttentionMask::Custom(narrowed)
-                } else {
-                    mask.clone()
-                };
-
-                Sdpa.run_attention(&q, &k, &v, &mask, ctx.flash_params, &self.sdpa_params)?
+                Sdpa.run_attention(&q, &k, &v, mask, ctx.flash_params, &self.sdpa_params)?
             }
         };
 

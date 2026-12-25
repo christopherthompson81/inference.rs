@@ -26,7 +26,7 @@ use crate::flashinfer::{
     fa3_prefill_cache_num_sm, with_fa3_prefill_workspace,
 };
 use crate::{
-    attention::{AttentionMask, SdpaParams},
+    attention::{AttentionMask, SdpaParams, mask_of_newest_keys},
     layers::Sdpa,
     paged_attention::{
         _PAD_SLOT_ID, AttentionBackendKind, Fp8AttentionScales, block_aligned_sliding_window_start,
@@ -661,16 +661,6 @@ fn unpack_gathered_kv(
     }
 
     Tensor::cat(&unpacked, 0)
-}
-
-fn adjust_kv_mask(mask: &Tensor, kv_seq_len: usize) -> Result<Tensor> {
-    let mask_dims = mask.dims();
-    match mask.rank() {
-        2 if mask_dims[1] > kv_seq_len => mask.narrow(1, mask_dims[1] - kv_seq_len, kv_seq_len),
-        3 if mask_dims[2] > kv_seq_len => mask.narrow(2, mask_dims[2] - kv_seq_len, kv_seq_len),
-        4 if mask_dims[3] > kv_seq_len => mask.narrow(3, mask_dims[3] - kv_seq_len, kv_seq_len),
-        _ => Ok(mask.clone()),
-    }
 }
 
 /// The VRAM a host K/V's pages may take, staged for one attention; past it the attention reads them over the bus.
@@ -1754,7 +1744,7 @@ impl PagedAttention {
             return prefix_attention_output_layout(output, tensors.attention_mask).map(Some);
         }
         let adjusted_mask = match tensors.attention_mask {
-            AttentionMask::Custom(t) => AttentionMask::Custom(adjust_kv_mask(t, max_kv)?),
+            AttentionMask::Custom(t) => AttentionMask::Custom(mask_of_newest_keys(t, max_kv)?),
             AttentionMask::CausalFlash if simple_full_causal => AttentionMask::None,
             AttentionMask::CausalFlash if dense_flash_causal => AttentionMask::CausalFlash,
             AttentionMask::CausalFlash => prefix_gather_causal_mask(
@@ -2353,7 +2343,9 @@ impl PagedAttention {
         )?;
         let max_kv = kv_lens.iter().copied().max().unwrap_or(0);
         let decode_mask = match attention_mask {
-            AttentionMask::Custom(mask) => AttentionMask::Custom(adjust_kv_mask(mask, max_kv)?),
+            AttentionMask::Custom(mask) => {
+                AttentionMask::Custom(mask_of_newest_keys(mask, max_kv)?)
+            }
             _ if ctx.sdpa_params.sliding_window.is_some()
                 || kv_lens.iter().any(|&kv_len| kv_len != max_kv) =>
             {
