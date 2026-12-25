@@ -3480,7 +3480,7 @@ class SearchSpec:
 
 @dataclass(kw_only=True)
 class SerializedSession:
-    """Wire format. Images and video frames are base64 PNGs."""
+    """Wire format. Images and video frames are base64 PNGs, a video's sound a base64 WAV of 32-bit floats."""
 
     files: list[Any] | None = None
     images: list[str] | None = None
@@ -3490,6 +3490,7 @@ class SerializedSession:
 
 @dataclass(kw_only=True)
 class SerializedVideo:
+    audio: str | None = None
     fps: float
     frames: list[str]
     sampled_indices: list[int]

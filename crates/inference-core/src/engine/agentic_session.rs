@@ -6,6 +6,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use either::Either;
 use image::DynamicImage;
 use indexmap::IndexMap;
+use inference_audio::AudioInput;
 use serde::Serialize;
 
 use crate::{MessageContent, NormalRequest, RequestMessage, VideoInput};
@@ -354,7 +355,7 @@ pub fn splice_session_into_request(request: &mut NormalRequest, entry: &AgenticS
     }
 }
 
-/// Wire format. Images and video frames are base64 PNGs.
+/// Wire format. Images and video frames are base64 PNGs, a video's sound a base64 WAV of 32-bit floats.
 #[derive(Debug, Clone, Serialize, inference_json::FromJson)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SerializedSession {
@@ -376,6 +377,9 @@ pub struct SerializedVideo {
     pub frames: Vec<String>,
     pub total_num_frames: usize,
     pub sampled_indices: Vec<usize>,
+    /// The video's own sound, absent when it had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
 }
 
 impl SerializedSession {
@@ -435,6 +439,11 @@ impl SerializedVideo {
             frames,
             total_num_frames: video.total_num_frames,
             sampled_indices: video.sampled_indices.clone(),
+            audio: video
+                .audio
+                .as_ref()
+                .map(|audio| audio.to_wav().map(|wav| BASE64.encode(wav)))
+                .transpose()?,
         })
     }
 
@@ -444,12 +453,21 @@ impl SerializedVideo {
             .iter()
             .map(|s| decode_png_base64(s))
             .collect::<Result<Vec<_>>>()?;
+        let audio = self
+            .audio
+            .map(|wav| {
+                let wav = BASE64
+                    .decode(wav)
+                    .context("base64 decoding a video's sound")?;
+                AudioInput::from_bytes(&wav).context("reading a video's sound")
+            })
+            .transpose()?;
         Ok(VideoInput {
             frames,
             fps: self.fps,
             total_num_frames: self.total_num_frames,
             sampled_indices: self.sampled_indices,
-            audio: None,
+            audio,
         })
     }
 }
@@ -508,5 +526,43 @@ mod tests {
         );
         assert!(!store.held_by_other("session_a", OWNER));
         assert!(store.delete("session_a", OWNER));
+    }
+
+    #[test]
+    fn a_restored_video_keeps_its_sound() {
+        let sound = AudioInput {
+            samples: vec![0.1, -0.25, 1.0 / 3.0, -1.0],
+            sample_rate: 16_000,
+            channels: 2,
+        };
+        let silent = VideoInput::from_frames(vec![DynamicImage::new_rgb8(2, 2)], 2.0, None);
+        let empty = AudioInput {
+            samples: Vec::new(),
+            ..sound.clone()
+        };
+        let with = |audio| VideoInput {
+            audio: Some(audio),
+            ..silent.clone()
+        };
+        let videos = vec![with(sound), silent.clone(), with(empty)];
+        let entry = AgenticSessionEntry::new(conversation(), Vec::new(), videos.clone());
+        let mut written =
+            serde_json::to_value(SerializedSession::from_entry(&entry).unwrap()).unwrap();
+        // a video without sound is written as it was before sound was kept
+        assert!(written["videos"][1].get("audio").is_none());
+        let read = |json: &serde_json::Value| {
+            serde_json::from_value::<SerializedSession>(json.clone())
+                .unwrap()
+                .into_entry()
+                .unwrap()
+                .videos
+        };
+        assert!(read(&written) == videos);
+
+        written["videos"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("audio");
+        assert!(read(&written)[0] == silent);
     }
 }

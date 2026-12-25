@@ -67,6 +67,23 @@ impl AudioInput {
         })
     }
 
+    /// The samples as a WAV file of 32-bit floats, which reads back to exactly these.
+    pub fn to_wav(&self) -> Result<Vec<u8>> {
+        let spec = hound::WavSpec {
+            channels: self.channels,
+            sample_rate: self.sample_rate,
+            bits_per_sample: u32::BITS as u16,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut wav = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut wav, spec)?;
+        for &sample in &self.samples {
+            writer.write_sample(sample)?;
+        }
+        writer.finalize()?;
+        Ok(wav.into_inner())
+    }
+
     /// Decode audio bytes using `symphonia`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         Self::from_bytes_limited(bytes, MAX_DECODED_AUDIO_SAMPLES)
