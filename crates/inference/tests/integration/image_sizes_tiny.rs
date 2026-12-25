@@ -1,0 +1,252 @@
+//! Pictures of extreme shapes through every model that reads images and has a tiny checkpoint: each is answered, or
+//! refused as a bad request that names its size, and the engine answers on.
+
+use std::path::Path;
+use std::time::Duration;
+
+use inference::error::Error;
+use inference::{
+    ApiErrorKind, EmbeddingModelBuilder, EmbeddingPart, Model, ModelDType, MultimodalModelBuilder,
+    VideoInput,
+};
+use tokio::task::JoinSet;
+
+use crate::small_vlm_tiny::{FIXTURES, copied, picture};
+use crate::tiny_harness::{image_request, video_request};
+
+#[path = "../support/deepseek_ocr_tiny.rs"]
+mod deepseek_ocr;
+#[path = "../support/gemma3_tiny.rs"]
+mod gemma3;
+#[path = "../support/granite4_vision_tiny.rs"]
+mod granite4_vision;
+#[path = "../support/llava_tiny.rs"]
+mod llava;
+#[path = "../support/muse_glimmer_tiny.rs"]
+mod muse_glimmer;
+#[path = "../support/paddleocr_vl_tiny.rs"]
+mod paddleocr_vl;
+#[path = "../support/qwen_vl_tiny.rs"]
+mod qwen_vl;
+
+type Size = (u32, u32);
+type Build = fn() -> anyhow::Result<tempfile::TempDir>;
+
+const PLAIN: Size = (56, 56);
+const THIN: [Size; 3] = [(1, 4000), (4000, 1), (2, 3000)];
+const TALL: [Size; 2] = [(1, 4000), (2, 3000)];
+const SMALL: [Size; 4] = [(1, 1), (3, 7), (1, 200), (200, 1)];
+// these turn a longer picture into thousands of tokens
+const MANY_TOKENS: [&str; 2] = ["step3p7", "step3_vl"];
+const SHORTER: [Size; 2] = [(1, 1000), (1000, 1)];
+const FRAMES: usize = 2;
+const FPS: f64 = 2.0;
+const PATIENCE: Duration = Duration::from_secs(120);
+// what the thin pictures' tokens fit in
+const CONTEXT: usize = 4096;
+const AT_ONCE: usize = 4;
+
+const VIDEO_MODELS: [&str; 19] = [
+    "qwen2_vl",
+    "qwen2_5_vl",
+    "qwen3_vl",
+    "qwen3_vl_moe",
+    "qwen3_5_moe",
+    "exaone4_5",
+    "muse_glimmer",
+    "nemotron_omni",
+    "kimi_k25",
+    "glm4v",
+    "glm_ocr",
+    "glm5v_built",
+    "glm5_next_vl",
+    "minimax_m3_vl",
+    "muse_spark",
+    "qwen3_omni",
+    "qwen2_5_omni",
+    "minicpmv4_7_moe",
+    "mimo_v2_mm",
+];
+
+// what a model's published processor refuses; every other size has an answer
+fn refused(name: &str, video: bool) -> Vec<Size> {
+    match name {
+        "qwen2_vl" | "qwen2_5_vl" | "qwen3_vl" | "qwen3_vl_moe" | "qwen3_5_moe" | "exaone4_5"
+        | "paddleocr_vl" | "glm4v" | "glm_ocr" | "minimax_m3_vl" | "sensenova_u1"
+        | "qwen3_omni" | "qwen2_5_omni" | "mimo_v2_mm" | "ling3_vl" | "hunyuan_vl"
+        | "lighton_ocr3" | "dots_ocr" | "dots3_note" | "sarashina2_vision" => THIN.to_vec(),
+        "nemotron_omni" if !video => THIN.to_vec(),
+        "deepseek_ocr" | "deepseek_v4_vl" => TALL.to_vec(),
+        "lighton_ocr" => [&THIN[..], &SMALL[..]].concat(),
+        _ => Vec::new(),
+    }
+}
+
+fn built() -> Vec<(&'static str, Build)> {
+    vec![
+        ("gemma3", gemma3::tiny_gemma3),
+        ("qwen2_vl", qwen_vl::tiny_qwen2_vl),
+        ("qwen2_5_vl", qwen_vl::tiny_qwen2_5_vl),
+        ("qwen3_vl", qwen_vl::tiny_qwen3_vl),
+        ("qwen3_vl_moe", qwen_vl::tiny_qwen3_vl_moe),
+        ("qwen3_5_moe", qwen_vl::tiny_qwen3_5_moe),
+        ("exaone4_5", qwen_vl::tiny_exaone4_5),
+        ("paddleocr_vl", paddleocr_vl::tiny_checkpoint),
+        ("deepseek_ocr", deepseek_ocr::tiny_checkpoint),
+        ("granite4_vision", granite4_vision::tiny_checkpoint),
+        ("llava15", llava::tiny_llava15),
+        ("llava_next", llava::tiny_llava_next),
+        ("muse_glimmer", muse_glimmer::tiny_muse_glimmer),
+        ("nemotron_omni", crate::nemotron_omni_tiny::checkpoint),
+        ("inkling2", crate::inkling2_tiny::vision_checkpoint),
+        ("kimi_vl", crate::kimi_vl_tiny::build_tiny_kimi_vl),
+        ("kimi_k25", || {
+            crate::kimi_vl_tiny::build_tiny_k25_int4(true)
+        }),
+        ("kimi_k3", || {
+            crate::kimi_k3_vl_tiny::build_tiny_kimi_k3_vl(1)
+        }),
+        ("glm4v", || {
+            Ok(crate::glm4v_tiny::build_tiny_glm4v(false, 1)?.0)
+        }),
+        ("glm_ocr", || {
+            Ok(crate::glm4v_tiny::build_tiny_glm4v(true, 1)?.0)
+        }),
+        ("glm5v_built", || {
+            Ok(crate::glm5v_tiny::build_tiny_glm5v(false)?.0)
+        }),
+        ("glm5_next_vl", || {
+            Ok(crate::glm5_next_vl_tiny::build_tiny_glm5_next_vl(false)?.0)
+        }),
+        ("minimax_m3_vl", || {
+            Ok(crate::minimax_m3_vl_tiny::build_tiny_minimax_m3_vl(1)?.0)
+        }),
+        ("deepseek_v4_vl", || {
+            Ok(crate::deepseek_v4_vl_tiny::build_tiny_dsv4_vl(1, 0.0)?.0)
+        }),
+    ]
+}
+
+fn lengthen(config: &mut serde_json::Value) {
+    for (key, value) in config.as_object_mut().into_iter().flatten() {
+        if key == "max_position_embeddings" {
+            *value = CONTEXT.into();
+        }
+        lengthen(value);
+    }
+}
+
+// a prefix kept from one picture's prompt would change how the next is prepared
+async fn load(dir: &Path) -> anyhow::Result<Model> {
+    let path = dir.join("config.json");
+    let mut config = serde_json::from_slice(&std::fs::read(&path)?)?;
+    lengthen(&mut config);
+    std::fs::write(path, config.to_string())?;
+    let builder = MultimodalModelBuilder::new(dir.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_prefix_cache_n(None)
+        .with_force_cpu();
+    Ok(builder.build().await?)
+}
+
+async fn ask(model: &Model, size: Size, video: bool) -> Result<(), Error> {
+    let request = if video {
+        let clip = VideoInput::from_frames(vec![picture(size); FRAMES], FPS, None);
+        video_request("Watch.", vec![clip], 1)
+    } else {
+        image_request("Describe.", vec![picture(size)], 1)
+    };
+    model.send_chat_request(request).await.map(|_| ())
+}
+
+// what is wrong with the answer, if anything
+async fn fault(model: &Model, size: Size, video: bool, refused: bool) -> Option<String> {
+    let answer = tokio::time::timeout(PATIENCE, ask(model, size, video)).await;
+    let named = format!("{}x{}", size.0, size.1);
+    match answer {
+        Err(_) => Some("no answer".to_string()),
+        Ok(Ok(())) => refused.then(|| "answered".to_string()),
+        Ok(Err(Error::Api(e))) if e.kind == ApiErrorKind::InvalidRequest => {
+            (!refused || !e.message.contains(&named)).then(|| format!("refused: {}", e.message))
+        }
+        Ok(Err(e)) => Some(e.to_string()),
+    }
+}
+
+async fn faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
+    let mut faults = Vec::new();
+    let model = load(dir.path()).await?;
+    let long = if MANY_TOKENS.contains(&name.as_str()) {
+        &SHORTER[..]
+    } else {
+        &THIN[..]
+    };
+    for video in [false, true] {
+        if video && !VIDEO_MODELS.contains(&name.as_str()) {
+            continue;
+        }
+        let refused = refused(&name, video);
+        for size in [long, &SMALL[..], &[PLAIN]].concat() {
+            if let Some(fault) = fault(&model, size, video, refused.contains(&size)).await {
+                let kind = if video { "video" } else { "image" };
+                faults.push(format!("{name} {kind} {}x{}: {fault}", size.0, size.1));
+            }
+        }
+    }
+    Ok(faults)
+}
+
+async fn assert_faultless(
+    checkpoints: Vec<(String, anyhow::Result<tempfile::TempDir>)>,
+) -> anyhow::Result<()> {
+    let mut found = Vec::new();
+    let mut running = JoinSet::new();
+    for (name, dir) in checkpoints {
+        if running.len() == AT_ONCE {
+            found.extend(running.join_next().await.expect("one runs")??);
+        }
+        running.spawn(faults(name, dir?));
+    }
+    while let Some(done) = running.join_next().await {
+        found.extend(done??);
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn built_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
+    let checkpoints = built().into_iter();
+    assert_faultless(
+        checkpoints
+            .map(|(name, build)| (name.to_string(), build()))
+            .collect(),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fixture_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
+    let mut checkpoints = Vec::new();
+    for entry in std::fs::read_dir(FIXTURES)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        checkpoints.push((name, copied(&entry.path(), false)));
+    }
+    assert_faultless(checkpoints).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embedding_model_reads_every_picture() -> anyhow::Result<()> {
+    let dir = crate::embedding_gemma2_tiny::checkpoint(&serde_json::json!({}))?;
+    let builder =
+        EmbeddingModelBuilder::new(dir.path().to_string_lossy()).with_dtype(ModelDType::F32);
+    let model = builder.with_force_cpu().build().await?;
+    for size in [&THIN[..], &SMALL[..], &[PLAIN]].concat() {
+        let embedded = model
+            .embed_parts(vec![EmbeddingPart::Image(picture(size))])
+            .await;
+        embedded.map_err(|e| anyhow::anyhow!("{}x{}: {e}", size.0, size.1))?;
+    }
+    Ok(())
+}

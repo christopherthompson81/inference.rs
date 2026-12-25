@@ -216,3 +216,50 @@ with floor division as its own code does, and Kimi and GLM pad on the right and 
 Change: none but the test, which only the resize had before.
 
 Left: a picture so thin that its short side rounds to 0 (1 x 4000) panics in `pil.rs`. Pillow raises an error there.
+
+## Run 12 - 2026-12-25 06:06
+
+Question: which image and video inputs panic, or answer with a server error, on 1x1, 1x4000, 4000x1, 2x3000, 3000x2, 3x7, 1x200 and
+200x1, and what does a panic do to the engine?
+
+Command: a sweep of the 24 tiny checkpoints the tests build, every `small_vlm_tiny` fixture and EmbeddingGemma 2, each size as an
+image and as a two-frame video, on the CPU; the processors of `image_processor_tests.json` alone, as they have no tiny checkpoint;
+Transformers 5.19's processors on the same sizes. The other inputs (layout, 3D, HiDream) by reading, then unit tests.
+
+Finding, the engine: a panic in a processor ends the engine's thread. The bad request and a good one in flight both get a 500, the
+next one a 503, and the one after that starts the engine again. DeepSeek-OCR then answers as before. A model with a hybrid cache
+(DeepSeek V4) does not: after one more answer every request fails with "recurrent slot owner Sequence(1) already has an
+allocation", until the process is restarted. The restarted engine numbers its sequences from the start over the old cache.
+
+Finding, the sizes, before the change:
+
+| what | sizes | was | now |
+|---|---|---|---|
+| DeepSeek-OCR, DeepSeek V4 VL | 1x4000, 2x3000 | panic, a resize to a width of 0 | 400 |
+| Nemotron-H Omni | the four thin ones | panic, a grid of 0 patches scaled up | 400 |
+| Phi-3-V | the four thin ones | panic, a resize to a height of 0 | 400 |
+| Idefics2, splitting | 1x1, 1x200, 1x4000 | panic, a left half without pixels | 400 |
+| Phi-4-MM | the thin ones, 1x200, 200x1 | 500 | 400 |
+| PaddleOCR-VL, GLM-4V, GLM-OCR, MiniMax M3 VL, MiMo V2 | the four thin ones, images and videos | 500, a ratio past 200 | 400 |
+| Qwen2-VL to 3.5 and EXAONE 4.5 | videos of 1x200, 200x1 | 500, the second frame resized from the first one's result | answered |
+| Qwen2-VL, 2.5-VL, EXAONE 4.5, Youtu-VL | images of one merged token | 500, the merger squeezed the token's axis away | answered |
+| DocLayout-YOLO | 1x4000, 4000x1 | panic (1x4000) | 400 |
+| JoVox, TRELLIS.2 | 1x4000 | panic in the shrink to 1024 | the job fails with the size |
+| TRELLIS.2 | an object of one or two pixels | panic, an empty crop | the job fails with the size |
+| WorldMirror frames | thin | panic, a resize to a side of 0 | the job fails with the size |
+| Qwen with `max_edge` | thin | panic, a side cut to 0 | one pixel is kept |
+
+Every refusal names the picture's size now, which the ratio messages of the Qwen family, the omni models, dots.ocr and Sarashina2
+did not. The other models answer all eight sizes, or refused them properly before (SenseNova U1, Ling 3.0 VL, HunyuanVL, LightOnOCR).
+
+Left as they are, since these sizes work: Idefics2 answers 200x1 and 4000x1, whose upper halves have no pixels, and DeepSeek-OCR
+4000x1, whose overview is all padding; the published processors refuse them. Pixtral's published processor refuses 1x4000 too.
+
+Not size faults, found on the way: MiniMax M3 VL fails every second image request with "The number of ... tokens (4) must match the
+number of images (1)" when the prompt's start comes from the prefix cache, as it counts placeholders again in the expanded prompt (the
+test turns the prefix cache off). An image whose tokens go past the model's context is a 500, "RoPE position 256 exceeds cache rows
+256", not a 400. A video sent to Kimi-VL is a 500. IDOL enlarges an image to a short side of 1024, so 1x4000 would take 16 GB.
+
+Change: `unusable_image` and `validate_media_dimensions` at each of these places. `image_sizes_tiny` asks every tiny model all the
+sizes and a plain picture after them, with the refusals in one table; `a_picture_of_any_shape_is_read_or_refused` does it for the
+processors without a tiny model. With the changes undone, 11 of the tests fail.

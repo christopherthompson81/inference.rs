@@ -36,24 +36,28 @@ fn round_half_even(x: f64) -> usize {
 }
 
 /// `ImageOps.pad(image, (size, size), color)`: fit inside the square, centered on the gray.
-fn pad_square(image: &RgbImage, size: usize) -> RgbImage {
+fn pad_square(image: &RgbImage, size: usize) -> Option<RgbImage> {
     let (w, h) = (image.width() as usize, image.height() as usize);
-    let mut out = RgbImage::from_pixel(size as u32, size as u32, image::Rgb([PAD_GRAY; 3]));
-    let (fitted, x, y) = match w.cmp(&h) {
-        std::cmp::Ordering::Equal => return resize(image, size, size),
+    let ((width, height), x, y) = match w.cmp(&h) {
+        std::cmp::Ordering::Equal => return Some(resize(image, size, size)),
         std::cmp::Ordering::Greater => {
             let height = round_half_even(h as f64 / w as f64 * size as f64);
             let y = round_half_even((size - height) as f64 * 0.5);
-            (resize(image, size, height), 0, y)
+            ((size, height), 0, y)
         }
         std::cmp::Ordering::Less => {
             let width = round_half_even(w as f64 / h as f64 * size as f64);
             let x = round_half_even((size - width) as f64 * 0.5);
-            (resize(image, width, size), x, 0)
+            ((width, size), x, 0)
         }
     };
+    if width == 0 {
+        return None;
+    }
+    let mut out = RgbImage::from_pixel(size as u32, size as u32, image::Rgb([PAD_GRAY; 3]));
+    let fitted = resize(image, width, height);
     image::imageops::replace(&mut out, &fitted, x as i64, y as i64);
-    out
+    Some(out)
 }
 
 /// The `(columns, rows)` grids of `MIN_TILES..=max_tiles` tiles, fewest tiles first.
@@ -92,17 +96,18 @@ fn closest_grid(width: usize, height: usize, tiling: Tiling) -> (usize, usize) {
     best
 }
 
-pub fn image_views(image: &DynamicImage, tiling: Tiling) -> ImageViews {
+/// `None` for an image too narrow to keep a pixel of its width.
+pub fn image_views(image: &DynamicImage, tiling: Tiling) -> Option<ImageViews> {
     let tile = tiling.tile;
     let image = image.to_rgb8();
     let (width, height) = (image.width() as usize, image.height() as usize);
-    let global = pad_square(&image, tiling.base);
+    let global = pad_square(&image, tiling.base)?;
     if width <= tile && height <= tile {
-        return ImageViews {
+        return Some(ImageViews {
             global,
             tiles: Vec::new(),
             grid: (1, 1),
-        };
+        });
     }
     let (cols, rows) = closest_grid(width, height, tiling);
     let resized = resize(&image, tile * cols, tile * rows);
@@ -119,11 +124,11 @@ pub fn image_views(image: &DynamicImage, tiling: Tiling) -> ImageViews {
             .to_image()
         })
         .collect();
-    ImageViews {
+    Some(ImageViews {
         global,
         tiles,
         grid: (cols, rows),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -146,11 +151,11 @@ mod tests {
         assert_eq!(closest_grid(1300, 1300, OCR), (2, 2));
         assert_eq!(closest_grid(1400, 1400, OCR), (3, 3));
         let small = DynamicImage::ImageRgb8(RgbImage::new(600, 400));
-        let views = image_views(&small, OCR);
+        let views = image_views(&small, OCR).unwrap();
         assert!(views.tiles.is_empty());
         assert_eq!(views.grid, (1, 1));
         let page = DynamicImage::ImageRgb8(RgbImage::new(1240, 1600));
-        let views = image_views(&page, OCR);
+        let views = image_views(&page, OCR).unwrap();
         assert_eq!(views.tiles.len(), 6);
         assert_eq!(views.global.dimensions(), (1024, 1024));
     }
@@ -159,7 +164,7 @@ mod tests {
     fn padding_centers_with_python_rounding() {
         // 1240x1600 fits as 794x1024 (793.6 rounds up), offset round(115) = 115
         let page = RgbImage::from_pixel(1240, 1600, image::Rgb([255, 255, 255]));
-        let padded = pad_square(&page, 1024);
+        let padded = pad_square(&page, 1024).unwrap();
         assert_eq!(padded.get_pixel(114, 500).0, [PAD_GRAY; 3]);
         assert_eq!(padded.get_pixel(115, 500).0, [255; 3]);
         assert_eq!(padded.get_pixel(115 + 793, 500).0, [255; 3]);

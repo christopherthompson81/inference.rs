@@ -1095,6 +1095,27 @@ mod tests {
     }
 
     #[test]
+    fn an_image_of_any_shape_is_read() {
+        let config = PreProcessorConfig::default();
+        let processor = MiniCpmOImageProcessor {
+            config: config.clone(),
+        };
+        for (width, height) in [
+            (1, 1),
+            (3, 7),
+            (1, 200),
+            (200, 1),
+            (1, 4000),
+            (4000, 1),
+            (2, 3000),
+        ] {
+            let image = DynamicImage::new_rgb8(width, height);
+            let read = processor.preprocess(vec![image], vec![], &config, &Device::Cpu, (1, 1));
+            read.unwrap_or_else(|e| panic!("{width}x{height}: {e}"));
+        }
+    }
+
+    #[test]
     fn image_slicing_matches_reference_geometry() {
         let processor = MiniCpmOImageProcessor {
             config: PreProcessorConfig::default(),

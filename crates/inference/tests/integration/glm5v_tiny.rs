@@ -87,7 +87,7 @@ fn write_glm5v_tokenizer(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_tiny_glm5v(
+pub(crate) fn build_tiny_glm5v(
     with_mtp: bool,
 ) -> anyhow::Result<(
     tempfile::TempDir,

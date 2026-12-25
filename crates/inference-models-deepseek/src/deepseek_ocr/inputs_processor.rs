@@ -9,6 +9,7 @@ use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
+    image_prompt::unusable_image,
     media::{build_mm_features_from_ranges, find_image_placeholder_ranges},
     preprocessor_config::PreProcessorConfig,
     processor::{
@@ -23,6 +24,7 @@ use super::preprocess::{Tiling, image_views};
 use super::{Config, DeepseekOcrSpecificArgs};
 
 pub const IMAGE_TOKEN: &str = "<image>";
+const MODEL: &str = "DeepSeek-OCR";
 // `BasicImageTransform`'s normalization
 const MEAN: [f64; 3] = [0.5, 0.5, 0.5];
 const STD: [f64; 3] = [0.5, 0.5, 0.5];
@@ -68,14 +70,15 @@ impl DeepseekOcrInputsProcessor {
         images: &[DynamicImage],
         config: &PreProcessorConfig,
         device: &Device,
-    ) -> Result<Preprocessed> {
+    ) -> anyhow::Result<Preprocessed> {
         let mean = config.image_mean.unwrap_or(MEAN);
         let std = config.image_std.unwrap_or(STD);
         let mut globals = Vec::with_capacity(images.len());
         let mut tiles = Vec::with_capacity(images.len());
         let mut grids = Vec::with_capacity(images.len());
         for image in images {
-            let views = image_views(image, self.tiling);
+            let views =
+                image_views(image, self.tiling).ok_or_else(|| unusable_image(MODEL, image))?;
             globals.push(to_tensor(&views.global, mean, std, device)?);
             tiles.push(if views.tiles.is_empty() {
                 None
@@ -101,7 +104,7 @@ impl DeepseekOcrInputsProcessor {
         seq: &mut dyn MediaSequence,
         config: &PreProcessorConfig,
         device: &Device,
-    ) -> Result<Arc<Preprocessed>> {
+    ) -> anyhow::Result<Arc<Preprocessed>> {
         if let Some(cached) = seq
             .multimodal()
             .cached_media

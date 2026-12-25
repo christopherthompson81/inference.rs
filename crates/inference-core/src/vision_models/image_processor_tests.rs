@@ -208,3 +208,35 @@ fn images_come_out_as_their_published_processors_make_them() -> Result<()> {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
+
+// what a processor's published code refuses, except for Idefics2 only where a crop of ours has no pixels
+#[test]
+fn a_picture_of_any_shape_is_read_or_refused() {
+    const LONG: [(u32, u32); 4] = [(1, 4000), (4000, 1), (2, 3000), (3000, 2)];
+    const SMALL: [(u32, u32); 4] = [(1, 1), (3, 7), (1, 200), (200, 1)];
+    let refused = |name: &str, size: (u32, u32)| match name {
+        "paddleocr_vl" | "phi3_vision" => LONG.contains(&size),
+        "phi4" => LONG.contains(&size) || matches!(size, (1, 200) | (200, 1)),
+        "idefics2" => size.0 == 1,
+        _ => false,
+    };
+    let reference = serde_json::from_str::<Value>(REFERENCE).unwrap();
+    let mut failures = Vec::new();
+    for (name, case) in reference.as_object().unwrap() {
+        for size in LONG.into_iter().chain(SMALL) {
+            let read = preprocess(name, &case["config"], picture(size), &Device::Cpu);
+            let named = format!("{}x{}", size.0, size.1);
+            let expected = match &read {
+                Ok(_) => !refused(name, size),
+                Err(e) => refused(name, size) && e.to_string().contains(&named),
+            };
+            if !expected {
+                failures.push(format!(
+                    "{name} {named}: {:?}",
+                    read.map(|t| t.dims().to_vec())
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

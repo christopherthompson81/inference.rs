@@ -20,7 +20,7 @@ use crate::device_map::DeviceMapper;
 use crate::gdn::RecurrentBatchKind;
 use crate::media_inputs::{
     audio_prompt::mono_clip,
-    image_prompt::{PixelDefaults, resized_rgb},
+    image_prompt::{PixelDefaults, resized_rgb, unusable_image},
     media::MultimodalPromptLayout,
     preprocessor_config::PreProcessorConfig,
     processor::{
@@ -504,7 +504,8 @@ impl OmniSpec {
             }
             OmniPixels::Own(_) => unreachable!("such a model cuts its own patches"),
         }
-        let (height, width) = smart_resize(sides, factor, min_pixels..=max_pixels)?;
+        let (height, width) = smart_resize(sides, factor, min_pixels..=max_pixels)
+            .map_err(|_| unusable_image(self.model, first))?;
         let planes = frames
             .iter()
             .map(|frame| match &self.pixels {

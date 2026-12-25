@@ -15,6 +15,7 @@ use tokenizers::Tokenizer;
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{ImagePreProcessor, PreprocessedImages},
+    image_prompt::unusable_image,
     media::build_mm_features_from_ranges,
     preprocessor_config::PreProcessorConfig,
     processor::{
@@ -33,6 +34,7 @@ use crate::vision::multimodal_layout::{
 
 use super::Phi3VisionSpecificArgs;
 
+const MODEL: &str = "Phi-3-Vision";
 const IMAGE_TAG_PATTERN: &str = r"<\|image_\d+\|>";
 
 pub struct Phi3InputsProcessor {
@@ -50,12 +52,16 @@ impl Default for Phi3InputsProcessor {
 
 type Phi3PromptTokens = (Vec<i64>, Vec<(usize, usize)>);
 
-fn phi3_image_token_count(image: &DynamicImage, config: &PreProcessorConfig) -> usize {
+fn phi3_image_token_count(
+    image: &DynamicImage,
+    config: &PreProcessorConfig,
+) -> anyhow::Result<usize> {
     let image =
-        Phi3InputsProcessor::hd_transform(image, config.num_crops.expect("Need `num_crops`"));
+        Phi3InputsProcessor::hd_transform(image, config.num_crops.expect("Need `num_crops`"))
+            .ok_or_else(|| unusable_image(MODEL, image))?;
     let h = image.height() as usize / 336;
     let w = image.width() as usize / 336;
-    (h * w + 1) * 144 + (h + 1) * 12 + 1
+    Ok((h * w + 1) * 144 + (h + 1) * 12 + 1)
 }
 
 fn phi3_prompt_tokens(
@@ -210,7 +216,7 @@ impl MultimodalInputsProcessor for Phi3InputsProcessor {
             let image_token_counts = images
                 .iter()
                 .map(|image| phi3_image_token_count(image, config))
-                .collect::<Vec<_>>();
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let detokenized = sequence_prompt(&tokenizer, &**seq)?;
             let (tokens, ranges) = phi3_prompt_tokens(
                 &tokenizer,
@@ -521,7 +527,8 @@ impl Phi3InputsProcessor {
         )
     }
 
-    fn hd_transform(img: &DynamicImage, hd_num: usize) -> DynamicImage {
+    // `None` for an image too thin to keep a pixel of its short side
+    fn hd_transform(img: &DynamicImage, hd_num: usize) -> Option<DynamicImage> {
         let (mut width, mut height) = img.dimensions();
         let mut transposed = false;
 
@@ -546,14 +553,17 @@ impl Phi3InputsProcessor {
         let new_width = (scale * 336.0) as u32;
         let new_height = (new_width as f64 / ratio) as u32;
 
+        if new_height == 0 {
+            return None;
+        }
         let resized_img = resize_exact(&img, new_width, new_height, PilFilter::Bilinear);
         let padded_img = Self::padding_336(&resized_img);
 
         if transposed {
-            return padded_img.rotate270();
+            return Some(padded_img.rotate270());
         }
 
-        padded_img
+        Some(padded_img)
     }
 }
 
@@ -595,7 +605,9 @@ impl ImagePreProcessor for Phi3InputsProcessor {
                 *image = DynamicImage::ImageRgb8(image.to_rgb8());
             }
 
-            let hd_image = Self::hd_transform(image, config.num_crops.expect("Need `num_crops`"));
+            let hd_image =
+                Self::hd_transform(image, config.num_crops.expect("Need `num_crops`"))
+                    .ok_or_else(|| inference_tensor::Error::msg(unusable_image(MODEL, image)))?;
 
             // Both hd and global have a normalization
             // Transforms for the HD image
@@ -743,7 +755,7 @@ mod tests {
             DynamicImage::new_rgb8(640, 320),
             DynamicImage::new_rgb8(320, 640),
         ] {
-            let expected = phi3_image_token_count(&image, &config);
+            let expected = phi3_image_token_count(&image, &config).unwrap();
             let preprocessed = processor
                 .preprocess(
                     vec![image],
@@ -755,5 +767,10 @@ mod tests {
                 .unwrap();
             assert_eq!(preprocessed.num_img_tokens.unwrap(), vec![expected]);
         }
+        let thin = DynamicImage::new_rgb8(1, 4000);
+        let error = phi3_image_token_count(&thin, &config).unwrap_err();
+        assert!(
+            error.is::<InputsProcessorValidationError>() && error.to_string().contains("1x4000")
+        );
     }
 }

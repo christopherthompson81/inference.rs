@@ -154,7 +154,7 @@ fn main() -> Result<()> {
         let image = image::open(path.with_extension("png"))?;
         // Bolt's budget layout gives each image one tile
         let (patches, (rows, cols)) = processor
-            .patches(&image)
+            .patches(&image)?
             .into_iter()
             .next()
             .ok_or_else(|| anyhow::anyhow!("no tile for {}", path.display()))?;

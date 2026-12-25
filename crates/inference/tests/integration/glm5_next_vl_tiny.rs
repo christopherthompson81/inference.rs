@@ -105,7 +105,7 @@ fn write_tokenizer(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_tiny_glm5_next_vl(
+pub(crate) fn build_tiny_glm5_next_vl(
     with_mtp: bool,
 ) -> anyhow::Result<(tempfile::TempDir, HashMap<String, Tensor>, String)> {
     let dir = tempfile::tempdir()?;

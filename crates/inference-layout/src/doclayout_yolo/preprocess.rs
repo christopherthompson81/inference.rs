@@ -137,6 +137,13 @@ pub fn resize_linear(img: &RgbImage, out_w: usize, out_h: usize) -> Vec<u8> {
 pub fn preprocess(img: &RgbImage, size: usize, device: &Device) -> Result<(Tensor, Letterbox)> {
     let lb = Letterbox::new(img.dimensions(), size);
     let resized = lb.resized;
+    if resized.0 == 0 || resized.1 == 0 {
+        inference_tensor::bail!(
+            "DocLayout-YOLO cannot read an image of {}x{} pixels",
+            img.width(),
+            img.height()
+        );
+    }
     let pixels = if resized == (img.width() as usize, img.height() as usize) {
         img.as_raw().clone()
     } else {
@@ -155,4 +162,22 @@ pub fn preprocess(img: &RgbImage, size: usize, device: &Device) -> Result<(Tenso
         }
     }
     Ok((Tensor::from_vec(planes, (3, h, w), device)?, lb))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thin_page_is_refused() {
+        let read =
+            |width, height| preprocess(&RgbImage::new(width, height), INPUT_SIZE, &Device::Cpu);
+        for (width, height) in [(1, 4000), (4000, 1), (1, 3000)] {
+            let error = read(width, height).err().unwrap();
+            assert!(error.to_string().contains(&format!("{width}x{height}")));
+        }
+        for size in [(1, 1), (3, 7), (1, 200), (200, 1), (2, 3000)] {
+            read(size.0, size.1).unwrap();
+        }
+    }
 }

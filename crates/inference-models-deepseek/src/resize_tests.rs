@@ -3,7 +3,7 @@
 
 use image::{DynamicImage, Rgb, RgbImage};
 use inference_json::FromJson;
-use inference_tensor::{DType, Device, Result};
+use inference_tensor::{DType, Device};
 
 use crate::{deepseek_v4_vl, glm4v, glm5_next_vl};
 
@@ -66,13 +66,13 @@ fn glm5_next_resizes_as_its_processor() {
 }
 
 #[test]
-fn deepseek_v4_resizes_as_its_processor() -> Result<()> {
+fn deepseek_v4_resizes_as_its_processor() -> anyhow::Result<()> {
     const PATCH: usize = 14;
     let config = deepseek_v4_vl::DeepseekV4VisionConfig::from_json(
         &serde_json::json!({"hidden_size": 64, "vision_max_n_token": 1024, "vision_min_pixels": 0, "vision_max_wh_ratio": 20}),
     )
     .map_err(inference_tensor::Error::wrap)?;
-    let resized = |width: u32| -> Result<RgbImage> {
+    let resized = |width: u32| -> anyhow::Result<RgbImage> {
         let (patches, rows, columns) = deepseek_v4_vl::preprocess::preprocess_image(
             &picture(width, 90),
             &config,
@@ -126,7 +126,7 @@ struct PadReference {
 }
 
 #[test]
-fn deepseek_v4_pads_as_its_processor() -> Result<()> {
+fn deepseek_v4_pads_as_its_processor() -> anyhow::Result<()> {
     let reference: PadReference =
         serde_json::from_str(include_str!("image_pad_tests.json")).unwrap();
     let mut config = reference.config;

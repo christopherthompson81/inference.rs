@@ -471,6 +471,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reference_of_any_shape_is_read_or_refused() {
+        for (width, height) in [
+            (1, 1),
+            (3, 7),
+            (1, 200),
+            (200, 1),
+            (1, 4000),
+            (4000, 1),
+            (2, 3000),
+        ] {
+            let image = DynamicImage::ImageRgb8(RgbImage::new(width, height));
+            let read = References::prepare(&[image], Some((512, 512)), 512, &Device::Cpu);
+            let thin = width.max(height) > 7;
+            assert_eq!(read.is_err(), thin, "{width}x{height}");
+        }
+    }
+
+    #[test]
     fn fit_keeps_the_area_patch_aligned() {
         let img = RgbImage::from_fn(1792, 2304, |x, y| image::Rgb([x as u8, y as u8, 7]));
         let fit = Fit::plan(1792, 2304, 1024).unwrap();

@@ -3,9 +3,10 @@ use inference_tensor::Device;
 use inference_vision::PilFilter;
 
 use crate::media_inputs::{
-    image_prompt::{ImagePrompt, PixelDefaults, PreparedImage, PromptToken, resized_rgb},
+    image_prompt::{
+        ImagePrompt, PixelDefaults, PreparedImage, PromptToken, resized_rgb, unusable_image,
+    },
     preprocessor_config::PreProcessorConfig,
-    processor::InputsProcessorValidationError,
     vision_common::{
         OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, normalize_rgb_chw, patchify_spatial_merge_tensor,
     },
@@ -64,7 +65,7 @@ impl ImagePrompt for DotsOcrImagePrompt {
             patch * merge,
             pixels,
         )
-        .map_err(|error| InputsProcessorValidationError(error.to_string()))?;
+        .map_err(|_| unusable_image(MODEL, image))?;
         let pixels = normalize_rgb_chw(
             &resized_rgb(image, (height, width), config, &PIXELS)?,
             config.image_mean.unwrap_or(PIXELS.mean),

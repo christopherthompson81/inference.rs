@@ -10,6 +10,7 @@ use tokenizers::Tokenizer;
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{ImagePreProcessor, PreprocessedImages},
+    image_prompt::unusable_image,
     media::find_image_placeholder_ranges,
     preprocessor_config::PreProcessorConfig,
     processor::{
@@ -27,6 +28,7 @@ use crate::vision::multimodal_layout::{
 };
 
 const IMAGE_TOKEN: &str = "<image>";
+const MODEL: &str = "Idefics2";
 const SPLIT_IMAGE_COUNT: usize = 5;
 
 pub struct Idefics2ImageProcessor {
@@ -264,6 +266,15 @@ fn image_item_selection(
     Ok(selection)
 }
 
+// the crops of an image's left half have no pixels when it is one wide
+fn check_sizes(images: &[DynamicImage], subimages_per_image: usize) -> anyhow::Result<()> {
+    let thin = |image: &&DynamicImage| subimages_per_image > 1 && image.width() < 2;
+    match images.iter().find(thin) {
+        Some(image) => Err(unusable_image(MODEL, image)),
+        None => Ok(()),
+    }
+}
+
 impl MultimodalInputsProcessor for Idefics2ImageProcessor {
     fn prepare_for_paged_prompt_planning(
         &self,
@@ -284,6 +295,7 @@ impl MultimodalInputsProcessor for Idefics2ImageProcessor {
         let subimages_per_image = subimages_per_image(config);
 
         for seq in input_seqs.iter_mut() {
+            check_sizes(seq.images().unwrap_or_default(), subimages_per_image)?;
             if seq.mm_features().is_empty()
                 && let Some(hashes) = seq.image_hashes().map(<[u64]>::to_vec)
             {
@@ -560,6 +572,7 @@ impl ImagePreProcessor for Idefics2ImageProcessor {
         (_bs, _max_num_images): (usize, usize),
     ) -> Result<PreprocessedImages> {
         assert!(videos.is_empty());
+        check_sizes(&images, subimages_per_image(config)).map_err(inference_tensor::Error::msg)?;
 
         if config.do_convert_rgb.is_some_and(|x| x) {
             for image in images.iter_mut() {
@@ -651,6 +664,16 @@ mod tests {
 
     use super::*;
     use crate::vision::multimodal_layout::MultimodalEncoderOutputs;
+
+    #[test]
+    fn an_image_without_a_left_half_is_a_bad_request() {
+        let narrow = [DynamicImage::new_rgb8(1, 200)];
+        let error = check_sizes(&narrow, SPLIT_IMAGE_COUNT).unwrap_err();
+        assert!(error.is::<InputsProcessorValidationError>());
+        assert!(error.to_string().contains("1x200"));
+        check_sizes(&narrow, 1).unwrap();
+        check_sizes(&[DynamicImage::new_rgb8(2, 200)], SPLIT_IMAGE_COUNT).unwrap();
+    }
 
     #[test]
     fn split_images_group_placeholder_spans_by_original_item() {

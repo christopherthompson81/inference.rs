@@ -28,7 +28,7 @@ use crate::media_inputs::{
     video::VideoFrameSampling,
     vision_common::{
         cached_or_preprocess, finalize_vision_inputs, normalize_rgb_chw,
-        patchify_spatial_merge_tensor, prepare_media_sequences,
+        patchify_spatial_merge_tensor, prepare_media_sequences, validate_media_dimensions,
     },
 };
 use crate::model::recurrent_batch_kind_for_input;
@@ -222,6 +222,7 @@ impl Glm4vInputsProcessor {
         let mut img_clips = Vec::new();
         let image_hashes = seq.image_hashes().map(<[u64]>::to_vec).unwrap_or_default();
         if let Some(raw_images) = seq.take_images() {
+            validate_media_dimensions(&raw_images, true)?;
             for (idx, img) in raw_images.iter().enumerate() {
                 let (w, h) = (img.width() as usize, img.height() as usize);
                 let (target_h, target_w) =
@@ -256,6 +257,7 @@ impl Glm4vInputsProcessor {
                 if video.frames.is_empty() {
                     continue;
                 }
+                validate_media_dimensions(&video.frames[..1], true)?;
                 let raw_len = video.frames.len();
                 let vid_frame_hashes = video_hashes
                     .get(video_hash_cursor..video_hash_cursor + raw_len)

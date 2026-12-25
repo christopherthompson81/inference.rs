@@ -1173,7 +1173,7 @@ pub(crate) fn frames_to_patches(
     config: &PreProcessorConfig,
     layout: &PatchLayout,
     device: &Device,
-    (mut height, mut width): (u32, u32),
+    (height, width): (u32, u32),
     resize: &dyn Fn(usize, usize) -> inference_tensor::Result<(usize, usize)>,
 ) -> inference_tensor::Result<(Tensor, (u32, u32, u32))> {
     let PatchLayout {
@@ -1196,14 +1196,15 @@ pub(crate) fn frames_to_patches(
             .map_err(inference_tensor::Error::msg)
     };
     let mut processed_images = Vec::new();
-    for mut image in images {
-        image = resized(&image, (height as usize, width as usize))?;
-        if config.do_resize.is_none() || config.do_resize.is_some_and(|x| x) {
-            let (resized_height, resized_width) = resize(height as usize, width as usize)?;
-            height = resized_height as u32;
-            width = resized_width as u32;
-            image = resized(&image, (resized_height, resized_width))?;
-        }
+    let source = (height as usize, width as usize);
+    let (height, width) = if config.do_resize.unwrap_or(true) {
+        resize(source.0, source.1)?
+    } else {
+        source
+    };
+    for image in images {
+        let image = resized(&image, source)?;
+        let image = resized(&image, (height, width))?;
         let to_tensor_rescale = Transforms {
             input: &ToTensor,
             inner_transforms: &[],
@@ -1235,8 +1236,8 @@ pub(crate) fn frames_to_patches(
     }
     let channel = patches.dim(1)?;
     let grid_t = patches.dim(0)? / temporal_patch_size;
-    let grid_h = height as usize / patch_size;
-    let grid_w = width as usize / patch_size;
+    let grid_h = height / patch_size;
+    let grid_w = width / patch_size;
     patches = patches.reshape(&[
         grid_t,
         temporal_patch_size,

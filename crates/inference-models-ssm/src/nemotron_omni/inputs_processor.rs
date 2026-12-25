@@ -15,6 +15,7 @@ use tokenizers::Tokenizer;
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     audio_prompt::{active_clip_range, mono_clips},
+    image_prompt::unusable_image,
     media::{MultimodalPromptLayout, find_placeholder_delimited_ranges},
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
@@ -201,13 +202,14 @@ pub fn tile_grid((width, height): (usize, usize), size: usize, max_tiles: usize)
     best
 }
 
-/// `(rows, cols)` of the tile an `width x height` image is resized to, as NVIDIA's processor picks it.
+/// `(rows, cols)` of the tile an `width x height` image is resized to, as NVIDIA's processor picks it; `None` for one too
+/// thin to get a patch, where that processor divides by zero.
 pub fn target_grid(
     (width, height): (usize, usize),
     patch_size: usize,
     merge: usize,
     (min_patches, max_patches): (usize, usize),
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
     let budget = max_patches;
     // Python's `round(x + 0.5)`, ties to even
     let closest = |side: usize| (side as f64 / patch_size as f64 + 0.5).round_ties_even();
@@ -215,6 +217,9 @@ pub fn target_grid(
     let factor = (budget as f64 / (closest_h * closest_w)).sqrt().min(1.0);
     let mut rows = (factor * closest_h).floor() as usize;
     let mut cols = (factor * closest_w).floor() as usize;
+    if rows * cols == 0 {
+        return None;
+    }
     if budget > min_patches && rows * cols < min_patches {
         let up = (min_patches as f64 / (rows * cols) as f64).sqrt();
         rows = (up * rows as f64).ceil() as usize;
@@ -234,8 +239,11 @@ pub fn target_grid(
             cols = merge.max(cols - cols % merge);
         }
     }
-    (rows, cols)
+    Some((rows, cols))
 }
+
+/// A tile's normalized patches and its (rows, cols) grid.
+pub type Tile = (Vec<f32>, (usize, usize));
 
 impl NemotronOmniInputsProcessor {
     pub fn new(cfg: &Config, max_tiles: Option<usize>) -> Result<Self> {
@@ -297,17 +305,18 @@ impl NemotronOmniInputsProcessor {
     }
 
     /// One image's tiles, in order: each tile's normalized `(rows * cols, 3 * patch * patch)` patches and its grid.
-    pub fn patches(&self, image: &DynamicImage) -> Vec<(Vec<f32>, (usize, usize))> {
+    pub fn patches(&self, image: &DynamicImage) -> anyhow::Result<Vec<Tile>> {
         let (planes, (height, width)) = planes(image);
         let resized = |out: (usize, usize)| resized(&planes, (height, width), out);
         let p = self.patch_size;
         match self.layout {
             ImageLayout::Budget { min, max } => {
-                let (rows, cols) = target_grid((width, height), p, self.merge, (min, max));
+                let (rows, cols) = target_grid((width, height), p, self.merge, (min, max))
+                    .ok_or_else(|| unusable_image(MODEL, image))?;
                 let out = (rows * p, cols * p);
                 let mut patches = Vec::new();
                 self.window(&resized(out), out, (0, 0), (rows, cols), &mut patches);
-                vec![(patches, (rows, cols))]
+                Ok(vec![(patches, (rows, cols))])
             }
             ImageLayout::Tiles {
                 size,
@@ -337,7 +346,7 @@ impl NemotronOmniInputsProcessor {
                     );
                     tiles.push((patches, grid));
                 }
-                tiles
+                Ok(tiles)
             }
         }
     }
@@ -449,7 +458,7 @@ impl NemotronOmniInputsProcessor {
         let mut rows = Vec::new();
         for (index, image) in seq.clone_images().unwrap_or_default().iter().enumerate() {
             let start = tiles.len();
-            for (patches, grid) in self.patches(image) {
+            for (patches, grid) in self.patches(image)? {
                 all.extend(patches);
                 rows.extend([index as u32, grid.0 as u32, grid.1 as u32]);
                 tiles.push(grid);
@@ -1075,13 +1084,13 @@ mod tests {
     // grids NVIDIA's `_compute_target_patches` gives for the same sizes
     #[test]
     fn the_tile_follows_the_reference_patch_budget() {
-        assert_eq!(target_grid((500, 375), 16, 2, BUDGET), (28, 38));
-        assert_eq!(target_grid((640, 480), 16, 2, BUDGET), (30, 40));
-        assert_eq!(target_grid((4000, 3000), 16, 2, BUDGET), (100, 132));
+        assert_eq!(target_grid((500, 375), 16, 2, BUDGET), Some((28, 38)));
+        assert_eq!(target_grid((640, 480), 16, 2, BUDGET), Some((30, 40)));
+        assert_eq!(target_grid((4000, 3000), 16, 2, BUDGET), Some((100, 132)));
         // 31 patches exactly: Python's round(31.5) is 32
-        assert_eq!(target_grid((496, 1024), 16, 2, BUDGET), (64, 32));
-        assert_eq!(target_grid((496, 496), 16, 2, BUDGET), (32, 32));
-        assert_eq!(target_grid((100, 5000), 16, 2, BUDGET), (314, 8));
-        assert_eq!(target_grid((30, 30), 16, 2, BUDGET), (32, 32));
+        assert_eq!(target_grid((496, 1024), 16, 2, BUDGET), Some((64, 32)));
+        assert_eq!(target_grid((496, 496), 16, 2, BUDGET), Some((32, 32)));
+        assert_eq!(target_grid((100, 5000), 16, 2, BUDGET), Some((314, 8)));
+        assert_eq!(target_grid((30, 30), 16, 2, BUDGET), Some((32, 32)));
     }
 }

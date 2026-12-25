@@ -114,7 +114,7 @@ fn write_extended_tokenizer(dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_tiny_minimax_m3_vl(
+pub(crate) fn build_tiny_minimax_m3_vl(
     seed: u64,
 ) -> anyhow::Result<(tempfile::TempDir, HashMap<String, Tensor>, String)> {
     let dir = tempfile::tempdir()?;

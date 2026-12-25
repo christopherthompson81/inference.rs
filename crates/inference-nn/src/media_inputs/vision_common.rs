@@ -61,7 +61,8 @@ pub fn validate_media_dimensions(images: &[DynamicImage], resized: bool) -> anyh
         let aspect_ratio = f64::from(height.max(width)) / f64::from(height.min(width));
         if resized && aspect_ratio > MAX_MEDIA_ASPECT_RATIO {
             return Err(InputsProcessorValidationError(format!(
-                "media absolute aspect ratio must be smaller than {MAX_MEDIA_ASPECT_RATIO}, got {aspect_ratio:.2}"
+                "media absolute aspect ratio must be smaller than {MAX_MEDIA_ASPECT_RATIO}, got {aspect_ratio:.2} \
+                 ({width}x{height} pixels)"
             ))
             .into());
         }

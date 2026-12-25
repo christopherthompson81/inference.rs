@@ -3,7 +3,8 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use image::{DynamicImage, Rgb, RgbImage};
-use inference_tensor::{Device, Result, Tensor};
+use inference_nn::media_inputs::image_prompt::unusable_image;
+use inference_tensor::{Device, Tensor};
 use inference_vision::pil_resize_rgb_bicubic;
 
 use super::config::DeepseekV4VisionConfig;
@@ -11,6 +12,7 @@ use super::config::DeepseekV4VisionConfig;
 /// CSA compression ratio alignment for image block starts.
 pub const COMPRESS_PAD_TO: usize = 4;
 pub const PAD_COLOR: [u8; 3] = [127, 127, 127];
+const MODEL: &str = "DeepSeek V4 VL";
 const PIXEL_SCALE: f32 = 255.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,8 +146,8 @@ fn safe_resize(
     (best_height, best_width)
 }
 
-// Pillow's `ImageOps.pad`
-fn resize_with_padding(img: &RgbImage, target_w: usize, target_h: usize) -> RgbImage {
+// Pillow's `ImageOps.pad`, which raises where this is `None`: a width that rounds to no pixels
+fn resize_with_padding(img: &RgbImage, target_w: usize, target_h: usize) -> Option<RgbImage> {
     let (orig_w, orig_h) = (f64::from(img.width()), f64::from(img.height()));
     let (target_wf, target_hf) = (target_w as f64, target_h as f64);
     let (new_w, new_h) = if orig_w / orig_h > target_wf / target_hf {
@@ -153,12 +155,15 @@ fn resize_with_padding(img: &RgbImage, target_w: usize, target_h: usize) -> RgbI
     } else {
         ((orig_w / orig_h * target_hf).round_ties_even(), target_hf)
     };
+    if new_w == 0.0 {
+        return None;
+    }
     let resized = pil_resize_rgb_bicubic(img, new_w as usize, new_h as usize);
     let mut canvas = RgbImage::from_pixel(target_w as u32, target_h as u32, Rgb(PAD_COLOR));
     let offset = |room: f64| (room * 0.5).round_ties_even() as i64;
     let (x, y) = (offset(target_wf - new_w), offset(target_hf - new_h));
     image::imageops::overlay(&mut canvas, &resized, x, y);
-    canvas
+    Some(canvas)
 }
 
 /// Preprocess an image into `[n_vit_h * n_vit_w, 3 * p * p]` channel-major patches.
@@ -166,7 +171,7 @@ pub fn preprocess_image(
     image: &DynamicImage,
     cfg: &DeepseekV4VisionConfig,
     device: &Device,
-) -> Result<(Tensor, usize, usize)> {
+) -> anyhow::Result<(Tensor, usize, usize)> {
     let rgb = image.to_rgb8();
     let p = cfg.vision_patch_size;
     let r = cfg.vision_downsample_ratio;
@@ -191,7 +196,7 @@ pub fn preprocess_image(
     let resized = if max_wh > 0 && orig_w >= max_wh * orig_h {
         pil_resize_rgb_bicubic(&rgb, best_w, best_h)
     } else {
-        resize_with_padding(&rgb, best_w, best_h)
+        resize_with_padding(&rgb, best_w, best_h).ok_or_else(|| unusable_image(MODEL, image))?
     };
 
     let n_vit_h = best_h / p;

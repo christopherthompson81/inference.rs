@@ -109,7 +109,7 @@ fn golden_texts() -> anyhow::Result<Vec<Case>> {
 }
 
 /// The fixture's checkpoint, with `edit` merged into its text config.
-fn checkpoint(edit: &Value) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn checkpoint(edit: &Value) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in CHECKPOINT_FILES {
         let to = dir.path().join(file);

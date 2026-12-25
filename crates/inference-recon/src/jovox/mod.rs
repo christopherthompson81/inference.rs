@@ -89,17 +89,24 @@ pub fn has_transparency(image: &Rgba) -> bool {
 
 /// The image shrunk (PIL Lanczos) to a longest side of 1024 when it is longer, as the reference's prep stage does
 /// before it removes the background.
-pub fn shrink(image: &Rgba) -> Rgba {
+pub fn shrink(image: &Rgba) -> Result<Rgba> {
     let longest = image.width.max(image.height);
     if longest <= MAX_INPUT {
-        return image.clone();
+        return Ok(image.clone());
     }
     let s = MAX_INPUT as f64 / longest as f64;
     let (w, h) = (
         (image.width as f64 * s) as usize,
         (image.height as f64 * s) as usize,
     );
-    Rgba {
+    if w == 0 || h == 0 {
+        inference_tensor::bail!(
+            "an image of {}x{} pixels is too thin",
+            image.width,
+            image.height
+        );
+    }
+    Ok(Rgba {
         width: w,
         height: h,
         pixels: inference_vision::pil_resize_rgba(
@@ -108,7 +115,7 @@ pub fn shrink(image: &Rgba) -> Rgba {
             (w, h),
             inference_vision::PilFilter::Lanczos,
         ),
-    }
+    })
 }
 
 /// The reference's prep stage: the foreground (alpha above 204) cropped, centered on a transparent square its longest
@@ -122,7 +129,7 @@ pub fn prepare(image: &Rgba, fill: f32) -> Result<Rgba> {
             "the image has no transparent background: give the object on a transparent background (RGBA)"
         );
     }
-    let image = shrink(image);
+    let image = shrink(image)?;
     let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
     for (i, px) in image.pixels.as_chunks::<RGBA>().0.iter().enumerate() {
         if px[3] > FOREGROUND_ALPHA {
@@ -377,6 +384,32 @@ pub fn voxel_ply(voxels: &[[usize; 3]]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opaque(width: usize, height: usize) -> Rgba {
+        Rgba {
+            width,
+            height,
+            pixels: vec![255; width * height * RGBA],
+        }
+    }
+
+    #[test]
+    fn a_thin_image_is_refused() {
+        for (width, height) in [(1, 4000), (4000, 1)] {
+            let error = shrink(&opaque(width, height)).err().unwrap();
+            assert!(error.to_string().contains(&format!("{width}x{height}")));
+        }
+        for (width, height) in [(1, 1), (4, 3000), (200, 1)] {
+            shrink(&opaque(width, height)).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_object_of_one_pixel_is_refused() {
+        let error = crate::trellis2::condition_image(&opaque(1, 1)).unwrap_err();
+        assert!(error.to_string().contains("too small"));
+        crate::trellis2::condition_image(&opaque(3, 3)).unwrap();
+    }
 
     fn counts(ply: &[u8]) -> (usize, usize) {
         let text = String::from_utf8_lossy(ply);

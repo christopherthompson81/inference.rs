@@ -366,7 +366,7 @@ fn insert_dense_glm4_layer(
     Ok(())
 }
 
-fn build_tiny_glm4v(
+pub(crate) fn build_tiny_glm4v(
     is_glm_ocr: bool,
     seed: u64,
 ) -> anyhow::Result<(tempfile::TempDir, HashMap<String, Tensor>, String)> {

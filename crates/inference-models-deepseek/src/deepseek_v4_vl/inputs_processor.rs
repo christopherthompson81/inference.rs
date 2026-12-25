@@ -16,7 +16,7 @@ use inference_nn::{
     model::recurrent_batch_kind_for_input,
     paged_attention::{PagedAttentionMeta, block_hash::MultimodalKind},
 };
-use inference_tensor::{Device, Result, Tensor};
+use inference_tensor::{Device, Tensor};
 use tokenizers::Tokenizer;
 
 use super::{
@@ -54,7 +54,7 @@ impl DeepSeekV4VlInputsProcessor {
         &self,
         seq: &mut dyn MediaSequence,
         device: &Device,
-    ) -> Result<Arc<Preprocessed>> {
+    ) -> anyhow::Result<Arc<Preprocessed>> {
         if let Some(cached) = seq
             .multimodal()
             .cached_media

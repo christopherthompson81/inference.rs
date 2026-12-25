@@ -1739,6 +1739,12 @@ fn add_tower(
     Ok(())
 }
 
+pub(crate) fn vision_checkpoint() -> anyhow::Result<tempfile::TempDir> {
+    let dir = checkpoint()?;
+    add_tower(&dir, &weights(&TINY)?, TINY.hidden)?;
+    Ok(dir)
+}
+
 fn picture((width, height): (u32, u32)) -> image::DynamicImage {
     image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(width, height, |x, y| {
         image::Rgb([
