@@ -26,6 +26,8 @@ mod granite_speech;
 mod llama;
 #[path = "../support/meralion2_tiny.rs"]
 mod meralion2;
+#[path = "../support/nemotron_transcribe_tiny.rs"]
+mod nemotron_transcribe;
 #[path = "../support/qwen2_audio_tiny.rs"]
 mod qwen2_audio;
 #[path = "../support/qwen3_asr_tiny.rs"]
@@ -219,6 +221,11 @@ fn built() -> Vec<Row> {
         ("glm_asr", Clip, glm_asr::tiny_checkpoint),
         ("granite_speech", Clip, granite_speech::tiny_checkpoint),
         ("meralion2", Clip, meralion2::tiny_checkpoint),
+        (
+            "nemotron_transcribe",
+            Clip,
+            nemotron_transcribe::tiny_checkpoint,
+        ),
         ("qwen2_audio", Clip, qwen2_audio::tiny_checkpoint),
         ("qwen3_asr", Clip, qwen3_asr::tiny_checkpoint),
         ("ultravox", Clip, ultravox::tiny_checkpoint),
@@ -329,18 +336,19 @@ fn completion(prompt: &[u32], steps: usize) -> Vec<u8> {
     request.to_string().into_bytes()
 }
 
+fn most_likely(step: &Value) -> Option<Vec<(u32, f32)>> {
+    let top = step["top_logprobs"].as_array()?.iter();
+    let top = top.filter_map(|top| {
+        let logprob = top["logprob"].as_f64()? as f32;
+        Some((top["token_id"].as_u64()? as u32, logprob))
+    });
+    Some(top.collect()).filter(|top: &Vec<_>| !top.is_empty())
+}
+
 fn steps_of(response: &Value) -> Steps {
     let content = &response["choices"][0]["logprobs"]["content"];
-    let step = |step: &Value| {
-        let top = step["top_logprobs"].as_array().into_iter().flatten();
-        top.filter_map(|top| {
-            let logprob = top["logprob"].as_f64()? as f32;
-            Some((top["token_id"].as_u64()? as u32, logprob))
-        })
-        .collect::<Vec<_>>()
-    };
-    let steps = content.as_array().into_iter().flatten().map(step);
-    steps.filter(|top| !top.is_empty()).collect()
+    let steps = content.as_array().into_iter().flatten();
+    steps.filter_map(most_likely).collect()
 }
 
 /// The greedy answer to a prompt of token ids.
@@ -349,25 +357,28 @@ pub(crate) async fn answer(model: &Model, prompt: &[u32], steps: usize) -> anyho
     Ok(steps_of(&serde_json::from_str(&response)?))
 }
 
-/// Answers a prompt as a stream, which tells `decoding` once its first text is out.
-// a stream leaves out the steps that add no text, so its answer is compared with nothing
+/// The greedy answer to a prompt as a stream, which tells `decoding` once its first token is out.
 pub(crate) async fn streamed(
     model: &Model,
     prompt: &[u32],
     steps: usize,
     decoding: oneshot::Sender<()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Steps> {
     let request = completion(prompt, steps);
     let mut stream = model.completion_stream_json(&request).await?;
     let mut decoding = Some(decoding);
+    let mut said = Vec::new();
     while let Some(event) = stream.next().await {
         let event = event.to_json();
         anyhow::ensure!(!event.contains(r#""event":"error""#), event);
+        let event: Value = serde_json::from_str(&event)?;
+        let step = &event["data"]["choices"][0]["logprobs"];
+        said.extend(most_likely(step));
         if let Some(decoding) = decoding.take() {
             let _ = decoding.send(());
         }
     }
-    Ok(())
+    Ok(said)
 }
 
 /// The greedy answer to a chat turn with a picture or a clip.

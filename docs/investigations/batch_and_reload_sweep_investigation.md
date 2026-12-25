@@ -90,3 +90,32 @@ Left open, outside the sweeps:
   code: a request's rounding would depend on its neighbours there. A 3090 does not take that path.
 - The auto-detecting loader fails on three of the checkpoints (Run 1), and streams leave out the log-probabilities of
   steps that add no text.
+
+## Run 8 - 2026-12-25 10:10
+
+The leftovers of Run 7: is each our fault, and what do the published repositories have?
+
+| what | published | change |
+|---|---|---|
+| `mamba2` | Mamba-Codestral's `config.json` has the bare `Infinity` | the auto-detecting loader reads configs as the others do |
+| `dots3` | dots3-note's has whole tower configs, and towers | the fixture's alone: it named two towers it does not have, and no longer does |
+| `mistral_small4` | Mistral Small 4 has the same class, text type and FP8 names, so it failed too | detection stopped at `mistral3` for the class, where the multimodal loader goes on to the text model's type; it is now asked |
+| streams | vLLM sends a chunk for every token, its text empty if need be, with its log-probability, the end token's too | the same here, for completions and chats |
+| Nemotron Transcribe | | the audio encoders and the word timestamp head are listed; a tiny checkpoint joins both sweeps |
+
+The batch sweep compares its stream too now. All pass. With the five changes undone: the three models do not load, Nemotron
+Transcribe's UQFF misses `w_qkv.weight`, and 84 streams (42 models, paged and not) come out short.
+
+What stays different from vLLM: the tokens of a stop string that ended a request are not in the stream's log-probabilities.
+
+## Run 9 - 2026-12-25 10:57
+
+Command: the CUDA batch sweep's requests ten times over each FP8 and MiMo model, printing each request's difference.
+
+Question: the full suite failed once on `mimo_v2_fp8 paged stream`, off by 1.2e-3 against 1e-3. A batch fault or rounding?
+
+Finding: rounding. `mimo_v2`, the same architecture in F32, stays within 1.4e-6 on every request; `mimo_v2_fp8`'s stream moves by
+7.4e-4 to 1.2e-3 in all 11 rounds and its other requests by 7.2e-7 at most. Its FP8 kernels work in BF16, whose steps are 4e-3
+of a value. The seven other FP8 models stay under 7e-4, but for `glm_moe_dsa_fp8` (3.2e-2, its limit is 5e-2).
+
+Implication: `mimo_v2_fp8` gets a CUDA limit of 5e-3.

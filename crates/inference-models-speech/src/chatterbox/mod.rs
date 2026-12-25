@@ -2,6 +2,7 @@
 //! turns them into mels and a vocoder that speaks those, watermarked as the authors' code does. Turbo and Nano say them
 //! with a GPT-2 and flow in two steps; Flash says them a block at a time.
 
+pub mod audiocpp;
 mod campplus;
 mod cangjie;
 mod flow;
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use inference_audio::mel::{VocoderLogMel, resample_hann, resample_poly};
-use inference_quant::ShardedSafeTensors;
+use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
 use inference_tensor::nn::VarBuilder;
 use inference_tensor::pickle::PthTensors;
 use inference_tensor::{DType, Device, Result, Tensor};
@@ -81,6 +82,7 @@ const MEANFLOW_STEPS: usize = 2;
 // the token of silence, which Turbo's speech is ended with
 const SILENCE: u32 = 4299;
 const SILENCES: usize = 3;
+const DEAF: &str = "this conversion of Chatterbox leaves out what hears a clip; it speaks in its built-in voice alone";
 
 /// The published models, told by their T3's file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +128,14 @@ impl Edition {
             Self::English | Self::Flash => &[ENGLISH_TOKENIZER],
             Self::Multilingual => &[MULTILINGUAL_TOKENIZER],
             Self::Turbo => &bpe::FILES,
+        }
+    }
+
+    /// The tokenizer in a checkpoint's directory.
+    pub fn read_tokenizer(self, dir: &Path) -> anyhow::Result<Tokenizer> {
+        match self.tokenizer() {
+            [json] => tokenizer_from_file(&dir.join(json)),
+            _ => BpeFiles::read(dir)?.tokenizer(),
         }
     }
 
@@ -215,11 +225,47 @@ pub struct ChatterboxFiles {
     pub watermark: PathBuf,
 }
 
-pub struct Chatterbox {
-    t3: T3,
+/// What a Chatterbox is built from, however its files keep it.
+pub struct Parts {
+    pub edition: Edition,
+    pub t3: ShardedVarBuilder,
+    /// S3Gen's flow and vocoder.
+    pub s3gen: VarBuilder<'static>,
+    /// A conversion without these speaks in its own voice alone.
+    pub ears: Option<EarWeights>,
+    pub tokenizer: Tokenizer,
+    pub built_in: Option<Voice>,
+    pub cangjie_table: PathBuf,
+    pub watermark: PathBuf,
+}
+
+/// The weights of what hears a clip.
+pub struct EarWeights {
+    /// The voice encoder's, on the CPU.
+    pub voice_encoder: VarBuilder<'static>,
+    pub s3gen: VarBuilder<'static>,
+    pub sharded_s3gen: ShardedVarBuilder,
+}
+
+struct Ears {
     voice_encoder: VoiceEncoder,
     s3_tokenizer: S3Tokenizer,
     speaker_encoder: CamPlus,
+}
+
+impl Ears {
+    fn new(weights: &EarWeights) -> Result<Self> {
+        Ok(Self {
+            voice_encoder: VoiceEncoder::new(&weights.voice_encoder)?,
+            s3_tokenizer: S3Tokenizer::new(&weights.s3gen.pp("tokenizer"))?,
+            speaker_encoder: CamPlus::new(&weights.sharded_s3gen.pp("speaker_encoder"))?,
+        })
+    }
+}
+
+pub struct Chatterbox {
+    t3: T3,
+    ears: Option<Ears>,
     flow: Flow,
     vocoder: Vocoder,
     watermark: Watermark,
@@ -233,6 +279,12 @@ pub struct Chatterbox {
 }
 
 impl Voice {
+    /// The one in a checkpoint's directory, if it has any.
+    pub fn beside(dir: &Path, device: &Device) -> anyhow::Result<Option<Self>> {
+        let path = dir.join(BUILT_IN_VOICE);
+        path.exists().then(|| Self::load(&path, device)).transpose()
+    }
+
     /// The `conds.pt` a checkpoint comes with.
     pub fn load(path: &Path, device: &Device) -> anyhow::Result<Self> {
         let part = |part: &'static str| -> anyhow::Result<_> {
@@ -278,35 +330,44 @@ impl Chatterbox {
                 mapped(VOICE_ENCODER, &Device::Cpu)?,
             )
         };
-        let t3 = T3::new(&t3, device)?;
-        let tokenizer = match edition.tokenizer() {
-            [json] => tokenizer_from_file(&dir.join(json))?,
-            _ => BpeFiles::read(dir)?.tokenizer()?,
-        };
-        let known = tokenizer.get_vocab_size(true);
+        Self::new(
+            Parts {
+                edition,
+                t3,
+                s3gen: s3gen.clone(),
+                ears: Some(EarWeights {
+                    voice_encoder,
+                    s3gen,
+                    sharded_s3gen: sharded,
+                }),
+                tokenizer: edition.read_tokenizer(dir)?,
+                built_in: Voice::beside(dir, device)?,
+                cangjie_table: dir.join(CANGJIE_TABLE),
+                watermark: files.watermark.clone(),
+            },
+            device,
+        )
+    }
+
+    pub fn new(parts: Parts, device: &Device) -> anyhow::Result<Self> {
+        let t3 = T3::new(&parts.t3, device)?;
+        let known = parts.tokenizer.get_vocab_size(true);
         anyhow::ensure!(
             known <= t3.text_vocab(),
-            "`{}` reads {} text tokens and its tokenizer has {known}",
-            files.t3.display(),
+            "this T3 reads {} text tokens and its tokenizer has {known}",
             t3.text_vocab()
         );
-        let built_in = dir.join(BUILT_IN_VOICE);
         Ok(Self {
             t3,
-            voice_encoder: VoiceEncoder::new(&voice_encoder)?,
-            s3_tokenizer: S3Tokenizer::new(&s3gen.pp("tokenizer"))?,
-            speaker_encoder: CamPlus::new(&sharded.pp("speaker_encoder"))?,
-            flow: Flow::new(&s3gen.pp("flow"))?,
-            vocoder: Vocoder::new(&s3gen.pp("mel2wav"))?,
-            watermark: Watermark::load(&files.watermark, device)?,
-            tokenizer,
-            edition,
-            cangjie_table: dir.join(CANGJIE_TABLE),
+            ears: parts.ears.as_ref().map(Ears::new).transpose()?,
+            flow: Flow::new(&parts.s3gen.pp("flow"))?,
+            vocoder: Vocoder::new(&parts.s3gen.pp("mel2wav"))?,
+            watermark: Watermark::load(&parts.watermark, device)?,
+            tokenizer: parts.tokenizer,
+            edition: parts.edition,
+            cangjie_table: parts.cangjie_table,
             cangjie: OnceLock::new(),
-            built_in: built_in
-                .exists()
-                .then(|| Voice::load(&built_in, device))
-                .transpose()?,
+            built_in: parts.built_in,
             device: device.clone(),
         })
     }
@@ -370,6 +431,7 @@ impl Chatterbox {
                 kana::readings()?;
             }
         }
+        anyhow::ensure!(options.reference.is_none() || self.ears.is_some(), DEAF);
         anyhow::ensure!(
             options.reference.is_some() || self.built_in.is_some(),
             "this checkpoint has no `{BUILT_IN_VOICE}`, so it needs a clip of the voice to speak in"
@@ -410,6 +472,7 @@ impl Chatterbox {
     }
 
     fn clip(&self, reference: &SpeechReference) -> anyhow::Result<Voice> {
+        let ears = self.ears.as_ref().ok_or_else(|| anyhow::anyhow!(DEAF))?;
         let wide = resample_poly(&reference.pcm, reference.sample_rate, RATE_24K);
         let hearing = self.edition.hearing();
         anyhow::ensure!(
@@ -422,7 +485,7 @@ impl Chatterbox {
             None => wide,
         };
         let heard = resample_poly(&wide, RATE_24K, RATE_16K);
-        let speaker = self.voice_encoder.embed(&heard)?;
+        let speaker = ears.voice_encoder.embed(&heard)?;
         anyhow::ensure!(
             speaker.sum_all()?.to_scalar::<f32>()?.is_finite(),
             "the reference clip has no speech in it"
@@ -432,17 +495,17 @@ impl Chatterbox {
         // the authors' code resamples this half of the model's clip another way
         let narrow = resample_hann(continued, RATE_24K, RATE_16K);
         let mels = MEL.frames(continued);
-        let mut tokens = self.s3_tokenizer.encode(&narrow, None)?;
+        let mut tokens = ears.s3_tokenizer.encode(&narrow, None)?;
         tokens.truncate(mels.len() / flow::FRAMES_PER_TOKEN);
         let shape = (mels.len(), MEL.n_mels);
         Ok(Voice {
             speaker: speaker.to_device(&self.device)?,
-            prompt: self
+            prompt: ears
                 .s3_tokenizer
                 .encode(prompt, Some(hearing.prompt_tokens))?,
             tokens,
             mel: Tensor::from_vec(mels.concat(), shape, &self.device)?,
-            xvector: self.speaker_encoder.embed(&narrow)?,
+            xvector: ears.speaker_encoder.embed(&narrow)?,
         })
     }
 

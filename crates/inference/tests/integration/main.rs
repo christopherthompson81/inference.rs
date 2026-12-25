@@ -18,6 +18,7 @@ mod deepseek_v32_tiny;
 mod deepseek_v4_published_tiny;
 mod deepseek_v4_tiny;
 mod deepseek_v4_vl_tiny;
+mod detected_tiny;
 mod dots3_note_published;
 mod eagle3_tiny;
 mod embedding_gemma2_tiny;

@@ -2,10 +2,10 @@ use super::hf::{
     RemoteAccessIssue, build_api_with_cache, hf_access_error, remote_issue_from_api_error,
 };
 use super::{
-    DiffusionLoaderBuilder, DiffusionLoaderType, EmbeddingLoaderBuilder, EmbeddingLoaderType,
-    EmbeddingSpecificConfig, Loader, ModelKind, ModelPaths, MultimodalLoaderBuilder,
-    MultimodalLoaderType, MultimodalSpecificConfig, NormalLoaderBuilder, NormalLoaderType,
-    NormalSpecificConfig, SpeechLoader, TokenSource,
+    AutoMultimodalLoader, DiffusionLoaderBuilder, DiffusionLoaderType, EmbeddingLoaderBuilder,
+    EmbeddingLoaderType, EmbeddingSpecificConfig, Loader, ModelKind, ModelPaths,
+    MultimodalLoaderBuilder, MultimodalLoaderType, MultimodalSpecificConfig, NormalLoaderBuilder,
+    NormalLoaderType, NormalSpecificConfig, SpeechLoader, TokenSource,
 };
 use crate::pipeline::LoadOptions;
 use crate::utils::progress::ProgressScopeGuard;
@@ -16,7 +16,7 @@ use hf_hub::{
     api::sync::{ApiError, ApiRepo},
 };
 use inference_models_speech::outetts;
-use inference_nn::loaders::refuse_original_janus;
+use inference_nn::loaders::{encode_non_finite_floats, refuse_original_janus};
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -230,6 +230,8 @@ struct ConfigArtifacts {
     weight_index: Option<String>,
     /// The tokens a checkpoint adds to its tokenizer, read only for a config that a speech model shares.
     added_tokens: Option<String>,
+    /// The family of an audio.cpp GGUF.
+    audiocpp_family: Option<String>,
 }
 
 enum Detected {
@@ -301,9 +303,17 @@ impl AutoLoader {
         token_source: &TokenSource,
         silent: bool,
     ) -> Result<ConfigArtifacts> {
-        let local = Path::new(&self.model_id);
-        if inference_gguf::audiocpp::find(local).is_some() {
-            return local_config_artifacts(local, &local.join("config.json"), |config| {
+        let named =
+            super::audiocpp::find(&self.model_id, revision.as_deref(), token_source, silent)?;
+        if let Some(named) = named {
+            let gguf = &named.package.gguf;
+            anyhow::ensure!(
+                !named.on_hub || super::audiocpp::speech_family(&named.family).is_some(),
+                "an audio.cpp `{}` GGUF loads from a local file: `{}`",
+                named.family,
+                gguf.display()
+            );
+            return local_config_artifacts(gguf, &gguf.join("config.json"), |config| {
                 self.apply_config_overrides(config)
             });
         }
@@ -318,7 +328,7 @@ impl AutoLoader {
         let model_id = Path::new(&self.model_id);
         let mut remote_access_issue = None;
         let contents = match Self::try_get_file(&api, model_id, "config.json", &revision) {
-            Ok(Some(path)) => Some(std::fs::read_to_string(&path)?),
+            Ok(Some(path)) => Some(encode_non_finite_floats(&std::fs::read_to_string(&path)?)),
             Ok(None) => None,
             Err(err) => {
                 let issue =
@@ -372,6 +382,7 @@ impl AutoLoader {
             remote_access_issue,
             weight_index,
             added_tokens,
+            audiocpp_family: None,
         })
     }
 
@@ -559,6 +570,11 @@ fn is_pocket_tts(model_id: &str, artifacts: &ConfigArtifacts) -> bool {
 }
 
 fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
+    let family = artifacts.audiocpp_family.as_deref();
+    if let Some(tp) = family.and_then(super::audiocpp::speech_family) {
+        info!("Detected an audio.cpp GGUF of a speech model.");
+        return Ok(Detected::Speech(tp));
+    }
     if is_pocket_tts(model_id, artifacts) {
         info!("Detected a Pocket TTS checkpoint.");
         return Ok(Detected::Speech(
@@ -759,7 +775,7 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         anyhow::bail!("Expected exactly one architecture in config");
     }
     let name = &cfg.architectures[0];
-    if let Ok(tp) = MultimodalLoaderType::from_causal_lm_name(name) {
+    if let Ok(tp) = AutoMultimodalLoader::loader_type(config) {
         // Inkling 2, DeepSeek-V4, and Kimi-K3 share one class name across text-only and multimodal checkpoints
         if tp == MultimodalLoaderType::Inkling2Vl
             && !has_vision_config(config)
@@ -843,13 +859,18 @@ fn local_config_artifacts(
 ) -> Result<ConfigArtifacts> {
     // an audio.cpp GGUF routes by the checkpoint files it carries
     let package = inference_gguf::audiocpp::unpack(model_root)?;
+    let audiocpp_family = package
+        .as_ref()
+        .map(|p| inference_gguf::audiocpp::AudioCppGguf::open(&p.gguf))
+        .transpose()?
+        .map(|gguf| gguf.family().to_string());
     let unpacked_config = package.as_ref().map(|p| p.dir.join("config.json"));
     let (model_root, config_path) = match (&package, &unpacked_config) {
         (Some(package), Some(config)) => (package.dir.as_path(), config.as_path()),
         _ => (model_root, config_path),
     };
     let contents = match std::fs::read_to_string(config_path) {
-        Ok(contents) => Some(contents),
+        Ok(contents) => Some(encode_non_finite_floats(&contents)),
         // a model that is one file has no config beside it
         Err(err)
             if matches!(
@@ -896,6 +917,7 @@ fn local_config_artifacts(
         remote_access_issue: None,
         weight_index,
         added_tokens,
+        audiocpp_family,
     })
 }
 
@@ -1060,6 +1082,7 @@ mod tests {
                 remote_access_issue: None,
                 weight_index: None,
                 added_tokens: None,
+                audiocpp_family: None,
             },
         )
     }
@@ -1114,7 +1137,9 @@ mod tests {
     fn a_chatterbox_gguf_names_the_repositories_that_load() -> Result<()> {
         let refused = |model_id, files: &[&str]| {
             let refusal = without_config(model_id, files).err().unwrap();
-            refusal.to_string().contains("`ResembleAI/chatterbox`")
+            let refusal = refusal.to_string();
+            refusal.contains("`ResembleAI/chatterbox`")
+                && refusal.contains("`audio-cpp/audio.cpp-gguf/")
         };
         assert!(refused("org/chatterbox-GGUF", &["t3-q4_k.gguf"]));
         assert!(refused(
@@ -1151,6 +1176,7 @@ mod tests {
                 remote_access_issue: None,
                 weight_index: None,
                 added_tokens: None,
+                audiocpp_family: None,
             },
         )
         .unwrap();
@@ -1173,6 +1199,7 @@ mod tests {
                 remote_access_issue: None,
                 weight_index: None,
                 added_tokens: None,
+                audiocpp_family: None,
             };
             let Err(error) = detect("deepseek-ai/Janus-Pro-7B", &artifacts) else {
                 panic!("the original layout is taken for another model");
@@ -1198,6 +1225,7 @@ mod tests {
                 remote_access_issue: None,
                 weight_index: None,
                 added_tokens: None,
+                audiocpp_family: None,
             };
             let Err(error) = detect("local/internvl", &artifacts) else {
                 panic!("an unsupported text model is taken for a supported one");
@@ -1219,6 +1247,7 @@ mod tests {
                 remote_access_issue: None,
                 weight_index: None,
                 added_tokens: None,
+                audiocpp_family: None,
             },
         )
         .unwrap();
@@ -1269,6 +1298,7 @@ mod tests {
                     remote_access_issue: None,
                     weight_index: None,
                     added_tokens: None,
+                    audiocpp_family: None,
                 },
             )
             .unwrap()

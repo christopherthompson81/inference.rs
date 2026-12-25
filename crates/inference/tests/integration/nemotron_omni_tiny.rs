@@ -25,13 +25,13 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama
 const FIXTURE_FILES: [&str; 2] = ["generation_config.json", "tokenizer_config.json"];
 // appended after the tiny tokenizer's own
 const IMAGE_TOKENS: [(&str, u32); 3] = [("<image>", 266), ("<img>", 267), ("</img>", 268)];
-const SOUND_TOKENS: [(&str, u32); 3] = [
+pub(crate) const SOUND_TOKENS: [(&str, u32); 3] = [
     ("<so_embedding>", 269),
     ("<so_start>", 270),
     ("<so_end>", 271),
 ];
 const VOCAB: usize = 272;
-const HIDDEN: usize = 32;
+pub(crate) const HIDDEN: usize = 32;
 const LAYERS: [&str; 3] = ["mamba", "attention", "mlp"];
 const HEADS: usize = 2;
 const HEAD_DIM: usize = 16;
@@ -93,7 +93,7 @@ const PRUNED_TOKENS: usize = 2;
 // the tiny checkpoint's video patch embedder, which Nano VL's projector does not carry
 const VIDEO_EMBEDDER: &str = "video_embedder.weight";
 
-fn config() -> serde_json::Value {
+pub(crate) fn config() -> serde_json::Value {
     serde_json::json!({
         "architectures": ["NemotronH_Omni_Reasoning_V3"],
         "model_type": "nemotron_h_omni",
@@ -161,18 +161,21 @@ fn config() -> serde_json::Value {
     })
 }
 
-fn random(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
+pub(crate) fn random(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
     let normal = Normal::new(0f32, WEIGHT_STD)?;
     let count = shape.iter().product::<usize>();
     let data = (0..count).map(|_| normal.sample(rng)).collect::<Vec<_>>();
     Ok(Tensor::from_vec(data, shape, &Device::Cpu)?)
 }
 
-fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
+pub(crate) fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
     Ok((random(rng, shape)? + 1.0)?)
 }
 
-fn text_weights(rng: &mut StdRng, weights: &mut HashMap<String, Tensor>) -> anyhow::Result<()> {
+pub(crate) fn text_weights(
+    rng: &mut StdRng,
+    weights: &mut HashMap<String, Tensor>,
+) -> anyhow::Result<()> {
     let root = "language_model.backbone";
     weights.insert(
         format!("{root}.embeddings.weight"),

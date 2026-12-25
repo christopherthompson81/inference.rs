@@ -895,6 +895,8 @@ DOTS3 = {
     # the towers' widths alone, for transformers to accept the config
     "vision_config": {"adapter_out_dim": 64}, "audio_config": {"whisper_adapter_out_dim": 64},
 }
+# not in the fixture, whose checkpoint has no towers: with them it is taken for the multimodal model
+DOTS3_TOWERS = ["vision_config", "audio_config"]
 
 
 def dots3_attention(c, p, sliding):
@@ -2593,6 +2595,9 @@ def main():
             out.mkdir(exist_ok=True)
             for file in ["config.json", "model.safetensors"]:
                 shutil.copy(checkpoint / file, out / file)
+            if name == "dots3":
+                text_only = {key: value for key, value in config.items() if key not in DOTS3_TOWERS}
+                (out / "config.json").write_text(json.dumps(text_only))
 
             fp8 = "quantization_config" in config and name not in FP8_GGUF
             # stands for the same values as the case without FP8

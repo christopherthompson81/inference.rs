@@ -993,6 +993,10 @@ pub(crate) fn get_file(
     file: &str,
     revision: &str,
 ) -> Result<PathBuf> {
+    // the GGUF itself, asked for by name
+    if inference_gguf::audiocpp::is_audiocpp_gguf(&model_id.join(file)) {
+        return Ok(model_id.join(file));
+    }
     let model_id = &*local_root(model_id)?;
     if model_id.exists() {
         let path = model_id.join(file);
