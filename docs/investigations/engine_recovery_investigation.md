@@ -218,3 +218,68 @@ Finding: all pass; the broken guard fails its test, the stream still capturing.
 Open: the rope positions of Qwen2-VL and Qwen2.5-VL behind a kept prefix (every backend, paged too), Flash-Next's token
 window and MiMo V2 Flash's values without paged attention. The sweeps name and pass over them. A Vulkan capture has the
 same gap on a panic as the CUDA one had.
+
+## Run 19 - 2026-12-25 09:27
+
+Command: the picture sweep with a second turn of text after a turn with a picture, its models on the GPU in a CUDA build,
+and prompts in 32-token chunks, first on the CPU and then (09:34) on CUDA, with nothing fixed and nothing skipped.
+
+Question: who meets the misplaced text tails of Qwen2-VL?
+
+Finding: only these two models fail, alike on the CPU and CUDA, paged and not: Qwen2-VL and Qwen2.5-VL.
+
+- Every failing case is a prompt of text alone behind a kept prefix. `a turn more` on Qwen2.5-VL with paged attention:
+  first log probability -0.709 for -1.404, another token on top.
+- With a picture anywhere in the chat the input processor lays out the positions, and all such chats agree, a second turn
+  of text alone among them.
+- So the default (CUDA, paged, prefixes kept) is affected in chats without pictures, from the second turn on.
+- The chunks change nothing, which proves nothing yet: a lone prompt is not split at the chunk size but at the step's
+  token budget, which the sweep now sets too.
+
+## Run 20 - 2026-12-25 09:45
+
+Command: the sweeps on the CPU with the four causes fixed and no model skipped.
+
+Finding: 8 of 8 pass: Qwen2-VL and Qwen2.5-VL take the positions of other text, and Flash-Next's window is cut from the
+whole prompt.
+
+## Run 21 - 2026-12-25 10:02
+
+Command: the sweeps and the attention tests on CUDA with the causes fixed, the chunk now also the step's budget; and on
+Vulkan a panic and an error inside a capture, with work and a capture after them.
+
+Finding: 36 of 37 pass, and the Vulkan tests. The one failure is Qwen3-Omni read in chunks, 0.030 off its whole prompt.
+In F16 instead of BF16 (10:06) that one agrees and MiniCPM-V 4.7's MoE is 0.035 off without paged attention: rounding,
+on models whose experts are chosen by it. The tolerance on CUDA is now 0.05; the faults found are 0.4 and more.
+
+## Run 22 - 2026-12-25 10:06
+
+Command: the same on CUDA with the old positions of Qwen2-VL and the old shape in `try_fattn` put back.
+
+Finding: Qwen2-VL and Qwen2.5-VL fail now also in chunks, with no prefix kept: 5 of 5 prompts of text each. So the chunks
+of the sweep are real, and the default setup was wrong too for a text prompt longer than one prompt chunk, from its first
+turn on. No other model with 3D positions fails in chunks. MiMo V2 Flash fails its tail in the sweep, but the new
+attention test passed with the old shape: at 192 wide keys fattn takes grouped heads only, and the test had none.
+
+## Run 23 - 2026-12-25 10:07
+
+Question: `try_fattn` also fails requests of MiMo V2 Flash that share a paged step (`[2, 4, 16, 192]`, reported from a batch
+sweep). Which models get there?
+
+Finding, by reading: fattn takes values narrower than the keys at one shape only, 192 and 128 wide with 8 query heads or
+more to a key head, which is MiMo V2's (Flash and the multimodal one). DeepSeek V3, V3.2 and the other models with latent
+attention pad their values to the queries' width before the paged layer and before the latent path; without paged attention
+their 192-wide keys have no grouped heads and take the eager path. FlashAttention-3 (Hopper) would refuse narrower values
+at 64, 128, 256 or 512, which no model here has.
+
+Command: 322 tests on CUDA with the attention test at MiMo's heads and two requests of 4 queries over packed keys.
+
+Finding: 321 pass; the new case gave its sequence lengths without the leading 0, and passes with it (10:10). With the old
+shape it fails with `got buffer of size 40960 which is compatible with shape [1, 20, 16, 192]`, and the Vulkan test fails,
+still capturing, when the guard does nothing in a panic.
+
+## Run 24 - 2026-12-25 10:14
+
+Command: the final state on the CPU: the sweeps, every Qwen, MiMo, omni and EXAONE model, attention and rope positions.
+
+Finding: 454 of 454 pass. Nothing is passed over by the sweeps any more.
