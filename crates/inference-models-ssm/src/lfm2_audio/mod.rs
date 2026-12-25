@@ -1,8 +1,9 @@
 //! LiquidAI's LFM2-Audio: NeMo's FastConformer and an MLP put audio clips among LFM2's token embeddings, and LFM2
-//! answers in text. `speech` is the same model speaking.
+//! answers in text, or in text and audio (`reply`). `speech` is the same model reading text aloud.
 
 pub mod config;
 pub mod inputs_processor;
+pub mod reply;
 pub mod speech;
 pub mod tower;
 
@@ -13,12 +14,17 @@ use crate::{
     amoe::AnyMoeBaseModelMixin,
     kv_cache::EitherCache,
     lfm2,
-    media_inputs::media::place_token_features,
+    media_inputs::{
+        audio_reply::{AudioReplyHandle, AudioReplyOptions},
+        media::place_token_features,
+    },
     model::{IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata, NormalModel},
     paged_attention::{AttentionImplementation, ModelConfigMetadata},
     utils::unvarbuilder::UnVarBuilder,
 };
 pub use config::Lfm2AudioConfig;
+use reply::{ReplySpeaker, ReplyStep};
+use tokenizers::Tokenizer;
 use tower::AudioTower;
 
 pub const MODEL: &str = "LFM2-Audio";
@@ -37,21 +43,25 @@ pub struct AudioClips {
 
 pub struct Lfm2AudioSpecificArgs {
     pub audio: Option<AudioClips>,
+    pub replies: Option<ReplyStep>,
 }
 
 pub struct Lfm2AudioModel {
     text: lfm2::Model,
     tower: AudioTower,
+    speaker: Option<ReplySpeaker>,
 }
 
 impl Lfm2AudioModel {
+    /// `config` is the JSON `cfg` was read from.
     pub fn new(
         cfg: &Lfm2AudioConfig,
+        config: &str,
         vb: ShardedVarBuilder,
         is_gptx: bool,
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
+    ) -> anyhow::Result<Self> {
         let device = normal_loading_metadata.real_device.clone();
         let audio_vb = vb.clone().without_lora_registry().set_device(device);
         let tower = AudioTower::new(
@@ -69,7 +79,12 @@ impl Lfm2AudioModel {
             normal_loading_metadata,
             attention_mechanism,
         )?;
-        Ok(Self { text, tower })
+        let speaker = ReplySpeaker::new(config, &audio_vb)?;
+        Ok(Self {
+            text,
+            tower,
+            speaker,
+        })
     }
 
     fn forward_inner(
@@ -87,7 +102,19 @@ impl Lfm2AudioModel {
             embeds =
                 place_token_features(&embeds, input_ids, token, &Tensor::cat(&clips, 0)?, MODEL)?;
         }
-        self.text.forward_embeds(input_ids, embeds, ctx)
+        let (Some(speaker), Some(step)) = (&self.speaker, args.replies) else {
+            return self.text.forward_embeds(input_ids, embeds, ctx);
+        };
+        if !step.frames.is_empty() {
+            let token = Tensor::new(&[step.frame_token], embeds.device())?;
+            embeds = speaker.place_frames(embeds, input_ids, &step, &self.text.embed(&token)?)?;
+        }
+        let hidden = self.text.hidden_embeds(input_ids, embeds, ctx)?;
+        let logits = ctx.lm_head(self.text.head(), &hidden)?;
+        match step.rows.is_empty() {
+            true => Ok(logits),
+            false => reply::speak(&hidden, &logits, &step),
+        }
     }
 }
 
@@ -139,11 +166,29 @@ impl MultimodalModel for Lfm2AudioModel {
     }
 
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn std::any::Any> {
-        Box::new(Lfm2AudioSpecificArgs { audio: None })
+        Box::new(Lfm2AudioSpecificArgs {
+            audio: None,
+            replies: None,
+        })
     }
 
     fn supports_packed_prefill(&self) -> bool {
         self.text.supports_packed_prefill()
+    }
+
+    fn speaks_replies(&self) -> bool {
+        self.speaker.is_some()
+    }
+
+    fn start_audio_reply(
+        &self,
+        options: &AudioReplyOptions,
+        tokenizer: &Tokenizer,
+    ) -> Result<Option<AudioReplyHandle>> {
+        self.speaker
+            .as_ref()
+            .map(|speaker| speaker.start(options, tokenizer))
+            .transpose()
     }
 
     fn supports_mixed_media_batches(&self) -> bool {

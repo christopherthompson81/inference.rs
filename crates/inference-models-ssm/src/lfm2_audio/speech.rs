@@ -9,7 +9,10 @@ use inference_models_speech::{
     Lfm2AudioSampling, SpeechGenerationOutput, SpeechOptions, kokoro::dsp::istft_same,
     utils::sample_token,
 };
-use inference_nn::device_map::DummyDeviceMapper;
+use inference_nn::{
+    device_map::DummyDeviceMapper,
+    loaders::{AUDIO_DETOKENIZER_FILES, AUDIO_DETOKENIZER_KEY},
+};
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
 use inference_tensor::nn::{Linear, Module};
 use inference_tensor::{D, DType, Device, Result, Tensor};
@@ -27,31 +30,32 @@ use crate::{
 pub const FILES: [&str; 4] = [
     WEIGHTS,
     TOKENIZER,
-    "audio_detokenizer/config.json",
-    "audio_detokenizer/model.safetensors",
+    AUDIO_DETOKENIZER_FILES[0],
+    AUDIO_DETOKENIZER_FILES[1],
 ];
 /// Why a repo without one of `FILES` does not speak.
 pub const NEEDS_DETOKENIZER: &str = "LFM2-Audio speaks through `audio_detokenizer/`, which LFM2.5-Audio has; the older release needs Mimi";
 const CONFIG: &str = "config.json";
 const WEIGHTS: &str = "model.safetensors";
 const TOKENIZER: &str = "tokenizer.json";
-const DETOKENIZER_DIR: &str = "audio_detokenizer";
 const TEXT: &str = "lfm";
-const SAMPLE_RATE: usize = 24_000;
+pub(super) const SAMPLE_RATE: usize = 24_000;
 const HOP: usize = 320;
 /// The detokenizer's positions for a frame of codes.
 const UPSAMPLE: usize = 6;
-/// The detokenizer's positions run at once; its attention window carries over between them.
-const DETOKENIZER_CHUNK: usize = 512;
+/// Frames of a finished recording run through the detokenizer at once; its attention window carries over between them.
+const DETOKENIZER_FRAMES: usize = 85;
+/// A sample is whole once the frames of the spectrogram that overlap it, this many before its own, are in.
+const OVERLAP: usize = 3;
 /// A codebook's codes; one more ends the audio.
-const CODES: usize = 2048;
+pub(crate) const CODES: usize = 2048;
 const AUDIO_END: u32 = 2048;
 // the package builds the depthformer with these whatever the config says
 const DEPTH_HEADS: usize = 32;
 const DEPTH_KV_HEADS: usize = 8;
 const DEPTH_ROPE_THETA: f32 = 1e6;
 const DEPTH_NORM_EPS: f64 = 1e-5;
-const AUDIO_START: &str = "<|audio_start|>";
+pub(super) const AUDIO_START: &str = "<|audio_start|>";
 const TURN_END: &str = "<|im_end|>";
 /// The voices the model was trained to speak in, as its system prompt names them.
 pub const VOICES: [&str; 4] = ["US male", "US female", "UK male", "UK female"];
@@ -63,7 +67,7 @@ struct DepthformerConfig {
 }
 
 #[derive(Clone, Debug, inference_json::FromJson)]
-struct SpeechConfig {
+pub(super) struct SpeechConfig {
     codebooks: usize,
     depthformer: DepthformerConfig,
     lfm: lfm2::Config,
@@ -73,6 +77,12 @@ struct SpeechConfig {
 struct DetokenizerConfig {
     sliding_window: usize,
     output_size: usize,
+}
+
+impl SpeechConfig {
+    pub(super) fn vocab_size(&self) -> usize {
+        self.lfm.vocab_size
+    }
 }
 
 /// Audio frames, a code per codebook each.
@@ -256,35 +266,75 @@ impl Detokenizer {
         })
     }
 
-    fn samples(&self, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
-        if frames.is_empty() {
-            return Ok(Vec::new());
-        }
+    /// The spectrogram of the frames after those `state` has read: log magnitudes and angles by row, then position.
+    fn spectra(&self, frames: &[Vec<u32>], state: &mut CausalState) -> Result<Vec<Vec<f32>>> {
         let codes = codebook_rows(frames, CODES, self.codes.device())?;
+        let positions = frames.len() * UPSAMPLE;
         let xs = self
             .codes
             .index_select(&codes, 0)?
             .reshape((frames.len(), self.codebooks, ()))?
-            .mean(1)?;
-        let positions = frames.len() * UPSAMPLE;
-        let xs = xs
+            .mean(1)?
             .unsqueeze(1)?
             .repeat((1, UPSAMPLE, 1))?
             .reshape((1, positions, ()))?;
-        let mut state = CausalState::default();
-        let mut spectra = Vec::new();
-        for start in (0..positions).step_by(DETOKENIZER_CHUNK) {
-            let xs = xs.narrow(1, start, DETOKENIZER_CHUNK.min(positions - start))?;
-            let ys = self
-                .trunk
-                .forward_causal(xs, &mut state, Some(self.window))?;
-            spectra.push(self.head.forward(&ys)?);
+        let ys = self.trunk.forward_causal(xs, state, Some(self.window))?;
+        self.head.forward(&ys)?.squeeze(0)?.t()?.to_vec2::<f32>()
+    }
+
+    fn samples(&self, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
+        let mut stream = SampleStream::default();
+        let mut samples = Vec::new();
+        for frames in frames.chunks(DETOKENIZER_FRAMES) {
+            samples.extend(stream.push(self, frames)?);
         }
-        let rows = Tensor::cat(&spectra, 1)?
-            .squeeze(0)?
-            .t()?
-            .to_vec2::<f32>()?;
-        Ok(istft_same(&rows, self.n_fft, HOP))
+        samples.extend(stream.finish(self));
+        Ok(samples)
+    }
+}
+
+/// The samples of frames that arrive a few at a time, the same whatever the split of their spectrogram.
+#[derive(Default)]
+pub(super) struct SampleStream {
+    state: CausalState,
+    /// the newest positions' spectra, which the next samples overlap
+    kept: Vec<Vec<f32>>,
+}
+
+impl SampleStream {
+    /// The samples no later frame adds to.
+    fn push(&mut self, detokenizer: &Detokenizer, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
+        if frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        let new = detokenizer.spectra(frames, &mut self.state)?;
+        let held = self.kept.first().map_or(0, Vec::len);
+        if self.kept.is_empty() {
+            self.kept = new;
+        } else {
+            for (kept, new) in self.kept.iter_mut().zip(new) {
+                kept.extend(new);
+            }
+        }
+        let positions = self.kept[0].len();
+        let trimmed = (detokenizer.n_fft - HOP) / 2;
+        let samples = istft_same(&self.kept, detokenizer.n_fft, HOP);
+        let ready =
+            samples[(held * HOP).saturating_sub(trimmed)..positions * HOP - trimmed].to_vec();
+        for row in &mut self.kept {
+            row.drain(..positions - OVERLAP);
+        }
+        Ok(ready)
+    }
+
+    /// The samples held back for frames that did not come.
+    fn finish(self, detokenizer: &Detokenizer) -> Vec<f32> {
+        let positions = self.kept.first().map_or(0, Vec::len);
+        if positions == 0 {
+            return Vec::new();
+        }
+        let trimmed = (detokenizer.n_fft - HOP) / 2;
+        istft_same(&self.kept, detokenizer.n_fft, HOP)[positions * HOP - trimmed..].to_vec()
     }
 }
 
@@ -304,13 +354,65 @@ fn weights(file: &Path, dtype: DType, device: &Device) -> Result<ShardedVarBuild
     unsafe { ShardedSafeTensors::sharded(&[file], dtype, device, None, Arc::new(|_| true)) }
 }
 
+/// What speaks beside LFM2: the frame after a hidden state, the embedding LFM2 reads it back by, and its samples.
+pub(super) struct AudioOutput {
+    depthformer: Depthformer,
+    codes: Tensor,
+    detokenizer: Detokenizer,
+}
+
+impl AudioOutput {
+    pub(super) fn new(
+        cfg: &SpeechConfig,
+        vb: &ShardedVarBuilder,
+        detokenizer: &Path,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            codes: vb
+                .pp("audio_embedding")
+                .pp("embedding")
+                .get((cfg.codebooks * (CODES + 1), cfg.lfm.hidden_size), "weight")?,
+            depthformer: Depthformer::new(cfg, vb)?,
+            detokenizer: Detokenizer::new(detokenizer, cfg.codebooks, vb.device())?,
+        })
+    }
+
+    /// The frame after LFM2's last hidden state, `(1, 1, width)`; one that ends the audio is `AUDIO_END` throughout.
+    pub(super) fn frame(
+        &self,
+        hidden: &Tensor,
+        sampling: &Lfm2AudioSampling,
+        rng: &mut Isaac64Rng,
+    ) -> Result<Vec<u32>> {
+        let frame = self.depthformer.frame(hidden, sampling, rng)?;
+        Ok(frame.unwrap_or_else(|| vec![AUDIO_END; self.depthformer.codebooks.len()]))
+    }
+
+    /// What LFM2 reads in place of a token's embedding, `(1, width)`.
+    pub(super) fn embed(&self, frame: &[u32]) -> Result<Tensor> {
+        let rows = codebook_rows(&[frame.to_vec()], CODES + 1, self.codes.device())?;
+        self.codes.index_select(&rows, 0)?.sum_keepdim(0)
+    }
+
+    pub(super) fn push(&self, stream: &mut SampleStream, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
+        stream.push(&self.detokenizer, frames)
+    }
+
+    pub(super) fn finish(&self, stream: SampleStream) -> Vec<f32> {
+        stream.finish(&self.detokenizer)
+    }
+}
+
+/// Whether `frame` ended the audio.
+pub(super) fn ends_audio(frame: &[u32]) -> bool {
+    frame[0] == AUDIO_END
+}
+
 pub struct Lfm2AudioSpeaker {
     tokenizer: Tokenizer,
     tokens: Tensor,
     trunk: Trunk,
-    depthformer: Depthformer,
-    audio_codes: Tensor,
-    detokenizer: Detokenizer,
+    output: AudioOutput,
     audio_start: u32,
     turn_end: u32,
     device: Device,
@@ -340,12 +442,7 @@ impl Lfm2AudioSpeaker {
                 &text.pp("layers"),
                 Some(text.pp("embedding_norm")),
             )?,
-            audio_codes: vb
-                .pp("audio_embedding")
-                .pp("embedding")
-                .get((cfg.codebooks * (CODES + 1), lfm.hidden_size), "weight")?,
-            depthformer: Depthformer::new(&cfg, &vb)?,
-            detokenizer: Detokenizer::new(&dir.join(DETOKENIZER_DIR), cfg.codebooks, device)?,
+            output: AudioOutput::new(&cfg, &vb, &dir.join(AUDIO_DETOKENIZER_KEY))?,
             tokenizer,
             device: device.clone(),
         })
@@ -436,29 +533,19 @@ impl Lfm2AudioSpeaker {
                 xs = embed(&[token])?;
                 continue;
             }
-            let rows = match self.depthformer.frame(&hidden, sampling, &mut rng)? {
-                Some(frame) => {
-                    frames.push(frame);
-                    codebook_rows(&frames[frames.len() - 1..], CODES + 1, &self.device)?
-                }
-                None => {
-                    speaking = false;
-                    let end = vec![AUDIO_END; self.depthformer.codebooks.len()];
-                    codebook_rows(&[end], CODES + 1, &self.device)?
-                }
-            };
-            xs = self
-                .audio_codes
-                .index_select(&rows, 0)?
-                .sum_keepdim(0)?
-                .unsqueeze(0)?;
+            let frame = self.output.frame(&hidden, sampling, &mut rng)?;
+            xs = self.output.embed(&frame)?.unsqueeze(0)?;
+            speaking = !ends_audio(&frame);
+            if speaking {
+                frames.push(frame);
+            }
         }
         Ok(frames)
     }
 
     /// Frames of codes to samples.
     pub fn samples(&self, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
-        self.detokenizer.samples(frames)
+        self.output.detokenizer.samples(frames)
     }
 
     /// Speaks `text`; `seed` drives the audio's sampling.

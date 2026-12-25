@@ -294,6 +294,9 @@ pub struct NormalRequest {
     /// How long the prompt's prefix outlives its last use in the disk prefix store; `None` takes the store's default.
     #[serde(default)]
     pub prefix_cache_ttl: Option<std::time::Duration>,
+    /// The reply is spoken as well as written.
+    #[serde(default)]
+    pub audio_reply: Option<crate::AudioReplyRequest>,
 }
 
 /// The `finish_reason` of a sequence its request canceled.
@@ -477,6 +480,7 @@ impl NormalRequest {
             cancellation: None,
             prefix_warmup: false,
             prefix_cache_ttl: None,
+            audio_reply: None,
         }
     }
 }

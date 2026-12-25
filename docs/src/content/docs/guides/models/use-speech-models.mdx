@@ -1444,5 +1444,44 @@ curl http://localhost:1234/v1/audio/speech \
 `reference_audio`. The spec's `generation` sets `temperature` (0.8), `top_k` (64) and `max_tokens` (in 80 ms frames).
 
 It loads from safetensors. A sentence takes about a fifth of its length to speak on an RTX 3090, and several times its length on
-a desktop CPU. One load either chats or speaks: chat answers are text, without the audio the model can
-interleave with them. LFM2-Audio, the release before, needs a codec that is not implemented and only chats.
+a desktop CPU. This load only reads text aloud; for conversation, load it as a chat model.
+
+### Spoken chat replies
+
+Loaded as a chat model, LFM2.5-Audio can speak its answers. `modalities` and `audio` are OpenAI's fields:
+
+```bash
+inference serve -m LiquidAI/LFM2.5-Audio-1.5B
+```
+
+```bash
+curl http://localhost:1234/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "messages": [
+      {"role": "system", "content": "Respond with interleaved text and audio."},
+      {"role": "user", "content": "What causes the tides?"}
+    ],
+    "modalities": ["text", "audio"],
+    "audio": {"format": "wav"},
+    "max_tokens": 512
+  }' | jq -r '.choices[0].message.audio.data' | base64 -d > reply.wav
+```
+
+The text of the reply is `message.audio.transcript`, and `message.content` is null. With `"stream": true` the parts come as
+`delta.audio.transcript` and `delta.audio.data`, about a second of headerless 16-bit 24 kHz mono samples at a time
+(`"format": "pcm16"`, the only format that streams). The question can be an
+[audio part](/guides/models/multimodal-input/#audio) as well. `max_tokens` counts text tokens and 80 ms frames of audio alike.
+
+- The system prompt above is the one the model was trained with; keep it.
+- `audio.order` is `interleaved` unless given: a few tokens of text, then a second of audio, in turn. `sequential` writes first
+  and speaks when the model starts to, which suits its other prompts, such as `Perform TTS. Use the UK female voice.`
+- There is one voice: leave `audio.voice` out or send `default`.
+- `audio.temperature` (1.0) and `audio.top_k` (4) sample the audio, apart from the text's own `temperature` and `top_k`.
+- Replies are not kept. A message naming one by `audio.id` is refused; send its transcript as the assistant's `content`.
+- Tools, web search, response formats and grammars, `logprobs` and `n` above 1 are refused together with audio.
+
+In Rust, `RequestBuilder::with_audio_reply(ChatAudioParams::default())` asks for the same. Replies are spoken from the
+safetensors checkpoint; a UQFF or GGUF of it writes only. LFM2-Audio, the release before, needs a codec that is not implemented
+and only writes.

@@ -26,6 +26,15 @@ pub enum ImageGenerationResponseFormat {
     B64Json,
 }
 
+/// How a spoken chat reply's audio is encoded; `pcm16` is headerless 16-bit little-endian samples.
+#[derive(Clone, Copy, Debug, Serialize, inference_json::FromJson, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum AudioReplyFormat {
+    Wav,
+    Pcm16,
+}
+
 pub type MessageContent = Either<String, Vec<IndexMap<String, Value>>>;
 
 /// Reasoning effort passed to chat templates. `none` is a parse-only alias for `off`.

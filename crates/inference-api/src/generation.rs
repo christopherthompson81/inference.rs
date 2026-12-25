@@ -8,8 +8,7 @@ use inference_core::{
     LanguageIdentification, MAX_REFERENCE_IMAGES, MAX_SPEECH_RATE, MAX_SPEECH_SECONDS,
     NormalRequest, ReferenceImages, Request, RequestMessage, Response, SamplingParams,
     SegmentOptions, SpeakerSegment, SpeechOptions, SpeechReference, TimedText, Transcription,
-    TranscriptionOptions, VoiceActivity, WordTimestampsRequest,
-    speech_utils::{self, Sample},
+    TranscriptionOptions, VoiceActivity, WordTimestampsRequest, speech_utils,
 };
 
 use inference_core::{AlignedWord, TimedSegment, TranscriptText};
@@ -1410,10 +1409,7 @@ fn encode_speech(
     channels: usize,
 ) -> Result<Vec<u8>, ApiError> {
     Ok(match format {
-        AudioResponseFormat::Pcm => pcm
-            .iter()
-            .flat_map(|sample| sample.to_i16().to_le_bytes())
-            .collect(),
+        AudioResponseFormat::Pcm => speech_utils::pcm16_bytes(pcm),
         AudioResponseFormat::Wav => {
             let mut buf = Vec::new();
             speech_utils::write_pcm_as_wav(&mut buf, pcm, rate as u32, channels as u16)

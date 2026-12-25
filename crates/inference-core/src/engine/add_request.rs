@@ -226,6 +226,14 @@ impl Engine {
     pub async fn handle_request(self: Arc<Self>, request: Request) {
         match request {
             Request::Normal(mut request) => {
+                let spoken = request.audio_reply.is_some();
+                if spoken && let Some(reason) = crate::audio_reply::unspeakable(&request) {
+                    let _ = request
+                        .response
+                        .send(crate::Response::ValidationError(reason.into()))
+                        .await;
+                    return;
+                }
                 let is_chat = matches!(
                     &request.messages,
                     RequestMessage::Chat { .. } | RequestMessage::MultimodalChat { .. }
@@ -245,7 +253,9 @@ impl Engine {
                 let has_input_files =
                     cfg!(feature = "code-execution") && is_chat && !request.input_files.is_empty();
 
+                // a spoken reply calls no tools, the server's own included
                 if is_chat
+                    && !spoken
                     && !in_agentic_loop
                     && (has_search
                         || has_tooling
@@ -678,6 +688,9 @@ impl Engine {
             seq.teacher = request.teacher.clone().map(|teacher| (teacher, 0));
             seq.set_trim_leading_whitespace(is_chat);
             seq.set_prefix_cache_ttl(request.prefix_cache_ttl);
+            if let Some(reply) = &request.audio_reply {
+                self.start_audio_reply(&mut seq, reply, choice_seed(request.seed, response_index))?;
+            }
             self.enable_template_reasoning(&mut seq, request.sampling_params.thinking_budget);
             seq.multimodal.keep_prompt_tokens = extras.keep_prompt_tokens;
             self.prepare_multimodal_prompt(&mut seq)?;
@@ -1456,6 +1469,34 @@ impl Engine {
         }
         set_reasoning_budget(seq, pipeline.tokenizer(), ctx.tags(), thinking_budget);
         seq.enable_reasoning(ReasoningMode::TagBased, Box::new(ctx));
+    }
+
+    fn start_audio_reply(
+        &self,
+        seq: &mut Sequence,
+        reply: &crate::AudioReplyRequest,
+        seed: Option<u64>,
+    ) -> Result<(), Box<Response>> {
+        let pipeline = get_mut_arcmutex!(self.pipeline);
+        let options = inference_nn::media_inputs::audio_reply::AudioReplyOptions {
+            seed,
+            ..reply.options.clone()
+        };
+        let started = pipeline
+            .start_audio_reply(&options)
+            .map_err(|error| Box::new(Response::InternalError(error.into())))?;
+        if started.is_none() {
+            return Err(Box::new(Response::ValidationError(
+                format!(
+                    "`{}` replies in text only; it does not take the `audio` modality",
+                    pipeline.name()
+                )
+                .into(),
+            )));
+        }
+        seq.multimodal.audio_reply = started;
+        seq.spoken = Some(crate::audio_reply::SpokenReply::new(reply.format));
+        Ok(())
     }
 
     // Runs before the prefix-cache lookup, keyed on the seq's own media so reconstructed multi-turn history is covered.

@@ -1692,6 +1692,19 @@ impl Pipeline for DecoderPipeline {
         }
     }
 
+    fn start_audio_reply(
+        &self,
+        options: &crate::AudioReplyOptions,
+    ) -> Result<
+        Option<inference_nn::media_inputs::audio_reply::AudioReplyHandle>,
+        inference_tensor::Error,
+    > {
+        match self.model.multimodal() {
+            Some(model) => model.start_audio_reply(options, &self.core.tokenizer),
+            None => Ok(None),
+        }
+    }
+
     // only scheduler-visible chunks (CUDA) skip the checkpoint split, and only where no drafter keeps its own state there
     fn captures_recurrent_state_mid_chunk(&self) -> bool {
         self.model.captures_recurrent_state_mid_chunk()

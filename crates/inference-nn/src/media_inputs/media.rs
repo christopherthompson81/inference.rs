@@ -205,6 +205,8 @@ pub struct MultimodalData {
     /// What the model's tower made of the sequence's media before its prompt was expanded
     /// (`MultimodalModel::encode_prompt_media`), in the model's own form.
     pub encoded_media: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// The audio of a reply its model speaks (`MultimodalModel::start_audio_reply`).
+    pub audio_reply: Option<super::audio_reply::AudioReplyHandle>,
     /// Complete image grid metadata, including prefix-cached images.
     pub rope_img_grid_thw: Option<Tensor>,
     /// Complete video grid metadata, including prefix-cached videos.
@@ -240,6 +242,7 @@ impl MultimodalData {
             cached_vid_thw: None,
             cached_media: None,
             encoded_media: None,
+            audio_reply: None,
             rope_img_grid_thw: None,
             rope_vid_grid_thw: None,
             mrope_position_delta: None,

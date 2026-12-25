@@ -213,3 +213,31 @@ same checkpoint loaded to chat.
 On an i7-10700K, with other work running, 20 to 38 s: the time is in F32 dot products over the weights, about 6.7 GB a frame.
 
 **Implies:** usable on a GPU. An unknown voice is refused with the four names.
+
+## Run 14 - 2026-12-24 23:40
+
+**Question:** can LFM2.5-Audio answer a chat with text and audio in turn, and what would that change in the shared engine?
+
+**Command:** none run; `liquid_audio` 1.3.0's `generate_interleaved` and `generate_sequential` read beside the engine's step, sampler,
+scheduler and prefix cache, and OpenAI's audio reply read from its guide and its Python types.
+
+**Finding:** the published loops are one decode loop with a mode. A text step samples a token; an audio step runs the depthformer on the
+same hidden state and feeds back the sum of the frame's eight embeddings. Interleaved takes 6 tokens and 12 frames in turn until
+`<|text_end|>`, then frames until one whose first code is 2048. Sequential turns to audio at `<|audio_start|>`. Tokens and frames count
+alike against the limit.
+
+**Design:**
+- *Frames in a sequence:* each is one placeholder token, `<|reserved_116|>`. The codes sit in one new per-sequence object, by position.
+- *Fed back:* the model puts the frame's embedding over the placeholder's, as it does for clips, on a decode step and when a preempted
+  sequence is read again.
+- *The depthformer* runs inside the model's forward on the row's last hidden state, row by row. That row's logits then allow only the
+  placeholder, and a text row's forbid it. So the sampler, the batch and the decode loop stay as they are, and text chats share steps.
+- *The detokenizer* takes 12 frames at a time with its attention and convolution state carried, streaming or not, and holds back the
+  480 samples a later frame still adds to. The tail goes out when the reply ends for any reason, so a reply cut short keeps its audio.
+- *Prefix cache:* the sequence's blocks are salted with the reply's id, and it is not stored, warmed up or written to disk. A
+  placeholder does not say which frame it stood for.
+- *Decode graphs and lookahead:* this model has none, so nothing to turn off.
+- *Shared files:* the reply's trait and a slot in `MultimodalData`; two defaulted methods on `MultimodalModel` and one on `Pipeline`;
+  admission, the cache keys and the final response in core; the request and response types; the parser in inference-api.
+
+**Implies:** one new per-sequence state and no hook at sampling or embedding, so it can be built as planned.

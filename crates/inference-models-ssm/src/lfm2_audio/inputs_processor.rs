@@ -151,6 +151,10 @@ impl MultimodalInputsProcessor for Lfm2AudioInputsProcessor {
             }),
             _ => None,
         };
+        let replies = match &tokenizer {
+            Some(tokenizer) => super::ReplyStep::of(input_seqs, tokenizer, is_prompt)?,
+            None => None,
+        };
         let text = TextInputs {
             device,
             last_n_context_len,
@@ -165,7 +169,7 @@ impl MultimodalInputsProcessor for Lfm2AudioInputsProcessor {
             is_prompt,
             no_kv_cache,
             text,
-            Box::new(Lfm2AudioSpecificArgs { audio }),
+            Box::new(Lfm2AudioSpecificArgs { audio, replies }),
         )
     }
 }

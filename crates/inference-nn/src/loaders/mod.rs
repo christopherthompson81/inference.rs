@@ -603,6 +603,37 @@ pub fn with_audio_codec(config: &str, codec: &str) -> Result<String> {
     with_config_at(config, AUDIO_CODEC_KEY, codec)
 }
 
+/// The model that turns LFM2.5-Audio's frames into samples, in a folder beside the config. Its tensors share names with
+/// the model's own, so the model reads the folder itself, whose path the runtime config carries under
+/// [`AUDIO_DETOKENIZER_KEY`].
+pub const AUDIO_DETOKENIZER_FILES: [&str; 2] = [
+    "audio_detokenizer/config.json",
+    "audio_detokenizer/model.safetensors",
+];
+pub const AUDIO_DETOKENIZER_KEY: &str = "audio_detokenizer";
+
+/// `config` naming the detokenizer's folder, where `config_file` has a whole one beside it.
+pub fn with_audio_detokenizer_beside<'a>(
+    config: Cow<'a, str>,
+    config_file: &std::path::Path,
+) -> Result<Cow<'a, str>> {
+    let Some(dir) = config_file.parent() else {
+        return Ok(config);
+    };
+    if !AUDIO_DETOKENIZER_FILES
+        .iter()
+        .all(|file| dir.join(file).is_file())
+    {
+        return Ok(config);
+    }
+    let dir = serde_json::to_string(&dir.join(AUDIO_DETOKENIZER_KEY))?;
+    Ok(Cow::Owned(with_config_at(
+        &config,
+        AUDIO_DETOKENIZER_KEY,
+        &dir,
+    )?))
+}
+
 fn with_config_at(config: &str, key: &str, value: &str) -> Result<String> {
     let mut config: serde_json::Value = serde_json::from_str(config)?;
     config

@@ -40,6 +40,7 @@ fn reasoning_chunk(
                 role: "assistant".to_string(),
                 tool_calls: None,
                 reasoning_content: reasoning.map(str::to_string),
+                audio: None,
             },
             logprobs: None,
         }],
@@ -191,6 +192,7 @@ fn run(id: &str) -> anyhow::Result<ResponseRun> {
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
+            audio: None,
         }],
         context: RequestContext {
             tools: Some(serde_json::from_value(client_tools())?),
@@ -213,6 +215,7 @@ fn done_with_calls(calls: Vec<ToolCallResponse>) -> ChatCompletionResponse {
                 role: "assistant".to_string(),
                 tool_calls: Some(calls),
                 reasoning_content: None,
+                audio: None,
             },
             logprobs: None,
         }],
