@@ -155,11 +155,11 @@ const BLOCK: usize = 32;
 
 fn mimo_v2_pool(mem: MemoryGpuConfig, max_edge: Option<u32>) -> usize {
     let image = MimoV2MmLoader
-        .longest_image_tokens(MIMO_V2_5, &PreProcessorConfig::default(), max_edge)
+        .longest_media_tokens(MIMO_V2_5, &PreProcessorConfig::default(), max_edge)
         .unwrap();
     let reservations = CacheMemoryReservations {
         sliding: SlidingDemand {
-            longest_image_tokens: image,
+            longest_media_tokens: image,
             ..Default::default()
         },
         ..Default::default()
@@ -214,7 +214,7 @@ const STEP_3P7: &str = include_str!("../step3p5/published_config.json");
 #[test]
 fn step3p7_names_its_longest_image() {
     let config = PreProcessorConfig::default();
-    let longest = Step3p7Loader.longest_image_tokens(STEP_3P7, &config, None);
+    let longest = Step3p7Loader.longest_media_tokens(STEP_3P7, &config, None);
     let longest = longest.unwrap().unwrap();
     // 95 crops of 81 tokens in a column, then the whole image's 169
     assert_eq!(longest, 95 * (81 + 2) + 94 + 169);
@@ -250,7 +250,7 @@ fn command_a_names_its_longest_image() {
     for (max_tiles, tiles) in [(12, 12 + 1), (4, 4 + 1), (1, 1)] {
         let json = json!({"max_patches": max_tiles, "resample": 3}).to_string();
         let processor = PreProcessorConfig::from_processor_config_json(&json).unwrap();
-        let longest = Cohere2VisionLoader.longest_image_tokens(&config, &processor, None);
+        let longest = Cohere2VisionLoader.longest_media_tokens(&config, &processor, None);
         assert_eq!(longest.unwrap(), Some(tiles * 257 - 1));
         let made = [(2048, 1536), (1024, 1024), (300, 200)];
         let made = made.map(|sides| image_span(&prompt, &processor, sides));

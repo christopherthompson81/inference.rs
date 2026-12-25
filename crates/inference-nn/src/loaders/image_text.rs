@@ -149,7 +149,7 @@ pub trait ImageTextLoader: Send + Sync {
     fn frame_sampling(&self, _config: &str) -> VideoFrameSampling {
         VideoFrameSampling::default()
     }
-    /// What [`DeviceMappedModelLoader::longest_image_tokens`] says.
+    /// What [`DeviceMappedModelLoader::longest_media_tokens`] says.
     fn longest_image(
         &self,
         _config: &str,
@@ -312,7 +312,7 @@ impl<T: ImageTextLoader> IsqModelLoader for T {
 }
 
 impl<T: ImageTextLoader> DeviceMappedModelLoader for T {
-    fn longest_image_tokens(
+    fn longest_media_tokens(
         &self,
         config: &str,
         preprocessor: &PreProcessorConfig,

@@ -52,11 +52,15 @@ fn processor_configs(
         preprocessor_config.video = PreProcessorConfig::video_section(json)
             .with_context(|| format!("parsing {}", path.display()))?;
     }
-    let processor_config = processor
+    let processor_config: Option<ProcessorConfig> = processor
         .map(|(path, json)| {
             serde_json::from_str(json).with_context(|| format!("parsing {}", path.display()))
         })
         .transpose()?;
+    // a clip's cap has no other place, and the cache is sized by the preprocessor config
+    if let Some(processor_config) = processor_config.as_ref() {
+        preprocessor_config.audio_seq_length = processor_config.audio_seq_length;
+    }
     Ok((preprocessor_config, processor_config))
 }
 
@@ -435,7 +439,7 @@ impl MultimodalLoader {
         };
 
         if let Some(cfg) = paged_attn_config.as_mut() {
-            cfg.longest_image_tokens = self.inner.longest_image_tokens(
+            cfg.longest_media_tokens = self.inner.longest_media_tokens(
                 &config,
                 &preprocessor_config,
                 self.config.max_edge,
@@ -767,5 +771,23 @@ impl Loader for MultimodalLoader {
 
     fn get_kind(&self) -> ModelKind {
         self.kind.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clips_cap_is_read_beside_a_preprocessor_config_of_its_own() -> Result<()> {
+        let processor = Some((
+            Path::new("processor_config.json"),
+            r#"{"audio_seq_length": 300}"#,
+        ));
+        for preprocessor in [None, Some((Path::new("preprocessor_config.json"), "{}"))] {
+            let (config, _) = processor_configs(preprocessor, processor)?;
+            assert_eq!(config.audio_seq_length, Some(300));
+        }
+        Ok(())
     }
 }

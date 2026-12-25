@@ -6,7 +6,7 @@ use rubato::Resampler;
 
 use crate::media_inputs::preprocessor_config::PreProcessorConfig;
 
-const DEFAULT_MAX_AUDIO_SAMPLES: usize = 480_000;
+pub(super) const MAX_AUDIO_SAMPLES: usize = 480_000;
 const DEFAULT_PAD_TO_MULTIPLE_OF: usize = 128;
 
 pub struct AudioProcessor {
@@ -74,7 +74,7 @@ impl AudioProcessor {
             padding_value: config.padding_value.unwrap_or(0.0) as f32,
             per_bin_mean: config.per_bin_mean.clone(),
             per_bin_stddev: config.per_bin_stddev.clone(),
-            max_audio_samples: DEFAULT_MAX_AUDIO_SAMPLES,
+            max_audio_samples: MAX_AUDIO_SAMPLES,
             pad_to_multiple_of: DEFAULT_PAD_TO_MULTIPLE_OF,
             window,
             mel_filters,

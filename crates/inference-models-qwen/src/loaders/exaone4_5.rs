@@ -103,7 +103,7 @@ fn vision_seq_len(
 }
 
 impl DeviceMappedModelLoader for Exaone4_5Loader {
-    fn longest_image_tokens(
+    fn longest_media_tokens(
         &self,
         _config: &str,
         preprocessor: &PreProcessorConfig,

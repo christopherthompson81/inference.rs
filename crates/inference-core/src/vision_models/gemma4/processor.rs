@@ -1,7 +1,8 @@
 use anyhow::Result;
 use inference_models_gemma::diffusion_gemma::config::DiffusionGemmaConfig;
 use inference_models_gemma::gemma4::config::{
-    Gemma4BidirectionalAttention, Gemma4Config, Gemma4VisionConfig, max_soft_tokens,
+    Gemma4BidirectionalAttention, Gemma4Config, Gemma4VisionConfig, clip_soft_tokens,
+    frame_soft_tokens,
 };
 use inference_models_gemma::gemma4::inputs_processor::{
     AUDIO_TOKEN, BOA_TOKEN, BOI_TOKEN, EOA_TOKEN, EOI_TOKEN, Gemma4ImageProcessor, IMAGE_TOKEN,
@@ -12,13 +13,10 @@ use inference_models_gemma::loaders::{DiffusionGemmaLoader, Gemma4Loader};
 use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor;
 use crate::vision_models::preprocessor_config::PreProcessorConfig;
-use crate::vision_models::processor_config::ProcessorConfig;
 
 // The patch size a text-only checkpoint reports
 const NO_VISION_PATCH_SIZE: usize = 16;
-const DEFAULT_AUDIO_SEQ_LEN: usize = 750;
 const TEMPLATE_ACTION: MessagesAction = MessagesAction::KeepWithAudioAfterText;
-const DEFAULT_VIDEO_MAX_SOFT_TOKENS: usize = 70;
 const SPECIAL_TOKENS: &[&str] = &[
     IMAGE_TOKEN,
     BOI_TOKEN,
@@ -30,7 +28,6 @@ const SPECIAL_TOKENS: &[&str] = &[
 ];
 
 struct ProcessorSettings<'a> {
-    processor_config: Option<ProcessorConfig>,
     preprocessor_config: &'a PreProcessorConfig,
     vision: Option<&'a Gemma4VisionConfig>,
     supports_audio: bool,
@@ -53,20 +50,14 @@ impl ProcessorSettings<'_> {
             None => (NO_VISION_PATCH_SIZE, 1, 0),
         };
         let pooled = pooling_kernel_size * pooling_kernel_size;
-        let video_tokens = (self.preprocessor_config.video.as_deref())
-            .map(max_soft_tokens)
-            .transpose()?
-            .flatten()
-            .unwrap_or(DEFAULT_VIDEO_MAX_SOFT_TOKENS);
+        let video_tokens = frame_soft_tokens(self.preprocessor_config)?;
         Ok(Gemma4ImageProcessor {
             patch_size,
             pooling_kernel_size,
             // the unified model pads images and frames to one length
             default_output_length: image_tokens.max(video_tokens),
             max_patches: image_tokens * pooled,
-            audio_seq_length: (self.processor_config)
-                .and_then(|config| config.audio_seq_length)
-                .unwrap_or(DEFAULT_AUDIO_SEQ_LEN),
+            audio_seq_length: clip_soft_tokens(self.preprocessor_config),
             raw_audio_frame_size: self.raw_audio_frame_size,
             video_max_patches: video_tokens * pooled,
             is_unified: self.is_unified,
@@ -81,7 +72,6 @@ impl ProcessorSettings<'_> {
 
 fn gemma4_processor(
     model_config: &str,
-    processor_config: Option<ProcessorConfig>,
     preprocessor_config: &PreProcessorConfig,
 ) -> Result<Gemma4ImageProcessor> {
     let cfg = Gemma4Config::from_json(model_config)?;
@@ -90,7 +80,6 @@ fn gemma4_processor(
         .as_ref()
         .and_then(|audio_cfg| cfg.is_unified().then_some(audio_cfg.input_feat_size()));
     ProcessorSettings {
-        processor_config,
         preprocessor_config,
         vision: cfg.vision_config.as_ref(),
         supports_audio: cfg.audio_config.is_some(),
@@ -105,12 +94,10 @@ fn gemma4_processor(
 
 fn diffusion_gemma_processor(
     model_config: &str,
-    processor_config: Option<ProcessorConfig>,
     preprocessor_config: &PreProcessorConfig,
 ) -> Result<Gemma4ImageProcessor> {
     let cfg = DiffusionGemmaConfig::from_json(model_config)?;
     ProcessorSettings {
-        processor_config,
         preprocessor_config,
         vision: cfg.vision_config.as_ref(),
         supports_audio: false,
@@ -123,13 +110,13 @@ fn diffusion_gemma_processor(
     .image_processor()
 }
 
-processor_factory!(Gemma4Loader => |model_config, processor_config, preprocessor_config, _| {
-    let inputs = gemma4_processor(model_config, processor_config, &preprocessor_config)?;
+processor_factory!(Gemma4Loader => |model_config, _, preprocessor_config, _| {
+    let inputs = gemma4_processor(model_config, &preprocessor_config)?;
     media_processor(inputs, SPECIAL_TOKENS, TEMPLATE_ACTION)
 });
 
-processor_factory!(DiffusionGemmaLoader => |model_config, processor_config, preprocessor_config, _| {
-    let inputs = diffusion_gemma_processor(model_config, processor_config, &preprocessor_config)?;
+processor_factory!(DiffusionGemmaLoader => |model_config, _, preprocessor_config, _| {
+    let inputs = diffusion_gemma_processor(model_config, &preprocessor_config)?;
     media_processor(inputs, SPECIAL_TOKENS, TEMPLATE_ACTION)
 });
 
@@ -162,8 +149,8 @@ mod tests {
     #[test]
     fn defaults_audio_seq_length_to_reference_cap() {
         let config = config(json!({}));
-        let processor = gemma4_processor(&config, None, &PreProcessorConfig::default()).unwrap();
-        assert_eq!(processor.audio_seq_length, DEFAULT_AUDIO_SEQ_LEN);
+        let processor = gemma4_processor(&config, &PreProcessorConfig::default()).unwrap();
+        assert_eq!(processor.audio_seq_length, 750);
     }
 
     #[test]
@@ -177,16 +164,16 @@ mod tests {
         ] {
             let preprocessor = preprocessor(image, video);
             for processor in [gemma4_processor, diffusion_gemma_processor] {
-                let processor = processor(&config, None, &preprocessor).unwrap();
+                let processor = processor(&config, &preprocessor).unwrap();
                 assert_eq!(processor.max_patches, expected * POOLED);
                 assert_eq!(processor.video_max_patches, video * POOLED);
                 assert_eq!(processor.default_output_length, expected.max(video));
             }
-            let longest = Gemma4Loader.longest_image_tokens(&config, &preprocessor, None);
-            assert_eq!(longest.unwrap(), Some(expected));
+            let longest = Gemma4Loader.longest_media_tokens(&config, &preprocessor, None);
+            assert_eq!(longest.unwrap(), Some(expected.max(video)));
         }
         for refused in [preprocessor(Some(300), 70), preprocessor(None, 300)] {
-            let error = gemma4_processor(&config, None, &refused).err().unwrap();
+            let error = gemma4_processor(&config, &refused).err().unwrap();
             assert!(error.to_string().contains("got 300"), "{error}");
         }
     }

@@ -30,6 +30,8 @@ const CHUNK_FRAMES: usize = CHUNK_SAMPLES / HOP_LENGTH;
 const MAX_CHUNKS: usize = 10;
 /// Every chunk fills this many tokens, whatever its length (`fixed_speech_embeds_length`).
 pub const CHUNK_TOKENS: usize = 100;
+/// The most tokens a clip takes.
+pub const MAX_CLIP_TOKENS: usize = MAX_CHUNKS * CHUNK_TOKENS;
 // the feature extractor's zero-mean unit-variance normalization
 const NORM_EPS: f64 = 1e-7;
 

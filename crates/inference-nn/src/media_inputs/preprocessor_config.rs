@@ -74,6 +74,7 @@ pub struct PreProcessorConfig {
     pub use_thumbnail: Option<bool>,
     pub max_num_tiles: Option<usize>,
 
+    pub audio_seq_length: Option<usize>,
     pub audio_compression_rate: Option<usize>,
     pub audio_downsample_rate: Option<usize>,
     pub audio_feat_stride: Option<usize>,
