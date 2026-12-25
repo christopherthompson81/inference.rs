@@ -1,5 +1,5 @@
 use super::*;
-use crate::gemma4::config::{Gemma4AudioConfig, Gemma4VisionConfig};
+use crate::gemma4::config::{Gemma4AudioConfig, Gemma4VisionConfig, with_picture_budget};
 use crate::gemma4::{AUDIO_TOWER_DTYPE, vision_tower_dtype};
 
 // Gemma4
@@ -171,6 +171,13 @@ impl MultimodalModelLoader for Gemma4Loader {
     ) -> Result<Cow<'a, str>> {
         gemma4_runtime_config(config, max_model_len)
     }
+    fn with_processor_budgets<'a>(
+        &self,
+        config: &'a str,
+        preprocessor: &PreProcessorConfig,
+    ) -> Result<Cow<'a, str>> {
+        with_picture_budget(config, preprocessor)
+    }
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         let config = Gemma4Config::from_json(config)?;
         Ok(Box::new(config))
@@ -289,11 +296,8 @@ impl DeviceMappedModelLoader for Gemma4Loader {
         let cfg = Gemma4Config::from_json(config)?;
         let tc = &cfg.text_config;
 
-        let vision_tokens_per_image = if cfg.vision_config.is_some() {
-            cfg.vision_soft_tokens_per_image.unwrap_or(280)
-        } else {
-            0
-        };
+        let vision_tokens_per_image =
+            (cfg.vision_config.as_ref()).map_or(0, |vision| vision.default_output_length);
         let audio_tokens = if cfg.audio_config.is_some() { 750 } else { 0 };
         let total_seq_len = *max_seq_len + vision_tokens_per_image * max_num_images + audio_tokens;
         let max_text_attn = max_batch_size * tc.num_attention_heads * total_seq_len * total_seq_len;

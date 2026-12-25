@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::Deserialize;
 
 use inference_quant::QuantizedConfig;
@@ -9,6 +11,8 @@ use crate::{layers::Activation, serde_default_fn};
 const SOFT_TOKEN_BUDGETS: &[usize] = &[70, 140, 280, 560, 1120];
 const DEFAULT_VIDEO_SOFT_TOKENS: usize = 70;
 const DEFAULT_AUDIO_SOFT_TOKENS: usize = 750;
+// the unified model's name for `Gemma4VisionConfig::default_output_length`
+const SOFT_TOKENS_ALIAS: &str = "num_soft_tokens";
 
 // Rope parameter structs
 
@@ -242,11 +246,39 @@ pub fn clip_soft_tokens(processor: &PreProcessorConfig) -> usize {
         .unwrap_or(DEFAULT_AUDIO_SOFT_TOKENS)
 }
 
+/// `config` with the processor config's image budget in place of its own.
+pub fn with_picture_budget<'a>(
+    config: &'a str,
+    processor: &PreProcessorConfig,
+) -> anyhow::Result<Cow<'a, str>> {
+    let mut value: serde_json::Value = serde_json::from_str(config)?;
+    let vision = value.get_mut("vision_config");
+    let Some(vision) = vision.filter(|vision| vision.is_object()) else {
+        return Ok(Cow::Borrowed(config));
+    };
+    let parsed = Gemma4VisionConfig::deserialize(&*vision)?;
+    let budget = parsed.picture_soft_tokens(processor)?;
+    if budget == parsed.default_output_length {
+        return Ok(Cow::Borrowed(config));
+    }
+    let name = match vision.get(SOFT_TOKENS_ALIAS) {
+        Some(_) => SOFT_TOKENS_ALIAS,
+        None => "default_output_length",
+    };
+    vision[name] = budget.into();
+    Ok(Cow::Owned(value.to_string()))
+}
+
 impl Gemma4VisionConfig {
     /// The most tokens an image takes: the processor config's value, the only one the published processor reads, or
     /// this config's without one.
     pub fn image_soft_tokens(&self, processor: &PreProcessorConfig) -> anyhow::Result<usize> {
         Ok(max_soft_tokens(processor)?.unwrap_or(self.default_output_length))
+    }
+
+    /// The most tokens an image or a video frame takes.
+    pub fn picture_soft_tokens(&self, processor: &PreProcessorConfig) -> anyhow::Result<usize> {
+        Ok((self.image_soft_tokens(processor)?).max(frame_soft_tokens(processor)?))
     }
 
     pub fn hidden_size(&self) -> usize {
@@ -425,7 +457,6 @@ pub struct Gemma4Config {
     pub eoa_token_id: usize,
     _eoa_token_index: Option<usize>,
     pub audio_ms_per_token: Option<usize>,
-    pub vision_soft_tokens_per_image: Option<usize>,
 }
 
 #[derive(inference_json::FromJson)]
@@ -452,7 +483,6 @@ struct Gemma4RawConfig {
     #[serde(default, rename = "eoa_token_index")]
     eoa_token_index: Option<usize>,
     audio_ms_per_token: Option<usize>,
-    vision_soft_tokens_per_image: Option<usize>,
     #[serde(flatten)]
     text_fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -483,7 +513,6 @@ impl<'de> Deserialize<'de> for Gemma4Config {
             eoa_token_id: raw.eoa_token_id,
             _eoa_token_index: raw.eoa_token_index,
             audio_ms_per_token: raw.audio_ms_per_token,
-            vision_soft_tokens_per_image: raw.vision_soft_tokens_per_image,
         })
     }
 }
@@ -494,12 +523,9 @@ impl Gemma4Config {
         &self,
         processor: &PreProcessorConfig,
     ) -> anyhow::Result<Option<usize>> {
-        let seen = match &self.vision_config {
-            Some(vision) => {
-                Some((vision.image_soft_tokens(processor)?).max(frame_soft_tokens(processor)?))
-            }
-            None => None,
-        };
+        let seen = (self.vision_config.as_ref())
+            .map(|vision| vision.picture_soft_tokens(processor))
+            .transpose()?;
         // the unified model's clips have no limit: the pool is made for the usual one, and refuses what it cannot hold
         let heard = (self.audio_config.as_ref()).map(|_| clip_soft_tokens(processor));
         Ok(seen.max(heard))

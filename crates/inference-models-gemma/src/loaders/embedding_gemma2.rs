@@ -37,10 +37,17 @@ impl EmbeddingModelLoader for EmbeddingGemma2Loader {
             .embedding_dim)
     }
 
-    fn media_processor(&self, config: &str) -> Result<Option<Arc<dyn EmbeddingMediaProcessor>>> {
+    fn media_processor(
+        &self,
+        config: &str,
+        preprocessor: &dyn Fn() -> Result<PreProcessorConfig>,
+    ) -> Result<Option<Arc<dyn EmbeddingMediaProcessor>>> {
         let cfg = EmbeddingGemma2Config::from_json(config)?;
-        let has_tower = cfg.vision_config.is_some() || cfg.audio_config.is_some();
-        Ok(has_tower.then(|| Arc::new(EmbeddingGemma2Processor::new(cfg)) as Arc<_>))
+        if cfg.vision_config.is_none() && cfg.audio_config.is_none() {
+            return Ok(None);
+        }
+        let processor = EmbeddingGemma2Processor::new(cfg, &preprocessor()?)?;
+        Ok(Some(Arc::new(processor)))
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

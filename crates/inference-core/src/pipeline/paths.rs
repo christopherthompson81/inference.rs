@@ -915,6 +915,8 @@ pub(crate) fn get_embedding_paths(
         filenames,
         adapter_paths: bundled_adapters(&repo)?,
         modules,
+        preprocessor_config: repo.get_listed("preprocessor_config.json")?,
+        processor_config: repo.get_listed("processor_config.json")?,
     })
 }
 

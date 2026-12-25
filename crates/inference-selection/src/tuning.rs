@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -588,6 +589,11 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
         TuneKind::Normal => &loader_normal,
         TuneKind::Multimodal => &loader_multimodal,
         TuneKind::Embedding => &loader_embedding,
+    };
+
+    let config = match kind {
+        TuneKind::Multimodal => loader_multimodal.with_processor_budgets(&config, &preprocessor)?,
+        TuneKind::Normal | TuneKind::Embedding => Cow::Borrowed(config.as_str()),
     };
 
     let max_edge = match &req.model {

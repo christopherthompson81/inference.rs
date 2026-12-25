@@ -73,6 +73,29 @@ fn processor_configs(
     Ok((preprocessor_config, processor_config))
 }
 
+/// The configs `source` carries, or the ones among the model's files.
+pub(super) fn model_processor_configs(
+    source: Option<&super::loading::PreparedSource>,
+    paths: &dyn ModelPaths,
+) -> Result<(PreProcessorConfig, Option<ProcessorConfig>)> {
+    if let Some(source) = source {
+        let preprocessor = source.preprocessor_config.as_deref();
+        let processor = source.processor_config.as_deref();
+        return processor_configs(
+            preprocessor.map(|json| (Path::new("preprocessor_config.json"), json)),
+            processor.map(|json| (Path::new("processor_config.json"), json)),
+        );
+    }
+    let preprocessor = paths.get_preprocessor_config().as_deref();
+    let processor = paths.get_processor_config().as_deref();
+    let preprocessor_json = preprocessor.map(read_config).transpose()?;
+    let processor_json = processor.map(read_config).transpose()?;
+    processor_configs(
+        preprocessor.zip(preprocessor_json.as_deref()),
+        processor.zip(processor_json.as_deref()),
+    )
+}
+
 /// A loader for a multimodal (non-quantized) model.
 pub struct MultimodalLoader {
     inner: Box<dyn MultimodalModelLoader>,
@@ -385,28 +408,8 @@ impl MultimodalLoader {
 
         // Tokenizer deserialization can briefly use far more memory than its final representation.
         let (processor, preprocessor_config, tokenizer) = {
-            let (mut preprocessor_config, processor_config) = match self.prepared_source.as_ref() {
-                Some(source) => processor_configs(
-                    source
-                        .preprocessor_config
-                        .as_deref()
-                        .map(|json| (Path::new("preprocessor_config.json"), json)),
-                    source
-                        .processor_config
-                        .as_deref()
-                        .map(|json| (Path::new("processor_config.json"), json)),
-                )?,
-                None => {
-                    let preprocessor = paths.get_preprocessor_config().as_deref();
-                    let processor = paths.get_processor_config().as_deref();
-                    let preprocessor_json = preprocessor.map(read_config).transpose()?;
-                    let processor_json = processor.map(read_config).transpose()?;
-                    processor_configs(
-                        preprocessor.zip(preprocessor_json.as_deref()),
-                        processor.zip(processor_json.as_deref()),
-                    )?
-                }
-            };
+            let (mut preprocessor_config, processor_config) =
+                model_processor_configs(self.prepared_source.as_ref(), paths)?;
             // a video section inside `processor_config.json` goes before a file of its own
             if preprocessor_config.video.is_none()
                 && let Some(path) = paths.get_video_preprocessor_config()
@@ -455,6 +458,8 @@ impl MultimodalLoader {
             )?;
         }
 
+        let runtime_config =
+            (self.inner).with_processor_budgets(&runtime_config, &preprocessor_config)?;
         let matformer = super::loading::load_matformer_slice(
             self.config.matformer_config_path.as_deref(),
             self.config.matformer_slice_name.as_deref(),

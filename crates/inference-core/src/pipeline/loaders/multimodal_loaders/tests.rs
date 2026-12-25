@@ -1527,6 +1527,62 @@ fn gemma3_reports_text_only_modalities_without_vision_config() -> Result<()> {
 }
 
 #[test]
+fn gemma4_activations_count_the_images_the_processor_makes() -> Result<()> {
+    const HEADS: usize = 4;
+    const VISION_HEADS: usize = 12;
+    const PROMPT: usize = 64;
+    const POOLED: usize = 9;
+    const FRAME: usize = 70;
+    let params = AutoDeviceMapParams::Multimodal {
+        max_seq_len: PROMPT,
+        max_batch_size: 1,
+        max_image_shape: (1024, 1024),
+        max_num_images: 1,
+    };
+    let text = serde_json::json!({
+        "head_dim": 32, "hidden_size": 64, "intermediate_size": 96, "num_attention_heads": HEADS,
+        "num_hidden_layers": 2, "num_key_value_heads": 2, "sliding_window": 16, "vocab_size": 128,
+        "layer_types": ["sliding_attention", "full_attention"],
+    });
+    for architecture in [
+        "Gemma4ForConditionalGeneration",
+        "DiffusionGemmaForBlockDiffusion",
+    ] {
+        // the model's own budget under either of its names, and left to the default
+        for (vision, own) in [
+            (serde_json::json!({"default_output_length": 140}), 140),
+            (serde_json::json!({"num_soft_tokens": 140}), 140),
+            (serde_json::json!({}), 280),
+        ] {
+            let config = serde_json::json!({
+                "architectures": [architecture], "text_config": text, "vision_config": vision,
+                "vision_soft_tokens_per_image": 280, "canvas_length": 1,
+            })
+            .to_string();
+            for (image, expected) in [(None, own), (Some(1120), 1120), (Some(FRAME), FRAME)] {
+                let settings = serde_json::json!({
+                    "image_processor": {"max_soft_tokens": image}, "video_processor": {"max_soft_tokens": FRAME},
+                });
+                let settings =
+                    PreProcessorConfig::from_processor_config_json(&settings.to_string())?;
+                let config = AutoMultimodalLoader.with_processor_budgets(&config, &settings)?;
+                assert_eq!(
+                    AutoMultimodalLoader.mapped_max_act_size_elems(&config, &params)?,
+                    HEADS * (PROMPT + expected).pow(2),
+                    "{architecture}, {vision}, {image:?}"
+                );
+                assert_eq!(
+                    AutoMultimodalLoader.non_mapped_max_act_size_elems(&config, &params)?,
+                    VISION_HEADS * (expected * POOLED).pow(2),
+                    "{architecture}, {vision}, {image:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn gemma3_device_map_uses_explicit_head_dimension() -> Result<()> {
     let config = gemma3_text_loader_config().to_string();
     let model_config = Gemma3Loader.model_config(&config)?;

@@ -56,6 +56,13 @@ impl MultimodalModelLoader for AutoMultimodalLoader {
     ) -> Result<Cow<'a, str>> {
         Self::get_loader(config)?.runtime_config(config, max_model_len)
     }
+    fn with_processor_budgets<'a>(
+        &self,
+        config: &'a str,
+        preprocessor: &PreProcessorConfig,
+    ) -> Result<Cow<'a, str>> {
+        Self::get_loader(config)?.with_processor_budgets(config, preprocessor)
+    }
 
     fn is_gptx(&self, config: &str) -> bool {
         Self::get_loader(config)

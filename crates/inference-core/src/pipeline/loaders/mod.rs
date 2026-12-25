@@ -526,6 +526,8 @@ pub struct EmbeddingModelPaths<P: Debug> {
     pub modules: Vec<EmbeddingModulePaths>,
     pub filenames: Vec<P>,
     pub adapter_paths: AdapterPaths,
+    pub preprocessor_config: Option<P>,
+    pub processor_config: Option<P>,
 }
 
 impl<P: Debug> EmbeddingModelPaths<P> {
@@ -536,6 +538,8 @@ impl<P: Debug> EmbeddingModelPaths<P> {
         filenames: Vec<P>,
         adapter_paths: AdapterPaths,
         modules: Vec<EmbeddingModulePaths>,
+        preprocessor_config: Option<P>,
+        processor_config: Option<P>,
     ) -> Self {
         Self {
             tokenizer_filename,
@@ -543,6 +547,8 @@ impl<P: Debug> EmbeddingModelPaths<P> {
             filenames,
             adapter_paths,
             modules,
+            preprocessor_config,
+            processor_config,
         }
     }
 }
@@ -564,10 +570,10 @@ impl ModelPaths for EmbeddingModelPaths<PathBuf> {
         None
     }
     fn get_preprocessor_config(&self) -> &Option<PathBuf> {
-        &None
+        &self.preprocessor_config
     }
     fn get_processor_config(&self) -> &Option<PathBuf> {
-        &None
+        &self.processor_config
     }
     fn get_chat_template_explicit(&self) -> &Option<PathBuf> {
         &None
