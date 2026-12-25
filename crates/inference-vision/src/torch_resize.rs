@@ -1,6 +1,8 @@
 //! `torch.nn.functional.interpolate(mode="bicubic", antialias=True, align_corners=False)` on float images, its
 //! `mode="bilinear"` and its `antialias=False`.
 
+use inference_tensor::{Result, Tensor};
+
 // the cubic kernel's coefficient on PyTorch's antialiased path (plain bicubic's is -0.75)
 const AA_CUBIC_A: f64 = -0.5;
 const CUBIC_A: f64 = -0.75;
@@ -109,6 +111,14 @@ pub fn bicubic_resize_planar(
     let cols = bicubic_weights(width, out_width);
     let rows = bicubic_weights(height, out_height);
     resize_planar(planes, channels, (height, width), &rows, &cols)
+}
+
+/// [`bicubic_resize_planar`] of a `(channels, height, width)` tensor.
+pub fn bicubic_resize(image: &Tensor, out: (usize, usize)) -> Result<Tensor> {
+    let (channels, height, width) = image.dims3()?;
+    let planes = image.flatten_all()?.to_vec1::<f32>()?;
+    let resized = bicubic_resize_planar(&planes, channels, (height, width), out);
+    Tensor::from_vec(resized, (channels, out.0, out.1), image.device())
 }
 
 /// As [`aa_bilinear_resize_planar`] without antialiasing: two taps whatever the scale.

@@ -796,3 +796,46 @@ Broken by hand, tests fail each time: the template not detected (1 test), a cut 
 
 Implication: done. The model's prompt opens no reasoning and its tags are no single tokens, so a thinking budget is
 ignored with a warning, and a response schema holds from the first token, without reasoning.
+
+# Dense experts on the CPU
+
+## Run 76 - 2026-12-24 21:44
+
+Question: the load's trial request on a dense mixture-of-experts model copies every routed expert's weights, one token at a
+time. A change that groups the tokens by expert was dropped because "jamba f16" then failed in the CUDA model matrix. Is
+CUDA wrong?
+
+Command: `cuda_extras_matrix_matches_its_gap_list` with and without the change, printing the CPU's errors, and the CPU's
+matrix with each token's gap between the last expert it takes and the first it leaves.
+
+Finding: CUDA is not wrong and did not change, 2.3e-2 both times. Its limit is twice the CPU's own F16 error, and that went
+from 2.3e-2 to 3.2e-3. Token 8 of the tiny Jamba prefers its second expert to its third by 0.0009 in the logits, one step of
+F16 (its F16 gap is 0.0003), so rounding can pick the expert. That fits the CPU having picked the wrong one as CUDA does,
+and the right one now; the picks themselves were not compared. Of 30 other seeds, those with an F16 error over 1e-2 (3, 4, 11 and 29) have such a gap too, 0.00004 to 0.006.
+
+Implication: the test's checkpoint is at fault. Seed 8 has no gap under 0.036.
+
+## Run 77 - 2026-12-24 21:50
+
+Question: what does the grouping gain?
+
+Change: dense experts on the CPU take the shape CUDA uses, and are grouped from the first token, not from 65 token-expert
+pairs: a CPU product reads the expert in place, where the ungrouped path copies it even for one token of decoding.
+
+Command: a random OLMoE of 4 layers, 32 experts of 1024 x 1024 and 8 a token (840 MB in BF16), built and scored on the CPU
+by a small program, deleted since.
+
+| | before | after |
+|---|---|---|
+| load, trial request included, BF16 | 1.61 s | 0.72 s |
+| 512-token prompt, BF16 | 121 to 138 s | 1.2 s |
+| 512-token prompt, F32 | 87 s | 0.8 s |
+| 8 tokens and 32 decode steps, BF16 | 6.6 s | 0.5 s |
+
+The prompt and decode times before are from a machine busy with other builds, as were a repeat's (129 s and 13 s), so read them as
+"minutes against a second", not as a ratio. With grouping only past 64 pairs, on a busy machine too, the prompt took 6 to
+8 s in BF16 and 1.1 to 1.4 s in F32, but the decode steps took 21 s: they still copied, so the threshold went for the CPU.
+
+Finding: 250 tests of the mixture-of-experts models, the model matrix and the expert kernels pass with `cuda`,
+and 106 of 107 with `vulkan`: the Vulkan multimodal matrix reports its `qwen3_vl_moe bf16` gap closed, with and without this
+change.

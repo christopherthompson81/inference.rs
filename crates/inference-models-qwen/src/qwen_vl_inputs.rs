@@ -64,7 +64,8 @@ pub(crate) trait QwenVlSpec: Sync {
         device: &Device,
     ) -> inference_tensor::Result<PreprocessedImages>;
     // Minimum image and video edges the media validation enforces.
-    fn media_resize_factors(&self, config: &PreProcessorConfig) -> (Option<usize>, Option<usize>);
+    /// Whether images and videos are resized to a multiple of the patch grid.
+    fn resizes_media(&self, config: &PreProcessorConfig) -> (bool, bool);
     fn spatial_merge_size(&self, config: &PreProcessorConfig) -> Result<usize>;
     fn expand_video_placeholders(
         &self,
@@ -646,10 +647,10 @@ impl QwenVlInputs<'_> {
         input_seqs: &[&mut dyn MediaSequence],
         config: &PreProcessorConfig,
     ) -> Result<()> {
-        let (image_factor, video_factor) = self.spec.media_resize_factors(config);
+        let (resizes_images, resizes_videos) = self.spec.resizes_media(config);
         for seq in input_seqs.iter() {
             if let Some(images) = seq.images() {
-                validate_media_dimensions(images, image_factor)?;
+                validate_media_dimensions(images, resizes_images)?;
             }
             if let Some(videos) = seq.videos() {
                 if videos.iter().any(|video| video.frames.is_empty()) {
@@ -659,7 +660,7 @@ impl QwenVlInputs<'_> {
                     .into());
                 }
                 for video in videos {
-                    validate_media_dimensions(&video.frames, video_factor)?;
+                    validate_media_dimensions(&video.frames, resizes_videos)?;
                 }
             }
         }

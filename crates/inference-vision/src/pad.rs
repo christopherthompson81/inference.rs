@@ -1,6 +1,6 @@
-use image::{
-    DynamicImage, GenericImage, GenericImageView, ImageBuffer, Rgb, Rgba, imageops::FilterType,
-};
+use image::{DynamicImage, GenericImage, GenericImageView, ImageBuffer, Rgb, Rgba};
+
+use crate::{PilFilter, resize_exact};
 
 fn resize_image_to_max_edge(img: &DynamicImage, max_edge: u32) -> DynamicImage {
     // Get the original dimensions of the image
@@ -18,7 +18,7 @@ fn resize_image_to_max_edge(img: &DynamicImage, max_edge: u32) -> DynamicImage {
     let new_height = (height as f32 * scale) as u32;
 
     // Resize the image
-    img.resize_exact(new_width, new_height, FilterType::Lanczos3)
+    resize_exact(img, new_width, new_height, PilFilter::Lanczos)
 }
 
 /// 1) Resize the images to the maximum edge length - preserving aspect ratio

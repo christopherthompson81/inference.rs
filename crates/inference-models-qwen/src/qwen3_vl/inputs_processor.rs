@@ -217,23 +217,12 @@ impl QwenVlSpec for Qwen3VLImageProcessor {
         self.preprocess(images, videos, config, device, (usize::MAX, usize::MAX))
     }
 
-    fn media_resize_factors(&self, config: &PreProcessorConfig) -> (Option<usize>, Option<usize>) {
-        let image_factor = if config.do_resize.is_none_or(|resize| resize) {
-            Self::patch_size(config)
-                .checked_mul(Self::merge_size(config))
-                .filter(|factor| *factor > 0)
-        } else {
-            None
-        };
-        // The video processor upscales frames below the factor, so videos only need nonzero edges.
+    fn resizes_media(&self, config: &PreProcessorConfig) -> (bool, bool) {
+        let resizes = |config: &PreProcessorConfig| config.do_resize.unwrap_or(true);
         let video_config = config.video.as_deref().unwrap_or(config);
-        let video_factor = video_config
-            .do_resize
-            .is_none_or(|resize| resize)
-            .then_some(1);
         (
-            image_factor.filter(|_| self.max_edge.is_none()),
-            video_factor,
+            resizes(config) && self.max_edge.is_none(),
+            resizes(video_config),
         )
     }
 

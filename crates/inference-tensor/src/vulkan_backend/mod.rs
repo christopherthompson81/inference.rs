@@ -10058,8 +10058,8 @@ mod tests {
         let base = Tensor::randn(0f32, 1.0, (2, 8, 5, 7), &Device::Cpu)?;
         for (dtype, tol) in [
             (DType::F32, 1e-5f32),
-            (DType::BF16, 1e-1),
-            // one rounding step of a sum past 16 is 0.0156
+            // one rounding step of a sum past 16 is 0.125 in bf16 and 0.0156 in f16
+            (DType::BF16, 1.5e-1),
             (DType::F16, 2e-2),
         ] {
             let typed = base.to_dtype(dtype)?;

@@ -48,11 +48,8 @@ pub fn format_hms_timestamp(secs: f64) -> String {
 
 const MAX_MEDIA_ASPECT_RATIO: f64 = 200.0;
 
-/// Refuses images without pixels, longer than the patch grid allows, or smaller than `resize_factor`.
-pub fn validate_media_dimensions(
-    images: &[DynamicImage],
-    resize_factor: Option<usize>,
-) -> anyhow::Result<()> {
+/// Refuses images without pixels and, where they are `resized`, those longer than the resize allows.
+pub fn validate_media_dimensions(images: &[DynamicImage], resized: bool) -> anyhow::Result<()> {
     for image in images {
         let (width, height) = image.dimensions();
         if width == 0 || height == 0 {
@@ -61,17 +58,8 @@ pub fn validate_media_dimensions(
             )
             .into());
         }
-        let Some(factor) = resize_factor else {
-            continue;
-        };
-        if (height as usize) < factor || (width as usize) < factor {
-            return Err(InputsProcessorValidationError(format!(
-                "media height {height} or width {width} must be at least {factor}"
-            ))
-            .into());
-        }
         let aspect_ratio = f64::from(height.max(width)) / f64::from(height.min(width));
-        if aspect_ratio > MAX_MEDIA_ASPECT_RATIO {
+        if resized && aspect_ratio > MAX_MEDIA_ASPECT_RATIO {
             return Err(InputsProcessorValidationError(format!(
                 "media absolute aspect ratio must be smaller than {MAX_MEDIA_ASPECT_RATIO}, got {aspect_ratio:.2}"
             ))

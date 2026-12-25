@@ -11,8 +11,8 @@ use std::{
 use image::DynamicImage;
 use inference_tensor::{Context, D, Device, IndexOp, Result, Tensor};
 use inference_vision::{
-    ApplyTensorTransforms, ApplyTransforms, Normalize, Rescale, TensorTransforms, ToTensorNoNorm,
-    Transforms,
+    ApplyTensorTransforms, ApplyTransforms, Normalize, PilFilter, Rescale, TensorTransforms,
+    ToTensorNoNorm, Transforms, resize_exact,
 };
 use itertools::Itertools;
 use ordered_float::NotNan;
@@ -732,33 +732,6 @@ impl Llama4ImageProcessor {
     }
 
     #[allow(clippy::type_complexity)]
-    fn group_images_by_shape(
-        &self,
-        images: &[Tensor],
-    ) -> Result<(
-        HashMap<(usize, usize), Tensor>,
-        HashMap<usize, ((usize, usize), usize)>,
-    )> {
-        let mut grouped_images = HashMap::new();
-        let mut grouped_images_index = HashMap::new();
-        for (i, image) in images.iter().enumerate() {
-            let (_c, h, w) = image.dims3()?;
-            let shape = (h, w);
-            grouped_images
-                .entry(shape)
-                .or_insert_with(Vec::new)
-                .push(image.clone());
-            grouped_images_index.insert(i, (shape, grouped_images[&shape].len() - 1));
-        }
-        // Stack images with the same shape
-        let mut grouped_images_stack = HashMap::new();
-        for (shape, images) in grouped_images {
-            grouped_images_stack.insert(shape, Tensor::stack(&images, 0)?);
-        }
-
-        Ok((grouped_images_stack, grouped_images_index))
-    }
-
     fn get_best_fit(
         &self,
         (original_height, original_width): (u32, u32),
@@ -853,40 +826,15 @@ impl Llama4ImageProcessor {
         }
     }
 
-    fn split_to_tiles(
-        &self,
-        images: &Tensor,
-        num_tiles_h: usize,
-        num_tiles_w: usize,
-    ) -> Result<Tensor> {
-        let (bs, c, h, w) = images.dims4()?;
-        let mut images = images.reshape((
-            bs,
-            c,
-            num_tiles_h,
-            h / num_tiles_h,
-            num_tiles_w,
-            w / num_tiles_w,
-        ))?;
-        images = images.permute((0, 2, 4, 1, 3, 5))?.contiguous()?;
-        images.reshape((
-            bs,
-            num_tiles_h * num_tiles_w,
-            c,
-            h / num_tiles_h,
-            w / num_tiles_w,
-        ))
-    }
-
-    fn reorder_images(
-        &self,
-        processed_images: HashMap<(usize, usize), Tensor>,
-        grouped_images_index: HashMap<usize, ((usize, usize), usize)>,
-    ) -> Result<Vec<Tensor>> {
-        grouped_images_index
-            .values()
-            .map(|(k, v)| processed_images[k].i(*v))
-            .collect::<Result<Vec<Tensor>>>()
+    // `(c, h, w)` cut into `(tiles, c, h / tiles_h, w / tiles_w)`
+    fn split_to_tiles(image: &Tensor, tiles_h: usize, tiles_w: usize) -> Result<Tensor> {
+        let (c, h, w) = image.dims3()?;
+        let (tile_h, tile_w) = (h / tiles_h, w / tiles_w);
+        image
+            .reshape((c, tiles_h, tile_h, tiles_w, tile_w))?
+            .permute((1, 3, 0, 2, 4))?
+            .contiguous()?
+            .reshape((tiles_h * tiles_w, c, tile_h, tile_w))
     }
 }
 
@@ -915,125 +863,75 @@ impl ImagePreProcessor for Llama4ImageProcessor {
 
         let possible_resolutions = self.find_supported_resolutions(max_patches, &size)?;
 
-        let mut images = Vec::new();
+        let filter = config.filter(PilFilter::Bilinear)?;
+        let normalize = TensorTransforms {
+            inner_transforms: &[
+                &do_rescale.then_some(Rescale {
+                    factor: config.rescale_factor,
+                }),
+                &do_normalize.then_some(Normalize {
+                    mean: config.image_mean.unwrap_or(Self::DEFAULT_MEAN).to_vec(),
+                    std: config.image_std.unwrap_or(Self::DEFAULT_STD).to_vec(),
+                }),
+            ],
+        };
+        let resized = |image: &DynamicImage, (height, width): (u32, u32)| {
+            let to_tensor = Transforms {
+                input: &ToTensorNoNorm,
+                inner_transforms: &[],
+            };
+            resize_exact(image, width, height, filter).apply(to_tensor, device)
+        };
+
+        let mut tiles = Vec::new();
+        let mut aspect_ratios = Vec::new();
         for mut image in images_d {
             // Convert to rgb, default to true
             if config.do_convert_rgb.unwrap_or(true) {
                 image = DynamicImage::ImageRgb8(image.to_rgb8());
             }
-
-            let to_tensor_rescale = Transforms {
-                input: &ToTensorNoNorm,
-                inner_transforms: &[],
-            };
-            let image = image.apply(to_tensor_rescale, device)?;
-            images.push(image);
-        }
-
-        let (grouped_images, grouped_images_index) = self.group_images_by_shape(&images)?;
-
-        let mut grouped_processed_images = HashMap::new();
-        let mut grouped_aspect_ratios = HashMap::new();
-        for (shape, stacked_images) in grouped_images {
-            let image_size = (
-                stacked_images.dim(D::Minus2)? as u32,
-                stacked_images.dim(D::Minus1)? as u32,
-            );
+            let image_size = (image.height(), image.width());
             let target_size = self.get_best_fit(
                 image_size,
                 possible_resolutions.clone(),
                 resize_to_max_canvas,
             )?;
-            // If target_size requires upscaling, we might want to limit the upscaling to max_upscaling_size
-            let max_upscaling_size = if resize_to_max_canvas {
-                None
+            // without the max canvas, an image is not enlarged past one tile
+            let largest = if resize_to_max_canvas {
+                target_size
             } else {
-                Some(size["height"])
+                (
+                    image_size.0.max(size["height"]).min(target_size.0),
+                    image_size.1.max(size["height"]).min(target_size.1),
+                )
             };
-            let target_size_without_distortion =
-                if let Some(max_upscaling_size) = max_upscaling_size {
-                    let nt_h = image_size.0.max(max_upscaling_size).min(target_size.0);
-                    let nt_w = image_size.1.max(max_upscaling_size).min(target_size.1);
-                    (nt_h, nt_w)
-                } else {
-                    inference_tensor::bail!("Currently resize_to_max_canvas is assumed!");
-                };
-
-            // Resize to target_size while preserving aspect ratio
-            let new_size_without_distortion =
-                self.get_max_res_without_distortion(image_size, target_size_without_distortion);
-            let mut processed_images = stacked_images.interpolate2d(
-                new_size_without_distortion.0.max(1) as usize,
-                new_size_without_distortion.1.max(1) as usize,
-            )?;
-
-            // Pad to target_size to be able to split into tiles
-            processed_images = {
-                let (target_h, target_w) = target_size;
-                let (h, w) = (
-                    processed_images.dim(D::Minus2)?,
-                    processed_images.dim(D::Minus1)?,
-                );
-                let paste_x_r = target_w as usize - w;
-                let paste_y_r = target_h as usize - h;
-                processed_images
-                    .pad_with_zeros(D::Minus2, 0, paste_y_r)?
-                    .pad_with_zeros(D::Minus1, 0, paste_x_r)?
-            };
-
-            let rescale_and_norm_transforms = TensorTransforms {
-                inner_transforms: &[
-                    &do_rescale.then_some(Rescale {
-                        factor: config.rescale_factor,
-                    }),
-                    &do_normalize.then_some(Normalize {
-                        mean: config.image_mean.unwrap_or(Self::DEFAULT_MEAN).to_vec(),
-                        std: config.image_std.unwrap_or(Self::DEFAULT_STD).to_vec(),
-                    }),
-                ],
-            };
-            processed_images = <Tensor as ApplyTensorTransforms>::apply(
-                &processed_images,
-                rescale_and_norm_transforms,
-                device,
-            )?;
+            let (height, width) = self.get_max_res_without_distortion(image_size, largest);
+            let (height, width) = (height.max(1), width.max(1));
+            let canvas = resized(&image, (height, width))?
+                .pad_with_zeros(D::Minus2, 0, (target_size.0 - height) as usize)?
+                .pad_with_zeros(D::Minus1, 0, (target_size.1 - width) as usize)?;
+            let canvas = <Tensor as ApplyTensorTransforms>::apply(&canvas, normalize, device)?;
 
             let (ratio_h, ratio_w) = (
                 target_size.0 / size["height"],
                 target_size.1 / size["width"],
             );
-            // Split into tiles
-            processed_images =
-                self.split_to_tiles(&processed_images, ratio_h as usize, ratio_w as usize)?;
-            grouped_processed_images.insert(shape, processed_images.clone());
-            grouped_aspect_ratios.insert(
-                shape,
-                Tensor::new(vec![vec![ratio_h, ratio_w]; stacked_images.dim(0)?], device)?,
-            );
-
-            // Add a global tile to the processed tile if there are more than one tiles
+            tiles.push(Self::split_to_tiles(
+                &canvas,
+                ratio_h as usize,
+                ratio_w as usize,
+            )?);
+            // the whole image follows when it takes more than one tile
             if ratio_h * ratio_w > 1 {
-                let mut global_tiles = stacked_images
-                    .interpolate2d(size["height"] as usize, size["width"] as usize)?;
-                global_tiles = <Tensor as ApplyTensorTransforms>::apply(
-                    &global_tiles,
-                    rescale_and_norm_transforms,
-                    device,
-                )?;
-                grouped_processed_images.insert(
-                    shape,
-                    Tensor::cat(&[processed_images, global_tiles.unsqueeze(1)?], 1)?,
-                );
+                let global = resized(&image, (size["height"], size["width"]))?;
+                let global = <Tensor as ApplyTensorTransforms>::apply(&global, normalize, device)?;
+                tiles.push(global.unsqueeze(0)?);
             }
+            aspect_ratios.push(vec![ratio_h, ratio_w]);
         }
 
-        let processed_images =
-            self.reorder_images(grouped_processed_images, grouped_images_index.clone())?;
-        let aspect_ratios_list =
-            self.reorder_images(grouped_aspect_ratios, grouped_images_index.clone())?;
-
-        let processed_images = Tensor::cat(&processed_images, 0)?;
-        let aspect_ratios = Tensor::stack(&aspect_ratios_list, 0)?;
+        let processed_images = Tensor::cat(&tiles, 0)?;
+        let aspect_ratios = Tensor::new(aspect_ratios, device)?;
 
         Ok(PreprocessedImages {
             pixel_values: processed_images,

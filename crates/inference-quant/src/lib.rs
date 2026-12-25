@@ -625,7 +625,8 @@ pub enum Fp8ActivationScheme {
 pub enum QuantizedConfig {
     GptqAwq {
         bits: usize,
-        group_size: usize,
+        /// Inputs a scale; one scale an output if none.
+        group_size: Option<usize>,
         checkpoint_format: Option<String>,
         is_awq: bool,
     },
@@ -676,7 +677,7 @@ pub enum QuantizedConfig {
 struct RawConfig {
     quant_method: Option<String>,
     bits: Option<usize>,
-    group_size: Option<usize>,
+    group_size: Option<i64>,
     checkpoint_format: Option<String>,
     weight_block_size: Option<Vec<usize>>,
     activation_scheme: Option<Fp8ActivationScheme>,
@@ -687,6 +688,19 @@ struct RawConfig {
     linear_class: Option<String>,
     quantization_mode: Option<String>,
     store_dtype: Option<String>,
+}
+
+// GPTQ's `group_size` for one group over all inputs
+const ONE_GROUP: i64 = -1;
+
+impl RawConfig {
+    fn inputs_a_group(&self) -> serde_json::Result<usize> {
+        let size = self
+            .group_size
+            .ok_or_else(|| serde::de::Error::missing_field("group_size"))?;
+        usize::try_from(size)
+            .map_err(|_| serde::de::Error::custom(format!("a quantization group of {size} inputs")))
+    }
 }
 
 // the `store_dtype` of an FP8 checkpoint whose experts are MXFP4 (MiMo V2.6)
@@ -734,9 +748,10 @@ impl QuantizedConfig {
                 let bits = raw
                     .bits
                     .ok_or_else(|| serde::de::Error::missing_field("bits"))?;
-                let group_size = raw
-                    .group_size
-                    .ok_or_else(|| serde::de::Error::missing_field("group_size"))?;
+                let group_size = match raw.group_size {
+                    Some(ONE_GROUP) => None,
+                    _ => Some(raw.inputs_a_group()?),
+                };
                 Ok(QuantizedConfig::GptqAwq {
                     bits,
                     group_size,
@@ -789,9 +804,7 @@ impl QuantizedConfig {
                 let bits = raw
                     .bits
                     .ok_or_else(|| serde::de::Error::missing_field("bits"))?;
-                let group_size = raw
-                    .group_size
-                    .ok_or_else(|| serde::de::Error::missing_field("group_size"))?;
+                let group_size = raw.inputs_a_group()?;
                 Ok(QuantizedConfig::Afq { bits, group_size })
             }
             Some(m) if m == "mxfp4" => Ok(QuantizedConfig::MXFP4 {}),
@@ -810,9 +823,7 @@ impl QuantizedConfig {
                 let bits = raw
                     .bits
                     .ok_or_else(|| serde::de::Error::missing_field("bits"))?;
-                let group_size = raw
-                    .group_size
-                    .ok_or_else(|| serde::de::Error::missing_field("group_size"))?;
+                let group_size = raw.inputs_a_group()?;
                 Ok(QuantizedConfig::Afq { bits, group_size })
             }
             Some(unknown_method) => Err(serde::de::Error::custom(format!(
@@ -3867,7 +3878,7 @@ mod tests {
 
         let legacy_mxfp4 = QuantizedConfig::GptqAwq {
             bits: 40,
-            group_size: 32,
+            group_size: Some(32),
             checkpoint_format: None,
             is_awq: false,
         };
@@ -4204,7 +4215,7 @@ mod tests {
     fn weight_source_precedes_checkpoint_quantization_for_plain_linears() -> Result<()> {
         let config = Some(QuantizedConfig::GptqAwq {
             bits: 4,
-            group_size: 128,
+            group_size: Some(128),
             checkpoint_format: None,
             is_awq: true,
         });
@@ -4255,7 +4266,7 @@ mod tests {
         let reader = Arc::new(UqffReader::open(&[path])?);
         let config = Some(QuantizedConfig::GptqAwq {
             bits: 4,
-            group_size: 128,
+            group_size: Some(128),
             checkpoint_format: None,
             is_awq: true,
         });

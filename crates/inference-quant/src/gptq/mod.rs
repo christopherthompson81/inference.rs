@@ -17,6 +17,7 @@ pub use gptq_cuda::{GptqLayer, gptq_linear};
 mod tests {
     use std::sync::Arc;
 
+    use inference_json::FromJson;
     use inference_tensor::{DType, Device, Result, Tensor};
 
     use super::portable::tests::{CASE, Case, checkpoint};
@@ -33,12 +34,14 @@ mod tests {
             (Tensor::arange(0f32, case.outputs as f32, &Device::Cpu)? / case.outputs as f64)?;
         tensors.insert("l.bias".to_string(), bias.clone());
         let vb = ShardedSafeTensors::wrap(tensors, dtype, device.clone()).pp("l");
-        let config = QuantizedConfig::GptqAwq {
-            bits: case.bits,
-            group_size: case.group,
-            checkpoint_format: case.v2.then(|| "gptq_v2".to_string()),
-            is_awq: case.awq,
-        };
+        let one_group = case.group == case.inputs;
+        let config = QuantizedConfig::from_json(&serde_json::json!({
+            "quant_method": if case.awq { "awq" } else { "gptq" },
+            "bits": case.bits,
+            "group_size": if one_group { -1 } else { case.group as i64 },
+            "checkpoint_format": case.v2.then_some("gptq_v2"),
+        }))
+        .map_err(inference_tensor::Error::wrap)?;
         let comm = Arc::new(Comm::from_device(Id::new(), device, 0, 1)?);
         let layer =
             ColumnParallelLayer::new(case.inputs, case.outputs, &Some(config), true, &comm, vb)?;
@@ -71,6 +74,7 @@ mod tests {
             (2048, 64, 128),
             (128, 96, 64),
             (512, 64, 256),
+            (512, 64, 512),
         ] {
             let shape = Case {
                 inputs,

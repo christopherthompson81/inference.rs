@@ -141,6 +141,15 @@ pub(crate) mod voxtral_chat;
 #[cfg(feature = "models-deepseek")]
 pub(crate) mod youtu_vl;
 
+#[cfg(all(
+    test,
+    feature = "models-gemma",
+    feature = "models-llama",
+    feature = "models-other",
+    feature = "models-phi",
+    feature = "models-ssm"
+))]
+mod image_processor_tests;
 pub(crate) mod media_host;
 pub(crate) use inference_nn::media_inputs::{preprocessor_config, processor_config};
 

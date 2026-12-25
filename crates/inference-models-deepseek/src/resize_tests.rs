@@ -72,18 +72,24 @@ fn deepseek_v4_resizes_as_its_processor() -> Result<()> {
         &serde_json::json!({"hidden_size": 64, "vision_max_n_token": 1024, "vision_min_pixels": 0, "vision_max_wh_ratio": 20}),
     )
     .map_err(inference_tensor::Error::wrap)?;
-    let picture = picture(150, 90);
-    let (patches, rows, columns) =
-        deepseek_v4_vl::preprocess::preprocess_image(&picture, &config, &Device::Cpu)?;
-    let patches = patches.to_dtype(DType::F32)?.to_vec2::<f32>()?;
-    let resized = RgbImage::from_fn((columns * PATCH) as u32, (rows * PATCH) as u32, |x, y| {
-        let (x, y) = (x as usize, y as usize);
-        let patch = &patches[y / PATCH * columns + x / PATCH];
-        let at = y % PATCH * PATCH + x % PATCH;
-        Rgb([0, 1, 2].map(|c| ((patch[c * PATCH * PATCH + at] * 0.5 + 0.5) * 255.0).round() as u8))
-    });
+    let resized = |width: u32| -> Result<RgbImage> {
+        let (patches, rows, columns) = deepseek_v4_vl::preprocess::preprocess_image(
+            &picture(width, 90),
+            &config,
+            &Device::Cpu,
+        )?;
+        let patches = patches.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+        let size = ((columns * PATCH) as u32, (rows * PATCH) as u32);
+        Ok(RgbImage::from_fn(size.0, size.1, |x, y| {
+            let (x, y) = (x as usize, y as usize);
+            let patch = &patches[y / PATCH * columns + x / PATCH];
+            let at = y % PATCH * PATCH + x % PATCH;
+            Rgb([0, 1, 2]
+                .map(|c| ((patch[c * PATCH * PATCH + at] * 0.5 + 0.5) * 255.0).round() as u8))
+        }))
+    };
     assert_eq!(
-        diagonal(&resized),
+        diagonal(&resized(150)?),
         [
             [127, 127, 127],
             [172, 32, 225],
@@ -92,6 +98,20 @@ fn deepseek_v4_resizes_as_its_processor() -> Result<()> {
             [234, 194, 60],
             [169, 230, 62],
             [104, 230, 135],
+            [127, 127, 127]
+        ]
+    );
+    // three columns to pad, two of them ahead of the picture
+    assert_eq!(
+        diagonal(&resized(100)?),
+        [
+            [127, 127, 127],
+            [119, 142, 200],
+            [22, 230, 48],
+            [146, 157, 78],
+            [30, 230, 63],
+            [172, 47, 188],
+            [58, 88, 177],
             [127, 127, 127]
         ]
     );

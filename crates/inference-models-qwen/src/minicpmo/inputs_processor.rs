@@ -667,8 +667,8 @@ impl MiniCpmOImageProcessor {
     }
 
     fn ensure_divide(&self, length: usize, patch_size: usize) -> usize {
-        ((length as f32 / patch_size as f32).round() * patch_size as f32).max(patch_size as f32)
-            as usize
+        let patches = (length as f64 / patch_size as f64).round_ties_even() as usize;
+        patches.max(1) * patch_size
     }
 
     fn find_best_resize(
@@ -679,9 +679,9 @@ impl MiniCpmOImageProcessor {
         allow_upscale: bool,
     ) -> (usize, usize) {
         if w * h > scale_resolution * scale_resolution || allow_upscale {
-            let r = w as f32 / h as f32;
-            h = (scale_resolution as f32 / r.sqrt()) as usize;
-            w = (h as f32 * r) as usize;
+            let r = w as f64 / h as f64;
+            h = (scale_resolution as f64 / r.sqrt()) as usize;
+            w = (h as f64 * r) as usize;
         }
         let best_w = self.ensure_divide(w, patch_size);
         let best_h = self.ensure_divide(h, patch_size);
@@ -1114,6 +1114,11 @@ mod tests {
         assert_eq!(
             processor.get_refine_size((1600, 900), (2, 1), 448, 14, true),
             (840, 476)
+        );
+        // 35 is two and a half patches, which Python rounds to the even two
+        assert_eq!(
+            processor.find_best_resize((35, 63), 448, 14, false),
+            (28, 56)
         );
     }
 

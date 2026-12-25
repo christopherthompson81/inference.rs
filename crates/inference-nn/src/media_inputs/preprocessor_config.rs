@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use image::imageops::FilterType;
 use inference_tensor::Result;
+use inference_vision::PilFilter;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Map, Value};
 
@@ -169,6 +169,17 @@ fn square_side<'de, D: Deserializer<'de>>(
 }
 
 impl PreProcessorConfig {
+    /// The filter `resample` names, else the `default` of the model's processor.
+    pub fn filter(&self, default: PilFilter) -> Result<PilFilter> {
+        let Some(resample) = self.resampling else {
+            return Ok(default);
+        };
+        match PilFilter::from_resample(resample) {
+            Some(filter) => Ok(filter),
+            None => inference_tensor::bail!("resize filter {resample} is not supported"),
+        }
+    }
+
     /// The settings a `processor_config.json` holds, an image's over a video's of the same name; `video` keeps those.
     pub fn from_processor_config_json(json: &str) -> serde_json::Result<Self> {
         let value: Value = serde_json::from_str(json)?;
@@ -209,25 +220,6 @@ impl PreProcessorConfig {
             if !value.is_null() {
                 target.insert(key.clone(), value.clone());
             }
-        }
-    }
-}
-
-pub trait ToFilter {
-    fn to_filter(self) -> Result<FilterType>;
-}
-
-impl ToFilter for Option<usize> {
-    // https://github.com/python-pillow/Pillow/blob/4b68563e8a818fb9c528fa159ddf3f4eaefa35e6/src/PIL/Image.py#L164-L170
-    // Default: https://github.com/huggingface/transformers/blob/0df888ffb72ea370555efdef45985378d3cc7b2b/src/transformers/models/idefics2/image_processing_idefics2.py#L226
-    fn to_filter(self) -> Result<FilterType> {
-        match self {
-            Some(0) => Ok(FilterType::Nearest),
-            Some(1) => Ok(FilterType::Lanczos3),
-            Some(2) | None => Ok(FilterType::Triangle), // BiLinear
-            Some(3) => Ok(FilterType::CatmullRom),      // BiCubic
-            Some(4) => Ok(FilterType::Nearest),
-            Some(x) => inference_tensor::bail!("Filter number {x} not supported"),
         }
     }
 }

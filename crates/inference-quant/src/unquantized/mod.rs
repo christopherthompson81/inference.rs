@@ -99,7 +99,9 @@ impl UnquantLinear {
             return Ok(None);
         }
         let slots = tokens * k;
-        if slots <= GROUPED_GATHER_MIN_SLOTS || capturing(a.device())? {
+        // the CPU's matmul reads an expert in place, so grouping pays from the first row
+        let few = !a.device().is_cpu() && slots <= GROUPED_GATHER_MIN_SLOTS;
+        if few || capturing(a.device())? {
             return Ok(None);
         }
         let ids = indices
@@ -778,33 +780,38 @@ pub(crate) fn assert_requantizes_its_dequantized_weight(layer: Arc<dyn QuantMeth
 mod tests {
     use super::*;
 
-    // past the slot threshold the rows go to their experts in groups, as the per-slot path multiplies them: one
-    // row per token (gate, up) and one per slot (down)
+    // on the CPU even one token's rows go to their experts in groups, which reads the weights in place: one row per token
+    // (gate, up) and one per slot (down)
     #[test]
     fn grouped_gathers_match_each_slot_through_its_expert() -> Result<()> {
         let device = Device::Cpu;
-        let (experts, out, inp, tokens, k) = (4, 6, 5, 40, 2);
+        let (experts, out, inp, k) = (4, 6, 5, 2);
         let w = Tensor::randn(0f32, 1f32, (experts, out, inp), &device)?;
         let layer =
             UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(w.clone(), None)))?;
-        let ids = (0..tokens * k)
-            .map(|j| ((j * 7 + j / 3) % experts) as u32)
-            .collect::<Vec<_>>();
-        let indices = Tensor::from_vec(ids.clone(), (tokens, k), &device)?;
-        for rows_per in [1, k] {
-            let a = Tensor::randn(0f32, 1f32, (tokens, rows_per, inp), &device)?;
-            let actual = layer.gather_forward_raw(&a, &indices)?;
-            let rows = a.reshape((tokens * rows_per, inp))?;
-            let expected = (0..tokens * k)
-                .map(|j| {
-                    let row = if rows_per == 1 { j / k } else { j };
-                    rows.narrow(0, row, 1)?
-                        .matmul(&w.get(ids[j] as usize)?.t()?)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let expected = Tensor::cat(&expected, 0)?.reshape((tokens, k, out))?;
-            let err = (actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
-            assert!(err < 1e-5, "rows per token {rows_per}: off by {err}");
+        for tokens in [1, 40] {
+            let ids = (0..tokens * k)
+                .map(|j| ((j * 7 + j / 3) % experts) as u32)
+                .collect::<Vec<_>>();
+            let indices = Tensor::from_vec(ids.clone(), (tokens, k), &device)?;
+            for rows_per in [1, k] {
+                let a = Tensor::randn(0f32, 1f32, (tokens, rows_per, inp), &device)?;
+                let actual = layer.grouped_gather(&a, &indices)?.expect("rows in groups");
+                let rows = a.reshape((tokens * rows_per, inp))?;
+                let expected = (0..tokens * k)
+                    .map(|j| {
+                        let row = if rows_per == 1 { j / k } else { j };
+                        rows.narrow(0, row, 1)?
+                            .matmul(&w.get(ids[j] as usize)?.t()?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let expected = Tensor::cat(&expected, 0)?.reshape((tokens, k, out))?;
+                let err = (actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(
+                    err < 1e-5,
+                    "{tokens} tokens of {rows_per} rows: off by {err}"
+                );
+            }
         }
         Ok(())
     }

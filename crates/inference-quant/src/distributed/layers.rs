@@ -3733,7 +3733,7 @@ mod tests {
             (
                 QuantizedConfig::GptqAwq {
                     bits: 4,
-                    group_size: IN,
+                    group_size: None,
                     checkpoint_format: None,
                     is_awq: false,
                 },
@@ -3966,7 +3966,7 @@ mod tests {
     fn weight_source_precedes_checkpoint_quantization_for_parallel_linears() {
         let config = Some(QuantizedConfig::GptqAwq {
             bits: 4,
-            group_size: 128,
+            group_size: Some(128),
             checkpoint_format: None,
             is_awq: true,
         });
@@ -4009,7 +4009,7 @@ mod tests {
         );
         let config = Some(QuantizedConfig::GptqAwq {
             bits: 4,
-            group_size: 128,
+            group_size: Some(128),
             checkpoint_format: None,
             is_awq: true,
         });

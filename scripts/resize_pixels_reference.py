@@ -59,12 +59,35 @@ def module(path):
     return loaded
 
 
+def show_pillow_hashes():
+    """FNV-1a of what Pillow makes of an 8 x 6 image under each filter, for the test of `inference_vision::pil`."""
+    y, x = np.mgrid[0:6, 0:8]
+    planes = [37 * x + 11 * y, 90 * y + 5 * x, 9 * x * y, 60 * x + 40 * y]
+    r, g, b, a = (Image.fromarray((plane % 256).astype(np.uint8)) for plane in planes)
+    images = [
+        r,
+        Image.merge("LA", [r, a]),
+        Image.merge("RGB", [r, g, b]),
+        Image.merge("RGBA", [r, g, b, a]),
+    ]
+    for resample in Image.Resampling:
+        for size in [(3, 2), (11, 9)]:
+            hashes = []
+            for image in images:
+                value = 0xCBF29CE484222325
+                for byte in np.asarray(image.resize(size, resample)).tobytes():
+                    value = (value ^ byte) * 0x100000001B3 % 2**64
+                hashes.append(f"0x{value:016x}")
+            print(f"{resample.name} to {size}: {', '.join(hashes)}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--deepseek-v4", required=True)
     parser.add_argument("--minicpm-o", required=True, type=Path)
     args = parser.parse_args()
 
+    show_pillow_hashes()
     chw = picture(150, 90).transpose(2, 0, 1)
     glm4v = Glm4vImageProcessorPil().resize(
         chw,
@@ -94,9 +117,6 @@ def main():
     )
 
     code = module(args.deepseek_v4)
-    png = io.BytesIO()
-    Image.fromarray(picture(150, 90)).save(png, "PNG")
-    code.load_image_bytes = lambda _: png.getvalue()
     vision = SimpleNamespace(
         vision_patch_size=14,
         vision_downsample_ratio=3,
@@ -104,15 +124,19 @@ def main():
         vision_min_pixels=0,
         vision_max_wh_ratio=20,
     )
-    patches, rows, columns, *_ = code.load_image({}, vision)
-    patches = (
-        patches.float()
-        .reshape(rows, columns, 3, 14, 14)
-        .permute(0, 3, 1, 4, 2)
-        .flatten(2, 3)
-        .flatten(0, 1)
-    )
-    show("deepseek_v4_vl", ((patches * 0.5 + 0.5) * 255).round().int())
+    for width in (150, 100):
+        png = io.BytesIO()
+        Image.fromarray(picture(width, 90)).save(png, "PNG")
+        code.load_image_bytes = lambda _, png=png: png.getvalue()
+        patches, rows, columns, *_ = code.load_image({}, vision)
+        patches = (
+            patches.float()
+            .reshape(rows, columns, 3, 14, 14)
+            .permute(0, 3, 1, 4, 2)
+            .flatten(2, 3)
+            .flatten(0, 1)
+        )
+        show("deepseek_v4_vl", ((patches * 0.5 + 0.5) * 255).round().int())
 
     code = module(args.minicpm_o / "image_processing_minicpmv.py")
     config = json.loads((args.minicpm_o / "preprocessor_config.json").read_text())

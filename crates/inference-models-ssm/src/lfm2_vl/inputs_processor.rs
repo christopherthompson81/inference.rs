@@ -5,6 +5,7 @@ use std::{any::Any, ops::Range, sync::Arc};
 
 use image::{DynamicImage, RgbImage, imageops};
 use inference_tensor::{Device, Result, Tensor};
+use inference_vision::{PilFilter, pil_resize};
 use itertools::Itertools;
 use tokenizers::Tokenizer;
 
@@ -12,7 +13,7 @@ use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{ImagePreProcessor, PreprocessedImages},
     media::{build_mm_features_from_ranges, find_image_delimited_ranges},
-    preprocessor_config::{PreProcessorConfig, ToFilter},
+    preprocessor_config::PreProcessorConfig,
     processor::{
         InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
         ModelInputs, MultimodalInputsProcessor, TextInputs,
@@ -25,6 +26,7 @@ use super::{
     config::{Config, Tiling},
 };
 
+const RGB_CHANNELS: usize = 3;
 pub const IMAGE_TOKEN: &str = "<image>";
 pub const IMAGE_START: &str = "<|image_start|>";
 pub const IMAGE_END: &str = "<|image_end|>";
@@ -136,7 +138,7 @@ impl Lfm2VlImageProcessor {
     }
 
     fn round_by_factor(number: u32, factor: usize) -> usize {
-        ((number as f64 / factor as f64).round() as usize) * factor
+        ((f64::from(number) / factor as f64).round_ties_even() as usize) * factor
     }
 
     fn target_ratios(&self, min_tiles: usize, max_tiles: usize) -> Vec<(usize, usize)> {
@@ -246,19 +248,21 @@ impl Lfm2VlImageProcessor {
                 * self.settings.max_pixels_tolerance
     }
 
-    fn resize_rgb(
-        image: &RgbImage,
-        width: u32,
-        height: u32,
-        filter: imageops::FilterType,
-    ) -> RgbImage {
-        imageops::resize(image, width, height, filter)
+    fn resize_rgb(image: &RgbImage, width: u32, height: u32, filter: PilFilter) -> RgbImage {
+        let size = (image.width() as usize, image.height() as usize);
+        let new_size = (width as usize, height as usize);
+        RgbImage::from_raw(
+            width,
+            height,
+            pil_resize(image, RGB_CHANNELS, size, new_size, filter),
+        )
+        .expect("the buffer holds width * height pixels")
     }
 
     fn resize_and_split(
         &self,
         image: &RgbImage,
-        filter: imageops::FilterType,
+        filter: PilFilter,
     ) -> (Vec<RgbImage>, usize, usize, (u32, u32)) {
         let (width, height) = image.dimensions();
         let (new_width, new_height) = self.smart_resize(height, width);
@@ -761,7 +765,7 @@ impl ImagePreProcessor for Lfm2VlImageProcessor {
         _batch_info: (usize, usize),
     ) -> Result<PreprocessedImages> {
         assert!(videos.is_empty());
-        let filter = config.resampling.to_filter()?;
+        let filter = config.filter(PilFilter::Bilinear)?;
         let mut pixel_values = Vec::new();
         let mut masks = Vec::new();
         let mut spatial_shapes = Vec::new();
@@ -816,6 +820,11 @@ impl ImagePreProcessor for Lfm2VlImageProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_side_halfway_between_two_multiples_goes_to_the_even_one() {
+        assert_eq!(Lfm2VlImageProcessor::round_by_factor(80, 32), 64);
+    }
 
     fn processor() -> Lfm2VlImageProcessor {
         Lfm2VlImageProcessor {

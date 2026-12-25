@@ -5,11 +5,9 @@
     clippy::too_many_arguments
 )]
 use crate::media_inputs::preprocessor_config::PreProcessorConfig;
-use image::{
-    DynamicImage, GenericImageView, Rgb, RgbImage,
-    imageops::{FilterType, overlay},
-};
+use image::{DynamicImage, GenericImageView, Rgb, RgbImage, imageops::overlay};
 use inference_tensor::{DType, Device, Result, Tensor};
+use inference_vision::{PilFilter, resize_exact};
 use std::cmp::min;
 
 pub fn calculate_unpad(size: (u32, u32), original_size: (u32, u32)) -> (u32, u32) {
@@ -30,13 +28,17 @@ pub fn calculate_unpad(size: (u32, u32), original_size: (u32, u32)) -> (u32, u32
     }
 }
 
-pub fn resize_and_pad_image(image: &DynamicImage, target_resolution: (u32, u32)) -> DynamicImage {
+pub fn resize_and_pad_image(
+    image: &DynamicImage,
+    target_resolution: (u32, u32),
+    filter: PilFilter,
+) -> DynamicImage {
     let (original_width, original_height) = image.dimensions();
-    let original_width_f = original_width as f32;
-    let original_height_f = original_height as f32;
+    let original_width_f = f64::from(original_width);
+    let original_height_f = f64::from(original_height);
     let (target_width, target_height) = target_resolution;
-    let target_width_f = target_width as f32;
-    let target_height_f = target_height as f32;
+    let target_width_f = f64::from(target_width);
+    let target_height_f = f64::from(target_height);
     let scale_w = target_width_f / original_width_f;
     let scale_h = target_height_f / original_height_f;
     let (new_width, new_height) = if scale_w < scale_h {
@@ -50,12 +52,7 @@ pub fn resize_and_pad_image(image: &DynamicImage, target_resolution: (u32, u32))
             target_height,
         )
     };
-    let resized_image = inference_vision::resize_exact(
-        image,
-        new_width,
-        new_height,
-        image::imageops::FilterType::CatmullRom,
-    );
+    let resized_image = resize_exact(image, new_width, new_height, filter);
     let mut new_image = DynamicImage::new_rgb8(target_width, target_height);
     let (paste_x, paste_y) =
         calculate_middle((target_width, target_height), (new_width, new_height));
@@ -83,17 +80,10 @@ pub fn divide_to_samples(image: &DynamicImage, crop_size: (u32, u32)) -> Vec<Dyn
 pub fn calculate_middle(image_size: (u32, u32), center_size: (u32, u32)) -> (u32, u32) {
     let (width, height) = image_size;
     let (center_width, center_height) = center_size;
-    let left = if width <= center_width {
-        0
-    } else {
-        ((width as f32 - center_width as f32) / 2.0).ceil() as u32
-    };
-    let top = if height <= center_height {
-        0
-    } else {
-        ((height as f32 - center_height as f32) / 2.0).ceil() as u32
-    };
-    (left, top)
+    (
+        width.saturating_sub(center_width) / 2,
+        height.saturating_sub(center_height) / 2,
+    )
 }
 
 pub fn expand2square(image: &DynamicImage, background_color: Rgb<u8>) -> DynamicImage {
@@ -118,24 +108,14 @@ pub fn expand2square(image: &DynamicImage, background_color: Rgb<u8>) -> Dynamic
 pub struct LLaVAImageProcessor;
 
 impl LLaVAImageProcessor {
-    fn resize(image: &DynamicImage, size: u32, filter: FilterType) -> DynamicImage {
+    fn resize(image: &DynamicImage, size: u32, filter: PilFilter) -> DynamicImage {
         let (width, height) = image.dimensions();
-        if width == size && height == size {
-            image.clone()
+        let (new_width, new_height) = if width < height {
+            (size, size * height / width)
         } else {
-            let (new_width, new_height) = if width < height {
-                (
-                    size,
-                    (((size * height) as f32) / width as f32).ceil() as u32,
-                )
-            } else {
-                (
-                    (((size * width) as f32) / height as f32).ceil() as u32,
-                    size,
-                )
-            };
-            image.resize(new_width, new_height, filter)
-        }
+            (size * width / height, size)
+        };
+        resize_exact(image, new_width, new_height, filter)
     }
 
     fn center_crop(image: &DynamicImage, crop_size: (u32, u32)) -> DynamicImage {
@@ -167,7 +147,7 @@ impl LLaVAImageProcessor {
         image: &DynamicImage,
         preprocessor_config: &PreProcessorConfig,
         resize_size: u32,
-        filter: FilterType,
+        filter: PilFilter,
         dtype: DType,
         device: &Device,
         image_mean: &[f32],
