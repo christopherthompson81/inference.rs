@@ -81,6 +81,9 @@ const CPU_TOL: f32 = 5e-3;
 const CUDA_TOL: f32 = 6e-2;
 // the blockwise FP8 kernels read and write BF16; the reference moves by 0.15 when its FP8 linears do
 const BLOCKWISE_FP8_CUDA_TOL: f32 = 2.5e-1;
+// its first video chat moves by 0.17 on the CPU when only the K/V cache is f16; the least mistake moves it by 10
+const LING3_VL: &str = "ling3_vl";
+const LING3_VL_CUDA_TOL: f32 = 2.5e-1;
 // a mistake the script tried must move some logit by this much
 const VISIBLE: f32 = 5.0 * CUDA_TOL;
 // one of an image's 256 levels is 40 times this
@@ -454,6 +457,7 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
         for cuda in [false, true].into_iter().filter(|cuda| !cuda || has_cuda) {
             let tol = match cuda {
                 true if blockwise_fp8 && !gguf => BLOCKWISE_FP8_CUDA_TOL,
+                true if fixture.ends_with(LING3_VL) => LING3_VL_CUDA_TOL,
                 true => CUDA_TOL,
                 false => CPU_TOL,
             };
@@ -1093,9 +1097,9 @@ async fn ling3_vl_drafts_after_images() -> anyhow::Result<()> {
     if cuda && Device::new_cuda(0).is_err() {
         return Ok(());
     }
-    let fixture = Path::new(FIXTURES).join("ling3_vl");
+    let fixture = Path::new(FIXTURES).join(LING3_VL);
     let golden = golden(&fixture)?;
-    let tol = if cuda { CUDA_TOL } else { CPU_TOL };
+    let tol = if cuda { LING3_VL_CUDA_TOL } else { CPU_TOL };
     for (gguf, chunk) in [(false, None), (false, Some(SHORT_CHUNK)), (true, None)] {
         let label = format!("gguf={gguf} chunk={chunk:?}");
         let checkpoint = copied(&fixture, gguf)?;
@@ -1188,7 +1192,7 @@ async fn muse_spark_answers_as_transformers() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn ling3_vl_answers_as_published() -> anyhow::Result<()> {
-    let name = "ling3_vl";
+    let name = LING3_VL;
     let config = BailingMoeV3VlConfig::from_json(&config(name)?)?;
     answers_as_published(name, &LingImagePrompt::new(&config)).await
 }

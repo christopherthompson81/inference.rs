@@ -465,3 +465,15 @@ The first differed in one or two values of 147456 a frame, by one level: the ord
 build rounds about 5% of the values the other way, so the script turns it off.
 
 Not covered: their second way to pick frames (`VIDEO_FETCH_VERSION=v2`, by how much the picture changes), which is off by default.
+
+## Run 27 - 2026-12-25 09:11
+
+Command: the `ling3_vl` tests and `image_sizes_tiny` with `cuda`; then `ling3_vl_answers_as_published` with
+`INFERENCE_RS_CPU_KV_F32=0`.
+
+Question: the first video chat is off by 0.12 on CUDA (0.107 with paged attention), over the 0.06 allowed. A fault or rounding?
+
+Finding: rounding. The CPU is within 9.3e-5 with an f32 K/V cache, and off by 0.17 on the same chat once only that cache is
+f16; the other chats stay under 0.04 both ways. The least of the script's mistakes moves an answer by 10.4.
+
+Implication: this fixture gets a CUDA limit of 0.25. The image-size sweep now lists it as reading video, and it answers every size.

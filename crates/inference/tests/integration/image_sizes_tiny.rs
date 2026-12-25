@@ -72,7 +72,7 @@ const LONG_PROMPT: &str =
     "Describe what the picture shows from left to right, then from top to bottom.";
 const KEPT_TOLERANCE: f32 = 1e-3;
 
-const VIDEO_MODELS: [&str; 19] = [
+const VIDEO_MODELS: [&str; 20] = [
     "qwen2_vl",
     "qwen2_5_vl",
     "qwen3_vl",
@@ -92,6 +92,7 @@ const VIDEO_MODELS: [&str; 19] = [
     "qwen2_5_omni",
     "minicpmv4_7_moe",
     "mimo_v2_mm",
+    "ling3_vl",
 ];
 
 // the model reads video, but this checkpoint's chat template gives it no place
