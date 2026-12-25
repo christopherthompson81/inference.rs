@@ -23,6 +23,9 @@ const MAX_GUARD_ROUNDS: usize = 32;
 /// The part of a spelling two texts can share without the prompt being refused when nothing says who wrote it.
 const LEAST_PART: usize = 2;
 
+/// What follows the bracket of a control token, besides letters and digits.
+const OPENED_BY: [char; 4] = ['|', '/', '_', '\u{ff5c}'];
+
 /// Placeholders that inputs processors search the prompt for and that are not added tokens of every tokenizer.
 const PLACEHOLDERS: &[&str] = &[
     "<image>",
@@ -250,6 +253,21 @@ pub fn guard_spellings(text: &str, spellings: &[String]) -> String {
         }
     }
     text
+}
+
+/// `text` with a guard wherever a control token's spelling could open, for a prompt laid out with no tokenizer at hand.
+pub fn guard_openings(text: &str) -> String {
+    let text = without_marks(text, '\u{fffd}');
+    let mut guarded = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        guarded.push(c);
+        let opens = |next: &char| next.is_alphanumeric() || OPENED_BY.contains(next);
+        if matches!(c, '<' | '[') && chars.peek().is_some_and(opens) {
+            guarded.push(TEXT_GUARD);
+        }
+    }
+    guarded
 }
 
 /// A piece of a prompt put together without a chat template.

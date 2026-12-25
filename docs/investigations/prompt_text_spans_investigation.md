@@ -179,3 +179,27 @@ template, and the tokenizer drops it. JSON that escapes non-ASCII characters let
 
 **Implication:** a text that spells no control token has the ids it had. OmniVoice and OuteTTS put text between tags of
 their own the same way, and Whisper's prompt is encoded whole; they are not changed here.
+
+## Run 12 - 2026-12-25 04:48
+
+**Question:** which other speech and OCR models encode a user's string whole inside a layout of their own?
+
+**Command:** reading each model's prompt code; then a test for each fix, run with the guard taken out: all of them fail.
+
+**Finding:**
+
+| Prompt | A user's text could | Now |
+|---|---|---|
+| OmniVoice text | close the text block and open another | text; its sound tags still work |
+| LFM2-Audio speech text | end the turn and write the answer's start | text |
+| Whisper `prompt` | write `<\|endoftext\|>`, a language or a task | text |
+| VibeVoice-ASR context | end the turn, or write the audio's own tokens | text |
+| Chatterbox text | end the text (`[STOP]`) or name another language (`[de]`) | text; sounds (`[laughter]`) stay |
+| OuteTTS text | nothing: words keep the letters a to z only | unchanged |
+| Dia, Kokoro, Pocket TTS, Qwen3-ASR and the other recognizers | nothing, or tags that are the user's to write | unchanged |
+| OCR models | nothing: their chat templates are guarded | unchanged |
+
+Chatterbox's golden has a user's `[SPACE]` as the space token, as published, so that one stays a token: it only is a space.
+Its control tokens are therefore chosen by name, not all of them guarded.
+
+**Implication:** every existing golden keeps its ids.

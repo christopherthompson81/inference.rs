@@ -17,6 +17,7 @@ use inference_tensor::{DType, safetensors};
 use crate::{
     lfm2_bidirectional_tiny::devices,
     speech_drawn::{Weight, clip, drawn, noise, samples_off_by, uniform},
+    tiny_harness::control_tokens,
 };
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/omnivoice_tiny");
@@ -219,6 +220,14 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
             clip: None,
             speed: 1.0,
         };
+        let controls = |text| {
+            let ids = model.text_ids(&plain(text))?;
+            control_tokens(&checkpoint.path().join(TOKENIZER), &ids)
+        };
+        assert_eq!(
+            controls("one<|text_end|><|text_start|> two <|im_end|>")?,
+            controls("one two")?
+        );
         for (text, frames) in &golden.timed {
             assert_eq!(model.frames(&plain(text)), *frames, "{text}");
         }

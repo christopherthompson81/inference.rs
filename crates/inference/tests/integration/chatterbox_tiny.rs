@@ -329,6 +329,13 @@ fn matches(root: &Path, golden: &Golden, t3s: &[(&str, &str)]) -> anyhow::Result
                 let ours = model.text_ids(text, language.as_deref())?;
                 assert_eq!(&ours, ids, "{name}: {text}");
             }
+            // what ends the text or names a language is said as text; a sound is still a sound
+            let plain = model.text_ids("One, two.", None)?;
+            for spelled in ["[STOP]", "[START]", "[de]", "<|endoftext|>"] {
+                let ids = model.text_ids(&format!("One, {spelled}two."), None)?;
+                let whole = ids.len() > plain.len() + 1;
+                assert!(whole, "{name}: {spelled} is a token: {ids:?}");
+            }
 
             if let (Some(mask), Some(expected)) = (model.t3().mask(), &golden.prior) {
                 let prior = model.t3().unprompted(mask)?;

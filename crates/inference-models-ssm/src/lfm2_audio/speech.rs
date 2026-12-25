@@ -13,6 +13,7 @@ use inference_models_speech::{
 use inference_nn::{
     device_map::DummyDeviceMapper,
     loaders::{AUDIO_DETOKENIZER_KEY, MIMI_FILE, audio_detokenizer_beside},
+    prompt_text::{PromptPiece, encode_prompt_pieces},
 };
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
 use inference_tensor::nn::{Linear, Module};
@@ -529,15 +530,16 @@ impl Lfm2AudioSpeaker {
     /// The chat that asks for `text` to be spoken.
     pub fn prompt_ids(&self, text: &str, options: &SpeechOptions) -> anyhow::Result<Vec<u32>> {
         let voice = Self::voice(options)?;
-        let prompt = format!(
+        let before = format!(
             "<|startoftext|><|im_start|>system\nPerform TTS. Use the {voice} voice.<|im_end|>\n\
-             <|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
+             <|im_start|>user\n"
         );
-        let ids = self
-            .tokenizer
-            .encode(prompt, false)
-            .map_err(anyhow::Error::msg)?;
-        Ok(ids.get_ids().to_vec())
+        let pieces = [
+            PromptPiece::Engine(&before),
+            PromptPiece::Text(text),
+            PromptPiece::Engine("<|im_end|>\n<|im_start|>assistant\n"),
+        ];
+        encode_prompt_pieces(&self.tokenizer, &pieces)
     }
 
     /// The frames spoken after `prompt`: greedy text up to `<|audio_start|>`, then sampled audio, until the turn ends.

@@ -1,6 +1,10 @@
 //! What the text model reads: the language and voice tags, the text (the clip's before the asked one) and how a long text
 //! is cut up, as the `omnivoice` package prepares them.
 
+use inference_nn::prompt_text::{
+    PromptPiece::{self, Engine, Text},
+    encode_prompt_pieces,
+};
 use tokenizers::Tokenizer;
 
 // `id<tab>name` of each language, and `kind<tab>English<tab>Chinese` of each voice attribute, from the package's tables
@@ -192,39 +196,37 @@ impl Script<'_> {
     /// The ids before the audio.
     pub fn ids(&self, tokenizer: &Tokenizer) -> anyhow::Result<Vec<u32>> {
         let mut ids = Vec::new();
-        let mut encode = |text: &str| -> anyhow::Result<()> {
-            if !text.is_empty() {
-                let encoded = tokenizer.encode(text, false).map_err(anyhow::Error::msg)?;
-                ids.extend_from_slice(encoded.get_ids());
-            }
+        let mut encode = |pieces: &[PromptPiece]| -> anyhow::Result<()> {
+            ids.extend(encode_prompt_pieces(tokenizer, pieces)?);
             Ok(())
         };
-        encode(&format!(
-            "{}<|lang_start|>{}<|lang_end|><|instruct_start|>{}<|instruct_end|>",
-            if self.clip_text.is_some() {
-                "<|denoise|>"
-            } else {
-                ""
-            },
-            self.language.unwrap_or(NO_VALUE),
-            self.voice.unwrap_or(NO_VALUE),
-        ))?;
+        let denoise = match self.clip_text {
+            Some(_) => "<|denoise|>",
+            None => "",
+        };
+        encode(&[
+            Engine(denoise),
+            Engine("<|lang_start|>"),
+            Text(self.language.unwrap_or(NO_VALUE)),
+            Engine("<|lang_end|><|instruct_start|>"),
+            Text(self.voice.unwrap_or(NO_VALUE)),
+            Engine("<|instruct_end|>"),
+        ])?;
         // each tag is tokenized alone, so its ids do not depend on the words around it
-        let text = format!(
-            "<|text_start|>{}<|text_end|>",
-            combined(self.text, self.clip_text)
-        );
+        let text = combined(self.text, self.clip_text);
+        let mut before = "<|text_start|>";
         let mut rest = text.as_str();
         while let Some((at, tag)) = NONVERBAL_TAGS
             .iter()
             .filter_map(|tag| rest.find(tag).map(|at| (at, *tag)))
             .min()
         {
-            encode(&rest[..at])?;
-            encode(tag)?;
+            encode(&[Engine(before), Text(&rest[..at])])?;
+            encode(&[Engine(tag)])?;
+            before = "";
             rest = &rest[at + tag.len()..];
         }
-        encode(rest)?;
+        encode(&[Engine(before), Text(rest), Engine("<|text_end|>")])?;
         Ok(ids)
     }
 }

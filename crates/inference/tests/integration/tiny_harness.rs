@@ -49,6 +49,21 @@ const TRANSFORMERS_REF_SCRIPT: &str = concat!(
     "/../../scripts/transformers_tiny_reference.py"
 );
 
+/// The control tokens of `ids`.
+pub(crate) fn control_tokens(tokenizer: &Path, ids: &[u32]) -> anyhow::Result<Vec<u32>> {
+    let tokenizer = tokenizers::Tokenizer::from_file(tokenizer).map_err(anyhow::Error::msg)?;
+    let control = inference_nn::prompt_text::control_spellings(&tokenizer);
+    let control = control
+        .iter()
+        .filter_map(|token| tokenizer.token_to_id(token))
+        .collect::<Vec<_>>();
+    Ok(ids
+        .iter()
+        .copied()
+        .filter(|id| control.contains(id))
+        .collect())
+}
+
 pub(crate) fn float_plan() -> RequantizePlan {
     RequantizePlan {
         rules: Vec::new(),

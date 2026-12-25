@@ -1,6 +1,7 @@
 //! What Chatterbox reads: the text tidied, the language's tag, and the tokenizer's ids.
 
 use fancy_regex::Regex;
+use inference_nn::prompt_text::{control_spellings, encode_prompt, guard_spellings};
 use tokenizers::Tokenizer;
 use unicode_normalization::UnicodeNormalization;
 
@@ -8,6 +9,18 @@ use super::{Cangjie, Edition, kana, spelled};
 
 const NOTHING_TO_SAY: &str = "You need to add some text for me to talk.";
 const SPACE: &str = "[SPACE]";
+// control tokens that are neither a language, a sound nor a space, without their brackets
+const STRUCTURE: [&str; 8] = [
+    "STOP",
+    "START",
+    "PAD",
+    "SEP",
+    "CLS",
+    "MASK",
+    "ipa",
+    "end_of_label",
+];
+const PLACEHOLDER: &str = "PLACEHOLDER";
 const REPLACED: [(&str, &str); 12] = [
     ("...", ", "),
     ("\u{2026}", ", "),
@@ -123,14 +136,31 @@ pub fn ids(
             if [CHINESE, JAPANESE].contains(&code) {
                 ensure_read(tokenizer, &text, code)?;
             }
-            text = format!("[{code}]{text}");
         }
+    }
+    let mut structure = control_spellings(tokenizer);
+    structure.retain(|token| is_structure(token));
+    text = guard_spellings(&text, &structure);
+    if edition == Edition::Multilingual
+        && let Some(code) = language
+    {
+        text = format!("[{code}]{text}");
     }
     if edition != Edition::Turbo {
         text = text.replace(' ', SPACE);
     }
-    let encoded = tokenizer.encode(text, true).map_err(anyhow::Error::msg)?;
-    Ok(encoded.get_ids().to_vec())
+    encode_prompt(tokenizer, &text, true)
+}
+
+/// Whether a control token shapes the text or names its language; the others are sounds and spaces a text may ask for.
+fn is_structure(token: &str) -> bool {
+    let name = token
+        .strip_prefix('[')
+        .and_then(|name| name.strip_suffix(']'));
+    name.is_none_or(|name| {
+        let language = name.len() == 2 && name.bytes().all(|b| b.is_ascii_lowercase());
+        language || STRUCTURE.contains(&name) || name.starts_with(PLACEHOLDER)
+    })
 }
 
 // a rare character neither table reads would be said as a token of no meaning
