@@ -49,6 +49,7 @@ mod kimi_linear_tiny;
 mod kimi_vl_thinking;
 mod kimi_vl_tiny;
 mod kokoro_tiny;
+mod lfm2_audio_mimi_tiny;
 mod lfm2_audio_reply_tiny;
 mod lfm2_audio_tiny;
 mod lfm2_bidirectional_tiny;

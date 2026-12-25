@@ -32,15 +32,18 @@ fn speech_bytes(config: &str, hidden: usize, dtype: DType) -> Result<usize> {
     let SpeechSizes {
         codebooks: Some(codebooks),
         depthformer: Some(DepthformerSizes { layers, dim }),
-        audio_detokenizer: Some(detokenizer),
+        audio_detokenizer: Some(mut codec),
     } = serde_json::from_str(config)?
     else {
         return Ok(0);
     };
     let codes = codebooks * CODES * (dim + hidden);
     let weights = codes + codebooks * dim * hidden + layers * DEPTH_LAYER_SQUARES * dim * dim;
-    let detokenizer = std::fs::metadata(detokenizer.join("model.safetensors"))?.len();
-    Ok(weights * dtype.size_in_bytes() + usize::try_from(detokenizer)?)
+    if codec.is_dir() {
+        codec.push("model.safetensors");
+    }
+    let codec = std::fs::metadata(codec)?.len();
+    Ok(weights * dtype.size_in_bytes() + usize::try_from(codec)?)
 }
 
 pub struct Lfm2AudioPrefixer;

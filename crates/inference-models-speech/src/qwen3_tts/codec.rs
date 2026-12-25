@@ -5,14 +5,13 @@ use inference_nn::attention::{FlashParams, SdpaParams};
 use inference_nn::layers::masker::{CausalMaskConfig, CausalMasker, NotACache};
 use inference_nn::layers::{RmsNorm, RotaryEmbedding, Sdpa, apply_rotary_preselected_qk};
 use inference_quant::ShardedVarBuilder;
-use inference_tensor::nn::{Embedding, LayerNorm, Linear, Module};
+use inference_tensor::nn::{LayerNorm, Linear, Module};
 use inference_tensor::{DType, Device, Result, Tensor};
 
 use super::config::CodecDecoderConfig;
 use crate::layers::Activation;
-use crate::mimi::{CausalConv, CausalTransConv, linear};
+use crate::mimi::{CausalConv, CausalTransConv, Rvq, linear};
 
-const CLUSTER_USAGE_EPS: f64 = 1e-5;
 const SNAKE_EPS: f64 = 1e-9;
 const CONVNEXT_KERNEL: usize = 7;
 const CONVNEXT_EXPANSION: usize = 4;
@@ -291,52 +290,6 @@ impl Transformer {
     }
 }
 
-/// One residual quantizer half: codebooks summed, then a 1x1 conv out.
-struct Rvq {
-    codebooks: Vec<Embedding>,
-    // (out, in, 1), applied as a matmul over the codebook width
-    output_proj: Tensor,
-}
-
-impl Rvq {
-    fn new(count: usize, cfg: &CodecDecoderConfig, vb: &ShardedVarBuilder) -> Result<Self> {
-        let dim = cfg.codebook_dim / 2;
-        let codebooks = (0..count)
-            .map(|i| {
-                let vb = vb.pp("vq").pp("layers").pp(i).pp("_codebook");
-                let usage = vb.get(cfg.codebook_size, "cluster_usage")?;
-                let sum = vb.get((cfg.codebook_size, dim), "embedding_sum")?;
-                let table = sum.broadcast_div(
-                    &usage
-                        .clamp(CLUSTER_USAGE_EPS, f64::INFINITY)?
-                        .unsqueeze(1)?,
-                )?;
-                Ok(Embedding::new(table, dim))
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            codebooks,
-            output_proj: vb
-                .get((cfg.codebook_dim, dim, 1), "output_proj.weight")?
-                .squeeze(2)?,
-        })
-    }
-
-    // codes `(count, frames)` to `(1, codebook_dim, frames)`
-    fn decode(&self, codes: &Tensor) -> Result<Tensor> {
-        let mut sum: Option<Tensor> = None;
-        for (i, book) in self.codebooks.iter().enumerate() {
-            let e = book.forward(&codes.get(i)?)?;
-            sum = Some(match sum {
-                Some(s) => (s + e)?,
-                None => e,
-            });
-        }
-        let sum = sum.expect("a codebook");
-        self.output_proj.matmul(&sum.t()?)?.unsqueeze(0)
-    }
-}
-
 pub struct CodecDecoder {
     first: Rvq,
     rest: Rvq,
@@ -355,7 +308,14 @@ pub struct CodecDecoder {
 impl CodecDecoder {
     /// `vb` is the codec checkpoint's `decoder` prefix.
     pub fn new(cfg: &CodecDecoderConfig, vb: &ShardedVarBuilder, device: &Device) -> Result<Self> {
-        let q = vb.pp("quantizer");
+        let rvq = |count, half: &str| {
+            Rvq::new(
+                count,
+                (cfg.codebook_size, cfg.codebook_dim / 2),
+                cfg.codebook_dim,
+                &vb.pp("quantizer").pp(half),
+            )
+        };
         let upsample = cfg
             .upsampling_ratios
             .iter()
@@ -391,12 +351,8 @@ impl CodecDecoder {
         let out_dim = cfg.decoder_dim >> cfg.upsample_rates.len();
         let last = cfg.upsample_rates.len() + 1;
         Ok(Self {
-            first: Rvq::new(cfg.num_semantic_quantizers, cfg, &q.pp("rvq_first"))?,
-            rest: Rvq::new(
-                cfg.num_quantizers - cfg.num_semantic_quantizers,
-                cfg,
-                &q.pp("rvq_rest"),
-            )?,
+            first: rvq(cfg.num_semantic_quantizers, "rvq_first")?,
+            rest: rvq(cfg.num_quantizers - cfg.num_semantic_quantizers, "rvq_rest")?,
             semantic: cfg.num_semantic_quantizers,
             pre_conv: CausalConv::new(
                 cfg.codebook_dim,

@@ -663,6 +663,18 @@ impl<'a> RepoFiles<'a> {
         self.has(file).then(|| self.get(file)).transpose()
     }
 
+    /// LFM2.5-Audio's detokenizer, or the Mimi file LFM2-Audio has in its place; whether there is either.
+    pub fn fetch_audio_detokenizer(&self) -> Result<bool> {
+        use inference_nn::loaders::{AUDIO_DETOKENIZER_FILES, MIMI_FILE};
+        if AUDIO_DETOKENIZER_FILES.iter().all(|file| self.has(file)) {
+            for file in AUDIO_DETOKENIZER_FILES {
+                self.get(file)?;
+            }
+            return Ok(true);
+        }
+        Ok(self.get_listed(MIMI_FILE)?.is_some())
+    }
+
     /// The weight files: `quantized_filenames` from `quantized_model_id`, or the repository's own safetensors.
     fn weights(
         &self,
@@ -735,9 +747,7 @@ pub(crate) fn get_paths(
     if !request.loading_uqff {
         filenames.extend(repo.get_listed(inference_nn::loaders::AUDIO_CODEC_WEIGHTS_FILE)?);
         // found beside config.json by the loader
-        for file in inference_nn::loaders::AUDIO_DETOKENIZER_FILES {
-            repo.get_listed(file)?;
-        }
+        repo.fetch_audio_detokenizer()?;
     }
     let adapter_paths = get_adapter_paths(lora_adapters, request.token_source)?;
     let processor_configs = ProcessorConfigs::fetch(&repo)?;

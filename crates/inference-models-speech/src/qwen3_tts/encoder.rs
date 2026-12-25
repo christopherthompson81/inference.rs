@@ -87,6 +87,7 @@ impl CodecEncoder {
                     residual_kernel: cfg.residual_kernel_size,
                     last_kernel: cfg.last_kernel_size,
                     compress: cfg.compress,
+                    names: Names::Transformers,
                 },
                 &vb.pp("encoder").pp("layers"),
             )?,

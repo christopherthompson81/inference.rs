@@ -1322,9 +1322,12 @@ impl SupportedArch for SpeechLoaderType {
                 examples: &[ex!("OuteAI/OuteTTS-0.3-500M")],
             },
             Self::Lfm2Audio => ArchMetadata {
-                families: &["LFM2.5-Audio"],
+                families: &["LFM2-Audio", "LFM2.5-Audio"],
                 modalities: &[Text, Audio],
-                examples: &[ex!("LiquidAI/LFM2.5-Audio-1.5B")],
+                examples: &[
+                    ex!("LiquidAI/LFM2.5-Audio-1.5B"),
+                    ex!("LiquidAI/LFM2-Audio-1.5B"),
+                ],
             },
         }
     }

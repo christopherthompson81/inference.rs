@@ -261,7 +261,7 @@ counts other than 3. The drafter follows the run's passes.
 
 LiquidAI LFM2 and LFM2.5 dense and MoE checkpoints are supported. LFM2-VL and LFM2.5-VL are supported for image input, and LFM2-Audio and LFM2.5-Audio for speech input with text answers, from safetensors or the GGUF pair LiquidAI publishes. LFM2.5-Embedding and LFM2.5-Encoder load as [embedding models](/guides/models/use-embeddings/).
 
-LFM2-Audio does what its system prompt says: `Perform ASR.` transcribes a clip; without one it chats about it. Send the clip as an [audio part](/guides/models/multimodal-input/#audio). LFM2.5-Audio also [speaks its answers](/guides/models/use-speech-models/#spoken-chat-replies), and [reads text aloud](/guides/models/use-speech-models/#lfm25-audio-text-to-speech) loaded as a speech model.
+LFM2-Audio does what its system prompt says: `Perform ASR.` transcribes a clip; without one it chats about it. Send the clip as an [audio part](/guides/models/multimodal-input/#audio). LFM2-Audio and LFM2.5-Audio also [speak their answers](/guides/models/use-speech-models/#spoken-chat-replies), and [read text aloud](/guides/models/use-speech-models/#lfm25-audio-text-to-speech) loaded as a speech model.
 
 The official repos ship `chat_template.jinja`, including the Liquid tool-call format. It is auto-detected like other model-native tool-call formats.
 
