@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use inference_paged_attn::KvCacheScales;
-use inference_tensor::cuda_backend::cudarc::driver::sys;
 use inference_tensor::{DType, Device, Result, Shape, Tensor};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
@@ -239,9 +238,7 @@ fn check_with(c: Case, capture: bool, kv_bits: Option<(u32, u32)>) -> Result<()>
     if capture {
         // a gather inside a capture would replay these lengths forever after
         let stream = dev.as_cuda_device()?.cuda_stream();
-        stream
-            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
-            .map_err(inference_tensor::Error::wrap)?;
+        let capture = crate::cuda::graph_capture::CudaCapture::begin(&stream)?;
         let captured = layer.forward_donor_cache(
             &query,
             &k_cache,
@@ -251,7 +248,7 @@ fn check_with(c: Case, capture: bool, kv_bits: Option<(u32, u32)>) -> Result<()>
             &sdpa,
             None,
         );
-        crate::cuda::graph_capture::end_cuda_capture_discard(&stream);
+        drop(capture);
         assert!(captured.is_err(), "the gather ran inside a graph capture");
         return Ok(());
     }

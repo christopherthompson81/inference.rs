@@ -2080,7 +2080,6 @@ mod tests {
     #[ignore = "benchmark"]
     fn split_round_trip_costs_a_fixed_latency() -> Result<()> {
         use crate::cuda::graph_capture::CudaGraphHandle;
-        use inference_tensor::cuda::cudarc::driver::sys;
         const BENCH_EXPERTS: usize = 64;
         const BENCH_HIDDEN: usize = 2560;
         const BENCH_INTER: usize = 256;
@@ -2181,14 +2180,9 @@ mod tests {
             // the warm-up fills the upload cache the capture reads
             f()?;
             sync()?;
-            let restore = crate::cuda::graph_capture::disable_event_tracking_for_capture(&stream);
-            stream
-                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
-                .map_err(inference_tensor::Error::wrap)?;
+            let capture = crate::cuda::graph_capture::CudaCapture::begin(&stream)?;
             f()?;
-            let graph = CudaGraphHandle::end_capture(&stream)?.expect("a captured graph");
-            crate::cuda::graph_capture::restore_event_tracking_after_capture(&stream, restore);
-            Ok(graph)
+            capture.finish()
         };
         let offloaded_step =
             || -> Result<()> { offloaded.forward(&forward, config, None).map(|_| ()) };

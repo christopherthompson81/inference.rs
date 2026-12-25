@@ -6,10 +6,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use inference_nn::cuda::graph_capture::{
-    CudaGraphComponent, CudaGraphEvent, CudaGraphEventGuard, CudaGraphHandle, CudaGraphHostStaging,
+    CudaCapture, CudaGraphComponent, CudaGraphEvent, CudaGraphEventGuard, CudaGraphHandle,
+    CudaGraphHostStaging,
 };
 use inference_quant::QuantMethod;
-use inference_tensor::cuda_backend::cudarc::driver::sys;
 use inference_tensor::{DType, Device, Result, Tensor, Var};
 
 use super::{
@@ -521,39 +521,16 @@ impl DFlashDraftModel {
         let stream = cuda_device.cuda_stream();
         let _memory_pool_guard =
             inference_nn::cuda::graph_capture::prepare_cuda_graph_memory_pool(&stream)?;
-        let restore =
-            inference_nn::cuda::graph_capture::disable_event_tracking_for_capture(&stream);
         let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
-        let _capture = inference_tensor::cuda_backend::capture_scope();
-        let finish = |result: Result<Option<CudaGraphHandle>>| {
-            inference_nn::cuda::graph_capture::restore_event_tracking_after_capture(
-                &stream, restore,
-            );
-            result
-        };
-        if let Err(err) =
-            stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
-        {
-            finish(Ok(None))?;
-            return Err(inference_tensor::Error::msg(err.to_string())
-                .context("paged drafter graph begin capture"));
-        }
-        let pass = self
-            .paged_graph_pass(key, &buffers, run)
+        let capture = CudaCapture::begin(&stream)?;
+        self.paged_graph_pass(key, &buffers, run)
             .and_then(|tokens| {
                 inference_nn::cuda::graph::copy_tensor(
                     &tokens,
                     &buffers.output_tokens.as_detached_tensor(),
                 )
-            });
-        if let Err(err) = pass {
-            inference_nn::cuda::graph_capture::end_cuda_capture_discard(&stream);
-            finish(Ok(None))?;
-            return Err(err);
-        }
-        let graph = finish(CudaGraphHandle::end_capture(&stream))?.ok_or_else(|| {
-            inference_tensor::Error::msg("paged drafter graph capture returned no graph")
-        })?;
+            })?;
+        let graph = capture.finish()?;
         graph.upload()?;
         let entry = PagedGraphEntry {
             key,

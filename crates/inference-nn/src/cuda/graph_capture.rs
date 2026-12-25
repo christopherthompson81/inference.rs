@@ -7,6 +7,7 @@ use std::{
 use inference_tensor::cuda_backend::cudarc::driver::{
     CudaContext, CudaEvent, CudaStream, DevicePtr, PinnedHostSlice, sys,
 };
+use inference_tensor::cuda_backend::{CaptureScope, capture_scope};
 use inference_tensor::{DType, Device, DeviceLocation, Storage, Tensor, Var};
 
 const CUDA_GRAPH_INSTANTIATE_FLAGS: u64 =
@@ -359,7 +360,7 @@ impl Drop for CudaGraphHandle {
 }
 
 impl CudaGraphHandle {
-    pub fn end_capture(stream: &Arc<CudaStream>) -> inference_tensor::Result<Option<Self>> {
+    fn end_capture(stream: &Arc<CudaStream>) -> inference_tensor::Result<Option<Self>> {
         let mut graph = std::ptr::null_mut();
         let result = unsafe { sys::cuStreamEndCapture(stream.cu_stream(), &mut graph) };
         if result != sys::CUresult::CUDA_SUCCESS {
@@ -409,6 +410,44 @@ impl CudaGraphHandle {
 
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream
+    }
+}
+
+/// A stream's open capture. Dropped before [`Self::finish`], as by an error or a panic, it ends and discards it.
+pub struct CudaCapture {
+    stream: Arc<CudaStream>,
+    restore_event_tracking: bool,
+    _scope: CaptureScope,
+}
+
+impl CudaCapture {
+    pub fn begin(stream: &Arc<CudaStream>) -> inference_tensor::Result<Self> {
+        let capture = Self {
+            stream: stream.clone(),
+            restore_event_tracking: disable_event_tracking_for_capture(stream),
+            _scope: capture_scope(),
+        };
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
+            .map_err(|err| {
+                inference_tensor::Error::msg(err.to_string())
+                    .context("CUDA graph begin capture failed")
+            })?;
+        Ok(capture)
+    }
+
+    pub fn finish(self) -> inference_tensor::Result<CudaGraphHandle> {
+        CudaGraphHandle::end_capture(&self.stream)?
+            .ok_or_else(|| inference_tensor::Error::msg("CUDA graph capture returned no graph"))
+    }
+}
+
+impl Drop for CudaCapture {
+    fn drop(&mut self) {
+        end_cuda_capture_discard(&self.stream);
+        if self.restore_event_tracking {
+            unsafe { self.stream.context().enable_event_tracking() };
+        }
     }
 }
 
@@ -780,18 +819,12 @@ pub fn prepare_cuda_graph_memory_pool(
     Ok(guard)
 }
 
-pub fn disable_event_tracking_for_capture(stream: &Arc<CudaStream>) -> bool {
+fn disable_event_tracking_for_capture(stream: &Arc<CudaStream>) -> bool {
     let restore = stream.context().is_event_tracking();
     if restore {
         unsafe { stream.context().disable_event_tracking() };
     }
     restore
-}
-
-pub fn restore_event_tracking_after_capture(stream: &Arc<CudaStream>, restore: bool) {
-    if restore {
-        unsafe { stream.context().enable_event_tracking() };
-    }
 }
 
 /// Whether `device`'s stream is capturing a CUDA graph.
@@ -805,7 +838,7 @@ pub fn device_is_capturing(device: &inference_tensor::Device) -> bool {
     )
 }
 
-pub fn end_cuda_capture_discard(stream: &Arc<CudaStream>) {
+fn end_cuda_capture_discard(stream: &Arc<CudaStream>) {
     if matches!(
         stream.capture_status(),
         Ok(status) if status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
@@ -1707,12 +1740,9 @@ mod tests {
         let retention = retain_cuda_memory_pool(&stream)?;
         let guard = prepare_cuda_graph_memory_pool(&stream)?;
         let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
-        let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        let capture = CudaCapture::begin(&stream)?;
         let output = input.as_detached_tensor().affine(2.0, 1.0)?;
-        let graph = CudaGraphHandle::end_capture(&stream)?
-            .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-        restore_event_tracking_after_capture(&stream, restore_event_tracking);
+        let graph = capture.finish()?;
         graph.upload()?;
         graph.launch()?;
         stream.synchronize()?;
@@ -1748,13 +1778,9 @@ mod tests {
         let original = memory_pool_release_threshold(pool)?;
         let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
         let capture = || -> anyhow::Result<(Tensor, CudaGraphHandle)> {
-            let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-            stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+            let capture = CudaCapture::begin(&stream)?;
             let output = input.as_detached_tensor().affine(2.0, 1.0)?;
-            let graph = CudaGraphHandle::end_capture(&stream)?
-                .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-            restore_event_tracking_after_capture(&stream, restore_event_tracking);
-            Ok((output, graph))
+            Ok((output, capture.finish()?))
         };
 
         let guard = prepare_cuda_graph_memory_pool(&stream)?;
@@ -1768,6 +1794,31 @@ mod tests {
         assert!(stream.context().check_err().is_ok());
         drop(guard);
         assert_eq!(memory_pool_release_threshold(pool)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn a_panic_inside_a_capture_leaves_the_stream_usable() -> anyhow::Result<()> {
+        skip_without_cuda!();
+        let device = Device::new_cuda(0)?;
+        let stream = device.as_cuda_device()?.cuda_stream();
+        let tracked = stream.context().is_event_tracking();
+        let input = Tensor::from_vec(vec![1f32, 2.0], 2, &device)?;
+        let warmup = input.affine(2.0, 1.0)?;
+        device.synchronize()?;
+        drop(warmup);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pool = prepare_cuda_graph_memory_pool(&stream).unwrap();
+            let _capture = CudaCapture::begin(&stream).unwrap();
+            assert!(device_is_capturing(&device));
+            let _output = input.affine(2.0, 1.0).unwrap();
+            panic!("inside the capture");
+        }));
+        assert!(panicked.is_err());
+        assert!(!device_is_capturing(&device));
+        assert_eq!(stream.context().is_event_tracking(), tracked);
+        assert_eq!(input.affine(2.0, 1.0)?.to_vec1::<f32>()?, [3.0, 5.0]);
         Ok(())
     }
 
@@ -1786,9 +1837,7 @@ mod tests {
                 let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
                 drop(input.as_detached_tensor().affine(2.0, 1.0)?);
                 device.synchronize()?;
-                let restore = disable_event_tracking_for_capture(&stream);
-                let scope = inference_tensor::cuda_backend::capture_scope();
-                stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+                let capture = CudaCapture::begin(&stream)?;
                 let _first = input.as_detached_tensor().affine(2.0, 1.0)?;
                 captured.wait();
                 // long enough for the other thread's calls to reach the lock
@@ -1796,8 +1845,7 @@ mod tests {
                 let _second = input.as_detached_tensor().affine(3.0, 1.0)?;
                 let graph = CudaGraphHandle::end_capture(&stream);
                 let ended = std::time::Instant::now();
-                drop(scope);
-                restore_event_tracking_after_capture(&stream, restore);
+                drop(capture);
                 Ok((graph?.is_some(), ended))
             })
         };
