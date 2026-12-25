@@ -101,7 +101,7 @@
         bind:value={settingsStore.reasoningEffort}
         onchange={handleChange}
       >
-        <option value="">Default (on)</option>
+        <option value="">Model default</option>
         <option value="off">Off</option>
         <option value="low">Low</option>
         <option value="medium">Medium</option>
