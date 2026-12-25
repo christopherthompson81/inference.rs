@@ -249,6 +249,11 @@ impl ReplyReader {
         }
     }
 
+    pub(crate) fn leaves_opening_to_model(mut self, prompt: &str) -> bool {
+        self.seed_from_prompt(prompt);
+        self.section == Section::Start
+    }
+
     pub(crate) fn read(&mut self, bytes: &[u8]) {
         self.undecoded.extend_from_slice(bytes);
         let bytes = std::mem::take(&mut self.undecoded);

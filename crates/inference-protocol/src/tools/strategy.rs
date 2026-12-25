@@ -2,7 +2,10 @@ use llguidance::api::TopLevelGrammar;
 
 use crate::{
     Tool,
-    reasoning_parsers::{HarmonyContext, HarmonyToolCall},
+    reasoning_parsers::{
+        HarmonyContext, HarmonyToolCall,
+        harmony::{HarmonyChannel, REASONING_TAGS},
+    },
     tools::{ToolCallFormat, ToolCallResponse, ToolCallType, parsers},
 };
 use inference_mcp::CalledFunction;
@@ -49,6 +52,10 @@ pub(crate) trait ToolCallStrategy: Send + Sync {
     }
     fn is_answering(&self) -> bool {
         false
+    }
+    /// Whether the reply still has to get to its answer: a response grammar holds only from there.
+    fn has_answer_ahead(&self) -> bool {
+        self.is_reasoning()
     }
     fn finalize(&mut self) {}
     fn content_delta(&mut self) -> Option<String> {
@@ -100,8 +107,17 @@ impl ToolCallStrategy for TextToolCallStrategy {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtemMessage {
+    Reasoning,
+    Answer,
+    Other,
+}
+
 pub(crate) struct AtemToolCallStrategy {
     bytes: Vec<u8>,
+    // the message being written, None in its header and after its end
+    message: Option<AtemMessage>,
     known_tools: HashMap<String, Tool>,
     emitted_content: String,
     emitted_reasoning: String,
@@ -112,6 +128,7 @@ impl AtemToolCallStrategy {
     pub(crate) fn new(tools: Option<&[Tool]>) -> Self {
         Self {
             bytes: Vec::new(),
+            message: None,
             known_tools: tools
                 .unwrap_or_default()
                 .iter()
@@ -135,6 +152,19 @@ impl AtemToolCallStrategy {
             .to_string();
         *emitted = value.to_string();
         (!delta.is_empty()).then_some(delta)
+    }
+
+    fn read_marker(&mut self, token: &[u8]) {
+        if parsers::atem::MESSAGE_ENDS.contains(&token) {
+            self.message = None;
+        } else if token == parsers::atem::MESSAGE_START.as_bytes() {
+            let text = decode_streaming_utf8(&self.bytes);
+            self.message = Some(match parsers::atem::channel_recipient(&text, text.len()) {
+                Some("self") => AtemMessage::Reasoning,
+                Some("user") | None => AtemMessage::Answer,
+                Some(_) => AtemMessage::Other,
+            });
+        }
     }
 
     fn required_prefix(&self) -> &'static str {
@@ -161,12 +191,14 @@ impl AtemToolCallStrategy {
 impl ToolCallStrategy for AtemToolCallStrategy {
     fn observe_token(&mut self, _token: u32, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
+        self.read_marker(bytes);
     }
 
     fn seed_from_prompt(&mut self, prompt: &str) {
         if self.bytes.is_empty() && prompt.ends_with(crate::chat_template::ATEM_USER_REPLY) {
             self.bytes
                 .extend_from_slice(crate::chat_template::ATEM_USER_REPLY.as_bytes());
+            self.message = Some(AtemMessage::Answer);
         }
     }
 
@@ -185,6 +217,22 @@ impl ToolCallStrategy for AtemToolCallStrategy {
 
     fn has_reasoning(&self) -> bool {
         true
+    }
+
+    fn reasoning_tags(&self) -> Option<(&'static str, &'static str)> {
+        Some(parsers::atem::REASONING_TAGS)
+    }
+
+    fn is_reasoning(&self) -> bool {
+        self.message == Some(AtemMessage::Reasoning)
+    }
+
+    fn is_answering(&self) -> bool {
+        self.message == Some(AtemMessage::Answer)
+    }
+
+    fn has_answer_ahead(&self) -> bool {
+        !self.is_answering()
     }
 
     fn content_delta(&mut self) -> Option<String> {
@@ -326,6 +374,22 @@ impl ToolCallStrategy for HarmonyToolCallStrategy {
 
     fn has_reasoning(&self) -> bool {
         true
+    }
+
+    fn reasoning_tags(&self) -> Option<(&'static str, &'static str)> {
+        Some(REASONING_TAGS)
+    }
+
+    fn is_reasoning(&self) -> bool {
+        self.context.open_channel() == Some(HarmonyChannel::Analysis)
+    }
+
+    fn is_answering(&self) -> bool {
+        self.context.open_channel() == Some(HarmonyChannel::Final)
+    }
+
+    fn has_answer_ahead(&self) -> bool {
+        !self.is_answering()
     }
 
     fn finalize(&mut self) {

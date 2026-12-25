@@ -2001,6 +2001,16 @@ impl Sampler {
         )
     }
 
+    /// Whether a draw depends on the tokens before it; [`Self::sample`] takes an empty context otherwise.
+    pub fn reads_context(&self) -> bool {
+        self.needs_penalties()
+            || !self.logits_processors.is_empty()
+            || self
+                .dry_params
+                .as_ref()
+                .is_some_and(|params| params.multiplier != 0.0)
+    }
+
     fn needs_penalties(&self) -> bool {
         self.frequency_penalty.is_some_and(|p| p != 0.0)
             || self.presence_penalty.is_some_and(|p| p != 0.0)
@@ -2626,7 +2636,7 @@ impl Sampler {
         context: &[u32],
         prompt_len: usize,
     ) -> Result<Tensor> {
-        if context.is_empty() {
+        if context.is_empty() && self.reads_context() {
             inference_tensor::bail!("Penalty context is empty, this should not happen.");
         }
 

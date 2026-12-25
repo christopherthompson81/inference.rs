@@ -35,13 +35,13 @@ Do not stop reasoning until you have independently verified the solution from mu
 {#- the releases differ here: the first ones read `max` alone, the later ones `high` and `max` -#}
 {%- macro effort_prompt(effort) -%}
 {%- if effort_levels == 'max' -%}
-{%- if effort == 'xhigh' -%}
+{%- if effort == 'max' -%}
 {{- absolute_maximum() -}}
 {%- elif effort != 'high' -%}
 {{- raise_exception('This DeepSeek-V4 release reads reasoning effort `high` (its default) or `max`, not `' ~ effort ~ '`') -}}
 {%- endif -%}
 {%- elif effort_levels == 'low, high, max' -%}
-{%- if effort == 'xhigh' -%}
+{%- if effort == 'max' -%}
 {{- beyond_maximum() -}}
 {%- elif effort == 'high' -%}
 {{- absolute_maximum() -}}

@@ -35,7 +35,7 @@ One forward pass over a prompt (text or token ids): each token's log-probability
 
 ## Reasoning
 
-`ReasoningEffort::{Off, Low, Medium, High, XHigh}` is accepted by `TextMessages::with_reasoning_effort`, `MultimodalMessages::with_reasoning_effort` and `RequestBuilder::with_reasoning_effort`. `enable_thinking(bool)` is available on the same three. Leaving both out leaves the effort unspecified with thinking enabled; contradictory explicit controls return a request-validation error.
+`ReasoningEffort::{Off, Low, Medium, High, XHigh, Max}` is accepted by `TextMessages::with_reasoning_effort`, `MultimodalMessages::with_reasoning_effort` and `RequestBuilder::with_reasoning_effort`. `enable_thinking(bool)` is available on the same three. Leaving both out leaves the effort unspecified with thinking enabled; contradictory explicit controls return a request-validation error.
 
 ```rust
 let messages = TextMessages::new()

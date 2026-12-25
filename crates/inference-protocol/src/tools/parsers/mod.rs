@@ -111,6 +111,14 @@ impl ToolCallFormat {
     pub fn reads_whole_reply(self) -> bool {
         reply_format(self).is_some()
     }
+
+    /// The reasoning markers of a format that splits the whole reply, when `prompt` leaves the reasoning to the model.
+    pub fn reasoning_left_open(self, prompt: &str) -> Option<(&'static str, &'static str)> {
+        let format = reply_format(self)?;
+        super::reply::ReplyReader::new(format, &[])
+            .leaves_opening_to_model(prompt)
+            .then_some(format.reasoning_tags)?
+    }
 }
 
 /// A parser that can detect and extract tool calls from model output.
@@ -241,13 +249,23 @@ const ANSWER_GRAMMAR: &str = "answer_after_reasoning";
 
 /// Lets a reply under `grammar` open with a reasoning block of its own, which `grammar` does not shape.
 pub fn allow_reasoning_first(grammar: &mut TopLevelGrammar, open: &str, close: &str) {
+    let mut reply = ReplyGrammar::default();
+    let block = format!("{} {}", lark_string(open), reply.until(close));
+    lead_with(grammar, reply, &block);
+}
+
+/// Lets a reply under `grammar` start with one of `tokens`, which `grammar` does not shape.
+pub fn allow_token_first(grammar: &mut TopLevelGrammar, tokens: &[u32]) {
+    let tokens: Vec<_> = tokens.iter().map(|token| format!("<[{token}]>")).collect();
+    lead_with(grammar, ReplyGrammar::default(), &tokens.join(" | "));
+}
+
+fn lead_with(grammar: &mut TopLevelGrammar, reply: ReplyGrammar, lead: &str) {
     let Some(answer) = grammar.grammars.first_mut() else {
         return;
     };
     let name = answer.name.get_or_insert_with(|| ANSWER_GRAMMAR.into());
-    let mut reply = ReplyGrammar::default();
-    let block = format!("{} {}", lark_string(open), reply.until(close));
-    let mut reply = reply.build(&format!("({block})? @{name}"));
+    let mut reply = reply.build(&format!("({lead})? @{name}"));
     // names are unique, and the answer's own rules may refer to its name
     reply.grammars[0].name = None;
     grammar.grammars.splice(0..0, reply.grammars);

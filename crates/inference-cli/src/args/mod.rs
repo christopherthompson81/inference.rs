@@ -111,7 +111,7 @@ pub enum Command {
         thinking: Option<bool>,
 
         /// Set reasoning effort without changing the model's sampling parameters.
-        /// Values are off, low, medium, high, or xhigh. "none" is an alias for off.
+        /// Values are off, low, medium, high, xhigh, or max. "none" is an alias for off.
         #[arg(long)]
         reasoning_effort: Option<ReasoningEffort>,
 
@@ -193,7 +193,7 @@ pub enum Command {
         #[arg(long, num_args = 0..=1, default_missing_value = "true", value_parser = clap::value_parser!(bool))]
         thinking: Option<bool>,
 
-        /// Set reasoning effort: off, low, medium, high, or xhigh. "none" is an alias for off.
+        /// Set reasoning effort: off, low, medium, high, xhigh, or max. "none" is an alias for off.
         #[arg(long)]
         reasoning_effort: Option<ReasoningEffort>,
     },

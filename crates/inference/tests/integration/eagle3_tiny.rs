@@ -22,6 +22,8 @@ const DRAFT_VOCAB: usize = 64;
 const TAP_LAYER_IDS: [usize; 3] = [1, 2, 4];
 const N_PREDICT: usize = 2;
 const MAX_LEN: usize = 16;
+const REPETITION_PENALTY: f32 = 1.3;
+const FREQUENCY_PENALTY: f32 = 0.5;
 // the verify step's rows run batched where plain decode runs them one by one
 const LOGPROB_TOLERANCE: f32 = 0.05;
 const SHAPE: tiny_eagle3::Eagle3Shape = tiny_eagle3::Eagle3Shape {
@@ -73,6 +75,47 @@ async fn an_eagle3_drafter_drafts_without_changing_greedy_output() -> anyhow::Re
     anyhow::ensure!(
         traces::close(&expected, &actual, LOGPROB_TOLERANCE),
         "drafting changed greedy decoding: {expected:?} vs {actual:?}"
+    );
+    Ok(())
+}
+
+// Penalties count a prompt served from the prefix cache, and the drafts verified after it, as plain decoding does
+#[tokio::test]
+async fn a_drafter_penalizes_a_cached_prompt_as_plain_decoding_does() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let checkpoint = support::tiny_llama_checkpoint_with(serde_json::json!({
+        "num_hidden_layers": LAYERS
+    }))?;
+    let drafter = tiny_eagle3::tiny_eagle3(&SHAPE)?;
+    let mut runs = Vec::new();
+    for drafting in [false, true] {
+        let mut builder = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::BF16)
+            .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
+        if drafting {
+            builder = builder.with_mtp_model(drafter.path().to_string_lossy(), Some(N_PREDICT));
+        }
+        let model = builder.build().await?;
+        for repeat in [false, true] {
+            let request = RequestBuilder::from(
+                TextMessages::new().add_message(TextMessageRole::User, PROMPT),
+            )
+            .set_sampler_repetition_penalty(REPETITION_PENALTY)
+            .set_sampler_frequency_penalty(FREQUENCY_PENALTY);
+            let (trace, cached) = traces::greedy(&model, request, MAX_LEN).await?;
+            anyhow::ensure!(repeat == (cached > 0), "{cached} cached tokens");
+            runs.push(trace);
+        }
+        let stats = model.speculative_stats()?.data;
+        anyhow::ensure!(drafting == (stats.iter().map(|m| m.drafts).sum::<usize>() > 0));
+    }
+    anyhow::ensure!(
+        runs[1..]
+            .iter()
+            .all(|trace| traces::close(&runs[0], trace, LOGPROB_TOLERANCE)),
+        "penalized decoding differs (plain, plain cached, drafted, drafted cached): {runs:?}"
     );
     Ok(())
 }

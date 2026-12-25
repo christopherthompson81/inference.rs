@@ -1,4 +1,4 @@
-use inference_protocol::chat_template::is_chat_template_request_error;
+use inference_protocol::chat_template::{ChatTemplate, is_chat_template_request_error};
 
 use crate::{
     AudioInput, ModelCategory, RequestMessage, Response, VideoInput,
@@ -7,9 +7,10 @@ use crate::{
         llg::llg_grammar_from_constraint,
     },
     prefix_cacher::MatchingCache,
+    reasoning_parsers::{ReasoningParser, TagReasoningContext, tag_based::THINK_OPEN_TAG},
     request::{Constraint, DetokenizationRequest, NormalRequest, TokenizationRequest},
     sequence::{EmbeddingParams, OneShotParams, SeqPreallocatedCache, SeqStepType, TokenVectors},
-    tools::{ToolCallFormat, ToolCallState, ToolChoice, allow_reasoning_first},
+    tools::{ToolCallFormat, ToolCallState, ToolChoice, allow_reasoning_first, allow_token_first},
 };
 use either::Either;
 use inference_nn::embedding::late_interaction::LateInteractionPrompt;
@@ -91,6 +92,39 @@ fn is_thinking_off(messages: &RequestMessage) -> bool {
         return false;
     };
     *enable_thinking == Some(false) || reasoning_effort.is_some_and(|effort| effort.is_off())
+}
+
+/// The parser of the reasoning tags that `template` uses, inside the block if `prompt` leaves one open.
+fn template_reasoning(template: &ChatTemplate, prompt: &str) -> Option<TagReasoningContext> {
+    let parser = if template.uses_channel_tags() && !template.is_harmony_format() {
+        // Gemma 4: <|channel>thought\n...<channel|>
+        if prompt.contains("<|think|>") {
+            TagReasoningContext::new_gemma_channel_with_implicit_thinking()
+        } else {
+            TagReasoningContext::new_gemma_channel()
+        }
+    } else if template.uses_inkling_blocks() {
+        TagReasoningContext::new_inkling()
+    } else if template.uses_seed_think_tags() {
+        TagReasoningContext::new_seed_think_tags(prompt)
+    } else if template.uses_ifm_think_tags() {
+        TagReasoningContext::new_ifm_think_tags(prompt)
+    } else if template.uses_think_tags() {
+        // DeepSeek, QwQ, SmolLM3: <think>...</think>
+        if prompt.trim_end().ends_with(THINK_OPEN_TAG) {
+            TagReasoningContext::new_in_think_block()
+        } else {
+            TagReasoningContext::new_think_tags()
+        }
+    } else if template.uses_gemma_turns() {
+        // Gemma-family thinking (MedGemma 1.5 etc): <unused94>thought\n...<unused95>; no-op if never emitted.
+        TagReasoningContext::new_gemma_thought()
+    } else if template.uses_kimi_vl_turns() {
+        TagReasoningContext::new_kimi_vl()
+    } else {
+        return None;
+    };
+    Some(parser)
 }
 
 fn choice_seed(seed: Option<u64>, response_index: usize) -> Option<u64> {
@@ -451,12 +485,7 @@ impl Engine {
         );
         let reads_whole_reply =
             is_chat && preferred_tool_call_format.is_some_and(ToolCallFormat::reads_whole_reply);
-        if is_chat && !is_thinking_off(&request.messages) {
-            self.let_reply_reason_first(&mut request.constraint)
-                .map_err(|err| {
-                    Response::ValidationError(format!("Invalid grammar. {err}").into())
-                })?;
-        }
+        let may_reason = is_chat && !is_thinking_off(&request.messages);
         let needs_tool_call_state = has_tools
             || uses_channel_tool_call_strategy
             || validates_forced_tool_choice
@@ -527,6 +556,16 @@ impl Engine {
                 "Received an empty prompt.".into(),
             )));
         }
+        let reasoning_choice = if may_reason {
+            self.let_reply_reason_first(
+                &mut request.constraint,
+                &prompt_text,
+                preferred_tool_call_format,
+            )
+            .map_err(|err| Response::ValidationError(format!("Invalid grammar. {err}").into()))?
+        } else {
+            None
+        };
         if request.response.is_closed() {
             return Ok(());
         }
@@ -721,6 +760,9 @@ impl Engine {
                 self.start_audio_reply(&mut seq, reply, choice_seed(request.seed, response_index))?;
             }
             self.enable_template_reasoning(&mut seq, request.sampling_params.thinking_budget);
+            if let Some((open, close)) = reasoning_choice {
+                seq.let_reply_open_reasoning(open, close);
+            }
             seq.multimodal.keep_prompt_tokens = extras.keep_prompt_tokens;
             self.prepare_multimodal_prompt(&mut seq)?;
             seq.set_checkpoint_hints(self.checkpoint_hints(&seq, is_chat));
@@ -1431,80 +1473,87 @@ impl Engine {
         Ok(Some(layer_caches))
     }
 
-    /// Kimi-VL's prompt opens no reasoning and does not tell whether its model reasons: the grammar leaves it the choice.
-    fn let_reply_reason_first(&self, constraint: &mut Constraint) -> anyhow::Result<()> {
-        use crate::reasoning_parsers::tag_based::{
-            KIMI_VL_THINK_CLOSE_TAG, KIMI_VL_THINK_OPEN_TAG,
-        };
-
-        let reasons_by_choice = get_mut_arcmutex!(self.pipeline)
-            .get_chat_template()
-            .is_some_and(|template| template.uses_kimi_vl_turns());
-        if reasons_by_choice && let Some(mut grammar) = llg_grammar_from_constraint(constraint)? {
-            allow_reasoning_first(
-                &mut grammar,
-                KIMI_VL_THINK_OPEN_TAG,
-                KIMI_VL_THINK_CLOSE_TAG,
-            );
-            *constraint = Constraint::Llguidance(grammar);
+    /// Lets the reply reason ahead of a response grammar where the prompt leaves it to the model to open the block. The
+    /// markers, when they are single tokens: the grammar then takes the opening one and has to wait for the other.
+    fn let_reply_reason_first(
+        &self,
+        constraint: &mut Constraint,
+        prompt: &str,
+        format: Option<ToolCallFormat>,
+    ) -> anyhow::Result<Option<(u32, u32)>> {
+        if matches!(constraint, Constraint::None)
+            || matches!(
+                format,
+                Some(ToolCallFormat::Harmony | ToolCallFormat::Atem | ToolCallFormat::Inkling)
+            )
+        {
+            return Ok(None);
         }
-        Ok(())
+        let pipeline = get_mut_arcmutex!(self.pipeline);
+        let is_whole_reply = format.is_some_and(ToolCallFormat::reads_whole_reply);
+        let tags = if is_whole_reply {
+            format
+                .and_then(|format| format.reasoning_left_open(prompt))
+                .map(|(open, close)| (open.to_string(), close.to_string()))
+        } else {
+            pipeline
+                .get_chat_template()
+                .and_then(|template| template_reasoning(&template, prompt))
+                .filter(|reasoning| reasoning.open_block_end().is_none())
+                .map(|reasoning| {
+                    let (open, close) = reasoning.tags();
+                    (open.to_string(), close.to_string())
+                })
+                .filter(|(_, close)| !prompt.trim_end().ends_with(close.as_str()))
+        };
+        let Some((open, close)) = tags else {
+            return Ok(None);
+        };
+        let Some(mut grammar) = llg_grammar_from_constraint(constraint)? else {
+            return Ok(None);
+        };
+        let ids = pipeline.tokenizer().and_then(|tokenizer| {
+            Some((
+                tokenizer.token_to_id(&open)?,
+                tokenizer.token_to_id(&close)?,
+            ))
+        });
+        match ids {
+            // MiniMax-M3 starts a reply without reasoning with the closing marker
+            Some((open, close)) if is_whole_reply => {
+                allow_token_first(&mut grammar, &[open, close])
+            }
+            Some((open, _)) => allow_token_first(&mut grammar, &[open]),
+            None => allow_reasoning_first(&mut grammar, &open, &close),
+        }
+        *constraint = Constraint::Llguidance(grammar);
+        Ok(ids)
     }
 
     // `thinking_budget`: reasoning tokens before the template's closing marker is pushed up
     fn enable_template_reasoning(&self, seq: &mut Sequence, thinking_budget: Option<usize>) {
-        use crate::reasoning_parsers::{
-            ReasoningMode, TagReasoningContext,
-            tag_based::{INKLING_TEXT_TAG, THINK_OPEN_TAG},
-        };
+        use crate::reasoning_parsers::{ReasoningMode, tag_based::INKLING_TEXT_TAG};
 
         let pipeline = get_mut_arcmutex!(self.pipeline);
-        if seq.defer_recognizer_to_answer() {
-            if let Some((open, close)) = seq.reply_reasoning_tags() {
-                set_reasoning_budget(seq, pipeline.tokenizer(), (open, close), thinking_budget);
-            }
+        let is_split = seq.defer_recognizer_to_answer();
+        if let Some(tags) = seq.reply_reasoning_tags() {
+            set_reasoning_budget(seq, pipeline.tokenizer(), tags, thinking_budget);
+        }
+        if is_split {
             return;
         }
         let Some(chat_template) = pipeline.get_chat_template() else {
             return;
         };
-        let ctx = if chat_template.uses_channel_tags() && !chat_template.is_harmony_format() {
-            // Gemma 4: <|channel>thought\n...<channel|>
-            if seq.get_initial_prompt().contains("<|think|>") {
-                TagReasoningContext::new_gemma_channel_with_implicit_thinking()
-            } else {
-                TagReasoningContext::new_gemma_channel()
-            }
-        } else if chat_template.uses_inkling_blocks() {
-            // the model opens its own blocks, reasoning first; a response grammar shapes the text block after it
-            if let Some(text) = pipeline
+        if chat_template.uses_inkling_blocks()
+            && let Some(text) = pipeline
                 .tokenizer()
                 .and_then(|tokenizer| tokenizer.token_to_id(INKLING_TEXT_TAG))
-            {
-                seq.defer_recognizer_until(text);
-            }
-            TagReasoningContext::new_inkling()
-        } else if chat_template.uses_seed_think_tags() {
-            TagReasoningContext::new_seed_think_tags(seq.get_initial_prompt())
-        } else if chat_template.uses_ifm_think_tags() {
-            TagReasoningContext::new_ifm_think_tags(seq.get_initial_prompt())
-        } else if chat_template.uses_think_tags() {
-            // DeepSeek, QwQ, SmolLM3: <think>...</think>
-            if seq
-                .get_initial_prompt()
-                .trim_end()
-                .ends_with(THINK_OPEN_TAG)
-            {
-                TagReasoningContext::new_in_think_block()
-            } else {
-                TagReasoningContext::new_think_tags()
-            }
-        } else if chat_template.uses_gemma_turns() {
-            // Gemma-family thinking (MedGemma 1.5 etc): <unused94>thought\n...<unused95>; no-op if never emitted.
-            TagReasoningContext::new_gemma_thought()
-        } else if chat_template.uses_kimi_vl_turns() {
-            TagReasoningContext::new_kimi_vl()
-        } else {
+        {
+            // the model opens its own blocks, reasoning first; a response grammar shapes the text block after it
+            seq.defer_recognizer_until(text);
+        }
+        let Some(ctx) = template_reasoning(&chat_template, seq.get_initial_prompt()) else {
             return;
         };
         if let Some(tokenizer) = pipeline.tokenizer() {
@@ -1518,6 +1567,7 @@ impl Engine {
         let (open, close) = ctx.tags();
         let (open, close) = (open.to_string(), close.to_string());
         seq.enable_reasoning(ReasoningMode::TagBased, Box::new(ctx));
+        seq.defer_recognizer_through_open_block();
         set_reasoning_budget(seq, pipeline.tokenizer(), (&open, &close), thinking_budget);
     }
 

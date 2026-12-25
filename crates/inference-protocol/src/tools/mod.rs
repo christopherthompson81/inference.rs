@@ -10,7 +10,9 @@ pub(crate) mod strategy;
 
 use anyhow::Result;
 pub use parsers::ToolCallFormat;
-pub use parsers::{allow_reasoning_first, end_reasoning_first, specialize_tool_call_grammar};
+pub use parsers::{
+    allow_reasoning_first, allow_token_first, end_reasoning_first, specialize_tool_call_grammar,
+};
 pub use request::*;
 pub use response::*;
 use serde::de::{self, Deserializer, MapAccess, Visitor};

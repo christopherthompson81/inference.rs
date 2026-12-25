@@ -874,7 +874,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 
 ## `ReasoningEffort`
 
-Reasoning effort. `none` aliases `off`; `max` aliases `xhigh`.
+Reasoning effort. `none` aliases `off`. A chat template gets the nearest effort it knows.
 
 Members and the names they are sent as; each member is a `str` enum whose `.value` is that name.
 

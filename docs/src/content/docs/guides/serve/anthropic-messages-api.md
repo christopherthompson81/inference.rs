@@ -121,7 +121,7 @@ Request fields:
 | `tool_choice` | `auto`, `any`, `none`, and specific client `tool` choices are supported. `any` requires a client tool call when client tools are present. Anthropic server-tool choices use local agentic auto-selection. |
 | `container.skills` | Supports uploaded custom Skills with `{"type":"custom","skill_id":"...","version":"latest"}`. Anthropic-managed built-in Skills such as `pptx`, `xlsx`, `docx`, and `pdf` are not bundled. |
 | `thinking` | `enabled` and `adaptive` map to thinking on; `disabled` maps to thinking off. `display: "omitted"` suppresses reasoning text while preserving the thinking block lifecycle. The loaded chat template determines the effect. |
-| `output_config` | Native `effort` and JSON Schema `format` are supported. Effort accepts `low`, `medium`, `high`, `xhigh`, and `max`; `max` maps to local `xhigh`. Do not combine these fields with the equivalent inference.rs extensions. |
+| `output_config` | Native `effort` and JSON Schema `format` are supported. Effort accepts `low`, `medium`, `high`, `xhigh`, and `max`; a chat template that does not know the given effort gets the nearest one it knows. Do not combine these fields with the equivalent inference.rs extensions. |
 | `enable_thinking`, `reasoning_effort` | Supported as inference.rs extensions. Effort also accepts `off`; `none` aliases `off`. If all controls are omitted, the model's chat template decides whether it thinks. Contradictory native and extension controls return a validation error. |
 | `logit_bias`, `logprobs`, `top_logprobs` | Supported as inference.rs extensions. |
 | `presence_penalty`, `frequency_penalty`, `repetition_penalty` | Supported as inference.rs extensions. |

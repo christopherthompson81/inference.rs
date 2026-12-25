@@ -20,6 +20,8 @@ const CHANNEL: &str = "<|channel|>";
 const CONSTRAIN: &str = "<|constrain|>";
 // `<|end|>` closes a message, `<|call|>` a tool call, `<|return|>` the turn.
 const MESSAGE_ENDS: &[&[u8]] = &[b"<|end|>", b"<|call|>", b"<|return|>"];
+/// What opens and closes a reasoning message.
+pub const REASONING_TAGS: (&str, &str) = ("<|channel|>analysis<|message|>", "<|end|>");
 const ASSISTANT_ROLE: &str = "assistant";
 const TOOL_ROLE: &str = "tool";
 const HARMONY_ROLES: &[&str] = &["system", "developer", "user", "assistant", "tool"];
@@ -484,6 +486,15 @@ impl HarmonyContext {
     /// clearing the flag after reading.
     pub fn take_needs_grammar_activation(&mut self) -> bool {
         std::mem::replace(&mut self.needs_grammar_activation, false)
+    }
+
+    /// The channel of the message being written; None between messages and in a call to a tool.
+    pub fn open_channel(&self) -> Option<HarmonyChannel> {
+        let header = self.parser.header()?;
+        match header.recipient {
+            None => HarmonyChannel::parse(header.channel.as_deref()?),
+            Some(_) => None,
+        }
     }
 
     /// Get the currently active channel

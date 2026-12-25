@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use inference::{
     IsqType, LogitsOutput, LogitsReference, LoraModelBuilder, Model, ModelDType, PromptInput,
@@ -29,6 +30,9 @@ const LONG_PROMPT: &str =
 const PREFIX_CACHE_SEQS: usize = 16;
 const CALIBRATION_TEXT: &str = "hello world. the quick brown fox jumps over the lazy dog.";
 const MAX_LEN: usize = 8;
+const REPETITION_PENALTY: f32 = 1.8;
+const FREQUENCY_PENALTY: f32 = 0.5;
+const DRY_MULTIPLIER: f32 = 2.0;
 const ADAPTER: &str = "q-proj-adapter";
 const ADAPTER_RANK: usize = 2;
 // From tests/fixtures/llama_tiny/config.json; q_proj is hidden x hidden there.
@@ -222,6 +226,69 @@ async fn a_repeated_prompt_hits_the_prefix_cache() -> anyhow::Result<()> {
         close(&first, &second, CACHED_LOGPROB_TOLERANCE),
         "a prefix hit changed decoding: {first:?} vs {second:?}"
     );
+    Ok(())
+}
+
+// What a prompt's repeat samples from its cached prefix, penalties and a logits processor see the whole prompt for
+async fn penalties_count_a_cached_prompt() -> anyhow::Result<()> {
+    let checkpoint = tiny_llama_checkpoint()?;
+    let builder = || {
+        TextModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_prefix_cache_n(Some(PREFIX_CACHE_SEQS))
+    };
+    // two choices sample on the pool, one in place
+    let mut loads = vec![
+        (builder().with_force_cpu(), 1),
+        (builder().with_force_cpu(), 2),
+    ];
+    if cfg!(feature = "cuda") && Device::cuda_if_available(0)?.is_cuda() {
+        let paged = inference::PagedAttentionMetaBuilder::default().build()?;
+        loads.push((builder().with_paged_attn(paged), 1));
+    }
+    for (builder, choices) in loads {
+        let model = builder.build().await?;
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let contexts = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
+            let seen = contexts.clone();
+            let request = RequestBuilder::from(
+                TextMessages::new().add_message(TextMessageRole::User, LONG_PROMPT),
+            )
+            .set_sampler_n_choices(choices)
+            .set_sampler_repetition_penalty(REPETITION_PENALTY)
+            .set_sampler_frequency_penalty(FREQUENCY_PENALTY)
+            .set_sampler_presence_penalty(FREQUENCY_PENALTY)
+            .set_sampler_dry(inference::DrySampling {
+                multiplier: DRY_MULTIPLIER,
+                base: None,
+                allowed_length: None,
+                sequence_breakers: None,
+            })
+            .add_logits_processor(Arc::new(move |logits: &Tensor, context: &[u32]| {
+                seen.lock().expect("contexts").push(context.to_vec());
+                Ok(logits.clone())
+            }));
+            let (trace, cached) = greedy(&model, request, MAX_LEN).await?;
+            let mut contexts = std::mem::take(&mut *contexts.lock().expect("contexts"));
+            contexts.sort();
+            runs.push((trace, cached, contexts));
+        }
+        let [(first, 0, whole), (second, cached, resumed)] = &runs[..] else {
+            anyhow::bail!("the first run read a cached prompt");
+        };
+        anyhow::ensure!(*cached > 0, "the repeat missed the prefix cache");
+        anyhow::ensure!(
+            whole == resumed,
+            "a prefix hit changed what the sampler sees: {:?} tokens, then {:?}",
+            whole.iter().map(Vec::len).collect::<Vec<_>>(),
+            resumed.iter().map(Vec::len).collect::<Vec<_>>()
+        );
+        anyhow::ensure!(
+            close(first, second, CACHED_LOGPROB_TOLERANCE),
+            "a prefix hit changed penalized decoding: {first:?} vs {second:?}"
+        );
+    }
     Ok(())
 }
 
@@ -1073,6 +1140,7 @@ concurrent_cases!(
         an_isq_load_requantizes_in_place_as_recorded: 0,
         re_isq_without_an_isq_load_fails: 0,
         a_repeated_prompt_hits_the_prefix_cache: 346,
+        penalties_count_a_cached_prompt: 346,
         a_gpu_isq_load_that_writes_uqff_serves_it: 348,
         writing_uqff_while_loading_from_uqff_is_refused: 0,
         an_isq_load_can_calibrate_on_a_text_file_first: 0,

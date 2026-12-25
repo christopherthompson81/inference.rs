@@ -63,9 +63,8 @@
 {{- internal_message('tool-declare', '# Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n' ~ (tools | tojson(separators=(',', ':'), sort_keys=true)) ~ '\n```') -}}
 {%- endif -%}
 {%- if thinking -%}
-{%- set efforts = {'low': 'low', 'high': 'high', 'xhigh': 'max'} -%}
-{%- set effort = efforts[reasoning_effort | default('xhigh')] -%}
-{%- if not effort -%}
+{%- set effort = reasoning_effort | default('max') -%}
+{%- if effort not in ['low', 'high', 'max'] -%}
 {{- raise_exception('Kimi K3 reads reasoning effort `low`, `high` or `max` (its default), not `' ~ reasoning_effort ~ '`') -}}
 {%- endif -%}
 {{- internal_message('thinking-effort', '`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=' ~ effort ~ '`.') -}}

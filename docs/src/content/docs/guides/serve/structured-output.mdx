@@ -171,5 +171,6 @@ Full examples: [regex](/examples/server/regex/), [lark](/examples/server/lark/),
 ## Notes
 
 - `response_format` accepts `{"type": "text"}` (no constraint), `{"type": "json_object"}` (any JSON object) and `{"type": "json_schema", ...}`. See [OpenAI compatibility](/reference/openai-compatibility/) for field-level deviations.
+- A model that thinks still does: the constraint shapes the answer after its reasoning, which counts toward `max_tokens`. Set `thinking_budget` to bound it, or `enable_thinking: false` to have the constrained answer at once (gpt-oss always reasons first).
 - Constrained decoding restricts which tokens can be sampled; it does not change what the model wants to say. Prompting for the data you expect still matters, and a low temperature helps on extraction tasks.
 - Schema output shape may differ from OpenAI's behavior on ambiguous schemas (llguidance enforces the schema literally).

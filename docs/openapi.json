@@ -3751,7 +3751,7 @@
               },
               {
                 "$ref": "#/components/schemas/ReasoningEffort",
-                "description": "inference.rs extension for local reasoning effort. \"none\" aliases \"off\"; \"max\" aliases \"xhigh\"."
+                "description": "inference.rs extension for local reasoning effort. \"none\" aliases \"off\"."
               }
             ]
           },
@@ -5048,7 +5048,7 @@
               },
               {
                 "$ref": "#/components/schemas/ReasoningEffort",
-                "description": "Reasoning effort level for models and templates that support it.\nValid values are \"off\", \"low\", \"medium\", \"high\", and \"xhigh\".\n\"none\" is accepted as an alias for \"off\"."
+                "description": "Reasoning effort level for models and templates that support it.\nValid values are \"off\", \"low\", \"medium\", \"high\", \"xhigh\", and \"max\".\n\"none\" is accepted as an alias for \"off\"."
               }
             ]
           },
@@ -14086,7 +14086,7 @@
               },
               {
                 "$ref": "#/components/schemas/ReasoningEffort",
-                "description": "Effort level for reasoning (off, low, medium, high, xhigh). \"none\" aliases \"off\"."
+                "description": "Effort level for reasoning (off, low, medium, high, xhigh, max). \"none\" aliases \"off\"."
               }
             ]
           },
@@ -14105,7 +14105,7 @@
       },
       "ReasoningEffort": {
         "type": "string",
-        "description": "Reasoning effort. `none` aliases `off`; `max` aliases `xhigh`.",
+        "description": "Reasoning effort. `none` aliases `off`. A chat template gets the nearest effort it knows.",
         "enum": [
           "off",
           "none",

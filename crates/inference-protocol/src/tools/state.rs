@@ -150,6 +150,11 @@ impl ToolCallState {
         self.strategy.is_answering()
     }
 
+    /// Whether this state follows the reply to its answer, which is still ahead.
+    pub fn has_answer_ahead(&self) -> bool {
+        self.strategy.has_answer_ahead()
+    }
+
     pub fn requires_special_tokens(&self) -> bool {
         true
     }

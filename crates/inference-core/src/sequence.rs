@@ -367,6 +367,8 @@ pub struct Sequence {
     reasoning_budget: Option<ReasoningBudgetState>,
     // a response grammar held back until its reply begins, and the token it begins after
     deferred_recognizer: Option<(RecognizerResume, SequenceRecognizer)>,
+    // the reasoning markers, while the reply's first token may still open the block
+    reasoning_choice: Option<(u32, u32)>,
 }
 
 // tokens ahead of the budget the processor goes on, so a speculative step's drafted positions are all checked
@@ -522,6 +524,7 @@ impl Sequence {
             reasoning_mode: None,
             reasoning_budget: None,
             deferred_recognizer: None,
+            reasoning_choice: None,
         }
     }
 
@@ -2045,40 +2048,63 @@ impl Sequence {
     /// Holds the response grammar back until the model samples `resume`, the marker its reply starts after, unless the
     /// prompt already ends with it.
     pub fn defer_recognizer_until(&mut self, resume: u32) {
-        if self.tokens.last() != Some(&resume)
-            && !matches!(self.recognizer, SequenceRecognizer::None)
-        {
-            let recognizer = std::mem::replace(&mut self.recognizer, SequenceRecognizer::None);
-            self.deferred_recognizer = Some((RecognizerResume::After(resume), recognizer));
+        if self.tokens.last() != Some(&resume) {
+            self.defer_recognizer(RecognizerResume::After(resume));
         }
     }
 
-    /// For replies the tool call state splits itself: holds the response grammar back while the reply opens with
-    /// reasoning. False when the reply is not split that way.
+    /// For replies the tool call state follows itself: holds the response grammar back until their answer. False when
+    /// the state does not split the whole reply.
     pub fn defer_recognizer_to_answer(&mut self) -> bool {
         let Some(state) = self.tool_call_state.as_ref() else {
             return false;
         };
-        if !state.reads_whole_reply() {
-            return false;
+        let is_split = state.reads_whole_reply();
+        if state.has_answer_ahead() {
+            self.defer_recognizer(RecognizerResume::InAnswer);
         }
-        if state.is_reasoning() && !matches!(self.recognizer, SequenceRecognizer::None) {
-            let recognizer = std::mem::replace(&mut self.recognizer, SequenceRecognizer::None);
-            self.deferred_recognizer = Some((RecognizerResume::InAnswer, recognizer));
-        }
-        true
+        is_split
     }
 
-    /// The reasoning markers of a reply that the tool call state splits itself.
+    /// Holds the response grammar back until the reply's reasoning parser reads the end of the block it is in, for
+    /// markers of several tokens.
+    pub fn defer_recognizer_through_open_block(&mut self) {
+        if self.open_reasoning_end().is_some() {
+            self.defer_recognizer(RecognizerResume::InAnswer);
+        }
+    }
+
+    /// For a grammar that takes `open` ahead of the answer: if the reply starts with it, the grammar waits for `close`.
+    pub fn let_reply_open_reasoning(&mut self, open: u32, close: u32) {
+        self.reasoning_choice = Some((open, close));
+    }
+
+    fn defer_recognizer(&mut self, resume: RecognizerResume) {
+        if !matches!(self.recognizer, SequenceRecognizer::None) {
+            let recognizer = std::mem::replace(&mut self.recognizer, SequenceRecognizer::None);
+            self.deferred_recognizer = Some((resume, recognizer));
+        }
+    }
+
+    /// The reasoning markers of a reply that the tool call state follows itself.
     pub fn reply_reasoning_tags(&self) -> Option<(&'static str, &'static str)> {
         self.tool_call_state.as_ref()?.reasoning_tags()
     }
 
     fn resume_deferred_recognizer(&mut self, token: u32) {
-        let is_answering = self
-            .tool_call_state
-            .as_ref()
-            .is_some_and(|state| state.is_answering());
+        if let Some((open, close)) = self.reasoning_choice.take()
+            && token == open
+        {
+            self.defer_recognizer(RecognizerResume::After(close));
+            return;
+        }
+        let is_answering = match &self.reasoning_parser {
+            Some(parser) => parser.open_block_end().is_none(),
+            None => self
+                .tool_call_state
+                .as_ref()
+                .is_some_and(|state| state.is_answering()),
+        };
         if self
             .deferred_recognizer
             .as_ref()

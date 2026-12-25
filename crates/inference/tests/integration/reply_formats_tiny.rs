@@ -467,6 +467,242 @@ async fn a_thinking_budget_ends_kimi_k3s_reasoning() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A tiny model of a format that has its reasoning, and a reply it wants to write.
+struct Reasoner {
+    name: &'static str,
+    markers: &'static [&'static str],
+    // plain added tokens, as Qwen3 and MiMo have their tags; else special ones, as Gemma 4 and gpt-oss have theirs
+    plain: bool,
+    // what tells the format, in a comment of the template
+    format: &'static str,
+    opened: &'static str,
+    // the reasoning `Hm.`, then an answer that the schema refuses
+    reply: &'static str,
+}
+
+const REASONERS: [Reasoner; 10] = [
+    Reasoner {
+        name: "opens its reasoning, special tags",
+        markers: &["<think>", "</think>"],
+        plain: false,
+        format: "<think></think>",
+        opened: "",
+        reply: "<think>Hm.</think>no",
+    },
+    Reasoner {
+        name: "opens its reasoning, plain tags",
+        markers: &["<think>", "</think>"],
+        plain: true,
+        format: "<think></think>",
+        opened: "",
+        reply: "<think>Hm.</think>no",
+    },
+    Reasoner {
+        name: "opens its reasoning, spelled tags",
+        markers: &[],
+        plain: false,
+        format: "<think></think>",
+        opened: "",
+        reply: "<think>Hm.</think>no",
+    },
+    Reasoner {
+        name: "opened by the prompt",
+        markers: &["<think>", "</think>"],
+        plain: true,
+        format: "<think></think>",
+        opened: "<think>\\n",
+        reply: "Hm.</think>no",
+    },
+    Reasoner {
+        name: "opened by the prompt, spelled tags",
+        markers: &[],
+        plain: false,
+        format: "<think></think>",
+        opened: "<think>\\n",
+        reply: "Hm.</think>no",
+    },
+    Reasoner {
+        name: "Gemma 4",
+        markers: &["<|channel>", "<channel|>"],
+        plain: false,
+        format: "<|channel><channel|>",
+        opened: "",
+        reply: "<|channel>thought\nHm.<channel|>no",
+    },
+    Reasoner {
+        name: "MiniMax-M1",
+        markers: &[],
+        plain: false,
+        format: "<beginning_of_sentence><tool_calls></tool_calls>",
+        opened: "",
+        reply: "<think>Hm.</think>no",
+    },
+    Reasoner {
+        name: "MiniMax-M3",
+        markers: &["]<]minimax[>[", "<mm:think>", "</mm:think>"],
+        plain: true,
+        format: "]<]minimax[>[<tool_call></tool_call>",
+        opened: "",
+        reply: "<mm:think>Hm.</mm:think>no",
+    },
+    Reasoner {
+        name: "gpt-oss",
+        markers: &["<|start|>", "<|channel|>", "<|message|>", "<|end|>"],
+        plain: false,
+        format: "<|start|><|channel|><|message|><|end|>",
+        opened: "<|start|>assistant",
+        reply: "<|channel|>analysis<|message|>Hm.<|end|><|start|>assistant<|channel|>final<|message|>no",
+    },
+    Reasoner {
+        name: "Muse",
+        markers: &["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"],
+        plain: false,
+        format: "<atem:function_calls><atem:invoke",
+        opened: "<|start|>assistant",
+        reply: " to=self<|message|>Hm.<|eom|><|start|>assistant to=user<|message|>no",
+    },
+];
+
+impl Reasoner {
+    async fn load(&self, closed: &str) -> anyhow::Result<(tempfile::TempDir, inference::Model)> {
+        let dir = crate::minimax_m2_tiny::build_tiny_minimax_m2(0)?;
+        publish_without_template(dir.path(), self.markers)?;
+        if self.plain {
+            publish_plain_markers(dir.path(), self.markers)?;
+        }
+        let template = format!(
+            "{{{{ messages[0].content }}}}{{{{ '{}' }}}}{{# {} #}}",
+            self.opened.to_string() + closed,
+            self.format
+        );
+        std::fs::write(dir.path().join(TEMPLATE_FILE), template)?;
+        let model = load(dir.path()).await?;
+        Ok((dir, model))
+    }
+}
+
+/// Makes a model want to write `text`, its last token over and over, whatever it wrote so far.
+async fn recite(model: &inference::Model, text: &str) -> anyhow::Result<()> {
+    let tokens = crate::prompt_formats_tiny::tokens_of(model, text).await?;
+    let prompt_len = std::sync::OnceLock::new();
+    let processor = inference::in_place(move |logits, context| {
+        let written = context.len() - prompt_len.get_or_init(|| context.len());
+        logits[tokens[written.min(tokens.len() - 1)] as usize] += SCRIPT_BIAS;
+        Ok(())
+    });
+    model.register_logits_processor("script", processor)?;
+    Ok(())
+}
+
+async fn recited(
+    model: &inference::Model,
+    text: &str,
+    options: Value,
+) -> anyhow::Result<(String, String)> {
+    let mut request = json!({
+        "model": "default",
+        "messages": [{ "role": "user", "content": "Go." }],
+        "max_tokens": 2 * MOST_REASONING,
+        "temperature": 0.0,
+        "logits_processors": ["script"],
+    });
+    let request_options = request.as_object_mut().expect("an object");
+    request_options.extend(options.as_object().cloned().unwrap_or_default());
+    recite(model, text).await?;
+    let (parts, _) = reply(model, &request).await?;
+    model.unregister_logits_processor("script")?;
+    recite(model, text).await?;
+    let streamed = streamed(model, &request).await?;
+    model.unregister_logits_processor("script")?;
+    anyhow::ensure!(streamed == parts, "{parts:?}\nstreamed {streamed:?}");
+    // the tiny model ends its turn with a token that is no marker of gpt-oss and Muse
+    let content = parts.1.trim_end_matches("</s>");
+    Ok((parts.0, content.to_string()))
+}
+
+fn answer_schema() -> Value {
+    json!({ "type": "json_schema", "json_schema": { "name": "answer", "schema": { "enum": ["yes"] } } })
+}
+
+// the grammar holds from the answer on: a model that starts with its reasoning still reasons
+#[tokio::test]
+async fn a_schema_leaves_every_format_its_reasoning() -> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for reasoner in &REASONERS {
+        let (_dir, model) = reasoner.load("").await?;
+        for thinking in [None, Some(true)] {
+            let mut options = json!({ "response_format": answer_schema() });
+            if let Some(thinking) = thinking {
+                options["enable_thinking"] = thinking.into();
+            }
+            let parts = recited(&model, reasoner.reply, options).await?;
+            if parts != ("Hm.".to_string(), ANSWER.to_string()) {
+                failures.push(format!("{}, {thinking:?}: {parts:?}", reasoner.name));
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_schema_holds_at_once_without_reasoning() -> anyhow::Result<()> {
+    let expected = (String::new(), ANSWER.to_string());
+    for reasoner in &REASONERS[..3] {
+        let (_dir, model) = reasoner.load("").await?;
+        for (reply, thinking) in [(reasoner.reply, false), ("\"no", true)] {
+            let options =
+                json!({ "response_format": answer_schema(), "enable_thinking": thinking });
+            let parts = recited(&model, reply, options).await?;
+            anyhow::ensure!(
+                parts == expected,
+                "{}, {thinking}: {parts:?}",
+                reasoner.name
+            );
+        }
+        // a prompt that ends its reasoning says by itself that there is none
+        let (_dir, model) = reasoner.load("<think></think>").await?;
+        let options = json!({ "response_format": answer_schema() });
+        let parts = recited(&model, reasoner.reply, options).await?;
+        anyhow::ensure!(parts == expected, "{}, closed: {parts:?}", reasoner.name);
+    }
+    // M3 starts a reply without reasoning with the closing tag
+    let m3 = REASONERS
+        .iter()
+        .find(|reasoner| reasoner.name == "MiniMax-M3");
+    let (_dir, model) = m3.expect("M3").load("").await?;
+    let options = json!({ "response_format": answer_schema() });
+    let parts = recited(&model, "</mm:think>\"no", options).await?;
+    anyhow::ensure!(parts == expected, "M3: {parts:?}");
+    Ok(())
+}
+
+// their reasoning is a message, which a marker ends that ends every other message too
+#[tokio::test]
+async fn a_thinking_budget_ends_a_reasoning_message() -> anyhow::Result<()> {
+    for reasoner in &REASONERS {
+        let Some((header, _)) = reasoner.reply.split_once("Hm.<|e") else {
+            continue;
+        };
+        let (_dir, model) = reasoner.load("").await?;
+        let endless = format!("{header}m");
+        let most = 2 * MOST_REASONING;
+        for (budget, lengths) in [
+            (json!(null), MOST_REASONING..most),
+            (json!(THINK_BUDGET), THINK_BUDGET..MOST_REASONING),
+        ] {
+            let options = json!({ "thinking_budget": budget });
+            let (reasoning, _) = recited(&model, &endless, options).await?;
+            anyhow::ensure!(
+                reasoning.starts_with("mm") && lengths.contains(&reasoning.len()),
+                "{}, {budget}: `{reasoning}`",
+                reasoner.name
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_template_without_tools_refuses_a_forced_call() -> anyhow::Result<()> {
     let dir = crate::minimax_m2_tiny::build_tiny_minimax_m2(0)?;

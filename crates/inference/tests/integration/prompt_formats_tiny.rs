@@ -60,6 +60,9 @@ pub(crate) fn publish_without_template(dir: &Path, markers: &[&str]) -> anyhow::
     Ok(())
 }
 
+// `low` in the releases that know `high` and `max`, `medium` in those that know `low` too
+const NEAREST_EFFORT: &str = "high";
+
 async fn render(model: &inference::Model, case: &serde_json::Value) -> Result<Vec<u32>, String> {
     let mut request = serde_json::json!({ "model": "default", "messages": case["messages"] });
     for key in ["tools", "enable_thinking", "reasoning_effort"] {
@@ -85,6 +88,15 @@ async fn mismatches(
         let name = case["name"].as_str().unwrap_or_default();
         let rendered = render(model, case).await;
         let Some(prompt) = case.get("prompt") else {
+            // an effort the encoder refuses is read as the nearest one it takes
+            if case.get("reasoning_effort").is_some() {
+                let mut nearest = case.clone();
+                nearest["reasoning_effort"] = NEAREST_EFFORT.into();
+                if rendered.is_err() || rendered != render(model, &nearest).await {
+                    found.push(format!("{name}: {rendered:?} is not `{NEAREST_EFFORT}`"));
+                }
+                continue;
+            }
             if rendered.is_ok() {
                 found.push(format!(
                     "{name}: the encoder refuses it, the engine does not"
@@ -139,7 +151,7 @@ async fn load_gguf_embedding(
     Ok((gguf_dir, model))
 }
 
-async fn tokens_of(model: &inference::Model, text: &str) -> anyhow::Result<Vec<u32>> {
+pub(crate) async fn tokens_of(model: &inference::Model, text: &str) -> anyhow::Result<Vec<u32>> {
     let request = serde_json::json!({ "text": text, "add_special_tokens": false });
     let response: serde_json::Value =
         serde_json::from_str(&model.tokenize_json(request.to_string().as_bytes()).await?)?;

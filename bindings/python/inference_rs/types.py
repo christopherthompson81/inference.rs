@@ -441,7 +441,7 @@ class Placement(str, Enum):
 
 
 class ReasoningEffort(str, Enum):
-    """Reasoning effort. `none` aliases `off`; `max` aliases `xhigh`."""
+    """Reasoning effort. `none` aliases `off`. A chat template gets the nearest effort it knows."""
 
     OFF = "off"
     NONE = "none"
