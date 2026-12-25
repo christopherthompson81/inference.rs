@@ -10,6 +10,7 @@ use inference_tensor::{D, DType, Device, Result, Tensor};
 use super::{Config, ImagePatches, VisionConfig};
 use crate::attention::{AttentionMask, FlashParams, SdpaParams};
 use crate::layers::{RmsNorm, Sdpa, layer_norm};
+use crate::utils::unvarbuilder::UnVarBuilder;
 
 // the projector's RMSNorm epsilon (NVIDIA's MLP default)
 const PROJECTOR_EPS: f64 = 1e-5;
@@ -162,6 +163,46 @@ impl RadioTower {
             merge,
             dtype: vb.dtype(),
         })
+    }
+
+    /// The tower's and its projector's tensors under their checkpoint names.
+    pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        let uvb = UnVarBuilder::new();
+        let model = uvb.pp("vision_model").pp("radio_model").pp("model");
+        let patches = model.pp("patch_generator");
+        let (_, h, side, _) = self.pos_grid.dims4().expect("the position grid is 4D");
+        let pos = self
+            .pos_grid
+            .squeeze(0)
+            .and_then(|grid| grid.permute((1, 2, 0)))
+            .and_then(|grid| grid.contiguous())
+            .and_then(|grid| grid.reshape((1, side * side, h)))
+            .expect("the position grid flattens to its rows");
+        patches.add_tensor("pos_embed", pos);
+        patches
+            .pp("cls_token")
+            .add_tensor("token", self.prefix.clone());
+        patches.pp("embedder").add(&self.embedder);
+        if let Some(embedder) = &self.video_embedder {
+            patches.pp("video_embedder").add(embedder);
+        }
+        for (i, block) in self.blocks.iter().enumerate() {
+            let uvb = model.pp("blocks").pp(i);
+            uvb.pp("norm1").add(&block.norm1);
+            uvb.pp("attn").pp("qkv").add(&block.qkv);
+            uvb.pp("attn").pp("proj").add(&block.proj);
+            uvb.pp("norm2").add(&block.norm2);
+            uvb.pp("mlp").pp("fc1").add(&block.fc1);
+            uvb.pp("mlp").pp("fc2").add(&block.fc2);
+        }
+        if let Some(norm) = &self.final_norm {
+            uvb.pp(FINAL_NORM_PREFIX).pp(FINAL_NORM).add(norm);
+        }
+        let mlp = uvb.pp("mlp1");
+        mlp.pp("0").add(&self.norm);
+        mlp.pp("1").add(&self.linear1);
+        mlp.pp("3").add(&self.linear2);
+        uvb.to_safetensors()
     }
 
     pub fn device(&self) -> &Device {
