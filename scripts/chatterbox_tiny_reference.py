@@ -13,17 +13,23 @@ has more; Flash's has its own T3 and what its text cleaner makes of each number,
 With `--published DIR` it speaks as the real checkpoint in `DIR` instead (the first Chatterbox, Turbo, Nano or Flash,
 by its files), a voice cloned from `--clip`, and writes `DIR/speech.json` for the `speech_published` tests.
 
+The authors read Japanese through `pykakasi` 2.3.0, which must be installed, and Chinese through `Cangjie5_TC.json`: the
+fixture keeps the lines of `--cangjie`, the published table, that its sentences need. Chinese is read without `pkuseg`,
+which their code skips where it is not installed. Their code takes the marks of kana apart before `pykakasi` sees them, and
+it then misreads words whose kana have them, so it is given the sentences of `COMPOSED` composed.
+
 `--package` is a checkout of github.com/resemble-ai/chatterbox, and `--also` one of each other package it imports that
 is not installed (Perth, S3Tokenizer, conformer, diffusers 0.29, pyloudnorm, and
 Flash's own `chatterbox_flash`). Read them first: they run as you.
 
-usage: chatterbox_tiny_reference.py --package DIR [--also DIR]... [--published DIR --clip WAV]
+usage: chatterbox_tiny_reference.py --package DIR [--also DIR]... (--cangjie FILE | --published DIR --clip WAV)
 """
 
 import argparse
 import json
 import sys
 import types
+import unicodedata
 from functools import partial
 from pathlib import Path
 
@@ -66,6 +72,43 @@ MERGES = ["t h", "i n", "th e", "n d", "o n"]
 RULED = ["the tide turns", "", "   ", "Boats -- and  tide\n turn...  ", "\u201cWhy?\u201d said \u2018no one\u2019 \u2013 at noon; or \u2014 later:",
          "noon - 4 , p.m. \u2026", "\u00dfoats!", "It costs $3.50 [SPACE] [laughter]", "wait-", "boats\u3002", "\u00c9t\u00e9 \u00e0 No\u00ebl?"]
 TAGGED = [["\u00c9t\u00e9 \u00e0 No\u00ebl", "fr"], ["\ud55c\uad6d\uc5b4 ", "ko"], ["\u041f\u0440\u0438\u0432\u0435\u0442, \u0434\u0435\u0442\u0438!", "ru"], ["The tide", None], ["Boote \u00fcber", "de"]]
+CANGJIE = "Cangjie5_TC.json"
+CHINESE = ["\u4eca\u5929\u5929\u6c14\u5f88\u597d\uff0c\u6211\u4eec\u4e00\u8d77\u53bb\u516c\u56ed\u6563\u6b65\u5427\u3002",
+         "\u8fd9\u5bb6\u9910\u5385\u7684\u83dc\u53c8\u4fbf\u5b9c\u53c8\u597d\u5403\uff0c\u6211\u7ecf\u5e38\u548c\u670b\u53cb\u6765\u3002",
+         "\u706b\u8f66\u5c06\u4e8e\u4e0b\u5348\u4e09\u70b9\u4e8c\u5341\u5206\u4ece\u4e0a\u6d77\u51fa\u53d1\u3002",
+         "\u7814\u7a76\u4eba\u5458\u53d1\u73b0\uff0c\u6bcf\u5929\u8d70\u8def\u53ef\u4ee5\u6539\u5584\u7761\u7720\u8d28\u91cf\u3002",
+         "\u5357\u4eac\u5e02\u957f\u6c5f\u5927\u6865\u662f\u4e00\u5ea7\u5f88\u6709\u540d\u7684\u6865\u3002",
+         "\u4e52\u4e53\u7403\u62cd\u5356\u5b8c\u4e86\uff0c\u4f60\u660e\u5929\u518d\u6765\u770b\u770b\u5427\u3002",
+         "\u5b69\u5b50\u4eec\u5728\u9662\u5b50\u91cc\u8ffd\u7740\u5c0f\u72d7\u8dd1\u6765\u8dd1\u53bb\u3002",
+         "\u9019\u672c\u66f8\u662f\u6211\u5f9e\u5716\u66f8\u9928\u501f\u4f86\u7684\uff0c\u4e0b\u661f\u671f\u8981\u9084\u3002",
+         "\u6211\u4f4f\u5728\u4e09\u697c\uff0c\u7535\u8bdd\u662f12345\uff0c\u4f60\u5230\u4e86\u7ed9\u6211\u6253\u7535\u8bdd\u3002",
+         "\u5934\u53d1\u4e71\u4e86\uff0c\u8fdb\u6765\u4e00\u70b9\u3002",
+         "\U00029c65\u5b57\u5f88\u5c11\u89c1\u2026\u2026 \u5bf9\u5417\uff1f",
+         "\u300c\u4f60\u597d\u300d\uff1a\u4ed6\u8aaa OK, 100% \uff1b\u3072\u3089\u304c\u306a \ud55c \u3007"]
+JAPANESE = ["\u3053\u306e\u9053\u3092\u307e\u3063\u3059\u3050\u884c\u304f\u3068\u3001\u53f3\u5074\u306b\u90f5\u4fbf\u5c40\u304c\u3042\u308a\u307e\u3059\u3002",
+         "\u5b66\u6821\u3078\u82b1\u3092\u6301\u3063\u3066\u884c\u304f\u3002",
+         "\u6bcd\u306f\u7bb1\u306b\u53e4\u3044\u672c\u3092\u5165\u308c\u305f\u3002",
+         "\u4eba\u3005\u306f\u5e73\u548c\u306a\u4e16\u754c\u3092\u671b\u3080\u3002",
+         "\u308a\u3093\u3054\u30923\u500b\u3068\u307f\u304b\u3093\u309210\u500b\u8cb7\u3044\u307e\u3057\u305f\u3002",
+         "2024\u5e743\u67085\u65e5\u3001\u90e8\u5c4b\u306f3\u968e\u3067\u3059\u3002",
+         "\u30b3\u30fc\u30d2\u30fc\u3092\u98f2\u307f\u306a\u304c\u3089\u30d1\u30bd\u30b3\u30f3\u3067\u50cd\u304f\u3002",
+         "\u300c\u306f\u3044\u3001\u5206\u304b\u308a\u307e\u3057\u305f\u300d\u3068\u6bcd\u306f\u7b54\u3048\u305f\u3002",
+         "\u672c\u5f53\u306b?\u4fe1\u3058\u3089\u308c\u306a\u3044!",
+         "\u56fd\u969b\u914d\u9001\u306e\u8fd4\u4e8b\u3092\u5f85\u3064\u3002",
+         "\uff21\uff22\uff23\u4f1a\u793e\u306e\u30c6\u30ec\u30d3\u756a\u7d44\u3092\u898b\u308b\u3002",
+         "\u7956\u6bcd\u304c\u7de8\u3093\u3060\u624b\u888b\u306f\u6696\u304b\u3044\u3002",
+         "\u6642\u3005\u3001\u9060\u304f\u306e\u5c71\u3005\u304c\u898b\u3048\u308b\u3002",
+         "\u5f7c\u5973\u306f\u4e00\u751f\u61f8\u547d\u306b\u50cd\u3044\u305f\u3002",
+         "\u304a\u8336\u3092\u4e00\u676f\u304f\u3060\u3055\u3044\u3002",
+         "\u5909\u5316\u3092\u6050\u308c\u305a\u306b\u6311\u6226\u3057\u3088\u3046\u3002",
+         "\u6771\u4eac\u304b\u3089\u5927\u962a\u307e\u3067\u65b0\u5e79\u7dda\u3067\u884c\u304f\u3002",
+         "\u3072\u3089\u304c\u306a\u3068\u30ab\u30bf\u30ab\u30ca\u3060\u3051\u3067\u3059\u3002",
+         "\u4e09\u672c\u306e\u925b\u7b46\u3068\u4e8c\u679a\u306e\u7d19\u3002"]
+COMPOSED = ["\u65b0\u3057\u3044\u4ed5\u4e8b\u3092\u5b66\u3073\u306a\u304c\u3089\u3001\u6bce\u65e5\u3092\u904e\u3054\u3059\u3002",
+         "\u9ce5\u304c\u7a7a\u3092\u98db\u3073\u3001\u9b5a\u304c\u5ddd\u3092\u6cf3\u3050\u3002",
+         "\u5f1f\u306f\u6025\u3044\u3067\u8377\u7269\u3092\u904b\u3073\u3001\u99c5\u3078\u8d70\u3063\u305f\u3002"]
+# what of Japanese is left once it is read and taken apart
+KANA = sorted({part for c in range(0x3041, 0x30ff) if c not in range(0x3097, 0x309d) for part in unicodedata.normalize("NFKD", chr(c)) if part != " "} | set("\u3001\u3002\u3005\u3006\u3007\u300c\u300d"))
 SAID = [{"text": "The tide turns at noon."}, {"text": "Boats, and the tide. " * 30, "clip": True, "exaggeration": 0.8, "cfg_weight": 0.3},
         {"text": "Boote am Mittag.", "language": "de"}, {"text": "La mar\u00e9e", "language": "fr", "clip": True}]
 TURBO_MERGES = ["\u0120 t", "h e", "i n", "\u0120t he", "o n", "t u"]
@@ -89,6 +132,8 @@ PUBLISHED = [
     {"text": "The harbor woke slowly. Three boats left before dawn, and only two of them came back before the storm did. "
              "The third was found a week later, a mile up the coast, with its sail neatly folded and nobody aboard."},
     {"text": "Trois bateaux ont laiss\u00e9 le port avant l'aube ; deux seulement sont revenus avant la temp\u00eate.", "language": "fr"},
+    {"text": "\u4eca\u5929\u5929\u6c14\u5f88\u597d\uff0c\u6211\u4eec\u4e00\u8d77\u53bb\u516c\u56ed\u6563\u6b65\u5427\u3002", "language": "zh"},
+    {"text": "\u56fd\u969b\u914d\u9001\u306e\u8fd4\u4e8b\u3092\u5f85\u3064\u3002\u6bcd\u306f\u7bb1\u306b\u53e4\u3044\u672c\u3092\u5165\u308c\u305f\u3002", "language": "ja"},
     {"text": "\uc138 \ucc99\uc758 \ubc30\uac00 \uc0c8\ubcbd\uc5d0 \ud56d\uad6c\ub97c \ub5a0\ub0ac\ub2e4.", "language": "ko", "clip": True},
 ]
 PUBLISHED_TURBO = [*PUBLISHED[:3], {"text": "Oh, that's hilarious! [chuckle] Um anyway, the boats are back [sigh] and nobody told me.", "clip": True}]
@@ -101,11 +146,12 @@ def polyphase(y, *, orig_sr, target_sr, **_):
     return scipy.signal.resample_poly(y, target_sr // common, orig_sr // common).astype(np.float32)
 
 
-def tokenizer(tags, vocab_size):
+def tokenizer(tags, vocab_size, more=()):
     special = ["[STOP]", "[UNK]", "[SPACE]"]
     last = ["[START]", "[laughter]", *(f"[{tag}]" for tag in tags)]
     letters = LETTERS + (MARKS if tags else [])
-    vocab = {token: i for i, token in enumerate(special + letters + [m.replace(" ", "") for m in MERGES])}
+    vocab = {token: i for i, token in enumerate(special + letters + [m.replace(" ", "") for m in MERGES] + list(more))}
+    assert len(vocab) < 255
     vocab |= {token: 255 + i for i, token in enumerate(last)}
     assert len(vocab) < vocab_size
     return {"version": "1.0", "truncation": None, "padding": None,
@@ -624,10 +670,11 @@ def stub(package):
     module = types.ModuleType("chatterbox")
     module.__path__ = [str(package / "src/chatterbox")]
     sys.modules["chatterbox"] = module
-    # reads a table for Chinese that it would download
+    # reads a table for Chinese that it would download, and a model that splits it into words
     import chatterbox.models.tokenizers.tokenizer as tokenizers
 
-    tokenizers.ChineseCangjieConverter = lambda _: None
+    tokenizers.hf_hub_download = lambda filename, cache_dir, **_: Path(cache_dir) / filename
+    tokenizers.ChineseCangjieConverter._init_segmenter = lambda _: None
     # all that pyloudnorm wants of the `future` package
     utils = types.ModuleType("future.utils")
     utils.iteritems = dict.items
@@ -641,9 +688,25 @@ def text_goldens(speakers):
     import chatterbox.mtl_tts as mtl
     import chatterbox.tts as english
 
+    import pykakasi  # noqa: F401  the authors' code goes on without it
+    from chatterbox.models.tokenizers import tokenizer as tokenizers
+
     one, many = speakers[False].tokenizer, speakers[True].tokenizer
+    read = tokenizers.hiragana_normalize
+    with patched(tokenizers, "hiragana_normalize", lambda text: read(unicodedata.normalize("NFC", text))):
+        composed = [[text, "ja", many.encode(mtl.punc_norm(text), language_id="ja")] for text in COMPOSED]
+    tagged = [*((t, None) for t in RULED), *TAGGED, *((t, "zh") for t in CHINESE), *((t, "ja") for t in JAPANESE)]
     return {"english": [[text, None, one.encode(english.punc_norm(text))] for text in RULED],
-            "multilingual": [[text, tag, many.encode(mtl.punc_norm(text), language_id=tag)] for text, tag in [*((t, None) for t in RULED), *TAGGED]]}
+            "multilingual": [[text, tag, many.encode(mtl.punc_norm(text), language_id=tag)] for text, tag in tagged] + composed}
+
+
+def cangjie(published):
+    """The lines of the published table for the characters of `CHINESE`, and for those numbered before them."""
+    lines = json.loads(published.read_text())
+    wanted = set("".join(CHINESE))
+    code = lambda line: line.split("\t")[1]
+    last = {code(line): i for i, line in enumerate(lines) if line.split("\t")[0] in wanted}
+    return [line for i, line in enumerate(lines) if i <= last.get(code(line), -1)]
 
 
 def turbo_tokenizer():
@@ -711,6 +774,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--also", type=Path, action="append", default=[])
+    parser.add_argument("--cangjie", type=Path)
     parser.add_argument("--published", type=Path)
     parser.add_argument("--clip", type=Path)
     args = parser.parse_args()
@@ -728,7 +792,8 @@ def main():
 
     FIXTURES.mkdir(parents=True, exist_ok=True)
     (FIXTURES / "tokenizer.json").write_text(json.dumps(tokenizer([], 704)) + "\n")
-    (FIXTURES / "grapheme_mtl_merged_expanded_v1.json").write_text(json.dumps(tokenizer(["fr", "ko", "ru", "de"], 2454)) + "\n")
+    (FIXTURES / "grapheme_mtl_merged_expanded_v1.json").write_text(json.dumps(tokenizer(["fr", "ko", "ru", "de", "zh", "ja", *(f"cj_{c}" for c in "abcdefghijklmnopqrstuvwxyz0123456789.")], 2454, KANA)) + "\n")
+    (FIXTURES / CANGJIE).write_text(json.dumps(cangjie(args.cangjie), indent=0) + "\n")
     speaker = noise(9801, [1, 256], 1.0).abs()
     prompt = ((noise(9802, [1, PROMPT], 1.0) + 1) / 2 * 6561).long()
     tokens = ((noise(9803, [1, VOICE], 1.0) + 1) / 2 * 6561).long()

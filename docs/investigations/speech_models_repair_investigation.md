@@ -458,3 +458,67 @@ Finding:
 
 Implication: Turbo, Nano and Flash have no recorded reference on this machine any more, so the new limit has not met their
 published weights. Flash's ran on the tiny checkpoint, where a token shifted by one fails it.
+
+## Run 21 - 2026-12-25 01:20
+
+Question: can the multilingual Chatterbox read Chinese and Japanese as the authors' code does, with the checkpoint's Cangjie
+table and the phonemizer's kanji readings, and how do those readings compare with pykakasi's?
+
+Command: `scripts/chatterbox_tiny_reference.py --cangjie Cangjie5_TC.json` (pykakasi 2.3.0, no pkuseg), then
+`cargo nextest run -p inference --test integration -E 'test(/^chatterbox_tiny::/)'`; besides, a throwaway comparison of the
+ids of every character of the table and of 124 sentences written for it.
+
+Finding:
+
+- Chinese: ids equal the authors' for all 97,095 characters of the table that survive NFKD, and for 12 sentences.
+- Japanese: the readings of 36 of 502 kanji words (7.2%) differ from pykakasi's on composed text. Judged by hand: ours is right in
+  24, pykakasi in 8, neither in 2, either will do in 2. pykakasi errs on common words (four times on `入って`, `開ける`,
+  and on "this year", "today is", "April 1st"); ours on a kanji numeral with a counter that changes sound ("third cup",
+  "tenth floor"), "under", "imported goods", "first of the month". Both misread "his" (`彼の`).
+- The authors apply NFKD first, which takes a kana's mark apart, so their pykakasi misreads words such as "learn" (`学び` as
+  `がくび`). That touched 11 of the 124 sentences. Ours reads composed text; the test gives pykakasi the same for three sentences.
+- Dead end: readings applied to unsegmented text turned "big ship" into `おおきなぶね`, voicing a kanji after any word with a
+  kanji in it. The text is first divided where the phonemizer divides it.
+- Broken on purpose, each caught by the test: no number after a shared code, no space before `は`/`へ`, no counter
+  readings, text not composed.
+
+Implication: parity where the readings agree, and otherwise ours is more often right. Wrong readings belong in the phonemizer's data.
+
+## Run 22 - 2026-12-25 01:36
+
+Question: does splitting Chinese into words help, and is Japanese with our readings understood as well as the authors'?
+
+Command: the authors' package on CUDA with the published multilingual T3, default sampling, three seeds, the token ids being all
+that differs; Qwen3-ASR-1.7B on our server reads the speech back. 12 Chinese sentences without and with spacy-pkuseg's
+split; 11 Japanese ones with the authors' and with our readings, compared as kana (MeCab reads both texts).
+
+Finding:
+
+| | error rate | exact |
+|---|---|---|
+| Chinese, no split | 1.3% (8 of 600) | 32 of 36 |
+| Chinese, split | 1.8% (11 of 600) | 33 of 36 |
+| Japanese, the authors' readings | 5.9% (52 of 876) | 23 of 33 |
+| Japanese, ours | 3.0% (26 of 876) | 26 of 33 |
+
+- All but one Chinese error is in a telephone number written in digits, split or not.
+- Japanese: "April 1st" is lost with the authors' readings in all three seeds and right with ours; "under the bridge" is
+  "at the foot of the bridge" with ours. A time in digits fails with both.
+- Six sentences (four Japanese, two Chinese) with their numbers in digits and in words: the numbers come back right in 4 of 18
+  clips from digits and 17 of 18 from words. (`くじにじゅっぷん`, 9:20, came back as "9 and 10 minutes", which sounds the same.)
+
+Implication: no split. Digits are kept, as the authors' code keeps them, and the guide says to write numbers in words.
+Reading them out with the phonemizer's number rules is a possible next step.
+
+## Run 23 - 2026-12-25 01:39
+
+Question: do both languages say the same as the authors' code with the published weights?
+
+Command: `scripts/chatterbox_tiny_reference.py --published DIR --clip WAV` with a Chinese and a Japanese sentence added, then
+`speech_published::chatterbox_speaks_as_its_code` on the CPU over those two (greedy tokens, fixed noise).
+
+Finding: all 72 and 102 tokens are identical; logits within 7.4e-6, mels 4.5e-7, samples 2.8e-5. The same test over all seven
+texts was stopped after the first two, which matched: a dev build on a busy CPU needs more than 20 minutes for them.
+CUDA was not run on the real weights.
+
+Implication: parity holds.

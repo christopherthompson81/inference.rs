@@ -8,14 +8,14 @@ use inference::{
     AudioResponseFormat, SpeechGenerationRequest, SpeechGenerationSpec, SpeechLoaderType,
     SpeechModelBuilder,
 };
-use inference_models_speech::SpeechReference;
 use inference_models_speech::chatterbox::{
-    BUILT_IN_VOICE, Chatterbox, ChatterboxFiles, ChatterboxSampling, Draw, ENGLISH_T3,
-    ENGLISH_TOKENIZER, Edition, FLASH_T3, MULTILINGUAL_T3, MULTILINGUAL_TOKENIZER, T3, TURBO_T3,
-    spelled,
+    BUILT_IN_VOICE, CANGJIE_TABLE, Chatterbox, ChatterboxFiles, ChatterboxSampling, Draw,
+    ENGLISH_T3, ENGLISH_TOKENIZER, Edition, FLASH_T3, MULTILINGUAL_T3, MULTILINGUAL_TOKENIZER, T3,
+    TURBO_T3, spelled,
 };
+use inference_models_speech::{SpeechOptions, SpeechReference};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
-use inference_tensor::{DType, Tensor, safetensors};
+use inference_tensor::{DType, Device, Tensor, safetensors};
 
 use crate::{
     lfm2_bidirectional_tiny::devices,
@@ -41,6 +41,9 @@ const SPEECH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../examples/assets/sample_speech.wav"
 );
+const CHINESE_TEXT: &str = "今天天气很好，我们一起去公园散步吧。";
+const JAPANESE_TEXT: &str = "学校へ花を持って行く。";
+const UNREAD: &str = "\u{2a6a5}";
 const WATERMARK: &str = "perth_net_250000.pth.tar";
 const SAMPLE_RATE: u32 = 24_000;
 // of the largest value
@@ -189,7 +192,7 @@ fn first(dir: &Path) -> anyhow::Result<Golden> {
         dir,
         &golden,
         FIXTURES,
-        &[ENGLISH_TOKENIZER, MULTILINGUAL_TOKENIZER],
+        &[ENGLISH_TOKENIZER, MULTILINGUAL_TOKENIZER, CANGJIE_TABLE],
     )?;
     Ok(golden)
 }
@@ -418,6 +421,41 @@ fn matches(root: &Path, golden: &Golden, t3s: &[(&str, &str)]) -> anyhow::Result
     Ok(())
 }
 
+#[test]
+fn chinese_needs_its_table_and_no_unread_character_is_said() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    first(root.path())?;
+    let table = root.path().join(CANGJIE_TABLE);
+    let load = || {
+        let files = files(root.path(), MULTILINGUAL_T3, root.path().join(WATERMARK));
+        Chatterbox::load(&files, DType::F32, &Device::Cpu)
+    };
+    let refused = |model: &Chatterbox, text: &str, language: &str| {
+        let ids = model.text_ids(text, Some(language));
+        ids.expect_err("no reading").to_string()
+    };
+    let model = load()?;
+    assert!(model.text_ids(CHINESE_TEXT, Some("zh")).is_ok());
+    // in neither the fixture's part of the table nor any dictionary of Japanese
+    for language in ["zh", "ja"] {
+        let why = refused(&model, UNREAD, language);
+        assert!(why.contains(UNREAD) && why.contains(language), "{why}");
+    }
+
+    std::fs::remove_file(&table)?;
+    let model = load()?;
+    let options = |language: &str| SpeechOptions {
+        language: Some(language.into()),
+        ..Default::default()
+    };
+    assert!(model.validate(&options("French")).is_ok());
+    assert!(model.text_ids("La marée", Some("fr")).is_ok());
+    let why = model.validate(&options("Chinese")).expect_err("no table");
+    assert!(why.to_string().contains(CANGJIE_TABLE), "{why}");
+    assert!(refused(&model, CHINESE_TEXT, "zh").contains(CANGJIE_TABLE));
+    Ok(())
+}
+
 #[tokio::test]
 async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
     use base64::Engine as _;
@@ -464,6 +502,15 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
         assert!(model.generate_speech(heard(refused)).await.is_err());
         let voiceless = model.generate_speech(request(Some(spoken))).await;
         assert_eq!(voiceless.is_ok(), own_voice);
+        for (language, text) in [("Chinese", CHINESE_TEXT), ("Japanese", JAPANESE_TEXT)] {
+            let asked = SpeechGenerationRequest {
+                input: text.into(),
+                ..heard(language)
+            };
+            let said = model.generate_speech(asked).await;
+            assert_eq!(said.is_ok(), spoken == "fr", "{language}");
+            assert!(said.is_err() || !said?.bytes.is_empty());
+        }
     }
     Ok(())
 }
