@@ -1758,6 +1758,14 @@ impl Model {
         let vb = crate::inkling2_official::bind(cfg, vb)?;
         let vb_m = vb.pp("model");
         let mapper = normal_loading_metadata.mapper;
+        // every layer mixes its input from the outputs of all earlier ones
+        let real_device = &normal_loading_metadata.real_device;
+        if (0..cfg.num_hidden_layers)
+            .filter_map(|layer| mapper.device_for(layer, false))
+            .any(|device| !device.same_device(real_device))
+        {
+            inference_tensor::bail!("Inkling 2 runs on one device: its layers cannot be split");
+        }
         let loading_isq = normal_loading_metadata.loading_isq;
         let dtype = vb_m.dtype();
         let embed_tokens = embedding_with_legacy_tied_uqff(
