@@ -270,25 +270,48 @@ impl Object for ToolList {
     }
 }
 
-pub(crate) fn marked_map(entries: impl IntoIterator<Item = (String, Value)>) -> Value {
+fn text_map_of(
+    entries: impl IntoIterator<Item = (String, Value)>,
+    written: fn(&str) -> String,
+) -> Value {
     Value::from_object(TextMap {
         entries: entries.into_iter().collect(),
-        written: mark,
+        written,
         as_python: false,
     })
 }
 
-pub(crate) fn marked_json(value: &serde_json::Value) -> Value {
+fn json_value(value: &serde_json::Value, written: fn(&str) -> String) -> Value {
     match value {
-        serde_json::Value::String(text) => Value::from(mark(text)),
-        serde_json::Value::Array(items) => Value::from_iter(items.iter().map(marked_json)),
-        serde_json::Value::Object(object) => marked_map(
+        serde_json::Value::String(text) => Value::from(written(text)),
+        serde_json::Value::Array(items) => {
+            Value::from_iter(items.iter().map(|item| json_value(item, written)))
+        }
+        serde_json::Value::Object(object) => text_map_of(
             object
                 .iter()
-                .map(|(key, value)| (key.clone(), marked_json(value))),
+                .map(|(key, value)| (key.clone(), json_value(value, written))),
+            written,
         ),
         other => Value::from_serialize(other),
     }
+}
+
+/// A message for the plain render.
+pub(crate) fn plain_message(message: &IndexMap<String, MessageContent>) -> Value {
+    let fields = message.iter().map(|(key, value)| {
+        let value = match value {
+            Either::Left(text) => Value::from(text.as_str()),
+            Either::Right(rows) => Value::from_iter(rows.iter().map(|row| {
+                let entries = row
+                    .iter()
+                    .map(|(key, value)| (key.clone(), json_value(value, str::to_string)));
+                text_map_of(entries, str::to_string)
+            })),
+        };
+        (key.clone(), value)
+    });
+    text_map_of(fields, str::to_string)
 }
 
 pub(crate) fn plain_tool(value: &serde_json::Value) -> Value {
@@ -348,20 +371,21 @@ pub(crate) fn marked_message(
             Either::Right(rows) => {
                 let mut engine = if key == "content" { engine } else { &[] };
                 Value::from_iter(rows.iter().map(|row| {
-                    marked_map(row.iter().map(|(key, value)| {
+                    let entries = row.iter().map(|(key, value)| {
                         let value = match value.as_str().filter(|_| key == "text") {
                             // the engine writes into the first text only
                             Some(text) => marked_text(text, std::mem::take(&mut engine)),
-                            None => marked_json(value),
+                            None => json_value(value, mark),
                         };
                         (key.clone(), value)
-                    }))
+                    });
+                    text_map_of(entries, mark)
                 }))
             }
         };
         (key.clone(), value)
     });
-    marked_map(marked)
+    text_map_of(marked, mark)
 }
 
 /// `value` as the template's own strings compare with it.
@@ -603,7 +627,7 @@ fn text_map(map: &Value) -> Result<Value, Error> {
         .iter()
         .map(|key| Ok((unmark(&key.to_string()).into_owned(), map.get_item(key)?)))
         .collect::<Result<Vec<_>, Error>>()?;
-    Ok(marked_map(entries))
+    Ok(text_map_of(entries, mark))
 }
 
 fn is_in(state: &State, value: &Value, container: &Value) -> Result<bool, Error> {

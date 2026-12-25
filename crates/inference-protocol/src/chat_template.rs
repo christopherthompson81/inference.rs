@@ -19,8 +19,8 @@ use crate::{
     request::{MessageContent, ReasoningEffort, resolve_reasoning_controls},
     template_source::for_marked_text,
     text_origin::{
-        TOKEN_BREAK, collect_strings, is_template_role, marked_message, marked_tool, plain_tool,
-        read_marked_text, remove_breaks, take_engine_text, text_ranges, unmark,
+        TOKEN_BREAK, collect_strings, is_template_role, marked_message, marked_tool, plain_message,
+        plain_tool, read_marked_text, remove_breaks, take_engine_text, text_ranges, unmark,
     },
     tools::{
         ToolCallFormat,
@@ -890,9 +890,6 @@ pub fn render_chat_template(
     unk_tok: Option<String>,
     tools: Vec<Tool>,
 ) -> Result<RenderedPrompt> {
-    #[derive(Serialize)]
-    struct UntaggedContent<'a>(#[serde(with = "either::serde_untagged")] &'a MessageContent);
-
     // Resolve template string early so we can check for Gemma 4 format
     let resolved_template = match &template.0 {
         Either::Left(x) => x.clone(),
@@ -1066,16 +1063,7 @@ pub fn render_chat_template(
 
     let is_gemma4 = is_gemma4_tool_template(&resolved_template);
 
-    let new_messages = messages
-        .iter()
-        .map(|message| {
-            message
-                .iter()
-                .map(|(key, value)| (key, UntaggedContent(value)))
-                .collect::<IndexMap<_, _>>()
-        })
-        .collect::<Vec<_>>();
-    let plain_messages = Value::from_serialize(new_messages);
+    let plain_messages = messages.iter().map(plain_message).collect::<Value>();
     let plain_tools = tool_values.iter().map(plain_tool).collect::<Value>();
     let builtin_tools = if tool_values.is_empty() {
         Value::UNDEFINED
@@ -2097,6 +2085,56 @@ mod tests {
         assert_eq!(tool_responses[0]["name"], "get_weather");
         // Content was valid JSON -> parsed into a Value, not a string
         assert_eq!(tool_responses[0]["response"]["temp"], 72);
+    }
+
+    #[test]
+    fn arguments_named_as_dict_methods_render_like_any_other() {
+        let template = ChatTemplateValue(Either::Left(
+            "{%- for m in messages %}{%- for call in m.tool_calls or [] %}\
+             {%- set args = call.function.arguments %}\
+             {%- for k, v in args.items() %}[{{ k }}={{ v | tojson }}]{%- endfor %}\
+             {{ args.keys() | list | length }}{{ args.values() | list | length }}{{ args.get('type') }}\
+             {%- for k, v in args.nested.items() %}({{ k }}={{ v }}){%- endfor %}\
+             {%- endfor %}{%- endfor %}"
+                .to_string(),
+        ));
+        let names = [
+            "items",
+            "keys",
+            "values",
+            "get",
+            "properties",
+            "enum",
+            "required",
+            "description",
+        ];
+        let mut arguments = names
+            .iter()
+            .map(|name| (name.to_string(), serde_json::json!([1])))
+            .collect::<serde_json::Map<_, _>>();
+        arguments.insert("type".to_string(), "kind".into());
+        arguments.insert("nested".to_string(), serde_json::json!({ "items": 2 }));
+        let mut call = assistant_message_with_tool_calls();
+        if let Some(Either::Right(calls)) = call.get_mut("tool_calls") {
+            calls[0]["function"]["arguments"] = serde_json::to_string(&arguments).unwrap().into();
+        }
+        let prompt = super::render_chat_template(
+            vec![user_text_message("hi"), call],
+            false,
+            None,
+            None,
+            &template,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let each = names.iter().map(|name| format!("[{name}=[1]]"));
+        let expected =
+            each.collect::<String>() + "[type=\"kind\"][nested={\"items\": 2}]1010kind(items=2)";
+        assert_eq!(prompt.text, expected);
+        assert!(matches!(prompt.origin, super::PromptOrigin::Ranges(_)));
     }
 
     #[test]
