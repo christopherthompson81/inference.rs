@@ -2,7 +2,6 @@
 //! and `generate_sequential`.
 
 use std::any::Any;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use inference_models_speech::Lfm2AudioSampling;
@@ -17,9 +16,13 @@ use rand::SeedableRng;
 use rand_isaac::Isaac64Rng;
 use tokenizers::Tokenizer;
 
+use crate::utils::unvarbuilder::UnVarBuilder;
+
 use super::{
     MODEL,
-    speech::{AUDIO_START, AudioOutput, SAMPLE_RATE, SampleStream, SpeechConfig, ends_audio},
+    speech::{
+        AUDIO_START, AudioOutput, CodecSource, SAMPLE_RATE, SampleStream, SpeechConfig, ends_audio,
+    },
 };
 
 /// A frame's place among the tokens: the published code feeds frames back as embeddings and names no token for them.
@@ -35,8 +38,8 @@ const STREAMED_FRAMES: usize = 12;
 struct ReplyConfig {
     interleaved_n_text: i64,
     interleaved_n_audio: i64,
-    /// `inference_nn::loaders::AUDIO_DETOKENIZER_KEY`, where the checkpoint has one
-    audio_detokenizer: Option<PathBuf>,
+    /// `inference_nn::loaders::AUDIO_DETOKENIZER_KEY`, where the model has one
+    audio_detokenizer: Option<serde_json::Value>,
 }
 
 /// What a step reads and writes for the replies in it.
@@ -114,7 +117,7 @@ pub(super) struct ReplySpeaker {
 }
 
 impl ReplySpeaker {
-    /// `None` for a checkpoint without the depthformer or a codec beside it (a UQFF, a GGUF).
+    /// `None` for weights without the depthformer or a codec (a GGUF pair without its `vocoder` and `tokenizer` files).
     pub(super) fn new(config: &str, vb: &ShardedVarBuilder) -> anyhow::Result<Option<Self>> {
         if !vb.contains_tensor("depth_linear.weight") {
             return Ok(None);
@@ -129,12 +132,16 @@ impl ReplySpeaker {
         };
         let speech: SpeechConfig = serde_json::from_str(config)?;
         Ok(Some(Self {
-            output: Arc::new(AudioOutput::new(&speech, vb, &codec)?),
+            output: Arc::new(AudioOutput::new(&speech, vb, &CodecSource::new(codec))?),
             interleaved_n_text,
             interleaved_n_audio,
             vocab: speech.vocab_size(),
             device: vb.device().clone(),
         }))
+    }
+
+    pub(super) fn residual_tensors(&self, uvb: &UnVarBuilder) {
+        self.output.residual_tensors(uvb);
     }
 
     pub(super) fn start(

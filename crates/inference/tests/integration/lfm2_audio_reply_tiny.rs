@@ -6,12 +6,20 @@ use std::path::Path;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use inference::{
     AudioInput, AudioReplyFormat, ChatAudioParams, ChatCompletionRequest, ChatCompletionResponse,
-    ChatStreamEvent, MemoryGpuConfig, Model, ModelDType, MultimodalModelBuilder,
-    PagedAttentionMetaBuilder, ReplyAudioOrder, RequestBuilder, TextMessageRole,
+    ChatStreamEvent, GgufModelBuilder, IsqType, MemoryGpuConfig, Model, ModelDType,
+    MultimodalModelBuilder, PagedAttentionMetaBuilder, ReplyAudioOrder, RequestBuilder,
+    TextMessageRole,
 };
 use inference_models_ssm::lfm2_audio::{reply::FRAME_TOKEN, speech::Frames};
-use inference_nn::kv_cache::CPU_KV_F32_ENV;
-use inference_tensor::{DType, Device, Tensor, safetensors};
+use inference_nn::{kv_cache::CPU_KV_F32_ENV, loaders::AUDIO_DETOKENIZER_FILES};
+use inference_tensor::{
+    DType, Device, Tensor,
+    quantized::{
+        GgmlDType, QTensor,
+        gguf_file::{Content, Value as GgufValue},
+    },
+    safetensors,
+};
 
 #[path = "../support/decode_graphs.rs"]
 mod decode_graphs;
@@ -24,6 +32,7 @@ use crate::{
         SPEECH_VISIBLE, difference, speaking_checkpoint, speech,
     },
     speech_drawn::samples_off_by,
+    tiny_harness::write_mmproj_gguf,
 };
 use decode_graphs::Counters;
 
@@ -32,6 +41,13 @@ const TEXT_END: &str = "<|text_end|>";
 const ADDED: [(u32, &str); 2] = [(267, TEXT_END), (268, FRAME_TOKEN)];
 pub const SAMPLES_PER_FRAME: usize = 1920;
 const RATE: u32 = 24_000;
+/// What the checkpoint has beside LFM2 and the encoder for a reply to be spoken.
+const SPEECH_TENSORS: [&str; 4] = [
+    "audio_embedding.embedding.",
+    "depth_linear.",
+    "depthformer.",
+    "depth_embeddings.",
+];
 /// Frames a stream turns into samples at a time.
 const STREAMED_FRAMES: usize = 12;
 /// Positions of paged cache asked for; the least there is, a MiB, holds six of these replies.
@@ -352,6 +368,258 @@ pub async fn assert_replies(checkpoint: &Path, expected: &Replies) -> anyhow::Re
         }
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// An ISQ load of `checkpoint` that writes a UQFF, and a load of the UQFF alone, answer `reply` in the same sound; `codec`
+/// are the files that turn frames into samples.
+pub async fn assert_a_uqff_speaks(
+    checkpoint: &Path,
+    reply: &Reply,
+    codec: &[&str],
+) -> anyhow::Result<()> {
+    let clip = clip(&Path::new(FIXTURES).join("clip.wav"))?;
+    let uqff = tempfile::tempdir()?;
+    let builder = |dir: &Path| {
+        MultimodalModelBuilder::new(dir.to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+    };
+    let model = builder(checkpoint)
+        .with_isq(IsqType::Q8_0)
+        .write_uqff(uqff.path().join("model.uqff"))
+        .build()
+        .await?;
+    let written = pcm(&model.send_chat_request(request(reply, &clip)).await?)?;
+    drop(model);
+    for file in codec {
+        anyhow::ensure!(
+            std::fs::read(uqff.path().join(file))? == std::fs::read(checkpoint.join(file))?,
+            "`{file}` is another"
+        );
+    }
+    let stored = safetensors::load(checkpoint.join("model.safetensors"), &Device::Cpu)?;
+    let kept = safetensors::load(uqff.path().join("residual.safetensors"), &Device::Cpu)?;
+    for (name, tensor) in &stored {
+        if SPEECH_TENSORS.iter().any(|part| name.starts_with(part)) {
+            let kept = kept
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("no `{name}` in the UQFF"))?;
+            anyhow::ensure!(kept.dims() == tensor.dims(), "{name}");
+            let bits = |t: &Tensor| t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+            anyhow::ensure!(bits(kept)? == bits(tensor)?, "`{name}` moved");
+        }
+    }
+    let files = traces::uqff_files(uqff.path())?;
+    let model = builder(uqff.path())
+        .from_uqff(vec![files[0].clone()])
+        .build()
+        .await?;
+    let read = pcm(&model.send_chat_request(request(reply, &clip)).await?)?;
+    anyhow::ensure!(!written.1.is_empty(), "silent");
+    anyhow::ensure!(written == read, "the UQFF says something else");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_uqff_keeps_what_speaks() -> anyhow::Result<()> {
+    let Replies { rows, replies, .. } = replies()?;
+    let checkpoint = replying_checkpoint(&rows)?;
+    assert_a_uqff_speaks(checkpoint.path(), &replies[0], &AUDIO_DETOKENIZER_FILES).await
+}
+
+// the names of LiquidAI's `tokenizer` GGUF for its detokenizer's modules
+const DETOKENIZER_NAMES: [(&str, &str); 18] = [
+    ("lfm.layers.", "blk."),
+    ("operator_norm.", "attn_norm."),
+    ("feed_forward.w1.", "ffn_gate."),
+    ("feed_forward.w2.", "ffn_down."),
+    ("feed_forward.w3.", "ffn_up."),
+    ("conv.conv.", "shortconv.conv."),
+    ("conv.in_proj.", "shortconv.in_proj."),
+    (".conv.out_proj.", ".shortconv.out_proj."),
+    ("self_attn.q_proj.", "attn_q."),
+    ("self_attn.k_proj.", "attn_k."),
+    ("self_attn.v_proj.", "attn_v."),
+    ("self_attn.out_proj.", "attn_output."),
+    ("self_attn.q_layernorm.", "attn_q_norm."),
+    ("self_attn.k_layernorm.", "attn_k_norm."),
+    ("lfm.embedding_norm.", "token_embd_norm."),
+    ("lin.", "dense_2."),
+    ("emb.emb.", "emb.emb."),
+    ("ffn_norm.", "ffn_norm."),
+];
+const GGUF: &str = "tiny-F32.gguf";
+const PROJECTOR: &str = "mmproj-tiny-F32.gguf";
+const VOCODER: &str = "vocoder-tiny-F32.gguf";
+const DETOKENIZER: &str = "tokenizer-tiny-F32.gguf";
+
+/// `checkpoint` as LiquidAI publishes LFM2.5-Audio's GGUFs: the text model, the projector, a `vocoder` file with the
+/// depthformer and every embedding of codes, and a `tokenizer` file with the detokenizer as an LFM2 of llama.cpp's.
+fn published_ggufs(checkpoint: &Path) -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    let stored = safetensors::load(checkpoint.join("model.safetensors"), &Device::Cpu)?;
+    let f32s = |tensor: &Tensor| QTensor::quantize(&tensor.contiguous()?, GgmlDType::F32);
+    std::fs::copy(
+        Path::new(FIXTURES).join("mmproj.gguf"),
+        dir.path().join(PROJECTOR),
+    )?;
+    let mut text = std::fs::File::open(Path::new(FIXTURES).join("model.gguf"))?;
+    let content = Content::read(&mut text)?;
+    let tensors = content
+        .tensor_infos
+        .keys()
+        .map(|name| {
+            let tensor = match name.as_str() {
+                "token_embd.weight" => f32s(&stored["lfm.embed_tokens.weight"])?,
+                _ => content.tensor(&mut text, name, &Device::Cpu)?,
+            };
+            Ok((name.clone(), tensor))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut metadata = content.metadata.clone();
+    if let Some(GgufValue::Array(names)) = metadata.get_mut("tokenizer.ggml.tokens") {
+        for (id, name) in ADDED {
+            names[id as usize] = GgufValue::String(name.to_string());
+        }
+    }
+    let metadata = metadata
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.clone()))
+        .collect::<Vec<_>>();
+    write_mmproj_gguf(&dir.path().join(GGUF), &metadata, &tensors)?;
+
+    let mut vocoder = Vec::new();
+    for (name, tensor) in &stored {
+        if SPEECH_TENSORS.iter().any(|part| name.starts_with(part)) {
+            let name = name.replace("bounded_attention", "attention");
+            vocoder.push((name, f32s(tensor)?));
+        }
+    }
+    let folder = checkpoint.join("audio_detokenizer");
+    let mut detokenizer = Vec::new();
+    for (name, tensor) in safetensors::load(folder.join("model.safetensors"), &Device::Cpu)? {
+        let gguf = DETOKENIZER_NAMES
+            .iter()
+            .fold(name.clone(), |name, (hf, gguf)| name.replace(hf, gguf));
+        if name.starts_with("emb.") {
+            vocoder.push((gguf, f32s(&tensor)?));
+        } else if gguf.contains("shortconv.conv.") {
+            detokenizer.push((gguf, f32s(&tensor.squeeze(1)?)?));
+        } else {
+            detokenizer.push((gguf, f32s(&tensor)?));
+        }
+    }
+    let config = |path: &Path| -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+    };
+    let of = |config: &serde_json::Value, key: &str| {
+        let value = config[key].as_u64().unwrap_or_else(|| panic!("no {key}"));
+        GgufValue::U32(value.try_into().expect("a size"))
+    };
+    let architecture = |name: &str| GgufValue::String(name.to_string());
+    let depthformer = &config(&checkpoint.join("config.json"))?["depthformer"];
+    write_mmproj_gguf(
+        &dir.path().join(VOCODER),
+        &[
+            ("general.architecture", architecture("this is the llm")),
+            ("depthformer_n_layer", of(depthformer, "layers")),
+            ("depthformer_n_embd", of(depthformer, "dim")),
+        ],
+        &vocoder,
+    )?;
+    let lfm = config(&folder.join("config.json"))?;
+    // the text embedding it has no use for
+    let side = |key: &str| lfm[key].as_u64().map_or(0, |side| side as usize);
+    let unused = (side("vocab_size"), side("hidden_size"));
+    let unused = Tensor::zeros(unused, DType::F32, &Device::Cpu)?;
+    detokenizer.push(("token_embd.weight".to_string(), f32s(&unused)?));
+    let heads = lfm["layer_types"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|layer| match layer.as_str() {
+            Some("conv") => GgufValue::U32(0),
+            _ => of(&lfm, "num_key_value_heads"),
+        })
+        .collect();
+    // the config's size goes through LFM2's adjustment, which the published file has applied
+    let gate = detokenizer
+        .iter()
+        .find(|(name, _)| name == "blk.0.ffn_gate.weight")
+        .expect("a feed-forward");
+    let feed_forward = GgufValue::U32(gate.1.shape().dims()[0].try_into()?);
+    write_mmproj_gguf(
+        &dir.path().join(DETOKENIZER),
+        &[
+            ("general.architecture", architecture("lfm2")),
+            ("lfm2.block_count", of(&lfm, "num_hidden_layers")),
+            ("lfm2.context_length", of(&lfm, "max_position_embeddings")),
+            ("lfm2.embedding_length", of(&lfm, "hidden_size")),
+            ("lfm2.feed_forward_length", feed_forward),
+            ("lfm2.attention.head_count", of(&lfm, "num_attention_heads")),
+            ("lfm2.attention.head_count_kv", GgufValue::Array(heads)),
+            ("lfm2.rope.freq_base", GgufValue::F32(1e6)),
+            (
+                "lfm2.attention.layer_norm_rms_epsilon",
+                GgufValue::F32(1e-5),
+            ),
+            ("lfm2.vocab_size", of(&lfm, "vocab_size")),
+            ("lfm2.shortconv.l_cache", of(&lfm, "conv_L_cache")),
+            ("lfm2.attention.sliding_window", of(&lfm, "sliding_window")),
+        ],
+        &detokenizer,
+    )?;
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn the_published_ggufs_speak() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Replies { rows, replies, .. } = replies()?;
+    let checkpoint = replying_checkpoint(&rows)?;
+    let clip = clip(&Path::new(FIXTURES).join("clip.wav"))?;
+    let ggufs = published_ggufs(checkpoint.path())?;
+    let uqff = tempfile::tempdir()?;
+    let load = || {
+        GgufModelBuilder::new(ggufs.path().to_string_lossy(), vec![GGUF])
+            .with_mmproj_files(vec![PROJECTOR])
+            .with_tokenizer_json(checkpoint.path().join("tokenizer.json").to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+    };
+    let model = load().build().await?;
+    for reply in &replies {
+        let (off, _) = off_by(&model, reply, &clip).await?;
+        anyhow::ensure!(off < reply.tolerance(CPU_SPEECH_TOL), "off by {off}");
+    }
+    drop(model);
+    // the detokenizer is among the model's own tensors here, and has no files to copy
+    let written = load()
+        .with_isq(IsqType::Q8_0)
+        .write_uqff(uqff.path().join("model.uqff"))
+        .build()
+        .await?;
+    let expected = pcm(&written
+        .send_chat_request(request(&replies[0], &clip))
+        .await?)?;
+    drop(written);
+    let files = traces::uqff_files(uqff.path())?;
+    let model = MultimodalModelBuilder::new(uqff.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .from_uqff(vec![files[0].clone()])
+        .build()
+        .await?;
+    let read = pcm(&model.send_chat_request(request(&replies[0], &clip)).await?)?;
+    anyhow::ensure!(!read.1.is_empty() && read == expected, "the UQFF differs");
+    drop(model);
+
+    std::fs::remove_file(ggufs.path().join(VOCODER))?;
+    let silent = load().build().await?;
+    let refused = silent.send_chat_request(request(&replies[0], &clip)).await;
+    let refused = refused.err().map(|err| err.to_string()).unwrap_or_default();
+    anyhow::ensure!(refused.contains("`vocoder-*.gguf`"), "{refused}");
     Ok(())
 }
 

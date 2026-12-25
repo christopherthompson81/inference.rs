@@ -586,6 +586,12 @@ impl MultimodalLoader {
             }
         }
 
+        let codec = match paths.get_config_filename().parent() {
+            Some(dir) if model.speaks_replies() => {
+                inference_nn::loaders::audio_detokenizer_files_beside(dir)
+            }
+            _ => Vec::new(),
+        };
         // cloned out so the tracker lock is not held through calibration and the UQFF write
         let tracked = tracker.get().clone();
         let written = super::isq_flow::finish_isq_load(super::isq_flow::FinishIsqLoad {
@@ -620,7 +626,7 @@ impl MultimodalLoader {
                     preprocessor_filename: paths.get_preprocessor_config(),
                     modules: None,
                     module_paths: None,
-                    sidecars: &[],
+                    sidecars: &codec,
                 },
             }),
         })?;

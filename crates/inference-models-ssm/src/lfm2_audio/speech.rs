@@ -4,7 +4,7 @@
 
 use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use inference_models_speech::{
@@ -27,6 +27,7 @@ use crate::{
     layers::RmsNorm,
     lfm2,
     lfm2_bidirectional::{CausalState, HF_NAMES, LayerShape, Trunk, config_shapes},
+    utils::unvarbuilder::UnVarBuilder,
 };
 
 /// What a repo must hold beside `config.json` and an audio detokenizer.
@@ -107,6 +108,8 @@ struct Depthformer {
     trunk: Trunk,
     codebooks: Vec<Codebook>,
     dim: usize,
+    /// its layers' tensors as the checkpoint names them
+    layers: Vec<(String, Tensor)>,
 }
 
 impl Depthformer {
@@ -122,30 +125,37 @@ impl Depthformer {
         let head_dim = dim / DEPTH_HEADS;
         let kv_dim = DEPTH_KV_HEADS * head_dim;
         let mut tensors = HashMap::new();
+        let mut stored = Vec::new();
         let mut intermediate_size = 0;
         for i in 0..layers {
             let from = vb.pp("depthformer").pp("layers").pp(i);
+            let mut store =
+                |name: &str, tensor: &Tensor| stored.push((format!("{i}.{name}"), tensor.clone()));
             let mut keep =
                 |to: &str, tensor: Tensor| tensors.insert(format!("{i}.{to}.weight"), tensor);
             for name in ["operator_norm", "ffn_norm"] {
-                keep(name, from.get(dim, &format!("{name}.weight"))?);
+                let norm = from.get(dim, &format!("{name}.weight"))?;
+                store(&format!("{name}.weight"), &norm);
+                keep(name, norm);
             }
             for name in ["feed_forward.w1", "feed_forward.w2", "feed_forward.w3"] {
                 let weight = from.get_unchecked(&format!("{name}.weight"))?;
                 intermediate_size = weight.elem_count() / dim;
+                store(&format!("{name}.weight"), &weight);
                 keep(name, weight);
             }
             let operator = from.pp("operator");
             let qkv = operator.get((dim + 2 * kv_dim, dim), "qkv_proj.weight")?;
+            store("operator.qkv_proj.weight", &qkv);
             keep("self_attn.q_proj", qkv.narrow(0, 0, dim)?);
             keep("self_attn.k_proj", qkv.narrow(0, dim, kv_dim)?);
             keep("self_attn.v_proj", qkv.narrow(0, dim + kv_dim, kv_dim)?);
-            keep(
-                "self_attn.out_proj",
-                operator.get((dim, dim), "out_proj.weight")?,
-            );
+            let out = operator.get((dim, dim), "out_proj.weight")?;
+            store("operator.out_proj.weight", &out);
+            keep("self_attn.out_proj", out);
             for name in ["q_layernorm", "k_layernorm"] {
                 let norm = operator.get(head_dim, &format!("bounded_attention.{name}.weight"))?;
+                store(&format!("operator.bounded_attention.{name}.weight"), &norm);
                 keep(&format!("self_attn.{name}"), norm);
             }
         }
@@ -175,7 +185,21 @@ impl Depthformer {
             trunk: trunk(shapes, &layers, None)?,
             codebooks,
             dim,
+            layers: stored,
         })
+    }
+
+    fn residual_tensors(&self, uvb: &UnVarBuilder) {
+        uvb.pp("depth_linear").add(&self.from_text);
+        uvb.pp("depthformer")
+            .pp("layers")
+            .extend(self.layers.clone());
+        for (i, codebook) in self.codebooks.iter().enumerate() {
+            let uvb = uvb.pp("depth_embeddings").pp(i);
+            uvb.pp("embedding")
+                .add_tensor("weight", codebook.codes.clone());
+            uvb.pp("embedding_norm").add(&codebook.norm);
+        }
     }
 
     /// The frame after LFM2's last hidden state, `(1, 1, width)`; none when it ends the audio.
@@ -232,14 +256,12 @@ struct Detokenizer {
 }
 
 impl Detokenizer {
-    fn new(dir: &Path, codebooks: usize, device: &Device) -> anyhow::Result<Self> {
-        let json = std::fs::read_to_string(dir.join(CONFIG))?;
-        let cfg: lfm2::Config = serde_json::from_str(&json)?;
+    fn new(json: &str, codebooks: usize, vb: &ShardedVarBuilder) -> anyhow::Result<Self> {
+        let cfg: lfm2::Config = serde_json::from_str(json)?;
         let DetokenizerConfig {
             sliding_window,
             output_size,
-        } = serde_json::from_str(&json)?;
-        let vb = weights(&dir.join(WEIGHTS), DType::F32, device)?;
+        } = serde_json::from_str(json)?;
         let text = vb.pp(TEXT);
         Ok(Self {
             codes: vb
@@ -324,6 +346,88 @@ impl SpectrumStream {
     }
 }
 
+/// The detokenizer's tensors under the names LiquidAI's folder has them by.
+fn detokenizer_tensors(cfg: &lfm2::Config) -> Vec<String> {
+    const CONV: &[&str] = &["conv.conv", "conv.in_proj", "conv.out_proj"];
+    const ATTENTION: &[&str] = &[
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.out_proj",
+        "self_attn.q_layernorm",
+        "self_attn.k_layernorm",
+    ];
+    const EVERY: &[&str] = &[
+        "operator_norm",
+        "ffn_norm",
+        "feed_forward.w1",
+        "feed_forward.w2",
+        "feed_forward.w3",
+    ];
+    let mut names = [
+        "emb.emb.weight",
+        "lfm.embedding_norm.weight",
+        "lin.weight",
+        "lin.bias",
+    ]
+    .map(String::from)
+    .to_vec();
+    for (i, layer) in config_shapes(cfg).enumerate() {
+        let mixer = if layer.kv_heads.is_some() {
+            ATTENTION
+        } else {
+            CONV
+        };
+        names.extend(
+            EVERY
+                .iter()
+                .chain(mixer)
+                .map(|name| format!("lfm.layers.{i}.{name}.weight")),
+        );
+    }
+    names
+}
+
+/// What the runtime config's `AUDIO_DETOKENIZER_KEY` says of the codec.
+pub(crate) enum CodecSource {
+    /// LiquidAI's detokenizer where it is a folder, else Mimi's weights
+    Files(PathBuf),
+    /// the detokenizer's config, its tensors among the model's own under the key
+    Inline(String),
+}
+
+impl CodecSource {
+    pub(crate) fn new(value: serde_json::Value) -> Self {
+        match value {
+            serde_json::Value::String(path) => Self::Files(path.into()),
+            config => Self::Inline(config.to_string()),
+        }
+    }
+
+    pub(crate) fn size_in_bytes(&self, codebooks: usize) -> anyhow::Result<usize> {
+        match self {
+            Self::Files(path) => {
+                let weights = if path.is_dir() {
+                    &path.join(WEIGHTS)
+                } else {
+                    path
+                };
+                Ok(usize::try_from(std::fs::metadata(weights)?.len())?)
+            }
+            Self::Inline(json) => {
+                let cfg: lfm2::Config = serde_json::from_str(json)?;
+                let DetokenizerConfig { output_size, .. } = serde_json::from_str(json)?;
+                let h = cfg.hidden_size;
+                // q, k, v and o, or a convolution's 3h and h, and the feed-forward
+                let layer = 4 * h * h + 3 * h * cfg.intermediate_size();
+                let layers = config_shapes(&cfg).count() * layer;
+                let elems = (codebooks * CODES + output_size) * h + layers;
+                Ok(elems * DType::F32.size_in_bytes())
+            }
+        }
+    }
+}
+
 /// What turns frames into samples.
 enum Codec {
     Detokenizer(Detokenizer),
@@ -338,15 +442,38 @@ pub(super) struct SampleStream {
 }
 
 impl Codec {
-    /// `path` is LiquidAI's detokenizer where it is a folder, else Mimi's weights. Both are published in f32.
-    fn new(path: &Path, codebooks: usize, device: &Device) -> anyhow::Result<Self> {
-        Ok(match path.is_dir() {
-            true => Self::Detokenizer(Detokenizer::new(path, codebooks, device)?),
-            false => {
-                let vb = weights(path, DType::F32, device)?;
-                Self::Mimi(Box::new(mimi::Decoder::new(codebooks, &vb)?))
+    /// The codec, in f32 as published, and the tensors of an inline one. `vb` is the model's own.
+    fn new(
+        source: &CodecSource,
+        codebooks: usize,
+        vb: &ShardedVarBuilder,
+    ) -> anyhow::Result<(Self, Vec<(String, Tensor)>)> {
+        let device = vb.device();
+        let (codec, inline) = match source {
+            CodecSource::Files(path) if path.is_dir() => {
+                let json = std::fs::read_to_string(path.join(CONFIG))?;
+                let vb = weights(&path.join(WEIGHTS), DType::F32, device)?;
+                let detokenizer = Detokenizer::new(&json, codebooks, &vb)?;
+                (Self::Detokenizer(detokenizer), Vec::new())
             }
-        })
+            CodecSource::Files(path) => {
+                let vb = weights(path, DType::F32, device)?;
+                let mimi = mimi::Decoder::new(codebooks, &vb)?;
+                (Self::Mimi(Box::new(mimi)), Vec::new())
+            }
+            CodecSource::Inline(json) => {
+                let from = vb.pp(AUDIO_DETOKENIZER_KEY).set_dtype(DType::F32);
+                let tensors = detokenizer_tensors(&serde_json::from_str(json)?)
+                    .into_iter()
+                    .map(|name| from.get_unchecked(&name).map(|tensor| (name, tensor)))
+                    .collect::<Result<Vec<_>>>()?;
+                let map = tensors.iter().cloned().collect::<HashMap<_, _>>();
+                let vb = ShardedSafeTensors::wrap(map, DType::F32, device.clone());
+                let detokenizer = Detokenizer::new(json, codebooks, &vb)?;
+                (Self::Detokenizer(detokenizer), tensors)
+            }
+        };
+        Ok((codec, inline))
     }
 
     /// The samples no later frame adds to.
@@ -397,22 +524,38 @@ pub(super) struct AudioOutput {
     depthformer: Depthformer,
     codes: Tensor,
     codec: Codec,
+    /// the codec's tensors where the model's own weights hold them
+    inline_codec: Vec<(String, Tensor)>,
 }
 
 impl AudioOutput {
     pub(super) fn new(
         cfg: &SpeechConfig,
         vb: &ShardedVarBuilder,
-        codec: &Path,
+        codec: &CodecSource,
     ) -> anyhow::Result<Self> {
+        let codes = vb
+            .pp("audio_embedding")
+            .pp("embedding")
+            .get((cfg.codebooks * (CODES + 1), cfg.lfm.hidden_size), "weight")?;
+        let depthformer = Depthformer::new(cfg, vb)?;
+        let (codec, inline_codec) = Codec::new(codec, cfg.codebooks, vb)?;
         Ok(Self {
-            codes: vb
-                .pp("audio_embedding")
-                .pp("embedding")
-                .get((cfg.codebooks * (CODES + 1), cfg.lfm.hidden_size), "weight")?,
-            depthformer: Depthformer::new(cfg, vb)?,
-            codec: Codec::new(codec, cfg.codebooks, vb.device())?,
+            depthformer,
+            codes,
+            codec,
+            inline_codec,
         })
+    }
+
+    /// The weights this was read from, but for a codec in files of its own.
+    pub(super) fn residual_tensors(&self, uvb: &UnVarBuilder) {
+        uvb.pp("audio_embedding")
+            .pp("embedding")
+            .add_tensor("weight", self.codes.clone());
+        self.depthformer.residual_tensors(uvb);
+        uvb.pp(AUDIO_DETOKENIZER_KEY)
+            .extend(self.inline_codec.clone());
     }
 
     /// The frame after LFM2's last hidden state, `(1, 1, width)`; one that ends the audio is `AUDIO_END` throughout.
@@ -490,7 +633,7 @@ impl Lfm2AudioSpeaker {
                 &text.pp("layers"),
                 Some(text.pp("embedding_norm")),
             )?,
-            output: AudioOutput::new(&cfg, &vb, &codec)?,
+            output: AudioOutput::new(&cfg, &vb, &CodecSource::Files(codec))?,
             tokenizer,
             device: device.clone(),
         })

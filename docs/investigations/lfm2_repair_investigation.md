@@ -340,3 +340,42 @@ Question: how close are the real weights now, how fast is a reply, and is LFM2.5
 - LFM2-Audio: speech within 4.6e-6 of the largest sample, replies within 2.0e-4 (16-bit rounding), CPU and CUDA.
 - RTX 3090, F32: 13.5 s of audio in 2.6 s (RTF 0.19). i7-10700K, other builds running: in 57 s (RTF 4).
 - LFM2.5-Audio, whose directory holds Mimi's file too: every code equal, samples within 4.3e-5.
+
+## Run 22 - 2026-12-25 08:08
+
+Question: which files does a spoken reply need, and which of them does a UQFF or a published GGUF hold?
+
+Command: a tiny speaking checkpoint written as a UQFF and read again (`a_uqff_keeps_what_speaks`, `a_uqff_keeps_mimi`), before any
+change; headers of LiquidAI's GGUFs, fetched by range; llama.cpp's converter, `mtmd` and pull request 18641, read.
+
+Finding: a fault for UQFF. Both tests fail: neither the depthformer and the audio tables nor the codec were in the files.
+
+- LFM2.5-Audio-1.5B-GGUF and its Japanese sibling (about half a million downloads a month each) hold everything, in four files for
+  each quantization: the text model, `mmproj-` (the encoder), `vocoder-` (the depthformer, the audio tables and the detokenizer's
+  embedding, under the checkpoint's names but `attention` for `bounded_attention`) and `tokenizer-` (the detokenizer as an `lfm2`
+  GGUF, its output layer as `dense_2`). `depthformer_n_layer` and `depthformer_n_embd` are the only keys of the vocoder's own; how text
+  and audio interleave is in no file, so the published configs' 6 and 12 are used.
+- LFM2-Audio-1.5B-GGUF (about a thousand) has `audiodecoder-` files instead, with Mimi under Transformers' names. That is a second
+  mapping for few users, so it is refused with the files that do speak.
+- llama.cpp's main branch writes text only for `lfm2a`; speech is in the unmerged pull request and in LiquidAI's own runner.
+
+Change: a UQFF keeps the depthformer and the tables among its residual tensors and the codec's files beside them; a GGUF load takes
+the two companions of its quantization, or the only pair there is. Files made before this must be written again to speak.
+
+Not covered: the published GGUFs' values. Only their headers were read; the tests write the same names and shapes from the tiny
+checkpoint, where every reply is the published code's.
+
+## Run 23 - 2026-12-25 08:27
+
+Question: does the published LFM2.5-Audio-1.5B speak from a UQFF we write?
+
+Command: the tiny test's check (`assert_a_uqff_speaks`) pointed at the checkpoint, text model in Q8_0, F32, on the CPU: a spoken question
+answered greedily by the model that writes the file, then by one that reads it.
+
+Finding: yes. Both say "Hi there! What can I help you with today?" with the same 172800 bytes of audio, and the depthformer and the
+tables that are read are bit for bit the checkpoint's.
+
+A first try failed for want of `depth_embeddings.N.to_logits` in the file. Those eight are copies of the embeddings they are tied to.
+`audio_embedding.to_logits` is no copy, and is left out too: the published code never reads it.
+
+Not covered: the text model without quantization, since a UQFF always quantizes it, and the GPU.

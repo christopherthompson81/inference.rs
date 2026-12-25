@@ -1,7 +1,9 @@
 use super::*;
 
 use crate::lfm2_audio::{
-    Lfm2AudioConfig, Lfm2AudioModel, inputs_processor::AUDIO_TOKEN, speech::CODES,
+    Lfm2AudioConfig, Lfm2AudioModel,
+    inputs_processor::AUDIO_TOKEN,
+    speech::{CODES, CodecSource},
 };
 
 const TEXT_LAYER_INDEX_PATTERN: &str = r"^lfm\.layers\.(\d+)\.";
@@ -19,7 +21,7 @@ const DEPTH_LAYER_SQUARES: usize = 11;
 struct SpeechSizes {
     codebooks: Option<usize>,
     depthformer: Option<DepthformerSizes>,
-    audio_detokenizer: Option<std::path::PathBuf>,
+    audio_detokenizer: Option<serde_json::Value>,
 }
 
 #[derive(inference_json::FromJson)]
@@ -32,18 +34,14 @@ fn speech_bytes(config: &str, hidden: usize, dtype: DType) -> Result<usize> {
     let SpeechSizes {
         codebooks: Some(codebooks),
         depthformer: Some(DepthformerSizes { layers, dim }),
-        audio_detokenizer: Some(mut codec),
+        audio_detokenizer: Some(codec),
     } = serde_json::from_str(config)?
     else {
         return Ok(0);
     };
     let codes = codebooks * CODES * (dim + hidden);
     let weights = codes + codebooks * dim * hidden + layers * DEPTH_LAYER_SQUARES * dim * dim;
-    if codec.is_dir() {
-        codec.push("model.safetensors");
-    }
-    let codec = std::fs::metadata(codec)?.len();
-    Ok(weights * dtype.size_in_bytes() + usize::try_from(codec)?)
+    Ok(weights * dtype.size_in_bytes() + CodecSource::new(codec).size_in_bytes(codebooks)?)
 }
 
 pub struct Lfm2AudioPrefixer;

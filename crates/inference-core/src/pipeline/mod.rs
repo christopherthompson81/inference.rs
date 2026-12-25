@@ -1460,6 +1460,11 @@ pub trait Pipeline:
         Ok(())
     }
 
+    /// `MultimodalModel::speech_needs`.
+    fn speech_needs(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The state of a spoken reply (`MultimodalModel::start_audio_reply`); `None` for a model that only writes.
     fn start_audio_reply(
         &self,

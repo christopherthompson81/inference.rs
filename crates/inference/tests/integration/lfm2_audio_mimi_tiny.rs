@@ -14,7 +14,8 @@ use inference_tensor::{DType, safetensors};
 
 use crate::{
     lfm2_audio_reply_tiny::{
-        SAMPLES_PER_FRAME, assert_replies, clip, load, replies, replying_checkpoint, request,
+        SAMPLES_PER_FRAME, assert_a_uqff_speaks, assert_replies, clip, load, replies,
+        replying_checkpoint, request,
     },
     lfm2_audio_tiny::{
         CPU_SPEECH_TOL, CUDA_SPEECH_TOL, DETOKENIZER, FIXTURES, LongRun, SPEECH_VISIBLE,
@@ -116,6 +117,15 @@ async fn mimi_replies_are_what_the_published_code_says() -> anyhow::Result<()> {
         reply.samples = samples;
     }
     assert_replies(checkpoint.path(), &replies).await
+}
+
+#[tokio::test]
+async fn a_uqff_keeps_mimi() -> anyhow::Result<()> {
+    let replies = replies()?;
+    let checkpoint = replying_checkpoint(&replies.rows)?;
+    drop_detokenizer(checkpoint.path())?;
+    mimi()?.write(checkpoint.path())?;
+    assert_a_uqff_speaks(checkpoint.path(), &replies.replies[0], &[MIMI_FILE]).await
 }
 
 #[tokio::test]

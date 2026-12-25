@@ -9,7 +9,7 @@ use crate::gguf::{
     base_model::infer_hf_base_model_id,
     convert_gguf_metadata_to_hf_tokenizer, get_gguf_chat_template_from_metadata,
     kimi_vl_bindings::normalize_moonvit3d_config,
-    minicpm_v_bindings,
+    lfm2_audio_bindings, minicpm_v_bindings,
     multimodal_bindings::build_gemma4_bindings,
     multimodal_vision_registry::{self, resolve_native_multimodal_gguf},
     muse_glimmer_bindings::{TEMPORAL_PATCH_EMBED_SECOND, normalize_muse_glimmer_config},
@@ -70,6 +70,8 @@ const PROJECTOR_TYPE_KEYS: [&str; 3] = [
     "clip.vision.projector_type",
     "clip.audio.projector_type",
 ];
+const VOCODER_FILE_PREFIX: &str = "vocoder-";
+const DETOKENIZER_FILE_PREFIX: &str = "tokenizer-";
 const GGUF_LAYER_PREFIX: &str = "blk.";
 const GGUF_EMBEDDING: &str = "token_embd.weight";
 const GGUF_HEAD: &str = "output.weight";
@@ -272,6 +274,8 @@ impl GGUFSpecificConfig {
 struct NativeMultimodalLoadArgs<'a> {
     paths: &'a dyn ModelPaths,
     mmproj_paths: &'a [PathBuf],
+    /// LFM2.5-Audio's vocoder and detokenizer
+    speech_paths: Option<[PathBuf; 2]>,
     token_source: Option<&'a TokenSource>,
     revision: Option<&'a str>,
     options: LoadOptions<'a>,
@@ -1241,6 +1245,7 @@ impl GGUFLoader {
             return self.load_native_multimodal(NativeMultimodalLoadArgs {
                 paths,
                 mmproj_paths: &[],
+                speech_paths: None,
                 token_source: None,
                 revision: None,
                 options,
@@ -1643,6 +1648,7 @@ impl GGUFLoader {
         let NativeMultimodalLoadArgs {
             paths,
             mmproj_paths,
+            speech_paths,
             token_source,
             revision,
             options,
@@ -1668,6 +1674,12 @@ impl GGUFLoader {
         if !mmproj_paths.is_empty() {
             archive
                 .merge_components(inference_quant::GgufArchive::open_components(mmproj_paths)?)?;
+        }
+        for (path, prefix) in speech_paths.iter().flatten().zip([
+            lfm2_audio_bindings::VOCODER_PREFIX,
+            lfm2_audio_bindings::DETOKENIZER_PREFIX,
+        ]) {
+            archive.merge_prefixed(inference_quant::GgufArchive::open_file(path)?, prefix);
         }
         let archive = Arc::new(archive);
         // MiniCPM-V puts another tower in front of Qwen3.5
@@ -1756,6 +1768,12 @@ impl GGUFLoader {
         let collapsed_temporal =
             !mmproj_paths.is_empty() && !archive.contains_tensor(TEMPORAL_PATCH_EMBED_SECOND);
         let config = prepare_native_multimodal_config(&loader_type, &config, collapsed_temporal)?;
+        let config = match loader_type {
+            MultimodalLoaderType::Lfm2Audio => {
+                lfm2_audio_bindings::with_speech_config(&archive, &config)?
+            }
+            _ => config,
+        };
         let config = stamp_qk_rope_layout(&config, rope_pairing)?;
         #[cfg(feature = "models-gemma")]
         if architecture == "gemma3" {
@@ -1820,6 +1838,7 @@ impl GGUFLoader {
             .transpose()?;
         let mut source_weight_files = paths.get_weight_filenames().to_vec();
         source_weight_files.extend_from_slice(mmproj_paths);
+        source_weight_files.extend(speech_paths.into_iter().flatten());
         let source = PreparedSource {
             processor_config,
             preprocessor_config,
@@ -1860,6 +1879,38 @@ impl GGUFLoader {
             .into_iter()
             .filter(|file| is_task_adapter_file(file))
             .collect())
+    }
+
+    /// The `vocoder-*.gguf` and `tokenizer-*.gguf` an LFM2-Audio repository has beside its projector, of the text
+    /// GGUF's quantization, else the only ones there.
+    fn speech_companions(
+        &self,
+        mmproj_paths: &[PathBuf],
+        token_source: &TokenSource,
+        revision: &str,
+        silent: bool,
+    ) -> Result<Option<[String; 2]>> {
+        let is_lfm2_audio = inference_quant::GgufArchive::open_components(mmproj_paths)?
+            .iter()
+            .any(|projector| {
+                PROJECTOR_TYPE_KEYS.iter().any(|key| {
+                    matches!(
+                        projector.metadata_value(key),
+                        Some(inference_tensor::quantized::gguf_file::Value::String(value))
+                            if value == lfm2_audio_bindings::PROJECTOR
+                    )
+                })
+            });
+        let Some(weights) = self.quantized_filenames.first().filter(|_| is_lfm2_audio) else {
+            return Ok(None);
+        };
+        let api = build_api(token_source, !silent)?.repo(Repo::with_revision(
+            self.quantized_model_id.clone(),
+            RepoType::Model,
+            revision.to_string(),
+        ));
+        let files = list_repo_files(&api, Path::new(&self.quantized_model_id), true, revision)?;
+        Ok(speech_companion_files(weights, &files))
     }
 
     fn infer_multimodal_asset_paths(
@@ -2110,6 +2161,15 @@ impl Loader for GGUFLoader {
             None => None,
         };
         if let Some(mmproj_paths) = mmproj_paths {
+            let speech_files = self
+                .speech_companions(&mmproj_paths, &token_source, &revision, silent)?
+                .map(Vec::from);
+            let speech_paths = speech_files.as_ref().map(|files| -> Result<[PathBuf; 2]> {
+                let paths = super::paths::get_paths_gguf(request(files), None)?;
+                let paths = paths.get_weight_filenames().to_vec();
+                Ok(paths.try_into().expect("a path for each file"))
+            });
+            let speech_paths = speech_paths.transpose()?;
             let inferred_paths =
                 self.infer_multimodal_asset_paths(&paths, &mmproj_paths, &token_source, silent)?;
             let paths = inferred_paths
@@ -2119,6 +2179,7 @@ impl Loader for GGUFLoader {
             return self.load_native_multimodal(NativeMultimodalLoadArgs {
                 paths,
                 mmproj_paths: &mmproj_paths,
+                speech_paths,
                 token_source: Some(&token_source),
                 revision: Some(&revision),
                 options,
@@ -2147,6 +2208,30 @@ impl Loader for GGUFLoader {
     fn get_kind(&self) -> ModelKind {
         self.kind.clone()
     }
+}
+
+/// Among a repository's `files`, the vocoder and tokenizer that go with the text GGUF `weights`.
+fn speech_companion_files(weights: &str, files: &[String]) -> Option<[String; 2]> {
+    let (folder, name) = match weights.rsplit_once('/') {
+        Some((folder, name)) => (format!("{folder}/"), name),
+        None => (String::new(), weights),
+    };
+    let companion = |prefix: &str| {
+        let start = format!("{folder}{prefix}");
+        let same = format!("{start}{name}");
+        let mut all = files
+            .iter()
+            .filter(|file| file.starts_with(&start) && file.ends_with(GGUF_EXTENSION));
+        match (all.next(), all.next()) {
+            _ if files.contains(&same) => Some(same),
+            (Some(only), None) => Some(only.clone()),
+            _ => None,
+        }
+    };
+    Some([
+        companion(VOCODER_FILE_PREFIX)?,
+        companion(DETOKENIZER_FILE_PREFIX)?,
+    ])
 }
 
 // a text GGUF beside a projector whose metadata spells out the whole config needs no base repository
@@ -2255,6 +2340,33 @@ mod tests {
             eos: Some(marker.to_string()),
             unk: None,
         }
+    }
+
+    #[test]
+    fn a_spoken_reply_takes_the_files_of_the_text_quantization() {
+        let files = [
+            "LFM2.5-Audio-1.5B-Q4_0.gguf",
+            "LFM2.5-Audio-1.5B-Q8_0.gguf",
+            "mmproj-LFM2.5-Audio-1.5B-Q4_0.gguf",
+            "tokenizer-LFM2.5-Audio-1.5B-Q4_0.gguf",
+            "tokenizer-LFM2.5-Audio-1.5B-Q8_0.gguf",
+            "vocoder-LFM2.5-Audio-1.5B-Q4_0.gguf",
+            "vocoder-LFM2.5-Audio-1.5B-Q8_0.gguf",
+        ]
+        .map(String::from);
+        let found = |weights: &str, files: &[String]| super::speech_companion_files(weights, files);
+        assert_eq!(
+            found(&files[1], &files),
+            Some([files[6].clone(), files[4].clone()])
+        );
+        // no file of this quantization, and two to choose from
+        assert_eq!(found("LFM2.5-Audio-1.5B-Q6_K.gguf", &files), None);
+        let one = [&files[3], &files[5]].map(|file| format!("gguf/{file}"));
+        assert_eq!(
+            found("gguf/LFM2.5-Audio-1.5B-Q6_K.gguf", &one),
+            Some([one[1].clone(), one[0].clone()])
+        );
+        assert_eq!(found("LFM2.5-Audio-1.5B-Q4_0.gguf", &one), None);
     }
 
     #[test]
