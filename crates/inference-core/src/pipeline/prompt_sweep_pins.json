@@ -391,6 +391,34 @@
     "tools offered": "15967097923208902071",
     "user": "7155715524425131282"
   },
+  "crates/inference-protocol/testdata/reply_goldens/command_3.jinja": {
+    "awkward characters": "9173227464813607674",
+    "awkward spaces": "15831270008655943020",
+    "awkward tools": "14267669093265502292",
+    "empty": "12877747818023691729",
+    "history": "16748736762128494306",
+    "history no thinking": "16748736762128494306",
+    "history thinking": "16748736762128494306",
+    "parts": "6526341750462673152",
+    "system": "13104246010213243307",
+    "tools": "218326780192681805",
+    "tools offered": "8379232837113183163",
+    "user": "11647102357699284930"
+  },
+  "crates/inference-protocol/testdata/reply_goldens/command_4.jinja": {
+    "awkward characters": "5500435983474092696",
+    "awkward spaces": "10135280613562227704",
+    "awkward tools": "9977216795983254561",
+    "empty": "12005983944172229865",
+    "history": "11470535240182575162",
+    "history no thinking": "4765261648123770422",
+    "history thinking": "11470535240182575162",
+    "parts": "14480723749700128532",
+    "system": "2094939436677599010",
+    "tools": "1273508308969676840",
+    "tools offered": "15523649112902667958",
+    "user": "17153556202527231090"
+  },
   "crates/inference-protocol/testdata/reply_goldens/deepseek_v41.jinja": {
     "awkward characters": "8230050101291701808",
     "awkward spaces": "3338632430042057842",

@@ -480,7 +480,18 @@ struct Reasoner {
     reply: &'static str,
 }
 
-const REASONERS: [Reasoner; 10] = [
+const COHERE_MARKERS: &[&str] = &[
+    "<|START_THINKING|>",
+    "<|END_THINKING|>",
+    "<|START_RESPONSE|>",
+    "<|END_RESPONSE|>",
+    "<|START_TEXT|>",
+    "<|END_TEXT|>",
+    "<|START_ACTION|>",
+    "<|END_ACTION|>",
+];
+
+const REASONERS: [Reasoner; 12] = [
     Reasoner {
         name: "opens its reasoning, special tags",
         markers: &["<think>", "</think>"],
@@ -560,6 +571,22 @@ const REASONERS: [Reasoner; 10] = [
         format: "<atem:function_calls><atem:invoke",
         opened: "<|start|>assistant",
         reply: " to=self<|message|>Hm.<|eom|><|start|>assistant to=user<|message|>no",
+    },
+    Reasoner {
+        name: "Command A Reasoning",
+        markers: COHERE_MARKERS,
+        plain: true,
+        format: "<|START_THINKING|><|START_RESPONSE|><|START_ACTION|>",
+        opened: "<|CHATBOT_TOKEN|>",
+        reply: "<|START_THINKING|>Hm.<|END_THINKING|><|START_RESPONSE|>no",
+    },
+    Reasoner {
+        name: "Command A+",
+        markers: COHERE_MARKERS,
+        plain: true,
+        format: "<|START_THINKING|><|START_TEXT|><|START_ACTION|>",
+        opened: "<|CHATBOT_TOKEN|><|START_THINKING|>",
+        reply: "Hm.<|END_THINKING|><|START_TEXT|>no",
     },
 ];
 
@@ -674,6 +701,106 @@ async fn a_schema_holds_at_once_without_reasoning() -> anyhow::Result<()> {
     let options = json!({ "response_format": answer_schema() });
     let parts = recited(&model, "</mm:think>\"no", options).await?;
     anyhow::ensure!(parts == expected, "M3: {parts:?}");
+    Ok(())
+}
+
+fn cohere_reasoners() -> impl Iterator<Item = &'static Reasoner> {
+    let is_cohere = |reasoner: &&Reasoner| reasoner.name.starts_with("Command A");
+    REASONERS.iter().filter(is_cohere)
+}
+
+// Cohere's prompts close an empty block when thinking is off, and the model still opens its answer
+#[tokio::test]
+async fn a_schema_holds_in_a_cohere_answer_without_reasoning() -> anyhow::Result<()> {
+    let expected = (String::new(), ANSWER.to_string());
+    for reasoner in cohere_reasoners() {
+        let (_, answer) = reasoner
+            .reply
+            .split_once("<|END_THINKING|>")
+            .expect("an answer");
+        let block = "<|START_THINKING|><|END_THINKING|>";
+        let (_dir, model) = reasoner.load(block).await?;
+        for (reply, thinking) in [
+            (answer, json!(null)),
+            (answer, json!(false)),
+            ("\"no", json!(null)),
+            ("<|START_THINKING|>Hm.", json!(null)),
+        ] {
+            let options =
+                json!({ "response_format": answer_schema(), "enable_thinking": thinking });
+            let parts = recited(&model, reply, options).await?;
+            anyhow::ensure!(
+                parts == expected,
+                "{}, {thinking}, {reply}: {parts:?}",
+                reasoner.name
+            );
+        }
+    }
+    Ok(())
+}
+
+// the schema takes over where the reasoning ends, whether or not the model opens its answer there, and lets it do so
+#[tokio::test]
+async fn a_schema_holds_from_the_end_of_cohere_reasoning() -> anyhow::Result<()> {
+    for reasoner in cohere_reasoners() {
+        let (_dir, model) = reasoner.load("").await?;
+        let (reasoning, _) = reasoner.reply.rsplit_once("<|").expect("an answer");
+        let mut lengths = Vec::new();
+        for reply in [reasoner.reply, &format!("{reasoning}\"no")] {
+            recite(&model, reply).await?;
+            let request = json!({
+                "model": "default",
+                "messages": [{ "role": "user", "content": "Go." }],
+                "max_tokens": 2 * MOST_REASONING,
+                "temperature": 0.0,
+                "logits_processors": ["script"],
+                "response_format": answer_schema(),
+            });
+            let response = model
+                .chat_json(request.to_string().as_bytes(), MediaAttachments::default())
+                .await?;
+            model.unregister_logits_processor("script")?;
+            let response: Value = serde_json::from_str(&response)?;
+            let message = &response["choices"][0]["message"];
+            anyhow::ensure!(
+                message["reasoning_content"] == "Hm." && message["content"] == ANSWER,
+                "{}, {reply}: {response}",
+                reasoner.name
+            );
+            lengths.push(response["usage"]["completion_tokens"].as_u64());
+        }
+        let opened = lengths[1].map(|length| length + 1);
+        anyhow::ensure!(lengths[0] == opened, "no opened answer: {lengths:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_thinking_budget_ends_cohere_reasoning() -> anyhow::Result<()> {
+    for reasoner in cohere_reasoners() {
+        let (_dir, model) = reasoner.load("").await?;
+        let (header, _) = reasoner.reply.split_once("Hm.").expect("reasoning");
+        let endless = format!("{header}m");
+        for (budget, is_ended) in [(json!(null), false), (json!(THINK_BUDGET), true)] {
+            let options = json!({ "thinking_budget": budget });
+            let (reasoning, content) = recited(&model, &endless, options).await?;
+            let is_fit = reasoning.starts_with("mm")
+                && (reasoning.len() < MOST_REASONING) == is_ended
+                && content.starts_with("mm") == is_ended;
+            anyhow::ensure!(is_fit, "{}: `{reasoning}`, then `{content}`", reasoner.name);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cohere_models_force_their_own_calls() -> anyhow::Result<()> {
+    for reasoner in cohere_reasoners() {
+        let dir = crate::minimax_m2_tiny::build_tiny_minimax_m2(0)?;
+        let format = reasoner.format;
+        let model = load_in_format(dir.path(), COHERE_MARKERS, format, reasoner.opened).await?;
+        assert_forces_calls(&model, COHERE_MARKERS).await?;
+    }
     Ok(())
 }
 

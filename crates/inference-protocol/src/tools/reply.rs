@@ -48,6 +48,8 @@ pub(crate) struct ReplyFormat {
     /// Whether newlines around the reasoning belong to its tags.
     pub framed_reasoning: bool,
     pub reasoning_tags: Option<(&'static str, &'static str)>,
+    /// What the model opens its answer with, where a response grammar takes over ahead of it: from the reasoning's end.
+    pub answer_open: Option<&'static str>,
     /// Ends the open section as the model does when it goes on to call a tool.
     pub leave: fn(Section) -> &'static str,
     /// Reads the calls that `text`, inside a calls section, starts with, and how much of it they took.
@@ -194,7 +196,10 @@ impl<'a> Cursor<'a> {
                 self.at += end;
                 Ok(rest[..end].trim_start())
             }
-            Some(Err(error)) if !error.is_eof() => Err(Unread::Malformed),
+            // serde_json calls a number without its digits malformed, not cut off
+            Some(Err(error)) if !error.is_eof() && !rest.ends_with(['-', '+', '.', 'e', 'E']) => {
+                Err(Unread::Malformed)
+            }
             _ => Err(Unread::Incomplete),
         }
     }
@@ -593,7 +598,11 @@ impl ToolCallStrategy for ReplyToolCallStrategy {
     }
 
     fn is_answering(&self) -> bool {
-        self.reader.section == Section::Content
+        match self.reader.section {
+            Section::Content => true,
+            Section::Start => self.reader.format.answer_open.is_some(),
+            _ => false,
+        }
     }
 
     fn finalize(&mut self) {

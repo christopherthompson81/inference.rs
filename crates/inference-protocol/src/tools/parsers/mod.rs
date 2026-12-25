@@ -4,6 +4,7 @@
 //! registered in `PARSERS` and tried in order; the first match wins.
 
 pub(crate) mod atem;
+mod cohere;
 mod deepseek;
 mod dsml;
 mod gemma4;
@@ -56,6 +57,11 @@ const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     minimax::M2_CALLS_CLOSE,
     minimax::M3_NAMESPACE,
     minimax::M3_THINK_CLOSE,
+    cohere::THINK_CLOSE,
+    cohere::TEXT_CLOSE,
+    cohere::RESPONSE_CLOSE,
+    cohere::ACTION_OPEN,
+    cohere::ACTION_CLOSE,
 ];
 
 /// Identifies the detected tool call format so that the correct grammar
@@ -104,6 +110,11 @@ pub enum ToolCallFormat {
     MiniMaxM2,
     /// `]<]minimax[>[<tool_call>` around invocations whose arguments are nested tags
     MiniMaxM3,
+    /// `<|START_ACTION|>[{"tool_call_id":"0","tool_name":"...","parameters":{...}}]<|END_ACTION|>`, answers in
+    /// `<|START_RESPONSE|>`
+    Command3,
+    /// Command3's calls, answers in `<|START_TEXT|>`
+    Command4,
 }
 
 impl ToolCallFormat {
@@ -118,6 +129,11 @@ impl ToolCallFormat {
         super::reply::ReplyReader::new(format, &[])
             .leaves_opening_to_model(prompt)
             .then_some(format.reasoning_tags)?
+    }
+
+    /// The marker the model opens its answer with, where a response grammar takes over ahead of it.
+    pub fn answer_open(self) -> Option<&'static str> {
+        reply_format(self)?.answer_open
     }
 }
 
@@ -250,14 +266,18 @@ const ANSWER_GRAMMAR: &str = "answer_after_reasoning";
 /// Lets a reply under `grammar` open with a reasoning block of its own, which `grammar` does not shape.
 pub fn allow_reasoning_first(grammar: &mut TopLevelGrammar, open: &str, close: &str) {
     let mut reply = ReplyGrammar::default();
-    let block = format!("{} {}", lark_string(open), reply.until(close));
+    let block = format!("({} {})?", lark_string(open), reply.until(close));
     lead_with(grammar, reply, &block);
 }
 
-/// Lets a reply under `grammar` start with one of `tokens`, which `grammar` does not shape.
-pub fn allow_token_first(grammar: &mut TopLevelGrammar, tokens: &[u32]) {
-    let tokens: Vec<_> = tokens.iter().map(|token| format!("<[{token}]>")).collect();
-    lead_with(grammar, ReplyGrammar::default(), &tokens.join(" | "));
+/// Lets a reply under `grammar` start with one token of each of `groups` in turn, which `grammar` does not shape.
+pub fn allow_tokens_first(grammar: &mut TopLevelGrammar, groups: &[&[u32]]) {
+    let one_of = |tokens: &&[u32]| {
+        let tokens: Vec<_> = tokens.iter().map(|token| format!("<[{token}]>")).collect();
+        format!("({})?", tokens.join(" | "))
+    };
+    let lead = groups.iter().map(one_of).collect::<Vec<_>>().join(" ");
+    lead_with(grammar, ReplyGrammar::default(), &lead);
 }
 
 fn lead_with(grammar: &mut TopLevelGrammar, reply: ReplyGrammar, lead: &str) {
@@ -265,7 +285,7 @@ fn lead_with(grammar: &mut TopLevelGrammar, reply: ReplyGrammar, lead: &str) {
         return;
     };
     let name = answer.name.get_or_insert_with(|| ANSWER_GRAMMAR.into());
-    let mut reply = reply.build(&format!("({lead})? @{name}"));
+    let mut reply = reply.build(&format!("{lead} @{name}"));
     // names are unique, and the answer's own rules may refer to its name
     reply.grammars[0].name = None;
     grammar.grammars.splice(0..0, reply.grammars);
@@ -312,6 +332,8 @@ pub(crate) fn reply_format(format: ToolCallFormat) -> Option<&'static ReplyForma
         ToolCallFormat::MiniMaxM1 => Some(&minimax::MINIMAX_M1),
         ToolCallFormat::MiniMaxM2 => Some(&minimax::MINIMAX_M2),
         ToolCallFormat::MiniMaxM3 => Some(&minimax::MINIMAX_M3),
+        ToolCallFormat::Command3 => Some(&cohere::COMMAND_3),
+        ToolCallFormat::Command4 => Some(&cohere::COMMAND_4),
         _ => None,
     }
 }

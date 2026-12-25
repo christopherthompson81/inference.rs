@@ -63,6 +63,7 @@ pub(crate) const MINIMAX_TEXT_01: ReplyFormat = ReplyFormat {
     calls_gap: 0,
     framed_reasoning: false,
     reasoning_tags: None,
+    answer_open: None,
     leave: |_| "",
     read_calls: read_typescript,
     call_rule: typescript_rule,
@@ -92,6 +93,7 @@ pub(crate) const MINIMAX_M1: ReplyFormat = ReplyFormat {
     calls_gap: 1,
     framed_reasoning: true,
     reasoning_tags: Some(THINK_TAGS),
+    answer_open: None,
     leave: |section| match section {
         Section::Reasoning => "\n</think>\n",
         Section::Content => "\n",
@@ -124,6 +126,7 @@ pub(crate) const MINIMAX_M2: ReplyFormat = ReplyFormat {
     calls_gap: 1,
     framed_reasoning: true,
     reasoning_tags: Some(THINK_TAGS),
+    answer_open: None,
     leave: |section| match section {
         Section::Reasoning => "\n</think>\n\n\n",
         Section::Start | Section::Content => "\n",
@@ -164,6 +167,7 @@ pub(crate) const MINIMAX_M3: ReplyFormat = ReplyFormat {
     calls_gap: 0,
     framed_reasoning: false,
     reasoning_tags: Some((M3_THINK, M3_THINK_CLOSE)),
+    answer_open: None,
     // a reply without reasoning starts with the closing tag
     leave: |section| match section {
         Section::Reasoning | Section::Start => M3_THINK_CLOSE,
@@ -437,7 +441,7 @@ fn object_json<'a>(
     arguments.into_json()
 }
 
-fn arguments_schema(tool: &Tool) -> Value {
+pub(super) fn arguments_schema(tool: &Tool) -> Value {
     let schema = tool.function.strict_parameters_schema();
     schema.unwrap_or_else(|| json!({ "type": "object" }))
 }

@@ -1,0 +1,38 @@
+{#- The turns of Command A Reasoning's format, written here: its published template has a non-commercial license -#}
+{%- macro turn(role) -%}<|START_OF_TURN_TOKEN|><|{{ role }}_TOKEN|>{%- endmacro -%}
+{%- if tools -%}
+{{- turn('SYSTEM') ~ '# Available Tools\n```json\n[' -}}
+{%- for tool in tools -%}
+{{- '\n    ' ~ tool.function | tojson ~ ('' if loop.last else ',') -}}
+{%- endfor -%}
+{{- '\n]\n```<|END_OF_TURN_TOKEN|>' -}}
+{%- endif -%}
+{%- for message in messages -%}
+{%- if message.role == 'assistant' -%}
+{{- turn('CHATBOT') -}}
+{%- if message.reasoning_content -%}
+{{- '<|START_THINKING|>' ~ message.reasoning_content ~ '<|END_THINKING|>' -}}
+{%- endif -%}
+{%- if message.tool_calls -%}
+{{- '<|START_ACTION|>[' -}}
+{%- for call in message.tool_calls -%}
+{{- '\n    {"tool_call_id": "' ~ loop.index0 ~ '", "tool_name": "' ~ call.function.name ~ '", "parameters": ' -}}
+{{- call.function.arguments | tojson ~ ('}' if loop.last else '},') -}}
+{%- endfor -%}
+{{- '\n]<|END_ACTION|>' -}}
+{%- else -%}
+{{- '<|START_RESPONSE|>' ~ message.content ~ '<|END_RESPONSE|>' -}}
+{%- endif -%}
+{%- elif message.role == 'tool' -%}
+{{- turn('SYSTEM') ~ '<|START_TOOL_RESULT|>' ~ message.content ~ '<|END_TOOL_RESULT|>' -}}
+{%- else -%}
+{{- turn('USER' if message.role == 'user' else 'SYSTEM') ~ message.content -}}
+{%- endif -%}
+{{- '<|END_OF_TURN_TOKEN|>' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- turn('CHATBOT') -}}
+{%- if reasoning is defined and not reasoning -%}
+{{- '<|START_THINKING|><|END_THINKING|>' -}}
+{%- endif -%}
+{%- endif -%}
