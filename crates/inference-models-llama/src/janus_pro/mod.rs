@@ -1,6 +1,7 @@
 //! Janus Pro's understanding side (`JanusForConditionalGeneration`): a SigLIP tower and an MLP aligner in front of
 //! Llama. The VQ model and the generation heads are left in the checkpoint.
 
+use inference_nn::loaders::refuse_original_janus;
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::{
     Device, Result, Tensor,
@@ -101,6 +102,11 @@ pub struct JanusProConfig {
 }
 
 impl JanusProConfig {
+    pub fn from_json(json: &str) -> serde_json::Result<Self> {
+        refuse_original_janus(json).map_err(serde::de::Error::custom)?;
+        serde_json::from_str(json)
+    }
+
     pub fn decoder_spec(&self) -> DecoderSpec {
         self.text_config.decoder_spec()
     }

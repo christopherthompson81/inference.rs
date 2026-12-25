@@ -6,6 +6,7 @@ pub struct AutoMultimodalLoader;
 impl AutoMultimodalLoader {
     pub(crate) fn loader_type(config: &str) -> Result<MultimodalLoaderType> {
         let auto_cfg: AutoMultimodalLoaderConfig = serde_json::from_str(config)?;
+        inference_nn::loaders::refuse_original_janus(config)?;
 
         // Voxtral: params.json has `multimodal` but no `architectures`
         if auto_cfg.multimodal.is_some() && auto_cfg.architectures.is_empty() {
