@@ -1029,9 +1029,9 @@ pub trait MetadataMixin {
     fn generation_defaults(&self) -> Option<crate::ModelGenerationDefaults> {
         None
     }
-    /// See [`crate::model::BlockDiffusionMixin::denoises_by_schedule`].
-    fn denoises_by_schedule(&self) -> bool {
-        false
+    /// See [`crate::model::BlockDiffusionMixin::denoiser_sampling`].
+    fn denoiser_sampling(&self) -> Option<crate::model::DenoiserSampling> {
+        None
     }
     fn device_mapper(&self) -> Option<&dyn DeviceMapper>;
     fn execution_devices(&self) -> Vec<Device> {

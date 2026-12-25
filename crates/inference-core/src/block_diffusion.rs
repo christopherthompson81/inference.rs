@@ -4,8 +4,11 @@
 pub use crate::model::BlockDenoisingProgressEmitter;
 use {
     crate::{
-        NormalRequest, Response, model::BlockDenoisingProgressSink, request::Constraint,
-        response::BlockDenoisingProgress, sequence::Sequence,
+        NormalRequest, Response,
+        model::{BlockDenoisingProgressSink, DenoiserSampling},
+        request::Constraint,
+        response::BlockDenoisingProgress,
+        sequence::Sequence,
     },
     std::sync::Arc,
     tokenizers::Tokenizer,
@@ -84,16 +87,26 @@ pub(crate) fn block_denoising_progress_emitters<S: std::ops::Deref<Target = Sequ
     (!emitters.is_empty()).then_some(emitters)
 }
 
-/// What `request` asks of the choice of tokens, which a model that denoises by its checkpoint's schedule does not apply.
-pub(crate) fn options_left_to_schedule(request: &NormalRequest) -> Vec<&'static str> {
+/// What `request` asks of the choice of tokens beyond what a denoising model has `applied`.
+pub(crate) fn options_not_denoised_with(
+    applied: DenoiserSampling,
+    request: &NormalRequest,
+) -> Vec<&'static str> {
     let params = &request.sampling_params;
+    let by_schedule = applied == DenoiserSampling::Schedule;
     let penalizes = |penalty: Option<f32>, none: f32| penalty.is_some_and(|value| value != none);
     [
-        (params.temperature.is_some(), "temperature"),
-        (params.top_k.is_some(), "top_k"),
-        (params.top_p.is_some_and(|p| p < 1.0), "top_p"),
-        (params.min_p.is_some_and(|p| p > 0.0), "min_p"),
-        (request.seed.is_some(), "seed"),
+        (by_schedule && params.temperature.is_some(), "temperature"),
+        (by_schedule && params.top_k.is_some(), "top_k"),
+        (
+            by_schedule && params.top_p.is_some_and(|p| p < 1.0),
+            "top_p",
+        ),
+        (
+            by_schedule && params.min_p.is_some_and(|p| p > 0.0),
+            "min_p",
+        ),
+        (by_schedule && request.seed.is_some(), "seed"),
         (
             penalizes(params.frequency_penalty, 0.0),
             "frequency_penalty",
@@ -135,7 +148,8 @@ pub(crate) fn options_left_to_schedule(request: &NormalRequest) -> Vec<&'static 
 
 #[cfg(test)]
 mod tests {
-    use super::options_left_to_schedule;
+    use super::options_not_denoised_with;
+    use crate::model::DenoiserSampling::{EachToken, Schedule};
     use crate::{NormalRequest, RequestMessage, SamplingParams, request::Constraint};
 
     fn request(sampling: SamplingParams) -> NormalRequest {
@@ -155,7 +169,10 @@ mod tests {
             max_len: Some(8),
             ..SamplingParams::neutral()
         };
-        assert!(options_left_to_schedule(&request(neutral)).is_empty());
+        let neutral = request(neutral);
+        for applied in [Schedule, EachToken] {
+            assert!(options_not_denoised_with(applied, &neutral).is_empty());
+        }
 
         let mut asked = request(SamplingParams {
             temperature: Some(0.0),
@@ -166,7 +183,7 @@ mod tests {
         asked.seed = Some(7);
         asked.constraint = Constraint::Regex("a+".to_string());
         assert_eq!(
-            options_left_to_schedule(&asked),
+            options_not_denoised_with(Schedule, &asked),
             [
                 "temperature",
                 "top_p",
@@ -174,6 +191,10 @@ mod tests {
                 "presence_penalty",
                 "a grammar or response format"
             ]
+        );
+        assert_eq!(
+            options_not_denoised_with(EachToken, &asked),
+            ["presence_penalty", "a grammar or response format"]
         );
     }
 }

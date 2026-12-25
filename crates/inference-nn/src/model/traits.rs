@@ -185,6 +185,10 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn is_block_diffusion(&self) -> bool {
         false
     }
+    /// See [`BlockDiffusionMixin::denoiser_sampling`].
+    fn denoiser_sampling(&self) -> Option<DenoiserSampling> {
+        None
+    }
     /// Hand the model the checkpoint's raw `generation_config.json` (the source of truth
     /// for denoising parameters). No-op for other models.
     fn configure_block_diffusion(&self, _generation_config_json: &str) {}
@@ -487,6 +491,15 @@ pub enum RopePairing {
 /// Fills a row of a block-diffusion model's tokens past the end of its block.
 pub const BLOCK_PADDING: u32 = u32::MAX;
 
+/// The sampling options of a request that a denoising model applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenoiserSampling {
+    /// None of them: the checkpoint's schedule alone decides how tokens are drawn
+    Schedule,
+    /// Those that draw one token by itself: temperature, top-k, top-p, min-p and the seed
+    EachToken,
+}
+
 /// Mixin for block-diffusion models. Defaults describe an ordinary autoregressive model;
 /// diffusion models override all three.
 pub trait BlockDiffusionMixin {
@@ -496,9 +509,9 @@ pub trait BlockDiffusionMixin {
         false
     }
 
-    /// Whether the checkpoint's schedule alone decides how tokens are drawn, so a request's sampling options do nothing.
-    fn denoises_by_schedule(&self) -> bool {
-        false
+    /// Which of a request's sampling options the denoising applies; `None` for a model that samples token by token.
+    fn denoiser_sampling(&self) -> Option<DenoiserSampling> {
+        None
     }
 
     /// Hand the model the checkpoint's raw `generation_config.json` (the source of truth

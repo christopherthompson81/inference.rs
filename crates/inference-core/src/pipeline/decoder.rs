@@ -653,10 +653,11 @@ impl MetadataMixin for DecoderPipeline {
     fn generation_defaults(&self) -> Option<crate::ModelGenerationDefaults> {
         self.core.generation_defaults.clone()
     }
-    fn denoises_by_schedule(&self) -> bool {
-        self.model
-            .multimodal()
-            .is_some_and(|model| model.denoises_by_schedule())
+    fn denoiser_sampling(&self) -> Option<crate::model::DenoiserSampling> {
+        match &self.model {
+            DecoderModel::Text(model) => model.denoiser_sampling(),
+            DecoderModel::Multimodal(model) => model.denoiser_sampling(),
+        }
     }
     fn device_mapper(&self) -> Option<&dyn DeviceMapper> {
         Some(&*self.core.mapper)

@@ -284,12 +284,12 @@ impl InferenceRs {
             .last_used
             .store(residency::now_ms(), std::sync::atomic::Ordering::Relaxed);
         if let Request::Normal(request) = &*request
-            && engine.config.denoises_by_schedule
+            && let Some(applied) = engine.config.denoiser_sampling
         {
-            let options = crate::block_diffusion::options_left_to_schedule(request);
+            let options = crate::block_diffusion::options_not_denoised_with(applied, request);
             if !options.is_empty() {
                 inference_quant::log::once_log_warn(format!(
-                    "`{model_id}` denoises by its checkpoint's schedule; ignoring a request's {}",
+                    "`{model_id}` generates by denoising, which does not apply a request's {}; ignoring them",
                     options.join(", ")
                 ));
             }
@@ -370,7 +370,7 @@ impl InferenceRs {
             ),
         };
         let generation_defaults = pipeline_guard.generation_defaults();
-        let denoises_by_schedule = pipeline_guard.denoises_by_schedule();
+        let denoiser_sampling = pipeline_guard.denoiser_sampling();
         let encoder_cache_counters = pipeline_guard.encoder_cache_counters();
         let adapter_runtime = pipeline_guard.adapter_runtime();
         drop(pipeline_guard);
@@ -397,7 +397,7 @@ impl InferenceRs {
             modalities,
             max_seq_len,
             generation_defaults,
-            denoises_by_schedule,
+            denoiser_sampling,
             label_decision,
             token_vector_width,
             audio_transcriber,
