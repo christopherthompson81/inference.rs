@@ -1,5 +1,6 @@
 //! Qwen2's byte-level BPE from `vocab.json` and `merges.txt`, as Qwen3-TTS ships it (no `tokenizer.json`).
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::path::Path;
 
 use tokenizers::normalizers::unicode::NFC;
@@ -17,7 +18,7 @@ const QWEN2_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}
 pub fn load(dir: &Path) -> anyhow::Result<Tokenizer> {
     let json = dir.join("tokenizer.json");
     if json.exists() {
-        return Tokenizer::from_file(&json).map_err(anyhow::Error::msg);
+        return tokenizer_from_file(&json);
     }
     bpe(BpeFiles::read(dir)?)
 }

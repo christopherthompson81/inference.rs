@@ -92,7 +92,7 @@ fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
     near_one_std(rng, shape, 0.1)
 }
 
-fn build_tiny_dsv4_vl(
+pub(crate) fn build_tiny_dsv4_vl(
     seed: u64,
     bias_vl_shift: f32,
 ) -> anyhow::Result<(

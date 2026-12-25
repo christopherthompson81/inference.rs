@@ -26,6 +26,7 @@ use tokenizers::Tokenizer;
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     image_processor::{ImagePreProcessor, PreprocessedImages},
+    image_prompt::unusable_image,
     media::build_mm_features_from_ranges,
     preprocessor_config::PreProcessorConfig,
     processor::{
@@ -51,6 +52,9 @@ const COMPATIBLE_AUDIO_SPECIAL_TOKEN_PATTERN: &str = r"<\|audio_\d+\|>";
 const IMAGE_SPECIAL_TOKEN: &str = "<|endoftext10|>";
 const AUDIO_SPECIAL_TOKEN: &str = "<|endoftext11|>";
 pub const DYHD_BASE_RESOLUTION: usize = 448;
+const DYHD_MIN_TILES: usize = 1;
+const MIN_RESIZED_SIDE: usize = 10;
+const MODEL: &str = "Phi-4-Multimodal";
 
 const AUDIO_FEATURE_SIZE: usize = 80; // mel bins
 const AUDIO_MEL_SAMPLE_RATE: usize = 16000;
@@ -519,6 +523,9 @@ impl Phi4MMInputsProcessor {
                 continue;
             }
 
+            if !images.is_empty() {
+                Self::check_sizes(&images, config.dynamic_hd.unwrap())?;
+            }
             let raw_image_hashes = suffix_hashes(
                 seq.multimodal().image_hashes().unwrap_or_default(),
                 images.len(),
@@ -1243,6 +1250,13 @@ fn phi4_audio_hash(raw_hash: u64, audio: &AudioInput) -> u64 {
     hasher.finish()
 }
 
+// (width, height) of the whole grid of tiles and of the image in it
+struct DynamicLayout {
+    target_aspect_ratio: (f64, f64),
+    target: (usize, usize),
+    resized: (usize, usize),
+}
+
 fn local_uncached_item_start(
     seq: &dyn MediaSequence,
     kind: MultimodalKind,
@@ -1355,17 +1369,13 @@ impl Phi4MMInputsProcessor {
         best_ratio
     }
 
-    fn dynamic_preprocess(
-        &self,
-        mut image: DynamicImage,
+    // the published processor raises where this is `None`: an image too thin to resize
+    fn dynamic_layout(
+        (orig_w, orig_h): (u32, u32),
         min_num: usize,
         max_num: usize,
         image_size: usize,
-        mask_size: usize,
-        device: &Device,
-    ) -> Result<(DynamicImage, Tensor)> {
-        let (orig_w, orig_h) = image.dimensions();
-
+    ) -> Option<DynamicLayout> {
         let w_crop_num = (orig_w as f64 / image_size as f64).ceil();
         let h_crop_num = (orig_h as f64 / image_size as f64).ceil();
         let (target_aspect_ratio, target_width, target_height) =
@@ -1399,26 +1409,49 @@ impl Phi4MMInputsProcessor {
 
         let ratio_width = target_width as f64 / orig_w as f64;
         let ratio_height = target_height as f64 / orig_h as f64;
-        let (new_size, padding_width, padding_height) = if ratio_width < ratio_height {
-            (
-                (target_width, (orig_h as f64 * ratio_width) as usize),
-                0_usize,
-                target_height - (orig_h as f64 * ratio_width) as usize,
-            )
+        let new_size = if ratio_width < ratio_height {
+            (target_width, (orig_h as f64 * ratio_width) as usize)
         } else {
-            (
-                ((orig_w as f64 * ratio_height) as usize, target_height),
-                target_width - (orig_w as f64 * ratio_height) as usize,
-                0_usize,
-            )
+            ((orig_w as f64 * ratio_height) as usize, target_height)
         };
 
-        // Guard against extreme aspect ratios resulting in too-small dimensions
-        if new_size.1.min(target_height) < 10 || new_size.0.min(target_width) < 10 {
-            inference_tensor::bail!(
-                "Image aspect ratio too extreme; resulting size below minimum threshold",
-            );
+        (new_size.0.min(new_size.1) >= MIN_RESIZED_SIDE).then_some(DynamicLayout {
+            target_aspect_ratio,
+            target: (target_width, target_height),
+            resized: new_size,
+        })
+    }
+
+    fn check_sizes(images: &[DynamicImage], max_num: usize) -> anyhow::Result<()> {
+        for image in images {
+            Self::dynamic_layout(
+                image.dimensions(),
+                DYHD_MIN_TILES,
+                max_num,
+                DYHD_BASE_RESOLUTION,
+            )
+            .ok_or_else(|| unusable_image(MODEL, image))?;
         }
+        Ok(())
+    }
+
+    fn dynamic_preprocess(
+        &self,
+        mut image: DynamicImage,
+        min_num: usize,
+        max_num: usize,
+        image_size: usize,
+        mask_size: usize,
+        device: &Device,
+    ) -> Result<(DynamicImage, Tensor)> {
+        let DynamicLayout {
+            target_aspect_ratio,
+            target: (target_width, target_height),
+            resized: new_size,
+        } = Self::dynamic_layout(image.dimensions(), min_num, max_num, image_size)
+            .ok_or_else(|| inference_tensor::Error::msg(unusable_image(MODEL, &image)))?;
+        let padding_width = target_width - new_size.0;
+        let padding_height = target_height - new_size.1;
 
         let mut attention_mask = Tensor::ones(
             (
@@ -1520,11 +1553,10 @@ impl ImagePreProcessor for Phi4MMInputsProcessor {
             let base_resolution = dyhd_base_resolution;
             // over 384 and 448 resolution
             let mask_resolution = base_resolution / 14;
-            let min_num = 1;
 
             let (elem, attention_mask) = self.dynamic_preprocess(
                 image,
-                min_num,
+                DYHD_MIN_TILES,
                 config.dynamic_hd.unwrap(),
                 base_resolution,
                 mask_resolution,
@@ -1658,6 +1690,17 @@ mod tests {
         MultiModalFeature, Phi4MMInputsProcessor, expand_phi4_placeholders, pad_phi4_image_mask,
         phi4_audio_hash, phi4_image_hash, phi4_request_layout,
     };
+
+    #[test]
+    fn a_thin_image_is_a_bad_request() {
+        let check = |width, height| {
+            Phi4MMInputsProcessor::check_sizes(&[image::DynamicImage::new_rgb8(width, height)], 36)
+        };
+        let error = check(1, 4000).unwrap_err();
+        assert!(error.is::<InputsProcessorValidationError>());
+        assert!(error.to_string().contains("1x4000"));
+        check(40, 4000).unwrap();
+    }
 
     fn feature(
         kind: MultimodalKind,

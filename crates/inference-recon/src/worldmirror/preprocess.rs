@@ -71,6 +71,13 @@ pub fn images_to_tensor(
     let mut dims: Option<(usize, usize)> = None;
     for (i, image) in images.iter().enumerate() {
         let (w, h) = resized_dims(image.width, image.height, size, patch);
+        if w == 0 || h == 0 {
+            inference_tensor::bail!(
+                "image {i} ({}x{}) resizes to {w}x{h}: it is too thin",
+                image.width,
+                image.height
+            );
+        }
         if let Some(first) = dims
             && first != (w, h)
         {
@@ -91,4 +98,27 @@ pub fn images_to_tensor(
         frames.push(Tensor::from_vec(chw, (3, h, w), &Device::Cpu)?);
     }
     Tensor::stack(&frames, 0)?.to_device(device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thin_image_is_refused() {
+        let read = |width: usize, height: usize| {
+            let pixels = vec![9; width * height * 3];
+            let image = RgbImage {
+                width,
+                height,
+                pixels,
+            };
+            images_to_tensor(&[image], 518, 14, &Device::Cpu)
+        };
+        for (width, height) in [(1, 4000), (4000, 1), (2, 3000)] {
+            let error = read(width, height).unwrap_err();
+            assert!(error.to_string().contains(&format!("{width}x{height}")));
+        }
+        assert_eq!(read(1, 1).unwrap().dims(), [1, 3, 28, 28]);
+    }
 }

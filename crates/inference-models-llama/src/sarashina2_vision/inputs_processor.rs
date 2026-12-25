@@ -3,9 +3,8 @@ use inference_tensor::Device;
 use inference_vision::bicubic_resize_planar;
 
 use crate::media_inputs::{
-    image_prompt::{ImagePrompt, PreparedImage, PromptToken},
+    image_prompt::{ImagePrompt, PreparedImage, PromptToken, unusable_image},
     preprocessor_config::PreProcessorConfig,
-    processor::InputsProcessorValidationError,
     vision_common::{
         OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, normalize_rgb_chw, patchify_spatial_merge_tensor,
     },
@@ -57,7 +56,7 @@ impl ImagePrompt for SarashinaImagePrompt {
             patch * merge,
             config.min_pixels.unwrap_or(MIN_PIXELS)..=config.max_pixels.unwrap_or(MAX_PIXELS),
         )
-        .map_err(|error| InputsProcessorValidationError(error.to_string()))?;
+        .map_err(|_| unusable_image(MODEL, image))?;
         // the published processor normalizes first, then resizes the floats without antialiasing
         let pixels = normalize_rgb_chw(
             &image.to_rgb8(),

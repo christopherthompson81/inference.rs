@@ -14,8 +14,8 @@ fn resize_image_to_max_edge(img: &DynamicImage, max_edge: u32) -> DynamicImage {
     };
 
     // New dimensions
-    let new_width = (width as f32 * scale) as u32;
-    let new_height = (height as f32 * scale) as u32;
+    let new_width = ((width as f32 * scale) as u32).max(1);
+    let new_height = ((height as f32 * scale) as u32).max(1);
 
     // Resize the image
     resize_exact(img, new_width, new_height, PilFilter::Lanczos)
@@ -106,4 +106,17 @@ pub fn pad_to_max_image_size(mut images: Vec<DynamicImage>) -> Vec<DynamicImage>
     }
 
     images
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thin_image_keeps_a_pixel_of_its_short_side() {
+        for (size, padded) in [((1, 4000), (1, 512)), ((4000, 1), (512, 1))] {
+            let image = DynamicImage::new_rgb8(size.0, size.1);
+            assert_eq!(pad_to_max_edge(&[image], 512)[0].dimensions(), padded);
+        }
+    }
 }

@@ -17,6 +17,7 @@ use crate::media_inputs::{
         InputProcessorOutput, InputsHost, MediaSequence, ModelInputs, MultimodalInputsProcessor,
         TextInputs,
     },
+    vision_common::validate_media_dimensions,
 };
 use crate::paged_attention::{PagedAttentionMeta, block_hash::MultimodalKind};
 
@@ -117,17 +118,13 @@ impl PaddleOcrVlImageProcessor {
                 grid_rows(seq.multimodal().cached_img_thw.as_ref().unwrap()),
             ),
             None => {
+                let images = seq.clone_images().expect("Need images by this point.");
+                validate_media_dimensions(&images, true)?;
                 let PreprocessedImages {
                     pixel_values,
                     image_grid_thw,
                     ..
-                } = self.preprocess(
-                    seq.clone_images().expect("Need images by this point."),
-                    vec![],
-                    config,
-                    device,
-                    (usize::MAX, usize::MAX),
-                )?;
+                } = self.preprocess(images, vec![], config, device, (usize::MAX, usize::MAX))?;
                 seq.multimodal_mut().cached_pixel_values = Some(pixel_values.clone());
                 seq.multimodal_mut().cached_img_thw = image_grid_thw.clone();
                 (pixel_values, grid_rows(image_grid_thw.as_ref().unwrap()))

@@ -757,6 +757,7 @@ mod tests {
         validate_media_dimensions(&frames, false).unwrap();
         validate_media_dimensions(&frames[..1], true).unwrap();
         let error = validate_media_dimensions(&frames, true).unwrap_err();
+        assert!(error.to_string().contains("201x1"));
         assert!(error.is::<InputsProcessorValidationError>());
     }
 

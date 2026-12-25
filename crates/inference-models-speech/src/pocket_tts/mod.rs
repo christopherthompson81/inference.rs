@@ -6,6 +6,7 @@ mod flow;
 mod release;
 mod text;
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -169,7 +170,7 @@ fn end_on_pause(mut samples: Vec<f32>) -> Vec<f32> {
 impl PocketTts {
     /// One language's folder: the weights and tokenizer; `voices` are its `embeddings/` files.
     pub fn load(dir: &Path, voices: &[PathBuf], device: &Device) -> anyhow::Result<Self> {
-        let tokenizer = Tokenizer::from_file(dir.join(TOKENIZER)).map_err(anyhow::Error::msg)?;
+        let tokenizer = tokenizer_from_file(&dir.join(TOKENIZER))?;
         let name = dir.file_name().unwrap_or_default().to_string_lossy();
         let release = Release::named(&name);
         let vb = ShardedSafeTensors::wrap(weights(dir, device)?, DType::F32, device.clone());

@@ -3,6 +3,7 @@
 //! selector's features), umT5 (the caption, once), the clip loop (VAE, CLIP image encoder, the streamed WorldStereo
 //! transformer), then WorldMirror on the memory bank with its cameras as priors.
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -567,9 +568,8 @@ pub fn generate_world(
             .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
             .collect::<Vec<_>>();
         shards.sort();
-        let tokenizer =
-            tokenizers::Tokenizer::from_file(models.wan.join("tokenizer/tokenizer.json"))
-                .map_err(inference_tensor::Error::msg)?;
+        let tokenizer = tokenizer_from_file(&models.wan.join("tokenizer/tokenizer.json"))
+            .map_err(inference_tensor::Error::msg)?;
         let vb = match folder_gguf(&te)? {
             Some(gguf) => gguf::var_builder(&gguf, gguf::t5_native_name, DType::BF16, device)?.0,
             None => sharded(&shards, DType::BF16, device)?,

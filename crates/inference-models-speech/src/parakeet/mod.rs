@@ -12,6 +12,7 @@ pub use gguf_checkpoint::is_asr_gguf;
 pub use gguf_writer::{PRESETS, QuantPolicy, write_asr_gguf};
 pub use nemo_checkpoint::is_asr;
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -199,7 +200,7 @@ impl Parakeet {
         Self::new(
             config,
             processor,
-            Tokenizer::from_file(&files.tokenizer).map_err(msg)?,
+            tokenizer_from_file(&files.tokenizer).map_err(msg)?,
             vb,
         )
     }

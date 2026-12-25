@@ -473,8 +473,7 @@ impl PatchMerger {
             .reshape(((), self.hidden_size))?
             .apply(&self.mlp0)?
             .gelu_erf()?
-            .apply(&self.mlp2)?
-            .squeeze(0)
+            .apply(&self.mlp2)
     }
 
     pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {

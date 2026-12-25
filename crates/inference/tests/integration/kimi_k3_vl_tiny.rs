@@ -100,7 +100,7 @@ fn write_tokenizer(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_tiny_kimi_k3_vl(seed: u64) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn build_tiny_kimi_k3_vl(seed: u64) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_tokenizer(dir.path())?;
 

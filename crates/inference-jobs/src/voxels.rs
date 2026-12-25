@@ -178,7 +178,7 @@ pub(crate) fn object_image(
         width: decoded.width() as usize,
         height: decoded.height() as usize,
         pixels: decoded.into_raw(),
-    });
+    })?;
     let remove = remove_background || !jovox::has_transparency(&input);
     let input = if remove {
         let Some(dir) = birefnet else {

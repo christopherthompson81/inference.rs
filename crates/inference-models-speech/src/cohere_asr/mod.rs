@@ -1,6 +1,7 @@
 //! Cohere Transcribe: NeMo's FastConformer encoder (Parakeet's), projected into NeMo's transformer decoder (the text
 //! decoder Whisper shares), prompted with the language and task flags. It does not identify the language itself.
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -173,7 +174,7 @@ impl CohereAsr {
     ) -> Result<Self> {
         let config: CohereAsrConfig =
             serde_json::from_str(&std::fs::read_to_string(&files.config)?).map_err(msg)?;
-        let tokenizer = Tokenizer::from_file(&files.tokenizer).map_err(msg)?;
+        let tokenizer = tokenizer_from_file(&files.tokenizer).map_err(msg)?;
         Self::new(&config, tokenizer, encoder_vb, vb)
     }
 

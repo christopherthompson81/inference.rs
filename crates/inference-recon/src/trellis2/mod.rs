@@ -88,6 +88,13 @@ pub fn crop_object(image: &Rgba) -> Result<(Vec<u8>, (usize, usize))> {
     let top = (cy - half).round_ties_even() as i64;
     let side = ((cx + half).round_ties_even() as i64 - left) as usize;
     let side_h = ((cy + half).round_ties_even() as i64 - top) as usize;
+    if side == 0 || side_h == 0 {
+        inference_tensor::bail!(
+            "the object in the {}x{} image is too small to crop",
+            image.width,
+            image.height
+        );
+    }
     let mut rgb = vec![0u8; side * side_h * 3];
     for y in 0..side_h {
         for x in 0..side {

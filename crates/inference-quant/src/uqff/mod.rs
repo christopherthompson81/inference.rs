@@ -624,10 +624,19 @@ impl ShardedVarBuilder {
         hints: <ShardedSafeTensors as Backend>::Hints,
         dtype: DType,
     ) -> Result<Tensor> {
+        self.get_shaped(s.into(), name, hints, dtype)
+    }
+
+    fn get_shaped(
+        &self,
+        expected: Shape,
+        name: &str,
+        hints: <ShardedSafeTensors as Backend>::Hints,
+        dtype: DType,
+    ) -> Result<Tensor> {
         let Some(layout) = self.stored_layout(name) else {
-            return self.base.get_with_hints_dtype(s, name, hints, dtype);
+            return self.base.get_with_hints_dtype(expected, name, hints, dtype);
         };
-        let expected = s.into();
         let weight = layout.read(&self.base.get_unchecked_dtype(name, dtype)?)?;
         let weight = hints.apply_to(&weight)?.contiguous()?;
         if weight.shape() != &expected {

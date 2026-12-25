@@ -7,6 +7,7 @@ mod duration;
 mod prompt;
 mod silence;
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -134,7 +135,7 @@ impl OmniVoice {
     /// A checkpoint directory: the config, weights and tokenizer, and `audio_tokenizer/`.
     pub fn load(dir: &Path, dtype: DType, device: &Device) -> anyhow::Result<Self> {
         let cfg = OmniVoiceConfig::from_json(&std::fs::read_to_string(dir.join(CONFIG))?)?;
-        let tokenizer = Tokenizer::from_file(dir.join(TOKENIZER)).map_err(anyhow::Error::msg)?;
+        let tokenizer = tokenizer_from_file(&dir.join(TOKENIZER))?;
         // SAFETY: the weights are read-only for the model's life; a file changed underneath it is undefined
         let vb = unsafe {
             ShardedSafeTensors::sharded(

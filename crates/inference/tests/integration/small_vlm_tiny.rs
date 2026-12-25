@@ -57,7 +57,8 @@ mod traces;
 
 const COUNT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 const COUNT_POLLS: usize = 500;
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/small_vlm_tiny");
+pub(crate) const FIXTURES: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/small_vlm_tiny");
 const GOLDEN: &str = "golden.json";
 const MINICPM_DRAFTS: usize = 3;
 const MINICPM_DRAFTED_STEPS: usize = 24;
@@ -152,7 +153,7 @@ const fn default_sample_rate() -> u32 {
 }
 
 /// `picture` of the script.
-fn picture((width, height): (u32, u32)) -> DynamicImage {
+pub(crate) fn picture((width, height): (u32, u32)) -> DynamicImage {
     DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
         let checks = if (x / 5 + y / 7) % 2 == 0 {
             230
@@ -193,7 +194,7 @@ fn footage(golden: &Golden, video: &Footage) -> VideoInput {
     }
 }
 
-fn copied(fixture: &Path, gguf: bool) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn copied(fixture: &Path, gguf: bool) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for entry in std::fs::read_dir(fixture)? {
         let path = entry?.path();

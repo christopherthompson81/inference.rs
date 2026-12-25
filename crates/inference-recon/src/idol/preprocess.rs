@@ -109,6 +109,13 @@ pub(crate) fn prepare(
     let (left, top) = ((cx - half) as i64, (cy - half) as i64);
     let (right, bottom) = ((cx + half) as i64, (cy + half) as i64);
     let (cw, ch) = ((right - left) as usize, (bottom - top) as usize);
+    if cw == 0 || ch == 0 {
+        inference_tensor::bail!(
+            "the object in the {}x{} image is too small to crop",
+            image.width,
+            image.height
+        );
+    }
     let mut crop = vec![0u8; cw * ch * RGBA];
     for y in 0..ch {
         let sy = top + y as i64;

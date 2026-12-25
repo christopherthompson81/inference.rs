@@ -192,7 +192,7 @@ fn pack_int4(weight: &Tensor) -> anyhow::Result<([(&'static str, Tensor); 3], Te
 
 /// The published K2.5: its config's keys, tensor names, dtypes and quantization, with small sizes; or, `decoded`, the
 /// same values with none.
-fn build_tiny_k25_int4(decoded: bool) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn build_tiny_k25_int4(decoded: bool) -> anyhow::Result<tempfile::TempDir> {
     let spec = TinySpec {
         is_k25: true,
         kv_lora_rank: 32,

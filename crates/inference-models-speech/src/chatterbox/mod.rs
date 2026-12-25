@@ -15,6 +15,7 @@ mod vocoder;
 mod voice_encoder;
 mod watermark;
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -278,7 +279,7 @@ impl Chatterbox {
         };
         let t3 = T3::new(&t3, device)?;
         let tokenizer = match edition.tokenizer() {
-            [json] => Tokenizer::from_file(dir.join(json)).map_err(anyhow::Error::msg)?,
+            [json] => tokenizer_from_file(&dir.join(json))?,
             _ => BpeFiles::read(dir)?.tokenizer()?,
         };
         let known = tokenizer.get_vocab_size(true);

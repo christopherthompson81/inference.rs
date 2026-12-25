@@ -39,6 +39,7 @@ use inference_models_speech::parakeet::{
 use inference_models_speech::silero::{SegmentOptions, SileroVad, is_silero_gguf, read_gguf};
 use inference_models_speech::voxlingua::{self, VoxLingua, VoxLinguaFiles};
 use inference_models_speech::whisper::{self, Whisper, WhisperFiles};
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use inference_quant::IsqType;
 use inference_tensor::{Device, Tensor};
 use rand_isaac::Isaac64Rng;
@@ -1137,7 +1138,7 @@ fn load_vibevoice_streaming(
     let read = |path: &PathBuf| std::fs::read_to_string(path);
     let config: StreamingConfig = serde_json::from_str(&read(&files.config)?)?;
     let frames: StreamingFrames = serde_json::from_str(&read(&files.preprocessor_config)?)?;
-    let tokenizer = Tokenizer::from_file(&files.tokenizer).map_err(anyhow::Error::msg)?;
+    let tokenizer = tokenizer_from_file(&files.tokenizer)?;
     let vb = sharded_weights(&files.weights, dtype, device)?;
     Ok(AudioModel::VibeVoiceStreaming(Box::new(
         VibeVoiceStreaming::new(&config, &frames, tokenizer, vb)?,

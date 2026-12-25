@@ -2388,3 +2388,63 @@ from other crates, and a few non-generic functions LLVM cloned. `--lint`, `--tes
 
 Implication: the remaining 3.6 MiB is dependency code and drop glue, which code changes here don't reach; rustc's
 generic sharing (opt-level "s"/"z"/1 per crate) is the lever for it.
+
+## Run 70 - 2026-12-25 06:29
+
+Question: the library grew by 1.75 MiB since the baseline of 2930704c4, 0.81 MiB of it `copies`. What added them, and what is cheap to
+remove?
+
+Command: `cargo build --profile bundle -p inference-ffi --features cuda` and `scripts/bundle_size.py` at 2930704c4 and with the change;
+`nm --print-size --demangle` of each and of the library before the change, compared by function name.
+
+Finding: 2930704c4 rebuilt here is 147.97 MiB, not the 148.36 of its baseline file, with 5.99 MiB of copies, so the growth is nearer
+2.1 MiB. The copies added since, in functions (KiB):
+
+| source | added | why |
+|---|---|---|
+| serde_json | 319 | `float_roundtrip`, switched on in 396a0c426 so tool definitions keep their numbers: its float parser is not shared |
+| tokenizers | 235 | a fifth crate reads a tokenizer: `lfm2_audio/speech.rs` calls `Tokenizer::from_file`, not nn's `tokenizer_from_file` |
+| ours | 189 | EAGLE-3's `MtpHead` methods, `ShardedVarBuilder::get` (its body became generic again), the decoder models |
+| our drop glue | 66 | preprocessor configs, norms, the graph buffers |
+
+The first two are left. The head itself had six copies already at the baseline.
+
+Change: `Eagle3Head` wraps `MtpHead<Eagle3Block>` behind non-generic methods; `MtpGraphs` holds its captured graphs as a trait object, so
+their drop glue stays in inference-nn; `ShardedVarBuilder::get`, `GgufArchive::open` and `Dims::to_indexes` convert their arguments and
+call a non-generic body.
+
+Negative result: the first build with `Eagle3Head` had seven copies of `propose`, not one. rustc inlines a function this small into
+other crates without being asked, and the generic call inside goes with it. `#[inline(never)]` on the wrappers fixed it.
+
+```
+                          before     1st try     after
+file                     150.11Mi               149.40Mi
+libinference_ffi.so       82.57Mi                81.86Mi
+.text                     75.69Mi                75.10Mi
+copies                     6.82Mi                 6.35Mi
+propose, copies                 6          7          1
+graph buffers' drop glue        9          2          2
+```
+
+Implication: our own functions are now below their copies at the baseline, and what is left above it is serde_json and tokenizers. The
+largest of ours that remain are `DecoderStack::forward_hooked` (33 KiB) and `residual_uvb` (25), which the family crates call with the
+default layer types, and the drop glue of `Storage`, `Error` and `PagedAttentionInputMetadata` (24 to 28 each).
+
+## Run 71 - 2026-12-25 06:39
+
+Command: `scripts/local_ci.sh --size-update`, after every crate reads its tokenizer files through nn's `tokenizer_from_file`.
+
+Question: what do the tokenizer copies of Run 70 cost, and is the library back at its baseline?
+
+Finding, in MiB:
+
+| | old baseline | now |
+|---|---|---|
+| file | 148.36 | 147.71 |
+| file:libinference_ffi.so | 80.62 | 80.17 |
+| .text | 74.19 | 73.72 |
+| .rodata | 8.35 | 8.61 |
+| copies | 6.01 | 4.96 |
+
+Implication: 1.69 MiB less than with Run 70 alone, since `Tokenizer::from_file` compiled the whole reader in each crate that called it. The
+new baseline is below the old one with two weeks of models in it.
