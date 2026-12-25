@@ -42,6 +42,8 @@ extend-ignore-re = [
     "cudaDevAttrMaxSharedMemoryPerBlockOptin",
     "sharedMemPerBlockOptin",
     '"tese"',
+    # the ending that makes twenty twentieth
+    '"tieth"',
     # the Charis SIL font, which the web UI's IPA prefers
     "Charis SIL",
     "setp\\.ne\\.b32",
