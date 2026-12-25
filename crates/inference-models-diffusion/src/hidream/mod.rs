@@ -5,6 +5,7 @@ pub mod model;
 pub mod references;
 pub mod sampling;
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -282,7 +283,7 @@ impl HiDreamO1Pipeline {
             std::fs::read_to_string(dir.join(CONFIG_FILE)).map_err(|e| path_error(dir, &e))?;
         let config = model::Config::from_json(&config).map_err(|e| path_error(dir, &e))?;
         let tokenizer =
-            Tokenizer::from_file(dir.join(TOKENIZER_FILE)).map_err(|e| path_error(dir, &*e))?;
+            tokenizer_from_file(&dir.join(TOKENIZER_FILE)).map_err(|e| path_error(dir, &*e))?;
         let metadata = NormalLoadingMetadata {
             paged_kv: None,
             mapper: Box::new(DummyDeviceMapper {

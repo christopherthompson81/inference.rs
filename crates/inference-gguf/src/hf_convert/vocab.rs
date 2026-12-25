@@ -1,6 +1,7 @@
 //! The tokenizer half of a converted GGUF: a BPE vocabulary as llama.cpp's converter lists it, and gguf-py's
 //! `SpecialVocab` (merges, special token ids, the add-token flags, the chat template and normalizer flags).
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -154,8 +155,7 @@ pub(super) fn write_qwen4_vocab(
             .and_then(Json::as_bool)
             .unwrap_or(false);
         if ignore_merges {
-            let tokenizer = tokenizers::Tokenizer::from_file(vocab_dir.join("tokenizer.json"))
-                .map_err(anyhow::Error::msg)?;
+            let tokenizer = tokenizer_from_file(&vocab_dir.join("tokenizer.json"))?;
             match pre_tokenizer(&tokenizer)? {
                 (_, Some("qwen35")) => Some("qwen4"),
                 _ => None,
@@ -1397,9 +1397,8 @@ pub(super) fn write_inkling2_vocab(
     pre_override: Option<&str>,
     out: &mut MetadataWriter,
 ) -> Result<()> {
-    let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
-        .map_err(anyhow::Error::msg)
-        .context("reading tokenizer.json")?;
+    let tokenizer =
+        tokenizer_from_file(&dir.join("tokenizer.json")).context("reading tokenizer.json")?;
     let mut reverse = tokenizer
         .get_vocab(true)
         .into_iter()
@@ -1519,9 +1518,7 @@ fn collect_hf_vocab_base(
     if !json_path.is_file() {
         return collect_vocab_txt_base(dir, vocab_size, pad_multiple, pre_override);
     }
-    let tokenizer = tokenizers::Tokenizer::from_file(&json_path)
-        .map_err(anyhow::Error::msg)
-        .context("reading tokenizer.json")?;
+    let tokenizer = tokenizer_from_file(&json_path).context("reading tokenizer.json")?;
     let mut reverse = tokenizer
         .get_vocab(true)
         .into_iter()

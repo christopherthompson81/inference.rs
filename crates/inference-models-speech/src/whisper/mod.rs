@@ -7,6 +7,7 @@ mod decode;
 mod languages;
 mod timing;
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::path::{Path, PathBuf};
 
 use inference_audio::whisper::WhisperLogMel;
@@ -141,7 +142,7 @@ impl Whisper {
         Self::new(
             &read_json(&files.config)?,
             read_json(&files.generation_config)?,
-            Tokenizer::from_file(&files.tokenizer).map_err(msg)?,
+            tokenizer_from_file(&files.tokenizer).map_err(msg)?,
             vb,
         )
     }

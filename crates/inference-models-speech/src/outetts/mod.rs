@@ -3,6 +3,7 @@
 
 mod text;
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -239,7 +240,7 @@ impl OuteTts {
             NormalLoadingMetadata::single_device(device),
             &AttentionImplementation::Eager,
         )?;
-        let tokenizer = Tokenizer::from_file(dir.join(TOKENIZER)).map_err(anyhow::Error::msg)?;
+        let tokenizer = tokenizer_from_file(&dir.join(TOKENIZER))?;
         let id = |token: &str| {
             tokenizer
                 .token_to_id(token)

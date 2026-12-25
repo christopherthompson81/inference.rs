@@ -297,7 +297,8 @@ mod tests {
             .expect("a parent folder")
             .join("tokenizer/tokenizer.json");
         let tokenizer = || {
-            tokenizers::Tokenizer::from_file(&tokenizer_path).map_err(inference_tensor::Error::msg)
+            inference_nn::utils::tokenizer::tokenizer_from_file(&tokenizer_path)
+                .map_err(inference_tensor::Error::msg)
         };
         let out = tempfile::tempdir()?;
         let gguf = out.path().join("umt5-q8_0.gguf");

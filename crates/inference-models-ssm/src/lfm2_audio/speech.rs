@@ -2,6 +2,7 @@
 //! codes, and a codec turns the frames into samples: LiquidAI's detokenizer, a small LFM2 with an inverse STFT, for
 //! LFM2.5-Audio, and Mimi for the release before.
 
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -467,7 +468,7 @@ impl Lfm2AudioSpeaker {
     /// A checkpoint directory: the config, weights and tokenizer, and what `audio_detokenizer_beside` finds.
     pub fn load(dir: &Path, dtype: DType, device: &Device) -> anyhow::Result<Self> {
         let cfg: SpeechConfig = serde_json::from_str(&std::fs::read_to_string(dir.join(CONFIG))?)?;
-        let tokenizer = Tokenizer::from_file(dir.join(TOKENIZER)).map_err(anyhow::Error::msg)?;
+        let tokenizer = tokenizer_from_file(&dir.join(TOKENIZER))?;
         let special = |token: &str| {
             tokenizer
                 .token_to_id(token)
