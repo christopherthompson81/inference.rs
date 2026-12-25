@@ -117,3 +117,44 @@ fn deepseek_v4_resizes_as_its_processor() -> Result<()> {
     );
     Ok(())
 }
+
+#[derive(FromJson)]
+struct PadReference {
+    config: serde_json::Value,
+    // a picture's size, the padded one's, then the picture's corner and size in it
+    rows: Vec<[u32; 8]>,
+}
+
+#[test]
+fn deepseek_v4_pads_as_its_processor() -> Result<()> {
+    let reference: PadReference =
+        serde_json::from_str(include_str!("image_pad_tests.json")).unwrap();
+    let mut config = reference.config;
+    config["hidden_size"] = 64.into();
+    let config = deepseek_v4_vl::DeepseekV4VisionConfig::from_json(&config)
+        .map_err(inference_tensor::Error::wrap)?;
+    let patch = config.vision_patch_size;
+    for row in reference.rows {
+        let white = RgbImage::from_pixel(row[0], row[1], Rgb([255; 3]));
+        let (patches, down, across) = deepseek_v4_vl::preprocess::preprocess_image(
+            &DynamicImage::ImageRgb8(white),
+            &config,
+            &Device::Cpu,
+        )?;
+        let patches = patches.to_vec2::<f32>()?;
+        // the padding is gray, the picture white
+        let seen = |x: usize, y: usize| {
+            patches[y / patch * across + x / patch][y % patch * patch + x % patch] > 0.5
+        };
+        let (width, height) = (across * patch, down * patch);
+        let span = |seen: &dyn Fn(usize) -> bool, len: usize| {
+            let first = (0..len).position(seen).unwrap();
+            (first, (first..len).take_while(|&at| seen(at)).count())
+        };
+        let (left, columns) = span(&|x| seen(x, height / 2), width);
+        let (top, rows) = span(&|y| seen(width / 2, y), height);
+        let ours = [width, height, left, top, columns, rows].map(|side| side as u32);
+        assert_eq!(ours, row[2..], "{} x {}", row[0], row[1]);
+    }
+    Ok(())
+}
