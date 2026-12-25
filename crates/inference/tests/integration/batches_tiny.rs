@@ -15,7 +15,7 @@ const AT_ONCE: usize = 8;
 const AT_ONCE_ON_CUDA: usize = 4;
 const TOLERANCE: f32 = 1e-3;
 // the FP8 kernels read and write BF16: alone, a CUDA prefill and decode of the same tokens already differ by 2e-2
-const CUDA_TOLERANCES: &[(&str, f32)] = &[("glm_moe_dsa_fp8", 5e-2)];
+const CUDA_TOLERANCES: &[(&str, f32)] = &[("glm_moe_dsa_fp8", 5e-2), ("mimo_v2_fp8", 5e-3)];
 const REQUESTS: [&str; 5] = ["stream", "short", "long", "late", "media"];
 // each prompt's first position in the token sequence, its length and the steps asked for
 const SHORT: (usize, usize, usize) = (3, 4, 4);

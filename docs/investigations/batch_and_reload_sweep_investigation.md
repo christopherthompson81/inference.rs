@@ -107,3 +107,15 @@ The batch sweep compares its stream too now. All pass. With the five changes und
 Transcribe's UQFF misses `w_qkv.weight`, and 84 streams (42 models, paged and not) come out short.
 
 What stays different from vLLM: the tokens of a stop string that ended a request are not in the stream's log-probabilities.
+
+## Run 9 - 2026-12-25 10:57
+
+Command: the CUDA batch sweep's requests ten times over each FP8 and MiMo model, printing each request's difference.
+
+Question: the full suite failed once on `mimo_v2_fp8 paged stream`, off by 1.2e-3 against 1e-3. A batch fault or rounding?
+
+Finding: rounding. `mimo_v2`, the same architecture in F32, stays within 1.4e-6 on every request; `mimo_v2_fp8`'s stream moves by
+7.4e-4 to 1.2e-3 in all 11 rounds and its other requests by 7.2e-7 at most. Its FP8 kernels work in BF16, whose steps are 4e-3
+of a value. The seven other FP8 models stay under 7e-4, but for `glm_moe_dsa_fp8` (3.2e-2, its limit is 5e-2).
+
+Implication: `mimo_v2_fp8` gets a CUDA limit of 5e-3.
