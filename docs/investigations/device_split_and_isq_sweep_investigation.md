@@ -162,3 +162,9 @@ their own stream when the layer is on CUDA; layers read on the host, which is mo
 The same load with the fix: gpt_oss 0 of 29, granite_moe 0 of 22, minimax_m2_fp8 0 of 26. The unit test queues 20 matrix
 products in front of the weight and fails without the wait. Its first version passed without it: a kernel's first use
 waits for the queue, which has to be warmed up first.
+
+## Run 16 - 2026-12-25 13:33 to 13:51
+
+The sweeps beside their neighbours again (173 tests, 6 times): the three sweeps pass every time. `batches_tiny` on CUDA
+fails in 3 of 6, always mimo_v2_fp8's paged stream, 1.2e-3 off where 1e-3 is allowed. That case beside a prefix sweep:
+33 of 86 runs on this branch, 29 of 75 on the commit it starts from. Not from these changes, and not looked into here.
