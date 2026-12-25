@@ -175,8 +175,8 @@ pub struct PagedAttentionConfig {
     /// The prompt chunk the scheduler was told to run (`--max-prefill-chunk-tokens`), which a load sizes for in place
     /// of planning one.
     pub prompt_chunk_tokens: Option<usize>,
-    /// The longest image or clip the model's processor makes, which a sliding group's pool holds whole; `None` where its usual
-    /// size does.
+    /// The longest image or clip the model's processor makes, which a sliding group's pool holds whole; `None` where
+    /// its usual size does.
     pub longest_media_tokens: Option<usize>,
     /// The rows a speculative verify step runs a sequence (the anchor and its drafts), 1 without a proposer: the load
     /// reserves what each row past the first holds in its captured graphs.
@@ -237,7 +237,8 @@ pub struct SlidingDemand {
 }
 
 impl SlidingDemand {
-    /// The pool's blocks: the sequences' own, or as many as one request holds while its longest image or clip goes in whole.
+    /// The pool's blocks: the sequences' own, or as many as one request holds while its longest image or clip goes in
+    /// whole.
     pub fn pool_blocks(&self, window: usize, block_size: usize) -> usize {
         // shorter chunks leave the pool its size: an image or a clip goes in whole and borrows what they do not need
         let prompt_chunk = (self.prompt_chunk_tokens)
@@ -634,8 +635,8 @@ pub const KV_CACHE_NOT_ENOUGH_MEMORY: &str = "not enough memory is left";
 /// compete with the OS and CPU for the same physical RAM. On CUDA this is ignored.
 /// If `None` on Metal, falls back to `config.max_seq_len()`.
 ///
-/// A sliding pool made larger for the model's longest image or clip goes back to its usual size where the memory set does not
-/// hold both it and that item's own context.
+/// A sliding pool made larger for the model's longest image or clip goes back to its usual size where the memory set
+/// does not hold both it and that item's own context.
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_cache_config(
     mem_gpu: MemoryGpuConfig,

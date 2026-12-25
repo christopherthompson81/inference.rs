@@ -804,7 +804,8 @@ fn load_packed_weights(
     }
 }
 
-/// The first `selected` of a source layer's dimension as the file quantizes them; `None` where that would split a block.
+/// The first `selected` of a source layer's dimension as the file quantizes them; `None` where that would split a
+/// block.
 fn narrowed_weight_source(
     vb: &ShardedVarBuilder,
     dim: usize,
