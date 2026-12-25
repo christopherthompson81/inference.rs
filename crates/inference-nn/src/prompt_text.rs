@@ -239,10 +239,14 @@ pub fn control_spellings(tokenizer: &Tokenizer) -> Vec<String> {
 pub fn guard_spellings(text: &str, spellings: &[String]) -> String {
     let mut text = without_marks(text, '\u{fffd}').into_owned();
     for spelling in spellings {
-        // a guarded spelling can only leave one that overlaps it
-        while let Some(at) = text.find(spelling.as_str()) {
-            let first = spelling.chars().next().map_or(0, char::len_utf8);
-            text.insert(at + first, TEXT_GUARD);
+        let mut guarded = spelling.clone();
+        guarded.insert(
+            spelling.chars().next().map_or(0, char::len_utf8),
+            TEXT_GUARD,
+        );
+        // one that overlaps another is left for the next pass
+        while text.contains(spelling.as_str()) {
+            text = text.replace(spelling.as_str(), &guarded);
         }
     }
     text
