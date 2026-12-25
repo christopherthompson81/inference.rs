@@ -151,7 +151,7 @@ async fn load_gguf_embedding(
     Ok((gguf_dir, model))
 }
 
-async fn tokens_of(model: &inference::Model, text: &str) -> anyhow::Result<Vec<u32>> {
+pub(crate) async fn tokens_of(model: &inference::Model, text: &str) -> anyhow::Result<Vec<u32>> {
     let request = serde_json::json!({ "text": text, "add_special_tokens": false });
     let response: serde_json::Value =
         serde_json::from_str(&model.tokenize_json(request.to_string().as_bytes()).await?)?;

@@ -13,10 +13,15 @@ const INVOKE_END: &str = "</atem:invoke>";
 const PARAMETER_START: &str = "<atem:parameter";
 const PARAMETER_END: &str = "</atem:parameter>";
 const ASSISTANT_START: &str = "<|start|>assistant";
-const MESSAGE_START: &str = "<|message|>";
+pub(crate) const MESSAGE_START: &str = "<|message|>";
 const MESSAGE_END: &str = "<|eom|>";
 const TURN_END: &str = "<|eot|>";
 const TEXT_END: &str = "<|end_of_text|>";
+pub(crate) const MESSAGE_ENDS: [&[u8]; 3] = [
+    MESSAGE_END.as_bytes(),
+    TURN_END.as_bytes(),
+    TEXT_END.as_bytes(),
+];
 /// The recipients that are no tool: the reasoning, updates the user sees while tools run, and the answer.
 const PROSE: [&str; 3] = ["self", "commentary", "user"];
 
@@ -325,7 +330,7 @@ fn addresses(recipient: &str, name: &str) -> bool {
             .is_some_and(|namespace| namespace.ends_with('.'))
 }
 
-fn channel_recipient(message: &str, block_start: usize) -> Option<&str> {
+pub(crate) fn channel_recipient(message: &str, block_start: usize) -> Option<&str> {
     let prefix = &message[..block_start];
     let message_start = prefix.rfind(MESSAGE_START)?;
     let header_prefix = &prefix[..message_start];

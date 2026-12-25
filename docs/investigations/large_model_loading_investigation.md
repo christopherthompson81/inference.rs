@@ -1017,3 +1017,37 @@ without reasoning. The same change would serve them, but their answers would the
 Real weights: `kimi_vl_thinking` with the Q4_K_M GGUF, on the CPU as the GPU was taken. With a budget of 24 and a schema, the sum
 thinks for about 80 tokens, stops where a sentence begins, and answers `{"sum": 42}`; 100 tokens in all. The push needs that long
 as this model is sure of its words: it grows by 0.5 a token, and that is the same for every model.
+
+## Run 85 - 2026-12-25 04:52
+
+Question: with thinking on, which formats answer a response schema without the reasoning they would write otherwise?
+
+Command: the generation prompts of 80 published templates that name reasoning tags, rendered with thinking unset, on and off,
+and their tokenizers read for the tags; then `a_schema_leaves_every_format_its_reasoning`, one tiny model given ten formats,
+which a logits processor makes recite a reply with reasoning.
+
+| who opens the reasoning | tags | example | schema, before | now |
+|---|---|---|---|---|
+| the prompt | one token each | Qwen3.5 and later, GLM-4.7 and 5, Nemotron 3 | after the reasoning | same |
+| the prompt | spelled in several | none seen published | held in the reasoning, no answer | after it |
+| the model | one token each | Qwen3, MiMo-V2.5, GLM-4.xV, SmolLM3, Seed-OSS, Gemma 4, MiniMax-M3 | at once, no reasoning | after it |
+| the model | spelled in several | MiniMax-M1, MiniCPM4.1, Granite 3.3 | at once, no reasoning | after it |
+| the model, in messages | a header | gpt-oss, Muse Glimmer | in place of a header: an empty answer | in the answer's message |
+
+Finding: the last row is worse than was thought. The JSON took the place of the message's header, so the reader never saw a
+message and the reply came back with neither content nor reasoning.
+
+The change: a grammar takes the opening marker as the reply's first token where the prompt leaves the choice to the model, and once it
+is written waits for the closing one, so nothing is masked inside the block. Spelled tags use the grammar of Run 84. For gpt-oss and
+Muse the grammar waits for the `final` channel and the message to the user. A prompt that already ends the reasoning
+(Gemma 4 26B and 31B, MiMo-V2-Flash, EXAONE 4.0 by default) and a request with thinking off keep the schema at once. gpt-oss
+cannot turn its reasoning off, so there the schema waits in every case.
+
+Real weights: Qwen3-0.6B from safetensors on the CPU, "What is 17 + 25? Answer as JSON." with a schema: thinks and answers
+`{"sum": 42}`; with a budget of 40 the thinking stops at the end of a sentence soon after, same answer; with thinking off it answers at once.
+
+Broken by hand, tests fail each time: no wait after the opening marker, thinking off not honored, a closed prompt
+not honored.
+
+Dead end: the test's reply `no` starts with a character the schema refuses, and the masked draw then fell on the opening marker by
+the random weights. It is `"no` now, whose first character fits.

@@ -486,6 +486,15 @@ impl HarmonyContext {
         std::mem::replace(&mut self.needs_grammar_activation, false)
     }
 
+    /// The channel of the message being written; None between messages and in a call to a tool.
+    pub fn open_channel(&self) -> Option<HarmonyChannel> {
+        let header = self.parser.header()?;
+        match header.recipient {
+            None => HarmonyChannel::parse(header.channel.as_deref()?),
+            Some(_) => None,
+        }
+    }
+
     /// Get the currently active channel
     pub fn current_channel(&self) -> Option<HarmonyChannel> {
         self.channel
