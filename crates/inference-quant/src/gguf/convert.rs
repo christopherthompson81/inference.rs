@@ -69,7 +69,7 @@ pub fn convert(id: u32, cols: usize, bytes: &[u8]) -> Result<Vec<u8>> {
         }
         I2_S => i2_s(rows, f16::from_f32(f32_at(tail)), &mut out),
         PQ2_0 => {
-            for block in rows.chunks_exact(PQ2_0_BYTES) {
+            for block in rows.as_chunks::<PQ2_0_BYTES>().0 {
                 pq2_0(block, &mut out);
             }
         }
@@ -105,8 +105,8 @@ pub fn residual_scale(id: u32, cols: usize, group: usize, bytes: &[u8]) -> Optio
             let row_bytes = F32_SCALE + cols / BN_ELEMS * IQ2_BN_BYTES;
             let mut scales = bytes
                 .chunks_exact(group * row_bytes)
-                .flat_map(|rows| rows[..group * F32_SCALE].chunks_exact(F32_SCALE))
-                .map(f32_at)
+                .flat_map(|rows| rows[..group * F32_SCALE].as_chunks::<F32_SCALE>().0)
+                .map(|scale| f32::from_le_bytes(*scale))
                 // a row of zeros
                 .filter(|&scale| scale != 0.0);
             let first = scales.next()?;
@@ -159,10 +159,10 @@ const IQ4_KS_R16_BYTES: usize = GROUP_ROWS + GROUP_ROWS * Q8_0_ELEMS / 2;
 // 16 interleaved rows, a block's scale rounded to the f16 Q8_0 keeps
 fn iq4_ks_r16(group: &[u8], out: &mut Vec<u8>) {
     let (scales, blocks) = group.split_at(GROUP_ROWS * F32_SCALE);
-    for (k, row_scale) in scales.chunks_exact(F32_SCALE).enumerate() {
+    for (k, row_scale) in scales.as_chunks::<F32_SCALE>().0.iter().enumerate() {
         for block in blocks.as_chunks::<IQ4_KS_R16_BYTES>().0 {
             let ls = block[k];
-            let scale = f32_at(row_scale) * f32::from(i16::from(ls & 254) - 127);
+            let scale = f32::from_le_bytes(*row_scale) * f32::from(i16::from(ls & 254) - 127);
             let table = usize::from(ls & 1) << 4;
             let value = |j: usize| {
                 let (half, j) = (j / 16, j % 16);

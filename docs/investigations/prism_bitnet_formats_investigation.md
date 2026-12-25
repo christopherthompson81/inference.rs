@@ -163,3 +163,32 @@ tails of IQ4_KS would not be worth it for 24 tensors of one file. The file itsel
 
 Left, refused by name: `IQ3_KS_R16` keeps an f32 row scale where `IQ3_KS` has an f16 one and has a quantizer of its own, `Q8_0_R16` is
 made at run time only, `IQ1_S_R4` and `IQ1_M_R4` are quantizations of their own. No published file has any of the four.
+
+## Run 8 - 2026-12-25 16:27
+
+**Question:** what can be done for the types with a published file that are left: `F8_E4M3_KS`, `F8_E4M3_B128`, `NVFP4_KS` and Agention's trellis
+types?
+
+**Commands:** `make_scaled_goldens.py` (ik_llama.cpp's `*_to_fp32_row` and `dequantize_row_nvfp4_ks`), then the
+`rows_with_stored_scales_match_the_reference` tests on the CPU, CUDA and Vulkan.
+
+**Finding:** all three put f32 scales between codes whose kernels exist. Taken apart while loading, the FP8 ones are what the FP8
+layers already run (a scale a row, or a grid of 1 x 128), matrices and expert stacks alike. `NVFP4_KS` is NVFP4 with an
+f32 scale a row: the layer multiplies its output by it, in F32, since the blocks' values run to 2688 before the scale and F16 sums would
+overflow. The first comparison failed in the last bit only: the reference multiplies the two scales in another order.
+
+These three keep their own type id in the archive, unlike the types that convert: a reader that takes the blocks alone would lose the scales, so
+one that does not know them refuses them by name.
+
+Expert stacks of `NVFP4_KS` are refused by name: the fused expert kernels take one scale an expert, not one a row, and
+dequantizing an expert at a time would be far too slow. So of the published files the Qwen3.8 27B one should load, and the Inkling 2 Mini and
+Flash-Next ones cannot. None of the published files with these types is under 8.8 GB; none was run.
+
+Agention's files store trellis types under the ids of `IQ4_KS`, `IQ2_KS`, `IQ4_KSS` and three CPU types, told apart by
+`agention.trellis.state_bits` alone. They were read as the wrong type; now they are refused as `TQ2_T`, `TQK6`, and so on.
+`IQ4_NT` and `IQ3_NT` have one published repository (Run 1) and quantizers and tables of their own; they are refused by name
+until more files use them.
+
+Whole-crate runs after it: 619 passed (inference-quant and inference-tensor, CUDA) and 1260 passed (inference-gguf, inference-quant and inference-nn,
+Vulkan). Each of these made its test fail: dropping I2_S's residual scale, the row scales of a layer's output, the table bit of
+IQ4_KS_R16, and one of the trellis ids.

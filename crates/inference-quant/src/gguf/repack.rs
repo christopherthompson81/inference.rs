@@ -959,6 +959,7 @@ fn iq5_ks(src: &[u8], k: usize, dst: &mut [u8]) {
 const R16_SCALES: usize = 16;
 const R16_QS_BYTES: usize = 8 * QK;
 const IQ4_KS_R16_SUB: usize = R16_SCALES + R16_QS_BYTES;
+const IQ5_KS_R16_SUB: usize = IQ4_KS_R16_SUB + 2 * QK;
 
 // an R16 sub-block's nibbles for row k: byte 4m + i of its 16 is byte 64m + 4k + i of the group's
 fn nibbles_r16(qs: &[u8], k: usize) -> [u8; QK / 2] {
@@ -966,14 +967,14 @@ fn nibbles_r16(qs: &[u8], k: usize) -> [u8; QK / 2] {
 }
 
 fn iq4_ks_r16(src: &[u8], k: usize, dst: &mut [u8]) {
-    for (ib, sub) in src.chunks_exact(IQ4_KS_R16_SUB).enumerate() {
+    for (ib, sub) in src.as_chunks::<IQ4_KS_R16_SUB>().0.iter().enumerate() {
         dst[ib] = sub[k];
         dst[IQ4_KS_QS + 16 * ib..][..16].copy_from_slice(&nibbles_r16(&sub[R16_SCALES..], k));
     }
 }
 
 fn iq5_ks_r16(src: &[u8], k: usize, dst: &mut [u8]) {
-    for (ib, sub) in src.chunks_exact(IQ4_KS_R16_SUB + 2 * QK).enumerate() {
+    for (ib, sub) in src.as_chunks::<IQ5_KS_R16_SUB>().0.iter().enumerate() {
         dst[ib] = sub[k];
         // a pair of sub-blocks shares 32 bytes: the even one's values in the low nibbles, the odd one's in the high
         let (pair, shift) = (IQ4_KS_QS + 32 * (ib / 2), 4 * (ib % 2));

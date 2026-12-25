@@ -994,6 +994,8 @@ pub struct GgufRawMatMul {
     scale: Option<f32>,
     // stacked experts' own scales, `[experts]` F32
     expert_scales: Option<Tensor>,
+    // each output row's scale, `[rows]` F32, which no fused kernel applies
+    row_scales: Option<Tensor>,
     stats: crate::ImatrixLayerStats,
 }
 
@@ -1004,6 +1006,7 @@ impl GgufRawMatMul {
             b,
             scale: None,
             expert_scales: None,
+            row_scales: None,
             stats: crate::ImatrixLayerStats::empty(),
         }
     }
@@ -1017,6 +1020,12 @@ impl GgufRawMatMul {
     /// A scale per stacked expert (F32 `[experts]`, NVFP4's second level when each expert has its own).
     pub fn with_expert_scales(mut self, scales: Option<Tensor>) -> Self {
         self.expert_scales = scales;
+        self
+    }
+
+    /// A scale per row of a matrix (F32 `[rows]`, ik_llama.cpp's NVFP4_KS).
+    pub fn with_row_scales(mut self, scales: Option<Tensor>) -> Self {
+        self.row_scales = scales;
         self
     }
 
@@ -1073,8 +1082,12 @@ impl GgufRawMatMul {
 
     fn add_bias(&self, x: Tensor) -> Result<Tensor> {
         let x = self.scaled(x)?;
+        let x = match &self.row_scales {
+            Some(scales) => x.broadcast_mul(scales)?,
+            None => x,
+        };
         match &self.b {
-            Some(b) => x.broadcast_add(b),
+            Some(b) => x.broadcast_add(&b.to_dtype(x.dtype())?),
             None => Ok(x),
         }
     }
@@ -1195,6 +1208,10 @@ impl QuantMethod for GgufRawMatMul {
 
     fn dequantize_w(&self) -> Result<Tensor> {
         let w = self.scaled(self.w.dequantize(&self.w.device())?)?;
+        let w = match &self.row_scales {
+            Some(scales) => w.broadcast_mul(&scales.to_dtype(w.dtype())?.unsqueeze(1)?)?,
+            None => w,
+        };
         match &self.expert_scales {
             Some(scales) => w.broadcast_mul(&scales.to_dtype(w.dtype())?.reshape(((), 1, 1))?),
             None => Ok(w),
@@ -1206,7 +1223,16 @@ impl QuantMethod for GgufRawMatMul {
     }
 
     fn embedding_forward_raw(&self, ids: &Tensor) -> Result<Tensor> {
-        self.w.embedding(ids)
+        let rows = self.w.embedding(ids)?;
+        match &self.row_scales {
+            Some(scales) => {
+                let of_ids = scales.index_select(&ids.flatten_all()?, 0)?;
+                let mut dims = ids.dims().to_vec();
+                dims.push(1);
+                rows.broadcast_mul(&of_ids.reshape(dims)?.to_dtype(rows.dtype())?)
+            }
+            None => Ok(rows),
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -1215,19 +1241,22 @@ impl QuantMethod for GgufRawMatMul {
             Arc::new(
                 Self::new(w, self.b.clone())
                     .with_output_scale(self.scale)
-                    .with_expert_scales(self.expert_scales.clone()),
+                    .with_expert_scales(self.expert_scales.clone())
+                    .with_row_scales(self.row_scales.clone()),
             ) as Arc<dyn QuantMethod>
         }))
     }
 
     #[cfg(feature = "cuda")]
     fn kernel_weight(&self) -> Option<&dyn super::kernel::KernelWeight> {
-        Some(&self.w)
+        self.row_scales.is_none().then_some(&self.w as _)
     }
 
     fn vulkan_block_weight(&self) -> Option<inference_tensor::vulkan::BlockWeight> {
         match &self.w.storage {
-            RawStorage::Vulkan { weight, .. } if self.b.is_none() => Some(weight.clone()),
+            RawStorage::Vulkan { weight, .. } if self.b.is_none() && self.row_scales.is_none() => {
+                Some(weight.clone())
+            }
             _ => None,
         }
     }
@@ -1318,6 +1347,12 @@ impl QuantMethod for GgufRawMatMul {
     }
 
     fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
+        // the blocks' values run to 2688 before their row's scale, past what F16 sums hold
+        if self.row_scales.is_some() && a.dtype() != DType::F32 {
+            return self
+                .forward_raw(&a.to_dtype(DType::F32)?)?
+                .to_dtype(a.dtype());
+        }
         self.stats.process(a)?;
         #[cfg(feature = "cuda")]
         if let Some(out) = self.cuda_forward(a)? {
@@ -1377,15 +1412,13 @@ impl QuantMethod for GgufRawMatMul {
     ) -> Result<Arc<dyn QuantMethod>> {
         let Some(dtype) = dtype else {
             let b = self.b.as_ref().map(|b| b.to_device(&device)).transpose()?;
-            let scales = self
-                .expert_scales
-                .as_ref()
-                .map(|s| s.to_device(&device))
-                .transpose()?;
+            let on_device =
+                |scales: &Option<Tensor>| scales.as_ref().map(|s| s.to_device(&device)).transpose();
             return Ok(Arc::new(
                 Self::new(self.w.to_device(&device)?, b)
                     .with_output_scale(self.scale)
-                    .with_expert_scales(scales),
+                    .with_expert_scales(on_device(&self.expert_scales)?)
+                    .with_row_scales(on_device(&self.row_scales)?),
             ));
         };
         let unquant = Arc::new(crate::UnquantLinear::new(QuantMethodConfig::Unquantized(

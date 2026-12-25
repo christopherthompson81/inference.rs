@@ -61,6 +61,12 @@ const GGML_F16: u32 = 1;
 const GGML_BF16: u32 = 30;
 const GGML_I2_S: u32 = 36;
 const GGML_IQ4_KS_R16: u32 = 345;
+// ik_llama.cpp's NVFP4 and F8_E4M3 with an f32 scale before each row, or before every 128 values
+pub(super) const GGML_NVFP4_KS: u32 = 168;
+pub(super) const GGML_F8_E4M3_KS: u32 = 169;
+pub(super) const GGML_F8_E4M3_B128: u32 = 170;
+// files with this key store trellis types under ids that are other types' elsewhere
+const TRELLIS_STATE_BITS: &str = "agention.trellis.state_bits";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GgufEndian {
@@ -165,6 +171,17 @@ impl GgufDType {
             159 => "Q1_0_G128_R8",
             160 => "PQ2_0_R8",
             161 => "PTQ1_0_R8",
+            162 => "TQK6",
+            163 => "TQK7",
+            164 => "TQ2_T",
+            165 => "TQP5",
+            166 => "TQP6",
+            167 => "TQP7",
+            GGML_NVFP4_KS => "NVFP4_KS",
+            GGML_F8_E4M3_KS => "F8_E4M3_KS",
+            GGML_F8_E4M3_B128 => "F8_E4M3_B128",
+            171 => "IQ4_NT",
+            172 => "IQ3_NT",
             202 => "Q4_0_R8",
             206 => "Q5_0_R4",
             208 => "Q8_0_R8",
@@ -202,6 +219,19 @@ impl GgufDType {
             399 => "Q8_K_R8",
             _ => "UNKNOWN",
         }
+    }
+
+    // the id ik_llama.cpp gives a type of a file with `TRELLIS_STATE_BITS`
+    const fn trellis(self) -> Self {
+        Self(match self.0 {
+            144 => 164,
+            145 => 162,
+            146 => 163,
+            147 => 165,
+            148 => 166,
+            149 => 167,
+            other => other,
+        })
     }
 
     /// The base type a CPU-repacked (`_R4` / `_R8`) type interleaves, which it is sized and loaded as.
@@ -243,10 +273,10 @@ impl GgufDType {
 
     pub const fn block_size(self) -> Option<usize> {
         match self.sized_as() {
-            0 | 1 | 24..=28 | 30 | 43 => Some(1),
+            0 | 1 | 24..=28 | 30 | 43 | GGML_F8_E4M3_KS => Some(1),
             2 | 3 | 6..=9 | 20 | 39 | 133 | GGML_IQ4_KS_R16 => Some(32),
-            40 | 42 | 134 | 135 => Some(64),
-            GGML_I2_S | 41 | 142 | 143 => Some(128),
+            40 | 42 | 134 | 135 | GGML_NVFP4_KS => Some(64),
+            GGML_I2_S | 41 | 142 | 143 | GGML_F8_E4M3_B128 => Some(128),
             10..=19 | 21..=23 | 29 | 34 | 35 | 137..=141 | 144..=146 | 152..=158 => Some(256),
             _ => None,
         }
@@ -276,7 +306,7 @@ impl GgufDType {
             21 => Some(110),
             22 => Some(82),
             23 => Some(136),
-            24 | 43 => Some(1),
+            24 | 43 | GGML_F8_E4M3_KS => Some(1),
             25 | 30 => Some(2),
             26 => Some(4),
             27 | 28 => Some(8),
@@ -285,7 +315,8 @@ impl GgufDType {
             35 => Some(66),
             GGML_I2_S => Some(32),
             39 => Some(17),
-            40 => Some(36),
+            40 | GGML_NVFP4_KS => Some(36),
+            GGML_F8_E4M3_B128 => Some(132),
             41 | 42 => Some(18),
             133 => Some(26),
             134 => Some(13),
@@ -315,7 +346,11 @@ impl GgufDType {
     // ik_llama.cpp's trellis and `_KS` / `_KSS` / `_KL` types start each row with an f32 or f16 scale
     pub const fn row_meta_size(self) -> usize {
         match self.sized_as() {
-            135 | 144 | 146 | 152..=155 | 158 | GGML_IQ4_KS_R16 => F32_ROW_META_BYTES,
+            135 | 144 | 146 | 152..=155 | 158 | GGML_NVFP4_KS | GGML_IQ4_KS_R16 => {
+                F32_ROW_META_BYTES
+            }
+            // the scale, then padding
+            GGML_F8_E4M3_KS => 16,
             134 | 145 | 156 | 157 => F16_ROW_META_BYTES,
             _ => 0,
         }
@@ -1215,6 +1250,11 @@ impl ParsedShard {
             shape.reverse();
             checked_elem_count(&name, &shape)?;
             let dtype = GgufDType::new(reader.read_u32()?);
+            let dtype = if metadata.contains_key(TRELLIS_STATE_BITS) {
+                dtype.trellis()
+            } else {
+                dtype
+            };
             let offset = reader.read_u64()?;
             tensors.push(RawTensorInfo {
                 name,
@@ -2242,6 +2282,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unreadable_types_are_refused_by_name() -> Result<()> {
+        // the first six ids are other types' without the trellis key
+        for (id, trellis, name) in [
+            (144, true, "TQ2_T"),
+            (145, true, "TQK6"),
+            (146, true, "TQK7"),
+            (147, true, "TQP5"),
+            (148, true, "TQP6"),
+            (149, true, "TQP7"),
+            (164, false, "TQ2_T"),
+            (171, false, "IQ4_NT"),
+            (172, false, "IQ3_NT"),
+            (346, false, "IQ3_KS_R16"),
+            (396, false, "Q8_0_R16"),
+        ] {
+            let tensor = TestTensor {
+                name: "w.weight",
+                shape: vec![1, 256],
+                dtype: id,
+                data: vec![0; 160],
+                offset: None,
+            };
+            let mut keys = base_metadata();
+            if trellis {
+                keys.push((TRELLIS_STATE_BITS, Value::U32(15)));
+            }
+            let file = write_test_gguf(&keys, &[tensor], DEFAULT_ALIGNMENT);
+            let archive = GgufArchive::open_file(file.path())?;
+            assert_eq!(archive.tensor_info("w.weight")?.dtype().gguf_type(), None);
+            let err = archive.tensor_data("w.weight").unwrap_err().to_string();
+            assert!(err.contains(name), "{id}: {err}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repacked_tensors_read_as_their_base_type() -> Result<()> {
         // a Candle type, an 8-row type and a row-scaled raw type
         let name = |g: &repack::tests::Golden| match g.ty.as_str() {
@@ -2292,22 +2368,54 @@ pub(crate) mod tests {
     const CONVERTED_GOLDENS: &str =
         include_str!("../../tests/fixtures/gguf_low_bit/converted_goldens.json");
 
+    /// A `gguf_low_bit` fixture: a tensor as a file stores it, and the values the reference reads from it.
     #[derive(inference_json::FromJson)]
-    struct ConvertedGolden {
-        ty: String,
+    pub(crate) struct DecodedGolden {
+        pub(crate) ty: String,
         id: u32,
-        cols: usize,
+        pub(crate) cols: usize,
         stored: String,
         decoded: String,
+    }
+
+    impl DecodedGolden {
+        pub(crate) fn values(&self) -> Vec<f32> {
+            decode_base64(&self.decoded)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect()
+        }
+
+        /// A file of the tensor as `name`, its rows shared out over `experts` where given.
+        pub(crate) fn file(&self, name: &'static str, experts: Option<usize>) -> NamedTempFile {
+            let rows = self.values().len() / self.cols / experts.unwrap_or(1);
+            let mut shape = vec![rows as u64, self.cols as u64];
+            if let Some(experts) = experts {
+                shape.insert(0, experts as u64);
+            }
+            let tensor = TestTensor {
+                name,
+                shape,
+                dtype: self.id,
+                data: decode_base64(&self.stored),
+                offset: None,
+            };
+            write_test_gguf(&base_metadata(), &[tensor], DEFAULT_ALIGNMENT)
+        }
+    }
+
+    fn decode_base64(text: &str) -> Vec<u8> {
+        use base64::{Engine, prelude::BASE64_STANDARD};
+        BASE64_STANDARD.decode(text).expect("base64")
     }
 
     #[test]
     fn converted_tensors_hold_the_references_values() -> Result<()> {
         use super::super::weight_source::{GgufBindingMap, GgufTensorBinding, GgufWeightSource};
         use crate::QuantizedWeightSource;
-        use base64::{Engine, prelude::BASE64_STANDARD};
-        let decode = |text: &str| BASE64_STANDARD.decode(text).expect("base64");
-        let goldens: Vec<ConvertedGolden> =
+        let goldens: Vec<DecodedGolden> =
             serde_json::from_str(CONVERTED_GOLDENS).expect("valid goldens");
         assert_eq!(goldens.len(), 6);
         for golden in goldens {
@@ -2315,22 +2423,9 @@ pub(crate) mod tests {
                 "Q6_0" | "IQ4_KS_R16" => (false, crate::GgufType::Q8_0),
                 _ => (true, crate::GgufType::Q2_0),
             };
-            let want = decode(&golden.decoded)
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect::<Vec<_>>();
-            let (rows, cols) = (want.len() / golden.cols, golden.cols);
+            let (want, cols) = (golden.values(), golden.cols);
             let name = "blk.0.w.weight";
-            let tensor = TestTensor {
-                name,
-                shape: vec![rows as u64, cols as u64],
-                dtype: golden.id,
-                data: decode(&golden.stored),
-                offset: None,
-            };
-            let file = write_test_gguf(&base_metadata(), &[tensor], DEFAULT_ALIGNMENT);
+            let file = golden.file(name, None);
             let archive = Arc::new(GgufArchive::open_file(file.path())?);
             let info = archive.tensor_info(name)?;
             assert_eq!(info.stored_dtype().name(), golden.ty);
