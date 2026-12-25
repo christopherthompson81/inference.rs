@@ -10,7 +10,7 @@ use inference::{
 };
 use inference_nn::{kv_cache::CPU_KV_F32_ENV, loaders::QK_ROPE_LAYOUT_CONFIG_KEY};
 use inference_tensor::{
-    Device,
+    Device, Tensor,
     quantized::{GgmlDType, QTensor, gguf_file},
 };
 use serde_json::{Value, json};
@@ -178,12 +178,8 @@ async fn drafted_answer(
         .flatten()
         .filter_map(|step| Some(step["top_logprobs"][0]["token_id"].as_u64()? as u32))
         .collect();
-    let stats = model.speculative_stats()?.data;
-    Ok((
-        tokens,
-        stats.iter().map(|stats| stats.draft_tokens_proposed).sum(),
-        stats.iter().map(|stats| stats.draft_tokens_accepted).sum(),
-    ))
+    let (made, taken) = draft_counts(model)?;
+    Ok((tokens, made, taken))
 }
 
 /// Every draft of the trained MTP heads is taken, from both formats.
@@ -200,6 +196,7 @@ async fn mtp_heads_draft_as_trained() -> anyhow::Result<()> {
         ("dots3", &both),
         ("mimo_v2", &both),
         ("mimo_v2_fp8", &both[..1]),
+        ("ling3_flash", &both),
     ] {
         let mtp = golden(name)?.mtp.expect("the fixture has MTP heads");
         let drafts = Some(mtp.drafts);
@@ -233,11 +230,151 @@ async fn mtp_heads_draft_as_trained() -> anyhow::Result<()> {
     Ok(())
 }
 
+// where a build has paged attention, which drafting needs: a CUDA build on the GPU only
+fn paged_device() -> Option<Option<&'static str>> {
+    match cfg!(feature = "cuda") {
+        true => devices().into_iter().find(Option::is_some),
+        false => Some(None),
+    }
+}
+
+fn draft_counts(model: &Model) -> anyhow::Result<(usize, usize)> {
+    let stats = model.speculative_stats()?.data;
+    Ok((
+        stats.iter().map(|stats| stats.draft_tokens_proposed).sum(),
+        stats.iter().map(|stats| stats.draft_tokens_accepted).sum(),
+    ))
+}
+
+fn same_answer(
+    label: &str,
+    drafted: &[(u32, f32)],
+    plain: &[(u32, f32)],
+    tol: f32,
+) -> anyhow::Result<()> {
+    let same = |((token, logprob), (reference, expected)): (&(u32, f32), &(u32, f32))| {
+        token == reference && (logprob - expected).abs() < tol
+    };
+    anyhow::ensure!(
+        drafted.len() == plain.len() && std::iter::zip(drafted, plain).all(same),
+        "{label}: {drafted:?}, without drafts {plain:?}"
+    );
+    Ok(())
+}
+
+/// Ling's KDA layers go back to the last row kept: whatever is refused, a drafted answer is the plain one, alone and in
+/// a batch. The prompts are the one its MTP layer knows, one draft more than it learned at a time, and others.
+#[tokio::test]
+async fn ling3_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some(device) = paged_device() else {
+        return Ok(());
+    };
+    let golden = golden("ling3_flash")?;
+    let mtp = golden.mtp.expect("the fixture has MTP heads");
+    let steps = mtp.tokens.len();
+    let prompts = [
+        mtp.prompt.clone(),
+        golden.prompt.clone(),
+        mtp.prompt[1..].to_vec(),
+        [&golden.prompt[..], &mtp.prompt[..]].concat(),
+    ];
+    let dir = checkpoint("ling3_flash", None)?;
+    let gguf = Path::new(FIXTURES).join("ling3_flash");
+    let tol = if device.is_some() { CUDA_TOL } else { CPU_TOL };
+    for format in ["safetensors", "gguf"] {
+        let load = async |drafts: Option<usize>| match format {
+            "gguf" => load_gguf_drafting(&gguf, device, true, drafts).await,
+            _ => load_safetensors_drafting(dir.path(), device, true, drafts).await,
+        };
+        let plain = load(None).await?;
+        let mut expected = Vec::new();
+        for prompt in &prompts {
+            expected.push(greedy_decode(&plain, prompt, steps).await?);
+        }
+        drop(plain);
+        let known: Vec<u32> = expected[0].iter().map(|&(token, _)| token).collect();
+        anyhow::ensure!(known == mtp.tokens, "{format}: {known:?}");
+
+        let model = load(Some(mtp.drafts)).await?;
+        let (tokens, made, taken) = drafted_answer(&model, &mtp).await?;
+        anyhow::ensure!(
+            tokens == mtp.tokens && made > 0 && taken == made,
+            "{format}: {taken} of {made} drafts taken for {tokens:?}"
+        );
+        drop(model);
+
+        let model = load(Some(mtp.drafts + 1)).await?;
+        let mut refused = [0; 4];
+        for (i, prompt) in prompts.iter().enumerate() {
+            let before = draft_counts(&model)?;
+            let answer = greedy_decode(&model, prompt, steps).await?;
+            let after = draft_counts(&model)?;
+            let (made, taken) = (after.0 - before.0, after.1 - before.1);
+            eprintln!("{format} prompt {i}: {taken} of {made} drafts taken");
+            refused[i] = made - taken;
+            anyhow::ensure!(i > 0 || taken > 0, "{format}: no draft was taken");
+            same_answer(&format!("{format} prompt {i}"), &answer, &expected[i], tol)?;
+        }
+        // the first prompt's answer is the one the layer learned
+        anyhow::ensure!(
+            refused[1..].iter().all(|&count| count > 0),
+            "{format}: {refused:?}"
+        );
+        let together = prompts
+            .iter()
+            .map(|prompt| greedy_decode(&model, prompt, steps));
+        let together = futures::future::try_join_all(together).await?;
+        for (i, (answer, expected)) in std::iter::zip(&together, &expected).enumerate() {
+            same_answer(
+                &format!("{format} prompt {i} in a batch"),
+                answer,
+                expected,
+                tol,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Ling 3.2's configs do not name the MTP layer their checkpoints have, and Ling-3.0-tiny-int4's names one it has not.
+#[tokio::test]
+async fn ling3_mtp_goes_by_the_checkpoint() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some(device) = paged_device() else {
+        return Ok(());
+    };
+    let mtp = golden("ling3_flash")?.mtp;
+    let mtp = mtp.expect("the fixture has MTP heads");
+    let unnamed = json!({"num_nextn_predict_layers": null});
+    let dir = checkpoint("ling3_flash", Some(&unnamed))?;
+    let model = load_safetensors_drafting(dir.path(), device, true, Some(mtp.drafts)).await?;
+    let (tokens, made, taken) = drafted_answer(&model, &mtp).await?;
+    anyhow::ensure!(tokens == mtp.tokens && made > 0 && taken == made);
+
+    for (layers, said) in [(1, "eh_proj.weight is missing"), (0, "does not carry")] {
+        let dir = checkpoint("ling3", Some(&json!({"num_nextn_predict_layers": layers})))?;
+        let refusal = load_safetensors_drafting(dir.path(), device, true, Some(1)).await;
+        let refusal = format!("{:#}", refusal.err().expect("there is no MTP layer"));
+        anyhow::ensure!(refusal.contains(said), "{layers} layers: {refusal}");
+        load_safetensors(dir.path(), device, true).await?;
+    }
+    Ok(())
+}
+
 /// The files an ISQ load writes answer as that load did, their MTP heads drafting the same.
 #[tokio::test]
 async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    for name in ["hy3", "step3p5", "hy4", "dots3", "mimo_v2", "mimo_v2_fp8"] {
+    for name in [
+        "hy3",
+        "step3p5",
+        "hy4",
+        "dots3",
+        "mimo_v2",
+        "mimo_v2_fp8",
+        "ling3_flash",
+    ] {
         let golden = golden(name)?;
         let mtp = golden.mtp.as_ref().expect("the fixture has MTP heads");
         let checkpoint = checkpoint(name, None)?;
@@ -1123,6 +1260,17 @@ async fn spark2_5() -> anyhow::Result<()> {
     .await
 }
 
+/// Zero units added to an expert until Q8_0's blocks fit its rows, which changes nothing it computes.
+fn padded_units(name: &str, wide: Tensor) -> anyhow::Result<Tensor> {
+    let units = match name.contains("ffn_down") {
+        true => wide.rank() - 1,
+        false => wide.rank() - 2,
+    };
+    let count = wide.dim(units)?;
+    let missing = count.next_multiple_of(GgmlDType::Q8_0.block_size()) - count;
+    Ok(wide.pad_with_zeros(units, 0, missing)?)
+}
+
 /// A copy of the fixture's GGUF with its experts in Q8_0, as only quantized ones run from host memory.
 fn quantized_experts(name: &str, dir: &Path) -> anyhow::Result<()> {
     let mut file = std::fs::File::open(Path::new(FIXTURES).join(name).join(GGUF))?;
@@ -1130,9 +1278,15 @@ fn quantized_experts(name: &str, dir: &Path) -> anyhow::Result<()> {
     let mut tensors = Vec::new();
     for tensor in content.tensor_infos.keys() {
         let mut stored = content.tensor(&mut file, tensor, &Device::Cpu)?;
-        if tensor.ends_with("_exps.weight") {
-            let wide = stored.dequantize(&Device::Cpu)?;
-            stored = QTensor::quantize(&wide, GgmlDType::Q8_0)?;
+        let shared = tensor.ends_with("_shexp.weight");
+        if shared || tensor.ends_with("_exps.weight") {
+            let wide = padded_units(tensor, stored.dequantize(&Device::Cpu)?)?;
+            let dtype = if shared {
+                GgmlDType::F32
+            } else {
+                GgmlDType::Q8_0
+            };
+            stored = QTensor::quantize(&wide, dtype)?;
         }
         tensors.push((tensor.as_str(), stored));
     }
@@ -1140,8 +1294,18 @@ fn quantized_experts(name: &str, dir: &Path) -> anyhow::Result<()> {
         .iter()
         .map(|(name, stored)| (*name, stored))
         .collect();
-    let metadata: Vec<_> = content
-        .metadata
+    let mut metadata = content.metadata.clone();
+    for (key, value) in &mut metadata {
+        if key.ends_with(".expert_feed_forward_length")
+            || key.ends_with(".expert_shared_feed_forward_length")
+        {
+            let units = value
+                .to_u32()?
+                .next_multiple_of(GgmlDType::Q8_0.block_size() as u32);
+            *value = gguf_file::Value::U32(units);
+        }
+    }
+    let metadata: Vec<_> = metadata
         .iter()
         .map(|(key, value)| (key.as_str(), value))
         .collect();
@@ -1189,6 +1353,30 @@ async fn windowed_layers_hold_the_prompt_chunks_of_offloaded_experts() -> anyhow
             "offloaded {offloaded:?}, resident {resident:?}"
         );
     }
+    Ok(())
+}
+
+/// The MTP layer's experts are offloaded with the stack's.
+#[tokio::test]
+async fn ling3_drafts_with_offloaded_experts() -> anyhow::Result<()> {
+    if !devices().contains(&Some("cuda:0")) {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    quantized_experts("ling3_flash", dir.path())?;
+    let mtp = golden("ling3_flash")?.mtp;
+    let mtp = mtp.expect("the fixture has MTP heads");
+    let builder = GgufModelBuilder::new(dir.path().to_string_lossy(), vec![GGUF.to_string()])
+        .with_moe_expert_cache(2);
+    let drafts = Some(mtp.drafts);
+    let model: anyhow::Result<Model> = load!(builder, Some("cuda:0"), true, drafts);
+    let (tokens, made, taken) = drafted_answer(&model?, &mtp).await?;
+    eprintln!("{taken} of {made} drafts taken");
+    anyhow::ensure!(tokens == mtp.tokens, "{tokens:?}");
+    anyhow::ensure!(
+        made > 0 && 2 * taken > made,
+        "{taken} of {made} drafts taken"
+    );
     Ok(())
 }
 

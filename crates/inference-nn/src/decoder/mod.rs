@@ -44,6 +44,7 @@ pub mod internlm;
 mod latent_experts;
 mod moe;
 mod mtp;
+mod mtp_planes;
 mod output_gate;
 pub mod qwen3_vl;
 mod rope_parameters;
@@ -62,6 +63,7 @@ pub use moe::{
     ScoredRouting, SelectionBias, SharedExpertSpec, SparseMoe,
 };
 pub use mtp::{MtpBlock, MtpHead, MtpHeadParts, MtpPlace, MtpSpec, StandardMtpBlock};
+pub use mtp_planes::PlaneTables;
 pub use output_gate::{GateAct, GateShape, LoadedGate, OutputGate};
 pub use rope_parameters::{LayerRopeParameters, RopeParameters, RopeShape};
 use value_experts::ValueExperts;

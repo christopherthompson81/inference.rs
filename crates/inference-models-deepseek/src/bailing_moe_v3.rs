@@ -5,7 +5,7 @@ use inference_quant::QuantizedConfig;
 use inference_tensor::Result;
 use serde::Serialize;
 
-use crate::decoder::{LayerActs, OutputGate};
+use crate::decoder::{LayerActs, MtpSpec, OutputGate};
 use crate::deepseek_family::{
     FamilyConfig, MlaConfig, MoeSpec, SharedExpert, VALUE_GATE, mla_softmax_scale,
 };
@@ -17,6 +17,10 @@ use crate::serde_default_fn;
 
 const SIGMOID: &str = "sigmoid";
 const HEAD_WISE: &str = "head_wise";
+const MTP: MtpSpec = MtpSpec {
+    final_norm: Some("final_layernorm"),
+    ..MtpSpec::DEEPSEEK
+};
 // the published code gives the latents' norms no epsilon of the config's
 const LATENT_NORM_EPS: f64 = 1e-6;
 
@@ -81,6 +85,10 @@ pub struct BailingMoeV3Config {
     pub share_expert_swiglu_limit_list: Option<Vec<Option<f64>>>,
     /// The frequencies Ling 3.0 VL rotates by a token's frame, row and column.
     pub mrope_section: Option<Vec<usize>>,
+    /// Ling 3.2's configs leave it out though the checkpoint has the layer.
+    pub num_nextn_predict_layers: Option<usize>,
+    #[serde(default, rename = "_inference_mtp")]
+    pub mtp: bool,
     pub quantization_config: Option<QuantizedConfig>,
 }
 
@@ -90,6 +98,10 @@ impl BailingMoeV3Config {
         (layer + 1).is_multiple_of(group) || layer >= self.num_hidden_layers / group * group
     }
 
+    fn mtp_layers(&self) -> usize {
+        usize::from(self.mtp && self.num_nextn_predict_layers != Some(0))
+    }
+
     fn layer_acts(&self) -> Vec<LayerActs> {
         let act = |limits: &Option<Vec<Option<f64>>>, layer: usize| {
             let limit = limits.as_ref().and_then(|limits| *limits.get(layer)?);
@@ -97,7 +109,7 @@ impl BailingMoeV3Config {
             let limit = limit.filter(|limit| *limit > 0.0);
             limit.map_or(self.hidden_act, Activation::clamp_of_silu)
         };
-        (0..self.num_hidden_layers)
+        (0..self.num_hidden_layers + self.mtp_layers())
             .map(|layer| LayerActs {
                 experts: act(&self.expert_swiglu_limit_list, layer),
                 mlp: act(&self.share_expert_swiglu_limit_list, layer),
@@ -184,7 +196,7 @@ impl BailingMoeV3Config {
                 hidden_size: self.hidden_size,
                 intermediate_size: self.intermediate_size,
                 num_hidden_layers: self.num_hidden_layers,
-                mtp_layers: 0,
+                mtp_layers: self.mtp_layers(),
                 num_attention_heads: self.num_attention_heads,
                 max_position_embeddings: self.max_position_embeddings,
                 rms_norm_eps: self.rms_norm_eps,
@@ -192,7 +204,7 @@ impl BailingMoeV3Config {
                 embed_scale: None,
                 logit_scale: None,
                 streams: None,
-                mtp_names: None,
+                mtp_names: Some(MTP),
                 hidden_act: self.hidden_act,
                 quantization_config: self.quantization_config.clone(),
                 moe: Some(self.moe()),

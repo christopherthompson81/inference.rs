@@ -4,7 +4,6 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use inference_nn::mhc::HyperConnection;
@@ -23,9 +22,8 @@ use crate::deepseek_family::{
 };
 use crate::device_map::{DeviceMappedMask, DeviceMapper, DummyDeviceMapper};
 use crate::dsa::{DsaConfig, DsaSharedState};
-use crate::gdn::{
-    GdnLayerCache, KdaConfig, KdaReplayInputs, KimiDeltaAttention, RecurrentBatchKind,
-};
+use crate::gdn::{KdaConfig, KimiDeltaAttention};
+use crate::kda_mla_common::{KdaPass, KdaReplays};
 use crate::kv_cache::{
     EitherCache, HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType,
     RecurrentLayerConfig, RecurrentStateSpec,
@@ -420,15 +418,6 @@ fn load_hc(
     }
 }
 
-struct KdaReplay {
-    layer_idx: usize,
-    indices: Tensor,
-    host_indices: Option<Vec<u32>>,
-    conv_state: Tensor,
-    recurrent_state: Tensor,
-    inputs: KdaReplayInputs,
-}
-
 enum Mixer {
     Kda(Box<KimiDeltaAttention>),
     Mla(Box<MlaAttention>),
@@ -454,7 +443,7 @@ pub struct Model {
     lm_head: Arc<dyn QuantMethod>,
     hc_mult: usize,
     mtp: Option<MtpHead<StandardMtpBlock<MlaAttention, MoeOrMlp>>>,
-    kda_replay: Mutex<Vec<KdaReplay>>,
+    kda_replays: KdaReplays,
     text_prefix: &'static str,
     cache: EitherCache,
     mapper: Box<dyn crate::device_map::DeviceMapper + Send + Sync>,
@@ -684,7 +673,7 @@ impl Model {
             lm_head,
             hc_mult: cfg.hc_mult,
             mtp,
-            kda_replay: Mutex::new(Vec::new()),
+            kda_replays: KdaReplays::default(),
             text_prefix,
             cache: EitherCache::Hybrid(Arc::new(Mutex::new(cache))),
             mapper,
@@ -713,14 +702,8 @@ impl Model {
         x: Tensor,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        let metadata = ctx.recurrent_metadata().cloned().ok_or_else(|| {
-            inference_tensor::Error::msg(
-                "GLM-5.3-Flash needs the hybrid cache's recurrent metadata",
-            )
-        })?;
-        let stash_replays = self.mtp.as_ref().is_some_and(|m| m.n_predict() > 0)
-            && matches!(metadata.batch_kind(), RecurrentBatchKind::SpeculativeDecode);
-        let mut replays = Vec::new();
+        let drafting = self.mtp.as_ref().is_some_and(|m| m.n_predict() > 0);
+        let mut kda_pass = KdaPass::new(ctx, "GLM-5.3-Flash", drafting)?;
         let mut cache = self.cache.hybrid();
 
         let mask = if ctx.is_first_prompt_chunk() {
@@ -771,46 +754,7 @@ impl Model {
                         None,
                     )?
                 }
-                Mixer::Kda(kda) => {
-                    let indices = cache.state_indices_for_layer(layer_idx)?.ok_or_else(|| {
-                        inference_tensor::Error::msg(format!(
-                            "GLM-5.3-Flash layer {layer_idx} has no recurrent state indices"
-                        ))
-                    })?;
-                    let Some(HybridLayerCache::Recurrent(pool)) = cache.get_mut(layer_idx) else {
-                        inference_tensor::bail!("GLM-5.3-Flash layer {layer_idx} is not recurrent");
-                    };
-                    let mut state =
-                        GdnLayerCache::checkout(pool, &indices, metadata.state_indices_host())?;
-                    let out = if stash_replays {
-                        let (conv_state, recurrent_state) = if state.slots.is_some() {
-                            (
-                                pool.gather_conv_state(&indices)?,
-                                pool.gather_recurrent_state(&indices)?,
-                            )
-                        } else {
-                            (
-                                state.conv_state.contiguous()?.copy()?,
-                                state.recurrent_state.contiguous()?.copy()?,
-                            )
-                        };
-                        let (out, inputs) =
-                            kda.forward_replayable(&xn, &mut state, metadata.batch_kind())?;
-                        replays.push(KdaReplay {
-                            layer_idx,
-                            indices: indices.clone(),
-                            host_indices: metadata.state_indices_host().map(<[u32]>::to_vec),
-                            conv_state,
-                            recurrent_state,
-                            inputs,
-                        });
-                        out
-                    } else {
-                        kda.forward(&xn, &mut state, metadata.batch_kind())?
-                    };
-                    state.commit(pool, &indices, metadata.state_indices_host())?;
-                    out
-                }
+                Mixer::Kda(kda) => kda_pass.forward(kda, layer_idx, &xn, &mut cache)?,
             };
             streams = layer.attn_hc.post_merge(&attn_out, &streams, &attn_mix)?;
 
@@ -821,10 +765,7 @@ impl Model {
             streams = layer.ffn_hc.post_merge(&ffn_out, &streams, &ffn_mix)?;
         }
 
-        *self
-            .kda_replay
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = replays;
+        self.kda_replays.keep(kda_pass);
 
         let streams = self.mapper.cast_nm_device(&streams, false)?;
         let collapsed = streams.mean(2)?;
@@ -834,80 +775,6 @@ impl Model {
             mtp.record(&full, &selected);
         }
         ctx.lm_head(&*self.lm_head, &selected)
-    }
-
-    fn replay_kda_layers(&self, rows: &[crate::speculative::SpeculativeCommitRow]) -> Result<()> {
-        let replays = std::mem::take(
-            &mut *self
-                .kda_replay
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        let mut groups: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-        for row in rows.iter().filter(|row| !row.accepted_all) {
-            groups
-                .entry(row.keep_rows)
-                .or_default()
-                .push(row.batch_idx as u32);
-        }
-        if replays.is_empty() || groups.is_empty() {
-            return Ok(());
-        }
-        let mut cache = self.cache.hybrid();
-        let batch = replays[0].indices.dim(0)?;
-        let device = replays[0].indices.device().clone();
-        let group_rows = groups
-            .values()
-            .map(|rows| {
-                let whole =
-                    rows.len() == batch && rows.iter().enumerate().all(|(i, &r)| r == i as u32);
-                (!whole)
-                    .then(|| Tensor::new(rows.as_slice(), &device))
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for replay in &replays {
-            let Mixer::Kda(kda) = &self.layers[replay.layer_idx].mixer else {
-                inference_tensor::bail!("KDA replay of non-KDA layer {}", replay.layer_idx);
-            };
-            let Some(HybridLayerCache::Recurrent(pool)) = cache.get_mut(replay.layer_idx) else {
-                inference_tensor::bail!("Hybrid cache layer {} is not recurrent", replay.layer_idx);
-            };
-            for ((&keep, batch_rows), rows_on_device) in groups.iter().zip(&group_rows) {
-                let pick = |t: &Tensor| -> Result<Tensor> {
-                    match rows_on_device {
-                        Some(rows) => t.contiguous()?.index_select(rows, 0),
-                        None => Ok(t.clone()),
-                    }
-                };
-                let conv_state = pick(&replay.conv_state)?;
-                let recurrent_state = pick(&replay.recurrent_state)?;
-                let slots = pick(&replay.indices)?;
-                let host_slots: Option<Vec<u32>> = replay
-                    .host_indices
-                    .as_ref()
-                    .map(|host| batch_rows.iter().map(|&row| host[row as usize]).collect());
-                let host_slots = host_slots.as_deref();
-                pool.scatter_conv_state_with_host_indices(&slots, host_slots, &conv_state)?;
-                pool.scatter_recurrent_state_with_host_indices(
-                    &slots,
-                    host_slots,
-                    &recurrent_state,
-                )?;
-                let mut state = GdnLayerCache::checkout(pool, &slots, host_slots)?;
-                let sub_inputs;
-                let inputs = match rows_on_device {
-                    Some(rows) => {
-                        sub_inputs = replay.inputs.select_rows(rows)?;
-                        &sub_inputs
-                    }
-                    None => &replay.inputs,
-                };
-                kda.replay(inputs, &mut state, keep)?;
-                state.commit(pool, &slots, host_slots)?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1137,7 +1004,11 @@ impl crate::speculative::SpeculativeTargetMixin for Model {
         &mut self,
         rows: &[crate::speculative::SpeculativeCommitRow],
     ) -> Result<()> {
-        self.replay_kda_layers(rows)
+        let kda = |layer: usize| match &self.layers[layer].mixer {
+            Mixer::Kda(kda) => Some(&**kda),
+            Mixer::Mla(_) => None,
+        };
+        self.kda_replays.rewind(&mut self.cache.hybrid(), kda, rows)
     }
 }
 

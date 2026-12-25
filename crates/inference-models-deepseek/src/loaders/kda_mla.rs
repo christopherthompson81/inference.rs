@@ -29,9 +29,15 @@ pub(super) const LING_ISQ: [&str; 6] = [
     r"layers\.(\d+)\.mlp\.shared_experts\.(gate_proj|up_proj|down_proj)\.weight$",
     r"layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$",
 ];
+const MTP_PROJECTION: &str = r"layers\.(\d+)\.eh_proj\.weight$";
 pub(super) const LING_MOQE: [&str; 1] =
     [r"layers\.(\d+)\.mlp\.experts\.((\d+)\.)?(gate_proj|up_proj|down_proj)\.weight$"];
 pub(super) const LING_PROMOTED: [&str; 2] = [r"^model\.word_embeddings\.weight$", LM_HEAD];
+
+pub(super) fn isq_patterns(stack: &[&'static str], spec: &KdaMlaSpec) -> Result<Vec<Regex>> {
+    let head = (spec.family.mtp_layers > 0).then_some(MTP_PROJECTION);
+    isq_regexes(&stack.iter().copied().chain(head).collect::<Vec<_>>())
+}
 
 fn family_sizing(spec: &KdaMlaSpec) -> FamilyLoaderSpec {
     let (cfg, mla) = (&spec.family, &spec.family.attn);
@@ -41,7 +47,7 @@ fn family_sizing(spec: &KdaMlaSpec) -> FamilyLoaderSpec {
         vocab_size: cfg.vocab_size,
         intermediate_size: cfg.intermediate_size,
         num_hidden_layers: cfg.num_hidden_layers,
-        mtp_layers: 0,
+        mtp_layers: cfg.mtp_layers,
         num_attention_heads: cfg.num_attention_heads,
         max_position_embeddings: cfg.max_position_embeddings,
         tie_word_embeddings: cfg.tie_word_embeddings,
@@ -117,7 +123,7 @@ pub(super) fn paged_config(spec: &KdaMlaSpec) -> Box<dyn ModelConfigLike> {
     Box::new(
         inference_nn::paged_attention::HybridPagedKvCacheConfig::new(
             family_sizing(spec).metadata(),
-            spec.full_layers.clone(),
+            spec.paged_layers(),
         )
         .with_recurrent_state_bytes(spec.recurrent_state_bytes(DType::F32)),
     )
@@ -158,8 +164,8 @@ macro_rules! kda_mla_loader {
             fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
                 isq_regexes(&$promoted)
             }
-            fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
-                isq_regexes(&$isq)
+            fn isq_layer_regexes(&self, config: &str) -> Result<Vec<Regex>> {
+                isq_patterns(&$isq, &Self::spec(config)?)
             }
             fn immediate_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
                 self.isq_layer_regexes(config)

@@ -48,6 +48,8 @@ use inference_nn::media_inputs::{
 #[path = "../support/traces.rs"]
 mod traces;
 
+const COUNT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+const COUNT_POLLS: usize = 500;
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/small_vlm_tiny");
 const GOLDEN: &str = "golden.json";
 // what a checkpoint without a processor config reads as
@@ -798,6 +800,83 @@ async fn dots3_note_drafts_change_no_answer() -> anyhow::Result<()> {
             .map(|stats| stats.draft_tokens_proposed)
             .sum();
         anyhow::ensure!(made > 0, "gguf={gguf}: no drafts were made");
+    }
+    Ok(())
+}
+
+/// Ling's MTP layer learned to draft these answers from the published positions, rows and columns for an image's tokens,
+/// and to miss by the tokens' indices.
+#[tokio::test]
+async fn ling3_vl_drafts_after_images() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let cuda = cfg!(feature = "cuda");
+    if cuda && inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let fixture = Path::new(FIXTURES).join("ling3_vl");
+    let golden = golden(&fixture)?;
+    let tol = if cuda { CUDA_TOL } else { CPU_TOL };
+    for (gguf, chunk) in [(false, None), (false, Some(SHORT_CHUNK)), (true, None)] {
+        let label = format!("gguf={gguf} chunk={chunk:?}");
+        let checkpoint = copied(&fixture, gguf)?;
+        let id = checkpoint.path().to_string_lossy();
+        macro_rules! drafting {
+            ($builder:expr) => {{
+                let mut builder = $builder
+                    .with_dtype(ModelDType::F32)
+                    .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+                    .with_builtin_mtp(Some(1));
+                builder = match cuda {
+                    true => builder.with_device("cuda:0"),
+                    false => builder.with_force_cpu(),
+                };
+                if let Some(tokens) = chunk {
+                    builder = builder.with_max_prefill_chunk_tokens(tokens);
+                }
+                builder.build().await?
+            }};
+        }
+        let model = match gguf {
+            true => {
+                drafting!(GgufModelBuilder::new(id, vec![GGUF]).with_mmproj_files(vec![MMPROJ]))
+            }
+            false => drafting!(MultimodalModelBuilder::new(id)),
+        };
+        let counts = || -> anyhow::Result<(usize, usize)> {
+            let stats = model.speculative_stats()?.data;
+            Ok((
+                stats.iter().map(|stats| stats.draft_tokens_proposed).sum(),
+                stats.iter().map(|stats| stats.draft_tokens_accepted).sum(),
+            ))
+        };
+        for (i, chat) in golden.chats.iter().enumerate() {
+            let (before, _) = counts()?;
+            let (worst, _) = difference(&model, &golden, chat).await?;
+            // an answer leaves before its last step is counted
+            let (mut made, mut taken) = counts()?;
+            for _ in 0..COUNT_POLLS {
+                if made > before {
+                    break;
+                }
+                tokio::time::sleep(COUNT_POLL).await;
+                (made, taken) = counts()?;
+            }
+            eprintln!("{label} chat {i}: off by {worst}, {taken} of {made} drafts taken so far");
+            anyhow::ensure!(worst < tol, "{label} chat {i}: {worst}");
+            anyhow::ensure!(
+                made > before && taken == made,
+                "{label} chat {i}: {taken} of {made} drafts taken"
+            );
+        }
+        let together = golden
+            .chats
+            .iter()
+            .map(|chat| difference(&model, &golden, chat));
+        for (worst, _) in futures::future::try_join_all(together).await? {
+            anyhow::ensure!(worst < tol, "{label} together: {worst}");
+        }
+        let (made, taken) = counts()?;
+        anyhow::ensure!(taken == made, "{label} together: {taken} of {made}");
     }
     Ok(())
 }

@@ -2178,6 +2178,7 @@ def placed(model, places):
         seen = start + input_ids.shape[1]
         return model(input_ids=input_ids, past_key_values=past_key_values, use_cache=use_cache, **places(start, seen))
 
+    forward.model, forward.lm_head = model.model, model.lm_head
     return forward
 
 
@@ -2401,6 +2402,18 @@ def hy4_mtp_blocks(checkpoint, model):
     return [stack.layers[-1]], run
 
 
+def ling3_mtp_blocks(checkpoint, model):
+    """The published MTP layer without its projection and norms, which `forward` runs as one with the block."""
+    def run(layer, xs, positions, mask):
+        rope = model.model.rotary_emb(xs, positions)
+        attended, *_ = layer.attention(layer.input_layernorm(xs), position_embeddings=rope, attention_mask=mask)
+        xs = xs + attended
+        mixed = layer.mlp(layer.post_attention_layernorm(xs))
+        return xs + (mixed[0] if isinstance(mixed, tuple) else mixed)
+
+    return [model.model.layers[-1]], run
+
+
 def mimo_v2_mtp_blocks(checkpoint, model):
     """The MTP layers as the last ones of a deeper stack."""
     config = json.loads((checkpoint / "config.json").read_text())
@@ -2436,6 +2449,9 @@ MTP = {
     "dots3": (dots3_mtp_blocks, published_tiny_mtp.Heads(
         "shared_head.norm", None, False, DOTS3["sliding_window_size"], True, 2, embeddings="model.mtp.embed_tokens")),
     "hy3": (hy3_mtp_blocks, published_tiny_mtp.Heads("final_layernorm", None, False, None, True, 2)),
+    "ling3_flash": (ling3_mtp_blocks, published_tiny_mtp.Heads(
+        "final_layernorm", None, False, None, False, 2, embeddings="model.word_embeddings", steps=3000,
+        uneven_inputs=True)),
     "step3p5": (step3p5_mtp_blocks, published_tiny_mtp.Heads(
         "transformer.shared_head.norm", "transformer.shared_head.output", True, STEP3P5["sliding_window"], False, 3)),
 }

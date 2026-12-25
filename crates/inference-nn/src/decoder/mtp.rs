@@ -22,6 +22,7 @@ use crate::{
     utils::unvarbuilder::UnVarBuilder,
 };
 
+use super::mtp_planes::{PlaneTables, RowPlanes};
 use super::{
     AttentionBlock, DecoderLayer, DecoderSpec, DecoderStack, Ffn, LayerAttention, LayerBuilder,
     LayerFfn, LayerLoad, LayerNorms, Norm, StandardLayers,
@@ -374,6 +375,8 @@ pub struct MtpHead<B: MtpBlock = StandardMtpBlock> {
     capture: Mutex<Option<Capture>>,
     // the last prompt row's hidden state, whose next token is only known once it is sampled
     pending_tails: Mutex<HashMap<usize, (usize, Tensor)>>,
+    // for a target that turns images' tokens by row and column
+    planes: Option<RowPlanes>,
 }
 
 /// A chain of drafts under way: what the rows of the later heads start from, and each sequence's last position.
@@ -608,6 +611,7 @@ impl<B: MtpBlock> MtpHead<B> {
             draft_vocab: None,
             capture: Mutex::new(None),
             pending_tails: Mutex::new(HashMap::new()),
+            planes: None,
         }
     }
 
@@ -630,6 +634,26 @@ impl<B: MtpBlock> MtpHead<B> {
     pub fn with_embeddings(mut self, embeddings: Option<Arc<dyn QuantMethod>>) -> Self {
         self.embeddings = embeddings;
         self
+    }
+
+    /// Turns the rows as the target turned them, from the positions [`Self::record_planes`] gets.
+    pub fn set_plane_tables(&mut self, rope: Arc<dyn PlaneTables>) {
+        self.planes = Some(RowPlanes::new(rope));
+    }
+
+    /// A step's positions, `[planes, batch, rows]` for a prompt and none for text that counts on from it.
+    pub fn record_planes(&self, positions: Option<&Tensor>) -> Result<()> {
+        match &self.planes {
+            Some(planes) if self.n_predict > 0 => planes.record(positions),
+            _ => Ok(()),
+        }
+    }
+
+    /// Forgets sequences that are done.
+    pub fn release(&self, seq_ids: &[usize]) {
+        if let Some(planes) = &self.planes {
+            planes.release(seq_ids);
+        }
     }
 
     /// The paged layers the heads write, one each.
@@ -820,11 +844,22 @@ impl<B: MtpBlock> MtpHead<B> {
             .to_dtype(self.dtype)?
             .reshape((n, 1, ()))?
             .contiguous()?;
-        let forward =
-            |inputs: MtpForwardInputs<'_>| self.forward_inputs(stage, embed, inputs, kv_cache);
+        let tables = match &self.planes {
+            Some(planes) => {
+                let rows = rows.iter().map(|row| (row.seq_id, row.position));
+                planes.tables(rows, self.dtype, &self.device)?
+            }
+            None => None,
+        };
+        #[cfg(all(feature = "cuda", target_family = "unix"))]
+        let by_index = tables.is_none();
+        let forward = |inputs: MtpForwardInputs<'_>| {
+            self.forward_inputs(stage, embed, inputs, tables.clone(), kv_cache)
+        };
         // a position-0 row's zeroed embedding is masked on the host, which a graph would bake in
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         if stage.block.cuda_decode_graphs()
+            && by_index
             && paged_meta.sliding_window.is_none()
             && !(self.names.mask_first_position && starts.contains(&0))
         {
@@ -884,6 +919,7 @@ impl<B: MtpBlock> MtpHead<B> {
         stage: &MtpStage<B>,
         embed: &dyn Fn(&Tensor) -> Result<Tensor>,
         inputs: MtpForwardInputs<'_>,
+        tables: Option<(Tensor, Tensor)>,
         kv_cache: &[(Tensor, Tensor)],
     ) -> Result<MtpDraft> {
         let n = inputs.starts.len();
@@ -923,6 +959,9 @@ impl<B: MtpBlock> MtpHead<B> {
             Some((kv_cache, inputs.metadata)),
             &flash,
         );
+        if let Some((cos, sin)) = tables {
+            ctx.set_rope_tables(cos, sin);
+        }
         let mut placeholder = stage.placeholder_kv.lock().expect("mtp cache poisoned");
         let block_out = stage
             .block
@@ -1040,6 +1079,9 @@ impl<B: MtpBlock> MtpHead<B> {
                     "MTP prefill rows out of range: chunk=({start}, {end}), hidden rows={}",
                     full.dim(1)?
                 );
+            }
+            if let Some(planes) = &self.planes {
+                planes.read_chunk(seq_id, batch_idx, start, end);
             }
             let seq_hidden = full.get(batch_idx)?;
             // a chunk after the first resumes from the tail its predecessor left

@@ -3,8 +3,12 @@
 
 pub mod inputs_processor;
 
-use std::{any::Any, sync::Mutex};
+use std::{
+    any::Any,
+    sync::{Arc, Mutex},
+};
 
+use inference_nn::decoder::PlaneTables;
 use inference_quant::{QuantizedConfig, ShardedVarBuilder};
 use inference_tensor::{DType, Device, Result, Tensor};
 
@@ -25,7 +29,6 @@ use crate::{
         AttentionImplementation, ModelConfigLike, ModelConfigMetadata,
         encoder_cache::EncoderCacheManager,
     },
-    speculative::SpeculativeTargetMixin,
     utils::unvarbuilder::UnVarBuilder,
     vision::{
         image_text::{ImageTower, encode_images},
@@ -49,6 +52,8 @@ pub struct BailingMoeV3VlConfig {
     pub vision_config: VisionConfig,
     pub image_token_id: u32,
     pub quantization_config: Option<QuantizedConfig>,
+    #[serde(default, rename = "_inference_mtp")]
+    pub mtp: bool,
 }
 
 impl BailingMoeV3VlConfig {
@@ -57,6 +62,7 @@ impl BailingMoeV3VlConfig {
         if text.quantization_config.is_none() {
             text.quantization_config = self.quantization_config.clone();
         }
+        text.mtp |= self.mtp;
         text
     }
 
@@ -119,7 +125,7 @@ impl PlaneRope {
     }
 
     /// `(cos, sin)` with a row for each token.
-    fn tables(&self, positions: &Tensor, dtype: DType) -> Result<(Tensor, Tensor)> {
+    fn turned(&self, positions: &Tensor, dtype: DType) -> Result<(Tensor, Tensor)> {
         let angles = positions.broadcast_mul(&self.inv_freq)?;
         Ok((
             angles.cos()?.to_dtype(dtype)?,
@@ -127,20 +133,21 @@ impl PlaneRope {
         ))
     }
 
-    fn prompt(&self, planes: &Tensor, dtype: DType) -> Result<(Tensor, Tensor)> {
-        let positions = (planes.to_dtype(DType::F32)? - f64::from(POSITION_ORIGIN))?;
-        self.tables(&positions.index_select(&self.plane_of, 0)?.t()?, dtype)
-    }
-
     fn text(&self, count: &Tensor, dtype: DType) -> Result<(Tensor, Tensor)> {
-        self.tables(&count.to_dtype(DType::F32)?.reshape(((), 1))?, dtype)
+        self.turned(&count.to_dtype(DType::F32)?.reshape(((), 1))?, dtype)
+    }
+}
+
+impl PlaneTables for PlaneRope {
+    fn tables(&self, positions: &Tensor, dtype: DType) -> Result<(Tensor, Tensor)> {
+        self.turned(&positions.index_select(&self.plane_of, 0)?.t()?, dtype)
     }
 }
 
 pub struct BailingMoeV3VlModel {
     tower: Tower,
     text: KdaMlaModel,
-    rope: PlaneRope,
+    rope: Arc<PlaneRope>,
     encoder_cache: Mutex<EncoderCacheManager>,
 }
 
@@ -158,15 +165,20 @@ impl BailingMoeV3VlModel {
             vb.pp("model").pp("visual").set_device(device.clone()),
             vb.pp(PROJECTOR).set_device(device.clone()),
         )?;
+        let rope = Arc::new(PlaneRope::new(&text, &device)?);
+        let mut text = KdaMlaModel::new(
+            &text.spec()?,
+            vb,
+            normal_loading_metadata,
+            attention_mechanism,
+        )?;
+        if let Some(mtp) = text.mtp_mut() {
+            mtp.set_plane_tables(rope.clone());
+        }
         Ok(Self {
             tower: Tower(tower),
-            rope: PlaneRope::new(&text, &device)?,
-            text: KdaMlaModel::new(
-                &text.spec()?,
-                vb,
-                normal_loading_metadata,
-                attention_mechanism,
-            )?,
+            rope,
+            text,
             encoder_cache: Mutex::new(EncoderCacheManager::new(ENCODER_CACHE_IMAGES)),
         })
     }
@@ -181,7 +193,7 @@ impl IsqModel for BailingMoeV3VlModel {
 }
 
 impl AnyMoeBaseModelMixin for BailingMoeV3VlModel {}
-impl SpeculativeTargetMixin for BailingMoeV3VlModel {}
+inference_nn::delegate_speculative_target!(BailingMoeV3VlModel, text: KdaMlaModel);
 impl BlockDiffusionMixin for BailingMoeV3VlModel {}
 
 impl MultimodalModel for BailingMoeV3VlModel {
@@ -200,11 +212,16 @@ impl MultimodalModel for BailingMoeV3VlModel {
             let features = encode_images(&self.tower, &images, &self.encoder_cache)?;
             embeds = place_token_features(&embeds, input_ids, image.token, &features, MODEL)?;
         }
-        let tables = match positions {
-            Some(planes) => {
-                let planes = planes.for_input(input_ids)?.flatten_from(1)?;
-                self.rope.prompt(&planes, embeds.dtype())?
-            }
+        let planes = positions
+            .map(|planes| {
+                planes.for_input(input_ids)?.to_dtype(DType::F32)? - f64::from(POSITION_ORIGIN)
+            })
+            .transpose()?;
+        if let Some(mtp) = self.text.mtp() {
+            mtp.record_planes(planes.as_ref())?;
+        }
+        let tables = match planes {
+            Some(planes) => self.rope.tables(&planes.flatten_from(1)?, embeds.dtype())?,
             None => {
                 let count = match text_decode_position_ids_from_context(input_ids, ctx)? {
                     Some(count) => Some(count),

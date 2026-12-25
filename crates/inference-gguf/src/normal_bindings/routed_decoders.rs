@@ -98,6 +98,10 @@ const LING3: Roles = &[
     ("ssm_g_a", "attention.g_proj"),
     ("ssm_beta", "attention.b_proj"),
     ("ssm_norm", "attention.o_norm"),
+    ("nextn.eh_proj", "eh_proj"),
+    ("nextn.enorm", "enorm"),
+    ("nextn.hnorm", "hnorm"),
+    ("layer_output_norm", "final_layernorm"),
 ];
 
 const FUSED_GATE_UP: &str = "ffn_gate_up_exps";
@@ -175,7 +179,7 @@ pub(super) fn routed_decoder_bindings(
         let Some((layer, role, suffix)) = parse_block_tensor(name) else {
             continue;
         };
-        if layer >= layers {
+        if layer >= layers && *loader != NormalLoaderType::BailingMoeV3 {
             continue;
         }
         let whole = GgufTensorBinding::tensor(name.clone());

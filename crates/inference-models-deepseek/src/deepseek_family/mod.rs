@@ -668,6 +668,7 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
             loading_isq,
             &attention_mechanism,
             model.stack_mapper(),
+            "self_attn",
         )?;
         let windowed = cfg.for_layer(cfg.num_hidden_layers).window.is_some();
         model = model.with_mtp(mtp).with_windowed_heads(windowed);
@@ -685,6 +686,7 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
     loading_isq: bool,
     attention_mechanism: &AttentionImplementation,
     stack_mapper: &dyn DeviceMapper,
+    attention: &'static str,
 ) -> Result<MtpHead<StandardMtpBlock<T, MoeOrMlp>>> {
     let mtp_idx = cfg.num_hidden_layers;
     let cfg = cfg.for_layer(mtp_idx);
@@ -719,7 +721,7 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
             Some(PagedAttention::new(T::paged_head_dim(cfg), device, None)?)
         }
     };
-    let self_attn = T::new_mtp(&ctx, rotary_emb, vb_mtp.pp("self_attn"), paged_attn)?;
+    let self_attn = T::new_mtp(&ctx, rotary_emb, vb_mtp.pp(attention), paged_attn)?;
     let mlp = if cfg.is_moe_layer(mtp_idx) && !names.dense_block {
         MoeOrMlp::Moe(Box::new(Moe::new(&ctx, vb_mtp.pp("mlp"), device.clone())?))
     } else {
@@ -790,7 +792,7 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
         embedding_norm: norm(vb_mtp.pp("enorm"))?,
         hidden_norm: norm(vb_mtp.pp("hnorm"))?,
         projection: eh_proj,
-        block: StandardMtpBlock::new(layer, "", NormNames::PRE, "self_attn", false),
+        block: StandardMtpBlock::new(layer, "", NormNames::PRE, attention, false),
         final_norm: Some(final_norm),
         names,
         lm_head: None,

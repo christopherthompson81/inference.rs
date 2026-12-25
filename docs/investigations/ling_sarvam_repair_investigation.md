@@ -304,3 +304,85 @@ needs `use_exllama`, which every constructor sets to false.
 
 Implication: nothing to fix; the kernels stay as they are and the test stays as a guard. Were they ever called, the order
 is not their only fault: they add into an output that is allocated without being zeroed.
+
+## Run 20 - 2026-12-25 01:48
+
+Question: which published Ling 3.x checkpoints carry MTP weights, what does the layer compute, and what can check it?
+
+Command: every inclusionAI Ling-3.x repository's `config.json`, safetensors index and shard headers (no weights), the
+published `modeling_bailing_moe_v3*.py`, vLLM 0.34's `bailing_moe_v3_mtp.py` and llama.cpp's `graph_mtp` for Ling.
+
+Finding: one layer at `model.layers.{num_hidden_layers}`, and no embedding or output head of its own.
+
+| Checkpoint | MTP layer | `num_nextn_predict_layers` |
+|---|---|---|
+| Ling-3.0-flash with its base, Fin and Sante siblings; also fp8, fp4, int4 | 42 | 1 |
+| Ling-3.0-tiny-base, -base-30T, -base-midtrain | 24 | 1 |
+| Ling-3.1-flash, its base and Sante sibling (fp8, MXFP4) | 72 | 1 |
+| Ling-3.2-air (VL, fp8) | 42 | 1 |
+| Ling-3.2-flash (VL, fp8) | 72 | absent; the README says the weights are there and off by default |
+| Ling-3.0-tiny, -fp8 | none | 0 |
+| Ling-3.0-tiny-int4 | none | 1 |
+| Ling-3.0-flash-VL and its fp8, fp4, int4, LingSante-3.1-air-VL | none | |
+
+Tensors: `eh_proj [h, 2h]`, `enorm`, `hnorm`, `final_layernorm`, then the names of a full-attention MoE layer (`attention.*`
+with `g_proj`, `mlp.*`). BF16 in the plain ones; the fp8 files scale `eh_proj` in 3.0-flash and keep it BF16 in 3.1 and 3.2.
+
+The three implementations agree: `eh_proj(cat[enorm(embedding of token p+1), hnorm(state of p after the stack's norm)])`,
+a gated rotary MLA layer over the MoE, always full attention, with K/V of its own at the target's positions, then
+`final_layernorm` and the shared `lm_head`. The normed output is what the next chained draft reads. The SwiGLU limit lists
+have one more entry than the stack has layers, the MTP layer's (10 in 3.2-flash). The VL model hands the layer the same
+rotary tables as the stack, images' rows and columns included.
+
+Implication: the shared DeepSeek head fits with `final_layernorm` and `attention` for names. KDA's state has no positions to
+trim, so rejected drafts are undone by replay, as in GLM-5.3-Flash. An absent `num_nextn_predict_layers` counts as one layer
+when `--mtp` asks, and a checkpoint without the weights stops the load. llama.cpp is the runnable reference: its server has
+to take the drafts of a trained tiny head. The one small checkpoint with the layer is Ling-3.0-tiny-base (16 GB in BF16).
+
+## Run 21 - 2026-12-25 02:26
+
+Question: does our MTP layer draft what the references draft, for text and after images?
+
+Command: `scripts/published_tiny_reference.py ... --only ling3_flash` and `scripts/small_vlm_tiny_reference.py --only
+ling3_vl`, which add a trained MTP layer to the two tiny checkpoints; then `cargo nextest run -p inference --test
+integration` on `ling3*` and `mtp_heads_draft_as_trained`, without and with `cuda`.
+
+Finding: 600 training steps left Ling's text head short (loss 9.2, a wanted token 2.1 behind), so it trains for 3000: the
+drafts lead by 2.58, and llama.cpp's server takes 16 of 16 with the same tokens. The stack's reference logits did not move.
+For the VL model the published layer is the reference: with an image before them its drafts lead by 4.1, and trail by 4.4
+when every token is a position of its own. All drafts are taken by us on CPU and CUDA, from safetensors, GGUF and UQFF.
+
+The first VL run failed outright: a drafted answer left the plain one. `ImagePromptProcessor` called every step after the
+prompt a plain decode, so the KDA layers kept nothing to go back to when verifying. It now asks for staged drafts as the
+other processors do. This reaches every image model on that processor. The only other one there that keeps a recurrent state
+and takes drafters is MiniCPM-V over Qwen3.5: its verify steps had the same wrong label, and no test of ours drafts with it.
+
+Breaks, each failing `ling3_answers_the_same_with_refused_drafts` or `ling3_vl_drafts_after_images`: no rewind of the KDA
+state (another answer), no image planes (2 of 3 drafts taken), plain decode for verify steps (another answer), `enorm` and
+`hnorm` swapped (9 of 24 taken). With both norms drawn near 1 a swap would hardly show, so Ling's are drawn uneven. An
+attempt to swap them through `MtpSpec` changed nothing: the shared DeepSeek builder names the two itself.
+
+Implication: UQFF, GGUF, images and host-offloaded experts (Q8_0 copies, a cache of 2 slots, CUDA) all draft. `--mtp` on a
+config with 0 layers, or with a layer whose weights are missing, stops the load with a message.
+
+## Run 22 - 2026-12-25 02:37
+
+Question: does a published checkpoint draft well, and is its answer the plain one?
+
+Command: `inference serve --format gguf` (dev build, `cuda`) on a Q4_K_M GGUF of Ling-3.0-tiny-base (4.7 GiB), RTX 3090,
+four greedy completions of up to 384 tokens, `--mtp` (1 draft) against none.
+
+Finding: 661 of 687 drafts taken (96%); 193 to 196 tok/s against 143; 6.6 GiB in use against 6.2. Three answers are the same
+over all 384 tokens. The fourth parts at token 22, where the first two candidates are 0.04 apart.
+
+One candidate there had moved by 0.37, so the top candidates' largest move per token was compared over 200 tokens:
+| | p90 | largest |
+|---|---|---|
+| plain decode against the same tokens as a prompt | 0.09 to 0.14 | 0.37 |
+| 1 draft against plain | 0.09 to 0.13 | 0.37 |
+| 3 drafts against plain (299 of 867 refused) | 0.07 to 0.10 | 0.36 |
+
+The moves do not grow along an answer. Implication: rounding between kernels, not a state left wrong by refused drafts.
+
+Seen beside it, with and without `--mtp`: stopping the server logs `step - Model failed with error: flashinfer_mla_decode
+metadata for 1 rows has request indices [2] ...` once, after the last answer. Not looked into.
