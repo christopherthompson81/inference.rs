@@ -1832,3 +1832,21 @@ Now the residual holds the rings, the head biases and offsets as the checkpoint 
 those names rather than by the config, and the indexer asks the UQFF too. The reload scores the prompt as the first
 load does, bit for bit. From reading alone: the residual still leaves out a table of plain or FP8 shards, so a UQFF
 of a ModelOpt checkpoint, or one published without the checkpoint's weights beside it, should fail the same way.
+
+## Run 64 - 2026-12-25 06:17
+
+Question: do the table's other forms fail as read in Run 63? The same tiny checkpoint with its table as one tensor, as
+three shards, as ModelOpt FP8 shards under one scale, and as a Q8_0 GGUF; each writes a UQFF that is loaded alone
+(`INFERENCE_TEST_CASE=ngram_table cargo nextest run -p inference --test integration -E
+'test(/qwen4exp_text_tiny::concurrent_cases/)'`).
+
+- All four: `PLE has neither an n-gram table nor its shards`. The earlier reload test gave the checkpoint's directory
+  beside the UQFF, which hid it.
+- Plain tables were in the file all the same: a UQFF write captures every layer, table shards among them, and stores
+  them as they are. Only the loader did not ask the UQFF for them, so UQFFs already written load now.
+- FP8 shards and a GGUF's mapped blocks were left out. The residual now holds the FP8 codes and scale by the
+  checkpoint's names, and the GGUF's blocks as `blocks`, `blocks_type` and `blocks_cols`.
+- A first version kept the plain table in the residual too and refused a write for shards with a scale each. Neither
+  was needed: the layers' own writer covers the first, and shards with a scale each do not load to begin with.
+
+Each reload scores the prompt as the first load does, and the table's bytes in the UQFF are the checkpoint's.

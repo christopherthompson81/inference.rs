@@ -3,12 +3,15 @@
 
 use std::sync::Arc;
 
-use inference_quant::{QuantMethod, ShardedVarBuilder, exl3::ring};
+use inference_quant::{
+    MappedBlocks, QuantMethod, STORED_BLOCKS, ShardedVarBuilder, StoredBlocks, exl3::ring,
+};
 use inference_tensor::{D, DType, Device, Result, Tensor};
 
 use super::config::{PleConfig, PleHash, TextConfig};
 use super::hyper::GroupedRmsNorm;
 use crate::kv_cache::RecurrentStatePool;
+use crate::layers::contains_tensor_or_weight_source;
 use crate::model::TokenWindow;
 use crate::utils::unvarbuilder::UnVarBuilder;
 
@@ -192,21 +195,27 @@ impl NgramLookup {
 }
 
 /// The n-gram table, one tensor (GGUF) or the checkpoint's row shards, kept on the host.
-struct NgramTable {
-    // (first row, rows, the shard)
-    shards: Vec<(usize, usize, Arc<dyn QuantMethod>)>,
+enum NgramTable {
+    // (first row, rows, the shard), one for a whole table
+    Shards(Vec<(usize, usize, Arc<dyn QuantMethod>)>),
     // a GGUF's table read in place from its mapping: tens of GB of which each token reads a few rows
-    mapped: Option<inference_quant::MappedBlocks>,
+    Mapped(MappedBlocks),
+    // the blocks of a GGUF's table in a UQFF written from it
+    Stored(StoredBlocks),
     // an EXL3 checkpoint's table, kept as exllamav3's trellis rings and decoded a row at a time
-    rings: Option<ring::NgramRings>,
+    Rings(ring::NgramRings),
     // a ModelOpt checkpoint's table: E4M3 row shards under one scale for the whole table
-    fp8: Option<Fp8Shards>,
+    Fp8(Fp8Shards),
 }
 
 struct Fp8Shards {
     // (first row, rows, the shard's E4M3 rows)
     shards: Vec<(usize, usize, Tensor)>,
-    scale: f64,
+    scale: f32,
+}
+
+fn shard_name(part: usize) -> String {
+    format!("shard_{part}.weight")
 }
 
 impl NgramTable {
@@ -228,48 +237,36 @@ impl NgramTable {
                 blocks.dims.len() == 2 && blocks.dims[0] >= rows && blocks.dims[1] == head_dim
             })
         {
-            return Ok(Self {
-                shards: Vec::new(),
-                mapped: Some(blocks),
-                rings: None,
-                fp8: None,
-            });
+            return Ok(Self::Mapped(blocks));
         }
-        // an EXL3 conversion's rings, from it or a UQFF of it, whose config names no EXL3; a recording checkpoint holds
-        // every name it is asked about
-        if vb.contains_tensor(&ring::ring_shard_name(0))
-            && !vb.contains_tensor("weight")
-            && !vb.contains_tensor("shard_0.weight")
-        {
-            return Ok(Self {
-                shards: Vec::new(),
-                mapped: None,
-                rings: Some(Self::load_rings(rows, head_dim, &vb)?),
-                fp8: None,
-            });
+        // a UQFF holds a plain table among its layers
+        let stored = |name: &str| contains_tensor_or_weight_source(&vb, name);
+        // a recording checkpoint holds every name it is asked about, so the plain names rule the others out
+        let plain = stored("weight") || stored(&shard_name(0));
+        // an EXL3 conversion's rings, from it or a UQFF of it, whose config names no EXL3
+        if !plain && vb.contains_tensor(&ring::ring_shard_name(0)) {
+            return Ok(Self::Rings(Self::load_rings(rows, head_dim, &vb)?));
         }
-        if vb.contains_tensor("weight") {
-            return Ok(Self {
-                shards: vec![(0, rows, table(vb, rows)?)],
-                mapped: None,
-                rings: None,
-                fp8: None,
-            });
+        if !plain && vb.contains_tensor(STORED_BLOCKS) {
+            let blocks = StoredBlocks::load(&vb)?;
+            let [stored_rows, cols] = blocks.dims();
+            if stored_rows < rows || cols != head_dim {
+                inference_tensor::bail!(
+                    "a stored n-gram table of {stored_rows} x {cols}, the hash needs {rows} x {head_dim}"
+                );
+            }
+            return Ok(Self::Stored(blocks));
         }
-        let parts = (0..)
-            .take_while(|part| vb.contains_tensor(&format!("shard_{part}.weight")))
-            .count();
+        if stored("weight") {
+            return Ok(Self::Shards(vec![(0, rows, table(vb, rows)?)]));
+        }
+        let parts = (0..).take_while(|part| stored(&shard_name(*part))).count();
         if parts == 0 {
             inference_tensor::bail!("PLE has neither an n-gram table nor its shards");
         }
         if vb.contains_tensor(TABLE_SCALE) && !vb.contains_tensor(&format!("shard_0.{TABLE_SCALE}"))
         {
-            return Ok(Self {
-                shards: Vec::new(),
-                mapped: None,
-                rings: None,
-                fp8: Some(Self::load_fp8(parts, head_dim, &vb)?),
-            });
+            return Ok(Self::Fp8(Self::load_fp8(parts, head_dim, &vb)?));
         }
         // the reference splits the table into equal row chunks, the last one shorter
         let chunk = rows.div_ceil(parts);
@@ -282,12 +279,7 @@ impl NgramTable {
             let first = shards.last().map_or(0, |(first, rows, _)| first + rows);
             shards.push((first, shard_rows, table(vb, shard_rows)?));
         }
-        Ok(Self {
-            shards,
-            mapped: None,
-            rings: None,
-            fp8: None,
-        })
+        Ok(Self::Shards(shards))
     }
 
     fn load_fp8(parts: usize, head_dim: usize, vb: &ShardedVarBuilder) -> Result<Fp8Shards> {
@@ -303,7 +295,7 @@ impl NgramTable {
         };
         let mut shards = Vec::with_capacity(parts);
         for part in 0..parts {
-            let shard = vb.get_unchecked_dtype(&format!("shard_{part}.weight"), DType::F8E4M3)?;
+            let shard = vb.get_unchecked_dtype(&shard_name(part), DType::F8E4M3)?;
             let (shard_rows, cols) = shard.dims2()?;
             if cols != head_dim {
                 inference_tensor::bail!(
@@ -313,10 +305,7 @@ impl NgramTable {
             let first = shards.last().map_or(0, |(first, rows, _)| first + rows);
             shards.push((first, shard_rows, shard));
         }
-        Ok(Fp8Shards {
-            shards,
-            scale: f64::from(scale),
-        })
+        Ok(Fp8Shards { shards, scale })
     }
 
     // exllamav3's quantized table (`shard_N.trellis` rings, a bias per hash head)
@@ -355,36 +344,58 @@ impl NgramTable {
 
     /// The rows `ids`, `[ids, head_dim]` at `dtype`, gathered on the host shard by shard.
     fn gather(&self, ids: &[u32], dtype: inference_tensor::DType) -> Result<Tensor> {
-        if let Some(rings) = &self.rings {
-            let dim = ring::NGRAM_ROW;
-            let mut rows = vec![0f32; ids.len() * dim];
-            rings.gather(ids, &mut rows)?;
-            return Tensor::from_vec(rows, (ids.len(), dim), &Device::Cpu)?.to_dtype(dtype);
+        let rows = |values: Vec<f32>| {
+            let cols = values.len() / ids.len().max(1);
+            Tensor::from_vec(values, (ids.len(), cols), &Device::Cpu)?.to_dtype(dtype)
+        };
+        match self {
+            Self::Rings(rings) => {
+                let mut values = vec![0f32; ids.len() * ring::NGRAM_ROW];
+                rings.gather(ids, &mut values)?;
+                rows(values)
+            }
+            Self::Mapped(blocks) => rows(blocks.gather_rows(ids)?),
+            Self::Stored(blocks) => rows(blocks.gather_rows(ids)?),
+            Self::Fp8(fp8) => {
+                let ranges = fp8.shards.iter().map(|(first, rows, _)| (*first, *rows));
+                gather_sharded(ids, ranges, |shard, local| {
+                    fp8.shards[shard]
+                        .2
+                        .index_select(local, 0)?
+                        .to_dtype(DType::F32)?
+                        .affine(f64::from(fp8.scale), 0.)?
+                        .to_dtype(dtype)
+                })
+            }
+            Self::Shards(shards) => {
+                if let [(_, _, table)] = shards.as_slice() {
+                    let ids = Tensor::from_vec(ids.to_vec(), (ids.len(),), &Device::Cpu)?;
+                    return table.embedding_forward(&ids, dtype);
+                }
+                let ranges = shards.iter().map(|(first, rows, _)| (*first, *rows));
+                gather_sharded(ids, ranges, |shard, local| {
+                    shards[shard].2.embedding_forward(local, dtype)
+                })
+            }
         }
-        if let Some(blocks) = &self.mapped {
-            let cols = blocks.dims[1];
-            return Tensor::from_vec(blocks.gather_rows(ids)?, (ids.len(), cols), &Device::Cpu)?
-                .to_dtype(dtype);
+    }
+
+    /// What a UQFF keeps of the table beside its layers, plain shards being such; `load` reads it back.
+    fn residual_tensors(&self) -> Result<Vec<(String, Tensor)>> {
+        match self {
+            Self::Shards(_) => Ok(Vec::new()),
+            Self::Rings(rings) => rings.tensors(),
+            Self::Mapped(blocks) => blocks.stored()?.tensors(),
+            Self::Stored(blocks) => blocks.tensors(),
+            Self::Fp8(fp8) => {
+                let shards = fp8.shards.iter().enumerate();
+                let scale = Tensor::new(&[fp8.scale], &Device::Cpu)?;
+                Ok(shards
+                    .map(|(part, (_, _, shard))| (shard_name(part), shard.clone()))
+                    .chain([(TABLE_SCALE.to_string(), scale)])
+                    .collect())
+            }
         }
-        if let Some(fp8) = &self.fp8 {
-            let ranges = fp8.shards.iter().map(|(first, rows, _)| (*first, *rows));
-            return gather_sharded(ids, ranges, |shard, local| {
-                fp8.shards[shard]
-                    .2
-                    .index_select(local, 0)?
-                    .to_dtype(DType::F32)?
-                    .affine(fp8.scale, 0.)?
-                    .to_dtype(dtype)
-            });
-        }
-        if let [(_, _, table)] = self.shards.as_slice() {
-            let ids = Tensor::from_vec(ids.to_vec(), (ids.len(),), &Device::Cpu)?;
-            return table.embedding_forward(&ids, dtype);
-        }
-        let ranges = self.shards.iter().map(|(first, rows, _)| (*first, *rows));
-        gather_sharded(ids, ranges, |shard, local| {
-            self.shards[shard].2.embedding_forward(local, dtype)
-        })
     }
 }
 
@@ -481,7 +492,7 @@ impl PleLayer {
             ple.head_dim(),
             vb_table.pp(TABLE_PATH[0]).pp(TABLE_PATH[1]),
         )?;
-        if let Some(rings) = &table.rings
+        if let NgramTable::Rings(rings) = &table
             && !rings
                 .head_offsets()
                 .iter()
@@ -847,12 +858,10 @@ impl PleLayer {
             "weight",
             self.conv.unsqueeze(1).expect("conv weight is 2-D"),
         );
-        if let Some(rings) = &self.lookup.table.rings {
-            let uvb = uvb.pp(TABLE_PATH[0]).pp(TABLE_PATH[1]);
-            for (name, tensor) in rings.tensors().expect("host tensors of known shapes") {
-                uvb.add_tensor(name, tensor);
-            }
-        }
+        let table = self.lookup.table.residual_tensors();
+        uvb.pp(TABLE_PATH[0])
+            .pp(TABLE_PATH[1])
+            .extend(table.expect("host tensors of known shapes"));
     }
 }
 
