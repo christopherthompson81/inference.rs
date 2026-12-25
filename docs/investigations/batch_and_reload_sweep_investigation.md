@@ -277,7 +277,7 @@ refuses 16 heads of 192? `every_decode_attention_build_matches_its_reference` sk
 that head size, and an F16 cache may refuse only 9 query heads a KV head, which split unevenly. It passes; so does all
 the rest. Quantized and F32 caches have builds missing at 192 for some shapes, which it still skips.
 
-## Run 22 - 2026-12-25 12:17 to 12:26
+## Run 24 - 2026-12-25 12:17 to 12:26
 
 All sweeps with `image_sizes_tiny` and the tests of the models the fixes touch (Llama 4, gpt-oss, Gemma 4, MiMo V2,
 Flash-Next, Qwen3.5, GLM 5 Next), each build in turn. Clippy with `-D warnings` is clean without features, with `cuda`
@@ -292,7 +292,7 @@ and with `vulkan`.
 3.8 GB of VRAM in use at the peak, with the desktop's 1 GB. The chunk sweep is at its limit of 20 s, so it decodes a
 step less, and Vulkan runs eight models at once.
 
-## Run 23 - 2026-12-25 12:44 to 12:56
+## Run 25 - 2026-12-25 12:44 to 12:56
 
 The Vulkan and CUDA sweeps beside another build and test run, which kept all cores busy. Do they hold when requests
 meet in other steps?
