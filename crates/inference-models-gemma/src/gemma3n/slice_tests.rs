@@ -1,19 +1,21 @@
 //! A UQFF written from a MatFormer slice, read back with no other weights.
 
-use std::collections::HashMap;
-use std::sync::{Arc, atomic::AtomicUsize};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, atomic::AtomicUsize};
 
 use anyhow::Result;
 use inference_nn::{
     attention::FlashParams,
+    device_map::{DeviceMapper, DummyDeviceMapper},
     loaders::IsqModelLoader,
     matformer::{MatformerConfig, MatformerSliceConfig, Slice},
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata},
     paged_attention::AttentionImplementation,
     testing::{PROMPT, metadata, synthesized, wrap},
+    utils::normal::TryIntoDType,
 };
 use inference_quant::{
-    ImmediateIsqConfig, IsqCaptureMode, IsqExecutorConfig, IsqType, PackFactor, QuantMethod,
+    Comm, ImmediateIsqConfig, IsqCaptureMode, IsqExecutorConfig, IsqType, PackFactor, QuantMethod,
     QuantizeOntoGuard, QuantizedWeightSource, Shard, ShardedVarBuilder, clear_immediate_isq,
     create_isq_executor, set_immediate_isq_config,
 };
@@ -105,9 +107,16 @@ fn slice() -> NormalLoadingMetadata {
     }
 }
 
-fn load(vb: ShardedVarBuilder) -> inference_tensor::Result<TextModel> {
+fn load_with(
+    vb: ShardedVarBuilder,
+    metadata: NormalLoadingMetadata,
+) -> inference_tensor::Result<TextModel> {
     let eager = AttentionImplementation::Eager;
-    TextModel::new(&config(), vb.pp(PREFIX), true, slice(), eager)
+    TextModel::new(&config(), vb.pp(PREFIX), true, metadata, eager)
+}
+
+fn load(vb: ShardedVarBuilder) -> inference_tensor::Result<TextModel> {
+    load_with(vb, slice())
 }
 
 fn logits(model: &TextModel) -> Result<Vec<f32>> {
@@ -157,5 +166,67 @@ fn a_uqff_of_a_slice_loads_alone() -> Result<()> {
     let error = want.iter().zip(&got).map(|(want, got)| (want - got).abs());
     let error = error.fold(0.0, f32::max);
     assert!(error <= LOGIT_TOLERANCE, "logits moved by {error}");
+    Ok(())
+}
+
+/// The layers a load asks a place for.
+#[derive(Debug, Default)]
+struct Asked {
+    weights: Mutex<BTreeSet<usize>>,
+    devices: Mutex<BTreeSet<usize>>,
+    comms: Mutex<BTreeSet<usize>>,
+}
+
+#[derive(Debug)]
+struct RecordingMapper(DummyDeviceMapper, Arc<Asked>);
+
+impl DeviceMapper for RecordingMapper {
+    fn map(&self, input: Tensor, layer: usize) -> inference_tensor::Result<Tensor> {
+        self.0.map(input, layer)
+    }
+    fn set_device(&self, layer: usize, vb: ShardedVarBuilder, isq: bool) -> ShardedVarBuilder {
+        self.1.weights.lock().unwrap().insert(layer);
+        self.0.set_device(layer, vb, isq)
+    }
+    fn device_for(&self, layer: usize, isq: bool) -> Option<&Device> {
+        self.1.devices.lock().unwrap().insert(layer);
+        self.0.device_for(layer, isq)
+    }
+    fn get_unique_devices(&self) -> Vec<Device> {
+        self.0.get_unique_devices()
+    }
+    fn cast_nm_device(&self, x: &Tensor, isq: bool) -> inference_tensor::Result<Tensor> {
+        self.0.cast_nm_device(x, isq)
+    }
+    fn set_nm_device(&self, vb: ShardedVarBuilder, isq: bool) -> ShardedVarBuilder {
+        self.0.set_nm_device(vb, isq)
+    }
+    fn num_device_mapping_layers(&self) -> usize {
+        self.0.num_device_mapping_layers()
+    }
+    fn get_comm_for(&self, layer: usize) -> inference_tensor::Result<Arc<Comm>> {
+        self.1.comms.lock().unwrap().insert(layer);
+        self.0.get_comm_for(layer)
+    }
+    fn get_min_dtype(&self, dtype: &dyn TryIntoDType) -> inference_tensor::Result<DType> {
+        self.0.get_min_dtype(dtype)
+    }
+}
+
+#[test]
+fn a_slices_layers_are_placed_by_their_place_in_it() -> Result<()> {
+    let nm_device = Device::Cpu;
+    let asked = Arc::new(Asked::default());
+    let mapper = RecordingMapper(DummyDeviceMapper { nm_device }, asked.clone());
+    let metadata = NormalLoadingMetadata {
+        mapper: Box::new(mapper),
+        ..slice()
+    };
+    load_with(synthesized(DType::F32, &Device::Cpu), metadata)?;
+
+    let layers = (0..LAYERS - SKIPPED.len()).collect::<BTreeSet<_>>();
+    for asked in [&asked.weights, &asked.devices, &asked.comms] {
+        assert_eq!(*asked.lock().unwrap(), layers);
+    }
     Ok(())
 }

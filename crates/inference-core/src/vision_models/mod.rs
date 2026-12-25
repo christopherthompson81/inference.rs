@@ -15,8 +15,8 @@ macro_rules! processor_factory {
                 $processor_config: Option<$crate::vision_models::processor_config::ProcessorConfig>,
                 $preprocessor_config: $crate::vision_models::preprocessor_config::PreProcessorConfig,
                 $max_edge: Option<u32>,
-            ) -> std::sync::Arc<dyn $crate::pipeline::Processor + Send + Sync> {
-                $body
+            ) -> anyhow::Result<std::sync::Arc<dyn $crate::pipeline::Processor + Send + Sync>> {
+                Ok($body)
             }
         })+
     };

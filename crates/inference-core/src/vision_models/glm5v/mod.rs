@@ -13,7 +13,7 @@ const GLM5V_SPECIAL_TOKENS: &[&str] = &[
 const GLM5V_IMAGE_PLACEHOLDER: &str = "<|begin_of_image|><|image|><|end_of_image|>";
 
 processor_factory!(Glm5vLoader => |model_config, _, _, _| {
-    let cfg = Config::from_json(model_config).expect("Failed to parse GLM-5V config");
+    let cfg = Config::from_json(model_config)?;
     media_processor_with_placeholder(
         Glm5vInputsProcessor::new(cfg),
         GLM5V_SPECIAL_TOKENS,

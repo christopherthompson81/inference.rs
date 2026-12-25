@@ -8,7 +8,7 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor_with_placeholder;
 
 processor_factory!(Granite4VisionLoader => |model_config, _, _, _| {
-    let cfg = Config::from_json(model_config).expect("Failed to parse Granite 4 Vision config");
+    let cfg = Config::from_json(model_config)?;
     // the chat template writes one `<image>` per image, which the inputs processor expands to its tokens
     media_processor_with_placeholder(
         Granite4VisionInputsProcessor::new(cfg),

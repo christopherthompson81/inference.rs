@@ -159,7 +159,7 @@ fn check_longest_image(
 ) {
     let processor = PreProcessorConfig::from_processor_config_json(processor).unwrap();
     let longest = |max_edge| {
-        let longest = loader.longest_image_tokens(config, &processor, max_edge);
+        let longest = loader.longest_media_tokens(config, &processor, max_edge);
         longest.unwrap().unwrap()
     };
     let made = |max_edge| {

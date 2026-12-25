@@ -8,7 +8,7 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor;
 
 processor_factory!(HunYuanVLLoader => |model_config, _, _, _| {
-    let cfg = HunyuanVlConfig::read(model_config).expect("The loader checked the HunyuanVL config");
+    let cfg = HunyuanVlConfig::read(model_config)?;
     let prompt = HunyuanImagePrompt::new(&cfg);
     media_processor(ImagePromptProcessor(Box::new(prompt)), &[], MessagesAction::Keep)
 });

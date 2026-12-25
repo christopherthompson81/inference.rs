@@ -25,7 +25,7 @@ const KIMI_K25_IMAGE_PLACEHOLDER: &str =
     "<|media_begin|>image<|media_content|><|media_pad|><|media_end|>";
 
 processor_factory!(KimiVlLoader => |model_config, _, _, _| {
-    let cfg = Config::from_json(model_config).expect("Failed to parse Kimi-VL config");
+    let cfg = Config::from_json(model_config)?;
     media_processor_with_placeholder(
         KimiVlInputsProcessor::new(cfg, KimiVlVariant::KimiVl),
         KIMI_VL_SPECIAL_TOKENS,
@@ -35,7 +35,7 @@ processor_factory!(KimiVlLoader => |model_config, _, _, _| {
 });
 
 processor_factory!(KimiK25Loader => |model_config, _, _, _| {
-    let cfg = Config::from_json(model_config).expect("Failed to parse Kimi-K2.5 config");
+    let cfg = Config::from_json(model_config)?;
     media_processor_with_placeholder(
         KimiVlInputsProcessor::new(cfg, KimiVlVariant::KimiK25),
         KIMI_K25_SPECIAL_TOKENS,

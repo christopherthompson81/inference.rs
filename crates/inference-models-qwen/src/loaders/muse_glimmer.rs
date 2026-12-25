@@ -126,7 +126,7 @@ impl IsqModelLoader for MuseGlimmerLoader {
 }
 
 impl DeviceMappedModelLoader for MuseGlimmerLoader {
-    fn longest_image_tokens(
+    fn longest_media_tokens(
         &self,
         config: &str,
         preprocessor: &PreProcessorConfig,

@@ -175,9 +175,9 @@ pub struct PagedAttentionConfig {
     /// The prompt chunk the scheduler was told to run (`--max-prefill-chunk-tokens`), which a load sizes for in place
     /// of planning one.
     pub prompt_chunk_tokens: Option<usize>,
-    /// The longest image the model's processor makes, which a sliding group's pool holds whole; `None` where its usual
-    /// size does.
-    pub longest_image_tokens: Option<usize>,
+    /// The longest image or clip the model's processor makes, which a sliding group's pool holds whole; `None` where
+    /// its usual size does.
+    pub longest_media_tokens: Option<usize>,
     /// The rows a speculative verify step runs a sequence (the anchor and its drafts), 1 without a proposer: the load
     /// reserves what each row past the first holds in its captured graphs.
     pub speculative_query_rows: usize,
@@ -233,11 +233,12 @@ pub struct SlidingDemand {
     pub sequences: Option<usize>,
     pub prompt_chunk_tokens: Option<usize>,
     pub verify_rows: usize,
-    pub longest_image_tokens: Option<usize>,
+    pub longest_media_tokens: Option<usize>,
 }
 
 impl SlidingDemand {
-    /// The pool's blocks: the sequences' own, or as many as one request holds while its longest image goes in whole.
+    /// The pool's blocks: the sequences' own, or as many as one request holds while its longest image or clip goes in
+    /// whole.
     pub fn pool_blocks(&self, window: usize, block_size: usize) -> usize {
         // shorter chunks leave the pool its size: an image or a clip goes in whole and borrows what they do not need
         let prompt_chunk = (self.prompt_chunk_tokens)
@@ -246,11 +247,11 @@ impl SlidingDemand {
             });
         let per_sequence =
             sliding_blocks_per_sequence(window, prompt_chunk, self.verify_rows, block_size);
-        let image = (self.longest_image_tokens).map_or(0, |tokens| {
+        let media = (self.longest_media_tokens).map_or(0, |tokens| {
             sliding_blocks_per_sequence(window, tokens, 0, block_size)
         });
         // and the pool's null block
-        (self.sequences() * per_sequence).max(image) + 1
+        (self.sequences() * per_sequence).max(media) + 1
     }
 
     fn sequences(&self) -> usize {
@@ -298,7 +299,7 @@ impl PagedAttentionConfig {
             need_floor: false,
             draft_head_isq: None,
             prompt_chunk_tokens: None,
-            longest_image_tokens: None,
+            longest_media_tokens: None,
             speculative_query_rows: 1,
             speculative_auto_depth: false,
             drafter_windows: None,
@@ -448,7 +449,7 @@ impl PagedAttentionConfig {
             sequences: self.serving_capacity,
             prompt_chunk_tokens: self.prompt_chunk_tokens,
             verify_rows: self.speculative_query_rows,
-            longest_image_tokens: self.longest_image_tokens,
+            longest_media_tokens: self.longest_media_tokens,
         }
     }
 }
@@ -634,8 +635,8 @@ pub const KV_CACHE_NOT_ENOUGH_MEMORY: &str = "not enough memory is left";
 /// compete with the OS and CPU for the same physical RAM. On CUDA this is ignored.
 /// If `None` on Metal, falls back to `config.max_seq_len()`.
 ///
-/// A sliding pool made larger for the model's longest image goes back to its usual size where the memory set does not
-/// hold both it and that image's own context.
+/// A sliding pool made larger for the model's longest image or clip goes back to its usual size where the memory set
+/// does not hold both it and that item's own context.
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_cache_config(
     mem_gpu: MemoryGpuConfig,
@@ -652,9 +653,9 @@ pub fn calculate_cache_config(
     max_num_tokens: Option<usize>,
     kv_on_host: bool,
 ) -> anyhow::Result<CacheConfig> {
-    let sized = |longest_image_tokens, silent| {
+    let sized = |longest_media_tokens, silent| {
         let mut reservations = memory_reservations;
-        reservations.sliding.longest_image_tokens = longest_image_tokens;
+        reservations.sliding.longest_media_tokens = longest_media_tokens;
         sized_cache_config(
             mem_gpu,
             reservations,
@@ -671,20 +672,20 @@ pub fn calculate_cache_config(
             kv_on_host,
         )
     };
-    let image = memory_reservations.sliding.longest_image_tokens;
-    if let Some(image) = image.filter(|_| sliding_kv_group(config).is_some()) {
-        // no image is longer than the context asked for
-        let image = match mem_gpu {
-            MemoryGpuConfig::ContextSize(tokens) => image.min(tokens),
-            _ => image,
+    let media = memory_reservations.sliding.longest_media_tokens;
+    if let Some(media) = media.filter(|_| sliding_kv_group(config).is_some()) {
+        // no item is longer than the context asked for
+        let media = match mem_gpu {
+            MemoryGpuConfig::ContextSize(tokens) => media.min(tokens),
+            _ => media,
         };
-        let fits = |cache: &CacheConfig| cache.num_gpu_blocks * cache.block_size >= image;
-        if sized(Some(image), true).as_ref().is_ok_and(fits) {
-            return sized(Some(image), silent);
+        let fits = |cache: &CacheConfig| cache.num_gpu_blocks * cache.block_size >= media;
+        if sized(Some(media), true).as_ref().is_ok_and(fits) {
+            return sized(Some(media), silent);
         }
         if !silent {
             info!(
-                "No memory for a sliding-window pool that holds the longest image, {image} tokens"
+                "No memory for a sliding-window pool that holds the longest image or clip, {media} tokens"
             );
         }
     }

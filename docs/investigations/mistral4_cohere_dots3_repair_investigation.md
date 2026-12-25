@@ -409,3 +409,27 @@ refused whatever the pool holds.
 DiffusionGemma, Gemma 3n, Mistral 3, Phi and LLaVA name one window for all layers and have no pool of windows.
 
 Implication: not covered: clips. Gemma 4 allows 750 tokens a clip and MERaLiON-2 has windows too; neither is in the size.
+
+## Run 25 - 2026-12-25 01:21
+
+Question: do the longest clips of Gemma 4 and MERaLiON-2 fit their sliding pools when serving one sequence?
+
+Command: `gemma4_sliding_pool_holds_the_longest_clip` (a 400 s clip through the audio processor, E2B's published config) and
+`meralion2_sliding_pool_holds_the_longest_clip` (the published window and speech settings).
+
+Finding: no, a fault for both. A clip goes in whole as an image does.
+
+| model | longest clip, tokens | window | blocks of 32 it had | needs |
+|---|---|---|---|---|
+| Gemma 4 E2B, E4B | 750 (30 s) | 512 | 34 | 42 |
+| Gemma 4 12B | 750 (30 s, a token a frame) | 1024 | 50 | 58 |
+| MERaLiON-2 3B, 10B | 1000 (10 chunks of 100) | 4096 | 146 | 162 |
+
+It takes a clip behind a window full of other text, so at the published settings with `--max-seqs 1` alone; the default four
+sequences have room.
+
+Change: the loaders say their longest image, video frame or clip (`longest_media_tokens`, which was the image only). Without
+the clips the pool test fails at 280 for 750 tokens, and at 146 blocks for 162.
+
+Not covered: MiMo V2, dots3-note and Muse Spark set no limit to a clip, so nothing can be said for them; one too long is still
+refused with the flags that help. Muse Spark's and MiMo's pools hold their images, of 4096 and 8192 tokens.

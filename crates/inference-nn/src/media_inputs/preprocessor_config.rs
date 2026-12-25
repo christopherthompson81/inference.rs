@@ -65,6 +65,7 @@ pub struct PreProcessorConfig {
     pub max_tiles: Option<usize>,
     pub min_image_tokens: Option<usize>,
     pub max_image_tokens: Option<usize>,
+    pub max_soft_tokens: Option<usize>,
     pub max_video_frame_tokens: Option<usize>,
     pub num_frames: Option<usize>,
     pub video_compression_ratio: Option<usize>,
@@ -73,6 +74,7 @@ pub struct PreProcessorConfig {
     pub use_thumbnail: Option<bool>,
     pub max_num_tiles: Option<usize>,
 
+    pub audio_seq_length: Option<usize>,
     pub audio_compression_rate: Option<usize>,
     pub audio_downsample_rate: Option<usize>,
     pub audio_feat_stride: Option<usize>,
@@ -184,7 +186,10 @@ impl PreProcessorConfig {
     pub fn from_processor_config_json(json: &str) -> serde_json::Result<Self> {
         let value: Value = serde_json::from_str(json)?;
         let mut merged = Self::shared_settings(&value);
-        for section in ["video_processor", "image_processor", "feature_extractor"] {
+        Self::merge_processor_section(&mut merged, &value, "video_processor");
+        // a frame's budget is not an image's
+        merged.remove("max_soft_tokens");
+        for section in ["image_processor", "feature_extractor"] {
             Self::merge_processor_section(&mut merged, &value, section);
         }
         Ok(Self {

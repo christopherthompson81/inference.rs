@@ -5,7 +5,7 @@ use inference_nn::utils::varbuilder_utils::DeviceForLoadTensor;
 
 use crate::meralion2::{
     MERaLiON2Config, MERaLiON2Model,
-    inputs_processor::{CHUNK_TOKENS, instruction},
+    inputs_processor::{CHUNK_TOKENS, MAX_CLIP_TOKENS, instruction},
 };
 
 const TEXT_LAYER_INDEX_PATTERN: &str = r"text_decoder\.model\.layers\.(\d+)\.";
@@ -94,6 +94,14 @@ impl IsqModelLoader for MERaLiON2Loader {
 }
 
 impl DeviceMappedModelLoader for MERaLiON2Loader {
+    fn longest_media_tokens(
+        &self,
+        _config: &str,
+        _preprocessor: &PreProcessorConfig,
+        _max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        Ok(Some(MAX_CLIP_TOKENS))
+    }
     fn mapped_max_act_size_elems(
         &self,
         config: &str,

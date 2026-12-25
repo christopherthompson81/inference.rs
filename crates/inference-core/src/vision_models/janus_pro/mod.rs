@@ -13,7 +13,7 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::MediaProcessor;
 
 processor_factory!(JanusProLoader => |model_config, processor_config, _, _| {
-    let cfg = JanusProConfig::from_json(model_config).expect("Failed to parse Janus Pro config");
+    let cfg = JanusProConfig::from_json(model_config)?;
     // a GGUF pair has no processor config to say so
     let system_prompt = processor_config
         .and_then(|config| config.use_default_system_prompt)

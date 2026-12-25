@@ -6,7 +6,7 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor;
 
 processor_factory!(UltravoxLoader => |model_config, _, _, _| {
-    let cfg = UltravoxConfig::from_json(model_config).expect("Failed to parse Ultravox config");
+    let cfg = UltravoxConfig::from_json(model_config)?;
     media_processor(
         UltravoxInputsProcessor::new(cfg),
         &[AUDIO_TOKEN],

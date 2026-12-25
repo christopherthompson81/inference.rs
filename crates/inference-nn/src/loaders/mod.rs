@@ -237,9 +237,9 @@ pub trait DeviceMappedModelLoader {
     fn prompt_activation_bytes_per_token(&self, _config: &str) -> Result<Option<usize>> {
         Ok(None)
     }
-    /// The tokens of the longest image the processor makes, for a model whose sliding pool at its usual size may be too
-    /// short for one.
-    fn longest_image_tokens(
+    /// The tokens of the longest image or clip the processor makes, for a model whose sliding pool at its usual size
+    /// may be too short for one.
+    fn longest_media_tokens(
         &self,
         _config: &str,
         _preprocessor: &PreProcessorConfig,

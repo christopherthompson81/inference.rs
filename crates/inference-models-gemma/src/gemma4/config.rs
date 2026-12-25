@@ -2,7 +2,14 @@ use serde::Deserialize;
 
 use inference_quant::QuantizedConfig;
 
+use super::audio_processing::MAX_AUDIO_SAMPLES;
+use crate::media_inputs::preprocessor_config::PreProcessorConfig;
 use crate::{layers::Activation, serde_default_fn};
+
+// what the published image and video processors accept as `max_soft_tokens`
+const SOFT_TOKEN_BUDGETS: &[usize] = &[70, 140, 280, 560, 1120];
+const DEFAULT_VIDEO_SOFT_TOKENS: usize = 70;
+const DEFAULT_AUDIO_SOFT_TOKENS: usize = 750;
 
 // Rope parameter structs
 
@@ -211,7 +218,38 @@ pub struct Gemma4VisionConfig {
     pub rope_parameters: Option<Gemma4RopeParameters>,
 }
 
+/// The `max_soft_tokens` of a processor config's image or video settings, refused where the published processor does.
+fn max_soft_tokens(settings: &PreProcessorConfig) -> anyhow::Result<Option<usize>> {
+    if let Some(tokens) = settings.max_soft_tokens
+        && !SOFT_TOKEN_BUDGETS.contains(&tokens)
+    {
+        anyhow::bail!("`max_soft_tokens` must be one of {SOFT_TOKEN_BUDGETS:?}, got {tokens}");
+    }
+    Ok(settings.max_soft_tokens)
+}
+
+/// The most tokens a video frame takes.
+pub fn frame_soft_tokens(processor: &PreProcessorConfig) -> anyhow::Result<usize> {
+    let tokens = (processor.video.as_deref())
+        .map(max_soft_tokens)
+        .transpose()?;
+    Ok(tokens.flatten().unwrap_or(DEFAULT_VIDEO_SOFT_TOKENS))
+}
+
+/// The most tokens a clip takes.
+pub fn clip_soft_tokens(processor: &PreProcessorConfig) -> usize {
+    processor
+        .audio_seq_length
+        .unwrap_or(DEFAULT_AUDIO_SOFT_TOKENS)
+}
+
 impl Gemma4VisionConfig {
+    /// The most tokens an image takes: the processor config's value, the only one the published processor reads, or
+    /// this config's without one.
+    pub fn image_soft_tokens(&self, processor: &PreProcessorConfig) -> anyhow::Result<usize> {
+        Ok(max_soft_tokens(processor)?.unwrap_or(self.default_output_length))
+    }
+
     pub fn hidden_size(&self) -> usize {
         self.mm_embed_dim.unwrap_or(self.hidden_size)
     }
@@ -452,6 +490,27 @@ impl<'de> Deserialize<'de> for Gemma4Config {
 }
 
 impl Gemma4Config {
+    /// The tokens of the longest image, video frame or clip the processor makes.
+    pub fn longest_media_tokens(
+        &self,
+        processor: &PreProcessorConfig,
+    ) -> anyhow::Result<Option<usize>> {
+        let seen = match &self.vision_config {
+            Some(vision) => {
+                Some((vision.image_soft_tokens(processor)?).max(frame_soft_tokens(processor)?))
+            }
+            None => None,
+        };
+        let heard = self.audio_config.as_ref().map(|audio| {
+            // the unified model takes one frame a token of all the processor keeps of a clip
+            match self.is_unified() {
+                true => MAX_AUDIO_SAMPLES.div_ceil(audio.input_feat_size()),
+                false => clip_soft_tokens(processor),
+            }
+        });
+        Ok(seen.max(heard))
+    }
+
     pub fn is_unified(&self) -> bool {
         self.architectures.iter().any(|arch| {
             arch == "Gemma4UnifiedForConditionalGeneration" || arch == "Gemma4UnifiedForCausalLM"

@@ -23,6 +23,7 @@ use inference_nn::paged_attention::{self, SlidingDemand};
 const CONFIG_FILE: &str = "config.json";
 const SENTENCE_TRANSFORMERS_CONFIG: &str = "config_sentence_transformers.json";
 const PREPROCESSOR_CONFIG: &str = "preprocessor_config.json";
+const PROCESSOR_CONFIG: &str = "processor_config.json";
 const TOKENIZER_FILE: &str = "tokenizer.json";
 
 #[derive(Debug, Clone, Copy, Serialize, inference_json::FromJson)]
@@ -239,6 +240,10 @@ fn load_config_artifacts(
     let preprocessor = read(model_id, hf_revision.clone(), PREPROCESSOR_CONFIG)
         .ok()
         .and_then(|json| serde_json::from_str(&json).ok())
+        .or_else(|| {
+            let json = read(model_id, hf_revision.clone(), PROCESSOR_CONFIG).ok()?;
+            PreProcessorConfig::from_processor_config_json(&json).ok()
+        })
         .unwrap_or_default();
     let sentence_transformers =
         read(model_id, hf_revision.clone(), SENTENCE_TRANSFORMERS_CONFIG).is_ok();
@@ -427,7 +432,7 @@ fn calculate_max_context(
     available_vram_bytes: u64,
     dtype: DType,
     paged_attn: bool,
-    longest_image_tokens: Option<usize>,
+    longest_media_tokens: Option<usize>,
 ) -> Result<(usize, bool)> {
     let model_cfg = loader.model_config(config)?;
     let native_max_seq_len = model_cfg.max_seq_len();
@@ -456,20 +461,20 @@ fn calculate_max_context(
         };
         let block = paged_attention::DEFAULT_PAGED_ATTENTION_BLOCK_SIZE;
         let per_token = elems(false) * dtype_size;
-        let pool_bytes = |longest_image_tokens| {
+        let pool_bytes = |longest_media_tokens| {
             let demand = SlidingDemand {
-                longest_image_tokens,
+                longest_media_tokens,
                 ..Default::default()
             };
             group.as_ref().map_or(0, |group| {
                 elems(true) * dtype_size * demand.pool_blocks(group.window, block) * block
             })
         };
-        // the load sizes the pool for the image only where the image's own context fits beside it
-        let image = longest_image_tokens.filter(|&image| {
-            pool_bytes(Some(image)) + image * per_token <= remaining_bytes as usize
+        // the load sizes the pool for the longest image or clip only where that item's own context fits beside it
+        let media = longest_media_tokens.filter(|&media| {
+            pool_bytes(Some(media)) + media * per_token <= remaining_bytes as usize
         });
-        (per_token, pool_bytes(image))
+        (per_token, pool_bytes(media))
     } else {
         let per_layer =
             2 * model_cfg.num_kv_heads() * model_cfg.k_head_dim().max(model_cfg.v_head_dim());
@@ -589,7 +594,7 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
         }
         _ => None,
     };
-    let longest_image_tokens = loader.longest_image_tokens(&config, &preprocessor, max_edge)?;
+    let longest_media_tokens = loader.longest_media_tokens(&config, &preprocessor, max_edge)?;
 
     // Get preferred candidates based on profile (for determining recommendation)
     let preferred_candidates: Vec<Option<IsqType>> =
@@ -678,7 +683,7 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
             avail_vram_bytes,
             dtype,
             paged_attn,
-            longest_image_tokens,
+            longest_media_tokens,
         )
         .unwrap_or((0, false));
 
@@ -770,4 +775,20 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
         warnings,
         notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_settings_are_read_from_a_processor_config_too() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE), "{}").unwrap();
+        let settings = r#"{"image_processor": {"max_soft_tokens": 1120}}"#;
+        std::fs::write(dir.path().join(PROCESSOR_CONFIG), settings).unwrap();
+        let model = dir.path().to_str().unwrap();
+        let artifacts = load_config_artifacts(model, &TokenSource::None, None, None).unwrap();
+        assert_eq!(artifacts.preprocessor.max_soft_tokens, Some(1120));
+    }
 }

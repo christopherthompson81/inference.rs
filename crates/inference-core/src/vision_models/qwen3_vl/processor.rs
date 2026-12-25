@@ -45,7 +45,9 @@ mod tests {
     #[test]
     fn only_qwen_vl_takes_grounding_tokens_from_messages() {
         let allowed = |loader: &dyn MultimodalProcessorFactory| {
-            let processor = loader.get_processor("{}", None, Default::default(), None);
+            let processor = loader
+                .get_processor("{}", None, Default::default(), None)
+                .unwrap();
             processor.user_control_tokens().to_vec()
         };
         let vl: [&dyn MultimodalProcessorFactory; 4] = [

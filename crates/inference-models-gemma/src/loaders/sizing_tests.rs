@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 
+use inference_audio::AudioInput;
 use inference_nn::paged_attention::{
     CacheMemoryReservations, MemoryGpuConfig, PagedCacheLayers, PagedCacheType, SlidingDemand,
     calculate_cache_config,
@@ -10,8 +11,10 @@ use inference_nn::testing::{LoaderSizing, loader_sizing};
 use inference_tensor::Device;
 
 use super::*;
+use crate::gemma4::audio_processing::AudioProcessor;
 use crate::gemma4::config::Gemma4BidirectionalAttention;
-use crate::gemma4::inputs_processor::Gemma4ImageProcessor;
+use crate::gemma4::inputs_processor::{Gemma4ImageProcessor, audio_soft_tokens};
+use crate::meralion2::inputs_processor::clip_tokens;
 
 const HIDDEN: usize = 64;
 const HEADS: usize = 4;
@@ -117,14 +120,14 @@ fn gemma4_e2b_layer_types() -> Vec<&'static str> {
 const GEMMA4_WINDOW: usize = 512;
 const BLOCK: usize = 32;
 
-fn gemma4_pool(config: &str, sequences: usize) -> usize {
-    let image = Gemma4Loader
-        .longest_image_tokens(config, &PreProcessorConfig::default(), None)
+fn pool(loader: &dyn DeviceMappedModelLoader, config: &str, sequences: usize) -> usize {
+    let longest = loader
+        .longest_media_tokens(config, &PreProcessorConfig::default(), None)
         .unwrap();
     let reservations = CacheMemoryReservations {
         sliding: SlidingDemand {
             sequences: Some(sequences),
-            longest_image_tokens: image,
+            longest_media_tokens: longest,
             ..Default::default()
         },
         ..Default::default()
@@ -136,7 +139,7 @@ fn gemma4_pool(config: &str, sequences: usize) -> usize {
         DType::BF16,
         PagedCacheType::Auto,
         &PagedCacheLayers::default(),
-        &*Gemma4Loader.model_config(config).unwrap(),
+        &*loader.model_config(config).unwrap(),
         &Device::Cpu,
         &[],
         true,
@@ -154,7 +157,7 @@ fn gemma4_names_its_longest_image() {
     for budget in [280, 560, 1120] {
         let config = gemma4_e2b(budget);
         let longest = Gemma4Loader
-            .longest_image_tokens(&config, &PreProcessorConfig::default(), None)
+            .longest_media_tokens(&config, &PreProcessorConfig::default(), None)
             .unwrap();
         assert_eq!(longest, Some(budget));
 
@@ -185,10 +188,67 @@ fn gemma4_names_its_longest_image() {
 fn gemma4_sliding_pool_holds_a_raised_image_budget() {
     // the window and a 512-token chunk, a block they straddle, the null block
     const ONE: usize = (GEMMA4_WINDOW + 512) / BLOCK + 2;
-    assert_eq!(gemma4_pool(&gemma4_e2b(280), 1), ONE);
+    assert_eq!(pool(&Gemma4Loader, &gemma4_e2b(280), 1), ONE);
     assert_eq!(
-        gemma4_pool(&gemma4_e2b(1120), 1),
+        pool(&Gemma4Loader, &gemma4_e2b(1120), 1),
         (GEMMA4_WINDOW + 1120) / BLOCK + 2
     );
-    assert_eq!(gemma4_pool(&gemma4_e2b(1120), 4), 4 * (ONE - 1) + 1);
+    assert_eq!(pool(&Gemma4Loader, &gemma4_e2b(1120), 4), 4 * (ONE - 1) + 1);
+}
+
+const LONG_CLIP_SECONDS: usize = 400;
+
+fn long_clip() -> AudioInput {
+    const SAMPLE_RATE: u32 = 16_000;
+    AudioInput {
+        samples: vec![0.0; LONG_CLIP_SECONDS * SAMPLE_RATE as usize],
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+    }
+}
+
+#[test]
+fn gemma4_sliding_pool_holds_the_longest_clip() -> Result<()> {
+    const FRAME: usize = 640;
+    let clip = [long_clip()];
+    let audio = AudioProcessor::new(&PreProcessorConfig::default());
+    let (_, _, mel_frames) = audio.process_audios(&clip, &Device::Cpu)?;
+    let (_, _, raw_frames) = audio.process_raw_frame_audios(&clip, &Device::Cpu, FRAME)?;
+    let made = audio_soft_tokens(mel_frames[0]);
+    assert_eq!(made, raw_frames[0]);
+
+    let mut config: Value = serde_json::from_str(&gemma4_e2b(280))?;
+    config["audio_config"] = json!({"model_type": "gemma4_audio"});
+    let longest = |config: &Value, processor: &str| {
+        let processor = PreProcessorConfig::from_processor_config_json(processor)?;
+        Gemma4Loader.longest_media_tokens(&config.to_string(), &processor, None)
+    };
+    assert_eq!(longest(&config, "{}")?, Some(made));
+    assert_eq!(longest(&config, r#"{"audio_seq_length": 300}"#)?, Some(300));
+    let blocks = (GEMMA4_WINDOW + made).div_ceil(BLOCK) + 2;
+    assert_eq!(pool(&Gemma4Loader, &config.to_string(), 1), blocks);
+
+    config["model_type"] = json!("gemma4_unified");
+    config["audio_config"] = json!({"audio_embed_dim": FRAME});
+    assert_eq!(longest(&config, "{}")?, Some(made));
+    Ok(())
+}
+
+#[test]
+fn meralion2_sliding_pool_holds_the_longest_clip() {
+    const WINDOW: usize = 4096;
+    let mut text = gemma2_text();
+    text["sliding_window"] = json!(WINDOW);
+    text["max_position_embeddings"] = json!(8192);
+    let config = json!({
+        "text_config": text, "speech_mlp_scale_factor": 15, "speech_token_index": 255999,
+        "speech_config": {
+            "d_model": 1280, "encoder_layers": 32, "encoder_attention_heads": 20, "encoder_ffn_dim": 5120,
+            "num_mel_bins": 128, "max_source_positions": 1500, "activation_function": "gelu",
+        },
+    })
+    .to_string();
+    let made = clip_tokens(long_clip().samples.len());
+    let blocks = (WINDOW + made).div_ceil(BLOCK) + 2;
+    assert_eq!(pool(&MERaLiON2Loader, &config, 1), blocks);
 }

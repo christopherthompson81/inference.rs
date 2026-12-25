@@ -150,7 +150,7 @@ fn preprocess(name: &str, config: &Value, image: DynamicImage, device: &Device) 
         "mllama" => pixels!(MLlamaImageProcessor::default()),
         "paddleocr_vl" => Ok(preprocess_decoded(&image, device)?.0),
         "phi3_vision" => pixels!(Phi3InputsProcessor::default()),
-        "phi4" => pixels!(Phi4MMInputsProcessor::new(&settings)),
+        "phi4" => pixels!(Phi4MMInputsProcessor::new(&settings).unwrap()),
         other => unreachable!("no processor for {other}"),
     }
 }

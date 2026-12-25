@@ -64,9 +64,7 @@ macro_rules! llava_loader {
             fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
                 Arc::new(LLaVAPrefixer)
             }
-            fn modalities(&self, config: &str) -> Result<Modalities> {
-                // the first call of a load that can fail; the processor made next panics on a config it cannot read
-                LLaVAConfig::from_json(config)?;
+            fn modalities(&self, _config: &str) -> Result<Modalities> {
                 Ok(Modalities {
                     input: vec![SupportedModality::Text, SupportedModality::Vision],
                     output: vec![SupportedModality::Text],

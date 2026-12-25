@@ -721,9 +721,37 @@ fn mllama_enables_paged_attention_without_prefix_caching() {
 #[test]
 fn llama4_processor_uses_defaults_without_processor_config() {
     let loader = VLlama4Loader;
-    let processor = loader.get_processor("", None, PreProcessorConfig::default(), None);
+    let processor = loader
+        .get_processor("", None, PreProcessorConfig::default(), None)
+        .unwrap();
 
     assert!(!processor.get_special_tokens().is_empty());
+}
+
+macro_rules! every_type {
+    ($($variant:ident { $($row:tt)* }),* $(,)?) => {
+        [$(MultimodalLoaderType::$variant),*]
+    };
+}
+
+#[test]
+fn a_config_no_processor_can_read_is_an_error_that_names_the_model() {
+    const BROKEN: &str =
+        r#"{"text_config": 3, "vision_config": 3, "audio_config": 3, "speech_config": 3}"#;
+    const READ_A_CONFIG: usize = 45;
+    let mut refused = 0;
+    for loader_type in inference_nn::multimodal_loader_table!(every_type) {
+        for config in ["{}", BROKEN] {
+            let settings = PreProcessorConfig::default();
+            let Err(error) = loader_type.get_processor(config, None, settings, None) else {
+                continue;
+            };
+            let error = format!("{error:#}");
+            assert!(error.contains(&format!("`{loader_type}`")), "{error}");
+            refused += usize::from(config == BROKEN);
+        }
+    }
+    assert!(refused >= READ_A_CONFIG, "{refused}");
 }
 
 #[test]

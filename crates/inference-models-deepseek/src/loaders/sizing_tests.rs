@@ -62,7 +62,7 @@ fn dots3_note_names_its_longest_image() {
     let longest = |preprocessor: &str, max_edge| {
         let preprocessor = serde_json::from_str(preprocessor).unwrap();
         Dots3NoteMmLoader
-            .longest_image_tokens(config, &preprocessor, max_edge)
+            .longest_media_tokens(config, &preprocessor, max_edge)
             .unwrap()
     };
     assert_eq!(longest("{}", None), Some(1296));

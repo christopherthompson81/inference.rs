@@ -8,7 +8,7 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor;
 
 processor_factory!(CogVlmLoader => |model_config, _, _, _| {
-    let cfg = CogVlmConfig::from_json(model_config).expect("Failed to parse CogVLM config");
+    let cfg = CogVlmConfig::from_json(model_config)?;
     media_processor(
         ImagePromptProcessor(Box::new(CogVlmImagePrompt::new(&cfg))),
         &[],

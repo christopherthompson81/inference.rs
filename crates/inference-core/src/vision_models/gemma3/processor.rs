@@ -12,7 +12,7 @@ const DEFAULT_IMAGE_SEQ_LEN: usize = 256;
 processor_factory!(Gemma3Loader => |model_config, processor_config, _, _| {
     // Gemma 3 1b has no vision tower
     let supports_images =
-        matches!(Gemma3Config::from_json(model_config).unwrap(), Gemma3Config::WithVision { .. });
+        matches!(Gemma3Config::from_json(model_config)?, Gemma3Config::WithVision { .. });
     let image_seq_len = processor_config.unwrap_or_default().image_seq_len;
     let image_tokens = IMAGE_TOKEN.repeat(image_seq_len.unwrap_or(DEFAULT_IMAGE_SEQ_LEN));
     let full_image_sequence = format!("\n\n{BOI_TOKEN}{image_tokens}{EOI_TOKEN}\n\n");

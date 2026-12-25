@@ -8,6 +8,6 @@ use crate::pipeline::MessagesAction;
 use crate::vision_models::media_host::media_processor;
 
 processor_factory!(BailingMoeV3VlLoader => |model_config, _, _, _| {
-    let cfg = BailingMoeV3VlConfig::from_json(model_config).expect("Failed to parse Ling 3.0 VL config");
+    let cfg = BailingMoeV3VlConfig::from_json(model_config)?;
     media_processor(ImagePromptProcessor(Box::new(LingImagePrompt::new(&cfg))), &[], MessagesAction::Keep)
 });

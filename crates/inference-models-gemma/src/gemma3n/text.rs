@@ -1448,7 +1448,7 @@ impl TextModel {
                 layer_idx
             };
             let device = mapper
-                .device_for(layer_idx, false)
+                .device_for(layer_idx_effective, false)
                 .unwrap_or(&normal_loading_metadata.real_device);
             let rotary_emb_global = global_ropes
                 .get(&device.location())
@@ -1464,7 +1464,7 @@ impl TextModel {
                     Some(PagedAttention::new(cfg.head_dim, device, None)?)
                 }
             };
-            let comm = mapper.get_comm_for(layer_idx)?;
+            let comm = mapper.get_comm_for(layer_idx_effective)?;
             DecoderLayer::new(
                 rotary_emb_global,
                 rotary_emb_local,

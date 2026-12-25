@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context;
 use indexmap::IndexMap;
 use inference_models_llama::idefics2::inputs_processor::Idefics2ImageProcessor;
 use inference_models_llama::loaders::Idefics2Loader;
@@ -9,14 +10,11 @@ use crate::{
     MessageContent, Pipeline, Tool,
     pipeline::{InputsProcessor, MessagesAction, Processor, apply_chat_template},
     request::ReasoningEffort,
-    vision_models::{
-        media_host::MediaInputsProcessor, preprocessor_config::PreProcessorConfig,
-        processor_config::ProcessorConfig,
-    },
+    vision_models::{media_host::MediaInputsProcessor, preprocessor_config::PreProcessorConfig},
 };
 
 pub struct Idefics2Processor {
-    config: ProcessorConfig,
+    image_seq_len: usize,
     preprocessor_config: PreProcessorConfig,
     fake_image_token: &'static str,
     image_token: &'static str,
@@ -25,12 +23,12 @@ pub struct Idefics2Processor {
 
 impl Idefics2Processor {
     pub fn new(
-        config: ProcessorConfig,
+        image_seq_len: usize,
         preprocessor_config: PreProcessorConfig,
         max_edge: Option<u32>,
     ) -> Self {
         Self {
-            config,
+            image_seq_len,
             preprocessor_config,
             fake_image_token: "<fake_token_around_image>",
             image_token: "<image>",
@@ -63,11 +61,7 @@ impl Processor for Idefics2Processor {
         let mut image_str = format!(
             "{}{}{}",
             self.fake_image_token,
-            self.image_token.repeat(
-                self.config
-                    .image_seq_len
-                    .expect("Idefics 2 model needs `image_seq_len`")
-            ),
+            self.image_token.repeat(self.image_seq_len),
             self.fake_image_token
         );
         if self
@@ -96,9 +90,7 @@ impl Processor for Idefics2Processor {
     fn inputs_processor(&self) -> Arc<dyn InputsProcessor> {
         Arc::new(MediaInputsProcessor(Arc::new(Idefics2ImageProcessor::new(
             self.max_edge,
-            self.config
-                .image_seq_len
-                .expect("Idefics 2 model needs `image_seq_len`"),
+            self.image_seq_len,
         ))))
     }
 
@@ -112,5 +104,8 @@ impl Processor for Idefics2Processor {
 }
 
 processor_factory!(Idefics2Loader => |_, processor_config, preprocessor_config, max_edge| {
-    Arc::new(Idefics2Processor::new(processor_config.unwrap(), preprocessor_config, max_edge))
+    let image_seq_len = processor_config
+        .and_then(|config| config.image_seq_len)
+        .context("the processor config has no `image_seq_len`")?;
+    Arc::new(Idefics2Processor::new(image_seq_len, preprocessor_config, max_edge))
 });

@@ -9,7 +9,7 @@ use crate::vision_models::media_host::media_processor;
 const AUDIO_ENCODER_DOWNSAMPLE_FACTOR: usize = 2;
 
 processor_factory!(VoxtralLoader => |model_config, _, _, _| {
-    let cfg = VoxtralConfig::from_json(model_config).expect("Failed to parse VoxtralConfig");
+    let cfg = VoxtralConfig::from_json(model_config)?;
     let whisper = &cfg.multimodal.whisper_model_args;
     let audio_length_per_tok =
         AUDIO_ENCODER_DOWNSAMPLE_FACTOR * whisper.downsample_args.downsample_factor;
