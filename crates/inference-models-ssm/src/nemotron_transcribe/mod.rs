@@ -499,14 +499,29 @@ fn encoder_windows(steps: usize) -> impl Iterator<Item = (usize, usize, usize, u
     })
 }
 
+// in f32 on the CPU, as transformers keeps the tower
+fn tower_dtype(vb: &ShardedVarBuilder, device: &Device) -> DType {
+    if device.is_cpu() {
+        DType::F32
+    } else {
+        vb.dtype()
+    }
+}
+
+/// What the checkpoint holds beside its decoder, by its own names: the audio encoders and the word timestamp head.
+fn audio_tensors(vb: &ShardedVarBuilder, dtype: DType) -> Result<Vec<(String, Tensor)>> {
+    let names = vb.tensor_names().unwrap_or_default();
+    names
+        .iter()
+        .filter(|name| !name.starts_with(LLM))
+        .map(|name| Ok((name.clone(), tower_tensor(vb, name, dtype)?)))
+        .collect()
+}
+
 impl AudioTower {
     fn new(cfg: &Config, config: &str, vb: &ShardedVarBuilder, device: &Device) -> Result<Self> {
         let encoder_cfg = cfg.encoder();
-        let dtype = if device.is_cpu() {
-            DType::F32
-        } else {
-            vb.dtype()
-        };
+        let dtype = tower_dtype(vb, device);
         let mut weights = HashMap::new();
         encoder_weights(
             &vb.pp(ASR),
@@ -684,6 +699,8 @@ impl AudioTower {
 pub struct NemotronTranscribeModel {
     text: GraniteMoeHybrid,
     audio: AudioTower,
+    // kept when a UQFF is to be written
+    audio_tensors: Vec<(String, Tensor)>,
     audio_token: u32,
     vocab_size: usize,
     mel: inference_audio::nemo::NemoMel,
@@ -701,6 +718,10 @@ impl NemotronTranscribeModel {
     ) -> Result<Self> {
         let device = normal_loading_metadata.real_device.clone();
         let audio = AudioTower::new(cfg, config, &vb, &device)?;
+        let audio_tensors = match inference_quant::captures_all_layers() {
+            true => audio_tensors(&vb, tower_dtype(&vb, &device))?,
+            false => Vec::new(),
+        };
         let llm = vb.pp(LLM);
         let mut layout = cfg.text_config.layout()?;
         (layout.embeddings, layout.final_norm) = crate::loaders::NEMO_DECODER_ENDS;
@@ -729,6 +750,7 @@ impl NemotronTranscribeModel {
         Ok(Self {
             text,
             audio,
+            audio_tensors,
             audio_token: cfg.audio_token_id,
             vocab_size: cfg.text_config.vocab_size,
             mel: inference_audio::nemo::NemoMel::new(mel_config(
@@ -809,7 +831,9 @@ impl IsqModel for NemotronTranscribeModel {
     // the audio tower stays as the checkpoint has it
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = crate::utils::unvarbuilder::UnVarBuilder::new();
-        self.text.residual_tensors_m(uvb.pp(LLM).pp("model"))
+        let mut tensors = self.text.residual_tensors_m(uvb.pp(LLM).pp("model"));
+        tensors.extend(self.audio_tensors.iter().cloned());
+        tensors
     }
 }
 

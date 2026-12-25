@@ -26,6 +26,8 @@ mod granite_speech;
 mod llama;
 #[path = "../support/meralion2_tiny.rs"]
 mod meralion2;
+#[path = "../support/nemotron_transcribe_tiny.rs"]
+mod nemotron_transcribe;
 #[path = "../support/qwen2_audio_tiny.rs"]
 mod qwen2_audio;
 #[path = "../support/qwen3_asr_tiny.rs"]
@@ -219,6 +221,11 @@ fn built() -> Vec<Row> {
         ("glm_asr", Clip, glm_asr::tiny_checkpoint),
         ("granite_speech", Clip, granite_speech::tiny_checkpoint),
         ("meralion2", Clip, meralion2::tiny_checkpoint),
+        (
+            "nemotron_transcribe",
+            Clip,
+            nemotron_transcribe::tiny_checkpoint,
+        ),
         ("qwen2_audio", Clip, qwen2_audio::tiny_checkpoint),
         ("qwen3_asr", Clip, qwen3_asr::tiny_checkpoint),
         ("ultravox", Clip, ultravox::tiny_checkpoint),
