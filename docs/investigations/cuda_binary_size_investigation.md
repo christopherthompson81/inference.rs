@@ -2429,3 +2429,22 @@ graph buffers' drop glue        9          2          2
 Implication: our own functions are now below their copies at the baseline, and what is left above it is serde_json and tokenizers. The
 largest of ours that remain are `DecoderStack::forward_hooked` (33 KiB) and `residual_uvb` (25), which the family crates call with the
 default layer types, and the drop glue of `Storage`, `Error` and `PagedAttentionInputMetadata` (24 to 28 each).
+
+## Run 71 - 2026-12-25 06:39
+
+Command: `scripts/local_ci.sh --size-update`, after every crate reads its tokenizer files through nn's `tokenizer_from_file`.
+
+Question: what do the tokenizer copies of Run 70 cost, and is the library back at its baseline?
+
+Finding, in MiB:
+
+| | old baseline | now |
+|---|---|---|
+| file | 148.36 | 147.71 |
+| file:libinference_ffi.so | 80.62 | 80.17 |
+| .text | 74.19 | 73.72 |
+| .rodata | 8.35 | 8.61 |
+| copies | 6.01 | 4.96 |
+
+Implication: 1.69 MiB less than with Run 70 alone, since `Tokenizer::from_file` compiled the whole reader in each crate that called it. The
+new baseline is below the old one with two weeks of models in it.
