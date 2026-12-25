@@ -3,7 +3,9 @@
 //! with a GPT-2 and flow in two steps; Flash says them a block at a time.
 
 mod campplus;
+mod cangjie;
 mod flow;
+mod kana;
 mod loudness;
 mod s3_tokenizer;
 mod spelled;
@@ -14,7 +16,7 @@ mod voice_encoder;
 mod watermark;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use inference_audio::mel::{VocoderLogMel, resample_hann, resample_poly};
 use inference_quant::ShardedSafeTensors;
@@ -27,11 +29,12 @@ use rand_isaac::Isaac64Rng;
 use tokenizers::Tokenizer;
 
 pub use campplus::CamPlus;
+pub use cangjie::{CANGJIE_TABLE, Cangjie};
 pub use flow::Flow;
 pub use s3_tokenizer::S3Tokenizer;
 pub use spelled::spelled;
 pub use t3::{STOP_SPEECH, T3};
-pub use text::{LANGUAGES, ids, language, tidied};
+pub use text::{CHINESE, JAPANESE, LANGUAGES, ids, language, tidied};
 pub use vocoder::Vocoder;
 pub use voice_encoder::VoiceEncoder;
 pub use watermark::Watermark;
@@ -220,6 +223,9 @@ pub struct Chatterbox {
     watermark: Watermark,
     tokenizer: Tokenizer,
     edition: Edition,
+    cangjie_table: PathBuf,
+    // read when Chinese is first asked for
+    cangjie: OnceLock<Cangjie>,
     built_in: Option<Voice>,
     device: Device,
 }
@@ -293,6 +299,8 @@ impl Chatterbox {
             watermark: Watermark::load(&files.watermark, device)?,
             tokenizer,
             edition,
+            cangjie_table: dir.join(CANGJIE_TABLE),
+            cangjie: OnceLock::new(),
             built_in: built_in
                 .exists()
                 .then(|| Voice::load(&built_in, device))
@@ -353,6 +361,12 @@ impl Chatterbox {
                 self.edition == Edition::Multilingual || code == "en",
                 "this Chatterbox speaks English, not `{asked}`; load `{MULTILINGUAL_T3}` for other languages"
             );
+            if code == CHINESE {
+                self.cangjie()?;
+            }
+            if code == JAPANESE {
+                kana::readings()?;
+            }
         }
         anyhow::ensure!(
             options.reference.is_some() || self.built_in.is_some(),
@@ -364,7 +378,17 @@ impl Chatterbox {
     /// The ids `text` is read as.
     pub fn text_ids(&self, text: &str, language: Option<&str>) -> anyhow::Result<Vec<u32>> {
         let text = tidied(text, self.edition);
-        ids(&self.tokenizer, &text, self.edition, language)
+        let chinese = language == Some(CHINESE);
+        let cangjie = chinese.then(|| self.cangjie()).transpose()?;
+        ids(&self.tokenizer, &text, self.edition, language, cangjie)
+    }
+
+    fn cangjie(&self) -> anyhow::Result<&Cangjie> {
+        if let Some(cangjie) = self.cangjie.get() {
+            return Ok(cangjie);
+        }
+        let read = Cangjie::read(&self.cangjie_table)?;
+        Ok(self.cangjie.get_or_init(|| read))
     }
 
     /// The voice of a clip, or the checkpoint's own.

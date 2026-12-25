@@ -1,9 +1,10 @@
 //! What Chatterbox reads: the text tidied, the language's tag, and the tokenizer's ids.
 
+use fancy_regex::Regex;
 use tokenizers::Tokenizer;
 use unicode_normalization::UnicodeNormalization;
 
-use super::{Edition, spelled};
+use super::{Cangjie, Edition, kana, spelled};
 
 const NOTHING_TO_SAY: &str = "You need to add some text for me to talk.";
 const SPACE: &str = "[SPACE]";
@@ -52,23 +53,20 @@ pub const LANGUAGES: [(&str, &str); 23] = [
     ("tr", "Turkish"),
     ("zh", "Chinese"),
 ];
-// read after a segmenter and a dictionary (kanji to kana, words to Cangjie codes) that this crate does not have
-const NEED_A_DICTIONARY: [&str; 2] = ["ja", "zh"];
+pub const CHINESE: &str = "zh";
+pub const JAPANESE: &str = "ja";
+const IDEOGRAPH: &str = r"\p{Han}";
 
 /// The code of a language asked for by name or code.
 pub fn language(asked: &str) -> anyhow::Result<&'static str> {
-    let (code, name) = LANGUAGES
+    LANGUAGES
         .iter()
         .find(|(code, name)| asked.eq_ignore_ascii_case(code) || asked.eq_ignore_ascii_case(name))
+        .map(|(code, _)| *code)
         .ok_or_else(|| {
             let names = LANGUAGES.map(|(_, name)| name).join(", ");
             anyhow::anyhow!("Chatterbox does not speak `{asked}`; it speaks {names}")
-        })?;
-    anyhow::ensure!(
-        !NEED_A_DICTIONARY.contains(code),
-        "Chatterbox reads {name} through a word dictionary this engine does not have"
-    );
-    Ok(code)
+        })
 }
 
 /// `text` with the punctuation the model was trained on, ended by some; for Flash as it is said.
@@ -100,19 +98,30 @@ pub fn tidied(text: &str, edition: Edition) -> String {
     text
 }
 
-/// The ids of tidied `text`, tagged with its language for the multilingual model.
+/// The ids of tidied `text`, tagged with its language for the multilingual model; Chinese is read through `cangjie`.
 pub fn ids(
     tokenizer: &Tokenizer,
     text: &str,
     edition: Edition,
     language: Option<&str>,
+    cangjie: Option<&Cangjie>,
 ) -> anyhow::Result<Vec<u32>> {
     let mut text = text.to_string();
     if edition == Edition::Multilingual {
         text = text.to_lowercase().nfkd().collect();
         if let Some(code) = language {
-            if code == "ko" {
-                text = text.trim().to_string();
+            text = match (code, cangjie) {
+                ("ko", _) => text.trim().to_string(),
+                (CHINESE, Some(cangjie)) => cangjie.encoded(&text)?,
+                // the dictionary's words are composed, and so are the marks of their kana
+                (JAPANESE, _) => {
+                    let composed = text.nfc().collect::<String>();
+                    kana::read(&composed)?.nfkd().collect()
+                }
+                _ => text,
+            };
+            if [CHINESE, JAPANESE].contains(&code) {
+                ensure_read(tokenizer, &text, code)?;
             }
             text = format!("[{code}]{text}");
         }
@@ -122,4 +131,16 @@ pub fn ids(
     }
     let encoded = tokenizer.encode(text, true).map_err(anyhow::Error::msg)?;
     Ok(encoded.get_ids().to_vec())
+}
+
+// a rare character neither table reads would be said as a token of no meaning
+fn ensure_read(tokenizer: &Tokenizer, text: &str, code: &str) -> anyhow::Result<()> {
+    for found in Regex::new(IDEOGRAPH)?.find_iter(text) {
+        let character = found?.as_str();
+        anyhow::ensure!(
+            tokenizer.token_to_id(character).is_some(),
+            "Chatterbox has no reading for `{character}` in the language `{code}`"
+        );
+    }
+    Ok(())
 }

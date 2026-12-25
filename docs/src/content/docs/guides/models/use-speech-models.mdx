@@ -50,7 +50,7 @@ inference.rs supports these speech-related model families:
   served via `/v1/audio/speech`.
 - **OmniVoice**: text-to-speech in over 600 languages, in a voice described by a few tags or cloned from a clip, also
   served via `/v1/audio/speech` (noncommercial licence).
-- **Chatterbox**: Resemble AI's text-to-speech, in English or 20 other languages, in its own voice or one cloned from a clip, its
+- **Chatterbox**: Resemble AI's text-to-speech, in English or 22 other languages, in its own voice or one cloned from a clip, its
   output watermarked, also served via `/v1/audio/speech`. Its smaller Turbo and Nano speak English and act out tags such as
   `[laugh]`.
 - **OuteTTS**: OuteAI's text-to-speech in English, German and French over the WavTokenizer codec, also served via
@@ -1352,12 +1352,19 @@ Request fields Chatterbox reads:
 
 - `reference_audio`: a clip of the voice to clone, at least 1 s, or 5 s for Turbo and Nano; ten seconds of clean speech work
   best. It needs no transcript. Without a clip the model speaks in its built-in voice.
-- `language`, for the multilingual model: a name or code (`french`, `fr`) of Arabic, Danish, Dutch, English, Finnish, French, German,
-  Greek, Hebrew, Hindi, Italian, Korean, Malay, Norwegian, Polish, Portuguese, Russian, Spanish, Swahili, Swedish or
-  Turkish. Chinese and Japanese are refused: the authors' code reads them through word dictionaries that this engine
-  does not have. Hebrew is read without added vowel points and Russian without stress marks, as the authors' code does when its
+- `language`, for the multilingual model: a name or code (`french`, `fr`) of Arabic, Chinese, Danish, Dutch, English, Finnish, French, German,
+  Greek, Hebrew, Hindi, Italian, Japanese, Korean, Malay, Norwegian, Polish, Portuguese, Russian, Spanish, Swahili, Swedish or
+  Turkish. Hebrew is read without added vowel points and Russian without stress marks, as the authors' code does when its
   optional packages are not installed.
 - `seed`: repeats a request's audio.
+
+Chinese, simplified or traditional, is read character by character as Cangjie codes, from `Cangjie5_TC.json` of
+`ResembleAI/chatterbox`. It downloads with the multilingual model; a local directory needs it beside the other files, for Chinese
+alone. The text is not split into words first, as in the authors' code when `pkuseg` is not installed. In Japanese, kanji
+are read as hiragana with the dictionaries that Kokoro's Japanese uses, 1.5 MB that download with the first Japanese request
+(or come from `VERNACULA_DATA_DIR`). A word with several readings may get the wrong one; write it in kana to choose. A character
+that neither has a reading for is an error. In both languages the model often says numbers written in digits wrong,
+as with the authors' code; write them in words (`二十五`).
 
 ```bash
 curl http://localhost:1234/v1/audio/speech \

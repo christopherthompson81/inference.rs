@@ -9,7 +9,8 @@ pub use vernacula_phonemizer::core::data_source::{
 };
 use vernacula_phonemizer::core::trace::Trace;
 
-const DATA_ENV: &str = "VERNACULA_DATA_DIR";
+/// The directory that holds the phonemizer's data instead of [`DATA_REPO`].
+pub const DATA_ENV: &str = "VERNACULA_DATA_DIR";
 /// The Hugging Face repo holding the phonemizer's `data/` tree, laid out so a data key is a repo path.
 pub const DATA_REPO: &str = "christopherthompson81/vernacula-phonemizer-data";
 /// The data's tag: the phonemizer commit of the last data change, which may trail the pinned rev on code-only bumps.

@@ -697,6 +697,12 @@ impl Loader for SpeechLoader {
                 watermark: watermark.clone(),
             };
             let model = Chatterbox::load(&files, dtype, device)?;
+            // reads kanji; its data downloads when Japanese is first asked for
+            if model.edition() == Edition::Multilingual
+                && let Err(err) = super::phonemizer_data::install(&TokenSource::None, !silent)
+            {
+                tracing::warn!("Japanese is unavailable: {err}");
+            }
             return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
                 self.model_id.clone(),
                 SpeechModel::Chatterbox(Box::new(model)),
@@ -1056,6 +1062,12 @@ fn chatterbox_paths(
     // a checkpoint without it only speaks in the voice of a clip
     if let Err(err) = get(chatterbox::BUILT_IN_VOICE) {
         tracing::info!("This Chatterbox has no voice of its own: {err}");
+    }
+    // nor does it read Chinese without this
+    if edition == Edition::Multilingual
+        && let Err(err) = get(chatterbox::CANGJIE_TABLE)
+    {
+        tracing::info!("This Chatterbox does not read Chinese: {err}");
     }
     let t3 = get(&t3)?;
     let watermark = perth_weights(config.parent())?;
