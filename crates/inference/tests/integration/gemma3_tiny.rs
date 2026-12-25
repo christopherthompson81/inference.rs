@@ -35,6 +35,13 @@ const LOGPROB_TOLERANCE: f32 = 1e-3;
 const PIN_TOLERANCE: f32 = 1e-5;
 // Part of the engine's refusal to requantize a model with no tracked layers.
 const NOT_AN_ISQ_LOAD: &str = "loaded with ISQ";
+// The tower's own size, so no resize stands between ours and the reference.
+const REFERENCE_SIDE: u32 = 32;
+const REFERENCE_STEPS: usize = 4;
+const REFERENCE_CHUNK: usize = 16;
+const REFERENCE_TOLERANCE: f32 = if cfg!(feature = "cuda") { 3e-3 } else { 1e-4 };
+const VISIBLE: f32 = 5.0 * REFERENCE_TOLERANCE;
+const BATCH_ROUNDS: usize = 4;
 const MIXED_BATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn builder(dir: &Path) -> MultimodalModelBuilder {
@@ -55,10 +62,14 @@ fn builder(dir: &Path) -> MultimodalModelBuilder {
 
 // A deterministic gradient, so the pixels (and so the image tokens) are the same every run.
 fn image(seed: u8) -> DynamicImage {
-    DynamicImage::ImageRgb8(RgbImage::from_fn(IMAGE_SIDE, IMAGE_SIDE, |x, y| {
+    square_image(IMAGE_SIDE, seed)
+}
+
+fn square_image(side: u32, seed: u8) -> DynamicImage {
+    DynamicImage::ImageRgb8(RgbImage::from_fn(side, side, |x, y| {
         Rgb([
-            (x * 255 / IMAGE_SIDE) as u8 ^ seed,
-            (y * 255 / IMAGE_SIDE) as u8,
+            (x * 255 / side) as u8 ^ seed,
+            (y * 255 / side) as u8,
             seed.wrapping_mul(37),
         ])
     }))
@@ -433,6 +444,165 @@ async fn gemma3_decode_without_cuda_graphs_matches() -> anyhow::Result<()> {
     let (image, text) = image_then_text_rounds(&snapshotter).await?;
     decode_graphs::assert_disabled(&image);
     decode_graphs::assert_disabled(&text);
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Answer {
+    ids: Vec<u32>,
+    tokens: Vec<u32>,
+    logits: Vec<Vec<f32>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Published {
+    chats: Vec<Answer>,
+    /// The least a chat's first log-probabilities move when its images' tokens attend causally.
+    causal_images: f32,
+}
+
+type Turn = (TextMessageRole, &'static str, &'static [u8]);
+
+// Prompts of one length (an image adds 10 tokens), so they share a batch, with their images in different places.
+const EQUAL_CHATS: [&[Turn]; 5] = [
+    &[(
+        TextMessageRole::User,
+        "what is this, and where? tell me all!!",
+        &[3],
+    )],
+    &[(
+        TextMessageRole::User,
+        "what are these two out here?",
+        &[90, 14],
+    )],
+    &[
+        (TextMessageRole::User, "hi", &[]),
+        (TextMessageRole::Assistant, "yes", &[]),
+        (TextMessageRole::User, "and what is it?!", &[200]),
+    ],
+    &[
+        (TextMessageRole::User, "", &[61]),
+        (TextMessageRole::Assistant, "no", &[]),
+        (TextMessageRole::User, "really? look again.", &[]),
+    ],
+    &[(
+        TextMessageRole::User,
+        "nothing to look at here, only words, so say some",
+        &[],
+    )],
+];
+
+fn equal_chat(turns: &[Turn]) -> RequestBuilder {
+    let messages = turns.iter().fold(
+        MultimodalMessages::new(),
+        |messages, (role, text, seeds)| match seeds {
+            [] => messages.add_message(role.clone(), text),
+            seeds => {
+                let images = seeds.iter().map(|&seed| square_image(REFERENCE_SIDE, seed));
+                messages.add_image_message(role.clone(), text, images.collect())
+            }
+        },
+    );
+    messages.into()
+}
+
+/// The largest difference of an answer's log-probabilities from the published code's.
+async fn off_by(model: &Model, chat: &[Turn], answer: &Answer) -> anyhow::Result<f32> {
+    let vocab = answer.logits[0].len();
+    let request = equal_chat(chat)
+        .set_sampler_max_len(answer.tokens.len())
+        .set_sampler_topk(1)
+        .return_logprobs(true)
+        .set_sampler_topn_logprobs(vocab);
+    let response = model.send_chat_request(request).await?;
+    anyhow::ensure!(
+        response.usage.prompt_tokens == answer.ids.len(),
+        "{} prompt tokens for {}",
+        response.usage.prompt_tokens,
+        answer.ids.len()
+    );
+    let steps = response.choices[0].logprobs.as_ref();
+    let steps = steps.and_then(|logprobs| logprobs.content.as_ref());
+    let steps = steps.ok_or_else(|| anyhow::anyhow!("no logprobs"))?;
+    anyhow::ensure!(steps.len() == answer.tokens.len(), "{} steps", steps.len());
+    let mut worst = 0f32;
+    for (step, logits) in steps.iter().zip(&answer.logits) {
+        let expected = crate::tiny_harness::log_softmax(logits);
+        for entry in &step.top_logprobs {
+            worst = worst.max((entry.logprob - expected[entry.token_id as usize]).abs());
+        }
+    }
+    Ok(worst)
+}
+
+// Each prompt answers as published, alone and beside others whose images lie elsewhere, whole and in chunks.
+#[tokio::test]
+async fn gemma3_batched_images_answer_as_published() -> anyhow::Result<()> {
+    // the default f16 cache rounds by more than the tolerance
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let checkpoint = tiny_gemma3()?;
+    let golden: Published = crate::tiny_harness::transformers_golden("gemma3", || {
+        let chats = EQUAL_CHATS.map(|turns| {
+            let turns = turns.iter().map(|(role, text, images)| {
+                let role = match role {
+                    TextMessageRole::Assistant => "model",
+                    _ => "user",
+                };
+                serde_json::json!({"role": role, "text": text, "images": images})
+            });
+            serde_json::json!({"turns": turns.collect::<Vec<_>>()})
+        });
+        let payload = serde_json::json!({
+            "ckpt_dir": checkpoint.path().to_string_lossy(),
+            "chats": chats,
+            "max_len": REFERENCE_STEPS,
+        });
+        crate::tiny_harness::run_transformers_reference("gemma3", &payload)
+    })?;
+    let length = golden.chats[0].ids.len();
+    assert!(golden.chats.iter().all(|chat| chat.ids.len() == length));
+    let mut failures = Vec::new();
+    for paged in [false, true] {
+        for chunk in [None, Some(REFERENCE_CHUNK)] {
+            let mut builder = MultimodalModelBuilder::new(checkpoint.path().to_string_lossy())
+                .with_dtype(ModelDType::F32)
+                .with_prefix_cache_n(None);
+            if !ON_GPU {
+                builder = builder.with_force_cpu();
+            }
+            if paged {
+                builder = builder
+                    .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
+            }
+            if let Some(tokens) = chunk {
+                builder = builder.with_max_prefill_chunk_tokens(tokens);
+            }
+            let model = builder.build().await?;
+            let label = format!("paged={paged} chunk={chunk:?}");
+            let mut check = |how: &str, i: usize, off: anyhow::Result<f32>| match off {
+                Ok(off) if off < REFERENCE_TOLERANCE => {}
+                off => failures.push(format!("{label}, chat {i} {how}: {off:?}")),
+            };
+            let chats = || EQUAL_CHATS.iter().zip(&golden.chats);
+            for (i, (chat, answer)) in chats().enumerate() {
+                check("alone", i, off_by(&model, chat, answer).await);
+            }
+            // requests reach the scheduler one by one, so a round may split them
+            for _ in 0..BATCH_ROUNDS {
+                let together = chats().map(|(chat, answer)| off_by(&model, chat, answer));
+                let together = futures::future::join_all(together).await;
+                for (i, off) in together.into_iter().enumerate() {
+                    check("batched", i, off);
+                }
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    anyhow::ensure!(
+        golden.causal_images > VISIBLE,
+        "the reference hides a causal image: {}",
+        golden.causal_images
+    );
     Ok(())
 }
 

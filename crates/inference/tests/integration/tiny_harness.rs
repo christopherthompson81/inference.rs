@@ -1348,7 +1348,7 @@ pub(crate) struct ReferenceLogits {
     pub(crate) logits: Vec<Vec<f32>>,
 }
 
-fn log_softmax(logits: &[f32]) -> Vec<f32> {
+pub(crate) fn log_softmax(logits: &[f32]) -> Vec<f32> {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let log_sum = logits.iter().map(|l| (l - max).exp()).sum::<f32>().ln() + max;
     logits.iter().map(|l| l - log_sum).collect()

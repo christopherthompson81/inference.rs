@@ -717,6 +717,68 @@ def run_deepseek_v4(payload: dict) -> dict:
     return _greedy_reference(config, weights, payload)
 
 
+def _gemma3_ids(chat: dict, image_token: int, image_tokens: int) -> list:
+    """The tiny fixture's template: byte tokens from 1, its special tokens before the image token."""
+    names = ["<bos>", "<eos>", "<pad>", "<start_of_turn>", "<end_of_turn>", "<start_of_image>", "<end_of_image>"]
+    special = {name: image_token - len(names) + i for i, name in enumerate(names)}
+
+    def text(value: str) -> list:
+        return [byte + 1 for byte in value.encode()]
+
+    ids = [special["<bos>"]]
+    for turn in chat["turns"]:
+        ids += [special["<start_of_turn>"], *text(turn["role"] + "\n")]
+        for _ in turn["images"]:
+            ids += [*text("\n\n"), special["<start_of_image>"], *[image_token] * image_tokens]
+            ids += [special["<end_of_image>"], *text("\n\n")]
+        ids += [*text(turn["text"]), special["<end_of_turn>"], *text("\n")]
+    return [*ids, special["<start_of_turn>"], *text("model\n")]
+
+
+def run_gemma3(payload: dict) -> dict:
+    from transformers import Gemma3ForConditionalGeneration
+
+    model = Gemma3ForConditionalGeneration.from_pretrained(
+        payload["ckpt_dir"], dtype=torch.float32, attn_implementation="eager"
+    ).eval()
+    image_token = model.config.image_token_id
+    softcap = model.config.text_config.final_logit_softcapping
+    side = model.config.vision_config.image_size
+
+    def pixels(seed: int):
+        rows = [[[(x * 255 // side) ^ seed, y * 255 // side, seed * 37 % 256] for x in range(side)] for y in range(side)]
+        return (torch.tensor(rows, dtype=torch.float32) / 255 - 0.5).permute(2, 0, 1) / 0.5
+
+    def answer(ids: list, seeds: list, both_ways: bool) -> tuple:
+        given = torch.tensor([ids])
+        inputs = {"input_ids": given}
+        if seeds:
+            inputs["pixel_values"] = torch.stack([pixels(seed) for seed in seeds])
+            inputs["token_type_ids"] = (given == image_token).long() * int(both_ways)
+        tokens, logits, cache = [], [], None
+        with torch.no_grad():
+            for _ in range(payload["max_len"]):
+                out = model(**inputs, past_key_values=cache, use_cache=True)
+                cache = out.past_key_values
+                # the published model leaves the cap out here, where its text-only class applies it
+                logits.append(softcap * torch.tanh(out.logits[0, -1] / softcap))
+                tokens.append(int(logits[-1].argmax()))
+                inputs = {"input_ids": torch.tensor([tokens[-1:]])}
+        return tokens, torch.stack(logits)
+
+    chats, causal_images = [], float("inf")
+    for chat in payload["chats"]:
+        ids = _gemma3_ids(chat, image_token, model.config.mm_tokens_per_image)
+        seeds = [seed for turn in chat["turns"] for seed in turn["images"]]
+        tokens, logits = answer(ids, seeds, True)
+        chats.append({"ids": ids, "tokens": tokens, "logits": logits.tolist()})
+        if seeds:
+            _, other = answer(ids, seeds, False)
+            apart = (other[0].log_softmax(-1) - logits[0].log_softmax(-1)).abs().max()
+            causal_images = min(causal_images, float(apart))
+    return {"chats": chats, "causal_images": causal_images}
+
+
 HANDLERS = {
     "blockwise_fp8": run_blockwise_fp8,
     "deepseek_v4": run_deepseek_v4,
@@ -728,6 +790,7 @@ HANDLERS = {
     "minimax_m3": run_minimax_m3,
     "minimax_m3_vl": run_minimax_m3_vl,
     "pack_quantized": run_pack_quantized,
+    "gemma3": run_gemma3,
 }
 
 

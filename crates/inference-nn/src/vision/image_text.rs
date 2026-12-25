@@ -2,7 +2,7 @@
 
 use std::{any::Any, sync::Mutex};
 
-use inference_tensor::{D, DType, Device, Result, Tensor};
+use inference_tensor::{DType, Device, Result, Tensor};
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
@@ -150,23 +150,7 @@ impl<A: LayerAttention, F: LayerFfn> ImageTextModel<A, F> {
         let AttentionMask::Custom(causal) = causal else {
             inference_tensor::bail!("a prompt step has a mask");
         };
-        let causal = causal.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
-        let keys = causal.dim(D::Minus1)?;
-        let causal = causal.flatten_all()?.to_vec1::<f32>()?;
-        let past = keys - ids[0].len();
-        let mut masks = Vec::with_capacity(ids.len() * causal.len());
-        for ids in &ids {
-            let row = masks.len();
-            masks.extend_from_slice(&causal);
-            for run in token_runs(ids, image_token) {
-                for query in run.clone() {
-                    let start = row + query * keys + past;
-                    masks[start + run.start..start + run.end].fill(0.);
-                }
-            }
-        }
-        let shape = (ids.len(), 1, ids[0].len(), keys);
-        let mask = Tensor::from_vec(masks, shape, &Device::Cpu)?.to_dtype(dtype)?;
+        let mask = open_token_runs(&causal, &ids, image_token, None)?;
         let mask = DeviceMappedMask::new(AttentionMask::Custom(mask), self.text.stack_mapper())?;
         Ok(Some(LayerMasks::new(
             Some(mask),
@@ -186,6 +170,38 @@ fn prompt_experts(positions: Option<&Tensor>) -> Result<Option<TokenExperts>> {
         .to_vec1::<u32>()?;
     let vision = vision.iter().map(|&of| of != 0).collect::<Vec<_>>();
     TokenExperts::new(&vision, positions.device())
+}
+
+/// `(rows, 1, queries, keys)`: the causal mask all of `rows` share, with each row's runs of `token` open to themselves,
+/// as far as `window` reaches.
+pub fn open_token_runs(
+    causal: &Tensor,
+    rows: &[Vec<u32>],
+    token: u32,
+    window: Option<usize>,
+) -> Result<Tensor> {
+    let (queries, keys) = causal.dims2()?;
+    let past = keys - queries;
+    let shared = causal
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let reach = window.map_or(queries, |window| window - 1);
+    let mut masks = Vec::with_capacity(rows.len() * shared.len());
+    for ids in rows {
+        let row = masks.len();
+        masks.extend_from_slice(&shared);
+        for run in token_runs(ids, token) {
+            for query in run.clone() {
+                let first = run.start.max(query.saturating_sub(reach));
+                let end = run.end.min(query + reach + 1);
+                let start = row + query * keys + past;
+                masks[start + first..start + end].fill(0.);
+            }
+        }
+    }
+    Tensor::from_vec(masks, (rows.len(), 1, queries, keys), &Device::Cpu)?.to_dtype(causal.dtype())
 }
 
 /// The ranges of `ids` that hold nothing but `token`.
@@ -339,6 +355,40 @@ mod tests {
         fn residual_tensors(&self) -> Vec<(String, Tensor)> {
             Vec::new()
         }
+    }
+
+    // a dot for each key a query attends to, the first two keys cached before the ids
+    fn drawn(window: Option<usize>) -> Result<Vec<Vec<String>>> {
+        let causal = (0..4)
+            .flat_map(|q| (0..6).map(move |k| if k <= q + 2 { 0. } else { f32::NEG_INFINITY }));
+        let causal = Tensor::from_vec(causal.collect::<Vec<_>>(), (4, 6), &Device::Cpu)?;
+        let ids = [vec![9, 9, 9, 1], vec![9, 1, 9, 9]];
+        let mask = open_token_runs(&causal, &ids, 9, window)?;
+        assert_eq!(mask.dims(), [2, 1, 4, 6]);
+        let draw = |row: Vec<f32>| {
+            row.iter()
+                .map(|&k| if k == 0. { '.' } else { 'x' })
+                .collect()
+        };
+        let rows = mask.squeeze(1)?.to_vec3::<f32>()?;
+        Ok(rows
+            .into_iter()
+            .map(|row| row.into_iter().map(draw).collect())
+            .collect())
+    }
+
+    #[test]
+    fn each_rows_images_open_in_its_own_mask() -> Result<()> {
+        let second = ["...xxx", "....xx", "......", "......"];
+        assert_eq!(
+            drawn(None)?,
+            [[".....x", ".....x", ".....x", "......"], second]
+        );
+        assert_eq!(
+            drawn(Some(2))?,
+            [["....xx", ".....x", ".....x", "......"], second]
+        );
+        Ok(())
     }
 
     #[test]
