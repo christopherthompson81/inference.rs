@@ -430,7 +430,8 @@ impl CausalSelfAttention {
                 // the window keeps each chunk's rows in a window's paged tables
                 sliding_window: use_rope.then_some(cfg.attention_chunk_size),
                 sinks: None,
-                chunk: chunks_on_fattn.then_some(cfg.attention_chunk_size),
+                chunk: (chunks_on_fattn || use_rope && layer_vb.device().is_vulkan())
+                    .then_some(cfg.attention_chunk_size),
             },
             eager_chunk_params: chunks_on_fattn.then_some(SdpaParams {
                 n_kv_groups,
