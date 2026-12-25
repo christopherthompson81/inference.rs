@@ -345,6 +345,76 @@ fn add_missing_reasoning(messages: &mut [IndexMap<String, MessageContent>]) {
     }
 }
 
+/// The first of [`REASONING_FIELDS`] that `template` reads from a message; a content part's `thinking` is none of them.
+fn reasoning_field(template: &str) -> Option<&'static str> {
+    let fields = REASONING_FIELDS.join("|");
+    let read = Regex::new(&format!(
+        r#"\b(?:m|msg|message)(?:\.({fields})\b|(?:\[|\.get\()\s*['"]({fields})['"])"#
+    ))
+    .unwrap();
+    let read = read
+        .captures_iter(template)
+        .filter_map(|field| field.get(1).or(field.get(2)))
+        .map(|field| field.as_str())
+        .collect::<Vec<_>>();
+    REASONING_FIELDS
+        .into_iter()
+        .find(|field| read.contains(field))
+}
+
+/// Gives earlier turns' reasoning under the name `template` reads, or as a content part where it reads only those.
+fn name_reasoning(template: &str, messages: &mut [IndexMap<String, MessageContent>]) {
+    let reasons = |message: &IndexMap<String, MessageContent>| matches!(message.get(REASONING_FIELDS[0]), Some(Either::Left(text)) if !text.is_empty());
+    if !messages.iter().any(reasons) {
+        return;
+    }
+    let source = Regex::new(r"(?s)\{#.*?#\}")
+        .unwrap()
+        .replace_all(template, "");
+    let field = reasoning_field(&source);
+    let as_part = Regex::new(r#"==\s*['"]thinking['"]"#)
+        .unwrap()
+        .is_match(&source);
+    if field == Some(REASONING_FIELDS[0]) || (field.is_none() && !as_part) {
+        return;
+    }
+    let harmony = crate::reasoning_parsers::harmony::is_harmony_template(template);
+    for message in messages {
+        let Some(Either::Left(reasoning)) = message.get(REASONING_FIELDS[0]) else {
+            continue;
+        };
+        let content = match message.get("content") {
+            Some(Either::Left(text)) => text.as_str(),
+            _ => "",
+        };
+        // harmony templates raise on a call with both, and a client may send its reasoning in the content as well
+        let refused = harmony && !content.is_empty() && message.contains_key("tool_calls");
+        if reasoning.is_empty() || refused || content.contains(THINK_END) {
+            continue;
+        }
+        let reasoning = reasoning.clone();
+        if let Some(field) = field {
+            if !message.contains_key(field) {
+                message.insert(field.to_string(), Either::Left(reasoning));
+            }
+            continue;
+        }
+        let part = |kind: &str, text: &str| {
+            IndexMap::from([
+                ("type".to_string(), serde_json::Value::from(kind)),
+                (kind.to_string(), serde_json::Value::from(text)),
+            ])
+        };
+        let mut parts = vec![part("thinking", &reasoning)];
+        match message.get("content") {
+            Some(Either::Right(rows)) => parts.extend(rows.iter().cloned()),
+            Some(Either::Left(text)) if !text.is_empty() => parts.push(part("text", text)),
+            _ => {}
+        }
+        message.insert("content".to_string(), Either::Right(parts));
+    }
+}
+
 fn normalize_minijinja_compatibility(template: &str) -> String {
     template
         .replace(
@@ -366,6 +436,16 @@ const IFM_REASONING_FIELDS: [&str; 5] = [
     "think_fast",
     "think_faster",
 ];
+// what templates call an earlier turn's reasoning: ours first, then the only name some read
+const REASONING_FIELDS: [&str; 6] = [
+    "reasoning_content",
+    "reasoning",
+    "thinking",
+    "thoughts",
+    "thought",
+    "tool_plan",
+];
+const THINK_END: &str = "</think>";
 const IFM_LEAST_EFFORT: &str = "low";
 // what templates that name no effort call it
 const NO_EFFORT_NAMES: [&str; 3] = ["off", "none", "no_think"];
@@ -1000,6 +1080,7 @@ pub fn render_chat_template(
     if crate::reasoning_parsers::tag_based::is_ifm_think_template(&resolved_template) {
         add_missing_reasoning(&mut messages);
     }
+    name_reasoning(&resolved_template, &mut messages);
     // HF templates expect tool_calls[].function.arguments as a mapping, not the OpenAI wire string
     parse_tool_call_arguments(&mut messages);
     if is_gemma4_template {
@@ -1704,6 +1785,63 @@ mod tests {
             )
             .unwrap();
             assert_eq!(rendered, format!("<ifm|think>True{expected}"));
+        }
+    }
+
+    #[test]
+    fn earlier_reasoning_goes_under_the_name_the_template_reads() {
+        // each reads as the published template of its kind does
+        const COHERE: &str = "{% if m.tool_plan %}<{{ m.tool_plan }}>{% elif m.thinking or (m.content and m.content[0].type == 'thinking') %}<{{ m.thinking }}>{% endif %}{{ m.content }}";
+        const HARMONY: &str = "{# <|channel|>analysis message.reasoning_content #}{% if m.tool_calls and m.content and m.thinking %}{{ raise_exception('both') }}{% endif %}{% if 'thinking' in m %}<{{ m.thinking }}>{% endif %}{{ m.content }}";
+        const PARTS: &str = "{% if m.content is string %}{{ m.content }}{% else %}{% for block in m.content %}{% if block['type'] == 'thinking' %}<{{ block['thinking'] }}>{% else %}{{ block['text'] }}{% endif %}{% endfor %}{% endif %}";
+        const ERNIE: &str = "{% set reasoning_content = '' %}{% if m.thoughts is string %}{% set reasoning_content = m.thoughts %}{% endif %}<{{ reasoning_content }}>{{ m.content }}";
+        const EVERY: &str = "{% for name in ['reasoning_content', 'reasoning', 'thinking'] %}{% if m[name] %}<{{ m[name] }}>{% endif %}{% endfor %}{{ m.content }}{# #}{% set _ = m.reasoning_content or m['reasoning'] or m.get('thinking') %}";
+        let render = |body: &str, reasoning: &str, content: &str, calls: bool| {
+            let mut answer = IndexMap::from([
+                ("role".to_string(), Either::Left("assistant".to_string())),
+                ("content".to_string(), Either::Left(content.to_string())),
+                (
+                    "reasoning_content".to_string(),
+                    Either::Left(reasoning.to_string()),
+                ),
+            ]);
+            if calls {
+                let call = serde_json::json!({"name": "f", "arguments": "{}"});
+                let call = IndexMap::from([("function".to_string(), call)]);
+                answer.insert("tool_calls".to_string(), Either::Right(vec![call]));
+            }
+            let source = format!("{{% for m in messages %}}{body}{{% endfor %}}");
+            apply_chat_template_to(
+                vec![answer],
+                true,
+                None,
+                None,
+                &ChatTemplateValue(Either::Left(source)),
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap()
+        };
+        for body in [
+            COHERE,
+            HARMONY,
+            PARTS,
+            ERNIE,
+            EVERY,
+            "<{{ m.reasoning }}>{{ m.content }}",
+            "<{{ m['thought'] }}>{{ m.content }}",
+            "<{{ m.tool_plan }}>{{ m.content }}",
+        ] {
+            assert_eq!(render(body, "why", "so", false), "<why>so", "{body}");
+        }
+        assert_eq!(render(HARMONY, "why", "", true), "<why>");
+        assert_eq!(render(HARMONY, "why", "so", true), "so");
+        for body in [COHERE, HARMONY, PARTS] {
+            assert_eq!(render(body, "", "so", false), "so");
+            let inline = "<think>why</think>so";
+            assert_eq!(render(body, "why", inline, false), inline);
         }
     }
 

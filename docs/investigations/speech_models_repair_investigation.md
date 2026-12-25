@@ -522,3 +522,33 @@ texts was stopped after the first two, which matched: a dev build on a busy CPU 
 CUDA was not run on the real weights.
 
 Implication: parity holds.
+
+## Run 24 - 2026-12-25 07:23
+
+Question: does the multilingual Chatterbox read Chinese and Japanese on CUDA with the published weights as on the CPU?
+
+Command: `speech_published::chatterbox_speaks_as_its_code` with `--features cuda` over the golden's Chinese and Japanese
+sentences (greedy tokens, fixed noise); then a throwaway test that speaks both on each device, greedily and with the default
+sampling at one seed, and Qwen3-ASR-1.7B (Q8_0, on the CPU) over the eight clips.
+
+Finding: the 72 and 102 greedy tokens are the authors' on both devices.
+
+| Largest difference from the authors' code | CPU | CUDA |
+|---|---|---|
+| logits | 7.4e-6 | 1.2e-3 |
+| mels | 4.5e-7 | 1.8e-4 |
+| samples | 2.8e-5 | 2.0e-5 |
+
+| Clip | CPU | CUDA |
+|---|---|---|
+| Chinese, greedy | 2.80 s, rms 0.142 | 2.80 s, rms 0.142 |
+| Chinese, sampled | 3.08 s, rms 0.128 | 3.08 s, rms 0.128 |
+| Japanese, greedy | 4.00 s, rms 0.134 | 4.00 s, rms 0.134 |
+| Japanese, sampled | 3.40 s, rms 0.143 | 3.60 s, rms 0.144 |
+
+- The three clips of equal length differ by at most 2.4% of the largest sample. The sampled Japanese one took other tokens
+  from some point on, which was not traced; f16 attention moves the logits by 1e-3, enough to change a draw near a boundary.
+- No clip is silent for more than 0.5 s or clips (peaks 0.80 to 0.99). The recognizer returns every sentence, all eight clips
+  without a wrong character; in Japanese the mark between its two sentences is a comma or missing.
+
+Implication: no fault, nothing changed.

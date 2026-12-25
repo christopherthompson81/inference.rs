@@ -42,6 +42,9 @@ const GGUF: &str = "model.gguf";
 const TOL: f32 = 2e-5;
 // flash attention takes f32 states as f16
 const CUDA_TOL: f32 = 5e-3;
+// matrix cores multiply f16 operands
+#[cfg(feature = "vulkan")]
+const VULKAN_TOL: f32 = 5e-3;
 // a wrong config must move some component by this much for the fixture to count as able to see it
 const VISIBLE: f32 = 0.02;
 const Q8_MIN_COSINE: f32 = 0.99;
@@ -97,6 +100,13 @@ impl Case {
     }
 }
 
+/// Each golden item of the fixture as a request's parts.
+pub(crate) fn fixture_items() -> anyhow::Result<Vec<Vec<EmbeddingPart>>> {
+    let fixture = Path::new(FIXTURE);
+    let cases = golden(fixture)?;
+    cases.iter().map(|case| case.load(fixture)).collect()
+}
+
 fn golden(dir: &Path) -> anyhow::Result<Vec<Case>> {
     let path = dir.join("golden.json");
     Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
@@ -128,7 +138,7 @@ pub(crate) fn checkpoint(edit: &Value) -> anyhow::Result<tempfile::TempDir> {
 fn builder(dir: &Path, device: Option<&str>) -> EmbeddingModelBuilder {
     let builder = EmbeddingModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::F32);
     match device {
-        Some(_) => builder,
+        Some(device) => builder.with_device(device),
         None => builder.with_force_cpu(),
     }
 }
@@ -188,10 +198,24 @@ fn places() -> Vec<(Option<&'static str>, f32)> {
 
 #[tokio::test]
 async fn items_embed_as_the_reference() -> anyhow::Result<()> {
+    embed_as_the_reference(places()).await
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn items_embed_as_the_reference_on_vulkan() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        eprintln!("skipping: no Vulkan device");
+        return Ok(());
+    }
+    embed_as_the_reference(vec![(Some("vulkan:0"), VULKAN_TOL)]).await
+}
+
+async fn embed_as_the_reference(places: Vec<(Option<&str>, f32)>) -> anyhow::Result<()> {
     let fixture = Path::new(FIXTURE);
     let cases = golden(fixture)?;
     let dir = checkpoint(&json!({}))?;
-    for (device, tolerance) in places() {
+    for (device, tolerance) in places {
         for (format, model) in [
             ("safetensors", builder(dir.path(), device).build().await?),
             (

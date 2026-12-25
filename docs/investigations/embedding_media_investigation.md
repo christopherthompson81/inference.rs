@@ -129,3 +129,36 @@ The fastest request of a run is 108.4 to 111.5 ms before and 108.7 to 112.3 ms a
 Implies: no change that shows above the spread between runs. The towers do take memory a text-only user does not need:
 the safetensors file is 1.49 GB and the GGUF of the text model alone 0.56 GB. Leaving the projector out of a GGUF load
 avoids it.
+
+## Run 8 - 2026-12-25 07:23
+
+Question: do images and audio embed on Vulkan as on the CPU, and does any of it run on the host?
+
+Command: `embedding_gemma2_tiny::items_embed_as_the_reference_on_vulkan` (new, both formats in F32 against Transformers) and
+the new case `embedding_gemma2_media` of the embedding op matrix, on an RTX 3090, on the CPU, and on CUDA.
+
+| Largest difference | F32 | BF16 | F16 |
+|---|---|---|---|
+| Vulkan, from Transformers | 8.6e-4 | not run | not run |
+| CUDA, from Transformers | 6.8e-4 | not run | not run |
+| Vulkan, matrix, from the CPU in F32 | 2.6e-3 | 5.9e-2 | 4.8e-3 |
+| CUDA, matrix | 1.7e-3 | 6.4e-2 | 2.6e-3 |
+| CPU, matrix | 0 | 6.2e-2 | 3.2e-3 |
+
+Finding: the embeddings are right, alone and together. In every dtype one op ran on the host, `cpu:mul`: the audio tower's
+attention multiplies two byte masks, and Vulkan multiplies no bytes. Gemma 4's and Gemma 3n's audio towers share that code.
+
+Implies: multiply the masks in F32.
+
+## Run 9 - 2026-12-25 07:25
+
+Question: does the F32 mask keep everything on the GPU, with the same numbers?
+
+Command: as Run 8, then the Gemma tests of audio attention and `embedding_gemma2_tiny` on the CPU, CUDA and Vulkan.
+
+Finding: `cpu:mul` is gone and the matrix differences are the same. What is left are the kernels that convert BF16 and F16,
+which every other embedding model lists too; they are in `vulkan-nvidia-embeddings.gaps`. The pinned attention over a padded
+clip did not move.
+
+Implies: nothing open on NVIDIA. No AMD device was at hand, so `vulkan-amd-embeddings.gaps` has no entries for the case and
+its matrix test will ask for them there (`INFERENCE_OP_MATRIX_UPDATE=1`).

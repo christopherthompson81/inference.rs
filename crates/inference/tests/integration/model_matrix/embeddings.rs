@@ -32,6 +32,7 @@ const MIN_BF16_TOL: f32 = 1.5e-2;
 
 enum Kind {
     Embed,
+    Media,
     Rerank,
     Decision,
     GgufEmbed { tok: Arc<tempfile::TempDir> },
@@ -82,6 +83,16 @@ async fn run_embed(model: &Model) -> anyhow::Result<(Vec<f32>, usize, usize)> {
         flat.extend(emb);
     }
     Ok((flat, data.len(), width))
+}
+
+async fn run_media(model: &Model) -> anyhow::Result<(Vec<f32>, usize, usize)> {
+    let items = crate::embedding_gemma2_tiny::fixture_items()?;
+    let mut flat = Vec::new();
+    for parts in items.clone() {
+        flat.extend(model.embed_parts(parts).await?);
+    }
+    let width = flat.len() / items.len();
+    Ok((flat, items.len(), width))
 }
 
 async fn run_rerank(model: &Model) -> anyhow::Result<(Vec<f32>, usize, usize)> {
@@ -141,6 +152,7 @@ fn eval(
             let model = load_model(dir, kind, device, dtype).await?;
             match kind {
                 Kind::Embed | Kind::GgufEmbed { .. } => run_embed(&model).await,
+                Kind::Media => run_media(&model).await,
                 Kind::Rerank => run_rerank(&model).await,
                 Kind::Decision => run_decision(&model).await,
             }
@@ -233,6 +245,13 @@ fn cases(rt: &Arc<tokio::runtime::Runtime>) -> Vec<Case> {
         "qwen3_embed",
         qwen3::tiny_embedding_checkpoint().expect("qwen3_embed"),
         Kind::Embed,
+    );
+    // texts, pictures, clips and items that mix them
+    add(
+        &mut out,
+        "embedding_gemma2_media",
+        crate::embedding_gemma2_tiny::checkpoint(&serde_json::json!({})).expect("gemma2 media"),
+        Kind::Media,
     );
     let (decision_dir, _encoder) =
         crate::decision_tiny::tiny_decision_checkpoint(serde_json::json!({})).expect("decision");

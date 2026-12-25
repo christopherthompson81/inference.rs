@@ -14,6 +14,8 @@ pub(crate) const IMAGE_SIZE: usize = 1024;
 pub const MARGIN_SYNTHETIC: f64 = 1.2;
 pub const MARGIN_REAL: f64 = 1.7;
 const RGBA: usize = 4;
+/// The most pixels PIL opens or crops (twice its `MAX_IMAGE_PIXELS`), which bounds the published code.
+const MAX_PIXELS: usize = 178_956_970;
 
 /// Whether some pixel is not fully opaque (PIL's RGBA image with a real alpha).
 fn has_real_alpha(image: &Rgba) -> bool {
@@ -44,6 +46,17 @@ fn erode(alpha: &[u8], width: usize, height: usize) -> Vec<u8> {
     out
 }
 
+fn check_pixels(what: &str, (w, h): (usize, usize), of: &Rgba) -> Result<()> {
+    if w.checked_mul(h).is_none_or(|pixels| pixels > MAX_PIXELS) {
+        inference_tensor::bail!(
+            "an image of {}x{} is too long and narrow: {what} would be {w}x{h}, over {MAX_PIXELS} pixels",
+            of.width,
+            of.height
+        );
+    }
+    Ok(())
+}
+
 /// RGB bytes `IMAGE_SIZE`^2 as the encoders see the object in `image`; `birefnet` loads only when the image needs it.
 pub(crate) fn prepare(
     image: &Rgba,
@@ -56,6 +69,7 @@ pub(crate) fn prepare(
         ((w as f64 * scale).round_ties_even() as usize).max(1),
         ((h as f64 * scale).round_ties_even() as usize).max(1),
     );
+    check_pixels("scaled to a short side of 1024 it", size, image)?;
     let mut pixels = inference_vision::pil_resize_rgba(
         &image.pixels,
         (w, h),
@@ -116,6 +130,7 @@ pub(crate) fn prepare(
             image.height
         );
     }
+    check_pixels("the square around its object", (cw, ch), image)?;
     let mut crop = vec![0u8; cw * ch * RGBA];
     for y in 0..ch {
         let sy = top + y as i64;
@@ -150,4 +165,40 @@ pub(crate) fn prepare(
             })
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_too_long_for_the_published_code_is_refused() {
+        let prepared = |width: usize, height: usize| {
+            let mut pixels = vec![255u8; width * height * RGBA];
+            // a real alpha, which needs no BiRefNet
+            pixels[RGBA - 1] = 0;
+            let image = Rgba {
+                width,
+                height,
+                pixels,
+            };
+            prepare(&image, MARGIN_REAL, &mut || {
+                inference_tensor::bail!("no BiRefNet")
+            })
+        };
+        for (size, over) in [
+            ((1, 4000), "1024x4096000"),
+            ((4000, 1), "4096000x1024"),
+            ((64, 700), "19037x19037"),
+        ] {
+            let Err(error) = prepared(size.0, size.1) else {
+                panic!("{size:?} was taken");
+            };
+            let error = error.to_string();
+            let named = format!("{}x{}", size.0, size.1);
+            assert!(error.contains(&named) && error.contains(over), "{error}");
+        }
+        let taken = prepared(64, 192).unwrap();
+        assert_eq!(taken.len(), IMAGE_SIZE * IMAGE_SIZE * 3);
+    }
 }
