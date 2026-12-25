@@ -176,6 +176,10 @@ pub fn deepstack_add(
     let (batch, seq, hidden) = hidden_states.dims3()?;
     hidden_states
         .reshape((batch * seq, hidden))?
-        .scatter_add(idx_expanded, &visual_embeds, 0)?
+        .scatter_add(
+            &idx_expanded.to_device(visual_embeds.device())?,
+            &visual_embeds,
+            0,
+        )?
         .reshape((batch, seq, hidden))
 }
