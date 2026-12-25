@@ -61,6 +61,12 @@ const MODELS: &[Model] = &[
         tokens: DSML_TOKENS,
     },
     Model {
+        golden: "deepseek_v41",
+        format: ToolCallFormat::DeepSeekV41,
+        template: Some("inference-protocol/testdata/reply_goldens/deepseek_v41.jinja"),
+        tokens: DSML_TOKENS,
+    },
+    Model {
         golden: "minimax_text_01",
         format: ToolCallFormat::MiniMaxText01,
         template: None,
@@ -575,6 +581,26 @@ fn strict_arguments_follow_the_schema() {
             };
             let (accepted, all, _) = grammar.accepts(required, &wrong);
             assert_eq!(accepted == all, fits, "{}", model.golden);
+        }
+    }
+}
+
+#[test]
+fn deepseek_v41_calls_are_read_in_the_spellings_of_v4_too() {
+    let model = MODELS.iter().find(|m| m.golden == "deepseek_v41").unwrap();
+    let golden = golden(model);
+    let written = golden.replies.iter().find(|r| r.name == "several calls");
+    let written = written.unwrap();
+    for (from, to) in [
+        ("DSML｜ calls>", "DSML｜ tool_calls>"),
+        ("DSML｜ ", "DSML｜"),
+    ] {
+        let reply = written.reply.replace(from, to);
+        let reply = reply.replace("DSML｜calls>", "DSML｜tool_calls>");
+        for size in [1, reply.len()] {
+            let state = state(model, ToolChoice::Auto, &golden.tools, &written.opened);
+            let read = stream(state, reply.as_bytes().chunks(size));
+            assert_eq!(read, written.parts(), "{to}, {size} bytes at a time");
         }
     }
 }

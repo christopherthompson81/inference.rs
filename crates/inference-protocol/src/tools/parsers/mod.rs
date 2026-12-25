@@ -92,6 +92,8 @@ pub enum ToolCallFormat {
     DeepSeekV32,
     /// `<｜DSML｜tool_calls>` around DSML invocations
     DeepSeekV4,
+    /// `<｜DSML｜ calls>` around DSML invocations whose tag names follow a space
+    DeepSeekV41,
     /// `<function_call>` before a TypeScript block of `functions.NAME({...})`
     MiniMaxText01,
     /// `<tool_calls>` around one `{"name":"...","arguments":{...}}` a line
@@ -268,6 +270,7 @@ pub(crate) fn reply_format(format: ToolCallFormat) -> Option<&'static ReplyForma
         ToolCallFormat::KimiK3 => Some(&kimi_k3::KIMI_K3),
         ToolCallFormat::DeepSeekV32 => Some(&dsml::DEEPSEEK_V32),
         ToolCallFormat::DeepSeekV4 => Some(&dsml::DEEPSEEK_V4),
+        ToolCallFormat::DeepSeekV41 => Some(&dsml::DEEPSEEK_V41),
         ToolCallFormat::MiniMaxText01 => Some(&minimax::MINIMAX_TEXT_01),
         ToolCallFormat::MiniMaxM1 => Some(&minimax::MINIMAX_M1),
         ToolCallFormat::MiniMaxM2 => Some(&minimax::MINIMAX_M2),

@@ -152,7 +152,7 @@ fn call_rule(tools: &[Tool], grammar: &mut ReplyGrammar) -> String {
                 escape(&tool.function.name)
             ));
             let sep = lark_string(r#""<|sep|>"#);
-            let arguments = grammar.arguments(tool, argument_rule);
+            let arguments = grammar.arguments(tool, &argument_rule);
             format!(
                 "{open} {index} {sep} {arguments} {}",
                 lark_string(CALL_CLOSE)

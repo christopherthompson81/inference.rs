@@ -6,6 +6,7 @@ Each argument is a directory with that repository's small files, and only the on
   --kimi-k3          encoding_k3.py writes the replies; K3 publishes no decoder, so vLLM's parser reads them
   --deepseek-v32     encoding/ writes and reads them
   --deepseek-v4      encoding/ writes and reads them
+  --deepseek-v41     encoding/ writes and reads them
   --minimax-text-01  the function call guide says what a call looks like
   --minimax-m1       docs/function_call_guide.md says what a reply looks like, and has the parser for its calls
   --minimax-m2       chat_template.jinja writes the replies, vLLM's parser reads them
@@ -318,7 +319,7 @@ def kimi_k3(directory):
     return cases
 
 
-def deepseek(directory, encoder, wrapper):
+def deepseek(directory, encoder, wrapper, space=""):
     encoder = import_encoder(directory / "encoding" / encoder)
     end = encoder.eos_token
 
@@ -340,7 +341,7 @@ def deepseek(directory, encoder, wrapper):
         assert same(found, expected), (name, found, expected)
         cases.append(entry(name, opened, reply, found, written=True))
 
-    dsml = "\uff5cDSML\uff5c"
+    dsml = f"\uff5cDSML\uff5c{space}"
 
     def parameter(key, is_string, value):
         return f'<{dsml}parameter name="{key}" string="{is_string}">{value}</{dsml}parameter>\n'
@@ -660,6 +661,9 @@ def main():
         ),
         "deepseek_v4": lambda directory: deepseek(
             directory, "encoding_dsv4.py", "tool_calls"
+        ),
+        "deepseek_v41": lambda directory: deepseek(
+            directory, "encoding.py", "calls", " "
         ),
         "minimax_text_01": minimax_text_01,
         "minimax_m1": minimax_m1,

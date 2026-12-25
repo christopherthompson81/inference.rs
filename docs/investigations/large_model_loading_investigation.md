@@ -961,3 +961,23 @@ indexer layer while `--mtp` is on.
 
 Not done: chained drafts select anew instead of reusing the first draft's keys (Hy4 the same). DeepSeek-V3.2 has no MTP
 support here. Nothing was measured on published weights.
+
+## Run 84 - 2026-12-25 03:57
+
+Question: how does DeepSeek V4.1 write its calls, and does the DSML reader split them once it knows the tags?
+
+Command: `encoding/encoding.py` and `chat_template.jinja` of V4.1-Flash, Flash-1017 and Flash-1214 read by hand;
+`scripts/reply_format_reference.py --deepseek-v41 <Flash-1214>`; the reply and template tests of inference-protocol;
+`reply_formats_tiny`.
+
+Finding: V4's format with a space before every tag name and `calls` for the wrapper (`<|DSML| calls>`, `<|DSML| invoke
+name=...>`, with fullwidth bars), in all three releases. Nothing else about a call differs. All 27 replies agree with DeepSeek's decoder, in
+every split, and the published template, rendered as it is, gives the 18 written ones back as they were written. A vLLM report
+(62051) has the model falling back to V4's names, spaced and not, so the reader takes those too; the grammar writes only V4.1's.
+
+Broken by hand, tests fail each time: V4.1 not detected (2 tests), the grammar without the space (4), the reader without
+it (7), V4's names not taken (1).
+
+Not covered: no release loads, as their architecture (`DeepseekV41ForCausalLM`, with n-gram memory and grouped
+output projections) is not implemented. The format reaches a model only through a chat template that writes it. A tool's `namespace`, which
+V4.1 writes as `ns::name`, is not a field that requests have here.

@@ -193,8 +193,17 @@ async fn deepseek_v4_forces_its_own_calls() -> anyhow::Result<()> {
     assert_forces_calls(&load(dir.path()).await?, &["DSML", "</think>"]).await
 }
 
-/// Loads a tiny MiniMax whose template says no more than what tells its format, before `opened`.
-async fn load_minimax(
+// the architecture is V4's: only the template tells the format
+#[tokio::test]
+async fn deepseek_v41_forces_its_own_calls() -> anyhow::Result<()> {
+    let dir = crate::deepseek_v4_tiny::build_tiny_deepseek_v4(DSA_TOPK)?;
+    let format = "{# <\u{ff5c}DSML\u{ff5c} calls> #}";
+    let model = load_in_format(dir.path(), &DEEPSEEK_MARKERS, format, "<think>").await?;
+    assert_forces_calls(&model, &["DSML", "</think>"]).await
+}
+
+/// Loads a tiny model whose template says no more than what tells its format, before `opened`.
+async fn load_in_format(
     dir: &Path,
     markers: &[&str],
     format: &str,
@@ -217,7 +226,7 @@ async fn minimax_text_01_and_m1_force_their_own_calls() -> anyhow::Result<()> {
     let formats = ["function_setting=functions", "<tool_calls></tool_calls>"];
     for (format, is_m1) in formats.into_iter().zip([false, true]) {
         let dir = build_tiny_minimax_01(0, is_m1, PARTIAL_ROTARY_DIM, M1_ALPHA)?;
-        let model = load_minimax(dir.path(), &markers, format, opened).await?;
+        let model = load_in_format(dir.path(), &markers, format, opened).await?;
         assert_forces_calls(
             &model,
             &["<function_call>", "<tool_calls>", "</tool_calls>"],
@@ -237,7 +246,7 @@ async fn minimax_m2_forces_its_own_calls() -> anyhow::Result<()> {
         "</think>",
     ];
     let format = "<minimax:tool_call></minimax:tool_call>";
-    let model = load_minimax(dir.path(), &markers, format, "]~b]ai\n<think>\n").await?;
+    let model = load_in_format(dir.path(), &markers, format, "]~b]ai\n<think>\n").await?;
     assert_forces_calls(&model, &["minimax:tool_call>", "</think>"]).await
 }
 
@@ -246,7 +255,7 @@ async fn minimax_m3_forces_its_own_calls() -> anyhow::Result<()> {
     let dir = crate::minimax_m3_tiny::build_tiny_minimax_m3(0)?;
     let markers = ["]<]minimax[>[", "<mm:think>", "</mm:think>"];
     let format = "]<]minimax[>[<tool_call></tool_call>";
-    let model = load_minimax(dir.path(), &markers, format, "]~b]ai\n").await?;
+    let model = load_in_format(dir.path(), &markers, format, "]~b]ai\n").await?;
     assert_forces_calls(&model, &["<tool_call>", "</mm:think>"]).await
 }
 

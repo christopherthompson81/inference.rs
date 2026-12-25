@@ -384,6 +384,8 @@ pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat
         Some(ToolCallFormat::DeepSeekV32)
     } else if template.contains("DSML") && template.contains("tool_calls>") {
         Some(ToolCallFormat::DeepSeekV4)
+    } else if template.contains("DSML") && template.contains(" calls>") {
+        Some(ToolCallFormat::DeepSeekV41)
     } else if template.contains("]<]minimax[>[") {
         Some(ToolCallFormat::MiniMaxM3)
     } else if template.contains("<minimax:tool_call>") {
@@ -1654,6 +1656,7 @@ mod tests {
                 ToolCallFormat::DeepSeekV32,
             ),
             ("<｜DSML｜tool_calls>", ToolCallFormat::DeepSeekV4),
+            ("<｜DSML｜ calls>", ToolCallFormat::DeepSeekV41),
             (
                 "{% set ns = ']<]minimax[>[' %}{{ ns }}<tool_call></tool_call>",
                 ToolCallFormat::MiniMaxM3,
