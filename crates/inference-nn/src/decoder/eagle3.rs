@@ -21,7 +21,9 @@ use crate::{
     kv_cache::KvCache,
     layers::{Activation, Llama3RopeConfig},
     model::ModelForwardContext,
-    paged_attention::{AttentionImplementation, AuxiliaryPagedLayers, PagedAttention},
+    paged_attention::{
+        AttentionImplementation, AuxiliaryPagedLayers, ModelConfigLike, PagedAttention,
+    },
     utils::{
         unvarbuilder::UnVarBuilder,
         varbuilder_utils::{DeviceForLoadTensor, from_mmaped_safetensors},
@@ -306,7 +308,7 @@ impl Eagle3Config {
             num_kv_heads: self.num_kv_heads,
             head_dim: self.head_dim,
             attended: true,
-            quantized: false,
+            on_fattn: false,
             gathers_kept_cells: false,
             pooled_ratio: 0,
         }
@@ -422,8 +424,8 @@ pub struct Eagle3Target<'a> {
     pub hidden_size: usize,
     pub num_layers: usize,
     pub vocab_size: usize,
-    /// The paged layer after the target's own (and any built-in head's).
-    pub kv_layer_idx: usize,
+    /// The target's paged cache: the drafter's layer comes after all of its, a built-in head's and indexers' included.
+    pub cache_config: &'a dyn ModelConfigLike,
     pub mapper: &'a dyn DeviceMapper,
     pub device: &'a Device,
     pub dtype: DType,
@@ -545,7 +547,7 @@ impl Eagle3Drafter {
             Some(path) => gguf_var_builder(path, target.device, target.dtype)?,
             None => checkpoint_var_builder(dir, target.device, target.dtype)?,
         };
-        let kv_layer_idx = target.kv_layer_idx;
+        let kv_layer_idx = target.cache_config.num_layers();
         let spec = DecoderSpec {
             vocab_size: target.vocab_size,
             hidden_size: cfg.hidden_size,

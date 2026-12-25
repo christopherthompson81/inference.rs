@@ -80,7 +80,7 @@ impl DsaConfig {
             num_kv_heads: 1,
             head_dim: self.index_head_dim,
             attended: false,
-            quantized: false,
+            on_fattn: false,
             gathers_kept_cells: false,
             pooled_ratio: 0,
         }

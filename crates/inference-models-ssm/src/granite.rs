@@ -4953,8 +4953,7 @@ impl GraniteMoeHybrid {
                 checkpoint_lanes,
                 recurrent_capacity,
                 serving_capacity,
-                // after the target's paged layers and its MTP head's
-                paged_first_layer: self.paged_kv_config().num_layers(),
+                cache_config: &*self.paged_kv_config(),
                 runtime,
                 recurrent_pad_slots: crate::kv_cache::RECURRENT_GRAPH_PAD_SLOTS,
             },

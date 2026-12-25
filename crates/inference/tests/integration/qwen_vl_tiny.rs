@@ -533,30 +533,49 @@ async fn builtin_mtp_keeps_greedy_output(checkpoint: tempfile::TempDir) -> anyho
     .await
 }
 
-// Refused drafts have the linear attention, the PLE convolutions and the indexer caches to undo after an image too
+// Refused drafts have the linear attention, the PLE convolutions and the indexer caches to undo after an image too, and
+// a full-attention drafter keeps its context in paged layers beside the indexer's
 async fn flash_next_dflash_keeps_greedy_output() -> anyhow::Result<()> {
     if !ON_GPU {
         return Ok(());
     }
     let checkpoint = tiny_flash_next_vl()?;
-    let drafter = tiny_drafter::tiny_drafter(
-        &tiny_drafter::DrafterTarget {
-            hidden: MOE_HIDDEN,
-            vocab: QWEN3_5_MOE_VOCAB,
-            taps: &DFLASH_TAPS,
-        },
-        serde_json::json!({
-            "architectures": ["DFlashDraftModel"],
-            "block_size": DFLASH_N_PREDICT + 1,
-            "layer_types": ["sliding_attention"],
-            "sliding_window": DRAFTER_WINDOW,
-        }),
-        None,
-    )?;
-    drafts_keep_greedy_output(checkpoint.path(), |builder| {
-        builder.with_mtp_model(drafter.path().to_string_lossy(), Some(DFLASH_N_PREDICT))
-    })
-    .await
+    let target = tiny_drafter::DrafterTarget {
+        hidden: MOE_HIDDEN,
+        vocab: QWEN3_5_MOE_VOCAB,
+        taps: &DFLASH_TAPS,
+    };
+    let block_size = DFLASH_N_PREDICT + 1;
+    let windowed = serde_json::json!({
+        "architectures": ["DFlashDraftModel"],
+        "block_size": block_size,
+        "layer_types": ["sliding_attention"],
+        "sliding_window": DRAFTER_WINDOW,
+    });
+    let full = serde_json::json!({
+        "architectures": ["DFlashDraftModel"],
+        "block_size": block_size,
+        "layer_types": ["full_attention"],
+    });
+    let full2 = serde_json::json!({
+        "block_size": block_size,
+        "layer_types": ["full_attention"],
+    });
+    for (name, drafter) in [
+        (
+            "windowed",
+            tiny_drafter::tiny_drafter(&target, windowed, None)?,
+        ),
+        ("full", tiny_drafter::tiny_drafter(&target, full, None)?),
+        ("full DFlash 2", tiny_drafter::tiny_dflash2(&target, full2)?),
+    ] {
+        drafts_keep_greedy_output(checkpoint.path(), |builder| {
+            builder.with_mtp_model(drafter.path().to_string_lossy(), Some(DFLASH_N_PREDICT))
+        })
+        .await
+        .map_err(|error| error.context(name))?;
+    }
+    Ok(())
 }
 
 async fn qwen3_5_builtin_mtp_keeps_greedy_output() -> anyhow::Result<()> {

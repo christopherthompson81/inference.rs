@@ -202,7 +202,7 @@ fn validate_quant(
             "a quantized KV cache requires f16, bf16, or f32 activations, got {act_dtype:?}"
         ));
     }
-    for layer_idx in 0..quantized_layers(model_config) {
+    for layer_idx in quantized_layers(model_config) {
         if !model_config.layer_has_paged_kv_cache(layer_idx) {
             continue;
         }
@@ -230,19 +230,16 @@ fn validate_quant(
     Ok(())
 }
 
-// How many layers, from the first, a quantized cache stores so: auxiliary ones keep the model dtype unless their owner
-// reads the model's q8
-fn quantized_layers(model: &dyn ModelConfigLike) -> usize {
-    if model.auxiliary_layers_take_q8() {
-        model.num_layers()
-    } else {
-        model.num_layers() - model.auxiliary_paged_layers()
-    }
+// The layers a quantized cache stores so: auxiliary ones keep the model dtype unless their owner reads the model's q8
+fn quantized_layers(model: &dyn ModelConfigLike) -> impl Iterator<Item = usize> {
+    let own_layers = model.num_layers() - model.auxiliary_paged_layers();
+    (0..model.num_layers())
+        .filter(move |&layer| layer < own_layers || model.auxiliary_layer_on_fattn(layer))
 }
 
 /// Whether a model's K/V fits the quantized formats: an MLA latent cache does not, nor do head dims they do not divide.
 pub fn takes_quantized_cache(model: &dyn ModelConfigLike) -> bool {
-    (0..quantized_layers(model)).all(|layer| {
+    quantized_layers(model).all(|layer| {
         !matches!(
             model.kv_cache_layout_for_layer(layer),
             KvCacheLayout::Mla { .. }
@@ -1027,7 +1024,7 @@ mod tests {
                     num_kv_heads: 1,
                     head_dim: 128,
                     attended: false,
-                    quantized: false,
+                    on_fattn: false,
                     gathers_kept_cells: false,
                     pooled_ratio: 0,
                 },

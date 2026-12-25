@@ -474,7 +474,7 @@ impl DFlashConfig {
                 num_kv_heads: self.num_key_value_heads,
                 head_dim: self.head_dim(),
                 attended: true,
-                quantized: true,
+                on_fattn: true,
                 gathers_kept_cells: false,
                 pooled_ratio: 0,
             }

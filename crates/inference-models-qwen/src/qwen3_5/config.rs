@@ -775,7 +775,7 @@ impl TextConfig {
             num_kv_heads: qsa.kv_heads,
             head_dim: qsa.head_dim,
             attended: false,
-            quantized: false,
+            on_fattn: false,
             gathers_kept_cells: true,
             pooled_ratio: qsa.compress_ratio,
         })
