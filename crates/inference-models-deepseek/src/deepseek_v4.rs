@@ -55,7 +55,6 @@ const DEFAULT_SWIGLU_LIMIT: f64 = 10.0;
 const DEFAULT_SLIDING_WINDOW: usize = 128;
 const DEFAULT_O_GROUPS: usize = 8;
 const DEFAULT_O_LORA_RANK: usize = 1024;
-const PUBLISHED_FP8_BLOCK: [usize; 2] = [128, 128];
 const DEFAULT_INDEX_N_HEADS: usize = 64;
 const DEFAULT_INDEX_HEAD_DIM: usize = 128;
 const DEFAULT_INDEX_TOPK: usize = 512;
@@ -758,42 +757,15 @@ impl GroupedLinear {
                 });
             }
         }
-        if inference_quant::has_fp8_codes(&vb) {
+        if let Some(config) = &cfg.quantization_config
+            && inference_quant::has_fp8_codes(&vb)
+        {
             let rows = o_groups * o_lora_rank;
-            let load = |config: &QuantizedConfig| {
-                (0..o_groups)
-                    .map(|g| {
-                        inference_quant::checkpoint_row_group(
-                            in_per_group,
-                            rows,
-                            g,
-                            o_groups,
-                            config,
-                            &vb,
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()
-            };
-            if let Some(config) = &cfg.quantization_config {
-                return Ok(Self::QuantPerGroup {
-                    groups: load(config)?,
-                    in_per_group,
-                });
-            }
-            // serving a UQFF just written reads this from the checkpoint, by a config that no longer names its packing
-            let groups = load(&QuantizedConfig::Fp8 {
-                weight_block_size: Some(PUBLISHED_FP8_BLOCK.to_vec()),
-                activation_scheme: None,
-                fmt: None,
-                modules_to_not_convert: Vec::new(),
-                mxfp4_experts: None,
-            })?
-            .iter()
-            .map(|group| group.dequantize_w()?.to_dtype(vb.dtype()))
-            .collect::<Result<Vec<_>>>()?;
-            return Ok(Self::Dense {
-                w_t: Tensor::stack(&groups, 0)?.transpose(1, 2)?.contiguous()?,
-                o_groups,
+            let groups = (0..o_groups).map(|g| {
+                inference_quant::checkpoint_row_group(in_per_group, rows, g, o_groups, config, &vb)
+            });
+            return Ok(Self::QuantPerGroup {
+                groups: groups.collect::<Result<Vec<_>>>()?,
                 in_per_group,
             });
         }

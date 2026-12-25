@@ -839,3 +839,28 @@ The prompt and decode times before are from a machine busy with other builds, as
 Finding: 250 tests of the mixture-of-experts models, the model matrix and the expert kernels pass with `cuda`,
 and 106 of 107 with `vulkan`: the Vulkan multimodal matrix reports its `qwen3_vl_moe bf16` gap closed, with and without this
 change.
+
+# Plain tensors of a packed checkpoint beside its UQFF
+
+## Run 78 - 2026-12-24 23:21
+
+Question: a load that writes a UQFF for a GPU serves the written file, and takes the tensors that file leaves plain from
+the original checkpoint, by a config without its quantization. Which models does that give packed weights read as plain ones?
+
+Commands: `published_tiny` and `deepseek_v4_published_tiny` on the CPU, where the same reading is had by naming the
+checkpoint beside a UQFF written from it.
+
+Finding: six FP8 models (Qwen3-MoE as compressed-tensors and ModelOpt, Kolibri, Laguna, Spark 2.5, MiMo V2), experts alone
+or all linears quantized, answer as from the written folder within 2e-4, with and without a fix: FP8 checkpoints pack only
+linears, and those are all in the UQFF. The residual can differ from the checkpoint only where a loader decodes packed
+weights itself. That is DeepSeek V4's grouped output projection, which guessed the published block size when the config
+named none. Without that guess the V4 test fails to load. EXL3 embeddings stored as a trellis are decoded too; not tried.
+
+Change: where the checkpoint's config names a quantization, a UQFF's load reads `residual.safetensors` beside it, as the
+format's page already said. V4's guess is gone. A MatFormer slice keeps the checkpoint's files, as its residual counts
+layers anew. The six-model test passed without the fix, so it was not kept; V4's now reads both ways.
+
+With the change 54 tests of the UQFF reloads, DeepSeek V4 and the vision models pass with `cuda`, the load that serves what
+it wrote among them.
+
+Implication: one model reached, and its answers stay, unless its blocks are not 128 x 128.

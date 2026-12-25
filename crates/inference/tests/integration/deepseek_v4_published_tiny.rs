@@ -828,6 +828,15 @@ async fn uqff_reload_on(device: &str) -> anyhow::Result<()> {
                 }
             }
             let file = traces::uqff_files(written.path())?[0].clone();
+            // the checkpoint's own path names its packed weights, by a config the UQFF's load leaves out
+            let model = load(tiny.published.path(), Some(file.clone())).await?;
+            let diff = max_abs_diff(&logits, &prompt_logprobs(&model, &prompt()).await?);
+            anyhow::ensure!(
+                diff < CPU_TOL,
+                "{label}: off by {diff} beside its checkpoint"
+            );
+            drop(model);
+
             let model = load(written.path(), Some(file)).await?;
             let diff = max_abs_diff(&logits, &prompt_logprobs(&model, &prompt()).await?);
             eprintln!("{label}: reload off by {diff:.3e}");

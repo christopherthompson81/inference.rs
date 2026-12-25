@@ -12,6 +12,7 @@ use serde_big_array::BigArray;
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,7 +25,7 @@ use crate::device_map::DeviceMapper;
 use crate::paged_attention::ModelConfigLike;
 use crate::pipeline::{DeviceMappedModelLoader, IsqModelLoader};
 use crate::utils::varbuilder_utils::{self, DeviceForLoadTensor};
-use crate::{DeviceMapSetting, IsqOrganization, ModelPaths, Request};
+use crate::{DeviceMapSetting, IsqOrganization, Request};
 
 pub(crate) const IS_DAEMON_FLAG: &str = "__INFERENCE_RS_DAEMON_INTERNAL";
 const INFERENCE_RS_MN_GLOBAL_WORLD_SIZE: &str = "INFERENCE_RS_MN_GLOBAL_WORLD_SIZE";
@@ -554,7 +555,7 @@ pub(crate) fn ipc_name() -> anyhow::Result<Name<'static>> {
 }
 
 pub(crate) enum DistributedWeightSource<'a> {
-    Paths(&'a dyn ModelPaths),
+    Files(&'a [PathBuf]),
     Prepared(ShardedVarBuilder),
 }
 
@@ -778,8 +779,8 @@ pub(crate) fn prepare_distributed_mapper(
     };
 
     let sharded_vb = match weights {
-        DistributedWeightSource::Paths(paths) => varbuilder_utils::from_mmaped_safetensors(
-            paths.get_weight_filenames().to_vec(),
+        DistributedWeightSource::Files(files) => varbuilder_utils::from_mmaped_safetensors(
+            files.to_vec(),
             Some(dtype),
             &Device::Cpu,
             vec![],

@@ -1226,12 +1226,34 @@ fn write_uqff_metadata(
     Ok(())
 }
 
+const SOURCE_QUANTIZATION_KEYS: [&str; 2] = ["quantization_config", "compression_config"];
+
+/// Whether `config` says at any depth that its checkpoint is quantized.
+pub(crate) fn has_source_quantization(config: &str) -> Result<bool> {
+    fn quantized(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(object) => {
+                SOURCE_QUANTIZATION_KEYS
+                    .iter()
+                    .any(|&key| object.get(key).is_some_and(|value| !value.is_null()))
+                    || object.values().any(quantized)
+            }
+            serde_json::Value::Array(array) => array.iter().any(quantized),
+            _ => false,
+        }
+    }
+
+    let config = serde_json::from_str(config).context("Failed to parse the model config")?;
+    Ok(quantized(&config))
+}
+
 pub(crate) fn sanitize_quantized_weight_source_config(config: &str) -> Result<String> {
     fn remove_source_quantization(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::Object(object) => {
-                object.remove("quantization_config");
-                object.remove("compression_config");
+                for key in SOURCE_QUANTIZATION_KEYS {
+                    object.remove(key);
+                }
                 for value in object.values_mut() {
                     remove_source_quantization(value);
                 }
