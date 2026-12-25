@@ -56,8 +56,8 @@ const REPLACED: [&str; 3] = [
     r"^token_embd\.weight$",
     r"^output\.weight$",
 ];
-// a model that loads whole instead of streaming
 const TWIN: &str = r"^blk\.1\..*(attn_output|_exps)\.weight$";
+// a model that loads whole instead of streaming
 const LOOPED: &str = "nanbeige";
 const DENSE_INPUT: &str = "model.layers.1.self_attn.o_proj.safetensors";
 
