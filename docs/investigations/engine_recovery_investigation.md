@@ -120,3 +120,16 @@ With replies of one token more prompts hit, and other faults show, all of them w
 - Inkling 2: the second turn answers with other tokens than without a cache (-3.08 for the first against -3.14, another id).
 
 Implies: the first two are fixed with the pictures; those two faults are of the prefix cache itself and stay open.
+
+## Run 11 - 2026-12-25 08:19
+
+Command: the second turn of a chat for EXAONE 4.5, Muse Spark, dots3-note and Inkling 2 on CUDA in F32, with text and with
+pictures, with a prefix cache and without, paged and not. The recovery tests ran again on CUDA too: 10 of 10 pass.
+
+Question: are the open faults of Run 10 the CPU's alone?
+
+Finding: EXAONE 4.5, Muse Spark and dots3-note answer as without a cache, so their NaN is the CPU's, as Gemma 4's in Run 5.
+Inkling 2 is right with paged attention and wrong without: -3.150 against -3.055 with text, another token with pictures.
+
+Implies: two separate faults. A prompt behind a kept prefix gives NaN on the CPU without paged attention for some models
+(cause not looked for), and Inkling 2 restores a non-paged prefix wrongly on both devices.
