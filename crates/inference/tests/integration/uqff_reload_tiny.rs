@@ -1,10 +1,11 @@
 //! Every tiny generative checkpoint written as a Q8_0 UQFF and loaded back scores as the model that wrote it.
 
-use inference::{IsqType, LogitsOutput, Model, PromptInput, PromptLogitsRequest, UqffWriteConfig};
+use inference::{IsqType, Model, UqffWriteConfig};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 
 use crate::tiny_models::{
     Fault, Load, Medium, Steps, TinyModel, apart, assert_no_new_faults, load, media_answer, prompt,
+    prompt_scores, scores_apart,
 };
 
 #[path = "../support/traces.rs"]
@@ -19,18 +20,7 @@ const MEDIA_STEPS: usize = 2;
 const GAPS: &[(&str, &str)] = &[];
 
 async fn scored(model: &Model, medium: Medium) -> anyhow::Result<(Vec<f32>, Steps)> {
-    let scored = model
-        .prompt_logits(PromptLogitsRequest {
-            reference: None,
-            record_from: None,
-            decode_from: None,
-            model: None,
-            prompt: PromptInput::Tokens(prompt(0, PROMPT_TOKENS)),
-            output: LogitsOutput::Logits,
-            audio: Vec::new(),
-        })
-        .await?;
-    let logits = scored.logits.expect("the request asked for logits");
+    let logits = prompt_scores(model, prompt(0, PROMPT_TOKENS)).await?;
     let media = match medium.is_read() {
         true => media_answer(model, medium, MEDIA_STEPS).await?,
         false => vec![vec![(0, 0.0)]],
@@ -61,10 +51,9 @@ async fn reload(model: &TinyModel) -> Result<(), (&'static str, anyhow::Error)> 
         scored(&reader, model.medium).await
     };
     let (read_logits, read_media) = read.await.map_err(|e| ("reload", e))?;
-    let pairs = logits.iter().zip(&read_logits);
-    let worst = pairs.map(|(a, b)| (a - b).abs()).max_by(f32::total_cmp);
-    let (text, media) = (worst.unwrap_or(f32::NAN), apart(&media, &read_media));
-    if logits.len() == read_logits.len() && text < TOLERANCE && media < TOLERANCE {
+    let text = scores_apart(&logits, &read_logits);
+    let media = apart(&media, &read_media);
+    if text < TOLERANCE && media < TOLERANCE {
         return Ok(());
     }
     let what = format!("text off by {text:.1e}, media by {media:.1e}");

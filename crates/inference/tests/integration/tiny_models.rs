@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use inference::{
-    AudioInput, Model, ModelDType, MultimodalMessages, MultimodalModelBuilder, PagedCacheSpec,
-    RequestBuilder, TextMessageRole, TextModelBuilder, UqffWriteConfig,
+    AudioInput, IsqType, LogitsOutput, Model, ModelDType, MultimodalMessages,
+    MultimodalModelBuilder, PagedCacheSpec, PromptInput, PromptLogitsRequest, RequestBuilder,
+    TextMessageRole, TextModelBuilder, UqffWriteConfig,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, oneshot};
@@ -308,6 +309,8 @@ pub(crate) struct Load {
     pub(crate) chunks: Option<Chunks>,
     pub(crate) write_uqff: Option<UqffWriteConfig>,
     pub(crate) from_uqff: Option<Vec<PathBuf>>,
+    pub(crate) isq: Option<IsqType>,
+    pub(crate) split: Option<Split>,
 }
 
 impl Load {
@@ -326,6 +329,28 @@ pub(crate) struct Chunks {
     pub(crate) prompt: usize,
     pub(crate) step: usize,
 }
+
+/// The first so many layers on one device and the rest on the other, beside a head on `Load::device`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Split {
+    /// As `--device-layers` maps a model that does not fit.
+    GpuFirst(usize),
+    /// As a topology file may.
+    CpuFirst(usize),
+}
+
+const LAYER_COUNTS: [&str; 6] = [
+    "num_hidden_layers",
+    "n_layer",
+    "n_layers",
+    "num_layers",
+    "num_decoder_layers",
+    "decoder_layers",
+];
+// a token a model rules out has the lowest logit of its dtype, or none
+const MASKED_LOGIT: f32 = 1e30;
+
+const TOPOLOGY_FILE: &str = "topology.yml";
 
 pub(crate) async fn load(dir: &Path, medium: Medium, how: Load) -> anyhow::Result<Model> {
     // one body for the two builders, which share no trait
@@ -355,6 +380,20 @@ pub(crate) async fn load(dir: &Path, medium: Medium, how: Load) -> anyhow::Resul
             }
             if let Some(files) = how.from_uqff {
                 builder = builder.from_uqff(files);
+            }
+            if let Some(isq) = how.isq {
+                builder = builder.with_isq(isq);
+            }
+            match how.split {
+                Some(Split::GpuFirst(layers)) => {
+                    builder = builder.with_device_layers(vec![format!("0:{layers}")]);
+                }
+                Some(Split::CpuFirst(layers)) => {
+                    let topology = dir.join(TOPOLOGY_FILE);
+                    std::fs::write(&topology, format!("0-{layers}:\n  device: cpu\n"))?;
+                    builder = builder.with_topology_from_path(topology);
+                }
+                None => {}
             }
             Ok(builder.build().await?)
         }};
@@ -453,6 +492,78 @@ pub(crate) async fn media_answer(
         .set_sampler_topn_logprobs(TOP);
     let response = model.send_chat_request(request).await?;
     Ok(steps_of(&serde_json::to_value(response)?))
+}
+
+/// The decoder's layers, which a multimodal config has beside its towers'.
+pub(crate) fn layers(dir: &Path) -> anyhow::Result<usize> {
+    let config = std::fs::read_to_string(dir.join("config.json"))?;
+    let config: Value = serde_json::from_str(&config.replace("Infinity", "0"))?;
+    let named = |config: &Value| {
+        let counts = LAYER_COUNTS.iter().filter_map(|key| config[*key].as_u64());
+        let kinds = config["layers_block_type"].as_array().map(Vec::len);
+        counts.map(|count| count as usize).next().or(kinds)
+    };
+    let text = [
+        "text_config",
+        "llm_config",
+        "language_config",
+        "thinker_config",
+    ];
+    let text = text.iter().filter_map(|key| match &config[*key] {
+        Value::Null => None,
+        text => named(text).or_else(|| named(&text["text_config"])),
+    });
+    let mut text = text.chain(named(&config));
+    text.next()
+        .ok_or_else(|| anyhow::anyhow!("no layer count in {config}"))
+}
+
+/// A prompt's logits at every position.
+pub(crate) async fn prompt_scores(model: &Model, prompt: Vec<u32>) -> anyhow::Result<Vec<f32>> {
+    let scored = model
+        .prompt_logits(PromptLogitsRequest {
+            reference: None,
+            record_from: None,
+            decode_from: None,
+            model: None,
+            prompt: PromptInput::Tokens(prompt),
+            output: LogitsOutput::Logits,
+            audio: Vec::new(),
+        })
+        .await?;
+    scored
+        .logits
+        .ok_or_else(|| anyhow::anyhow!("no logits for a request that asked for them"))
+}
+
+/// The largest difference of two prompts' logits.
+pub(crate) fn scores_apart(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return f32::INFINITY;
+    }
+    let apart = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+    // a NaN is the largest
+    apart.max_by(f32::total_cmp).unwrap_or(f32::INFINITY)
+}
+
+/// How far each of `tokens` positions' logits are from another load's, as a share of their own spread.
+pub(crate) fn positions_apart(a: &[f32], b: &[f32], tokens: usize) -> Vec<f32> {
+    if a.len() != b.len() || a.is_empty() {
+        return vec![f32::INFINITY; tokens];
+    }
+    let of_position = |(a, b): (&[f32], &[f32])| {
+        let both = || std::iter::zip(a, b).filter(|(a, b)| a.abs() < MASKED_LOGIT || a != b);
+        let count = both().count() as f32;
+        let mean = both().map(|(a, _)| a).sum::<f32>() / count;
+        let spread = both().map(|(a, _)| (a - mean).powi(2)).sum::<f32>();
+        let apart = both().map(|(a, b)| (a - b).powi(2)).sum::<f32>();
+        let share = (apart / spread).sqrt();
+        if share.is_nan() { f32::INFINITY } else { share }
+    };
+    let width = a.len() / tokens;
+    std::iter::zip(a.chunks(width), b.chunks(width))
+        .map(of_position)
+        .collect()
 }
 
 /// The largest difference of two answers' log-probabilities, up to where a tie sends them apart.
