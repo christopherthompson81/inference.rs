@@ -730,6 +730,12 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         return Ok(Detected::Speech(crate::pipeline::SpeechLoaderType::Kokoro));
     }
 
+    if artifacts.contents.is_none()
+        && super::speech::is_chatterbox_gguf(model_id, &artifacts.repo_files)
+    {
+        return Err(super::speech::chatterbox_gguf_refusal(model_id));
+    }
+
     let config = artifacts.contents.as_ref().ok_or_else(|| {
         if let Some(issue) = artifacts.remote_access_issue.as_ref() {
             hf_access_error(Path::new(model_id), issue)
@@ -1100,6 +1106,35 @@ mod tests {
         assert!(matches!(
             without_config(&recognizer.to_string_lossy(), &[])?,
             Detected::Transcription(crate::pipeline::TranscriptionLoaderType::Parakeet)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_chatterbox_gguf_names_the_repositories_that_load() -> Result<()> {
+        let refused = |model_id, files: &[&str]| {
+            let refusal = without_config(model_id, files).err().unwrap();
+            refusal.to_string().contains("`ResembleAI/chatterbox`")
+        };
+        assert!(refused("org/chatterbox-GGUF", &["t3-q4_k.gguf"]));
+        assert!(refused(
+            "org/voices",
+            &["README.md", "Chatterbox-S3Gen-f16.gguf"]
+        ));
+        assert!(!refused("org/voices", &["README.md", "voice-f16.gguf"]));
+        assert!(!refused("org/chatterbox-notes", &["README.md"]));
+        // the original files win over a GGUF beside them
+        assert!(matches!(
+            without_config(
+                "org/chatterbox",
+                &[
+                    "t3_cfg.safetensors",
+                    "s3gen.safetensors",
+                    "ve.safetensors",
+                    "t3.gguf"
+                ]
+            )?,
+            Detected::Speech(crate::pipeline::SpeechLoaderType::Chatterbox)
         ));
         Ok(())
     }

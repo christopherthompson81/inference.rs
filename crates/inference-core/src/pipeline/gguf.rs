@@ -70,6 +70,10 @@ const PROJECTOR_TYPE_KEYS: [&str; 3] = [
     "clip.vision.projector_type",
     "clip.audio.projector_type",
 ];
+const ARCHITECTURE_KEY: &str = "general.architecture";
+// the width of each edition's T3
+const CHATTERBOX_T3_WIDTH: u32 = 1024;
+const CHATTERBOX_T3_TENSOR: &str = "tfmr.layers.0.self_attn.q_proj.weight";
 const VOCODER_FILE_PREFIX: &str = "vocoder-";
 const DETOKENIZER_FILE_PREFIX: &str = "tokenizer-";
 const GGUF_LAYER_PREFIX: &str = "blk.";
@@ -489,9 +493,28 @@ const LORA_TASK_NAME: &str = "adapter.lora.task_name";
 
 fn is_architecture(archive: &inference_quant::GgufArchive, architecture: &str) -> bool {
     matches!(
-        archive.metadata_value("general.architecture"),
+        archive.metadata_value(ARCHITECTURE_KEY),
         Some(inference_tensor::quantized::gguf_file::Value::String(value)) if value == architecture
     )
+}
+
+/// A Chatterbox in any of its published conversions, some of which call their T3 a Llama or a GPT-2.
+fn is_chatterbox(archive: &inference_quant::GgufArchive) -> bool {
+    let text = |key: &str| match archive.metadata_value(key) {
+        Some(inference_tensor::quantized::gguf_file::Value::String(value)) => {
+            Some(value.to_ascii_lowercase())
+        }
+        _ => None,
+    };
+    let is_named = |key| text(key).is_some_and(|name| name.starts_with(super::speech::CHATTERBOX));
+    let width = text(ARCHITECTURE_KEY)
+        .and_then(|architecture| {
+            archive.metadata_value(&format!("{architecture}.embedding_length"))
+        })
+        .and_then(|width| width.to_u32().ok());
+    is_named(ARCHITECTURE_KEY)
+        || is_named("general.name") && width == Some(CHATTERBOX_T3_WIDTH)
+        || archive.tensors().contains_key(CHATTERBOX_T3_TENSOR)
 }
 
 fn is_task_adapter_file(name: &str) -> bool {
@@ -2115,11 +2138,14 @@ impl Loader for GGUFLoader {
             request(&self.quantized_filenames),
             self.dynamic_lora_adapters(),
         )?;
+        let archive = inference_quant::GgufArchive::open(paths.get_weight_filenames())?;
+        if is_chatterbox(&archive) {
+            return Err(super::speech::chatterbox_gguf_refusal(
+                &self.quantized_model_id,
+            ));
+        }
         // a jina-bert-v3 GGUF's task adapters, fetched beside it for the load to find
-        if is_architecture(
-            &inference_quant::GgufArchive::open(paths.get_weight_filenames())?,
-            JINA_BERT_V3,
-        ) {
+        if is_architecture(&archive, JINA_BERT_V3) {
             let adapters = self.repository_task_adapters(&token_source, &revision, silent)?;
             if !adapters.is_empty() {
                 super::paths::get_paths_gguf(
@@ -2367,6 +2393,48 @@ mod tests {
             Some([one[1].clone(), one[0].clone()])
         );
         assert_eq!(found("LFM2.5-Audio-1.5B-Q4_0.gguf", &one), None);
+    }
+
+    // the layouts of the most downloaded conversions, by their headers
+    #[test]
+    fn a_chatterbox_gguf_is_told_from_the_model_it_names() -> anyhow::Result<()> {
+        use inference_tensor::quantized::{GgmlDType, QTensor, gguf_file};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("model.gguf");
+        let found = |architecture: &str, name: &str, width: u32, tensor: &str| {
+            let text = |value: &str| gguf_file::Value::String(value.to_string());
+            let width_key = format!("{architecture}.embedding_length");
+            let metadata = [
+                ("general.architecture", text(architecture)),
+                ("general.name", text(name)),
+                (width_key.as_str(), gguf_file::Value::U32(width)),
+            ];
+            let metadata = metadata.iter().map(|(key, value)| (*key, value));
+            let metadata = metadata.collect::<Vec<_>>();
+            let weight = inference_tensor::Tensor::zeros(
+                32,
+                inference_tensor::DType::F32,
+                &inference_tensor::Device::Cpu,
+            )?;
+            let weight = QTensor::quantize(&weight, GgmlDType::F32)?;
+            let mut file = std::fs::File::create(&path)?;
+            gguf_file::write(&mut file, &metadata, &[(tensor, &weight)])?;
+            let archive = inference_quant::GgufArchive::open([&path])?;
+            anyhow::Ok(super::is_chatterbox(&archive))
+        };
+        let norm = "output_norm.weight";
+        assert!(found("llama", "Chatterbox Multilingual T3", 1024, norm)?);
+        assert!(found("gpt2", "chatterbox-turbo", 1024, norm)?);
+        assert!(found("chatterbox_s3g", "s3gen", 512, norm)?);
+        assert!(found(
+            "pig",
+            "",
+            0,
+            "tfmr.layers.0.self_attn.q_proj.weight"
+        )?);
+        assert!(!found("llama", "Chatterbox 8B Instruct", 4096, norm)?);
+        assert!(!found("llama", "Llama 3.2", 1024, norm)?);
+        Ok(())
     }
 
     #[test]

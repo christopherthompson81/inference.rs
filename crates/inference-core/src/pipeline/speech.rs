@@ -48,6 +48,7 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 
 const DIA_DAC_MODEL: &str = "EricB/dac_44khz";
+pub(super) const CHATTERBOX: &str = "chatterbox";
 // the watermark network of the `resemble-perth` package that Chatterbox's own code loads
 const PERTH_FILE: &str = "perth_net_250000.pth.tar";
 const PERTH_URL: &str = "https://raw.githubusercontent.com/resemble-ai/Perth/ff1c8ac55a976971245cdd53c18d6131ca00d993/\
@@ -1026,6 +1027,26 @@ pub(crate) fn chatterbox_t3(model_id: &str) -> Option<(String, String)> {
 }
 
 /// Chatterbox's halves, voices and tokenizer beside the T3 that `model_id` names, and the watermark's weights.
+/// The error for a GGUF of a Chatterbox, whose published conversions share no layout.
+pub(super) fn chatterbox_gguf_refusal(name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "`{name}` holds a Chatterbox as GGUF, which is not supported. Chatterbox loads from its original safetensors \
+        repositories: `ResembleAI/chatterbox`, `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox-nano` or \
+        `ResembleAI/chatterbox-flash`"
+    )
+}
+
+/// Whether a repository without a config has only GGUF files of a Chatterbox.
+pub(super) fn is_chatterbox_gguf(model_id: &str, files: &[String]) -> bool {
+    let mut ggufs = files.iter().filter(|file| {
+        std::path::Path::new(file)
+            .extension()
+            .is_some_and(|e| e == GGUF_EXTENSION)
+    });
+    let names = |text: &str| text.to_ascii_lowercase().contains(CHATTERBOX);
+    ggufs.any(|file| names(model_id) || names(file))
+}
+
 fn chatterbox_paths(
     model_id: &str,
     revision: Option<String>,
