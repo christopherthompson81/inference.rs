@@ -353,6 +353,8 @@ struct Layer {
 }
 
 pub struct Model {
+    // what the checkpoint nests the text model under
+    root: String,
     embed_tokens: Arc<dyn QuantMethod>,
     layers: Vec<Layer>,
     output_res_score: Option<Tensor>,
@@ -389,6 +391,7 @@ impl Model {
         } else {
             vb
         };
+        let root = vb_root.prefix();
         let vb_m = vb_root.pp("model");
         let mapper = normal_loading_metadata.mapper;
         let loading_isq = normal_loading_metadata.loading_isq;
@@ -518,6 +521,7 @@ impl Model {
         let metadata =
             MlaAttention::metadata(&family, &attention_mechanism, &real_device, world_size);
         Ok(Self {
+            root,
             embed_tokens,
             layers,
             output_res_score,
@@ -653,7 +657,7 @@ impl Model {
 impl IsqModel for Model {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        let uvb_m = uvb.pp("model");
+        let uvb_m = uvb.pp(&self.root).pp("model");
         uvb_m.pp("embed_tokens").add(&self.embed_tokens);
         uvb_m.pp("norm").add(&self.norm);
         if let Some(score) = &self.output_res_score {

@@ -8,7 +8,6 @@ use std::any::Any;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use inference_nn::layers::contains_tensor_or_weight_source;
 use inference_nn::vision::moonvit::{
     MoonVitModel, MoonVitPatchMergerProjector, MoonVitPatchMergerV2Projector,
 };
@@ -63,7 +62,6 @@ pub struct KimiK3VlModel {
     projector: Projector,
     text: TextModel,
     media_placeholder_token_id: u32,
-    text_prefix: &'static str,
     encoder_cache: Arc<Mutex<EncoderCacheManager>>,
     encoder_cache_hits: Arc<AtomicUsize>,
     encoder_cache_misses: Arc<AtomicUsize>,
@@ -104,14 +102,6 @@ impl KimiK3VlModel {
             other => inference_tensor::bail!("unsupported Kimi-K3 mm_projector_type `{other}`"),
         };
 
-        let text_prefix = if contains_tensor_or_weight_source(
-            &vb.pp("language_model").pp("model").pp("embed_tokens"),
-            "weight",
-        ) {
-            "language_model"
-        } else {
-            ""
-        };
         let text = TextModel::new(&text_cfg, vb, normal_loading_metadata, attention_mechanism)?;
 
         Ok(Self {
@@ -119,7 +109,6 @@ impl KimiK3VlModel {
             projector,
             text,
             media_placeholder_token_id: cfg.media_placeholder_token_id,
-            text_prefix,
             encoder_cache: Arc::new(Mutex::new(EncoderCacheManager::new(ENCODER_CACHE_ENTRIES))),
             encoder_cache_hits: Arc::new(AtomicUsize::new(0)),
             encoder_cache_misses: Arc::new(AtomicUsize::new(0)),
@@ -162,12 +151,7 @@ impl KimiK3VlModel {
 impl IsqModel for KimiK3VlModel {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        if self.text_prefix.is_empty() {
-            uvb.extend(self.text.residual_tensors());
-        } else {
-            uvb.pp(self.text_prefix)
-                .extend(self.text.residual_tensors());
-        }
+        uvb.extend(self.text.residual_tensors());
         uvb.extend(self.vision.residual_tensors("vision_tower"));
         uvb.extend(self.projector.residual_tensors("mm_projector"));
         uvb.to_safetensors()
