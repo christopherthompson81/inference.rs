@@ -80,6 +80,16 @@ fn write_common_files(dir: &Path) -> anyhow::Result<()> {
 
 // Minimal SentencePiece ModelProto with `vocab` pieces so Gemma 2 exercises the SPM tokenizer writer.
 fn write_synthetic_spm(dir: &Path, vocab: usize) -> anyhow::Result<()> {
+    let pieces = (0..vocab).map(|i| match i {
+        0 => "<unk>".to_string(),
+        1 => "<s>".to_string(),
+        2 => "</s>".to_string(),
+        _ => format!("p{i}"),
+    });
+    write_spm(dir, pieces)
+}
+
+pub(crate) fn write_spm(dir: &Path, pieces: impl Iterator<Item = String>) -> anyhow::Result<()> {
     fn encode_varint(mut n: u64, out: &mut Vec<u8>) {
         loop {
             let mut b = (n & 0x7f) as u8;
@@ -94,13 +104,7 @@ fn write_synthetic_spm(dir: &Path, vocab: usize) -> anyhow::Result<()> {
         }
     }
     let mut model = Vec::new();
-    for i in 0..vocab {
-        let text = match i {
-            0 => "<unk>".to_string(),
-            1 => "<s>".to_string(),
-            2 => "</s>".to_string(),
-            _ => format!("p{i}"),
-        };
+    for text in pieces {
         let mut msg = Vec::new();
         msg.push((1 << 3) | 2);
         encode_varint(text.len() as u64, &mut msg);
@@ -2242,7 +2246,7 @@ async fn converted_jamba_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
     assert_converted_matches_checkpoint(jamba()?.path(), None).await
 }
 
-fn write_synthetic_rwkv_vocab(dir: &Path, vocab: usize) -> anyhow::Result<()> {
+pub(crate) fn write_synthetic_rwkv_vocab(dir: &Path, vocab: usize) -> anyhow::Result<()> {
     let mut text = String::new();
     for i in 1..vocab {
         if i == 261 {

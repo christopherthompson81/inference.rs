@@ -36,13 +36,18 @@ impl GemmaFamily {
     }
 }
 
+const GEMMA3_SLIDING_PERIOD: u64 = 6;
+
 const GEMMA3_DEFAULTS: &[(&str, DefaultValue)] = &[
     ("max_position_embeddings", DefaultValue::Count(131_072)),
     ("num_attention_heads", DefaultValue::Count(8)),
     ("num_key_value_heads", DefaultValue::Count(4)),
     ("head_dim", DefaultValue::Count(256)),
     ("rms_norm_eps", DefaultValue::Float(1e-6)),
-    ("sliding_window_pattern", DefaultValue::Count(6)),
+    (
+        "sliding_window_pattern",
+        DefaultValue::Count(GEMMA3_SLIDING_PERIOD),
+    ),
     ("sliding_window", DefaultValue::Count(4096)),
     ("rope_theta", DefaultValue::Float(1_000_000.0)),
     ("rope_local_base_freq", DefaultValue::Float(10_000.0)),
@@ -251,6 +256,11 @@ pub(super) fn convert(
 
     match family {
         GemmaFamily::Gemma3 => {
+            if let Some(period) = hp.find_count(&["sliding_window_pattern"])?
+                && ![1, GEMMA3_SLIDING_PERIOD].contains(&(period as u64))
+            {
+                w.u32(key("attention.sliding_window_pattern"), period)?;
+            }
             write_pooling_metadata(&checkpoint.dir, arch, &hp, &mut w)?;
         }
         GemmaFamily::Gemma3n => {
@@ -819,7 +829,7 @@ mod tests {
                 "head_dim": 2,
                 "max_position_embeddings": 128,
                 "sliding_window": 32,
-                "sliding_window_pattern": 6,
+                "sliding_window_pattern": 2,
                 "final_logit_softcapping": 30.0
             }))
             .unwrap(),
@@ -905,6 +915,11 @@ mod tests {
             },
         )
         .unwrap();
+        let period = source
+            .header()
+            .metadata
+            .get("gemma3.attention.sliding_window_pattern");
+        assert_eq!(period.unwrap().to_u32().unwrap(), 2);
         // `len(vocab) + len(added_tokens) = 12 + 7 = 19`, so 22 rows trim to 19.
         assert_eq!(
             source.header().tensor_infos["token_embd.weight"]

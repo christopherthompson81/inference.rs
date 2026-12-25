@@ -725,6 +725,29 @@ async fn plamo2() -> anyhow::Result<()> {
     .await
 }
 
+// a GGUF holds one RoPE base and no window, so it stands for the published models: no layer has a base of its own, and
+// the ones with this base see 32K tokens
+#[tokio::test]
+async fn plamo2_gguf_alone_reads_as_the_published_models() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let published = json!({
+        "attention_window_size": 32_768,
+        "full_attention_idx": [],
+        "rope_local_theta": 1_000_000,
+    });
+    let dir = checkpoint("plamo2", Some(&published))?;
+    let alone = tempfile::tempdir()?;
+    let gguf = Path::new(FIXTURES).join("plamo2").join(GGUF);
+    std::fs::copy(gguf, alone.path().join(GGUF))?;
+    let prompt = golden("plamo2")?.prompt;
+    let expected =
+        prompt_logits(&load_safetensors(dir.path(), None, false).await?, &prompt).await?;
+    let read = prompt_logits(&load_gguf(alone.path(), None, false).await?, &prompt).await?;
+    let off = max_abs_diff(&expected, &read);
+    assert!(off < CPU_TOL, "off by {off:.1e}");
+    Ok(())
+}
+
 // what goes into PLaMo 2's Mamba `out_proj` takes a block scale past f16, the type quantized activations keep it in
 #[tokio::test]
 async fn plamo2_quantized_at_load() -> anyhow::Result<()> {

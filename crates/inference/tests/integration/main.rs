@@ -36,6 +36,7 @@ mod gguf_embedding_tiny;
 mod gguf_iq;
 mod gguf_logits_tiny;
 mod gguf_lora_tiny;
+mod gguf_sweep_tiny;
 mod glm4v_tiny;
 mod glm5_next_tiny;
 mod glm5_next_vl_tiny;

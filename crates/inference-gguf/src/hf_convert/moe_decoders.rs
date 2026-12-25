@@ -28,9 +28,13 @@ const F32_ROLES: [&str; 4] = [
 const MOE_GROUP_DEFAULTS: &[(&str, DefaultValue)] = &[
     ("n_group", DefaultValue::Count(1)),
     ("topk_group", DefaultValue::Count(1)),
+    ("first_k_dense_replace", DefaultValue::Count(1)),
 ];
 
 const LFM2_DEFAULTS: &[(&str, DefaultValue)] = &[("conv_L_cache", DefaultValue::Count(3))];
+
+const ERNIE_MOE_DEFAULTS: &[(&str, DefaultValue)] =
+    &[("moe_layer_interval", DefaultValue::Count(1))];
 
 const NO_DEFAULTS: &[(&str, DefaultValue)] = &[];
 
@@ -337,6 +341,7 @@ pub(super) fn convert(
 
     let defaults = match family {
         DecoderFamily::ExaoneMoe | DecoderFamily::Glm4Moe => MOE_GROUP_DEFAULTS,
+        DecoderFamily::Ernie45Moe => ERNIE_MOE_DEFAULTS,
         DecoderFamily::Lfm2 | DecoderFamily::Lfm2Moe => LFM2_DEFAULTS,
         _ => NO_DEFAULTS,
     };

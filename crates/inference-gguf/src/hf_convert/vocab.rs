@@ -33,6 +33,7 @@ fn read_json(dir: &Path, file: &str) -> Result<Option<Json>> {
     }
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let text = inference_nn::loaders::encode_non_finite_floats(&text);
     Ok(Some(serde_json::from_str(&text)?))
 }
 

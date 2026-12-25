@@ -1913,6 +1913,10 @@ impl GGUFLoader {
         revision: &str,
         silent: bool,
     ) -> Result<Option<[String; 2]>> {
+        // Gemma 4 and Muse Glimmer load without a projector
+        if mmproj_paths.is_empty() {
+            return Ok(None);
+        }
         let is_lfm2_audio = inference_quant::GgufArchive::open_components(mmproj_paths)?
             .iter()
             .any(|projector| {

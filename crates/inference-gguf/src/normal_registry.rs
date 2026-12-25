@@ -2500,10 +2500,11 @@ pub fn resolve_native_adapter(
                 ResolutionReason::TensorInventory,
             )
         } else {
-            return Err(NormalGgufRegistryError::AmbiguousArchitecture {
-                architecture: descriptor.architecture,
-                candidates: &[NormalLoaderType::DeepSeekV3, NormalLoaderType::GLM4MoeLite],
-            });
+            // GLM-4.7-Flash's decoder is DeepSeek-V3's with fewer options, so a file of neither name runs on it
+            (
+                NormalLoaderType::DeepSeekV3,
+                ResolutionReason::TensorInventory,
+            )
         };
         return Ok(ResolvedNativeModelAdapter {
             adapter: adapter_for(&loader).expect("deepseek2 resolver references a missing adapter"),
@@ -2950,14 +2951,9 @@ mod tests {
 
         let (metadata, tensors) = valid_fixture(schema, &[], &["blk.0.exp_probs_b"]);
         let descriptor = descriptor_from_fixture(schema, &metadata, &tensors);
-        let error = resolve_native_adapter(&descriptor, None).unwrap_err();
-        assert!(matches!(
-            error,
-            NormalGgufRegistryError::AmbiguousArchitecture {
-                candidates,
-                ..
-            } if candidates == [NormalLoaderType::DeepSeekV3, NormalLoaderType::GLM4MoeLite]
-        ));
+        let resolved = resolve_native_adapter(&descriptor, None).unwrap();
+        assert_eq!(resolved.adapter.loader, NormalLoaderType::DeepSeekV3);
+        assert_eq!(resolved.reason, ResolutionReason::TensorInventory);
 
         for (name, basename, expected) in [
             (

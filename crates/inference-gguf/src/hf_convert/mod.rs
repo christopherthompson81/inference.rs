@@ -160,9 +160,7 @@ pub(crate) struct Checkpoint {
 
 impl Checkpoint {
     fn open(dir: &Path) -> Result<Self> {
-        let config: Json = serde_json::from_str(
-            &std::fs::read_to_string(dir.join("config.json")).context("reading config.json")?,
-        )?;
+        let config = read_config(dir)?;
         let shard_names = match std::fs::read_to_string(dir.join(INDEX_FILE)) {
             Ok(text) => {
                 let index: Json = serde_json::from_str(&text)?;
@@ -793,8 +791,15 @@ fn match_wrapper_fallback(top_class: &str, sub_model_type: Option<&str>) -> Opti
     }
 }
 
+/// The checkpoint's `config.json`, whose bare non-finite floats (Mamba-2's `time_step_limit`) JSON has no form for.
+fn read_config(dir: &Path) -> Result<Json> {
+    let text = std::fs::read_to_string(dir.join("config.json")).context("reading config.json")?;
+    let text = inference_nn::loaders::encode_non_finite_floats(&text);
+    serde_json::from_str(&text).context("parsing config.json")
+}
+
 fn architecture(dir: &Path) -> Result<Option<Architecture>> {
-    let config: Json = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
+    let config = read_config(dir)?;
     let top_classes = config
         .get("architectures")
         .and_then(Json::as_array)
