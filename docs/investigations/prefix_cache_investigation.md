@@ -284,3 +284,30 @@ after, 4 conc    8.34 s        25.3 s  23,808 / 51,545
 7 of the 24 hits were disk restores of the 62-block prefix (`Restored a prefix from the disk store blocks=62`), the
 rest GPU snapshots; no misses. Implies: 4 concurrent is still no faster in wall time than serial; prefill (~1,300 tok/s
 on this load) is the bound, which batching four prompts does not raise.
+
+## Run 10 - 2026-12-25 04:36
+
+Question: does the sampler see the whole prompt after a prefix hit? Repetition penalty, DRY, no-repeat-ngram, a logits
+processor and the thinking budget all read the tokens before the draw.
+
+Command: `cargo nextest run -p inference --test integration -E 'test(/^llama_tiny::concurrent_cases/)'` with
+`INFERENCE_TEST_CASE=penalties_count`, a new case that sends one penalized request twice and records each context a
+logits processor is given. On the CPU (no paged attention), before the fix:
+
+```
+a prefix hit changed what the sampler sees: [148, 149, ..., 155] tokens, then [1, 149, ..., 155]
+```
+
+The first draw alone was wrong: a hit in the unpaged cache leaves the sequence a prefill view of the uncached suffix,
+which `get_toks` returns until the first token is added. `sample_sequence_with_first` now gives the sampler the
+sequence's own tokens (`whole_toks`). It borrows them where it samples in place (it copied them each step before) and
+copies them for the pool only when the sampler reads them, so a request without penalties copies less than it did.
+
+Where it was not a fault: paged attention never makes that view (its chunked prefill restores the whole prompt before
+the draw), and the speculative driver runs only on paged attention, so its verify rows, drafted tokens and the CUDA
+penalty counts already saw everything; the batched device samplers take no request that reads the context; masked
+diffusion has no prefix cache. `eagle3_tiny::a_drafter_penalizes_a_cached_prompt_as_plain_decoding_does` (CUDA, paged,
+plain and drafted) passes with and without the fix. It and the new case fail when the draw's context is cut to the
+uncached part on purpose; so does the pool path (two choices) when it alone is cut.
+
+Implies: frequency and presence penalties were never affected (they count generated tokens, none at the first draw).

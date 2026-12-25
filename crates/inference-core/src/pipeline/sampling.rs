@@ -1790,6 +1790,51 @@ pub struct SampleOptions<'a> {
     pub multiple_sequences: bool,
 }
 
+#[derive(Clone, Copy)]
+struct DrawOptions {
+    return_logprobs: bool,
+    use_async_pool: bool,
+    sample_speculative: bool,
+    multiple_sequences: bool,
+}
+
+/// One draw by the sequence's sampler over its whole context, which after a prefix cache hit is more than its prefill.
+async fn draw_token(
+    logits: Tensor,
+    seq: &mut Sequence,
+    rng: Arc<std::sync::Mutex<Isaac64Rng>>,
+    options: DrawOptions,
+) -> Result<Logprobs> {
+    let DrawOptions {
+        return_logprobs,
+        use_async_pool,
+        sample_speculative,
+        multiple_sequences,
+    } = options;
+    let sampler = seq.sampler();
+    let prompt_len = seq.prompt_tokens();
+    let sample = move |sampler: &crate::sampler::Sampler, context: &[u32]| {
+        sampler.sample(
+            logits,
+            context,
+            prompt_len,
+            return_logprobs,
+            rng,
+            sample_speculative,
+            multiple_sequences,
+        )
+    };
+    if !use_async_pool {
+        return sample(&sampler, seq.whole_toks());
+    }
+    let context = if sampler.reads_context() {
+        seq.whole_toks().to_vec()
+    } else {
+        Vec::new()
+    };
+    tokio_rayon::spawn(move || sample(&sampler, &context)).await
+}
+
 /// [`sample_sequence`], its first, unconstrained draw `first` where the caller already made it (from a row ranked
 /// with others); the grammar check and its masked resample run as they do after the sampler's own draw.
 pub async fn sample_sequence_with_first(
@@ -1813,36 +1858,15 @@ pub async fn sample_sequence_with_first(
 
     let logits = logits.squeeze(0)?.squeeze(0)?.to_dtype(DType::F32)?;
 
-    let sampler = seq.sampler();
-    let ctx_clone = seq.get_toks().to_vec();
-    let prompt_len = seq.prompt_tokens();
-    let rng_clone = rng.clone();
-    let logits_clone = logits.clone();
-    let first_lobprobs_response = if let Some(first) = first {
-        first
-    } else if use_async_pool {
-        tokio_rayon::spawn(move || {
-            sampler.sample(
-                logits_clone,
-                &ctx_clone,
-                prompt_len,
-                return_logprobs,
-                rng_clone,
-                sample_speculative,
-                multiple_sequences,
-            )
-        })
-        .await?
-    } else {
-        sampler.sample(
-            logits_clone,
-            &ctx_clone,
-            prompt_len,
-            return_logprobs,
-            rng_clone,
-            sample_speculative,
-            multiple_sequences,
-        )?
+    let draw = DrawOptions {
+        return_logprobs,
+        use_async_pool,
+        sample_speculative,
+        multiple_sequences,
+    };
+    let first_lobprobs_response = match first {
+        Some(first) => first,
+        None => draw_token(logits.clone(), seq, rng.clone(), draw).await?,
     };
 
     let stop_token_requires_tool = seq.tool_call_state.as_ref().is_some_and(|state| {
@@ -1898,34 +1922,7 @@ pub async fn sample_sequence_with_first(
     let second_logprobs_response = match bias_if_not_allowed {
         Some(acc) => {
             let new_logits = (&logits + Tensor::from_slice(&acc, acc.len(), logits.device())?)?;
-
-            let ctx_clone = seq.get_toks().to_vec();
-            let rng_clone = rng.clone();
-            let sampler = seq.sampler();
-            if use_async_pool {
-                tokio_rayon::spawn(move || {
-                    sampler.sample(
-                        new_logits,
-                        &ctx_clone,
-                        prompt_len,
-                        return_logprobs,
-                        rng_clone,
-                        sample_speculative,
-                        multiple_sequences,
-                    )
-                })
-                .await?
-            } else {
-                sampler.sample(
-                    new_logits,
-                    &ctx_clone,
-                    prompt_len,
-                    return_logprobs,
-                    rng_clone,
-                    sample_speculative,
-                    multiple_sequences,
-                )?
-            }
+            draw_token(new_logits, seq, rng, draw).await?
         }
         None => first_lobprobs_response,
     };
