@@ -747,12 +747,6 @@ impl Attention {
                     attention_mask
                 };
 
-                let mask = if mask.is_custom() {
-                    mask
-                } else {
-                    &AttentionMask::None
-                };
-
                 Sdpa.run_attention(&q, &k, &v, mask, flash_params, &self.sdpa_params)?
             }
         };

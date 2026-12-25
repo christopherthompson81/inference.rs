@@ -746,6 +746,13 @@ impl QuantMethod for GgufMatMul {
         }
     }
 
+    fn weight_dims(&self) -> Option<Vec<usize>> {
+        match &self.w {
+            QMatMul::QTensor(_) => None,
+            QMatMul::Tensor(w) | QMatMul::TensorF16(w) => Some(w.dims().to_vec()),
+        }
+    }
+
     fn vulkan_block_weight(&self) -> Option<inference_tensor::vulkan::BlockWeight> {
         match (&self.w, &self.b) {
             (inference_tensor::quantized::QMatMul::QTensor(qt), None) => {

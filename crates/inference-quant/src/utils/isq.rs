@@ -102,7 +102,7 @@ pub(crate) fn spawn_pending_isq(
         consumer: IsqConsumer::ImmediateLoad,
         module_key,
     };
-    let rx = match layer.plan_isq(&request) {
+    let rx = match landed(&*layer).and_then(|()| layer.plan_isq(&request)) {
         Ok(plan) => params.executor.submit(plan, request.consumer, move || {
             settled(
                 layer
@@ -118,6 +118,14 @@ pub(crate) fn spawn_pending_isq(
         }
     };
     Arc::new(PendingIsqLayer::new(rx))
+}
+
+// a weight already on the GPU got there on this thread's stream, which the worker that quantizes it never waits on
+fn landed(layer: &dyn QuantMethod) -> Result<()> {
+    match layer.dtype_and_device().1 {
+        device @ Device::Cuda(_) => device.synchronize(),
+        _ => Ok(()),
+    }
 }
 
 // a worker's copies and kernels run on its own thread's stream, which the thread a layer goes to never waits on
@@ -215,6 +223,7 @@ pub fn requantize_tracked(
     let mut receivers = Vec::with_capacity(modules.len());
     for module in modules {
         let layer = module.ct.resolve()?;
+        landed(&*layer)?;
         let ty = ty_for(module);
         let imatrix = if ty.supports_imatrix() {
             imatrix_for(&module.key)

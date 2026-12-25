@@ -240,26 +240,29 @@ fn supports_indexed_cuda_projection(projection: &dyn QuantMethod, input: &Tensor
     if !input.device().is_cuda() {
         return false;
     }
+    // a weight gathers per head only stored by head, as GGUFs do; safetensors flatten them
+    let by_head = |dims: &[usize]| dims.len() == 3;
     let Some(weight) = projection.get_qtensor() else {
-        // a dense weight gathers per head only stored by head, as GGUFs do; safetensors flatten them
-        return projection
-            .unquant_weight_bias()
-            .is_none_or(|(weight, _)| weight.rank() == 3);
+        return match projection.unquant_weight_bias() {
+            Some((weight, _)) => by_head(weight.dims()),
+            None => projection.weight_dims().is_none_or(|dims| by_head(&dims)),
+        };
     };
-    matches!(
-        weight.dtype(),
-        GgmlDType::Q4_0
-            | GgmlDType::Q4_1
-            | GgmlDType::Q5_0
-            | GgmlDType::Q5_1
-            | GgmlDType::Q8_0
-            | GgmlDType::Q8_1
-            | GgmlDType::Q2K
-            | GgmlDType::Q3K
-            | GgmlDType::Q4K
-            | GgmlDType::Q5K
-            | GgmlDType::Q6K
-    )
+    by_head(weight.shape().dims())
+        && matches!(
+            weight.dtype(),
+            GgmlDType::Q4_0
+                | GgmlDType::Q4_1
+                | GgmlDType::Q5_0
+                | GgmlDType::Q5_1
+                | GgmlDType::Q8_0
+                | GgmlDType::Q8_1
+                | GgmlDType::Q2K
+                | GgmlDType::Q3K
+                | GgmlDType::Q4K
+                | GgmlDType::Q5K
+                | GgmlDType::Q6K
+        )
 }
 
 fn dense_head_forward(input: &Tensor, weight: &Tensor, transpose_weight: bool) -> Result<Tensor> {

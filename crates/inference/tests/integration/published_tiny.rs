@@ -26,7 +26,7 @@ mod traces;
 pub(crate) const FIXTURES: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/published_tiny");
 const TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
-const GGUF: &str = "model.gguf";
+pub(crate) const GGUF: &str = "model.gguf";
 const GGUF_ALONE: &str = "gguf";
 const UQFF_FILE: &str = "model.uqff";
 const CPU_TOL: f32 = 2e-4;
@@ -1273,7 +1273,7 @@ fn padded_units(name: &str, wide: Tensor) -> anyhow::Result<Tensor> {
 }
 
 /// A copy of the fixture's GGUF with its experts in Q8_0, as only quantized ones run from host memory.
-fn quantized_experts(name: &str, dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn quantized_experts(name: &str, dir: &Path) -> anyhow::Result<()> {
     let mut file = std::fs::File::open(Path::new(FIXTURES).join(name).join(GGUF))?;
     let content = gguf_file::Content::read(&mut file)?;
     let mut tensors = Vec::new();

@@ -444,10 +444,41 @@ impl ImmediateIsqOverride {
     }
 }
 
+/// Name components of the parts beside a decoder's stack, whose `layers.N` are not the decoder's.
+const NON_MAPPED_COMPONENTS: &[&str] = &[
+    "aligner",
+    "audio",
+    "audio_encoder",
+    "audio_model",
+    "audio_tower",
+    "image",
+    "mtp",
+    "perception",
+    "projector",
+    "siglip2",
+    "sound_encoder",
+    "speech_encoder",
+    "vision",
+    "vision_encoder",
+    "vision_model",
+    "vision_tower",
+    "visual",
+    "vit",
+];
+
+/// Whether `name` is a tensor of a media tower or a draft head, which a device map does not place by layer.
+pub fn is_beside_the_layers(name: &str) -> bool {
+    name.split('.')
+        .any(|component| NON_MAPPED_COMPONENTS.contains(&component))
+}
+
 static LAYER_INDEX_REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
 
 /// Extract the decoder layer index from a weight prefix like `model.layers.12.self_attn.q_proj`.
 pub fn layer_index_from_prefix(prefix: &str) -> Option<usize> {
+    if is_beside_the_layers(prefix) {
+        return None;
+    }
     let regex = LAYER_INDEX_REGEX
         .get_or_init(|| Regex::new(r"(?:^|\.)(?:layers|h)\.(\d+)(?:\.|$)").expect("valid regex"));
     regex.captures(prefix)?.get(1)?.as_str().parse().ok()
@@ -2315,7 +2346,7 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
         false
     }
 
-    /// The weight's shape where the layer holds it in blocks only (no full-precision tensor, no QTensor).
+    /// The weight's shape where neither [`Self::get_qtensor`] nor [`Self::unquant_weight_bias`] gives it.
     fn weight_dims(&self) -> Option<Vec<usize>> {
         None
     }
@@ -3360,6 +3391,14 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_towers_layers_are_not_the_decoders() {
+        let index = super::layer_index_from_prefix;
+        assert_eq!(index("model.language_model.layers.3.mlp.up_proj"), Some(3));
+        assert_eq!(index("model.vision_tower.encoder.layers.3.fc1"), None);
+        assert_eq!(index("mtp.layers.0.mlp.up_proj"), None);
+    }
+
     // EXL3's bits are fractional, which the other formats' integer `bits` would refuse
     #[test]
     fn an_exl3_config_keeps_its_fractional_bits() {
@@ -3755,6 +3794,46 @@ mod tests {
             executor,
             capture: IsqCaptureMode::Immediate,
         }
+    }
+
+    // the weight's own kernels are still queued on this thread's stream when a worker is given it
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_weight_still_landing_on_the_gpu_quantizes_as_from_the_host() -> Result<()> {
+        const BUSY: usize = 4096;
+        const ROUNDS: usize = 20;
+        let Ok(cuda) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let params = immediate_params(Some(IsqType::Q8_0), Vec::new());
+        let blocks = |w: Tensor| -> Result<Vec<u8>> {
+            let layer = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(w, None)))?;
+            let ty = Some(IsqType::Q8_0);
+            let pending = crate::utils::isq::spawn_pending_isq(
+                Arc::new(layer),
+                ty,
+                cuda.clone(),
+                &params,
+                String::new(),
+            );
+            let layer = pending.resolve()?;
+            let quantized = layer.get_qtensor().expect("a GGUF layer");
+            Ok(quantized.data()?.into_owned())
+        };
+        let host = Tensor::randn(0f32, 1f32, (2, 64, 64), &Device::Cpu)?;
+        let expected = blocks(host.clone())?;
+        let values = host.to_device(&cuda)?;
+        let landing = |rounds: usize| -> Result<Tensor> {
+            let mut ones = Tensor::ones((BUSY, BUSY), DType::F32, &cuda)?;
+            for _ in 0..rounds {
+                ones = (ones.matmul(&ones)? / BUSY as f64)?;
+            }
+            values.broadcast_mul(&ones.narrow(0, 0, 1)?.narrow(1, 0, 1)?)
+        };
+        // a kernel's first use waits for the queue
+        landing(1)?;
+        assert!(blocks(landing(ROUNDS)?)? == expected);
+        Ok(())
     }
 
     #[test]

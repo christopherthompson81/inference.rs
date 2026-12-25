@@ -4,7 +4,7 @@ use std::cell::UnsafeCell;
 use std::hint::spin_loop;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::Thread;
 
 const DEFAULT_BARRIER_POOL_SPIN_LIMIT: u32 = 25_000;
@@ -285,7 +285,8 @@ impl BarrierPool {
             return;
         }
 
-        let mut guard = self.call_lock.lock().unwrap();
+        // an op that panicked waited for its workers before it let go of the lock, so the next one may take it
+        let mut guard = (self.call_lock.lock()).unwrap_or_else(PoisonError::into_inner);
         let new_gen = guard.wrapping_add(1);
         *guard = new_gen;
         self.inner.rest.store(false, Ordering::Relaxed);
@@ -394,7 +395,9 @@ impl Drop for BarrierPool {
             return;
         }
         self.inner.stop.store(true, Ordering::Relaxed);
-        let new_gen = self.call_lock.lock().unwrap().wrapping_add(1);
+        let new_gen = (self.call_lock.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .wrapping_add(1);
         let handles = self.inner.handles.get();
         // Signal ALL slots and unpark them so parked workers wake immediately.
         for (i, slot) in self.inner.slots.iter().enumerate() {
@@ -785,6 +788,18 @@ mod tests {
 #[cfg(test)]
 mod barrier_pool_tests {
     use super::*;
+
+    #[test]
+    fn an_op_that_panics_leaves_the_pool_to_the_next() {
+        let pool = BarrierPool::new(2);
+        let op = std::panic::AssertUnwindSafe(|| pool.execute_on(2, |id| assert_ne!(id, 0)));
+        assert!(std::panic::catch_unwind(op).is_err());
+        let ran = AtomicUsize::new(0);
+        pool.execute_on(2, |_| {
+            ran.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(ran.into_inner(), 3);
+    }
 
     // a kernel that reduces per range must see the same ranges whatever the lease grants
     #[test]
