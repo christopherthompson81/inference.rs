@@ -272,9 +272,10 @@ impl RwkvModel {
         })?;
         let fresh = metadata.batch_kind() == RecurrentBatchKind::Prefill && ctx.starts_sequences();
         let mut cache = self.cache.hybrid();
-        let mut v_first = None;
+        let mut v_first: Option<Tensor> = None;
         for (layer_idx, block) in self.blocks.iter().enumerate() {
             x = self.mapper.map(x, layer_idx)?;
+            v_first = v_first.map(|v| self.mapper.map(v, layer_idx)).transpose()?;
             let indices = cache.state_indices_for_layer(layer_idx)?.ok_or_else(|| {
                 inference_tensor::Error::msg(format!(
                     "RWKV layer {layer_idx} has no recurrent state indices"
