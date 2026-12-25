@@ -8467,7 +8467,7 @@ mod tests {
         let mut total = 0;
         let mut differing = Vec::new();
         for (f16, quant) in caches {
-            for head in [64, 80, 128, 256, 512] {
+            for head in [64, 80, 128, 192, 256, 512] {
                 let scale = 1.0 / (head as f32).sqrt();
                 let shape = ops::CacheShape {
                     kv_heads: KV_HEADS,
@@ -8527,8 +8527,12 @@ mod tests {
                                 build = r.decode_plan(&op, chunk).pipeline.map_or("", |p| p.name());
                                 r.paged_decode_at(&op, chunk, None)
                             });
-                            // a shape the op refuses, or an override no build of it takes
-                            if run.is_err() {
+                            // what no build of the shape takes: an override, another cache than the f16 one a load
+                            // keeps, or query heads that split unevenly
+                            if let Err(err) = run {
+                                if chunk.is_none() && f16 && quant.is_none() && group != 9 {
+                                    return Err(err);
+                                }
                                 continue;
                             }
                             picked.insert(build);
