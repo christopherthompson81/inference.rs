@@ -1,10 +1,13 @@
-//! T3, the Llama that says text as speech tokens in a voice.
+//! T3, the decoder that says text as speech tokens in a voice: a Llama, or Turbo's GPT-2.
 
-use inference_nn::decoder::{DecoderSpec, DecoderStack, EMBEDS_ONLY, RopeKind};
+use inference_nn::amoe::AnyMoeLoraTarget;
+use inference_nn::decoder::{
+    DecoderSpec, DecoderStack, EMBEDS_ONLY, MlpKind, ModuleNames, NormKind, NormNames, RopeKind,
+};
 use inference_nn::layers::{Activation, Llama3RopeConfig, Llama3RopeType};
 use inference_nn::model::NormalLoadingMetadata;
 use inference_nn::paged_attention::AttentionImplementation;
-use inference_quant::ShardedVarBuilder;
+use inference_quant::{ShardedVarBuilder, StoredLayout};
 use inference_tensor::nn::{LayerNorm, Linear, Module};
 use inference_tensor::{DType, Device, Result, Tensor};
 use rand::SeedableRng;
@@ -14,7 +17,7 @@ use super::{ChatterboxSampling, Voice};
 use crate::bidirectional::Attention;
 use crate::mimi::linear;
 use crate::stack::StackCache;
-use crate::utils::{penalize, sample_token};
+use crate::utils::{keep_top, penalize, sample_token};
 
 const START_TEXT: u32 = 255;
 const STOP_TEXT: u32 = 0;
@@ -25,6 +28,19 @@ const PERCEIVER_HEADS: usize = 4;
 const EPS: f64 = 1e-5;
 const THETA: f32 = 500_000.0;
 const MAX_POSITIONS: usize = 8192;
+const CONV1D_MODULES: [(&str, StoredLayout); 3] = [
+    ("c_attn", StoredLayout::Transposed),
+    ("c_proj", StoredLayout::Transposed),
+    ("c_fc", StoredLayout::Transposed),
+];
+const GPT_MLP: [AnyMoeLoraTarget; 2] = [
+    AnyMoeLoraTarget::up("c_fc"),
+    AnyMoeLoraTarget::down("c_proj"),
+];
+// what Turbo's tokenizer cuts a text to
+const TURBO_TEXT: usize = 1024;
+const TURBO_TOP_K: usize = 1000;
+const TURBO_TOP_P: f32 = 0.95;
 
 /// Reads a voice's speech tokens into a fixed number of embeddings, with the same attention twice.
 struct Perceiver {
@@ -62,59 +78,124 @@ impl Perceiver {
     }
 }
 
+/// What only the Llama's prompt has: positions for the text and the speech, a feeling, and the voice's tokens condensed.
+struct Guide {
+    text_positions: Tensor,
+    speech_positions: Tensor,
+    emotion: Tensor,
+    perceiver: Perceiver,
+}
+
+enum Backbone {
+    Llama(Guide),
+    /// A GPT-2, and its positions of all it reads.
+    Gpt(Tensor),
+}
+
 pub struct T3 {
     stack: DecoderStack,
     layers: usize,
     text: Tensor,
-    text_positions: Tensor,
     speech: Tensor,
-    speech_positions: Tensor,
     head: Tensor,
+    head_bias: Option<Tensor>,
     speaker: Linear,
-    emotion: Tensor,
-    perceiver: Perceiver,
+    backbone: Backbone,
     device: Device,
+}
+
+fn llama(width: usize, vb: &ShardedVarBuilder) -> Result<DecoderSpec> {
+    let layers = layers(&vb.pp("layers"), "input_layernorm.weight");
+    let ffn = vb.pp("layers").pp(0).pp("mlp").pp("up_proj");
+    Ok(DecoderSpec {
+        vocab_size: EMBEDS_ONLY,
+        hidden_size: width,
+        intermediate_size: ffn.get_unchecked("weight")?.dim(0)?,
+        num_heads: width / HEAD_DIM,
+        num_kv_heads: width / HEAD_DIM,
+        head_dim: HEAD_DIM,
+        hidden_act: Activation::Silu,
+        rms_norm_eps: EPS,
+        rope: RopeKind::Llama3 {
+            theta: THETA,
+            scaling: Some(Llama3RopeConfig {
+                factor: 8.0,
+                low_freq_factor: Some(1.0),
+                high_freq_factor: Some(4.0),
+                original_max_position_embeddings: Some(8192),
+                rope_type: Llama3RopeType::Llama3,
+            }),
+        },
+        max_position_embeddings: MAX_POSITIONS,
+        layer_windows: vec![None; layers],
+        ..Default::default()
+    })
+}
+
+fn gpt(width: usize, positions: usize, vb: &ShardedVarBuilder) -> Result<DecoderSpec> {
+    let layers = layers(&vb.pp("h"), "ln_1.weight");
+    let ffn = vb.pp("h").pp(0).pp("mlp").pp("c_fc");
+    Ok(DecoderSpec {
+        vocab_size: EMBEDS_ONLY,
+        hidden_size: width,
+        intermediate_size: ffn.get_unchecked("bias")?.dim(0)?,
+        num_heads: width / HEAD_DIM,
+        num_kv_heads: width / HEAD_DIM,
+        head_dim: HEAD_DIM,
+        hidden_act: Activation::NewGelu,
+        rms_norm_eps: EPS,
+        max_position_embeddings: positions,
+        layer_windows: vec![None; layers],
+        no_rope_layers: (0..layers).collect(),
+        qkv_bias: true,
+        o_bias: true,
+        fused_qkv: true,
+        o_proj_name: Some("c_proj"),
+        mlp: MlpKind::Plain {
+            projections: &GPT_MLP,
+            bias: true,
+        },
+        norm: NormKind::Layer,
+        norm_names: NormNames {
+            input: Some("ln_1"),
+            pre_ffn: Some("ln_2"),
+            last: "ln_f",
+            ..NormNames::PRE
+        },
+        module_names: ModuleNames {
+            layers: "h",
+            self_attn: "attn",
+            qkv_proj: "c_attn",
+            ..ModuleNames::HF
+        },
+        ..Default::default()
+    })
+}
+
+fn layers(vb: &ShardedVarBuilder, name: &str) -> usize {
+    (0..).take_while(|i| vb.pp(i).contains_tensor(name)).count()
 }
 
 impl T3 {
     pub fn new(vb: &ShardedVarBuilder, device: &Device) -> Result<Self> {
-        let backbone = vb.pp("tfmr");
-        let layers = (0..)
-            .take_while(|i| {
-                let layer = backbone.pp("layers").pp(i);
-                layer.contains_tensor("input_layernorm.weight")
-            })
-            .count();
         let table = |name: &str| vb.pp(name).get_unchecked("weight");
         let text = table("text_emb")?;
         let width = text.dim(1)?;
-        let ffn = backbone.pp("layers").pp(0).pp("mlp").pp("up_proj");
-        let spec = DecoderSpec {
-            vocab_size: EMBEDS_ONLY,
-            hidden_size: width,
-            intermediate_size: ffn.get_unchecked("weight")?.dim(0)?,
-            num_heads: width / HEAD_DIM,
-            num_kv_heads: width / HEAD_DIM,
-            head_dim: HEAD_DIM,
-            hidden_act: Activation::Silu,
-            rms_norm_eps: EPS,
-            rope: RopeKind::Llama3 {
-                theta: THETA,
-                scaling: Some(Llama3RopeConfig {
-                    factor: 8.0,
-                    low_freq_factor: Some(1.0),
-                    high_freq_factor: Some(4.0),
-                    original_max_position_embeddings: Some(8192),
-                    rope_type: Llama3RopeType::Llama3,
-                }),
-            },
-            max_position_embeddings: MAX_POSITIONS,
-            layer_windows: vec![None; layers],
-            ..Default::default()
+        let positions = vb.pp("tfmr").pp("wpe");
+        let positions = positions
+            .contains_tensor("weight")
+            .then(|| positions.get_unchecked("weight"))
+            .transpose()?;
+        let (spec, decoder) = match &positions {
+            None => (llama(width, &vb.pp("tfmr"))?, vb.pp("tfmr")),
+            Some(positions) => (
+                gpt(width, positions.dim(0)?, &vb.pp("tfmr"))?,
+                vb.pp("tfmr").with_stored_layouts(&CONV1D_MODULES),
+            ),
         };
         let stack = DecoderStack::new(
             &spec,
-            backbone,
+            decoder,
             None,
             true,
             NormalLoadingMetadata::single_device(device),
@@ -123,22 +204,32 @@ impl T3 {
         let conditions = vb.pp("cond_enc");
         let speaker = conditions.pp("spkr_enc");
         let from = speaker.get_unchecked("weight")?.dim(1)?;
+        let head = vb.pp("speech_head");
         Ok(Self {
             stack,
-            layers,
+            layers: spec.layer_windows.len(),
             text,
-            text_positions: table("text_pos_emb.emb")?,
             speech: table("speech_emb")?,
-            speech_positions: table("speech_pos_emb.emb")?,
-            head: table("speech_head")?,
+            head: head.get_unchecked("weight")?,
+            head_bias: head
+                .contains_tensor("bias")
+                .then(|| head.get_unchecked("bias"))
+                .transpose()?,
             speaker: linear(from, width, true, &speaker)?,
-            emotion: conditions.pp("emotion_adv_fc").get((width, 1), "weight")?,
-            perceiver: Perceiver::new(width, &conditions.pp("perceiver"))?,
+            backbone: match positions {
+                Some(positions) => Backbone::Gpt(positions),
+                None => Backbone::Llama(Guide {
+                    text_positions: table("text_pos_emb.emb")?,
+                    speech_positions: table("speech_pos_emb.emb")?,
+                    emotion: conditions.pp("emotion_adv_fc").get((width, 1), "weight")?,
+                    perceiver: Perceiver::new(width, &conditions.pp("perceiver"))?,
+                }),
+            },
             device: device.clone(),
         })
     }
 
-    /// Whether it was trained on every language's characters rather than English alone.
+    /// The text tokens it knows.
     pub fn text_vocab(&self) -> usize {
         self.text.dims()[0]
     }
@@ -161,30 +252,46 @@ impl T3 {
         voice: &Voice,
         sampling: &ChatterboxSampling,
     ) -> anyhow::Result<Tensor> {
-        let ids = [&[START_TEXT], text, &[STOP_TEXT]].concat();
-        let most = self.text_positions.dim(0)?;
+        let (ids, most) = match &self.backbone {
+            Backbone::Llama(guide) => (
+                [&[START_TEXT], text, &[STOP_TEXT]].concat(),
+                guide.text_positions.dim(0)?,
+            ),
+            Backbone::Gpt(_) => (text.to_vec(), TURBO_TEXT),
+        };
+        let marks = ids.len() - text.len();
         anyhow::ensure!(
             ids.len() <= most,
             "the text is {} tokens long and Chatterbox reads at most {}; speak it in parts",
             text.len(),
-            most - 2
+            most - marks
         );
         let speaker = self
             .speaker
             .forward(&voice.speaker.to_dtype(self.text.dtype())?)?
             .unsqueeze(0)?;
-        let heard = Self::placed(&self.speech, &self.speech_positions, &voice.prompt)?;
-        let heard = self.perceiver.forward(&heard)?;
-        let emotion = (self.emotion.t()? * f64::from(sampling.exaggeration))?.unsqueeze(0)?;
+        let guide = match &self.backbone {
+            Backbone::Llama(guide) => guide,
+            Backbone::Gpt(_) => {
+                let heard = Self::embed(&self.speech, &voice.prompt)?;
+                let text = Self::embed(&self.text, &ids)?;
+                let start = Self::embed(&self.speech, &[START_SPEECH])?;
+                return Ok(Tensor::cat(&[speaker, heard, text, start], 1)?);
+            }
+        };
+        let heard = Self::placed(&self.speech, &guide.speech_positions, &voice.prompt)?;
+        let heard = guide.perceiver.forward(&heard)?;
+        let emotion = (guide.emotion.t()? * f64::from(sampling.exaggeration))?.unsqueeze(0)?;
         // the authors' code starts speech twice
-        let start = Self::placed(&self.speech, &self.speech_positions, &[START_SPEECH])?;
+        let start = Self::placed(&self.speech, &guide.speech_positions, &[START_SPEECH])?;
         let row =
             |text: Tensor| Tensor::cat(&[&speaker, &heard, &emotion, &text, &start, &start], 1);
-        let said = row(Self::placed(&self.text, &self.text_positions, &ids)?)?;
+        let said = row(Self::placed(&self.text, &guide.text_positions, &ids)?)?;
         if sampling.cfg_weight == 0.0 {
             return Ok(said);
         }
-        let unsaid = row(self.text_positions.narrow(0, 0, ids.len())?.unsqueeze(0)?)?;
+        let positions = guide.text_positions.narrow(0, 0, ids.len())?;
+        let unsaid = row(positions.unsqueeze(0)?)?;
         Ok(Tensor::cat(&[said, unsaid], 0)?)
     }
 
@@ -202,12 +309,22 @@ impl T3 {
         let mut rows = Vec::new();
         for (xs, cache) in xs.chunk(caches.len(), 0)?.into_iter().zip(caches) {
             let offset = cache.0[0].current_seq_len();
+            let xs = match &self.backbone {
+                Backbone::Llama(_) => xs,
+                Backbone::Gpt(positions) => {
+                    xs.broadcast_add(&positions.narrow(0, offset, xs.dim(1)?)?)?
+                }
+            };
             let hidden = self.stack.forward_cached(xs, &mut cache.0, offset)?;
             let last = hidden
                 .narrow(1, hidden.dim(1)? - 1, 1)?
                 .squeeze(1)?
                 .contiguous()?;
-            let logits = last.matmul(&self.head.t()?)?.to_dtype(DType::F32)?;
+            let mut logits = last.matmul(&self.head.t()?)?;
+            if let Some(bias) = &self.head_bias {
+                logits = logits.broadcast_add(bias)?;
+            }
+            let logits = logits.to_dtype(DType::F32)?;
             rows.extend(logits.to_vec2::<f32>()?);
         }
         Ok(match rows.as_slice() {
@@ -232,8 +349,14 @@ impl T3 {
     }
 
     fn next(&self, token: u32, position: usize, rows: usize) -> Result<Tensor> {
-        let xs = (Self::embed(&self.speech, &[token])?
-            + self.speech_positions.narrow(0, position, 1)?.unsqueeze(0)?)?;
+        let mut xs = Self::embed(&self.speech, &[token])?;
+        if let Backbone::Llama(guide) = &self.backbone {
+            xs = (xs
+                + guide
+                    .speech_positions
+                    .narrow(0, position, 1)?
+                    .unsqueeze(0)?)?;
+        }
         xs.repeat((rows, 1, 1))
     }
 
@@ -247,19 +370,34 @@ impl T3 {
         let mut rng = Isaac64Rng::seed_from_u64(seed);
         let rows = prompt.dim(0)?;
         let mut caches = self.caches(rows);
-        let most = sampling
-            .max_new_tokens
-            .min(self.speech_positions.dim(0)? - 1);
+        let (positions, turbo) = match &self.backbone {
+            Backbone::Llama(guide) => (guide.speech_positions.dim(0)? - 1, false),
+            Backbone::Gpt(positions) => (positions.dim(0)? - prompt.dim(1)?, true),
+        };
+        let most = sampling.max_new_tokens.min(positions);
         let mut said = Vec::new();
         let mut seen = vec![START_SPEECH];
         let mut xs = prompt;
         for i in 0..most {
             let mut logits = self.logits(&xs, &mut caches, sampling.cfg_weight)?;
-            penalize(&mut logits, &seen, sampling.repetition_penalty);
-            keep_likely(&mut logits, sampling);
-            let token = sample_token(&logits, sampling.temperature, 0, sampling.top_p, &mut rng);
+            let (top_k, top_p) = if turbo {
+                let top_k = sampling.top_k.unwrap_or(TURBO_TOP_K);
+                let top_p = sampling.top_p.unwrap_or(TURBO_TOP_P);
+                keep_top(&mut logits, sampling.temperature, top_k, top_p);
+                penalize(&mut logits, &seen, sampling.repetition_penalty);
+                (0, 1.0)
+            } else {
+                penalize(&mut logits, &seen, sampling.repetition_penalty);
+                keep_likely(&mut logits, sampling);
+                (sampling.top_k.unwrap_or(0), sampling.top_p.unwrap_or(1.0))
+            };
+            let token = sample_token(&logits, sampling.temperature, top_k, top_p, &mut rng);
             if token == STOP_SPEECH {
                 return Ok((said, true));
+            }
+            if turbo && said.is_empty() {
+                // only what was said counts from here on
+                seen.clear();
             }
             said.push(token);
             if !seen.contains(&token) {

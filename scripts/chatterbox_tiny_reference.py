@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Regenerates tests/fixtures/chatterbox_tiny, what tiny Chatterbox checkpoints with drawn weights say.
+"""Regenerates tests/fixtures/chatterbox_tiny and chatterbox_turbo_tiny, what tiny Chatterbox checkpoints with drawn
+weights say.
 
 Resemble AI's `chatterbox` package builds its models shrunk, in the published layout, with weights drawn from
 `speech_reference.noise`: the voice encoder, S3Gen with its tokenizer and speaker encoder, an English and a multilingual
 T3, and Perth's watermark. The fixture keeps their names, shapes and scales, two small tokenizers, a built-in voice, and
 goldens of each part (text ids, a clip's voice, T3's logits and greedy tokens, mels, samples, the watermark) and of the
 whole, with every random draw replaced by the same noise and every resampler by scipy's polyphase one. It fails when a
-mistake from `mistakes` would be too small to see.
+mistake from `mistakes` would be too small to see. Turbo's fixture has its own T3 and tokenizer, and adds what its S3Gen
+has more; the rest is the first one's.
 
-With `--published DIR` it speaks as the real checkpoint in `DIR` instead, a voice cloned from `--clip`, and writes
-`DIR/speech.json` for the `speech_published` test.
+With `--published DIR` it speaks as the real checkpoint in `DIR` instead (the first Chatterbox, Turbo or Nano, by its
+files), a voice cloned from `--clip`, and writes `DIR/speech.json` for the `speech_published` tests.
 
 `--package` is a checkout of github.com/resemble-ai/chatterbox, and `--also` one of each other package it imports that
-is not installed (Perth, S3Tokenizer, conformer, diffusers 0.29). Read them first: they run as you.
+is not installed (Perth, S3Tokenizer, conformer, diffusers 0.29, pyloudnorm). Read them first: they run as you.
 
 usage: chatterbox_tiny_reference.py --package DIR [--also DIR]... [--published DIR --clip WAV]
 """
@@ -33,17 +35,19 @@ import torch
 from speech_reference import Draws, clip, fan_in_scale, noise, patched, rounded
 
 FIXTURES = Path(__file__).resolve().parent.parent / "crates/inference/tests/fixtures/chatterbox_tiny"
+TURBO_FIXTURES = FIXTURES.parent / "chatterbox_turbo_tiny"
 WATERMARK = "perth_net_250000.pth.tar"
 STRIDE = 97
 PUBLISHED_STRIDE = 997
 # every so many logits
 KEPT_LOGITS = 211
 DRAWS = 9000
-FIRST_SEEDS = {"ve": 1, "s3gen": 100, "t3_cfg": 3000, "t3_mtl23ls_v2": 3500, "watermark": 4000}
+FIRST_SEEDS = {"ve": 1, "s3gen": 100, "t3_cfg": 3000, "t3_mtl23ls_v2": 3500, "watermark": 4000, "t3_turbo_v1": 4200, "s3gen_meanflow": 4400}
 MOST = 12
 # the least a mistake may move the largest value, as a part of it
 VISIBLE = 0.05
 T3 = {"hidden_size": 128, "intermediate_size": 96, "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 2}
+GPT = {"n_embd": 128, "hidden_size": 128, "n_head": 2, "n_layer": 2}
 TOKENIZER = {"n_audio_state": 128, "n_audio_head": 2, "n_audio_layer": 2}
 ENCODER = {"input_size": 32, "output_size": 32, "attention_heads": 2, "linear_units": 48, "num_blocks": 1}
 ESTIMATOR = {"channels": [64], "n_blocks": 1, "num_mid_blocks": 2, "num_heads": 2}
@@ -52,6 +56,8 @@ WATERMARK_HIDDEN = 4
 VOICE, PROMPT = 5, 9
 # a voice to clone: `[samples, scale]` of noise at 24 kHz, its ends quiet enough to be cut
 CLIP = {"rate": 24000, "seed": 9900, "segments": [[7000, 0.0005], [30000, 0.3], [20000, 0.1], [9000, 0.4], [6100, 0.0004]]}
+# long enough for each cut Turbo makes, and louder at its start
+TURBO_CLIP = {"rate": 24000, "seed": 9950, "segments": [[7000, 0.0005], [90000, 0.3], [24000, 0.0002], [280000, 0.08], [6100, 0.0004]]}
 LETTERS = [*".,!?'\"-", *"abcdefghijklmnopqrstuvwxyz", *"ABCDEFGHIJKLMNOPQRSTUVWXYZ", *"0123456789"]
 MARKS = [*"\u0301\u0308\u0303\u0327", *"\u00df\u0438\u0434\u0442\u043f\u0440\u0432\u0435", *"\u1112\u1161\u11ab\u1100\u116e\u11a8\u110b\u1165"]
 MERGES = ["t h", "i n", "th e", "n d", "o n"]
@@ -60,6 +66,10 @@ RULED = ["the tide turns", "", "   ", "Boats -- and  tide\n turn...  ", "\u201cW
 TAGGED = [["\u00c9t\u00e9 \u00e0 No\u00ebl", "fr"], ["\ud55c\uad6d\uc5b4 ", "ko"], ["\u041f\u0440\u0438\u0432\u0435\u0442, \u0434\u0435\u0442\u0438!", "ru"], ["The tide", None], ["Boote \u00fcber", "de"]]
 SAID = [{"text": "The tide turns at noon."}, {"text": "Boats, and the tide. " * 30, "clip": True, "exaggeration": 0.8, "cfg_weight": 0.3},
         {"text": "Boote am Mittag.", "language": "de"}, {"text": "La mar\u00e9e", "language": "fr", "clip": True}]
+TURBO_MERGES = ["\u0120 t", "h e", "i n", "\u0120t he", "o n", "t u"]
+TAGS = ["[angry]", "[clear throat]", "[laugh]"]
+TURBO_RULED = [*RULED[:3], "Boats -- and  tide\n turn...  ", *RULED[4:7], "Well [laugh] I never[clear throat], [LAUGH] said the tide's end [sob]", "it isn't  42 ", *RULED[8:]]
+TURBO_SAID = [{"text": "The tide turns at noon. [laugh]"}, {"text": "Boats, and the tide. " * 12, "clip": True}]
 PUBLISHED = [
     {"text": "The tide turns at noon."},
     {"text": "Platform 4, 17:45 - is this seat taken? It costs $3.50; or 20% less, after 9 p.m...", "clip": True},
@@ -68,6 +78,7 @@ PUBLISHED = [
     {"text": "Trois bateaux ont laiss\u00e9 le port avant l'aube ; deux seulement sont revenus avant la temp\u00eate.", "language": "fr"},
     {"text": "\uc138 \ucc99\uc758 \ubc30\uac00 \uc0c8\ubcbd\uc5d0 \ud56d\uad6c\ub97c \ub5a0\ub0ac\ub2e4.", "language": "ko", "clip": True},
 ]
+PUBLISHED_TURBO = [*PUBLISHED[:3], {"text": "Oh, that's hilarious! [chuckle] Um anyway, the boats are back [sigh] and nobody told me.", "clip": True}]
 
 
 def polyphase(y, *, orig_sr, target_sr, **_):
@@ -114,9 +125,11 @@ def scales(name, shape):
         return 0.002
     if any(part in name for part in ["batchnorm", ".bn", "shortcut.1"]) and name.endswith("weight"):
         return 1.5
+    if name == "speech_head.bias":
+        return 2.0
     if len(shape) == 1:
         return 1.5 if name.endswith("weight") else 0.1
-    if any(part in name for part in ["_emb.", "input_embedding", "pre_attention_query"]):
+    if any(part in name for part in ["_emb.", "input_embedding", "pre_attention_query", "wpe"]):
         return 1.0
     if "speech_head" in name:
         return fan_in_scale(shape, 6.0)
@@ -128,12 +141,12 @@ def positive(name):
     return name.endswith(("running_var", "original0"))
 
 
-def drawn(module, first_seed):
-    """Loads `module` with drawn weights and lists them."""
+def drawn(module, first_seed, only=""):
+    """Loads `module` with drawn weights and lists them; `only` names those with it in their names."""
     listed, tensors = [], {}
     for name, value in module.state_dict().items():
         # the tokenizer computes these, and the published file leaves them out
-        if name in ("tokenizer._mel_filters", "tokenizer.window") or not value.is_floating_point():
+        if only not in name or name in ("tokenizer._mel_filters", "tokenizer.window") or not value.is_floating_point():
             continue
         weight = {"name": name, "shape": list(value.shape), "scale": scales(name, value.shape), "seed": first_seed + len(listed)}
         values = noise(weight["seed"], weight["shape"], weight["scale"])
@@ -160,6 +173,7 @@ class Stand:
         from s3tokenizer.model_v2 import S3TokenizerV2
 
         llama.LLAMA_CONFIGS["Llama_520M"].update(T3)
+        llama.LLAMA_CONFIGS["GPT2_medium"].update(GPT)
         width = T3["hidden_size"]
         cond_enc.Perceiver = partial(cond_enc.Perceiver, pre_attention_query_size=width, embedding_dim=width, num_attn_heads=4)
         # these two are always as wide as the published ones
@@ -204,7 +218,31 @@ class Stand:
             listed[name], _ = drawn(module.encoder if name == "watermark" else module, FIRST_SEEDS[name])
         marker = perth.PerthImplicitWatermarker(run_name=None, perth_net=parts["watermark"])
         with patched(perth, "PerthImplicitWatermarker", lambda: marker):
-            return listed, self.speakers(parts)
+            return listed, self.speakers(parts), self.turbo(parts)
+
+    @staticmethod
+    def turbo(parts):
+        """Turbo's weights beyond the first Chatterbox's, and Turbo over both."""
+        import chatterbox.tts_turbo as turbo
+        from chatterbox.models.s3gen import S3Gen
+        from chatterbox.models.t3 import T3 as Model
+        from chatterbox.models.t3.modules.t3_config import T3Config
+
+        tokenizer = turbo.AutoTokenizer.from_pretrained(TURBO_FIXTURES)
+        hp = T3Config(text_tokens_dict_size=len(tokenizer))
+        hp.llama_config_name = "GPT2_medium"
+        hp.speech_tokens_dict_size = 6563
+        hp.input_pos_emb = None
+        hp.speech_cond_prompt_len = 375
+        hp.use_perceiver_resampler = False
+        hp.emotion_adv = False
+        listed = {}
+        listed["t3_turbo_v1"], t3 = drawn(Model(hp), FIRST_SEEDS["t3_turbo_v1"])
+        del t3.tfmr.wte
+        gen = S3Gen(meanflow=True)
+        gen.load_state_dict(parts["s3gen"].state_dict(), strict=False)
+        listed["s3gen_meanflow"], _ = drawn(gen, FIRST_SEEDS["s3gen_meanflow"], only="time_embed_mixer")
+        return listed, turbo.ChatterboxTurboTTS(t3, gen.eval(), parts["ve"], tokenizer, "cpu", turbo.Conditionals.load(FIXTURES / "conds.pt"))
 
     @staticmethod
     def speakers(parts):
@@ -233,12 +271,20 @@ class Speaker:
 
         tts, kept = self.tts, {"logits": [], "tokens": [], "mels": None, "samples": None}
         self.draws = Draws(seed)
+        turbo = "Turbo" in type(tts).__name__
+        name, most = ("inference_turbo", {"max_gen_len": self.most - 1}) if turbo else ("inference", {"max_new_tokens": self.most})
         penalize, flow = t3.RepetitionPenaltyLogitsProcessor.__call__, tts.s3gen.flow.inference
-        infer, mark = type(tts.t3).inference, tts.watermarker.apply_watermark
+        infer, mark = getattr(type(tts.t3), name), tts.watermarker.apply_watermark
 
         def logits(processor, ids, scores):
-            kept["logits"].append(scores[0].clone())
+            # Turbo filters its logits before this
+            if not turbo:
+                kept["logits"].append(scores[0].clone())
             return penalize(processor, ids, scores)
+
+        def read(_, __, out):
+            if turbo:
+                kept["logits"].append(out[0, -1].clone())
 
         def likeliest(probs, num_samples):
             kept["tokens"].append(int(probs.argmax()))
@@ -255,14 +301,20 @@ class Speaker:
 
         with patched(t3.RepetitionPenaltyLogitsProcessor, "__call__", logits), patched(torch, "multinomial", likeliest), \
                 patched(tts.s3gen.flow, "inference", mels), patched(tts.watermarker, "apply_watermark", marked), \
-                patched(tts.t3, "inference", lambda **kwargs: infer(tts.t3, **(kwargs | {"max_new_tokens": self.most}))), \
+                patched(tts.t3, name, lambda **kwargs: infer(tts.t3, **(kwargs | most))), \
+                patched(torch, "randn", lambda *shape, **_: self.draws.signed(torch.empty(shape))), \
                 patched(torch, "randn_like", lambda x, **_: self.draws.signed(x)), \
                 patched(torch.distributions.Uniform, "sample", lambda _, sample_shape: torch.pi * self.draws.signed(torch.empty(sample_shape))):
             tts.conds = self.cloned(script.get("exaggeration", 0.5)) if script.get("clip") else self.built_in
             options = {k: script[k] for k in ["exaggeration", "cfg_weight"] if k in script}
             if "Multilingual" in type(tts).__name__:
                 options["language_id"] = script.get("language")
+            if turbo:
+                # which would scale the logits before the choice of the likeliest
+                options["temperature"] = 0.0
+            hook = tts.t3.speech_head.register_forward_hook(read)
             kept["marked"] = tts.generate(script["text"], **options)[0]
+            hook.remove()
         return kept
 
     def cloned(self, exaggeration=0.5):
@@ -353,6 +405,31 @@ def mistakes(speaker, right, long, voice):
     return wrong
 
 
+def turbo_mistakes(speaker, right, voice):
+    """As `mistakes`, for what only Turbo does."""
+    tts, wrong = speaker.tts, {}
+
+    def on(what, part, context):
+        with context:
+            ours = speaker.said(TURBO_SAID[0], DRAWS)
+        wrong[what] = max(moved(a, b) for a, b in zip(ours[part], right[part])) if part == "logits" else moved(ours[part], right[part])
+
+    t3, flow = tts.t3, tts.s3gen.flow
+    mixer = flow.decoder.estimator.time_embed_mixer
+    on("no positions", "logits", patched(t3.tfmr.wpe, "forward", lambda ids: torch.zeros(*ids.shape, GPT["n_embd"])))
+    on("the head without its bias", "logits", patched(t3.speech_head, "forward", lambda x: x @ t3.speech_head.weight.T))
+    on("the end of a step ignored", "mels", patched(mixer, "forward", lambda x: x[:, : x.shape[1] // 2]))
+    on("a step's ends swapped", "mels", patched(mixer, "forward", lambda x, mix=mixer.forward: mix(x.roll(x.shape[1] // 2, 1))))
+    euler = flow.decoder.basic_euler
+    on("times on a cosine", "mels", patched(flow.decoder, "basic_euler", lambda x, t_span, **k: euler(x, t_span=1 - torch.cos(t_span * torch.pi / 2), **k)))
+    on("one step", "mels", patched(flow.decoder, "basic_euler", lambda x, t_span, **k: euler(x, t_span=t_span[[0, -1]], **k)))
+    with patched(tts, "norm_loudness", lambda wav, _: wav):
+        ours = heard(speaker.cloned())
+    for part in ["speaker", "mel"]:
+        wrong[f"the clip as loud as it is, in its {part}"] = moved(torch.tensor(ours[part]), torch.tensor(voice[part]))
+    return wrong
+
+
 def positions(encoder):
     return [encoder.embed.pos_enc, encoder.up_embed.pos_enc]
 
@@ -362,6 +439,16 @@ class Phase:
 
     def __getattr__(self, name):
         return (lambda x: x if x.dim() == 3 and x.shape[1] == 9 and x.shape[2] % 2 else torch.sin(x)) if name == "sin" else getattr(torch, name)
+
+
+def published_turbo(root, clip_path):
+    import chatterbox.tts_turbo as turbo
+    import soundfile
+
+    samples, rate = soundfile.read(clip_path, dtype="float32")
+    tts = turbo.ChatterboxTurboTTS.from_local(root, "cpu", nano=(root / "t3_nano_v1.safetensors").exists())
+    speaker = Speaker(tts, polyphase(samples, orig_sr=rate, target_sr=24000))
+    write_published(root, samples, rate, speaker, [(script, speaker) for script in PUBLISHED_TURBO])
 
 
 def published(root, clip_path):
@@ -382,9 +469,13 @@ def published(root, clip_path):
     many = mtl.ChatterboxMultilingualTTS(t3.eval(), speech.s3gen, speech.ve, tok, "cpu", english.Conditionals.load(root / "conds.pt"))
     wide = polyphase(samples, orig_sr=rate, target_sr=24000)
     speakers = {multilingual: Speaker(tts, wide) for multilingual, tts in [(False, speech), (True, many)]}
-    out = {"clip": {"samples": [round(x, 7) for x in samples.tolist()], "rate": rate, "stride": STRIDE} | heard(speakers[False].cloned()), "said": []}
-    for i, script in enumerate(PUBLISHED):
-        speaker, seed = speakers["language" in script], DRAWS + 100 * i
+    write_published(root, samples, rate, speakers[False], [(script, speakers["language" in script]) for script in PUBLISHED])
+
+
+def write_published(root, samples, rate, hearer, scripts):
+    out = {"clip": {"samples": [round(x, 7) for x in samples.tolist()], "rate": rate, "stride": STRIDE} | heard(hearer.cloned()), "said": []}
+    for i, (script, speaker) in enumerate(scripts):
+        seed = DRAWS + 100 * i
         speaker.most = 1000
         kept = speaker.said(script, seed)
         mark = speaker.tts.watermarker.get_watermark(kept["marked"].numpy(), 24000, round=False)
@@ -406,6 +497,10 @@ def stub(package):
     import chatterbox.models.tokenizers.tokenizer as tokenizers
 
     tokenizers.ChineseCangjieConverter = lambda _: None
+    # all that pyloudnorm wants of the `future` package
+    utils = types.ModuleType("future.utils")
+    utils.iteritems = dict.items
+    sys.modules |= {"future": types.ModuleType("future"), "future.utils": utils}
     config = types.ModuleType("omegaconf")
     config.DictConfig = dict
     sys.modules["omegaconf"] = config
@@ -418,6 +513,53 @@ def text_goldens(speakers):
     one, many = speakers[False].tokenizer, speakers[True].tokenizer
     return {"english": [[text, None, one.encode(english.punc_norm(text))] for text in RULED],
             "multilingual": [[text, tag, many.encode(mtl.punc_norm(text), language_id=tag)] for text, tag in [*((t, None) for t in RULED), *TAGGED]]}
+
+
+def turbo_tokenizer():
+    from tokenizers.pre_tokenizers import ByteLevel
+
+    vocab = {token: i for i, token in enumerate([*sorted(ByteLevel.alphabet()), *(m.replace(" ", "") for m in TURBO_MERGES), "<|endoftext|>"])}
+    last = "<|endoftext|>"
+    added = {vocab[last] + i: {"content": token, "lstrip": False, "normalized": True, "rstrip": False, "single_word": False, "special": token == last}
+             for i, token in enumerate([last, *TAGS])}
+    config = {"add_bos_token": False, "add_prefix_space": False, "added_tokens_decoder": added, "bos_token": last, "eos_token": last, "pad_token": last,
+              "unk_token": last, "clean_up_tokenization_spaces": False, "errors": "replace", "model_max_length": 1024, "tokenizer_class": "GPT2Tokenizer"}
+    TURBO_FIXTURES.mkdir(parents=True, exist_ok=True)
+    (TURBO_FIXTURES / "vocab.json").write_text(json.dumps(vocab) + "\n")
+    (TURBO_FIXTURES / "merges.txt").write_text("\n".join(["#version: 0.2", *TURBO_MERGES]) + "\n")
+    (TURBO_FIXTURES / "tokenizer_config.json").write_text(json.dumps(config) + "\n")
+
+
+def turbo_goldens(weights, tts):
+    import chatterbox.tts_turbo as turbo
+
+    speaker = Speaker(tts, clip(TURBO_CLIP["segments"], TURBO_CLIP["seed"]).numpy())
+    voice = heard(speaker.cloned())
+    print("Turbo's clip:", {k: (len(v), v[:6]) for k, v in voice.items()})
+    ids = [[text, None, tts.tokenizer(turbo.punc_norm(text)).input_ids] for text in TURBO_RULED]
+    golden = {"weights": weights, "text": {"turbo": ids}, "clip": TURBO_CLIP | {"stride": STRIDE} | voice}
+    golden["said"], kepts = spoken([(script, speaker) for script in TURBO_SAID])
+    golden["wrong"] = turbo_mistakes(speaker, kepts[0], voice)
+    return golden
+
+
+def spoken(scripts):
+    said, kepts = [], []
+    for i, (script, speaker) in enumerate(scripts):
+        seed = DRAWS + 100 * i
+        kepts.append(speaker.said(script, seed))
+        kept = kepts[-1]
+        margins = [(top[0] - top[1]).item() for top in (row.topk(2).values for row in kept["logits"])]
+        print(script["text"], kept["tokens"], "margin", min(margins), "mels", kept["mels"].abs().max().item(), "samples",
+              kept["samples"].abs().max().item(), kept["samples"].abs().mean().item(), "marked by", (kept["marked"] - kept["samples"]).abs().max().item())
+        said.append(listed(script, seed, kept, STRIDE, KEPT_LOGITS))
+    return said, kepts
+
+
+def write(fixtures, golden):
+    print({k: round(v, 3) for k, v in golden["wrong"].items()})
+    (fixtures / "golden.json").write_text(json.dumps(golden) + "\n")
+    return [f"{name} moves only {by:.3g}" for name, by in golden["wrong"].items() if by < VISIBLE]
 
 
 def main():
@@ -435,7 +577,8 @@ def main():
     librosa.resample = polyphase
     watermarker.resample = polyphase
     if args.published:
-        return published(args.published, args.clip)
+        first = (args.published / "t3_cfg.safetensors").exists()
+        return (published if first else published_turbo)(args.published, args.clip)
 
     FIXTURES.mkdir(parents=True, exist_ok=True)
     (FIXTURES / "tokenizer.json").write_text(json.dumps(tokenizer([], 704)) + "\n")
@@ -450,28 +593,20 @@ def main():
         "gen": {"prompt_token": tokens, "prompt_token_len": torch.tensor([VOICE]), "prompt_feat": noise(9804, [1, 80, 2 * VOICE], 2.0).transpose(1, 2),
                 "prompt_feat_len": None, "embedding": noise(9805, [1, 192], 2.0)}}
     torch.save(conds, FIXTURES / "conds.pt")
-    weights, speakers = Stand().build()
+    turbo_tokenizer()
+    weights, speakers, turbo = Stand().build()
     mark = speakers[False].watermarker.perth_net.state_dict()
     torch.save({"model": {k: v for k, v in mark.items() if k.startswith("encoder.")}, "step": 1}, FIXTURES / WATERMARK)
-    golden = {"weights": {k: v for k, v in weights.items() if k != "watermark"}, "text": text_goldens(speakers), "clip": CLIP | {"stride": STRIDE}, "said": []}
+    golden = {"weights": {k: v for k, v in weights.items() if k != "watermark"}, "text": text_goldens(speakers), "clip": CLIP | {"stride": STRIDE}}
     samples = clip(CLIP["segments"], CLIP["seed"]).numpy()
     speakers = {multilingual: Speaker(tts, samples) for multilingual, tts in speakers.items()}
     voice = heard(speakers[False].cloned())
     golden["clip"] |= voice
     print("the clip:", {k: (len(v), v[:6]) for k, v in voice.items()})
-    kepts = []
-    for i, script in enumerate(SAID):
-        seed = DRAWS + 100 * i
-        kepts.append(speakers["language" in script].said(script, seed))
-        kept = kepts[-1]
-        margins = [(top[0] - top[1]).item() for top in (row.topk(2).values for row in kept["logits"])]
-        print(script["text"], kept["tokens"], "margin", min(margins), "mels", kept["mels"].abs().max().item(), "samples",
-              kept["samples"].abs().max().item(), kept["samples"].abs().mean().item(), "marked by", (kept["marked"] - kept["samples"]).abs().max().item())
-        golden["said"].append(listed(script, seed, kept, STRIDE, KEPT_LOGITS))
+    golden["said"], kepts = spoken([(script, speakers["language" in script]) for script in SAID])
     golden["wrong"] = mistakes(speakers[False], kepts[0], kepts[1], voice)
-    print({k: round(v, 3) for k, v in golden["wrong"].items()})
-    (FIXTURES / "golden.json").write_text(json.dumps(golden) + "\n")
-    sys.exit("\n".join(f"{name} moves only {by:.3g}" for name, by in golden["wrong"].items() if by < VISIBLE))
+    small = write(FIXTURES, golden) + write(TURBO_FIXTURES, turbo_goldens(*turbo))
+    sys.exit("\n".join(small))
 
 
 if __name__ == "__main__":

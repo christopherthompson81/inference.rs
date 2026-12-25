@@ -310,3 +310,59 @@ Finding:
 
 Implication: parity is settled. The CPU real-time factors of both models are not known, only that they are far from real
 time; time them against the authors' code on an idle machine before tuning anything.
+
+## Run 14 - 2026-12-24 22:56
+
+Question: what do Chatterbox Turbo and Nano need beyond the first Chatterbox, and does a tiny Turbo match the authors' code?
+
+Command: `scripts/chatterbox_tiny_reference.py` (now also writes `chatterbox_turbo_tiny`), then
+`scripts/local_ci.sh --tests --cuda --filter='test(/^chatterbox_tiny::/)'`.
+
+Finding:
+
+- Turbo and Nano are one layout: only the GPT-2 T3's depth and width differ. The voice encoder, S3 tokenizer, x-vector, flow
+  encoder and vocoder are the first one's. New are the GPT-2 (learned positions, a biased head, no guidance), GPT-2's
+  byte-level BPE with 19 added tags, a flow without guidance that is told both ends of each of its two steps, clips set to
+  -27 LUFS, a 15 s prompt of 375 tokens, and three tokens of silence at the end.
+- Sampling order differs: temperature, top-k and top-p come before the repetition penalty, and the penalty's first token
+  is the start of speech alone.
+- The authors' code always draws; a temperature of 0 only leaves its logits unscaled. The reference takes the likeliest
+  after their filters.
+- CPU: ids and greedy tokens equal, logits 6e-7, mels 1.3e-6, samples 2.3e-3. CUDA passes. Samples first failed at the
+  first Chatterbox's 2e-3: the harmonics' phase sums the pitch's rounding. The authors' own samples move by 9e-4 with
+  their thread count, so samples now have a tolerance of their own.
+- Eight mistakes tried in the reference move a value by 0.106 or more.
+
+Implication: ready for the published weights.
+
+## Run 15 - 2026-12-24 23:22
+
+Question: does Turbo say what the authors' code says with its published weights, and is it intelligible?
+
+Command: `scripts/chatterbox_tiny_reference.py --published DIR --clip WAV`, `speech_published::chatterbox_turbo_speaks_as_its_code`
+(four texts, two of them in the voice of a clip), then server requests at the default sampling read back by Parakeet.
+
+Finding:
+
+- CPU: all greedy tokens (40, 184, 785 and 119) are the authors'; logits 1.3e-5, mels 1.1e-6, samples 2.2e-4, marked samples
+  2.7e-4. CUDA: the same tokens; logits 7.8e-4, mels 1.2e-3, samples 2.2e-4.
+- Default sampling on CUDA: every word of the short, long, numeric and tagged texts comes back; the tags are not read
+  out. Perth's detector reads the watermark of each (1.0).
+- 0.09 to 0.13 seconds for each second of audio on an RTX 3090.
+
+Implication: Turbo can be listed.
+
+## Run 16 - 2026-12-24 23:38
+
+Question: the same for Nano.
+
+Command: as Run 15, with the repository of Nano.
+
+Finding:
+
+- CPU: all greedy tokens (36, 217, 782 and 436) are the authors'; logits 7.5e-6, mels 2.0e-6, samples 6.5e-4. CUDA: the same
+  tokens; logits 4.9e-4, mels 7.2e-4, samples 6.5e-4.
+- Default sampling on CUDA: every word of the four texts comes back, and the watermark is read.
+- 0.07 to 0.11 seconds for each second of audio on an RTX 3090.
+
+Implication: Nano can be listed.

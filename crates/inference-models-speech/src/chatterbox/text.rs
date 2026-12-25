@@ -3,6 +3,8 @@
 use tokenizers::Tokenizer;
 use unicode_normalization::UnicodeNormalization;
 
+use super::Edition;
+
 const NOTHING_TO_SAY: &str = "You need to add some text for me to talk.";
 const SPACE: &str = "[SPACE]";
 const REPLACED: [(&str, &str); 12] = [
@@ -19,6 +21,8 @@ const REPLACED: [(&str, &str); 12] = [
     ("\u{2018}", "'"),
     ("\u{2019}", "'"),
 ];
+// Turbo reads these as they are
+const KEPT_BY_TURBO: [&str; 3] = ["...", " - ", ";"];
 const ENDINGS: [char; 5] = ['.', '!', '?', '-', ','];
 const WIDE_ENDINGS: [char; 5] = ['\u{3001}', '\u{ff0c}', '\u{3002}', '\u{ff1f}', '\u{ff01}'];
 
@@ -68,7 +72,7 @@ pub fn language(asked: &str) -> anyhow::Result<&'static str> {
 }
 
 /// `text` with the punctuation the model was trained on, ended by some.
-pub fn tidied(text: &str, multilingual: bool) -> String {
+pub fn tidied(text: &str, edition: Edition) -> String {
     let mut chars = text.chars();
     let Some(first) = chars.next() else {
         return NOTHING_TO_SAY.to_string();
@@ -80,10 +84,13 @@ pub fn tidied(text: &str, multilingual: bool) -> String {
     };
     let mut text = capitalized.split_whitespace().collect::<Vec<_>>().join(" ");
     for (from, to) in REPLACED {
-        text = text.replace(from, to);
+        if edition != Edition::Turbo || !KEPT_BY_TURBO.contains(&from) {
+            text = text.replace(from, to);
+        }
     }
     text.truncate(text.trim_end_matches(' ').len());
-    let ended = text.ends_with(ENDINGS) || (multilingual && text.ends_with(WIDE_ENDINGS));
+    let ended = text.ends_with(ENDINGS)
+        || (edition == Edition::Multilingual && text.ends_with(WIDE_ENDINGS));
     if !ended {
         text.push('.');
     }
@@ -94,11 +101,11 @@ pub fn tidied(text: &str, multilingual: bool) -> String {
 pub fn ids(
     tokenizer: &Tokenizer,
     text: &str,
-    multilingual: bool,
+    edition: Edition,
     language: Option<&str>,
 ) -> anyhow::Result<Vec<u32>> {
     let mut text = text.to_string();
-    if multilingual {
+    if edition == Edition::Multilingual {
         text = text.to_lowercase().nfkd().collect();
         if let Some(code) = language {
             if code == "ko" {
@@ -107,8 +114,9 @@ pub fn ids(
             text = format!("[{code}]{text}");
         }
     }
-    let encoded = tokenizer
-        .encode(text.replace(' ', SPACE), true)
-        .map_err(anyhow::Error::msg)?;
+    if edition != Edition::Turbo {
+        text = text.replace(' ', SPACE);
+    }
+    let encoded = tokenizer.encode(text, true).map_err(anyhow::Error::msg)?;
     Ok(encoded.get_ids().to_vec())
 }

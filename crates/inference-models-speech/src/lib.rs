@@ -6,6 +6,7 @@ use std::sync::Arc;
 use inference_nn::{attention, layers, ops, utils as nn_utils};
 
 mod bidirectional;
+mod bpe;
 mod bs1770;
 pub mod chatterbox;
 pub mod cohere_asr;

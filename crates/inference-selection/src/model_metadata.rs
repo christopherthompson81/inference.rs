@@ -1309,7 +1309,11 @@ impl SupportedArch for SpeechLoaderType {
             Self::Chatterbox => ArchMetadata {
                 families: &["Chatterbox"],
                 modalities: &[Text, Audio],
-                examples: &[ex!("ResembleAI/chatterbox")],
+                examples: &[
+                    ex!("ResembleAI/chatterbox"),
+                    ex!("ResembleAI/chatterbox-turbo"),
+                    ex!("ResembleAI/chatterbox-nano"),
+                ],
             },
             Self::OuteTts => ArchMetadata {
                 families: &["OuteTTS"],

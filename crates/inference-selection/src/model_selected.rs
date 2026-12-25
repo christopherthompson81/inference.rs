@@ -86,8 +86,9 @@ impl SpeechGenerationSpec {
             SpeechGenerationConfig::Chatterbox { sampling } => {
                 set(&mut sampling.temperature, self.temperature);
                 set(&mut sampling.cfg_weight, self.cfg_scale);
-                set(&mut sampling.top_p, self.top_p);
-                set(&mut sampling.steps, self.steps);
+                sampling.top_p = self.top_p.or(sampling.top_p);
+                sampling.top_k = self.top_k.or(sampling.top_k);
+                sampling.steps = self.steps.or(sampling.steps);
                 set(&mut sampling.max_new_tokens, self.max_tokens);
                 set(&mut sampling.exaggeration, self.exaggeration);
             }

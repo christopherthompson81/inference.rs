@@ -11,7 +11,7 @@ use inference::{
 use inference_models_speech::SpeechReference;
 use inference_models_speech::chatterbox::{
     BUILT_IN_VOICE, Chatterbox, ChatterboxFiles, ChatterboxSampling, Draw, ENGLISH_T3,
-    ENGLISH_TOKENIZER, MULTILINGUAL_T3, MULTILINGUAL_TOKENIZER, SPEECH_TOKENS,
+    ENGLISH_TOKENIZER, Edition, MULTILINGUAL_T3, MULTILINGUAL_TOKENIZER, TURBO_T3,
 };
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::{DType, Tensor, safetensors};
@@ -28,11 +28,17 @@ const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/chatterbox_tiny"
 );
+const TURBO_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/chatterbox_turbo_tiny"
+);
 const WATERMARK: &str = "perth_net_250000.pth.tar";
 const SAMPLE_RATE: u32 = 24_000;
 // of the largest value
 const CPU_TOL: f32 = 2e-3;
 const CUDA_TOL: f32 = 5e-3;
+// the harmonics' phase sums the pitch's rounding, which the reference's own thread count moves by 1e-3
+const SAMPLES_TOL: f32 = 5e-3;
 // a mistake the script tried must move a value by this part of the largest
 const VISIBLE: f32 = 10.0 * CUDA_TOL;
 // every so many of the logits are kept
@@ -113,20 +119,44 @@ struct Golden {
     wrong: BTreeMap<String, f32>,
 }
 
-fn golden() -> anyhow::Result<Golden> {
-    let json = std::fs::read_to_string(Path::new(FIXTURES).join("golden.json"))?;
+fn golden(fixtures: &str) -> anyhow::Result<Golden> {
+    let json = std::fs::read_to_string(Path::new(fixtures).join("golden.json"))?;
     Ok(serde_json::from_str(&json)?)
 }
 
-// the checkpoint of both T3s
-fn written(dir: &Path, golden: &Golden) -> anyhow::Result<()> {
-    for file in [
-        WATERMARK,
-        BUILT_IN_VOICE,
-        ENGLISH_TOKENIZER,
-        MULTILINGUAL_TOKENIZER,
-    ] {
+// the checkpoint of the first two T3s
+fn first(dir: &Path) -> anyhow::Result<Golden> {
+    let golden = golden(FIXTURES)?;
+    written(
+        dir,
+        &golden,
+        FIXTURES,
+        &[ENGLISH_TOKENIZER, MULTILINGUAL_TOKENIZER],
+    )?;
+    Ok(golden)
+}
+
+// Turbo's, which has the first one's voice encoder and most of its S3Gen
+fn turbo(dir: &Path) -> anyhow::Result<Golden> {
+    let mut golden = golden(TURBO_FIXTURES)?;
+    let mut first = self::golden(FIXTURES)?.weights;
+    let mut shared = |name: &str| first.remove(name).expect("a part of the first one");
+    let s3gen = golden.weights.get_mut("s3gen_meanflow");
+    s3gen
+        .expect("Turbo's own part of it")
+        .extend(shared("s3gen"));
+    golden.weights.insert("ve".into(), shared("ve"));
+    let tokenizer = Edition::Turbo.tokenizer();
+    written(dir, &golden, TURBO_FIXTURES, tokenizer)?;
+    Ok(golden)
+}
+
+fn written(dir: &Path, golden: &Golden, from: &str, tokenizer: &[&str]) -> anyhow::Result<()> {
+    for file in [WATERMARK, BUILT_IN_VOICE] {
         std::fs::copy(Path::new(FIXTURES).join(file), dir.join(file))?;
+    }
+    for file in tokenizer {
+        std::fs::copy(Path::new(from).join(file), dir.join(file))?;
     }
     for (name, weights) in &golden.weights {
         let mut tensors: HashMap<String, Tensor> = drawn(weights)?;
@@ -163,14 +193,25 @@ pub fn values(tensor: &Tensor) -> anyhow::Result<Vec<f32>> {
 
 #[test]
 fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let golden = first(root.path())?;
+    let t3s = [("english", ENGLISH_T3), ("multilingual", MULTILINGUAL_T3)];
+    matches(root.path(), &golden, &t3s)
+}
+
+#[test]
+fn turbo_matches_the_published_code() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let golden = turbo(root.path())?;
+    matches(root.path(), &golden, &[("turbo", TURBO_T3)])
+}
+
+fn matches(root: &Path, golden: &Golden, t3s: &[(&str, &str)]) -> anyhow::Result<()> {
     // the default f16 cache rounds by more than CPU_TOL
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let golden = golden()?;
     for (mistake, by) in &golden.wrong {
         anyhow::ensure!(*by > VISIBLE, "the fixture hides {mistake}: {by}");
     }
-    let root = tempfile::tempdir()?;
-    written(root.path(), &golden)?;
     let reference = SpeechReference {
         pcm: clip(&golden.clip.segments, golden.clip.seed),
         sample_rate: golden.clip.rate,
@@ -183,14 +224,16 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
         let mut check = |what: String, ours: &[f32], stride: usize, expected: &[f32]| {
             let off = samples_off_by(ours, stride, expected)?;
             eprintln!("{device:?}: {what} off by {off}");
-            if off > tol {
+            let sampled = ["samples", "the mark"]
+                .iter()
+                .any(|part| what.starts_with(part));
+            if off > if sampled { SAMPLES_TOL } else { tol } {
                 failures.push(format!("{device:?}: {what} off by {off}"));
             }
             anyhow::Ok(())
         };
-        for (name, t3) in [("english", ENGLISH_T3), ("multilingual", MULTILINGUAL_T3)] {
-            let watermark = root.path().join(WATERMARK);
-            let files = files(root.path(), t3, watermark);
+        for &(name, t3) in t3s {
+            let files = files(root, t3, root.join(WATERMARK));
             let model = Chatterbox::load(&files, DType::F32, &device)?;
             for (text, language, ids) in &golden.text[name] {
                 let ours = model.text_ids(text, language.as_deref())?;
@@ -223,8 +266,9 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
             voice.prompt.clone_from(&heard.prompt);
             voice.tokens.clone_from(&heard.tokens);
 
+            let multilingual = model.edition() == Edition::Multilingual;
             let said = golden.said.iter();
-            for said in said.filter(|said| said.language.is_some() == model.multilingual()) {
+            for said in said.filter(|said| said.language.is_some() == multilingual) {
                 let of = |what: &str| format!("{what} of {:.20}", said.text);
                 let sampling = said.sampling();
                 let voice = if said.clip {
@@ -244,11 +288,12 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
                     assert_eq!((tokens, ended), (said.tokens.clone(), false));
                 }
                 let mut tokens = said.tokens.clone();
-                tokens.retain(|&token| token < SPEECH_TOKENS);
+                model.end(&mut tokens);
                 let mut noise = draws(said.seed);
-                let mels = model
-                    .flow()
-                    .mels(&tokens, &voice, sampling.steps, &mut noise)?;
+                let mels =
+                    model
+                        .flow()
+                        .mels(&tokens, &voice, model.steps(&sampling), &mut noise)?;
                 check(of("mels"), &values(&mels)?, said.stride, &said.mels)?;
                 // the phase of the harmonics sums the pitch, and with it any difference of the mels
                 let mels = match on_cpu.get(&said.seed) {
@@ -269,18 +314,20 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    written(root.path(), &golden()?)?;
+    let (root, turbos) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    first(root.path())?;
+    turbo(turbos.path())?;
     let dir = root.path().to_string_lossy();
     let request = |language: Option<&str>| SpeechGenerationRequest {
         language: language.map(str::to_string),
         seed: Some(1),
         ..SpeechGenerationRequest::new("The tide turns.", AudioResponseFormat::Pcm)
     };
-    // the directory names its English T3, and a file in it another
+    // the first directory names its English T3, and a file in it another
     for (id, spoken, refused) in [
         (dir.to_string(), "English", "fr"),
         (format!("{dir}/{MULTILINGUAL_T3}"), "fr", "Klingon"),
+        (turbos.path().to_string_lossy().into(), "en", "fr"),
     ] {
         let model = SpeechModelBuilder::new(id, SpeechLoaderType::Chatterbox)
             .with_force_cpu()

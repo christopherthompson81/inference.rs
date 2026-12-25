@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use inference_models_speech::SpeechReference;
-use inference_models_speech::chatterbox::{Chatterbox, ENGLISH_T3, MULTILINGUAL_T3, SPEECH_TOKENS};
+use inference_models_speech::chatterbox::{
+    Chatterbox, ENGLISH_T3, Edition, MULTILINGUAL_T3, NANO_T3, TURBO_T3,
+};
 use inference_models_speech::omnivoice::{
     Codes, OmniVoice, OmniVoiceSampling, Utterance, language, voice_design,
 };
@@ -28,6 +30,8 @@ use crate::{
 const POCKET_TTS_ENV: &str = "INFERENCE_TEST_POCKET_TTS";
 const OMNIVOICE_ENV: &str = "INFERENCE_TEST_OMNIVOICE";
 const CHATTERBOX_ENV: &str = "INFERENCE_TEST_CHATTERBOX";
+// the repo of Turbo or of Nano
+const CHATTERBOX_TURBO_ENV: &str = "INFERENCE_TEST_CHATTERBOX_TURBO";
 // Perth's published `perth_net_250000.pth.tar`
 const PERTH_ENV: &str = "INFERENCE_TEST_PERTH";
 // a folder of both published sizes of 500M and `interface`, the codec's repo
@@ -337,9 +341,18 @@ const LOGITS_TOL: f32 = 2e-2;
 
 #[test]
 fn chatterbox_speaks_as_its_code() -> anyhow::Result<()> {
+    chatterbox_speaks(CHATTERBOX_ENV, &[ENGLISH_T3, MULTILINGUAL_T3])
+}
+
+#[test]
+fn chatterbox_turbo_speaks_as_its_code() -> anyhow::Result<()> {
+    chatterbox_speaks(CHATTERBOX_TURBO_ENV, &[TURBO_T3, NANO_T3])
+}
+
+fn chatterbox_speaks(env: &str, t3s: &[&str]) -> anyhow::Result<()> {
     // the default f16 cache rounds, and each token is fed back
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let Some((root, golden)) = goldens::<ChatterboxGolden>(CHATTERBOX_ENV)? else {
+    let Some((root, golden)) = goldens::<ChatterboxGolden>(env)? else {
         return Ok(());
     };
     let perth = PathBuf::from(std::env::var(PERTH_ENV)?);
@@ -357,7 +370,7 @@ fn chatterbox_speaks_as_its_code() -> anyhow::Result<()> {
                 failures.push(format!("{device:?}: {what} off by {off}"));
             }
         };
-        for t3 in [ENGLISH_T3, MULTILINGUAL_T3] {
+        for t3 in t3s.iter().filter(|t3| root.join(t3).exists()) {
             let model = Chatterbox::load(&files(&root, t3, perth.clone()), DType::F32, &device)?;
             let heard = &golden.clip.heard;
             let clip = model.voice(Some(&reference))?;
@@ -373,8 +386,9 @@ fn chatterbox_speaks_as_its_code() -> anyhow::Result<()> {
                 let off = samples_off_by(&values(ours)?, stride, expected)?;
                 check(format!("the clip's {what}"), off, SAMPLES_TOL);
             }
+            let multilingual = model.edition() == Edition::Multilingual;
             let said = golden.said.iter();
-            for said in said.filter(|said| said.language.is_some() == model.multilingual()) {
+            for said in said.filter(|said| said.language.is_some() == multilingual) {
                 let of = |what: &str| format!("{what} of {:.20}", said.text);
                 let sampling = said.sampling();
                 let voice = model.voice(said.clip.then_some(&reference))?;
@@ -390,7 +404,7 @@ fn chatterbox_speaks_as_its_code() -> anyhow::Result<()> {
                 let (mut tokens, _) = model.t3().say(prompt, &sampling, 0)?;
                 let mut expected = said.tokens.clone();
                 for tokens in [&mut tokens, &mut expected] {
-                    tokens.retain(|&token| token < SPEECH_TOKENS);
+                    model.end(tokens);
                 }
                 let off = tokens_off_by(&tokens, &expected);
                 // one near tie on another device changes all after it
@@ -400,9 +414,10 @@ fn chatterbox_speaks_as_its_code() -> anyhow::Result<()> {
                     if device.is_cpu() { 0.0 } else { f32::MAX },
                 );
                 let mut noise = draws(said.seed);
-                let mels = model
-                    .flow()
-                    .mels(&expected, &voice, sampling.steps, &mut noise)?;
+                let mels =
+                    model
+                        .flow()
+                        .mels(&expected, &voice, model.steps(&sampling), &mut noise)?;
                 let off = samples_off_by(&values(&mels)?, said.stride, &said.mels)?;
                 check(of("mels"), off, SAMPLES_TOL);
                 // the phase of the harmonics sums the pitch, and with it any difference of the mels

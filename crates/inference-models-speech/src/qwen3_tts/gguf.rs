@@ -318,7 +318,11 @@ pub fn read(
         .filter(|(_, (_, ty))| **ty == CONTROL || **ty == USER_DEFINED)
         .map(|(i, (t, ty))| Ok((u32::try_from(i)?, t.clone(), *ty == CONTROL)))
         .collect::<anyhow::Result<_>>()?;
-    let tokenizer = super::tokenizer::bpe(vocab, merges, added)?;
+    let tokenizer = super::tokenizer::bpe(crate::bpe::BpeFiles {
+        vocab,
+        merges,
+        added,
+    })?;
 
     let hidden = usize_of(&archive, &a("embedding_length"))?;
     let layers = usize_of(&archive, &a("block_count"))?;
