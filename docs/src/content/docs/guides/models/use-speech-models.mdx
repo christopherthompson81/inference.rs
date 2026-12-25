@@ -51,7 +51,8 @@ inference.rs supports these speech-related model families:
 - **OmniVoice**: text-to-speech in over 600 languages, in a voice described by a few tags or cloned from a clip, also
   served via `/v1/audio/speech` (noncommercial licence).
 - **Chatterbox**: Resemble AI's text-to-speech, in English or 20 other languages, in its own voice or one cloned from a clip, its
-  output watermarked, also served via `/v1/audio/speech`.
+  output watermarked, also served via `/v1/audio/speech`. Its smaller Turbo and Nano speak English and act out tags such as
+  `[laugh]`.
 - **OuteTTS**: OuteAI's text-to-speech in English, German and French over the WavTokenizer codec, also served via
   `/v1/audio/speech`.
 
@@ -1329,6 +1330,9 @@ this one marks the audio as generated.
 ```bash
 inference serve -m ResembleAI/chatterbox                                 # English
 inference serve -m ResembleAI/chatterbox/t3_mtl23ls_v2.safetensors       # multilingual
+inference serve -m ResembleAI/chatterbox-turbo                           # English, faster, with tags
+inference serve -m ResembleAI/chatterbox-nano                            # the same, smaller
+inference serve -m ResembleAI/chatterbox-flash                           # English, in blocks of tokens
 ```
 
 Chatterbox has no `config.json`; it is known by its files. The repository holds an English T3, the model that turns text
@@ -1336,10 +1340,18 @@ into speech tokens, which loads by default, and multilingual ones, each loaded b
 same way. S3Gen (`s3gen.safetensors`), which turns the tokens into 24 kHz audio, the voice encoder (`ve.safetensors`) and the
 built-in voice (`conds.pt`) are shared.
 
+Turbo and Nano speak English only, through a GPT-2 T3 and a flow of two steps (`s3gen_meanflow.safetensors`). In their text a
+tag is acted out: `[laugh]`, `[chuckle]`, `[sigh]`, `[gasp]`, `[cough]`, `[sniff]`, `[groan]`, `[shush]` or
+`[clear throat]`.
+
+Flash speaks English only and has no voice of its own, so each request needs a clip. Its T3 fills in 16 speech tokens at a time,
+the surest first, and its flow takes two steps. Numbers, times, prices, units and abbreviations in its text are spelled out
+by the rules of the authors' code.
+
 Request fields Chatterbox reads:
 
-- `reference_audio`: a clip of the voice to clone, at least 1 s; ten seconds of clean speech work best. It needs no
-  transcript. Without a clip the model speaks in its built-in voice.
+- `reference_audio`: a clip of the voice to clone, at least 1 s, or 5 s for Turbo and Nano; ten seconds of clean speech work
+  best. It needs no transcript. Without a clip the model speaks in its built-in voice.
 - `language`, for the multilingual model: a name or code (`french`, `fr`) of Arabic, Danish, Dutch, English, Finnish, French, German,
   Greek, Hebrew, Hindi, Italian, Korean, Malay, Norwegian, Polish, Portuguese, Russian, Spanish, Swahili, Swedish or
   Turkish. Chinese and Japanese are refused: the authors' code reads them through word dictionaries that this engine
@@ -1361,13 +1373,14 @@ curl http://localhost:1234/v1/audio/speech \
 
 The spec's `generation` sets `exaggeration` (0.5; higher is more expressive), `cfg_scale` (0.5; lower speaks more slowly
 and evenly), `temperature` (0.8), `top_p` (1.0), `steps` (10) and `max_tokens` (1000, or 40 s of speech; speak a longer text in
-parts). On an RTX 3090 a sentence or more takes 0.24 to 0.36 seconds for each second of audio. A desktop CPU is many
+parts). Turbo and Nano take `top_p` (0.95), `top_k` (1000) and `steps` (2), and have no use for `exaggeration` and
+`cfg_scale`; Flash takes `exaggeration` (0.5), `cfg_scale` (1.0), `temperature` (0.6) and `steps` (2). On an RTX 3090 a sentence or more takes 0.24 to 0.36 seconds for each second of audio, Turbo and Nano 0.07 to 0.13, and Flash 0.17 to 0.35. A desktop CPU is many
 times slower than real time.
 
 The weights and code are licensed MIT. Everything Chatterbox says carries the inaudible watermark of
 [Perth](https://github.com/resemble-ai/Perth) (Resemble AI, MIT), as from the authors' code, and Perth's detector reads it.
 Its network (36 MB) downloads from that repository the first time, or loads from `perth_net_250000.pth.tar` beside a local
-checkpoint; without it Chatterbox does not load. Chatterbox Turbo is not supported.
+checkpoint; without it Chatterbox does not load.
 
 ## OuteTTS: text to speech
 
@@ -1378,7 +1391,7 @@ inference serve -m OuteAI/OuteTTS-0.2-500M      # English
 
 OuteTTS is a Qwen2 language model that goes on from a transcript and the audio tokens of a voice. Its codec, WavTokenizer's
 decoder, comes from the authors' `OuteAI/wavtokenizer-large-75token-interface` (260 MB, downloaded the first time), or from a
-`decoder_model.pt` beside a local checkpoint. It speaks 24 kHz audio.
+`decoder_model.pt` or a WavTokenizer GGUF (such as those of `ggml-org/WavTokenizer`) beside a local checkpoint. It speaks 24 kHz audio.
 
 Request fields OuteTTS reads:
 

@@ -1,15 +1,10 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use inference_nn::prompt_text::encode_prompt;
-use std::{
-    any::Any,
-    collections::{HashMap, HashSet},
-    ops::Range,
-    sync::Arc,
-};
+use std::{any::Any, collections::HashMap, ops::Range, sync::Arc};
 
 use image::DynamicImage;
-use inference_tensor::{Context, D, Device, IndexOp, Result, Tensor};
+use inference_tensor::{D, Device, IndexOp, Result, Tensor};
 use inference_vision::{
     ApplyTensorTransforms, ApplyTransforms, Normalize, PilFilter, Rescale, TensorTransforms,
     ToTensorNoNorm, Transforms, resize_exact,
@@ -678,57 +673,17 @@ impl Llama4ImageProcessor {
         Ok(())
     }
 
-    fn get_factors(dividend: u32) -> HashSet<u32> {
-        let mut factors_set = HashSet::new();
-
-        let sqrt = (dividend as f64).sqrt() as u32;
-        for i in 1..=sqrt {
-            if dividend.is_multiple_of(i) {
-                factors_set.insert(i);
-                factors_set.insert(dividend / i);
-            }
-        }
-
-        factors_set
-    }
-
-    fn find_supported_resolutions(
-        &self,
-        max_num_chunks: usize,
-        size: &HashMap<String, u32>,
-    ) -> Result<Vec<(u32, u32)>> {
-        let height = size["height"];
-        let width = size["width"];
+    // every canvas of up to `max_tiles` tiles, as `(height, width)`
+    fn supported_canvases(max_tiles: u32, size: &HashMap<String, u32>) -> Result<Vec<(u32, u32)>> {
+        let (height, width) = (size["height"], size["width"]);
         if height != width {
             inference_tensor::bail!("Expected config size height==width ({height}!={width})");
         }
-
-        let patch_size = height;
-
-        let mut asp_map = HashMap::new();
-        for chunk_size in (0..max_num_chunks).rev() {
-            let factors = Self::get_factors(chunk_size as u32);
-            let asp_ratios = factors
-                .into_iter()
-                .sorted()
-                .map(|factors| (factors, chunk_size as u32 / factors));
-            for (h, w) in asp_ratios {
-                let ratio_float = h as f32 / w as f32;
-                asp_map
-                    .entry(NotNan::new(ratio_float).context("f32 is NaN")?)
-                    .or_insert_with(Vec::new)
-                    .push((h, w));
-            }
-        }
-
-        // Get the resolutions multiplied by the patch size
-        let possible_resolutions = asp_map
-            .into_values()
-            .flatten()
-            .map(|(height, depth)| (height * patch_size, depth * patch_size))
-            .collect::<Vec<_>>();
-
-        Ok(possible_resolutions)
+        Ok((1..=max_tiles)
+            .flat_map(|down| {
+                (1..=max_tiles / down).map(move |across| (down * height, across * height))
+            })
+            .collect())
     }
 
     #[allow(clippy::type_complexity)]
@@ -852,7 +807,7 @@ impl ImagePreProcessor for Llama4ImageProcessor {
     ) -> Result<PreprocessedImages> {
         assert!(videos.is_empty());
 
-        let max_patches = config.max_patches.unwrap_or(16);
+        let max_patches = config.max_patches.unwrap_or(16) as u32;
         let size = config.size.clone().unwrap_or(HashMap::from_iter([
             ("height".to_string(), 336),
             ("width".to_string(), 336),
@@ -861,7 +816,7 @@ impl ImagePreProcessor for Llama4ImageProcessor {
         let do_rescale = config.do_rescale.unwrap_or(true);
         let do_normalize = config.do_normalize.unwrap_or(true);
 
-        let possible_resolutions = self.find_supported_resolutions(max_patches, &size)?;
+        let possible_resolutions = Self::supported_canvases(max_patches, &size)?;
 
         let filter = config.filter(PilFilter::Bilinear)?;
         let normalize = TensorTransforms {

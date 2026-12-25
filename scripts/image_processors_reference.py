@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes what the published image processors make of two pictures, for inference-core's `image_processor_tests`: each
+"""Writes what the published image processors make of a few pictures, for inference-core's `image_processor_tests`: each
 processor's config, and of its pixel values the shape and SAMPLES of them, evenly spread.
 
 usage: image_processors_reference.py --phi3-v <processing_phi3_v.py> --phi4-mm <processing_phi4mm.py> --out <json>
@@ -48,8 +48,12 @@ from transformers.models.siglip.image_processing_pil_siglip import (
 )
 
 SAMPLES = 40
-# one that is mostly shrunk, one that is enlarged; neither fits any model's grid
-PICTURES = [(1250, 730), (301, 347)]
+# one that is mostly shrunk, one that is enlarged, one that two of LLaVA-NeXT's tilings fit as well, one that takes all of
+# Llama 4's tiles; none fits any model's grid
+PICTURES = [(1250, 730), (301, 347), (101, 167), (1380, 1400)]
+# seen through, by the processors that set it over white, and by one that drops the alpha
+SHEER = (640, 410)
+SHEER_FOR = ["idefics2", "llava", "llava_next", "mllama"]
 CLIP = {
     "image_mean": [0.48145466, 0.4578275, 0.40821073],
     "image_std": [0.26862954, 0.26130258, 0.27577711],
@@ -70,7 +74,8 @@ def processors(args):
         "idefics3": Idefics3ImageProcessorPil(),
         "lfm2_vl": Lfm2VlImageProcessor(),
         "llama4": Llama4ImageProcessor(),
-        "llava": LlavaImageProcessorPil(do_pad=True, **clip_336),
+        "llava": LlavaImageProcessorPil(**clip_336),
+        "llava_padded": LlavaImageProcessorPil(do_pad=True, **clip_336),
         "llava_next": LlavaNextImageProcessorPil(**clip_336),
         "mistral3": PixtralImageProcessorPil(
             size={"longest_edge": 1540},
@@ -86,6 +91,12 @@ def processors(args):
         "phi3_vision": module(args.phi3_v).Phi3VImageProcessor(num_crops=4, **CLIP),
         "phi4": module(args.phi4_mm).Phi4MMImageProcessor(dynamic_hd=36),
     }
+
+
+def sheer(width, height):
+    y, x = np.mgrid[0:height, 0:width]
+    alpha = ((x + 2 * y) % 256).astype(np.uint8)
+    return np.dstack([picture(width, height), alpha])
 
 
 def whole(patches, positions, size=16):
@@ -106,7 +117,9 @@ def main():
     reference = {}
     for name, processor in processors(args).items():
         outputs = []
-        for image in images:
+        for image in images + (
+            [Image.fromarray(sheer(*SHEER))] if name in SHEER_FOR else []
+        ):
             features = processor(image, return_tensors="pt")
             pixels = features.get("pixel_values", features.get("input_image_embeds"))
             if name == "gemma4":

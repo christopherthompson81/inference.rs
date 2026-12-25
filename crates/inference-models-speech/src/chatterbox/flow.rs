@@ -281,6 +281,8 @@ impl Stage {
 /// The velocity of a noisy mel: a U-Net of one width, so its halves only skip over the middle.
 struct Estimator {
     time: (Linear, Linear),
+    /// Mixes the time a step starts at with the one it ends at, where a mean flow was distilled from guided steps.
+    span: Option<Linear>,
     down: Stage,
     down_conv: PaddedConv,
     middle: Vec<Stage>,
@@ -295,13 +297,20 @@ struct Estimator {
 impl Estimator {
     fn new(vb: &VarBuilder) -> Result<Self> {
         let (down, up) = (vb.pp("down_blocks").pp(0), vb.pp("up_blocks").pp(0));
-        let time = vb.pp("time_mlp");
+        let (time, span) = (vb.pp("time_mlp"), vb.pp("time_embed_mixer"));
         let (inner, width) = time.pp("linear_1").get_unchecked("weight")?.dims2()?;
         Ok(Self {
             time: (
                 linear(width, inner, time.pp("linear_1"))?,
                 linear(inner, inner, time.pp("linear_2"))?,
             ),
+            span: span
+                .contains_tensor("weight")
+                .then(|| {
+                    span.get((inner, 2 * inner), "weight")
+                        .map(|w| Linear::new(w, None))
+                })
+                .transpose()?,
             down: Stage::new(&down)?,
             down_conv: PaddedConv::causal(&down.pp(2))?,
             middle: (0..)
@@ -335,8 +344,11 @@ impl Estimator {
         self.time.1.forward(&h)
     }
 
-    fn forward(&self, xs: &Tensor, t: f32) -> Result<Tensor> {
-        let time = self.time(t)?;
+    fn forward(&self, xs: &Tensor, from: f32, to: f32) -> Result<Tensor> {
+        let mut time = self.time(from)?;
+        if let Some(span) = &self.span {
+            time = span.forward(&Tensor::cat(&[time, self.time(to)?], 1)?)?;
+        }
         let skip = self.down.forward(xs, &time)?;
         let mut xs = self.down_conv.forward(&skip)?;
         for stage in &self.middle {
@@ -367,8 +379,8 @@ impl Flow {
         })
     }
 
-    /// What the flow is told at every step, `(2, 3 * mels, frames)`: the tokens' reading, the speaker and the voice's own
-    /// mels, then nothing for the guidance to lead away from.
+    /// What the flow is told at every step, `(1, 3 * mels, frames)`: the tokens' reading, the speaker and the voice's own
+    /// mels.
     fn conditions(&self, tokens: &[u32], voice: &Voice) -> Result<Tensor> {
         let read = [voice.tokens.as_slice(), tokens].concat();
         let read = self.encoder.forward(&read)?.transpose(1, 2)?;
@@ -382,8 +394,7 @@ impl Flow {
             .t()?
             .unsqueeze(0)?
             .pad_with_zeros(2, 0, frames - heard)?;
-        let told = Tensor::cat(&[read, speaker, mel], 1)?;
-        Tensor::cat(&[&told, &told.zeros_like()?], 0)
+        Tensor::cat(&[read, speaker, mel], 1)
     }
 
     /// The mels `(1, mels, frames)` of `tokens` in `voice`, from `noise` over the voice's frames and theirs.
@@ -394,20 +405,51 @@ impl Flow {
         steps: usize,
         noise: Noise,
     ) -> Result<Tensor> {
-        let told = self.conditions(tokens, voice)?;
+        let guided = self.estimator.span.is_none();
+        let mut told = self.conditions(tokens, voice)?;
+        if guided {
+            told = Tensor::cat(&[&told, &told.zeros_like()?], 0)?;
+        }
         let frames = told.dim(2)?;
         let mut start = vec![0f32; self.mels * frames];
-        noise(Draw::Normal, &mut start);
+        if guided {
+            noise(Draw::Normal, &mut start);
+        } else {
+            // the authors' code draws what is said by itself, and first
+            let said = FRAMES_PER_TOKEN * tokens.len();
+            let mut spoken = vec![0f32; self.mels * said];
+            noise(Draw::Normal, &mut spoken);
+            noise(Draw::Normal, &mut start);
+            for (start, spoken) in start.chunks_mut(frames).zip(spoken.chunks(said)) {
+                start[frames - said..].copy_from_slice(spoken);
+            }
+        }
         let mut xs = Tensor::from_vec(start, (1, self.mels, frames), told.device())?;
         #[allow(clippy::cast_precision_loss)]
-        let at =
-            |step: usize| 1.0 - (step as f32 / steps as f32 * std::f32::consts::FRAC_PI_2).cos();
+        let at = |step: usize| {
+            let at = step as f32 / steps as f32;
+            if guided {
+                1.0 - (at * std::f32::consts::FRAC_PI_2).cos()
+            } else {
+                at
+            }
+        };
         for step in 0..steps {
             let (t, next) = (at(step), at(step + 1));
-            let both = Tensor::cat(&[&Tensor::cat(&[&xs, &xs], 0)?, &told], 1)?;
-            let ys = self.estimator.forward(&both, t)?.to_dtype(DType::F32)?;
-            let (led, free) = (ys.narrow(0, 0, 1)?, ys.narrow(0, 1, 1)?);
-            let velocity = ((led * (1.0 + GUIDANCE))? - (free * GUIDANCE)?)?;
+            let rows = if guided {
+                Tensor::cat(&[&xs, &xs], 0)?
+            } else {
+                xs.clone()
+            };
+            let read = Tensor::cat(&[&rows, &told], 1)?;
+            let mut velocity = self
+                .estimator
+                .forward(&read, t, next)?
+                .to_dtype(DType::F32)?;
+            if guided {
+                let (led, free) = (velocity.narrow(0, 0, 1)?, velocity.narrow(0, 1, 1)?);
+                velocity = ((led * (1.0 + GUIDANCE))? - (free * GUIDANCE)?)?;
+            }
             xs = (xs + (velocity * f64::from(next - t))?)?;
         }
         let heard = voice.mel.dim(0)?;

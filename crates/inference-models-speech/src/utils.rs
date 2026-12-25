@@ -121,6 +121,36 @@ pub fn sample_token(
     if temperature <= 0.0 {
         return u32::try_from(argmax()).expect("vocab fits u32");
     }
+    let (ranked, probs) = likeliest(logits, temperature, top_k, top_p);
+    let mut draw: f32 = rng.random();
+    for (p, (i, _)) in probs.iter().zip(&ranked) {
+        draw -= p;
+        if draw <= 0.0 {
+            return u32::try_from(*i).expect("vocab fits u32");
+        }
+    }
+    u32::try_from(ranked.last().map_or_else(argmax, |r| r.0)).expect("vocab fits u32")
+}
+
+/// Leaves only what [`sample_token`] would draw from; a temperature of 0 filters as 1 does.
+pub fn keep_top(logits: &mut [f32], temperature: f32, top_k: usize, top_p: f32) {
+    let temperature = if temperature > 0.0 { temperature } else { 1.0 };
+    let (ranked, _) = likeliest(logits, temperature, top_k, top_p);
+    let kept: Vec<(usize, f32)> = ranked.iter().map(|&(i, _)| (i, logits[i])).collect();
+    logits.fill(f32::NEG_INFINITY);
+    for (i, logit) in kept {
+        logits[i] = logit;
+    }
+}
+
+// the `top_k` likeliest (0 for all) within `top_p` of the mass, by likelihood, with their logits over `temperature`, and
+// their probabilities
+fn likeliest(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+) -> (Vec<(usize, f32)>, Vec<f32>) {
     let mut ranked: Vec<(usize, f32)> = logits
         .iter()
         .enumerate()
@@ -149,14 +179,7 @@ pub fn sample_token(
         let total: f32 = probs.iter().sum();
         probs.iter_mut().for_each(|p| *p /= total);
     }
-    let mut draw: f32 = rng.random();
-    for (p, (i, _)) in probs.iter().zip(&ranked) {
-        draw -= p;
-        if draw <= 0.0 {
-            return u32::try_from(*i).expect("vocab fits u32");
-        }
-    }
-    u32::try_from(ranked.last().map_or_else(argmax, |r| r.0)).expect("vocab fits u32")
+    (ranked, probs)
 }
 
 #[cfg(test)]
@@ -174,5 +197,19 @@ mod tests {
             assert_eq!(sample_token(&logits, 1.0, 1, 1.0, &mut rng), 1);
             assert_ne!(sample_token(&logits, 1.0, 3, 1.0, &mut rng), 3);
         }
+    }
+
+    #[test]
+    fn only_the_likeliest_are_kept() {
+        const GONE: f32 = f32::NEG_INFINITY;
+        let kept = |temperature, top_k, top_p| {
+            let mut logits = [0.0, 5.0, 1.0, 4.0];
+            keep_top(&mut logits, temperature, top_k, top_p);
+            logits
+        };
+        assert_eq!(kept(1.0, 2, 1.0), [GONE, 5.0, GONE, 4.0]);
+        assert_eq!(kept(1.0, 0, 0.7), [GONE, 5.0, GONE, GONE]);
+        assert_eq!(kept(0.0, 0, 0.7), [GONE, 5.0, GONE, GONE]);
+        assert_eq!(kept(2.0, 0, 0.7), [GONE, 5.0, GONE, 4.0]);
     }
 }

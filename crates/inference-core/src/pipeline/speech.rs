@@ -23,12 +23,13 @@ use futures::future::BoxFuture;
 use hf_hub::{Repo, RepoType, api::sync::ApiRepo};
 use indexmap::IndexMap;
 use inference_gguf::audiocpp::AudioCppGguf;
-use inference_models_speech::chatterbox::{self, Chatterbox, ChatterboxFiles};
+use inference_models_speech::chatterbox::{self, Chatterbox, ChatterboxFiles, Edition};
 use inference_models_speech::kokoro::{GGUF_EXTENSION, KokoroConfig, KokoroTts, is_kokoro_gguf};
 use inference_models_speech::omnivoice::{self, OmniVoice, OmniVoiceConfig};
 use inference_models_speech::outetts::{self, OuteTts};
 use inference_models_speech::pocket_tts::{self, PocketTts};
 use inference_models_speech::qwen3_tts::{self, Qwen3Tts, Qwen3TtsConfig};
+use inference_models_speech::wavtokenizer::is_wavtokenizer_gguf;
 use inference_models_speech::{DiaConfig, DiaPipeline, SpeechOptions};
 #[cfg(feature = "models-ssm")]
 use inference_models_ssm::lfm2_audio::speech::{self as lfm2_speech, Lfm2AudioSpeaker};
@@ -989,33 +990,35 @@ fn pocket_tts_paths(
     })
 }
 
-fn is_t3(name: &str) -> bool {
-    name == chatterbox::ENGLISH_T3
-        || (name.starts_with(chatterbox::MULTILINGUAL_T3S) && name.ends_with(".safetensors"))
-}
-
-/// Whether a repo's files are Chatterbox's; its Turbo has another T3, which this does not run.
-pub(crate) fn is_chatterbox(files: &[String]) -> bool {
+/// The T3 of a repo with Chatterbox's `files`, the English one where it has several.
+fn t3_of(files: &[String]) -> Option<String> {
     let has = |file: &str| files.iter().any(|name| name == file);
-    has(chatterbox::S3GEN) && has(chatterbox::VOICE_ENCODER) && files.iter().any(|name| is_t3(name))
+    let whole = |name: &&String| Edition::of(name).is_some_and(|edition| has(edition.s3gen()));
+    files
+        .iter()
+        .filter(whole)
+        .min_by_key(|name| (name.as_str() != chatterbox::ENGLISH_T3, name.as_str()))
+        .filter(|_| has(chatterbox::VOICE_ENCODER))
+        .cloned()
 }
 
-/// The repo or directory and the T3 in it that `<owner>/<repo>/<T3's file>` or a local path names; a local directory's T3
-/// is the English one where it has several.
+/// Whether a repo's files are Chatterbox's.
+pub(crate) fn is_chatterbox(files: &[String]) -> bool {
+    t3_of(files).is_some()
+}
+
+/// The repo or directory and the T3 in it that `<owner>/<repo>/<T3's file>` or a local path names.
 pub(crate) fn chatterbox_t3(model_id: &str) -> Option<(String, String)> {
     let path = std::path::Path::new(model_id);
     if path.is_dir() {
-        let mut files = std::fs::read_dir(path)
+        let files = std::fs::read_dir(path)
             .ok()?
             .map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
             .collect::<Option<Vec<_>>>()?;
-        files.sort();
-        return is_chatterbox(&files)
-            .then(|| files.into_iter().find(|name| is_t3(name)))?
-            .map(|t3| (model_id.to_string(), t3));
+        return t3_of(&files).map(|t3| (model_id.to_string(), t3));
     }
     let (repo, t3) = model_id.rsplit_once('/')?;
-    is_t3(t3).then(|| (repo.to_string(), t3.to_string()))
+    Edition::of(t3).map(|_| (repo.to_string(), t3.to_string()))
 }
 
 /// Chatterbox's halves, voices and tokenizer beside the T3 that `model_id` names, and the watermark's weights.
@@ -1025,8 +1028,10 @@ fn chatterbox_paths(
     token_source: &TokenSource,
     silent: bool,
 ) -> Result<SpeechModelPaths> {
-    let (repo, t3) = chatterbox_t3(model_id)
-        .unwrap_or_else(|| (model_id.to_string(), chatterbox::ENGLISH_T3.to_string()));
+    let named = chatterbox_t3(model_id);
+    let repo = named
+        .as_ref()
+        .map_or_else(|| model_id.to_string(), |(repo, _)| repo.clone());
     let revision = revision.unwrap_or_else(|| "main".to_string());
     let api = crate::pipeline::hf::build_api(token_source, !silent)?.repo(Repo::with_revision(
         repo.clone(),
@@ -1035,13 +1040,19 @@ fn chatterbox_paths(
     ));
     let id = std::path::Path::new(&repo);
     let get = |file: &str| crate::pipeline::hf::get_file(&api, id, file, &revision);
-    let config = get(chatterbox::S3GEN)?;
+    let (t3, edition) = match named {
+        Some((_, t3)) => Some(t3),
+        None => t3_of(&crate::pipeline::hf::list_repo_files(
+            &api, id, true, &revision,
+        )?),
+    }
+    .and_then(|t3| Edition::of(&t3).map(|edition| (t3, edition)))
+    .ok_or_else(|| anyhow::anyhow!("`{model_id}` has no T3 of a Chatterbox"))?;
+    let config = get(edition.s3gen())?;
     get(chatterbox::VOICE_ENCODER)?;
-    get(if t3 == chatterbox::ENGLISH_T3 {
-        chatterbox::ENGLISH_TOKENIZER
-    } else {
-        chatterbox::MULTILINGUAL_TOKENIZER
-    })?;
+    for file in edition.tokenizer() {
+        get(file)?;
+    }
     // a checkpoint without it only speaks in the voice of a clip
     if let Err(err) = get(chatterbox::BUILT_IN_VOICE) {
         tracing::info!("This Chatterbox has no voice of its own: {err}");
@@ -1063,6 +1074,20 @@ fn has_outetts_tokens(api: &ApiRepo, id: &std::path::Path, revision: &str) -> bo
         .is_some_and(|tokens| outetts::is_outetts(&tokens))
 }
 
+/// The codec beside a local OuteTTS: the authors' file, or a GGUF of it.
+fn codec_beside(dir: &std::path::Path) -> Option<PathBuf> {
+    let name = std::path::Path::new(outetts::CODEC_FILE).file_name()?;
+    let published = dir.join(name);
+    if published.exists() {
+        return Some(published);
+    }
+    let files = std::fs::read_dir(dir).ok()?.flatten();
+    files
+        .map(|entry| entry.path())
+        .filter(|path| is_wavtokenizer_gguf(path))
+        .min()
+}
+
 /// OuteTTS's files, then its codec's decoder: beside a local checkpoint, or from the authors' repo.
 fn outetts_paths(
     model_id: &str,
@@ -1072,22 +1097,18 @@ fn outetts_paths(
 ) -> Result<SpeechModelPaths> {
     let files = outetts::FILES;
     let mut paths = beside_config(model_id, revision, token_source, silent, &files)?;
-    let codec = std::path::Path::new(outetts::CODEC_FILE);
-    let beside = paths.config.parent().zip(codec.file_name());
-    let beside = beside.map(|(dir, name)| dir.join(name));
-    paths
-        .weights
-        .push(match beside.filter(|path| path.exists()) {
-            Some(path) => path,
-            None => {
-                let revision = "main".to_string();
-                let repo = outetts::CODEC_REPO.to_string();
-                let repo = Repo::with_revision(repo, RepoType::Model, revision.clone());
-                let api = crate::pipeline::hf::build_api(token_source, !silent)?.repo(repo);
-                let id = std::path::Path::new(outetts::CODEC_REPO);
-                crate::pipeline::hf::get_file(&api, id, outetts::CODEC_FILE, &revision)?
-            }
-        });
+    let beside = paths.config.parent().and_then(codec_beside);
+    paths.weights.push(match beside {
+        Some(path) => path,
+        None => {
+            let revision = "main".to_string();
+            let repo = outetts::CODEC_REPO.to_string();
+            let repo = Repo::with_revision(repo, RepoType::Model, revision.clone());
+            let api = crate::pipeline::hf::build_api(token_source, !silent)?.repo(repo);
+            let id = std::path::Path::new(outetts::CODEC_REPO);
+            crate::pipeline::hf::get_file(&api, id, outetts::CODEC_FILE, &revision)?
+        }
+    });
     Ok(paths)
 }
 
@@ -1390,3 +1411,44 @@ impl Pipeline for SpeechPipeline {
 }
 
 impl AnyMoePipelineMixin for SpeechPipeline {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chatterbox_is_told_by_its_files() {
+        let t3 = |files: &[&str]| {
+            let files = files.iter().map(ToString::to_string).collect::<Vec<_>>();
+            t3_of(&files)
+        };
+        let (first, meanflow) = ("s3gen.safetensors", "s3gen_meanflow.safetensors");
+        let english = [
+            "ve.safetensors",
+            first,
+            "t3_mtl23ls_v2.safetensors",
+            "t3_cfg.safetensors",
+        ];
+        assert_eq!(t3(&english).as_deref(), Some("t3_cfg.safetensors"));
+        assert_eq!(
+            t3(&english[..3]).as_deref(),
+            Some("t3_mtl23ls_v2.safetensors")
+        );
+        for name in ["t3_turbo_v1.safetensors", "t3_nano_v1.safetensors"] {
+            let files = [name, first, meanflow, "ve.safetensors"];
+            assert_eq!(t3(&files).as_deref(), Some(name));
+            // neither speaks through the first S3Gen, nor without a voice encoder
+            assert_eq!(t3(&files[..2]), None);
+            assert_eq!(t3(&files[..3]), None);
+        }
+        assert_eq!(
+            t3(&["t3_later_v1.safetensors", first, "ve.safetensors"]),
+            None
+        );
+
+        let named = chatterbox_t3("someone/chatterbox/t3_nano_v1.safetensors");
+        let named = named.expect("a T3's own name");
+        assert_eq!(named.0, "someone/chatterbox");
+        assert_eq!(chatterbox_t3("someone/chatterbox/s3gen.safetensors"), None);
+    }
+}

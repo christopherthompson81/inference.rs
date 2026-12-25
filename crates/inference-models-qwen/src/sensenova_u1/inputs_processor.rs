@@ -1,5 +1,5 @@
-use image::{DynamicImage, Rgb, RgbImage};
-use inference_vision::PilFilter;
+use image::DynamicImage;
+use inference_vision::{PilFilter, over_white};
 
 use crate::media_inputs::{
     image_prompt::{
@@ -38,24 +38,6 @@ impl SenseNovaImagePrompt {
             patch_size: cfg.vision_config.patch_size,
         }
     }
-}
-
-/// `image` over white, as the published loader flattens it.
-fn opaque(image: &DynamicImage) -> DynamicImage {
-    if !image.color().has_alpha() {
-        return image.clone();
-    }
-    let rgba = image.to_rgba8();
-    let flat = RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
-        let [r, g, b, alpha] = rgba.get_pixel(x, y).0;
-        let alpha = u16::from(alpha);
-        let over = |value: u8| {
-            let sum = u16::from(value) * alpha + 255 * (255 - alpha);
-            u8::try_from((sum + 127) / 255).unwrap_or(u8::MAX)
-        };
-        Rgb([r, g, b].map(over))
-    });
-    DynamicImage::ImageRgb8(flat)
 }
 
 impl ImagePrompt for SenseNovaImagePrompt {
@@ -118,7 +100,7 @@ impl ImagePrompt for SenseNovaImagePrompt {
         let (height, width) = fitted_cells(size, self.patch_size * MERGE, (MIN_PIXELS, MAX_PIXELS));
         let grid = (height / self.patch_size, width / self.patch_size);
         Ok(PreparedImage {
-            pixels: rgb_pixels(&opaque(image), (height, width), config, &PIXELS)?,
+            pixels: rgb_pixels(&over_white(image), (height, width), config, &PIXELS)?,
             grid: grid.into(),
             tokens: self
                 .placeholder()

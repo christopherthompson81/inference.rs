@@ -30,6 +30,7 @@ unicode_categories.workspace = true
 vernacula-phonemizer = { git = "https://github.com/christopherthompson81/vernacula-phonemizer", rev = "5b7122d8", default-features = false, features = ["en-GB", "es", "fr", "hi", "it", "pt-BR", "ja", "cmn"] }
 rand_distr.workspace = true
 rand_isaac.workspace = true
+fancy-regex.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

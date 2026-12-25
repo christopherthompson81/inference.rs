@@ -1,9 +1,12 @@
-//! Chatterbox (`ResembleAI/chatterbox`): a Llama that says text as speech tokens in the voice of a clip, a flow that turns
-//! them into mels and a vocoder that speaks those, watermarked as the authors' code does.
+//! Chatterbox (`ResembleAI/chatterbox`): a decoder that says text as speech tokens in the voice of a clip, a flow that
+//! turns them into mels and a vocoder that speaks those, watermarked as the authors' code does. Turbo and Nano say them
+//! with a GPT-2 and flow in two steps; Flash says them a block at a time.
 
 mod campplus;
 mod flow;
+mod loudness;
 mod s3_tokenizer;
+mod spelled;
 mod t3;
 mod text;
 mod vocoder;
@@ -26,12 +29,14 @@ use tokenizers::Tokenizer;
 pub use campplus::CamPlus;
 pub use flow::Flow;
 pub use s3_tokenizer::S3Tokenizer;
+pub use spelled::spelled;
 pub use t3::T3;
 pub use text::{LANGUAGES, ids, language, tidied};
 pub use vocoder::Vocoder;
 pub use voice_encoder::VoiceEncoder;
 pub use watermark::Watermark;
 
+use crate::bpe::{self, BpeFiles};
 use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
 
 pub const SAMPLE_RATE: usize = 24_000;
@@ -41,15 +46,19 @@ pub const ENGLISH_T3: &str = "t3_cfg.safetensors";
 /// What the multilingual T3s' file names start with, and the one the authors' code loads unasked.
 pub const MULTILINGUAL_T3S: &str = "t3_mtl23ls_";
 pub const MULTILINGUAL_T3: &str = "t3_mtl23ls_v2.safetensors";
+pub const TURBO_T3: &str = "t3_turbo_v1.safetensors";
+pub const NANO_T3: &str = "t3_nano_v1.safetensors";
+pub const FLASH_T3: &str = "t3_flash.safetensors";
+/// Flash's has the flow of [`MEANFLOW_S3GEN`].
 pub const S3GEN: &str = "s3gen.safetensors";
+/// The S3Gen whose flow Turbo and Nano take in two steps.
+pub const MEANFLOW_S3GEN: &str = "s3gen_meanflow.safetensors";
 pub const VOICE_ENCODER: &str = "ve.safetensors";
 pub const BUILT_IN_VOICE: &str = "conds.pt";
 pub const ENGLISH_TOKENIZER: &str = "tokenizer.json";
 pub const MULTILINGUAL_TOKENIZER: &str = "grapheme_mtl_merged_expanded_v1.json";
-const ENGLISH_VOCAB: usize = 704;
-const MULTILINGUAL_VOCAB: usize = 2454;
-/// Speech tokens; T3's own come after.
-pub const SPEECH_TOKENS: u32 = 6561;
+// speech tokens; T3's own come after
+const SPEECH_TOKENS: u32 = 6561;
 const MEL: VocoderLogMel = VocoderLogMel {
     sample_rate: RATE_24K,
     n_fft: 1920,
@@ -59,11 +68,79 @@ const MEL: VocoderLogMel = VocoderLogMel {
 };
 // how much of a clip S3Gen continues, and how much of it T3 hears
 const FLOW_SECONDS: usize = 10;
-const PROMPT_SECONDS: usize = 6;
-const PROMPT_TOKENS: usize = 150;
-const LEAST_SECONDS: usize = 1;
 // the voice's own clip spills into the first samples: this many are silenced, and as many faded in
 const FADE: usize = SAMPLE_RATE / 50;
+
+const STEPS: usize = 10;
+const MEANFLOW_STEPS: usize = 2;
+// the token of silence, which Turbo's speech is ended with
+const SILENCE: u32 = 4299;
+const SILENCES: usize = 3;
+
+/// The published models, told by their T3's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edition {
+    English,
+    Multilingual,
+    /// Turbo, and Nano, which only has a smaller T3.
+    Turbo,
+    Flash,
+}
+
+/// How an edition hears a clip.
+struct Hearing {
+    least_seconds: usize,
+    /// How much of it T3 hears, and as how many tokens at most.
+    prompt_seconds: usize,
+    prompt_tokens: usize,
+    /// How loud to make it, in LUFS.
+    loudness: Option<f64>,
+}
+
+impl Edition {
+    pub fn of(t3: &str) -> Option<Self> {
+        match t3 {
+            ENGLISH_T3 => Some(Self::English),
+            TURBO_T3 | NANO_T3 => Some(Self::Turbo),
+            FLASH_T3 => Some(Self::Flash),
+            _ => (t3.starts_with(MULTILINGUAL_T3S) && t3.ends_with(".safetensors"))
+                .then_some(Self::Multilingual),
+        }
+    }
+
+    pub fn s3gen(self) -> &'static str {
+        match self {
+            Self::English | Self::Multilingual | Self::Flash => S3GEN,
+            Self::Turbo => MEANFLOW_S3GEN,
+        }
+    }
+
+    /// The files its text is read with.
+    pub fn tokenizer(self) -> &'static [&'static str] {
+        match self {
+            Self::English | Self::Flash => &[ENGLISH_TOKENIZER],
+            Self::Multilingual => &[MULTILINGUAL_TOKENIZER],
+            Self::Turbo => &bpe::FILES,
+        }
+    }
+
+    fn hearing(self) -> Hearing {
+        match self {
+            Self::English | Self::Multilingual | Self::Flash => Hearing {
+                least_seconds: 1,
+                prompt_seconds: 6,
+                prompt_tokens: 150,
+                loudness: None,
+            },
+            Self::Turbo => Hearing {
+                least_seconds: 5,
+                prompt_seconds: 15,
+                prompt_tokens: 375,
+                loudness: Some(-27.0),
+            },
+        }
+    }
+}
 
 /// Which numbers the model asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,19 +153,22 @@ pub enum Draw {
 
 pub type Noise<'a> = &'a mut dyn FnMut(Draw, &mut [f32]);
 
-/// How speech is drawn; a temperature of 0 takes the likeliest tokens.
+/// How speech is drawn; a temperature of 0 takes the likeliest tokens. What is `None` is the model's own default. Turbo
+/// has no use for `min_p`, `cfg_weight` and `exaggeration`, and Flash for `min_p`, `top_p`, `top_k` and
+/// `repetition_penalty`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChatterboxSampling {
-    pub temperature: f32,
+    pub temperature: Option<f32>,
     pub min_p: f32,
-    pub top_p: f32,
+    pub top_p: Option<f32>,
+    pub top_k: Option<usize>,
     pub repetition_penalty: f32,
     /// How far to lead away from saying nothing; 0 does not.
-    pub cfg_weight: f32,
+    pub cfg_weight: Option<f32>,
     /// How expressive to be, 0.5 being the authors' default.
     pub exaggeration: f32,
     /// The flow's steps.
-    pub steps: usize,
+    pub steps: Option<usize>,
     /// Tokens of 40 ms each.
     pub max_new_tokens: usize,
 }
@@ -96,13 +176,14 @@ pub struct ChatterboxSampling {
 impl Default for ChatterboxSampling {
     fn default() -> Self {
         Self {
-            temperature: 0.8,
+            temperature: None,
             min_p: 0.05,
-            top_p: 1.0,
+            top_p: None,
+            top_k: None,
             repetition_penalty: 1.2,
-            cfg_weight: 0.5,
+            cfg_weight: None,
             exaggeration: 0.5,
-            steps: 10,
+            steps: None,
             max_new_tokens: 1000,
         }
     }
@@ -138,7 +219,7 @@ pub struct Chatterbox {
     vocoder: Vocoder,
     watermark: Watermark,
     tokenizer: Tokenizer,
-    multilingual: bool,
+    edition: Edition,
     built_in: Option<Voice>,
     device: Device,
 }
@@ -170,6 +251,10 @@ impl Voice {
 impl Chatterbox {
     pub fn load(files: &ChatterboxFiles, dtype: DType, device: &Device) -> anyhow::Result<Self> {
         let dir = &files.dir;
+        let name = files.t3.file_name().and_then(|name| name.to_str());
+        let edition = name.and_then(Edition::of).ok_or_else(|| {
+            anyhow::anyhow!("`{}` is no Chatterbox T3's name", files.t3.display())
+        })?;
         // SAFETY: the weights are read-only for the model's life; a file changed underneath it is undefined
         let (t3, s3gen, sharded, voice_encoder) = unsafe {
             let sharded = |path: PathBuf, dtype| {
@@ -180,26 +265,23 @@ impl Chatterbox {
             };
             (
                 sharded(files.t3.clone(), dtype)?,
-                mapped(S3GEN, device)?,
-                sharded(dir.join(S3GEN), DType::F32)?,
+                mapped(edition.s3gen(), device)?,
+                sharded(dir.join(edition.s3gen()), DType::F32)?,
                 mapped(VOICE_ENCODER, &Device::Cpu)?,
             )
         };
         let t3 = T3::new(&t3, device)?;
-        let multilingual = match t3.text_vocab() {
-            ENGLISH_VOCAB => false,
-            MULTILINGUAL_VOCAB => true,
-            other => anyhow::bail!(
-                "`{}` reads {other} text tokens; the English Chatterbox reads {ENGLISH_VOCAB} and the multilingual \
-                 {MULTILINGUAL_VOCAB}",
-                files.t3.display()
-            ),
+        let tokenizer = match edition.tokenizer() {
+            [json] => Tokenizer::from_file(dir.join(json)).map_err(anyhow::Error::msg)?,
+            _ => BpeFiles::read(dir)?.tokenizer()?,
         };
-        let tokenizer = dir.join(if multilingual {
-            MULTILINGUAL_TOKENIZER
-        } else {
-            ENGLISH_TOKENIZER
-        });
+        let known = tokenizer.get_vocab_size(true);
+        anyhow::ensure!(
+            known <= t3.text_vocab(),
+            "`{}` reads {} text tokens and its tokenizer has {known}",
+            files.t3.display(),
+            t3.text_vocab()
+        );
         let built_in = dir.join(BUILT_IN_VOICE);
         Ok(Self {
             t3,
@@ -209,8 +291,8 @@ impl Chatterbox {
             flow: Flow::new(&s3gen.pp("flow"))?,
             vocoder: Vocoder::new(&s3gen.pp("mel2wav"))?,
             watermark: Watermark::load(&files.watermark, device)?,
-            tokenizer: Tokenizer::from_file(tokenizer).map_err(anyhow::Error::msg)?,
-            multilingual,
+            tokenizer,
+            edition,
             built_in: built_in
                 .exists()
                 .then(|| Voice::load(&built_in, device))
@@ -223,8 +305,16 @@ impl Chatterbox {
         &self.device
     }
 
-    pub fn multilingual(&self) -> bool {
-        self.multilingual
+    pub fn edition(&self) -> Edition {
+        self.edition
+    }
+
+    /// The flow's steps, unless told otherwise.
+    pub fn steps(&self, sampling: &ChatterboxSampling) -> usize {
+        sampling.steps.unwrap_or(match self.edition {
+            Edition::English | Edition::Multilingual => STEPS,
+            Edition::Turbo | Edition::Flash => MEANFLOW_STEPS,
+        })
     }
 
     pub fn t3(&self) -> &T3 {
@@ -260,7 +350,7 @@ impl Chatterbox {
         if let Some(asked) = &options.language {
             let code = language(asked)?;
             anyhow::ensure!(
-                self.multilingual || code == "en",
+                self.edition == Edition::Multilingual || code == "en",
                 "this Chatterbox speaks English, not `{asked}`; load `{MULTILINGUAL_T3}` for other languages"
             );
         }
@@ -273,8 +363,8 @@ impl Chatterbox {
 
     /// The ids `text` is read as.
     pub fn text_ids(&self, text: &str, language: Option<&str>) -> anyhow::Result<Vec<u32>> {
-        let text = tidied(text, self.multilingual);
-        ids(&self.tokenizer, &text, self.multilingual, language)
+        let text = tidied(text, self.edition);
+        ids(&self.tokenizer, &text, self.edition, language)
     }
 
     /// The voice of a clip, or the checkpoint's own.
@@ -290,22 +380,23 @@ impl Chatterbox {
 
     fn clip(&self, reference: &SpeechReference) -> anyhow::Result<Voice> {
         let wide = resample_poly(&reference.pcm, reference.sample_rate, RATE_24K);
-        let heard = resample_poly(&wide, RATE_24K, RATE_16K);
-        self.hear(&wide, &heard)
-    }
-
-    // one clip at 24 kHz and at 16 kHz
-    fn hear(&self, wide: &[f32], heard: &[f32]) -> anyhow::Result<Voice> {
+        let hearing = self.edition.hearing();
         anyhow::ensure!(
-            heard.len() >= LEAST_SECONDS * RATE_16K as usize,
-            "the reference clip is under {LEAST_SECONDS} s long; Chatterbox hears a voice best in 10 s"
+            wide.len() >= hearing.least_seconds * SAMPLE_RATE,
+            "the reference clip is under {} s long; Chatterbox hears a voice best in 10 s",
+            hearing.least_seconds
         );
-        let speaker = self.voice_encoder.embed(heard)?;
+        let wide = match hearing.loudness {
+            Some(target) => loudness::normalized(&wide, RATE_24K, target).into(),
+            None => wide,
+        };
+        let heard = resample_poly(&wide, RATE_24K, RATE_16K);
+        let speaker = self.voice_encoder.embed(&heard)?;
         anyhow::ensure!(
             speaker.sum_all()?.to_scalar::<f32>()?.is_finite(),
             "the reference clip has no speech in it"
         );
-        let prompt = &heard[..heard.len().min(PROMPT_SECONDS * RATE_16K as usize)];
+        let prompt = &heard[..heard.len().min(hearing.prompt_seconds * RATE_16K as usize)];
         let continued = &wide[..wide.len().min(FLOW_SECONDS * SAMPLE_RATE)];
         // the authors' code resamples this half of the model's clip another way
         let narrow = resample_hann(continued, RATE_24K, RATE_16K);
@@ -315,11 +406,21 @@ impl Chatterbox {
         let shape = (mels.len(), MEL.n_mels);
         Ok(Voice {
             speaker: speaker.to_device(&self.device)?,
-            prompt: self.s3_tokenizer.encode(prompt, Some(PROMPT_TOKENS))?,
+            prompt: self
+                .s3_tokenizer
+                .encode(prompt, Some(hearing.prompt_tokens))?,
             tokens,
             mel: Tensor::from_vec(mels.concat(), shape, &self.device)?,
             xvector: self.speaker_encoder.embed(&narrow)?,
         })
+    }
+
+    /// Readies what T3 said for the flow, which knows none of T3's own tokens.
+    pub fn end(&self, tokens: &mut Vec<u32>) {
+        tokens.retain(|&token| token < SPEECH_TOKENS);
+        if self.edition == Edition::Turbo {
+            tokens.extend([SILENCE; SILENCES]);
+        }
     }
 
     /// What the vocoder says of mels, without what the voice's own clip leaves at its start; not yet watermarked.
@@ -331,7 +432,7 @@ impl Chatterbox {
             *x *= f32::midpoint(1.0, -(std::f32::consts::PI * through).cos());
         }
         // the multilingual model's last token, said as it stops, is noise
-        if self.multilingual {
+        if self.edition == Edition::Multilingual {
             let token = flow::FRAMES_PER_TOKEN * vocoder::FRAME;
             samples.truncate(samples.len().saturating_sub(token).max(token));
         }
@@ -346,10 +447,8 @@ impl Chatterbox {
         seed: u64,
     ) -> anyhow::Result<SpeechGenerationOutput> {
         self.validate(options)?;
-        anyhow::ensure!(
-            sampling.steps > 0,
-            "Chatterbox needs at least one flow step"
-        );
+        let steps = self.steps(sampling);
+        anyhow::ensure!(steps > 0, "Chatterbox needs at least one flow step");
         let voice = self.voice(options.reference.as_deref())?;
         let code = options.language.as_deref().map(language).transpose()?;
         let prompt = self
@@ -363,18 +462,16 @@ impl Chatterbox {
                 tokens.len()
             );
         }
-        tokens.retain(|&token| token < SPEECH_TOKENS);
+        self.end(&mut tokens);
         anyhow::ensure!(
-            !tokens.is_empty(),
+            tokens.iter().any(|&token| token != SILENCE),
             "Chatterbox said nothing; try another seed"
         );
         let mut noise = |draw, draws: &mut [f32]| match draw {
             Draw::Normal => draws.fill_with(|| StandardNormal.sample(&mut rng)),
             Draw::Uniform => draws.fill_with(|| rng.random()),
         };
-        let mels = self
-            .flow
-            .mels(&tokens, &voice, sampling.steps, &mut noise)?;
+        let mels = self.flow.mels(&tokens, &voice, steps, &mut noise)?;
         let samples = self.samples(&mels, &mut noise)?;
         Ok(SpeechGenerationOutput {
             pcm: Arc::new(self.watermark.apply(&samples, RATE_24K)?),
