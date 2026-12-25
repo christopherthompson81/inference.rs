@@ -9,6 +9,7 @@ use inference_nn::attention::ATTENTION_CHUNK_SIZE;
 use inference_nn::device_map::AutoDeviceMapParams;
 use inference_nn::loaders::*;
 use inference_nn::matformer::MatformerSliceConfig;
+use inference_nn::media_inputs::preprocessor_config::PreProcessorConfig;
 use inference_nn::model::{EmbeddingModel, MultimodalModel, NormalLoadingMetadata, NormalModel};
 use inference_nn::paged_attention::{
     AttentionImplementation, ModelConfigLike, ModelConfigMetadata,

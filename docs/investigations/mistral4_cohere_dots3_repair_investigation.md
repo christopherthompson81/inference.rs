@@ -385,3 +385,27 @@ Step's processor does not shrink; a thinner strip than 32 pixels could give more
 
 Implication: the pool grows only where one sequence is served and there is memory for it. Not covered: Gemma 4 with a
 raised `max_soft_tokens`.
+
+## Run 24 - 2026-12-25 00:24
+
+Question: does Gemma 4 with a raised image budget fit its sliding pool when serving one sequence, and which other models
+with a sliding pool do not say their longest image?
+
+Command: `gemma4_names_its_longest_image` and `gemma4_sliding_pool_holds_a_raised_image_budget`, on the published E2B
+config; then every image model's loader read for windows by layer, which alone make a sliding pool.
+
+Finding: a fault. E2B (window 512) at 1120 tokens an image kept 34 blocks of 32 for one sequence and needs 53. The loader
+now says the budget, which a strip fills. At the published 280 the pool stays as it was, as it does for 4 sequences.
+The budget is the vision config's `default_output_length` (`num_soft_tokens`); `max_soft_tokens` in a processor config is
+not read at all. 12B, 26B and 31B let an image's tokens see each other, so one of more than their window of 1024 is
+refused whatever the pool holds.
+
+| model with windows by layer | needs it |
+|---|---|
+| Gemma 3 | no: 256 tokens an image or crop, below the 512-token chunk every pool holds |
+| Qwen2-VL, Qwen2.5-VL, MiniCPM-o, InternVL, dots.ocr, LightOnOCR | no: the published configs have `use_sliding_window` false, so no pool |
+| Muse Glimmer, Muse Spark, EXAONE 4.5, Command A, Step 3.7, MiMo V2, dots3-note | say it since Runs 22 and 23 |
+
+DiffusionGemma, Gemma 3n, Mistral 3, Phi and LLaVA name one window for all layers and have no pool of windows.
+
+Implication: not covered: clips. Gemma 4 allows 750 tokens a clip and MERaLiON-2 has windows too; neither is in the size.
