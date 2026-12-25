@@ -374,3 +374,30 @@ without `a_full_device_evicts_the_idle_model`; `--vulkan`.
 **Implication**: more than a tower over our stack, so it stays refused. The refusal now comes from the config, in both
 layouts, before the weights are fetched. The wrapper would be a `MultimodalModel` over `gpt_oss::Model` with a forward from
 embeddings, after the expert layout.
+
+## Run 19 - 2026-12-24 20:04
+
+**Question**: do MiniCPM3-4B and InternLM3-8B answer as published on their real weights?
+
+**Commands**: `scripts/causal_lm_parity.py <checkpoint> --remote-code minicpm_model` and `internlm3_model`, f32 on the CPU, with
+the script's prompt and with `--prompt` on a longer text (part of this repository's documentation), then two greedy chat
+questions. The script now takes `--prompt` and `--steps`, and compares tensors in place of nested lists. The published code
+runs without a cache, so each decoded token is a pass over the whole prompt: 6 steps on the long one were stopped after 12
+minutes, and 2 took 13 with everything else.
+
+**Findings**:
+
+| model | prompt | mean KL | worst KL | top-1 | max logit difference | greedy |
+|---|---|---|---|---|---|---|
+| MiniCPM3-4B | 187 | 9.87e-09 | 3.51e-07 | 1.000 | 0.0001 | 24 the same |
+| MiniCPM3-4B | 2486 | 2.05e-09 | 4.59e-07 | 1.000 | 0.0012 | 2 the same |
+| InternLM3-8B | 205 | -1.07e-08 | 3.93e-07 | 1.000 | 0.0001 | 8 the same |
+| InternLM3-8B | 1929 | 2.17e-09 | 6.37e-07 | 1.000 | 0.0006 | 2 the same |
+- Transformers 5.19's own MiniCPM3 class cannot read the published config: it looks for `factor`, which this `longrope` block
+  does not have. The reference is the repository's code, its CUDA pickle mapped onto the CPU.
+- InternLM3 publishes SentencePiece's model file alone. Our tokens equal its tokenizer's on the long text, on a line of odd
+  spaces, Chinese and an emoji, and on a rendered chat.
+- Both answer the chat questions sensibly (MiniCPM3 in bf16 on CUDA, InternLM3 in bf16 on the CPU). InternLM3's second
+  answer was cut by the 120 token limit, correct as far as it went.
+
+**Implication**: nothing to fix; both stay listed.
