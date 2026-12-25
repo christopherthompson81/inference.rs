@@ -270,8 +270,7 @@ impl RwkvModel {
         let metadata = ctx.recurrent_metadata().cloned().ok_or_else(|| {
             inference_tensor::Error::msg("RWKV needs the hybrid cache's recurrent metadata")
         })?;
-        let fresh =
-            metadata.batch_kind() == RecurrentBatchKind::Prefill && ctx.is_first_prompt_chunk();
+        let fresh = metadata.batch_kind() == RecurrentBatchKind::Prefill && ctx.starts_sequences();
         let mut cache = self.cache.hybrid();
         let mut v_first = None;
         for (layer_idx, block) in self.blocks.iter().enumerate() {

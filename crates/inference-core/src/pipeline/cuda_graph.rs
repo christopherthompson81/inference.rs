@@ -1289,57 +1289,26 @@ where
     graph_input_ids.device().synchronize()?;
     let stream = cuda_device.cuda_stream();
     let _memory_pool_guard = prepare_cuda_graph_memory_pool(&stream)?;
-    let restore_event_tracking = disable_event_tracking_for_capture(&stream);
     let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
-    let _capture = inference_tensor::cuda_backend::capture_scope();
+    let capture = CudaCapture::begin(&stream)?;
 
-    if let Err(err) = stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
-    {
-        restore_event_tracking_after_capture(&stream, restore_event_tracking);
-        return Err(inference_tensor::Error::msg(err.to_string())
-            .context("CUDA graph begin capture failed"));
-    }
-
-    if let Err(err) = prepare_fa3_decode_schedules(&metadata) {
-        end_cuda_capture_discard(&stream);
-        restore_event_tracking_after_capture(&stream, restore_event_tracking);
-        return Err(err.context("FA3 decode preparation capture failed"));
-    }
-
-    let logits = match forward(&graph_input_ids, &metadata, graph_token_window.as_ref()) {
-        Ok(logits) => logits,
-        Err(err) => {
-            end_cuda_capture_discard(&stream);
-            restore_event_tracking_after_capture(&stream, restore_event_tracking);
-            return Err(err.context("CUDA graph captured forward failed"));
-        }
-    };
+    prepare_fa3_decode_schedules(&metadata)
+        .map_err(|err| err.context("FA3 decode preparation capture failed"))?;
+    let logits = forward(&graph_input_ids, &metadata, graph_token_window.as_ref())
+        .map_err(|err| err.context("CUDA graph captured forward failed"))?;
     if logits.shape() != warmup_logits.shape()
         || logits.dtype() != warmup_logits.dtype()
         || logits.device().location() != warmup_logits.device().location()
         || !logits.is_contiguous()
     {
-        end_cuda_capture_discard(&stream);
-        restore_event_tracking_after_capture(&stream, restore_event_tracking);
+        // the logits are freed outside the capture
+        drop(capture);
         return Err(inference_tensor::Error::msg(
             "captured CUDA graph logits do not match the contiguous warmup output",
         ));
     }
 
-    let graph = match CudaGraphHandle::end_capture(&stream) {
-        Ok(Some(graph)) => graph,
-        Ok(None) => {
-            restore_event_tracking_after_capture(&stream, restore_event_tracking);
-            return Err(inference_tensor::Error::msg(
-                "CUDA graph capture returned no graph",
-            ));
-        }
-        Err(err) => {
-            restore_event_tracking_after_capture(&stream, restore_event_tracking);
-            return Err(err);
-        }
-    };
-    restore_event_tracking_after_capture(&stream, restore_event_tracking);
+    let graph = capture.finish()?;
 
     if let Err(err) = graph.upload() {
         inference_nn::cuda::graph_capture::discard_unlaunched_capture_outputs(
@@ -2087,12 +2056,9 @@ mod tests {
         device.synchronize()?;
         drop(warmup);
 
-        let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        let capture = CudaCapture::begin(&stream)?;
         let output = input.as_detached_tensor().affine(2.0, 1.0)?;
-        let graph = CudaGraphHandle::end_capture(&stream)?
-            .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-        restore_event_tracking_after_capture(&stream, restore_event_tracking);
+        let graph = capture.finish()?;
         graph.upload()?;
 
         for (values, expected) in [
@@ -2118,12 +2084,9 @@ mod tests {
         let _memory_pool_guard = prepare_cuda_graph_memory_pool(&stream)?;
         let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
 
-        let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        let capture = CudaCapture::begin(&stream)?;
         let output = input.as_detached_tensor().affine(2.0, 1.0)?;
-        let graph = CudaGraphHandle::end_capture(&stream)?
-            .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-        restore_event_tracking_after_capture(&stream, restore_event_tracking);
+        let graph = capture.finish()?;
         graph.upload()?;
         graph.launch()?;
         stream.synchronize()?;
@@ -2151,12 +2114,9 @@ mod tests {
         let source = input.as_detached_tensor().narrow(2, 1, 2)?;
         assert!(!source.is_contiguous());
 
-        let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        let capture = CudaCapture::begin(&stream)?;
         crate::cuda::graph::copy_tensor(&source, &output.as_detached_tensor())?;
-        let graph = CudaGraphHandle::end_capture(&stream)?
-            .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-        restore_event_tracking_after_capture(&stream, restore_event_tracking);
+        let graph = capture.finish()?;
         graph.upload()?;
 
         graph.launch()?;
@@ -2534,12 +2494,9 @@ mod tests {
 
         let guard = prepare_cuda_graph_memory_pool(&stream)?;
         let input = Var::from_tensor(&Tensor::from_vec(vec![1f32, 2.0], 2, &device)?)?;
-        let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        let capture = CudaCapture::begin(&stream)?;
         let logits = input.as_detached_tensor().affine(2.0, 1.0)?;
-        let graph = CudaGraphHandle::end_capture(&stream)?
-            .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-        restore_event_tracking_after_capture(&stream, restore_event_tracking);
+        let graph = capture.finish()?;
         graph.upload()?;
 
         let mut release_result = Ok(());

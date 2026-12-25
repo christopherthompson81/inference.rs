@@ -37,10 +37,10 @@ const FIRST_TOKEN: u32 = 3;
 // for the same model and dtype; F32 to the CPU's F16 error (Vulkan's F32 multiplies f16 operands on matrix cores)
 const BASELINE_FACTOR: f32 = 2.0;
 
-type Build = fn() -> anyhow::Result<tempfile::TempDir>;
+pub(crate) type Build = fn() -> anyhow::Result<tempfile::TempDir>;
 
 // (name, checkpoint, loads through the multimodal builder)
-fn architectures() -> Vec<(&'static str, Build, bool)> {
+pub(crate) fn architectures() -> Vec<(&'static str, Build, bool)> {
     vec![
         ("llama", llama_support::tiny_llama_checkpoint, false),
         ("gemma3", gemma3_support::tiny_gemma3, true),

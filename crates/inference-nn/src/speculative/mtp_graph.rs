@@ -3,16 +3,14 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use inference_tensor::cuda_backend::cudarc::driver::sys;
 use inference_tensor::{Device, Result, Tensor, TensorId, Var};
 
 use crate::cuda::graph_capture::{
-    CudaGraphComponent, CudaGraphDispatchMode, CudaGraphDispatchReason, CudaGraphEvent,
-    CudaGraphEventGuard, CudaGraphEvictionReason, CudaGraphHandle, CudaGraphHostStaging,
-    cuda_decode_graphs_enabled, disable_event_tracking_for_capture,
-    discard_unlaunched_capture_outputs, end_cuda_capture_discard, prepare_cuda_graph_memory_pool,
-    record_cuda_graph_dispatch, record_cuda_graph_evictions, record_cuda_graph_resident_entries,
-    release_cuda_graph_resources, restore_event_tracking_after_capture,
+    CudaCapture, CudaGraphComponent, CudaGraphDispatchMode, CudaGraphDispatchReason,
+    CudaGraphEvent, CudaGraphEventGuard, CudaGraphEvictionReason, CudaGraphHandle,
+    CudaGraphHostStaging, cuda_decode_graphs_enabled, discard_unlaunched_capture_outputs,
+    prepare_cuda_graph_memory_pool, record_cuda_graph_dispatch, record_cuda_graph_evictions,
+    record_cuda_graph_resident_entries, release_cuda_graph_resources,
     take_cuda_graph_capacity_eviction, trim_cuda_graph_memory,
 };
 use crate::cuda::graph_metadata::{CudaDecodeGraphMetadataBuffers, CudaDecodeGraphMetadataInput};
@@ -171,16 +169,8 @@ impl MtpGraphEntry {
         device.synchronize()?;
         let stream = cuda.cuda_stream();
         let _memory_pool = prepare_cuda_graph_memory_pool(&stream)?;
-        let restore = disable_event_tracking_for_capture(&stream);
         let _htod_cache = cuda.enable_cuda_graph_htod_cache();
-        let _capture = inference_tensor::cuda_backend::capture_scope();
-        if let Err(err) =
-            stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
-        {
-            restore_event_tracking_after_capture(&stream, restore);
-            return Err(inference_tensor::Error::msg(err.to_string())
-                .context("MTP graph begin capture failed"));
-        }
+        let capture = CudaCapture::begin(&stream)?;
         let captured_positions = positions.as_ref().map(Var::as_detached_tensor);
         let output = forward(MtpForwardInputs {
             tokens: &tokens.as_detached_tensor(),
@@ -188,23 +178,12 @@ impl MtpGraphEntry {
             target_hidden: &hidden.as_detached_tensor(),
             metadata: &graph_metadata,
             starts: run.starts,
-        });
-        let output = match output {
-            Ok(output) => output,
-            Err(err) => {
-                end_cuda_capture_discard(&stream);
-                restore_event_tracking_after_capture(&stream, restore);
-                return Err(inference_tensor::Error::msg(format!(
-                    "MTP graph forward capture failed: {err}"
-                )));
-            }
-        };
+        })
+        .map_err(|err| {
+            inference_tensor::Error::msg(format!("MTP graph forward capture failed: {err}"))
+        })?;
         metadata.finish_capture(&graph_metadata);
-        let graph = CudaGraphHandle::end_capture(&stream);
-        restore_event_tracking_after_capture(&stream, restore);
-        let Some(graph) = graph? else {
-            inference_tensor::bail!("MTP graph capture returned no graph");
-        };
+        let graph = capture.finish()?;
         if let Err(err) = graph.upload() {
             discard_unlaunched_capture_outputs((output, graph), &stream);
             return Err(err);

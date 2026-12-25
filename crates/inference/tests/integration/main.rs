@@ -2,6 +2,7 @@
 // Each fixture includes the recording helpers itself, so server-core and ffi can include one fixture alone.
 #![allow(clippy::duplicate_mod)]
 
+mod anymoe_tiny;
 mod audio_clips;
 mod audio_flamingo3_tiny;
 mod bert_embedding_tiny;
@@ -45,6 +46,7 @@ mod image_sizes_tiny;
 mod inkling2_dflash2;
 mod inkling2_tiny;
 mod jina_v5_tiny;
+mod kept_prefix_tiny;
 mod kimi_k3_tiny;
 mod kimi_k3_vl_tiny;
 mod kimi_linear_tiny;

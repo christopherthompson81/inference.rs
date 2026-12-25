@@ -1920,7 +1920,7 @@ impl Model {
             .cloned()
             .ok_or_else(|| inference_tensor::Error::msg("Inkling 2 needs recurrent metadata"))?;
         let fresh_state =
-            recurrent.batch_kind() == RecurrentBatchKind::Prefill && ctx.is_first_prompt_chunk();
+            recurrent.batch_kind() == RecurrentBatchKind::Prefill && ctx.starts_sequences();
         let paged = match &self.paged_writer {
             Some(writer) => self
                 .paged_positions(ctx, b, t)?

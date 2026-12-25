@@ -571,6 +571,11 @@ impl<'a> ModelForwardContext<'a> {
         self.cache.is_first_prompt_chunk()
     }
 
+    /// Whether these prompt tokens are their sequences' first, with no earlier chunk or kept prefix before them.
+    pub fn starts_sequences(&self) -> bool {
+        self.is_first_prompt_chunk() && self.seqlen_offsets().iter().all(|&offset| offset == 0)
+    }
+
     pub fn is_final_prompt_chunk(&self) -> bool {
         self.cache.is_final_prompt_chunk()
     }

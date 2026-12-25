@@ -133,3 +133,88 @@ Inkling 2 is right with paged attention and wrong without: -3.150 against -3.055
 
 Implies: two separate faults. A prompt behind a kept prefix gives NaN on the CPU without paged attention for some models
 (cause not looked for), and Inkling 2 restores a non-paged prefix wrongly on both devices.
+
+## Run 12 - 2026-12-25 08:26
+
+Command: the kept-prefix sweep of Run 10 on the CPU, each chat with replies of one token as well as three.
+
+Question: which models answer otherwise behind a kept prefix once the prompt itself is kept to its end?
+
+Finding: EXAONE 4.5, Muse Spark and dots3-note fail without paged attention, and Inkling 2 answers with token 84 (-3.363)
+instead of 59 (-3.232), with paged attention asked for or not: on the CPU it runs without either way.
+
+Implies: the faults of Run 10 reproduce in the sweep. A greedy token hides small differences, so the sweep needs scores.
+
+## Run 13 - 2026-12-25 08:29
+
+Command: the sweep with token prompts added (75 tokens, one more, 20 more, the same again, another end), comparing the
+eight best log probabilities; attention masks cut to the newest keys in `Sdpa::run_attention`; Inkling 2's convolution
+states zeroed only when a sequence starts at token 0.
+
+Question: is the NaN a causal mask wider than a window's cache, and Inkling 2's fault its restored states being zeroed?
+
+Finding: Inkling 2 agrees with the uncached prefill. The NaN stays, and shows in seven models: a dead end as far as it
+goes. The cut mask is a view of the wide one, and the CPU kernel finds a row by the mask's dims, not its strides, so it
+read other rows, some of them all -inf. New: Qwen2-VL and Qwen2.5-VL score wrongly, paged or not.
+
+Implies: the CPU kernel has to read a contiguous mask.
+
+## Run 14 - 2026-12-25 08:35
+
+Command: Run 13's sweep with the CPU kernel's mask made contiguous.
+
+Finding: every model agrees but Qwen2-VL and Qwen2.5-VL (0.1 to 1 off in log probability). Their `forward` computes the
+rope index over the tokens it is given, from 0, whenever there are several: a text tail behind a kept prefix takes the
+positions of the prompt's start. On the paged path too.
+
+Implies: another cause, left open. The sweep passes over the token prompts of these two.
+
+## Run 15 - 2026-12-25 08:39
+
+Command: the token prompts through some 70 text checkpoints (the built ones and `published_tiny`), CPU, paged and not.
+
+Finding: Gemma 4 agrees, over its sliding pool too, so its NaN had the same cause. Three others stand out:
+
+- Beam and Maple differ by up to 0.0025 one token past the prefix. With `INFERENCE_RS_CPU_KV_F32=1` they agree, so it is
+  the f16 of the keys and values kept on the CPU. The tolerance is 0.01.
+- Qwen4's tiny Flash-Next without paged attention refuses the request: `token window 75..76 is outside a 1-token sequence`.
+  The window is cut from the sequence's tokens, which after such a hit are the tail alone. Left open.
+- DeepSeek V3.2's checkpoint has a context of 64 tokens, too few for these prompts, and is not covered.
+
+RWKV and Llama 4 keep no such prefix.
+
+## Run 16 - 2026-12-25 08:44
+
+Command: the sweeps, `engine_recovery_tiny` with the CPU's prefix cache back on for Gemma 4, and a new test of an AnyMoE
+model over tiny Llamas that trains its gate, saves it and loads it.
+
+Finding: 14 of 14 pass. The AnyMoE model loads, trains and answers now that its pipeline lends the target's cache.
+
+Command: the same with three changes undone at once (the contiguous mask, the start-of-sequence check, the AnyMoE cache).
+
+Finding: every test that covers them fails. The mask reaches 24 of the models here without paged attention, Gemma 4 with
+it, and the start check Inkling 2. AnyMoE panics with `entered unreachable code` at load: no AnyMoE model could be served.
+
+## Run 17 - 2026-12-25 09:05
+
+Command: `kept_prefix_tiny`, `anymoe_tiny`, `engine_recovery_tiny` and the graph tests of inference-nn, inference-core and
+inference-drafters on CUDA, with one guard owning a capture (its event tracking, process lock and the discard).
+
+Finding: 66 of 67 pass, with them a panic inside a capture and an ordinary operation after it. The score sweep fails:
+
+- gpt-oss is 0.02 off and the FP8 checkpoints up to 0.11, Ling 3's before any prefix is kept: the rounding of kernels that
+  read 16-bit operands. The tolerance on CUDA is 0.03, and 0.15 for FP8 as in `published_tiny`.
+- MiMo V2 Flash without paged attention fails a 20-token tail: `got buffer of size 40960 which is compatible with shape
+  [1, 20, 16, 192]`. `try_fattn` gives a packed output the queries' shape, and its values are 128 wide. Left open.
+- Inkling 2 agrees with the uncached prefill, paged and not.
+
+## Run 18 - 2026-12-25 09:22
+
+Command: the final state on the CPU (98 tests of the models concerned, 553 of inference-nn) and on CUDA (262); then the
+capture test with the discard skipped while panicking.
+
+Finding: all pass; the broken guard fails its test, the stream still capturing.
+
+Open: the rope positions of Qwen2-VL and Qwen2.5-VL behind a kept prefix (every backend, paged too), Flash-Next's token
+window and MiMo V2 Flash's values without paged attention. The sweeps name and pass over them. A Vulkan capture has the
+same gap on a panic as the CUDA one had.

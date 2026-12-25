@@ -21,10 +21,7 @@ use inference_quant::{
 };
 use inference_tensor::{D, DType, Device, IndexOp, Module, Result, Tensor};
 #[cfg(all(feature = "cuda", target_family = "unix"))]
-use inference_tensor::{
-    Var,
-    cuda_backend::cudarc::driver::{CudaStream, sys},
-};
+use inference_tensor::{Var, cuda_backend::cudarc::driver::CudaStream};
 
 mod gguf;
 use inference_nn::kv_cache::PagedAuxiliaryPrefixState;
@@ -2643,92 +2640,33 @@ impl DFlashCudaGraphState {
         let stream = cuda_device.cuda_stream();
         let _memory_pool_guard =
             inference_nn::cuda::graph_capture::prepare_cuda_graph_memory_pool(&stream)?;
-        let restore_event_tracking =
-            inference_nn::cuda::graph_capture::disable_event_tracking_for_capture(&stream);
         let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
-        let _capture = inference_tensor::cuda_backend::capture_scope();
-        if let Err(err) =
-            stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
-        {
-            inference_nn::cuda::graph_capture::restore_event_tracking_after_capture(
-                &stream,
-                restore_event_tracking,
-            );
-            return Err(inference_tensor::Error::msg(err.to_string())
-                .context("DFlash CUDA graph begin capture failed"));
-        }
+        let capture = inference_nn::cuda::graph_capture::CudaCapture::begin(&stream)?;
 
-        let capture_result =
-            model.cuda_graph_output(key, &buffers, attention_batch, token_embedding, lm_head);
-        match capture_result {
-            Ok(output) => {
-                let copy_result = (|| {
-                    inference_nn::cuda::graph::copy_tensor(
-                        &output.tokens,
-                        &buffers.output_tokens.as_detached_tensor(),
-                    )?;
-                    match (
-                        output.candidate_ids,
-                        output.candidate_probs,
-                        &buffers.output_candidate_ids,
-                        &buffers.output_candidate_probs,
-                    ) {
-                        (Some(ids), Some(probs), Some(dst_ids), Some(dst_probs)) => {
-                            inference_nn::cuda::graph::copy_tensor(
-                                &ids,
-                                &dst_ids.as_detached_tensor(),
-                            )?;
-                            inference_nn::cuda::graph::copy_tensor(
-                                &probs,
-                                &dst_probs.as_detached_tensor(),
-                            )
-                        }
-                        (None, None, None, None) => Ok(()),
-                        _ => inference_tensor::bail!("DFlash graph selector output shape changed"),
-                    }
-                })();
-                if let Err(err) = copy_result {
-                    inference_nn::cuda::graph_capture::end_cuda_capture_discard(&stream);
-                    inference_nn::cuda::graph_capture::restore_event_tracking_after_capture(
-                        &stream,
-                        restore_event_tracking,
-                    );
-                    return Err(err.context("DFlash CUDA graph output copy capture failed"));
+        let output = model
+            .cuda_graph_output(key, &buffers, attention_batch, token_embedding, lm_head)
+            .map_err(|err| err.context("DFlash CUDA graph forward capture failed"))?;
+        let copy_result = (|| {
+            inference_nn::cuda::graph::copy_tensor(
+                &output.tokens,
+                &buffers.output_tokens.as_detached_tensor(),
+            )?;
+            match (
+                output.candidate_ids,
+                output.candidate_probs,
+                &buffers.output_candidate_ids,
+                &buffers.output_candidate_probs,
+            ) {
+                (Some(ids), Some(probs), Some(dst_ids), Some(dst_probs)) => {
+                    inference_nn::cuda::graph::copy_tensor(&ids, &dst_ids.as_detached_tensor())?;
+                    inference_nn::cuda::graph::copy_tensor(&probs, &dst_probs.as_detached_tensor())
                 }
+                (None, None, None, None) => Ok(()),
+                _ => inference_tensor::bail!("DFlash graph selector output shape changed"),
             }
-            Err(err) => {
-                inference_nn::cuda::graph_capture::end_cuda_capture_discard(&stream);
-                inference_nn::cuda::graph_capture::restore_event_tracking_after_capture(
-                    &stream,
-                    restore_event_tracking,
-                );
-                return Err(err.context("DFlash CUDA graph forward capture failed"));
-            }
-        }
-
-        let graph = match inference_nn::cuda::graph_capture::CudaGraphHandle::end_capture(&stream) {
-            Ok(Some(graph)) => graph,
-            Ok(None) => {
-                inference_nn::cuda::graph_capture::restore_event_tracking_after_capture(
-                    &stream,
-                    restore_event_tracking,
-                );
-                return Err(inference_tensor::Error::msg(
-                    "DFlash CUDA graph capture returned no graph",
-                ));
-            }
-            Err(err) => {
-                inference_nn::cuda::graph_capture::restore_event_tracking_after_capture(
-                    &stream,
-                    restore_event_tracking,
-                );
-                return Err(err);
-            }
-        };
-        inference_nn::cuda::graph_capture::restore_event_tracking_after_capture(
-            &stream,
-            restore_event_tracking,
-        );
+        })();
+        copy_result.map_err(|err| err.context("DFlash CUDA graph output copy capture failed"))?;
+        let graph = capture.finish()?;
         graph.upload()?;
         let staging = inference_nn::cuda::graph_capture::CudaGraphHostStaging::new(stream)?;
         let entry = DFlashCudaGraphEntry {
@@ -6538,11 +6476,10 @@ mod tests {
     #[test]
     fn graph_release_waits_for_detached_output_copies() -> anyhow::Result<()> {
         skip_without_cuda!();
-        use inference_tensor::{Var, cuda_backend::cudarc::driver::sys};
+        use inference_tensor::Var;
 
         use inference_nn::cuda::graph_capture::{
-            CudaGraphHandle, CudaGraphHostStaging, disable_event_tracking_for_capture,
-            prepare_cuda_graph_memory_pool, restore_event_tracking_after_capture,
+            CudaCapture, CudaGraphHostStaging, prepare_cuda_graph_memory_pool,
         };
 
         let device = Device::new_cuda(0)?;
@@ -6556,13 +6493,10 @@ mod tests {
         let output = Var::zeros((2, 3), inference_tensor::DType::F32, &device)?;
         device.synchronize()?;
 
-        let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        let capture = CudaCapture::begin(&stream)?;
         let captured = input.as_detached_tensor().affine(2.0, 1.0)?;
         inference_nn::cuda::graph::copy_tensor(&captured, &output.as_detached_tensor())?;
-        let graph = CudaGraphHandle::end_capture(&stream)?
-            .ok_or_else(|| anyhow::anyhow!("DFlash graph capture returned no graph"))?;
-        restore_event_tracking_after_capture(&stream, restore_event_tracking);
+        let graph = capture.finish()?;
         graph.upload()?;
 
         let mut staging = CudaGraphHostStaging::new(stream)?;
@@ -6975,10 +6909,7 @@ mod tests {
         skip_without_cuda!();
         use inference_tensor::{Var, cuda_backend::cudarc::driver::sys};
 
-        use inference_nn::cuda::graph_capture::{
-            CudaGraphHandle, disable_event_tracking_for_capture, prepare_cuda_graph_memory_pool,
-            restore_event_tracking_after_capture,
-        };
+        use inference_nn::cuda::graph_capture::{CudaCapture, prepare_cuda_graph_memory_pool};
 
         const BATCH: usize = 16;
         const BLOCK: usize = 8;
@@ -7019,17 +6950,14 @@ mod tests {
         device.synchronize()?;
         drop(warmup);
 
-        let restore_event_tracking = disable_event_tracking_for_capture(&stream);
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        let capture = CudaCapture::begin(&stream)?;
         let (cos, sin) = dflash_rope_from_positions(
             &positions.as_detached_tensor(),
             &inv_freq,
             inference_tensor::DType::BF16,
             1.0,
         )?;
-        let graph = CudaGraphHandle::end_capture(&stream)?
-            .ok_or_else(|| anyhow::anyhow!("CUDA graph capture returned no graph"))?;
-        restore_event_tracking_after_capture(&stream, restore_event_tracking);
+        let graph = capture.finish()?;
         graph.upload()?;
 
         for replayed in [

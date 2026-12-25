@@ -53,6 +53,8 @@ pub struct AnyMoeLoader {
 
 pub struct AnyMoePipeline {
     target: Arc<tokio::sync::Mutex<dyn Pipeline>>,
+    // the target's, which its lock cannot lend
+    cache: EitherCache,
     config: AnyMoeConfig,
 }
 
@@ -135,7 +137,12 @@ impl AnyMoePipeline {
         layers: Vec<usize>,
         silent: bool,
     ) -> anyhow::Result<Self> {
-        let this = Self { target, config };
+        let cache = get_mut_arcmutex!(target).cache().clone();
+        let this = Self {
+            target,
+            cache,
+            config,
+        };
         info!("Loaded pretraining dataset of {} samples.", inputs.len());
         match this.amoe_pre_train(
             inputs,
@@ -159,7 +166,7 @@ impl AnyMoePipeline {
 
 impl CacheManagerMixin for AnyMoePipeline {
     fn cache(&self) -> &EitherCache {
-        unreachable!()
+        &self.cache
     }
     fn clone_in_cache(&self, seqs: &mut [&mut Sequence]) -> inference_tensor::Result<()> {
         get_mut_arcmutex!(self.target).clone_in_cache(seqs)

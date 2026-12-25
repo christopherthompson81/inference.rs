@@ -747,43 +747,13 @@ impl Attention {
                     attention_mask
                 };
 
-                // Adjust mask dimensions to match actual KV cache length.
-                // This is needed when:
-                //   - shared KV cache (donor may have different seq len)
-                //   - sliding/rotating KV cache (cache trimmed to window size
-                //     but mask was created for the full sequence length)
-                let adjust_mask = |m: Option<&Tensor>| -> Result<Option<Tensor>> {
-                    if let Some(mask) = m {
-                        let kv_seq_len = k.dims()[2];
-                        let mask_dims = mask.dims();
-                        match mask.rank() {
-                            2 if mask_dims[1] > kv_seq_len => Ok(Some(mask.narrow(
-                                1,
-                                mask_dims[1] - kv_seq_len,
-                                kv_seq_len,
-                            )?)),
-                            3 if mask_dims[2] > kv_seq_len => Ok(Some(mask.narrow(
-                                2,
-                                mask_dims[2] - kv_seq_len,
-                                kv_seq_len,
-                            )?)),
-                            4 if mask_dims[3] > kv_seq_len => Ok(Some(mask.narrow(
-                                3,
-                                mask_dims[3] - kv_seq_len,
-                                kv_seq_len,
-                            )?)),
-                            _ => Ok(Some(mask.clone())),
-                        }
-                    } else {
-                        Ok(None)
-                    }
-                };
-                let mask = match adjust_mask(mask.as_option_tensor())? {
-                    Some(t) => AttentionMask::Custom(t),
-                    None => AttentionMask::None,
+                let mask = if mask.is_custom() {
+                    mask
+                } else {
+                    &AttentionMask::None
                 };
 
-                Sdpa.run_attention(&q, &k, &v, &mask, flash_params, &self.sdpa_params)?
+                Sdpa.run_attention(&q, &k, &v, mask, flash_params, &self.sdpa_params)?
             }
         };
 

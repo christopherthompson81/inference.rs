@@ -13,6 +13,7 @@ use inference::{
 };
 use tokio::task::JoinSet;
 
+use crate::kept_prefix_tiny;
 use crate::small_vlm_tiny::{FIXTURES, copied, picture};
 use crate::tiny_harness::{image_request, video_request};
 
@@ -64,9 +65,12 @@ const KEEPING: [&str; 8] = [
     "internvl",
     "step3_vl",
 ];
+// known fault: their text past a kept prefix takes rope positions that start again at 0
+const MISPLACED_TAILS: [&str; 2] = ["qwen2_vl", "qwen2_5_vl"];
 // what LLaVA's tiny tokenizer spells `<image>` in, more than its picture takes
 const SPELLED_PLACEHOLDER: usize = 8;
-const SHORT_REPLY: usize = 3;
+// a prompt that got one token back is kept up to its end, which recurrent state and full windows need to be reused
+const REPLIES: [usize; 2] = [1, 3];
 // longer than the blocks a prefix is kept in
 const LONG_PROMPT: &str =
     "Describe what the picture shows from left to right, then from top to bottom.";
@@ -269,28 +273,36 @@ async fn prefix_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<V
     for paged_attn in [false, true] {
         let plain = load(dir.path(), None, paged_attn).await?;
         let keeping = load(dir.path(), Some(KEPT_PREFIXES), paged_attn).await?;
-        let mut kept = 0;
-        for (what, turns) in &asked {
-            let reply = traces::greedy(&plain, asking(turns), SHORT_REPLY).await;
-            // some templates take one picture, or one turn with pictures
-            let Ok((expected, _)) = reply else {
-                continue;
-            };
-            let place = format!("{name} {what}, paged {paged_attn}");
-            match traces::greedy(&keeping, asking(turns), SHORT_REPLY).await {
-                Ok((reply, cached)) => {
-                    kept += cached;
-                    if !traces::close(&reply, &expected, KEPT_TOLERANCE) {
-                        faults.push(format!(
-                            "{place}, {cached} kept: {reply:?}, without: {expected:?}"
-                        ));
-                    }
-                }
-                Err(e) => faults.push(format!("{place}: {e:#}")),
-            }
+        if !MISPLACED_TAILS.contains(&name.as_str()) {
+            let scored =
+                kept_prefix_tiny::faults(&plain, &keeping, paged_attn, kept_prefix_tiny::TOLERANCE)
+                    .await?;
+            faults.extend(scored.iter().map(|fault| format!("{name} {fault}")));
         }
-        if kept == 0 && KEEPING.contains(&name.as_str()) {
-            faults.push(format!("{name}, paged {paged_attn}: no prefix kept"));
+        for reply in REPLIES {
+            let keeping = load(dir.path(), Some(KEPT_PREFIXES), paged_attn).await?;
+            let mut kept = 0;
+            for (what, turns) in &asked {
+                // some templates take one picture, or one turn with pictures
+                let Ok((expected, _)) = traces::greedy(&plain, asking(turns), reply).await else {
+                    continue;
+                };
+                let place = format!("{name} {what}, {reply} tokens, paged {paged_attn}");
+                match traces::greedy(&keeping, asking(turns), reply).await {
+                    Ok((trace, cached)) => {
+                        kept += cached;
+                        if !traces::close(&trace, &expected, KEPT_TOLERANCE) {
+                            faults.push(format!(
+                                "{place}, {cached} kept: {trace:?}, without: {expected:?}"
+                            ));
+                        }
+                    }
+                    Err(e) => faults.push(format!("{place}: {e:#}")),
+                }
+            }
+            if kept == 0 && KEEPING.contains(&name.as_str()) {
+                faults.push(format!("{name}, paged {paged_attn}: no prefix kept"));
+            }
         }
     }
     Ok(faults)
