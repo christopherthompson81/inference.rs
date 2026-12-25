@@ -27,6 +27,7 @@ const IQ4_XS: u32 = 23;
 const MXFP4: u32 = 39;
 const Q1_0: u32 = 41;
 const Q2_0: u32 = 42;
+const IQ2_BN: u32 = 135;
 const IQ2_K: u32 = 137;
 const IQ3_K: u32 = 138;
 const IQ4_K: u32 = 139;
@@ -35,7 +36,7 @@ const PQ2_0: u32 = 142;
 const PTQ1_0: u32 = 143;
 const IQ4_KS: u32 = 144;
 const IQ5_KS: u32 = 152;
-// IQ4_KS / IQ5_KS rows lead with an f32 scale; a repacked group leads with its rows' scales
+// IQ2_BN / IQ4_KS / IQ5_KS rows lead with an f32 scale; a repacked group leads with its rows' scales
 const ROW_SCALE_BYTES: usize = 4;
 
 /// A repacked ggml type: its id, the base type it interleaves, and the rows per interleaved group.
@@ -54,7 +55,7 @@ const fn r8(id: u32, base: u32) -> Repacked {
     Repacked { id, base, rows: 8 }
 }
 
-const REPACKED: [Repacked; 26] = [
+const REPACKED: [Repacked; 27] = [
     r8(159, Q1_0),
     r8(160, PQ2_0),
     r8(161, PTQ1_0),
@@ -73,6 +74,7 @@ const REPACKED: [Repacked; 26] = [
     r4(221, IQ3_S),
     r4(222, IQ2_S),
     r8(223, IQ4_XS),
+    r4(335, IQ2_BN),
     r4(337, IQ2_K),
     r4(338, IQ3_K),
     r4(339, IQ4_K),
@@ -124,6 +126,7 @@ fn layout(base: u32) -> Layout {
             Q2_0 => (QK2_0, Q2_0_BYTES, 0, q2_0),
             PQ2_0 => (q1_q2::QK_PQ2_0, q1_q2::PQ2_0_BLOCK_BYTES, 0, q2_0),
             PTQ1_0 => (tq::QK_PTQ1_0, tq::PTQ1_0_BLOCK_BYTES, 0, ptq1_0),
+            IQ2_BN => (QK2_0, QK2_0 / 4, ROW_SCALE_BYTES, iq2_bn),
             IQ2_K => (QK_K, IQ2_K_BYTES, 0, iq2_k),
             IQ3_K => (QK_K, IQ3_K_BYTES, 0, iq3_k),
             IQ4_K => (QK_K, IQ4_K_BYTES, 0, iq4_k),
@@ -196,6 +199,16 @@ fn q4_0(src: &[u8], k: usize, dst: &mut [u8]) {
         for i in 0..4 {
             dst[HALF + 4 * l + i] = src[Q4_0_R8_QS + 32 * l + 4 * k + i];
         }
+    }
+}
+
+// byte 4k + i + 16l of a group holds bits 2l of row k's bytes i, i + 4, i + 8 and i + 12
+fn iq2_bn(src: &[u8], k: usize, dst: &mut [u8]) {
+    for (at, byte) in dst.iter_mut().enumerate() {
+        let (part, i) = (at / 4, at % 4);
+        *byte = (0..4).fold(0, |b, l| {
+            b | ((src[16 * l + 4 * k + i] >> (2 * part)) & 3) << (2 * l)
+        });
     }
 }
 

@@ -116,3 +116,32 @@ over the same unpacking, and inference-tensor's, which compare two kernels; infe
 power.
 
 **Implies:** the two types are done. YaRN for Qwen3 is a separate fault.
+
+## Run 6 - 2026-12-25 16:12
+
+**Question:** can the BitNet types run on the ternary kernels that exist, and do the published files give the reference's logits?
+
+**Commands:** `make_bitnet_goldens.py` (ik_llama.cpp's encoders and decoders), the archive and repack tests; then
+`inference quantize kld --resident` on microsoft/bitnet-b1.58-2B-4T-gguf (I2_S) and ik_llama.cpp-made IQ2_BN and IQ2_BN_R4 files of
+the same model, against ik_llama.cpp's CPU logits of the IQ2_BN file (8 chunks of 512).
+
+**Finding:** all three types hold codes for -1, 0 and 1, so Q2_0 takes them while they load: 2.25 bits a value instead of 2 (TQ2_0
+would be 2.06, but needs rows of 256). Their scale is an f32 for the whole tensor (I2_S) or a row (IQ2_BN), and Q2_0 has an
+f16: none of the published scales survives that rounding. The blocks take the rounded scale and the layer multiplies its
+output by what is left of it (about 1), so nothing is lost. In the published IQ2_BN files every row of a tensor has the same
+scale, but for rows of zeros; were they to differ, they would stay rounded (at most 1 part in 2048).
+
+| file | CUDA | Vulkan | CPU |
+|---|---|---|---|
+| IQ2_BN | 0.00061 | 0.00021 | |
+| IQ2_BN_R4 | 0.00061 | | |
+| I2_S | 0.00271 | 0.00229 | 0.00215 |
+
+Same top token 98.0% (CUDA) and 99.0% (Vulkan) on IQ2_BN. The I2_S file's 210 ternary tensors equal the IQ2_BN file's exactly (a script over both
+files); it differs in its embedding, F16 against IQ4_NL, and in a head tied to that instead of a Q6_K one, which is the
+rest of its KLD. The October ik_llama.cpp crashes on the I2_S file, so it has no base of its own.
+
+Two things besides the types kept the files from loading: their architectures, `bitnet-b1.58` and `bitnet-25`, and the
+missing `tokenizer.ggml.pre`. The tokenizer is Llama 3's, which these two architectures now default to.
+
+**Implies:** no new kernels. IQ1_BN, which no published file uses, came with it: the same conversion with base-3 digits.

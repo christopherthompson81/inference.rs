@@ -214,7 +214,7 @@ inference.rs accepts GGUF files using the following storage types. A file can mi
 | FP4 | `NVFP4` (64-value blocks of E2M1 with a UE4M3 scale per 16, and the tensor-wide F32 `.scale` llama.cpp pairs with it), `MXFP4` (32-value blocks of E2M1 with an E8M0 scale; any architecture's tensors, as llama.cpp's `MXFP4_MOE` files store experts) |
 | FP8 | `F8_E4M3` (one E4M3 byte per weight, times the F32 `.scale` stored beside each weight: one per tensor, per output row, per expert, or per output row of each expert) |
 | Symmetric low-bit | `Q1_0` (128 signs under one F16 scale, as 1-bit Bonsai files), `Q2_0` (64 values of -1 to 2 times one F16 scale) |
-| Ternary | `TQ1_0`, `TQ2_0` (256 values of -1, 0 or 1 under one F16 scale, as BitNet b1.58 and Maple files), `PTQ1_0`, `PQ2_0` (the same packings with a scale for every 128 values, as Prism's Ternary-Bonsai files; `PQ2_0` is read as `Q2_0`) |
+| Ternary | `TQ1_0`, `TQ2_0` (256 values of -1, 0 or 1 under one F16 scale, as BitNet b1.58 and Maple files), `PTQ1_0`, `PQ2_0` (the same packings with a scale for every 128 values, as Prism's Ternary-Bonsai files; `PQ2_0` is read as `Q2_0`), and the BitNet b1.58 types `I2_S` (Microsoft's `bitnet.cpp`), `IQ1_BN` and `IQ2_BN` (ik_llama.cpp), read as `Q2_0` too, their F32 scale kept |
 | GPT-OSS | The GPT-OSS MXFP4 representation |
 
 The IQ, trellis and IQK types run on CUDA, Vulkan and Metal; on the CPU they are dequantized for each matmul. On CUDA, MoE
@@ -230,7 +230,7 @@ and `PTQ1_0`; Metal has no kernel for these five yet. The Ternary-Bonsai 2 and 2
 (`prism.hadamard.*` metadata), which is not supported yet: they are refused. Tensor parallelism cannot split the rows of the trellis and `_KS` / `_KSS` / `_KL` types, since each of their rows keeps one
 scale. llama-quantize's IQ mixes (`IQ2_M`, `IQ3_XS`, `IQ3_M`) and ik_llama.cpp's default mixes use only the types above.
 ik_llama.cpp's CPU-repacked `_R4` / `_R8` layouts of the types above are unpacked while loading, except `IQ1_S_R4` and
-`IQ1_M_R4`. Its bitnet types and `_R16` layouts are not supported. Other storage types not listed above
+`IQ1_M_R4`. Its `_R16` layouts are not supported. Other storage types not listed above
 are also unsupported. Big-endian GGUF files are not supported.
 
 ## Feature compatibility

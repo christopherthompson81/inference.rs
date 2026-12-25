@@ -754,7 +754,7 @@ impl GgufWeightSource {
     fn load_scale(&self, key: &str) -> Result<Option<GgufScale>> {
         let name = format!("{key}.scale");
         if !self.bindings.contains_key(&name) {
-            return Ok(None);
+            return Ok(self.residual_scale(key)?.map(GgufScale::Tensor));
         }
         // at F32, not the model's dtype: BF16 would round each expert's scale by up to 2^-9
         let scale = self
@@ -764,6 +764,18 @@ impl GgufWeightSource {
             1 => GgufScale::Tensor(scale.to_vec1::<f32>()?[0]),
             _ => GgufScale::Experts(scale),
         }))
+    }
+
+    // the part of a converted tensor's scale that its blocks could not hold
+    fn residual_scale(&self, key: &str) -> Result<Option<f32>> {
+        let mut names = Vec::new();
+        if let Some(binding) = self.bindings.get(&self.weight_name(key)) {
+            binding.source_tensors(&mut names);
+        }
+        match names[..] {
+            [name] => self.archive.residual_scale(name),
+            _ => Ok(None),
+        }
     }
 
     fn load_direct_linear(

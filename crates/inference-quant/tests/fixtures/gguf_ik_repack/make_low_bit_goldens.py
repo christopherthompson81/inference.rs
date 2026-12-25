@@ -22,12 +22,15 @@ TYPES = [
     ("Q2_0_R8", 42, 354, 64, "repack_q2_0", "block_q2_0", 16),
     ("PQ2_0_R8", 142, 160, 128, "repack_pq2_0_r8", "block_pq2_0", 32),
     ("PTQ1_0_R8", 143, 161, 128, "repack_ptq1_0_r8", "block_ptq1_0", 26),
+    ("IQ2_BN_R4", 135, 335, 64, "repack_iq2_bn", None, 16),
 ]
 SRC = pathlib.Path(sys.argv[1]) / "ggml"
 iqk = (SRC / "src/iqk/iqk_quantize.cpp").read_text()
 
 
 def helpers(name):
+    if name == "IQ2_BN_R4":
+        return "enum { GGML_TYPE_IQ2_BN };\nstatic size_t ggml_row_size(int, int n) { return 4 + n / 4; }\n"
     if name != "PTQ1_0_R8":
         return ""
     pack = re.search(r"^struct IQ1BNQuantizer \{.*?^\};.*?^void IQ1BNQuantizer::pack_1bn.*?^\}$", iqk, re.M | re.S)
@@ -51,6 +54,15 @@ def row_block(name, code_bytes):
     return trits(code_bytes) + scale if name == "PTQ1_0_R8" else scale + rng.randbytes(code_bytes)
 
 
+# rows of IQ2_BN start with an f32 scale, the other types' blocks hold their own
+def plain_rows(name, elems, code_bytes):
+    if name == "IQ2_BN_R4":
+        return b"".join(
+            struct.pack("<f", rng.uniform(0.001, 0.1)) + rng.randbytes(COLS // elems * code_bytes) for _ in range(ROWS)
+        )
+    return b"".join(row_block(name, code_bytes) for _ in range(ROWS * COLS // elems))
+
+
 HARNESS = """
 #include <cstdint>
 #include <cstdio>
@@ -67,7 +79,10 @@ HARNESS = """
 int main() {
     std::vector<char> in(%d), out(in.size());
     if (fread(in.data(), 1, in.size(), stdin) != in.size()) return 1;
-    %s(%d, %d, (const %s *)in.data(), (%s_r8 *)out.data(), false);
+    const int group = %d;
+    const size_t group_bytes = in.size() / %d * group;
+    for (size_t at = 0; at < in.size(); at += group_bytes)
+        %s(group, %d, (const %s *)(in.data() + at), (%s *)(out.data() + at), false);
     fwrite(out.data(), 1, out.size(), stdout);
 }
 """
@@ -77,18 +92,19 @@ names = [t[0] for t in TYPES]
 goldens = [g for g in json.loads(path.read_text()) if g["ty"] not in names]
 rng = random.Random(0)
 for name, base, repacked, elems, func, block, code_bytes in TYPES:
-    blocks = ROWS * COLS // elems
-    plain = b"".join(row_block(name, code_bytes) for _ in range(blocks))
+    plain = plain_rows(name, elems, code_bytes)
+    group = int(name[-1])
+    types = (block, f"{block}_r8") if block else ("char", "char")
     with tempfile.TemporaryDirectory() as tmp:
         cpp, exe = pathlib.Path(tmp) / "repack.cpp", pathlib.Path(tmp) / "repack"
-        cpp.write_text(HARNESS % (helpers(name) + function(func), len(plain), func, ROWS, COLS, block, block))
+        cpp.write_text(HARNESS % (helpers(name) + function(func), len(plain), group, ROWS, func, COLS, *types))
         subprocess.run(["c++", "-std=c++17", "-I", SRC / "src", "-I", SRC / "include", cpp, "-o", exe], check=True)
         packed = subprocess.run([exe], input=plain, stdout=subprocess.PIPE, check=True).stdout
     goldens.append({
         "ty": name,
         "id": repacked,
         "base": base,
-        "rows_per_group": ROWS,
+        "rows_per_group": group,
         "cols": COLS,
         "plain": base64.b64encode(plain).decode(),
         "repacked": base64.b64encode(packed).decode(),

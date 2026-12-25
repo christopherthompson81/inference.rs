@@ -338,6 +338,14 @@ pub fn convert_gguf_metadata_to_hf_tokenizer(
     }
 
     let mut props = PropsGGUF::try_from(metadata)?;
+    let architecture = values.get("general.architecture");
+    if props.pre.is_none()
+        && architecture
+            .and_then(|value| value.to_string().ok())
+            .is_some_and(|name| LLAMA3_VOCAB_ARCHITECTURES.contains(&name.as_str()))
+    {
+        props.pre = Some("llama-bpe".to_string());
+    }
     if props.pre.as_deref() == Some(SARVAM_PRE_TOKENIZER) {
         restore_escaped_spaces(&mut props.tokens);
     }
@@ -555,6 +563,8 @@ fn wordpiece_tokenizer(
 
 // llama.cpp's name for a SentencePiece Unigram vocabulary (T5, XLM-R) with its precompiled normalizer
 const SPM_UNIGRAM_TOKENIZER_MODEL: &str = "t5";
+// BitNet b1.58 2B's files predate `tokenizer.ggml.pre`; its tokenizer.json is Llama 3's
+const LLAMA3_VOCAB_ARCHITECTURES: [&str; 2] = ["bitnet-b1.58", "bitnet-25"];
 const CHARSMAP_KEY: &str = "tokenizer.ggml.precompiled_charsmap";
 const REMOVE_EXTRA_WHITESPACES_KEY: &str = "tokenizer.ggml.remove_extra_whitespaces";
 const ADD_EOS_KEY: &str = "tokenizer.ggml.add_eos_token";
@@ -2280,6 +2290,30 @@ mod tests {
             .encode_fast("1234", false)
             .map_err(anyhow::Error::msg)?;
         assert_eq!(encoding.get_ids(), &[6, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn bitnet_files_without_a_pre_tokenizer_take_llama_3s() -> Result<()> {
+        // 0 to 2 are the special tokens
+        let tokens = ["<e>", "<b>", "<u>", "1", "2", "3", "4", "12", "123", "1234"];
+        let mut values = tokenizer_metadata(&tokens);
+        values.insert("tokenizer.ggml.model".into(), Value::String("gpt2".into()));
+        let merges = ["1 2", "12 3", "123 4"].map(|m| Value::String(m.into()));
+        values.insert("tokenizer.ggml.merges".into(), Value::Array(merges.into()));
+        values.remove("tokenizer.ggml.pre");
+        let mut convert = |architecture: &str| {
+            let name = Value::String(architecture.into());
+            values.insert("general.architecture".into(), name);
+            convert_gguf_metadata_to_hf_tokenizer(&values)
+        };
+        assert!(convert("llama").is_err());
+        let tokenizer = convert("bitnet-b1.58")?.tokenizer;
+        let encoding = tokenizer
+            .encode_fast("12341", false)
+            .map_err(anyhow::Error::msg)?;
+        // digits go in threes, and `ignore_merges` keeps whole vocabulary words
+        assert_eq!(encoding.get_ids(), &[8, 6, 3]);
         Ok(())
     }
 
