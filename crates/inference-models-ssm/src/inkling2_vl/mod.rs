@@ -17,6 +17,7 @@ use crate::{
         AttentionImplementation, ModelConfigLike, ModelConfigMetadata,
         encoder_cache::{CacheModality, EncoderCacheManager},
     },
+    utils::unvarbuilder::UnVarBuilder,
 };
 
 /// `<|unused_200054|>`: one per cell, its embedding replaced by the cell's row.
@@ -135,7 +136,12 @@ impl Inkling2VlModel {
 
 impl IsqModel for Inkling2VlModel {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        self.text.residual_tensors()
+        let uvb = UnVarBuilder::new();
+        uvb.extend(self.text.residual_tensors());
+        uvb.pp("model")
+            .pp("visual")
+            .extend(self.tower.residual_tensors());
+        uvb.to_safetensors()
     }
 }
 
