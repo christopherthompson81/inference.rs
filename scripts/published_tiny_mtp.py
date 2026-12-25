@@ -42,8 +42,11 @@ class Heads:
     drafts: int
     # a head's name, from its layer's number and its own
     name: str = "model.layers.{}"
-    # the token embeddings the heads read, where they have some of their own
+    # the token embeddings the heads read, where they are not the stack's `embed_tokens`
     embeddings: str | None = None
+    steps: int = STEPS
+    # whether the norms of the two inputs start apart, so that a swap of them shows
+    uneven_inputs: bool = False
 
 
 def answer(greedy, model, prompts, stops, tokens_known):
@@ -57,7 +60,7 @@ def answer(greedy, model, prompts, stops, tokens_known):
 
 def fitted(heads, layers, first, model, tensors, tokens, prompt_len, run_block, new_norm):
     """The heads' tensors, trained; `run_block(layer, xs, positions, mask)` runs a block."""
-    stack, hidden = model.model, model.model.embed_tokens.weight.shape[1]
+    stack, hidden = model.model, model.lm_head.weight.shape[1]
     seen = []
     hook = stack.norm.register_forward_hook(lambda _, args, out: seen.extend([args[0], out]))
     ids = torch.tensor(tokens)
@@ -84,6 +87,8 @@ def fitted(heads, layers, first, model, tensors, tokens, prompt_len, run_block, 
         part |= {norm: tensors[f"{name}.{norm}.weight"] for norm in ["enorm", "hnorm", heads.final_norm]}
         # uneven, so that its two sides differ
         part[heads.final_norm] = part[heads.final_norm] + 0.7 * torch.randn(hidden)
+        for norm in ["enorm", "hnorm"] if heads.uneven_inputs else []:
+            part[norm] = part[norm] + 0.7 * torch.randn(hidden)
         if heads.output:
             part[heads.output] = tensors[f"{name}.{heads.output}.weight"]
         parts.append({key: value.float().clone().requires_grad_() for key, value in part.items()})
@@ -137,7 +142,7 @@ def fitted(heads, layers, first, model, tensors, tokens, prompt_len, run_block, 
 
     weights = [value for part in parts for value in part.values()]
     optimizer = torch.optim.Adam(weights, RATE)
-    for _ in range(STEPS):
+    for _ in range(heads.steps):
         loss = 0
         for embeds in embeddings:
             logits = draft_logits(parts, *right, embeds)

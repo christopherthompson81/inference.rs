@@ -1,5 +1,6 @@
 //! A decoder of Kimi Delta Attention layers with a full MLA layer in every few, over DeepSeek-V3's MoE: Kimi-Linear and
 //! Ling 3.0. The KDA layers keep their state in the hybrid cache's recurrent pool, the MLA layers a paged latent cache.
+//! Ling's MTP layer drafts after the stack.
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, Mutex};
@@ -8,14 +9,16 @@ use inference_quant::{QuantMethod, ReplicatedLayer, ShardedVarBuilder};
 use inference_tensor::{DType, Device, Module, Result, Tensor};
 
 use crate::attention::AttentionMask;
-use crate::decoder::{LayerAttention, LayerFfn};
+use crate::decoder::{LayerAttention, LayerFfn, MtpHead, StandardMtpBlock};
 use crate::deepseek_family::{
     FamilyAttention, FamilyConfig, LayerCtx, MlaAttention, MlaConfig, MoeOrMlp,
+    build_nextn_mtp_head,
 };
 use crate::device_map::DeviceMappedMask;
-use crate::gdn::{GdnLayerCache, KdaConfig};
+use crate::gdn::KdaConfig;
 use crate::kda_mla_common::{
-    KdaMlaMixer, build_kda_hybrid_cache, load_kda_mla_mixer, load_kda_moe_or_mlp,
+    KdaMlaMixer, KdaPass, KdaReplays, build_kda_hybrid_cache, load_kda_mla_mixer,
+    load_kda_moe_or_mlp,
 };
 use crate::kv_cache::{EitherCache, HybridLayerCache};
 use crate::layers::masker::{CausalMaskConfig, PastKvLenCache};
@@ -26,9 +29,15 @@ use crate::model::{
 use crate::paged_attention::{
     AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
 };
+use crate::speculative::{
+    SpeculativeAttachInfo, SpeculativeBatchPlan, SpeculativeCommitRow, SpeculativeConfig,
+    SpeculativePrefillCtx, SpeculativeProposalBatch, SpeculativeProposeBatchCtx,
+    SpeculativeTargetMixin,
+};
 use crate::utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder};
 
 const MLP: &str = "mlp";
+const DEFAULT_MTP_N_PREDICT: usize = 1;
 // KDA's recurrence advances its state in f32
 const STATE_DTYPE: DType = DType::F32;
 
@@ -53,6 +62,13 @@ pub struct KdaMlaSpec {
 }
 
 impl KdaMlaSpec {
+    /// Which layers keep paged K/V, the MTP layer's after the stack's.
+    pub fn paged_layers(&self) -> Vec<bool> {
+        let mut layers = self.full_layers.clone();
+        layers.extend(std::iter::repeat_n(true, self.family.mtp_layers));
+        layers
+    }
+
     /// A sequence's recurrent state: per KDA layer its conv window over q|k|v and its heads' matrices.
     pub fn recurrent_state_bytes(&self, dtype: DType) -> usize {
         let kda = &self.kda;
@@ -70,11 +86,15 @@ struct Layer {
     ffn_name: &'static str,
 }
 
+pub type KdaMlaMtp = MtpHead<StandardMtpBlock<MlaAttention, MoeOrMlp>>;
+
 pub struct KdaMlaModel {
     embed_tokens: Arc<dyn QuantMethod>,
     layers: Vec<Layer>,
     norm: RmsNorm,
     lm_head: Arc<dyn QuantMethod>,
+    mtp: Option<KdaMlaMtp>,
+    kda_replays: KdaReplays,
     cache: EitherCache,
     mapper: Box<dyn crate::device_map::DeviceMapper + Send + Sync>,
     device: Device,
@@ -200,6 +220,21 @@ impl KdaMlaModel {
                 ffn_name,
             })
         })?;
+        let mtp = (cfg.mtp_layers > 0)
+            .then(|| {
+                build_nextn_mtp_head::<MlaAttention>(
+                    cfg,
+                    &vb,
+                    &real_device,
+                    dtype,
+                    false,
+                    loading_isq,
+                    &attention_mechanism,
+                    &*mapper,
+                    names.attention,
+                )
+            })
+            .transpose()?;
         let cache = build_kda_hybrid_cache(
             full_layers,
             &*mapper,
@@ -216,12 +251,14 @@ impl KdaMlaModel {
             layers,
             norm,
             lm_head,
+            mtp,
+            kda_replays: KdaReplays::default(),
             cache: EitherCache::Hybrid(Arc::new(Mutex::new(cache))),
             mapper,
             device: real_device,
             dtype,
             cfg: metadata,
-            paged_layers: full_layers.clone(),
+            paged_layers: spec.paged_layers(),
             recurrent_state_bytes: spec.recurrent_state_bytes(dtype),
             max_seq_len: cfg.max_position_embeddings,
             names: *names,
@@ -233,8 +270,17 @@ impl KdaMlaModel {
         self.embed_tokens.embedding_forward(input_ids, self.dtype)
     }
 
-    fn missing(&self, layer_idx: usize, what: &str) -> inference_tensor::Error {
-        inference_tensor::Error::msg(format!("{} layer {layer_idx} has no {what}", self.label))
+    // the MTP head while it drafts
+    fn drafting(&self) -> Option<&KdaMlaMtp> {
+        self.mtp.as_ref().filter(|mtp| mtp.n_predict() > 0)
+    }
+
+    pub fn mtp(&self) -> Option<&KdaMlaMtp> {
+        self.mtp.as_ref()
+    }
+
+    pub fn mtp_mut(&mut self) -> Option<&mut KdaMlaMtp> {
+        self.mtp.as_mut()
     }
 
     /// The logits of `x`, the embeddings of `input_ids` or what a vision tower put in their place.
@@ -244,12 +290,7 @@ impl KdaMlaModel {
         mut x: Tensor,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        let metadata = ctx.recurrent_metadata().cloned().ok_or_else(|| {
-            inference_tensor::Error::msg(format!(
-                "{} needs the hybrid cache's recurrent metadata",
-                self.label
-            ))
-        })?;
+        let mut kda_pass = KdaPass::new(ctx, self.label, self.drafting().is_some())?;
         let mut cache = self.cache.hybrid();
         // later chunks attend through the paged cache, so only the first needs a mask
         let mask = if ctx.is_first_prompt_chunk() {
@@ -279,7 +320,7 @@ impl KdaMlaModel {
                 KdaMlaMixer::Mla(attn) => {
                     let Some(HybridLayerCache::Attention(kv_cache)) = cache.get_mut(layer_idx)
                     else {
-                        return Err(self.missing(layer_idx, "KV cache"));
+                        inference_tensor::bail!("{} layer {layer_idx} has no KV cache", self.label);
                     };
                     attn.forward(
                         &xn,
@@ -290,19 +331,7 @@ impl KdaMlaModel {
                         None,
                     )?
                 }
-                KdaMlaMixer::Kda(kda) => {
-                    let indices = cache
-                        .state_indices_for_layer(layer_idx)?
-                        .ok_or_else(|| self.missing(layer_idx, "recurrent state indices"))?;
-                    let Some(HybridLayerCache::Recurrent(pool)) = cache.get_mut(layer_idx) else {
-                        return Err(self.missing(layer_idx, "recurrent state"));
-                    };
-                    let mut state =
-                        GdnLayerCache::checkout(pool, &indices, metadata.state_indices_host())?;
-                    let out = kda.forward(&xn, &mut state, metadata.batch_kind())?;
-                    state.commit(pool, &indices, metadata.state_indices_host())?;
-                    out
-                }
+                KdaMlaMixer::Kda(kda) => kda_pass.forward(kda, layer_idx, &xn, &mut cache)?,
             };
             let x_attn = (x + out)?;
             let ffn = layer
@@ -310,10 +339,14 @@ impl KdaMlaModel {
                 .forward(&layer.post_attention_layernorm.forward(&x_attn)?)?;
             x = (x_attn + ffn)?;
         }
+        self.kda_replays.keep(kda_pass);
         let x = self.mapper.cast_nm_device(&x, false)?;
-        let x = self.norm.forward(&x)?;
-        let x = ctx.logits(&x)?;
-        ctx.lm_head(&*self.lm_head, &x)
+        let full = self.norm.forward(&x)?;
+        let selected = ctx.logits(&full)?;
+        if let Some(mtp) = &self.mtp {
+            mtp.record(&full, &selected);
+        }
+        ctx.lm_head(&*self.lm_head, &selected)
     }
 }
 
@@ -323,6 +356,9 @@ impl IsqModel for KdaMlaModel {
         let uvb_m = uvb.pp("model");
         uvb_m.pp(self.names.embed_tokens).add(&self.embed_tokens);
         uvb_m.pp("norm").add(&self.norm);
+        if let Some(mtp) = &self.mtp {
+            mtp.add_residual(&uvb_m);
+        }
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let uvb_l = uvb_m.pp("layers").pp(layer_idx);
             uvb_l.pp("input_layernorm").add(&layer.input_layernorm);
@@ -337,7 +373,80 @@ impl IsqModel for KdaMlaModel {
     }
 }
 
-impl crate::speculative::SpeculativeTargetMixin for KdaMlaModel {}
+impl SpeculativeTargetMixin for KdaMlaModel {
+    fn attach_speculative(
+        &mut self,
+        config: SpeculativeConfig,
+    ) -> Result<Option<SpeculativeAttachInfo>> {
+        let SpeculativeConfig::Mtp(config) = config else {
+            if let Some(mtp) = &mut self.mtp {
+                mtp.set_n_predict(0);
+            }
+            return Ok(None);
+        };
+        if !config.is_builtin() {
+            inference_tensor::bail!("{} drafts with its built-in MTP layer only", self.label);
+        }
+        let Some(mtp) = &mut self.mtp else {
+            inference_tensor::bail!(
+                "`--mtp` asked for this model's MTP head, which its checkpoint does not carry"
+            );
+        };
+        let n_predict = config.n_predict.unwrap_or(DEFAULT_MTP_N_PREDICT);
+        if n_predict == 0 {
+            inference_tensor::bail!("MTP needs at least one draft token");
+        }
+        mtp.set_draft_lm_head(&self.lm_head, config.drafter_isq)?;
+        mtp.set_n_predict(n_predict);
+        Ok(Some(SpeculativeAttachInfo::mtp(
+            "built-in".to_string(),
+            n_predict,
+        )))
+    }
+
+    fn has_speculative_proposer(&self) -> bool {
+        self.drafting().is_some()
+    }
+
+    fn speculative_plan(&self, _batch_size: usize) -> Option<SpeculativeBatchPlan> {
+        self.drafting()
+            .map(|mtp| SpeculativeBatchPlan::new(mtp.n_predict()))
+    }
+
+    fn speculative_target_hiddens(&self, rows: &[(usize, usize)]) -> Result<Option<Tensor>> {
+        self.drafting()
+            .map_or(Ok(None), |mtp| mtp.target_hiddens(rows))
+    }
+
+    fn speculative_prefill(&mut self, ctx: SpeculativePrefillCtx<'_>) -> Result<()> {
+        self.drafting()
+            .map_or(Ok(()), |mtp| mtp.prefill(&|tokens| self.embed(tokens), ctx))
+    }
+
+    fn speculative_propose(
+        &mut self,
+        ctx: SpeculativeProposeBatchCtx<'_>,
+    ) -> Result<Option<SpeculativeProposalBatch>> {
+        self.drafting().map_or(Ok(None), |mtp| {
+            mtp.propose(&|tokens| self.embed(tokens), &*self.lm_head, ctx)
+        })
+    }
+
+    fn speculative_commit(&mut self, rows: &[SpeculativeCommitRow]) -> Result<()> {
+        let kda = |layer: usize| match &self.layers[layer].mixer {
+            KdaMlaMixer::Kda(kda) => Some(&**kda),
+            KdaMlaMixer::Mla(_) => None,
+        };
+        self.kda_replays.rewind(&mut self.cache.hybrid(), kda, rows)
+    }
+
+    fn release_speculative_sequences(&mut self, seq_ids: &[usize]) -> Result<()> {
+        if let Some(mtp) = &self.mtp {
+            mtp.release(seq_ids);
+        }
+        Ok(())
+    }
+}
 
 impl NormalModel for KdaMlaModel {
     fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {

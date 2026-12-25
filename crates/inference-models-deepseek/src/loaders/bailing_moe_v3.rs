@@ -1,5 +1,5 @@
 use super::kda_mla::{
-    LING_ISQ, LING_MOQE, LING_PROMOTED, layer_sizes, non_mapped_size, paged_config,
+    LING_ISQ, LING_MOQE, LING_PROMOTED, isq_patterns, layer_sizes, non_mapped_size, paged_config,
 };
 use super::*;
 
@@ -82,8 +82,8 @@ impl IsqModelLoader for BailingMoeV3VlLoader {
     fn promoted_isq_predicates(&self, _config: &str) -> Result<Vec<Regex>> {
         isq_regexes(&LING_PROMOTED)
     }
-    fn isq_layer_regexes(&self, _config: &str) -> Result<Vec<Regex>> {
-        isq_regexes(&LING_ISQ)
+    fn isq_layer_regexes(&self, config: &str) -> Result<Vec<Regex>> {
+        isq_patterns(&LING_ISQ, &text_spec(config)?)
     }
     fn immediate_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
         self.isq_layer_regexes(config)

@@ -18,7 +18,7 @@ use super::vision_common::{
     video_clip_hash,
 };
 use crate::device_map::DeviceMapper;
-use crate::gdn::RecurrentBatchKind;
+use crate::model::recurrent_batch_kind_for_input;
 use crate::paged_attention::{
     PagedAttentionMeta,
     block_hash::{MultiModalFeature, MultimodalAttentionPolicy, MultimodalKind},
@@ -591,11 +591,10 @@ impl MultimodalInputsProcessor for ImagePromptProcessor {
             .iter()
             .map(|seq| seq.multimodal().mrope_position_delta.unwrap_or(0))
             .collect::<Vec<_>>();
-        let kind = if is_prompt {
-            RecurrentBatchKind::Prefill
-        } else {
-            RecurrentBatchKind::Decode
-        };
+        let kind = recurrent_batch_kind_for_input(
+            is_prompt,
+            host.staged_batch_width(input_seqs).is_some(),
+        );
         finalize_vision_inputs(
             host,
             input_seqs,

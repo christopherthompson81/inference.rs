@@ -67,6 +67,7 @@ let model = inference::ModelBuilder::new("google/gemma-4-E4B-it")
 | MTP | Gemma 4 | Gemma 4 assistant checkpoints (`--mtp-model`) | Supported with paged attention |
 | MTP | Qwen3.5 (dense and MoE), Qwen3.8, Qwen3.8-Flash-Next | Built into the checkpoint (`--mtp`), or a GGUF head file | Supported with paged attention |
 | MTP | ERNIE 4.5 MoE | Built into the checkpoint (`--mtp`) | Supported with paged attention |
+| MTP | Ling 3.0, 3.1 and 3.2, text and VL | Built into the checkpoint (`--mtp`) | Supported with paged attention |
 | DFlash / DFlash 2 / DSpark / DSpine | Qwen3.5, Qwen3.8, Qwen3.8-Flash-Next, Inkling 2 (DFlash 2) | DFlash, DSpark and DSpine draft checkpoints (`--mtp-model`) | Supported with paged attention |
 | EAGLE-3 | Llama, Qwen3 (dense and MoE) and the other models on the shared decoder, Qwen3.5 / Qwen3.6, gpt-oss, Gemma 4 | EAGLE-3 draft checkpoints (`--mtp-model`) | Supported with paged attention on CUDA |
 
@@ -134,6 +135,20 @@ python3 scripts/gguf_add_hf_tensors.py ERNIE-4.5-21B-A3B-PT-Q4_K_M.gguf ERNIE-4.
 
 On an RTX 3090 with that Q4_K_M, one draft per step accepts about 90% of drafts and runs a code completion at
 about 206 tok/s sampled against 199 without MTP.
+
+## Built-in MTP layer (Ling 3)
+
+Most Ling 3.x checkpoints ship one MTP layer after the stack's last (`model.layers.N.eh_proj` beside it). `--mtp` loads it,
+from safetensors, GGUF or a UQFF written with `--mtp`, and `--mtp-n-predict` defaults to 1. It drafts after images too.
+Ling-3.0-tiny (`tiny-base` has the layer), its int4 version and Ling-3.0-flash-VL have none, and loading them with `--mtp`
+says so:
+
+```bash
+inference serve -m inclusionAI/Ling-3.0-tiny-base --mtp
+```
+
+On an RTX 3090 with a Q4_K_M GGUF of that model, it accepts about 96% of drafts and decodes at about 195 tok/s against 143
+without MTP.
 
 ## DFlash and DFlash 2 (Qwen3.5 / Qwen3.8 / Inkling 2)
 

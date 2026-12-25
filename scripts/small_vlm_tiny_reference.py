@@ -279,6 +279,9 @@ class SmallVlm:
             (source / "config.json").write_text(json.dumps(config))
             yield source
 
+    def fit_drafts(self, answers):
+        """Fits a model's MTP layer to `answers` and stores it."""
+
     def token(self, name):
         if name in self.ADDED:
             # Transformers numbers added tokens on from the vocabulary, whatever the file says
@@ -3461,6 +3464,8 @@ class Ling3Vl(SmallVlm):
                 "<|observation|>": "<|image_pad|>"}
     GGUF_PRE = "bailingmoe2"
     WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, POSITIONS = 32, 2, 3, 48, 16, 144
+    MTP = "model.layers.4."
+    MTP_STEPS, MTP_RATE, MTP_LEAD = 600, 3e-3, 2.0
     PROCESSOR = {
         "min_pixels": 4096, "max_pixels": 4194304, "patch_size": PATCH, "temporal_patch_size": 2, "merge_size": 2,
         "image_mean": CLIP_MEAN, "image_std": CLIP_STD, "image_token": "<|image_pad|>", "video_token": "<|video_pad|>",
@@ -3473,9 +3478,9 @@ class Ling3Vl(SmallVlm):
         text = {k: v for k, v in published_tiny.LING3_FLASH.items() if k not in ("architectures", "auto_map", "model_type")}
         return text | {
             "eos_token_id": self.token("<|role_end|>"), "pad_token_id": self.token("<|endoftext|>"),
-            "expert_swiglu_limit_list": [0, 0, 0.5, 0.5], "hidden_size": HIDDEN, "layer_group_size": 2,
-            "mrope_section": [2, 3, 3], "num_hidden_layers": 4, "num_nextn_predict_layers": 0,
-            "share_expert_swiglu_limit_list": [0, 0, 0.75, 0.75], "first_k_dense_replace": 1, "vocab_size": VOCAB,
+            "expert_swiglu_limit_list": [0, 0, 0.5, 0.5, 0.5], "hidden_size": HIDDEN, "layer_group_size": 2,
+            "mrope_section": [2, 3, 3], "num_hidden_layers": 4, "num_nextn_predict_layers": 1,
+            "share_expert_swiglu_limit_list": [0, 0, 0.75, 0.75, 0.75], "first_k_dense_replace": 1, "vocab_size": VOCAB,
             "use_interleaved_frame_timestamp": True,
         }
 
@@ -3502,7 +3507,7 @@ class Ling3Vl(SmallVlm):
 
     def weights(self):
         width, tower = self.WIDTH, "model.visual"
-        t = published_tiny.ling3_weights(self.text_config())
+        t = published_tiny.ling3_weights(self.text_config() | {"num_nextn_predict_layers": 0})
         t["lm_head.weight"][self.token("<|image_pad|>")] = 0
         t["lm_head.weight"] *= 3
         # answers that turn on the image: sharp attention, over positions first
@@ -3520,9 +3525,12 @@ class Ling3Vl(SmallVlm):
             for name, shape in shapes.items():
                 t |= linear_weights(f"{p}.{name}", *shape, std=0.3)
             t |= layer_norm(f"{p}.norm1", width) | layer_norm(f"{p}.norm2", width)
-        return t | layer_norm(f"{tower}.merger.norm", width) \
+        t |= layer_norm(f"{tower}.merger.norm", width) \
             | linear_weights("linear_proj.0", HIDDEN, 4 * width, std=0.2) \
             | linear_weights("linear_proj.2", HIDDEN, HIDDEN, std=0.6)
+        # drawn last, so that the MTP layer changes no other weight
+        with_mtp = published_tiny.ling3_weights(self.text_config())
+        return t | {name: value for name, value in with_mtp.items() if name.startswith(self.MTP)}
 
     def write_processor(self):
         (self.out / "preprocessor_config.json").write_text(json.dumps(self.PROCESSOR, indent=1) + "\n")
@@ -3555,6 +3563,56 @@ class Ling3Vl(SmallVlm):
         self.expand = processing.BailingMM2Processor._expand_image_tokens
         self.processor = types.SimpleNamespace(image_token="<|image_pad|>", vision_start_token="<|vision_start|>",
                                                vision_end_token="<|vision_end|>", image_processor=self.image_processor)
+
+    def draft_leads(self, answers):
+        """For each answer a function of the MTP layer, whose rows lead by this much with the token to draft."""
+        layer, runs, seen = self.model.model.layers[-1], [], []
+        hook = layer.register_forward_pre_hook(lambda _, args, kwargs: seen.append((args, kwargs)), with_kwargs=True)
+        for inputs, tokens, _ in answers:
+            ids = torch.cat([inputs["input_ids"], torch.tensor([tokens])], 1)
+            tower = {name: value for name, value in inputs.items() if name not in ("input_ids", "attention_mask")}
+            with torch.no_grad():
+                self.model.model(input_ids=ids, projector=self.model.linear_proj, use_cache=False,
+                                 output_mtp_hidden_states=True, **tower)
+            # row p reads token p + 1 and drafts the one after it
+            rows = torch.arange(len(ids[0]) - len(tokens) - 1, len(ids[0]) - 2)
+            runs.append((*seen[-1], rows, ids[0, rows + 2, None]))
+
+        hook.remove()
+
+        def lead(args, kwargs, rows, wanted):
+            logits = self.model.lm_head(layer(*args, **kwargs)[0][0, rows])
+            return logits.gather(-1, wanted)[:, 0] - logits.scatter(-1, wanted, -torch.inf).max(-1).values
+
+        return [partial(lead, *run) for run in runs]
+
+    def fit_drafts(self, answers):
+        layer = self.model.model.layers[-1]
+        self.model.requires_grad_(False)
+        right = self.draft_leads(answers)
+        # the chats with an image
+        shown = [answer for answer in answers if "pixel_values" in answer[0]]
+        with self.model_mistakes()["every token a position of its own"]():
+            by_index = self.draft_leads(shown)
+        layer.requires_grad_(True)
+        optimizer = torch.optim.Adam(layer.parameters(), self.MTP_RATE)
+        for _ in range(self.MTP_STEPS):
+            loss = sum(torch.relu(2 * self.MTP_LEAD - lead()).sum() for lead in right)
+            loss = loss + sum(torch.relu(2 * self.MTP_LEAD + lead()[0]) for lead in by_index)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+        tensors = load_file(self.out / "model.safetensors")
+        with torch.no_grad():
+            for name, value in layer.named_parameters():
+                stored = tensors[self.MTP + name]
+                tensors[self.MTP + name] = value.detach().to(stored.dtype).contiguous()
+                value.copy_(tensors[self.MTP + name])
+            least = min(lead().min().item() for lead in right)
+            most = max(lead()[0].item() for lead in by_index)
+        save_file(tensors, self.out / "model.safetensors", metadata={"format": "pt"})
+        print(f"MTP drafts lead by {least:.3g} at least; by the tokens' indices the first ones trail by {-most:.3g}")
+        assert least > self.MTP_LEAD and most < -self.MTP_LEAD
 
     def pixels(self, image):
         return self.image_processor(images=[image], return_tensors="pt")["pixel_values"]
@@ -5223,6 +5281,7 @@ def record(vlm, llama):
             wrong[name] = max(wrong[name], (moved - logits).abs().max().item())
     golden = {"image_token": vlm.image_token, "images": vlm.IMAGES, "pixels": pixels, "chats": chats, "wrong": wrong,
               "clips": vlm.CLIPS, "sample_rate": vlm.SAMPLE_RATE, "hiss": vlm.HISS, "videos": vlm.VIDEOS}
+    vlm.fit_drafts(answers)
     if vlm.as_gguf:
         with vlm.as_gguf():
             golden["gguf_chats"], _ = answered(vlm, images)

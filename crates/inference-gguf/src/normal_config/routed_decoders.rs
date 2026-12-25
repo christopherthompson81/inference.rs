@@ -613,6 +613,14 @@ pub(super) fn build_bailing_moe_v3(metadata: &MetadataView<'_>) -> SynthesisResu
                 json!(metadata.required_usize("attention.value_length_mla")?),
             ),
             (
+                "num_nextn_predict_layers",
+                json!(
+                    metadata
+                        .optional_usize("nextn_predict_layers")?
+                        .unwrap_or(0)
+                ),
+            ),
+            (
                 "expert_swiglu_limit_list",
                 json!(metadata.optional_raw_f64_values(&metadata.key("swiglu_clamp_exp"))?),
             ),
