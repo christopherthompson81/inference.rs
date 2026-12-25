@@ -16958,6 +16958,13 @@
             ],
             "description": "Unique identifier for this tool call"
           },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The namespace of the called tool, as the reply that called it gave it"
+          },
           "type": {
             "$ref": "#/components/schemas/ToolType",
             "description": "The type of tool being called"

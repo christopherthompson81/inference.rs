@@ -1045,6 +1045,7 @@ Represents a tool call made by the assistant
 | --- | --- | --- |
 | `function` | `FunctionCalled` | required |
 | `id` | `str \| None` | optional |
+| `namespace` | `str \| None` | optional |
 | `type` | `ToolType` | `'function'` |
 
 

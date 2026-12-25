@@ -1811,3 +1811,24 @@ drafts and accepts differently on the same seed), so the step is the cleaner mea
 GPU step times (29.52 against 27.89 ms) put EXL3's energy a step ~5.8% over recipe A's. ~4% of that is bytes (14.65
 against 14.06 GiB); the ~2% left (~0.5 ms a step) is the most that cutting instructions (trellis decode, rotations,
 split partials) could recover, and only if it cuts energy, not just time. Not pursued.
+
+## Run 63 - 2026-12-25 05:47
+
+Question: what does a UQFF written from an EXL3 checkpoint do with its ring-coded tables (the token embedding, the
+hashed n-gram table): refuse them, decode them or get them wrong? Tiny random checkpoints on the CPU with rings in
+place of the tables, written by an ISQ load and reloaded from the UQFF's directory alone (`cargo nextest run -p
+inference --test integration`, the cases with `exl3` in their names).
+
+- Token embedding: decodes as it loads and is written dense. The table and the reload's greedy trace are equal bit for
+  bit. UQFF has no EXL3 form for any layer (the linears are written as their ISQ type), and the loader decodes the
+  rings to a dense table anyway, so keeping them would only make the file smaller. It would take a UQFF entry for
+  `trellis` and `signs`, and a marker for the reader, since a UQFF's config drops `quantization_config`. Not done.
+- N-gram table: written without a word, then the reload fails: `PLE has neither an n-gram table nor its shards`. The
+  loader keeps these rings packed, and the residual tensors left them out.
+- With the rings written, the reload stopped at the next tensor: `Missing required tensor(s) ... index_q_proj`. The
+  indexer looked for its fused projection among the plain tensors alone, and in a UQFF it is a quantized layer.
+
+Now the residual holds the rings, the head biases and offsets as the checkpoint names them, the loader knows them by
+those names rather than by the config, and the indexer asks the UQFF too. The reload scores the prompt as the first
+load does, bit for bit. From reading alone: the residual still leaves out a table of plain or FP8 shards, so a UQFF
+of a ModelOpt checkpoint, or one published without the checkpoint's weights beside it, should fail the same way.

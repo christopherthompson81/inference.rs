@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use inference_quant::{QuantMethod, ShardedVarBuilder};
+use inference_quant::{QuantMethod, ShardedVarBuilder, exl3::ring};
 use inference_tensor::{D, DType, Device, Result, Tensor};
 
 use super::config::{PleConfig, PleHash, TextConfig};
@@ -14,6 +14,8 @@ use crate::utils::unvarbuilder::UnVarBuilder;
 
 const MASK64: u128 = (1 << 64) - 1;
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+// the n-gram table's place under the layer
+const TABLE_PATH: [&str; 2] = ["ple_embedding", "ngram_embedding"];
 // a ModelOpt FP8 table's one scale, beside its shards
 const TABLE_SCALE: &str = "weight_scale";
 const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
@@ -196,7 +198,7 @@ struct NgramTable {
     // a GGUF's table read in place from its mapping: tens of GB of which each token reads a few rows
     mapped: Option<inference_quant::MappedBlocks>,
     // an EXL3 checkpoint's table, kept as exllamav3's trellis rings and decoded a row at a time
-    rings: Option<inference_quant::exl3::ring::NgramRings>,
+    rings: Option<ring::NgramRings>,
     // a ModelOpt checkpoint's table: E4M3 row shards under one scale for the whole table
     fp8: Option<Fp8Shards>,
 }
@@ -233,12 +235,12 @@ impl NgramTable {
                 fp8: None,
             });
         }
-        // only an EXL3 conversion codes its table as rings; a recording checkpoint holds every name it is asked about
-        let exl3 = matches!(
-            cfg.quantization_config,
-            Some(inference_quant::QuantizedConfig::Exl3 { .. })
-        );
-        if exl3 && vb.contains_tensor("shard_0.trellis") {
+        // an EXL3 conversion's rings, from it or a UQFF of it, whose config names no EXL3; a recording checkpoint holds
+        // every name it is asked about
+        if vb.contains_tensor(&ring::ring_shard_name(0))
+            && !vb.contains_tensor("weight")
+            && !vb.contains_tensor("shard_0.weight")
+        {
             return Ok(Self {
                 shards: Vec::new(),
                 mapped: None,
@@ -322,31 +324,26 @@ impl NgramTable {
         rows: usize,
         head_dim: usize,
         vb: &ShardedVarBuilder,
-    ) -> Result<inference_quant::exl3::ring::NgramRings> {
-        if head_dim != inference_quant::exl3::ring::NGRAM_ROW {
+    ) -> Result<ring::NgramRings> {
+        if head_dim != ring::NGRAM_ROW {
             inference_tensor::bail!("EXL3 n-gram rings are 160 wide, this table's rows {head_dim}");
         }
-        let (mut shards, mut first, mut words) = (Vec::new(), 0, 0);
+        let mut shards = Vec::new();
         for part in 0.. {
-            let name = format!("shard_{part}.trellis");
+            let name = ring::ring_shard_name(part);
             if !vb.contains_tensor(&name) {
                 break;
             }
-            let shard = vb.get_unchecked_dtype(&name, DType::I16)?;
-            let (shard_rows, shard_words) = shard.dims2()?;
-            words = shard_words;
-            shards.push((first, shard.flatten_all()?.to_vec1::<i16>()?));
-            first += shard_rows;
+            shards.push(vb.get_unchecked_dtype(&name, DType::I16)?);
         }
         let head_bias = vb
-            .get_unchecked_dtype("head_bias", DType::F32)?
+            .get_unchecked_dtype(ring::HEAD_BIAS, DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
         let head_offsets = vb
-            .get_unchecked_dtype("head_offsets", DType::I64)?
+            .get_unchecked_dtype(ring::HEAD_OFFSETS, DType::I64)?
             .to_vec1::<i64>()?;
-        let table =
-            inference_quant::exl3::ring::NgramRings::new(shards, words, head_bias, head_offsets)?;
+        let table = ring::NgramRings::new(shards, head_bias, head_offsets)?;
         if table.rows() < rows {
             inference_tensor::bail!(
                 "EXL3 n-gram rings hold {} rows, the hash needs {rows}",
@@ -359,7 +356,7 @@ impl NgramTable {
     /// The rows `ids`, `[ids, head_dim]` at `dtype`, gathered on the host shard by shard.
     fn gather(&self, ids: &[u32], dtype: inference_tensor::DType) -> Result<Tensor> {
         if let Some(rings) = &self.rings {
-            let dim = inference_quant::exl3::ring::NGRAM_ROW;
+            let dim = ring::NGRAM_ROW;
             let mut rows = vec![0f32; ids.len() * dim];
             rings.gather(ids, &mut rows)?;
             return Tensor::from_vec(rows, (ids.len(), dim), &Device::Cpu)?.to_dtype(dtype);
@@ -482,7 +479,7 @@ impl PleLayer {
             cfg,
             rows,
             ple.head_dim(),
-            vb_table.pp("ple_embedding").pp("ngram_embedding"),
+            vb_table.pp(TABLE_PATH[0]).pp(TABLE_PATH[1]),
         )?;
         if let Some(rings) = &table.rings
             && !rings
@@ -850,6 +847,12 @@ impl PleLayer {
             "weight",
             self.conv.unsqueeze(1).expect("conv weight is 2-D"),
         );
+        if let Some(rings) = &self.lookup.table.rings {
+            let uvb = uvb.pp(TABLE_PATH[0]).pp(TABLE_PATH[1]);
+            for (name, tensor) in rings.tensors().expect("host tensors of known shapes") {
+                uvb.add_tensor(name, tensor);
+            }
+        }
     }
 }
 

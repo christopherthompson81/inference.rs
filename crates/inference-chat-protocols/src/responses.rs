@@ -36,6 +36,7 @@ use inference_protocol::{
             IncompleteDetails, InputTokensDetails, ResponseError, ResponseResource, ResponseUsage,
         },
     },
+    tools::ToolCallResponse,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -278,6 +279,7 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
                         id: Some(call_id),
                         tp: inference_protocol::ToolType::Function,
                         function: inference_protocol::openai::FunctionCalled { name, arguments },
+                        namespace: None,
                     }]),
                     tool_call_id: None,
                     reasoning_content: None,
@@ -398,20 +400,21 @@ impl RequestContext {
     }
 
     /// Split a flattened `<namespace>.<name>` back into the fields Codex-style clients route on.
-    fn split_tool_name(&self, called: &str) -> (String, Option<String>) {
+    fn split_tool_name(&self, call: &ToolCallResponse) -> (String, Option<String>) {
+        let called = &call.function.name;
         for tool in self.tools.iter().flatten() {
             let OpenAiTool::Namespace(namespace) = tool else {
                 continue;
             };
             for entry in &namespace.tools {
                 if let OpenAiNamespaceEntry::Function(f) = entry
-                    && namespace.qualified_name(&f.name) == called
+                    && namespace.qualified_name(&f.name) == *called
                 {
                     return (f.name.clone(), Some(namespace.name.clone()));
                 }
             }
         }
-        (called.to_string(), None)
+        (called.clone(), call.namespace.clone())
     }
 }
 
@@ -1431,9 +1434,8 @@ impl futures::Stream for OpenResponsesStreamer {
                             if let Some(tool_calls) = &choice.delta.tool_calls {
                                 for tool_call in tool_calls {
                                     let output_index = self.claim_output_index();
-                                    let (name, namespace) = self
-                                        .request_context
-                                        .split_tool_name(&tool_call.function.name);
+                                    let (name, namespace) =
+                                        self.request_context.split_tool_name(tool_call);
                                     let item = OutputItem::function_call(
                                         format!("fc_{}", Uuid::new_v4()),
                                         tool_call.id.clone(),
@@ -1802,7 +1804,7 @@ fn chat_response_to_response_resource(
         // Handle tool calls - convert to function_call output items
         if let Some(tool_calls) = &choice.message.tool_calls {
             for tool_call in tool_calls {
-                let (name, namespace) = request_ctx.split_tool_name(&tool_call.function.name);
+                let (name, namespace) = request_ctx.split_tool_name(tool_call);
                 let item = OutputItem::function_call(
                     format!("fc_{}", Uuid::new_v4()),
                     tool_call.id.clone(),
@@ -2396,7 +2398,7 @@ fn client_tool_calls(
 }
 
 /// A tool call the run returned, as history keeps it: the name the model emitted, so a follow-up matches it.
-fn history_tool_call(call: &inference_protocol::tools::ToolCallResponse) -> ToolCall {
+fn history_tool_call(call: &ToolCallResponse) -> ToolCall {
     ToolCall {
         id: Some(call.id.clone()),
         tp: inference_protocol::ToolType::Function,
@@ -2404,6 +2406,7 @@ fn history_tool_call(call: &inference_protocol::tools::ToolCallResponse) -> Tool
             name: call.function.name.clone(),
             arguments: call.function.arguments.clone(),
         },
+        namespace: call.namespace.clone(),
     }
 }
 
@@ -2567,17 +2570,33 @@ mod tests {
             tools: request.tools,
             ..Default::default()
         };
+        let call = |name: &str, namespace: Option<&str>| ToolCallResponse {
+            index: 0,
+            id: "call_1".to_string(),
+            tp: inference_protocol::tools::ToolCallType::Function,
+            function: inference_mcp::CalledFunction {
+                name: name.to_string(),
+                arguments: "{}".to_string(),
+            },
+            namespace: namespace.map(str::to_string),
+        };
         assert_eq!(
-            ctx.split_tool_name("multi_agent_v1.close_agent"),
+            ctx.split_tool_name(&call("multi_agent_v1.close_agent", None)),
             (
                 "close_agent".to_string(),
                 Some("multi_agent_v1".to_string())
             )
         );
         assert_eq!(
-            ctx.split_tool_name("exec_command"),
+            ctx.split_tool_name(&call("exec_command", None)),
             ("exec_command".to_string(), None)
         );
+        assert_eq!(
+            ctx.split_tool_name(&call("find", Some("maps"))),
+            ("find".to_string(), Some("maps".to_string()))
+        );
+        let kept = history_tool_call(&call("find", Some("maps")));
+        assert_eq!(kept.namespace.as_deref(), Some("maps"));
 
         let item = OutputItem::function_call(
             "fc_x".to_string(),

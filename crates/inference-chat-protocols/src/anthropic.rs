@@ -1131,6 +1131,7 @@ fn tool_call_from_block(block: AnthropicContentBlock) -> Result<ToolCall> {
             name,
             arguments: serde_json::to_string(&input)?,
         },
+        namespace: None,
     })
 }
 
@@ -2271,6 +2272,7 @@ mod tests {
                             name: "list_items".to_string(),
                             arguments: "[1,2]".to_string(),
                         },
+                        namespace: None,
                     }]),
                     reasoning_content: Some("private reasoning".to_string()),
                     audio: None,
@@ -2317,6 +2319,7 @@ mod tests {
                     name: "Read".to_string(),
                     arguments: r#"{"file_path":"Cargo.toml"}"#.to_string(),
                 },
+                namespace: None,
             }]),
             Some("tool_calls"),
             None,

@@ -288,6 +288,7 @@ impl ToolCallStrategy for AtemToolCallStrategy {
                     name: call.name,
                     arguments: call.arguments.to_string(),
                 },
+                namespace: None,
             })
             .collect()
     }
@@ -433,6 +434,7 @@ fn harmony_tool_calls_to_responses(calls: Vec<HarmonyToolCall>) -> Vec<ToolCallR
                 name: call.name,
                 arguments: call.arguments,
             },
+            namespace: None,
         })
         .collect()
 }

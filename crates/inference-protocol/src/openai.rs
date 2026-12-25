@@ -303,6 +303,9 @@ pub struct ToolCall {
     pub tp: ToolType,
     ///  The function call details
     pub function: FunctionCalled,
+    /// The namespace of the called tool, as the reply that called it gave it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 /// Represents a single message in a conversation

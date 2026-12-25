@@ -3752,6 +3752,7 @@ class ToolCall:
 
     function: FunctionCalled
     id: str | None = None
+    namespace: str | None = None
     type: ToolType = "function"
 
 
