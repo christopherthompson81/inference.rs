@@ -137,8 +137,9 @@ Variables available at render time:
   that only reads parts (`message['content'][0]['text']`) gets every string as a list of one text part.
 - `add_generation_prompt`: true when building a prompt for generation.
 - `bos_token`, `eos_token`, `unk_token`: model special tokens.
-- `enable_thinking`: resolved thinking toggle; undefined when the request specifies neither control, so the template's own default applies.
-- `reasoning_effort`, `reasoning_strength`: the same explicit `off`, `low`, `medium`, `high`, `xhigh`, or `max` value, or the nearest one the template quotes when it quotes several. A template that does not quote `max` gets `xhigh` for it. If the template raises, the next nearest is tried. Both are undefined when effort is omitted.
+- `enable_thinking`: resolved thinking toggle; undefined when the request specifies neither control, so the template's own default applies. `thinking` has the same value, for templates that call it that.
+- `thinking_mode`: only for a template that reads no `enable_thinking`: `enabled` or `thinking` with thinking on, `disabled` or `chat` with it off, whichever the template quotes.
+- `reasoning_effort`, `reasoning_strength`: the same explicit `off`, `low`, `medium`, `high`, `xhigh`, or `max` value, or the nearest one the template quotes when it quotes several. A template that does not quote `max` gets `xhigh` for it. If the template raises, the next nearest is tried. Both are undefined when effort is omitted, except that a template that reads no `enable_thinking` gets the name it quotes for no effort (`off`, `none`, `no_think`) when thinking is off.
 - `tools` and `builtin_tools`: present only when the request carries tool schemas.
 - `token_break`: writes nothing, and the text before it is tokenized apart from the text after it, for models whose own encoder does so.
 

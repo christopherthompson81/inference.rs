@@ -369,6 +369,9 @@ const IFM_REASONING_FIELDS: [&str; 5] = [
 const IFM_LEAST_EFFORT: &str = "low";
 // what templates that name no effort call it
 const NO_EFFORT_NAMES: [&str; 3] = ["off", "none", "no_think"];
+// what templates call their `thinking_mode` on and off
+const THINKING_MODES: [&str; 2] = ["enabled", "thinking"];
+const NO_THINKING_MODES: [&str; 2] = ["disabled", "chat"];
 const EFFORTS: [ReasoningEffort; 5] = [
     ReasoningEffort::Low,
     ReasoningEffort::Medium,
@@ -862,17 +865,22 @@ impl TemplateInputs {
     }
 }
 
+fn quotes(template: &str, name: &str) -> bool {
+    ['\'', '"']
+        .iter()
+        .any(|quote| template.contains(&format!("{quote}{name}{quote}")))
+}
+
+fn first_quoted(template: &str, names: &[&'static str]) -> Option<&'static str> {
+    names.iter().copied().find(|name| quotes(template, name))
+}
+
 /// The names to try `effort` under, best first: its own, then the nearest others, the higher of two as near. Only those
 /// `template` quotes count where it quotes several (one alone is a default); a template may still raise on some.
 fn effort_names(template: &str, effort: ReasoningEffort) -> Vec<&'static str> {
-    let quotes = |name: &str| {
-        ['\'', '"']
-            .iter()
-            .any(|quote| template.contains(&format!("{quote}{name}{quote}")))
-    };
+    let quotes = |name: &str| quotes(template, name);
     if effort.is_off() {
-        let name = NO_EFFORT_NAMES.into_iter().find(|name| quotes(name));
-        return vec![name.unwrap_or(effort.as_str())];
+        return vec![first_quoted(template, &NO_EFFORT_NAMES).unwrap_or(effort.as_str())];
     }
     // a template that takes any name says nothing of `max`, and more models are trained on `xhigh`
     let effort = match effort {
@@ -1058,6 +1066,7 @@ pub fn render_chat_template(
     let atem_effort =
         is_atem_tool_template(&resolved_template) && resolved_template.contains(ATEM_EFFORT_MARKER);
     let ifm = crate::reasoning_parsers::tag_based::is_ifm_think_template(&resolved_template);
+    let has_toggle = tmpl.undeclared_variables(false).contains("enable_thinking");
     let efforts = if ifm && thinking_off {
         vec![Value::from(IFM_LEAST_EFFORT)]
     } else if inkling && thinking_off {
@@ -1065,12 +1074,29 @@ pub fn render_chat_template(
     } else if atem_effort && thinking_off {
         vec![Value::from(ATEM_LEAST_EFFORT)]
     } else if let Some(effort) = reasoning_controls.reasoning_effort {
-        effort_names(&resolved_template, effort)
-            .into_iter()
-            .map(Value::from)
-            .collect()
+        let names = effort_names(&resolved_template, effort).into_iter();
+        // a template that refuses every name for no effort still has its toggle
+        let toggle_alone = (thinking_off && has_toggle).then_some(Value::UNDEFINED);
+        names.map(Value::from).chain(toggle_alone).collect()
+    } else if thinking_off
+        && !has_toggle
+        && let Some(name) = first_quoted(&resolved_template, &NO_EFFORT_NAMES)
+    {
+        vec![Value::from(name)]
     } else {
         vec![Value::UNDEFINED]
+    };
+    // a mode wins over the toggle where a template reads both
+    let thinking_mode = match reasoning_controls.enable_thinking {
+        Some(on) if !has_toggle => {
+            let names = if on {
+                THINKING_MODES
+            } else {
+                NO_THINKING_MODES
+            };
+            first_quoted(&resolved_template, &names).map_or(Value::UNDEFINED, Value::from)
+        }
+        _ => Value::UNDEFINED,
     };
     // Seed-OSS reads thinking off as a zero budget; left undefined, its template thinks without one
     let thinking_budget = if thinking_off {
@@ -1119,6 +1145,8 @@ pub fn render_chat_template(
         builtin_tools => builtin_tools,
         // undefined where nobody asked, so the template's own default holds
         enable_thinking => reasoning_controls.enable_thinking.map_or(Value::UNDEFINED, Value::from),
+        thinking => reasoning_controls.enable_thinking.map_or(Value::UNDEFINED, Value::from),
+        thinking_mode => thinking_mode,
         thinking_budget => &thinking_budget,
         token_break => TOKEN_BREAK.to_string(),
     };
@@ -1900,6 +1928,102 @@ mod tests {
             assert_eq!(render(source, None, Some(ReasoningEffort::Low)), "on");
             assert_eq!(render(source, None, Some(ReasoningEffort::Off)), "off");
         }
+    }
+
+    #[test]
+    fn templates_without_a_thinking_toggle_are_told_that_thinking_is_off() {
+        let render = |source: &str, enable_thinking, effort| {
+            apply_chat_template_to(
+                vec![user_text_message("hello")],
+                true,
+                enable_thinking,
+                effort,
+                &ChatTemplateValue(Either::Left(source.to_string())),
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap()
+        };
+        // each template with what it renders unasked, on and off
+        for (source, unasked, on, off) in [
+            // Hy4
+            (
+                "{% if not reasoning_effort is defined %}{% set reasoning_effort = 'high' %}\
+                 {% elif reasoning_effort not in ['no_think', 'high'] %}{{ raise_exception('effort') }}{% endif %}\
+                 {{ reasoning_effort }}",
+                "high",
+                "high",
+                "no_think",
+            ),
+            // Cohere North
+            (
+                "{%- set reasoning = reasoning if reasoning is not undefined else (false if reasoning_effort is \
+                 defined and reasoning_effort | lower == \"none\" else true) -%}{{ reasoning }}",
+                "True",
+                "True",
+                "False",
+            ),
+            // no name for no effort: nothing it would not know
+            (
+                "{{ reasoning_effort | default('medium') }}",
+                "medium",
+                "medium",
+                "medium",
+            ),
+            // Kimi K2.5
+            (
+                "{% if thinking is defined and thinking is false %}off{% else %}on{% endif %}",
+                "on",
+                "on",
+                "off",
+            ),
+            // DeepSeek V3.2-Exp
+            (
+                "{% if not thinking is defined %}{% set thinking = false %}{% endif %}{{ thinking }}",
+                "False",
+                "True",
+                "False",
+            ),
+            // MiniMax M3
+            (
+                "{% if thinking_mode is defined and thinking_mode == \"disabled\" %}off\
+                 {% elif thinking_mode is defined and thinking_mode == \"enabled\" %}on{% else %}adaptive{% endif %}",
+                "adaptive",
+                "on",
+                "off",
+            ),
+            // DeepSeek V3.2
+            (
+                "{% if not thinking_mode is defined %}{% set thinking_mode = \"thinking\" %}{% endif %}\
+                 {% if thinking_mode not in [\"chat\", \"thinking\"] %}{{ raise_exception(thinking_mode) }}{% endif %}\
+                 {{ thinking_mode }}",
+                "thinking",
+                "thinking",
+                "chat",
+            ),
+            // a toggle comes first: DeepSeek V4.1 reads its mode from it
+            (
+                "{% if thinking_mode is not defined %}{% set thinking_mode = \"thinking\" if enable_thinking else \"chat\" %}\
+                 {% else %}{% set thinking_mode = \"given\" %}{% endif %}\
+                 {{ thinking_mode }} {{ reasoning_effort | default('no effort') }}{# 'none' #}",
+                "chat no effort",
+                "thinking no effort",
+                "chat no effort",
+            ),
+        ] {
+            assert_eq!(render(source, None, None), unasked, "{source}");
+            assert_eq!(render(source, Some(true), None), on, "{source}");
+            assert_eq!(render(source, Some(false), None), off, "{source}");
+        }
+        // DeepSeek V4.1's first release
+        let checked = "{% if reasoning_effort is defined and reasoning_effort not in ['low', 'high'] %}\
+                       {{ raise_exception(reasoning_effort) }}{% endif %}{{ enable_thinking }}";
+        assert_eq!(render(checked, None, Some(ReasoningEffort::Off)), "False");
+        let kimi = "{% if thinking is defined and thinking is false %}off{% else %}on{% endif %}";
+        assert_eq!(render(kimi, None, Some(ReasoningEffort::Off)), "off");
+        assert_eq!(render(kimi, None, Some(ReasoningEffort::Low)), "on");
     }
 
     // EXAONE 4's template skips its system turn with `continue` and passes json.dumps' `ensure_ascii`
