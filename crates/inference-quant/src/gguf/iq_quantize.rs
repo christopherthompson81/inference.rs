@@ -1177,7 +1177,7 @@ fn quantize_nvfp4_block(
     }
 }
 
-// ggml's Q1_0, Q2_0, TQ1_0 and TQ2_0 encoders (ik_llama.cpp's are the same) weigh nothing by the imatrix
+// ggml's sign, ternary and two-bit encoders (ik_llama.cpp's are the same) weigh nothing by the imatrix
 fn quantize_q1_0_block(x: &[f32], _: Option<&[f32]>, out: &mut [u8], _: Quantizer) {
     let b = q1_q2::quantize_q1_0(x.try_into().expect("a whole Q1_0 block"));
     out[..2].copy_from_slice(&b.d.to_le_bytes());
@@ -1204,6 +1204,24 @@ fn quantize_tq2_0_block(x: &[f32], _: Option<&[f32]>, out: &mut [u8], _: Quantiz
     let (qs, d) = out.split_at_mut(b.qs.len());
     qs.copy_from_slice(&b.qs);
     d.copy_from_slice(&b.d.to_le_bytes());
+}
+
+fn quantize_ptq1_0_block(x: &[f32], _: Option<&[f32]>, out: &mut [u8], _: Quantizer) {
+    let b = tq::quantize_ptq1_0(x.try_into().expect("a whole PTQ1_0 block"));
+    write_ptq1_0(&b, out);
+}
+
+pub(super) fn write_ptq1_0(b: &tq::BlockPtq1_0, out: &mut [u8]) {
+    let (qs, rest) = out.split_at_mut(b.qs.len());
+    let (qh, d) = rest.split_at_mut(b.qh.len());
+    qs.copy_from_slice(&b.qs);
+    qh.copy_from_slice(&b.qh);
+    d.copy_from_slice(&b.d.to_le_bytes());
+}
+
+fn quantize_pq2_0_block(x: &[f32], _: Option<&[f32]>, out: &mut [u8], _: Quantizer) {
+    let b = q1_q2::quantize_pq2_0(x.try_into().expect("a whole PQ2_0 block"));
+    out.copy_from_slice(&b);
 }
 
 type BlockEncoder = fn(&[f32], Option<&[f32]>, &mut [u8], Quantizer);
@@ -1242,6 +1260,8 @@ pub fn can_quantize(ty: GgufType) -> bool {
             | GgufType::Q2_0
             | GgufType::Tq1_0
             | GgufType::Tq2_0
+            | GgufType::Ptq1_0
+            | GgufType::Pq2_0
     )
 }
 
@@ -1385,6 +1405,16 @@ pub fn quantize_rows(
             cols / tq::QK_TQ * tq::TQ2_0_BLOCK_BYTES,
             Some(quantize_tq2_0_block),
         ),
+        GgufType::Ptq1_0 => (
+            tq::QK_PTQ1_0,
+            cols / tq::QK_PTQ1_0 * tq::PTQ1_0_BLOCK_BYTES,
+            Some(quantize_ptq1_0_block),
+        ),
+        GgufType::Pq2_0 => (
+            q1_q2::QK_PQ2_0,
+            cols / q1_q2::QK_PQ2_0 * q1_q2::PQ2_0_BLOCK_BYTES,
+            Some(quantize_pq2_0_block),
+        ),
         other => inference_tensor::bail!("{other:?} has no quantizer here"),
     };
     if requires_imatrix(ty) && imatrix.is_none() {
@@ -1425,6 +1455,9 @@ pub fn quantize_rows(
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    use super::super::{convert, raw::dequantize_rows};
     use super::*;
 
     fn values(n: usize, seed: u32) -> Vec<f32> {
@@ -1596,12 +1629,55 @@ mod tests {
             GgufType::Q2_0,
             GgufType::Tq1_0,
             GgufType::Tq2_0,
+            GgufType::Ptq1_0,
         ]
         .into_iter()
         .chain(LOW_BIT)
         {
             let (_, back) = rms_error(ty, 256, &x, Some(&imatrix));
             assert!(back.iter().all(|v| *v == 0.0), "{ty:?}");
+        }
+    }
+
+    // Rows and blocks from llama.cpp's and ik_llama.cpp's encoders (tests/fixtures/gguf_low_bit/make_goldens.py)
+    const LOW_BIT_GOLDENS: &str = include_str!("../../tests/fixtures/gguf_low_bit/goldens.json");
+
+    #[derive(inference_json::FromJson)]
+    struct LowBitGolden {
+        ty: String,
+        values: String,
+        blocks: String,
+        decoded: String,
+    }
+
+    fn low_bit_encoders_write_the_references_bytes() {
+        let decode = |text: &str| STANDARD.decode(text).expect("base64");
+        let goldens: Vec<LowBitGolden> =
+            serde_json::from_str(LOW_BIT_GOLDENS).expect("valid goldens");
+        assert_eq!(goldens.len(), 5);
+        for golden in goldens {
+            let floats = |text: &str| {
+                let bytes = decode(text);
+                let floats = bytes.as_chunks::<4>().0.iter();
+                floats.map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>()
+            };
+            let ty = super::super::requantize::writable_type(&golden.ty).expect("a written type");
+            let (x, want) = (floats(&golden.values), decode(&golden.blocks));
+            let cols = x.len() / 2;
+            let got = quantize_rows(ty, cols, &x, None, Quantizer::LlamaCpp).unwrap();
+            assert!(got == want, "{ty:?} encodes other bytes");
+            let (ty, bytes) = match ty {
+                GgufType::Pq2_0 => (
+                    GgufType::Q2_0,
+                    convert::convert(ty.id(), cols, &want).unwrap(),
+                ),
+                ty => (ty, want),
+            };
+            let decoded = dequantize_rows(ty, cols, &bytes).unwrap();
+            assert!(
+                decoded == floats(&golden.decoded),
+                "{ty:?} decodes other values"
+            );
         }
     }
 
@@ -1614,7 +1690,11 @@ mod tests {
     // One test process so every check shares the OnceLock lattice and trellis tables.
     #[test]
     fn iq_quantize_checks() {
-        let cases: [(&str, fn()); 7] = [
+        let cases: [(&str, fn()); 8] = [
+            (
+                "low_bit_encoders_write_the_references_bytes",
+                low_bit_encoders_write_the_references_bytes,
+            ),
             (
                 "rows_round_trip_through_the_dequantizers",
                 rows_round_trip_through_the_dequantizers,

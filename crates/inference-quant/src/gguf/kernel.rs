@@ -69,6 +69,10 @@ pub enum GgufType {
     Q1_0,
     /// 2-bit symmetric quantization (ggml type 42): 64 2-bit codes with f16 amax scale (18 bytes / block).
     Q2_0,
+    /// Prism's ternary quantization (ggml type 143): 128 values packed as TQ1_0's are (28 bytes / block).
+    Ptq1_0,
+    /// Q2_0 with one scale to 128 values (ggml type 142). Only written as this type: it loads as Q2_0.
+    Pq2_0,
     /// E4M3 bytes (ggml type 43), scaled by the F32 tensor beside them. Only written as this type: they load as FP8 layers,
     /// which no block kernel reads.
     F8E4M3,
@@ -108,7 +112,7 @@ impl From<GgmlDType> for GgufType {
 
 impl GgufType {
     /// The types only our own kernels read; Candle cannot hold them in a `QTensor`.
-    pub const RAW_BLOCKS: [Self; 30] = [
+    pub const RAW_BLOCKS: [Self; 31] = [
         Self::Iq4Nl,
         Self::Iq4Xs,
         Self::Iq2Xxs,
@@ -139,6 +143,7 @@ impl GgufType {
         Self::Q2_0,
         Self::Tq1_0,
         Self::Tq2_0,
+        Self::Ptq1_0,
     ];
 
     /// The ggml type id, as stored in a GGUF tensor header.
@@ -174,6 +179,8 @@ impl GgufType {
             Self::Q1_0 => 41,
             Self::Q2_0 => 42,
             Self::F8E4M3 => 43,
+            Self::Pq2_0 => 142,
+            Self::Ptq1_0 => 143,
             Self::BF16 => 30,
             Self::Iq2Kt => 153,
             Self::Iq3Kt => 154,
@@ -266,6 +273,7 @@ impl GgufType {
             Self::Tq2_0 => K::Tq2_0,
             Self::Q1_0 => K::Q1_0,
             Self::Q2_0 => K::Q2_0,
+            Self::Ptq1_0 => K::Ptq1_0,
             _ => return None,
         })
     }
@@ -294,9 +302,17 @@ impl GgufType {
         matches!(self, Self::Iq1Kt | Self::Iq2Kt | Self::Iq3Kt | Self::Iq4Kt)
     }
 
+    /// The ternary types close their blocks with the f16 scale, where most others open with it.
+    pub fn scale_ends_block(self) -> bool {
+        matches!(self, Self::Tq1_0 | Self::Tq2_0 | Self::Ptq1_0)
+    }
+
     /// ik_llama.cpp's non-trellis types, dequantized a row at a time by `iqk_dequant`.
     pub fn is_iqk(self) -> bool {
-        self.id() >= IQK_FIRST_ID && !self.is_trellis() && !self.is_expert_tiled()
+        self.id() >= IQK_FIRST_ID
+            && !matches!(self, Self::Ptq1_0 | Self::Pq2_0)
+            && !self.is_trellis()
+            && !self.is_expert_tiled()
     }
 
     /// The tile orders expert stacks take on the GPU for the tensor-core kernels (`*_tiled` modules).

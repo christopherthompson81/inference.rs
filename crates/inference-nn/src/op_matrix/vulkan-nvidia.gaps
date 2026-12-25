@@ -19,6 +19,16 @@ bf16_3_rows f16 widened:convert_f16,widen_f16
 bf16_8_rows f16 widened:convert_f16,widen_f16
 bf16_70_rows f16 widened:convert_f16,widen_f16
 bf16_200_rows f16 widened:convert_f16,widen_f16
+experts_pq2_0_1_tokens bf16 widened:convert_bf16
+experts_pq2_0_1_tokens f16 widened:convert_f16
+experts_pq2_0_3_tokens bf16 widened:convert_bf16
+experts_pq2_0_3_tokens f16 widened:convert_f16
+experts_pq2_0_8_tokens bf16 widened:convert_bf16
+experts_pq2_0_8_tokens f16 widened:convert_f16
+experts_pq2_0_70_tokens bf16 widened:convert_bf16
+experts_pq2_0_70_tokens f16 widened:convert_f16
+experts_pq2_0_200_tokens bf16 widened:convert_bf16
+experts_pq2_0_200_tokens f16 widened:convert_f16
 attn_f32_values_d128_g1 bf16 widened:convert_bf16
 attn_f32_values_d128_g1 f16 widened:convert_f16,widen_f16
 attn_qsa_scores_d64 bf16 widened:convert_bf16

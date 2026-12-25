@@ -1,13 +1,18 @@
 //! Symmetric low-bit block codecs matching mainline llama.cpp's `ggml-quants.c`:
 //! - `Q1_0` (type 41, 1-bit sign with L1-mean scale, 18 bytes / 128 values)
 //! - `Q2_0` (type 42, 2-bit symmetric with amax scale, 18 bytes / 64 values)
+//! - `PQ2_0` (type 142, `Q2_0` with one scale to 128 values, 34 bytes)
 
 use half::f16;
+
+use super::tq::amax_scale;
 
 pub const QK1_0: usize = 128;
 pub const Q1_0_BLOCK_BYTES: usize = 18;
 pub const QK2_0: usize = 64;
 pub const Q2_0_BLOCK_BYTES: usize = 18;
+pub const QK_PQ2_0: usize = 128;
+pub const PQ2_0_BLOCK_BYTES: usize = 34;
 
 /// One `Q1_0` block: 128 sign bits packed LSB-first in `qs` + `f16` mean-abs scale `d`.
 #[repr(C)]
@@ -51,19 +56,34 @@ pub fn dequantize_q1_0(blk: &BlockQ1_0, out: &mut [f32; QK1_0]) {
     }
 }
 
+// 2-bit codes of `xs` over its largest magnitude, which is returned
+fn pack_crumbs(xs: &[f32], qs: &mut [u8]) -> f16 {
+    let (d, id) = amax_scale(xs);
+    for (four, byte) in xs.as_chunks::<4>().0.iter().zip(qs) {
+        *byte = four.iter().enumerate().fold(0, |b, (j, &v)| {
+            let q = (v * id).round().clamp(-1.0, 2.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let code = (q + 1.0) as u8;
+            b | (code << (j * 2))
+        });
+    }
+    d
+}
+
 /// Quantizes 64 `f32` values into a `Q2_0` block matching `quantize_row_q2_0_ref`.
 pub fn quantize_q2_0(xs: &[f32; QK2_0]) -> BlockQ2_0 {
-    let amax = xs.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
-    let id = if amax > 0.0 { 1.0 / amax } else { 0.0 };
-    let d = f16::from_f32(amax);
-    let mut qs = [0u8; QK2_0 / 4];
-    for (j, &v) in xs.iter().enumerate() {
-        let q = (v * id).round().clamp(-1.0, 2.0);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let code = (q + 1.0) as u8;
-        qs[j / 4] |= code << ((j % 4) * 2);
-    }
+    let mut qs = [0; QK2_0 / 4];
+    let d = pack_crumbs(xs, &mut qs);
     BlockQ2_0 { d, qs }
+}
+
+/// Quantizes 128 `f32` values into a `PQ2_0` block (its f16 scale, then its codes) matching `quantize_row_pq2_0_ref`.
+pub fn quantize_pq2_0(xs: &[f32; QK_PQ2_0]) -> [u8; PQ2_0_BLOCK_BYTES] {
+    let mut out = [0; PQ2_0_BLOCK_BYTES];
+    let (scale, qs) = out.split_at_mut(size_of::<f16>());
+    let d = pack_crumbs(xs, qs);
+    scale.copy_from_slice(&d.to_le_bytes());
+    out
 }
 
 /// Dequantizes a `Q2_0` block into 64 `f32` values matching `dequantize_row_q2_0`.

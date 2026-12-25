@@ -322,6 +322,7 @@ static __device__ __forceinline__ int ggml_cuda_tq2_0_unpack4(const uint32_t q, 
 
 #define VDR_Q1_0_Q8_1_MMQ 4
 #define VDR_Q2_0_Q8_1_MMQ 2
+#define VDR_PTQ1_0_Q8_1_MMQ 4
 
 #define VDR_MXFP4_Q8_1_MMVQ 2
 #define VDR_MXFP4_Q8_1_MMQ  4

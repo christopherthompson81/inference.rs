@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 100;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 102;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -117,6 +117,10 @@ pub enum CanonicalGgufArchitecture {
     Beam,
     Maple,
     BitNet,
+    /// `BitNet`, as Microsoft's bitnet.cpp writes it
+    BitNetB158,
+    /// `BitNet`, as ik_llama.cpp writes it
+    BitNet25,
 }
 
 impl CanonicalGgufArchitecture {
@@ -222,6 +226,8 @@ impl CanonicalGgufArchitecture {
             Self::Beam => "beam",
             Self::Maple => "maple",
             Self::BitNet => "bitnet",
+            Self::BitNetB158 => "bitnet-b1.58",
+            Self::BitNet25 => "bitnet-25",
         }
     }
 }
@@ -337,6 +343,8 @@ impl FromStr for CanonicalGgufArchitecture {
             "beam" => Ok(Self::Beam),
             "maple" => Ok(Self::Maple),
             "bitnet" => Ok(Self::BitNet),
+            "bitnet-b1.58" => Ok(Self::BitNetB158),
+            "bitnet-25" => Ok(Self::BitNet25),
             _ => Err(NormalGgufRegistryError::UnknownArchitecture(
                 value.to_string(),
             )),
@@ -694,6 +702,8 @@ const QWEN4EXP_TENSORS: &[&str] = QWEN35_MOE_TENSORS;
 const SHORTCONV_TENSORS: &[&str] = &[".shortconv.conv.", ".shortconv.in_proj."];
 
 const GLM_MROPE_UNSUPPORTED: &[&str] = &[];
+// weights stored under a signed Hadamard rotation (Ternary-Bonsai 2): without rotating the activations they give noise
+const COMMON_UNSUPPORTED: &[&str] = &["prism.hadamard.version"];
 
 const LLAMA_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::Llama,
@@ -1513,6 +1523,22 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
+        architecture: CanonicalGgufArchitecture::BitNetB158,
+        compatible_loaders: BITNET_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::BitNet25,
+        compatible_loaders: BITNET_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
         architecture: CanonicalGgufArchitecture::Exaone,
         compatible_loaders: EXAONE_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
@@ -2267,7 +2293,11 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     },
     NativeModelAdapter {
         loader: NormalLoaderType::BitNet,
-        architectures: &[CanonicalGgufArchitecture::BitNet],
+        architectures: &[
+            CanonicalGgufArchitecture::BitNet,
+            CanonicalGgufArchitecture::BitNetB158,
+            CanonicalGgufArchitecture::BitNet25,
+        ],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
@@ -2420,7 +2450,7 @@ impl GgufSchema {
             }
         }
 
-        for pattern in self.unsupported_metadata {
+        for pattern in COMMON_UNSUPPORTED.iter().chain(self.unsupported_metadata) {
             if descriptor.has_metadata(pattern) {
                 return Err(NormalGgufRegistryError::UnsupportedMetadata {
                     architecture: self.architecture,
@@ -3003,6 +3033,17 @@ mod tests {
             valid_fixture(schema, &["{arch}.attention.temperature_scale"], &[]);
         let descriptor = descriptor_from_fixture(schema, &metadata, &tensors);
         assert!(schema.validate(&descriptor).is_ok());
+
+        let schema = schema_for(CanonicalGgufArchitecture::Qwen3);
+        let (metadata, tensors) = valid_fixture(schema, &["prism.hadamard.version"], &[]);
+        let descriptor = descriptor_from_fixture(schema, &metadata, &tensors);
+        assert!(matches!(
+            schema.validate(&descriptor),
+            Err(NormalGgufRegistryError::UnsupportedMetadata {
+                pattern: "prism.hadamard.version",
+                ..
+            })
+        ));
     }
 
     #[test]

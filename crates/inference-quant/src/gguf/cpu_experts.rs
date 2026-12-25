@@ -714,11 +714,7 @@ mod tests {
                     continue;
                 }
                 // the ternary types' scale ends the block
-                let at = if matches!(ty, GgufType::Tq1_0 | GgufType::Tq2_0) {
-                    size - 2
-                } else {
-                    0
-                };
+                let at = if ty.scale_ends_block() { size - 2 } else { 0 };
                 block[at..at + 2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
                 if matches!(ty, GgufType::Q4_1 | GgufType::Q5_1) {
                     block[2..4].copy_from_slice(&half::f16::from_f32(-8.0 * d).to_le_bytes());
@@ -761,7 +757,7 @@ mod tests {
 
     // the expert types each test runs, with the experts' width: Unsloth's 35B-A3B mix, IQ4_KSS and IQ4_KS throughout
     // (their rows carry a scale), and Unsloth's Flash-Next mixes (IQ4_NL or Q8_0 down over 640)
-    const TYPE_SETS: [([GgufType; 2], usize); 12] = [
+    const TYPE_SETS: [([GgufType; 2], usize); 13] = [
         ([GgufType::Iq3S, GgufType::Iq4Xs], INTER),
         ([GgufType::Iq4Kss, GgufType::Iq4Kss], INTER),
         ([GgufType::Iq4Ks, GgufType::Iq4Ks], INTER),
@@ -779,6 +775,7 @@ mod tests {
         // the symmetric 1- and 2-bit types
         ([GgufType::Q1_0, GgufType::Q2_0], INTER_32),
         ([GgufType::Tq1_0, GgufType::Tq2_0], INTER),
+        ([GgufType::Ptq1_0, GgufType::Ptq1_0], INTER_32),
     ];
 
     fn check_against_dense(tokens: usize, routes: &[CpuExpertRoute]) -> Result<()> {

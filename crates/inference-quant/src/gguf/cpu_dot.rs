@@ -37,6 +37,12 @@ const TQ1_0_QH: usize = 48;
 const TQ1_0_D: usize = 52;
 const TQ2_0_BYTES: usize = 66;
 const TQ2_0_D: usize = 64;
+// PTQ1_0: TQ1_0's packing over 128 values, 16 bytes, 8 more and 2 of four digits
+const PTQ1_0_BYTES: usize = 28;
+const PTQ1_0_QS8: usize = 16;
+const PTQ1_0_QH: usize = 24;
+const PTQ1_0_D: usize = 26;
+const PTQ1_0_VALUES: usize = 128;
 // the least fractions of 256 whose leading base-3 digit is 1 and 2
 const TRIT_ONE: u8 = 86;
 const TRIT_TWO: u8 = 171;
@@ -124,6 +130,28 @@ fn lowbit_generic<const BITS: usize>(row: &[u8], ys: &[Q8Block32]) -> f32 {
                         .sum::<i32>();
                     d * y.d * sum as f32
                 })
+        })
+        .sum()
+}
+
+fn ptq1_0_generic(row: &[u8], ys: &[Q8Block32]) -> f32 {
+    row.as_chunks::<PTQ1_0_BYTES>()
+        .0
+        .iter()
+        .zip(ys.as_chunks::<{ PTQ1_0_VALUES / QK32 }>().0)
+        .flat_map(|(block, ys)| {
+            let d = f16_at(block, PTQ1_0_D);
+            let runs = [0, PTQ1_0_QS8, PTQ1_0_QH, PTQ1_0_D];
+            let codes = trit_codes::<PTQ1_0_VALUES>(block, runs);
+            std::array::from_fn::<_, { PTQ1_0_VALUES / QK32 }, _>(|h| {
+                let y = &ys[h];
+                let sum = codes[h * QK32..]
+                    .iter()
+                    .zip(&y.qs)
+                    .map(|(&c, &q)| (i32::from(c) - 1) * i32::from(q))
+                    .sum::<i32>();
+                d * y.d * sum as f32
+            })
         })
         .sum()
 }
@@ -264,6 +292,7 @@ pub(crate) fn supports_32(ty: GgufType) -> bool {
             | GgufType::Mxfp4
             | GgufType::Q1_0
             | GgufType::Q2_0
+            | GgufType::Ptq1_0
     )
 }
 
@@ -306,6 +335,7 @@ pub(crate) fn vec_dot_32_x4(ty: GgufType, row: &[u8], ys: [&[Q8Block32]; 4]) -> 
             GgufType::Mxfp4 => return unsafe { avx2::mxfp4_32(row, ys) },
             GgufType::Q1_0 => return unsafe { avx2::lowbit_32::<1, 4>(row, ys) },
             GgufType::Q2_0 => return unsafe { avx2::lowbit_32::<2, 4>(row, ys) },
+            GgufType::Ptq1_0 => return unsafe { avx2::ptq1_0_32(row, ys) },
             _ => {}
         }
     }
@@ -347,6 +377,7 @@ pub(crate) fn vec_dot_32(ty: GgufType, row: &[u8], ys: &[Q8Block32]) -> f32 {
             GgufType::Mxfp4 => return unsafe { avx2::mxfp4_32(row, [ys]) }[0],
             GgufType::Q1_0 => return unsafe { avx2::lowbit_32::<1, 1>(row, [ys]) }[0],
             GgufType::Q2_0 => return unsafe { avx2::lowbit_32::<2, 1>(row, [ys]) }[0],
+            GgufType::Ptq1_0 => return unsafe { avx2::ptq1_0_32(row, [ys]) }[0],
             _ => {}
         }
     }
@@ -382,6 +413,7 @@ fn vec_dot_32_generic(ty: GgufType, row: &[u8], ys: &[Q8Block32]) -> f32 {
             .sum(),
         GgufType::Q1_0 => lowbit_generic::<1>(row, ys),
         GgufType::Q2_0 => lowbit_generic::<2>(row, ys),
+        GgufType::Ptq1_0 => ptq1_0_generic(row, ys),
         GgufType::Iq4Nl => row
             .as_chunks::<IQ4_NL_BYTES>()
             .0
@@ -607,13 +639,15 @@ fn ternary_generic(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
 }
 
 fn tq1_0_codes(block: &[u8]) -> [u8; QK_K] {
-    let mut codes = [0u8; QK_K];
+    trit_codes(block, [0, TQ1_0_QS16, TQ1_0_QH, TQ1_0_D])
+}
+
+// the codes of three runs of bytes, two of five base-3 digits and one of four, that start and end at `runs`
+fn trit_codes<const N: usize>(block: &[u8], runs: [usize; 4]) -> [u8; N] {
+    let mut codes = [0u8; N];
     let mut at = 0;
-    for (bytes, digits) in [
-        (0..TQ1_0_QS16, 5),
-        (TQ1_0_QS16..TQ1_0_QH, 5),
-        (TQ1_0_QH..TQ1_0_D, 4),
-    ] {
+    for (run, digits) in [5, 5, 4].into_iter().enumerate() {
+        let bytes = runs[run]..runs[run + 1];
         let mut scale = 1u8;
         for _ in 0..digits {
             for &b in &block[bytes.clone()] {
@@ -909,10 +943,10 @@ mod avx2 {
         IQ3_S_QH, IQ3_S_QS, IQ3_S_SCALES, IQ3_S_SIGNS, IQ3S_GRID, IQ4_KS_BYTES, IQ4_KSS_BYTES,
         IQ4_KSS_ROW_SCALE, IQ4_KSS_SHIFT, IQ4_NL_BYTES, IQ4_XS_BYTES, IQ4_XS_QS, KVALUES_FP4,
         KVALUES_IQ4NL, LOWBIT_BYTES, MXFP4_BYTES, NVFP4_BYTES, NVFP4_SCALES, NVFP4_SUB_BLOCK,
-        PREFETCH_AHEAD, Q4_0_BYTES, Q4_0_OFFSET, Q5_0_BYTES, Q5_0_OFFSET, Q5_0_QH, Q5_0_QS,
-        Q8_0_BYTES, Q8Block32, TQ1_0_BYTES, TQ1_0_D, TQ1_0_QH, TQ1_0_QS16, TQ2_0_BYTES, TQ2_0_D,
-        TRIT_ONE, TRIT_TWO, TileRow, UE4M3_HALF, e8m0_to_f32_half, f16_at, iq2_xxs_words,
-        iq4_xs_sub_scale, row_scale,
+        PREFETCH_AHEAD, PTQ1_0_BYTES, PTQ1_0_D, PTQ1_0_QH, PTQ1_0_QS8, PTQ1_0_VALUES, Q4_0_BYTES,
+        Q4_0_OFFSET, Q5_0_BYTES, Q5_0_OFFSET, Q5_0_QH, Q5_0_QS, Q8_0_BYTES, Q8Block32, QK32,
+        TQ1_0_BYTES, TQ1_0_D, TQ1_0_QH, TQ1_0_QS16, TQ2_0_BYTES, TQ2_0_D, TRIT_ONE, TRIT_TWO,
+        TileRow, UE4M3_HALF, e8m0_to_f32_half, f16_at, iq2_xxs_words, iq4_xs_sub_scale, row_scale,
     };
 
     // byte b of each 32-bit sign word spread over lanes 8b..8b+8, then each lane's bit
@@ -1382,15 +1416,35 @@ mod avx2 {
                 } else {
                     decode_crumbs(qs)
                 };
-                let magnitude = _mm256_abs_epi8(w);
-                for t in 0..T {
-                    let y = &ys[t][per_block * b + h];
-                    // |w| <= 2 against |y| <= 127: a pair sum stays within i16
-                    let p16 = _mm256_maddubs_epi16(magnitude, _mm256_sign_epi8(load_q8(&y.qs), w));
-                    let sum = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
-                    acc[t] =
-                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), _mm256_set1_ps(d * y.d), acc[t]);
-                }
+                small_dots(w, d, ys.map(|y| &y[per_block * b + h]), &mut acc);
+            }
+        }
+        acc.map(|a| hsum(a))
+    }
+
+    // adds the products of 32 weights of magnitude at most 2 with each of `T` activation blocks
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn small_dots<const T: usize>(w: __m256i, d: f32, ys: [&Q8Block32; T], acc: &mut [__m256; T]) {
+        let magnitude = _mm256_abs_epi8(w);
+        for (y, acc) in ys.into_iter().zip(acc) {
+            // |w| <= 2 against |y| <= 127: a pair sum stays within i16
+            let p16 = _mm256_maddubs_epi16(magnitude, _mm256_sign_epi8(load_q8(&y.qs), w));
+            let sum = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+            *acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), _mm256_set1_ps(d * y.d), *acc);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn ptq1_0_32<const T: usize>(row: &[u8], ys: [&[Q8Block32]; T]) -> [f32; T] {
+        let mut acc = [_mm256_setzero_ps(); T];
+        for (b, block) in row.as_chunks::<PTQ1_0_BYTES>().0.iter().enumerate() {
+            prefetch_ahead(block, 1);
+            let d = f16_at(block, PTQ1_0_D);
+            let codes = ptq1_0_codes(block);
+            for (h, codes) in codes.into_iter().enumerate() {
+                let w = _mm256_sub_epi8(codes, _mm256_set1_epi8(1));
+                small_dots(w, d, ys.map(|y| &y[PTQ1_0_VALUES / QK32 * b + h]), &mut acc);
             }
         }
         acc.map(|a| hsum(a))
@@ -1742,39 +1796,71 @@ mod avx2 {
         }
     }
 
-    // sub-block `ib32` of an IQ2_XXS block: its 32 unsigned grid values, their signs as +1 / -1 bytes, and its scale
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn trits_tripled(x: __m256i) -> __m256i {
+        _mm256_add_epi8(_mm256_add_epi8(x, x), x)
+    }
+
+    // the leading base-3 digit of each byte, a fraction of 256
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn leading_trits(x: __m256i) -> __m256i {
+        // each compare that holds is -1
+        let ge =
+            |least: u8| _mm256_cmpeq_epi8(_mm256_max_epu8(x, _mm256_set1_epi8(least as i8)), x);
+        _mm256_abs_epi8(_mm256_add_epi8(ge(TRIT_ONE), ge(TRIT_TWO)))
+    }
+
     #[target_feature(enable = "avx2,fma")]
     fn tq1_0_codes(block: &[u8; TQ1_0_BYTES]) -> [__m256i; 8] {
-        let triple = |x: __m256i| _mm256_add_epi8(_mm256_add_epi8(x, x), x);
-        let (one, two) = (
-            _mm256_set1_epi8(TRIT_ONE as i8),
-            _mm256_set1_epi8(TRIT_TWO as i8),
-        );
-        // each compare that holds is -1
-        let code = |x: __m256i| {
-            let ge = |least: __m256i| _mm256_cmpeq_epi8(_mm256_max_epu8(x, least), x);
-            _mm256_abs_epi8(_mm256_add_epi8(ge(one), ge(two)))
-        };
         let mut codes = [_mm256_setzero_si256(); 8];
         let mut x = load(block);
         for c in &mut codes[..5] {
-            *c = code(x);
-            x = triple(x);
+            *c = leading_trits(x);
+            x = trits_tripled(x);
         }
         // the 16-byte run's digits two to a register, the last beside the four of the 4-byte run
         // SAFETY: the run's 16 bytes lie inside the block
         let low = unsafe { _mm_loadu_si128(block[TQ1_0_QS16..].as_ptr().cast()) };
         let x = _mm256_broadcastsi128_si256(low);
-        let mut x = _mm256_blend_epi32::<0xF0>(x, triple(x));
+        let mut x = _mm256_blend_epi32::<0xF0>(x, trits_tripled(x));
         for c in &mut codes[5..7] {
-            *c = code(x);
-            x = triple(triple(x));
+            *c = leading_trits(x);
+            x = trits_tripled(trits_tripled(x));
         }
         let tail: [u8; TQ1_0_D - TQ1_0_QH] = block[TQ1_0_QH..TQ1_0_D].try_into().expect("4 bytes");
         let digit = |scale: u8| i32::from_le_bytes(tail.map(|b| b.wrapping_mul(scale)));
         let tail = _mm_setr_epi32(digit(1), digit(3), digit(9), digit(27));
-        codes[7] = code(_mm256_inserti128_si256::<1>(x, tail));
+        codes[7] = leading_trits(_mm256_inserti128_si256::<1>(x, tail));
         codes
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    fn ptq1_0_codes(block: &[u8; PTQ1_0_BYTES]) -> [__m256i; 4] {
+        // SAFETY: the 16 bytes at 0 and the 8 at PTQ1_0_QS8 lie inside the block
+        let (long, short) = unsafe {
+            (
+                _mm_loadu_si128(block.as_ptr().cast()),
+                _mm_loadl_epi64(block[PTQ1_0_QS8..].as_ptr().cast()),
+            )
+        };
+        let ninefold = |x: __m256i| trits_tripled(trits_tripled(x));
+        // the 16-byte run's digits two to a register, the last beside the 8-byte run's first two
+        let x = _mm256_broadcastsi128_si256(long);
+        let x0 = _mm256_blend_epi32::<0xF0>(x, trits_tripled(x));
+        let x1 = ninefold(x0);
+        let y = _mm256_broadcastq_epi64(short);
+        let y0 = _mm256_blend_epi32::<0xCC>(y, trits_tripled(y));
+        let x2 = _mm256_blend_epi32::<0xF0>(ninefold(x1), y0);
+        // the 8-byte run's last three digits, then the four of the 2-byte run
+        let y1 = ninefold(y0);
+        let y2 = _mm256_blend_epi32::<0x30>(y1, ninefold(y1));
+        let high = u16::from_le_bytes([block[PTQ1_0_QH], block[PTQ1_0_QH + 1]]);
+        let digits = [1u8, 3, 9, 27].map(|scale| high.to_le_bytes().map(|b| b.wrapping_mul(scale)));
+        let digits = i64::from_le_bytes(std::array::from_fn(|i| digits[i / 2][i % 2]));
+        let x3 = _mm256_blend_epi32::<0xC0>(y2, _mm256_set1_epi64x(digits));
+        [x0, x1, x2, x3].map(|x| leading_trits(x))
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -1837,6 +1923,7 @@ mod avx2 {
         acc.map(|a| hsum(a))
     }
 
+    // sub-block `ib32` of an IQ2_XXS block: its 32 unsigned grid values, their signs as +1 / -1 bytes, and its scale
     #[target_feature(enable = "avx2,fma")]
     fn iq2_xxs_sub(block: &[u8], ib32: usize) -> (__m256i, __m256i, __m256i) {
         let (grid, word) = iq2_xxs_words(block, ib32);
@@ -2658,13 +2745,21 @@ mod tests {
             .iter()
             .flat_map(|y| y.qs.iter().map(move |&q| y.d * f32::from(q)))
             .collect::<Vec<_>>();
-        for ty in [GgufType::Q1_0, GgufType::Q2_0] {
+        for (ty, d_at) in [
+            (GgufType::Q1_0, 0),
+            (GgufType::Q2_0, 0),
+            (GgufType::Ptq1_0, PTQ1_0_D),
+        ] {
             assert!(supports_32(ty));
             // whole blocks of 128 values
             let n = BLOCKS / 4 * 4;
             let cols = n * QK32;
             for seed in 0..8 {
-                let row = row(LOWBIT_BYTES, seed)[..ty.row_bytes(cols).unwrap()].to_vec();
+                let mut row = bytes(ty.row_bytes(cols).unwrap(), seed);
+                for (i, block) in row.chunks_exact_mut(ty.type_size()).enumerate() {
+                    let d = half::f16::from_f32(0.01 + 0.002 * i as f32).to_le_bytes();
+                    block[d_at..d_at + 2].copy_from_slice(&d);
+                }
                 let weights = super::super::raw::dequantize_rows(ty, cols, &row).unwrap();
                 let products = weights.iter().zip(&values).map(|(w, x)| w * x);
                 let expected: f32 = products.clone().sum();

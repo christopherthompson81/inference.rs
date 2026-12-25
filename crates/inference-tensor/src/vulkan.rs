@@ -352,6 +352,7 @@ pub enum BlockKind {
     Tq2_0,
     Q1_0,
     Q2_0,
+    Ptq1_0,
 }
 
 /// A weight of ggml blocks in a Vulkan device's memory: `(experts, rows, cols)`, one expert for a dense matrix.

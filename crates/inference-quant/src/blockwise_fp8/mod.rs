@@ -942,18 +942,19 @@ pub fn blockwise_fp8_moe(
     Ok(Arc::new(layer))
 }
 
-/// FP8 experts `[experts, rows, cols]` whose `scale` broadcasts to one value per output row of each expert.
+/// FP8 experts `[experts, rows, cols]` whose `scale` broadcasts to the same number of values for each row of each expert.
 pub(crate) fn row_scaled_fp8_moe(
     codes: Tensor,
     scale: &Tensor,
     dequant_dtype: DType,
 ) -> Result<Arc<dyn QuantMethod>> {
     let (experts, rows, cols) = codes.dims3()?;
+    let blocks = scale.dim(inference_tensor::D::Minus1)?;
     let scale = scale
-        .broadcast_as((experts, rows, 1))?
+        .broadcast_as((experts, rows, blocks))?
         .contiguous()?
         .to_device(codes.device())?;
-    blockwise_fp8_moe(codes, scale, vec![1, cols], None, dequant_dtype)
+    blockwise_fp8_moe(codes, scale, vec![1, cols / blocks], None, dequant_dtype)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

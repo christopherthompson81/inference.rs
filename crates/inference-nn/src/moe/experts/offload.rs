@@ -1486,11 +1486,10 @@ mod tests {
                         block[at..at + 2].copy_from_slice(&(word | (nibble << 12)).to_le_bytes());
                     }
                 } else {
-                    let at = match ty {
-                        inference_quant::GgufType::Tq1_0 | inference_quant::GgufType::Tq2_0 => {
-                            block.len() - 2
-                        }
-                        _ => 0,
+                    let at = if ty.scale_ends_block() {
+                        block.len() - 2
+                    } else {
+                        0
                     };
                     block[at..at + 2].copy_from_slice(&scale.to_le_bytes());
                 }
@@ -1518,7 +1517,7 @@ mod tests {
     fn offloaded_ternary_experts_match_the_cpu_path() -> Result<()> {
         use inference_quant::GgufType;
         const LIMIT: f32 = 0.02;
-        for ty in [GgufType::Tq1_0, GgufType::Tq2_0] {
+        for ty in [GgufType::Tq1_0, GgufType::Tq2_0, GgufType::Ptq1_0] {
             check_offloaded_against_cpu(
                 [ty; 3],
                 2 * HIDDEN,

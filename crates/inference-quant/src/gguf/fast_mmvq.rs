@@ -61,6 +61,7 @@ pub fn supports(dtype: impl Into<GgufType>) -> bool {
             | GgufType::Q2_0
             | GgufType::Tq1_0
             | GgufType::Tq2_0
+            | GgufType::Ptq1_0
             | GgufType::Nvfp4
             | GgufType::Iq4Xs
             | GgufType::Iq2Xxs
@@ -245,6 +246,7 @@ fn plain_launcher_bf16(dtype: GgufType) -> Option<PlainLauncher> {
         GgufType::Q2_0 => ffi::launch_mmvq_gguf_q2_0_bf16_plain,
         GgufType::Tq1_0 => ffi::launch_mmvq_gguf_tq1_0_bf16_plain,
         GgufType::Tq2_0 => ffi::launch_mmvq_gguf_tq2_0_bf16_plain,
+        GgufType::Ptq1_0 => ffi::launch_mmvq_gguf_ptq1_0_bf16_plain,
         GgufType::Nvfp4 => ffi::launch_mmvq_gguf_nvfp4_bf16_plain,
         GgufType::Iq4Xs => ffi::launch_mmvq_gguf_iq4_xs_bf16_plain,
         GgufType::Iq2Xxs => ffi::launch_mmvq_gguf_iq2_xxs_bf16_plain,
@@ -294,6 +296,7 @@ fn plain_launcher_f16(dtype: GgufType) -> Option<PlainLauncher> {
         GgufType::Q2_0 => ffi::launch_mmvq_gguf_q2_0_f16_plain,
         GgufType::Tq1_0 => ffi::launch_mmvq_gguf_tq1_0_f16_plain,
         GgufType::Tq2_0 => ffi::launch_mmvq_gguf_tq2_0_f16_plain,
+        GgufType::Ptq1_0 => ffi::launch_mmvq_gguf_ptq1_0_f16_plain,
         GgufType::Nvfp4 => ffi::launch_mmvq_gguf_nvfp4_f16_plain,
         GgufType::Iq4Xs => ffi::launch_mmvq_gguf_iq4_xs_f16_plain,
         GgufType::Iq2Xxs => ffi::launch_mmvq_gguf_iq2_xxs_f16_plain,
@@ -343,6 +346,7 @@ fn plain_launcher_f32(dtype: GgufType) -> Option<PlainLauncher> {
         GgufType::Q2_0 => ffi::launch_mmvq_gguf_q2_0_f32_plain,
         GgufType::Tq1_0 => ffi::launch_mmvq_gguf_tq1_0_f32_plain,
         GgufType::Tq2_0 => ffi::launch_mmvq_gguf_tq2_0_f32_plain,
+        GgufType::Ptq1_0 => ffi::launch_mmvq_gguf_ptq1_0_f32_plain,
         GgufType::Nvfp4 => ffi::launch_mmvq_gguf_nvfp4_f32_plain,
         GgufType::Iq4Xs => ffi::launch_mmvq_gguf_iq4_xs_f32_plain,
         GgufType::Iq2Xxs => ffi::launch_mmvq_gguf_iq2_xxs_f32_plain,
@@ -1249,6 +1253,7 @@ fn moe_launcher(dtype: GgufType) -> Option<MoeLauncher> {
         GgufType::Q2_0 => ffi::launch_mmvq_gguf_q2_0_moe,
         GgufType::Tq1_0 => ffi::launch_mmvq_gguf_tq1_0_moe,
         GgufType::Tq2_0 => ffi::launch_mmvq_gguf_tq2_0_moe,
+        GgufType::Ptq1_0 => ffi::launch_mmvq_gguf_ptq1_0_moe,
         GgufType::Nvfp4 => ffi::launch_mmvq_gguf_nvfp4_moe,
         GgufType::Iq4Xs => ffi::launch_mmvq_gguf_iq4_xs_moe,
         GgufType::Iq2Xxs => ffi::launch_mmvq_gguf_iq2_xxs_moe,
@@ -1937,8 +1942,11 @@ fn dequantize_launcher(ty: GgufType, dtype: DType) -> Option<DequantizeLauncher>
         (GgufType::Tq1_0, DType::F16) => ffi::launch_dequantize_tq1_0_f16,
         (GgufType::Tq1_0, DType::F32) => ffi::launch_dequantize_tq1_0_f32,
         (GgufType::Tq2_0, DType::BF16) => ffi::launch_dequantize_tq2_0_bf16,
+        (GgufType::Ptq1_0, DType::BF16) => ffi::launch_dequantize_ptq1_0_bf16,
         (GgufType::Tq2_0, DType::F16) => ffi::launch_dequantize_tq2_0_f16,
+        (GgufType::Ptq1_0, DType::F16) => ffi::launch_dequantize_ptq1_0_f16,
         (GgufType::Tq2_0, DType::F32) => ffi::launch_dequantize_tq2_0_f32,
+        (GgufType::Ptq1_0, DType::F32) => ffi::launch_dequantize_ptq1_0_f32,
         (GgufType::Nvfp4, DType::BF16) => ffi::launch_dequantize_nvfp4_bf16,
         (GgufType::Nvfp4, DType::F16) => ffi::launch_dequantize_nvfp4_f16,
         (GgufType::Nvfp4, DType::F32) => ffi::launch_dequantize_nvfp4_f32,
