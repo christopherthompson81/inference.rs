@@ -695,11 +695,11 @@ impl Loader for SpeechLoader {
                 watermark: watermark.clone(),
             };
             let model = Chatterbox::load(&files, dtype, device)?;
-            // reads kanji; its data downloads when Japanese is first asked for
+            // reads kanji and numbers; its data downloads when Japanese, or a number in Chinese, is first asked for
             if model.edition() == Edition::Multilingual
                 && let Err(err) = super::phonemizer_data::install(&TokenSource::None, !silent)
             {
-                tracing::warn!("Japanese is unavailable: {err}");
+                tracing::warn!("Japanese and numbers in Chinese are unavailable: {err}");
             }
             return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
                 self.model_id.clone(),

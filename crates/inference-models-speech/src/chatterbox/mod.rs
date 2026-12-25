@@ -7,6 +7,7 @@ mod cangjie;
 mod flow;
 mod kana;
 mod loudness;
+mod numbers;
 mod s3_tokenizer;
 mod spelled;
 mod t3;
@@ -378,6 +379,11 @@ impl Chatterbox {
 
     /// The ids `text` is read as.
     pub fn text_ids(&self, text: &str, language: Option<&str>) -> anyhow::Result<Vec<u32>> {
+        let text = match (self.edition, language) {
+            (Edition::Multilingual, Some(CHINESE)) => &numbers::chinese(text)?,
+            (Edition::Multilingual, Some(JAPANESE)) => &numbers::japanese(text)?,
+            _ => text,
+        };
         let text = tidied(text, self.edition);
         let chinese = language == Some(CHINESE);
         let cangjie = chinese.then(|| self.cangjie()).transpose()?;

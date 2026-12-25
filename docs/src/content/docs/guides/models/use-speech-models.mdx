@@ -1363,8 +1363,13 @@ Chinese, simplified or traditional, is read character by character as Cangjie co
 alone. The text is not split into words first, as in the authors' code when `pkuseg` is not installed. In Japanese, kanji
 are read as hiragana with the dictionaries that Kokoro's Japanese uses, 1.5 MB that download with the first Japanese request
 (or come from `VERNACULA_DATA_DIR`). A word with several readings may get the wrong one; write it in kana to choose. A character
-that neither has a reading for is an error. In both languages the model often says numbers written in digits wrong,
-as with the authors' code; write them in words (`二十五`).
+that neither has a reading for is an error.
+
+In both languages the model often says digits wrong, so numbers are put in words before it reads them (`25` as `二十五`), with
+dates, times, decimals, percentages and common units; the authors' code leaves digits as they are. Telephone numbers and
+codes are read digit by digit: those that start with a zero, have eleven digits or more, or follow a word such as `电话是` or
+`番号は`. Write a number in words to have it read another way. The rules come with the same dictionaries, so the first Chinese
+text with a number downloads them too.
 
 ```bash
 curl http://localhost:1234/v1/audio/speech \
