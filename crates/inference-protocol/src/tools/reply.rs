@@ -3,7 +3,7 @@
 use inference_mcp::CalledFunction;
 use llguidance::api::TopLevelGrammar;
 use serde::de::IgnoredAny;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::{
@@ -466,9 +466,15 @@ pub(crate) struct ReplyToolCallStrategy {
 /// Stands between a tool's namespace and its name where a model writes both.
 const NAMESPACE_SEPARATOR: &str = "::";
 
-/// The `namespace` that a client gave beside a tool's function or in it, as a name or an object with one.
 fn tool_namespace(tool: &Tool) -> Option<&str> {
-    let namespace = [&tool.extra, &tool.function.extra]
+    given_namespace([&tool.extra, &tool.function.extra])
+}
+
+/// The `namespace` that a client gave beside a tool's function or in it, as a name or an object with one.
+pub(crate) fn given_namespace<'a>(
+    extras: impl IntoIterator<Item = &'a Map<String, Value>>,
+) -> Option<&'a str> {
+    let namespace = extras
         .into_iter()
         .find_map(|fields| fields.get("namespace").filter(|value| !value.is_null()))?;
     namespace.get("name").unwrap_or(namespace).as_str()

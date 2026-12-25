@@ -10,7 +10,7 @@ use crate::{
         WebSearchFilters, WebSearchImageSettings, WebSearchOptions, WebSearchReturnTokenBudget,
         WebSearchUserLocation,
     },
-    tools::{AllowedToolChoice, ToolChoice},
+    tools::{AllowedToolChoice, ToolChoice, reply::given_namespace},
 };
 use anyhow::{Result, bail};
 use either::Either;
@@ -725,6 +725,21 @@ pub enum OpenAiTool {
     CodeInterpreter(OpenAiCodeInterpreterTool),
     Shell(OpenAiShellTool),
     Namespace(OpenAiNamespaceTool),
+}
+
+impl OpenAiTool {
+    /// Whether this is a function called `name` whose own `namespace` field says `namespace`.
+    pub fn is_function_in(&self, namespace: &str, name: &str) -> bool {
+        let (own_name, given) = match self {
+            OpenAiTool::Function(tool) => (
+                &tool.function.name,
+                given_namespace([&tool.extra, &tool.function.extra]),
+            ),
+            OpenAiTool::ResponsesFunction(tool) => (&tool.name, given_namespace([&tool.extra])),
+            _ => return false,
+        };
+        own_name == name && given == Some(namespace)
+    }
 }
 
 /// A grouping of client-executed tools; the model sees each inner tool as `<namespace>.<name>`.
