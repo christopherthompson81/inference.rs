@@ -1,7 +1,8 @@
 use super::*;
 
 use crate::muse_spark::{
-    LM_HEAD, MAX_IMAGE_TOKENS, MAX_VIDEO_FRAMES, MuseSparkConfig, TEXT, VIDEO_FPS, model,
+    LM_HEAD, MAX_IMAGE_TOKENS, MAX_VIDEO_FRAMES, MuseSparkConfig, TEXT, VIDEO_FPS,
+    inputs_processor, model,
 };
 
 /// `MultimodalLoader` for Muse Spark (`MuseSparkForConditionalGeneration`).
@@ -26,6 +27,17 @@ impl ImageTextLoader for MuseSparkLoader {
             tower_act_elems: patches * (vision.hidden_size + vision.intermediate_size),
             layer: Box::new(spec),
         })
+    }
+
+    fn longest_image(
+        &self,
+        config: &str,
+        preprocessor: &PreProcessorConfig,
+        max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        let cfg = MuseSparkConfig::from_json(config)?;
+        let processor = inputs_processor(&cfg, preprocessor, max_edge)?;
+        Ok(processor.longest_image_tokens(preprocessor))
     }
 
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

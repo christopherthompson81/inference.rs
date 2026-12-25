@@ -2,7 +2,13 @@
 
 use serde_json::{Value, json};
 
-use inference_nn::testing::{LoaderSizing, loader_sizing};
+use image::{DynamicImage, RgbImage};
+use inference_nn::{
+    media_inputs::image_processor::ImagePreProcessor,
+    testing::{LoaderSizing, loader_sizing},
+    vision::omni::inputs::OmniPixels,
+};
+use inference_tensor::Device;
 
 use super::*;
 
@@ -137,5 +143,124 @@ fn minicpm_o_sizing() {
         sizing(&MiniCpmOLoader, &config),
         // the Qwen2 LLM it builds has q/k/v biases master left out (123392, 61952)
         ((123904, 62464), (2, 16, 16), (256, 3, 64, 4))
+    );
+}
+
+// a square of the most tokens, one to shrink to it, and a strip
+const SIDES: [(u32, u32); 3] = [(1792, 1792), (2500, 2400), (3000, 60)];
+const MAX_EDGE: u32 = 900;
+
+/// Holds what `loader` says of the published `processor` config to the tokens `tokens` makes of images.
+fn check_longest_image(
+    loader: &dyn DeviceMappedModelLoader,
+    config: &str,
+    processor: &str,
+    tokens: impl Fn(&PreProcessorConfig, Option<u32>, DynamicImage) -> usize,
+) {
+    let processor = PreProcessorConfig::from_processor_config_json(processor).unwrap();
+    let longest = |max_edge| {
+        let longest = loader.longest_image_tokens(config, &processor, max_edge);
+        longest.unwrap().unwrap()
+    };
+    let made = |max_edge| {
+        SIDES.map(|(width, height)| {
+            tokens(&processor, max_edge, RgbImage::new(width, height).into())
+        })
+    };
+    assert_eq!(longest(None), 4096);
+    assert_eq!(made(None).into_iter().max(), Some(longest(None)));
+    assert!(longest(Some(MAX_EDGE)) < longest(None));
+    assert!(
+        made(Some(MAX_EDGE))
+            .into_iter()
+            .all(|made| made <= longest(Some(MAX_EDGE)))
+    );
+}
+
+fn merged([frames, height, width]: [u32; 3]) -> usize {
+    (frames * height * width / 4) as usize
+}
+
+const MUSE_PROCESSOR: &str = r#"{
+    "image_processor": {
+        "do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true,
+        "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "max_image_tokens": 4096, "merge_size": 2,
+        "patch_size": 14, "resample": 1, "rescale_factor": 0.00392156862745098, "temporal_patch_size": 2
+    }
+}"#;
+
+#[test]
+fn muse_glimmer_names_its_longest_image() {
+    use crate::muse_glimmer::inputs_processor::MuseGlimmerImageProcessor;
+    use inference_nn::vision::omni::inputs::FrameReader;
+
+    let config = json!({
+        "text_config": {}, "vision_config": {"video_compression_ratio": 4}, "image_token_id": 1, "video_token_id": 2,
+    });
+    check_longest_image(
+        &MuseGlimmerLoader,
+        &config.to_string(),
+        MUSE_PROCESSOR,
+        |processor, max_edge, image| {
+            let processor = MuseGlimmerImageProcessor::new(processor, max_edge, 4, false).unwrap();
+            merged(processor.image(&image).unwrap().1)
+        },
+    );
+}
+
+#[test]
+fn muse_spark_names_its_longest_image() {
+    use crate::muse_spark::{MuseSparkConfig, inputs_processor};
+
+    let config = json!({
+        "text_config": {
+            "vocab_size": 202048, "hidden_size": 8192, "intermediate_size": 16384, "num_hidden_layers": 62,
+            "num_attention_heads": 128, "num_key_value_heads": 16, "head_dim": 64, "hidden_act": "silu",
+            "max_position_embeddings": 1048576, "sliding_window": 2048, "rope_parameters": {"rope_theta": 500000.0},
+            "num_local_experts": 256, "num_experts_per_tok": 8, "moe_hidden_size": 4096, "moe_intermediate_size": 4096,
+        },
+        "vision_config": {"patch_size": 14, "merge_size": 2, "patch_temporal": 2},
+        "image_token_id": 200092, "video_token_id": 200091, "audio_token_id": 200038,
+    })
+    .to_string();
+    check_longest_image(
+        &MuseSparkLoader,
+        &config,
+        MUSE_PROCESSOR,
+        |processor, max_edge, image| {
+            let cfg = MuseSparkConfig::from_json(&config).unwrap();
+            let processor = inputs_processor(&cfg, processor, max_edge).unwrap();
+            let OmniPixels::Own(reader) = &processor.spec.pixels else {
+                panic!("Muse Spark reads its own patches");
+            };
+            merged(reader.image(&image).unwrap().1)
+        },
+    );
+}
+
+#[test]
+fn exaone4_5_names_its_longest_image() {
+    use crate::qwen2vl::inputs_processor::Qwen2VLImageProcessor;
+
+    let processor = r#"{
+        "image_processor": {
+            "do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073], "image_std": [0.26862954, 0.26130258, 0.27577711],
+            "max_pixels": 3211264, "merge_size": 2, "min_pixels": 3136, "patch_size": 14, "resample": 3,
+            "rescale_factor": 0.00392156862745098, "temporal_patch_size": 2,
+            "size": {"longest_edge": 3211264, "shortest_edge": 3136}
+        }
+    }"#;
+    check_longest_image(
+        &Exaone4_5Loader,
+        "{}",
+        processor,
+        |processor, max_edge, image| {
+            let media = Qwen2VLImageProcessor::exaone4_5(max_edge)
+                .preprocess(vec![image], Vec::new(), processor, &Device::Cpu, (1, 1))
+                .unwrap();
+            let grid = media.image_grid_thw.unwrap().to_vec2::<u32>().unwrap();
+            merged(grid[0].clone().try_into().unwrap())
+        },
     );
 }

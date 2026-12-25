@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::muse_glimmer::inputs_processor::MuseGlimmerImageProcessor;
+
 pub struct MuseGlimmerLoader;
 
 pub struct MuseGlimmerPrefixer;
@@ -124,6 +126,21 @@ impl IsqModelLoader for MuseGlimmerLoader {
 }
 
 impl DeviceMappedModelLoader for MuseGlimmerLoader {
+    fn longest_image_tokens(
+        &self,
+        config: &str,
+        preprocessor: &PreProcessorConfig,
+        max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        let cfg = MuseGlimmerConfig::from_json(config)?;
+        let processor = MuseGlimmerImageProcessor::new(
+            preprocessor,
+            max_edge,
+            cfg.vision_config.video_compression_ratio,
+            cfg.gguf_collapsed_temporal,
+        )?;
+        Ok(processor.longest_image_tokens())
+    }
     fn mapped_max_act_size_elems(
         &self,
         config: &str,

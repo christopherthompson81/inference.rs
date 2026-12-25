@@ -1,7 +1,7 @@
 use super::*;
 use crate::exaone4_5::{Config as Exaone4_5Config, exaone4_5_model};
 use crate::qwen2vl::inputs_processor::{
-    EXAONE_VISION_END, EXAONE_VISION_START, IMAGE_PAD, VIDEO_PAD,
+    EXAONE_VISION_END, EXAONE_VISION_START, IMAGE_PAD, Qwen2VLImageProcessor, VIDEO_PAD,
 };
 
 /// `MultimodalLoader` for an EXAONE 4.5 model.
@@ -103,6 +103,14 @@ fn vision_seq_len(
 }
 
 impl DeviceMappedModelLoader for Exaone4_5Loader {
+    fn longest_image_tokens(
+        &self,
+        _config: &str,
+        preprocessor: &PreProcessorConfig,
+        max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        Ok(Qwen2VLImageProcessor::exaone4_5(max_edge).longest_image_tokens(preprocessor))
+    }
     fn mapped_max_act_size_elems(
         &self,
         config: &str,

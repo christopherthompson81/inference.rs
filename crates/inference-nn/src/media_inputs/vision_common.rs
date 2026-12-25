@@ -329,3 +329,11 @@ pub fn finalize_vision_inputs<A: 'static>(
         seq_indices,
     })
 }
+
+/// The most tokens of an image held to `max_tokens` and, where `max_edge` is set, to that many pixels a side, each token
+/// `cell` pixels a side.
+pub fn image_tokens_within(max_tokens: usize, cell: usize, max_edge: Option<u32>) -> usize {
+    max_edge.map_or(max_tokens, |edge| {
+        max_tokens.min((edge as usize).div_ceil(cell).saturating_pow(2))
+    })
+}

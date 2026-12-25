@@ -29,7 +29,7 @@ use crate::media_inputs::{
     },
     video::VideoInput,
     vision_common::{
-        active_mm_item_range, finalize_vision_inputs, normalize_rgb_chw,
+        active_mm_item_range, finalize_vision_inputs, image_tokens_within, normalize_rgb_chw,
         patchify_spatial_merge_group, validate_media_dimensions,
     },
 };
@@ -101,6 +101,8 @@ pub type FramePatches = (Tensor, [u32; 3]);
 /// A model's own way from frames to patches.
 pub trait FrameReader: Send + Sync {
     fn image(&self, image: &DynamicImage) -> anyhow::Result<FramePatches>;
+    /// The tokens of the longest image it makes; `None` for no limit.
+    fn longest_image_tokens(&self) -> Option<usize>;
     /// The patches of a video, and the second each of its grids shows.
     fn video(&self, video: &VideoInput) -> anyhow::Result<(FramePatches, Vec<f64>)>;
 }
@@ -806,12 +808,18 @@ pub struct OmniInputsProcessor {
 }
 
 impl OmniInputsProcessor {
-    /// The tokens of the longest image these settings let through.
-    pub fn longest_image_tokens(&self, config: &PreProcessorConfig) -> usize {
+    /// The tokens of the longest image these settings let through; `None` for no limit.
+    pub fn longest_image_tokens(&self, config: &PreProcessorConfig) -> Option<usize> {
+        if let OmniPixels::Own(reader) = &self.spec.pixels {
+            return reader.longest_image_tokens();
+        }
         let factor = self.spec.shape.patch * self.spec.shape.merge;
         let (_, max_pixels) = self.spec.image_pixels(config);
-        let edge = self.max_edge.map_or(usize::MAX, |edge| edge as usize);
-        (max_pixels / factor.pow(2)).min(edge.div_ceil(factor).saturating_pow(2))
+        Some(image_tokens_within(
+            max_pixels / factor.pow(2),
+            factor,
+            self.max_edge,
+        ))
     }
 
     // once per sequence, before any of its media is cached or dropped

@@ -19,6 +19,8 @@ const THIN_RATIO: f64 = 4.0;
 const WHOLE_SIDE: usize = 728;
 const SQUARE_RATIO: f64 = 1.5;
 const EXTRA_CROP: f64 = 0.2;
+// the tokens around an image's or a crop's
+const RUN_ENDS: usize = 2;
 
 pub struct StepImagePrompt {
     model: &'static str,
@@ -47,6 +49,25 @@ fn crop_side(side: usize, window: usize) -> usize {
     }
     let past = side as f64 / window as f64 - (side / window) as f64;
     window * (side / window + usize::from(past > EXTRA_CROP))
+}
+
+/// The sides an image is resized to for its crops, the window they are cut by, and their rows and columns.
+struct Crops {
+    size: (usize, usize),
+    window: usize,
+    layout: (usize, usize),
+}
+
+impl Crops {
+    fn of(width: usize, height: usize) -> Option<Self> {
+        let window = crop_window(width.max(height), width.min(height))?;
+        let (width, height) = (crop_side(width, window), crop_side(height, window));
+        Some(Self {
+            size: (width, height),
+            window,
+            layout: (height.div_ceil(window), width.div_ceil(window)),
+        })
+    }
 }
 
 fn resized(image: RgbImage, (width, height): (usize, usize)) -> anyhow::Result<RgbImage> {
@@ -84,6 +105,18 @@ impl StepImagePrompt {
             image_token: PromptToken::Id(cfg.image_token),
             vision: cfg.vision.clone(),
         }
+    }
+
+    /// The tokens of the longest image it makes of one it does not have to shrink: a strip, cut into the most crops.
+    pub fn longest_image_tokens(&self) -> usize {
+        let run = |side| self.vision.features_across(side).pow(2) + RUN_ENDS;
+        let strips = (THIN_SIDE..=MAX_SIDE).filter_map(|width| Crops::of(width, MAX_SIDE));
+        let crops = strips.map(|crops| {
+            let (rows, columns) = crops.layout;
+            rows * columns * run(CROP_SIDE) + rows - 1
+        });
+        // the first and the last token are no placeholders
+        crops.max().unwrap_or(0) + run(self.vision.image_size) - RUN_ENDS
     }
 
     fn run(&self, side: usize, around: [&'static str; 2]) -> Vec<PromptToken> {
@@ -137,10 +170,9 @@ impl ImagePrompt for StepImagePrompt {
         let mut tokens = Vec::new();
         let mut layout = None;
         let (width, height) = sides(&rgb);
-        if let Some(window) = crop_window(width.max(height), width.min(height)) {
-            let (width, height) = (crop_side(width, window), crop_side(height, window));
-            let whole = resized(rgb.clone(), (width, height))?;
-            let (rows, columns) = (height.div_ceil(window), width.div_ceil(window));
+        if let Some(crops) = Crops::of(width, height) {
+            let (window, (rows, columns)) = (crops.window, crops.layout);
+            let whole = resized(rgb.clone(), crops.size)?;
             for index in 0..rows * columns {
                 let (row, column) = (index / columns, index % columns);
                 // a side short of the window leaves the rest of the crop black
