@@ -1439,7 +1439,8 @@ pub mod text_models_inputs_processor {
                     .flatten_all()?
                     .to_vec1::<u32>()?,
             };
-            let toks = seq.get_toks();
+            // a prompt behind a kept prefix without paged attention holds its tail alone
+            let toks = seq.prompt_position_source_toks();
             if end > toks.len() + staged.len() || start > end {
                 anyhow::bail!(
                     "token window {start}..{end} is outside a {}-token sequence with {} staged",
@@ -1530,7 +1531,7 @@ pub mod text_models_inputs_processor {
         let mut slots = Vec::with_capacity(batch * width);
         let mut controls = false;
         for ((&index, &start), &end) in seq_indices.iter().zip(seqlen_offsets).zip(position_ids) {
-            let toks = input_seqs[index].get_toks();
+            let toks = input_seqs[index].prompt_position_source_toks();
             if end > toks.len() || start > end {
                 anyhow::bail!(
                     "switched adapters read the {start}..{end} chunk of a {}-token sequence; drafted tokens are not supported",

@@ -27,8 +27,6 @@ const KEPT_PREFIXES: usize = 16;
 const AT_ONCE: usize = 4;
 // recurrent state alone, which only paged attention keeps, in prompts longer than these
 const KEEPS_NOTHING: [&str; 4] = ["rwkv7", "rwkv6", "arwkv", "qrwkv6"];
-// known fault without paged attention: Flash-Next looks for its token window in a prompt cut to the tail
-const FAILS: &[&str] = &["flash_next"];
 
 struct Scored {
     // the most likely tokens' log probabilities, in order
@@ -207,7 +205,6 @@ async fn a_kept_prefix_changes_no_text_models_scores() -> anyhow::Result<()> {
             checkpoints.push((name, dir, false));
         }
     }
-    checkpoints.retain(|(name, ..)| !FAILS.contains(&name.as_str()));
     let mut found = Vec::new();
     let mut running = JoinSet::new();
     for (name, dir, multimodal) in checkpoints {
