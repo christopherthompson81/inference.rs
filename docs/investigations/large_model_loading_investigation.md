@@ -864,3 +864,32 @@ With the change 54 tests of the UQFF reloads, DeepSeek V4 and the vision models 
 it wrote among them.
 
 Implication: one model reached, and its answers stay, unless its blocks are not 128 x 128.
+
+## Run 80 - 2026-12-25 00:34
+
+Question: does a UQFF written from a MatFormer slice of Gemma 3n load without the checkpoint, and answer the same?
+
+Command: `a_uqff_of_a_slice_loads_alone` (24 layers, 20 and 21 left out, half the layers with half the feed-forward, Q8_0),
+then once, not kept, the same through the engine and the files (ISQ and UQFF write, reload from the folder alone, 6 greedy
+tokens) for no slice, narrow layers only, fewer layers only and both. That one takes 20 s, for the vision tower has one size.
+
+Finding: no, by three faults.
+
+- The plain tensors were numbered as the slice counts its layers, so the last ones were missing
+  (`layers.22.self_attn.q_norm.weight`). The load failed.
+- The per-layer embedding is written with the slice's layers only, and the load asked for all of them (64 x 88 for
+  64 x 96). It failed there too.
+- With those two repaired it loaded and answered differently: every feed-forward of a slice and `per_layer_model_projection`
+  were made F32 on the way in, though the file had them at the slice's size. That lost the memory quantizing saves, and
+  the rounding of activations that Q8_0 does. The projection was made F32 without a slice as well, so a reload of any
+  Gemma 3n UQFF was off (first token's logprob -0.42164 for -0.42136, 0.05 by the fourth).
+- A first version of the test missed the third fault: captured layers are not quantized until the file is written, so it
+  compared F32 with F32. It quantizes them now, and the old code moves its logits by 1.1.
+
+Change: the plain tensors keep the checkpoint's layer numbers, the narrow embedding is accepted, and a layer that has the
+slice's shape already stays as the file quantizes it. All four cases then give the same logprobs to the last digit.
+The exception for slices of 2026-12-24 23:21 is gone: it was for the old numbers. The slice's name and file are still needed to load the
+UQFF. Slice UQFFs written before with layers left out cannot be loaded alone and have to be written again.
+
+Implication: a slice taken from the UQFF of the whole model still has its narrowed layers in F32, as quantized rows cannot
+be cut to any width; the layers it leaves whole now stay quantized.
