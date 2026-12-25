@@ -1569,6 +1569,7 @@ impl PagedAttention {
             causal: prefix_causal || single_queries,
             plain: mm_prefix_ranges.is_none()
                 && ctx.alibi_slopes.is_none()
+                && ctx.sdpa_params.chunk.is_none()
                 && query_layout_is_dense,
             window: ctx.sdpa_params.sliding_window,
             scale: ctx.sdpa_params.softmax_scale,
@@ -1989,7 +1990,8 @@ impl PagedAttention {
             .query_lens
             .clone()
             .unwrap_or_else(|| vec![ctx.dims.seq_len; ctx.dims.batch_size]);
-        let plain = ctx.alibi_slopes.is_none();
+        // the chunk masks go to SDPA
+        let plain = ctx.alibi_slopes.is_none() && ctx.sdpa_params.chunk.is_none();
         if !tensors.query.device().is_vulkan()
             || !write_cache
             || !causal

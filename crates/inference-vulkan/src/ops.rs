@@ -5100,10 +5100,14 @@ impl Recorder<'_> {
         let head_512 = s.head_size == PAGED_HEAD_512;
         let head_splits = if stream {
             stream_splits
-        } else if head_512 {
-            group.div_ceil(PAGED_HEAD_512_GROUP).max(1)
         } else {
-            1
+            // the query heads the value threads sum over a head of this size
+            let fits = if head_512 {
+                PAGED_HEAD_512_GROUP
+            } else {
+                PAGED_VALUE_HEADS * (PAGED_THREADS / s.head_size.max(1)).max(1)
+            };
+            group.div_ceil(fits).max(1)
         };
         let kernels = &self.context.kernels;
         let pipeline = if stream {
@@ -5160,7 +5164,6 @@ impl Recorder<'_> {
             || !op.heads.is_multiple_of(s.kv_heads)
             || group > MAX_PAGED_GROUP
             || !group.is_multiple_of(head_splits)
-            || (!head_512 && group > PAGED_VALUE_HEADS * (PAGED_THREADS / s.head_size))
             || !PAGED_TILE.is_multiple_of(s.block_size)
             || !s.block_size.is_multiple_of(PAGED_X)
             || !op.q.1.is_multiple_of(PAGED_X)

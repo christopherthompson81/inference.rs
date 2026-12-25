@@ -43,6 +43,7 @@ pub struct VulkanDecodeLaunch {
     pub(crate) rows: std::sync::Arc<DecodePagedRows>,
     pub(crate) position_ids: Vec<usize>,
     pub(crate) extra: Vec<(&'static str, Tensor)>,
+    pub(crate) state_row: Option<u32>,
     // what a token-window model reads before the step's tokens, its rows' tokens up to the step's input
     pub(crate) window: Option<LaunchWindow>,
 }
@@ -96,11 +97,13 @@ pub(crate) struct StepTensors {
 
 impl StepTensors {
     /// `None` when the metadata spans more than one device or is a tree verify's. `extra` are inputs outside the
-    /// metadata (a recurrent cache's state slots), last.
+    /// metadata (a recurrent cache's state slots), last. `state_row` is a lone sequence's state slot: its forward works
+    /// on that row of the state in place, so a capture serves only the slot it was made on.
     pub(crate) fn of(
         input_ids: &Tensor,
         meta: &mut PagedAttentionInputMetadata,
         extra: &[(&'static str, Tensor)],
+        state_row: Option<u32>,
     ) -> Option<Self> {
         if meta.speculative_tree.is_some() {
             return None;
@@ -122,6 +125,9 @@ impl StepTensors {
         for (name, t) in extra {
             step.key.push((name, t.dims().to_vec(), t.dtype()));
             step.tensors.push(t.clone());
+        }
+        if let Some(row) = state_row {
+            step.key.push(("state_row", vec![row as usize], DType::U32));
         }
         single.then_some(step)
     }

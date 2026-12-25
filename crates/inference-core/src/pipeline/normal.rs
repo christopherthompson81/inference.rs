@@ -267,6 +267,13 @@ impl NormalLoader {
         if !self.inner.supports_paged_attention(&config)? {
             paged_attn_config = None;
         }
+        if device.is_vulkan() && paged_attn_config.is_some() {
+            super::loading::drop_paged_attention_vulkan_lacks(
+                device,
+                &*self.inner.model_config(&config)?,
+                &mut paged_attn_config,
+            )?;
+        }
         let residual_activations = self
             .config
             .residual_activations

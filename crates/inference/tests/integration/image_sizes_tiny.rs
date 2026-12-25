@@ -13,7 +13,7 @@ use inference::{
 };
 use tokio::task::JoinSet;
 
-use crate::kept_prefix_tiny;
+use crate::kept_prefix_tiny::{self, Keeps, PROMPT_LEN, TOLERANCE};
 use crate::small_vlm_tiny::{FIXTURES, copied, picture};
 use crate::tiny_harness::{image_request, video_request};
 
@@ -308,8 +308,12 @@ async fn prefix_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<V
         let whole = load_reading(dir.path(), CONTEXT, whole).await?;
         let read = load_reading(dir.path(), CONTEXT, reading).await?;
         let mode = format!("paged {paged}, chunks {chunk:?}");
-        let keeps = kept_prefixes.is_some() && !paged;
-        let scored = kept_prefix_tiny::faults(&whole, &read, keeps, kept_prefix_tiny::TOLERANCE);
+        let keeps = if kept_prefixes.is_some() && !paged {
+            Keeps::Ends
+        } else {
+            Keeps::Unchecked
+        };
+        let scored = kept_prefix_tiny::faults(&whole, &read, keeps, PROMPT_LEN, TOLERANCE);
         faults.extend(
             scored
                 .await?

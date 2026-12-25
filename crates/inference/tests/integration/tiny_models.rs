@@ -39,14 +39,30 @@ mod ultravox;
 #[path = "../support/voxtral_chat_tiny.rs"]
 mod voxtral_chat;
 
+#[cfg(feature = "cuda")]
+pub(crate) const CUDA: &str = "cuda:0";
+#[cfg(feature = "vulkan")]
+pub(crate) const VULKAN: &str = "vulkan:0";
+#[cfg(feature = "cuda")]
+pub(crate) const AT_ONCE_ON_CUDA: usize = 4;
+#[cfg(feature = "vulkan")]
+const AT_ONCE_ON_VULKAN: usize = 8;
+// an integrated GPU times a compute ring out under many streams
+#[cfg(feature = "vulkan")]
+const AT_ONCE_ON_AN_IGPU: usize = 1;
+
 type Build = Box<dyn Fn() -> anyhow::Result<tempfile::TempDir> + Send + Sync>;
+
+/// The models that round by more than the others, by how much.
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+pub(crate) type Tolerances = &'static [(f32, &'static [&'static str])];
 
 /// The most likely tokens of each step, best first.
 pub(crate) type Steps = Vec<Vec<(u32, f32)>>;
 
-// each step's tokens asked for, and how many of them have to be in the other answer too
 // tokens the paged cache holds, enough for a sweep's requests together
 const PAGED_CONTEXT: usize = 1024;
+// each step's tokens asked for, and how many of them have to be in the other answer too
 const TOP: usize = 16;
 const COMPARED: usize = 8;
 // a token that cannot come is given about this or less
@@ -81,6 +97,12 @@ pub(crate) struct TinyModel {
     pub(crate) build: Build,
 }
 
+impl TinyModel {
+    pub(crate) async fn load(&self, dir: &tempfile::TempDir, how: Load) -> anyhow::Result<Model> {
+        load(dir.path(), self.medium, how).await
+    }
+}
+
 /// The models whose checkpoints are built in code; those of the fixture directories need no row.
 type Row = (
     &'static str,
@@ -88,7 +110,7 @@ type Row = (
     fn() -> anyhow::Result<tempfile::TempDir>,
 );
 
-fn built() -> Vec<Row> {
+fn rows() -> Vec<Row> {
     use Medium::{Clip, Left, Nothing, Picture};
     vec![
         ("llama", Nothing, llama::tiny_llama_checkpoint),
@@ -248,7 +270,7 @@ fn directories(path: &str) -> anyhow::Result<Vec<String>> {
 pub(crate) fn tiny_models() -> anyhow::Result<Vec<TinyModel>> {
     let images = crate::image_sizes_tiny::built().into_iter();
     let images = images.map(|(name, build)| (name, Medium::Picture, build));
-    let mut models: Vec<TinyModel> = built()
+    let mut models: Vec<TinyModel> = rows()
         .into_iter()
         .chain(images)
         .map(|(name, medium, build)| TinyModel {
@@ -276,14 +298,33 @@ pub(crate) fn tiny_models() -> anyhow::Result<Vec<TinyModel>> {
     Ok(models)
 }
 
-/// How a checkpoint is loaded: in F32, each answer from its own prefill, as no prefix is kept.
+/// How a checkpoint is loaded: in F32, and by default each answer from its own prefill, whole.
 #[derive(Clone, Default)]
 pub(crate) struct Load {
     /// The CPU where none is named.
     pub(crate) device: Option<&'static str>,
     pub(crate) paged: bool,
+    pub(crate) kept_prefixes: Option<usize>,
+    pub(crate) chunks: Option<Chunks>,
     pub(crate) write_uqff: Option<UqffWriteConfig>,
     pub(crate) from_uqff: Option<Vec<PathBuf>>,
+}
+
+impl Load {
+    pub(crate) fn paged(device: Option<&'static str>) -> Self {
+        Self {
+            device,
+            paged: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// The most prompt tokens a paged step reads: of one prompt beside others, and of all together.
+#[derive(Clone, Copy)]
+pub(crate) struct Chunks {
+    pub(crate) prompt: usize,
+    pub(crate) step: usize,
 }
 
 pub(crate) async fn load(dir: &Path, medium: Medium, how: Load) -> anyhow::Result<Model> {
@@ -293,7 +334,7 @@ pub(crate) async fn load(dir: &Path, medium: Medium, how: Load) -> anyhow::Resul
             let mut builder = $builder::new(dir.to_string_lossy())
                 .with_dtype(ModelDType::F32)
                 .with_load_recipes(false)
-                .with_prefix_cache_n(None);
+                .with_prefix_cache_n(how.kept_prefixes);
             builder = match how.device {
                 Some(device) => builder.with_device(device),
                 None => builder.with_force_cpu(),
@@ -303,6 +344,11 @@ pub(crate) async fn load(dir: &Path, medium: Medium, how: Load) -> anyhow::Resul
                     context_len: Some(PAGED_CONTEXT),
                     ..PagedCacheSpec::default()
                 });
+            }
+            if let Some(chunks) = how.chunks {
+                builder = builder
+                    .with_max_prefill_chunk_tokens(chunks.prompt)
+                    .with_max_num_batched_tokens(chunks.step);
             }
             if let Some(config) = how.write_uqff {
                 builder = builder.write_uqff(config);
@@ -438,8 +484,58 @@ pub(crate) fn apart(a: &Steps, b: &Steps) -> f32 {
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+pub(crate) fn tolerance(of_models: Tolerances, name: &str, others: f32) -> f32 {
+    let own = of_models.iter().find(|(_, models)| models.contains(&name));
+    own.map_or(others, |(tolerance, _)| *tolerance)
+}
+
+/// How many models the first Vulkan device takes side by side, if there is one. Without its matrix cores, whose f16
+/// operands round by more than the sweeps' tolerances.
+#[cfg(feature = "vulkan")]
+pub(crate) fn vulkan_at_once() -> Option<usize> {
+    unsafe { std::env::set_var(inference_tensor::vulkan::NO_MATRIX_CORES_ENV, "1") };
+    let Ok(device) = inference_tensor::Device::new_vulkan(0) else {
+        eprintln!("SKIP: no Vulkan device");
+        return None;
+    };
+    Some(
+        if inference_nn::utils::memory_usage::has_dedicated_memory(&device) {
+            AT_ONCE_ON_VULKAN
+        } else {
+            AT_ONCE_ON_AN_IGPU
+        },
+    )
+}
+
 /// A fault: the case it is of, as the gap list names it, and what was seen.
 pub(crate) type Fault = (String, String);
+
+/// What `answer` has otherwise than `expected`, which has to be one.
+pub(crate) fn differing(
+    expected: &anyhow::Result<Steps>,
+    answer: &anyhow::Result<Steps>,
+    tolerance: f32,
+) -> Option<String> {
+    let (expected, answer) = match (expected, answer) {
+        (Ok(expected), Ok(answer)) => (expected, answer),
+        (expected, answer) => {
+            let failure =
+                |answer: &anyhow::Result<Steps>| answer.as_ref().err().map(|e| format!("{e:#}"));
+            let (expected, answer) = (failure(expected), failure(answer));
+            return Some(format!(
+                "failed: {answer:?}, the one expected: {expected:?}"
+            ));
+        }
+    };
+    let apart = apart(expected, answer);
+    if apart < tolerance {
+        return None;
+    }
+    let tokens = |steps: &Steps| steps.iter().map(|top| top[0]).collect::<Vec<_>>();
+    let (expected, answer) = (tokens(expected), tokens(answer));
+    Some(format!("off by {apart:.1e}, {answer:?} for {expected:?}"))
+}
 
 /// Runs `faults` over every model, `at_once` of them side by side, and holds what it finds to `gaps` (case, reason).
 pub(crate) async fn assert_no_new_faults<F>(
