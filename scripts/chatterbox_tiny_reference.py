@@ -107,6 +107,8 @@ JAPANESE = ["\u3053\u306e\u9053\u3092\u307e\u3063\u3059\u3050\u884c\u304f\u3068\
 COMPOSED = ["\u65b0\u3057\u3044\u4ed5\u4e8b\u3092\u5b66\u3073\u306a\u304c\u3089\u3001\u6bce\u65e5\u3092\u904e\u3054\u3059\u3002",
          "\u9ce5\u304c\u7a7a\u3092\u98db\u3073\u3001\u9b5a\u304c\u5ddd\u3092\u6cf3\u3050\u3002",
          "\u5f1f\u306f\u6025\u3044\u3067\u8377\u7269\u3092\u904b\u3073\u3001\u99c5\u3078\u8d70\u3063\u305f\u3002"]
+# our engine reads digits out before the text is tidied, which the authors' code leaves to the model
+READ_OUT = {"12345": "\u4e00\u4e8c\u4e09\u56db\u4e94", "100% ": "\u767e\u5206\u4e4b\u4e00\u767e ", "2024\u5e743\u67085\u65e5": "\u306b\u305b\u3093\u306b\u3058\u3085\u3046\u3088\u306d\u3093\u3055\u3093\u304c\u3064\u3044\u3064\u304b", "10\u500b": "\u3058\u3085\u3063\u3053", "3\u500b": "\u3055\u3093\u3053", "3\u968e": "\u3055\u3093\u304c\u3044"}
 # what of Japanese is left once it is read and taken apart
 KANA = sorted({part for c in range(0x3041, 0x30ff) if c not in range(0x3097, 0x309d) for part in unicodedata.normalize("NFKD", chr(c)) if part != " "} | set("\u3001\u3002\u3005\u3006\u3007\u300c\u300d"))
 SAID = [{"text": "The tide turns at noon."}, {"text": "Boats, and the tide. " * 30, "clip": True, "exaggeration": 0.8, "cfg_weight": 0.3},
@@ -684,6 +686,12 @@ def stub(package):
     sys.modules["omegaconf"] = config
 
 
+def read_out(text, tag):
+    for digits, words in READ_OUT.items() if tag in ("zh", "ja") else ():
+        text = text.replace(digits, words)
+    return text
+
+
 def text_goldens(speakers):
     import chatterbox.mtl_tts as mtl
     import chatterbox.tts as english
@@ -697,13 +705,13 @@ def text_goldens(speakers):
         composed = [[text, "ja", many.encode(mtl.punc_norm(text), language_id="ja")] for text in COMPOSED]
     tagged = [*((t, None) for t in RULED), *TAGGED, *((t, "zh") for t in CHINESE), *((t, "ja") for t in JAPANESE)]
     return {"english": [[text, None, one.encode(english.punc_norm(text))] for text in RULED],
-            "multilingual": [[text, tag, many.encode(mtl.punc_norm(text), language_id=tag)] for text, tag in tagged] + composed}
+            "multilingual": [[text, tag, many.encode(mtl.punc_norm(read_out(text, tag)), language_id=tag)] for text, tag in tagged] + composed}
 
 
 def cangjie(published):
     """The lines of the published table for the characters of `CHINESE`, and for those numbered before them."""
     lines = json.loads(published.read_text())
-    wanted = set("".join(CHINESE))
+    wanted = set("".join(read_out(text, "zh") for text in CHINESE))
     code = lambda line: line.split("\t")[1]
     last = {code(line): i for i, line in enumerate(lines) if line.split("\t")[0] in wanted}
     return [line for i, line in enumerate(lines) if i <= last.get(code(line), -1)]

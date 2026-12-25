@@ -1,27 +1,27 @@
 //! Japanese as Chatterbox reads it: kanji as the hiragana of their readings, all else as written.
 
 use vernacula_phonemizer::core::js_string::{JsString, js};
-use vernacula_phonemizer::languages::japanese::counters::read_counter;
 use vernacula_phonemizer::languages::japanese::kanji::{
     Readings, apply_reading_segments, segment_text, try_readings,
 };
 
+use super::numbers::plain_counter;
 use crate::kokoro::g2p::{DATA_ENV, DATA_REPO};
 
 // a particle's letters sound otherwise than a word's, so the authors' code sets words with them off by a space
-const LIKE_PARTICLES: [char; 2] = ['は', 'へ'];
+pub(super) const LIKE_PARTICLES: [char; 2] = ['は', 'へ'];
 const REPEATED: [&str; 2] = ["々", "〻"];
 const NUMERALS: &str = "0123456789一二三四五六七八九十百千";
-// a number after which counters keep their plain readings, and how it is read
-const PLAIN: (f64, &str) = (15.0, "じゅうご");
 
 /// The dictionary of readings, loaded from the phonemizer's data the first time.
 pub fn readings() -> anyhow::Result<&'static Readings> {
-    try_readings().map_err(|why| {
-        anyhow::anyhow!(
-            "Chatterbox reads Japanese through vernacula-phonemizer's data ({DATA_REPO}, or {DATA_ENV}): {why}"
-        )
-    })
+    try_readings().map_err(|why| no_data("Japanese", why))
+}
+
+pub(super) fn no_data(what: &str, why: String) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Chatterbox reads {what} through vernacula-phonemizer's data ({DATA_REPO}, or {DATA_ENV}): {why}"
+    )
 }
 
 /// `text`, composed, with its kanji read.
@@ -79,10 +79,9 @@ fn read_phrase(phrase: &JsString, dictionary: &Readings, read: &mut String) {
         let counts = at > 0 && NUMERALS.contains(&chars[at - 1].to_string());
         if len == 1
             && counts
-            && let Some(counted) = read_counter(PLAIN.0, first)
-            && let Some(counter) = counted.to_string().strip_prefix(PLAIN.1)
+            && let Some(counter) = plain_counter(first)
         {
-            reading = counter.to_string();
+            reading = counter;
         }
         if !repeats && reading.starts_with(LIKE_PARTICLES) {
             read.push(' ');
