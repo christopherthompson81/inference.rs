@@ -152,3 +152,30 @@ opens or ends a turn, so both models' processors list them as allowed. `/think` 
 Switch's adapter tokens and Gemma 4's `<|think|>` cannot be told from an attack and are text.
 
 **Implication:** a model whose prompts need such a token names it in its processor.
+
+## Run 11 - 2026-12-25 03:44
+
+**Question:** which prompts that are not chat messages let a user's text write control tokens, and what does the published
+code do there?
+
+**Command:** reading the prompt code of the decision, speech and image models and llama.cpp's `server-decision.cpp`; then a test
+for each fix, run without it.
+
+**Finding:**
+
+| Prompt | Published code | Here before | Now |
+|---|---|---|---|
+| kev, d1-omni, h2o-lightning decisions | escape the spellings, each its own way | the same | unchanged |
+| the other GGUF decision families | parse them as control tokens | the same | text |
+| decision heads on encoders | remove the mask token only, so `[SEP]` ends a field | the same | text |
+| Qwen3-TTS text, instructions, transcript | control tokens (inside a chat turn) | the same | text |
+| HiDream-O1 caption | control tokens (inside a chat turn) | the same | text |
+| Wan, FLUX | plain encoder input, no template | the same | unchanged |
+
+HiDream's caption could also spell `<|image_pad|>`; the references come first, so it never took a reference's place.
+
+The decision templates are rendered away from the tokenizer, so the guard goes into the request's strings and keys before the
+template, and the tokenizer drops it. JSON that escapes non-ASCII characters lets the guard through.
+
+**Implication:** a text that spells no control token has the ids it had. OmniVoice and OuteTTS put text between tags of
+their own the same way, and Whisper's prompt is encoded whole; they are not changed here.

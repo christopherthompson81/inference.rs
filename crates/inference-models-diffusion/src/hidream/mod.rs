@@ -19,6 +19,7 @@ use crate::noise::SeededNoise;
 use inference_nn::device_map::DummyDeviceMapper;
 use inference_nn::model::MAX_REFERENCE_IMAGES;
 use inference_nn::model::{DiffusionModel, NormalLoadingMetadata};
+use inference_nn::prompt_text::{PromptPiece, encode_prompt_pieces};
 use model::{Conditioning, HiDreamO1, PATCH_DIM, PATCH_SIZE, TRAINED_EDGE};
 use references::References;
 use sampling::{DEV_TIMESTEPS, NUM_TRAIN_TIMESTEPS, Schedule, UniPc};
@@ -312,13 +313,14 @@ impl HiDreamO1Pipeline {
     pub fn prompt_tokens(&self, prompt: &str, references: Option<&References>) -> Result<Vec<u32>> {
         let pads = references.map(References::vit_tokens).unwrap_or_default();
         let images = IMAGE_PLACEHOLDER.repeat(pads.len());
-        let text = format!("{PROMPT_PREFIX}{images}{prompt}{PROMPT_SUFFIX}");
-        let ids = self
-            .tokenizer
-            .encode(text, false)
-            .map_err(inference_tensor::Error::msg)?
-            .get_ids()
-            .to_vec();
+        let pieces = [
+            PromptPiece::Engine(PROMPT_PREFIX),
+            PromptPiece::Engine(&images),
+            PromptPiece::Text(prompt),
+            PromptPiece::Engine(PROMPT_SUFFIX),
+        ];
+        let ids =
+            encode_prompt_pieces(&self.tokenizer, &pieces).map_err(inference_tensor::Error::msg)?;
         let pad = self.model.image_token_id();
         let mut pads = pads.into_iter();
         let mut out = Vec::with_capacity(ids.len());

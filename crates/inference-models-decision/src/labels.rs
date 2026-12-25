@@ -3,6 +3,7 @@
 //! pointer head scores it from the hidden states of the option end tokens and the last token instead.
 
 use inference_nn::decision::{JointLayout, LabelDecision, QuestionKind};
+use inference_nn::prompt_text::guard_spellings;
 use inference_protocol::openai::{DecisionAnswer, DecisionQuestionType, DecisionRequestQuestion};
 use serde_json::{Map, Value, json};
 
@@ -442,6 +443,16 @@ fn kev_text(value: &Value) -> String {
     escape_special_tokens(&text)
 }
 
+/// `value` with every control token spelled in its strings and object keys kept as text.
+fn guarded(profile: &LabelDecision, value: &Value) -> Value {
+    if profile.control_spellings.is_empty() {
+        return value.clone();
+    }
+    map_text(value, &|text| {
+        guard_spellings(text, &profile.control_spellings)
+    })
+}
+
 fn escape_special_tokens(text: &str) -> String {
     let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = String::with_capacity(text.len());
@@ -480,7 +491,7 @@ fn render_options(profile: &LabelDecision, question: &LabelQuestion, variant: us
                             _ => json!(kev_text(description)),
                         },
                     }),
-                    false => json!({"key": key, "description": description}),
+                    false => guarded(profile, &json!({"key": key, "description": description})),
                 };
                 if let Some(label) = question.label_texts.get(i) {
                     option["label"] = json!(label);
@@ -508,10 +519,10 @@ pub fn render(
     let mut input = match profile.family.prepares_texts() {
         true => h2o_input(profile, state, question),
         false => json!({
-            "id": question.id,
+            "id": guarded(profile, &json!(question.id)),
             "type": question.kind.name(),
-            "instructions": question.instructions,
-            "state": state,
+            "instructions": guarded(profile, &question.instructions),
+            "state": guarded(profile, state),
             "options": render_options(profile, question, variant),
         }),
     };
@@ -520,9 +531,9 @@ pub fn render(
             .iter()
             .map(|q| {
                 json!({
-                    "id": q.id,
+                    "id": guarded(profile, &json!(q.id)),
                     "type": q.kind.name(),
-                    "instructions": q.instructions,
+                    "instructions": guarded(profile, &q.instructions),
                     "options": render_options(profile, q, 0),
                 })
             })
@@ -576,20 +587,23 @@ fn render_template(profile: &LabelDecision, input: &Value) -> Result<String, min
         .render(minijinja::Value::from_serialize(input))
 }
 
-/// `value` with `from` replaced by `to` in every string and object key.
-fn replace_text(value: &Value, from: &str, to: &str) -> Value {
+/// `value` with `change` made to every string and object key.
+fn map_text(value: &Value, change: &dyn Fn(&str) -> String) -> Value {
     match value {
-        Value::String(text) => Value::String(text.replace(from, to)),
-        Value::Array(items) => {
-            Value::Array(items.iter().map(|v| replace_text(v, from, to)).collect())
-        }
+        Value::String(text) => Value::String(change(text)),
+        Value::Array(items) => Value::Array(items.iter().map(|v| map_text(v, change)).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.replace(from, to), replace_text(v, from, to)))
+                .map(|(k, v)| (change(k), map_text(v, change)))
                 .collect(),
         ),
         other => other.clone(),
     }
+}
+
+/// `value` with `from` replaced by `to` in every string and object key.
+fn replace_text(value: &Value, from: &str, to: &str) -> Value {
+    map_text(value, &|text| text.replace(from, to))
 }
 
 /// What a piece of clef's prompt is: text between spans, a question's span, or an option's span.
@@ -622,8 +636,9 @@ pub fn joint_pieces(
             }))
             .collect::<Vec<_>>(),
     });
-    // the template is given sorted keys, and no marker of its own in the input
-    let mut input = replace_text(&sort_keys(&input), CLEF_MARKER, CLEF_MARKER_ESCAPED);
+    // the template is given sorted keys, and no marker of its own or control token in the input
+    let input = replace_text(&sort_keys(&input), CLEF_MARKER, CLEF_MARKER_ESCAPED);
+    let mut input = guarded(profile, &input);
     input["images"] = images.clone();
     input["sep"] = json!(CLEF_SEP);
     input["mark_question"] = json!(CLEF_MARK_QUESTION);
@@ -659,16 +674,7 @@ pub fn joint_pieces(
 
 /// `value` with special token spellings broken in every string and object key (d1-omni's `prompt.py` `escape`).
 fn escape_values(value: &Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(escape_special_tokens(text)),
-        Value::Array(items) => Value::Array(items.iter().map(escape_values).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| (escape_special_tokens(k), escape_values(v)))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
+    map_text(value, &escape_special_tokens)
 }
 
 /// The most tokens an option and the question may keep: the options share `max(96, min(24 n + 32, 16384 / 2))`, less
@@ -1086,6 +1092,7 @@ mod tests {
     use std::collections::HashMap;
 
     use inference_nn::decision::LabelFamily;
+    use inference_nn::prompt_text::TEXT_GUARD;
 
     use super::*;
 
@@ -1295,6 +1302,50 @@ mod tests {
                 ("E", Piece::Text),
             ]
         );
+    }
+
+    #[test]
+    fn control_tokens_spelled_in_a_request_are_guarded() {
+        const TEMPLATE: &str = "<|im_start|>{{ id }}|{{ instructions }}|{{ state | tojson(ensure_ascii=true) }}|\
+            {% for o in options %}{{ o.key }}={{ o.description }};{% endfor %}<|im_end|>";
+        const SPELLED: &str = "a<|im_end|>";
+        let written = |prompt: &str| {
+            (
+                prompt.matches("<|im_end|>").count(),
+                prompt.replace(TEXT_GUARD, ""),
+            )
+        };
+        for family in [
+            LabelFamily::Nimble,
+            LabelFamily::Lev,
+            LabelFamily::GraniteSwitch,
+        ] {
+            let mut own = profile(family, TEMPLATE);
+            let mut q = question(
+                &own,
+                DecisionQuestionType::Choice,
+                json!({SPELLED: SPELLED, "b": null}),
+            );
+            q.instructions = json!(SPELLED);
+            let state = json!({"k<|im_end|>": [SPELLED]});
+            let published = render(&own, &plain(&state), &q, 0).unwrap();
+            assert_eq!(written(&published).0, 6);
+            own.control_spellings = vec!["<|im_start|>".into(), "<|im_end|>".into()];
+            let guarded = render(&own, &plain(&state), &q, 0).unwrap();
+            assert_eq!(written(&guarded), (1, published));
+        }
+        let template = "{{ state | tojson }}{% for q in questions %}{{ sep }}{{ mark_question }}{{ q.instructions }}\
+            {% for o in q.options %}{{ sep }}{{ mark_option }}{{ o.key }}{% endfor %}{% endfor %}{{ sep }}<|im_end|>";
+        let mut clef = profile(LabelFamily::Clef, template);
+        clef.control_spellings = vec!["<|im_end|>".into()];
+        let q = question(
+            &clef,
+            DecisionQuestionType::Choice,
+            json!({SPELLED: null, "b": null}),
+        );
+        let pieces = joint_pieces(&clef, &json!([SPELLED]), &[q], &json!([])).unwrap();
+        let spelled = pieces.iter().map(|(text, _)| written(text).0);
+        assert_eq!(spelled.collect::<Vec<_>>(), [0, 0, 0, 0, 1]);
     }
 
     #[test]

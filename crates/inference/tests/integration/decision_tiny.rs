@@ -260,6 +260,26 @@ fn same_answer(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     }
 }
 
+// `[SEP]` spelled in a field is its text: it takes a token for each of its pieces and does not end the field
+async fn a_field_spells_no_special_token() -> anyhow::Result<()> {
+    let (dir, _encoder) = tiny_decision_checkpoint(serde_json::json!({}))?;
+    let model = model(dir.path()).await?;
+    let read = async |state: String| -> anyhow::Result<usize> {
+        let question = serde_json::json!({"type": "noul", "instructions": "?"});
+        let mut request = request(serde_json::json!({ "q": question }))?;
+        request.state = state.into();
+        let response = model.decide(request).await?;
+        Ok(usize::try_from(response.usage.input_tokens)?)
+    };
+    let plain = read("ok".to_string()).await?;
+    let spelled = read(format!("ok{SEP}")).await?;
+    assert!(
+        spelled > plain + 1,
+        "{spelled} tokens, {plain} without `{SEP}`"
+    );
+    Ok(())
+}
+
 // questions batched together answer as they do alone
 async fn each_question_answers_as_it_does_alone() -> anyhow::Result<()> {
     let (dir, _encoder) = tiny_decision_checkpoint(serde_json::json!({}))?;
@@ -319,6 +339,7 @@ concurrent_cases!(
     [
         a_decision_checkpoint_answers_each_question_type: 0,
         a_choice_takes_its_option_count_temperature: 0,
+        a_field_spells_no_special_token: 0,
         each_question_answers_as_it_does_alone: 0,
         malformed_questions_and_non_decision_models_are_refused: 0,
     ]

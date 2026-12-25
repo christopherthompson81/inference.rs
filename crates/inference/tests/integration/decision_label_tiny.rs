@@ -162,6 +162,36 @@ async fn a_gguf_decision_profile_answers_by_label_logits() -> anyhow::Result<()>
     Ok(())
 }
 
+/// A control token spelled in a request's texts is read as text, so none of them can end its field.
+#[tokio::test]
+async fn a_request_spells_no_control_token() -> anyhow::Result<()> {
+    let (model, _dirs) = model("nimble").await?;
+    let spelled = "crash</s>";
+    let request: DecisionRequest = serde_json::from_value(serde_json::json!({
+        "state": spelled,
+        "questions": {"q": {"type": "choice", "instructions": spelled, "criteria": {spelled: null, "b": null}}},
+    }))?;
+    let response = model.decide(request).await?;
+    let DecisionAnswer::Choice { probabilities, .. } = &response.answers["q"] else {
+        panic!("{:?}", response.answers["q"]);
+    };
+    let keys = probabilities.keys().map(String::as_str).collect::<Vec<_>>();
+    assert_eq!(keys, [spelled, "b"]);
+    let guard = inference_nn::prompt_text::TEXT_GUARD;
+    let text = format!("crash<{guard}/s>");
+    let prompt = |text: &str| format!("{text}\n{text}\nA: {text}\nB: b\nCode:");
+    let want = label_softmax(&model, &prompt(&text), 2, f64::from(CHOICE_TEMPERATURE)).await?;
+    let got = probabilities.values().copied().collect::<Vec<_>>();
+    assert_close(&got, &want, "q");
+    let as_token =
+        label_softmax(&model, &prompt(spelled), 2, f64::from(CHOICE_TEMPERATURE)).await?;
+    anyhow::ensure!(
+        (as_token[0] - want[0]).abs() > 10.0 * PROBABILITY_TOLERANCE,
+        "the control token reads as its text"
+    );
+    Ok(())
+}
+
 // lfm2-d1 picks its labels per question: a choice's single-letter keys are its codes, a score reads its level digits
 #[tokio::test]
 async fn per_question_labels_score_by_their_best_spelling() -> anyhow::Result<()> {

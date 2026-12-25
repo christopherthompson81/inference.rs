@@ -1,5 +1,6 @@
 //! JSON as Python's `json.dumps` writes it, which the decision models were trained to read.
 
+use inference_nn::prompt_text::TEXT_GUARD;
 use serde_json::Value;
 
 /// `json.dumps`'s layout: an indent (one line without), the separators between items and after keys, ASCII escaping,
@@ -131,6 +132,8 @@ fn python_string(text: &str, ensure_ascii: bool, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
+            // dropped again before the text is tokenized
+            TEXT_GUARD => out.push(c),
             c if (c as u32) < 0x20 || (ensure_ascii && (!c.is_ascii() || c == '\u{7f}')) => {
                 let mut units = [0u16; 2];
                 for unit in c.encode_utf16(&mut units) {

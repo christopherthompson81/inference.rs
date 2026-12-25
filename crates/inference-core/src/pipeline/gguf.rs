@@ -955,6 +955,9 @@ fn label_decision(
         spellings.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         decision.quoted_spellings = spellings;
     }
+    if !family.escapes_texts() {
+        decision.control_spellings = inference_nn::prompt_text::control_spellings(tokenizer);
+    }
     if family.scores_markers() {
         decision.marker = Some(
             metadata

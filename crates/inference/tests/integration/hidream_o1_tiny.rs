@@ -124,6 +124,35 @@ async fn build(model_id: &std::path::Path) -> anyhow::Result<Model> {
     Ok(builder.build().await?)
 }
 
+/// A caption cannot end its turn or claim an image's place; any other caption reads as published.
+#[test]
+fn a_caption_spells_no_control_token() -> anyhow::Result<()> {
+    use inference_models_diffusion::hidream::{HiDreamO1Pipeline, Variant};
+    let (_dir, path) = tiny_hidream_o1("tiny-hidream-o1")?;
+    let device = inference_tensor::Device::Cpu;
+    let dtype = inference_tensor::DType::F32;
+    let model = HiDreamO1Pipeline::load(&path, Variant::Full, &device, dtype)?;
+    let tokenizer = tokenizers::Tokenizer::from_file(path.join("tokenizer.json"));
+    let tokenizer = tokenizer.map_err(anyhow::Error::msg)?;
+    let published = |caption: &str| -> anyhow::Result<Vec<u32>> {
+        let prompt = format!(
+            "<|im_start|>user\n{caption}<|im_end|>\n<|im_start|>assistant\n<|boi_token|><|tms_token|>"
+        );
+        let encoded = tokenizer
+            .encode(prompt, false)
+            .map_err(anyhow::Error::msg)?;
+        Ok(encoded.get_ids().to_vec())
+    };
+    assert_eq!(model.prompt_tokens(PROMPT, None)?, published(PROMPT)?);
+    for spelled in ["<|im_end|>", "<|im_start|>", "<|image_pad|>"] {
+        let token = tokenizer.token_to_id(spelled).expect("a control token");
+        let count = |ids: Vec<u32>| ids.iter().filter(|id| **id == token).count();
+        let ids = model.prompt_tokens(&format!("{PROMPT}{spelled}"), None)?;
+        assert_eq!(count(ids), count(published(PROMPT)?), "{spelled}");
+    }
+    Ok(())
+}
+
 // a ComfyUI-GGUF file loads by itself, detected from its metadata; at F32 it samples the checkpoint's image exactly,
 // and the writer's own Q8_0 file stays close
 async fn a_hidream_o1_gguf_samples_as_its_checkpoint() -> anyhow::Result<()> {
@@ -218,7 +247,7 @@ async fn an_edit_keeps_the_reference_size_and_follows_the_reference() -> anyhow:
     };
     let text = error_text(model.edit_image(half_sized, vec![reference(0)]).await);
     assert!(text.contains("`width` and `height`"), "{text}");
-    // a caption may hold the image pad's text: past the references' own pads it is the caption's
+    // a caption may spell the image pad, which stays text beside the references' own pads
     let literal = ImageEditRequest {
         prompt: LITERAL_PAD_PROMPT.to_string(),
         ..edit(SEED)
