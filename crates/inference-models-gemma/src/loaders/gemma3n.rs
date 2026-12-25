@@ -334,7 +334,10 @@ impl DeviceMappedModelLoader for Gemma3nLoader {
                 )?;
             let embed_tokens =
                 text_cfg.hidden_size * text_cfg.vocab_size / embed_tokens_pack_factor;
-            let ple_embedding_pack_factor = if matformer_config.is_some() {
+            // a slice of a file's quantized rows is made dense
+            let dense_slice = matformer_config.is_some()
+                && quantization.is_some_and(|quantization| quantization.reads_a_source());
+            let ple_embedding_pack_factor = if dense_slice {
                 inference_quant::PackFactor::ONE
             } else {
                 super::promoted_tensor_pack_factor(

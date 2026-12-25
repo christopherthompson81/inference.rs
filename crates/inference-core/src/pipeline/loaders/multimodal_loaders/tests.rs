@@ -1398,7 +1398,7 @@ fn gemma3n_estimator_config(ple_vocab_size: usize) -> String {
 }
 
 #[test]
-fn gemma3n_estimator_packs_default_ple_and_keeps_matformer_ple_dense() -> Result<()> {
+fn gemma3n_estimator_packs_the_ple_of_the_whole_model_and_of_a_slice() -> Result<()> {
     let loader = Gemma3nLoader;
     let dtype = DType::BF16;
     let matformer = MatformerSliceConfig::new(
@@ -1455,10 +1455,11 @@ fn gemma3n_estimator_packs_default_ple_and_keeps_matformer_ple_dense() -> Result
             Some(&quantization),
             Some(&matformer),
         )?;
-        assert_eq!(
-            matformer_expanded - matformer_base,
-            11 * 6 * dtype.size_in_bytes(),
-            "{default} MatFormer"
+        let layer = 11 * 6 * dtype.size_in_bytes() / promoted_pack_factor;
+        assert!(
+            (matformer_expanded - matformer_base).abs_diff(layer) <= dtype.size_in_bytes(),
+            "{default} MatFormer: {} against {layer}",
+            matformer_expanded - matformer_base
         );
     }
 

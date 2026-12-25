@@ -7,7 +7,7 @@ use anyhow::Result;
 use inference_nn::{
     attention::FlashParams,
     device_map::{DeviceMapper, DummyDeviceMapper},
-    loaders::IsqModelLoader,
+    loaders::{AutoDeviceMapQuantization, DeviceMappedModelLoader, IsqModelLoader},
     matformer::{MatformerConfig, MatformerSliceConfig, Slice},
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata},
     paged_attention::AttentionImplementation,
@@ -32,6 +32,7 @@ const SKIPPED: [usize; 2] = [20, 21];
 const FFN: usize = 128;
 const ISQ: Option<IsqType> = Some(IsqType::Q8_0);
 const QUANTIZED: &str = "gguf";
+const WRITTEN_PACK: usize = 2;
 const LOGIT_TOLERANCE: f32 = 1e-5;
 
 /// The quantized layers a UQFF holds, by name.
@@ -68,16 +69,16 @@ impl QuantizedWeightSource for WrittenLayers {
         _key: &str,
         _dtype: DType,
     ) -> inference_tensor::Result<Option<PackFactor>> {
-        Ok(None)
+        Ok(Some(WRITTEN_PACK.into()))
     }
 }
 
-fn config() -> Gemma3nTextConfig {
+fn text_config() -> serde_json::Value {
     let layer_type = |layer: usize| match layer % 5 {
         4 => "full_attention",
         _ => "sliding_attention",
     };
-    let config = json!({
+    json!({
         "hidden_size": 64, "head_dim": 32, "num_attention_heads": 2, "num_key_value_heads": 1,
         "intermediate_size": vec![FFN; LAYERS], "num_hidden_layers": LAYERS,
         "num_kv_shared_layers": SHARED_KV_LAYERS, "layer_types": (0..LAYERS).map(layer_type).collect::<Vec<_>>(),
@@ -85,8 +86,11 @@ fn config() -> Gemma3nTextConfig {
         "sliding_window": 16, "max_position_embeddings": 64, "altup_num_inputs": 2, "altup_active_idx": 0,
         "altup_coef_clip": 120.0, "altup_correct_scale": true, "laurel_rank": 32,
         "activation_sparsity_pattern": vec![0.0; LAYERS], "final_logit_softcapping": 30.0,
-    });
-    serde_json::from_value(config).unwrap()
+    })
+}
+
+fn config() -> Gemma3nTextConfig {
+    serde_json::from_value(text_config()).unwrap()
 }
 
 fn slice() -> NormalLoadingMetadata {
@@ -166,6 +170,69 @@ fn a_uqff_of_a_slice_loads_alone() -> Result<()> {
     let error = want.iter().zip(&got).map(|(want, got)| (want - got).abs());
     let error = error.fold(0.0, f32::max);
     assert!(error <= LOGIT_TOLERANCE, "logits moved by {error}");
+    Ok(())
+}
+
+#[test]
+fn a_slices_per_layer_embedding_is_quantized() -> Result<()> {
+    const EMBEDDING: &str = "embed_tokens_per_layer.weight";
+    // half a step of Q8_0 on the synthesized weights, through every layer
+    const Q8_TOLERANCE: f32 = 5e-2;
+    let load_as = |isq: Option<IsqType>, capture| -> Result<TextModel> {
+        let only = regex::Regex::new(r"embed_tokens_per_layer\.weight$")?;
+        let (executor, _) = create_isq_executor(IsqExecutorConfig::new(isq));
+        if isq.is_some() {
+            let config = ImmediateIsqConfig::new(isq, vec![only], capture);
+            set_immediate_isq_config(config, executor);
+        }
+        let model = load(synthesized(DType::F32, &Device::Cpu));
+        clear_immediate_isq();
+        Ok(model?)
+    };
+    let dense = load_as(None, IsqCaptureMode::Immediate)?;
+    let quantized = load_as(ISQ, IsqCaptureMode::Immediate)?;
+    let plain = |model: &TextModel| {
+        let tensors = model.residual_tensors();
+        tensors.iter().any(|(name, _)| name == EMBEDDING)
+    };
+    assert!(plain(&dense) && !plain(&quantized));
+
+    let (want, got) = (logits(&dense)?, logits(&quantized)?);
+    let error = want.iter().zip(&got).map(|(want, got)| (want - got).abs());
+    let error = error.fold(0.0, f32::max);
+    assert!(error > 0.0, "the embedding was not quantized");
+    assert!(error < Q8_TOLERANCE, "logits moved by {error}");
+    Ok(())
+}
+
+#[test]
+fn a_slice_of_a_files_rows_is_counted_dense() -> Result<()> {
+    let dtype = DType::BF16;
+    let slice = slice().matformer_slicing_config;
+    let row = 32 * (LAYERS - SKIPPED.len()) * dtype.size_in_bytes();
+    let file = WrittenLayers(HashMap::new());
+    let per_row = |quantization: &AutoDeviceMapQuantization| -> Result<usize> {
+        let size = |rows: usize| {
+            let mut text = text_config();
+            text["vocab_size_per_layer_input"] = rows.into();
+            let config = json!({
+            "text_config": text, "vision_config": {}, "audio_config": {}, "audio_soft_tokens_per_image": 0,
+            });
+            Gemma3nLoader.non_mapped_size_in_bytes(
+                &config.to_string(),
+                dtype,
+                WRITTEN_PACK.into(),
+                Some(quantization),
+                slice.as_ref(),
+            )
+        };
+        Ok(size(65)? - size(64)?)
+    };
+    assert_eq!(
+        per_row(&AutoDeviceMapQuantization::weight_source(&file))?,
+        row
+    );
+    assert!(per_row(&AutoDeviceMapQuantization::isq(ISQ, None))? < row);
     Ok(())
 }
 
