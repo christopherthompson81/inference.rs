@@ -3,7 +3,7 @@
 use tokenizers::Tokenizer;
 use unicode_normalization::UnicodeNormalization;
 
-use super::Edition;
+use super::{Edition, spelled};
 
 const NOTHING_TO_SAY: &str = "You need to add some text for me to talk.";
 const SPACE: &str = "[SPACE]";
@@ -71,8 +71,11 @@ pub fn language(asked: &str) -> anyhow::Result<&'static str> {
     Ok(code)
 }
 
-/// `text` with the punctuation the model was trained on, ended by some.
+/// `text` with the punctuation the model was trained on, ended by some; for Flash as it is said.
 pub fn tidied(text: &str, edition: Edition) -> String {
+    if edition == Edition::Flash {
+        return spelled(text);
+    }
     let mut chars = text.chars();
     let Some(first) = chars.next() else {
         return NOTHING_TO_SAY.to_string();

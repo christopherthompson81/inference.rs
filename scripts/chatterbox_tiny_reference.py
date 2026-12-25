@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Regenerates tests/fixtures/chatterbox_tiny and chatterbox_turbo_tiny, what tiny Chatterbox checkpoints with drawn
-weights say.
+"""Regenerates tests/fixtures/chatterbox_tiny, chatterbox_turbo_tiny and chatterbox_flash_tiny, what tiny Chatterbox
+checkpoints with drawn weights say.
 
 Resemble AI's `chatterbox` package builds its models shrunk, in the published layout, with weights drawn from
 `speech_reference.noise`: the voice encoder, S3Gen with its tokenizer and speaker encoder, an English and a multilingual
@@ -8,13 +8,14 @@ T3, and Perth's watermark. The fixture keeps their names, shapes and scales, two
 goldens of each part (text ids, a clip's voice, T3's logits and greedy tokens, mels, samples, the watermark) and of the
 whole, with every random draw replaced by the same noise and every resampler by scipy's polyphase one. It fails when a
 mistake from `mistakes` would be too small to see. Turbo's fixture has its own T3 and tokenizer, and adds what its S3Gen
-has more; the rest is the first one's.
+has more; Flash's has its own T3 and what its text cleaner makes of each number, unit and sign; the rest is the others'.
 
-With `--published DIR` it speaks as the real checkpoint in `DIR` instead (the first Chatterbox, Turbo or Nano, by its
-files), a voice cloned from `--clip`, and writes `DIR/speech.json` for the `speech_published` tests.
+With `--published DIR` it speaks as the real checkpoint in `DIR` instead (the first Chatterbox, Turbo, Nano or Flash,
+by its files), a voice cloned from `--clip`, and writes `DIR/speech.json` for the `speech_published` tests.
 
 `--package` is a checkout of github.com/resemble-ai/chatterbox, and `--also` one of each other package it imports that
-is not installed (Perth, S3Tokenizer, conformer, diffusers 0.29, pyloudnorm). Read them first: they run as you.
+is not installed (Perth, S3Tokenizer, conformer, diffusers 0.29, pyloudnorm, and
+Flash's own `chatterbox_flash`). Read them first: they run as you.
 
 usage: chatterbox_tiny_reference.py --package DIR [--also DIR]... [--published DIR --clip WAV]
 """
@@ -36,13 +37,14 @@ from speech_reference import Draws, clip, fan_in_scale, noise, patched, rounded
 
 FIXTURES = Path(__file__).resolve().parent.parent / "crates/inference/tests/fixtures/chatterbox_tiny"
 TURBO_FIXTURES = FIXTURES.parent / "chatterbox_turbo_tiny"
+FLASH_FIXTURES = FIXTURES.parent / "chatterbox_flash_tiny"
 WATERMARK = "perth_net_250000.pth.tar"
 STRIDE = 97
 PUBLISHED_STRIDE = 997
 # every so many logits
 KEPT_LOGITS = 211
 DRAWS = 9000
-FIRST_SEEDS = {"ve": 1, "s3gen": 100, "t3_cfg": 3000, "t3_mtl23ls_v2": 3500, "watermark": 4000, "t3_turbo_v1": 4200, "s3gen_meanflow": 4400}
+FIRST_SEEDS = {"ve": 1, "s3gen": 100, "t3_cfg": 3000, "t3_mtl23ls_v2": 3500, "watermark": 4000, "t3_turbo_v1": 4200, "s3gen_meanflow": 4400, "t3_flash": 4600}
 MOST = 12
 # the least a mistake may move the largest value, as a part of it
 VISIBLE = 0.05
@@ -70,6 +72,17 @@ TURBO_MERGES = ["\u0120 t", "h e", "i n", "\u0120t he", "o n", "t u"]
 TAGS = ["[angry]", "[clear throat]", "[laugh]"]
 TURBO_RULED = [*RULED[:3], "Boats -- and  tide\n turn...  ", *RULED[4:7], "Well [laugh] I never[clear throat], [LAUGH] said the tide's end [sob]", "it isn't  42 ", *RULED[8:]]
 TURBO_SAID = [{"text": "The tide turns at noon. [laugh]"}, {"text": "Boats, and the tide. " * 12, "clip": True}]
+# two whole blocks and one cut short
+FLASH_MOST = 40
+FLASH_SAID = [{"text": "The tide turns at noon.", "clip": True}, {"text": "Boats, and the tide. " * 30, "clip": True, "exaggeration": 0.8, "cfg_weight": 0.0}]
+SPELLED = ["", "  Two\u00a0 spaces\n\nand a line ", "Mr. Low and Mrs. Hay met Dr. Who on St. Ives Ave.", "e.g. this, i.e. that, etc. vs. AI, a CEO and TTS",
+           "Mon, Jan 3rd - Sept. 5th", "5 > 3 and 2 < 4; a well-known 19-year boat - or a pier-2 one", "3-4 boats \u2013 or \u2014 none", "At 3:05pm, 12:30 p.m., 5 PM or 17:45",
+           "noon is 12:00 and 1:00 comes next, 10.30am too", "Call 555-123-4567 or (555) 123-4567. Now", "+1 555 123 4567, 12345678, 555-1234!", "from 1999-2005, not 1888-1999",
+           "in 1999, since 1905, after 2008, until 2024.", "years 1100 and 2000", "$3.50, $1, $1.01, $0.00 and $1,250,000", "$2.5M, \u00a33 billion, ($7T) and $1.5 million.",
+           "\u20ac4.20. \u00a31 \u00a5300, and (\u00a35)", "5% of 99.9%, or 1%!", "10kg, 1kg, 2.5km. 3ml 7in 5ft 6l 4m? 3yds 10s 1sec 20secs 8g 9mm 2cm", "#1 and #3.5, number 2.5",
+           "3.14159, 0.05, 10.0 and 1.2.3", "1st 2nd 3rd 4th 5th 8th 9th 12th 21st 30th 112th", "0 007 13 42 100 1000 1100 1900 2500 3000 3100 12345 1,000,001 1234567890123", "a1b22 x2.5y 50/50 24/7 (3) [4] 5; 6:",
+           "1000000000000000000000 boats", "\u00bd a \ufb01sh, \u00b2 and \u00c9t\u00e9", "It\u2019s \u201cthe\u201d boat\u2026 isn't it?"]
+FLASH_RULED = ["the tide turns", "", "Boats at 17:45 [SPACE] - or 4", "No, \u00dfoats!"]
 PUBLISHED = [
     {"text": "The tide turns at noon."},
     {"text": "Platform 4, 17:45 - is this seat taken? It costs $3.50; or 20% less, after 9 p.m...", "clip": True},
@@ -218,7 +231,8 @@ class Stand:
             listed[name], _ = drawn(module.encoder if name == "watermark" else module, FIRST_SEEDS[name])
         marker = perth.PerthImplicitWatermarker(run_name=None, perth_net=parts["watermark"])
         with patched(perth, "PerthImplicitWatermarker", lambda: marker):
-            return listed, self.speakers(parts), self.turbo(parts)
+            turbo = self.turbo(parts)
+            return listed, self.speakers(parts), turbo, self.flash(parts, turbo[1].s3gen)
 
     @staticmethod
     def turbo(parts):
@@ -243,6 +257,15 @@ class Stand:
         gen.load_state_dict(parts["s3gen"].state_dict(), strict=False)
         listed["s3gen_meanflow"], _ = drawn(gen, FIRST_SEEDS["s3gen_meanflow"], only="time_embed_mixer")
         return listed, turbo.ChatterboxTurboTTS(t3, gen.eval(), parts["ve"], tokenizer, "cpu", turbo.Conditionals.load(FIXTURES / "conds.pt"))
+
+    @staticmethod
+    def flash(parts, s3gen):
+        import chatterbox_flash.tts as flash
+        from chatterbox.models.t3.modules.t3_config import T3Config
+        from chatterbox.models.tokenizers import EnTokenizer
+
+        listed, t3 = drawn(flash.ChatterboxFlashT3(T3Config.english_only()), FIRST_SEEDS["t3_flash"])
+        return {"t3_flash": listed}, flash.ChatterboxFlashTTS(t3, s3gen, parts["ve"], EnTokenizer(str(FIXTURES / "tokenizer.json")), "cpu")
 
     @staticmethod
     def speakers(parts):
@@ -325,6 +348,71 @@ class Speaker:
         return self.tts.conds
 
 
+class FlashSpeaker(Speaker):
+    """Flash's package only says: the mark is the others'."""
+
+    def __init__(self, tts, samples, marker):
+        super().__init__(tts, samples)
+        self.marker = marker
+        self.most = FLASH_MOST
+
+    def said(self, script, seed):
+        """As `Speaker.said`, where the logits are of each block's first two steps, `reads` telling what they were of."""
+        import chatterbox_flash.model as model
+
+        tts, kept = self.tts, {"logits": [], "reads": []}
+        self.draws = Draws(seed)
+        flow, generate, guide, embed = tts.s3gen.flow.inference, tts.t3.generate, model.apply_zero_text_cfg_from_logits, tts.t3._embed_speech_tokens
+        read, softmax = [], model.F.softmax
+
+        def tokens(**kwargs):
+            out = generate(**(kwargs | {"position_temperature": 0.0}))
+            kept["tokens"] = out[0].tolist()
+            return out
+
+        def embedded(ids):
+            read.append(ids[0].tolist())
+            return embed(ids)
+
+        def step(logits):
+            if read[-1] == [tts.t3.mask_token_id] * len(read[-1]):
+                kept["reads"].append({"seen": [], "said": None})
+            if len(kept["reads"][-1]["seen"]) < 2:
+                kept["reads"][-1]["seen"].append(read[-1])
+                kept["logits"].extend(logits[0].clone())
+
+        def guided(said, unsaid, scale):
+            out = guide(said, unsaid, scale)
+            step(out)
+            return out
+
+        def unguided(logits, dim):
+            # without guidance a step's logits are first seen here
+            if script.get("cfg_weight") == 0.0 and logits.dim() == 2:
+                step(torch.log_softmax(logits[None], -1))
+            return softmax(logits, dim=dim)
+
+        def mels(*args, **kwargs):
+            out = flow(*args, **kwargs)
+            kept["mels"] = out[0][0].clone()
+            return out
+
+        functional = types.SimpleNamespace(**vars(model.F))
+        functional.softmax = unguided
+        with patched(tts.t3, "generate", tokens), patched(model, "apply_zero_text_cfg_from_logits", guided), patched(tts.t3, "_embed_speech_tokens", embedded), \
+                patched(model, "F", functional), patched(tts.s3gen.flow, "inference", mels), \
+                patched(torch, "randn", lambda *shape, **_: self.draws.signed(torch.empty(shape))), \
+                patched(torch, "randn_like", lambda x, **_: self.draws.signed(x)), \
+                patched(torch.distributions.Uniform, "sample", lambda _, sample_shape: torch.pi * self.draws.signed(torch.empty(sample_shape))):
+            self.cloned(script.get("exaggeration", 0.5))
+            tts.t3._uncond_block_prior_cache = {}
+            kept["samples"] = tts.generate(script["text"], temperature=0.0, cfg_scale=script.get("cfg_weight", 1.0), max_speech_tokens=self.most, backend="torch")
+        kept["marked"] = torch.from_numpy(self.marker.apply_watermark(kept["samples"].numpy(), sample_rate=24000).copy())
+        for i, part in enumerate(kept["reads"]):
+            part["said"] = kept["tokens"][16 * i : 16 * (i + 1)]
+        return kept
+
+
 def heard(conds):
     t3, gen = conds.t3, conds.gen
     return {"speaker": rounded(t3.speaker_emb.flatten(), 1), "prompt": t3.cond_prompt_speech_tokens.flatten().tolist(),
@@ -333,7 +421,8 @@ def heard(conds):
 
 
 def listed(script, seed, kept, stride, logits_stride):
-    return script | {"seed": seed, "tokens": kept["tokens"], "stride": stride,
+    reads = {"reads": kept["reads"]} if "reads" in kept else {}
+    return script | reads | {"seed": seed, "tokens": kept["tokens"], "stride": stride,
                      "logits": [rounded(row, logits_stride) for row in kept["logits"]],
                      "mels": rounded(kept["mels"].flatten(), stride), "samples": rounded(kept["samples"], stride),
                      "marked": rounded(kept["marked"], stride)}
@@ -430,6 +519,36 @@ def turbo_mistakes(speaker, right, voice):
     return wrong
 
 
+def flash_mistakes(speaker, right):
+    """As `mistakes`, for how Flash says a text."""
+    import chatterbox_flash.model as model
+    from chatterbox_flash.engines import TorchSDPAEngine as Engine
+
+    tts, wrong = speaker.tts, {}
+
+    def on(what, part, context):
+        with context:
+            ours = speaker.said(FLASH_SAID[0], DRAWS)
+        if part == "logits":
+            # of the first step, before the tokens part
+            wrong[what] = max(moved(a, b) for a, b in zip(ours[part][:16], right[part][:16]))
+        else:
+            n = min(len(ours[part]), len(right[part]))
+            wrong[what] = sum(a != b for a, b in zip(ours[part], right[part])) / n
+
+    t3 = tts.t3
+    forward, attend = Engine.block_forward, t3.tfmr.forward
+    causal = lambda **k: attend(**(k | {"attention_mask": None}))
+    on("a block read in order", "logits", patched(t3.tfmr, "forward", causal))
+    on("the voice kept without the text", "logits", patched(model, "_cond_emb_zero_all", lambda x: x))
+    on("the text's positions kept without it", "logits", patched(model, "_zero_text_content_keep_pad", lambda x, ids, _: t3.text_pos_emb(ids).expand_as(x)))
+    on("a block's positions counted on", "logits", patched(t3.speech_pos_emb, "forward", lambda x: t3.speech_pos_emb.emb(torch.arange(1, 1 + x.shape[1]))))
+    on("a token told of its own state", "logits", patched(Engine, "block_forward", lambda *a: forward(*a).roll(-1, 1)))
+    on("the likeliest first", "tokens", patched(model, "compute_pmi", lambda p, ids, marginal_prior: torch.log(p.gather(1, ids[:, None])[:, 0].clamp_min(1e-8))))
+    on("each step as many", "tokens", patched(model, "_omnivoice_unmask_schedule", lambda n_total_mask, num_steps, t_shift: [n_total_mask // num_steps + (i < n_total_mask % num_steps) for i in range(num_steps)]))
+    return wrong
+
+
 def positions(encoder):
     return [encoder.embed.pos_enc, encoder.up_embed.pos_enc]
 
@@ -449,6 +568,17 @@ def published_turbo(root, clip_path):
     tts = turbo.ChatterboxTurboTTS.from_local(root, "cpu", nano=(root / "t3_nano_v1.safetensors").exists())
     speaker = Speaker(tts, polyphase(samples, orig_sr=rate, target_sr=24000))
     write_published(root, samples, rate, speaker, [(script, speaker) for script in PUBLISHED_TURBO])
+
+
+def published_flash(root, clip_path):
+    import chatterbox_flash.tts as flash
+    import perth
+    import soundfile
+
+    samples, rate = soundfile.read(clip_path, dtype="float32")
+    tts = flash.ChatterboxFlashTTS.from_local(root, "cpu", dtype=torch.float32)
+    speaker = FlashSpeaker(tts, polyphase(samples, orig_sr=rate, target_sr=24000), perth.PerthImplicitWatermarker())
+    write_published(root, samples, rate, speaker, [(script | {"clip": True}, speaker) for script in PUBLISHED[:3]])
 
 
 def published(root, clip_path):
@@ -478,7 +608,8 @@ def write_published(root, samples, rate, hearer, scripts):
         seed = DRAWS + 100 * i
         speaker.most = 1000
         kept = speaker.said(script, seed)
-        mark = speaker.tts.watermarker.get_watermark(kept["marked"].numpy(), 24000, round=False)
+        marker = getattr(speaker, "marker", None) or speaker.tts.watermarker
+        mark = marker.get_watermark(kept["marked"].numpy(), 24000, round=False)
         print(script["text"][:40], len(kept["tokens"]), "tokens, up to", kept["samples"].abs().max().item(), "marked", mark)
         out["said"].append(listed(script, seed, kept, PUBLISHED_STRIDE, PUBLISHED_STRIDE))
     (root / "speech.json").write_text(json.dumps(out) + "\n")
@@ -543,6 +674,20 @@ def turbo_goldens(weights, tts):
     return golden
 
 
+def flash_goldens(weights, tts, marker, voice):
+    from chatterbox_flash.text_norm import en_us_cleaner
+
+    speaker = FlashSpeaker(tts, clip(CLIP["segments"], CLIP["seed"]).numpy(), marker)
+    # it hears a clip as the first one does
+    assert heard(speaker.cloned()) == voice
+    golden = {"weights": weights, "text": {"flash": [[text, None, tts._encode_text(text)[0, 1:-1].tolist()] for text in FLASH_RULED]},
+              "spelled": [[text, en_us_cleaner(text)] for text in SPELLED],
+              "prior": rounded(tts.t3._compute_uncond_block_prior(16, 6561, 8194, torch.float32, torch.device("cpu")), KEPT_LOGITS)}
+    golden["said"], kepts = spoken([(script, speaker) for script in FLASH_SAID])
+    golden["wrong"] = flash_mistakes(speaker, kepts[0])
+    return golden
+
+
 def spoken(scripts):
     said, kepts = [], []
     for i, (script, speaker) in enumerate(scripts):
@@ -577,8 +722,9 @@ def main():
     librosa.resample = polyphase
     watermarker.resample = polyphase
     if args.published:
-        first = (args.published / "t3_cfg.safetensors").exists()
-        return (published if first else published_turbo)(args.published, args.clip)
+        has = lambda name: (args.published / name).exists()
+        speak = published if has("t3_cfg.safetensors") else published_flash if has("t3_flash.safetensors") else published_turbo
+        return speak(args.published, args.clip)
 
     FIXTURES.mkdir(parents=True, exist_ok=True)
     (FIXTURES / "tokenizer.json").write_text(json.dumps(tokenizer([], 704)) + "\n")
@@ -594,7 +740,7 @@ def main():
                 "prompt_feat_len": None, "embedding": noise(9805, [1, 192], 2.0)}}
     torch.save(conds, FIXTURES / "conds.pt")
     turbo_tokenizer()
-    weights, speakers, turbo = Stand().build()
+    weights, speakers, turbo, flash = Stand().build()
     mark = speakers[False].watermarker.perth_net.state_dict()
     torch.save({"model": {k: v for k, v in mark.items() if k.startswith("encoder.")}, "step": 1}, FIXTURES / WATERMARK)
     golden = {"weights": {k: v for k, v in weights.items() if k != "watermark"}, "text": text_goldens(speakers), "clip": CLIP | {"stride": STRIDE}}
@@ -605,7 +751,9 @@ def main():
     print("the clip:", {k: (len(v), v[:6]) for k, v in voice.items()})
     golden["said"], kepts = spoken([(script, speakers["language" in script]) for script in SAID])
     golden["wrong"] = mistakes(speakers[False], kepts[0], kepts[1], voice)
+    FLASH_FIXTURES.mkdir(parents=True, exist_ok=True)
     small = write(FIXTURES, golden) + write(TURBO_FIXTURES, turbo_goldens(*turbo))
+    small += write(FLASH_FIXTURES, flash_goldens(*flash, speakers[False].tts.watermarker, voice))
     sys.exit("\n".join(small))
 
 

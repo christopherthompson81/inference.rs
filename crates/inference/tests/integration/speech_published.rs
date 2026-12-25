@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use inference_models_speech::SpeechReference;
 use inference_models_speech::chatterbox::{
-    Chatterbox, ENGLISH_T3, Edition, MULTILINGUAL_T3, NANO_T3, TURBO_T3,
+    Chatterbox, ENGLISH_T3, Edition, FLASH_T3, MULTILINGUAL_T3, NANO_T3, TURBO_T3,
 };
 use inference_models_speech::omnivoice::{
     Codes, OmniVoice, OmniVoiceSampling, Utterance, language, voice_design,
@@ -32,6 +32,7 @@ const OMNIVOICE_ENV: &str = "INFERENCE_TEST_OMNIVOICE";
 const CHATTERBOX_ENV: &str = "INFERENCE_TEST_CHATTERBOX";
 // the repo of Turbo or of Nano
 const CHATTERBOX_TURBO_ENV: &str = "INFERENCE_TEST_CHATTERBOX_TURBO";
+const CHATTERBOX_FLASH_ENV: &str = "INFERENCE_TEST_CHATTERBOX_FLASH";
 // Perth's published `perth_net_250000.pth.tar`
 const PERTH_ENV: &str = "INFERENCE_TEST_PERTH";
 // a folder of both published sizes of 500M and `interface`, the codec's repo
@@ -349,6 +350,11 @@ fn chatterbox_turbo_speaks_as_its_code() -> anyhow::Result<()> {
     chatterbox_speaks(CHATTERBOX_TURBO_ENV, &[TURBO_T3, NANO_T3])
 }
 
+#[test]
+fn chatterbox_flash_speaks_as_its_code() -> anyhow::Result<()> {
+    chatterbox_speaks(CHATTERBOX_FLASH_ENV, &[FLASH_T3])
+}
+
 fn chatterbox_speaks(env: &str, t3s: &[&str]) -> anyhow::Result<()> {
     // the default f16 cache rounds, and each token is fed back
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
@@ -394,8 +400,7 @@ fn chatterbox_speaks(env: &str, t3s: &[&str]) -> anyhow::Result<()> {
                 let voice = model.voice(said.clip.then_some(&reference))?;
                 let ids = model.text_ids(&said.text, said.language.as_deref())?;
                 let prompt = model.t3().prompt(&ids, &voice, &sampling)?;
-                let (_, before) = said.tokens.split_last().expect("some tokens");
-                let read = model.t3().read(&prompt, before, sampling.cfg_weight)?;
+                let read = said.read(model.t3(), &prompt)?;
                 let mut off = 0f32;
                 for (ours, expected) in read.iter().zip(&said.logits) {
                     off = off.max(samples_off_by(ours, KEPT_LOGITS, expected)?);

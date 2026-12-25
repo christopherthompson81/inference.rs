@@ -1574,6 +1574,9 @@ impl AttentionBlock {
 
         let (q, k) = self.rope_and_norm(q, k, ctx)?;
 
+        // without a mask the paged cache gives tokens before heads
+        let tokens_first = matches!(attention_mask, AttentionMask::None)
+            && (q_len == 1 || (kv_cache.is_some() && self.paged_attn.is_some()));
         let attn_output = match kv_cache {
             Some(kv_cache)
                 if (self.eager_attention_f32 || self.alibi.is_some())
@@ -1612,27 +1615,19 @@ impl AttentionBlock {
             None if self.alibi.is_some() => {
                 inference_tensor::bail!("ALiBi attends only over a K/V cache")
             }
-            None => {
-                let output = Sdpa.run_attention(
-                    &q,
-                    &k,
-                    &v,
-                    attention_mask,
-                    Some(flash.unwrap_or(ctx.flash_params())),
-                    &self.sdpa_params,
-                )?;
-                // without a mask the output is read as the paged cache gives it, tokens before heads
-                if matches!(attention_mask, AttentionMask::None) {
-                    output.transpose(1, 2)?
-                } else {
-                    output
-                }
-            }
+            None => Sdpa.run_attention(
+                &q,
+                &k,
+                &v,
+                attention_mask,
+                Some(flash.unwrap_or(ctx.flash_params())),
+                &self.sdpa_params,
+            )?,
         };
-        let attn_output = if !matches!(attention_mask, AttentionMask::None) {
-            attn_output.transpose(1, 2)?.reshape((b_sz, q_len, ()))?
-        } else {
+        let attn_output = if tokens_first {
             attn_output.reshape((b_sz, q_len, ()))?
+        } else {
+            attn_output.transpose(1, 2)?.reshape((b_sz, q_len, ()))?
         };
         let attn_output = match &self.heads_norm {
             Some(norm) => norm
@@ -2719,10 +2714,29 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
 
     /// The normed hidden states of `xs` `(batch, tokens, hidden)` where every token reads every other, with no cache.
     pub fn forward_bidirectional(&self, xs: Tensor) -> Result<Tensor> {
+        self.forward_unmasked(xs, None, 0)
+    }
+
+    /// As [`DecoderStack::forward_cached`], where each token reads the ones after it too.
+    pub fn forward_block(
+        &self,
+        xs: Tensor,
+        cache: &mut [KvCache],
+        offset: usize,
+    ) -> Result<Tensor> {
+        self.forward_unmasked(xs, Some(cache), offset)
+    }
+
+    fn forward_unmasked(
+        &self,
+        xs: Tensor,
+        cache: Option<&mut [KvCache]>,
+        offset: usize,
+    ) -> Result<Tensor> {
         let (b_sz, seq_len, _) = xs.dims3()?;
-        let offsets = vec![0usize; b_sz];
+        let offsets = vec![offset; b_sz];
         let context_lens = vec![(0usize, seq_len); b_sz];
-        let position_ids = vec![seq_len; b_sz];
+        let position_ids = vec![offset + seq_len; b_sz];
         let flash = FlashParams::empty(false);
         let masks = LayerMasks::new(
             Some(DeviceMappedMask::new(AttentionMask::None, &*self.mapper)?),
@@ -2731,7 +2745,7 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
         );
         let mut ctx =
             ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash);
-        self.forward(xs, &masks, None, &mut ctx)
+        self.forward(xs, &masks, cache, &mut ctx)
     }
 
     /// The normed hidden states; `cache` is `None` for an encoder pass over the call's tokens alone.

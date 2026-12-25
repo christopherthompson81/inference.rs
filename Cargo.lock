@@ -3204,6 +3204,7 @@ version = "0.0.27"
 dependencies = [
  "anyhow",
  "clap",
+ "fancy-regex",
  "flate2",
  "hound",
  "inference-audio",

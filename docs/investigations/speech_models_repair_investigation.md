@@ -366,3 +366,52 @@ Finding:
 - 0.07 to 0.11 seconds for each second of audio on an RTX 3090.
 
 Implication: Nano can be listed.
+
+## Run 17 - 2026-12-24 23:33
+
+Question: how much does Chatterbox Flash need beyond Turbo, and does a tiny one match the authors' code?
+
+Command: the wheel of `chatterbox-flash` read, its text cleaner run over 60,000 random texts beside ours, then
+`scripts/chatterbox_tiny_reference.py` (now also writes `chatterbox_flash_tiny`) and
+`scripts/local_ci.sh --tests --cuda --filter='test(/^chatterbox_tiny::/)'`.
+
+Finding:
+
+- Everything but the way T3 is run was there: T3 is the first one with an embedding more (the mask), S3Gen is Turbo's under
+  the first one's file name. New are the loop over blocks of 16 masks and the text cleaner, so it was added, not refused.
+- What the loop does that its paper summary does not say: each block counts its speech positions from 0 again; the prior
+  is read causally and the blocks are not; the noise on the ranking has a scale of 1 whatever `position_temperature` is
+  (above 0), as only the zeros it is added to are divided by it; with 10 steps and blocks of 16 the quantile rule never
+  unmasks more than the schedule, only in a last block cut short.
+- The model card gives a temperature of 0.2 and a tau of 0.5; the package's defaults are 0.6 and 0.1. Ours are the package's.
+- The cleaner's slips are kept, as the model was trained on its output ("17:45 in" becomes "seventeen forty fivein"). 1 of
+  60,000 texts differs: a dollar amount of 22 digits, past what we count in.
+- First run: only the first place of each block matched. The shared decoder, given several tokens, a K/V cache of its own and
+  no mask, read the attention's heads as tokens. No model had used that combination.
+- CPU after that: ids, tokens (40 in three blocks, with and without guidance) and the prior match; logits 1.4e-6, mels
+  1.6e-6, samples 1.2e-2 for 40 tokens, growing with length as the phase sums the pitch's rounding, so the samples'
+  tolerance is now per token (5e-4 each). Seven mistakes tried in the reference move the logits by 0.55 or more, or half
+  of the tokens.
+
+Implication: ready for the published weights.
+
+## Run 18 - 2026-12-24 23:59
+
+Question: does Flash say what the authors' code says with its published weights, and is it intelligible?
+
+Command: as Run 15, with the repository of Flash, every text in the voice of a clip, and
+`speech_published::chatterbox_flash_speaks_as_its_code`; then once more with every ranking score printed on both devices.
+
+Finding:
+
+- The first run of the test stopped on its own reader: a last block may end at once, and nothing cannot be kept.
+- CPU: all greedy tokens (46, 160 and 252) are the authors'; logits 1.1e-5, mels 4.8e-6, samples 9.7e-5. CUDA: logits 1.0e-3, mels
+  1.7e-4, samples 9.7e-5, and the tokens of the first two texts.
+- On CUDA 35% of the third text's tokens differ, and the test passes all the same: as for the first Chatterbox it bounds no
+  tokens there. The scores show a near tie: in the sixth block places 5 and 11 rank at 12.2342 and 12.2339, and CUDA's
+  rounding had moved scores by up to 0.008, so the other one is unmasked first and all after it differs.
+- Default sampling on CUDA: every word of the four texts comes back. The package itself marks nothing; ours does, as for the
+  other Chatterboxes, and Perth's detector reads it (1.0).
+- 0.17 to 0.35 seconds for each second of audio of a sentence or more on an RTX 3090.
+
+Implication: Flash can be listed.

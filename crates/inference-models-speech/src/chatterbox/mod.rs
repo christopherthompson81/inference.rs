@@ -1,11 +1,12 @@
 //! Chatterbox (`ResembleAI/chatterbox`): a decoder that says text as speech tokens in the voice of a clip, a flow that
 //! turns them into mels and a vocoder that speaks those, watermarked as the authors' code does. Turbo and Nano say them
-//! with a GPT-2 and flow in two steps.
+//! with a GPT-2 and flow in two steps; Flash says them a block at a time.
 
 mod campplus;
 mod flow;
 mod loudness;
 mod s3_tokenizer;
+mod spelled;
 mod t3;
 mod text;
 mod vocoder;
@@ -28,6 +29,7 @@ use tokenizers::Tokenizer;
 pub use campplus::CamPlus;
 pub use flow::Flow;
 pub use s3_tokenizer::S3Tokenizer;
+pub use spelled::spelled;
 pub use t3::T3;
 pub use text::{LANGUAGES, ids, language, tidied};
 pub use vocoder::Vocoder;
@@ -46,6 +48,8 @@ pub const MULTILINGUAL_T3S: &str = "t3_mtl23ls_";
 pub const MULTILINGUAL_T3: &str = "t3_mtl23ls_v2.safetensors";
 pub const TURBO_T3: &str = "t3_turbo_v1.safetensors";
 pub const NANO_T3: &str = "t3_nano_v1.safetensors";
+pub const FLASH_T3: &str = "t3_flash.safetensors";
+/// Flash's has the flow of [`MEANFLOW_S3GEN`].
 pub const S3GEN: &str = "s3gen.safetensors";
 /// The S3Gen whose flow Turbo and Nano take in two steps.
 pub const MEANFLOW_S3GEN: &str = "s3gen_meanflow.safetensors";
@@ -80,6 +84,7 @@ pub enum Edition {
     Multilingual,
     /// Turbo, and Nano, which only has a smaller T3.
     Turbo,
+    Flash,
 }
 
 /// How an edition hears a clip.
@@ -97,6 +102,7 @@ impl Edition {
         match t3 {
             ENGLISH_T3 => Some(Self::English),
             TURBO_T3 | NANO_T3 => Some(Self::Turbo),
+            FLASH_T3 => Some(Self::Flash),
             _ => (t3.starts_with(MULTILINGUAL_T3S) && t3.ends_with(".safetensors"))
                 .then_some(Self::Multilingual),
         }
@@ -104,7 +110,7 @@ impl Edition {
 
     pub fn s3gen(self) -> &'static str {
         match self {
-            Self::English | Self::Multilingual => S3GEN,
+            Self::English | Self::Multilingual | Self::Flash => S3GEN,
             Self::Turbo => MEANFLOW_S3GEN,
         }
     }
@@ -112,7 +118,7 @@ impl Edition {
     /// The files its text is read with.
     pub fn tokenizer(self) -> &'static [&'static str] {
         match self {
-            Self::English => &[ENGLISH_TOKENIZER],
+            Self::English | Self::Flash => &[ENGLISH_TOKENIZER],
             Self::Multilingual => &[MULTILINGUAL_TOKENIZER],
             Self::Turbo => &bpe::FILES,
         }
@@ -120,7 +126,7 @@ impl Edition {
 
     fn hearing(self) -> Hearing {
         match self {
-            Self::English | Self::Multilingual => Hearing {
+            Self::English | Self::Multilingual | Self::Flash => Hearing {
                 least_seconds: 1,
                 prompt_seconds: 6,
                 prompt_tokens: 150,
@@ -148,16 +154,17 @@ pub enum Draw {
 pub type Noise<'a> = &'a mut dyn FnMut(Draw, &mut [f32]);
 
 /// How speech is drawn; a temperature of 0 takes the likeliest tokens. What is `None` is the model's own default. Turbo
-/// has no use for `min_p`, `cfg_weight` and `exaggeration`.
+/// has no use for `min_p`, `cfg_weight` and `exaggeration`, and Flash for `min_p`, `top_p`, `top_k` and
+/// `repetition_penalty`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChatterboxSampling {
-    pub temperature: f32,
+    pub temperature: Option<f32>,
     pub min_p: f32,
     pub top_p: Option<f32>,
     pub top_k: Option<usize>,
     pub repetition_penalty: f32,
     /// How far to lead away from saying nothing; 0 does not.
-    pub cfg_weight: f32,
+    pub cfg_weight: Option<f32>,
     /// How expressive to be, 0.5 being the authors' default.
     pub exaggeration: f32,
     /// The flow's steps.
@@ -169,12 +176,12 @@ pub struct ChatterboxSampling {
 impl Default for ChatterboxSampling {
     fn default() -> Self {
         Self {
-            temperature: 0.8,
+            temperature: None,
             min_p: 0.05,
             top_p: None,
             top_k: None,
             repetition_penalty: 1.2,
-            cfg_weight: 0.5,
+            cfg_weight: None,
             exaggeration: 0.5,
             steps: None,
             max_new_tokens: 1000,
@@ -306,7 +313,7 @@ impl Chatterbox {
     pub fn steps(&self, sampling: &ChatterboxSampling) -> usize {
         sampling.steps.unwrap_or(match self.edition {
             Edition::English | Edition::Multilingual => STEPS,
-            Edition::Turbo => MEANFLOW_STEPS,
+            Edition::Turbo | Edition::Flash => MEANFLOW_STEPS,
         })
     }
 

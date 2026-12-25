@@ -225,7 +225,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Qwen3Tts` | Qwen3-TTS | <details><summary><code>Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice</code></summary><code>inference run -m Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice</code></details> |
 | `PocketTts` | Pocket TTS | <details><summary><code>kyutai/pocket-tts-without-voice-cloning</code></summary><code>inference run -m kyutai/pocket-tts-without-voice-cloning</code></details> |
 | `OmniVoice` | OmniVoice | <details><summary><code>k2-fsa/OmniVoice</code></summary><code>inference run -m k2-fsa/OmniVoice</code></details> |
-| `Chatterbox` | Chatterbox | <details><summary><code>ResembleAI/chatterbox</code>, <code>ResembleAI/chatterbox-turbo</code>, <code>ResembleAI/chatterbox-nano</code></summary><code>inference run -m ResembleAI/chatterbox</code><br><code>inference run -m ResembleAI/chatterbox-turbo</code><br><code>inference run -m ResembleAI/chatterbox-nano</code></details> |
+| `Chatterbox` | Chatterbox | <details><summary><code>ResembleAI/chatterbox</code>, <code>ResembleAI/chatterbox-turbo</code>, <code>ResembleAI/chatterbox-nano</code>, <code>ResembleAI/chatterbox-flash</code></summary><code>inference run -m ResembleAI/chatterbox</code><br><code>inference run -m ResembleAI/chatterbox-turbo</code><br><code>inference run -m ResembleAI/chatterbox-nano</code><br><code>inference run -m ResembleAI/chatterbox-flash</code></details> |
 | `OuteTts` | OuteTTS | <details><summary><code>OuteAI/OuteTTS-0.3-500M</code></summary><code>inference run -m OuteAI/OuteTTS-0.3-500M</code></details> |
 | `Lfm2Audio` | LFM2.5-Audio | <details><summary><code>LiquidAI/LFM2.5-Audio-1.5B</code></summary><code>inference run -m LiquidAI/LFM2.5-Audio-1.5B</code></details> |
 

@@ -1,5 +1,7 @@
 //! T3, the decoder that says text as speech tokens in a voice: a Llama, or Turbo's GPT-2.
 
+mod blocks;
+
 use inference_nn::amoe::AnyMoeLoraTarget;
 use inference_nn::decoder::{
     DecoderSpec, DecoderStack, EMBEDS_ONLY, MlpKind, ModuleNames, NormKind, NormNames, RopeKind,
@@ -41,6 +43,10 @@ const GPT_MLP: [AnyMoeLoraTarget; 2] = [
 const TURBO_TEXT: usize = 1024;
 const TURBO_TOP_K: usize = 1000;
 const TURBO_TOP_P: f32 = 0.95;
+const TEMPERATURE: f32 = 0.8;
+const GUIDANCE: f32 = 0.5;
+const FLASH_TEMPERATURE: f32 = 0.6;
+const FLASH_GUIDANCE: f32 = 1.0;
 
 /// Reads a voice's speech tokens into a fixed number of embeddings, with the same attention twice.
 struct Perceiver {
@@ -84,6 +90,15 @@ struct Guide {
     speech_positions: Tensor,
     emotion: Tensor,
     perceiver: Perceiver,
+    /// The token of a place still to say, when it says them in blocks.
+    mask: Option<u32>,
+}
+
+impl Guide {
+    /// How many embeddings stand before the text.
+    fn conditions(&self) -> Result<usize> {
+        Ok(self.perceiver.queries.dim(1)? + 2)
+    }
 }
 
 enum Backbone {
@@ -204,13 +219,19 @@ impl T3 {
         let conditions = vb.pp("cond_enc");
         let speaker = conditions.pp("spkr_enc");
         let from = speaker.get_unchecked("weight")?.dim(1)?;
+        let speech = table("speech_emb")?;
         let head = vb.pp("speech_head");
+        let heads = head.get_unchecked("weight")?;
+        let said = heads.dim(0)?;
+        let mask = (speech.dim(0)? > said)
+            .then(|| u32::try_from(said).map_err(inference_tensor::Error::wrap))
+            .transpose()?;
         Ok(Self {
             stack,
             layers: spec.layer_windows.len(),
             text,
-            speech: table("speech_emb")?,
-            head: head.get_unchecked("weight")?,
+            speech,
+            head: heads,
             head_bias: head
                 .contains_tensor("bias")
                 .then(|| head.get_unchecked("bias"))
@@ -223,6 +244,8 @@ impl T3 {
                     speech_positions: table("speech_pos_emb.emb")?,
                     emotion: conditions.pp("emotion_adv_fc").get((width, 1), "weight")?,
                     perceiver: Perceiver::new(width, &conditions.pp("perceiver"))?,
+                    // Flash embeds one token more than it says
+                    mask,
                 }),
             },
             device: device.clone(),
@@ -232,6 +255,29 @@ impl T3 {
     /// The text tokens it knows.
     pub fn text_vocab(&self) -> usize {
         self.text.dims()[0]
+    }
+
+    /// The token of a place Flash has still to say.
+    pub fn mask(&self) -> Option<u32> {
+        match &self.backbone {
+            Backbone::Llama(guide) => guide.mask,
+            Backbone::Gpt(_) => None,
+        }
+    }
+
+    fn temperature(&self, sampling: &ChatterboxSampling) -> f32 {
+        sampling.temperature.unwrap_or(match self.mask() {
+            Some(_) => FLASH_TEMPERATURE,
+            None => TEMPERATURE,
+        })
+    }
+
+    /// How far to lead away from saying nothing.
+    pub fn guidance(&self, sampling: &ChatterboxSampling) -> f32 {
+        sampling.cfg_weight.unwrap_or(match self.mask() {
+            Some(_) => FLASH_GUIDANCE,
+            None => GUIDANCE,
+        })
     }
 
     fn embed(table: &Tensor, ids: &[u32]) -> Result<Tensor> {
@@ -284,10 +330,21 @@ impl T3 {
         let emotion = (guide.emotion.t()? * f64::from(sampling.exaggeration))?.unsqueeze(0)?;
         // the authors' code starts speech twice
         let start = Self::placed(&self.speech, &guide.speech_positions, &[START_SPEECH])?;
+        let text = Self::placed(&self.text, &guide.text_positions, &ids)?;
+        let guided = self.guidance(sampling) != 0.0;
+        if guide.mask.is_some() {
+            let before = Tensor::cat(&[&speaker, &heard, &emotion, &text], 1)?;
+            let said = Tensor::cat(&[&before, &start], 1)?;
+            if !guided {
+                return Ok(said);
+            }
+            let unsaid = Tensor::cat(&[&before.zeros_like()?, &start], 1)?;
+            return Ok(Tensor::cat(&[said, unsaid], 0)?);
+        }
         let row =
             |text: Tensor| Tensor::cat(&[&speaker, &heard, &emotion, &text, &start, &start], 1);
-        let said = row(Self::placed(&self.text, &guide.text_positions, &ids)?)?;
-        if sampling.cfg_weight == 0.0 {
+        let said = row(text)?;
+        if !guided {
             return Ok(said);
         }
         let positions = guide.text_positions.narrow(0, 0, ids.len())?;
@@ -367,6 +424,10 @@ impl T3 {
         sampling: &ChatterboxSampling,
         seed: u64,
     ) -> Result<(Vec<u32>, bool)> {
+        if let Some(mask) = self.mask() {
+            return self.fill_in(&prompt, sampling, mask, seed);
+        }
+        let (temperature, guidance) = (self.temperature(sampling), self.guidance(sampling));
         let mut rng = Isaac64Rng::seed_from_u64(seed);
         let rows = prompt.dim(0)?;
         let mut caches = self.caches(rows);
@@ -379,19 +440,19 @@ impl T3 {
         let mut seen = vec![START_SPEECH];
         let mut xs = prompt;
         for i in 0..most {
-            let mut logits = self.logits(&xs, &mut caches, sampling.cfg_weight)?;
+            let mut logits = self.logits(&xs, &mut caches, guidance)?;
             let (top_k, top_p) = if turbo {
                 let top_k = sampling.top_k.unwrap_or(TURBO_TOP_K);
                 let top_p = sampling.top_p.unwrap_or(TURBO_TOP_P);
-                keep_top(&mut logits, sampling.temperature, top_k, top_p);
+                keep_top(&mut logits, temperature, top_k, top_p);
                 penalize(&mut logits, &seen, sampling.repetition_penalty);
                 (0, 1.0)
             } else {
                 penalize(&mut logits, &seen, sampling.repetition_penalty);
-                keep_likely(&mut logits, sampling);
+                keep_likely(&mut logits, sampling.min_p, temperature);
                 (sampling.top_k.unwrap_or(0), sampling.top_p.unwrap_or(1.0))
             };
-            let token = sample_token(&logits, sampling.temperature, top_k, top_p, &mut rng);
+            let token = sample_token(&logits, temperature, top_k, top_p, &mut rng);
             if token == STOP_SPEECH {
                 return Ok((said, true));
             }
@@ -414,12 +475,12 @@ impl T3 {
 }
 
 // min-p: what is less than that part as likely as the likeliest is never drawn
-fn keep_likely(logits: &mut [f32], sampling: &ChatterboxSampling) {
-    if sampling.min_p <= 0.0 || sampling.temperature <= 0.0 {
+fn keep_likely(logits: &mut [f32], min_p: f32, temperature: f32) {
+    if min_p <= 0.0 || temperature <= 0.0 {
         return;
     }
     let best = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let least = best + sampling.min_p.ln() * sampling.temperature;
+    let least = best + min_p.ln() * temperature;
     for logit in logits {
         if *logit < least {
             *logit = f32::NEG_INFINITY;

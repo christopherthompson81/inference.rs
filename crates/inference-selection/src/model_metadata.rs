@@ -1313,6 +1313,7 @@ impl SupportedArch for SpeechLoaderType {
                     ex!("ResembleAI/chatterbox"),
                     ex!("ResembleAI/chatterbox-turbo"),
                     ex!("ResembleAI/chatterbox-nano"),
+                    ex!("ResembleAI/chatterbox-flash"),
                 ],
             },
             Self::OuteTts => ArchMetadata {
