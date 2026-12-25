@@ -89,6 +89,5 @@ pub fn exaone4_5_model(
         vision,
         VISION_PREFIX,
         cfg.vision_config.spatial_merge_size,
-        (cfg.image_token_id, cfg.video_token_id),
     ))
 }

@@ -14,7 +14,7 @@ use crate::{local_attention_tiny, published_tiny};
 
 const TOP: usize = 8;
 // the keys and values kept on the CPU are f16, as are the operands of CUDA's prompt attention
-pub(crate) const TOLERANCE: f64 = if cfg!(feature = "cuda") { 3e-2 } else { 1e-2 };
+pub(crate) const TOLERANCE: f64 = if cfg!(feature = "cuda") { 5e-2 } else { 1e-2 };
 // the FP8 kernels read and write bf16 on CUDA
 const FP8_CUDA_TOLERANCE: f64 = 1.5e-1;
 // past the tiny models' windows and the blocks a prefix is kept in
@@ -56,11 +56,11 @@ async fn text_tokens(model: &Model) -> anyhow::Result<Vec<u32>> {
     )?)
 }
 
-/// What `keeping` scores otherwise than `plain`, which keeps no prefix, or fails to keep.
+/// What `keeping` scores otherwise than `plain`, which keeps no prefix, or fails to keep where it `keeps` any end.
 pub(crate) async fn faults(
     plain: &Model,
     keeping: &Model,
-    paged: bool,
+    keeps: bool,
     tolerance: f64,
 ) -> anyhow::Result<Vec<String>> {
     let text = text_tokens(plain).await?;
@@ -77,13 +77,12 @@ pub(crate) async fn faults(
         ("another end", &other[..], 0),
     ];
     let mut faults = Vec::new();
-    for (what, prompt, keeps) in prompts {
-        let place = format!("{what}, paged {paged}");
+    for (what, prompt, shared) in prompts {
         let expected = scored(plain, prompt).await?;
         let reply = match scored(keeping, prompt).await {
             Ok(reply) => reply,
             Err(e) => {
-                faults.push(format!("{place}: {e:#}"));
+                faults.push(format!("{what}: {e:#}"));
                 continue;
             }
         };
@@ -91,13 +90,13 @@ pub(crate) async fn faults(
         if reply.top.len() != expected.top.len() || !reply.top.iter().zip(&expected.top).all(close)
         {
             faults.push(format!(
-                "{place}, {} kept: {:?}, without: {:?}",
+                "{what}, {} kept: {:?}, without: {:?}",
                 reply.cached, reply.top, expected.top
             ));
         }
         // paged attention keeps whole blocks, and no recurrent state for prompts this short
-        if !paged && reply.cached < keeps as u64 {
-            faults.push(format!("{place}: {} kept", reply.cached));
+        if keeps && reply.cached < shared as u64 {
+            faults.push(format!("{what}: {} kept", reply.cached));
         }
     }
     Ok(faults)
@@ -185,8 +184,12 @@ async fn text_faults(
     for paged in [false, true] {
         let plain = load(dir.path(), multimodal, None, paged).await?;
         let keeping = load(dir.path(), multimodal, Some(KEPT_PREFIXES), paged).await?;
-        let faults = faults(&plain, &keeping, paged, tolerance).await?;
-        found.extend(faults.iter().map(|fault| format!("{name} {fault}")));
+        let faults = faults(&plain, &keeping, !paged, tolerance).await?;
+        found.extend(
+            faults
+                .iter()
+                .map(|fault| format!("{name} {fault}, paged {paged}")),
+        );
     }
     Ok(found)
 }

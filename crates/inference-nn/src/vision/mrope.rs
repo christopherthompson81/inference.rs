@@ -122,6 +122,21 @@ pub fn text_decode_position_ids_from_context(
     ))
 }
 
+/// `(3, batch, tokens)` positions of text without media: its own on every plane, behind a kept prefix or an earlier chunk.
+pub fn text_mrope_position_ids(
+    input_ids: &Tensor,
+    ctx: &mut crate::model::ModelForwardContext<'_>,
+) -> Result<Tensor> {
+    let (batch, tokens) = input_ids.dims2()?;
+    let Some(positions) = ctx.text_positions(input_ids.device(), tokens)? else {
+        inference_tensor::bail!("text got no RoPE positions");
+    };
+    positions
+        .to_dtype(inference_tensor::DType::I64)?
+        .reshape((1, batch, tokens))?
+        .repeat((3, 1, 1))
+}
+
 /// A prompt step's positions, one sequence after another on each plane.
 pub struct PromptPlanes {
     planes: Tensor,

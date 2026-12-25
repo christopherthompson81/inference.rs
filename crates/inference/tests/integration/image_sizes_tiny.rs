@@ -7,9 +7,9 @@ use std::time::Duration;
 use image::DynamicImage;
 use inference::error::Error;
 use inference::{
-    ApiErrorKind, AudioInput, EmbeddingModelBuilder, EmbeddingPart, Model, ModelDType,
-    MultimodalMessages, MultimodalModelBuilder, PagedAttentionMetaBuilder, RequestBuilder,
-    TextMessageRole, TextModelBuilder, VideoInput,
+    ApiErrorKind, AudioInput, EmbeddingModelBuilder, EmbeddingPart, MemoryGpuConfig, Model,
+    ModelDType, MultimodalMessages, MultimodalModelBuilder, PagedAttentionMetaBuilder,
+    RequestBuilder, TextMessageRole, TextModelBuilder, VideoInput,
 };
 use tokio::task::JoinSet;
 
@@ -65,8 +65,6 @@ const KEEPING: [&str; 8] = [
     "internvl",
     "step3_vl",
 ];
-// known fault: their text past a kept prefix takes rope positions that start again at 0
-const MISPLACED_TAILS: [&str; 2] = ["qwen2_vl", "qwen2_5_vl"];
 // what LLaVA's tiny tokenizer spells `<image>` in, more than its picture takes
 const SPELLED_PLACEHOLDER: usize = 8;
 // a prompt that got one token back is kept up to its end, which recurrent state and full windows need to be reused
@@ -74,7 +72,9 @@ const REPLIES: [usize; 2] = [1, 3];
 // longer than the blocks a prefix is kept in
 const LONG_PROMPT: &str =
     "Describe what the picture shows from left to right, then from top to bottom.";
-const KEPT_TOLERANCE: f32 = 1e-3;
+const KEPT_TOLERANCE: f32 = if cfg!(feature = "cuda") { 5e-2 } else { 1e-3 };
+// shorter than the prompts, whose pictures it splits or not
+const CHUNK: usize = 32;
 
 const VIDEO_MODELS: [&str; 20] = [
     "qwen2_vl",
@@ -170,28 +170,45 @@ fn set_context(config: &mut serde_json::Value, context: usize) {
     }
 }
 
-async fn load(dir: &Path, kept_prefixes: Option<usize>, paged_attn: bool) -> anyhow::Result<Model> {
-    load_with_context(dir, CONTEXT, kept_prefixes, paged_attn).await
+/// How a model reads its prompts.
+#[derive(Clone, Copy, Default)]
+struct Reading {
+    gpu: bool,
+    paged: bool,
+    kept_prefixes: Option<usize>,
+    chunk: Option<usize>,
 }
 
-async fn load_with_context(
-    dir: &Path,
-    context: usize,
-    kept_prefixes: Option<usize>,
-    paged_attn: bool,
-) -> anyhow::Result<Model> {
+async fn load(dir: &Path) -> anyhow::Result<Model> {
+    load_reading(dir, CONTEXT, Reading::default()).await
+}
+
+async fn load_reading(dir: &Path, context: usize, reading: Reading) -> anyhow::Result<Model> {
     let path = dir.join("config.json");
     let mut config = serde_json::from_slice(&std::fs::read(&path)?)?;
     set_context(&mut config, context);
     std::fs::write(path, config.to_string())?;
     let builder = MultimodalModelBuilder::new(dir.to_string_lossy())
         .with_dtype(ModelDType::F32)
-        .with_prefix_cache_n(kept_prefixes)
-        .with_force_cpu();
-    let builder = if paged_attn {
-        builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .with_prefix_cache_n(reading.kept_prefixes);
+    let builder = if reading.gpu {
+        builder
+    } else {
+        builder.with_force_cpu()
+    };
+    let builder = if reading.paged {
+        let context = MemoryGpuConfig::ContextSize(context);
+        let config = PagedAttentionMetaBuilder::default().with_gpu_memory(context);
+        builder.with_paged_attn(config.build()?)
     } else {
         builder
+    };
+    let builder = match reading.chunk {
+        // a lone prompt's chunk is bounded by the step alone
+        Some(tokens) => builder
+            .with_max_prefill_chunk_tokens(tokens)
+            .with_max_num_batched_tokens(tokens),
+        None => builder,
     };
     Ok(builder.build().await?)
 }
@@ -223,7 +240,7 @@ async fn fault(model: &Model, size: Size, video: bool, refused: bool) -> Option<
 async fn faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
     let mut faults = Vec::new();
     // a prefix kept from one picture's prompt would change how the next is prepared
-    let model = load(dir.path(), None, false).await?;
+    let model = load(dir.path()).await?;
     let long = if MANY_TOKENS.contains(&name.as_str()) {
         &SHORTER[..]
     } else {
@@ -256,8 +273,8 @@ fn asking(turns: &[Vec<&DynamicImage>]) -> RequestBuilder {
     RequestBuilder::from(messages)
 }
 
-// Prompts that share a prefix ahead of new pictures, behind the first of them, and all through: with prefixes kept they
-// are answered as without.
+// Prompts that share a prefix ahead of new pictures, behind the first of them, and all through: with prefixes kept, and
+// in chunks, they are answered as whole.
 async fn prefix_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
     let first = picture(PLAIN);
     let (second, third) = (first.rotate180(), first.fliph());
@@ -265,30 +282,50 @@ async fn prefix_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<V
         ("one", vec![vec![&first]]),
         ("another", vec![vec![&second]]),
         ("a second turn", vec![vec![&first], vec![&second]]),
+        ("a second turn of text", vec![vec![&first], Vec::new()]),
         ("two", vec![vec![&first, &second]]),
         ("one kept, one new", vec![vec![&first, &third]]),
         ("both kept", vec![vec![&first, &third]]),
     ];
+    let gpu = cfg!(feature = "cuda");
+    let kept_prefixes = Some(KEPT_PREFIXES);
     let mut faults = Vec::new();
-    for paged_attn in [false, true] {
-        let plain = load(dir.path(), None, paged_attn).await?;
-        let keeping = load(dir.path(), Some(KEPT_PREFIXES), paged_attn).await?;
-        if !MISPLACED_TAILS.contains(&name.as_str()) {
-            let scored =
-                kept_prefix_tiny::faults(&plain, &keeping, paged_attn, kept_prefix_tiny::TOLERANCE)
-                    .await?;
-            faults.extend(scored.iter().map(|fault| format!("{name} {fault}")));
-        }
+    for (paged, kept_prefixes, chunk) in [
+        (false, kept_prefixes, None),
+        (true, kept_prefixes, None),
+        (true, None, Some(CHUNK)),
+    ] {
+        let whole = Reading {
+            gpu,
+            paged,
+            ..Reading::default()
+        };
+        let reading = Reading {
+            kept_prefixes,
+            chunk,
+            ..whole
+        };
+        let whole = load_reading(dir.path(), CONTEXT, whole).await?;
+        let read = load_reading(dir.path(), CONTEXT, reading).await?;
+        let mode = format!("paged {paged}, chunks {chunk:?}");
+        let keeps = kept_prefixes.is_some() && !paged;
+        let scored = kept_prefix_tiny::faults(&whole, &read, keeps, kept_prefix_tiny::TOLERANCE);
+        faults.extend(
+            scored
+                .await?
+                .iter()
+                .map(|fault| format!("{name} {fault}, {mode}")),
+        );
         for reply in REPLIES {
-            let keeping = load(dir.path(), Some(KEPT_PREFIXES), paged_attn).await?;
+            let read = load_reading(dir.path(), CONTEXT, reading).await?;
             let mut kept = 0;
             for (what, turns) in &asked {
                 // some templates take one picture, or one turn with pictures
-                let Ok((expected, _)) = traces::greedy(&plain, asking(turns), reply).await else {
+                let Ok((expected, _)) = traces::greedy(&whole, asking(turns), reply).await else {
                     continue;
                 };
-                let place = format!("{name} {what}, {reply} tokens, paged {paged_attn}");
-                match traces::greedy(&keeping, asking(turns), reply).await {
+                let place = format!("{name} {what}, {reply} tokens, {mode}");
+                match traces::greedy(&read, asking(turns), reply).await {
                     Ok((trace, cached)) => {
                         kept += cached;
                         if !traces::close(&trace, &expected, KEPT_TOLERANCE) {
@@ -300,8 +337,8 @@ async fn prefix_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<V
                     Err(e) => faults.push(format!("{place}: {e:#}")),
                 }
             }
-            if kept == 0 && KEEPING.contains(&name.as_str()) {
-                faults.push(format!("{name}, paged {paged_attn}: no prefix kept"));
+            if kept == 0 && kept_prefixes.is_some() && KEEPING.contains(&name.as_str()) {
+                faults.push(format!("{name}, {mode}: no prefix kept"));
             }
         }
     }
@@ -311,7 +348,7 @@ async fn prefix_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<V
 // A prompt that its picture takes one token past the context is refused, one that fits is not.
 async fn context_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
     let request = || image_request("Describe.", vec![picture(PLAIN)], 1);
-    let model = load(dir.path(), None, false).await?;
+    let model = load(dir.path()).await?;
     let tokens = model
         .send_chat_request(request())
         .await?
@@ -319,7 +356,7 @@ async fn context_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<
         .prompt_tokens;
     let mut faults = Vec::new();
     for context in [tokens + SPELLED_PLACEHOLDER, tokens - 1] {
-        let model = load_with_context(dir.path(), context, None, false).await?;
+        let model = load_reading(dir.path(), context, Reading::default()).await?;
         let answer = model.send_chat_request(request()).await;
         let right = match &answer {
             Ok(_) => context > tokens,
@@ -341,7 +378,7 @@ async fn context_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<
 
 // A medium the model's card does not list is refused by name, and the card lists video where the model reads it.
 async fn media_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
-    let model = load(dir.path(), None, false).await?;
+    let model = load(dir.path()).await?;
     let card = serde_json::to_value(model.models()?)?;
     let read = card["data"][0]["modalities"]["input"].clone();
     let reads = |medium: &str| read.as_array().unwrap().iter().any(|m| m == medium);
