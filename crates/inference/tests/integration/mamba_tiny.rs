@@ -47,7 +47,8 @@ const EXPERTS_PER_TOKEN: usize = 2;
 const JAMBA_ATTENTION: (usize, usize) = (3, 1);
 const JAMBA_EXPERTS: (usize, usize) = (2, 0);
 const WEIGHT_STD: f32 = 0.2;
-const WEIGHT_SEED: u64 = 23;
+// one whose Jamba routes no token by a hair, where rounding would pick the expert
+const WEIGHT_SEED: u64 = 8;
 const MAX_LEN: usize = 8;
 const LOGPROB_TOLERANCE: f32 = 1e-3;
 const CUDA_LOGPROB_TOLERANCE: f32 = 5e-3;

@@ -1630,14 +1630,15 @@ impl FastExpertsWeights {
     }
 
     fn uses_flattened_gather(&self, device: &Device) -> bool {
+        let projections = [
+            &self.fused_gate_proj,
+            &self.fused_up_proj,
+            &self.fused_down_proj,
+        ];
+        // dense experts group a batch's rows only in this shape; in the other each row copies its experts' weights
         device.is_cuda()
-            || [
-                &self.fused_gate_proj,
-                &self.fused_up_proj,
-                &self.fused_down_proj,
-            ]
-            .iter()
-            .any(|projection| projection.name() == "NVFP4")
+            || (device.is_cpu() && projections.iter().all(|p| p.name() == "unquant-linear"))
+            || projections.iter().any(|p| p.name() == "NVFP4")
     }
 
     // GGUF experts in host memory run from their blocks; the gather path would dequantize every expert it touches
@@ -2899,4 +2900,82 @@ pub(super) fn run_cpu_experts(
     }
     Tensor::from_vec(out, forward.shape.flat(), forward.xs.device())?
         .to_dtype(forward.original_dtype)
+}
+
+#[cfg(test)]
+mod dense_tests {
+    use super::*;
+    use crate::moe::experts::forward::{MoEForwardPhase, MoEForwardShape};
+
+    const EXPERTS: usize = 5;
+    const TOP_K: usize = 3;
+    const HIDDEN: usize = 6;
+    const INTER: usize = 7;
+    const TOKENS: usize = 9;
+
+    fn projection(out: usize, inp: usize) -> Result<Tensor> {
+        Tensor::randn(0f32, 1f32, (EXPERTS, out, inp), &Device::Cpu)
+    }
+
+    fn layer(weight: &Tensor) -> Result<Arc<dyn QuantMethod>> {
+        let config = QuantMethodConfig::Unquantized(Linear::new(weight.clone(), None));
+        Ok(Arc::new(UnquantLinear::new(config)?))
+    }
+
+    #[test]
+    fn dense_experts_on_the_cpu_take_the_grouped_shape() -> Result<()> {
+        let (gate, up) = (projection(INTER, HIDDEN)?, projection(INTER, HIDDEN)?);
+        let down = projection(HIDDEN, INTER)?;
+        let experts = FastExpertsWeights {
+            fused_gate_proj: layer(&gate)?,
+            fused_up_proj: layer(&up)?,
+            fused_down_proj: layer(&down)?,
+            sharded: false,
+        };
+        assert!(experts.uses_flattened_gather(&Device::Cpu));
+
+        let xs = Tensor::randn(0f32, 1f32, (TOKENS, HIDDEN), &Device::Cpu)?;
+        let weights = Tensor::rand(0f32, 1f32, (TOKENS, TOP_K), &Device::Cpu)?;
+        let expert = |token: usize, route: usize| (token * 2 + route) % EXPERTS;
+        let ids = (0..TOKENS * TOP_K)
+            .map(|slot| u32::try_from(expert(slot / TOP_K, slot % TOP_K)).unwrap())
+            .collect::<Vec<_>>();
+        let ys = experts.forward_gather(
+            &MoEForward {
+                xs: &xs.unsqueeze(0)?,
+                xs_flat: &xs,
+                topk_weights: &weights,
+                topk_ids: &Tensor::from_vec(ids, (TOKENS, TOP_K), &Device::Cpu)?,
+                original_dtype: DType::F32,
+                shape: MoEForwardShape {
+                    batch_size: 1,
+                    seq_len: TOKENS,
+                    hidden_dim: HIDDEN,
+                    num_tokens: TOKENS,
+                    phase: MoEForwardPhase::Prefill,
+                },
+                lora: None,
+            },
+            MoEForwardConfig {
+                num_experts: EXPERTS,
+                num_experts_per_tok: TOP_K,
+                act: Activation::Silu,
+            },
+        )?;
+
+        let route_weights = weights.to_vec2::<f32>()?;
+        for (token, route_weights) in route_weights.iter().enumerate() {
+            let x = xs.narrow(0, token, 1)?;
+            let mut want = Tensor::zeros((1, HIDDEN), DType::F32, &Device::Cpu)?;
+            for (route, &route_weight) in route_weights.iter().enumerate() {
+                let through = |w: &Tensor, x: &Tensor| x.matmul(&w.get(expert(token, route))?.t()?);
+                let inner = (through(&gate, &x)?.silu()? * through(&up, &x)?)?;
+                want = (want + (through(&down, &inner)? * f64::from(route_weight))?)?;
+            }
+            let got = ys.reshape((TOKENS, HIDDEN))?.narrow(0, token, 1)?;
+            let error = (got - want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(error < 1e-4, "token {token} is off by {error}");
+        }
+        Ok(())
+    }
 }
