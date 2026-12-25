@@ -55,3 +55,16 @@ matrix and others): 153 pass, and no recorded value moved. Those pins
 do not see the change (which of their images are resized at all was not checked one by one), so the pixel test of run 2 is
 what holds it. With the changes undone by hand
 that test, DeepSeek V4's padding, MiniCPM-o's and LFM2-VL's sides and `smart_resize` fail.
+
+## Run 4 - 2026-12-24 23:21
+
+Question: what do Gemma's published processors make of transparent images? Ours blended them over white for Gemma 4.
+
+Command: Transformers 5.19 with Gemma 4's published config, on an RGBA picture, a grey one with alpha, and palette pictures
+with a transparent entry and with an alpha for each; then `images_lose_their_alpha_and_keep_their_colors`.
+
+Finding: the alpha is dropped and the colors under it stay, palettes included: the published pixels equal those of the
+opaque picture exactly, and miss the blended one by up to 1.0 of a range of 1. Gemma 3 and 3n drop it too, in the image
+loading of the chat path (their configs leave `do_convert_rgb` unset), and ours already did.
+
+Change: Gemma 4 keeps the colors. The test failed before, for both of its patch layouts.
