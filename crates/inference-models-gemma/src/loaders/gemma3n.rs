@@ -827,25 +827,42 @@ impl DeviceMappedModelLoader for Gemma3nLoader {
         Ok(cfg.text_config.num_hidden_layers)
     }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
+        Ok(Box::new(kv_model_config(
+            &Gemma3nConfig::from_json(config)?.text_config,
+        )))
+    }
+    fn sliced_model_config(
+        &self,
+        config: &str,
+        slice: &MatformerSliceConfig,
+    ) -> Result<Box<dyn ModelConfigLike>> {
         let cfg = Gemma3nConfig::from_json(config)?;
-        let cfg = cfg.text_config;
-
-        let cfg = ModelConfigMetadata {
-            max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
-            hidden_size: cfg.hidden_size,
-            num_kv_heads: cfg.num_key_value_heads,
-            num_attn_heads: cfg.num_attention_heads,
-            sliding_window: None, // None to be more forgiving, some do not
-            k_head_dim: cfg.hidden_size / cfg.num_attention_heads,
-            v_head_dim: cfg.hidden_size / cfg.num_attention_heads,
-            kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+        let mapper = crate::device_map::DummyDeviceMapper {
+            nm_device: Device::Cpu,
         };
-
-        Ok(Box::new(cfg))
+        let (sliced, ..) = crate::gemma3n::text::handle_matformer_slicing(
+            &cfg.text_config,
+            &Some(slice.clone()),
+            &mapper,
+        )?;
+        Ok(Box::new(kv_model_config(&sliced)))
     }
 
     fn non_mapped_sub_models(&self) -> Option<Vec<NonMappedSubModel>> {
         Some(vec![NonMappedSubModel::Vision, NonMappedSubModel::Audio])
+    }
+}
+
+fn kv_model_config(cfg: &Gemma3nTextConfig) -> ModelConfigMetadata {
+    ModelConfigMetadata {
+        max_seq_len: cfg.max_position_embeddings,
+        num_layers: cfg.num_hidden_layers,
+        hidden_size: cfg.hidden_size,
+        num_kv_heads: cfg.num_key_value_heads,
+        num_attn_heads: cfg.num_attention_heads,
+        sliding_window: None, // None to be more forgiving, some do not
+        k_head_dim: cfg.hidden_size / cfg.num_attention_heads,
+        v_head_dim: cfg.hidden_size / cfg.num_attention_heads,
+        kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
     }
 }

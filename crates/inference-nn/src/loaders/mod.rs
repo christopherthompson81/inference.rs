@@ -274,6 +274,15 @@ pub trait DeviceMappedModelLoader {
     }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>>;
 
+    /// [`Self::model_config`] of a MatFormer slice, which may leave layers of the config out.
+    fn sliced_model_config(
+        &self,
+        config: &str,
+        _slice: &MatformerSliceConfig,
+    ) -> Result<Box<dyn ModelConfigLike>> {
+        self.model_config(config)
+    }
+
     /// [`Self::model_config`] for a load onto `device` with this paged cache, which a model may lay its cache out
     /// for (Inkling 2's sliding layers keep a window of their own on CUDA).
     fn model_config_for(

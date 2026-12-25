@@ -128,6 +128,7 @@ pub fn get_device_layers_for_loader(
         loader,
         config,
         num_layers,
+        None,
         layer_sizes_in_bytes,
         non_mapped_size_in_bytes,
         total_model_size_in_bytes,
