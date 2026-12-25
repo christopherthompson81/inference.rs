@@ -804,6 +804,30 @@ fn load_packed_weights(
     }
 }
 
+/// The first `selected` of a source layer's dimension as the file quantizes them; `None` where that would split a block.
+fn narrowed_weight_source(
+    vb: &ShardedVarBuilder,
+    dim: usize,
+    selected: usize,
+) -> Result<Option<Arc<dyn QuantMethod>>> {
+    let Some(source) = vb.weight_source() else {
+        return Ok(None);
+    };
+    // HQQ has no alignment to give, for it is not cut at all
+    let Ok(alignment) = source.shard_alignment(&vb.prefix()) else {
+        return Ok(None);
+    };
+    if dim == 1 && !selected.is_multiple_of(alignment) {
+        return Ok(None);
+    }
+    let first = Shard::Offset {
+        dim,
+        offset: 0,
+        len: selected,
+    };
+    load_weight_source_linear_shard(first, vb)
+}
+
 fn matformer_narrow(
     tensor: Tensor,
     dim: usize,
@@ -967,6 +991,13 @@ impl RowParallelLayer {
             }
             let lora_spec = LoraLinearSpec::row(in_dim, out_dim, shard);
             if world_size == 1 && weight.dims() == [out_dim, in_dim] {
+                return sliced_weight_source(layer, lora_spec, &base_vb);
+            }
+            if world_size == 1
+                && bias.is_none()
+                && weight.dims() == [out_dim, orig_intermediate_size]
+                && let Some(layer) = narrowed_weight_source(&base_vb, 1, in_dim)?
+            {
                 return sliced_weight_source(layer, lora_spec, &base_vb);
             }
             let weight = matformer_narrow(
@@ -1335,6 +1366,13 @@ impl ColumnParallelLayer {
             }
             let lora_spec = LoraLinearSpec::column(in_dim, out_dim, shard);
             if world_size == 1 && weight.dims() == [out_dim, in_dim] {
+                return sliced_weight_source(layer, lora_spec, &base_vb);
+            }
+            if world_size == 1
+                && bias.is_none()
+                && weight.dims() == [orig_intermediate_size, in_dim]
+                && let Some(layer) = narrowed_weight_source(&base_vb, 0, out_dim)?
+            {
                 return sliced_weight_source(layer, lora_spec, &base_vb);
             }
             let weight = matformer_narrow(
@@ -2644,7 +2682,10 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
-    use inference_tensor::{DType, Device, Tensor};
+    use inference_tensor::{
+        DType, Device, Tensor,
+        quantized::{GgmlDType, QTensor},
+    };
     use regex::Regex;
 
     use super::{
@@ -4056,6 +4097,54 @@ mod tests {
                     .dims(),
                 &[1, output]
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_matformer_slice_keeps_the_blocks_of_a_whole_uqff() -> inference_tensor::Result<()> {
+        const OUT: usize = 8;
+        const IN: usize = 64;
+        const QUANTIZED: &str = "gguf";
+        let weight = Tensor::arange(0f32, (OUT * IN) as f32, &Device::Cpu)?.reshape((OUT, IN))?;
+        let whole = QTensor::quantize(&weight, GgmlDType::Q8_0)?;
+        let whole = crate::GgufMatMul::from_qtensor(whole, None)?;
+        let mut tensors = crate::uqff_version_tensors();
+        tensors.extend(whole.serialize_uqff("mlp", IsqType::Q8_0)?);
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("whole.uqff");
+        let tensors = tensors.iter().map(|tensor| (tensor.name(), tensor));
+        safetensors::serialize_to_file(tensors, None, &file)
+            .map_err(inference_tensor::Error::wrap)?;
+        let source = std::sync::Arc::new(crate::UqffReader::open(&[file])?);
+        let comm = std::sync::Arc::new(Comm::from_device(Id::new(), &Device::Cpu, 0, 1)?);
+        let vb = || {
+            ShardedSafeTensors::wrap(HashMap::<String, Tensor>::new(), DType::F32, Device::Cpu)
+                .with_weight_source(source.clone())
+                .pp("mlp")
+        };
+
+        let row = |cols| RowParallelLayer::new_matformer(cols, OUT, IN, &None, false, &comm, vb());
+        let column = ColumnParallelLayer::new_matformer(IN, 3, OUT, &None, false, &comm, vb())?;
+        let input = Tensor::ones((1, IN), DType::F32, &Device::Cpu)?;
+        // half a block cannot be kept, so that slice is made dense
+        for (layer, rows, cols, kept) in [
+            (row(IN / 2)?, OUT, IN / 2, true),
+            (row(IN / 4)?, OUT, IN / 4, false),
+            (column, 3, IN, true),
+        ] {
+            assert_eq!(layer.name() == QUANTIZED, kept, "{rows} x {cols}");
+            let slice = whole
+                .dequantize_w()?
+                .narrow(0, 0, rows)?
+                .narrow(1, 0, cols)?;
+            let got = layer.forward_raw(&input.narrow(1, 0, cols)?)?;
+            let want = slice.sum(1)?.unsqueeze(0)?;
+            let error = ((got - &want)? / &want)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(error < 1e-3, "{rows} x {cols}: {error}");
         }
         Ok(())
     }

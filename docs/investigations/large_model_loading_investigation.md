@@ -893,3 +893,29 @@ UQFF. Slice UQFFs written before with layers left out cannot be loaded alone and
 
 Implication: a slice taken from the UQFF of the whole model still has its narrowed layers in F32, as quantized rows cannot
 be cut to any width; the layers it leaves whole now stay quantized.
+
+## Run 81 - 2026-12-25 01:25
+
+Question: under a MatFormer slice of Gemma 3n, is each layer placed by its place in the slice, and what do the F32 layers cut
+from the UQFF of the whole model cost?
+
+Command: `a_slices_layers_are_placed_by_their_place_in_it` (a mapper that notes the layers it is asked for) and
+`a_matformer_slice_keeps_the_blocks_of_a_whole_uqff` (Q8_0, 8 x 64, cut by rows and by columns).
+
+Finding, placement: a fault. The weights went by the place in the slice, but the device of the rotary embeddings and of the
+paged attention, and the communicator, by the checkpoint's number (0 to 23 asked for in a slice of 22 layers). With layers
+left out, a later layer near the boundary of two devices would have its weights on one and its rotary embedding on the other.
+One device hides it.
+
+Finding, memory, by arithmetic: E4B cut to E2B narrows 30 layers x 3 matrices of 2048 x 8192, 1.51 G elements. They took the
+load's dtype, not always F32: 3.0 GB in BF16 and 6.0 GB in F32, for 1.6 GB in Q8_0 and 0.85 GB in a 4.5-bit type.
+
+Run 80 said quantized rows cannot be cut to any width. True, but whole rows can always be cut, and a row at a block boundary;
+8192 is one for every GGUF type. The UQFF reader does both already, for tensor parallelism.
+
+Change: the slice's index for all three, and the feed-forwards are cut as the file quantizes them. A width inside a block, a
+bias, HQQ and several ranks still go the dense way. Taking the narrowing out, or the block check, fails the test.
+
+Left: `per_layer_model_projection` (15.7 M elements, 31 MB in BF16) stays dense, as its rows are picked layer by layer. So
+does the per-layer embedding of any slice, whatever the source: 2.0 G elements, 4.0 GB in BF16, and the loader's estimate
+counts it so.
