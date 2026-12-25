@@ -175,7 +175,8 @@ pub trait ModelConfigLike {
     fn auxiliary_paged_layers(&self) -> usize {
         0
     }
-    /// Whether `layer_idx` is a drafter's that fattn alone attends over: it takes the model's q8 cache.
+    /// Whether `layer_idx` is a drafter's that fattn alone attends over: it takes the model's q8 cache, and halves
+    /// beside an f32 one.
     fn auxiliary_layer_on_fattn(&self, _layer_idx: usize) -> bool {
         false
     }
@@ -612,7 +613,7 @@ pub struct AuxiliaryPagedLayers {
     pub head_dim: usize,
     // false for layers no attention kernel reads (QSA's indexer keys, which it copies out cell by cell)
     pub attended: bool,
-    // fattn alone attends over these layers, and it reads a q8 cache, so they take the model's when that is q8
+    // fattn alone attends over these layers, reading q8 and half caches: they take the model's q8, never its f32
     pub on_fattn: bool,
     // the model's attention gathers the cells these layers select (QSA's), a few a step, rather than reading its cache
     pub gathers_kept_cells: bool,

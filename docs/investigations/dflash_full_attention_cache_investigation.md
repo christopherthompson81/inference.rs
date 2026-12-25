@@ -93,3 +93,23 @@ full-attention DSpark drafter keeps greedy output beside a `q8` target cache, an
 drafter's context after a restart.
 
 Implication: ship the paged cache without graphs; graphs (with width buckets) stay open in #585.
+
+## Run 4 - 2026-12-25 04:32
+
+Question: which targets and dtypes does a full-attention drafter fail on, and does it overlap a sparse-attention indexer's
+paged layers?
+
+Command: `cargo nextest run -p inference --test integration --features cuda` over the tiny checkpoints, before any fix:
+Qwen3.8-Flash-Next with DFlash and DFlash 2 (text, and after an image), GLM MoE DSA with EAGLE-3, MiniCPM-V and Nemotron-H
+with DFlash in F32, MiniCPM-V also in BF16 and F16, each against plain greedy decoding.
+
+Raw:
+- Flash-Next with either full-attention drafter: "The model failed to process the request". With a windowed one it passes.
+- GLM with an EAGLE-3 drafter whose layer has the indexer's geometry: no error, but the second token is another one
+  (11 for 78), so the overlap can change answers silently.
+- MiniCPM-V with a full-attention drafter: F32 fails, BF16 and F16 pass. Nemotron-H in F32 fails too, so it is the drafter's
+  cache and not the target.
+
+Implication: the drafter's layers start after all of the target's cache layers. The F32 failure is the cache type alone, which
+fattn does not read (it takes F32 queries), so the drafter's layers are F16 beside an F32 cache and the drafter still
+computes in F32. After both changes all of these pass, as do the other drafter, MTP and indexer tests (92 with these).

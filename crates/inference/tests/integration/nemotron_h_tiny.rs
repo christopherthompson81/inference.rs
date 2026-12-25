@@ -512,7 +512,18 @@ async fn a_dflash_drafter_drafts_on_cuda_without_changing_greedy_output() -> any
         }),
         None,
     )?;
-    external_drafter_keeps_greedy_output(&drafter, DFLASH_N_PREDICT).await
+    external_drafter_keeps_greedy_output(&drafter, DFLASH_N_PREDICT).await?;
+    // an F32 target's drafter keeps its context in halves, the only floats its attention kernel reads
+    let path = drafter.path().to_string_lossy().into_owned();
+    drafting_keeps_greedy_output(
+        |b| b,
+        &|b| b.with_mtp_model(path.clone(), Some(DFLASH_N_PREDICT)),
+        Target::CudaGraphs.shape(),
+        ModelDType::F32,
+        None,
+        BF16_LOGPROB_TOLERANCE,
+    )
+    .await
 }
 
 // DSpark with every layer windowed and a Markov head, as Lightning's, drafts from the windowed pool

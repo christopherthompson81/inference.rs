@@ -237,6 +237,18 @@ fn quantized_layers(model: &dyn ModelConfigLike) -> impl Iterator<Item = usize> 
         .filter(move |&layer| layer < own_layers || model.auxiliary_layer_on_fattn(layer))
 }
 
+/// The float type of `layer_idx`'s cache under activations of `act_dtype`, itself from [`cache_activation_dtype`].
+pub(super) fn layer_float_dtype(
+    model: &dyn ModelConfigLike,
+    layer_idx: usize,
+    act_dtype: DType,
+) -> DType {
+    match act_dtype {
+        DType::F32 if model.auxiliary_layer_on_fattn(layer_idx) => DType::F16,
+        _ => act_dtype,
+    }
+}
+
 /// Whether a model's K/V fits the quantized formats: an MLA latent cache does not, nor do head dims they do not divide.
 pub fn takes_quantized_cache(model: &dyn ModelConfigLike) -> bool {
     quantized_layers(model).all(|layer| {
@@ -536,7 +548,8 @@ impl CacheEngine {
             .enumerate()
         {
             // a drafter's auxiliary layers keep the model dtype beside a quantized cache
-            let dtype = cache_config.layer_type(layer_idx).to_dtype(model_dtype);
+            let dtype = layer_float_dtype(model_config, layer_idx, model_dtype);
+            let dtype = cache_config.layer_type(layer_idx).to_dtype(dtype);
             // Hybrid models keep no paged cache on linear/recurrent layers, but the vec stays indexed
             // by absolute layer index, so those get an empty tensor of the right rank instead.
             let num_gpu_blocks = match &cache_config.sliding {

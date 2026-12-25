@@ -215,7 +215,7 @@ unused), the speculators export format (`DSparkSpeculator`), reduced draft vocab
 
 Published DSpark drafters attend to the whole context rather than a window. On CUDA such a drafter (and any DFlash
 drafter with a full-attention layer) keeps its context in the target's paged KV cache as extra layers, at the model's
-dtype beside a quantized target cache (q8 beside a q8 cache): the KV planner counts it (about 20 KB per context token for Qwen3.8 27B's
+dtype beside a quantized target cache (F16 for an F32 model, q8 beside a q8 cache): the KV planner counts it (about 20 KB per context token for Qwen3.8 27B's
 drafter, 5 layers of 8 KV heads, more than a q3 target cache), and the prefix cache saves and restores it with the
 target's blocks, so a cache hit needs no replay. These drafters don't use CUDA graphs yet. On the RTX 3090 Qwen3.8's
 DSpark drafter accepts 2.9-3.0 tokens per step on coding and review prompts against DFlash 2's 3.5, at about the

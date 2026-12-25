@@ -300,9 +300,12 @@ pub fn plan(
 mod tests {
     use std::sync::Arc;
 
+    use inference_tensor::DType;
+
     use super::*;
     use crate::paged_attention::{
         AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers,
+        cache_engine::layer_float_dtype,
         config::{KvCacheLayout, ModelConfigMetadata},
     };
 
@@ -362,7 +365,7 @@ mod tests {
         );
     }
 
-    // an indexer's layers stay floats beside a drafter's that take the model's q8
+    // an indexer's layers stay floats beside a drafter's that take the model's q8, or halves beside f32
     #[test]
     fn a_drafter_after_an_indexer_has_layers_of_its_own() {
         const OWN: usize = 4;
@@ -389,6 +392,8 @@ mod tests {
         for (layer, cache) in plan.layers.iter().enumerate() {
             let indexer = (OWN..first).contains(&layer);
             assert_eq!(*cache == PagedCacheType::Auto, indexer, "layer {layer}");
+            let dtype = layer_float_dtype(&config, layer, DType::F32);
+            assert_eq!(dtype == DType::F16, layer >= first, "layer {layer}");
         }
         assert_eq!(plan.layers.len(), first + DRAFTER);
     }
