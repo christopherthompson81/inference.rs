@@ -230,6 +230,8 @@ struct ConfigArtifacts {
     weight_index: Option<String>,
     /// The tokens a checkpoint adds to its tokenizer, read only for a config that a speech model shares.
     added_tokens: Option<String>,
+    /// The family of an audio.cpp GGUF.
+    audiocpp_family: Option<String>,
 }
 
 enum Detected {
@@ -301,9 +303,17 @@ impl AutoLoader {
         token_source: &TokenSource,
         silent: bool,
     ) -> Result<ConfigArtifacts> {
-        let local = Path::new(&self.model_id);
-        if inference_gguf::audiocpp::find(local).is_some() {
-            return local_config_artifacts(local, &local.join("config.json"), |config| {
+        let named =
+            super::audiocpp::find(&self.model_id, revision.as_deref(), token_source, silent)?;
+        if let Some(named) = named {
+            let gguf = &named.package.gguf;
+            anyhow::ensure!(
+                !named.on_hub || super::audiocpp::speech_family(&named.family).is_some(),
+                "an audio.cpp `{}` GGUF loads from a local file: `{}`",
+                named.family,
+                gguf.display()
+            );
+            return local_config_artifacts(gguf, &gguf.join("config.json"), |config| {
                 self.apply_config_overrides(config)
             });
         }
@@ -372,6 +382,7 @@ impl AutoLoader {
             remote_access_issue,
             weight_index,
             added_tokens,
+            audiocpp_family: None,
         })
     }
 
@@ -559,6 +570,11 @@ fn is_pocket_tts(model_id: &str, artifacts: &ConfigArtifacts) -> bool {
 }
 
 fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
+    let family = artifacts.audiocpp_family.as_deref();
+    if let Some(tp) = family.and_then(super::audiocpp::speech_family) {
+        info!("Detected an audio.cpp GGUF of a speech model.");
+        return Ok(Detected::Speech(tp));
+    }
     if is_pocket_tts(model_id, artifacts) {
         info!("Detected a Pocket TTS checkpoint.");
         return Ok(Detected::Speech(
@@ -843,6 +859,11 @@ fn local_config_artifacts(
 ) -> Result<ConfigArtifacts> {
     // an audio.cpp GGUF routes by the checkpoint files it carries
     let package = inference_gguf::audiocpp::unpack(model_root)?;
+    let audiocpp_family = package
+        .as_ref()
+        .map(|p| inference_gguf::audiocpp::AudioCppGguf::open(&p.gguf))
+        .transpose()?
+        .map(|gguf| gguf.family().to_string());
     let unpacked_config = package.as_ref().map(|p| p.dir.join("config.json"));
     let (model_root, config_path) = match (&package, &unpacked_config) {
         (Some(package), Some(config)) => (package.dir.as_path(), config.as_path()),
@@ -896,6 +917,7 @@ fn local_config_artifacts(
         remote_access_issue: None,
         weight_index,
         added_tokens,
+        audiocpp_family,
     })
 }
 
@@ -1060,6 +1082,7 @@ mod tests {
                 remote_access_issue: None,
                 weight_index: None,
                 added_tokens: None,
+                audiocpp_family: None,
             },
         )
     }
@@ -1114,7 +1137,9 @@ mod tests {
     fn a_chatterbox_gguf_names_the_repositories_that_load() -> Result<()> {
         let refused = |model_id, files: &[&str]| {
             let refusal = without_config(model_id, files).err().unwrap();
-            refusal.to_string().contains("`ResembleAI/chatterbox`")
+            let refusal = refusal.to_string();
+            refusal.contains("`ResembleAI/chatterbox`")
+                && refusal.contains("`audio-cpp/audio.cpp-gguf/")
         };
         assert!(refused("org/chatterbox-GGUF", &["t3-q4_k.gguf"]));
         assert!(refused(
@@ -1151,6 +1176,7 @@ mod tests {
                 remote_access_issue: None,
                 weight_index: None,
                 added_tokens: None,
+                audiocpp_family: None,
             },
         )
         .unwrap();
@@ -1173,6 +1199,7 @@ mod tests {
                 remote_access_issue: None,
                 weight_index: None,
                 added_tokens: None,
+                audiocpp_family: None,
             };
             let Err(error) = detect("deepseek-ai/Janus-Pro-7B", &artifacts) else {
                 panic!("the original layout is taken for another model");
@@ -1198,6 +1225,7 @@ mod tests {
                 remote_access_issue: None,
                 weight_index: None,
                 added_tokens: None,
+                audiocpp_family: None,
             };
             let Err(error) = detect("local/internvl", &artifacts) else {
                 panic!("an unsupported text model is taken for a supported one");
@@ -1219,6 +1247,7 @@ mod tests {
                 remote_access_issue: None,
                 weight_index: None,
                 added_tokens: None,
+                audiocpp_family: None,
             },
         )
         .unwrap();
@@ -1269,6 +1298,7 @@ mod tests {
                     remote_access_issue: None,
                     weight_index: None,
                     added_tokens: None,
+                    audiocpp_family: None,
                 },
             )
             .unwrap()

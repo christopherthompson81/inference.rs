@@ -657,9 +657,16 @@ embedded. Pass the file, or a directory holding just that GGUF, as the model:
 inference serve -m ~/models/VibeVoice-ASR-Streaming-7B-GGUF/vibevoice-asr-streaming-7b-q4_k.gguf
 ```
 
+The text-to-speech models (Kokoro, Qwen3-TTS and Chatterbox) also load from the Hub, with the file after the repository:
+
+```bash
+inference serve -m audio-cpp/audio.cpp-gguf/Kokoro-82M-GGUF/kokoro-82m-q8_0.gguf
+inference serve --format gguf -m audio-cpp/audio.cpp-gguf -f Kokoro-82M-GGUF/kokoro-82m-q8_0.gguf
+```
+
 The embedded files are unpacked once into `~/.cache/inference-rs/audiocpp/`. Each loads as the checkpoint it packs,
 through the same request fields. Models that keep quantized matrices (the decoders: VibeVoice, Qwen3-ASR, Voxtral,
-Qwen3-TTS's talker, Cohere's text decoder) run them as stored; the speech encoders and Kokoro read their weights
+Qwen3-TTS's talker, Chatterbox's T3, Cohere's text decoder) run them as stored; the speech encoders and Kokoro read their weights
 dequantized into the model's dtype, so their package saves disk rather than GPU memory. These load, each checked
 against its own release on the same clips:
 
@@ -675,6 +682,7 @@ against its own release on the same clips:
 | Voxtral-Mini-4B-Realtime (q4_k) | the same transcripts, in 11.1 GB instead of 16.3 and about half the time |
 | Kokoro-82M (both files) | speaks the same text |
 | Qwen3-TTS 0.6B / 1.7B (Base, CustomVoice, VoiceDesign) | speaks the same text; Base packages keep the codec encoder, so they clone with `reference_text` |
+| Chatterbox (`chatterbox-q8_0.gguf`, `chatterbox-turbo-q8_0.gguf`) | speaks the same text; Turbo's has the built-in voice alone |
 | Nemotron-3 Diarization (`audio-cpp/Nemotron-3-Diarization-GGUF`) | the same speakers; segment edges at most one 10 ms frame apart |
 
 Nemotron-3 Diarization's package is audio.cpp's own conversion of the `.nemo`: its tensors keep the `.nemo`'s names
@@ -1394,7 +1402,17 @@ The weights and code are licensed MIT. Everything Chatterbox says carries the in
 Its network (36 MB) downloads from that repository the first time, or loads from `perth_net_250000.pth.tar` beside a local
 checkpoint; without it Chatterbox does not load.
 
-Chatterbox loads from these safetensors repositories only. The GGUF conversions others publish share no layout, and are refused.
+[audio.cpp's GGUFs](#audiocpp-ggufs) of Chatterbox and Turbo load too, by path or from the Hub:
+
+```bash
+inference serve -m audio-cpp/audio.cpp-gguf/Chatterbox-GGUF/chatterbox-q8_0.gguf
+```
+
+Chatterbox's holds the English T3 and two multilingual ones. As with the original repository, English loads by default; append
+`/t3_mtl23ls_v3.safetensors` or `/t3_mtl23ls_v2.safetensors` to the model for the others. T3 runs quantized as stored and the rest
+in F32. Turbo's holds the built-in voice and nothing that hears a clip, so it refuses `reference_audio`. The watermark's network
+is in neither, and downloads (or loads from beside the GGUF) as above. The GGUF conversions others publish share no layout, and
+are refused.
 
 ## OuteTTS: text to speech
 

@@ -32,18 +32,24 @@ pub struct BpeFiles {
     pub added: Vec<(u32, String, bool)>,
 }
 
+pub(crate) fn read_vocab(path: &Path) -> anyhow::Result<Vocab> {
+    Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+}
+
+pub(crate) fn read_merges(path: &Path) -> anyhow::Result<Merges> {
+    std::fs::read_to_string(path)?
+        .lines()
+        .filter(|line| !line.starts_with("#version") && !line.trim().is_empty())
+        .map(|line| {
+            line.split_once(' ')
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .ok_or_else(|| anyhow::anyhow!("bad merge `{line}`"))
+        })
+        .collect()
+}
+
 impl BpeFiles {
     pub fn read(dir: &Path) -> anyhow::Result<Self> {
-        let vocab = serde_json::from_str(&std::fs::read_to_string(dir.join(VOCAB))?)?;
-        let merges = std::fs::read_to_string(dir.join(MERGES))?
-            .lines()
-            .filter(|line| !line.starts_with("#version") && !line.trim().is_empty())
-            .map(|line| {
-                line.split_once(' ')
-                    .map(|(a, b)| (a.to_string(), b.to_string()))
-                    .ok_or_else(|| anyhow::anyhow!("bad merge `{line}`"))
-            })
-            .collect::<anyhow::Result<_>>()?;
         let config: TokenizerConfig =
             serde_json::from_str(&std::fs::read_to_string(dir.join(TOKENIZER_CONFIG))?)?;
         let added = config
@@ -52,8 +58,8 @@ impl BpeFiles {
             .map(|(id, entry)| Ok((id.parse::<u32>()?, entry.content, entry.special)))
             .collect::<anyhow::Result<_>>()?;
         Ok(Self {
-            vocab,
-            merges,
+            vocab: read_vocab(&dir.join(VOCAB))?,
+            merges: read_merges(&dir.join(MERGES))?,
             added,
         })
     }

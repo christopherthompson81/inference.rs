@@ -266,3 +266,100 @@ The tiny test's first version passed trivially: probing for the fused `qkv_proj`
 reports every name present) recorded the tiny release with a fused matrix too, so both sides were the same file; it
 also passed with q, k and v swapped. The model now probes the release's `q_proj` first, and the test fails when the
 package's thirds are swapped (`[q, v, k]`, `[k, q, v]`).
+
+## Run 11 - 2026-12-25 09:33
+
+Question: what do audio.cpp's Chatterbox packages hold, and can our loader take them?
+
+Command: a dump of the header (family, tensor names, types and shapes, embedded files) of `chatterbox-q8_0.gguf` on disk, of
+the current Hub uploads (f16 and q8_0) by range, and of `chatterbox-turbo-q8_0.gguf` (0.70 GB, downloaded).
+
+`chatterbox-q8_0.gguf` (2.09 GB; the f16 is 3.74 GB): family `chatterbox`, 3381 tensors.
+
+| Source | Tensors | Types | Published file |
+|---|---|---|---|
+| `voice_encoder` | 16 | | `ve.safetensors` |
+| `s3gen` | 2489 | 1567 F32, 459 Q8_0, 341 F16, 122 I64 | `s3gen.safetensors` |
+| `t3_english` | 292 (566 MB) | 221 Q8_0, 70 F32, 1 F16 | `t3_cfg.safetensors` |
+| `t3_multilingual_v2` | 292 (570 MB) | the same | `t3_mtl23ls_v2.safetensors` |
+| `t3_multilingual_v3` | 292 (570 MB) | the same | `t3_mtl23ls_v3.safetensors` |
+
+Names are the published ones. Embedded: both tokenizers, `Cangjie5_TC.json`, `grapheme_mtl_merged_expanded_v1.json`, `conds.pt`,
+README. No watermark network. The Hub's current uploads name the same sources in the tensors, but their
+`audiocpp.tensor_sources` says nothing useful, so the source of each T3 is a table here.
+
+`chatterbox-turbo-q8_0.gguf`: family `chatterbox_turbo`, 1671 tensors (102 of T3's Q8_0), and not under the published names:
+
+- T3 is `t3/blk.N.{attn_norm,attn_qkv,attn_output,ffn_norm,ffn_fc,ffn_proj}`, `output_norm`, `wpe`, its matrices transposed
+  from GPT-2's `[in, out]`.
+- S3Gen's vocoder is `s3gen/v.*`, its weight norms folded into plain weights.
+- The built-in voice is tensors under `conds/`, two of them I32 token lists.
+- The voice encoder, the speech tokenizer and the speaker encoder are left out, so it cannot clone.
+- Embedded: `chatterbox_turbo_{vocab.json,merges.txt,special_tokens.json}` alone.
+
+Implication: Chatterbox needs a table of T3s, Turbo a renaming, a vocoder that takes plain weights, and a model without ears.
+
+## Run 12 - 2026-12-25 09:42
+
+Question: is the renaming of Turbo's right?
+
+Command: a script comparing every renamed tensor of the package with the published safetensors and `conds.pt`.
+
+| Part | Largest difference, of the tensor's largest value |
+|---|---|
+| T3 matrices, transposed | 0.0043, Q8_0's rounding |
+| `attn_output`, not transposed (square, so it would load) | 1.015 |
+| S3Gen | 0.0042 |
+| the vocoder's folded norms | 0.0004 |
+| the built-in voice | 0.0003, both token lists equal |
+
+Left over: T3's `tfmr.wte.weight`, which nothing reads, and S3Gen's `speaker_encoder.*` and `tokenizer.*`.
+
+Implication: every tensor has its place.
+
+## Run 13 - 2026-12-25 09:52
+
+Question: does a package speak as the checkpoint it is made from, and how are the other families named on the Hub?
+
+- Before this, no audio.cpp family loaded from the Hub: `-m audio-cpp/audio.cpp-gguf -f Kokoro-82M-GGUF/kokoro-82m-q8_0.gguf`
+  gave "Unknown normal-model GGUF architecture `audiocpp`", and the file appended to the repository a 404. Both forms are added
+  for the speech models (Kokoro, Qwen3-TTS, Chatterbox).
+- Tiny packages in F32, `cargo nextest run -p inference ... -E 'test(/^chatterbox_tiny::/)'`: English and multilingual, built-in
+  voice and clip, the same bytes as the checkpoint. Turbo the same, from a package in audio.cpp's own layout.
+- `--format gguf` with a local folder first failed: the folder stood for its unpacked files, where the GGUF is not. A file is
+  now looked for in the folder itself first.
+- Breaks: the English and multilingual sources swapped, and Turbo's two norms of a layer swapped (the same shapes). Each test
+  fails.
+- T3's layers are `DecoderStack`'s, which takes any quantized matrix, so they stay Q8_0 with no change to the model. Its
+  embeddings, position tables and speech head are read dense, as is S3Gen.
+
+## Run 14 - 2026-12-25 10:05
+
+Question: do the real packages speak as the original weights?
+
+Command: a CUDA build of the CLI serving each in turn (`inference serve -m <package or repository folder>`), one English and
+one French sentence, built-in voice, seed 7; Qwen3-ASR-1.7B on our server reads the clips back.
+
+| | read back | process on the GPU | on disk |
+|---|---|---|---|
+| Chatterbox q8_0, English T3 | the sentence, word for word | 1986 MiB | 2.09 GB, three T3s |
+| the original | the same | 2402 MiB | 3.19 GB with one T3 |
+| Chatterbox q8_0, multilingual v2 T3, French | word for word | not measured alone | |
+| the original | the same | not measured alone | 2.14 GB more |
+| Turbo q8_0 | word for word | 1378 MiB | 0.70 GB |
+| the original | the same | 2146 MiB | 3.0 GB |
+
+A clip takes about as long either way (1.2 to 1.4 s for 4 to 5 s of audio, Turbo 0.6 to 0.7 s). The v3 T3 was not run.
+
+## Run 15 - 2026-12-25 10:06
+
+Question: do the Hub's names load?
+
+Command: `serve` with `-m audio-cpp/audio.cpp-gguf/Kokoro-82M-GGUF/kokoro-82m-q8_0.gguf` and with `--format gguf -m ... -f ...`.
+
+Finding: "No such file or directory". The Hub's cache keeps a file as a link to a blob named by its hash. The unpacked files went
+to a folder named after the link, with the blob's path as their source; the pruning after an unpack looked for the folder of
+*that* name, took this one for stale and deleted it. The source is now the path as given, and a test unpacks through a link.
+
+At 10:18 both forms speak the same bytes, and Turbo speaks from `audio-cpp/audio.cpp-gguf/Chatterbox-Turbo-GGUF/...`. Another
+conversion (`ggml-org/chatterbox-GGUF`) is refused with audio.cpp's files named.

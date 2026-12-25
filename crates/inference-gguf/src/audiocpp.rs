@@ -36,6 +36,7 @@ const COMPLETE_MARKER: &str = ".unpacked";
 const ARCHITECTURE_KEY: &str = "general.architecture";
 // GGML's integer types (I8, I16, I32, I64): BatchNorm's step counters and the like, which no model reads as weights
 const INTEGER_TYPES: std::ops::RangeInclusive<u32> = 24..=27;
+const I32_TYPE: u32 = 26;
 // GGML's `GGML_MAX_NAME`: a name this long or longer is stored under an alias
 const MAX_STORED_NAME: usize = 64;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -262,7 +263,8 @@ impl AudioCppGguf {
             }
             std::fs::write(target, bytes)?;
         }
-        let source = std::fs::canonicalize(&self.path)?;
+        // not resolved: a Hub download is a link, whose name `unpack_dir` goes by
+        let source = std::path::absolute(&self.path)?;
         std::fs::write(staging.join(COMPLETE_MARKER), source.display().to_string())?;
         // another process may have finished the same unpack first; either copy serves
         if std::fs::rename(&staging, dir).is_err() {
@@ -288,9 +290,48 @@ impl AudioCppGguf {
         dtype: DType,
         device: &Device,
     ) -> Result<ShardedVarBuilder> {
+        self.renamed_var_builder(source, dtype, device, None)
+    }
+
+    /// The same, under `rename`'s names where the model reads its own.
+    pub fn renamed_var_builder(
+        &self,
+        source: Option<&str>,
+        dtype: DType,
+        device: &Device,
+        rename: Option<fn(&str) -> String>,
+    ) -> Result<ShardedVarBuilder> {
         Ok(self
-            .weight_source(source, dtype, None)?
+            .weight_source(source, dtype, rename)?
             .sharded_var_builder(device.clone()))
+    }
+
+    /// Whether any tensor is of `source`.
+    pub fn has_source(&self, source: &str) -> bool {
+        self.tensors.iter().any(|tensor| {
+            tensor
+                .name
+                .strip_prefix(source)
+                .is_some_and(|rest| rest.starts_with(SOURCE_SEPARATOR))
+        })
+    }
+
+    /// The I32 tensor `name`, given with its source; the builders leave integers out.
+    pub fn integers(&self, name: &str) -> Result<Vec<i32>> {
+        let tensor = self
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == name)
+            .with_context(|| format!("{} has no `{name}`", self.path.display()))?;
+        let archive = GgufArchive::open([&self.path])?;
+        let stored = archive.tensor_info(&tensor.stored)?.stored_dtype().raw();
+        anyhow::ensure!(stored == I32_TYPE, "`{name}` is not stored as I32");
+        let data = archive.tensor_data(&tensor.stored)?;
+        let (values, _) = data.bytes().as_chunks();
+        Ok(values
+            .iter()
+            .map(|&value| i32::from_le_bytes(value))
+            .collect())
     }
 
     /// The same tensors for a model built on plain `VarBuilder`s, each dequantized into `dtype` as it loads, under
@@ -518,6 +559,25 @@ mod tests {
             b"tokens"
         );
         assert_eq!(unpack(&path)?.map(|p| p.dir), Some(unpacked));
+        Ok(())
+    }
+
+    // as the Hub's cache keeps a file: a name linked to a blob
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_package_stays_unpacked() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (blob, link) = (dir.path().join("blob"), dir.path().join("speech.gguf"));
+        let tensor = Tensor::new(0.5f32, &Device::Cpu)?;
+        write_package(
+            &blob,
+            "tiny_family",
+            &[("scale", &tensor, GgmlDType::F32)],
+            &[("config.json", b"{}")],
+        )?;
+        std::os::unix::fs::symlink(&blob, &link)?;
+        let package = unpack(&link)?.expect("a package");
+        assert!(package.dir.join("config.json").exists());
         Ok(())
     }
 

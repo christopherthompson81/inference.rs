@@ -2,7 +2,7 @@ use super::{
     AdapterPaths, AnyMoePipelineMixin, Cache, CacheManagerMixin, EitherCache, ForwardInputsResult,
     GeneralMetadata, InputProcessorOutput, InputsProcessor, InputsProcessorType, IsqPipelineMixin,
     Loader, MessagesAction, MetadataMixin, ModelCategory, ModelKind, ModelPaths,
-    PreProcessingMixin, Processor, TokenSource,
+    PreProcessingMixin, Processor, TokenSource, audiocpp,
 };
 use crate::device_map::{self, DeviceMapper};
 use crate::distributed::{WorkerTransferData, use_ring};
@@ -58,11 +58,9 @@ const PERTH_SIZE: u64 = 37_429_684;
 const KOKORO_VOICES_DIR: &str = "voices";
 const KOKORO_SAFETENSORS: &str = "model.safetensors";
 const KOKORO_CONFIG: &str = "config.json";
-// audio.cpp's family name for a Kokoro package, which names its tensors `kokoro/<name>`
-const AUDIOCPP_KOKORO: &str = "kokoro_tts";
+// a Kokoro package names its tensors `kokoro/<name>`
 const AUDIOCPP_KOKORO_SOURCE: &str = "kokoro";
 // a Qwen3-TTS package's sources: the talker's weights and its speech tokenizer's (the codec)
-const AUDIOCPP_QWEN3_TTS: &str = "qwen3_tts";
 const AUDIOCPP_QWEN3_TTS_TALKER: &str = "model_weights";
 const AUDIOCPP_QWEN3_TTS_CODEC: &str = "speech_tokenizer_weights";
 
@@ -342,32 +340,40 @@ impl Loader for SpeechLoader {
     ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
         let silent = options.silent;
         let _progress_guard = ProgressScopeGuard::new(silent);
-        if let Some(package) =
-            inference_gguf::audiocpp::unpack(std::path::Path::new(&self.model_id))?
+        if let Some(named) =
+            audiocpp::find(&self.model_id, revision.as_deref(), &token_source, silent)?
         {
-            let family = AudioCppGguf::open(&package.gguf)?.family().to_string();
-            let (arch, voices) = match family.as_str() {
-                AUDIOCPP_KOKORO => (
-                    SpeechLoaderType::Kokoro,
-                    std::fs::read_dir(package.dir.join(KOKORO_VOICES_DIR))?
-                        .map(|e| Ok(e?.path()))
-                        .collect::<std::io::Result<Vec<_>>>()?,
-                ),
-                AUDIOCPP_QWEN3_TTS => (SpeechLoaderType::Qwen3Tts, Vec::new()),
-                other => anyhow::bail!(
-                    "`{}` is an audio.cpp `{other}` GGUF, not a speech model this loads",
-                    package.gguf.display()
-                ),
-            };
-            if let Some(given) = self.arch.filter(|given| *given != arch) {
-                anyhow::bail!(
-                    "`{}` is a {arch:?} GGUF, not {given:?}",
-                    package.gguf.display()
+            let gguf = &named.package.gguf;
+            let arch = audiocpp::speech_family(&named.family).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`{}` is an audio.cpp `{}` GGUF, not a speech model this loads",
+                    gguf.display(),
+                    named.family
                 )
+            })?;
+            if let Some(given) = self.arch.filter(|given| *given != arch) {
+                anyhow::bail!("`{}` is a {arch:?} GGUF, not {given:?}", gguf.display())
             }
+            let voices = match arch {
+                SpeechLoaderType::Kokoro => {
+                    std::fs::read_dir(named.package.dir.join(KOKORO_VOICES_DIR))?
+                        .map(|e| Ok(e?.path()))
+                        .collect::<std::io::Result<Vec<_>>>()?
+                }
+                _ => Vec::new(),
+            };
+            let weights = match arch {
+                SpeechLoaderType::Chatterbox => {
+                    vec![
+                        audiocpp::chatterbox_t3(&named)?,
+                        perth_weights(gguf.parent())?,
+                    ]
+                }
+                _ => vec![gguf.clone()],
+            };
             let paths = SpeechModelPaths {
-                weights: vec![package.gguf],
-                config: package.dir.join(KOKORO_CONFIG),
+                weights,
+                config: named.package.dir.join(KOKORO_CONFIG),
                 voices,
             };
             return self.load_model_from_path(&paths, options);
@@ -695,7 +701,11 @@ impl Loader for SpeechLoader {
                 t3: t3.clone(),
                 watermark: watermark.clone(),
             };
-            let model = Chatterbox::load(&files, dtype, device)?;
+            let parts = audiocpp::chatterbox_parts(t3, dir, watermark, dtype, device)?;
+            let model = match parts {
+                Some(parts) => Chatterbox::new(parts, device)?,
+                None => Chatterbox::load(&files, dtype, device)?,
+            };
             // reads kanji and numbers; its data downloads when Japanese, or a number in Chinese, is first asked for
             if model.edition() == Edition::Multilingual
                 && let Err(err) = super::phonemizer_data::install(&TokenSource::None, !silent)
@@ -1026,13 +1036,13 @@ pub(crate) fn chatterbox_t3(model_id: &str) -> Option<(String, String)> {
     Edition::of(t3).map(|_| (repo.to_string(), t3.to_string()))
 }
 
-/// Chatterbox's halves, voices and tokenizer beside the T3 that `model_id` names, and the watermark's weights.
-/// The error for a GGUF of a Chatterbox, whose published conversions share no layout.
+/// The error for a GGUF of a Chatterbox in a layout not read here.
 pub(super) fn chatterbox_gguf_refusal(name: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "`{name}` holds a Chatterbox as GGUF, which is not supported. Chatterbox loads from its original safetensors \
-        repositories: `ResembleAI/chatterbox`, `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox-nano` or \
-        `ResembleAI/chatterbox-flash`"
+        "`{name}` holds a Chatterbox as GGUF in a layout that is not supported. Chatterbox loads from its original \
+        safetensors repositories, `ResembleAI/chatterbox`, `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox-nano` \
+        or `ResembleAI/chatterbox-flash`, and from audio.cpp's GGUFs of the first two, such as \
+        `audio-cpp/audio.cpp-gguf/Chatterbox-GGUF/chatterbox-q8_0.gguf`"
     )
 }
 
@@ -1047,6 +1057,7 @@ pub(super) fn is_chatterbox_gguf(model_id: &str, files: &[String]) -> bool {
     ggufs.any(|file| names(model_id) || names(file))
 }
 
+/// Chatterbox's halves, voices and tokenizer beside the T3 that `model_id` names, and the watermark's weights.
 fn chatterbox_paths(
     model_id: &str,
     revision: Option<String>,

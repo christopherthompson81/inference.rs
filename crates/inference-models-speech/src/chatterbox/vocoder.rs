@@ -10,7 +10,9 @@ use rayon::prelude::*;
 
 use super::{Draw, Noise, SAMPLE_RATE};
 use crate::kokoro::dsp::{istft, stft_parts};
-use crate::weight_norm::{Snake1d, conv_transpose1d_weight_norm, conv1d, conv1d_weight_norm};
+use crate::weight_norm::{
+    Snake1d, conv_transpose1d, conv_transpose1d_weight_norm, conv1d, conv1d_weight_norm,
+};
 
 const N_FFT: usize = 16;
 const HOP: usize = 4;
@@ -41,9 +43,23 @@ fn same(kernel: usize, dilation: usize) -> Conv1dConfig {
 
 // a weight-normed convolution that keeps its input's length, its sizes the checkpoint's
 fn normed(dilation: usize, vb: &VarBuilder) -> Result<Conv1d> {
-    let weight = vb.pp("parametrizations").pp("weight");
-    let (to, from, kernel) = weight.get_unchecked("original1")?.dims3()?;
-    conv1d_weight_norm(from, to, kernel, true, same(kernel, dilation), vb.clone())
+    let (folded, (to, from, kernel)) = sizes(vb)?;
+    let config = same(kernel, dilation);
+    if folded {
+        return conv1d(from, to, kernel, config, vb.clone());
+    }
+    conv1d_weight_norm(from, to, kernel, true, config, vb.clone())
+}
+
+// a weight's sizes, and whether a converter has folded its norm into it
+fn sizes(vb: &VarBuilder) -> Result<(bool, (usize, usize, usize))> {
+    let folded = vb.contains_tensor("weight");
+    let weight = if folded {
+        vb.get_unchecked("weight")?
+    } else {
+        vb.get_unchecked("parametrizations.weight.original1")?
+    };
+    Ok((folded, weight.dims3()?))
 }
 
 struct ResBlock(Vec<(Snake1d, Conv1d, Snake1d, Conv1d)>);
@@ -114,8 +130,7 @@ impl Vocoder {
             .enumerate()
             .map(|(i, &rate)| {
                 let up = vb.pp("ups").pp(i);
-                let weight = up.pp("parametrizations").pp("weight");
-                let (from, to, kernel) = weight.get_unchecked("original1")?.dims3()?;
+                let (folded, (from, to, kernel)) = sizes(&up)?;
                 let padding = ConvTranspose1dConfig {
                     stride: rate,
                     padding: (kernel - rate) / 2,
@@ -130,8 +145,13 @@ impl Vocoder {
                     padding: if stride == 1 { 0 } else { stride / 2 },
                     ..Default::default()
                 };
+                let up = if folded {
+                    conv_transpose1d(from, to, kernel, padding, up)?
+                } else {
+                    conv_transpose1d_weight_norm(from, to, kernel, true, padding, up)?
+                };
                 Ok(Stage {
-                    up: conv_transpose1d_weight_norm(from, to, kernel, true, padding, up)?,
+                    up,
                     source: conv1d(parts, to, reach, down, source)?,
                     source_block: ResBlock::new(&vb.pp("source_resblocks").pp(i))?,
                     blocks: (0..RESIDUAL_KERNELS)

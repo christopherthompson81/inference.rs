@@ -2138,6 +2138,13 @@ impl Loader for GGUFLoader {
             request(&self.quantized_filenames),
             self.dynamic_lora_adapters(),
         )?;
+        if let [file] = self.quantized_filenames.as_slice()
+            && let [path] = paths.get_weight_filenames()
+            && let Some(loader) =
+                super::audiocpp::speech_loader(&self.quantized_model_id, file, path)?
+        {
+            return loader.load_model_from_hf(Some(revision), token_source, options);
+        }
         let archive = inference_quant::GgufArchive::open(paths.get_weight_filenames())?;
         if is_chatterbox(&archive) {
             return Err(super::speech::chatterbox_gguf_refusal(

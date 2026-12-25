@@ -5,16 +5,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use inference::{
-    AudioResponseFormat, SpeechGenerationRequest, SpeechGenerationSpec, SpeechLoaderType,
-    SpeechModelBuilder,
+    AudioResponseFormat, GgufModelBuilder, ModelBuilder, ModelDType, SpeechGenerationRequest,
+    SpeechGenerationSpec, SpeechLoaderType, SpeechModelBuilder,
 };
+use inference_models_speech::chatterbox::audiocpp::{TURBO_PROMPT, TURBO_TOKENS};
 use inference_models_speech::chatterbox::{
     BUILT_IN_VOICE, CANGJIE_TABLE, Chatterbox, ChatterboxFiles, ChatterboxSampling, Draw,
     ENGLISH_T3, ENGLISH_TOKENIZER, Edition, FLASH_T3, MULTILINGUAL_T3, MULTILINGUAL_TOKENIZER, T3,
-    TURBO_T3, spelled,
+    TURBO_T3, Voice, spelled,
 };
 use inference_models_speech::{SpeechOptions, SpeechReference};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
+use inference_tensor::quantized::GgmlDType;
 use inference_tensor::{DType, Device, Tensor, safetensors};
 
 use crate::{
@@ -22,6 +24,9 @@ use crate::{
     pocket_tts_tiny::signed,
     speech_drawn::{Weight, clip, drawn, samples_off_by},
 };
+
+#[path = "../support/audiocpp_package.rs"]
+mod package;
 
 // drawn weights seldom end a text themselves
 const SPOKEN: usize = 20;
@@ -519,5 +524,219 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
             assert!(said.is_err() || !said?.bytes.is_empty());
         }
     }
+    Ok(())
+}
+
+const PACKAGE: &str = "tiny-f32.gguf";
+// GGML's I32, stored over an F32 of the same bits
+const I32_TYPE: u32 = 26;
+const TURBO_LAYER_NAMES: [(&str, &str); 6] = [
+    (".ln_1.", ".attn_norm."),
+    (".attn.c_attn.", ".attn_qkv."),
+    (".attn.c_proj.", ".attn_output."),
+    (".ln_2.", ".ffn_norm."),
+    (".mlp.c_fc.", ".ffn_fc."),
+    (".mlp.c_proj.", ".ffn_proj."),
+];
+
+async fn speaker(id: &str) -> anyhow::Result<inference::Model> {
+    Ok(SpeechModelBuilder::new(id, SpeechLoaderType::Chatterbox)
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .with_generation(SpeechGenerationSpec {
+            max_tokens: Some(SPOKEN),
+            ..Default::default()
+        })
+        .build()
+        .await?)
+}
+
+fn asked(language: Option<&str>, clip: Option<&str>) -> SpeechGenerationRequest {
+    SpeechGenerationRequest {
+        language: language.map(str::to_string),
+        reference_audio: clip.map(str::to_string),
+        seed: Some(1),
+        ..SpeechGenerationRequest::new("The tide turns.", AudioResponseFormat::Pcm)
+    }
+}
+
+fn sample_speech() -> anyhow::Result<String> {
+    use base64::Engine as _;
+    Ok(base64::engine::general_purpose::STANDARD.encode(std::fs::read(SPEECH)?))
+}
+
+#[tokio::test]
+async fn an_audiocpp_package_speaks_as_its_checkpoint() -> anyhow::Result<()> {
+    let (root, dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    first(root.path())?;
+    std::fs::rename(root.path().join(WATERMARK), dir.path().join(WATERMARK))?;
+    let gguf = package::repack_all(
+        root.path(),
+        "chatterbox",
+        &[
+            ("t3_english", ENGLISH_T3),
+            ("t3_multilingual_v2", MULTILINGUAL_T3),
+            ("s3gen", "s3gen.safetensors"),
+            ("voice_encoder", "ve.safetensors"),
+        ],
+        &dir.path().join(PACKAGE),
+    )?;
+    std::fs::copy(dir.path().join(WATERMARK), root.path().join(WATERMARK))?;
+    let (gguf, checkpoint) = (gguf.to_string_lossy(), root.path().to_string_lossy());
+    let clip = sample_speech()?;
+    for (t3, language) in [("", "en"), (MULTILINGUAL_T3, "fr")] {
+        let named = |id: &str| match t3 {
+            "" => id.to_string(),
+            t3 => format!("{id}/{t3}"),
+        };
+        let theirs = speaker(&named(&checkpoint)).await?;
+        let ours = speaker(&named(&gguf)).await?;
+        for clip in [None, Some(clip.as_str())] {
+            let want = theirs.generate_speech(asked(Some(language), clip)).await?;
+            let said = ours.generate_speech(asked(Some(language), clip)).await?;
+            assert!(
+                want.bytes == said.bytes,
+                "{t3} with a clip: {}",
+                clip.is_some()
+            );
+        }
+    }
+    let missing = speaker(&format!("{gguf}/t3_mtl23ls_v3.safetensors")).await;
+    let why = missing.err().expect("a T3 it does not hold").to_string();
+    assert!(
+        why.contains(ENGLISH_T3) && why.contains(MULTILINGUAL_T3),
+        "{why}"
+    );
+
+    // known by its family, as a folder and as a file of a repository
+    let folder = dir.path().to_string_lossy();
+    ModelBuilder::new(&*folder)
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .build()
+        .await?;
+    GgufModelBuilder::new(&*folder, vec![PACKAGE])
+        .with_force_cpu()
+        .build()
+        .await?;
+    Ok(())
+}
+
+/// The weights and voice of `dir`'s Turbo as audio.cpp's own conversion lays them out.
+fn turbo_package(dir: &Path, out: &Path) -> anyhow::Result<()> {
+    let mut tensors = Vec::new();
+    for (name, tensor) in safetensors::load(dir.join(TURBO_T3), &Device::Cpu)? {
+        let conv1d = [".c_attn.weight", ".c_proj.weight", ".c_fc.weight"];
+        let stored = if conv1d.iter().any(|end| name.ends_with(end)) {
+            tensor.t()?.contiguous()?
+        } else {
+            tensor
+        };
+        let layers = TURBO_LAYER_NAMES
+            .iter()
+            .fold(name, |name, (from, to)| name.replace(from, to));
+        let name = layers
+            .replace("tfmr.h.", "blk.")
+            .replace("tfmr.ln_f.", "output_norm.")
+            .replace("tfmr.wpe.", "wpe.")
+            .replace("cond_enc.", "cond.");
+        tensors.push((format!("t3/{name}"), stored));
+    }
+    let s3gen = safetensors::load(dir.join("s3gen_meanflow.safetensors"), &Device::Cpu)?;
+    for (name, tensor) in &s3gen {
+        const NORM: &str = "parametrizations.weight.original0";
+        let hears = ["tokenizer.", "speaker_encoder."];
+        if hears.iter().any(|part| name.starts_with(part)) || name.ends_with("original1") {
+            continue;
+        }
+        let (name, tensor) = match name.strip_suffix(NORM) {
+            Some(module) => {
+                let v = &s3gen[&format!("{module}parametrizations.weight.original1")];
+                let norm = v.sqr()?.sum_keepdim((1, 2))?.sqrt()?;
+                let folded = v.broadcast_mul(tensor)?.broadcast_div(&norm)?;
+                (format!("{module}weight"), folded)
+            }
+            None => (name.clone(), tensor.clone()),
+        };
+        tensors.push((format!("s3gen/{}", name.replace("mel2wav.", "v.")), tensor));
+    }
+    let voice = Voice::load(&dir.join(BUILT_IN_VOICE), &Device::Cpu)?;
+    let bits = |ids: &[u32]| {
+        let ids = ids.iter().map(|&id| f32::from_bits(id)).collect::<Vec<_>>();
+        Tensor::new(ids, &Device::Cpu)
+    };
+    tensors.extend([
+        ("conds/t3.speaker_emb".into(), voice.speaker.squeeze(0)?),
+        ("conds/gen.embedding".into(), voice.xvector.squeeze(0)?),
+        ("conds/gen.prompt_feat".into(), voice.mel.clone()),
+        (TURBO_PROMPT.into(), bits(&voice.prompt)?),
+        (TURBO_TOKENS.into(), bits(&voice.tokens)?),
+    ]);
+
+    let read = |file: &str| std::fs::read(dir.join(file));
+    let config: serde_json::Value = serde_json::from_slice(&read("tokenizer_config.json")?)?;
+    let mut vocab: serde_json::Value = serde_json::from_slice(&read("vocab.json")?)?;
+    let mut tags = Vec::new();
+    for (id, token) in config["added_tokens_decoder"].as_object().expect("tokens") {
+        let (id, text) = (id.parse::<u32>()?, &token["content"]);
+        if token["special"] == true {
+            vocab[text.as_str().expect("its text")] = id.into();
+        } else {
+            tags.push(serde_json::json!({"token": text, "id": id}));
+        }
+    }
+    let files = [
+        ("chatterbox_turbo_vocab.json", serde_json::to_vec(&vocab)?),
+        ("chatterbox_turbo_merges.txt", read("merges.txt")?),
+        (
+            "chatterbox_turbo_special_tokens.json",
+            serde_json::to_vec(&tags)?,
+        ),
+    ];
+    let files = files.iter().map(|(name, bytes)| (*name, &bytes[..]));
+    let stored = tensors.iter().map(|(n, t)| (n.as_str(), t, GgmlDType::F32));
+    inference_gguf::audiocpp::write_package(
+        out,
+        "chatterbox_turbo",
+        &stored.collect::<Vec<_>>(),
+        &files.collect::<Vec<_>>(),
+    )?;
+    let mut bytes = std::fs::read(out)?;
+    for name in [TURBO_PROMPT, TURBO_TOKENS] {
+        let found = bytes
+            .windows(name.len())
+            .rposition(|w| w == name.as_bytes());
+        // after a tensor's name: how many dims it has, its one dim, its type
+        let at = found.expect("the tensor's entry") + name.len() + 4 + 8;
+        bytes[at..at + 4].copy_from_slice(&I32_TYPE.to_le_bytes());
+    }
+    Ok(std::fs::write(out, bytes)?)
+}
+
+#[tokio::test]
+async fn an_audiocpp_turbo_speaks_as_its_checkpoint() -> anyhow::Result<()> {
+    let (root, dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    turbo(root.path())?;
+    let gguf = dir.path().join(PACKAGE);
+    turbo_package(root.path(), &gguf)?;
+    std::fs::copy(root.path().join(WATERMARK), dir.path().join(WATERMARK))?;
+    let ours = speaker(&gguf.to_string_lossy()).await?;
+    let theirs = speaker(&root.path().to_string_lossy()).await?;
+    for text in ["The tide turns.", "[laugh] It turns, <|endoftext|>twice."] {
+        let request = || SpeechGenerationRequest {
+            input: text.into(),
+            ..asked(None, None)
+        };
+        let want = theirs.generate_speech(request()).await?;
+        let said = ours.generate_speech(request()).await?;
+        assert!(want.bytes == said.bytes, "{text}");
+    }
+    let cloned = ours.generate_speech(asked(None, Some(&sample_speech()?)));
+    let why = cloned
+        .await
+        .err()
+        .expect("nothing hears a clip")
+        .to_string();
+    assert!(why.contains("built-in voice"), "{why}");
     Ok(())
 }
