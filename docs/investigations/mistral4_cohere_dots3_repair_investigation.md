@@ -304,3 +304,21 @@ answer. With dots3-note's window of 513 tokens and the default four sequences it
 five to six minutes behind an earlier turn exceeds; `--max-seqs` or `--max-prefill-chunk-tokens` enlarge it, and
 `INFERENCE_RS_SLIDING_POOL=0` turns it off. A whole mend is for attention to take the chunk's own rows from the chunk and
 not from the pool, in the paged kernels of every backend.
+
+## Run 19 - 2026-12-24 20:24
+
+Commands: `scripts/dots3_note_tiny_reference.py --llama DIR`, `small_vlm_tiny::dots3_note` on the CPU and on CUDA,
+`dots3_note_published::audio_tower` on the published encoder (1.77 GB).
+
+Question: does dots3-note hear as in Transformers 5.27.1?
+
+Finding: yes. Six chats (text, one image, two images over turns, several images, images with a clip, a clip of 85 s that is
+heard a minute at a time) from safetensors and from the GGUF pair, alone, at once and in prompt chunks of 32 tokens: within
+2.2e-5 on the CPU and 0.014 on CUDA. The published encoder over a public recording of 9.4 s of speech gives 117 tokens,
+off by 5.0e-5 of the largest value, in 6.5 s on the CPU. Broken on purpose, the logits move by 1.49 with the gate and the
+values swapped, 0.43 without the norm before the adapter, 0.17 with the padding not zeroed, and the long clip answers with
+another token when two minutes are heard at once.
+
+Dead end: random weights put some seeds next to a tie between two experts, where a relative error of 1e-4 in a layer moves
+the logits by 0.3. The script now refuses such seeds: it nudges every layer and wants the answer to stay. A stricter nudge
+(3e-4) found no seed in 4000.

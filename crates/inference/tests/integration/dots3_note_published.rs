@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
-use inference_models_deepseek::dots3_note::multimodal::Dots3NoteMediaConfig;
+use inference_models_deepseek::dots3_note::multimodal::{Dots3NoteAudio, Dots3NoteMediaConfig};
 use inference_nn::{
     utils::varbuilder_utils::{DeviceForLoadTensor, from_mmaped_safetensors},
     vision::dots::{DotsTower, DotsTowerNames},
@@ -79,4 +79,16 @@ fn vision_tower() -> anyhow::Result<()> {
         .to_vec1::<u32>()?;
     let grid = (grid[1] as usize, grid[2] as usize);
     towers.check("image", &tower.forward(&towers.reference["patches"], grid)?)
+}
+
+#[test]
+fn audio_tower() -> anyhow::Result<()> {
+    let Some(towers) = Towers::new()? else {
+        return Ok(());
+    };
+    let weights = towers.weights("model-audio.safetensors")?;
+    let config = &towers.config.audio_config;
+    let tower = Dots3NoteAudio::new(config, weights.pp("audio_encoder"))?;
+    let samples = towers.reference["samples"].to_vec1::<f32>()?;
+    towers.check("sound", &tower.forward(&config.clip(&samples)?)?)
 }

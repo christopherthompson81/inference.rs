@@ -2,7 +2,7 @@ use super::*;
 
 use crate::dots3_note::multimodal::{Dots3NoteMmConfig, LM_HEAD, TEXT, model};
 
-/// `MultimodalLoader` for dots3-note (`Dots3NoteForCausalLM` with a vision tower).
+/// `MultimodalLoader` for dots3-note (`Dots3NoteForCausalLM` with its towers).
 pub struct Dots3NoteMmLoader;
 
 impl ImageTextLoader for Dots3NoteMmLoader {
@@ -20,6 +20,10 @@ impl ImageTextLoader for Dots3NoteMmLoader {
             tower_act_elems: cfg.tower_act_elems(),
             layer: Box::new(dots3_note::dots3_note_spec(text)),
         })
+    }
+
+    fn media(&self, _config: &str) -> Result<Vec<SupportedModality>> {
+        Ok(vec![SupportedModality::Vision, SupportedModality::Audio])
     }
 
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

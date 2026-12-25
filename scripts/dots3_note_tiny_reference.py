@@ -7,6 +7,7 @@ included. The reference is Transformers' own class, which came with 5.27, over i
 
 usage: dots3_note_tiny_reference.py --llama <llama.cpp checkout>
        dots3_note_tiny_reference.py --towers <published config.json, preprocessor_config.json and towers> --image <file>
+                                     --clip <file>
 
 The second writes what tests/integration/dots3_note_published.rs reads: the published towers' answers, on the CPU.
 """
@@ -31,6 +32,12 @@ from small_vlm_tiny_reference import CLIP_MEAN, CLIP_STD, HIDDEN, layer_norm, li
 
 PIXEL_SETTINGS = ["image_mean", "image_std", "merge_size", "min_pixels", "max_pixels", "patch_size", "temporal_patch_size"]
 TOWERS_REFERENCE = "towers_reference.safetensors"
+# still over twice what the 16-bit kernels are off by; few seeds have six chats further from a tie
+TIED = 0.07
+# a relative error of every layer's output, and what it may move: more is another expert or another token chosen
+NUDGE = 2e-4
+NUDGES = 4
+NUDGED = 0.02
 MTP_LAYER = published_tiny.DOTS3["num_hidden_layers"]
 
 
@@ -49,7 +56,8 @@ class Dots3Note(tiny.Omni):
     MAX_PIXELS = 30000
     AUDIO_WIDTH, AUDIO_LAYERS, CHANNELS = 32, 2, 6
     HISS = 0.1
-    CLIPS = []
+    # not of whole tokens, not of whole frames, and longer than the minute heard at once
+    CLIPS = [(11200, 0), (35437, 1), (1360000, 2)]
     VIDEOS = []
     CHATS = [
         [("user", [], "Hello there")],
@@ -57,6 +65,9 @@ class Dots3Note(tiny.Omni):
         [("user", [("image", 1)], "What is here?"), ("assistant", [], "Two lines"),
          ("user", [("image", 0)], "And in this one?")],
         [("user", [("image", 2), ("image", 0)], tiny.LONG)],
+        [("user", [("image", 0), ("audio", 1)], "What is here?"), ("assistant", [], "Two lines"),
+         ("user", [("audio", 0)], "And now?")],
+        [("user", [("audio", 2)], "Who speaks?")],
     ]
     TEMPLATE = r"""{%- if enable_thinking is not defined -%}
     {%- set enable_thinking = true -%}
@@ -340,7 +351,7 @@ class Dots3Note(tiny.Omni):
     def mistakes(self):
         modeling, tower = self.modeling, self.model.model.vision_tower
         routed = [block.mlp for block in tower.blocks if hasattr(block.mlp, "gate")]
-        images = self.processor.image_processor
+        images, ears, clips = self.processor.image_processor, self.model.model.audio_tower, self.processor.feature_extractor
         unchanged = lambda _: lambda xs: xs
 
         def flipped(forward):
@@ -350,6 +361,9 @@ class Dots3Note(tiny.Omni):
             def rotate(q, k, cos, sin):
                 return tiny.interleaved_rotary(q, k, cos, sin, unsqueeze_dim=-2)
             return rotate
+
+        def swapped(forward):
+            return lambda xs: torch.cat(forward(xs).chunk(2, -1)[::-1], -1)
 
         return {
             "images before the text": self.images_first,
@@ -363,6 +377,10 @@ class Dots3Note(tiny.Omni):
             "no norm after the blocks": lambda: patched(tower.norm, "forward", unchanged),
             "SigLIP's normalization": lambda: patched(images, "image_mean", lambda _: [0.5] * 3),
             "a bilinear resize": lambda: patched(images, "resample", lambda _: 2),
+            "adjacent rotary pairs in the ears": lambda: patched(modeling, "apply_rotary_pos_emb", lambda _: tiny.interleaved_rotary),
+            "values that gate": lambda: patched_all([layer.mlp.gate_up_proj for layer in ears.layers], "forward", swapped),
+            "no norm before the adapter": lambda: patched(ears.adapter.norm, "forward", unchanged),
+            "a long clip heard at once": lambda: patched(clips, "n_samples", lambda samples: 2 * samples),
         }
 
 
@@ -377,9 +395,11 @@ def tower(kind, config, folder, file, prefix):
 
 
 @torch.no_grad()
-def published_towers(folder, image):
-    from transformers import Dots3NoteVisionConfig
-    from transformers.models.dots3_note.modeling_dots3_note import Dots3NoteVisionModel
+def published_towers(folder, image, clip):
+    from scipy.io import wavfile
+    from transformers import Dots3NoteAudioConfig, Dots3NoteVisionConfig
+    from transformers.models.dots3_note.feature_extraction_dots3_note import Dots3NoteFeatureExtractor
+    from transformers.models.dots3_note.modeling_dots3_note import Dots3NoteAudioModel, Dots3NoteVisionModel
     from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
 
     config = json.loads((folder / "config.json").read_text())
@@ -390,8 +410,39 @@ def published_towers(folder, image):
                   "model-vision.safetensors", "vision_encoder")
     out = model(seen["pixel_values"], grid_thw=seen["image_grid_thw"]).pooler_output
     print("grid", seen["image_grid_thw"].tolist(), "tokens", tuple(out.shape), "largest", out.abs().max().item())
-    save_file({"patches": seen["pixel_values"].contiguous(), "grid": seen["image_grid_thw"][0].contiguous(),
+    del model
+    rate, samples = wavfile.read(clip)
+    assert rate == 16000 and samples.ndim == 1, "a mono clip at 16 kHz"
+    samples = samples.astype("float32") / (32768 if samples.dtype.kind == "i" else 1)
+    clips = Dots3NoteFeatureExtractor(chunk_seconds=config["audio_config"]["chunk_seconds"])(samples, return_tensors="pt")
+    model = tower(Dots3NoteAudioModel, Dots3NoteAudioConfig(**config["audio_config"]), folder,
+                  "model-audio.safetensors", "audio_encoder")
+    sound = model(clips["input_features"], clips["chunk_sample_lengths"]).pooler_output
+    print("chunks", clips["chunk_sample_lengths"].tolist(), "tokens", tuple(sound.shape), "largest", sound.abs().max().item())
+    save_file({"samples": torch.from_numpy(samples), "sound": sound.contiguous(), "patches": seen["pixel_values"].contiguous(), "grid": seen["image_grid_thw"][0].contiguous(),
                "image": out.contiguous()}, folder / TOWERS_REFERENCE)
+
+
+def steady(vlm):
+    """Whether every answer is clear, and stays when the layers round otherwise."""
+    images = [tiny.picture(*size) for size in vlm.IMAGES]
+    vlm.write()
+    vlm.load()
+    kinds = ("DecoderLayer", "AudioLayer", "VisionBlock")
+    layers = [module for module in vlm.model.modules() if type(module).__name__.endswith(kinds)]
+    for turns in vlm.CHATS:
+        tokens, logits = vlm.answer(vlm.inputs(turns, images))
+        best = logits.topk(2).values
+        if (best[:, 0] - best[:, 1]).min() < TIED or any(stop in tokens for stop in vlm.stops()):
+            return False
+        nudge = lambda _module, _args, out: out * (1 + NUDGE * torch.randn_like(out))
+        hooks = [layer.register_forward_hook(nudge) for layer in layers]
+        moved = [(vlm.answer(vlm.inputs(turns, images), fed=tokens)[1] - logits).abs().max() for _ in range(NUDGES)]
+        for hook in hooks:
+            hook.remove()
+        if max(moved) > NUDGED:
+            return False
+    return True
 
 
 def main():
@@ -399,14 +450,20 @@ def main():
     parser.add_argument("--llama", type=Path)
     parser.add_argument("--towers", type=Path)
     parser.add_argument("--image", type=Path)
+    parser.add_argument("--clip", type=Path)
     args = parser.parse_args()
     if args.towers:
-        return published_towers(args.towers, args.image)
+        return published_towers(args.towers, args.image, args.clip)
+    tiny.TIED = TIED
     for seed in itertools.count(tiny.SEED):
         torch.manual_seed(seed)
+        if not steady(Dots3Note(tiny.FIXTURES / "dots3_note")):
+            continue
+        torch.manual_seed(seed)
         hidden = tiny.record(Dots3Note(tiny.FIXTURES / "dots3_note"), args.llama)
-        if hidden is not None:
-            sys.exit("\n".join(hidden) or 0)
+        if hidden == []:
+            return
+        print(seed, hidden)
 
 
 if __name__ == "__main__":

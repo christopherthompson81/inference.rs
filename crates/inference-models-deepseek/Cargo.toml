@@ -13,6 +13,7 @@ license.workspace = true
 
 [dependencies]
 inference-json.workspace = true
+inference-audio.workspace = true
 anyhow.workspace = true
 inference-tensor.workspace = true
 image.workspace = true

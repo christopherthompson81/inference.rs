@@ -1088,7 +1088,7 @@ impl SupportedArch for MultimodalLoaderType {
             },
             Self::Dots3NoteMm => ArchMetadata {
                 families: &["dots3-note"],
-                modalities: &[Text, Vision],
+                modalities: &[Text, Vision, Audio],
                 examples: &[ex!("dots-studio/dots3-note-prev")],
             },
             Self::MimoV2Mm => ArchMetadata {

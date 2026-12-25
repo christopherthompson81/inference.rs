@@ -1,4 +1,5 @@
-//! dots3-note with its eyes: the text decoder behind the dots tower, every token of a prompt counted.
+//! dots3-note with its eyes and ears: the text decoder behind the dots tower and an audio encoder, every token of a prompt
+//! counted.
 
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::{Device, Result, Tensor};
@@ -9,7 +10,6 @@ use crate::{
     media_inputs::{
         image_prompt::PixelDefaults,
         preprocessor_config::PreProcessorConfig,
-        processor::InputsProcessorValidationError,
         vision_common::{OPENAI_CLIP_MEAN, OPENAI_CLIP_STD},
     },
     model::NormalLoadingMetadata,
@@ -28,17 +28,18 @@ use crate::{
     },
 };
 
-use super::Dots3NoteConfig;
+pub use super::audio::{Dots3NoteAudio, Dots3NoteAudioConfig};
+use super::{Dots3NoteConfig, audio::SAMPLE_RATE};
 
 pub(crate) const MODEL: &str = "dots3-note";
 pub(crate) const TEXT: &str = "model";
 pub(crate) const LM_HEAD: &str = "lm_head";
-pub const SPECIAL_TOKENS: &[&str] = &["<|imgpad|>"];
+pub const SPECIAL_TOKENS: &[&str] = &["<|imgpad|>", "<|audio_comp_pad|>"];
 pub const IMAGE_PLACEHOLDER: &str = "<|img|><|imgpad|><|endofimg|>";
 const VISION_TOWER: &str = "vision_encoder";
+const AUDIO_TOWER: &str = "audio_encoder";
 const MIN_PIXELS: usize = 3136;
 const MAX_PIXELS: usize = 1_016_064;
-const SAMPLE_RATE: u32 = 16_000;
 
 // the published config names no token
 serde_default_fn!(u32, image_token_id, 151_660);
@@ -49,6 +50,7 @@ serde_default_fn!(u32, audio_token_id, 151_720);
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Dots3NoteMediaConfig {
     pub vision_config: DotsVisionConfig,
+    pub audio_config: Dots3NoteAudioConfig,
     #[serde(default = "image_token_id")]
     pub image_token_id: u32,
     #[serde(default = "video_token_id")]
@@ -75,13 +77,14 @@ impl Dots3NoteMmConfig {
     }
 
     pub(crate) fn tower_elems(&self) -> usize {
-        self.media.vision_config.weight_elems()
+        self.media.vision_config.weight_elems() + self.media.audio_config.weight_elems()
     }
 
     pub(crate) fn tower_act_elems(&self) -> usize {
         let vision = &self.media.vision_config;
         let pixels = self.media.max_pixels.unwrap_or(MAX_PIXELS);
-        pixels / vision.patch_size.pow(2) * vision.intermediate_size
+        let seen = pixels / vision.patch_size.pow(2) * vision.intermediate_size;
+        seen.max(self.media.audio_config.act_elems())
     }
 
     fn tokens(&self) -> OmniTokens {
@@ -96,6 +99,7 @@ impl Dots3NoteMmConfig {
 
 struct Towers {
     vision: DotsTower,
+    audio: Dots3NoteAudio,
 }
 
 impl OmniTowers for Towers {
@@ -108,13 +112,14 @@ impl OmniTowers for Towers {
         Ok(vec![self.vision.forward(patches, grid)?])
     }
 
-    fn hear(&self, _clip: &OmniClip, _device: &Device) -> Result<Tensor> {
-        inference_tensor::bail!("{MODEL} runs without its audio encoder")
+    fn hear(&self, clip: &OmniClip, _device: &Device) -> Result<Tensor> {
+        self.audio.forward(clip)
     }
 
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         uvb.pp(VISION_TOWER).extend(self.vision.residual_tensors());
+        uvb.pp(AUDIO_TOWER).extend(self.audio.residual_tensors());
         uvb.to_safetensors()
     }
 }
@@ -134,6 +139,7 @@ pub(crate) fn model(
             &cfg.media.vision_config,
             tower_vb.pp(VISION_TOWER),
         )?,
+        audio: Dots3NoteAudio::new(&cfg.media.audio_config, tower_vb.pp(AUDIO_TOWER))?,
     };
     let text =
         new_family_model::<MlaAttention>(&cfg.text.family(), vb, is_gptx, metadata, attention)?;
@@ -155,6 +161,7 @@ pub fn inputs_processor(
     preprocessor: &PreProcessorConfig,
     max_edge: Option<u32>,
 ) -> OmniInputsProcessor {
+    let audio = cfg.media.audio_config.clone();
     let vision = &cfg.media.vision_config;
     let given = preprocessor.vision_config.clone().unwrap_or_default();
     let limits = (
@@ -189,9 +196,7 @@ pub fn inputs_processor(
             video: VideoPrompt::Unsupported,
             brackets: None,
             sample_rate: SAMPLE_RATE,
-            clip: Box::new(|_| {
-                Err(InputsProcessorValidationError(format!("{MODEL} takes no audio")).into())
-            }),
+            clip: Box::new(move |samples| audio.clip(samples)),
         },
         max_edge,
     }

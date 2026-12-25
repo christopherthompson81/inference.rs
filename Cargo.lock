@@ -3056,6 +3056,7 @@ version = "0.0.27"
 dependencies = [
  "anyhow",
  "image",
+ "inference-audio",
  "inference-json",
  "inference-nn",
  "inference-quant",
