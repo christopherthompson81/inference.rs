@@ -421,7 +421,7 @@ next attention makes NaN of them, and all three refuse with "argmax received inv
 **Implication**: nothing to fix. The model norms after its layers, not before, so random weights reach the MLP's product
 unscaled. The change that reordered the load is undone.
 
-## Run 20 - 2026-12-24 18:15
+## Run 22 - 2026-12-24 18:15
 
 **Question**: is LightOnOCR-3-4B laid out as LightOnOCR-2, and does it read images as Transformers does?
 
@@ -443,7 +443,7 @@ unscaled. The change that reordered the load is undone.
 **Implication**: the path had no outside reference with images for the dense Qwen3.5. The two faults reached Qwen2-VL,
 Qwen2.5-VL, Qwen3-VL, Qwen3.5 to 3.8, Qwen4 and EXAONE 4.5, images and videos.
 
-## Run 21 - 2026-12-24 18:37
+## Run 23 - 2026-12-24 18:37
 
 **Question**: does the published LightOnOCR-3-4B read a page as Transformers does?
 
@@ -461,7 +461,7 @@ in f32 on the CPU for the top of the page.
 
 **Implication**: checked. It is listed as an example of Qwen3.5.
 
-## Run 22 - 2026-12-24 18:40
+## Run 24 - 2026-12-24 18:40
 
 **Question**: can Janus-Pro-7B load from DeepSeek's own repository?
 
