@@ -239,7 +239,9 @@ impl LocalAttention {
         mask: &Tensor,
     ) -> Result<Tensor> {
         let device = query_states.device();
-        let local_causal_valid_mask = self.local_causal_valid_mask.to_device(device)?;
+        // in f32, as Vulkan multiplies no bytes
+        let local_causal_valid_mask =
+            (self.local_causal_valid_mask.to_device(device)?).to_dtype(DType::F32)?;
         let invalid_logits_tensor = self.invalid_logits_tensor.to_device(device)?;
         let (batch_size, q_time) = (query_states.dim(0)?, query_states.dim(1)?);
 
@@ -257,7 +259,7 @@ impl LocalAttention {
         }
 
         // [B, U, C] validity of each block's keys, against the [W, C] reach of each query
-        let valid_mask_blocks = self.extract_block_context(&mask.eq(0.0)?.to_dtype(DType::U8)?)?;
+        let valid_mask_blocks = self.extract_block_context(&mask.eq(0.0)?.to_dtype(DType::F32)?)?;
         let condition = valid_mask_blocks
             .unsqueeze(1)?
             .unsqueeze(3)?
@@ -266,7 +268,8 @@ impl LocalAttention {
                     .unsqueeze(0)?
                     .unsqueeze(0)?
                     .unsqueeze(0)?,
-            )?;
+            )?
+            .ne(0.0)?;
 
         let logits = relative_position_embedding.forward(&query_blocks, &key_blocks)?;
         let logits = ((logits / self.softcap)?.tanh()? * self.softcap)?;
