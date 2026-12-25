@@ -1,7 +1,10 @@
 //! The engine handle: models, their engine threads, and the requests routed to them.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use futures::future::BoxFuture;
 
+use crate::panics::panic_message;
 use crate::*;
 
 // what an instance started without a model calls itself, where one started with a model takes that model's id
@@ -66,10 +69,6 @@ struct EngineInstance {
     config: InferenceRsConfig,
     category: ModelCategory,
     logger: Arc<IntervalLogger>,
-    /// Shared with the engine so the SDK/HTTP layer can read/write sessions out of band.
-    session_store: Arc<std::sync::Mutex<engine::agentic_session::AgenticSessionStore>>,
-    /// Shared with the engine for fetch-by-id from the SDK/HTTP layer.
-    pub(crate) file_store: files::FileStore,
     footprint: Option<Footprint>,
     /// When a request last reached this engine (unix ms), for least-recently-used eviction
     last_used: Arc<std::sync::atomic::AtomicU64>,
@@ -82,14 +81,14 @@ impl Drop for EngineInstance {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.instruction_id);
-        // The engine frees its own graphs on exit; this covers an engine that never ran its loop.
-        if let Ok(pipeline) = self.reboot_state.pipeline.try_lock() {
-            pipeline.cleanup_cuda_graphs();
-        }
     }
 }
 
 impl EngineInstance {
+    fn file_store(&self) -> &files::FileStore {
+        &self.reboot_state.carried.file_store
+    }
+
     fn is_finished(&self) -> bool {
         self.engine_handler
             .as_ref()
@@ -126,6 +125,65 @@ impl EngineInstance {
             std::thread::sleep(ENGINE_DROP_POLL_INTERVAL);
         }
         self.join();
+    }
+}
+
+// What an engine's thread runs with.
+struct EngineThread {
+    parts: engine::EngineParts,
+    instruction_id: usize,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+    #[cfg(any(feature = "cuda", feature = "cutile"))]
+    device: Device,
+}
+
+impl EngineThread {
+    // Serves until the engine ends, be it in a panic: its requests' channels close and the next request restarts it.
+    fn run(self) {
+        let pipeline = self.parts.pipeline.clone();
+        #[cfg(feature = "cuda")]
+        let device = self.device.clone();
+        let rt = build_engine_runtime();
+        let served = catch_unwind(AssertUnwindSafe(|| rt.block_on(self.serve())));
+        if let Err(panic) = served {
+            tracing::error!("the engine ended in a panic: {}", panic_message(&*panic));
+        }
+        // the runtime's threads free their scratch as they end
+        drop(rt);
+        // on this thread, as the graphs capture its cuTile modules, which die with it
+        let freed = catch_unwind(AssertUnwindSafe(|| {
+            let pipeline = get_mut_arcmutex!(pipeline);
+            pipeline.cleanup_cuda_graphs();
+            pipeline.reclaim_cuda_graph_memory(usize::MAX);
+        }));
+        if let Err(panic) = freed {
+            tracing::error!(
+                "freeing the ended engine's graphs panicked: {}",
+                panic_message(&*panic)
+            );
+        }
+        #[cfg(feature = "cuda")]
+        release_device_memory(&device);
+    }
+
+    async fn serve(self) {
+        self.parts.file_store.spawn_cleanup_task();
+        // cuTile warmup precedes graph capture.
+        #[cfg(feature = "cutile")]
+        if let Err(err) = inference_quant::cutile::warmup_moe_kernels(&self.device) {
+            warn!("Failed to warm up cuTile MoE kernels: {err}");
+        }
+        let engine = match Engine::new(self.parts) {
+            Ok(engine) => {
+                let _ = self.ready_tx.send(Ok(()));
+                engine.with_instruction_id(self.instruction_id)
+            }
+            Err(e) => {
+                let _ = self.ready_tx.send(Err(format!("{e:#}")));
+                return;
+            }
+        };
+        Arc::new(engine).run().await;
     }
 }
 
@@ -172,6 +230,30 @@ struct RebootState {
     loader_config: Option<ModelLoaderConfig>,
     footprint: Option<Footprint>,
     pinned: bool,
+    carried: CarriedState,
+}
+
+/// What an engine that ended leaves to the next one on its pipeline.
+#[derive(Clone)]
+struct CarriedState {
+    // never starts over, so nothing keyed by an ended sequence's id is taken for a new one's
+    next_seq_id: Arc<tokio::sync::Mutex<usize>>,
+    /// Shared with the engine so the SDK/HTTP layer can read/write sessions out of band.
+    session_store: Arc<std::sync::Mutex<engine::agentic_session::AgenticSessionStore>>,
+    /// Shared with the engine for fetch-by-id from the SDK/HTTP layer.
+    file_store: files::FileStore,
+}
+
+impl Default for CarriedState {
+    fn default() -> Self {
+        Self {
+            next_seq_id: Arc::new(tokio::sync::Mutex::new(0)),
+            session_store: Arc::new(std::sync::Mutex::new(
+                engine::agentic_session::AgenticSessionStore::new(),
+            )),
+            file_store: files::FileStore::new(),
+        }
+    }
 }
 
 // Clears a model's reloading mark when its reload ends, however it ends.
@@ -347,7 +429,7 @@ impl InferenceRs {
         let config = reboot_state.engine_config.clone();
         let (tx, rx) = channel(DEFAULT_ENGINE_REQUEST_QUEUE_CAPACITY);
 
-        let pipeline_guard = pipeline.try_lock().unwrap();
+        let pipeline_guard = get_mut_arcmutex!(pipeline);
         let category = pipeline_guard.category();
         let metadata = pipeline_guard.get_metadata();
         let kind = metadata.kind.clone();
@@ -375,17 +457,13 @@ impl InferenceRs {
         let adapter_runtime = pipeline_guard.adapter_runtime();
         drop(pipeline_guard);
 
-        // Warm cuTile before the engine starts capturing and serving CUDA work.
-        #[cfg(feature = "cutile")]
-        let warmup_device = device.clone();
-        #[cfg(feature = "cuda")]
-        let release_device = device.clone();
+        #[cfg(any(feature = "cuda", feature = "cutile"))]
+        let engine_device = device.clone();
 
         let logger = Arc::new(IntervalLogger::new(
             Duration::from_secs(5),
             encoder_cache_counters,
         ));
-        let logger_for_engine = logger.clone();
 
         info!("Pipeline input modalities are {:?}", &modalities.input);
         info!("Pipeline output modalities are {:?}", &modalities.output);
@@ -404,91 +482,38 @@ impl InferenceRs {
             speech_sample_rate,
         };
 
-        // Shared between engine and EngineInstance so the SDK/HTTP API
-        // can access sessions without going through the request channel.
-        let session_store = Arc::new(std::sync::Mutex::new(
-            engine::agentic_session::AgenticSessionStore::new(),
-        ));
-        let session_store_for_engine = Arc::clone(&session_store);
-        let file_store = files::FileStore::new();
-        let file_store_for_engine = file_store.clone();
-
-        let tx_for_engine = tx.clone();
+        let CarriedState {
+            next_seq_id,
+            session_store,
+            file_store,
+        } = reboot_state.carried.clone();
         let instruction_id =
             engine::NEXT_ENGINE_INSTRUCTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Propagate Engine::new's outcome so a creation failure is a clean load error, not a zombie-engine panic.
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let engine_thread = EngineThread {
+            parts: engine::EngineParts {
+                tx: tx.clone(),
+                rx,
+                pipeline,
+                scheduler: method,
+                engine: config,
+                logger: logger.clone(),
+                session_store,
+                file_store,
+                next_seq_id,
+            },
+            instruction_id,
+            ready_tx,
+            #[cfg(any(feature = "cuda", feature = "cutile"))]
+            device: engine_device,
+        };
         let engine_handler = thread::spawn(move || {
             inference_tensor::utils::init_global_threadpool();
             #[cfg(feature = "metal")]
-            objc::rc::autoreleasepool(move || {
-                let rt = build_engine_runtime();
-                rt.block_on(async move {
-                    file_store_for_engine.spawn_cleanup_task();
-                    // cuTile warmup precedes graph capture.
-                    #[cfg(feature = "cutile")]
-                    if let Err(err) = inference_quant::cutile::warmup_moe_kernels(&warmup_device) {
-                        warn!("Failed to warm up cuTile MoE kernels: {err}");
-                    }
-                    let engine = match Engine::new(engine::EngineParts {
-                        tx: tx_for_engine,
-                        rx,
-                        pipeline,
-                        scheduler: method,
-                        engine: config,
-                        logger: logger_for_engine,
-                        session_store: session_store_for_engine,
-                        file_store: file_store_for_engine,
-                    }) {
-                        Ok(engine) => {
-                            let _ = ready_tx.send(Ok(()));
-                            engine.with_instruction_id(instruction_id)
-                        }
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(format!("{e:#}")));
-                            return;
-                        }
-                    };
-                    Arc::new(engine).run().await;
-                })
-            });
-
+            objc::rc::autoreleasepool(move || engine_thread.run());
             #[cfg(not(feature = "metal"))]
-            {
-                let rt = build_engine_runtime();
-                rt.block_on(async move {
-                    file_store_for_engine.spawn_cleanup_task();
-                    // cuTile warmup precedes graph capture.
-                    #[cfg(feature = "cutile")]
-                    if let Err(err) = inference_quant::cutile::warmup_moe_kernels(&warmup_device) {
-                        warn!("Failed to warm up cuTile MoE kernels: {err}");
-                    }
-                    let engine = match Engine::new(engine::EngineParts {
-                        tx: tx_for_engine,
-                        rx,
-                        pipeline,
-                        scheduler: method,
-                        engine: config,
-                        logger: logger_for_engine,
-                        session_store: session_store_for_engine,
-                        file_store: file_store_for_engine,
-                    }) {
-                        Ok(engine) => {
-                            let _ = ready_tx.send(Ok(()));
-                            engine.with_instruction_id(instruction_id)
-                        }
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(format!("{e:#}")));
-                            return;
-                        }
-                    };
-                    Arc::new(engine).run().await;
-                });
-                // the runtime's threads free their scratch as they end
-                drop(rt);
-                #[cfg(feature = "cuda")]
-                release_device_memory(&release_device);
-            }
+            engine_thread.run();
         });
 
         // Wait for the engine thread to report whether Engine::new succeeded
@@ -510,8 +535,6 @@ impl InferenceRs {
             config: inference_config,
             category,
             logger,
-            session_store,
-            file_store,
             footprint: reboot_state_footprint,
             last_used: Arc::new(std::sync::atomic::AtomicU64::new(residency::now_ms())),
             pinned: reboot_state_pinned,
@@ -818,6 +841,7 @@ impl InferenceRs {
             loader_config,
             footprint,
             pinned,
+            carried: CarriedState::default(),
         };
 
         let pipeline_name = pipeline.lock().await.name();
@@ -943,10 +967,11 @@ impl InferenceRs {
                 return Ok(());
             }
 
-            let new_engine_instance = Self::create_engine_instance(
-                engine_instance.reboot_state.clone(),
-            )
-            .map_err(|e| {
+            let reboot_state = engine_instance.reboot_state.clone();
+            // a request the engine ended in had its id, but had not counted it yet
+            *get_mut_arcmutex!(reboot_state.carried.next_seq_id) += 1;
+            reboot_state.carried.session_store.clear_poison();
+            let new_engine_instance = Self::create_engine_instance(reboot_state).map_err(|e| {
                 tracing::error!("Failed to create new engine instance: {}", e);
                 InferenceRsError::EnginePoisoned
             })?;
@@ -1080,10 +1105,44 @@ impl InferenceRs {
 
     /// Dispatch a request to the appropriate engine based on the model_id in the request
     pub fn send_request(&self, mut request: Request) -> Result<(), InferenceRsError> {
-        let sender = self.prepare_request_dispatch(&mut request)?;
-        sender
-            .blocking_send(request)
-            .map_err(|_| InferenceRsError::SenderPoisoned)
+        let mut deadline = None;
+        loop {
+            let sender = self.prepare_request_dispatch(&mut request)?;
+            let Err(refused) = sender.blocking_send(request) else {
+                return Ok(());
+            };
+            request = refused.0;
+            await_ending_engine(&mut deadline)?;
+            std::thread::sleep(ENGINE_DROP_POLL_INTERVAL);
+        }
+    }
+
+    /// Sends what is not a generation request to `model_id`'s engine, the default model's if none is named.
+    pub async fn send_to_model(
+        &self,
+        model_id: Option<&str>,
+        request: Request,
+    ) -> Result<(), InferenceRsError> {
+        self.send_restarting(request, &|_| self.get_sender(model_id))
+            .await
+    }
+
+    // An engine that is ending refuses requests before its thread has ended, which is when `sender_for` restarts it.
+    async fn send_restarting(
+        &self,
+        mut request: Request,
+        sender_for: &(dyn Fn(&mut Request) -> Result<Sender<Request>, InferenceRsError> + Sync),
+    ) -> Result<(), InferenceRsError> {
+        let mut deadline = None;
+        loop {
+            let sender = sender_for(&mut request)?;
+            let Err(refused) = sender.send(request).await else {
+                return Ok(());
+            };
+            request = refused.0;
+            await_ending_engine(&mut deadline)?;
+            tokio::time::sleep(ENGINE_DROP_POLL_INTERVAL).await;
+        }
     }
 
     pub fn send_request_async<'a>(
@@ -1093,18 +1152,15 @@ impl InferenceRs {
         Box::pin(self.send_request_async_inner(request))
     }
 
-    async fn send_request_async_inner(&self, mut request: Request) -> Result<(), InferenceRsError> {
+    async fn send_request_async_inner(&self, request: Request) -> Result<(), InferenceRsError> {
         // an unloaded (or declared) model loads here, and one another request is loading is waited for, without
         // blocking the caller's runtime as get_sender's reload does
         if let Request::Normal(normal) = &request {
             let model_id = self.resolve_alias_or_default(normal.model_id.as_deref())?;
             self.ensure_resident(&model_id).await?;
         }
-        let sender = self.prepare_request_dispatch(&mut request)?;
-        sender
-            .send(request)
+        self.send_restarting(request, &|request| self.prepare_request_dispatch(request))
             .await
-            .map_err(|_| InferenceRsError::SenderPoisoned)
     }
 
     pub fn run_daemon_replicator_forever(self: Arc<Self>) -> ! {
@@ -1261,6 +1317,15 @@ impl InferenceRs {
             Err(format!("Model {resolved_model_id} not found"))
         }
     }
+}
+
+// Starts the wait for an ending engine's thread at its first refusal, and gives up once it has taken too long.
+fn await_ending_engine(deadline: &mut Option<Instant>) -> Result<(), InferenceRsError> {
+    let now = Instant::now();
+    if now >= *deadline.get_or_insert(now + ENGINE_DROP_JOIN_TIMEOUT) {
+        return Err(InferenceRsError::SenderPoisoned);
+    }
+    Ok(())
 }
 
 // An ended engine's memory goes back to the device, not to the allocator pool's cache, which never releases by itself.

@@ -634,7 +634,12 @@ impl Engine {
             logger,
             session_store,
             file_store,
+            next_seq_id,
         } = parts;
+        let numbered = *get_mut_arcmutex!(next_seq_id);
+        if numbered > 0 {
+            get_mut_arcmutex!(pipeline).release_ended_engine(&(0..numbered).collect::<Vec<_>>())?;
+        }
         no_kv_cache |= get_mut_arcmutex!(pipeline).get_metadata().no_kv_cache;
 
         no_prefix_cache = no_prefix_cache
@@ -846,7 +851,7 @@ impl Engine {
             agent_runner,
             scheduler: scheduler.clone(),
             max_active_sequences,
-            next_seq_id: Arc::new(Mutex::new(0)),
+            next_seq_id,
             instruction_id: 0,
             no_kv_cache,
             prefix_cacher: Arc::new(Mutex::new(prefix_cacher)),
@@ -1332,6 +1337,7 @@ impl Engine {
             let completion_exec_time = match res {
                 Ok(v) => v,
                 Err(e) => {
+                    last_completion_ids.clear();
                     self.report_forward_error("completion step", e, &mut scheduled.completion)
                         .await;
                     return false;
@@ -1348,6 +1354,8 @@ impl Engine {
         }
 
         if !scheduled.prompt.is_empty() {
+            // even a prompt step that fails takes the decoding rows' cache out of the pipeline
+            last_completion_ids.clear();
             for seq in scheduled.prompt.iter_mut() {
                 seq.start_prompt_timing();
             }
@@ -1428,7 +1436,6 @@ impl Engine {
                 }
                 seq.finish_prompt_timing(prompt_exec_time);
             }
-            last_completion_ids.clear();
         }
 
         if self.is_debug {
@@ -1915,8 +1922,6 @@ impl Engine {
             #[cfg(not(device_decode))]
             self.free_finished_scheduler_sequences(&mut *scheduler);
         }
-        // Free decode graphs on this thread: they capture its cuTile modules, which die with it.
-        get_mut_arcmutex!(self.pipeline).cleanup_cuda_graphs();
     }
 
     fn build_sequence_recognizer(

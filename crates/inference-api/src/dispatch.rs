@@ -37,11 +37,7 @@ pub(crate) async fn send_request_with_model(
         if let Request::Normal(request) = &mut request {
             request.model_id = Some(model_id.to_string());
         } else {
-            return state
-                .get_sender(Some(model_id))?
-                .send(request)
-                .await
-                .map_err(|_| InferenceRsError::SenderPoisoned);
+            return state.send_to_model(Some(model_id), request).await;
         }
     }
     state.send_request_async(request).await

@@ -42,6 +42,8 @@ pub(crate) struct EngineParts {
     pub logger: Arc<IntervalLogger>,
     pub session_store: Arc<std::sync::Mutex<AgenticSessionStore>>,
     pub file_store: FileStore,
+    // counts on from the engine that ended on this pipeline before, if any
+    pub next_seq_id: Arc<Mutex<usize>>,
 }
 
 pub fn is_code_exec_tool(name: &str) -> bool {

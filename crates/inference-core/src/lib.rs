@@ -172,6 +172,7 @@ pub use inference_protocol::files;
 pub use inference_protocol::images;
 pub use inference_protocol::text_origin::set_engine_text;
 mod models;
+mod panics;
 mod pipeline;
 mod prefix_cacher;
 mod prefix_store;

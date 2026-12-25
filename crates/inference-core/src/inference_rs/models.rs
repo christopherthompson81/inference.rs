@@ -362,6 +362,7 @@ impl InferenceRs {
             loader_config: config.loader_config.clone(),
             footprint: config.footprint,
             pinned: config.pinned,
+            carried: CarriedState::default(),
         };
 
         let engine_instance = Self::create_engine_instance(reboot_state)?;
@@ -698,6 +699,7 @@ impl InferenceRs {
             loader_config: Some(unloaded_state.loader_config.clone()),
             footprint,
             pinned: unloaded_state.pinned,
+            carried: CarriedState::default(),
         };
 
         let engine_instance = Self::create_engine_instance(reboot_state)

@@ -19,7 +19,7 @@ impl InferenceRs {
             .map_err(|_| InferenceRsError::EnginePoisoned)?;
         Ok(engines
             .values()
-            .find_map(|instance| instance.file_store.get(id, owner)))
+            .find_map(|instance| instance.file_store().get(id, owner)))
     }
 
     /// Every non-expired file of `owner`'s across all loaded engines, including session-less runs. Order unspecified.
@@ -38,7 +38,7 @@ impl InferenceRs {
             .map_err(|_| InferenceRsError::EnginePoisoned)?;
         Ok(engines
             .values()
-            .flat_map(|instance| instance.file_store.list_all(owner))
+            .flat_map(|instance| instance.file_store().list_all(owner))
             .collect())
     }
 
@@ -55,7 +55,7 @@ impl InferenceRs {
             .map_err(|_| InferenceRsError::EnginePoisoned)?;
         Ok(engines
             .values()
-            .any(|instance| instance.file_store.attach_to_session(id, tag, owner)))
+            .any(|instance| instance.file_store().attach_to_session(id, tag, owner)))
     }
 
     /// `owner`'s non-expired files carrying `tag` (a session id, or a Responses container id), oldest first per engine.
@@ -70,7 +70,7 @@ impl InferenceRs {
             .map_err(|_| InferenceRsError::EnginePoisoned)?;
         Ok(engines
             .values()
-            .flat_map(|instance| instance.file_store.list_for_session(tag, owner))
+            .flat_map(|instance| instance.file_store().list_for_session(tag, owner))
             .collect())
     }
 
@@ -87,7 +87,7 @@ impl InferenceRs {
             .map_err(|_| InferenceRsError::EnginePoisoned)?;
         Ok(engines
             .values()
-            .any(|instance| instance.file_store.remove(id, owner)))
+            .any(|instance| instance.file_store().remove(id, owner)))
     }
 
     pub fn insert_file(
@@ -115,7 +115,7 @@ impl InferenceRs {
             .map_err(|_| InferenceRsError::EnginePoisoned)?;
         engines
             .get(&resolved_model_id)
-            .map(|e| Arc::clone(&e.session_store))
+            .map(|e| Arc::clone(&e.reboot_state.carried.session_store))
             .ok_or(InferenceRsError::ModelNotFound(resolved_model_id))
     }
 
@@ -127,7 +127,7 @@ impl InferenceRs {
             .map_err(|_| InferenceRsError::EnginePoisoned)?;
         engines
             .get(&resolved_model_id)
-            .map(|e| e.file_store.clone())
+            .map(|e| e.file_store().clone())
             .ok_or(InferenceRsError::ModelNotFound(resolved_model_id))
     }
 
@@ -182,13 +182,13 @@ impl InferenceRs {
             // ids resolve in every engine's store, and a body the import didn't write must not change under its id
             let retagged = engines.values().any(|instance| {
                 instance
-                    .file_store
+                    .file_store()
                     .attach_to_session(&f.id, &session_id, owner)
             });
             let held = retagged
                 || engines
                     .values()
-                    .any(|instance| instance.file_store.holds(&f.id));
+                    .any(|instance| instance.file_store().holds(&f.id));
             if !held {
                 file_store.insert(f, Some(session_id.clone()), owner);
             }

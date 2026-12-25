@@ -145,8 +145,10 @@ async fn send(
     model: Option<&str>,
     request: Request,
 ) -> Result<(), ApiError> {
-    let sender = state.get_sender(targeted(model)).map_err(engine_error)?;
-    sender.send(request).await.map_err(|_| ApiError::internal())
+    state
+        .send_to_model(targeted(model), request)
+        .await
+        .map_err(engine_error)
 }
 
 // The engine answers these on a one-shot channel, a dropped sender meaning it stopped; its errors are about the

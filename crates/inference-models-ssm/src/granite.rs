@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use crate::decoder::{MtpBlock, MtpHead, MtpHeadParts, MtpSpec, Norm};
@@ -4453,7 +4453,11 @@ impl GraniteMoeHybrid {
         before_layer: GraniteLayerHook<'_>,
     ) -> Result<Tensor> {
         // Get both internal cache and pipeline cache
-        let mut internal_cache = self.hybrid_cache.lock().unwrap();
+        // a forward that panicked ended its engine; the next one's first prompt starts this cache over
+        let mut internal_cache = self
+            .hybrid_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut normal_cache =
             matches!(self.kv_cache, EitherCache::Normal(_)).then(|| self.kv_cache.normal());
         let mut pipeline_cache =

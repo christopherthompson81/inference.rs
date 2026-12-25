@@ -3180,6 +3180,7 @@ impl DFlashDraftModel {
     pub fn evict_cuda_graphs_lru(&self, max_entries: usize) -> usize {
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         {
+            self.clear_poison();
             let windowed = self
                 .cuda_graphs
                 .lock()
@@ -4379,7 +4380,25 @@ impl DFlashDraftModel {
         seq_ids.iter().all(|seq_id| cache.contains_key(seq_id))
     }
 
+    // a forward that panicked holding one of these left it poisoned, and ended the engine whose sequences it held
+    fn clear_poison(&self) {
+        #[cfg(all(feature = "cuda", target_family = "unix"))]
+        {
+            self.cuda_graphs.clear_poison();
+            self.paged_graphs.clear_poison();
+            if let Some(pool) = &self.windowed_pool {
+                pool.clear_poison();
+            }
+        }
+        self.ctx_cache.clear_poison();
+        self.paged_next_pos.clear_poison();
+        self.markov_contexts.clear_poison();
+        self.mask_cache.clear_poison();
+        self.dormant_seqs.clear_poison();
+    }
+
     fn release_seq_storage(&self, seq_ids: &[usize]) {
+        self.clear_poison();
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         if let Some(pool) = &self.windowed_pool {
             let mut pool = pool.lock().expect("dflash windowed pool poisoned");

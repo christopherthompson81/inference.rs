@@ -2,6 +2,7 @@ use inference_protocol::chat_template::{ChatTemplate, is_chat_template_request_e
 
 use crate::{
     AudioInput, ModelCategory, RequestMessage, Response, VideoInput,
+    panics::contain_panic,
     pipeline::{
         KvCache, NormalCache, is_inputs_processor_validation_error,
         llg::llg_grammar_from_constraint,
@@ -1620,23 +1621,26 @@ impl Engine {
         pipeline
             .encode_prompt_media(seq)
             .map_err(|error| Box::new(Response::InternalError(error.into())))?;
-        pipeline
-            .get_processor()
-            .inputs_processor()
-            .prepare_for_paged_prompt_planning(
-                pipeline.tokenizer(),
-                &mut [&mut *seq],
-                &pipeline.device(),
-                pipeline.get_input_processor_config(),
-                None,
-            )
-            .map_err(|error| {
-                Box::new(if is_inputs_processor_validation_error(&error) {
-                    Response::ValidationError(error.into())
-                } else {
-                    Response::InternalError(error.into())
-                })
+        // what a panic leaves half done is this sequence's, which no scheduler, cache or slot holds yet
+        contain_panic("reading a request's media", || {
+            pipeline
+                .get_processor()
+                .inputs_processor()
+                .prepare_for_paged_prompt_planning(
+                    pipeline.tokenizer(),
+                    &mut [&mut *seq],
+                    &pipeline.device(),
+                    pipeline.get_input_processor_config(),
+                    None,
+                )
+        })
+        .map_err(|error| {
+            Box::new(if is_inputs_processor_validation_error(&error) {
+                Response::ValidationError(error.into())
+            } else {
+                Response::InternalError(error.into())
             })
+        })
     }
 
     fn assign_recurrent_slot(&self, seq: &mut Sequence) -> Result<(), Box<Response>> {

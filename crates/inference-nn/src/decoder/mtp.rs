@@ -3,7 +3,8 @@
 //! (after the head's own norm, when it has one). Its attention writes the paged pool's layer after the stack's, through
 //! the sequence's block table, so a rejected draft's K/V is trimmed with the target's.
 
-use std::{collections::HashMap, sync::Arc, sync::Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use inference_quant::{IsqType, QuantMethod, QuantizeOntoGuard, ShardedVarBuilder};
 use inference_tensor::{D, Device, Result, Tensor};
@@ -962,7 +963,11 @@ impl<B: MtpBlock> MtpHead<B> {
         if let Some((cos, sin)) = tables {
             ctx.set_rope_tables(cos, sin);
         }
-        let mut placeholder = stage.placeholder_kv.lock().expect("mtp cache poisoned");
+        // nothing is kept in it, so a forward that panicked holding it left nothing behind
+        let mut placeholder = stage
+            .placeholder_kv
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let block_out = stage
             .block
             .forward(&xs, &mut placeholder, &mut ctx, stage.kv_layer_idx)?;
