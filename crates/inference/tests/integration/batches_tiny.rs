@@ -1,5 +1,5 @@
 //! Every tiny generative checkpoint answers a request beside others as it does alone: a short prompt, a long one, one
-//! that comes while the others decode, and one with a picture or a clip.
+//! that comes while the others decode, one with a picture or a clip, and a stream of the same tokens' probabilities.
 
 use inference::Model;
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
@@ -16,7 +16,7 @@ const AT_ONCE_ON_CUDA: usize = 4;
 const TOLERANCE: f32 = 1e-3;
 // the FP8 kernels read and write BF16: alone, a CUDA prefill and decode of the same tokens already differ by 2e-2
 const CUDA_TOLERANCES: &[(&str, f32)] = &[("glm_moe_dsa_fp8", 5e-2)];
-const REQUESTS: [&str; 4] = ["short", "long", "late", "media"];
+const REQUESTS: [&str; 5] = ["stream", "short", "long", "late", "media"];
 // each prompt's first position in the token sequence, its length and the steps asked for
 const SHORT: (usize, usize, usize) = (3, 4, 4);
 const LONG: (usize, usize, usize) = (0, 41, 9);
@@ -48,8 +48,14 @@ async fn media(model: &Model, medium: Medium) -> anyhow::Result<Steps> {
     media_answer(model, medium, MEDIA_STEPS).await
 }
 
+// as long as the short one, since without paged attention only equal lengths share a step
+fn herald() -> Vec<u32> {
+    prompt(SHORT.0 + 1, SHORT.1)
+}
+
 async fn alone(model: &Model, medium: Medium) -> Answers {
     [
+        answer(model, &herald(), LONG.2).await,
         short(model).await,
         long(model).await,
         late(model).await,
@@ -59,9 +65,8 @@ async fn alone(model: &Model, medium: Medium) -> Answers {
 
 async fn together(model: &Model, medium: Medium) -> Answers {
     let (started, decoding) = oneshot::channel();
-    // as long as the short one, since without paged attention only equal lengths share a step
-    let first = prompt(SHORT.0 + 1, SHORT.1);
-    let (_, short, long, late, media) = tokio::join!(
+    let first = herald();
+    let (streamed, short, long, late, media) = tokio::join!(
         streamed(model, &first, LONG.2, started),
         short(model),
         long(model),
@@ -72,7 +77,7 @@ async fn together(model: &Model, medium: Medium) -> Answers {
         },
         media(model, medium),
     );
-    [short, long, late, media]
+    [streamed, short, long, late, media]
 }
 
 async fn faults_on(model: &TinyModel, device: Option<&'static str>, paged: bool) -> Vec<Fault> {

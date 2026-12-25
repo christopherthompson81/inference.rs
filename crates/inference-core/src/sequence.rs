@@ -1085,9 +1085,6 @@ impl Sequence {
     }
 
     fn push_stop_pending_emission(&mut self, bytes: Vec<u8>, logprobs: &Logprobs) {
-        if bytes.is_empty() {
-            return;
-        }
         self.stop_pending_bytes.extend_from_slice(&bytes);
         if self.stream_logprobs {
             self.stop_pending_emissions
@@ -1117,25 +1114,22 @@ impl Sequence {
         }
 
         let mut remaining = len;
-        while remaining > 0 {
-            let mut emission = self
-                .stop_pending_emissions
-                .pop_front()
-                .expect("pending stop bytes must have matching logprobs");
-            if emission.bytes.len() <= remaining {
-                remaining -= emission.bytes.len();
-                self.ready_streaming_emissions.push_back(emission);
-            } else {
-                let suffix = emission.bytes.split_off(remaining);
-                let suffix_logprobs = emission.logprobs.clone();
-                self.ready_streaming_emissions.push_back(emission);
+        // a token that wrote nothing goes with the text before it
+        while let Some(mut emission) = self
+            .stop_pending_emissions
+            .pop_front_if(|next| remaining > 0 || next.bytes.is_empty())
+        {
+            let taken = emission.bytes.len().min(remaining);
+            let suffix = emission.bytes.split_off(taken);
+            remaining -= taken;
+            if !suffix.is_empty() {
                 self.stop_pending_emissions
                     .push_front(PendingStreamingEmission {
                         bytes: suffix,
-                        logprobs: suffix_logprobs,
+                        logprobs: emission.logprobs.clone(),
                     });
-                remaining = 0;
             }
+            self.ready_streaming_emissions.push_back(emission);
         }
     }
 
@@ -1237,6 +1231,7 @@ impl Sequence {
             tool_call_state.observe_token(tok.token, &completion_bytes);
         }
         if stopped_by_token {
+            self.push_stop_pending_emission(Vec::new(), &tok);
             self.flush_stop_pending_bytes();
         } else if stop_strings_are_active && stop_string_may_finish && !self.stop_strings.is_empty()
         {
@@ -3110,6 +3105,26 @@ mod tests {
         assert_eq!(emissions[1].bytes, b"X");
         assert_eq!(emissions[1].logprobs.token, 12);
         assert_eq!(emissions[1].logprobs.logprob, -2.0);
+    }
+
+    #[test]
+    fn a_token_that_writes_nothing_is_streamed_in_its_place() {
+        let mut seq = make_test_sequence();
+        seq.return_logprobs = true;
+        seq.stream_logprobs = true;
+        seq.stop_strings.push("STOP_BOUNDARY".to_string());
+        let mut streamed = |token, bytes: &[u8], done: Option<StopReason>| {
+            seq.add_token(test_logprobs(token), bytes.to_vec(), done);
+            let emissions = seq.take_ready_streaming_emissions(done.is_some());
+            let tokens = emissions.iter().map(|emission| emission.logprobs.token);
+            tokens.collect::<Vec<_>>()
+        };
+        assert_eq!(streamed(1, b"", None), [1]);
+        // behind text held for a stop string
+        assert!(streamed(2, b"STO", None).is_empty());
+        assert!(streamed(3, b"", None).is_empty());
+        assert_eq!(streamed(4, b"X", None), [2, 3, 4]);
+        assert_eq!(streamed(5, b"<eos>", Some(StopReason::Eos)), [5]);
     }
 
     #[test]

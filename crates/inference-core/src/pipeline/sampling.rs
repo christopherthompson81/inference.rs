@@ -19,7 +19,7 @@ use crate::{
     audio_reply::{audio_deltas, finished_audio},
     prefix_cacher::PrefixCacheManagerV2,
     sampler::Logprobs,
-    sequence::{Sequence, SequenceRecognizer, SequenceState, StopReason},
+    sequence::{Sequence, SequenceRecognizer, SequenceState, StopReason, StreamingEmission},
     tools::ToolCallState,
 };
 
@@ -163,6 +163,15 @@ fn response_logprob(trie: &TokTrie, logprobs: &Logprobs, bytes: Vec<u8>) -> crat
             })
             .collect(),
     }
+}
+
+// a token that wrote nothing is named as a whole reply names it
+fn emission_logprob(trie: &TokTrie, emission: &StreamingEmission) -> crate::ResponseLogprob {
+    let bytes = match emission.bytes.is_empty() {
+        true => trie.decode(&[emission.logprobs.token]),
+        false => emission.bytes.clone(),
+    };
+    response_logprob(trie, &emission.logprobs, bytes)
 }
 
 // JSON has no infinity; the OpenAI API writes this for tokens that cannot follow
@@ -427,11 +436,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                 } else {
                                     None
                                 },
-                                logprobs: Some(response_logprob(
-                                    tok_env.tok_trie(),
-                                    &emission.logprobs,
-                                    emission.bytes.clone(),
-                                )),
+                                logprobs: Some(emission_logprob(tok_env.tok_trie(), emission)),
                             });
                         }
                     } else {
@@ -448,11 +453,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                     index: seq.get_response_index(),
                                     finish_reason: None,
                                     stop_sequence: None,
-                                    logprobs: Some(response_logprob(
-                                        tok_env.tok_trie(),
-                                        &emission.logprobs,
-                                        emission.bytes.clone(),
-                                    )),
+                                    logprobs: Some(emission_logprob(tok_env.tok_trie(), emission)),
                                 });
                             }
                         }
@@ -508,11 +509,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                     } else {
                                         None
                                     },
-                                    logprobs: Some(response_logprob(
-                                        tok_env.tok_trie(),
-                                        &emission.logprobs,
-                                        emission.bytes.clone(),
-                                    )),
+                                    logprobs: Some(emission_logprob(tok_env.tok_trie(), emission)),
                                 },
                             );
                         }
