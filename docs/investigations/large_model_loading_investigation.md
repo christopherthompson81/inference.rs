@@ -982,7 +982,7 @@ Not covered: no release loads, as their architecture (`DeepseekV41ForCausalLM`, 
 output projections) is not implemented. The format reaches a model only through a chat template that writes it. A tool's `namespace`, which
 V4.1 writes as `ns::name`, is not a field that requests have here.
 
-## Run 84 - 2026-12-25 04:06
+## Run 85 - 2026-12-25 04:06
 
 Question: what do a thinking budget and a response schema do on Kimi-VL-Thinking, and what can they do?
 
