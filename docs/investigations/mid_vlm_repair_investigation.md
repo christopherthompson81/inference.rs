@@ -353,3 +353,24 @@ without `a_full_device_evicts_the_idle_model`; `--vulkan`.
 - Vulkan passed 269 of 270. The other was a list of known gaps, one of which is closed: Qwen2.5-VL in bf16 was off by more than
   its bound and no longer is, now that its tower does not round the rotary angles. The list is updated for NVIDIA. AMD's was
   not run here.
+
+## Run 18 - 2026-12-24 18:41
+
+**Question**: how much is missing for InternVL 3.5 with the GPT-OSS text model?
+
+**Command**: read the configs and tensor headers of `OpenGVLab/InternVL3_5-GPT-OSS-20B-A4B-Preview` and its `-HF` copy
+(42 GB in BF16) beside our `internvl` and `gpt_oss`. No weights were fetched.
+
+**Finding**: the tower and projector are the ones we run. The text half is not:
+
+- GPT-OSS has a model of its own, not the shared decoder: it embeds its tokens itself, has no way in for embeddings, and
+  writes its tensors under a fixed `model` prefix. It lives in another crate than InternVL's tower, and neither depends on
+  the other.
+- The published experts are one BF16 `gate_up_proj` of [32, 2880, 5760], transposed, with gate and up in alternating
+  columns, and biases beside it. We read MXFP4 blocks or separate projections; the stacked layout we split is halves.
+- The loader needs the sizes, ISQ names and sliding windows of that text model behind an image prompt, and Harmony's
+  template and parser with images. GGUF pairs exist and would need bindings.
+
+**Implication**: more than a tower over our stack, so it stays refused. The refusal now comes from the config, in both
+layouts, before the weights are fetched. The wrapper would be a `MultimodalModel` over `gpt_oss::Model` with a forward from
+embeddings, after the expert layout.
