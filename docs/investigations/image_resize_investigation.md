@@ -164,3 +164,25 @@ Mistral 3 and Phi-4 multimodal.
 Change: the factories return an error, and the one place that picks a model's factory adds the model's name. The LLaVA
 loaders no longer parse the config early for this; `llava_interleave_is_refused_by_name` still passes. Making one factory
 panic again, or leaving the name out, fails the test. Tiny LLaVA, Gemma 3 and MERaLiON-2 pass on the CPU.
+
+## Run 9 - 2026-12-25 01:43
+
+Question: when `processor_config.json` and `preprocessor_config.json` set the same key, which one counts, and for which models
+does it matter?
+
+Command: `get_image_processor_dict` and `get_feature_extractor_dict` of Transformers 5.19, read; a script that compares both files
+of the 125 multimodal and audio checkpoints in the supported models list;
+`a_processor_configs_sections_go_before_a_preprocessor_config`.
+
+Finding: a fault, with no wrong value in a published model. Transformers takes the `image_processor` section, and the
+`feature_extractor` or `audio_processor` one, instead of the file; keys outside a section do not count for images. We read the
+file alone whenever it exists.
+
+- 26 checkpoints have both files, 6 of them with sections. No key has two values in any of them.
+- EXAONE 4.5 and Nemotron 3.5 Bolt: the same settings in both.
+- EmbeddingGemma 2 (the file has the audio settings only), LightOnOCR 3, GLM-OCR and Nemotron 3.5 Super VL: the section has keys
+  the file lacks (`resample`, `rescale_factor`, `do_*`, mean and std), which we did not see. They are the published settings.
+- Not seen, as they are gated: Llama 3.2 Vision, Llama 4, Gemma 3 and 3n, Command A Vision, Muse Spark.
+
+Change: the sections go before the file, in the load and in the tuner. Where Transformers drops the rest of the file we keep it, as
+one struct holds the image and the audio settings; no published checkpoint has a key there that its section lacks.

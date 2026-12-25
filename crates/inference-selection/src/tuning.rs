@@ -237,14 +237,16 @@ fn load_config_artifacts(
         read_model_file(model_id, revision, file, token_source, &cache)
     };
     let config = read(model_id, hf_revision.clone(), CONFIG_FILE)?;
-    let preprocessor = read(model_id, hf_revision.clone(), PREPROCESSOR_CONFIG)
-        .ok()
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .or_else(|| {
-            let json = read(model_id, hf_revision.clone(), PROCESSOR_CONFIG).ok()?;
-            PreProcessorConfig::from_processor_config_json(&json).ok()
-        })
-        .unwrap_or_default();
+    let settings = |file| read(model_id, hf_revision.clone(), file).ok();
+    let preprocessor = match (settings(PREPROCESSOR_CONFIG), settings(PROCESSOR_CONFIG)) {
+        (Some(preprocessor), Some(processor)) => {
+            PreProcessorConfig::from_both_json(&preprocessor, &processor).ok()
+        }
+        (Some(preprocessor), None) => serde_json::from_str(&preprocessor).ok(),
+        (None, Some(processor)) => PreProcessorConfig::from_processor_config_json(&processor).ok(),
+        (None, None) => None,
+    }
+    .unwrap_or_default();
     let sentence_transformers =
         read(model_id, hf_revision.clone(), SENTENCE_TRANSFORMERS_CONFIG).is_ok();
     // sized as it loads: with the config of the text model it names merged in
@@ -788,7 +790,12 @@ mod tests {
         let settings = r#"{"image_processor": {"max_soft_tokens": 1120}}"#;
         std::fs::write(dir.path().join(PROCESSOR_CONFIG), settings).unwrap();
         let model = dir.path().to_str().unwrap();
-        let artifacts = load_config_artifacts(model, &TokenSource::None, None, None).unwrap();
-        assert_eq!(artifacts.preprocessor.max_soft_tokens, Some(1120));
+        for preprocessor in [None, Some(r#"{"max_soft_tokens": 560}"#)] {
+            if let Some(json) = preprocessor {
+                std::fs::write(dir.path().join(PREPROCESSOR_CONFIG), json).unwrap();
+            }
+            let artifacts = load_config_artifacts(model, &TokenSource::None, None, None).unwrap();
+            assert_eq!(artifacts.preprocessor.max_soft_tokens, Some(1120));
+        }
     }
 }

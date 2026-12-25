@@ -5,6 +5,13 @@ use inference_vision::PilFilter;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Map, Value};
 
+// settings with two names
+const ALIASES: [(&str, &str); 3] = [
+    ("image_mean", "norm_mean"),
+    ("image_std", "norm_std"),
+    ("resampling", "resample"),
+];
+
 #[derive(inference_json::FromJson, Debug, Clone, Default)]
 pub struct PreProcessorConfig {
     // from `video_preprocessor_config.json`, or `processor_config.json`'s own section
@@ -196,6 +203,28 @@ impl PreProcessorConfig {
             video: Self::video_section(json)?,
             ..serde_json::from_value(Value::Object(merged))?
         })
+    }
+
+    /// The settings of a `preprocessor_config.json`, with the ones in a section of the `processor_config.json` beside
+    /// it before them.
+    pub fn from_both_json(preprocessor: &str, processor: &str) -> serde_json::Result<Self> {
+        let mut settings: Map<String, Value> = serde_json::from_str(preprocessor)?;
+        let processor: Value = serde_json::from_str(processor)?;
+        let audio = processor
+            .get("feature_extractor")
+            .or_else(|| processor.get("audio_processor"));
+        for section in [processor.get("image_processor"), audio] {
+            for (key, value) in section.and_then(Value::as_object).into_iter().flatten() {
+                for (name, alias) in ALIASES {
+                    if key == name || key == alias {
+                        settings.remove(name);
+                        settings.remove(alias);
+                    }
+                }
+                settings.insert(key.clone(), value.clone());
+            }
+        }
+        serde_json::from_value(Value::Object(settings))
     }
 
     /// The video settings a `processor_config.json` holds, if it has a section of them.
