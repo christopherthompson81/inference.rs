@@ -10,7 +10,7 @@ use crate::{
     reasoning_parsers::{ReasoningParser, TagReasoningContext, tag_based::THINK_OPEN_TAG},
     request::{Constraint, DetokenizationRequest, NormalRequest, TokenizationRequest},
     sequence::{EmbeddingParams, OneShotParams, SeqPreallocatedCache, SeqStepType, TokenVectors},
-    tools::{ToolCallFormat, ToolCallState, ToolChoice, allow_reasoning_first, allow_token_first},
+    tools::{ToolCallFormat, ToolCallState, ToolChoice, allow_reasoning_first, allow_tokens_first},
 };
 use either::Either;
 use inference_nn::embedding::late_interaction::LateInteractionPrompt;
@@ -114,7 +114,8 @@ fn template_reasoning(template: &ChatTemplate, prompt: &str) -> Option<TagReason
         if prompt.trim_end().ends_with(THINK_OPEN_TAG) {
             TagReasoningContext::new_in_think_block()
         } else {
-            TagReasoningContext::new_think_tags()
+            let texts = template.get_template_contents();
+            TagReasoningContext::new_think_tags().with_response_tags(&texts.concat(), prompt)
         }
     } else if template.uses_gemma_turns() {
         // Gemma-family thinking (MedGemma 1.5 etc): <unused94>thought\n...<unused95>; no-op if never emitted.
@@ -556,11 +557,12 @@ impl Engine {
                 "Received an empty prompt.".into(),
             )));
         }
-        let reasoning_choice = if may_reason {
-            self.let_reply_reason_first(
+        let reasoning_choice = if is_chat {
+            self.lead_into_answer(
                 &mut request.constraint,
                 &prompt_text,
                 preferred_tool_call_format,
+                may_reason,
             )
             .map_err(|err| Response::ValidationError(format!("Invalid grammar. {err}").into()))?
         } else {
@@ -1473,13 +1475,15 @@ impl Engine {
         Ok(Some(layer_caches))
     }
 
-    /// Lets the reply reason ahead of a response grammar where the prompt leaves it to the model to open the block. The
-    /// markers, when they are single tokens: the grammar then takes the opening one and has to wait for the other.
-    fn let_reply_reason_first(
+    /// Lets the reply reason ahead of a response grammar where the prompt leaves it to the model to open the block, and
+    /// open its answer as its format does. The reasoning's markers, when they are single tokens: the grammar then takes
+    /// the opening one and has to wait for the other.
+    fn lead_into_answer(
         &self,
         constraint: &mut Constraint,
         prompt: &str,
         format: Option<ToolCallFormat>,
+        may_reason: bool,
     ) -> anyhow::Result<Option<(u32, u32)>> {
         if matches!(constraint, Constraint::None)
             || matches!(
@@ -1491,10 +1495,15 @@ impl Engine {
         }
         let pipeline = get_mut_arcmutex!(self.pipeline);
         let is_whole_reply = format.is_some_and(ToolCallFormat::reads_whole_reply);
-        let tags = if is_whole_reply {
+        let token = |marker: &str| pipeline.tokenizer()?.token_to_id(marker);
+        let answer_open = format.and_then(ToolCallFormat::answer_open).and_then(token);
+        let tags = if !may_reason {
+            None
+        } else if is_whole_reply {
             format
                 .and_then(|format| format.reasoning_left_open(prompt))
                 .map(|(open, close)| (open.to_string(), close.to_string()))
+                .filter(|(_, close)| !prompt.trim_end().ends_with(close.as_str()))
         } else {
             pipeline
                 .get_chat_template()
@@ -1506,25 +1515,28 @@ impl Engine {
                 })
                 .filter(|(_, close)| !prompt.trim_end().ends_with(close.as_str()))
         };
-        let Some((open, close)) = tags else {
+        if tags.is_none() && answer_open.is_none() {
             return Ok(None);
-        };
+        }
         let Some(mut grammar) = llg_grammar_from_constraint(constraint)? else {
             return Ok(None);
         };
-        let ids = pipeline.tokenizer().and_then(|tokenizer| {
-            Some((
-                tokenizer.token_to_id(&open)?,
-                tokenizer.token_to_id(&close)?,
-            ))
-        });
-        match ids {
-            // MiniMax-M3 starts a reply without reasoning with the closing marker
-            Some((open, close)) if is_whole_reply => {
-                allow_token_first(&mut grammar, &[open, close])
-            }
-            Some((open, _)) => allow_token_first(&mut grammar, &[open]),
-            None => allow_reasoning_first(&mut grammar, &open, &close),
+        let ids = tags
+            .as_ref()
+            .and_then(|(open, close)| Some((token(open)?, token(close)?)));
+        if let (Some((open, close)), None) = (&tags, ids) {
+            allow_reasoning_first(&mut grammar, open, close);
+        } else {
+            let reasoning = match ids {
+                // MiniMax-M3 starts a reply without reasoning with the closing marker
+                Some((open, close)) if is_whole_reply => vec![open, close],
+                Some((open, _)) => vec![open],
+                None => Vec::new(),
+            };
+            let answer = answer_open.as_slice();
+            let groups = [reasoning.as_slice(), answer].into_iter();
+            let groups = groups.filter(|tokens| !tokens.is_empty());
+            allow_tokens_first(&mut grammar, &groups.collect::<Vec<_>>());
         }
         *constraint = Constraint::Llguidance(grammar);
         Ok(ids)

@@ -17,6 +17,11 @@
 pub const THINK_OPEN_TAG: &str = "<think>";
 pub const THINK_CLOSE_TAG: &str = "</think>";
 
+// Granite 3.3's tags around the answer, plain text of several tokens each, which its thinking prompt asks for
+const RESPONSE_OPEN_TAG: &str = "<response>";
+const RESPONSE_CLOSE_TAG: &str = "</response>";
+const RESPONSE_TAGS: &str = "<response></response>";
+
 /// Seed-OSS; `<seed:cot_budget_reflect>` markers inside stay reasoning text.
 pub const SEED_THINK_OPEN_TAG: &str = "<seed:think>";
 pub const SEED_THINK_CLOSE_TAG: &str = "</seed:think>";
@@ -66,6 +71,67 @@ const INKLING_HEADER_ENDS: &[&str] = &[
     "<|content_invoke_tool_json|>",
 ];
 
+/// Takes the response tags off an answer they enclose: elsewhere they are the answer's own text.
+#[derive(Default)]
+struct ResponseTags {
+    // text that may still turn out to be such a tag
+    held: String,
+    state: ResponseState,
+}
+
+#[derive(Default, PartialEq)]
+enum ResponseState {
+    #[default]
+    Ahead,
+    Enclosed,
+    Bare,
+}
+
+impl ResponseTags {
+    /// The part of the answer that `text` settles.
+    fn read(&mut self, text: &str) -> String {
+        self.held.push_str(text);
+        if self.state == ResponseState::Ahead {
+            let answer = self.held.trim_start();
+            if let Some(enclosed) = answer.strip_prefix(RESPONSE_OPEN_TAG) {
+                self.held = enclosed.to_string();
+                self.state = ResponseState::Enclosed;
+            } else if RESPONSE_OPEN_TAG.starts_with(answer) {
+                return String::new();
+            } else {
+                self.state = ResponseState::Bare;
+            }
+        }
+        let settled = match self.state {
+            ResponseState::Enclosed => self.held.len() - self.closing_len(),
+            _ => self.held.len(),
+        };
+        let held = self.held.split_off(settled);
+        std::mem::replace(&mut self.held, held)
+    }
+
+    /// The length of the closing tag that the held text ends with, or of what may become one.
+    fn closing_len(&self) -> usize {
+        if let Some(answer) = self.held.trim_end().strip_suffix(RESPONSE_CLOSE_TAG) {
+            return self.held.len() - answer.len();
+        }
+        (1..RESPONSE_CLOSE_TAG.len())
+            .rev()
+            .find(|&len| self.held.ends_with(&RESPONSE_CLOSE_TAG[..len]))
+            .unwrap_or(0)
+    }
+
+    /// What is left once the reply has ended: a tag, or the start of one it was cut off in, is dropped.
+    fn finish(&mut self) -> String {
+        let held = std::mem::take(&mut self.held);
+        if held.trim().len() > 1 {
+            String::new()
+        } else {
+            held
+        }
+    }
+}
+
 /// Context for tracking tag-delimited reasoning parsing state within a sequence.
 ///
 /// This provides incremental parsing of token streams containing reasoning tags,
@@ -103,6 +169,7 @@ pub struct TagReasoningContext {
     in_header: bool,
     /// Drops the start of a tag that the reply was cut off in; tags of one token are never cut.
     drops_cut_tags: bool,
+    response_tags: Option<ResponseTags>,
 }
 
 impl TagReasoningContext {
@@ -190,6 +257,20 @@ impl TagReasoningContext {
         ctx
     }
 
+    /// Also takes off the tags around the answer, if `template` asks for them in `prompt`.
+    pub fn with_response_tags(mut self, template: &str, prompt: &str) -> Self {
+        let is_asked = template.contains(RESPONSE_TAGS) && prompt.contains(RESPONSE_TAGS);
+        self.response_tags = is_asked.then(ResponseTags::default);
+        self
+    }
+
+    fn push_content(&mut self, text: &str) {
+        match &mut self.response_tags {
+            Some(tags) => self.accumulated_content.push_str(&tags.read(text)),
+            None => self.accumulated_content.push_str(text),
+        }
+    }
+
     /// The markers that open and close a reasoning block.
     pub fn tags(&self) -> (&str, &str) {
         (&self.open_tag, &self.close_tag)
@@ -215,6 +296,7 @@ impl TagReasoningContext {
             header_ends: &[],
             in_header: false,
             drops_cut_tags: false,
+            response_tags: None,
         }
     }
 
@@ -368,7 +450,7 @@ impl TagReasoningContext {
                 // (e.g. a dangling `<channel|>` right before EOS) - swallow it.
                 if let Some(close_pos) = close_pos.filter(|&c| open_pos.is_none_or(|o| c < o)) {
                     let content = self.buffer[..close_pos].to_string();
-                    self.accumulated_content.push_str(&content);
+                    self.push_content(&content);
                     self.buffer = self.buffer[close_pos + self.close_tag.len()..].to_string();
                     continue;
                 }
@@ -376,7 +458,7 @@ impl TagReasoningContext {
                 if let Some(start_pos) = open_pos {
                     // Found opening tag - extract content before it
                     let content = self.buffer[..start_pos].to_string();
-                    self.accumulated_content.push_str(&content);
+                    self.push_content(&content);
                     self.in_think_block = true;
                     // Remove processed part including the tag
                     let new_start = start_pos + self.open_tag.len();
@@ -396,13 +478,13 @@ impl TagReasoningContext {
                         let safe_len = self.buffer.len() - partial_len;
                         if safe_len > 0 {
                             let content = self.buffer[..safe_len].to_string();
-                            self.accumulated_content.push_str(&content);
+                            self.push_content(&content);
                             self.buffer = self.buffer[safe_len..].to_string();
                         }
                     } else {
                         // No partial tag, process all content
                         let buf = std::mem::take(&mut self.buffer);
-                        self.accumulated_content.push_str(&buf);
+                        self.push_content(&buf);
                     }
                     break;
                 }
@@ -501,9 +583,13 @@ impl TagReasoningContext {
                 self.accumulated_reasoning.push_str(&self.buffer);
             } else {
                 // Not in reasoning block - remaining buffer is content
-                self.accumulated_content.push_str(&self.buffer);
+                let rest = std::mem::take(&mut self.buffer);
+                self.push_content(&rest);
             }
             self.buffer.clear();
+        }
+        if let Some(tags) = &mut self.response_tags {
+            self.accumulated_content.push_str(&tags.finish());
         }
     }
 
@@ -595,6 +681,62 @@ pub fn is_channel_tag_template(template: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn response_tags_come_off_the_answer_they_enclose() {
+        let asked = "Write your response between <response></response>.";
+        let read = |template: &str, prompt: &str, reply: &str, size: usize| {
+            let mut ctx =
+                TagReasoningContext::new_think_tags().with_response_tags(template, prompt);
+            let mut streamed = String::new();
+            for chunk in reply.as_bytes().chunks(size) {
+                ctx.process_bytes(chunk);
+                streamed.extend(ctx.get_content_delta());
+            }
+            ctx.finalize();
+            streamed.extend(ctx.get_content_delta());
+            assert_eq!(ctx.content().unwrap_or_default(), streamed);
+            (ctx.reasoning_content().unwrap_or_default(), streamed)
+        };
+        for (reply, reasoning, content) in [
+            ("<think>Hm.</think><response>Hi.</response>", "Hm.", "Hi."),
+            (
+                "<think>Hm.</think>\n\n<response>\nHi.\n</response>\n",
+                "Hm.",
+                "\nHi.\n",
+            ),
+            ("<think>Hm.</think>\nHi.", "Hm.", "\nHi."),
+            ("<response>Hi.</response>", "", "Hi."),
+            ("<think>Hm.</think><response>Hi.", "Hm.", "Hi."),
+            ("<think>Hm.</think><response>Hi.</resp", "Hm.", "Hi."),
+            ("<think>Hm.</think><respo", "Hm.", ""),
+            ("<think>Hm.</think><response>1 <", "Hm.", "1 <"),
+            (
+                "<think>Hm.</think><response>Put <response>x</response> there, </b>.</response>",
+                "Hm.",
+                "Put <response>x</response> there, </b>.",
+            ),
+            (
+                "Send `<response>x</response>`: <response></response>",
+                "",
+                "Send `<response>x</response>`: <response></response>",
+            ),
+        ] {
+            for size in 1..=reply.len() {
+                let read = read(asked, asked, reply, size);
+                assert_eq!(
+                    read,
+                    (reasoning.to_string(), content.to_string()),
+                    "{reply}, {size}"
+                );
+            }
+        }
+        let reply = "<think>Hm.</think><response>Hi.</response>";
+        for (template, prompt) in [("", asked), (asked, "")] {
+            let kept = "<response>Hi.</response>".to_string();
+            assert_eq!(read(template, prompt, reply, 3), ("Hm.".to_string(), kept));
+        }
+    }
+
     #[test]
     fn inkling_blocks_split_thinking_from_the_text_blocks() {
         let mut ctx = TagReasoningContext::new_inkling();

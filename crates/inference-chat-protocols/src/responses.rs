@@ -99,12 +99,12 @@ impl ToSchema for OpenResponsesInput {
 }
 
 impl OpenResponsesInput {
-    /// Convert to Either for internal processing
-    pub fn into_either(self) -> Either<Vec<Message>, String> {
+    /// Convert to Either for internal processing; `tools` are the request's
+    pub fn into_either(self, tools: &[OpenAiTool]) -> Either<Vec<Message>, String> {
         match self {
             OpenResponsesInput::Text(s) => Either::Right(s),
             OpenResponsesInput::Items(items) => {
-                let messages = convert_input_items_to_messages(items);
+                let messages = convert_input_items_to_messages(items, tools);
                 Either::Left(messages)
             }
         }
@@ -117,7 +117,7 @@ const SYSTEM_ROLE: &str = "system";
 /// Convert InputItem types to legacy Message format.
 ///
 /// This function handles multimodal content including text, images, audio, and files.
-fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
+fn convert_input_items_to_messages(items: Vec<InputItem>, tools: &[OpenAiTool]) -> Vec<Message> {
     use inference_protocol::responses_types::content::NormalizedInputContent;
     use inference_protocol::responses_types::items::TaggedInputItem;
 
@@ -266,10 +266,13 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
                 namespace,
                 arguments,
             } => {
-                // Rejoin so history matches the flattened name the model emitted
-                let name = match namespace {
-                    Some(ns) => format!("{ns}.{name}"),
-                    None => name,
+                // a grouped tool goes by its flattened name; one with a namespace field of its own keeps the two apart
+                let (name, namespace) = match namespace {
+                    Some(ns) if tools.iter().any(|tool| tool.is_function_in(&ns, &name)) => {
+                        (name, Some(ns))
+                    }
+                    Some(ns) => (format!("{ns}.{name}"), None),
+                    None => (name, None),
                 };
                 messages.push(Message {
                     content: None,
@@ -279,7 +282,7 @@ fn convert_input_items_to_messages(items: Vec<InputItem>) -> Vec<Message> {
                         id: Some(call_id),
                         tp: inference_protocol::ToolType::Function,
                         function: inference_protocol::openai::FunctionCalled { name, arguments },
-                        namespace: None,
+                        namespace,
                     }]),
                     tool_call_id: None,
                     reasoning_content: None,
@@ -1930,7 +1933,9 @@ fn parse_openresponses_request(
     };
 
     // Get messages from input field
-    let messages = oairequest.input.into_either();
+    let messages = oairequest
+        .input
+        .into_either(request_context.tools.as_deref().unwrap_or_default());
 
     let StoredConversation {
         messages: mut final_messages,
@@ -2547,10 +2552,16 @@ mod tests {
                   "content": [{ "type": "reasoning_text", "text": "thinking" }] },
                 { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "close_agent",
                   "namespace": "multi_agent_v1", "arguments": "{}" },
-                { "type": "function_call_output", "id": "fco_1", "call_id": "call_1", "output": "done" }
+                { "type": "function_call_output", "id": "fco_1", "call_id": "call_1", "output": "done" },
+                { "type": "function_call", "id": "fc_2", "call_id": "call_2", "name": "find",
+                  "namespace": "maps", "arguments": "{}" },
+                { "type": "function_call", "id": "fc_3", "call_id": "call_3", "name": "route",
+                  "namespace": "maps", "arguments": "{}" }
             ],
             "tools": [
                 { "type": "function", "name": "exec_command" },
+                { "type": "function", "name": "find", "namespace": "maps" },
+                { "type": "function", "function": { "name": "route" }, "namespace": { "name": "maps" } },
                 { "type": "namespace", "name": "multi_agent_v1", "tools": [
                     { "type": "function", "name": "close_agent" }
                 ] },
@@ -2562,9 +2573,14 @@ mod tests {
         let OpenResponsesInput::Items(items) = request.input else {
             panic!("expected item input");
         };
-        let messages = convert_input_items_to_messages(items);
-        let call = messages[2].tool_calls.as_ref().unwrap();
-        assert_eq!(call[0].function.name, "multi_agent_v1.close_agent");
+        let messages = convert_input_items_to_messages(items, request.tools.as_deref().unwrap());
+        let called = |at: usize| {
+            let call = &messages[at].tool_calls.as_ref().unwrap()[0];
+            (call.function.name.as_str(), call.namespace.as_deref())
+        };
+        assert_eq!(called(2), ("multi_agent_v1.close_agent", None));
+        assert_eq!(called(4), ("find", Some("maps")));
+        assert_eq!(called(5), ("route", Some("maps")));
 
         let ctx = RequestContext {
             tools: request.tools,
@@ -2619,7 +2635,7 @@ mod tests {
                 { "type": "input_image", "image_url": "http://x/y.png" } ] }
         ]))
         .unwrap();
-        let messages = convert_input_items_to_messages(items);
+        let messages = convert_input_items_to_messages(items, &[]);
         assert_eq!(messages[0].role, "developer");
         assert_eq!(
             messages[0].content.as_ref().unwrap().as_text().as_deref(),

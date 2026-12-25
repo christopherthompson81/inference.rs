@@ -54,6 +54,7 @@ const fn dsml(marks: &'static [Mark], call_rule: CallRule) -> ReplyFormat {
         calls_gap: 2,
         framed_reasoning: false,
         reasoning_tags: Some(THINK_TAGS),
+        answer_open: None,
         leave: |section| match section {
             Section::Reasoning => "</think>\n\n",
             Section::Start | Section::Content => "\n\n",

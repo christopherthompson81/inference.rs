@@ -739,7 +739,7 @@ const EXL3_TILE: usize = 16;
 // An EXL3 checkpoint's n-gram table is tens of GB decoded, so its UQFF keeps the rings, bit for bit
 async fn an_exl3_ngram_table_reloads_from_uqff_as_its_rings() -> anyhow::Result<()> {
     use inference_quant::exl3::ring::{NGRAM_ROW, ring_words};
-    use inference_tensor::{DType, Device, Tensor, safetensors};
+    use inference_tensor::{Device, Tensor, safetensors};
     let heads = 16;
     let shape = TinyShape {
         ple_embed_dim: heads * NGRAM_ROW,
@@ -823,43 +823,210 @@ async fn an_exl3_ngram_table_reloads_from_uqff_as_its_rings() -> anyhow::Result<
     weights.extend(packed.clone());
     safetensors::save(&weights, &file)?;
 
-    let uqff = tempfile::tempdir()?;
-    let quantized = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+    a_uqff_keeps_the_table(checkpoint.path(), packed).await
+}
+
+async fn a_uqff_keeps_the_table(
+    checkpoint: &std::path::Path,
+    table: std::collections::HashMap<String, inference_tensor::Tensor>,
+) -> anyhow::Result<()> {
+    let builder = TextModelBuilder::new(checkpoint.to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_force_cpu()
-        .with_isq(inference::IsqType::Q8_0)
+        .with_isq(inference::IsqType::Q8_0);
+    let uqff = tempfile::tempdir()?;
+    let quantized = builder
         .write_uqff(uqff.path().join("model.uqff"))
         .build()
         .await?;
-    let expected = score(&quantized, &PROMPT).await?;
-    drop(quantized);
-    let reloaded = inference::UqffTextModelBuilder::new(
-        uqff.path().to_string_lossy(),
-        traces::uqff_files(uqff.path())?,
-    )
-    .into_inner()
-    .with_dtype(ModelDType::F32)
-    .with_force_cpu()
-    .build()
-    .await?;
+    a_uqff_alone_scores_as(quantized, uqff.path(), table).await
+}
+
+// `written` and the UQFF it wrote, loaded without its source, score alike, and `table`'s tensors are in it bit for bit
+async fn a_uqff_alone_scores_as(
+    written: Model,
+    uqff: &std::path::Path,
+    table: std::collections::HashMap<String, inference_tensor::Tensor>,
+) -> anyhow::Result<()> {
+    use inference_tensor::{Device, Tensor, safetensors};
+    let expected = score(&written, &PROMPT).await?;
+    drop(written);
+    let reloaded =
+        inference::UqffTextModelBuilder::new(uqff.to_string_lossy(), traces::uqff_files(uqff)?)
+            .into_inner()
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .build()
+            .await?;
     let actual = score(&reloaded, &PROMPT).await?;
     anyhow::ensure!(actual == expected, "{expected:?} became {actual:?}");
 
-    let residual = safetensors::load(uqff.path().join("residual.safetensors"), &Device::Cpu)?;
-    for (name, tensor) in packed {
-        let kept = residual
-            .get(&name)
+    let mut kept = safetensors::load(uqff.join("residual.safetensors"), &Device::Cpu)?;
+    for file in traces::uqff_files(uqff)? {
+        kept.extend(safetensors::load(uqff.join(file), &Device::Cpu)?);
+    }
+    for (name, tensor) in table {
+        // a GGUF's model has another prefix than the checkpoint it came from
+        let layer = &name[name.find("layers.").expect("a layer's tensor")..];
+        let (_, kept) = kept
+            .iter()
+            .find(|(name, _)| name.ends_with(layer))
             .ok_or_else(|| anyhow::anyhow!("the UQFF has no {name}"))?;
-        // f64 holds each of these exactly
-        let values = |t: &Tensor| t.flatten_all()?.to_dtype(DType::F64)?.to_vec1::<f64>();
-        anyhow::ensure!(
-            kept.dims() == tensor.dims()
-                && kept.dtype() == tensor.dtype()
-                && values(kept)? == values(&tensor)?,
-            "{name} changed"
-        );
+        let bytes = |t: &Tensor| -> anyhow::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            t.write_bytes(&mut bytes)?;
+            Ok(bytes)
+        };
+        anyhow::ensure!(bytes(kept)? == bytes(&tensor)?, "{name} changed");
     }
     Ok(())
+}
+
+// the n-gram table of a tiny checkpoint as its row shards, or as one tensor
+fn plain_table(
+    checkpoint: &std::path::Path,
+    shards: Option<usize>,
+) -> anyhow::Result<std::collections::HashMap<String, inference_tensor::Tensor>> {
+    use inference_tensor::{DType, Device, safetensors};
+    let file = checkpoint.join("model.safetensors");
+    let mut weights = safetensors::load(&file, &Device::Cpu)?;
+    let name = weights
+        .keys()
+        .find(|name| name.ends_with("ngram_embedding.weight"))
+        .expect("an n-gram table")
+        .clone();
+    let table = weights.remove(&name).unwrap().to_dtype(DType::F32)?;
+    let prefix = name.trim_end_matches(".weight");
+    let mut stored = std::collections::HashMap::new();
+    match shards {
+        Some(shards) => {
+            let rows = table.dim(0)?;
+            let chunk = rows.div_ceil(shards);
+            for part in 0..shards {
+                let first = part * chunk;
+                let shard = table.narrow(0, first, chunk.min(rows - first))?;
+                stored.insert(
+                    format!("{prefix}.shard_{part}.weight"),
+                    shard.force_contiguous()?,
+                );
+            }
+        }
+        None => {
+            stored.insert(name, table);
+        }
+    }
+    weights.extend(stored.clone());
+    safetensors::save(&weights, &file)?;
+    Ok(stored)
+}
+
+async fn a_plain_ngram_table_reloads_from_uqff_as_it_is_stored() -> anyhow::Result<()> {
+    for shards in [None, Some(3)] {
+        let checkpoint = tiny_flash_next(DENSE_BUDGET)?;
+        let stored = plain_table(checkpoint.path(), shards)?;
+        a_uqff_keeps_the_table(checkpoint.path(), stored)
+            .await
+            .map_err(|e| e.context(format!("{shards:?} shards")))?;
+    }
+    Ok(())
+}
+
+async fn an_fp8_ngram_table_reloads_from_uqff_as_it_is_stored() -> anyhow::Result<()> {
+    let (modelopt, _) = modelopt_checkpoints()?;
+    let mut stored = inference_tensor::safetensors::load(
+        modelopt.path().join("model.safetensors"),
+        &inference_tensor::Device::Cpu,
+    )?;
+    stored.retain(|name, _| name.contains(".ngram_embedding."));
+    anyhow::ensure!(stored.len() == TABLE_SHARDS + 1, "{:?}", stored.keys());
+    a_uqff_keeps_the_table(modelopt.path(), stored).await
+}
+
+// A GGUF keeps its table as blocks, which its UQFF holds byte for byte
+async fn a_gguf_ngram_table_reloads_from_uqff_as_its_blocks() -> anyhow::Result<()> {
+    use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
+    use inference_quant::{
+        GgufArchive, GgufType,
+        requantize::{DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source},
+    };
+    use inference_tensor::{DType, Device, Tensor, safetensors};
+    const FILE: &str = "model.gguf";
+    let shape = TinyShape {
+        // a Q8_0 block a row for each of the 16 heads
+        ple_embed_dim: 16 * 32,
+        ..TINY_SHAPE
+    };
+    let checkpoint = tiny_flash_next_shaped(DENSE_BUDGET, false, &shape)?;
+    let stored = plain_table(checkpoint.path(), Some(1))?;
+    let shard = stored.keys().next().expect("a shard");
+    let ple = shard.split(".ngram_embedding").next().expect("a prefix");
+    let config = std::fs::read_to_string(checkpoint.path().join("config.json"))?;
+    let cfg: TextConfig = serde_json::from_str(&config)?;
+    let hash = PleHash::derive(&cfg, &cfg.ple()?.expect("a PLE layer"), 0);
+    let file = checkpoint.path().join("model.safetensors");
+    let mut weights = safetensors::load(&file, &Device::Cpu)?;
+    for (name, values) in [
+        ("layer_multipliers", &hash.layer_multipliers),
+        ("ngram_heads_offsets", &hash.head_offsets),
+        ("ngram_heads_vocab_sizes", &hash.head_vocab_sizes),
+    ] {
+        let values = values.iter().map(|&v| v as i64).collect::<Vec<_>>();
+        let values = Tensor::new(values.as_slice(), &Device::Cpu)?;
+        weights.insert(format!("{ple}.{name}"), values);
+    }
+    safetensors::save(&weights, &file)?;
+
+    let source = HfGgufSource::open(
+        checkpoint.path(),
+        &ConvertOptions {
+            outtype: Some(FloatType::F32),
+            tokenizer_pre: Some("default".to_string()),
+        },
+    )?;
+    let plan = RequantizePlan {
+        rules: vec![(
+            regex::Regex::new(r"^per_layer_token_embd\.weight$")?,
+            GgufType::Q8_0,
+        )],
+        imatrix: None,
+        quantizer: Quantizer::LlamaCpp,
+        reuse: Vec::new(),
+        only: None,
+        gpu: None,
+        hessians: None,
+        hessian_weights_only: false,
+        gptq_damp: DEFAULT_GPTQ_DAMP,
+        report_hessians: None,
+        checkpoint: None,
+    };
+    let gguf = tempfile::tempdir()?;
+    requantize_source(&source, &gguf.path().join(FILE), &plan, |_, _, _| {})?;
+    let archive = GgufArchive::open([gguf.path().join(FILE)])?;
+    let blocks = archive
+        .tensor_data("per_layer_token_embd.weight")?
+        .into_bytes();
+    let rows = blocks.len() / 34;
+    let table = format!("{ple}.ngram_embedding");
+    let scalar = |value: u32| Tensor::new(value, &Device::Cpu);
+    let kept = std::collections::HashMap::from([
+        (
+            format!("{table}.blocks"),
+            Tensor::from_raw_buffer(&blocks, DType::U8, &[rows, 34], &Device::Cpu)?,
+        ),
+        (format!("{table}.blocks_type"), scalar(GgufType::Q8_0.id())?),
+        (format!("{table}.blocks_cols"), scalar(32)?),
+    ]);
+    let uqff = tempfile::tempdir()?;
+    let written =
+        inference::GgufModelBuilder::new(gguf.path().to_string_lossy(), vec![FILE.to_string()])
+            .with_tok_model_id(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .with_isq(inference::IsqType::Q8_0)
+            .write_uqff(uqff.path().join("model.uqff"))
+            .build()
+            .await?;
+    a_uqff_alone_scores_as(written, uqff.path(), kept).await
 }
 
 async fn score(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
@@ -1977,6 +2144,9 @@ concurrent_cases!(
         flash_next_sparse_prefix_hit_restores_the_indexer_keys: 362,
         flash_next_isq_load_and_a_reload_of_its_uqff_decode_alike: 0,
         an_exl3_ngram_table_reloads_from_uqff_as_its_rings: 0,
+        a_plain_ngram_table_reloads_from_uqff_as_it_is_stored: 0,
+        an_fp8_ngram_table_reloads_from_uqff_as_it_is_stored: 0,
+        a_gguf_ngram_table_reloads_from_uqff_as_its_blocks: 0,
         flash_next_streams_its_layers_as_the_resident_model_scores: 100,
         flash_next_scores_a_reference_where_the_head_computes_it: 360,
         flash_next_kv_on_host_decodes_as_in_vram: 495,

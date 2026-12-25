@@ -303,6 +303,18 @@ impl Source {
     }
 }
 
+#[cfg(not(feature = "models-ssm"))]
+fn write_inkling2_recipe(
+    _options: &GgufQuantizeOptions,
+    _dir: &Path,
+    _gpu: Option<inference_tensor::Device>,
+) -> Result<()> {
+    anyhow::bail!(
+        "This build has no SSM models, which the Inkling 2 recipe needs: build with `models-ssm`"
+    )
+}
+
+#[cfg(feature = "models-ssm")]
 fn write_inkling2_recipe(
     options: &GgufQuantizeOptions,
     dir: &Path,

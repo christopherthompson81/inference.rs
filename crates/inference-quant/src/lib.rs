@@ -294,7 +294,7 @@ pub use gguf::fast_mmvq::{
 #[cfg(feature = "cuda")]
 pub use gguf::head_clusters::{cluster_head, head_fingerprint};
 pub use gguf::kernel::GgufType;
-pub use gguf::mapped::MappedBlocks;
+pub use gguf::mapped::{MappedBlocks, STORED_BLOCKS, StoredBlocks};
 pub use gguf::raw::{GgufRawMatMul, RawGgufTensor, dequantize_rows};
 pub use gguf::split_nibble_pairs;
 pub use gguf::{

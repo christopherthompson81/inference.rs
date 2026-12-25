@@ -62,7 +62,7 @@ tower = { workspace = true, features = ["util"] }
 [features]
 default = ["code-execution", "swagger-ui", "all-models"]
 swagger-ui = ["inference-server-core/swagger-ui"]
-all-models = ["inference-api/all-models", "inference-server-core/all-models"]
+all-models = ["inference-api/all-models", "inference-server-core/all-models", "models-ssm"]
 models-deepseek = ["inference-api/models-deepseek", "inference-server-core/models-deepseek"]
 models-gemma = ["inference-api/models-gemma", "inference-server-core/models-gemma"]
 models-llama = ["inference-api/models-llama", "inference-server-core/models-llama"]

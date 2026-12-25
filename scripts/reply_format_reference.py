@@ -11,6 +11,10 @@ Each argument is a directory with that repository's small files, and only the on
   --minimax-m1       docs/function_call_guide.md says what a reply looks like, and has the parser for its calls
   --minimax-m2       chat_template.jinja writes the replies, vLLM's parser reads them
   --minimax-m3       chat_template.jinja writes the replies, vLLM's parser reads them
+  --command-3        Command A Reasoning's format, whose template is not ours to keep: any directory will do
+  --command-4        North Mini's chat_template.jinja, which the tests keep as it is, says what a reply looks like
+
+Cohere's own parser, the package cohere-melody, reads the replies of the last two.
 
 Run it with a Python that has vLLM where the reference is vLLM's parser. Read an encoder before running this: it imports
 them. The conversations are ours.
@@ -642,6 +646,72 @@ def minimax_m3(directory):
     return cases
 
 
+def cohere(version, section, opened):
+    """Replies as Cohere's templates write them back: a turn that calls tools gives no text."""
+    import cohere_melody
+
+    think, unthink = "<|START_THINKING|>", "<|END_THINKING|>"
+    start, end = f"<|START_{section}|>", f"<|END_{section}|>"
+    action, unaction = "<|START_ACTION|>", "<|END_ACTION|>"
+    turn = "<|CHATBOT_TOKEN|>"
+
+    def read(reply, opened):
+        filtered = getattr(cohere_melody.PyFilter, version)()
+        found = filtered.process_full_text(opened.removeprefix(turn) + reply)
+        # it reads an empty object as no arguments
+        calls = [(c.name, c.arguments or "{}") for c in found.tool_calls]
+        return found.reasoning, found.content, calls
+
+    def action_of(calls):
+        lines = [
+            f'    {{"tool_call_id": "{index}", "tool_name": "{name}", "parameters": {arguments}}}'
+            for index, (name, arguments) in enumerate(calls)
+        ]
+        return f"{action}[\n" + ",\n".join(lines) + f"\n]{unaction}"
+
+    oslo = [call("get_weather", place="Oslo")]
+    two = [*oslo, call("list_trips")]
+    cases = []
+    silent = ("several calls without text", "Two things.", "", two)
+    for name, reasoning, content, calls in [*REPLIES, silent]:
+        prompt = f"{turn}{think}{unthink}" if reasoning is None else opened
+        reply = "" if reasoning is None else f"{reasoning}{unthink}"
+        if reasoning is not None and not opened.endswith(think):
+            reply = think + reply
+        if content or not calls:
+            reply += f"{start}{content}{end}"
+        if calls:
+            reply += action_of(calls)
+        found = read(reply, prompt)
+        # it also drops the newlines that end an answer, which we show as the model wrote them
+        expected = ((reasoning or "").strip(), content.rstrip(), calls)
+        assert same(found, expected), (name, found, expected)
+        written = bool(reasoning) and found[0] == reasoning and not (content and calls)
+        case = entry(name, prompt, reply, (found[0], content, found[2]), written)
+        cases.append(case)
+
+    several = action_of(two)
+    first = several.index(",\n") + 1
+    hm = f"{think}Hm."
+    others = [
+        ("an answer without its markers", f"{hm}{unthink}Hi.", ""),
+        ("reasoning ended by the answer", f"{hm}{start}Hi.{end}", ""),
+        ("reasoning ended by a call", hm + action_of(oslo), ""),
+        ("an answer ended by a call", f"{hm}{unthink}{start}Hi.{action_of(oslo)}", ""),
+        ("no calls", f"{hm}{unthink}{action}[]{unaction}", ""),
+        ("reasoning framed by newlines", f"{think}\nHm.\n{unthink}{start}Hi.{end}", ""),
+        ("cut off in the marker of the calls", f"{hm}{unthink}", action[:-4]),
+        ("cut off in the marker of the answer", f"{hm}{unthink}", start[:-4]),
+        ("cut off in the reasoning", hm, unthink[:-4]),
+        ("cut off in the answer", f"{hm}{unthink}{start}Hi.", end[:-4]),
+        ("cut off after the first call", f"{hm}{unthink}{several[:first]}", ""),
+    ]
+    for name, kept, lost in others:
+        found = read(kept, "")
+        cases.append(entry(name, turn, kept + lost, found))
+    return cases
+
+
 def write(name, cases):
     GOLDENS.mkdir(parents=True, exist_ok=True)
     path = GOLDENS / f"{name}.json"
@@ -669,6 +739,16 @@ def main():
         "minimax_m1": minimax_m1,
         "minimax_m2": minimax_m2,
         "minimax_m3": minimax_m3,
+        "command_3": lambda _: cohere(
+            "cmd3",
+            "RESPONSE",
+            "<|CHATBOT_TOKEN|>",
+        ),
+        "command_4": lambda _: cohere(
+            "cmd4",
+            "TEXT",
+            "<|CHATBOT_TOKEN|><|START_THINKING|>",
+        ),
     }
     for name in writers:
         parser.add_argument(f"--{name.replace('_', '-')}", type=Path)

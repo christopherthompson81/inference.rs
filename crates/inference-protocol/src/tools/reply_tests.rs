@@ -41,6 +41,17 @@ impl Model {
 
 const DSML_TOKENS: &[&str] = &["｜DSML｜"];
 
+const COHERE_TOKENS: &[&str] = &[
+    "<|START_THINKING|>",
+    "<|END_THINKING|>",
+    "<|START_RESPONSE|>",
+    "<|END_RESPONSE|>",
+    "<|START_TEXT|>",
+    "<|END_TEXT|>",
+    "<|START_ACTION|>",
+    "<|END_ACTION|>",
+];
+
 const MODELS: &[Model] = &[
     Model {
         golden: "kimi_k3",
@@ -89,6 +100,18 @@ const MODELS: &[Model] = &[
         format: ToolCallFormat::MiniMaxM3,
         template: Some("inference-protocol/testdata/reply_goldens/minimax_m3.jinja"),
         tokens: &["]<]minimax[>[", "<mm:think>", "</mm:think>"],
+    },
+    Model {
+        golden: "command_3",
+        format: ToolCallFormat::Command3,
+        template: Some("inference-protocol/testdata/reply_goldens/command_3.jinja"),
+        tokens: COHERE_TOKENS,
+    },
+    Model {
+        golden: "command_4",
+        format: ToolCallFormat::Command4,
+        template: Some("inference-protocol/testdata/reply_goldens/command_4.jinja"),
+        tokens: COHERE_TOKENS,
     },
 ];
 

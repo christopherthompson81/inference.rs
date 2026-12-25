@@ -1,0 +1,446 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "place": {
+       "type": "string"
+      },
+      "days": {
+       "type": "integer"
+      },
+      "exact": {
+       "type": "boolean"
+      },
+      "unit": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "write_file",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "text": {
+       "type": "string"
+      },
+      "options": {
+       "type": "object",
+       "properties": {
+        "mode": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "lines": {
+       "type": "array",
+       "items": {
+        "type": "integer"
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_trips",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  }
+ ],
+ "replies": [
+  {
+   "name": "a plain answer",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|><|END_THINKING|>",
+   "reply": "<|START_TEXT|>Hello there.<|END_TEXT|>",
+   "reasoning": "",
+   "content": "Hello there.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "an answer after reasoning",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "Short one.<|END_THINKING|><|START_TEXT|>Hello there.<|END_TEXT|>",
+   "reasoning": "Short one.",
+   "content": "Hello there.",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "unicode",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c<|END_THINKING|><|START_TEXT|>\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c<|END_TEXT|>",
+   "reasoning": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "content": "\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "lookalikes",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"<|END_THINKING|><|START_TEXT|>a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"<|END_TEXT|>",
+   "reasoning": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "content": "a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\"x\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\"x\" index=\"1\"",
+   "calls": [],
+   "written": true
+  },
+  {
+   "name": "quotes and newlines",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n<|END_THINKING|><|START_TEXT|>He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n<|END_TEXT|>",
+   "reasoning": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}",
+   "content": "He said \"hi\" \\ and\n\tleft.\n\n{\"a\": 1}\n",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "a call without text",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "I need it.<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"place\": \"Oslo\"}}\n]<|END_ACTION|>",
+   "reasoning": "I need it.",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "a call after text",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "I need it.<|END_THINKING|><|START_TEXT|>Let me look.<|END_TEXT|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"place\": \"Oslo\"}}\n]<|END_ACTION|>",
+   "reasoning": "I need it.",
+   "content": "Let me look.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "a call without reasoning",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|><|END_THINKING|>",
+   "reply": "<|START_TEXT|>Let me look.<|END_TEXT|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"place\": \"Oslo\"}}\n]<|END_ACTION|>",
+   "reasoning": "",
+   "content": "Let me look.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "several calls",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "Three things.<|END_THINKING|><|START_TEXT|>One moment.<|END_TEXT|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"place\": \"Oslo\", \"days\": 3, \"exact\": true}},\n    {\"tool_call_id\": \"1\", \"tool_name\": \"list_trips\", \"parameters\": {}},\n    {\"tool_call_id\": \"2\", \"tool_name\": \"get_weather\", \"parameters\": {\"place\": \"Rome\", \"days\": -1, \"exact\": false}}\n]<|END_ACTION|>",
+   "reasoning": "Three things.",
+   "content": "One moment.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\", \"days\": 3, \"exact\": true}"
+    },
+    {
+     "name": "list_trips",
+     "arguments": "{}"
+    },
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Rome\", \"days\": -1, \"exact\": false}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "typed values",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "x<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"place\": \"Oslo\", \"days\": 3, \"exact\": true}}\n]<|END_ACTION|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\", \"days\": 3, \"exact\": true}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "empty containers",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "x<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"write_file\", \"parameters\": {\"path\": \"a\", \"options\": {}, \"lines\": []}}\n]<|END_ACTION|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a\", \"options\": {}, \"lines\": []}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "no arguments",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "x<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"list_trips\", \"parameters\": {}}\n]<|END_ACTION|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "list_trips",
+     "arguments": "{}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "an empty string",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "x<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"write_file\", \"parameters\": {\"path\": \"\", \"text\": \"\"}}\n]<|END_ACTION|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"\", \"text\": \"\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "strings that look typed",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "x<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"write_file\", \"parameters\": {\"path\": \"null\", \"text\": \"12\"}}\n]<|END_ACTION|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"null\", \"text\": \"12\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "quotes in a string",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "x<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"write_file\", \"parameters\": {\"path\": \"a.txt\", \"text\": \"He said \\\"hi\\\" \\\\ and\\n\\tleft.\\n\\n{\\\"a\\\": 1}\\n\"}}\n]<|END_ACTION|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a.txt\", \"text\": \"He said \\\"hi\\\" \\\\ and\\n\\tleft.\\n\\n{\\\"a\\\": 1}\\n\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "lookalikes in a string",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "x<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"write_file\", \"parameters\": {\"path\": \"a <b>\", \"text\": \"a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\\\"x\\\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\\\"x\\\" index=\\\"1\\\"\"}}\n]<|END_ACTION|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a <b>\", \"text\": \"a < b && c > d, <b>bold</b>, </, <|, <|op, <think, </thin, <tool_call>, <invoke name=\\\"x\\\">, </parameter>, <\uff5c, <|DSML|tool_calls>, ]<], call tool=\\\"x\\\" index=\\\"1\\\"\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "unicode in a string",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "x<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"write_file\", \"parameters\": {\"path\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\", \"text\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"}}\n]<|END_ACTION|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\", \"text\": \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "nested values",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "x<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"write_file\", \"parameters\": {\"path\": \"a\", \"options\": {\"mode\": 420, \"tags\": [\"a\", \"b \\\"c\\\"\", \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"]}, \"lines\": [3, 1, 2]}}\n]<|END_ACTION|>",
+   "reasoning": "x",
+   "content": "",
+   "calls": [
+    {
+     "name": "write_file",
+     "arguments": "{\"path\": \"a\", \"options\": {\"mode\": 420, \"tags\": [\"a\", \"b \\\"c\\\"\", \"\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\"]}, \"lines\": [3, 1, 2]}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "several calls without text",
+   "opened": "<|CHATBOT_TOKEN|><|START_THINKING|>",
+   "reply": "Two things.<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"place\": \"Oslo\"}},\n    {\"tool_call_id\": \"1\", \"tool_name\": \"list_trips\", \"parameters\": {}}\n]<|END_ACTION|>",
+   "reasoning": "Two things.",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    },
+    {
+     "name": "list_trips",
+     "arguments": "{}"
+    }
+   ],
+   "written": true
+  },
+  {
+   "name": "an answer without its markers",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKING|>Hi.",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "reasoning ended by the answer",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|START_TEXT|>Hi.<|END_TEXT|>",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "reasoning ended by a call",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"place\": \"Oslo\"}}\n]<|END_ACTION|>",
+   "reasoning": "Hm.",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "an answer ended by a call",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKING|><|START_TEXT|>Hi.<|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"place\": \"Oslo\"}}\n]<|END_ACTION|>",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  },
+  {
+   "name": "no calls",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKING|><|START_ACTION|>[]<|END_ACTION|>",
+   "reasoning": "Hm.",
+   "content": "",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "reasoning framed by newlines",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>\nHm.\n<|END_THINKING|><|START_TEXT|>Hi.<|END_TEXT|>",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the marker of the calls",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKING|><|START_ACTI",
+   "reasoning": "Hm.",
+   "content": "",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the marker of the answer",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKING|><|START_TE",
+   "reasoning": "Hm.",
+   "content": "",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the reasoning",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKI",
+   "reasoning": "Hm.",
+   "content": "",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the answer",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKING|><|START_TEXT|>Hi.<|END_TE",
+   "reasoning": "Hm.",
+   "content": "Hi.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off after the first call",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKING|><|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"place\": \"Oslo\"}},",
+   "reasoning": "Hm.",
+   "content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": "{\"place\": \"Oslo\"}"
+    }
+   ],
+   "written": false
+  }
+ ]
+}

@@ -403,6 +403,17 @@ pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat
         Some(ToolCallFormat::MiniMaxM2)
     } else if template.contains("<beginning_of_sentence>") && template.contains("<tool_calls>") {
         Some(ToolCallFormat::MiniMaxM1)
+    } else if template.contains("<|START_TEXT|>") {
+        Some(ToolCallFormat::Command4)
+    } else if [
+        "<|START_RESPONSE|>",
+        "<|START_ACTION|>",
+        "<|START_THINKING|>",
+    ]
+    .iter()
+    .any(|marker| template.contains(marker))
+    {
+        Some(ToolCallFormat::Command3)
     } else if template.contains("<ifm|tool_calls>") {
         Some(ToolCallFormat::K2Horizon)
     } else if template.contains("function_setting=functions") {
@@ -1817,6 +1828,14 @@ mod tests {
             (
                 "system function_setting=functions",
                 ToolCallFormat::MiniMaxText01,
+            ),
+            (
+                "<|START_THINKING|><|END_THINKING|><|START_ACTION|>[",
+                ToolCallFormat::Command3,
+            ),
+            (
+                "<|START_THINKING|><|START_ACTION|>[]<|START_TEXT|>",
+                ToolCallFormat::Command4,
             ),
             (
                 "<|message_model|>{{ fn.name }}<|content_invoke_tool_json|>",

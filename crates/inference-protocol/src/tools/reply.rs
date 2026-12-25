@@ -3,7 +3,7 @@
 use inference_mcp::CalledFunction;
 use llguidance::api::TopLevelGrammar;
 use serde::de::IgnoredAny;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::{
@@ -48,6 +48,8 @@ pub(crate) struct ReplyFormat {
     /// Whether newlines around the reasoning belong to its tags.
     pub framed_reasoning: bool,
     pub reasoning_tags: Option<(&'static str, &'static str)>,
+    /// What the model opens its answer with, where a response grammar takes over ahead of it: from the reasoning's end.
+    pub answer_open: Option<&'static str>,
     /// Ends the open section as the model does when it goes on to call a tool.
     pub leave: fn(Section) -> &'static str,
     /// Reads the calls that `text`, inside a calls section, starts with, and how much of it they took.
@@ -194,7 +196,10 @@ impl<'a> Cursor<'a> {
                 self.at += end;
                 Ok(rest[..end].trim_start())
             }
-            Some(Err(error)) if !error.is_eof() => Err(Unread::Malformed),
+            // serde_json calls a number without its digits malformed, not cut off
+            Some(Err(error)) if !error.is_eof() && !rest.ends_with(['-', '+', '.', 'e', 'E']) => {
+                Err(Unread::Malformed)
+            }
             _ => Err(Unread::Incomplete),
         }
     }
@@ -461,9 +466,15 @@ pub(crate) struct ReplyToolCallStrategy {
 /// Stands between a tool's namespace and its name where a model writes both.
 const NAMESPACE_SEPARATOR: &str = "::";
 
-/// The `namespace` that a client gave beside a tool's function or in it, as a name or an object with one.
 fn tool_namespace(tool: &Tool) -> Option<&str> {
-    let namespace = [&tool.extra, &tool.function.extra]
+    given_namespace([&tool.extra, &tool.function.extra])
+}
+
+/// The `namespace` that a client gave beside a tool's function or in it, as a name or an object with one.
+pub(crate) fn given_namespace<'a>(
+    extras: impl IntoIterator<Item = &'a Map<String, Value>>,
+) -> Option<&'a str> {
+    let namespace = extras
         .into_iter()
         .find_map(|fields| fields.get("namespace").filter(|value| !value.is_null()))?;
     namespace.get("name").unwrap_or(namespace).as_str()
@@ -593,7 +604,11 @@ impl ToolCallStrategy for ReplyToolCallStrategy {
     }
 
     fn is_answering(&self) -> bool {
-        self.reader.section == Section::Content
+        match self.reader.section {
+            Section::Content => true,
+            Section::Start => self.reader.format.answer_open.is_some(),
+            _ => false,
+        }
     }
 
     fn finalize(&mut self) {
