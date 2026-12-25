@@ -49,8 +49,10 @@ pub enum ReasoningEffort {
     Medium,
     /// High reasoning effort.
     High,
-    /// Maximum reasoning effort.
+    /// Extra high reasoning effort.
     XHigh,
+    /// Maximum reasoning effort.
+    Max,
 }
 
 impl ReasoningEffort {
@@ -62,6 +64,7 @@ impl ReasoningEffort {
             Self::Medium => "medium",
             Self::High => "high",
             Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 
@@ -80,7 +83,7 @@ impl utoipa::PartialSchema for ReasoningEffort {
             ObjectBuilder::new()
                 .schema_type(SchemaType::Type(Type::String))
                 .description(Some(
-                    "Reasoning effort. `none` aliases `off`; `max` aliases `xhigh`.",
+                    "Reasoning effort. `none` aliases `off`. A chat template gets the nearest effort it knows.",
                 ))
                 .enum_values(Some(
                     ["off", "none", "low", "medium", "high", "xhigh", "max"]
@@ -120,7 +123,8 @@ impl std::str::FromStr for ReasoningEffort {
             "low" => Ok(Self::Low),
             "medium" => Ok(Self::Medium),
             "high" => Ok(Self::High),
-            "xhigh" | "max" => Ok(Self::XHigh),
+            "xhigh" => Ok(Self::XHigh),
+            "max" => Ok(Self::Max),
             _ => Err(ReasoningEffortParseError {
                 value: value.to_string(),
             }),
@@ -306,7 +310,7 @@ mod tests {
             ("Medium", ReasoningEffort::Medium),
             ("high", ReasoningEffort::High),
             (" XHIGH\n", ReasoningEffort::XHigh),
-            ("max", ReasoningEffort::XHigh),
+            ("max", ReasoningEffort::Max),
         ];
 
         for (input, expected) in cases {
@@ -327,6 +331,7 @@ mod tests {
             serde_json::to_string(&ReasoningEffort::XHigh).unwrap(),
             r#""xhigh""#
         );
+        assert_eq!(ReasoningEffort::Max.to_string(), "max");
     }
 
     #[test]

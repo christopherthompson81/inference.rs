@@ -1350,7 +1350,7 @@ pub struct ChatCompletionRequest {
     #[schema(example = json!(Option::None::<bool>))]
     pub enable_thinking: Option<bool>,
     /// Reasoning effort level for models and templates that support it.
-    /// Valid values are "off", "low", "medium", "high", and "xhigh".
+    /// Valid values are "off", "low", "medium", "high", "xhigh", and "max".
     /// "none" is accepted as an alias for "off".
     #[schema(value_type = Option<ReasoningEffort>)]
     #[schema(example = json!(Option::None::<String>))]

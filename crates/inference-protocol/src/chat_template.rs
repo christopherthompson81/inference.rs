@@ -367,7 +367,15 @@ const IFM_REASONING_FIELDS: [&str; 5] = [
     "think_faster",
 ];
 const IFM_LEAST_EFFORT: &str = "low";
-const IFM_MOST_EFFORT: &str = "high";
+// what templates that name no effort call it
+const NO_EFFORT_NAMES: [&str; 3] = ["off", "none", "no_think"];
+const EFFORTS: [ReasoningEffort; 5] = [
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::XHigh,
+    ReasoningEffort::Max,
+];
 /// What a Muse Glimmer prompt ends with when the reply must open as the user's message, so it cannot think first.
 pub const ATEM_USER_REPLY: &str = " to=user<|message|>";
 const ATEM_GENERATION_PROMPT: &str = "<|start|>assistant";
@@ -854,6 +862,35 @@ impl TemplateInputs {
     }
 }
 
+/// The names to try `effort` under, best first: its own, then the nearest others, the higher of two as near. Only those
+/// `template` quotes count where it quotes several (one alone is a default); a template may still raise on some.
+fn effort_names(template: &str, effort: ReasoningEffort) -> Vec<&'static str> {
+    let quotes = |name: &str| {
+        ['\'', '"']
+            .iter()
+            .any(|quote| template.contains(&format!("{quote}{name}{quote}")))
+    };
+    if effort.is_off() {
+        let name = NO_EFFORT_NAMES.into_iter().find(|name| quotes(name));
+        return vec![name.unwrap_or(effort.as_str())];
+    }
+    // a template that takes any name says nothing of `max`, and more models are trained on `xhigh`
+    let effort = match effort {
+        ReasoningEffort::Max if !quotes(effort.as_str()) => ReasoningEffort::XHigh,
+        effort => effort,
+    };
+    let wanted = EFFORTS
+        .iter()
+        .position(|&other| other == effort)
+        .unwrap_or_default();
+    let mut efforts = EFFORTS.iter().enumerate().collect::<Vec<_>>();
+    if efforts.iter().filter(|(_, e)| quotes(e.as_str())).count() > 1 {
+        efforts.retain(|(_, e)| quotes(e.as_str()));
+    }
+    efforts.sort_by_key(|&(level, _)| (level.abs_diff(wanted), std::cmp::Reverse(level)));
+    efforts.into_iter().map(|(_, e)| e.as_str()).collect()
+}
+
 /// The prompt text alone, as [`render_chat_template`] gives it.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_chat_template_to(
@@ -1021,19 +1058,19 @@ pub fn render_chat_template(
     let atem_effort =
         is_atem_tool_template(&resolved_template) && resolved_template.contains(ATEM_EFFORT_MARKER);
     let ifm = crate::reasoning_parsers::tag_based::is_ifm_think_template(&resolved_template);
-    let reasoning_effort_value = if ifm && thinking_off {
-        Value::from(IFM_LEAST_EFFORT)
-    } else if ifm && reasoning_controls.reasoning_effort == Some(ReasoningEffort::XHigh) {
-        Value::from(IFM_MOST_EFFORT)
+    let efforts = if ifm && thinking_off {
+        vec![Value::from(IFM_LEAST_EFFORT)]
     } else if inkling && thinking_off {
-        Value::from(INKLING_NO_EFFORT)
+        vec![Value::from(INKLING_NO_EFFORT)]
     } else if atem_effort && thinking_off {
-        Value::from(ATEM_LEAST_EFFORT)
+        vec![Value::from(ATEM_LEAST_EFFORT)]
+    } else if let Some(effort) = reasoning_controls.reasoning_effort {
+        effort_names(&resolved_template, effort)
+            .into_iter()
+            .map(Value::from)
+            .collect()
     } else {
-        reasoning_controls
-            .reasoning_effort
-            .map(|effort| Value::from(effort.as_str()))
-            .unwrap_or(Value::UNDEFINED)
+        vec![Value::UNDEFINED]
     };
     // Seed-OSS reads thinking off as a zero budget; left undefined, its template thinks without one
     let thinking_budget = if thinking_off {
@@ -1074,25 +1111,39 @@ pub fn render_chat_template(
     } else {
         builtin_tools.into_iter().map(Value::from).collect()
     };
-    let inputs = TemplateInputs {
+    let shared = context! {
+        add_generation_prompt => add_generation_prompt,
+        bos_token => bos_tok,
+        eos_token => eos_tok,
+        unk_token => unk_tok,
+        builtin_tools => builtin_tools,
+        // undefined where nobody asked, so the template's own default holds
+        enable_thinking => reasoning_controls.enable_thinking.map_or(Value::UNDEFINED, Value::from),
+        thinking_budget => &thinking_budget,
+        token_break => TOKEN_BREAK.to_string(),
+    };
+    let mut inputs = TemplateInputs {
         messages,
         engine_texts,
         tools: tool_values,
-        shared: context! {
-            add_generation_prompt => add_generation_prompt,
-            bos_token => bos_tok,
-            eos_token => eos_tok,
-            unk_token => unk_tok,
-            builtin_tools => builtin_tools,
-            // undefined where nobody asked, so the template's own default holds
-            enable_thinking => reasoning_controls.enable_thinking.map_or(Value::UNDEFINED, Value::from),
-            reasoning_effort => &reasoning_effort_value,
-            reasoning_strength => &reasoning_effort_value,
-            thinking_budget => &thinking_budget,
-            token_break => TOKEN_BREAK.to_string(),
-        },
+        shared: Value::UNDEFINED,
     };
-    let mut rendered = tmpl.render(inputs.context(plain_messages, plain_tools))?;
+    let mut prompt = None;
+    for effort in efforts {
+        inputs.shared = context! {
+            reasoning_effort => &effort,
+            reasoning_strength => &effort,
+            ..shared.clone()
+        };
+        let render = tmpl.render(inputs.context(plain_messages.clone(), plain_tools.clone()));
+        if render.is_ok() {
+            prompt = Some(render);
+            break;
+        }
+        // where no effort renders, the error is the requested one's
+        prompt.get_or_insert(render);
+    }
+    let mut rendered = prompt.expect("at least one effort is tried")?;
     let ranges = match inputs.text_ranges(&template, &rendered, now) {
         Ok(ranges) => ranges,
         Err(error) => {
@@ -1588,7 +1639,7 @@ mod tests {
 
     #[test]
     fn k2_horizon_gets_an_effort_and_a_reasoning_field_it_takes() {
-        let source = "{% for m in messages %}{% if m.role == 'assistant' %}<ifm|think>{{ m.reasoning_content is string }}{% endif %}{% endfor %}{{ reasoning_effort | default('high') }}";
+        let source = "{% for m in messages %}{% if m.role == 'assistant' %}<ifm|think>{{ m.reasoning_content is string }}{% endif %}{% endfor %}{% set effort = reasoning_effort | default('high') %}{% if effort not in ['low', 'medium', 'high'] %}{{ raise_exception(effort) }}{% endif %}{{ effort }}";
         let template = ChatTemplateValue(Either::Left(source.to_string()));
         for (thinking, effort, expected) in [
             (None, None, "high"),
@@ -1615,6 +1666,70 @@ mod tests {
             .unwrap();
             assert_eq!(rendered, format!("<ifm|think>True{expected}"));
         }
+    }
+
+    #[test]
+    fn a_template_gets_the_nearest_effort_it_knows() {
+        use ReasoningEffort::{High, Low, Max, Medium, Off, XHigh};
+        let render = |source: &str, effort| {
+            apply_chat_template_to(
+                vec![user_text_message("hi")],
+                true,
+                None,
+                Some(effort),
+                &ChatTemplateValue(Either::Left(source.to_string())),
+                None,
+                None,
+                None,
+                vec![],
+            )
+        };
+        let checked = |names: &str| {
+            format!(
+                "{{% if reasoning_effort not in {names} %}}{{{{ raise_exception(reasoning_effort) }}}}{{% endif %}}\
+                 {{{{ reasoning_effort }}}}"
+            )
+        };
+        let qwen38 = checked("('xhigh', 'medium', 'low')");
+        let qwen4 = checked("('xhigh', 'high', 'low', 'off')");
+        let deepseek = checked(r#"["low", "high", "max"]"#);
+        let mistral4 = checked("['none', 'high']");
+        let hy3 = checked("['high', 'low', 'no_think']");
+        // names it does not list are read as the default, without an error
+        let silent = "{{ reasoning_effort if reasoning_effort in ['low', 'high'] else 'max' }}";
+        let mapped = "{{ {'low': 1, 'high': 75, 'xhigh': 76, 'max': 100}[reasoning_effort] }}";
+        // one name is a default, not a list
+        let open = "{{ reasoning_effort | default('medium') }}";
+        // quotes a name it refuses
+        let refused = "{# not 'low' #}{% if reasoning_effort != 'high' %}{{ raise_exception('e') }}{% endif %}high";
+        for (source, expected) in [
+            (
+                qwen38.as_str(),
+                ["low", "medium", "xhigh", "xhigh", "xhigh"],
+            ),
+            (&qwen4, ["low", "high", "high", "xhigh", "xhigh"]),
+            (&deepseek, ["low", "high", "high", "max", "max"]),
+            (&mistral4, ["high"; 5]),
+            (&hy3, ["low", "high", "high", "high", "high"]),
+            (silent, ["low", "high", "high", "max", "max"]),
+            (mapped, ["1", "75", "75", "76", "100"]),
+            (open, ["low", "medium", "high", "xhigh", "xhigh"]),
+            (refused, ["high"; 5]),
+        ] {
+            let rendered = [Low, Medium, High, XHigh, Max].map(|e| render(source, e).unwrap());
+            assert_eq!(rendered, expected, "{source}");
+        }
+        for (source, expected) in [
+            (qwen4.as_str(), "off"),
+            (&mistral4, "none"),
+            (&hy3, "no_think"),
+            (open, "off"),
+        ] {
+            assert_eq!(render(source, Off).unwrap(), expected, "{source}");
+        }
+        // where every effort is refused, the error is the requested one's
+        let error = render("{{ raise_exception('no ' ~ reasoning_effort) }}", High).unwrap_err();
+        assert!(format!("{error:#}").contains("no high"), "{error:#}");
     }
 
     #[test]

@@ -105,7 +105,7 @@ pub struct AnthropicMessagesRequest {
     /// inference.rs extension for toggling reasoning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
-    /// inference.rs extension for local reasoning effort. "none" aliases "off"; "max" aliases "xhigh".
+    /// inference.rs extension for local reasoning effort. "none" aliases "off".
     #[schema(value_type = Option<ReasoningEffort>)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,

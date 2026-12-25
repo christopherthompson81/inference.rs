@@ -9,9 +9,9 @@ Most models need nothing beyond `inference run -m <id>` (see [Run models](/guide
 
 ## Reasoning controls
 
-`reasoning_effort` accepts `off`, `low`, `medium`, `high`, and `xhigh`; `none` is an alias for `off`. If no effort is set, inference.rs leaves it unspecified and enables thinking. An explicit positive effort enables thinking, while `off` disables it. The legacy `enable_thinking` boolean remains supported, but contradictory explicit values return an error.
+`reasoning_effort` accepts `off`, `low`, `medium`, `high`, `xhigh`, and `max`; `none` is an alias for `off`. If no effort is set, inference.rs leaves it unspecified and enables thinking. An explicit positive effort enables thinking, while `off` disables it. The legacy `enable_thinking` boolean remains supported, but contradictory explicit values return an error.
 
-These controls are template inputs, not sampling parameters. inference.rs passes an explicit effort under both `reasoning_effort` and the template compatibility name `reasoning_strength`. Each model's template decides whether it distinguishes every positive tier.
+These controls are template inputs, not sampling parameters. inference.rs passes an explicit effort under both `reasoning_effort` and the template compatibility name `reasoning_strength`. A template that lists the efforts it knows, or raises on the others, gets the nearest one it knows (the higher of two as near), and `off` under its own name for it (`none`, `no_think`). Each model's template decides whether it distinguishes every positive tier.
 
 ## Thinking models (Qwen3, SmolLM3)
 
