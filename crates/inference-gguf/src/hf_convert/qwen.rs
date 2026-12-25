@@ -22,6 +22,13 @@ const DEFAULT_QWEN35_MROPE_SECTION: [usize; 4] = [11, 11, 10, 0];
 const F32_ROLES: [&str; 3] = ["ffn_gate_inp", "ffn_gate_inp_shexp", "ssm_conv1d"];
 
 const NO_DEFAULTS: &[(&str, DefaultValue)] = &[];
+const LINEAR_HYBRID_DEFAULTS: &[(&str, DefaultValue)] = &[
+    ("linear_conv_kernel_dim", DefaultValue::Count(4)),
+    ("linear_key_head_dim", DefaultValue::Count(128)),
+    ("linear_value_head_dim", DefaultValue::Count(128)),
+    ("linear_num_key_heads", DefaultValue::Count(16)),
+    ("linear_num_value_heads", DefaultValue::Count(32)),
+];
 
 const QWEN_EXPERTS: [(&str, &str); 3] = [
     ("down_proj", "ffn_down_exps"),
@@ -333,7 +340,12 @@ pub(super) fn convert(
 ) -> Result<Converted> {
     let config = flatten_text_config(&checkpoint.config);
     let class = hf_class(&config).unwrap_or_default().to_string();
-    let hp = Hparams::new(config, NO_DEFAULTS);
+    let defaults = if family.is_linear_hybrid() {
+        LINEAR_HYBRID_DEFAULTS
+    } else {
+        NO_DEFAULTS
+    };
+    let hp = Hparams::new(config, defaults);
     let arch = family.gguf_arch();
 
     let orig_blocks = hp
