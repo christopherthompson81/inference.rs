@@ -17,6 +17,8 @@ pub(crate) const MESSAGE_START: &str = "<|message|>";
 const MESSAGE_END: &str = "<|eom|>";
 const TURN_END: &str = "<|eot|>";
 const TEXT_END: &str = "<|end_of_text|>";
+/// What opens and closes a reasoning message.
+pub(crate) const REASONING_TAGS: (&str, &str) = (" to=self<|message|>", MESSAGE_END);
 pub(crate) const MESSAGE_ENDS: [&[u8]; 3] = [
     MESSAGE_END.as_bytes(),
     TURN_END.as_bytes(),

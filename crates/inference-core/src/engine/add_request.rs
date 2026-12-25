@@ -1535,10 +1535,11 @@ impl Engine {
         use crate::reasoning_parsers::{ReasoningMode, tag_based::INKLING_TEXT_TAG};
 
         let pipeline = get_mut_arcmutex!(self.pipeline);
-        if seq.defer_recognizer_to_answer() {
-            if let Some((open, close)) = seq.reply_reasoning_tags() {
-                set_reasoning_budget(seq, pipeline.tokenizer(), (open, close), thinking_budget);
-            }
+        let is_split = seq.defer_recognizer_to_answer();
+        if let Some(tags) = seq.reply_reasoning_tags() {
+            set_reasoning_budget(seq, pipeline.tokenizer(), tags, thinking_budget);
+        }
+        if is_split {
             return;
         }
         let Some(chat_template) = pipeline.get_chat_template() else {

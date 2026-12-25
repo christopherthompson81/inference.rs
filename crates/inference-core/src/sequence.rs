@@ -2086,7 +2086,7 @@ impl Sequence {
         }
     }
 
-    /// The reasoning markers of a reply that the tool call state splits itself.
+    /// The reasoning markers of a reply that the tool call state follows itself.
     pub fn reply_reasoning_tags(&self) -> Option<(&'static str, &'static str)> {
         self.tool_call_state.as_ref()?.reasoning_tags()
     }

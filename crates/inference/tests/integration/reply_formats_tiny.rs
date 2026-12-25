@@ -357,7 +357,6 @@ const SCRIPT_BIAS: f32 = 15.0;
 const THINK_BUDGET: usize = 6;
 // the budget's push grows by 0.5 a token, so it overcomes the script's soon after this many
 const MOST_REASONING: usize = 64;
-const RECITE_BIAS: f32 = 40.0;
 
 /// Makes a model want to write `text` after the last marker, its last byte over and over.
 fn script(text: &'static str) -> std::sync::Arc<dyn inference::CustomLogitsProcessor> {
@@ -588,7 +587,7 @@ async fn recite(model: &inference::Model, text: &str) -> anyhow::Result<()> {
     let prompt_len = std::sync::OnceLock::new();
     let processor = inference::in_place(move |logits, context| {
         let written = context.len() - prompt_len.get_or_init(|| context.len());
-        logits[tokens[written.min(tokens.len() - 1)] as usize] += RECITE_BIAS;
+        logits[tokens[written.min(tokens.len() - 1)] as usize] += SCRIPT_BIAS;
         Ok(())
     });
     model.register_logits_processor("script", processor)?;
@@ -675,6 +674,32 @@ async fn a_schema_holds_at_once_without_reasoning() -> anyhow::Result<()> {
     let options = json!({ "response_format": answer_schema() });
     let parts = recited(&model, "</mm:think>\"no", options).await?;
     anyhow::ensure!(parts == expected, "M3: {parts:?}");
+    Ok(())
+}
+
+// their reasoning is a message, which a marker ends that ends every other message too
+#[tokio::test]
+async fn a_thinking_budget_ends_a_reasoning_message() -> anyhow::Result<()> {
+    for reasoner in &REASONERS {
+        let Some((header, _)) = reasoner.reply.split_once("Hm.<|e") else {
+            continue;
+        };
+        let (_dir, model) = reasoner.load("").await?;
+        let endless = format!("{header}m");
+        let most = 2 * MOST_REASONING;
+        for (budget, lengths) in [
+            (json!(null), MOST_REASONING..most),
+            (json!(THINK_BUDGET), THINK_BUDGET..MOST_REASONING),
+        ] {
+            let options = json!({ "thinking_budget": budget });
+            let (reasoning, _) = recited(&model, &endless, options).await?;
+            anyhow::ensure!(
+                reasoning.starts_with("mm") && lengths.contains(&reasoning.len()),
+                "{}, {budget}: `{reasoning}`",
+                reasoner.name
+            );
+        }
+    }
     Ok(())
 }
 

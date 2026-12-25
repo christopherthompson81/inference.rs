@@ -2,7 +2,10 @@ use llguidance::api::TopLevelGrammar;
 
 use crate::{
     Tool,
-    reasoning_parsers::{HarmonyContext, HarmonyToolCall, harmony::HarmonyChannel},
+    reasoning_parsers::{
+        HarmonyContext, HarmonyToolCall,
+        harmony::{HarmonyChannel, REASONING_TAGS},
+    },
     tools::{ToolCallFormat, ToolCallResponse, ToolCallType, parsers},
 };
 use inference_mcp::CalledFunction;
@@ -216,6 +219,14 @@ impl ToolCallStrategy for AtemToolCallStrategy {
         true
     }
 
+    fn reasoning_tags(&self) -> Option<(&'static str, &'static str)> {
+        Some(parsers::atem::REASONING_TAGS)
+    }
+
+    fn is_reasoning(&self) -> bool {
+        self.message == Some(AtemMessage::Reasoning)
+    }
+
     fn is_answering(&self) -> bool {
         self.message == Some(AtemMessage::Answer)
     }
@@ -363,6 +374,14 @@ impl ToolCallStrategy for HarmonyToolCallStrategy {
 
     fn has_reasoning(&self) -> bool {
         true
+    }
+
+    fn reasoning_tags(&self) -> Option<(&'static str, &'static str)> {
+        Some(REASONING_TAGS)
+    }
+
+    fn is_reasoning(&self) -> bool {
+        self.context.open_channel() == Some(HarmonyChannel::Analysis)
     }
 
     fn is_answering(&self) -> bool {

@@ -20,6 +20,8 @@ const CHANNEL: &str = "<|channel|>";
 const CONSTRAIN: &str = "<|constrain|>";
 // `<|end|>` closes a message, `<|call|>` a tool call, `<|return|>` the turn.
 const MESSAGE_ENDS: &[&[u8]] = &[b"<|end|>", b"<|call|>", b"<|return|>"];
+/// What opens and closes a reasoning message.
+pub const REASONING_TAGS: (&str, &str) = ("<|channel|>analysis<|message|>", "<|end|>");
 const ASSISTANT_ROLE: &str = "assistant";
 const TOOL_ROLE: &str = "tool";
 const HARMONY_ROLES: &[&str] = &["system", "developer", "user", "assistant", "tool"];
