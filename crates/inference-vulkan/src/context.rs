@@ -194,6 +194,14 @@ impl Context {
         capture
     }
 
+    /// [`kit::Device::discard_capture`], with the quantizations it cached.
+    pub fn discard_capture(&self) {
+        self.device.discard_capture();
+        if let Ok(mut quantized) = self.quantized.lock() {
+            quantized.clear();
+        }
+    }
+
     fn clear_quantized(&self) {
         self.quantized
             .lock()

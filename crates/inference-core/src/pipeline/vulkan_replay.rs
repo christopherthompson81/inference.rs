@@ -285,11 +285,10 @@ impl VulkanDecodeReplay {
             .collect::<Result<Vec<_>>>()?;
         inputs.extend(extra.iter().cloned());
         install(&extra)?;
-        inference_tensor::vulkan::begin_capture(device)?;
+        let capturing = inference_tensor::vulkan::begin_capture(device)?;
         let serial = inference_tensor::vulkan::capture_serial();
-        let logits = forward(&input_ids, &meta);
-        let capture = inference_tensor::vulkan::end_capture(device);
-        let (logits, capture) = (logits?, capture?);
+        let logits = forward(&input_ids, &meta)?;
+        let capture = capturing.finish()?;
         metrics::counter!(CAPTURES_METRIC).increment(1);
         tracing::debug!(
             "Captured a Vulkan decode step: {} dispatches, inputs {:?}",

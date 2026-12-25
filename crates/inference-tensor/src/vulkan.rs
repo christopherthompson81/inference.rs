@@ -847,7 +847,7 @@ pub fn gdn_recurrence(op: &GdnRecurrence<'_>) -> Result<Option<(Tensor, Tensor)>
     }
 }
 
-/// What `device`'s stream (this thread's) recorded between [`begin_capture`] and [`end_capture`], which [`replay`]
+/// What `device`'s stream (this thread's) recorded between [`begin_capture`] and [`Capturing::finish`], which [`replay`]
 /// submits again: the same buffers read and written, so inputs are rewritten in place before each replay.
 #[cfg(feature = "vulkan")]
 pub struct Capture {
@@ -866,17 +866,46 @@ impl Capture {
 #[cfg(feature = "vulkan")]
 static CAPTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Starts keeping what this thread records on `device` rather than running it; reads back and uploads fail until
-/// [`end_capture`].
+/// This thread's open capture. Dropped before [`Self::finish`], as by an error or a panic, it ends and discards it.
 #[cfg(feature = "vulkan")]
-pub fn begin_capture(device: &crate::Device) -> Result<()> {
-    device
-        .as_vulkan_device()?
-        .context()
-        .begin_capture()
-        .map_err(crate::Error::wrap)?;
+#[must_use = "a capture ends when this drops"]
+pub struct Capturing {
+    context: std::sync::Arc<inference_vulkan::Context>,
+    finished: bool,
+}
+
+#[cfg(feature = "vulkan")]
+impl Capturing {
+    pub fn finish(mut self) -> Result<Capture> {
+        self.finished = true;
+        let capture = self.context.end_capture().map_err(crate::Error::wrap)?;
+        Ok(Capture {
+            capture,
+            context: self.context.clone(),
+        })
+    }
+}
+
+#[cfg(feature = "vulkan")]
+impl Drop for Capturing {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.context.discard_capture();
+        }
+    }
+}
+
+/// Starts keeping what this thread records on `device` rather than running it; reads back and uploads fail until
+/// [`Capturing::finish`].
+#[cfg(feature = "vulkan")]
+pub fn begin_capture(device: &crate::Device) -> Result<Capturing> {
+    let context = device.as_vulkan_device()?.context().clone();
+    context.begin_capture().map_err(crate::Error::wrap)?;
     CAPTURES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    Ok(())
+    Ok(Capturing {
+        context,
+        finished: false,
+    })
 }
 
 /// The latest capture begun, which names the one `device` records while [`is_capturing`] holds.
@@ -895,13 +924,6 @@ pub fn is_capturing(device: &crate::Device) -> bool {
     }
     let _ = device;
     false
-}
-
-#[cfg(feature = "vulkan")]
-pub fn end_capture(device: &crate::Device) -> Result<Capture> {
-    let context = device.as_vulkan_device()?.context().clone();
-    let capture = context.end_capture().map_err(crate::Error::wrap)?;
-    Ok(Capture { capture, context })
 }
 
 /// Writes each host (CPU) tensor's values into its Vulkan tensor (contiguous, same type and count), all from one staging
