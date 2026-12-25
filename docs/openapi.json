@@ -6785,6 +6785,10 @@
           },
           "output": {
             "type": "string"
+          },
+          "resident": {
+            "type": "boolean",
+            "description": "Load the model whole onto its device; unset, it loads on the host and its layers stream through the device."
           }
         }
       },
@@ -7161,6 +7165,49 @@
             }
           }
         ]
+      },
+      "HessiansConfig": {
+        "type": "object",
+        "description": "Each linear's input Hessian over a calibration text, `<key>.safetensors` each in exllamav3's `--hessians` layout.",
+        "required": [
+          "calibration_file",
+          "output"
+        ],
+        "properties": {
+          "calibration_file": {
+            "type": "string"
+          },
+          "chunk_size": {
+            "type": "integer",
+            "description": "Tokens the model reads at once, besides the BOS.",
+            "default": 1024,
+            "minimum": 0
+          },
+          "output": {
+            "type": "string",
+            "description": "The directory written."
+          },
+          "per_expert": {
+            "type": "boolean",
+            "description": "Each routed expert's own Hessian for its gate and up projections, in place of the shared expert's for all."
+          },
+          "resident": {
+            "type": "boolean",
+            "description": "Load the model whole onto its device; unset, it loads on the host and its layers stream through the device."
+          },
+          "twin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A GGUF quantization of the model run beside it: Hessians of its inputs, with their cross moment with the\ndrift from the model's (GPTAQ). Streamed loads of a GGUF only."
+          },
+          "twin_free_routes": {
+            "type": "boolean",
+            "description": "The twin's experts take the routes of its own router, not the model's."
+          }
+        },
+        "additionalProperties": false
       },
       "ImageChoice": {
         "type": "object",
@@ -8517,6 +8564,63 @@
           "schema": {}
         }
       },
+      "KldBaseJob": {
+        "type": "object",
+        "description": "A KL-divergence base to write: the text, the tokens a chunk, the most chunks and the file.",
+        "required": [
+          "text",
+          "n_ctx",
+          "chunks",
+          "output"
+        ],
+        "properties": {
+          "chunks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "n_ctx": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "output": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "KldScoreConfig": {
+        "type": "object",
+        "required": [
+          "bases"
+        ],
+        "properties": {
+          "bases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "llama-perplexity KL-divergence bases, all scored in one pass over the model."
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Overlay GGUFs (`quantize gguf --only`), each scored as the model with its tensors in place of the model's."
+          },
+          "scores_out": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The JSON file the scores go to: one entry for the model and each candidate, each with a score a base."
+          }
+        },
+        "additionalProperties": false
+      },
       "LanguageIdRequest": {
         "type": "object",
         "description": "Spoken language identification request; the audio travels beside it (a multipart `file` over HTTP). A clip past\na minute is read for its first minute.",
@@ -9602,6 +9706,48 @@
           }
         }
       },
+      "MeasureConfig": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "hessians"
+            ],
+            "properties": {
+              "hessians": {
+                "$ref": "#/components/schemas/HessiansConfig"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The model streamed a layer at a time through the load's device and scored against KL-divergence bases.",
+            "required": [
+              "score"
+            ],
+            "properties": {
+              "score": {
+                "$ref": "#/components/schemas/KldScoreConfig",
+                "description": "The model streamed a layer at a time through the load's device and scored against KL-divergence bases."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The model streamed as for `score`, its logits recorded as a new base.",
+            "required": [
+              "write_base"
+            ],
+            "properties": {
+              "write_base": {
+                "$ref": "#/components/schemas/KldBaseJob",
+                "description": "The model streamed as for `score`, its logits recorded as a new base."
+              }
+            }
+          }
+        ],
+        "description": "What a load measures over the model in place of serving it."
+      },
       "Message": {
         "type": "object",
         "description": "Represents a single message in a conversation\n\n### Examples\n\n```ignore\nuse either::Either;\nuse inference_api::openai::{Message, MessageContent};\n\n// User message\nlet user_msg = Message {\n    content: Some(MessageContent(Either::Left(\"What's 2+2?\".to_string()))),\n    role: \"user\".to_string(),\n    name: None,\n    tool_calls: None,\n    tool_call_id: None,\n    reasoning_content: None,\n};\n\n// System message\nlet system_msg = Message {\n    content: Some(MessageContent(Either::Left(\"You are a helpful assistant.\".to_string()))),\n    role: \"system\".to_string(),\n    name: None,\n    tool_calls: None,\n    tool_call_id: None,\n    reasoning_content: None,\n};\n```",
@@ -10079,13 +10225,6 @@
                     ],
                     "description": "UQFF path to load from. If provided, this takes precedence over applying ISQ. Specify multiple files using a semicolon delimiter (;)."
                   },
-                  "hessians_out": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "description": "Collect each layer's input Hessian from the calibration file into this directory, as exllamav3's\nconverter takes them (`--hessians`), instead of quantizing."
-                  },
                   "hf_cache_path": {
                     "type": [
                       "string",
@@ -10150,6 +10289,17 @@
                     "description": "Maximum prompt sequence length to expect for this model. This affects automatic device mapping but is not a hard limit.",
                     "default": 4096,
                     "minimum": 0
+                  },
+                  "measure": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/components/schemas/MeasureConfig",
+                        "description": "Measure the model instead of serving it: its linears' input Hessians, or its KL divergence from a base."
+                      }
+                    ]
                   },
                   "model_id": {
                     "type": "string",
@@ -10261,13 +10411,6 @@
                     ],
                     "description": "UQFF path to load from. If provided, this takes precedence over applying ISQ. Specify multiple files using a semicolon delimiter (;)"
                   },
-                  "hessians_out": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "description": "Collect each layer's input Hessian from the calibration file into this directory, as exllamav3's\nconverter takes them (`--hessians`), instead of quantizing."
-                  },
                   "hf_cache_path": {
                     "type": [
                       "string",
@@ -10307,6 +10450,17 @@
                     "description": "Maximum prompt sequence length to expect for this model. This affects automatic device mapping but is not a hard limit.",
                     "default": 4096,
                     "minimum": 0
+                  },
+                  "measure": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/components/schemas/MeasureConfig",
+                        "description": "Measure the model instead of serving it: its linears' input Hessians, or its KL divergence from a base."
+                      }
+                    ]
                   },
                   "model_id": {
                     "type": "string",
@@ -10568,13 +10722,6 @@
                     ],
                     "default": "auto"
                   },
-                  "hessians_out": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "description": "A directory to write each linear's input Hessian to, from the calibration file, in place of loading to serve."
-                  },
                   "hf_cache_path": {
                     "type": [
                       "string",
@@ -10657,6 +10804,17 @@
                     "description": "Maximum prompt sequence length to expect for this model. This affects automatic device mapping but is not a hard limit.",
                     "default": 4096,
                     "minimum": 0
+                  },
+                  "measure": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/components/schemas/MeasureConfig",
+                        "description": "Measure the model instead of serving it: its linears' input Hessians, or its KL divergence from a base."
+                      }
+                    ]
                   },
                   "mmproj_filename": {
                     "type": [

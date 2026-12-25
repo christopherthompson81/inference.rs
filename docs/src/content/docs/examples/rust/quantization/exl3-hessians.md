@@ -17,7 +17,7 @@ Run with: `cargo run --release --example exl3_hessians -p inference-examples -- 
 //! Run with: `cargo run --release --example exl3_hessians -p inference-examples -- <model> <calibration.txt> <dir>`
 
 use anyhow::{Context, Result};
-use inference::ModelBuilder;
+use inference::{HessiansConfig, MeasureConfig, ModelBuilder};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -27,8 +27,10 @@ async fn main() -> Result<()> {
     let calibration = args.next().context(usage)?;
     let out = args.next().context(usage)?;
     ModelBuilder::new(model)
-        .with_calibration_file(calibration.into())
-        .with_hessians_out(out.into())
+        .with_measurement(MeasureConfig::Hessians(HessiansConfig::new(
+            calibration.into(),
+            out.into(),
+        )))
         .with_logging()
         .build()
         .await?;

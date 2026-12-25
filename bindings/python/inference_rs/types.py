@@ -1423,6 +1423,7 @@ class Exl3WriteConfig:
     codebook: str | None = None
     head_bits: float | None = None
     output: str
+    resident: bool | None = None
 
 
 @dataclass(kw_only=True)
@@ -1540,6 +1541,19 @@ class GrammarLlguidance:
 class GrammarLark:
     type: Literal["lark"] = "lark"
     value: str
+
+
+@dataclass(kw_only=True)
+class HessiansConfig:
+    """Each linear's input Hessian over a calibration text, `<key>.safetensors` each in exllamav3's `--hessians` layout."""
+
+    calibration_file: str
+    chunk_size: int | None = 1024
+    output: str
+    per_expert: bool | None = None
+    resident: bool | None = None
+    twin: str | None = None
+    twin_free_routes: bool | None = None
 
 
 @dataclass(kw_only=True)
@@ -1813,6 +1827,23 @@ class JsonSchemaResponseFormat:
 
     name: str
     schema: Any
+
+
+@dataclass(kw_only=True)
+class KldBaseJob:
+    """A KL-divergence base to write: the text, the tokens a chunk, the most chunks and the file."""
+
+    chunks: int
+    n_ctx: int
+    output: str
+    text: str
+
+
+@dataclass(kw_only=True)
+class KldScoreConfig:
+    bases: list[str]
+    candidates: list[str] | None = None
+    scores_out: str | None = None
 
 
 @dataclass(kw_only=True)
@@ -2093,6 +2124,25 @@ class McpToolObject:
 
 
 @dataclass(kw_only=True)
+class MeasureConfig0:
+    hessians: HessiansConfig
+
+
+@dataclass(kw_only=True)
+class MeasureConfig1:
+    """The model streamed a layer at a time through the load's device and scored against KL-divergence bases."""
+
+    score: KldScoreConfig
+
+
+@dataclass(kw_only=True)
+class MeasureConfig2:
+    """The model streamed as for `score`, its logits recorded as a new base."""
+
+    write_base: KldBaseJob
+
+
+@dataclass(kw_only=True)
 class Message:
     """Represents a single message in a conversation"""
 
@@ -2194,7 +2244,6 @@ class ModelSelectedRun:
     dtype: ModelDType | None = ModelDType.AUTO
     exl3_out: Exl3WriteConfig | None = None
     from_uqff: str | None = None
-    hessians_out: str | None = None
     hf_cache_path: str | None = None
     imatrix: str | None = None
     matformer_config_path: str | None = None
@@ -2204,6 +2253,7 @@ class ModelSelectedRun:
     max_image_length: int | None = None
     max_num_images: int | None = None
     max_seq_len: int | None = 4096
+    measure: MeasureConfig | None = None
     model_id: str
     organization: IsqOrganization | None = None
     quant: str | None = None
@@ -2222,13 +2272,13 @@ class ModelSelectedPlain:
     dtype: ModelDType | None = ModelDType.AUTO
     exl3_out: Exl3WriteConfig | None = None
     from_uqff: str | None = None
-    hessians_out: str | None = None
     hf_cache_path: str | None = None
     imatrix: str | None = None
     matformer_config_path: str | None = None
     matformer_slice_name: str | None = None
     max_batch_size: int | None = 1
     max_seq_len: int | None = 4096
+    measure: MeasureConfig | None = None
     model_id: str
     organization: IsqOrganization | None = None
     quant: str | None = None
@@ -2273,7 +2323,6 @@ class ModelSelectedGGUF:
 
     calibration_file: str | None = None
     dtype: ModelDType | None = ModelDType.AUTO
-    hessians_out: str | None = None
     hf_cache_path: str | None = None
     imatrix: str | None = None
     lora_adapters: list[LoraAdapterSpec] | None = None
@@ -2285,6 +2334,7 @@ class ModelSelectedGGUF:
     max_image_length: int | None = None
     max_num_images: int | None = None
     max_seq_len: int | None = 4096
+    measure: MeasureConfig | None = None
     mmproj_filename: str | None = None
     mmproj_selection: MmprojSelection | None = None
     organization: IsqOrganization | None = None
@@ -3974,6 +4024,7 @@ JobEvent = Union[JobEventStatus, JobEventWaiting, JobEventStage, JobEventProgres
 JobRequest = Any
 LayoutCorrection = Union[LayoutCorrection0, LayoutCorrection1]
 McpServerSource = Union[McpServerSourceHttp, McpServerSourceProcess, McpServerSourceWebSocket]
+MeasureConfig = Union[MeasureConfig0, MeasureConfig1, MeasureConfig2]
 MessageContent = Union[str, list[dict[str, MessageInnerContent]]]
 ModelSelected = Union[ModelSelectedRun, ModelSelectedPlain, ModelSelectedLora, ModelSelectedGGUF, ModelSelectedGGML, ModelSelectedMultimodalPlain, ModelSelectedDiffusionPlain, ModelSelectedSpeech, ModelSelectedTranscription, ModelSelectedDiarization, ModelSelectedVoiceActivity, ModelSelectedLanguageId, ModelSelectedEmbedding]
 OpenAiCodeInterpreterContainer = Union[str, OpenAiCodeInterpreterAutoContainer]
