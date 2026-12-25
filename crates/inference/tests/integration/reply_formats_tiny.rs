@@ -704,6 +704,24 @@ async fn a_schema_holds_at_once_without_reasoning() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Granite 3.3's thinking prompt asks for the tags, whose bytes are tokens of their own here
+#[tokio::test]
+async fn granite_response_tags_leave_the_content() -> anyhow::Result<()> {
+    let reasoner = &REASONERS[2];
+    let block = "Write your thoughts between <think></think> and your response between <response></response>.";
+    let reply = "<think>Hm.</think><response>Yes.</response>";
+    for (asked, content) in [(block, "Yes."), ("", "<response>Yes.</response>")] {
+        let (_dir, model) = reasoner.load(asked).await?;
+        let options = json!({ "max_tokens": reply.len() });
+        let parts = recited(&model, reply, options).await?;
+        anyhow::ensure!(
+            parts == ("Hm.".to_string(), content.to_string()),
+            "{asked}: {parts:?}"
+        );
+    }
+    Ok(())
+}
+
 fn cohere_reasoners() -> impl Iterator<Item = &'static Reasoner> {
     let is_cohere = |reasoner: &&Reasoner| reasoner.name.starts_with("Command A");
     REASONERS.iter().filter(is_cohere)

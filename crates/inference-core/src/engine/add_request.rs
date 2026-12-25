@@ -114,7 +114,8 @@ fn template_reasoning(template: &ChatTemplate, prompt: &str) -> Option<TagReason
         if prompt.trim_end().ends_with(THINK_OPEN_TAG) {
             TagReasoningContext::new_in_think_block()
         } else {
-            TagReasoningContext::new_think_tags()
+            let texts = template.get_template_contents();
+            TagReasoningContext::new_think_tags().with_response_tags(&texts.concat(), prompt)
         }
     } else if template.uses_gemma_turns() {
         // Gemma-family thinking (MedGemma 1.5 etc): <unused94>thought\n...<unused95>; no-op if never emitted.
