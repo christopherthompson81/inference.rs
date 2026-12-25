@@ -107,3 +107,25 @@ model has the encoder.
 
 The C ABI needed nothing: `inference_embeddings` parses the same JSON. It has no attachments beside the request and no
 fetcher, so its media are data URLs.
+
+## Run 7 - 2026-12-24 22:49
+
+Question: did text embedding get slower?
+
+Command: a throwaway test over the published safetensors, default dtype, CUDA: the test binary of the commit before this
+work and of the finished request path, run by turns, 30 requests of 64 texts and 30 of one text a run.
+
+| Pair | 64 texts, before / after, median ms | One text, before / after, median ms |
+|---|---|---|
+| 1 | 109.5 / 109.5 | 6.64 / 6.48 |
+| 2 | 111.5 / 111.8 | 6.75 / 7.09 |
+| 3 | 112.4 / 112.1 | 7.33 / 7.16 |
+| 4 | 111.4 / 113.2 | 7.24 / 7.31 |
+| 5 | 111.9 / 118.0 | 7.07 / 6.85 |
+| 6 | 124.7 / 127.4 | 6.69 / 6.84 |
+
+The fastest request of a run is 108.4 to 111.5 ms before and 108.7 to 112.3 ms after.
+
+Implies: no change that shows above the spread between runs. The towers do take memory a text-only user does not need:
+the safetensors file is 1.49 GB and the GGUF of the text model alone 0.56 GB. Leaving the projector out of a GGUF load
+avoids it.
