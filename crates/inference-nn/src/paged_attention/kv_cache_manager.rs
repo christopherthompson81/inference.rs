@@ -40,8 +40,8 @@ struct SlidingSide {
     pool: BlockPool,
     keep_blocks: usize,
     req_to_blocks: HashMap<usize, Vec<usize>>,
-    // requests holding a window's worth of the pool: each holds at most `keep_blocks`, so admitting only as many as
-    // the pool fits keeps a window's growth from failing mid-step
+    // requests holding a window's worth of the pool: each is due `keep_blocks`, so admitting only as many as the pool
+    // fits keeps a window's growth from failing mid-step; what one borrows past that counts until its next step
     admitted: HashSet<usize>,
     // the group's layers' window in tokens: a prefix hit holds only while the pool still caches the window before it
     window: usize,
@@ -52,22 +52,27 @@ struct SlidingSide {
 impl SlidingSide {
     // whether `request_id` holds, or can take, a window's worth of the pool (the null block is the pool's too)
     fn can_admit(&self, request_id: usize) -> bool {
-        self.admitted.contains(&request_id)
-            || (self.admitted.len() + 1) * self.keep_blocks < self.pool.num_gpu_blocks()
+        self.admitted.contains(&request_id) || self.spare_blocks(request_id) > self.keep_blocks
     }
 
-    // the new blocks `request_id` takes to grow to `num_blocks`: those inside its window (the ones before it are null)
-    fn new_blocks(&self, request_id: usize, num_blocks: usize) -> usize {
-        let held = self.req_to_blocks.get(&request_id).map_or(0, Vec::len);
-        num_blocks.saturating_sub(held.max(num_blocks.saturating_sub(self.keep_blocks)))
-    }
-
-    // `request_id` (admitted) grown to `num_blocks` blocks: its blocks before the window go back to the pool first,
-    // then the window's new ones are taken, so a sequence never holds more than its window's
-    fn grow(&mut self, request_id: usize, num_blocks: usize) {
+    // the pool's blocks that neither the admitted requests are due nor one other than `request_id` borrows; one of them
+    // is the null block
+    fn spare_blocks(&self, request_id: usize) -> usize {
         let null = self.pool.null_block_id();
-        let first_kept = num_blocks.saturating_sub(self.keep_blocks);
-        let new = self.new_blocks(request_id, num_blocks);
+        let borrowed = self.req_to_blocks.iter().map(|(&id, blocks)| {
+            let held = blocks.iter().filter(|&&block| block != null).count();
+            held.saturating_sub(self.keep_blocks) * usize::from(id != request_id)
+        });
+        let due = self.admitted.len() * self.keep_blocks + borrowed.sum::<usize>();
+        self.pool.num_gpu_blocks().saturating_sub(due)
+    }
+
+    // `request_id` (admitted) grown to `num_blocks` blocks, those from `first_kept` on its own: the ones before it go
+    // back to the pool first, then the new ones are taken
+    fn grow(&mut self, request_id: usize, num_blocks: usize, first_kept: usize) {
+        let null = self.pool.null_block_id();
+        let held = self.req_to_blocks.get(&request_id).map_or(0, Vec::len);
+        let new = num_blocks.saturating_sub(held.max(first_kept));
         let blocks = self.req_to_blocks.entry(request_id).or_default();
         let mut released = Vec::new();
         for block in blocks.iter_mut().take(first_kept) {
@@ -289,6 +294,13 @@ impl KVCacheManager {
     /// before the window go back to the sliding pool, the window's new ones are taken and mapped. The metadata calls it
     /// for each step's or prompt chunk's end, so a prompt allocated whole keeps the blocks its later chunks read.
     pub fn advance_sliding(&mut self, request_id: usize, num_tokens: usize) {
+        self.advance_sliding_over(request_id, 0, num_tokens);
+    }
+
+    /// As [`Self::advance_sliding`] for a prompt chunk of the tokens from `start` on. An image or a clip goes in whole,
+    /// however short the chunks are, and its first rows read the window before `start`: the blocks that takes past a
+    /// window's worth are borrowed from what the pool has to spare, until the next step.
+    pub fn advance_sliding_over(&mut self, request_id: usize, start: usize, num_tokens: usize) {
         let Some(allocated) = self
             .req_to_blocks
             .get(&request_id)
@@ -299,13 +311,29 @@ impl KVCacheManager {
         let Some(side) = &mut self.sliding else {
             return;
         };
-        let num_blocks = num_tokens.div_ceil(self.block_size).min(allocated);
         let held = side.req_to_blocks.get(&request_id).map_or(0, Vec::len);
-        if num_blocks <= held {
+        let num_blocks = num_tokens.div_ceil(self.block_size).min(allocated);
+        let num_blocks = num_blocks.max(held);
+        if num_blocks == 0 {
             return;
         }
         debug_assert!(side.admitted.contains(&request_id));
-        side.grow(request_id, num_blocks);
+        let window_start = num_blocks.saturating_sub(side.keep_blocks);
+        // a prompt read from its start attends over its own rows, not over the pool's
+        let read = match start {
+            0 => window_start,
+            _ => (start.saturating_sub(side.window) / self.block_size).min(window_start),
+        };
+        let borrowed = window_start - read;
+        let spare = side.spare_blocks(request_id).saturating_sub(1);
+        if borrowed > spare {
+            tracing::warn!(
+                "The sliding-window layers miss {} tokens of the window of an image or a clip in this prompt: their pool is \
+                 full. More sequences (`--max-seqs`) or a longer prompt chunk (`--max-prefill-chunk-tokens`) enlarge it.",
+                (borrowed - spare) * self.block_size
+            );
+        }
+        side.grow(request_id, num_blocks, window_start - borrowed.min(spare));
     }
 
     /// Whether the model's sliding group keeps its blocks in a pool of its own.
@@ -995,6 +1023,38 @@ mod tests {
         mgr.free(1);
         mgr.free(2);
         assert_eq!(mgr.sliding_usage().unwrap().0, free_at_start);
+    }
+
+    // a chunk longer than the pool is sized for (an image goes in whole) keeps the window its first row reads, on blocks
+    // that admission counts until the next step gives them back
+    #[test]
+    fn a_long_sliding_chunk_borrows_what_its_first_row_reads() {
+        const BLOCK: usize = 16;
+        const KEEP: usize = 4;
+        const WINDOW: usize = 2 * BLOCK;
+        let mut mgr =
+            KVCacheManager::new(100, BLOCK, false, vec![0]).with_sliding(14, KEEP, WINDOW);
+        let null = mgr.sliding_null_block().unwrap();
+        mgr.allocate_slots(1, 12 * BLOCK, &[]).unwrap();
+        mgr.advance_sliding(1, 4 * BLOCK);
+        mgr.advance_sliding_over(1, 4 * BLOCK, 12 * BLOCK);
+        let table = mgr.sliding_table(1).unwrap();
+        assert!(table[..2].iter().all(|&block| block == null), "{table:?}");
+        assert!(table[2..].iter().all(|&block| block != null), "{table:?}");
+        // of 13 usable blocks 10 are held
+        assert!(mgr.allocate_slots(2, BLOCK, &[]).is_none());
+        mgr.advance_sliding(1, 12 * BLOCK);
+        assert!(mgr.allocate_slots(2, 12 * BLOCK, &[]).is_some());
+
+        // with two windows due, 5 blocks are to spare for the 6 more this chunk reads
+        mgr.advance_sliding(2, 4 * BLOCK);
+        mgr.advance_sliding_over(2, 4 * BLOCK, 12 * BLOCK);
+        let table = mgr.sliding_table(2).unwrap();
+        let held = table.iter().filter(|&&block| block != null).count();
+        assert_eq!(held, KEEP + 5, "{table:?}");
+        mgr.free(1);
+        mgr.free(2);
+        assert_eq!(mgr.sliding_usage().unwrap().0, 13);
     }
 
     // a finished request's prefix is reused only as far as the sliding pool still caches the window before the hit's

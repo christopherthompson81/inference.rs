@@ -277,3 +277,30 @@ Then `dots3_note_published::vision_tower`: the published tower (13.7 GB) in f32 
 tokens. Off by 4.4e-6 of the largest value, in 55 s.
 
 Implication: the vision tower is done. A prompt takes no videos: they are refused.
+
+## Run 18 - 2026-12-24 19:39
+
+Command: `small_vlm_tiny::dots3_note` with a clip of 85 seconds (1063 tokens) among the chats.
+
+Question: does a long clip answer as in Transformers?
+
+Finding: eager and in a fresh prompt on the CPU yes; paged, behind a cached prefix of 32 tokens, off by 0.16 to 0.70 and by
+another amount each run; on CUDA always, whatever the prompt chunk below the clip's length. `INFERENCE_RS_SLIDING_POOL=0`
+mends it. The pool of the sliding-window layers keeps a sequence's window and one prompt chunk (512 tokens unless set), but
+an image or a clip goes in whole: past a first chunk or a cached prefix, its first rows read and write blocks the pool had
+already given up. No model with such layers was safe from it, with an image or a clip longer than a chunk.
+
+Implication: `advance_sliding_over` borrows the blocks such a chunk reads from what the pool has to spare and gives them back
+at the next step.
+
+That alone was not enough. In prompt chunks of 32 tokens the clip was still off by 0.39 on CUDA, by the same amount each run,
+0.35 at 64, 0.25 at 128 and 0.018 from 512 on; with the pool off 0.018 at every length. It looked like rounding (this tiny
+model has close calls among its experts) and was not: the pool was sized by the chunk, 13 blocks or 416 tokens for all four
+sequences, so one clip did not fit in all of it. CPU runs of a CUDA build do not page, so they did not show it. The pool now
+keeps the size of the default chunk when chunks are shorter.
+
+What stays: a pool with too little to spare still loses the start of the window, with a warning in the log and a wrong
+answer. With dots3-note's window of 513 tokens and the default four sequences it holds about 4200 tokens, which a clip of
+five to six minutes behind an earlier turn exceeds; `--max-seqs` or `--max-prefill-chunk-tokens` enlarge it, and
+`INFERENCE_RS_SLIDING_POOL=0` turns it off. A whole mend is for attention to take the chunk's own rows from the chunk and
+not from the pool, in the paged kernels of every backend.

@@ -301,7 +301,11 @@ pub mod text_models_inputs_processor {
                     continue;
                 }
                 let table: Vec<usize> = block_ids.unwrap().to_vec();
-                kv_mgr.advance_sliding(*seq_id, full_prompt_len + chunk_offset_toks);
+                kv_mgr.advance_sliding_over(
+                    *seq_id,
+                    cached + chunk_offset_toks,
+                    full_prompt_len + chunk_offset_toks,
+                );
                 // the windowed layers' blocks, a block outside the window the pool's null block
                 let sliding_table = kv_mgr
                     .sliding_table(*seq_id)

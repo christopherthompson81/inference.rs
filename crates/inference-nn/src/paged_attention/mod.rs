@@ -681,9 +681,12 @@ pub fn calculate_cache_config(
     });
     let sliding_pool = sliding_group.as_ref().map(|group| {
         let demand = memory_reservations.sliding;
+        // shorter chunks leave the pool its size: an image or a clip goes in whole and borrows what they do not need
+        let prompt_chunk = (demand.prompt_chunk_tokens)
+            .map_or(DEFAULT_PROMPT_CHUNK_TOKENS, |tokens| tokens.max(DEFAULT_PROMPT_CHUNK_TOKENS));
         let per_sequence = sliding_blocks_per_sequence(
             group.window,
-            demand.prompt_chunk_tokens.unwrap_or(DEFAULT_PROMPT_CHUNK_TOKENS),
+            prompt_chunk,
             demand.verify_rows,
             block_size,
         );
