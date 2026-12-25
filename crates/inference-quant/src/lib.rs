@@ -3796,6 +3796,46 @@ mod tests {
         }
     }
 
+    // the weight's own kernels are still queued on this thread's stream when a worker is given it
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_weight_still_landing_on_the_gpu_quantizes_as_from_the_host() -> Result<()> {
+        const BUSY: usize = 4096;
+        const ROUNDS: usize = 20;
+        let Ok(cuda) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let params = immediate_params(Some(IsqType::Q8_0), Vec::new());
+        let blocks = |w: Tensor| -> Result<Vec<u8>> {
+            let layer = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(w, None)))?;
+            let ty = Some(IsqType::Q8_0);
+            let pending = crate::utils::isq::spawn_pending_isq(
+                Arc::new(layer),
+                ty,
+                cuda.clone(),
+                &params,
+                String::new(),
+            );
+            let layer = pending.resolve()?;
+            let quantized = layer.get_qtensor().expect("a GGUF layer");
+            Ok(quantized.data()?.into_owned())
+        };
+        let host = Tensor::randn(0f32, 1f32, (2, 64, 64), &Device::Cpu)?;
+        let expected = blocks(host.clone())?;
+        let values = host.to_device(&cuda)?;
+        let landing = |rounds: usize| -> Result<Tensor> {
+            let mut ones = Tensor::ones((BUSY, BUSY), DType::F32, &cuda)?;
+            for _ in 0..rounds {
+                ones = (ones.matmul(&ones)? / BUSY as f64)?;
+            }
+            values.broadcast_mul(&ones.narrow(0, 0, 1)?.narrow(1, 0, 1)?)
+        };
+        // a kernel's first use waits for the queue
+        landing(1)?;
+        assert!(blocks(landing(ROUNDS)?)? == expected);
+        Ok(())
+    }
+
     #[test]
     fn sensitive_tensor_policy_promotes_expected_types() {
         for ty in [IsqType::AFQ2, IsqType::AFQ3, IsqType::AFQ4] {
