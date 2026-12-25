@@ -322,3 +322,19 @@ another token when two minutes are heard at once.
 Dead end: random weights put some seeds next to a tie between two experts, where a relative error of 1e-4 in a layer moves
 the logits by 0.3. The script now refuses such seeds: it nudges every layer and wants the answer to stay. A stricter nudge
 (3e-4) found no seed in 4000.
+
+## Run 20 - 2026-12-24 20:45
+
+Commands: `scripts/published_tiny_reference.py ... --only dots3`, `published_tiny::{mtp_heads,uqff_reloads}` and
+`small_vlm_tiny::dots3_note_drafts_change_no_answer` on CUDA.
+
+Question: does the draft layer draft as trained, and leave the answers alone?
+
+Finding: yes. The layer is a sliding one with a dense MLP, token embeddings of its own and the stack's head. Neither
+Transformers nor llama.cpp runs it (both skip its tensors), so the reference is a loop over Transformers' own decoder layer,
+wired as vLLM wires it, that trains the layer on one answer. From safetensors and from GGUF 16 of 16 drafts are taken; with
+the stack's embeddings in place of its own 4 of 38. With two drafts a step the six chats with images and clips answer as
+without, alone and at once, and a UQFF reload drafts the same.
+
+Not covered: vLLM zeroes the embedding of the first position. With and without that, all 16 drafts are taken, so no test
+holds it.

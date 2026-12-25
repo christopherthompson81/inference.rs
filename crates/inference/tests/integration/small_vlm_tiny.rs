@@ -69,6 +69,7 @@ const VISIBLE: f32 = 5.0 * CUDA_TOL;
 // one of an image's 256 levels is 40 times this
 const PIXEL_TOL: f32 = 2e-4;
 // a reload computes as the load that wrote it, so only rounding parts them
+const DRAFTS: usize = 2;
 const UQFF_TOL: f32 = 1e-3;
 // a block of the paged cache, so that images straddle the chunks
 const SHORT_CHUNK: usize = 32;
@@ -700,6 +701,54 @@ async fn dots3_note_answers_as_transformers() -> anyhow::Result<()> {
 #[tokio::test]
 async fn dots3_note_reads_prompts_in_chunks() -> anyhow::Result<()> {
     chunked_chats_as_published(&Path::new(FIXTURES).join("dots3_note")).await
+}
+
+/// Drafts of the untrained draft layer are mostly refused, over images and clips too, and leave the answers alone.
+#[tokio::test]
+async fn dots3_note_drafts_change_no_answer() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let fixture = Path::new(FIXTURES).join("dots3_note");
+    let golden = golden(&fixture)?;
+    for gguf in [false, true] {
+        let checkpoint = copied(&fixture, gguf)?;
+        let id = checkpoint.path().to_string_lossy();
+        macro_rules! drafting {
+            ($builder:expr) => {
+                $builder
+                    .with_dtype(ModelDType::F32)
+                    .with_device("cuda:0")
+                    .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+                    .with_builtin_mtp(Some(DRAFTS))
+                    .build()
+                    .await?
+            };
+        }
+        let model = match gguf {
+            true => {
+                drafting!(GgufModelBuilder::new(id, vec![GGUF]).with_mmproj_files(vec![MMPROJ]))
+            }
+            false => drafting!(MultimodalModelBuilder::new(id)),
+        };
+        for (i, chat) in golden.chats.iter().enumerate() {
+            let (worst, _) = difference(&model, &golden, chat).await?;
+            eprintln!("gguf={gguf} chat {i} with drafts: {worst}");
+            anyhow::ensure!(worst < CUDA_TOL, "gguf={gguf} chat {i}: {worst}");
+        }
+        let together = golden
+            .chats
+            .iter()
+            .map(|chat| difference(&model, &golden, chat));
+        for (worst, _) in futures::future::try_join_all(together).await? {
+            anyhow::ensure!(worst < CUDA_TOL, "gguf={gguf} together: {worst}");
+        }
+        let made: usize = (model.speculative_stats()?.data.iter())
+            .map(|stats| stats.draft_tokens_proposed)
+            .sum();
+        anyhow::ensure!(made > 0, "gguf={gguf}: no drafts were made");
+    }
+    Ok(())
 }
 
 #[tokio::test]

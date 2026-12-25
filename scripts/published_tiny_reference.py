@@ -16,6 +16,7 @@ usage: published_tiny_reference.py <llama.cpp checkout> <its build dir> --remote
 """
 
 import argparse
+import copy
 import itertools
 import json
 import re
@@ -955,7 +956,8 @@ def dots3_model(checkpoint):
     sizes = {"pad_token_id": None, "shared_experts_intermediate_size": DOTS3["moe_intermediate_size"]}
     model, info = Dots3NoteForCausalLM.from_pretrained(
         checkpoint, dtype=torch.float32, attn_implementation="eager", use_kernels=False, output_loading_info=True, **sizes)
-    assert not any(info.values()), info
+    outside = tuple(f"model.{part}." for part in [f"layers.{DOTS3['num_hidden_layers']}", "mtp"])
+    assert all(name.startswith(outside) for name in info.pop("unexpected_keys")) and not any(info.values()), info
     return model.eval()
 
 
@@ -2254,7 +2256,7 @@ CASES = {
     "cohere2": (COHERE2, cohere_weights, transformers_model, "command-r"),
     "cohere2_moe": (COHERE2_MOE, cohere_weights, transformers_model, "cohere2moe"),
     "dots1": (DOTS1, dots1_weights, transformers_model, "qwen2"),
-    "dots3": (DOTS3, dots3_weights, dots3_model, "qwen2"),
+    "dots3": (DOTS3, lambda c: dots3_weights(c) | dots3_mtp_weights(c), dots3_model, "qwen2"),
     "afmoe": (AFMOE, afmoe_weights, transformers_model, "afmoe"),
     "kolibri": (KOLIBRI, kolibri_weights, kolibri_model, "llama-bpe"),
     "laguna": (LAGUNA, laguna_weights, transformers_model, "laguna"),
@@ -2296,7 +2298,8 @@ CASES = {
 # and rotates the first `rope_head_dim` of K2 Horizon's heads by a rotation of that width, where its own code turns the
 # fastest pairs of a rotation of the whole head
 LLAMA_CPP_DIFFERS = {"plamo3", "dots3", "smallthinker", "k2_horizon_moe"}
-LLAMA_CPP_DROPS_MTP = {"hy4"}
+# its converter leaves Hy4's heads out, and it loads dots3-note's but does not run them
+LLAMA_CPP_DROPS_MTP = {"hy4", "dots3"}
 RAW_CONFIG = {"dots3", "step3p5", "mimo_v2_flash"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
@@ -2354,6 +2357,21 @@ def step3p5_mtp_blocks(checkpoint, model):
 
     run = lambda layer, xs, positions, mask: layer(xs, attention_mask=mask, position_ids=positions)
     return [block(first + i) for i in range(len(config.layer_types) - first)], run
+
+
+def dots3_mtp_blocks(checkpoint, model):
+    """The MTP layer as a sliding one of the stack, with a dense MLP."""
+    config, kind = copy.deepcopy(model.model.config), type(model.model.layers[0])
+    config.mlp_layer_types = ["dense"] * len(config.mlp_layer_types)
+    block = kind(config, config.layer_types.index("sliding_attention")).float().eval()
+    weights, prefix = load_file(checkpoint / "model.safetensors"), f"model.layers.{config.num_hidden_layers}"
+    block.load_state_dict({name: weights[f"{prefix}.{name}"] for name in block.state_dict()})
+
+    def run(layer, xs, positions, mask):
+        rope = model.model.rotary_emb(xs, positions, "sliding_attention")
+        return layer(xs, attention_mask=mask, position_ids=positions, position_embeddings=rope)
+
+    return [block], run
 
 
 def hy4_mtp_blocks(checkpoint, model):
@@ -2415,6 +2433,8 @@ MTP = {
     "mimo_v2": (mimo_v2_mtp_blocks, MIMO_V2_MTP),
     "mimo_v2_fp8": (lambda checkpoint, model: mimo_v2_mtp_blocks(plain_beside(checkpoint), model), MIMO_V2_MTP),
     "hy4": (hy4_mtp_blocks, published_tiny_mtp.Heads("final_layernorm", None, False, None, True, 2, HY4_MTP)),
+    "dots3": (dots3_mtp_blocks, published_tiny_mtp.Heads(
+        "shared_head.norm", None, False, DOTS3["sliding_window_size"], True, 2, embeddings="model.mtp.embed_tokens")),
     "hy3": (hy3_mtp_blocks, published_tiny_mtp.Heads("final_layernorm", None, False, None, True, 2)),
     "step3p5": (step3p5_mtp_blocks, published_tiny_mtp.Heads(
         "transformer.shared_head.norm", "transformer.shared_head.output", True, STEP3P5["sliding_window"], False, 3)),

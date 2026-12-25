@@ -20,6 +20,7 @@ pub(super) const DSA_INDEXER: [&str; 3] = [
     r"layers\.(\d+)\.self_attn\.indexer\.wk\.(weight|bias)$",
     r"layers\.(\d+)\.self_attn\.indexer\.weights_proj\.(weight|bias)$",
 ];
+pub(super) const EH_PROJ: &str = r"layers\.(\d+)\.eh_proj\.(weight|bias)$";
 pub(super) const Q_PROJ: &str = r"layers\.(\d+)\.self_attn\.q_proj\.(weight|bias)$";
 const PROMOTED: [&str; 2] = [
     r"^model\.embed_tokens\.weight$",
@@ -62,6 +63,8 @@ pub(super) struct MoeSizing {
 pub(super) struct WindowedSizing {
     pub layers: Vec<bool>,
     pub window: usize,
+    /// The draft layer has a dense MLP and token embeddings of its own.
+    pub standalone_draft: bool,
     pub num_attention_heads: usize,
     pub attention: AttentionSizing,
 }
@@ -89,10 +92,18 @@ pub(super) struct FamilyLoaderSpec {
 }
 
 impl FamilyLoaderSpec {
+    fn standalone_draft(&self) -> bool {
+        self.windowed
+            .as_ref()
+            .is_some_and(|windowed| windowed.standalone_draft)
+    }
+
     // The same rule as the model's is_moe_layer; config parsing rejects a zero frequency.
     fn moe_layer(&self, layer_idx: usize) -> Option<&MoeSizing> {
+        let dense_draft = layer_idx >= self.num_hidden_layers && self.standalone_draft();
         self.moe.as_ref().filter(|moe| {
-            layer_idx >= moe.first_k_dense_replace
+            !dense_draft
+                && layer_idx >= moe.first_k_dense_replace
                 && moe
                     .moe_layer_freq
                     .is_none_or(|freq| layer_idx.is_multiple_of(freq))
@@ -162,9 +173,10 @@ impl FamilyLoaderSpec {
             dtype,
             weight_pack_factor,
         )?;
-        if self.mtp_layers == 0 {
-            return Ok(ends);
-        }
+        Ok(ends + self.draft_bytes(dtype, weight_pack_factor))
+    }
+
+    fn draft_bytes(&self, dtype: DType, weight_pack_factor: inference_quant::PackFactor) -> usize {
         let h = self.hidden_size;
         let mtp_idx = self.num_hidden_layers;
         let mtp_elems =
@@ -172,8 +184,9 @@ impl FamilyLoaderSpec {
                 + self.layer_extras / weight_pack_factor
                 + self.mlp_elems(mtp_idx, weight_pack_factor)
                 + 2 * h * h / weight_pack_factor
-                + 5 * h;
-        Ok(ends + self.mtp_layers * mtp_elems * dtype.size_in_bytes())
+                + 5 * h
+                + self.vocab_size * h * usize::from(self.standalone_draft());
+        self.mtp_layers * mtp_elems * dtype.size_in_bytes()
     }
 
     // the DSA schedule goes past the stack only for a draft layer with an indexer of its own
@@ -373,7 +386,8 @@ impl FamilyLoaderSpec {
                 ..base
             },
             windowed: Some(own),
-            windowed_tail: false,
+            windowed_tail: self.mtp_layers > 0
+                && windowed.layers.get(self.num_hidden_layers) == Some(&true),
             layer_windows: layers.map(|&slides| window.filter(|_| slides)).collect(),
             prefix_features: None,
         }
@@ -430,6 +444,21 @@ impl TextLayerShape for FamilyLoaderSpec {
             + self.attention_elems(layer, weight_pack_factor)
             + self.mlp_elems(layer, weight_pack_factor)
             + self.layer_extras / weight_pack_factor
+    }
+
+    fn beside_bytes(&self, dtype: DType, weight_pack_factor: inference_quant::PackFactor) -> usize {
+        self.draft_bytes(dtype, weight_pack_factor)
+    }
+
+    fn projections(&self) -> Vec<String> {
+        let mut projections = vec![
+            format!(r"self_attn\.({})", self.attention_projections()),
+            format!(r"mlp\.({})", self.mlp_projections()),
+        ];
+        if self.mtp_layers > 0 {
+            projections.push("eh_proj".to_string());
+        }
+        projections
     }
 
     fn attention_projections(&self) -> &'static str {

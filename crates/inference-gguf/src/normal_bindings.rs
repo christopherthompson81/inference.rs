@@ -122,7 +122,7 @@ pub fn build_normal_bindings(
         bind_root_mtp(archive, loader, architecture, block_count, &mut bindings)?;
     }
     let nextn_tensors = match loader {
-        NormalLoaderType::GlmMoeDsa => GLM_DSA_NEXTN_TENSORS,
+        NormalLoaderType::GlmMoeDsa | NormalLoaderType::Dots3Note => GLM_DSA_NEXTN_TENSORS,
         NormalLoaderType::Hy3 => HY3_NEXTN_TENSORS,
         NormalLoaderType::Step3p5 => STEP35_NEXTN_TENSORS,
         NormalLoaderType::MimoV2 => MIMO2_NEXTN_TENSORS,
@@ -1270,7 +1270,13 @@ fn bind_mtp_layers(
                 true => norm_binding(architecture, name, binding),
                 false => binding,
             };
-            bindings.insert(format!("model.layers.{block}.{target}"), binding);
+            let native = match (loader, *target) {
+                (NormalLoaderType::Dots3Note, "embed_tokens.weight") => {
+                    format!("model.mtp.{target}")
+                }
+                _ => format!("model.layers.{block}.{target}"),
+            };
+            bindings.insert(native, binding);
             continue;
         }
         bind_block_tensor(
@@ -1284,7 +1290,10 @@ fn bind_mtp_layers(
             bindings,
         )?;
     }
-    if matches!(loader, NormalLoaderType::GlmMoeDsa) {
+    if matches!(
+        loader,
+        NormalLoaderType::GlmMoeDsa | NormalLoaderType::Dots3Note
+    ) {
         for block in found {
             bind_deepseek_kv_b(archive, block, bindings)?;
         }

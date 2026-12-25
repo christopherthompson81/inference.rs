@@ -44,13 +44,16 @@ pub(super) fn dots3_note_spec(cfg: &Dots3NoteConfig) -> FamilyLoaderSpec {
     isq_head.extend(DSA_INDEXER);
     isq_head.push(STACKED_EXPERTS);
     isq_head.extend(Q_LORA);
+    if cfg.mtp_layers() > 0 {
+        isq_head.push(EH_PROJ);
+    }
     let sliding = cfg.sliding_layers();
     FamilyLoaderSpec {
         hidden_size: cfg.hidden_size,
         vocab_size: cfg.vocab_size,
         intermediate_size: cfg.intermediate_size,
         num_hidden_layers: cfg.num_hidden_layers,
-        mtp_layers: 0,
+        mtp_layers: cfg.mtp_layers(),
         num_attention_heads: cfg.num_attention_heads,
         max_position_embeddings: cfg.max_position_embeddings,
         tie_word_embeddings: cfg.tie_word_embeddings,
@@ -70,6 +73,7 @@ pub(super) fn dots3_note_spec(cfg: &Dots3NoteConfig) -> FamilyLoaderSpec {
         windowed: Some(WindowedSizing {
             layers: sliding,
             window: cfg.sliding_window_size,
+            standalone_draft: true,
             num_attention_heads: cfg.swa_num_attention_heads,
             attention: AttentionSizing::Mla {
                 q_lora_rank: Some(cfg.swa_q_lora_rank),

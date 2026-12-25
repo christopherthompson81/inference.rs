@@ -669,7 +669,8 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
             &attention_mechanism,
             model.stack_mapper(),
         )?;
-        model = model.with_mtp(mtp);
+        let windowed = cfg.for_layer(cfg.num_hidden_layers).window.is_some();
+        model = model.with_mtp(mtp).with_windowed_heads(windowed);
     }
     Ok(model)
 }
@@ -719,7 +720,7 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
         }
     };
     let self_attn = T::new_mtp(&ctx, rotary_emb, vb_mtp.pp("self_attn"), paged_attn)?;
-    let mlp = if cfg.is_moe_layer(mtp_idx) {
+    let mlp = if cfg.is_moe_layer(mtp_idx) && !names.dense_block {
         MoeOrMlp::Moe(Box::new(Moe::new(&ctx, vb_mtp.pp("mlp"), device.clone())?))
     } else {
         MoeOrMlp::Mlp(Mlp::new(
@@ -769,6 +770,18 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
         false,
         mtp_mapper.set_nm_device(vb_mtp.pp("eh_proj"), loading_isq),
     )?;
+    let embeddings = names.embeddings.map(|name| {
+        let vb = name
+            .split('.')
+            .fold(vb_model.clone(), |vb, part| vb.pp(part));
+        let vb = mtp_mapper.set_nm_device(vb, loading_isq);
+        crate::layers::embedding(
+            cfg.vocab_size,
+            cfg.hidden_size,
+            vb,
+            &cfg.quantization_config,
+        )
+    });
     let names = MtpSpec {
         final_norm: names.final_norm.filter(|_| has_shared_norm),
         ..names
@@ -784,7 +797,8 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
         kv_layer_idx: mtp_idx,
         device: device.clone(),
         dtype,
-    }))
+    })
+    .with_embeddings(embeddings.transpose()?))
 }
 
 /// A `moe_layer_freq` of 0 would make no layer past the first a MoE layer and divide by zero in the sizing.
