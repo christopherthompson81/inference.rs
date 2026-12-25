@@ -151,6 +151,18 @@ pub(crate) struct Stream {
     copies: Vec<ReplayCopy>,
     // batches recorded under a capture: ended, never submitted, kept for replays
     pub(crate) captured: Option<Vec<Batch>>,
+    // the capture the fields above record, 0 for none
+    recording: u64,
+    // what the other threads sharing the stream record: open captures, and the work that is submitted
+    parked: Vec<Recording>,
+}
+
+struct Recording {
+    capture: u64,
+    open: Option<Batch>,
+    owed: Option<Owed>,
+    hazards: Hazards,
+    captured: Option<Vec<Batch>>,
 }
 
 pub(crate) struct Batch {
@@ -2019,7 +2031,28 @@ impl Stream {
             stamps: Vec::new(),
             copies: Vec::new(),
             captured: None,
+            recording: 0,
+            parked: Vec::new(),
         })
+    }
+
+    /// Records into `capture` from here on, or for 0 into the work that is submitted.
+    pub(crate) fn select(&mut self, capture: u64) {
+        if self.recording == capture {
+            return;
+        }
+        let at = self.parked.iter().position(|r| r.capture == capture);
+        let mut other = self.parked.swap_remove(at.expect("a capture's recording"));
+        self.swap(&mut other);
+        self.parked.push(other);
+    }
+
+    fn swap(&mut self, other: &mut Recording) {
+        std::mem::swap(&mut self.recording, &mut other.capture);
+        std::mem::swap(&mut self.open, &mut other.open);
+        std::mem::swap(&mut self.owed, &mut other.owed);
+        std::mem::swap(&mut self.hazards, &mut other.hazards);
+        std::mem::swap(&mut self.captured, &mut other.captured);
     }
 
     /// The batch recording now, opened if none is.
@@ -2099,26 +2132,33 @@ impl Stream {
         Ok(self.open.as_mut().expect("opened above"))
     }
 
-    /// Starts keeping what this stream records for replays: nothing may be open or in flight, and the first captured
-    /// command orders after whatever ran before the replay.
-    pub(crate) fn begin_capture(&mut self) {
-        debug_assert!(self.open.is_none() && self.in_flight.is_empty());
-        self.owed = Some(Owed::ALL);
-        self.captured = Some(Vec::new());
+    /// Starts keeping what the calling thread records for replays, as `capture`: nothing it recorded before may be open
+    /// or in flight, and the first captured command orders after whatever ran before the replay.
+    pub(crate) fn begin_capture(&mut self, capture: u64) {
+        let mut recording = Recording {
+            capture,
+            open: None,
+            owed: Some(Owed::ALL),
+            hazards: Hazards::default(),
+            captured: Some(Vec::new()),
+        };
+        self.swap(&mut recording);
+        self.parked.push(recording);
     }
 
-    /// The batches recorded since [`Self::begin_capture`], each ended, and the stream back to submitting.
+    /// The batches recorded since [`Self::begin_capture`], each ended, and the thread back to submitting.
     pub(crate) fn end_capture(&mut self, device: &ash::Device) -> Result<Vec<Batch>> {
-        if let Some(mut batch) = self.open.take() {
-            self.owed = batch.owed.take();
-            self.hazards = std::mem::take(&mut batch.hazards);
+        let capture = self.recording;
+        self.select(0);
+        let at = self.parked.iter().position(|r| r.capture == capture);
+        let ended = self.parked.swap_remove(at.expect("a capture's recording"));
+        let mut captured = ended.captured.unwrap_or_default();
+        if let Some(batch) = ended.open {
             // SAFETY: begun in `open` and ended once here
             unsafe { device.end_command_buffer(batch.buffer)? };
-            self.captured.as_mut().expect("capturing").push(batch);
+            captured.push(batch);
         }
-        // whatever records next orders after the replays' commands
-        self.owed = Some(Owed::ALL);
-        Ok(self.captured.take().unwrap_or_default())
+        Ok(captured)
     }
 
     /// Submits a capture's command buffers in order, with `fence` and the stream's next number, holding `retained`

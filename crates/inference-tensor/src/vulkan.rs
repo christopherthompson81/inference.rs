@@ -862,9 +862,13 @@ impl Capture {
     }
 }
 
-// the captures begun so far: the latest names the one recording now, and what it made for later replays
+// the captures begun so far, which number them
 #[cfg(feature = "vulkan")]
 static CAPTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "vulkan")]
+thread_local! {
+    static LATEST_CAPTURE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// This thread's open capture. Dropped before [`Self::finish`], as by an error or a panic, it ends and discards it.
 #[cfg(feature = "vulkan")]
@@ -901,17 +905,18 @@ impl Drop for Capturing {
 pub fn begin_capture(device: &crate::Device) -> Result<Capturing> {
     let context = device.as_vulkan_device()?.context().clone();
     context.begin_capture().map_err(crate::Error::wrap)?;
-    CAPTURES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    LATEST_CAPTURE.set(1 + CAPTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     Ok(Capturing {
         context,
         finished: false,
     })
 }
 
-/// The latest capture begun, which names the one `device` records while [`is_capturing`] holds.
+/// The latest capture this thread began, the one it records while [`is_capturing`] holds, which names what the capture
+/// made for later replays.
 pub fn capture_serial() -> u64 {
     #[cfg(feature = "vulkan")]
-    return CAPTURES.load(std::sync::atomic::Ordering::Acquire);
+    return LATEST_CAPTURE.get();
     #[cfg(not(feature = "vulkan"))]
     0
 }

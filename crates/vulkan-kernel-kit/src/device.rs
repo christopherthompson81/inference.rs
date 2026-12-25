@@ -33,6 +33,18 @@ const DRIVER_IDLE_CAP: std::time::Duration = std::time::Duration::from_secs(3);
 thread_local! {
     // the stream this thread records on, set by a `StreamScope`
     static CURRENT_STREAM: Cell<usize> = const { Cell::new(0) };
+    // the capture this thread records
+    static OPEN_CAPTURE: Cell<Option<OpenCapture>> = const { Cell::new(None) };
+}
+
+// the captures begun so far, which number them from 1
+static CAPTURES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct OpenCapture {
+    device: usize,
+    stream: usize,
+    number: u64,
 }
 
 /// Records this thread's work on the stream [`Device::stream_scope`] chose, until it drops.
@@ -58,7 +70,6 @@ impl Lane {
             flushed_at: AtomicU64::new(0),
             released: Mutex::new(Vec::new()),
             has_released: AtomicBool::new(false),
-            capturing: AtomicBool::new(false),
         }
     }
 }
@@ -79,8 +90,6 @@ struct Lane {
     released: Mutex<Vec<(vk::CommandBuffer, vk::Fence)>>,
     // whether `released` may hold any, so a record skips its lock while it is empty (nearly always)
     has_released: AtomicBool,
-    // a capture records: host data uploaded now would replay stale
-    capturing: AtomicBool,
 }
 
 const REQUIRED_EXTENSIONS: [&CStr; 3] = [
@@ -264,6 +273,8 @@ pub struct Recorder<'a> {
     pub(crate) buffer: vk::CommandBuffer,
     // the stream and the number of the batch it records into
     pub(crate) stream: usize,
+    // the capture it records into, 0 for none
+    capture: u64,
     // the stream is the transfer queue's, whose barriers name transfer stages alone
     transfer_only: bool,
     pub(crate) serial: u64,
@@ -1157,6 +1168,34 @@ impl Device {
         }
     }
 
+    // stream `index`, recording into this thread's capture where it has one there
+    fn lock_stream(&self, index: usize) -> std::sync::MutexGuard<'_, Stream> {
+        let stream = self.lanes[index].stream.lock();
+        let mut stream = stream.expect("vulkan stream poisoned");
+        stream.select(self.open_capture(index));
+        stream
+    }
+
+    fn try_lock_stream(&self, index: usize) -> Option<std::sync::MutexGuard<'_, Stream>> {
+        let mut stream = self.lanes[index].stream.try_lock().ok()?;
+        stream.select(self.open_capture(index));
+        Some(stream)
+    }
+
+    // the number of the capture this thread records on stream `index`, 0 for none
+    fn open_capture(&self, index: usize) -> u64 {
+        let here = std::ptr::from_ref(self) as usize;
+        let open = OPEN_CAPTURE
+            .get()
+            .filter(|c| c.device == here && c.stream == index);
+        open.map_or(0, |c| c.number)
+    }
+
+    // as [`Self::open_capture`], on the stream this thread records on
+    pub(crate) fn current_capture(&self) -> u64 {
+        self.open_capture(self.current_stream())
+    }
+
     // the stream this thread records on
     pub(crate) fn current_stream(&self) -> usize {
         CURRENT_STREAM.with(Cell::get).min(self.lanes.len() - 1)
@@ -1176,7 +1215,7 @@ impl Device {
         let open = crate::stream::time(crate::stream::HostPhase::Open);
         let index = self.current_stream();
         let lane = &self.lanes[index];
-        let mut stream = lane.stream.lock().expect("vulkan stream poisoned");
+        let mut stream = self.lock_stream(index);
         self.live()?;
         self.reclaim(lane, &mut stream)?;
         let capturing = stream.captured.is_some();
@@ -1185,6 +1224,7 @@ impl Device {
             context: self,
             buffer: batch.buffer,
             stream: index,
+            capture: self.open_capture(index),
             transfer_only: Some(index) == self.transfer_lane,
             serial: batch.serial,
             waits: RefCell::new(Vec::new()),
@@ -1280,13 +1320,13 @@ impl Device {
         let lane = &self.lanes[index];
         while lane.submitted.load(Ordering::Acquire) < serial {
             lane.flush_requested.store(true, Ordering::Release);
-            match lane.stream.try_lock() {
-                Ok(mut stream) => {
+            match self.try_lock_stream(index) {
+                Some(mut stream) => {
                     if stream.submitted < serial {
                         self.flush_lane(index, &mut stream)?;
                     }
                 }
-                Err(_) => std::thread::yield_now(),
+                None => std::thread::yield_now(),
             }
         }
         Ok(())
@@ -1327,10 +1367,7 @@ impl Device {
     /// Submits what this thread's stream recorded without waiting for it.
     pub fn flush(&self) -> Result<()> {
         let index = self.current_stream();
-        let mut stream = self.lanes[index]
-            .stream
-            .lock()
-            .expect("vulkan stream poisoned");
+        let mut stream = self.lock_stream(index);
         self.live()?;
         self.flush_lane(index, &mut stream)
     }
@@ -1338,10 +1375,7 @@ impl Device {
     /// Submits what this thread's stream recorded and waits for the GPU to finish everything submitted on it.
     pub fn synchronize(&self) -> Result<()> {
         let index = self.current_stream();
-        let mut stream = self.lanes[index]
-            .stream
-            .lock()
-            .expect("vulkan stream poisoned");
+        let mut stream = self.lock_stream(index);
         self.live()?;
         if stream.captured.is_some() {
             if std::env::var_os(CAPTURE_TRACE_ENV).is_some() {
@@ -1369,35 +1403,36 @@ impl Device {
         stream.reclaim(&self.device, released)
     }
 
-    /// Starts capturing what this thread's stream records, after finishing what it ran before: until
-    /// [`Self::end_capture`], its batches are kept rather than submitted, and waiting for the GPU fails. The commands
+    /// Starts capturing what this thread records, after finishing what its stream ran before: until
+    /// [`Self::end_capture`], its batches are kept rather than submitted, and waiting for the GPU fails, while other
+    /// threads' work on the stream runs. The commands
     /// must neither read results back nor depend on host data written per step outside buffers the caller rewrites
     /// before each [`Self::replay`].
     pub fn begin_capture(&self) -> Result<()> {
         let index = self.current_stream();
-        let mut stream = self.lanes[index]
-            .stream
-            .lock()
-            .expect("vulkan stream poisoned");
+        let mut stream = self.lock_stream(index);
         self.live()?;
-        if stream.captured.is_some() {
+        if OPEN_CAPTURE.get().is_some() {
             return Err(crate::Error::Capture("began inside another capture"));
         }
         self.flush_lane(index, &mut stream)?;
         stream.reap(&self.device, true)?;
-        stream.begin_capture();
-        self.lanes[index].capturing.store(true, Ordering::Release);
+        let number = 1 + CAPTURES.fetch_add(1, Ordering::Relaxed);
+        stream.begin_capture(number);
+        OPEN_CAPTURE.set(Some(OpenCapture {
+            device: std::ptr::from_ref(self) as usize,
+            stream: index,
+            number,
+        }));
         Ok(())
     }
 
-    /// Whether this thread's stream is capturing.
+    /// Whether this thread is capturing.
     pub fn capturing(&self) -> bool {
-        self.lanes[self.current_stream()]
-            .capturing
-            .load(Ordering::Acquire)
+        self.current_capture() != 0
     }
 
-    /// Fails an upload of `bytes` from the host while this thread's stream captures: a replay would copy the
+    /// Fails an upload of `bytes` from the host while this thread captures: a replay would copy the
     /// capture's data again. Under [`CAPTURE_TRACE_ENV`] it is printed with where it came from and let through.
     pub(crate) fn check_upload(&self, bytes: usize) -> Result<()> {
         if !self.capturing() || CONSTANT_UPLOADS.with(Cell::get) {
@@ -1413,14 +1448,11 @@ impl Device {
         Err(crate::Error::Capture("uploads host data"))
     }
 
-    /// The commands this thread's stream recorded since [`Self::begin_capture`], with everything they use, and the
-    /// stream submitting again.
+    /// The commands this thread recorded since [`Self::begin_capture`], with everything they use, and the thread
+    /// submitting again.
     pub fn end_capture(self: &Arc<Self>) -> Result<Capture> {
         let index = self.current_stream();
-        let stream = self.lanes[index]
-            .stream
-            .lock()
-            .expect("vulkan stream poisoned");
+        let stream = self.lock_stream(index);
         self.end_capture_on(index, stream)
     }
 
@@ -1428,9 +1460,10 @@ impl Device {
     pub fn discard_capture(self: &Arc<Self>) {
         let index = self.current_stream();
         // a panic under the lock has lost the stream anyway
-        if let Ok(stream) = self.lanes[index].stream.lock()
-            && stream.captured.is_some()
+        if self.capturing()
+            && let Ok(mut stream) = self.lanes[index].stream.lock()
         {
+            stream.select(self.open_capture(index));
             // the caller has the failure that led here
             let _ = self.end_capture_on(index, stream);
         }
@@ -1441,8 +1474,10 @@ impl Device {
         index: usize,
         mut stream: std::sync::MutexGuard<'_, Stream>,
     ) -> Result<Capture> {
-        let lane = &self.lanes[index];
-        lane.capturing.store(false, Ordering::Release);
+        if stream.captured.is_none() {
+            return Err(crate::Error::Capture("ended without beginning"));
+        }
+        OPEN_CAPTURE.set(None);
         let waits = !stream.open_waits().is_empty();
         let batches = stream.end_capture(&self.device)?;
         drop(stream);
@@ -1458,11 +1493,6 @@ impl Device {
         for mut batch in batches {
             inner.buffers.push(batch.buffer);
             inner.fences.push(batch.fence);
-            for retained in &batch.retained {
-                if let Some(held) = retained.downcast_ref::<crate::memory::Held>() {
-                    held.mark_captured();
-                }
-            }
             inner.retained.append(&mut batch.retained);
             inner.dispatches += batch.dispatches;
             if let Some(pool) = batch.queries {
@@ -1489,7 +1519,7 @@ impl Device {
         let _span = crate::host_span("kit replay submit");
         let index = capture.inner.stream;
         let lane = &self.lanes[index];
-        let mut stream = lane.stream.lock().expect("vulkan stream poisoned");
+        let mut stream = self.lock_stream(index);
         self.live()?;
         if stream.captured.is_some() {
             return Err(crate::Error::Capture("replays inside a capture"));
@@ -1523,10 +1553,7 @@ impl Device {
     /// dispatches and GPU nanoseconds (empty unless [`crate::PROFILE_ENV`] is set).
     pub fn take_profile(&self) -> Result<Vec<(&'static str, u64, f64)>> {
         self.synchronize()?;
-        let mut stream = self.lanes[self.current_stream()]
-            .stream
-            .lock()
-            .expect("vulkan stream poisoned");
+        let mut stream = self.lock_stream(self.current_stream());
         Ok(stream
             .profile
             .as_mut()
@@ -1537,10 +1564,7 @@ impl Device {
     /// [`Self::synchronize`] on every stream.
     pub fn synchronize_all(&self) -> Result<()> {
         for index in 0..self.lanes.len() {
-            let mut stream = self.lanes[index]
-                .stream
-                .lock()
-                .expect("vulkan stream poisoned");
+            let mut stream = self.lock_stream(index);
             self.live()?;
             self.flush_lane(index, &mut stream)?;
             stream.reap(&self.device, true)?;
@@ -1553,7 +1577,7 @@ impl Device {
     pub(crate) fn try_synchronize(&self) -> Result<bool> {
         let mut all = true;
         for index in 0..self.lanes.len() {
-            let Ok(mut stream) = self.lanes[index].stream.try_lock() else {
+            let Some(mut stream) = self.try_lock_stream(index) else {
                 all = false;
                 continue;
             };
@@ -1576,7 +1600,7 @@ impl Device {
     /// Waits for the oldest batch this thread's stream submitted, returning its buffers to the pool, unless the stream
     /// is in use or nothing is in flight; whether it waited.
     pub(crate) fn try_wait_oldest(&self) -> Result<bool> {
-        let Ok(mut stream) = self.lanes[self.current_stream()].stream.try_lock() else {
+        let Some(mut stream) = self.try_lock_stream(self.current_stream()) else {
             return Ok(false);
         };
         self.live()?;
@@ -1942,6 +1966,11 @@ impl Recorder<'_> {
                 Err(other) => other,
             },
         };
+        if self.capture != 0
+            && let Some(held) = resource.downcast_ref::<crate::memory::Held>()
+        {
+            held.mark_captured(self.capture);
+        }
         self.retained.borrow_mut().push(resource);
     }
 
@@ -1994,6 +2023,10 @@ impl Device {
                 lane.stream
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
+            })
+            .map(|mut stream| {
+                stream.select(0);
+                stream
             })
             .collect()
     }

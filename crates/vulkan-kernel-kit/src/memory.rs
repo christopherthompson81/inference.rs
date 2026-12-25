@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ash::vk;
 
@@ -297,8 +297,9 @@ pub(crate) struct Held {
     context: std::sync::Weak<Device>,
     allocation: Allocation,
     usage: Usage,
-    // a capture holds it: every replay uses it again, out of the stream's order with whatever took it since
-    captured: AtomicBool,
+    // the capture that holds it, 0 for none: every replay uses it again, out of the stream's order with whatever took
+    // it since
+    captured: AtomicU64,
 }
 
 /// Which batch wrote some memory, and which streams have used it since it was handed out: the first command to use a
@@ -307,7 +308,7 @@ pub(crate) struct Held {
 #[derive(Default)]
 pub(crate) struct Usage {
     // the writing batch's stream above its number, 0 for none yet
-    producer: std::sync::atomic::AtomicU64,
+    producer: AtomicU64,
     streams: std::sync::atomic::AtomicU32,
 }
 
@@ -364,14 +365,15 @@ impl Held {
     }
 
     // whether `stream` may take it before the work using it finishes: idle, or used by that stream alone, whose order
-    // puts the new work after the old
-    fn takeable(held: &Arc<Held>, stream: usize) -> bool {
-        Held::idle(held) || (held.usage.only(stream) && !held.captured.load(Ordering::Acquire))
+    // puts the new work after the old; what a capture used, only that `capture` while it records
+    fn takeable(held: &Arc<Held>, stream: usize, capture: u64) -> bool {
+        let captured = held.captured.load(Ordering::Acquire);
+        Held::idle(held) || (held.usage.only(stream) && (captured == 0 || captured == capture))
     }
 
-    /// Marks it held by a capture, so the pool hands it out again only once the capture drops it.
-    pub(crate) fn mark_captured(&self) {
-        self.captured.store(true, Ordering::Release);
+    /// Marks it held by `capture`, so the pool hands it out to other work only once the capture drops it.
+    pub(crate) fn mark_captured(&self, capture: u64) {
+        self.captured.store(capture, Ordering::Release);
     }
 }
 
@@ -627,12 +629,14 @@ impl Buffer {
         let capacity = capacity(len as u64);
         context.count_allocated(capacity);
         let stream = context.current_stream();
+        let capture = context.current_capture();
         let take = || {
             context.pool.lock().expect("vulkan pool poisoned").take(
                 device_local,
                 capacity,
                 idle_only,
                 stream,
+                capture,
             )
         };
         let mut pooled = take();
@@ -651,7 +655,7 @@ impl Buffer {
             // a larger class's allocation goes back to its own class
             let capacity = held.allocation.size;
             held.usage.reset();
-            held.captured.store(false, Ordering::Release);
+            held.captured.store(0, Ordering::Release);
             #[cfg(feature = "bench")]
             crate::record::note_buffer(buffer, capacity);
             if device_local {
@@ -812,7 +816,7 @@ impl Buffer {
                 range,
             },
             usage: Usage::default(),
-            captured: AtomicBool::new(false),
+            captured: AtomicU64::new(0),
         });
         context.note_large_alloc(capacity, true);
         #[cfg(feature = "bench")]
@@ -947,7 +951,7 @@ impl Buffer {
                     range: 0,
                 },
                 usage: Usage::default(),
-                captured: AtomicBool::new(false),
+                captured: AtomicU64::new(0),
             });
             #[cfg(feature = "bench")]
             crate::record::note_buffer(buffer, capacity);
@@ -1552,8 +1556,9 @@ impl BufferPool {
         capacity: u64,
         idle_only: bool,
         stream: usize,
+        capture: u64,
     ) -> Option<Arc<Held>> {
-        if let Some(held) = self.take_class(device_local, capacity, idle_only, stream) {
+        if let Some(held) = self.take_class(device_local, capacity, idle_only, stream, capture) {
             return Some(held);
         }
         if !device_local && !self.unified {
@@ -1571,7 +1576,7 @@ impl BufferPool {
         larger.sort_unstable();
         larger
             .into_iter()
-            .find_map(|c| self.take_class(device_local, c, idle_only, stream))
+            .find_map(|c| self.take_class(device_local, c, idle_only, stream, capture))
     }
 
     fn take_class(
@@ -1580,13 +1585,14 @@ impl BufferPool {
         capacity: u64,
         idle_only: bool,
         stream: usize,
+        capture: u64,
     ) -> Option<Arc<Held>> {
         let key = (device_local, capacity);
         let entries = self.free.get_mut(&key)?;
         // another stream's allocation only once its work finished: taken early, the new work would wait on it
         let newest = entries
             .iter()
-            .rposition(|(_, held)| Held::takeable(held, stream))?;
+            .rposition(|(_, held)| Held::takeable(held, stream, capture))?;
         let at = match entries.iter().rposition(|(_, held)| Held::idle(held)) {
             _ if device_local => newest,
             Some(at) => at,
@@ -2053,6 +2059,52 @@ mod tests {
             "a live capture's buffer was handed out again"
         );
         drop(capture);
+        Ok(())
+    }
+
+    // another thread's work on the stream runs while one captures there, takes nothing the capture used, and is no part
+    // of its replays
+    #[test]
+    fn a_capture_leaves_other_threads_work_alone() -> Result<()> {
+        let context = match Device::new() {
+            Ok(context) => context,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        const BYTES: usize = 1 << 16;
+        let filled = |word: u32| -> Result<Arc<Buffer>> {
+            let buffer = Arc::new(Buffer::new(&context, BYTES)?);
+            context.record(|r| {
+                r.fill(buffer.buffer, BYTES as u64, word);
+                r.retain(buffer.clone());
+                Ok(())
+            })?;
+            Ok(buffer)
+        };
+        let all = |buffer: &Buffer, word: u32| -> Result<bool> {
+            Ok(words(buffer.read()?).iter().all(|&w| w == word))
+        };
+        context.begin_capture()?;
+        let kept = filled(7)?;
+        drop(filled(8)?);
+        let other = std::thread::scope(|s| {
+            let other = s.spawn(|| -> Result<_> {
+                context.check_upload(BYTES)?;
+                let other = filled(9)?;
+                assert!(all(&other, 9)?, "the other thread's work waited");
+                context.begin_capture()?;
+                let own = filled(10)?;
+                Ok((other, own, context.end_capture()?))
+            });
+            other.join().expect("the other thread")
+        });
+        let capture = context.end_capture()?;
+        let (other, own, second) = other?;
+        context.replay(&capture)?;
+        context.replay(&second)?;
+        assert!(all(&kept, 7)? && all(&own, 10)? && all(&other, 9)?);
         Ok(())
     }
 
