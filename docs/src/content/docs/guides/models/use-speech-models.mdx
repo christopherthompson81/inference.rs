@@ -1394,6 +1394,8 @@ The weights and code are licensed MIT. Everything Chatterbox says carries the in
 Its network (36 MB) downloads from that repository the first time, or loads from `perth_net_250000.pth.tar` beside a local
 checkpoint; without it Chatterbox does not load.
 
+Chatterbox loads from these safetensors repositories only. The GGUF conversions others publish share no layout, and are refused.
+
 ## OuteTTS: text to speech
 
 ```bash
@@ -1498,5 +1500,9 @@ The text of the reply is `message.audio.transcript`, and `message.content` is nu
 - Replies are not kept. A message naming one by `audio.id` is refused; send its transcript as the assistant's `content`.
 - Tools, web search, response formats and grammars, `logprobs` and `n` above 1 are refused together with audio.
 
-In Rust, `RequestBuilder::with_audio_reply(ChatAudioParams::default())` asks for the same. Replies are spoken from the
-safetensors checkpoint; a UQFF or GGUF of it writes only.
+In Rust, `RequestBuilder::with_audio_reply(ChatAudioParams::default())` asks for the same.
+
+A UQFF written from either checkpoint speaks too, as does one written from LFM2.5-Audio's GGUFs; one written by an earlier
+version writes only, until it is made again. LiquidAI's GGUFs of LFM2.5-Audio speak with the `vocoder-*.gguf` and
+`tokenizer-*.gguf` of the repository, which load with the model and its `mmproj-*.gguf`: those of the same quantization, or
+the only one there is. LFM2-Audio's GGUFs hold their codec in a layout that is not read, so they write only.

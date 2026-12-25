@@ -441,6 +441,51 @@
     }
    ],
    "written": false
+  },
+  {
+   "name": "citations",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>So <co>it rained</co: 0:[0]>.<|END_THINKING|><|START_RESPONSE|><co>Oslo</co: 0:[1,2],1:[0]> had <co>\u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\n* rain</co: 1:[0]><co>, and wind</co: 0:[0]>.<|END_RESPONSE|>",
+   "reasoning": "So it rained.",
+   "content": "Oslo had \u00e9t\u00e9 \u2708 \ud83d\ude00 \u65e5\u672c\n* rain, and wind.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "what looks like a citation",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKING|><|START_RESPONSE|>a <co: 1>, <code>, </co>, <co2> < b </co: 0:[1]> <c<|END_RESPONSE|>",
+   "reasoning": "Hm.",
+   "content": "a <co: 1>, <code>, </co>, <co2> < b </co: 0:[1]> <c",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "what looks like a citation in one",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKING|><|START_RESPONSE|><<co>b</co></code>, <co><c</co: 0:[1]><|END_RESPONSE|>",
+   "reasoning": "Hm.",
+   "content": "<b</co></code>, <co><c",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "a citation left open",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKING|><|START_RESPONSE|>It <co>rained.<|END_RESPONSE|>",
+   "reasoning": "Hm.",
+   "content": "It rained.",
+   "calls": [],
+   "written": false
+  },
+  {
+   "name": "cut off in the end of a citation",
+   "opened": "<|CHATBOT_TOKEN|>",
+   "reply": "<|START_THINKING|>Hm.<|END_THINKING|><|START_RESPONSE|>It <co>rained</co: 0:[",
+   "reasoning": "Hm.",
+   "content": "It rained",
+   "calls": [],
+   "written": false
   }
  ]
 }

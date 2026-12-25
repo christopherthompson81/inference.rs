@@ -663,6 +663,19 @@ pub fn audio_detokenizer_beside(dir: &std::path::Path) -> Option<PathBuf> {
     Some(dir.join(MIMI_FILE)).filter(|file| file.is_file())
 }
 
+/// The files of what `audio_detokenizer_beside` finds in `dir`, each with its path there.
+pub fn audio_detokenizer_files_beside(dir: &std::path::Path) -> Vec<(PathBuf, PathBuf)> {
+    let files = match audio_detokenizer_beside(dir) {
+        Some(found) if found.is_dir() => AUDIO_DETOKENIZER_FILES.to_vec(),
+        Some(_) => vec![MIMI_FILE],
+        None => Vec::new(),
+    };
+    files
+        .into_iter()
+        .map(|file| (dir.join(file), PathBuf::from(file)))
+        .collect()
+}
+
 /// `config` naming what `audio_detokenizer_beside` finds in `config_file`'s directory.
 pub fn with_audio_detokenizer_beside<'a>(
     config: Cow<'a, str>,

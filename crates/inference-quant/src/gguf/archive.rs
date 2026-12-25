@@ -906,13 +906,19 @@ impl GgufArchive {
         {
             inference_tensor::bail!("GGUF `{GENERAL_TYPE}` of an adapter must be `{ADAPTER_TYPE}`");
         }
+        self.merge_prefixed(adapter, prefix);
+        Ok(())
+    }
+
+    /// Adds another GGUF with its tensors and metadata under `prefix`, whatever names the two share.
+    pub fn merge_prefixed(&mut self, other: Self, prefix: &str) {
         let shard_offset = self.shards.len();
         let Self {
             mappings,
             shards,
             metadata,
             tensors,
-        } = adapter;
+        } = other;
         for (key, value) in metadata {
             if !key.starts_with(GENERAL_PREFIX) {
                 self.metadata.insert(format!("{prefix}{key}"), value);
@@ -925,7 +931,6 @@ impl GgufArchive {
         }
         self.mappings.extend(mappings);
         self.shards.extend(shards);
-        Ok(())
     }
 
     pub fn shards(&self) -> &[GgufShardInfo] {

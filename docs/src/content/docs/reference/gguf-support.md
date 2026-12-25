@@ -101,7 +101,7 @@ files when the repository and GGUF metadata identify them unambiguously. The dir
 | Mistral 3 and Pixtral | `mistral3` |
 | Llama 4 | `llama4` |
 | Kimi-K3 | `kimi-k3` (projector `kimik3`) |
-| LFM2-Audio and LFM2.5-Audio | `lfm2` (projector `lfm2a`) |
+| LFM2-Audio and LFM2.5-Audio | `lfm2` (projector `lfm2a`; LFM2.5-Audio speaks with its `vocoder-*` and `tokenizer-*` files) |
 | LFM2-VL and LFM2.5-VL | `lfm2` |
 | Muse Glimmer | `muse-glimmer` |
 | Nemotron 3.5 Bolt (Nemotron-H Omni) | `nemotron_h_moe` (projector `nemotron_omni`) |

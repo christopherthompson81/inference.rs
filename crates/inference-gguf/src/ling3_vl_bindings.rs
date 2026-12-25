@@ -21,6 +21,7 @@ pub const PROJECTOR: &str = "ling3vl";
 pub const TEXT_ARCHITECTURE: &str = "bailingmoe3";
 const FAMILY: &str = "Ling 3.0 VL";
 const IMAGE_TOKEN: &str = "<|image_pad|>";
+const VIDEO_TOKEN: &str = "<|video_pad|>";
 const TOWER: &str = "model.visual";
 const ROPE_SECTIONS: usize = 3;
 
@@ -66,6 +67,7 @@ pub fn synthesize_ling3_vl_config(archive: &GgufArchive) -> Result<String> {
     Ok(json!({
         "architectures": ["BailingMoeV3VLForConditionalGeneration"],
         "image_token_id": token_id(metadata, IMAGE_TOKEN, FAMILY)?,
+        "video_token_id": token_id(metadata, VIDEO_TOKEN, FAMILY)?,
         "text_config": text,
         "vision_config": {
             "depth": vision("block_count")?,

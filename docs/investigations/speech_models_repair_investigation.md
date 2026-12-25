@@ -572,3 +572,24 @@ Finding:
   a word (`25.5度` as "tabi").
 
 Implication: digits are read out. Text without any is given to the model as before.
+
+## Run 26 - 2026-12-25 08:08
+
+Question: which Chatterbox GGUFs are published, and is one layout worth reading?
+
+Command: the Hub's search by downloads, and the headers of the most downloaded, fetched by range.
+
+Finding: no layout leads, and no two of those read are alike.
+
+| Repository | Downloads a month | T3 | Codec |
+|---|---|---|---|
+| BricksDisplay | 14.8k | architecture `llama` | `chatterbox_s3g` |
+| ggml-org (and -turbo) | 10.3k, 6.3k | `llama`, `gpt2` | in an `mmproj` with projector `chatterbox` |
+| cstr | 7.8k | `chatterbox` | `chatterbox-s3gen` |
+| calcuis | 7.1k | `pig`, tensors `tfmr.layers.N` | also `pig` |
+
+Of these the headers were read; mazrba's (7.5k) were not. Two call their T3 a Llama, the architecture of a text model, so nothing would
+have said what the file is.
+
+Implication: none is supported. A GGUF that is a Chatterbox by its architecture, by its name and the T3's width, or by its tensors is
+refused, naming the four original repositories.

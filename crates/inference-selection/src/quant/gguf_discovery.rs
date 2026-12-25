@@ -725,10 +725,16 @@ fn projector_role(group: &GgufGroup) -> Option<ProjectorRole> {
     }
 }
 
+/// What LiquidAI's LFM2-Audio repositories call the files that speak, beside the text GGUFs and projectors.
+const SPEECH_PREFIXES: [&str; 3] = ["vocoder-", "tokenizer-", "audiodecoder-"];
+
 pub(crate) fn is_auxiliary_gguf(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower);
-    name.starts_with("mtp-")
+    SPEECH_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || name.starts_with("mtp-")
         || name.starts_with("mtp_")
         || name.starts_with("dflash-")
         || name.starts_with("dflash_")
@@ -900,6 +906,18 @@ mod tests {
             resolve_gguf_quant(&listing, "ud-q4_k_xl").unwrap().label,
             "UD-Q4_K_XL"
         );
+    }
+
+    #[test]
+    fn the_files_that_speak_are_no_models() {
+        let mut listing = Vec::new();
+        for quant in ["F16", "Q4_0", "Q8_0"] {
+            for part in ["", "mmproj-", "tokenizer-", "vocoder-", "audiodecoder-"] {
+                listing.push(format!("{part}LFM2.5-Audio-1.5B-{quant}.gguf"));
+            }
+        }
+        let selected = resolve_gguf_quant(&listing, "Q4_0").unwrap();
+        assert_eq!(selected.files, files(&["LFM2.5-Audio-1.5B-Q4_0.gguf"]));
     }
 
     #[test]

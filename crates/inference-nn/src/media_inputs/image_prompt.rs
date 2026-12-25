@@ -13,6 +13,7 @@ use super::processor::{
     InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence,
     MultimodalInputsProcessor,
 };
+use super::video::VideoInput;
 use super::vision_common::{
     active_mm_item_range_checked, cached_or_preprocess, finalize_vision_inputs, normalize_rgb_chw,
     video_clip_hash,
@@ -88,6 +89,12 @@ pub struct PreparedImage {
     pub tokens: Vec<PromptToken>,
 }
 
+/// One run of a video's tokens: a frame, or the frames its model reads together, and what the prompt says in front.
+pub struct PreparedFrame {
+    pub caption: String,
+    pub image: PreparedImage,
+}
+
 /// A prompt's positions, one plane after another, and the position that follows it.
 pub struct PromptPositions {
     pub planes: Vec<Vec<u32>>,
@@ -131,6 +138,20 @@ pub trait ImagePrompt: Send + Sync {
         image: &DynamicImage,
         config: &PreProcessorConfig,
     ) -> anyhow::Result<PreparedImage>;
+    /// The runs of a video, each of as many frames but for the last.
+    fn prepare_video(
+        &self,
+        video: &VideoInput,
+        config: &PreProcessorConfig,
+    ) -> anyhow::Result<Vec<PreparedFrame>> {
+        let frame = |frame| {
+            Ok(PreparedFrame {
+                caption: String::new(),
+                image: self.prepare(frame, config)?,
+            })
+        };
+        video.frames.iter().map(frame).collect()
+    }
 }
 
 /// The images a prompt step encodes, in prompt order, those of videos behind the others.
@@ -229,34 +250,34 @@ pub fn unusable_image(model: &str, image: &DynamicImage) -> anyhow::Error {
     .into()
 }
 
-/// What takes the place of one kind of placeholder: the runs of each image, one, or of each video, one for every frame.
+/// What takes the place of one kind of placeholder: the runs of each image, one, or of each video.
 struct Splice<'a> {
     placeholder: u32,
     items: Vec<&'a [Vec<u32>]>,
+    /// put behind the token that follows an item
+    after: &'a [u32],
 }
 
 /// Prompt tokens and, for each [`Splice`], the `(start, length)` of every run's part from its first placeholder to its
 /// last.
 type SplicedPrompt = (Vec<u32>, Vec<Vec<(usize, usize)>>);
 
-/// `ids` with every placeholder replaced by the runs of its item, and `after` put behind the token that follows it.
-fn splice_runs(ids: &[u32], splices: &[Splice], after: &[u32]) -> Option<SplicedPrompt> {
+/// `ids` with every placeholder replaced by the runs of its item.
+fn splice_runs(ids: &[u32], splices: &[Splice]) -> Option<SplicedPrompt> {
     let mut items = splices
         .iter()
         .map(|splice| splice.items.iter())
         .collect::<Vec<_>>();
-    let mut follows_item = false;
+    let mut after: &[u32] = &[];
     let mut spliced = Vec::with_capacity(ids.len());
     let mut ranges = vec![Vec::new(); splices.len()];
     for &id in ids {
         let Some(kind) = splices.iter().position(|splice| splice.placeholder == id) else {
             spliced.push(id);
-            if std::mem::take(&mut follows_item) {
-                spliced.extend_from_slice(after);
-            }
+            spliced.extend_from_slice(std::mem::take(&mut after));
             continue;
         };
-        follows_item = true;
+        after = splices[kind].after;
         for run in *items[kind].next()? {
             let first = run.iter().position(|&token| token == id)?;
             let last = run.iter().rposition(|&token| token == id)?;
@@ -273,9 +294,38 @@ struct PreparedMedia {
     images: Vec<PreparedImage>,
     /// Those of every video, one after another.
     frames: Vec<PreparedImage>,
+    captions: Vec<String>,
+    frame_hashes: Vec<u64>,
+    /// How many of `frames` each video has.
+    video_lens: Vec<usize>,
 }
 
 impl PreparedMedia {
+    fn new(images: Vec<PreparedImage>) -> Self {
+        Self {
+            images,
+            frames: Vec::new(),
+            captions: Vec::new(),
+            frame_hashes: Vec::new(),
+            video_lens: Vec::new(),
+        }
+    }
+
+    fn push_video(&mut self, video: &VideoInput, runs: Vec<PreparedFrame>) {
+        let hashes = video.frame_hashes();
+        let frames_per_run = hashes.len().div_ceil(runs.len().max(1)).max(1);
+        self.video_lens.push(runs.len());
+        for (run, hashes) in runs.into_iter().zip(hashes.chunks(frames_per_run)) {
+            let (rows, columns) = run.image.grid.whole;
+            // a video's length may choose its frames' size
+            let seen = [hashes, &[rows as u64, columns as u64]].concat();
+            self.frame_hashes
+                .push(video_clip_hash(FRAME_HASH_TAG, &seen));
+            self.captions.push(run.caption);
+            self.frames.push(run.image);
+        }
+    }
+
     fn of(&self, kind: MultimodalKind) -> &[PreparedImage] {
         match kind {
             MultimodalKind::Video => &self.frames,
@@ -317,11 +367,12 @@ impl ImagePromptProcessor {
             }
             let prepare = |image| self.0.prepare(image, config);
             let images = seq.images().unwrap_or_default();
-            let frames = videos.iter().flat_map(|video| &video.frames);
-            Ok(PreparedMedia {
-                images: images.iter().map(prepare).collect::<anyhow::Result<_>>()?,
-                frames: frames.map(prepare).collect::<anyhow::Result<_>>()?,
-            })
+            let mut media =
+                PreparedMedia::new(images.iter().map(prepare).collect::<anyhow::Result<_>>()?);
+            for video in videos {
+                media.push_video(video, self.0.prepare_video(video, config)?);
+            }
+            Ok(media)
         })
     }
 
@@ -334,6 +385,22 @@ impl ImagePromptProcessor {
                     anyhow::anyhow!("the {} tokenizer has no {text} token", self.0.model())
                 }),
         }
+    }
+
+    fn caption_ids(
+        &self,
+        tokenizer: Option<&Tokenizer>,
+        caption: &str,
+    ) -> anyhow::Result<Vec<u32>> {
+        if caption.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tokenizer =
+            tokenizer.ok_or_else(|| anyhow::anyhow!("{} needs its tokenizer", self.0.model()))?;
+        let encoded = tokenizer
+            .encode_fast(caption, false)
+            .map_err(anyhow::Error::msg)?;
+        Ok(encoded.get_ids().to_vec())
     }
 
     fn video_token(&self, tokenizer: Option<&Tokenizer>) -> anyhow::Result<Option<u32>> {
@@ -363,40 +430,45 @@ impl ImagePromptProcessor {
                 .collect()
         });
         let images = images.collect::<anyhow::Result<Vec<Vec<u32>>>>()?;
+        let after = self.0.after_marker().into_iter();
+        let after = after
+            .map(|token| self.token_id(tokenizer, token))
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let mut splices = Vec::new();
         if !images.is_empty() {
             splices.push(Splice {
                 placeholder,
                 items: images.chunks(1).collect(),
+                after: &after,
             });
         }
         let video_token = self.video_token(tokenizer)?;
-        let frames = media.frames.iter().map(|frame| {
-            let ids = frame.tokens.iter().map(|&token| match video_token {
-                Some(video) if token == self.0.placeholder() => Ok(video),
-                _ => self.token_id(tokenizer, token),
-            });
-            ids.collect()
+        let frames = media.frames.iter().zip(&media.captions);
+        let frames = frames.map(|(frame, caption)| {
+            let mut ids = self.caption_ids(tokenizer, caption)?;
+            for &token in &frame.tokens {
+                ids.push(match video_token {
+                    Some(video) if token == self.0.placeholder() => video,
+                    _ => self.token_id(tokenizer, token)?,
+                });
+            }
+            Ok(ids)
         });
         let frames = frames.collect::<anyhow::Result<Vec<Vec<u32>>>>()?;
         if let Some(placeholder) = video_token.filter(|_| !frames.is_empty()) {
             let mut rest = frames.as_slice();
-            let videos = seq.videos().unwrap_or_default().iter();
-            let items = videos.map(|video| {
-                let (own, others) = rest.split_at(video.frames.len());
+            let items = media.video_lens.iter().map(|&len| {
+                let (own, others) = rest.split_at(len);
                 rest = others;
                 own
             });
             splices.push(Splice {
                 placeholder,
                 items: items.collect(),
+                after: &[],
             });
         }
-        let after = self.0.after_marker().into_iter();
-        let after = after
-            .map(|token| self.token_id(tokenizer, token))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let Some((ids, ranges)) = splice_runs(seq.get_toks(), &splices, &after) else {
+        let Some((ids, ranges)) = splice_runs(seq.get_toks(), &splices) else {
             let counts = splices.iter().map(|splice| {
                 let placeholders = seq.get_toks().iter();
                 let placeholders = placeholders.filter(|&&id| id == splice.placeholder);
@@ -417,10 +489,13 @@ impl ImagePromptProcessor {
         let mut layout = MultimodalPromptLayout::default();
         for (splice, ranges) in splices.iter().zip(&ranges) {
             let (kind, hashes) = match Some(splice.placeholder) == video_token {
-                true => (MultimodalKind::Video, seq.video_hashes()),
-                false => (MultimodalKind::Image, seq.image_hashes()),
+                true => (MultimodalKind::Video, media.frame_hashes.as_slice()),
+                false => (
+                    MultimodalKind::Image,
+                    seq.image_hashes().unwrap_or_default(),
+                ),
             };
-            layout.extend_ranges(ranges, hashes.unwrap_or_default(), kind, self.0.attention());
+            layout.extend_ranges(ranges, hashes, kind, self.0.attention());
         }
         seq.set_mm_features(layout.into_features());
         let has_prefill_toks = seq.has_prefill_toks();
@@ -476,12 +551,11 @@ impl ImagePromptProcessor {
         kind: MultimodalKind,
         token: u32,
     ) -> anyhow::Result<Vec<PromptImage>> {
-        // every image's hash; the sequence's own accessor gives a chunk's only
         let hashes = match kind {
-            MultimodalKind::Video => seq.multimodal().video_hashes(),
-            _ => seq.multimodal().image_hashes(),
+            MultimodalKind::Video => media.frame_hashes.as_slice(),
+            // every image's hash; the sequence's own accessor gives a chunk's only
+            _ => seq.multimodal().image_hashes().unwrap_or_default(),
         };
-        let hashes = hashes.unwrap_or_default();
         let images = media.of(kind);
         let dropped = hashes.len().saturating_sub(images.len());
         let range = active_mm_item_range_checked(seq, kind, images.len(), self.0.model())?;
@@ -494,10 +568,7 @@ impl ImagePromptProcessor {
                 Ok(PromptImage {
                     pixels: image.pixels.clone(),
                     grid: image.grid,
-                    hash: match kind {
-                        MultimodalKind::Video => video_clip_hash(FRAME_HASH_TAG, &[hash]),
-                        _ => hash,
-                    },
+                    hash,
                     token,
                 })
             })
@@ -621,10 +692,11 @@ mod tests {
     const PAD: u32 = 9;
     const FRAME: u32 = 8;
 
-    fn splice<'a>(placeholder: u32, items: &[&'a [Vec<u32>]]) -> Splice<'a> {
+    fn splice<'a>(placeholder: u32, items: &[&'a [Vec<u32>]], after: &'a [u32]) -> Splice<'a> {
         Splice {
             placeholder,
             items: items.to_vec(),
+            after,
         }
     }
 
@@ -634,8 +706,7 @@ mod tests {
         let spliced = |ids: &[u32], runs: &[Vec<u32>], after: &[u32]| {
             splice_runs(
                 ids,
-                &[splice(PAD, &runs.chunks(1).collect::<Vec<_>>())],
-                after,
+                &[splice(PAD, &runs.chunks(1).collect::<Vec<_>>(), after)],
             )
         };
         assert_eq!(
@@ -660,14 +731,14 @@ mod tests {
     fn a_video_becomes_the_runs_of_its_frames() {
         let image = [vec![PAD, PAD]];
         let frames = [vec![7, FRAME, 6], vec![7, FRAME, FRAME, 6]];
-        let splices = [splice(PAD, &[&image]), splice(FRAME, &[&frames])];
+        let splices = [splice(PAD, &[&image], &[5]), splice(FRAME, &[&frames], &[])];
         assert_eq!(
-            splice_runs(&[FRAME, 1, PAD], &splices, &[]),
+            splice_runs(&[FRAME, 1, PAD, 2], &splices),
             Some((
-                vec![7, FRAME, 6, 7, FRAME, FRAME, 6, 1, PAD, PAD],
+                vec![7, FRAME, 6, 7, FRAME, FRAME, 6, 1, PAD, PAD, 2, 5],
                 vec![vec![(8, 2)], vec![(1, 1), (4, 2)]]
             ))
         );
-        assert_eq!(splice_runs(&[PAD], &splices, &[]), None);
+        assert_eq!(splice_runs(&[PAD], &splices), None);
     }
 }

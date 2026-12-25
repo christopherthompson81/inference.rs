@@ -29,6 +29,9 @@ use tower::AudioTower;
 
 pub const MODEL: &str = "LFM2-Audio";
 const TEXT: &str = "lfm";
+const SPEECH_NEEDS: &str = "These weights lack LFM2-Audio's depthformer or its codec. To hear replies, load the original \
+    safetensors repository, a UQFF written from it by this version, or an LFM2.5-Audio GGUF with its `vocoder-*.gguf` and \
+    `tokenizer-*.gguf` beside it.";
 const ENCODER: &str = "conformer";
 const ADAPTER: &str = "audio_adapter";
 const ADAPTER_LAYERS: &str = "model";
@@ -127,6 +130,9 @@ impl IsqModel for Lfm2AudioModel {
         uvb.pp(ADAPTER)
             .pp(ADAPTER_LAYERS)
             .extend(self.tower.adapter_tensors());
+        if let Some(speaker) = &self.speaker {
+            speaker.residual_tensors(&uvb);
+        }
         uvb.to_safetensors()
     }
 }
@@ -178,6 +184,10 @@ impl MultimodalModel for Lfm2AudioModel {
 
     fn speaks_replies(&self) -> bool {
         self.speaker.is_some()
+    }
+
+    fn speech_needs(&self) -> Option<&'static str> {
+        self.speaker.is_none().then_some(SPEECH_NEEDS)
     }
 
     fn start_audio_reply(

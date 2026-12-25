@@ -21,6 +21,7 @@ mod mistral_nemo;
 mod qwen;
 mod tagged_args;
 
+pub(crate) use cohere::CitationFilter;
 pub(crate) use qwen::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN, has_bare_values};
 
 use anyhow::Result;

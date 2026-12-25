@@ -9,7 +9,7 @@ use crate::gguf::{
     base_model::infer_hf_base_model_id,
     convert_gguf_metadata_to_hf_tokenizer, get_gguf_chat_template_from_metadata,
     kimi_vl_bindings::normalize_moonvit3d_config,
-    minicpm_v_bindings,
+    lfm2_audio_bindings, minicpm_v_bindings,
     multimodal_bindings::build_gemma4_bindings,
     multimodal_vision_registry::{self, resolve_native_multimodal_gguf},
     muse_glimmer_bindings::{TEMPORAL_PATCH_EMBED_SECOND, normalize_muse_glimmer_config},
@@ -70,6 +70,12 @@ const PROJECTOR_TYPE_KEYS: [&str; 3] = [
     "clip.vision.projector_type",
     "clip.audio.projector_type",
 ];
+const ARCHITECTURE_KEY: &str = "general.architecture";
+// the width of each edition's T3
+const CHATTERBOX_T3_WIDTH: u32 = 1024;
+const CHATTERBOX_T3_TENSOR: &str = "tfmr.layers.0.self_attn.q_proj.weight";
+const VOCODER_FILE_PREFIX: &str = "vocoder-";
+const DETOKENIZER_FILE_PREFIX: &str = "tokenizer-";
 const GGUF_LAYER_PREFIX: &str = "blk.";
 const GGUF_EMBEDDING: &str = "token_embd.weight";
 const GGUF_HEAD: &str = "output.weight";
@@ -272,6 +278,8 @@ impl GGUFSpecificConfig {
 struct NativeMultimodalLoadArgs<'a> {
     paths: &'a dyn ModelPaths,
     mmproj_paths: &'a [PathBuf],
+    /// LFM2.5-Audio's vocoder and detokenizer
+    speech_paths: Option<[PathBuf; 2]>,
     token_source: Option<&'a TokenSource>,
     revision: Option<&'a str>,
     options: LoadOptions<'a>,
@@ -485,9 +493,28 @@ const LORA_TASK_NAME: &str = "adapter.lora.task_name";
 
 fn is_architecture(archive: &inference_quant::GgufArchive, architecture: &str) -> bool {
     matches!(
-        archive.metadata_value("general.architecture"),
+        archive.metadata_value(ARCHITECTURE_KEY),
         Some(inference_tensor::quantized::gguf_file::Value::String(value)) if value == architecture
     )
+}
+
+/// A Chatterbox in any of its published conversions, some of which call their T3 a Llama or a GPT-2.
+fn is_chatterbox(archive: &inference_quant::GgufArchive) -> bool {
+    let text = |key: &str| match archive.metadata_value(key) {
+        Some(inference_tensor::quantized::gguf_file::Value::String(value)) => {
+            Some(value.to_ascii_lowercase())
+        }
+        _ => None,
+    };
+    let is_named = |key| text(key).is_some_and(|name| name.starts_with(super::speech::CHATTERBOX));
+    let width = text(ARCHITECTURE_KEY)
+        .and_then(|architecture| {
+            archive.metadata_value(&format!("{architecture}.embedding_length"))
+        })
+        .and_then(|width| width.to_u32().ok());
+    is_named(ARCHITECTURE_KEY)
+        || is_named("general.name") && width == Some(CHATTERBOX_T3_WIDTH)
+        || archive.tensors().contains_key(CHATTERBOX_T3_TENSOR)
 }
 
 fn is_task_adapter_file(name: &str) -> bool {
@@ -1241,6 +1268,7 @@ impl GGUFLoader {
             return self.load_native_multimodal(NativeMultimodalLoadArgs {
                 paths,
                 mmproj_paths: &[],
+                speech_paths: None,
                 token_source: None,
                 revision: None,
                 options,
@@ -1643,6 +1671,7 @@ impl GGUFLoader {
         let NativeMultimodalLoadArgs {
             paths,
             mmproj_paths,
+            speech_paths,
             token_source,
             revision,
             options,
@@ -1668,6 +1697,12 @@ impl GGUFLoader {
         if !mmproj_paths.is_empty() {
             archive
                 .merge_components(inference_quant::GgufArchive::open_components(mmproj_paths)?)?;
+        }
+        for (path, prefix) in speech_paths.iter().flatten().zip([
+            lfm2_audio_bindings::VOCODER_PREFIX,
+            lfm2_audio_bindings::DETOKENIZER_PREFIX,
+        ]) {
+            archive.merge_prefixed(inference_quant::GgufArchive::open_file(path)?, prefix);
         }
         let archive = Arc::new(archive);
         // MiniCPM-V puts another tower in front of Qwen3.5
@@ -1756,6 +1791,12 @@ impl GGUFLoader {
         let collapsed_temporal =
             !mmproj_paths.is_empty() && !archive.contains_tensor(TEMPORAL_PATCH_EMBED_SECOND);
         let config = prepare_native_multimodal_config(&loader_type, &config, collapsed_temporal)?;
+        let config = match loader_type {
+            MultimodalLoaderType::Lfm2Audio => {
+                lfm2_audio_bindings::with_speech_config(&archive, &config)?
+            }
+            _ => config,
+        };
         let config = stamp_qk_rope_layout(&config, rope_pairing)?;
         #[cfg(feature = "models-gemma")]
         if architecture == "gemma3" {
@@ -1820,6 +1861,7 @@ impl GGUFLoader {
             .transpose()?;
         let mut source_weight_files = paths.get_weight_filenames().to_vec();
         source_weight_files.extend_from_slice(mmproj_paths);
+        source_weight_files.extend(speech_paths.into_iter().flatten());
         let source = PreparedSource {
             processor_config,
             preprocessor_config,
@@ -1860,6 +1902,38 @@ impl GGUFLoader {
             .into_iter()
             .filter(|file| is_task_adapter_file(file))
             .collect())
+    }
+
+    /// The `vocoder-*.gguf` and `tokenizer-*.gguf` an LFM2-Audio repository has beside its projector, of the text
+    /// GGUF's quantization, else the only ones there.
+    fn speech_companions(
+        &self,
+        mmproj_paths: &[PathBuf],
+        token_source: &TokenSource,
+        revision: &str,
+        silent: bool,
+    ) -> Result<Option<[String; 2]>> {
+        let is_lfm2_audio = inference_quant::GgufArchive::open_components(mmproj_paths)?
+            .iter()
+            .any(|projector| {
+                PROJECTOR_TYPE_KEYS.iter().any(|key| {
+                    matches!(
+                        projector.metadata_value(key),
+                        Some(inference_tensor::quantized::gguf_file::Value::String(value))
+                            if value == lfm2_audio_bindings::PROJECTOR
+                    )
+                })
+            });
+        let Some(weights) = self.quantized_filenames.first().filter(|_| is_lfm2_audio) else {
+            return Ok(None);
+        };
+        let api = build_api(token_source, !silent)?.repo(Repo::with_revision(
+            self.quantized_model_id.clone(),
+            RepoType::Model,
+            revision.to_string(),
+        ));
+        let files = list_repo_files(&api, Path::new(&self.quantized_model_id), true, revision)?;
+        Ok(speech_companion_files(weights, &files))
     }
 
     fn infer_multimodal_asset_paths(
@@ -2064,11 +2138,14 @@ impl Loader for GGUFLoader {
             request(&self.quantized_filenames),
             self.dynamic_lora_adapters(),
         )?;
+        let archive = inference_quant::GgufArchive::open(paths.get_weight_filenames())?;
+        if is_chatterbox(&archive) {
+            return Err(super::speech::chatterbox_gguf_refusal(
+                &self.quantized_model_id,
+            ));
+        }
         // a jina-bert-v3 GGUF's task adapters, fetched beside it for the load to find
-        if is_architecture(
-            &inference_quant::GgufArchive::open(paths.get_weight_filenames())?,
-            JINA_BERT_V3,
-        ) {
+        if is_architecture(&archive, JINA_BERT_V3) {
             let adapters = self.repository_task_adapters(&token_source, &revision, silent)?;
             if !adapters.is_empty() {
                 super::paths::get_paths_gguf(
@@ -2110,6 +2187,15 @@ impl Loader for GGUFLoader {
             None => None,
         };
         if let Some(mmproj_paths) = mmproj_paths {
+            let speech_files = self
+                .speech_companions(&mmproj_paths, &token_source, &revision, silent)?
+                .map(Vec::from);
+            let speech_paths = speech_files.as_ref().map(|files| -> Result<[PathBuf; 2]> {
+                let paths = super::paths::get_paths_gguf(request(files), None)?;
+                let paths = paths.get_weight_filenames().to_vec();
+                Ok(paths.try_into().expect("a path for each file"))
+            });
+            let speech_paths = speech_paths.transpose()?;
             let inferred_paths =
                 self.infer_multimodal_asset_paths(&paths, &mmproj_paths, &token_source, silent)?;
             let paths = inferred_paths
@@ -2119,6 +2205,7 @@ impl Loader for GGUFLoader {
             return self.load_native_multimodal(NativeMultimodalLoadArgs {
                 paths,
                 mmproj_paths: &mmproj_paths,
+                speech_paths,
                 token_source: Some(&token_source),
                 revision: Some(&revision),
                 options,
@@ -2147,6 +2234,30 @@ impl Loader for GGUFLoader {
     fn get_kind(&self) -> ModelKind {
         self.kind.clone()
     }
+}
+
+/// Among a repository's `files`, the vocoder and tokenizer that go with the text GGUF `weights`.
+fn speech_companion_files(weights: &str, files: &[String]) -> Option<[String; 2]> {
+    let (folder, name) = match weights.rsplit_once('/') {
+        Some((folder, name)) => (format!("{folder}/"), name),
+        None => (String::new(), weights),
+    };
+    let companion = |prefix: &str| {
+        let start = format!("{folder}{prefix}");
+        let same = format!("{start}{name}");
+        let mut all = files
+            .iter()
+            .filter(|file| file.starts_with(&start) && file.ends_with(GGUF_EXTENSION));
+        match (all.next(), all.next()) {
+            _ if files.contains(&same) => Some(same),
+            (Some(only), None) => Some(only.clone()),
+            _ => None,
+        }
+    };
+    Some([
+        companion(VOCODER_FILE_PREFIX)?,
+        companion(DETOKENIZER_FILE_PREFIX)?,
+    ])
 }
 
 // a text GGUF beside a projector whose metadata spells out the whole config needs no base repository
@@ -2255,6 +2366,75 @@ mod tests {
             eos: Some(marker.to_string()),
             unk: None,
         }
+    }
+
+    #[test]
+    fn a_spoken_reply_takes_the_files_of_the_text_quantization() {
+        let files = [
+            "LFM2.5-Audio-1.5B-Q4_0.gguf",
+            "LFM2.5-Audio-1.5B-Q8_0.gguf",
+            "mmproj-LFM2.5-Audio-1.5B-Q4_0.gguf",
+            "tokenizer-LFM2.5-Audio-1.5B-Q4_0.gguf",
+            "tokenizer-LFM2.5-Audio-1.5B-Q8_0.gguf",
+            "vocoder-LFM2.5-Audio-1.5B-Q4_0.gguf",
+            "vocoder-LFM2.5-Audio-1.5B-Q8_0.gguf",
+        ]
+        .map(String::from);
+        let found = |weights: &str, files: &[String]| super::speech_companion_files(weights, files);
+        assert_eq!(
+            found(&files[1], &files),
+            Some([files[6].clone(), files[4].clone()])
+        );
+        // no file of this quantization, and two to choose from
+        assert_eq!(found("LFM2.5-Audio-1.5B-Q6_K.gguf", &files), None);
+        let one = [&files[3], &files[5]].map(|file| format!("gguf/{file}"));
+        assert_eq!(
+            found("gguf/LFM2.5-Audio-1.5B-Q6_K.gguf", &one),
+            Some([one[1].clone(), one[0].clone()])
+        );
+        assert_eq!(found("LFM2.5-Audio-1.5B-Q4_0.gguf", &one), None);
+    }
+
+    // the layouts of the most downloaded conversions, by their headers
+    #[test]
+    fn a_chatterbox_gguf_is_told_from_the_model_it_names() -> anyhow::Result<()> {
+        use inference_tensor::quantized::{GgmlDType, QTensor, gguf_file};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("model.gguf");
+        let found = |architecture: &str, name: &str, width: u32, tensor: &str| {
+            let text = |value: &str| gguf_file::Value::String(value.to_string());
+            let width_key = format!("{architecture}.embedding_length");
+            let metadata = [
+                ("general.architecture", text(architecture)),
+                ("general.name", text(name)),
+                (width_key.as_str(), gguf_file::Value::U32(width)),
+            ];
+            let metadata = metadata.iter().map(|(key, value)| (*key, value));
+            let metadata = metadata.collect::<Vec<_>>();
+            let weight = inference_tensor::Tensor::zeros(
+                32,
+                inference_tensor::DType::F32,
+                &inference_tensor::Device::Cpu,
+            )?;
+            let weight = QTensor::quantize(&weight, GgmlDType::F32)?;
+            let mut file = std::fs::File::create(&path)?;
+            gguf_file::write(&mut file, &metadata, &[(tensor, &weight)])?;
+            let archive = inference_quant::GgufArchive::open([&path])?;
+            anyhow::Ok(super::is_chatterbox(&archive))
+        };
+        let norm = "output_norm.weight";
+        assert!(found("llama", "Chatterbox Multilingual T3", 1024, norm)?);
+        assert!(found("gpt2", "chatterbox-turbo", 1024, norm)?);
+        assert!(found("chatterbox_s3g", "s3gen", 512, norm)?);
+        assert!(found(
+            "pig",
+            "",
+            0,
+            "tfmr.layers.0.self_attn.q_proj.weight"
+        )?);
+        assert!(!found("llama", "Chatterbox 8B Instruct", 4096, norm)?);
+        assert!(!found("llama", "Llama 3.2", 1024, norm)?);
+        Ok(())
     }
 
     #[test]

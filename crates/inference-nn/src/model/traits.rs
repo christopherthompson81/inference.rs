@@ -324,6 +324,10 @@ pub trait MultimodalModel:
     fn speaks_replies(&self) -> bool {
         false
     }
+    /// What a model whose architecture speaks has to load for it, where these weights do not.
+    fn speech_needs(&self) -> Option<&'static str> {
+        None
+    }
     /// The state of a reply spoken beside its text, which the model fills as it decodes the sequence that carries it;
     /// `None` where it only writes.
     fn start_audio_reply(

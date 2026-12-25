@@ -63,6 +63,7 @@ pub(crate) const MINIMAX_TEXT_01: ReplyFormat = ReplyFormat {
     calls_gap: 0,
     framed_reasoning: false,
     reasoning_tags: None,
+    cites: false,
     answer_open: None,
     leave: |_| "",
     read_calls: read_typescript,
@@ -93,6 +94,7 @@ pub(crate) const MINIMAX_M1: ReplyFormat = ReplyFormat {
     calls_gap: 1,
     framed_reasoning: true,
     reasoning_tags: Some(THINK_TAGS),
+    cites: false,
     answer_open: None,
     leave: |section| match section {
         Section::Reasoning => "\n</think>\n",
@@ -126,6 +128,7 @@ pub(crate) const MINIMAX_M2: ReplyFormat = ReplyFormat {
     calls_gap: 1,
     framed_reasoning: true,
     reasoning_tags: Some(THINK_TAGS),
+    cites: false,
     answer_open: None,
     leave: |section| match section {
         Section::Reasoning => "\n</think>\n\n\n",
@@ -167,6 +170,7 @@ pub(crate) const MINIMAX_M3: ReplyFormat = ReplyFormat {
     calls_gap: 0,
     framed_reasoning: false,
     reasoning_tags: Some((M3_THINK, M3_THINK_CLOSE)),
+    cites: false,
     answer_open: None,
     // a reply without reasoning starts with the closing tag
     leave: |section| match section {

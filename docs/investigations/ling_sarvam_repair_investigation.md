@@ -439,3 +439,41 @@ drafter of one full-attention layer, then of one sliding layer (window 32), then
 - With the sliding drafter, which keeps its K/V in a pool of its own, both pass. The tests use that one, so neither covers a
   full-attention drafter.
 - With the label wrong MiniCPM-V and the Qwen3.5 MTP cases fail to process, and Flash-Next answers with other tokens.
+
+## Run 26 - 2026-12-25 08:08
+
+Question: do the published Ling 2.6 and Ling VL take video, and how does it differ from several images?
+
+Command: configs, templates and code of the repositories, read; then `scripts/small_vlm_tiny_reference.py --only ling3_vl` with two
+chats over videos added, and `ling3_vl_answers_as_published`.
+
+Finding: Ling 2.6 (flash and 1T) is a text model without a processor, so its refusal stays. All four Ling VL repositories take video:
+
+- The same tower, projections and centered positions as an image. Two frames go in as one temporal patch, the last one twice where
+  their number is odd.
+- `<|video_start|>`, then for each pair `<0.2 seconds><|vision_start|>`, its tokens and `<|vision_end|>`, then `<|video_end|>`. No line break
+  after a pair, where an image has one. The time is the mean of the pair's.
+- Two frames a second, at most 32, evenly from the first to the last. The frames' size depends on their number (4718592 pixels in
+  all, a pair counting once) and is resized by OpenCV's cubic filter, which does not smooth when it shrinks.
+
+| Chat | Largest difference of a log-probability |
+|---|---|
+| a video, our resize adding the taps first to last | 6.6e-3 |
+| the same, last to first as OpenCV does | 9.3e-5 |
+
+The first differed in one or two values of 147456 a frame, by one level: the order of a sum of four floats decides a tie. OpenCV's IPP
+build rounds about 5% of the values the other way, so the script turns it off.
+
+Not covered: their second way to pick frames (`VIDEO_FETCH_VERSION=v2`, by how much the picture changes), which is off by default.
+
+## Run 27 - 2026-12-25 09:11
+
+Command: the `ling3_vl` tests and `image_sizes_tiny` with `cuda`; then `ling3_vl_answers_as_published` with
+`INFERENCE_RS_CPU_KV_F32=0`.
+
+Question: the first video chat is off by 0.12 on CUDA (0.107 with paged attention), over the 0.06 allowed. A fault or rounding?
+
+Finding: rounding. The CPU is within 9.3e-5 with an f32 K/V cache, and off by 0.17 on the same chat once only that cache is
+f16; the other chats stay under 0.04 both ways. The least of the script's mistakes moves an answer by 10.4.
+
+Implication: this fixture gets a CUDA limit of 0.25. The image-size sweep now lists it as reading video, and it answers every size.

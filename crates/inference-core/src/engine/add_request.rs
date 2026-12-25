@@ -1642,10 +1642,12 @@ impl Engine {
             .start_audio_reply(&options)
             .map_err(|error| Box::new(Response::InternalError(error.into())))?;
         if started.is_none() {
+            let needs = pipeline.speech_needs();
             return Err(Box::new(Response::ValidationError(
                 format!(
-                    "`{}` replies in text only; it does not take the `audio` modality",
-                    pipeline.name()
+                    "`{}` replies in text only; it does not take the `audio` modality{}",
+                    pipeline.name(),
+                    needs.map(|needs| format!(". {needs}")).unwrap_or_default()
                 )
                 .into(),
             )));

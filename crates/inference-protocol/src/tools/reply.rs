@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::{
     ToolCallResponse, ToolCallType,
     grammar::{ReplyGrammar, lark_string},
+    parsers::CitationFilter,
     strategy::{ToolCallBoundary, ToolCallStrategy},
 };
 use crate::Tool;
@@ -48,6 +49,8 @@ pub(crate) struct ReplyFormat {
     /// Whether newlines around the reasoning belong to its tags.
     pub framed_reasoning: bool,
     pub reasoning_tags: Option<(&'static str, &'static str)>,
+    /// Whether the reasoning and the content may hold citation tags, which a client gets without.
+    pub cites: bool,
     /// What the model opens its answer with, where a response grammar takes over ahead of it: from the reasoning's end.
     pub answer_open: Option<&'static str>,
     /// Ends the open section as the model does when it goes on to call a tool.
@@ -226,6 +229,7 @@ pub(crate) struct ReplyReader {
     // no call of the open calls section is read yet
     calls_fresh: bool,
     drop_newlines: bool,
+    citations: CitationFilter,
 }
 
 impl ReplyReader {
@@ -241,6 +245,7 @@ impl ReplyReader {
             calls: Vec::new(),
             calls_fresh: false,
             drop_newlines: false,
+            citations: CitationFilter::default(),
         }
     }
 
@@ -285,6 +290,7 @@ impl ReplyReader {
             self.held.push(char::REPLACEMENT_CHARACTER);
         }
         self.advance(true);
+        self.settle_citations();
         self.held.clear();
         self.section = Section::End;
     }
@@ -307,6 +313,7 @@ impl ReplyReader {
     }
 
     fn enter(&mut self, section: Section) {
+        self.settle_citations();
         self.drop_newlines = self.format.framed_reasoning
             && (section == Section::Reasoning || self.section == Section::Reasoning);
         self.calls_fresh = section == Section::Calls;
@@ -410,12 +417,29 @@ impl ReplyReader {
             text
         };
         self.drop_newlines &= text.is_empty();
-        match self.section {
-            Section::Reasoning => self.reasoning.push_str(text),
-            Section::Content => self.content.push_str(text),
-            _ => {}
+        let part = match self.section {
+            Section::Reasoning => Some(&mut self.reasoning),
+            Section::Content => Some(&mut self.content),
+            _ => None,
+        };
+        if let Some(part) = part {
+            if self.format.cites {
+                self.citations.read(text, part);
+            } else {
+                part.push_str(text);
+            }
         }
         self.held.drain(..len);
+    }
+
+    /// Ends the open section's citations with it.
+    fn settle_citations(&mut self) {
+        let part = match self.section {
+            Section::Reasoning => &mut self.reasoning,
+            Section::Content => &mut self.content,
+            _ => return,
+        };
+        self.citations.finish(part);
     }
 
     fn read_calls(&mut self) {

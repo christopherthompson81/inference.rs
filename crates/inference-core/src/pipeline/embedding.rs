@@ -431,9 +431,9 @@ impl EmbeddingLoader {
                     LATE_INTERACTION_CONFIG,
                     TOKENIZER_CONFIG,
                 ]
-                .map(|f| dir.join(f))
+                .map(|file| (dir.join(file), PathBuf::from(file)))
             })
-            .filter(|path| path.is_file())
+            .filter(|(path, _)| path.is_file())
             .collect::<Vec<_>>();
 
         let modules_json = EmbeddingModulePaths::serialize_modules(&modules_config);

@@ -746,9 +746,9 @@ pub(crate) fn get_paths(
         };
     if !request.loading_uqff {
         filenames.extend(repo.get_listed(inference_nn::loaders::AUDIO_CODEC_WEIGHTS_FILE)?);
-        // found beside config.json by the loader
-        repo.fetch_audio_detokenizer()?;
     }
+    // found beside config.json by the loader
+    repo.fetch_audio_detokenizer()?;
     let adapter_paths = get_adapter_paths(lora_adapters, request.token_source)?;
     let processor_configs = ProcessorConfigs::fetch(&repo)?;
     let template_filename = match request.chat_template {

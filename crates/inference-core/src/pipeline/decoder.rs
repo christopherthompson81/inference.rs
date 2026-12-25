@@ -1703,6 +1703,10 @@ impl Pipeline for DecoderPipeline {
         }
     }
 
+    fn speech_needs(&self) -> Option<&'static str> {
+        self.model.multimodal()?.speech_needs()
+    }
+
     fn start_audio_reply(
         &self,
         options: &crate::AudioReplyOptions,
