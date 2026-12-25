@@ -444,10 +444,41 @@ impl ImmediateIsqOverride {
     }
 }
 
+/// Name components of the parts beside a decoder's stack, whose `layers.N` are not the decoder's.
+const NON_MAPPED_COMPONENTS: &[&str] = &[
+    "aligner",
+    "audio",
+    "audio_encoder",
+    "audio_model",
+    "audio_tower",
+    "image",
+    "mtp",
+    "perception",
+    "projector",
+    "siglip2",
+    "sound_encoder",
+    "speech_encoder",
+    "vision",
+    "vision_encoder",
+    "vision_model",
+    "vision_tower",
+    "visual",
+    "vit",
+];
+
+/// Whether `name` is a tensor of a media tower or a draft head, which a device map does not place by layer.
+pub fn is_beside_the_layers(name: &str) -> bool {
+    name.split('.')
+        .any(|component| NON_MAPPED_COMPONENTS.contains(&component))
+}
+
 static LAYER_INDEX_REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
 
 /// Extract the decoder layer index from a weight prefix like `model.layers.12.self_attn.q_proj`.
 pub fn layer_index_from_prefix(prefix: &str) -> Option<usize> {
+    if is_beside_the_layers(prefix) {
+        return None;
+    }
     let regex = LAYER_INDEX_REGEX
         .get_or_init(|| Regex::new(r"(?:^|\.)(?:layers|h)\.(\d+)(?:\.|$)").expect("valid regex"));
     regex.captures(prefix)?.get(1)?.as_str().parse().ok()
@@ -3361,6 +3392,14 @@ mod tests {
     use super::*;
 
     // EXL3's bits are fractional, which the other formats' integer `bits` would refuse
+    #[test]
+    fn a_towers_layers_are_not_the_decoders() {
+        let index = super::layer_index_from_prefix;
+        assert_eq!(index("model.language_model.layers.3.mlp.up_proj"), Some(3));
+        assert_eq!(index("model.vision_tower.encoder.layers.3.fc1"), None);
+        assert_eq!(index("mtp.layers.0.mlp.up_proj"), None);
+    }
+
     #[test]
     fn an_exl3_config_keeps_its_fractional_bits() {
         let config: QuantizedConfig = serde_json::from_str(

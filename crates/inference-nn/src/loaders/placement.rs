@@ -10,27 +10,11 @@ pub const LAYER_INDEX_PATTERN: &str = r"\.layers\.(\d+)\.";
 /// As [`LAYER_INDEX_PATTERN`], also matching a checkpoint whose layers sit at the root (`layers.N`).
 pub const ROOT_OR_NESTED_LAYER_INDEX_PATTERN: &str = r"(?:^|\.)layers\.(\d+)\.";
 
-const NON_MAPPED_COMPONENTS: &[&str] = &[
-    "audio",
-    "audio_model",
-    "audio_tower",
-    "image",
-    "mtp",
-    "visual",
-    "vision",
-    "vision_encoder",
-    "vision_model",
-    "vision_tower",
-];
-
 pub fn standard_layer_index(tensor_name: &str) -> Option<usize> {
-    let components = tensor_name.split('.').collect::<Vec<_>>();
-    if components
-        .iter()
-        .any(|component| NON_MAPPED_COMPONENTS.contains(component))
-    {
+    if inference_quant::is_beside_the_layers(tensor_name) {
         return None;
     }
+    let components = tensor_name.split('.').collect::<Vec<_>>();
     components.windows(2).find_map(|window| {
         (window[0] == "layers")
             .then(|| window[1].parse::<usize>().ok())
@@ -64,6 +48,9 @@ pub fn layer_indexed_device(
     }
     let re = Regex::new(pattern)?;
     Ok(Arc::new(move |name: String| {
+        if inference_quant::is_beside_the_layers(&name) {
+            return DeviceForLoadTensor::Base;
+        }
         re.captures(&name)
             .and_then(|captures| captures.get(1))
             .and_then(|m| m.as_str().parse::<usize>().ok())
@@ -85,6 +72,10 @@ mod tests {
         };
         assert_eq!(idx("model.layers.2.mlp.up_proj.weight"), Some(2));
         assert_eq!(idx("model.layers.9.mlp.up_proj.weight"), Some(4));
+        assert_eq!(
+            idx("model.vision_tower.encoder.layers.2.mlp.fc1.weight"),
+            None
+        );
         assert_eq!(idx("model.embed_tokens.weight"), None);
 
         let isq = layer_indexed_device(LAYER_INDEX_PATTERN, 4, true).unwrap();
