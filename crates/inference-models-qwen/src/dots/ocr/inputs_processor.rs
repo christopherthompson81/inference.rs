@@ -63,7 +63,6 @@ impl ImagePrompt for DotsOcrImagePrompt {
             (image.height() as usize, image.width() as usize),
             patch * merge,
             pixels,
-            f64::round_ties_even,
         )
         .map_err(|error| InputsProcessorValidationError(error.to_string()))?;
         let pixels = normalize_rgb_chw(

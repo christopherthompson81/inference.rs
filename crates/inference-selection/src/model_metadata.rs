@@ -900,11 +900,12 @@ impl SupportedArch for MultimodalLoaderType {
                 examples: &[ex!("Qwen/Qwen2.5-Omni-7B")],
             },
             Self::Qwen3_5 => ArchMetadata {
-                families: &["Qwen 3.5", "Qwen 3.6"],
+                families: &["Qwen 3.5", "Qwen 3.6", "LightOnOCR-3 4B"],
                 modalities: &[Text, Vision],
                 examples: &[
                     ex!("Qwen/Qwen3.5-27B", "3.5"),
                     ex!("Qwen/Qwen3.6-27B", "3.6"),
+                    ex!("lightonai/LightOnOCR-3-4B", "LightOnOCR-3-4B"),
                 ],
             },
             Self::Qwen3_5Moe => ArchMetadata {

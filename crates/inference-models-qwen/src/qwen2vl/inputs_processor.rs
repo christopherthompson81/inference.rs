@@ -28,9 +28,9 @@ use crate::paged_attention::{
 };
 use crate::qwen_vl_inputs::{
     PatchLayout, QwenMropeConfig, QwenVlSpec, frames_to_patches, preprocessed_media,
-    qwen_vl_inputs_processor, smart_resize,
+    qwen_vl_inputs_processor,
 };
-use crate::vision::multimodal_layout::MropePositionSource;
+use crate::vision::{multimodal_layout::MropePositionSource, qwen2_vl::smart_resize};
 
 use super::Qwen2VLVisionSpecificArgs;
 
@@ -574,11 +574,9 @@ impl Qwen2VLImageProcessor {
         };
         let resize = |height, width| {
             smart_resize(
-                height,
-                width,
+                (height, width),
                 patch_size * merge_size,
-                min_pixels,
-                max_pixels,
+                min_pixels..=max_pixels,
             )
         };
         frames_to_patches(images, config, &layout, device, size, &resize)
