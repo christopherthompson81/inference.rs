@@ -782,6 +782,7 @@ impl DecoderPipeline {
         // a recurrent cache's state slots, which the capture's copy replaces in the cache while it records
         let hybrid = self.model.cache().is_hybrid();
         let mut extra = Vec::new();
+        let mut state_row = None;
         if hybrid {
             let cache = self.model.cache().hybrid();
             let ([only], Some(slots)) = (
@@ -794,8 +795,13 @@ impl DecoderPipeline {
                 return Ok(None);
             }
             extra.push(("state_indices", slots));
+            if batch == 1 {
+                state_row = cache
+                    .state_indices_host()
+                    .and_then(|slots| slots.first().copied());
+            }
         }
-        let Some(host_step) = StepTensors::of(input_ids, &mut host_meta, &extra) else {
+        let Some(host_step) = StepTensors::of(input_ids, &mut host_meta, &extra, state_row) else {
             return Ok(None);
         };
         let launch = |resident_input: Tensor| {
@@ -804,6 +810,7 @@ impl DecoderPipeline {
                 rows: rows.clone(),
                 position_ids: position_ids.to_vec(),
                 extra: extra.clone(),
+                state_row,
                 window: token_window.cloned().map(LaunchWindow::Host),
             })
         };
@@ -832,7 +839,7 @@ impl DecoderPipeline {
             device.location(),
             crate::model::decode_positions_tensor(position_ids, q_len, device)?,
         )]));
-        let Some(step) = StepTensors::of(input_ids, &mut meta, &extra) else {
+        let Some(step) = StepTensors::of(input_ids, &mut meta, &extra, state_row) else {
             return Ok(None);
         };
         // the capture's copy of the state slots goes in the cache, where the recorded forward reads them
@@ -886,6 +893,7 @@ impl DecoderPipeline {
             rows,
             position_ids,
             extra,
+            state_row,
             window,
         } = launch;
         let Some(rows) = rows.advance_one_token(position_ids.len()) else {
@@ -894,7 +902,7 @@ impl DecoderPipeline {
         let rows = std::sync::Arc::new(rows);
         let position_ids: Vec<usize> = position_ids.iter().map(|position| position + 1).collect();
         let mut meta = super::vulkan_replay::host_metadata(&rows, &position_ids, 1)?;
-        let Some(step) = StepTensors::of(&resident_input, &mut meta, &extra) else {
+        let Some(step) = StepTensors::of(&resident_input, &mut meta, &extra, state_row) else {
             return Ok(None);
         };
         let mut state = self
@@ -951,6 +959,7 @@ impl DecoderPipeline {
                 rows,
                 position_ids,
                 extra,
+                state_row,
                 window: next_window,
             })),
         )))
