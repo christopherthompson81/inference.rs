@@ -482,6 +482,29 @@ pub(crate) fn lora_runtime(
     }
 }
 
+/// The files a load reads its plain tensors from: the checkpoint's, or those written beside the UQFF where the
+/// checkpoint is packed by a quantization config that a UQFF load leaves out.
+fn plain_weight_files(
+    paths: &dyn super::ModelPaths,
+    uqff_files: Option<&[PathBuf]>,
+    sliced: bool,
+) -> Result<Vec<PathBuf>> {
+    let checkpoint = paths.get_weight_filenames();
+    let residual = uqff_files
+        .and_then(<[PathBuf]>::first)
+        .map(|shard| shard.with_file_name(super::isq::UQFF_RESIDUAL_SAFETENSORS))
+        // a MatFormer slice was written under its own layer numbers
+        .filter(|residual| !sliced && residual.is_file());
+    let Some(residual) = residual else {
+        return Ok(checkpoint.to_vec());
+    };
+    let config = super::loaders::load_model_config(paths.get_config_filename(), true)?;
+    Ok(match super::isq::has_source_quantization(&config)? {
+        true => vec![residual],
+        false => checkpoint.to_vec(),
+    })
+}
+
 /// The checkpoint files a pipeline keeps for re-quantizing later; a UQFF load has none.
 pub(crate) fn source_weight_files(
     prepared: Option<&PreparedSource>,
@@ -1407,7 +1430,7 @@ type DeviceForTensor = Arc<
 
 /// The files a model's weights load from and where they land; every branch of a pipeline's load shares them.
 pub(crate) struct WeightFiles<'a> {
-    pub paths: &'a dyn crate::ModelPaths,
+    pub files: &'a [PathBuf],
     pub dtype: DType,
     pub device: &'a Device,
     pub layer_devices: Vec<Option<Device>>,
@@ -1422,7 +1445,7 @@ impl WeightFiles<'_> {
         placeholders: Option<Vec<regex::Regex>>,
         device_for_tensor: DeviceForTensor,
     ) -> Result<inference_quant::ShardedVarBuilder> {
-        if let [file] = self.paths.get_weight_filenames()
+        if let [file] = self.files
             && inference_gguf::audiocpp::is_audiocpp_gguf(file)
         {
             let vb = inference_gguf::audiocpp::AudioCppGguf::open(file)?.var_builder(
@@ -1433,7 +1456,7 @@ impl WeightFiles<'_> {
             return Ok(with_uqff(vb, self.uqff_reader.clone()));
         }
         let vb = crate::utils::varbuilder_utils::from_mmaped_safetensors(
-            self.paths.get_weight_filenames().to_vec(),
+            self.files.to_vec(),
             Some(self.dtype),
             self.device,
             self.layer_devices.clone(),
@@ -1545,6 +1568,7 @@ pub(crate) struct LoadSession {
     pub available_devices: Vec<Device>,
     pub uqff_reader: Option<Arc<UqffReader>>,
     pub weight_source: Option<Arc<dyn QuantizedWeightSource>>,
+    pub weight_files: Vec<PathBuf>,
     pub max_kv_tokens: Option<usize>,
     pub prompt_chunk_tokens: Option<usize>,
     pub pipeline_mapper: Box<dyn DeviceMapper + Send + Sync>,
@@ -1628,6 +1652,8 @@ pub(crate) fn open_load_session(
     let distributed = tensor_parallelism.is_enabled();
     let moe_expert_cache = moe_expert_cache
         .filter(|_| (device.is_cuda() || device.is_vulkan()) && !write_uqff && !distributed);
+    let own_uqff_files = uqff_files.filter(|_| prepared_weight_source.is_none());
+    let weight_files = plain_weight_files(paths, own_uqff_files, matformer.is_some())?;
     let WeightSources {
         uqff_reader,
         prepared: prepared_weight_source,
@@ -1691,7 +1717,7 @@ pub(crate) fn open_load_session(
                 prepared_weight_source: prepared_weight_source.as_ref(),
                 topology: settings.topology,
                 organization: settings.organization,
-                weight_filenames: paths.get_weight_filenames(),
+                weight_filenames: &weight_files,
                 has_lora,
                 matformer: matformer.as_ref().filter(|_| matformer_sizing),
                 non_mapped_unpacked,
@@ -1785,6 +1811,7 @@ pub(crate) fn open_load_session(
             available_devices,
             uqff_reader,
             weight_source,
+            weight_files,
             max_kv_tokens,
             prompt_chunk_tokens,
             pipeline_mapper,
@@ -1901,7 +1928,7 @@ pub(crate) fn load_model<L: BuildModel + ?Sized>(
     let loading_isq = session.plan.loading_isq;
     let distributed = session.tensor_parallelism.is_enabled();
     let weights = WeightFiles {
-        paths,
+        files: &session.weight_files,
         dtype: session.dtype,
         device: &session.plan.load_device,
         layer_devices: session.layer_devices.clone(),
@@ -1941,7 +1968,7 @@ pub(crate) fn load_model<L: BuildModel + ?Sized>(
                     Some((weights, _)) => {
                         distributed::DistributedWeightSource::Prepared(weights.clone())
                     }
-                    None => distributed::DistributedWeightSource::Paths(paths),
+                    None => distributed::DistributedWeightSource::Files(&session.weight_files),
                 },
             })?;
         let sharded = match session.uqff_reader.clone() {

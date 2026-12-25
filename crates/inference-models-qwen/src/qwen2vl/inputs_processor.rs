@@ -21,6 +21,7 @@ use crate::media_inputs::{
         MultimodalInputsProcessor,
     },
     video::VideoInput,
+    vision_common::image_tokens_within,
 };
 use crate::paged_attention::{
     PagedAttentionMeta,
@@ -541,6 +542,13 @@ impl QwenVlSpec for Qwen2VLImageProcessor {
 qwen_vl_inputs_processor!(Qwen2VLImageProcessor);
 
 impl Qwen2VLImageProcessor {
+    /// The tokens of the longest image `config` lets through; `None` where it sets no limit.
+    pub fn longest_image_tokens(&self, config: &PreProcessorConfig) -> Option<usize> {
+        let cell = config.patch_size? * config.merge_size?;
+        let max_tokens = config.max_pixels? / cell.pow(2);
+        Some(image_tokens_within(max_tokens, cell, self.max_edge))
+    }
+
     // patches and t,h,w
     fn preprocess_inner(
         &self,

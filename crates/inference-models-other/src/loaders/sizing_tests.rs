@@ -2,8 +2,12 @@
 
 use serde_json::{Value, json};
 
+use image::RgbImage;
 use inference_nn::{
-    media_inputs::preprocessor_config::PreProcessorConfig,
+    media_inputs::{
+        image_prompt::{ImagePrompt, PromptToken},
+        preprocessor_config::PreProcessorConfig,
+    },
     paged_attention::{
         CacheMemoryReservations, MemoryGpuConfig, PagedCacheLayers, PagedCacheType, SlidingDemand,
         calculate_cache_config,
@@ -13,6 +17,10 @@ use inference_nn::{
 use inference_tensor::{DType, Device};
 
 use super::*;
+use crate::{
+    cohere::{inputs_processor::Cohere2ImagePrompt, vision::Cohere2VisionConfig},
+    step3p5::{inputs_processor::StepImagePrompt, vision::Step3p7Config},
+};
 
 const HIDDEN: usize = 64;
 const HEADS: usize = 4;
@@ -190,4 +198,62 @@ fn a_sliding_pool_holds_the_longest_image() {
     assert_eq!(mimo_v2_pool(short, None), (128 + 4096) / BLOCK + 2);
     // memory for fewer tokens than the image has
     assert_eq!(mimo_v2_pool(MemoryGpuConfig::MbAmount(64), None), USUAL);
+}
+
+/// The tokens between the first placeholder `prompt` makes of an image and the last, both counted.
+fn image_span(prompt: &dyn ImagePrompt, config: &PreProcessorConfig, sides: (u32, u32)) -> usize {
+    let image = RgbImage::new(sides.0, sides.1).into();
+    let tokens = prompt.prepare(&image, config).unwrap().tokens;
+    let is_placeholder = |token: &PromptToken| *token == prompt.placeholder();
+    let first = tokens.iter().position(is_placeholder).unwrap();
+    tokens.iter().rposition(is_placeholder).unwrap() + 1 - first
+}
+
+const STEP_3P7: &str = include_str!("../step3p5/published_config.json");
+
+#[test]
+fn step3p7_names_its_longest_image() {
+    let config = PreProcessorConfig::default();
+    let longest = Step3p7Loader.longest_image_tokens(STEP_3P7, &config, None);
+    let longest = longest.unwrap().unwrap();
+    // 95 crops of 81 tokens in a column, then the whole image's 169
+    assert_eq!(longest, 95 * (81 + 2) + 94 + 169);
+
+    let cfg = Step3p7Config::from_json(STEP_3P7)
+        .unwrap()
+        .step_vl()
+        .unwrap();
+    let span = |sides| image_span(&StepImagePrompt::new(&cfg), &config, sides);
+    assert_eq!(span((32, 3024)), longest);
+    for sides in [(3024, 32), (3024, 3024), (728, 32), (400, 300)] {
+        assert!(span(sides) < longest, "{sides:?}");
+    }
+}
+
+#[test]
+fn command_a_names_its_longest_image() {
+    // Command A Plus's, and in the parts read here Command A Vision's
+    let config = json!({
+        "downsample_factor": 2, "max_splits_per_img": 12, "image_token_id": 255031,
+        "text_config": {
+            "vocab_size": 262144, "hidden_size": 4096, "intermediate_size": 4096, "num_hidden_layers": 32,
+            "num_attention_heads": 128,
+        },
+        "vision_config": {
+            "hidden_act": "gelu_pytorch_tanh", "hidden_size": 1152, "image_size": 512, "intermediate_size": 4304,
+            "num_attention_heads": 16, "num_channels": 3, "num_hidden_layers": 27, "patch_size": 16,
+        },
+    })
+    .to_string();
+    let prompt = Cohere2ImagePrompt::new(&Cohere2VisionConfig::from_json(&config).unwrap());
+    // `max_patches` of the processor config and the longest image it makes: every tile's 256 tokens and line break
+    for (max_tiles, tiles) in [(12, 12 + 1), (4, 4 + 1), (1, 1)] {
+        let json = json!({"max_patches": max_tiles, "resample": 3}).to_string();
+        let processor = PreProcessorConfig::from_processor_config_json(&json).unwrap();
+        let longest = Cohere2VisionLoader.longest_image_tokens(&config, &processor, None);
+        assert_eq!(longest.unwrap(), Some(tiles * 257 - 1));
+        let made = [(2048, 1536), (1024, 1024), (300, 200)];
+        let made = made.map(|sides| image_span(&prompt, &processor, sides));
+        assert_eq!(made.into_iter().max(), Some(tiles * 257 - 1));
+    }
 }

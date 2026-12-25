@@ -20,6 +20,11 @@ const PIXELS: PixelDefaults = PixelDefaults {
     filter: PilFilter::Bicubic,
 };
 
+/// The tiles the tower reads of an image cut into `tiles`: one more shows all of it.
+fn with_thumbnail(tiles: usize) -> usize {
+    tiles + usize::from(tiles > 1)
+}
+
 pub struct Cohere2ImagePrompt {
     image_token: PromptToken,
     tile: usize,
@@ -35,6 +40,20 @@ impl Cohere2ImagePrompt {
             max_tiles: cfg.max_splits_per_img,
             tokens_per_tile: cfg.tokens_per_tile(),
         }
+    }
+
+    fn max_tiles(&self, config: &PreProcessorConfig) -> usize {
+        config.max_patches.unwrap_or(self.max_tiles)
+    }
+
+    /// The tokens from the first of its placeholders to the last where an image is read as `tiles`.
+    fn span(&self, tiles: usize) -> usize {
+        (tiles * (self.tokens_per_tile + 1)).saturating_sub(1)
+    }
+
+    /// The tokens of the longest image it makes.
+    pub fn longest_image_tokens(&self, config: &PreProcessorConfig) -> usize {
+        self.span(with_thumbnail(self.max_tiles(config)))
     }
 
     /// The columns and rows of tiles the image fits with the least enlarging, or the least shrinking where none holds it.
@@ -80,7 +99,7 @@ impl ImagePrompt for Cohere2ImagePrompt {
         config: &PreProcessorConfig,
     ) -> anyhow::Result<PreparedImage> {
         let (width, height) = (image.width() as usize, image.height() as usize);
-        let max_tiles = config.max_patches.unwrap_or(self.max_tiles);
+        let max_tiles = self.max_tiles(config);
         if width == 0 || height == 0 || max_tiles == 0 {
             return Err(unusable_image(MODEL, image));
         }
@@ -94,7 +113,7 @@ impl ImagePrompt for Cohere2ImagePrompt {
                 rgb_tensor(&tile, config, &PIXELS)
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        if tiles.len() > 1 {
+        if with_thumbnail(tiles.len()) > tiles.len() {
             tiles.push(rgb_pixels(image, (self.tile, self.tile), config, &PIXELS)?);
         }
         let mut tokens = vec![PromptToken::Text(IMAGE_START)];

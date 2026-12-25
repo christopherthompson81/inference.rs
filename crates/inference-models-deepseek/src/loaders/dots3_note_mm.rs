@@ -34,7 +34,7 @@ impl ImageTextLoader for Dots3NoteMmLoader {
     ) -> Result<Option<usize>> {
         let cfg = Dots3NoteMmConfig::from_json(config)?;
         let processor = inputs_processor(&cfg, preprocessor, max_edge);
-        Ok(Some(processor.longest_image_tokens(preprocessor)))
+        Ok(processor.longest_image_tokens(preprocessor))
     }
 
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

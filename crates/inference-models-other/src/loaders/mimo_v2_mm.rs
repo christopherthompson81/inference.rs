@@ -35,7 +35,7 @@ impl ImageTextLoader for MimoV2MmLoader {
     ) -> Result<Option<usize>> {
         let cfg = MimoV2MmConfig::from_json(config)?;
         let processor = inputs_processor(&cfg, max_edge);
-        Ok(Some(processor.longest_image_tokens(preprocessor)))
+        Ok(processor.longest_image_tokens(preprocessor))
     }
 
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

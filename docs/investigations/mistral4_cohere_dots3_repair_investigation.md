@@ -363,3 +363,25 @@ an error, which takes the other prompts of that step with it.
 
 The sliding pool now holds the longest image the processor allows, for one request: MiMo V2 (8192 tokens) goes from 85 to 262 blocks, dots3-note (1296 tokens) keeps 137 at 4 sequences and goes from 35 to 59 when serving 1.
 Sizing, planner and tuner take the size from one function, and a memory set too small for it keeps the usual pool. Lib tests 1332 passed, dots3-note, MiMo and Gemma on the CPU and the first two on CUDA pass; the long clip is still refused.
+
+## Run 23 - 2026-12-24 23:21
+
+Question: which other models with a sliding window refuse their largest image when serving one sequence?
+
+Command: the published configs of each, and `names_its_longest_image` in the model crates, which holds what a loader says
+to the tokens the model's own processor makes of its largest image.
+
+| model | longest image, tokens | sliding window |
+|---|---|---|
+| Muse Glimmer 1.5 | 4096 | 2048 |
+| Muse Spark | 4096 | 2048 |
+| EXAONE 4.5 | 4096 | 4096 |
+| Command A Plus, Command A Vision | 3340 (13 tiles of 256, line breaks between) | 4096 |
+| Step 3.7 | 8148 (a 32 x 3024 strip in 95 crops) | 512 |
+
+Finding: all of them, Muse Spark and Command A Vision too. Their loaders now say. The configs of these two are gated and
+were read from open copies. Step's longest is a strip, not a square: 3024 x 3024 makes 36 crops. The value holds for images
+Step's processor does not shrink; a thinner strip than 32 pixels could give more and is still refused.
+
+Implication: the pool grows only where one sequence is served and there is memory for it. Not covered: Gemma 4 with a
+raised `max_soft_tokens`.

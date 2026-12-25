@@ -3,7 +3,7 @@
 use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{any::Any, sync::Arc};
 
-use image::{DynamicImage, GenericImageView, Rgba, RgbaImage, imageops};
+use image::{DynamicImage, GenericImageView};
 use inference_tensor::{Device, Result, Tensor};
 use inference_vision::{ApplyTransforms, PilFilter, Rescale, ToTensorNoNorm, Transforms};
 use tokenizers::Tokenizer;
@@ -85,14 +85,9 @@ fn unified_patch_positions(ph: usize, pw: usize, capacity: usize) -> Result<Vec<
     Ok(positions)
 }
 
+// drops any alpha, as Pillow's `convert("RGB")` does
 fn convert_to_rgb(image: &DynamicImage) -> DynamicImage {
-    if !image.color().has_alpha() {
-        return DynamicImage::ImageRgb8(image.to_rgb8());
-    }
-    let (width, height) = image.dimensions();
-    let mut background = RgbaImage::from_pixel(width, height, Rgba([u8::MAX; 4]));
-    imageops::overlay(&mut background, &image.to_rgba8(), 0, 0);
-    DynamicImage::ImageRgba8(background).into_rgb8().into()
+    image.to_rgb8().into()
 }
 
 /// The height and width the published processor resizes an image to: its aspect ratio within `max_patches` patches, in
@@ -1626,22 +1621,53 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use image::{DynamicImage, Rgba, RgbaImage};
+    use image::{Rgb, RgbImage, Rgba, RgbaImage};
+
+    // 2x2 palette PNG by Pillow with the alphas 0, 128, 255 and 255, whose `convert("RGB")` gives `PALETTE`
+    #[rustfmt::skip]
+    const PALETTE_PNG: [u8; 107] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x02, 0x03, 0x00, 0x00, 0x00, 0x0f, 0xd8, 0xe5,
+        0xb7, 0x00, 0x00, 0x00, 0x0c, 0x50, 0x4c, 0x54, 0x45, 0x0a, 0x14, 0x1e, 0xc8, 0x64, 0x32, 0x00,
+        0xff, 0x00, 0x5a, 0x5a, 0xc8, 0xee, 0x70, 0xf1, 0x39, 0x00, 0x00, 0x00, 0x02, 0x74, 0x52, 0x4e,
+        0x53, 0x00, 0x80, 0x9b, 0x2b, 0x4e, 0x18, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0xda, 0x63, 0x10, 0x60, 0xd8, 0x00, 0x00, 0x00, 0xe4, 0x00, 0xc1, 0x19, 0x55, 0x3b, 0xfb, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    const PALETTE: [[u8; 3]; 4] = [[10, 20, 30], [200, 100, 50], [0, 255, 0], [90, 90, 200]];
+    const ALPHAS: [u8; 4] = [0, 128, u8::MAX, u8::MAX];
 
     #[test]
-    fn convert_to_rgb_composites_alpha_on_white() {
-        let image = DynamicImage::ImageRgba8(RgbaImage::from_fn(2, 1, |x, _| {
-            if x == 0 {
-                Rgba([10, 20, 30, 0])
-            } else {
-                Rgba([10, 20, 30, u8::MAX])
-            }
-        }));
+    fn images_lose_their_alpha_and_keep_their_colors() {
+        let at = |x: u32, y: u32| (2 * y + x) as usize;
+        let opaque = RgbImage::from_fn(2, 2, |x, y| Rgb(PALETTE[at(x, y)]));
+        let translucent = RgbaImage::from_fn(2, 2, |x, y| {
+            let [r, g, b] = PALETTE[at(x, y)];
+            Rgba([r, g, b, ALPHAS[at(x, y)]])
+        });
+        let palette = image::load_from_memory(&PALETTE_PNG).unwrap();
+        assert_eq!(palette, DynamicImage::ImageRgba8(translucent.clone()));
 
-        let rgb = convert_to_rgb(&image).into_rgb8();
-
-        assert_eq!(rgb.get_pixel(0, 0).0, [u8::MAX; 3]);
-        assert_eq!(rgb.get_pixel(1, 0).0, [10, 20, 30]);
+        let config = PreProcessorConfig::default();
+        for is_unified in [false, true] {
+            let mut processor = unified_test_processor();
+            processor.is_unified = is_unified;
+            let pixels = |image: DynamicImage| {
+                let images = vec![image];
+                let pixels = if is_unified {
+                    let media = processor.preprocess_unified_images(images, &config, &Device::Cpu);
+                    media.unwrap().0
+                } else {
+                    let media =
+                        processor.preprocess(images, Vec::new(), &config, &Device::Cpu, (1, 1));
+                    media.unwrap().pixel_values
+                };
+                pixels.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+            };
+            let expected = pixels(opaque.clone().into());
+            assert_eq!(pixels(translucent.clone().into()), expected);
+            assert_eq!(pixels(palette.clone()), expected);
+        }
     }
 
     fn unified_test_processor() -> Gemma4ImageProcessor {

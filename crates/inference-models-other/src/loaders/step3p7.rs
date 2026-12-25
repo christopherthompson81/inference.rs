@@ -1,6 +1,11 @@
 use super::*;
 
-use crate::step3p5::vision::{self, LM_HEAD, Step3VlConfig, Step3p7Config, StepVl, TEXT};
+use inference_nn::media_inputs::preprocessor_config::PreProcessorConfig;
+
+use crate::step3p5::{
+    inputs_processor::StepImagePrompt,
+    vision::{self, LM_HEAD, Step3VlConfig, Step3p7Config, StepVl, TEXT},
+};
 
 /// `MultimodalModelLoader` for StepFun Step-3.7-Flash (`Step3p7ForConditionalGeneration`).
 pub struct Step3p7Loader;
@@ -27,6 +32,16 @@ macro_rules! step_vl_loader {
         impl ImageTextLoader for $loader {
             fn layout(&self, config: &str) -> Result<ImageTextLayout> {
                 Ok(layout(<$config>::from_json(config)?.step_vl()?))
+            }
+
+            fn longest_image(
+                &self,
+                config: &str,
+                _preprocessor: &PreProcessorConfig,
+                _max_edge: Option<u32>,
+            ) -> Result<Option<usize>> {
+                let cfg = <$config>::from_json(config)?.step_vl()?;
+                Ok(Some(StepImagePrompt::new(&cfg).longest_image_tokens()))
             }
 
             fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

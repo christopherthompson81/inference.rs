@@ -1,7 +1,10 @@
 use super::{cohere::CohereLayers, *};
 
+use inference_nn::media_inputs::preprocessor_config::PreProcessorConfig;
+
 use crate::cohere::{
     Generation,
+    inputs_processor::Cohere2ImagePrompt,
     vision::{self, Cohere2VisionConfig, LM_HEAD, TEXT},
 };
 
@@ -30,6 +33,18 @@ impl ImageTextLoader for Cohere2VisionLoader {
 
     fn half_split_rope(&self) -> bool {
         false
+    }
+
+    fn longest_image(
+        &self,
+        config: &str,
+        preprocessor: &PreProcessorConfig,
+        _max_edge: Option<u32>,
+    ) -> Result<Option<usize>> {
+        let cfg = Cohere2VisionConfig::from_json(config)?;
+        Ok(Some(
+            Cohere2ImagePrompt::new(&cfg).longest_image_tokens(preprocessor),
+        ))
     }
 
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

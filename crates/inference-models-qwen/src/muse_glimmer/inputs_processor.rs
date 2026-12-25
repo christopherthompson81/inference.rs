@@ -19,6 +19,7 @@ use crate::media_inputs::{
         ModelInputs, MultimodalInputsProcessor, TextInputs,
     },
     video::{VideoInput, evenly_spaced_frames},
+    vision_common::image_tokens_within,
 };
 use crate::paged_attention::{
     PagedAttentionMeta,
@@ -165,6 +166,14 @@ impl MuseGlimmerImageProcessor {
             )?,
             max_edge,
         })
+    }
+
+    /// The tokens of the longest image it makes; `None` where it resizes none.
+    pub fn longest_image_tokens(&self) -> Option<usize> {
+        let settings = &self.settings;
+        let cell = settings.patch_size * settings.merge_size;
+        (settings.do_resize)
+            .then(|| image_tokens_within(settings.max_image_tokens, cell, self.max_edge))
     }
 }
 
@@ -962,6 +971,10 @@ impl MuseGlimmerImageProcessor {
 impl FrameReader for MuseGlimmerImageProcessor {
     fn image(&self, image: &DynamicImage) -> Result<FramePatches> {
         self.image_patches(image.clone(), &Device::Cpu)
+    }
+
+    fn longest_image_tokens(&self) -> Option<usize> {
+        self.longest_image_tokens()
     }
 
     fn video(&self, video: &VideoInput) -> Result<(FramePatches, Vec<f64>)> {
