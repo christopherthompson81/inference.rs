@@ -1,4 +1,5 @@
 use inference_quant::QuantizedConfig;
+use serde::de::Error;
 
 use crate::decoder::DecoderSpec;
 use crate::layers::{Activation, Llama3RopeConfig};
@@ -73,6 +74,25 @@ pub struct LLaVAVisionConfig {
 }
 
 impl Config {
+    /// Reads a config of the towers LLaVA 1.5 and LLaVA-NeXT have here, naming the ones another checkpoint asks for.
+    pub fn from_json(json: &str) -> serde_json::Result<Self> {
+        let config: serde_json::Value = serde_json::from_str(json)?;
+        for (section, supported) in [
+            ("vision_config", &["clip_vision_model"][..]),
+            ("text_config", &["llama", "mistral"][..]),
+        ] {
+            if let Some(model_type) = config[section]["model_type"].as_str()
+                && !supported.contains(&model_type)
+            {
+                return Err(serde_json::Error::custom(format!(
+                    "LLaVA with a `{model_type}` {section} is not supported, only {}",
+                    supported.join(" or ")
+                )));
+            }
+        }
+        serde_json::from_value(config)
+    }
+
     /// The language model's decoder: Llama's or Mistral's, as the text config names it.
     pub fn decoder_spec(&self) -> inference_tensor::Result<DecoderSpec> {
         match self.text_config.model_type.as_str() {

@@ -15,8 +15,8 @@ use tokenizers::Tokenizer;
 use super::config::Config as LLaVAConfig;
 use super::model::LLaVAVisionSpecificArgs;
 use super::utils::{
-    LLaVAImageProcessor, calculate_unpad, divide_to_samples, expand2square,
-    get_anyres_image_grid_shape, get_num_samples, resize_and_pad_image, select_best_resolution,
+    LLaVAImageProcessor, divide_to_samples, expand2square, get_anyres_image_grid_shape,
+    get_num_samples, resize_and_pad_image, select_best_resolution, unpadded_grid,
 };
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
@@ -66,10 +66,13 @@ impl LLaVAInputProcessor {
             return patch_per_side * patch_per_side;
         }
         let image_grid_pinpoints = cfg.image_grid_pinpoints.clone().unwrap();
-        let anyres_grid_shape =
+        let (cols, rows) =
             get_anyres_image_grid_shape(image_size, &image_grid_pinpoints, patch_size as u32);
-        let unpad_shape = calculate_unpad(anyres_grid_shape, image_size);
-        patch_per_side * patch_per_side + (unpad_shape.0 as usize + 1) * (unpad_shape.1 as usize)
+        let (rows, cols) = unpadded_grid(
+            (rows as usize, cols as usize),
+            (image_size.1 as usize, image_size.0 as usize),
+        );
+        patch_per_side * patch_per_side + (cols + 1) * rows
     }
 
     fn num_image_samples(&self, image: &DynamicImage, config: &PreProcessorConfig) -> usize {
@@ -585,7 +588,12 @@ impl ImagePreProcessor for LLaVAInputProcessor {
         };
         assert!(videos.is_empty());
 
-        let resized_size = *config.size.as_ref().unwrap().get("shortest_edge").unwrap() as usize;
+        let size = config.size.as_ref();
+        let Some(&resized_size) = size.and_then(|size| size.get("shortest_edge")) else {
+            inference_tensor::bail!(
+                "LLaVA image processor config needs `size.shortest_edge`, it has `size` {size:?}"
+            );
+        };
         let image = &DynamicImage::ImageRgb8(images[0].to_rgb8());
         let original_size = image.dimensions();
         let filter = config.filter(PilFilter::Bicubic)?;
@@ -604,8 +612,8 @@ impl ImagePreProcessor for LLaVAInputProcessor {
             let image_padded = resize_and_pad_image(image, (width, height), filter);
             let mut samples = vec![inference_vision::resize_exact(
                 image,
-                resized_size as u32,
-                resized_size as u32,
+                resized_size,
+                resized_size,
                 filter,
             )];
             samples.extend(divide_to_samples(
@@ -628,7 +636,7 @@ impl ImagePreProcessor for LLaVAInputProcessor {
                 LLaVAImageProcessor::process_one_image(
                     x,
                     config,
-                    resized_size as u32,
+                    resized_size,
                     filter,
                     DType::BF16,
                     device,
@@ -672,6 +680,34 @@ mod tests {
     use super::*;
     use crate::paged_attention::block_hash::MultimodalAttentionPolicy;
     use crate::vision::multimodal_layout::MultimodalEncoderOutputs;
+
+    #[test]
+    fn a_size_without_a_shortest_edge_is_an_error() {
+        let config = serde_json::json!({
+            "projector_hidden_act": "gelu",
+            "text_config": {"max_position_embeddings": 64, "model_type": "llama", "rms_norm_eps": 1e-5},
+            "vision_config": {
+                "hidden_size": 64, "image_size": 384, "intermediate_size": 64, "num_attention_heads": 1,
+                "num_hidden_layers": 1, "patch_size": 14,
+            },
+            "vision_feature_layer": -1,
+            "vision_feature_select_strategy": "full",
+        });
+        let config = LLaVAConfig::from_json(&config.to_string()).unwrap();
+        let size = r#"{"size": {"height": 384, "width": 384}}"#;
+        let preprocessor = PreProcessorConfig::from_processor_config_json(size).unwrap();
+        let error = LLaVAInputProcessor::new(config, false)
+            .preprocess(
+                vec![DynamicImage::new_rgb8(4, 4)],
+                Vec::new(),
+                &preprocessor,
+                &Device::Cpu,
+                (1, 1),
+            )
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("shortest_edge"), "{error}");
+    }
 
     fn feature(item_range: Range<usize>) -> MultiModalFeature {
         MultiModalFeature {

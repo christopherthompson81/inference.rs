@@ -55,7 +55,6 @@ inference_nn::json_config!(
     llama4::config::Llama4Config,
     llama::Config,
     llada::LladaConfig,
-    llava::config::Config,
     minicpm::MiniCpmConfig,
     mistral3::config::Mistral3Config,
     mistral::Config,
