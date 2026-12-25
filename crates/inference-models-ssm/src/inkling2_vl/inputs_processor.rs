@@ -3,8 +3,9 @@
 use inference_nn::prompt_text::encode_prompt;
 use std::{any::Any, ops::Range, sync::Arc};
 
-use image::{DynamicImage, RgbImage, imageops::FilterType};
+use image::{DynamicImage, RgbImage};
 use inference_tensor::{Device, Result, Tensor};
+use inference_vision::pil_resize_rgb_bicubic;
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
@@ -79,12 +80,7 @@ impl Inkling2VlInputsProcessor {
         while cols * rows > self.max_cells {
             if cols >= rows { cols -= 1 } else { rows -= 1 }
         }
-        image::imageops::resize(
-            &image,
-            (cols * cell) as u32,
-            (rows * cell) as u32,
-            FilterType::CatmullRom,
-        )
+        pil_resize_rgb_bicubic(&image, cols * cell, rows * cell)
     }
 
     fn preprocess(&self, images: &[DynamicImage], device: &Device) -> Result<Preprocessed> {

@@ -3367,6 +3367,8 @@ class KimiK3(SmallVlm):
                 "<|user|>": "<|close|>", "<|endoftext|>": "<|sep|>", "<|observation|>": "<|media_pad|>"}
     ADDED = ["<|media_begin|>", "<|media_content|>", "<|media_end|>"]
     GGUF_PRE = "kimi-k2"
+    # the middle one is past the 512 patches a side may have, the only published limit a small test can reach
+    IMAGES = [(150, 90), (7200, 26), (70, 300)]
     PIXELS = False
     WIDTH, QKV_WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH, POSITIONS = 32, 48, 3, 3, 64, 14, 6
     # 128 wide heads as published are beyond a tiny file; the CUDA kernels take 64 too

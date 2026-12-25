@@ -970,16 +970,12 @@ impl QuantizedConfig {
 #[derive(Debug, Clone)]
 pub enum QuantMethodConfig {
     GptqAwq {
-        bits: i32,
-        use_exllama: bool,
         q_weight: Tensor,
         qzeros: Option<Tensor>,
         scales: Tensor,
-        g_idx: Option<Tensor>,
+        order: Option<Tensor>,
         bias: Option<Tensor>,
-        workspace: Option<Tensor>,
-        is_marlin: bool,
-        is_awq: bool,
+        workspace: Tensor,
     },
     Gguf {
         q_weight: Arc<QTensor>,

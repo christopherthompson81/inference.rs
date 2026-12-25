@@ -3,9 +3,9 @@
 use inference_nn::prompt_text::{encode_prompt, sequence_prompt};
 use std::{any::Any, ops::Range, sync::Arc};
 
-use image::{DynamicImage, GenericImageView, imageops::FilterType};
+use image::{DynamicImage, GenericImageView};
 use inference_tensor::{Device, IndexOp, Result, Tensor};
-use inference_vision::{ApplyTransforms, Normalize, ToTensor, Transforms};
+use inference_vision::{ApplyTransforms, Normalize, ToTensor, Transforms, pil_resize_rgb_bicubic};
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
@@ -745,26 +745,18 @@ impl MiniCpmOImageProcessor {
 
         let dims = image.dimensions();
         let (w, h) = (dims.0 as usize, dims.1 as usize);
+        let rgb = image.to_rgb8();
+        let resize = |(w, h)| DynamicImage::ImageRgb8(pil_resize_rgb_bicubic(&rgb, w, h));
 
         let best_grid = self.get_sliced_grid((w, h), max_slice_nums, scale_resolution, false);
 
         let (source_images, patches) = if let Some(best_grid) = best_grid {
             // Source image, down-sampling and ensure divided by patch_size
             let best_resize = self.find_best_resize((w, h), scale_resolution, patch_size, false);
-            let source_image = inference_vision::resize_exact(
-                image,
-                best_resize.0 as u32,
-                best_resize.1 as u32,
-                FilterType::CatmullRom,
-            );
+            let source_image = resize(best_resize);
             let refine_size =
                 self.get_refine_size((w, h), best_grid, scale_resolution, patch_size, true);
-            let refine_image = inference_vision::resize_exact(
-                image,
-                refine_size.0 as u32,
-                refine_size.1 as u32,
-                FilterType::CatmullRom,
-            );
+            let refine_image = resize(refine_size);
             let patches = self
                 .split_to_patches(&refine_image, best_grid)
                 .into_iter()
@@ -775,12 +767,7 @@ impl MiniCpmOImageProcessor {
         } else {
             // Don't need to slice, upsample
             let best_size = self.find_best_resize((w, h), scale_resolution, patch_size, true);
-            let source_images = inference_vision::resize_exact(
-                image,
-                best_size.0 as u32,
-                best_size.1 as u32,
-                FilterType::CatmullRom,
-            );
+            let source_images = resize(best_size);
 
             (source_images, vec![])
         };
@@ -997,6 +984,7 @@ impl ImagePreProcessor for MiniCpmOImageProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{Rgb, RgbImage};
 
     const TOKEN_IDS: MiniCpmOTokenIds = MiniCpmOTokenIds {
         image_start: 1,
@@ -1127,5 +1115,74 @@ mod tests {
             processor.get_refine_size((1600, 900), (2, 1), 448, 14, true),
             (840, 476)
         );
+    }
+
+    // `picture` and `show` of scripts/resize_pixels_reference.py, which printed the colors below
+    fn picture(width: u32, height: u32) -> DynamicImage {
+        let rgb = RgbImage::from_fn(width, height, |x, y| {
+            let blocks = if (x / 5 + y / 7) % 2 == 0 {
+                230
+            } else {
+                x * y % 200
+            };
+            Rgb([7 * x + 3 * y, blocks, x * x + 5 * y].map(|c| (c % 256) as u8))
+        });
+        DynamicImage::ImageRgb8(rgb)
+    }
+
+    fn diagonal(image: &RgbImage) -> [[u8; 3]; 8] {
+        let (width, height) = image.dimensions();
+        std::array::from_fn(|i| {
+            let i = i as u32;
+            image.get_pixel(i * (width - 1) / 7, i * (height - 1) / 7).0
+        })
+    }
+
+    #[test]
+    fn slices_resize_as_in_the_published_processor() {
+        let processor = MiniCpmOImageProcessor::new(PreProcessorConfig::default());
+        let slices = processor.get_sliced_images(
+            &picture(700, 420),
+            DEFAULT_MAX_SLICE_NUMS,
+            DEFAULT_SCALE_RESOLUTION,
+            DEFAULT_PATCH_SIZE,
+        );
+        let colors = slices
+            .iter()
+            .map(|slice| diagonal(&slice.to_rgb8()))
+            .collect::<Vec<_>>();
+        let expected = [
+            [
+                [1, 230, 1],
+                [101, 87, 117],
+                [213, 204, 54],
+                [69, 225, 167],
+                [181, 155, 137],
+                [37, 37, 131],
+                [149, 220, 163],
+                [48, 230, 173],
+            ],
+            [
+                [0, 230, 0],
+                [8, 103, 143],
+                [26, 229, 152],
+                [44, 223, 59],
+                [62, 165, 95],
+                [80, 58, 18],
+                [98, 225, 58],
+                [116, 223, 251],
+            ],
+            [
+                [146, 221, 137],
+                [154, 146, 2],
+                [172, 228, 210],
+                [190, 225, 38],
+                [208, 20, 0],
+                [226, 109, 98],
+                [245, 227, 85],
+                [0, 230, 204],
+            ],
+        ];
+        assert_eq!(colors, expected);
     }
 }

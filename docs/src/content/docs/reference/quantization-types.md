@@ -239,8 +239,10 @@ inference run --format plain -m <gptq-or-awq-repo>
 
 inference.rs detects the quantization from the model's config. No `--quant` or `--isq` required.
 
-CUDA runs them on their own kernels. On the CPU and Vulkan, 4-bit weights in group order load as Q4_1 blocks; act-order
-(shuffled `g_idx`) and 2- or 8-bit weights load dense in the model's dtype. 3-bit GPTQ runs on CUDA only.
+GPTQ loads at 2, 3, 4 and 8 bits, AWQ at 4. CUDA runs AWQ and symmetric 4-bit GPTQ, act-order (shuffled `g_idx`)
+included, on Marlin's kernels where the groups are 64 or 128 inputs. Everything else loads the same way on every device:
+up to 4 bits in group order as Q4_1 blocks, symmetric 8-bit weights in group order as Q8_0 blocks, and act-order weights
+or 8 bits with zero points dense in the model's dtype.
 
 See the [quantization guide](/guides/quantization/quantize-a-model/) for format selection.
 

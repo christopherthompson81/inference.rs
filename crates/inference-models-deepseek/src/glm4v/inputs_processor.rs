@@ -10,9 +10,9 @@
 
 use std::{any::Any, sync::Arc};
 
-use image::imageops::FilterType;
 use image::{DynamicImage, RgbImage};
 use inference_tensor::{Device, Result};
+use inference_vision::pil_resize_rgb_bicubic;
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
@@ -148,18 +148,13 @@ fn pixel_bound(
         .unwrap_or(default)
 }
 
-fn resize_frame(img: &DynamicImage, target_h: usize, target_w: usize) -> RgbImage {
+pub(crate) fn resize_frame(img: &DynamicImage, target_h: usize, target_w: usize) -> RgbImage {
     let rgb = img.to_rgb8();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     if (h, w) == (target_h, target_w) {
         rgb
     } else {
-        image::imageops::resize(
-            &rgb,
-            target_w as u32,
-            target_h as u32,
-            FilterType::CatmullRom,
-        )
+        pil_resize_rgb_bicubic(&rgb, target_w, target_h)
     }
 }
 

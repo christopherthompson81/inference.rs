@@ -258,7 +258,7 @@ extern "C" void gptq_marlin_repack(void *weight, void *perm, void *out,
   // Verify compatibility with marlin tile of 16x64
   assert(size_k % tile_k_size == 0);
   assert(size_n % tile_n_size == 0);
-  assert(num_bits == 4 || num_bits == 8);
+  assert(num_bits == 4);
   const int pack_factor = 32 / num_bits;
 
   bool has_perm = true;
@@ -280,10 +280,7 @@ extern "C" void gptq_marlin_repack(void *weight, void *perm, void *out,
 
   if (false) {
   }
-  CALL_IF2(4, false)
   CALL_IF2(4, true)
-  CALL_IF2(8, false)
-  CALL_IF2(8, true)
   else {
     assert(false);
   }
@@ -488,8 +485,7 @@ extern "C" void awq_marlin_repack(void *in, void *perm, void *out, int k, int n,
   CHECK(size_n % marlin::tile_n_size == 0, "size_n = ", size_n,
         " is not divisible by tile_n_size = ", marlin::tile_n_size);
 
-  CHECK(num_bits == 4 || num_bits == 8,
-        "num_bits must be 4 or 8. Got = ", num_bits);
+  CHECK(num_bits == 4, "num_bits must be 4. Got = ", num_bits);
   cudaStream_t stream = (cudaStream_t)stream_;
 
   uint32_t const *weight_ptr = reinterpret_cast<uint32_t const *>(in);
@@ -505,7 +501,6 @@ extern "C" void awq_marlin_repack(void *in, void *perm, void *out, int k, int n,
   if (false) {
   }
   CALL_IF3(4)
-  CALL_IF3(8)
   else {
     CHECK(false, "Unsupported repack config: num_bits = ", num_bits);
   }

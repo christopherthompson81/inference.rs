@@ -5,9 +5,9 @@
 
 use std::{any::Any, sync::Arc};
 
-use image::imageops::FilterType;
 use image::{DynamicImage, Rgb, RgbImage};
 use inference_tensor::{Device, Result, Tensor};
+use inference_vision::pil_resize_rgb_bicubic;
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
@@ -128,7 +128,7 @@ pub(crate) fn video_size(
     )
 }
 
-fn resize_and_pad_frame(
+pub(crate) fn resize_and_pad_frame(
     img: &DynamicImage,
     num_frames: usize,
     target_h: usize,
@@ -151,12 +151,7 @@ fn resize_and_pad_frame(
         .min(target_w)
         .max(1);
     let resized = if (content_h, content_w) != (height, width) {
-        image::imageops::resize(
-            &rgb,
-            content_w as u32,
-            content_h as u32,
-            FilterType::CatmullRom,
-        )
+        pil_resize_rgb_bicubic(&rgb, content_w, content_h)
     } else {
         rgb
     };

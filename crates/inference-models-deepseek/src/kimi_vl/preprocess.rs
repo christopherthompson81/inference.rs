@@ -4,7 +4,7 @@
 
 use image::{DynamicImage, Rgb, RgbImage};
 use inference_tensor::{Device, Result, Tensor};
-use inference_vision::pil_resize_bicubic;
+use inference_vision::pil_resize_rgb_bicubic;
 
 use super::config::KimiVlVariant;
 use crate::media_inputs::video::VideoFrameSampling;
@@ -92,10 +92,7 @@ fn resize_and_pad(
     let resized = if rgb.width() as usize == new_w && rgb.height() as usize == new_h {
         rgb
     } else {
-        let size = (rgb.width() as usize, rgb.height() as usize);
-        let raw = pil_resize_bicubic(rgb.as_raw(), size, (new_w, new_h));
-        RgbImage::from_raw(new_w as u32, new_h as u32, raw)
-            .expect("the buffer holds width * height pixels")
+        pil_resize_rgb_bicubic(&rgb, new_w, new_h)
     };
     if pad_w == new_w && pad_h == new_h {
         return resized;

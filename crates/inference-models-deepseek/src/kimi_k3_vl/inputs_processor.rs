@@ -4,8 +4,9 @@
 
 use std::{any::Any, sync::Arc};
 
-use image::{DynamicImage, GenericImageView, Rgb, RgbImage, imageops::FilterType};
+use image::{DynamicImage, GenericImageView, Rgb, RgbImage, RgbaImage};
 use inference_tensor::{Device, Result, Tensor};
+use inference_vision::{PilFilter, pil_resize_rgb_bicubic, pil_resize_rgba};
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
@@ -128,6 +129,19 @@ fn composite_to_rgb(image: &DynamicImage, cfg: Option<&TransparentBgConfig>) -> 
     out
 }
 
+// as Pillow, which weighs the colors of an image with transparency by it
+fn resized(image: &DynamicImage, width: usize, height: usize) -> DynamicImage {
+    if !image.color().has_alpha() {
+        return pil_resize_rgb_bicubic(&image.to_rgb8(), width, height).into();
+    }
+    let rgba = image.to_rgba8();
+    let size = (rgba.width() as usize, rgba.height() as usize);
+    let pixels = pil_resize_rgba(rgba.as_raw(), size, (width, height), PilFilter::Bicubic);
+    RgbaImage::from_raw(width as u32, height as u32, pixels)
+        .expect("the buffer holds width * height pixels")
+        .into()
+}
+
 fn resize_and_pad(
     image: &DynamicImage,
     (new_h, new_w): (usize, usize),
@@ -136,19 +150,9 @@ fn resize_and_pad(
     fill_after_resize: bool,
 ) -> RgbImage {
     let resized = if fill_after_resize {
-        let img = if image.width() as usize == new_w && image.height() as usize == new_h {
-            image.clone()
-        } else {
-            image.resize_exact(new_w as u32, new_h as u32, FilterType::CatmullRom)
-        };
-        composite_to_rgb(&img, bg_cfg)
+        composite_to_rgb(&resized(image, new_w, new_h), bg_cfg)
     } else {
-        let rgb = composite_to_rgb(image, bg_cfg);
-        if rgb.width() as usize == new_w && rgb.height() as usize == new_h {
-            rgb
-        } else {
-            image::imageops::resize(&rgb, new_w as u32, new_h as u32, FilterType::CatmullRom)
-        }
+        pil_resize_rgb_bicubic(&composite_to_rgb(image, bg_cfg), new_w, new_h)
     };
     if pad_w == new_w && pad_h == new_h {
         return resized;

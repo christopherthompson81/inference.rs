@@ -2,8 +2,9 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-use image::{DynamicImage, Rgb, RgbImage, imageops::FilterType};
+use image::{DynamicImage, Rgb, RgbImage};
 use inference_tensor::{Device, Result, Tensor};
+use inference_vision::pil_resize_rgb_bicubic;
 
 use super::config::DeepseekV4VisionConfig;
 
@@ -152,7 +153,7 @@ fn resize_with_padding(img: &RgbImage, target_w: usize, target_h: usize) -> RgbI
     let new_h = ((orig_h * scale).round() as u32)
         .max(1)
         .min(target_h as u32);
-    let resized = image::imageops::resize(img, new_w, new_h, FilterType::CatmullRom);
+    let resized = pil_resize_rgb_bicubic(img, new_w as usize, new_h as usize);
     let mut canvas = RgbImage::from_pixel(target_w as u32, target_h as u32, Rgb(PAD_COLOR));
     let x_off = (target_w as u32 - new_w) / 2;
     let y_off = (target_h as u32 - new_h) / 2;
@@ -188,7 +189,7 @@ pub fn preprocess_image(
     let (best_h, best_w) = safe_resize(height, width, init_h, init_w, p, r, max_n_token);
 
     let resized = if max_wh > 0 && orig_w >= max_wh * orig_h {
-        image::imageops::resize(&rgb, best_w as u32, best_h as u32, FilterType::CatmullRom)
+        pil_resize_rgb_bicubic(&rgb, best_w, best_h)
     } else {
         resize_with_padding(&rgb, best_w, best_h)
     };

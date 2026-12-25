@@ -34,7 +34,7 @@ pub(crate) mod utils;
 pub use inpaint::{TeleaSchedule, inpaint_telea, telea_schedules};
 pub use ops::{get_resize_image_size, make_pixel_mask, pad};
 pub use pad::{pad_to_max_edge, pad_to_max_image_size};
-pub use pil::{PilFilter, pil_resize, pil_resize_bicubic, pil_resize_rgba_lanczos};
+pub use pil::{PilFilter, pil_resize, pil_resize_bicubic, pil_resize_rgb_bicubic, pil_resize_rgba};
 pub use resize::{resize_exact, resize_rgb8};
 pub use torch_resize::{
     aa_bicubic_resize_planar, aa_bicubic_weights, aa_bilinear_resize_planar, bicubic_resize_planar,

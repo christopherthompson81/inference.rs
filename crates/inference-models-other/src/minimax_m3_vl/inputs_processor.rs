@@ -1,4 +1,4 @@
-//! Inputs processor for MiniMax-M3 multimodal (bicubic/Catmull-Rom smart_resize, OpenAI CLIP
+//! Inputs processor for MiniMax-M3 multimodal (bicubic smart_resize, OpenAI CLIP
 //! normalization, block-major spatial-merge patchification, and image/video prompt expansion).
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
@@ -6,7 +6,7 @@
 use inference_nn::prompt_text::encode_prompt;
 use std::{any::Any, sync::Arc};
 
-use image::imageops::FilterType;
+use image::{DynamicImage, RgbImage};
 pub use inference_nn::media_inputs::vision_common::{OPENAI_CLIP_MEAN, OPENAI_CLIP_STD};
 use inference_nn::{
     device_map::DeviceMapper,
@@ -29,6 +29,7 @@ use inference_nn::{
     },
 };
 use inference_tensor::{Device, Result, Tensor};
+use inference_vision::pil_resize_rgb_bicubic;
 use tokenizers::Tokenizer;
 
 use super::config::Config;
@@ -125,6 +126,10 @@ fn image_pixel_bounds(pre_cfg: &PreProcessorConfig, factor: usize) -> (usize, us
     )
 }
 
+fn resized(image: &DynamicImage, height: usize, width: usize) -> RgbImage {
+    pil_resize_rgb_bicubic(&image.to_rgb8(), width, height)
+}
+
 impl MinimaxM3VlInputsProcessor {
     pub fn new(config: Config) -> Self {
         Self { config }
@@ -155,12 +160,8 @@ impl MinimaxM3VlInputsProcessor {
             for (idx, img) in raw_images.iter().enumerate() {
                 let (w, h) = (img.width() as usize, img.height() as usize);
                 let (th, tw) = smart_resize(h, w, factor, min_img_px, max_img_px)?;
-                let resized = if (th, tw) != (h, w) {
-                    img.resize_exact(tw as u32, th as u32, FilterType::CatmullRom)
-                } else {
-                    img.clone()
-                };
-                let chw = normalize_rgb_chw(&resized.to_rgb8(), mean, std);
+                let resized = resized(img, th, tw);
+                let chw = normalize_rgb_chw(&resized, mean, std);
                 let group: Vec<&[f32]> = vec![chw.as_slice(); temporal];
                 let gh = th / patch_size;
                 let gw = tw / patch_size;
@@ -211,12 +212,8 @@ impl MinimaxM3VlInputsProcessor {
                     .frames
                     .iter()
                     .map(|f| {
-                        let resized = if (th, tw) != (f.height() as usize, f.width() as usize) {
-                            f.resize_exact(tw as u32, th as u32, FilterType::CatmullRom)
-                        } else {
-                            f.clone()
-                        };
-                        normalize_rgb_chw(&resized.to_rgb8(), v_mean, v_std)
+                        let resized = resized(f, th, tw);
+                        normalize_rgb_chw(&resized, v_mean, v_std)
                     })
                     .collect();
                 let pad = (temporal - (frames_chw.len() % temporal)) % temporal;
@@ -573,6 +570,7 @@ impl MultimodalInputsProcessor for MinimaxM3VlInputsProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgb;
 
     const FACTOR: usize = 28;
 
@@ -609,5 +607,41 @@ mod tests {
             assert_eq!(resized, expected, "{h}x{w}");
         }
         Ok(())
+    }
+
+    // `picture` and `show` of scripts/resize_pixels_reference.py, which printed the colors below
+    fn picture(width: u32, height: u32) -> DynamicImage {
+        let rgb = RgbImage::from_fn(width, height, |x, y| {
+            let blocks = if (x / 5 + y / 7) % 2 == 0 {
+                230
+            } else {
+                x * y % 200
+            };
+            Rgb([7 * x + 3 * y, blocks, x * x + 5 * y].map(|c| (c % 256) as u8))
+        });
+        DynamicImage::ImageRgb8(rgb)
+    }
+
+    fn diagonal(image: &RgbImage) -> [[u8; 3]; 8] {
+        let (width, height) = image.dimensions();
+        std::array::from_fn(|i| {
+            let i = i as u32;
+            image.get_pixel(i * (width - 1) / 7, i * (height - 1) / 7).0
+        })
+    }
+
+    #[test]
+    fn an_image_resizes_as_in_its_processor() {
+        let expected = [
+            [4, 230, 2],
+            [175, 66, 214],
+            [107, 65, 65],
+            [40, 133, 123],
+            [228, 116, 120],
+            [161, 215, 71],
+            [94, 98, 124],
+            [26, 95, 94],
+        ];
+        assert_eq!(diagonal(&resized(&picture(150, 90), 56, 84)), expected);
     }
 }
