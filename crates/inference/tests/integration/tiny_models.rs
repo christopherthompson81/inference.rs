@@ -46,7 +46,7 @@ pub(crate) const VULKAN: &str = "vulkan:0";
 #[cfg(feature = "cuda")]
 pub(crate) const AT_ONCE_ON_CUDA: usize = 4;
 #[cfg(feature = "vulkan")]
-const AT_ONCE_ON_VULKAN: usize = 6;
+const AT_ONCE_ON_VULKAN: usize = 8;
 // an integrated GPU times a compute ring out under many streams
 #[cfg(feature = "vulkan")]
 const AT_ONCE_ON_AN_IGPU: usize = 1;

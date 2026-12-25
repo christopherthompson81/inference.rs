@@ -276,3 +276,38 @@ paged attention (199, then 336 with every attention, decode and matmul test, the
 refuses 16 heads of 192? `every_decode_attention_build_matches_its_reference` skipped what the op refuses. It now has
 that head size, and an F16 cache may refuse only 9 query heads a KV head, which split unevenly. It passes; so does all
 the rest. Quantized and F32 caches have builds missing at 192 for some shapes, which it still skips.
+
+## Run 22 - 2026-12-25 12:17 to 12:26
+
+All sweeps with `image_sizes_tiny` and the tests of the models the fixes touch (Llama 4, gpt-oss, Gemma 4, MiMo V2,
+Flash-Next, Qwen3.5, GLM 5 Next), each build in turn. Clippy with `-D warnings` is clean without features, with `cuda`
+and with `vulkan`.
+
+| build | tests | batches | chunks | kept prefix |
+|---|---|---|---|---|
+| CPU | 50 of 50 | 6.3 s | | 4.7 s |
+| Vulkan | 57 of 57 | 19.2 s | 20.9 s | 10.1 s |
+| CUDA | 55 of 55 | 9.7 s | 19.1 s | |
+
+3.8 GB of VRAM in use at the peak, with the desktop's 1 GB. The chunk sweep is at its limit of 20 s, so it decodes a
+step less, and Vulkan runs eight models at once.
+
+## Run 23 - 2026-12-25 12:44 to 12:56
+
+The Vulkan and CUDA sweeps beside another build and test run, which kept all cores busy. Do they hold when requests
+meet in other steps?
+
+Not at first: `smallthinker paged late` agreed with its own answer, so its gap counted as closed. Whether its expert
+flips there depends on which requests share the step. That case, and `sarvam_mla other beside others` on CUDA for the
+same reason, are now left out rather than listed as gaps; the flips of a request alone stay on the lists. After that
+the Vulkan sweeps pass five times of five and the CUDA ones three of three.
+
+| sweep | machine quiet | busy |
+|---|---|---|
+| batches, Vulkan | 15.5 and 17.6 s | 27 to 43 s |
+| chunks, Vulkan | 17.1 and 17.8 s | 36 to 49 s |
+| kept prefix, Vulkan | 8.3 and 9.2 s | 11 to 29 s |
+| batches, CUDA | 9.4 to 10.4 s | |
+| chunks, CUDA | 18.5 to 22.5 s | |
+
+Six models at once on CUDA (12:57) are no faster: 20.2 and 22.8 s for chunks, 12.3 s for batches. It stays at four.

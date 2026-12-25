@@ -66,19 +66,19 @@ const BESIDE_OTHERS: Chunks = Chunks {
 };
 const REQUESTS: [&str; 3] = ["long", "other", "media"];
 // each prompt's first position in the token sequence, its length and the steps asked for
-const LONG: (usize, usize, usize) = (0, 41, 4);
-const OTHER: (usize, usize, usize) = (5, 29, 4);
-const HERALD: (usize, usize, usize) = (4, 4, 8);
-const MEDIA_STEPS: usize = 4;
+const LONG: (usize, usize, usize) = (0, 41, 3);
+const OTHER: (usize, usize, usize) = (5, 29, 3);
+const HERALD: (usize, usize, usize) = (4, 4, 7);
+const MEDIA_STEPS: usize = 3;
 
 #[cfg(feature = "cuda")]
-const CUDA_GAPS: &[(&str, &str)] = &[
-    ("sarvam_mla other alone", ROUTING_FLIP),
-    ("sarvam_mla other beside others", ROUTING_FLIP),
-];
+const CUDA_GAPS: &[(&str, &str)] = &[(
+    "sarvam_mla other alone",
+    "the whole prompt's rounding picks another of two experts scored 2e-4 apart",
+)];
+// the same, but by which requests share the step too, so by chance
 #[cfg(feature = "cuda")]
-const ROUTING_FLIP: &str =
-    "the whole prompt's rounding picks another of two experts scored 2e-4 apart";
+const CUDA_EITHER_WAY: &str = "sarvam_mla other beside others";
 #[cfg(feature = "vulkan")]
 const VULKAN_GAPS: &[(&str, &str)] = &[];
 
@@ -155,7 +155,9 @@ async fn faults_on(model: &TinyModel, device: &'static str, tolerance: f32) -> V
 #[cfg(feature = "cuda")]
 async fn cuda_faults(model: TinyModel) -> Vec<Fault> {
     let tolerance = tolerance(CUDA_TOLERANCES, &model.name, CUDA_TOLERANCE);
-    faults_on(&model, CUDA, tolerance).await
+    let mut faults = faults_on(&model, CUDA, tolerance).await;
+    faults.retain(|(case, _)| case != CUDA_EITHER_WAY);
+    faults
 }
 
 #[cfg(feature = "cuda")]
