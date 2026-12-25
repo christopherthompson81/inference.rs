@@ -1016,7 +1016,8 @@ impl OffloadedExperts {
         let (cached, uncached): (Vec<usize>, Vec<usize>) =
             used.iter().partition(|&&e| slot_of[e].is_some());
 
-        let _passes = staging.passes.lock().expect("staging passes poisoned");
+        // it guards no data, and a request that panicked must not end offloading for the process
+        let _passes = (staging.passes.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         let buffer = (self.shared.id % 2) as usize;
         let capacity = experts.min(self.staging_experts);
         // the buffer's last readers may be on another engine's stream

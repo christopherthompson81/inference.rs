@@ -3391,7 +3391,6 @@ mod tests {
 
     use super::*;
 
-    // EXL3's bits are fractional, which the other formats' integer `bits` would refuse
     #[test]
     fn a_towers_layers_are_not_the_decoders() {
         let index = super::layer_index_from_prefix;
@@ -3400,6 +3399,7 @@ mod tests {
         assert_eq!(index("mtp.layers.0.mlp.up_proj"), None);
     }
 
+    // EXL3's bits are fractional, which the other formats' integer `bits` would refuse
     #[test]
     fn an_exl3_config_keeps_its_fractional_bits() {
         let config: QuantizedConfig = serde_json::from_str(
