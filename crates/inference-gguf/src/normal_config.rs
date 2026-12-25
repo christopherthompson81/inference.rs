@@ -1892,7 +1892,10 @@ fn build_plamo(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(fields.rms_json()))
 }
 
-// llama.cpp writes neither the attention window nor the local RoPE base, so those keep the config's defaults
+// llama.cpp writes neither the attention window nor the windowed layers' RoPE base. Published models have one base for
+// all layers, and those with another than the default one a window of 32K
+const PLAMO2_LONG_WINDOW: usize = 32_768;
+
 fn build_plamo2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let block_count = metadata.required_usize("block_count")?;
     let kv = metadata
@@ -1949,14 +1952,14 @@ fn build_plamo2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         "max_position_embeddings",
         json!(metadata.required_usize("context_length")?),
     );
-    insert(
-        "rope_theta",
-        json!(
-            metadata
-                .optional_f64("rope.freq_base")?
-                .unwrap_or(DEFAULT_ROPE_THETA)
-        ),
-    );
+    let rope_theta = metadata
+        .optional_f64("rope.freq_base")?
+        .unwrap_or(DEFAULT_ROPE_THETA);
+    insert("rope_theta", json!(rope_theta));
+    insert("rope_local_theta", json!(rope_theta));
+    if rope_theta != DEFAULT_ROPE_THETA {
+        insert("attention_window_size", json!(PLAMO2_LONG_WINDOW));
+    }
     insert(
         "mamba_d_state",
         json!(metadata.required_usize("ssm.state_size")?),
@@ -8122,6 +8125,20 @@ mod tests {
                 config["rope_parameters"]["full_attention"]["attention_factor"],
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn plamo2_tells_its_window_by_the_rope_base() {
+        let loader = NormalLoaderType::Plamo2;
+        let architecture = CanonicalGgufArchitecture::Plamo2;
+        for (base, window) in [(10_000.0, 2_048), (1_000_000.0, 32_768)] {
+            let (mut metadata, tensors) = fixture(&loader, architecture);
+            insert_f32(&mut metadata, architecture, "rope.freq_base", base);
+            let config = synthesize_normal_config(&loader, &metadata, &tensors).unwrap();
+            let config = models::plamo2::Config::from_json(&config).unwrap();
+            assert_eq!(config.attention_window_size, window);
+            assert_eq!(config.rope_local_theta, base);
         }
     }
 }
