@@ -14,6 +14,7 @@ use crate::{
 use anyhow::{Result, bail};
 use either::Either;
 use indexmap::IndexMap;
+use inference_json::{FromJson, JsonError, from_value};
 use serde::Serialize;
 use serde_json::Value;
 use utoipa::{
@@ -171,6 +172,19 @@ impl MessageContent {
             MessageInnerContent(Either::Right(image_url_obj)),
         );
         part
+    }
+
+    pub fn audio_url_part(url: String) -> HashMap<String, MessageInnerContent> {
+        HashMap::from([
+            (
+                "type".to_string(),
+                MessageInnerContent(Either::Left("audio_url".to_string())),
+            ),
+            (
+                "audio_url".to_string(),
+                MessageInnerContent(Either::Right(HashMap::from([("url".to_string(), url)]))),
+            ),
+        ])
     }
 
     pub fn file_part(
@@ -1731,13 +1745,56 @@ pub struct CompletionRequest {
     pub logits_processors: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, inference_json::FromJson, Serialize)]
+/// What an embeddings request embeds: one item, or a list with an embedding for each item.
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum EmbeddingInput {
     Single(String),
     Multiple(Vec<String>),
     Tokens(Vec<u32>),
     TokensBatch(Vec<Vec<u32>>),
+    Items(Vec<EmbeddingItem>),
+}
+
+/// A text, or parts as a chat message's content has them, embedded as one.
+#[derive(Debug, Clone, inference_json::FromJson, Serialize)]
+#[serde(untagged)]
+pub enum EmbeddingItem {
+    Text(String),
+    Parts(Vec<HashMap<String, MessageInnerContent>>),
+}
+
+const EMBEDDING_INPUT_FORMS: &str =
+    "expected a string, a list of strings or of content part arrays, or token ids";
+const BARE_EMBEDDING_PART: &str = "a content part is not an item: `input` is a list of items, and an item with parts is an \
+     array of them, as in [[{\"type\": \"text\", ...}, {\"type\": \"image_url\", ...}]]";
+
+// by hand for the errors: a derived one could only say that no form matched
+impl FromJson for EmbeddingInput {
+    fn from_json(input: &Value) -> Result<Self, JsonError> {
+        let items = match input {
+            Value::String(text) => return Ok(Self::Single(text.clone())),
+            Value::Object(_) => return Err(JsonError::new(BARE_EMBEDDING_PART)),
+            Value::Array(items) => items,
+            _ => return Err(JsonError::invalid_type(input, EMBEDDING_INPUT_FORMS)),
+        };
+        if let Some(index) = items.iter().position(Value::is_object) {
+            return Err(JsonError::new(BARE_EMBEDDING_PART).at_index(index));
+        }
+        if let Ok(texts) = from_value(input) {
+            return Ok(Self::Multiple(texts));
+        }
+        if let Ok(tokens) = from_value(input) {
+            return Ok(Self::Tokens(tokens));
+        }
+        if let Ok(batch) = from_value(input) {
+            return Ok(Self::TokensBatch(batch));
+        }
+        match from_value(input) {
+            Ok(items) => Ok(Self::Items(items)),
+            Err(_) => Err(JsonError::new(EMBEDDING_INPUT_FORMS)),
+        }
+    }
 }
 
 impl PartialSchema for EmbeddingInput {
@@ -1800,6 +1857,14 @@ fn embedding_input_schema() -> Schema {
                     .description(Some("Multiple token arrays"))
                     .build(),
             ))
+            .item(Schema::Array(
+                ArrayBuilder::new()
+                    .items(RefOr::T(message_content_schema()))
+                    .description(Some(
+                        "Items that are each a string or an array of a chat message's text, image and audio parts",
+                    ))
+                    .build(),
+            ))
             .build(),
     )
 }
@@ -1818,7 +1883,8 @@ pub struct EmbeddingRequest {
     #[schema(example = "default")]
     #[serde(default = "default_model")]
     pub model: String,
-    /// Text or token inputs to embed.
+    /// What to embed: a string, or a list with an embedding for each item. An item is a string, or an array of the text,
+    /// `image_url`, `audio_url` and `input_audio` parts of a chat message, for models that read them. Token ids work too.
     pub input: EmbeddingInput,
     /// Return embeddings as float arrays or base64-encoded strings.
     #[schema(example = "float")]

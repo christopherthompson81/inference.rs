@@ -23,17 +23,18 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use crate::{
     agentic::AgenticDefaults,
     api_error::{ApiError, ApiErrorKind, JsonError, ModelErrorMessage, boxed_anyhow},
+    content_parts::ContentPart,
     dispatch::{
         apply_model_override, create_response_channel, response_model_id, send_request_with_model,
     },
-    input_files::{InputFileSpec, resolve_input_file},
+    input_files::resolve_input_file,
     logits_processors::LogitsProcessors,
     lora_routing::{DEFAULT_MODEL_ID, resolve_lora_adapter_model},
     media_source::MediaAttachments,
     openai::{
-        ChatCompletionRequest, Grammar, JsonSchemaResponseFormat, Message, MessageInnerContent,
-        OpenAiToolSurface, ResponseFormat, normalize_chat_completion_tools,
-        normalize_responses_tools, validate_openai_tool_choice,
+        ChatCompletionRequest, Grammar, JsonSchemaResponseFormat, Message, OpenAiToolSurface,
+        ResponseFormat, normalize_chat_completion_tools, normalize_responses_tools,
+        validate_openai_tool_choice,
     },
     registry::HostTools,
     sampling::{convert_stop_tokens, get_dry_sampling_params},
@@ -43,8 +44,6 @@ use crate::{
     video::parse_video_url,
 };
 
-// OpenAI requires an `input_audio` part's `format`; one without it is read as WAV
-const DEFAULT_INPUT_AUDIO_FORMAT: &str = "wav";
 const USE_AUDIO_IN_VIDEO: &str = "use_audio_in_video";
 const ONLY_CHAT_IS_TOKENIZED: &str = "only chat messages can be tokenized as a chat";
 pub(crate) const ASK_REQUIRES_STREAMING: &str = "agent_permission \"ask\" requires stream=true, so approval requests can be delivered and answered.";
@@ -418,139 +417,30 @@ async fn parse_request_inner(
                             );
                         }
 
-                        enum ContentPart {
-                            Text { text: String },
-                            Image { image_url: String },
-                            Audio { audio_url: String },
-                            Video { video_url: String },
-                            File { spec: InputFileSpec },
-                        }
-
                         let mut items = Vec::new();
                         for image_message in image_messages {
-                            match image_message.get("type") {
-                                Some(MessageInnerContent(Either::Left(x))) if x == "text" => {
-                                    items.push(ContentPart::Text {
-                                        text: image_message
-                                            .get("text")
-                                            .as_ref()
-                                            .context("Text sub-content must have `text` key.")?
-                                            .as_ref()
-                                            .left()
-                                            .context(
-                                                "Text sub-content `text` key must be a string.",
-                                            )?
-                                            .clone(),
-                                    });
-                                }
-                                Some(MessageInnerContent(Either::Left(x))) if x == "image_url" => {
-                                    items.push(ContentPart::Image {
-                                        image_url: image_message
-                                            .get("image_url")
-                                            .as_ref()
-                                            .context("Image sub-content must have `image_url` key.")?
-                                            .as_ref()
-                                            .right()
-                                            .context("Image sub-content `image_url` key must be an object.")?
-                                            .get("url")
-                                            .context("Image sub-content `image_url` object must have a `url` key.")?
-                                            .clone(),
-                                    });
-                                }
-                                Some(MessageInnerContent(Either::Left(x))) if x == "audio_url" => {
-                                    items.push(ContentPart::Audio {
-                                        audio_url: image_message
-                                            .get("audio_url")
-                                            .as_ref()
-                                            .context("Audio sub-content must have `audio_url` key.")?
-                                            .as_ref()
-                                            .right()
-                                            .context("Audio sub-content `audio_url` key must be an object.")?
-                                            .get("url")
-                                            .context("Audio sub-content `audio_url` object must have a `url` key.")?
-                                            .clone(),
-                                    });
-                                }
-                                // OpenAI's form: base64 data and its format, read as a data URL
-                                Some(MessageInnerContent(Either::Left(x)))
-                                    if x == "input_audio" =>
-                                {
-                                    let audio = image_message
-                                        .get("input_audio")
-                                        .as_ref()
-                                        .context("Audio sub-content must have `input_audio` key.")?
-                                        .as_ref()
-                                        .right()
-                                        .context("Audio sub-content `input_audio` key must be an object.")?;
-                                    let data = audio
-                                        .get("data")
-                                        .context("Audio sub-content `input_audio` object must have a `data` key.")?;
-                                    let format = audio
-                                        .get("format")
-                                        .map_or(DEFAULT_INPUT_AUDIO_FORMAT, String::as_str);
-                                    items.push(ContentPart::Audio {
-                                        audio_url: format!("data:audio/{format};base64,{data}"),
-                                    });
-                                }
-                                Some(MessageInnerContent(Either::Left(x))) if x == "video_url" => {
-                                    items.push(ContentPart::Video {
-                                        video_url: image_message
-                                            .get("video_url")
-                                            .as_ref()
-                                            .context("Video sub-content must have `video_url` key.")?
-                                            .as_ref()
-                                            .right()
-                                            .context("Video sub-content `video_url` key must be an object.")?
-                                            .get("url")
-                                            .context("Video sub-content `video_url` object must have a `url` key.")?
-                                            .clone(),
-                                    });
-                                }
-                                Some(MessageInnerContent(Either::Left(x))) if x == "file" => {
-                                    let file = image_message
-                                        .get("file")
-                                        .as_ref()
-                                        .context("File sub-content must have `file` key.")?
-                                        .as_ref()
-                                        .right()
-                                        .context(
-                                            "File sub-content `file` key must be an object.",
-                                        )?;
-                                    let spec = InputFileSpec {
-                                        file_id: file.get("file_id").cloned(),
-                                        file_data: file.get("file_data").cloned(),
-                                        file_url: file.get("file_url").cloned(),
-                                        filename: file.get("filename").cloned(),
-                                    };
-                                    if spec.file_url.is_some()
-                                        && matches!(
-                                            tool_surface,
-                                            OpenAiToolSurface::ChatCompletions
-                                        )
-                                    {
-                                        anyhow::bail!(
-                                            "Chat Completions file content does not support `file_url`; use Responses `input_file`."
-                                        );
-                                    }
-                                    items.push(ContentPart::File { spec });
-                                }
-                                _ => anyhow::bail!(
-                                    "Expected array content sub-content to be one of `text`, `image_url`, `audio_url`, `input_audio`, `video_url`, or `file`."
-                                ),
+                            let part = ContentPart::parse(image_message)?;
+                            if matches!(&part, ContentPart::File(spec) if spec.file_url.is_some())
+                                && matches!(tool_surface, OpenAiToolSurface::ChatCompletions)
+                            {
+                                anyhow::bail!(
+                                    "Chat Completions file content does not support `file_url`; use Responses `input_file`."
+                                );
                             }
+                            items.push(part);
                         }
 
                         let text_content = items
                             .iter()
                             .filter_map(|item| match item {
-                                ContentPart::Text { text } => Some(text),
+                                ContentPart::Text(text) => Some(text),
                                 _ => None,
                             })
                             .join(" ");
                         let image_urls_iter = items
                             .iter()
                             .filter_map(|item| match item {
-                                ContentPart::Image { image_url } => Some(image_url.clone()),
+                                ContentPart::Image(image_url) => Some(image_url.clone()),
                                 _ => None,
                             })
                             .collect::<Vec<_>>();
@@ -558,7 +448,7 @@ async fn parse_request_inner(
                         let audio_urls_iter = items
                             .iter()
                             .filter_map(|item| match item {
-                                ContentPart::Audio { audio_url } => Some(audio_url.clone()),
+                                ContentPart::Audio(audio_url) => Some(audio_url.clone()),
                                 _ => None,
                             })
                             .collect::<Vec<_>>();
@@ -566,14 +456,14 @@ async fn parse_request_inner(
                         let video_urls_iter = items
                             .iter()
                             .filter_map(|item| match item {
-                                ContentPart::Video { video_url } => Some(video_url.clone()),
+                                ContentPart::Video(video_url) => Some(video_url.clone()),
                                 _ => None,
                             })
                             .collect::<Vec<_>>();
                         let file_specs_iter = items
                             .iter()
                             .filter_map(|item| match item {
-                                ContentPart::File { spec } => Some(spec.clone()),
+                                ContentPart::File(spec) => Some(spec.clone()),
                                 _ => None,
                             })
                             .collect::<Vec<_>>();

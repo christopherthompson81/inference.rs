@@ -32,7 +32,7 @@ inference serve -m Qwen/Qwen3-Embedding-0.6B
 inference serve -m google/embeddinggemma-2
 ```
 
-It loads from safetensors or from llama.cpp's GGUF (`gemma-embedding2`), and was compared with transformers on the published weights. The model also embeds images and audio, but the embedding requests here take text only.
+It loads from safetensors or from llama.cpp's GGUF (`gemma-embedding2`), and was compared with transformers on the published weights. It also embeds [images and audio](#images-and-audio), alone or mixed with text. From a GGUF that needs the projector beside it (`mmproj-embeddinggemma-2-*.gguf`); without one the model takes text only.
 
 ### BERT-family encoders
 
@@ -209,6 +209,33 @@ curl http://localhost:1234/v1/embeddings \
 ```
 
 The `data` array has one entry per input in input order.
+
+## Images and audio
+
+An item of the `input` list may also be an array of content parts, the `text`, `image_url`, `audio_url` and `input_audio` parts of a chat message (see [content parts and URL forms](/guides/models/multimodal-input/#content-parts-and-url-forms)). The parts of one item are read in order and give one embedding, so a picture and its caption can be one document:
+
+```bash
+curl http://localhost:1234/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "input": [
+      "task: search result | query: a red bicycle",
+      [
+        {"type": "text", "text": "title: none | text: The bicycle in the yard. "},
+        {"type": "image_url", "image_url": {"url": "https://example.com/yard.jpg"}}
+      ]
+    ]
+  }'
+```
+
+- `input` is always a list of items: one item of parts is `"input": [[...]]`. A content part outside an item's array is refused.
+- Neighbouring parts are joined with nothing between them, so put a space in the text where one belongs.
+- Images and audio count toward `prompt_tokens` and the context length. An item holding them is refused when it is too long, even with `truncate_sequence`.
+- EmbeddingGemma 2 is the one embedding model here that reads images and audio. It resizes an image to at most 280 tokens, ignores its transparency, and hears the first 30 seconds of a clip. Other models refuse such an item; `video_url` and `file` parts are refused by all.
+- The Python, C# and C ABI calls take the same JSON, with media as `data:` URLs. They have no attachments beside the request, so `media://N` names nothing here.
+
+In Rust, `EmbeddingRequestBuilder::add_parts` takes texts and URLs, and `model.embed_parts(...)` takes images and audio already decoded.
 
 ## Request fields
 

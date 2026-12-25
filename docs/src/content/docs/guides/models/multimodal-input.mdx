@@ -111,6 +111,9 @@ passes the bytes. The HTTP server does that for its clients, so a request to `in
 
 The server does not read local file paths a request names.
 
+An item of a `/v1/embeddings` request takes the same text, image and audio parts, for an embedding model that reads them: see
+[images and audio in embeddings](/guides/models/use-embeddings/#images-and-audio).
+
 A message can contain any number of parts in any combination the model supports; the model sees them in order:
 
 ```json

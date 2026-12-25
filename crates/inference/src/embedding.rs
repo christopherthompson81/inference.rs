@@ -1,6 +1,6 @@
 //! Embedding requests built in Rust.
 
-use inference_api::openai::{EmbeddingInput, EmbeddingRequest};
+use inference_api::openai::{EmbeddingInput, EmbeddingItem, EmbeddingRequest, MessageContent};
 use serde_json::json;
 
 use crate::error::{Error, Result};
@@ -10,10 +10,17 @@ pub(crate) fn empty_embedding_request() -> EmbeddingRequest {
     serde_json::from_value(json!({"input": ""})).expect("an embedding request needs only its input")
 }
 
-/// The texts or token lists to embed, all of one kind, each embedded on its own.
+/// A part of an item that mixes texts with media, which the engine loads from its URL.
+pub enum EmbeddingUrlPart {
+    Text(String),
+    Image(String),
+    Audio(String),
+}
+
+/// The items to embed, each on its own: texts and items of parts, or token lists.
 #[derive(Default)]
 pub struct EmbeddingRequestBuilder {
-    texts: Vec<String>,
+    items: Vec<EmbeddingItem>,
     tokens: Vec<Vec<u32>>,
     model: Option<String>,
     dimensions: Option<usize>,
@@ -27,7 +34,7 @@ impl EmbeddingRequestBuilder {
     }
 
     pub fn add_prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.texts.push(prompt.into());
+        self.items.push(EmbeddingItem::Text(prompt.into()));
         self
     }
 
@@ -36,7 +43,19 @@ impl EmbeddingRequestBuilder {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.texts.extend(prompts.into_iter().map(Into::into));
+        let prompts = prompts.into_iter().map(Into::into);
+        self.items.extend(prompts.map(EmbeddingItem::Text));
+        self
+    }
+
+    /// One item of `parts`, for a model that reads their media; [`crate::Model::embed_parts`] takes decoded media.
+    pub fn add_parts(mut self, parts: impl IntoIterator<Item = EmbeddingUrlPart>) -> Self {
+        let parts = parts.into_iter().map(|part| match part {
+            EmbeddingUrlPart::Text(text) => MessageContent::text_part(text),
+            EmbeddingUrlPart::Image(url) => MessageContent::image_url_part(url),
+            EmbeddingUrlPart::Audio(url) => MessageContent::audio_url_part(url),
+        });
+        self.items.push(EmbeddingItem::Parts(parts.collect()));
         self
     }
 
@@ -76,8 +95,8 @@ impl EmbeddingRequestBuilder {
     }
 
     pub fn build(self) -> Result<EmbeddingRequest> {
-        let input = match (self.texts.is_empty(), self.tokens.is_empty()) {
-            (false, true) => EmbeddingInput::Multiple(self.texts),
+        let input = match (self.items.is_empty(), self.tokens.is_empty()) {
+            (false, true) => EmbeddingInput::Items(self.items),
             (true, false) => EmbeddingInput::TokensBatch(self.tokens),
             (true, true) => return Err(Error::Request(NOTHING_TO_EMBED.to_string())),
             (false, false) => return Err(Error::Request(MIXED_INPUTS.to_string())),
@@ -95,4 +114,4 @@ impl EmbeddingRequestBuilder {
 }
 
 const NOTHING_TO_EMBED: &str = "an embedding request needs a prompt or tokens";
-const MIXED_INPUTS: &str = "an embedding request takes prompts or token lists, not both";
+const MIXED_INPUTS: &str = "an embedding request takes prompts and parts, or token lists, not both";

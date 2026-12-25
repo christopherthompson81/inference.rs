@@ -2303,7 +2303,7 @@ impl Engine {
         request: EmbeddingRequest,
     ) -> Result<EmbeddingResponse, ApiError> {
         let state = self.state().clone();
-        embed(state.clone(), request)
+        embed(state, request, self.media(MediaAttachments::default()))
             .await
             .map_err(|error| match error {
                 EmbeddingError::Validation(error) => {

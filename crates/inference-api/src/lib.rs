@@ -5,6 +5,7 @@ pub mod api_error;
 pub mod asr_gguf;
 pub mod audio_files;
 pub mod blocking;
+mod content_parts;
 pub mod control_vector_derive;
 pub mod devices;
 pub mod dispatch;

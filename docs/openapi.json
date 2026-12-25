@@ -6436,6 +6436,26 @@
               }
             },
             "description": "Multiple token arrays"
+          },
+          {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/MessageInnerContent"
+                    }
+                  }
+                }
+              ]
+            },
+            "description": "Items that are each a string or an array of a chat message's text, image and audio parts"
           }
         ]
       },
@@ -6485,7 +6505,7 @@
           },
           "input": {
             "$ref": "#/components/schemas/EmbeddingInput",
-            "description": "Text or token inputs to embed."
+            "description": "What to embed: a string, or a list with an embedding for each item. An item is a string, or an array of the text,\n`image_url`, `audio_url` and `input_audio` parts of a chat message, for models that read them. Token ids work too."
           },
           "model": {
             "type": "string",

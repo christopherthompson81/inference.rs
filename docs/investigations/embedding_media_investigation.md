@@ -92,3 +92,18 @@ Command: as Run 4, built with `cuda`, F32.
 Finding: safetensors and the GGUF pair both pass. Together on the CPU 9.3e-6, the same as alone. On CUDA 2.4e-4 at worst,
 alone or together: an image 2.4e-4, a clip 1.9e-5, a text 3.2e-5. On the CPU a test takes about 7 minutes for its 24
 items with two of them side by side, in a build with debug assertions.
+
+## Run 6 - 2026-12-24 22:25
+
+Question: does `/v1/embeddings` give the same numbers for the JSON forms, and does it refuse what is not a list of items?
+
+Command: `embeddings_route` in inference-server-core, over the ten golden items in one request (images as data URLs, clips
+as `input_audio`), on the CPU.
+
+Finding: each item is within 2e-5 of Transformers, and the usage is the sum of its token counts. A string, a list of
+strings and an item of one text part agree. Every refusal is a 400 with the item's index or the model's name. Broken on
+purpose, each of these fails a test: parts read in reverse, the index left out, a bare part let through, no check that the
+model has the encoder.
+
+The C ABI needed nothing: `inference_embeddings` parses the same JSON. It has no attachments beside the request and no
+fetcher, so its media are data URLs.

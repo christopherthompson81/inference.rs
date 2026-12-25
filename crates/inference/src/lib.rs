@@ -229,7 +229,7 @@ pub use anymoe::AnyMoeModelBuilder;
 pub use auto_model::ModelBuilder;
 pub use diarization_model::DiarizationModelBuilder;
 pub use diffusion_model::DiffusionModelBuilder;
-pub use embedding::EmbeddingRequestBuilder;
+pub use embedding::{EmbeddingRequestBuilder, EmbeddingUrlPart};
 pub use embedding_model::{EmbeddingModelBuilder, UqffEmbeddingModelBuilder};
 pub use gguf::GgufModelBuilder;
 pub use inference_api::transcription_session::TranscriptionSession;

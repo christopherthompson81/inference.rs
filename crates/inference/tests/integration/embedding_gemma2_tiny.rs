@@ -6,9 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use inference::{
-    AudioInput, EmbeddingModelBuilder, EmbeddingPart, GgufModelBuilder, IsqType, Model, ModelDType,
-    UqffEmbeddingModelBuilder,
+    AudioInput, EmbeddingModelBuilder, EmbeddingPart, EmbeddingRequestBuilder, EmbeddingUrlPart,
+    EmbeddingVector, GgufModelBuilder, IsqType, Model, ModelDType, UqffEmbeddingModelBuilder,
 };
 use inference_models_gemma::loaders::EmbeddingGemma2Loader;
 use inference_nn::loaders::DeviceMappedModelLoader;
@@ -45,6 +46,8 @@ const CUDA_TOL: f32 = 5e-3;
 const VISIBLE: f32 = 0.02;
 const Q8_MIN_COSINE: f32 = 0.99;
 const COPIES: usize = 4;
+// between the items of clips and those of images
+const SHORT_CONTEXT: usize = 100;
 const PUBLISHED_ENV: &str = "INFERENCE_TEST_EMBEDDING_GEMMA2";
 // the directory of llama.cpp's conversion
 const PUBLISHED_GGUF_ENV: &str = "INFERENCE_TEST_EMBEDDING_GEMMA2_GGUF";
@@ -200,6 +203,62 @@ async fn items_embed_as_the_reference() -> anyhow::Result<()> {
             let off = difference(&model, fixture, &cases, COPIES).await?;
             anyhow::ensure!(off < tolerance, "{format} on {device:?}: off by {off}");
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_mixes_texts_and_items_of_parts() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURE);
+    let cases = golden(fixture)?;
+    let url = |mime: &str, name: &str| {
+        let data = BASE64_STANDARD.encode(std::fs::read(fixture.join(name))?);
+        anyhow::Ok(format!("data:{mime};base64,{data}"))
+    };
+    let mut request = EmbeddingRequestBuilder::new();
+    for case in &cases {
+        if let Some(text) = case.text() {
+            request = request.add_prompt(text);
+            continue;
+        }
+        let parts = case.parts.iter().map(|part| {
+            anyhow::Ok(match part {
+                Part::Text(text) => EmbeddingUrlPart::Text(text.clone()),
+                Part::Image(name) => EmbeddingUrlPart::Image(url("image/png", name)?),
+                Part::Audio(name) => EmbeddingUrlPart::Audio(url("audio/wav", name)?),
+            })
+        });
+        request = request.add_parts(parts.collect::<anyhow::Result<Vec<_>>>()?);
+    }
+    let model = load_gguf(fixture, GGUF, Some(PROJECTOR), None).await?;
+    let response = model.generate_embeddings(request.build()?).await?;
+    assert_eq!(response.data.len(), cases.len());
+    for (ours, case) in response.data.iter().zip(&cases) {
+        let EmbeddingVector::Float(ours) = &ours.embedding else {
+            anyhow::bail!("not floats");
+        };
+        let off = max_abs_diff(ours, &case.embedding);
+        anyhow::ensure!(off < TOL, "{} tokens: off by {off}", case.tokens);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_item_too_long_for_the_context_is_refused() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURE);
+    let dir = checkpoint(&json!({}))?;
+    let limit = json!({ "max_seq_length": SHORT_CONTEXT }).to_string();
+    std::fs::write(dir.path().join("sentence_bert_config.json"), limit)?;
+    let model = builder(dir.path(), None).build().await?;
+    for case in golden(fixture)? {
+        let embedded = model.embed_parts(case.load(fixture)?).await;
+        if case.tokens <= SHORT_CONTEXT {
+            embedded?;
+            continue;
+        }
+        let error = embedded.unwrap_err().to_string();
+        let expected = format!("{} tokens exceed the {SHORT_CONTEXT}-token", case.tokens);
+        anyhow::ensure!(error.contains(&expected), "{error}");
     }
     Ok(())
 }
