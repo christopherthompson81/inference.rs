@@ -445,7 +445,7 @@ fn gptq_checkpoint(awq: bool) -> Result<Checkpoint> {
         file: write(tensors)?,
         config: QuantizedConfig::GptqAwq {
             bits: 4,
-            group_size: GPTQ_GROUP,
+            group_size: Some(GPTQ_GROUP),
             checkpoint_format: None,
             is_awq: awq,
         },

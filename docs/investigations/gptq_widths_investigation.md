@@ -63,3 +63,16 @@ dense.
 
 **Not covered**: `group_size` -1 (one group a column) is refused by the config's parser, as before. Groups over 128 or of 32
 at 4 bits run as Q4_1, not Marlin.
+
+## Run 4 - 2026-12-24 21:14
+
+**Question**: does `group_size` -1, one group a column, load once the config's parser takes it?
+
+**Command**: `every_width_multiplies_as_its_dense_weight_*`, whose configs now come from JSON, with -1 where the group is all
+inputs, and a shape of 512 inputs in one group; CPU, and CUDA in BF16.
+
+**Finding**: both pass at every width, in order, with zero points and as AWQ; the loaders already ran such groups. The
+config holds no group size then, and each layer takes its own number of inputs. With the parser as before the test fails at
+the config ("a quantization group of -1 inputs").
+
+**Implication**: done. No published file of the kind was downloaded.

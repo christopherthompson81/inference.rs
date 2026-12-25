@@ -46,7 +46,8 @@ pub(crate) fn gptq_linear(
     else {
         inference_tensor::bail!("Unexpected quantization config.")
     };
-    let (bits, group_size, is_awq) = (*bits, *group_size, *is_awq);
+    let (bits, is_awq) = (*bits, *is_awq);
+    let group_size = group_size.unwrap_or(in_dim);
     if vb.contains_tensor("weight") {
         return crate::linear_b(in_dim, out_dim, bias, &None, vb);
     }
@@ -360,7 +361,7 @@ pub(super) mod tests {
             let vb = crate::ShardedSafeTensors::wrap(tensors, DType::F32, Device::Cpu).pp("l");
             let config = QuantizedConfig::GptqAwq {
                 bits: case.bits,
-                group_size: case.group,
+                group_size: Some(case.group),
                 checkpoint_format: case.v2.then(|| GPTQ_V2.to_string()),
                 is_awq: case.awq,
             };
@@ -388,7 +389,7 @@ pub(super) mod tests {
             let vb = crate::ShardedSafeTensors::wrap(tensors, DType::F32, Device::Cpu).pp("l");
             let config = QuantizedConfig::GptqAwq {
                 bits,
-                group_size: CASE.group,
+                group_size: Some(CASE.group),
                 checkpoint_format: None,
                 is_awq: awq,
             };

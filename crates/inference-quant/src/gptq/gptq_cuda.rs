@@ -211,7 +211,7 @@ pub fn gptq_linear(
     else {
         inference_tensor::bail!("Unexpected quantization config.")
     };
-    let (group_size, is_awq) = (*group_size, *is_awq);
+    let (group_size, is_awq) = (group_size.unwrap_or(in_dim), *is_awq);
     let tiles = |a: usize, b: usize| a.is_multiple_of(WIDE_TILE) && b.is_multiple_of(TILE);
     let fits = *bits == MARLIN_BITS
         && (tiles(in_dim, out_dim) || tiles(out_dim, in_dim))
@@ -336,7 +336,7 @@ mod tests {
             ]);
             let config = QuantizedConfig::GptqAwq {
                 bits,
-                group_size: GROUP,
+                group_size: Some(GROUP),
                 checkpoint_format: None,
                 is_awq: false,
             };
