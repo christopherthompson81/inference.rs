@@ -552,3 +552,23 @@ Finding: the 72 and 102 greedy tokens are the authors' on both devices.
   without a wrong character; in Japanese the mark between its two sentences is a comma or missing.
 
 Implication: no fault, nothing changed.
+
+## Run 25 - 2026-12-25 08:09
+
+Question: are the numbers of Chinese and Japanese texts said right once the phonemizer's rules put them in words?
+
+Command: the published multilingual T3 on CUDA through `Chatterbox::generate`, default sampling, seeds 0 to 2; the six sentences
+of Run 22 written in digits and four more; Qwen3-ASR-1.7B on our server reads the clips back.
+
+Finding:
+
+- The six sentences: 16 of 18 clips right, against 4 of 18 from digits and 17 of 18 from words typed by hand (the authors' code).
+  One miss is the `くじにじゅっぷん` that sounds like "9 and 10 minutes"; the other said the 5th as the 1st and 14 as 15.
+- Two telephone numbers, a clock time, two decimals, two percentages and a price in four other sentences: 12 of 12 right.
+- The authors' code, given the numbers in words, makes the same ids as ours from digits on all 50 texts of the fixture.
+- The phonemizer's number functions read every run of digits as a quantity, so telephone numbers and codes are told apart
+  here first, and so are clock times in Chinese.
+- Dead ends: the hyphens of a Japanese telephone number were read as zeros, and the counter after a decimal got its reading as
+  a word (`25.5度` as "tabi").
+
+Implication: digits are read out. Text without any is given to the model as before.
