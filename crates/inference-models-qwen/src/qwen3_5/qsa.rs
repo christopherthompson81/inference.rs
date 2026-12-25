@@ -155,10 +155,9 @@ impl QsaIndexer {
         } else {
             &["weight"]
         };
-        let projection = if names
-            .iter()
-            .any(|name| vb.contains_tensor(&format!("index_qk_proj.{name}")))
-        {
+        let projection = if names.iter().any(|name| {
+            crate::layers::contains_tensor_or_uqff(&vb, &format!("index_qk_proj.{name}"))
+        }) {
             IndexerProjection::Fused(linear(
                 "index_qk_proj",
                 q_width + qsa.kv_heads * qsa.head_dim,

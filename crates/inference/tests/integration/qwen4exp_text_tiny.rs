@@ -4,7 +4,7 @@ use inference::{
     LogitsOutput, LogitsReference, Model, ModelDType, PagedCacheType, PromptInput,
     PromptLogitsRequest, TextModelBuilder,
 };
-use inference_models_qwen::qwen3_5::{Qwen3_5TextModel, TextConfig};
+use inference_models_qwen::qwen3_5::{Qwen3_5TextModel, TextConfig, config::PleHash};
 use inference_nn::paged_attention::AttentionImplementation;
 
 #[macro_use]
@@ -120,6 +120,9 @@ struct TinyShape {
     // a quarter of each head rotates, in these M-RoPE sections (pairs of dimensions)
     mrope_section: [usize; 3],
     layer_types: [&'static str; NUM_LAYERS],
+    ple_embed_dim: usize,
+    hidden: usize,
+    moe_intermediate: usize,
 }
 
 const TINY_SHAPE: TinyShape = TinyShape {
@@ -130,6 +133,9 @@ const TINY_SHAPE: TinyShape = TinyShape {
     indexer_head_dim: 16,
     mrope_section: [4, 2, 2],
     layer_types: [LINEAR, LINEAR, LINEAR, FULL],
+    ple_embed_dim: 64,
+    hidden: HIDDEN,
+    moe_intermediate: MOE_INTERMEDIATE,
 };
 
 // Qwen4 35B-A3B's heads, so the GPU kernels a tiny model runs are the ones the real one does (16 query heads a pair of
@@ -143,6 +149,9 @@ const QWEN4_SHAPE: TinyShape = TinyShape {
     indexer_head_dim: 128,
     mrope_section: [11, 11, 10],
     layer_types: [LINEAR, LINEAR, FULL, FULL],
+    ple_embed_dim: 64,
+    hidden: HIDDEN,
+    moe_intermediate: MOE_INTERMEDIATE,
 };
 
 const LINEAR: &str = "linear_attention";
@@ -158,7 +167,7 @@ fn tiny_flash_next_shaped(
         "architectures": ["Qwen4ExpForCausalLM"],
         "model_type": "qwen4_exp_text",
         "vocab_size": VOCAB,
-        "hidden_size": HIDDEN,
+        "hidden_size": shape.hidden,
         "hidden_act": "silu",
         "num_hidden_layers": NUM_LAYERS,
         "layer_types": shape.layer_types,
@@ -172,7 +181,7 @@ fn tiny_flash_next_shaped(
         "linear_conv_kernel_dim": 4,
         "num_experts": MOE_EXPERTS,
         "num_experts_per_tok": 2,
-        "moe_intermediate_size": MOE_INTERMEDIATE,
+        "moe_intermediate_size": shape.moe_intermediate,
         "shared_expert_intermediate_size": 32,
         "max_position_embeddings": 4096,
         "rms_norm_eps": 1e-6,
@@ -190,7 +199,7 @@ fn tiny_flash_next_shaped(
         "hc_lowrank": 8,
         "output_gate_type": "sigmoid",
         "ple_layer_ids": [2],
-        "ple_embed_dim": 64,
+        "ple_embed_dim": shape.ple_embed_dim,
         "ple_conv_kernel_size": 4,
         "ngram_size": 3,
         "heads_per_ngram": 8,
@@ -231,11 +240,11 @@ fn tiny_flash_next_shaped(
             [
                 (
                     format!("{p}.gate_up_proj"),
-                    vec![MOE_EXPERTS, 2 * MOE_INTERMEDIATE, HIDDEN],
+                    vec![MOE_EXPERTS, 2 * shape.moe_intermediate, shape.hidden],
                 ),
                 (
                     format!("{p}.down_proj"),
-                    vec![MOE_EXPERTS, HIDDEN, MOE_INTERMEDIATE],
+                    vec![MOE_EXPERTS, shape.hidden, shape.moe_intermediate],
                 ),
             ]
         })
@@ -719,6 +728,140 @@ async fn flash_next_decode_without_cuda_graphs_matches() -> anyhow::Result<()> {
 }
 
 // Each position's logprob of the next token of `tokens`, as one prefill scores them.
+const RING_BITS: usize = 2;
+// 0.1 as f16, which opens every ring
+const RING_SCALE: u16 = 0x2E66;
+const RING_SHARDS: usize = 2;
+// the widths an EXL3 linear's sides are multiples of, and its tiles
+const EXL3_BLOCK: usize = 128;
+const EXL3_TILE: usize = 16;
+
+// An EXL3 checkpoint's n-gram table is tens of GB decoded, so its UQFF keeps the rings, bit for bit
+async fn an_exl3_ngram_table_reloads_from_uqff_as_its_rings() -> anyhow::Result<()> {
+    use inference_quant::exl3::ring::{NGRAM_ROW, ring_words};
+    use inference_tensor::{DType, Device, Tensor, safetensors};
+    let heads = 16;
+    let shape = TinyShape {
+        ple_embed_dim: heads * NGRAM_ROW,
+        hidden: EXL3_BLOCK,
+        moe_intermediate: EXL3_BLOCK,
+        ..TINY_SHAPE
+    };
+    let checkpoint = tiny_flash_next_shaped(DENSE_BUDGET, false, &shape)?;
+    let config_path = checkpoint.path().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+    let cfg: TextConfig = serde_json::from_value(config.clone())?;
+    let hash = PleHash::derive(&cfg, &cfg.ple()?.expect("a PLE layer"), 0);
+    config["quantization_config"] =
+        serde_json::json!({"quant_method": "exl3", "version": "0.0.1", "bits": 2.0});
+    std::fs::write(&config_path, config.to_string())?;
+
+    let file = checkpoint.path().join("model.safetensors");
+    let mut weights = safetensors::load(&file, &Device::Cpu)?;
+    let name = weights
+        .keys()
+        .find(|name| name.ends_with("ngram_embedding.weight"))
+        .expect("an n-gram table")
+        .clone();
+    let table = name.trim_end_matches(".weight").to_string();
+    let rows = weights.remove(&name).unwrap().dim(0)?;
+    let words = ring_words(NGRAM_ROW, RING_BITS);
+    let mut state = 1u32;
+    let mut random = |len: usize| {
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 16) as u16).cast_signed()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut rings = random(rows * words);
+    for ring in rings.chunks_mut(words) {
+        ring[0] = RING_SCALE.cast_signed();
+    }
+    // the experts of an EXL3 checkpoint are always packed
+    for layer in 0..NUM_LAYERS {
+        let experts = format!("{EXPERTS_PREFIX}.{layer}.mlp.experts");
+        for fused in ["gate_up_proj", "down_proj"] {
+            weights.remove(&format!("{experts}.{fused}"));
+        }
+        for expert in 0..MOE_EXPERTS {
+            for proj in ["gate_proj", "up_proj", "down_proj"] {
+                let tiles = EXL3_BLOCK / EXL3_TILE;
+                let tile_words = EXL3_TILE * RING_BITS;
+                let trellis = random(tiles * tiles * tile_words);
+                let trellis = Tensor::from_vec(trellis, (tiles, tiles, tile_words), &Device::Cpu)?;
+                let scale = Tensor::full(0.3f32, EXL3_BLOCK, &Device::Cpu)?;
+                let name = format!("{experts}.{expert}.{proj}");
+                weights.insert(format!("{name}.trellis"), trellis);
+                weights.insert(format!("{name}.suh"), scale.clone());
+                weights.insert(format!("{name}.svh"), scale);
+            }
+        }
+    }
+    let mut packed = std::collections::HashMap::new();
+    let shard_rows = rows.div_ceil(RING_SHARDS);
+    for (shard, rings) in rings.chunks(shard_rows * words).enumerate() {
+        let rings = Tensor::from_vec(rings.to_vec(), (rings.len() / words, words), &Device::Cpu)?;
+        packed.insert(format!("{table}.shard_{shard}.trellis"), rings);
+    }
+    let bias = (0..heads * NGRAM_ROW)
+        .map(|i| (i % 7) as f32 * 0.01)
+        .collect::<Vec<_>>();
+    let bias = Tensor::from_vec(bias, (heads, NGRAM_ROW), &Device::Cpu)?;
+    packed.insert(format!("{table}.head_bias"), bias);
+    let offsets = hash
+        .head_offsets
+        .iter()
+        .map(|&o| o as i64)
+        .collect::<Vec<_>>();
+    packed.insert(
+        format!("{table}.head_offsets"),
+        Tensor::from_vec(offsets, heads, &Device::Cpu)?,
+    );
+    weights.extend(packed.clone());
+    safetensors::save(&weights, &file)?;
+
+    let uqff = tempfile::tempdir()?;
+    let quantized = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .with_isq(inference::IsqType::Q8_0)
+        .write_uqff(uqff.path().join("model.uqff"))
+        .build()
+        .await?;
+    let expected = score(&quantized, &PROMPT).await?;
+    drop(quantized);
+    let reloaded = inference::UqffTextModelBuilder::new(
+        uqff.path().to_string_lossy(),
+        traces::uqff_files(uqff.path())?,
+    )
+    .into_inner()
+    .with_dtype(ModelDType::F32)
+    .with_force_cpu()
+    .build()
+    .await?;
+    let actual = score(&reloaded, &PROMPT).await?;
+    anyhow::ensure!(actual == expected, "{expected:?} became {actual:?}");
+
+    let residual = safetensors::load(uqff.path().join("residual.safetensors"), &Device::Cpu)?;
+    for (name, tensor) in packed {
+        let kept = residual
+            .get(&name)
+            .ok_or_else(|| anyhow::anyhow!("the UQFF has no {name}"))?;
+        // f64 holds each of these exactly
+        let values = |t: &Tensor| t.flatten_all()?.to_dtype(DType::F64)?.to_vec1::<f64>();
+        anyhow::ensure!(
+            kept.dims() == tensor.dims()
+                && kept.dtype() == tensor.dtype()
+                && values(kept)? == values(&tensor)?,
+            "{name} changed"
+        );
+    }
+    Ok(())
+}
+
 async fn score(model: &Model, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
     let scored = model
         .prompt_logits(PromptLogitsRequest {
@@ -1833,6 +1976,7 @@ concurrent_cases!(
         flash_next_prefix_hit_restores_the_ple_state: 360,
         flash_next_sparse_prefix_hit_restores_the_indexer_keys: 362,
         flash_next_isq_load_and_a_reload_of_its_uqff_decode_alike: 0,
+        an_exl3_ngram_table_reloads_from_uqff_as_its_rings: 0,
         flash_next_streams_its_layers_as_the_resident_model_scores: 100,
         flash_next_scores_a_reference_where_the_head_computes_it: 360,
         flash_next_kv_on_host_decodes_as_in_vram: 495,

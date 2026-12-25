@@ -9,7 +9,7 @@ use inference::{
     PromptLogitsRequest, RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder,
     UqffTextModelBuilder,
 };
-use inference_tensor::{Device, Tensor};
+use inference_tensor::{DType, Device, Tensor};
 
 #[macro_use]
 #[path = "../support/concurrent_cases.rs"]
@@ -511,6 +511,77 @@ async fn a_streamed_exl3_write_writes_the_resident_ones_layers() -> anyhow::Resu
         .build()
         .await?;
     greedy_ids(&written).await?;
+    Ok(())
+}
+
+// An EXL3 checkpoint's embedding rings decode as they load; a UQFF keeps the table they decode to, whole
+async fn an_exl3_embedding_reloads_from_uqff_as_it_loaded() -> anyhow::Result<()> {
+    use inference_quant::exl3::ring::{EMBED_GROUP, dense_embedding, ring_words};
+    const BITS: usize = 4;
+    // 0.1 as f16
+    const RING_SCALE: u16 = 0x2E66;
+    const TABLE: &str = "model.embed_tokens";
+    let checkpoint = tiny_llama_checkpoint_with(serde_json::json!({}))?;
+    let config_path = checkpoint.path().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+    config["quantization_config"] =
+        serde_json::json!({"quant_method": "exl3", "version": "0.0.1", "bits": 4.0});
+    std::fs::write(&config_path, config.to_string())?;
+    let file = checkpoint.path().join("model.safetensors");
+    let mut weights = inference_tensor::safetensors::load(&file, &Device::Cpu)?;
+    let (rows, dim) = weights
+        .remove(&format!("{TABLE}.weight"))
+        .unwrap()
+        .dims2()?;
+    let words = ring_words(EMBED_GROUP, BITS);
+    let mut state = 1u32;
+    let trellis = (0..rows * words)
+        .map(|i| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // a ring opens with its f16 scale
+            let word = if i % words == 0 {
+                RING_SCALE
+            } else {
+                (state >> 16) as u16
+            };
+            word.cast_signed()
+        })
+        .collect::<Vec<_>>();
+    let signs = (0..EMBED_GROUP)
+        .map(|i| if i % 3 == 0 { -1f32 } else { 1.0 })
+        .collect::<Vec<_>>();
+    let signs = Tensor::from_vec(signs, (1, EMBED_GROUP), &Device::Cpu)?.to_dtype(DType::F16)?;
+    let table = dense_embedding(&trellis, &signs.flatten_all()?.to_vec1()?, rows, dim);
+    let trellis = Tensor::from_vec(trellis, (rows, words), &Device::Cpu)?;
+    weights.insert(format!("{TABLE}.trellis"), trellis);
+    weights.insert(format!("{TABLE}.signs"), signs);
+    inference_tensor::safetensors::save(&weights, &file)?;
+
+    for ty in [IsqType::Q8_0, IsqType::AFQ8] {
+        let uqff = tempfile::tempdir()?;
+        let written = cpu_text_builder(checkpoint.path())
+            .with_isq(ty)
+            .write_uqff(uqff.path().join("model.uqff"))
+            .build()
+            .await?;
+        let expected = greedy_trace(&written, None).await?;
+        let residual = uqff.path().join("residual.safetensors");
+        let residual = inference_tensor::safetensors::load(residual, &Device::Cpu)?;
+        let kept = residual[&format!("{TABLE}.weight")]
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        anyhow::ensure!(kept == table, "{ty}: the UQFF keeps another table");
+        let reloaded =
+            UqffTextModelBuilder::new(uqff.path().to_string_lossy(), uqff_files(uqff.path())?)
+                .into_inner()
+                .with_dtype(ModelDType::F32)
+                .with_force_cpu()
+                .build()
+                .await?;
+        let actual = greedy_trace(&reloaded, None).await?;
+        anyhow::ensure!(actual == expected, "{ty}: {expected:?} became {actual:?}");
+    }
     Ok(())
 }
 
@@ -1147,6 +1218,7 @@ concurrent_cases!(
         a_hessian_collection_writes_each_layers_input_hessian: 0,
         an_exl3_write_loads_and_decodes: 400,
         a_streamed_exl3_write_writes_the_resident_ones_layers: 400,
+        an_exl3_embedding_reloads_from_uqff_as_it_loaded: 0,
         a_lora_adapter_applies_only_when_a_request_selects_it: 0,
         paged_gpu_decode_through_the_gather_matches_the_cpu: 348,
         a_model_split_across_gpu_and_cpu_scores_as_on_the_gpu: 354,

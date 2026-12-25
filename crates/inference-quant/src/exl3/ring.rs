@@ -6,6 +6,8 @@
 
 use std::sync::OnceLock;
 
+use inference_tensor::{CpuStorage, Device, Storage, Tensor};
+
 use crate::gguf::trellis::MUL1;
 
 /// An n-gram table row's width.
@@ -14,6 +16,20 @@ pub const NGRAM_ROW: usize = 160;
 pub const EMBED_GROUP: usize = 256;
 // the states a mul1 window takes
 const STATES: usize = 1 << 16;
+
+/// An n-gram table's bias per hash head, and each head's first row.
+pub const HEAD_BIAS: &str = "head_bias";
+pub const HEAD_OFFSETS: &str = "head_offsets";
+
+/// The name of an n-gram table's row shard `part`.
+pub fn ring_shard_name(part: usize) -> String {
+    format!("shard_{part}.trellis")
+}
+
+fn as_words(words: &[i16]) -> &[u16] {
+    // SAFETY: i16 and u16 share size and alignment, and every bit pattern is valid for both
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u16>(), words.len()) }
+}
 
 /// The u16 words of a `dim`-wide ring at K bits a value.
 pub fn ring_words(dim: usize, k: usize) -> usize {
@@ -93,10 +109,7 @@ pub fn dense_embedding(trellis: &[i16], signs: &[half::f16], rows: usize, dim: u
     out.par_chunks_mut(dim)
         .zip(trellis.par_chunks(row_words))
         .for_each(|(row, words)| {
-            // SAFETY: i16 and u16 share size and alignment, and every bit pattern is valid for both
-            let words =
-                unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u16>(), words.len()) };
-            decode_embedding_row(words, k, &signs, row);
+            decode_embedding_row(as_words(words), k, &signs, row);
         });
     out
 }
@@ -104,8 +117,8 @@ pub fn dense_embedding(trellis: &[i16], signs: &[half::f16], rows: usize, dim: u
 /// A hashed n-gram table stored as rings: shards of `rows x ring_words(NGRAM_ROW, K)` words, and each hash head's
 /// bias vector, added to its rows.
 pub struct NgramRings {
-    // (first row, the shard's words)
-    shards: Vec<(usize, Vec<u16>)>,
+    // (first row, the shard's `rows x words` i16 on the host)
+    shards: Vec<(usize, Tensor)>,
     words: usize,
     k: usize,
     head_bias: Vec<f32>,
@@ -113,15 +126,15 @@ pub struct NgramRings {
 }
 
 impl NgramRings {
-    /// `shards` in row order (each `rows x words` i16), `head_bias` `heads x NGRAM_ROW`, `head_offsets` each head's
+    /// `shards` in row order (each `rows x words` i16 on the host), `head_bias` `heads x NGRAM_ROW`, `head_offsets` each head's
     /// first row.
     pub fn new(
-        shards: Vec<(usize, Vec<i16>)>,
-        words: usize,
+        shards: Vec<Tensor>,
         head_bias: Vec<f32>,
         head_offsets: Vec<i64>,
     ) -> inference_tensor::Result<Self> {
-        let k = (words - 1) * 16 / NGRAM_ROW;
+        let words = shards.first().map_or(Ok(0), |shard| shard.dim(1))?;
+        let k = words.saturating_sub(1) * 16 / NGRAM_ROW;
         if ring_words(NGRAM_ROW, k) != words || head_bias.len() != head_offsets.len() * NGRAM_ROW {
             inference_tensor::bail!(
                 "an n-gram ring table of {words} words a row and {} head biases for {} heads",
@@ -129,12 +142,20 @@ impl NgramRings {
                 head_offsets.len()
             );
         }
-        let shards = shards
-            .into_iter()
-            .map(|(first, words)| (first, words.into_iter().map(|w| w as u16).collect()))
-            .collect();
+        let mut first = 0;
+        let mut placed = Vec::with_capacity(shards.len());
+        for shard in shards {
+            let (rows, shard_words) = shard.dims2()?;
+            if shard_words != words {
+                inference_tensor::bail!(
+                    "n-gram ring shards of {words} and {shard_words} words a row"
+                );
+            }
+            placed.push((first, shard.contiguous()?));
+            first += rows;
+        }
         Ok(Self {
-            shards,
+            shards: placed,
             words,
             k,
             head_bias,
@@ -151,22 +172,51 @@ impl NgramRings {
     pub fn rows(&self) -> usize {
         self.shards
             .last()
-            .map_or(0, |(first, words)| first + words.len() / self.words)
+            .map_or(0, |(first, shard)| first + shard.dims()[0])
+    }
+
+    /// The table's tensors under the names an EXL3 checkpoint gives them.
+    pub fn tensors(&self) -> inference_tensor::Result<Vec<(String, Tensor)>> {
+        let heads = self.head_offsets.len();
+        let bias = Tensor::from_slice(&self.head_bias, (heads, NGRAM_ROW), &Device::Cpu)?;
+        let offsets = Tensor::from_slice(&self.head_offsets, heads, &Device::Cpu)?;
+        let shards = self.shards.iter().enumerate();
+        Ok(shards
+            .map(|(part, (_, shard))| (ring_shard_name(part), shard.clone()))
+            .chain([
+                (HEAD_BIAS.to_string(), bias),
+                (HEAD_OFFSETS.to_string(), offsets),
+            ])
+            .collect())
     }
 
     /// The rows `ids` decoded into `out` (`ids.len() x NGRAM_ROW`), each with its head's bias.
     pub fn gather(&self, ids: &[u32], out: &mut [f32]) -> inference_tensor::Result<()> {
+        let guards = self
+            .shards
+            .iter()
+            .map(|(_, shard)| shard.storage_and_layout())
+            .collect::<Vec<_>>();
+        let shards = guards
+            .iter()
+            .map(|(storage, layout)| match &**storage {
+                Storage::Cpu(CpuStorage::I16(words)) => {
+                    Ok(&words[layout.start_offset()..][..layout.shape().elem_count()])
+                }
+                _ => inference_tensor::bail!("n-gram rings are read as i16 on the host"),
+            })
+            .collect::<inference_tensor::Result<Vec<_>>>()?;
         for (row, &id) in out.as_chunks_mut::<NGRAM_ROW>().0.iter_mut().zip(ids) {
             let id = id as usize;
             let shard = self.shards.partition_point(|(first, _)| *first <= id);
-            let Some((first, words)) = shard.checked_sub(1).map(|s| &self.shards[s]) else {
+            let Some(shard) = shard.checked_sub(1) else {
                 inference_tensor::bail!("n-gram row {id} precedes every shard");
             };
-            let at = (id - first) * self.words;
-            let Some(ring) = words.get(at..at + self.words) else {
+            let at = (id - self.shards[shard].0) * self.words;
+            let Some(ring) = shards[shard].get(at..at + self.words) else {
                 inference_tensor::bail!("n-gram row {id} falls past its shard");
             };
-            decode_ring(ring, self.k, row);
+            decode_ring(as_words(ring), self.k, row);
             let head = self
                 .head_offsets
                 .partition_point(|&o| o <= id as i64)
