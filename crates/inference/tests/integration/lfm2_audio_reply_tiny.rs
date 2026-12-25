@@ -5,13 +5,18 @@ use std::path::Path;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use inference::{
-    AudioInput, AudioReplyFormat, ChatAudioParams, ChatCompletionRequest, ChatStreamEvent,
-    MemoryGpuConfig, Model, ModelDType, MultimodalModelBuilder, PagedAttentionMetaBuilder,
-    ReplyAudioOrder, RequestBuilder, TextMessageRole,
+    AudioInput, AudioReplyFormat, ChatAudioParams, ChatCompletionRequest, ChatCompletionResponse,
+    ChatStreamEvent, MemoryGpuConfig, Model, ModelDType, MultimodalModelBuilder,
+    PagedAttentionMetaBuilder, ReplyAudioOrder, RequestBuilder, TextMessageRole,
 };
 use inference_models_ssm::lfm2_audio::{reply::FRAME_TOKEN, speech::Frames};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::{DType, Device, Tensor, safetensors};
+
+#[path = "../support/decode_graphs.rs"]
+mod decode_graphs;
+#[path = "../support/traces.rs"]
+mod traces;
 
 use crate::{
     lfm2_audio_tiny::{
@@ -20,6 +25,7 @@ use crate::{
     },
     speech_drawn::samples_off_by,
 };
+use decode_graphs::Counters;
 
 const TEXT_END: &str = "<|text_end|>";
 // the tiny tokenizer's first free ids, as the script gives them
@@ -28,8 +34,13 @@ const SAMPLES_PER_FRAME: usize = 1920;
 const RATE: u32 = 24_000;
 /// Frames a stream turns into samples at a time.
 const STREAMED_FRAMES: usize = 12;
-/// Positions of paged cache that hold two replies and not four.
+/// Positions of paged cache asked for; the least there is, a MiB, holds six of these replies.
 const CROWDED_CONTEXT: usize = 320;
+const CROWD: u64 = 10;
+const CROWDING_STEPS: usize = 120;
+/// Its runs of frames fill whole blocks of cache.
+const CROWDING: usize = 0;
+const PREEMPTIONS: &str = "inference_paged_preemptions_total";
 const CROWDED_BLOCK: usize = 16;
 
 #[derive(serde::Deserialize)]
@@ -118,7 +129,7 @@ fn replying_checkpoint(rows: &[Row]) -> anyhow::Result<tempfile::TempDir> {
 }
 
 pub fn clip(path: &Path) -> anyhow::Result<AudioInput> {
-    Ok(AudioInput::from_bytes(&std::fs::read(path)?)?)
+    AudioInput::from_bytes(&std::fs::read(path)?)
 }
 
 /// The chat of `reply`, answered greedily.
@@ -165,6 +176,13 @@ fn samples(pcm: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// The transcript and audio of a reply.
+fn pcm(response: &ChatCompletionResponse) -> anyhow::Result<(String, Vec<u8>)> {
+    let audio = response.choices[0].message.audio.as_ref();
+    let audio = audio.ok_or_else(|| anyhow::anyhow!("no audio"))?;
+    Ok((audio.transcript.clone(), STANDARD.decode(&audio.data)?))
+}
+
 /// How far a reply's samples are from the reference's, the rest being equal, and its audio.
 pub async fn off_by(
     model: &Model,
@@ -174,14 +192,10 @@ pub async fn off_by(
     let response = model.send_chat_request(request(reply, clip)).await?;
     let message = &response.choices[0].message;
     anyhow::ensure!(message.content.is_none(), "{:?}", message.content);
-    let audio = message
-        .audio
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("no audio"))?;
+    let (transcript, pcm) = pcm(&response)?;
     anyhow::ensure!(
-        audio.transcript == reply.transcript,
-        "{:?} for {:?}",
-        audio.transcript,
+        transcript == reply.transcript,
+        "{transcript:?} for {:?}",
         reply.transcript
     );
     let made = (
@@ -193,7 +207,6 @@ pub async fn off_by(
         "{made:?} tokens for {:?}",
         (reply.prompt_tokens, reply.steps.len())
     );
-    let pcm = STANDARD.decode(&audio.data)?;
     let ours = samples(&pcm);
     anyhow::ensure!(
         ours.len() == reply.frames.len() * SAMPLES_PER_FRAME,
@@ -245,7 +258,7 @@ pub async fn streamed(
     Ok((transcript, pcm, parts))
 }
 
-async fn load(dir: &Path, cuda: bool, paged: Option<Option<usize>>) -> anyhow::Result<Model> {
+pub async fn load(dir: &Path, cuda: bool, paged: Option<Option<usize>>) -> anyhow::Result<Model> {
     let mut builder =
         MultimodalModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::F32);
     builder = match cuda {
@@ -259,7 +272,9 @@ async fn load(dir: &Path, cuda: bool, paged: Option<Option<usize>>) -> anyhow::R
                 .with_block_size(CROWDED_BLOCK)
                 .with_gpu_memory(MemoryGpuConfig::ContextSize(context));
         }
-        builder = builder.with_paged_attn(cache.build()?);
+        builder = builder
+            .with_paged_attn(cache.build()?)
+            .with_max_num_seqs(CROWD as usize);
     }
     Ok(builder.build().await?)
 }
@@ -335,22 +350,48 @@ async fn replies_are_what_the_published_code_says() -> anyhow::Result<()> {
     Ok(())
 }
 
-// more replies than the cache holds, so some are dropped partway and read again, their frames included
+// more replies than the cache holds, so some are dropped partway and read again: each its own frames, which the shared
+// placeholder tokens do not tell apart
 #[tokio::test]
 async fn a_reply_read_again_keeps_its_frames() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    // a build with CUDA has no paged cache on the CPU
+    let cuda = cfg!(feature = "cuda");
+    if cuda && Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let tol = if cuda {
+        CUDA_SPEECH_TOL
+    } else {
+        CPU_SPEECH_TOL
+    };
+    let snapshotter = decode_graphs::recorder();
     let Replies { rows, replies, .. } = replies()?;
     let checkpoint = replying_checkpoint(&rows)?;
     let clip = clip(&Path::new(FIXTURES).join("clip.wav"))?;
-    let model = load(checkpoint.path(), false, Some(Some(CROWDED_CONTEXT))).await?;
-    let together =
-        futures::future::join_all(replies.iter().map(|r| off_by(&model, r, &clip))).await;
-    for (i, result) in together.into_iter().enumerate() {
-        let off = result.map_err(|err| err.context(format!("reply {i}")))?.0;
-        assert!(
-            off < replies[i].tolerance(CPU_SPEECH_TOL),
-            "reply {i} off by {off}"
-        );
+    let model = load(checkpoint.path(), cuda, Some(Some(CROWDED_CONTEXT))).await?;
+    let drawn = |seed: u64| {
+        let mut request = request(&replies[CROWDING], &clip)
+            .set_sampler_seed(seed)
+            .set_sampler_max_len(CROWDING_STEPS);
+        let audio = request.request_mut().audio.as_mut().expect("spoken");
+        (audio.temperature, audio.top_k) = (None, None);
+        async { pcm(&model.send_chat_request(request).await?) }
+    };
+    let mut alone = Vec::new();
+    for seed in 0..CROWD {
+        alone.push(drawn(seed).await?);
+    }
+    anyhow::ensure!(alone[0].1 != alone[1].1, "seeds change nothing");
+    let preempted = || Counters::take(&snapshotter).total(PREEMPTIONS, &[]);
+    anyhow::ensure!(preempted() == 0, "one reply does not fit");
+    let together = futures::future::try_join_all((0..CROWD).map(drawn)).await?;
+    anyhow::ensure!(preempted() > 0, "the cache holds every reply");
+    for (seed, (alone, together)) in alone.iter().zip(&together).enumerate() {
+        anyhow::ensure!(alone.0 == together.0, "seed {seed} says something else");
+        let (alone, together) = (samples(&alone.1), samples(&together.1));
+        let off = samples_off_by(&together, 1, &alone)?;
+        anyhow::ensure!(off < tol, "seed {seed} off by {off}");
     }
     Ok(())
 }

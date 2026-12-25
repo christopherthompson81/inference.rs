@@ -1,15 +1,18 @@
 //! LiquidAI's published LFM2.5 checkpoints against their own code: Encoder (masked-LM logits) and ColBERT (token vectors,
 //! rerank scores) when `INFERENCE_TEST_LFM2_ENCODERS` is a directory `lfm2_tiny_reference.py --published` and
 //! `colbert_rerank_reference.py --published` wrote goldens in, and LFM2.5-Audio's
-//! speech when `INFERENCE_TEST_LFM2_AUDIO` is one `lfm2_audio_speech_reference.py --published` did.
+//! speech and spoken chat replies when `INFERENCE_TEST_LFM2_AUDIO` is one `lfm2_audio_speech_reference.py --published` and
+//! `lfm2_audio_reply_reference.py --published` did.
 
 use std::path::Path;
 
 use inference_models_speech::SpeechOptions;
 use inference_models_ssm::lfm2_audio::speech::{Frames, Lfm2AudioSpeaker};
+use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::DType;
 
 use crate::{
+    lfm2_audio_reply_tiny::{Reply, clip, load, off_by, streamed},
     lfm2_audio_tiny::check_frames,
     lfm2_bidirectional_tiny::{
         assert_matches, assert_ranks, builder, colbert_vectors, devices, golden, masked_lm_logits,
@@ -104,6 +107,44 @@ fn the_published_audio_model_speaks_as_its_code() -> anyhow::Result<()> {
             );
             if frames.is_err() || off > SPEECH_REL_TOL {
                 failures.push(format!("{device:?} {}: {frames:?}, {off}", said.voice));
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_published_audio_model_answers_as_its_code() -> anyhow::Result<()> {
+    let Ok(root) = std::env::var(AUDIO_ENV) else {
+        eprintln!("skipping: {AUDIO_ENV} is not set");
+        return Ok(());
+    };
+    // SAFETY: no model is loaded yet
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let root = Path::new(&root);
+    let golden = std::fs::read_to_string(root.join("replies.json"))?;
+    let replies: Vec<Reply> = serde_json::from_str(&golden)?;
+    let question = clip(&root.join("question.wav"))?;
+    let mut failures = Vec::new();
+    for device in devices() {
+        let model = load(root, device.is_cuda(), None).await?;
+        for (i, reply) in replies.iter().enumerate() {
+            let started = std::time::Instant::now();
+            let off = off_by(&model, reply, &question).await;
+            let took = started.elapsed();
+            eprintln!(
+                "{device:?} reply {i}: {:?} in {took:?}",
+                off.as_ref().map(|(off, _)| off)
+            );
+            match off {
+                Ok((off, pcm)) if off < SPEECH_REL_TOL => {
+                    let (_, parts, _) = streamed(&model, reply, &question).await?;
+                    if parts != pcm {
+                        failures.push(format!("{device:?} reply {i} streams something else"));
+                    }
+                }
+                other => failures.push(format!("{device:?} reply {i}: {:?}", other.map(|r| r.0))),
             }
         }
     }

@@ -79,8 +79,8 @@ mod generated {
             __path_load, __path_managed_models, __path_save, __path_saved, __path_unload,
         },
         openai::{
-            AdapterGenerationSelection, AdapterSelection, AudioResponseFormat,
-            ChatAudioParams, ChatCompletionRequest, ChatStreamOptions, CompletionRequest, DecisionAnswer,
+            AdapterGenerationSelection, AdapterSelection, AudioResponseFormat, ChatAudioParams,
+            ChatCompletionRequest, ChatStreamOptions, CompletionRequest, DecisionAnswer,
             DecisionQuestionType, DecisionRequest, DecisionRequestQuestion, DecisionResponse,
             DecisionUsage, DiarizationRequest, DiarizationResponse, DiarizationResponseFormat,
             DiarizationSegment, EmbeddingData, EmbeddingEncodingFormat, EmbeddingInput,
@@ -93,16 +93,16 @@ mod generated {
             OpenAiCodeInterpreterToolType, OpenAiFunctionToolType, OpenAiResponsesFunctionTool,
             OpenAiShellEnvironment, OpenAiShellSkill, OpenAiShellTool, OpenAiShellToolType,
             OpenAiTool, OpenAiWebSearchTool, OpenAiWebSearchToolType, OpenAiWebSearchUserLocation,
-            RerankDocument, RerankRequest, RerankResponse, RerankResult, ReplyAudioOrder, ReplyModality, ResponseFormat,
-            ResponsesAnnotation, ResponsesChunk, ResponsesContent, ResponsesCreateRequest,
-            ResponsesDelta, ResponsesDeltaContent, ResponsesDeltaOutput, ResponsesError,
-            ResponsesIncompleteDetails, ResponsesInputTokensDetails, ResponsesMessages,
-            ResponsesObject, ResponsesOutput, ResponsesOutputTokensDetails, ResponsesUsage,
-            SpeechGenerationRequest, SpeechSegment, SpeechWithTimestamps, SpeechWord, StopTokens,
-            TimestampGranularity, ToolCall, TranscriptionDelta, TranscriptionRequest,
-            TranscriptionResponse, TranscriptionResponseFormat, TranscriptionSegment,
-            TranscriptionSessionRequest, TranscriptionWord, VerboseTranscriptionResponse,
-            VoiceActivityRequest, VoiceActivityResponse,
+            ReplyAudioOrder, ReplyModality, RerankDocument, RerankRequest, RerankResponse,
+            RerankResult, ResponseFormat, ResponsesAnnotation, ResponsesChunk, ResponsesContent,
+            ResponsesCreateRequest, ResponsesDelta, ResponsesDeltaContent, ResponsesDeltaOutput,
+            ResponsesError, ResponsesIncompleteDetails, ResponsesInputTokensDetails,
+            ResponsesMessages, ResponsesObject, ResponsesOutput, ResponsesOutputTokensDetails,
+            ResponsesUsage, SpeechGenerationRequest, SpeechSegment, SpeechWithTimestamps,
+            SpeechWord, StopTokens, TimestampGranularity, ToolCall, TranscriptionDelta,
+            TranscriptionRequest, TranscriptionResponse, TranscriptionResponseFormat,
+            TranscriptionSegment, TranscriptionSessionRequest, TranscriptionWord,
+            VerboseTranscriptionResponse, VoiceActivityRequest, VoiceActivityResponse,
         },
         responses::{
             __path_cancel_response, __path_create_response, __path_delete_response,
@@ -120,10 +120,11 @@ mod generated {
     };
     use inference_api::operations::{CalibrationApplyRequest, ReIsqRequest, ReIsqResponse};
     use inference_core::{
-        ApproximateUserLocation, AudioReplyFormat, CalibrationStatus, Function, ImageGenerationResponseFormat,
-        NamedFunctionToolChoice, SearchContextSize, SerializedSession, Tool, ToolChoice, ToolType,
-        WebSearchContentType, WebSearchFilters, WebSearchImageSettings, WebSearchOptions,
-        WebSearchReturnTokenBudget, WebSearchUserLocation,
+        ApproximateUserLocation, AudioReplyFormat, CalibrationStatus, Function,
+        ImageGenerationResponseFormat, NamedFunctionToolChoice, SearchContextSize,
+        SerializedSession, Tool, ToolChoice, ToolType, WebSearchContentType, WebSearchFilters,
+        WebSearchImageSettings, WebSearchOptions, WebSearchReturnTokenBudget,
+        WebSearchUserLocation,
     };
 
     pub(super) fn doc() -> utoipa::openapi::OpenApi {

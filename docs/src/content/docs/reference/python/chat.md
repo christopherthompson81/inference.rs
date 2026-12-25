@@ -90,6 +90,18 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `timezone` | `str \| None` | optional |
 
 
+## `AudioReplyFormat`
+
+How a spoken chat reply's audio is encoded; `pcm16` is headerless 16-bit little-endian samples.
+
+Members and the names they are sent as; each member is a `str` enum whose `.value` is that name.
+
+| Member | Wire/config name |
+| --- | --- |
+| `AudioReplyFormat.WAV` | `'wav'` |
+| `AudioReplyFormat.PCM16` | `'pcm16'` |
+
+
 ## `BuiltinToolChoice`
 
 | Field | Type |
@@ -106,6 +118,19 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `BuiltinToolChoiceType.WEB_SEARCH_PREVIEW` | `'web_search_preview'` |
 | `BuiltinToolChoiceType.CODE_INTERPRETER` | `'code_interpreter'` |
 | `BuiltinToolChoiceType.SHELL` | `'shell'` |
+
+
+## `ChatAudioParams`
+
+How a chat reply with `modalities: ["text", "audio"]` is spoken.
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `format` | `AudioReplyFormat \| None` | optional |
+| `order` | `ReplyAudioOrder \| None` | optional |
+| `temperature` | `float \| None` | optional |
+| `top_k` | `int \| None` | optional |
+| `voice` | `str \| None` | optional |
 
 
 ## `ChatCompletionChunkChoice`
@@ -151,6 +176,7 @@ Chat completion request following OpenAI's specification
 | --- | --- | --- |
 | `adapter` | `AdapterSelection \| None` | optional |
 | `agent_permission` | `str \| None` | optional |
+| `audio` | `ChatAudioParams \| None` | optional |
 | `chat_template_kwargs` | `dict[str, Any] \| None` | optional |
 | `code_execution_permission` | `str \| None` | optional |
 | `dry_allowed_length` | `int \| None` | optional |
@@ -172,6 +198,7 @@ Chat completion request following OpenAI's specification
 | `messages` | `Union[list[Message], str]` | required |
 | `min_p` | `float \| None` | optional |
 | `mm_processor_kwargs` | `dict[str, Any] \| None` | optional |
+| `modalities` | `list[ReplyModality] \| None` | optional |
 | `model` | `str \| None` | optional |
 | `n` | `int \| None` | optional |
 | `parallel_tool_calls` | `bool \| None` | optional |
@@ -598,12 +625,22 @@ Represents a single message in a conversation
 
 | Field | Type | Default |
 | --- | --- | --- |
+| `audio` | `MessageAudio \| None` | optional |
 | `content` | `MessageContent \| None` | optional |
 | `name` | `str \| None` | optional |
 | `reasoning_content` | `str \| None` | optional |
 | `role` | `str` | required |
 | `tool_call_id` | `str \| None` | optional |
 | `tool_calls` | `list[ToolCall] \| None` | optional |
+
+
+## `MessageAudio`
+
+An earlier spoken reply, named by the `id` of its `message.audio`.
+
+| Field | Type |
+| --- | --- |
+| `id` | `str` |
 
 
 ## `MessageContent`
@@ -850,6 +887,30 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `ReasoningEffort.HIGH` | `'high'` |
 | `ReasoningEffort.XHIGH` | `'xhigh'` |
 | `ReasoningEffort.MAX` | `'max'` |
+
+
+## `ReplyAudioOrder`
+
+How a spoken reply orders its text and its audio.
+
+Members and the names they are sent as; each member is a `str` enum whose `.value` is that name.
+
+| Member | Wire/config name |
+| --- | --- |
+| `ReplyAudioOrder.INTERLEAVED` | `'interleaved'` |
+| `ReplyAudioOrder.SEQUENTIAL` | `'sequential'` |
+
+
+## `ReplyModality`
+
+What a chat reply is made of.
+
+Members and the names they are sent as; each member is a `str` enum whose `.value` is that name.
+
+| Member | Wire/config name |
+| --- | --- |
+| `ReplyModality.TEXT` | `'text'` |
+| `ReplyModality.AUDIO` | `'audio'` |
 
 
 ## `RerankDocument`

@@ -241,3 +241,51 @@ alike against the limit.
   admission, the cache keys and the final response in core; the request and response types; the parser in inference-api.
 
 **Implies:** one new per-sequence state and no hook at sampling or embedding, so it can be built as planned.
+
+## Run 15 - 2026-12-25 00:15
+
+Command: `scripts/lfm2_audio_reply_reference.py --package <liquid_audio>`, then
+`cargo nextest run -p inference --test integration -E 'test(/^lfm2_audio/)'` with and without `cuda`.
+Question: does the design of Run 14 give the published replies?
+
+- The script runs `generate_interleaved` and `generate_sequential` themselves, with the token ids in their code constants
+  swapped for the tiny tokenizer's. Random weights never end a run of text or audio where it helps, so two tied rows are solved
+  for (least squares against the hidden states of the steps before), which end both orders' parts on known steps.
+- Seven chats (both orders; text, audio and two-turn prompts), 60 steps each: every token and frame count equal, samples within
+  4.1e-4 of the largest (16-bit rounding is 4e-4 of it), alone, together beside a text chat, streamed, plain and paged cache, CPU
+  and CUDA. One wrong code moves the samples by 0.42.
+- The published loops can pick the placeholder's id as text, as they have no placeholder; ours masks it. The script zeroes that row.
+- The byte 0xff (token `ÿ`) is missing from our transcripts: the engine's token trie marks special tokens with it. No valid UTF-8
+  has it; the script zeroes that row too.
+- Broken on purpose, each failing the tests: frames not embedded; frames not embedded on a prompt read again; the placeholder not
+  masked; the detokenizer's state dropped between parts; every row speaking from row 0; the 2048 frame sent to the detokenizer; a
+  run of audio that ends early not leaving its steps to the text.
+- At first the re-read test passed with frames missing: a cache of 320 positions is rounded up to a MiB (1344 positions) and the
+  CPU serves 4 sequences, so nothing was dropped. It now counts preemptions. A CUDA build has no paged cache on the CPU, so there it
+  runs on the GPU.
+- Taking the reply's own key out of the cached blocks' hashes breaks no such test: the model's short convolutions keep no state
+  inside a reply, so no block there is ever reused. The key stays (another model could reuse them) with a unit test.
+- A guard for a step run twice never fired: removed.
+
+## Run 16 - 2026-12-25 00:44
+
+Command: `scripts/lfm2_audio_reply_reference.py --published <checkpoint> --question <16 kHz wav>` on the CPU, then
+`INFERENCE_TEST_LFM2_AUDIO=<checkpoint> cargo nextest run -P deep -p inference --features cuda --test integration -E
+'test(/published_audio_model_answers/)'`. The question is a sentence the published code's own text to speech made.
+Question: do the real weights reply as the published code, greedily in F32?
+
+- A written and a spoken question interleaved (162 and 200 steps), a sentence to read in sequence (29 steps): transcripts, frame
+  counts and samples equal (off by at most 1.8e-4 of the largest) on CPU and CUDA, streamed the same.
+- The sequential reply is a frame-only answer: the transcript is empty, which is what its prompt asks for.
+
+## Run 17 - 2026-12-25 00:46
+
+Command: `inference serve -m <checkpoint>`, chats with `modalities: ["text", "audio"]` at the default sampling, the wavs through
+Nemotron streaming ASR.
+Question: is a sampled reply what its transcript says, and how fast is it?
+
+- RTX 3090, default dtype: 6.9 s of audio in 1.8 s, 30.4 s in 8.0 s (RTF 0.26). Streamed: first audio after 0.3 s, the same bytes.
+  i7-10700K, with other builds running: 7.9 s of audio in 48 s (RTF 6).
+- The recognizer hears the 6.9 s reply word for word but for "Tienes" and "pole" (tides, pull). Of the 30.4 s one, cut off by
+  `max_tokens`, it misses one clause in the middle; the audio trails the text, so the last sentences are only in the transcript.
+- Tools and an unknown voice are refused with 400.

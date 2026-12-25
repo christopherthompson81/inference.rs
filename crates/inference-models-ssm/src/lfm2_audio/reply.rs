@@ -174,8 +174,7 @@ impl ReplySpeaker {
             no_frame: mask(f32::NEG_INFINITY, 0.0)?,
             sampling,
             rng: Isaac64Rng::seed_from_u64(options.seed.unwrap_or_else(rand::random)),
-            read: 0,
-            spoke: false,
+            spoke: None,
             frames: Vec::new(),
             stream: SampleStream::default(),
             queued: Vec::new(),
@@ -285,9 +284,8 @@ struct Lfm2AudioReply {
     no_frame: Tensor,
     sampling: Lfm2AudioSampling,
     rng: Isaac64Rng,
-    /// the tokens before the last step's, and whether that step gave a frame
-    read: usize,
-    spoke: bool,
+    /// whether the last step gave a frame
+    spoke: Option<bool>,
     /// each frame's codes and position, one that ends the audio included
     frames: Vec<(usize, Vec<u32>)>,
     stream: SampleStream,
@@ -306,18 +304,14 @@ impl Lfm2AudioReply {
 
     /// Whether the token after `due` is a frame, spoken here from the hidden state that precedes it.
     fn speaks_next(&mut self, hidden: &Tensor, due: &ReplyRow) -> Result<bool> {
-        // a step run again gives what it gave
-        if due.read == self.read {
-            return Ok(self.spoke);
-        }
-        if self.read > 0 && !self.spoke {
+        if self.spoke == Some(false) {
             self.turn
                 .after_text(due.last == self.text_end, due.last == self.audio_start);
         }
-        self.read = due.read;
         self.turn.begin_step();
-        self.spoke = self.turn.speaking;
-        if self.spoke {
+        let speaks = self.turn.speaking;
+        self.spoke = Some(speaks);
+        if speaks {
             let frame = self.output.frame(hidden, &self.sampling, &mut self.rng)?;
             let ends = ends_audio(&frame);
             self.turn.after_frame(ends);
@@ -326,7 +320,7 @@ impl Lfm2AudioReply {
             }
             self.frames.push((due.read, frame));
         }
-        Ok(self.spoke)
+        Ok(speaks)
     }
 }
 

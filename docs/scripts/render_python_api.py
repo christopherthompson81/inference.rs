@@ -104,6 +104,10 @@ GROUPS = [
             (
                 "ChatCompletion",
                 "ChatStreamOptions",
+                "ChatAudioParams",
+                "AudioReplyFormat",
+                "ReplyAudioOrder",
+                "ReplyModality",
                 "Completion",
                 "Embedding",
                 "Rerank",

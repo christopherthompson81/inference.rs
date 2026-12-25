@@ -159,3 +159,14 @@ pub(crate) fn audio_deltas(
     }
     Ok(deltas)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_share_no_cached_blocks() {
+        let key = || SpokenReply::new(AudioReplyFormat::Wav).block_hash_key();
+        assert_ne!(key(), key());
+    }
+}

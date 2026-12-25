@@ -4479,6 +4479,14 @@
           }
         }
       },
+      "AudioReplyFormat": {
+        "type": "string",
+        "description": "How a spoken chat reply's audio is encoded; `pcm16` is headerless 16-bit little-endian samples.",
+        "enum": [
+          "wav",
+          "pcm16"
+        ]
+      },
       "AudioResponseFormat": {
         "type": "string",
         "description": "Audio format options for speech generation responses.",
@@ -4582,6 +4590,58 @@
           "total_rows": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "ChatAudioParams": {
+        "type": "object",
+        "description": "How a chat reply with `modalities: [\"text\", \"audio\"]` is spoken.",
+        "properties": {
+          "format": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AudioReplyFormat",
+                "description": "`wav` unless given, or `pcm16` when streaming, which takes nothing else."
+              }
+            ]
+          },
+          "order": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReplyAudioOrder",
+                "description": "inference.rs additional: `interleaved` unless given."
+              }
+            ]
+          },
+          "temperature": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "inference.rs additional: the temperature of the audio, apart from the text's; 0 takes the likeliest codes."
+          },
+          "top_k": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "inference.rs additional: the likeliest codes the audio is sampled from.",
+            "minimum": 0
+          },
+          "voice": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only `default`, or nothing: the models that speak their replies have one voice.",
+            "example": "default"
           }
         }
       },
@@ -4720,6 +4780,17 @@
             ],
             "description": "Permission policy for agentic tools.",
             "example": null
+          },
+          "audio": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChatAudioParams",
+                "description": "How a spoken reply sounds and is encoded."
+              }
+            ]
           },
           "chat_template_kwargs": {
             "type": [
@@ -4919,6 +4990,17 @@
             "propertyNames": {
               "type": "string"
             },
+            "example": null
+          },
+          "modalities": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ReplyModality"
+            },
+            "description": "`[\"text\"]`, as when left out, or `[\"text\", \"audio\"]` for a reply that is spoken too, from a model that can.",
             "example": null
           },
           "model": {
@@ -9527,6 +9609,17 @@
           "role"
         ],
         "properties": {
+          "audio": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MessageAudio",
+                "description": "An earlier spoken reply, by its id. Replies are not kept, so this is refused; send the transcript as `content`."
+              }
+            ]
+          },
           "content": {
             "oneOf": [
               {
@@ -9572,6 +9665,18 @@
               "$ref": "#/components/schemas/ToolCall"
             },
             "description": "Optional list of tool calls (for assistant messages)"
+          }
+        }
+      },
+      "MessageAudio": {
+        "type": "object",
+        "description": "An earlier spoken reply, named by the `id` of its `message.audio`.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
           }
         }
       },
@@ -14124,6 +14229,22 @@
             "description": "The mesh's up axis, \"y\" (glTF's) or \"z\" (TRELLIS.2's PLYs); unset, a PLY's recorded one, else y"
           }
         }
+      },
+      "ReplyAudioOrder": {
+        "type": "string",
+        "description": "How a spoken reply orders its text and its audio.",
+        "enum": [
+          "interleaved",
+          "sequential"
+        ]
+      },
+      "ReplyModality": {
+        "type": "string",
+        "description": "What a chat reply is made of.",
+        "enum": [
+          "text",
+          "audio"
+        ]
       },
       "RerankDocument": {
         "type": "object",

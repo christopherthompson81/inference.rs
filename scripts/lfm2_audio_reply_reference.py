@@ -8,7 +8,7 @@ so two rows are set to make that happen inside a reply; the file holds those row
 samples. It also says how far a set of mistakes moves the samples, and fails when one is too close to be seen.
 
 With `--published DIR` it answers a written and a spoken question as the real checkpoint `DIR` instead, the second read
-from `--question` (a 16 kHz wav), and writes `DIR/replies.json` for the `lfm2_published` test.
+from `--question` (a 16 kHz wav), and writes `DIR/replies.json` and the wav for the `lfm2_published` test.
 
 `liquid_audio` comes from its wheel, unpacked in `--package`. Read it first: it runs as you.
 
@@ -48,6 +48,7 @@ PUBLISHED_STRIDE = 97
 INTERLEAVED = "Respond with interleaved text and audio."
 SPOKEN_TEXT = "Perform TTS. Use the UK female voice."
 CLIP = 7000
+QUESTION = "question.wav"
 FIRST = "The tide turns at noon."
 SECOND = "And after that?"
 # turns of (role, clip samples, text), and the order of the reply
@@ -59,7 +60,7 @@ CHATS = [
     ("sequential", [("system", 0, SPOKEN_TEXT), ("user", 0, FIRST)]),
     ("sequential", [("system", 0, SPOKEN_TEXT), ("user", CLIP, "")]),
     # ends its turn
-    ("sequential", [("system", 0, SPOKEN_TEXT), ("user", 0, "Tell me more")]),
+    ("sequential", [("system", 0, SPOKEN_TEXT), ("user", 0, "Ten")]),
     ("sequential", [("system", 0, SPOKEN_TEXT), ("user", 0, FIRST), ("assistant", 0, FIRST), ("user", 0, SECOND)]),
 ]
 # a chat that only writes, as (system, clips, text)
@@ -210,6 +211,7 @@ def recorded(replier, chats, clip, steps, stride):
 
 
 def published(checkpoint, question):
+    shutil.copy(question, checkpoint / QUESTION)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     reference = Reference(checkpoint, device)
     directory = checkpoint / "audio_detokenizer"
@@ -251,10 +253,12 @@ def main():
     rows.zero(embeddings, NO_TEXT)
     rows.set.append({"tensor": embeddings, "row": NO_TEXT, "values": [0.0] * CONFIG["lfm"]["hidden_size"]})
     rows.zero(first_codes, CODES - 1)
-    rows.put(embeddings, TEXT_END, [(0, 20)])
-    rows.put(first_codes, CODES - 1, [(0, 25), (3, 9)])
+    rows.put(embeddings, TEXT_END, [(0, 20), (1, 20)])
+    rows.put(first_codes, CODES - 1, [(0, 25), (1, 9), (3, 9)])
     replies = recorded(replier, CHATS, clip, STEPS, STRIDE)
-    assert replies[0]["steps"][:28] == "t" * 6 + "a" * 12 + "ttt" + "aaaae" + "te", replies[0]["steps"]
+    assert replies[0]["steps"][:26] == "t" * 6 + "a" * 12 + "ttt" + "aaaae", replies[0]["steps"]
+    # what is left of a run of audio that ends early is text
+    assert replies[2]["steps"].startswith("t" * 6 + "ae" + "t" * 7), replies[2]["steps"]
     assert replies[3]["steps"].startswith("t" + "a" * 8 + "et"), replies[3]["steps"]
     assert replies[5]["text"][-1] == TURN_END, replies[5]["steps"]
     with torch.no_grad():
