@@ -3223,6 +3223,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
                 hidden_size: self.cfg.hidden_size,
                 num_layers: self.stack.layers.len(),
                 vocab_size: self.vocab_size,
+                token_embedding: &*self.stack.embed_tokens,
                 cache_config: &*self.model_config(),
                 mapper: &*self.stack.mapper,
                 device: &self.stack.device,

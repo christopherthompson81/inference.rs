@@ -37,6 +37,17 @@ const SHAPE: tiny_eagle3::Eagle3Shape = tiny_eagle3::Eagle3Shape {
     tap_layer_ids: TAP_LAYER_IDS,
     eagle31: false,
 };
+// as EAGLE3-LLaMA3.3-Instruct-70B: narrower than its target, with its own token embedding
+const NARROW: tiny_eagle3::Eagle3Shape = tiny_eagle3::Eagle3Shape {
+    hidden: HIDDEN / 2,
+    ..SHAPE
+};
+// wide enough for its embedding's rows to hold whole blocks of a quantized type
+const WIDE: tiny_eagle3::Eagle3Shape = tiny_eagle3::Eagle3Shape {
+    hidden: 2 * HIDDEN,
+    ..SHAPE
+};
+const DRAFT_ISQ: &str = "q8_0";
 const PROMPT: &str =
     "an EAGLE-3 drafter reads three of the target's layers and drafts in its own small vocabulary";
 
@@ -164,5 +175,48 @@ async fn a_gguf_drafter_drafts_as_its_checkpoint_does() -> anyhow::Result<()> {
         traces::close(&expected, &actual, LOGPROB_TOLERANCE),
         "the GGUF drafter changed decoding: {expected:?} vs {actual:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_drafter_of_another_width_drafts_from_its_own_embedding() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let checkpoint = support::tiny_llama_checkpoint_with(serde_json::json!({
+        "num_hidden_layers": LAYERS
+    }))?;
+    let drafter = tiny_eagle3::tiny_eagle3_for(&NARROW, HIDDEN)?;
+    let gguf = tiny_eagle3::tiny_eagle3_gguf(&NARROW, drafter.path())?;
+    let wide = tiny_eagle3::tiny_eagle3_for(&WIDE, HIDDEN)?;
+    let mut plain = None;
+    for (mtp, isq) in [
+        (None, None),
+        (Some(drafter.path()), None),
+        (Some(gguf.path()), None),
+        (Some(wide.path()), Some(DRAFT_ISQ)),
+    ] {
+        let mut builder = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::BF16)
+            .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
+        if let Some(mtp) = mtp {
+            builder = builder.with_mtp_model(mtp.to_string_lossy(), Some(N_PREDICT));
+        }
+        if let Some(isq) = isq {
+            builder = builder.with_mtp_draft_isq(isq);
+        }
+        let model = builder.build().await?;
+        let request =
+            RequestBuilder::from(TextMessages::new().add_message(TextMessageRole::User, PROMPT));
+        let (trace, _) = traces::greedy(&model, request, MAX_LEN).await?;
+        let stats = model.speculative_stats()?.data;
+        let drafts = stats.iter().map(|m| m.drafts).sum::<usize>();
+        anyhow::ensure!(mtp.is_some() == (drafts > 0), "{mtp:?} drafted {drafts}");
+        let expected = plain.get_or_insert_with(|| trace.clone());
+        anyhow::ensure!(
+            traces::close(expected, &trace, LOGPROB_TOLERANCE),
+            "{mtp:?} changed greedy decoding: {expected:?} vs {trace:?}"
+        );
+    }
     Ok(())
 }

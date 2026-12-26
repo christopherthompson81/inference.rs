@@ -8,6 +8,7 @@ use inference_tensor::{DType, Device, Tensor};
 // draft id i is target id 3i
 const DRAFT_ID_STRIDE: i64 = 3;
 const WEIGHT_STD: f32 = 0.1;
+const EMBED_TOKENS: &str = "embed_tokens.weight";
 
 /// The drafter's shape; `eagle31` adds EAGLE 3.1's per-tap norms and chains its normed output.
 pub struct Eagle3Shape {
@@ -23,10 +24,19 @@ pub struct Eagle3Shape {
 }
 
 pub fn tiny_eagle3(shape: &Eagle3Shape) -> anyhow::Result<tempfile::TempDir> {
+    tiny_eagle3_for(shape, shape.hidden)
+}
+
+/// A drafter for a target `target_hidden` wide, with a token embedding of its own where that is not its width.
+pub fn tiny_eagle3_for(
+    shape: &Eagle3Shape,
+    target_hidden: usize,
+) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let config = serde_json::json!({
         "architectures": ["LlamaForCausalLMEagle3"],
         "hidden_size": shape.hidden,
+        "target_hidden_size": target_hidden,
         "intermediate_size": shape.intermediate,
         "num_attention_heads": shape.heads,
         "num_key_value_heads": shape.kv_heads,
@@ -52,7 +62,10 @@ pub fn tiny_eagle3(shape: &Eagle3Shape) -> anyhow::Result<tempfile::TempDir> {
         shape.kv_heads * shape.head_dim,
     );
     let mut tensors = HashMap::from([
-        ("fc.weight".to_string(), random(&[hidden, 3 * hidden])?),
+        (
+            "fc.weight".to_string(),
+            random(&[hidden, 3 * target_hidden])?,
+        ),
         ("norm.weight".to_string(), ones(hidden)?),
         (
             "lm_head.weight".to_string(),
@@ -69,9 +82,12 @@ pub fn tiny_eagle3(shape: &Eagle3Shape) -> anyhow::Result<tempfile::TempDir> {
             )?,
         ),
     ]);
+    if target_hidden != hidden {
+        tensors.insert(EMBED_TOKENS.to_string(), random(&[shape.vocab, hidden])?);
+    }
     if shape.eagle31 {
         for tap in 0..3 {
-            tensors.insert(format!("fcs.{tap}.weight"), ones(hidden)?);
+            tensors.insert(format!("fcs.{tap}.weight"), ones(target_hidden)?);
         }
     }
     for (name, dims) in [
@@ -97,6 +113,7 @@ const GGUF_NAMES: &[(&str, &str)] = &[
     ("fc.weight", "fc.weight"),
     ("norm.weight", "output_norm.weight"),
     ("lm_head.weight", "output.weight"),
+    (EMBED_TOKENS, "token_embd.weight"),
     ("midlayer.input_layernorm.weight", "blk.0.attn_norm.weight"),
     ("midlayer.hidden_norm.weight", "blk.0.attn_norm_2.weight"),
     (
@@ -146,7 +163,10 @@ pub fn tiny_eagle3_gguf(
         inference_tensor::safetensors::load(drafter.join("model.safetensors"), &Device::Cpu)?;
     let mut entries = Vec::new();
     for (ours, gguf) in GGUF_NAMES {
-        let tensor = tensors[*ours].to_dtype(DType::F32)?;
+        let Some(tensor) = tensors.get(*ours) else {
+            continue;
+        };
+        let tensor = tensor.to_dtype(DType::F32)?;
         let dims = tensor.dims().to_vec();
         let mut values = tensor.flatten_all()?.to_vec1::<f32>()?;
         if ours.ends_with("q_proj.weight") {
@@ -181,7 +201,10 @@ pub fn tiny_eagle3_gguf(
                     .collect(),
             ),
         ),
-        ("eagle3.target_hidden_size", u32_value(shape.hidden)),
+        (
+            "eagle3.target_hidden_size",
+            u32_value(tensors["fc.weight"].dim(1)? / shape.tap_layer_ids.len()),
+        ),
         ("eagle3.norm_before_residual", Value::Bool(false)),
         ("eagle3.norm_before_fc", Value::Bool(false)),
         ("eagle3.block_count", u32_value(1)),
