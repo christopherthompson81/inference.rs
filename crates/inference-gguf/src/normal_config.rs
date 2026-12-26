@@ -675,25 +675,25 @@ pub fn normalize_external_normal_config(
     })
 }
 
-pub fn validate_normal_config_tensor_inventory(
-    config: &str,
-    tensor_names: &[String],
-) -> anyhow::Result<()> {
-    let value: JsonValue = serde_json::from_str(config)
+/// An external config over a GGUF's tensors. An `output.weight` is the head whatever the config ties, as in llama.cpp:
+/// a checkpoint that ties its head may still store one (Qwen3-0.6B). An untied config needs it.
+pub fn tie_head_as_stored(config: String, tensor_names: &[String]) -> anyhow::Result<String> {
+    const TIED: &str = "tie_word_embeddings";
+    let mut value: JsonValue = serde_json::from_str(&config)
         .map_err(|error| anyhow::anyhow!("Native model config is not valid JSON: {error}"))?;
-    let Some(configured_tied) = value
-        .get("tie_word_embeddings")
-        .and_then(JsonValue::as_bool)
-    else {
-        return Ok(());
+    let Some(tied) = value.get(TIED).and_then(JsonValue::as_bool) else {
+        return Ok(config);
     };
-    let expected_tied = !tensor_names.iter().any(|name| name == "output.weight");
-    let output_state = if expected_tied { "absent" } else { "present" };
+    let has_output = tensor_names.iter().any(|name| name == "output.weight");
     anyhow::ensure!(
-        configured_tied == expected_tied,
-        "Model config has `tie_word_embeddings={configured_tied}`, but GGUF `output.weight` is {output_state}; expected `tie_word_embeddings={expected_tied}`"
+        tied || has_output,
+        "Model config has `{TIED}=false`, but the GGUF has no `output.weight`"
     );
-    Ok(())
+    if tied && has_output {
+        value[TIED] = json!(false);
+        return Ok(value.to_string());
+    }
+    Ok(config)
 }
 
 fn loader_hint_from_config_object(
@@ -8061,27 +8061,19 @@ mod tests {
     }
 
     #[test]
-    fn external_config_tying_matches_the_gguf_output_tensor() {
-        let tied = r#"{"tie_word_embeddings":true}"#;
-        let untied = r#"{"tie_word_embeddings":false}"#;
+    fn a_stored_head_unties_an_external_config() {
+        let tied = r#"{"tie_word_embeddings":true}"#.to_string();
+        let untied = r#"{"tie_word_embeddings":false}"#.to_string();
         let no_output = vec!["token_embd.weight".to_string()];
         let with_output = vec!["token_embd.weight".to_string(), "output.weight".to_string()];
+        let resolved = |config: &String, names| tie_head_as_stored(config.clone(), names);
 
-        validate_normal_config_tensor_inventory(tied, &no_output).unwrap();
-        validate_normal_config_tensor_inventory(untied, &with_output).unwrap();
-        assert!(
-            validate_normal_config_tensor_inventory(tied, &with_output)
-                .unwrap_err()
-                .to_string()
-                .contains("tie_word_embeddings")
-        );
-        assert!(
-            validate_normal_config_tensor_inventory(untied, &no_output)
-                .unwrap_err()
-                .to_string()
-                .contains("tie_word_embeddings")
-        );
-        validate_normal_config_tensor_inventory("{}", &with_output).unwrap();
+        assert_eq!(resolved(&tied, &no_output).unwrap(), tied);
+        assert_eq!(resolved(&tied, &with_output).unwrap(), untied);
+        assert_eq!(resolved(&untied, &with_output).unwrap(), untied);
+        let error = resolved(&untied, &no_output).unwrap_err().to_string();
+        assert!(error.contains("no `output.weight`"), "{error}");
+        assert_eq!(resolved(&"{}".to_string(), &with_output).unwrap(), "{}");
     }
 
     #[test]

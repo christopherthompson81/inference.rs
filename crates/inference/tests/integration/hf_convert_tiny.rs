@@ -448,6 +448,22 @@ async fn converted_qwen3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
     assert_converted_matches_checkpoint(qwen3()?.path(), Some(DEFAULT_PRE_TOKENIZER)).await
 }
 
+// Qwen3-0.6B ties its head and stores a copy of it, which llama.cpp's converter writes as `output.weight`.
+#[tokio::test]
+async fn a_tied_qwen3_that_stores_its_head_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    let dir = qwen3()?;
+    let config_file = dir.path().join("config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_file)?)?;
+    config["tie_word_embeddings"] = true.into();
+    std::fs::write(&config_file, config.to_string())?;
+    let mut weights =
+        inference_tensor::safetensors::load(dir.path().join("model.safetensors"), &Device::Cpu)?;
+    let head = weights["model.embed_tokens.weight"].clone();
+    weights.insert("lm_head.weight".to_string(), head);
+    save_weights(dir.path(), weights)?;
+    assert_converted_matches_checkpoint(dir.path(), Some(DEFAULT_PRE_TOKENIZER)).await
+}
+
 // Exercises per-expert 3D stacking (`gate_proj`/`up_proj`/`down_proj`) and F32 router gate weights.
 pub(crate) fn qwen3moe() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
