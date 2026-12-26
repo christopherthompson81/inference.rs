@@ -1,11 +1,13 @@
 //! A tiny Llama on Metal where a second thread uses the device: a measurement builds each layer while the one before it
-//! runs, and an ISQ load quantizes on workers while it reads. Each scores as on the CPU.
+//! runs, and an ISQ load quantizes on workers while it reads. Each scores as on the CPU. Chats served together answer
+//! as they do alone.
 #![cfg(feature = "metal")]
 
 use std::path::Path;
 
 use inference::{
-    HessiansConfig, IsqType, MeasureConfig, Model, ModelDType, PromptInput, PromptLogitsRequest,
+    HessiansConfig, IsqType, MeasureConfig, Model, ModelDType, PagedAttentionMetaBuilder,
+    PromptInput, PromptLogitsRequest, RequestBuilder, TextMessageRole, TextMessages,
     TextModelBuilder,
 };
 use inference_api::engine_logits::KldBaseJob;
@@ -14,6 +16,8 @@ use inference_tensor::Device;
 
 #[path = "../support/llama_tiny.rs"]
 mod support;
+#[path = "../support/traces.rs"]
+mod traces;
 
 const LAYERS: usize = 8;
 const KV_HEADS: usize = 2;
@@ -26,11 +30,18 @@ const TOKENS: [u32; 12] = [1, 15, 40, 7, 99, 3, 61, 22, 8, 130, 5, 77];
 const KLD_TOLERANCE: f64 = 1e-4;
 const HESSIAN_TOLERANCE: f32 = 1e-3;
 const LOGPROB_TOLERANCE: f32 = 0.2;
+const CHATS: [&str; 4] = ["say a", "say b", "say c", "say d"];
+const CHAT_TOKENS: usize = 16;
+const CHAT_TOLERANCE: f32 = 1e-3;
 
 fn checkpoint() -> anyhow::Result<tempfile::TempDir> {
+    checkpoint_with(KV_HEADS)
+}
+
+fn checkpoint_with(kv_heads: usize) -> anyhow::Result<tempfile::TempDir> {
     let checkpoint = support::tiny_llama_checkpoint_with(serde_json::json!({
         "num_hidden_layers": LAYERS,
-        "num_key_value_heads": KV_HEADS,
+        "num_key_value_heads": kv_heads,
     }))?;
     std::fs::write(
         checkpoint.path().join("text.txt"),
@@ -127,5 +138,38 @@ async fn an_isq_load_scores_as_on_the_cpu() -> anyhow::Result<()> {
             .all(|(a, b)| (a - b).abs() < LOGPROB_TOLERANCE),
         "CPU {cpu:?}, Metal {metal:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn chats_served_together_answer_as_alone() -> anyhow::Result<()> {
+    let mut differ = Vec::new();
+    // a single K/V head leaves a dimension of 1 before the matrices of a batch
+    for kv_heads in [1, KV_HEADS] {
+        let checkpoint = checkpoint_with(kv_heads)?;
+        for paged in [true, false] {
+            let mut builder = builder(checkpoint.path()).with_prefix_cache_n(None);
+            if paged {
+                builder = builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+            }
+            let model = builder.build().await?;
+            let chat = |text| {
+                let messages = TextMessages::new().add_message(TextMessageRole::User, text);
+                traces::greedy(&model, RequestBuilder::from(messages), CHAT_TOKENS)
+            };
+            let mut alone = Vec::new();
+            for text in CHATS {
+                alone.push(chat(text).await?.0);
+            }
+            let [a, b, c, d] = CHATS.map(chat);
+            let (a, b, c, d) = tokio::try_join!(a, b, c, d)?;
+            for (i, (alone, together)) in alone.iter().zip([a.0, b.0, c.0, d.0]).enumerate() {
+                if !traces::close(alone, &together, CHAT_TOLERANCE) {
+                    differ.push(format!("chat {i}, {kv_heads} K/V heads, paged {paged}"));
+                }
+            }
+        }
+    }
+    anyhow::ensure!(differ.is_empty(), "differ from alone: {differ:?}");
     Ok(())
 }
