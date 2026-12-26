@@ -1026,7 +1026,7 @@ fn sized_cache_config(
     let mut mem_gpu = min_mem_gpu;
     if device.is_metal() {
         let max_tokens = max_num_tokens.unwrap_or(config.max_seq_len());
-        let mem_for_tokens = ctxt_to_blocks!(max_tokens, token_bytes) / SIZE_IN_MB;
+        let mem_for_tokens = ctxt_to_blocks!(max_tokens, token_bytes).div_ceil(SIZE_IN_MB);
         if mem_for_tokens < mem_gpu {
             if !silent {
                 info!(
@@ -1167,6 +1167,52 @@ mod tests {
             kv_bytes_per_token(&plan, DType::F32, &Device::Cpu, &model, false),
             kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model, false)
         );
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn a_metal_cache_holds_a_context_of_a_partial_mib() -> anyhow::Result<()> {
+        use super::{
+            CacheMemoryReservations, KvCacheLayout, ModelConfigMetadata, PagedCacheLayers,
+            calculate_cache_config,
+        };
+        use inference_tensor::{DType, Device};
+        const BLOCK: usize = 32;
+        const BUDGET_MB: usize = 64;
+        let metal = Device::new_metal(0)?;
+        // 128 bytes a token: 0.5 and 1.5 MiB
+        for tokens in [4096, 12288] {
+            let model = ModelConfigMetadata {
+                max_seq_len: tokens,
+                num_layers: 1,
+                hidden_size: 32,
+                num_kv_heads: 1,
+                num_attn_heads: 2,
+                sliding_window: None,
+                k_head_dim: 16,
+                v_head_dim: 16,
+                kv_cache_layout: KvCacheLayout::Standard,
+            };
+            let cache = calculate_cache_config(
+                MemoryGpuConfig::MbAmount(BUDGET_MB),
+                CacheMemoryReservations::default(),
+                Some(BLOCK),
+                DType::F32,
+                PagedCacheType::Auto,
+                &PagedCacheLayers::default(),
+                &model,
+                &metal,
+                &[],
+                true,
+                None,
+                None,
+                false,
+            )?;
+            let held = (cache.num_gpu_blocks - 1) * BLOCK;
+            assert!(held >= tokens, "{held} of {tokens} tokens");
+            assert!(held < 3 * tokens, "{held} tokens for {tokens}");
+        }
+        Ok(())
     }
 
     #[test]
