@@ -2375,6 +2375,15 @@ RUGPT3XL = IDS | {
     "max_position_embeddings": 128, "model_type": "rugpt3xl", "num_attention_heads": 4, "num_hidden_layers": 2,
     "output_dropout": 0.1, "sparse_mode": "none", "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
 }
+GPT_NEOX = {
+    "architectures": ["GPTNeoXForCausalLM"], "bos_token_id": 0, "eos_token_id": 0, "hidden_act": "gelu",
+    "hidden_size": 64, "initializer_range": 0.02, "intermediate_size": 128, "layer_norm_eps": 1e-05,
+    "max_position_embeddings": 128, "model_type": "gpt_neox", "num_attention_heads": 4, "num_hidden_layers": 2,
+    "rotary_emb_base": 10000, "rotary_pct": 0.25, "tie_word_embeddings": False, "torch_dtype": "bfloat16",
+    "use_cache": True, "use_parallel_residual": True, "vocab_size": VOCAB,
+}
+
+
 def biased(shapes, norms, hidden):
     """Weights of these shapes with a bias for each output, and LayerNorms."""
     tensors = {f"{name}.weight": rand(*shape) for name, (shape, _) in shapes.items()}
@@ -2444,6 +2453,19 @@ def rugpt3xl_model(checkpoint):
     return model.eval()
 
 
+def gpt_neox_weights(c):
+    hidden, ff = c["hidden_size"], c["intermediate_size"]
+    tensors = {"gpt_neox.embed_in.weight": rand(VOCAB, hidden), "embed_out.weight": rand(VOCAB, hidden)}
+    tensors |= biased({}, ["gpt_neox.final_layer_norm"], hidden)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"gpt_neox.layers.{layer}"
+        tensors |= biased({f"{p}.attention.query_key_value": ((3 * hidden, hidden), 3 * hidden),
+                           f"{p}.attention.dense": ((hidden, hidden), hidden),
+                           f"{p}.mlp.dense_h_to_4h": ((ff, hidden), ff), f"{p}.mlp.dense_4h_to_h": ((hidden, ff), hidden)},
+                          [f"{p}.input_layernorm", f"{p}.post_attention_layernorm"], hidden)
+    return tensors
+
+
 CASES = {
     "hy4": (HY4, hy4_weights, hy4_model, "hunyuan"),
     "maple": (MAPLE, maple_weights, maple_model, "qwen2"),
@@ -2472,6 +2494,8 @@ CASES = {
     "kolibri": (KOLIBRI, kolibri_weights, kolibri_model, "llama-bpe"),
     "gpt2": (GPT2, gpt2_weights, transformers_model, "gpt-2"),
     "rugpt3xl": (RUGPT3XL, rugpt3xl_weights, rugpt3xl_model, "gpt-2"),
+    "gpt_neox": (GPT_NEOX, gpt_neox_weights, transformers_model, "olmo"),
+    "gpt_neox_sequential": (GPT_NEOX | {"use_parallel_residual": False}, gpt_neox_weights, transformers_model, "olmo"),
     "flint": (FLINT, flint_weights, flint_model, "flint"),
     "mellum": (MELLUM, mellum_weights, mellum_model, "mellum2"),
     "laguna": (LAGUNA, laguna_weights, transformers_model, "laguna"),
@@ -2512,11 +2536,11 @@ CASES = {
 # and gives SmallThinker a window of 4096 whatever the file says
 # and rotates the first `rope_head_dim` of K2 Horizon's heads by a rotation of that width, where its own code turns the
 # fastest pairs of a rotation of the whole head
-LLAMA_CPP_DIFFERS = {"gpt2", "rugpt3xl", "plamo3", "dots3", "smallthinker", "k2_horizon_moe"}
-# and reads GELU from a half-precision table
+LLAMA_CPP_DIFFERS = {"gpt2", "rugpt3xl", "gpt_neox", "gpt_neox_sequential", "plamo3", "dots3", "smallthinker", "k2_horizon_moe"}
+# and reads GELU from a half-precision table, in its tanh form, which is not GPT-NeoX's
 # its converter leaves Hy4's heads out, and it loads dots3-note's but does not run them
 LLAMA_CPP_DROPS_MTP = {"hy4", "dots3"}
-RAW_CONFIG = {"dots3", "step3p5", "mimo_v2_flash"}
+RAW_CONFIG = {"gpt_neox", "gpt_neox_sequential", "dots3", "step3p5", "mimo_v2_flash"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
 CLEAR_ROUTES = {"cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "mellum", "laguna", "laguna_m", "k2_horizon_moe",

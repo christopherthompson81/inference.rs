@@ -1,4 +1,4 @@
-//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-2, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
+//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-2, GPT-NeoX, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
 #![deny(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use inference_nn::serde_default_fn;
@@ -22,6 +22,7 @@ pub mod exaone4;
 pub mod exaone_moe;
 pub mod flint;
 pub mod gpt2;
+pub mod gpt_neox;
 pub mod gpt_oss;
 #[cfg(test)]
 mod hunyuan_dense_tests;
@@ -79,6 +80,7 @@ inference_nn::json_config!(
     exaone_moe::Config,
     flint::FlintConfig,
     gpt2::Gpt2Config,
+    gpt_neox::GptNeoXConfig,
     gpt_oss::Config,
     hunyuan_v1_dense::Config,
     hunyuan_v1_moe::Config,

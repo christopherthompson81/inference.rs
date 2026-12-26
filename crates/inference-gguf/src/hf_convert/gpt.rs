@@ -1,4 +1,4 @@
-//! GPT-2 and ruGPT-3 XL HF-to-GGUF converters matching llama.cpp's `conversion/gpt2.py`.
+//! GPT-2, ruGPT-3 XL and GPT-NeoX HF-to-GGUF converters matching llama.cpp's `conversion/{gpt2,gptneox}.py`.
 
 use anyhow::{Context, Result};
 use serde_json::Value as Json;
@@ -11,6 +11,7 @@ use super::{
 
 const QUANTIZATION_VERSION: usize = 2;
 const FFN_FACTOR: usize = 4;
+const DEFAULT_ROTARY_PCT: f64 = 0.25;
 
 const GPT2_ROOT: [(&str, &str); 4] = [
     ("wte", "token_embd"),
@@ -40,6 +41,19 @@ const RUGPT3XL_BLOCK: [(&str, &str); 6] = [
     ("mlp.up_proj", "ffn_up"),
     ("mlp.down_proj", "ffn_down"),
 ];
+const NEOX_ROOT: [(&str, &str); 3] = [
+    ("embed_in", "token_embd"),
+    ("final_layer_norm", "output_norm"),
+    ("embed_out", "output"),
+];
+const NEOX_BLOCK: [(&str, &str); 6] = [
+    ("input_layernorm", "attn_norm"),
+    ("post_attention_layernorm", "ffn_norm"),
+    ("attention.query_key_value", "attn_qkv"),
+    ("attention.dense", "attn_output"),
+    ("mlp.dense_h_to_4h", "ffn_up"),
+    ("mlp.dense_4h_to_h", "ffn_down"),
+];
 const QKV: &str = "attn_qkv";
 const SEPARATE_QUERY: &str = "q_proj";
 const SEPARATE_KEY_VALUE: [&str; 2] = ["k_proj", "v_proj"];
@@ -56,6 +70,7 @@ const BUFFERS: [&str; 5] = [
 pub(super) enum GptFamily {
     Gpt2,
     RuGpt3Xl,
+    NeoX,
 }
 
 struct Names {
@@ -70,6 +85,7 @@ impl GptFamily {
     fn gguf_arch(self) -> &'static str {
         match self {
             Self::Gpt2 | Self::RuGpt3Xl => "gpt2",
+            Self::NeoX => "gptneox",
         }
     }
 
@@ -86,6 +102,12 @@ impl GptFamily {
                 layers: "layers.",
                 root: &RUGPT3XL_ROOT,
                 block: &RUGPT3XL_BLOCK,
+            },
+            Self::NeoX => Names {
+                model: "gpt_neox.",
+                layers: "layers.",
+                root: &NEOX_ROOT,
+                block: &NEOX_BLOCK,
             },
         }
     }
@@ -112,6 +134,7 @@ pub(super) fn convert(
                 &mut w,
             )?;
         }
+        GptFamily::NeoX => neox_metadata(&hp, &mut w)?,
     }
     w.u32("general.quantization_version", QUANTIZATION_VERSION)?;
     let vocab_size = hp.find_count(&["vocab_size"])?;
@@ -151,6 +174,43 @@ fn gpt2_metadata(hp: &Hparams, outtype: FloatType, w: &mut MetadataWriter) -> Re
         float(hp, "layer_norm_epsilon")?,
     );
     w.u32("general.file_type", outtype.file_type() as usize)
+}
+
+/// `int(rotary_pct * head_dim)`
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn rotated(pct: f64, head_dim: usize) -> usize {
+    (pct * head_dim as f64) as usize
+}
+
+/// llama.cpp's converter names no file type for this one.
+fn neox_metadata(hp: &Hparams, w: &mut MetadataWriter) -> Result<()> {
+    let (hidden, heads) = (hp.count("hidden_size")?, hp.count("num_attention_heads")?);
+    let pct = hp.float(&["rotary_pct"]).unwrap_or(DEFAULT_ROTARY_PCT);
+    w.string("general.architecture", "gptneox");
+    w.string("general.type", "model");
+    w.u32(
+        "gptneox.context_length",
+        hp.count("max_position_embeddings")?,
+    )?;
+    w.u32("gptneox.embedding_length", hidden)?;
+    w.u32("gptneox.block_count", hp.count("num_hidden_layers")?)?;
+    w.u32(
+        "gptneox.feed_forward_length",
+        hp.count("intermediate_size")?,
+    )?;
+    w.u32("gptneox.rope.dimension_count", rotated(pct, hidden / heads))?;
+    w.u32("gptneox.attention.head_count", heads)?;
+    let parallel = hp.get("use_parallel_residual") != Some(Json::Bool(false));
+    w.bool("gptneox.use_parallel_residual", parallel);
+    w.f32(
+        "gptneox.attention.layer_norm_epsilon",
+        float(hp, "layer_norm_eps")?,
+    );
+    Ok(())
 }
 
 fn tensors(checkpoint: &Checkpoint, family: GptFamily, hp: &Hparams) -> Result<Vec<Emitted>> {
@@ -201,6 +261,19 @@ fn tensors(checkpoint: &Checkpoint, family: GptFamily, hp: &Hparams) -> Result<V
                     tensor.shape[0] += checkpoint.shape(&other)?[0];
                     tensor.parts.push(Part::plain(&other));
                 }
+            }
+            GptFamily::NeoX if gguf == QKV => {
+                let heads = hp.count("num_attention_heads")?;
+                let head_dim = hp.count("hidden_size")? / heads;
+                let op = PartOp::SplitQkvz {
+                    num_k_heads: heads,
+                    q_dim: head_dim,
+                    k_dim: head_dim,
+                    v_dim: head_dim,
+                    z_dim: 0,
+                    take_z: false,
+                };
+                tensor.parts = vec![Part::with_op(source, op)];
             }
             _ => {}
         }

@@ -472,6 +472,13 @@ macro_rules! normal_loader_table {
                 loader: Gpt2Loader,
                 feature: "models-other",
             },
+            GptNeoX {
+                cli: "gpt_neox",
+                hf: "GPTNeoXForCausalLM",
+                model_type: "gpt_neox",
+                loader: GptNeoXLoader,
+                feature: "models-other",
+            },
             Flint {
                 cli: "flint",
                 hf: "FlintForCausalLM",

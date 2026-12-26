@@ -539,6 +539,8 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "kolibri",
         "gpt2",
         "rugpt3xl",
+        "gpt_neox",
+        "gpt_neox_sequential",
         "flint",
         "mellum",
         "laguna",
@@ -1046,6 +1048,34 @@ async fn rugpt3xl() -> anyhow::Result<()> {
             json!({"tie_word_embeddings": true}),
             json!({"hidden_act": "relu"}),
         ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn gpt_neox() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "gpt_neox",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rotary_pct": 0.5}),
+            json!({"rotary_emb_base": 500.0}),
+            json!({"use_parallel_residual": false}),
+        ],
+    })
+    .await
+}
+
+/// GPT-NeoX whose feed-forward reads what the attention left, as in the RedPajama models.
+#[tokio::test]
+async fn gpt_neox_sequential() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "gpt_neox_sequential",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"use_parallel_residual": true})],
     })
     .await
 }

@@ -767,6 +767,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         }
         "GPT2LMHeadModel" => Some(Architecture::Gpt(gpt::GptFamily::Gpt2)),
         "RuGPT3XLForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::RuGpt3Xl)),
+        "GPTNeoXForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::NeoX)),
         "FlintForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Flint)),
         "MellumForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Mellum)),
         "LagunaForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Laguna)),

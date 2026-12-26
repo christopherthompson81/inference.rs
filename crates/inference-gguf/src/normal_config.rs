@@ -367,6 +367,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_gpt2,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::GptNeoX,
+        build: build_gpt_neox,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Flint,
         build: build_flint,
     },
@@ -1862,6 +1866,24 @@ fn layer_norm_fields(
 fn build_gpt2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let (_, mut config) = layer_norm_fields(metadata)?;
     config.insert("hidden_act".into(), json!("gelu_new"));
+    Ok(JsonValue::Object(config))
+}
+
+fn build_gpt_neox(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (head_dim, mut config) = layer_norm_fields(metadata)?;
+    // as the published configs have it; llama.cpp runs the tanh form
+    config.insert("hidden_act".into(), json!("gelu"));
+    let rotated = metadata.optional_usize("rope.dimension_count")?;
+    config.insert("rotary_ndims".into(), json!(rotated.unwrap_or(head_dim)));
+    let parallel = metadata.optional_bool("use_parallel_residual")?;
+    config.insert(
+        "use_parallel_residual".into(),
+        json!(parallel.unwrap_or(true)),
+    );
+    config.insert(
+        "rope_scaling".into(),
+        linear_or_yarn_scaling(metadata, "GPT-NeoX")?,
+    );
     Ok(JsonValue::Object(config))
 }
 
@@ -6257,9 +6279,9 @@ mod tests {
         };
         pub use inference_models_other::{
             afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4, flint,
-            gpt_oss, gpt2, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maple,
-            mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo3, seed_oss,
-            smallthinker, spark2_5, starcoder2, step3p5, t5,
+            gpt_neox, gpt_oss, gpt2, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2,
+            k2_horizon, maple, mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, plamo,
+            plamo3, seed_oss, smallthinker, spark2_5, starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -7300,6 +7322,9 @@ mod tests {
             }
             NormalLoaderType::Gpt2 => {
                 assert_deserializes(loader, config, models::gpt2::Gpt2Config::from_json)
+            }
+            NormalLoaderType::GptNeoX => {
+                assert_deserializes(loader, config, models::gpt_neox::GptNeoXConfig::from_json)
             }
             NormalLoaderType::Flint => {
                 assert_deserializes(loader, config, models::flint::FlintConfig::from_json)

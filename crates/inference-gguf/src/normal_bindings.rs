@@ -168,6 +168,7 @@ pub fn build_normal_bindings(
     }
     let renames = match loader {
         NormalLoaderType::Apertus => Some(APERTUS_RENAMES),
+        NormalLoaderType::GptNeoX => Some(GPT_NEOX_RENAMES),
         _ => None,
     };
     if let Some(renames) = renames {
@@ -1405,6 +1406,17 @@ const GPT2_RENAMES: &[(&str, &str)] = &[
     (".mlp.down_proj.", ".mlp.c_proj."),
 ];
 
+const GPT_NEOX_RENAMES: &[(&str, &str)] = &[
+    ("model.embed_tokens.", "gpt_neox.embed_in."),
+    ("model.norm.", "gpt_neox.final_layer_norm."),
+    ("lm_head.", "embed_out."),
+    ("model.layers.", "gpt_neox.layers."),
+    (".self_attn.qkv_proj.", ".attention.query_key_value."),
+    (".self_attn.o_proj.", ".attention.dense."),
+    (".mlp.up_proj.", ".mlp.dense_h_to_4h."),
+    (".mlp.down_proj.", ".mlp.dense_4h_to_h."),
+];
+
 // as the checkpoint's SwiGLU applies SiLU to `c_fc2`
 const JAIS_RENAMES: &[(&str, &str)] = &[
     (".input_layernorm.", ".ln_1."),
@@ -1650,6 +1662,7 @@ fn bind_block_tensor(
                     | NormalLoaderType::Minimax01
                     | NormalLoaderType::Jais
                     | NormalLoaderType::Gpt2
+                    | NormalLoaderType::GptNeoX
                     | NormalLoaderType::Plamo3
                     | NormalLoaderType::MimoV2
             ) =>

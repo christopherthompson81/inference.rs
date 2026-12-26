@@ -153,6 +153,8 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
         &[
             "published_tiny/flint",
             "published_tiny/gpt2",
+            "published_tiny/gpt_neox",
+            "published_tiny/gpt_neox_sequential",
             "published_tiny/rugpt3xl",
             "published_tiny/kolibri",
             "published_tiny/laguna",

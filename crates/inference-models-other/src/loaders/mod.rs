@@ -33,6 +33,7 @@ mod exaone4;
 mod exaone_moe;
 mod flint;
 mod gpt2;
+mod gpt_neox;
 mod gpt_oss;
 mod hunyuan_v1_dense;
 mod hunyuan_v1_moe;
@@ -80,6 +81,7 @@ pub use exaone::*;
 pub use exaone_moe::*;
 pub use exaone4::*;
 pub use flint::*;
+pub use gpt_neox::*;
 pub use gpt_oss::*;
 pub use gpt2::*;
 pub use hunyuan_v1_dense::*;
@@ -129,6 +131,7 @@ inference_nn::boxed_loaders!(
     ExaoneMoeLoader,
     FlintLoader,
     Gpt2Loader,
+    GptNeoXLoader,
     GptOssLoader,
     HunYuanDenseV1Loader,
     HunYuanMoEV1Loader,

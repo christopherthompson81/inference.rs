@@ -616,6 +616,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("openai-community/gpt2")],
             },
+            Self::GptNeoX => ArchMetadata {
+                families: &["GPT-NeoX", "Pythia"],
+                modalities: m,
+                examples: &[ex!("EleutherAI/pythia-160m")],
+            },
             Self::Flint => ArchMetadata {
                 families: &["Flint"],
                 modalities: m,

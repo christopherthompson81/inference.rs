@@ -79,8 +79,8 @@ pub use inference_models_llama::loaders::{
 pub use inference_models_other::loaders::{
     AfmoeLoader, BailingMoeLoader, BailingMoeV2Loader, BeamLoader, BitNetLoader, Cohere2Loader,
     CohereLoader, Ernie4_5Loader, Ernie4_5MoeLoader, Exaone4Loader, ExaoneLoader, ExaoneMoeLoader,
-    FlintLoader, Gpt2Loader, GptOssLoader, HunYuanDenseV1Loader, HunYuanMoEV1Loader, Hy3Loader,
-    Jais2Loader, JaisLoader, K2HorizonLoader, MapleLoader, MellumLoader, MimoV2Loader,
+    FlintLoader, Gpt2Loader, GptNeoXLoader, GptOssLoader, HunYuanDenseV1Loader, HunYuanMoEV1Loader,
+    Hy3Loader, Jais2Loader, JaisLoader, K2HorizonLoader, MapleLoader, MellumLoader, MimoV2Loader,
     Minimax01Loader, MinimaxM2Loader, MinimaxM3Loader, Olmo2Loader, OlmoLoader, OlmoeLoader,
     Plamo3Loader, PlamoLoader, SarvamMoeLoader, SeedOssLoader, SmallThinkerLoader, Spark2_5Loader,
     Starcoder2Loader, Step3p5Loader, T5Loader,
