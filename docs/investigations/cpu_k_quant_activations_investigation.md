@@ -129,3 +129,28 @@ beside the blocks, so a weight takes twice its memory once used, as Q4_K's does.
 The AVX-VNNI tiles passed `cpu_matmul_tests` under SDE as in Run 3. Speed there is unmeasured.
 
 Still on Q8_K: the ARM kernels, and the CPU expert kernels of `inference-quant` (`gguf/cpu_experts.rs`).
+
+## Run 5 - 2026-12-26
+
+Question: should the CPU expert kernels (`gguf/cpu_experts.rs`), which are separate and round per 256, take a scale per
+32 as well?
+
+Command: `quantize kld --resident --device cpu --dtype f32` on Qwen3.6-35B-A3B with IQ4_XS experts (WikiText-2 test, 6
+chunks of 512, 1,530 positions). A scratch build ran the experts on dequantized rows with their inputs left exact,
+rounded per 32 or rounded per 256. The base is the exact one, so each KLD is the cost of the experts' rounding alone;
+every other matmul rounds as it ships.
+
+```
+                              KLD       same top   PPL
+exact experts (the base)                           5.474
+per 32, simulated             0.00526   97.39 %    5.500
+per 256, simulated            0.00603   97.78 %    5.508
+per 256, the shipping kernels 0.00605   97.39 %    5.545
+```
+
+Finding: per 32 recovers 0.0008 +- 0.0003 a chunk, 13 % of the cost, better in 5 of 6 chunks, and picks no more of the
+base's tokens. In the dense model of Run 2 it recovered three quarters. The simulated and shipping per-256 scores agree,
+so the simulation is fair.
+
+Implication: not worth new kernels for about a dozen types, each with one-token, four-token and tiled forms. Most of the
+cost is in rounding to int8 at all, and why experts are more sensitive to that is not known. One model and one type.
