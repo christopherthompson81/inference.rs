@@ -12,7 +12,7 @@ use super::kernel::GgufType;
 
 // the importance a column no calibration token reached gets
 const DEAD_IMPORTANCE: f32 = 1e-9;
-const QK_K: usize = 256;
+pub(super) const QK_K: usize = 256;
 
 /// Whether [`quantize`] feeds errors forward for `ty`: its blocks carry their own scales, or it is one of the row-scaled
 /// types it encodes against a row scale fixed first.
@@ -38,14 +38,14 @@ pub fn supports(ty: GgufType) -> bool {
 /// A Hessian made ready for the feedback, shareable by matrices with the same input (a stack's experts): the
 /// quantizer's importances (its diagonal), the columns no token reached, and `U` when feeding back.
 pub struct Prepared {
-    importance: Vec<f32>,
+    pub(super) importance: Vec<f32>,
     dead: Vec<usize>,
-    u: Option<Tensor>,
+    pub(super) u: Option<Tensor>,
     // the factorizations' info words, read with the others of a pass in one go ([`ensure_factored`])
     infos: Vec<Tensor>,
     // GPTAQ's residual term `P = (dX X^T U^T) o M_U U`: each quantized column's input drift carried onto the
     // columns after it, `W_rest += W_b P_b,rest`
-    p: Option<Tensor>,
+    pub(super) p: Option<Tensor>,
 }
 
 impl Prepared {
@@ -125,7 +125,7 @@ pub fn prepare_all(
     let factors = match feedback {
         true => {
             let stacked = Tensor::from_vec(stacked, (hessians.len(), cols, cols), device)?;
-            Some(super::super::exl3::linalg::inverse_upper_factors(&stacked)?)
+            Some(crate::exl3::linalg::inverse_upper_factors(&stacked)?)
         }
         false => None,
     };
@@ -169,38 +169,6 @@ fn ensure_factored(prepared: &[&Prepared]) -> Result<()> {
     Ok(())
 }
 
-// the columns after block `b` (of `block`) moved by its error: `rest - E U_bb^-1 U_b,rest`
-// with GPTAQ's `p`, also the block's pre-quantization values `current` times its rows of `p`
-fn carry(
-    rest: &Tensor,
-    error: &Tensor,
-    u: &Tensor,
-    b: usize,
-    block: usize,
-    asym: Option<(&Tensor, &Tensor)>,
-) -> Result<Tensor> {
-    let width = rest.dim(1)?;
-    let ubb_inv =
-        super::super::exl3::linalg::upper_block_inverses(&u.unsqueeze(0)?, b * block, block)?
-            .squeeze(0)?;
-    let u_rest = u
-        .narrow(0, b * block, block)?
-        .narrow(1, (b + 1) * block, width - block)?
-        .contiguous()?;
-    let moved =
-        (rest.narrow(1, block, width - block)? - error.matmul(&ubb_inv)?.matmul(&u_rest)?)?;
-    match asym {
-        Some((p, current)) => {
-            let p_rest = p
-                .narrow(0, b * block, block)?
-                .narrow(1, (b + 1) * block, width - block)?
-                .contiguous()?;
-            moved + current.matmul(&p_rest)?
-        }
-        None => Ok(moved),
-    }
-}
-
 /// A stack's experts (`values`: `prepared.len()` equal runs of rows of `cols`, each with its own prepared Hessian) as
 /// `ty`, all in one pass on the GPU; None where that pass does not cover `ty`, `quantizer` or `device`.
 pub fn quantize_experts(
@@ -215,14 +183,6 @@ pub fn quantize_experts(
         return Ok(None);
     };
     ensure_factored(prepared)?;
-    let row_scaled =
-        super::iq_quantize::row_scaled(ty).is_some() && super::quantize_cuda::fixed_supported(ty);
-    let blocks = super::quantize_cuda::blocks_supported(ty)
-        && (quantizer == Quantizer::IkLlama || ty == GgufType::Q8_0)
-        && prepared.iter().all(|p| p.p.is_none());
-    if !row_scaled && !blocks {
-        return Ok(None);
-    }
     if prepared
         .iter()
         .any(|p| p.importance.len() != cols || p.u.is_some() != prepared[0].u.is_some())
@@ -238,56 +198,7 @@ pub fn quantize_experts(
         &dead,
         cols,
     )?;
-    if row_scaled {
-        return gpu_row_scaled(ty, cols, rest, prepared, dev).map(Some);
-    }
-    gpu_blocks(ty, cols, rest, prepared, dev).map(Some)
-}
-
-// the block loop on the GPU over `rest`, `prepared.len()` equal groups of its rows each with its own Hessian: each
-// block encoded for every group at once, its error carried on through each group's `U`
-fn gpu_blocks(
-    ty: GgufType,
-    cols: usize,
-    rest: Tensor,
-    prepared: &[&Prepared],
-    dev: &inference_tensor::CudaDevice,
-) -> Result<Vec<u8>> {
-    let rows = rest.dim(0)?;
-    let per = rows / prepared.len();
-    let block = ty.block_size();
-    let blocks = cols / block;
-    let u = match prepared[0].u.as_ref() {
-        Some(_) => Some(Tensor::stack(
-            &prepared
-                .iter()
-                .filter_map(|p| p.u.as_ref())
-                .collect::<Vec<_>>(),
-            0,
-        )?),
-        None => None,
-    };
-    let mut columns = Columns::new(&rest, u.is_some())?;
-    let mut encoded = Vec::with_capacity(blocks);
-    for b in 0..blocks {
-        let current = columns.block(b, block)?;
-        let importance: Vec<f32> = prepared
-            .iter()
-            .flat_map(|p| p.importance[b * block..(b + 1) * block].iter().copied())
-            .collect();
-        let span = profile::span("gptq.encode", Some(current.device()));
-        let (bytes, decoded) =
-            super::quantize_cuda::encode_blocks_on(dev, ty, &current, Some(&importance), per)?;
-        drop(span);
-        encoded.push(bytes);
-        if b + 1 == blocks {
-            break;
-        }
-        let _span = profile::span("gptq.carry_blocks", Some(current.device()));
-        let error = u.as_ref().map(|_| &current - decoded).transpose()?;
-        columns.advance(b, block, error.as_ref(), u.as_ref(), None)?;
-    }
-    Tensor::cat(&encoded, 1)?.flatten_all()?.to_vec1::<u8>()
+    super::gptq_cuda::encode(ty, cols, &rest, prepared, quantizer, dev)
 }
 
 // `x` (rows of `cols`, in `dead.len()` equal groups) with each group's dead columns zeroed, on its device: a column
@@ -312,84 +223,15 @@ fn zero_dead(x: &Tensor, dead: &[&[usize]], cols: usize) -> Result<Tensor> {
         .reshape((rows, cols))
 }
 
-// `w`'s columns after block `b` (of `block`) moved by the block's error in place, `w[:, after] -= E U_bb^-1 U_b,after`:
-// `M = U_bb^-1 U_b,after` first, then one GEMM (alpha -1, beta 1) writing into `w` itself, a group of rows each
-// against its own factor (`u` `[groups, cols, cols]`) as one strided batch
-fn carry_in_place(w: &Tensor, error: &Tensor, u: &Tensor, b: usize, block: usize) -> Result<()> {
-    use inference_tensor::Storage;
-    use inference_tensor::cuda_backend::cudarc::cublas::{result, sys};
-    let (rows, cols) = w.dims2()?;
-    let groups = u.dim(0)?;
-    let per = rows / groups;
-    let start = (b + 1) * block;
-    let width = cols - start;
-    let ubb_inv = super::super::exl3::linalg::upper_block_inverses(u, b * block, block)?;
-    let u_rest = u
-        .narrow(1, b * block, block)?
-        .narrow(2, start, width)?
-        .contiguous()?;
-    let m = ubb_inv.matmul(&u_rest)?.contiguous()?;
-    let error = error.contiguous()?;
-    let Device::Cuda(dev) = w.device() else {
-        inference_tensor::bail!("the carry runs on CUDA");
-    };
-    let (w_s, w_l) = w.storage_and_layout();
-    let (e_s, e_l) = error.storage_and_layout();
-    let (m_s, m_l) = m.storage_and_layout();
-    let (Storage::Cuda(w_c), Storage::Cuda(e_c), Storage::Cuda(m_c)) = (&*w_s, &*e_s, &*m_s) else {
-        inference_tensor::bail!("the carry's tensors live on CUDA");
-    };
-    if !w_l.is_contiguous() {
-        inference_tensor::bail!("the carry writes into a contiguous matrix");
-    }
-    let (w_ptr, _w) =
-        crate::utils::slice_ptr(w_c.as_cuda_slice::<f32>()?, w_l.start_offset() + start);
-    let (e_ptr, _e) = crate::utils::slice_ptr(e_c.as_cuda_slice::<f32>()?, e_l.start_offset());
-    let (m_ptr, _m) = crate::utils::slice_ptr(m_c.as_cuda_slice::<f32>()?, m_l.start_offset());
-    let (alpha, beta) = (-1.0f32, 1.0f32);
-    let as_int = |v: usize| i32::try_from(v).map_err(inference_tensor::Error::wrap);
-    let as_long = |v: usize| i64::try_from(v).map_err(inference_tensor::Error::wrap);
-    // column-major: w's rows are columns, so C^T (width x per) = M^T (width x block) E^T (block x per)
-    // SAFETY: the pointers span their tensors (w from `start` with its row stride), written on the blas stream
-    unsafe {
-        result::gemm_strided_batched_ex(
-            *dev.cublas_handle().handle(),
-            sys::cublasOperation_t::CUBLAS_OP_N,
-            sys::cublasOperation_t::CUBLAS_OP_N,
-            as_int(width)?,
-            as_int(per)?,
-            as_int(block)?,
-            (&raw const alpha).cast(),
-            m_ptr as *const _,
-            sys::cudaDataType_t::CUDA_R_32F,
-            as_int(width)?,
-            as_long(block * width)?,
-            e_ptr as *const _,
-            sys::cudaDataType_t::CUDA_R_32F,
-            as_int(block)?,
-            as_long(per * block)?,
-            (&raw const beta).cast(),
-            w_ptr as *mut _,
-            sys::cudaDataType_t::CUDA_R_32F,
-            as_int(cols)?,
-            as_long(per * cols)?,
-            as_int(groups)?,
-            sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-            sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-        )
-    }
-    .map_err(|e| inference_tensor::Error::Cuda(Box::new(e)))
-}
-
-// the matrix a GPTQ pass encodes a block at a time: its columns moved in place by each block's error, or (GPTAQ's
-// residual term, which reads each block's values before quantization, or no feedback at all) narrowed past each block
-enum Columns {
+// the matrix a GPTQ pass encodes a block at a time: its columns moved in place by each block's error, or narrowed past
+// each block where nothing is fed back
+pub(super) enum Columns {
     InPlace(Tensor),
     Narrowing(Tensor),
 }
 
 impl Columns {
-    fn new(rest: &Tensor, in_place: bool) -> Result<Self> {
+    pub(super) fn new(rest: &Tensor, in_place: bool) -> Result<Self> {
         Ok(match in_place {
             // its own buffer: the carry writes into it, and `rest` may be the caller's
             true => Self::InPlace(rest.contiguous()?.copy()?),
@@ -397,128 +239,35 @@ impl Columns {
         })
     }
 
-    fn block(&self, b: usize, block: usize) -> Result<Tensor> {
+    pub(super) fn block(&self, b: usize, block: usize) -> Result<Tensor> {
         match self {
             Self::InPlace(w) => w.narrow(1, b * block, block)?.contiguous(),
             Self::Narrowing(rest) => rest.narrow(1, 0, block)?.contiguous(),
         }
     }
 
-    // past block `b`: its `error` carried onto the columns after it through `u` (`[groups, cols, cols]`), with
-    // GPTAQ's `asym` term where given (one group)
-    fn advance(
+    // past block `b`: its `error` carried onto the columns after it through `u`, with GPTAQ's `residual` where given
+    pub(super) fn advance(
         &mut self,
         b: usize,
         block: usize,
         error: Option<&Tensor>,
         u: Option<&Tensor>,
-        asym: Option<(&Tensor, &Tensor)>,
+        residual: Option<(&Tensor, &Tensor)>,
     ) -> Result<()> {
         match self {
             Self::InPlace(w) => {
                 if let (Some(error), Some(u)) = (error, u) {
-                    carry_in_place(w, error, u, b, block)?;
+                    super::gptq_cuda::carry_in_place(w, error, u, residual, b, block)?;
                 }
             }
             Self::Narrowing(rest) => {
                 let width = rest.dim(1)?;
-                *rest = match (error, u) {
-                    (Some(error), Some(u)) => carry(rest, error, &u.squeeze(0)?, b, block, asym)?,
-                    _ => rest.narrow(1, block, width - block)?,
-                };
+                *rest = rest.narrow(1, block, width - block)?;
             }
         }
         Ok(())
     }
-}
-
-// the row-scaled loop on the GPU over `rest` (dead columns zeroed), `prepared.len()` equal groups of its rows each
-// with its own Hessian: the row scales, each super-block's encoding against them, its error carried on through each
-// group's `U`, and the scales refit
-fn gpu_row_scaled(
-    ty: GgufType,
-    cols: usize,
-    rest: Tensor,
-    prepared: &[&Prepared],
-    dev: &inference_tensor::CudaDevice,
-) -> Result<Vec<u8>> {
-    let Some((header, super_bytes)) = super::iq_quantize::row_scaled(ty) else {
-        inference_tensor::bail!("{ty:?} is not row-scaled");
-    };
-    let rows = rest.dim(0)?;
-    let groups = prepared.len();
-    let per = rows / groups;
-    let blocks = cols / QK_K;
-    let row_bytes = header + blocks * super_bytes;
-    let importance: Vec<f32> = prepared
-        .iter()
-        .flat_map(|p| p.importance.iter().copied())
-        .collect();
-    // a group's factor, or the groups' stacked `[groups, cols, cols]`
-    let u = match prepared[0].u.as_ref() {
-        Some(u) if groups == 1 => Some(u.clone()),
-        Some(_) => Some(Tensor::stack(
-            &prepared
-                .iter()
-                .filter_map(|p| p.u.as_ref())
-                .collect::<Vec<_>>(),
-            0,
-        )?),
-        None => None,
-    };
-    let span = profile::span("gptq.row_scales", Some(&rest.device().clone()));
-    let row_d = super::quantize_cuda::row_scales(dev, ty, &rest, &importance, per)?;
-    drop(span);
-    let mut sums = dev.alloc_zeros::<f32>(2 * rows)?;
-    let u = match &u {
-        Some(u) if groups == 1 => Some(u.unsqueeze(0)?),
-        other => other.clone(),
-    };
-    let residual = prepared.iter().any(|p| p.p.is_some());
-    let mut columns = Columns::new(&rest, u.is_some() && !residual)?;
-    let mut encoded = Vec::with_capacity(blocks);
-    for b in 0..blocks {
-        let current = columns.block(b, QK_K)?;
-        let imp: Vec<f32> = prepared
-            .iter()
-            .flat_map(|p| p.importance[b * QK_K..(b + 1) * QK_K].iter().copied())
-            .collect();
-        let span = profile::span("gptq.encode", Some(current.device()));
-        let (bytes, levels) = super::quantize_cuda::super_block_fixed(
-            dev, ty, &current, &imp, per, &row_d, &mut sums,
-        )?;
-        drop(span);
-        encoded.push(bytes);
-        if b + 1 == blocks {
-            break;
-        }
-        let _span = profile::span("gptq.carry", Some(current.device()));
-        let error = u
-            .as_ref()
-            .map(|_| &current - levels.broadcast_mul(&row_d.unsqueeze(1)?)?)
-            .transpose()?;
-        let asym = prepared[0].p.as_ref().map(|p| (p, &current));
-        columns.advance(b, QK_K, error.as_ref(), u.as_ref(), asym)?;
-    }
-    // the super-blocks come back once, each row's after a header-wide gap the row's scale fills
-    let body = Tensor::cat(&encoded, 1)?.flatten_all()?.to_vec1::<u8>()?;
-    let mut out = vec![0u8; rows * row_bytes];
-    out.par_chunks_exact_mut(row_bytes)
-        .zip(body.par_chunks_exact(blocks * super_bytes))
-        .for_each(|(o, b)| o[header..].copy_from_slice(b));
-    let d = row_d.to_vec1::<f32>()?;
-    let s = dev.clone_dtoh(&sums)?;
-    out.par_chunks_exact_mut(row_bytes)
-        .enumerate()
-        .for_each(|(r, o)| {
-            super::iq_quantize::row_scaled_header(
-                ty,
-                d[r],
-                (s[2 * r], s[2 * r + 1]),
-                &mut o[..header],
-            );
-        });
-    Ok(out)
 }
 
 /// `values` (rows of `cols`) as `ty` with the `prepared` Hessian, on `device`. A row-scaled type (IQ4_KS, IQ4_KSS,
@@ -540,7 +289,7 @@ pub fn quantize(
     )
 }
 
-// `quantize`, its row-scaled encoding on the GPU (when `gpu_encode` and the type has kernels) or the CPU
+// `quantize`, its blocks encoded on the GPU (when `gpu_encode` and the type has kernels) or the CPU
 #[allow(clippy::too_many_arguments)]
 fn quantize_on(
     ty: GgufType,
@@ -568,20 +317,20 @@ fn quantize_on(
         );
     }
     let importance = &prepared.importance;
-    let u = &prepared.u;
     let blocks = cols / block;
     let rest = zero_dead(
         &values.to_device(device)?.to_dtype(DType::F32)?,
         &[&prepared.dead],
         cols,
     )?;
-    if let (Some(_), Device::Cuda(dev), true) = (row_scaled, device, gpu_encode)
-        && super::quantize_cuda::fixed_supported(ty)
+    if let (Device::Cuda(dev), true) = (device, gpu_encode)
+        && let Some(out) = super::gptq_cuda::encode(ty, cols, &rest, &[prepared], quantizer, dev)?
     {
-        return gpu_row_scaled(ty, cols, rest, &[prepared], dev);
+        return Ok(out);
     }
-    let u3 = u.as_ref().map(|u| u.unsqueeze(0)).transpose()?;
-    let mut columns = Columns::new(&rest, u.is_some() && prepared.p.is_none())?;
+    let grouped = |m: &Option<Tensor>| m.as_ref().map(|m| m.unsqueeze(0)).transpose();
+    let (u, p) = (grouped(&prepared.u)?, grouped(&prepared.p)?);
+    let mut columns = Columns::new(&rest, u.is_some())?;
     if let Some((header, super_bytes)) = row_scaled {
         let row_bytes = header + blocks * super_bytes;
         let mut out = vec![0u8; rows * row_bytes];
@@ -609,12 +358,12 @@ fn quantize_on(
                     }
                 });
             if b + 1 < blocks {
-                let error = u3
+                let error = u
                     .as_ref()
                     .map(|_| &current - Tensor::from_slice(&decoded, (rows, block), device)?)
                     .transpose()?;
-                let asym = prepared.p.as_ref().map(|p| (p, &current));
-                columns.advance(b, block, error.as_ref(), u3.as_ref(), asym)?;
+                let residual = p.as_ref().map(|p| (p, &current));
+                columns.advance(b, block, error.as_ref(), u.as_ref(), residual)?;
             }
         }
         out.par_chunks_mut(row_bytes)
@@ -624,44 +373,6 @@ fn quantize_on(
                 super::iq_quantize::row_scaled_header(ty, d, s, &mut o[..header])
             });
         return Ok(out);
-    }
-    // the GPU encodes the blocks in place where it writes the CPU's bytes (ik_llama.cpp's rounding; Q8_0 rounds alike)
-    let gpu_blocks = match device {
-        Device::Cuda(dev)
-            if gpu_encode
-                && super::quantize_cuda::blocks_supported(ty)
-                && (quantizer == Quantizer::IkLlama || ty == GgufType::Q8_0) =>
-        {
-            Some(dev)
-        }
-        _ => None,
-    };
-    if let Some(dev) = gpu_blocks {
-        // each block's bytes stay on the device, read back once for the whole tensor
-        let mut encoded_blocks = Vec::with_capacity(blocks);
-        for b in 0..blocks {
-            let current = columns.block(b, block)?;
-            let span = profile::span("gptq.encode", Some(current.device()));
-            let (bytes, decoded) = super::quantize_cuda::encode_blocks_on(
-                dev,
-                ty,
-                &current,
-                Some(&importance[b * block..(b + 1) * block]),
-                rows,
-            )?;
-            drop(span);
-            encoded_blocks.push(bytes);
-            if b + 1 == blocks {
-                break;
-            }
-            let _span = profile::span("gptq.carry_blocks", Some(current.device()));
-            let error = u3.as_ref().map(|_| &current - decoded).transpose()?;
-            let asym = prepared.p.as_ref().map(|p| (p, &current));
-            columns.advance(b, block, error.as_ref(), u3.as_ref(), asym)?;
-        }
-        return Tensor::cat(&encoded_blocks, 1)?
-            .flatten_all()?
-            .to_vec1::<u8>();
     }
     let first = columns.block(0, block)?;
     let first = first.flatten_all()?.to_vec1::<f32>()?;
@@ -691,15 +402,15 @@ fn quantize_on(
         if b + 1 == blocks {
             break;
         }
-        let error = match &u3 {
+        let error = match &u {
             Some(_) => {
                 let q = decode(ty, block, &bytes)?;
                 Some((&current - Tensor::from_slice(&q, (rows, block), device)?)?)
             }
             None => None,
         };
-        let asym = prepared.p.as_ref().map(|p| (p, &current));
-        columns.advance(b, block, error.as_ref(), u3.as_ref(), asym)?;
+        let residual = p.as_ref().map(|p| (p, &current));
+        columns.advance(b, block, error.as_ref(), u.as_ref(), residual)?;
     }
     Ok(out)
 }
@@ -708,7 +419,6 @@ fn quantize_on(
 mod tests {
     use super::*;
 
-    // at most one byte in this many may differ between a batched pass and the experts run alone
     // rows a rounding tie may move between a batched and a lone pass, at most one in this many
     const BATCHED_TIE_ROWS: usize = 10;
     const BATCHED_ERROR_TOLERANCE: f64 = 1e-4;
@@ -820,6 +530,15 @@ mod tests {
     // Hessian, one with a dead column, so the batched carry runs), but for the odd row at a rounding tie: cuBLAS
     // picks its kernels by batch size, while an expert reading another's rows or factor would change most rows
     fn experts_batched_match_alone() -> Result<()> {
+        experts_match_alone(false)
+    }
+
+    // the same with GPTAQ's residual term for two of the three experts
+    fn experts_batched_match_alone_with_cross_moments() -> Result<()> {
+        experts_match_alone(true)
+    }
+
+    fn experts_match_alone(residual: bool) -> Result<()> {
         let device = Device::new_cuda(0)?;
         let (experts, rows, cols, samples) = (3, 16, 512, 96);
         let mut state = 11u32;
@@ -839,7 +558,14 @@ mod tests {
             let h = (x.t()?.matmul(&x)? / samples as f64)?
                 .flatten_all()?
                 .to_vec1::<f32>()?;
-            prepared.push(prepare(&h, cols, true, 0.1, &device)?);
+            let mut one = prepare(&h, cols, true, 0.1, &device)?;
+            if residual && e != 1 {
+                let drift = (0..cols * cols).map(|_| 0.05 * next()).collect::<Vec<_>>();
+                let cross = Tensor::from_vec(drift, (cols, cols), &Device::Cpu)?
+                    .matmul(&Tensor::from_slice(&h, (cols, cols), &Device::Cpu)?)?;
+                one = one.with_cross(&cross.flatten_all()?.to_vec1::<f32>()?, &device)?;
+            }
+            prepared.push(one);
         }
         let refs = prepared.iter().collect::<Vec<_>>();
         let values = Tensor::from_slice(&values, (experts * rows, cols), &device)?;
@@ -981,6 +707,7 @@ mod tests {
         [
             gpu_and_cpu_encodings_agree,
             experts_batched_match_alone,
+            experts_batched_match_alone_with_cross_moments,
             asymmetric_feedback_fits_the_full_precision_output
         ]
     );

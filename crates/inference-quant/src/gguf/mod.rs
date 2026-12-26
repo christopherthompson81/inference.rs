@@ -44,6 +44,8 @@ pub(crate) fn ensure_type_kernels_by_name(name: &str) -> std::result::Result<(),
 }
 #[cfg(feature = "cuda")]
 pub mod gptq;
+#[cfg(feature = "cuda")]
+mod gptq_cuda;
 mod iq_dequant;
 mod iq_grid_quantize;
 pub mod iq_quantize;

@@ -94,6 +94,21 @@ impl HessianDir {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    // the file of tensor `name`'s Hessian, or of its expert `expert`'s
+    fn file(&self, name: &str, expert: Option<usize>) -> Option<&PathBuf> {
+        match expert {
+            None => self.dense.get(name),
+            Some(e) => self.experts.get(name)?.get(&e),
+        }
+    }
+
+    // the order tensor `name`'s columns take from the checkpoint's, where the converter moves them
+    fn order(&self, name: &str) -> Option<&[usize]> {
+        self.ssm_out_order
+            .as_deref()
+            .filter(|_| name.ends_with(SSM_OUT_SUFFIX))
+    }
 }
 
 // the full matrix from its packed upper triangle
@@ -152,37 +167,31 @@ impl inference_quant::requantize::HessianSource for HessianDir {
         name: &str,
         expert: Option<usize>,
     ) -> inference_tensor::Result<Option<Vec<f32>>> {
-        let order = name
-            .ends_with(SSM_OUT_SUFFIX)
-            .then_some(())
-            .and(self.ssm_out_order.as_deref());
-        let path = match expert {
-            None => self.dense.get(name),
-            Some(e) => self.experts.get(name).and_then(|m| m.get(&e)),
-        };
-        path.map(|p| load_hessian(p, order)).transpose()
+        self.file(name, expert)
+            .map(|path| load_hessian(path, self.order(name)))
+            .transpose()
     }
 
-    fn cross(&self, name: &str) -> inference_tensor::Result<Option<Vec<f32>>> {
-        let Some(path) = self.dense.get(name) else {
+    fn cross(
+        &self,
+        name: &str,
+        expert: Option<usize>,
+    ) -> inference_tensor::Result<Option<Vec<f32>>> {
+        let Some(path) = self.file(name, expert) else {
             return Ok(None);
         };
-        let order = name
-            .ends_with(SSM_OUT_SUFFIX)
-            .then_some(())
-            .and(self.ssm_out_order.as_deref());
-        let Some(cross) =
-            inference_tensor::safetensors::load(path, &inference_tensor::Device::Cpu)?
-                .remove(CROSS_TENSOR)
-        else {
+        // SAFETY: the file is only read while it is open here
+        let file = unsafe { inference_tensor::safetensors::MmapedSafetensors::new(path)? };
+        if file.get(CROSS_TENSOR).is_err() {
             return Ok(None);
-        };
+        }
+        let cross = file.load(CROSS_TENSOR, &inference_tensor::Device::Cpu)?;
         let n = cross.dim(0)?;
         let values = cross
             .to_dtype(inference_tensor::DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        Ok(Some(match order.filter(|o| o.len() == n) {
+        Ok(Some(match self.order(name).filter(|o| o.len() == n) {
             Some(order) => (0..n * n)
                 .map(|i| values[order[i / n] * n + order[i % n]])
                 .collect(),

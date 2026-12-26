@@ -191,9 +191,10 @@ pub trait HessianSource: Send + Sync {
     /// for all its experts or none).
     fn hessian(&self, name: &str, expert: Option<usize>) -> Result<Option<Vec<f32>>>;
 
-    /// GPTAQ's cross moment beside tensor `name`'s Hessian (`(X_fp - X_q)^T X_q / n`, `[cols, cols]`), where its
-    /// Hessian was collected over a quantized model's inputs paired with the full-precision model's.
-    fn cross(&self, _name: &str) -> Result<Option<Vec<f32>>> {
+    /// GPTAQ's cross moment beside the Hessian [`Self::hessian`] gives for the same `name` and `expert`
+    /// (`(X_fp - X_q)^T X_q / n`, `[cols, cols]`), where that was collected over a quantized model's inputs paired with
+    /// the full-precision model's.
+    fn cross(&self, _name: &str, _expert: Option<usize>) -> Result<Option<Vec<f32>>> {
         Ok(None)
     }
 }
@@ -430,6 +431,8 @@ struct GptqInput {
     shared: Option<Vec<f32>>,
     cross: Option<Vec<f32>>,
     per_expert: Vec<Option<Vec<f32>>>,
+    // each expert's, beside its own Hessian
+    per_expert_cross: Vec<Option<Vec<f32>>>,
     values: Tensor,
 }
 
@@ -446,15 +449,18 @@ fn load_gptq(
     let experts = if t.dims.len() == 3 { t.dims[0] } else { 1 };
     let span = profile::span("gptq.hessians", None);
     let shared = hessians.hessian(t.name, None)?;
-    let per_expert = if t.dims.len() == 3 {
-        // each expert's file read and unpacked side by side (a stack's are GBs)
-        (0..experts)
-            .into_par_iter()
-            .map(|e| hessians.hessian(t.name, Some(e)))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
+    let cross = hessians.cross(t.name, None)?;
+    let stacked = if t.dims.len() == 3 { experts } else { 0 };
+    // each expert's file read and unpacked side by side (a stack's are GBs)
+    let (per_expert, per_expert_cross) = (0..stacked)
+        .into_par_iter()
+        .map(|e| {
+            Ok((
+                hessians.hessian(t.name, Some(e))?,
+                hessians.cross(t.name, Some(e))?,
+            ))
+        })
+        .collect::<Result<(Vec<_>, Vec<_>)>>()?;
     drop(span);
     if shared.is_none() && per_expert.iter().all(Option::is_none) {
         return Ok(None);
@@ -466,9 +472,10 @@ fn load_gptq(
         let values = Tensor::from_vec(values, (rows, cols), device)?;
         device.synchronize()?;
         return Ok(Some(GptqInput {
-            cross: hessians.cross(t.name)?,
             shared,
+            cross,
             per_expert,
+            per_expert_cross,
             values,
         }));
     }
@@ -493,9 +500,10 @@ fn load_gptq(
     device.synchronize()?;
     drop(span);
     Ok(Some(GptqInput {
-        cross: hessians.cross(t.name)?,
         shared,
+        cross,
         per_expert,
+        per_expert_cross,
         values,
     }))
 }
@@ -514,6 +522,7 @@ fn gptq_tensor(
         shared,
         cross,
         per_expert,
+        per_expert_cross,
         values,
     } = input;
     let cols = *t.dims.last().unwrap_or(&1);
@@ -523,9 +532,15 @@ fn gptq_tensor(
     let expert_rows = rows / experts;
     // the diagnostic reads the values on the host
     let host = || values.flatten_all()?.to_vec1::<f32>();
+    let named = |err| inference_tensor::Error::Msg(format!("{}: {err}", t.name));
+    // the shared Hessian, with its cross moment where it has one
     let prepare = |h: &[f32]| {
-        super::gptq::prepare(h, cols, !plan.hessian_weights_only, plan.gptq_damp, device)
-            .map_err(|err| inference_tensor::Error::Msg(format!("{}: {err}", t.name)))
+        let feedback = !plan.hessian_weights_only;
+        let prepared = super::gptq::prepare(h, cols, feedback, plan.gptq_damp, device)?;
+        match &cross {
+            Some(cross) => prepared.with_cross(cross, device),
+            None => Ok(prepared),
+        }
     };
     let quantize = |values: &Tensor, prepared: &super::gptq::Prepared| {
         super::gptq::quantize(
@@ -542,12 +557,7 @@ fn gptq_tensor(
     };
     // experts sharing one Hessian are rows of one matrix to it (GPTQ treats rows alone): one pass over them all
     if per_expert.iter().all(Option::is_none) {
-        let mut prepared = prepare(shared.as_deref().expect("a shared Hessian"))?;
-        if let Some(cross) = &cross {
-            prepared = prepared
-                .with_cross(cross, device)
-                .map_err(|err| inference_tensor::Error::Msg(format!("{}: {err}", t.name)))?;
-        }
+        let prepared = prepare(shared.as_deref().expect("a shared Hessian")).map_err(named)?;
         let out = quantize(&values, &prepared)?;
         if std::env::var_os(GPTQ_REPORT_ENV).is_some() {
             report(
@@ -564,7 +574,7 @@ fn gptq_tensor(
         }
         return Ok(out);
     }
-    let shared_prepared = shared.as_deref().map(prepare).transpose()?;
+    let shared_prepared = shared.as_deref().map(prepare).transpose().map_err(named)?;
     // the experts' own Hessians factored together
     let owned = per_expert
         .iter()
@@ -582,8 +592,16 @@ fn gptq_tensor(
     .into_iter();
     let own = per_expert
         .iter()
-        .map(|h| h.as_ref().and_then(|_| factored.next()))
-        .collect::<Vec<_>>();
+        .zip(&per_expert_cross)
+        .map(|(h, cross)| {
+            let prepared = h.as_ref().and_then(|_| factored.next());
+            match (prepared, cross) {
+                (Some(prepared), Some(cross)) => prepared.with_cross(cross, device).map(Some),
+                (prepared, _) => Ok(prepared),
+            }
+        })
+        .collect::<Result<Vec<_>>>()
+        .map_err(named)?;
     let prepared = own
         .iter()
         .enumerate()
@@ -595,7 +613,10 @@ fn gptq_tensor(
         .collect::<Result<Vec<_>>>()?;
     // experts with their own Hessians run together on the GPU, as many at once as their stacked factors and rows fit
     // GPTQ_BATCH_BYTES; elsewhere side by side, each factoring its own
-    let batch = (GPTQ_BATCH_BYTES / (4 * (cols * cols + 3 * per))).clamp(1, experts);
+    // (GPTAQ's residual term takes a matrix the factor's size)
+    let has_cross = cross.is_some() || per_expert_cross.iter().any(Option::is_some);
+    let matrices = if has_cross { 2 } else { 1 };
+    let batch = (GPTQ_BATCH_BYTES / (4 * (matrices * cols * cols + 3 * per))).clamp(1, experts);
     let mut parts = Vec::new();
     for e0 in (0..experts).step_by(batch) {
         let e1 = (e0 + batch).min(experts);
