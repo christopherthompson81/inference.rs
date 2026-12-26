@@ -2797,6 +2797,50 @@ pub(crate) fn quantize_to_qtensor(
     Ok(Some(qt))
 }
 
+pub(crate) fn hadamard_blocks(
+    xs: &Tensor,
+    signs: Option<&Tensor>,
+    op: crate::vulkan::HadamardBlocks,
+) -> Result<Tensor> {
+    let width = xs.dim(crate::D::Minus1)?;
+    let dtype = xs.dtype();
+    let half = half_of(dtype);
+    if half.is_none() && dtype != DType::F32 {
+        crate::bail!("a Vulkan rotation does not take {dtype:?}");
+    }
+    if signs.is_some_and(|signs| signs.dims() != [width]) {
+        crate::bail!("a rotation of {width} columns needs as many signs");
+    }
+    let xs = xs.contiguous()?;
+    let x = bound(&xs, dtype)?;
+    let signs = signs.map(|signs| bound(signs, DType::F32)).transpose()?;
+    let device = xs.device().as_vulkan_device()?.clone();
+    let count = xs.elem_count();
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(count * dtype.size_in_bytes()))?),
+        device: device.clone(),
+        count,
+        dtype,
+    };
+    device
+        .context
+        .record(|r| {
+            r.hadamard_blocks(&inference_vulkan::HadamardBlocks {
+                x: (&x.0, x.1),
+                signs: signs.as_ref().map(|(buffer, offset)| (buffer, *offset)),
+                out: &out.buffer,
+                rows: count / width.max(1),
+                width,
+                block: op.block,
+                heads: op.heads,
+                unfold: op.unfold,
+                half,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(tensor_of(out, xs.shape().clone()))
+}
+
 pub(crate) fn mxfp4_quantize(weight: &Tensor) -> Result<Option<Tensor>> {
     let Ok((n, k)) = weight.dims2() else {
         return Ok(None);

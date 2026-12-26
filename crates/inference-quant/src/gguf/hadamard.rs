@@ -8,7 +8,9 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicUsize},
 };
 
-use inference_tensor::{DType, Device, Result, Tensor, nn::Linear, quantized::gguf_file::Value};
+use inference_tensor::{
+    DType, Device, Result, Tensor, nn::Linear, quantized::gguf_file::Value, vulkan,
+};
 
 use super::archive::GgufArchive;
 use crate::{
@@ -251,8 +253,7 @@ fn value_heads(archive: &GgufArchive) -> Result<Option<ValueHeads>> {
 
 #[derive(Debug)]
 enum Transform {
-    /// The CUDA kernel does the whole rotation in one pass.
-    #[cfg(feature = "cuda")]
+    /// The CUDA or Vulkan kernel does the whole rotation in one pass.
     Fused,
     // H of `a * b` is the Kronecker product of H of `a` and H of `b`: two small matmuls a block in
     // place of one large, where the first is not of 1
@@ -274,6 +275,9 @@ impl Transform {
     fn new(block: usize, device: &Device) -> Result<Self> {
         #[cfg(feature = "cuda")]
         if device.is_cuda() && block <= super::hadamard_cuda::MAX_BLOCK {
+            return Ok(Self::Fused);
+        }
+        if device.is_vulkan() && block <= vulkan::HADAMARD_MAX_BLOCK {
             return Ok(Self::Fused);
         }
         let outer = match device {
@@ -362,11 +366,25 @@ impl HadamardRotation {
         }
     }
 
+    fn fused(&self, xs: &Tensor, unfold: bool) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if xs.device().is_cuda() {
+            return super::hadamard_cuda::transform(self, xs, unfold);
+        }
+        let op = vulkan::HadamardBlocks {
+            block: self.block,
+            heads: self
+                .value_heads
+                .map_or((1, 1), |heads| (heads.keys, heads.per_key)),
+            unfold,
+        };
+        vulkan::hadamard_blocks(xs, self.signs.as_ref(), op)
+    }
+
     /// Activations as a folded weight reads them, in their own dtype.
     pub(super) fn rotate(&self, xs: &Tensor) -> Result<Tensor> {
         let factors = match &self.transform {
-            #[cfg(feature = "cuda")]
-            Transform::Fused => return super::hadamard_cuda::transform(self, xs, false),
+            Transform::Fused => return self.fused(xs, false),
             Transform::Products(factors) => factors,
         };
         let mut rotated = xs.to_dtype(DType::F32)?;
@@ -379,8 +397,7 @@ impl HadamardRotation {
     /// A folded weight's rows as they were, in their own dtype.
     pub(super) fn unfold(&self, rows: &Tensor) -> Result<Tensor> {
         let factors = match &self.transform {
-            #[cfg(feature = "cuda")]
-            Transform::Fused => return super::hadamard_cuda::transform(self, rows, true),
+            Transform::Fused => return self.fused(rows, true),
             Transform::Products(factors) => factors,
         };
         let mut unfolded = self.apply_signs(hadamard(factors, &rows.to_dtype(DType::F32)?)?)?;
@@ -593,12 +610,24 @@ mod tests {
     #[cfg(feature = "cuda")]
     inference_tensor::gpu_cases!(cuda_cases, [the_fused_kernel_matches_the_products]);
 
+    #[test]
+    fn the_vulkan_kernel_matches_the_products() -> Result<()> {
+        match Device::new_vulkan(0) {
+            Ok(device) => assert_fused_matches_the_products(&device),
+            Err(_) => Ok(()),
+        }
+    }
+
     #[cfg(feature = "cuda")]
     fn the_fused_kernel_matches_the_products() -> Result<()> {
+        assert_fused_matches_the_products(&Device::new_cuda(0)?)
+    }
+
+    fn assert_fused_matches_the_products(gpu: &Device) -> Result<()> {
         const ROWS: usize = 3;
         const BLOCKS: usize = 3;
         const TOLERANCE: f32 = 2e-6;
-        let (cpu, gpu) = (Device::Cpu, Device::new_cuda(0)?);
+        let cpu = Device::Cpu;
         // three value heads for each of four key heads
         let heads = ValueHeads {
             keys: 4,
@@ -618,7 +647,7 @@ mod tests {
                 (Some(signs), Some(heads)),
             ] {
                 let products = HadamardRotation::new(block, width, signs, heads, &cpu)?;
-                let fused = products.to_device(&gpu)?;
+                let fused = products.to_device(gpu)?;
                 assert!(matches!(fused.transform, Transform::Fused));
                 for (dtype, epsilon) in [
                     (DType::F32, 0.0),
@@ -626,7 +655,7 @@ mod tests {
                     (DType::BF16, half::bf16::EPSILON.to_f32()),
                 ] {
                     let on_cpu = xs.to_dtype(dtype)?;
-                    let on_gpu = on_cpu.to_device(&gpu)?;
+                    let on_gpu = on_cpu.to_device(gpu)?;
                     for (label, got, want) in [
                         ("rotate", fused.rotate(&on_gpu)?, products.rotate(&on_cpu)?),
                         ("unfold", fused.unfold(&on_gpu)?, products.unfold(&on_cpu)?),

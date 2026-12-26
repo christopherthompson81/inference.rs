@@ -469,6 +469,22 @@ pub struct MoeCombine<'a> {
     pub y_half: Option<Half>,
 }
 
+/// The signed block Hadamard rotation of `rows` rows of `width` values, or with `unfold` its way back.
+pub struct HadamardBlocks<'a> {
+    pub x: At<'a>,
+    pub signs: Option<At<'a>>,
+    pub out: &'a Arc<Buffer>,
+    pub rows: usize,
+    pub width: usize,
+    /// a power of two of at most 4096
+    pub block: usize,
+    /// key heads and the value heads of each, that a folded row groups by key head; (1, 1) for none
+    pub heads: (usize, usize),
+    pub unfold: bool,
+    /// the 16-bit type of `x` and `out`, `None` for f32
+    pub half: Option<Half>,
+}
+
 /// Which side of [`Recorder::hadamard_32`] holds a 16-bit float.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HadamardHalves {
@@ -3857,6 +3873,12 @@ pub(crate) const QSA_ROWS_PUSH_BYTES: u32 = 17 * 4;
 const QSA_ROWS_MAX_GROUP: usize = 16;
 pub(crate) const HADAMARD_BINDINGS: usize = 2;
 pub(crate) const HADAMARD_PUSH_BYTES: u32 = 3 * 4;
+pub(crate) const HADAMARD_BLOCKS_BINDINGS: usize = 3;
+pub(crate) const HADAMARD_BLOCKS_PUSH_BYTES: u32 = 8 * 4;
+const HADAMARD_BLOCKS_SIGNS: usize = 1;
+const HADAMARD_BLOCKS_UNFOLD: usize = 2;
+// hadamard_blocks.comp's MAX_BLOCK: its f32 values fill the shared memory every device has
+const HADAMARD_MAX_BLOCK: usize = 4096;
 // the quantizing write's and the Hadamard op's threads a workgroup; the values a rotation (and a scale) covers
 const QUANT_THREADS: usize = 64;
 const QUANT_GROUP: usize = 32;
@@ -4382,6 +4404,54 @@ impl Recorder<'_> {
             [threads.div_ceil(QUANT_THREADS) as u32, 1, 1],
         );
         for buffer in buffers {
+            self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    /// Records [`HadamardBlocks`].
+    pub fn hadamard_blocks(&self, op: &HadamardBlocks<'_>) -> Result<()> {
+        let (keys, per_key) = op.heads;
+        if !op.block.is_power_of_two()
+            || op.block > HADAMARD_MAX_BLOCK
+            || !op.width.is_multiple_of(op.block)
+            || keys * per_key == 0
+            || !op.width.is_multiple_of(keys * per_key)
+        {
+            return Err(Error::Invalid(format!(
+                "a rotation of {} columns in blocks of {} for {keys} by {per_key} heads",
+                op.width, op.block
+            )));
+        }
+        let blocks = op.rows * op.width / op.block;
+        if blocks == 0 {
+            return Ok(());
+        }
+        let kernels = &self.context.kernels;
+        let pipeline = match op.half {
+            None => &kernels.hadamard_blocks,
+            Some(Half::Bf16) => &kernels.hadamard_blocks_bf16,
+            Some(Half::F16) => &kernels.hadamard_blocks_f16,
+        };
+        let mut flags = 0;
+        if op.signs.is_some() {
+            flags |= HADAMARD_BLOCKS_SIGNS;
+        }
+        if op.unfold {
+            flags |= HADAMARD_BLOCKS_UNFOLD;
+        }
+        // the shader reads no signs without their flag, but the binding wants a buffer
+        let signs = op.signs.unwrap_or(op.x);
+        let groups_x = grid_x(blocks);
+        pipeline.dispatch(
+            self,
+            &[op.x.0.buffer, signs.0.buffer, op.out.buffer],
+            &words(&[
+                blocks, op.width, op.block, keys, per_key, flags, op.x.1, signs.1,
+            ])?,
+            [groups_x as u32, blocks.div_ceil(groups_x) as u32, 1],
+        );
+        for buffer in [op.x.0, signs.0, op.out] {
             self.retain(buffer.clone());
         }
         Ok(())
