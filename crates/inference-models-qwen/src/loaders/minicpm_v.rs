@@ -3,7 +3,7 @@ use super::{
         MULTIMODAL_EMBEDDING_NAMES, StackTower, decoder_layer_elems, embedding_and_head_elems,
         flash_next_promoted_regexes, isq_layer_regexes, isq_layer_regexes_moqe, layer_extra_elems,
         mtp_head_elems, mtp_head_expert_weights, prompt_activation_bytes_per_token, qwen3_5_stack,
-        skipped_tensor_bytes, with_qsa_layers,
+        skipped_tensor_bytes, text_mapped_act_elems, with_qsa_layers,
     },
     *,
 };
@@ -32,16 +32,7 @@ impl StackTower for MiniCpmVConfig {
     }
 
     fn mapped_act_elems(&self, params: &AutoDeviceMapParams) -> Result<usize> {
-        let AutoDeviceMapParams::Multimodal {
-            max_seq_len,
-            max_batch_size,
-            ..
-        } = params
-        else {
-            anyhow::bail!("Expected multimodal AutoDeviceMapParams for this model!")
-        };
-        let tokens = *max_seq_len.min(&ATTENTION_CHUNK_SIZE);
-        Ok(max_batch_size * self.text_config.num_attention_heads * tokens * tokens)
+        text_mapped_act_elems(&self.text_config, params)
     }
 
     // images are encoded one at a time

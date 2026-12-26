@@ -260,6 +260,7 @@ class MultimodalLoaderType(str, Enum):
     QWEN2_AUDIO = "qwen2_audio"
     AUDIOFLAMINGO3 = "audioflamingo3"
     HIGGS_AUDIO = "higgs_audio"
+    FISH_REALTIME = "fish_realtime"
     VIBEVOICE_ASR = "vibevoice_asr"
     QWEN3_5 = "qwen3_5"
     QWEN3_5MOE = "qwen3_5moe"

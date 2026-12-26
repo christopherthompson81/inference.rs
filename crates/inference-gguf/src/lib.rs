@@ -7,6 +7,7 @@ pub mod deepseek_v4_vision_bindings;
 mod dots3_note_bindings;
 mod dots_ocr_bindings;
 pub mod embedding_gguf;
+mod fish_realtime_bindings;
 #[cfg(any(test, feature = "models-gemma"))]
 pub mod gemma3_bindings;
 #[cfg(any(test, feature = "models-gemma"))]

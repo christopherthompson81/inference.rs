@@ -185,6 +185,24 @@ pub fn audio_ranges(
     Ok(ranges)
 }
 
+// from each clip's first placeholder to its last
+fn clip_ranges(
+    ids: &[u32],
+    placeholder: AudioPlaceholder,
+    clips: &[Vec<usize>],
+) -> anyhow::Result<Vec<(usize, usize)>> {
+    let mut blocks = audio_ranges(ids, placeholder, &clips.concat())?.into_iter();
+    Ok(clips
+        .iter()
+        .filter_map(|clip| {
+            blocks
+                .by_ref()
+                .take(clip.len())
+                .reduce(|(start, _), (last, count)| (start, last + count - start))
+        })
+        .collect())
+}
+
 /// Once per sequence: repeats each clip's placeholder `counts[clip]` times, retokenizes the prompt and records the
 /// clips' token ranges for the prefix cache.
 pub fn expand_audio_placeholders(
@@ -194,23 +212,38 @@ pub fn expand_audio_placeholders(
     counts: &[usize],
     paged_attn_metadata: Option<&mut PagedAttentionMeta>,
 ) -> anyhow::Result<()> {
+    let clips = counts.iter().map(|&count| vec![count]).collect::<Vec<_>>();
+    expand_audio_blocks(tokenizer, seq, placeholder, &clips, "", paged_attn_metadata)
+}
+
+/// [`expand_audio_placeholders`] for clips heard in blocks: each clip's placeholder becomes a run per block, `separator`
+/// between them. A clip is one item to the prefix cache, separators and all.
+pub fn expand_audio_blocks(
+    tokenizer: &Tokenizer,
+    seq: &mut dyn MediaSequence,
+    placeholder: AudioPlaceholder,
+    clips: &[Vec<usize>],
+    separator: &str,
+    paged_attn_metadata: Option<&mut PagedAttentionMeta>,
+) -> anyhow::Result<()> {
     if seq.multimodal().has_changed_prompt {
         return Ok(());
     }
     let prompt = seq.get_initial_prompt();
     let placeholders = prompt.matches(placeholder.text).count();
-    if placeholders != counts.len() {
+    if placeholders != clips.len() {
         return Err(InputsProcessorValidationError(format!(
             "The number of `{}` tokens ({placeholders}) must match the number of audio clips ({})",
             placeholder.text,
-            counts.len()
+            clips.len()
         ))
         .into());
     }
     let mut parts = prompt.split(placeholder.text);
     let mut expanded = parts.next().unwrap_or_default().to_string();
-    for (count, part) in counts.iter().zip(parts) {
-        expanded.push_str(&placeholder.text.repeat(*count));
+    for (blocks, part) in clips.iter().zip(parts) {
+        let runs = blocks.iter().map(|&count| placeholder.text.repeat(count));
+        expanded.push_str(&runs.collect::<Vec<_>>().join(separator));
         expanded.push_str(part);
     }
     seq.set_initial_prompt(expanded.clone());
@@ -222,7 +255,7 @@ pub fn expand_audio_placeholders(
                 anyhow::anyhow!("{} clips are missing content hashes", placeholder.model)
             })?
             .to_vec();
-        let ranges = audio_ranges(&ids, placeholder, counts)?;
+        let ranges = clip_ranges(&ids, placeholder, clips)?;
         seq.set_mm_features(build_mm_features_from_ranges(
             &ranges,
             &hashes,
@@ -250,7 +283,7 @@ pub fn active_clip_range(
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioPlaceholder, audio_ranges};
+    use super::{AudioPlaceholder, audio_ranges, clip_ranges};
 
     const PLACEHOLDER: AudioPlaceholder = AudioPlaceholder {
         model: "test",
@@ -267,5 +300,14 @@ mod tests {
         );
         assert!(audio_ranges(&ids, PLACEHOLDER, &[3]).is_err());
         assert!(audio_ranges(&ids, PLACEHOLDER, &[3, 2]).is_err());
+    }
+
+    #[test]
+    fn a_clip_of_blocks_spans_its_separators() {
+        let ids = [1, 9, 9, 7, 8, 9, 2, 9, 9, 3];
+        assert_eq!(
+            clip_ranges(&ids, PLACEHOLDER, &[vec![2, 1], vec![2]]).unwrap(),
+            vec![(1, 5), (7, 2)]
+        );
     }
 }

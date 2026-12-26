@@ -41,6 +41,7 @@ const QWEN3_VIDEO_SAMPLING: VideoFrameSampling = VideoFrameSampling::Fps {
 mod dots;
 mod dream;
 mod exaone4_5;
+mod fish_realtime;
 mod grove_moe;
 mod higgs_audio;
 mod internvl;
@@ -75,6 +76,7 @@ mod vibevoice_asr;
 pub use dots::*;
 pub use dream::*;
 pub use exaone4_5::*;
+pub use fish_realtime::*;
 pub use grove_moe::*;
 pub use higgs_audio::*;
 pub use internvl::*;
@@ -142,6 +144,7 @@ inference_nn::boxed_loaders!(
     Qwen2AudioLoader,
     AudioFlamingo3Loader,
     HiggsAudioLoader,
+    FishRealtimeLoader,
     SenseNovaU1Loader,
     VibeVoiceAsrLoader,
 );

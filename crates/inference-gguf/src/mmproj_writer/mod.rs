@@ -29,7 +29,7 @@ use inference_tensor::safetensors::MmapedSafetensors;
 use inference_tensor::{DType, Device, Tensor};
 use serde_json::Value as Json;
 
-use crate::hf_convert::Layout;
+use crate::{fish_realtime_bindings, hf_convert::Layout};
 
 const PREPROCESSOR_CONFIG: &str = "preprocessor_config.json";
 const PROCESSOR_CONFIG: &str = "processor_config.json";
@@ -953,7 +953,7 @@ pub(crate) fn push_siglip_encoder(
 
 // families by the checkpoint's `architectures[0]`
 type SpecBuilder = fn(&Checkpoint) -> Result<MmprojSpec>;
-const FAMILIES: [(&str, SpecBuilder); 60] = [
+const FAMILIES: [(&str, SpecBuilder); 61] = [
     (
         "AudioFlamingo3ForConditionalGeneration",
         whisper::audio_flamingo3_mmproj_spec,
@@ -971,6 +971,10 @@ const FAMILIES: [(&str, SpecBuilder); 60] = [
     (
         "Exaone4_5_ForConditionalGeneration",
         qwen::exaone45_mmproj_spec,
+    ),
+    (
+        fish_realtime_bindings::CLASS,
+        qwen::fish_realtime_mmproj_spec,
     ),
     ("Gemma3ForConditionalGeneration", gemma::gemma3_mmproj_spec),
     (

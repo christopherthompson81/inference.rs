@@ -2462,15 +2462,28 @@ impl RotaryEmbedding {
         is_gpt_neox: bool,
         dtype: DType,
     ) -> Result<Self> {
+        let positions = 0..max_position_embeddings;
+        Self::over(base, head_dim, positions, device, is_gpt_neox, dtype)
+    }
+
+    /// The table of `positions` alone, which `forward` then counts from 0: a stream has no last position to size one for.
+    pub fn over(
+        base: f32,
+        head_dim: usize,
+        positions: std::ops::Range<usize>,
+        device: &Device,
+        is_gpt_neox: bool,
+        dtype: DType,
+    ) -> Result<Self> {
         let inv_freq: Vec<_> = (0..head_dim)
             .step_by(2)
             .map(|i| 1f32 / base.powf(i as f32 / head_dim as f32))
             .collect();
         let inv_freq_len = inv_freq.len();
         let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), device)?;
-        let t = Tensor::arange(0u32, max_position_embeddings as u32, device)?
+        let t = Tensor::arange(positions.start as u32, positions.end as u32, device)?
             .to_dtype(DType::F32)?
-            .reshape((max_position_embeddings, 1))?;
+            .reshape((positions.len(), 1))?;
         let freqs = t.matmul(&inv_freq)?;
         let sin = freqs.sin()?.to_dtype(dtype)?;
         let cos = freqs.cos()?.to_dtype(dtype)?;

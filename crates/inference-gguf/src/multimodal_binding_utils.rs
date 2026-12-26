@@ -5,6 +5,7 @@ use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding};
 use inference_tensor::quantized::gguf_file::Value;
 
 pub(super) const PROJECTOR_TYPE: &str = "clip.projector_type";
+const AUDIO_PROJECTOR_TYPE: &str = "clip.audio.projector_type";
 pub(super) const VISION_PROJECTOR_TYPE: &str = "clip.vision.projector_type";
 
 pub(super) struct TensorInventory<'a> {
@@ -89,7 +90,7 @@ pub(super) fn projector_type(archive: &GgufArchive) -> Result<Option<&str>> {
              `{VISION_PROJECTOR_TYPE}` is `{right}`"
         ),
         (Some(value), _) | (_, Some(value)) => Ok(Some(value)),
-        (None, None) => Ok(None),
+        (None, None) => metadata_string(archive, AUDIO_PROJECTOR_TYPE),
     }
 }
 

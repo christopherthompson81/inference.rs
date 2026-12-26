@@ -16,6 +16,8 @@ use inference_tensor::{DType, Device, Tensor};
 mod audio_flamingo3;
 #[path = "../../support/deepseek_ocr_tiny.rs"]
 mod deepseek_ocr;
+#[path = "../../support/fish_realtime_tiny.rs"]
+mod fish_realtime;
 #[path = "../../support/gemma3_tiny.rs"]
 mod gemma3;
 #[path = "../../support/glm_asr_tiny.rs"]
@@ -206,6 +208,7 @@ fn specs() -> Vec<(&'static str, Build, Media)> {
             audio_flamingo3::tiny_checkpoint,
             AUDIO_16K,
         ),
+        ("fish_realtime", fish_realtime::tiny_checkpoint, AUDIO_16K),
         ("glm_asr", glm_asr::tiny_checkpoint, AUDIO_16K),
         ("higgs_audio", higgs_audio::tiny_checkpoint, AUDIO_16K),
         ("ultravox", ultravox::tiny_checkpoint, AUDIO_16K),

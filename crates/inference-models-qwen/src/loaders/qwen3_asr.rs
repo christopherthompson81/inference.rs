@@ -191,17 +191,7 @@ impl DeviceMappedModelLoader for Qwen3AsrLoader {
             }
             + tc.hidden_size;
         let ac = &cfg.thinker_config.audio_config;
-        let (d, c) = (ac.d_model, ac.downsample_hidden_size);
-        let freq = ac.num_mel_bins.div_ceil(2).div_ceil(2).div_ceil(2);
-        let convs = (c * 9 + c) + 2 * (c * c * 9 + c);
-        let layer = 4 * (d * d + d) + 2 * (d * ac.encoder_ffn_dim) + ac.encoder_ffn_dim + d + 4 * d;
-        let audio = convs
-            + c * freq * d
-            + ac.encoder_layers * layer
-            + 2 * d
-            + (d * d + d)
-            + (d * ac.output_dim + ac.output_dim);
-        Ok((text + audio) * dtype.size_in_bytes())
+        Ok((text + ac.weight_elems()) * dtype.size_in_bytes())
     }
     fn layer_sizes_in_bytes(
         &self,
@@ -257,7 +247,7 @@ mod tests {
             Ok(AudioEncoder::new(
                 &cfg.thinker_config.audio_config,
                 vb,
-                cfg.layout,
+                cfg.layout.tower(),
                 &Device::Cpu,
             )?)
         })?;

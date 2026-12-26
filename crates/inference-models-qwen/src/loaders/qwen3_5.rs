@@ -266,6 +266,8 @@ pub(super) fn runtime_config(config: &str, max_model_len: Option<usize>) -> Resu
 
 /// A tower in front of the Qwen3.5 text stack, as loading sizes it.
 pub(super) trait StackTower {
+    const KIND: NonMappedSubModel = NonMappedSubModel::Vision;
+
     fn weight_elems(&self) -> usize;
     /// What a text layer's attention holds at once.
     fn mapped_act_elems(&self, params: &AutoDeviceMapParams) -> Result<usize>;
@@ -274,6 +276,23 @@ pub(super) trait StackTower {
     fn act_dtype(dtype: DType, _device: &inference_tensor::Device) -> DType {
         dtype
     }
+}
+
+/// A text layer's attention over a prompt chunk, media tokens and all.
+pub(super) fn text_mapped_act_elems(
+    text: &TextConfig,
+    params: &AutoDeviceMapParams,
+) -> Result<usize> {
+    let AutoDeviceMapParams::Multimodal {
+        max_seq_len,
+        max_batch_size,
+        ..
+    } = params
+    else {
+        anyhow::bail!("Expected multimodal AutoDeviceMapParams for this model!")
+    };
+    let tokens = *max_seq_len.min(&ATTENTION_CHUNK_SIZE);
+    Ok(max_batch_size * text.num_attention_heads * tokens * tokens)
 }
 
 impl StackTower for Qwen3_5Config {
@@ -480,7 +499,7 @@ macro_rules! qwen3_5_stack {
             }
 
             fn non_mapped_sub_models(&self) -> Option<Vec<NonMappedSubModel>> {
-                Some(vec![NonMappedSubModel::Vision])
+                Some(vec![<$config as StackTower>::KIND])
             }
         }
     };

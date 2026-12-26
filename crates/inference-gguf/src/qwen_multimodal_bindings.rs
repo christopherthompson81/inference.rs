@@ -228,6 +228,7 @@ pub fn normalize_qwen_multimodal_config(
             | MultimodalLoaderType::Qwen3_5Moe
             | MultimodalLoaderType::Qwen4Exp
             | MultimodalLoaderType::MiniCpmV
+            | MultimodalLoaderType::FishRealtime
     ) {
         return Ok(config.to_string());
     }
@@ -746,13 +747,13 @@ fn build_qwen_multimodal_bindings_from_inventory(
     let mut bindings = GgufBindingMap::new();
     bind_text(inventory, family, gdn, &mut bindings)?;
     if family == QwenMultimodalFamily::Qwen3Asr {
-        bind_qwen3_audio(inventory, &mut bindings)?;
+        bind_qwen3_audio(inventory, &mut bindings, QWEN3_ASR_AUDIO)?;
     } else if family == QwenMultimodalFamily::Qwen3OmniMoe {
         if inventory.contains("v.patch_embd.weight") {
             bind_qwen3_vision_at(inventory, "thinker.visual", deepstack_layers, &mut bindings)?;
         }
         if inventory.contains("a.conv2d.1.weight") {
-            bind_qwen3_audio(inventory, &mut bindings)?;
+            bind_qwen3_audio(inventory, &mut bindings, QWEN3_ASR_AUDIO)?;
         }
     } else if family == QwenMultimodalFamily::Qwen25Omni {
         if inventory.contains("v.patch_embd.weight") {
@@ -1400,11 +1401,23 @@ fn bind_text_norm(
     }
 }
 
-// llama.cpp's `qwen3a` tensors onto the original checkpoints' `thinker.audio_tower` names; the sinusoidal
-// positions it stores are computed instead
-fn bind_qwen3_audio(inventory: &TensorInventory, bindings: &mut GgufBindingMap) -> Result<()> {
+/// Qwen3-ASR's audio tower and projector, under `tower` in the checkpoint's names.
+pub(super) fn bind_qwen3_audio_tower(
+    archive: &GgufArchive,
+    bindings: &mut GgufBindingMap,
+    tower: &str,
+) -> Result<()> {
+    bind_qwen3_audio(&TensorInventory::from_archive(archive), bindings, tower)
+}
+
+// llama.cpp's `qwen3a` tensors onto the original checkpoints' names under `audio`; the sinusoidal positions Qwen's own
+// projectors store are computed instead
+fn bind_qwen3_audio(
+    inventory: &TensorInventory,
+    bindings: &mut GgufBindingMap,
+    audio: &str,
+) -> Result<()> {
     const CONVS: usize = 3;
-    let audio = QWEN3_ASR_AUDIO;
     for conv in 1..=CONVS {
         let source = format!("a.conv2d.{conv}");
         bind(
@@ -1418,7 +1431,7 @@ fn bind_qwen3_audio(inventory: &TensorInventory, bindings: &mut GgufBindingMap) 
         let channels = *inventory
             .shape(&bias)?
             .first()
-            .context("Qwen3-ASR conv bias has no dimensions")?;
+            .context("Qwen3 audio conv bias has no dimensions")?;
         bindings.insert(
             format!("{audio}.conv2d{conv}.bias"),
             GgufTensorBinding::tensor(bias).reshape(vec![channels]),
@@ -1441,7 +1454,7 @@ fn bind_qwen3_audio(inventory: &TensorInventory, bindings: &mut GgufBindingMap) 
     }
     let layers = inventory.layer_indices("a.blk.");
     if layers.is_empty() {
-        bail!("Qwen3-ASR mmproj has no `a.blk.*` encoder layers");
+        bail!("Qwen3 audio mmproj has no `a.blk.*` encoder layers");
     }
     for layer in layers {
         let native = format!("{audio}.layers.{layer}");

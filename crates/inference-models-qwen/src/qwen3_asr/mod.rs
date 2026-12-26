@@ -28,6 +28,34 @@ pub struct AudioClip {
     pub valid_frames: usize,
 }
 
+impl AudioClip {
+    /// Frame-major log-mel `frames`, zero-padded to whole chunks as the encoder takes them.
+    pub fn new(frames: &[Vec<f32>], audio: &config::AudioConfig, device: &Device) -> Result<Self> {
+        let width = frames.len().next_multiple_of(2 * audio.n_window);
+        Self::with_width(frames, width, audio, device)
+    }
+
+    /// Frame-major log-mel `frames`, zero-padded to `width` of them.
+    pub fn with_width(
+        frames: &[Vec<f32>],
+        width: usize,
+        audio: &config::AudioConfig,
+        device: &Device,
+    ) -> Result<Self> {
+        let n_mels = audio.num_mel_bins;
+        let mut mel = vec![0.0f32; n_mels * width];
+        for (t, frame) in frames.iter().enumerate() {
+            for (m, &value) in frame.iter().enumerate() {
+                mel[m * width + t] = value;
+            }
+        }
+        Ok(Self {
+            mel: Tensor::from_vec(mel, (n_mels, width), device)?,
+            valid_frames: frames.len(),
+        })
+    }
+}
+
 pub struct Qwen3AsrSpecificArgs {
     /// The clips of the batch whose placeholders this step holds, in prompt order.
     pub audio: Vec<AudioClip>,
@@ -60,7 +88,8 @@ impl Qwen3AsrModel {
             .clone()
             .without_lora_registry()
             .set_device(device.clone());
-        let audio = AudioEncoder::new(&cfg.audio_config, audio_vb.clone(), layout, &device)?;
+        let audio =
+            AudioEncoder::new(&cfg.audio_config, audio_vb.clone(), layout.tower(), &device)?;
         let mut text_config = cfg.text_config.qwen3();
         // the aligner's classifier takes the lm_head's place (the original repo even names it so)
         text_config.tie_word_embeddings |= config.aligner.is_some();
@@ -180,7 +209,7 @@ impl IsqModel for Qwen3AsrModel {
                 .residual_tensors_m(uvb.pp(self.layout.text_model())),
         );
         let mut tensors = uvb.to_safetensors();
-        tensors.extend(self.audio.residual_tensors(self.layout));
+        tensors.extend(self.audio.residual_tensors(self.layout.tower()));
         tensors
     }
 }

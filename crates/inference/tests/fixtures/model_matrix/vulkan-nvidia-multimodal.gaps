@@ -26,6 +26,8 @@ qwen2_audio bf16 widened:convert_bf16
 qwen2_audio f16 widened:convert_f16,widen_f16
 audio_flamingo3 bf16 widened:convert_bf16
 audio_flamingo3 f16 widened:convert_f16,widen_f16
+fish_realtime bf16 widened:convert_bf16
+fish_realtime f16 widened:convert_f16,widen_f16
 glm_asr bf16 widened:convert_bf16
 glm_asr f16 widened:convert_f16,widen_f16
 higgs_audio bf16 widened:convert_bf16
