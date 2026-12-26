@@ -68,6 +68,7 @@ let model = inference::ModelBuilder::new("google/gemma-4-E4B-it")
 | MTP | Qwen3.5 (dense and MoE), Qwen3.8, Qwen3.8-Flash-Next | Built into the checkpoint (`--mtp`), or a GGUF head file | Supported with paged attention |
 | MTP | ERNIE 4.5 MoE | Built into the checkpoint (`--mtp`) | Supported with paged attention |
 | MTP | Ling 3.0, 3.1 and 3.2, text and VL | Built into the checkpoint (`--mtp`) | Supported with paged attention |
+| DSpark | DeepSeek V4 | Built into the checkpoint (`--mtp`), or beside it (`--mtp-checkpoint`) | Supported with paged attention |
 | DFlash | HunyuanOCR | The checkpoint's `dflash/` directory (`--mtp-model`) | Supported with paged attention |
 | DFlash / DFlash 2 / DSpark / DSpine | Qwen3.5, Qwen3.8, Qwen3.8-Flash-Next, Inkling 2 (DFlash 2) | DFlash, DSpark and DSpine draft checkpoints (`--mtp-model`) | Supported with paged attention |
 | EAGLE-3 | Llama, Qwen3 (dense and MoE) and the other models on the shared decoder, Qwen3.5 / Qwen3.6, gpt-oss, Gemma 4 | EAGLE-3 draft checkpoints (`--mtp-model`) | Supported with paged attention on CUDA |
@@ -221,6 +222,20 @@ drafter, 5 layers of 8 KV heads, more than a q3 target cache), and the prefix ca
 target's blocks, so a cache hit needs no replay. These drafters don't use CUDA graphs yet. On the RTX 3090 Qwen3.8's
 DSpark drafter accepts 2.9-3.0 tokens per step on coding and review prompts against DFlash 2's 3.5, at about the
 same step time, so DFlash 2 stays the better choice where one exists.
+
+## DSpark (DeepSeek V4)
+
+`DeepSeek-V4-Flash-DSpark`, `DeepSeek-V4-Pro-DSpark` and later V4 releases hold a DSpark drafter under `mtp.*`, where
+earlier ones hold one MTP layer. `--mtp` loads whichever the checkpoint has:
+
+```bash
+inference serve -m deepseek-ai/DeepSeek-V4-Flash-DSpark --mtp
+```
+
+The drafter is three of the target's own hyper-connected layers over a window of 128 tokens of three tapped layers, and
+drafts 5 tokens a pass. `--mtp-n-predict` lowers that and cannot raise it. For a model without a drafter, such as a
+GGUF, `--mtp-checkpoint` takes a directory with the DSpark checkpoint's `config.json` and `mtp.*` shards, or the
+drafter's own GGUF as llama.cpp converts it (`convert_hf_to_gguf.py --dspark`). The confidence head is not used.
 
 ## DFlash (HunyuanOCR)
 

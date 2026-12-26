@@ -191,6 +191,11 @@ pub struct DeepseekV4Config {
     pub mtp: bool,
     #[serde(default, rename = "_inference_mtp_checkpoint")]
     pub mtp_checkpoint: Option<String>,
+    /// The tokens a DSpark drafter in the checkpoint (`mtp.*`) drafts at once.
+    pub dspark_block_size: Option<usize>,
+    pub dspark_noise_token_id: Option<u32>,
+    pub dspark_target_layer_ids: Option<Vec<usize>>,
+    pub dspark_markov_rank: Option<usize>,
     #[serde(default)]
     pub vision_n_layers: usize,
     /// What the routed experts of an FP8 checkpoint hold: "fp4" (MXFP4) or "fp8".
@@ -219,6 +224,11 @@ impl DeepseekV4Config {
             };
         }
         Ok(cfg)
+    }
+
+    /// The paged K/V layers after the model's own: an MTP layer has one, a DSpark drafter keeps its window itself.
+    pub fn mtp_kv_layers(&self) -> usize {
+        usize::from(self.mtp && self.dspark_block_size.is_none())
     }
 
     pub fn has_vision(&self) -> bool {
@@ -1456,32 +1466,11 @@ impl DeepseekV4Attention {
             main_rotary
         };
 
-        // Per-sequence query positions `[B, S]` in F32.
-        let mut pos_vals = Vec::with_capacity(b * s);
-        for &offset in seqlen_offsets.iter().take(b) {
-            for qi in 0..s {
-                #[allow(clippy::cast_precision_loss)]
-                pos_vals.push((offset + qi) as f32);
-            }
-        }
-        let pos_2d = Tensor::from_vec(pos_vals, (b, s), device)?;
+        let pos_2d = row_positions(&seqlen_offsets[..b], s, device)?;
         let (cos, sin) = rotary.cos_sin(&pos_2d)?;
 
-        let q_residual = self.q_a_norm.forward(&self.q_a_proj.forward(x)?)?;
-        let q = self
-            .q_b_proj
-            .forward(&q_residual)?
-            .reshape((b, s, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let q = unweighted_rms_norm(&q, self.rms_norm_eps)?;
-        let q = rotary.apply_4d(&q, &cos, &sin, false)?;
-
-        let kv = self
-            .kv_norm
-            .forward(&self.kv_proj.forward(x)?)?
-            .reshape((b, s, 1, self.head_dim))?
-            .transpose(1, 2)?;
-        let kv = rotary.apply_4d(&kv, &cos, &sin, false)?;
+        let (q, q_residual) = self.queries(x, rotary, &cos, &sin)?;
+        let kv = self.keys(x, rotary, &cos, &sin)?;
 
         // Update raw sliding-window KV storage (paged or non-paged) and gather per-sequence raw KV.
         let raw_seqs: Vec<(Tensor, usize)> = if let (Some(paged_attn), Some((kc, vc)), Some(meta)) =
@@ -1718,8 +1707,49 @@ impl DeepseekV4Attention {
             Tensor::cat(&refs, 0)?
         };
 
-        // Conjugate de-RoPE (`-sin`) on trailing rope channels, then grouped output projection.
-        let attn_out = rotary.apply_4d(&attn_out, &cos, &sin, true)?;
+        self.output(&attn_out, rotary, &cos, &sin)
+    }
+
+    // `[B, H, S, D]` rotated queries, and the low-rank ones the indexer reads
+    fn queries(
+        &self,
+        x: &Tensor,
+        rotary: &Dsv4Rotary,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let (b, s, _) = x.dims3()?;
+        let q_residual = self.q_a_norm.forward(&self.q_a_proj.forward(x)?)?;
+        let q = self
+            .q_b_proj
+            .forward(&q_residual)?
+            .reshape((b, s, self.num_heads, self.head_dim))?
+            .transpose(1, 2)?;
+        let q = unweighted_rms_norm(&q, self.rms_norm_eps)?;
+        Ok((rotary.apply_4d(&q, cos, sin, false)?, q_residual))
+    }
+
+    // `[B, 1, S, D]` rotated keys, which are the values too
+    fn keys(&self, x: &Tensor, rotary: &Dsv4Rotary, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+        let (b, s, _) = x.dims3()?;
+        let kv = self
+            .kv_norm
+            .forward(&self.kv_proj.forward(x)?)?
+            .reshape((b, s, 1, self.head_dim))?
+            .transpose(1, 2)?;
+        rotary.apply_4d(&kv, cos, sin, false)
+    }
+
+    // Conjugate de-RoPE (`-sin`) on trailing rope channels, then grouped output projection.
+    fn output(
+        &self,
+        attn_out: &Tensor,
+        rotary: &Dsv4Rotary,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor> {
+        let (b, _, s, _) = attn_out.dims4()?;
+        let attn_out = rotary.apply_4d(attn_out, cos, sin, true)?;
         let grouped = attn_out
             .transpose(1, 2)?
             .contiguous()?
@@ -1727,6 +1757,51 @@ impl DeepseekV4Attention {
         let oa = self.o_a_proj.forward(&grouped)?;
         self.o_b_proj.forward(&oa)
     }
+
+    /// `[rows, D]` keys of `x: [1, rows, hidden]` at the positions from `start`, for a drafter to keep.
+    pub(crate) fn context_keys(
+        &self,
+        x: &Tensor,
+        start: usize,
+        rotary: &Dsv4Rotary,
+    ) -> Result<Tensor> {
+        let (cos, sin) = rotary.cos_sin(&row_positions(&[start], x.dim(1)?, x.device())?)?;
+        self.keys(x, rotary, &cos, &sin)?.squeeze(0)?.squeeze(0)
+    }
+
+    /// A block of `x: [B, S, hidden]` at the positions from each of `starts`, whose rows all attend to one another and
+    /// to their sequence's `contexts`.
+    pub(crate) fn forward_block(
+        &self,
+        x: &Tensor,
+        starts: &[usize],
+        contexts: &[&Tensor],
+        rotary: &Dsv4Rotary,
+    ) -> Result<Tensor> {
+        let (cos, sin) = rotary.cos_sin(&row_positions(starts, x.dim(1)?, x.device())?)?;
+        let (q, _) = self.queries(x, rotary, &cos, &sin)?;
+        let kv = self.keys(x, rotary, &cos, &sin)?;
+        let rows = contexts
+            .iter()
+            .enumerate()
+            .map(|(row, context)| {
+                let own = kv.get(row)?.squeeze(0)?;
+                let kv = Tensor::cat(&[*context, &own], 0)?;
+                mqa_sinks_attention(&q.narrow(0, row, 1)?, &kv, &self.sinks, None, self.scaling)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.output(&Tensor::cat(&rows, 0)?, rotary, &cos, &sin)
+    }
+}
+
+// `[starts, rows]` F32 positions, each start's rows after it
+fn row_positions(starts: &[usize], rows: usize, device: &Device) -> Result<Tensor> {
+    #[allow(clippy::cast_precision_loss)]
+    let positions = starts
+        .iter()
+        .flat_map(|&start| (start..start + rows).map(|position| position as f32))
+        .collect::<Vec<_>>();
+    Tensor::from_vec(positions, (starts.len(), rows), device)
 }
 
 // Single-KV-head attention with per-head sinks, avoiding 64x `repeat_kv` copies.
@@ -2314,7 +2389,7 @@ fn rotaries(cfg: &DeepseekV4Config, device: &Device) -> Result<[Dsv4Rotary; 2]> 
     ])
 }
 
-fn into_streams(embeds: &Tensor, streams: usize) -> Result<Tensor> {
+pub(crate) fn into_streams(embeds: &Tensor, streams: usize) -> Result<Tensor> {
     let (b, s, hidden) = embeds.dims3()?;
     embeds
         .unsqueeze(2)?
@@ -2329,6 +2404,18 @@ pub(crate) struct DeepseekV4Layer {
     pub(crate) post_attention_layernorm: RmsNorm,
     pub(crate) self_attn: DeepseekV4Attention,
     pub(crate) mlp: DeepseekV4SparseMoe,
+}
+
+// a layer's weights where they go, and what else it is built from
+struct LayerParts {
+    vb: ShardedVarBuilder,
+    vb_quant: ShardedVarBuilder,
+    layer_idx: usize,
+    device: Device,
+    comm: Arc<inference_quant::Comm>,
+    is_hash: bool,
+    loading_isq: bool,
+    attention: AttentionImplementation,
 }
 
 impl DeepseekV4Layer {
@@ -2346,10 +2433,65 @@ impl DeepseekV4Layer {
             loading_isq,
             attention,
         } = site;
-        let comm = mapper.get_comm_for(layer_idx)?;
-        let vb_l_nm = mapper.set_device(layer_idx, vb_l.clone(), false);
-        let vb_l_q = mapper.set_device(layer_idx, vb_l.clone(), loading_isq);
+        Self::load_parts(
+            cfg,
+            kind,
+            naming,
+            LayerParts {
+                vb: mapper.set_device(layer_idx, vb_l.clone(), false),
+                vb_quant: mapper.set_device(layer_idx, vb_l, loading_isq),
+                layer_idx,
+                device,
+                comm: mapper.get_comm_for(layer_idx)?,
+                is_hash: cfg.is_hash_layer(layer_idx),
+                loading_isq,
+                attention,
+            },
+        )
+    }
 
+    /// A drafter's layer, which attends over the window alone and routes by score.
+    pub(crate) fn load_drafting(
+        cfg: &DeepseekV4Config,
+        naming: Naming,
+        vb: ShardedVarBuilder,
+        layer_idx: usize,
+        site: &crate::deepseek_v4_mtp::DrafterSite<'_>,
+        loading_isq: bool,
+    ) -> Result<Self> {
+        Self::load_parts(
+            cfg,
+            Dsv4LayerKind::Sliding,
+            naming,
+            LayerParts {
+                vb: site.mapper.set_nm_device(vb.clone(), false),
+                vb_quant: site.mapper.set_nm_device(vb, loading_isq),
+                layer_idx,
+                device: site.device.clone(),
+                comm: site.mapper.get_comm_for(cfg.num_hidden_layers)?,
+                is_hash: false,
+                loading_isq,
+                attention: site.attention,
+            },
+        )
+    }
+
+    fn load_parts(
+        cfg: &DeepseekV4Config,
+        kind: Dsv4LayerKind,
+        naming: Naming,
+        parts: LayerParts,
+    ) -> Result<Self> {
+        let LayerParts {
+            vb: vb_l_nm,
+            vb_quant: vb_l_q,
+            layer_idx,
+            device,
+            comm,
+            is_hash,
+            loading_isq,
+            attention,
+        } = parts;
         let (attn_hc, ffn_hc) = if naming.upstream {
             (
                 HyperConnection::load(
@@ -2420,7 +2562,7 @@ impl DeepseekV4Layer {
         )?;
         let mlp = DeepseekV4SparseMoe::load(
             cfg,
-            cfg.is_hash_layer(layer_idx),
+            is_hash,
             vb_l_q.pp(naming.mlp_name()),
             device.clone(),
             &comm,
@@ -2439,7 +2581,7 @@ impl DeepseekV4Layer {
     }
 
     // the residual streams `(batch, tokens, streams, hidden)`
-    fn forward(
+    pub(crate) fn forward(
         &self,
         streams: &Tensor,
         input_ids_flat: &Tensor,
@@ -2542,6 +2684,7 @@ pub struct DeepseekV4 {
     main_rotaries: Vec<Dsv4Rotary>,
     pub(crate) compress_rotaries: Vec<Dsv4Rotary>,
     pub(crate) mtp: Option<crate::deepseek_v4_mtp::DeepseekV4MtpHead>,
+    pub(crate) dspark: Option<crate::deepseek_v4_dspark::DsparkDrafter>,
     pub(crate) mtp_n_predict: AtomicUsize,
     pub(crate) mtp_auto_depth: AtomicBool,
     pub(crate) mtp_primary_depth: AtomicUsize,
@@ -2573,7 +2716,6 @@ impl DeepseekV4 {
         let dtype = vb.dtype();
         let naming = Naming::detect(&vb);
         let vb_root = naming.root(&vb);
-        let vb_for_mtp = cfg.mtp.then(|| vb.clone());
 
         let embed_tokens = embedding_with_legacy_tied_uqff(
             cfg.vocab_size,
@@ -2661,30 +2803,22 @@ impl DeepseekV4 {
             compress_rotaries.push(compress);
         }
 
-        let mtp = if cfg.mtp {
-            let head = match cfg.mtp_checkpoint.as_deref() {
-                Some(dir) => crate::deepseek_v4_mtp::DeepseekV4MtpHead::load_from_checkpoint(
-                    std::path::Path::new(dir),
-                    dtype,
-                    cfg,
-                    mapper.as_ref(),
-                    &real_device,
-                    attention_mechanism,
-                )?,
-                None => crate::deepseek_v4_mtp::DeepseekV4MtpHead::load(
-                    vb_for_mtp.expect("captured for MTP"),
-                    cfg,
-                    mapper.as_ref(),
-                    &real_device,
-                    loading_isq,
-                    attention_mechanism,
-                )?,
+        let (mut mtp, mut dspark) = (None, None);
+        if cfg.mtp {
+            let site = crate::deepseek_v4_mtp::DrafterSite {
+                mapper: mapper.as_ref(),
+                device: &real_device,
+                attention: attention_mechanism,
             };
-            layer_devices.push(real_device.clone());
-            Some(head)
-        } else {
-            None
-        };
+            match crate::deepseek_v4_mtp::load_drafter(vb.clone(), dtype, cfg, &site, loading_isq)?
+            {
+                crate::deepseek_v4_mtp::Drafter::Mtp(head) => {
+                    layer_devices.push(real_device.clone());
+                    mtp = Some(*head);
+                }
+                crate::deepseek_v4_mtp::Drafter::Dspark(drafter) => dspark = Some(*drafter),
+            }
+        }
         let total_kv_layers = cfg.num_hidden_layers + usize::from(mtp.is_some());
 
         // One minimal auxiliary recurrent sentinel keeps HybridCache's slot allocator active
@@ -2764,6 +2898,7 @@ impl DeepseekV4 {
             main_rotaries,
             compress_rotaries,
             mtp,
+            dspark,
             mtp_n_predict: AtomicUsize::new(0),
             mtp_auto_depth: AtomicBool::new(false),
             mtp_primary_depth: AtomicUsize::new(0),
@@ -2841,6 +2976,12 @@ impl DeepseekV4 {
         let input_ids_flat = input_ids.reshape((b * s,))?;
         let mut hidden_streams = into_streams(&embeds, self.hc_mult)?;
 
+        let tapped = self
+            .dspark
+            .as_ref()
+            .filter(|_| self.store_spec_hidden.load(Ordering::Relaxed));
+        let mut taps = Vec::new();
+
         let paged = ctx.paged_metadata();
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -2866,6 +3007,9 @@ impl DeepseekV4 {
                 )
             };
             hidden_streams = layer.forward(&hidden_streams, &input_ids_flat, image_mask, attend)?;
+            if tapped.is_some_and(|dspark| dspark.taps(layer_idx)) {
+                taps.push(hidden_streams.mean(2)?.to_device(&self.device)?);
+            }
         }
 
         if let Some(entries) = rollback_entries {
@@ -2878,7 +3022,10 @@ impl DeepseekV4 {
                 .last_spec_capture
                 .lock()
                 .expect("dsv4 spec capture poisoned") = Some(Dsv4SpecCapture {
-                hidden: hidden_streams.clone(),
+                hidden: match taps.is_empty() {
+                    true => hidden_streams.clone(),
+                    false => Tensor::cat(&taps, D::Minus1)?,
+                },
                 seqlen_offsets,
             });
         }
@@ -2906,6 +3053,9 @@ impl DeepseekV4 {
         }
         if let Some(mtp) = &self.mtp {
             mtp.add_residual_tensors(&uvb, with_projections);
+        }
+        if let Some(dspark) = &self.dspark {
+            dspark.add_residual_tensors(&uvb, with_projections);
         }
         uvb.to_safetensors()
     }

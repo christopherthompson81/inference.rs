@@ -15,6 +15,8 @@ pub mod deepseek_family;
 mod deepseek_family_tests;
 pub mod deepseek_ocr;
 pub mod deepseek_v4;
+pub mod deepseek_v4_dspark;
+mod deepseek_v4_dspark_gguf;
 pub mod deepseek_v4_mtp;
 pub mod deepseek_v4_vl;
 pub mod dots3_note;

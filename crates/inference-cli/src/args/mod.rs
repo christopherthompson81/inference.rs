@@ -1501,7 +1501,8 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub mtp_draft_isq: Option<String>,
 
-    /// A checkpoint directory (safetensors) the built-in MTP head's weights load from in place of the model's own,
+    /// A checkpoint directory (safetensors), or llama.cpp's GGUF of a DeepSeek V4 DSpark drafter, the built-in MTP
+    /// head's weights load from in place of the model's own,
     /// e.g. an updated MTP module beside an older GGUF; implies --mtp.
     #[arg(long, conflicts_with = "mtp_model")]
     #[serde(default)]
@@ -1719,7 +1720,8 @@ pub struct BenchRuntimeOptions {
     #[arg(long)]
     pub mtp_draft_isq: Option<String>,
 
-    /// A checkpoint directory (safetensors) the built-in MTP head's weights load from in place of the model's own;
+    /// A checkpoint directory (safetensors), or llama.cpp's GGUF of a DeepSeek V4 DSpark drafter, the built-in MTP
+    /// head's weights load from in place of the model's own;
     /// implies --mtp.
     #[arg(long, conflicts_with = "mtp_model")]
     pub mtp_checkpoint: Option<PathBuf>,

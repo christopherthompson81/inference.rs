@@ -16,7 +16,7 @@ const ISQ: [&str; 13] = [
     r"layers\.(\d+)\.(mlp|ffn)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$",
     r"layers\.(\d+)\.(mlp|ffn)\.experts\.(gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)\.weight$",
     r"layers\.(\d+)\.(mlp|ffn)\.shared_experts\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$",
-    r"^mtp\.(\d+)\.(eh_proj|e_proj|h_proj)\.weight$",
+    r"^mtp\.(\d+)\.(eh_proj|e_proj|h_proj|main_proj)\.weight$",
     r"^mtp\.(\d+)\.(self_attn|attn)\.(q_a_proj|q_b_proj|kv_proj|o_b_proj|wq_a|wq_b|wkv|wo_b)\.weight$",
     r"^mtp\.(\d+)\.(mlp|ffn)\.experts\.(\d+\.)?(gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)\.weight$",
     r"^mtp\.(\d+)\.(mlp|ffn)\.shared_experts\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$",
@@ -115,7 +115,11 @@ impl DeviceMappedModelLoader for DeepSeekV4Loader {
                 / weight_pack_factor
                 + h * cfg.n_routed_experts;
             let fuse = 2 * h * h / weight_pack_factor + 2 * h;
-            (2 * h + attn + hc + moe + fuse) * dtype.size_in_bytes()
+            let elems = match cfg.dspark_block_size {
+                Some(_) => crate::deepseek_v4_dspark::elems(&cfg, 2 * h + attn + hc + moe),
+                None => 2 * h + attn + hc + moe + fuse,
+            };
+            elems * dtype.size_in_bytes()
         } else {
             0
         };
@@ -180,7 +184,7 @@ impl DeviceMappedModelLoader for DeepSeekV4Loader {
         let cfg = DeepseekV4Config::from_json(config)?;
         Ok(Box::new(ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers + usize::from(cfg.mtp),
+            num_layers: cfg.num_hidden_layers + cfg.mtp_kv_layers(),
             hidden_size: cfg.hidden_size,
             num_kv_heads: cfg.num_key_value_heads,
             num_attn_heads: cfg.num_attention_heads,

@@ -7,8 +7,11 @@ INFERENCE_UPDATE_TRANSFORMERS_GOLDENS=1 is set (requires torch, transformers, an
 """
 
 import json
+import os
+import re
 import sys
 import tempfile
+import types
 
 import torch
 import torch.nn.functional as F
@@ -717,6 +720,79 @@ def run_deepseek_v4(payload: dict) -> dict:
     return _greedy_reference(config, weights, payload)
 
 
+def _deepseek_kernels():
+    """What `model.py` imports from DeepSeek's `kernel.py`, on the CPU and without its rounding of the K/V to FP8, which
+    transformers' V4 leaves out too."""
+    kernel = types.ModuleType("kernel")
+
+    def sparse_attn(q, kv, sink, picked, scale):
+        rows = torch.gather(kv.unsqueeze(1).expand(-1, q.shape[1], -1, -1), 2,
+                            picked.long().unsqueeze(-1).expand(-1, -1, -1, kv.shape[-1]))
+        scores = torch.einsum("bshd,bskd->bshk", q, rows) * scale
+        scores = torch.cat([scores, sink.view(1, 1, -1, 1).expand(*scores.shape[:3], 1)], -1).softmax(-1)
+        return torch.einsum("bshk,bskd->bshd", scores[..., :-1], rows)
+
+    def hc_split_sinkhorn(mixes, scale, base, streams, iterations, eps):
+        def biased(first, count, which):
+            return mixes[..., first:first + count] * scale[which] + base[first:first + count]
+
+        comb = biased(2 * streams, streams * streams, 2).unflatten(-1, (streams, streams)).softmax(-1) + eps
+        comb = comb / (comb.sum(-2, keepdim=True) + eps)
+        for _ in range(iterations - 1):
+            comb = comb / (comb.sum(-1, keepdim=True) + eps)
+            comb = comb / (comb.sum(-2, keepdim=True) + eps)
+        return biased(0, streams, 0).sigmoid() + eps, 2 * biased(streams, streams, 1).sigmoid(), comb
+
+    kernel.sparse_attn, kernel.hc_split_sinkhorn = sparse_attn, hc_split_sinkhorn
+    kernel.act_quant = kernel.fp4_act_quant = lambda *args: None
+    kernel.fp8_gemm = kernel.fp4_gemm = None
+    return kernel
+
+
+def run_deepseek_v4_dspark(payload: dict) -> dict:
+    """The DSpark drafter of DeepSeek V4 by the `inference/model.py` of its repository (MIT), whose directory
+    $DEEPSEEK_V4_INFERENCE names: each sequence's context, then drafts after every row it grows by."""
+    sys.modules["kernel"] = _deepseek_kernels()
+    sys.path.insert(0, os.environ["DEEPSEEK_V4_INFERENCE"])
+    import model as published
+
+    config = json.load(open(f"{payload['ckpt_dir']}/config.json"))
+    raw = load_file(f"{payload['ckpt_dir']}/model.safetensors")
+    stages = 1 + max(int(name.split(".")[1]) for name in raw if name.startswith("mtp."))
+    args = published.ModelArgs(
+        max_batch_size=1, max_seq_len=config["max_position_embeddings"], temperature=0, dtype="bf16", scale_dtype="fp32",
+        vocab_size=config["vocab_size"], dim=config["hidden_size"], moe_inter_dim=config["moe_intermediate_size"],
+        n_layers=config["num_hidden_layers"], n_mtp_layers=stages, n_heads=config["num_attention_heads"],
+        n_hash_layers=config["num_hash_layers"], n_routed_experts=config["n_routed_experts"],
+        n_activated_experts=config["num_experts_per_tok"], route_scale=config["routed_scaling_factor"],
+        swiglu_limit=config["swiglu_limit"], q_lora_rank=config["q_lora_rank"], head_dim=config["head_dim"],
+        rope_head_dim=config["qk_rope_head_dim"], norm_eps=config["rms_norm_eps"], o_groups=config["o_groups"],
+        o_lora_rank=config["o_lora_rank"], window_size=config["sliding_window"],
+        compress_ratios=tuple(config["compress_ratios"]), rope_theta=config["rope_theta"],
+        index_n_heads=config["index_n_heads"], index_head_dim=config["index_head_dim"], hc_mult=config["hc_mult"],
+        hc_sinkhorn_iters=config["hc_sinkhorn_iters"], hc_eps=config["hc_eps"],
+        dspark_block_size=config["dspark_block_size"], dspark_noise_token_id=config["dspark_noise_token_id"],
+        dspark_target_layer_ids=tuple(config["dspark_target_layer_ids"]), dspark_markov_rank=config["dspark_markov_rank"],
+    )
+    model = published.Transformer(args)
+    left = model.load_state_dict(_dequantize_deepseek_v4(raw), strict=False)
+    # the drafter's embedding and head are the model's
+    missing = [name for name in left.missing_keys if not re.fullmatch(r"mtp\.\d+\.(embed|head)\.weight", name)]
+    assert not left.unexpected_keys and not missing, left
+    model = model.float()
+    tapped = load_file(payload["tapped"])
+    sequences = []
+    for name, first in zip(sorted(tapped), payload["first_rows"]):
+        states, drafts = tapped[name], []
+        model.forward_spec(torch.tensor([0]), states[:, :first], 0)
+        for row in range(first, states.shape[1]):
+            anchor = torch.tensor([payload["anchors"][row - first]])
+            tokens, logits, _ = model.forward_spec(anchor, states[:, row:row + 1], row)
+            drafts.append({"tokens": tokens[0, 1:].tolist(), "logits": logits[0].tolist()})
+        sequences.append(drafts)
+    return {"sequences": sequences}
+
+
 def _gemma3_ids(chat: dict, image_token: int, image_tokens: int) -> list:
     """The tiny fixture's template: byte tokens from 1, its special tokens before the image token."""
     names = ["<bos>", "<eos>", "<pad>", "<start_of_turn>", "<end_of_turn>", "<start_of_image>", "<end_of_image>"]
@@ -782,6 +858,7 @@ def run_gemma3(payload: dict) -> dict:
 HANDLERS = {
     "blockwise_fp8": run_blockwise_fp8,
     "deepseek_v4": run_deepseek_v4,
+    "deepseek_v4_dspark": run_deepseek_v4_dspark,
     "glm4v": run_glm4v,
     "glm5_next": run_glm5_next,
     "glm5_next_vl": run_glm5_next_vl,

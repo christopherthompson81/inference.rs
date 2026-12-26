@@ -68,7 +68,7 @@ inference bench [OPTIONS] [COMMAND]
 | `--mtp-greedy-tolerance <NATS>` |  | Greedy verification also accepts an MTP draft whose logit is within this many nats of the target's top one (a near-tie), so output is no longer bit-exact greedy; off (0) by default |
 | `--mtp-draft-sampling <MTP_DRAFT_SAMPLING>` | `auto` | MTP draft sampling policy. Auto uses probabilistic DFlash2 drafting when supported. Possible values: `auto`, `greedy`, `probabilistic`. |
 | `--mtp-draft-isq <MTP_DRAFT_ISQ>` |  | Weight type of the MTP assistant model, or of a built-in MTP head's draft-only lm_head copy, e.g. q5_0 or q8_0; unset, the model's ISQ (q8_0 for a GGUF's assistant model) and the built-in head drafts through the target's lm_head |
-| `--mtp-checkpoint <MTP_CHECKPOINT>` |  | A checkpoint directory (safetensors) the built-in MTP head's weights load from in place of the model's own; implies --mtp |
+| `--mtp-checkpoint <MTP_CHECKPOINT>` |  | A checkpoint directory (safetensors), or llama.cpp's GGUF of a DeepSeek V4 DSpark drafter, the built-in MTP head's weights load from in place of the model's own; implies --mtp |
 | `--mtp-draft-head-probes <CLUSTERS>` |  | The draft head reads only this many of the target head's clusters a draft row (FlashHead) |
 | `--moe-expert-cache <EXPERTS>` |  | Keep MoE experts (GGUF or EXL3, on CUDA) in host memory and cache this many per layer on the GPU; the CPU runs a GGUF layer's other experts, and the GPU reads an EXL3 layer's over the bus |
 | `--control-vector <FILE[:SCALE]>` |  | Steer the model by a control vector file (llama.cpp's GGUF or a safetensors file, `direction.<layer>`): `FILE` or `FILE:SCALE` (scale 1 when none is given), repeatable, the scaled directions summed |
