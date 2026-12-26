@@ -152,6 +152,7 @@ pub(crate) fn built() -> Vec<(&'static str, Build)> {
         ("glm5_next_vl", || {
             Ok(crate::glm5_next_vl_tiny::build_tiny_glm5_next_vl(false)?.0)
         }),
+        ("nemochonk_vl", crate::nemochonk_tiny::vision_checkpoint),
         ("minimax_m3_vl", || {
             Ok(crate::minimax_m3_vl_tiny::build_tiny_minimax_m3_vl(1)?.0)
         }),
@@ -184,7 +185,10 @@ async fn load(dir: &Path) -> anyhow::Result<Model> {
 }
 
 async fn load_reading(dir: &Path, context: usize, reading: Reading) -> anyhow::Result<Model> {
-    let path = dir.join("config.json");
+    let mut path = dir.join("config.json");
+    if !path.exists() {
+        path = dir.join("params.json");
+    }
     let mut config = serde_json::from_slice(&std::fs::read(&path)?)?;
     set_context(&mut config, context);
     std::fs::write(path, config.to_string())?;
