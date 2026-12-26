@@ -12,6 +12,7 @@ use inference_api::{
     engine::{
         HessiansConfig, IsqType, KldScoreConfig, MeasureConfig, ModelDType, ModelSelected,
         NormalLoaderType, PagedCacheSpec, RuntimeSpec, UqffWriteConfig, expand_isq_value,
+        named_device,
     },
     engine_logits::{KldBase, KldBaseJob},
     gguf_requantize, hidream_gguf, initialize_logging,
@@ -195,8 +196,13 @@ impl From<QuantizerChoice> for gguf_requantize::Quantizer {
 pub async fn run_recipe(command: RecipeCommand, global: GlobalOptions) -> Result<()> {
     initialize_logging();
     match command {
-        RecipeCommand::Groups { source, output } => {
-            let recipe = recipe_groups(&source.into())?;
+        RecipeCommand::Groups {
+            source,
+            device,
+            wide,
+            output,
+        } => {
+            let recipe = recipe_groups(&source.into(), device.as_deref(), wide)?;
             write_json(&output, &recipe)
         }
         RecipeCommand::Sweep {
@@ -206,8 +212,9 @@ pub async fn run_recipe(command: RecipeCommand, global: GlobalOptions) -> Result
             output,
         } => {
             let inputs = source.into();
-            let recipe = recipe_or_groups(recipe.as_deref(), &inputs)?;
-            let table = quant_recipe::sweep(&inputs, &scoring.on(&global), &recipe).await?;
+            let scoring = scoring.on(&global);
+            let recipe = recipe_or_groups(recipe.as_deref(), &inputs, &scoring)?;
+            let table = quant_recipe::sweep(&inputs, &scoring, &recipe).await?;
             write_json(&output, &table)
         }
         RecipeCommand::Allocate {
@@ -255,9 +262,10 @@ pub async fn run_recipe(command: RecipeCommand, global: GlobalOptions) -> Result
         RecipeCommand::Refine(options) => {
             let inputs = options.source.into();
             let scoring = options.scoring.on(&global);
+            let recipe = options.recipe.as_deref();
             let start = match &options.resume {
                 Some(state) => RefineStart::Resume(quant_recipe::RefineState::read(state)?),
-                None => RefineStart::Recipe(recipe_or_groups(options.recipe.as_deref(), &inputs)?),
+                None => RefineStart::Recipe(recipe_or_groups(recipe, &inputs, &scoring)?),
             };
             let config = RefineConfig {
                 max_bytes: options.max_bytes,
@@ -281,8 +289,14 @@ pub async fn run_recipe(command: RecipeCommand, global: GlobalOptions) -> Result
     }
 }
 
-fn recipe_groups(inputs: &gguf_requantize::RequantizeInputs) -> Result<Recipe> {
-    let found = quant_recipe::discover(gguf_requantize::Requantizer::open(inputs)?.header());
+fn recipe_groups(
+    inputs: &gguf_requantize::RequantizeInputs,
+    device: Option<&str>,
+    wide: bool,
+) -> Result<Recipe> {
+    let device = named_device(device)?;
+    let source = gguf_requantize::Requantizer::open(inputs)?;
+    let found = quant_recipe::discover(source.header(), &device, wide);
     if !found.left.is_empty() {
         info!(
             "{} matrices of no group stay as the source stores them: {}",
@@ -297,8 +311,12 @@ fn recipe_groups(inputs: &gguf_requantize::RequantizeInputs) -> Result<Recipe> {
 fn recipe_or_groups(
     recipe: Option<&Path>,
     inputs: &gguf_requantize::RequantizeInputs,
+    scoring: &Scoring,
 ) -> Result<Recipe> {
-    recipe.map_or_else(|| recipe_groups(inputs), Recipe::read)
+    recipe.map_or_else(
+        || recipe_groups(inputs, scoring.device.as_deref(), false),
+        Recipe::read,
+    )
 }
 
 fn report_recipe(recipe: &Recipe) {

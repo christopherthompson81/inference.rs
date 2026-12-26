@@ -194,10 +194,14 @@ fn steps(recipe: &Recipe) -> Vec<Move> {
     let groups = recipe.groups.iter().enumerate();
     groups
         .flat_map(|(at, group)| {
-            group.ladder.steps(&group.ty).map(move |ty| Move {
-                name: format!("{}={ty}", group.name),
-                to: vec![(at, ty.to_string())],
-            })
+            group
+                .ladder
+                .steps(&group.ty)
+                .into_iter()
+                .map(move |ty| Move {
+                    name: format!("{}={ty}", group.name),
+                    to: vec![(at, ty.to_string())],
+                })
         })
         .collect()
 }
@@ -225,7 +229,12 @@ fn cheapest_saving(measured: &[Measured]) -> Option<usize> {
         m.delta.max(0.0) / -m.delta_bytes as f64
     };
     let savings = measured.iter().positions(|m| m.delta_bytes < 0);
-    savings.min_by(|a, b| price(a).total_cmp(&price(b)))
+    // of steps that cost nothing, a sideways one saves next to nothing
+    let saved = |at: &usize| measured[*at].delta_bytes;
+    savings.min_by(|a, b| {
+        let larger = saved(a).cmp(&saved(b));
+        price(a).total_cmp(&price(b)).then(larger)
+    })
 }
 
 // the up and down moves of different groups that their own prices say gain most together
@@ -386,6 +395,18 @@ mod tests {
         assert_eq!(types(&done), ["q8_0", "q4_k"]);
         assert_eq!(done.rounds.last().unwrap().bytes, 40);
         Ok(())
+    }
+
+    #[test]
+    fn of_steps_that_cost_nothing_the_one_that_saves_most_is_taken() {
+        let step = |delta_bytes, delta| Measured {
+            name: String::new(),
+            delta_bytes,
+            delta,
+            error: 0.0,
+        };
+        let measured = [step(-1, -0.1), step(-50, -0.01), step(-90, 0.2)];
+        assert_eq!(cheapest_saving(&measured), Some(1));
     }
 
     #[tokio::test]

@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Context;
+use inference_quant::GgufType;
+use itertools::Itertools;
 use regex::Regex;
 
 pub use allocate::{Target, allocate};
@@ -20,7 +22,12 @@ pub use workshop::{MeasuredRecipe, Scoring, measure_recipes, sweep};
 
 use crate::gguf_requantize::writable_type;
 
-/// The types a group may take, the smallest first.
+// types a smaller share apart than this are siblings: IQ3_XXS, IQ3_KT and IQ3_KS, but not IQ4_KS and Q4_K
+const SIBLING_SHARE: f64 = 0.045;
+// a row long enough that a type's scale of the whole row weighs nothing
+const LONG_ROW: usize = 1 << 16;
+
+/// The types a group may take, in any order: their bytes a weight place them on rungs, about the same size together.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, inference_json::FromJson)]
 #[serde(transparent)]
 pub struct Ladder(Vec<String>);
@@ -38,17 +45,34 @@ impl Ladder {
         self.types().any(|held| held == ty)
     }
 
-    /// The types one move away from `ty`.
-    pub fn steps(&self, ty: &str) -> impl Iterator<Item = &str> {
-        let at = self.types().position(|held| held == ty);
-        let step = move |to: Option<usize>| to.and_then(|to| self.0.get(to)).map(String::as_str);
-        [
-            step(at.and_then(|at| at.checked_sub(1))),
-            step(at.map(|at| at + 1)),
-        ]
-        .into_iter()
-        .flatten()
+    // the smallest first, a type this build cannot write on none
+    fn rungs(&self) -> Vec<Vec<&str>> {
+        let sized = self.types().filter_map(|ty| Some((ty, row_bytes(ty)?)));
+        let mut rungs: Vec<(f64, Vec<&str>)> = Vec::new();
+        for (ty, bytes) in sized.sorted_by(|a, b| a.1.total_cmp(&b.1)) {
+            match rungs.last_mut() {
+                Some((least, rung)) if bytes < *least * (1.0 + SIBLING_SHARE) => rung.push(ty),
+                _ => rungs.push((bytes, vec![ty])),
+            }
+        }
+        rungs.into_iter().map(|(_, rung)| rung).collect()
     }
+
+    /// The types one move away from `ty`: those of the rung below, its own and the rung above.
+    pub fn steps(&self, ty: &str) -> Vec<&str> {
+        let rungs = self.rungs();
+        let Some(at) = rungs.iter().position(|rung| rung.contains(&ty)) else {
+            return Vec::new();
+        };
+        let near = &rungs[at.saturating_sub(1)..rungs.len().min(at + 2)];
+        near.concat().into_iter().filter(|to| *to != ty).collect()
+    }
+}
+
+// a long row's size
+fn row_bytes(ty: &str) -> Option<f64> {
+    let bytes = writable_type(ty).ok()?.row_bytes(LONG_ROW)?;
+    Some(bytes as f64)
 }
 
 /// Tensors quantized alike: those whose names match `pattern` and no earlier group's.
@@ -95,7 +119,11 @@ impl Recipe {
                 anyhow::bail!("group `{name}` is at `{}`, not on its ladder", group.ty);
             }
             for ty in group.ladder.types() {
-                writable_type(ty)?;
+                // its scales are tensors of their own, which a model at another type has no place for
+                let alone = group.ladder.0.len() == 1;
+                if writable_type(ty)? == GgufType::F8E4M3 && !alone {
+                    anyhow::bail!("group `{name}` cannot step to or from `{ty}`: give it a rule");
+                }
             }
         }
         self.typed_rules().map(|_| ())
@@ -110,7 +138,7 @@ impl Recipe {
             .collect()
     }
 
-    fn typed_rules(&self) -> anyhow::Result<Vec<(Regex, inference_quant::GgufType)>> {
+    fn typed_rules(&self) -> anyhow::Result<Vec<(Regex, GgufType)>> {
         crate::gguf_requantize::tensor_rules(&self.tensor_types())
     }
 
@@ -194,13 +222,24 @@ mod tests {
     }
 
     #[test]
-    fn a_ladder_steps_to_its_neighbours() {
-        let ladder = Ladder::new(["q4_k", "q6_k", "q8_0"]);
-        let steps = |ty| ladder.steps(ty).collect::<Vec<_>>();
-        assert_eq!(steps("q4_k"), ["q6_k"]);
-        assert_eq!(steps("q6_k"), ["q4_k", "q8_0"]);
-        assert_eq!(steps("q8_0"), ["q6_k"]);
-        assert!(steps("q5_k").is_empty());
+    fn a_ladder_steps_up_down_and_sideways() {
+        let plain = Ladder::new(["q4_k", "q6_k", "q8_0"]);
+        assert_eq!(plain.steps("q4_k"), ["q6_k"]);
+        assert_eq!(plain.steps("q6_k"), ["q4_k", "q8_0"]);
+        assert_eq!(plain.steps("q8_0"), ["q6_k"]);
+        assert!(plain.steps("q5_k").is_empty());
+
+        let siblings = Ladder::new(["q8_0", "q5_k", "iq4_ks", "iq3_ks", "iq5_k", "iq4_xs"]);
+        assert_eq!(siblings.steps("iq3_ks"), ["iq4_xs", "iq4_ks"]);
+        assert_eq!(
+            siblings.steps("iq4_ks"),
+            ["iq3_ks", "iq4_xs", "q5_k", "iq5_k"]
+        );
+        assert_eq!(
+            siblings.steps("iq5_k"),
+            ["iq4_xs", "iq4_ks", "q5_k", "q8_0"]
+        );
+        assert_eq!(siblings.steps("q8_0"), ["q5_k", "iq5_k"]);
     }
 
     #[test]
@@ -215,7 +254,10 @@ mod tests {
         let path = dir.path().join("recipe.json");
         write_json(&path, &recipe)?;
         assert_eq!(Recipe::read(&path)?, recipe);
+        let mut scaled = group("a", "q8_0");
+        scaled.ladder = Ladder::new(["f8_e4m3", "q8_0"]);
         for broken in [
+            vec![scaled],
             vec![group("a", "q5_k")],
             vec![group("a", "q4_k"), group("a", "q6_k")],
             vec![group("a/b", "q4_k")],

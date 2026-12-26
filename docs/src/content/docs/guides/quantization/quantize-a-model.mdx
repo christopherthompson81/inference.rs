@@ -332,6 +332,26 @@ inference quantize recipe refine -m model-BF16.gguf --kld-base base.kld --recipe
 inference quantize gguf -m model-BF16.gguf -o model.gguf --recipe refined.json
 ```
 
+A group's `ladder` lists the types it may take, in any order. `refine` orders them by their bytes per
+weight and treats those within 4.5% of each other as siblings, so from each type it tries the next
+size down, the next size up, and the others of about the same size.
+
+`groups` writes ladders of six types from 3.2 to 8.5 bits per weight: `iq3_ks`, `iq4_kss`, `iq4_ks`,
+`iq5_ks`, `q6_k` and `q8_0`. They come from a sweep of 28 types over a 0.8B model, as the best for
+their size, but for `iq4_kss`: `iq4_kt` diverges less, and is slow to write. `--wide` writes
+fifteen, with a 2-bit type and siblings (`iq4_kt`, `iq4_k`, `q4_k`, `q5_k`, ...), for about three
+times the moves to sweep: use it for a recipe you will keep. On that model the recipes it led to
+diverged 13 to 18% less than the default's at the same size. Two things narrow a ladder:
+
+- Rows: a group whose rows no 256-value block divides gets the 32-value types `iq4_nl`, `q5_0`, `q5_1`
+  and `q8_0`.
+- The device: only types it multiplies by without dequantizing them first. That is the best device
+  available unless `--device` names the one the model is for; with `--device cpu`, `q5_k` takes the
+  place of `iq5_ks`.
+
+llama.cpp does not read ik_llama.cpp's types (`iq*_k`, `iq*_ks`, `iq4_kss`, `iq2_kl`, `iq*_kt`). For a
+file it should load, write the ladders yourself from `iq4_xs`, `q4_k`, `q5_k`, `q6_k` and `q8_0`.
+
 The prices of a sweep do not simply add up, so an allocation's predicted divergence is only a start
 for `refine`, and `measure` scores finished recipes side by side. `refine` takes a step only when its
 gain is more than twice its standard error over the text's chunks, so more chunks find smaller

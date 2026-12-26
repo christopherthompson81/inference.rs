@@ -183,10 +183,20 @@ pub struct KldOptions {
 #[derive(Subcommand, Clone)]
 pub enum RecipeCommand {
     /// Write the groups a model's tensors fall into as a recipe to edit: `{groups: [{name, pattern, ladder, type}],
-    /// rules: ["<regex>=<type>"]}`, a ladder the types a group may take, the smallest first
+    /// rules: ["<regex>=<type>"]}`, a ladder the types a group may take, which steps go between by their size
     Groups {
         #[command(flatten)]
         source: RecipeSourceOptions,
+
+        /// The device the model is for (`cuda:N`, `vulkan:N`, `cpu`, ...), whose kernels limit the ladders' types
+        /// [default: the best available]
+        #[arg(long)]
+        device: Option<String>,
+
+        /// Give the ladders every type worth pricing: lower ones and siblings of about the same size, for several times
+        /// a sweep's time and disk
+        #[arg(long)]
+        wide: bool,
 
         /// The recipe to write (JSON)
         #[arg(short = 'o', long)]
