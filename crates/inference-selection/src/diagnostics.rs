@@ -177,7 +177,7 @@ fn build_info() -> BuildInfo {
     }
 }
 
-fn collect_devices(sys: &System) -> Vec<DeviceInfo> {
+fn collect_devices(sys: &System, memory: &MemoryInfo) -> Vec<DeviceInfo> {
     let mut devices = Vec::new();
 
     // CPU device
@@ -186,8 +186,8 @@ fn collect_devices(sys: &System) -> Vec<DeviceInfo> {
         kind: "cpu".to_string(),
         ordinal: None,
         name: cpu_brand,
-        total_memory_bytes: Some(sys.total_memory()),
-        available_memory_bytes: Some(sys.available_memory()),
+        total_memory_bytes: Some(memory.total_bytes),
+        available_memory_bytes: Some(memory.available_bytes),
         compute_capability: None,
         flash_attn_compatible: None,
         flash_attn_v3_compatible: None,
@@ -302,9 +302,10 @@ pub fn collect_system_info() -> SystemInfo {
         fma,
     };
 
+    let host = inference_quant::host_memory();
     let memory = MemoryInfo {
-        total_bytes: sys.total_memory(),
-        available_bytes: sys.available_memory(),
+        total_bytes: host.total,
+        available_bytes: host.available,
     };
 
     let hf_cache = Cache::from_env();
@@ -314,8 +315,8 @@ pub fn collect_system_info() -> SystemInfo {
         os: System::name(),
         kernel: System::kernel_version(),
         cpu,
+        devices: collect_devices(&sys, &memory),
         memory,
-        devices: collect_devices(&sys),
         build: build_info(),
         hf_cache_path: Some(hf_cache_path),
     }

@@ -55,6 +55,7 @@ mod clustered_head;
 pub mod exl3;
 mod gguf;
 mod gptq;
+mod host_memory;
 mod hqq;
 mod imatrix;
 mod isq_executor;
@@ -332,6 +333,7 @@ pub use gguf::{
     GgufBindingMap, GgufBindingResolver, GgufTensorBackend, GgufTensorBinding, GgufWeightSource,
 };
 pub use gptq::GptqLayer;
+pub use host_memory::{HostMemory, host_memory};
 pub use hqq::{HqqAxis, HqqBits, HqqConfig, HqqLayer};
 pub use imatrix::{CollectedImatrixData, ImatrixLayerStats};
 pub use isq_executor::{
