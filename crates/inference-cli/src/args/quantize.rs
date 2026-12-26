@@ -564,12 +564,14 @@ pub struct GgufQuantizeOptions {
     #[arg(long)]
     pub only: Option<String>,
 
-    /// Quantize on the CPU even where a GPU quantizer writes the type (both write the same bytes)
+    /// Quantize on the CPU even where a GPU quantizer writes the type (both write the same bytes, but for the rounding
+    /// of GPTQ's feedback under `--hessians`)
     #[arg(long)]
     pub cpu: bool,
 
     /// Input Hessians: a directory from `quantize hessians`, or a safetensors file of `[cols, cols]` f32 (`X^T X / n`) by
-    /// GGUF tensor name. Tensors with one, of the types GPTQ covers, are quantized with its error feedback on the GPU
+    /// GGUF tensor name. Tensors with one, of the types GPTQ covers, are quantized with its error feedback, on a CUDA
+    /// GPU where there is one (far slower on the CPU)
     #[arg(long)]
     pub hessians: Option<PathBuf>,
 

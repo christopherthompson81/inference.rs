@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use inference_gguf::hf_convert::HfGgufSource;
+use inference_quant::requantize::RequantizeSource;
 
 // llama.cpp's stand-in for an expert that saw no tokens
 const UNSEEN_EXPERT_IMPORTANCE: f32 = 1.0;
@@ -22,6 +24,8 @@ const TOKEN_EMBD_TENSOR: &str = "token_embd.weight";
 const SSM_GROUP_COUNT: &str = "ssm.group_count";
 const SSM_TIME_STEP_RANK: &str = "ssm.time_step_rank";
 const SSM_OUT_SUFFIX: &str = ".ssm_out.weight";
+const TEXT_ROOT: &str = "model.";
+const MULTIMODAL_TEXT_ROOT: &str = "model.language_model.";
 const UP_PROJ_SUFFIX: &str = ".up_proj.weight";
 const GATE_PROJ_SUFFIX: &str = ".gate_proj.weight";
 
@@ -217,8 +221,17 @@ fn v_head_order(num_k_heads: usize, num_v_heads: usize, n: usize) -> Vec<usize> 
 /// tensor its weight does, `<stack>.<e>.<proj>` to expert `e` of the stack, `lm_head` to the output (or, tied, the
 /// token embedding). A GDN output projection's Hessian follows the converter's V-head order.
 pub fn hessians_for_gguf(dir: &Path, gguf: &Path) -> Result<HessianDir> {
-    let archive = inference_quant::GgufArchive::open([gguf])?;
-    let names = crate::pipeline::gguf_tensor_names(&archive)?;
+    hessians_for_archive(dir, &inference_quant::GgufArchive::open([gguf])?)
+}
+
+/// [`hessians_for_gguf`] for the GGUF a checkpoint converts to, before any is written.
+pub fn hessians_for_checkpoint(dir: &Path, source: &HfGgufSource) -> Result<HessianDir> {
+    let archive = inference_quant::GgufArchive::from_header(source.header());
+    hessians_for_archive(dir, &archive)
+}
+
+fn hessians_for_archive(dir: &Path, archive: &inference_quant::GgufArchive) -> Result<HessianDir> {
+    let names = crate::pipeline::gguf_tensor_names(archive)?;
     let tensors = archive.tensors();
     let mut out = HessianDir {
         dense: HashMap::new(),
@@ -250,6 +263,13 @@ pub fn hessians_for_gguf(dir: &Path, gguf: &Path) -> Result<HessianDir> {
         let cols = *info.shape().last().unwrap_or(&0);
         out.ssm_out_order = Some(v_head_order(k, v, cols));
     }
+    // a text-only checkpoint's layers sit at the root its multimodal sibling's (which the names follow) has them under
+    let bound = |native: &str| {
+        names.get(native).or_else(|| {
+            let layer = native.strip_prefix(TEXT_ROOT)?;
+            names.get(&format!("{MULTIMODAL_TEXT_ROOT}{layer}"))
+        })
+    };
     let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -276,7 +296,7 @@ pub fn hessians_for_gguf(dir: &Path, gguf: &Path) -> Result<HessianDir> {
             }
             continue;
         }
-        if let Some(gguf_name) = names.get(&format!("{key}.weight")) {
+        if let Some(gguf_name) = bound(&format!("{key}.weight")) {
             out.dense.insert(gguf_name.clone(), path);
             continue;
         }
@@ -285,7 +305,7 @@ pub fn hessians_for_gguf(dir: &Path, gguf: &Path) -> Result<HessianDir> {
             let (stack, e) = rest.rsplit_once('.')?;
             Some((format!("{stack}.{proj}.weight"), e.parse::<usize>().ok()?))
         });
-        match expert.and_then(|(native, e)| Some((names.get(&native)?.clone(), e))) {
+        match expert.and_then(|(native, e)| Some((bound(&native)?.clone(), e))) {
             Some((gguf_name, e)) => {
                 out.experts.entry(gguf_name).or_default().insert(e, path);
             }
