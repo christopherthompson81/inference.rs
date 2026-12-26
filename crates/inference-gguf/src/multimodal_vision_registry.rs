@@ -14,6 +14,7 @@ use super::{
     },
     dots_ocr_bindings::{self, build_dots_ocr_bindings, synthesize_dots_ocr_config},
     dots3_note_bindings::{self, build_dots3_note_mm_bindings, synthesize_dots3_note_mm_config},
+    fish_realtime_bindings::{self, build_fish_realtime_bindings, synthesize_fish_realtime_config},
     glm_asr_bindings::{self, build_glm_asr_bindings, synthesize_glm_asr_config},
     glm4v_vision_bindings::{
         self, build_glm4v_bindings, build_glm4v_moe_bindings, build_glm5_next_vl_bindings,
@@ -93,6 +94,7 @@ pub enum NativeMultimodalGgufFamily {
     GlmAsr,
     Granite4Vision,
     GraniteSpeech,
+    FishRealtime,
     HiggsAudio,
     Idefics3,
     Inkling2,
@@ -147,6 +149,15 @@ pub struct NativeMultimodalGguf {
     pub config: Option<String>,
 }
 
+/// Whether the merged GGUFs' text model and projector are one of these families' pairs.
+pub fn is_native_multimodal_gguf(archive: &GgufArchive) -> Result<bool> {
+    let architecture = metadata_string(archive, "general.architecture")?;
+    let projector = projector_type(archive)?;
+    Ok(FAMILY_NAMES
+        .iter()
+        .any(|&(name, text, _)| Some(name) == projector && Some(text) == architecture))
+}
+
 pub fn resolve_native_multimodal_gguf(
     archive: &GgufArchive,
 ) -> Result<Option<NativeMultimodalGguf>> {
@@ -177,6 +188,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::Glm5NextVl
                 | NativeMultimodalGgufFamily::Glm5v
                 | NativeMultimodalGgufFamily::GlmAsr
+                | NativeMultimodalGgufFamily::FishRealtime
                 | NativeMultimodalGgufFamily::HiggsAudio
                 | NativeMultimodalGgufFamily::Inkling2
                 | NativeMultimodalGgufFamily::KimiK25
@@ -232,6 +244,7 @@ impl NativeMultimodalGgufFamily {
             Self::GlmAsr => MultimodalLoaderType::GlmAsr,
             Self::Granite4Vision => MultimodalLoaderType::Granite4Vision,
             Self::GraniteSpeech => MultimodalLoaderType::GraniteSpeech,
+            Self::FishRealtime => MultimodalLoaderType::FishRealtime,
             Self::HiggsAudio => MultimodalLoaderType::HiggsAudio,
             Self::Idefics3 => MultimodalLoaderType::Idefics3,
             Self::Inkling2 => MultimodalLoaderType::Inkling2Vl,
@@ -285,6 +298,7 @@ impl NativeMultimodalGgufFamily {
             Self::Glm5NextVl => synthesize_glm5_next_vl_config(archive).map(Some),
             Self::Glm5v => synthesize_glm5v_config(archive).map(Some),
             Self::GlmAsr => synthesize_glm_asr_config(archive).map(Some),
+            Self::FishRealtime => synthesize_fish_realtime_config(archive).map(Some),
             Self::HiggsAudio => synthesize_higgs_audio_config(archive).map(Some),
             Self::Inkling2 => {
                 super::inkling2_vision_bindings::synthesize_inkling2_vision_config(archive)
@@ -340,6 +354,7 @@ impl NativeMultimodalGgufFamily {
             // llama.cpp permutes glm4 Q/K to half-split (NeoX) for M-RoPE; glm4moe is already half-split.
             | Self::Glm4v
             | Self::Glm4vMoe
+            | Self::FishRealtime
             | Self::HiggsAudio
             | Self::Lfm2Audio
             | Self::Lfm2Vl
@@ -415,6 +430,7 @@ impl NativeMultimodalGgufFamily {
             Self::GlmAsr => build_glm_asr_bindings(archive),
             Self::Granite4Vision => build_granite4_vision_bindings(archive),
             Self::GraniteSpeech => build_granite_speech_bindings(archive),
+            Self::FishRealtime => build_fish_realtime_bindings(archive),
             Self::HiggsAudio => build_higgs_audio_bindings(archive),
             Self::Idefics3 => build_idefics3_bindings(archive),
             Self::Inkling2 => {
@@ -461,7 +477,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 65] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 66] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,
@@ -523,6 +539,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 65] = [
         granite_multimodal_bindings::SPEECH_PROJECTOR,
         granite_multimodal_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::GraniteSpeech,
+    ),
+    (
+        fish_realtime_bindings::PROJECTOR,
+        fish_realtime_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::FishRealtime,
     ),
     (
         higgs_audio_bindings::PROJECTOR,
@@ -895,6 +916,12 @@ mod tests {
                 "glma",
                 NativeMultimodalGgufFamily::GlmAsr,
                 RopePairing::Adjacent,
+            ),
+            (
+                "qwen35moe",
+                "fish_rt_a",
+                NativeMultimodalGgufFamily::FishRealtime,
+                RopePairing::HalfSplit,
             ),
             (
                 "qwen3",

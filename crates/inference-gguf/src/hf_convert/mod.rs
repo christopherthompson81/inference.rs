@@ -40,6 +40,8 @@ use serde_json::Value as Json;
 
 use fp8::scale_fp8;
 
+use crate::fish_realtime_bindings;
+
 const GGML_F32: u32 = 0;
 const GGML_F16: u32 = 1;
 const GGML_I32: u32 = 26;
@@ -721,9 +723,9 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "Qwen3_5ForConditionalGeneration" | "Qwen3_5ForCausalLM" | "Qwen3_5TextModel" => {
             Some(Architecture::Qwen(qwen::QwenFamily::Qwen35))
         }
-        "Qwen3_5MoeForConditionalGeneration" | "Qwen3_5MoeForCausalLM" => {
-            Some(Architecture::Qwen(qwen::QwenFamily::Qwen35Moe))
-        }
+        "Qwen3_5MoeForConditionalGeneration"
+        | "Qwen3_5MoeForCausalLM"
+        | fish_realtime_bindings::CLASS => Some(Architecture::Qwen(qwen::QwenFamily::Qwen35Moe)),
         "Qwen4ExpForConditionalGeneration"
         | "Qwen4ExpForCausalLM"
         | "Qwen4MoeForConditionalGeneration"
@@ -921,6 +923,12 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         {
             return Ok(Some(Architecture::Bert(bert::BertFamily::JinaBertV3)));
         }
+        anyhow::ensure!(
+            !top_classes.contains(&fish_realtime_bindings::CLASS)
+                || config.get("audio_decoder_config").is_none_or(Json::is_null),
+            "of the `{}` checkpoints only Fish Realtime's, without an `audio_decoder_config`, converts to GGUF",
+            fish_realtime_bindings::CLASS
+        );
         // Mistral Small 4 keeps Small 3's class around a decoder of its own
         let decoder = text::sub_text_config(&config).and_then(|text| text.get("model_type"));
         if matches!(arch, Architecture::Text(text::TextFamily::Mistral3))

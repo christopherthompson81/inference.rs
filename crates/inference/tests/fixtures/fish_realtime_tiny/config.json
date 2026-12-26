@@ -58,6 +58,11 @@
   "tie_word_embeddings": false,
   "rope_parameters": {
    "partial_rotary_factor": 0.5,
+   "mrope_section": [
+    2,
+    1,
+    1
+   ],
    "rope_theta": 10000.0,
    "rope_type": "default"
   }

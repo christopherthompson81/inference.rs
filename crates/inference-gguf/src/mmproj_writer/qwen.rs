@@ -1,5 +1,5 @@
-//! Qwen2-VL, Qwen2.5-VL, Qwen2.5-Omni, Qwen3-VL / Qwen3.5 / Qwen4Exp, Qwen3-Omni, Qwen3-ASR, and EXAONE 4.5 mmproj
-//! specs.
+//! Qwen2-VL, Qwen2.5-VL, Qwen2.5-Omni, Qwen3-VL / Qwen3.5 / Qwen4Exp, Qwen3-Omni, Qwen3-ASR, Fish Realtime, and
+//! EXAONE 4.5 mmproj specs.
 
 use anyhow::{Context, Result, bail};
 use inference_tensor::quantized::gguf_file::Value;
@@ -11,6 +11,7 @@ use super::{
     opt_f64, opt_usize, preproc_f32_array, push_audio_header, push_linear, push_linears,
     push_vision_header, req_usize, require_all_written, text_hidden_size,
 };
+use crate::fish_realtime_bindings;
 
 const QWEN2_FAMILY: &str = "Qwen2-VL";
 const QWEN3_FAMILY: &str = "Qwen3-VL";
@@ -712,7 +713,6 @@ fn push_qwen3_audio_tensors(
     tensors: &mut Vec<MmprojTensor>,
     root: &str,
     layers: usize,
-    hidden: usize,
 ) -> Result<()> {
     for idx in [1, 2, 3] {
         tensors.push(MmprojTensor::new(
@@ -783,6 +783,10 @@ fn push_qwen3_audio_tensors(
             );
         }
     }
+    Ok(())
+}
+
+fn push_qwen3_audio_positions(tensors: &mut Vec<MmprojTensor>, hidden: usize) {
     tensors.push(MmprojTensor::new(
         "a.position_embd.weight",
         Source::SinusoidPositions {
@@ -792,7 +796,6 @@ fn push_qwen3_audio_tensors(
         },
         Role::Float,
     ));
-    Ok(())
 }
 
 pub fn qwen2_5_omni_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
@@ -903,7 +906,37 @@ pub fn qwen3_asr_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
     } else {
         "audio_tower"
     };
-    push_qwen3_audio_tensors(checkpoint, &mut spec.tensors, a_root, a_layers, a_hidden)?;
+    push_qwen3_audio_tensors(checkpoint, &mut spec.tensors, a_root, a_layers)?;
+    push_qwen3_audio_positions(&mut spec.tensors, a_hidden);
+    Ok(spec)
+}
+
+pub fn fish_realtime_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
+    const FAMILY: &str = "Fish Realtime";
+    let config = &checkpoint.config;
+    let audio = config
+        .get("audio_encoder_config")
+        .context("Fish Realtime config has no `audio_encoder_config`")?;
+    let text_hidden = thinker_text_hidden(config, FAMILY)?;
+    let mut spec = MmprojSpec::default();
+    let (layers, _) = push_qwen25_audio_header(&mut spec, audio, text_hidden, FAMILY)?;
+    push_qwen25_audio_params(&mut spec, audio, FAMILY)?;
+    let before = audio
+        .get("attention_window_size")
+        .and_then(|window| window.get(0))
+        .and_then(Json::as_u64)
+        .context("Fish Realtime config has no `attention_window_size`")?;
+    spec.metadata.extend([
+        (
+            "clip.audio.projector_type".into(),
+            Value::String(fish_realtime_bindings::PROJECTOR.into()),
+        ),
+        (
+            fish_realtime_bindings::WINDOW_KEY.into(),
+            Value::U32(u32::try_from(before)? + 1),
+        ),
+    ]);
+    push_qwen3_audio_tensors(checkpoint, &mut spec.tensors, "audio_encoder", layers)?;
     Ok(spec)
 }
 
@@ -1010,6 +1043,7 @@ pub fn qwen3_omni_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
     } else {
         "audio_tower"
     };
-    push_qwen3_audio_tensors(checkpoint, &mut spec.tensors, a_root, a_layers, a_hidden)?;
+    push_qwen3_audio_tensors(checkpoint, &mut spec.tensors, a_root, a_layers)?;
+    push_qwen3_audio_positions(&mut spec.tensors, a_hidden);
     Ok(spec)
 }

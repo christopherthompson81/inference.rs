@@ -35,14 +35,6 @@ const MERGER: &str = "model.merger.mlp.0";
 const POSITION_TABLE: &str = "v.position_embd.weight";
 const FIRST_MERGER_NORM: &str = "v.vit_merger.ln1.weight";
 
-/// Whether the merged GGUFs hold one of this family's projectors.
-pub fn is_minicpm_v(archive: &GgufArchive) -> Result<bool> {
-    Ok(matches!(
-        projector_type(archive)?,
-        Some(PROJECTOR_4_6 | PROJECTOR_4_7 | PROJECTOR_OCR)
-    ))
-}
-
 pub fn build_minicpm_v_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     let mut bindings = build_qwen35_text_bindings(archive)?;
     let inventory = TensorInventory::from_archive(archive);

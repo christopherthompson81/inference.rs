@@ -71,7 +71,7 @@ def tiny_config():
             "linear_num_value_heads": 4, "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 64,
             "shared_expert_intermediate_size": 32, "intermediate_size": 32, "hidden_act": "silu",
             "max_position_embeddings": 2048, "rms_norm_eps": 1e-6, "tie_word_embeddings": False,
-            "rope_parameters": {"partial_rotary_factor": 0.5, "rope_theta": 10000.0, "rope_type": "default"},
+            "rope_parameters": {"partial_rotary_factor": 0.5, "mrope_section": [2, 1, 1], "rope_theta": 10000.0, "rope_type": "default"},
         },
     }  # fmt: skip
 
@@ -146,6 +146,7 @@ def tiny(code, out):
 
     out.mkdir(parents=True, exist_ok=True)
     config = tiny_config()
+    torch.manual_seed(7)
     generator = torch.Generator().manual_seed(7)
     audio = tower(config)
     settings = {k: v for k, v in config["text_config"].items() if k not in ("model_type", "intermediate_size")}
