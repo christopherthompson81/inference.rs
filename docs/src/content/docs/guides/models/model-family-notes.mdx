@@ -398,6 +398,18 @@ Voxtral Realtime (`VoxtralRealtimeForConditionalGeneration`) is a different, str
 
 GLM-ASR (`GlmAsrForConditionalGeneration`, e.g. `zai-org/GLM-ASR-Nano-2512`) transcribes Chinese and English through `/v1/audio/transcriptions` (with the reference processor's prompt; a `language` is ignored, since the model takes none) and answers questions about audio in chat. Each clip, resampled to 16 kHz mono, is cut into 30 s windows, up to 655 s; every whole window takes 375 tokens. It also loads from llama.cpp's GGUFs (a `llama` text GGUF with its `glma` projector) with nothing else; the loader's template replaces the original one those GGUFs embed.
 
+## Fish Audio Realtime 1 mini
+
+Fish Audio Realtime 1 mini (`FishOmniModel`, `fishaudio/realtime1-mini-thinker`) hears speech and answers in text through chat: a causal audio tower in front of a Qwen3.5-MoE text model (35B, 3B active). Each clip, resampled to 16 kHz mono, takes 15 tokens a second, 13 of sound between two markers, with no length limit of its own; a turn's clips come before its text. It thinks before it answers unless `enable_thinking` is false. The release samples at temperature 1.0, top-p 0.9 and top-k 30. The class name is shared with Fish's text-to-speech models, which are refused.
+
+It also loads from llama.cpp's GGUFs (a `qwen35moe` text GGUF with its `fish_rt_a` projector, e.g. `ggml-org/Realtime1-Mini-Thinker-GGUF`) with nothing else. The published Q4_K_M is 20.6 GB, so on a small card part of its experts stay in host memory; see [MoE expert offload](/guides/perf/moe-expert-offload/). With `--moe-expert-cache 48 --pa-context-len 4096` it takes about 8 GiB of an RTX 3090 (10 with `--vulkan`) and answers a 64 s clip in about 6 s.
+
+The tower hears a second at a time and keeps the keys and values of the 255 tokens before each one, so audio encoded as it arrives gives the features of the whole clip. No endpoint uses this yet: a request carries its whole clip, and `/v1/realtime` serves transcription sessions only.
+
+:::caution[Licence]
+The weights are under the Fish Audio Community License 1.1, not an open-source licence. Research and non-commercial use are free. Commercial use is allowed only while your yearly revenue, affiliates included, is below USD 500,000. Offering the model to third parties as a hosted service (an API, a WebSocket, an SDK or a website) needs a separate agreement with Fish Audio whatever your revenue. Passing on the weights, or a GGUF or UQFF made from them, requires the licence text, its notice file, a statement of your changes and a prominent "Built with Fish Audio". Read the licence in the model's repository before you use it.
+:::
+
 ## Higgs Audio v3 STT
 
 Higgs Audio v3 STT (`HiggsAudio3Model`, `bosonai/higgs-audio-v3-stt`, 2.7B, Apache 2.0) transcribes through `/v1/audio/transcriptions` with the release's prompt, and takes audio in chat. The release is trained and measured on English, so a `language` other than English is refused; with none given, it writes other languages as it hears them. Numbers come out as the model writes them, and most of the text in lowercase.

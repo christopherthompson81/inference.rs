@@ -218,26 +218,41 @@ def ask(url, out, wavs, question, max_tokens):
         ]
         body = {
             "model": "default", "messages": [{"role": "user", "content": content}], "temperature": 0, "top_k": 1,
-            "max_tokens": max_tokens, "chat_template_kwargs": {"enable_thinking": False}, "enable_thinking": False,
+            "max_tokens": max_tokens, "logprobs": True, "chat_template_kwargs": {"enable_thinking": False}, "enable_thinking": False,
         }  # fmt: skip
         start = time.monotonic()
         answer = requests.post(f"{url}/v1/chat/completions", json=body, timeout=280)
         answer.raise_for_status()
         answer = answer.json()
-        text = answer["choices"][0]["message"]["content"]
-        answers[Path(wav).name] = {"text": text, "prompt_tokens": answer["usage"]["prompt_tokens"]}
-        print(f"{Path(wav).name} {time.monotonic() - start:.1f} s | {answers[Path(wav).name]}", flush=True)
+        choice = answer["choices"][0]
+        text, tokens = choice["message"]["content"], answer["usage"]["prompt_tokens"]
+        steps = [[step["token"], round(step["logprob"], 5)] for step in choice["logprobs"]["content"]]
+        answers[Path(wav).name] = {"text": text, "prompt_tokens": tokens, "steps": steps}
+        print(f"{Path(wav).name} {time.monotonic() - start:.1f} s | {tokens} prompt tokens | {text}", flush=True)
     out.write_text(json.dumps(answers, ensure_ascii=False, indent=1))
+
+
+def words(text):
+    return "".join(c.lower() if c.isalnum() else " " for c in text.replace("'", "")).split()
 
 
 def compare(ours, theirs):
     import difflib
+    from itertools import takewhile
 
     ours, theirs = json.loads(ours.read_text()), json.loads(theirs.read_text())
     for name in ours:
         a, b = ours[name], theirs[name]
-        words = difflib.SequenceMatcher(None, a["text"].split(), b["text"].split(), autojunk=False)
-        print(f"{name}: prompt {a['prompt_tokens']} and {b['prompt_tokens']} tokens, words alike {words.ratio():.4f}")
+        alike = difflib.SequenceMatcher(None, words(a["text"]), words(b["text"]), autojunk=False).ratio()
+        same = list(takewhile(lambda pair: pair[0][0] == pair[1][0], zip(a["steps"], b["steps"])))
+        apart = [abs(x[1] - y[1]) for x, y in same]
+        print(
+            f"{name}: prompt {a['prompt_tokens']} and {b['prompt_tokens']} tokens, words alike {alike:.4f}, the first "
+            f"{len(same)} of {len(a['steps'])} tokens the same, log-probabilities apart by "
+            f"{sum(apart) / max(len(apart), 1):.4f} on average"
+        )
+        if len(same) < min(len(a["steps"]), len(b["steps"])):
+            print(f"  then {a['steps'][len(same)]} and {b['steps'][len(same)]}")
         if a["text"] != b["text"]:
             print(f"  {a['text']}\n  {b['text']}")
 

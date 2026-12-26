@@ -159,3 +159,48 @@ encodes one from what the ones before it left. What it takes to reach it from ou
    Much smaller, and it saves the encoder's time but not the prefill's.
 
 **Implies.** Stopped here for step 3; option 1, with 2 on top of it, is what the model is made for.
+
+## Run 7 - 2026-12-26 11:10
+
+**Command.** The published pair (`Realtime1-Mini-Thinker-Q4_K_M.gguf`, 20.6 GB, with the Q8_0 projector) in
+`inference serve --pa-context-len 4096 --moe-expert-cache 48` on an RTX 3090 and on the CPU, and in llama.cpp's
+`llama-server` on the CPU (525dba565, 8 threads), each asked for a transcript of four public English clips without
+thinking: `scripts/fish_realtime_reference.py <url> ask <out> <clips>`, then `... <ours> compare <llama.cpp's>`.
+
+**Question.** Do real weights hear speech, and as llama.cpp does?
+
+**Finding.** Yes. The pair loaded at the first try with nothing beside it. The prompts are as long to the token in both
+programs, and all three write the 11 s and the 17 s clip in the same words. Case and punctuation left aside:
+
+| Clip | Prompt tokens, both | Words | CUDA and llama.cpp | CPU and llama.cpp | CUDA and our CPU | Same first tokens, CUDA | Their mean log-probability gap |
+|---|---|---|---|---|---|---|---|
+| 11 s | 190 | 22 | 1.000 | 1.000 | 1.000 | all 26 | 0.011 |
+| 17 s | 288 | 69 | 1.000 | 1.000 | 1.000 | 40 of 83 | 0.020 |
+| 36 s, noisy | 561 | 64 | 0.976 | 0.984 | 0.976 | 43 of 82 | 0.029 |
+| 64 s, all of them | 989 | 159 | 0.972 | 0.984 | 0.969 | 86 of 199 | 0.015 |
+
+- Greedy answers part for good at the first token two programs rank differently: a comma, "The" or "the", a full stop. Two
+  of the three partings are between tokens within 0.05 of each other. The words that differ are ones the noisy clips
+  leave open (a name at the end is "Perak", "Proactive" or "Parachute"), and our CPU and GPU differ from each other as
+  much as from llama.cpp.
+- The transcripts are a chat model's: numbers are spelled out in one clip and not in another. It is not a transcriber.
+- CUDA took 7.5 GiB, 7.8 at its peak, and answered the 64 s clip in 6.3 s; our CPU took 62 s, llama.cpp's 35 s on 8
+  threads. A dev build, so not a speed comparison.
+- The first full run was meant for the GPU and ran on the CPU: regenerating the docs had replaced the CUDA binary. It is
+  the CPU column.
+
+## Run 8 - 2026-12-26 11:24
+
+**Command.** `scripts/local_ci.sh --vulkan --filter='test(/^model_matrix::multimodal/)'`, then the pair with `--vulkan` and
+the settings of run 7 on two of the clips, on the same card.
+
+**Question.** Do the Vulkan kernels cover the model?
+
+**Finding.** Yes. The matrix runs speech and text natively in f32 (off the CPU by at most 1.7e-3). In bf16 and f16 some
+conversions go through the wider kernel, as for every other audio model; the gap lists of both vendors name them, AMD's
+by analogy, as it was not run there. The real pair wrote the 11 s and 36 s clips in llama.cpp's very words, with the
+first tokens apart by 0.006 and 0.011, in 2.7 s and 4.2 s and 9.9 GiB at its peak, 2 GiB more than CUDA for the same
+settings.
+
+**Implies.** CPU, CUDA and Vulkan are done from GGUF, and the tiny checkpoint stands for the safetensors, whose real
+weights (70 GB) were not downloaded.
