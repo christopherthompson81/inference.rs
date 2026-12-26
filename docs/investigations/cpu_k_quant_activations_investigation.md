@@ -55,3 +55,38 @@ cost in speed. The CPU now scores near Vulkan's int8 path (0.0647).
 
 Not covered: one-row Q6_K, and Q2_K, Q3_K and Q5_K, still take Q8_K activations, as do the ARM kernels. The AMX and
 AVX-VNNI kernels changed with the others but have not run: this CPU has neither.
+
+## Run 3 - 2026-12-26
+
+Question: can Q5_K, and Q6_K at one row, take a scale per 32 too, without slowing decode?
+
+Change: Q5_K gets packed tiles for prompt rows (it had none on x86). One-row Q5_K and Q6_K read the weight's own blocks
+through new AVX-512 and AVX2 kernels, so decode needs no second copy of the weight.
+
+Command: as Run 2, on Qwen3-0.6B with every matrix Q5_K or Q6_K (`quantize gguf`, no imatrix); speed from
+`inference bench --cpu` (512-token prompt, 128 tokens decoded), two runs a side.
+
+```
+                        before           after
+Q5_K prompt KLD         0.05521          0.04824
+Q6_K decode KLD         0.01777          0.01224
+Q5_K prompt             71-72 T/s        384 T/s (one run)
+Q5_K decode             38-39 T/s        57 T/s
+Q6_K decode             41-47 T/s        52-54 T/s
+
+one-row matmul, median of 4
+Q5_K 2048x8192, AVX-512      545 us      293 us
+Q5_K 2048x8192, AVX2         543 us      345 us
+Q6_K 2048x32768, AVX-512     1393 us     1285 us
+Q6_K 2048x32768, AVX2        1400 us     1471 us
+```
+
+Finding: both are more accurate, and decode is faster on AVX-512. With AVX2 forced, one-row Q6_K is 5 % slower at the
+median, inside the runs' spread. The scale per 32 means eight float sums a superblock where Q8_K needs one: in a single
+running sum each waits for the last, which cost AVX2 Q6_K 29 %. Four sums take that back.
+
+The tiers this CPU lacks passed `cpu_matmul_tests` under Intel's SDE 10.17 (`-spr`, a `target-cpu=x86-64-v3` build), and
+its instruction counts show the AMX and AVX-VNNI kernels ran. That covers Run 2's kernels; Q5_K's AVX-VNNI tile ran too,
+and has not changed since. Speed there is unmeasured.
+
+Still on Q8_K: Q2_K, Q3_K, and ARM.

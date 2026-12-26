@@ -2,6 +2,7 @@ use super::k_quants::{
     BlockQ2K, BlockQ3K, BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5K, BlockQ6K, BlockQ8_0, BlockQ8K,
     QK_K, QK8_0,
 };
+use super::repack_x86::{ActQ8_0, get_scales_mins_k4};
 use byteorder::{ByteOrder, LittleEndian};
 use half::f16;
 
@@ -293,6 +294,131 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
             acc = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc);
         }
         hsum_float_8(acc)
+    }
+}
+
+/// [`vec_dot_q6k_q8k`] over activations with a scale per 32 values.
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn vec_dot_q6k_act32(xs: &[BlockQ6K], ys: &[ActQ8_0]) -> f32 {
+    unsafe {
+        let m4 = _mm256_set1_epi8(0xF);
+        let m2 = _mm256_set1_epi8(3);
+        // four sums, so no fmadd waits on the last
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut offsets = _mm256_setzero_ps();
+        for (x, y) in xs.iter().zip(ys) {
+            let d = x.d.to_f32();
+            let scales = _mm_loadu_si128(x.scales.as_ptr() as *const __m128i);
+            // the quants are 32 above their values, which the activations' sums take back out
+            let sums = y.half_sums.as_ptr() as *const __m256i;
+            let offset = _mm256_hadd_epi32(
+                _mm256_mullo_epi32(_mm256_cvtepi8_epi32(scales), _mm256_loadu_si256(sums)),
+                _mm256_mullo_epi32(
+                    _mm256_cvtepi8_epi32(_mm_srli_si128(scales, 8)),
+                    _mm256_loadu_si256(sums.add(1)),
+                ),
+            );
+            let offset = _mm256_cvtepi32_ps(_mm256_permute4x64_epi64(offset, 0b11_01_10_00));
+            let act_d = _mm256_mul_ps(_mm256_set1_ps(d), _mm256_loadu_ps(y.d.as_ptr()));
+            offsets = _mm256_fmadd_ps(offset, act_d, offsets);
+            for half in 0..2 {
+                let ql = x.ql.as_ptr().add(half * 64);
+                let low_a = _mm256_loadu_si256(ql as *const __m256i);
+                let low_b = _mm256_loadu_si256(ql.add(32) as *const __m256i);
+                let high = _mm256_loadu_si256(x.qh.as_ptr().add(half * 32) as *const __m256i);
+                let quants = [
+                    (low_a, high),
+                    (low_b, _mm256_srli_epi16(high, 2)),
+                    (_mm256_srli_epi16(low_a, 4), _mm256_srli_epi16(high, 4)),
+                    (_mm256_srli_epi16(low_b, 4), _mm256_srli_epi16(high, 6)),
+                ];
+                for (j, (low, high)) in quants.into_iter().enumerate() {
+                    let sub = half * 4 + j;
+                    let q6 = _mm256_or_si256(
+                        _mm256_and_si256(low, m4),
+                        _mm256_slli_epi16(_mm256_and_si256(high, m2), 4),
+                    );
+                    let q8 = _mm256_loadu_si256(y.qs.as_ptr().add(sub * 32) as *const __m256i);
+                    let p16 = _mm256_maddubs_epi16(q6, q8);
+                    let scale = _mm_shuffle_epi8(scales, get_scale_shuffle(sub));
+                    let p32 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale), p16);
+                    acc[j] = _mm256_fmadd_ps(
+                        _mm256_set1_ps(d * y.d[sub]),
+                        _mm256_cvtepi32_ps(p32),
+                        acc[j],
+                    );
+                }
+            }
+        }
+        hsum_float_8(_mm256_add_ps(
+            _mm256_add_ps(acc[0], acc[1]),
+            _mm256_add_ps(acc[2], acc[3]),
+        )) - 32.0 * hsum_float_8(offsets)
+    }
+}
+
+// A superblock's eight scales and mins, times its own and its activations'
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn q5k_scales_mins(x: &BlockQ5K, y: &ActQ8_0) -> ([f32; 8], __m256) {
+    let (scales, mins) = get_scales_mins_k4(&x.scales);
+    unsafe {
+        let act_d = _mm256_loadu_ps(y.d.as_ptr());
+        let floats = |bytes: u64, d: f32| {
+            let values = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bytes as i64));
+            _mm256_mul_ps(
+                _mm256_cvtepi32_ps(values),
+                _mm256_mul_ps(act_d, _mm256_set1_ps(d)),
+            )
+        };
+        let mut out = [0f32; 8];
+        _mm256_storeu_ps(out.as_mut_ptr(), floats(scales, x.d.to_f32()));
+        (out, floats(mins, x.dmin.to_f32()))
+    }
+}
+
+/// [`vec_dot_q5k_q8k`] over activations with a scale per 32 values.
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn vec_dot_q5k_act32(xs: &[BlockQ5K], ys: &[ActQ8_0]) -> f32 {
+    unsafe {
+        let m4 = _mm256_set1_epi8(0xF);
+        let fifth = _mm256_set1_epi8(0x10);
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut mins = _mm256_setzero_ps();
+        for (x, y) in xs.iter().zip(ys) {
+            let (scales, min) = q5k_scales_mins(x, y);
+            let sums = _mm256_loadu_si256(y.sums.as_ptr() as *const __m256i);
+            mins = _mm256_fmadd_ps(min, _mm256_cvtepi32_ps(sums), mins);
+            let qh = _mm256_loadu_si256(x.qh.as_ptr() as *const __m256i);
+            // the fifth bit of each 32 values, moved to bit 4 of its byte
+            let highs = [
+                _mm256_slli_epi16(qh, 4),
+                _mm256_slli_epi16(qh, 3),
+                _mm256_slli_epi16(qh, 2),
+                _mm256_slli_epi16(qh, 1),
+                qh,
+                _mm256_srli_epi16(qh, 1),
+                _mm256_srli_epi16(qh, 2),
+                _mm256_srli_epi16(qh, 3),
+            ];
+            for (sub, high) in highs.into_iter().enumerate() {
+                let bytes = _mm256_loadu_si256(x.qs.as_ptr().add(sub / 2 * 32) as *const __m256i);
+                let low = if sub % 2 == 0 {
+                    bytes
+                } else {
+                    _mm256_srli_epi16(bytes, 4)
+                };
+                let q5 = _mm256_or_si256(_mm256_and_si256(low, m4), _mm256_and_si256(high, fifth));
+                let q8 = _mm256_loadu_si256(y.qs.as_ptr().add(sub * 32) as *const __m256i);
+                let p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(q5, q8), ones);
+                let scale = _mm256_set1_ps(scales[sub]);
+                acc[sub % 4] = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(p32), acc[sub % 4]);
+            }
+        }
+        hsum_float_8(_mm256_add_ps(
+            _mm256_add_ps(acc[0], acc[1]),
+            _mm256_add_ps(acc[2], acc[3]),
+        )) - hsum_float_8(mins)
     }
 }
 
