@@ -526,6 +526,54 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "metal")]
+    #[test]
+    fn convs_with_strided_kernels_on_metal_match_the_cpu() -> Result<()> {
+        type Conv = fn(&Tensor, &Tensor) -> Result<Tensor>;
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let x1 = Tensor::randn(0f32, 1., (3, 4, 11), &Device::Cpu)?;
+        let x2 = Tensor::randn(0f32, 1., (3, 4, 9, 7), &Device::Cpu)?;
+        // stored with the channels swapped and one row more than `kernel` keeps
+        let conv1 = Tensor::randn(0f32, 1., (4, 7, 3), &Device::Cpu)?;
+        let conv2 = Tensor::randn(0f32, 1., (4, 7, 3, 2), &Device::Cpu)?;
+        let transposed1 = Tensor::randn(0f32, 1., (6, 5, 3), &Device::Cpu)?;
+        let transposed2 = Tensor::randn(0f32, 1., (6, 5, 3, 3), &Device::Cpu)?;
+        let kernel = |w: &Tensor| w.transpose(0, 1)?.narrow(0, 1, w.dim(1)? - 1);
+        let cases: [(&str, &Tensor, &Tensor, Conv); 5] = [
+            ("conv1d", &x1, &conv1, |x, w| x.conv1d(w, 1, 2, 1, 1)),
+            ("conv2d", &x2, &conv2, |x, w| x.conv2d(w, 1, 2, 1, 1)),
+            ("conv_transpose1d", &x1, &transposed1, |x, w| {
+                x.conv_transpose1d(w, 0, 0, 2, 1, 1)
+            }),
+            ("padded conv_transpose1d", &x1, &transposed1, |x, w| {
+                x.conv_transpose1d(w, 1, 1, 2, 1, 1)
+            }),
+            ("conv_transpose2d", &x2, &transposed2, |x, w| {
+                x.conv_transpose2d(w, 1, 1, 2, 1)
+            }),
+        ];
+        let mut failures = Vec::new();
+        for (name, x, w, conv) in cases {
+            let expected = conv(x, &kernel(w)?.contiguous()?)?;
+            let peak = expected.abs()?.max_all()?.to_scalar::<f32>()?;
+            for (dtype, tolerance) in DTYPES {
+                let place = |t: &Tensor| t.to_dtype(dtype)?.to_device(&metal);
+                let ws = kernel(&place(w)?)?;
+                assert!(!ws.layout().is_contiguous() && ws.layout().start_offset() > 0);
+                let got = conv(&place(x)?, &ws)?;
+                assert_eq!((got.dims(), got.dtype()), (expected.dims(), dtype));
+                let diff = max_abs_diff(&got, &expected)?;
+                if diff.is_nan() || diff > tolerance * peak {
+                    failures.push(format!("{name} {dtype:?}: {diff} (peak {peak})"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    }
+
     fn direct_conv1d(
         x: &[Vec<Vec<f32>>],
         w: &[Vec<Vec<f32>>],
