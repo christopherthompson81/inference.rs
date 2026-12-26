@@ -1,4 +1,7 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+parakeet_ctc f16 widened:widen_f16
+parakeet_tdt_nemo f16 widened:widen_f16
+parakeet_gguf f16 widened:widen_f16
 whisper bf16 widened:convert_bf16
 whisper f16 widened:convert_f16,widen_f16
 cohere_asr bf16 widened:convert_bf16

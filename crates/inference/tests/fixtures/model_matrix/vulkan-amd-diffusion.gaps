@@ -6,4 +6,3 @@ flux_autoencoder bf16 widened:convert_bf16
 flux_autoencoder f16 widened:convert_f16,widen_f16
 wan_image_encoder bf16 widened:convert_bf16
 wan_image_encoder f16 widened:convert_f16,widen_f16
-wan_transformer f32 off
