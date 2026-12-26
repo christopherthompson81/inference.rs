@@ -628,7 +628,7 @@ fn recurrence_cuda_from_convolved(
     finish_recurrence(output, state_flat, dims, batch_size, seq_len, cache, dtype)
 }
 
-#[cfg_attr(not(feature = "metal"), allow(unused_variables))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_recurrence(
     q: &Tensor,
@@ -649,8 +649,41 @@ pub fn apply_recurrence(
 
     if cache.state_layout != RecurrentStateLayout::GdnKeyMajor {
         inference_tensor::bail!(
-            "CPU GDN recurrence requires key-major state, got {:?}",
+            "GDN recurrence over prepared inputs requires key-major state, got {:?}",
             cache.state_layout
+        );
+    }
+    #[cfg(feature = "cuda")]
+    if q.device().is_cuda() {
+        let (q, k, v, g, beta) = (
+            prepare_q_for_backend(q, dims, batch_size, seq_len)?,
+            prepare_kv_for_backend(k, dims, batch_size, seq_len, dims.head_k_dim)?,
+            prepare_kv_for_backend(v, dims, batch_size, seq_len, dims.head_v_dim)?,
+            prepare_gate_for_backend(g, dims, batch_size, seq_len)?,
+            prepare_gate_for_backend(beta, dims, batch_size, seq_len)?,
+        );
+        let inputs = RecurrenceInputs {
+            q: &q,
+            k: &k,
+            v: &v,
+            g: &g,
+            beta: &beta,
+        };
+        let mut state = prepare_state_for_backend(cache, dims, batch_size)?;
+        let slots = GdnStateSlots::from_option(cache.slots.as_ref());
+        let output = if seq_len >= RECURRENCE_CHUNK_THRESHOLD && use_warp_prefill_recurrence(dims) {
+            crate::cuda::gdn::warp_gated_delta_rule_recurrence_cuda(inputs, &mut state, slots)?
+        } else {
+            crate::cuda::gdn::gated_delta_rule_recurrence_cuda(inputs, &mut state, slots)?
+        };
+        return finish_recurrence(
+            RecurrenceOutput::BatchHeadMajor(output),
+            state,
+            dims,
+            batch_size,
+            seq_len,
+            cache,
+            dtype,
         );
     }
     gated_delta_rule_recurrence(q, k, v, g, beta, &mut cache.recurrent_state)
@@ -714,7 +747,7 @@ fn recurrence_metal(
     )
 }
 
-#[cfg(feature = "metal")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn prepare_q_for_backend(
     q: &Tensor,
     dims: &GdnDims,
@@ -727,7 +760,7 @@ fn prepare_q_for_backend(
         .contiguous()
 }
 
-#[cfg(feature = "metal")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn prepare_kv_for_backend(
     x: &Tensor,
     dims: &GdnDims,
@@ -742,7 +775,7 @@ fn prepare_kv_for_backend(
         .contiguous()
 }
 
-#[cfg(feature = "metal")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn prepare_gate_for_backend(
     x: &Tensor,
     dims: &GdnDims,

@@ -9,6 +9,7 @@ mod kda;
 mod layer;
 pub(crate) mod norm;
 mod packed;
+mod product;
 mod projection;
 mod weights;
 
@@ -23,6 +24,7 @@ pub use layer::{
     GdnTransitionStash,
 };
 pub use packed::{PackedGdnLayout, try_forward_grouped_packed_gdn};
+pub use product::{GatedDeltaProduct, GdpConfig, GdpReplayInputs};
 pub use weights::GdnInputProjectionKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
