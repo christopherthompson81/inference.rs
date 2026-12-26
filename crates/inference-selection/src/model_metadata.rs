@@ -440,6 +440,11 @@ impl SupportedArch for NormalLoaderType {
                     ex!("LiquidAI/LFM2-1.2B", "LFM2"),
                 ],
             },
+            Self::Lfm3 => ArchMetadata {
+                families: &["LFM3"],
+                modalities: m,
+                examples: &[ex!("LiquidAI/LFM3-1.7B", "LFM3")],
+            },
             Self::Lfm2Moe => ArchMetadata {
                 families: &["LFM2 MoE", "LFM2.5 MoE"],
                 modalities: m,

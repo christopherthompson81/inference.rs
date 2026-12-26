@@ -62,6 +62,7 @@ Fine-tunes and model sizes within a family use the same entry.
 | Step-3.5-Flash | `step35` |
 | LFM2 and LFM2.5 dense | `lfm2` |
 | LFM2 and LFM2.5 MoE | `lfm2moe` |
+| LFM3 | `lfm3` |
 | Seed-OSS | `seed_oss` |
 | EXAONE 3.0 and 3.5 | `exaone` |
 | EXAONE 4.0 | `exaone4` |

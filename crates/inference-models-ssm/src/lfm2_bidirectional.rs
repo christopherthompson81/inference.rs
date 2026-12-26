@@ -80,7 +80,7 @@ pub(crate) fn config_shapes(cfg: &Config) -> impl Iterator<Item = LayerShape<'_>
     cfg.layer_types().into_iter().map(|layer| LayerShape {
         width: cfg.hidden_size,
         heads: cfg.num_attention_heads,
-        kv_heads: (layer == LayerType::Attention).then_some(cfg.num_key_value_heads),
+        kv_heads: (layer != LayerType::Conv).then_some(cfg.num_key_value_heads),
         intermediate_size: cfg.intermediate_size(),
         rope_theta: cfg.rope_theta(),
         is_gptx: true,

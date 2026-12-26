@@ -578,6 +578,7 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let mut failures = Vec::new();
     for name in [
+        "lfm3",
         "cohere",
         "cohere2",
         "cohere2_moe",
@@ -780,6 +781,44 @@ async fn dots3() -> anyhow::Result<()> {
             json!({"index_topk": 24}),
             json!({"norm_topk_prob": false}),
         ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn lfm3() -> anyhow::Result<()> {
+    let rope = |full: Value, sliding: Value| json!({"rope_parameters": {"full_attention": full, "sliding_attention": sliding}});
+    let full = json!({"partial_rotary_factor": 0.5, "rope_theta": 100.0});
+    let sliding = json!({"rope_theta": 10_000.0});
+    let types = |sliding: &str, full: &str| json!({"layer_types": ["conv", sliding, full, "conv", sliding]});
+    check_published(Published {
+        name: "lfm3",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"sliding_window": 9}),
+            json!({"use_sandwich_norm": false}),
+            types("full_attention", "full_attention"),
+            types("sliding_attention", "sliding_attention"),
+            rope(json!({"rope_theta": 100.0}), sliding.clone()),
+            rope(full.clone(), full.clone()),
+            rope(
+                json!({"partial_rotary_factor": 0.5, "rope_theta": 10_000.0}),
+                sliding,
+            ),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn lfm3_no_sandwich() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "lfm3_no_sandwich",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"sliding_window": 9})],
     })
     .await
 }

@@ -616,6 +616,15 @@ fn native_gguf_adapter_isq_namespace_matrix() -> Result<()> {
             ],
         },
         NativeIsqNamespaceCase {
+            name: "LFM3",
+            loader: Box::new(Lfm2Loader),
+            config: "",
+            paths: &[
+                "model.layers.0.self_attn.o_proj.weight",
+                "model.layers.0.self_attn.gate_proj.weight",
+            ],
+        },
+        NativeIsqNamespaceCase {
             name: "LFM2 MoE",
             loader: Box::new(Lfm2Loader),
             config: "",

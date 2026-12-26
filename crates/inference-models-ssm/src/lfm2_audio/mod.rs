@@ -7,6 +7,8 @@ pub mod reply;
 pub mod speech;
 pub mod tower;
 
+use std::sync::Arc;
+
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::{Device, Result, Tensor};
 
@@ -19,7 +21,7 @@ use crate::{
         media::place_token_features,
     },
     model::{IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata, NormalModel},
-    paged_attention::{AttentionImplementation, ModelConfigMetadata},
+    paged_attention::{AttentionImplementation, ModelConfigLike, ModelConfigMetadata},
     utils::unvarbuilder::UnVarBuilder,
 };
 pub use config::Lfm2AudioConfig;
@@ -142,6 +144,10 @@ impl crate::model::BlockDiffusionMixin for Lfm2AudioModel {}
 impl AnyMoeBaseModelMixin for Lfm2AudioModel {}
 
 impl MultimodalModel for Lfm2AudioModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,
@@ -169,6 +175,10 @@ impl MultimodalModel for Lfm2AudioModel {
 
     fn config(&self) -> &ModelConfigMetadata {
         self.text.config()
+    }
+
+    fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
+        self.text.model_config()
     }
 
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn std::any::Any> {

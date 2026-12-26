@@ -178,6 +178,8 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
             "published_tiny/kolibri",
             "published_tiny/laguna",
             "published_tiny/laguna_m",
+            "published_tiny/lfm3",
+            "published_tiny/lfm3_no_sandwich",
             "published_tiny/ling3",
             "published_tiny/ling3_flash",
             "published_tiny/mellum",

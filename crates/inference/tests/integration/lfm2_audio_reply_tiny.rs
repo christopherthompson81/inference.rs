@@ -51,9 +51,9 @@ const SPEECH_TENSORS: [&str; 4] = [
 ];
 /// Frames a stream turns into samples at a time.
 const STREAMED_FRAMES: usize = 12;
-/// Positions of paged cache asked for; the least there is, a MiB, holds six of these replies.
+/// Positions of paged cache asked for; the least there is, a MiB, holds about eighteen of these replies.
 const CROWDED_CONTEXT: usize = 320;
-const CROWD: u64 = 10;
+const CROWD: u64 = 26;
 const CROWDING_STEPS: usize = 120;
 /// Its runs of frames fill whole blocks of cache.
 const CROWDING: usize = 0;

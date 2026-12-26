@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 124;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 125;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 121;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 122;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -62,6 +62,7 @@ pub enum CanonicalGgufArchitecture {
     Step35,
     Mimo2,
     Lfm2,
+    Lfm3,
     Lfm2Moe,
     Inkling2Loop,
     SeedOss,
@@ -186,6 +187,7 @@ impl CanonicalGgufArchitecture {
             Self::HunYuanDense => "hunyuan-dense",
             Self::HunYuanMoe => "hunyuan-moe",
             Self::Lfm2 => "lfm2",
+            Self::Lfm3 => "lfm3",
             Self::Lfm2Moe => "lfm2moe",
             Self::Inkling2Loop => "inkling2_loop",
             Self::SeedOss => "seed_oss",
@@ -322,6 +324,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "hunyuan-dense" => Ok(Self::HunYuanDense),
             "hunyuan-moe" => Ok(Self::HunYuanMoe),
             "lfm2" => Ok(Self::Lfm2),
+            "lfm3" => Ok(Self::Lfm3),
             "lfm2moe" => Ok(Self::Lfm2Moe),
             "inkling2_loop" => Ok(Self::Inkling2Loop),
             "seed_oss" => Ok(Self::SeedOss),
@@ -686,6 +689,12 @@ const QWEN35_MOE_METADATA: &[&str] = &[
     "{arch}.ssm.time_step_rank",
 ];
 const LFM2_METADATA: &[&str] = &["{arch}.shortconv.l_cache"];
+const LFM3_METADATA: &[&str] = &[
+    "{arch}.shortconv.l_cache",
+    "{arch}.attention.sliding_window",
+    "{arch}.attention.sliding_window_pattern",
+    "{arch}.rope.freq_base_swa",
+];
 const INKLING2_LOOP_METADATA: &[&str] = &[
     "{arch}.shortconv.l_cache",
     "{arch}.loop.start",
@@ -840,6 +849,7 @@ const GPT_OSS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GptOss];
 const HUNYUAN_DENSE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::HunYuanDenseV1];
 const HUNYUAN_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::HunYuanMoEV1];
 const LFM2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Lfm2];
+const LFM3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Lfm3];
 const LFM2_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Lfm2Moe];
 const INKLING2_LOOP_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Inkling2Loop];
 const SEED_OSS_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SeedOss];
@@ -1233,6 +1243,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         compatible_loaders: LFM2_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: LFM2_METADATA,
+        required_tensors: SHORTCONV_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Lfm3,
+        compatible_loaders: LFM3_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: LFM3_METADATA,
         required_tensors: SHORTCONV_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
@@ -2249,6 +2267,15 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     NativeModelAdapter {
         loader: NormalLoaderType::Lfm2,
         architectures: &[CanonicalGgufArchitecture::Lfm2],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::PerLayerInventory,
+            GgufLayout::SqueezedShortConv,
+        ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Lfm3,
+        architectures: &[CanonicalGgufArchitecture::Lfm3],
         layouts: &[
             GgufLayout::Direct,
             GgufLayout::PerLayerInventory,

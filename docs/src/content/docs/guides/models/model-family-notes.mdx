@@ -314,6 +314,12 @@ LFM2-Audio does what its system prompt says: `Perform ASR.` transcribes a clip; 
 
 The official repos ship `chat_template.jinja`, including the Liquid tool-call format. It is auto-detected like other model-native tool-call formats.
 
+## LFM3
+
+LiquidAI LFM3 (`LiquidAI/LFM3-1.7B`) mixes LFM2's short convolutions with full-attention and sliding-window layers. It loads from safetensors or from a GGUF alone, LiquidAI's NVFP4 file included, and `inference quantize gguf` writes its GGUF. It thinks unless told not to, and its tool calls are the XML that Qwen3-Coder uses.
+
+The LFM Open License v1.0 covers every LFM3 checkpoint. It allows use and redistribution with the license and notices kept and changes marked, but licenses commercial use only to legal entities with less than 10 million US dollars of annual revenue. Read it before you deploy one.
+
 ## Gemma
 
 Gemma repos are gated: accept the license on the Hugging Face model page, then authenticate with `inference login`.

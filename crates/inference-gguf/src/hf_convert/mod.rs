@@ -766,6 +766,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "Lfm2ForCausalLM" | "LFM2ForCausalLM" => {
             Some(Architecture::Decoder(moe_decoders::DecoderFamily::Lfm2))
         }
+        "Lfm3ForCausalLM" => Some(Architecture::Decoder(moe_decoders::DecoderFamily::Lfm3)),
         "Lfm2MoeForCausalLM" => Some(Architecture::Decoder(moe_decoders::DecoderFamily::Lfm2Moe)),
         "ExaoneForCausalLM" => Some(Architecture::Decoder(moe_decoders::DecoderFamily::Exaone)),
         "Exaone4ForCausalLM" | "Exaone4_5_ForConditionalGeneration" => {

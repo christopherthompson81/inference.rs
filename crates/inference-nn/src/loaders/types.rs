@@ -316,6 +316,7 @@ macro_rules! normal_loader_table {
             Ernie4_5Moe { cli: "ernie4.5moe", hf: "Ernie4_5_MoeForCausalLM", model_type: "ernie4_5_moe", loader: Ernie4_5MoeLoader, feature: "models-other" },
             Olmoe { cli: "olmoe", hf: "OlmoeForCausalLM", model_type: "olmoe", loader: OlmoeLoader, feature: "models-other" },
             Lfm2 { cli: "lfm2", hf: "Lfm2ForCausalLM", model_type: "lfm2", loader: Lfm2Loader, feature: "models-ssm" },
+            Lfm3 { cli: "lfm3", hf: "Lfm3ForCausalLM", model_type: "lfm3", loader: Lfm2Loader, feature: "models-ssm" },
             Lfm2Moe { cli: "lfm2_moe", hf: "Lfm2MoeForCausalLM", model_type: "lfm2_moe", loader: Lfm2Loader, feature: "models-ssm" },
             Inkling2Loop { cli: "inkling2_loop", hf: "Inkling2LoopForCausalLM", model_type: "inkling2_loop_text", loader: Inkling2Loader, feature: "models-ssm" },
             Exaone { cli: "exaone", hf: "ExaoneForCausalLM", model_type: "exaone", loader: ExaoneLoader, feature: "models-other" },

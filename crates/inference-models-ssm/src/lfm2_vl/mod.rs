@@ -3,6 +3,8 @@
 pub mod config;
 pub mod inputs_processor;
 
+use std::sync::Arc;
+
 use inference_quant::{NonZeroOp, ShardedVarBuilder};
 use inference_tensor::nn::{LayerNorm, Linear, Module};
 use inference_tensor::{D, DType, Device, Result, Tensor};
@@ -12,7 +14,7 @@ use crate::{
     kv_cache::EitherCache,
     layers::{layer_norm, linear_b},
     model::{IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata, NormalModel},
-    paged_attention::{AttentionImplementation, ModelConfigMetadata},
+    paged_attention::{AttentionImplementation, ModelConfigLike, ModelConfigMetadata},
     utils::unvarbuilder::UnVarBuilder,
     vision::siglip2::Siglip2NaflexModel,
 };
@@ -298,6 +300,10 @@ impl crate::model::BlockDiffusionMixin for Lfm2VlModel {}
 impl AnyMoeBaseModelMixin for Lfm2VlModel {}
 
 impl MultimodalModel for Lfm2VlModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.language_model.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,
@@ -334,6 +340,10 @@ impl MultimodalModel for Lfm2VlModel {
 
     fn config(&self) -> &ModelConfigMetadata {
         self.language_model.config()
+    }
+
+    fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
+        self.language_model.model_config()
     }
 
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn std::any::Any> {
