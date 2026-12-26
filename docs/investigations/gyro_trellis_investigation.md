@@ -48,3 +48,36 @@ with gate, up and down of one type or of two, at 1, 5 and 80 tokens. The new lib
 passing the row layout as an argument adds 13,128 bytes over 16 other libraries, for 51,704,112 in all.
 
 **Implies:** no need of an instance a type unless reading the type at run time costs decode speed; the end-to-end run tells.
+
+With the shift that picks a state broken in the kernels' header, the CUDA tests fail; with the down stacks' rotation dropped, the
+folded stacks are off by 1.3 to 1.5 of 1 on the CPU and Vulkan. Vulkan and the CPU have no kernel for these types: Vulkan loads the
+stacks dequantized (offload of them falls back to that), the CPU decodes rows as it multiplies.
+
+## Run 4 - 2026-12-26 00:13
+
+**Question:** does a published file run end to end, and does it say what the reference says?
+
+**Command:** the Gyro-M-fast file of the 35B MoE (11.4 GB) with a Q8_0 n-gram table in its own file, on one 24 GB GPU: the reference's
+`llama-perplexity --kl-divergence-base` (wiki text, 8 chunks of 512), then `inference quantize kld --resident` against it; the
+reference's `llama-sweep-bench` (`-b 1024 -ub 1024 -n 128`) and `inference bench` (1024 tokens in, 128 out, 3 iterations).
+
+**Finding:** it loads with `-f "model.gguf;table.gguf"` and both agree about as well as the reference does with itself:
+
+| scored against the reference on the GPU | mean KLD | median | p99 | same top token | PPL |
+|---|---|---|---|---|---|
+| the reference, experts on the CPU | 0.0164 | 0.0038 | 0.179 | 94.6 % | 5.759 |
+| ours, on the GPU | 0.0234 | 0.0065 | 0.239 | 94.3 % | 5.815 |
+
+The base's own PPL is 5.771.
+
+| | prompt of 1024 | decode |
+|---|---|---|
+| reference | 2752 tok/s the first, 4318 the second | 140.0 tok/s |
+| ours, the block's size read at run time | 3232 | 121.2 |
+| ours, the size a constant (TQ2_T alone) | 3359 | 127.9 |
+| ours, one kernel with TQ2_T's shifts constant | 3232 | 123.9 |
+
+The card held 13.5 GB at the most, the desktop's 1 GB included.
+
+**Implies:** kept the last: one library for all six, 3 % short of an instance of TQ2_T's own. The other 9 % of decode to the
+reference is not the decoder, since a constant size does not close it; not looked into.
