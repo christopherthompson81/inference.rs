@@ -21,6 +21,10 @@ const SCORES: &str = "scores.json";
 const INPUTS: &str = "inputs.txt";
 // kept free beside the files a round writes, whose sizes move a little with its steps
 const DISK_MARGIN: u64 = 8 << 30;
+// the fewest a standard error can be taken over
+const MIN_CHUNKS: usize = 2;
+// at most how much larger a ladder's step makes a tensor
+const STEP_GROWTH: u64 = 2;
 // an expert's scale beside its weights in the types that take one, counted with them
 const SCALE_SUFFIX: &str = ".scale";
 // a hybrid mixture of experts' names in one alternation pass the default limit
@@ -63,8 +67,11 @@ impl Scoring {
             scores_out: Some(scores.clone()),
         });
         measure(spec, config, Placement::Streamed, ScoringPath::Prompt).await?;
-        let runs = super::read_json(&scores)?;
+        let runs: Vec<KldRun> = super::read_json(&scores)?;
         std::fs::remove_file(scores)?;
+        if runs.iter().any(|run| chunks(run).len() < MIN_CHUNKS) {
+            anyhow::bail!("the bases need {MIN_CHUNKS} chunks or more to tell a change from noise");
+        }
         Ok(runs)
     }
 }
@@ -247,6 +254,14 @@ impl<'a> Workshop<'a> {
         Ok(&self.overlays[&step.name])
     }
 
+    // the disk an overlay may take, before it is written
+    fn overlay_room(&self, step: &Move) -> anyhow::Result<u64> {
+        let groups: Vec<usize> = step.to.iter().map(|(group, _)| *group).collect();
+        let tensors = self.tensors_of(&self.recipe, &groups)?;
+        let held = tensors.iter().filter_map(|name| self.held.get(*name));
+        Ok(STEP_GROWTH * held.sum::<u64>())
+    }
+
     // how much larger the model is with the overlay's tensors
     fn delta_bytes(&self, overlay: &Overlay) -> i64 {
         let deltas = overlay.bytes.iter().map(|(name, bytes)| {
@@ -328,8 +343,11 @@ pub async fn sweep(
     loop {
         // as many overlays at once as the disk takes, scored in one pass over the model
         let mut fitting = 0;
-        while fitting < rest.len() && (fitting == 0 || workshop.room() > DISK_MARGIN) {
-            workshop.overlay(&rest[fitting])?;
+        while let Some(step) = rest.get(fitting) {
+            if fitting > 0 && workshop.room() < DISK_MARGIN + workshop.overlay_room(step)? {
+                break;
+            }
+            workshop.overlay(step)?;
             fitting += 1;
         }
         let (scored, after) = rest.split_at(fitting);
