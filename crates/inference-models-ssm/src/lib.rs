@@ -23,6 +23,7 @@ pub mod lfm2_audio;
 pub mod lfm2_bidirectional;
 pub mod lfm2_decision;
 pub mod lfm2_vl;
+pub mod lfm3_vl;
 pub mod loaders;
 pub mod mamba;
 pub mod mamba2;
@@ -45,6 +46,7 @@ inference_nn::json_config!(
     lfm2::Config,
     lfm2_audio::Lfm2AudioConfig,
     lfm2_vl::config::Config,
+    lfm3_vl::Config,
     mamba::Config,
     mamba2::Config,
     nemotron_h::Config,

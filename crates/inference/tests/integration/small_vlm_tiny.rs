@@ -40,6 +40,7 @@ use inference_models_qwen::{
     minicpm_v::{MiniCpmVConfig, inputs_processor::MiniCpmVImagePrompt},
     sensenova_u1::{SenseNovaU1Config, inputs_processor::SenseNovaImagePrompt},
 };
+use inference_models_ssm::lfm3_vl::{Config as Lfm3VlConfig, inputs_processor::Lfm3ImagePrompt};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_nn::media_inputs::{
     image_prompt::{ImagePrompt, PromptToken},
@@ -1312,6 +1313,13 @@ async fn ling3_vl_answers_as_published() -> anyhow::Result<()> {
     let name = LING3_VL;
     let config = BailingMoeV3VlConfig::from_json(&config(name)?)?;
     answers_as_published(name, &LingImagePrompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn lfm3_vl_answers_as_published() -> anyhow::Result<()> {
+    let name = "lfm3_vl";
+    let config = Lfm3VlConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &Lfm3ImagePrompt::new(&config)).await
 }
 
 #[tokio::test]

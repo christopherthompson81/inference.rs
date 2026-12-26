@@ -196,6 +196,12 @@ impl Hparams {
     }
 }
 
+pub(crate) fn sampling_metadata(dir: &Path) -> Vec<(String, Value)> {
+    let mut w = MetadataWriter::default();
+    write_sampling_metadata(dir, &mut w);
+    w.into_entries()
+}
+
 // `Metadata.load_generation_config` + `set_gguf_meta_model` sampling fields, written right after `general.type`.
 pub(super) fn write_sampling_metadata(dir: &Path, w: &mut MetadataWriter) {
     let Ok(text) = std::fs::read_to_string(dir.join("generation_config.json")) else {

@@ -2,7 +2,7 @@
 
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::nn::{LayerNorm, Linear, Module};
-use inference_tensor::{D, Result, Tensor};
+use inference_tensor::{D, DType, Device, Result, Tensor};
 
 use crate::{
     attention::{AttentionMask, FlashParams, SdpaParams},
@@ -187,20 +187,44 @@ impl VitLayer {
     }
 }
 
+/// Which of a token's two places turns the first half of each head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstAxis {
+    Column,
+    Row,
+}
+
 /// The cosines and sines of a `(rows, columns)` grid's tokens: the head's first half turned by the column, the rest by
 /// the row, in neighbouring pairs.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 pub fn column_row_rope(
-    (rows, columns): (usize, usize),
+    grid: (usize, usize),
     head_dim: usize,
     theta: f64,
     vb: &ShardedVarBuilder,
+) -> Result<(Tensor, Tensor)> {
+    let dtype = vb.dtype();
+    grid_rope(grid, FirstAxis::Column, head_dim, theta, dtype, vb.device())
+}
+
+/// The cosines and sines of a `(rows, columns)` grid's tokens, half of each head's pairs turned by either axis.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+pub fn grid_rope(
+    (rows, columns): (usize, usize),
+    first: FirstAxis,
+    head_dim: usize,
+    theta: f64,
+    dtype: DType,
+    device: &Device,
 ) -> Result<(Tensor, Tensor)> {
     let axis = head_dim / 2;
     let angles = (0..rows)
         .flat_map(|row| (0..columns).map(move |column| (row, column)))
         .flat_map(|(row, column)| {
-            [column, row].into_iter().flat_map(move |at| {
+            let places = match first {
+                FirstAxis::Column => [column, row],
+                FirstAxis::Row => [row, column],
+            };
+            places.into_iter().flat_map(move |at| {
                 let pairs = (0..axis).step_by(2);
                 pairs.map(move |i| at as f64 / theta.powf(i as f64 / axis as f64))
             })
@@ -208,8 +232,7 @@ pub fn column_row_rope(
         .collect::<Vec<_>>();
     let table = |of: fn(f64) -> f64| {
         let values = angles.iter().map(|&angle| of(angle) as f32).collect();
-        Tensor::from_vec::<_, f32>(values, (rows * columns, head_dim / 2), vb.device())?
-            .to_dtype(vb.dtype())
+        Tensor::from_vec::<_, f32>(values, (rows * columns, head_dim / 2), device)?.to_dtype(dtype)
     };
     Ok((table(f64::cos)?, table(f64::sin)?))
 }

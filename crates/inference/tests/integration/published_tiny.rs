@@ -376,7 +376,7 @@ async fn ling3_mtp_goes_by_the_checkpoint() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The files an ISQ load writes answer as that load did, their MTP heads drafting the same.
+/// The files an ISQ load writes answer as that load did, their MTP heads, where there are any, drafting the same.
 #[tokio::test]
 async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
@@ -389,12 +389,14 @@ async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
         "mimo_v2",
         "mimo_v2_fp8",
         "ling3_flash",
+        "lfm3",
     ] {
         let golden = golden(name)?;
-        let mtp = golden.mtp.as_ref().expect("the fixture has MTP heads");
+        let mtp = golden.mtp.as_ref();
         let checkpoint = checkpoint(name, None)?;
         for device in devices() {
-            let drafts = device.map(|_| mtp.drafts);
+            let drafting = device.and(mtp);
+            let drafts = drafting.map(|mtp| mtp.drafts);
             let written = tempfile::tempdir()?;
             let builder = TextModelBuilder::new(checkpoint.path().to_string_lossy())
                 .with_isq(IsqType::Q8_0)
@@ -402,8 +404,8 @@ async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
             let model: anyhow::Result<Model> = load!(builder, device, device.is_some(), drafts);
             let model = model?;
             let scored = prompt_logits(&model, &golden.prompt).await?;
-            let answer = match drafts {
-                Some(_) => Some(drafted_answer(&model, mtp).await?),
+            let answer = match drafting {
+                Some(mtp) => Some(drafted_answer(&model, mtp).await?),
                 None => None,
             };
             drop(model);
@@ -422,7 +424,7 @@ async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
             let worst = max_abs_diff(&scored, &prompt_logits(&model, &golden.prompt).await?);
             let label = format!("{name} on {}", device.unwrap_or("cpu"));
             anyhow::ensure!(worst < CPU_TOL, "{label}: off by {worst:.3e}");
-            if let Some((answer, ..)) = answer {
+            if let (Some((answer, ..)), Some(mtp)) = (answer, drafting) {
                 let (reloaded, made, taken) = drafted_answer(&model, mtp).await?;
                 anyhow::ensure!(answer == reloaded, "{label}: {reloaded:?} for {answer:?}");
                 // the heads know this one answer

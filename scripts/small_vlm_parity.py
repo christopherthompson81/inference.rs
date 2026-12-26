@@ -55,7 +55,9 @@ def chats_of(images, question, together):
 def media_chats(args):
     """The omni models' chats: `video` is seen alone, `heard` with its sound."""
     chats = [[("user", [("audio", i)], ABOUT_CLIP)] for i in range(len(args.clips))]
-    chats += [[("user", [(kind, i)], ABOUT_VIDEO)] for i in range(len(args.videos)) for kind in ["video", "heard"]]
+    # LFM3 takes a video's frames alone
+    kinds = ["video"] if args.model.startswith("lfm3") else ["video", "heard"]
+    chats += [[("user", [(kind, i)], ABOUT_VIDEO)] for i in range(len(args.videos)) for kind in kinds]
     if args.clips and args.images:
         chats.append([("user", [("image", 0)], QUESTION), ("assistant", [], "A scene."),
                       ("user", [("audio", 0)], ABOUT_CLIP)])
@@ -90,9 +92,21 @@ def frames_of(path):
     return np.stack([frames[int(i * total / count)] for i in range(count)])
 
 
+def film_of(vlm, path):
+    """A video's frames as its processor samples them, and what says when they were."""
+    from transformers.video_utils import VideoMetadata
+
+    frames, rate = all_frames(path)
+    sampler = vlm.processor.video_processor
+    kept = sampler.sample_frames(VideoMetadata(total_num_frames=len(frames), fps=rate), fps=sampler.fps)
+    about = {"total_num_frames": len(frames), "fps": rate, "frames_indices": [int(i) for i in kept]}
+    return frames[kept].transpose(0, 3, 1, 2), about
+
+
 def with_media(vlm, args, turns):
     """The reference's turns, its clips and videos read from the files."""
     vlm.clip = lambda i: heard_in(args.clips[i])
+    vlm.film = lambda i: film_of(vlm, args.videos[i])
     heard = any(kind == "heard" for _, shown, _ in turns for kind, _ in shown)
     vlm.video = lambda i: (frames_of(args.videos[i]), heard_in(args.videos[i]) if heard else None)
     return [(role, [("video" if kind == "heard" else kind, i) for kind, i in shown], text)
@@ -145,6 +159,7 @@ def ask(args, turns):
     options |= {} if args.clips or args.videos else {"enable_thinking": False}
     reply = post(args.port, "/v1/chat/completions", {
         "model": "default", "temperature": 0, "max_tokens": args.max_tokens, "messages": messages, "logprobs": True,
+        "repetition_penalty": 1.0,
         "top_logprobs": TOP} | options)
     choice = reply["choices"][0]
     steps = []
@@ -152,7 +167,8 @@ def ask(args, turns):
         top = [(entry.get("token_id", entry.get("id")), entry["logprob"]) for entry in step["top_logprobs"]]
         steps.append((top[0][0], top))
     usage = reply["usage"]
-    return ({"steps": steps, "prompt": usage["prompt_tokens"], "text": choice["message"]["content"] or ""},
+    written = [choice["message"].get("reasoning_content"), choice["message"]["content"]]
+    return ({"steps": steps, "prompt": usage["prompt_tokens"], "text": "".join(filter(None, written))},
             (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
 
 
@@ -166,12 +182,17 @@ def serve(command, port, talk):
         server.wait()
 
 
+def plain(text):
+    """The words alone: a server gives the thinking apart."""
+    return text.replace("<think>", "").replace("</think>", "").split()
+
+
 def compare(label, ours, wanted, cached, tolerance, exact):
     pairs = list(zip(ours["steps"], wanted["steps"]))
     agree = next((i for i, (a, b) in enumerate(pairs) if a[0] != b[0]), len(pairs))
     worst = max((abs(value - theirs[token]) for (_, mine), (_, top) in pairs[:agree + 1] for theirs in [dict(top)]
                  for token, value in mine if token in theirs and max(value, theirs[token]) > LOWEST), default=0.0)
-    same = ours["text"].strip() == wanted["text"].strip() and ours["prompt"] == wanted["prompt"]
+    same = plain(ours["text"]) == plain(wanted["text"]) and ours["prompt"] == wanted["prompt"]
     failed = ours["prompt"] != wanted["prompt"] or worst > tolerance or (exact and not same)
     print(f"{label}: {'same' if same else 'DIFFERS'} for {agree} of {len(wanted['steps'])} tokens, off by {worst:.4f}, "
           f"prompt {ours['prompt']} of {wanted['prompt']}, {cached} cached")

@@ -32,6 +32,7 @@ mod lfm2_audio;
 mod lfm2_bidirectional;
 mod lfm2_decision;
 mod lfm2vl;
+mod lfm3vl;
 mod mamba;
 mod mamba2;
 mod nemotron_h;
@@ -54,6 +55,7 @@ pub use lfm2_audio::*;
 pub use lfm2_bidirectional::*;
 pub use lfm2_decision::*;
 pub use lfm2vl::*;
+pub use lfm3vl::*;
 pub use mamba::*;
 pub use mamba2::*;
 pub use nemotron_h::*;
@@ -87,6 +89,7 @@ inference_nn::boxed_loaders!(
     Inkling2VlLoader,
     Lfm2AudioLoader,
     Lfm2VlLoader,
+    Lfm3VlLoader,
     NemotronOmniLoader,
     NemotronTranscribeLoader,
 );

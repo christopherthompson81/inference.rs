@@ -137,3 +137,52 @@ converter needs its own directory on `PYTHONPATH` under `python3 -P`.) `measure_
 
 **Implies:** conversion is done. Next: the real weights against the published code and the published GGUFs against
 llama.cpp.
+
+## Run 9 - 2026-12-26 14:22
+
+**Command:** `scripts/causal_lm_parity.py` over `LFM3-1.7B` (f32, CPU) with the published code; a perplexity run of the
+published GGUFs on CUDA beside llama.cpp's
+
+**Question:** do the real weights read as the publisher's code and llama.cpp read them, past the 256-token window?
+
+**Finding:** 2154 tokens: mean KL 4.35e-7, worst 7.5e-5, the same first choice everywhere. 1014 tokens: mean KL 3.9e-7. The
+greedy text differed at first because the server applies the checkpoint's `repetition_penalty` of 1.1 and the reference did
+not; the script now turns it off, and 24 tokens are the same.
+
+| GGUF | llama.cpp | ours |
+| --- | --- | --- |
+| Q8_0 | 2.4546 | 2.4592 |
+| NVFP4, first try | 2.5685 | 409610 |
+| NVFP4 | 2.5685 | 2.5659 |
+
+The NVFP4 file holds a `blk.N.ffn_*.scale` beside each NVFP4 matrix, to multiply its product by. Only the Nemotron-H and
+Inkling bindings asked for it; every other architecture dropped it and read noise. The bindings now take it for any NVFP4
+matrix. A test writes a tiny model's NVFP4 matrices both with a scale and without.
+
+**Implies:** the text model is right in every format. Left: the GGUFs alone through the CLI, on each backend.
+
+## Run 10 - 2026-12-26 14:41
+
+**Command:** the two published GGUFs alone, served on CUDA, Vulkan and the CPU: a sum to work out, a question with thinking
+off, a tool call, and a 706-token prompt
+
+**Question:** do the files load with nothing beside them, and do the chat template, thinking and tool calls work?
+
+**Finding:** all six do. The sum is right and its thinking comes apart from the answer; the plain question gets one word;
+the tool call has the right name, city and number. The UQFF test now covers the tiny model, and passes.
+
+## Run 11 - 2026-12-26 15:03
+
+**Command:** `scripts/small_vlm_parity.py lfm3_vl` over `LFM3-VL-2B` (f32): a text question, a photograph, a table, both in
+one chat, and a ten-second video
+
+**Question:** does the vision model read real media as the published code does?
+
+**Finding:** the same 40 tokens and prompt lengths on all five, alone, on a kept prefix and all at once. The log-probabilities
+are within 0.0083 for the table, 0.049 for the video, and 0.40 for the photograph, a JPEG, which the two decode to
+slightly different pixels: as a PNG it is within 0.020. The first try
+seemed to differ after 2 to 23 tokens: the published `generate` applies the checkpoint's repetition penalty. The script
+turns it off now.
+
+llama.cpp's converter writes the same 139 projector tensors to the byte. It also puts the checkpoint's sampling defaults in
+the projector file, for every family, which ours left out; it writes them now.

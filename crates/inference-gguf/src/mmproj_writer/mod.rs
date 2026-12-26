@@ -8,6 +8,7 @@ mod granite;
 mod idefics3;
 mod internvl;
 mod lfm2_vl;
+mod lfm3_vl;
 mod llama4;
 mod minimax_m3;
 mod moonvit;
@@ -29,7 +30,10 @@ use inference_tensor::safetensors::MmapedSafetensors;
 use inference_tensor::{DType, Device, Tensor};
 use serde_json::Value as Json;
 
-use crate::{fish_realtime_bindings, hf_convert::Layout};
+use crate::{
+    fish_realtime_bindings,
+    hf_convert::{Layout, metadata::sampling_metadata},
+};
 
 const PREPROCESSOR_CONFIG: &str = "preprocessor_config.json";
 const PROCESSOR_CONFIG: &str = "processor_config.json";
@@ -953,7 +957,7 @@ pub(crate) fn push_siglip_encoder(
 
 // families by the checkpoint's `architectures[0]`
 type SpecBuilder = fn(&Checkpoint) -> Result<MmprojSpec>;
-const FAMILIES: [(&str, SpecBuilder); 61] = [
+const FAMILIES: [(&str, SpecBuilder); 62] = [
     (
         "AudioFlamingo3ForConditionalGeneration",
         whisper::audio_flamingo3_mmproj_spec,
@@ -1042,6 +1046,10 @@ const FAMILIES: [(&str, SpecBuilder); 61] = [
     (
         "Lfm2VlForConditionalGeneration",
         lfm2_vl::lfm2_vl_mmproj_spec,
+    ),
+    (
+        "Lfm3VlForConditionalGeneration",
+        lfm3_vl::lfm3_vl_mmproj_spec,
     ),
     ("Llama4ForConditionalGeneration", llama4::llama4_mmproj_spec),
     (
@@ -1358,11 +1366,12 @@ fn write_spec(
             "general.type".to_string(),
             Value::String(MMPROJ_TYPE.to_string()),
         ),
-        (
-            "general.file_type".to_string(),
-            Value::U32(file_type_id(matrix_type, &pairs)),
-        ),
     ];
+    metadata.extend(sampling_metadata(checkpoint.dir()));
+    metadata.push((
+        "general.file_type".to_string(),
+        Value::U32(file_type_id(matrix_type, &pairs)),
+    ));
     metadata.extend(spec.metadata.iter().cloned());
     metadata.push((
         "general.quantization_version".to_string(),

@@ -2525,6 +2525,7 @@ mod tests {
             MultimodalLoaderType::KimiK3Vl,
             MultimodalLoaderType::Llama4,
             MultimodalLoaderType::Lfm2Vl,
+            MultimodalLoaderType::Lfm3Vl,
             MultimodalLoaderType::MinimaxM3Vl,
             MultimodalLoaderType::Mistral3,
             MultimodalLoaderType::MuseGlimmer,

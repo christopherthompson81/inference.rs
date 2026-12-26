@@ -44,6 +44,7 @@ fn auto_loader_reports_encoder_cache_capability() {
         ("LlavaNextForConditionalGeneration", true),
         ("LlavaForConditionalGeneration", true),
         ("Lfm2VlForConditionalGeneration", false),
+        ("Lfm3VlForConditionalGeneration", true),
         ("MllamaForConditionalGeneration", true),
         ("Qwen2VLForConditionalGeneration", true),
         ("Idefics3ForConditionalGeneration", true),

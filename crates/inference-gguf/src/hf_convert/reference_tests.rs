@@ -191,6 +191,7 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
             "published_tiny/starcoder",
             "published_tiny/xverse",
             "small_vlm_tiny/glm5v",
+            "small_vlm_tiny/lfm3_vl",
             "small_vlm_tiny/ling3_vl",
             "small_vlm_tiny/mimo_v2_mm",
             "small_vlm_tiny/mistral_small4",
@@ -206,6 +207,7 @@ fn a_tiny_projector_is_written_as_llama_cpp_writes_it() {
         "nemochonk_tiny/score",
         "small_vlm_tiny/glm5v",
         "small_vlm_tiny/kimi_k3",
+        "small_vlm_tiny/lfm3_vl",
         "small_vlm_tiny/ling3_vl",
     ];
     assert_same(&models, projector_differences);

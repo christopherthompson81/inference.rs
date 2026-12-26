@@ -370,8 +370,8 @@ class SmallVlm:
         inputs = {name: value.to(self.device) if torch.is_tensor(value) else value for name, value in inputs.items()}
         if "pixel_values" in inputs:
             inputs["pixel_values"] = inputs["pixel_values"].to(self.dtype)
-        out = self.model.generate(**inputs, max_new_tokens=steps, do_sample=False, output_logits=True,
-                                  return_dict_in_generate=True)
+        out = self.model.generate(**inputs, max_new_tokens=steps, do_sample=False, repetition_penalty=1.0,
+                                  output_logits=True, return_dict_in_generate=True)
         tokens = out.sequences[0, -len(out.logits):].tolist()
         values = [logits[0].float().log_softmax(-1).topk(top) for logits in out.logits]
         return [(token, list(zip(v.indices.tolist(), v.values.tolist()))) for token, v in zip(tokens, values)]
@@ -3688,6 +3688,176 @@ class Ling3Vl(SmallVlm):
         }
 
 
+def with_pillow(_, image, size, resample, **__):
+    whole = image.flatten(0, -4)
+    shape = (size.width, size.height)
+    resized = [Image.fromarray(one.permute(1, 2, 0).byte().numpy()).resize(shape, resample) for one in whole]
+    return torch.stack([torch.from_numpy(np.array(one)).permute(2, 0, 1) for one in resized]).unflatten(
+        0, image.shape[:-3])
+
+
+class Lfm3Vl(SmallVlm):
+    # replaced in this order
+    SPECIALS = {"<|begin|>": "<|startoftext|>", "<|end|>": "<|im_end|>", "[gMASK]": "<|im_start|>",
+                "<|user|>": "<|vision_start|>", "<|endoftext|>": "<|vision_end|>", "<|observation|>": "<|image|>"}
+    ADDED = ["<|video|>"]
+    PAD, ENDS = "<|pad|>", ["<|im_end|>"]
+    GGUF_PRE = "lfm2"
+    WIDTH, TOWER_HEADS, TOWER_KV_HEADS, TOWER_FF, PATCH = 32, 2, 1, 48, 16
+    TOWER_LAYERS = ["conv", "full_attention", "conv", "full_attention"]
+    # the last pair of the first lacks a frame
+    VIDEOS = [{"size": (120, 90), "frames": 5, "sound": None}, {"size": (260, 180), "frames": 4, "sound": None}]
+    # a message with a video names each one's kind, images first
+    CHATS = CHATS + [
+        [("user", [("video", 0)], LONG)],
+        [("user", [0], "What is here?"), ("assistant", [], "Two lines"),
+         ("user", [("image", 1), ("video", 1)], "And in this one?")],
+    ]
+    PACKAGE = "published_lfm3_vl"
+    PIXELS_OF = {
+        "do_convert_rgb": True, "do_normalize": True, "do_rescale": True, "do_resize": True, "image_mean": [0.5] * 3,
+        "image_std": [0.5] * 3, "merge_size": 2, "patch_size": PATCH, "resample": 3, "rescale_factor": 1 / 255,
+        "temporal_patch_size": 2,
+    }
+    PROCESSOR = {
+        "image_processor": PIXELS_OF | {
+            "image_processor_type": "Lfm3VlImageProcessor", "size": {"longest_edge": 16777216, "shortest_edge": 65536}},
+        "processor_class": "Lfm3VlProcessor",
+        "video_processor": PIXELS_OF | {
+            "cap_pixels_per_frame": False, "do_sample_frames": True, "fps": 2.0, "max_frames": 768,
+            "max_video_tokens": 768, "min_frames": 4, "return_metadata": False,
+            "size": {"longest_edge": 25165824, "shortest_edge": 4096}, "video_processor_type": "Lfm3VlVideoProcessor"},
+    }
+
+    def text_config(self):
+        text = {k: v for k, v in published_tiny.LFM3.items() if k not in ("architectures", "auto_map")}
+        return text | {"hidden_size": HIDDEN, "bos_token_id": self.token("<|startoftext|>"),
+                       "eos_token_id": self.token("<|im_end|>"), "pad_token_id": self.token(self.PAD)}
+
+    def config(self):
+        ends = {name: self.text_config()[name] for name in ("bos_token_id", "eos_token_id", "pad_token_id")}
+        return ends | {
+            "architectures": ["Lfm3VlForConditionalGeneration"], "downsample_factor": 2, "dtype": "bfloat16",
+            "image_token_id": self.token("<|image|>"), "model_type": "lfm3_vl", "projector_bias": True,
+            "projector_hidden_act": "gelu", "projector_hidden_size": 80, "projector_layer_norm_eps": 1e-06,
+            "text_config": self.text_config(), "tie_word_embeddings": True, "video_token_id": self.token("<|video|>"),
+            "vision_config": {
+                "conv_kernel_size": 3, "dtype": "bfloat16", "hidden_size": self.WIDTH, "in_channels": 3,
+                "initializer_range": 0.02, "intermediate_size": self.TOWER_FF, "layer_types": self.TOWER_LAYERS,
+                "model_type": "lfm3_vl_vision", "norm_eps": 1e-05, "num_attention_heads": self.TOWER_HEADS,
+                "num_hidden_layers": len(self.TOWER_LAYERS), "num_key_value_heads": self.TOWER_KV_HEADS,
+                "patch_size": self.PATCH, "rope_parameters": {"rope_theta": 1000000.0, "rope_type": "axial"},
+                "spatial_merge_size": 2, "temporal_patch_size": 2,
+            },
+            "vision_end_token_id": self.token("<|vision_end|>"), "vision_start_token_id": self.token("<|vision_start|>"),
+        }
+
+    def weights(self):
+        c, width, ff, tower = self.config(), self.WIDTH, self.TOWER_FF, "model.vision_tower"
+        head = width // self.TOWER_HEADS
+        t = {name.replace("model.", "model.language_model.", 1): value
+             for name, value in published_tiny.lfm3_weights(c["text_config"]).items()}
+        # the head is tied to it: no answer holds a placeholder
+        t["model.language_model.embed_tokens.weight"][[c["image_token_id"], c["video_token_id"]]] = 0
+        t |= {f"{tower}.patchifier.weight": rand(width, 6 * self.PATCH**2, std=0.05),
+              f"{tower}.embedding_norm.weight": norm(width)}
+        for layer, kind in enumerate(self.TOWER_LAYERS):
+            p = f"{tower}.layers.{layer}"
+            t |= {f"{p}.operator_norm.weight": norm(width), f"{p}.ffn_norm.weight": norm(width),
+                  f"{p}.feed_forward.w1.weight": rand(ff, width, std=0.3),
+                  f"{p}.feed_forward.w2.weight": rand(width, ff, std=0.3),
+                  f"{p}.feed_forward.w3.weight": rand(ff, width, std=0.3)}
+            if kind == "conv":
+                t |= {f"{p}.conv.in_proj.weight": rand(3 * width, width, std=0.3),
+                      f"{p}.conv.spatial_conv.weight": rand(width, 1, 3, 3, std=0.5),
+                      f"{p}.conv.out_proj.weight": rand(width, width, std=0.3)}
+                continue
+            kv = head * self.TOWER_KV_HEADS
+            shapes = {"q_proj": (width, width), "k_proj": (kv, width), "v_proj": (kv, width), "out_proj": (width, width)}
+            t |= {f"{p}.self_attn.{name}.weight": rand(*shape, std=0.4) for name, shape in shapes.items()}
+            t |= {f"{p}.self_attn.{name}_layernorm.weight": 1.5 * norm(head) for name in "qk"}
+        projector = "model.multi_modal_projector"
+        return t | layer_norm(f"{projector}.layer_norm", width) \
+            | linear_weights(f"{projector}.linear_1", c["projector_hidden_size"], 4 * width, std=0.2) \
+            | linear_weights(f"{projector}.linear_2", c["text_config"]["hidden_size"], c["projector_hidden_size"], std=0.3)
+
+    def write_processor(self):
+        (self.out / "processor_config.json").write_text(json.dumps(self.PROCESSOR, indent=1) + "\n")
+        shutil.copy(self.remote / "chat_template.jinja", self.out / "chat_template.jinja")
+        (self.out / "generation_config.json").write_text(json.dumps({"eos_token_id": [self.token(end) for end in self.ENDS]}) + "\n")
+        self.edit_tokenizer_config(add_bos_token=False, bos_token="<|startoftext|>", eos_token="<|im_end|>",
+                                   pad_token=self.PAD)
+
+    def described(self, turns):
+        named = lambda shown: "media" if any(isinstance(item, tuple) for item in shown) else "images"
+        return [{"role": role, named(shown): shown, "text": text} for role, shown, text in turns]
+
+    def messages(self, turns, images):
+        kind = lambda item: item[0] if isinstance(item, tuple) else "image"
+        parts = lambda shown, text: [{"type": kind(item)} for item in shown] + [{"type": "text", "text": text}]
+        return [{"role": role, "content": parts(shown, text) if shown else text} for role, shown, text in turns]
+
+    def pixels(self, image):
+        return self.processor.image_processor([image], return_tensors="pt")["pixel_values"]
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer
+
+        self.modeling, images, films, processing = (
+            published(self.PACKAGE, self.remote, module)
+            for module in ("modeling_lfm3_vl", "image_processing_lfm3_vl", "video_processing_lfm3_vl", "processing_lfm3_vl"))
+        config = published(self.PACKAGE, self.remote, "configuration_lfm3_vl").Lfm3VlConfig.from_pretrained(self.out)
+
+        transformers.image_processing_backends.TorchvisionBackend.resize = with_pillow
+        self.load_model(self.modeling.Lfm3VlForConditionalGeneration, dtype, device, config=config, **kwargs)
+        self.towers, self.image_token = self.modeling, config.image_token_id
+        settings = lambda section: {k: v for k, v in self.PROCESSOR[section].items() if not k.endswith("_type")}
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        self.processor = processing.Lfm3VlProcessor(
+            images.Lfm3VlImageProcessor(**settings("image_processor")), self.tokenizer,
+            films.Lfm3VlVideoProcessor(**settings("video_processor")),
+            chat_template=(self.out / "chat_template.jinja").read_text())
+
+    def film(self, i):
+        """A video's frames, all of them kept, and what says when they were."""
+        video = self.VIDEOS[i]
+        frames = footage(video["size"], video["frames"]).transpose(0, 3, 1, 2)
+        return frames, {"total_num_frames": len(frames), "fps": 2.0, "frames_indices": list(range(len(frames)))}
+
+    def inputs(self, turns, images):
+        text = self.processor.apply_chat_template(self.messages(turns, images), tokenize=False, add_generation_prompt=True)
+        media = [item if isinstance(item, tuple) else ("image", item) for _, shown, _ in turns for item in shown]
+        shown = [images[i] for kind, i in media if kind == "image"]
+        films = [self.film(i) for kind, i in media if kind == "video"]
+        filmed = {"videos": [frames for frames, _ in films], "video_metadata": [about for _, about in films],
+                  "do_sample_frames": False} if films else {}
+        seen = dict(self.processor(text=[text], images=shown or None, return_tensors="pt", **filmed))
+        return {name: value for name, value in seen.items() if torch.is_tensor(value)}
+
+    def model_mistakes(self):
+        kinds, tower, images = self.towers, self.model.model.vision_tower, self.processor.image_processor
+        columns_first = lambda forward: lambda rotary, x, places: forward(rotary, x, places.flip(-1))
+        by_cells = lambda forward: lambda conv, x, frames: forward(
+            conv, x, [[height * width // 2, 2] for height, width in frames])
+        filmed = lambda change: lambda: patched(self, "film", lambda film: lambda video: change(*film(video)))
+        return {
+            "rows read as columns in the tower": lambda: patched(kinds.Lfm3VlVisionRotaryEmbedding, "forward",
+                                                                 columns_first),
+            "convolutions over the cells in a row": lambda: patched(kinds.Lfm3VlVisionConv2d, "forward", by_cells),
+            "a gate for the values": lambda: patched(
+                kinds.Lfm3VlVisionConv2d, "forward", lambda forward: lambda conv, x, frames: forward(
+                    types.SimpleNamespace(spatial_merge_size=2, spatial_conv=conv.spatial_conv, out_proj=conv.out_proj,
+                                          in_proj=lambda x: conv.in_proj(x).roll(x.shape[-1], -1)), x, frames)),
+            "no norm before the merger": lambda: patched(self.model.model.multi_modal_projector, "layer_norm",
+                                                         lambda _: torch.nn.Identity()),
+            "no norm after the patches": lambda: patched(tower, "embedding_norm", lambda _: torch.nn.Identity()),
+            "CLIP's normalization": lambda: patched(images, "image_mean", lambda _: CLIP_MEAN),
+            "a bilinear resize": lambda: patched(images, "resample", lambda _: Image.Resampling.BILINEAR),
+            "frames backwards": filmed(lambda frames, about: (frames[::-1].copy(), about)),
+            "a video at half its rate": filmed(lambda frames, about: (frames, about | {"fps": 1.0})),
+        }
+
+
 class KimiK3(SmallVlm):
     """Its published code needs a GPU package for KDA, for which `published_tiny_reference` has a stand-in, and encodes
     chats without a template."""
@@ -5275,7 +5445,7 @@ REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl, "se
                  "cogvlm": CogVlm, "cogvlm2": CogVlm2, "internvl": InternVl, "phi4_vision": Phi4Vision,
                  "internvl_internlm2": InternVlInternLm2, "dots_ocr": DotsOcr, "step3_vl": Step3Vl,
                  "step3p7": Step3p7, "ling3_vl": Ling3Vl, "mimo_v2_mm": MimoV2Omni, "kimi_k3": KimiK3,
-                 "glm5v": Glm5v}
+                 "glm5v": Glm5v, "lfm3_vl": Lfm3Vl}
 
 
 def answered(vlm, images):

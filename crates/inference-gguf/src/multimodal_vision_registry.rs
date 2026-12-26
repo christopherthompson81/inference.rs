@@ -35,6 +35,7 @@ use super::{
     },
     lfm2_audio_bindings::{self, build_lfm2_audio_bindings, synthesize_lfm2_audio_config},
     lfm2_vl_bindings::build_lfm2_vl_bindings,
+    lfm3_vl_bindings::{self, build_lfm3_vl_bindings, synthesize_lfm3_vl_config},
     lighton_ocr_bindings::{self, build_lighton_ocr_bindings, synthesize_lighton_ocr_config},
     ling3_vl_bindings::{self, build_ling3_vl_bindings, synthesize_ling3_vl_config},
     llama4_bindings::build_llama4_bindings,
@@ -114,6 +115,7 @@ pub enum NativeMultimodalGgufFamily {
     Llama4,
     Lfm2Audio,
     Lfm2Vl,
+    Lfm3Vl,
     MiniCpmV,
     MinimaxM3Vl,
     MERaLiON2,
@@ -220,6 +222,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::Ultravox
                 | NativeMultimodalGgufFamily::VoxtralChat
                 | NativeMultimodalGgufFamily::YoutuVl
+                | NativeMultimodalGgufFamily::Lfm3Vl
                 | NativeMultimodalGgufFamily::Ling3Vl
                 | NativeMultimodalGgufFamily::MimoV2Mm
                 | NativeMultimodalGgufFamily::Dots3NoteMm
@@ -262,6 +265,7 @@ impl NativeMultimodalGgufFamily {
             Self::Llama4 => MultimodalLoaderType::Llama4,
             Self::Lfm2Audio => MultimodalLoaderType::Lfm2Audio,
             Self::Lfm2Vl => MultimodalLoaderType::Lfm2Vl,
+            Self::Lfm3Vl => MultimodalLoaderType::Lfm3Vl,
             Self::MiniCpmV => MultimodalLoaderType::MiniCpmV,
             Self::MinimaxM3Vl => MultimodalLoaderType::MinimaxM3Vl,
             Self::MERaLiON2 => MultimodalLoaderType::MERaLiON2,
@@ -335,6 +339,7 @@ impl NativeMultimodalGgufFamily {
             Self::CogVlm => synthesize_cogvlm_config(archive).map(Some),
             Self::SenseNovaU1 => synthesize_sensenova_u1_config(archive).map(Some),
             Self::YoutuVl => synthesize_youtu_vl_config(archive).map(Some),
+            Self::Lfm3Vl => synthesize_lfm3_vl_config(archive).map(Some),
             Self::Ling3Vl => synthesize_ling3_vl_config(archive).map(Some),
             Self::MimoV2Mm => synthesize_mimo_v2_mm_config(archive).map(Some),
             Self::Dots3NoteMm => synthesize_dots3_note_mm_config(archive).map(Some),
@@ -358,6 +363,7 @@ impl NativeMultimodalGgufFamily {
             | Self::HiggsAudio
             | Self::Lfm2Audio
             | Self::Lfm2Vl
+            | Self::Lfm3Vl
             | Self::MERaLiON2
             | Self::MiniCpmV
             | Self::MinimaxM3Vl
@@ -446,6 +452,7 @@ impl NativeMultimodalGgufFamily {
             Self::Llama4 => build_llama4_bindings(archive),
             Self::Lfm2Audio => build_lfm2_audio_bindings(archive),
             Self::Lfm2Vl => build_lfm2_vl_bindings(archive),
+            Self::Lfm3Vl => build_lfm3_vl_bindings(archive),
             Self::InternVl | Self::InternVlInternLm => build_internvl_bindings(archive),
             Self::DotsOcr => build_dots_ocr_bindings(archive),
             Self::JanusPro => build_janus_pro_bindings(archive),
@@ -477,7 +484,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 66] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 67] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,
@@ -678,6 +685,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 66] = [
         youtu_vl_bindings::PROJECTOR,
         youtu_vl_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::YoutuVl,
+    ),
+    (
+        lfm3_vl_bindings::PROJECTOR,
+        lfm3_vl_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Lfm3Vl,
     ),
     (
         ling3_vl_bindings::PROJECTOR,
@@ -1042,6 +1054,12 @@ mod tests {
                 "youtuvl",
                 NativeMultimodalGgufFamily::YoutuVl,
                 RopePairing::Adjacent,
+            ),
+            (
+                "lfm3",
+                "lfm3vl",
+                NativeMultimodalGgufFamily::Lfm3Vl,
+                RopePairing::HalfSplit,
             ),
             (
                 "bailingmoe3",

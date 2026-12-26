@@ -113,6 +113,53 @@ pub fn smart_resize(
     Ok((h, w))
 }
 
+/// The frames of a video, and the pixels they may have together.
+pub struct VideoSizing {
+    pub num_frames: usize,
+    pub temporal_patch: usize,
+    pub pixels: RangeInclusive<usize>,
+}
+
+/// HF Qwen3-VL's `smart_resize` of a video's frames.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(clippy::cast_precision_loss)]
+pub fn smart_resize_video(
+    (mut height, mut width): (usize, usize),
+    factor: usize,
+    sizing: &VideoSizing,
+) -> Result<(usize, usize)> {
+    if height < factor || width < factor {
+        let scale = (factor as f64 / height as f64).max(factor as f64 / width as f64);
+        height = (height as f64 * scale) as usize;
+        width = (width as f64 * scale) as usize;
+    }
+    let ratio = height.max(width) as f64 / height.min(width) as f64;
+    if ratio.is_nan() || ratio > MAX_ASPECT_RATIO {
+        inference_tensor::bail!(
+            "absolute aspect ratio must be smaller than {MAX_ASPECT_RATIO}, got {ratio:.2}"
+        );
+    }
+    let nearest =
+        |side: usize, step: usize| (side as f64 / step as f64).round_ties_even() as usize * step;
+    let (h, w) = (nearest(height, factor), nearest(width, factor));
+    let frames = nearest(sizing.num_frames, sizing.temporal_patch).max(sizing.temporal_patch);
+    let volume = (sizing.num_frames * height * width) as f64;
+    let (min_pixels, max_pixels) = (*sizing.pixels.start(), *sizing.pixels.end());
+    if frames * h * w > max_pixels {
+        let beta = (volume / max_pixels as f64).sqrt();
+        let side = |side: usize| {
+            ((side as f64 / beta / factor as f64).floor() as usize * factor).max(factor)
+        };
+        return Ok((side(height), side(width)));
+    }
+    if frames * h * w < min_pixels {
+        let beta = (min_pixels as f64 / volume).sqrt();
+        let side = |side: usize| (side as f64 * beta / factor as f64).ceil() as usize * factor;
+        return Ok((side(height), side(width)));
+    }
+    Ok((h, w))
+}
+
 pub struct Qwen2VLVisionModel {
     blocks: Vec<VisionBlock>,
     patch_merger: PatchMerger,
@@ -339,6 +386,22 @@ mod tests {
             .zip(&full)
             .fold(0f32, |most, (a, b)| most.max((a - b).abs()));
         assert!(worst < 0.03 * largest, "{worst} of {largest}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_videos_pixels_are_budgeted_over_all_its_frames() -> Result<()> {
+        let sizing = |num_frames| VideoSizing {
+            num_frames,
+            temporal_patch: 2,
+            pixels: 4096..=25_165_824,
+        };
+        assert_eq!(smart_resize_video((640, 480), 32, &sizing(16))?, (640, 480));
+        assert_eq!(
+            smart_resize_video((704, 1280), 32, &sizing(64))?,
+            (448, 832)
+        );
+        assert!(smart_resize_video((0, 640), 32, &sizing(4)).is_err());
         Ok(())
     }
 }

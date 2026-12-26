@@ -778,6 +778,7 @@ fn loader_hint_from_config_object(
     match config_model_type(object)? {
         Some("mistral3") => Ok(Some(NormalLoaderType::Mistral)),
         Some("lfm2_vl") => Ok(Some(NormalLoaderType::Lfm2)),
+        Some("lfm3_vl") => Ok(Some(NormalLoaderType::Lfm3)),
         Some("qwen3_5" | "qwen3_5_text") => Ok(Some(NormalLoaderType::Qwen3_5)),
         Some("qwen3_5_moe" | "qwen3_5_moe_text") => Ok(Some(NormalLoaderType::Qwen3_5Moe)),
         _ => Ok(None),
@@ -788,6 +789,7 @@ fn normal_loader_from_architecture(architecture: &str) -> anyhow::Result<NormalL
     match architecture {
         "Mistral3ForConditionalGeneration" => return Ok(NormalLoaderType::Mistral),
         "Lfm2VlForConditionalGeneration" => return Ok(NormalLoaderType::Lfm2),
+        "Lfm3VlForConditionalGeneration" => return Ok(NormalLoaderType::Lfm3),
         "Qwen3_5ForConditionalGeneration" | "Qwen3_5ForCausalLM" => {
             return Ok(NormalLoaderType::Qwen3_5);
         }
@@ -809,6 +811,7 @@ fn normal_loader_from_architecture(architecture: &str) -> anyhow::Result<NormalL
 enum NestedTextConfig {
     Mistral3,
     Lfm2Vl,
+    Lfm3Vl,
     Qwen35,
     Qwen35Moe,
 }
@@ -825,6 +828,7 @@ impl ExternalConfigShape {
         match self {
             Self::Nested(NestedTextConfig::Mistral3) => NormalLoaderType::Mistral,
             Self::Nested(NestedTextConfig::Lfm2Vl) => NormalLoaderType::Lfm2,
+            Self::Nested(NestedTextConfig::Lfm3Vl) => NormalLoaderType::Lfm3,
             Self::Nested(NestedTextConfig::Qwen35) | Self::Qwen35Text => NormalLoaderType::Qwen3_5,
             Self::Nested(NestedTextConfig::Qwen35Moe) | Self::Qwen35MoeText => {
                 NormalLoaderType::Qwen3_5Moe
@@ -836,6 +840,7 @@ impl ExternalConfigShape {
         match self {
             Self::Nested(NestedTextConfig::Mistral3) => "Mistral3",
             Self::Nested(NestedTextConfig::Lfm2Vl) => "LFM2-VL",
+            Self::Nested(NestedTextConfig::Lfm3Vl) => "LFM3-VL",
             Self::Nested(NestedTextConfig::Qwen35) | Self::Qwen35Text => "Qwen3.5",
             Self::Nested(NestedTextConfig::Qwen35Moe) | Self::Qwen35MoeText => "Qwen3.5 MoE",
         }
@@ -854,6 +859,9 @@ fn external_config_shape(
     }
     if architecture == Some("Lfm2VlForConditionalGeneration") || model_type == Some("lfm2_vl") {
         return Ok(Some(ExternalConfigShape::Nested(NestedTextConfig::Lfm2Vl)));
+    }
+    if architecture == Some("Lfm3VlForConditionalGeneration") || model_type == Some("lfm3_vl") {
+        return Ok(Some(ExternalConfigShape::Nested(NestedTextConfig::Lfm3Vl)));
     }
     if architecture == Some("Qwen3_5ForConditionalGeneration") || model_type == Some("qwen3_5") {
         return Ok(Some(ExternalConfigShape::Nested(NestedTextConfig::Qwen35)));
