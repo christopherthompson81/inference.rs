@@ -31,6 +31,8 @@ struct RecordingWeights(
     Arc<HashMap<String, Vec<usize>>>,
     // seed each tensor from its name, so the weights do not depend on the order the constructor asks for them
     bool,
+    // tensors under this prefix are zeros, for a tower of a fixed published size the test never runs
+    Option<String>,
 );
 
 impl RecordingWeights {
@@ -43,6 +45,7 @@ impl RecordingWeights {
             Arc::new(absent.iter().map(|name| name.to_string()).collect()),
             Arc::new(shapes),
             seed_by_name,
+            None,
         )
     }
 }
@@ -60,6 +63,11 @@ impl SimpleBackend for RecordingWeights {
         let (rng, seen) = &mut *guard;
         if let Some(t) = seen.get(name) {
             return Ok(t.clone());
+        }
+        if (self.4.as_ref()).is_some_and(|unused| name.starts_with(unused)) {
+            let t = Tensor::zeros(s, dtype, &Device::Cpu)?;
+            seen.insert(name.to_string(), t.clone());
+            return t.to_device(dev);
         }
         let normal = Normal::new(0f32, WEIGHT_STD).map_err(inference_tensor::Error::wrap)?;
         let mut named = self
@@ -120,6 +128,18 @@ pub fn record_checkpoint_seeded_by_name(
     record(files, num_layers, absent, HashMap::new(), true, build)
 }
 
+/// As [`record_checkpoint_seeded_by_name`], with zeros for the tensors under `unused`.
+pub fn record_checkpoint_with_zeros(
+    files: &[&Path],
+    num_layers: usize,
+    unused: &str,
+    build: impl FnOnce(ShardedVarBuilder, NormalLoadingMetadata) -> CandleResult<()>,
+) -> anyhow::Result<tempfile::TempDir> {
+    let mut weights = RecordingWeights::new(&[], HashMap::new(), true);
+    weights.4 = Some(unused.to_string());
+    record_with(files, num_layers, weights, build)
+}
+
 /// As [`record_checkpoint_seeded_by_name`], with the shapes of tensors the loader inspects before reading them.
 pub fn record_checkpoint_seeded_with_shapes(
     files: &[&Path],
@@ -150,11 +170,20 @@ fn record(
     seed_by_name: bool,
     build: impl FnOnce(ShardedVarBuilder, NormalLoadingMetadata) -> CandleResult<()>,
 ) -> anyhow::Result<tempfile::TempDir> {
+    let weights = RecordingWeights::new(absent, shapes, seed_by_name);
+    record_with(files, num_layers, weights, build)
+}
+
+fn record_with(
+    files: &[&Path],
+    num_layers: usize,
+    weights: RecordingWeights,
+    build: impl FnOnce(ShardedVarBuilder, NormalLoadingMetadata) -> CandleResult<()>,
+) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in files {
         std::fs::copy(file, dir.path().join(file.file_name().unwrap()))?;
     }
-    let weights = RecordingWeights::new(absent, shapes, seed_by_name);
     let metadata = NormalLoadingMetadata {
         paged_kv: None,
         mapper: DeviceMapSetting::dummy().into_mapper(

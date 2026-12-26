@@ -3140,3 +3140,18 @@ alternated twice; `VULKAN_KIT_PROFILE=1` runs for per-kernel time.
 
 **Reading:** lossless on the FP8 linears and level at decode; prefill pays ~10% for f16 matrix cores over int8, as CUDA's
 native path does (Run 97). Closing it would take an E4M3-reading matmul at int8 rate, which has no exact form.
+
+## Run 117 - 2026-12-25 23:27 to 23:40
+
+**Question (#1688):** do Gemma 3n and Gemma 4 hear audio on Vulkan as on the CPU, end to end? No test covered their audio
+towers on any device, and no real checkpoint of either is on this disk, so tiny random-weight ones only.
+
+**Command:** `cargo nextest run -p inference --features cuda,vulkan --test integration -E 'test(/^gemma_audio_tiny::/)'`:
+2.25 s of a 440 Hz and of an 1870 Hz tone through feature extraction, tower and decoder; 6 greedy tokens against the CPU.
+
+**Finding:** yes, nothing to fix. The same tokens on Vulkan and on CUDA, log-probabilities within 1.5e-3 of the CPU's (Gemma
+3n; Gemma 4 within the test's 2e-2); the two tones answer differently, by 0.3 and more, so the audio does reach the output. The first Gemma 4 run failed on
+the CPU too: the fixture's `audio_seq_length` cut the clip's placeholders to 20 where the tower gives 57. Gemma 3n pads or
+cuts to that count, Gemma 4 does not, and its published 750 is what the longest clip the extractor takes gives.
+
+**Left:** a real checkpoint, and Metal and AMD devices.

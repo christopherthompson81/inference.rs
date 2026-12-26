@@ -7,12 +7,14 @@ use std::path::Path;
 use inference::{
     GgufModelBuilder, LogitsOutput, Model, ModelDType, PromptInput, PromptLogitsRequest,
 };
-use inference_gguf::mmproj_writer::write_mmproj;
+use inference_gguf::{
+    mmproj_writer::write_mmproj, nemotron_transcribe_bindings::write_nemotron_transcribe_audio_gguf,
+};
 use inference_nn::{kv_cache::CPU_KV_F32_ENV, loaders::encode_non_finite_floats};
 use serde_json::Value;
 
 use crate::hf_convert_tiny::{write_spm, write_synthetic_rwkv_vocab};
-use crate::local_attention_tiny::tiny_gemma4;
+use crate::local_attention_tiny::{tiny_gemma4, tiny_llama4};
 use crate::tiny_harness::convert_hf_to_gguf;
 use crate::tiny_models::{
     Fault, Load, Medium, Steps, TinyModel, apart, assert_no_new_faults, media_answer, prompt,
@@ -28,6 +30,8 @@ const MMPROJ_GGUF: &str = "mmproj.gguf";
 const PRE_TOKENIZER: &str = "gpt-2";
 const TOKENIZER: &str = "tokenizer.json";
 const HF_HUB_OFFLINE_ENV: &str = "HF_HUB_OFFLINE";
+// its audio GGUF is not the projector llama.cpp writes
+const TRANSCRIBE: &str = "nemotron_transcribe";
 const RWKV_VOCAB: [&str; 2] = ["rwkv6", "rwkv7"];
 const SENTENCEPIECE: [&str; 3] = ["ernie4_5_moe", "meralion2", "paddleocr_vl"];
 // where to leave each model's checkpoint, GGUF, prompt and logits, for scripts/gguf_sweep_parity.py
@@ -42,6 +46,7 @@ const WITH_CONFIG: &[&str] = &[
     "gemma4",
     "granite4_vision",
     "granite_speech",
+    "llama4",
     "muse_glimmer",
     "paddleocr_vl",
     "plamo2",
@@ -64,11 +69,9 @@ const F16_CONVOLUTIONS: &[&str] = &[
 ];
 const F16_TOLERANCE: f32 = 5e-3;
 
-const NO_PROJECTOR: &str = "our converter has no projector writer for the class";
-const NOT_WRITTEN: &str = "our converter does not write the class";
-const FP8: &str = "our converter does not write FP8 weights";
+const LLAVA: &str = "only llama.cpp's legacy LLaVA scripts write the class, and our reader does not read their layout";
 const TINY_CONFIG: &str = "the tiny config or checkpoint leaves out what the published one states";
-const TINY_NAMES: &str = "the tiny experts are named otherwise than the published ones";
+const TINY_NAMES: &str = "the tiny tensors are named otherwise than the published ones";
 
 const GAPS: &[(&str, &str)] = &[
     (
@@ -76,48 +79,31 @@ const GAPS: &[(&str, &str)] = &[
         "the tiny tokenizer and config give `<sound>` different ids",
     ),
     ("deepseek_ocr write", TINY_CONFIG),
-    ("deepseek_v4_vl write", NO_PROJECTOR),
     ("flash_next write", TINY_CONFIG),
     ("flash_next_vl write", TINY_CONFIG),
-    ("glm4v write", NO_PROJECTOR),
-    ("glm5_next_vl write", NO_PROJECTOR),
-    ("glm5v_built write", NO_PROJECTOR),
-    ("glm_moe_dsa_fp8 write", FP8),
-    ("glm_ocr write", NO_PROJECTOR),
     ("gpt_oss write", TINY_NAMES),
     ("inkling2 write", TINY_NAMES),
     ("inkling2_text write", TINY_NAMES),
-    ("kimi_k25 write", NO_PROJECTOR),
-    ("kimi_k3 write", NO_PROJECTOR),
-    ("kimi_vl write", NO_PROJECTOR),
-    ("kolibri_fp8 write", NOT_WRITTEN),
-    ("laguna_fp8 write", NOT_WRITTEN),
-    ("ling3_fp8 write", NOT_WRITTEN),
-    (
-        "llama4 read",
-        "our converter writes no Llama 4 projector, and the reader wants one",
-    ),
-    ("llava15 write", NO_PROJECTOR),
-    ("llava_next write", NOT_WRITTEN),
-    ("mimo_v2_fp8 write", NOT_WRITTEN),
-    ("minimax_m2_fp8 write", FP8),
-    ("mistral4 write", NOT_WRITTEN),
+    ("llava15 write", LLAVA),
+    ("llava_next write", LLAVA),
+    ("mistral4 write", TINY_NAMES),
     ("muse_glimmer write", TINY_CONFIG),
-    ("nemotron_h_puzzle write", NOT_WRITTEN),
-    ("nemotron_omni write", NO_PROJECTOR),
     (
-        "nemotron_transcribe write",
-        "our converter does not write the decoder under `llm.`; the published pair has tests of its own",
+        "sarvam_mla write",
+        "llama.cpp has no layout for Sarvam's MLA model, and nobody publishes one",
     ),
-    ("sarvam_mla write", NOT_WRITTEN),
-    ("small_vlm/cogvlm2 write", NOT_WRITTEN),
-    ("small_vlm/internvl_hf write", NO_PROJECTOR),
+    (
+        "small_vlm/cogvlm2 write",
+        "llama.cpp's CogVLM layout has as many keys as queries, which CogVLM2's fused projection has not",
+    ),
     (
         "small_vlm/sarashina2_vision answer",
         "llama.cpp's converter leaves out the norm after the merger",
     ),
-    ("spark2_5_fp8 write", NOT_WRITTEN),
-    ("ultravox write", NOT_WRITTEN),
+    (
+        "ultravox write",
+        "llama.cpp converts Ultravox's projector alone, and takes the text model's own GGUF beside it",
+    ),
 ];
 
 async fn scored(model: &Model, medium: Medium) -> anyhow::Result<(Vec<f32>, Steps)> {
@@ -213,7 +199,9 @@ fn write(model: &TinyModel, checkpoint: &Path, out: &Path) -> anyhow::Result<()>
         }
     } else {
         convert_hf_to_gguf(checkpoint, &out.join(TEXT_GGUF), PRE_TOKENIZER)?;
-        if model.medium.is_read() {
+        if model.name == TRANSCRIBE {
+            write_nemotron_transcribe_audio_gguf(checkpoint, &out.join(MMPROJ_GGUF))?;
+        } else if model.medium.is_read() {
             write_mmproj(checkpoint, &out.join(MMPROJ_GGUF), Some("f32"))?;
         }
     }
@@ -309,23 +297,23 @@ async fn a_gguf_answers_as_its_checkpoint() -> anyhow::Result<()> {
     assert_no_new_faults(AT_ONCE, GAPS, faults).await
 }
 
-/// Gemma 4's text half loads without its projector, from a directory and from a cached repository.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_text_gguf_loads_without_its_projector() -> anyhow::Result<()> {
-    unsafe { std::env::set_var(HF_HUB_OFFLINE_ENV, "1") };
-    let checkpoint = tiny_gemma4()?;
-    let hub = tempfile::tempdir()?;
-    let repository = hub.path().join("models--acme--tiny-gemma4");
+async fn load_text_half(
+    checkpoint: tempfile::TempDir,
+    name: &str,
+    hub: &Path,
+) -> anyhow::Result<()> {
+    let repository = hub.join(format!("models--acme--tiny-{name}"));
     let snapshot = repository.join("snapshots/abc123");
     std::fs::create_dir_all(&snapshot)?;
     std::fs::create_dir_all(repository.join("refs"))?;
     std::fs::write(repository.join("refs/main"), "abc123")?;
-    complete_tokenizer("gemma4", checkpoint.path())?;
+    complete_tokenizer(name, checkpoint.path())?;
     convert_hf_to_gguf(checkpoint.path(), &snapshot.join(TEXT_GGUF), PRE_TOKENIZER)?;
-    for name in [&*snapshot.to_string_lossy(), "acme/tiny-gemma4"] {
+    let mut answers = Vec::new();
+    for source in [&*snapshot.to_string_lossy(), &format!("acme/tiny-{name}")] {
         let tokenizer = checkpoint.path().join(TOKENIZER);
-        let model = GgufModelBuilder::new(name, vec![TEXT_GGUF])
-            .from_hf_cache_path(hub.path().to_path_buf())
+        let model = GgufModelBuilder::new(source, vec![TEXT_GGUF])
+            .from_hf_cache_path(hub.to_path_buf())
             .with_dtype(ModelDType::F32)
             .with_load_recipes(false)
             .with_force_cpu()
@@ -333,9 +321,26 @@ async fn a_text_gguf_loads_without_its_projector() -> anyhow::Result<()> {
             .with_tok_model_id(checkpoint.path().to_string_lossy())
             .build()
             .await
-            .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
-        let (logits, _) = scored(&model, Medium::Nothing).await?;
-        assert!(logits.iter().all(|logit| logit.is_finite()), "{name}");
+            .map_err(|e| anyhow::anyhow!("{source}: {e}"))?;
+        answers.push(scored(&model, Medium::Nothing).await?.0);
+    }
+    let whole = crate::tiny_models::load(checkpoint.path(), Medium::Left, Load::default()).await?;
+    let (whole, _) = scored(&whole, Medium::Nothing).await?;
+    for answer in answers {
+        let pairs = whole.iter().zip(&answer);
+        let worst = pairs.map(|(a, b)| (a - b).abs()).max_by(f32::total_cmp);
+        assert!(worst.unwrap_or(f32::NAN) < TOLERANCE, "{name}: {worst:?}");
     }
     Ok(())
+}
+
+/// Gemma 4's and Llama 4's text halves load without their projectors, from a directory and from a cached repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_gguf_loads_without_its_projector() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(HF_HUB_OFFLINE_ENV, "1") };
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    // the first load sets the process's cache
+    let hub = tempfile::tempdir()?;
+    load_text_half(tiny_gemma4()?, "gemma4", hub.path()).await?;
+    load_text_half(tiny_llama4()?, "llama4", hub.path()).await
 }

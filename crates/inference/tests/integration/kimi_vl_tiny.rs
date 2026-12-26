@@ -15,10 +15,9 @@ use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
 
 use crate::tiny_harness::{
-    MoonVitMmprojExportSpec, ReferenceLogits, assert_matches_reference_logits, convert_hf_to_gguf,
-    llama_quantize_golden, near_one as near_one_std, rand_tensor, run_transformers_reference,
-    synthetic_image, trace, transformers_golden, write_extended_tokenizer,
-    write_moonvit_mmproj_gguf,
+    ReferenceLogits, assert_matches_reference_logits, gguf_pair, llama_quantize_golden,
+    near_one as near_one_std, rand_tensor, run_transformers_reference, synthetic_image, trace,
+    transformers_golden, write_extended_tokenizer,
 };
 
 const BASE_TOKENIZER: &str = concat!(
@@ -587,87 +586,6 @@ fn build_tiny_checkpoint(
     Ok((dir, tensors, config))
 }
 
-/// Converts the text side to a `deepseek2` GGUF and writes a llama.cpp-layout `kimivl` or `kimik25`
-/// mmproj GGUF (including `KimiK25Model.permute` on `wq`/`wk` weights & biases for `kimik25`).
-fn export_text_and_mmproj_gguf(
-    hf_dir: &Path,
-    tensors: &HashMap<String, Tensor>,
-    config: &serde_json::Value,
-    is_k25: bool,
-) -> anyhow::Result<(tempfile::TempDir, String, String)> {
-    // Stage a standalone DeepSeekV3 text dir so HfGgufSource converts it to `deepseek2` GGUF.
-    let text_stage = tempfile::tempdir()?;
-    std::fs::copy(
-        hf_dir.join("tokenizer.json"),
-        text_stage.path().join("tokenizer.json"),
-    )?;
-    std::fs::copy(
-        hf_dir.join("tokenizer_config.json"),
-        text_stage.path().join("tokenizer_config.json"),
-    )?;
-    std::fs::write(
-        text_stage.path().join("config.json"),
-        serde_json::to_string_pretty(&config["text_config"])?,
-    )?;
-    let mut text_only: HashMap<String, Tensor> = HashMap::new();
-    for (k, v) in tensors {
-        if let Some(rest) = k.strip_prefix("language_model.") {
-            text_only.insert(rest.to_string(), v.clone());
-        }
-    }
-    inference_tensor::safetensors::save(&text_only, text_stage.path().join("model.safetensors"))?;
-
-    let gguf_dir = tempfile::tempdir()?;
-    let text_file = "text.gguf".to_string();
-    let mmproj_file = "mmproj.gguf".to_string();
-    convert_hf_to_gguf(
-        text_stage.path(),
-        &gguf_dir.path().join(&text_file),
-        "kimi-k2",
-    )?;
-    let (projector, pos_emb_dims, flatten_pos_emb_side, proj_root, proj_l1, proj_l2) = if is_k25 {
-        (
-            "kimik25",
-            Some((V_POS_SIDE, V_POS_SIDE, 4)),
-            None,
-            "mm_projector",
-            "mm_projector.proj.0",
-            "mm_projector.proj.2",
-        )
-    } else {
-        (
-            "kimivl",
-            None,
-            Some(V_POS_SIDE),
-            "multi_modal_projector",
-            "multi_modal_projector.linear_1",
-            "multi_modal_projector.linear_2",
-        )
-    };
-    write_moonvit_mmproj_gguf(
-        &gguf_dir.path().join(&mmproj_file),
-        tensors,
-        &MoonVitMmprojExportSpec {
-            projector_type: projector,
-            v_hidden: V_HIDDEN,
-            v_inter: V_INTER,
-            v_layers: V_LAYERS,
-            v_heads: V_HEADS,
-            v_patch: V_PATCH,
-            v_merge: V_MERGE,
-            t_hidden: T_HIDDEN,
-            pos_emb_dims,
-            flatten_pos_emb_side,
-            fused_qkv_permuted: is_k25,
-            proj_root,
-            proj_l1,
-            proj_l2,
-        },
-    )?;
-
-    Ok((gguf_dir, text_file, mmproj_file))
-}
-
 fn assert_trace_matches(label: &str, a: &[(u32, f32)], b: &[(u32, f32)], tol: f32) {
     assert!(!a.is_empty(), "{label}: empty output");
     crate::tiny_harness::assert_trace_matches(label, a, b, tol);
@@ -706,7 +624,7 @@ async fn kimi_vl_tiny_images_expand_cache_and_match_gguf() -> anyhow::Result<()>
         qk_rope_head_dim: 16,
         seed: 0x4B56_4C01,
     };
-    let (hf_dir, tensors, config) = build_tiny_checkpoint(&spec)?;
+    let (hf_dir, _, _) = build_tiny_checkpoint(&spec)?;
     let hf_model = build_hf_cpu(hf_dir.path(), false).await?;
 
     // (16x24 -> 6x4 patches -> 3x2 = 6 merged tokens) + (16x16 -> 4x4 patches -> 2x2 = 4 merged tokens)
@@ -726,8 +644,7 @@ async fn kimi_vl_tiny_images_expand_cache_and_match_gguf() -> anyhow::Result<()>
     );
 
     // Native GGUF `deepseek2` + `kimivl` mmproj (no base HF repository).
-    let (gguf_dir, text_file, mmproj_file) =
-        export_text_and_mmproj_gguf(hf_dir.path(), &tensors, &config, false)?;
+    let (gguf_dir, text_file, mmproj_file) = gguf_pair(hf_dir.path(), "kimi-k2")?;
     let gguf_model = GgufModelBuilder::new(gguf_dir.path().to_string_lossy(), vec![text_file])
         .with_mmproj_files(vec![mmproj_file])
         .with_tokenizer_json(hf_dir.path().join("tokenizer.json").to_string_lossy())
@@ -755,9 +672,8 @@ async fn kimi_vl_mmproj_llama_quantize_rewrote_loads_as_before() -> anyhow::Resu
         qk_rope_head_dim: 16,
         seed: 0x4B56_4C01,
     };
-    let (hf_dir, tensors, config) = build_tiny_checkpoint(&spec)?;
-    let (gguf_dir, text_file, mmproj_file) =
-        export_text_and_mmproj_gguf(hf_dir.path(), &tensors, &config, false)?;
+    let (hf_dir, _, _) = build_tiny_checkpoint(&spec)?;
+    let (gguf_dir, text_file, mmproj_file) = gguf_pair(hf_dir.path(), "kimi-k2")?;
     let rewritten = llama_quantize_golden(
         "kimi_vl_mmproj_requantized.gguf",
         &gguf_dir.path().join(&mmproj_file),
@@ -792,7 +708,7 @@ async fn kimi_k25_tiny_image_video_cache_and_match_gguf() -> anyhow::Result<()> 
         qk_rope_head_dim: 16,
         seed: 0x4B32_3502,
     };
-    let (hf_dir, tensors, config) = build_tiny_checkpoint(&spec)?;
+    let (hf_dir, _, _) = build_tiny_checkpoint(&spec)?;
     let hf_model = build_hf_cpu(hf_dir.path(), false).await?;
 
     // Non-square image (24x16 -> 4x6 patches -> 2x3 = 6 merged tokens) + cached repeat
@@ -835,8 +751,7 @@ async fn kimi_k25_tiny_image_video_cache_and_match_gguf() -> anyhow::Result<()> 
     assert_eq!(vid_trace.len(), MAX_LEN);
 
     // Native GGUF `deepseek2` + `kimik25` mmproj (with permuted `wq`/`wk` inside fused `attn_qkv`).
-    let (gguf_dir, text_file, mmproj_file) =
-        export_text_and_mmproj_gguf(hf_dir.path(), &tensors, &config, true)?;
+    let (gguf_dir, text_file, mmproj_file) = gguf_pair(hf_dir.path(), "kimi-k2")?;
     let gguf_model = GgufModelBuilder::new(gguf_dir.path().to_string_lossy(), vec![text_file])
         .with_mmproj_files(vec![mmproj_file])
         .with_tokenizer_json(hf_dir.path().join("tokenizer.json").to_string_lossy())

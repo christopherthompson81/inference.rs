@@ -1,12 +1,16 @@
 //! Projector GGUFs in llama.cpp's mmproj layout, written from a checkpoint's own tensors: each family gives a spec (the
 //! file's keys and, per tensor, the checkpoint tensor it is, reshaped or cut), beside the binding that reads it back.
 
+mod deepseek_v4;
 mod gemma;
+mod glm4v;
 mod granite;
 mod idefics3;
+mod internvl;
 mod lfm2_vl;
 mod llama4;
 mod minimax_m3;
+mod moonvit;
 mod muse_glimmer;
 mod ocr;
 mod pixtral;
@@ -115,6 +119,11 @@ pub enum Source {
         channels: usize,
         max_timescale: f64,
     },
+    /// MoonViT3d's fused qkv, its queries and keys regrouped for llama.cpp's 2D RoPE.
+    MoonVitQkv {
+        input: Box<Source>,
+        heads: usize,
+    },
     /// Elementwise `softplus(x) = ln(1 + exp(x))` in f32 (Gemma 4 audio `per_dim_scale`).
     Softplus(Box<Source>),
     /// Converts a 0D scalar tensor into a 1D `[1]` tensor, leaving higher-rank tensors unchanged.
@@ -185,6 +194,13 @@ impl Source {
         }
     }
 
+    pub fn moonvit_qkv(self, heads: usize) -> Self {
+        Self::MoonVitQkv {
+            input: Box::new(self),
+            heads,
+        }
+    }
+
     pub fn select(self, dim: usize, index: usize) -> Self {
         Self::Select {
             input: Box::new(self),
@@ -223,6 +239,7 @@ impl Source {
             | Self::RotaryPermute { input, .. }
             | Self::PartialRotaryPermute { input, .. }
             | Self::VitAxialRopePermute { input, .. }
+            | Self::MoonVitQkv { input, .. }
             | Self::Select { input, .. }
             | Self::SumDim { input, .. }
             | Self::Softplus(input)
@@ -358,6 +375,27 @@ impl Source {
                         .contiguous()?
                         .reshape(orig.as_slice())?
                 }
+            }
+            Self::MoonVitQkv { input, heads } => {
+                let fused = input.materialize(weights)?;
+                let width = fused.dim(0)? / 3;
+                // each head's values go by (y, x) pairs of (cos, sin); llama.cpp wants all of y before x
+                let pairs = width / heads / 4;
+                if pairs * heads * 12 != fused.dim(0)? {
+                    bail!("a fused qkv of {:?} across {heads} heads", fused.dims());
+                }
+                let mut parts = Vec::with_capacity(3);
+                for part in 0..2 {
+                    let rows = fused.narrow(0, part * width, width)?;
+                    parts.push(
+                        rows.reshape((*heads, pairs, 2, 2, ()))?
+                            .permute((0, 2, 1, 3, 4))?
+                            .contiguous()?
+                            .reshape(rows.dims())?,
+                    );
+                }
+                parts.push(fused.narrow(0, 2 * width, width)?);
+                Tensor::cat(&parts, 0)?
             }
             Self::Select { input, dim, index } => input
                 .materialize(weights)?
@@ -813,6 +851,44 @@ pub(crate) fn push_linear(
     }
 }
 
+/// Each `(gguf, checkpoint, role)` linear or norm under the two prefixes.
+pub(crate) fn push_linears(
+    checkpoint: &Checkpoint,
+    tensors: &mut Vec<MmprojTensor>,
+    (gguf_prefix, src_prefix): (&str, &str),
+    names: &[(&str, &str, Role)],
+) {
+    for (gguf, src, role) in names {
+        push_linear(
+            checkpoint,
+            tensors,
+            &format!("{gguf_prefix}.{gguf}"),
+            &format!("{src_prefix}.{src}"),
+            *role,
+        );
+    }
+}
+
+/// Fails for a tensor of the towers, by their prefixes, that the spec leaves out.
+pub(crate) fn require_all_written(
+    checkpoint: &Checkpoint,
+    spec: &MmprojSpec,
+    towers: &[&str],
+) -> Result<()> {
+    let written = spec
+        .tensors
+        .iter()
+        .map(|tensor| tensor.source.root_tensor())
+        .collect::<BTreeSet<_>>();
+    let left = checkpoint.tensor_names().iter().find(|name| {
+        towers.iter().any(|tower| name.starts_with(tower)) && !written.contains(name.as_str())
+    });
+    match left {
+        Some(name) => bail!("no projector tensor for the checkpoint's `{name}`"),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn push_siglip_encoder(
     checkpoint: &Checkpoint,
     tensors: &mut Vec<MmprojTensor>,
@@ -869,10 +945,18 @@ pub(crate) fn push_siglip_encoder(
 
 // families by the checkpoint's `architectures[0]`
 type SpecBuilder = fn(&Checkpoint) -> Result<MmprojSpec>;
-const FAMILIES: [(&str, SpecBuilder); 46] = [
+const FAMILIES: [(&str, SpecBuilder); 58] = [
     (
         "AudioFlamingo3ForConditionalGeneration",
         whisper::audio_flamingo3_mmproj_spec,
+    ),
+    (
+        "BailingMoeV3VLForConditionalGeneration",
+        qwen::ling3_vl_mmproj_spec,
+    ),
+    (
+        "DeepseekV4ForCausalLM",
+        deepseek_v4::deepseek_v4_mmproj_spec,
     ),
     ("DeepseekOCRForCausalLM", ocr::deepseek_ocr_mmproj_spec),
     ("DeepseekOCR2ForCausalLM", ocr::deepseek_ocr2_mmproj_spec),
@@ -889,6 +973,33 @@ const FAMILIES: [(&str, SpecBuilder); 46] = [
     (
         "Gemma4UnifiedForConditionalGeneration",
         gemma::gemma4_unified_mmproj_spec,
+    ),
+    ("Glm4vForConditionalGeneration", glm4v::glm4v_mmproj_spec),
+    ("Glm4vMoeForConditionalGeneration", glm4v::glm4v_mmproj_spec),
+    (
+        "Glm5NextForConditionalGeneration",
+        glm4v::glm5_next_mmproj_spec,
+    ),
+    (
+        "Glm5vForConditionalGeneration",
+        moonvit::kimi_k25_mmproj_spec,
+    ),
+    ("GlmOcrForConditionalGeneration", glm4v::glm4v_mmproj_spec),
+    (
+        "InternVLForConditionalGeneration",
+        internvl::internvl_mmproj_spec,
+    ),
+    (
+        "KimiK25ForConditionalGeneration",
+        moonvit::kimi_k25_mmproj_spec,
+    ),
+    (
+        "KimiK3ForConditionalGeneration",
+        moonvit::kimi_k3_mmproj_spec,
+    ),
+    (
+        "KimiVLForConditionalGeneration",
+        moonvit::kimi_vl_mmproj_spec,
     ),
     (
         "GlmAsrForConditionalGeneration",
@@ -947,6 +1058,10 @@ const FAMILIES: [(&str, SpecBuilder); 46] = [
     (
         "NemotronH_Nano_Omni_Reasoning_V3",
         super::nemotron_omni_bindings::nano_omni_mmproj_spec,
+    ),
+    (
+        "NemotronH_Omni_Reasoning_V3",
+        super::nemotron_omni_bindings::omni_v3_mmproj_spec,
     ),
     (
         "NemotronH_Nano_VL_V2",

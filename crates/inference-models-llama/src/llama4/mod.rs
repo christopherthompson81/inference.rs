@@ -37,13 +37,9 @@ struct Llama4MultiModalProjector {
 }
 
 impl Llama4MultiModalProjector {
-    fn new(cfg: &Llama4Config, vb: ShardedVarBuilder) -> Result<Self> {
+    fn new(in_dim: usize, out_dim: usize, vb: ShardedVarBuilder) -> Result<Self> {
         Ok(Self {
-            linear_1: linear_no_bias(
-                cfg.vision_config.vision_output_dim,
-                cfg.text_config.hidden_size,
-                vb.pp("linear_1"),
-            )?,
+            linear_1: linear_no_bias(in_dim, out_dim, vb.pp("linear_1"))?,
         })
     }
 
@@ -52,10 +48,23 @@ impl Llama4MultiModalProjector {
     }
 }
 
+struct Llama4Vision {
+    model: Llama4VisionModel,
+    projector: Llama4MultiModalProjector,
+}
+
+impl Llama4Vision {
+    /// The tiles' tokens at the text model's width, `(tokens, hidden)`.
+    fn forward(&self, pixel_values: &Tensor) -> Result<Tensor> {
+        let feats = self.model.forward(pixel_values)?;
+        let flat = feats.reshape(((), feats.dim(D::Minus1)?))?;
+        self.projector.forward(&flat)
+    }
+}
+
 pub struct Llama4Model {
     language_model: TextModel,
-    vision_model: Llama4VisionModel,
-    multi_modal_projector: Llama4MultiModalProjector,
+    vision: Option<Llama4Vision>,
     image_token_index: usize,
     encoder_cache: Arc<Mutex<EncoderCacheManager>>,
 }
@@ -69,19 +78,25 @@ impl Llama4Model {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Self> {
         let non_text_vb = vb.clone().without_lora_registry();
-        let vision_model = Llama4VisionModel::new(
-            &cfg.vision_config,
-            non_text_vb.pp("vision_model"),
-            &normal_loading_metadata.real_device,
-            &normal_loading_metadata.mapper.get_comm_for(0)?,
-            &normal_loading_metadata.multi_progress,
-        )?;
-        let multi_modal_projector = Llama4MultiModalProjector::new(
-            cfg,
-            non_text_vb
-                .pp("multi_modal_projector")
-                .set_device(normal_loading_metadata.real_device.clone()),
-        )?;
+        let vision = match &cfg.vision_config {
+            Some(vision) => Some(Llama4Vision {
+                model: Llama4VisionModel::new(
+                    vision,
+                    non_text_vb.pp("vision_model"),
+                    &normal_loading_metadata.real_device,
+                    &normal_loading_metadata.mapper.get_comm_for(0)?,
+                    &normal_loading_metadata.multi_progress,
+                )?,
+                projector: Llama4MultiModalProjector::new(
+                    vision.vision_output_dim,
+                    cfg.text_config.hidden_size,
+                    non_text_vb
+                        .pp("multi_modal_projector")
+                        .set_device(normal_loading_metadata.real_device.clone()),
+                )?,
+            }),
+            None => None,
+        };
         let language_model = TextModel::new(
             &cfg.text_config,
             vb.pp("language_model"),
@@ -92,8 +107,7 @@ impl Llama4Model {
 
         Ok(Self {
             language_model,
-            vision_model,
-            multi_modal_projector,
+            vision,
             image_token_index: cfg.image_token_index,
             encoder_cache: Arc::new(Mutex::new(EncoderCacheManager::new(32))),
         })
@@ -113,6 +127,9 @@ impl Llama4Model {
 
         if let Some(pixel_values) = pixel_values {
             pixel_values.dims4()?;
+            let Some(vision) = &self.vision else {
+                inference_tensor::bail!("this Llama 4 was loaded without its vision tower");
+            };
             let special_image_mask = input_ids
                 .eq(self.image_token_index as f64)?
                 .unsqueeze(D::Minus1)?
@@ -127,9 +144,7 @@ impl Llama4Model {
                 if args.packed_prefill {
                     inference_tensor::bail!("packed Llama4 media input has no image hashes");
                 }
-                let feats = self.vision_model.forward(&pixel_values)?;
-                let flat = feats.reshape(((), feats.dim(D::Minus1)?))?;
-                (self.multi_modal_projector.forward(&flat)?, None)
+                (vision.forward(&pixel_values)?, None)
             } else {
                 if args.image_hashes.len() != args.tile_counts.len()
                     || args.image_hashes.len() != args.image_token_counts.len()
@@ -192,9 +207,7 @@ impl Llama4Model {
                 }
                 for &index in &miss_indices {
                     let pv = pixel_values.narrow(0, offsets[index], args.tile_counts[index])?;
-                    let feats = self.vision_model.forward(&pv)?;
-                    let flat = feats.reshape(((), feats.dim(D::Minus1)?))?;
-                    let output = self.multi_modal_projector.forward(&flat)?;
+                    let output = vision.forward(&pv)?;
                     if output.dim(0)? != args.image_token_counts[index] {
                         inference_tensor::bail!(
                             "Llama4 image encoder returned {} rows for {} placeholders",
@@ -277,13 +290,15 @@ impl IsqModel for Llama4Model {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
 
-        uvb.pp("multi_modal_projector")
-            .pp("linear_1")
-            .add(&self.multi_modal_projector.linear_1);
         uvb.pp("language_model")
             .extend(self.language_model.residual_tensors());
-        uvb.pp("vision_model")
-            .extend(self.vision_model.residual_tensors());
+        if let Some(vision) = &self.vision {
+            uvb.pp("multi_modal_projector")
+                .pp("linear_1")
+                .add(&vision.projector.linear_1);
+            uvb.pp("vision_model")
+                .extend(vision.model.residual_tensors());
+        }
 
         uvb.to_safetensors()
     }

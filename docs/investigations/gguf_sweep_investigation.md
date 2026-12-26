@@ -138,3 +138,63 @@ converter writes an empty projector for `small_vlm/internvl_hf`, whose names lac
 
 `small_vlm/sarashina2_vision` with a picture: llama.cpp's converter drops `norm.*`, the norm after the merger. The fixture's
 Python without that norm gives what we do from the file, so the reader is right and the file is not.
+
+## Run 10 - 2026-12-25 23:15 to 23:29
+
+The converter's gaps, part 1. Which of the refused classes can be written as llama.cpp writes them? Read first, then
+`cargo nextest run -p inference-gguf -E 'test(/hf_convert/)'`, a new test holding our conversion to the GGUFs llama.cpp's
+converter made of 12 committed checkpoints: the same metadata, types, shapes and bytes.
+
+Written now: Mistral Small 4, Kolibri, Laguna, Ling 3 (and its VL), MiMo V2, Spark 2.5, Nemotron-H Puzzle, Nemotron
+Transcribe's decoder, and FP8 weights of every class. FP8 becomes floats: scales a block, a row, a tensor or, in MiMo V2, a
+training rank at a time.
+
+First run: 12 of 12 the same, but for DeepSeek's sparse attention `indexer.proj`, which llama.cpp keeps in F32 and we wrote
+in the checkpoint's type. Fixed for GLM-5 and DeepSeek V3.2 too.
+
+llama.cpp has two answers for FP8: floats, or, without `--outtype` and with a scale a tensor or a row, E4M3 as stored beside
+its `.scale`. We write the first only. Blockwise scales, the common kind, it turns into floats as well.
+
+Not written:
+
+| class | why |
+|---|---|
+| LLaVA 1.5, LLaVA-NeXT | not registered in `convert_hf_to_gguf.py`; only the legacy scripts write them, and we have no reader for that layout |
+| CogVLM2 | llama.cpp's CogVLM has a fused qkv with as many keys as queries, which this decoder has not |
+| Sarvam's MLA model | llama.cpp has the 30B class only |
+| Ultravox's text half | llama.cpp refuses it: the text model's own GGUF goes beside the projector |
+
+## Run 11 - 2026-12-25 23:29 to 23:47
+
+Part 2: the projectors, and Llama 4's text GGUF alone. The sweep over all models, then the tiny tests that had written these
+projectors by hand and now call the writer.
+
+New: DeepSeek V4 Vision, GLM-4V, GLM-4.5V, GLM-OCR, GLM-5V, GLM-5.x-Flash, Kimi-VL, Kimi K2.5 and K3, Ling 3 VL, InternVL
+`-HF`, Nemotron Omni V3. First sweep: 3 faults, all of the fixtures. The two Nemotrons had no expert layer, so their text
+GGUF took the dense architecture, which no published pair has; the tiny Omni has one now. The tiny Mistral 4 has K and V of
+its MLA already split, as no published file does; the committed Mistral Small 4 covers the class.
+
+llama.cpp loads a Llama 4 text GGUF without a projector, so we do too, as with Gemma 4: 0 off from the whole checkpoint within
+1e-4, by path and by repository name. The config still has to come from the base model.
+
+llama.cpp's converter gives InternVL `-HF` a projector without a tensor (Run 9). Ours has the original InternVL's layout,
+which our reader loads; llama.cpp's was not run on it.
+
+## Run 12 - 2026-12-25 23:54 to 2026-12-26 00:14
+
+The same comparison for the checkpoints built in code: `scripts/gguf_sweep_parity.py`, then metadata and bytes of both files.
+
+- FP8 GGUFs of Kolibri, Laguna, Ling 3, MiMo V2, MiniMax M2 and Spark 2.5: identical, and they score alike in llama.cpp.
+- Projectors of GLM-4V and GLM-OCR: identical. GLM-5.x-Flash: `clip.vision.image_size` 192 for 336, transformers' default
+  where the config is silent. Fixed.
+- llama.cpp's converter gives up on tiny towers: it maps numbered projector tensors only up to the tower's number of layers.
+  With a third layer (eight for the Omni): GLM-5V identical, DeepSeek V4 Vision but for our chat template, Kimi-VL and Kimi
+  K2.5 the same tensors. There llama.cpp states an image size of 896 whatever the patch size, and for K2.5 the published
+  tower's sizes in place of the tiny one's; the same numbers for the published models.
+- Nemotron Omni V3: we wrote Nano Omni's layout, with Q, K and V apart, where llama.cpp keeps them fused. Now the same
+  tensors. llama.cpp says nothing of the sound tower in the metadata though it writes its tensors; we describe it.
+- Nemotron-H Puzzle and Nemotron Transcribe, given the config keys the published ones have: identical text GGUFs.
+- `kimi_k3`: the text GGUF lacks the chat template llama.cpp ships for it. The checkpoint has none.
+  As before this work; not changed.
+- Not compared, as llama.cpp's converter refuses the tiny checkpoint: the text half of `deepseek_v4_vl` (experts named
+  otherwise) and of `glm5v_built`, whose committed twin is identical (Run 10).

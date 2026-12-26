@@ -12,14 +12,17 @@ use inference::{
     PagedAttentionMetaBuilder, PromptInput, PromptLogitsRequest, RequestBuilder, TextMessageRole,
     TextMessages, TextModelBuilder, VideoInput,
 };
-use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
+use inference_gguf::{
+    hf_convert::{ConvertOptions, FloatType, HfGgufSource},
+    mmproj_writer::write_mmproj,
+};
 use inference_quant::requantize::{
     DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
 };
 use inference_tensor::{
     DType, Device, Tensor,
     quantized::{
-        GgmlDType, QTensor,
+        QTensor,
         gguf_file::{self, Value as GgufValue},
     },
 };
@@ -31,7 +34,6 @@ mod traces;
 
 const TEXT_GGUF_NAME: &str = "text.gguf";
 const MMPROJ_GGUF_NAME: &str = "mmproj.gguf";
-const NORM_EPS: f32 = 1e-5;
 const FP8_BLOCK: usize = 128;
 const F8E4M3_MAX: f32 = 448.0;
 pub(crate) const UPDATE_TRANSFORMERS_GOLDENS_ENV: &str = "INFERENCE_UPDATE_TRANSFORMERS_GOLDENS";
@@ -106,16 +108,15 @@ pub(crate) fn convert_hf_to_gguf_tempdir(
     Ok(out)
 }
 
-pub(crate) fn push_f32_qtensor(
-    list: &mut Vec<(String, QTensor)>,
-    name: String,
-    tensor: &Tensor,
-) -> anyhow::Result<()> {
-    list.push((
-        name,
-        QTensor::quantize(&tensor.contiguous()?, GgmlDType::F32)?,
-    ));
-    Ok(())
+/// The checkpoint's text and projector GGUFs, all in F32: their directory and file names.
+pub(crate) fn gguf_pair(
+    hf_dir: &Path,
+    tokenizer_pre: &str,
+) -> anyhow::Result<(tempfile::TempDir, String, String)> {
+    let out = tempfile::tempdir()?;
+    convert_hf_to_gguf(hf_dir, &out.path().join(TEXT_GGUF_NAME), tokenizer_pre)?;
+    write_mmproj(hf_dir, &out.path().join(MMPROJ_GGUF_NAME), Some("f32"))?;
+    Ok((out, TEXT_GGUF_NAME.into(), MMPROJ_GGUF_NAME.into()))
 }
 
 pub(crate) fn write_mmproj_gguf(
@@ -128,329 +129,6 @@ pub(crate) fn write_mmproj_gguf(
     let refs: Vec<(&str, &QTensor)> = tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
     gguf_file::write(&mut file, &meta_refs, &refs)?;
     Ok(())
-}
-
-pub(crate) struct GlmMmprojExportSpec<'a> {
-    pub(crate) projector_type: &'a str,
-    pub(crate) v_hidden: usize,
-    pub(crate) v_ffn: usize,
-    pub(crate) v_depth: usize,
-    pub(crate) v_heads: usize,
-    pub(crate) v_patch: usize,
-    pub(crate) v_merge: usize,
-    pub(crate) swiglu_clamp: Option<f32>,
-    pub(crate) include_post_conv_and_pos_emb: bool,
-}
-
-pub(crate) fn export_glm_vl_gguf(
-    hf_dir: &Path,
-    tensors: &HashMap<String, Tensor>,
-    spec: &GlmMmprojExportSpec<'_>,
-) -> anyhow::Result<(tempfile::TempDir, String, String)> {
-    let gguf_dir = tempfile::tempdir()?;
-    let text_file = TEXT_GGUF_NAME.to_string();
-    let mmproj_file = MMPROJ_GGUF_NAME.to_string();
-    convert_hf_to_gguf(hf_dir, &gguf_dir.path().join(&text_file), "default")?;
-
-    let mut meta: Vec<(&str, GgufValue)> = vec![
-        ("general.architecture", GgufValue::String("clip".into())),
-        ("clip.has_vision_encoder", GgufValue::Bool(true)),
-        (
-            "clip.projector_type",
-            GgufValue::String(spec.projector_type.into()),
-        ),
-        (
-            "clip.vision.embedding_length",
-            GgufValue::U32(spec.v_hidden as u32),
-        ),
-        (
-            "clip.vision.feed_forward_length",
-            GgufValue::U32(spec.v_ffn as u32),
-        ),
-        (
-            "clip.vision.block_count",
-            GgufValue::U32(spec.v_depth as u32),
-        ),
-        (
-            "clip.vision.attention.head_count",
-            GgufValue::U32(spec.v_heads as u32),
-        ),
-        (
-            "clip.vision.patch_size",
-            GgufValue::U32(spec.v_patch as u32),
-        ),
-        (
-            "clip.vision.spatial_merge_size",
-            GgufValue::U32(spec.v_merge as u32),
-        ),
-        (
-            "clip.vision.attention.layer_norm_epsilon",
-            GgufValue::F32(NORM_EPS),
-        ),
-    ];
-    if let Some(clamp) = spec.swiglu_clamp {
-        meta.push(("clip.vision.swiglu_clamp", GgufValue::F32(clamp)));
-    }
-
-    let mut q_tensors = Vec::new();
-    let patch_w = &tensors["model.visual.patch_embed.proj.weight"];
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.patch_embd.weight".into(),
-        &patch_w.narrow(2, 0, 1)?.squeeze(2)?,
-    )?;
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.patch_embd.weight.1".into(),
-        &patch_w.narrow(2, 1, 1)?.squeeze(2)?,
-    )?;
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.patch_embd.bias".into(),
-        &tensors["model.visual.patch_embed.proj.bias"],
-    )?;
-    if spec.include_post_conv_and_pos_emb {
-        push_f32_qtensor(
-            &mut q_tensors,
-            "v.norm_embd.weight".into(),
-            &tensors["model.visual.post_conv_layernorm.weight"],
-        )?;
-        push_f32_qtensor(
-            &mut q_tensors,
-            "v.position_embd.weight".into(),
-            &tensors["model.visual.embeddings.position_embedding.weight"],
-        )?;
-    }
-    for i in 0..spec.v_depth {
-        let s = format!("model.visual.blocks.{i}");
-        let g = format!("v.blk.{i}");
-        for (dst, src) in [
-            ("ln1.weight", "norm1.weight"),
-            ("ln2.weight", "norm2.weight"),
-            ("attn_qkv.weight", "attn.qkv.weight"),
-            ("attn_qkv.bias", "attn.qkv.bias"),
-            ("attn_q_norm.weight", "attn.q_norm.weight"),
-            ("attn_k_norm.weight", "attn.k_norm.weight"),
-            ("attn_out.weight", "attn.proj.weight"),
-            ("attn_out.bias", "attn.proj.bias"),
-            ("ffn_gate.weight", "mlp.gate_proj.weight"),
-            ("ffn_gate.bias", "mlp.gate_proj.bias"),
-            ("ffn_up.weight", "mlp.up_proj.weight"),
-            ("ffn_up.bias", "mlp.up_proj.bias"),
-            ("ffn_down.weight", "mlp.down_proj.weight"),
-            ("ffn_down.bias", "mlp.down_proj.bias"),
-        ] {
-            if let Some(t) = tensors.get(&format!("{s}.{src}")) {
-                push_f32_qtensor(&mut q_tensors, format!("{g}.{dst}"), t)?;
-            }
-        }
-    }
-    for (dst, src) in [
-        ("v.post_ln.weight", "model.visual.post_layernorm.weight"),
-        ("mm.patch_merger.weight", "model.visual.downsample.weight"),
-        ("mm.patch_merger.bias", "model.visual.downsample.bias"),
-        ("mm.model.fc.weight", "model.visual.merger.proj.weight"),
-        (
-            "mm.post_norm.weight",
-            "model.visual.merger.post_projection_norm.weight",
-        ),
-        (
-            "mm.post_norm.bias",
-            "model.visual.merger.post_projection_norm.bias",
-        ),
-        ("mm.gate.weight", "model.visual.merger.gate_proj.weight"),
-        ("mm.up.weight", "model.visual.merger.up_proj.weight"),
-        ("mm.down.weight", "model.visual.merger.down_proj.weight"),
-    ] {
-        push_f32_qtensor(&mut q_tensors, dst.into(), &tensors[src])?;
-    }
-
-    write_mmproj_gguf(&gguf_dir.path().join(&mmproj_file), &meta, &q_tensors)?;
-    Ok((gguf_dir, text_file, mmproj_file))
-}
-
-pub(crate) struct MoonVitMmprojExportSpec<'a> {
-    pub(crate) projector_type: &'a str,
-    pub(crate) v_hidden: usize,
-    pub(crate) v_inter: usize,
-    pub(crate) v_layers: usize,
-    pub(crate) v_heads: usize,
-    pub(crate) v_patch: usize,
-    pub(crate) v_merge: usize,
-    pub(crate) t_hidden: usize,
-    pub(crate) pos_emb_dims: Option<(usize, usize, usize)>,
-    pub(crate) flatten_pos_emb_side: Option<usize>,
-    pub(crate) fused_qkv_permuted: bool,
-    pub(crate) proj_root: &'a str,
-    pub(crate) proj_l1: &'a str,
-    pub(crate) proj_l2: &'a str,
-}
-
-pub(crate) fn write_moonvit_mmproj_gguf(
-    path: &Path,
-    tensors: &HashMap<String, Tensor>,
-    spec: &MoonVitMmprojExportSpec<'_>,
-) -> anyhow::Result<()> {
-    let mut meta: Vec<(&str, GgufValue)> = vec![
-        ("general.architecture", GgufValue::String("clip".into())),
-        ("clip.has_vision_encoder", GgufValue::Bool(true)),
-        (
-            "clip.projector_type",
-            GgufValue::String(spec.projector_type.into()),
-        ),
-        (
-            "clip.vision.embedding_length",
-            GgufValue::U32(spec.v_hidden as u32),
-        ),
-        (
-            "clip.vision.feed_forward_length",
-            GgufValue::U32(spec.v_inter as u32),
-        ),
-        (
-            "clip.vision.block_count",
-            GgufValue::U32(spec.v_layers as u32),
-        ),
-        (
-            "clip.vision.attention.head_count",
-            GgufValue::U32(spec.v_heads as u32),
-        ),
-        (
-            "clip.vision.patch_size",
-            GgufValue::U32(spec.v_patch as u32),
-        ),
-        (
-            "clip.vision.projector.scale_factor",
-            GgufValue::U32(spec.v_merge as u32),
-        ),
-        (
-            "clip.vision.attention.layer_norm_epsilon",
-            GgufValue::F32(NORM_EPS),
-        ),
-        (
-            "clip.vision.projection_dim",
-            GgufValue::U32(spec.t_hidden as u32),
-        ),
-    ];
-    if let Some((h, w, t)) = spec.pos_emb_dims {
-        meta.push(("vision.pos_emb_height", GgufValue::U32(h as u32)));
-        meta.push(("vision.pos_emb_width", GgufValue::U32(w as u32)));
-        meta.push(("vision.pos_emb_time", GgufValue::U32(t as u32)));
-    }
-
-    let mut q_tensors = Vec::new();
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.patch_embd.weight".into(),
-        &tensors["vision_tower.patch_embed.proj.weight"],
-    )?;
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.patch_embd.bias".into(),
-        &tensors["vision_tower.patch_embed.proj.bias"],
-    )?;
-    let pos_emb = &tensors["vision_tower.patch_embed.pos_emb.weight"];
-    if let Some(side) = spec.flatten_pos_emb_side {
-        // Kimi-VL mmproj flattens pos_emb to (H*W, C).
-        push_f32_qtensor(
-            &mut q_tensors,
-            "v.position_embd.weight".into(),
-            &pos_emb.reshape((side * side, spec.v_hidden))?,
-        )?;
-    } else {
-        push_f32_qtensor(&mut q_tensors, "v.position_embd.weight".into(), pos_emb)?;
-    }
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.post_ln.weight".into(),
-        &tensors["vision_tower.encoder.final_layernorm.weight"],
-    )?;
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.post_ln.bias".into(),
-        &tensors["vision_tower.encoder.final_layernorm.bias"],
-    )?;
-
-    let head_dim = spec.v_hidden / spec.v_heads;
-    let permute_qk_weight = |w: &Tensor| -> anyhow::Result<Tensor> {
-        Ok(
-            w.reshape((spec.v_heads, head_dim / 4, 2, 2, spec.v_hidden))?
-                .permute((0, 2, 1, 3, 4))?
-                .contiguous()?
-                .reshape((spec.v_hidden, spec.v_hidden))?,
-        )
-    };
-    let permute_qk_bias = |b: &Tensor| -> anyhow::Result<Tensor> {
-        Ok(b.reshape((spec.v_heads, head_dim / 4, 2, 2))?
-            .permute((0, 2, 1, 3))?
-            .contiguous()?
-            .reshape((spec.v_hidden,))?)
-    };
-
-    for i in 0..spec.v_layers {
-        let p = format!("vision_tower.encoder.blocks.{i}");
-        let g = format!("v.blk.{i}");
-        for (dst, src) in [
-            ("ln1.weight", "norm0.weight"),
-            ("ln1.bias", "norm0.bias"),
-            ("ln2.weight", "norm1.weight"),
-            ("ln2.bias", "norm1.bias"),
-            ("attn_out.weight", "wo.weight"),
-            ("attn_out.bias", "wo.bias"),
-            ("ffn_up.weight", "mlp.fc0.weight"),
-            ("ffn_up.bias", "mlp.fc0.bias"),
-            ("ffn_down.weight", "mlp.fc1.weight"),
-            ("ffn_down.bias", "mlp.fc1.bias"),
-        ] {
-            push_f32_qtensor(
-                &mut q_tensors,
-                format!("{g}.{dst}"),
-                &tensors[&format!("{p}.{src}")],
-            )?;
-        }
-        let wqkv = &tensors[&format!("{p}.wqkv.weight")];
-        let bqkv = &tensors[&format!("{p}.wqkv.bias")];
-        let wq = wqkv.narrow(0, 0, spec.v_hidden)?;
-        let wk = wqkv.narrow(0, spec.v_hidden, spec.v_hidden)?;
-        let wv = wqkv.narrow(0, 2 * spec.v_hidden, spec.v_hidden)?;
-        let bq = bqkv.narrow(0, 0, spec.v_hidden)?;
-        let bk = bqkv.narrow(0, spec.v_hidden, spec.v_hidden)?;
-        let bv = bqkv.narrow(0, 2 * spec.v_hidden, spec.v_hidden)?;
-        if spec.fused_qkv_permuted {
-            let perm_w = Tensor::cat(
-                &[&permute_qk_weight(&wq)?, &permute_qk_weight(&wk)?, &wv],
-                0,
-            )?;
-            let perm_b = Tensor::cat(&[&permute_qk_bias(&bq)?, &permute_qk_bias(&bk)?, &bv], 0)?;
-            push_f32_qtensor(&mut q_tensors, format!("{g}.attn_qkv.weight"), &perm_w)?;
-            push_f32_qtensor(&mut q_tensors, format!("{g}.attn_qkv.bias"), &perm_b)?;
-        } else {
-            push_f32_qtensor(&mut q_tensors, format!("{g}.attn_q.weight"), &wq)?;
-            push_f32_qtensor(&mut q_tensors, format!("{g}.attn_k.weight"), &wk)?;
-            push_f32_qtensor(&mut q_tensors, format!("{g}.attn_v.weight"), &wv)?;
-            push_f32_qtensor(&mut q_tensors, format!("{g}.attn_q.bias"), &bq)?;
-            push_f32_qtensor(&mut q_tensors, format!("{g}.attn_k.bias"), &bk)?;
-            push_f32_qtensor(&mut q_tensors, format!("{g}.attn_v.bias"), &bv)?;
-        }
-    }
-
-    for (dst, src) in [
-        (
-            "mm.input_norm.weight",
-            format!("{}.pre_norm.weight", spec.proj_root),
-        ),
-        (
-            "mm.input_norm.bias",
-            format!("{}.pre_norm.bias", spec.proj_root),
-        ),
-        ("mm.1.weight", format!("{}.weight", spec.proj_l1)),
-        ("mm.1.bias", format!("{}.bias", spec.proj_l1)),
-        ("mm.2.weight", format!("{}.weight", spec.proj_l2)),
-        ("mm.2.bias", format!("{}.bias", spec.proj_l2)),
-    ] {
-        push_f32_qtensor(&mut q_tensors, dst.into(), &tensors[&src])?;
-    }
-
-    write_mmproj_gguf(path, &meta, &q_tensors)
 }
 
 pub(crate) fn rand_tensor(

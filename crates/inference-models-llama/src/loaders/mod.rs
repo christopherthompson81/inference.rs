@@ -23,7 +23,7 @@ use regex::Regex;
 use crate::idefics2::{Config as Idefics2Config, Idefics2};
 use crate::idefics3::{Idefics3Config, Idefics3Model};
 use crate::llama4::inputs_processor::Llama4ImageProcessor;
-use crate::llama4::{self, Llama4Config, Llama4Model};
+use crate::llama4::{self, Llama4Config, Llama4Model, config::VisionConfig};
 use crate::llava::config::Config as LLaVAConfig;
 use crate::llava::inputs_processor::LLaVAInputProcessor;
 use crate::llava::model::Model as LLaVA;

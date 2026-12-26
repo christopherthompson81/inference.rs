@@ -11,7 +11,6 @@ use std::sync::Arc;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 use inference::PagedAttentionMetaBuilder;
 use inference::{GgufModelBuilder, ModelDType, MultimodalModelBuilder, RequestBuilder};
-use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
 use inference_models_deepseek::deepseek_v4::{DeepseekV4, DeepseekV4Config, Dsv4ImageSpan};
 use inference_models_deepseek::deepseek_v4_vl::{
     Config as DeepSeekV4VlConfig, vision::DeepseekV4VisionTower,
@@ -23,19 +22,12 @@ use inference_nn::{
     paged_attention::AttentionImplementation,
     utils::varbuilder_utils::from_mmaped_safetensors,
 };
-use inference_quant::requantize::requantize_source;
-use inference_tensor::{
-    DType, Device, Tensor,
-    quantized::{
-        QTensor,
-        gguf_file::{self, Value as GgufValue},
-    },
-};
+use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 
 use crate::deepseek_v4_published_tiny::{ExpertDtype, publish, save_stored, set_quantization};
 use crate::tiny_harness::{
-    float_plan, near_one as near_one_std, rand_tensor, synthetic_image, trace,
+    gguf_pair, near_one as near_one_std, rand_tensor, synthetic_image, trace,
 };
 
 #[path = "../support/traces.rs"]
@@ -47,8 +39,6 @@ const TOKENIZER: &str = concat!(
     "/tests/fixtures/paddleocr_vl/tiny/tokenizer.json"
 );
 const FIXTURE_FILES: [&str; 2] = ["generation_config.json", "tokenizer_config.json"];
-const TEXT_GGUF: &str = "deepseek_v4_vl_text.gguf";
-const MMPROJ_GGUF: &str = "deepseek_v4_vl_mmproj.gguf";
 
 const VOCAB: usize = 266;
 const HIDDEN: usize = 32;
@@ -445,176 +435,6 @@ pub(crate) fn build_tiny_dsv4_vl(
     Ok((dir, w, config))
 }
 
-fn push_f32_qtensor(
-    out: &mut Vec<(String, QTensor)>,
-    name: String,
-    tensor: &Tensor,
-) -> anyhow::Result<()> {
-    let t = tensor.to_dtype(DType::F32)?.contiguous()?;
-    out.push((
-        name,
-        QTensor::quantize(&t, inference_tensor::quantized::GgmlDType::F32)?,
-    ));
-    Ok(())
-}
-
-fn export_gguf_and_mmproj(
-    hf_dir: &Path,
-    w: &HashMap<String, Tensor>,
-) -> anyhow::Result<(tempfile::TempDir, String, String)> {
-    let gguf_dir = tempfile::tempdir()?;
-    let source = HfGgufSource::open(
-        hf_dir,
-        &ConvertOptions {
-            outtype: Some(FloatType::F32),
-            tokenizer_pre: Some("deepseek-v3".to_string()),
-        },
-    )?;
-    requantize_source(
-        &source,
-        &gguf_dir.path().join(TEXT_GGUF),
-        &float_plan(),
-        |_, _, _| {},
-    )?;
-
-    let patch_area = V_PATCH * V_PATCH * V_RATIO * V_RATIO;
-    let meta: Vec<(&str, GgufValue)> = vec![
-        ("general.architecture", GgufValue::String("clip".into())),
-        ("clip.has_vision_encoder", GgufValue::Bool(true)),
-        (
-            "clip.projector_type",
-            GgufValue::String("deepseek4v".into()),
-        ),
-        ("clip.vision.block_count", GgufValue::U32(V_LAYERS as u32)),
-        ("clip.vision.embedding_length", GgufValue::U32(V_DIM as u32)),
-        (
-            "clip.vision.attention.head_count",
-            GgufValue::U32(V_HEADS as u32),
-        ),
-        (
-            "clip.vision.feed_forward_length",
-            GgufValue::U32(V_INTER as u32),
-        ),
-        ("clip.vision.patch_size", GgufValue::U32(V_PATCH as u32)),
-        (
-            "clip.vision.projector.scale_factor",
-            GgufValue::U32(V_RATIO as u32),
-        ),
-        ("clip.vision.image_min_pixels", GgufValue::U32(0)),
-        (
-            "clip.vision.image_max_pixels",
-            GgufValue::U32((V_MAX_TOK * patch_area) as u32),
-        ),
-        (
-            "clip.vision.attention.layer_norm_epsilon",
-            GgufValue::F32(1e-6),
-        ),
-        ("clip.vision.rope.freq_base", GgufValue::F32(10000.0)),
-    ];
-
-    let mut q_tensors = Vec::new();
-    let patch_conv = w["vision.patch_embed.proj.weight"].reshape((V_DIM, 3, V_PATCH, V_PATCH))?;
-    push_f32_qtensor(&mut q_tensors, "v.patch_embd.weight".into(), &patch_conv)?;
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.patch_embd.bias".into(),
-        &w["vision.patch_embed.proj.bias"],
-    )?;
-    for i in 0..V_LAYERS {
-        let b = format!("vision.blocks.{i}");
-        let g = format!("v.blk.{i}");
-        push_f32_qtensor(
-            &mut q_tensors,
-            format!("{g}.ln1.weight"),
-            &w[&format!("{b}.norm1.weight")],
-        )?;
-        push_f32_qtensor(
-            &mut q_tensors,
-            format!("{g}.ln2.weight"),
-            &w[&format!("{b}.norm2.weight")],
-        )?;
-        push_f32_qtensor(
-            &mut q_tensors,
-            format!("{g}.attn_qkv.weight"),
-            &w[&format!("{b}.attn.wqkv.weight")],
-        )?;
-        push_f32_qtensor(
-            &mut q_tensors,
-            format!("{g}.attn_qkv.bias"),
-            &w[&format!("{b}.attn.wqkv.bias")],
-        )?;
-        push_f32_qtensor(
-            &mut q_tensors,
-            format!("{g}.attn_out.weight"),
-            &w[&format!("{b}.attn.wo.weight")],
-        )?;
-        push_f32_qtensor(
-            &mut q_tensors,
-            format!("{g}.attn_out.bias"),
-            &w[&format!("{b}.attn.wo.bias")],
-        )?;
-        let w1 = &w[&format!("{b}.mlp.w1.weight")];
-        push_f32_qtensor(
-            &mut q_tensors,
-            format!("{g}.ffn_gate.weight"),
-            &w1.narrow(0, 0, V_INTER)?,
-        )?;
-        push_f32_qtensor(
-            &mut q_tensors,
-            format!("{g}.ffn_up.weight"),
-            &w1.narrow(0, V_INTER, V_INTER)?,
-        )?;
-        push_f32_qtensor(
-            &mut q_tensors,
-            format!("{g}.ffn_down.weight"),
-            &w[&format!("{b}.mlp.w2.weight")],
-        )?;
-    }
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.post_ln.weight".into(),
-        &w["vision.norm.weight"],
-    )?;
-    push_f32_qtensor(
-        &mut q_tensors,
-        "mm.1.weight".into(),
-        &w["aligner.w1.weight"],
-    )?;
-    push_f32_qtensor(&mut q_tensors, "mm.1.bias".into(), &w["aligner.w1.bias"])?;
-    push_f32_qtensor(
-        &mut q_tensors,
-        "mm.2.weight".into(),
-        &w["aligner.w2.weight"],
-    )?;
-    push_f32_qtensor(&mut q_tensors, "mm.2.bias".into(), &w["aligner.w2.bias"])?;
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.token_embd.img_start".into(),
-        &w["image_start"],
-    )?;
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.token_embd.img_end".into(),
-        &w["image_end"],
-    )?;
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.image_newline".into(),
-        &w["image_newline"],
-    )?;
-    push_f32_qtensor(
-        &mut q_tensors,
-        "v.token_embd.img_pad".into(),
-        &w["image_pad"],
-    )?;
-
-    let mut file = std::fs::File::create(gguf_dir.path().join(MMPROJ_GGUF))?;
-    let meta_refs: Vec<(&str, &GgufValue)> = meta.iter().map(|(k, v)| (*k, v)).collect();
-    let refs: Vec<(&str, &QTensor)> = q_tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
-    gguf_file::write(&mut file, &meta_refs, &refs)?;
-    Ok((gguf_dir, TEXT_GGUF.to_string(), MMPROJ_GGUF.to_string()))
-}
-
 fn image_request(images: Vec<image::DynamicImage>) -> RequestBuilder {
     crate::tiny_harness::image_request("Describe.", images, MAX_LEN)
 }
@@ -654,7 +474,7 @@ async fn deepseek_v4_vl_spelled_placeholders_stay_text() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn deepseek_v4_vl_tiny_hf_gguf_and_sensitivity() -> anyhow::Result<()> {
-    let (hf_dir, weights, _) = build_tiny_dsv4_vl(0xD504_7001, 0.0)?;
+    let (hf_dir, _, _) = build_tiny_dsv4_vl(0xD504_7001, 0.0)?;
     let (hf_bvl_dir, _, _) = build_tiny_dsv4_vl(0xD504_7001, 5.0)?;
 
     let hf_model = MultimodalModelBuilder::new(hf_dir.path().to_string_lossy())
@@ -701,7 +521,7 @@ async fn deepseek_v4_vl_tiny_hf_gguf_and_sensitivity() -> anyhow::Result<()> {
     );
 
     // Native GGUF `deepseek4` + `deepseek4v` mmproj (no base HF config needed).
-    let (gguf_dir, text_file, mmproj_file) = export_gguf_and_mmproj(hf_dir.path(), &weights)?;
+    let (gguf_dir, text_file, mmproj_file) = gguf_pair(hf_dir.path(), "deepseek-v3")?;
     let gguf_model = GgufModelBuilder::new(gguf_dir.path().to_string_lossy(), vec![text_file])
         .with_mmproj_files(vec![mmproj_file])
         .with_tokenizer_json(hf_dir.path().join("tokenizer.json").to_string_lossy())

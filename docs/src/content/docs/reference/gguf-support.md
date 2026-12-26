@@ -188,7 +188,23 @@ tile as RADIO resizes it, and its tile count.
 Matrices keep the checkpoint's float type unless `--matrix-type` names another (`f16`, `q8_0`, ...); norms, biases,
 convolutions and embeddings stay f32, as llama.cpp's converter keeps them.
 
-Muse Glimmer GGUFs require a companion `muse-glimmer` projector. Current published GGUF
+`inference quantize mmproj` writes the projectors of these families from their Hugging Face checkpoints:
+
+- images: DeepSeek V4 Vision, DeepSeek-OCR and OCR 2, EXAONE 4.5, Gemma 3, 3n and 4, GLM-4V, GLM-4.5V and GLM-OCR, GLM-5V,
+  GLM-5.x-Flash, Granite 4 Vision, Idefics3 and SmolVLM, Inkling 2, InternVL in transformers' layout (`-HF`), Kimi-VL,
+  Kimi K2.5 and K3, LFM2-VL, Ling 3.0 VL, Llama 4, MiniMax M3, Mistral 3 and Pixtral, Muse Glimmer, Nemotron-H Omni and
+  Nano VL, PaddleOCR-VL, Qwen2-VL to Qwen4
+- audio: Audio Flamingo 3, GLM-ASR, Granite Speech, MERaLiON-2, Qwen2-Audio, Qwen2.5 and Qwen3 Omni, Qwen3-ASR, Ultravox,
+  Voxtral
+
+`inference quantize gguf --checkpoint` writes the text model as llama.cpp's converter does. FP8 weights become floats
+(BF16 by default). It refuses LLaVA 1.5 and LLaVA-NeXT, CogVLM2, Sarvam's MLA model and Ultravox's text half (use the text
+model's own GGUF).
+
+Text GGUFs of Gemma 4, Llama 4 and Muse Glimmer also load without their projector, as text models; their configuration
+comes from the base model (`--tok-model-id`).
+
+For images, Muse Glimmer GGUFs require a companion `muse-glimmer` projector. Current published GGUF
 repositories also require `--tok-model-id meta-models/Muse-Glimmer-30B` because they do not carry
 enough base-model configuration metadata for standalone loading. Image input is supported. Video
 input is rejected because the llama.cpp conversion irreversibly sums each pair of temporal patch

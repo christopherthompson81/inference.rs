@@ -14,8 +14,8 @@ use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
 
 use crate::tiny_harness::{
-    MoonVitMmprojExportSpec, assert_trace_matches, convert_hf_to_gguf, near_one as near_one_std,
-    rand_tensor, synthetic_image, trace, write_extended_tokenizer, write_moonvit_mmproj_gguf,
+    assert_trace_matches, gguf_pair, near_one as near_one_std, rand_tensor, synthetic_image, trace,
+    write_extended_tokenizer,
 };
 
 const BASE_TOKENIZER: &str = concat!(
@@ -419,44 +419,13 @@ pub(crate) fn build_tiny_glm5v(
     Ok((dir, tensors, config))
 }
 
-fn export_glm5v_gguf(
-    hf_dir: &Path,
-    tensors: &HashMap<String, Tensor>,
-) -> anyhow::Result<(tempfile::TempDir, String, String)> {
-    let gguf_dir = tempfile::tempdir()?;
-    let text_file = "text.gguf".to_string();
-    let mmproj_file = "mmproj.gguf".to_string();
-    convert_hf_to_gguf(hf_dir, &gguf_dir.path().join(&text_file), "default")?;
-    write_moonvit_mmproj_gguf(
-        &gguf_dir.path().join(&mmproj_file),
-        tensors,
-        &MoonVitMmprojExportSpec {
-            projector_type: "kimik25",
-            v_hidden: V_HIDDEN,
-            v_inter: V_INTER,
-            v_layers: V_LAYERS,
-            v_heads: V_HEADS,
-            v_patch: V_PATCH,
-            v_merge: V_MERGE,
-            t_hidden: T_HIDDEN,
-            pos_emb_dims: Some((V_POS_SIDE, V_POS_SIDE, V_POS_TIME)),
-            flatten_pos_emb_side: None,
-            fused_qkv_permuted: true,
-            proj_root: "mm_projector",
-            proj_l1: "mm_projector.linear_1",
-            proj_l2: "mm_projector.linear_2",
-        },
-    )?;
-    Ok((gguf_dir, text_file, mmproj_file))
-}
-
 fn image_request(images: Vec<image::DynamicImage>) -> RequestBuilder {
     crate::tiny_harness::image_request("Describe.", images, MAX_LEN)
 }
 
 #[tokio::test]
 async fn glm5v_tiny_cpu_image_video_sensitivity_and_cache() -> anyhow::Result<()> {
-    let (hf_dir, tensors, _config) = build_tiny_glm5v(false)?;
+    let (hf_dir, _, _) = build_tiny_glm5v(false)?;
     let eager = MultimodalModelBuilder::new(hf_dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_force_cpu()
@@ -528,7 +497,7 @@ async fn glm5v_tiny_cpu_image_video_sensitivity_and_cache() -> anyhow::Result<()
     assert_eq!(vid_trace.len(), MAX_LEN);
 
     // Native GGUF `glm-dsa` + `kimik25` mmproj round-trip.
-    let (gguf_dir, text_file, mmproj_file) = export_glm5v_gguf(hf_dir.path(), &tensors)?;
+    let (gguf_dir, text_file, mmproj_file) = gguf_pair(hf_dir.path(), "default")?;
     let gguf = GgufModelBuilder::new(gguf_dir.path().to_string_lossy(), vec![text_file])
         .with_mmproj_files(vec![mmproj_file])
         .with_tokenizer_json(hf_dir.path().join("tokenizer.json").to_string_lossy())

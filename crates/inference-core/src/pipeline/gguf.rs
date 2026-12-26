@@ -162,7 +162,7 @@ fn preferred_hf_config(files: &[String]) -> Option<&'static str> {
 }
 
 // multimodal architectures whose text GGUF also loads alone without a projector
-const TEXT_ONLY_MULTIMODAL_ARCHITECTURES: &[&str] = &["gemma4", "muse-glimmer"];
+const TEXT_ONLY_MULTIMODAL_ARCHITECTURES: &[&str] = &["gemma4", "llama4", "muse-glimmer"];
 // the towers a text-only load leaves out of the base model's config
 const TOWER_CONFIGS: &[&str] = &["vision_config", "audio_config"];
 
@@ -1266,7 +1266,7 @@ impl GGUFLoader {
             }
             _ => None,
         };
-        // the text half of Gemma 4 and Muse Glimmer runs on their multimodal models without the towers
+        // the text half of these runs on their multimodal models without the towers
         if is_text_only_multimodal_architecture(architecture) {
             return self.load_native_multimodal(NativeMultimodalLoadArgs {
                 paths,
@@ -2461,6 +2461,7 @@ mod tests {
         assert!(!requires_multimodal_projector("mistral3"));
         assert!(requires_multimodal_projector("muse-glimmer"));
         assert!(super::is_text_only_multimodal_architecture("gemma4"));
+        assert!(super::is_text_only_multimodal_architecture("llama4"));
         assert!(super::is_text_only_multimodal_architecture("muse-glimmer"));
     }
 

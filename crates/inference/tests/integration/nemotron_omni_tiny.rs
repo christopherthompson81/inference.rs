@@ -15,6 +15,8 @@ use inference_tensor::{Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, Normal};
 
+use crate::nemotron_h_tiny::{EXPERT_WIDTH, EXPERTS, SHARED_WIDTH, TOP_K, moe_tensors};
+
 const TOKENIZER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/paddleocr_vl/tiny/tokenizer.json"
@@ -32,7 +34,7 @@ pub(crate) const SOUND_TOKENS: [(&str, u32); 3] = [
 ];
 const VOCAB: usize = 272;
 pub(crate) const HIDDEN: usize = 32;
-const LAYERS: [&str; 3] = ["mamba", "attention", "mlp"];
+const LAYERS: [&str; 4] = ["mamba", "moe", "attention", "mlp"];
 const HEADS: usize = 2;
 const HEAD_DIM: usize = 16;
 const MAMBA_HEADS: usize = 4;
@@ -154,6 +156,11 @@ pub(crate) fn config() -> serde_json::Value {
             "mamba_head_dim": MAMBA_HEAD_DIM,
             "n_groups": GROUPS,
             "conv_kernel": CONV,
+            "n_routed_experts": EXPERTS,
+            "num_experts_per_tok": TOP_K,
+            "moe_intermediate_size": EXPERT_WIDTH,
+            "moe_shared_expert_intermediate_size": SHARED_WIDTH,
+            "routed_scaling_factor": 2.5,
             "layer_norm_epsilon": 1e-5,
             "max_position_embeddings": 4096,
             "tie_word_embeddings": false,
@@ -191,6 +198,12 @@ pub(crate) fn text_weights(
     for (i, kind) in LAYERS.iter().enumerate() {
         let layer = format!("{root}.layers.{i}");
         weights.insert(format!("{layer}.norm.weight"), near_one(rng, &[HIDDEN])?);
+        if *kind == "moe" {
+            for (name, tensor) in moe_tensors(rng, HIDDEN, EXPERT_WIDTH, None)? {
+                weights.insert(format!("{layer}.mixer.{name}"), tensor);
+            }
+            continue;
+        }
         let tensors: Vec<(&str, Tensor)> = match *kind {
             "mamba" => vec![
                 (
