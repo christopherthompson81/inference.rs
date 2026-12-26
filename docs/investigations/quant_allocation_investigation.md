@@ -1067,3 +1067,54 @@ What this does not show: one 0.6B model, two block-scaled types, no imatrix or m
 linears at a time. To use this, the engine needs a pass that collects, corrects and quantizes each layer in order.
 Whether a mixture of experts gains is open: its routing flips are not a linear drift (Run 27), its dense linears' drift
 may be. That is the next experiment, not started.
+
+## Run 36 - 2026-12-26 10:10
+
+Question: does the tiny-model test fail when the pass is wrong? It rebuilds each tensor on its own: `quantize hessians
+--twin` over each half of the chunks, the twin holding exactly the tensors written before it, the scale from a
+separate elimination in f64, then the solver. It compares bytes, as the share of a tensor's bytes that differ (limit 0.15).
+
+```
+pass                                              tensors past 0.15 of 13   their distances   from plain GPTQ
+as written                                        0  (largest 0.11)         -                 0.36-0.65
+groups in reverse order                           7                         0.45-0.76         -
+the copy's layer never rebuilt between groups     10                        0.45-0.81         -
+the copy's states reset to the model's per layer  7 (all of layer 1)        0.36-0.61         -
+```
+
+Each fault fails it. Two false starts, both in the test. The first text was one sentence repeated, and the tiny tokenizer
+writes a space as three tokens, so cutting the text by characters did not cut it at the engine's chunks, while the
+repeats made both halves alike. It now uses random letters, one token each. And even the right pass is not
+byte-identical: the two sum the same moments in another order, and a row whose scale search ties moves whole.
+
+## Run 37 - 2026-12-26 10:13
+
+Question: does one command, `quantize gguf --calibration-file`, do what the scratch chain did for `shrunk`? It streams
+the BF16 model and the copy being quantized side by side, collects each group's H and C on the inputs the finished
+groups give the copy, fits the drift map on the even chunks, scales it by the odd ones, and writes the group before the
+next is collected.
+
+Calibration is Run 34's draw 0 decoded back to text (the command reads text, not token ids): 131,051 tokens against
+131,072. The text re-tokenizes a few tokens shorter, so the chunk edges move by up to 21 tokens and only 15% of the
+ids sit where they were.
+
+```
+inference quantize gguf -m qwen3-0.6b-bf16.gguf -o engine-q4_k-0.gguf --calibration-file calib0.txt --chunk-size 512 \
+  --tensor-type '^blk\.\d+\.(attn_(q|k|v|output)|ffn_(gate|up|down))\.weight$=q4_k'
+score.sh s36.json shrunk-q4_k-0 engine-q4_k-0
+```
+
+```
+        engine    scratch chain   paired difference over 80 chunks
+wiki    0.03835   0.03813         +0.00021 +/- 0.00063 (+0.6%)
+docs    0.02993   0.03034         -0.00041 +/- 0.00042 (-1.4%)
+rust    0.02911   0.02931         -0.00020 +/- 0.00066 (-0.7%)
+fitted scale, mean of 196 linears    0.877 against 0.884 (mean difference 0.007, largest 0.085)
+wall                                 101 s against about 7 min (which also ran `plain` beside)
+peak on the GPU                      2.6 GiB against 5.3 GiB
+```
+
+The same result: each difference is within one standard error and far below the spread between draws (up to 11%, Run
+34). The bytes differ. The inputs already do, by the moved chunk edges, and the chain also multiplied by dequantized
+weights in f32 where the engine runs its Q4_K kernels, and summed its moments in f64 where the engine sums in f32. These
+three were not told apart. Layer 0's q/k/v, which see no drift, get a scale of 0 and so plain GPTQ.
