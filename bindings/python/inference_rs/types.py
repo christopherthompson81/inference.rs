@@ -558,6 +558,7 @@ class TranscriptionLoaderType(str, Enum):
     PARAKEET = "parakeet"
     WHISPER = "whisper"
     COHERE_ASR = "cohere_asr"
+    COHERE_ASR_V2 = "cohere_asr_v2"
     VIBEVOICE_STREAMING = "vibevoice_streaming"
 
 
@@ -3837,6 +3838,7 @@ class TranscriptionRequest:
     task: TranscriptionTask | None = None
     temperature: float | None = None
     timestamp_granularities: list[TimestampGranularity] | None = None
+    transcript_mode: str | None = None
 
 
 @dataclass(kw_only=True)

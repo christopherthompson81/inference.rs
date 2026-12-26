@@ -1019,6 +1019,7 @@ Speech recognition request; the audio itself travels beside it (a multipart `fil
 | `task` | `TranscriptionTask \| None` | optional |
 | `temperature` | `float \| None` | optional |
 | `timestamp_granularities` | `list[TimestampGranularity] \| None` | optional |
+| `transcript_mode` | `str \| None` | optional |
 
 
 ## `TranscriptionResponse`

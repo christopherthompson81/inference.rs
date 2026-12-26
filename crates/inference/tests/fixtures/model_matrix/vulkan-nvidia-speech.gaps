@@ -3,6 +3,8 @@ whisper bf16 widened:convert_bf16
 whisper f16 widened:convert_f16,widen_f16
 cohere_asr bf16 widened:convert_bf16
 cohere_asr f16 widened:convert_f16,widen_f16
+cohere_asr_v2 bf16 widened:convert_bf16
+cohere_asr_v2 f16 widened:convert_f16
 vibevoice_streaming bf16 widened:convert_bf16
 vibevoice_streaming f16 widened:convert_f16,widen_f16
 sortformer_nemo bf16 widened:convert_bf16

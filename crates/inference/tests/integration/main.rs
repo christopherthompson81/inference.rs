@@ -12,6 +12,7 @@ mod chatterbox_tiny;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 mod chunks_tiny;
 mod cohere_asr_tiny;
+mod cohere_asr_v2_tiny;
 mod control_vectors_tiny;
 mod decision_label_tiny;
 mod decision_tiny;

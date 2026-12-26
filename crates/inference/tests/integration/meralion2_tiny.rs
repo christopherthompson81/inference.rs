@@ -99,6 +99,7 @@ async fn a_transcription_request_decodes_the_clip() -> anyhow::Result<()> {
         overlap_pass: None,
         alignment_model: None,
         language_model: None,
+        transcript_mode: None,
         task: Default::default(),
     };
     let output = model

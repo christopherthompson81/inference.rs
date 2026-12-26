@@ -50,7 +50,7 @@ const MAX_DIFFUSION_STEPS: usize = 1000;
 const MAX_IMAGE_CHOICES: usize = 10;
 
 const TRANSCRIBE_TASK: &str = "transcribe";
-const SENTENCE_ENDS: [char; 4] = ['.', '?', '!', '\u{3002}'];
+const SENTENCE_ENDS: [char; 6] = ['.', '?', '!', '\u{3002}', '\u{ff1f}', '\u{ff01}'];
 // a silence this long starts a new subtitle even mid-sentence
 const SEGMENT_PAUSE_SECONDS: f64 = 1.5;
 // unpunctuated transcripts (the English CTC and RNN-T checkpoints) still break into subtitle-sized segments
@@ -714,6 +714,7 @@ pub(crate) fn decode_options(request: &TranscriptionRequest) -> TranscriptionOpt
         prompt: request.prompt.clone(),
         condition_on_previous_text: request.condition_on_previous_text,
         translate: request.task == TranscriptionTask::Translate,
+        transcript_mode: request.transcript_mode.clone(),
         ..TranscriptionOptions::default()
     }
 }
@@ -993,7 +994,7 @@ pub(crate) fn render_transcript(
             speaker: None,
         }]
     } else {
-        transcript_segments(&transcript.words, speakers)
+        transcript_segments(&transcript.text, &transcript.words, speakers)
     };
     render_segments(request, transcript, segments, speakers)
 }
@@ -1073,14 +1074,21 @@ fn render_segments(
     })
 }
 
-// a segment ends after a word closing a sentence, before a pause long enough to be one, and where the speaker changes
+// a segment ends after a word closing a sentence, before a pause long enough to be one, and where the speaker changes;
+// words join as they do in `text`, which Chinese and Japanese write without spaces
 fn transcript_segments(
+    text: &str,
     words: &[TimedText],
     speakers: Option<&[usize]>,
 ) -> Vec<TranscriptionSegment> {
     let mut segments: Vec<TranscriptionSegment> = Vec::new();
     let mut open = false;
+    let mut rest = text;
     for (i, word) in words.iter().enumerate() {
+        let unspaced = rest.strip_prefix(word.text.trim());
+        rest = unspaced
+            .or_else(|| rest.trim_start().strip_prefix(word.text.trim()))
+            .unwrap_or(rest);
         let speaker = speakers.map(|speakers| speakers[i]);
         let pause = segments.last().is_some_and(|s| {
             word.start - s.end >= SEGMENT_PAUSE_SECONDS
@@ -1089,7 +1097,9 @@ fn transcript_segments(
         });
         match segments.last_mut() {
             Some(segment) if open && !pause => {
-                segment.text.push(' ');
+                if unspaced.is_none() {
+                    segment.text.push(' ');
+                }
                 segment.text.push_str(&word.text);
                 segment.end = word.end;
             }
@@ -1518,6 +1528,21 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn segments_join_words_as_the_transcript_does() {
+        let joined = |text: &str, words: &[&str]| {
+            let words: Vec<TimedText> = words.iter().map(|w| word(w, 0.0, 0.1)).collect();
+            let segments = transcript_segments(text, &words, None);
+            segments.into_iter().map(|s| s.text).collect::<Vec<_>>()
+        };
+        let kana = "\u{3053}\u{308c}AI\u{3002}";
+        let pieces = ["\u{3053}\u{308c}", "A", "I\u{3002}"];
+        assert_eq!(joined(kana, &pieces), [kana]);
+        assert_eq!(joined("one two", &["one", "two"]), ["one two"]);
+        // words written otherwise than the text keep the space
+        assert_eq!(joined("$5 now", &["five", "now"]), ["five now"]);
+    }
+
     // a sentence end closes a segment, and so does a pause of SEGMENT_PAUSE_SECONDS mid-sentence
     #[test]
     fn segments_close_at_sentence_ends_and_long_pauses() {
@@ -1529,7 +1554,7 @@ mod tests {
             word("a", 3.2, 3.3),
             word("pause?", 3.3, 3.6),
         ];
-        let segments = transcript_segments(&words, None);
+        let segments = transcript_segments("", &words, None);
         let spans: Vec<(&str, f64, f64)> = segments
             .iter()
             .map(|s| (s.text.as_str(), s.start, s.end))
@@ -1574,7 +1599,7 @@ mod tests {
         ];
         let speakers = word_speakers(&words, &turns);
         assert_eq!(speakers, [0, 0, 1, 1, 0]);
-        let segments = transcript_segments(&words, Some(&speakers));
+        let segments = transcript_segments("", &words, Some(&speakers));
         let spans: Vec<(&str, Option<usize>)> = segments
             .iter()
             .map(|s| (s.text.as_str(), s.speaker))
@@ -1602,7 +1627,7 @@ mod tests {
         let words: Vec<TimedText> = (0..100)
             .map(|i| word("word", i as f64, i as f64 + 0.9))
             .collect();
-        let segments = transcript_segments(&words, None);
+        let segments = transcript_segments("", &words, None);
         assert!(segments.len() > 1);
         assert!(
             segments

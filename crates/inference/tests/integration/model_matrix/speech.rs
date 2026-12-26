@@ -16,6 +16,8 @@ use inference_tensor::{DType, Device, Tensor};
 
 #[path = "../../support/cohere_asr_tiny.rs"]
 mod cohere_asr;
+#[path = "../../support/cohere_asr_v2_tiny.rs"]
+mod cohere_asr_v2;
 #[path = "../../support/kokoro_tiny.rs"]
 mod kokoro;
 #[path = "../../support/nemotron3_diarization_tiny.rs"]
@@ -301,6 +303,17 @@ fn cases(rt: &Arc<tokio::runtime::Runtime>) -> Vec<Case> {
         Kind::Asr {
             rate: RATE_16K,
             language: Some("de"),
+        },
+    );
+
+    add(
+        &mut out,
+        "cohere_asr_v2",
+        Vec::new(),
+        cohere_asr_v2::fixture(),
+        Kind::Asr {
+            rate: RATE_16K,
+            language: Some("en"),
         },
     );
 

@@ -127,7 +127,7 @@ fn quietest(pcm: &[f32], start: usize, end: usize) -> usize {
 
 /// The reference's chunks of long audio: `chunk` samples at most, each cut at the quietest point of its last
 /// `search` samples; audio within one chunk is one.
-fn chunks(pcm: &[f32], chunk: usize, search: usize) -> Vec<(usize, usize)> {
+pub(crate) fn chunks(pcm: &[f32], chunk: usize, search: usize) -> Vec<(usize, usize)> {
     let total = pcm.len();
     if total <= chunk {
         return vec![(0, total)];

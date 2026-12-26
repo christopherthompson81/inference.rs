@@ -1291,6 +1291,14 @@ impl SupportedArch for TranscriptionLoaderType {
                 modalities: &[Audio, Text],
                 examples: &[ex!("CohereLabs/cohere-transcribe-03-2026")],
             },
+            Self::CohereAsrV2 => ArchMetadata {
+                families: &["Cohere Transcribe 2.0 (2B, nano; 14 languages, word times)"],
+                modalities: &[Audio, Text],
+                examples: &[
+                    ex!("CohereLabs/cohere-transcribe-2.0"),
+                    ex!("CohereLabs/cohere-transcribe-2.0-nano"),
+                ],
+            },
             Self::VibeVoiceStreaming => ArchMetadata {
                 families: &["VibeVoice-ASR Streaming (1.5B, 7B; speaker turns as audio arrives)"],
                 modalities: &[Audio, Text],

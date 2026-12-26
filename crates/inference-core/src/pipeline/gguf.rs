@@ -53,6 +53,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use hf_hub::{Repo, RepoType};
+use inference_models_speech::cohere_asr_v2::is_cohere_asr_v2_gguf;
 use inference_tensor::{DType, Device};
 use std::collections::HashMap;
 use std::fs;
@@ -2150,6 +2151,23 @@ impl Loader for GGUFLoader {
                 super::audiocpp::speech_loader(&self.quantized_model_id, file, path)?
         {
             return loader.load_model_from_hf(Some(revision), token_source, options);
+        }
+        if let [path] = paths.get_weight_filenames()
+            && is_cohere_asr_v2_gguf(path)
+        {
+            let projector = match self.mmproj_filenames.as_ref() {
+                Some(files) => super::paths::get_paths_gguf(request(files), None)?
+                    .get_weight_filenames()
+                    .first()
+                    .cloned(),
+                None => None,
+            };
+            return super::transcription::load_cohere_asr_v2_gguf(
+                &self.quantized_model_id,
+                path.clone(),
+                projector,
+                options,
+            );
         }
         let archive = inference_quant::GgufArchive::open(paths.get_weight_filenames())?;
         if is_chatterbox(&archive) {
