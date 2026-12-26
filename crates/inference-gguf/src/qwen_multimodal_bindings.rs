@@ -698,7 +698,7 @@ fn metadata_usize(archive: &GgufArchive, key: &str) -> Result<usize> {
     usize::try_from(value).with_context(|| format!("GGUF metadata `{key}` does not fit usize"))
 }
 
-fn metadata_usize_values(archive: &GgufArchive, key: &str) -> Result<Vec<usize>> {
+pub(super) fn metadata_usize_values(archive: &GgufArchive, key: &str) -> Result<Vec<usize>> {
     let Some(Value::Array(values)) = archive.metadata_value(key) else {
         bail!("GGUF metadata `{key}` must be an integer array");
     };

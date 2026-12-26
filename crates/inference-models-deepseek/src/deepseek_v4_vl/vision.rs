@@ -11,7 +11,7 @@ use inference_quant::{QuantMethod, ShardedVarBuilder};
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 
 use super::config::{DeepseekV4VisionConfig, VISION_RMS_NORM_EPS};
-use super::preprocess::dsv4_layout_indices;
+use super::preprocess::block_indices;
 
 struct VitMlp {
     fused_w1: Option<Arc<dyn QuantMethod>>,
@@ -176,7 +176,8 @@ pub struct DeepseekV4VisionTower {
     image_start: Tensor,
     image_end: Tensor,
     image_newline: Tensor,
-    image_pad: Tensor,
+    // none in V4.1, whose rows follow one another
+    image_pad: Option<Tensor>,
     rope_dim: usize,
     rope_theta: f64,
     downsample_ratio: usize,
@@ -217,7 +218,9 @@ impl DeepseekV4VisionTower {
         let image_start = vb.get((cfg.hidden_size,), "image_start")?;
         let image_end = vb.get((cfg.hidden_size,), "image_end")?;
         let image_newline = vb.get((cfg.hidden_size,), "image_newline")?;
-        let image_pad = vb.get((cfg.hidden_size,), "image_pad")?;
+        let image_pad = (!cfg.raster)
+            .then(|| vb.get((cfg.hidden_size,), "image_pad"))
+            .transpose()?;
 
         let rope_dim = cfg.head_dim() / 2;
         let dtype = vb.dtype();
@@ -266,7 +269,9 @@ impl DeepseekV4VisionTower {
         uvb.add_tensor("image_start", self.image_start.clone());
         uvb.add_tensor("image_end", self.image_end.clone());
         uvb.add_tensor("image_newline", self.image_newline.clone());
-        uvb.add_tensor("image_pad", self.image_pad.clone());
+        if let Some(pad) = &self.image_pad {
+            uvb.add_tensor("image_pad", pad.clone());
+        }
         uvb.to_safetensors()
     }
 
@@ -323,17 +328,14 @@ impl DeepseekV4VisionTower {
     ) -> Result<Tensor> {
         let dtype = aligner_out.dtype();
         let device = aligner_out.device();
-        let sentinels = Tensor::stack(
-            &[
-                self.image_start.to_device(device)?.to_dtype(dtype)?,
-                self.image_end.to_device(device)?.to_dtype(dtype)?,
-                self.image_newline.to_device(device)?.to_dtype(dtype)?,
-                self.image_pad.to_device(device)?.to_dtype(dtype)?,
-            ],
-            0,
-        )?;
+        let sentinels = [&self.image_start, &self.image_end, &self.image_newline]
+            .into_iter()
+            .chain(&self.image_pad)
+            .map(|sentinel| sentinel.to_device(device)?.to_dtype(dtype))
+            .collect::<Result<Vec<_>>>()?;
+        let sentinels = Tensor::stack(&sentinels, 0)?;
         let table = Tensor::cat(&[aligner_out, &sentinels], 0)?;
-        let idx = dsv4_layout_indices(n_llm_w, n_llm_h, lead_pad);
+        let idx = block_indices(self.image_pad.is_none(), n_llm_w, n_llm_h, lead_pad);
         let idx_len = idx.len();
         let idx_t = Tensor::from_vec(idx, (idx_len,), device)?;
         table.index_select(&idx_t, 0)

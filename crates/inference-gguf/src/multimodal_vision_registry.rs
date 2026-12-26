@@ -447,7 +447,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 62] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 63] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,
@@ -466,6 +466,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 62] = [
     (
         deepseek_v4_vision_bindings::PROJECTOR,
         deepseek_v4_vision_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::DeepSeekV4Vl,
+    ),
+    (
+        deepseek_v4_vision_bindings::PROJECTOR_41,
+        deepseek_v4_vision_bindings::TEXT_ARCHITECTURE_41,
         NativeMultimodalGgufFamily::DeepSeekV4Vl,
     ),
     (
@@ -948,6 +953,12 @@ mod tests {
             (
                 "deepseek4",
                 "deepseek4v",
+                NativeMultimodalGgufFamily::DeepSeekV4Vl,
+                RopePairing::Adjacent,
+            ),
+            (
+                "deepseek41",
+                "deepseek41v",
                 NativeMultimodalGgufFamily::DeepSeekV4Vl,
                 RopePairing::Adjacent,
             ),

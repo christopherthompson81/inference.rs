@@ -60,8 +60,9 @@ pub(super) fn speech_loader(repo: &str, file: &str, path: &Path) -> Result<Optio
     }))
 }
 
-// a Chatterbox's T3 is named after the file that holds it, as in the published repositories
-fn split_t3(model_id: &str) -> (&str, Option<&str>) {
+/// The package a model id names, and the Chatterbox T3 in it: named after the file that holds it, as in the published
+/// repositories.
+pub(crate) fn split_t3(model_id: &str) -> (&str, Option<&str>) {
     match model_id.rsplit_once('/') {
         Some((package, t3)) if Edition::of(t3).is_some() && !Path::new(model_id).exists() => {
             (package, Some(t3))

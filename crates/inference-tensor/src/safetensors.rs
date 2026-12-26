@@ -386,7 +386,18 @@ fn convert_back(tensor: &Tensor) -> Result<Vec<u8>> {
         DType::F32 => Ok(convert_back_::<f32>(tensor.to_vec1()?)),
         DType::F64 => Ok(convert_back_::<f64>(tensor.to_vec1()?)),
         DType::F8E4M3 => Ok(convert_back_::<float8::F8E4M3>(tensor.to_vec1()?)),
-        DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0 => {
+        DType::F8E8M0 => {
+            let tensor = tensor.to_device(&Device::Cpu)?.contiguous()?;
+            let (storage, layout) = tensor.storage_and_layout();
+            match (&*storage, layout.contiguous_offsets()) {
+                (
+                    Storage::Cpu(crate::cpu_backend::CpuStorage::F8E8M0(codes)),
+                    Some((start, end)),
+                ) => Ok(codes[start..end].to_vec()),
+                _ => unreachable!("a contiguous tensor of this dtype on the CPU"),
+            }
+        }
+        DType::F6E2M3 | DType::F6E3M2 | DType::F4 => {
             Err(Error::Msg("Internal error: dtype mismatch in storage".to_string()).bt())
         }
     }
@@ -544,6 +555,20 @@ mod tests {
         let bytes = std::fs::read("multi.safetensors").unwrap();
         assert_eq!(bytes, b"x\0\0\0\0\0\0\0{\"t\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]},\"u\":{\"dtype\":\"F32\",\"shape\":[1,2],\"data_offsets\":[16,24]}}      \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
         std::fs::remove_file("multi.safetensors").unwrap();
+    }
+
+    #[test]
+    fn scale_codes_are_saved_as_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (given, saved) = (dir.path().join("given"), dir.path().join("saved"));
+        let bytes = b"@\0\0\0\0\0\0\0{\"x\":{\"dtype\":\"F8_E8M0\",\"shape\":[2,2],\"data_offsets\":[0,4]}}    \x7f\x01\x80\xfe";
+        std::fs::write(&given, bytes).unwrap();
+        save(&load(&given, &Device::Cpu).unwrap(), &saved).unwrap();
+        let file = std::fs::read(&saved).unwrap();
+        assert_eq!(file[file.len() - 4..], bytes[bytes.len() - 4..]);
+        let saved = load(&saved, &Device::Cpu).unwrap();
+        assert_eq!(saved["x"].dtype(), DType::F8E8M0);
+        assert_eq!(saved["x"].dims(), &[2, 2]);
     }
 
     #[test]

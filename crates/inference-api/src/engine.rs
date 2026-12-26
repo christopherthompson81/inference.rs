@@ -820,6 +820,12 @@ async fn resolve_model_source(
 
 impl EngineSpec {
     async fn resolve_sources(&mut self) -> Result<(), EngineLoadError> {
+        let settle = |model| quant::settle_local_source(model).map_err(EngineLoadError::Load);
+        self.model = self.model.take().map(settle).transpose()?;
+        for mut spec in std::mem::take(&mut self.models) {
+            spec.model = settle(spec.model)?;
+            self.models.push(spec);
+        }
         let models = self
             .model
             .iter()
@@ -1573,6 +1579,8 @@ impl Engine {
         if spec.model.quant().is_some() && self.models.has_isq() {
             return Err(ApiError::invalid_request(QUANT_WITH_ISQ));
         }
+        spec.model = quant::settle_local_source(spec.model)
+            .map_err(|error| add_model_error(EngineLoadError::Load(error)))?;
         let force_cpu = self.models.device().is_cpu();
         let recipes = spec.recipes(self.models.recipes());
         let (model_id, isq) = (&mut spec.model_id, &mut spec.isq);

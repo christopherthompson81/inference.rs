@@ -16,6 +16,7 @@ inference-json.workspace = true
 inference-audio.workspace = true
 anyhow.workspace = true
 inference-tensor.workspace = true
+float8.workspace = true
 image.workspace = true
 inference-nn.workspace = true
 inference-quant.workspace = true
@@ -24,6 +25,7 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokenizers.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 safetensors.workspace = true

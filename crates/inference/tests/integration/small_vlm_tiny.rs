@@ -67,6 +67,7 @@ const MTP_STD: f32 = 0.02;
 // a verify step's rows round apart from plain decoding's in half precision
 const HALF_DRAFTED_TOL: f32 = 1.5e-1;
 const DRAFTER_WINDOW: usize = 32;
+const REPEATER: &str = "repeating";
 // what a checkpoint without a processor config reads as
 const NO_PROCESSOR: &str = "{}";
 const GGUF: &str = "model.gguf";
@@ -1052,6 +1053,21 @@ async fn refused_drafts_change_nothing(
     drafting: &Model,
     tol: f32,
 ) -> anyhow::Result<()> {
+    let counts = drafts_change_nothing(golden, plain, drafting, tol).await?;
+    for (i, (made, taken)) in counts.into_iter().enumerate() {
+        anyhow::ensure!(taken < made, "chat {i}: no draft was refused");
+    }
+    Ok(())
+}
+
+/// Each chat's drafted tokens, made and taken.
+async fn drafts_change_nothing(
+    golden: &Golden,
+    plain: &Model,
+    drafting: &Model,
+    tol: f32,
+) -> anyhow::Result<Vec<(usize, usize)>> {
+    let mut chats = Vec::new();
     let counts = || -> anyhow::Result<(usize, usize)> {
         let stats = drafting.speculative_stats()?.data;
         Ok((
@@ -1078,7 +1094,113 @@ async fn refused_drafts_change_nothing(
             traces::close(&drafted, &expected, tol),
             "chat {i}: {drafted:?} with drafts, {expected:?} without"
         );
-        anyhow::ensure!(taken < made, "chat {i}: no draft was refused");
+        chats.push((made, taken));
+    }
+    Ok(chats)
+}
+
+/// HunyuanVL answers the same with a DFlash drafter, over its image positions, from the checkpoint and the GGUF pair:
+/// one whose drafts are mostly refused, and one that repeats the token two of the answers repeat.
+#[tokio::test]
+async fn hunyuan_vl_answers_the_same_with_a_drafter() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let cuda = cfg!(feature = "cuda");
+    if cuda && Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let tol = if cuda { CUDA_TOL } else { CPU_TOL };
+    let fixture = Path::new(FIXTURES).join("hunyuan_vl");
+    let golden = golden(&fixture)?;
+    let config = serde_json::from_str::<serde_json::Value>(&config("hunyuan_vl")?)?;
+    let size = |key: &str| config["text_config"][key].as_u64().unwrap() as usize;
+    let drafter = |layer: &str, mask: Option<u32>| {
+        let mut overrides = serde_json::json!({
+            "architectures": ["DFlashDraftModel"],
+            "block_size": MINICPM_DRAFTS + 1,
+            "layer_types": [layer],
+            "sliding_window": DRAFTER_WINDOW,
+        });
+        if let Some(mask) = mask {
+            overrides["mask_token_id"] = mask.into();
+        }
+        tiny_drafter::tiny_drafter(
+            &tiny_drafter::DrafterTarget {
+                hidden: size("hidden_size"),
+                vocab: size("vocab_size"),
+                taps: &[0, 1],
+            },
+            overrides,
+            None,
+        )
+    };
+    let (repeated, repeats) = (golden.chats.iter().enumerate())
+        .filter(|(_, chat)| chat.tokens.iter().all(|token| *token == chat.tokens[0]))
+        .map(|(i, chat)| (chat.tokens[0], i))
+        .next_back()
+        .context("no answer repeats a token")?;
+    // with nothing added to a mask row, it drafts the mask token itself
+    let repeater = drafter("full_attention", Some(repeated))?;
+    let path = repeater.path().join("model.safetensors");
+    let mut tensors = inference_tensor::safetensors::load(&path, &Device::Cpu)?;
+    for name in ["self_attn.o_proj", "mlp.down_proj"] {
+        let weight = tensors
+            .get_mut(&format!("layers.0.{name}.weight"))
+            .expect("a layer's output");
+        *weight = weight.zeros_like()?;
+    }
+    inference_tensor::safetensors::save(&tensors, &path)?;
+    let drafters = [
+        ("windowed", drafter("sliding_attention", None)?),
+        ("full", drafter("full_attention", None)?),
+        (REPEATER, repeater),
+    ];
+    for gguf in [false, true] {
+        let checkpoint = copied(&fixture, gguf)?;
+        let load = |drafter: Option<String>| {
+            let id = checkpoint.path().to_string_lossy().into_owned();
+            async move {
+                macro_rules! load {
+                    ($builder:expr) => {{
+                        let mut builder = $builder
+                            .with_dtype(ModelDType::F32)
+                            .with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+                        builder = match cuda {
+                            true => builder.with_device("cuda:0"),
+                            false => builder.with_force_cpu(),
+                        };
+                        if let Some(drafter) = drafter {
+                            builder = builder.with_mtp_model(drafter, Some(MINICPM_DRAFTS));
+                        }
+                        anyhow::Ok(builder.build().await?)
+                    }};
+                }
+                match gguf {
+                    true => {
+                        load!(GgufModelBuilder::new(id, vec![GGUF]).with_mmproj_files(vec![MMPROJ]))
+                    }
+                    false => load!(MultimodalModelBuilder::new(id)),
+                }
+            }
+        };
+        let plain = load(None).await?;
+        for (name, drafter) in &drafters {
+            let label = format!("gguf={gguf}, {name} drafter");
+            let drafting = load(Some(drafter.path().to_string_lossy().into_owned())).await?;
+            let counts = drafts_change_nothing(&golden, &plain, &drafting, tol)
+                .await
+                .context(label.clone())?;
+            let (made, taken) = match *name == REPEATER {
+                true => counts[repeats],
+                false => counts
+                    .iter()
+                    .fold((0, 0), |sum, chat| (sum.0 + chat.0, sum.1 + chat.1)),
+            };
+            anyhow::ensure!(made > 0, "{label}: no draft was made");
+            match *name == REPEATER {
+                true => anyhow::ensure!(taken > 0, "{label}: no draft was taken"),
+                false => anyhow::ensure!(taken < made, "{label}: no draft was refused"),
+            }
+        }
     }
     Ok(())
 }

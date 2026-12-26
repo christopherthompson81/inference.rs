@@ -3046,6 +3046,7 @@ name = "inference-models-deepseek"
 version = "0.0.27"
 dependencies = [
  "anyhow",
+ "float8",
  "image",
  "inference-audio",
  "inference-json",
@@ -3058,6 +3059,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokenizers",
+ "tracing",
 ]
 
 [[package]]
@@ -3143,6 +3145,7 @@ dependencies = [
  "image",
  "indicatif 0.18.3",
  "inference-audio",
+ "inference-drafters",
  "inference-json",
  "inference-nn",
  "inference-quant",

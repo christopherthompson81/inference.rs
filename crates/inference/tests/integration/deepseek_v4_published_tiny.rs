@@ -10,6 +10,7 @@ use std::sync::Arc;
 use inference::PagedCacheType;
 use inference::{IsqType, Model, ModelDType, PagedAttentionMetaBuilder, TextModelBuilder};
 use inference_models_deepseek::deepseek_v4::{DeepseekV4, DeepseekV4Config};
+use inference_models_deepseek::deepseek_v4_mtp::CHECKPOINT_ISQ;
 use inference_models_deepseek::loaders::DeepSeekV4Loader;
 use inference_nn::{
     device_map::DummyDeviceMapper,
@@ -30,7 +31,7 @@ use crate::tiny_harness::{
 };
 
 #[path = "../support/traces.rs"]
-mod traces;
+pub(crate) mod traces;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
 const TOKENIZER: &str = concat!(
@@ -44,17 +45,17 @@ const FIXTURE_FILES: [&str; 3] = [
 ];
 const GGUF: &str = "deepseek_v4_published.gguf";
 
-const VOCAB: usize = 266;
+pub(crate) const VOCAB: usize = 266;
 // more than one block and more than one MXFP4 group wide
-const HIDDEN: usize = 160;
-const MOE_INTER: usize = 64;
-const HEADS: usize = 4;
-const HEAD_DIM: usize = 64;
-const Q_LORA: usize = 32;
-const QK_ROPE: usize = 16;
-const O_GROUPS: usize = 2;
-const O_LORA: usize = 128;
-const HC_MULT: usize = 4;
+pub(crate) const HIDDEN: usize = 160;
+pub(crate) const MOE_INTER: usize = 64;
+pub(crate) const HEADS: usize = 4;
+pub(crate) const HEAD_DIM: usize = 64;
+pub(crate) const Q_LORA: usize = 32;
+pub(crate) const QK_ROPE: usize = 16;
+pub(crate) const O_GROUPS: usize = 2;
+pub(crate) const O_LORA: usize = 128;
+pub(crate) const HC_MULT: usize = 4;
 const EXPERTS: usize = 4;
 const TOP_K_EXPERTS: usize = 2;
 const HASH_LAYERS: usize = 2;
@@ -67,6 +68,8 @@ const DENSE_TOPK: usize = 64;
 const COMPRESS_RATIOS: [usize; 5] = [0, 128, 4, 4, 0];
 const LAYERS: usize = COMPRESS_RATIOS.len() - 1;
 
+// each row of an n-gram table has scales of its own
+const ENGRAM_TABLE: &str = ".engram.embed.weight";
 const FP8_BLOCK: usize = 128;
 const E4M3_MAX: f32 = 448.0;
 const E8M0_BIAS: i32 = 127;
@@ -78,9 +81,9 @@ const MXFP4_SIGN: u8 = 8;
 const WEIGHT_STD: f32 = 0.05;
 const WEIGHT_SEED: u64 = 0xD504_F4F8;
 const PROMPT_LEN: usize = 134;
-const PROMPT_ROWS: usize = 8;
-const DECODE_STEPS: usize = 6;
-const CPU_TOL: f32 = 1e-4;
+pub(crate) const PROMPT_ROWS: usize = 8;
+pub(crate) const DECODE_STEPS: usize = 6;
+pub(crate) const CPU_TOL: f32 = 1e-4;
 #[cfg(feature = "cuda")]
 const CUDA_TOL: f32 = 1e-1;
 #[cfg(feature = "vulkan")]
@@ -122,8 +125,8 @@ impl ExpertDtype {
 
 /// A tensor as a file stores it, for the types `DType` lacks.
 pub(crate) struct Stored {
-    dtype: Dtype,
-    shape: Vec<usize>,
+    pub(crate) dtype: Dtype,
+    pub(crate) shape: Vec<usize>,
     data: Vec<u8>,
 }
 
@@ -162,10 +165,14 @@ fn e8m0_value(code: u8) -> f32 {
 }
 
 /// The FP8 codes of a weight, their scales, and the values they stand for.
-fn pack_fp8(weight: &Tensor, e8m0: bool) -> anyhow::Result<(Stored, Stored, Tensor)> {
+fn pack_fp8(
+    weight: &Tensor,
+    [high, wide]: [usize; 2],
+    e8m0: bool,
+) -> anyhow::Result<(Stored, Stored, Tensor)> {
     let (rows, cols) = weight.dims2()?;
-    let grid = (rows.div_ceil(FP8_BLOCK), cols.div_ceil(FP8_BLOCK));
-    let block = |i: usize| i / cols / FP8_BLOCK * grid.1 + i % cols / FP8_BLOCK;
+    let grid = (rows.div_ceil(high), cols.div_ceil(wide));
+    let block = |i: usize| i / cols / high * grid.1 + i % cols / wide;
     let mut values = weight.flatten_all()?.to_vec1::<f32>()?;
     let mut scales = vec![0f32; grid.0 * grid.1];
     for (i, value) in values.iter().enumerate() {
@@ -274,13 +281,24 @@ pub(crate) fn publish(
     weights: &HashMap<String, Tensor>,
     experts: ExpertDtype,
 ) -> anyhow::Result<(HashMap<String, Stored>, HashMap<String, Tensor>)> {
+    publish_in_blocks(weights, experts, FP8_BLOCK)
+}
+
+/// As [`publish`], with a scale for each `block` by `block` weights.
+pub(crate) fn publish_in_blocks(
+    weights: &HashMap<String, Tensor>,
+    experts: ExpertDtype,
+    block: usize,
+) -> anyhow::Result<(HashMap<String, Stored>, HashMap<String, Tensor>)> {
     let (mut stored, mut decoded) = (HashMap::new(), HashMap::new());
     for (name, weight) in weights {
         let expert = name.contains(".experts.");
         let (codes, scale, values) = if expert && experts == ExpertDtype::Fp4 {
             pack_mxfp4(weight)?
         } else if expert || is_fp8_weight(name) {
-            pack_fp8(weight, experts == ExpertDtype::Fp4)?
+            pack_fp8(weight, [block; 2], experts == ExpertDtype::Fp4)?
+        } else if name.ends_with(ENGRAM_TABLE) {
+            pack_fp8(weight, [1, block], true)?
         } else {
             let weight = if weight.dtype() == DType::I64 {
                 weight.clone()
@@ -318,14 +336,14 @@ pub(crate) fn save_stored(stored: &HashMap<String, Stored>, dir: &Path) -> anyho
     Ok(())
 }
 
-struct Weights {
-    rng: StdRng,
-    tensors: HashMap<String, Tensor>,
+pub(crate) struct Weights {
+    pub(crate) rng: StdRng,
+    pub(crate) tensors: HashMap<String, Tensor>,
 }
 
 impl Weights {
     /// A weight whose blocks and groups differ in size, so that each needs its own scale.
-    fn matrix(&mut self, name: String, rows: usize, cols: usize) -> anyhow::Result<()> {
+    pub(crate) fn matrix(&mut self, name: String, rows: usize, cols: usize) -> anyhow::Result<()> {
         const SIZES: [f32; 3] = [0.5, 1.0, 2.0];
         let mut values = rand_tensor(&mut self.rng, &[rows, cols], WEIGHT_STD)?
             .flatten_all()?
@@ -515,7 +533,7 @@ fn tiny_config(index_topk: usize) -> serde_json::Value {
     config
 }
 
-fn checkpoint_dir(config: &serde_json::Value) -> anyhow::Result<tempfile::TempDir> {
+pub(crate) fn checkpoint_dir(config: &serde_json::Value) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for file in FIXTURE_FILES {
         std::fs::copy(format!("{FIXTURE}/{file}"), dir.path().join(file))?;
@@ -550,7 +568,7 @@ fn build_tiny(experts: ExpertDtype, index_topk: usize) -> anyhow::Result<Tiny> {
     Ok(Tiny { published, decoded })
 }
 
-fn prompt() -> Vec<u32> {
+pub(crate) fn prompt() -> Vec<u32> {
     (0..PROMPT_LEN)
         .map(|i| ((i * 7 + 3) % (VOCAB - 2) + 2) as u32)
         .collect()
@@ -579,12 +597,12 @@ fn reference(
     })
 }
 
-fn f32_cpu_cache() {
+pub(crate) fn f32_cpu_cache() {
     // the reference's cache is F32, ours F16 by default
     unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
 }
 
-async fn load_on(dir: &Path, device: &str, paged: bool) -> anyhow::Result<Model> {
+pub(crate) async fn load_on(dir: &Path, device: &str, paged: bool) -> anyhow::Result<Model> {
     let mut builder = TextModelBuilder::new(dir.to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_device(device);
@@ -695,10 +713,16 @@ async fn published_layout_converts_to_gguf() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn load_model(dir: &Path) -> anyhow::Result<DeepseekV4> {
+pub(crate) fn load_model(dir: &Path) -> anyhow::Result<DeepseekV4> {
+    load_model_with(dir, None)
+}
+
+pub(crate) fn load_model_with(dir: &Path, drafter: Option<&Path>) -> anyhow::Result<DeepseekV4> {
     let config = std::fs::read_to_string(dir.join("config.json"))?;
     let mut config = DeepseekV4Config::from_json(&config)?;
     config.mtp = true;
+    config.checkpoint_dir = Some(dir.to_string_lossy().into_owned());
+    config.mtp_checkpoint = drafter.map(|path| path.to_string_lossy().into_owned());
     let vb = from_mmaped_safetensors(
         vec![dir.join("model.safetensors")],
         Some(DType::F32),
@@ -768,8 +792,13 @@ pub(crate) fn assert_residual_is_the_rest(
             .remove(&name)
             .ok_or_else(|| anyhow::anyhow!("{name} is left out"))?;
         anyhow::ensure!(kept.dims() == tensor.dims(), "{name}: {:?}", kept.shape());
-        let values = |t: &Tensor| t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
-        anyhow::ensure!(values(&kept)? == values(&tensor)?, "{name} changed");
+        let same = if tensor.dtype() == DType::F8E8M0 {
+            kept.data() == tensor.data()
+        } else {
+            let values = |t: &Tensor| t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+            values(&kept)? == values(&tensor)?
+        };
+        anyhow::ensure!(same, "{name} changed");
     }
     anyhow::ensure!(residual.is_empty(), "not stored: {:?}", residual.keys());
     Ok(())
@@ -936,43 +965,458 @@ async fn published_mtp_layer_drafts_vulkan() -> anyhow::Result<()> {
     drafts_change_nothing_on("vulkan:0", VULKAN_TOL).await
 }
 
-/// V4-Flash-0731 and Vision-Exp ship a DSpark drafter under `mtp.`: not an MTP layer, and no part of the model.
-#[tokio::test]
-async fn dspark_drafter_tensors_are_no_mtp_layer() -> anyhow::Result<()> {
-    f32_cpu_cache();
-    let tiny = build_tiny(ExpertDtype::Fp4, SPARSE_TOPK)?;
-    let reference = reference(ExpertDtype::Fp4, SPARSE_TOPK, tiny.published.path())?;
+pub(crate) const DSPARK_STAGES: usize = 3;
+pub(crate) const DSPARK_BLOCK: usize = 5;
+const DSPARK_TAPS: [usize; 3] = [1, 2, 3];
+pub(crate) const DSPARK_RANK: usize = 32;
+pub(crate) const DSPARK_NOISE: usize = VOCAB - 1;
+// one within the window of 8, one past it
+const DSPARK_FIRST_ROWS: [usize; 2] = [5, 11];
+const DSPARK_ANCHORS: [u32; 3] = [17, 4, 201];
+
+/// The tiny model with a DSpark drafter in place of its MTP layer.
+fn dspark_weights() -> anyhow::Result<HashMap<String, Tensor>> {
     let mut w = Weights {
         rng: StdRng::seed_from_u64(WEIGHT_SEED + 1),
         tensors: tiny_weights()?,
     };
     w.tensors.retain(|name, _| {
-        !["enorm", "hnorm", "e_proj", "h_proj"]
+        !["enorm", "hnorm", "e_proj", "h_proj", "norm"]
             .iter()
             .any(|module| name.starts_with(&format!("mtp.0.{module}.")))
+            && !name.starts_with("mtp.0.hc_head")
     });
-    for layer in 1..3 {
-        w.block(&format!("mtp.{layer}"), 0, None)?;
+    for stage in 1..DSPARK_STAGES {
+        w.block(&format!("mtp.{stage}"), 0, None)?;
     }
-    w.matrix("mtp.0.main_proj".into(), HIDDEN, 3 * HIDDEN)?;
+    w.matrix("mtp.0.main_proj".into(), HIDDEN, DSPARK_TAPS.len() * HIDDEN)?;
     w.norm("mtp.0.main_norm".into(), HIDDEN)?;
+    let last = format!("mtp.{}", DSPARK_STAGES - 1);
+    w.norm(format!("{last}.norm"), HIDDEN)?;
+    w.hyper(format!("{last}.hc_head"), HC_MULT, 1)?;
+    for name in ["markov_w1", "markov_w2"] {
+        let name = format!("{last}.markov_head.{name}.weight");
+        w.rand(name, &[VOCAB, DSPARK_RANK], 0.3)?;
+    }
     w.rand(
-        "mtp.2.markov_head.markov_w1.weight".into(),
-        &[VOCAB, 32],
+        format!("{last}.confidence_head.proj.weight"),
+        &[1, HIDDEN + DSPARK_RANK],
         0.1,
     )?;
-    w.rand(
-        "mtp.2.markov_head.markov_w2.weight".into(),
-        &[VOCAB, 32],
-        0.1,
-    )?;
-    w.rand(
-        "mtp.2.confidence_head.proj.weight".into(),
-        &[1, HIDDEN + 32],
-        0.1,
-    )?;
+    Ok(w.tensors)
+}
+
+fn build_dspark(experts: ExpertDtype) -> anyhow::Result<tempfile::TempDir> {
+    dspark_checkpoint(experts, &dspark_weights()?)
+}
+
+fn dspark_checkpoint(
+    experts: ExpertDtype,
+    weights: &HashMap<String, Tensor>,
+) -> anyhow::Result<tempfile::TempDir> {
+    let mut config = tiny_config(DENSE_TOPK);
+    config["compress_ratios"] = [&COMPRESS_RATIOS[..LAYERS], &[0; DSPARK_STAGES]]
+        .concat()
+        .into();
+    config["dspark_block_size"] = DSPARK_BLOCK.into();
+    config["dspark_noise_token_id"] = DSPARK_NOISE.into();
+    config["dspark_target_layer_ids"] = DSPARK_TAPS.to_vec().into();
+    config["dspark_markov_rank"] = DSPARK_RANK.into();
+    set_quantization(&mut config, experts);
+    let dir = checkpoint_dir(&config)?;
+    save_stored(&publish(weights, experts)?.0, dir.path())?;
+    Ok(dir)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BlockDraft {
+    tokens: Vec<u32>,
+    logits: Vec<Vec<f32>>,
+}
+
+/// Each sequence's drafts, after every row its context grows by.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct BlockDrafts {
+    sequences: Vec<Vec<BlockDraft>>,
+}
+
+/// The drafter alone as llama.cpp's converter lays it out: its `dflash` architecture, the experts of a layer stacked.
+/// V4.1's drafter carries its hyper-connection weights and is told by the layer that reads a tapped state.
+pub(crate) fn write_dspark_gguf(
+    weights: &HashMap<String, Tensor>,
+    taps: &[usize],
+    path: &Path,
+) -> anyhow::Result<()> {
+    use inference_tensor::quantized::{GgmlDType, QTensor, gguf_file};
+    const BLOCK: [(&str, &str); 21] = [
+        ("attn_norm.weight", "attn_norm.weight"),
+        ("ffn_norm.weight", "ffn_norm.weight"),
+        ("hc_attn_fn", "hc_attn_fn.weight"),
+        ("hc_attn_base", "hc_attn_base.weight"),
+        ("hc_attn_scale", "hc_attn_scale.weight"),
+        ("hc_ffn_fn", "hc_ffn_fn.weight"),
+        ("hc_ffn_base", "hc_ffn_base.weight"),
+        ("hc_ffn_scale", "hc_ffn_scale.weight"),
+        ("attn.attn_sink", "attn_sinks.weight"),
+        ("attn.wq_a.weight", "attn_q_a.weight"),
+        ("attn.wq_b.weight", "attn_q_b.weight"),
+        ("attn.q_norm.weight", "attn_q_a_norm.weight"),
+        ("attn.wkv.weight", "attn_kv.weight"),
+        ("attn.kv_norm.weight", "attn_kv_a_norm.weight"),
+        ("attn.wo_a.weight", "attn_output_a.weight"),
+        ("attn.wo_b.weight", "attn_output_b.weight"),
+        ("ffn.gate.weight", "ffn_gate_inp.weight"),
+        ("ffn.gate.bias", "exp_probs_b.bias"),
+        ("ffn.shared_experts.w1.weight", "ffn_gate_shexp.weight"),
+        ("ffn.shared_experts.w2.weight", "ffn_down_shexp.weight"),
+        ("ffn.shared_experts.w3.weight", "ffn_up_shexp.weight"),
+    ];
+    const EXPERT: [(&str, &str); 3] = [
+        ("w1", "ffn_gate_exps"),
+        ("w2", "ffn_down_exps"),
+        ("w3", "ffn_up_exps"),
+    ];
+    const ROOT: [(usize, &str, &str); 11] = [
+        (0, "main_proj.weight", "fc.weight"),
+        (0, "main_norm.weight", "enc.output_norm.weight"),
+        (2, "norm.weight", "output_norm.weight"),
+        (2, "hc_head_fn", "output_hc_fn.weight"),
+        (2, "hc_head_base", "output_hc_base.weight"),
+        (2, "hc_head_scale", "output_hc_scale.weight"),
+        (2, "markov_head.markov_w1.weight", "markov_w1.weight"),
+        (2, "markov_head.markov_w2.weight", "markov_w2.weight"),
+        (2, "markov_head.embed.weight", "markov_w1.weight"),
+        (2, "markov_head.head.weight", "markov_w2.weight"),
+        (2, "confidence_head.proj.weight", "conf_proj.weight"),
+    ];
+    let mut tensors = Vec::new();
+    let mut add = |name: String, tensor: &Tensor| -> anyhow::Result<()> {
+        let tensor = tensor.to_dtype(DType::F32)?;
+        tensors.push((name, QTensor::quantize(&tensor, GgmlDType::F32)?));
+        Ok(())
+    };
+    for (stage, ours, theirs) in ROOT {
+        if let Some(tensor) = weights.get(&format!("mtp.{stage}.{ours}")) {
+            add(theirs.to_string(), tensor)?;
+        }
+    }
+    let experts = weights["mtp.0.ffn.gate.bias"].elem_count();
+    for stage in 0..DSPARK_STAGES {
+        for (ours, theirs) in BLOCK {
+            let tensor = &weights[&format!("mtp.{stage}.{ours}")];
+            add(format!("blk.{stage}.{theirs}"), tensor)?;
+        }
+        for (ours, theirs) in EXPERT {
+            let experts = (0..experts)
+                .map(|e| &weights[&format!("mtp.{stage}.ffn.experts.{e}.{ours}.weight")])
+                .collect::<Vec<_>>();
+            let stacked = Tensor::stack(&experts, 0)?;
+            add(format!("blk.{stage}.{theirs}.weight"), &stacked)?;
+        }
+    }
+    let count = |value: usize| gguf_file::Value::U32(u32::try_from(value).expect("a small count"));
+    let carried = !weights.contains_key("mtp.2.hc_head_fn");
+    let offset = usize::from(!carried);
+    let taps = taps.iter().map(|tap| count(tap + offset)).collect();
+    let metadata = [
+        (
+            "general.architecture",
+            gguf_file::Value::String("dflash".into()),
+        ),
+        ("dflash.block_count", count(DSPARK_STAGES)),
+        ("dflash.block_size", count(DSPARK_BLOCK)),
+        ("dflash.expert_count", count(experts)),
+        ("dflash.expert_used_count", count(experts / 2)),
+        ("dflash.hyper_connection.count", count(HC_MULT)),
+        (
+            "dflash.hyper_connection.single_pass",
+            gguf_file::Value::Bool(carried),
+        ),
+        ("dflash.target_layers", gguf_file::Value::Array(taps)),
+        ("tokenizer.ggml.mask_token_id", count(DSPARK_NOISE)),
+    ];
+    let metadata = metadata.iter().map(|(k, v)| (*k, v)).collect::<Vec<_>>();
+    let tensors = tensors
+        .iter()
+        .map(|(n, t)| (n.as_str(), t))
+        .collect::<Vec<_>>();
+    gguf_file::write(&mut std::fs::File::create(path)?, &metadata, &tensors)?;
+    Ok(())
+}
+
+/// Two sequences of other lengths drafted together, as the published code drafts each alone.
+#[test]
+fn dspark_drafts_as_published() -> anyhow::Result<()> {
+    let checkpoint = build_dspark(ExpertDtype::Fp4)?;
+    let (tapped, golden) = dspark_reference("deepseek_v4_dspark", checkpoint.path())?;
+
+    // a model without a drafter of its own beside the GGUF, and beside the checkpoint with one
+    let plain = build_tiny(ExpertDtype::Fp4, DENSE_TOPK)?;
+    let gguf = checkpoint.path().join("drafter.gguf");
+    let (_, decoded) = publish(&dspark_weights()?, ExpertDtype::Fp4)?;
+    write_dspark_gguf(&decoded, &DSPARK_TAPS, &gguf)?;
+    let of_checkpoint = checkpoint.path().join("drafter");
+    std::fs::create_dir(&of_checkpoint)?;
+    for file in ["config.json", "model.safetensors"] {
+        std::fs::copy(checkpoint.path().join(file), of_checkpoint.join(file))?;
+    }
+    for (label, model, tol) in [
+        ("own", load_model(checkpoint.path())?, CPU_TOL),
+        (
+            "gguf",
+            load_model_with(plain.published.path(), Some(&gguf))?,
+            CPU_TOL,
+        ),
+    ] {
+        check_dspark(label, &model, &tapped, &golden, tol)?;
+    }
+    // a drafter from another checkpoint is quantized on loading, as the model's own is here
+    let model = load_model_with(plain.published.path(), Some(&of_checkpoint))?;
+    let prior = inference_quant::get_immediate_isq();
+    inference_quant::set_immediate_isq(
+        Some(CHECKPOINT_ISQ),
+        vec![Regex::new(r"^mtp\.")?],
+        inference_quant::IsqCaptureMode::Immediate,
+    );
+    let own = load_model(checkpoint.path());
+    inference_quant::set_immediate_isq_params(prior);
+    let (own, other) = (
+        draft_dspark(&own?, &tapped)?,
+        draft_dspark(&model, &tapped)?,
+    );
+    for ((sequence, step, own), (_, _, other)) in own.iter().zip(&other) {
+        let diff = max_abs_diff(&own.logits.concat(), &other.logits.concat());
+        let rounded = &golden.sequences[*sequence][*step].logits;
+        let rounding = max_abs_diff(&own.logits.concat(), &rounded.concat());
+        eprintln!("quantized sequence {sequence} step {step}: {diff:.3e}, rounding {rounding:.3e}");
+        anyhow::ensure!(diff < CPU_TOL && own.tokens == other.tokens);
+        anyhow::ensure!(rounding > CPU_TOL, "the drafter was not quantized");
+    }
+    Ok(())
+}
+
+/// The states two sequences' drafter reads, and what the published code drafts from them.
+pub(crate) fn dspark_reference(
+    mode: &str,
+    checkpoint: &Path,
+) -> anyhow::Result<(HashMap<String, Tensor>, BlockDrafts)> {
+    let mut rng = StdRng::seed_from_u64(WEIGHT_SEED + 2);
+    let tapped = DSPARK_FIRST_ROWS
+        .iter()
+        .enumerate()
+        .map(|(i, first)| {
+            let rows = first + DSPARK_ANCHORS.len();
+            let shape = [1, rows, DSPARK_TAPS.len() * HIDDEN];
+            Ok((format!("sequence{i}"), rand_tensor(&mut rng, &shape, 1.0)?))
+        })
+        .collect::<anyhow::Result<HashMap<_, _>>>()?;
+    let golden: BlockDrafts = transformers_golden(mode, || {
+        let path = checkpoint.join("tapped");
+        inference_tensor::safetensors::save(&tapped, &path)?;
+        run_transformers_reference(
+            mode,
+            &serde_json::json!({
+                "ckpt_dir": checkpoint.to_string_lossy(),
+                "tapped": path.to_string_lossy(),
+                "first_rows": DSPARK_FIRST_ROWS,
+                "anchors": DSPARK_ANCHORS,
+            }),
+        )
+    })?;
+    Ok((tapped, golden))
+}
+
+/// `(sequence, step, drafts)` over the tapped rows.
+fn draft_dspark(
+    model: &DeepseekV4,
+    tapped: &HashMap<String, Tensor>,
+) -> anyhow::Result<Vec<(usize, usize, BlockDraft)>> {
+    let drafter = model.dspark().expect("the checkpoint's drafter");
+    let rows = |sequence: usize, from: usize, count: usize| {
+        tapped[&format!("sequence{sequence}")].narrow(1, from, count)
+    };
+    for (sequence, &first) in DSPARK_FIRST_ROWS.iter().enumerate() {
+        // rows a refused draft left behind are written over
+        drafter.extend(sequence, 0, &rows(sequence, 0, first + 1)?)?;
+    }
+    let mut drafts = Vec::new();
+    for (step, &anchor) in DSPARK_ANCHORS.iter().enumerate() {
+        for (sequence, &first) in DSPARK_FIRST_ROWS.iter().enumerate() {
+            drafter.extend(sequence, first + step, &rows(sequence, first + step, 1)?)?;
+        }
+        let (tokens, logits) =
+            model.dspark_draft(drafter, &[0, 1], &[anchor; 2], DSPARK_BLOCK, |logits| {
+                logits.argmax(1)?.to_vec1::<u32>()
+            })?;
+        for (sequence, (tokens, logits)) in
+            tokens.into_iter().zip(logits.to_vec3::<f32>()?).enumerate()
+        {
+            drafts.push((sequence, step, BlockDraft { tokens, logits }));
+        }
+    }
+    Ok(drafts)
+}
+
+pub(crate) fn check_dspark(
+    label: &str,
+    model: &DeepseekV4,
+    tapped: &HashMap<String, Tensor>,
+    golden: &BlockDrafts,
+    tol: f32,
+) -> anyhow::Result<()> {
+    for (sequence, step, drafts) in draft_dspark(model, tapped)? {
+        let golden = &golden.sequences[sequence][step];
+        let diff = max_abs_diff(&drafts.logits.concat(), &golden.logits.concat());
+        eprintln!("{label} sequence {sequence} step {step}: {diff:.3e}");
+        anyhow::ensure!(
+            diff < tol,
+            "{label} sequence {sequence} step {step}: {diff}"
+        );
+        anyhow::ensure!(
+            drafts.tokens == golden.tokens,
+            "{:?}, {:?}",
+            drafts.tokens,
+            golden.tokens
+        );
+    }
+    Ok(())
+}
+
+/// Drafts of the whole block leave the answer alone, and those of a drafter that knows the answer are taken.
+#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
+async fn dspark_changes_nothing_on(device: &str, tol: f32) -> anyhow::Result<()> {
+    for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
+        dspark_changes_nothing(
+            device,
+            &dspark_weights()?,
+            ["markov_w1", "markov_w2"],
+            |weights| dspark_checkpoint(experts, weights),
+            tol,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
+pub(crate) async fn dspark_changes_nothing(
+    device: &str,
+    weights: &HashMap<String, Tensor>,
+    [embed, head]: [&str; 2],
+    checkpoint: impl Fn(&HashMap<String, Tensor>) -> anyhow::Result<tempfile::TempDir>,
+    tol: f32,
+) -> anyhow::Result<()> {
+    const STEPS: usize = 24;
+    // over the head's own logits
+    const KNOWN: f32 = 40.0;
+    let random = checkpoint(weights)?;
+    let plain = load_on(random.path(), device, true).await?;
+    let expected = greedy_decode(&plain, &prompt(), STEPS).await?;
+    drop(plain);
+    // the Markov head alone tells the first tokens' successors
+    let mut weights = weights.clone();
+    let last = format!("mtp.{}.markov_head", DSPARK_STAGES - 1);
+    let mut known = vec![vec![0f32; DSPARK_RANK]; VOCAB];
+    let mut next = known.clone();
+    let mut successor = HashMap::new();
+    for (slot, pair) in expected.windows(2).take(DSPARK_RANK).enumerate() {
+        let (token, after) = (pair[0].0 as usize, pair[1].0 as usize);
+        if known[token].iter().all(|&value| value == 0.) {
+            known[token][slot] = KNOWN;
+            next[after][slot] = 1.0;
+            successor.insert(token, after);
+        }
+    }
+    let tokens = expected
+        .iter()
+        .map(|step| step.0 as usize)
+        .collect::<Vec<_>>();
+    let mut foreseen = 0;
+    // the step after the prompt drafts nothing
+    let mut at = 1;
+    while at + 1 < tokens.len() {
+        let hits = tokens[at..]
+            .windows(2)
+            .take(DSPARK_BLOCK)
+            .take_while(|pair| successor.get(&pair[0]) == Some(&pair[1]))
+            .count();
+        at += hits + 1;
+        // the last round is counted after the answer is out
+        if at + 1 < tokens.len() {
+            foreseen += hits;
+        }
+    }
+    weights.insert(
+        format!("{last}.{embed}.weight"),
+        Tensor::new(known, &Device::Cpu)?,
+    );
+    weights.insert(
+        format!("{last}.{head}.weight"),
+        Tensor::new(next, &Device::Cpu)?,
+    );
+    let knowing = checkpoint(&weights)?;
+    for (label, dir, knows) in [("random", &random, false), ("knowing", &knowing, true)] {
+        let drafting = TextModelBuilder::new(dir.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_device(device)
+            .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+            .with_builtin_mtp(Some(DSPARK_BLOCK))
+            .build()
+            .await?;
+        let drafted = greedy_decode(&drafting, &prompt(), STEPS).await?;
+        assert_decode_close(
+            &format!("{label} DSpark vs plain"),
+            &expected,
+            &drafted,
+            tol,
+        )?;
+        let stats = drafting.speculative_stats()?.data;
+        let made: usize = stats.iter().map(|m| m.draft_tokens_proposed).sum();
+        let taken: usize = stats.iter().map(|m| m.draft_tokens_accepted).sum();
+        eprintln!("{label}: {taken} of {made} drafts taken, {foreseen} foreseen");
+        anyhow::ensure!(made > taken, "{label}: no draft was refused");
+        anyhow::ensure!(
+            !knows || (foreseen > 0 && taken >= foreseen),
+            "{label}: {taken} of {made} taken, {foreseen} foreseen"
+        );
+    }
+    Ok(())
+}
+
+// a GPU build has no paged attention on the CPU, which drafting needs
+#[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
+#[tokio::test]
+async fn dspark_drafts() -> anyhow::Result<()> {
+    f32_cpu_cache();
+    dspark_changes_nothing_on("cpu", CPU_TOL).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn dspark_drafts_cuda() -> anyhow::Result<()> {
+    if Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    dspark_changes_nothing_on("cuda:0", CUDA_TOL).await
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn dspark_drafts_vulkan() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    dspark_changes_nothing_on("vulkan:0", VULKAN_TOL).await
+}
+
+/// V4-Flash-DSpark and Vision-Exp hold a DSpark drafter under `mtp.`: no part of the model, and no MTP layer.
+#[tokio::test]
+async fn dspark_drafter_tensors_are_no_mtp_layer() -> anyhow::Result<()> {
+    f32_cpu_cache();
+    let tiny = build_tiny(ExpertDtype::Fp4, SPARSE_TOPK)?;
+    let reference = reference(ExpertDtype::Fp4, SPARSE_TOPK, tiny.published.path())?;
     let dir = tiny.published.path();
-    save_stored(&publish(&w.tensors, ExpertDtype::Fp4)?.0, dir)?;
+    save_stored(&publish(&dspark_weights()?, ExpertDtype::Fp4)?.0, dir)?;
 
     let model = load_hf_cpu(dir, true).await?;
     let label = "deepseek_v4 beside a DSpark drafter";
@@ -988,7 +1432,7 @@ async fn dspark_drafter_tensors_are_no_mtp_layer() -> anyhow::Result<()> {
         .build()
         .await
         .err()
-        .expect("a DSpark drafter must not load as an MTP layer");
+        .expect("a DSpark drafter must not load without its config");
     let error = format!("{error:?}");
     anyhow::ensure!(error.contains("DSpark"), "{error}");
     Ok(())

@@ -13,17 +13,17 @@ use std::sync::{
 use inference_nn::{
     device_map::DeviceMapper,
     get_mut_arcmutex,
-    kv_cache::Dsv4LayerKind,
     kv_cache::Dsv4LayerState,
     layers::{RmsNorm, contains_tensor_or_uqff},
-    mhc::{HyperConnection, HyperHead},
-    paged_attention::{AttentionImplementation, PagedAttention, PagedAttentionInputMetadata},
+    mhc::HyperHead,
+    paged_attention::{AttentionImplementation, PagedAttentionInputMetadata},
     speculative::{
         AUTO_DEPTHS, AUTO_MAX_DEPTH, MtpRuntimeConfig, SpeculativeAttachInfo, SpeculativeBatchPlan,
         SpeculativeCommitRow, SpeculativeConfig, SpeculativeGraphPlan, SpeculativeKvCache,
-        SpeculativePrefillCtx, SpeculativeProposal, SpeculativeProposalBatch,
-        SpeculativeProposeBatchCtx, SpeculativeTargetMixin, auto_depth_graph_plans, depths_up_to,
-        mtp::MtpDraft, paged_rows::make_paged_rows_metadata, proposer::sample_draft_rows,
+        SpeculativePrefillCtx, SpeculativePrefixReplay, SpeculativeProposal,
+        SpeculativeProposalBatch, SpeculativeProposeBatchCtx, SpeculativeTargetMixin,
+        auto_depth_graph_plans, depths_up_to, mtp::MtpDraft, paged_rows::make_paged_rows_metadata,
+        proposer::sample_draft_rows,
     },
     utils::unvarbuilder::UnVarBuilder,
 };
@@ -31,10 +31,10 @@ use inference_quant::{IsqType, QuantMethod, QuantizeOntoGuard, ShardedVarBuilder
 use inference_tensor::{D, DType, Device, IndexOp, Module, Result, Tensor};
 
 use crate::deepseek_v4::{
-    DeepseekV4, DeepseekV4Attention, DeepseekV4Config, DeepseekV4Layer, DeepseekV4SparseMoe,
-    Dsv4PendingPromptTail, Dsv4RopeSpec, Dsv4Rotary, Dsv4SpecCapture, LayerCompressor, Naming,
-    add_hyper_head, add_layer,
+    DeepseekV4, DeepseekV4Config, DeepseekV4Layer, Dsv4PendingPromptTail, Dsv4RopeSpec, Dsv4Rotary,
+    Dsv4SpecCapture, LayerCompressor, Naming, add_hyper_head, add_layer,
 };
+use crate::deepseek_v4_dspark::{DsparkConfig, DsparkDrafter};
 
 pub const DEFAULT_MTP_N_PREDICT: usize = 2;
 pub const CHECKPOINT_ISQ: IsqType = IsqType::Q8_0;
@@ -46,6 +46,92 @@ enum MtpInput {
         e_proj: Arc<dyn QuantMethod>,
         h_proj: Arc<dyn QuantMethod>,
     },
+}
+
+/// Where a drafter runs, and how it attends.
+pub(crate) struct DrafterSite<'a> {
+    pub(crate) mapper: &'a dyn DeviceMapper,
+    pub(crate) device: &'a Device,
+    pub(crate) attention: AttentionImplementation,
+}
+
+/// What a checkpoint holds under `mtp.`.
+pub(crate) enum Drafter {
+    Mtp(Box<DeepseekV4MtpHead>),
+    Dspark(Box<DsparkDrafter>),
+}
+
+impl Drafter {
+    fn load(
+        vb: ShardedVarBuilder,
+        cfg: &DeepseekV4Config,
+        site: &DrafterSite<'_>,
+        loading_isq: bool,
+    ) -> Result<Self> {
+        if contains_tensor_or_uqff(&vb.pp("mtp").pp(0), "main_proj.weight") {
+            let drafter = DsparkDrafter::load(&vb, cfg, DsparkConfig::of(cfg)?, site, loading_isq)?;
+            return Ok(Self::Dspark(Box::new(drafter)));
+        }
+        let head = DeepseekV4MtpHead::load(vb, cfg, site, loading_isq)?;
+        Ok(Self::Mtp(Box::new(head)))
+    }
+}
+
+/// The drafter of the model's own checkpoint `vb`, or of the one `cfg` names.
+pub(crate) fn load_drafter(
+    vb: ShardedVarBuilder,
+    dtype: DType,
+    cfg: &DeepseekV4Config,
+    site: &DrafterSite<'_>,
+    loading_isq: bool,
+) -> Result<Drafter> {
+    let Some(dir) = cfg.mtp_checkpoint.as_deref().map(std::path::Path::new) else {
+        return Drafter::load(vb, cfg, site, loading_isq);
+    };
+    if dir.extension().is_some_and(|ext| ext == "gguf") {
+        let carried = cfg.v41.is_some();
+        let (config, vb) = crate::deepseek_v4_dspark_gguf::open(dir, carried, dtype, site.device)?;
+        // the target's own quantization, which the GGUF's tensors don't share
+        let cfg = DeepseekV4Config {
+            quantization_config: None,
+            ..cfg.clone()
+        };
+        let drafter = DsparkDrafter::load(&vb, &cfg, config, site, false)?;
+        return Ok(Drafter::Dspark(Box::new(drafter)));
+    }
+    let mut paths = std::fs::read_dir(dir)
+        .map_err(|e| {
+            inference_tensor::Error::msg(format!("MTP checkpoint {}: {e}", dir.display()))
+        })?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "safetensors"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    if paths.is_empty() {
+        inference_tensor::bail!(
+            "MTP checkpoint {} has no safetensors weights",
+            dir.display()
+        );
+    }
+    let vb = inference_nn::utils::varbuilder_utils::from_mmaped_safetensors(
+        paths,
+        Some(dtype),
+        site.device,
+        Vec::new(),
+        true,
+        None,
+        |name: String| name.starts_with("mtp."),
+        Arc::new(|_| inference_nn::utils::varbuilder_utils::DeviceForLoadTensor::Base),
+    )?;
+    let prior = inference_quant::get_immediate_isq();
+    inference_quant::set_immediate_isq(
+        Some(CHECKPOINT_ISQ),
+        vec![regex::Regex::new(".*").expect("valid regex")],
+        inference_quant::IsqCaptureMode::Immediate,
+    );
+    let drafter = Drafter::load(vb, cfg, site, true);
+    inference_quant::set_immediate_isq_params(prior);
+    drafter
 }
 
 struct DraftRow {
@@ -73,20 +159,14 @@ pub struct DeepseekV4MtpHead {
 }
 
 impl DeepseekV4MtpHead {
-    pub fn load(
+    fn load(
         vb: ShardedVarBuilder,
         cfg: &DeepseekV4Config,
-        mapper: &dyn DeviceMapper,
-        real_device: &Device,
+        site: &DrafterSite<'_>,
         loading_isq: bool,
-        attention_mechanism: AttentionImplementation,
     ) -> Result<Self> {
+        let mapper = site.mapper;
         let vb_mtp = vb.pp("mtp").pp(0);
-        if contains_tensor_or_uqff(&vb_mtp, "main_proj.weight") {
-            inference_tensor::bail!(
-                "DeepSeek-V4 DSpark drafter checkpoints (`mtp.0.main_proj.weight`) are not supported by `--mtp`."
-            );
-        }
         let has_concat = contains_tensor_or_uqff(&vb_mtp, "eh_proj.weight");
         let has_split = contains_tensor_or_uqff(&vb_mtp, "e_proj.weight")
             && contains_tensor_or_uqff(&vb_mtp, "h_proj.weight");
@@ -106,11 +186,10 @@ impl DeepseekV4MtpHead {
             || contains_tensor_or_uqff(&vb_mtp, "hc_attn_fn");
         let naming = Naming { upstream };
         let kv_layer_idx = cfg.num_hidden_layers;
-        let device = real_device.clone();
+        let device = site.device.clone();
         let dtype = vb.dtype();
         let vb_plain = mapper.set_nm_device(vb_mtp.clone(), false);
         let vb_quant = mapper.set_nm_device(vb_mtp.clone(), loading_isq);
-        let comm = mapper.get_comm_for(kv_layer_idx)?;
 
         let enorm = RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, vb_plain.pp("enorm"))?;
         let hnorm = RmsNorm::new(cfg.hidden_size, cfg.rms_norm_eps, vb_plain.pp("hnorm"))?;
@@ -138,91 +217,14 @@ impl DeepseekV4MtpHead {
             }
         };
 
-        let (attn_hc, ffn_hc) = if upstream {
-            (
-                HyperConnection::load(
-                    cfg.hidden_size,
-                    cfg.hc_mult,
-                    cfg.hc_sinkhorn_iters,
-                    cfg.hc_eps,
-                    cfg.rms_norm_eps,
-                    &vb_plain,
-                    Some("hc_attn"),
-                )?,
-                HyperConnection::load(
-                    cfg.hidden_size,
-                    cfg.hc_mult,
-                    cfg.hc_sinkhorn_iters,
-                    cfg.hc_eps,
-                    cfg.rms_norm_eps,
-                    &vb_plain,
-                    Some("hc_ffn"),
-                )?,
-            )
-        } else {
-            (
-                HyperConnection::load(
-                    cfg.hidden_size,
-                    cfg.hc_mult,
-                    cfg.hc_sinkhorn_iters,
-                    cfg.hc_eps,
-                    cfg.rms_norm_eps,
-                    &vb_plain.pp("attn_hc"),
-                    None,
-                )?,
-                HyperConnection::load(
-                    cfg.hidden_size,
-                    cfg.hc_mult,
-                    cfg.hc_sinkhorn_iters,
-                    cfg.hc_eps,
-                    cfg.rms_norm_eps,
-                    &vb_plain.pp("ffn_hc"),
-                    None,
-                )?,
-            )
-        };
-        let input_layernorm = RmsNorm::new(
-            cfg.hidden_size,
-            cfg.rms_norm_eps,
-            vb_plain.pp(naming.attn_norm_name()),
-        )?;
-        let post_attention_layernorm = RmsNorm::new(
-            cfg.hidden_size,
-            cfg.rms_norm_eps,
-            vb_plain.pp(naming.ffn_norm_name()),
-        )?;
-        let paged_attn = match attention_mechanism {
-            AttentionImplementation::Eager => None,
-            AttentionImplementation::PagedAttention => {
-                Some(PagedAttention::new(cfg.head_dim, &device, None)?)
-            }
-        };
-        let self_attn = DeepseekV4Attention::load(
+        let layer = DeepseekV4Layer::load_drafting(
             cfg,
+            naming,
+            vb_mtp.clone(),
             kv_layer_idx,
-            Dsv4LayerKind::Sliding,
-            vb_quant.pp(naming.attn_name()),
-            naming,
-            paged_attn,
-        )?;
-        // NextN MTP blocks are always sliding-window-only and TopK-routed (never hash-routed).
-        let mlp = DeepseekV4SparseMoe::load(
-            cfg,
-            false,
-            vb_quant.pp(naming.mlp_name()),
-            device.clone(),
-            &comm,
+            site,
             loading_isq,
-            naming,
         )?;
-        let layer = DeepseekV4Layer {
-            attn_hc,
-            ffn_hc,
-            input_layernorm,
-            post_attention_layernorm,
-            self_attn,
-            mlp,
-        };
 
         let hc_head = if contains_tensor_or_uqff(&vb_mtp, "hc_head_fn") {
             Some(HyperHead::load(
@@ -310,49 +312,6 @@ impl DeepseekV4MtpHead {
         })
     }
 
-    pub fn load_from_checkpoint(
-        dir: &std::path::Path,
-        dtype: DType,
-        cfg: &DeepseekV4Config,
-        mapper: &dyn DeviceMapper,
-        real_device: &Device,
-        attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
-        let mut paths = std::fs::read_dir(dir)
-            .map_err(|e| {
-                inference_tensor::Error::msg(format!("MTP checkpoint {}: {e}", dir.display()))
-            })?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|ext| ext == "safetensors"))
-            .collect::<Vec<_>>();
-        paths.sort();
-        if paths.is_empty() {
-            inference_tensor::bail!(
-                "MTP checkpoint {} has no safetensors weights",
-                dir.display()
-            );
-        }
-        let vb = inference_nn::utils::varbuilder_utils::from_mmaped_safetensors(
-            paths,
-            Some(dtype),
-            real_device,
-            Vec::new(),
-            true,
-            None,
-            |name: String| name.starts_with("mtp."),
-            Arc::new(|_| inference_nn::utils::varbuilder_utils::DeviceForLoadTensor::Base),
-        )?;
-        let prior = inference_quant::get_immediate_isq();
-        inference_quant::set_immediate_isq(
-            Some(CHECKPOINT_ISQ),
-            vec![regex::Regex::new(".*").expect("valid regex")],
-            inference_quant::IsqCaptureMode::Immediate,
-        );
-        let head = Self::load(vb, cfg, mapper, real_device, true, attention_mechanism);
-        inference_quant::set_immediate_isq_params(prior);
-        head
-    }
-
     pub fn kv_layer_idx(&self) -> usize {
         self.kv_layer_idx
     }
@@ -402,7 +361,7 @@ impl DeepseekV4MtpHead {
         seqlen_offsets: &[usize],
         paged_kv: Option<&(Tensor, Tensor)>,
         paged_meta: Option<&PagedAttentionInputMetadata>,
-        target_hc_head: &HyperHead,
+        target_hc_head: Option<&HyperHead>,
         target_norm: &RmsNorm,
     ) -> Result<MtpDraft> {
         let (b, s, _) = embeds.dims3()?;
@@ -439,6 +398,7 @@ impl DeepseekV4MtpHead {
             paged_meta,
             None,
             None,
+            &mut [],
         )?;
         hidden_streams = self
             .layer
@@ -457,7 +417,8 @@ impl DeepseekV4MtpHead {
         let head_collapsed = self
             .hc_head
             .as_ref()
-            .unwrap_or(target_hc_head)
+            .or(target_hc_head)
+            .ok_or_else(|| inference_tensor::Error::msg("the MTP layer has no head of its own"))?
             .forward(&chain_hidden)?;
         let logits_hidden = self
             .norm
@@ -482,7 +443,19 @@ impl DeepseekV4 {
             .ok_or_else(|| inference_tensor::Error::msg("DeepSeek-V4 MTP head is not loaded"))
     }
 
-    fn draft_logits(&self, normed_hidden: &Tensor) -> Result<Tensor> {
+    // the last forward's states, as a drafter reads them
+    pub(crate) fn capture_hidden(&self) -> Result<Tensor> {
+        let capture = self
+            .last_spec_capture
+            .lock()
+            .expect("dsv4 spec capture poisoned");
+        match capture.as_ref() {
+            Some(capture) => Ok(capture.hidden.clone()),
+            None => inference_tensor::bail!("the model kept no states for its drafter"),
+        }
+    }
+
+    pub(crate) fn draft_logits(&self, normed_hidden: &Tensor) -> Result<Tensor> {
         let draft_head = self.draft_lm_head.lock().expect("draft lm_head poisoned");
         let mtp_lm = self.mtp.as_ref().and_then(|h| h.lm_head.as_ref());
         let head = draft_head.as_ref().or(mtp_lm).unwrap_or(&self.lm_head);
@@ -503,7 +476,7 @@ impl DeepseekV4 {
             seqlen_offsets,
             None,
             None,
-            &self.hc_head,
+            self.hc_head.as_ref(),
             &self.norm,
         )?;
         let mtp_lm = head.lm_head.as_ref().unwrap_or(&self.lm_head);
@@ -543,7 +516,7 @@ impl DeepseekV4 {
             &offsets,
             Some(mtp_kv),
             Some(&metadata),
-            &self.hc_head,
+            self.hc_head.as_ref(),
             &self.norm,
         )?;
         Ok(MtpDraft {
@@ -592,7 +565,7 @@ impl DeepseekV4 {
             &offsets,
             Some(mtp_kv),
             Some(target.metadata),
-            &self.hc_head,
+            self.hc_head.as_ref(),
             &self.norm,
         )?;
         Ok(())
@@ -869,6 +842,9 @@ impl DeepseekV4 {
                     (LayerCompressor::Hca(hca), Dsv4LayerState::Hca(stream)) => {
                         hca.forward_seq(&x_keep, stream, rotary)?;
                     }
+                    (LayerCompressor::Shared(shared), Dsv4LayerState::Csa { main, indexer }) => {
+                        shared.extend(&x_keep, main, indexer, rotary)?;
+                    }
                     (LayerCompressor::Csa(csa), Dsv4LayerState::Csa { main, indexer }) => {
                         csa.main_stream.forward_seq(&x_keep, main, rotary)?;
                         csa.indexer_stream.forward_seq(&x_keep, indexer, rotary)?;
@@ -906,7 +882,8 @@ impl SpeculativeTargetMixin for DeepseekV4 {
                 "DeepSeek-V4 only supports its built-in NextN MTP head with `--mtp`."
             );
         }
-        if self.mtp.is_none() {
+        let block = self.dspark.as_ref().map(DsparkDrafter::block_size);
+        if self.mtp.is_none() && block.is_none() {
             inference_tensor::bail!(
                 "The built-in MTP head was not loaded; pass `--mtp` when loading the model."
             );
@@ -919,6 +896,13 @@ impl SpeculativeTargetMixin for DeepseekV4 {
         if n_predict == 0 {
             inference_tensor::bail!("MTP n_predict must be at least 1.");
         }
+        let n_predict = match (config.n_predict, block) {
+            (Some(n), Some(block)) if n > block => {
+                inference_tensor::bail!("the DSpark drafter drafts at most {block} tokens, not {n}")
+            }
+            (None, Some(block)) => n_predict.min(block),
+            _ => n_predict,
+        };
         self.mtp_n_predict.store(n_predict, Ordering::Relaxed);
         self.mtp_auto_depth
             .store(config.auto_depth, Ordering::Relaxed);
@@ -944,7 +928,10 @@ impl SpeculativeTargetMixin for DeepseekV4 {
             *self.draft_lm_head.lock().expect("draft lm_head poisoned") = None;
         }
         Ok(Some(SpeculativeAttachInfo::mtp(
-            "built-in".to_string(),
+            match block {
+                Some(block) => format!("built-in DSpark (block of {block})"),
+                None => "built-in".to_string(),
+            },
             n_predict,
         )))
     }
@@ -955,7 +942,10 @@ impl SpeculativeTargetMixin for DeepseekV4 {
 
     fn speculative_plan(&self, _batch_size: usize) -> Option<SpeculativeBatchPlan> {
         let n = self.mtp_n_predict();
-        (n > 0).then(|| SpeculativeBatchPlan::new(n))
+        (n > 0).then(|| match self.dspark {
+            Some(_) => SpeculativeBatchPlan::new(n).without_target_hiddens(),
+            None => SpeculativeBatchPlan::new(n),
+        })
     }
 
     fn speculative_graph_plans(&self) -> Vec<SpeculativeGraphPlan> {
@@ -999,14 +989,29 @@ impl SpeculativeTargetMixin for DeepseekV4 {
         if self.mtp_n_predict() == 0 {
             return Ok(());
         }
-        self.mtp_prefill(ctx)
+        match &self.dspark {
+            Some(drafter) => drafter.prefill(&ctx, &self.capture_hidden()?),
+            None => self.mtp_prefill(ctx),
+        }
+    }
+
+    fn speculative_prefix_replay(&self) -> SpeculativePrefixReplay {
+        match &self.dspark {
+            Some(drafter) if self.mtp_n_predict() > 0 => {
+                SpeculativePrefixReplay::Suffix(drafter.window())
+            }
+            _ => SpeculativePrefixReplay::NotRequired,
+        }
     }
 
     fn speculative_propose(
         &mut self,
         ctx: SpeculativeProposeBatchCtx<'_>,
     ) -> Result<Option<SpeculativeProposalBatch>> {
-        self.mtp_propose(ctx)
+        match &self.dspark {
+            Some(drafter) => self.dspark_propose(drafter, &ctx),
+            None => self.mtp_propose(ctx),
+        }
     }
 
     fn speculative_commit(&mut self, rows: &[SpeculativeCommitRow]) -> Result<()> {
@@ -1020,6 +1025,9 @@ impl SpeculativeTargetMixin for DeepseekV4 {
             .expect("dsv4 mtp tails poisoned");
         for seq_id in seq_ids {
             pending.remove(seq_id);
+        }
+        if let Some(drafter) = &self.dspark {
+            drafter.release(seq_ids);
         }
         Ok(())
     }

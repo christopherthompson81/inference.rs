@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 102;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 103;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -38,6 +38,7 @@ pub enum CanonicalGgufArchitecture {
     Mistral4,
     DeepSeek32,
     DeepSeek4,
+    DeepSeek41,
     Glm4,
     Glm4Moe,
     GlmDsa,
@@ -147,6 +148,7 @@ impl CanonicalGgufArchitecture {
             Self::Mistral4 => "mistral4",
             Self::DeepSeek32 => "deepseek32",
             Self::DeepSeek4 => "deepseek4",
+            Self::DeepSeek41 => "deepseek41",
             Self::Glm4 => "glm4",
             Self::Glm4Moe => "glm4moe",
             Self::GlmDsa => "glm-dsa",
@@ -264,6 +266,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "mistral4" => Ok(Self::Mistral4),
             "deepseek32" => Ok(Self::DeepSeek32),
             "deepseek4" => Ok(Self::DeepSeek4),
+            "deepseek41" => Ok(Self::DeepSeek41),
             "glm4" => Ok(Self::Glm4),
             "glm4moe" => Ok(Self::Glm4Moe),
             "glm-dsa" => Ok(Self::GlmDsa),
@@ -992,6 +995,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
     },
     GgufSchema {
         architecture: CanonicalGgufArchitecture::DeepSeek4,
+        compatible_loaders: DEEPSEEK4_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: DEEPSEEK4_METADATA,
+        required_tensors: DEEPSEEK4_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::DeepSeek41,
         compatible_loaders: DEEPSEEK4_LOADERS,
         rope_pairing: RopePairing::Adjacent,
         required_metadata: DEEPSEEK4_METADATA,
@@ -1776,7 +1787,10 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     },
     NativeModelAdapter {
         loader: NormalLoaderType::DeepSeekV4,
-        architectures: &[CanonicalGgufArchitecture::DeepSeek4],
+        architectures: &[
+            CanonicalGgufArchitecture::DeepSeek4,
+            CanonicalGgufArchitecture::DeepSeek41,
+        ],
         layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
     },
     NativeModelAdapter {
@@ -2829,6 +2843,7 @@ mod tests {
             CanonicalGgufArchitecture::Mistral4,
             CanonicalGgufArchitecture::DeepSeek32,
             CanonicalGgufArchitecture::DeepSeek4,
+            CanonicalGgufArchitecture::DeepSeek41,
             CanonicalGgufArchitecture::Glm4,
             CanonicalGgufArchitecture::GlmDsa,
             CanonicalGgufArchitecture::Glm5Next,

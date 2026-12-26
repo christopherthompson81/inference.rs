@@ -1,7 +1,7 @@
 use std::{
     env, fs,
     ops::Range,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -23,7 +23,7 @@ use hf_hub::{
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::{trace, warn};
 
-use crate::pipeline::tokens::get_token;
+use crate::{model_source::ensure_hub_request, pipeline::tokens::get_token};
 
 /// Env variable that, when set to a truthy value, disables all network calls
 /// to the Hugging Face Hub. Only cached files are used.
@@ -148,6 +148,7 @@ pub async fn download_repo_files<F>(
 where
     F: Fn(FileDownloadProgress) + Clone + Send + Sync + 'static,
 {
+    ensure_hub_request(Path::new(repo_id), None)?;
     let repo = Repo::with_revision(repo_id.to_string(), RepoType::Model, revision.to_string());
     let cache = resolve_hf_cache(cache.map(Cache::new));
     let cached = cache.repo(repo.clone());
@@ -287,28 +288,11 @@ fn offline_snapshot_files(model_id: &Path, revision: &str) -> Vec<String> {
     offline_snapshot_files_in_cache(&resolve_hf_cache(None), model_id, revision)
 }
 
-fn looks_like_local_path(model_id: &Path) -> bool {
-    model_id.is_absolute()
-        || model_id
-            .components()
-            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-        || model_id
-            .to_string_lossy()
-            .starts_with(['~', std::path::MAIN_SEPARATOR])
-}
-
 fn local_resolution_hint(model_id: &Path) -> String {
-    if looks_like_local_path(model_id) {
-        format!(
-            "`{}` looks like a local path, but that path does not exist.",
-            model_id.display()
-        )
-    } else {
-        format!(
-            "No local directory exists at `{}`, so inference.rs treated it as a Hugging Face model ID.",
-            model_id.display()
-        )
-    }
+    format!(
+        "No local directory exists at `{}`, so inference.rs treated it as a Hugging Face model ID.",
+        model_id.display()
+    )
 }
 
 fn offline_cache_hint(model_id: &Path, revision: &str, file: Option<&str>) -> Option<String> {
@@ -414,6 +398,10 @@ pub(crate) fn files_cached_locally(model_id: &str, revision: &str, files: &[&str
         .all(|file| offline_cached_file_in_cache(&cache, model_path, revision, file).is_some())
 }
 
+fn hub_endpoint() -> String {
+    env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".to_string())
+}
+
 pub(crate) fn build_api(
     token_source: &crate::pipeline::TokenSource,
     progress: bool,
@@ -428,6 +416,7 @@ pub fn build_api_with_cache(
 ) -> Result<Api> {
     let token = get_token(token_source)?;
     ApiBuilder::from_cache(resolve_hf_cache(cache))
+        .with_endpoint(hub_endpoint())
         .with_progress(progress)
         .with_token(token)
         .build()
@@ -448,6 +437,7 @@ pub(crate) fn build_async_api_with_cache(
 ) -> Result<AsyncApi> {
     let token = get_token(token_source)?;
     AsyncApiBuilder::from_cache(resolve_hf_cache(cache))
+        .with_endpoint(hub_endpoint())
         .with_progress(progress)
         .with_token(token)
         .build()
@@ -527,6 +517,7 @@ async fn read_model_file_range_inner(
     if model_path.exists() {
         return read_local_file_range(&model_path.join(file), range).await;
     }
+    ensure_hub_request(model_path, Some(file))?;
 
     if let Some(path) = offline_cached_file(model_path, revision, file) {
         return read_local_file_range(&path, range).await;
@@ -633,7 +624,7 @@ fn range_http_client() -> &'static reqwest::Client {
 }
 
 fn model_file_url(model_id: &str, revision: &str, file: &str) -> String {
-    let endpoint = env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".to_string());
+    let endpoint = hub_endpoint();
     let repo = Repo::with_revision(model_id.to_string(), RepoType::Model, revision.to_string());
     format!(
         "{}/{}/resolve/{}/{}",
@@ -843,6 +834,7 @@ fn list_repo_files_with_cache(
             .collect::<Vec<_>>();
         return Ok(files);
     }
+    ensure_hub_request(model_id, None)?;
 
     if is_hf_hub_offline() {
         let files = offline_snapshot_files_in_cache(cache, model_id, revision);
@@ -936,6 +928,7 @@ async fn list_repo_files_async_with_cache(
             .collect::<Vec<_>>();
         return Ok(files);
     }
+    ensure_hub_request(model_id, None)?;
 
     if is_hf_hub_offline() {
         let files = offline_snapshot_files_in_cache(cache, model_id, revision);
@@ -1006,6 +999,7 @@ pub(crate) fn get_file(
         trace!("Loading `{file}` locally at `{}`", path.display());
         return Ok(path);
     }
+    ensure_hub_request(model_id, Some(file))?;
 
     if let Some(path) = offline_cached_file(model_id, revision, file) {
         trace!(
@@ -1040,6 +1034,7 @@ pub(crate) fn try_get_file(
         }
         return Ok(None);
     }
+    ensure_hub_request(model_id, Some(file)).map_err(std::io::Error::other)?;
 
     if let Some(path) = offline_cached_file(model_id, revision, file) {
         return Ok(Some(path));
@@ -1072,6 +1067,7 @@ pub(crate) async fn try_get_file_async(
         }
         return Ok(None);
     }
+    ensure_hub_request(model_id, Some(file)).map_err(std::io::Error::other)?;
 
     if let Some(path) = offline_cached_file(model_id, revision, file) {
         return Ok(Some(path));
@@ -1097,6 +1093,7 @@ pub fn probe_hf_repo_files(
     revision: &str,
     token_source: &crate::pipeline::TokenSource,
 ) -> Option<Vec<String>> {
+    ensure_hub_request(Path::new(model_id), None).ok()?;
     if is_hf_hub_offline() {
         let files = offline_snapshot_files(Path::new(model_id), revision);
         return (!files.is_empty()).then_some(files);

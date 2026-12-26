@@ -12,17 +12,15 @@ use tracing::{info, warn};
 
 use crate::engine::{
     AutoDeviceMapParams, Engine, EngineLoadError, EngineSpec, KldScoreConfig, MeasureConfig,
-    MmprojSelection, ModelDType, ModelSelected, PagedCacheLayers, PagedCacheLayersState,
-    PagedCacheType, RuntimeSpec, TokenSource,
+    ModelDType, ModelSelected, PagedCacheLayers, PagedCacheLayersState, PagedCacheType,
+    RuntimeSpec, TokenSource,
 };
 use crate::engine_logits::{
     KldBase, KldBaseJob, KldBaseWriter, KldRun, LogitsOutput, LogitsReference, PromptInput,
     PromptLogits, PromptLogitsRequest,
 };
 use crate::operations::TokenizeRequest;
-use crate::uqff::{QuantPolicy, resolve_model_source};
-
-const GGUF_EXTENSION: &str = "gguf";
+use crate::uqff::{QuantPolicy, resolve_model_source, settle_local_source};
 
 /// How a measurement holds the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -336,75 +334,35 @@ pub async fn measured_model(
     dtype: ModelDType,
     token_source: &TokenSource,
 ) -> anyhow::Result<ModelSelected> {
-    // a split GGUF's shards `;`-separated, in one directory
-    let shards = model_id
-        .split(GGUF_MULTI_FILE_DELIMITER)
-        .map(Path::new)
-        .collect::<Vec<_>>();
-    let gguf = shards[0];
-    let model = if shards
-        .iter()
-        .all(|shard| shard.is_file() && shard.extension().is_some_and(|e| e == GGUF_EXTENSION))
+    let mut model = settle_local_source(ModelSelected::Run {
+        model_id,
+        quant: None,
+        tokenizer_json: None,
+        dtype,
+        topology: None,
+        organization: None,
+        write_uqff: None,
+        from_uqff: None,
+        imatrix: None,
+        calibration_file: None,
+        measure: None,
+        exl3_out: None,
+        max_edge: None,
+        max_seq_len: AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
+        max_batch_size: AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
+        max_num_images: None,
+        max_image_length: None,
+        hf_cache_path: None,
+        matformer_config_path: None,
+        matformer_slice_name: None,
+    })?;
+    if let ModelSelected::GGUF {
+        tok_model_id: tokenizer,
+        ..
+    } = &mut model
     {
-        ModelSelected::GGUF {
-            tok_model_id,
-            quantized_model_id: gguf
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map_or_else(|| ".".into(), |p| p.display().to_string()),
-            quantized_filename: shards
-                .iter()
-                .filter_map(|shard| shard.file_name())
-                .map(|f| f.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(GGUF_MULTI_FILE_DELIMITER),
-            quant: None,
-            tokenizer_json: None,
-            mmproj_filename: None,
-            // a multimodal-only architecture loads with the projector published beside its file
-            mmproj_selection: MmprojSelection::Any,
-            lora_adapters: Vec::new(),
-            lora_runtime_config: None,
-            dtype,
-            topology: None,
-            organization: None,
-            write_uqff: None,
-            imatrix: None,
-            calibration_file: None,
-            measure: None,
-            max_edge: None,
-            max_seq_len: AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
-            max_batch_size: AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
-            max_num_images: None,
-            max_image_length: None,
-            hf_cache_path: None,
-            matformer_config_path: None,
-            matformer_slice_name: None,
-        }
-    } else {
-        ModelSelected::Run {
-            model_id,
-            quant: None,
-            tokenizer_json: None,
-            dtype,
-            topology: None,
-            organization: None,
-            write_uqff: None,
-            from_uqff: None,
-            imatrix: None,
-            calibration_file: None,
-            measure: None,
-            exl3_out: None,
-            max_edge: None,
-            max_seq_len: AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
-            max_batch_size: AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
-            max_num_images: None,
-            max_image_length: None,
-            hf_cache_path: None,
-            matformer_config_path: None,
-            matformer_slice_name: None,
-        }
-    };
+        *tokenizer = tok_model_id;
+    }
     Ok(
         resolve_model_source(model, token_source, false, QuantPolicy::GgufInput)
             .await?

@@ -11,13 +11,18 @@ use serde_json::json;
 
 use super::multimodal_binding_utils::{
     TensorInventory, bind_required, bind_required_linear, bind_required_with, map_usize,
-    validate_projector,
+    metadata_string, validate_projector,
 };
 use super::normal_config::synthesize_normal_config_value;
 use super::normal_registry::CanonicalGgufArchitecture;
 
 pub const PROJECTOR: &str = "deepseek4v";
 pub const TEXT_ARCHITECTURE: &str = "deepseek4";
+pub const PROJECTOR_41: &str = "deepseek41v";
+pub const TEXT_ARCHITECTURE_41: &str = "deepseek41";
+// llama.cpp has these two of V4.1 in its code, not in the file
+const MAX_N_TOKEN_41: usize = 1024;
+const NO_MAX_WH_RATIO: usize = 0;
 const FAMILY: &str = "DeepSeek-V4 Vision";
 const DEFAULT_ROPE_THETA: f64 = 10_000.0;
 const DEFAULT_DOWNSAMPLE_RATIO: usize = 3;
@@ -26,6 +31,7 @@ const DEFAULT_MIN_PIXELS: usize = 147_456;
 const DEFAULT_MAX_WH_RATIO: usize = 8;
 const DEFAULT_RMS_NORM_EPS: f64 = 1e-6;
 const CHANNELS: usize = 3;
+const IMAGE_PAD: &str = "v.token_embd.img_pad";
 
 fn optional_usize(metadata: &HashMap<String, Value>, key: &str) -> Result<Option<usize>> {
     if !metadata.contains_key(key) {
@@ -45,12 +51,20 @@ fn optional_f64(metadata: &HashMap<String, Value>, key: &str) -> Result<Option<f
     }
 }
 
+fn is_v41(archive: &GgufArchive) -> Result<bool> {
+    Ok(metadata_string(archive, "general.architecture")? == Some(TEXT_ARCHITECTURE_41))
+}
+
 pub fn build_deepseek_v4_vision_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
-    validate_projector(archive, PROJECTOR)?;
+    let (projector, architecture) = match is_v41(archive)? {
+        true => (PROJECTOR_41, CanonicalGgufArchitecture::DeepSeek41),
+        false => (PROJECTOR, CanonicalGgufArchitecture::DeepSeek4),
+    };
+    validate_projector(archive, projector)?;
     let mut bindings = super::normal_bindings::build_normal_bindings(
         archive,
         &NormalLoaderType::DeepSeekV4,
-        CanonicalGgufArchitecture::DeepSeek4,
+        architecture,
     )?;
     let inventory = TensorInventory::from_archive(archive);
     bind_deepseek_v4_vision(&inventory, &mut bindings)?;
@@ -144,14 +158,18 @@ fn bind_deepseek_v4_vision(
         ("image_start", "v.token_embd.img_start"),
         ("image_end", "v.token_embd.img_end"),
         ("image_newline", "v.image_newline"),
-        ("image_pad", "v.token_embd.img_pad"),
     ] {
         bind_required(inventory, bindings, dst, src)?;
+    }
+    // V4.1 pads no image
+    if inventory.contains(IMAGE_PAD) {
+        bind_required(inventory, bindings, "image_pad", IMAGE_PAD)?;
     }
     Ok(())
 }
 
 pub fn synthesize_deepseek_v4_vision_config(archive: &GgufArchive) -> Result<String> {
+    let v41 = is_v41(archive)?;
     let meta = archive.metadata();
     let tensor_names: Vec<String> = archive.tensors().keys().cloned().collect();
     let mut cfg =
@@ -174,7 +192,13 @@ pub fn synthesize_deepseek_v4_vision_config(archive: &GgufArchive) -> Result<Str
         vision_patch_size * vision_patch_size * vision_downsample_ratio * vision_downsample_ratio;
     let vision_max_n_token = match optional_usize(meta, "clip.vision.image_max_pixels")? {
         Some(max_px) if patch_area > 0 => (max_px / patch_area).max(16),
+        _ if v41 => MAX_N_TOKEN_41,
         _ => DEFAULT_MAX_N_TOKEN,
+    };
+    let max_wh_ratio = if v41 {
+        NO_MAX_WH_RATIO
+    } else {
+        DEFAULT_MAX_WH_RATIO
     };
 
     let obj = cfg
@@ -193,7 +217,7 @@ pub fn synthesize_deepseek_v4_vision_config(archive: &GgufArchive) -> Result<Str
     );
     obj.insert("vision_min_pixels".into(), json!(vision_min_pixels));
     obj.insert("vision_max_n_token".into(), json!(vision_max_n_token));
-    obj.insert("vision_max_wh_ratio".into(), json!(DEFAULT_MAX_WH_RATIO));
+    obj.insert("vision_max_wh_ratio".into(), json!(max_wh_ratio));
     obj.insert("vision_rms_norm_eps".into(), json!(vision_rms_norm_eps));
 
     Ok(serde_json::to_string(&cfg)?)

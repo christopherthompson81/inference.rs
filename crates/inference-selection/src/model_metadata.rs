@@ -172,11 +172,15 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("deepseek-ai/DeepSeek-V3.2-Exp")],
             },
             Self::DeepSeekV4 => ArchMetadata {
-                families: &["DeepSeek-V4"],
+                families: &["DeepSeek-V4", "DeepSeek-V4.1 (text)"],
                 modalities: m,
                 examples: &[
                     ex!("deepseek-ai/DeepSeek-V4-Flash", "DeepSeek-V4-Flash"),
                     ex!("deepseek-ai/DeepSeek-V4-Pro", "DeepSeek-V4-Pro"),
+                    ex!(
+                        "deepseek-ai/DeepSeek-V4-Flash-DSpark",
+                        "DeepSeek-V4-Flash-DSpark"
+                    ),
                 ],
             },
             Self::Qwen3 => ArchMetadata {
@@ -723,9 +727,12 @@ impl SupportedArch for MultimodalLoaderType {
                 examples: &[ex!("ibm-granite/granite-vision-4.1-4b")],
             },
             Self::DeepSeekV4Vl => ArchMetadata {
-                families: &["DeepSeek-V4 Vision"],
+                families: &["DeepSeek-V4 Vision", "DeepSeek-V4.1"],
                 modalities: &[Text, Vision],
-                examples: &[ex!("deepseek-ai/DeepSeek-V4-Flash-Vision-Exp")],
+                examples: &[
+                    ex!("deepseek-ai/DeepSeek-V4-Flash-Vision-Exp"),
+                    ex!("deepseek-ai/DeepSeek-V4.1-Flash"),
+                ],
             },
             Self::KimiK3Vl => ArchMetadata {
                 families: &["Kimi-K3"],
@@ -1372,6 +1379,8 @@ Text, multimodal, speech, and embedding models support ISQ at load time. Diffusi
 | MTP | `Qwen3_5`, `Qwen3_5Moe`, `Qwen3.8` | Built-in `mtp.*` head (`--mtp`), PagedAttention required | [Speculative decoding (MTP)](/guides/perf/speculative-decoding/) |
 | MTP | `Ernie4_5_MoeForCausalLM` | Built-in `mtp_*` layer (`--mtp`), PagedAttention required | [Speculative decoding (MTP)](/guides/perf/speculative-decoding/) |
 | MTP | `BailingMoeV3ForCausalLM`, `BailingMoeV3VLForConditionalGeneration` | Built-in layer after the stack's (`--mtp`), PagedAttention required | [Speculative decoding (MTP)](/guides/perf/speculative-decoding/) |
+| DSpark | `DeepseekV4ForCausalLM` | Built-in `mtp.*` drafter (`--mtp`), PagedAttention required | [Speculative decoding (DSpark)](/guides/perf/speculative-decoding/) |
+| DFlash | `HunYuanVLForConditionalGeneration` | The checkpoint's `dflash/` directory (`--mtp-model`), PagedAttention required | [Speculative decoding (DFlash)](/guides/perf/speculative-decoding/) |
 | DFlash / DSpark / DSpine | `Qwen3_5`, `Qwen3_5Moe`, `Qwen3.8` | DFlash, DFlash 2, DSpark and DSpine drafters (`--mtp-model`), PagedAttention required | [Speculative decoding (DFlash)](/guides/perf/speculative-decoding/) |
 "#;
 

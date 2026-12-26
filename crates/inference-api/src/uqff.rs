@@ -8,5 +8,5 @@ pub use inference_quant::{
     inspect_uqff_artifacts, verify_uqff_artifacts, write_uqff_report,
 };
 pub use inference_selection::quant::{
-    QuantPolicy, read_existing_uqff_report, resolve_model_source,
+    QuantPolicy, read_existing_uqff_report, resolve_model_source, settle_local_source,
 };

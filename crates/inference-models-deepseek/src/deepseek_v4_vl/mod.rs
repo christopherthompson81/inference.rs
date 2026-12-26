@@ -249,6 +249,10 @@ impl MultimodalModel for DeepSeekV4VlModel {
         Some(&self.encoder_cache)
     }
 
+    fn token_window(&self) -> Option<usize> {
+        NormalModel::token_window(&self.text)
+    }
+
     fn cache(&self) -> &EitherCache {
         NormalModel::cache(&self.text)
     }

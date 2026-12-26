@@ -1,6 +1,5 @@
 use inference_models_deepseek::deepseek_v4_vl::{
-    Config,
-    inputs_processor::{DeepSeekV4VlInputsProcessor, IMAGE_PLACEHOLDER},
+    Config, inputs_processor::DeepSeekV4VlInputsProcessor,
 };
 use inference_models_deepseek::loaders::DeepSeekV4VlLoader;
 
@@ -11,7 +10,7 @@ const SPECIAL_TOKENS: &[&str] = &[];
 
 processor_factory!(DeepSeekV4VlLoader => |model_config, _, _, _| {
     let cfg = Config::parse(model_config)?;
+    let placeholder = Some(cfg.image_placeholder().to_string());
     let inputs = DeepSeekV4VlInputsProcessor::new(cfg);
-    let placeholder = Some(IMAGE_PLACEHOLDER.to_string());
     media_processor_with_placeholder(inputs, SPECIAL_TOKENS, MessagesAction::Keep, placeholder)
 });

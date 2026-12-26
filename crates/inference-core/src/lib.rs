@@ -109,6 +109,7 @@ mod engine;
 mod gguf_imatrix;
 mod gguf_write;
 mod inkling2_recipe;
+mod model_source;
 mod qwen4_recipe;
 pub use gguf_imatrix::{
     HessianDir, ImatrixMapping, cimatrix_for_gguf, hessians_for_checkpoint, hessians_for_gguf,
@@ -245,6 +246,7 @@ pub use inference_models_speech::{
 pub use inference_quant::parse_isq_value;
 pub use inference_quant::{IsqBits, IsqType};
 pub use inference_sandbox::{NetworkMode, SandboxMode, SandboxPolicy, SandboxProfile};
+pub use model_source::{ensure_hub_request, local_model_paths};
 pub use paged_attention::{
     KvProfile, MemoryGpuConfig, PagedAttentionConfig, PagedCacheLayers, PagedCacheType,
 };

@@ -867,6 +867,31 @@ impl ModelSelected {
         }
     }
 
+    /// The repository or local path the weights load from.
+    pub fn model_id(&self) -> &str {
+        match self {
+            Self::GGUF {
+                quantized_model_id: model_id,
+                ..
+            }
+            | Self::GGML {
+                quantized_model_id: model_id,
+                ..
+            }
+            | Self::Plain { model_id, .. }
+            | Self::Lora { model_id, .. }
+            | Self::MultimodalPlain { model_id, .. }
+            | Self::Embedding { model_id, .. }
+            | Self::Run { model_id, .. }
+            | Self::DiffusionPlain { model_id, .. }
+            | Self::Speech { model_id, .. }
+            | Self::Transcription { model_id, .. }
+            | Self::VoiceActivity { model_id }
+            | Self::LanguageId { model_id }
+            | Self::Diarization { model_id, .. } => model_id,
+        }
+    }
+
     /// The quantization level the spec asks resolution to pick weights for.
     pub fn quant(&self) -> Option<&str> {
         match self {

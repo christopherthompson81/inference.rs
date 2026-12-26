@@ -37,6 +37,10 @@ const CUDA_DFLASH_SELECTOR_F32: i32 = 0;
 #[cfg(feature = "cuda")]
 const CUDA_DFLASH_SELECTOR_BF16: i32 = 1;
 
+// the kernel keeps a row of scores in a block's shared memory, and a longer one fails without an error
+#[cfg(feature = "cuda")]
+const CUDA_TOPK_MAX_COLUMNS: usize = 8192;
+
 #[cfg(feature = "cuda")]
 pub fn cuda_topk_ranked_packed_max_k(vocab: usize) -> Option<usize> {
     if vocab == 0 || vocab > CUDA_TOPK_MAX_EXACT_PACKED_VOCAB {

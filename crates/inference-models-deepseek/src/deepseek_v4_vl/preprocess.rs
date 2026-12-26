@@ -78,6 +78,69 @@ pub fn align_up(val: usize, align: usize) -> usize {
     }
 }
 
+// V4.1's: a start, the rows with a newline each, and an end
+fn raster_len(n_llm_w: usize, n_llm_h: usize) -> usize {
+    n_llm_h * (n_llm_w + 1) + 2
+}
+
+fn raster_indices(n_llm_w: usize, n_llm_h: usize) -> Vec<u32> {
+    let grid = n_llm_w * n_llm_h;
+    let [start, end, newline] = [grid, grid + 1, grid + 2];
+    let rows = (0..n_llm_h).flat_map(|row| (row * n_llm_w..(row + 1) * n_llm_w).chain([newline]));
+    let order = std::iter::once(start).chain(rows).chain([end]);
+    order.map(|index| index as u32).collect()
+}
+
+impl DeepseekV4VisionConfig {
+    /// The tokens before an image's own at `start`.
+    pub fn lead_pad(&self, start: usize) -> usize {
+        match self.raster {
+            true => 0,
+            false => lead_pad_for_pos(start),
+        }
+    }
+
+    /// The tokens an image of `n_llm_w` by `n_llm_h` takes.
+    pub fn block_len(&self, n_llm_w: usize, n_llm_h: usize, lead_pad: usize) -> usize {
+        match self.raster {
+            true => raster_len(n_llm_w, n_llm_h),
+            false => dsv4_block_layout(n_llm_w, n_llm_h, lead_pad).n_out,
+        }
+    }
+}
+
+/// What each token of an image is, in `[aligner_out (0..n_grid), start, end, newline, pad]`.
+pub fn block_indices(raster: bool, n_llm_w: usize, n_llm_h: usize, lead_pad: usize) -> Vec<u32> {
+    match raster {
+        true => raster_indices(n_llm_w, n_llm_h),
+        false => dsv4_layout_indices(n_llm_w, n_llm_h, lead_pad),
+    }
+}
+
+// the largest size of the same shape whose tokens fit
+fn raster_resize(
+    height: usize,
+    width: usize,
+    p: usize,
+    r: usize,
+    max_tokens: usize,
+) -> (usize, usize) {
+    let cell = p * r;
+    let ratio = height as f64 / width as f64;
+    let columns = ((max_tokens - 2) as f64 / ratio + 0.25).sqrt() - 0.5;
+    let rows = columns * ratio;
+    if columns < 1.0 {
+        return ((max_tokens - 2) / 2 * cell, cell);
+    }
+    if rows < 1.0 {
+        return (cell, (max_tokens - 3) * cell);
+    }
+    let fits = |count: f64, size: usize| count.floor() * cell as f64 / size as f64;
+    let scale = fits(columns, width).min(fits(rows, height));
+    let sized = |size: usize| (size as f64 * scale / p as f64).floor() as usize * p;
+    (sized(height), sized(width))
+}
+
 fn grid_tokens(best_height: usize, best_width: usize, p: usize, r: usize) -> usize {
     let n_llm_h = (best_height / p).div_ceil(r);
     let n_llm_w = (best_width / p).div_ceil(r);
@@ -191,7 +254,12 @@ pub fn preprocess_image(
     }
     let init_w = align_up(width.max(1), p);
     let init_h = align_up(height.max(1), p);
-    let (best_h, best_w) = safe_resize(height, width, init_h, init_w, p, r, max_n_token);
+    let raster_tokens = raster_len((init_w / p).div_ceil(r), (init_h / p).div_ceil(r));
+    let (best_h, best_w) = match cfg.raster {
+        true if raster_tokens > max_n_token => raster_resize(height, width, p, r, max_n_token),
+        true => (init_h, init_w),
+        false => safe_resize(height, width, init_h, init_w, p, r, max_n_token),
+    };
 
     let resized = if max_wh > 0 && orig_w >= max_wh * orig_h {
         pil_resize_rgb_bicubic(&rgb, best_w, best_h)
