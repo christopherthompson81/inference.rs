@@ -242,3 +242,47 @@ So what separates the backends now comes from Vulkan's F32 activations (its kern
 - and the staged experts (~280 MiB in the plan), which are the Vulkan offload's own design.
 Plans now differ by 4 slots (212 against 216) and the prompt is as fast. Narrowing further means F16/BF16
 activations on Vulkan: every kernel, a project of its own.
+
+## Run 12 - 2026-12-26 07:08
+
+Why the Vulkan test suite holds so much VRAM. Sampling each process through NVML while `scripts/local_ci.sh --vulkan`
+ran at 16 threads (3090): the card peaks at 17,538 MiB, over 12 GB for 34 of 157 s, and nearly every process holds
+~1,132 MiB whatever it computes. Two parts, on a test that needs almost nothing:
+- the arena's first block: 1,133 MiB with it, 623 MiB with `VULKAN_KIT_ARENA_CAP_MB=0`;
+- opening the kernels' `Context`: ~618 MiB, against 10 MiB for a bare kit device.
+
+Turning off the matrix cores (586 MiB left), cm2 or the int8 matrix types does not explain the second part. Building
+the pipelines one at a time and reading the free memory after each (probe, removed) does: 576 MiB go during the 686
+plain pipelines, 538 of them at three weight encoders, `quantize_weight` 22, `quantize_k_weight` 170 and
+`quantize_iq_k` 346. The encoders keep large private arrays in their shaders; the likely reading is that the driver
+reserves scratch memory for every thread the GPU can hold as soon as such a pipeline exists. Every process paid it,
+served models included, though only quantizing on the GPU runs those shaders.
+
+So the weight encoders are built on first use, each on its own, and the arena's blocks grow: 32 MiB first, then as
+much as the arena already holds, up to the 512 MiB every block had been. The suite again, same sampling: the card peaks
+at 7,614 MiB, the median test at 234 MiB (1,132 before), and the tests take 147 s (152 before).
+
+## Run 13 - 2026-12-26 08:56
+
+Do small first blocks slow a large model? One binary with the first block and the growth set by environment (probe,
+removed), `inference bench --vulkan`, 128 tokens decoded, each row's two runs a mirrored pair.
+
+Qwen3.8 27B recipe A, 4K prompt: no difference (first token 5.60 and 5.56 s against 5.41 and 5.54 with 512 MiB blocks,
+decode 35.6 and 35.6 tok/s against 35.7 and 35.3), peak 22,905 MiB against 23,033 and 23,016.
+
+Qwen4 35B A3B UD-IQ4_XS, experts offloaded, 8K prompt, 32K context:
+
+| Blocks | First token, s | Decode, tok/s | Card's peak, MiB |
+| --- | --- | --- | --- |
+| 512 MiB each | 5.17, 5.16 | 134.4, 132.7 | 24,371 |
+| 32 MiB, then doubling the arena | 5.29, 5.52 | 134.0, 133.3 | 24,367 |
+| 32 MiB, then 4 times the arena (32, 128, 512, ...) | 4.43, 4.41 | 132.7, 133.5 | 24,291, 24,323 |
+
+An earlier set of the first two rows (2 iterations a run) had the same order: 5.39 and 5.18 s against 5.47 and 5.45.
+
+So doubling costs the prompt a little and quadrupling makes it 15% faster than before, decode being level throughout.
+Why was not traced. A likely reason: the card is full here and an arena that cannot take another 512 MiB waits on
+finished work, so what the two smaller blocks add counts, while doubling leaves the arena in pieces too small for the
+prompt's larger buffers. Blocks grow by 4. The test suite with that: the
+card peaks at 8,559 MiB (17,538 with 512 MiB blocks and every encoder built), the median test at 234, and the tests take
+155 s (152), level within a run's spread. What still stands out is the Gemma 3n audio test, 3.9 GiB alone.

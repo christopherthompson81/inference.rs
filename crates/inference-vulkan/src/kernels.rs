@@ -269,6 +269,76 @@ macro_rules! kernels {
     };
 }
 
+macro_rules! weight_encoders {
+    ($($name:ident: $spirv:ident, $bindings:expr, $push:expr;)*) => {
+        /// The weight encoders, each built on first use: NVIDIA's driver takes 540 MiB on a 3090 as soon as the pipelines
+        /// exist (scratch memory for their private arrays, by the look of it).
+        #[derive(Default)]
+        pub(crate) struct WeightEncoders {
+            building: std::sync::Mutex<()>,
+            $($name: std::sync::OnceLock<Pipeline>,)*
+        }
+
+        impl WeightEncoders {
+            $(pub(crate) fn $name(&self, device: &crate::kit::Device) -> Result<&Pipeline> {
+                let spec = PipelineSpec::new(shaders::$spirv, $bindings, $push, stringify!($name));
+                self.built(&self.$name, device, spec)
+            })*
+
+            #[cfg(test)]
+            pub(crate) fn all(&self, device: &crate::kit::Device) -> Result<Vec<&Pipeline>> {
+                Ok(vec![$(self.$name(device)?,)*])
+            }
+
+            /// # Safety
+            /// No submit may still use the pipelines.
+            pub(crate) unsafe fn destroy(&self, device: &crate::kit::ash::Device) {
+                for pipeline in [$(self.$name.get(),)*].into_iter().flatten() {
+                    // SAFETY: the caller's contract
+                    unsafe { pipeline.destroy(device) };
+                }
+            }
+        }
+    };
+}
+
+weight_encoders! {
+    quantize_weight: QUANTIZE_WEIGHT, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
+    quantize_k_weight: QUANTIZE_K_WEIGHT, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
+    afq_quantize: AFQ_QUANTIZE, crate::quantize::AFQ_QUANTIZE_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
+    hqq_bitpack: HQQ_BITPACK, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
+    quantize_iq4_ks: QUANTIZE_IQ4_KS, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
+    quantize_iq4_xs: QUANTIZE_IQ4_XS, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
+    quantize_q2k_q3k_nvfp4: QUANTIZE_Q2K_Q3K_NVFP4, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
+    quantize_iq_k: QUANTIZE_IQ_K, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
+    quantize_iq_ks_kl: QUANTIZE_IQ_KS_KL, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
+    quantize_iq_grid: QUANTIZE_IQ_GRID, crate::quantize::IQ_GRID_QUANTIZE_BINDINGS, crate::quantize::IQ_GRID_QUANTIZE_PUSH_BYTES;
+    quantize_kt: QUANTIZE_KT, crate::quantize::KT_QUANTIZE_BINDINGS, crate::quantize::KT_QUANTIZE_PUSH_BYTES;
+    quantize_tq: QUANTIZE_TQ, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
+}
+
+impl WeightEncoders {
+    fn built<'a>(
+        &self,
+        slot: &'a std::sync::OnceLock<Pipeline>,
+        device: &crate::kit::Device,
+        spec: PipelineSpec,
+    ) -> Result<&'a Pipeline> {
+        if let Some(pipeline) = slot.get() {
+            return Ok(pipeline);
+        }
+        let _building = self.building.lock().expect("weight encoders poisoned");
+        if let Some(pipeline) = slot.get() {
+            return Ok(pipeline);
+        }
+        let cache = PipelineCache::open(device)?;
+        let built = cache.build_all(device, &[spec]);
+        cache.finish(device);
+        let pipeline = built?.pop().expect("a pipeline a spec");
+        Ok(slot.get_or_init(|| pipeline))
+    }
+}
+
 kernels! {
     mat_vecs_q8_0: MUL_MAT_VECS_Q8_0, MATVECS_BINDINGS, MATVECS_PUSH_BYTES;
     embed_q8_0: EMBED_Q8_0, EMBED_BINDINGS, EMBED_PUSH_BYTES;
@@ -658,18 +728,6 @@ kernels! {
     fp8_dequant_f16: FP8_DEQUANT_HALF, crate::fp8::FP8_DEQUANT_BINDINGS, crate::fp8::FP8_DEQUANT_PUSH_BYTES, HALF_F16;
     bnb_dequant: BNB_DEQUANT, dequant::BNB_DEQUANT_BINDINGS, dequant::BNB_DEQUANT_PUSH_BYTES;
     afq_dequant: AFQ_DEQUANT, dequant::AFQ_DEQUANT_BINDINGS, dequant::AFQ_DEQUANT_PUSH_BYTES;
-    quantize_weight: QUANTIZE_WEIGHT, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
-    quantize_k_weight: QUANTIZE_K_WEIGHT, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
-    afq_quantize: AFQ_QUANTIZE, crate::quantize::AFQ_QUANTIZE_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
-    hqq_bitpack: HQQ_BITPACK, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
-    quantize_iq4_ks: QUANTIZE_IQ4_KS, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
-    quantize_iq4_xs: QUANTIZE_IQ4_XS, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
-    quantize_q2k_q3k_nvfp4: QUANTIZE_Q2K_Q3K_NVFP4, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
-    quantize_iq_k: QUANTIZE_IQ_K, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
-    quantize_iq_ks_kl: QUANTIZE_IQ_KS_KL, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
-    quantize_iq_grid: QUANTIZE_IQ_GRID, crate::quantize::IQ_GRID_QUANTIZE_BINDINGS, crate::quantize::IQ_GRID_QUANTIZE_PUSH_BYTES;
-    quantize_kt: QUANTIZE_KT, crate::quantize::KT_QUANTIZE_BINDINGS, crate::quantize::KT_QUANTIZE_PUSH_BYTES;
-    quantize_tq: QUANTIZE_TQ, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
     bnb_dequant_bf16: BNB_DEQUANT_HALF, dequant::BNB_DEQUANT_BINDINGS, dequant::BNB_DEQUANT_PUSH_BYTES;
     bnb_dequant_f16: BNB_DEQUANT_HALF, dequant::BNB_DEQUANT_BINDINGS, dequant::BNB_DEQUANT_PUSH_BYTES, HALF_F16;
     hqq_dequant: HQQ_DEQUANT, dequant::HQQ_DEQUANT_BINDINGS, dequant::HQQ_DEQUANT_PUSH_BYTES;

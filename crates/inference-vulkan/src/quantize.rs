@@ -475,12 +475,15 @@ impl Recorder<'_> {
         ])?;
         let groups = threads.div_ceil(WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.quantize_weight.dispatch(
-            self,
-            &[op.src.buffer, op.out.buffer],
-            &push,
-            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-        );
+        self.context
+            .encoders
+            .quantize_weight(self.context.device())?
+            .dispatch(
+                self,
+                &[op.src.buffer, op.out.buffer],
+                &push,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
         self.retain(op.src.clone());
         self.retain(op.out.clone());
         Ok(())
@@ -530,19 +533,22 @@ impl Recorder<'_> {
         ])?;
         let groups = supers.div_ceil(K_WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.quantize_iq_grid.dispatch(
-            self,
-            &[
-                op.src.buffer,
-                op.out.buffer,
-                op.grid.buffer,
-                op.map.buffer,
-                op.neighbours.buffer,
-                imat_buf.buffer,
-            ],
-            &push,
-            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-        );
+        self.context
+            .encoders
+            .quantize_iq_grid(self.context.device())?
+            .dispatch(
+                self,
+                &[
+                    op.src.buffer,
+                    op.out.buffer,
+                    op.grid.buffer,
+                    op.map.buffer,
+                    op.neighbours.buffer,
+                    imat_buf.buffer,
+                ],
+                &push,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
         for buffer in [op.src, op.out, op.grid, op.map, op.neighbours, imat_buf] {
             self.retain(buffer.clone());
         }
@@ -573,12 +579,15 @@ impl Recorder<'_> {
         ])?;
         let groups = op.blocks.div_ceil(K_WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.quantize_tq.dispatch(
-            self,
-            &[op.src.buffer, op.out.buffer],
-            &push,
-            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-        );
+        self.context
+            .encoders
+            .quantize_tq(self.context.device())?
+            .dispatch(
+                self,
+                &[op.src.buffer, op.out.buffer],
+                &push,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
         self.retain(op.src.clone());
         self.retain(op.out.clone());
         Ok(())
@@ -625,18 +634,21 @@ impl Recorder<'_> {
             0,
         ])?;
         let groups_x = crate::ops::grid_x(op.rows);
-        self.context.kernels.quantize_kt.dispatch(
-            self,
-            &[
-                op.src.buffer,
-                op.out.buffer,
-                op.tables_f32.buffer,
-                op.tables_u32.buffer,
-                imat_buf.buffer,
-            ],
-            &push,
-            [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
-        );
+        self.context
+            .encoders
+            .quantize_kt(self.context.device())?
+            .dispatch(
+                self,
+                &[
+                    op.src.buffer,
+                    op.out.buffer,
+                    op.tables_f32.buffer,
+                    op.tables_u32.buffer,
+                    imat_buf.buffer,
+                ],
+                &push,
+                [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
+            );
         for buffer in [op.src, op.out, op.tables_f32, op.tables_u32, imat_buf] {
             self.retain(buffer.clone());
         }
@@ -676,12 +688,15 @@ impl Recorder<'_> {
             0,
         ])?;
         let groups_x = crate::ops::grid_x(op.rows);
-        self.context.kernels.quantize_iq_ks_kl.dispatch(
-            self,
-            &[op.src.buffer, op.out.buffer, imat_buf.buffer],
-            &push,
-            [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
-        );
+        self.context
+            .encoders
+            .quantize_iq_ks_kl(self.context.device())?
+            .dispatch(
+                self,
+                &[op.src.buffer, op.out.buffer, imat_buf.buffer],
+                &push,
+                [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
+            );
         self.retain(op.src.clone());
         self.retain(op.out.clone());
         self.retain(imat_buf.clone());
@@ -721,12 +736,15 @@ impl Recorder<'_> {
         ])?;
         let groups = op.supers.div_ceil(K_WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.quantize_iq_k.dispatch(
-            self,
-            &[op.src.buffer, op.out.buffer, imat_buf.buffer],
-            &push,
-            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-        );
+        self.context
+            .encoders
+            .quantize_iq_k(self.context.device())?
+            .dispatch(
+                self,
+                &[op.src.buffer, op.out.buffer, imat_buf.buffer],
+                &push,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
         self.retain(op.src.clone());
         self.retain(op.out.clone());
         self.retain(imat_buf.clone());
@@ -757,12 +775,15 @@ impl Recorder<'_> {
         ])?;
         let groups = op.blocks.div_ceil(K_WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.quantize_q2k_q3k_nvfp4.dispatch(
-            self,
-            &[op.src.buffer, op.out.buffer],
-            &push,
-            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-        );
+        self.context
+            .encoders
+            .quantize_q2k_q3k_nvfp4(self.context.device())?
+            .dispatch(
+                self,
+                &[op.src.buffer, op.out.buffer],
+                &push,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
         self.retain(op.src.clone());
         self.retain(op.out.clone());
         Ok(())
@@ -804,9 +825,13 @@ impl Recorder<'_> {
             });
         let groups_x = crate::ops::grid_x(groups);
         let kernel = if op.kind == SuperBlockQuantKind::Iq4Xs {
-            &self.context.kernels.quantize_iq4_xs
+            self.context
+                .encoders
+                .quantize_iq4_xs(self.context.device())?
         } else {
-            &self.context.kernels.quantize_k_weight
+            self.context
+                .encoders
+                .quantize_k_weight(self.context.device())?
         };
         kernel.dispatch(
             self,
@@ -849,17 +874,20 @@ impl Recorder<'_> {
         ])?;
         let groups = op.total_groups.div_ceil(WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.afq_quantize.dispatch(
-            self,
-            &[
-                op.src.buffer,
-                op.w_q.buffer,
-                op.scales.buffer,
-                op.biases.buffer,
-            ],
-            &push,
-            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-        );
+        self.context
+            .encoders
+            .afq_quantize(self.context.device())?
+            .dispatch(
+                self,
+                &[
+                    op.src.buffer,
+                    op.w_q.buffer,
+                    op.scales.buffer,
+                    op.biases.buffer,
+                ],
+                &push,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
         for buffer in [op.src, op.w_q, op.scales, op.biases] {
             self.retain(buffer.clone());
         }
@@ -912,12 +940,15 @@ impl Recorder<'_> {
             crate::fp8::push(&[op.bits, op.num_input_rows, op.input_width, total_out_words])?;
         let groups = total_out_words.div_ceil(HQQ_WORKGROUP_SIZE);
         let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.hqq_bitpack.dispatch(
-            self,
-            &[op.src.buffer, op.out.buffer],
-            &push,
-            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-        );
+        self.context
+            .encoders
+            .hqq_bitpack(self.context.device())?
+            .dispatch(
+                self,
+                &[op.src.buffer, op.out.buffer],
+                &push,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
         self.retain(op.src.clone());
         self.retain(op.out.clone());
         Ok(())
@@ -956,12 +987,15 @@ impl Recorder<'_> {
             0,
         ])?;
         let groups_x = crate::ops::grid_x(op.rows);
-        self.context.kernels.quantize_iq4_ks.dispatch(
-            self,
-            &[op.src.buffer, op.out.buffer, imat_buf.buffer],
-            &push,
-            [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
-        );
+        self.context
+            .encoders
+            .quantize_iq4_ks(self.context.device())?
+            .dispatch(
+                self,
+                &[op.src.buffer, op.out.buffer, imat_buf.buffer],
+                &push,
+                [groups_x as u32, op.rows.div_ceil(groups_x) as u32, 1],
+            );
         self.retain(op.src.clone());
         self.retain(op.out.clone());
         self.retain(imat_buf.clone());

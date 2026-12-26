@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use vulkan_kernel_kit as kit;
 
 use crate::Result;
-use crate::kernels::{CoopKernels, Kernels};
+use crate::kernels::{CoopKernels, Kernels, WeightEncoders};
 use kit::vk;
 
 // the matrix-core kernels' tiling assumes subgroups this wide
@@ -52,6 +52,7 @@ type QuantizedCache = Arc<Mutex<Vec<Quantized>>>;
 pub struct Context {
     device: Arc<kit::Device>,
     pub(crate) kernels: Arc<Kernels>,
+    pub(crate) encoders: Arc<WeightEncoders>,
     // the matrix-core kernels, on a device that has them
     pub(crate) coop: Option<Arc<CoopKernels>>,
     // the most workgroups the wide decode stream build takes at 16 positions (`ops::stream_wave`)
@@ -130,11 +131,13 @@ impl Context {
         });
         cache.finish(&device);
         let (kernels, coop) = built?;
-        let (held, held_coop) = (kernels.clone(), coop.clone());
+        let encoders = Arc::new(WeightEncoders::default());
+        let (held, held_coop, held_encoders) = (kernels.clone(), coop.clone(), encoders.clone());
         device.on_teardown(Box::new(move |raw| {
             // SAFETY: the device is idle and destroyed next, so nothing dispatches these again
             unsafe {
                 held.destroy(raw);
+                held_encoders.destroy(raw);
                 if let Some(coop) = held_coop {
                     coop.destroy(raw);
                 }
@@ -150,6 +153,7 @@ impl Context {
             stream_wave,
             device,
             kernels,
+            encoders,
             coop,
             quantized,
             block_counters,
@@ -397,6 +401,7 @@ mod pipeline_statistics {
             .kernels
             .all()
             .chain(context.coop.iter().flat_map(|coop| coop.all()))
+            .chain(context.encoders.all(context.device())?)
             .collect();
         if shader == ALL_SHADERS {
             let mut rows: Vec<_> = pipelines
