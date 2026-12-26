@@ -2126,7 +2126,7 @@ impl BackendDevice for MetalDevice {
         #[cfg(feature = "metal-debug-labels")]
         command_queue.setLabel(Some(&NSString::from_str("candle-metal")));
         let kernels = Arc::new(Kernels::new());
-        let residency_set = Arc::new(ResidencySet::new(&device));
+        let residency_set = ResidencySet::new(&device);
         let seed_buf = device
             .new_buffer_with_data(
                 [299792458u64].as_ptr() as *const c_void,
@@ -2148,7 +2148,8 @@ impl BackendDevice for MetalDevice {
             kernels,
             seed,
             seed_value: Arc::new(RwLock::new(299792458)),
-            residency_set,
+            encoding: Arc::new(Mutex::new(())),
+            residency_set: Arc::new(Mutex::new(residency_set)),
         })
     }
 

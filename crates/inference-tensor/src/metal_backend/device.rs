@@ -10,7 +10,7 @@ use candle_metal_kernels::{
 use objc2_foundation::NSURL;
 use objc2_metal::{MTLCaptureDescriptor, MTLCaptureDestination, MTLCaptureManager};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use super::MetalError;
 
@@ -38,6 +38,10 @@ pub struct MetalDevice {
 
     pub(crate) commands: Arc<Commands>,
 
+    /// Held to make an encoder and through [`Self::wait_until_completed`], which forgets every encoder's fence at its
+    /// end: one another thread made meanwhile would order nothing after it.
+    pub(crate) encoding: Arc<Mutex<()>>,
+
     /// Simple allocator struct.
     /// The buffers are stored in size buckets since ML tends to use similar shapes over and over.
     /// We store the buffers in [`Arc`] because it's much faster than Obj-c internal ref counting
@@ -64,8 +68,8 @@ pub struct MetalDevice {
     pub(crate) seed: Arc<Mutex<Buffer>>,
     /// Last seed value set on this device.
     pub(crate) seed_value: Arc<RwLock<u64>>,
-    /// Residency set registered on the command queue.
-    pub(crate) residency_set: Arc<ResidencySet>,
+    /// Residency set registered on the command queue. Metal does not lock it itself.
+    pub(crate) residency_set: Arc<Mutex<ResidencySet>>,
 }
 
 // Resource options used for creating buffers. Shared storage mode allows both CPU and GPU to access the buffer.
@@ -103,12 +107,22 @@ impl MetalDevice {
         &self.device
     }
 
+    fn encoding(&self) -> MutexGuard<'_, ()> {
+        self.encoding.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn residency_set(&self) -> MutexGuard<'_, ResidencySet> {
+        self.residency_set
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn drop_unused_buffers(&self) -> Result<()> {
         let mut buffers = self.buffers.write().map_err(MetalError::from)?;
         for subbuffers in buffers.values_mut() {
             subbuffers.retain(|s| {
                 if Arc::strong_count(s) == 1 {
-                    self.residency_set.remove(s);
+                    self.residency_set().remove(s);
                     false
                 } else {
                     true
@@ -119,7 +133,7 @@ impl MetalDevice {
         for subbuffers in private_buffers.values_mut() {
             subbuffers.retain(|s| {
                 if Arc::strong_count(s) == 1 {
-                    self.residency_set.remove(s);
+                    self.residency_set().remove(s);
                     false
                 } else {
                     true
@@ -130,11 +144,13 @@ impl MetalDevice {
     }
 
     pub fn command_encoder<'a>(&'a self) -> Result<CommandsGuard<'a>> {
+        let _encoding = self.encoding();
         let command_encoder = self.commands.command_encoder().map_err(MetalError::from)?;
         Ok(command_encoder)
     }
 
     pub fn blit_command_encoder(&self) -> Result<BlitCommandsGuard<'_>> {
+        let _encoding = self.encoding();
         let command_encoder = self
             .commands
             .blit_command_encoder()
@@ -143,9 +159,12 @@ impl MetalDevice {
     }
 
     pub fn wait_until_completed(&self) -> Result<()> {
-        self.commands
-            .wait_until_completed()
-            .map_err(MetalError::from)?;
+        {
+            let _encoding = self.encoding();
+            self.commands
+                .wait_until_completed()
+                .map_err(MetalError::from)?;
+        }
 
         self.drop_unused_buffers()?;
         Ok(())
@@ -175,14 +194,14 @@ impl MetalDevice {
     /// `newBufferWithBytesNoCopy` views over an mmap'd weights file. No-op on
     /// systems without residency-set support.
     pub fn register_buffers<'a>(&self, bufs: impl IntoIterator<Item = &'a Buffer>) {
-        self.residency_set.insert_batch(bufs);
+        self.residency_set().insert_batch(bufs);
     }
 
     /// Unregisters buffers previously passed to `register_buffers`, releasing
     /// the set's retain so they can be deallocated. Only unregister buffers
     /// you registered yourself, after GPU work referencing them has completed.
     pub fn unregister_buffers<'a>(&self, bufs: impl IntoIterator<Item = &'a Buffer>) {
-        self.residency_set.remove_batch(bufs);
+        self.residency_set().remove_batch(bufs);
     }
 
     /// Returns a builder for buffer allocation. See `BufferBuilder`.
@@ -213,7 +232,7 @@ impl MetalDevice {
             .new_buffer(size, PRIVATE_RESOURCE_OPTIONS)
             .map_err(MetalError::from)?;
         let new_buffer = Arc::new(new_buffer);
-        self.residency_set.insert(&new_buffer);
+        self.residency_set().insert(&new_buffer);
         subbuffers.push(new_buffer.clone());
         Ok(new_buffer)
     }
@@ -234,7 +253,7 @@ impl MetalDevice {
             .new_buffer(size, PRIVATE_RESOURCE_OPTIONS)
             .map_err(MetalError::from)?;
         let buffer = Arc::new(buffer);
-        self.residency_set.insert(&buffer);
+        self.residency_set().insert(&buffer);
         Ok(buffer)
     }
 
@@ -256,7 +275,7 @@ impl MetalDevice {
         let subbuffers = buffers.entry(size).or_insert(vec![]);
 
         let new_buffer = Arc::new(new_buffer);
-        self.residency_set.insert(&new_buffer);
+        self.residency_set().insert(&new_buffer);
         subbuffers.push(new_buffer.clone());
         Ok(new_buffer)
     }
@@ -300,7 +319,7 @@ impl MetalDevice {
             .new_buffer(size, RESOURCE_OPTIONS)
             .map_err(MetalError::from)?;
         let new_buffer = Arc::new(new_buffer);
-        self.residency_set.insert(&new_buffer);
+        self.residency_set().insert(&new_buffer);
         subbuffers.push(new_buffer.clone());
         Ok(new_buffer)
     }
@@ -450,6 +469,77 @@ fn find_available_buffer(size: usize, buffers: &BufferMap) -> Option<Arc<Buffer>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // runs `work` while another thread synchronizes `device` over and over
+    fn beside_synchronizing<T>(
+        device: &MetalDevice,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let synchronizing = scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    device.wait_until_completed()?;
+                }
+                Result::Ok(())
+            });
+            // a failed assertion must still end the loop above
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            done.store(true, Ordering::Relaxed);
+            synchronizing.join().expect("the thread panicked")?;
+            out.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
+    #[test]
+    fn synchronizing_keeps_another_threads_writes_in_order() -> Result<()> {
+        const ELEMENTS: usize = 1 << 18;
+        const ROUNDS: usize = 40;
+        const STEPS: usize = 30;
+        let device = crate::Device::new_metal(0)?;
+        beside_synchronizing(device.as_metal_device()?, || {
+            for round in 0..ROUNDS {
+                let mut x = crate::Tensor::zeros(ELEMENTS, DType::F32, &device)?;
+                for _ in 0..STEPS {
+                    // a copy is a blit, so each step reads what an earlier encoder wrote
+                    x = x.affine(1., 1.)?.copy()?;
+                }
+                let x = x.to_vec1::<f32>()?;
+                let wrong = x.iter().filter(|&&v| v != STEPS as f32).count();
+                assert_eq!(wrong, 0, "round {round}: values that missed a step");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn threads_change_the_residency_set_at_once() -> Result<()> {
+        const THREADS: usize = 4;
+        const BUFFERS: usize = 16;
+        const ROUNDS: usize = 500;
+        let device = crate::Device::new_metal(0)?;
+        let device = device.as_metal_device()?;
+        std::thread::scope(|scope| {
+            let threads = (0..THREADS).map(|_| {
+                scope.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        let buffers = (0..BUFFERS)
+                            .map(|_| device.device.new_buffer(1, RESOURCE_OPTIONS))
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                            .map_err(MetalError::from)?;
+                        device.register_buffers(&buffers);
+                        device.unregister_buffers(&buffers);
+                    }
+                    Result::Ok(())
+                })
+            });
+            let threads = threads.collect::<Vec<_>>();
+            threads
+                .into_iter()
+                .try_for_each(|thread| thread.join().expect("the thread panicked"))
+        })
+    }
 
     #[test]
     fn test_buf_size_exact_powers_of_two() {

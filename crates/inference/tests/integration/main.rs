@@ -83,6 +83,7 @@ mod mamba_tiny;
 mod masked_diffusion_tiny;
 mod measure_tiny;
 mod meralion2_tiny;
+mod metal_threads_tiny;
 mod minimax_01_tiny;
 mod minimax_m2_tiny;
 mod minimax_m3_tiny;
