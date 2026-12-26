@@ -2024,6 +2024,10 @@ mod cpu_matmul_tests {
         const TOLERANCE: f32 = 1e-5;
         let dev = Device::Cpu;
         for (dtype, n) in [
+            (GgmlDType::Q2K, 32),
+            (GgmlDType::Q2K, 40),
+            (GgmlDType::Q3K, 32),
+            (GgmlDType::Q3K, 40),
             (GgmlDType::Q4K, 32),
             (GgmlDType::Q5K, 32),
             (GgmlDType::Q5K, 40),
@@ -2206,6 +2210,8 @@ mod cpu_matvec_bench {
             (GgmlDType::Q6K, 2048, 32768, 100),
             (GgmlDType::Q5K, 2048, 8192, 200),
             (GgmlDType::Q4K, 2048, 8192, 200),
+            (GgmlDType::Q3K, 2048, 8192, 200),
+            (GgmlDType::Q2K, 2048, 8192, 200),
         ] {
             let copies = 8;
             let mats = (0..copies)
