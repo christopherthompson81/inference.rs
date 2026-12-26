@@ -73,6 +73,13 @@ pub enum GgufType {
     Ptq1_0,
     /// Q2_0 with one scale to 128 values (ggml type 142). Only written as this type: it loads as Q2_0.
     Pq2_0,
+    /// AgentionAI's trellis types (`agention`), 128 values to a block: about 2.1 bits a value in TQ2_T, then as numbered.
+    Tq2T,
+    Tqk6,
+    Tqk7,
+    Tqp5,
+    Tqp6,
+    Tqp7,
     /// E4M3 bytes (ggml type 43), scaled by the F32 tensor beside them. Only written as this type: they load as FP8 layers,
     /// which no block kernel reads.
     F8E4M3,
@@ -112,7 +119,7 @@ impl From<GgmlDType> for GgufType {
 
 impl GgufType {
     /// The types only our own kernels read; Candle cannot hold them in a `QTensor`.
-    pub const RAW_BLOCKS: [Self; 31] = [
+    pub const RAW_BLOCKS: [Self; 37] = [
         Self::Iq4Nl,
         Self::Iq4Xs,
         Self::Iq2Xxs,
@@ -144,6 +151,12 @@ impl GgufType {
         Self::Tq1_0,
         Self::Tq2_0,
         Self::Ptq1_0,
+        Self::Tq2T,
+        Self::Tqk6,
+        Self::Tqk7,
+        Self::Tqp5,
+        Self::Tqp6,
+        Self::Tqp7,
     ];
 
     /// The ggml type id, as stored in a GGUF tensor header.
@@ -181,6 +194,12 @@ impl GgufType {
             Self::F8E4M3 => 43,
             Self::Pq2_0 => 142,
             Self::Ptq1_0 => 143,
+            Self::Tqk6 => 162,
+            Self::Tqk7 => 163,
+            Self::Tq2T => 164,
+            Self::Tqp5 => 165,
+            Self::Tqp6 => 166,
+            Self::Tqp7 => 167,
             Self::BF16 => 30,
             Self::Iq2Kt => 153,
             Self::Iq3Kt => 154,
@@ -320,6 +339,14 @@ impl GgufType {
         matches!(self, Self::Iq1Kt | Self::Iq2Kt | Self::Iq3Kt | Self::Iq4Kt)
     }
 
+    /// AgentionAI's trellis types, whose blocks hold their own scales.
+    pub fn is_agention(self) -> bool {
+        matches!(
+            self,
+            Self::Tq2T | Self::Tqk6 | Self::Tqk7 | Self::Tqp5 | Self::Tqp6 | Self::Tqp7
+        )
+    }
+
     /// The ternary types close their blocks with the f16 scale, where most others open with it.
     pub fn scale_ends_block(self) -> bool {
         matches!(self, Self::Tq1_0 | Self::Tq2_0 | Self::Ptq1_0)
@@ -330,6 +357,7 @@ impl GgufType {
         self.id() >= IQK_FIRST_ID
             && !matches!(self, Self::Ptq1_0 | Self::Pq2_0)
             && !self.is_trellis()
+            && !self.is_agention()
             && !self.is_expert_tiled()
     }
 

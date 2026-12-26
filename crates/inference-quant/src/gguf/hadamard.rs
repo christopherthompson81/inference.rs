@@ -262,10 +262,11 @@ enum Transform {
 
 /// The signed block Hadamard rotation of rows of one width.
 #[derive(Debug)]
-pub(super) struct HadamardRotation {
+pub struct HadamardRotation {
     pub(super) width: usize,
     pub(super) block: usize,
     pub(super) signs: Option<Tensor>,
+    host_signs: Option<Vec<f32>>,
     pub(super) value_heads: Option<ValueHeads>,
     transform: Transform,
     device: Device,
@@ -335,17 +336,19 @@ impl HadamardRotation {
         {
             inference_tensor::bail!("{} value heads do not divide {width}", keys * per_key);
         }
+        let host_signs = signs.as_ref().map(Tensor::to_vec1).transpose()?;
         Ok(Self {
             width,
             block,
             signs,
+            host_signs,
             value_heads,
             transform: Transform::new(block, device)?,
             device: device.clone(),
         })
     }
 
-    fn to_device(&self, device: &Device) -> Result<Self> {
+    pub fn to_device(&self, device: &Device) -> Result<Self> {
         let signs = self.signs.as_ref();
         let signs = signs.map(|s| s.to_device(device)).transpose()?;
         Self::new(self.block, self.width, signs, self.value_heads, device)
@@ -382,7 +385,7 @@ impl HadamardRotation {
     }
 
     /// Activations as a folded weight reads them, in their own dtype.
-    pub(super) fn rotate(&self, xs: &Tensor) -> Result<Tensor> {
+    pub fn rotate(&self, xs: &Tensor) -> Result<Tensor> {
         let factors = match &self.transform {
             Transform::Fused => return self.fused(xs, false),
             Transform::Products(factors) => factors,
@@ -392,6 +395,33 @@ impl HadamardRotation {
             rotated = self.reorder_heads(&rotated, per_key, keys)?;
         }
         hadamard(factors, &self.apply_signs(rotated)?)?.to_dtype(xs.dtype())
+    }
+
+    /// Whether [`Self::rotate_row`] does this rotation: value heads are regrouped in tensors only.
+    pub fn rotates_rows(&self) -> bool {
+        self.value_heads.is_none()
+    }
+
+    /// [`Self::rotate`] of one row in host memory, in place.
+    pub fn rotate_row(&self, row: &mut [f32]) {
+        debug_assert!(row.len() == self.width && self.rotates_rows());
+        if let Some(signs) = &self.host_signs {
+            row.iter_mut().zip(signs).for_each(|(x, sign)| *x *= sign);
+        }
+        let scale = 1.0 / (self.block as f32).sqrt();
+        for block in row.chunks_exact_mut(self.block) {
+            let mut half = 1;
+            while half < self.block {
+                for pair in block.chunks_exact_mut(2 * half) {
+                    let (low, high) = pair.split_at_mut(half);
+                    for (a, b) in low.iter_mut().zip(high) {
+                        (*a, *b) = (*a + *b, *a - *b);
+                    }
+                }
+                half *= 2;
+            }
+            block.iter_mut().for_each(|x| *x *= scale);
+        }
     }
 
     /// A folded weight's rows as they were, in their own dtype.
@@ -452,6 +482,10 @@ impl QuantMethod for HadamardLayer {
     fn embedding_forward_raw(&self, ids: &Tensor) -> Result<Tensor> {
         self.rotation
             .unfold(&self.folded.embedding_forward(ids, DType::F32)?)
+    }
+
+    fn folded(&self) -> Option<(Arc<dyn QuantMethod>, Arc<HadamardRotation>)> {
+        Some((self.folded.clone(), self.rotation.clone()))
     }
 
     fn to_mapped_host(&self) -> Result<Option<Arc<dyn QuantMethod>>> {

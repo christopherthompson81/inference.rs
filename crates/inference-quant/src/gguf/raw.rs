@@ -739,6 +739,9 @@ pub(super) fn metal_tag(ty: GgufType) -> Result<&'static str> {
         GgufType::Q1_0 => inference_tensor::bail!("Q1_0 GGUF tensors have no Metal kernel"),
         GgufType::Q2_0 => inference_tensor::bail!("Q2_0 GGUF tensors have no Metal kernel"),
         GgufType::Ptq1_0 => inference_tensor::bail!("PTQ1_0 GGUF tensors have no Metal kernel"),
+        ty if ty.is_agention() => {
+            inference_tensor::bail!("{ty:?} GGUF tensors have no Metal kernel")
+        }
         other => inference_tensor::bail!("{other:?} is held by Candle, not as raw GGUF blocks"),
     })
 }
@@ -773,9 +776,20 @@ impl super::kernel::KernelWeight for RawGgufTensor {
     }
 }
 
+// one row of a type whose decoder takes whole rows
+pub(super) fn dequantize_row(ty: GgufType, row: &[u8], values: &mut [f32]) {
+    if ty.is_agention() {
+        super::agention::dequantize_row(ty, row, values);
+    } else if ty.is_trellis() {
+        super::kt_dequant::dequantize_row(ty, row, values);
+    } else {
+        super::iqk_dequant::dequantize_row(ty, row, values);
+    }
+}
+
 /// ggml's reference dequantization (`dequantize_row_*` in ggml-quants.c, or ik_llama.cpp's) of rows of `cols`.
 pub fn dequantize_rows(ty: GgufType, cols: usize, bytes: &[u8]) -> Result<Vec<f32>> {
-    if ty.is_trellis() || ty.is_iqk() {
+    if ty.is_trellis() || ty.is_iqk() || ty.is_agention() {
         let row_bytes = ty.row_bytes(cols).ok_or_else(|| {
             inference_tensor::Error::Msg(format!("{ty:?} rows cannot hold {cols} elements"))
         })?;
@@ -786,13 +800,7 @@ pub fn dequantize_rows(ty: GgufType, cols: usize, bytes: &[u8]) -> Result<Vec<f3
         bytes
             .par_chunks_exact(row_bytes)
             .zip(out.par_chunks_exact_mut(cols))
-            .for_each(|(row, values)| {
-                if ty.is_trellis() {
-                    super::kt_dequant::dequantize_row(ty, row, values);
-                } else {
-                    super::iqk_dequant::dequantize_row(ty, row, values);
-                }
-            });
+            .for_each(|(row, values)| dequantize_row(ty, row, values));
         return Ok(out);
     }
     let (block, size) = (ty.block_size(), ty.type_size());
@@ -992,9 +1000,9 @@ pub struct GgufRawMatMul {
     w: RawGgufTensor,
     b: Option<Tensor>,
     scale: Option<f32>,
-    // stacked experts' own scales, `[experts]` F32
+    // stacked experts' own scales, F32 `[experts]`, or one an output row, `[experts, rows]`
     expert_scales: Option<Tensor>,
-    // each output row's scale, `[rows]` F32, which no fused kernel applies
+    // a matrix's scale for each output row, `[rows]` F32, which no fused kernel applies
     row_scales: Option<Tensor>,
     stats: crate::ImatrixLayerStats,
 }
@@ -1017,7 +1025,8 @@ impl GgufRawMatMul {
         self
     }
 
-    /// A scale per stacked expert (F32 `[experts]`, NVFP4's second level when each expert has its own).
+    /// A scale per stacked expert (F32 `[experts]`, NVFP4's second level when each expert has its own), or per output
+    /// row of each (`[experts, rows]`, ik_llama.cpp's NVFP4_KS).
     pub fn with_expert_scales(mut self, scales: Option<Tensor>) -> Self {
         self.expert_scales = scales;
         self
@@ -1065,7 +1074,7 @@ impl GgufRawMatMul {
         let out = match &self.expert_scales {
             Some(scales) => {
                 let ids = indices.flatten_all()?.to_device(scales.device())?;
-                let per_slot = scales.index_select(&ids, 0)?.unsqueeze(1)?;
+                let per_slot = scales.index_select(&ids, 0)?.reshape((ids.dim(0)?, ()))?;
                 out.broadcast_mul(&per_slot.to_device(out.device())?.to_dtype(out.dtype())?)?
             }
             None => out,
@@ -1213,7 +1222,10 @@ impl QuantMethod for GgufRawMatMul {
             None => w,
         };
         match &self.expert_scales {
-            Some(scales) => w.broadcast_mul(&scales.to_dtype(w.dtype())?.reshape(((), 1, 1))?),
+            Some(scales) => {
+                let scales = scales.to_dtype(w.dtype())?;
+                w.broadcast_mul(&scales.reshape((scales.dim(0)?, (), 1))?)
+            }
             None => Ok(w),
         }
     }
@@ -1267,11 +1279,16 @@ impl QuantMethod for GgufRawMatMul {
 
     fn cpu_gguf_blocks(&self) -> Option<super::cpu_experts::CpuGgufBlocks<'_>> {
         match &self.w.storage {
-            RawStorage::Cpu(bytes) if self.b.is_none() && self.expert_scales.is_none() => {
+            RawStorage::Cpu(bytes) if self.b.is_none() && self.row_scales.is_none() => {
+                let scales = self.expert_scales.as_ref();
                 Some(super::cpu_experts::CpuGgufBlocks {
                     ty: self.w.ty,
                     dims: self.w.shape.dims(),
                     bytes: std::borrow::Cow::Borrowed(bytes.as_slice()),
+                    scales: scales
+                        .map(|s| s.flatten_all()?.to_vec1::<f32>())
+                        .transpose()
+                        .ok()?,
                 })
             }
             _ => None,
@@ -1280,6 +1297,12 @@ impl QuantMethod for GgufRawMatMul {
 
     // One expert dequantized at a time, then its matmul over the inputs routed to it; `a` is per token or per slot
     fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
+        // F16 sums overflow as in `forward_raw`
+        if self.expert_scales.as_ref().is_some_and(|s| s.rank() == 2) && a.dtype() != DType::F32 {
+            return self
+                .gather_forward_raw(&a.to_dtype(DType::F32)?, indices)?
+                .to_dtype(a.dtype());
+        }
         let (_, rows, cols) = self.w.shape.dims3()?;
         let slots = indices.elem_count();
         let k = indices.dim(inference_tensor::D::Minus1)?;
@@ -1306,7 +1329,15 @@ impl QuantMethod for GgufRawMatMul {
                 .to_dtype(DType::U32)?
                 .reshape((slots / k, k))?;
             let x_div = if per_slot { 1 } else { k };
-            let out = weight.expert_mat_vec(&a.reshape((inputs, cols))?, &ids, x_div)?;
+            let mut xs = a.reshape((inputs, cols))?;
+            let row_scaled = self.expert_scales.as_ref().is_some_and(|s| s.rank() == 2);
+            if row_scaled {
+                xs = (xs * inference_tensor::vulkan::ROW_SCALED_INPUT)?;
+            }
+            let mut out = weight.expert_mat_vec(&xs, &ids, x_div)?;
+            if row_scaled {
+                out = (out / inference_tensor::vulkan::ROW_SCALED_INPUT)?;
+            }
             return self.expert_tail(out.to_dtype(a.dtype())?, indices, out_dims);
         }
         let ids = indices
@@ -1561,9 +1592,9 @@ mod tests {
     }
 
     // The CPU and whichever GPUs this build and machine have
-    // Metal has no MXFP4 kernel
+    // Metal has no MXFP4 or Agention kernel
     fn has_gpu_kernels(ty: GgufType) -> bool {
-        ty != GgufType::Mxfp4 || !cfg!(feature = "metal")
+        !(ty == GgufType::Mxfp4 || ty.is_agention()) || !cfg!(feature = "metal")
     }
 
     fn devices() -> Vec<Device> {
@@ -1753,6 +1784,8 @@ mod tests {
         const ROWS: usize = 63;
         // 288 columns leave IQ4_NL rows short of a whole mmq K tile, so the tail reads the padding
         const NL_COLS: usize = 288;
+        // rows ending half way through an mmq K tile
+        const AGENTION_COLS: usize = 384;
         const COLS: usize = 512;
         let Ok(cuda) = Device::new_cuda(0) else {
             eprintln!("SKIP: no CUDA device");
@@ -1763,6 +1796,7 @@ mod tests {
             .filter(|&ty| has_gpu_kernels(ty))
             .map(|ty| (ty, COLS))
             .chain([(GgufType::Iq4Nl, NL_COLS)])
+            .chain([(GgufType::Tqk7, AGENTION_COLS)])
             .chain(KT_TAIL_TYPES.map(|ty| (ty, KT_TAIL_COLS)))
         {
             let bytes = random_rows(ty, ROWS, cols, 7);
@@ -2611,6 +2645,7 @@ mod tests {
             gate: Some(&sg),
             up: Some(&su),
             down: Some(&sd),
+            down_rotation: None,
         };
         let dense = [0, 1, 2].map(|i| w[i].dequantize(&Device::Cpu));
         let [g, u, d] = dense;

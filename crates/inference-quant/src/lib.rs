@@ -156,6 +156,16 @@ pub trait QuantizedWeightSource: Send + Sync {
         None
     }
 
+    /// [`Self::mapped_blocks`], also of a stack stored folded, whose [`Self::rotation`] what it multiplies then needs.
+    fn expert_blocks(&self, key: &str) -> Option<MappedBlocks> {
+        self.mapped_blocks(key)
+    }
+
+    /// The rotation `key`'s weight is stored folded with, on `device`; `None` for a weight stored as it is.
+    fn rotation(&self, _key: &str, _device: &Device) -> Result<Option<Arc<HadamardRotation>>> {
+        Ok(None)
+    }
+
     /// The one stored stack `gate` and `up` are the halves of (each expert's gate rows, then its up rows), as
     /// [`Self::mapped_blocks`] reads it, `(experts, 2 rows, cols)`; `None` unless both are such halves of one tensor.
     fn mapped_gate_up(&self, _gate: &str, _up: &str) -> Option<MappedBlocks> {
@@ -207,6 +217,14 @@ impl<T: QuantizedWeightSource + ?Sized> QuantizedWeightSource for Arc<T> {
 
     fn mapped_blocks(&self, key: &str) -> Option<MappedBlocks> {
         (**self).mapped_blocks(key)
+    }
+
+    fn expert_blocks(&self, key: &str) -> Option<MappedBlocks> {
+        (**self).expert_blocks(key)
+    }
+
+    fn rotation(&self, key: &str, device: &Device) -> Result<Option<Arc<HadamardRotation>>> {
+        (**self).rotation(key, device)
     }
 
     fn mapped_gate_up(&self, gate: &str, up: &str) -> Option<MappedBlocks> {
@@ -269,8 +287,8 @@ pub use gguf::cpu_experts;
 #[cfg(feature = "cuda")]
 pub use gguf::cuda::{
     ACT_GELU_PYTORCH_TANH, ACT_SILU, IndexedMoeLoraDecode, IndexedMoeLoraWeights,
-    IndexedMoeRouting, indexed_moe_fused_decode, moe_dispatch_build, moe_weighted_reduce_flat,
-    moe_weighted_reduce_flat_bf16, moe_weighted_reduce_flat_same_dtype,
+    IndexedMoeRouting, RouteScales, indexed_moe_fused_decode, moe_dispatch_build,
+    moe_weighted_reduce_flat, moe_weighted_reduce_flat_bf16, moe_weighted_reduce_flat_same_dtype,
 };
 #[cfg(feature = "cuda")]
 pub use gguf::expert_stack::{BounceRing, DeviceExpertStack, HostExpertStack};
@@ -291,6 +309,7 @@ pub use gguf::fast_mmvq::{
     supports_moe as supports_indexed_moe_mmvq,
     supports_moe_ungated as supports_indexed_moe_mmvq_ungated, with_shared_input,
 };
+pub use gguf::hadamard::HadamardRotation;
 #[cfg(feature = "cuda")]
 pub use gguf::head_clusters::{cluster_head, head_fingerprint};
 pub use gguf::kernel::GgufType;
@@ -2222,6 +2241,12 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
 
     /// The weight's GGUF blocks in host memory, as the CPU kernels read them in place.
     fn cpu_gguf_blocks(&self) -> Option<gguf::cpu_experts::CpuGgufBlocks<'_>> {
+        None
+    }
+
+    /// The layer over a folded weight's blocks as stored and the rotation its input takes first; `None` for a weight
+    /// stored as it is.
+    fn folded(&self) -> Option<(Arc<dyn QuantMethod>, Arc<HadamardRotation>)> {
         None
     }
 

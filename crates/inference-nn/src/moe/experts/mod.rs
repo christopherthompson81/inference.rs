@@ -10,6 +10,8 @@ pub use checkpoint::{expert_stack_available, rebuild_expert_projection};
 mod config;
 mod expert_cache;
 mod forward;
+#[cfg(test)]
+mod gguf_tests;
 #[cfg(feature = "cuda")]
 mod offload;
 mod ungated;
@@ -43,7 +45,7 @@ use backends::{
 };
 use checkpoint::ExpertCheckpoint;
 use config::{BackendChoice, MoEExpertsBackend};
-use forward::{MoEForward, MoEForwardConfig, MoEForwardShape};
+use forward::{ExpertRotations, MoEForward, MoEForwardConfig, MoEForwardShape};
 
 /// MoE experts layer without the gate; the caller computes routing weights + topk indices.
 pub struct MoEExperts {
@@ -55,6 +57,8 @@ pub struct MoEExperts {
     num_experts_per_tok: usize,
     all_reduce: SumAllReduce,
     world_size: usize,
+    // for a backend that reads folded blocks as stored; `Fast` layers hold their own
+    rotations: ExpertRotations,
 }
 
 enum MoEExpertsBackendImpl {
@@ -97,6 +101,7 @@ impl MappedCpuExperts {
                 bytes: blocks.bytes(),
                 rows: blocks.dims[1],
                 cols: blocks.dims[2],
+                scales: None,
             }
         });
         let experts = inference_quant::cpu_experts::CpuExperts {
@@ -106,6 +111,7 @@ impl MappedCpuExperts {
             },
             up,
             down,
+            down_rotation: forward.down_rotation,
         };
         backends::run_cpu_experts(&experts, forward, config, None)
     }
@@ -120,8 +126,25 @@ struct VulkanExperts {
     act: inference_tensor::vulkan::GluAct,
     // whether routes may be SKIP_ROUTE (an offloaded layer's), zero for this stack
     skips: bool,
-    // each expert's output scale (F32 `[experts]`) per projection, gate, up, down: checkpoint NVFP4's second level
+    // gate's, up's and down's output scales (F32), one an expert (`[experts]`, checkpoint NVFP4's second level) or one a
+    // row of each (`[experts, rows]`, NVFP4_KS)
     scales: [Option<Tensor>; 3],
+}
+
+// ids' experts' scales, a scale a row undoing `row_scaled_input`
+fn route_scales(scales: &Tensor, ids: &Tensor) -> Result<Tensor> {
+    let routed = scales.index_select(&ids.flatten_all()?, 0)?;
+    if scales.rank() == 1 {
+        return Ok(routed);
+    }
+    routed / inference_tensor::vulkan::ROW_SCALED_INPUT
+}
+
+fn row_scaled_input(x: &Tensor, scales: &Option<Tensor>) -> Result<Tensor> {
+    if scales.as_ref().is_none_or(|scales| scales.rank() == 1) {
+        return Ok(x.clone());
+    }
+    x.to_dtype(inference_tensor::DType::F32)? * inference_tensor::vulkan::ROW_SCALED_INPUT
 }
 
 enum VulkanGateUp {
@@ -179,7 +202,9 @@ impl VulkanExperts {
         let mat_vec = |w: &inference_tensor::vulkan::BlockWeight,
                        w_host: Option<&inference_tensor::vulkan::BlockWeight>,
                        x: &Tensor,
-                       x_div: usize| {
+                       x_div: usize,
+                       scales: &Option<Tensor>| {
+            let x = &row_scaled_input(x, scales)?;
             match (w_host, host) {
                 (Some(w_host), Some((_, base, dst))) => {
                     w.expert_mat_vec_split(w_host, base, x, &ids, x_div, dst)
@@ -189,33 +214,33 @@ impl VulkanExperts {
             }
         };
         // scales follow each route's expert, not the slot an offloaded layer's tables route it to
-        let route_scales = |scales: &Tensor| -> Result<Tensor> {
-            scales.index_select(&scale_ids.unwrap_or(&ids).flatten_all()?, 0)
-        };
+        let scales_of =
+            |scales: &Tensor| -> Result<Tensor> { route_scales(scales, scale_ids.unwrap_or(&ids)) };
         let scaled = |y: Tensor, scales: &Option<Tensor>| match scales {
-            Some(scales) => y.broadcast_mul(&route_scales(scales)?.unsqueeze(1)?),
+            Some(scales) => y.broadcast_mul(&scales_of(scales)?.reshape((tokens * k, ()))?),
             None => Ok(y),
         };
         let host_gate_up = host.map(|(host, _, _)| &host.gate_up);
+        let [gate_scales, up_scales, down_scales] = &self.scales;
         let (g, u) = match (&self.gate_up, host_gate_up) {
             (VulkanGateUp::Separate([gate, up]), Some(VulkanGateUp::Separate([hg, hu]))) => (
-                mat_vec(gate, Some(hg), &xs, k)?,
-                mat_vec(up, Some(hu), &xs, k)?,
+                mat_vec(gate, Some(hg), &xs, k, gate_scales)?,
+                mat_vec(up, Some(hu), &xs, k, up_scales)?,
             ),
-            (VulkanGateUp::Separate([gate, up]), _) => {
-                (mat_vec(gate, None, &xs, k)?, mat_vec(up, None, &xs, k)?)
-            }
+            (VulkanGateUp::Separate([gate, up]), _) => (
+                mat_vec(gate, None, &xs, k, gate_scales)?,
+                mat_vec(up, None, &xs, k, up_scales)?,
+            ),
             (VulkanGateUp::Fused(gate_up), host_gate_up) => {
                 let w_host = match host_gate_up {
                     Some(VulkanGateUp::Fused(h)) => Some(h),
                     _ => None,
                 };
-                let both = mat_vec(gate_up, w_host, &xs, k)?;
+                let both = mat_vec(gate_up, w_host, &xs, k, gate_scales)?;
                 let rows = both.dim(1)? / 2;
                 (both.narrow(1, 0, rows)?, both.narrow(1, rows, rows)?)
             }
         };
-        let [gate_scales, up_scales, _] = &self.scales;
         let (g, u) = (scaled(g, gate_scales)?, scaled(u, up_scales)?);
         let hidden = match inference_tensor::vulkan::glu(&g, &u, self.act)? {
             Some(hidden) => hidden,
@@ -233,9 +258,24 @@ impl VulkanExperts {
                 }
             }
         };
+        let hidden = match forward.down_rotation {
+            Some(rotation) => rotation.rotate(&hidden)?,
+            None => hidden,
+        };
         match into {
-            Some(into) => down.expert_mat_vec_skipping_into(&hidden, &ids, 1, into),
-            None => mat_vec(down, host.map(|(host, _, _)| &host.down), &hidden, 1),
+            Some(into) => down.expert_mat_vec_skipping_into(
+                &row_scaled_input(&hidden, down_scales)?,
+                &ids,
+                1,
+                into,
+            ),
+            None => mat_vec(
+                down,
+                host.map(|(host, _, _)| &host.down),
+                &hidden,
+                1,
+                down_scales,
+            ),
         }
     }
 
@@ -248,21 +288,26 @@ impl VulkanExperts {
         scale_ids: Option<&Tensor>,
     ) -> Result<Tensor> {
         let (tokens, k) = (forward.shape.num_tokens, config.num_experts_per_tok);
-        let route_scales = |scales: &Tensor| -> Result<Tensor> {
+        let scales_of = |scales: &Tensor| -> Result<Tensor> {
             let ids = forward
                 .topk_ids
                 .to_dtype(inference_tensor::DType::U32)?
                 .flatten_all()?;
-            scales.index_select(&scale_ids.unwrap_or(&ids).flatten_all()?, 0)
+            route_scales(scales, scale_ids.unwrap_or(&ids))
         };
         let down_scales = &self.scales[2];
         let weights = forward
             .topk_weights
             .to_dtype(inference_tensor::DType::F32)?
             .reshape((tokens, 1, k))?;
-        let weights = match down_scales {
-            Some(scales) => (weights * route_scales(scales)?.reshape((tokens, 1, k))?)?,
-            None => weights,
+        // one an expert folds into the routing weights, one a row scales the outputs
+        let (weights, ys) = match down_scales {
+            Some(scales) if scales.rank() == 1 => (
+                (weights * scales_of(scales)?.reshape((tokens, 1, k))?)?,
+                ys.clone(),
+            ),
+            Some(scales) => (weights, ys.broadcast_mul(&scales_of(scales)?)?),
+            None => (weights, ys.clone()),
         };
         if matches!(
             forward.original_dtype,
@@ -422,7 +467,7 @@ impl MoEExperts {
         #[cfg(feature = "cuda")]
         if let (Some(slots), Some(device)) =
             (vb.moe_expert_cache(), offload::cuda_device(&layer_device))
-            && let Some(offloaded) = Self::load_offloaded(
+            && let Some((offloaded, rotations)) = Self::load_offloaded(
                 cfg,
                 &vb.pp(dir),
                 comm,
@@ -438,10 +483,11 @@ impl MoEExperts {
                 cfg,
                 comm,
                 act,
-            ));
+            )
+            .with_rotations(rotations));
         }
         if let Some(slots) = vb.moe_expert_cache().filter(|_| layer_device.is_vulkan())
-            && let Some(offloaded) = Self::load_vulkan_offloaded(
+            && let Some((offloaded, rotations)) = Self::load_vulkan_offloaded(
                 cfg,
                 &vb.pp(dir),
                 comm,
@@ -457,11 +503,13 @@ impl MoEExperts {
                 cfg,
                 comm,
                 act,
-            ));
+            )
+            .with_rotations(rotations));
         }
         let experts_vb = vb.pp(dir).set_device(layer_device.clone());
         if layer_device.is_vulkan()
-            && let Some(vulkan) = Self::load_vulkan(&experts_vb, comm, act, &layer_device)?
+            && let Some((vulkan, rotations)) =
+                Self::load_vulkan(&experts_vb, comm, act, &layer_device)?
         {
             return Ok(Self::from_backend(
                 MoEExpertsBackendImpl::Vulkan(Box::new(vulkan)),
@@ -469,11 +517,13 @@ impl MoEExperts {
                 cfg,
                 comm,
                 act,
-            ));
+            )
+            .with_rotations(rotations));
         }
         // Vulkan's experts of a type its kernels do not take run on the CPU's kernels from host memory
         if (layer_device.is_cpu() || layer_device.is_vulkan())
-            && let Some(mapped) = Self::load_mapped_cpu(&experts_vb, comm, act)
+            && let Some((mapped, rotations)) =
+                Self::load_mapped_cpu(&experts_vb, comm, act, &layer_device)?
         {
             return Ok(Self::from_backend(
                 MoEExpertsBackendImpl::MappedCpu(Box::new(mapped)),
@@ -481,9 +531,23 @@ impl MoEExperts {
                 cfg,
                 comm,
                 act,
-            ));
+            )
+            .with_rotations(rotations));
         }
         if let Some(fast) = FastExpertsWeights::from_weight_source(cfg, &experts_vb, comm)? {
+            // ranks and LoRA deltas run in `FastExpertsWeights`
+            if comm.world_size() == 1
+                && experts_vb.lora_registry().is_none()
+                && let Some(vulkan) = Self::vulkan_from_fast(&fast, act, experts_vb.device())?
+            {
+                return Ok(Self::from_backend(
+                    MoEExpertsBackendImpl::Vulkan(Box::new(vulkan)),
+                    None,
+                    cfg,
+                    comm,
+                    act,
+                ));
+            }
             let lora_site = Self::register_lora_site(cfg, &experts_vb, comm, fast.sharded)?;
             return Ok(Self::from_backend(
                 MoEExpertsBackendImpl::Fast(fast),
@@ -583,7 +647,8 @@ impl MoEExperts {
             return Self::new_ungated(cfg, experts_vb, comm, act);
         }
         if experts_vb.device().is_vulkan()
-            && let Some(vulkan) = Self::load_vulkan(&experts_vb, comm, act, experts_vb.device())?
+            && let Some((vulkan, rotations)) =
+                Self::load_vulkan(&experts_vb, comm, act, experts_vb.device())?
         {
             return Ok(Self::from_backend(
                 MoEExpertsBackendImpl::Vulkan(Box::new(vulkan)),
@@ -591,9 +656,23 @@ impl MoEExperts {
                 cfg,
                 comm,
                 act,
-            ));
+            )
+            .with_rotations(rotations));
         }
         if let Some(fast) = FastExpertsWeights::from_weight_source(cfg, &experts_vb, comm)? {
+            // ranks and LoRA deltas run in `FastExpertsWeights`
+            if comm.world_size() == 1
+                && experts_vb.lora_registry().is_none()
+                && let Some(vulkan) = Self::vulkan_from_fast(&fast, act, experts_vb.device())?
+            {
+                return Ok(Self::from_backend(
+                    MoEExpertsBackendImpl::Vulkan(Box::new(vulkan)),
+                    None,
+                    cfg,
+                    comm,
+                    act,
+                ));
+            }
             let lora_site = Self::register_lora_site(cfg, &experts_vb, comm, fast.sharded)?;
             return Ok(Self::from_backend(
                 MoEExpertsBackendImpl::Fast(fast),
@@ -677,7 +756,7 @@ impl MoEExperts {
         comm: &Arc<inference_quant::Comm>,
         act: Activation,
         device: &Device,
-    ) -> Result<Option<VulkanExperts>> {
+    ) -> Result<Option<(VulkanExperts, ExpertRotations)>> {
         let Some(act) = vulkan_glu_act(act) else {
             return Ok(None);
         };
@@ -696,7 +775,10 @@ impl MoEExperts {
                 .then_some(())
                 .and_then(|()| Some((blocks.ty.vulkan_block_kind()?, blocks)))
         };
-        let mapped = |key: &String| source.mapped_blocks(key).and_then(kinded);
+        let Some(rotations) = ExpertRotations::read(source.as_ref(), &keys, device)? else {
+            return Ok(None);
+        };
+        let mapped = |key: &String| source.expert_blocks(key).and_then(kinded);
         let Some(down) = mapped(&keys.down) else {
             return Ok(None);
         };
@@ -738,13 +820,14 @@ impl MoEExperts {
                 None => return Ok(None),
             },
         };
-        Ok(Some(VulkanExperts {
+        let experts = VulkanExperts {
             gate_up,
             down: upload(down)?,
             act,
             skips: false,
             scales: [None, None, None],
-        }))
+        };
+        Ok(Some((experts, rotations)))
     }
 
     // stacks already on a Vulkan device (checkpoint NVFP4 or int4 experts as GGUF blocks) read by the expert matvecs
@@ -801,7 +884,7 @@ impl MoEExperts {
         act: Activation,
         device: &Device,
         quantization_config: &Option<QuantizedConfig>,
-    ) -> Result<Option<vulkan_offload::VulkanOffloadedExperts>> {
+    ) -> Result<Option<(vulkan_offload::VulkanOffloadedExperts, ExpertRotations)>> {
         let act = match backends::glu_activation(act) {
             Some(inference_quant::GluActivationType::Silu) => {
                 inference_tensor::vulkan::GluAct::Silu
@@ -817,6 +900,7 @@ impl MoEExperts {
         {
             return Ok(None);
         }
+        let unrotated = |experts: Option<_>| experts.map(|e| (e, ExpertRotations::default()));
         let host_vb = experts_vb.clone().set_device(Device::Cpu);
         let Some(source) = host_vb.weight_source() else {
             return Self::load_vulkan_offloaded_checkpoint(
@@ -826,18 +910,23 @@ impl MoEExperts {
                 slots,
                 act,
                 device,
-            );
+            )
+            .map(unrotated);
         };
         let keys = inference_quant::QuantizedExpertKeys::new(&host_vb.prefix());
+        let Some(rotations) = ExpertRotations::read(source.as_ref(), &keys, device)? else {
+            return Ok(None);
+        };
         let stack = |key: &String| {
-            let blocks = source.mapped_blocks(key)?;
+            let blocks = source.expert_blocks(key)?;
             let kind = blocks.ty.vulkan_block_kind()?;
             (blocks.dims.len() == 3 && kind != inference_tensor::vulkan::BlockKind::Mxfp4)
                 .then_some((blocks, kind))
         };
         let [Some(gate), Some(up), Some(down)] = [&keys.gate, &keys.up, &keys.down].map(stack)
         else {
-            return Ok(None);
+            return Self::load_vulkan_offloaded_scaled(cfg, &host_vb, comm, slots, act, device)
+                .map(unrotated);
         };
         fn host(
             (blocks, kind): &(
@@ -859,6 +948,60 @@ impl MoEExperts {
             device,
             act,
             [None, None, None],
+        )
+        .map(|experts| Some((experts, rotations)))
+    }
+
+    // GGUF experts whose rows hold scales between their blocks (NVFP4_KS), split into both on the host
+    fn load_vulkan_offloaded_scaled(
+        cfg: &MoEExpertsConfig,
+        host_vb: &ShardedVarBuilder,
+        comm: &Arc<inference_quant::Comm>,
+        slots: usize,
+        act: inference_tensor::vulkan::GluAct,
+        device: &Device,
+    ) -> Result<Option<vulkan_offload::VulkanOffloadedExperts>> {
+        let Some(fast) = FastExpertsWeights::from_weight_source(cfg, host_vb, comm)? else {
+            return Ok(None);
+        };
+        let projections = [
+            &fast.fused_gate_proj,
+            &fast.fused_up_proj,
+            &fast.fused_down_proj,
+        ];
+        let blocks = projections.map(|p| p.cpu_gguf_blocks());
+        fn host<'a>(
+            blocks: &'a Option<inference_quant::cpu_experts::CpuGgufBlocks>,
+        ) -> Option<vulkan_offload::HostStack<'a>> {
+            let blocks = blocks.as_ref()?;
+            let kind = blocks.ty.vulkan_block_kind()?;
+            let [experts, rows, cols] = *blocks.dims else {
+                return None;
+            };
+            (kind != inference_tensor::vulkan::BlockKind::Mxfp4).then_some(
+                vulkan_offload::HostStack {
+                    kind,
+                    dims: (experts, rows, cols),
+                    bytes: &blocks.bytes,
+                },
+            )
+        }
+        let [Some(gate), Some(up), Some(down)] = blocks.each_ref().map(host) else {
+            return Ok(None);
+        };
+        let [gate_scales, up_scales, down_scales] = projections.map(|p| {
+            p.expert_scales()
+                .map(|scales| scales.to_device(device))
+                .transpose()
+        });
+        vulkan_offload::VulkanOffloadedExperts::new(
+            host_vb.load_id(),
+            [gate, up, down],
+            slots,
+            cfg.num_experts_per_tok,
+            device,
+            act,
+            [gate_scales?, up_scales?, down_scales?],
         )
         .map(Some)
     }
@@ -927,26 +1070,37 @@ impl MoEExperts {
         experts_vb: &ShardedVarBuilder,
         comm: &Arc<inference_quant::Comm>,
         act: Activation,
-    ) -> Option<MappedCpuExperts> {
-        let act = backends::moe_glu(act)?;
+        device: &Device,
+    ) -> Result<Option<(MappedCpuExperts, ExpertRotations)>> {
+        let Some(act) = backends::moe_glu(act) else {
+            return Ok(None);
+        };
         if comm.world_size() > 1
             || inference_quant::get_immediate_isq().is_some()
             || experts_vb.lora_registry().is_some()
         {
-            return None;
+            return Ok(None);
         }
-        let source = experts_vb.weight_source()?;
+        let Some(source) = experts_vb.weight_source() else {
+            return Ok(None);
+        };
         let keys = inference_quant::QuantizedExpertKeys::new(&experts_vb.prefix());
-        let [gate, up, down] = [&keys.gate, &keys.up, &keys.down].map(|key| {
-            source.mapped_blocks(key).filter(|blocks| {
+        let Some(rotations) = ExpertRotations::read(source.as_ref(), &keys, device)? else {
+            return Ok(None);
+        };
+        let [Some(gate), Some(up), Some(down)] = [&keys.gate, &keys.up, &keys.down].map(|key| {
+            source.expert_blocks(key).filter(|blocks| {
                 blocks.dims.len() == 3
                     && inference_quant::cpu_experts::supports_resident(blocks.ty, blocks.dims[2])
             })
-        });
-        Some(MappedCpuExperts {
-            stacks: [gate?, up?, down?],
+        }) else {
+            return Ok(None);
+        };
+        let experts = MappedCpuExperts {
+            stacks: [gate, up, down],
             act,
-        })
+        };
+        Ok(Some((experts, rotations)))
     }
 
     // ungated (squared ReLU) GGUF experts left in their mapping, with a device cache of `slots` per projection
@@ -997,7 +1151,7 @@ impl MoEExperts {
         device: &inference_tensor::CudaDevice,
         act: Activation,
         quantization_config: &Option<QuantizedConfig>,
-    ) -> Result<Option<Box<offload::OffloadedExperts>>> {
+    ) -> Result<Option<(Box<offload::OffloadedExperts>, ExpertRotations)>> {
         let Some(glu) = backends::moe_glu(act) else {
             return Ok(None);
         };
@@ -1008,8 +1162,10 @@ impl MoEExperts {
         // read in place from a GGUF mapping when the source holds the stacks there, sparing two copies of each
         if let Some(source) = host_vb.weight_source() {
             let keys = inference_quant::QuantizedExpertKeys::new(&host_vb.prefix());
-            let mapped = [&keys.gate, &keys.up, &keys.down].map(|key| source.mapped_blocks(key));
-            if let [Some(gate), Some(up), Some(down)] = mapped
+            let mapped = [&keys.gate, &keys.up, &keys.down].map(|key| source.expert_blocks(key));
+            let cuda = Device::Cuda(device.clone());
+            if let Some(rotations) = ExpertRotations::read(source.as_ref(), &keys, &cuda)?
+                && let [Some(gate), Some(up), Some(down)] = mapped
                 && [&gate, &up, &down].iter().all(|blocks| {
                     blocks.dims.len() == 3
                         && inference_quant::cpu_experts::supports(blocks.ty, blocks.dims[2])
@@ -1018,14 +1174,16 @@ impl MoEExperts {
                 let stacks = [gate, up, down]
                     .map(|blocks| inference_quant::HostExpertStack::from_mapped(blocks, device));
                 let [gate, up, down] = stacks;
-                return offload::OffloadedExperts::new(
+                return offload::OffloadedExperts::new_scaled(
                     vec![gate?, up?, down?],
                     slots,
                     cfg.num_experts_per_tok,
                     device,
                     offload::OffloadGate::Glu(glu),
+                    [None, None, None],
+                    rotations.down.clone(),
                 )
-                .map(|experts| Some(Box::new(experts)));
+                .map(|experts| Some((Box::new(experts), rotations)));
             }
         }
         let Some(fast) = FastExpertsWeights::from_weight_source(cfg, &host_vb, comm)? else {
@@ -1036,14 +1194,16 @@ impl MoEExperts {
                 slots,
                 device,
                 glu,
-            );
+            )
+            .map(|experts| experts.map(|e| (e, ExpertRotations::default())));
         };
         let mut stacks = Vec::with_capacity(3);
-        for projection in [
+        let mut scales = [None, None, None];
+        for (scale, projection) in scales.iter_mut().zip([
             &fast.fused_gate_proj,
             &fast.fused_up_proj,
             &fast.fused_down_proj,
-        ] {
+        ]) {
             let Some(blocks) = projection.cpu_gguf_blocks() else {
                 return Ok(None);
             };
@@ -1059,18 +1219,21 @@ impl MoEExperts {
                 &blocks.bytes,
                 device,
             )?);
+            *scale = blocks.scales;
         }
         let [gate, up, down]: [inference_quant::HostExpertStack; 3] = stacks
             .try_into()
             .map_err(|_| inference_tensor::Error::msg("three expert projections"))?;
-        offload::OffloadedExperts::new(
+        offload::OffloadedExperts::new_scaled(
             vec![gate, up, down],
             slots,
             cfg.num_experts_per_tok,
             device,
             offload::OffloadGate::Glu(glu),
+            scales,
+            None,
         )
-        .map(|experts| Some(Box::new(experts)))
+        .map(|experts| Some((Box::new(experts), ExpertRotations::default())))
     }
 
     // a checkpoint's FP4 or int4 experts as llama.cpp's blocks in pinned memory, NVFP4 with its second-level scales
@@ -1111,10 +1274,7 @@ impl MoEExperts {
             .iter()
             .map(|s| inference_quant::HostExpertStack::new(s.ty, s.dims, &s.bytes, device))
             .collect::<Result<Vec<_>>>()?;
-        let scales = match stacks.map(|s| s.scales) {
-            [Some(gate), Some(up), Some(down)] => Some(offload::ExpertScaleSet { gate, up, down }),
-            _ => None,
-        };
+        let scales = stacks.map(|s| s.scales);
         offload::OffloadedExperts::new_scaled(
             host,
             slots,
@@ -1122,6 +1282,7 @@ impl MoEExperts {
             device,
             offload::OffloadGate::Glu(glu),
             scales,
+            None,
         )
         .map(|experts| Some(Box::new(experts)))
     }
@@ -1141,7 +1302,12 @@ impl MoEExperts {
             num_experts_per_tok: cfg.num_experts_per_tok,
             all_reduce: SumAllReduce::new(comm),
             world_size: comm.world_size(),
+            rotations: ExpertRotations::default(),
         }
+    }
+
+    fn with_rotations(self, rotations: ExpertRotations) -> Self {
+        Self { rotations, ..self }
     }
 
     fn register_lora_site(
@@ -1199,7 +1365,7 @@ impl MoEExperts {
     pub fn forward(&self, xs: &Tensor, topk_weights: Tensor, topk_ids: &Tensor) -> Result<Tensor> {
         let (batch_size, seq_len, hidden_dim) = xs.dims3()?;
         let shape = MoEForwardShape::new(batch_size, seq_len, hidden_dim);
-        let xs_flat = xs.reshape(shape.flat())?;
+        let xs_flat = self.rotations.rotate_input(xs.reshape(shape.flat())?)?;
         let lora = self
             .lora_site
             .as_ref()
@@ -1214,6 +1380,7 @@ impl MoEExperts {
             original_dtype: xs.dtype(),
             shape,
             lora,
+            down_rotation: self.rotations.down.as_deref(),
         };
 
         let config = self.forward_config();
@@ -1249,7 +1416,7 @@ impl MoEExperts {
         {
             let (batch_size, seq_len, hidden_dim) = xs.dims3()?;
             let shape = MoEForwardShape::new(batch_size, seq_len, hidden_dim);
-            let xs_flat = xs.reshape(shape.flat())?;
+            let xs_flat = self.rotations.rotate_input(xs.reshape(shape.flat())?)?;
             let forward = MoEForward {
                 xs,
                 xs_flat: &xs_flat,
@@ -1258,6 +1425,7 @@ impl MoEExperts {
                 original_dtype: xs.dtype(),
                 shape,
                 lora: None,
+                down_rotation: self.rotations.down.as_deref(),
             };
             let (ys, side) = offloaded
                 .forward(&forward, self.forward_config(), Some(overlap))

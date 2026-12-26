@@ -405,6 +405,7 @@ impl Layer {
                     original_dtype: forward.original_dtype,
                     shape: forward.shape,
                     lora: None,
+                    down_rotation: forward.down_rotation,
                 },
                 config,
                 Some(&ids),
@@ -436,6 +437,7 @@ impl Layer {
                     original_dtype: forward.original_dtype,
                     shape: forward.shape,
                     lora: None,
+                    down_rotation: forward.down_rotation,
                 },
                 config,
                 Some(&ids),
@@ -569,6 +571,7 @@ mod tests {
             original_dtype: DType::F32,
             shape: MoEForwardShape::new(1, tokens, HIDDEN),
             lora: None,
+            down_rotation: None,
         };
         let config = MoEForwardConfig {
             num_experts: EXPERTS,

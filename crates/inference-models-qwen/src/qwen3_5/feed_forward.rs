@@ -14,7 +14,7 @@ use crate::{
 /// A decoder layer's feed-forward: the dense MLP, or the routed experts plus a gated shared expert.
 pub(super) enum FeedForward {
     Dense(Mlp),
-    Sparse(SparseMoeBlock),
+    Sparse(Box<SparseMoeBlock>),
 }
 
 impl FeedForward {
@@ -27,13 +27,13 @@ impl FeedForward {
         comm: &Arc<inference_quant::Comm>,
     ) -> Result<Self> {
         if cfg.is_moe() {
-            return Ok(Self::Sparse(SparseMoeBlock::new(
+            return Ok(Self::Sparse(Box::new(SparseMoeBlock::new(
                 cfg,
                 vb,
                 layer_device,
                 loading_isq,
                 comm,
-            )?));
+            )?)));
         }
         Ok(Self::Dense(Self::dense_mlp(cfg, vb, comm)?))
     }

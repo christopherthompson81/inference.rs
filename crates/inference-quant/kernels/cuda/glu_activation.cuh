@@ -50,6 +50,15 @@ static __device__ __forceinline__ float apply_glu_activation(float x, int act) {
   }
 }
 
+// what a stacked expert's output `row` is multiplied by: 1, the expert's scale, or with `row_scales` the row's own
+static __device__ __forceinline__ float expert_scale(const float *scales, int expert, int row, int nrows,
+                                                     int row_scales) {
+  if (!scales) {
+    return 1.0f;
+  }
+  return scales[row_scales ? (size_t)expert * nrows + row : (size_t)expert];
+}
+
 // the GLU's product of a gate and an up value: act(gate) * up, or the softcapped/clamped SwiGLU over both
 static __device__ __forceinline__ float apply_glu(float gate, float up, int act, float gate_cap, float up_cap) {
   if (act == GLU_SOFTCAP_SILU) {

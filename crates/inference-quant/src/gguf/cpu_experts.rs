@@ -29,6 +29,7 @@ const QUANT_ITEM_BLOCKS: usize = 64;
 const SUM_ITEM_TOKENS: usize = 8;
 
 use super::cpu_dot::{Q8Block32, QK32, TileRow};
+use super::hadamard::HadamardRotation;
 use super::kernel::GgufType;
 use crate::MoeGlu;
 
@@ -37,6 +38,8 @@ pub struct CpuGgufBlocks<'a> {
     pub ty: GgufType,
     pub dims: &'a [usize],
     pub bytes: std::borrow::Cow<'a, [u8]>,
+    /// As [`CpuExpertProjection::scales`].
+    pub scales: Option<Vec<f32>>,
 }
 
 impl CpuGgufBlocks<'_> {
@@ -50,6 +53,7 @@ impl CpuGgufBlocks<'_> {
             bytes: &self.bytes,
             rows,
             cols,
+            scales: self.scales.as_deref(),
         })
     }
 }
@@ -78,6 +82,8 @@ pub struct CpuExpertProjection<'a> {
     pub bytes: &'a [u8],
     pub rows: usize,
     pub cols: usize,
+    /// What the outputs are multiplied by, before an activation: one an expert, or one a row of each expert.
+    pub scales: Option<&'a [f32]>,
 }
 
 impl CpuExpertProjection<'_> {
@@ -97,6 +103,19 @@ impl CpuExpertProjection<'_> {
         &self.bytes[(expert * self.rows + row) * row_bytes..][..row_bytes]
     }
 
+    fn experts(&self) -> usize {
+        self.bytes.len() / (self.rows * self.row_bytes())
+    }
+
+    #[inline]
+    fn scale(&self, expert: usize, row: usize) -> f32 {
+        match self.scales {
+            None => 1.0,
+            Some(scales) if scales.len() == self.experts() => scales[expert],
+            Some(scales) => scales[expert * self.rows + row],
+        }
+    }
+
     fn check(&self, name: &str) -> Result<()> {
         if !supports(self.ty, self.cols) {
             bail!(
@@ -111,6 +130,16 @@ impl CpuExpertProjection<'_> {
             .is_multiple_of(self.rows * self.row_bytes())
         {
             bail!("{name}: {} bytes are not whole experts", self.bytes.len());
+        }
+        if let Some(scales) = self.scales
+            && scales.len() != self.experts()
+            && scales.len() != self.experts() * self.rows
+        {
+            bail!(
+                "{name}: {} scales for {} experts",
+                scales.len(),
+                self.experts()
+            );
         }
         Ok(())
     }
@@ -132,6 +161,8 @@ pub struct CpuExperts<'a> {
     pub gate: CpuExpertGate<'a>,
     pub up: CpuExpertProjection<'a>,
     pub down: CpuExpertProjection<'a>,
+    /// What the hidden rows of a folded down take before it.
+    pub down_rotation: Option<&'a HadamardRotation>,
 }
 
 /// One routed pick: token row `token` sends to `expert` with routing weight `weight`.
@@ -296,19 +327,7 @@ fn rows_per_item(rows: usize, cols: usize) -> usize {
 impl CpuExperts<'_> {
     /// Adds each route's weighted expert output into `out` (`tokens x hidden`, as `xs`).
     pub fn forward(&self, xs: &[f32], routes: &[CpuExpertRoute], out: &mut [f32]) -> Result<()> {
-        self.forward_inner(xs, routes, out, None, None)
-    }
-
-    /// [`Self::forward`] for experts with a scale each on their gate and up rows (`[gate, up]`, an entry per expert),
-    /// applied before the activation; a down scale belongs in the routes' weights.
-    pub fn forward_scaled(
-        &self,
-        xs: &[f32],
-        routes: &[CpuExpertRoute],
-        out: &mut [f32],
-        gate_up: [&[f32]; 2],
-    ) -> Result<()> {
-        self.forward_inner(xs, routes, out, None, Some(gate_up))
+        self.forward_inner(xs, routes, out, None)
     }
 
     /// [`Self::forward`], also copying each route's hidden row (the down projection's input, `routes x inter`) into
@@ -320,7 +339,7 @@ impl CpuExperts<'_> {
         out: &mut [f32],
         hidden_rows: &mut Vec<f32>,
     ) -> Result<()> {
-        self.forward_inner(xs, routes, out, Some(hidden_rows), None)
+        self.forward_inner(xs, routes, out, Some(hidden_rows))
     }
 
     fn glu(&self) -> Option<&CpuExpertProjection<'_>> {
@@ -336,7 +355,6 @@ impl CpuExperts<'_> {
         routes: &[CpuExpertRoute],
         out: &mut [f32],
         hidden_rows: Option<&mut Vec<f32>>,
-        gate_up_scales: Option<[&[f32]; 2]>,
     ) -> Result<()> {
         if let Some(gate) = self.glu() {
             gate.check("gate")?;
@@ -356,13 +374,6 @@ impl CpuExperts<'_> {
         }
         if routes.is_empty() {
             return Ok(());
-        }
-        if let Some(scales) = gate_up_scales
-            && routes
-                .iter()
-                .any(|r| scales.iter().any(|s| r.expert >= s.len()))
-        {
-            bail!("CPU experts: a route past the experts' scales");
         }
         let blocks = hidden / QK_K;
         // routes grouped by expert, so each weight row is read once for every token sent to it
@@ -406,9 +417,9 @@ impl CpuExperts<'_> {
             let (g, row0) = (item / chunks, item % chunks * item_rows);
             let group = groups[g];
             let expert = routes[group[0]].expert;
-            let [gate_scale, up_scale] = gate_up_scales.map_or([1.0; 2], |s| s.map(|s| s[expert]));
+            let gate_scale = |row| self.glu().map_or(1.0, |gate| gate.scale(expert, row));
             let store = |r: usize, row: usize, gate: f32, up: f32| {
-                let (gate, up) = (gate * gate_scale, up * up_scale);
+                let (gate, up) = (gate * gate_scale(row), up * self.up.scale(expert, row));
                 let value = match self.gate {
                     CpuExpertGate::Glu { act, .. } => act.apply_cpu(gate, up),
                     CpuExpertGate::SquaredRelu => up.max(0.0) * up.max(0.0),
@@ -533,6 +544,12 @@ impl CpuExperts<'_> {
             hidden_rows.clear();
             hidden_rows.extend_from_slice(&gated_rows);
         }
+        if let Some(rotation) = self.down_rotation {
+            for_each_parallel(routes.len(), |r| {
+                // SAFETY: each item's row belongs to it alone
+                rotation.rotate_row(unsafe { gated_out.slice(r * inter, inter) });
+            });
+        }
         let (gated, gated16) = if self.down.is_32() {
             (Vec::new(), Vec::new())
         } else {
@@ -558,7 +575,7 @@ impl CpuExperts<'_> {
             let expert = routes[group[0]].expert;
             // SAFETY: as above, for the down projection's rows
             let store = |r: usize, row: usize, value: f32| unsafe {
-                routed_out.set(r * hidden + row, value)
+                routed_out.set(r * hidden + row, value * self.down.scale(expert, row))
             };
             if let Some(tokens) = &down_rows[g] {
                 TILE.with_borrow_mut(|tile| {
@@ -796,17 +813,17 @@ mod tests {
         routes: &[CpuExpertRoute],
         gated: bool,
     ) -> Result<()> {
-        check_scaled_against_dense(types, [hidden, inter], tokens, routes, gated, None)
+        check_scaled_against_dense(types, [hidden, inter], tokens, routes, gated, [None; 3])
     }
 
-    // as above, with each expert's gate and up rows under a scale of its own
+    // as above, the gate's, up's and down's outputs under scales
     fn check_scaled_against_dense(
         [gate_up_ty, down_ty]: [GgufType; 2],
         [hidden, inter]: [usize; 2],
         tokens: usize,
         routes: &[CpuExpertRoute],
         gated: bool,
-        scales: Option<[&[f32]; 2]>,
+        [gate_scales, up_scales, down_scales]: [Option<&[f32]>; 3],
     ) -> Result<()> {
         let gate = projection_bytes(gate_up_ty, inter, hidden, 1);
         let up = projection_bytes(gate_up_ty, inter, hidden, 2);
@@ -816,6 +833,7 @@ mod tests {
             bytes: &gate,
             rows: inter,
             cols: hidden,
+            scales: gate_scales,
         };
         let experts = CpuExperts {
             gate: if gated {
@@ -831,35 +849,45 @@ mod tests {
                 bytes: &up,
                 rows: inter,
                 cols: hidden,
+                scales: up_scales,
             },
             down: CpuExpertProjection {
                 ty: down_ty,
                 bytes: &down,
                 rows: hidden,
                 cols: inter,
+                scales: down_scales,
             },
+            down_rotation: None,
         };
         let xs = (0..tokens * hidden)
             .map(|i| ((i * 29 % 97) as f32 - 48.0) / 24.0)
             .collect::<Vec<_>>();
         let mut out = vec![0f32; xs.len()];
         let mut hidden_rows = Vec::new();
-        experts.forward_inner(&xs, routes, &mut out, Some(&mut hidden_rows), scales)?;
-        let scale = |e: usize| scales.map_or([1.0; 2], |s| s.map(|s| s[e]));
+        experts.forward_inner(&xs, routes, &mut out, Some(&mut hidden_rows))?;
+        let project = |p: &CpuExpertProjection, expert: usize, x: &[f32]| {
+            let rows = matvec(&dense(p, expert), x);
+            let scale = |row: usize| match p.scales {
+                None => 1.0,
+                Some(scales) if scales.len() == EXPERTS => scales[expert],
+                Some(scales) => scales[expert * p.rows + row],
+            };
+            rows.iter()
+                .enumerate()
+                .map(|(row, y)| y * scale(row))
+                .collect::<Vec<_>>()
+        };
 
         let mut expected = vec![0f32; xs.len()];
         for (r, route) in routes.iter().enumerate() {
             let x = &xs[route.token * hidden..][..hidden];
-            let [gate_scale, up_scale] = scale(route.expert);
-            let u = matvec(&dense(&experts.up, route.expert), x)
-                .iter()
-                .map(|u| u * up_scale)
-                .collect::<Vec<_>>();
+            let u = project(&experts.up, route.expert, x);
             let h = match experts.glu() {
-                Some(gate) => matvec(&dense(gate, route.expert), x)
+                Some(gate) => project(gate, route.expert, x)
                     .iter()
                     .zip(&u)
-                    .map(|(g, u)| silu(g * gate_scale) * u)
+                    .map(|(g, u)| silu(*g) * u)
                     .collect::<Vec<_>>(),
                 None => u.iter().map(|u| u.max(0.0) * u.max(0.0)).collect(),
             };
@@ -876,7 +904,7 @@ mod tests {
                 "route {r}: hidden row error {}",
                 err / norm
             );
-            let y = matvec(&dense(&experts.down, route.expert), &h);
+            let y = project(&experts.down, route.expert, &h);
             for (e, v) in expected[route.token * hidden..][..hidden].iter_mut().zip(y) {
                 *e += route.weight * v;
             }
@@ -905,7 +933,7 @@ mod tests {
         Ok(())
     }
 
-    // NVFP4 checkpoint experts' second-level scales on gate and up, an own one per expert
+    // NVFP4 experts' second-level scales: one an expert, as checkpoints have them, and one a row
     #[test]
     fn scaled_forward_matches_dense_experts() -> Result<()> {
         let route = |token, expert, weight| CpuExpertRoute {
@@ -916,14 +944,27 @@ mod tests {
         let routes = [route(0, 3, 0.7), route(0, 1, 0.3), route(1, 2, 1.0)];
         let gate = [0.5, 1.5, 3.0, 0.25];
         let up = [2.0, 0.75, 1.25, 4.0];
-        check_scaled_against_dense(
-            [GgufType::Nvfp4, GgufType::Nvfp4],
-            [HIDDEN, INTER_32],
-            2,
-            &routes,
-            true,
-            Some([&gate, &up]),
-        )
+        let down = [0.2, 4.0, 1.0, 0.6];
+        let rows = |rows: usize, step: usize| {
+            (0..EXPERTS * rows)
+                .map(|i| 0.25 + 0.125 * (i * step % 13) as f32)
+                .collect::<Vec<_>>()
+        };
+        let by_row = [rows(INTER_32, 3), rows(INTER_32, 5), rows(HIDDEN, 7)];
+        for scales in [
+            [&gate[..], &up, &down].map(Some),
+            by_row.each_ref().map(|scales| Some(&scales[..])),
+        ] {
+            check_scaled_against_dense(
+                [GgufType::Nvfp4, GgufType::Nvfp4],
+                [HIDDEN, INTER_32],
+                2,
+                &routes,
+                true,
+                scales,
+            )?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -997,6 +1038,7 @@ mod tests {
                     bytes: &gate,
                     rows: inter,
                     cols: hidden,
+                    scales: None,
                 },
                 act: MoeGlu::Act(GluActivationType::Silu),
             },
@@ -1005,13 +1047,16 @@ mod tests {
                 bytes: &up,
                 rows: inter,
                 cols: hidden,
+                scales: None,
             },
             down: CpuExpertProjection {
                 ty: GgufType::Iq4Xs,
                 bytes: &down,
                 rows: hidden,
                 cols: inter,
+                scales: None,
             },
+            down_rotation: None,
         };
         let start = std::time::Instant::now();
         let (iters, routes) = run(&experts, hidden);
@@ -1147,6 +1192,7 @@ mod tests {
             bytes,
             rows,
             cols,
+            scales: None,
         };
         let experts = CpuExperts {
             gate: CpuExpertGate::Glu {
@@ -1155,6 +1201,7 @@ mod tests {
             },
             up: projection(gate_up, &up, inter, hidden),
             down: projection(down, &down_bytes, hidden, inter),
+            down_rotation: None,
         };
         let per_expert = (gate.len() + up.len() + down_bytes.len()) / n_experts;
         let xs = vec![0.01f32; hidden];
@@ -1233,6 +1280,7 @@ mod tests {
                 bytes,
                 rows,
                 cols,
+                scales: None,
             }
         }
         let experts = CpuExperts {
@@ -1242,6 +1290,7 @@ mod tests {
             },
             up: projection(GgufType::Iq3S, &up, inter, hidden),
             down: projection(GgufType::Q8_0, &down, hidden, inter),
+            down_rotation: None,
         };
         let raw_gate = super::super::raw::GgufRawMatMul::new(
             super::super::raw::RawGgufTensor::new(

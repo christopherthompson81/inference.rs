@@ -5,6 +5,7 @@ use inference_tensor::{
     CudaStorage, DType, Device, Result, Shape, Storage, Tensor, quantized::QTensor,
 };
 
+use super::hadamard::HadamardRotation;
 use super::kernel::{GgufType, KernelWeight};
 use super::thread_workspace::ThreadWorkspaces;
 
@@ -87,7 +88,7 @@ pub fn supports(dtype: impl Into<GgufType>) -> bool {
             | GgufType::Iq5Ks
             | GgufType::Iq3Ks
             | GgufType::Iq2Kl
-    )
+    ) || dtype.is_agention()
 }
 
 /// Maximum flattened batch handled by the CUDA launcher table.
@@ -271,6 +272,7 @@ fn plain_launcher_bf16(dtype: GgufType) -> Option<PlainLauncher> {
         GgufType::Iq5Ks => ffi::launch_mmvq_gguf_iq5_ks_bf16_plain,
         GgufType::Iq3Ks => ffi::launch_mmvq_gguf_iq3_ks_bf16_plain,
         GgufType::Iq2Kl => ffi::launch_mmvq_gguf_iq2_kl_bf16_plain,
+        ty if ty.is_agention() => ffi::launch_mmvq_gguf_agention_bf16_plain,
         _ => return None,
     };
     Some(f)
@@ -321,6 +323,7 @@ fn plain_launcher_f16(dtype: GgufType) -> Option<PlainLauncher> {
         GgufType::Iq5Ks => ffi::launch_mmvq_gguf_iq5_ks_f16_plain,
         GgufType::Iq3Ks => ffi::launch_mmvq_gguf_iq3_ks_f16_plain,
         GgufType::Iq2Kl => ffi::launch_mmvq_gguf_iq2_kl_f16_plain,
+        ty if ty.is_agention() => ffi::launch_mmvq_gguf_agention_f16_plain,
         _ => return None,
     };
     Some(f)
@@ -371,6 +374,7 @@ fn plain_launcher_f32(dtype: GgufType) -> Option<PlainLauncher> {
         GgufType::Iq5Ks => ffi::launch_mmvq_gguf_iq5_ks_f32_plain,
         GgufType::Iq3Ks => ffi::launch_mmvq_gguf_iq3_ks_f32_plain,
         GgufType::Iq2Kl => ffi::launch_mmvq_gguf_iq2_kl_f32_plain,
+        ty if ty.is_agention() => ffi::launch_mmvq_gguf_agention_f32_plain,
         _ => return None,
     };
     Some(f)
@@ -588,6 +592,12 @@ pub fn plain<W: KernelWeight + ?Sized>(w: &W, xs: &Tensor) -> Result<Tensor> {
     let num_blocks_per_row = k_padded / Q8_1_BLOCK_SIZE;
     let dst_row_bytes = num_blocks_per_row * Q8_1_TYPE_SIZE;
     let residual = takes_residual(xs.dtype(), dtype);
+    // one kernel reads every Agention type, told which by its block's bytes
+    let variant = if dtype.is_agention() {
+        dtype.type_size() as i32
+    } else {
+        residual as i32
+    };
     let scratch_bytes = if residual { 2 } else { 1 } * b_size * dst_row_bytes;
 
     let mut workspace = WORKSPACE.ensure(&dev, scratch_bytes, &stream)?;
@@ -626,7 +636,7 @@ pub fn plain<W: KernelWeight + ?Sized>(w: &W, xs: &Tensor) -> Result<Tensor> {
                         stride_col_y,
                         stride_col_dst,
                         b_size as i32,
-                        residual as i32,
+                        variant,
                         stream_ptr,
                     );
                 }
@@ -665,7 +675,7 @@ pub fn plain<W: KernelWeight + ?Sized>(w: &W, xs: &Tensor) -> Result<Tensor> {
                         stride_col_y,
                         stride_col_dst,
                         b_size as i32,
-                        residual as i32,
+                        variant,
                         stream_ptr,
                     );
                 }
@@ -708,7 +718,7 @@ pub fn plain<W: KernelWeight + ?Sized>(w: &W, xs: &Tensor) -> Result<Tensor> {
                         stride_col_y,
                         stride_col_dst,
                         b_size as i32,
-                        residual as i32,
+                        variant,
                         stream_ptr,
                     );
                 }
@@ -1220,6 +1230,7 @@ type MoeLauncher = unsafe extern "C" fn(
     ids: *const std::ffi::c_void,
     scales: *const f32,
     scales_up: *const f32,
+    row_scales: i32,
     dst: *mut f32,
     ncols_x: i32,
     nrows_x: i32,
@@ -1278,6 +1289,7 @@ fn moe_launcher(dtype: GgufType) -> Option<MoeLauncher> {
         GgufType::Iq5Ks => ffi::launch_mmvq_gguf_iq5_ks_moe,
         GgufType::Iq3Ks => ffi::launch_mmvq_gguf_iq3_ks_moe,
         GgufType::Iq2Kl => ffi::launch_mmvq_gguf_iq2_kl_moe,
+        ty if ty.is_agention() => ffi::launch_mmvq_gguf_agention_moe,
         _ => return None,
     };
     Some(f)
@@ -1327,6 +1339,7 @@ type TcMoeLauncher = unsafe extern "C" fn(
     n_pairs: i32,
     scales: *const f32,
     scales_up: *const f32,
+    row_scales: i32,
     dst: *mut f32,
     ncols_x: i32,
     nrows_x: i32,
@@ -1413,13 +1426,27 @@ fn quantize_rows_q8_1(
     Ok(())
 }
 
-/// Stacked experts' scale each (F32 `[experts]` on the experts' device), applied by the matvec to the expert's outputs:
-/// the gate's and up's before the activation.
+/// Stacked experts' scale each (F32 `[experts]` on the experts' device) or each of their rows' (`[experts, rows]`),
+/// applied by the matvec to the expert's outputs: the gate's and up's, alike in shape, before the activation.
 #[derive(Clone, Copy, Default)]
 pub struct ExpertScales<'a> {
     pub gate: Option<&'a Tensor>,
     pub up: Option<&'a Tensor>,
     pub down: Option<&'a Tensor>,
+    /// What the hidden rows of a folded down take before it.
+    pub down_rotation: Option<&'a HadamardRotation>,
+}
+
+/// Whether `scales` hold one a row of each expert (`[experts, rows]`) rather than one an expert, as the kernels' flag.
+pub(super) fn scales_rows(scales: &Tensor, experts: usize, rows: usize) -> Result<i32> {
+    match *scales.dims() {
+        [e] if e == experts => Ok(0),
+        [e, r] if e == experts && r == rows => Ok(1),
+        _ => inference_tensor::bail!(
+            "scales of shape {:?} for {experts} experts of {rows} rows",
+            scales.shape()
+        ),
+    }
 }
 
 /// Matvec MoE over stacked `[E, out, in]` experts, `topk` ids per row of `xs`: `[tokens * topk, hidden]` F32 outputs.
@@ -1554,6 +1581,8 @@ struct MoeLaunch {
     vy: *const std::ffi::c_void,
     scales: *const f32,
     scales_up: *const f32,
+    // whether the scales are one a row rather than one an expert
+    row_scales: i32,
     dst: *mut f32,
     ncols_x: i32,
     nrows_x: i32,
@@ -1579,6 +1608,7 @@ impl MoeLaunch {
                     plan.pairs,
                     self.scales,
                     self.scales_up,
+                    self.row_scales,
                     self.dst,
                     self.ncols_x,
                     self.nrows_x,
@@ -1602,6 +1632,7 @@ impl MoeLaunch {
                 plan.ids,
                 self.scales,
                 self.scales_up,
+                self.row_scales,
                 self.dst,
                 self.ncols_x,
                 self.nrows_x,
@@ -1701,19 +1732,26 @@ fn moe_decode_with(
     );
     let ids_ptr = ids_ptr as *const std::ffi::c_void;
     let experts = lead.kernel_shape().dims3()?.0;
+    let by_row = |scale: Option<&Tensor>, rows| {
+        scale
+            .map(|t| scales_rows(t, experts, rows))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    };
+    let (gate_up_rows, down_rows) = (
+        by_row(scales.gate.or(scales.up), intermediate)?,
+        by_row(scales.down, hidden)?,
+    );
+    if scales.up.is_some() && by_row(scales.up, intermediate)? != gate_up_rows {
+        inference_tensor::bail!(
+            "fast_mmvq: a gate with scales a row beside an up with one an expert"
+        );
+    }
     let scale_tensors = [scales.gate, scales.up, scales.down]
         .into_iter()
         .map(|scale| {
             scale
-                .map(|t| {
-                    if t.elem_count() != experts || !t.device().same_device(&lead.kernel_device()) {
-                        inference_tensor::bail!(
-                            "fast_mmvq: {experts} expert scales expected, got {:?}",
-                            t.shape()
-                        );
-                    }
-                    t.to_dtype(DType::F32)?.contiguous()
-                })
+                .map(|t| t.to_dtype(DType::F32)?.contiguous())
                 .transpose()
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1803,6 +1841,7 @@ fn moe_decode_with(
             vy: x_q8,
             scales: gate_scales,
             scales_up: up_scales,
+            row_scales: gate_up_rows,
             dst: mid_ptr as *mut f32,
             ncols_x: hidden as i32,
             nrows_x: intermediate as i32,
@@ -1835,6 +1874,7 @@ fn moe_decode_with(
                     vy: x_q8,
                     scales: up_scales,
                     scales_up: std::ptr::null(),
+                    row_scales: gate_up_rows,
                     dst: rows_ptr as *mut f32,
                     ncols_x: hidden as i32,
                     nrows_x: intermediate as i32,
@@ -1852,6 +1892,10 @@ fn moe_decode_with(
             ));
             act(&rows, &up_rows)?.to_dtype(DType::F32)?.contiguous()?
         }
+    };
+    let activated = match scales.down_rotation {
+        Some(rotation) => rotation.rotate(&activated)?,
+        None => activated,
     };
     {
         let (storage, layout) = activated.storage_and_layout();
@@ -1881,6 +1925,7 @@ fn moe_decode_with(
             vy: mid_q8,
             scales: down_scales,
             scales_up: std::ptr::null(),
+            row_scales: down_rows,
             dst: out_ptr as *mut f32,
             ncols_x: intermediate as i32,
             nrows_x: hidden as i32,
@@ -1999,8 +2044,11 @@ fn dequantize_launcher(ty: GgufType, dtype: DType) -> Option<DequantizeLauncher>
         (GgufType::Iq3Ks, DType::F16) => ffi::launch_dequantize_iq3_ks_f16,
         (GgufType::Iq3Ks, DType::F32) => ffi::launch_dequantize_iq3_ks_f32,
         (GgufType::Iq2Kl, DType::BF16) => ffi::launch_dequantize_iq2_kl_bf16,
+        (ty, DType::BF16) if ty.is_agention() => ffi::launch_dequantize_agention_bf16,
         (GgufType::Iq2Kl, DType::F16) => ffi::launch_dequantize_iq2_kl_f16,
+        (ty, DType::F16) if ty.is_agention() => ffi::launch_dequantize_agention_f16,
         (GgufType::Iq2Kl, DType::F32) => ffi::launch_dequantize_iq2_kl_f32,
+        (ty, DType::F32) if ty.is_agention() => ffi::launch_dequantize_agention_f32,
         _ => return None,
     })
 }
@@ -2022,7 +2070,10 @@ pub fn dequantize<W: KernelWeight + ?Sized>(w: &W, dtype: DType) -> Result<Tenso
     let elems = shape.elem_count();
     let (mut nrows, mut ncols) = shape.dims2()?;
     // ggml's IQ4_NL dequantizer fills whole 256-element super-blocks; the weight's zeroed padding covers the reads
-    let filled = if ty.block_size() < QK_K {
+    let filled = if ty.is_agention() {
+        (nrows, ncols) = (elems / ty.block_size(), ty.type_size());
+        elems
+    } else if ty.block_size() < QK_K {
         (nrows, ncols) = (1, elems.next_multiple_of(QK_K));
         ncols
     } else {

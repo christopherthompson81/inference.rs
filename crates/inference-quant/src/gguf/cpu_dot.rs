@@ -192,10 +192,10 @@ pub(crate) fn supports(ty: GgufType) -> bool {
         || dequantized_supports(ty)
 }
 
-/// ik_llama.cpp's types no hand-written kernel serves (IQ4_K, IQ5_K, IQ6_K, IQ5_KS, IQ4_KT), dotted through their row
-/// dequantizers: slower than a kernel, but on the expert pool's threads rather than the generic one-core path.
+/// Agention's types and ik_llama.cpp's with no hand-written kernel (IQ4_K, IQ5_K, IQ6_K, IQ5_KS, IQ4_KT), dotted through
+/// their row dequantizers: slower than a kernel, but on the expert pool's threads rather than the generic one-core path.
 pub(super) fn dequantized_supports(ty: GgufType) -> bool {
-    (ty.is_iqk() || ty.is_trellis())
+    (ty.is_iqk() || ty.is_trellis() || ty.is_agention())
         && !grid::supports(ty)
         && !matches!(ty, GgufType::Iq4Ks | GgufType::Iq4Kss)
 }
@@ -208,11 +208,7 @@ thread_local! {
 fn dot_dequantized_row(ty: GgufType, row: &[u8], ys: &[BlockQ8K]) -> f32 {
     DEQUANTIZED_ROW.with_borrow_mut(|w| {
         w.resize(ys.len() * QK_K, 0.0);
-        if ty.is_trellis() {
-            super::kt_dequant::dequantize_row(ty, row, w);
-        } else {
-            super::iqk_dequant::dequantize_row(ty, row, w);
-        }
+        super::raw::dequantize_row(ty, row, w);
         w.as_chunks::<QK_K>()
             .0
             .iter()

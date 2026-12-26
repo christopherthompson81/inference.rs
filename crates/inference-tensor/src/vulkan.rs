@@ -355,6 +355,10 @@ pub enum BlockKind {
     Ptq1_0,
 }
 
+/// What the inputs of a stack with a scale per row take before its matvec, their product's scales the reciprocal: such
+/// blocks run to 2688 before the scale, and the matrix cores' prompt tiles sum in f16.
+pub const ROW_SCALED_INPUT: f64 = 1.0 / 256.0;
+
 /// A weight of ggml blocks in a Vulkan device's memory: `(experts, rows, cols)`, one expert for a dense matrix.
 #[derive(Clone)]
 pub struct BlockWeight {

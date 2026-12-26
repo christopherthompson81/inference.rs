@@ -146,7 +146,7 @@ static __global__ void __launch_bounds__(KSPLIT *WARP_SIZE)
     mmvq_tc_moe_kernel(const char *__restrict__ vx_gate, const char *__restrict__ vx_up,
                        const int64_t expert_stride, const block_q8_1 *__restrict__ y,
                        const uint32_t *__restrict__ ids, const int *__restrict__ groups, const int n_pairs,
-                       const int cols, const float *__restrict__ scales, const float *__restrict__ scales_up,
+                       const int cols, const float *__restrict__ scales, const float *__restrict__ scales_up, const int row_scales,
                        float *__restrict__ dst, const int ncols_x, const int nrows_x, const int stride_col_y,
                        const int y_div, const int activation, const float gate_cap, const float up_cap) {
 #if __CUDA_ARCH__ >= 800
@@ -301,8 +301,6 @@ static __global__ void __launch_bounds__(KSPLIT *WARP_SIZE)
 #pragma unroll
           for (int w2 = 0; w2 < KSPLIT; ++w2) sum[s][k] += red[w2][s][k][lane];
         }
-      const float gate_scale = scales ? scales[expert] : 1.0f;
-      const float up_scale = scales_up ? scales_up[expert] : 1.0f;
       const int p0 = pair_at(at + c0);
       const int p1 = pair_at(at + c1);
 #pragma unroll
@@ -310,9 +308,10 @@ static __global__ void __launch_bounds__(KSPLIT *WARP_SIZE)
         const int col = 2 * t + (k & 1);
         const int row = (k < 2) ? ra : rb;
         if (col < count && row < nrows_x) {
-          float out = sum[0][k] * gate_scale;
+          float out = sum[0][k] * expert_scale(scales, expert, row, nrows_x, row_scales);
           if constexpr (glu) {
-            out = apply_glu(out, sum[nsums - 1][k] * up_scale, activation, gate_cap, up_cap);
+            const float up = sum[nsums - 1][k] * expert_scale(scales_up, expert, row, nrows_x, row_scales);
+            out = apply_glu(out, up, activation, gate_cap, up_cap);
           }
           dst[(int64_t)((k & 1) ? p1 : p0) * nrows_x + row] = out;
         }
@@ -329,7 +328,7 @@ static __global__ void __launch_bounds__(KSPLIT *WARP_SIZE)
 template <typename Tile>
 static void launch_mmvq_tc_moe(const void *vx_gate, const void *vx_up, int64_t expert_stride, const void *vy,
                                const void *ids, const int *groups, int n_pairs, const float *scales,
-                               const float *scales_up, float *dst, int ncols_x, int nrows_x, int stride_col_y,
+                               const float *scales_up, int row_scales, float *dst, int ncols_x, int nrows_x, int stride_col_y,
                                int y_div, int activation, float gate_cap, float up_cap, void *stream) {
   const dim3 grid((nrows_x + MMVQ_TC_MOE_ROWS - 1) / MMVQ_TC_MOE_ROWS, n_pairs, 1);
   cudaStream_t s = static_cast<cudaStream_t>(stream);
@@ -344,22 +343,22 @@ static void launch_mmvq_tc_moe(const void *vx_gate, const void *vx_up, int64_t e
     const dim3 block(WARP_SIZE, MMVQ_TC_MOE_KSPLIT_GLU, 1);
     mmvq_tc_moe_kernel<Tile, true, MMVQ_TC_MOE_KSPLIT_GLU><<<grid, block, smem, s>>>(
         (const char *)vx_gate, (const char *)vx_up, expert_stride, (const block_q8_1 *)vy, id, groups, n_pairs,
-        cols, scales, scales_up, dst, ncols_x, nrows_x, stride_col_y, y_div, activation, gate_cap, up_cap);
+        cols, scales, scales_up, row_scales, dst, ncols_x, nrows_x, stride_col_y, y_div, activation, gate_cap, up_cap);
   } else {
     const dim3 block(WARP_SIZE, MMVQ_TC_MOE_KSPLIT, 1);
     mmvq_tc_moe_kernel<Tile, false, MMVQ_TC_MOE_KSPLIT><<<grid, block, smem, s>>>(
         (const char *)vx_gate, nullptr, expert_stride, (const block_q8_1 *)vy, id, groups, n_pairs, cols, scales,
-        scales_up, dst, ncols_x, nrows_x, stride_col_y, y_div, activation, gate_cap, up_cap);
+        scales_up, row_scales, dst, ncols_x, nrows_x, stride_col_y, y_div, activation, gate_cap, up_cap);
   }
 }
 
 #define MMVQ_TC_MOE_LAUNCHER(tag, Tile)                                                                          \
   extern "C" void launch_mmvq_tc_##tag##_moe(const void *vx_gate, const void *vx_up, int64_t expert_stride,       \
                                              const void *vy, const void *ids, const int *groups, int n_pairs,    \
-                                             const float *scales, const float *scales_up, float *dst,            \
+                                             const float *scales, const float *scales_up, int row_scales, float *dst,            \
                                              int ncols_x, int nrows_x, int stride_col_y, int y_div,               \
                                              int activation, float gate_cap, float up_cap, void *stream) {       \
-    launch_mmvq_tc_moe<Tile>(vx_gate, vx_up, expert_stride, vy, ids, groups, n_pairs, scales, scales_up, dst,    \
+    launch_mmvq_tc_moe<Tile>(vx_gate, vx_up, expert_stride, vy, ids, groups, n_pairs, scales, scales_up, row_scales, dst,    \
                              ncols_x, nrows_x, stride_col_y, y_div, activation, gate_cap, up_cap, stream);       \
   }
 

@@ -244,6 +244,9 @@ inference_tensor::kernel_library! {
             num_tokens: i32,
             hidden: i32,
             topk: i32,
+            experts: *const u32,
+            scales: *const f32,
+            row_scales: i32,
             stream: *mut c_void,
         ) -> i32;
 
@@ -254,6 +257,9 @@ inference_tensor::kernel_library! {
             num_tokens: i32,
             hidden: i32,
             topk: i32,
+            experts: *const u32,
+            scales: *const f32,
+            row_scales: i32,
             stream: *mut c_void,
         ) -> i32;
 
@@ -832,6 +838,7 @@ inference_tensor::kernel_library! {
             row_experts: *const u32,
             gate_scales: *const f32,
             up_scales: *const f32,
+            row_scales: i32,
         );
         pub fn launch_mmq_quantize_glu_q8_1_DS4_f32(
             gate: *const f32,
@@ -849,6 +856,7 @@ inference_tensor::kernel_library! {
             row_experts: *const u32,
             gate_scales: *const f32,
             up_scales: *const f32,
+            row_scales: i32,
         );
         pub fn launch_mmq_quantize_glu_q8_1_D2S6_f32(
             gate: *const f32,
@@ -866,6 +874,7 @@ inference_tensor::kernel_library! {
             row_experts: *const u32,
             gate_scales: *const f32,
             up_scales: *const f32,
+            row_scales: i32,
         );
         pub fn launch_mmq_quantize_glu_q8_1_D4(
             gate: *const c_void,
@@ -1019,6 +1028,7 @@ macro_rules! gguf_type_library {
                             ids: *const c_void,
                             scales: *const f32,
                             scales_up: *const f32,
+                            row_scales: i32,
                             dst: *mut f32,
                             ncols_x: i32,
                             nrows_x: i32,
@@ -1207,6 +1217,7 @@ macro_rules! gguf_standard_type {
                 n_pairs: i32,
                 scales: *const f32,
                 scales_up: *const f32,
+                row_scales: i32,
                 dst: *mut f32,
                 ncols_x: i32,
                 nrows_x: i32,
@@ -1296,6 +1307,7 @@ macro_rules! gguf_standard_type {
                 n_pairs: i32,
                 scales: *const f32,
                 scales_up: *const f32,
+                row_scales: i32,
                 dst: *mut f32,
                 ncols_x: i32,
                 nrows_x: i32,
@@ -1645,6 +1657,7 @@ gguf_iq_types!(
     (iq5_ks, "IQ5_KS"),
     (iq3_ks, "IQ3_KS"),
     (iq2_kl, "IQ2_KL"),
+    (agention, "AGENTION"),
 );
 
 // Q8_1 and Q8_K weights take Q8_0's dot products (Q8_1's sum and Q8_K's block sums unused)
@@ -1685,6 +1698,7 @@ gguf_mmq_type_library! {
         n_pairs: i32,
         scales: *const f32,
         scales_up: *const f32,
+        row_scales: i32,
         dst: *mut f32,
         ncols_x: i32,
         nrows_x: i32,
@@ -1894,6 +1908,36 @@ pub(crate) const TYPE_LIBRARIES: &[(&str, super::kernel::GgufType, fn() -> Resul
         "iq2_kl",
         super::kernel::GgufType::Iq2Kl,
         iq2_kl::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tq2T,
+        agention::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tqk6,
+        agention::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tqk7,
+        agention::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tqp5,
+        agention::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tqp6,
+        agention::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tqp7,
+        agention::ensure_loaded,
     ),
 ];
 

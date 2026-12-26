@@ -3,6 +3,7 @@
 
 #include "cuda_bf16.h"
 #include "cuda_fp16.h"
+#include "../glu_activation.cuh"
 #include <stdint.h>
 
 static __global__ void moe_dispatch_count_kernel(
@@ -49,7 +50,8 @@ template <typename InputT, typename OutputT>
 static __global__ void moe_weighted_reduce_flat_kernel(
     const InputT *__restrict__ inputs, const float *__restrict__ topk_weights,
     OutputT *__restrict__ outputs, const int num_tokens, const int hidden,
-    const int topk) {
+    const int topk, const uint32_t *__restrict__ experts,
+    const float *__restrict__ scales, const int row_scales) {
   const int token = blockIdx.x;
   const int h = blockIdx.y * blockDim.x + threadIdx.x;
   if (token >= num_tokens)
@@ -69,7 +71,12 @@ static __global__ void moe_weighted_reduce_flat_kernel(
   for (int slot = 0; slot < topk; ++slot) {
     // a zero-weight route may be one the grouped kernels parked and never wrote
     if (weights[slot] != 0.0f) {
-      acc += (float)inputs[input_base + (size_t)slot * hidden] * weights[slot];
+      float value = (float)inputs[input_base + (size_t)slot * hidden];
+      if (scales) {
+        value *= expert_scale(scales, experts[token * topk + slot], h, hidden,
+                              row_scales);
+      }
+      acc += value * weights[slot];
     }
   }
   outputs[(size_t)token * hidden + h] = (OutputT)acc;
@@ -104,29 +111,29 @@ extern "C" void launch_moe_dispatch(
   }
 }
 
-extern "C" int launch_moe_weighted_reduce_flat(const float *inputs,
-                                               const float *topk_weights,
-                                               float *outputs, int num_tokens,
-                                               int hidden, int topk,
-                                               void *stream) {
+extern "C" int launch_moe_weighted_reduce_flat(
+    const float *inputs, const float *topk_weights, float *outputs,
+    int num_tokens, int hidden, int topk, const uint32_t *experts,
+    const float *scales, int row_scales, void *stream) {
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   const int threads = 256;
   dim3 grid(num_tokens, 1 + (hidden - 1) / threads);
   moe_weighted_reduce_flat_kernel<<<grid, threads, topk * sizeof(float), s>>>(
-      inputs, topk_weights, outputs, num_tokens, hidden, topk);
+      inputs, topk_weights, outputs, num_tokens, hidden, topk, experts,
+      scales, row_scales);
   return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int launch_moe_weighted_reduce_flat_bf16(const float *inputs,
-                                                    const float *topk_weights,
-                                                    __nv_bfloat16 *outputs,
-                                                    int num_tokens, int hidden,
-                                                    int topk, void *stream) {
+extern "C" int launch_moe_weighted_reduce_flat_bf16(
+    const float *inputs, const float *topk_weights, __nv_bfloat16 *outputs,
+    int num_tokens, int hidden, int topk, const uint32_t *experts,
+    const float *scales, int row_scales, void *stream) {
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   const int threads = 256;
   dim3 grid(num_tokens, 1 + (hidden - 1) / threads);
   moe_weighted_reduce_flat_kernel<<<grid, threads, topk * sizeof(float), s>>>(
-      inputs, topk_weights, outputs, num_tokens, hidden, topk);
+      inputs, topk_weights, outputs, num_tokens, hidden, topk, experts,
+      scales, row_scales);
   return static_cast<int>(cudaGetLastError());
 }
 
@@ -137,7 +144,8 @@ extern "C" int launch_moe_weighted_reduce_flat_f16_input(
   const int threads = 256;
   dim3 grid(num_tokens, 1 + (hidden - 1) / threads);
   moe_weighted_reduce_flat_kernel<<<grid, threads, topk * sizeof(float), s>>>(
-      inputs, topk_weights, outputs, num_tokens, hidden, topk);
+      inputs, topk_weights, outputs, num_tokens, hidden, topk, nullptr,
+      nullptr, 0);
   return static_cast<int>(cudaGetLastError());
 }
 
@@ -149,6 +157,7 @@ extern "C" int launch_moe_weighted_reduce_flat_bf16_input(
   const int threads = 256;
   dim3 grid(num_tokens, 1 + (hidden - 1) / threads);
   moe_weighted_reduce_flat_kernel<<<grid, threads, topk * sizeof(float), s>>>(
-      inputs, topk_weights, outputs, num_tokens, hidden, topk);
+      inputs, topk_weights, outputs, num_tokens, hidden, topk, nullptr,
+      nullptr, 0);
   return static_cast<int>(cudaGetLastError());
 }

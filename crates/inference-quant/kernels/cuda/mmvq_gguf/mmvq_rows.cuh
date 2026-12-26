@@ -41,12 +41,15 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 
 template <typename dst_t> static __device__ __forceinline__ dst_t from_float(float x) { return dst_t(x); }
 
-// iqk_mul_mat_vec_q_kernel: rows are `T::row_size` bytes apart; T supplies the vec_dot (and tail) over one row
+// the values of a block of `kt`, which eight threads share
+template <typename kt> inline constexpr int mmvq_rows_qk = QK_K;
+
+// iqk_mul_mat_vec_q_kernel: rows are `row_size` bytes apart; `kt` supplies the vec_dot (and tail) over one row
 template <typename kt, int ncols_y, typename dst_t>
-static __global__ void mmvq_rows_kernel(const void *__restrict__ vx, const void *__restrict__ vy, dst_t *__restrict__ dst,
+static __global__ void mmvq_rows_kernel(const kt k, const void *__restrict__ vx, const void *__restrict__ vy, dst_t *__restrict__ dst,
                                       const int ncols_x, const int nrows_x, const int stride_col_y,
                                       const int stride_col_dst) {
-  constexpr int qk = QK_K;
+  constexpr int qk = mmvq_rows_qk<kt>;
   constexpr int qi = QI4_XS;
   constexpr int vdr = MMVQ_ROWS_VDR;
   constexpr int nwarps = ncols_y <= 4 ? 4 : 2;
@@ -56,7 +59,7 @@ static __global__ void mmvq_rows_kernel(const void *__restrict__ vx, const void 
   const int row0 = rows_per_cuda_block * blockIdx.x;
   const int blocks_per_row_x = ncols_x / qk;
   constexpr int blocks_per_iter = vdr * nwarps * WARP_SIZE / qi;
-  const int64_t row_size = kt::row_size(ncols_x);
+  const int64_t row_size = k.row_size(ncols_x);
 
   float tmp[ncols_y][rows_per_cuda_block] = {{0.0f}};
   const block_q8_1 *y = (const block_q8_1 *)vy;
@@ -70,7 +73,7 @@ static __global__ void mmvq_rows_kernel(const void *__restrict__ vx, const void 
 #pragma unroll
       for (int i = 0; i < rows_per_cuda_block; ++i) {
         if (row0 + i < nrows_x) {
-          kt::vec_dot((const char *)vx + (row0 + i) * row_size, &y[j * stride_col_y + kby], kbx, kqs, &tmp[j][i]);
+          k.vec_dot((const char *)vx + (row0 + i) * row_size, &y[j * stride_col_y + kby], kbx, kqs, &tmp[j][i]);
         }
       }
     }
@@ -85,7 +88,7 @@ static __global__ void mmvq_rows_kernel(const void *__restrict__ vx, const void 
 #pragma unroll
         for (int i = 0; i < rows_per_cuda_block; ++i) {
           if (row0 + i < nrows_x) {
-            kt::vec_dot_tail((const char *)vx + (row0 + i) * row_size, &y[j * stride_col_y + kby], kbx, kqs, nt,
+            k.vec_dot_tail((const char *)vx + (row0 + i) * row_size, &y[j * stride_col_y + kby], kbx, kqs, nt,
                              &tmp[j][i]);
           }
         }
@@ -124,30 +127,30 @@ static __global__ void mmvq_rows_kernel(const void *__restrict__ vx, const void 
 }
 
 template <typename kt, int ncols_y, typename dst_t>
-static void launch_mmvq_rows_cols(const void *vx, const void *vy, dst_t *dst, int ncols_x, int nrows_x,
+static void launch_mmvq_rows_cols(const kt k, const void *vx, const void *vy, dst_t *dst, int ncols_x, int nrows_x,
                                 int stride_col_y, int stride_col_dst, cudaStream_t stream) {
   constexpr int nwarps = ncols_y <= 4 ? 4 : 2;
   constexpr int rows_per_cuda_block = ncols_y == 1 ? 1 : 2;
   const dim3 grid((nrows_x + rows_per_cuda_block - 1) / rows_per_cuda_block, 1, 1);
   const dim3 block(WARP_SIZE, nwarps, 1);
   mmvq_rows_kernel<kt, ncols_y, dst_t>
-      <<<grid, block, 0, stream>>>(vx, vy, dst, ncols_x, nrows_x, stride_col_y, stride_col_dst);
+      <<<grid, block, 0, stream>>>(k, vx, vy, dst, ncols_x, nrows_x, stride_col_y, stride_col_dst);
 }
 
 template <typename kt, typename dst_t>
 static void launch_mmvq_rows(const void *vx, const void *vy, void *dst, int ncols_x, int nrows_x, int stride_col_y,
-                           int stride_col_dst, int b_size, void *stream) {
+                           int stride_col_dst, int b_size, void *stream, const kt k = {}) {
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   dst_t *out = (dst_t *)dst;
   switch (b_size) {
-  case 1: launch_mmvq_rows_cols<kt, 1>(vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
-  case 2: launch_mmvq_rows_cols<kt, 2>(vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
-  case 3: launch_mmvq_rows_cols<kt, 3>(vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
-  case 4: launch_mmvq_rows_cols<kt, 4>(vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
-  case 5: launch_mmvq_rows_cols<kt, 5>(vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
-  case 6: launch_mmvq_rows_cols<kt, 6>(vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
-  case 7: launch_mmvq_rows_cols<kt, 7>(vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
-  default: launch_mmvq_rows_cols<kt, 8>(vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
+  case 1: launch_mmvq_rows_cols<kt, 1>(k, vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
+  case 2: launch_mmvq_rows_cols<kt, 2>(k, vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
+  case 3: launch_mmvq_rows_cols<kt, 3>(k, vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
+  case 4: launch_mmvq_rows_cols<kt, 4>(k, vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
+  case 5: launch_mmvq_rows_cols<kt, 5>(k, vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
+  case 6: launch_mmvq_rows_cols<kt, 6>(k, vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
+  case 7: launch_mmvq_rows_cols<kt, 7>(k, vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
+  default: launch_mmvq_rows_cols<kt, 8>(k, vx, vy, out, ncols_x, nrows_x, stride_col_y, stride_col_dst, s); break;
   }
 }
 
@@ -164,12 +167,13 @@ static void launch_mmvq_rows(const void *vx, const void *vy, void *dst, int ncol
 // Expert-indexed form for MoE decode, as mmvq_moe_impl in mmvq_gguf.cuh, `pairs_fast` included
 template <typename kt, bool glu, bool pairs_fast>
 static __global__ void __launch_bounds__(MMVQ_ROWS_NWARPS_MOE *WARP_SIZE, 1)
-    mmvq_rows_moe_kernel(const void *__restrict__ vx_gate, const void *__restrict__ vx_up, const int64_t expert_stride,
+    mmvq_rows_moe_kernel(const kt k, const void *__restrict__ vx_gate, const void *__restrict__ vx_up,
+                         const int64_t expert_stride,
                          const void *__restrict__ vy, const uint32_t *__restrict__ ids, const float *__restrict__ scales,
-                         const float *__restrict__ scales_up, float *__restrict__ dst,
+                         const float *__restrict__ scales_up, const int row_scales, float *__restrict__ dst,
                          const int ncols_x, const int nrows_x, const int stride_col_y, const int y_div,
                          const int activation, const float gate_cap, const float up_cap) {
-  constexpr int qk = QK_K;
+  constexpr int qk = mmvq_rows_qk<kt>;
   constexpr int qi = QI4_XS;
   constexpr int vdr = MMVQ_ROWS_VDR;
   constexpr int nwarps = MMVQ_ROWS_NWARPS_MOE;
@@ -190,7 +194,7 @@ static __global__ void __launch_bounds__(MMVQ_ROWS_NWARPS_MOE *WARP_SIZE, 1)
   const int row0 = rows_per_cuda_block * (pairs_fast ? blockIdx.y : blockIdx.x);
   const int blocks_per_row_x = ncols_x / qk;
   constexpr int blocks_per_iter = vdr * nwarps * WARP_SIZE / qi;
-  const int64_t row_size = kt::row_size(ncols_x);
+  const int64_t row_size = k.row_size(ncols_x);
 
   float tmp[nsums][rows_per_cuda_block] = {{0.0f}};
 
@@ -203,7 +207,7 @@ static __global__ void __launch_bounds__(MMVQ_ROWS_NWARPS_MOE *WARP_SIZE, 1)
       if (row0 + i < nrows_x) {
 #pragma unroll
         for (int s = 0; s < nsums; ++s) {
-          kt::vec_dot(vx[s] + (row0 + i) * row_size, &y[kby], kbx, kqs, &tmp[s][i]);
+          k.vec_dot(vx[s] + (row0 + i) * row_size, &y[kby], kbx, kqs, &tmp[s][i]);
         }
       }
     }
@@ -218,7 +222,7 @@ static __global__ void __launch_bounds__(MMVQ_ROWS_NWARPS_MOE *WARP_SIZE, 1)
         if (row0 + i < nrows_x) {
 #pragma unroll
           for (int s = 0; s < nsums; ++s) {
-            kt::vec_dot_tail(vx[s] + (row0 + i) * row_size, &y[kby], kbx, kqs, nt, &tmp[s][i]);
+            k.vec_dot_tail(vx[s] + (row0 + i) * row_size, &y[kby], kbx, kqs, nt, &tmp[s][i]);
           }
         }
       }
@@ -251,49 +255,54 @@ static __global__ void __launch_bounds__(MMVQ_ROWS_NWARPS_MOE *WARP_SIZE, 1)
     }
   }
   if (threadIdx.x < rows_per_cuda_block && row0 + threadIdx.x < nrows_x) {
-    // each expert's own scale (an NVFP4 stack's second level), before the activation
-    float out = tmp[0][threadIdx.x] * (scales ? scales[ids[pair]] : 1.0f);
+    // each expert's own scale or its rows' (an NVFP4 stack's second level), before the activation
+    float out = tmp[0][threadIdx.x] * expert_scale(scales, ids[pair], row0 + threadIdx.x, nrows_x, row_scales);
     if constexpr (glu) {
-      const float up = tmp[nsums - 1][threadIdx.x] * (scales_up ? scales_up[ids[pair]] : 1.0f);
+      const float up = tmp[nsums - 1][threadIdx.x] * expert_scale(scales_up, ids[pair], row0 + threadIdx.x, nrows_x, row_scales);
       out = apply_glu(out, up, activation, gate_cap, up_cap);
     }
     dst[row0 + threadIdx.x] = out;
   }
 }
 
+template <typename kt, bool glu, typename... Args>
+static void launch_mmvq_rows_moe_pairs(int n_pairs, int row_blocks, bool grouped, cudaStream_t stream, Args... args) {
+  const dim3 block(WARP_SIZE, MMVQ_ROWS_NWARPS_MOE, 1);
+  if (grouped) {
+    mmvq_rows_moe_kernel<kt, glu, true><<<dim3(n_pairs, row_blocks, 1), block, 0, stream>>>(args...);
+  } else {
+    mmvq_rows_moe_kernel<kt, glu, false><<<dim3(row_blocks, n_pairs, 1), block, 0, stream>>>(args...);
+  }
+}
+
 // A null vx_up runs the plain projection; otherwise gate and up fuse with the activation. `grouped` as mmvq_gguf.cuh's.
-#define MMVQ_ROWS_MOE_LAUNCHER(tag, traits)                                                                      \
-  extern "C" void launch_mmvq_gguf_##tag##_moe(const void *vx_gate, const void *vx_up, int64_t expert_stride,  \
-                                               const void *vy, const void *ids, const float *scales,       \
-                                               const float *scales_up, float *dst, int ncols_x,       \
-                                               int nrows_x, int stride_col_y, int y_div, int n_pairs,          \
-                                               int activation, float gate_cap, float up_cap, int grouped, \
-                                               void *stream) {                    \
-    const int row_blocks = (nrows_x + MMVQ_ROWS_PER_BLOCK_MOE - 1) / MMVQ_ROWS_PER_BLOCK_MOE;                  \
-    const dim3 block(WARP_SIZE, MMVQ_ROWS_NWARPS_MOE, 1);                                                      \
-    cudaStream_t s = static_cast<cudaStream_t>(stream);                                                        \
-    const uint32_t *id = (const uint32_t *)ids;                                                                \
-    if (grouped) {                                                                                             \
-      const dim3 grid(n_pairs, row_blocks, 1);                                                                 \
-      if (vx_up) {                                                                                             \
-        mmvq_rows_moe_kernel<traits, true, true><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy, id, scales, scales_up,  \
-                                                                       dst, ncols_x, nrows_x, stride_col_y,   \
-                                                                       y_div, activation, gate_cap, up_cap);                    \
-      } else {                                                                                                 \
-        mmvq_rows_moe_kernel<traits, false, true><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy, id, scales, scales_up, \
-                                                                        dst, ncols_x, nrows_x, stride_col_y,  \
-                                                                        y_div, activation, gate_cap, up_cap);                   \
-      }                                                                                                        \
-    } else {                                                                                                   \
-      const dim3 grid(row_blocks, n_pairs, 1);                                                                 \
-      if (vx_up) {                                                                                             \
-        mmvq_rows_moe_kernel<traits, true, false><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy, id, scales, scales_up, \
-                                                                        dst, ncols_x, nrows_x, stride_col_y,  \
-                                                                        y_div, activation, gate_cap, up_cap);                   \
-      } else {                                                                                                 \
-        mmvq_rows_moe_kernel<traits, false, false><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy,    \
-                                                                         id, scales, scales_up, dst, ncols_x, nrows_x, \
-                                                                         stride_col_y, y_div, activation, gate_cap, up_cap);    \
-      }                                                                                                        \
-    }                                                                                                          \
+template <typename kt>
+static void launch_mmvq_rows_moe(const kt k, const void *vx_gate, const void *vx_up, int64_t expert_stride,
+                                 const void *vy, const void *ids, const float *scales, const float *scales_up,
+                                 int row_scales, float *dst, int ncols_x, int nrows_x, int stride_col_y, int y_div,
+                                 int n_pairs, int activation, float gate_cap, float up_cap, int grouped,
+                                 void *stream) {
+  const int row_blocks = (nrows_x + MMVQ_ROWS_PER_BLOCK_MOE - 1) / MMVQ_ROWS_PER_BLOCK_MOE;
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  const uint32_t *id = (const uint32_t *)ids;
+  if (vx_up) {
+    launch_mmvq_rows_moe_pairs<kt, true>(n_pairs, row_blocks, grouped, s, k, vx_gate, vx_up, expert_stride, vy, id,
+                                         scales, scales_up, row_scales, dst, ncols_x, nrows_x, stride_col_y, y_div,
+                                         activation, gate_cap, up_cap);
+  } else {
+    launch_mmvq_rows_moe_pairs<kt, false>(n_pairs, row_blocks, grouped, s, k, vx_gate, vx_up, expert_stride, vy, id,
+                                          scales, scales_up, row_scales, dst, ncols_x, nrows_x, stride_col_y, y_div,
+                                          activation, gate_cap, up_cap);
+  }
+}
+
+#define MMVQ_ROWS_MOE_LAUNCHER(tag, traits)                                                                        \
+  extern "C" void launch_mmvq_gguf_##tag##_moe(                                                                    \
+      const void *vx_gate, const void *vx_up, int64_t expert_stride, const void *vy, const void *ids,              \
+      const float *scales, const float *scales_up, int row_scales, float *dst, int ncols_x, int nrows_x,           \
+      int stride_col_y, int y_div, int n_pairs, int activation, float gate_cap, float up_cap, int grouped,         \
+      void *stream) {                                                                                              \
+    launch_mmvq_rows_moe(traits{}, vx_gate, vx_up, expert_stride, vy, ids, scales, scales_up, row_scales, dst,     \
+                         ncols_x, nrows_x, stride_col_y, y_div, n_pairs, activation, gate_cap, up_cap, grouped,    \
+                         stream);                                                                                  \
   }
