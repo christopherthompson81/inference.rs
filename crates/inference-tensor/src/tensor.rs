@@ -9,8 +9,8 @@ use crate::{DType, Device, Error, Layout, Result, Shape, bail, storage::Storage}
 use parking_lot::RwLock;
 use std::sync::Arc;
 
-/// Unique identifier for tensors.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Unique identifier for tensors, ordered as they were made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TensorId(usize);
 
 impl TensorId {

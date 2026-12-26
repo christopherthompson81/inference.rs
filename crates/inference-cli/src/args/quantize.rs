@@ -569,18 +569,35 @@ pub struct GgufQuantizeOptions {
     #[arg(long)]
     pub cpu: bool,
 
+    /// Quantize in the order the model runs its linears, each group of them (q/k/v, output, gate/up, down) fit with
+    /// GPTAQ to the float model's outputs over this text, on the inputs the groups already quantized give it. Takes a
+    /// dense model (`-m`) and types GPTQ covers; tensors outside the layers get no error feedback. `--cpu` runs the model
+    /// on the CPU too
+    #[arg(
+        long,
+        group = "statistics",
+        requires = "model",
+        conflicts_with_all = ["checkpoint", "reuse", "only"]
+    )]
+    pub calibration_file: Option<PathBuf>,
+
+    /// With `--calibration-file`, the tokens the model reads at once (besides the BOS)
+    #[arg(long, default_value_t = DEFAULT_CALIBRATION_CHUNK, value_parser = parse_positive_usize, requires = "calibration_file")]
+    pub chunk_size: usize,
+
     /// Input Hessians: a directory from `quantize hessians`, or a safetensors file of `[cols, cols]` f32 (`X^T X / n`) by
     /// GGUF tensor name. Tensors with one, of the types GPTQ covers, are quantized with its error feedback, on a CUDA
     /// GPU where there is one (far slower on the CPU)
-    #[arg(long)]
+    #[arg(long, group = "statistics")]
     pub hessians: Option<PathBuf>,
 
     /// With `--hessians`, weigh the quantizer by their diagonals only, without the error feedback
     #[arg(long, requires = "hessians")]
     pub hessian_weights_only: bool,
 
-    /// With `--hessians`, the share of each Hessian's mean diagonal added to it before the feedback (GPTQ's damping)
-    #[arg(long, default_value_t = inference_api::gguf_requantize::DEFAULT_GPTQ_DAMP, requires = "hessians")]
+    /// With `--hessians` or `--calibration-file`, the share of each Hessian's mean diagonal added to it before the
+    /// feedback (GPTQ's damping)
+    #[arg(long, default_value_t = inference_api::gguf_requantize::DEFAULT_GPTQ_DAMP, requires = "statistics")]
     pub gptq_damp: f64,
 }
 
@@ -1412,6 +1429,32 @@ mod tests {
         assert!(options.twin_free_routes && !options.resident && !options.per_expert);
         assert!(measured(&[&twin[..], &["--resident"]].concat()).is_err());
         assert!(measured(&[&twin[..7], &["--twin-free-routes"]].concat()).is_err());
+    }
+
+    #[test]
+    fn a_calibration_text_stands_in_for_the_hessians_of_a_gguf() {
+        let model = [
+            "gguf",
+            "-m",
+            "m.gguf",
+            "-o",
+            "q.gguf",
+            "--tensor-type",
+            "a=q4_k",
+        ];
+        let given = |extra: &[&str]| measured(&[&model[..], extra].concat());
+        let in_order = ["--calibration-file", "t.txt"];
+        for extra in [&["--chunk-size", "512"][..], &["--gptq-damp", "0.01"]] {
+            assert!(given(&[&in_order[..], extra].concat()).is_ok());
+            assert!(given(extra).is_err());
+        }
+        assert!(given(&["--hessians", "h", "--gptq-damp", "0.01"]).is_ok());
+        for other in [["--hessians", "h"], ["--reuse", "r.gguf"], ["--only", "a"]] {
+            assert!(
+                given(&[&in_order[..], &other].concat()).is_err(),
+                "{other:?}"
+            );
+        }
     }
 
     #[test]

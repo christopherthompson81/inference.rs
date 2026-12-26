@@ -243,9 +243,11 @@ inference quantize gguf [OPTIONS] --output <OUTPUT_PATH>
 | `--reuse <REUSE>` |  | An earlier output from the same source, imatrix and quantizer, repeatable: tensors it holds at their planned type are copied from it rather than quantized again |
 | `--only <ONLY>` |  | Writes only the tensors whose names match this regex, as an overlay: listed after a model quantized from the same source (`--gguf model.gguf overlay.gguf`), its tensors replace the model's |
 | `--cpu` | `false` | Quantize on the CPU even where a GPU quantizer writes the type (both write the same bytes, but for the rounding of GPTQ's feedback under `--hessians`) |
+| `--calibration-file <CALIBRATION_FILE>` |  | Quantize in the order the model runs its linears, each group of them (q/k/v, output, gate/up, down) fit with GPTAQ to the float model's outputs over this text, on the inputs the groups already quantized give it. Takes a dense model (`-m`) and types GPTQ covers; tensors outside the layers get no error feedback. `--cpu` runs the model on the CPU too |
+| `--chunk-size <CHUNK_SIZE>` | `1024` | With `--calibration-file`, the tokens the model reads at once (besides the BOS) |
 | `--hessians <HESSIANS>` |  | Input Hessians: a directory from `quantize hessians`, or a safetensors file of `[cols, cols]` f32 (`X^T X / n`) by GGUF tensor name. Tensors with one, of the types GPTQ covers, are quantized with its error feedback, on a CUDA GPU where there is one (far slower on the CPU) |
 | `--hessian-weights-only` | `false` | With `--hessians`, weigh the quantizer by their diagonals only, without the error feedback |
-| `--gptq-damp <GPTQ_DAMP>` | `0.1` | With `--hessians`, the share of each Hessian's mean diagonal added to it before the feedback (GPTQ's damping) |
+| `--gptq-damp <GPTQ_DAMP>` | `0.1` | With `--hessians` or `--calibration-file`, the share of each Hessian's mean diagonal added to it before the feedback (GPTQ's damping) |
 
 ## inference quantize imatrix
 

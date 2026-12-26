@@ -188,6 +188,21 @@ Each linear's input Hessian over a calibration text, `<key>.safetensors` each in
 | `twin_free_routes` | `bool \| None` | optional |
 
 
+## `InOrderQuantizeConfig`
+
+A dense float GGUF quantized with GPTAQ in the order the model runs its linears: each group of them (q/k/v, output, gate/up, down) is fit to the full-precision model's outputs on the inputs the groups quantized before it give it.
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `calibration_file` | `str` | required |
+| `chunk_size` | `int \| None` | `1024` |
+| `gptq_damp` | `float \| None` | `0.1` |
+| `imatrix` | `str \| None` | optional |
+| `llama_cpp` | `bool \| None` | optional |
+| `output` | `str` | required |
+| `tensor_types` | `list[str]` | required |
+
+
 ## `IsqOrganization`
 
 Members and the names they are sent as; each member is a `str` enum whose `.value` is that name.
@@ -313,7 +328,7 @@ WebSocket-based MCP server for real-time bidirectional communication
 
 ## `MeasureConfig`
 
-One of: `Union[MeasureConfig0, MeasureConfig1, MeasureConfig2]`.
+One of: `Union[MeasureConfig0, MeasureConfig1, MeasureConfig2, MeasureConfig3]`.
 
 
 ## `MeasureConfig0`
@@ -339,6 +354,15 @@ The model streamed as for `score`, its logits recorded as a new base.
 | Field | Type |
 | --- | --- |
 | `write_base` | `KldBaseJob` |
+
+
+## `MeasureConfig3`
+
+A dense float GGUF quantized a group of linears at a time, each on the inputs the groups before it give it.
+
+| Field | Type |
+| --- | --- |
+| `quantize` | `InOrderQuantizeConfig` |
 
 
 ## `MmprojSelection`

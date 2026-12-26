@@ -1662,6 +1662,19 @@ class ImageToSplatJob:
 
 
 @dataclass(kw_only=True)
+class InOrderQuantizeConfig:
+    """A dense float GGUF quantized with GPTAQ in the order the model runs its linears: each group of them (q/k/v, output, gate/up, down) is fit to the full-precision model's outputs on the inputs the groups quantized before it give it."""
+
+    calibration_file: str
+    chunk_size: int | None = 1024
+    gptq_damp: float | None = 0.1
+    imatrix: str | None = None
+    llama_cpp: bool | None = None
+    output: str
+    tensor_types: list[str]
+
+
+@dataclass(kw_only=True)
 class IncompleteDetails:
     """Details about incomplete responses"""
 
@@ -2148,6 +2161,13 @@ class MeasureConfig2:
     """The model streamed as for `score`, its logits recorded as a new base."""
 
     write_base: KldBaseJob
+
+
+@dataclass(kw_only=True)
+class MeasureConfig3:
+    """A dense float GGUF quantized a group of linears at a time, each on the inputs the groups before it give it."""
+
+    quantize: InOrderQuantizeConfig
 
 
 @dataclass(kw_only=True)
@@ -4033,7 +4053,7 @@ JobEvent = Union[JobEventStatus, JobEventWaiting, JobEventStage, JobEventProgres
 JobRequest = Any
 LayoutCorrection = Union[LayoutCorrection0, LayoutCorrection1]
 McpServerSource = Union[McpServerSourceHttp, McpServerSourceProcess, McpServerSourceWebSocket]
-MeasureConfig = Union[MeasureConfig0, MeasureConfig1, MeasureConfig2]
+MeasureConfig = Union[MeasureConfig0, MeasureConfig1, MeasureConfig2, MeasureConfig3]
 MessageContent = Union[str, list[dict[str, MessageInnerContent]]]
 ModelSelected = Union[ModelSelectedRun, ModelSelectedPlain, ModelSelectedLora, ModelSelectedGGUF, ModelSelectedGGML, ModelSelectedMultimodalPlain, ModelSelectedDiffusionPlain, ModelSelectedSpeech, ModelSelectedTranscription, ModelSelectedDiarization, ModelSelectedVoiceActivity, ModelSelectedLanguageId, ModelSelectedEmbedding]
 OpenAiCodeInterpreterContainer = Union[str, OpenAiCodeInterpreterAutoContainer]

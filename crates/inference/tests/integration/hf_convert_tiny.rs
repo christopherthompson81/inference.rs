@@ -362,6 +362,10 @@ async fn converted_llama3_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> 
 
 // Exercises Qwen3 metadata and Q/K RMSNorms without rotary permutation.
 pub(crate) fn qwen3() -> anyhow::Result<tempfile::TempDir> {
+    qwen3_with(INTERMEDIATE)
+}
+
+pub(crate) fn qwen3_with(intermediate: usize) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
     let config = serde_json::json!({
@@ -369,7 +373,7 @@ pub(crate) fn qwen3() -> anyhow::Result<tempfile::TempDir> {
         "model_type": "qwen3",
         "vocab_size": VOCAB,
         "hidden_size": HIDDEN,
-        "intermediate_size": INTERMEDIATE,
+        "intermediate_size": intermediate,
         "num_hidden_layers": LAYERS,
         "num_attention_heads": HEADS,
         "num_key_value_heads": KV_HEADS,
@@ -428,15 +432,15 @@ pub(crate) fn qwen3() -> anyhow::Result<tempfile::TempDir> {
         );
         weights.insert(
             format!("{p}.mlp.gate_proj.weight"),
-            random(rng, &[INTERMEDIATE, HIDDEN])?,
+            random(rng, &[intermediate, HIDDEN])?,
         );
         weights.insert(
             format!("{p}.mlp.up_proj.weight"),
-            random(rng, &[INTERMEDIATE, HIDDEN])?,
+            random(rng, &[intermediate, HIDDEN])?,
         );
         weights.insert(
             format!("{p}.mlp.down_proj.weight"),
-            random(rng, &[HIDDEN, INTERMEDIATE])?,
+            random(rng, &[HIDDEN, intermediate])?,
         );
     }
     save_weights(dir.path(), weights)?;

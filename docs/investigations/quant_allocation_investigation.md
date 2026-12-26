@@ -697,6 +697,8 @@ the GPTQ file's drift rather than its own (the paper quantizes sequentially); a 
 differ, but the router refit, which has no such mismatch, does not help either. Next lever for routing: reducing
 the drift itself, or a learned (gradient) router-consistency objective (EAQuant, VSRAQ), a larger build.
 
+(Runs 32 to 35 take this up again: the solver here was not exact, and on a dense model the correction wins.)
+
 ## Run 26 - 2026-11-20 09:10
 
 Question: how does the allocated GPTQ recipe compare with Unsloth's published quants of about its size, on one
@@ -886,3 +888,233 @@ size to what 80 chunks resolve (~0.0002-0.0004 per move). Head-only moves have t
 routes): `output` Q8_0 is a real but small gain (-1% for 123 MB). The round took 15 min: recipe 2 min, 18 overlays
 ~9 min, two passes 2 min each (6.5 s a candidate); overlays now carry over between rounds (each depends only on its
 group's type).
+
+## GPTAQ again, on a dense model (rules written 2026-12-26 05:22, before any result on a real model)
+
+Run 25 left open whether GPTAQ's correction helps at all: its solver never corrected the first block, every layer was
+corrected for the drift of a file made without corrections, nothing measured a layer's output on held-out text, and
+the only model was a mixture of experts. The retest, on Qwen3-0.6B (28 layers, 196 linears):
+
+- One chain per arm: each group of linears (q/k/v, then o, gate/up, down) is quantized on the inputs the quantized
+  groups before it give, over 131,072 calibration tokens. `plain` is GPTQ from those inputs' Hessians; `shrunk` is
+  GPTAQ, each linear's cross moment scaled by how well a map fit on half of the calibration chunks predicts the output
+  drift on the other half (0 to 1); `full` is GPTAQ unscaled, for the record.
+- Q4_K on every linear, the embedding (also the head) BF16, damping 0.1. The bytes come from `quantize gguf`.
+- Three calibration draws that share no text (WikiText train, mixed prose, this repository's docs and Python). Three
+  evaluation texts: WikiText test, the docs' other files, Rust sources; 80 chunks of 512 each. KLD from
+  `quantize kld` against bases our own engine writes from the BF16 model, both in f32.
+- A win: `shrunk` below `plain` on each of the three texts by more than twice the standard error of the paired
+  per-chunk difference (averaged over the draws), in at least 8 of the 9 draw and text pairs, and by 3% or more on
+  average. The reverse on the same terms is a loss, anything else is no effect. Held-out output error of each layer is
+  reported beside it but does not decide.
+- Second type: Q3_K under the same rule, where the drift is larger. Q4_K decides whether to go on to the mixture of
+  experts.
+
+## Run 32 - 2026-12-26 06:07
+
+`python3 sim.py`: the simulation behind the retest, run again. Question: does an exact solve beat the residual term we
+ship, on single synthetic layers scored on inputs no statistic saw? 512 columns, 64 rows, drift 10% of the input's
+norm, `r2` of its energy a linear map of the input and the rest noise, block-scaled rounding, mean of three seeds.
+`exact target` is GPTQ on `W + W C H^-1`; `shrunk` scales the move by its fit on held-out calibration rows.
+
+```
+decay r2   drift block bits       unquantized           GPTQ     as shipped  block-correct   exact target  exact, shrunk
+0.5   0.0  0.1   256   4            9.920e-03      1.862e-02      1.867e-02      1.867e-02      1.876e-02      1.862e-02
+0.5   0.0  0.1   32    8            9.920e-03      9.944e-03      1.001e-02      1.001e-02      1.007e-02      9.945e-03
+0.5   0.02 0.1   256   4            9.912e-03      1.861e-02      1.864e-02      1.862e-02      1.854e-02      1.850e-02
+0.5   0.02 0.1   32    8            9.912e-03      9.936e-03      9.900e-03      9.899e-03      9.871e-03      9.838e-03
+0.5   0.2  0.1   256   4            9.874e-03      1.857e-02      1.810e-02      1.806e-02      1.676e-02      1.676e-02
+0.5   0.2  0.1   32    8            9.874e-03      9.901e-03      8.955e-03      8.949e-03      8.083e-03      8.085e-03
+0.5   0.8  0.1   256   4            9.788e-03      1.847e-02      1.635e-02      1.624e-02      1.076e-02      1.076e-02
+0.5   0.8  0.1   32    8            9.788e-03      9.819e-03      5.830e-03      5.795e-03      2.114e-03      2.114e-03
+1.5   0.0  0.1   256   4            9.907e-03      1.533e-02      1.544e-02      1.554e-02      1.523e-02      1.528e-02
+1.5   0.0  0.1   32    8            9.907e-03      9.911e-03      9.945e-03      9.939e-03      9.954e-03      9.912e-03
+1.5   0.02 0.1   256   4            9.914e-03      1.540e-02      1.546e-02      1.527e-02      1.533e-02      1.508e-02
+1.5   0.02 0.1   32    8            9.914e-03      9.918e-03      9.791e-03      9.779e-03      9.775e-03      9.770e-03
+1.5   0.2  0.1   256   4            9.904e-03      1.553e-02      1.461e-02      1.421e-02      1.320e-02      1.319e-02
+1.5   0.2  0.1   32    8            9.904e-03      9.908e-03      8.301e-03      8.237e-03      8.045e-03      8.046e-03
+1.5   0.8  0.1   256   4            9.848e-03      1.567e-02      1.201e-02      1.141e-02      7.866e-03      7.866e-03
+1.5   0.8  0.1   32    8            9.848e-03      9.851e-03      3.245e-03      3.000e-03      2.167e-03      2.167e-03
+```
+
+The figures quoted for the steeper spectrum at 4 bits (0.0153 / 0.0154 / 0.0152 at r2 0, 0.0157 / 0.0120 / 0.0079 at
+0.8) reproduce, and the other three settings agree on the order. The residual term gets part of the gain because it
+never moves the first block and moves each later one by the earlier blocks only; carried per block, as the paper has it
+(`block-correct`), it is little better. On pure noise the exact target costs up to 1.3% (sampling error in `C`),
+which the shrinkage removes. What it cannot say is how much of a real model's drift is linear: at r2 0.02, Run 27's
+range, the exact solve gains 0.4 to 1.5% of a layer's error.
+
+Change: `with_cross` now keeps `C H^-1` and the passes round `W + W C H^-1`; the residual term is gone from the host
+and CUDA carries. The unit test scores on inputs outside the statistics, on the host and on the GPU, with a mostly
+linear drift and with pure noise. Its first form failed on noise (GPTAQ 0.0152 against 0.0133): the test's generator, a
+power-of-two LCG, makes rows a power of two apart correlate, so the "noise" was predictable from the calibration rows
+only. With splitmix64 it is noise.
+
+## Run 33 - 2026-12-26 06:10
+
+Question: on real layers, is the drift predictable on other text, and does the correction lower a layer's held-out
+output error? The first four layers of Qwen3-0.6B's `shrunk` chain (Q4_K, draw 0), each linear also quantized as
+`plain`, as `full` and by the old residual solver from the same statistics. Error is `|W X_fp - Q X_q|^2 / |W X_fp|^2`
+over the head of the three evaluation texts (32 chunks each), averaged over them; `R2` is the share of the output's
+drift the map fit on one half of the calibration predicts on the other, `W alone` the error left with unquantized
+weights on the drifted inputs.
+
+```
+probe variants ['shrunk', 'plain', 'full', 'residual']
+linear        lambda      R2   W alone    shrunk     plain      full  residual    shrunk/plain      full/plain  residual/plain
+attn_q          0.75   0.169    0.0018    0.0024    0.0028    0.0024    0.0026           0.886           0.886           0.957
+attn_k          0.75   0.171    0.0016    0.0021    0.0025    0.0021    0.0024           0.888           0.888           0.957
+attn_v          0.75   0.167    0.0048    0.0066    0.0077    0.0066    0.0073           0.889           0.889           0.961
+attn_output     0.94   0.302    0.0079    0.0082    0.0100    0.0082    0.0090           0.788           0.788           0.902
+ffn_gate        1.00   0.264    0.0009    0.0012    0.0014    0.0012    0.0013           0.838           0.838           0.940
+ffn_up          1.00   0.270    0.0054    0.0071    0.0083    0.0071    0.0079           0.838           0.838           0.944
+ffn_down        0.90   0.215    0.0071    0.0083    0.0092    0.0083    0.0087           0.852           0.853           0.938
+all             0.87   0.222    0.0042    0.0051    0.0060    0.0051    0.0056           0.853           0.853           0.942
+layers 0-6      0.87   0.222    0.0042    0.0051    0.0060    0.0051    0.0056           0.853           0.853           0.942
+shrunk lower than plain on 25 of 28
+full lower than plain on 25 of 28
+residual lower than plain on 25 of 28
+```
+
+Unlike the mixture of experts' routers (Run 27, 1 to 4%), a fifth of a dense layer's drift is a linear map of its
+input that carries over to other text, and correcting it takes 15% off a layer's held-out error, where the residual
+solver took 6%. (The three linears without a gain are layer 0's q/k/v, which see no drift.) Even held-out calibration
+text asks for nearly the whole correction (mean factor 0.87, zeros included), so `shrunk` and `full` are the same to three
+digits here. Next: whether a lower error at each layer lowers the model's KLD.
+
+## Run 34 - 2026-12-26 09:15
+
+Question: the one the rules above decide, does the correction lower Qwen3-0.6B's KLD at Q4_K? Nine chains (06:13 to
+09:10, about 5 minutes for `plain`, 7 for `shrunk`), each chain's 196 linears joined into one overlay with
+`quantize gguf --only --reuse`, then `quantize kld -m qwen3-0.6b-bf16.gguf --kld-base ... --candidate ... --dtype f32`.
+`oneshot`, added after draw 0's scores and outside the rules, is GPTQ from the full-precision model's Hessians over
+the same tokens: it asks whether `plain` is a fair baseline.
+
+```
+model                   wiki 0.00000 docs -0.00000 rust -0.00000
+plain-q4_k-0            wiki 0.05049 docs 0.04586 rust 0.03931
+plain-q4_k-1            wiki 0.05100 docs 0.04627 rust 0.04122
+plain-q4_k-2            wiki 0.05167 docs 0.04554 rust 0.04078
+shrunk-q4_k-0           wiki 0.03813 docs 0.03034 rust 0.02931
+shrunk-q4_k-1           wiki 0.03977 docs 0.03075 rust 0.03246
+shrunk-q4_k-2           wiki 0.04021 docs 0.03017 rust 0.03170
+oneshot-q4_k-0          wiki 0.05094 docs 0.04597 rust 0.03965
+oneshot-q4_k-1          wiki 0.05232 docs 0.04534 rust 0.04206
+oneshot-q4_k-2          wiki 0.05156 docs 0.04562 rust 0.04084
+shrunk - plain wiki  -0.01168 +/- 0.00055 (-22.9%, -21.4 se)  per draw -24.2% -22.0% -22.5%
+shrunk - plain docs  -0.01547 +/- 0.00053 (-33.7%, -29.3 se)  per draw -33.8% -33.8% -33.5%
+shrunk - plain rust  -0.00928 +/- 0.00060 (-23.0%, -15.4 se)  per draw -24.7% -21.7% -22.5%
+shrunk: 9/9 lower, mean -26.5%
+```
+
+A win on every term: below `plain` on all three texts by 15 to 29 standard errors, in 9 of 9 pairs, 26.5% on average.
+The draws agree within 3 points of each other. `plain` and `oneshot` score alike, so the baseline is not a weak one,
+and sequential inputs alone gain nothing, as Run 20 found. The Rust text, whose language is in no calibration draw,
+gains as much as WikiText.
+
+The layers, draw 0 (`plain` here quantized from the `shrunk` chain's own inputs, so only the correction differs):
+
+```
+shrunk-q4_k-0 variants ['shrunk', 'plain']
+linear        lambda      R2   W alone    shrunk     plain    shrunk/plain
+attn_q          0.93   0.090    0.0068    0.0074    0.0079           0.932
+attn_k          0.89   0.073    0.0135    0.0141    0.0147           0.944
+attn_v          0.94   0.079    0.0242    0.0258    0.0272           0.940
+attn_output     0.84   0.161    0.0268    0.0264    0.0297           0.874
+ffn_gate        0.95   0.104    0.0059    0.0064    0.0068           0.924
+ffn_up          0.95   0.104    0.0148    0.0160    0.0172           0.924
+ffn_down        0.68   0.100    0.0400    0.0295    0.0427           0.816
+all             0.88   0.102    0.0189    0.0179    0.0209           0.907
+layers 0-6      0.90   0.182    0.0075    0.0084    0.0094           0.874
+layers 7-13     0.89   0.070    0.0272    0.0278    0.0293           0.943
+layers 14-20    0.91   0.072    0.0206    0.0213    0.0225           0.943
+layers 21-27    0.83   0.082    0.0202    0.0143    0.0223           0.870
+shrunk lower than plain on 193 of 196
+```
+
+At the same inputs the correction takes 9% off a linear's held-out error (geometric mean; 8 to 10% by text; draws 1 and
+2 give the same), on every linear but layer 0's q/k/v, which see no drift. Each linear also hands less drift to the
+next: against the `plain` chain's own linears the `shrunk` chain's errors are 31% lower and the drift reaching them
+27% lower, which is the size of the KLD gain. Held-out calibration text asks for most of the correction everywhere
+(mean factor 0.88; the late `ffn_down` ask for the least, 0.46 to 0.57).
+
+So GPTAQ helps on a dense model, given an exact solve and corrections made in order, each for the drift that is left.
+
+## Run 35 - 2026-12-26 09:32
+
+Question: does it hold at Q3_K, and is the shrinkage needed? One draw instead of the three the rules name: Q4_K had
+decided, so this is the one confirming run and the other two draws' chains were stopped. The same commands with `q3_k`,
+and the unscaled `full` chain at Q4_K, draw 0.
+
+```
+model                   wiki 0.00000 docs -0.00000 rust -0.00000
+plain-q3_k-0            wiki 0.21384 docs 0.17849 rust 0.17256
+shrunk-q3_k-0           wiki 0.15369 docs 0.11866 rust 0.12505
+full-q4_k-0             wiki 0.03813 docs 0.03111 rust 0.03031
+shrunk - plain wiki  -0.06016 +/- 0.00322 (-28.1%, -18.7 se)  per draw -28.1%
+shrunk - plain docs  -0.05983 +/- 0.00245 (-33.5%, -24.5 se)  per draw -33.5%
+shrunk - plain rust  -0.04751 +/- 0.00384 (-27.5%, -12.4 se)  per draw -27.5%
+shrunk: 3/3 lower, mean -29.7%
+```
+
+Q3_K gains as much (29.7%; the layers' errors at the same inputs are 9.5% lower, on 193 of 196). `full` against
+`shrunk` at Q4_K (Run 34's draw 0: 0.03813 / 0.03034 / 0.02931) is level on WikiText and 2.5% and 3.4% worse on the
+docs and Rust: nearly all of the gain is the correction itself, and the shrinkage is a small one on top, from one draw.
+
+What this does not show: one 0.6B model, two block-scaled types, no imatrix or mixed recipe. The collector we ship
+(`quantize hessians --twin`) still measures every layer's drift on a finished file, and neither it nor
+`quantize gguf` works out the shrinkage; the chains here came from a scratch script driving `quantize gguf` a group of
+linears at a time. To use this, the engine needs a pass that collects, corrects and quantizes each layer in order.
+Whether a mixture of experts gains is open: its routing flips are not a linear drift (Run 27), its dense linears' drift
+may be. That is the next experiment, not started.
+
+## Run 36 - 2026-12-26 10:10
+
+Question: does the tiny-model test fail when the pass is wrong? It rebuilds each tensor on its own: `quantize hessians
+--twin` over each half of the chunks, the twin holding exactly the tensors written before it, the scale from a
+separate elimination in f64, then the solver. It compares bytes, as the share of a tensor's bytes that differ (limit 0.15).
+
+```
+pass                                              tensors past 0.15 of 13   their distances   from plain GPTQ
+as written                                        0  (largest 0.11)         -                 0.36-0.65
+groups in reverse order                           7                         0.45-0.76         -
+the copy's layer never rebuilt between groups     10                        0.45-0.81         -
+the copy's states reset to the model's per layer  7 (all of layer 1)        0.36-0.61         -
+```
+
+Each fault fails it. Two false starts, both in the test. The first text was one sentence repeated, and the tiny tokenizer
+writes a space as three tokens, so cutting the text by characters did not cut it at the engine's chunks, while the
+repeats made both halves alike. It now uses random letters, one token each. And even the right pass is not
+byte-identical: the two sum the same moments in another order, and a row whose scale search ties moves whole.
+
+## Run 37 - 2026-12-26 10:13
+
+Question: does one command, `quantize gguf --calibration-file`, do what the scratch chain did for `shrunk`? It streams
+the BF16 model and the copy being quantized side by side, collects each group's H and C on the inputs the finished
+groups give the copy, fits the drift map on the even chunks, scales it by the odd ones, and writes the group before the
+next is collected.
+
+Calibration is Run 34's draw 0 decoded back to text (the command reads text, not token ids): 131,051 tokens against
+131,072. The text re-tokenizes a few tokens shorter, so the chunk edges move by up to 21 tokens and only 15% of the
+ids sit where they were.
+
+```
+inference quantize gguf -m qwen3-0.6b-bf16.gguf -o engine-q4_k-0.gguf --calibration-file calib0.txt --chunk-size 512 \
+  --tensor-type '^blk\.\d+\.(attn_(q|k|v|output)|ffn_(gate|up|down))\.weight$=q4_k'
+score.sh s36.json shrunk-q4_k-0 engine-q4_k-0
+```
+
+```
+        engine    scratch chain   paired difference over 80 chunks
+wiki    0.03835   0.03813         +0.00021 +/- 0.00063 (+0.6%)
+docs    0.02993   0.03034         -0.00041 +/- 0.00042 (-1.4%)
+rust    0.02911   0.02931         -0.00020 +/- 0.00066 (-0.7%)
+fitted scale, mean of 196 linears    0.877 against 0.884 (mean difference 0.007, largest 0.085)
+wall                                 101 s against about 7 min (which also ran `plain` beside)
+peak on the GPU                      2.6 GiB against 5.3 GiB
+```
+
+The same result: each difference is within one standard error and far below the spread between draws (up to 11%, Run
+34). The bytes differ. The inputs already do, by the moved chunk edges, and the chain also multiplied by dequantized
+weights in f32 where the engine runs its Q4_K kernels, and summed its moments in f64 where the engine sums in f32. These
+three were not told apart. Layer 0's q/k/v, which see no drift, get a scale of 0 and so plain GPTQ.

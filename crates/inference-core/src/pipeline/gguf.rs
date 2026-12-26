@@ -37,7 +37,7 @@ use crate::pipeline::LoadOptions;
 use crate::pipeline::chat_template::GenerationConfig;
 use crate::pipeline::hf::{build_api, get_file, hf_api_error, list_repo_files, try_get_file};
 use crate::pipeline::isq::{HessiansConfig, MeasureConfig};
-use crate::pipeline::isq_flow::{MeasureOverlays, StreamCandidate};
+use crate::pipeline::isq_flow::{GgufSource, MeasureOverlays, StreamCandidate};
 use crate::pipeline::loaders::{
     MultimodalLoaderTypeExt, NormalLoaderTypeExt, stamp_qk_rope_layout,
 };
@@ -1078,16 +1078,21 @@ impl GGUFLoader {
     /// The checkpoints a streamed measurement runs beside the model, bound as the model is.
     fn measure_overlays(
         &self,
-        archive: &inference_quant::GgufArchive,
+        archive: &Arc<inference_quant::GgufArchive>,
         bindings: &dyn inference_quant::GgufBindingResolver,
         dtype: DType,
     ) -> Result<MeasureOverlays> {
         let mut overlays = MeasureOverlays::default();
-        let weights = |archive| -> Result<_> {
-            let source =
-                inference_quant::GgufWeightSource::new(Arc::new(archive), bindings, dtype)?;
-            Ok(Arc::new(source).sharded_var_builder(Device::Cpu))
+        let source = GgufSource {
+            archive: archive.clone(),
+            bindings: bindings
+                .native_names()
+                .into_iter()
+                .filter_map(|name| Some((name.clone(), bindings.resolve(&name)?)))
+                .collect(),
+            dtype,
         };
+        let weights = |archive| source.weights(Arc::new(archive));
         let candidates = match &self.config.measure {
             Some(MeasureConfig::Hessians(HessiansConfig {
                 twin: Some(twin), ..
@@ -1096,6 +1101,10 @@ impl GGUFLoader {
                 return Ok(overlays);
             }
             Some(MeasureConfig::Score(score)) => &score.candidates,
+            Some(MeasureConfig::Quantize(_)) => {
+                overlays.source = Some(source);
+                return Ok(overlays);
+            }
             _ => return Ok(overlays),
         };
         for path in candidates {

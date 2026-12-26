@@ -82,7 +82,8 @@ pub use inference_core::{
     TranscriptionLoaderType, UqffWriteConfig, expand_isq_value, parse_isq_value,
 };
 pub use inference_core::{
-    DEFAULT_CALIBRATION_CHUNK, Exl3WriteConfig, HessiansConfig, KldScoreConfig, MeasureConfig,
+    DEFAULT_CALIBRATION_CHUNK, Exl3WriteConfig, HessiansConfig, InOrderQuantizeConfig,
+    KldScoreConfig, MeasureConfig,
 };
 pub use inference_selection::{
     MmprojSelection, ModelSelected, SpeechGenerationSpec, get_auto_device_map_params,

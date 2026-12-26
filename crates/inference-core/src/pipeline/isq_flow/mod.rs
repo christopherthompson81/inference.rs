@@ -5,6 +5,7 @@
 
 mod drive;
 mod exl3_write;
+mod in_order;
 mod measure;
 mod online;
 mod plan;
@@ -13,7 +14,7 @@ pub(crate) use drive::{
     CalibrationCtx, CalibrationDrive, EmbeddingCalibrationDrive, MultimodalCalibrationDrive,
     NormalCalibrationDrive, added_bos, resolve_imatrix_map,
 };
-pub(crate) use measure::{CheckpointFiles, MeasureOverlays, StreamCandidate};
+pub(crate) use measure::{CheckpointFiles, GgufSource, MeasureOverlays, StreamCandidate};
 pub use measure::{MODEL_RUN, report_kld_runs};
 pub use online::CalibrationStatus;
 pub(crate) use online::{apply_calibration, begin_calibration, calibration_status};

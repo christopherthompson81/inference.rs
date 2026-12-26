@@ -79,12 +79,73 @@ pub fn cimatrix_for_gguf(cimatrix: &Path, gguf: &Path) -> Result<ImatrixMapping>
     Ok(mapping)
 }
 
+/// The GGUF tensors an engine's linears load, and the columns a converter moved in them.
+pub(crate) struct LinearTensors {
+    names: HashMap<String, String>,
+    // the GDN output projections' column order: the converter tiles V heads by key head, the checkpoint groups them
+    ssm_out_order: Option<Vec<usize>>,
+}
+
+impl LinearTensors {
+    pub fn of(archive: &inference_quant::GgufArchive) -> Result<Self> {
+        let count = |key: &str| arch_count(archive, key);
+        let ssm_out = archive
+            .tensors()
+            .iter()
+            .find(|(name, _)| name.ends_with(SSM_OUT_SUFFIX));
+        let ssm_out_order = match (count(SSM_GROUP_COUNT), count(SSM_TIME_STEP_RANK), ssm_out) {
+            (Some(k), Some(v), Some((_, info))) if k != v && k > 0 => {
+                Some(v_head_order(k, v, *info.shape().last().unwrap_or(&0)))
+            }
+            _ => None,
+        };
+        Ok(Self {
+            names: crate::pipeline::gguf_tensor_names(archive)?,
+            ssm_out_order,
+        })
+    }
+
+    /// The tensor the linear `key`'s weight loads from.
+    pub fn of_linear(&self, key: &str) -> Option<&String> {
+        let native = format!("{key}.weight");
+        // a text-only checkpoint's layers sit at the root its multimodal sibling's (which the names follow) has them under
+        self.names.get(&native).or_else(|| {
+            let layer = native.strip_prefix(TEXT_ROOT)?;
+            self.names.get(&format!("{MULTIMODAL_TEXT_ROOT}{layer}"))
+        })
+    }
+
+    /// A `[cols, cols]` matrix over a linear's inputs, in the column order of its tensor `name`.
+    pub fn in_column_order(&self, name: &str, values: Vec<f32>) -> Vec<f32> {
+        let order = self.ssm_out_order.as_deref();
+        reordered(order.filter(|_| name.ends_with(SSM_OUT_SUFFIX)), values)
+    }
+}
+
+fn reordered(order: Option<&[usize]>, values: Vec<f32>) -> Vec<f32> {
+    match order.filter(|order| order.len() * order.len() == values.len()) {
+        Some(order) => order
+            .iter()
+            .flat_map(|&row| order.iter().map(move |&col| (row, col)))
+            .map(|(row, col)| values[row * order.len() + col])
+            .collect(),
+        None => values,
+    }
+}
+
+/// The count under `{arch}.{key}` in a GGUF's metadata.
+pub(crate) fn arch_count(archive: &inference_quant::GgufArchive, key: &str) -> Option<usize> {
+    let metadata = archive.metadata();
+    let arch = metadata.get("general.architecture")?.to_string().ok()?;
+    let count = metadata.get(&format!("{arch}.{key}"))?.to_u64().ok()?;
+    usize::try_from(count).ok()
+}
+
 /// An engine Hessian dump (`inference quantize hessians`) under a GGUF's tensor names.
 pub struct HessianDir {
     dense: HashMap<String, PathBuf>,
     experts: HashMap<String, BTreeMap<usize, PathBuf>>,
-    // the GDN output projections' column order: the converter tiles V heads by key head, the checkpoint groups them
-    ssm_out_order: Option<Vec<usize>>,
+    linears: LinearTensors,
     /// Files no GGUF tensor binds to.
     pub unmatched: Vec<String>,
 }
@@ -105,13 +166,6 @@ impl HessianDir {
             None => self.dense.get(name),
             Some(e) => self.experts.get(name)?.get(&e),
         }
-    }
-
-    // the order tensor `name`'s columns take from the checkpoint's, where the converter moves them
-    fn order(&self, name: &str) -> Option<&[usize]> {
-        self.ssm_out_order
-            .as_deref()
-            .filter(|_| name.ends_with(SSM_OUT_SUFFIX))
     }
 }
 
@@ -137,32 +191,19 @@ fn unpack_upper(upper: &[f32]) -> (usize, Vec<f32>) {
     (n, full)
 }
 
-fn load_hessian(path: &Path, order: Option<&[usize]>) -> inference_tensor::Result<Vec<f32>> {
+fn load_hessian(path: &Path) -> inference_tensor::Result<Vec<f32>> {
     let mut tensors = inference_tensor::safetensors::load(path, &inference_tensor::Device::Cpu)?;
-    let (n, values) = if let Some(upper) = tensors.remove(HESSIAN_UPPER_TENSOR) {
-        unpack_upper(
-            &upper
-                .to_dtype(inference_tensor::DType::F32)?
-                .to_vec1::<f32>()?,
-        )
-    } else {
-        let h = tensors
-            .remove(HESSIAN_TENSOR)
-            .ok_or_else(|| {
-                inference_tensor::Error::Msg(format!(
-                    "{} holds no `{HESSIAN_TENSOR}`",
-                    path.display()
-                ))
-            })?
-            .to_dtype(inference_tensor::DType::F32)?;
-        (h.dim(0)?, h.flatten_all()?.to_vec1::<f32>()?)
-    };
-    let Some(order) = order.filter(|o| o.len() == n) else {
-        return Ok(values);
-    };
-    Ok((0..n * n)
-        .map(|i| values[order[i / n] * n + order[i % n]])
-        .collect())
+    if let Some(upper) = tensors.remove(HESSIAN_UPPER_TENSOR) {
+        let upper = upper.to_dtype(inference_tensor::DType::F32)?;
+        return Ok(unpack_upper(&upper.to_vec1::<f32>()?).1);
+    }
+    let h = tensors
+        .remove(HESSIAN_TENSOR)
+        .ok_or_else(|| {
+            inference_tensor::Error::Msg(format!("{} holds no `{HESSIAN_TENSOR}`", path.display()))
+        })?
+        .to_dtype(inference_tensor::DType::F32)?;
+    h.flatten_all()?.to_vec1::<f32>()
 }
 
 impl inference_quant::requantize::HessianSource for HessianDir {
@@ -175,9 +216,10 @@ impl inference_quant::requantize::HessianSource for HessianDir {
         name: &str,
         expert: Option<usize>,
     ) -> inference_tensor::Result<Option<Vec<f32>>> {
-        self.file(name, expert)
-            .map(|path| load_hessian(path, self.order(name)))
-            .transpose()
+        let hessian = self.file(name, expert).map(|path| load_hessian(path));
+        Ok(hessian
+            .transpose()?
+            .map(|values| self.linears.in_column_order(name, values)))
     }
 
     fn cross(
@@ -194,17 +236,11 @@ impl inference_quant::requantize::HessianSource for HessianDir {
             return Ok(None);
         }
         let cross = file.load(CROSS_TENSOR, &inference_tensor::Device::Cpu)?;
-        let n = cross.dim(0)?;
         let values = cross
             .to_dtype(inference_tensor::DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        Ok(Some(match self.order(name).filter(|o| o.len() == n) {
-            Some(order) => (0..n * n)
-                .map(|i| values[order[i / n] * n + order[i % n]])
-                .collect(),
-            None => values,
-        }))
+        Ok(Some(self.linears.in_column_order(name, values)))
     }
 }
 
@@ -235,44 +271,12 @@ pub fn hessians_for_checkpoint(dir: &Path, source: &HfGgufSource) -> Result<Hess
 }
 
 fn hessians_for_archive(dir: &Path, archive: &inference_quant::GgufArchive) -> Result<HessianDir> {
-    let names = crate::pipeline::gguf_tensor_names(archive)?;
     let tensors = archive.tensors();
     let mut out = HessianDir {
         dense: HashMap::new(),
         experts: HashMap::new(),
-        ssm_out_order: None,
+        linears: LinearTensors::of(archive)?,
         unmatched: Vec::new(),
-    };
-    let arch = archive
-        .metadata()
-        .get("general.architecture")
-        .and_then(|v| v.to_string().ok())
-        .cloned()
-        .unwrap_or_default();
-    let meta = |key: &str| {
-        archive
-            .metadata()
-            .get(&format!("{arch}.{key}"))
-            .and_then(|v| v.to_u64().ok())
-            .and_then(|v| usize::try_from(v).ok())
-    };
-    if let (Some(k), Some(v)) = (meta(SSM_GROUP_COUNT), meta(SSM_TIME_STEP_RANK))
-        && k != v
-        && k > 0
-        && let Some(info) = tensors
-            .iter()
-            .find(|(n, _)| n.ends_with(SSM_OUT_SUFFIX))
-            .map(|(_, i)| i)
-    {
-        let cols = *info.shape().last().unwrap_or(&0);
-        out.ssm_out_order = Some(v_head_order(k, v, cols));
-    }
-    // a text-only checkpoint's layers sit at the root its multimodal sibling's (which the names follow) has them under
-    let bound = |native: &str| {
-        names.get(native).or_else(|| {
-            let layer = native.strip_prefix(TEXT_ROOT)?;
-            names.get(&format!("{MULTIMODAL_TEXT_ROOT}{layer}"))
-        })
     };
     let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -300,16 +304,16 @@ fn hessians_for_archive(dir: &Path, archive: &inference_quant::GgufArchive) -> R
             }
             continue;
         }
-        if let Some(gguf_name) = bound(&format!("{key}.weight")) {
-            out.dense.insert(gguf_name.clone(), path);
+        if let Some(gguf_name) = out.linears.of_linear(&key).cloned() {
+            out.dense.insert(gguf_name, path);
             continue;
         }
         // `<stack>.<e>.<proj>`: expert e of the stacked `<stack>.<proj>`
         let expert = key.rsplit_once('.').and_then(|(rest, proj)| {
             let (stack, e) = rest.rsplit_once('.')?;
-            Some((format!("{stack}.{proj}.weight"), e.parse::<usize>().ok()?))
+            Some((format!("{stack}.{proj}"), e.parse::<usize>().ok()?))
         });
-        match expert.and_then(|(native, e)| Some((bound(&native)?.clone(), e))) {
+        match expert.and_then(|(stack, e)| Some((out.linears.of_linear(&stack)?.clone(), e))) {
             Some((gguf_name, e)) => {
                 out.experts.entry(gguf_name).or_default().insert(e, path);
             }
@@ -317,7 +321,8 @@ fn hessians_for_archive(dir: &Path, archive: &inference_quant::GgufArchive) -> R
         }
     }
     // a stacked up projection reads its gate's input: an expert Hessian written once, under the gate
-    for (native, gguf_name) in &names {
+    let names = &out.linears.names;
+    for (native, gguf_name) in names {
         let Some(gate) = native
             .strip_suffix(UP_PROJ_SUFFIX)
             .map(|stack| format!("{stack}{GATE_PROJ_SUFFIX}"))

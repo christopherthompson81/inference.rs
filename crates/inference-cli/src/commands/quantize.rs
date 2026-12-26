@@ -10,9 +10,9 @@ use tracing::{info, warn};
 use inference_api::{
     Engine, EngineSpec, asr_gguf,
     engine::{
-        HessiansConfig, IsqType, KldScoreConfig, MeasureConfig, ModelDType, ModelSelected,
-        NormalLoaderType, PagedCacheSpec, RuntimeSpec, UqffWriteConfig, expand_isq_value,
-        named_device,
+        HessiansConfig, InOrderQuantizeConfig, IsqType, KldScoreConfig, MeasureConfig, ModelDType,
+        ModelSelected, NormalLoaderType, PagedCacheSpec, RuntimeSpec, UqffWriteConfig,
+        expand_isq_value, named_device,
     },
     engine_logits::{KldBase, KldBaseJob},
     gguf_requantize, hidream_gguf, initialize_logging,
@@ -43,6 +43,7 @@ const MIB: f64 = (1u64 << 20) as f64;
 const KLD_PAGED_CONTEXT: usize = 4096;
 // tokens past a chunk's the paged cache is sized for: the planner's context comes out a block short of what it is asked
 const KLD_PAGED_SLACK: usize = 64;
+const CPU_DEVICE: &str = "cpu";
 const REFINE_STATE: &str = "refine.json";
 const REPORT_HESSIANS_ENV: &str = "INFERENCE_GPTQ_REPORT_HESSIANS";
 
@@ -132,8 +133,15 @@ pub fn run_hidream_quantize(options: HiDreamQuantizeOptions, global: GlobalOptio
 }
 
 /// Rewrites a float GGUF with the given per-tensor types.
-pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
+pub async fn run_gguf_quantize(options: GgufQuantizeOptions, global: GlobalOptions) -> Result<()> {
     initialize_logging();
+    let mut rules = options.tensor_types.clone();
+    if let Some(recipe) = &options.recipe {
+        rules.extend(Recipe::read(recipe)?.tensor_types());
+    }
+    if options.calibration_file.is_some() {
+        return quantize_in_order(options, rules, &global).await;
+    }
     let gpu = (!options.cpu)
         .then(|| gguf_requantize::quantizer_gpu(options.hessians.is_some()))
         .flatten();
@@ -142,10 +150,6 @@ pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
         // SAFETY: every quantizer runs on the device's one stream, so no use crosses streams; the
         // per-buffer events otherwise cost a create and destroy each (most of a stack's GPTQ setup)
         unsafe { dev.disable_event_tracking() };
-    }
-    let mut rules = options.tensor_types.clone();
-    if let Some(recipe) = &options.recipe {
-        rules.extend(Recipe::read(recipe)?.tensor_types());
     }
     if let (None, Some(dir)) = (&options.model, &options.checkpoint)
         && gguf_requantize::is_inkling2_checkpoint(dir)
@@ -185,6 +189,36 @@ pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
     let summary = requantizer.write(&options.output_path, progress)?;
     report_requantize(&options.output_path, &summary);
     Ok(())
+}
+
+async fn quantize_in_order(
+    options: GgufQuantizeOptions,
+    tensor_types: Vec<String>,
+    global: &GlobalOptions,
+) -> Result<()> {
+    let (Some(model), Some(calibration_file)) = (options.model, options.calibration_file) else {
+        unreachable!("clap requires `-m` with `--calibration-file`");
+    };
+    let config = InOrderQuantizeConfig {
+        calibration_file,
+        output: options.output_path,
+        tensor_types,
+        chunk_size: options.chunk_size,
+        gptq_damp: options.gptq_damp,
+        imatrix: options.imatrix,
+        llama_cpp: matches!(options.quantizer, QuantizerChoice::LlamaCpp),
+    };
+    // a drift is a small difference of activations, which bf16 would round away
+    let model = model.to_string_lossy().into_owned();
+    let model = measured_model(model, None, ModelDType::F32, &global.token_source).await?;
+    let device = options.cpu.then(|| CPU_DEVICE.to_string());
+    measure(
+        measuring_spec(model, device, &global.token_source),
+        MeasureConfig::Quantize(config),
+        Placement::Streamed,
+        ScoringPath::Prompt,
+    )
+    .await
 }
 
 impl From<QuantizerChoice> for gguf_requantize::Quantizer {

@@ -57,15 +57,14 @@ pub struct Prepared {
     pub(super) u: Option<Tensor>,
     // the factorizations' info words, read with the others of a pass in one go ([`ensure_factored`])
     infos: Vec<Tensor>,
-    // GPTAQ's residual term `P = (dX X^T U^T) o M_U U`: each quantized column's input drift carried onto the
-    // columns after it, `W_rest += W_b P_b,rest`
-    pub(super) p: Option<Tensor>,
+    // GPTAQ's `C H^-1`, the least-squares map from the quantized model's inputs to their drift
+    drift_map: Option<Tensor>,
 }
 
 impl Prepared {
     /// GPTAQ (Li et al., 2025): with `cross` (`cols x cols`, `(X_fp - X_q)^T X_q / n`, the quantized model's inputs
-    /// `X_q` against the full-precision model's `X_fp`, and this Hessian over `X_q`), the feedback fits the layer's
-    /// output to the full-precision model's instead of to its own input.
+    /// `X_q` against the full-precision model's `X_fp`, and this Hessian over `X_q`), the matrix is fit to the
+    /// full-precision model's output: `||W X_fp - Q X_q||` is least where GPTQ rounds `W + W C H^-1` in place of `W`.
     pub fn with_cross(mut self, cross: &[f32], device: &Device) -> Result<Self> {
         let Some(u) = &self.u else {
             return Ok(self);
@@ -75,18 +74,16 @@ impl Prepared {
             inference_tensor::bail!("a cross moment of {} for rows of {cols}", cross.len());
         }
         let c = Tensor::from_slice(cross, (cols, cols), device)?;
-        let index = Tensor::arange(
-            0u32,
-            u32::try_from(cols).map_err(inference_tensor::Error::wrap)?,
-            device,
-        )?;
-        let strictly_upper = index
-            .unsqueeze(1)?
-            .broadcast_lt(&index.unsqueeze(0)?)?
-            .to_dtype(DType::F32)?;
-        let p = c.matmul(&u.t()?)?.mul(&strictly_upper)?.matmul(u)?;
-        self.p = Some(p);
+        self.drift_map = Some(c.matmul(&u.t()?)?.matmul(u)?);
         Ok(self)
+    }
+
+    /// `C H^-1`, once [`Self::with_cross`] has given it one.
+    pub(super) fn drift_map(&self) -> Result<&Tensor> {
+        ensure_factored(&[self])?;
+        self.drift_map
+            .as_ref()
+            .ok_or_else(|| inference_tensor::Error::msg("no cross moment to map the drift by"))
     }
 }
 
@@ -159,7 +156,7 @@ pub fn prepare_all(
                 dead,
                 u,
                 infos,
-                p: None,
+                drift_map: None,
             })
         })
         .collect()
@@ -184,27 +181,15 @@ fn ensure_factored(prepared: &[&Prepared]) -> Result<()> {
 }
 
 // `rest` (block `b`'s columns of `block` and those after it) past the block, moved by its error as `carry_in_place`
-// moves it: `u` and GPTAQ's `P` are one group's
-fn carry(
-    rest: &Tensor,
-    error: &Tensor,
-    u: &Tensor,
-    residual: Option<(&Tensor, &Tensor)>,
-    b: usize,
-    block: usize,
-) -> Result<Tensor> {
+// moves it: `u` is one group's
+fn carry(rest: &Tensor, error: &Tensor, u: &Tensor, b: usize, block: usize) -> Result<Tensor> {
     let width = rest.dim(1)? - block;
-    let after = |m: &Tensor| {
-        m.squeeze(0)?
-            .narrow(0, b * block, block)?
-            .narrow(1, (b + 1) * block, width)
-    };
+    let after = u
+        .squeeze(0)?
+        .narrow(0, b * block, block)?
+        .narrow(1, (b + 1) * block, width)?;
     let ubb_inv = super::gptq_factor::upper_block_inverses(u, b * block, block)?.squeeze(0)?;
-    let moved = (rest.narrow(1, block, width)? - error.matmul(&ubb_inv.matmul(&after(u)?)?)?)?;
-    match residual {
-        Some((p, current)) => moved + current.matmul(&after(p)?)?,
-        None => Ok(moved),
-    }
+    rest.narrow(1, block, width)? - error.matmul(&ubb_inv.matmul(&after)?)?
 }
 
 /// A stack's experts (`values`: `prepared.len()` equal runs of rows of `cols`, each with its own prepared Hessian) as
@@ -231,11 +216,8 @@ pub fn quantize_experts(
         .iter()
         .map(|p| p.dead.as_slice())
         .collect::<Vec<_>>();
-    let rest = zero_dead(
-        &values.to_device(device)?.to_dtype(DType::F32)?,
-        &dead,
-        cols,
-    )?;
+    let values = values.to_device(device)?.to_dtype(DType::F32)?;
+    let rest = zero_dead(&target(&values, prepared)?, &dead, cols)?;
     encode_on_gpu(ty, cols, &rest, prepared, quantizer)
 }
 
@@ -253,6 +235,27 @@ fn encode_on_gpu(
     }
     let _ = (ty, cols, rest, prepared, quantizer);
     Ok(None)
+}
+
+// the weights a pass rounds: `values` (`prepared.len()` equal groups of rows), each group with a drift map moved by it.
+// A column dead in the quantized model still counts here, its full-precision input being part of the drift
+fn target(values: &Tensor, prepared: &[&Prepared]) -> Result<Tensor> {
+    if prepared.iter().all(|p| p.drift_map.is_none()) {
+        return Ok(values.clone());
+    }
+    let per = values.dim(0)? / prepared.len();
+    let moved = prepared
+        .iter()
+        .enumerate()
+        .map(|(g, p)| {
+            let w = values.narrow(0, g * per, per)?;
+            match &p.drift_map {
+                Some(map) => &w + w.matmul(map)?,
+                None => Ok(w),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Tensor::cat(&moved, 0)
 }
 
 // `x` (rows of `cols`, in `dead.len()` equal groups) with each group's dead columns zeroed, on its device: a column
@@ -305,25 +308,24 @@ impl Columns {
         }
     }
 
-    // past block `b`: its `error` carried onto the columns after it through `u`, with GPTAQ's `residual` where given
+    // past block `b`: its `error` carried onto the columns after it through `u`
     pub(super) fn advance(
         &mut self,
         b: usize,
         block: usize,
         error: Option<&Tensor>,
         u: Option<&Tensor>,
-        residual: Option<(&Tensor, &Tensor)>,
     ) -> Result<()> {
         match self {
             #[cfg(feature = "cuda")]
             Self::InPlace(w) => {
                 if let (Some(error), Some(u)) = (error, u) {
-                    super::gptq_cuda::carry_in_place(w, error, u, residual, b, block)?;
+                    super::gptq_cuda::carry_in_place(w, error, u, b, block)?;
                 }
             }
             Self::Narrowing(rest) => {
                 *rest = match (error, u) {
-                    (Some(error), Some(u)) => carry(rest, error, u, residual, b, block)?,
+                    (Some(error), Some(u)) => carry(rest, error, u, b, block)?,
                     _ => rest.narrow(1, block, rest.dim(1)? - block)?,
                 };
             }
@@ -380,16 +382,12 @@ fn quantize_on(
     }
     let importance = &prepared.importance;
     let blocks = cols / block;
-    let rest = zero_dead(
-        &values.to_device(device)?.to_dtype(DType::F32)?,
-        &[&prepared.dead],
-        cols,
-    )?;
+    let values = values.to_device(device)?.to_dtype(DType::F32)?;
+    let rest = zero_dead(&target(&values, &[prepared])?, &[&prepared.dead], cols)?;
     if gpu_encode && let Some(out) = encode_on_gpu(ty, cols, &rest, &[prepared], quantizer)? {
         return Ok(out);
     }
-    let grouped = |m: &Option<Tensor>| m.as_ref().map(|m| m.unsqueeze(0)).transpose();
-    let (u, p) = (grouped(&prepared.u)?, grouped(&prepared.p)?);
+    let u = prepared.u.as_ref().map(|u| u.unsqueeze(0)).transpose()?;
     let mut columns = Columns::new(&rest, u.is_some())?;
     if let Some((header, super_bytes)) = row_scaled {
         let row_bytes = header + blocks * super_bytes;
@@ -422,8 +420,7 @@ fn quantize_on(
                     .as_ref()
                     .map(|_| &current - Tensor::from_slice(&decoded, (rows, block), device)?)
                     .transpose()?;
-                let residual = p.as_ref().map(|p| (p, &current));
-                columns.advance(b, block, error.as_ref(), u.as_ref(), residual)?;
+                columns.advance(b, block, error.as_ref(), u.as_ref())?;
             }
         }
         out.par_chunks_mut(row_bytes)
@@ -469,8 +466,7 @@ fn quantize_on(
             }
             None => None,
         };
-        let residual = p.as_ref().map(|p| (p, &current));
-        columns.advance(b, block, error.as_ref(), u.as_ref(), residual)?;
+        columns.advance(b, block, error.as_ref(), u.as_ref())?;
     }
     Ok(out)
 }
@@ -574,6 +570,96 @@ mod tests {
         }
         Ok(())
     }
+
+    // a drift's size beside its input, and the inputs a statistic is collected over and an error is measured over
+    const DRIFT: f64 = 0.1;
+    const CALIBRATION: usize = 16_384;
+    const HELD_OUT: usize = 2048;
+
+    // on inputs the statistics never saw, `||W X_fp - Q X_q||^2 / ||W X_fp||^2` with GPTQ, with GPTAQ, and with GPTAQ
+    // given a zero cross moment, where `linear` of the drift's energy is a linear map of the input and the rest noise
+    fn held_out_errors(linear: f64, device: &Device) -> Result<[f32; 3]> {
+        let (ty, rows, cols) = (GgufType::Iq4Ks, 32, 512);
+        // splitmix64: a power-of-two LCG's rows a power of two apart correlate, which the map would learn from noise
+        let mut state = 23u64;
+        let mut random = |rows: usize, cols: usize| {
+            let values = (0..rows * cols).map(|_| {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let z = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                ((z ^ (z >> 31)) >> 40) as f32 / (1u32 << 24) as f32 - 0.5
+            });
+            Tensor::from_vec(values.collect::<Vec<f32>>(), (rows, cols), &Device::Cpu)?
+                .to_device(device)
+        };
+        let w = random(rows, cols)?;
+        // correlated inputs: a random mix over a flat floor
+        let mix = random(cols, cols)?;
+        let map = random(cols, cols)?;
+        let norm = |x: &Tensor| -> Result<f64> {
+            Ok(f64::from(x.sqr()?.sum_all()?.sqrt()?.to_scalar::<f32>()?))
+        };
+        let mut draw = |samples: usize| -> Result<(Tensor, Tensor)> {
+            let x_q = ((random(samples, cols)?.matmul(&mix)? * 0.1)? + random(samples, cols)?)?;
+            let size = DRIFT * norm(&x_q)?;
+            let predictable = x_q.matmul(&map)?;
+            let noise = random(samples, cols)?;
+            let drift = ((&predictable * (size * linear.sqrt() / norm(&predictable)?))?
+                + (&noise * (size * (1.0 - linear).sqrt() / norm(&noise)?))?)?;
+            Ok(((&x_q + drift)?, x_q))
+        };
+        let (x_fp, x_q) = draw(CALIBRATION)?;
+        let moment = |a: &Tensor| -> Result<Vec<f32>> {
+            (a.t()?.matmul(&x_q)? / CALIBRATION as f64)?
+                .flatten_all()?
+                .to_vec1::<f32>()
+        };
+        let (h, cross) = (moment(&x_q)?, moment(&(&x_fp - &x_q)?)?);
+        let (x_fp, x_q) = draw(HELD_OUT)?;
+        let output = w.matmul(&x_fp.t()?)?;
+        let error = |cross: Option<&[f32]>| -> Result<f32> {
+            let mut prepared = prepare(&h, cols, true, 0.1, device)?;
+            if let Some(cross) = cross {
+                prepared = prepared.with_cross(cross, device)?;
+            }
+            let bytes = quantize(
+                ty,
+                cols,
+                &w,
+                &prepared,
+                Quantizer::IkLlama,
+                device,
+                quantize_slice,
+                dequantize_any,
+            )?;
+            let q = Tensor::from_vec(dequantize_any(ty, cols, &bytes)?, (rows, cols), device)?;
+            Ok((norm(&(&output - q.matmul(&x_q.t()?)?)?)? / norm(&output)?).powi(2) as f32)
+        };
+        Ok([
+            error(None)?,
+            error(Some(&cross))?,
+            error(Some(&vec![0.0; cols * cols]))?,
+        ])
+    }
+
+    // a cross moment undoes the drift's linear part on inputs it was not fit to (a correction that leaves out a block,
+    // or its own block's columns, stays above the bound), and costs next to nothing where the drift is all noise
+    pub(super) fn check_held_out_errors(device: &Device) -> Result<()> {
+        let [gptq, gptaq, zero] = held_out_errors(0.8, device)?;
+        assert!(gptaq < 0.6 * gptq, "GPTAQ {gptaq} against GPTQ {gptq}");
+        assert_eq!(zero, gptq, "a zero cross moment is plain GPTQ");
+        let [gptq, gptaq, _] = held_out_errors(0.0, device)?;
+        assert!(
+            gptaq < 1.05 * gptq,
+            "GPTAQ {gptaq} against GPTQ {gptq} on noise"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_cross_moment_lowers_held_out_error_on_the_host() -> Result<()> {
+        check_held_out_errors(&Device::Cpu)
+    }
 }
 
 #[cfg(all(test, feature = "cuda"))]
@@ -652,12 +738,12 @@ mod cuda_tests {
         experts_match_alone(false)
     }
 
-    // the same with GPTAQ's residual term for two of the three experts
+    // the same with GPTAQ's cross moments for two of the three experts
     fn experts_batched_match_alone_with_cross_moments() -> Result<()> {
         experts_match_alone(true)
     }
 
-    fn experts_match_alone(residual: bool) -> Result<()> {
+    fn experts_match_alone(with_cross: bool) -> Result<()> {
         let device = Device::new_cuda(0)?;
         let (experts, rows, cols, samples) = (3, 16, 512, 96);
         let mut state = 11u32;
@@ -678,7 +764,7 @@ mod cuda_tests {
                 .flatten_all()?
                 .to_vec1::<f32>()?;
             let mut one = prepare(&h, cols, true, 0.1, &device)?;
-            if residual && e != 1 {
+            if with_cross && e != 1 {
                 let drift = (0..cols * cols).map(|_| 0.05 * next()).collect::<Vec<_>>();
                 let cross = Tensor::from_vec(drift, (cols, cols), &Device::Cpu)?
                     .matmul(&Tensor::from_slice(&h, (cols, cols), &Device::Cpu)?)?;
@@ -761,67 +847,8 @@ mod cuda_tests {
         Ok(())
     }
 
-    // GPTAQ fits the quantized layer to the full-precision output: with inputs drifted from the full-precision
-    // ones (a systematic map plus noise, as earlier quantized layers leave them), its `||W X_fp - Q X_q||` is below
-    // plain GPTQ's on the drifted inputs, and a zero cross moment changes nothing
-    fn asymmetric_feedback_fits_the_full_precision_output() -> Result<()> {
-        let device = Device::new_cuda(0)?;
-        let cpu = Device::Cpu;
-        let (rows, cols, samples) = (32, 512, 1024);
-        let mut state = 23u32;
-        let mut next = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5
-        };
-        let mut random = |n: usize| (0..n).map(|_| next()).collect::<Vec<f32>>();
-        let w = Tensor::from_vec(random(rows * cols), (rows, cols), &cpu)?;
-        let mix = (Tensor::from_vec(random(cols * cols), (cols, cols), &cpu)? * 0.1)?;
-        let x_fp = Tensor::from_vec(random(samples * cols), (samples, cols), &cpu)?.matmul(&mix)?;
-        let drift = (Tensor::from_vec(random(cols * cols), (cols, cols), &cpu)? * 0.02)?;
-        let noise = (Tensor::from_vec(random(samples * cols), (samples, cols), &cpu)? * 0.005)?;
-        let x_q = ((&x_fp + x_fp.matmul(&drift)?)? + noise)?;
-        let n = samples as f64;
-        let h = (x_q.t()?.matmul(&x_q)? / n)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        let cross = ((&x_fp - &x_q)?.t()?.matmul(&x_q)? / n)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        let unused_encode =
-            |_: GgufType, _: usize, _: &[f32], _: Option<&[f32]>, _: Quantizer| Ok(Vec::new());
-        let unused_decode = |_: GgufType, _: usize, _: &[u8]| Ok(Vec::new());
-        let ty = GgufType::Iq4Ks;
-        let values = w.clone();
-        let error = |prepared: &Prepared| -> Result<f32> {
-            let bytes = quantize(
-                ty,
-                cols,
-                &values,
-                prepared,
-                Quantizer::IkLlama,
-                &device,
-                unused_encode,
-                unused_decode,
-            )?;
-            let q = Tensor::from_vec(
-                super::super::raw::dequantize_rows(ty, cols, &bytes)?,
-                (rows, cols),
-                &cpu,
-            )?;
-            (w.matmul(&x_fp.t()?)? - q.matmul(&x_q.t()?)?)?
-                .sqr()?
-                .sum_all()?
-                .sqrt()?
-                .to_scalar::<f32>()
-        };
-        let gptq = error(&prepare(&h, cols, true, 0.1, &device)?)?;
-        let gptaq = error(&prepare(&h, cols, true, 0.1, &device)?.with_cross(&cross, &device)?)?;
-        let zero = error(
-            &prepare(&h, cols, true, 0.1, &device)?.with_cross(&vec![0.0; cols * cols], &device)?,
-        )?;
-        assert!(gptaq < 0.9 * gptq, "GPTAQ {gptaq} against GPTQ {gptq}");
-        assert_eq!(zero, gptq, "a zero cross moment is plain GPTQ");
-        Ok(())
+    fn a_cross_moment_lowers_held_out_error_on_the_gpu() -> Result<()> {
+        tests::check_held_out_errors(&Device::new_cuda(0)?)
     }
 
     inference_tensor::gpu_cases!(
@@ -830,7 +857,7 @@ mod cuda_tests {
             gpu_and_cpu_encodings_agree,
             experts_batched_match_alone,
             experts_batched_match_alone_with_cross_moments,
-            asymmetric_feedback_fits_the_full_precision_output
+            a_cross_moment_lowers_held_out_error_on_the_gpu
         ]
     );
 }

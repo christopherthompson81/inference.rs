@@ -45,22 +45,16 @@ fn stacked(matrices: &[&Tensor]) -> Result<Tensor> {
     }
 }
 
-// every group's `U`, and where any has GPTAQ's `P`, every group's (zeros for one without)
-fn feedback(prepared: &[&Prepared]) -> Result<(Option<Tensor>, Option<Tensor>)> {
-    let u = prepared.iter().filter_map(|p| p.u.as_ref());
-    let u = u.collect::<Vec<_>>();
-    if u.is_empty() {
-        return Ok((None, None));
+// every group's `U`, where the pass feeds errors back
+fn feedback(prepared: &[&Prepared]) -> Result<Option<Tensor>> {
+    let u = prepared
+        .iter()
+        .filter_map(|p| p.u.as_ref())
+        .collect::<Vec<_>>();
+    match u.is_empty() {
+        true => Ok(None),
+        false => stacked(&u).map(Some),
     }
-    let p = match prepared.iter().any(|p| p.p.is_some()) {
-        true => {
-            let none = u[0].zeros_like()?;
-            let p = prepared.iter().map(|p| p.p.as_ref().unwrap_or(&none));
-            Some(stacked(&p.collect::<Vec<_>>())?)
-        }
-        false => None,
-    };
-    Ok((Some(stacked(&u)?), p))
 }
 
 // the block loop on the GPU over `rest`, `prepared.len()` equal groups of its rows each with its own Hessian: each
@@ -76,7 +70,7 @@ fn blocks(
     let per = rows / prepared.len();
     let block = ty.block_size();
     let count = cols / block;
-    let (u, p) = feedback(prepared)?;
+    let u = feedback(prepared)?;
     let mut columns = Columns::new(rest, u.is_some())?;
     let mut encoded = Vec::with_capacity(count);
     for b in 0..count {
@@ -95,8 +89,7 @@ fn blocks(
         }
         let _span = profile::span("gptq.carry_blocks", Some(current.device()));
         let error = u.as_ref().map(|_| &current - decoded).transpose()?;
-        let residual = p.as_ref().map(|p| (p, &current));
-        columns.advance(b, block, error.as_ref(), u.as_ref(), residual)?;
+        columns.advance(b, block, error.as_ref(), u.as_ref())?;
     }
     Tensor::cat(&encoded, 1)?.flatten_all()?.to_vec1::<u8>()
 }
@@ -126,7 +119,7 @@ fn row_scaled(
     let row_d = quantize_cuda::row_scales(dev, ty, rest, &importance, per)?;
     drop(span);
     let mut sums = dev.alloc_zeros::<f32>(2 * rows)?;
-    let (u, p) = feedback(prepared)?;
+    let u = feedback(prepared)?;
     let mut columns = Columns::new(rest, u.is_some())?;
     let mut encoded = Vec::with_capacity(blocks);
     for b in 0..blocks {
@@ -148,8 +141,7 @@ fn row_scaled(
             .as_ref()
             .map(|_| &current - levels.broadcast_mul(&row_d.unsqueeze(1)?)?)
             .transpose()?;
-        let residual = p.as_ref().map(|p| (p, &current));
-        columns.advance(b, QK_K, error.as_ref(), u.as_ref(), residual)?;
+        columns.advance(b, QK_K, error.as_ref(), u.as_ref())?;
     }
     // the super-blocks come back once, each row's after a header-wide gap the row's scale fills
     let body = Tensor::cat(&encoded, 1)?.flatten_all()?.to_vec1::<u8>()?;
@@ -168,29 +160,22 @@ fn row_scaled(
 }
 
 /// `w`'s columns after block `b` (of `block`) moved in place by the block's `error` through `u`, `w[:, after] -= E
-/// U_bb^-1 U_b,after`, and with GPTAQ's `residual` (`P` and the block's values before quantization) by `+ W_b P_b,after`:
-/// `u` and `P` are `[groups, cols, cols]`, each for its equal run of `w`'s rows.
+/// U_bb^-1 U_b,after`: `u` is `[groups, cols, cols]`, each for its equal run of `w`'s rows.
 pub(super) fn carry_in_place(
     w: &Tensor,
     error: &Tensor,
     u: &Tensor,
-    residual: Option<(&Tensor, &Tensor)>,
     b: usize,
     block: usize,
 ) -> Result<()> {
     let start = (b + 1) * block;
     let width = w.dim(1)? - start;
-    let after = |m: &Tensor| {
-        m.narrow(1, b * block, block)?
-            .narrow(2, start, width)?
-            .contiguous()
-    };
+    let after = u
+        .narrow(1, b * block, block)?
+        .narrow(2, start, width)?
+        .contiguous()?;
     let ubb_inv = crate::exl3::linalg::upper_block_inverses(u, b * block, block)?;
-    add_product(w, start, -1.0, error, &ubb_inv.matmul(&after(u)?)?)?;
-    match residual {
-        Some((p, current)) => add_product(w, start, 1.0, current, &after(p)?),
-        None => Ok(()),
-    }
+    add_product(w, start, -1.0, error, &ubb_inv.matmul(&after)?)
 }
 
 // `w[:, start..] += alpha x m` in place: one GEMM (beta 1) writing into `w` itself, a group of rows each against its

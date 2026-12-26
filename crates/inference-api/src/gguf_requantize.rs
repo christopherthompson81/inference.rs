@@ -10,13 +10,13 @@ pub use inference_core::{
 };
 pub use inference_quant::requantize::{
     CheckpointSource, DEFAULT_GPTQ_DAMP, HessianFile, HessianSource, Quantizer, RequantizePlan,
-    RequantizeSummary, load_imatrix, save_legacy_imatrix, takes_hessians, writable_type,
+    RequantizeSummary, load_imatrix, save_legacy_imatrix, takes_hessians, tensor_rules,
+    writable_type,
 };
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use inference_quant::GgufType;
 use inference_quant::requantize::{GgufFileSource, RequantizeSource};
 use inference_tensor::Device;
 use inference_tensor::quantized::gguf_file::Header;
@@ -176,17 +176,6 @@ impl Requantizer {
             None => write()?,
         })
     }
-}
-
-/// `<regex>=<type>` rules, the first a tensor's name matches setting its type.
-pub fn tensor_rules(rules: &[String]) -> anyhow::Result<Vec<(regex::Regex, GgufType)>> {
-    let parse = |rule: &String| {
-        let (pattern, ty) = rule
-            .rsplit_once('=')
-            .ok_or_else(|| anyhow::anyhow!("`{rule}` is not `<regex>=<type>`"))?;
-        Ok((regex::Regex::new(pattern)?, writable_type(ty)?))
-    };
-    rules.iter().map(parse).collect()
 }
 
 /// The GPU that quantizes: the first CUDA device or, for work without Hessians (GPTQ runs on CUDA), the first Vulkan one.

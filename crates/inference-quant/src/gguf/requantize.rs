@@ -230,6 +230,34 @@ impl HessianSource for HessianFile {
     }
 }
 
+/// Hessians held in memory by GGUF tensor name, each with its cross moment where the tensor has one.
+#[derive(Default)]
+pub struct HeldStatistics(HashMap<String, (Vec<f32>, Option<Vec<f32>>)>);
+
+impl HeldStatistics {
+    pub fn insert(&mut self, name: &str, hessian: Vec<f32>, cross: Option<Vec<f32>>) {
+        self.0.insert(name.to_string(), (hessian, cross));
+    }
+
+    fn held(&self, name: &str, expert: Option<usize>) -> Option<&(Vec<f32>, Option<Vec<f32>>)> {
+        self.0.get(name).filter(|_| expert.is_none())
+    }
+}
+
+impl HessianSource for HeldStatistics {
+    fn hessian(&self, name: &str, expert: Option<usize>) -> Result<Option<Vec<f32>>> {
+        Ok(self.held(name, expert).map(|(hessian, _)| hessian.clone()))
+    }
+
+    fn cross(&self, name: &str, expert: Option<usize>) -> Result<Option<Vec<f32>>> {
+        Ok(self.held(name, expert).and_then(|(_, cross)| cross.clone()))
+    }
+
+    fn covers(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+}
+
 /// A checkpoint the GGUF was made from, read in place of the GGUF's tensors where it holds them: its NVFP4 stacks
 /// written as stored, in llama.cpp's NVFP4 blocks with their experts' second-level scales beside them as
 /// `<weight>.scale` (`[experts]` F32) unless a rule names another type, and those and tensors it stores in other formats
@@ -280,6 +308,46 @@ pub struct RequantizePlan {
     pub report_hessians: Option<Box<dyn HessianSource>>,
     /// The checkpoint the source was made from, read in place of its tensors where it holds them.
     pub checkpoint: Option<Box<dyn CheckpointSource>>,
+}
+
+impl RequantizePlan {
+    /// Fails where a rule names a type a tensor of `header` cannot be, as writing it would.
+    pub fn check(&self, header: &Header) -> Result<()> {
+        for name in &header.tensor_order {
+            plan_tensor(name, header, self)?;
+        }
+        Ok(())
+    }
+
+    /// The block type a rule gives tensor `name`, None where it stays as it is or a float; a type without error feedback
+    /// is an error.
+    pub fn feedback_type(&self, name: &str, header: &Header) -> Result<Option<GgufType>> {
+        let ty = plan_tensor(name, header, self)?.target;
+        if let Some(ty) = ty.filter(|ty| !takes_hessians(*ty)) {
+            return Err(no_feedback(name, ty));
+        }
+        Ok(ty.filter(|ty| super::gptq::supports(*ty)))
+    }
+}
+
+fn no_feedback(name: &str, ty: GgufType) -> inference_tensor::Error {
+    inference_tensor::Error::Msg(format!(
+        "{name}: {ty:?} has no GPTQ error feedback: name another type for it, or leave its Hessian out"
+    ))
+}
+
+/// `<regex>=<type>` rules, the first a tensor's name matches setting its type.
+pub fn tensor_rules(rules: &[String]) -> Result<Vec<(Regex, GgufType)>> {
+    let parse = |rule: &String| {
+        let (pattern, ty) = rule.rsplit_once('=').ok_or_else(|| {
+            inference_tensor::Error::Msg(format!("`{rule}` is not `<regex>=<type>`"))
+        })?;
+        Ok((
+            Regex::new(pattern).map_err(inference_tensor::Error::wrap)?,
+            writable_type(ty)?,
+        ))
+    };
+    rules.iter().map(parse).collect()
 }
 
 #[derive(Debug, Default)]
@@ -623,7 +691,7 @@ fn gptq_tensor(
         .collect::<Result<Vec<_>>>()?;
     // experts with their own Hessians run together on the GPU, as many at once as their stacked factors and rows fit
     // GPTQ_BATCH_BYTES; elsewhere side by side, each factoring its own
-    // (GPTAQ's residual term takes a matrix the factor's size)
+    // (GPTAQ's drift map is a matrix the factor's size)
     let has_cross = cross.is_some() || per_expert_cross.iter().any(Option::is_some);
     let matrices = if has_cross { 2 } else { 1 };
     let batch = (GPTQ_BATCH_BYTES / (4 * (matrices * cols * cols + 3 * per))).clamp(1, experts);
@@ -1113,9 +1181,7 @@ pub fn requantize_source(
         covered.then_some((t.name, ty))
     });
     if let Some((name, ty)) = fed_nothing {
-        inference_tensor::bail!(
-            "{name}: {ty:?} has no GPTQ error feedback: name another type for it, or leave its Hessian out"
-        );
+        return Err(no_feedback(name, ty));
     }
     let mut reuse = plan
         .reuse

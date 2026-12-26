@@ -46,6 +46,7 @@ pub(crate) fn ensure_type_kernels_by_name(name: &str) -> std::result::Result<(),
     };
     open()
 }
+pub mod gptaq;
 pub mod gptq;
 #[cfg(feature = "cuda")]
 mod gptq_cuda;
