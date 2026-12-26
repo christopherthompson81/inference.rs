@@ -68,6 +68,7 @@ let model = inference::ModelBuilder::new("google/gemma-4-E4B-it")
 | MTP | Qwen3.5 (dense and MoE), Qwen3.8, Qwen3.8-Flash-Next | Built into the checkpoint (`--mtp`), or a GGUF head file | Supported with paged attention |
 | MTP | ERNIE 4.5 MoE | Built into the checkpoint (`--mtp`) | Supported with paged attention |
 | MTP | Ling 3.0, 3.1 and 3.2, text and VL | Built into the checkpoint (`--mtp`) | Supported with paged attention |
+| MTP | NemoChonk | Built into the checkpoint (`--mtp`), or a GGUF head file | Supported with paged attention |
 | DSpark | DeepSeek V4 and V4.1 | Built into the checkpoint (`--mtp`), or beside it (`--mtp-checkpoint`) | Supported with paged attention |
 | DFlash | HunyuanOCR | The checkpoint's `dflash/` directory (`--mtp-model`) | Supported with paged attention |
 | DFlash / DFlash 2 / DSpark / DSpine | Qwen3.5, Qwen3.8, Qwen3.8-Flash-Next, Inkling 2 (DFlash 2) | DFlash, DSpark and DSpine draft checkpoints (`--mtp-model`) | Supported with paged attention |
@@ -151,6 +152,18 @@ inference serve -m inclusionAI/Ling-3.0-tiny-base --mtp
 
 On an RTX 3090 with a Q4_K_M GGUF of that model, it accepts about 96% of drafts and decodes at about 195 tok/s against 143
 without MTP.
+
+## Built-in MTP layer (NemoChonk)
+
+NemoChonk's one MTP layer drafts chains of three tokens from the target's normalized last hidden state, which is what
+`--mtp-n-predict` defaults to. `--mtp` loads it from Mistral's checkpoint, from a UQFF written with `--mtp`, or from the
+separate head file llama.cpp's converter writes, listed after the model's GGUF:
+
+```bash
+inference serve --format gguf -m ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+  -f "NemoChonk-Nano-95B-A7B-Preview-Q2_K.gguf;mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf" \
+  --mtp
+```
 
 ## DFlash and DFlash 2 (Qwen3.5 / Qwen3.8 / Inkling 2)
 

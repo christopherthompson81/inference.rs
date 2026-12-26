@@ -335,6 +335,18 @@ inference serve --quant 4 \
   -m mistralai/Mistral-Small-3.2-24B-Instruct-2506
 ```
 
+## NemoChonk
+
+NemoChonk (`mistralai/NemoChonk-Nano-95B-A7B-Preview` and the 422B Flash) alternates recurrent and sparse-attention
+layers, each before a dense or a latent mixture-of-experts layer. It loads from Mistral's own files (`params.json`,
+`consolidated-*.safetensors`, `tekken.json`) or from llama.cpp's `nemochonk` GGUFs, with images when the checkpoint's
+tower or a `pixtral` projector GGUF is there. Mistral's files hold no chat template, so the built-in one, llama.cpp's
+transcription of Mistral's encoder, applies; its `reasoning_effort` is `low`, `high` (the default) or `max`.
+
+The Nano's experts take 25 to 50 GB, so a 24 GB card keeps them in host memory: see
+[MoE expert offload](/guides/perf/moe-expert-offload/). Its MTP layer drafts with `--mtp`
+([speculative decoding](/guides/perf/speculative-decoding/)).
+
 ## LLaVA chat templates
 
 Mistral-backed LLaVA checkpoints work with the default template. Vicuna-backed checkpoints need the Vicuna template:
