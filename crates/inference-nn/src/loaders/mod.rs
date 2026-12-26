@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use inference_quant::ShardedVarBuilder;
-use inference_tensor::DType;
+use inference_tensor::{DType, Device};
 
 use crate::attention::ATTENTION_CHUNK_SIZE;
 use crate::device_map::{AutoDeviceMapParams, DeviceMapper};
@@ -384,6 +384,10 @@ pub trait NormalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModelLoa
     fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
         Ok(true)
     }
+    /// [`Self::supports_paged_attention`] on `device`, for a model whose attention reads the paged cache on some only.
+    fn supports_paged_attention_on(&self, config: &str, _device: &Device) -> Result<bool> {
+        self.supports_paged_attention(config)
+    }
     /// The chat template of a family whose checkpoints ship none, used when the checkpoint and request give none.
     fn default_chat_template(&self, _config: &str) -> Option<String> {
         None
@@ -508,6 +512,10 @@ pub trait MultimodalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedMode
     }
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
     fn supports_paged_attention(&self, config: &str) -> bool;
+    /// [`Self::supports_paged_attention`] on `device`, for a model whose attention reads the paged cache on some only.
+    fn supports_paged_attention_on(&self, config: &str, _device: &Device) -> bool {
+        self.supports_paged_attention(config)
+    }
     fn supports_encoder_cache(&self, _config: &str) -> bool {
         false
     }

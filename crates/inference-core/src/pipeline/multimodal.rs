@@ -390,7 +390,7 @@ impl MultimodalLoader {
             paths.get_config_filename(),
         )?;
 
-        if !self.inner.supports_paged_attention(&config) {
+        if !self.inner.supports_paged_attention_on(&config, device) {
             paged_attn_config = None;
         }
         if device.is_vulkan() && paged_attn_config.is_some() {

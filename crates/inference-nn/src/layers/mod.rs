@@ -2200,12 +2200,12 @@ pub fn yarn_inv_freq_and_attention_factor(
     Ok((inv_freq, attention_factor))
 }
 
-// the flash kernels take the strided rope output as is; the eager kernels want it contiguous
-fn post_rope_output(mut x: Tensor) -> Result<Tensor> {
-    if !crate::utils::using_flash_attn() {
-        x = x.contiguous()?;
+// CUDA's flash kernels take the strided rope output as is; the eager kernels want it contiguous
+fn post_rope_output(x: Tensor) -> Result<Tensor> {
+    if x.device().is_cuda() && crate::utils::using_flash_attn() {
+        return Ok(x);
     }
-    Ok(x)
+    x.contiguous()
 }
 
 pub fn apply_rotary_preselected_qk(
@@ -3760,6 +3760,14 @@ mod tests {
     };
     use inference_tensor::{DType, Device, Tensor};
     use std::collections::HashSet;
+
+    #[test]
+    fn rope_output_is_contiguous_off_cuda() -> inference_tensor::Result<()> {
+        let strided = Tensor::zeros((1, 2, 3, 4), DType::F32, &Device::Cpu)?.transpose(1, 2)?;
+        assert!(!strided.is_contiguous());
+        assert!(super::post_rope_output(strided)?.is_contiguous());
+        Ok(())
+    }
 
     #[test]
     fn activations_parse_by_their_transformers_names() {

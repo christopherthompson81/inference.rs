@@ -15,7 +15,7 @@ use inference_nn::paged_attention::{
 };
 use inference_nn::utils::varbuilder_utils::DeviceForLoadTensor;
 use inference_quant::ShardedVarBuilder;
-use inference_tensor::DType;
+use inference_tensor::{DType, Device};
 use regex::Regex;
 
 use crate::lfm2_vl::{Lfm2VlModel, config::Config as Lfm2VlConfig};
