@@ -215,3 +215,18 @@ without graphs, so the check saves the failed captures and their warnings.
 With the fixes of Run 18: the EAGLE-3 drafter (CPU layers first and last) and Qwen3.5's MTP head draft for a split model,
 and their greedy tokens and logprobs are plain decoding's on the same split. Without PagedAttention kept, both loads fail as
 before. Speed is not measured, and automatic mapping was not run: no tiny model spills by itself.
+
+## Run 21 - 2026-12-25 23:12 to 23:15
+
+Is a drafter faster on a split? `inference serve -n 0:27` with an 8B Qwen3 Q4_K_M: 27 of 36 layers on a 24 GB CUDA card, 9
+on an 8-core CPU. Plain, then with the model's EAGLE-3 drafter (3 drafts), then plain with `--paged-attn on`. Two prompts,
+greedy, 200 tokens each, twice. Dev build, so the CPU layers are slower than a release build's.
+
+| | tok/s, decode | mean |
+|---|---|---|
+| plain | 19.0, 19.3, 17.5, 18.7 | 18.6 |
+| EAGLE-3 | 27.0, 24.5, 27.2, 25.1 | 26.0 |
+| plain, `--paged-attn on` | 18.5, 19.0, 18.3, 18.9 | 18.7 |
+
+Faster by 1.39, with 390 of 1212 drafts accepted (about one per step). One pair of model and drafter, one split: a MoE or a
+larger share on the CPU is unmeasured. The guide needs no correction; it now gives the number.
