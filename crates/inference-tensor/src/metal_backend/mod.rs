@@ -23,6 +23,16 @@ mod device;
 mod kernels;
 pub use device::{DeviceId, MetalDevice};
 
+// the gemm kernels step the batch by the stride before the matrix's, which means nothing on a dimension of 1
+fn matmul_strides(layout: &Layout) -> Vec<usize> {
+    let matrix = layout.dims().len() - 2;
+    std::iter::zip(layout.dims(), layout.stride())
+        .enumerate()
+        .filter(|&(i, (&dim, _))| i >= matrix || dim != 1)
+        .map(|(_, (_, &stride))| stride)
+        .collect()
+}
+
 pub fn buffer_o<'a>(buffer: &'a Buffer, l: &Layout, dtype: DType) -> BufferOffset<'a> {
     BufferOffset {
         buffer,
@@ -1765,10 +1775,10 @@ impl BackendStorage for MetalStorage {
             &self.device.kernels,
             dtype,
             (b, m, n, k),
-            lhs_l.stride(),
+            &matmul_strides(lhs_l),
             lhs_l.start_offset() * self.dtype.size_in_bytes(),
             &self.buffer,
-            rhs_l.stride(),
+            &matmul_strides(rhs_l),
             rhs_l.start_offset() * rhs.dtype.size_in_bytes(),
             &rhs.buffer,
             &buffer,
@@ -2600,6 +2610,28 @@ mod tests {
             let copy = packed.copy()?;
             assert!(!packed.same_storage(&copy));
             assert_eq!(bytes(&copy)?[..data.len()], data, "{dtype:?}");
+        }
+        Ok(())
+    }
+
+    // a transpose leaves the dimension of 1 a stride other than the batch's
+    #[test]
+    fn matmul_batches_over_a_dimension_of_one() -> Result<()> {
+        const BATCH: usize = 3;
+        const TOLERANCE: f32 = 1e-5;
+        let metal = Device::new_metal(0)?;
+        // one row takes the gemv kernel
+        for rows in [1, ROWS] {
+            let lhs = Tensor::randn(0f32, 1., (BATCH, rows, 1, COLS), &Device::Cpu)?;
+            let rhs = Tensor::randn(0f32, 1., (BATCH, COLS, 1, ROWS), &Device::Cpu)?;
+            let product = |device: &Device| -> Result<Tensor> {
+                let lhs = lhs.to_device(device)?.transpose(1, 2)?;
+                lhs.matmul(&rhs.to_device(device)?.transpose(1, 2)?)
+            };
+            let actual = product(&metal)?.to_device(&Device::Cpu)?;
+            let diff = (actual - product(&Device::Cpu)?)?.abs()?.max_all()?;
+            let diff = diff.to_scalar::<f32>()?;
+            assert!(diff < TOLERANCE, "{rows} rows: off by {diff}");
         }
         Ok(())
     }
