@@ -915,6 +915,7 @@ fn build_mtp_head(
     let layer = DecoderLayer {
         streams: None,
         gated_residuals: None,
+        parallel: false,
         self_attn,
         mlp,
         norms: LayerNorms {

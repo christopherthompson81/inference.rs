@@ -80,6 +80,7 @@ pub const SLIDING_ATTENTION: &str = "sliding_attention";
 const DEFAULT_ROPE_THETA: f32 = 10_000.0;
 const MERGED_GATE_UP_CHUNKS: usize = 2;
 const O_PROJ: &str = "o_proj";
+pub(crate) const LM_HEAD: &str = "lm_head";
 const EXL3_TRELLIS: &str = "trellis";
 const WEIGHT: &str = "weight";
 const COLUMN_LENGTH_EPS: f64 = 1e-7;
@@ -478,6 +479,8 @@ pub struct DecoderSpec {
     pub alibi: Option<Alibi>,
     /// The RoPE sliding layers take instead, as Gemma 3's local layers do.
     pub local_rope: Option<RopeKind>,
+    /// A table of `max_position_embeddings` learned positions, by this name in the stack, added to the embeddings.
+    pub learned_positions: Option<&'static str>,
     pub attention_temperature: Option<AttentionTemperature>,
     pub output_gate: Option<OutputGate>,
     /// The sliding layers' heads, where they have their own count (Laguna, Step-3.5).
@@ -505,6 +508,8 @@ pub struct DecoderSpec {
     /// The q/k norms' kind, when not the layer norms'.
     pub qk_norm_kind: Option<NormKind>,
     pub norm_names: NormNames,
+    /// The feed-forward reads the layer's input through `pre_ffn`, not what the attention left (GPT-NeoX).
+    pub parallel_residual: bool,
     pub module_names: ModuleNames,
     pub o_bias: bool,
     /// The attention output projection's name, when not `o_proj`.
@@ -542,6 +547,8 @@ pub struct DecoderSpec {
     pub experts_name: Option<&'static str>,
     pub group_experts: Option<GroupExpertsSpec>,
     pub latent_experts: Option<LatentExpertsSpec>,
+    /// The output head's name, when not `lm_head`.
+    pub lm_head_name: Option<&'static str>,
     pub lm_head_bias: bool,
     pub head_weights: HeadWeights,
     /// A decision head after the stack (vllm-decision2); the model then outputs the normed hidden states.
@@ -820,7 +827,12 @@ impl DecoderSpec {
             norm: self.norm,
             last_norm_kind: self.last_norm_kind,
             norm_names: self.norm_names,
+            parallel_residual: self.parallel_residual,
             module_names: self.module_names,
+            learned_positions: self.learned_positions.map(|name| PositionTable {
+                name,
+                rows: self.max_position_embeddings,
+            }),
             embed_scale: self.embed_scale,
             embed_norm: self.embed_norm,
             gated_residuals: self.gated_residuals.as_ref(),
@@ -1147,6 +1159,25 @@ pub trait LayerBuilder: Sync {
     ) -> Result<(Self::Attention, Self::Ffn)>;
 }
 
+/// Learned absolute positions, by their name in the stack.
+#[derive(Clone, Copy, Debug)]
+pub struct PositionTable {
+    pub name: &'static str,
+    pub rows: usize,
+}
+
+impl PositionTable {
+    fn load(self, hidden_size: usize, vb_m: &ShardedVarBuilder) -> Result<Tensor> {
+        vb_m.pp(self.name).get((self.rows, hidden_size), WEIGHT)
+    }
+}
+
+// each token's row of `table`, by its place in `positions` over the flattened batch
+fn add_positions(xs: &Tensor, table: &Tensor, positions: &Tensor) -> Result<Tensor> {
+    let rows = table.index_select(&positions.flatten_all()?, 0)?;
+    xs + rows.reshape(xs.shape())?.to_dtype(xs.dtype())?
+}
+
 /// What the stack itself reads from a config, apart from its layers.
 #[derive(Clone, Copy)]
 pub struct StackShape<'a> {
@@ -1162,7 +1193,9 @@ pub struct StackShape<'a> {
     pub norm: NormKind,
     pub last_norm_kind: Option<NormKind>,
     pub norm_names: NormNames,
+    pub parallel_residual: bool,
     pub module_names: ModuleNames,
+    pub learned_positions: Option<PositionTable>,
     pub embed_scale: Option<f64>,
     pub embed_norm: bool,
     pub gated_residuals: Option<&'a GatedResiduals>,
@@ -2172,7 +2205,8 @@ pub fn stop_after_layer(layer: usize) -> CalibrationStop {
     CalibrationStop(CALIBRATION_STOP.with(|stop| stop.replace(layer)))
 }
 
-/// Pre-norm residual attention then feed-forward, the sandwich of Gemma 2 and GLM4, or Phi-2's parallel layer.
+/// Pre-norm residual attention then feed-forward, the sandwich of Gemma 2 and GLM4, or a parallel layer (Phi-2's with one
+/// norm, GPT-NeoX's with two).
 pub struct DecoderLayer<A, F> {
     pub self_attn: A,
     pub mlp: F,
@@ -2180,6 +2214,8 @@ pub struct DecoderLayer<A, F> {
     pub streams: Option<LayerStreams>,
     /// How the attention's and the feed-forward's outputs join the stream, in place of plain adds.
     pub gated_residuals: Option<[GatedResidual; 2]>,
+    /// The feed-forward reads the layer's input through `pre_ffn`.
+    pub parallel: bool,
 }
 
 impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
@@ -2241,6 +2277,13 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
                 .forward_in_layer(&normed, residual, ctx.token_experts())?;
             return (xs + mlp_out)? + residual;
         };
+        if self.parallel {
+            let mlp_in = pre_ffn.forward(residual)?;
+            let mlp_out = self
+                .mlp
+                .forward_in_layer(&mlp_in, residual, ctx.token_experts())?;
+            return (xs + mlp_out)? + residual;
+        }
         let Some((post_attn, post_ffn)) = &self.norms.post else {
             let layer_input = residual;
             let (residual, normed) = pre_ffn.forward_add(&xs, residual)?;
@@ -2291,6 +2334,7 @@ pub struct DecoderStack<A = AttentionBlock, F = Ffn> {
     module_names: ModuleNames,
     embed_scale: Option<f64>,
     embed_norm: Option<Norm>,
+    learned_positions: Option<(PositionTable, Tensor)>,
     dtype: DType,
     sliding_window: Option<usize>,
     has_full_layers: bool,
@@ -2342,6 +2386,7 @@ pub fn build_layer<B: LayerBuilder>(
             .streams
             .map(|spec| LayerStreams::new(spec, shape, load, &vb))
             .transpose()?,
+        parallel: shape.parallel_residual,
         gated_residuals: shape
             .gated_residuals
             .map(|spec| -> Result<_> {
@@ -2482,6 +2527,7 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             quantization_config: shape.quantization_config.clone(),
             vocab_size: shape.vocab_size,
             embed_dim: shape.embed_dim.unwrap_or(shape.hidden_size),
+            learned_positions: shape.learned_positions,
             hidden_size: shape.hidden_size,
             head: None,
             planes: Default::default(),
@@ -2596,6 +2642,13 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                 Norm::new(NormKind::RmsNoWeight, embed_dim, shape.rms_norm_eps, vb)
             })
             .transpose()?;
+        let learned_positions = shape
+            .learned_positions
+            .map(|table| {
+                let vb = mapper.set_nm_device(vb_m.clone(), false);
+                Ok::<_, inference_tensor::Error>((table, table.load(shape.hidden_size, &vb)?))
+            })
+            .transpose()?;
         let streams = shape
             .streams
             .map(|spec| {
@@ -2638,6 +2691,7 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             module_names: shape.module_names,
             embed_scale: shape.embed_scale,
             embed_norm,
+            learned_positions,
             dtype,
             sliding_window: shape.sliding_window(),
             has_full_layers: shape.window_keeps_prompt
@@ -2799,6 +2853,12 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                 "this decoder stack was loaded to stream its layers, and holds none to run"
             );
         }
+        if let Some((_, table)) = &self.learned_positions {
+            let Some(positions) = ctx.text_positions(xs.device(), xs.dim(1)?)? else {
+                inference_tensor::bail!("learned positions count a text's tokens");
+            };
+            xs = add_positions(&xs, table, positions)?;
+        }
         xs = self.spread(xs)?;
         let passes = (0..self.loops.count).flat_map(|_| self.layers.iter().enumerate());
         for (kv_layer, (i, layer)) in passes.enumerate() {
@@ -2860,6 +2920,9 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
         let modules = self.module_names;
         if !self.embeds_only {
             uvb_m.pp(modules.embed_tokens).add(&self.embed_tokens);
+        }
+        if let Some((table, weight)) = &self.learned_positions {
+            uvb_m.pp(table.name).add_tensor(WEIGHT, weight.clone());
         }
         self.norm.add_residual(&uvb_m.pp(self.norm_names.last));
         if let Some(StackStreams { spec, head }) = &self.streams {
@@ -2940,7 +3003,7 @@ impl CausalLm {
         let mut model = Self::new_inner(
             spec,
             vb.pp(spec.module_names.model),
-            vb.pp("lm_head"),
+            vb.pp(spec.lm_head_name.unwrap_or(LM_HEAD)),
             is_gptx,
             normal_loading_metadata,
             attention_mechanism,

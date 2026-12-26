@@ -2752,7 +2752,7 @@ pub enum Activation {
     #[default]
     #[serde(alias = "gelu")]
     Gelu,
-    #[serde(alias = "gelu_new")]
+    #[serde(alias = "gelu_new", alias = "gelu_fast")]
     NewGelu,
     Relu,
     Relu2,

@@ -611,6 +611,8 @@ fn stack_shape<'a>(cfg: &'a CogVlmConfig, layer_windows: &'a [Option<usize>]) ->
         norm: NormKind::Rms,
         last_norm_kind: None,
         norm_names: NormNames::PRE,
+        parallel_residual: false,
+        learned_positions: None,
         module_names: ModuleNames::HF,
         embed_scale: None,
         embed_norm: false,

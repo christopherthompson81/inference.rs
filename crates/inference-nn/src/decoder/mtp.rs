@@ -459,6 +459,7 @@ impl MtpHead<StandardMtpBlock> {
                 let layer = DecoderLayer {
                     streams: None,
                     gated_residuals: None,
+                    parallel: spec.parallel_residual,
                     self_attn,
                     mlp,
                     norms: LayerNorms {

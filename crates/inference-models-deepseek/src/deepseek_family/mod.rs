@@ -575,6 +575,8 @@ fn family_shape<'a, C>(
         norm: NormKind::Rms,
         last_norm_kind: None,
         norm_names: NormNames::PRE,
+        parallel_residual: false,
+        learned_positions: None,
         module_names,
         embed_scale: cfg.embed_scale,
         embed_norm: false,
@@ -798,6 +800,7 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
         },
         streams: None,
         gated_residuals: None,
+        parallel: false,
     };
     let shared_norm_vb = names
         .final_norm

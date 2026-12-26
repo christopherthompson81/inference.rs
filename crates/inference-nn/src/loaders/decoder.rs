@@ -12,19 +12,22 @@ use super::{
     language_model_pack_factors, moe_prompt_activation_bytes_per_token,
 };
 use crate::{
-    decoder::{DecoderSpec, EXPERTS, MlpKind, ModuleNames, MoeSpec, MtpPlace},
+    decoder::{DecoderSpec, EXPERTS, LM_HEAD, MlpKind, ModuleNames, MoeSpec, MtpPlace, NormKind},
     moe::ExpertProjNames,
     paged_attention::{ModelConfigLike, ModelConfigMetadata, WindowedModelConfig},
 };
 
 const O_PROJ: &str = "o_proj";
-const LM_HEAD: &str = "lm_head";
 const MTP_NORMS: usize = 3;
 
-/// Implements the loader traits of `$loader` through `$config`'s `from_json` and `decoder_spec`.
+/// Implements the loader traits of `$loader` through `$config`'s `from_json` and `decoder_spec`; `$place` takes them, the
+/// spec and the weights, to the spec and weights as the checkpoint at hand has them.
 #[macro_export]
 macro_rules! decoder_loader {
     ($loader:ident, $config:ty) => {
+        $crate::decoder_loader!($loader, $config, |_: &$config, spec, vb| (spec, vb));
+    };
+    ($loader:ident, $config:ty, $place:expr) => {
         impl $loader {
             fn spec(config: &str) -> anyhow::Result<$crate::decoder::DecoderSpec> {
                 Ok(<$config>::from_json(config)?.decoder_spec()?)
@@ -40,12 +43,10 @@ macro_rules! decoder_loader {
                 attention: $crate::paged_attention::AttentionImplementation,
             ) -> anyhow::Result<Box<dyn $crate::model::NormalModel + Send + Sync>> {
                 let is_gptx = self.is_gptx_for(config, &metadata)?;
+                let config = <$config>::from_json(config)?;
+                let (spec, vb) = ($place)(&config, config.decoder_spec()?, vb);
                 Ok(Box::new(<$crate::decoder::CausalLm>::new(
-                    &Self::spec(config)?,
-                    vb,
-                    is_gptx,
-                    metadata,
-                    attention,
+                    &spec, vb, is_gptx, metadata, attention,
                 )?))
             }
 
@@ -136,14 +137,31 @@ fn embeddings(spec: &DecoderSpec) -> String {
     format!("{}.{}", names.model, names.embed_tokens)
 }
 
+fn head(spec: &DecoderSpec) -> &'static str {
+    spec.lm_head_name.unwrap_or(LM_HEAD)
+}
+
+fn mlp_projections(spec: &DecoderSpec) -> String {
+    match spec.mlp {
+        MlpKind::Plain { projections, .. } => projections.each_ref().map(|to| to.name).join("|"),
+        _ => any_of(spec.module_names.mlp),
+    }
+}
+
 fn any_of(names: ExpertProjNames) -> String {
     format!("{}|{}|{}", names.gate, names.up, names.down)
 }
 
 pub fn spec_promoted_isq(spec: &DecoderSpec) -> Result<Vec<Regex>> {
+    let names = spec.module_names;
     isq_regexes(&[
-        format!(r"^{}\.weight$", regex::escape(&embeddings(spec))),
-        format!(r"^{LM_HEAD}\.(weight|bias)$"),
+        // a base model's checkpoint may leave the stack's prefix out
+        format!(
+            r"^({}\.)?{}\.weight$",
+            regex::escape(names.model),
+            regex::escape(names.embed_tokens)
+        ),
+        format!(r"^{}\.(weight|bias)$", head(spec)),
     ])
 }
 
@@ -181,7 +199,7 @@ fn modules_within(spec: &DecoderSpec) -> Vec<String> {
     attention.extend(spec.output_gate.map(|gate| gate.proj));
     let mut modules = vec![
         format!(r"{}\.({})", names.self_attn, attention.join("|")),
-        format!(r"{}\.({})", names.ffn, any_of(names.mlp)),
+        format!(r"{}\.({})", names.ffn, mlp_projections(spec)),
     ];
     if spec.value_experts.is_some() {
         modules.push(format!(r"{}\.v_experts(\.\d+)?", names.self_attn));
@@ -217,16 +235,18 @@ fn modules_within(spec: &DecoderSpec) -> Vec<String> {
 pub fn spec_expert_isq(spec: &DecoderSpec) -> Result<Vec<Regex>> {
     // a stack of experts may be a tensor without `.weight`
     let within = experts_within(spec).into_iter();
+    let layers = regex::escape(spec.module_names.layers);
     let patterns: Vec<_> = within
-        .map(|name| format!(r"layers\.(\d+)\.{name}(\.(weight|bias))?$"))
+        .map(|name| format!(r"{layers}\.(\d+)\.{name}(\.(weight|bias))?$"))
         .collect();
     isq_regexes(&patterns)
 }
 
 pub fn spec_layer_isq(spec: &DecoderSpec) -> Result<Vec<Regex>> {
-    let mut patterns = vec![format!(r"{LM_HEAD}\.(weight|bias)$")];
+    let layers = regex::escape(spec.module_names.layers);
+    let mut patterns = vec![format!(r"{}\.(weight|bias)$", head(spec))];
     let within = modules_within(spec).into_iter();
-    patterns.extend(within.map(|name| format!(r"layers\.(\d+)\.{name}\.(weight|bias)$")));
+    patterns.extend(within.map(|name| format!(r"{layers}\.(\d+)\.{name}\.(weight|bias)$")));
     if let Some(mtp) = spec.mtp.filter(|mtp| mtp.place == MtpPlace::Root) {
         patterns.push(format!(r"^{}\.weight$", regex::escape(mtp.projection)));
     }
@@ -245,15 +265,27 @@ pub fn spec_non_mapped_bytes(
     let (embed_pack, head_pack) = language_model_pack_factors(
         quantization,
         &format!("{}.weight", embeddings(spec)),
-        &format!("{LM_HEAD}.weight"),
+        &format!("{}.weight", head(spec)),
         tied,
         dtype,
         pack,
     )?;
     let rows = spec.hidden_size * spec.vocab_size;
     let head = if tied { 0 } else { rows / head_pack };
-    let ends = (rows / embed_pack + head + spec.hidden_size) * dtype.size_in_bytes();
+    let positions = match spec.learned_positions {
+        Some(_) => spec.max_position_embeddings * spec.hidden_size,
+        None => 0,
+    };
+    let norm = spec.hidden_size + norm_bias(spec);
+    let ends = (rows / embed_pack + head + positions + norm) * dtype.size_in_bytes();
     Ok(ends + mtp_bytes(spec, dtype, pack))
+}
+
+fn norm_bias(spec: &DecoderSpec) -> usize {
+    match spec.norm {
+        NormKind::Layer => spec.hidden_size,
+        _ => 0,
+    }
 }
 
 fn mtp_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> usize {
@@ -317,7 +349,8 @@ fn block_bytes(
     pack: PackFactor,
 ) -> usize {
     let hidden = spec.hidden_size;
-    let mut elems = block_shape(spec, (heads, kv_heads), moe).elems(pack);
+    let shape = block_shape(spec, (heads, kv_heads), moe);
+    let mut elems = shape.elems(pack) + shape.norms * norm_bias(spec);
     // the shape's v and output projections are as wide as `head_dim`
     for heads in [heads, kv_heads] {
         elems -= hidden * heads * spec.head_dim / pack - hidden * heads * spec.value_width() / pack;

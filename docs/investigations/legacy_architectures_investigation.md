@@ -57,7 +57,7 @@ doing once before that group, not in each.
 **Implication:** Flint and Mellum 2 are tables over what is there. GPT-2 and GPT-NeoX need the four options above. The rows
 marked with a dash need none, by reading alone: no weights were run for them.
 
-## Run 2 - 2026-12-26 02:03
+## Run 2 - 2026-12-26 01:58
 
 **Question:** do the tiny Flint and Mellum 2 checkpoints score the same in their reference and in llama.cpp, so that the
 goldens can be trusted?
@@ -72,7 +72,7 @@ never leaves that much. It takes the 0.001 of the other softmaxed routers now.
 
 **Implication:** both goldens hold; next, our engine against them.
 
-## Run 3 - 2026-12-26 02:00
+## Run 3 - 2026-12-26 01:59
 
 **Question:** does our engine score both as their references do, on the CPU, CUDA and Vulkan, from safetensors and from the
 GGUF alone, paged, batched, drafting, and does our converter write llama.cpp's bytes?
@@ -86,7 +86,7 @@ layer: `spec_layer_bytes` never counted `DecoderSpec::sinks`.
 
 **Implication:** count them; no existing model's pinned size moves (19 sizing tests of three family crates pass).
 
-## Run 4 - 2026-12-26 02:15
+## Run 4 - 2026-12-26 02:07
 
 **Question:** do real checkpoints score as in llama.cpp on the same file (README.md, 512-token chunks, the 3090)?
 
@@ -108,3 +108,66 @@ Flint's +1.96% sat too near the 2% tolerance, so against 8 chunks of llama.cpp's
 
 **Implication:** Flint's gap is what two backends differ by at 2 bits, not a fault. The full Flint (40B) was not run: no
 quantization of it is under 10 GB.
+
+## Run 5 - 2026-12-26 01:51
+
+**Question:** do the tiny GPT-2, ruGPT-3 XL and GPT-NeoX checkpoints score the same in transformers and llama.cpp?
+
+**Command:** `published_tiny_reference.py ... --only` `gpt2`, `rugpt3xl`, `gpt_neox`, `gpt_neox_sequential`.
+
+**Finding:** same tokens in all four; the largest difference is 1.4e-3, 1.2e-3, 2.0e-3 and 2.0e-3, where Flint and Mellum 2 get
+2e-6. llama.cpp reads GELU from a table in half precision, in its tanh form, which for GPT-NeoX is not the model's (exact
+GELU). llama.cpp's converter fails on GPT-NeoX with the installed transformers, which moves `rotary_pct` out of its sight; the
+script hands it the file's own fields, as for two other families. ruGPT-3 XL's reference is transformers' GPT-2 with the
+weights renamed, with `sparse_mode` off: its published code attends sparsely on every other layer, which llama.cpp and we
+do not.
+
+**Implication:** transformers' scores are the goldens.
+
+## Run 6 - 2026-12-26 02:14
+
+**Question:** do the shared options run these four on every backend, and does every model already on the shared decoder
+score as before?
+
+**Command:** all of `published_tiny::` and `gguf_sweep_tiny::`, the GGUF crate's tests, the sizing tests of three family crates and
+the UQFF tests of `inference-quant`, with `--features cuda`.
+
+**Finding:** 239 of 241 pass, every model among them. The two failures: our converter named a file type for GPT-NeoX, which llama.cpp's
+does not, and the sizing test took a projection's bias for one it should not match. Both pass once fixed.
+
+## Run 7 - 2026-12-26 02:18
+
+**Question:** do GPT-2 (124M) and Pythia 160M score and convert as their references do?
+
+**Command:** `causal_lm_parity.py` on the safetensors (f32, CPU); both converters and `hf_gguf_compare.py`; both perplexities on the
+converted files.
+
+**Finding:** both GGUFs match llama.cpp's in every metadata key and tensor. GPT-2: KL 3.7e-07 from transformers, same 24 greedy tokens,
+PPL 2.5741 for llama.cpp's 2.5970. Pythia: same greedy tokens, but KL 1.7e-03, past the script's 1e-4, and PPL 2.2290 for 1.8278.
+
+**Implication:** something separates Pythia from its tiny twin.
+
+## Run 8 - 2026-12-26 02:28
+
+**Question:** what separates Pythia's scores from both references?
+
+**Command:** the safetensors against transformers with fewer layers, other `rotary_pct`, tanh GELU, and with transformers' own q, k or v
+rounded; then 8 chunks of llama.cpp's CUDA scores (`--kl-divergence-base`) against each dtype and device.
+
+**Finding:** the drift is there with one layer, from the second token on, whatever the rotation or GELU. Rounding transformers' own keys
+to f16 gives the same drift (KL 1.4e-03; for GPT-2 1e-07), and our CPU cache keeps keys in f16. On the 8 chunks:
+
+| Run | PPL | KLD from llama.cpp's CUDA |
+| --- | --- | --- |
+| llama.cpp, CUDA | 30.82 | 0 |
+| llama.cpp, CPU | 23.82 | 0.306 |
+| ours, CUDA f32 | 23.81 | 0.306 |
+| ours, CUDA f16 | 23.88 | 0.313 |
+| ours, CPU f32 | 23.86 | 0.308 |
+| ours, CUDA bf16 (`auto`) | 37.44 | 0.771 |
+
+transformers on 4 chunks: PPL 29.6 in f32, 84.1 in bf16, NaN in f16.
+
+**Implication:** the port is right: f32 and f16 agree with llama.cpp's CPU, and llama.cpp's CUDA run is the one that is off. Pythia's
+keys do not survive bf16 in any engine tried, and `auto` picks bf16 on CUDA. The guide says to pass `--dtype f16`; an `auto`
+that a family can turn away from bf16 would be a change of its own.
