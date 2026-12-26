@@ -12,6 +12,12 @@ use super::k_quants::{BlockQ5K, BlockQ6K, QK_K};
 use super::k_quants::{BlockQ8_0, QK8_0};
 
 #[cfg(target_arch = "aarch64")]
+use super::GgmlType;
+#[cfg(target_arch = "aarch64")]
+use super::act32::ActQ8_0;
+#[cfg(target_arch = "aarch64")]
+use super::repack_neon::{matmul_x8, vec_dot_8};
+#[cfg(target_arch = "aarch64")]
 use half::f16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,25 +203,6 @@ pub(crate) struct BlockQ6Kx8 {
 #[cfg(target_arch = "aarch64")]
 const _: () = assert!(std::mem::size_of::<BlockQ6Kx8>() == 1680);
 
-#[cfg(target_arch = "aarch64")]
-#[derive(
-    Clone,
-    Copy,
-    zerocopy::FromBytes,
-    zerocopy::IntoBytes,
-    zerocopy::KnownLayout,
-    zerocopy::Immutable,
-)]
-#[repr(C)]
-pub(crate) struct BlockQ8Kx4 {
-    pub(crate) d: [f32; 4],
-    pub(crate) qs: [i8; QK_K * 4],
-    pub(crate) bsums: [i16; QK_K / 4],
-}
-
-#[cfg(target_arch = "aarch64")]
-const _: () = assert!(std::mem::size_of::<BlockQ8Kx4>() == 1168);
-
 pub(crate) fn try_matmul_f32(
     storage: &dyn QuantizedType,
     packed: &PackedCache,
@@ -226,7 +213,7 @@ pub(crate) fn try_matmul_f32(
     #[cfg(target_arch = "aarch64")]
     {
         let Some(kind) = PackedKind::select(storage.dtype(), mkn) else {
-            return Ok(false);
+            return Ok(super::repack_neon::matmul_compact(storage, mkn, lhs, dst));
         };
         let packed = packed.get_or_init(kind, || kind.pack(storage, mkn.2));
         kind.matmul(mkn, lhs, packed, dst)?;
@@ -240,7 +227,7 @@ pub(crate) fn try_matmul_f32(
             return Ok(super::repack_x86::matmul_compact(storage, mkn, lhs, dst));
         }
         let dtype = storage.dtype();
-        let lhs_q = super::repack_x86::quantize_lhs(lhs, m, k);
+        let lhs_q = super::act32::quantize_lhs(lhs, m, k);
         if m >= 32 && dtype == super::GgmlDType::Q4K && super::repack_x86::amx_available() {
             let tiles = packed
                 .x86_amx
@@ -270,19 +257,14 @@ impl PackedKind {
         let features = crate::cpu::features::get();
         let has_dotprod_gemv = features.dotprod && m == 1;
         let has_tiled_matmul = (features.dotprod || features.i8mm) && m >= 4 && m.is_multiple_of(4);
+        let tiles_k = features.dotprod && n.is_multiple_of(8);
         match dtype {
             GgmlDType::Q4_0 if n.is_multiple_of(4) && (has_dotprod_gemv || has_tiled_matmul) => {
                 Some(Self::Q4_0x4)
             }
-            GgmlDType::Q4K if n.is_multiple_of(8) && (has_dotprod_gemv || has_tiled_matmul) => {
-                Some(Self::Q4Kx8)
-            }
-            GgmlDType::Q5K if n.is_multiple_of(8) && (has_dotprod_gemv || has_tiled_matmul) => {
-                Some(Self::Q5Kx8)
-            }
-            GgmlDType::Q6K if n.is_multiple_of(8) && (has_dotprod_gemv || has_tiled_matmul) => {
-                Some(Self::Q6Kx8)
-            }
+            GgmlDType::Q4K if tiles_k => Some(Self::Q4Kx8),
+            GgmlDType::Q5K if tiles_k => Some(Self::Q5Kx8),
+            GgmlDType::Q6K if tiles_k => Some(Self::Q6Kx8),
             GgmlDType::Q8_0 if n.is_multiple_of(4) && (has_dotprod_gemv || has_tiled_matmul) => {
                 Some(Self::Q8_0x4)
             }
@@ -322,7 +304,7 @@ impl PackedKind {
                 let blocks = unsafe {
                     std::slice::from_raw_parts(storage.as_ptr() as *const BlockQ5K, total_blocks)
                 };
-                PackedStorage::Q5Kx8(pack_to_q5kx8(blocks, n, interleave))
+                PackedStorage::Q5Kx8(pack_to_q5kx8(blocks, n))
             }
             #[cfg(target_arch = "aarch64")]
             Self::Q6Kx8 => {
@@ -331,7 +313,7 @@ impl PackedKind {
                 let blocks = unsafe {
                     std::slice::from_raw_parts(storage.as_ptr() as *const BlockQ6K, total_blocks)
                 };
-                PackedStorage::Q6Kx8(pack_to_q6kx8(blocks, n, interleave))
+                PackedStorage::Q6Kx8(pack_to_q6kx8(blocks, n))
             }
             #[cfg(target_arch = "aarch64")]
             Self::Q8_0x4 => {
@@ -367,15 +349,12 @@ impl PackedKind {
         }
         match (self, packed) {
             (Self::Q4Kx8, PackedStorage::Q4Kx8(v)) => {
-                let p = sub!(v, 8, QK_K);
-                if features.i8mm && mkn.0 >= 4 && mkn.0.is_multiple_of(4) {
-                    unsafe { super::neon::matmul_q4k_x8_i8mm(mkn, lhs, p, dst) }
-                } else {
-                    unsafe { super::k_quants::matmul_q4k_x8(mkn, lhs, p, dst) }
-                }
+                matmul_x8(mkn, lhs, sub!(v, 8, QK_K), dst, features.i8mm);
+                Ok(())
             }
             (Self::Q6Kx8, PackedStorage::Q6Kx8(v)) => {
-                super::neon::matmul_q6k_x8(mkn, lhs, sub!(v, 8, QK_K), dst)
+                matmul_x8(mkn, lhs, sub!(v, 8, QK_K), dst, features.i8mm);
+                Ok(())
             }
             (Self::Q8_0x4, PackedStorage::Q8_0x4(v)) => {
                 let p = sub!(v, 4, QK8_0);
@@ -408,19 +387,18 @@ impl PackedKind {
             }
             #[cfg(target_arch = "aarch64")]
             (Self::Q4Kx8, PackedStorage::Q4Kx8(packed)) => {
-                if features.i8mm && mkn.0 >= 4 {
-                    unsafe { super::neon::matmul_q4k_x8_i8mm(mkn, lhs, packed, dst) }
-                } else {
-                    unsafe { super::k_quants::matmul_q4k_x8(mkn, lhs, packed, dst) }
-                }
+                matmul_x8(mkn, lhs, packed, dst, features.i8mm);
+                Ok(())
             }
             #[cfg(target_arch = "aarch64")]
             (Self::Q5Kx8, PackedStorage::Q5Kx8(packed)) => {
-                super::neon::matmul_q5k_x8(mkn, lhs, packed, dst)
+                matmul_x8(mkn, lhs, packed, dst, features.i8mm);
+                Ok(())
             }
             #[cfg(target_arch = "aarch64")]
             (Self::Q6Kx8, PackedStorage::Q6Kx8(packed)) => {
-                super::neon::matmul_q6k_x8(mkn, lhs, packed, dst)
+                matmul_x8(mkn, lhs, packed, dst, features.i8mm);
+                Ok(())
             }
             #[cfg(target_arch = "aarch64")]
             (Self::Q8_0x4, PackedStorage::Q8_0x4(packed)) => {
@@ -437,7 +415,7 @@ impl PackedKind {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
+pub(super) fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
     debug_assert!(n.is_multiple_of(8));
     debug_assert_eq!(blocks.len() % n, 0);
     let k_blocks = blocks.len() / n;
@@ -470,11 +448,17 @@ fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
     packed
 }
 
+// Values of one row that lie together in a K-quant tile
 #[cfg(target_arch = "aarch64")]
-fn pack_to_q5kx8(blocks: &[BlockQ5K], n: usize, block_len: usize) -> Vec<BlockQ5Kx8> {
+const PACK_RUN: usize = 8;
+
+// The top bit of every 6-bit value's upper pair: flipped, the value is signed
+#[cfg(target_arch = "aarch64")]
+const Q6K_SIGN_BITS: u8 = 0b10_10_10_10;
+
+#[cfg(target_arch = "aarch64")]
+pub(super) fn pack_to_q5kx8(blocks: &[BlockQ5K], n: usize) -> Vec<BlockQ5Kx8> {
     debug_assert!(n.is_multiple_of(8));
-    debug_assert!((QK_K / 2).is_multiple_of(block_len));
-    debug_assert!((QK_K / 8).is_multiple_of(block_len));
     debug_assert_eq!(blocks.len() % n, 0);
     let k_blocks = blocks.len() / n;
     let n_groups = n / 8;
@@ -493,19 +477,19 @@ fn pack_to_q5kx8(blocks: &[BlockQ5K], n: usize, block_len: usize) -> Vec<BlockQ5
                 p.d[i] = s.d;
                 p.dmin[i] = s.dmin;
             }
-            for i in 0..(QK_K / 2 * 8) / block_len {
+            for i in 0..(QK_K / 2 * 8) / PACK_RUN {
                 let src_id = i % 8;
-                let src_offset = (i / 8) * block_len;
-                let dst_offset = i * block_len;
-                p.qs[dst_offset..dst_offset + block_len]
-                    .copy_from_slice(&src[src_id].qs[src_offset..src_offset + block_len]);
+                let src_offset = (i / 8) * PACK_RUN;
+                let dst_offset = i * PACK_RUN;
+                p.qs[dst_offset..dst_offset + PACK_RUN]
+                    .copy_from_slice(&src[src_id].qs[src_offset..src_offset + PACK_RUN]);
             }
-            for i in 0..(QK_K / 8 * 8) / block_len {
+            for i in 0..(QK_K / 8 * 8) / PACK_RUN {
                 let src_id = i % 8;
-                let src_offset = (i / 8) * block_len;
-                let dst_offset = i * block_len;
-                p.qh[dst_offset..dst_offset + block_len]
-                    .copy_from_slice(&src[src_id].qh[src_offset..src_offset + block_len]);
+                let src_offset = (i / 8) * PACK_RUN;
+                let dst_offset = i * PACK_RUN;
+                p.qh[dst_offset..dst_offset + PACK_RUN]
+                    .copy_from_slice(&src[src_id].qh[src_offset..src_offset + PACK_RUN]);
             }
             pack_k_scale_min_x8(&src.map(|s| &s.scales), &mut p.scales);
             packed.push(p);
@@ -515,10 +499,8 @@ fn pack_to_q5kx8(blocks: &[BlockQ5K], n: usize, block_len: usize) -> Vec<BlockQ5
 }
 
 #[cfg(target_arch = "aarch64")]
-fn pack_to_q6kx8(blocks: &[BlockQ6K], n: usize, block_len: usize) -> Vec<BlockQ6Kx8> {
+pub(super) fn pack_to_q6kx8(blocks: &[BlockQ6K], n: usize) -> Vec<BlockQ6Kx8> {
     debug_assert!(n.is_multiple_of(8));
-    debug_assert!((QK_K / 2).is_multiple_of(block_len));
-    debug_assert!((QK_K / 4).is_multiple_of(block_len));
     debug_assert_eq!(blocks.len() % n, 0);
     let k_blocks = blocks.len() / n;
     let n_groups = n / 8;
@@ -535,19 +517,20 @@ fn pack_to_q6kx8(blocks: &[BlockQ6K], n: usize, block_len: usize) -> Vec<BlockQ6
             for (i, s) in src.iter().enumerate() {
                 p.d[i] = s.d;
             }
-            for i in 0..(QK_K / 2 * 8) / block_len {
+            for i in 0..(QK_K / 2 * 8) / PACK_RUN {
                 let src_id = i % 8;
-                let src_offset = (i / 8) * block_len;
-                let dst_offset = i * block_len;
-                p.ql[dst_offset..dst_offset + block_len]
-                    .copy_from_slice(&src[src_id].ql[src_offset..src_offset + block_len]);
+                let src_offset = (i / 8) * PACK_RUN;
+                let dst_offset = i * PACK_RUN;
+                p.ql[dst_offset..dst_offset + PACK_RUN]
+                    .copy_from_slice(&src[src_id].ql[src_offset..src_offset + PACK_RUN]);
             }
-            for i in 0..(QK_K / 4 * 8) / block_len {
+            for i in 0..(QK_K / 4 * 8) / PACK_RUN {
                 let src_id = i % 8;
-                let src_offset = (i / 8) * block_len;
-                let dst_offset = i * block_len;
-                p.qh[dst_offset..dst_offset + block_len]
-                    .copy_from_slice(&src[src_id].qh[src_offset..src_offset + block_len]);
+                let src_offset = (i / 8) * PACK_RUN;
+                let dst_offset = i * PACK_RUN;
+                for j in 0..PACK_RUN {
+                    p.qh[dst_offset + j] = src[src_id].qh[src_offset + j] ^ Q6K_SIGN_BITS;
+                }
             }
             for (col, s) in src.iter().enumerate() {
                 for j in 0..QK_K / 16 {
@@ -686,7 +669,6 @@ macro_rules! define_gemv_fused {
             parts: &[(&dyn QuantizedType, &PackedCache)],
             dsts: &mut [Vec<f32>],
         ) {
-            use super::GgmlType as _;
             let k_in_blocks = k / $qk;
 
             thread_local! {
@@ -765,9 +747,9 @@ define_gemv_fused!(
     gemv_fused_q4k,
     BlockQ4Kx8,
     Q4Kx8,
-    super::neon::vec_dot_8_q4k_q8k,
+    vec_dot_8::<BlockQ4Kx8>,
     8,
-    super::k_quants::BlockQ8K,
+    ActQ8_0,
     QK_K
 );
 #[cfg(target_arch = "aarch64")]
@@ -775,9 +757,9 @@ define_gemv_fused!(
     gemv_fused_q6k,
     BlockQ6Kx8,
     Q6Kx8,
-    super::neon::vec_dot_8_q6kx8_q8k,
+    vec_dot_8::<BlockQ6Kx8>,
     8,
-    super::k_quants::BlockQ8K,
+    ActQ8_0,
     QK_K
 );
 #[cfg(target_arch = "aarch64")]
@@ -862,7 +844,6 @@ macro_rules! define_indexed_gemv {
             topk: usize,
             dst: &mut [f32],
         ) {
-            use super::GgmlType as _;
             let k_in_blocks = k / $qk;
             let total_rows = n_experts * n_out;
             let ps = cache.get_or_init(kind, || kind.pack(storage, total_rows));
@@ -936,9 +917,9 @@ define_indexed_gemv!(
     indexed_gemv_q4k,
     BlockQ4Kx8,
     Q4Kx8,
-    super::neon::vec_dot_8_q4k_q8k,
+    vec_dot_8::<BlockQ4Kx8>,
     8,
-    super::k_quants::BlockQ8K,
+    ActQ8_0,
     QK_K
 );
 #[cfg(target_arch = "aarch64")]
@@ -946,9 +927,9 @@ define_indexed_gemv!(
     indexed_gemv_q6k,
     BlockQ6Kx8,
     Q6Kx8,
-    super::neon::vec_dot_8_q6kx8_q8k,
+    vec_dot_8::<BlockQ6Kx8>,
     8,
-    super::k_quants::BlockQ8K,
+    ActQ8_0,
     QK_K
 );
 #[cfg(target_arch = "aarch64")]

@@ -4,6 +4,8 @@ use crate::{
 use k_quants::*;
 use std::borrow::Cow;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod act32;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod avx;
 mod dummy_cuda;
@@ -16,6 +18,8 @@ pub mod k_quants;
 pub mod metal;
 pub mod q1_q2;
 pub mod repack;
+#[cfg(target_arch = "aarch64")]
+mod repack_neon;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod repack_x86;
 pub mod tq;
@@ -1477,7 +1481,7 @@ impl QTensor {
             let slice = cpu.as_slice::<f32>()?;
             let offset = lhs.layout().start_offset();
             let lhs_data = &slice[offset..offset + m * k];
-            let lhs_q = repack_x86::quantize_lhs(lhs_data, m, k);
+            let lhs_q = act32::quantize_lhs(lhs_data, m, k);
             let packs: Vec<&repack_x86::PackedX86> = ts
                 .iter()
                 .enumerate()
@@ -2014,7 +2018,7 @@ mod cpu_matmul_tests {
     // the K-quant kernels give each 32 activations their own scale too, where ggml's Q8_K gives 256 one; no whole
     // tiles make up 40 outputs, so the compact kernels run there at every row count
     #[test]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn k_quants_take_a_scale_per_32_activations() -> crate::Result<()> {
         use super::GgmlType;
         use super::k_quants::{BlockQ8_0, QK8_0};
@@ -2029,6 +2033,8 @@ mod cpu_matmul_tests {
             (GgmlDType::Q3K, 32),
             (GgmlDType::Q3K, 40),
             (GgmlDType::Q4K, 32),
+            #[cfg(target_arch = "aarch64")]
+            (GgmlDType::Q4K, 44),
             (GgmlDType::Q5K, 32),
             (GgmlDType::Q5K, 40),
             (GgmlDType::Q6K, 32),

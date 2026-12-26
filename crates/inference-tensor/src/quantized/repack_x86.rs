@@ -6,6 +6,10 @@
 //! the blocks' 5.5 bits, stored +16 (unsigned) and widened in the kernel. q2k and q3k tiles keep their 2-bit planes and
 //! integer scales, so they are the size of the blocks and serve one-row matmuls too.
 
+use super::act32::{
+    ActQ8_0, Q8_0_PER_SUPERBLOCK, compact_rows, get_scales_mins_k4, q3k_scales, quantize_lhs,
+    superblocks,
+};
 use super::k_quants::{
     BlockQ2K, BlockQ3K, BlockQ4K, BlockQ5_0, BlockQ5K, BlockQ6K, BlockQ8_0, QK_K, QK8_0,
 };
@@ -87,45 +91,6 @@ pub(crate) enum PackedX86 {
     Q8_0(Vec<TileQ8_0>),
 }
 
-const Q8_0_PER_SUPERBLOCK: usize = QK_K / QK8_0;
-
-// One superblock's 256 activations: eight 32-value q8_0 blocks, each with its scale and integer sum, and the sums of
-// its halves, which the 16-value subblocks of q2k, q3k and q6k read
-#[derive(Clone)]
-#[repr(C)]
-pub(crate) struct ActQ8_0 {
-    pub(crate) d: [f32; Q8_0_PER_SUPERBLOCK],
-    pub(crate) sums: [i32; Q8_0_PER_SUPERBLOCK],
-    pub(crate) half_sums: [i32; 2 * Q8_0_PER_SUPERBLOCK],
-    pub(crate) qs: [i8; QK_K],
-}
-
-impl ActQ8_0 {
-    const ZERO: Self = Self {
-        d: [0.0; Q8_0_PER_SUPERBLOCK],
-        sums: [0; Q8_0_PER_SUPERBLOCK],
-        half_sums: [0; 2 * Q8_0_PER_SUPERBLOCK],
-        qs: [0; QK_K],
-    };
-
-    // ggml's quantize_row_q8_0 per 32 values, f16 scales included, so it matches the compact q8_0 path
-    fn quantize_row(row: &[f32], out: &mut [Self]) {
-        let mut blocks: [BlockQ8_0; Q8_0_PER_SUPERBLOCK] =
-            std::array::from_fn(|_| BlockQ8_0::zeros());
-        for (xs, act) in row.as_chunks::<QK_K>().0.iter().zip(out) {
-            BlockQ8_0::from_float(xs, &mut blocks);
-            for (j, blk) in blocks.iter().enumerate() {
-                act.d[j] = blk.d.to_f32();
-                let (first, second) = blk.qs.split_at(QK8_0 / 2);
-                let halves = [first, second].map(|h| h.iter().map(|&q| q as i32).sum::<i32>());
-                act.half_sums[2 * j..2 * j + 2].copy_from_slice(&halves);
-                act.sums[j] = halves[0] + halves[1];
-                act.qs[j * QK8_0..(j + 1) * QK8_0].copy_from_slice(&blk.qs);
-            }
-        }
-    }
-}
-
 #[inline(always)]
 fn act_rows<T>(lhs: &[T], m0: usize, mt: usize, kb: usize, b: usize) -> [&T; kernels::MAX_MT] {
     std::array::from_fn(|i| &lhs[(m0 + i.min(mt - 1)) * kb + b])
@@ -159,11 +124,6 @@ pub(crate) fn select(dtype: super::GgmlDType, m: usize, n: usize, k: usize) -> b
 fn block32(dtype: super::GgmlDType) -> bool {
     use super::GgmlDType as D;
     matches!(dtype, D::Q5_0 | D::Q8_0)
-}
-
-/// Superblocks per row: a Q8_0 row short of a whole one is padded with zero-scale tiles and zero activations.
-fn superblocks(k: usize) -> usize {
-    k.div_ceil(QK_K)
 }
 
 fn blocks<B>(storage: &dyn QuantizedType) -> &[B] {
@@ -223,31 +183,9 @@ fn get_scale_min_k4(j: usize, scales: &[u8; 12]) -> (u8, u8) {
     }
 }
 
-// Every subblock's scale and min as `get_scale_min_k4` unpacks them, one a byte
-pub(crate) fn get_scales_mins_k4(scales: &[u8; 12]) -> (u64, u64) {
-    const LOW6: u32 = 0x3f3f_3f3f;
-    const LOW4: u32 = 0x0f0f_0f0f;
-    const LOW2: u32 = 0x0303_0303;
-    let word = |i: usize| u32::from_le_bytes(std::array::from_fn(|j| scales[4 * i + j]));
-    let (a, b, c) = (word(0), word(1), word(2));
-    let join = |first: u32, last: u32, top: u32| {
-        u64::from(first & LOW6) | u64::from(last & LOW4 | (top >> 6 & LOW2) << 4) << 32
-    };
-    (join(a, c, a), join(b, c >> 4, b))
-}
-
 // Value `v`'s low two bits: each 128 values are 32 bytes, 32 values to a bit pair
 fn two_bits(qs: &[u8; QK_K / 4], v: usize) -> u8 {
     qs[v / 128 * 32 + v % 32] >> (2 * (v % 128 / 32)) & 3
-}
-
-// ggml's sixteen 6-bit scales, stored +32: the low nibbles in eight bytes, then the top bit pairs in four
-pub(crate) fn q3k_scales(scales: &[u8; 12]) -> [i8; QK_K / 16] {
-    std::array::from_fn(|j| {
-        let low = scales[j % 8] >> (4 * (j / 8)) & 0x0F;
-        let high = scales[8 + j % 4] >> (2 * (j / 4)) & 3;
-        (low | high << 4) as i8 - 32
-    })
 }
 
 fn pack_q2k(storage: &dyn QuantizedType, n: usize, k: usize) -> PackedX86 {
@@ -1289,9 +1227,6 @@ pub(crate) fn pack(
     }
 }
 
-// Output rows one parallel item of a compact matmul covers
-const COMPACT_ROWS: usize = 8;
-
 /// A q2k, q3k, q5k or q6k matmul straight from the weight's blocks, with the tiles' activations, where no tile runs: one
 /// activation row, or an output count the tiles do not divide. False for other types, widths and CPUs.
 pub(crate) fn matmul_compact(
@@ -1352,59 +1287,6 @@ pub(crate) fn matmul_compact(
         _ => return false,
     }
     true
-}
-
-fn compact_rows<B: Sync>(
-    blocks: &[B],
-    (m, k, n): (usize, usize, usize),
-    lhs: &[f32],
-    dst: &mut [f32],
-    dot: impl Fn(&[B], &[ActQ8_0]) -> f32 + Sync,
-) {
-    let kb = superblocks(k);
-    let acts = quantize_lhs(lhs, m, k);
-    assert!(blocks.len() >= n * kb && dst.len() >= m * n);
-    let dst_ptr = dst.as_mut_ptr() as usize;
-    crate::utils::barrier_pool().execute_chunked(n.div_ceil(COMPACT_ROWS), |range| {
-        let dst_ptr = dst_ptr as *mut f32;
-        for row in range.start * COMPACT_ROWS..(range.end * COMPACT_ROWS).min(n) {
-            let weight = &blocks[row * kb..][..kb];
-            for (i, act) in acts.chunks_exact(kb).enumerate() {
-                // each output is one item's
-                unsafe { *dst_ptr.add(i * n + row) = dot(weight, act) };
-            }
-        }
-    });
-}
-
-// Quantize lhs rows as the tiles read them, parallelizing only when there are multiple rows.
-pub(crate) fn quantize_lhs(lhs: &[f32], m: usize, k: usize) -> Vec<ActQ8_0> {
-    let kb = superblocks(k);
-    let mut out = vec![ActQ8_0::ZERO; m * kb];
-    // a row short of whole superblocks quantizes from a zero-padded copy
-    let padded = |row: &[f32], dst: &mut [ActQ8_0]| {
-        if row.len() == kb * QK_K {
-            ActQ8_0::quantize_row(row, dst);
-        } else {
-            let mut full = row.to_vec();
-            full.resize(kb * QK_K, 0.0);
-            ActQ8_0::quantize_row(&full, dst);
-        }
-    };
-    if m == 1 {
-        padded(&lhs[..k], &mut out);
-        return out;
-    }
-    let out_ptr = out.as_mut_ptr() as usize;
-    crate::utils::barrier_pool().execute_chunked(m, |range| {
-        let out_ptr = out_ptr as *mut ActQ8_0;
-        for r in range {
-            let row = &lhs[r * k..(r + 1) * k];
-            let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.add(r * kb), kb) };
-            padded(row, dst);
-        }
-    });
-    out
 }
 
 // Fused multi-projection gemv: one lhs quantization and one barrier region across
