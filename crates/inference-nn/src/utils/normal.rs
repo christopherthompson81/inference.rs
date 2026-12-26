@@ -196,21 +196,31 @@ impl TryIntoDType for ModelDType {
     }
 }
 
-/// A model's dtype as loaded with residual activations (`residual`): `Auto` resolves to f32 where any device is CUDA,
-/// whose residual quantizers read f32 activations (elsewhere auto already picks f32 or the residual has no kernel).
-pub struct ResidualDType<'a> {
+/// A model's dtype, whose `Auto` resolves to f32 where any device is CUDA: for residual activations (`residual`), whose
+/// quantizers there read f32 (elsewhere auto already picks f32 or the residual has no kernel), or for a model that loses
+/// accuracy in bf16 (`f32_by_default`).
+pub struct ModelAutoDType<'a> {
     pub dtype: &'a dyn TryIntoDType,
     pub residual: bool,
+    pub f32_by_default: bool,
 }
 
-impl TryIntoDType for ResidualDType<'_> {
+impl TryIntoDType for ModelAutoDType<'_> {
     fn is_auto(&self) -> bool {
         self.dtype.is_auto()
     }
 
     fn try_into_dtype(&self, devices: &[&Device]) -> Result<DType> {
-        if self.residual && self.dtype.is_auto() && devices.iter().any(|d| d.is_cuda()) {
-            once_log_info("DType selected is F32 (residual activations).");
+        let reason = match (self.residual, self.f32_by_default) {
+            (true, _) => Some("residual activations"),
+            (_, true) => Some("the model loses accuracy in BF16"),
+            _ => None,
+        };
+        if let Some(reason) = reason
+            && self.dtype.is_auto()
+            && devices.iter().any(|d| d.is_cuda())
+        {
+            once_log_info(format!("DType selected is F32 ({reason})."));
             return Ok(DType::F32);
         }
         self.dtype.try_into_dtype(devices)
@@ -246,5 +256,31 @@ pub fn is_integrated_gpu(device: &Device) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_models_auto_dtype_is_f32_on_cuda_unless_one_is_asked() -> Result<()> {
+        crate::skip_without_cuda!();
+        let device = Device::new_cuda(0)?;
+        let resolve = |dtype: ModelDType, f32_by_default, device: &Device| {
+            ModelAutoDType {
+                dtype: &dtype,
+                residual: false,
+                f32_by_default,
+            }
+            .try_into_dtype(&[device])
+        };
+        assert_eq!(resolve(ModelDType::Auto, true, &device)?, DType::F32);
+        assert_eq!(resolve(ModelDType::BF16, true, &device)?, DType::BF16);
+        assert_eq!(
+            resolve(ModelDType::Auto, false, &device)?,
+            ModelDType::Auto.try_into_dtype(&[&device])?
+        );
+        Ok(())
     }
 }

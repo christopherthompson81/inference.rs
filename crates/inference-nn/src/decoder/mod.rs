@@ -502,6 +502,8 @@ pub struct DecoderSpec {
     pub window_keeps_prompt: bool,
     pub tie_word_embeddings: bool,
     pub quantization_config: Option<QuantizedConfig>,
+    /// An `auto` dtype is f32 on CUDA: the model loses accuracy in bf16.
+    pub f32_by_default: bool,
     pub norm: NormKind,
     /// The final norm's kind, when not the layer norms'.
     pub last_norm_kind: Option<NormKind>,

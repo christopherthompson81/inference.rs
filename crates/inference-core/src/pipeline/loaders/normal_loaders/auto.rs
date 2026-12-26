@@ -158,6 +158,9 @@ impl DeviceMappedModelLoader for AutoNormalLoader {
     fn residual_activations(&self, config: &str) -> bool {
         Self::get_loader(config).is_ok_and(|loader| loader.residual_activations(config))
     }
+    fn f32_by_default(&self, config: &str) -> bool {
+        Self::get_loader(config).is_ok_and(|loader| loader.f32_by_default(config))
+    }
     fn layer_sizes_in_bytes(
         &self,
         config: &str,

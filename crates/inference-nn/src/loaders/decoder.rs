@@ -120,6 +120,10 @@ macro_rules! decoder_loader {
                 )?))
             }
 
+            fn f32_by_default(&self, config: &str) -> bool {
+                Self::spec(config).is_ok_and(|spec| spec.f32_by_default)
+            }
+
             fn model_config(
                 &self,
                 config: &str,
