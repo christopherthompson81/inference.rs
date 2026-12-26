@@ -14,7 +14,7 @@ exaone4_5_vl f16 widened:convert_f16,widen_f16
 paddleocr_vl bf16 widened:convert_bf16
 paddleocr_vl f16 widened:convert_f16,widen_f16
 deepseek_ocr bf16 widened:convert_bf16
-deepseek_ocr f16 widened:convert_f16,widen_f16
+deepseek_ocr f16 off widened:convert_f16,widen_f16
 granite4_vision f16 widened:convert_f16,convert_half_f16,widen_f16
 llava15 f16 widened:convert_f16,convert_half_f16,widen_f16
 llava_next f16 widened:convert_f16,convert_half_f16,widen_f16

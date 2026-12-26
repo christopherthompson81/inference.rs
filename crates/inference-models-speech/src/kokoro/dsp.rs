@@ -7,6 +7,7 @@ use rand::{Rng, SeedableRng};
 use rand_distr::StandardNormal;
 use rand_isaac::Isaac64Rng;
 use rayon::prelude::*;
+use rustfft::{FftPlanner, num_complex::Complex64};
 
 pub const SAMPLE_RATE: usize = 24_000;
 // SineGen(harmonic_num = 8): the fundamental and eight overtones
@@ -37,16 +38,6 @@ impl SourceNoise {
             }
         }
     }
-}
-
-// cos and sin of 2 pi k n / n_fft for each bin k and tap n, row-major by bin
-fn twiddles(n_fft: usize, bins: usize) -> Vec<(f64, f64)> {
-    (0..bins * n_fft)
-        .map(|i| {
-            let angle = 2. * PI * ((i / n_fft) * (i % n_fft)) as f64 / n_fft as f64;
-            (angle.cos(), angle.sin())
-        })
-        .collect()
 }
 
 fn hann(n_fft: usize) -> Vec<f32> {
@@ -130,26 +121,20 @@ fn stft_as(
     };
     let window = hann(n_fft);
     let bins = n_fft / 2 + 1;
-    let twiddles = twiddles(n_fft, bins);
+    let fft = FftPlanner::new().plan_fft_forward(n_fft);
     let frames = len / hop + 1;
     // each frame's magnitudes then phases, laid out by bin afterwards
     let frame = |t: usize| {
         let start = (t * hop) as isize - pad as isize;
-        let v: Vec<f64> = (0..n_fft)
-            .map(|n| f64::from(at(start + n as isize) * window[n]))
+        let mut spec: Vec<_> = (0..n_fft)
+            .map(|n| Complex64::from(f64::from(at(start + n as isize) * window[n])))
             .collect();
+        fft.process(&mut spec);
         let mut column = vec![0f32; 2 * bins];
-        for k in 0..bins {
-            let (mut re, mut im) = (0f64, 0f64);
-            for (v, (cos, sin)) in v.iter().zip(&twiddles[k * n_fft..(k + 1) * n_fft]) {
-                re += v * cos;
-                im -= v * sin;
-            }
+        for (k, bin) in spec[..bins].iter().enumerate() {
             // a real FFT's DC and Nyquist bins are exactly real, so their angle is 0 or +pi, never -pi
-            if k == 0 || k == bins - 1 {
-                im = 0.;
-            }
-            let (first, second) = parts(re, im);
+            let im = if k == 0 || k == bins - 1 { 0. } else { bin.im };
+            let (first, second) = parts(bin.re, im);
             column[k] = first as f32;
             column[bins + k] = second as f32;
         }
@@ -189,28 +174,26 @@ fn overlap_add(
     let bins = n_fft / 2 + 1;
     let frames = rows[0].len();
     let window = hann(n_fft);
-    let twiddles = twiddles(n_fft, bins);
+    let fft = FftPlanner::new().plan_fft_inverse(n_fft);
     let total = n_fft + hop * (frames - 1);
     // each frame's windowed samples, computed apart and then overlap-added in frame order
     let frame = |t: usize| {
-        let spec = (0..bins)
-            .map(|k| {
-                let mag = f64::from(rows[k][t].exp());
-                let phase = f64::from(phase(rows[bins + k][t]));
-                (mag * phase.cos(), mag * phase.sin())
-            })
-            .collect::<Vec<_>>();
-        let mut samples = vec![0f64; n_fft];
-        for (n, (&w, sample)) in window.iter().zip(&mut samples).enumerate() {
-            // irfft drops the imaginary parts of the DC and Nyquist bins
-            let mut v = spec[0].0 + spec[bins - 1].0 * if n % 2 == 0 { 1. } else { -1. };
-            for (k, &(re, im)) in spec.iter().enumerate().take(bins - 1).skip(1) {
-                let (cos, sin) = twiddles[k * n_fft + n];
-                v += 2. * (re * cos - im * sin);
-            }
-            *sample = v / n_fft as f64 * f64::from(w);
+        let mut spec = vec![Complex64::default(); n_fft];
+        for k in 0..bins {
+            let mag = f64::from(rows[k][t].exp());
+            let phase = f64::from(phase(rows[bins + k][t]));
+            spec[k] = Complex64::from_polar(mag, phase);
         }
-        samples
+        // irfft drops the imaginary parts of the DC and Nyquist bins
+        spec[0].im = 0.;
+        spec[bins - 1].im = 0.;
+        for k in 1..bins - 1 {
+            spec[n_fft - k] = spec[k].conj();
+        }
+        fft.process(&mut spec);
+        (spec.iter().zip(&window))
+            .map(|(v, &w)| v.re / n_fft as f64 * f64::from(w))
+            .collect::<Vec<_>>()
     };
     let windowed: Vec<Vec<f64>> = (0..frames).into_par_iter().map(frame).collect();
     let (mut ola, mut env) = (vec![0f64; total], vec![0f64; total]);

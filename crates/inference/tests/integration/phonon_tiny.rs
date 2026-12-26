@@ -23,11 +23,12 @@ use crate::{
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/phonon_tiny");
 // of the largest value
 const CPU_TOL: f32 = 1e-3;
-const GPU_TOL: f32 = 5e-3;
+// a GPU keeps its K/V in f16, which moves the CPU by up to 7e-2 on the same text
+const GPU_TOL: f32 = 1.2e-2;
 // a GPU's attention rounds to f16, which feeding each frame back multiplies: it is held to the first 4 frames of 8 values
 const OPENING: usize = 4 * 8;
 // a mistake the script tried must move a value by this part of the largest
-const VISIBLE: f32 = 10.0 * GPU_TOL;
+const VISIBLE: f32 = 4.0 * GPU_TOL;
 
 #[derive(serde::Deserialize)]
 pub struct Said {

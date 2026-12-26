@@ -462,7 +462,21 @@ pub(super) fn pv_tile_f16(
     p_tile: &[f32],
     tile_stride: usize,
 ) -> bool {
-    if avx512() && dv <= 128 && dv.is_multiple_of(16) && group <= 4 {
+    if !avx512() {
+        return pv_tile_256(
+            vkq,
+            vkq_stride,
+            group,
+            dv,
+            v_data,
+            v_row_of,
+            bs,
+            be,
+            p_tile,
+            tile_stride,
+        );
+    }
+    if dv <= 128 && dv.is_multiple_of(16) && group <= 4 {
         unsafe {
             pv_tile_f16_avx512(
                 vkq,
@@ -629,7 +643,22 @@ pub(super) fn score_block_f16(
     s_tile: &mut [f32],
     tile_stride: usize,
 ) -> bool {
-    if !avx512() || nq > 8 || !d.is_multiple_of(16) {
+    if !avx512() {
+        return score_block_256(
+            q_rows,
+            nq,
+            d,
+            k_data,
+            row_of,
+            bs,
+            bn,
+            kt,
+            scale,
+            s_tile,
+            tile_stride,
+        );
+    }
+    if nq > 8 || !d.is_multiple_of(16) {
         return false;
     }
     let kt_stride = (bn + 15) & !15;
@@ -641,7 +670,7 @@ pub(super) fn score_block_f16(
 }
 
 // 256-bit tier for CPUs without AVX512 (everything Haswell/Zen1+): same ops, ymm
-// width, f16 through F16C. pv_tile stays 512-only; the generic mad loop covers it.
+// width, f16 through F16C.
 pub(super) fn avx2_f16c() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
@@ -649,6 +678,256 @@ pub(super) fn avx2_f16c() -> bool {
             && is_x86_feature_detected!("fma")
             && is_x86_feature_detected!("f16c")
     })
+}
+
+/// A K/V element the 256-bit tile kernels read.
+pub(super) trait Load256: super::elem::ElemOps {
+    /// # Safety
+    /// `p` holds 8 elements and the CPU has AVX2 and F16C.
+    unsafe fn load(p: *const Self) -> core::arch::x86_64::__m256;
+}
+
+impl Load256 for f32 {
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn load(p: *const Self) -> core::arch::x86_64::__m256 {
+        unsafe { core::arch::x86_64::_mm256_loadu_ps(p) }
+    }
+}
+
+impl Load256 for half::f16 {
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn load(p: *const Self) -> core::arch::x86_64::__m256 {
+        use core::arch::x86_64::*;
+        unsafe { _mm256_cvtph_ps(_mm_loadu_si128(p.cast())) }
+    }
+}
+
+// index loops: a dev build leaves the zip calls of iterator loops in the innermost loop
+// `out[j][..8 * V] += sum over l of a[j][l] * b[l][..8 * V]` for `R` rows, both strided
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemm_256<T: Load256, const R: usize, const V: usize>(
+    out: *mut f32,
+    out_stride: usize,
+    a: *const f32,
+    a_stride: usize,
+    b: impl Iterator<Item = *const T>,
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let mut acc = [[_mm256_setzero_ps(); V]; R];
+        let mut a = a;
+        for row in b {
+            let mut x = 0;
+            while x < V {
+                let lane = T::load(row.add(8 * x));
+                let mut j = 0;
+                while j < R {
+                    let by = _mm256_broadcast_ss(&*a.add(j * a_stride));
+                    acc[j][x] = _mm256_fmadd_ps(by, lane, acc[j][x]);
+                    j += 1;
+                }
+                x += 1;
+            }
+            a = a.wrapping_add(1);
+        }
+        let mut j = 0;
+        while j < R {
+            let mut x = 0;
+            while x < V {
+                let at = out.add(j * out_stride + 8 * x);
+                _mm256_storeu_ps(at, _mm256_add_ps(_mm256_loadu_ps(at), acc[j][x]));
+                x += 1;
+            }
+            j += 1;
+        }
+    }
+}
+
+const ROWS_256: usize = 4;
+
+// [`gemm_256`] over `rows` rows and as many of `width` columns as fill 8 lanes; returns how many that is
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemm_tile_256<T: Load256>(
+    out: *mut f32,
+    out_stride: usize,
+    a: *const f32,
+    a_stride: usize,
+    rows: usize,
+    width: usize,
+    b: impl Iterator<Item = *const T> + Clone,
+) -> usize {
+    let done = width & !7;
+    for j in (0..rows).step_by(ROWS_256) {
+        let mut x = 0;
+        while x < done {
+            let at = b.clone().map(|row| row.wrapping_add(x));
+            let wide = done - x >= 16;
+            unsafe {
+                let (out, a) = (out.add(j * out_stride + x), a.add(j * a_stride));
+                match (rows - j, wide) {
+                    (1, true) => gemm_256::<T, 1, 2>(out, out_stride, a, a_stride, at),
+                    (1, false) => gemm_256::<T, 1, 1>(out, out_stride, a, a_stride, at),
+                    (2, true) => gemm_256::<T, 2, 2>(out, out_stride, a, a_stride, at),
+                    (2, false) => gemm_256::<T, 2, 1>(out, out_stride, a, a_stride, at),
+                    (3, true) => gemm_256::<T, 3, 2>(out, out_stride, a, a_stride, at),
+                    (3, false) => gemm_256::<T, 3, 1>(out, out_stride, a, a_stride, at),
+                    (_, true) => gemm_256::<T, 4, 2>(out, out_stride, a, a_stride, at),
+                    (_, false) => gemm_256::<T, 4, 1>(out, out_stride, a, a_stride, at),
+                }
+            }
+            x += if wide { 16 } else { 8 };
+        }
+    }
+    done
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn transpose8(v: [core::arch::x86_64::__m256; 8]) -> [core::arch::x86_64::__m256; 8] {
+    use core::arch::x86_64::*;
+    let mut t = v;
+    for i in 0..4 {
+        t[2 * i] = _mm256_unpacklo_ps(v[2 * i], v[2 * i + 1]);
+        t[2 * i + 1] = _mm256_unpackhi_ps(v[2 * i], v[2 * i + 1]);
+    }
+    let mut u = t;
+    for i in 0..2 {
+        for j in 0..2 {
+            u[4 * i + 2 * j] = _mm256_shuffle_ps::<0x44>(t[4 * i + j], t[4 * i + j + 2]);
+            u[4 * i + 2 * j + 1] = _mm256_shuffle_ps::<0xEE>(t[4 * i + j], t[4 * i + j + 2]);
+        }
+    }
+    let mut out = u;
+    for j in 0..4 {
+        out[j] = _mm256_permute2f128_ps::<0x20>(u[j], u[j + 4]);
+        out[j + 4] = _mm256_permute2f128_ps::<0x31>(u[j], u[j + 4]);
+    }
+    out
+}
+
+// a K tile's rows as `kt[d][kv]`, `kt_stride` a multiple of 8 and past the tile's end left as it was
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn transpose_tile_256<T: Load256>(
+    k: *const T,
+    row_of: &dyn Fn(usize) -> usize,
+    bs: usize,
+    bn: usize,
+    d: usize,
+    kt: *mut f32,
+    kt_stride: usize,
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        for kv in (0..bn).step_by(8) {
+            let rows = (bn - kv).min(8);
+            let mut k_rows = [k; 8];
+            for (r, row) in k_rows.iter_mut().enumerate().take(rows) {
+                *row = k.add(row_of(bs + kv + r));
+            }
+            let mut at = 0;
+            while at + 8 <= d {
+                let mut lanes = [_mm256_setzero_ps(); 8];
+                let mut r = 0;
+                while r < rows {
+                    lanes[r] = T::load(k_rows[r].add(at));
+                    r += 1;
+                }
+                let lanes = transpose8(lanes);
+                let mut j = 0;
+                while j < 8 {
+                    _mm256_storeu_ps(kt.add((at + j) * kt_stride + kv), lanes[j]);
+                    j += 1;
+                }
+                at += 8;
+            }
+            for at in at..d {
+                for (r, row) in k_rows.iter().enumerate().take(rows) {
+                    *kt.add(at * kt_stride + kv + r) = (*row.add(at)).to_f32();
+                }
+            }
+        }
+    }
+}
+
+/// A tile's scores for `nq` queries: all 8 lanes are keys, so no sum runs across a register.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn score_block_256<T: Load256>(
+    q_rows: &[f32],
+    nq: usize,
+    d: usize,
+    k_data: &[T],
+    row_of: &dyn Fn(usize) -> usize,
+    bs: usize,
+    bn: usize,
+    kt: &mut [f32],
+    scale: f32,
+    s_tile: &mut [f32],
+    tile_stride: usize,
+) -> bool {
+    if avx512() || !avx2_f16c() {
+        return false;
+    }
+    let width = bn.next_multiple_of(8);
+    assert!(q_rows.len() >= nq * d && kt.len() >= width * d && tile_stride >= width);
+    assert!(s_tile.len() >= nq * tile_stride);
+    assert!(k_data.len() >= row_of(bs + bn - 1) + d);
+    for row in s_tile.chunks_exact_mut(tile_stride).take(nq) {
+        row[..width].fill(0.0);
+    }
+    unsafe {
+        transpose_tile_256(k_data.as_ptr(), row_of, bs, bn, d, kt.as_mut_ptr(), width);
+        let kt = kt.as_ptr();
+        let rows = (0..d).map(|at| kt.wrapping_add(at * width));
+        let out = s_tile.as_mut_ptr();
+        gemm_tile_256(out, tile_stride, q_rows.as_ptr(), d, nq, width, rows);
+    }
+    for row in s_tile.chunks_exact_mut(tile_stride).take(nq) {
+        scale_f32(&mut row[..width], scale);
+    }
+    true
+}
+
+/// `P.V` over a kv tile, each value row read once for the whole group.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pv_tile_256<T: Load256>(
+    vkq: *mut f32,
+    vkq_stride: usize,
+    group: usize,
+    dv: usize,
+    v_data: &[T],
+    v_row_of: &dyn Fn(usize) -> usize,
+    bs: usize,
+    be: usize,
+    p_tile: &[f32],
+    tile_stride: usize,
+) -> bool {
+    let bn = be - bs;
+    if avx512() || !avx2_f16c() || bn > super::full::KV_BLOCK {
+        return false;
+    }
+    let mut rows = [std::ptr::null(); super::full::KV_BLOCK];
+    for (kv, row) in rows.iter_mut().enumerate().take(bn) {
+        let base = v_row_of(bs + kv);
+        *row = v_data[base..base + dv].as_ptr();
+    }
+    let rows = &rows[..bn];
+    let p = p_tile.as_ptr();
+    unsafe {
+        let at = rows.iter().copied();
+        let done = gemm_tile_256(vkq, vkq_stride, p, tile_stride, group, dv, at);
+        for (kv, row) in rows.iter().enumerate() {
+            for x in done..dv {
+                let v = (*row.add(x)).to_f32();
+                for j in 0..group {
+                    *vkq.add(j * vkq_stride + x) += *p.add(j * tile_stride + kv) * v;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn force_avx2() -> bool {

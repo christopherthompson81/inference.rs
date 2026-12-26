@@ -12,7 +12,7 @@ use super::{
 // q rows sharing K/V per pass; bounds the online-softmax state kept in registers/stack
 const Q_BLOCK: usize = 8;
 // kv positions scored per tile; keeps the score tile and softmax pass in L1
-const KV_BLOCK: usize = 128;
+pub(super) const KV_BLOCK: usize = 128;
 const F32_MAGNITUDE_BITS: u32 = 0x7fff_ffff;
 const NEG_INFINITY_BITS: u32 = 0xff80_0000;
 

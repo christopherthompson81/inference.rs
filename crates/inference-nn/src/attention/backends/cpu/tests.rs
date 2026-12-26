@@ -486,3 +486,22 @@ fn test_flash_attn_cpu_full_q_softcap() -> CandleResult<()> {
     assert_eq!(out.shape().dims(), &[b, h, q_len, d]);
     assert_close(&out, &naive_attention(&q, &k, &v, None, Some(0.5))?)
 }
+
+// the block kernels' edges: head sizes and tiles that fill no register, and query blocks of every length
+#[test]
+fn full_q_matches_at_every_edge_of_its_tiles() -> CandleResult<()> {
+    for (d, dv) in [(3, 5), (8, 8), (20, 12), (64, 64)] {
+        for (q_len, kv_len) in [(9, 9), (10, 131), (21, 128), (24, 300)] {
+            let q = ramp((1, q_len, 2, d), 0.6 / d as f32)?;
+            let k = ramp((1, kv_len, 2, d), 0.17)?;
+            let v = ramp((1, kv_len, 2, dv), 0.23)?;
+            let want = naive_attention(&q, &k, &v, None, None)?;
+            let out = run_flash_attn_cpu::<f32>(&q, &k, &v, None, &sdpa(None))?;
+            assert_close(&out, &want)?;
+            let [q, k, v] = [&q, &k, &v].map(|x| x.to_dtype(DType::F16));
+            let out = run_flash_attn_cpu::<half::f16>(&q?, &k?, &v?, None, &sdpa(None))?;
+            assert_within(&out, &want, HALF_EPS)?;
+        }
+    }
+    Ok(())
+}
