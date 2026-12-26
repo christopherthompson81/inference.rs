@@ -13,6 +13,7 @@ use inference_models_qwen::fish_realtime::{
     inputs_processor::{AudioBlocks, block_tokens, clip_start},
 };
 use inference_models_qwen::qwen3_asr::{AudioClip, audio::AudioEncoder};
+use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_quant::ShardedSafeTensors;
 use inference_tensor::{DType, Device, Tensor};
 use serde_json::Value;
@@ -131,7 +132,7 @@ fn encodes_as_the_releases_tower_on_cuda() -> anyhow::Result<()> {
 }
 
 // each block is encoded as its samples arrive, with nothing of the clip but the state the blocks before it left
-fn assert_streams(device: &Device, tolerance: f32) -> anyhow::Result<()> {
+fn assert_streams(device: &Device) -> anyhow::Result<()> {
     let cfg = config()?;
     let audio = &cfg.audio_config;
     let tower = tower(&cfg, device)?;
@@ -159,19 +160,24 @@ fn assert_streams(device: &Device, tolerance: f32) -> anyhow::Result<()> {
     assert_eq!(tokens, block_tokens(audio, LONG_CLIP));
     let streamed = Tensor::cat(&heard, 0)?;
     let worst = worst(&streamed, &whole)?;
-    assert!(worst < tolerance, "streamed and whole differ by {worst}");
+    assert!(
+        worst < STREAM_TOLERANCE,
+        "streamed and whole differ by {worst}"
+    );
+    let golden = &goldens()?["long"]["tower"];
+    assert_rows("streamed", &streamed.to_vec2()?, golden, TOLERANCE);
     Ok(())
 }
 
 #[test]
 fn a_streamed_clip_encodes_as_the_whole_one() -> anyhow::Result<()> {
-    assert_streams(&Device::Cpu, STREAM_TOLERANCE)
+    assert_streams(&Device::Cpu)
 }
 
 #[test]
 fn a_streamed_clip_encodes_as_the_whole_one_on_cuda() -> anyhow::Result<()> {
     match Device::new_cuda(0) {
-        Ok(device) => assert_streams(&device, STREAM_TOLERANCE),
+        Ok(device) => assert_streams(&device),
         Err(_) => Ok(()),
     }
 }
@@ -207,6 +213,8 @@ async fn assert_answers(builder: MultimodalModelBuilder) -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn answers_as_the_reference() -> anyhow::Result<()> {
+    // f16 K/V can move a random router across a tie
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     assert_answers(builder(Path::new(support::TINY)).with_force_cpu()).await
 }
 
