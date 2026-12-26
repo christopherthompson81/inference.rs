@@ -389,7 +389,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pair_trades_one_groups_bytes_for_anothers() -> anyhow::Result<()> {
+    async fn a_pair_trades_bytes_between_two_groups() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         // full at 50: the first group's upgrade needs the bytes of the second's
         let costs = vec![
