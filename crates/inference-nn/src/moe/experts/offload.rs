@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use inference_quant::cpu_experts::{CpuExpertProjection, CpuExpertRoute, CpuExperts};
-use inference_quant::{BounceRing, DeviceExpertStack, HostExpertStack, KernelWeight, MoeGlu};
+use inference_quant::{
+    BounceRing, DeviceExpertStack, HadamardRotation, HostExpertStack, KernelWeight, MoeGlu,
+};
 use inference_tensor::cuda::cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtr, result};
 
 use crate::cuda::mapped::{mapped_buffer, mapped_host, tensor_ptr};
@@ -189,7 +191,12 @@ fn expert_scales<T: std::borrow::Borrow<Tensor>>(
         Some(scales) => scales.each_ref().map(|t| Some(t.borrow())),
         None => [None; PROJECTIONS],
     };
-    inference_quant::ExpertScales { gate, up, down }
+    inference_quant::ExpertScales {
+        gate,
+        up,
+        down,
+        down_rotation: None,
+    }
 }
 
 /// What a layer's host functions and fill worker share.
@@ -215,6 +222,8 @@ struct Shared {
     // mapped: the step each slot was last read in, stamped by the GPU since a step without misses never rings
     stamps: CudaSlice<u32>,
     scales: Option<[ProjectionScales; PROJECTIONS]>,
+    // what a folded down's hidden rows take on the host; a forward carries the device's
+    down_rotation: Option<Arc<HadamardRotation>>,
     gate: OffloadGate,
     topk: usize,
     // creation order on the device: the layer after it is the next id there
@@ -271,6 +280,7 @@ impl Shared {
             },
             up: projection(up, up_scales),
             down: projection(down, down_scales),
+            down_rotation: self.down_rotation.as_deref(),
         }
     }
 
@@ -657,10 +667,11 @@ impl OffloadedExperts {
         device: &CudaDevice,
         gate: OffloadGate,
     ) -> Result<Self> {
-        Self::new_scaled(host, slots, topk, device, gate, [None, None, None])
+        Self::new_scaled(host, slots, topk, device, gate, [None, None, None], None)
     }
 
-    /// [`Self::new`] for gated experts, scaled in the projections that have `scales`.
+    /// [`Self::new`] for gated experts, scaled in the projections that have `scales`; a down stored folded has its
+    /// `down_rotation`.
     pub(super) fn new_scaled(
         host: Vec<HostExpertStack>,
         slots: usize,
@@ -668,6 +679,7 @@ impl OffloadedExperts {
         device: &CudaDevice,
         gate: OffloadGate,
         scales: ExpertScaleSet,
+        down_rotation: Option<Arc<HadamardRotation>>,
     ) -> Result<Self> {
         if host.len() != gate.projections() {
             inference_tensor::bail!(
@@ -738,6 +750,7 @@ impl OffloadedExperts {
                 .map_err(inference_tensor::Error::wrap)?,
             stamps: zeroed_mapped(&stream, slots)?,
             scales,
+            down_rotation,
             gate,
             topk,
             id: NEXT_LAYER_ID.fetch_add(1, Ordering::Relaxed),
@@ -847,6 +860,7 @@ impl OffloadedExperts {
                 original_dtype: forward.original_dtype,
                 shape: MoEForwardShape::new(1, len, hidden),
                 lora: None,
+                down_rotation: forward.down_rotation,
             };
             outs.push(self.forward_split(&split, config, None)?.0);
         }
@@ -930,6 +944,7 @@ impl OffloadedExperts {
             original_dtype: forward.original_dtype,
             shape: forward.shape,
             lora: None,
+            down_rotation: forward.down_rotation,
         };
         let cache = self.shared.weights(&self.shared.cache);
         let hit_config = MoEForwardConfig {
@@ -1260,6 +1275,7 @@ impl OffloadedExperts {
             original_dtype: forward.original_dtype,
             shape: forward.shape,
             lora: None,
+            down_rotation: forward.down_rotation,
         };
         let pass_config = MoEForwardConfig {
             num_experts: experts,
@@ -1418,6 +1434,7 @@ mod tests {
                 original_dtype: DType::F32,
                 shape: self.shape,
                 lora: None,
+                down_rotation: None,
             }
         }
     }
@@ -1601,6 +1618,7 @@ mod tests {
             },
             up: projection(1),
             down: projection(2),
+            down_rotation: None,
         };
         // what another layer left in the shared staging past the experts a prompt stages: 0xFF reads as NaN scales
         let layouts = LAYOUTS.lock().expect("expert layouts poisoned").clone();
@@ -1809,6 +1827,7 @@ mod tests {
             cuda,
             OffloadGate::Glu(MoeGlu::Act(GluActivationType::Silu)),
             scales.clone().map(Some),
+            None,
         )?;
         offloaded.staging_experts = 3;
         let resident = (0..PROJECTIONS)
@@ -1845,6 +1864,7 @@ mod tests {
             gate: Some(&scale_tensors[0]),
             up: Some(&scale_tensors[1]),
             down: Some(&scale_tensors[2]),
+            down_rotation: None,
         };
         for step in 0..12 {
             let run = run(&device, 2, step)?;
@@ -2083,6 +2103,7 @@ mod tests {
                             original_dtype: DType::F32,
                             shape: MoEForwardShape::new(1, len, HIDDEN),
                             lora: None,
+                            down_rotation: None,
                         };
                         Ok(indexed_mmvq_ungated_with(resident, &split, config)?
                             .expect("the type runs the indexed matvec"))
@@ -2206,6 +2227,7 @@ mod tests {
             original_dtype: DType::F32,
             shape: MoEForwardShape::new(1, 1, BENCH_HIDDEN),
             lora: None,
+            down_rotation: None,
         };
         let stream = cuda.cuda_stream();
         let sync = || stream.synchronize().map_err(inference_tensor::Error::wrap);

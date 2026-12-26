@@ -23,9 +23,18 @@ const TOKENS: [usize; 3] = [1, 5, 80];
 const MAX_ERROR: f32 = 0.02;
 const ALIGNMENT: usize = 32;
 const NVFP4_KS: u32 = 168;
+// a small UE4M3 block scale
+const BLOCK_SCALE: u8 = 0x10;
 // the UE4M3 scale 256, near the largest, as ik_llama.cpp's encoder fits a row; sums of such blocks overflow f16
 const ROW_BLOCK_SCALE: u8 = 0x78;
 const ROW_SCALE: f32 = 1.0 / 8192.0;
+
+enum Meta {
+    U32(u32),
+    Str(&'static str),
+    I32s(Vec<i32>),
+    Strs(Vec<String>),
+}
 
 struct Stored {
     name: String,
@@ -34,7 +43,7 @@ struct Stored {
     bytes: Vec<u8>,
 }
 
-fn gguf_bytes(tensors: &[Stored]) -> Vec<u8> {
+fn gguf_bytes(metadata: &[(&str, Meta)], tensors: &[Stored]) -> Vec<u8> {
     fn len(out: &mut Vec<u8>, n: usize) {
         out.extend((n as u64).to_le_bytes());
     }
@@ -42,10 +51,36 @@ fn gguf_bytes(tensors: &[Stored]) -> Vec<u8> {
         len(out, s.len());
         out.extend(s.as_bytes());
     }
+    fn array(out: &mut Vec<u8>, element: u32, n: usize) {
+        out.extend(9u32.to_le_bytes());
+        out.extend(element.to_le_bytes());
+        len(out, n);
+    }
     let mut out = b"GGUF".to_vec();
     out.extend(3u32.to_le_bytes());
     len(&mut out, tensors.len());
-    len(&mut out, 0);
+    len(&mut out, metadata.len());
+    for (key, value) in metadata {
+        string(&mut out, key);
+        match value {
+            Meta::U32(v) => {
+                out.extend(4u32.to_le_bytes());
+                out.extend(v.to_le_bytes());
+            }
+            Meta::Str(v) => {
+                out.extend(8u32.to_le_bytes());
+                string(&mut out, v);
+            }
+            Meta::I32s(v) => {
+                array(&mut out, 5, v.len());
+                v.iter().for_each(|v| out.extend(v.to_le_bytes()));
+            }
+            Meta::Strs(v) => {
+                array(&mut out, 8, v.len());
+                v.iter().for_each(|v| string(&mut out, v));
+            }
+        }
+    }
     let mut offset = 0;
     for t in tensors {
         string(&mut out, &t.name);
@@ -76,9 +111,13 @@ struct Fixture {
     dense: Vec<Tensor>,
 }
 
-fn open(tensors: &[Stored], bindings: GgufBindingMap) -> Result<Fixture> {
+fn open(
+    metadata: &[(&str, Meta)],
+    tensors: &[Stored],
+    bindings: GgufBindingMap,
+) -> Result<Fixture> {
     let mut file = tempfile::NamedTempFile::new()?;
-    file.write_all(&gguf_bytes(tensors))?;
+    file.write_all(&gguf_bytes(metadata, tensors))?;
     file.flush()?;
     let archive = Arc::new(GgufArchive::open_file(file.path())?);
     let source = Arc::new(GgufWeightSource::new(archive, &bindings, DType::F32)?);
@@ -233,7 +272,7 @@ fn nvfp4_ks_fixture() -> Result<Fixture> {
         .zip(1..)
         .map(|(&(name, rows, cols), seed)| nvfp4_ks_stack(name, rows, cols, seed))
         .collect::<Vec<_>>();
-    open(&stacks, separate_bindings())
+    open(&[], &stacks, separate_bindings())
 }
 
 #[test]
@@ -267,9 +306,108 @@ fn a_fused_row_scaled_stack_matches_dense_experts() -> Result<()> {
         .with_binding("experts.gate_proj.weight", half(0))
         .with_binding("experts.up_proj.weight", half(INTER))
         .with_binding("experts.down_proj.weight", GgufTensorBinding::tensor(down));
-    let fixture = open(&stacks, bindings)?;
+    let fixture = open(&[], &stacks, bindings)?;
     check(&fixture, &Device::Cpu, None)?;
     #[cfg(feature = "cuda")]
     check_on(&fixture, Device::new_cuda(0))?;
+    Ok(())
+}
+
+const FOLD_BLOCK: usize = 128;
+
+// stacks of `types` declared as folded with a signed Hadamard rotation, which any values serve for
+fn folded_fixture(types: [GgufType; 3]) -> Result<Fixture> {
+    let stacks = STACKS
+        .iter()
+        .zip(types)
+        .map(|(&(name, rows, cols), ty)| Stored {
+            name: name.to_string(),
+            ty: ty.id(),
+            dims: vec![EXPERTS, rows, cols],
+            bytes: folded_blocks(ty, EXPERTS * rows * cols / ty.block_size()),
+        })
+        .collect::<Vec<_>>();
+    let signs = (0..INTER + HIDDEN).map(|i| if i * i % 7 < 3 { -1 } else { 1 });
+    let metadata = [
+        ("prism.hadamard.version", Meta::U32(1)),
+        ("prism.hadamard.block_size", Meta::U32(FOLD_BLOCK as u32)),
+        (
+            "prism.hadamard.transform",
+            Meta::Str("normalized-sylvester-walsh-hadamard"),
+        ),
+        ("prism.hadamard.axis", Meta::Str("input-last-dimension")),
+        ("prism.hadamard.sign_mode", Meta::Str("explicit")),
+        (
+            "prism.hadamard.sign_widths",
+            Meta::I32s(vec![INTER as i32, HIDDEN as i32]),
+        ),
+        ("prism.hadamard.sign_values", Meta::I32s(signs.collect())),
+        (
+            "prism.hadamard.weight_names",
+            Meta::Strs(STACKS.iter().map(|(name, ..)| name.to_string()).collect()),
+        ),
+    ];
+    open(&metadata, &stacks, separate_bindings())
+}
+
+// blocks of any codes under scales of about 1
+fn folded_blocks(ty: GgufType, count: usize) -> Vec<u8> {
+    let mut state = 88_172_645u32;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        (state >> 8) as u8
+    };
+    (0..count)
+        .flat_map(|_| {
+            let mut block = (0..ty.type_size()).map(|_| next()).collect::<Vec<_>>();
+            match ty {
+                GgufType::Nvfp4 => block[..4].fill(BLOCK_SCALE),
+                _ => block[..2].copy_from_slice(&half::f16::from_f32(0.05).to_le_bytes()),
+            }
+            block
+        })
+        .collect()
+}
+
+// one type throughout, and a gate the fused matvec cannot take with the up
+const FOLDED_TYPES: [[GgufType; 3]; 4] = [
+    [GgufType::Nvfp4; 3],
+    [GgufType::Iq4Nl, GgufType::Nvfp4, GgufType::Nvfp4],
+    [GgufType::Tq2T; 3],
+    [GgufType::Tqp6, GgufType::Tqp6, GgufType::Tqk7],
+];
+
+#[test]
+fn folded_stacks_match_dense_experts() -> Result<()> {
+    for types in FOLDED_TYPES {
+        check(&folded_fixture(types)?, &Device::Cpu, None)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn folded_stacks_match_dense_experts_on_cuda() -> Result<()> {
+    for types in FOLDED_TYPES {
+        check_on(&folded_fixture(types)?, Device::new_cuda(0))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn folded_stacks_match_dense_experts_on_vulkan() -> Result<()> {
+    let Ok(device) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    for types in FOLDED_TYPES {
+        let fixture = folded_fixture(types)?;
+        check(&fixture, &device, None)?;
+        // types with no Vulkan kernel load dequantized and resident
+        if types.iter().all(|ty| ty.vulkan_block_kind().is_some()) {
+            check(&fixture, &device, Some(SLOTS))?;
+        }
+    }
     Ok(())
 }

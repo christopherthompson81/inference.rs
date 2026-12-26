@@ -16,7 +16,7 @@ use super::config::gated_act;
 use super::config::{ExpertProj, MoEExpertsConfig};
 #[cfg(feature = "cuda")]
 use super::forward::MoECudaFastPath;
-use super::forward::{MoEForward, MoEForwardConfig};
+use super::forward::{ExpertRotations, MoEForward, MoEForwardConfig};
 
 #[cfg(feature = "cuda")]
 pub(super) const GROUPED_PREFILL_MIN_TOKENS: usize = 32;
@@ -584,6 +584,7 @@ mod tests {
                 phase: MoEForwardPhase::Decode,
             },
             lora: Some(lora),
+            down_rotation: None,
         };
         let config = MoEForwardConfig {
             num_experts: EXPERTS,
@@ -714,6 +715,7 @@ mod tests {
                 phase: MoEForwardPhase::Prefill,
             },
             lora: Some(lora),
+            down_rotation: None,
         };
         let config = MoEForwardConfig {
             num_experts: EXPERTS,
@@ -853,6 +855,7 @@ mod tests {
                     phase: MoEForwardPhase::Prefill,
                 },
                 lora: None,
+                down_rotation: None,
             }
         }
 
@@ -1017,6 +1020,7 @@ mod tests {
                     phase: MoEForwardPhase::Decode,
                 },
                 lora: None,
+                down_rotation: None,
             };
             let config = MoEForwardConfig {
                 num_experts: EXPERTS,
@@ -1489,6 +1493,29 @@ impl FastExpertsWeights {
         })
     }
 
+    // the projections over their blocks as stored and the rotations their inputs take, where any is folded
+    fn folded(&self) -> Option<(Self, ExpertRotations)> {
+        let projections = [
+            &self.fused_gate_proj,
+            &self.fused_up_proj,
+            &self.fused_down_proj,
+        ];
+        let folded = projections.map(|p| p.folded());
+        if folded.iter().all(Option::is_none) {
+            return None;
+        }
+        let rotations =
+            ExpertRotations::new(folded.each_ref().map(|f| f.as_ref().map(|f| f.1.clone())))?;
+        let [gate, up, down] = folded.map(|f| f.map(|f| f.0));
+        let stored = Self {
+            fused_gate_proj: gate.unwrap_or_else(|| self.fused_gate_proj.clone()),
+            fused_up_proj: up.unwrap_or_else(|| self.fused_up_proj.clone()),
+            fused_down_proj: down.unwrap_or_else(|| self.fused_down_proj.clone()),
+            sharded: self.sharded,
+        };
+        Some((stored, rotations))
+    }
+
     pub(super) fn forward_impl(
         &self,
         forward: &MoEForward,
@@ -1520,6 +1547,23 @@ impl FastExpertsWeights {
                 }
             }
             return self.forward_gather_lora(forward, config);
+        }
+        if self.fused_gate_proj.stats_snapshot().is_none()
+            && let Some((stored, rotations)) = self.folded()
+        {
+            let xs_flat = rotations.rotate_input(forward.xs_flat.clone())?;
+            let xs = xs_flat.reshape(forward.xs.shape())?;
+            let rotated = MoEForward {
+                xs: &xs,
+                xs_flat: &xs_flat,
+                topk_weights: forward.topk_weights,
+                topk_ids: forward.topk_ids,
+                original_dtype: forward.original_dtype,
+                shape: forward.shape,
+                lora: None,
+                down_rotation: rotations.down.as_deref(),
+            };
+            return stored.forward_impl(&rotated, config);
         }
         // while collecting, force the gather path; fused kernels never materialize the routed inputs
         #[cfg(feature = "cuda")]
@@ -1569,7 +1613,9 @@ impl FastExpertsWeights {
         forward: &MoEForward,
         config: MoEForwardConfig,
     ) -> Result<Option<Tensor>> {
-        if let Some(fused) = self.forward_exl3(forward, config)? {
+        if forward.down_rotation.is_none()
+            && let Some(fused) = self.forward_exl3(forward, config)?
+        {
             return Ok(Some(fused));
         }
         match Self::select_cuda_fast_path(forward) {
@@ -1689,6 +1735,7 @@ impl FastExpertsWeights {
                 gate: CpuExpertGate::Glu { gate, act },
                 up,
                 down,
+                down_rotation: forward.down_rotation,
             },
             forward,
             config,
@@ -1722,6 +1769,7 @@ impl FastExpertsWeights {
             let up = self.fused_up_proj.gather_forward(&xs, forward.topk_ids)?;
             let down_in = crate::ops::mul_and_act(&gate, &up, config.act)?;
             self.fused_down_proj.process_routed_stats(&down_in, ids)?;
+            let down_in = rotated_down(forward, down_in)?;
             self.fused_down_proj
                 .gather_forward(&down_in, forward.topk_ids)?
         } else {
@@ -1745,6 +1793,7 @@ impl FastExpertsWeights {
                 &down_in.reshape((forward.shape.num_tokens, config.num_experts_per_tok, inter))?,
                 ids,
             )?;
+            let down_in = rotated_down(forward, down_in)?;
             let xs = self.fused_down_proj.gather_forward(&down_in, &indices)?;
             xs.squeeze(D::Minus2)?.reshape((
                 forward.shape.num_tokens,
@@ -2020,7 +2069,8 @@ impl FastExpertsWeights {
             None => return Ok(None),
         };
 
-        if gate_qt.dtype() != up_qt.dtype() {
+        // the kernel goes from the GLU to down with nothing between
+        if gate_qt.dtype() != up_qt.dtype() || forward.down_rotation.is_some() {
             return Ok(None);
         }
 
@@ -2100,6 +2150,7 @@ impl FastExpertsWeights {
             gate: self.fused_gate_proj.expert_scales(),
             up: self.fused_up_proj.expert_scales(),
             down: self.fused_down_proj.expert_scales(),
+            down_rotation: None,
         }
     }
 
@@ -2124,6 +2175,14 @@ impl FastExpertsWeights {
             false,
             self.expert_scales(),
         )
+    }
+}
+
+// the hidden rows as a folded down reads them
+fn rotated_down(forward: &MoEForward, hidden: Tensor) -> Result<Tensor> {
+    match forward.down_rotation {
+        Some(rotation) => rotation.rotate(&hidden),
+        None => Ok(hidden),
     }
 }
 
@@ -2212,6 +2271,10 @@ pub(super) fn indexed_mmvq_scaled(
             return Ok(None);
         }
         let one_type = gate.gguf_type() == up.gguf_type();
+        let scales = inference_quant::ExpertScales {
+            down_rotation: forward.down_rotation,
+            ..scales
+        };
         let routed = match moe_glu(config.act).filter(|_| one_type) {
             Some(glu) => inference_quant::indexed_moe_mmvq(
                 gate,
@@ -2406,6 +2469,8 @@ pub(super) fn grouped_routes_with(
                     },
                 );
 
+        // a folded down reads the hidden rows rotated, which the fused GLU quantize would skip
+        let glu_activation = glu_activation.filter(|_| forward.down_rotation.is_none());
         let down = if let (Some(glu_activation), None) = (glu_activation, &lora_activated) {
             let down_assignments = match &gate_up {
                 GroupedGateUp::Packed(gate_up) => inference_quant::grouped_moe_mmq_from_glu_packed(
@@ -2438,7 +2503,7 @@ pub(super) fn grouped_routes_with(
             };
             weighted_reduce_f32(forward, &down_assignments, topk, scales.down)?
         } else {
-            // LoRA's down delta and activations with no fused GLU kernel take the activated rows explicitly
+            // LoRA's down delta, a folded down and activations with no fused GLU kernel take the activated rows explicitly
             let activated = match lora_activated {
                 Some(activated) => activated,
                 None => match (&gate_up, gate_up_scales) {
@@ -2466,7 +2531,10 @@ pub(super) fn grouped_routes_with(
                 },
             };
             let intermediate = activated.dim(D::Minus1)?;
-            let activated_flat = activated.reshape((total_assignments, intermediate))?;
+            let activated_flat = rotated_down(
+                forward,
+                activated.reshape((total_assignments, intermediate))?,
+            )?;
             let down_assignments = inference_quant::grouped_moe_mmq(
                 down_qt,
                 &activated_flat,
@@ -2739,6 +2807,7 @@ mod nvfp4_tests {
             original_dtype: DType::F32,
             shape: MoEForwardShape::new(1, TOKENS, FEATURES),
             lora: None,
+            down_rotation: None,
         };
         let config = MoEForwardConfig {
             num_experts: EXPERTS,
@@ -2818,6 +2887,7 @@ mod cpu_block_tests {
             original_dtype: DType::F32,
             shape: MoEForwardShape::new(1, TOKENS, HIDDEN),
             lora: None,
+            down_rotation: None,
         };
         let config = MoEForwardConfig {
             num_experts: EXPERTS,
@@ -2937,6 +3007,7 @@ mod dense_tests {
                     phase: MoEForwardPhase::Prefill,
                 },
                 lora: None,
+                down_rotation: None,
             },
             MoEForwardConfig {
                 num_experts: EXPERTS,

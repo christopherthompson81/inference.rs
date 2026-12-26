@@ -279,6 +279,7 @@ impl UngatedExpertsWeights {
             gate: CpuExpertGate::SquaredRelu,
             up: up_proj,
             down: down_proj,
+            down_rotation: None,
         };
         if down.stats_snapshot().is_none() {
             return super::backends::run_cpu_experts(&experts, forward, config, None).map(Some);

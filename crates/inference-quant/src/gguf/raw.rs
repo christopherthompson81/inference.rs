@@ -2645,6 +2645,7 @@ mod tests {
             gate: Some(&sg),
             up: Some(&su),
             down: Some(&sd),
+            down_rotation: None,
         };
         let dense = [0, 1, 2].map(|i| w[i].dequantize(&Device::Cpu));
         let [g, u, d] = dense;

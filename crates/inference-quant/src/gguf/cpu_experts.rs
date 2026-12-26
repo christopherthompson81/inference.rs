@@ -29,6 +29,7 @@ const QUANT_ITEM_BLOCKS: usize = 64;
 const SUM_ITEM_TOKENS: usize = 8;
 
 use super::cpu_dot::{Q8Block32, QK32, TileRow};
+use super::hadamard::HadamardRotation;
 use super::kernel::GgufType;
 use crate::MoeGlu;
 
@@ -160,6 +161,8 @@ pub struct CpuExperts<'a> {
     pub gate: CpuExpertGate<'a>,
     pub up: CpuExpertProjection<'a>,
     pub down: CpuExpertProjection<'a>,
+    /// What the hidden rows of a folded down take before it.
+    pub down_rotation: Option<&'a HadamardRotation>,
 }
 
 /// One routed pick: token row `token` sends to `expert` with routing weight `weight`.
@@ -541,6 +544,12 @@ impl CpuExperts<'_> {
             hidden_rows.clear();
             hidden_rows.extend_from_slice(&gated_rows);
         }
+        if let Some(rotation) = self.down_rotation {
+            for_each_parallel(routes.len(), |r| {
+                // SAFETY: each item's row belongs to it alone
+                rotation.rotate_row(unsafe { gated_out.slice(r * inter, inter) });
+            });
+        }
         let (gated, gated16) = if self.down.is_32() {
             (Vec::new(), Vec::new())
         } else {
@@ -849,6 +858,7 @@ mod tests {
                 cols: inter,
                 scales: down_scales,
             },
+            down_rotation: None,
         };
         let xs = (0..tokens * hidden)
             .map(|i| ((i * 29 % 97) as f32 - 48.0) / 24.0)
@@ -1046,6 +1056,7 @@ mod tests {
                 cols: inter,
                 scales: None,
             },
+            down_rotation: None,
         };
         let start = std::time::Instant::now();
         let (iters, routes) = run(&experts, hidden);
@@ -1190,6 +1201,7 @@ mod tests {
             },
             up: projection(gate_up, &up, inter, hidden),
             down: projection(down, &down_bytes, hidden, inter),
+            down_rotation: None,
         };
         let per_expert = (gate.len() + up.len() + down_bytes.len()) / n_experts;
         let xs = vec![0.01f32; hidden];
@@ -1278,6 +1290,7 @@ mod tests {
             },
             up: projection(GgufType::Iq3S, &up, inter, hidden),
             down: projection(GgufType::Q8_0, &down, hidden, inter),
+            down_rotation: None,
         };
         let raw_gate = super::super::raw::GgufRawMatMul::new(
             super::super::raw::RawGgufTensor::new(

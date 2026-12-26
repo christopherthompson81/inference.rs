@@ -11,7 +11,7 @@ use super::{
         GGML_F8_E4M3_B128, GGML_F8_E4M3_KS, GGML_NVFP4_KS, GgufArchive, GgufDType, GgufEndian,
         qtensor_from_gguf_data,
     },
-    hadamard::{HadamardFolds, HadamardLayer},
+    hadamard::{HadamardFolds, HadamardLayer, HadamardRotation},
     kernel::GgufType,
     raw::{GgufRawMatMul, RawGgufTensor},
 };
@@ -1452,6 +1452,24 @@ impl QuantizedWeightSource for GgufWeightSource {
         if self.is_folded(source) {
             return None;
         }
+        self.expert_blocks(key)
+    }
+
+    fn rotation(&self, key: &str, device: &Device) -> Result<Option<Arc<HadamardRotation>>> {
+        let native = self.weight_name(key);
+        let (Some(folds), Some(source), Some(&width)) = (
+            &self.folds,
+            self.bindings.get(&native).and_then(|b| b.direct_tensor()),
+            self.shapes.get(&native).and_then(|dims| dims.last()),
+        ) else {
+            return Ok(None);
+        };
+        folds.rotation(source, width, device)
+    }
+
+    fn expert_blocks(&self, key: &str) -> Option<crate::MappedBlocks> {
+        let native = self.weight_name(key);
+        let source = self.bindings.get(&native)?.direct_tensor()?;
         let (shard, range) = self.archive.mapped_range(source)?;
         let ty = self.archive.tensor_info(source).ok()?.dtype().gguf_type()?;
         let dims = self.shapes.get(&native)?.clone();
@@ -1520,7 +1538,7 @@ impl QuantizedWeightSource for GgufWeightSource {
             let runs_on_cpu = ty
                 .zip(cols)
                 .is_some_and(|(ty, cols)| super::cpu_experts::supports(ty, cols));
-            if !runs_on_cpu || self.is_folded(source) {
+            if !runs_on_cpu {
                 return Ok(None);
             }
             if layers.len() <= layer {
