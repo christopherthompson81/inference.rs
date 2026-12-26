@@ -171,3 +171,15 @@ transformers on 4 chunks: PPL 29.6 in f32, 84.1 in bf16, NaN in f16.
 **Implication:** the port is right: f32 and f16 agree with llama.cpp's CPU, and llama.cpp's CUDA run is the one that is off. Pythia's
 keys do not survive bf16 in any engine tried, and `auto` picks bf16 on CUDA. The guide says to pass `--dtype f32` (f16 worked
 here, but transformers' NaN speaks against it for the larger ones); an `auto` that a family can turn away from bf16 would be a change of its own.
+
+## Run 9 - 2026-12-26 02:31
+
+**Question:** do the tests see the parts that make each family what it is?
+
+**Command:** the six `published_tiny` tests with Flint's sinks, Mellum 2's windows, the learned positions' addition and GPT-NeoX's stored
+q/k/v layout taken out.
+
+**Finding:** all six fail.
+
+**Implication:** the four families are covered. Left open: ruGPT-3 XL's real checkpoint, the full Flint, and an `auto` dtype that
+keeps Pythia out of bf16.
