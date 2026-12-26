@@ -623,7 +623,7 @@ fn gptq_tensor(
         .collect::<Result<Vec<_>>>()?;
     // experts with their own Hessians run together on the GPU, as many at once as their stacked factors and rows fit
     // GPTQ_BATCH_BYTES; elsewhere side by side, each factoring its own
-    // (GPTAQ's residual term takes a matrix the factor's size)
+    // (GPTAQ's drift map is a matrix the factor's size)
     let has_cross = cross.is_some() || per_expert_cross.iter().any(Option::is_some);
     let matrices = if has_cross { 2 } else { 1 };
     let batch = (GPTQ_BATCH_BYTES / (4 * (matrices * cols * cols + 3 * per))).clamp(1, experts);
