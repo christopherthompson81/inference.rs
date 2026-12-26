@@ -4,15 +4,16 @@ use anyhow::Result;
 use comfy_table::{Cell, Color, ContentArrangement, Table, presets::UTF8_FULL};
 
 use inference_api::{
-    engine::ModelSelected,
-    system::{AutoTuneRequest, FitStatus, QualityTier, auto_tune},
+    engine::{ModelSelected, named_device},
+    system::{AutoTuneRequest, FitStatus, QualityTier, auto_tune, default_tune_device},
 };
+use inference_tensor::Device;
 
 use crate::args::{AdapterOptions, GlobalOptions, MatformerSelection, ModelType, TuneProfileArg};
 
 use super::serve::{
-    convert_to_model_selected, extract_device_settings, extract_isq_setting, extract_quant_flag,
-    normalize_quant_flags,
+    convert_to_model_selected, device_options, device_spec, extract_device_settings,
+    extract_isq_setting, extract_quant_flag, normalize_quant_flags,
 };
 
 pub async fn run_tune(
@@ -25,7 +26,6 @@ pub async fn run_tune(
     validate_adapter_options(&model_type)?;
     normalize_quant_flags(&mut model_type)?;
     let model_selected = convert_to_model_selected(&model_type, &MatformerSelection::default())?;
-    let (cpu, _device_layers) = extract_device_settings(&model_type);
     let requested = match extract_quant_flag(&model_type) {
         Some(v) if v.trim().eq_ignore_ascii_case("auto") => {
             anyhow::bail!("`--quant auto` is meaningless for `tune`; tune is the recommender")
@@ -33,10 +33,11 @@ pub async fn run_tune(
         Some(v) => Some(v),
         None => extract_isq_setting(&model_type),
     };
+    let device = tune_device(&model_type)?;
     let requested_isq = requested
         .as_deref()
         .map(|s| {
-            inference_api::engine::parse_isq_value(s, None)
+            inference_api::engine::parse_isq_value(s, Some(&device))
                 .map_err(|err| anyhow::anyhow!("Invalid quantization value: {err}"))
         })
         .transpose()?;
@@ -45,7 +46,7 @@ pub async fn run_tune(
         model: model_selected.clone(),
         token_source: global.token_source,
         hf_revision: None,
-        force_cpu: cpu,
+        device,
         profile: profile.into(),
         requested_isq,
     };
@@ -178,6 +179,14 @@ pub async fn run_tune(
     Ok(())
 }
 
+fn tune_device(model_type: &ModelType) -> Result<Device> {
+    let (cpu, _device_layers) = extract_device_settings(model_type);
+    match device_spec(model_type, cpu) {
+        Some(device) => named_device(Some(&device)),
+        None => Ok(default_tune_device()),
+    }
+}
+
 fn validate_adapter_options(model_type: &ModelType) -> Result<()> {
     match model_type {
         ModelType::Auto { adapter, .. } | ModelType::Text { adapter, .. } => {
@@ -247,6 +256,13 @@ fn emit_toml_config(
         out.push_str(&format!("isq = \"{isq}\"\n"));
     }
 
+    let vulkan = device_options(model_type).vulkan;
+    if vulkan || result.device_layers_cli.is_some() {
+        out.push_str("\n[models.device]\n");
+    }
+    if vulkan {
+        out.push_str("vulkan = true\n");
+    }
     if let Some(spec) = &result.device_layers_cli {
         let items = spec
             .split(';')
@@ -254,7 +270,6 @@ fn emit_toml_config(
             .map(|s| format!("\"{}\"", s))
             .collect::<Vec<_>>()
             .join(", ");
-        out.push_str("\n[models.device]\n");
         out.push_str(&format!("device_layers = [{items}]\n"));
     }
 
@@ -287,9 +302,10 @@ mod tests {
     use inference_api::engine::LoraAdapterSpec;
 
     use super::*;
+    use crate::args::DeviceOptions;
 
     #[test]
-    fn an_emitted_config_keeps_the_tuned_architecture() {
+    fn an_emitted_config_keeps_the_tuned_architecture_and_device() {
         let model: ModelSelected = serde_json::from_value(serde_json::json!({
             "Plain": {"model_id": "org/model", "arch": "qwen3"}
         }))
@@ -312,6 +328,10 @@ mod tests {
             None,
             crate::args::DefaultModelOptions {
                 model_id: Some("org/model".to_string()),
+                device: DeviceOptions {
+                    vulkan: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )
@@ -321,6 +341,12 @@ mod tests {
         let crate::config::CliConfig::Serve(config) = config else {
             unreachable!()
         };
+        assert_eq!(config.models[0].device.vulkan, Some(true));
+        // a build or machine without Vulkan refuses rather than tuning for another device
+        match tune_device(&model_type) {
+            Ok(device) => assert!(device.is_vulkan()),
+            Err(error) => assert!(error.to_string().contains("vulkan:0")),
+        }
         assert_eq!(
             config.models[0].arch,
             Some(inference_api::engine::NormalLoaderType::Qwen3)

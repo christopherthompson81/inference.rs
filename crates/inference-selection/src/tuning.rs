@@ -40,7 +40,7 @@ pub struct AutoTuneRequest {
     pub model: ModelSelected,
     pub token_source: TokenSource,
     pub hf_revision: Option<String>,
-    pub force_cpu: bool,
+    pub device: Device,
     pub profile: TuneProfile,
     pub requested_isq: Option<IsqType>,
 }
@@ -125,6 +125,7 @@ enum TuneBackend {
     Cpu,
     Cuda,
     Metal,
+    Vulkan,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -139,6 +140,8 @@ fn backend_from_devices(devices: &[Device]) -> TuneBackend {
         TuneBackend::Cuda
     } else if devices.iter().any(|d| matches!(d, Device::Metal(_))) {
         TuneBackend::Metal
+    } else if devices.iter().any(Device::is_vulkan) {
+        TuneBackend::Vulkan
     } else {
         TuneBackend::Cpu
     }
@@ -149,29 +152,27 @@ fn backend_name(backend: TuneBackend) -> String {
         TuneBackend::Cpu => "cpu".to_string(),
         TuneBackend::Cuda => "cuda".to_string(),
         TuneBackend::Metal => "metal".to_string(),
+        TuneBackend::Vulkan => "vulkan".to_string(),
     }
 }
 
-fn select_devices(force_cpu: bool) -> Result<Vec<Device>> {
-    if force_cpu {
-        return Ok(vec![Device::Cpu]);
-    }
-
+/// The device a model is tuned for unless one is asked for.
+pub fn default_tune_device() -> Device {
     #[cfg(feature = "cuda")]
     {
         if let Ok(dev) = Device::new_cuda(0) {
-            return Ok(inference_nn::device_map::get_all_similar_devices(&dev)?);
+            return dev;
         }
     }
 
     #[cfg(feature = "metal")]
     {
         if let Ok(dev) = Device::new_metal(0) {
-            return Ok(inference_nn::device_map::get_all_similar_devices(&dev)?);
+            return dev;
         }
     }
 
-    Ok(vec![Device::Cpu])
+    Device::Cpu
 }
 
 fn hf_cache_path_from_model(model: &ModelSelected) -> Option<PathBuf> {
@@ -587,7 +588,7 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
         params = params.maybe_promote_to_multimodal();
     }
 
-    let devices = select_devices(req.force_cpu)?;
+    let devices = inference_nn::device_map::get_all_similar_devices(&req.device)?;
     let backend = backend_from_devices(&devices);
     let paged_attn = backend != TuneBackend::Cpu && paged_attn_supported();
 
@@ -751,14 +752,19 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
     }
 
     // Build the result
+    let device_flag = match backend {
+        TuneBackend::Vulkan => " --vulkan",
+        _ => "",
+    };
+    let serve = format!("inference serve -m {model_id}{device_flag}");
     let (recommended_isq, device_layers, device_layers_cli, recommended_command) =
         if let Some(idx) = recommended_idx {
             let rec = &tune_candidates[idx];
             let isq_flag = rec.isq.map(|i| format!(" --isq {i}")).unwrap_or_default();
-            let cmd = format!("inference serve -m {model_id}{isq_flag}");
+            let cmd = format!("{serve}{isq_flag}");
             (rec.isq, None, rec.device_layers_cli.clone(), cmd)
         } else {
-            (None, None, None, format!("inference serve -m {model_id}"))
+            (None, None, None, serve)
         };
 
     let paged_attn_mode = if paged_attn {
@@ -846,20 +852,23 @@ mod tests {
             "tie_word_embeddings": false,
         });
         std::fs::write(dir.path().join(CONFIG_FILE), config.to_string()).unwrap();
-        let tuned = |requested_isq| {
+        let tuned = |device: &Device, requested_isq| {
             let model = serde_json::json!({"Plain": {"model_id": dir.path().to_str().unwrap()}});
             auto_tune(AutoTuneRequest {
                 model: serde_json::from_value(model).unwrap(),
                 token_source: TokenSource::None,
                 hf_revision: None,
-                force_cpu: true,
+                device: device.clone(),
                 profile: TuneProfile::Balanced,
                 requested_isq,
             })
             .unwrap()
         };
-        assert_eq!(tuned(None).recommended_isq, Some(IsqType::Q6K));
-        let fp8 = tuned(Some(IsqType::F8E4M3));
+        assert_eq!(
+            tuned(&Device::Cpu, None).recommended_isq,
+            Some(IsqType::Q6K)
+        );
+        let fp8 = tuned(&Device::Cpu, Some(IsqType::F8E4M3));
         assert_eq!(fp8.recommended_isq, Some(IsqType::F8E4M3));
         let name = fp8.recommended_command.rsplit_once(' ').unwrap().1;
         assert_eq!(parse_isq_value(name, None), Ok(IsqType::F8E4M3));
@@ -868,5 +877,11 @@ mod tests {
         assert_eq!(tier(IsqType::F8E4M3), QualityTier::Good);
         let sizes = fp8.candidates.iter().map(|c| c.estimated_size_bytes);
         assert!(sizes.is_sorted_by(|a, b| a >= b));
+        if let Ok(vulkan) = Device::new_vulkan(0) {
+            let tuned = tuned(&vulkan, Some(IsqType::Q4K));
+            assert_eq!(tuned.backend, "vulkan");
+            assert!(tuned.total_vram_bytes > 0);
+            assert!(tuned.recommended_command.ends_with(" --vulkan --isq q4k"));
+        }
     }
 }

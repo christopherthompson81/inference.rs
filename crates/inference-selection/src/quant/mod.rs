@@ -21,8 +21,11 @@ use inference_core::{
     resolve_uqff_report_output, resolve_uqff_shorthand, try_get_model_file,
 };
 use inference_quant::UqffReport;
+use inference_tensor::Device;
 
-use crate::{AutoTuneRequest, MmprojSelection, ModelSelected, TuneProfile, auto_tune};
+use crate::{
+    AutoTuneRequest, MmprojSelection, ModelSelected, TuneProfile, auto_tune, default_tune_device,
+};
 
 const DEFAULT_REVISION: &str = "main";
 const UQFF_REPO_ORG: &str = "inference-community";
@@ -620,7 +623,10 @@ async fn resolve_auto(
         model: model_selected.clone(),
         token_source: token_source.clone(),
         hf_revision: None,
-        force_cpu,
+        device: match force_cpu {
+            true => Device::Cpu,
+            false => default_tune_device(),
+        },
         profile: TuneProfile::Balanced,
         requested_isq: None,
     })

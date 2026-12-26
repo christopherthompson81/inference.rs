@@ -905,14 +905,14 @@ pub(crate) fn extract_device_settings(model_type: &ModelType) -> (bool, Option<V
 }
 
 // the runtime's explicit device: `--cpu`, `--vulkan`, or none for the automatic choice
-fn device_spec(model_type: &ModelType, cpu: bool) -> Option<String> {
+pub(crate) fn device_spec(model_type: &ModelType, cpu: bool) -> Option<String> {
     if device_options(model_type).vulkan {
         return Some(VULKAN_DEVICE.to_string());
     }
     cpu.then(|| "cpu".to_string())
 }
 
-fn device_options(model_type: &ModelType) -> &crate::args::DeviceOptions {
+pub(crate) fn device_options(model_type: &ModelType) -> &crate::args::DeviceOptions {
     match model_type {
         ModelType::Auto { device, .. } => device,
         ModelType::Text { device, .. } => device,

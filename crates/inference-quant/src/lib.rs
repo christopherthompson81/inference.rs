@@ -1210,7 +1210,11 @@ pub enum IsqBits {
 impl IsqBits {
     /// Resolve to the platform-appropriate `IsqType` for the given device.
     pub fn resolve(self, device: &Device) -> IsqType {
-        match (self, device.is_metal()) {
+        self.resolve_for(device.is_metal())
+    }
+
+    fn resolve_for(self, metal: bool) -> IsqType {
+        match (self, metal) {
             (Self::Two, true) => IsqType::AFQ2,
             (Self::Two, false) => IsqType::Q2K,
             (Self::Three, true) => IsqType::AFQ3,
@@ -3390,6 +3394,12 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn plain_bits_are_an_afq_type_on_metal_and_a_gguf_one_elsewhere() {
+        assert_eq!(IsqBits::Four.resolve_for(true), IsqType::AFQ4);
+        assert_eq!(IsqBits::Four.resolve_for(false), IsqType::Q4K);
+    }
 
     #[test]
     fn a_towers_layers_are_not_the_decoders() {
