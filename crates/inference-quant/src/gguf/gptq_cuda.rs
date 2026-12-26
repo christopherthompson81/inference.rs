@@ -10,9 +10,12 @@ use super::iq_quantize;
 use super::kernel::GgufType;
 use super::quantize_cuda;
 
-// whether the kernels write the CPU's bytes for `ty` under `quantizer`: ik_llama.cpp's rounding, Q8_0 rounding alike.
+// whether the kernels write the CPU's bytes for `ty` under `quantizer`: ik_llama.cpp's rounding, or a type both round
+// alike
 fn blocks_covered(ty: GgufType, quantizer: Quantizer) -> bool {
-    quantize_cuda::blocks_supported(ty) && (quantizer == Quantizer::IkLlama || ty == GgufType::Q8_0)
+    quantize_cuda::blocks_supported(ty)
+        && (quantizer == Quantizer::IkLlama
+            || matches!(ty, GgufType::Q8_0 | GgufType::Mxfp4 | GgufType::Nvfp4))
 }
 
 /// `rest` (rows of `cols` on `dev`, dead columns zeroed), `prepared.len()` equal runs of rows each with its own

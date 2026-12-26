@@ -28,8 +28,6 @@ const GGML_F32: u32 = 0;
 const ROWS_PER_TASK: usize = 64;
 // the source bytes read at once: one expert of an expert stack, else rows up to this
 const SLICE_BYTES: usize = 64 << 20;
-/// The share of a Hessian's mean diagonal GPTQ adds to it by default (its `percdamp`): 0.01 fit the calibration's
-/// domain and lost on other text, 0.1 held up across held-out text (quant_allocation_investigation Run 9).
 // set, each GPTQ tensor logs its reconstruction error and its Hessians' off-diagonal share (a diagnostic)
 const GPTQ_REPORT_ENV: &str = "INFERENCE_GPTQ_REPORT";
 // the stacked factors and rows one batched GPTQ pass over a stack's experts takes at most
@@ -37,6 +35,8 @@ const GPTQ_BATCH_BYTES: usize = 2 << 30;
 // GPTQ inputs read ahead of the pass (each a tensor's bytes and Hessians, an expert stack ~0.8 GB)
 const GPTQ_PREFETCH_DEPTH: usize = 3;
 const GPTQ_LOADER_THREAD: &str = "gptq-loader";
+/// The share of a Hessian's mean diagonal GPTQ adds to it by default (its `percdamp`): 0.01 fit the calibration's
+/// domain and lost on other text, 0.1 held up across held-out text (quant_allocation_investigation Run 9).
 pub const DEFAULT_GPTQ_DAMP: f64 = 0.1;
 // f32 bytes of rows the GPU quantizes in one call (its scratch takes about three times this)
 const GPU_CHUNK_BYTES: usize = 1 << 30;
@@ -132,7 +132,7 @@ pub fn quantize_matrix(
     Ok(out)
 }
 
-fn quantize_slice(
+pub(super) fn quantize_slice(
     ty: GgufType,
     cols: usize,
     values: &[f32],
@@ -193,6 +193,9 @@ pub trait HessianSource: Send + Sync {
     fn cross(&self, _name: &str, _expert: Option<usize>) -> Result<Option<Vec<f32>>> {
         Ok(None)
     }
+
+    /// Whether any Hessian is held for tensor `name`, its own or its experts'.
+    fn covers(&self, name: &str) -> bool;
 }
 
 /// A safetensors file of Hessians keyed by GGUF tensor name.
@@ -220,6 +223,10 @@ impl HessianSource for HessianFile {
                 .flatten_all()?
                 .to_vec1::<f32>()?,
         ))
+    }
+
+    fn covers(&self, name: &str) -> bool {
+        self.0.get(name).is_ok()
     }
 }
 
@@ -732,7 +739,7 @@ fn report_reconstruction(
 }
 
 // rows of `cols` of `ty` back to f32: the raw types' dequantizers, or Candle's for the types it holds
-fn dequantize_any(ty: GgufType, cols: usize, bytes: &[u8]) -> Result<Vec<f32>> {
+pub(super) fn dequantize_any(ty: GgufType, cols: usize, bytes: &[u8]) -> Result<Vec<f32>> {
     if let Some(dtype) = ty.candle()
         && !matches!(dtype, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
         && !matches!(ty, GgufType::Iq4Nl | GgufType::Iq4Xs)
@@ -1090,6 +1097,23 @@ pub fn requantize_source(
         kv_bytes = gguf_file::metadata_bytes(&metadata)?;
         kv_count = metadata.len();
     }
+    // F8_E4M3 rounds each value alone, so nothing it could feed back is lost
+    let fed_nothing = tensors.iter().find_map(|t| {
+        let ty = t.target.filter(|ty| {
+            !super::gptq::supports(*ty)
+                && !matches!(
+                    ty,
+                    GgufType::F32 | GgufType::F16 | GgufType::BF16 | GgufType::F8E4M3
+                )
+        })?;
+        let covered = plan.hessians.as_ref()?.covers(t.name);
+        covered.then_some((t.name, ty))
+    });
+    if let Some((name, ty)) = fed_nothing {
+        inference_tensor::bail!(
+            "{name}: {ty:?} has no GPTQ error feedback: name another type for it, or leave its Hessian out"
+        );
+    }
     let mut reuse = plan
         .reuse
         .iter()
@@ -1146,6 +1170,7 @@ pub fn requantize_source(
         .filter(|(_, t)| {
             plan.hessians.is_some()
                 && t.target.is_some_and(super::gptq::supports)
+                && !t.from_nvfp4
                 && !t.target.is_some_and(|ty| {
                     reuse.iter().any(|(_, h)| {
                         h.tensor_infos.get(t.name).is_some_and(|info| {
@@ -2233,14 +2258,16 @@ mod tests {
     }
 
     // one Hessian for a whole stack, as a calibration collects for an expert stack's shared input
-    #[cfg(feature = "cuda")]
     struct StackHessian {
         name: &'static str,
         cols: usize,
     }
 
-    #[cfg(feature = "cuda")]
     impl HessianSource for StackHessian {
+        fn covers(&self, name: &str) -> bool {
+            name == self.name
+        }
+
         fn hessian(&self, name: &str, expert: Option<usize>) -> Result<Option<Vec<f32>>> {
             Ok((name == self.name && expert.is_none()).then(|| {
                 (0..self.cols * self.cols)
@@ -2251,15 +2278,10 @@ mod tests {
     }
 
     // GPTQ takes a stack the checkpoint's values stand in for (an NVFP4 one a rule requantizes), its Hessian beside it
-    #[cfg(feature = "cuda")]
     #[test]
     fn gptq_requantizes_an_nvfp4_stack_from_its_values() -> Result<()> {
         const SCALE_BYTE: u8 = 0x30;
         const NVFP4_SCALES: usize = 4;
-        let Ok(cuda) = Device::new_cuda(0) else {
-            eprintln!("SKIP: no CUDA device");
-            return Ok(());
-        };
         let dir = tempfile::tempdir()?;
         let (src, dst) = (dir.path().join("src.gguf"), dir.path().join("dst.gguf"));
         let (experts, rows, cols) = (2, 4, 128);
@@ -2288,7 +2310,7 @@ mod tests {
                 _ => (i * 13) as u8,
             })
             .collect::<Vec<_>>();
-        let plan = RequantizePlan {
+        let mut plan = RequantizePlan {
             rules: vec![(
                 Regex::new(r"ffn_down_exps").unwrap(),
                 writable_type("iq4_nl")?,
@@ -2297,7 +2319,7 @@ mod tests {
             quantizer: Quantizer::LlamaCpp,
             reuse: Vec::new(),
             only: None,
-            gpu: Some(cuda),
+            gpu: Device::new_cuda(0).ok(),
             hessians: Some(Box::new(StackHessian {
                 name: "blk.0.ffn_down_exps.weight",
                 cols,
@@ -2320,6 +2342,16 @@ mod tests {
             header.tensor_infos["blk.0.ffn_down_exps.weight"].ggml_dtype,
             GgufType::Iq4Nl.id()
         );
+        // a type with no feedback is refused, and the stack's own NVFP4 blocks are copied past its Hessian
+        plan.rules[0].1 = writable_type("ptq1_0")?;
+        let refused = requantize_gguf(&src, &dst, &plan, |_, _, _| {}).unwrap_err();
+        assert!(
+            refused.to_string().contains("no GPTQ error feedback"),
+            "{refused}"
+        );
+        plan.rules.clear();
+        let summary = requantize_gguf(&src, &dst, &plan, |_, _, _| {})?;
+        assert_eq!((summary.gptq, summary.quantized), (0, 1));
         Ok(())
     }
 }

@@ -32,6 +32,20 @@ pub fn supports(ty: GgufType) -> bool {
                 | GgufType::Q6K
                 | GgufType::Iq4Nl
                 | GgufType::Iq4Xs
+                | GgufType::Iq2K
+                | GgufType::Iq3K
+                | GgufType::Iq4K
+                | GgufType::Iq5K
+                | GgufType::Iq6K
+                | GgufType::Iq2Xxs
+                | GgufType::Iq2Xs
+                | GgufType::Iq2S
+                | GgufType::Iq3Xxs
+                | GgufType::Iq3S
+                | GgufType::Iq1S
+                | GgufType::Iq1M
+                | GgufType::Mxfp4
+                | GgufType::Nvfp4
         )
 }
 
@@ -318,9 +332,9 @@ impl Columns {
     }
 }
 
-/// `values` (rows of `cols`) as `ty` with the `prepared` Hessian, on `device`. A row-scaled type (IQ4_KS, IQ4_KSS,
-/// IQ3_KS) takes its row scale from a first pass over the row and encodes a super-block at a time against it, the
-/// scale refit to the row at the end.
+/// `values` (rows of `cols`) as `ty` with the `prepared` Hessian, on `device`. A row-scaled type
+/// (`iq_quantize::row_scaled`) takes its row scale from a first pass over the row and encodes a super-block at a time
+/// against it, the scale refit to the row at the end.
 #[allow(clippy::too_many_arguments)]
 pub fn quantize(
     ty: GgufType,
@@ -463,38 +477,123 @@ fn quantize_on(
 
 #[cfg(test)]
 mod tests {
+    use super::super::requantize::{dequantize_any, quantize_slice};
+    use super::*;
+
+    pub(super) const ENCODED_TYPES: [GgufType; 32] = [
+        GgufType::Q4_0,
+        GgufType::Q4_1,
+        GgufType::Q5_0,
+        GgufType::Q5_1,
+        GgufType::Q8_0,
+        GgufType::Q2K,
+        GgufType::Q3K,
+        GgufType::Q4K,
+        GgufType::Q5K,
+        GgufType::Q6K,
+        GgufType::Iq4Nl,
+        GgufType::Iq4Xs,
+        GgufType::Iq4Ks,
+        GgufType::Iq4Kss,
+        GgufType::Iq2K,
+        GgufType::Iq2Ks,
+        GgufType::Iq2Kl,
+        GgufType::Iq3K,
+        GgufType::Iq3Ks,
+        GgufType::Iq4K,
+        GgufType::Iq5K,
+        GgufType::Iq5Ks,
+        GgufType::Iq6K,
+        GgufType::Iq2Xxs,
+        GgufType::Iq2Xs,
+        GgufType::Iq2S,
+        GgufType::Iq3Xxs,
+        GgufType::Iq3S,
+        GgufType::Iq1S,
+        GgufType::Iq1M,
+        GgufType::Mxfp4,
+        GgufType::Nvfp4,
+    ];
+
+    // `rows` random rows of `cols` with outliers, and the Hessian of inputs that share a component, one column dead
+    pub(super) fn random_layer(
+        rows: usize,
+        cols: usize,
+        samples: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let mut state = 7u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        let values = (0..rows * cols)
+            .map(|i| next() * if i % 37 == 0 { 0.5 } else { 0.05 })
+            .collect();
+        let mut x = Vec::with_capacity(samples * cols);
+        for _ in 0..samples {
+            let shared = next();
+            x.extend((0..cols).map(|c| if c == 3 { 0.0 } else { next() + 2.0 * shared }));
+        }
+        let x = Tensor::from_vec(x, (samples, cols), &Device::Cpu)?;
+        let h = (x.t()?.matmul(&x)? / samples as f64)?;
+        Ok((values, h.flatten_all()?.to_vec1::<f32>()?))
+    }
+
+    // on the host, every type's feedback leaves less output error (`tr(E H E^T)`) than its Hessian's diagonal alone
+    #[test]
+    fn feedback_lowers_every_types_output_error_on_the_host() -> Result<()> {
+        let (rows, cols) = (32, 1024);
+        let (values, h) = random_layer(rows, cols, 1280)?;
+        let device = Device::Cpu;
+        let values = Tensor::from_vec(values, (rows, cols), &device)?;
+        let error = |ty, feedback| -> Result<f32> {
+            let prepared = prepare(&h, cols, feedback, 0.01, &device)?;
+            let bytes = quantize(
+                ty,
+                cols,
+                &values,
+                &prepared,
+                Quantizer::IkLlama,
+                &device,
+                quantize_slice,
+                dequantize_any,
+            )?;
+            let decoded =
+                Tensor::from_vec(dequantize_any(ty, cols, &bytes)?, (rows, cols), &device)?;
+            let e = (decoded - &values)?;
+            let h = Tensor::from_slice(&h, (cols, cols), &device)?;
+            (e.matmul(&h)? * &e)?.sum_all()?.to_scalar::<f32>()
+        };
+        for ty in ENCODED_TYPES {
+            assert!(supports(ty), "{ty:?}");
+            let (fed, weighed) = (error(ty, true)?, error(ty, false)?);
+            assert!(
+                fed < 0.8 * weighed,
+                "{ty:?}: {fed} with feedback, {weighed} without"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_tests {
+    use super::super::requantize::{dequantize_any, quantize_slice};
     use super::*;
 
     // rows a rounding tie may move between a batched and a lone pass, at most one in this many
     const BATCHED_TIE_ROWS: usize = 10;
     const BATCHED_ERROR_TOLERANCE: f64 = 1e-4;
 
-    // the GPU loop writes the CPU loop's bytes for each row-scaled type (random rows with outliers, a dead column,
-    // a random positive definite Hessian, two super-blocks so the feedback runs)
+    // the GPU's encoders write the CPU's bytes for each type (random rows with outliers, a dead column, a random
+    // positive definite Hessian, two super-blocks so the feedback runs)
     fn gpu_and_cpu_encodings_agree() -> Result<()> {
         let device = Device::new_cuda(0)?;
-        let (rows, cols, samples) = (24, 512, 96);
-        let mut state = 7u32;
-        let mut next = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5
-        };
-        let values: Vec<f32> = (0..rows * cols)
-            .map(|i| next() * if i % 37 == 0 { 0.5 } else { 0.05 })
-            .collect();
-        let x: Vec<f32> = (0..samples * cols)
-            .map(|i| if i % cols == 3 { 0.0 } else { next() })
-            .collect();
-        let x = Tensor::from_slice(&x, (samples, cols), &Device::Cpu)?;
-        let h = (x.t()?.matmul(&x)? / samples as f64)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
+        let (rows, cols) = (24, 512);
+        let (values, h) = tests::random_layer(rows, cols, 96)?;
         let prepared = prepare(&h, cols, true, 0.1, &device)?;
         let values = Tensor::from_slice(&values, (rows, cols), &device)?;
-        let unused_encode =
-            |_: GgufType, _: usize, _: &[f32], _: Option<&[f32]>, _: Quantizer| Ok(Vec::new());
-        let unused_decode = |_: GgufType, _: usize, _: &[u8]| Ok(Vec::new());
-        for ty in [GgufType::Iq4Ks, GgufType::Iq4Kss, GgufType::Iq3Ks] {
+        for ty in tests::ENCODED_TYPES {
             let run = |gpu| {
                 quantize_on(
                     ty,
@@ -503,8 +602,8 @@ mod tests {
                     &prepared,
                     Quantizer::IkLlama,
                     &device,
-                    unused_encode,
-                    unused_decode,
+                    quantize_slice,
+                    dequantize_any,
                     gpu,
                 )
             };
@@ -512,63 +611,6 @@ mod tests {
             let differing = gpu.iter().zip(&cpu).filter(|(a, b)| a != b).count();
             assert_eq!((gpu.len(), differing), (cpu.len(), 0), "{ty:?}");
         }
-        // the block types, against the CPU's block quantizer and decoder
-        let encode = |ty: GgufType, cols: usize, v: &[f32], w: Option<&[f32]>, q: Quantizer| {
-            let dtype = ty.candle().expect("a block type");
-            inference_tensor::quantized::quantize_blocks(dtype, v, w, cols, q)
-        };
-        let decode = |ty: GgufType, cols: usize, bytes: &[u8]| {
-            use inference_tensor::quantized::{QStorage, QTensor};
-            let dtype = ty.candle().expect("a block type");
-            let rows = bytes.len() / ty.row_bytes(cols).expect("a block type");
-            let storage =
-                QStorage::from_data(std::borrow::Cow::Borrowed(bytes), &Device::Cpu, dtype)?;
-            QTensor::new(storage, (rows, cols))?
-                .dequantize(&Device::Cpu)?
-                .flatten_all()?
-                .to_vec1::<f32>()
-        };
-        for ty in [GgufType::Q6K, GgufType::Q8_0] {
-            let run = |gpu| {
-                quantize_on(
-                    ty,
-                    cols,
-                    &values,
-                    &prepared,
-                    Quantizer::IkLlama,
-                    &device,
-                    encode,
-                    decode,
-                    gpu,
-                )
-            };
-            let (gpu, cpu) = (run(true)?, run(false)?);
-            let differing = gpu.iter().zip(&cpu).filter(|(a, b)| a != b).count();
-            assert_eq!((gpu.len(), differing), (cpu.len(), 0), "{ty:?}");
-        }
-        // IQ4_NL, against the ik row quantizer and the raw decoder the CPU path takes for it
-        let encode = |ty: GgufType, cols: usize, v: &[f32], w: Option<&[f32]>, q: Quantizer| {
-            super::super::iq_quantize::quantize_rows(ty, cols, v, w, q)
-        };
-        let decode = |ty: GgufType, cols: usize, bytes: &[u8]| {
-            super::super::raw::dequantize_rows(ty, cols, bytes)
-        };
-        let run = |gpu| {
-            quantize_on(
-                GgufType::Iq4Nl,
-                cols,
-                &values,
-                &prepared,
-                Quantizer::IkLlama,
-                &device,
-                encode,
-                decode,
-                gpu,
-            )
-        };
-        let (gpu, cpu) = (run(true)?, run(false)?);
-        let differing = gpu.iter().zip(&cpu).filter(|(a, b)| a != b).count();
-        assert_eq!((gpu.len(), differing), (cpu.len(), 0), "Iq4Nl");
         Ok(())
     }
 

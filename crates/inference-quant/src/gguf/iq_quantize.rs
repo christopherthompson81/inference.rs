@@ -952,21 +952,24 @@ fn quantize_iq4_kss_row(x: &[f32], imatrix: Option<&[f32]>, out: &mut [u8]) {
     }
 }
 
-/// The row-scaled types GPTQ encodes a super-block at a time against a row scale fixed first: IQ4_KS, IQ4_KSS (an f32
-/// row scale) and IQ3_KS (f16).
+/// The row-scaled types GPTQ encodes a super-block at a time against a row scale fixed first, with the bytes of the row
+/// scale (f32 or f16) and of a super-block.
 pub(super) fn row_scaled(ty: GgufType) -> Option<(usize, usize)> {
     match ty {
         GgufType::Iq4Ks => Some((IQ4_KS_ROW_HEADER, BLOCK_IQ4_KS)),
         GgufType::Iq4Kss => Some((IQ4_KS_ROW_HEADER, BLOCK_IQ4_KSS)),
+        GgufType::Iq2Ks => Some((iqk::F16_ROW_SCALE, iqk::BLOCK_IQ2_KS)),
+        GgufType::Iq2Kl => Some((iqk::F16_ROW_SCALE, iqk::BLOCK_IQ2_KL)),
         GgufType::Iq3Ks => Some((iqk::F16_ROW_SCALE, iqk::BLOCK_IQ3_KS)),
+        GgufType::Iq5Ks => Some((iqk::F32_ROW_SCALE, iqk::BLOCK_IQ5_KS)),
         _ => None,
     }
 }
 
 /// A row-scaled type's row scale from a row's ordinary first pass.
 pub(super) fn row_scale(ty: GgufType, row: &[f32], imatrix: Option<&[f32]>) -> f32 {
-    if ty == GgufType::Iq3Ks {
-        return iqk::iq3_ks_row_scale(row, imatrix);
+    if !matches!(ty, GgufType::Iq4Ks | GgufType::Iq4Kss) {
+        return iqk::row_scale(ty, row, imatrix);
     }
     let weights = imatrix.map(|w| iq4_ks_row_weights(row, w));
     let mut weight = [0f32; QK4_NL];
@@ -1005,8 +1008,8 @@ pub(super) fn row_scaled_super_block(
     sums: &mut (f32, f32),
     levels: &mut [f32],
 ) {
-    if ty == GgufType::Iq3Ks {
-        return iqk::iq3_ks_super_block(xbl, imatrix, d, out, sums, levels);
+    if !matches!(ty, GgufType::Iq4Ks | GgufType::Iq4Kss) {
+        return iqk::row_scaled_super_block(ty, xbl, imatrix, d, out, sums, levels);
     }
     out.fill(0);
     levels.fill(0.0);
@@ -1056,16 +1059,17 @@ pub(super) fn row_scaled_super_block(
 /// A row-scaled type's header: the row scale refit to the row's fit, or `d` without one.
 pub(super) fn row_scaled_header(ty: GgufType, d: f32, sums: (f32, f32), header: &mut [u8]) {
     let fudge = match ty {
-        GgufType::Iq3Ks => 1.0,
+        GgufType::Iq2Kl => iqk::IQ2_KL_FUDGE,
         GgufType::Iq4Kss => IQ4_KSS_FUDGE,
-        _ => IQ4_KS_FUDGE,
+        GgufType::Iq4Ks => IQ4_KS_FUDGE,
+        _ => 1.0,
     };
     let scale = if sums.1 > 0.0 {
         fudge * sums.0 / sums.1
     } else {
         fudge * d
     };
-    if ty == GgufType::Iq3Ks {
+    if header.len() == iqk::F16_ROW_SCALE {
         header.copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
     } else {
         header.copy_from_slice(&scale.to_le_bytes());

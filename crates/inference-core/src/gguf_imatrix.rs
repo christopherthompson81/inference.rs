@@ -166,6 +166,10 @@ fn load_hessian(path: &Path, order: Option<&[usize]>) -> inference_tensor::Resul
 }
 
 impl inference_quant::requantize::HessianSource for HessianDir {
+    fn covers(&self, name: &str) -> bool {
+        self.dense.contains_key(name) || self.experts.contains_key(name)
+    }
+
     fn hessian(
         &self,
         name: &str,
