@@ -34,6 +34,21 @@ __device__ __forceinline__ float fp8_to_float(__nv_fp8_e4m3 val) {
   return __half2float(__nv_cvt_fp8_to_halfraw(val.__x, __NV_E4M3));
 }
 
+__device__ __forceinline__ float to_float(__half v) { return __half2float(v); }
+__device__ __forceinline__ float to_float(__nv_bfloat16 v) {
+  return __bfloat162float(v);
+}
+__device__ __forceinline__ float to_float(float v) { return v; }
+
+template <typename T> __device__ __forceinline__ T from_float(float v);
+template <> __device__ __forceinline__ __nv_bfloat16 from_float(float v) {
+  return __float2bfloat16(v);
+}
+template <> __device__ __forceinline__ __half from_float(float v) {
+  return __float2half(v);
+}
+template <> __device__ __forceinline__ float from_float(float v) { return v; }
+
 __device__ __forceinline__ float get_scale(const float *__restrict__ scale,
                                            int n, int k, int scale_stride,
                                            int block_size_y, int block_size_x) {
@@ -78,11 +93,7 @@ __global__ void fp8_matmul_tiled(const T *__restrict__ input,
 
       float val = 0.0f;
       if (gm < M && gk < K) {
-        if constexpr (std::is_same_v<T, half>) {
-          val = __half2float(__ldg(&input[gm * K + gk]));
-        } else {
-          val = __bfloat162float(__ldg(&input[gm * K + gk]));
-        }
+        val = to_float(__ldg(&input[gm * K + gk]));
       }
       s_input[lm][lk] = val;
     }
@@ -117,11 +128,7 @@ __global__ void fp8_matmul_tiled(const T *__restrict__ input,
   }
 
   if (row < M && col < N) {
-    if constexpr (std::is_same_v<T, half>) {
-      output[row * N + col] = __float2half(acc);
-    } else {
-      output[row * N + col] = __float2bfloat16(acc);
-    }
+    output[row * N + col] = from_float<T>(acc);
   }
 }
 
@@ -321,15 +328,6 @@ __device__ __forceinline__ void load_chunk<float>(const float *__restrict__ x,
   }
 }
 
-template <typename T> __device__ __forceinline__ T from_float(float v);
-template <> __device__ __forceinline__ __nv_bfloat16 from_float(float v) {
-  return __float2bfloat16(v);
-}
-template <> __device__ __forceinline__ __half from_float(float v) {
-  return __float2half(v);
-}
-template <> __device__ __forceinline__ float from_float(float v) { return v; }
-
 template <typename T, int ROWS>
 __global__ void
 fp8_w8a16_gemv(const T *__restrict__ x, const uint8_t *__restrict__ weight,
@@ -413,42 +411,25 @@ void launch_w8a16_gemv(const T *x, const uint8_t *weight, const float *scales,
 // C API
 // ============================================================================
 
-extern "C" void launch_fp8_matmul_f16(const __half *input,
-                                      const __nv_fp8_e4m3 *weight,
-                                      const float *weight_scale, __half *output,
-                                      int M, int N, int K, int scale_row_stride,
-                                      int block_size_y, int block_size_x,
-                                      cudaStream_t stream) {
-  constexpr int TILE = 32;
-  constexpr int TILE_K = 32;
+#define FP8_MATMUL(NAME, T)                                                    \
+  extern "C" void NAME(const T *input, const __nv_fp8_e4m3 *weight,            \
+                       const float *weight_scale, T *output, int M, int N,     \
+                       int K, int scale_row_stride, int block_size_y,          \
+                       int block_size_x, cudaStream_t stream) {                \
+    constexpr int TILE = 32;                                                   \
+    dim3 block(TILE, TILE);                                                    \
+    dim3 grid(CEILDIV(N, TILE), CEILDIV(M, TILE));                             \
+    fp8_gemm::fp8_matmul_tiled<T, TILE, TILE, TILE>                            \
+        <<<grid, block, 0, stream>>>(input, weight, weight_scale, output, M,   \
+                                     N, K, scale_row_stride, block_size_y,     \
+                                     block_size_x);                            \
+    CUDA_CHECK(cudaGetLastError());                                            \
+  }
 
-  dim3 block(TILE, TILE);
-  dim3 grid(CEILDIV(N, TILE), CEILDIV(M, TILE));
-
-  fp8_gemm::fp8_matmul_tiled<half, TILE, TILE, TILE_K>
-      <<<grid, block, 0, stream>>>(input, weight, weight_scale, output, M, N, K,
-                                   scale_row_stride, block_size_y,
-                                   block_size_x);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-extern "C" void
-launch_fp8_matmul_bf16(const __nv_bfloat16 *input, const __nv_fp8_e4m3 *weight,
-                       const float *weight_scale, __nv_bfloat16 *output, int M,
-                       int N, int K, int scale_row_stride, int block_size_y,
-                       int block_size_x, cudaStream_t stream) {
-  constexpr int TILE = 32;
-  constexpr int TILE_K = 32;
-
-  dim3 block(TILE, TILE);
-  dim3 grid(CEILDIV(N, TILE), CEILDIV(M, TILE));
-
-  fp8_gemm::fp8_matmul_tiled<__nv_bfloat16, TILE, TILE, TILE_K>
-      <<<grid, block, 0, stream>>>(input, weight, weight_scale, output, M, N, K,
-                                   scale_row_stride, block_size_y,
-                                   block_size_x);
-  CUDA_CHECK(cudaGetLastError());
-}
+FP8_MATMUL(launch_fp8_matmul_f16, __half)
+FP8_MATMUL(launch_fp8_matmul_bf16, __nv_bfloat16)
+FP8_MATMUL(launch_fp8_matmul_f32, float)
+#undef FP8_MATMUL
 
 extern "C" void launch_fp8_indexed_moe_gemm_f16(
     const __half *input, const __nv_fp8_e4m3 *weights,

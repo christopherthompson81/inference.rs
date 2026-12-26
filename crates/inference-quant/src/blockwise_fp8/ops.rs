@@ -761,7 +761,7 @@ const FP8_W8A16_CHUNK: usize = 16;
 const FP8_W8A16_ALIGN: usize = 16;
 
 #[cfg(feature = "cuda")]
-type W8a16Launch<T> = unsafe extern "C" fn(
+type Fp8MatmulLaunch<T> = unsafe extern "C" fn(
     *const T,
     *const F8E4M3,
     *const f32,
@@ -829,7 +829,7 @@ fn w8a16_gemv_as<
     weight: &Tensor,
     scales: &Tensor,
     block: [usize; 2],
-    launch: W8a16Launch<T>,
+    launch: Fp8MatmulLaunch<T>,
 ) -> Result<Tensor> {
     use inference_tensor::{CudaStorage, Storage};
 
@@ -877,10 +877,10 @@ fn w8a16_gemv_as<
 
 /// FP8 blockwise matmul.
 /// Computes output = input @ weight.T where weight is FP8 blockwise quantized.
-/// - input: [M, K] in fp16/bf16
+/// - input: [M, K] in fp16/bf16/f32
 /// - weight: [N, K] in FP8 with blockwise scales
 /// - scales: [N/block_y, K/block_x] in f32
-/// - output: [M, N] in fp16/bf16
+/// - output: [M, N] in the input's dtype
 #[cfg(feature = "cuda")]
 pub fn fp8_blockwise_matmul(
     input: &Tensor,
@@ -888,10 +888,9 @@ pub fn fp8_blockwise_matmul(
     scales: &Tensor,
     weight_block_size: &[usize],
 ) -> Result<Tensor> {
-    use half::{bf16, f16};
-    use inference_tensor::{CudaStorage, Device, Storage};
+    use inference_tensor::{Device, Storage};
 
-    use crate::{blockwise_fp8::ffi, utils::slice_ptr};
+    use crate::blockwise_fp8::ffi;
 
     if !ffi::HAVE_BLOCKWISE_GEMM_KERNELS {
         inference_tensor::bail!("Do not have blockwise FP8 GEMM kernels.");
@@ -900,17 +899,6 @@ pub fn fp8_blockwise_matmul(
     if !matches!(input.device(), Device::Cuda(_)) {
         inference_tensor::bail!("FP8 blockwise matmul only supported on CUDA");
     }
-    // the kernels take 16-bit activations; an F32 model's go through them as BF16
-    if input.dtype() == inference_tensor::DType::F32 {
-        return fp8_blockwise_matmul(
-            &input.to_dtype(inference_tensor::DType::BF16)?,
-            weight,
-            scales,
-            weight_block_size,
-        )?
-        .to_dtype(inference_tensor::DType::F32);
-    }
-
     let input = input.contiguous()?;
     let input = if input.layout().start_offset() * input.dtype().size_in_bytes() % 16 == 0 {
         input
@@ -942,108 +930,76 @@ pub fn fp8_blockwise_matmul(
         );
     }
 
-    let dev = match input.device() {
-        Device::Cuda(dev) => dev,
-        _ => unreachable!(),
-    };
-
     let block_size_y = weight_block_size[0] as i32;
     let block_size_x = weight_block_size[1] as i32;
     let scale_row_stride = scales.dim(1)? as i32;
 
-    let input_l = input.layout();
-    let weight_l = weight.layout();
-    let scales_l = scales.layout();
-
-    let input_storage = input.storage_and_layout().0;
-    let weight_storage = weight.storage_and_layout().0;
-    let scales_storage = scales.storage_and_layout().0;
-
-    let weight_s = match &*weight_storage {
-        Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<F8E4M3>()?,
-        _ => inference_tensor::bail!("Expected CUDA storage for weight"),
-    };
-    let scales_s = match &*scales_storage {
-        Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<f32>()?,
-        _ => inference_tensor::bail!("Expected CUDA storage for scales"),
-    };
-
-    let (weight_ptr, _weight_guard) = slice_ptr(weight_s, weight_l.start_offset());
-    let (scales_ptr, _scales_guard) = slice_ptr(scales_s, scales_l.start_offset());
-
-    match input.dtype() {
-        DType::F16 => {
-            let output = dev.alloc_zeros::<f16>((m * n) as usize)?;
-
-            let input_s = match &*input_storage {
-                Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<f16>()?,
-                _ => inference_tensor::bail!("Expected CUDA storage for input"),
-            };
-
-            {
-                let (output_ptr, _output_guard) = slice_ptr(&output, 0);
-                let (input_ptr, _input_guard) = slice_ptr(input_s, input_l.start_offset());
-
-                unsafe {
-                    ffi::launch_fp8_matmul_f16(
-                        input_ptr as *const _,
-                        weight_ptr as *const _,
-                        scales_ptr as *const _,
-                        output_ptr as *mut _,
-                        m,
-                        n,
-                        k,
-                        scale_row_stride,
-                        block_size_y,
-                        block_size_x,
-                        dev.cuda_stream().cu_stream(),
-                    )
-                };
-            }
-
-            let output_storage = CudaStorage::wrap_cuda_slice(output, dev.clone());
-            Ok(Tensor::from((
-                Storage::Cuda(output_storage),
-                inference_tensor::Shape::from_dims(&[m as usize, n as usize]),
-            )))
-        }
-        DType::BF16 => {
-            let output = dev.alloc_zeros::<bf16>((m * n) as usize)?;
-
-            let input_s = match &*input_storage {
-                Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<bf16>()?,
-                _ => inference_tensor::bail!("Expected CUDA storage for input"),
-            };
-
-            {
-                let (output_ptr, _output_guard) = slice_ptr(&output, 0);
-                let (input_ptr, _input_guard) = slice_ptr(input_s, input_l.start_offset());
-
-                unsafe {
-                    ffi::launch_fp8_matmul_bf16(
-                        input_ptr as *const _,
-                        weight_ptr as *const _,
-                        scales_ptr as *const _,
-                        output_ptr as *mut _,
-                        m,
-                        n,
-                        k,
-                        scale_row_stride,
-                        block_size_y,
-                        block_size_x,
-                        dev.cuda_stream().cu_stream(),
-                    )
-                };
-            }
-
-            let output_storage = CudaStorage::wrap_cuda_slice(output, dev.clone());
-            Ok(Tensor::from((
-                Storage::Cuda(output_storage),
-                inference_tensor::Shape::from_dims(&[m as usize, n as usize]),
-            )))
-        }
+    let sizes = [m, n, k, scale_row_stride, block_size_y, block_size_x];
+    let output = match input.dtype() {
+        DType::F16 => matmul_as(&input, &weight, &scales, sizes, ffi::launch_fp8_matmul_f16)?,
+        DType::BF16 => matmul_as(&input, &weight, &scales, sizes, ffi::launch_fp8_matmul_bf16)?,
+        DType::F32 => matmul_as(&input, &weight, &scales, sizes, ffi::launch_fp8_matmul_f32)?,
         other => inference_tensor::bail!("Unsupported input dtype for FP8 matmul: {:?}", other),
+    };
+    Ok(Tensor::from((
+        Storage::Cuda(output),
+        inference_tensor::Shape::from_dims(&[m as usize, n as usize]),
+    )))
+}
+
+#[cfg(feature = "cuda")]
+fn matmul_as<
+    T: inference_tensor::cuda_backend::CudaDType
+        + inference_tensor::cuda::cudarc::driver::DeviceRepr
+        + WithDType,
+>(
+    input: &Tensor,
+    weight: &Tensor,
+    scales: &Tensor,
+    [m, n, k, scale_row_stride, block_n, block_k]: [i32; 6],
+    launch: Fp8MatmulLaunch<T>,
+) -> Result<inference_tensor::CudaStorage> {
+    use inference_tensor::{CudaStorage, Storage};
+
+    use crate::utils::slice_ptr;
+
+    let dev = input.device().as_cuda_device()?;
+    let (input_storage, input_l) = input.storage_and_layout();
+    let (weight_storage, weight_l) = weight.storage_and_layout();
+    let (scales_storage, scales_l) = scales.storage_and_layout();
+    let (Storage::Cuda(input), Storage::Cuda(weight), Storage::Cuda(scales)) =
+        (&*input_storage, &*weight_storage, &*scales_storage)
+    else {
+        inference_tensor::bail!("the FP8 matmul's tensors must be on one CUDA device")
+    };
+    // SAFETY: the kernel writes every element
+    let output = unsafe { dev.alloc::<T>((m * n) as usize)? };
+    {
+        let (output_ptr, _output_guard) = slice_ptr(&output, 0);
+        let (input_ptr, _input_guard) =
+            slice_ptr(input.as_cuda_slice::<T>()?, input_l.start_offset());
+        let (weight_ptr, _weight_guard) =
+            slice_ptr(weight.as_cuda_slice::<F8E4M3>()?, weight_l.start_offset());
+        let (scales_ptr, _scales_guard) =
+            slice_ptr(scales.as_cuda_slice::<f32>()?, scales_l.start_offset());
+        // SAFETY: the pointers address the shapes `sizes` states, checked by the caller, alive by their guards
+        unsafe {
+            launch(
+                input_ptr as *const _,
+                weight_ptr as *const _,
+                scales_ptr as *const _,
+                output_ptr as *mut _,
+                m,
+                n,
+                k,
+                scale_row_stride,
+                block_n,
+                block_k,
+                dev.cuda_stream().cu_stream(),
+            )
+        };
     }
+    Ok(CudaStorage::wrap_cuda_slice(output, dev.clone()))
 }
 
 /// FP8 indexed MoE GEMM for gather_forward.
@@ -2498,6 +2454,7 @@ mod tests {
     inference_tensor::gpu_cases!(
         cuda_cases,
         [
+            a_matmul_keeps_the_activations_precision,
             test_fp8_blockwise_dequant_cuda,
             test_fp8_blockwise_dequant_cuda_bf16,
             test_fp8_blockwise_quant_dequant_roundtrip,
@@ -2541,6 +2498,40 @@ mod tests {
                     .position(|(a, b)| a.to_bits() != b.to_bits());
                 assert_eq!(first_miss, None, "{block:?} {dtype:?}");
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn a_matmul_keeps_the_activations_precision() -> Result<()> {
+        const ROWS: usize = 37;
+        const FEATURES: usize = 48;
+        const COLS: usize = 96;
+        const BLOCK: usize = 16;
+        const TOLERANCE: f32 = 1e-6;
+        let cpu = Device::Cpu;
+        let gpu = Device::new_cuda(0)?;
+        let weight = Tensor::randn(0f32, 1.0, (FEATURES, COLS), &gpu)?;
+        let (weight, scales) = ops::fp8_blockwise_quantize(&weight, vec![BLOCK; 2])?;
+        let input = Tensor::randn(0f32, 1.0, (ROWS, COLS), &cpu)?;
+        let whole = ops::fp8_blockwise_dequantize(&weight, &scales, vec![BLOCK; 2], DType::F32)?
+            .to_device(&cpu)?;
+        for (dtype, tolerance) in [
+            (DType::F32, TOLERANCE),
+            (DType::BF16, half::bf16::EPSILON.to_f32()),
+        ] {
+            let input = input.to_dtype(dtype)?;
+            let expected = input.to_dtype(DType::F32)?.matmul(&whole.t()?)?;
+            let got =
+                ops::fp8_blockwise_matmul(&input.to_device(&gpu)?, &weight, &scales, &[BLOCK; 2])?;
+            assert_eq!(got.dtype(), dtype);
+            let got = got.to_dtype(DType::F32)?.to_device(&cpu)?;
+            let largest = expected.abs()?.max_all()?.to_scalar::<f32>()?;
+            let apart = (got - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(
+                apart < tolerance * largest,
+                "{dtype:?}: {apart} of {largest}"
+            );
         }
         Ok(())
     }

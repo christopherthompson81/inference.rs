@@ -12,16 +12,11 @@ use crate::tiny_models::{
     Fault, Load, Medium, Steps, TinyModel, answer, assert_no_new_faults, differing, media_answer,
     prompt, streamed,
 };
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
-use crate::tiny_models::{Tolerances, tolerance};
 #[cfg(feature = "vulkan")]
-use crate::tiny_models::{VULKAN, vulkan_at_once};
+use crate::tiny_models::{Tolerances, VULKAN, tolerance, vulkan_at_once};
 
 const AT_ONCE: usize = 8;
 const TOLERANCE: f32 = 1e-3;
-// the FP8 kernels read and write BF16: alone, a CUDA prefill and decode of the same tokens already differ by 2e-2
-#[cfg(feature = "cuda")]
-const CUDA_TOLERANCES: Tolerances = &[(5e-2, &["glm_moe_dsa_fp8"]), (5e-3, &["mimo_v2_fp8"])];
 // padded prompts attend over their f32 keys and values, a lone one over the f16 cache. These models move as far on the
 // CPU between an f16 and an f32 cache
 #[cfg(feature = "vulkan")]
@@ -191,9 +186,8 @@ async fn a_request_is_answered_beside_others_as_alone() -> anyhow::Result<()> {
 
 #[cfg(feature = "cuda")]
 async fn cuda_faults(model: TinyModel) -> Vec<Fault> {
-    let tolerance = tolerance(CUDA_TOLERANCES, &model.name, TOLERANCE);
     let dir = (model.build)().expect("a checkpoint");
-    swept(&model, &dir, Load::paged(Some(CUDA)), tolerance)
+    swept(&model, &dir, Load::paged(Some(CUDA)), TOLERANCE)
         .await
         .0
 }

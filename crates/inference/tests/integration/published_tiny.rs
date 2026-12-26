@@ -32,8 +32,8 @@ const UQFF_FILE: &str = "model.uqff";
 const CPU_TOL: f32 = 2e-4;
 // the prompt's attention kernel takes 16-bit operands
 const CUDA_TOL: f32 = 2e-2;
-// the FP8 kernels read and write bf16, which moves the references by up to 0.12 when their linears do the same
-const FP8_CUDA_TOL: f32 = 1.5e-1;
+// the references move by up to 0.12 when their linears round to BF16
+const BF16_CUDA_TOL: f32 = 1.5e-1;
 // a wrong variant must miss the reference by this much for the fixture to count as able to see it
 const VISIBLE: f32 = 5.0 * CUDA_TOL;
 
@@ -471,7 +471,6 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
             }
             let label = format!("{name} on {} paged={paged}", device.unwrap_or("cpu"));
             let tol = match device {
-                Some(_) if name.ends_with("fp8") => FP8_CUDA_TOL,
                 Some(_) => CUDA_TOL,
                 None => CPU_TOL,
             };
@@ -1048,7 +1047,7 @@ async fn fp8_scaled_by_row_or_tensor() -> anyhow::Result<()> {
             let dtypes: &[(ModelDType, f32)] = match device {
                 Some(_) => &[
                     (ModelDType::F32, CUDA_TOL),
-                    (ModelDType::BF16, FP8_CUDA_TOL),
+                    (ModelDType::BF16, BF16_CUDA_TOL),
                 ],
                 None => &[(ModelDType::F32, CPU_TOL)],
             };

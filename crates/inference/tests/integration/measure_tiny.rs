@@ -36,11 +36,6 @@ const KLD_TOLERANCE: f32 = 1e-4;
 #[cfg(feature = "cuda")]
 const CUDA_TOLERANCES: Tolerances =
     &[(2e-3, &["gemma4", "small_vlm/glm5v", "small_vlm/muse_spark"])];
-// the engine's fused kernels for these read and write BF16 and are the further from the CPU (0.15 for GLM's), so the
-// CPU's scores are the reference
-const FP8: &str = "_fp8";
-#[cfg(feature = "cuda")]
-const FP8_ON_CUDA_TOLERANCE: f32 = 1e-3;
 // a Hessian's largest difference as a share of its largest entry
 const HESSIAN_TOLERANCE: f32 = 1e-3;
 const CALIBRATION_CHUNK: usize = 32;
@@ -206,10 +201,7 @@ fn hessians_apart(resident: &Path, streamed: &Path) -> anyhow::Result<()> {
 fn kld_tolerance(name: &str, device: Option<&str>) -> f32 {
     #[cfg(feature = "cuda")]
     if device == Some(CUDA) {
-        return match name.ends_with(FP8) {
-            true => FP8_ON_CUDA_TOLERANCE,
-            false => tolerance(CUDA_TOLERANCES, name, KLD_TOLERANCE),
-        };
+        return tolerance(CUDA_TOLERANCES, name, KLD_TOLERANCE);
     }
     let _ = (name, device);
     KLD_TOLERANCE
@@ -223,8 +215,7 @@ async fn compare(
     let checkpoint = (model.build)().map_err(failed("build"))?;
     let out = tempfile::tempdir().map_err(|e| failed("build")(e.into()))?;
     let resident = async {
-        let reference = device.filter(|on| !(on.starts_with("cuda") && model.name.ends_with(FP8)));
-        let resident = on(builder(checkpoint.path()), reference).build().await?;
+        let resident = on(builder(checkpoint.path()), device).build().await?;
         let bases = write_bases(&resident, out.path()).await?;
         let run = score_bases(&resident, String::new(), &bases, ScoringPath::Prompt).await?;
         anyhow::Ok((bases, run))
