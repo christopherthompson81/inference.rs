@@ -196,6 +196,10 @@ Flint (`FlintForCausalLM`, e.g. `RecursiveSI/flint`) loads from safetensors or l
 
 JetBrains' Mellum 2 (`MellumForCausalLM`, e.g. `JetBrains/Mellum2-12B-A2.5B-Instruct`) loads from safetensors or llama.cpp's `mellum` GGUFs. `--mtp` drafts with the MTP layer of the checkpoints that have one (Mellum 2.1).
 
+## GPT-2
+
+GPT-2 (`GPT2LMHeadModel`, e.g. `openai-community/gpt2`) and ruGPT-3 XL (`RuGPT3XLForCausalLM`) load from safetensors or llama.cpp's `gpt2` GGUFs. They are base models with no chat template: use `/v1/completions`. Their positions are a table, so a sequence stops at its context length (1024 tokens for the original). ruGPT-3 XL's sparse attention layers attend in full, as in llama.cpp, so past 128 tokens its scores differ from the published code's.
+
 ## T5
 
 T5 v1.0 and v1.1, FLAN-T5, mT5 and UMT5 (`T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, e.g. `google/flan-t5-small`) load through auto-detection, from safetensors or a PyTorch `.bin`, with `tokenizer.json` or the `spiece.model` some of them have alone. These are encoder-decoders: the prompt goes to the encoder and the reply is the decoder's. They have no chat template, so use `/v1/completions`. The usage counts one prompt token more than the text has, the decoder's start token.

@@ -465,6 +465,13 @@ macro_rules! normal_loader_table {
                 loader: GroveMoeLoader,
                 feature: "models-qwen",
             },
+            Gpt2 {
+                cli: "gpt2",
+                hf: "GPT2LMHeadModel" | "RuGPT3XLForCausalLM",
+                model_type: "gpt2" | "rugpt3xl",
+                loader: Gpt2Loader,
+                feature: "models-other",
+            },
             Flint {
                 cli: "flint",
                 hf: "FlintForCausalLM",

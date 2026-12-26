@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 109;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 110;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 104;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 105;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -100,6 +100,7 @@ pub enum CanonicalGgufArchitecture {
     Spark2_5,
     SmallThinker,
     GroveMoe,
+    Gpt2,
     Flint,
     Mellum,
     K2Horizon,
@@ -212,6 +213,7 @@ impl CanonicalGgufArchitecture {
             Self::Spark2_5 => "spark2_5",
             Self::SmallThinker => "smallthinker",
             Self::GroveMoe => "grovemoe",
+            Self::Gpt2 => "gpt2",
             Self::Flint => "flint",
             Self::Mellum => "mellum",
             Self::K2Horizon => "k2-horizon",
@@ -332,6 +334,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "spark2_5" => Ok(Self::Spark2_5),
             "smallthinker" => Ok(Self::SmallThinker),
             "grovemoe" => Ok(Self::GroveMoe),
+            "gpt2" => Ok(Self::Gpt2),
             "flint" => Ok(Self::Flint),
             "mellum" => Ok(Self::Mellum),
             "k2-horizon" => Ok(Self::K2Horizon),
@@ -803,6 +806,7 @@ const AFMOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Afmoe];
 const SPARK2_5_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Spark2_5];
 const SMALLTHINKER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SmallThinker];
 const GROVEMOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GroveMoe];
+const GPT2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Gpt2];
 const FLINT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Flint];
 const MELLUM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Mellum];
 const K2_HORIZON_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::K2Horizon];
@@ -1393,6 +1397,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: MOE_METADATA,
         required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Gpt2,
+        compatible_loaders: GPT2_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -2240,6 +2252,11 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     NativeModelAdapter {
         loader: NormalLoaderType::GroveMoe,
         architectures: &[CanonicalGgufArchitecture::GroveMoe],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Gpt2,
+        architectures: &[CanonicalGgufArchitecture::Gpt2],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {

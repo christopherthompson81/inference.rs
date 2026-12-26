@@ -791,8 +791,8 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             normalize_nfc: true,
         },
         // granite-docling, olmo, exaone4 and jais share llama.cpp's GPT-2 case
-        "gpt-2" | "phi-2" | "modern-bert" | "mellum" | "granite-docling" | "olmo" | "exaone4"
-        | "jais" => BpePreTokenizerSpec {
+        "gpt-2" | "mpt" | "phi-2" | "modern-bert" | "mellum" | "granite-docling" | "olmo"
+        | "exaone4" | "jais" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Gpt2,
             regexes: &[GPT2_REGEX],
             ignore_merges: false,

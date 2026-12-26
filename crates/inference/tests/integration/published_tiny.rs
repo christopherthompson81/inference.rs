@@ -537,6 +537,8 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "dots3",
         "afmoe",
         "kolibri",
+        "gpt2",
+        "rugpt3xl",
         "flint",
         "mellum",
         "laguna",
@@ -1013,6 +1015,36 @@ async fn kolibri() -> anyhow::Result<()> {
             json!({"norm_topk_prob": true}),
             json!({"sliding_window": 9}),
             json!({"layer_types": vec!["sliding_attention"; 5]}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn gpt2() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "gpt2",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"scale_attn_weights": false}),
+            json!({"activation_function": "relu"}),
+            json!({"layer_norm_epsilon": 0.1}),
+        ],
+    })
+    .await
+}
+
+/// GPT-2 under Llama's names, with a head of its own.
+#[tokio::test]
+async fn rugpt3xl() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "rugpt3xl",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"tie_word_embeddings": true}),
+            json!({"hidden_act": "relu"}),
         ],
     })
     .await

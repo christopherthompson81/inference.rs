@@ -100,12 +100,14 @@ const FIXTURES: &str = concat!(
 /// projection quantized but the routers and the embeddings.
 #[test]
 fn decoder_specs_account_for_their_checkpoints() {
-    let loaders: [(&str, &dyn NormalModelLoader); 9] = [
+    let loaders: [(&str, &dyn NormalModelLoader); 11] = [
         ("hy3", &Hy3Loader),
         ("step3p5", &Step3p5Loader),
         ("kolibri", &AfmoeLoader),
         ("flint", &FlintLoader),
         ("mellum", &MellumLoader),
+        ("gpt2", &Gpt2Loader),
+        ("rugpt3xl", &Gpt2Loader),
         ("laguna", &AfmoeLoader),
         ("k2_horizon_mova", &K2HorizonLoader),
         ("smallthinker", &SmallThinkerLoader),
@@ -128,16 +130,28 @@ fn decoder_specs_account_for_their_checkpoints() {
         let elems = |(_, tensor): (_, safetensors::tensor::TensorView<'_>)| {
             tensor.shape().iter().product::<usize>()
         };
-        let stored = tensors.iter().map(elems).sum::<usize>() * DType::F32.size_in_bytes();
+        // OpenAI's GPT-2 stores its causal masks
+        let weights = tensors
+            .iter()
+            .filter(|(name, _)| !name.ends_with(".attn.bias"));
+        let stored = weights.map(elems).sum::<usize>() * DType::F32.size_in_bytes();
         if sized != stored {
             wrong.push(format!("{name}: {sized} bytes for {stored}"));
         }
 
         let quantized = loader.isq_layer_regexes(&config).unwrap();
-        for (tensor, view) in tensors.iter() {
+        // a projection's bias goes with its weight
+        for (tensor, view) in tensors.iter().filter(|(name, _)| !name.ends_with(".bias")) {
             let kept = [
-                "embed",
+                "embed_in",
+                "embedding",
+                "embed_positions",
+                "embed_tokens",
                 "norm",
+                ".attn.bias",
+                "wte",
+                "wpe",
+                "ln_",
                 "gate.weight",
                 "router.weight",
                 "primary_router",

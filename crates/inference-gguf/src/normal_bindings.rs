@@ -151,6 +151,7 @@ pub fn build_normal_bindings(
         NormalLoaderType::Qwen => Some(QWEN1_RENAMES),
         NormalLoaderType::Exaone => Some(EXAONE_RENAMES),
         NormalLoaderType::Jais => Some(JAIS_RENAMES),
+        NormalLoaderType::Gpt2 => Some(GPT2_RENAMES),
         _ => None,
     };
     if let Some(renames) = checkpoint_names {
@@ -165,10 +166,14 @@ pub fn build_normal_bindings(
             .map(|(name, binding)| (llada_name(name), binding.clone()))
             .collect());
     }
-    if matches!(loader, NormalLoaderType::Apertus) {
+    let renames = match loader {
+        NormalLoaderType::Apertus => Some(APERTUS_RENAMES),
+        _ => None,
+    };
+    if let Some(renames) = renames {
         return Ok(bindings
             .iter()
-            .map(|(name, binding)| (renamed(name, APERTUS_RENAMES), binding.clone()))
+            .map(|(name, binding)| (renamed(name, renames), binding.clone()))
             .collect());
     }
     let plamo = match loader {
@@ -1345,7 +1350,7 @@ fn bind_mtp_layers(
     Ok(())
 }
 
-// Qwen 1, EXAONE 3 and Jais 1 keep their checkpoints' names (`transformer.h.N.attn.c_attn`), where the bindings above write
+// Qwen 1, EXAONE 3, Jais 1 and GPT-2 keep their checkpoints' names (`transformer.h.N.attn.c_attn`), where the bindings above write
 // Llama's
 const QWEN1_RENAMES: &[(&str, &str)] = &[
     (".input_layernorm.", ".ln_1."),
@@ -1390,6 +1395,15 @@ fn llada_name(name: &str) -> String {
         .unwrap_or_else(|| name.to_string());
     renamed(&name, LLADA_RENAMES)
 }
+
+const GPT2_RENAMES: &[(&str, &str)] = &[
+    (".input_layernorm.", ".ln_1."),
+    (".post_attention_layernorm.", ".ln_2."),
+    (".self_attn.qkv_proj.", ".attn.c_attn."),
+    (".self_attn.o_proj.", ".attn.c_proj."),
+    (".mlp.up_proj.", ".mlp.c_fc."),
+    (".mlp.down_proj.", ".mlp.c_proj."),
+];
 
 // as the checkpoint's SwiGLU applies SiLU to `c_fc2`
 const JAIS_RENAMES: &[(&str, &str)] = &[
@@ -1528,6 +1542,14 @@ fn bind_root_tensors(
                 "output_norm.bias",
             );
         }
+        NormalLoaderType::Gpt2 => {
+            let table = "position_embd.weight";
+            bind(archive, bindings, "model.wpe.weight", table);
+            for kind in ["weight", "bias"] {
+                let gguf = format!("output_norm.{kind}");
+                bind(archive, bindings, &format!("model.norm.{kind}"), &gguf);
+            }
+        }
         NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => bind(
             archive,
             bindings,
@@ -1627,6 +1649,7 @@ fn bind_block_tensor(
                     | NormalLoaderType::Qwen
                     | NormalLoaderType::Minimax01
                     | NormalLoaderType::Jais
+                    | NormalLoaderType::Gpt2
                     | NormalLoaderType::Plamo3
                     | NormalLoaderType::MimoV2
             ) =>

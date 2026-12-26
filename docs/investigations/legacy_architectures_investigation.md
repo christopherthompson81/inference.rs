@@ -147,7 +147,7 @@ PPL 2.5741 for llama.cpp's 2.5970. Pythia: same greedy tokens, but KL 1.7e-03, p
 
 **Implication:** something separates Pythia from its tiny twin.
 
-## Run 8 - 2026-12-26 02:28
+## Run 8 - 2026-12-26 02:24
 
 **Question:** what separates Pythia's scores from both references?
 
@@ -169,5 +169,5 @@ to f16 gives the same drift (KL 1.4e-03; for GPT-2 1e-07), and our CPU cache kee
 transformers on 4 chunks: PPL 29.6 in f32, 84.1 in bf16, NaN in f16.
 
 **Implication:** the port is right: f32 and f16 agree with llama.cpp's CPU, and llama.cpp's CUDA run is the one that is off. Pythia's
-keys do not survive bf16 in any engine tried, and `auto` picks bf16 on CUDA. The guide says to pass `--dtype f16`; an `auto`
-that a family can turn away from bf16 would be a change of its own.
+keys do not survive bf16 in any engine tried, and `auto` picks bf16 on CUDA. The guide says to pass `--dtype f32` (f16 worked
+here, but transformers' NaN speaks against it for the larger ones); an `auto` that a family can turn away from bf16 would be a change of its own.

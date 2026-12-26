@@ -2362,6 +2362,88 @@ def sarvam_mla_weights(c):
     return {name: tensor.float() for name, tensor in tensors.items()}
 
 
+# OpenAI's checkpoint has no `transformer.` before its names
+GPT2 = {
+    "activation_function": "gelu_new", "architectures": ["GPT2LMHeadModel"], "attn_pdrop": 0.1, "bos_token_id": 0,
+    "embd_pdrop": 0.1, "eos_token_id": 1, "initializer_range": 0.02, "layer_norm_epsilon": 1e-05, "model_type": "gpt2",
+    "n_ctx": 128, "n_embd": HIDDEN, "n_head": 4, "n_layer": 2, "n_positions": 128, "resid_pdrop": 0.1,
+    "vocab_size": VOCAB,
+}
+RUGPT3XL = IDS | {
+    "architectures": ["RuGPT3XLForCausalLM"], "attention_dropout": 0.1, "embedding_dropout": 0.1, "hidden_act": "gelu_new",
+    "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 128, "layer_norm_eps": 1e-05,
+    "max_position_embeddings": 128, "model_type": "rugpt3xl", "num_attention_heads": 4, "num_hidden_layers": 2,
+    "output_dropout": 0.1, "sparse_mode": "none", "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+}
+def biased(shapes, norms, hidden):
+    """Weights of these shapes with a bias for each output, and LayerNorms."""
+    tensors = {f"{name}.weight": rand(*shape) for name, (shape, _) in shapes.items()}
+    tensors |= {f"{name}.bias": rand(outputs) for name, (_, outputs) in shapes.items()}
+    for name in norms:
+        tensors |= {f"{name}.weight": norm(hidden), f"{name}.bias": rand(hidden)}
+    return tensors
+
+
+def gpt2_weights(c):
+    hidden, ff = c["n_embd"], 4 * c["n_embd"]
+    tensors = {"wte.weight": rand(VOCAB, hidden), "wpe.weight": rand(c["n_positions"], hidden)}
+    tensors |= biased({}, ["ln_f"], hidden)
+    for layer in range(c["n_layer"]):
+        p = f"h.{layer}"
+        # Conv1D: [in, out]
+        tensors |= biased({f"{p}.attn.c_attn": ((hidden, 3 * hidden), 3 * hidden),
+                           f"{p}.attn.c_proj": ((hidden, hidden), hidden), f"{p}.mlp.c_fc": ((hidden, ff), ff),
+                           f"{p}.mlp.c_proj": ((ff, hidden), hidden)}, [f"{p}.ln_1", f"{p}.ln_2"], hidden)
+        # the mask OpenAI's checkpoint keeps
+        tensors[f"{p}.attn.bias"] = torch.ones(c["n_ctx"], c["n_ctx"], dtype=torch.uint8).tril()[None, None]
+    return tensors
+
+
+def rugpt3xl_weights(c):
+    hidden, ff = c["hidden_size"], c["intermediate_size"]
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden), "lm_head.weight": rand(VOCAB, hidden),
+               "model.embed_positions.weight": rand(c["max_position_embeddings"], hidden)}
+    tensors |= biased({}, ["model.norm"], hidden)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        square = {f"{p}.self_attn.{name}_proj": ((hidden, hidden), hidden) for name in "qkvo"}
+        tensors |= biased(square | {f"{p}.mlp.up_proj": ((ff, hidden), ff), f"{p}.mlp.down_proj": ((hidden, ff), hidden)},
+                          [f"{p}.input_layernorm", f"{p}.post_attention_layernorm"], hidden)
+    return tensors
+
+
+def rugpt3xl_model(checkpoint):
+    """transformers' GPT-2 with the weights renamed, which the published model is where no layer is sparse."""
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    c = json.loads((checkpoint / "config.json").read_text())
+    stored = load_file(checkpoint / "model.safetensors")
+    config = GPT2Config(vocab_size=c["vocab_size"], n_positions=c["max_position_embeddings"], n_embd=c["hidden_size"],
+                        n_layer=c["num_hidden_layers"], n_head=c["num_attention_heads"], n_inner=c["intermediate_size"],
+                        activation_function=c["hidden_act"], layer_norm_epsilon=c["layer_norm_eps"],
+                        tie_word_embeddings=False, attn_implementation="eager")
+    modules = {"model.embed_tokens": "transformer.wte", "model.embed_positions": "transformer.wpe",
+               "model.norm": "transformer.ln_f", "lm_head": "lm_head"}
+    for layer in range(c["num_hidden_layers"]):
+        theirs, ours = f"model.layers.{layer}", f"transformer.h.{layer}"
+        modules |= {f"{theirs}.input_layernorm": f"{ours}.ln_1", f"{theirs}.post_attention_layernorm": f"{ours}.ln_2",
+                    f"{theirs}.self_attn.o_proj": f"{ours}.attn.c_proj", f"{theirs}.mlp.up_proj": f"{ours}.mlp.c_fc",
+                    f"{theirs}.mlp.down_proj": f"{ours}.mlp.c_proj"}
+    state = {}
+    for theirs, ours in modules.items():
+        for kind in ["weight", "bias"]:
+            if (tensor := stored.get(f"{theirs}.{kind}")) is not None:
+                state[f"{ours}.{kind}"] = tensor.t() if ".c_" in ours and kind == "weight" else tensor
+    for layer in range(c["num_hidden_layers"]):
+        for kind in ["weight", "bias"]:
+            qkv = torch.cat([stored[f"model.layers.{layer}.self_attn.{name}_proj.{kind}"] for name in "qkv"])
+            state[f"transformer.h.{layer}.attn.c_attn.{kind}"] = qkv.t() if kind == "weight" else qkv
+    model = GPT2LMHeadModel(config).float()
+    missing, unexpected = model.load_state_dict({name: tensor.float() for name, tensor in state.items()}, strict=False)
+    assert not unexpected and not [name for name in missing if not name.endswith(("attn.bias", "masked_bias"))], missing
+    return model.eval()
+
+
 CASES = {
     "hy4": (HY4, hy4_weights, hy4_model, "hunyuan"),
     "maple": (MAPLE, maple_weights, maple_model, "qwen2"),
@@ -2388,6 +2470,8 @@ CASES = {
     "dots3": (DOTS3, lambda c: dots3_weights(c) | dots3_mtp_weights(c), dots3_model, "qwen2"),
     "afmoe": (AFMOE, afmoe_weights, transformers_model, "afmoe"),
     "kolibri": (KOLIBRI, kolibri_weights, kolibri_model, "llama-bpe"),
+    "gpt2": (GPT2, gpt2_weights, transformers_model, "gpt-2"),
+    "rugpt3xl": (RUGPT3XL, rugpt3xl_weights, rugpt3xl_model, "gpt-2"),
     "flint": (FLINT, flint_weights, flint_model, "flint"),
     "mellum": (MELLUM, mellum_weights, mellum_model, "mellum2"),
     "laguna": (LAGUNA, laguna_weights, transformers_model, "laguna"),
@@ -2428,7 +2512,8 @@ CASES = {
 # and gives SmallThinker a window of 4096 whatever the file says
 # and rotates the first `rope_head_dim` of K2 Horizon's heads by a rotation of that width, where its own code turns the
 # fastest pairs of a rotation of the whole head
-LLAMA_CPP_DIFFERS = {"plamo3", "dots3", "smallthinker", "k2_horizon_moe"}
+LLAMA_CPP_DIFFERS = {"gpt2", "rugpt3xl", "plamo3", "dots3", "smallthinker", "k2_horizon_moe"}
+# and reads GELU from a half-precision table
 # its converter leaves Hy4's heads out, and it loads dots3-note's but does not run them
 LLAMA_CPP_DROPS_MTP = {"hy4", "dots3"}
 RAW_CONFIG = {"dots3", "step3p5", "mimo_v2_flash"}

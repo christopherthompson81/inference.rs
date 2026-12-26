@@ -611,6 +611,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("inclusionAI/GroveMoE-Inst")],
             },
+            Self::Gpt2 => ArchMetadata {
+                families: &["GPT-2"],
+                modalities: m,
+                examples: &[ex!("openai-community/gpt2")],
+            },
             Self::Flint => ArchMetadata {
                 families: &["Flint"],
                 modalities: m,

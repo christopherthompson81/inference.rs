@@ -363,6 +363,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_grovemoe,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Gpt2,
+        build: build_gpt2,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Flint,
         build: build_flint,
     },
@@ -1841,6 +1845,23 @@ fn build_jais(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     if let Some(bias) = metadata.optional_f64("attention.max_alibi_bias")? {
         config.insert("max_alibi_bias".into(), json!(bias));
     }
+    Ok(JsonValue::Object(config))
+}
+
+// one with no RoPE of its own to read
+fn layer_norm_fields(
+    metadata: &MetadataView<'_>,
+) -> SynthesisResult<(usize, JsonMap<String, JsonValue>)> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let mut config = fields.rms_json();
+    config.remove("rms_norm_eps");
+    config.insert("layer_norm_eps".into(), json!(fields.norm_epsilon));
+    Ok((fields.head_dim, config))
+}
+
+fn build_gpt2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (_, mut config) = layer_norm_fields(metadata)?;
+    config.insert("hidden_act".into(), json!("gelu_new"));
     Ok(JsonValue::Object(config))
 }
 
@@ -6236,8 +6257,8 @@ mod tests {
         };
         pub use inference_models_other::{
             afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4, flint,
-            gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maple, mellum,
-            mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo3, seed_oss,
+            gpt_oss, gpt2, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maple,
+            mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo3, seed_oss,
             smallthinker, spark2_5, starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
@@ -7276,6 +7297,9 @@ mod tests {
             ),
             NormalLoaderType::GroveMoe => {
                 assert_deserializes(loader, config, models::grove_moe::GroveMoeConfig::from_json)
+            }
+            NormalLoaderType::Gpt2 => {
+                assert_deserializes(loader, config, models::gpt2::Gpt2Config::from_json)
             }
             NormalLoaderType::Flint => {
                 assert_deserializes(loader, config, models::flint::FlintConfig::from_json)
