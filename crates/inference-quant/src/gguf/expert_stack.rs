@@ -23,9 +23,7 @@ const PINNED_COPY_RESERVE_BYTES: u64 = 16 << 30;
 
 // Whether `bytes` more of page-locked host memory leaves the reserve available
 fn host_can_pin(bytes: usize) -> bool {
-    let mut system = sysinfo::System::new();
-    system.refresh_memory();
-    system.available_memory() >= bytes as u64 + PINNED_COPY_RESERVE_BYTES
+    crate::host_memory().available >= bytes as u64 + PINNED_COPY_RESERVE_BYTES
 }
 
 pub struct HostExpertStack {

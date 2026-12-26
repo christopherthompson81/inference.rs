@@ -1,5 +1,5 @@
+use inference_quant::host_memory;
 use inference_tensor::{Device, Result};
-use sysinfo::System;
 #[cfg(feature = "metal")]
 use tracing::warn;
 
@@ -104,20 +104,18 @@ impl MemoryUsage {
     pub fn query(&self, device: &Device) -> Result<DeviceMemory> {
         match device {
             Device::Cpu => {
-                let mut sys = System::new();
-                sys.refresh_memory();
+                let host = host_memory();
                 Ok(DeviceMemory::Discrete {
-                    total: usize::try_from(sys.total_memory())?,
-                    free: usize::try_from(sys.available_memory())?,
+                    total: usize::try_from(host.total)?,
+                    free: usize::try_from(host.available)?,
                 })
             }
             #[cfg(feature = "cuda")]
             Device::Cuda(dev) => {
                 if super::normal::is_integrated_gpu(device) {
-                    let mut sys = System::new();
-                    sys.refresh_memory();
-                    let total_bytes = usize::try_from(sys.total_memory())?;
-                    let avail_bytes = usize::try_from(sys.available_memory())?;
+                    let host = host_memory();
+                    let total_bytes = usize::try_from(host.total)?;
+                    let avail_bytes = usize::try_from(host.available)?;
                     let fraction = igpu_memory_fraction();
                     let budget = (total_bytes as f64 * fraction) as usize;
                     let free = (avail_bytes as f64 * fraction) as usize;
@@ -172,11 +170,10 @@ impl MemoryUsage {
             }
             // a unified-memory iGPU: its budget is the share of system RAM an integrated CUDA device gets
             Device::Vulkan(_) => {
-                let mut sys = System::new();
-                sys.refresh_memory();
+                let host = host_memory();
                 let fraction = igpu_memory_fraction();
-                let budget = (usize::try_from(sys.total_memory())? as f64 * fraction) as usize;
-                let free = (usize::try_from(sys.available_memory())? as f64 * fraction) as usize;
+                let budget = (usize::try_from(host.total)? as f64 * fraction) as usize;
+                let free = (usize::try_from(host.available)? as f64 * fraction) as usize;
                 Ok(DeviceMemory::Unified {
                     budget,
                     allocated: budget.saturating_sub(free),
@@ -435,8 +432,7 @@ fn igpu_memory_fraction() -> f64 {
 
 #[cfg(feature = "metal")]
 fn metal_sysctl_floor_bytes() -> Result<usize> {
-    let sys = System::new_all();
-    let system_ram_mb = usize::try_from(sys.total_memory())? / SIZE_IN_MB;
+    let system_ram_mb = usize::try_from(host_memory().total)? / SIZE_IN_MB;
 
     let sysctl_mb = std::process::Command::new("sysctl")
         .arg("-n")

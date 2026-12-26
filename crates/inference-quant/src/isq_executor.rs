@@ -11,9 +11,8 @@ use std::{
 };
 
 use inference_tensor::{DType, Device, DeviceLocation, Result, quantized::GgmlDType};
-use sysinfo::System;
 
-use crate::{IsqCaptureMode, IsqType};
+use crate::{IsqCaptureMode, IsqType, host_memory};
 
 const SIZE_IN_GIB: usize = 1024 * 1024 * 1024;
 const LARGE_JOB_THRESHOLD_BYTES: usize = SIZE_IN_GIB;
@@ -445,9 +444,7 @@ fn finish_job(
 }
 
 fn default_host_budget() -> usize {
-    let mut sys = System::new();
-    sys.refresh_memory();
-    let available = usize::try_from(sys.available_memory()).unwrap_or(usize::MAX);
+    let available = usize::try_from(host_memory().available).unwrap_or(usize::MAX);
     available
         .saturating_mul(HOST_BUDGET_NUMERATOR)
         .saturating_div(HOST_BUDGET_DENOMINATOR)

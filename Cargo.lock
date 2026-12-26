@@ -3307,7 +3307,6 @@ dependencies = [
  "sha2",
  "siphasher",
  "strum 0.28.0",
- "sysinfo",
  "tempfile",
  "thiserror 2.0.18",
  "tokenizers",
