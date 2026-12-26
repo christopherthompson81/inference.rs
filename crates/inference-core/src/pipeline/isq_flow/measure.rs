@@ -1238,8 +1238,10 @@ fn score_states(
                     &logits.narrow(0, first, rows)?,
                     D::Minus1,
                 )?;
+                // summed on the host, as Metal has no F64
                 let nll = -logp
                     .gather(&next, 1)?
+                    .to_device(&Device::Cpu)?
                     .to_dtype(DType::F64)?
                     .sum_all()?
                     .to_scalar::<f64>()?;
