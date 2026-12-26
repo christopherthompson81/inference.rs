@@ -66,6 +66,8 @@ const VULKAN_CPU_TOLERANCES: Tolerances = &[
     ),
     // sparse attention cuts scores to 0, and which of the equal ones it keeps is the sort's choice
     (3e-1, &["glm5_next", "glm5_next_vl"]),
+    // Vulkan rounds the activations of MXFP4 experts to int8; with these experts in BF16 it is within 5e-4
+    (5e-2, &["nemochonk", "nemochonk_vl"]),
 ];
 const REQUESTS: [&str; 5] = ["stream", "short", "long", "late", "media"];
 // each prompt's first position in the token sequence, its length and the steps asked for
@@ -85,7 +87,11 @@ const VULKAN_GAPS: &[(&str, &str)] = &[
         "small_vlm/ling3_vl against the CPU media",
         "the bf16 tower moves an unlikely token",
     ),
+    ("nemochonk against the CPU long", INT8_FLIP),
+    ("nemochonk_vl against the CPU long", INT8_FLIP),
 ];
+#[cfg(feature = "vulkan")]
+const INT8_FLIP: &str = "MXFP4's int8 activations tip a close choice of expert or key at one token";
 // as F16_CACHE_FLIP, but by which requests share the step, so by chance
 #[cfg(feature = "vulkan")]
 const VULKAN_EITHER_WAY: &str = "smallthinker paged late";

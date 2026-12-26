@@ -72,6 +72,7 @@ const F16_TOLERANCE: f32 = 5e-3;
 const LLAVA: &str = "only llama.cpp's legacy LLaVA scripts write the class, and our reader does not read their layout";
 const TINY_CONFIG: &str = "the tiny config or checkpoint leaves out what the published one states";
 const TINY_NAMES: &str = "the tiny tensors are named otherwise than the published ones";
+const NATIVE: &str = "the converter reads Hugging Face configs, not Mistral's params.json";
 
 const GAPS: &[(&str, &str)] = &[
     (
@@ -88,6 +89,8 @@ const GAPS: &[(&str, &str)] = &[
     ("llava_next write", LLAVA),
     ("mistral4 write", TINY_NAMES),
     ("muse_glimmer write", TINY_CONFIG),
+    ("nemochonk write", NATIVE),
+    ("nemochonk_vl write", NATIVE),
     (
         "sarvam_mla write",
         "llama.cpp has no layout for Sarvam's MLA model, and nobody publishes one",

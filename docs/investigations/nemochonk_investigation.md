@@ -171,3 +171,23 @@ MTP head's own GGUF (Q8_0) and `--mtp`; again with the Q8_0 image tower and `--m
 
 **Implies:** a chained call now keeps the turn open, and the same request returns both cities. `reasoning_effort: none` is an
 error for this model.
+
+## Run 12 - 2026-12-26 06:48
+
+**Question:** the sweeps over every tiny model hold Vulkan to the CPU, and there NemoChonk was off by 2e-2, at one token by 0.54.
+Is that a fault or rounding?
+
+**Command:** `logits_match_llama_cpp_on_vulkan`; the sweeps' requests on the CPU with an f16 and an f32 cache; then the same
+requests token by token, CPU against Vulkan, from the fixture with MXFP4 experts and the one with BF16 experts.
+
+**Finding:**
+
+- Vulkan matches llama.cpp's logits: within 2e-3 with BF16 experts, 5e-2 with MXFP4 ones.
+- The CPU moves by 1e-3 at most between the two caches, so the cache does not explain it.
+- With BF16 experts Vulkan stays within 5e-4 of the CPU over every prompt and decoded token. With MXFP4 ones it is 1e-2 to 4e-2
+  off, and 0.1 to 0.5 at 3 of the 81 tokens.
+- On CUDA a streamed measurement is 3.2e-4 from the resident one, past the sweep's 1e-4.
+
+**Implies:** Vulkan's MXFP4 matmul rounds activations to int8, as CUDA's does, which moves every token a little and now and then
+tips a close choice of expert or key. The sweeps allow the model that much. They also found that MXFP4 layers gave no weight
+shape, which stopped the streamed measurement; they do now. CUDA's MXFP4 layers still collect no Hessians.

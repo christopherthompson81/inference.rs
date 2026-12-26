@@ -211,11 +211,24 @@ async fn prompt_logits(model: &Model, prompt: &[u32]) -> anyhow::Result<Vec<f32>
 
 #[tokio::test]
 async fn logits_match_llama_cpp() -> anyhow::Result<()> {
+    logits_match_on(devices()).await
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn logits_match_llama_cpp_on_vulkan() -> anyhow::Result<()> {
+    if crate::tiny_models::vulkan_at_once().is_none() {
+        return Ok(());
+    }
+    logits_match_on(vec![Some("vulkan:0")]).await
+}
+
+async fn logits_match_on(devices: Vec<Option<&'static str>>) -> anyhow::Result<()> {
     // the default f16 cache rounds by more than EXACT_TOL
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let native = text_checkpoint()?;
     let mut failures = Vec::new();
-    for device in devices() {
+    for device in devices {
         for paged in [false, true] {
             for (name, format) in [(SCORE, "safetensors"), (SCORE, "gguf"), (LOGIT, "gguf")] {
                 let model = match format {

@@ -49,6 +49,8 @@ const VULKAN_TOLERANCES: Tolerances = &[
     (1e-2, &["deepseek_v32", "deepseek_v4", "hy4", "llama4"]),
     (3e-2, &["glm_moe_dsa"]),
     (3e-1, &["dots3", "glm_moe_dsa_fp8"]),
+    // the int8 activations of its MXFP4 experts widen the cache's rounding
+    (5e-3, &["nemochonk", "nemochonk_vl"]),
 ];
 const ALONE: Chunks = Chunks { prompt: 8, step: 8 };
 // a step has room for a chunk of each of two prompts
