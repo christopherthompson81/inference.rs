@@ -1,11 +1,11 @@
 //! x86 repacked quantized kernels: weights tiled [n/16][k-blocks][16 rows] so one
 //! vpdpbusd (AVX512-VNNI) produces 16 output columns for 4 k-values per instruction.
-//! K-quant activations are BlockQ8K rows; q4k/q6k quants are unsigned so vpdpbusd applies
-//! directly with the min/offset terms corrected through the q8k bsums. q8_0 weights are
-//! stored offset by +128 and take q8_0 activations (a scale per 32), as ggml pairs them; q5_0 tiles keep the
-//! blocks' 5.5 bits, stored +16 (unsigned) and widened in the kernel, and take the same activations.
+//! Activations are q8_0 blocks (a scale per 32) for every type. ggml pairs the K-quants with Q8_K, one scale per 256,
+//! which rounds more and is no faster here. q4k/q6k quants are unsigned so vpdpbusd applies directly with the
+//! min/offset terms corrected through the activation sums. q8_0 weights are stored offset by +128; q5_0 tiles keep
+//! the blocks' 5.5 bits, stored +16 (unsigned) and widened in the kernel.
 
-use super::k_quants::{BlockQ4K, BlockQ5_0, BlockQ6K, BlockQ8_0, BlockQ8K, QK_K, QK8_0};
+use super::k_quants::{BlockQ4K, BlockQ5_0, BlockQ6K, BlockQ8_0, QK_K, QK8_0};
 use super::{GgmlType, QuantizedType};
 use half::f16;
 
@@ -54,12 +54,14 @@ pub(crate) enum PackedX86 {
 
 const Q8_0_PER_SUPERBLOCK: usize = QK_K / QK8_0;
 
-// One superblock's 256 activations for q8_0 tiles: eight 32-value q8_0 blocks, each with its scale and integer sum
+// One superblock's 256 activations: eight 32-value q8_0 blocks, each with its scale and integer sum, and the sums of
+// its halves, which q6k's 16-value subblocks read
 #[derive(Clone)]
 #[repr(C)]
 pub(crate) struct ActQ8_0 {
     pub(crate) d: [f32; Q8_0_PER_SUPERBLOCK],
     pub(crate) sums: [i32; Q8_0_PER_SUPERBLOCK],
+    pub(crate) half_sums: [i32; 2 * Q8_0_PER_SUPERBLOCK],
     pub(crate) qs: [i8; QK_K],
 }
 
@@ -67,6 +69,7 @@ impl ActQ8_0 {
     const ZERO: Self = Self {
         d: [0.0; Q8_0_PER_SUPERBLOCK],
         sums: [0; Q8_0_PER_SUPERBLOCK],
+        half_sums: [0; 2 * Q8_0_PER_SUPERBLOCK],
         qs: [0; QK_K],
     };
 
@@ -78,20 +81,16 @@ impl ActQ8_0 {
             BlockQ8_0::from_float(xs, &mut blocks);
             for (j, blk) in blocks.iter().enumerate() {
                 act.d[j] = blk.d.to_f32();
-                act.sums[j] = blk.qs.iter().map(|&q| q as i32).sum();
+                let (first, second) = blk.qs.split_at(QK8_0 / 2);
+                let halves = [first, second].map(|h| h.iter().map(|&q| q as i32).sum::<i32>());
+                act.half_sums[2 * j..2 * j + 2].copy_from_slice(&halves);
+                act.sums[j] = halves[0] + halves[1];
                 act.qs[j * QK8_0..(j + 1) * QK8_0].copy_from_slice(&blk.qs);
             }
         }
     }
 }
 
-/// Activation rows quantized as the packed weights pair with them: Q8_K for the K-quants, Q8_0 for Q8_0.
-pub(crate) enum PackedLhs {
-    Q8K(Vec<BlockQ8K>),
-    Q8_0(Vec<ActQ8_0>),
-}
-
-// The rows m0..m0+mt of superblock b, padded with the last so the array is full.
 #[inline(always)]
 fn act_rows<T>(lhs: &[T], m0: usize, mt: usize, kb: usize, b: usize) -> [&T; kernels::MAX_MT] {
     std::array::from_fn(|i| &lhs[(m0 + i.min(mt - 1)) * kb + b])
@@ -119,7 +118,7 @@ pub(crate) fn select(dtype: super::GgmlDType, m: usize, n: usize, k: usize) -> b
     }
 }
 
-// The types whose tiles are Q8_0's and whose activations are Q8_0 blocks.
+// The types of 32-value blocks, whose rows need not be whole superblocks.
 fn block32(dtype: super::GgmlDType) -> bool {
     use super::GgmlDType as D;
     matches!(dtype, D::Q5_0 | D::Q8_0)
@@ -399,7 +398,7 @@ impl QuantizedType for TiledQ5_0 {
         lhs: &[f32],
         dst: &mut [f32],
     ) -> crate::Result<()> {
-        let lhs_q = quantize_lhs(super::GgmlDType::Q5_0, lhs, m, k);
+        let lhs_q = quantize_lhs(lhs, m, k);
         matmul_tiles(&self.tiles, &lhs_q, m, k, n, dst);
         Ok(())
     }
@@ -500,7 +499,7 @@ mod kernels {
     // processed in pairs with independent integer accumulators to break the dpbusd
     // latency chain when mt is small (decode gemv).
     #[target_feature(enable = "avx512f,avx512vnni,avx512bw")]
-    pub(crate) unsafe fn q4k_tile(tile: &TileQ4K, acts: &[&BlockQ8K], acc: &mut [[__m512; 1]]) {
+    pub(crate) unsafe fn q4k_tile(tile: &TileQ4K, acts: &[&ActQ8_0], acc: &mut [[__m512; 1]]) {
         unsafe {
             let mask = _mm512_set1_epi8(0x0F_u8 as i8);
             for sub2 in 0..4 {
@@ -538,15 +537,14 @@ mod kernels {
                     let scale = _mm512_loadu_ps(tile.scales[sub].as_ptr());
                     let min = _mm512_loadu_ps(tile.mins[sub].as_ptr());
                     for (m, act) in acts.iter().enumerate() {
-                        let dall = act.d;
+                        let dall = act.d[sub];
                         let f = _mm512_cvtepi32_ps(isum[m]);
                         acc[m][0] = _mm512_fmadd_ps(
                             f,
                             _mm512_mul_ps(scale, _mm512_set1_ps(dall)),
                             acc[m][0],
                         );
-                        let bsum =
-                            (act.bsums[sub * 2] as i32 + act.bsums[sub * 2 + 1] as i32) as f32;
+                        let bsum = act.sums[sub] as f32;
                         acc[m][0] = _mm512_fnmadd_ps(min, _mm512_set1_ps(dall * bsum), acc[m][0]);
                     }
                 }
@@ -556,7 +554,7 @@ mod kernels {
 
     // q6k: values are v-32; vpdpbusd on raw u6 then subtract 32 * bsum per 16-value subblock.
     #[target_feature(enable = "avx512f,avx512vnni,avx512bw")]
-    pub(crate) unsafe fn q6k_tile(tile: &TileQ6K, acts: &[&BlockQ8K], acc: &mut [[__m512; 1]]) {
+    pub(crate) unsafe fn q6k_tile(tile: &TileQ6K, acts: &[&ActQ8_0], acc: &mut [[__m512; 1]]) {
         unsafe {
             for sub in 0..16 {
                 let mut isum = [_mm512_setzero_si512(); MAX_MT];
@@ -571,8 +569,8 @@ mod kernels {
                 }
                 let scale = _mm512_loadu_ps(tile.scales[sub].as_ptr());
                 for (m, act) in acts.iter().enumerate() {
-                    let dall = act.d;
-                    let bsum = act.bsums[sub] as f32;
+                    let dall = act.d[sub / 2];
+                    let bsum = act.half_sums[sub] as f32;
                     let f = _mm512_sub_ps(_mm512_cvtepi32_ps(isum[m]), _mm512_set1_ps(32.0 * bsum));
                     acc[m][0] =
                         _mm512_fmadd_ps(f, _mm512_mul_ps(scale, _mm512_set1_ps(dall)), acc[m][0]);
@@ -665,7 +663,7 @@ mod kernels {
     }
 }
 
-// Full matmul over the packed tiles: lhs is m rows already quantized to BlockQ8K,
+// Full matmul over the packed tiles: lhs is m rows already quantized,
 // parallelized over (m-tiles x n-tiles) on the barrier pool by the caller's chunker.
 // Per-unit bodies live in #[target_feature] fns so intrinsics inline under portable
 // (target-cpu=generic) release builds; closures cannot carry the attribute.
@@ -674,7 +672,7 @@ mod kernels {
 #[allow(clippy::too_many_arguments)]
 unsafe fn matmul_unit_512(
     packed: &PackedX86,
-    lhs_q: &PackedLhs,
+    lhs_q: &[ActQ8_0],
     kb: usize,
     nt: usize,
     m0: usize,
@@ -686,26 +684,26 @@ unsafe fn matmul_unit_512(
         use core::arch::x86_64::*;
         let mut acc = [[_mm512_setzero_ps(); 1]; kernels::MAX_MT];
         for b in 0..kb {
-            match (packed, lhs_q) {
-                (PackedX86::Q4K(tiles), PackedLhs::Q8K(lhs)) => kernels::q4k_tile(
+            match packed {
+                PackedX86::Q4K(tiles) => kernels::q4k_tile(
                     &tiles[nt * kb + b],
-                    &act_rows(lhs, m0, mt, kb, b)[..mt],
+                    &act_rows(lhs_q, m0, mt, kb, b)[..mt],
                     &mut acc,
                 ),
-                (PackedX86::Q6K(tiles), PackedLhs::Q8K(lhs)) => kernels::q6k_tile(
+                PackedX86::Q6K(tiles) => kernels::q6k_tile(
                     &tiles[nt * kb + b],
-                    &act_rows(lhs, m0, mt, kb, b)[..mt],
+                    &act_rows(lhs_q, m0, mt, kb, b)[..mt],
                     &mut acc,
                 ),
-                (PackedX86::Q5_0(tiles), PackedLhs::Q8_0(lhs)) => {
-                    let acts = act_rows(lhs, m0, mt, kb, b);
+                PackedX86::Q5_0(tiles) => {
+                    let acts = act_rows(lhs_q, m0, mt, kb, b);
                     for s in 0..Q8_0_PER_SUPERBLOCK {
                         let tile = &tiles[(nt * kb + b) * Q8_0_PER_SUPERBLOCK + s];
                         kernels::q5_0_tile(tile, &acts[..mt], s, &mut acc);
                     }
                 }
-                (PackedX86::Q8_0(tiles), PackedLhs::Q8_0(lhs)) => {
-                    let acts = act_rows(lhs, m0, mt, kb, b);
+                PackedX86::Q8_0(tiles) => {
+                    let acts = act_rows(lhs_q, m0, mt, kb, b);
                     // q8_0 tiles cover 32 k-values each; 8 tiles per superblock
                     for s in (0..8).step_by(2) {
                         kernels::q8_0_tile2(
@@ -717,7 +715,6 @@ unsafe fn matmul_unit_512(
                         );
                     }
                 }
-                _ => unreachable!("quantize_lhs pairs activations with the packed dtype"),
             }
         }
         for (i, row) in acc[..mt].iter().enumerate() {
@@ -731,7 +728,7 @@ unsafe fn matmul_unit_512(
 #[allow(clippy::too_many_arguments)]
 unsafe fn matmul_unit_256(
     packed: &PackedX86,
-    lhs_q: &PackedLhs,
+    lhs_q: &[ActQ8_0],
     kb: usize,
     nt: usize,
     m0: usize,
@@ -744,25 +741,25 @@ unsafe fn matmul_unit_256(
         use core::arch::x86_64::*;
         let mut acc = [[_mm256_setzero_ps(); 2]; kernels::MAX_MT];
         for b in 0..kb {
-            match (packed, lhs_q) {
-                (PackedX86::Q4K(tiles), PackedLhs::Q8K(lhs)) => {
-                    let (t, acts) = (&tiles[nt * kb + b], act_rows(lhs, m0, mt, kb, b));
+            match packed {
+                PackedX86::Q4K(tiles) => {
+                    let (t, acts) = (&tiles[nt * kb + b], act_rows(lhs_q, m0, mt, kb, b));
                     if vnni {
                         kernels256::q4k_tile_avxvnni(t, &acts[..mt], &mut acc)
                     } else {
                         kernels256::q4k_tile_avx2(t, &acts[..mt], &mut acc)
                     }
                 }
-                (PackedX86::Q6K(tiles), PackedLhs::Q8K(lhs)) => {
-                    let (t, acts) = (&tiles[nt * kb + b], act_rows(lhs, m0, mt, kb, b));
+                PackedX86::Q6K(tiles) => {
+                    let (t, acts) = (&tiles[nt * kb + b], act_rows(lhs_q, m0, mt, kb, b));
                     if vnni {
                         kernels256::q6k_tile_avxvnni(t, &acts[..mt], &mut acc)
                     } else {
                         kernels256::q6k_tile_avx2(t, &acts[..mt], &mut acc)
                     }
                 }
-                (PackedX86::Q5_0(tiles), PackedLhs::Q8_0(lhs)) => {
-                    let acts = act_rows(lhs, m0, mt, kb, b);
+                PackedX86::Q5_0(tiles) => {
+                    let acts = act_rows(lhs_q, m0, mt, kb, b);
                     for s in 0..Q8_0_PER_SUPERBLOCK {
                         let tile = &tiles[(nt * kb + b) * Q8_0_PER_SUPERBLOCK + s];
                         if vnni {
@@ -772,8 +769,8 @@ unsafe fn matmul_unit_256(
                         }
                     }
                 }
-                (PackedX86::Q8_0(tiles), PackedLhs::Q8_0(lhs)) => {
-                    let acts = act_rows(lhs, m0, mt, kb, b);
+                PackedX86::Q8_0(tiles) => {
+                    let acts = act_rows(lhs_q, m0, mt, kb, b);
                     for s in (0..8).step_by(2) {
                         let (t0, t1) = (
                             &tiles[nt * (kb * 8) + b * 8 + s],
@@ -786,7 +783,6 @@ unsafe fn matmul_unit_256(
                         }
                     }
                 }
-                _ => unreachable!("quantize_lhs pairs activations with the packed dtype"),
             }
         }
         for (i, row) in acc[..mt].iter().enumerate() {
@@ -798,7 +794,7 @@ unsafe fn matmul_unit_256(
 
 pub(crate) fn matmul_tiles(
     packed: &PackedX86,
-    lhs_q: &PackedLhs,
+    lhs_q: &[ActQ8_0],
     m: usize,
     k: usize,
     n: usize,
@@ -862,44 +858,18 @@ pub(crate) fn pack(
     }
 }
 
-// Quantize lhs rows as `dtype`'s tiles read them, parallelizing only when there are multiple rows.
-pub(crate) fn quantize_lhs(dtype: super::GgmlDType, lhs: &[f32], m: usize, k: usize) -> PackedLhs {
-    if block32(dtype) {
-        PackedLhs::Q8_0(quantize_rows(
-            lhs,
-            m,
-            k,
-            ActQ8_0::ZERO,
-            ActQ8_0::quantize_row,
-        ))
-    } else {
-        PackedLhs::Q8K(quantize_rows(
-            lhs,
-            m,
-            k,
-            BlockQ8K::zeros(),
-            BlockQ8K::from_float,
-        ))
-    }
-}
-
-fn quantize_rows<T: Clone + Send>(
-    lhs: &[f32],
-    m: usize,
-    k: usize,
-    zero: T,
-    quantize: fn(&[f32], &mut [T]),
-) -> Vec<T> {
+// Quantize lhs rows as the tiles read them, parallelizing only when there are multiple rows.
+pub(crate) fn quantize_lhs(lhs: &[f32], m: usize, k: usize) -> Vec<ActQ8_0> {
     let kb = superblocks(k);
-    let mut out = vec![zero; m * kb];
+    let mut out = vec![ActQ8_0::ZERO; m * kb];
     // a row short of whole superblocks quantizes from a zero-padded copy
-    let padded = |row: &[f32], dst: &mut [T]| {
+    let padded = |row: &[f32], dst: &mut [ActQ8_0]| {
         if row.len() == kb * QK_K {
-            quantize(row, dst);
+            ActQ8_0::quantize_row(row, dst);
         } else {
             let mut full = row.to_vec();
             full.resize(kb * QK_K, 0.0);
-            quantize(&full, dst);
+            ActQ8_0::quantize_row(&full, dst);
         }
     };
     if m == 1 {
@@ -908,7 +878,7 @@ fn quantize_rows<T: Clone + Send>(
     }
     let out_ptr = out.as_mut_ptr() as usize;
     crate::utils::barrier_pool().execute_chunked(m, |range| {
-        let out_ptr = out_ptr as *mut T;
+        let out_ptr = out_ptr as *mut ActQ8_0;
         for r in range {
             let row = &lhs[r * k..(r + 1) * k];
             let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.add(r * kb), kb) };
@@ -923,7 +893,7 @@ fn quantize_rows<T: Clone + Send>(
 // per-unit body reuses matmul_unit_512 so intrinsics inline in portable builds.
 pub(crate) fn gemv_fused(
     parts: &[(&PackedX86, usize)],
-    lhs_q: &PackedLhs,
+    lhs_q: &[ActQ8_0],
     m: usize,
     k: usize,
     dsts: &mut [Vec<f32>],
@@ -1140,7 +1110,7 @@ mod amx {
         n_tiles: usize,
         kb: usize,
         a_pack: &[i8],
-        acts: &[&[BlockQ8K]],
+        acts: &[&[ActQ8_0]],
         mt: usize,
         dst: *mut f32,
         n: usize,
@@ -1202,16 +1172,14 @@ mod amx {
                             let cbase = (half * 2 + ntl) * 256;
                             for mi in 0..rows {
                                 let act = &acts[half * 16 + mi][b];
-                                let dall = act.d;
+                                let dall = act.d[sub];
                                 let ci = _mm512_loadu_si512(
                                     c_scratch.as_ptr().add(cbase + mi * 16) as *const _,
                                 );
                                 let cf = _mm512_cvtepi32_ps(ci);
                                 let f_off = (half * 16 + mi) * 32 + ntl * 16;
                                 let f = _mm512_loadu_ps(facc.as_ptr().add(f_off));
-                                let bsum = (act.bsums[sub * 2] as i32
-                                    + act.bsums[sub * 2 + 1] as i32)
-                                    as f32;
+                                let bsum = act.sums[sub] as f32;
                                 let f = _mm512_fmadd_ps(
                                     cf,
                                     _mm512_mul_ps(scale, _mm512_set1_ps(dall)),
@@ -1236,10 +1204,10 @@ mod amx {
     }
 }
 
-// AMX matmul: m >= 32, q4k only. acts are per-row BlockQ8K slices.
+// AMX matmul: m >= 32, q4k only.
 pub(crate) fn matmul_amx_q4k(
     tiles: &[TileQ4KAmx],
-    lhs_q: &[BlockQ8K],
+    lhs_q: &[ActQ8_0],
     m: usize,
     k: usize,
     n: usize,
@@ -1257,7 +1225,7 @@ pub(crate) fn matmul_amx_q4k(
             // per-thread activation repack buffer (two 16-row halves), reused across n
             let a_half = kb * 8 * 16 * 32;
             let mut a_pack = vec![0i8; 2 * a_half];
-            let mut act_rows: Vec<&[BlockQ8K]> = Vec::with_capacity(32);
+            let mut act_rows: Vec<&[ActQ8_0]> = Vec::with_capacity(32);
             for mb in range {
                 let m0 = mb * 32;
                 let mt = (m - m0).min(32);
@@ -1369,7 +1337,7 @@ mod kernels256 {
             #[target_feature(enable = $feat)]
             pub(crate) unsafe fn $fname(
                 tile: &TileQ4K,
-                acts: &[&BlockQ8K],
+                acts: &[&ActQ8_0],
                 acc: &mut [[__m256; 2]],
             ) {
                 unsafe {
@@ -1396,16 +1364,14 @@ mod kernels256 {
                             let scale = _mm256_loadu_ps(tile.scales[sub].as_ptr().add(h * 8));
                             let min = _mm256_loadu_ps(tile.mins[sub].as_ptr().add(h * 8));
                             for (m, act) in acts.iter().enumerate() {
-                                let dall = act.d;
+                                let dall = act.d[sub];
                                 let f = _mm256_cvtepi32_ps(isum[m][h]);
                                 acc[m][h] = _mm256_fmadd_ps(
                                     f,
                                     _mm256_mul_ps(scale, _mm256_set1_ps(dall)),
                                     acc[m][h],
                                 );
-                                let bsum = (act.bsums[sub * 2] as i32
-                                    + act.bsums[sub * 2 + 1] as i32)
-                                    as f32;
+                                let bsum = act.sums[sub] as f32;
                                 acc[m][h] =
                                     _mm256_fnmadd_ps(min, _mm256_set1_ps(dall * bsum), acc[m][h]);
                             }
@@ -1423,7 +1389,7 @@ mod kernels256 {
             #[target_feature(enable = $feat)]
             pub(crate) unsafe fn $fname(
                 tile: &TileQ6K,
-                acts: &[&BlockQ8K],
+                acts: &[&ActQ8_0],
                 acc: &mut [[__m256; 2]],
             ) {
                 unsafe {
@@ -1444,8 +1410,8 @@ mod kernels256 {
                         for h in 0..2 {
                             let scale = _mm256_loadu_ps(tile.scales[sub].as_ptr().add(h * 8));
                             for (m, act) in acts.iter().enumerate() {
-                                let dall = act.d;
-                                let bsum = act.bsums[sub] as f32;
+                                let dall = act.d[sub / 2];
+                                let bsum = act.half_sums[sub] as f32;
                                 let f = _mm256_sub_ps(
                                     _mm256_cvtepi32_ps(isum[m][h]),
                                     _mm256_set1_ps(32.0 * bsum),

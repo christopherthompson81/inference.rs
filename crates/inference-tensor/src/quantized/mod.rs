@@ -1477,7 +1477,7 @@ impl QTensor {
             let slice = cpu.as_slice::<f32>()?;
             let offset = lhs.layout().start_offset();
             let lhs_data = &slice[offset..offset + m * k];
-            let lhs_q = repack_x86::quantize_lhs(dtype, lhs_data, m, k);
+            let lhs_q = repack_x86::quantize_lhs(lhs_data, m, k);
             let packs: Vec<&repack_x86::PackedX86> = ts
                 .iter()
                 .enumerate()
@@ -2007,6 +2007,45 @@ mod cpu_matmul_tests {
             block32_matmul_matches_ggml::<BlockQ4_0>(k)?;
             block32_matmul_matches_ggml::<BlockQ5_0>(k)?;
             block32_matmul_matches_ggml::<BlockQ8_0>(k)?;
+        }
+        Ok(())
+    }
+
+    // the K-quant tiles give each 32 activations their own scale too, where ggml's Q8_K gives 256 one
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn k_quant_tiles_take_a_scale_per_32_activations() -> crate::Result<()> {
+        use super::GgmlType;
+        use super::k_quants::{BlockQ8_0, QK8_0};
+        const N: usize = 32;
+        const K: usize = 1024;
+        const OUTLIER_EVERY: usize = 64;
+        const OUTLIER: f32 = 60.0;
+        const TOLERANCE: f32 = 1e-5;
+        let dev = Device::Cpu;
+        let w = Tensor::randn(0f32, 1., (N, K), &dev)?;
+        for dtype in [GgmlDType::Q4K, GgmlDType::Q6K] {
+            let q = QTensor::quantize(&w, dtype)?;
+            let dense = q.dequantize(&dev)?;
+            let qmm = QMatMul::from_qtensor(q)?;
+            for m in [1, 4, 9, 40] {
+                if !super::repack_x86::select(dtype, m, N, K) {
+                    continue;
+                }
+                let mut x = Tensor::randn(0f32, 1., m * K, &dev)?.to_vec1::<f32>()?;
+                x.iter_mut()
+                    .step_by(OUTLIER_EVERY)
+                    .for_each(|v| *v *= OUTLIER);
+                let mut blocks = vec![BlockQ8_0::zeros(); x.len() / QK8_0];
+                BlockQ8_0::from_float(&x, &mut blocks);
+                let mut rounded = vec![0f32; x.len()];
+                BlockQ8_0::to_float(&blocks, &mut rounded);
+                let want = Tensor::from_vec(rounded, (m, K), &dev)?.matmul(&dense.t()?)?;
+                let got = qmm.forward(&Tensor::from_vec(x, (m, K), &dev)?)?;
+                let off = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                let most = want.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(off < TOLERANCE * most, "{dtype:?} m={m}: {off} of {most}");
+            }
         }
         Ok(())
     }
