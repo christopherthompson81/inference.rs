@@ -343,8 +343,7 @@ impl RotatingCache {
                     let ad = self.all_data.as_mut().unwrap();
                     let retained = ad
                         .narrow(self.dim, keep_start, keep_len)?
-                        .copy()?
-                        .contiguous()?;
+                        .force_contiguous()?;
                     ad.slice_set(&retained, self.dim, 0)?;
                 }
                 self.write_pos = keep_len;
