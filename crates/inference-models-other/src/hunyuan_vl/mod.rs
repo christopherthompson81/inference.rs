@@ -1,6 +1,7 @@
 //! HunyuanVL and HunyuanOCR (`HunYuanVLForConditionalGeneration`): a plain ViT in front of the dense HunYuan decoder,
 //! whose heads turn by a token's position and by its column, row and image.
 
+use inference_drafters::host::attach_to_decoder;
 use inference_nn::vision::image_text::{ImageTextModel, ImageTextNames};
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::Result;
@@ -91,13 +92,17 @@ pub fn load(
         .without_lora_registry()
         .set_device(normal_loading_metadata.real_device.clone());
     let tower = vision::HunyuanTower::new(&cfg.vision, cfg.text.hidden_size, &tower_vb)?;
+    let serving_capacity = normal_loading_metadata
+        .paged_kv
+        .and_then(|layout| layout.serving_capacity);
     let text = CausalLm::new(
         &cfg.text,
         vb,
         is_gptx,
         normal_loading_metadata,
         attention_mechanism,
-    )?;
+    )?
+    .with_external_drafters(attach_to_decoder, serving_capacity);
     let names = ImageTextNames {
         model: MODEL,
         text: TEXT,

@@ -1372,6 +1372,7 @@ Text, multimodal, speech, and embedding models support ISQ at load time. Diffusi
 | MTP | `Qwen3_5`, `Qwen3_5Moe`, `Qwen3.8` | Built-in `mtp.*` head (`--mtp`), PagedAttention required | [Speculative decoding (MTP)](/guides/perf/speculative-decoding/) |
 | MTP | `Ernie4_5_MoeForCausalLM` | Built-in `mtp_*` layer (`--mtp`), PagedAttention required | [Speculative decoding (MTP)](/guides/perf/speculative-decoding/) |
 | MTP | `BailingMoeV3ForCausalLM`, `BailingMoeV3VLForConditionalGeneration` | Built-in layer after the stack's (`--mtp`), PagedAttention required | [Speculative decoding (MTP)](/guides/perf/speculative-decoding/) |
+| DFlash | `HunYuanVLForConditionalGeneration` | The checkpoint's `dflash/` directory (`--mtp-model`), PagedAttention required | [Speculative decoding (DFlash)](/guides/perf/speculative-decoding/) |
 | DFlash / DSpark / DSpine | `Qwen3_5`, `Qwen3_5Moe`, `Qwen3.8` | DFlash, DFlash 2, DSpark and DSpine drafters (`--mtp-model`), PagedAttention required | [Speculative decoding (DFlash)](/guides/perf/speculative-decoding/) |
 "#;
 

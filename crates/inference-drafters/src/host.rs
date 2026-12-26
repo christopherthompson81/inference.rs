@@ -5,15 +5,19 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+pub use inference_nn::decoder::external::DrafterTarget;
+use inference_nn::decoder::external::{AttachedDrafter, DrafterSite};
+use inference_nn::kv_cache::{
+    PagedAuxiliaryPrefixData, PagedAuxiliaryPrefixState, RECURRENT_GRAPH_PAD_SLOTS,
+};
 use inference_nn::paged_attention::ModelConfigLike;
 use inference_nn::speculative::{
     MtpConfig, MtpDraftSamplingMethod, MtpRuntimeConfig, SpeculativeAttachInfo,
     SpeculativeBatchPlan, SpeculativeCommitRow, SpeculativeFollowCtx, SpeculativeGraphPlan,
-    SpeculativeKvCache, SpeculativePrefillCtx, SpeculativeProposal, SpeculativeProposalBatch,
-    SpeculativeProposeBatchCtx, SpeculativeProposePreparation, SpeculativeProposePrepareCtx,
-    SpeculativeTapRouting, depths_up_to,
+    SpeculativeKvCache, SpeculativePrefillCtx, SpeculativePrefixReplay, SpeculativeProposal,
+    SpeculativeProposalBatch, SpeculativeProposeBatchCtx, SpeculativeProposePreparation,
+    SpeculativeProposePrepareCtx, SpeculativeTapRouting, depths_up_to,
 };
-use inference_quant::QuantMethod;
 use inference_tensor::{Result, Tensor};
 use rand::Rng;
 
@@ -28,28 +32,6 @@ use crate::dflash::{
 
 // rows plain steps buffer a sequence before they reach the drafter's context
 const FOLLOW_FLUSH_ROWS: usize = 32;
-
-/// What a target gives its external drafter.
-pub trait DrafterTarget {
-    /// The last forward's taps over the rows its logits came from, `[batch, rows, hidden]` each, in the drafter's
-    /// `target_layer_ids` order.
-    fn spec_taps(&self) -> Option<Vec<Tensor>>;
-    /// The last prompt forward's taps over every row.
-    fn prompt_taps(&self) -> Option<Vec<Tensor>>;
-    /// Token ids `[batch, rows]` embedded as the target embeds them.
-    fn embed_tokens(&self, ids: &Tensor) -> Result<Tensor>;
-    fn token_embedding(&self) -> &Arc<dyn QuantMethod>;
-    /// The lm_head drafts are scored with: the target's, or a cheaper copy of it.
-    fn draft_lm_head(&self) -> Arc<dyn QuantMethod>;
-    /// Whether its verify step takes a draft tree.
-    fn verifies_trees(&self) -> bool {
-        false
-    }
-    /// Called once the drafter's work is launched, so the target can launch what may run behind it.
-    fn drafts_launched(&self) -> Result<()> {
-        Ok(())
-    }
-}
 
 /// The target's shape and cache facts an attach sizes the drafter by.
 pub struct DrafterAttach<'a> {
@@ -873,6 +855,144 @@ impl ExternalDrafter {
             });
         }
         drafter.append_ctx_batch(&taps, flat_row_indices, &appends, None)
+    }
+}
+
+/// Loads the drafter `config` names for a shared decoder (`CausalLm::with_external_drafters`).
+pub fn attach_to_decoder(
+    config: &MtpConfig,
+    site: DrafterSite<'_>,
+) -> Result<(Arc<dyn AttachedDrafter>, SpeculativeAttachInfo)> {
+    let (drafter, info) = ExternalDrafter::attach(
+        config,
+        DrafterAttach {
+            load: DFlashLoadTarget {
+                num_layers: site.num_layers,
+                hidden_size: site.hidden_size,
+                yarn_rope_config: None,
+                device: site.device,
+                dtype: site.dtype,
+                logit_vocab: None,
+            },
+            checkpoint_lanes: 1,
+            // no recurrent pool: the windows follow the served sequences alone
+            recurrent_capacity: 0,
+            serving_capacity: site.serving_capacity,
+            cache_config: site.cache_config,
+            runtime: site.runtime,
+            recurrent_pad_slots: RECURRENT_GRAPH_PAD_SLOTS,
+        },
+    )?;
+    Ok((Arc::new(drafter), info))
+}
+
+impl AttachedDrafter for ExternalDrafter {
+    fn tap_layers(&self) -> &[usize] {
+        &self.drafter.target_layer_ids
+    }
+
+    fn plan(&self, batch_size: usize) -> SpeculativeBatchPlan {
+        self.plan(self.n_predict, batch_size)
+    }
+
+    fn graph_plans(&self) -> Vec<SpeculativeGraphPlan> {
+        self.graph_plans(self.n_predict)
+    }
+
+    #[cfg(all(feature = "cuda", target_family = "unix"))]
+    fn precapture(&self, target: &dyn DrafterTarget) -> Result<()> {
+        self.precapture(target, self.n_predict)
+    }
+
+    #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+    fn precapture(&self, _target: &dyn DrafterTarget) -> Result<()> {
+        Ok(())
+    }
+
+    fn evict_graphs(&self, max_entries: usize) -> usize {
+        self.drafter.evict_cuda_graphs_lru(max_entries)
+    }
+
+    fn prefill(&self, target: &dyn DrafterTarget, ctx: SpeculativePrefillCtx<'_>) -> Result<()> {
+        self.prefill(target, ctx)
+    }
+
+    fn prepare(
+        &self,
+        target: &dyn DrafterTarget,
+        ctx: SpeculativeProposePrepareCtx<'_>,
+    ) -> Result<Option<Box<dyn SpeculativeProposePreparation>>> {
+        self.prepare_propose(target, ctx)
+    }
+
+    fn propose(
+        &self,
+        target: &dyn DrafterTarget,
+        ctx: SpeculativeProposeBatchCtx<'_>,
+        device: &inference_tensor::Device,
+    ) -> Result<Option<SpeculativeProposalBatch>> {
+        self.propose(target, ctx, self.n_predict, device)
+    }
+
+    fn follow(&self, target: &dyn DrafterTarget, ctx: SpeculativeFollowCtx<'_>) -> Result<bool> {
+        self.follow(target, ctx)
+    }
+
+    fn commit(&self, target: &dyn DrafterTarget, rows: &[SpeculativeCommitRow]) -> Result<()> {
+        self.commit_terminal(target, rows)
+    }
+
+    fn bypass(&self, seq_ids: &[usize]) {
+        self.mark_seqs_dormant(seq_ids);
+    }
+
+    fn release(&self, seq_ids: &[usize]) {
+        self.release_seqs(seq_ids);
+    }
+
+    fn prefix_replay(&self) -> SpeculativePrefixReplay {
+        self.drafter.prefix_replay()
+    }
+
+    fn supports_prefix_state(&self) -> bool {
+        self.drafter.supports_paged_auxiliary_prefix_state()
+    }
+
+    fn capture_prefix_state(
+        &self,
+        sequence_id: usize,
+        cached_tokens: usize,
+    ) -> Result<Option<Arc<dyn PagedAuxiliaryPrefixState>>> {
+        self.drafter
+            .capture_paged_auxiliary_prefix_state(sequence_id, cached_tokens)
+    }
+
+    fn restore_prefix_state(
+        &self,
+        sequence_id: usize,
+        cached_tokens: usize,
+        state: &dyn PagedAuxiliaryPrefixState,
+    ) -> Result<()> {
+        self.drafter
+            .restore_paged_auxiliary_prefix_state(sequence_id, cached_tokens, state)
+    }
+
+    fn export_prefix_state(
+        &self,
+        state: &dyn PagedAuxiliaryPrefixState,
+    ) -> Result<Option<PagedAuxiliaryPrefixData>> {
+        self.drafter.export_paged_auxiliary_prefix_state(state)
+    }
+
+    fn import_prefix_state(
+        &self,
+        data: &PagedAuxiliaryPrefixData,
+    ) -> Result<Option<Arc<dyn PagedAuxiliaryPrefixState>>> {
+        self.drafter.import_paged_auxiliary_prefix_state(data)
+    }
+
+    fn prefix_signature(&self) -> Option<String> {
+        self.drafter.paged_auxiliary_prefix_signature()
     }
 }
 

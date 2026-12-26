@@ -16,6 +16,7 @@ use crate::{
     amoe::{AnyMoeBaseModelMixin, AnyMoeLoraTarget, MlpLayer},
     attention::{AttentionDispatch, AttentionMask, FlashParams, Sdpa, SdpaParams},
     device_map::{DeviceMappedMask, DeviceMapper},
+    gdn::RecurrentBatchKind,
     kv_cache::{EitherCache, KvCache, NormalCache, NormalCacheType},
     layers::{
         Activation, CausalMasker, F32RmsNorm, FusedGateUpMlp, Gemma3RopeScalingConfig,
@@ -39,6 +40,7 @@ use crate::{
 mod alibi;
 mod eagle3;
 pub mod exaone4;
+pub mod external;
 mod gated_residual;
 pub mod internlm;
 mod latent_experts;
@@ -2923,6 +2925,7 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     windowed_heads: bool,
     mtp: Option<Box<dyn mtp::BuiltinMtpHead>>,
     eagle3: Option<Box<eagle3::Eagle3Drafter>>,
+    external: Option<external::DrafterSlot>,
     vocab_size: usize,
 }
 
@@ -3160,6 +3163,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             windowed_heads: false,
             mtp: None,
             eagle3: None,
+            external: None,
             vocab_size: shape.vocab_size,
         })
     }
@@ -3201,6 +3205,84 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         self
     }
 
+    /// Runs the external drafters `attach` loads (`--mtp-model`), on a paged cache planned for `serving_capacity`
+    /// sequences.
+    pub fn with_external_drafters(
+        mut self,
+        attach: external::AttachDrafter,
+        serving_capacity: Option<usize>,
+    ) -> Self {
+        self.external = Some(external::DrafterSlot {
+            attach,
+            serving_capacity,
+            drafting: None,
+        });
+        self
+    }
+
+    fn external(&self) -> Option<&external::Drafting> {
+        self.external.as_ref()?.drafting.as_ref()
+    }
+
+    fn detach_external(&mut self) {
+        if let Some(slot) = &mut self.external {
+            slot.drafting = None;
+        }
+    }
+
+    // `None` where the directory holds an EAGLE-3 drafter, or the model takes no other
+    fn attach_external(
+        &mut self,
+        config: &crate::speculative::MtpConfig,
+        runtime: crate::speculative::MtpRuntimeConfig,
+    ) -> Result<Option<crate::speculative::SpeculativeAttachInfo>> {
+        let Some(slot) = &self.external else {
+            return Ok(None);
+        };
+        if eagle3::Eagle3Config::peek(&config.resolve_path()?)?.is_some() {
+            return Ok(None);
+        }
+        let Some(serving_capacity) = slot.serving_capacity else {
+            inference_tensor::bail!(
+                "an external drafter needs a paged cache planned for its sequences"
+            );
+        };
+        let num_layers = self.stack.layers.len();
+        let (drafter, info) = (slot.attach)(
+            config,
+            external::DrafterSite {
+                num_layers,
+                hidden_size: self.cfg.hidden_size,
+                device: &self.stack.device,
+                dtype: self.stack.dtype,
+                serving_capacity,
+                cache_config: &*self.model_config(),
+                runtime,
+            },
+        )?;
+        let lm_head = config
+            .draft_lm_head_isq
+            .map(|ty| {
+                self.lm_head.clone().apply_isq(
+                    Some(ty),
+                    self.stack.device.clone(),
+                    &std::sync::atomic::AtomicUsize::new(0),
+                    None,
+                    inference_quant::QuantizeOntoGuard::new(),
+                )
+            })
+            .transpose()?;
+        let drafting = external::Drafting::new(drafter, lm_head, num_layers)?;
+        if let Some(mtp) = &mut self.mtp {
+            mtp.set_n_predict(0);
+        }
+        self.eagle3 = None;
+        if let Some(slot) = &mut self.external {
+            slot.drafting = Some(drafting);
+        }
+        Ok(Some(info))
+    }
+
     // the head drafting now: an attached EAGLE-3 drafter, else the built-in MTP head when it is on
     fn drafting(&self) -> Option<&dyn mtp::ChainHead> {
         if let Some(eagle3) = self.eagle3.as_deref().filter(|e| e.head.n_predict() > 0) {
@@ -3212,7 +3294,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             .map(mtp::BuiltinMtpHead::as_chain)
     }
 
-    // an external `--mtp-model`, which on this stack is an EAGLE-3 drafter in the paged layer after the target's
+    // an EAGLE-3 `--mtp-model`, in the paged layer after the target's
     fn attach_eagle3(
         &mut self,
         config: &crate::speculative::MtpConfig,
@@ -3233,7 +3315,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         )?
         else {
             inference_tensor::bail!(
-                "`--mtp-model` {} is not an EAGLE-3 drafter, the only external drafter this model runs",
+                "`--mtp-model` {} is not a drafter this model runs (an EAGLE-3 one)",
                 config.resolve_path()?.display()
             );
         };
@@ -3346,6 +3428,8 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         let cache = &mut self.cache.normal().0;
         let eagle3 = self.eagle3.as_deref().filter(|e| e.head.n_predict() > 0);
         let taps = std::sync::Mutex::new(Vec::new());
+        let external = self.external();
+        let external_taps = std::sync::Mutex::new(Vec::new());
         let mtp = self.mtp.as_deref().filter(|mtp| mtp.n_predict() > 0);
         let last_layer = self.stack.layers.len().saturating_sub(1);
         let pre_norm = std::sync::Mutex::new(None);
@@ -3357,6 +3441,12 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
                 taps.lock()
                     .expect("eagle3 taps poisoned")
                     .push((slot, xs.clone()));
+            }
+            if external.is_some_and(|drafting| drafting.taps(i)) {
+                external_taps
+                    .lock()
+                    .expect("drafter taps poisoned")
+                    .push(xs.to_device(&self.stack.device)?);
             }
             after_layer(i, xs)
         };
@@ -3377,6 +3467,11 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         if let Some(eagle3) = eagle3 {
             let taps = taps.into_inner().expect("eagle3 taps poisoned");
             eagle3.record_taps(taps, &self.stack.device, &|fused| ctx.logits(fused))?;
+        }
+        if let Some(external) = external {
+            let taps = external_taps.into_inner().expect("drafter taps poisoned");
+            let prompt = ctx.recurrent_batch_kind() == Some(RecurrentBatchKind::Prefill);
+            external.record(taps, prompt, &|tap| ctx.logits(tap))?;
         }
         if self.option_head.is_some() {
             return Ok(xs);
@@ -3442,11 +3537,44 @@ impl<A: LayerAttention, F: LayerFfn> IsqModel for CausalLm<A, F> {
     }
 }
 
+impl<A: LayerAttention, F: LayerFfn> external::DrafterTarget for CausalLm<A, F> {
+    fn spec_taps(&self) -> Option<Vec<Tensor>> {
+        self.external()?.spec_taps()
+    }
+
+    fn prompt_taps(&self) -> Option<Vec<Tensor>> {
+        self.external()?.prompt_taps()
+    }
+
+    fn embed_tokens(&self, ids: &Tensor) -> Result<Tensor> {
+        self.stack.embed(ids)
+    }
+
+    fn token_embedding(&self) -> &Arc<dyn QuantMethod> {
+        &self.stack.embed_tokens
+    }
+
+    fn draft_lm_head(&self) -> Arc<dyn QuantMethod> {
+        self.external()
+            .and_then(|external| external.lm_head.clone())
+            .unwrap_or_else(|| self.lm_head.clone())
+    }
+}
+
 impl<A: LayerAttention, F: LayerFfn> crate::speculative::SpeculativeTargetMixin for CausalLm<A, F> {
     fn attach_speculative(
         &mut self,
         config: crate::speculative::SpeculativeConfig,
     ) -> Result<Option<crate::speculative::SpeculativeAttachInfo>> {
+        self.attach_speculative_with_runtime(config, Default::default())
+    }
+
+    fn attach_speculative_with_runtime(
+        &mut self,
+        config: crate::speculative::SpeculativeConfig,
+        runtime: crate::speculative::MtpRuntimeConfig,
+    ) -> Result<Option<crate::speculative::SpeculativeAttachInfo>> {
+        self.detach_external();
         let crate::speculative::SpeculativeConfig::Mtp(config) = config else {
             if let Some(mtp) = &mut self.mtp {
                 mtp.set_n_predict(0);
@@ -3455,7 +3583,10 @@ impl<A: LayerAttention, F: LayerFfn> crate::speculative::SpeculativeTargetMixin 
             return Ok(None);
         };
         if !config.is_builtin() {
-            return self.attach_eagle3(&config);
+            return match self.attach_external(&config, runtime)? {
+                Some(info) => Ok(Some(info)),
+                None => self.attach_eagle3(&config),
+            };
         }
         let Some(mtp) = &mut self.mtp else {
             inference_tensor::bail!(
@@ -3485,13 +3616,141 @@ impl<A: LayerAttention, F: LayerFfn> crate::speculative::SpeculativeTargetMixin 
     }
 
     fn has_speculative_proposer(&self) -> bool {
-        self.drafting().is_some()
+        self.external().is_some() || self.drafting().is_some()
+    }
+
+    fn supports_speculative_prompt_bootstrap(&self) -> bool {
+        self.external().is_some()
+    }
+
+    fn supports_speculative_packed_prefill(&self) -> bool {
+        self.external().is_some()
+    }
+
+    fn speculative_graph_plans(&self) -> Vec<crate::speculative::SpeculativeGraphPlan> {
+        if let Some(external) = self.external() {
+            return external.drafter.graph_plans();
+        }
+        self.speculative_plan(1)
+            .map(|plan| crate::speculative::SpeculativeGraphPlan::new(plan.proposal_len, None))
+            .into_iter()
+            .collect()
+    }
+
+    fn precapture_speculative_cuda_graphs(&self) -> Result<()> {
+        self.external()
+            .map_or(Ok(()), |external| external.drafter.precapture(self))
+    }
+
+    fn evict_speculative_cuda_graphs(&self, max_entries: usize) -> usize {
+        self.external()
+            .map_or(0, |external| external.drafter.evict_graphs(max_entries))
+    }
+
+    fn speculative_follow(
+        &mut self,
+        ctx: crate::speculative::SpeculativeFollowCtx<'_>,
+    ) -> Result<bool> {
+        self.external()
+            .map_or(Ok(false), |external| external.drafter.follow(self, ctx))
+    }
+
+    fn speculative_bypass(&mut self, seq_ids: &[usize]) -> Result<()> {
+        if let Some(external) = self.external() {
+            external.drafter.bypass(seq_ids);
+        }
+        Ok(())
+    }
+
+    fn release_speculative_sequences(&mut self, seq_ids: &[usize]) -> Result<()> {
+        if let Some(external) = self.external() {
+            external.drafter.release(seq_ids);
+        }
+        Ok(())
+    }
+
+    fn speculative_prepare_propose(
+        &mut self,
+        ctx: crate::speculative::SpeculativeProposePrepareCtx<'_>,
+    ) -> Result<Option<Box<dyn crate::speculative::SpeculativeProposePreparation>>> {
+        self.external()
+            .map_or(Ok(None), |external| external.drafter.prepare(self, ctx))
+    }
+
+    fn speculative_commit(
+        &mut self,
+        rows: &[crate::speculative::SpeculativeCommitRow],
+    ) -> Result<()> {
+        self.external()
+            .map_or(Ok(()), |external| external.drafter.commit(self, rows))
+    }
+
+    fn speculative_prefix_replay(&self) -> crate::speculative::SpeculativePrefixReplay {
+        self.external().map_or_else(Default::default, |external| {
+            external.drafter.prefix_replay()
+        })
+    }
+
+    fn supports_paged_auxiliary_prefix_state(&self) -> bool {
+        self.external()
+            .is_some_and(|external| external.drafter.supports_prefix_state())
+    }
+
+    fn capture_paged_auxiliary_prefix_state(
+        &mut self,
+        sequence_id: usize,
+        cached_tokens: usize,
+    ) -> Result<Option<Arc<dyn crate::kv_cache::PagedAuxiliaryPrefixState>>> {
+        self.external().map_or(Ok(None), |external| {
+            external
+                .drafter
+                .capture_prefix_state(sequence_id, cached_tokens)
+        })
+    }
+
+    fn restore_paged_auxiliary_prefix_state(
+        &mut self,
+        sequence_id: usize,
+        cached_tokens: usize,
+        state: &dyn crate::kv_cache::PagedAuxiliaryPrefixState,
+    ) -> Result<()> {
+        let Some(external) = self.external() else {
+            inference_tensor::bail!("a drafter's prefix state restored without a drafter");
+        };
+        external
+            .drafter
+            .restore_prefix_state(sequence_id, cached_tokens, state)
+    }
+
+    fn export_paged_auxiliary_prefix_state(
+        &mut self,
+        state: &dyn crate::kv_cache::PagedAuxiliaryPrefixState,
+    ) -> Result<Option<crate::kv_cache::PagedAuxiliaryPrefixData>> {
+        self.external().map_or(Ok(None), |external| {
+            external.drafter.export_prefix_state(state)
+        })
+    }
+
+    fn import_paged_auxiliary_prefix_state(
+        &mut self,
+        data: &crate::kv_cache::PagedAuxiliaryPrefixData,
+    ) -> Result<Option<Arc<dyn crate::kv_cache::PagedAuxiliaryPrefixState>>> {
+        self.external().map_or(Ok(None), |external| {
+            external.drafter.import_prefix_state(data)
+        })
+    }
+
+    fn paged_auxiliary_prefix_signature(&self) -> Option<String> {
+        self.external()?.drafter.prefix_signature()
     }
 
     fn speculative_plan(
         &self,
-        _batch_size: usize,
+        batch_size: usize,
     ) -> Option<crate::speculative::SpeculativeBatchPlan> {
+        if let Some(external) = self.external() {
+            return Some(external.drafter.plan(batch_size));
+        }
         self.drafting()
             .map(|head| crate::speculative::SpeculativeBatchPlan::new(head.n_predict()))
     }
@@ -3499,6 +3758,9 @@ impl<A: LayerAttention, F: LayerFfn> crate::speculative::SpeculativeTargetMixin 
     fn take_speculative_graph_state(
         &self,
     ) -> Option<Box<dyn crate::speculative::SpeculativeGraphState>> {
+        if let Some(external) = self.external() {
+            return external.graph_state();
+        }
         self.drafting().and_then(|head| head.take_graph_state())
     }
 
@@ -3506,6 +3768,9 @@ impl<A: LayerAttention, F: LayerFfn> crate::speculative::SpeculativeTargetMixin 
         &self,
         state: &dyn crate::speculative::SpeculativeGraphState,
     ) -> Result<()> {
+        if let Some(external) = self.external() {
+            return external.install(state);
+        }
         self.drafting().map_or(Ok(()), |head| head.install(state))
     }
 
@@ -3518,6 +3783,9 @@ impl<A: LayerAttention, F: LayerFfn> crate::speculative::SpeculativeTargetMixin 
         &mut self,
         ctx: crate::speculative::SpeculativePrefillCtx<'_>,
     ) -> Result<()> {
+        if let Some(external) = self.external() {
+            return external.drafter.prefill(self, ctx);
+        }
         self.drafting().map_or(Ok(()), |head| {
             head.prefill(&|tokens| self.stack.embed(tokens), ctx)
         })
@@ -3527,6 +3795,9 @@ impl<A: LayerAttention, F: LayerFfn> crate::speculative::SpeculativeTargetMixin 
         &mut self,
         ctx: crate::speculative::SpeculativeProposeBatchCtx<'_>,
     ) -> Result<Option<crate::speculative::SpeculativeProposalBatch>> {
+        if let Some(external) = self.external() {
+            return external.drafter.propose(self, ctx, &self.stack.device);
+        }
         self.drafting().map_or(Ok(None), |head| {
             head.propose(&|tokens| self.stack.embed(tokens), &*self.lm_head, ctx)
         })
