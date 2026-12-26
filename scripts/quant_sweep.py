@@ -18,7 +18,7 @@ Usage:
 
 `refine` improves a recipe in place, priced in context (allocation investigation Run 29): each round every group one
 step up and down its ladder is quantized as an overlay of the current recipe and all are scored in one streamed pass
-(`quantize kld` with INFERENCE_STREAM_CANDIDATES) per base; a move is taken when its paired per-chunk KLD change
+over every base (`quantize kld --candidate`); a move is taken when its paired per-chunk KLD change
 beats twice its standard error and the recipe still fits, else the best up/down pairs are measured together.
 refine.json: {"rules": ["regex=type", ...], "groups": {"name": {"pattern": "regex", "ladder": ["q5_k", ...],
 "type": "q6_k"}}}; the groups' rules come first, then `rules`.
@@ -247,17 +247,16 @@ def paired(base_chunks, chunks):
 
 
 def score_candidates(base, overlays, kld_bases, work):
-    """Each overlay's chunk KLDs over `base` and the recipe's own, every base's chunks in turn, one pass a base."""
-    runs = [[] for _ in range(len(overlays) + 1)]
-    for i, kld_base in enumerate(kld_bases):
-        out = os.path.join(work, f"scores-{i}.json")
-        env = dict(os.environ, INFERENCE_STREAM_CANDIDATES=",".join(overlays), INFERENCE_STREAM_SCORES_OUT=out)
-        subprocess.run([CLI, "quantize", "kld", "-m", base, "--kld-base", kld_base], check=True, env=env,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        with open(out) as f:
-            for run, scored in zip(runs, json.load(f)):
-                run.extend(scored["chunk_klds"])
-    return runs
+    """Each overlay's chunk KLDs over `base`, after the recipe's own: every base's chunks in turn, all in one pass."""
+    out = os.path.join(work, "scores.json")
+    args = [CLI, "quantize", "kld", "-m", base, "--scores-out", out]
+    for kld_base in kld_bases:
+        args += ["--kld-base", kld_base]
+    for overlay in overlays:
+        args += ["--candidate", overlay]
+    subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(out) as f:
+        return [[kld for score in run["scores"] for kld in score["chunk_klds"]] for run in json.load(f)]
 
 
 def refine(args):

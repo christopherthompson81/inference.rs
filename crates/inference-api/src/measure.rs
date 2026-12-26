@@ -1,0 +1,237 @@
+//! Measurements over a model instead of serving it: its KL divergence from llama-perplexity bases, a base written from
+//! it, its linears' input Hessians. The model streams a layer at a time through the device from the host, so it may be
+//! larger than the device; one that cannot stream, or `Placement::Resident`, loads whole onto it.
+
+use std::path::Path;
+
+use inference_core::logits_reference::{KldTally, base_chunks};
+use inference_core::{GGUF_MULTI_FILE_DELIMITER, LayersNotStreamed, MODEL_RUN, report_kld_runs};
+use tracing::{info, warn};
+
+use crate::engine::{
+    Engine, EngineLoadError, EngineSpec, KldScoreConfig, MeasureConfig, ModelSelected,
+};
+use crate::engine_logits::{
+    KldBase, KldBaseJob, KldBaseWriter, KldRun, LogitsOutput, LogitsReference, PromptInput,
+    PromptLogits, PromptLogitsRequest,
+};
+use crate::operations::TokenizeRequest;
+
+/// How a measurement holds the model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// A layer at a time on the device; whole when the model does not stream.
+    #[default]
+    Streamed,
+    Resident,
+}
+
+/// How a loaded engine runs a base's chunks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScoringPath {
+    /// One prompt pass a chunk.
+    #[default]
+    Prompt,
+    /// The recorded rows through decode steps over a paged cache, each token fed as generation feeds its sampled ones.
+    Decode,
+}
+
+/// Loads `spec`'s model to measure what `config` names. `path` is how a model held whole scores.
+pub async fn measure(
+    spec: EngineSpec,
+    mut config: MeasureConfig,
+    placement: Placement,
+    path: ScoringPath,
+) -> anyhow::Result<()> {
+    if placement == Placement::Streamed {
+        if run_load(with_measurement(&spec, config.clone())?).await? {
+            return Ok(());
+        }
+        if let MeasureConfig::Hessians(hessians) = &config
+            && hessians.twin.is_some()
+        {
+            anyhow::bail!("a twin runs beside a streamed model, and this one does not stream");
+        }
+        warn!(
+            "This model does not build its layers one at a time to stream them; loading it whole."
+        );
+    }
+    match &mut config {
+        MeasureConfig::Hessians(hessians) => {
+            hessians.resident = true;
+            run_load(with_measurement(&spec, config)?).await?;
+        }
+        MeasureConfig::Score(score) => {
+            let runs = score_resident(&spec, score, path).await?;
+            report_kld_runs(&runs, score.scores_out.as_deref())?;
+        }
+        MeasureConfig::WriteBase(job) => {
+            let engine = Engine::load(spec).await?;
+            let written = write_base(&engine, job).await;
+            engine.shutdown().await.map_err(anyhow::Error::msg)?;
+            written?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs a load that measures or writes the model and ends with it; `false` when it was to stream a model that does not.
+pub async fn run_load(spec: EngineSpec) -> anyhow::Result<bool> {
+    match Engine::load(spec).await {
+        Ok(engine) => {
+            engine.shutdown().await.map_err(anyhow::Error::msg)?;
+            Ok(true)
+        }
+        Err(EngineLoadError::Load(error)) if error.is::<LayersNotStreamed>() => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn with_measurement(spec: &EngineSpec, config: MeasureConfig) -> anyhow::Result<EngineSpec> {
+    let mut spec = spec.clone();
+    *spec
+        .model
+        .as_mut()
+        .and_then(ModelSelected::measure_mut)
+        .ok_or_else(|| anyhow::anyhow!("only text and multimodal models are measured"))? =
+        Some(config);
+    Ok(spec)
+}
+
+// the model and each candidate in turn, each loaded whole
+async fn score_resident(
+    spec: &EngineSpec,
+    config: &KldScoreConfig,
+    path: ScoringPath,
+) -> anyhow::Result<Vec<KldRun>> {
+    let mut runs = Vec::with_capacity(1 + config.candidates.len());
+    for candidate in std::iter::once(None).chain(config.candidates.iter().map(Some)) {
+        let mut spec = spec.clone();
+        let mut name = MODEL_RUN.to_string();
+        if let Some(candidate) = candidate {
+            let Some(ModelSelected::GGUF {
+                quantized_filename, ..
+            }) = &mut spec.model
+            else {
+                anyhow::bail!("candidates are scored over a model loaded from GGUF");
+            };
+            name = candidate.display().to_string();
+            quantized_filename.push_str(GGUF_MULTI_FILE_DELIMITER);
+            quantized_filename.push_str(&candidate.canonicalize()?.to_string_lossy());
+        }
+        let engine = Engine::load(spec).await?;
+        let run = score_bases(&engine, name, &config.bases, path).await;
+        engine.shutdown().await.map_err(anyhow::Error::msg)?;
+        runs.push(run?);
+    }
+    Ok(runs)
+}
+
+/// A loaded engine's model scored against each base, named `name` in the result.
+pub async fn score_bases(
+    engine: &Engine,
+    name: String,
+    bases: &[impl AsRef<Path>],
+    path: ScoringPath,
+) -> anyhow::Result<KldRun> {
+    let bos = added_bos(engine).await?;
+    let mut run = KldRun {
+        name,
+        scores: Vec::with_capacity(bases.len()),
+    };
+    for base_path in bases {
+        let base_path = base_path.as_ref();
+        let mut base = KldBase::open(base_path)?;
+        let mut tally = KldTally::default();
+        for chunk in base_chunks(&base.tokens, base.n_ctx, bos) {
+            let reference = base.next_chunk()?;
+            let first = reference.first_row;
+            let decode_from = (path == ScoringPath::Decode).then_some(first);
+            let scored = score_chunk(engine, chunk, Some(reference), None, decode_from).await?;
+            let divergence = scored
+                .divergence
+                .ok_or_else(|| anyhow::anyhow!("prompt scoring returned no divergence"))?;
+            // token_logprobs[i] scores token i, the one row i - 1 predicts
+            let nll = -scored.token_logprobs[first + 1..first + 1 + divergence.kld.len()]
+                .iter()
+                .map(|l| f64::from(l.unwrap_or(f32::NAN)))
+                .sum::<f64>();
+            tally.add_chunk(divergence, nll);
+        }
+        run.scores.push(tally.finish(base_path, base.n_ctx)?);
+    }
+    Ok(run)
+}
+
+/// Writes a base from a loaded engine's model, its records encoded where the head computes them.
+pub async fn write_base(engine: &Engine, job: &KldBaseJob) -> anyhow::Result<()> {
+    let bos = added_bos(engine).await?;
+    let tokens = tokenize(engine, std::fs::read_to_string(&job.text)?).await?;
+    let tokens = job.cut(&tokens)?;
+    let mut writer = None;
+    for chunk in base_chunks(tokens, job.n_ctx, bos) {
+        let scored = score_chunk(engine, chunk, None, Some(job.n_ctx / 2), None).await?;
+        let records = scored
+            .records
+            .ok_or_else(|| anyhow::anyhow!("prompt scoring returned no records"))?;
+        let writer = match &mut writer {
+            Some(writer) => writer,
+            None => writer.insert(KldBaseWriter::create(
+                &job.output,
+                job.n_ctx,
+                scored.vocab_size,
+                tokens,
+            )?),
+        };
+        writer.write_records(&records)?;
+    }
+    if let Some(writer) = writer {
+        writer.finish()?;
+    }
+    info!(
+        "Wrote a base of {} chunks of {} tokens to `{}`.",
+        tokens.len() / job.n_ctx,
+        job.n_ctx,
+        job.output.display()
+    );
+    Ok(())
+}
+
+async fn score_chunk(
+    engine: &Engine,
+    tokens: Vec<u32>,
+    reference: Option<LogitsReference>,
+    record_from: Option<usize>,
+    decode_from: Option<usize>,
+) -> anyhow::Result<PromptLogits> {
+    engine
+        .prompt_logits(PromptLogitsRequest {
+            model: None,
+            prompt: PromptInput::Tokens(tokens),
+            output: LogitsOutput::Logprobs,
+            audio: Vec::new(),
+            record_from,
+            decode_from,
+            reference,
+        })
+        .await
+        .map_err(anyhow::Error::msg)
+}
+
+async fn tokenize(engine: &Engine, text: String) -> anyhow::Result<Vec<u32>> {
+    let request = TokenizeRequest {
+        model: None,
+        text,
+        add_special_tokens: true,
+    };
+    Ok(engine
+        .tokenize(request)
+        .await
+        .map_err(anyhow::Error::msg)?
+        .tokens)
+}
+
+// the BOS encoding adds, which llama-perplexity starts each chunk with
+async fn added_bos(engine: &Engine) -> anyhow::Result<Option<u32>> {
+    Ok(tokenize(engine, String::new()).await?.first().copied())
+}

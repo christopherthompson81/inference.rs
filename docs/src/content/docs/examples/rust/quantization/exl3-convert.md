@@ -35,7 +35,6 @@ async fn main() -> Result<()> {
     let bits = args.next().context(usage)?.parse()?;
     let codebook = args.next();
     ModelBuilder::new(model)
-        .with_force_cpu()
         .with_dtype(ModelDType::BF16)
         .with_calibration_file(calibration.into())
         .with_exl3_out(Exl3WriteConfig {
@@ -43,6 +42,7 @@ async fn main() -> Result<()> {
             bits,
             head_bits: None,
             codebook,
+            resident: false,
         })
         .with_logging()
         .build()

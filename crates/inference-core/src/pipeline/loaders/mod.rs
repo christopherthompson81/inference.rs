@@ -714,6 +714,9 @@ pub struct LoadOptions<'a> {
     /// An untied token embedding goes to pinned host memory the GPU gathers from over the bus, out of VRAM.
     pub embeddings_on_host: bool,
     pub moe_expert_cache: Option<usize>,
+    /// The model loads on `device` (the host) without its layers, which a measurement or an EXL3 write builds one at
+    /// a time on this one.
+    pub stream_device: Option<&'a Device>,
 }
 
 /// The `Loader` trait abstracts the loading process. The primary entrypoint is the
@@ -736,6 +739,7 @@ pub struct LoadOptions<'a> {
 ///     multi_row_decode: false,
 ///     embeddings_on_host: false,
 ///     moe_expert_cache: None,
+///     stream_device: None,
 /// };
 /// let pipeline = loader.load_model_from_hf(None, TokenSource::CacheToken, options).unwrap();
 /// ```

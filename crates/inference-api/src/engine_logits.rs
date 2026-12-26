@@ -1,7 +1,7 @@
 //! Scoring a prompt: the log-probability of each of its tokens, and on request the raw logits behind them.
 
 pub use inference_core::logits_reference::{
-    Divergence, KldBase, KldBaseJob, KldBaseWriter, LogitsReference, base_record,
+    Divergence, KldBase, KldBaseJob, KldBaseWriter, KldRun, KldScore, LogitsReference, base_record,
 };
 use inference_core::logits_reference::{
     ReferenceScorer, RowScorer, RowScorerHandle, base_records, divergence_rows, score_rows_host,

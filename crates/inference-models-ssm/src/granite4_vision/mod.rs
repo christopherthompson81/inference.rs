@@ -325,6 +325,10 @@ impl crate::model::BlockDiffusionMixin for Granite4VisionModel {}
 impl AnyMoeBaseModelMixin for Granite4VisionModel {}
 
 impl MultimodalModel for Granite4VisionModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        crate::model::NormalModel::layer_stream(&self.language_model)
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

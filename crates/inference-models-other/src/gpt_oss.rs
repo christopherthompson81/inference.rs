@@ -19,6 +19,9 @@ use crate::model::IsqModel;
 use crate::model::ModelForwardContext;
 use crate::model::NormalLoadingMetadata;
 use crate::model::NormalModel;
+use crate::model::{
+    BuildOn, LayerStream, OuterWeights, RunLayer, StackStream, one_by_one, unchanged,
+};
 use crate::{
     amoe::AnyMoeBaseModelMixin,
     attention::{AttentionDispatch, AttentionMask, SdpaParams, sinks_backend_supports},
@@ -667,7 +670,72 @@ impl DecoderLayer {
     }
 }
 
+fn rope(
+    cfg: &Config,
+    device: &Device,
+    is_gptx: bool,
+    dtype: DType,
+) -> Result<GptOssRotaryEmbeddingVariant> {
+    Ok(if let Some(rope_scaling) = &cfg.rope_scaling {
+        if rope_scaling.rope_type == "yarn" {
+            GptOssRotaryEmbeddingVariant::Yarn(Arc::new(GptOssRotaryEmbedding::new(
+                cfg.rope_theta,
+                cfg.head_dim(),
+                cfg.max_position_embeddings,
+                rope_scaling.factor,
+                rope_scaling.original_max_position_embeddings,
+                rope_scaling.beta_fast,
+                rope_scaling.beta_slow,
+                rope_scaling.truncate,
+                device,
+                dtype,
+            )?))
+        } else {
+            GptOssRotaryEmbeddingVariant::Standard(Arc::new(RotaryEmbedding::new(
+                cfg.rope_theta as f32,
+                cfg.head_dim(),
+                cfg.max_position_embeddings,
+                device,
+                is_gptx,
+                dtype,
+            )?))
+        }
+    } else {
+        GptOssRotaryEmbeddingVariant::Standard(Arc::new(RotaryEmbedding::new(
+            cfg.rope_theta as f32,
+            cfg.head_dim(),
+            cfg.max_position_embeddings,
+            device,
+            is_gptx,
+            dtype,
+        )?))
+    })
+}
+
+// one layer a run streams
+fn stream_layer(cfg: &Config, on: &BuildOn<'_>, is_gptx: bool, dtype: DType) -> Result<RunLayer> {
+    let layer_idx = on.unit.start;
+    let layer = DecoderLayer::new(
+        rope(cfg, on.device, is_gptx, dtype)?,
+        cfg,
+        on.vb_l.pp(layer_idx),
+        on.mapper,
+        layer_idx,
+        false,
+        None,
+        on.device.clone(),
+        &on.mapper.get_comm_for(layer_idx)?,
+    )?;
+    let window = cfg.sliding_window.filter(|_| layer.self_attn.is_sliding);
+    Ok(Box::new(move |xs, run| {
+        let mask = run.mask(window)?;
+        layer.forward(xs, &mask, &mut run.cache(), layer_idx, &mut run.ctx)
+    }))
+}
+
 pub struct Model {
+    // where a run builds the layers one at a time, and none are loaded
+    stream: Option<StackStream>,
     embed_tokens: Arc<dyn QuantMethod>,
     layers: Vec<DecoderLayer>,
     norm: RmsNorm,
@@ -711,48 +779,14 @@ impl Model {
             let device = mapper
                 .device_for(layer_idx, false)
                 .unwrap_or(&normal_loading_metadata.real_device);
-
-            let rope = if let Some(rope_scaling) = &cfg.rope_scaling {
-                if rope_scaling.rope_type == "yarn" {
-                    GptOssRotaryEmbeddingVariant::Yarn(Arc::new(GptOssRotaryEmbedding::new(
-                        cfg.rope_theta,
-                        cfg.head_dim(),
-                        cfg.max_position_embeddings,
-                        rope_scaling.factor,
-                        rope_scaling.original_max_position_embeddings,
-                        rope_scaling.beta_fast,
-                        rope_scaling.beta_slow,
-                        rope_scaling.truncate,
-                        device,
-                        vb_m.dtype(),
-                    )?))
-                } else {
-                    GptOssRotaryEmbeddingVariant::Standard(Arc::new(RotaryEmbedding::new(
-                        cfg.rope_theta as f32,
-                        cfg.head_dim(),
-                        cfg.max_position_embeddings,
-                        device,
-                        is_gptx,
-                        vb_m.dtype(),
-                    )?))
-                }
-            } else {
-                GptOssRotaryEmbeddingVariant::Standard(Arc::new(RotaryEmbedding::new(
-                    cfg.rope_theta as f32,
-                    cfg.head_dim(),
-                    cfg.max_position_embeddings,
-                    device,
-                    is_gptx,
-                    vb_m.dtype(),
-                )?))
-            };
-            ropes.insert(device.location(), rope);
+            ropes.insert(device.location(), rope(cfg, device, is_gptx, dtype)?);
         }
 
         let vb_l = vb_m.pp("layers");
+        let streamed = crate::decoder::layers_streamed();
 
         let layers: Vec<DecoderLayer> = NiceProgressBar::<_, 'b'>(
-            0..cfg.num_hidden_layers,
+            0..if streamed { 0 } else { cfg.num_hidden_layers },
             "Loading repeating layers",
             &normal_loading_metadata.multi_progress,
         )
@@ -809,6 +843,29 @@ impl Model {
             embed_tokens.clone()
         };
 
+        let stream = streamed.then(|| {
+            let (norm, build_cfg) = (norm.clone(), cfg.clone());
+            StackStream {
+                units: one_by_one(cfg.num_hidden_layers),
+                vb_l: vb_l.clone(),
+                build: Box::new(move |on| stream_layer(&build_cfg, on, is_gptx, dtype)),
+                weights: OuterWeights {
+                    vocab_size: cfg.vocab_size,
+                    hidden_size: cfg.hidden_size,
+                    quantization_config: None,
+                    embed_prefix: Some(vb_m.pp("embed_tokens").prefix()),
+                    head_prefix: (!cfg.tie_word_embeddings).then(|| vb.pp("lm_head").prefix()),
+                },
+                device: normal_loading_metadata.real_device.clone(),
+                dtype,
+                embed_tokens: embed_tokens.clone(),
+                embedded: unchanged(),
+                norm: Box::new(move |xs| norm.forward(&xs)),
+                lm_head: lm_head.clone(),
+                finish: unchanged(),
+            }
+        });
+
         let head_dim = cfg.head_dim();
         let cfg_metadata = ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
@@ -834,6 +891,7 @@ impl Model {
             .collect();
 
         Ok(Self {
+            stream,
             embed_tokens,
             layers,
             norm,
@@ -1055,6 +1113,10 @@ impl crate::speculative::SpeculativeTargetMixin for Model {
 }
 
 impl NormalModel for Model {
+    fn layer_stream(&self) -> Option<&dyn LayerStream> {
+        self.stream.as_ref().map(|stream| stream as _)
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

@@ -249,6 +249,10 @@ impl Qwen3_5Model {
 impl crate::model::BlockDiffusionMixin for Qwen3_5Model {}
 
 impl MultimodalModel for Qwen3_5Model {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        crate::model::NormalModel::layer_stream(&self.text)
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         NormalModel::supports_packed_prefill(&self.text)
     }

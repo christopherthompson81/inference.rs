@@ -1,9 +1,10 @@
 //! A tiny random-weight Qwen3.8-Flash-Next (qwen4exp) checkpoint: hyper-connections, a sigmoid GDN gate and PLE.
 
 use inference::{
-    LogitsOutput, LogitsReference, Model, ModelDType, PagedCacheType, PromptInput,
-    PromptLogitsRequest, TextModelBuilder,
+    HessiansConfig, LogitsOutput, LogitsReference, MeasureConfig, Model, ModelDType,
+    PagedCacheType, PromptInput, PromptLogitsRequest, TextModelBuilder,
 };
+use inference_api::engine_logits::KldBaseJob;
 use inference_models_qwen::qwen3_5::{Qwen3_5TextModel, TextConfig, config::PleHash};
 use inference_nn::paged_attention::AttentionImplementation;
 
@@ -1698,7 +1699,7 @@ async fn flash_next_isq_load_and_a_reload_of_its_uqff_decode_alike() -> anyhow::
 // chunk's token ids, QSA attending densely): the base it writes in BF16 sits no further from the F32 model than the
 // resident BF16 model on the GPU does (this random checkpoint amplifies BF16 error).
 async fn flash_next_streams_its_layers_as_the_resident_model_scores() -> anyhow::Result<()> {
-    use inference_nn::logits_reference::{KldBase, KldBaseJob};
+    use inference_nn::logits_reference::KldBase;
     if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
         return Ok(());
     }
@@ -1706,21 +1707,18 @@ async fn flash_next_streams_its_layers_as_the_resident_model_scores() -> anyhow:
     let dir = tempfile::tempdir()?;
     let text = dir.path().join("text.txt");
     std::fs::write(&text, STREAM_TEXT.repeat(STREAM_TEXT_REPEATS))?;
-    let job = dir.path().join("job");
-    KldBaseJob {
-        text,
+    let base_path = dir.path().join("base.kld");
+    let job = KldBaseJob {
+        text: text.clone(),
         n_ctx: STREAM_CTX,
         chunks: STREAM_CHUNKS,
-    }
-    .write(&job)?;
-    let base_path = dir.path().join("base.kld");
+        output: base_path.clone(),
+    };
     let path = checkpoint.path().to_string_lossy().to_string();
     // the streamed GDN kernels run BF16
     TextModelBuilder::new(&path)
         .with_dtype(ModelDType::BF16)
-        .with_force_cpu()
-        .with_calibration_file(job)
-        .with_hessians_out(base_path.clone())
+        .with_measurement(MeasureConfig::WriteBase(job))
         .build()
         .await?;
     let mut base = KldBase::open(&base_path)?;
@@ -1734,9 +1732,10 @@ async fn flash_next_streams_its_layers_as_the_resident_model_scores() -> anyhow:
     let hessians = dir.path().join("hessians");
     TextModelBuilder::new(&path)
         .with_dtype(ModelDType::BF16)
-        .with_force_cpu()
-        .with_calibration_file(dir.path().join("text.txt"))
-        .with_hessians_out(hessians.clone())
+        .with_measurement(MeasureConfig::Hessians(HessiansConfig::new(
+            text,
+            hessians.clone(),
+        )))
         .build()
         .await?;
     let head = inference_tensor::safetensors::load(

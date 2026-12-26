@@ -187,6 +187,10 @@ impl crate::model::BlockDiffusionMixin for GraniteSpeechModel {}
 impl AnyMoeBaseModelMixin for GraniteSpeechModel {}
 
 impl MultimodalModel for GraniteSpeechModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        crate::model::NormalModel::layer_stream(&self.language_model)
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

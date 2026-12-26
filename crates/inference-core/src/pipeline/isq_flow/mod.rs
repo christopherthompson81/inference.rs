@@ -5,14 +5,16 @@
 
 mod drive;
 mod exl3_write;
+mod measure;
 mod online;
 mod plan;
 
 pub(crate) use drive::{
     CalibrationCtx, CalibrationDrive, EmbeddingCalibrationDrive, MultimodalCalibrationDrive,
-    NormalCalibrationDrive, added_bos, resolve_imatrix_map, write_hessians,
+    NormalCalibrationDrive, added_bos, resolve_imatrix_map,
 };
-pub(crate) use exl3_write::Exl3Source;
+pub(crate) use measure::{CheckpointFiles, MeasureOverlays, StreamCandidate};
+pub use measure::{MODEL_RUN, report_kld_runs};
 pub use online::CalibrationStatus;
 pub(crate) use online::{apply_calibration, begin_calibration, calibration_status};
 pub(crate) use plan::{
@@ -44,9 +46,9 @@ pub(crate) struct FinishIsqLoad<'a> {
     pub in_situ_quant: Option<IsqType>,
     pub imatrix: Option<&'a PathBuf>,
     pub calibration_file: Option<&'a PathBuf>,
-    pub hessians_out: Option<&'a PathBuf>,
+    pub measure: Option<&'a super::isq::MeasureConfig>,
     pub exl3_out: Option<&'a super::isq::Exl3WriteConfig>,
-    pub exl3_source: Option<Exl3Source<'a>>,
+    pub source: CheckpointFiles<'a>,
     pub calibration: CalibrationCtx<'a>,
     pub uqff: Option<UqffArtifact<'a>>,
 }
@@ -60,38 +62,25 @@ pub(crate) fn finish_isq_load(inputs: FinishIsqLoad<'_>) -> Result<Option<Vec<Pa
         in_situ_quant,
         imatrix,
         calibration_file,
-        hessians_out,
+        measure,
         exl3_out,
-        exl3_source,
+        source,
         calibration,
         uqff,
     } = inputs;
     plan.validate_tracked_selection(&modules)?;
-    if let (Some(config), Some(calibration_file), Some(source)) =
-        (exl3_out, calibration_file, &exl3_source)
-    {
-        exl3_write::write_exl3(
-            drive,
-            &modules,
-            calibration_file,
-            config,
-            source,
-            &calibration,
-        )?;
-        for module in modules {
-            module.ct.resolve()?;
+    let calibrated = match (exl3_out, calibration_file, measure) {
+        (Some(config), Some(file), _) => {
+            exl3_write::write_exl3(drive, &modules, file, config, &source, &calibration)?;
+            true
         }
-        return Ok(None);
-    }
-    if let (Some(dir), Some(calibration_file)) = (hessians_out, calibration_file) {
-        write_hessians(
-            drive,
-            &modules,
-            calibration_file,
-            dir,
-            &calibration,
-            exl3_source.as_ref().map(|s| s.weights),
-        )?;
+        (_, _, Some(config)) => {
+            measure::measure(drive, &modules, config, &source, &calibration)?;
+            true
+        }
+        _ => false,
+    };
+    if calibrated {
         for module in modules {
             module.ct.resolve()?;
         }

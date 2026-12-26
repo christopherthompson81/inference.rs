@@ -31,6 +31,7 @@ pub mod lora_adapters;
 #[doc(hidden)]
 pub mod lora_routing;
 #[doc(hidden)]
+pub mod measure;
 pub mod media_source;
 pub mod model_inventory;
 pub mod model_manager;

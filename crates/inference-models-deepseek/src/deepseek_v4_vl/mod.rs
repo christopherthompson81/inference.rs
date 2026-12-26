@@ -215,6 +215,10 @@ impl AnyMoeBaseModelMixin for DeepSeekV4VlModel {}
 inference_nn::delegate_speculative_target!(DeepSeekV4VlModel, text: crate::deepseek_v4::DeepseekV4);
 
 impl MultimodalModel for DeepSeekV4VlModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        crate::model::NormalModel::layer_stream(&self.text)
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

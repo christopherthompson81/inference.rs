@@ -254,6 +254,10 @@ impl crate::speculative::SpeculativeTargetMixin for Idefics3Model {}
 impl crate::model::BlockDiffusionMixin for Idefics3Model {}
 
 impl MultimodalModel for Idefics3Model {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text_model.layer_stream()
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         self.text_model.supports_packed_prefill()
     }

@@ -842,6 +842,10 @@ impl crate::model::BlockDiffusionMixin for NemotronTranscribeModel {}
 impl AnyMoeBaseModelMixin for NemotronTranscribeModel {}
 
 impl MultimodalModel for NemotronTranscribeModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        crate::model::NormalModel::layer_stream(&self.text)
+    }
+
     fn word_timestamps(
         &self,
         audio: &inference_audio::AudioInput,

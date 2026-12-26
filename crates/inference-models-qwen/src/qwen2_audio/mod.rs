@@ -193,6 +193,10 @@ impl crate::model::BlockDiffusionMixin for Qwen2AudioModel {}
 impl AnyMoeBaseModelMixin for Qwen2AudioModel {}
 
 impl MultimodalModel for Qwen2AudioModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

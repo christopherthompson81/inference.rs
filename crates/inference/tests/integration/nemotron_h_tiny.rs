@@ -5,11 +5,14 @@
 //! statistics for every expert projection, and its MTP head drafts on the CPU without changing greedy output.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use inference::{
-    ChatRequest, GgufModelBuilder, IsqType, ModelDType, PromptInput, PromptLogitsRequest,
-    RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder,
+    ChatRequest, GgufModelBuilder, IsqType, KldScoreConfig, MeasureConfig, ModelDType, PromptInput,
+    PromptLogitsRequest, RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder,
 };
+use inference_api::engine_logits::{KldBaseJob, KldRun};
+use inference_api::measure::{ScoringPath, score_bases};
 use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, Normal};
@@ -67,9 +70,6 @@ const WEIGHT_STD: f32 = 0.2;
 const WEIGHT_SEED: u64 = 0x6e65_6d6f;
 const MAX_LEN: usize = 6;
 const CONVERTED_GGUF: &str = "converted.gguf";
-// the streamed scorer's candidate overlays and per-run score report (as quant_sweep.py sets them)
-const STREAM_CANDIDATES_ENV: &str = "INFERENCE_STREAM_CANDIDATES";
-const STREAM_SCORES_OUT_ENV: &str = "INFERENCE_STREAM_SCORES_OUT";
 // the second MoE layer's experts, which the streamed stack fuses into its third block
 const LATE_EXPERTS: &str = r"^blk\.4\.ffn_up_exps\.weight$";
 // a candidate scored over the model and the same tensors written into a file of their own agree to f32 noise
@@ -85,7 +85,7 @@ const STREAM_CTX: usize = 48;
 const STREAM_CHUNKS: usize = 3;
 // mean KL divergence between an F32 base streamed through the GPU and the F32 model on the host: ~7.6e-6 measured,
 // 8.2e-5 with the Mamba blocks' output 1% off
-const STREAMED_KLD_TOLERANCE: f32 = 2e-5;
+const STREAMED_KLD_TOLERANCE: f64 = 2e-5;
 const LOGPROB_TOLERANCE: f32 = 1e-4;
 // cuBLAS and the paged attention kernels add up in other orders than the CPU's, and a long prompt's chunked scan
 // multiplies in TF32 (0.0026 from the CPU over 128 states)
@@ -973,25 +973,20 @@ async fn a_converted_latent_moe_gguf_scores_as_its_checkpoint() -> anyhow::Resul
     converted_gguf_scores_as_its_checkpoint(Target::CpuLatent.shape()).await
 }
 
-// a host load streams its blocks through the GPU a block at a time (each Mamba or attention mixer with the MoE or MLP
+// a measuring load streams its blocks through the device a block at a time (each Mamba or attention mixer with the MoE or MLP
 // after it), from the checkpoint or its converted GGUF, writing a KL divergence base the host model scores alike
 async fn streamed_base_matches_the_host_model(from_gguf: bool) -> anyhow::Result<()> {
-    use inference_nn::logits_reference::{KldBase, KldBaseJob};
-    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
-        return Ok(());
-    }
     let checkpoint = checkpoint_with(Shape::BASE)?;
     let dir = tempfile::tempdir()?;
     let text = dir.path().join("text.txt");
     std::fs::write(&text, STREAM_TEXT.repeat(STREAM_TEXT_REPEATS))?;
-    let job = dir.path().join("job");
-    KldBaseJob {
+    let base_path = dir.path().join("base.kld");
+    let job = MeasureConfig::WriteBase(KldBaseJob {
         text,
         n_ctx: STREAM_CTX,
         chunks: STREAM_CHUNKS,
-    }
-    .write(&job)?;
-    let base_path = dir.path().join("base.kld");
+        output: base_path.clone(),
+    });
     let path = checkpoint.path().to_string_lossy().to_string();
     if from_gguf {
         let source = inference_gguf::hf_convert::HfGgufSource::open(
@@ -1010,78 +1005,32 @@ async fn streamed_base_matches_the_host_model(from_gguf: bool) -> anyhow::Result
         GgufModelBuilder::new(dir.path().to_string_lossy(), vec![CONVERTED_GGUF])
             .with_tok_model_id(&path)
             .with_dtype(ModelDType::F32)
-            .with_force_cpu()
-            .with_calibration_file(job)
-            .with_hessians_out(base_path.clone())
+            .with_measurement(job)
             .build()
             .await?;
     } else {
         TextModelBuilder::new(&path)
             .with_dtype(ModelDType::F32)
-            .with_force_cpu()
-            .with_calibration_file(job)
-            .with_hessians_out(base_path.clone())
+            .with_measurement(job)
             .build()
             .await?;
     }
-    let mut base = KldBase::open(&base_path)?;
-    anyhow::ensure!(
-        base.n_chunk == STREAM_CHUNKS,
-        "{} chunks written",
-        base.n_chunk
-    );
     let host = TextModelBuilder::new(&path)
         .with_dtype(ModelDType::F32)
         .with_force_cpu()
         .build()
         .await?;
-    // each chunk ran from the BOS where encoding adds one, as llama-perplexity's do
-    let bos = host
-        .tokenize(inference_api::operations::TokenizeRequest {
-            model: None,
-            text: String::new(),
-            add_special_tokens: true,
-        })
-        .await?
-        .tokens
-        .first()
-        .copied();
-    let chunks = base
-        .tokens
-        .chunks(base.n_ctx)
-        .map(|chunk| {
-            let mut chunk = chunk.to_vec();
-            if let Some(bos) = bos {
-                chunk[0] = bos;
-            }
-            chunk
-        })
-        .collect::<Vec<_>>();
-    let mut kld = Vec::new();
-    for chunk in &chunks {
-        let scored = host
-            .prompt_logits(PromptLogitsRequest {
-                output: inference::LogitsOutput::Logprobs,
-                reference: Some(base.next_chunk()?),
-                record_from: None,
-                decode_from: None,
-                model: None,
-                prompt: PromptInput::Tokens(chunk.clone()),
-                audio: Vec::new(),
-            })
-            .await?;
-        kld.extend(
-            scored
-                .divergence
-                .ok_or_else(|| anyhow::anyhow!("no divergence"))?
-                .kld,
-        );
-    }
-    anyhow::ensure!(!kld.is_empty(), "no rows scored");
-    let mean = kld.iter().sum::<f32>() / kld.len() as f32;
+    let run = score_bases(&host, String::new(), &[base_path], ScoringPath::Prompt).await?;
+    let score = &run.scores[0];
     anyhow::ensure!(
-        mean < STREAMED_KLD_TOLERANCE,
-        "the streamed base sits {mean} from the host model"
+        score.chunk_klds.len() == STREAM_CHUNKS,
+        "{} chunks written",
+        score.chunk_klds.len()
+    );
+    anyhow::ensure!(
+        score.kld < STREAMED_KLD_TOLERANCE,
+        "the streamed base sits {} from the host model",
+        score.kld
     );
     Ok(())
 }
@@ -1090,9 +1039,6 @@ async fn streamed_base_matches_the_host_model(from_gguf: bool) -> anyhow::Result
 // several checkpoint layers, and a candidate names the checkpoint's
 #[tokio::test]
 async fn a_late_layer_candidate_scores_as_its_whole_file() -> anyhow::Result<()> {
-    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
-        return Ok(());
-    }
     let checkpoint = checkpoint_with(Shape::BASE)?;
     let dir = tempfile::tempdir()?;
     let path = checkpoint.path().to_string_lossy().to_string();
@@ -1129,50 +1075,42 @@ async fn a_late_layer_candidate_scores_as_its_whole_file() -> anyhow::Result<()>
     )?;
     let text = dir.path().join("text.txt");
     std::fs::write(&text, STREAM_TEXT.repeat(STREAM_TEXT_REPEATS))?;
-    let job = dir.path().join("job");
-    inference_nn::logits_reference::KldBaseJob {
-        text,
-        n_ctx: STREAM_CTX,
-        chunks: STREAM_CHUNKS,
-    }
-    .write(&job)?;
     let base = dir.path().join("base.kld");
-    let stream = |gguf: &str, calibration: std::path::PathBuf, out: std::path::PathBuf| {
+    let load = |gguf: &str| {
         GgufModelBuilder::new(dir.path().to_string_lossy(), vec![gguf.to_string()])
             .with_tok_model_id(&path)
             .with_dtype(ModelDType::F32)
-            .with_force_cpu()
-            .with_calibration_file(calibration)
-            .with_hessians_out(out)
+    };
+    let job = KldBaseJob {
+        text,
+        n_ctx: STREAM_CTX,
+        chunks: STREAM_CHUNKS,
+        output: base.clone(),
+    };
+    load(CONVERTED_GGUF)
+        .with_measurement(MeasureConfig::WriteBase(job))
+        .build()
+        .await?;
+    let score = async |gguf: &str, candidates: Vec<PathBuf>| -> anyhow::Result<Vec<KldRun>> {
+        let scores = dir.path().join("scores.json");
+        let config = KldScoreConfig {
+            bases: vec![base.clone()],
+            candidates,
+            scores_out: Some(scores.clone()),
+        };
+        load(gguf)
+            .with_measurement(MeasureConfig::Score(config))
             .build()
+            .await?;
+        Ok(serde_json::from_str(&std::fs::read_to_string(scores)?)?)
     };
-    stream(CONVERTED_GGUF, job, base.clone()).await?;
-    let scores = |name: &str| -> anyhow::Result<Vec<Vec<f64>>> {
-        let report: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join(name))?)?;
-        report
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("no runs in {name}"))?
-            .iter()
-            .map(|run| {
-                serde_json::from_value::<Vec<f64>>(run["chunk_klds"].clone()).map_err(Into::into)
-            })
-            .collect()
-    };
-    // SAFETY: this test's process reads them only in the loads below
-    unsafe {
-        std::env::set_var(STREAM_CANDIDATES_ENV, dir.path().join("overlay.gguf"));
-        std::env::set_var(STREAM_SCORES_OUT_ENV, dir.path().join("candidates.json"));
-    }
-    stream(CONVERTED_GGUF, base.clone(), dir.path().join("scratch-a")).await?;
-    // SAFETY: as above
-    unsafe {
-        std::env::remove_var(STREAM_CANDIDATES_ENV);
-        std::env::set_var(STREAM_SCORES_OUT_ENV, dir.path().join("whole.json"));
-    }
-    stream("whole.gguf", base, dir.path().join("scratch-b")).await?;
-    let (candidates, whole) = (scores("candidates.json")?, scores("whole.json")?);
-    let (candidate, whole) = (&candidates[1], &whole[0]);
+    let overlay = dir.path().join("overlay.gguf");
+    let candidates = score(CONVERTED_GGUF, vec![overlay]).await?;
+    let whole = score("whole.gguf", Vec::new()).await?;
+    let (candidate, whole) = (
+        &candidates[1].scores[0].chunk_klds,
+        &whole[0].scores[0].chunk_klds,
+    );
     anyhow::ensure!(
         candidate.iter().sum::<f64>() > 0.0,
         "the candidate scores as the model: {candidate:?}"

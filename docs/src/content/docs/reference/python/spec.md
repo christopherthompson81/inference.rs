@@ -170,6 +170,22 @@ An EXL3 model to write from a calibration file, laid out as exllamav3's converte
 | `codebook` | `str \| None` | optional |
 | `head_bits` | `float \| None` | optional |
 | `output` | `str` | required |
+| `resident` | `bool \| None` | optional |
+
+
+## `HessiansConfig`
+
+Each linear's input Hessian over a calibration text, `<key>.safetensors` each in exllamav3's `--hessians` layout.
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `calibration_file` | `str` | required |
+| `chunk_size` | `int \| None` | `1024` |
+| `output` | `str` | required |
+| `per_expert` | `bool \| None` | optional |
+| `resident` | `bool \| None` | optional |
+| `twin` | `str \| None` | optional |
+| `twin_free_routes` | `bool \| None` | optional |
 
 
 ## `IsqOrganization`
@@ -180,6 +196,27 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | --- | --- |
 | `IsqOrganization.DEFAULT` | `'default'` |
 | `IsqOrganization.MOQE` | `'moqe'` |
+
+
+## `KldBaseJob`
+
+A KL-divergence base to write: the text, the tokens a chunk, the most chunks and the file.
+
+| Field | Type |
+| --- | --- |
+| `chunks` | `int` |
+| `n_ctx` | `int` |
+| `output` | `str` |
+| `text` | `str` |
+
+
+## `KldScoreConfig`
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `bases` | `list[str]` | required |
+| `candidates` | `list[str] \| None` | optional |
+| `scores_out` | `str \| None` | optional |
 
 
 ## `LoraAdapterSpec`
@@ -272,6 +309,36 @@ WebSocket-based MCP server for real-time bidirectional communication
 | `timeout_secs` | `int \| None` | optional |
 | `type` | `Literal['WebSocket']` | `'WebSocket'` |
 | `url` | `str` | required |
+
+
+## `MeasureConfig`
+
+One of: `Union[MeasureConfig0, MeasureConfig1, MeasureConfig2]`.
+
+
+## `MeasureConfig0`
+
+| Field | Type |
+| --- | --- |
+| `hessians` | `HessiansConfig` |
+
+
+## `MeasureConfig1`
+
+The model streamed a layer at a time through the load's device and scored against KL-divergence bases.
+
+| Field | Type |
+| --- | --- |
+| `score` | `KldScoreConfig` |
+
+
+## `MeasureConfig2`
+
+The model streamed as for `score`, its logits recorded as a new base.
+
+| Field | Type |
+| --- | --- |
+| `write_base` | `KldBaseJob` |
 
 
 ## `MmprojSelection`
@@ -372,7 +439,6 @@ Select a GGUF model.
 | --- | --- | --- |
 | `calibration_file` | `str \| None` | optional |
 | `dtype` | `ModelDType \| None` | `ModelDType.AUTO` |
-| `hessians_out` | `str \| None` | optional |
 | `hf_cache_path` | `str \| None` | optional |
 | `imatrix` | `str \| None` | optional |
 | `lora_adapters` | `list[LoraAdapterSpec] \| None` | optional |
@@ -384,6 +450,7 @@ Select a GGUF model.
 | `max_image_length` | `int \| None` | optional |
 | `max_num_images` | `int \| None` | optional |
 | `max_seq_len` | `int \| None` | `4096` |
+| `measure` | `MeasureConfig \| None` | optional |
 | `mmproj_filename` | `str \| None` | optional |
 | `mmproj_selection` | `MmprojSelection \| None` | optional |
 | `organization` | `IsqOrganization \| None` | optional |
@@ -473,13 +540,13 @@ Select a plain model, without quantization or adapters
 | `dtype` | `ModelDType \| None` | `ModelDType.AUTO` |
 | `exl3_out` | `Exl3WriteConfig \| None` | optional |
 | `from_uqff` | `str \| None` | optional |
-| `hessians_out` | `str \| None` | optional |
 | `hf_cache_path` | `str \| None` | optional |
 | `imatrix` | `str \| None` | optional |
 | `matformer_config_path` | `str \| None` | optional |
 | `matformer_slice_name` | `str \| None` | optional |
 | `max_batch_size` | `int \| None` | `1` |
 | `max_seq_len` | `int \| None` | `4096` |
+| `measure` | `MeasureConfig \| None` | optional |
 | `model_id` | `str` | required |
 | `organization` | `IsqOrganization \| None` | optional |
 | `quant` | `str \| None` | optional |
@@ -498,7 +565,6 @@ Select a model for running via auto loader
 | `dtype` | `ModelDType \| None` | `ModelDType.AUTO` |
 | `exl3_out` | `Exl3WriteConfig \| None` | optional |
 | `from_uqff` | `str \| None` | optional |
-| `hessians_out` | `str \| None` | optional |
 | `hf_cache_path` | `str \| None` | optional |
 | `imatrix` | `str \| None` | optional |
 | `matformer_config_path` | `str \| None` | optional |
@@ -508,6 +574,7 @@ Select a model for running via auto loader
 | `max_image_length` | `int \| None` | optional |
 | `max_num_images` | `int \| None` | optional |
 | `max_seq_len` | `int \| None` | `4096` |
+| `measure` | `MeasureConfig \| None` | optional |
 | `model_id` | `str` | required |
 | `organization` | `IsqOrganization \| None` | optional |
 | `quant` | `str \| None` | optional |

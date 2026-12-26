@@ -355,6 +355,10 @@ impl crate::speculative::SpeculativeTargetMixin for Mistral3Model {}
 impl crate::model::BlockDiffusionMixin for Mistral3Model {}
 
 impl MultimodalModel for Mistral3Model {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text_model.layer_stream()
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         true
     }

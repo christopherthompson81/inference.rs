@@ -549,7 +549,108 @@ pub struct Exl3WriteConfig {
     pub head_bits: Option<f64>,
     #[serde(default)]
     pub codebook: Option<String>,
+    /// Load the model whole onto its device; unset, it loads on the host and its layers stream through the device.
+    #[serde(default)]
+    pub resident: bool,
 }
+
+/// What a load measures over the model in place of serving it.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Clone, Debug, serde::Serialize, inference_json::FromJson)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasureConfig {
+    Hessians(HessiansConfig),
+    /// The model streamed a layer at a time through the load's device and scored against KL-divergence bases.
+    Score(KldScoreConfig),
+    /// The model streamed as for `score`, its logits recorded as a new base.
+    WriteBase(inference_nn::logits_reference::KldBaseJob),
+}
+
+/// Each linear's input Hessian over a calibration text, `<key>.safetensors` each in exllamav3's `--hessians` layout.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Clone, Debug, serde::Serialize, inference_json::FromJson)]
+#[serde(deny_unknown_fields)]
+pub struct HessiansConfig {
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub calibration_file: PathBuf,
+    /// The directory written.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub output: PathBuf,
+    /// Tokens the model reads at once, besides the BOS.
+    #[serde(default = "default_calibration_chunk")]
+    #[cfg_attr(feature = "utoipa", schema(default = default_calibration_chunk))]
+    pub chunk_size: usize,
+    /// Each routed expert's own Hessian for its gate and up projections, in place of the shared expert's for all.
+    #[serde(default)]
+    pub per_expert: bool,
+    /// A GGUF quantization of the model run beside it: Hessians of its inputs, with their cross moment with the
+    /// drift from the model's (GPTAQ). Streamed loads of a GGUF only.
+    #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub twin: Option<PathBuf>,
+    /// The twin's experts take the routes of its own router, not the model's.
+    #[serde(default)]
+    pub twin_free_routes: bool,
+    /// Load the model whole onto its device; unset, it loads on the host and its layers stream through the device.
+    #[serde(default)]
+    pub resident: bool,
+}
+
+pub const DEFAULT_CALIBRATION_CHUNK: usize = 1024;
+
+fn default_calibration_chunk() -> usize {
+    DEFAULT_CALIBRATION_CHUNK
+}
+
+impl HessiansConfig {
+    pub fn new(calibration_file: PathBuf, output: PathBuf) -> Self {
+        Self {
+            calibration_file,
+            output,
+            chunk_size: DEFAULT_CALIBRATION_CHUNK,
+            per_expert: false,
+            twin: None,
+            twin_free_routes: false,
+            resident: false,
+        }
+    }
+}
+
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Clone, Debug, Default, serde::Serialize, inference_json::FromJson)]
+#[serde(deny_unknown_fields)]
+pub struct KldScoreConfig {
+    /// llama-perplexity KL-divergence bases, all scored in one pass over the model.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<String>))]
+    pub bases: Vec<PathBuf>,
+    /// Overlay GGUFs (`quantize gguf --only`), each scored as the model with its tensors in place of the model's.
+    #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<String>))]
+    pub candidates: Vec<PathBuf>,
+    /// The JSON file the scores go to: one entry for the model and each candidate, each with a score a base.
+    #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub scores_out: Option<PathBuf>,
+}
+
+impl MeasureConfig {
+    /// Whether the load streams the layers through its device instead of putting the model there.
+    pub fn streams(&self) -> bool {
+        !matches!(self, Self::Hessians(HessiansConfig { resident: true, .. }))
+    }
+}
+
+/// The error of a streamed load whose model does not build its layers one at a time; a resident one may still run.
+#[derive(Debug, Clone, Copy)]
+pub struct LayersNotStreamed;
+
+impl std::fmt::Display for LayersNotStreamed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this model does not build its layers one at a time to stream them; load it whole (`--resident`)")
+    }
+}
+
+impl std::error::Error for LayersNotStreamed {}
 
 #[derive(Clone, Debug, Default, serde::Serialize, inference_json::FromJson)]
 #[serde(from = "UqffWriteSpec")]

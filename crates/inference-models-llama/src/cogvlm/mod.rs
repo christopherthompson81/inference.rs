@@ -8,7 +8,7 @@ use inference_quant::{
     Convolution, QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarBuilder,
 };
 use inference_tensor::{
-    D, DType, DeviceLocation, Result, Tensor,
+    D, DType, Device, DeviceLocation, Result, Tensor,
     nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, Module},
 };
 
@@ -16,7 +16,7 @@ use crate::{
     attention::{AttentionDispatch, AttentionMask, FlashParams, Sdpa, SdpaParams},
     decoder::{
         CausalLm, DecoderStack, LayerAttention, LayerBuilder, LayerFfn, LayerLoad, MlpKind,
-        ModuleNames, NormKind, NormNames, StackShape,
+        ModuleNames, NormKind, NormNames, StackShape, build_layer,
     },
     device_map::per_layer_device,
     kv_cache::KvCache,
@@ -589,24 +589,21 @@ impl LayerBuilder for ExpertLayers<'_> {
     }
 }
 
-pub fn load(
-    cfg: &CogVlmConfig,
-    vb: ShardedVarBuilder,
-    normal_loading_metadata: NormalLoadingMetadata,
-    attention_mechanism: AttentionImplementation,
-) -> Result<ImageTextModel<ExpertAttention, ExpertMlp>> {
-    let tower_vb = vb
-        .clone()
-        .without_lora_registry()
-        .set_device(normal_loading_metadata.real_device.clone());
-    let tower = CogVlmTower::new(cfg, &tower_vb.pp(TEXT).pp(TOWER))?;
-    let layer_windows = vec![None; cfg.num_hidden_layers];
-    let shape = StackShape {
+fn rope(cfg: &CogVlmConfig, device: &Device) -> Result<SectionedRotaryEmbedding> {
+    let sections = [RopeSection {
+        dim: cfg.head_dim(),
+        theta: cfg.rope_theta(),
+    }];
+    SectionedRotaryEmbedding::new(&sections, device)
+}
+
+fn stack_shape<'a>(cfg: &'a CogVlmConfig, layer_windows: &'a [Option<usize>]) -> StackShape<'a> {
+    StackShape {
         vocab_size: cfg.vocab_size,
         hidden_size: cfg.hidden_size,
         embed_dim: None,
         rms_norm_eps: cfg.rms_norm_eps,
-        layer_windows: &layer_windows,
+        layer_windows,
         loops: Default::default(),
         window_keeps_prompt: false,
         tie_word_embeddings: cfg.tie_word_embeddings,
@@ -623,23 +620,47 @@ pub fn load(
         lm_head_bias: false,
         streams: None,
         head_weights: Default::default(),
-    };
+    }
+}
+
+pub fn load(
+    cfg: &CogVlmConfig,
+    vb: ShardedVarBuilder,
+    normal_loading_metadata: NormalLoadingMetadata,
+    attention_mechanism: AttentionImplementation,
+) -> Result<ImageTextModel<ExpertAttention, ExpertMlp>> {
+    let tower_vb = vb
+        .clone()
+        .without_lora_registry()
+        .set_device(normal_loading_metadata.real_device.clone());
+    let tower = CogVlmTower::new(cfg, &tower_vb.pp(TEXT).pp(TOWER))?;
+    let layer_windows = vec![None; cfg.num_hidden_layers];
+    let shape = stack_shape(cfg, &layer_windows);
     let loading_isq = normal_loading_metadata.loading_isq;
-    let sections = [RopeSection {
-        dim: cfg.head_dim(),
-        theta: cfg.rope_theta(),
-    }];
-    let stack = DecoderStack::new_with(
+    let rebuild = {
+        let cfg = cfg.clone();
+        Box::new(move |load: &LayerLoad<'_>, vb: ShardedVarBuilder| {
+            let rope = Arc::new(rope(&cfg, load.device)?);
+            let builder = ExpertLayers {
+                cfg: &cfg,
+                ropes: HashMap::from([(load.device.location(), rope)]),
+            };
+            let layer_windows = vec![None; cfg.num_hidden_layers];
+            build_layer(&builder, &stack_shape(&cfg, &layer_windows), load, vb)
+        })
+    };
+    let stack = DecoderStack::new_rebuilding(
         shape,
         vb.pp(TEXT),
         None,
         normal_loading_metadata,
         &attention_mechanism,
+        rebuild,
         |mapper, device| {
             Ok(ExpertLayers {
                 cfg,
                 ropes: per_layer_device(mapper, cfg.num_hidden_layers, device, |device| {
-                    SectionedRotaryEmbedding::new(&sections, device)
+                    rope(cfg, device)
                 })?,
             })
         },

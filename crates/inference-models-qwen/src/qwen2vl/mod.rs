@@ -605,6 +605,10 @@ inference_nn::delegate_speculative_target!(@generic [V: QwenVlVision] QwenVlMode
 impl<V: QwenVlVision> crate::model::BlockDiffusionMixin for QwenVlModel<V> {}
 
 impl<V: QwenVlVision> MultimodalModel for QwenVlModel<V> {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         true
     }

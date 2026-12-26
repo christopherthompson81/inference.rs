@@ -825,6 +825,10 @@ impl crate::speculative::SpeculativeTargetMixin for Model {}
 impl crate::model::BlockDiffusionMixin for Model {}
 
 impl MultimodalModel for Model {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.lm.layer_stream()
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         true
     }

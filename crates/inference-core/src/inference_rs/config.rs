@@ -129,6 +129,12 @@ pub trait LoaderSource: Send + Sync {
     fn identity(&self) -> String {
         String::new()
     }
+
+    /// Whether the load measures or writes the model a layer at a time through its device (see
+    /// [`LoadOptions::stream_device`]).
+    fn streams_layers(&self) -> bool {
+        false
+    }
 }
 
 /// Configuration for recreating a model loader when reloading an unloaded model.
@@ -262,16 +268,22 @@ impl ModelLoaderConfig {
         loader: &dyn Loader,
         mtp_runtime: MtpRuntimeConfig,
     ) -> anyhow::Result<Arc<tokio::sync::Mutex<dyn Pipeline + Send + Sync>>> {
+        let streams = self.source.streams_layers();
         let options = LoadOptions {
             dtype: &self.dtype,
-            device: &self.device,
+            device: if streams { &Device::Cpu } else { &self.device },
+            stream_device: streams.then_some(&self.device),
             silent: self.silent,
             mapper: self.device_map_setting.clone(),
             in_situ_quant: self.isq,
-            paged_attn_config: self.paged_attn_config.map(|mut config| {
-                config.draft_head_isq = self.mtp_config.as_ref().and_then(|mtp| mtp.drafter_isq);
-                config
-            }),
+            paged_attn_config: self
+                .paged_attn_config
+                .filter(|_| !streams)
+                .map(|mut config| {
+                    config.draft_head_isq =
+                        self.mtp_config.as_ref().and_then(|mtp| mtp.drafter_isq);
+                    config
+                }),
             multi_row_decode: true,
             embeddings_on_host: self.embeddings_on_host,
             moe_expert_cache: self.moe_expert_cache,

@@ -10,9 +10,12 @@ use tracing::{info, warn};
 use inference_api::{
     Engine, EngineSpec, asr_gguf,
     engine::{
-        IsqType, ModelSelected, NormalLoaderType, RuntimeSpec, UqffWriteConfig, expand_isq_value,
+        HessiansConfig, IsqType, KldScoreConfig, MeasureConfig, ModelDType, ModelSelected,
+        NormalLoaderType, PagedCacheSpec, RuntimeSpec, UqffWriteConfig, expand_isq_value,
     },
+    engine_logits::{KldBase, KldBaseJob},
     gguf_requantize, hidream_gguf, initialize_logging,
+    measure::{Placement, ScoringPath, measure, run_load},
     uqff::{QuantPolicy, resolve_model_source},
 };
 
@@ -30,16 +33,12 @@ use crate::args::{
 // between a split GGUF's shards in one argument, as `-f` takes them
 const GGUF_SHARD_SEPARATOR: &str = ";";
 const MIB: f64 = (1u64 << 20) as f64;
-// a streamed EXL3 write holds the model on the host, its layers built on the GPU one at a time
-const HOST_DEVICE: &str = "cpu";
 const GGUF_EXTENSION: &str = "gguf";
 // a KLD base's chunks are 512 tokens by default; the paged cache a quantized-cache score runs through takes a few
 const KLD_PAGED_CONTEXT: usize = 4096;
 // tokens past a chunk's the paged cache is sized for: the planner's context comes out a block short of what it is asked
 const KLD_PAGED_SLACK: usize = 64;
 const REPORT_HESSIANS_ENV: &str = "INFERENCE_GPTQ_REPORT_HESSIANS";
-// the Hessian directory a scoring run names but never writes
-const KLD_SCRATCH_DIR: &str = "inference-kld";
 
 /// Extract ISQ values from the QuantizeModelType
 fn get_isq_values(model_type: &QuantizeModelType) -> &[String] {
@@ -362,7 +361,6 @@ fn report_requantize(output: &Path, summary: &gguf_requantize::RequantizeSummary
     );
 }
 
-/// Converts a `.cimatrix` to llama.cpp's imatrix under a GGUF's tensor names.
 /// Loading with `exl3_out` set writes the EXL3 model; the engine is shut down once it has.
 pub async fn run_exl3_quantize(options: Exl3QuantizeOptions, global: GlobalOptions) -> Result<()> {
     initialize_logging();
@@ -382,12 +380,13 @@ pub async fn run_exl3_quantize(options: Exl3QuantizeOptions, global: GlobalOptio
         from_uqff: None,
         imatrix: None,
         calibration_file: Some(options.calibration_file),
-        hessians_out: None,
+        measure: None,
         exl3_out: Some(inference_api::engine::Exl3WriteConfig {
             output: options.output_path,
             bits: options.bits,
             head_bits: options.head_bits,
             codebook: options.codebook,
+            resident: options.resident,
         }),
         max_edge: None,
         max_seq_len: inference_api::engine::AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
@@ -401,7 +400,30 @@ pub async fn run_exl3_quantize(options: Exl3QuantizeOptions, global: GlobalOptio
     let model = resolve_model_source(model, &global.token_source, false, QuantPolicy::GgufInput)
         .await?
         .model;
-    let spec = EngineSpec {
+    let mut spec = measuring_spec(model, options.device, &global);
+    if !run_load(spec.clone()).await? {
+        warn!(
+            "This model does not build its layers one at a time to stream them; loading it whole."
+        );
+        if let Some(ModelSelected::Run {
+            exl3_out: Some(config),
+            ..
+        }) = &mut spec.model
+        {
+            config.resident = true;
+        }
+        run_load(spec).await?;
+    }
+    Ok(())
+}
+
+// an engine over `model` that holds one sequence and no cache beside it
+fn measuring_spec(
+    model: ModelSelected,
+    device: Option<String>,
+    global: &GlobalOptions,
+) -> EngineSpec {
+    EngineSpec {
         model: Some(model),
         model_id: None,
         runtime: RuntimeSpec {
@@ -409,70 +431,94 @@ pub async fn run_exl3_quantize(options: Exl3QuantizeOptions, global: GlobalOptio
             prefix_cache_n: Some(0),
             paged_attn: Some(false),
             token_source: Some(global.token_source.to_string()),
-            device: (!options.resident).then(|| HOST_DEVICE.to_string()),
+            device,
             ..Default::default()
         },
         ..Default::default()
-    };
-    let engine = Engine::load(spec).await?;
-    engine.shutdown().await.map_err(anyhow::Error::msg)?;
-    Ok(())
+    }
 }
 
-/// Score against a KL-divergence base, or with `--text` write one, through the streamed load that collects Hessians.
+fn placement(resident: bool) -> Placement {
+    if resident {
+        Placement::Resident
+    } else {
+        Placement::Streamed
+    }
+}
+
+/// Score against KL-divergence bases, or with `--text` write one.
 pub async fn run_kld(options: KldOptions, global: GlobalOptions) -> Result<()> {
-    if options.resident {
-        return run_kld_resident(options, global).await;
-    }
-    let Some(text) = options.text else {
-        // a base given as the calibration file is scored against, writing nothing
-        return run_hessians(
-            HessiansOptions {
-                model_id: options.model_id,
-                calibration_file: options.kld_base,
-                output_path: std::env::temp_dir().join(KLD_SCRATCH_DIR),
-            },
-            global,
-        )
-        .await;
+    initialize_logging();
+    let dtype = options.dtype.unwrap_or(if options.resident {
+        ModelDType::Auto
+    } else {
+        ModelDType::BF16
+    });
+    let model = measured_model(options.model_id, options.tok_model_id, dtype, &global).await?;
+    let paged = options.cache_type.is_some() || options.decode;
+    let (config, n_ctx) = match options.text {
+        Some(text) => {
+            let [output] = &options.kld_base[..] else {
+                anyhow::bail!("`--text` writes one `--kld-base`");
+            };
+            let job = KldBaseJob {
+                text,
+                n_ctx: options.ctx,
+                chunks: options.chunks,
+                output: output.clone(),
+            };
+            (MeasureConfig::WriteBase(job), options.ctx)
+        }
+        None => {
+            let mut longest = 0;
+            for base in &options.kld_base {
+                longest = longest.max(KldBase::open(base)?.n_ctx);
+            }
+            let score = KldScoreConfig {
+                bases: options.kld_base,
+                candidates: options.candidate,
+                scores_out: options.scores_out,
+            };
+            (MeasureConfig::Score(score), longest)
+        }
     };
-    // a base job given as the calibration file writes the base where the Hessians would go
-    let job_path =
-        std::env::temp_dir().join(format!("{KLD_SCRATCH_DIR}-job-{}", std::process::id()));
-    inference_api::engine_logits::KldBaseJob {
-        text,
-        n_ctx: options.ctx,
-        chunks: options.chunks,
-    }
-    .write(&job_path)?;
-    let written = run_hessians(
-        HessiansOptions {
-            model_id: options.model_id,
-            calibration_file: job_path.clone(),
-            output_path: options.kld_base,
-        },
-        global,
-    )
-    .await;
-    let _ = std::fs::remove_file(&job_path);
-    written
+    let mut spec = measuring_spec(model, options.device, &global);
+    spec.runtime.residual_activations = options.residual_activations;
+    // a paged cache would take the memory the full logits need, unless its storage is what is measured or decode
+    // steps score (generation's path); then it is sized for a chunk
+    spec.runtime.paged_attn = Some(paged);
+    spec.runtime.paged_cache = PagedCacheSpec {
+        context_len: paged.then(|| (n_ctx + KLD_PAGED_SLACK).max(KLD_PAGED_CONTEXT)),
+        cache_type: options.cache_type.unwrap_or_default(),
+        ..Default::default()
+    };
+    let path = if options.decode {
+        ScoringPath::Decode
+    } else {
+        ScoringPath::Prompt
+    };
+    measure(spec, config, placement(options.resident), path).await
 }
 
-// `model_id` (a GGUF file or a model) in BF16, streamed through `calibration` (and where it writes) when given
-fn bf16_model(model_id: String, streamed: Option<(PathBuf, PathBuf)>) -> ModelSelected {
-    let (calibration_file, hessians_out) = streamed.unzip();
+// `model_id` (a GGUF file or a model) resolved to load in `dtype`
+async fn measured_model(
+    model_id: String,
+    tok_model_id: Option<String>,
+    dtype: ModelDType,
+    global: &GlobalOptions,
+) -> Result<ModelSelected> {
     // a split GGUF's shards `;`-separated, in one directory
     let shards = model_id
         .split(GGUF_SHARD_SEPARATOR)
         .map(Path::new)
         .collect::<Vec<_>>();
     let gguf = shards[0];
-    if shards
+    let model = if shards
         .iter()
         .all(|shard| shard.is_file() && shard.extension().is_some_and(|e| e == GGUF_EXTENSION))
     {
         ModelSelected::GGUF {
-            tok_model_id: None,
+            tok_model_id,
             quantized_model_id: gguf
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
@@ -486,16 +532,17 @@ fn bf16_model(model_id: String, streamed: Option<(PathBuf, PathBuf)>) -> ModelSe
             quant: None,
             tokenizer_json: None,
             mmproj_filename: None,
-            mmproj_selection: inference_api::engine::MmprojSelection::Given,
+            // a multimodal-only architecture loads with the projector published beside its file
+            mmproj_selection: inference_api::engine::MmprojSelection::Any,
             lora_adapters: Vec::new(),
             lora_runtime_config: None,
-            dtype: inference_api::engine::ModelDType::BF16,
+            dtype,
             topology: None,
             organization: None,
             write_uqff: None,
             imatrix: None,
-            calibration_file: calibration_file.clone(),
-            hessians_out: hessians_out.clone(),
+            calibration_file: None,
+            measure: None,
             max_edge: None,
             max_seq_len: inference_api::engine::AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
             max_batch_size: inference_api::engine::AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
@@ -510,15 +557,14 @@ fn bf16_model(model_id: String, streamed: Option<(PathBuf, PathBuf)>) -> ModelSe
             model_id,
             quant: None,
             tokenizer_json: None,
-            // the host's auto dtype is f32, twice what a streamed model holds in RAM
-            dtype: inference_api::engine::ModelDType::BF16,
+            dtype,
             topology: None,
             organization: None,
             write_uqff: None,
             from_uqff: None,
             imatrix: None,
-            calibration_file,
-            hessians_out,
+            calibration_file: None,
+            measure: None,
             exl3_out: None,
             max_edge: None,
             max_seq_len: inference_api::engine::AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
@@ -529,222 +575,43 @@ fn bf16_model(model_id: String, streamed: Option<(PathBuf, PathBuf)>) -> ModelSe
             matformer_config_path: None,
             matformer_slice_name: None,
         }
-    }
+    };
+    Ok(
+        resolve_model_source(model, &global.token_source, false, QuantPolicy::GgufInput)
+            .await?
+            .model,
+    )
 }
 
-/// `--resident`: the model loaded whole onto its device, its prompt scoring writing the base over `--text` or scoring
-/// against it, reported as the streamed scoring does.
-async fn run_kld_resident(options: KldOptions, global: GlobalOptions) -> Result<()> {
-    use inference_api::engine_logits::{
-        KldBase, KldBaseWriter, LogitsOutput, PromptInput, PromptLogitsRequest,
-    };
-    use inference_api::operations::TokenizeRequest;
-    initialize_logging();
-    let mut model = bf16_model(options.model_id, None);
-    if let ModelSelected::GGUF { dtype, .. } | ModelSelected::Run { dtype, .. } = &mut model {
-        *dtype = options.dtype;
-    }
-    // a multimodal-only architecture (Muse Glimmer) loads with the projector published beside its file
-    if let ModelSelected::GGUF {
-        mmproj_selection,
-        tok_model_id,
-        ..
-    } = &mut model
-    {
-        *mmproj_selection = inference_api::engine::MmprojSelection::Any;
-        *tok_model_id = options.tok_model_id.clone();
-    }
-    let model = resolve_model_source(model, &global.token_source, false, QuantPolicy::GgufInput)
-        .await?
-        .model;
-    // a chunk's tokens: the base's when scoring against one
-    let n_ctx = match &options.text {
-        Some(_) => options.ctx,
-        None => KldBase::open(&options.kld_base)?.n_ctx,
-    };
-    let paged = options.cache_type.is_some() || options.decode;
-    let spec = EngineSpec {
-        model: Some(model),
-        model_id: None,
-        runtime: RuntimeSpec {
-            max_seqs: Some(1),
-            prefix_cache_n: Some(0),
-            // one sequence at a time; a paged cache would take the memory the full logits need, unless its storage is
-            // what is measured or decode steps score (generation's path), then sized for a chunk
-            paged_attn: Some(paged),
-            paged_cache: inference_api::engine::PagedCacheSpec {
-                context_len: paged.then(|| (n_ctx + KLD_PAGED_SLACK).max(KLD_PAGED_CONTEXT)),
-                cache_type: options.cache_type.unwrap_or_default(),
-                ..Default::default()
-            },
-            token_source: Some(global.token_source.to_string()),
-            device: options.device.clone(),
-            residual_activations: options.residual_activations,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let engine = Engine::load(spec).await?;
-    let tokenize = |text: String| TokenizeRequest {
-        model: None,
-        text,
-        add_special_tokens: true,
-    };
-    // llama-perplexity starts each chunk with the BOS where encoding adds one
-    let bos = engine
-        .tokenize(tokenize(String::new()))
-        .await
-        .map_err(anyhow::Error::msg)?
-        .tokens
-        .first()
-        .copied();
-    // the base's records (each chunk's second half) encoded where the head computes them, so no chunk's full logits
-    // are held: at a 262K vocabulary a 16K chunk's are 17 GB
-    let score = |tokens: Vec<u32>,
-                 reference: Option<inference_api::engine_logits::LogitsReference>| {
-        PromptLogitsRequest {
-            model: None,
-            prompt: PromptInput::Tokens(tokens),
-            output: LogitsOutput::Logprobs,
-            audio: Vec::new(),
-            record_from: reference.is_none().then_some(n_ctx / 2),
-            decode_from: reference
-                .as_ref()
-                .filter(|_| options.decode)
-                .map(|reference| reference.first_row),
-            reference,
-        }
-    };
-    let chunk_of = |chunk: &[u32]| {
-        let mut chunk = chunk.to_vec();
-        if let Some(bos) = bos {
-            chunk[0] = bos;
-        }
-        chunk
-    };
-    if let Some(text) = options.text {
-        let tokens = engine
-            .tokenize(tokenize(std::fs::read_to_string(&text)?))
-            .await
-            .map_err(anyhow::Error::msg)?
-            .tokens;
-        let n_chunk = options.chunks.min(tokens.len() / options.ctx);
-        anyhow::ensure!(
-            n_chunk > 0,
-            "{} holds {} tokens, less than one chunk of {}",
-            text.display(),
-            tokens.len(),
-            options.ctx
-        );
-        let tokens = &tokens[..n_chunk * options.ctx];
-        let mut writer = None;
-        for chunk in tokens.chunks(options.ctx) {
-            let scored = engine
-                .prompt_logits(score(chunk_of(chunk), None))
-                .await
-                .map_err(anyhow::Error::msg)?;
-            let vocab = scored.vocab_size;
-            let records = scored
-                .records
-                .ok_or_else(|| anyhow::anyhow!("prompt scoring returned no records"))?;
-            let writer = match &mut writer {
-                Some(writer) => writer,
-                None => writer.insert(KldBaseWriter::create(
-                    &options.kld_base,
-                    options.ctx,
-                    vocab,
-                    tokens,
-                )?),
-            };
-            writer.write_records(&records)?;
-        }
-        writer.expect("at least one chunk").finish()?;
-        info!(
-            "Wrote a base of {n_chunk} chunks of {} tokens to `{}`.",
-            options.ctx,
-            options.kld_base.display()
-        );
-    } else {
-        let mut base = KldBase::open(&options.kld_base)?;
-        let chunks = base
-            .tokens
-            .chunks(base.n_ctx)
-            .map(chunk_of)
-            .collect::<Vec<_>>();
-        let (mut klds, mut same, mut nll, mut nll_base) = (Vec::new(), 0usize, 0f64, 0f64);
-        for chunk in chunks {
-            let reference = base.next_chunk()?;
-            let first = reference.first_row;
-            let scored = engine
-                .prompt_logits(score(chunk, Some(reference)))
-                .await
-                .map_err(anyhow::Error::msg)?;
-            let divergence = scored
-                .divergence
-                .ok_or_else(|| anyhow::anyhow!("prompt scoring returned no divergence"))?;
-            let rows = divergence.kld.len();
-            // token_logprobs[i] scores token i, the one row i - 1 predicts
-            nll -= scored.token_logprobs[first + 1..first + 1 + rows]
-                .iter()
-                .map(|l| f64::from(l.unwrap_or(f32::NAN)))
-                .sum::<f64>();
-            nll_base -= divergence
-                .reference_logprobs
-                .iter()
-                .map(|&l| f64::from(l))
-                .sum::<f64>();
-            same += divergence.same_top.iter().filter(|&&s| s).count();
-            klds.extend(divergence.kld);
-        }
-        let n = f64::from(u32::try_from(klds.len())?);
-        let mean = klds.iter().map(|&k| f64::from(k)).sum::<f64>() / n;
-        klds.sort_by(f32::total_cmp);
-        let pick = |hundredths: usize| klds[(klds.len() - 1) * hundredths / 100];
-        info!(
-            "KLD over {} positions ({} chunks of {}{}): mean {mean:.5}, median {:.5}, p99 {:.4}, same top {:.2}%, \
-             PPL {:.4} (base {:.4})",
-            klds.len(),
-            base.n_chunk,
-            base.n_ctx,
-            if options.decode { ", decode steps" } else { "" },
-            pick(50),
-            pick(99),
-            100.0 * f64::from(u32::try_from(same)?) / n,
-            (nll / n).exp(),
-            (nll_base / n).exp()
-        );
-    }
-    engine.shutdown().await.map_err(anyhow::Error::msg)?;
-    Ok(())
-}
-
+/// Collect a model's Hessians over a calibration text.
 pub async fn run_hessians(options: HessiansOptions, global: GlobalOptions) -> Result<()> {
     initialize_logging();
-    let model = bf16_model(
+    let model = measured_model(
         options.model_id,
-        Some((options.calibration_file, options.output_path)),
-    );
-    let model = resolve_model_source(model, &global.token_source, false, QuantPolicy::GgufInput)
-        .await?
-        .model;
-    let spec = EngineSpec {
-        model: Some(model),
-        model_id: None,
-        runtime: RuntimeSpec {
-            max_seqs: Some(1),
-            prefix_cache_n: Some(0),
-            paged_attn: Some(false),
-            token_source: Some(global.token_source.to_string()),
-            device: Some(HOST_DEVICE.to_string()),
-            ..Default::default()
-        },
-        ..Default::default()
+        options.tok_model_id,
+        ModelDType::BF16,
+        &global,
+    )
+    .await?;
+    let config = HessiansConfig {
+        calibration_file: options.calibration_file,
+        output: options.output_path,
+        chunk_size: options.chunk_size,
+        per_expert: options.per_expert,
+        twin: options.twin,
+        twin_free_routes: options.twin_free_routes,
+        resident: options.resident,
     };
-    let engine = Engine::load(spec).await?;
-    engine.shutdown().await.map_err(anyhow::Error::msg)?;
-    Ok(())
+    measure(
+        measuring_spec(model, options.device, &global),
+        MeasureConfig::Hessians(config),
+        placement(options.resident),
+        ScoringPath::Prompt,
+    )
+    .await
 }
 
+/// Converts a `.cimatrix` to llama.cpp's imatrix under a GGUF's tensor names.
 pub fn run_imatrix_convert(options: ImatrixConvertOptions) -> Result<()> {
     initialize_logging();
     let mapping = gguf_requantize::cimatrix_for_gguf(&options.cimatrix, &options.gguf)?;

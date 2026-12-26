@@ -20,7 +20,10 @@ use inference_nn::{
     },
     layers::{Activation, RmsNorm, contains_tensor_or_uqff, embedding_with_legacy_tied_uqff},
     mhc::{HyperConnection, HyperHead, unweighted_rms_norm},
-    model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
+    model::{
+        BuildOn, IsqModel, LayerSite, ModelForwardContext, NormalLoadingMetadata, NormalModel,
+        OuterWeights, RunLayer, StackStream, one_by_one, unchanged,
+    },
     moe::{ExpertProjNames, MoEExperts, MoEExpertsConfig},
     ops::{TopKLastDimOp, clamped_silu_mul},
     paged_attention::{
@@ -2299,6 +2302,26 @@ impl DeepseekV4SparseMoe {
     }
 }
 
+// a layer's rotaries, over its own keys and the compressed ones
+fn rotaries(cfg: &DeepseekV4Config, device: &Device) -> Result<[Dsv4Rotary; 2]> {
+    let main = Dsv4RopeSpec::Default {
+        theta: cfg.main_rope_theta(),
+    };
+    let dim = cfg.qk_rope_head_dim();
+    Ok([
+        Dsv4Rotary::new(dim, main, device)?,
+        Dsv4Rotary::new(dim, cfg.compress_rope_params(), device)?,
+    ])
+}
+
+fn into_streams(embeds: &Tensor, streams: usize) -> Result<Tensor> {
+    let (b, s, hidden) = embeds.dims3()?;
+    embeds
+        .unsqueeze(2)?
+        .expand((b, s, streams, hidden))?
+        .contiguous()
+}
+
 pub(crate) struct DeepseekV4Layer {
     pub(crate) attn_hc: HyperConnection,
     pub(crate) ffn_hc: HyperConnection,
@@ -2309,6 +2332,167 @@ pub(crate) struct DeepseekV4Layer {
 }
 
 impl DeepseekV4Layer {
+    fn load(
+        cfg: &DeepseekV4Config,
+        kind: Dsv4LayerKind,
+        naming: Naming,
+        site: LayerSite<'_>,
+    ) -> Result<Self> {
+        let LayerSite {
+            vb: vb_l,
+            mapper,
+            layer_idx,
+            device,
+            loading_isq,
+            attention,
+        } = site;
+        let comm = mapper.get_comm_for(layer_idx)?;
+        let vb_l_nm = mapper.set_device(layer_idx, vb_l.clone(), false);
+        let vb_l_q = mapper.set_device(layer_idx, vb_l.clone(), loading_isq);
+
+        let (attn_hc, ffn_hc) = if naming.upstream {
+            (
+                HyperConnection::load(
+                    cfg.hidden_size,
+                    cfg.hc_mult,
+                    cfg.hc_sinkhorn_iters,
+                    cfg.hc_eps,
+                    cfg.rms_norm_eps,
+                    &vb_l_nm,
+                    Some("hc_attn"),
+                )?,
+                HyperConnection::load(
+                    cfg.hidden_size,
+                    cfg.hc_mult,
+                    cfg.hc_sinkhorn_iters,
+                    cfg.hc_eps,
+                    cfg.rms_norm_eps,
+                    &vb_l_nm,
+                    Some("hc_ffn"),
+                )?,
+            )
+        } else {
+            (
+                HyperConnection::load(
+                    cfg.hidden_size,
+                    cfg.hc_mult,
+                    cfg.hc_sinkhorn_iters,
+                    cfg.hc_eps,
+                    cfg.rms_norm_eps,
+                    &vb_l_nm.pp("attn_hc"),
+                    None,
+                )?,
+                HyperConnection::load(
+                    cfg.hidden_size,
+                    cfg.hc_mult,
+                    cfg.hc_sinkhorn_iters,
+                    cfg.hc_eps,
+                    cfg.rms_norm_eps,
+                    &vb_l_nm.pp("ffn_hc"),
+                    None,
+                )?,
+            )
+        };
+
+        let input_layernorm = RmsNorm::new(
+            cfg.hidden_size,
+            cfg.rms_norm_eps,
+            vb_l_nm.pp(naming.attn_norm_name()),
+        )?;
+        let post_attention_layernorm = RmsNorm::new(
+            cfg.hidden_size,
+            cfg.rms_norm_eps,
+            vb_l_nm.pp(naming.ffn_norm_name()),
+        )?;
+        let paged_attn = match attention {
+            AttentionImplementation::Eager => None,
+            AttentionImplementation::PagedAttention => {
+                Some(PagedAttention::new(cfg.head_dim, &device, None)?)
+            }
+        };
+        let self_attn = DeepseekV4Attention::load(
+            cfg,
+            layer_idx,
+            kind,
+            vb_l_q.pp(naming.attn_name()),
+            naming,
+            paged_attn,
+        )?;
+        let mlp = DeepseekV4SparseMoe::load(
+            cfg,
+            cfg.is_hash_layer(layer_idx),
+            vb_l_q.pp(naming.mlp_name()),
+            device.clone(),
+            &comm,
+            loading_isq,
+            naming,
+        )?;
+
+        Ok(Self {
+            attn_hc,
+            ffn_hc,
+            input_layernorm,
+            post_attention_layernorm,
+            self_attn,
+            mlp,
+        })
+    }
+
+    // the residual streams `(batch, tokens, streams, hidden)`
+    fn forward(
+        &self,
+        streams: &Tensor,
+        input_ids_flat: &Tensor,
+        image_mask: Option<&Tensor>,
+        attend: impl FnOnce(&DeepseekV4Attention, &Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let (collapsed, attn_mix) = self.attn_hc.pre_collapse(streams)?;
+        let attn_out = attend(&self.self_attn, &self.input_layernorm.forward(&collapsed)?)?;
+        let streams = self.attn_hc.post_merge(&attn_out, streams, &attn_mix)?;
+        let (collapsed, ffn_mix) = self.ffn_hc.pre_collapse(&streams)?;
+        let normed = self.post_attention_layernorm.forward(&collapsed)?;
+        let mlp_out = self.mlp.forward(&normed, input_ids_flat, image_mask)?;
+        self.ffn_hc.post_merge(&mlp_out, &streams, &ffn_mix)
+    }
+
+    // the layer a run streams: a hash layer routes by its token ids
+    fn streamed(cfg: &DeepseekV4Config, on: &BuildOn<'_>, naming: Naming) -> Result<RunLayer> {
+        let layer_idx = on.unit.start;
+        let kinds = cfg.resolved_layer_kinds()?;
+        let site = on.site(layer_idx);
+        let layer = Self::load(cfg, kinds[layer_idx], naming, site)?;
+        let [main, compress] = rotaries(cfg, on.device)?;
+        let by_id = cfg.is_hash_layer(layer_idx);
+        Ok(Box::new(move |xs, run| {
+            let ids = match run.ids {
+                Some(rows) => Tensor::new(rows.concat(), run.device)?,
+                None if by_id => {
+                    inference_tensor::bail!("a layer routed by token ids streams with them")
+                }
+                None => Tensor::zeros(run.batch * run.tokens, DType::U32, run.device)?,
+            };
+            let mut cache = run.cache();
+            let mut pool =
+                inference_nn::kv_cache::Dsv4CompressorPool::new(kinds.clone(), run.batch);
+            let (offsets, slots) = (vec![0; run.batch], (0..run.batch).collect::<Vec<_>>());
+            layer.forward(xs, &ids, None, |attn, xn| {
+                attn.forward(
+                    xn,
+                    &offsets,
+                    &slots,
+                    &main,
+                    &compress,
+                    Some(&mut cache),
+                    Some(&mut pool),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            })
+        }))
+    }
+
     /// What ISQ leaves alone, under the checkpoint's names; `with_projections` where it takes the experts alone.
     pub(crate) fn add_residual(&self, uvb: &UnVarBuilder, naming: Naming, with_projections: bool) {
         if naming.upstream {
@@ -2347,6 +2531,8 @@ pub(crate) struct Dsv4PendingPromptTail {
 }
 
 pub struct DeepseekV4 {
+    // where a run builds the layers one at a time, and none are loaded
+    stream: Option<StackStream>,
     naming: Naming,
     embed_tokens: Arc<dyn QuantMethod>,
     pub(crate) layers: Vec<DeepseekV4Layer>,
@@ -2433,20 +2619,23 @@ impl DeepseekV4 {
         };
 
         let layer_kinds = cfg.resolved_layer_kinds()?;
-        let rope_dim = cfg.qk_rope_head_dim();
-        let main_spec = Dsv4RopeSpec::Default {
-            theta: cfg.main_rope_theta(),
-        };
-        let compress_spec = cfg.compress_rope_params();
-
         let vb_layers = vb_root.pp("layers");
+        let streamed = crate::decoder::layers_streamed();
+        let loaded = if streamed { 0 } else { layer_kinds.len() };
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let mut main_rotaries = Vec::with_capacity(cfg.num_hidden_layers);
         let mut compress_rotaries = Vec::with_capacity(cfg.num_hidden_layers);
-        let mut layer_devices = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut layer_devices = (0..cfg.num_hidden_layers)
+            .map(|layer| {
+                mapper
+                    .device_for(layer, false)
+                    .unwrap_or(&real_device)
+                    .clone()
+            })
+            .collect::<Vec<_>>();
 
         for (layer_idx, &kind) in NiceProgressBar::<_, 'b'>(
-            layer_kinds.iter().enumerate(),
+            layer_kinds[..loaded].iter().enumerate(),
             "Loading repeating layers",
             &normal_loading_metadata.multi_progress,
         ) {
@@ -2454,100 +2643,22 @@ impl DeepseekV4 {
                 .device_for(layer_idx, false)
                 .unwrap_or(&real_device)
                 .clone();
-            let comm = mapper.get_comm_for(layer_idx)?;
-            let vb_l = vb_layers.pp(layer_idx);
-            let vb_l_nm = mapper.set_device(layer_idx, vb_l.clone(), false);
-            let vb_l_q = mapper.set_device(layer_idx, vb_l.clone(), loading_isq);
-
-            let (attn_hc, ffn_hc) = if naming.upstream {
-                (
-                    HyperConnection::load(
-                        cfg.hidden_size,
-                        cfg.hc_mult,
-                        cfg.hc_sinkhorn_iters,
-                        cfg.hc_eps,
-                        cfg.rms_norm_eps,
-                        &vb_l_nm,
-                        Some("hc_attn"),
-                    )?,
-                    HyperConnection::load(
-                        cfg.hidden_size,
-                        cfg.hc_mult,
-                        cfg.hc_sinkhorn_iters,
-                        cfg.hc_eps,
-                        cfg.rms_norm_eps,
-                        &vb_l_nm,
-                        Some("hc_ffn"),
-                    )?,
-                )
-            } else {
-                (
-                    HyperConnection::load(
-                        cfg.hidden_size,
-                        cfg.hc_mult,
-                        cfg.hc_sinkhorn_iters,
-                        cfg.hc_eps,
-                        cfg.rms_norm_eps,
-                        &vb_l_nm.pp("attn_hc"),
-                        None,
-                    )?,
-                    HyperConnection::load(
-                        cfg.hidden_size,
-                        cfg.hc_mult,
-                        cfg.hc_sinkhorn_iters,
-                        cfg.hc_eps,
-                        cfg.rms_norm_eps,
-                        &vb_l_nm.pp("ffn_hc"),
-                        None,
-                    )?,
-                )
-            };
-
-            let input_layernorm = RmsNorm::new(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                vb_l_nm.pp(naming.attn_norm_name()),
-            )?;
-            let post_attention_layernorm = RmsNorm::new(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                vb_l_nm.pp(naming.ffn_norm_name()),
-            )?;
-            let paged_attn = match attention_mechanism {
-                AttentionImplementation::Eager => None,
-                AttentionImplementation::PagedAttention => {
-                    Some(PagedAttention::new(cfg.head_dim, &device, None)?)
-                }
-            };
-            let self_attn = DeepseekV4Attention::load(
+            layers.push(DeepseekV4Layer::load(
                 cfg,
-                layer_idx,
                 kind,
-                vb_l_q.pp(naming.attn_name()),
                 naming,
-                paged_attn,
-            )?;
-            let mlp = DeepseekV4SparseMoe::load(
-                cfg,
-                cfg.is_hash_layer(layer_idx),
-                vb_l_q.pp(naming.mlp_name()),
-                device.clone(),
-                &comm,
-                loading_isq,
-                naming,
-            )?;
-
-            main_rotaries.push(Dsv4Rotary::new(rope_dim, main_spec, &device)?);
-            compress_rotaries.push(Dsv4Rotary::new(rope_dim, compress_spec, &device)?);
-            layer_devices.push(device);
-            layers.push(DeepseekV4Layer {
-                attn_hc,
-                ffn_hc,
-                input_layernorm,
-                post_attention_layernorm,
-                self_attn,
-                mlp,
-            });
+                LayerSite {
+                    vb: vb_layers.pp(layer_idx),
+                    mapper: &*mapper,
+                    layer_idx,
+                    device: device.clone(),
+                    loading_isq,
+                    attention: attention_mechanism,
+                },
+            )?);
+            let [main, compress] = rotaries(cfg, &device)?;
+            main_rotaries.push(main);
+            compress_rotaries.push(compress);
         }
 
         let mtp = if cfg.mtp {
@@ -2604,6 +2715,32 @@ impl DeepseekV4 {
         )?
         .with_dsv4_compressor(layer_kinds);
 
+        let (hc_mult, stream_head) = (cfg.hc_mult, hc_head.clone());
+        let stream = streamed.then(|| {
+            let hc_head = stream_head;
+            let (norm, build_spec) = (norm.clone(), cfg.clone());
+            StackStream {
+                units: one_by_one(cfg.num_hidden_layers),
+                vb_l: vb_layers.clone(),
+                build: Box::new(move |on| DeepseekV4Layer::streamed(&build_spec, on, naming)),
+                weights: OuterWeights {
+                    vocab_size: cfg.vocab_size,
+                    hidden_size: cfg.hidden_size,
+                    quantization_config: cfg.quantization_config.clone(),
+                    embed_prefix: Some(vb_root.pp(naming.embed_name()).prefix()),
+                    head_prefix: (!cfg.tie_word_embeddings)
+                        .then(|| vb.pp(naming.lm_head_name()).prefix()),
+                },
+                device: real_device.clone(),
+                dtype,
+                embed_tokens: embed_tokens.clone(),
+                embedded: Box::new(move |xs| into_streams(&xs, hc_mult)),
+                norm: Box::new(move |xs| norm.forward(&hc_head.forward(&xs)?)),
+                lm_head: lm_head.clone(),
+                finish: unchanged(),
+            }
+        });
+
         let meta = ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
             num_layers: total_kv_layers,
@@ -2617,6 +2754,7 @@ impl DeepseekV4 {
         };
 
         Ok(Self {
+            stream,
             naming,
             embed_tokens,
             layers,
@@ -2701,46 +2839,33 @@ impl DeepseekV4 {
         }
 
         let input_ids_flat = input_ids.reshape((b * s,))?;
-        let mut hidden_streams = embeds
-            .unsqueeze(2)?
-            .expand((b, s, self.hc_mult, embeds.dim(2)?))?
-            .contiguous()?;
+        let mut hidden_streams = into_streams(&embeds, self.hc_mult)?;
 
         let paged = ctx.paged_metadata();
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             hidden_streams = self.mapper.map(hidden_streams, layer_idx)?;
-            let (collapsed, attn_mix) = layer.attn_hc.pre_collapse(&hidden_streams)?;
-            let normed = layer.input_layernorm.forward(&collapsed)?;
-
             let (kv_cache, dsv4_pool) = cache.attention_and_dsv4_mut(layer_idx);
             let (layer_paged_kv, layer_paged_meta) = match &paged {
                 Some((caches, meta)) => (caches.get(layer_idx), Some(*meta)),
                 None => (None, None),
             };
-            let attn_out = layer.self_attn.forward(
-                &normed,
-                &seqlen_offsets,
-                &slots,
-                &self.main_rotaries[layer_idx],
-                &self.compress_rotaries[layer_idx],
-                kv_cache,
-                dsv4_pool,
-                layer_paged_kv,
-                layer_paged_meta,
-                image_spans,
-                rollback_entries.as_mut(),
-            )?;
-            hidden_streams = layer
-                .attn_hc
-                .post_merge(&attn_out, &hidden_streams, &attn_mix)?;
-
-            let (collapsed, ffn_mix) = layer.ffn_hc.pre_collapse(&hidden_streams)?;
-            let normed = layer.post_attention_layernorm.forward(&collapsed)?;
-            let mlp_out = layer.mlp.forward(&normed, &input_ids_flat, image_mask)?;
-            hidden_streams = layer
-                .ffn_hc
-                .post_merge(&mlp_out, &hidden_streams, &ffn_mix)?;
+            let attend = |attn: &DeepseekV4Attention, xn: &Tensor| {
+                attn.forward(
+                    xn,
+                    &seqlen_offsets,
+                    &slots,
+                    &self.main_rotaries[layer_idx],
+                    &self.compress_rotaries[layer_idx],
+                    kv_cache,
+                    dsv4_pool,
+                    layer_paged_kv,
+                    layer_paged_meta,
+                    image_spans,
+                    rollback_entries.as_mut(),
+                )
+            };
+            hidden_streams = layer.forward(&hidden_streams, &input_ids_flat, image_mask, attend)?;
         }
 
         if let Some(entries) = rollback_entries {
@@ -2797,6 +2922,10 @@ impl IsqModel for DeepseekV4 {
 }
 
 impl NormalModel for DeepseekV4 {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.stream.as_ref().map(|stream| stream as _)
+    }
+
     fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
         let embeds = self.embed(input_ids)?;
         self.forward_embeds(embeds, input_ids, None, None, ctx)

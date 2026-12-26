@@ -151,6 +151,10 @@ impl crate::model::BlockDiffusionMixin for UltravoxModel {}
 impl AnyMoeBaseModelMixin for UltravoxModel {}
 
 impl MultimodalModel for UltravoxModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

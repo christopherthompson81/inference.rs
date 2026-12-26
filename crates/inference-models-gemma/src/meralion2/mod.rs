@@ -163,6 +163,10 @@ impl crate::model::BlockDiffusionMixin for MERaLiON2Model {}
 impl AnyMoeBaseModelMixin for MERaLiON2Model {}
 
 impl MultimodalModel for MERaLiON2Model {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

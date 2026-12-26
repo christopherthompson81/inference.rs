@@ -260,7 +260,6 @@ pub use pipeline::hf::{
     probe_hf_repo_files, read_model_file_range, try_get_model_file,
 };
 // Named only by the ModelSelected schema attributes.
-pub use pipeline::Exl3WriteConfig;
 #[cfg(feature = "utoipa")]
 pub use pipeline::UqffWriteSpec;
 pub use pipeline::{
@@ -279,6 +278,10 @@ pub use pipeline::{
     TranscriptionPipeline, UQFF_MULTI_FILE_DELIMITER, UqffWriteConfig, VoiceActivityLoader,
     detect_local_model, expand_isq_value, expand_uqff_shards, parse_uqff_shard,
     resolve_uqff_report_output, resolve_uqff_shorthand, write_asr_gguf, write_hidream_gguf,
+};
+pub use pipeline::{
+    DEFAULT_CALIBRATION_CHUNK, Exl3WriteConfig, HessiansConfig, KldScoreConfig, LayersNotStreamed,
+    MODEL_RUN, MeasureConfig, report_kld_runs,
 };
 #[cfg(feature = "models-llama")]
 pub use pipeline::{

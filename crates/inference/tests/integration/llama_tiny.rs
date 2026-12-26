@@ -366,8 +366,9 @@ async fn a_hessian_collection_writes_each_layers_input_hessian() -> anyhow::Resu
     std::fs::write(&calibration, CALIBRATION_TEXT)?;
     let out = tempfile::tempdir()?;
     cpu_text_builder(checkpoint.path())
-        .with_calibration_file(calibration)
-        .with_hessians_out(out.path().to_path_buf())
+        .with_measurement(inference::MeasureConfig::Hessians(
+            inference::HessiansConfig::new(calibration, out.path().to_path_buf()),
+        ))
         .build()
         .await?;
     let hessian = |key: &str| -> anyhow::Result<Tensor> {
@@ -419,10 +420,10 @@ fn exl3_checkpoint(tied: bool) -> anyhow::Result<tempfile::TempDir> {
     Ok(checkpoint)
 }
 
-// the checkpoint written as EXL3 at 4.0 3inst, loaded on the host (and so streamed a layer at a time) or the GPU
-async fn write_exl3(checkpoint: &Path, on_host: bool) -> anyhow::Result<tempfile::TempDir> {
+// the checkpoint written as EXL3 at 4.0 3inst, streamed a layer at a time or loaded whole
+async fn write_exl3(checkpoint: &Path, resident: bool) -> anyhow::Result<tempfile::TempDir> {
     let out = tempfile::tempdir()?;
-    let builder = TextModelBuilder::new(checkpoint.to_string_lossy())
+    TextModelBuilder::new(checkpoint.to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_calibration_file(checkpoint.join("calibration.txt"))
         .with_exl3_out(inference::Exl3WriteConfig {
@@ -430,12 +431,10 @@ async fn write_exl3(checkpoint: &Path, on_host: bool) -> anyhow::Result<tempfile
             bits: 4.0,
             head_bits: None,
             codebook: Some("3inst".to_string()),
-        });
-    if on_host {
-        builder.with_force_cpu().build().await?;
-    } else {
-        builder.build().await?;
-    }
+            resident,
+        })
+        .build()
+        .await?;
     Ok(out)
 }
 
@@ -446,7 +445,7 @@ async fn an_exl3_write_loads_and_decodes() -> anyhow::Result<()> {
         return Ok(());
     }
     let checkpoint = exl3_checkpoint(false)?;
-    let out = write_exl3(checkpoint.path(), false).await?;
+    let out = write_exl3(checkpoint.path(), true).await?;
     let index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
         out.path().join("model.safetensors.index.json"),
     )?)?;
@@ -474,17 +473,16 @@ async fn an_exl3_write_loads_and_decodes() -> anyhow::Result<()> {
     Ok(())
 }
 
-// a model loaded on the host streams through the GPU a layer at a time, each layer's Hessians over the states the
-// encoded layers before it give, as the resident write's passes collect them: the same layers written. The head
-// differs: streamed, its Hessian takes every row, where the resident forward hands it each chunk's last. Tied, the
-// written head loads in place of the embedding
+// a model streams through the GPU a layer at a time, each layer's Hessians over the states the encoded layers before
+// it give, as the resident write's passes collect them: the same tensors written. Tied, the written head loads in place
+// of the embedding
 async fn a_streamed_exl3_write_writes_the_resident_ones_layers() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") {
         return Ok(());
     }
     let checkpoint = exl3_checkpoint(true)?;
-    let resident = write_exl3(checkpoint.path(), false).await?;
-    let streamed = write_exl3(checkpoint.path(), true).await?;
+    let resident = write_exl3(checkpoint.path(), true).await?;
+    let streamed = write_exl3(checkpoint.path(), false).await?;
     let read = |dir: &Path| -> anyhow::Result<std::collections::BTreeMap<String, Vec<f32>>> {
         let mut tensors = std::collections::BTreeMap::new();
         for entry in std::fs::read_dir(dir)? {
@@ -501,10 +499,7 @@ async fn a_streamed_exl3_write_writes_the_resident_ones_layers() -> anyhow::Resu
     let (a, b) = (read(resident.path())?, read(streamed.path())?);
     anyhow::ensure!(a.keys().eq(b.keys()), "the writes hold different tensors");
     for (name, tensor) in &a {
-        anyhow::ensure!(
-            name.starts_with("lm_head.") || *tensor == b[name],
-            "{name} differs"
-        );
+        anyhow::ensure!(*tensor == b[name], "{name} differs");
     }
     let written = TextModelBuilder::new(streamed.path().to_string_lossy())
         .with_dtype(ModelDType::F32)

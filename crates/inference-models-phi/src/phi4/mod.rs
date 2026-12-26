@@ -155,6 +155,10 @@ impl crate::speculative::SpeculativeTargetMixin for Phi4MMModel {}
 impl crate::model::BlockDiffusionMixin for Phi4MMModel {}
 
 impl MultimodalModel for Phi4MMModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         true
     }

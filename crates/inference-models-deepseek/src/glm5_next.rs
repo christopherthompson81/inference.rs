@@ -17,13 +17,13 @@ use crate::decoder::{
     NormKind, NormNames, StandardMtpBlock,
 };
 use crate::deepseek_family::{
-    FamilyConfig, LayerCtx, MlaAttention, MlaConfig, Moe, MoeOrMlp, MoeSpec, SharedExpert,
-    mla_softmax_scale,
+    FamilyAttention, FamilyConfig, LayerCtx, MlaAttention, MlaConfig, Moe, MoeOrMlp, MoeSpec,
+    SharedExpert, mla_softmax_scale,
 };
 use crate::device_map::{DeviceMappedMask, DeviceMapper, DummyDeviceMapper};
 use crate::dsa::{DsaConfig, DsaSharedState};
 use crate::gdn::{KdaConfig, KimiDeltaAttention};
-use crate::kda_mla_common::{KdaPass, KdaReplays};
+use crate::kda_mla_common::{KdaMlaMixer as Mixer, KdaPass, KdaReplays};
 use crate::kv_cache::{
     EitherCache, HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType,
     RecurrentLayerConfig, RecurrentStateSpec,
@@ -34,7 +34,8 @@ use crate::layers::{
     embedding_with_legacy_tied_uqff,
 };
 use crate::model::{
-    ForwardMaskCache, IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel,
+    BuildOn, ForwardMaskCache, IsqModel, LayerSite, ModelForwardContext, NormalLoadingMetadata,
+    NormalModel, OuterWeights, RunLayer, StackStream, unchanged,
 };
 use crate::moe::{GroupedRouterConfig, RouterMethod, RouterRenorm, RouterScoring};
 use crate::paged_attention::{
@@ -418,11 +419,6 @@ fn load_hc(
     }
 }
 
-enum Mixer {
-    Kda(Box<KimiDeltaAttention>),
-    Mla(Box<MlaAttention>),
-}
-
 struct Layer {
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
@@ -436,7 +432,134 @@ struct Layer {
     ffn: MoeOrMlp,
 }
 
+impl Layer {
+    fn load(
+        cfg: &Config,
+        family: &FamilyConfig<MlaConfig>,
+        dsa_shared: &Arc<DsaSharedState>,
+        site: LayerSite<'_>,
+    ) -> Result<Self> {
+        let LayerSite {
+            vb: vb_layer,
+            mapper,
+            layer_idx,
+            device,
+            loading_isq,
+            attention,
+        } = site;
+        let comm = mapper.get_comm_for(layer_idx)?;
+        let dsa_aux_layer_idx = family
+            .attn
+            .dsa_aux_offset(layer_idx)
+            .map(|off| cfg.num_hidden_layers + cfg.mtp_layers() + off);
+        let ctx = LayerCtx {
+            cfg: family,
+            mapper,
+            layer_idx,
+            loading_isq,
+            comm: &comm,
+            dsa_shared: Some(dsa_shared),
+            dsa_aux_layer_idx,
+        };
+        let norm_layer = |name: &str| {
+            RmsNorm::new(
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+                mapper.set_device(layer_idx, vb_layer.pp(name), false),
+            )
+        };
+        let vb_hc = mapper.set_device(layer_idx, vb_layer.clone(), false);
+        let (attn_hc, attn_hc_flat, attn_hc_nested) = load_hc(cfg, &vb_hc, "hc_attn", "attn_hc")?;
+        let (ffn_hc, ffn_hc_flat, ffn_hc_nested) = load_hc(cfg, &vb_hc, "hc_ffn", "ffn_hc")?;
+        let mixer = if cfg.is_full_attention(layer_idx) {
+            let paged_attn = match attention {
+                AttentionImplementation::Eager => None,
+                AttentionImplementation::PagedAttention => {
+                    Some(PagedAttention::new(cfg.v_head_dim, &device, None)?)
+                }
+            };
+            Mixer::Mla(Box::new(MlaAttention::load(
+                &ctx,
+                None,
+                vb_layer.pp("self_attn"),
+                paged_attn,
+            )?))
+        } else {
+            Mixer::Kda(Box::new(KimiDeltaAttention::load(
+                &cfg.kda(),
+                mapper.set_device(layer_idx, vb_layer.pp("self_attn"), loading_isq),
+            )?))
+        };
+        let ffn = if cfg.is_moe_layer(layer_idx) {
+            MoeOrMlp::Moe(Box::new(Moe::new(&ctx, vb_layer.pp(MLP), device.clone())?))
+        } else {
+            MoeOrMlp::Mlp(Mlp::new(
+                mapper.set_device(layer_idx, vb_layer.pp(MLP), loading_isq),
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                &cfg.quantization_config,
+                family.hidden_act,
+                &comm,
+            )?)
+        };
+        Ok(Layer {
+            input_layernorm: norm_layer("input_layernorm")?,
+            post_attention_layernorm: norm_layer("post_attention_layernorm")?,
+            attn_hc,
+            attn_hc_flat,
+            attn_hc_nested,
+            ffn_hc,
+            ffn_hc_flat,
+            ffn_hc_nested,
+            mixer,
+            ffn,
+        })
+    }
+
+    // the residual streams `(batch, tokens, streams, hidden)`
+    fn forward(
+        &self,
+        streams: &Tensor,
+        mix: impl FnOnce(&Mixer, &Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let (attn_in, attn_mix) = self.attn_hc.pre_collapse(streams)?;
+        let attn_out = mix(&self.mixer, &self.input_layernorm.forward(&attn_in)?)?;
+        let streams = self.attn_hc.post_merge(&attn_out, streams, &attn_mix)?;
+        let (ffn_in, ffn_mix) = self.ffn_hc.pre_collapse(&streams)?;
+        let ffn_out = self
+            .ffn
+            .forward(&self.post_attention_layernorm.forward(&ffn_in)?)?;
+        self.ffn_hc.post_merge(&ffn_out, &streams, &ffn_mix)
+    }
+
+    // the layers of `on.unit` as a run streams them, sharing what the first selects
+    fn streamed(cfg: &Config, on: &BuildOn<'_>) -> Result<RunLayer> {
+        let family = cfg.family()?;
+        let dsa_shared = Arc::new(DsaSharedState::default());
+        let layers = on.unit.clone().map(|layer_idx| {
+            let site = on.site(layer_idx);
+            Ok((layer_idx, Self::load(cfg, &family, &dsa_shared, site)?))
+        });
+        let (layers, kda) = (layers.collect::<Result<Vec<_>>>()?, cfg.kda());
+        Ok(Box::new(move |xs, run| {
+            let mut xs = xs.clone();
+            for (layer_idx, layer) in &layers {
+                xs = layer.forward(&xs, |mixer, xn| {
+                    mixer.forward_alone(xn, &kda, *layer_idx, run)
+                })?;
+            }
+            Ok(xs)
+        }))
+    }
+}
+
+fn into_streams(x: &Tensor, streams: usize) -> Result<Tensor> {
+    x.unsqueeze(2)?.repeat((1, 1, streams, 1))
+}
+
 pub struct Model {
+    // where a run builds the layers a few at a time, and none are loaded
+    stream: Option<StackStream>,
     embed_tokens: Arc<dyn QuantMethod>,
     layers: Vec<Layer>,
     norm: RmsNorm,
@@ -507,7 +630,7 @@ impl Model {
                 cfg.vocab_size,
                 &cfg.quantization_config,
                 false,
-                mapper.set_nm_device(vb_head, loading_isq),
+                mapper.set_nm_device(vb_head.clone(), loading_isq),
             )?
         };
         let norm = RmsNorm::new(
@@ -518,91 +641,31 @@ impl Model {
 
         let kda = cfg.kda();
         let dsa_shared = Arc::new(DsaSharedState::default());
-        let aux_base = cfg.num_hidden_layers + cfg.mtp_layers();
         let vb_l = vb_m.pp("layers");
+        let streamed = crate::decoder::layers_streamed();
         let layers = NiceProgressBar::<_, 'b'>(
-            0..cfg.num_hidden_layers,
+            0..if streamed { 0 } else { cfg.num_hidden_layers },
             "Loading repeating layers",
             &normal_loading_metadata.multi_progress,
         )
         .par_iter_if_isq(|layer_idx| {
-            let vb_layer = vb_l.pp(layer_idx);
             let device = mapper
                 .device_for(layer_idx, false)
                 .unwrap_or(&real_device)
                 .clone();
-            let comm = mapper.get_comm_for(layer_idx)?;
-            let dsa_aux_layer_idx = family
-                .attn
-                .dsa_aux_offset(layer_idx)
-                .map(|off| aux_base + off);
-            let ctx = LayerCtx {
-                cfg: &family,
-                mapper: &*mapper,
-                layer_idx,
-                loading_isq,
-                comm: &comm,
-                dsa_shared: Some(&dsa_shared),
-                dsa_aux_layer_idx,
-            };
-            let norm_layer = |name: &str| {
-                RmsNorm::new(
-                    cfg.hidden_size,
-                    cfg.rms_norm_eps,
-                    mapper.set_device(layer_idx, vb_layer.pp(name), false),
-                )
-            };
-            let vb_hc = mapper.set_device(layer_idx, vb_layer.clone(), false);
-            let (attn_hc, attn_hc_flat, attn_hc_nested) =
-                load_hc(cfg, &vb_hc, "hc_attn", "attn_hc")?;
-            let (ffn_hc, ffn_hc_flat, ffn_hc_nested) = load_hc(cfg, &vb_hc, "hc_ffn", "ffn_hc")?;
-            let mixer = if cfg.is_full_attention(layer_idx) {
-                let paged_attn = match attention_mechanism {
-                    AttentionImplementation::Eager => None,
-                    AttentionImplementation::PagedAttention => {
-                        Some(PagedAttention::new(cfg.v_head_dim, &device, None)?)
-                    }
-                };
-                Mixer::Mla(Box::new(MlaAttention::load(
-                    &ctx,
-                    None,
-                    vb_layer.pp("self_attn"),
-                    paged_attn,
-                )?))
-            } else {
-                Mixer::Kda(Box::new(KimiDeltaAttention::load(
-                    &kda,
-                    mapper.set_device(layer_idx, vb_layer.pp("self_attn"), loading_isq),
-                )?))
-            };
-            let ffn = if cfg.is_moe_layer(layer_idx) {
-                MoeOrMlp::Moe(Box::new(Moe::new(
-                    &ctx,
-                    vb_layer.pp(MLP),
-                    real_device.clone(),
-                )?))
-            } else {
-                MoeOrMlp::Mlp(Mlp::new(
-                    mapper.set_device(layer_idx, vb_layer.pp(MLP), loading_isq),
-                    cfg.hidden_size,
-                    cfg.intermediate_size,
-                    &cfg.quantization_config,
-                    family.hidden_act,
-                    &comm,
-                )?)
-            };
-            Ok(Layer {
-                input_layernorm: norm_layer("input_layernorm")?,
-                post_attention_layernorm: norm_layer("post_attention_layernorm")?,
-                attn_hc,
-                attn_hc_flat,
-                attn_hc_nested,
-                ffn_hc,
-                ffn_hc_flat,
-                ffn_hc_nested,
-                mixer,
-                ffn,
-            })
+            Layer::load(
+                cfg,
+                &family,
+                &dsa_shared,
+                LayerSite {
+                    vb: vb_l.pp(layer_idx),
+                    mapper: &*mapper,
+                    layer_idx,
+                    device,
+                    loading_isq,
+                    attention: attention_mechanism,
+                },
+            )
         })?;
 
         let mtp = if cfg.mtp_layers() > 0 {
@@ -659,6 +722,29 @@ impl Model {
             dtype,
             &layer_devices,
         )?;
+        let hc_mult = cfg.hc_mult;
+        let stream = streamed.then(|| {
+            let (norm, build_spec) = (norm.clone(), cfg.clone());
+            StackStream {
+                units: MlaAttention::layers_together(&family),
+                vb_l: vb_l.clone(),
+                build: Box::new(move |on| Layer::streamed(&build_spec, on)),
+                weights: OuterWeights {
+                    vocab_size: cfg.vocab_size,
+                    hidden_size: cfg.hidden_size,
+                    quantization_config: cfg.quantization_config.clone(),
+                    embed_prefix: Some(vb_m.pp("embed_tokens").prefix()),
+                    head_prefix: (!cfg.tie_word_embeddings).then(|| vb_head.prefix()),
+                },
+                device: real_device.clone(),
+                dtype,
+                embed_tokens: embed_tokens.clone(),
+                embedded: Box::new(move |xs| into_streams(&xs, hc_mult)),
+                norm: Box::new(move |xs| norm.forward(&xs.mean(2)?)),
+                lm_head: lm_head.clone(),
+                finish: unchanged(),
+            }
+        });
         let world_size = mapper.get_comm_for(0)?.world_size();
         let metadata =
             MlaAttention::metadata(&family, &attention_mechanism, &real_device, world_size);
@@ -667,6 +753,7 @@ impl Model {
             (dsa_full_count > 0).then(|| cfg.dsa_config().auxiliary_paged_layers(dsa_full_count));
 
         Ok(Self {
+            stream,
             embed_tokens,
             layers,
             norm,
@@ -727,42 +814,27 @@ impl Model {
         };
         let mask = DeviceMappedMask::new(mask, &*self.mapper)?;
 
-        let (bs, seq_len, hidden_size) = x.dims3()?;
-        let mut streams = x.unsqueeze(2)?.repeat((1, 1, self.hc_mult, 1))?.reshape((
-            bs,
-            seq_len,
-            self.hc_mult,
-            hidden_size,
-        ))?;
+        let mut streams = into_streams(&x, self.hc_mult)?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             streams = self.mapper.map(streams, layer_idx)?;
-            let (attn_in, attn_mix) = layer.attn_hc.pre_collapse(&streams)?;
-            let xn = layer.input_layernorm.forward(&attn_in)?;
-            let attn_out = match &layer.mixer {
+            streams = layer.forward(&streams, |mixer, xn| match mixer {
                 Mixer::Mla(attn) => {
                     let Some(HybridLayerCache::Attention(kv_cache)) = cache.get_mut(layer_idx)
                     else {
                         inference_tensor::bail!("GLM-5.3-Flash layer {layer_idx} has no KV cache");
                     };
                     attn.forward(
-                        &xn,
+                        xn,
                         &mask.get(xn.device()),
                         Some(kv_cache),
                         ctx,
                         layer_idx,
                         None,
-                    )?
+                    )
                 }
-                Mixer::Kda(kda) => kda_pass.forward(kda, layer_idx, &xn, &mut cache)?,
-            };
-            streams = layer.attn_hc.post_merge(&attn_out, &streams, &attn_mix)?;
-
-            let (ffn_in, ffn_mix) = layer.ffn_hc.pre_collapse(&streams)?;
-            let ffn_out = layer
-                .ffn
-                .forward(&layer.post_attention_layernorm.forward(&ffn_in)?)?;
-            streams = layer.ffn_hc.post_merge(&ffn_out, &streams, &ffn_mix)?;
+                Mixer::Kda(kda) => kda_pass.forward(kda, layer_idx, xn, &mut cache),
+            })?;
         }
 
         self.kda_replays.keep(kda_pass);
@@ -1016,6 +1088,10 @@ impl crate::speculative::SpeculativeTargetMixin for Model {
 }
 
 impl NormalModel for Model {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.stream.as_ref().map(|stream| stream as _)
+    }
+
     fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
         self.forward(input_ids, ctx)
     }

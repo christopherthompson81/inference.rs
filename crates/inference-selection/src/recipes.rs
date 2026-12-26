@@ -67,7 +67,7 @@ pub fn may_take_recipe(model: &ModelSelected, isq: Option<&str>, options: &Recip
             from_uqff: None,
             imatrix: None,
             calibration_file: None,
-            hessians_out: None,
+            measure: None,
             exl3_out: None,
             matformer_config_path: None,
             matformer_slice_name: None,
@@ -78,7 +78,7 @@ pub fn may_take_recipe(model: &ModelSelected, isq: Option<&str>, options: &Recip
             from_uqff: None,
             imatrix: None,
             calibration_file: None,
-            hessians_out: None,
+            measure: None,
             exl3_out: None,
             matformer_config_path: None,
             matformer_slice_name: None,
@@ -201,7 +201,7 @@ pub fn with_load_recipe(
             write_uqff: None,
             imatrix: None,
             calibration_file: None,
-            hessians_out: None,
+            measure: None,
             max_edge: None,
             max_seq_len,
             max_batch_size,
@@ -232,7 +232,7 @@ pub fn may_take_gguf_recipe(
             write_uqff: None,
             imatrix: None,
             calibration_file: None,
-            hessians_out: None,
+            measure: None,
             ..
         }
     )

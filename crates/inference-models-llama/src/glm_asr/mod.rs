@@ -151,6 +151,10 @@ impl crate::model::BlockDiffusionMixin for GlmAsrModel {}
 impl AnyMoeBaseModelMixin for GlmAsrModel {}
 
 impl MultimodalModel for GlmAsrModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

@@ -20,7 +20,7 @@ pub struct TextModelBuilder {
     pub(crate) from_uqff: Option<Vec<PathBuf>>,
     pub(crate) imatrix: Option<PathBuf>,
     pub(crate) calibration_file: Option<PathBuf>,
-    pub(crate) hessians_out: Option<PathBuf>,
+    pub(crate) measure: Option<inference_api::engine::MeasureConfig>,
     pub(crate) exl3_out: Option<inference_api::engine::Exl3WriteConfig>,
     pub(crate) hf_cache_path: Option<PathBuf>,
     pub(crate) matformer_config_path: Option<PathBuf>,
@@ -41,7 +41,7 @@ impl TextModelBuilder {
             from_uqff: None,
             imatrix: None,
             calibration_file: None,
-            hessians_out: None,
+            measure: None,
             exl3_out: None,
             hf_cache_path: None,
             matformer_config_path: None,
@@ -99,10 +99,9 @@ impl TextModelBuilder {
         self
     }
 
-    /// Collect each layer's input Hessian from the calibration file into `dir` (exllamav3's `--hessians` layout,
-    /// for EXL3 quantization) instead of quantizing; takes no ISQ type.
-    pub fn with_hessians_out(mut self, dir: PathBuf) -> Self {
-        self.hessians_out = Some(dir);
+    /// Measure the model instead of serving it (its Hessians, its KL divergence), then build an engine to shut down.
+    pub fn with_measurement(mut self, config: inference_api::engine::MeasureConfig) -> Self {
+        self.measure = Some(config);
         self
     }
 
@@ -141,7 +140,7 @@ impl TextModelBuilder {
             from_uqff: uqff_files(self.from_uqff.as_deref()),
             imatrix: self.imatrix.clone(),
             calibration_file: self.calibration_file.clone(),
-            hessians_out: self.hessians_out.clone(),
+            measure: self.measure.clone(),
             exl3_out: self.exl3_out.clone(),
             max_seq_len: self.options.auto_map.max_seq_len,
             max_batch_size: self.options.auto_map.max_batch_size,

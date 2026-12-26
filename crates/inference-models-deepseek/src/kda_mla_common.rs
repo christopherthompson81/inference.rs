@@ -17,7 +17,7 @@ use crate::kv_cache::{
     RecurrentStateSpec,
 };
 use crate::layers::{Activation, DeepSeekV2RotaryEmbedding, Mlp};
-use crate::model::{ModelForwardContext, RecurrentMetadata};
+use crate::model::{ModelForwardContext, RecurrentMetadata, WholeRun};
 use crate::paged_attention::{AttentionImplementation, PagedAttention};
 use crate::speculative::SpeculativeCommitRow;
 use crate::utils::unvarbuilder::UnVarBuilder;
@@ -28,6 +28,27 @@ pub(crate) enum KdaMlaMixer {
 }
 
 impl KdaMlaMixer {
+    /// Over a streamed run's states, from no state of its own.
+    pub(crate) fn forward_alone(
+        &self,
+        xs: &Tensor,
+        kda_config: &KdaConfig,
+        layer_idx: usize,
+        run: &mut WholeRun<'_>,
+    ) -> Result<Tensor> {
+        match self {
+            Self::Mla(attn) => {
+                let mask = run.mask(None)?;
+                let mut cache = run.cache();
+                attn.forward(xs, &mask, Some(&mut cache), &mut run.ctx, layer_idx, None)
+            }
+            Self::Kda(kda) => {
+                let mut state = kda_config.fresh_state(run.batch, run.dtype, run.device)?;
+                kda.forward(xs, &mut state, RecurrentBatchKind::Prefill)
+            }
+        }
+    }
+
     pub(crate) fn add_residual(&self, attn: &UnVarBuilder) {
         match self {
             Self::Mla(mla) => mla.add_residual(attn),

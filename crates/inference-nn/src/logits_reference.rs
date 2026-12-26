@@ -17,7 +17,6 @@ const KLD_BASE_MAGIC: &[u8; 8] = b"_logits_";
 // a record codes log-probs this far below the row's top as 0, and the range above in this many steps
 const KLD_BASE_RANGE: f32 = 16.0;
 const KLD_BASE_STEPS: f32 = 65535.0;
-const KLD_JOB_MAGIC: &[u8; 8] = b"_kldjob_";
 
 /// Reference log-probabilities for consecutive logits rows from `first_row`, in llama-perplexity's KL-divergence base
 /// encoding: row `r`'s token `t` has `log p = scales[r] * codes[r * width + t] + floors[r]`.
@@ -558,14 +557,6 @@ impl KldBase {
         })
     }
 
-    /// Whether `path` starts as a KL-divergence base does.
-    pub fn is_base(path: &Path) -> bool {
-        let mut magic = [0u8; 8];
-        File::open(path)
-            .and_then(|mut f| f.read_exact(&mut magic))
-            .is_ok_and(|()| &magic == KLD_BASE_MAGIC)
-    }
-
     /// The first scored row of a chunk (llama-perplexity scores the second half, each row predicting the next token).
     pub fn first_row(&self) -> usize {
         self.n_ctx / 2
@@ -686,57 +677,145 @@ impl KldBaseWriter {
     }
 }
 
-/// A request to write a base: the text, the tokens a chunk and the most chunks. Passed where a calibration file goes,
-/// recognized by its magic as a base is; the base goes where Hessians would.
-#[derive(Debug, Clone, PartialEq)]
+/// A KL-divergence base to write: the text, the tokens a chunk, the most chunks and the file.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, inference_json::FromJson)]
+#[serde(deny_unknown_fields)]
 pub struct KldBaseJob {
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
     pub text: PathBuf,
     pub n_ctx: usize,
     pub chunks: usize,
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub output: PathBuf,
 }
 
 impl KldBaseJob {
-    pub fn write(&self, path: &Path) -> Result<()> {
-        let mut f = BufWriter::new(File::create(path)?);
-        f.write_all(KLD_JOB_MAGIC)?;
-        writeln!(
-            f,
-            "{}\n{}\n{}",
-            self.n_ctx,
-            self.chunks,
-            self.text.display()
-        )?;
-        Ok(f.flush()?)
+    /// The tokens the base covers, whole chunks of `tokens` (the text's, from its BOS) up to the job's most.
+    pub fn cut<'a>(&self, tokens: &'a [u32]) -> Result<&'a [u32]> {
+        let chunks = self.chunks.min(tokens.len() / self.n_ctx.max(1));
+        if chunks == 0 {
+            inference_tensor::bail!(
+                "{} holds {} tokens, less than one chunk of {}",
+                self.text.display(),
+                tokens.len(),
+                self.n_ctx
+            );
+        }
+        Ok(&tokens[..chunks * self.n_ctx])
+    }
+}
+
+/// `tokens` as the chunks a base's are run in, each from the BOS where the vocab adds one when encoding, as
+/// llama-perplexity's do.
+pub fn base_chunks(tokens: &[u32], n_ctx: usize, bos: Option<u32>) -> Vec<Vec<u32>> {
+    tokens
+        .chunks(n_ctx)
+        .map(|chunk| {
+            let mut chunk = chunk.to_vec();
+            if let Some(bos) = bos {
+                chunk[0] = bos;
+            }
+            chunk
+        })
+        .collect()
+}
+
+/// A model's score against one base: llama-perplexity's KL divergence summary, and each chunk's mean.
+#[derive(Debug, Clone, serde::Serialize, inference_json::FromJson)]
+pub struct KldScore {
+    pub kld_base: String,
+    pub n_ctx: usize,
+    pub positions: usize,
+    pub kld: f64,
+    pub median: f64,
+    pub p99: f64,
+    /// Percent of positions whose top token is the base's.
+    pub same_top: f64,
+    pub ppl: f64,
+    pub base_ppl: f64,
+    pub chunk_klds: Vec<f64>,
+}
+
+/// One model's scores (the model's own, or a candidate's), one a base in the order given.
+#[derive(Debug, Clone, serde::Serialize, inference_json::FromJson)]
+pub struct KldRun {
+    pub name: String,
+    pub scores: Vec<KldScore>,
+}
+
+impl std::fmt::Display for KldRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, score) in self.scores.iter().enumerate() {
+            if i > 0 {
+                writeln!(f)?;
+            }
+            write!(
+                f,
+                "`{}` on `{}`: KLD over {} positions ({} chunks of {}): mean {:.5}, median {:.5}, p99 {:.4}, \
+                 same top {:.2}%, PPL {:.4} (base {:.4})",
+                self.name,
+                score.kld_base,
+                score.positions,
+                score.chunk_klds.len(),
+                score.n_ctx,
+                score.kld,
+                score.median,
+                score.p99,
+                score.same_top,
+                score.ppl,
+                score.base_ppl
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// A run's divergence from one base as its chunks are scored.
+#[derive(Default)]
+pub struct KldTally {
+    klds: Vec<f32>,
+    chunk_klds: Vec<f64>,
+    same: usize,
+    nll: f64,
+    base_nll: f64,
+}
+
+impl KldTally {
+    /// One chunk's rows, `nll` the summed negative log-likelihood of the tokens they predict.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn add_chunk(&mut self, divergence: Divergence, nll: f64) {
+        let sum = divergence.kld.iter().map(|&k| f64::from(k)).sum::<f64>();
+        self.chunk_klds.push(sum / divergence.kld.len() as f64);
+        self.same += divergence.same_top.iter().filter(|&&s| s).count();
+        self.nll += nll;
+        let base = divergence.reference_logprobs.iter();
+        self.base_nll -= base.map(|&l| f64::from(l)).sum::<f64>();
+        self.klds.extend(divergence.kld);
     }
 
-    /// The job at `path`, or `None` when the file is not one.
-    pub fn read(path: &Path) -> Result<Option<Self>> {
-        // the calibration file may be a many-GB base or text: read on only past the magic
-        let mut magic = [0u8; 8];
-        let Ok(mut file) = File::open(path) else {
-            return Ok(None);
-        };
-        if file.read_exact(&mut magic).is_err() || &magic != KLD_JOB_MAGIC {
-            return Ok(None);
+    #[allow(clippy::cast_precision_loss)]
+    pub fn finish(mut self, base: &Path, n_ctx: usize) -> Result<KldScore> {
+        if self.klds.is_empty() {
+            inference_tensor::bail!("{} scored no positions", base.display());
         }
-        let mut body = Vec::new();
-        file.read_to_end(&mut body)?;
-        let body = String::from_utf8_lossy(&body);
-        let mut lines = body.lines();
-        let mut int = || -> Result<usize> {
-            lines.next().and_then(|l| l.parse().ok()).ok_or_else(|| {
-                inference_tensor::Error::Msg(format!("{}: a malformed base job", path.display()))
-            })
-        };
-        let (n_ctx, chunks) = (int()?, int()?);
-        let text = lines.next().ok_or_else(|| {
-            inference_tensor::Error::Msg(format!("{}: a base job names no text", path.display()))
-        })?;
-        Ok(Some(Self {
-            text: PathBuf::from(text),
+        let n = self.klds.len() as f64;
+        let kld = self.klds.iter().map(|&k| f64::from(k)).sum::<f64>() / n;
+        self.klds.sort_by(f32::total_cmp);
+        let quantile =
+            |hundredths: usize| f64::from(self.klds[(self.klds.len() - 1) * hundredths / 100]);
+        Ok(KldScore {
+            kld_base: base.display().to_string(),
             n_ctx,
-            chunks,
-        }))
+            positions: self.klds.len(),
+            kld,
+            median: quantile(50),
+            p99: quantile(99),
+            same_top: 100.0 * self.same as f64 / n,
+            ppl: (self.nll / n).exp(),
+            base_ppl: (self.base_nll / n).exp(),
+            chunk_klds: self.chunk_klds,
+        })
     }
 }
 
@@ -839,18 +918,45 @@ mod tests {
     }
 
     #[test]
-    fn base_job_round_trips() -> Result<()> {
-        let dir = tempfile::tempdir().map_err(inference_tensor::Error::wrap)?;
-        let path = dir.path().join("job");
-        let job = KldBaseJob {
-            text: PathBuf::from("/data/eval text.txt"),
-            n_ctx: 1024,
-            chunks: 40,
+    fn a_tally_sums_chunks_of_any_length() -> Result<()> {
+        let chunk = |kld: &[f32]| Divergence {
+            kld: kld.to_vec(),
+            same_top: kld.iter().map(|&k| k < 1.0).collect(),
+            reference_logprobs: vec![-1.0; kld.len()],
         };
-        job.write(&path)?;
-        assert_eq!(KldBaseJob::read(&path)?, Some(job));
-        std::fs::write(&path, b"plain calibration text")?;
-        assert_eq!(KldBaseJob::read(&path)?, None);
+        let mut tally = KldTally::default();
+        tally.add_chunk(chunk(&[0.0, 2.0, 4.0]), 6.0);
+        tally.add_chunk(chunk(&[0.5]), 2.0);
+        let score = tally.finish(Path::new("base"), 8)?;
+        assert_eq!((score.positions, score.n_ctx), (4, 8));
+        assert_eq!(score.chunk_klds, [2.0, 0.5]);
+        assert_eq!(
+            (score.kld, score.median, score.same_top),
+            (1.625, 0.5, 50.0)
+        );
+        assert_eq!((score.ppl, score.base_ppl), (2f64.exp(), 1f64.exp()));
+        assert!(KldTally::default().finish(Path::new("base"), 8).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_base_covers_whole_chunks_each_from_the_bos() -> Result<()> {
+        let mut job = KldBaseJob {
+            text: PathBuf::from("text"),
+            n_ctx: 3,
+            chunks: 40,
+            output: PathBuf::from("base"),
+        };
+        let tokens = [9, 1, 2, 3, 4, 5, 6];
+        assert_eq!(job.cut(&tokens)?, &tokens[..6]);
+        assert_eq!(
+            base_chunks(job.cut(&tokens)?, 3, Some(9)),
+            [vec![9, 1, 2], vec![9, 4, 5]]
+        );
+        job.chunks = 1;
+        assert_eq!(job.cut(&tokens)?, &tokens[..3]);
+        job.n_ctx = 8;
+        assert!(job.cut(&tokens).is_err());
         Ok(())
     }
 

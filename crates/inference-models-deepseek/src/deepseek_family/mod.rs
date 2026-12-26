@@ -16,7 +16,7 @@ use crate::{
     decoder::{
         CausalLm, DecoderLayer, DecoderStack, LayerActs, LayerAttention, LayerBuilder, LayerFfn,
         LayerLoad, LayerNorms, MlpKind, MtpHead, MtpHeadParts, MtpPlace, MtpSpec, Norm, NormKind,
-        NormNames, StackShape, StandardMtpBlock,
+        NormNames, StackShape, StandardMtpBlock, build_layer,
     },
     device_map::{DeviceMapper, DummyDeviceMapper},
     layers::{Activation, Mlp, RmsNorm},
@@ -99,6 +99,12 @@ impl<A> FamilyConfig<A> {
         }
     }
 
+    fn layer_windows(&self) -> Vec<Option<usize>> {
+        (0..self.num_hidden_layers)
+            .map(|layer| self.for_layer(layer).window)
+            .collect()
+    }
+
     pub fn kv_layer_count(&self) -> usize {
         self.num_hidden_layers + self.mtp_layers
     }
@@ -132,7 +138,7 @@ pub struct LayerCtx<'a, A> {
 
 /// How a family's attention is built; it runs as the shared decoder's [`LayerAttention`].
 pub trait FamilyAttention: LayerAttention + Sized + 'static {
-    type Config: Send + Sync;
+    type Config: Clone + Send + Sync + 'static;
     type Rope: Send + Sync;
 
     fn rope(
@@ -166,6 +172,13 @@ pub trait FamilyAttention: LayerAttention + Sized + 'static {
         real_device: &Device,
         world_size: usize,
     ) -> ModelConfigMetadata;
+
+    /// The layers a run that builds them one at a time keeps together, as one reads what another selected.
+    fn layers_together(cfg: &FamilyConfig<Self::Config>) -> Vec<std::ops::Range<usize>> {
+        (0..cfg.num_hidden_layers)
+            .map(|layer| layer..layer + 1)
+            .collect()
+    }
 
     fn auxiliary_paged_layers(
         _cfg: &FamilyConfig<Self::Config>,
@@ -540,6 +553,40 @@ impl<T: FamilyAttention> LayerBuilder for FamilyLayers<'_, T> {
 
 pub type FamilyModel<T> = CausalLm<T, MoeOrMlp>;
 
+fn family_shape<'a, C>(
+    cfg: &'a FamilyConfig<C>,
+    layer_windows: &'a [Option<usize>],
+    model_prefix: &'static str,
+) -> StackShape<'a> {
+    let module_names = crate::decoder::ModuleNames {
+        model: model_prefix,
+        ..crate::decoder::ModuleNames::HF
+    };
+    StackShape {
+        vocab_size: cfg.vocab_size,
+        hidden_size: cfg.hidden_size,
+        embed_dim: None,
+        rms_norm_eps: cfg.rms_norm_eps,
+        layer_windows,
+        loops: Default::default(),
+        window_keeps_prompt: false,
+        tie_word_embeddings: cfg.tie_word_embeddings,
+        quantization_config: &cfg.quantization_config,
+        norm: NormKind::Rms,
+        last_norm_kind: None,
+        norm_names: NormNames::PRE,
+        module_names,
+        embed_scale: cfg.embed_scale,
+        embed_norm: false,
+        gated_residuals: None,
+        final_logit_softcap: None,
+        mlp: MlpKind::Gated,
+        lm_head_bias: false,
+        streams: cfg.streams.as_ref(),
+        head_weights: Default::default(),
+    }
+}
+
 /// A family model over the attention `T`: the shared decoder with a MoE feed-forward past the dense layers.
 pub fn new_family_model<T: FamilyAttention>(
     cfg: &FamilyConfig<T::Config>,
@@ -568,47 +615,45 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
     attention_mechanism: AttentionImplementation,
     model_prefix: &'static str,
 ) -> Result<FamilyModel<T>> {
-    let layer_windows = (0..cfg.num_hidden_layers)
-        .map(|layer| cfg.for_layer(layer).window)
-        .collect::<Vec<_>>();
-    let module_names = crate::decoder::ModuleNames {
-        model: model_prefix,
-        ..crate::decoder::ModuleNames::HF
-    };
-    let shape = StackShape {
-        vocab_size: cfg.vocab_size,
-        hidden_size: cfg.hidden_size,
-        embed_dim: None,
-        rms_norm_eps: cfg.rms_norm_eps,
-        layer_windows: &layer_windows,
-        loops: Default::default(),
-        window_keeps_prompt: false,
-        tie_word_embeddings: cfg.tie_word_embeddings,
-        quantization_config: &cfg.quantization_config,
-        norm: NormKind::Rms,
-        last_norm_kind: None,
-        norm_names: NormNames::PRE,
-        module_names,
-        embed_scale: cfg.embed_scale,
-        embed_norm: false,
-        gated_residuals: None,
-        final_logit_softcap: None,
-        mlp: MlpKind::Gated,
-        lm_head_bias: false,
-        streams: cfg.streams.as_ref(),
-        head_weights: Default::default(),
-    };
+    let layer_windows = cfg.layer_windows();
+    let shape = family_shape(cfg, &layer_windows, model_prefix);
     let loading_isq = normal_loading_metadata.loading_isq;
     let dtype = vb.dtype();
     let vb_model = model_prefix
         .split('.')
         .fold(vb.clone(), |builder, part| builder.pp(part));
-    let stack = DecoderStack::new_with(
+    let rebuild = {
+        let cfg = cfg.clone();
+        let dsa_shared = Arc::new(crate::dsa::DsaSharedState::default());
+        Box::new(move |load: &LayerLoad<'_>, vb: ShardedVarBuilder| {
+            let rope = |cfg: &FamilyConfig<T::Config>| -> Result<_> {
+                let rope = T::rope(cfg, dtype, load.device, is_gptx)?;
+                Ok(HashMap::from([(load.device.location(), Arc::new(rope))]))
+            };
+            let windowed = cfg.windowed.as_ref().map(|windowed| rope(&windowed.cfg));
+            let builder = FamilyLayers::<T> {
+                cfg: &cfg,
+                ropes: rope(&cfg)?,
+                windowed_ropes: windowed.transpose()?.unwrap_or_default(),
+                real_device: load.device.clone(),
+                dsa_shared: dsa_shared.clone(),
+            };
+            let layer_windows = cfg.layer_windows();
+            build_layer(
+                &builder,
+                &family_shape(&cfg, &layer_windows, model_prefix),
+                load,
+                vb,
+            )
+        })
+    };
+    let mut stack = DecoderStack::new_rebuilding(
         shape,
         vb_model,
         Some(vb.pp("lm_head")),
         normal_loading_metadata,
         &attention_mechanism,
+        rebuild,
         |mapper, real_device| {
             let ropes = |cfg: &FamilyConfig<T::Config>| {
                 crate::device_map::per_layer_device(
@@ -635,6 +680,7 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
             })
         },
     )?;
+    stack.stream_together(T::layers_together(cfg));
     let world_size = stack.mapper.get_comm_for(0)?.world_size();
     let metadata = T::model_metadata(cfg, &attention_mechanism, &stack.device, world_size);
     let mut model = CausalLm::with_stack(

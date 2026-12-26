@@ -107,9 +107,8 @@ pub struct NormalSpecificConfig {
     pub from_uqff: Option<Vec<PathBuf>>,
     pub imatrix: Option<PathBuf>,
     pub calibration_file: Option<PathBuf>,
-    /// A directory to write each layer's input Hessian to (exllamav3's `--hessians` layout), from the calibration
-    /// file, in place of quantizing.
-    pub hessians_out: Option<PathBuf>,
+    /// What the load measures in place of serving.
+    pub measure: Option<super::isq::MeasureConfig>,
     /// An EXL3 model to write from the calibration file, in place of quantizing.
     pub exl3_out: Option<super::isq::Exl3WriteConfig>,
     pub hf_cache_path: Option<PathBuf>,
@@ -235,6 +234,7 @@ impl NormalLoader {
         uqff: super::loading::UqffLoad<'_>,
         embeddings_on_host: bool,
         moe_expert_cache: Option<usize>,
+        stream_device: Option<&Device>,
     ) -> Result<super::loading::LoadOutcome> {
         let _progress_guard = ProgressScopeGuard::new(silent);
         let serve_written = uqff.serves_written(device);
@@ -303,9 +303,9 @@ impl NormalLoader {
                     write_uqff: uqff.write(),
                     from_uqff: uqff.reads(),
                     has_imatrix: imatrix.is_some(),
-                    has_calibration: calibration_file.is_some(),
-                    calibrated_write: self.config.hessians_out.is_some()
-                        || self.config.exl3_out.is_some(),
+                    has_calibration: calibration_file.is_some() || self.config.measure.is_some(),
+                    calibrated_write: self.config.exl3_out.is_some()
+                        || self.config.measure.is_some(),
                 },
                 paths,
                 device,
@@ -326,12 +326,7 @@ impl NormalLoader {
             &mut paged_attn_config,
         )?;
         trace!("Model config: {:?}", self.inner.get_config_repr(&config)?);
-        // an EXL3 write or Hessian dump from the host streams the layers through the GPU, so the host load builds none
-        // (a build without CUDA collects Hessians over the loaded model)
-        let streamed = (self.config.exl3_out.is_some()
-            || (cfg!(feature = "cuda") && self.config.hessians_out.is_some()))
-            && device.is_cpu();
-        let _stream = streamed.then(inference_nn::decoder::stream_layers);
+        let _stream = stream_device.map(|_| inference_nn::decoder::stream_layers());
         let (model, tracker, dynamic_lora, switch_adapters) = super::loading::load_model(
             &*self.inner,
             &session,
@@ -393,16 +388,18 @@ impl NormalLoader {
             in_situ_quant,
             imatrix,
             calibration_file,
-            hessians_out: self.config.hessians_out.as_ref(),
+            measure: self.config.measure.as_ref(),
             exl3_out: self.config.exl3_out.as_ref(),
-            exl3_source: Some(super::isq_flow::Exl3Source {
+            source: super::isq_flow::CheckpointFiles {
                 weights: paths.get_weight_filenames(),
                 config: paths.get_config_filename(),
-            }),
+                overlays: self.prepared_source.as_ref().map(|s| &s.overlays),
+            },
             calibration: super::isq_flow::CalibrationCtx {
                 tokenizer: &tokenizer,
                 bos_tok_id: super::isq_flow::added_bos(&tokenizer),
                 load_device: &load_device,
+                stream_device,
                 mapper: Some(pipeline_mapper.as_ref()),
             },
             uqff: uqff.write().map(|write| super::isq_flow::UqffArtifact {
@@ -488,7 +485,7 @@ impl NormalLoader {
                 input: vec![SupportedModality::Text],
                 output: vec![SupportedModality::Text],
             },
-            loaded_only_to_write: uqff.write().is_some() || streamed,
+            loaded_only_to_write: uqff.write().is_some() || stream_device.is_some(),
             tracked_modules,
             source_weight_files,
             source_weight_source: weight_source,
@@ -551,6 +548,7 @@ impl Loader for NormalLoader {
             paged_attn_config,
             embeddings_on_host,
             moe_expert_cache,
+            stream_device,
             ..
         } = options;
         let uqff = super::loading::UqffLoad::new(
@@ -569,6 +567,7 @@ impl Loader for NormalLoader {
                 uqff,
                 embeddings_on_host,
                 moe_expert_cache,
+                stream_device,
             )
         })
     }

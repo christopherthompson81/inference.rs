@@ -271,6 +271,8 @@ pub(crate) struct PreparedSource {
     pub label_decision: Option<Arc<crate::decision::LabelDecision>>,
     /// adapters the checkpoint embeds and switches per token (granite-switch), their factors among `weights`
     pub switch: Option<Arc<crate::adapter::SwitchRouting>>,
+    /// the checkpoints a streamed measurement reads beside this one
+    pub overlays: super::isq_flow::MeasureOverlays,
 }
 
 pub(crate) struct HubPathsRequest<'a> {

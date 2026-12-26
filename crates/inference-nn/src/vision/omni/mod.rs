@@ -161,6 +161,10 @@ impl<A: LayerAttention, F: LayerFfn> OmniModel<A, F> {
 }
 
 impl<A: LayerAttention, F: LayerFfn> MultimodalModel for OmniModel<A, F> {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        self.text.layer_stream()
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

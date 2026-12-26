@@ -128,6 +128,10 @@ impl crate::model::BlockDiffusionMixin for Glm5NextVlModel {}
 impl AnyMoeBaseModelMixin for Glm5NextVlModel {}
 
 impl MultimodalModel for Glm5NextVlModel {
+    fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
+        crate::model::NormalModel::layer_stream(&self.text)
+    }
+
     fn forward(
         &self,
         input_ids: &Tensor,

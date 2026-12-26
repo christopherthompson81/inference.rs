@@ -160,7 +160,6 @@ impl QuantMethod for PendingIsqLayer {
         self.resolve().ok()?.weight_dims()
     }
 
-    #[cfg(feature = "cuda")]
     fn get_qtensor(&self) -> Option<Arc<inference_tensor::quantized::QTensor>> {
         self.resolve().ok()?.get_qtensor()
     }

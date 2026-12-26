@@ -5,10 +5,11 @@
 use std::sync::Arc;
 
 use inference_quant::{QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarBuilder};
-use inference_tensor::{D, DType, Result, Tensor};
+use inference_tensor::{D, DType, Device, Result, Tensor};
 
 use super::config::{GdnDims, GdnVHeadLayout};
 use super::{GdnLayerCache, RecurrentBatchKind};
+use crate::kv_cache::RecurrentStateLayout;
 
 // the convs over q, k and v, packed in this order
 const CONVS: [&str; 3] = ["q_conv1d", "k_conv1d", "v_conv1d"];
@@ -35,6 +36,24 @@ impl KdaConfig {
     /// The conv channels a sequence's state holds: q, k and v.
     pub fn conv_dim(&self) -> usize {
         3 * self.width()
+    }
+
+    /// Zeroed states for `batch` sequences.
+    pub fn fresh_state(
+        &self,
+        batch: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<GdnLayerCache> {
+        Ok(GdnLayerCache::gathered(
+            Tensor::zeros((batch, self.conv_dim(), self.conv_kernel), dtype, device)?,
+            Tensor::zeros(
+                (batch, self.heads, self.head_dim, self.head_dim),
+                DType::F32,
+                device,
+            )?,
+            RecurrentStateLayout::Opaque,
+        ))
     }
 
     fn dims(&self) -> GdnDims {

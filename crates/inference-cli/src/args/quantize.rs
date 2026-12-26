@@ -1,9 +1,11 @@
 //! Quantize command argument structs for UQFF generation
 
+use super::model::parse_positive_usize;
 use super::{parse_arch, parse_dtype};
 use clap::{Args, Subcommand, ValueEnum};
 use inference_api::engine::{
-    AutoDeviceMapParams, IsqOrganization, ModelDType, NormalLoaderType, PagedCacheType,
+    AutoDeviceMapParams, DEFAULT_CALIBRATION_CHUNK, IsqOrganization, ModelDType, NormalLoaderType,
+    PagedCacheType,
 };
 use std::path::PathBuf;
 
@@ -43,11 +45,11 @@ pub enum QuantizeCommand {
     Exl3(Exl3QuantizeOptions),
 
     /// Each linear's input Hessian (`X^T X / n`) of a text model over a calibration file, for `quantize gguf --hessians`
-    /// (and exllamav3's converter): a layer at a time through the GPU, the model on the host
+    /// (and exllamav3's converter): a layer at a time through the device, the model on the host
     Hessians(HessiansOptions),
 
-    /// A model's KL divergence from a llama-perplexity base (`--kl-divergence-base`) over the base's own chunks, a
-    /// layer at a time through the GPU with the model on the host: models too large for the GPU score in minutes
+    /// A model's KL divergence from llama-perplexity bases (`--kl-divergence-base`) over each base's own chunks, a
+    /// layer at a time through the device with the model on the host: models too large for the GPU score in minutes
     Kld(KldOptions),
 }
 
@@ -64,6 +66,37 @@ pub struct HessiansOptions {
     /// Output directory (one `<linear>.safetensors` each, holding `hin`)
     #[arg(short = 'o', long = "output")]
     pub output_path: PathBuf,
+
+    /// For a GGUF, the original model whose `config.json` and tokenizer a multimodal GGUF needs
+    #[arg(long)]
+    pub tok_model_id: Option<String>,
+
+    /// Tokens the model reads at once, besides the BOS
+    #[arg(long, default_value_t = DEFAULT_CALIBRATION_CHUNK, value_parser = parse_positive_usize)]
+    pub chunk_size: usize,
+
+    /// Give a MoE layer's experts each their own Hessian for the gate and up projections, from the tokens routed to
+    /// them, instead of the shared expert's for all
+    #[arg(long)]
+    pub per_expert: bool,
+
+    /// A GGUF quantization of the model to run beside it: Hessians of its inputs, with their cross moment with the
+    /// drift from the model's, for GPTAQ (`-m` a GGUF, streamed)
+    #[arg(long, conflicts_with = "resident")]
+    pub twin: Option<PathBuf>,
+
+    /// Route the twin's experts by its own router instead of the model's routes
+    #[arg(long, requires = "twin")]
+    pub twin_free_routes: bool,
+
+    /// Load the model whole onto its device and collect over it, instead of a layer at a time (which a model that
+    /// cannot stream falls back to)
+    #[arg(long)]
+    pub resident: bool,
+
+    /// The device to run on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available]
+    #[arg(long)]
+    pub device: Option<String>,
 }
 
 #[derive(Args, Clone)]
@@ -72,13 +105,24 @@ pub struct KldOptions {
     #[arg(short = 'm', long)]
     pub model_id: String,
 
-    /// With `--resident` and a GGUF, the original model whose `config.json` and tokenizer a multimodal GGUF needs
-    #[arg(long, requires = "resident")]
+    /// For a GGUF, the original model whose `config.json` and tokenizer a multimodal GGUF needs
+    #[arg(long)]
     pub tok_model_id: Option<String>,
 
-    /// The llama-perplexity KL divergence base to score against, or with `--text` the base to write
-    #[arg(long)]
-    pub kld_base: PathBuf,
+    /// The llama-perplexity KL divergence base to score against, or with `--text` the base to write. Repeatable: all
+    /// are scored in one pass over the model
+    #[arg(long, required = true)]
+    pub kld_base: Vec<PathBuf>,
+
+    /// An overlay GGUF (`quantize gguf --only`) scored as the model with its tensors in place of the model's, beside
+    /// the model itself. Repeatable
+    #[arg(long, conflicts_with = "text")]
+    pub candidate: Vec<PathBuf>,
+
+    /// Write the scores to this file as JSON: `[{name, scores: [{kld_base, kld, chunk_klds, ...}]}]`, the model first,
+    /// then each candidate, each with a score a base
+    #[arg(long, conflicts_with = "text")]
+    pub scores_out: Option<PathBuf>,
 
     /// Write `--kld-base` from this model over this text (special tokens parsed, as a chat template writes them),
     /// in llama-perplexity's format, instead of scoring against it
@@ -93,8 +137,8 @@ pub struct KldOptions {
     #[arg(long, default_value_t = 40, requires = "text")]
     pub chunks: usize,
 
-    /// Load the model whole onto its device and score through it, for a model that fits and the streamed load cannot
-    /// run a layer at a time (a looped core)
+    /// Load the model whole onto its device and score through it, instead of a layer at a time (which a model that
+    /// cannot stream falls back to)
     #[arg(long)]
     pub resident: bool,
 
@@ -103,8 +147,8 @@ pub struct KldOptions {
     #[arg(long = "pa-cache-type", requires = "resident", value_parser = |s: &str| s.parse::<PagedCacheType>())]
     pub cache_type: Option<PagedCacheType>,
 
-    /// With `--resident`, the device to score on (`cuda:N`, `vulkan:N`, ...) [default: the best available]
-    #[arg(long, requires = "resident")]
+    /// The device to run on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available]
+    #[arg(long)]
     pub device: Option<String>,
 
     /// With `--resident`, score the base's rows through decode steps over a paged cache, each token fed one at a time
@@ -112,12 +156,14 @@ pub struct KldOptions {
     /// path's kernels cost
     #[arg(long, requires = "resident", conflicts_with = "text")]
     pub decode: bool,
-    /// With `--resident`, the activation dtype to score in (`auto` is the engine's for the device)
-    #[arg(long, default_value = "auto", requires = "resident", value_parser = |s: &str| s.parse::<ModelDType>())]
-    pub dtype: ModelDType,
-    /// With `--resident`, whether quantized matmuls also read each int8 activation block's residual [default: the
+
+    /// The activation dtype to score in [default: bf16 streamed; with `--resident` `auto`, the engine's for the device]
+    #[arg(long, value_parser = |s: &str| s.parse::<ModelDType>())]
+    pub dtype: Option<ModelDType>,
+
+    /// Whether quantized matmuls also read each int8 activation block's residual [default: the
     /// model's choice]
-    #[arg(long, value_name = "true|false", requires = "resident")]
+    #[arg(long, value_name = "true|false")]
     pub residual_activations: Option<bool>,
 }
 
@@ -147,10 +193,14 @@ pub struct Exl3QuantizeOptions {
     #[arg(long)]
     pub codebook: Option<String>,
 
-    /// Load the model on the GPU and run it whole per layer, for models whose layers don't stream (the default
-    /// loads it on the host and streams one layer at a time through the GPU, so the model may exceed its memory)
+    /// Load the model whole on the GPU and run it whole per layer (the default loads it on the host and streams one
+    /// layer at a time through the GPU, so the model may exceed its memory; a model that cannot stream falls back)
     #[arg(long)]
     pub resident: bool,
+
+    /// The GPU to run on (`cuda:N`) [default: the first]
+    #[arg(long)]
+    pub device: Option<String>,
 }
 
 #[derive(Args, Clone)]
@@ -979,6 +1029,73 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("cannot be used with"));
+    }
+
+    fn measured(args: &[&str]) -> Result<QuantizeCommand, clap::Error> {
+        let cli = Cli::try_parse_from(["inference", "quantize"].iter().chain(args))?;
+        let Command::Quantize { model_type, .. } = cli.command else {
+            unreachable!()
+        };
+        Ok(model_type.expect("a quantize subcommand"))
+    }
+
+    #[test]
+    fn kld_takes_several_bases_and_candidates() {
+        let args = [
+            "kld",
+            "-m",
+            "org/m",
+            "--kld-base",
+            "a",
+            "--kld-base",
+            "b",
+            "--candidate",
+            "x.gguf",
+            "--candidate",
+            "y.gguf",
+            "--scores-out",
+            "s.json",
+            "--device",
+            "vulkan:0",
+        ];
+        let Ok(QuantizeCommand::Kld(options)) = measured(&args) else {
+            panic!("a kld command")
+        };
+        assert_eq!(options.kld_base, [Path::new("a"), Path::new("b")]);
+        assert_eq!(
+            options.candidate,
+            [Path::new("x.gguf"), Path::new("y.gguf")]
+        );
+        assert_eq!(options.scores_out.as_deref(), Some(Path::new("s.json")));
+        assert_eq!(options.device.as_deref(), Some("vulkan:0"));
+        assert!(!options.resident);
+        assert!(measured(&["kld", "-m", "org/m"]).is_err());
+        let decode = ["kld", "-m", "org/m", "--kld-base", "a", "--decode"];
+        assert!(measured(&decode).is_err());
+        assert!(measured(&[&decode[..], &["--resident"]].concat()).is_ok());
+    }
+
+    #[test]
+    fn a_hessian_twin_runs_beside_a_streamed_model() {
+        let twin = [
+            "hessians",
+            "-m",
+            "org/m",
+            "--calibration-file",
+            "t.txt",
+            "-o",
+            "out",
+            "--twin",
+            "q.gguf",
+            "--twin-free-routes",
+        ];
+        let Ok(QuantizeCommand::Hessians(options)) = measured(&twin) else {
+            panic!("a hessians command")
+        };
+        assert_eq!(options.chunk_size, DEFAULT_CALIBRATION_CHUNK);
+        assert!(options.twin_free_routes && !options.resident && !options.per_expert);
+        assert!(measured(&[&twin[..], &["--resident"]].concat()).is_err());
+        assert!(measured(&[&twin[..7], &["--twin-free-routes"]].concat()).is_err());
     }
 
     #[test]
