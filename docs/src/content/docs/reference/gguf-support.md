@@ -126,6 +126,7 @@ files when the repository and GGUF metadata identify them unambiguously. The dir
 | Step-3.7-Flash | `step35` (projector `step3vl`) |
 | Audio Flamingo 3 and Music Flamingo | `qwen2` (projector `musicflamingo`) |
 | GLM-ASR | `llama` (projector `glma`) |
+| Higgs Audio v3 STT | `qwen3` (projector `higgs_audio`) |
 | MERaLiON-2 | `gemma2` (projector `meralion`) |
 | Qwen2-Audio | `qwen2` (projector `qwen2a`) |
 | Ultravox | `llama` (projector `ultravox`) |
@@ -139,7 +140,7 @@ Multimodal Qwen3.5 and Qwen3.6 accept image and video input, but not audio. Gemm
 image/video and audio when the matching components are present in the model configuration and
 projector files.
 
-The audio GGUFs (Voxtral, Ultravox, Qwen2-Audio, Audio Flamingo 3, GLM-ASR, MERaLiON-2) load with no base repository: the config comes
+The audio GGUFs (Voxtral, Ultravox, Qwen2-Audio, Audio Flamingo 3, GLM-ASR, Higgs Audio, MERaLiON-2) load with no base repository: the config comes
 from the text and projector GGUFs' metadata. For Voxtral and GLM-ASR the loader's chat template replaces the one the
 published GGUFs embed (another Mistral model's; GLM-ASR's original, which writes no audio markers). llama.cpp converts
 GLM-ASR's original checkpoint, so its GGUFs load onto transformers' layout, as the safetensors loader reads it.
@@ -198,8 +199,8 @@ convolutions and embeddings stay f32, as llama.cpp's converter keeps them.
   GLM-5.x-Flash, Granite 4 Vision, Idefics3 and SmolVLM, Inkling 2, InternVL in transformers' layout (`-HF`), Kimi-VL,
   Kimi K2.5 and K3, LFM2-VL, Ling 3.0 VL, Llama 4, MiniMax M3, Mistral 3 and Pixtral, Muse Glimmer, Nemotron-H Omni and
   Nano VL, PaddleOCR-VL, Qwen2-VL to Qwen4
-- audio: Audio Flamingo 3, GLM-ASR, Granite Speech, MERaLiON-2, Qwen2-Audio, Qwen2.5 and Qwen3 Omni, Qwen3-ASR, Ultravox,
-  Voxtral
+- audio: Audio Flamingo 3, GLM-ASR, Granite Speech, Higgs Audio v3 STT, MERaLiON-2, Qwen2-Audio, Qwen2.5 and Qwen3 Omni,
+  Qwen3-ASR, Ultravox, Voxtral
 
 `inference quantize gguf --checkpoint` writes the text model as llama.cpp's converter does. FP8 weights become floats
 (BF16 by default). It refuses LLaVA 1.5 and LLaVA-NeXT, CogVLM2, Sarvam's MLA model and Ultravox's text half (use the text

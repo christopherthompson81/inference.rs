@@ -1,6 +1,6 @@
 ---
 title: Speech models
-description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, OuteTTS, Qwen3-TTS, OmniVoice and Chatterbox (the last three with voice cloning) for text-to-speech.
+description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, OuteTTS, Qwen3-TTS, OmniVoice and Chatterbox (the last three with voice cloning) for text-to-speech.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -31,6 +31,9 @@ inference.rs supports these speech-related model families:
   `/v1/audio/transcriptions` (word and segment timestamps from its CTC alignment head) or `/v1/chat/completions`.
 - **GLM-ASR**: an audio-in decoder (GLM-ASR-Nano) that transcribes up to 655 s through `/v1/audio/transcriptions`
   (whole-clip segments, no word timestamps) or answers through `/v1/chat/completions`.
+- **Higgs Audio v3 STT**: an audio-in decoder on Qwen3 that transcribes English through `/v1/audio/transcriptions`
+  (whole-clip segments, no word timestamps); see the
+  [model family notes](/guides/models/model-family-notes/#higgs-audio-v3-stt).
 - **Audio Flamingo 3**: an audio-in decoder that transcribes up to 600 s through `/v1/audio/transcriptions` and
   reasons about speech, sound and music through `/v1/chat/completions` (NVIDIA OneWay Noncommercial licence).
 - **MERaLiON-2**: an audio-in decoder on Gemma 2 that transcribes up to 300 s through `/v1/audio/transcriptions`
@@ -58,7 +61,7 @@ inference.rs supports these speech-related model families:
 - **OuteTTS**: OuteAI's text-to-speech in English, German and French over the WavTokenizer codec, also served via
   `/v1/audio/speech`.
 
-VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime are classified as multimodal models because audio is an input modality. Parakeet,
+VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime are classified as multimodal models because audio is an input modality. Parakeet,
 Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Qwen3-TTS, OmniVoice, Chatterbox and OuteTTS are dedicated speech models.
 
 ## Parakeet: speech recognition

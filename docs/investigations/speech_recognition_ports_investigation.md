@@ -129,3 +129,79 @@ line changed at a time.
 - Both faults left every tiny transcript and word time as they were: it is the tensors that prove the port, not the texts.
 
 **Implies.** Cohere Transcribe 2 is done.
+
+## Run 7 - 2026-12-26 04:52
+
+**Question.** What is Higgs Audio v3 STT made of, and does the port compute what the release's code does on a tiny checkpoint?
+
+**Read.** The code the release ships (Apache-2.0; no transformers release has the model), its safetensors headers, llama.cpp's
+converter at 525dba565 (MIT) and the headers of the ggml-org GGUF pair.
+
+**Command.** `scripts/higgs_audio_reference.py <release> tiny <fixture>` under transformers 4.51, which that code is written for, then
+`scripts/local_ci.sh --tests --filter='test(/higgs/)'`.
+
+**Finding.**
+
+- The tiny checkpoint's 44 distinct tensor names and ranks equal the published headers'.
+- It is Whisper large-v3's encoder over 4 s chunks, pooled by two before the final norm as Qwen2-Audio's, a projector whose
+  stride-2 depthwise convolution halves the positions again, and a Qwen3 decoder at the root of the checkpoint. The config calls the
+  head tied, but the checkpoint holds one of its own, and that is the one the release uses.
+- In eager attention the release adds its padding mask to the scores as 0 and 1 instead of masking. The reference runs SDPA, which
+  masks.
+- Every greedy token matched at the first run, with log-probabilities up to 0.008 off. The f16 key-value cache was not the cause: in
+  f32 0.0055 remained. The log-mel, the convolutions and the masked positions (66 of 72) agreed, and the release's own encoder gave our
+  numbers when called by itself. Its forward rounds the log-mel to bf16 first, whatever dtype the model runs in.
+- With goldens made from the exact log-mel, every log-probability is within 1e-5 at f32. The tests allow 3e-3 for the f16 cache.
+- Letting the encoder attend to the padding fails the test from the third token on.
+- We leave the bf16 rounding out, as it only loses precision.
+- The release's clean-up says it keeps three of a repeated word but keeps two. Ours keeps three.
+
+## Run 8 - 2026-12-26 05:05
+
+**Question.** Do the real weights transcribe as the release's code does?
+
+**Command.** `scripts/higgs_audio_reference.py <release> transcribe ref.json <clips>` in f32, then `inference serve --max-seq-len 8192
+--pa-context-len 8192` with the script's `compare` mode against the HTTP route. The clips: the 28 public ones of Run 3 (two in English;
+the others are outside what the release claims, but any clip shows whether the numbers agree), the two English ones joined (36 s),
+four copies of that (143 s), and 11 s, 17 s and 64 s of other public English speech.
+
+| Weights | Clips that differ | Of the English ones | Time | Memory |
+|---|---|---|---|---|
+| safetensors, bf16 (the default), RTX 3090 | 2 of 33 | 0 of 7 | 0.6 s a clip | 6.5 GiB |
+| ggml-org Q8_0 pair, RTX 3090 | 5 of 30 | 0 of 4 | 0.5 s a clip | 4.5 GiB |
+| safetensors, f32, CPU | 0 of 2 | 0 of 2 | 18 s a clip | |
+| safetensors, bf16, Vulkan on the 3090 | 6 of 30 | 1 of 4 | 0.7 s a clip | 6.9 GiB |
+
+**Finding.**
+
+- The differences are a capital letter and a comma in bf16 on CUDA, and mostly punctuation in Q8_0. Only one of them all is in English.
+- Both of those write the 143 s recording as its first sentence alone: the model ends there, and so does the release's code. The 64 s one of
+  different sentences comes out whole. The early end is a near tie: Vulkan in bf16 writes the recording's first 36 s, then ends.
+- Vulkan picks f32 by default, and there the load failed with an 8192-token context: 896 MB of keys and values against "616 MB safely
+  available", with 11 of the card's 24 GB in use. That is the shared sizing for Vulkan, not this model's code, and was not looked into.
+  `--dtype bf16` loads.
+- In f32 the model takes more than 10 GB on a GPU, so f32 was compared on the CPU only.
+- `language=fr` is refused. With no language given the model wrote every other language it was played, one Japanese clip in English.
+
+## Run 9 - 2026-12-26 05:18
+
+**Question.** What would Fish Audio Realtime 1 mini take?
+
+**Read.** The config, model card and licence of the thinker, llama.cpp's converter and audio graph at 525dba565 (MIT), and the headers of its
+GGUFs. No weights were downloaded.
+
+**Finding.** It is not a transcription model but the reasoning half of a voice agent: speech in, thinking and then text or a tool call out,
+with 35 billion parameters (3 billion active).
+
+- The decoder is Qwen3.5-35B-A3B's (hybrid linear attention, 256 experts, one MTP layer) with a vocabulary of 252,288. It exists here;
+  what is missing is the `fish_omni` config and names, and the GGUF pairing with a `fish_rt_a` projector.
+- The audio tower has the shape of Qwen3-Omni's (32 layers of 1280, the convolution stem over 100-frame chunks) but none of its attention:
+  RoPE in place of the position table, and each position reads itself and the 255 before it. A streaming session carries those keys and
+  values from one second of audio to the next. The log-mel is not centred and is padded to 640 samples.
+- The projector is two linears to 2048, with 13 tokens a second of audio.
+- BF16 takes about 70 GB; llama.cpp's Q4_K_M is 20.6 GB, so a check on real weights needs most of a 24 GB GPU or experts in host memory,
+  and there is no BF16 reference that fits one.
+- The weights are under the Fish Audio Community License 1.1: free for research and non-commercial use, commercial use only below a
+  yearly revenue of USD 500,000, and a separate agreement for hosted services.
+
+**Implies.** A port of its own, larger than either of the two above, and it belongs with the chat models: stopped here.
