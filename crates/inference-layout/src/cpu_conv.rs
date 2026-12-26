@@ -129,8 +129,8 @@ mod tests {
                 .broadcast_add(&b.reshape((1, 7, 1, 1))?)?;
             let got = conv2d(&x, &wt, &b, s, p)?;
             assert_eq!(got.dims(), want.dims());
-            let err = crate::test_util::max_abs(&got, &want)?;
-            assert!(err < 1e-4, "k={k} s={s} {h}x{w} err={err}");
+            let err = crate::test_util::rel_err(&got, &want)?;
+            assert!(err < 1e-5, "k={k} s={s} {h}x{w} rel err={err}");
         }
         Ok(())
     }
