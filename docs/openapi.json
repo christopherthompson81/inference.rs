@@ -16819,7 +16819,7 @@
               "integer",
               "null"
             ],
-            "description": "OmniVoice's passes over the utterance, Pocket TTS's steps for a frame, or Chatterbox's for the mels.",
+            "description": "OmniVoice's passes over the utterance, Pocket TTS's or Phonon's steps for a frame, or Chatterbox's for the mels.",
             "minimum": 0
           },
           "temperature": {

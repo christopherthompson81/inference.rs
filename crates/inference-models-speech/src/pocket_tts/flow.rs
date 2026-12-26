@@ -4,7 +4,7 @@ use inference_quant::ShardedVarBuilder;
 use inference_tensor::nn::{LayerNorm, Linear, Module};
 use inference_tensor::{D, Device, Result, Tensor};
 
-use super::release::Flow;
+use super::release::{Family, Flow, Release};
 use crate::mimi::linear;
 
 const LAYER_NORM_EPS: f64 = 1e-6;
@@ -15,10 +15,11 @@ struct TimeEmbedding {
     up: Linear,
     out: Linear,
     alpha: Tensor,
+    true_rms: bool,
 }
 
 impl TimeEmbedding {
-    fn new(width: usize, vb: &ShardedVarBuilder) -> Result<Self> {
+    fn new(width: usize, true_rms: bool, vb: &ShardedVarBuilder) -> Result<Self> {
         let freqs = vb.get_unchecked("freqs")?;
         let mlp = vb.pp("mlp");
         Ok(Self {
@@ -26,6 +27,7 @@ impl TimeEmbedding {
             freqs,
             out: linear(width, width, true, &mlp.pp(2))?,
             alpha: mlp.pp(3).get(width, "alpha")?,
+            true_rms,
         })
     }
 
@@ -33,15 +35,16 @@ impl TimeEmbedding {
         let angles = (&self.freqs * time)?;
         let waves = Tensor::cat(&[angles.cos()?, angles.sin()?], 0)?.unsqueeze(0)?;
         let ys = self.out.forward(&self.up.forward(&waves)?.silu()?)?;
-        // the reference's "RMS" norm divides by the unbiased deviation and leaves the mean on
-        #[allow(clippy::cast_precision_loss)]
-        let unbiased = (ys.dim(D::Minus1)? - 1) as f64;
-        let variance = ys
-            .broadcast_sub(&ys.mean_keepdim(D::Minus1)?)?
-            .sqr()?
-            .sum_keepdim(D::Minus1)?
-            / unbiased;
-        let scale = (variance? + RMS_EPS)?.sqrt()?.recip()?;
+        let power = if self.true_rms {
+            ys.sqr()?.mean_keepdim(D::Minus1)?
+        } else {
+            // Kyutai's "RMS" norm divides by the unbiased deviation and leaves the mean on
+            #[allow(clippy::cast_precision_loss)]
+            let unbiased = (ys.dim(D::Minus1)? - 1) as f64;
+            let centred = ys.broadcast_sub(&ys.mean_keepdim(D::Minus1)?)?;
+            (centred.sqr()?.sum_keepdim(D::Minus1)? / unbiased)?
+        };
+        let scale = (power + RMS_EPS)?.sqrt()?.recip()?;
         ys.broadcast_mul(&self.alpha)?.broadcast_mul(&scale)
     }
 }
@@ -70,8 +73,8 @@ fn modulate(xs: &Tensor, shift: &Tensor, scale: &Tensor) -> Result<Tensor> {
 }
 
 impl FlowHead {
-    /// `residual` tells the one-step heads apart, which their tensors do not.
-    pub fn new(residual: bool, vb: &ShardedVarBuilder, device: &Device) -> Result<Self> {
+    pub fn new(release: &Release, vb: &ShardedVarBuilder, device: &Device) -> Result<Self> {
+        let true_rms = release.family == Family::Phonon;
         let (width, latent) = vb.pp("input_proj").get_unchecked("weight")?.dims2()?;
         let condition = vb.pp("cond_embed").get_unchecked("weight")?.dim(1)?;
         let count = |module: &str, tensor: &str| {
@@ -80,10 +83,10 @@ impl FlowHead {
                 .count()
         };
         let times = (0..count("time_embed", "freqs"))
-            .map(|i| TimeEmbedding::new(width, &vb.pp("time_embed").pp(i)))
+            .map(|i| TimeEmbedding::new(width, true_rms, &vb.pp("time_embed").pp(i)))
             .collect::<Result<Vec<_>>>()?;
         let kind = match times.len() {
-            0 if residual => Flow::Residual,
+            0 if release.residual_flow => Flow::Residual,
             0 => Flow::Direct,
             1 => Flow::OneTime,
             2 => Flow::TwoTimes,

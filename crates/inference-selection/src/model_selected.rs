@@ -24,7 +24,7 @@ pub struct SpeechGenerationSpec {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub top_k: Option<usize>,
-    /// OmniVoice's passes over the utterance, Pocket TTS's steps for a frame, or Chatterbox's for the mels.
+    /// OmniVoice's passes over the utterance, Pocket TTS's or Phonon's steps for a frame, or Chatterbox's for the mels.
     #[serde(default)]
     pub steps: Option<usize>,
     /// How expressive Chatterbox is, 0.5 being its own default and 1.0 dramatic.

@@ -12,7 +12,7 @@ use inference_models_speech::omnivoice::{
 };
 use inference_models_speech::outetts::OuteTts;
 use inference_models_speech::pocket_tts::{
-    LANGUAGES_DIR, PocketTts, PocketTtsSampling, VOICES_DIR,
+    LANGUAGES_DIR, PHONON_VOICE_FILE, PocketTts, PocketTtsSampling, VOICES_DIR,
 };
 use inference_models_speech::wavtokenizer::WavTokenizer;
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
@@ -24,11 +24,14 @@ use crate::{
     lfm2_bidirectional_tiny::devices,
     omnivoice_tiny::differing,
     outetts_tiny::{self, greedy, in_voice},
+    phonon_tiny,
     pocket_tts_tiny::{KEPT_LATENTS, signed},
     speech_drawn::{samples_off_by, uniform},
 };
 
 const POCKET_TTS_ENV: &str = "INFERENCE_TEST_POCKET_TTS";
+// `gradium/phonon-31m-en`
+const PHONON_ENV: &str = "INFERENCE_TEST_PHONON";
 const OMNIVOICE_ENV: &str = "INFERENCE_TEST_OMNIVOICE";
 const CHATTERBOX_ENV: &str = "INFERENCE_TEST_CHATTERBOX";
 // the repo of Turbo or of Nano
@@ -223,6 +226,35 @@ struct PocketClip {
 struct PocketGolden {
     clip: PocketClip,
     languages: std::collections::BTreeMap<String, PocketLanguage>,
+}
+
+#[derive(serde::Deserialize)]
+struct PhononGolden {
+    said: Vec<phonon_tiny::Said>,
+}
+
+#[test]
+fn phonon_speaks_as_its_code() -> anyhow::Result<()> {
+    // the default f16 cache rounds, and each frame is fed back
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some((root, golden)) = goldens::<PhononGolden>(PHONON_ENV)? else {
+        return Ok(());
+    };
+    let mut failures = Vec::new();
+    for device in devices() {
+        let model = PocketTts::load(&root, &[root.join(PHONON_VOICE_FILE)], &device)?;
+        for said in &golden.said {
+            failures.extend(phonon_tiny::failures(
+                &model,
+                said,
+                &device,
+                SAMPLES_TOL,
+                SAMPLES_TOL,
+            )?);
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
 }
 
 #[test]

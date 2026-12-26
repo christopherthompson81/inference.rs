@@ -1,6 +1,6 @@
 ---
 title: Speech models
-description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, OuteTTS, Qwen3-TTS, OmniVoice and Chatterbox (the last three with voice cloning) for text-to-speech.
+description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Phonon, OuteTTS, Qwen3-TTS, OmniVoice and Chatterbox (the last three with voice cloning) for text-to-speech.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -50,6 +50,8 @@ inference.rs supports these speech-related model families:
 - **Kokoro**: an 82M-parameter text-to-speech model with preset voices, also served via `/v1/audio/speech`.
 - **Pocket TTS**: Kyutai's small text-to-speech model with preset voices in seven languages, faster than real time on a
   CPU, also served via `/v1/audio/speech`.
+- **Phonon**: Gradium's 31M and 40M text-to-speech models, built on Pocket TTS, with a catalog of preset voices, faster
+  than real time on a CPU, also served via `/v1/audio/speech`.
 - **Qwen3-TTS** (12 Hz, 0.6B and 1.7B): multilingual text-to-speech with preset voices (CustomVoice), a voice
   described in words (VoiceDesign) or a voice cloned from a clip (Base), from the release or llama.cpp's GGUFs, also
   served via `/v1/audio/speech`.
@@ -62,7 +64,7 @@ inference.rs supports these speech-related model families:
   `/v1/audio/speech`.
 
 VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime are classified as multimodal models because audio is an input modality. Parakeet,
-Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Qwen3-TTS, OmniVoice, Chatterbox and OuteTTS are dedicated speech models.
+Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Phonon, Qwen3-TTS, OmniVoice, Chatterbox and OuteTTS are dedicated speech models.
 
 ## Parakeet: speech recognition
 
@@ -1323,6 +1325,36 @@ frames, for each chunk). On a desktop CPU the English model takes 0.27 seconds f
 The weights are licensed CC BY 4.0; each voice has a license of its own, listed on `kyutai/tts-voices`. Kyutai forbids
 cloning a voice without its owner's consent, and speech meant to mislead. Its code does not mark the audio as generated,
 and neither does this one.
+
+## Phonon: text to speech on a CPU
+
+```bash
+inference serve -m gradium/phonon-31m-en
+```
+
+Gradium's models are built as Pocket TTS is and spoken the same way, in chunks of up to 50 tokens. `phonon-31m-en` speaks
+English; the 40M ones speak other languages, each repository its own or, for `phonon-40m-multilingual`, five. Only the
+31M English model has been compared with the reference. The weights load from `model.safetensors`; the repositories' GGUFs
+do not load.
+
+Request fields Phonon reads:
+
+- `voice`: a voice of `gradium/phonon-voices`, by name (`Zoey`, `Easton`, `The Snow Queen`) or by id. The voices in the
+  model's languages are downloaded with it. Unset, it is the repository's own, `default`. A local folder has that one, and
+  any in a `voices/` folder with their `voices.jsonl` beside it.
+- `seed`: repeats a request's audio.
+
+`language` may name one of the model's own languages, as a code (`en`). `reference_audio` is rejected, since Gradium does
+not publish the encoder that cloning a voice needs, and so are `instructions`, `speed` and `phonemes`.
+
+The model's tokenizer cleans up quotes, accents and symbols. It does not spell out numbers, prices, times or dates, as
+Gradium's own runtime does first: write them as words where they must be read a certain way.
+
+The spec's `generation` takes the fields Pocket TTS does, with the same defaults. On a Ryzen 7840U's CPU the 31M model
+takes 0.2 seconds for each second of audio.
+
+`phonon-31m-en` and the voices are licensed Apache 2.0. The other sizes are CC BY-NC 4.0, not for
+commercial use, and Hugging Face asks you to accept their terms before downloading.
 
 ## OmniVoice: text to speech in 600 languages
 
