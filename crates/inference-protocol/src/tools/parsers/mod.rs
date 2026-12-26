@@ -17,11 +17,13 @@ mod kimi_k3;
 mod liquid;
 mod llama;
 mod minimax;
+mod mistral_args;
 mod mistral_nemo;
 mod qwen;
 mod tagged_args;
 
 pub(crate) use cohere::CitationFilter;
+pub(crate) use mistral_args::mistral_more_calls_possible;
 pub(crate) use qwen::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN, has_bare_values};
 
 use anyhow::Result;
@@ -39,7 +41,8 @@ const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     SEED_TOOL_CALL_OPEN,
     SEED_TOOL_CALL_CLOSE,
     "<|python_tag|>",
-    "[TOOL_CALLS]",
+    mistral_args::CALL,
+    mistral_args::ARGS,
     "<tool_calls>",
     "</tool_calls>",
     "<|message|>",
@@ -83,6 +86,8 @@ pub enum ToolCallFormat {
     Liquid,
     /// `[TOOL_CALLS][{"name":"...","arguments":{...}}]`
     MistralNemo,
+    /// `[TOOL_CALLS]NAME[ARGS]{...}`, one after another
+    MistralArgs,
     /// `<tool_calls>[{"name":"...","arguments":{...}}]</tool_calls>`
     Hunyuan,
     /// Multi-line with ` ```json` fence and `<｜tool▁call▁end｜>` delimiter
@@ -192,6 +197,7 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
             Box::new(k2_horizon::K2HorizonParser),
             Box::new(hunyuan::HunyuanParser),
             Box::new(mistral_nemo::MistralNemoParser),
+            Box::new(mistral_args::MistralArgsParser),
             Box::new(deepseek::DeepSeekParser),
         ]
     });
@@ -213,7 +219,16 @@ pub fn ends_in_tool_call_start(text: &str) -> bool {
 /// `text`.  Returns `None` if no format matches or if the format is not
 /// yet ready for grammar activation (e.g. DeepSeek before the JSON fence).
 pub fn build_tool_call_grammar(text: &str, tools: &[Tool]) -> Option<TopLevelGrammar> {
-    for parser in PARSERS.iter() {
+    continue_tool_call(None, text, tools)
+}
+
+/// [`build_tool_call_grammar`] for a model whose own `format` is known: formats may share their first marker.
+pub(crate) fn continue_tool_call(
+    format: Option<ToolCallFormat>,
+    text: &str,
+    tools: &[Tool],
+) -> Option<TopLevelGrammar> {
+    for parser in parsers_for(format) {
         if parser.could_be_tool_call(text) {
             // DeepSeek: wait until the JSON fence is present so we don't
             // activate grammar before the function name is complete.
@@ -388,7 +403,9 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
         ToolCallFormat::DeepSeek => {
             strip_delimited_segments(message, "<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>")
         }
-        ToolCallFormat::MistralNemo => strip_from_first(message, "[TOOL_CALLS]"),
+        ToolCallFormat::MistralNemo | ToolCallFormat::MistralArgs => {
+            strip_from_first(message, mistral_args::CALL)
+        }
         ToolCallFormat::Hunyuan => {
             strip_delimited_segments(message, "<tool_calls>", "</tool_calls>")
         }

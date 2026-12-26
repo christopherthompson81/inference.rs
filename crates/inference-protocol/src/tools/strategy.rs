@@ -99,7 +99,7 @@ impl ToolCallStrategy for TextToolCallStrategy {
         text: Option<&str>,
         tools: &[Tool],
     ) -> Option<TopLevelGrammar> {
-        parsers::build_tool_call_grammar(text?, tools)
+        parsers::continue_tool_call(self.preferred_format, text?, tools)
     }
 
     fn required_grammar(&self, tools: &[Tool], _boundary: ToolCallBoundary) -> TopLevelGrammar {

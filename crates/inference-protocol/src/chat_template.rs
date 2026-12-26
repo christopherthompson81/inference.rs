@@ -175,6 +175,12 @@ impl ChatTemplate {
             .any(|t| crate::reasoning_parsers::tag_based::is_seed_think_template(t))
     }
 
+    pub fn uses_mistral_think_tags(&self) -> bool {
+        self.get_template_contents()
+            .iter()
+            .any(|t| crate::reasoning_parsers::tag_based::is_mistral_think_template(t))
+    }
+
     pub fn uses_ifm_think_tags(&self) -> bool {
         self.get_template_contents()
             .iter()
@@ -506,6 +512,8 @@ pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat
         Some(ToolCallFormat::Liquid)
     } else if template.contains("<|python_tag|>") {
         Some(ToolCallFormat::Llama)
+    } else if template.contains("[TOOL_CALLS]") && template.contains("[ARGS]") {
+        Some(ToolCallFormat::MistralArgs)
     } else if template.contains("[TOOL_CALLS]") {
         Some(ToolCallFormat::MistralNemo)
     } else if template.contains("<tool_calls>") && template.contains("</tool_calls>") {
@@ -1922,6 +1930,10 @@ mod tests {
             ),
             ("<|python_tag|>{{ tool }}", ToolCallFormat::Llama),
             ("[TOOL_CALLS]{{ tool_calls }}", ToolCallFormat::MistralNemo),
+            (
+                "[TOOL_CALLS]{{ name }}[ARGS]{{ arguments }}",
+                ToolCallFormat::MistralArgs,
+            ),
             (
                 "<tool_calls>{{ tool_calls }}</tool_calls>",
                 ToolCallFormat::Hunyuan,

@@ -48,6 +48,7 @@ pub enum ReasoningMode {
 pub fn is_reasoning_template(template: &str) -> bool {
     tag_based::is_think_tag_template(template)
         || tag_based::is_seed_think_template(template)
+        || tag_based::is_mistral_think_template(template)
         || tag_based::is_channel_tag_template(template)
         || tag_based::is_inkling_template(template)
 }
