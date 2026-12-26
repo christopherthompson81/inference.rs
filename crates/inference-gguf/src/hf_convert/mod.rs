@@ -4,6 +4,8 @@
 mod bert;
 mod deepseek;
 mod deepseek_v4;
+mod fp8;
+mod gated_decoders;
 mod gemma;
 mod granite;
 mod inkling2;
@@ -13,6 +15,8 @@ mod nemotron_h;
 mod phi;
 mod pre_hashes;
 mod qwen;
+#[cfg(test)]
+mod reference_tests;
 mod rwkv;
 mod ssm;
 mod text;
@@ -27,10 +31,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use float8::F8E4M3;
 use inference_quant::{e8m0_value, requantize::RequantizeSource, split_nibble_pairs};
 use inference_tensor::quantized::gguf_file::{self, Header, RawTensorInfo, Value, VersionedMagic};
 use serde_json::Value as Json;
+
+use fp8::scale_fp8;
 
 const GGML_F32: u32 = 0;
 const GGML_F16: u32 = 1;
@@ -94,6 +99,7 @@ enum SourceDType {
     F8E4M3,
     I8,
     F8E8M0,
+    U8,
 }
 
 impl SourceDType {
@@ -107,6 +113,7 @@ impl SourceDType {
             "F8_E4M3" => Self::F8E4M3,
             "I8" => Self::I8,
             "F8_E8M0" => Self::F8E8M0,
+            "U8" => Self::U8,
             other => anyhow::bail!("checkpoint tensors of {other} are not converted yet"),
         })
     }
@@ -116,12 +123,12 @@ impl SourceDType {
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::Bf16 => 2,
             Self::I64 => 8,
-            Self::F8E4M3 | Self::I8 | Self::F8E8M0 => 1,
+            Self::F8E4M3 | Self::I8 | Self::F8E8M0 | Self::U8 => 1,
         }
     }
 
     fn is_codes(self) -> bool {
-        matches!(self, Self::F8E4M3 | Self::I8 | Self::F8E8M0)
+        matches!(self, Self::F8E4M3 | Self::I8 | Self::F8E8M0 | Self::U8)
     }
 
     fn ggml(self) -> u32 {
@@ -130,7 +137,7 @@ impl SourceDType {
             Self::F16 => GGML_F16,
             Self::Bf16 => GGML_BF16,
             Self::I32 => GGML_I32,
-            Self::I64 | Self::F8E4M3 | Self::I8 | Self::F8E8M0 => GGML_F32,
+            Self::I64 | Self::F8E4M3 | Self::I8 | Self::F8E8M0 | Self::U8 => GGML_F32,
         }
     }
 }
@@ -140,11 +147,17 @@ struct SourceTensor {
     dtype: SourceDType,
     shape: Vec<usize>,
     start: u64,
+    // the FP8 codes the shard holds in place of `dtype`'s values
+    codes: Option<fp8::Codes>,
 }
 
 impl SourceTensor {
     fn bytes(&self) -> usize {
-        self.shape.iter().product::<usize>() * self.dtype.size()
+        let stored = match self.codes {
+            Some(_) => SourceDType::F8E4M3,
+            None => self.dtype,
+        };
+        self.shape.iter().product::<usize>() * stored.size()
     }
 }
 
@@ -234,6 +247,7 @@ impl Checkpoint {
                         dtype,
                         shape,
                         start: SAFETENSORS_HEADER_LEN + len + start,
+                        codes: None,
                     },
                 );
             }
@@ -266,7 +280,13 @@ impl Checkpoint {
             .expect("a checkpoint shard poisoned");
         file.seek(SeekFrom::Start(tensor.start))?;
         file.read_exact(&mut bytes)?;
-        Ok(bytes)
+        drop(file);
+        let Some(codes) = &tensor.codes else {
+            return Ok(bytes);
+        };
+        let scales = self.read_f32(&codes.scale)?;
+        scale_fp8(&bytes, &tensor.shape, &scales, codes.block, codes.ranks)
+            .with_context(|| format!("scaling {name}"))
     }
 
     fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
@@ -274,7 +294,7 @@ impl Checkpoint {
         let raw = self.raw(name)?;
         Ok(match tensor.dtype {
             SourceDType::F8E8M0 => raw.iter().map(|&code| e8m0_value(code)).collect(),
-            SourceDType::F8E4M3 | SourceDType::I8 => {
+            SourceDType::F8E4M3 | SourceDType::I8 | SourceDType::U8 => {
                 anyhow::bail!("{name} holds codes, which need their scales")
             }
             dtype => decode(&raw, dtype),
@@ -407,6 +427,11 @@ pub(crate) enum PartOp {
     DeinterleaveAxis1,
     // `Inkling2Model` `.static_weight` / `.static_w`: [W, C] -> flip(0).T -> [C, W]
     FlipAxis0AndTranspose,
+    // Rows stacked a training rank at a time as `ranks` stretches of `[q, k, v]`, put as all of Q, K, then V
+    GatherRanks {
+        ranks: usize,
+        rows: [usize; 3],
+    },
     // FP8 E4M3 codes times the scale of their `block` in tensor `scale`, as f32
     ScaleFp8 {
         scale: String,
@@ -453,6 +478,8 @@ pub(crate) enum ValueOp {
     None,
     // Mamba-2 / GDN A from its log: `-exp(A_log)` correctly rounded to f32
     NegExp,
+    // Ling 3's KDA A from its log, which llama.cpp negates as it reads it
+    Exp,
     // Synthesized tensor (e.g. Llama 3 `rope_freqs.weight`) with no checkpoint source tensor
     Generated(Vec<f32>),
     // Synthesized I32 tensor (e.g. DeepSeek-V4 `ffn_gate_tid2eid.weight`) stored as GGML_I32
@@ -523,7 +550,7 @@ pub struct HfGgufSource {
 
 #[derive(Clone, Copy)]
 enum Architecture {
-    NemotronH,
+    NemotronH(nemotron_h::NemotronFamily),
     Bert(bert::BertFamily),
     Gemma(gemma::GemmaFamily),
     Text(text::TextFamily),
@@ -532,6 +559,7 @@ enum Architecture {
     Granite(granite::GraniteFamily),
     Decoder(moe_decoders::DecoderFamily),
     Deepseek(deepseek::DeepseekFamily),
+    Gated(gated_decoders::GatedFamily),
     DeepseekV4,
     Ssm(ssm::SsmFamily),
     Rwkv(rwkv::RwkvFamily),
@@ -544,8 +572,15 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         | "NemotronH_Nano_VL_V2"
         | "NemotronH_Nano_VL_V3"
         | "NemotronH_Nano_Omni_V1"
-        | "NemotronH_Nano_Omni_Reasoning_V3"
-        | "Nemotron3_5TranscribeForConditionalGeneration" => Some(Architecture::NemotronH),
+        | "NemotronH_Nano_Omni_Reasoning_V3" => Some(Architecture::NemotronH(
+            nemotron_h::NemotronFamily::NemotronH,
+        )),
+        "NemotronHPuzzleForCausalLM" => {
+            Some(Architecture::NemotronH(nemotron_h::NemotronFamily::Puzzle))
+        }
+        "Nemotron3_5TranscribeForConditionalGeneration" => Some(Architecture::NemotronH(
+            nemotron_h::NemotronFamily::Transcribe,
+        )),
         "LlamaBidirectionalModel" => Some(Architecture::Text(text::TextFamily::LlamaEmbed)),
         "BertModel" | "BertForMaskedLM" | "CamembertModel" => {
             Some(Architecture::Bert(bert::BertFamily::Bert))
@@ -724,6 +759,18 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "DeepseekOCRForCausalLM" | "DeepseekOCR2ForCausalLM" | "UnlimitedOCRForCausalLM" => Some(
             Architecture::Deepseek(deepseek::DeepseekFamily::DeepSeek2Ocr),
         ),
+        "Mistral4ForCausalLM" => Some(Architecture::Deepseek(deepseek::DeepseekFamily::Mistral4)),
+        "Bienenelfe1ForCausalLM" | "Kolibri1ForCausalLM" => {
+            Some(Architecture::Gated(gated_decoders::GatedFamily::Kolibri))
+        }
+        "LagunaForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Laguna)),
+        "BailingMoeV3ForCausalLM" | "BailingMoeV3VLForConditionalGeneration" => {
+            Some(Architecture::Gated(gated_decoders::GatedFamily::Ling3))
+        }
+        "MiMoV2FlashForCausalLM" | "MiMoV2ForCausalLM" => {
+            Some(Architecture::Gated(gated_decoders::GatedFamily::MimoV2))
+        }
+        "Spark2_5ForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Spark25)),
         "Glm4MoeLiteForCausalLM" => Some(Architecture::Deepseek(
             deepseek::DeepseekFamily::Glm4MoeLite,
         )),
@@ -814,6 +861,15 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         {
             return Ok(Some(Architecture::Bert(bert::BertFamily::JinaBertV3)));
         }
+        // Mistral Small 4 keeps Small 3's class around a decoder of its own
+        let decoder = text::sub_text_config(&config).and_then(|text| text.get("model_type"));
+        if matches!(arch, Architecture::Text(text::TextFamily::Mistral3))
+            && decoder.and_then(Json::as_str) == Some("mistral4")
+        {
+            return Ok(Some(Architecture::Deepseek(
+                deepseek::DeepseekFamily::Mistral4,
+            )));
+        }
         return Ok(Some(arch));
     }
     // Mirrors `get_model_architecture`: unwrap sub-config `architectures` for multimodal wrappers
@@ -860,12 +916,21 @@ impl HfGgufSource {
                 dir.display()
             )
         })?;
-        let checkpoint = Checkpoint::open(dir)?;
+        let mut checkpoint = Checkpoint::open(dir)?;
+        // these two read their codes themselves
+        if !matches!(
+            arch,
+            Architecture::DeepseekV4 | Architecture::Inkling2 { .. }
+        ) {
+            checkpoint.resolve_fp8()?;
+        }
         let outtype = options
             .outtype
             .unwrap_or_else(|| checkpoint.guessed_outtype());
         let converted = match arch {
-            Architecture::NemotronH => nemotron_h::convert(&checkpoint, outtype, options)?,
+            Architecture::NemotronH(family) => {
+                nemotron_h::convert(&checkpoint, family, outtype, options)?
+            }
             Architecture::Bert(family) => bert::convert(&checkpoint, family, outtype, options)?,
             Architecture::Gemma(family) => gemma::convert(&checkpoint, family, outtype, options)?,
             Architecture::Text(family) => text::convert(&checkpoint, family, outtype, options)?,
@@ -879,6 +944,9 @@ impl HfGgufSource {
             }
             Architecture::Deepseek(family) => {
                 deepseek::convert(&checkpoint, family, outtype, options)?
+            }
+            Architecture::Gated(family) => {
+                gated_decoders::convert(&checkpoint, family, outtype, options)?
             }
             Architecture::DeepseekV4 => deepseek_v4::convert(&checkpoint, outtype, options)?,
             Architecture::Ssm(family) => ssm::convert(&checkpoint, family, outtype, options)?,
@@ -971,7 +1039,7 @@ impl HfGgufSource {
             PartOp::Mxfp4Blocks { .. } => unreachable!("returned above"),
             PartOp::ScaleFp8 { ref scale, block } => {
                 let scales = self.checkpoint.read_f32(scale)?;
-                raw = scale_fp8(&raw, &source.shape, &scales, block)
+                raw = scale_fp8(&raw, &source.shape, &scales, block, 1)
                     .with_context(|| format!("scaling {} for {}", part.name, plan.name))?;
                 dtype = SourceDType::F32;
             }
@@ -987,6 +1055,10 @@ impl HfGgufSource {
             PartOp::SliceAxis0 { start, len } => {
                 raw = slice_axis0(&raw, &source.shape, source.dtype.size(), start, len)
                     .with_context(|| format!("slicing {} for {}", part.name, plan.name))?;
+            }
+            PartOp::GatherRanks { ranks, rows } => {
+                raw = gather_ranks(&raw, &source.shape, ranks, rows)
+                    .with_context(|| format!("regrouping {} for {}", part.name, plan.name))?;
             }
             PartOp::PadAxis0 { rows } => {
                 raw = pad_axis0(&raw, &source.shape, source.dtype.size(), rows)
@@ -1120,7 +1192,11 @@ impl HfGgufSource {
         }
         if !matches!(
             plan.op,
-            ValueOp::NegExp | ValueOp::AddOne | ValueOp::Scale(_) | ValueOp::ScaleRows(_)
+            ValueOp::Exp
+                | ValueOp::NegExp
+                | ValueOp::AddOne
+                | ValueOp::Scale(_)
+                | ValueOp::ScaleRows(_)
         ) && dtype != SourceDType::I64
             && dtype.ggml() == plan.ggml
         {
@@ -1128,11 +1204,12 @@ impl HfGgufSource {
         }
         let mut values = decode(&raw, dtype);
         match &plan.op {
-            ValueOp::NegExp => {
+            ValueOp::Exp | ValueOp::NegExp => {
+                let sign = if plan.op == ValueOp::Exp { 1.0 } else { -1.0 };
                 for v in &mut values {
                     #[allow(clippy::cast_possible_truncation)]
                     let exp = f64::from(*v).exp() as f32;
-                    *v = -exp;
+                    *v = sign * exp;
                 }
             }
             ValueOp::AddOne => {
@@ -1232,32 +1309,6 @@ impl HfGgufSource {
     }
 }
 
-fn scale_fp8(
-    raw: &[u8],
-    shape: &[usize],
-    scales: &[f32],
-    [block_rows, block_cols]: [usize; 2],
-) -> Result<Vec<u8>> {
-    let &[rows, cols] = shape else {
-        anyhow::bail!("FP8 blocks span two dimensions, the weight has {shape:?}");
-    };
-    let scale_cols = cols.div_ceil(block_cols);
-    anyhow::ensure!(
-        scales.len() == rows.div_ceil(block_rows) * scale_cols,
-        "{} scales for a weight of {shape:?} in blocks of {block_rows} x {block_cols}",
-        scales.len()
-    );
-    let mut out = Vec::with_capacity(raw.len() * size_of::<f32>());
-    for (r, row) in raw.chunks_exact(cols).enumerate() {
-        let scales = &scales[r / block_rows * scale_cols..];
-        for (c, &code) in row.iter().enumerate() {
-            let value = F8E4M3::from_bits(code).to_f32() * scales[c / block_cols];
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    Ok(out)
-}
-
 fn mxfp4_blocks(pairs: &[u8], scales: &[u8]) -> Result<Vec<u8>> {
     let (groups, rest) = pairs.as_chunks::<{ MXFP4_GROUP / 2 }>();
     anyhow::ensure!(
@@ -1289,6 +1340,25 @@ fn slice_axis0(
     );
     let row_bytes = shape[1..].iter().product::<usize>() * elem;
     Ok(raw[start * row_bytes..(start + len) * row_bytes].to_vec())
+}
+
+fn gather_ranks(raw: &[u8], shape: &[usize], ranks: usize, rows: [usize; 3]) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        shape.first() == Some(&rows.iter().sum()) && rows.iter().all(|r| r.is_multiple_of(ranks)),
+        "{rows:?} rows of Q, K and V over {ranks} ranks for a weight of {shape:?}"
+    );
+    let row_bytes = raw.len() / shape[0];
+    let rank_bytes = raw.len() / ranks;
+    let mut out = Vec::with_capacity(raw.len());
+    let mut start = 0;
+    for rows in rows {
+        let len = rows / ranks * row_bytes;
+        for rank in raw.chunks_exact(rank_bytes) {
+            out.extend_from_slice(&rank[start..start + len]);
+        }
+        start += len;
+    }
+    Ok(out)
 }
 
 fn pad_axis0(raw: &[u8], shape: &[usize], elem: usize, target_rows: usize) -> Result<Vec<u8>> {
@@ -1705,7 +1775,7 @@ fn decode(raw: &[u8], dtype: SourceDType) -> Vec<f32> {
             .iter()
             .map(|b| i64::from_le_bytes(*b) as f32)
             .collect(),
-        SourceDType::F8E4M3 | SourceDType::I8 | SourceDType::F8E8M0 => {
+        SourceDType::F8E4M3 | SourceDType::I8 | SourceDType::F8E8M0 | SourceDType::U8 => {
             unreachable!("codes are read with their scales")
         }
     }

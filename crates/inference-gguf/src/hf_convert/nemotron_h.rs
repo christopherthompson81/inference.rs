@@ -1,6 +1,7 @@
 //! Nemotron-H as llama.cpp's `NemotronHModel` converts it, through its `GraniteHybridModel`, `GraniteMoeModel`,
 //! `LlamaModel` and `TextModel` parents. transformers' config class fills in MoE fields every Nemotron-H config then
-//! holds, so llama.cpp takes its MoE path (`nemotron_h_moe`) for dense checkpoints too, as this does.
+//! holds, so llama.cpp takes its MoE path (`nemotron_h_moe`) for dense checkpoints too, as this does. Puzzle's experts
+//! differ by block, and Transcribe's decoder has NeMo's names.
 
 use std::collections::HashMap;
 
@@ -80,7 +81,7 @@ const MTP_RENAMES: [(&str, &str); 5] = [
     ),
 ];
 // a block's tensors by their name under `backbone.layers.<i>.`
-const BLOCK_TENSORS: [(&str, &str); 22] = [
+const BLOCK_TENSORS: [(&str, &str); 23] = [
     ("norm.weight", "attn_norm.weight"),
     ("mixer.in_proj.weight", "ssm_in.weight"),
     ("mixer.conv1d.weight", "ssm_conv1d.weight"),
@@ -96,6 +97,7 @@ const BLOCK_TENSORS: [(&str, &str); 22] = [
     ("mixer.o_proj.weight", "attn_output.weight"),
     ("mixer.gate.weight", "ffn_gate_inp.weight"),
     ("mixer.gate.e_score_correction_bias", "exp_probs_b.bias"),
+    ("mixer.gate.e_score_correction.bias", "exp_probs_b.bias"),
     ("mixer.shared_experts.up_proj.weight", "ffn_up_shexp.weight"),
     (
         "mixer.shared_experts.down_proj.weight",
@@ -117,6 +119,84 @@ const F32_ROLES: [&str; 2] = ["ffn_gate_inp", "ssm_conv1d"];
 const EXPERT_PROJECTIONS: [(&str, &str); 2] =
     [("down_proj", "ffn_down_exps"), ("up_proj", "ffn_up_exps")];
 
+// Transcribe's stacks of experts, each stored as its transpose
+const GROUPED_EXPERTS: [(&str, &str); 2] = [
+    ("mixer.experts.gate_and_up_projs", "ffn_up_exps.weight"),
+    ("mixer.experts.down_projs", "ffn_down_exps.weight"),
+];
+const NEMO_DECODER: &str = "llm.";
+const NEMO_ROOTS: [(&str, &str); 3] = [
+    ("model.embed_tokens.weight", "backbone.embeddings.weight"),
+    ("model.norm.weight", "backbone.norm_f.weight"),
+    ("lm_head.weight", "lm_head.weight"),
+];
+const NEMO_AUDIO: [&str; 2] = ["perception.", "ctc_timestamp."];
+const NEMO_AUDIO_TOKEN: &str = "<|audio|>";
+// the tags Transcribe prints with its text, which are special tokens in its tokenizer
+const NEMO_PRINTED_TAGS: [&str; 4] = ["<spk:", "<ev:", "<sty:stt:", "<sty:end:"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NemotronFamily {
+    NemotronH,
+    Puzzle,
+    Transcribe,
+}
+
+/// Puzzle's experts of one block: their width and how many take a token.
+struct PuzzleBlock {
+    kind: Block,
+    width: usize,
+    used: usize,
+}
+
+fn puzzle_blocks(hp: &Hparams) -> Result<Vec<PuzzleBlock>> {
+    let configs = hp.raw().get("block_configs").and_then(Json::as_array);
+    let configs = configs.context("a Puzzle config with no `block_configs`")?;
+    configs
+        .iter()
+        .map(|block| {
+            let field = |key: &str| block.get(key).and_then(count).unwrap_or(0);
+            let kind = block.get("block_type").and_then(Json::as_str);
+            Ok(PuzzleBlock {
+                kind: block_kind(kind.context("a Puzzle block with no type")?)?,
+                width: field("moe_intermediate_size"),
+                used: field("num_experts_per_tok"),
+            })
+        })
+        .collect()
+}
+
+/// The name NVIDIA's own checkpoints give a tensor of Transcribe's decoder; nothing for the audio half.
+fn nemo_name(source: &str) -> Result<Option<String>> {
+    if NEMO_AUDIO.iter().any(|audio| source.starts_with(audio)) || source.contains("_extra_state") {
+        return Ok(None);
+    }
+    let decoder = source.strip_prefix(NEMO_DECODER).with_context(|| {
+        format!("`{source}`: of Transcribe's checkpoints only the BF16 one, with its decoder under `llm.`, is converted")
+    })?;
+    let root = NEMO_ROOTS.iter().find(|(from, _)| *from == decoder);
+    let name = match (root, decoder.strip_prefix("model.layers.")) {
+        (Some((_, to)), _) => (*to).to_string(),
+        (None, Some(layer)) => format!("backbone.layers.{layer}"),
+        (None, None) => decoder.to_string(),
+    };
+    Ok(Some(name.replace("._fp32_params.", ".")))
+}
+
+fn is_printed_tag(token: &str) -> bool {
+    let named = NEMO_PRINTED_TAGS.iter().find_map(|prefix| {
+        let name = token.strip_prefix(prefix)?.strip_suffix('>')?;
+        Some((*prefix, name))
+    });
+    named.is_some_and(|(prefix, name)| {
+        let plain = |c: char| match prefix {
+            "<spk:" => c.is_ascii_digit(),
+            _ => c.is_ascii_lowercase() || c == '_',
+        };
+        !name.is_empty() && name.chars().all(plain)
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Block {
     Mamba,
@@ -125,29 +205,30 @@ enum Block {
     Mlp,
 }
 
+fn block_kind(name: &str) -> Result<Block> {
+    Ok(match name {
+        "M" | "mamba" | "linear_attention" => Block::Mamba,
+        "*" | "attention" | "full_attention" => Block::Attention,
+        "E" | "moe" => Block::Moe,
+        "-" | "mlp" => Block::Mlp,
+        other => anyhow::bail!("Nemotron-H block type `{other}`"),
+    })
+}
+
 fn blocks(hp: &Hparams) -> Result<Vec<Block>> {
     let pattern = hp
         .raw()
         .get("hybrid_override_pattern")
         .or_else(|| hp.raw().get("layers_block_type"))
         .context("Nemotron-H config with no `hybrid_override_pattern` or `layers_block_type`")?;
-    let kind = |name: &str| -> Result<Block> {
-        Ok(match name {
-            "M" | "mamba" | "linear_attention" => Block::Mamba,
-            "*" | "attention" | "full_attention" => Block::Attention,
-            "E" | "moe" => Block::Moe,
-            "-" | "mlp" => Block::Mlp,
-            other => anyhow::bail!("Nemotron-H block type `{other}`"),
-        })
-    };
     match pattern {
         Json::String(pattern) => pattern
             .chars()
-            .map(|c| kind(c.encode_utf8(&mut [0; 4])))
+            .map(|c| block_kind(c.encode_utf8(&mut [0; 4])))
             .collect(),
         Json::Array(types) => types
             .iter()
-            .map(|t| kind(t.as_str().context("a block type that is not text")?))
+            .map(|t| block_kind(t.as_str().context("a block type that is not text")?))
             .collect(),
         _ => anyhow::bail!("`hybrid_override_pattern` is neither text nor a list"),
     }
@@ -182,6 +263,8 @@ struct Layout {
     blocks: Vec<Block>,
     // the MTP head folded in as the block after the stack
     mtp: Option<usize>,
+    puzzle: Option<Vec<PuzzleBlock>>,
+    family: NemotronFamily,
 }
 
 impl Layout {
@@ -204,6 +287,7 @@ impl Layout {
 
 pub(super) fn convert(
     checkpoint: &Checkpoint,
+    family: NemotronFamily,
     outtype: FloatType,
     options: &ConvertOptions,
 ) -> Result<Converted> {
@@ -215,10 +299,20 @@ pub(super) fn convert(
         .get("model_type")
         .and_then(Json::as_str)
         .unwrap_or_default();
-    let is_moe = top_model_type == "nemotron_h" || config.get("num_experts_per_tok").is_some();
+    let is_moe = top_model_type == "nemotron_h"
+        || family == NemotronFamily::Puzzle
+        || config.get("num_experts_per_tok").is_some();
     let hp = Hparams::new(config, if is_moe { DEFAULTS } else { DENSE_DEFAULTS });
-    let blocks = blocks(&hp)?;
-    let head_blocks = if is_moe {
+    let puzzle = match family {
+        NemotronFamily::Puzzle => Some(puzzle_blocks(&hp)?),
+        _ => None,
+    };
+    let blocks = match &puzzle {
+        Some(puzzle) => puzzle.iter().map(|block| block.kind).collect(),
+        None => blocks(&hp)?,
+    };
+    // llama.cpp leaves out Puzzle's MTP head, whose blocks are its own
+    let head_blocks = if is_moe && puzzle.is_none() {
         hp.count("num_nextn_predict_layers")?
     } else {
         0
@@ -230,6 +324,8 @@ pub(super) fn convert(
     let layout = Layout {
         mtp: (head_blocks == 1).then_some(blocks.len()),
         blocks,
+        puzzle,
+        family,
     };
     let metadata = metadata(checkpoint, &hp, &layout, is_moe, outtype, options)?;
     let tensors = tensors(checkpoint, &hp, &layout)?;
@@ -359,7 +455,9 @@ fn metadata(
             "num_experts_per_token",
             "top_k_experts",
         ],
-    )? {
+    )?
+    .filter(|_| layout.puzzle.is_none())
+    {
         w.u32(key("expert_used_count"), used)?;
     }
     if let Some(groups) = hp.find_count(&["n_group"])? {
@@ -438,6 +536,13 @@ fn metadata(
                 .map(|l| if layout.mlp(l) { width } else { 0 })
                 .collect::<Vec<_>>(),
         )?;
+    } else if let Some(puzzle) = &layout.puzzle {
+        let widths = puzzle.iter().map(|block| block.width).collect::<Vec<_>>();
+        let used = puzzle.iter().map(|block| block.used).collect::<Vec<_>>();
+        w.i32_array(key("feed_forward_length"), &widths)?;
+        w.i32_array(key("expert_feed_forward_length"), &widths)?;
+        w.i32_array(key("expert_used_count"), &used)?;
+        write_shared_moe(hp, arch, &mut w)?;
     } else {
         let width = hp.count("moe_intermediate_size")?;
         w.i32_array(
@@ -449,28 +554,7 @@ fn metadata(
         let used = hp.count("num_experts_per_tok")?;
         w.u32(key("expert_used_count"), used)?;
         w.u32(key("expert_feed_forward_length"), width)?;
-        w.u32(
-            key("expert_shared_feed_forward_length"),
-            hp.count("moe_shared_expert_intermediate_size")?,
-        )?;
-        w.u32(key("expert_count"), hp.count("n_routed_experts")?)?;
-        w.u32(key("expert_shared_count"), hp.count("n_shared_experts")?)?;
-        w.bool(
-            key("expert_weights_norm"),
-            hp.get("norm_topk_prob")
-                .and_then(|v| v.as_bool())
-                .context("`norm_topk_prob` is not a flag")?,
-        );
-        w.f32(
-            key("expert_weights_scale"),
-            hp.float(&["routed_scaling_factor"])
-                .context("`routed_scaling_factor` is not a number")?,
-        );
-        w.u32(key("expert_group_count"), hp.count("n_group")?)?;
-        w.u32(key("expert_used_count"), used)?;
-        if let Some(latent) = hp.find_count(&["moe_latent_size"])? {
-            w.u32(key("moe_latent_size"), latent)?;
-        }
+        write_shared_moe(hp, arch, &mut w)?;
     }
     if layout.mtp.is_some() {
         w.u32(key("nextn_predict_layers"), 1)?;
@@ -483,7 +567,44 @@ fn metadata(
         options.tokenizer_pre.as_deref(),
         &mut w,
     )?;
+    if layout.family == NemotronFamily::Transcribe {
+        w.edit_vocabulary(|id, token, token_type| {
+            if token == NEMO_AUDIO_TOKEN && id >= vocab_size {
+                // it stands for the audio and has no embedding
+                *token = format!("[PAD{id}]");
+                *token_type = vocab::TOKEN_UNUSED;
+            } else if is_printed_tag(token) {
+                *token_type = vocab::TOKEN_USER_DEFINED;
+            }
+        });
+    }
     Ok(w.into_entries())
+}
+
+fn write_shared_moe(hp: &Hparams, arch: &str, w: &mut MetadataWriter) -> Result<()> {
+    let key = |name: &str| format!("{arch}.{name}");
+    w.u32(
+        key("expert_shared_feed_forward_length"),
+        hp.count("moe_shared_expert_intermediate_size")?,
+    )?;
+    w.u32(key("expert_count"), hp.count("n_routed_experts")?)?;
+    w.u32(key("expert_shared_count"), hp.count("n_shared_experts")?)?;
+    w.bool(
+        key("expert_weights_norm"),
+        hp.get("norm_topk_prob")
+            .and_then(|v| v.as_bool())
+            .context("`norm_topk_prob` is not a flag")?,
+    );
+    w.f32(
+        key("expert_weights_scale"),
+        hp.float(&["routed_scaling_factor"])
+            .context("`routed_scaling_factor` is not a number")?,
+    );
+    w.u32(key("expert_group_count"), hp.count("n_group")?)?;
+    if let Some(latent) = hp.find_count(&["moe_latent_size"])? {
+        w.u32(key("moe_latent_size"), latent)?;
+    }
+    Ok(())
 }
 
 // NemotronHModel's `d_inner`: the Mamba heads times their width (GraniteHybridModel's `d_model`)
@@ -510,15 +631,28 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, layout: &Layout) -> Result<Vec
     // each block's expert tensors read so far, stacked once all of them are
     let mut pending: HashMap<usize, Vec<String>> = HashMap::new();
     for source in &checkpoint.order {
-        if is_multimodal_tensor(source) {
+        let renamed = match layout.family {
+            NemotronFamily::Transcribe => match nemo_name(source)? {
+                Some(name) => name,
+                None => continue,
+            },
+            _ if is_multimodal_tensor(source) => continue,
+            _ => source.clone(),
+        };
+        if layout.puzzle.is_some() && renamed.starts_with("mtp.") {
             continue;
         }
-        let mut name = source
+        let mut name = renamed
             .strip_prefix("language_model.")
-            .unwrap_or(source)
+            .unwrap_or(&renamed)
             .to_string();
         if name.starts_with("model.layers.") && name.contains(".mixer.") {
             name = name.replacen("model.layers.", "backbone.layers.", 1);
+        }
+        if layout.puzzle.is_some()
+            && let Some(rest) = name.strip_prefix("model.")
+        {
+            name = format!("backbone.{rest}");
         }
         // the block id llama.cpp's type rule checks roles against: the source name's, even for the MTP head
         let source_bid = first_number(&name);
@@ -575,6 +709,21 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, layout: &Layout) -> Result<Vec
             }
             Err(suffix) => suffix,
         };
+        if let Some((_, gguf)) = GROUPED_EXPERTS.iter().find(|(from, _)| *from == suffix) {
+            let &[experts, inputs, outputs] = checkpoint.shape(source)? else {
+                anyhow::bail!("`{source}` is no stack of experts");
+            };
+            out.push(emit(
+                checkpoint,
+                source,
+                format!("blk.{bid}.{gguf}"),
+                PartOp::TransposeLast2,
+                ValueOp::None,
+                Some(vec![experts, outputs, inputs]),
+                false,
+            )?);
+            continue;
+        }
         if let Some(expert) = suffix.strip_prefix("mixer.experts.") {
             anyhow::ensure!(
                 EXPERT_PROJECTIONS

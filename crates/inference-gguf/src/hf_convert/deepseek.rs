@@ -18,9 +18,10 @@ use super::{
 const QUANTIZATION_VERSION: usize = 2;
 const HUNYUAN_DYNAMIC_CTX: usize = 256 * 1024;
 const HUNYUAN_MOE_BOS_ID: usize = 127_959;
-const F32_ROLES: [&str; 6] = [
+const F32_ROLES: [&str; 7] = [
     "ffn_gate_inp",
     "ffn_gate_inp_shexp",
+    "indexer.proj",
     "ssm_conv1d",
     "ssm_conv1d_q",
     "ssm_conv1d_k",
@@ -250,6 +251,7 @@ pub(super) enum DeepseekFamily {
     Glm4MoeLite,
     GlmDsa,
     Glm5Next,
+    Mistral4,
     KimiLinear,
     KimiK3,
     HunYuanDense,
@@ -264,6 +266,7 @@ impl DeepseekFamily {
             Self::DeepSeek2Ocr => "deepseek2-ocr",
             Self::GlmDsa => "glm-dsa",
             Self::Glm5Next => "glm5-next",
+            Self::Mistral4 => "mistral4",
             Self::KimiLinear => "kimi-linear",
             Self::KimiK3 => "kimi-k3",
             Self::HunYuanDense => "hunyuan-dense",
@@ -304,6 +307,7 @@ pub(super) fn convert(
         family,
         DeepseekFamily::DeepSeek2
             | DeepseekFamily::DeepSeek32
+            | DeepseekFamily::Mistral4
             | DeepseekFamily::Glm4MoeLite
             | DeepseekFamily::GlmDsa
             | DeepseekFamily::Glm5Next
@@ -375,7 +379,7 @@ pub(super) fn convert(
             "deepseek_v2" => DEEPSEEK_V2_DEFAULTS,
             _ => NO_DEFAULTS,
         },
-        DeepseekFamily::DeepSeek2Ocr => NO_DEFAULTS,
+        DeepseekFamily::DeepSeek2Ocr | DeepseekFamily::Mistral4 => NO_DEFAULTS,
         DeepseekFamily::HunYuanMoe => HUNYUAN_MOE_DEFAULTS,
         DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 => KIMI_LINEAR_DEFAULTS,
         DeepseekFamily::HunYuanDense => NO_DEFAULTS,
@@ -386,6 +390,7 @@ pub(super) fn convert(
         DeepseekFamily::DeepSeek2
             | DeepseekFamily::DeepSeek32
             | DeepseekFamily::DeepSeek2Ocr
+            | DeepseekFamily::Mistral4
             | DeepseekFamily::Glm4MoeLite
             | DeepseekFamily::GlmDsa
             | DeepseekFamily::Glm5Next
@@ -425,6 +430,7 @@ pub(super) fn convert(
         DeepseekFamily::DeepSeek2
         | DeepseekFamily::DeepSeek32
         | DeepseekFamily::DeepSeek2Ocr
+        | DeepseekFamily::Mistral4
         | DeepseekFamily::Glm4MoeLite
         | DeepseekFamily::GlmDsa => {
             let has_moe = hp.get("n_routed_experts").is_some_and(|v| !v.is_null());
@@ -823,6 +829,7 @@ pub(super) fn convert(
         DeepseekFamily::DeepSeek2
         | DeepseekFamily::DeepSeek32
         | DeepseekFamily::DeepSeek2Ocr
+        | DeepseekFamily::Mistral4
         | DeepseekFamily::KimiLinear
         | DeepseekFamily::KimiK3 => {
             vocab::write_tiktoken_or_bpe_vocab(
@@ -888,6 +895,7 @@ fn tensors(
         DeepseekFamily::DeepSeek2
         | DeepseekFamily::DeepSeek32
         | DeepseekFamily::DeepSeek2Ocr
+        | DeepseekFamily::Mistral4
         | DeepseekFamily::Glm4MoeLite
         | DeepseekFamily::GlmDsa
         | DeepseekFamily::Glm5Next => hp.find_count(&["n_routed_experts"])?,
@@ -1018,6 +1026,7 @@ fn tensors(
                 DeepseekFamily::DeepSeek2
                     | DeepseekFamily::DeepSeek32
                     | DeepseekFamily::DeepSeek2Ocr
+                    | DeepseekFamily::Mistral4
                     | DeepseekFamily::Glm4MoeLite
                     | DeepseekFamily::GlmDsa
                     | DeepseekFamily::Glm5Next
@@ -1068,6 +1077,19 @@ fn tensors(
                 continue;
             }
 
+            // llama.cpp keeps Mistral Small 4's gate and up projections in the one tensor
+            if matches!(family, DeepseekFamily::Mistral4) && suffix == "mlp.experts.gate_up_proj" {
+                out.push(Emitted {
+                    name: format!("blk.{bid}.ffn_gate_up_exps.weight"),
+                    parts: vec![Part::plain(source)],
+                    concat_axis1: false,
+                    op: ValueOp::None,
+                    shape: checkpoint.shape(source)?.to_vec(),
+                    role_f32: false,
+                });
+                continue;
+            }
+
             // Fused 3D expert tensors saved by transformers 5.x (`mlp.experts.{gate_up_proj,down_proj}`).
             if matches!(
                 family,
@@ -1110,6 +1132,7 @@ fn tensors(
                 DeepseekFamily::DeepSeek2
                     | DeepseekFamily::DeepSeek32
                     | DeepseekFamily::DeepSeek2Ocr
+                    | DeepseekFamily::Mistral4
                     | DeepseekFamily::Glm4MoeLite
                     | DeepseekFamily::GlmDsa
                     | DeepseekFamily::Glm5Next

@@ -16,7 +16,7 @@ pub(crate) const TOKEN_NORMAL: i32 = 1;
 pub(crate) const TOKEN_UNKNOWN: i32 = 2;
 pub(crate) const TOKEN_CONTROL: i32 = 3;
 pub(crate) const TOKEN_USER_DEFINED: i32 = 4;
-const TOKEN_UNUSED: i32 = 5;
+pub(super) const TOKEN_UNUSED: i32 = 5;
 pub(crate) const TOKEN_BYTE: i32 = 6;
 // SentencePiece's word marker, which llama.cpp turns into a space in user-defined tokens
 const WORD_MARKER: &str = "\u{2581}";

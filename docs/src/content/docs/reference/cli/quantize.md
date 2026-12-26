@@ -231,7 +231,7 @@ inference quantize gguf [OPTIONS] --output <OUTPUT_PATH>
 
 | Option | Default | Description |
 |---|---|---|
-| `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names a Hugging Face checkpoint, converted as llama.cpp's `convert_hf_to_gguf.py` converts it (a float GGUF without `--tensor-type`), or Inkling 2's own, written as recipe C (the head and embedding Q6_K, the projections Q8_0, the NVFP4 experts as stored, the others' gate/up Q6_K and down Q8_0) |
+| `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names a Hugging Face checkpoint, converted as llama.cpp's `convert_hf_to_gguf.py` converts it (a float GGUF without `--tensor-type`, FP8 weights as floats), or Inkling 2's own, written as recipe C (the head and embedding Q6_K, the projections Q8_0, the NVFP4 experts as stored, the others' gate/up Q6_K and down Q8_0) |
 | `-o, --output <OUTPUT_PATH>` | required | Output `.gguf` path |
 | `--tensor-type <TENSOR_TYPES>` |  | `<regex>=<type>`, repeatable: the first pattern a tensor's name matches sets its type (`q8_0`, `q6_k`, `iq4_ks`, ...); tensors none matches are copied as they are |
 | `--recipe <RECIPE>` |  | A recipe `quantize recipe` wrote, its rules after the `--tensor-type` ones |

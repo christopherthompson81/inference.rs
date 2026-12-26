@@ -88,6 +88,26 @@ impl MetadataWriter {
         );
     }
 
+    /// Passes each token of the vocabulary written so far, with its id and `tokenizer.ggml.token_type`, to `edit`.
+    pub fn edit_vocabulary(&mut self, mut edit: impl FnMut(usize, &mut String, &mut i32)) {
+        let at = |key: &str| self.entries.iter().position(|(k, _)| k == key);
+        let (Some(tokens), Some(types)) =
+            (at("tokenizer.ggml.tokens"), at("tokenizer.ggml.token_type"))
+        else {
+            return;
+        };
+        let Ok([(_, Value::Array(tokens)), (_, Value::Array(types))]) =
+            self.entries.get_disjoint_mut([tokens, types])
+        else {
+            return;
+        };
+        for (id, pair) in tokens.iter_mut().zip(types).enumerate() {
+            if let (Value::String(token), Value::I32(token_type)) = pair {
+                edit(id, token, token_type);
+            }
+        }
+    }
+
     pub fn into_entries(self) -> Vec<(String, Value)> {
         self.entries
     }

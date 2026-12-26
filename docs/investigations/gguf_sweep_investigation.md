@@ -138,3 +138,28 @@ converter writes an empty projector for `small_vlm/internvl_hf`, whose names lac
 
 `small_vlm/sarashina2_vision` with a picture: llama.cpp's converter drops `norm.*`, the norm after the merger. The fixture's
 Python without that norm gives what we do from the file, so the reader is right and the file is not.
+
+## Run 10 - 2026-12-25 23:15 to 23:29
+
+The converter's gaps, part 1. Which of the refused classes can be written as llama.cpp writes them? Read first, then
+`cargo nextest run -p inference-gguf -E 'test(/hf_convert/)'`, a new test holding our conversion to the GGUFs llama.cpp's
+converter made of 12 committed checkpoints: the same metadata, types, shapes and bytes.
+
+Written now: Mistral Small 4, Kolibri, Laguna, Ling 3 (and its VL), MiMo V2, Spark 2.5, Nemotron-H Puzzle, Nemotron
+Transcribe's decoder, and FP8 weights of every class. FP8 becomes floats: scales a block, a row, a tensor or, in MiMo V2, a
+training rank at a time.
+
+First run: 12 of 12 the same, but for DeepSeek's sparse attention `indexer.proj`, which llama.cpp keeps in F32 and we wrote
+in the checkpoint's type. Fixed for GLM-5 and DeepSeek V3.2 too.
+
+llama.cpp has two answers for FP8: floats, or, without `--outtype` and with a scale a tensor or a row, E4M3 as stored beside
+its `.scale`. We write the first only. Blockwise scales, the common kind, it turns into floats as well.
+
+Not written:
+
+| class | why |
+|---|---|
+| LLaVA 1.5, LLaVA-NeXT | not registered in `convert_hf_to_gguf.py`; only the legacy scripts write them, and we have no reader for that layout |
+| CogVLM2 | llama.cpp's CogVLM has a fused qkv with as many keys as queries, which this decoder has not |
+| Sarvam's MLA model | llama.cpp has the 30B class only |
+| Ultravox's text half | llama.cpp refuses it: the text model's own GGUF goes beside the projector |

@@ -510,9 +510,9 @@ pub struct ImatrixConvertOptions {
 #[derive(Args, Clone)]
 pub struct GgufQuantizeOptions {
     /// The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names a Hugging Face checkpoint,
-    /// converted as llama.cpp's `convert_hf_to_gguf.py` converts it (a float GGUF without `--tensor-type`), or Inkling
-    /// 2's own, written as recipe C (the head and embedding Q6_K, the projections Q8_0, the NVFP4 experts as stored, the
-    /// others' gate/up Q6_K and down Q8_0)
+    /// converted as llama.cpp's `convert_hf_to_gguf.py` converts it (a float GGUF without `--tensor-type`, FP8 weights
+    /// as floats), or Inkling 2's own, written as recipe C (the head and embedding Q6_K, the projections Q8_0, the NVFP4
+    /// experts as stored, the others' gate/up Q6_K and down Q8_0)
     #[arg(short = 'm', long, required_unless_present = "checkpoint")]
     pub model: Option<PathBuf>,
 

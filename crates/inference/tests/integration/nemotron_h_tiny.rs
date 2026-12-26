@@ -51,16 +51,16 @@ const MAMBA_HEAD_DIM: usize = 8;
 const GROUPS: usize = 2;
 const STATE: usize = 128; // the Vulkan scan takes 128 states
 const CONV: usize = 4;
-const EXPERTS: usize = 4;
-const TOP_K: usize = 2;
+pub(crate) const EXPERTS: usize = 4;
+pub(crate) const TOP_K: usize = 2;
 // enough prompt tokens for the CPU expert kernel to decode an expert's rows into a tile
 const LONG_PROMPT_REPEATS: usize = 12;
 // whole Q8_0 blocks, so a quantized load runs its experts from their blocks on the CPU
-const EXPERT_WIDTH: usize = 32;
+pub(crate) const EXPERT_WIDTH: usize = 32;
 // a Puzzle stack's pruned experts, narrower and fewer a token than its MTP head's
 const PUZZLE_EXPERT_WIDTH: usize = 16;
 const PUZZLE_TOP_K: usize = 1;
-const SHARED_WIDTH: usize = 40;
+pub(crate) const SHARED_WIDTH: usize = 40;
 // narrower than the model, as Super's and Bolt's latent experts are
 const LATENT_WIDTH: usize = 16;
 const MLP_WIDTH: usize = 48;
@@ -328,7 +328,7 @@ fn attention_tensors(rng: &mut StdRng, head_dim: usize) -> anyhow::Result<Vec<(S
 }
 
 // experts reading `expert_in`-wide inputs, projected to and from `latent` when the MoE is latent
-fn moe_tensors(
+pub(crate) fn moe_tensors(
     rng: &mut StdRng,
     expert_in: usize,
     width: usize,

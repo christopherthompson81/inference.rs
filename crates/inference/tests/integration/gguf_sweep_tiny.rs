@@ -7,7 +7,9 @@ use std::path::Path;
 use inference::{
     GgufModelBuilder, LogitsOutput, Model, ModelDType, PromptInput, PromptLogitsRequest,
 };
-use inference_gguf::mmproj_writer::write_mmproj;
+use inference_gguf::{
+    mmproj_writer::write_mmproj, nemotron_transcribe_bindings::write_nemotron_transcribe_audio_gguf,
+};
 use inference_nn::{kv_cache::CPU_KV_F32_ENV, loaders::encode_non_finite_floats};
 use serde_json::Value;
 
@@ -28,6 +30,8 @@ const MMPROJ_GGUF: &str = "mmproj.gguf";
 const PRE_TOKENIZER: &str = "gpt-2";
 const TOKENIZER: &str = "tokenizer.json";
 const HF_HUB_OFFLINE_ENV: &str = "HF_HUB_OFFLINE";
+// its audio GGUF is not the projector llama.cpp writes
+const TRANSCRIBE: &str = "nemotron_transcribe";
 const RWKV_VOCAB: [&str; 2] = ["rwkv6", "rwkv7"];
 const SENTENCEPIECE: [&str; 3] = ["ernie4_5_moe", "meralion2", "paddleocr_vl"];
 // where to leave each model's checkpoint, GGUF, prompt and logits, for scripts/gguf_sweep_parity.py
@@ -64,60 +68,56 @@ const F16_CONVOLUTIONS: &[&str] = &[
 ];
 const F16_TOLERANCE: f32 = 5e-3;
 
+const LLAVA: &str = "only llama.cpp's legacy LLaVA scripts write the class, and our reader does not read their layout";
 const NO_PROJECTOR: &str = "our converter has no projector writer for the class";
-const NOT_WRITTEN: &str = "our converter does not write the class";
-const FP8: &str = "our converter does not write FP8 weights";
 const TINY_CONFIG: &str = "the tiny config or checkpoint leaves out what the published one states";
-const TINY_NAMES: &str = "the tiny experts are named otherwise than the published ones";
+const TINY_NAMES: &str = "the tiny tensors are named otherwise than the published ones";
 
 const GAPS: &[(&str, &str)] = &[
+    ("deepseek_v4_vl write", NO_PROJECTOR),
+    ("glm4v write", NO_PROJECTOR),
+    ("glm5_next_vl write", NO_PROJECTOR),
+    ("glm5v_built write", NO_PROJECTOR),
+    ("glm_ocr write", NO_PROJECTOR),
+    ("kimi_k25 write", NO_PROJECTOR),
+    ("kimi_k3 write", NO_PROJECTOR),
+    ("kimi_vl write", NO_PROJECTOR),
+    ("nemotron_omni write", NO_PROJECTOR),
+    ("small_vlm/internvl_hf write", NO_PROJECTOR),
+    (
+        "llama4 read",
+        "our converter writes no Llama 4 projector, and the reader wants one",
+    ),
     (
         "audio_flamingo3 read",
         "the tiny tokenizer and config give `<sound>` different ids",
     ),
     ("deepseek_ocr write", TINY_CONFIG),
-    ("deepseek_v4_vl write", NO_PROJECTOR),
     ("flash_next write", TINY_CONFIG),
     ("flash_next_vl write", TINY_CONFIG),
-    ("glm4v write", NO_PROJECTOR),
-    ("glm5_next_vl write", NO_PROJECTOR),
-    ("glm5v_built write", NO_PROJECTOR),
-    ("glm_moe_dsa_fp8 write", FP8),
-    ("glm_ocr write", NO_PROJECTOR),
     ("gpt_oss write", TINY_NAMES),
     ("inkling2 write", TINY_NAMES),
     ("inkling2_text write", TINY_NAMES),
-    ("kimi_k25 write", NO_PROJECTOR),
-    ("kimi_k3 write", NO_PROJECTOR),
-    ("kimi_vl write", NO_PROJECTOR),
-    ("kolibri_fp8 write", NOT_WRITTEN),
-    ("laguna_fp8 write", NOT_WRITTEN),
-    ("ling3_fp8 write", NOT_WRITTEN),
-    (
-        "llama4 read",
-        "our converter writes no Llama 4 projector, and the reader wants one",
-    ),
-    ("llava15 write", NO_PROJECTOR),
-    ("llava_next write", NOT_WRITTEN),
-    ("mimo_v2_fp8 write", NOT_WRITTEN),
-    ("minimax_m2_fp8 write", FP8),
-    ("mistral4 write", NOT_WRITTEN),
+    ("llava15 write", LLAVA),
+    ("llava_next write", LLAVA),
+    ("mistral4 write", TINY_NAMES),
     ("muse_glimmer write", TINY_CONFIG),
-    ("nemotron_h_puzzle write", NOT_WRITTEN),
-    ("nemotron_omni write", NO_PROJECTOR),
     (
-        "nemotron_transcribe write",
-        "our converter does not write the decoder under `llm.`; the published pair has tests of its own",
+        "sarvam_mla write",
+        "llama.cpp has no layout for Sarvam's MLA model, and nobody publishes one",
     ),
-    ("sarvam_mla write", NOT_WRITTEN),
-    ("small_vlm/cogvlm2 write", NOT_WRITTEN),
-    ("small_vlm/internvl_hf write", NO_PROJECTOR),
+    (
+        "small_vlm/cogvlm2 write",
+        "llama.cpp's CogVLM layout has as many keys as queries, which CogVLM2's fused projection has not",
+    ),
     (
         "small_vlm/sarashina2_vision answer",
         "llama.cpp's converter leaves out the norm after the merger",
     ),
-    ("spark2_5_fp8 write", NOT_WRITTEN),
-    ("ultravox write", NOT_WRITTEN),
+    (
+        "ultravox write",
+        "llama.cpp converts Ultravox's projector alone, and takes the text model's own GGUF beside it",
+    ),
 ];
 
 async fn scored(model: &Model, medium: Medium) -> anyhow::Result<(Vec<f32>, Steps)> {
@@ -213,7 +213,9 @@ fn write(model: &TinyModel, checkpoint: &Path, out: &Path) -> anyhow::Result<()>
         }
     } else {
         convert_hf_to_gguf(checkpoint, &out.join(TEXT_GGUF), PRE_TOKENIZER)?;
-        if model.medium.is_read() {
+        if model.name == TRANSCRIBE {
+            write_nemotron_transcribe_audio_gguf(checkpoint, &out.join(MMPROJ_GGUF))?;
+        } else if model.medium.is_read() {
             write_mmproj(checkpoint, &out.join(MMPROJ_GGUF), Some("f32"))?;
         }
     }
