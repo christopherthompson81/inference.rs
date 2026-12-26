@@ -300,3 +300,38 @@ unoptimized build did not finish within 200 s.
 started; it is a decision for later.
 
 The 2B scored again with the whole matrix: 0.00047, 0.00022 and 0.00011.
+
+## Run 14 - 2026-12-25 20:48
+
+**Question:** does a fused kernel compute the same rotation as the tensor ops?
+
+**Command:** `cargo nextest run -p inference-quant ... -E 'test(/gguf::hadamard/)'`, comparing the kernel with the CPU's Kronecker
+factors for blocks of 8, 16, 512, 1024 and 4096, with and without signs and grouped value heads, in F32, F16 and BF16,
+both ways.
+
+**Finding:** yes, on CUDA and on Vulkan. With one butterfly's minus turned into a plus, both tests fail at the first block size.
+The kernel regroups, applies the signs and runs radix-8 butterflies in shared memory, a workgroup of 256 threads (128 on
+Vulkan) a block. The Vulkan port was one shader and one recorder function.
+
+## Run 15 - 2026-12-25 20:59
+
+**Question:** what is it worth, and does the KLD hold?
+
+**Command:** `inference bench` as in Run 13 (2-2B PTQ1_0, 1024 prompt tokens, 128 decoded, 3090, dev build), one binary with a
+local switch between the ops and the kernel, alternating, three rounds on CUDA and two on Vulkan.
+
+| | time to first token | a decoded token |
+|---|---|---|
+| CUDA, tensor ops | 97.9, 98.1, 98.2 ms | 4.71, 4.71, 4.70 ms |
+| CUDA, fused | 60.1, 60.8, 60.5 ms | 3.26, 3.28, 3.28 ms |
+| Vulkan, tensor ops | 96.1, 96.5 ms | 5.52, 5.60 ms |
+| Vulkan, fused | 81.7, 82.7 ms | 4.10, 4.21 ms |
+
+KLD against the same logits as before: 2-2B 0.00048 in BF16 on CUDA (0.00047 with the whole matrix, 0.00048 with the factors)
+and 0.00021 in F32 on Vulkan (0.00022); 2-9B, with blocks of 4096 and grouped value heads, 0.00047 on CUDA (0.00051).
+
+**Finding:** 30% off a decoded token and 38% off the prompt on CUDA, 25% and 15% on Vulkan. The ops themselves
+measure faster than in Run 13 (4.71 against 7.53 ms), so the numbers of the two runs do not compare; why was not looked into. The kernel
+runs inside the captured decode graph.
+
+**Implies:** both backends use the kernel for blocks up to 4096; the CPU, Metal and wider blocks keep the ops.

@@ -16,6 +16,8 @@ pub mod fast_mmvq;
 mod ffi;
 mod hadamard;
 #[cfg(feature = "cuda")]
+mod hadamard_cuda;
+#[cfg(feature = "cuda")]
 pub mod head_clusters;
 #[cfg(feature = "cuda")]
 pub(crate) use ffi::ensure_loaded as ensure_kernels_loaded;
