@@ -125,7 +125,7 @@ pub fn prepare_all(
     let factors = match feedback {
         true => {
             let stacked = Tensor::from_vec(stacked, (hessians.len(), cols, cols), device)?;
-            Some(crate::exl3::linalg::inverse_upper_factors(&stacked)?)
+            Some(super::gptq_factor::inverse_upper_factors(&stacked)?)
         }
         false => None,
     };
@@ -169,8 +169,32 @@ fn ensure_factored(prepared: &[&Prepared]) -> Result<()> {
     Ok(())
 }
 
+// `rest` (block `b`'s columns of `block` and those after it) past the block, moved by its error as `carry_in_place`
+// moves it: `u` and GPTAQ's `P` are one group's
+fn carry(
+    rest: &Tensor,
+    error: &Tensor,
+    u: &Tensor,
+    residual: Option<(&Tensor, &Tensor)>,
+    b: usize,
+    block: usize,
+) -> Result<Tensor> {
+    let width = rest.dim(1)? - block;
+    let after = |m: &Tensor| {
+        m.squeeze(0)?
+            .narrow(0, b * block, block)?
+            .narrow(1, (b + 1) * block, width)
+    };
+    let ubb_inv = super::gptq_factor::upper_block_inverses(u, b * block, block)?.squeeze(0)?;
+    let moved = (rest.narrow(1, block, width)? - error.matmul(&ubb_inv.matmul(&after(u)?)?)?)?;
+    match residual {
+        Some((p, current)) => moved + current.matmul(&after(p)?)?,
+        None => Ok(moved),
+    }
+}
+
 /// A stack's experts (`values`: `prepared.len()` equal runs of rows of `cols`, each with its own prepared Hessian) as
-/// `ty`, all in one pass on the GPU; None where that pass does not cover `ty`, `quantizer` or `device`.
+/// `ty`, all in one pass on CUDA; None where that pass does not cover `ty`, `quantizer` or `device`.
 pub fn quantize_experts(
     ty: GgufType,
     cols: usize,
@@ -179,9 +203,9 @@ pub fn quantize_experts(
     quantizer: Quantizer,
     device: &Device,
 ) -> Result<Option<Vec<u8>>> {
-    let Device::Cuda(dev) = device else {
+    if !device.is_cuda() {
         return Ok(None);
-    };
+    }
     ensure_factored(prepared)?;
     if prepared
         .iter()
@@ -198,7 +222,23 @@ pub fn quantize_experts(
         &dead,
         cols,
     )?;
-    super::gptq_cuda::encode(ty, cols, &rest, prepared, quantizer, dev)
+    encode_on_gpu(ty, cols, &rest, prepared, quantizer)
+}
+
+// `gptq_cuda::encode` where `rest` is on CUDA
+fn encode_on_gpu(
+    ty: GgufType,
+    cols: usize,
+    rest: &Tensor,
+    prepared: &[&Prepared],
+    quantizer: Quantizer,
+) -> Result<Option<Vec<u8>>> {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(dev) = rest.device() {
+        return super::gptq_cuda::encode(ty, cols, rest, prepared, quantizer, dev);
+    }
+    let _ = (ty, cols, rest, prepared, quantizer);
+    Ok(None)
 }
 
 // `x` (rows of `cols`, in `dead.len()` equal groups) with each group's dead columns zeroed, on its device: a column
@@ -223,24 +263,29 @@ fn zero_dead(x: &Tensor, dead: &[&[usize]], cols: usize) -> Result<Tensor> {
         .reshape((rows, cols))
 }
 
-// the matrix a GPTQ pass encodes a block at a time: its columns moved in place by each block's error, or narrowed past
-// each block where nothing is fed back
+// the matrix a GPTQ pass encodes a block at a time: its columns moved by each block's error in place on CUDA, or
+// narrowed past each block (elsewhere, and where nothing is fed back)
 pub(super) enum Columns {
+    #[cfg(feature = "cuda")]
     InPlace(Tensor),
     Narrowing(Tensor),
 }
 
 impl Columns {
-    pub(super) fn new(rest: &Tensor, in_place: bool) -> Result<Self> {
-        Ok(match in_place {
+    pub(super) fn new(rest: &Tensor, feedback: bool) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if feedback && rest.device().is_cuda() {
             // its own buffer: the carry writes into it, and `rest` may be the caller's
-            true => Self::InPlace(rest.contiguous()?.copy()?),
-            false => Self::Narrowing(rest.clone()),
-        })
+            return Ok(Self::InPlace(rest.contiguous()?.copy()?));
+        }
+        let _ = feedback;
+        Ok(Self::Narrowing(rest.clone()))
     }
 
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
     pub(super) fn block(&self, b: usize, block: usize) -> Result<Tensor> {
         match self {
+            #[cfg(feature = "cuda")]
             Self::InPlace(w) => w.narrow(1, b * block, block)?.contiguous(),
             Self::Narrowing(rest) => rest.narrow(1, 0, block)?.contiguous(),
         }
@@ -256,14 +301,17 @@ impl Columns {
         residual: Option<(&Tensor, &Tensor)>,
     ) -> Result<()> {
         match self {
+            #[cfg(feature = "cuda")]
             Self::InPlace(w) => {
                 if let (Some(error), Some(u)) = (error, u) {
                     super::gptq_cuda::carry_in_place(w, error, u, residual, b, block)?;
                 }
             }
             Self::Narrowing(rest) => {
-                let width = rest.dim(1)?;
-                *rest = rest.narrow(1, block, width - block)?;
+                *rest = match (error, u) {
+                    (Some(error), Some(u)) => carry(rest, error, u, residual, b, block)?,
+                    _ => rest.narrow(1, block, rest.dim(1)? - block)?,
+                };
             }
         }
         Ok(())
@@ -323,9 +371,7 @@ fn quantize_on(
         &[&prepared.dead],
         cols,
     )?;
-    if let (Device::Cuda(dev), true) = (device, gpu_encode)
-        && let Some(out) = super::gptq_cuda::encode(ty, cols, &rest, &[prepared], quantizer, dev)?
-    {
+    if gpu_encode && let Some(out) = encode_on_gpu(ty, cols, &rest, &[prepared], quantizer)? {
         return Ok(out);
     }
     let grouped = |m: &Option<Tensor>| m.as_ref().map(|m| m.unsqueeze(0)).transpose();

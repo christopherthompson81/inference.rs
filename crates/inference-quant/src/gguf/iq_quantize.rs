@@ -952,7 +952,6 @@ fn quantize_iq4_kss_row(x: &[f32], imatrix: Option<&[f32]>, out: &mut [u8]) {
     }
 }
 
-#[cfg(feature = "cuda")]
 /// The row-scaled types GPTQ encodes a super-block at a time against a row scale fixed first: IQ4_KS, IQ4_KSS (an f32
 /// row scale) and IQ3_KS (f16).
 pub(super) fn row_scaled(ty: GgufType) -> Option<(usize, usize)> {
@@ -964,7 +963,6 @@ pub(super) fn row_scaled(ty: GgufType) -> Option<(usize, usize)> {
     }
 }
 
-#[cfg(feature = "cuda")]
 /// A row-scaled type's row scale from a row's ordinary first pass.
 pub(super) fn row_scale(ty: GgufType, row: &[f32], imatrix: Option<&[f32]>) -> f32 {
     if ty == GgufType::Iq3Ks {
@@ -996,7 +994,6 @@ pub(super) fn row_scale(ty: GgufType, row: &[f32], imatrix: Option<&[f32]>) -> f
     amax_scale / IQ4_KS_SCALE_MAX as f32
 }
 
-#[cfg(feature = "cuda")]
 /// One super-block of a row-scaled type (its blocks' own searches on `xbl`) against the row scale `d`, into `out`; its
 /// fit added to `sums`, each value's level into `levels` (the value decodes to `d * level`).
 pub(super) fn row_scaled_super_block(
@@ -1056,7 +1053,6 @@ pub(super) fn row_scaled_super_block(
     }
 }
 
-#[cfg(feature = "cuda")]
 /// A row-scaled type's header: the row scale refit to the row's fit, or `d` without one.
 pub(super) fn row_scaled_header(ty: GgufType, d: f32, sums: (f32, f32), header: &mut [u8]) {
     let fudge = match ty {

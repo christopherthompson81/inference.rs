@@ -1123,7 +1123,6 @@ fn quantize_iq3_ks_row(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
     }
 }
 
-#[cfg(feature = "cuda")]
 /// IQ3_KS's row scale from a row's first pass (its block scale of largest magnitude over -16), `imatrix` reweighed.
 pub(super) fn iq3_ks_row_scale(row: &[f32], imatrix: Option<&[f32]>) -> f32 {
     let weights = imatrix.map(|w| row_weights(row, w, IQ3_KS_BLOCK));
@@ -1146,7 +1145,6 @@ pub(super) fn iq3_ks_row_scale(row: &[f32], imatrix: Option<&[f32]>) -> f32 {
     -max_scale / 16.0
 }
 
-#[cfg(feature = "cuda")]
 /// One IQ3_KS super-block of `xbl` (its own search) against the row scale `d`, into `out` (102 bytes); its fit chained
 /// onto `sums`, each value's level into `levels`.
 pub(super) fn iq3_ks_super_block(
