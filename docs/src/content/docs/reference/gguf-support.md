@@ -253,8 +253,8 @@ the legacy block quants) and Vulkan, and are dequantized on the CPU; Metal has n
 FP8 kernels that safetensors FP8 checkpoints use on CUDA and Vulkan, and so do expert stacks on CUDA with BF16 or F16
 activations; everywhere else they are dequantized while loading. Activations stay unquantized, so an `.input_scale` is
 not read. `Q1_0` and `Q2_0`
-run on CUDA, on Vulkan and on the CPU kernels (offloaded experts included), and so do `TQ1_0`, `TQ2_0`
-and `PTQ1_0`; Metal has no kernel for these five yet. The Ternary-Bonsai 2 and 2.5 files store Hadamard-rotated weights
+run on CUDA, Vulkan and Metal and on the CPU kernels (offloaded experts included), and so do `TQ1_0`, `TQ2_0`
+and `PTQ1_0`. The Ternary-Bonsai 2 and 2.5 files store Hadamard-rotated weights
 (`prism.hadamard.*` metadata): their layers rotate the activations to match, on every backend, and tensor parallelism
 cannot split such a weight by its columns. Expert stacks rotated this way (the Gyro files') rotate the experts' inputs. The first Ternary-Bonsai `*-Q2_0.gguf` files hold `PQ2_0` blocks under the type
 id of `Q2_0`; the tensors' offsets show it, and they are read as `PQ2_0`. Tensor parallelism cannot split the rows of the `IQ*_KT` and `IQ*_KS` / `_KSS` / `_KL` types, since each of their rows keeps one

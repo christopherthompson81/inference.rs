@@ -1,6 +1,7 @@
-// Dequantize, row-gather and matvec kernels for the GGUF types held as raw blocks (mainline IQ, ik_llama.cpp's
-// trellis and IQK types). The decoders are ports of the CUDA ones in kernels/cuda/mmvq_gguf (ggml-cuda
-// dequantize.cuh, ik_llama.cpp convert.cu; MIT): each of a simdgroup's 32 lanes decodes 8 values of a 256-value block.
+// Dequantize, row-gather and matvec kernels for the GGUF types held as raw blocks: mainline IQ, ik_llama.cpp's trellis
+// and IQK types, ported from the CUDA decoders in kernels/cuda/mmvq_gguf (ggml-cuda dequantize.cuh, ik_llama.cpp
+// convert.cu; MIT), and the low-bit symmetric and ternary types. Each of a simdgroup's 32 lanes decodes 8 values of a
+// 256-value step.
 #include <metal_stdlib>
 #include "utils.metal"
 #include "gguf_iq_tables.metal"
@@ -591,6 +592,89 @@ struct iq2_kl {
   }
 };
 
+// Eight consecutive values a lane, in lane order
+static inline void lane_of_8(ushort tid, thread ushort *pos) {
+  for (int j = 0; j < 8; ++j) pos[j] = 8 * tid + j;
+}
+
+// Q1_0, Q2_0 and PTQ1_0 blocks are under 256 values, so a row's last step can end before the lane's eight
+static inline bool past_row(uint i, uint ncols, ushort tid) { return QK_K * i + 8 * tid >= ncols; }
+
+// The lane's values `at`.. of a ternary block: `run` bytes of five digits, half as many more, then an eighth of four.
+// Digit n of a byte, the first the most significant, is ((byte * 3^n) mod 256) * 3 / 256, less 1.
+static inline void trits_of_8(bytes_t q, ushort run, ushort at, float d, thread float *v) {
+  const ushort second = 5 * run, third = second + 5 * run / 2;
+  const bool past_first = at >= second, past_second = at >= third;
+  const ushort start = past_second ? run + run / 2 : past_first ? run : 0;
+  const ushort len = past_second ? run / 8 : past_first ? run / 2 : run;
+  at -= past_second ? third : past_first ? second : 0;
+  const ushort digit = at / len;
+  ushort pow3 = digit < 4 ? (0x1b090301u >> (8 * digit)) & 0xff : 81;
+  for (ushort j = 0; j < 8; ++j) {
+    const ushort byte = (at + j) & (len - 1);
+    if (j > 0 && byte == 0) pow3 *= 3;
+    const ushort code = (((q[start + byte] * pow3) & 0xff) * 3) >> 8;
+    v[j] = d * (float(code) - 1.f);
+  }
+}
+
+struct q1_0 {
+  static bool dq(bytes_t row, uint i, uint ncols, ushort tid, thread float *v, thread ushort *pos) {
+    if (past_row(i, ncols, tid)) return false;
+    bytes_t x = row + 18 * (2 * i + tid / 16);
+    const float d = ldh(x);
+    const uint signs = x[2 + tid % 16];
+    for (int j = 0; j < 8; ++j) v[j] = (signs >> j) & 1 ? d : -d;
+    lane_of_8(tid, pos);
+    return true;
+  }
+};
+
+struct q2_0 {
+  static bool dq(bytes_t row, uint i, uint ncols, ushort tid, thread float *v, thread ushort *pos) {
+    if (past_row(i, ncols, tid)) return false;
+    bytes_t x = row + 18 * (4 * i + tid / 8);
+    const float d = ldh(x);
+    const uint codes = ld16(x + 2 + 2 * (tid % 8));
+    for (int j = 0; j < 8; ++j) v[j] = d * (float((codes >> 2 * j) & 3) - 1.f);
+    lane_of_8(tid, pos);
+    return true;
+  }
+};
+
+struct tq1_0 {
+  static bool dq(bytes_t row, uint i, uint, ushort tid, thread float *v, thread ushort *pos) {
+    bytes_t x = row + 54 * i;
+    trits_of_8(x, 32, 8 * tid, ldh(x + 52), v);
+    lane_of_8(tid, pos);
+    return true;
+  }
+};
+
+struct tq2_0 {
+  static bool dq(bytes_t row, uint i, uint, ushort tid, thread float *v, thread ushort *pos) {
+    bytes_t x = row + 66 * i;
+    const float d = ldh(x + 64);
+    const uint codes = ld16(x + 2 * tid);
+    for (int k = 0; k < 4; ++k) {
+      v[2 * k] = d * (float((codes >> 2 * k) & 3) - 1.f);
+      v[2 * k + 1] = d * (float((codes >> (8 + 2 * k)) & 3) - 1.f);
+    }
+    quads_of_2(128 * (tid / 16) + 2 * (tid % 16), 32, pos);
+    return true;
+  }
+};
+
+struct ptq1_0 {
+  static bool dq(bytes_t row, uint i, uint ncols, ushort tid, thread float *v, thread ushort *pos) {
+    if (past_row(i, ncols, tid)) return false;
+    bytes_t x = row + 28 * (2 * i + tid / 16);
+    trits_of_8(x, 16, 8 * (tid % 16), ldh(x + 26), v);
+    lane_of_8(tid, pos);
+    return true;
+  }
+};
+
 // One 32-thread threadgroup per 256-value step of a row: (step, row) over the grid
 template <typename Q, typename T>
 kernel void gguf_raw_dequant(bytes_t src [[buffer(0)]], device T *dst [[buffer(1)]], constant uint &ncols [[buffer(2)]],
@@ -687,3 +771,8 @@ instantiate_gguf_raw(iq4_kss);
 instantiate_gguf_raw(iq5_ks);
 instantiate_gguf_raw(iq3_ks);
 instantiate_gguf_raw(iq2_kl);
+instantiate_gguf_raw(q1_0);
+instantiate_gguf_raw(q2_0);
+instantiate_gguf_raw(tq1_0);
+instantiate_gguf_raw(tq2_0);
+instantiate_gguf_raw(ptq1_0);
