@@ -1724,9 +1724,10 @@ impl FastExpertsWeights {
         ) else {
             return Ok(None);
         };
+        // experts with scales keep f32 activations: these kernels round them to int8
         if ![gate, up, down]
             .iter()
-            .all(|p| supports_resident(p.ty, p.cols))
+            .all(|p| p.scales.is_none() && supports_resident(p.ty, p.cols))
         {
             return Ok(None);
         }
