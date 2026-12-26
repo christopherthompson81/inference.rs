@@ -1001,6 +1001,69 @@ async fn metal_dflash_drafts_and_keeps_greedy_output() -> anyhow::Result<()> {
     Ok(())
 }
 
+// past the Metal recurrence kernel's chunked threshold
+#[cfg(feature = "metal")]
+const METAL_PROMPT_LEN: usize = 90;
+#[cfg(feature = "metal")]
+const METAL_REPLY_LEN: usize = 12;
+#[cfg(feature = "metal")]
+const METAL_TURN_LEN: usize = 9;
+#[cfg(feature = "metal")]
+const METAL_TURNS: usize = 3;
+
+// A chat on Metal goes on from the recurrent state its last turn left, and each reply token scores as when one prefill
+// reads all before it, which carries no state between forwards.
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn metal_chat_turns_carry_the_recurrent_state() -> anyhow::Result<()> {
+    // the recurrence kernel for any head width, and one of the fixed widths
+    for (gdn_head_dim, paged) in [(16, false), (64, false), (64, true)] {
+        let checkpoint = tiny_qwen3_5_text_with(
+            GRAPH_HEAD_DIM,
+            false,
+            serde_json::json!({
+                "linear_key_head_dim": gdn_head_dim,
+                "linear_value_head_dim": gdn_head_dim,
+            }),
+        )?;
+        let load = async |kept| {
+            let builder = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+                .with_dtype(ModelDType::BF16)
+                .with_prefix_cache_n(kept);
+            let builder = if paged {
+                builder.with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+            } else {
+                builder
+            };
+            builder.build().await
+        };
+        let keeping = load(Some(PREFIX_CACHE_SEQS)).await?;
+        let plain = load(None).await?;
+        let mut history = agent_tokens(METAL_PROMPT_LEN, 0);
+        for turn in 0..METAL_TURNS {
+            let (reply, cached) = agent_turn(&keeping, &history, METAL_REPLY_LEN).await?;
+            anyhow::ensure!(
+                (cached > 0) == (turn > 0),
+                "paged {paged}, turn {turn} took {cached} tokens from the cache"
+            );
+            let mut expected = traces::Trace::new();
+            for (token, _) in &reply {
+                expected.extend(agent_turn(&plain, &history, 1).await?.0);
+                history.push(*token);
+            }
+            // a near tie may break the other way, at the same logprob; the prefills read the reply's own tokens
+            let close =
+                |(a, b): (&(u32, f32), &(u32, f32))| (a.1 - b.1).abs() < BATCHED_LOGPROB_TOLERANCE;
+            anyhow::ensure!(
+                reply.len() == METAL_REPLY_LEN && reply.iter().zip(&expected).all(close),
+                "GDN heads of {gdn_head_dim}, paged {paged}, turn {turn}: {reply:?}, prefilled: {expected:?}"
+            );
+            history.extend(agent_tokens(METAL_TURN_LEN, turn + 1));
+        }
+    }
+    Ok(())
+}
+
 const PREFIX_CACHE_SEQS: usize = 4;
 const PREFIX_MAX_LEN: usize = 6;
 const CACHED_LOGPROB_TOLERANCE: f32 = 1e-3;

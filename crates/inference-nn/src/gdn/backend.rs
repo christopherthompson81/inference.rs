@@ -850,7 +850,10 @@ fn finish_recurrence(
     cache: &mut GdnLayerCache,
     dtype: DType,
 ) -> Result<Tensor> {
-    if cache.slots.is_none() {
+    // the kernels advanced an F32 state where it lay; its id tells `commit` so, as a pool can't scatter into itself
+    let in_place =
+        cache.recurrent_state.dtype() == DType::F32 && cache.recurrent_state.is_contiguous();
+    if cache.slots.is_none() && !in_place {
         let (physical_dim_2, physical_dim_3) = recurrent_physical_dims(cache.state_layout, dims)?;
         cache.recurrent_state = state_flat
             .reshape((batch_size, dims.num_v_heads, physical_dim_2, physical_dim_3))?
@@ -1225,6 +1228,11 @@ fn causal_conv1d_full_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "metal")]
+    use crate::kv_cache::{
+        HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, RecurrentLayerConfig,
+        RecurrentStateSpec,
+    };
     use inference_tensor::{Device, Result as CandleResult};
 
     const ASSERT_EPS: f32 = 5e-5;
@@ -2177,6 +2185,125 @@ mod tests {
                 &state_pool.narrow(0, row, 1)?,
                 &state_before.narrow(0, row, 1)?,
             )?;
+        }
+        Ok(())
+    }
+
+    // The pool after each call matches one whose row was gathered, advanced and scattered back
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_checkout_of_a_pool_row_matches_a_gathered_copy() -> CandleResult<()> {
+        const ROW: u32 = 3;
+        // a prompt, one past the chunked kernel's threshold, then decode steps
+        const SEQ_LENS: [usize; 4] = [5, RECURRENCE_CHUNK_THRESHOLD + 6, 1, 1];
+        // the kernel for any width, and one of the fixed widths
+        const HEAD_K_DIMS: [usize; 2] = [16, 64];
+        let dev = Device::new_metal(0)?;
+        let indices = Tensor::new(&[ROW], &dev)?;
+        for (head_k_dim, state_dtype) in HEAD_K_DIMS
+            .into_iter()
+            .flat_map(|dim| [DType::F32, DType::BF16].map(|dtype| (dim, dtype)))
+        {
+            let dims = dims(2, 4, head_k_dim, 16);
+            let input = |shape: (usize, usize, usize), salt, scale| {
+                Tensor::from_vec(
+                    patterned(shape.0 * shape.1 * shape.2, salt, scale, 0.01),
+                    shape,
+                    &dev,
+                )
+            };
+            let weight = input((dims.conv_dim, 1, dims.conv_kernel_size), 8, 0.5)?;
+            let a_log = input((1, 1, dims.num_v_heads), 4, 0.05)?;
+            let dt_bias = input((1, 1, dims.num_v_heads), 5, 0.1)?;
+            let config = HybridCacheConfig {
+                initial_capacity: None,
+                layer_types: vec![HybridLayerType::Recurrent],
+                max_seq_len: 128,
+                recurrent: RecurrentLayerConfig {
+                    conv_dim: dims.conv_dim,
+                    conv_width: dims.conv_kernel_size,
+                    state: RecurrentStateSpec::Gdn {
+                        heads: dims.num_v_heads,
+                        key_dim: head_k_dim,
+                        value_dim: dims.head_v_dim,
+                    },
+                    recurrent_dtype: Some(state_dtype),
+                },
+                auxiliary: Vec::new(),
+            };
+            let filled = || {
+                let mut cache =
+                    HybridCache::new(config.clone(), DType::BF16, std::slice::from_ref(&dev))?;
+                let Some(HybridLayerCache::Recurrent(pool)) = cache.get_mut(0) else {
+                    unreachable!("the layer is recurrent");
+                };
+                for (state, salt) in [(&pool.conv_state, 9), (&pool.recurrent_state, 6)] {
+                    let values = patterned(state.elem_count(), salt, 0.2, 0.0);
+                    let values = Tensor::from_vec(values, state.shape(), &dev)?;
+                    state.slice_set(&values.to_dtype(state.dtype())?, 0, 0)?;
+                }
+                CandleResult::Ok(cache)
+            };
+            let (mut viewed, mut gathered) = (filled()?, filled()?);
+            let (
+                Some(HybridLayerCache::Recurrent(viewed)),
+                Some(HybridLayerCache::Recurrent(gathered)),
+            ) = (viewed.get_mut(0), gathered.get_mut(0))
+            else {
+                unreachable!("the layers are recurrent");
+            };
+            for (call, seq_len) in SEQ_LENS.into_iter().enumerate() {
+                let bf16 = |width, salt, scale| {
+                    input((1, seq_len, width), salt + call, scale)?.to_dtype(DType::BF16)
+                };
+                let x = bf16(dims.conv_dim, 20, 0.8)?;
+                let b = bf16(dims.num_v_heads, 30, 0.2)?;
+                let a = bf16(dims.num_v_heads, 40, 0.2)?;
+                let kind = if seq_len == 1 {
+                    RecurrentBatchKind::Decode
+                } else {
+                    RecurrentBatchKind::Prefill
+                };
+                let advance = |cache: &mut GdnLayerCache| {
+                    let convolved = causal_conv1d(&x, &weight, &dims, cache, kind)?;
+                    apply_recurrence_from_convolved(
+                        &convolved,
+                        &b,
+                        &a,
+                        &a_log,
+                        &dt_bias,
+                        &dims,
+                        1,
+                        seq_len,
+                        cache,
+                        DType::BF16,
+                    )?
+                    .to_dtype(DType::F32)
+                };
+                let mut copy = GdnLayerCache::gathered(
+                    gathered.gather_conv_state(&indices)?,
+                    gathered.gather_recurrent_state(&indices)?,
+                    gathered.state_layout(),
+                );
+                let expected = advance(&mut copy)?;
+                gathered.scatter_conv_state(&indices, &copy.conv_state)?;
+                gathered.scatter_recurrent_state(&indices, &copy.recurrent_state)?;
+
+                let mut views = GdnLayerCache::checkout(viewed, &indices, Some(&[ROW]))?;
+                let actual = advance(&mut views)?;
+                views.commit(viewed, &indices, Some(&[ROW]))?;
+
+                assert_close(&actual, &expected)?;
+                for (actual, expected) in [
+                    (&viewed.conv_state, &gathered.conv_state),
+                    (&viewed.recurrent_state, &gathered.recurrent_state),
+                ] {
+                    assert_close(
+                        &actual.to_dtype(DType::F32)?,
+                        &expected.to_dtype(DType::F32)?,
+                    )?;
+                }
+            }
         }
         Ok(())
     }

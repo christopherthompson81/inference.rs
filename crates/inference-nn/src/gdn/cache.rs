@@ -17,7 +17,7 @@ pub struct GdnLayerCache {
     pub slots: Option<Tensor>,
     pub pending_transitions: Option<GdnPendingTransitionPool>,
     pub deferred_state: Option<GdnDeferredStatePool>,
-    /// A CPU checkout of one pool row hands out views of it; their ids, so `commit` skips a state the kernels
+    /// A checkout of one pool row off CUDA hands out views of it; their ids, so `commit` skips a state the kernels
     /// updated in place and copies back only one that was replaced.
     pub pool_views: Option<[TensorId; 2]>,
 }
@@ -83,7 +83,8 @@ impl GdnLayerCache {
     }
 
     /// Check out the rows `indices` of `pool` for one layer forward. On CUDA the kernels update the
-    /// pool in place through the slot table; elsewhere this is a gathered copy that `commit` scatters back.
+    /// pool in place through the slot table; elsewhere one row is checked out as views of the pool, and more
+    /// as a gathered copy that `commit` scatters back.
     /// `host_indices`, the same rows held on the host, spares a device's read back of a lone row.
     pub fn checkout(
         pool: &RecurrentStatePool,
