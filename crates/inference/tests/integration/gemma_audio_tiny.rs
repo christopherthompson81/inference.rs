@@ -264,6 +264,26 @@ async fn gemma4_hears_a_clip_on_cuda_as_on_the_cpu() -> anyhow::Result<()> {
     check(tiny_gemma4()?, "cuda:0").await
 }
 
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn gemma3n_hears_a_clip_on_metal_as_on_the_cpu() -> anyhow::Result<()> {
+    if Device::new_metal(0).is_err() {
+        eprintln!("skipping: no Metal device");
+        return Ok(());
+    }
+    check(tiny_gemma3n()?, "metal:0").await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn gemma4_hears_a_clip_on_metal_as_on_the_cpu() -> anyhow::Result<()> {
+    if Device::new_metal(0).is_err() {
+        eprintln!("skipping: no Metal device");
+        return Ok(());
+    }
+    check(tiny_gemma4()?, "metal:0").await
+}
+
 #[cfg(feature = "vulkan")]
 #[tokio::test]
 async fn gemma3n_hears_a_clip_on_vulkan_as_on_the_cpu() -> anyhow::Result<()> {
