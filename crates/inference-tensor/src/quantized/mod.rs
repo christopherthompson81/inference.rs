@@ -2011,27 +2011,30 @@ mod cpu_matmul_tests {
         Ok(())
     }
 
-    // the K-quant tiles give each 32 activations their own scale too, where ggml's Q8_K gives 256 one
+    // the K-quant kernels give each 32 activations their own scale too, where ggml's Q8_K gives 256 one; no whole
+    // tiles make up 40 outputs, so the compact kernels run there at every row count
     #[test]
     #[cfg(target_arch = "x86_64")]
-    fn k_quant_tiles_take_a_scale_per_32_activations() -> crate::Result<()> {
+    fn k_quants_take_a_scale_per_32_activations() -> crate::Result<()> {
         use super::GgmlType;
         use super::k_quants::{BlockQ8_0, QK8_0};
-        const N: usize = 32;
         const K: usize = 1024;
         const OUTLIER_EVERY: usize = 64;
         const OUTLIER: f32 = 60.0;
         const TOLERANCE: f32 = 1e-5;
         let dev = Device::Cpu;
-        let w = Tensor::randn(0f32, 1., (N, K), &dev)?;
-        for dtype in [GgmlDType::Q4K, GgmlDType::Q6K] {
+        for (dtype, n) in [
+            (GgmlDType::Q4K, 32),
+            (GgmlDType::Q5K, 32),
+            (GgmlDType::Q5K, 40),
+            (GgmlDType::Q6K, 32),
+            (GgmlDType::Q6K, 40),
+        ] {
+            let w = Tensor::randn(0f32, 1., (n, K), &dev)?;
             let q = QTensor::quantize(&w, dtype)?;
             let dense = q.dequantize(&dev)?;
             let qmm = QMatMul::from_qtensor(q)?;
             for m in [1, 4, 9, 40] {
-                if !super::repack_x86::select(dtype, m, N, K) {
-                    continue;
-                }
                 let mut x = Tensor::randn(0f32, 1., m * K, &dev)?.to_vec1::<f32>()?;
                 x.iter_mut()
                     .step_by(OUTLIER_EVERY)
@@ -2044,7 +2047,10 @@ mod cpu_matmul_tests {
                 let got = qmm.forward(&Tensor::from_vec(x, (m, K), &dev)?)?;
                 let off = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
                 let most = want.abs()?.max_all()?.to_scalar::<f32>()?;
-                assert!(off < TOLERANCE * most, "{dtype:?} m={m}: {off} of {most}");
+                assert!(
+                    off < TOLERANCE * most,
+                    "{dtype:?} n={n} m={m}: {off} of {most}"
+                );
             }
         }
         Ok(())
@@ -2198,6 +2204,7 @@ mod cpu_matvec_bench {
             (GgmlDType::Q8_0, 2048, 8192, 200),
             (GgmlDType::Q8_0, 4096, 2048, 400),
             (GgmlDType::Q6K, 2048, 32768, 100),
+            (GgmlDType::Q5K, 2048, 8192, 200),
             (GgmlDType::Q4K, 2048, 8192, 200),
         ] {
             let copies = 8;

@@ -237,7 +237,7 @@ pub(crate) fn try_matmul_f32(
     {
         let (m, k, n) = mkn;
         if !super::repack_x86::select(storage.dtype(), m, n, k) {
-            return Ok(false);
+            return Ok(super::repack_x86::matmul_compact(storage, mkn, lhs, dst));
         }
         let dtype = storage.dtype();
         let lhs_q = super::repack_x86::quantize_lhs(lhs, m, k);
