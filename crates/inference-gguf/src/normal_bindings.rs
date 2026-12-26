@@ -4,7 +4,7 @@ use super::normal_registry::CanonicalGgufArchitecture;
 use anyhow::{Context, Result, bail};
 use inference_nn::loaders::NormalLoaderType;
 use inference_nn::t5::gguf_names::{T5_GGUF_GATE, t5_native_name};
-use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding};
+use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding, GgufType};
 use inference_tensor::{DType, quantized::gguf_file::Value};
 
 pub(crate) fn t5_bindings(archive: &GgufArchive) -> GgufBindingMap {
@@ -20,6 +20,37 @@ pub(crate) fn t5_bindings(archive: &GgufArchive) -> GgufBindingMap {
 }
 
 pub fn build_normal_bindings(
+    archive: &GgufArchive,
+    loader: &NormalLoaderType,
+    architecture: CanonicalGgufArchitecture,
+) -> Result<GgufBindingMap> {
+    let mut bindings = named_bindings(archive, loader, architecture)?;
+    bind_nvfp4_scales(archive, &mut bindings)?;
+    Ok(bindings)
+}
+
+/// NVFP4's second level, `<weight>.scale`, beside each such weight the model takes as the file stores it.
+fn bind_nvfp4_scales(archive: &GgufArchive, bindings: &mut GgufBindingMap) -> Result<()> {
+    let mut scales = Vec::new();
+    for (native, binding) in bindings.iter() {
+        let (GgufTensorBinding::Tensor(source), Some(module)) =
+            (binding, native.strip_suffix(".weight"))
+        else {
+            continue;
+        };
+        let scale = format!("{}.scale", source.trim_end_matches(".weight"));
+        let is_nvfp4 = archive.tensor_info(source)?.dtype().gguf_type() == Some(GgufType::Nvfp4);
+        if is_nvfp4 && archive.contains_tensor(&scale) {
+            scales.push((format!("{module}.scale"), GgufTensorBinding::tensor(scale)));
+        }
+    }
+    for (name, binding) in scales {
+        bindings.insert(name, binding);
+    }
+    Ok(())
+}
+
+fn named_bindings(
     archive: &GgufArchive,
     loader: &NormalLoaderType,
     architecture: CanonicalGgufArchitecture,
