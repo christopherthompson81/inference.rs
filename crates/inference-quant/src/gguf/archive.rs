@@ -22,7 +22,7 @@ use inference_tensor::{
 };
 use memmap2::{Mmap, MmapOptions};
 
-use super::{convert, repack};
+use super::{convert, kernel::GgufType, repack};
 
 pub(crate) const DEFAULT_ALIGNMENT: usize = 32;
 // an MTP head file's keys that describe the model it extends
@@ -390,10 +390,10 @@ impl GgufDType {
     }
 
     /// The type our kernels read this as: Candle's, or one we keep as raw ggml blocks.
-    pub fn gguf_type(self) -> Option<super::kernel::GgufType> {
+    pub fn gguf_type(self) -> Option<GgufType> {
         match self.candle_dtype() {
             Ok(dtype) => Some(dtype.into()),
-            Err(_) => super::kernel::GgufType::raw_from_id(self.0),
+            Err(_) => GgufType::raw_from_id(self.0),
         }
     }
 
@@ -1295,8 +1295,36 @@ impl ParsedShard {
         })
     }
 
+    // Prism's first Ternary-Bonsai files keep PQ2_0's blocks, 34 bytes for 128 values, under the id of Q2_0, whose take
+    // 36. The gaps between tensors tell the two apart where padding does not hide it; every tensor has to agree.
+    fn holds_pq2_0_as_q2_0(&self, tensor_data_offset: usize, alignment: usize) -> bool {
+        let fits = |ty: GgufType, raw: &RawTensorInfo, room: usize| {
+            let len = GgufDType::new(ty.id()).tensor_byte_len(&raw.name, &raw.shape);
+            len.ok().flatten().is_some_and(|len| {
+                len <= room && align_up(len, alignment).is_ok_and(|padded| room <= padded)
+            })
+        };
+        let data_len = self.mmap.len().saturating_sub(tensor_data_offset) as u64;
+        let mut told_apart = false;
+        for (index, raw) in self.tensors.iter().enumerate() {
+            if raw.dtype.raw() != GgufType::Q2_0.id() {
+                continue;
+            }
+            let end = self
+                .tensors
+                .get(index + 1)
+                .map_or(data_len, |next| next.offset);
+            let room = end.saturating_sub(raw.offset) as usize;
+            if !fits(GgufType::Pq2_0, raw, room) {
+                return false;
+            }
+            told_apart |= !fits(GgufType::Q2_0, raw, room);
+        }
+        told_apart
+    }
+
     fn finish(
-        self,
+        mut self,
         shard_index: usize,
         alignment: usize,
     ) -> Result<(Mmap, GgufShardInfo, Vec<GgufTensorInfo>)> {
@@ -1306,6 +1334,16 @@ impl ParsedShard {
                 "GGUF tensor data begins at byte {tensor_data_offset}, beyond file length {}",
                 self.mmap.len()
             );
+        }
+
+        if self.holds_pq2_0_as_q2_0(tensor_data_offset, alignment) {
+            for raw in self
+                .tensors
+                .iter_mut()
+                .filter(|raw| raw.dtype.raw() == GgufType::Q2_0.id())
+            {
+                raw.dtype = GgufDType::new(GgufType::Pq2_0.id());
+            }
         }
 
         let mut tensors = Vec::with_capacity(self.tensors.len());
@@ -3146,6 +3184,46 @@ pub(crate) mod tests {
         );
         let error = GgufArchive::open([first.path(), second.path()]).unwrap_err();
         assert!(error.to_string().contains("declares 3 tensors"));
+    }
+
+    #[test]
+    fn pq2_0_blocks_under_the_id_of_q2_0_load_as_themselves() -> Result<()> {
+        const COLS: usize = 128;
+        let [q2_0, pq2_0] = [GgufType::Q2_0.id(), GgufType::Pq2_0.id()];
+        let blocks = |rows: usize, block: usize| -> Vec<u8> {
+            (0..rows * block).map(|at| (at * 37 % 251) as u8).collect()
+        };
+        let tensor = |name, id, rows: usize, data| TestTensor {
+            name,
+            shape: vec![rows as u64, COLS as u64],
+            dtype: id,
+            offset: None,
+            data,
+        };
+        // padding leaves 4 rows as long in either type, and 16 rows apart
+        let open = |id, block: usize| {
+            let tensors = [
+                tensor("few", id, 4, blocks(4, block)),
+                tensor("many", id, 16, blocks(16, block)),
+            ];
+            let file = write_test_gguf(&base_metadata(), &tensors, DEFAULT_ALIGNMENT);
+            GgufArchive::open_file(file.path())
+        };
+        let (as_q2_0, as_pq2_0, true_q2_0) = (open(q2_0, 34)?, open(pq2_0, 34)?, open(q2_0, 36)?);
+        for name in ["few", "many"] {
+            assert_eq!(as_q2_0.tensor_info(name)?.stored_dtype.raw(), pq2_0);
+            assert_eq!(true_q2_0.tensor_info(name)?.stored_dtype.raw(), q2_0);
+            let [read, expected] = [&as_q2_0, &as_pq2_0].map(|a| a.tensor_data(name));
+            assert!(read?.bytes() == expected?.bytes(), "{name}");
+        }
+
+        let mixed = [
+            tensor("one", q2_0, 16, blocks(16, 34)),
+            tensor("other", q2_0, 16, blocks(16, 36)),
+        ];
+        let file = write_test_gguf(&base_metadata(), &mixed, DEFAULT_ALIGNMENT);
+        assert!(GgufArchive::open_file(file.path()).is_err());
+        Ok(())
     }
 
     #[test]

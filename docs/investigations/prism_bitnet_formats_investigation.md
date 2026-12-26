@@ -193,6 +193,20 @@ Whole-crate runs after it: 619 passed (inference-quant and inference-tensor, CUD
 Vulkan). Each of these made its test fail: dropping I2_S's residual scale, the row scales of a layer's output, the table bit of
 IQ4_KS_R16, and one of the trellis ids.
 
+## Run 9 - 2026-12-25 16:46
+
+**Question:** can the first Ternary-Bonsai `*-Q2_0.gguf` files, PQ2_0 blocks under the id of Q2_0, be told from real Q2_0 files?
+
+**Commands:** the tensor offsets of 20 published files (range requests); four tensors of the 1.7B file against its PQ2_0 sibling; the
+`pq2_0_blocks_under_the_id_of_q2_0_load_as_themselves` test; `quantize kld` on that file.
+
+**Finding:** yes. A tensor of either type fills the space up to the next one, and the sizes differ by 36 to 34. In the 1.7B, 4B, 8B and
+27B files (and a copy of the 8B) every type-42 tensor has PQ2_0's size; in the `_g64` files and in 2B and 9B of Ternary-Bonsai 2 every one has Q2_0's.
+The bytes of the four tensors are those of the PQ2_0 file. Loaded (at 18:22), the file scores 0.00058 on CUDA, digit for digit as its sibling.
+
+The rule asks every type-42 tensor to fit PQ2_0 and at least one not to fit Q2_0 (padding hides the difference in tensors of a few hundred
+values). A file with both sizes fails the offset check that was there before, as these files did until now.
+
 ## Run 11 - 2026-12-25 18:02
 
 **Question:** do the files with Hadamard-rotated weights give the reference's logits once their layers rotate the activations?
