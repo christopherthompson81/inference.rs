@@ -28,6 +28,11 @@ const VALUE_HEADS_PER_KEY: usize = 2;
 const PROMPT_TOKENS: usize = 24;
 const DECODE_FROM: usize = 12;
 const DENSE_TOLERANCE: f32 = 1e-3;
+#[cfg(feature = "metal")]
+const METAL: &str = "metal:0";
+// linear attention's convolution on Metal takes half-precision activations only
+#[cfg(feature = "metal")]
+const METAL_DENSE_TOLERANCE: f32 = 2e-2;
 // the kernels of a quantized weight round its activations to 8 bits, rotated or not
 const PACKED_TOLERANCE: f32 = 0.08;
 
@@ -173,10 +178,11 @@ async fn scores(
     file: &str,
     checkpoint: &Path,
     device: Option<&str>,
+    dtype: ModelDType,
 ) -> anyhow::Result<Vec<f32>> {
     let builder = GgufModelBuilder::new(dir.to_string_lossy(), vec![file])
         .with_tok_model_id(checkpoint.to_string_lossy())
-        .with_dtype(ModelDType::F32);
+        .with_dtype(dtype);
     let model = match device {
         Some(device) => builder.with_device(device),
         None => builder.with_force_cpu(),
@@ -206,13 +212,17 @@ async fn scores(
     Ok(values)
 }
 
-async fn assert_folded_answers_as_plain(device: Option<&str>) -> anyhow::Result<()> {
+async fn assert_folded_answers_as_plain(
+    device: Option<&str>,
+    dtype: ModelDType,
+    dense_tolerance: f32,
+) -> anyhow::Result<()> {
     let checkpoint = qwen35()?;
     let converted = tempfile::tempdir()?;
     let converted = converted.path().join(PLAIN);
     convert_hf_to_gguf(checkpoint.path(), &converted, "default")?;
     for (stored, tied, tolerance) in [
-        (GgmlDType::F32, false, DENSE_TOLERANCE),
+        (GgmlDType::F32, false, dense_tolerance),
         (GgmlDType::Q8_0, false, PACKED_TOLERANCE),
         (GgmlDType::Q8_0, true, PACKED_TOLERANCE),
     ] {
@@ -222,8 +232,8 @@ async fn assert_folded_answers_as_plain(device: Option<&str>) -> anyhow::Result<
         values["tie_word_embeddings"] = tied.into();
         std::fs::write(&config, values.to_string())?;
         write_pair(&converted, dir.path(), stored, tied)?;
-        let plain = scores(dir.path(), PLAIN, checkpoint.path(), device).await?;
-        let folded = scores(dir.path(), FOLDED, checkpoint.path(), device).await?;
+        let plain = scores(dir.path(), PLAIN, checkpoint.path(), device, dtype).await?;
+        let folded = scores(dir.path(), FOLDED, checkpoint.path(), device, dtype).await?;
         assert_eq!(plain.len(), folded.len());
         assert!(plain.len() > 2 * PROMPT_TOKENS);
         let apart = plain.iter().zip(&folded).map(|(a, b)| (a - b).abs());
@@ -239,7 +249,7 @@ async fn assert_folded_answers_as_plain(device: Option<&str>) -> anyhow::Result<
 
 #[tokio::test]
 async fn folded_weights_answer_as_plain_ones() -> anyhow::Result<()> {
-    assert_folded_answers_as_plain(None).await
+    assert_folded_answers_as_plain(None, ModelDType::F32, DENSE_TOLERANCE).await
 }
 
 #[cfg(feature = "cuda")]
@@ -249,7 +259,18 @@ async fn folded_weights_answer_as_plain_ones_on_cuda() -> anyhow::Result<()> {
         eprintln!("SKIP: no CUDA device");
         return Ok(());
     }
-    assert_folded_answers_as_plain(Some(crate::tiny_models::CUDA)).await
+    assert_folded_answers_as_plain(
+        Some(crate::tiny_models::CUDA),
+        ModelDType::F32,
+        DENSE_TOLERANCE,
+    )
+    .await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn folded_weights_answer_as_plain_ones_on_metal() -> anyhow::Result<()> {
+    assert_folded_answers_as_plain(Some(METAL), ModelDType::F16, METAL_DENSE_TOLERANCE).await
 }
 
 #[cfg(feature = "vulkan")]
@@ -258,5 +279,10 @@ async fn folded_weights_answer_as_plain_ones_on_vulkan() -> anyhow::Result<()> {
     if crate::tiny_models::vulkan_at_once().is_none() {
         return Ok(());
     }
-    assert_folded_answers_as_plain(Some(crate::tiny_models::VULKAN)).await
+    assert_folded_answers_as_plain(
+        Some(crate::tiny_models::VULKAN),
+        ModelDType::F32,
+        DENSE_TOLERANCE,
+    )
+    .await
 }

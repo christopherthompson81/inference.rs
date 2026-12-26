@@ -710,6 +710,60 @@ mod tests {
         Ok(())
     }
 
+    // Ternary-Bonsai 2's layers: PTQ1_0 rows folded in blocks, read by lookups, decode steps and prompts
+    #[cfg(feature = "metal")]
+    #[test]
+    fn a_folded_ternary_layer_on_metal_answers_as_its_unfolded_weight() -> Result<()> {
+        use crate::{GgufRawMatMul, GgufType, RawGgufTensor};
+        const ROWS: usize = 24;
+        const TOLERANCE: f32 = 1e-4;
+        let (cpu, metal) = (Device::Cpu, Device::new_metal(0)?);
+        let ty = GgufType::Ptq1_0;
+        let heads = ValueHeads {
+            keys: 4,
+            per_key: 3,
+        };
+        for (block, blocks, heads) in [(128, 3, None), (128, 3, Some(heads)), (2048, 1, None)] {
+            let width = block * blocks;
+            let bytes = (0..ROWS * width / ty.block_size())
+                .flat_map(|at| {
+                    let codes = (0..ty.type_size() - 2).map(move |i| (at * 41 + i * 67) as u8);
+                    let scale = half::f16::from_f32(0.01 * (1 + at % 5) as f32);
+                    codes.chain(scale.to_le_bytes())
+                })
+                .collect::<Vec<_>>();
+            let signs = (0..width).map(|at| if at * at % 7 < 3 { -1f32 } else { 1.0 });
+            let signs = Tensor::from_vec(signs.collect::<Vec<_>>(), width, &cpu)?;
+            let rotation = HadamardRotation::new(block, width, Some(signs), heads, &cpu)?;
+            let layer = |rotation: HadamardRotation, device: &Device| -> Result<HadamardLayer> {
+                let weight = RawGgufTensor::new(ty, &[ROWS, width], bytes.clone(), device)?;
+                let folded = Arc::new(GgufRawMatMul::new(weight, None));
+                Ok(HadamardLayer::new(folded, Arc::new(rotation)))
+            };
+            let on_metal = layer(rotation.to_device(&metal)?, &metal)?;
+            let plain = layer(rotation, &cpu)?.dequantize_w()?;
+            let close = |got: Tensor, want: &Tensor, what: &str| -> Result<()> {
+                let largest = want.abs()?.max_all()?.to_scalar::<f32>()?;
+                let apart = (got.to_device(&cpu)? - want)?.abs()?.max_all()?;
+                let apart = apart.to_scalar::<f32>()?;
+                assert!(
+                    apart <= TOLERANCE * largest,
+                    "{what} {block} {heads:?}: {apart} of {largest}"
+                );
+                Ok(())
+            };
+            close(on_metal.dequantize_w()?, &plain, "weight")?;
+            let ids = Tensor::arange(0u32, ROWS as u32, &metal)?;
+            close(on_metal.embedding_forward_raw(&ids)?, &plain, "lookup")?;
+            for batch in [1, 5, 33] {
+                let xs = Tensor::randn(0f32, 1.0, (batch, width), &cpu)?;
+                let got = on_metal.forward_raw(&xs.to_device(&metal)?)?;
+                close(got, &xs.matmul(&plain.t()?)?, "product")?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn declarations_it_cannot_follow_are_refused() {
         let text = |value: &str| Value::String(value.to_string());
