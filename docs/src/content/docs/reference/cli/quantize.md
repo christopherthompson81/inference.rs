@@ -387,7 +387,7 @@ inference quantize recipe [OPTIONS] <COMMAND>
 
 ### inference quantize recipe groups
 
-Write the groups a model's tensors fall into as a recipe to edit: `{groups: [{name, pattern, ladder, type}], rules: ["<regex>=<type>"]}`, a ladder the types a group may take, the smallest first
+Write the groups a model's tensors fall into as a recipe to edit: `{groups: [{name, pattern, ladder, type}], rules: ["<regex>=<type>"]}`, a ladder the types a group may take, which steps go between by their size
 
 ```
 inference quantize recipe groups [OPTIONS] --output <OUTPUT>
@@ -403,6 +403,8 @@ inference quantize recipe groups [OPTIONS] --output <OUTPUT>
 | `--gptq-damp <GPTQ_DAMP>` | `0.1` | With `--hessians`, the share of each Hessian's mean diagonal added to it before the feedback |
 | `--quantizer <QUANTIZER>` | `ik-llama` | Whose quantizer the bytes match. Possible values: `llama-cpp`, `ik-llama`. |
 | `--cpu` | `false` | Quantize on the CPU even where a GPU quantizer writes the type |
+| `--device <DEVICE>` |  | The device the model is for (`cuda:N`, `vulkan:N`, `cpu`, ...), whose kernels limit the ladders' types [default: the best available] |
+| `--wide` | `false` | Give the ladders every type worth pricing: lower ones and siblings of about the same size, for several times a sweep's time and disk |
 | `-o, --output <OUTPUT>` | required | The recipe to write (JSON) |
 
 ### inference quantize recipe sweep
