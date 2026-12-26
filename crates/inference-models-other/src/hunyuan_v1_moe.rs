@@ -679,7 +679,7 @@ impl MoeBlock {
 }
 
 enum MoeOrMlp {
-    Moe(MoeBlock),
+    Moe(Box<MoeBlock>),
     Mlp(SparseMlp),
 }
 
@@ -723,7 +723,7 @@ impl DecoderLayer {
         )?;
         let mlp_vb = mapper.set_device(layer_idx, vb.pp("mlp"), loading_isq);
         let mlp = match DecoderMlpKind::for_num_experts(cfg.num_experts) {
-            DecoderMlpKind::Moe => MoeOrMlp::Moe(MoeBlock::new(
+            DecoderMlpKind::Moe => MoeOrMlp::Moe(Box::new(MoeBlock::new(
                 cfg.hidden_size,
                 cfg.num_experts,
                 cfg.intermediate_size,
@@ -757,7 +757,7 @@ impl DecoderLayer {
                 loading_isq,
                 mlp_vb,
                 comm,
-            )?),
+            )?)),
             DecoderMlpKind::Dense => MoeOrMlp::Mlp(SparseMlp::new(
                 cfg.hidden_size,
                 cfg.intermediate_size,
