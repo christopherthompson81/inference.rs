@@ -6,8 +6,8 @@ use hf_hub::{Cache, Repo, RepoType, api::sync::ApiRepo};
 use inference_tensor::{DType, Device};
 use serde::Serialize;
 
-use crate::ModelSelected;
 use crate::model_loader::{get_auto_device_map_params, get_model_dtype};
+use crate::{ModelSelected, quant::settle_local_source};
 use inference_core::{
     AutoDeviceMapParams, AutoEmbeddingLoader, AutoMultimodalLoader, AutoNormalLoader,
     EmbeddingLoaderType, MultimodalLoaderType, NormalLoaderType, TokenSource,
@@ -186,28 +186,6 @@ fn hf_cache_path_from_model(model: &ModelSelected) -> Option<PathBuf> {
     }
 }
 
-fn model_id_from_selected(model: &ModelSelected) -> String {
-    match model {
-        ModelSelected::Plain { model_id, .. }
-        | ModelSelected::Lora { model_id, .. }
-        | ModelSelected::MultimodalPlain { model_id, .. }
-        | ModelSelected::Embedding { model_id, .. }
-        | ModelSelected::Run { model_id, .. } => model_id.clone(),
-        ModelSelected::GGUF {
-            quantized_model_id, ..
-        }
-        | ModelSelected::GGML {
-            quantized_model_id, ..
-        } => quantized_model_id.clone(),
-        ModelSelected::DiffusionPlain { model_id, .. } => model_id.clone(),
-        ModelSelected::Speech { model_id, .. }
-        | ModelSelected::Transcription { model_id, .. }
-        | ModelSelected::VoiceActivity { model_id }
-        | ModelSelected::LanguageId { model_id }
-        | ModelSelected::Diarization { model_id, .. } => model_id.clone(),
-    }
-}
-
 fn topology_from_model(model: &ModelSelected) -> Result<Option<Topology>> {
     let path = match model {
         ModelSelected::Run { topology, .. }
@@ -275,7 +253,7 @@ fn read_model_file(
     token_source: &TokenSource,
     cache: &Cache,
 ) -> Result<String> {
-    let path = if Path::new(model_id).exists() {
+    let path = if inference_core::local_model_paths(model_id)?.is_some() {
         Path::new(model_id).join(file)
     } else {
         GLOBAL_HF_CACHE.get_or_init(|| cache.clone());
@@ -549,7 +527,11 @@ fn map_for_candidate(
     clippy::cast_sign_loss
 )]
 pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
-    let model_id = model_id_from_selected(&req.model);
+    let req = AutoTuneRequest {
+        model: settle_local_source(req.model)?,
+        ..req
+    };
+    let model_id = req.model.model_id().to_string();
     match &req.model {
         ModelSelected::GGUF { .. } | ModelSelected::GGML { .. } => {
             anyhow::bail!("Auto-tuning is not supported for pre-quantized GGUF/GGML models.");

@@ -1,6 +1,7 @@
 //! Resolves a quantization level (`--quant`, or `quant` in a spec) against what a repository publishes.
 
 mod gguf_discovery;
+mod local_source;
 
 use std::path::{Path, PathBuf};
 
@@ -15,9 +16,10 @@ pub use gguf_discovery::{
 pub(crate) use gguf_discovery::{
     is_auxiliary_gguf, is_gguf, is_projector, parse_split, projector_belongs, quant_label,
 };
+pub use local_source::settle_local_source;
 
 use inference_core::{
-    TokenSource, parse_isq_value, parse_uqff_shard, probe_hf_repo_files,
+    TokenSource, local_model_paths, parse_isq_value, parse_uqff_shard, probe_hf_repo_files,
     resolve_uqff_report_output, resolve_uqff_shorthand, try_get_model_file,
 };
 use inference_quant::UqffReport;
@@ -94,6 +96,7 @@ async fn resolve_model_source_inner(
     force_cpu: bool,
     policy: QuantPolicy,
 ) -> Result<ResolvedModelQuant> {
+    let model = settle_local_source(model)?;
     if !model.needs_source_resolution() {
         return Ok(ResolvedModelQuant::unchanged(model));
     }
@@ -670,7 +673,7 @@ async fn resolve_explicit(
         );
     }
 
-    if Path::new(model_id).exists() {
+    if local_model_paths(model_id)?.is_some() {
         info!("quant: {raw} -> ISQ {raw} (local model)");
         return Ok(fallback_isq(raw));
     }
@@ -753,9 +756,8 @@ fn sibling_uqff_repo(model_id: &str) -> String {
 }
 
 fn selected_repo_files(model_id: &str, token_source: &TokenSource) -> Result<Option<Vec<String>>> {
-    let path = Path::new(model_id);
-    if path.exists() {
-        return Ok(Some(local_model_files(path)?));
+    if local_model_paths(model_id)?.is_some() {
+        return Ok(Some(local_model_files(Path::new(model_id))?));
     }
     Ok(probe_hf_repo_files(
         model_id,
@@ -868,8 +870,8 @@ pub fn selected_model_files(
     exact_file: Option<&str>,
     token_source: &TokenSource,
 ) -> Result<Option<Vec<String>>> {
-    let path = Path::new(model_id);
-    if path.exists() {
+    if local_model_paths(model_id)?.is_some() {
+        let path = Path::new(model_id);
         if let Some(exact_file) = exact_file {
             return list_local_gguf_companions(path, exact_file).map(Some);
         }

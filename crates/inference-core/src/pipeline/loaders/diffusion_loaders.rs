@@ -56,6 +56,8 @@ fn hub_file_fetcher() -> Result<RepoFileFetcher> {
     let api = hf_hub::api::sync::ApiBuilder::from_env().build()?;
     Ok(Box::new(move |repo_id, revision, file| {
         let model_id = Path::new(repo_id);
+        crate::model_source::ensure_hub_request(model_id, Some(file))
+            .map_err(inference_tensor::Error::msg)?;
         if hf::is_hf_hub_offline() {
             return hf::offline_cache_repo(model_id, revision)
                 .get(file)

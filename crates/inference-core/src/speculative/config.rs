@@ -22,9 +22,11 @@ pub fn resolve_mtp_path(config: &MtpConfig) -> inference_tensor::Result<PathBuf>
     let Some(model) = &config.model else {
         return config.resolve_path();
     };
-    let path = PathBuf::from(model);
-    if path.exists() || model.starts_with('.') || model.starts_with('/') {
-        Ok(path)
+    if crate::local_model_paths(model)
+        .map_err(inference_tensor::Error::msg)?
+        .is_some()
+    {
+        Ok(PathBuf::from(model))
     } else {
         resolve_hf_mtp_path(model)
     }
