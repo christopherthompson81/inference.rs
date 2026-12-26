@@ -119,12 +119,12 @@ pub enum Source {
         channels: usize,
         max_timescale: f64,
     },
-    /// Elementwise `softplus(x) = ln(1 + exp(x))` in f32 (Gemma 4 audio `per_dim_scale`).
     /// MoonViT3d's fused qkv, its queries and keys regrouped for llama.cpp's 2D RoPE.
     MoonVitQkv {
         input: Box<Source>,
         heads: usize,
     },
+    /// Elementwise `softplus(x) = ln(1 + exp(x))` in f32 (Gemma 4 audio `per_dim_scale`).
     Softplus(Box<Source>),
     /// Converts a 0D scalar tensor into a 1D `[1]` tensor, leaving higher-rank tensors unchanged.
     UnsqueezeScalar(Box<Source>),
