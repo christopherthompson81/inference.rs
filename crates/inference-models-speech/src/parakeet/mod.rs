@@ -32,6 +32,7 @@ pub use config::{
 };
 pub use decoder::Emission;
 use decoder::Head;
+pub(crate) use encoder::{Depthwise, Subsampling};
 pub use encoder::{Encoder, relative_positions};
 
 // NeMo's bound for full attention on these models, which attend over the whole recording at once

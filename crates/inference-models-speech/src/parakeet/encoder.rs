@@ -1,4 +1,5 @@
 use inference_nn::attention::fast_exp;
+use inference_nn::layers::Activation;
 use inference_tensor::cpu::kernels::VecOps;
 use inference_tensor::nn::{
     Conv2d, Conv2dConfig, LayerNorm, Linear, Module, VarBuilder, conv2d, layer_norm, linear, ops,
@@ -36,10 +37,11 @@ fn linear_maybe_bias(i: usize, o: usize, bias: bool, vb: VarBuilder) -> Result<L
 }
 
 // NeMo's dw_striding, each stride-2 conv halving time and frequency; a streaming one pads (k - 1, s - 1), causal
-struct Subsampling {
+pub(crate) struct Subsampling {
     first: Conv2d,
     pairs: Vec<(Conv2d, Conv2d)>,
     linear: Linear,
+    act: Activation,
     causal_pad: Option<(usize, usize)>,
     kernel: usize,
     stride: usize,
@@ -47,6 +49,27 @@ struct Subsampling {
 
 impl Subsampling {
     fn new(cfg: &EncoderConfig, vb: VarBuilder) -> Result<Self> {
+        let (layers, linear) = (vb.pp("layers"), vb.pp("linear"));
+        Self::build(cfg, Activation::Relu, vb, layers, linear)
+    }
+
+    /// An offline (symmetric) subsampling whose convs are `layers`' entries, by their index in NeMo's module list.
+    pub(crate) fn offline(
+        cfg: &EncoderConfig,
+        act: Activation,
+        layers: VarBuilder,
+        linear: VarBuilder,
+    ) -> Result<Self> {
+        Self::build(cfg, act, layers.clone(), layers, linear)
+    }
+
+    fn build(
+        cfg: &EncoderConfig,
+        act: Activation,
+        vb: VarBuilder,
+        layers: VarBuilder,
+        out: VarBuilder,
+    ) -> Result<Self> {
         let (k, s, ch) = (
             cfg.subsampling_conv_kernel_size,
             cfg.subsampling_conv_stride,
@@ -64,7 +87,6 @@ impl Subsampling {
         };
         let steps = cfg.subsampling_factor.ilog2() as usize;
         let (first, pairs) = if causal_pad.is_some() {
-            let layers = vb.pp("layers");
             let pairs = (0..steps - 1)
                 .map(|i| {
                     let layer = layers.pp(i);
@@ -76,8 +98,7 @@ impl Subsampling {
                 .collect::<Result<Vec<_>>>()?;
             (conv2d(1, ch, k, strided, vb.pp("conv_in"))?, pairs)
         } else {
-            let layers = vb.pp("layers");
-            // module indices: 0 conv, 1 relu, then (depthwise, pointwise, relu) per further step
+            // module indices: 0 conv, 1 activation, then (depthwise, pointwise, activation) per further step
             let pairs = (1..steps)
                 .map(|i| {
                     Ok((
@@ -94,11 +115,12 @@ impl Subsampling {
             }
             None => cfg.num_mel_bins / s.pow(steps as u32),
         };
-        let linear = linear(ch * freq, cfg.hidden_size, vb.pp("linear"))?;
+        let linear = linear(ch * freq, cfg.hidden_size, out)?;
         Ok(Self {
             first,
             pairs,
             linear,
+            act,
             causal_pad,
             kernel: k,
             stride: s,
@@ -133,7 +155,7 @@ impl Subsampling {
     }
 
     /// `(1, frames, mels)` to `(1, frames / factor, hidden)`.
-    fn forward(&self, features: &Tensor) -> Result<Tensor> {
+    pub(crate) fn forward(&self, features: &Tensor) -> Result<Tensor> {
         if self.causal_pad.is_some() || features.dim(1)? <= SUBSAMPLING_CHUNK {
             return self.forward_whole(features);
         }
@@ -169,13 +191,11 @@ impl Subsampling {
     // the convs, to `(1, frames / factor, channels x frequency)` ahead of the projection
     fn convs(&self, features: &Tensor) -> Result<Tensor> {
         let mut xs = self
-            .first
-            .forward(&self.pad(features.unsqueeze(1)?)?)?
-            .relu()?;
+            .act
+            .forward(&self.first.forward(&self.pad(features.unsqueeze(1)?)?)?)?;
         for (depthwise, pointwise) in &self.pairs {
-            xs = pointwise
-                .forward(&depthwise.forward(&self.pad(xs)?)?)?
-                .relu()?;
+            xs = pointwise.forward(&depthwise.forward(&self.pad(xs)?)?)?;
+            xs = self.act.forward(&xs)?;
         }
         let (b, c, t, f) = xs.dims4()?;
         xs.transpose(1, 2)?.reshape((b, t, c * f))
@@ -644,10 +664,75 @@ fn rel_shift(scores: &Tensor, t: usize) -> Result<Tensor> {
 }
 
 // pointwise, GLU, depthwise, norm, SiLU, pointwise: centred with batch norm folded in, or causal with a layer norm
+/// A depthwise conv over `(B, T, C)`, any batch norm after it folded into its weights.
+pub(crate) struct Depthwise {
+    // (C, kernel)
+    weight: Tensor,
+    bias: Tensor,
+}
+
+impl Depthwise {
+    pub(crate) fn new(weight: Tensor, bias: Tensor) -> Self {
+        Self { weight, bias }
+    }
+
+    pub(crate) fn fold_batch_norm(self, norm: &VarBuilder) -> Result<Self> {
+        let h = self.weight.dim(0)?;
+        let gamma = norm.get(h, "weight")?;
+        let beta = norm.get(h, "bias")?;
+        // llama.cpp's converter folds the running statistics into the scale and shift
+        let (gain, shift) = match norm.contains_tensor("running_mean") {
+            true => {
+                let mean = norm.get(h, "running_mean")?;
+                let var = norm.get(h, "running_var")?;
+                let gain = (gamma * (var + BATCH_NORM_EPS)?.sqrt()?.recip()?)?;
+                (gain.clone(), (beta - (mean * gain)?)?)
+            }
+            false => (gamma, beta),
+        };
+        Ok(Self {
+            weight: self.weight.broadcast_mul(&gain.unsqueeze(1)?)?,
+            bias: ((self.bias * gain)? + shift)?,
+        })
+    }
+
+    pub(crate) fn to_dtype(&self, dtype: DType) -> Result<Self> {
+        Ok(Self {
+            weight: self.weight.to_dtype(dtype)?,
+            bias: self.bias.to_dtype(dtype)?,
+        })
+    }
+
+    pub(crate) fn kernel(&self) -> usize {
+        self.weight.dims()[1]
+    }
+
+    /// `(B, T, C)` in and out, each frame reading `kernel / 2` either side of it, zeros past the ends.
+    pub(crate) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let half = (self.kernel() - 1) / 2;
+        self.valid(&xs.pad_with_zeros(1, half, half)?, xs.dim(1)?)
+    }
+
+    // `t` frames out of `padded`'s `t + kernel - 1`
+    fn valid(&self, padded: &Tensor, t: usize) -> Result<Tensor> {
+        let c = padded.dim(D::Minus1)?;
+        // kernel-many shifted products, reading (B, T, C) as it lies rather than channel-major
+        let mut acc = self
+            .bias
+            .reshape((1, 1, c))?
+            .broadcast_as((padded.dim(0)?, t, c))?
+            .contiguous()?;
+        for k in 0..self.kernel() {
+            let tap = self.weight.narrow(1, k, 1)?.reshape((1, 1, c))?;
+            acc = (acc + padded.narrow(1, k, t)?.broadcast_mul(&tap)?)?;
+        }
+        Ok(acc)
+    }
+}
+
 struct ConvModule {
     pointwise1: Linear,
-    depthwise: Tensor,
-    depthwise_bias: Tensor,
+    depthwise: Depthwise,
     norm: Option<LayerNorm>,
     pointwise2: Linear,
     kernel: usize,
@@ -673,36 +758,20 @@ impl ConvModule {
         } else {
             Tensor::zeros(h, dw.dtype(), dw.device())?
         };
+        let depthwise = Depthwise::new(dw, dw_bias);
         if cfg.is_streaming() {
             return Ok(Self {
                 pointwise1,
-                depthwise: dw,
-                depthwise_bias: dw_bias,
+                depthwise,
                 norm: Some(layer_norm(h, LAYER_NORM_EPS, vb.pp("norm"))?),
                 pointwise2,
                 kernel: k,
                 causal: true,
             });
         }
-        let norm = vb.pp("norm");
-        let gamma = norm.get(h, "weight")?;
-        let beta = norm.get(h, "bias")?;
-        // llama.cpp's converter folds the running statistics into the scale and shift
-        let (gain, shift) = match norm.contains_tensor("running_mean") {
-            true => {
-                let mean = norm.get(h, "running_mean")?;
-                let var = norm.get(h, "running_var")?;
-                let gain = (gamma * (var + BATCH_NORM_EPS)?.sqrt()?.recip()?)?;
-                (gain.clone(), (beta - (mean * gain)?)?)
-            }
-            false => (gamma, beta),
-        };
-        let depthwise = dw.broadcast_mul(&gain.unsqueeze(1)?)?;
-        let depthwise_bias = ((dw_bias * gain)? + shift)?;
         Ok(Self {
             pointwise1,
-            depthwise,
-            depthwise_bias,
+            depthwise: depthwise.fold_batch_norm(&vb.pp("norm"))?,
             norm: None,
             pointwise2,
             kernel: k,
@@ -753,18 +822,7 @@ impl ConvModule {
 
     // the depthwise conv over `padded` (`t + kernel - 1` frames), then norm, SiLU and the last pointwise
     fn depthwise_tail(&self, padded: &Tensor, t: usize) -> Result<Tensor> {
-        let c = padded.dim(D::Minus1)?;
-        let xs_shape = (padded.dim(0)?, t, c);
-        // a depthwise conv as kernel-many shifted products, reading (B, T, C) as it lies rather than channel-major
-        let mut acc = self
-            .depthwise_bias
-            .reshape((1, 1, c))?
-            .broadcast_as(xs_shape)?
-            .contiguous()?;
-        for k in 0..self.kernel {
-            let tap = self.depthwise.narrow(1, k, 1)?.reshape((1, 1, c))?;
-            acc = (acc + padded.narrow(1, k, t)?.broadcast_mul(&tap)?)?;
-        }
+        let mut acc = self.depthwise.valid(padded, t)?;
         if let Some(norm) = &self.norm {
             acc = norm.forward(&acc)?;
         }
