@@ -124,15 +124,15 @@ impl ParamsConvTranspose2D {
 
 impl Tensor {
     // CUDA runs many small groups in one direct kernel (few wide groups are faster as per-group GEMMs, 3090: 2x256 ch
-    // 10x slower direct, 32x16 7x faster); CPU only depthwise (256 ch 36x faster, 8x8 ch 3x slower); Vulkan's direct
-    // conv2d any (a group a call had read the whole input back each); the conv backprop ops carry no group count, so
-    // tracked graphs split
+    // 10x slower direct, 32x16 7x faster), and Metal conv1d's alike (M5: 2x256 ch 1.6x slower, 32x16 7x faster, 1024x1
+    // 300x); CPU only depthwise (256 ch 36x faster, 8x8 ch 3x slower); Vulkan's direct conv2d any (a group a call had
+    // read the whole input back each); the conv backprop ops carry no group count, so tracked graphs split
     fn native_grouped_conv(&self, kernel: &Self, groups: usize, c_in_per_group: usize) -> bool {
         let native = match self.device() {
             Device::Cuda(_) => groups >= c_in_per_group,
             Device::Cpu => c_in_per_group == 1,
             Device::Vulkan(_) => true,
-            _ => false,
+            Device::Metal(_) => kernel.rank() == 3 && groups >= c_in_per_group,
         };
         native && !self.track_op() && !kernel.track_op()
     }
@@ -451,6 +451,10 @@ mod tests {
         let Ok(cuda) = Device::new_cuda(0) else {
             return Ok(());
         };
+        grouped_conv1d_matches_the_cpu(&cuda)
+    }
+
+    fn grouped_conv1d_matches_the_cpu(device: &Device) -> Result<()> {
         // (channels, groups, out per group, kernel, padding, stride, dilation)
         let cases = [
             (64, 64, 1, 15, 7, 1, 1),
@@ -464,8 +468,8 @@ mod tests {
             let expected = x.conv1d(&w, padding, stride, dilation, groups)?;
             for (dtype, tolerance) in DTYPES {
                 let (xc, wc) = (
-                    x.to_dtype(dtype)?.to_device(&cuda)?,
-                    w.to_dtype(dtype)?.to_device(&cuda)?,
+                    x.to_dtype(dtype)?.to_device(device)?,
+                    w.to_dtype(dtype)?.to_device(device)?,
                 );
                 let got = xc.conv1d(&wc, padding, stride, dilation, groups)?;
                 assert_eq!(got.dims(), expected.dims());
@@ -475,6 +479,48 @@ mod tests {
                     diff <= tolerance * peak,
                     "{dtype:?} c={c} groups={groups}: {diff} (peak {peak})"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn grouped_conv1d_on_metal_matches_the_cpu() -> Result<()> {
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        grouped_conv1d_matches_the_cpu(&metal)?;
+        // (padding, stride, dilation, length): windows wholly in the padding, dilated taps past both ends
+        let cases = [(6, 1, 1, 4), (9, 2, 3, 7), (0, 3, 2, 31), (4, 1, 1, 200)];
+        for (padding, stride, dilation, l) in cases {
+            // (groups, in per group, out per group)
+            for (groups, c_in, c_out) in [(12, 1, 1), (4, 3, 2)] {
+                // the input starts at an offset, and neither tensor is contiguous
+                let x = Tensor::randn(0f32, 1., (3, l, groups * c_in), &Device::Cpu)?;
+                let w = Tensor::randn(0f32, 1., (5, c_in, groups * c_out), &Device::Cpu)?;
+                let place = |t: &Tensor, dtype| t.to_dtype(dtype)?.to_device(&metal);
+                let input = |x: Tensor| x.transpose(1, 2)?.narrow(0, 1, 2);
+                let expected = input(x.clone())?.conv1d(
+                    &w.transpose(0, 2)?.contiguous()?,
+                    padding,
+                    stride,
+                    dilation,
+                    groups,
+                )?;
+                let peak = expected.abs()?.max_all()?.to_scalar::<f32>()?;
+                for (dtype, tolerance) in DTYPES {
+                    let xs = input(place(&x, dtype)?)?;
+                    let ws = place(&w, dtype)?.transpose(0, 2)?;
+                    assert!(xs.native_grouped_conv(&ws, groups, c_in));
+                    let got = xs.conv1d(&ws, padding, stride, dilation, groups)?;
+                    assert_eq!((got.dims(), got.dtype()), (expected.dims(), dtype));
+                    let diff = max_abs_diff(&got, &expected)?;
+                    assert!(
+                        diff <= tolerance * peak,
+                        "{dtype:?} {groups}x{c_in} p{padding} s{stride} d{dilation} l{l}: {diff} (peak {peak})"
+                    );
+                }
             }
         }
         Ok(())

@@ -8,6 +8,8 @@ on:
     paths:
       - '**/*.metal'
       - 'crates/inference-metal-compile/**'
+      - 'crates/inference-tensor/build.rs'
+      - 'crates/inference-tensor/src/metal_backend/source_set.rs'
       - 'crates/inference-quant/build.rs'
       - 'crates/inference-quant/src/metal_kernels/source_set.rs'
       - 'crates/inference-paged-attn/build.rs'
@@ -21,6 +23,8 @@ on:
     paths:
       - '**/*.metal'
       - 'crates/inference-metal-compile/**'
+      - 'crates/inference-tensor/build.rs'
+      - 'crates/inference-tensor/src/metal_backend/source_set.rs'
       - 'crates/inference-quant/build.rs'
       - 'crates/inference-quant/src/metal_kernels/source_set.rs'
       - 'crates/inference-paged-attn/build.rs'
@@ -45,8 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      # build.rs precompiles the quant and paged-attn metallibs for macOS, iOS and tvOS, as release builds do
-      - run: cargo check -p inference-quant -p inference-paged-attn --features metal
+      # build.rs precompiles the tensor, quant and paged-attn metallibs for macOS, iOS and tvOS, as release builds do
+      - run: cargo check -p inference-tensor -p inference-quant -p inference-paged-attn --features metal
       # inference-nn compiles these from source at runtime; match its MTLCompileOptions (gdn: Metal 3.1, both: fast math)
       - run: |
           xcrun -sdk macosx metal -std=metal3.1 -ffast-math -c crates/inference-nn/kernels/metal/gdn.metal -o "$RUNNER_TEMP/gdn.air"

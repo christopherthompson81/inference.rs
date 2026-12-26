@@ -36,6 +36,9 @@ Derived from [candle](https://github.com/huggingface/candle) 0.11.0 at rev `e65e
 - `src/sort.rs`: the CUDA arm of `arg_sort_last_dim`/`sort_last_dim` launches inference-tensor-kernels' `asort_*`
   (one block a row from shared memory up to 8192 padded columns; past that a global bitonic sort over every row, a
   launch a step) in place of candle's per-row kernel.
+- `src/conv.rs`, `src/metal_backend/`, `build.rs`: a Metal `conv1d` of many small groups runs one kernel of ours
+  (`kernels/metal/grouped_conv1d.metal`) in place of one convolution a group. The other Metal kernels are
+  candle-metal-kernels'.
 
 ## Changes from candle-nn
 
