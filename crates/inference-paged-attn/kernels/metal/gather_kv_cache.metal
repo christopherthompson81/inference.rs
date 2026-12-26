@@ -1,3 +1,4 @@
+#include "function_constants.metal"
 #include "utils.metal"
 #include <metal_stdlib>
 
@@ -24,8 +25,6 @@ template <> inline half from_cache<uchar, half>(uchar v) {
 template <> inline bfloat16_t from_cache<uchar, bfloat16_t>(uchar v) {
   return (bfloat16_t)fp8_e4m3_to_float(v);
 }
-
-constant bool use_fp8_scales [[function_constant(10)]];
 
 /// Gather K and V from paged KV cache into contiguous output tensors.
 ///

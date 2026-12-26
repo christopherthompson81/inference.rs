@@ -10,5 +10,5 @@ inference_metal_compile::metal_source_set! {
         "gather_kv_cache",
     ],
     header_sources: ["utils", "float8"],
-    include_only_sources: [],
+    include_only_sources: ["function_constants"],
 }

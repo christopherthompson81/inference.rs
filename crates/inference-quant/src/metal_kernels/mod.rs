@@ -203,3 +203,19 @@ mod logits;
 pub use logits::*;
 mod gguf_raw;
 pub use gguf_raw::*;
+
+#[cfg(test)]
+mod tests {
+    use super::Kernels;
+    use inference_tensor::{Device, Result};
+
+    // Precompiled builds compile each file alone, so only this sees one file's names or constants clash with another's
+    #[test]
+    fn metal_runtime_source_compiles() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        Kernels::new()
+            .compile_kernels_at_runtime(device.as_metal_device()?.device())
+            .map_err(inference_tensor::Error::wrap)?;
+        Ok(())
+    }
+}
