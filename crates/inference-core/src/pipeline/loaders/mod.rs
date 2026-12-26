@@ -83,6 +83,24 @@ pub const MTP_CONFIG_KEY: &str = "_inference_mtp";
 /// Set beside [`MTP_CONFIG_KEY`] to a checkpoint directory the built-in head's weights load from.
 pub const MTP_CHECKPOINT_CONFIG_KEY: &str = "_inference_mtp_checkpoint";
 
+/// Set where a model reads files beside its weights: the directory its config came from.
+const CHECKPOINT_DIR_CONFIG_KEY: &str = "_inference_checkpoint_dir";
+
+/// The config of a model with n-gram tables (DeepSeek V4.1) told where it was read from: which rows they are read at
+/// comes from the tokenizer, and the tables are read from their files.
+pub(crate) fn with_checkpoint_dir(config: String, config_path: &std::path::Path) -> Result<String> {
+    let mut value: serde_json::Value = serde_json::from_str(&config)?;
+    let layers = value["text_config"]["engram_layer_ids"].as_array();
+    let Some(dir) = config_path
+        .parent()
+        .filter(|_| layers.is_some_and(|layers| !layers.is_empty()))
+    else {
+        return Ok(config);
+    };
+    value[CHECKPOINT_DIR_CONFIG_KEY] = dir.display().to_string().into();
+    Ok(value.to_string())
+}
+
 pub(crate) fn load_model_config(
     config_path: &std::path::Path,
     use_checkpoint_quantization: bool,

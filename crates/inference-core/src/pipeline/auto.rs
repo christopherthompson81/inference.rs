@@ -836,8 +836,10 @@ fn internvl_text_model(config: &str) -> Option<String> {
 
 fn has_deepseek_v4_vision(config: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(config).is_ok_and(|config| {
+        // V4.1 nests what V4 has beside its text settings
         config
             .get("vision_n_layers")
+            .or(config["vision_config"].get("num_hidden_layers"))
             .and_then(serde_json::Value::as_u64)
             .is_some_and(|n| n > 0)
     })
@@ -1326,6 +1328,16 @@ mod tests {
         assert!(matches!(
             detect_config(r#"{"architectures":["DeepseekV4ForCausalLM"],"vision_n_layers":32}"#),
             Detected::Multimodal(MultimodalLoaderType::DeepSeekV4Vl)
+        ));
+        assert!(matches!(
+            detect_config(
+                r#"{"architectures":["DeepseekV41ForCausalLM"],"vision_config":{"num_hidden_layers":32}}"#
+            ),
+            Detected::Multimodal(MultimodalLoaderType::DeepSeekV4Vl)
+        ));
+        assert!(matches!(
+            detect_config(r#"{"architectures":["DeepseekV41ForCausalLM"],"text_config":{}}"#),
+            Detected::Normal(NormalLoaderType::DeepSeekV4)
         ));
         assert!(matches!(
             detect_config(

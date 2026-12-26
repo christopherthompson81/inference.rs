@@ -15,6 +15,8 @@ pub mod deepseek_family;
 mod deepseek_family_tests;
 pub mod deepseek_ocr;
 pub mod deepseek_v4;
+pub mod deepseek_v41;
+pub mod deepseek_v41_engram;
 pub mod deepseek_v4_dspark;
 mod deepseek_v4_dspark_gguf;
 pub mod deepseek_v4_mtp;
@@ -55,7 +57,6 @@ inference_nn::json_config!(
     bailing_moe_v3_vl::BailingMoeV3VlConfig,
     deepseek::DeepSeekConfig,
     deepseek_ocr::config::Config,
-    deepseek_v4::DeepseekV4Config,
     dots3_note::Dots3NoteConfig,
     dots3_note::multimodal::Dots3NoteMediaConfig,
     glm4::Config,

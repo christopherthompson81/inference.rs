@@ -89,7 +89,8 @@ pub(crate) fn load_drafter(
         return Drafter::load(vb, cfg, site, loading_isq);
     };
     if dir.extension().is_some_and(|ext| ext == "gguf") {
-        let (config, vb) = crate::deepseek_v4_dspark_gguf::open(dir, dtype, site.device)?;
+        let carried = cfg.v41.is_some();
+        let (config, vb) = crate::deepseek_v4_dspark_gguf::open(dir, carried, dtype, site.device)?;
         // the target's own quantization, which the GGUF's tensors don't share
         let cfg = DeepseekV4Config {
             quantization_config: None,
@@ -360,7 +361,7 @@ impl DeepseekV4MtpHead {
         seqlen_offsets: &[usize],
         paged_kv: Option<&(Tensor, Tensor)>,
         paged_meta: Option<&PagedAttentionInputMetadata>,
-        target_hc_head: &HyperHead,
+        target_hc_head: Option<&HyperHead>,
         target_norm: &RmsNorm,
     ) -> Result<MtpDraft> {
         let (b, s, _) = embeds.dims3()?;
@@ -397,6 +398,7 @@ impl DeepseekV4MtpHead {
             paged_meta,
             None,
             None,
+            &mut [],
         )?;
         hidden_streams = self
             .layer
@@ -415,7 +417,8 @@ impl DeepseekV4MtpHead {
         let head_collapsed = self
             .hc_head
             .as_ref()
-            .unwrap_or(target_hc_head)
+            .or(target_hc_head)
+            .ok_or_else(|| inference_tensor::Error::msg("the MTP layer has no head of its own"))?
             .forward(&chain_hidden)?;
         let logits_hidden = self
             .norm
@@ -473,7 +476,7 @@ impl DeepseekV4 {
             seqlen_offsets,
             None,
             None,
-            &self.hc_head,
+            self.hc_head.as_ref(),
             &self.norm,
         )?;
         let mtp_lm = head.lm_head.as_ref().unwrap_or(&self.lm_head);
@@ -513,7 +516,7 @@ impl DeepseekV4 {
             &offsets,
             Some(mtp_kv),
             Some(&metadata),
-            &self.hc_head,
+            self.hc_head.as_ref(),
             &self.norm,
         )?;
         Ok(MtpDraft {
@@ -562,7 +565,7 @@ impl DeepseekV4 {
             &offsets,
             Some(mtp_kv),
             Some(target.metadata),
-            &self.hc_head,
+            self.hc_head.as_ref(),
             &self.norm,
         )?;
         Ok(())
@@ -838,6 +841,9 @@ impl DeepseekV4 {
                 match (&self.layers[entry.layer_idx].self_attn.compressor, state) {
                     (LayerCompressor::Hca(hca), Dsv4LayerState::Hca(stream)) => {
                         hca.forward_seq(&x_keep, stream, rotary)?;
+                    }
+                    (LayerCompressor::Shared(shared), Dsv4LayerState::Csa { main, indexer }) => {
+                        shared.extend(&x_keep, main, indexer, rotary)?;
                     }
                     (LayerCompressor::Csa(csa), Dsv4LayerState::Csa { main, indexer }) => {
                         csa.main_stream.forward_seq(&x_keep, main, rotary)?;

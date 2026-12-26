@@ -6,7 +6,7 @@ use crate::prompts::{self, DeepSeekV4Efforts};
 use inference_nn::kv_cache::Dsv4LayerKind;
 
 // `wo_a` is applied a row group at a time, so it keeps its values
-const ISQ: [&str; 13] = [
+const ISQ: [&str; 14] = [
     LM_HEAD,
     r"^head\.weight$",
     r"layers\.(\d+)\.(self_attn|attn)\.(q_a_proj|q_b_proj|kv_proj|o_b_proj|wq_a|wq_b|wkv|wo_b)\.weight$",
@@ -16,6 +16,7 @@ const ISQ: [&str; 13] = [
     r"layers\.(\d+)\.(mlp|ffn)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$",
     r"layers\.(\d+)\.(mlp|ffn)\.experts\.(gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)\.weight$",
     r"layers\.(\d+)\.(mlp|ffn)\.shared_experts\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$",
+    r"layers\.(\d+)\.engram\.wkv\.weight$",
     r"^mtp\.(\d+)\.(eh_proj|e_proj|h_proj|main_proj)\.weight$",
     r"^mtp\.(\d+)\.(self_attn|attn)\.(q_a_proj|q_b_proj|kv_proj|o_b_proj|wq_a|wq_b|wkv|wo_b)\.weight$",
     r"^mtp\.(\d+)\.(mlp|ffn)\.experts\.(\d+\.)?(gate_proj|up_proj|down_proj|gate_up_proj|w1|w2|w3)\.weight$",
@@ -110,10 +111,12 @@ impl DeviceMappedModelLoader for DeepSeekV4Loader {
                 + cfg.o_groups * cfg.o_lora_rank * h)
                 / weight_pack_factor;
             let hc = 2 * ((2 + cfg.hc_mult) * cfg.hc_mult * cfg.hc_mult * h);
-            let moe = (3 * cfg.n_routed_experts * h * cfg.moe_intermediate_size
+            let own = cfg.v41.as_ref().and_then(|v41| v41.dspark_n_routed_experts);
+            let experts = own.unwrap_or(cfg.n_routed_experts);
+            let moe = (3 * experts * h * cfg.moe_intermediate_size
                 + 3 * cfg.n_shared_experts * h * cfg.moe_intermediate_size)
                 / weight_pack_factor
-                + h * cfg.n_routed_experts;
+                + h * experts;
             let fuse = 2 * h * h / weight_pack_factor + 2 * h;
             let elems = match cfg.dspark_block_size {
                 Some(_) => crate::deepseek_v4_dspark::elems(&cfg, 2 * h + attn + hc + moe),
@@ -158,6 +161,13 @@ impl DeviceMappedModelLoader for DeepSeekV4Loader {
                 let comp = match *kind {
                     Dsv4LayerKind::Sliding => 0,
                     Dsv4LayerKind::Hca { .. } => (2 * h * d) / weight_pack_factor,
+                    // V4.1's few sources, counted at every layer that reads them
+                    Dsv4LayerKind::Csa { .. } if cfg.v41.is_some() => {
+                        (2 * h * d
+                            + cfg.q_lora_rank * cfg.index_n_heads * cfg.index_head_dim
+                            + h * cfg.index_n_heads)
+                            / weight_pack_factor
+                    }
                     Dsv4LayerKind::Csa { .. } => {
                         (4 * h * d
                             + 4 * h * cfg.index_head_dim
@@ -171,7 +181,17 @@ impl DeviceMappedModelLoader for DeepSeekV4Loader {
                 } else {
                     0
                 };
-                (2 * h + base_attn + comp + hc_elems + moe_elems) * dtype.size_in_bytes() + hash_tbl
+                let engram = match &cfg.v41 {
+                    // the table itself stays in host memory
+                    Some(v41) if v41.engram.layer_ids.contains(&i) => {
+                        let e = &v41.engram;
+                        let width = (e.max_ngram_size - 1) * e.n_heads * e.head_dim;
+                        width * h * (cfg.hc_mult + 1) / weight_pack_factor
+                    }
+                    _ => 0,
+                };
+                (2 * h + base_attn + comp + engram + hc_elems + moe_elems) * dtype.size_in_bytes()
+                    + hash_tbl
             })
             .collect())
     }

@@ -15,18 +15,22 @@ const ARCHITECTURE: &str = "dflash";
 const MARKOV_EMBED: &str = "markov_w1.weight";
 // llama.cpp names the layer that reads a tapped state, the checkpoint the one that wrote it
 const TAP_OFFSET: usize = 1;
+const MARKOV_HEAD: &str = "markov_w2.weight";
 
 const FIRST_STAGE: [(&str, &str); 2] = [
     ("main_proj.weight", "fc.weight"),
     ("main_norm.weight", "enc.output_norm.weight"),
 ];
-const LAST_STAGE: [(&str, &str); 6] = [
+const LAST_STAGE: [(&str, &str); 8] = [
     ("norm.weight", "output_norm.weight"),
     ("hc_head_fn", "output_hc_fn.weight"),
     ("hc_head_base", "output_hc_base.weight"),
     ("hc_head_scale", "output_hc_scale.weight"),
     ("markov_head.markov_w1.weight", MARKOV_EMBED),
-    ("markov_head.markov_w2.weight", "markov_w2.weight"),
+    ("markov_head.markov_w2.weight", MARKOV_HEAD),
+    // V4.1's names for the same two
+    ("markov_head.embed.weight", MARKOV_EMBED),
+    ("markov_head.head.weight", MARKOV_HEAD),
 ];
 const EVERY_STAGE: [(&str, &str); 24] = [
     ("input_layernorm.weight", "attn_norm.weight"),
@@ -69,9 +73,11 @@ fn uint(value: &Value) -> Option<usize> {
     }
 }
 
-/// The drafter at `path`: its config, and its tensors under the names of a V4 checkpoint's `mtp.*`.
+/// The drafter at `path`: its config, and its tensors under the names of a V4 checkpoint's `mtp.*`. V4.1's has
+/// `carried` hyper-connection weights.
 pub(crate) fn open(
     path: &Path,
+    carried: bool,
     dtype: DType,
     device: &Device,
 ) -> Result<(DsparkConfig, ShardedVarBuilder)> {
@@ -85,17 +91,22 @@ pub(crate) fn open(
     if architecture != ARCHITECTURE
         || meta("hyper_connection.count").is_none()
         || !archive.contains_tensor(MARKOV_EMBED)
-        || single_pass == Some(true)
+        || single_pass.unwrap_or(false) != carried
     {
-        inference_tensor::bail!("{} holds no DeepSeek V4 DSpark drafter", path.display());
+        let version = if carried { "V4.1" } else { "V4" };
+        inference_tensor::bail!(
+            "{} holds no DeepSeek {version} DSpark drafter",
+            path.display()
+        );
     }
+    let tap_offset = if carried { 0 } else { TAP_OFFSET };
     let missing = |key: &str| Error::msg(format!("the DSpark GGUF has no usable `{key}`"));
     let required = |key: &str| meta(key).and_then(uint).ok_or_else(|| missing(key));
     let taps = meta("target_layers")
         .and_then(|taps| taps.to_vec().ok())
         .and_then(|taps| {
             taps.iter()
-                .map(|tap| uint(tap)?.checked_sub(TAP_OFFSET))
+                .map(|tap| uint(tap)?.checked_sub(tap_offset))
                 .collect::<Option<Vec<_>>>()
         })
         .ok_or_else(|| missing("target_layers"))?;
@@ -107,6 +118,8 @@ pub(crate) fn open(
             .and_then(|id| u32::try_from(id).ok()),
         dspark_target_layer_ids: Some(taps),
         dspark_markov_rank: archive.tensor_info(MARKOV_EMBED)?.shape().last().copied(),
+        dspark_n_routed_experts: meta("expert_count").and_then(uint),
+        dspark_num_experts_per_tok: meta("expert_used_count").and_then(uint),
     };
 
     let stages = required("block_count")?;

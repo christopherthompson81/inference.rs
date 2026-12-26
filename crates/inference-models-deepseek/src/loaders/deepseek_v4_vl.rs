@@ -1,28 +1,28 @@
 use super::*;
 
-use crate::deepseek_v4_vl::{
-    Config as DeepSeekV4VlConfig, DeepSeekV4VlModel, inputs_processor::IMAGE_PLACEHOLDER,
-};
+use crate::deepseek_v4_vl::{Config as DeepSeekV4VlConfig, DeepSeekV4VlModel};
 use crate::prompts::{self, DeepSeekV4Efforts};
 
 /// `MultimodalLoader` for DeepSeek-V4 with its vision tower (`vision_n_layers > 0`).
 pub struct DeepSeekV4VlLoader;
 
-pub struct DeepSeekV4VlPrefixer;
+pub struct DeepSeekV4VlPrefixer {
+    placeholder: &'static str,
+}
 
 impl MultimodalPromptPrefixer for DeepSeekV4VlPrefixer {
     // the model's encoder joins the blocks of a user message, images among them, with a blank line
     fn prefix_image(&self, image_indexes: Vec<usize>, prompt: &str) -> String {
-        if prompt.matches(IMAGE_PLACEHOLDER).count() == image_indexes.len() {
+        if prompt.matches(self.placeholder).count() == image_indexes.len() {
             return prompt.to_string();
         }
-        let mut blocks = vec![IMAGE_PLACEHOLDER; image_indexes.len()];
+        let mut blocks = vec![self.placeholder; image_indexes.len()];
         blocks.extend((!prompt.is_empty()).then_some(prompt));
         blocks.join("\n\n")
     }
 
     fn placed_image(&self) -> Option<&'static str> {
-        Some(IMAGE_PLACEHOLDER)
+        Some(self.placeholder)
     }
 }
 
@@ -69,8 +69,11 @@ impl MultimodalModelLoader for DeepSeekV4VlLoader {
         })
     }
 
-    fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
-        Arc::new(DeepSeekV4VlPrefixer)
+    fn prefixer(&self, config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
+        let config = parse(config).expect("the config of a model that is loaded");
+        Arc::new(DeepSeekV4VlPrefixer {
+            placeholder: config.image_placeholder(),
+        })
     }
 
     fn default_chat_template(&self, _config: &str) -> Option<String> {
@@ -166,7 +169,11 @@ mod tests {
 
     #[test]
     fn each_image_is_a_block_before_the_text() {
-        let prefix = |images, prompt| DeepSeekV4VlPrefixer.prefix_image(images, prompt);
+        const IMAGE_PLACEHOLDER: &str = "<image>";
+        let prefixer = DeepSeekV4VlPrefixer {
+            placeholder: IMAGE_PLACEHOLDER,
+        };
+        let prefix = |images, prompt| prefixer.prefix_image(images, prompt);
         assert_eq!(
             prefix(vec![0, 1], "Compare them."),
             format!("{IMAGE_PLACEHOLDER}\n\n{IMAGE_PLACEHOLDER}\n\nCompare them.")

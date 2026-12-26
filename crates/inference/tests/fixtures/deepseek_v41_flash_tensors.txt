@@ -1,0 +1,89 @@
+aligner.w1.bias [5120]  0
+aligner.w1.weight [5120, 9216]  0
+aligner.w2.bias [5120]  0
+aligner.w2.weight [5120, 5120]  0
+embed.weight [129280, 5120]  0
+head.weight [129280, 5120]  0
+image_end [5120]  0
+image_newline [5120]  0
+image_start [5120]  0
+layers.N.attn.attn_sink [64] 0..40 0
+layers.N.attn.compressor.norm.weight [512] 2..3,8..9,14..15,20..21 0
+layers.N.attn.compressor.wgate.weight [512, 5120] 2..3,8..9,14..15 0
+layers.N.attn.compressor.wkv.weight [512, 5120] 2..3,8..9,14..15,20..21 0
+layers.N.attn.indexer.k_norm.weight [128] 2..3,8..9,14..15,20..21 0
+layers.N.attn.indexer.weights_proj.weight [32, 5120] 2..3,8..9,14..15,20..21,24..25,28..29,32..33,36..37 0
+layers.N.attn.indexer.wk.weight [128, 512] 2..3,8..9,14..15,20..21 0
+layers.N.attn.indexer.wq_b.weight [4096, 1280] 2..3,8..9,14..15,20..21,24..25,28..29,32..33,36..37 0
+layers.N.attn.kv_norm.weight [512] 0..40 0
+layers.N.attn.q_norm.weight [1280] 0..40 0
+layers.N.attn.wkv.weight [512, 5120] 0..40 0
+layers.N.attn.wo_a.weight [8192, 4096] 0..40 0
+layers.N.attn.wo_b.weight [5120, 8192] 0..40 0
+layers.N.attn.wq_a.weight [1280, 5120] 0..40 0
+layers.N.attn.wq_b.weight [32768, 1280] 0..40 0
+layers.N.attn_norm.weight [5120] 0..40 0
+layers.N.engram.embed.weight [384006168, 256] 1..2 0
+layers.N.engram.embed.weight [384016682, 256] 14..15 0
+layers.N.engram.k_weight [4, 5120] 1..2,14..15 0
+layers.N.engram.q_weight [4, 5120] 1..2,14..15 0
+layers.N.engram.wkv.weight [25600, 6144] 1..2,14..15 0
+layers.N.ffn.experts.E.w1.weight [2304, 5120] 0..40 384
+layers.N.ffn.experts.E.w2.weight [5120, 2304] 0..40 384
+layers.N.ffn.experts.E.w3.weight [2304, 5120] 0..40 384
+layers.N.ffn.gate.bias [384] 0..40 0
+layers.N.ffn.gate.bias_vl [384] 0..40 0
+layers.N.ffn.gate.weight [384, 5120] 0..40 0
+layers.N.ffn.shared_experts.w1.weight [2304, 5120] 0..40 0
+layers.N.ffn.shared_experts.w2.weight [5120, 2304] 0..40 0
+layers.N.ffn.shared_experts.w3.weight [2304, 5120] 0..40 0
+layers.N.ffn_norm.weight [5120] 0..40 0
+layers.N.hc_attn_base [24] 0..40 0
+layers.N.hc_attn_fn [24, 20480] 0..40 0
+layers.N.hc_attn_scale [3] 0..40 0
+layers.N.hc_ffn_base [24] 0..40 0
+layers.N.hc_ffn_fn [24, 20480] 0..40 0
+layers.N.hc_ffn_scale [3] 0..40 0
+mtp.N.attn.attn_sink [64] 0..3 0
+mtp.N.attn.kv_norm.weight [512] 0..3 0
+mtp.N.attn.q_norm.weight [1280] 0..3 0
+mtp.N.attn.wkv.weight [512, 5120] 0..3 0
+mtp.N.attn.wo_a.weight [8192, 4096] 0..3 0
+mtp.N.attn.wo_b.weight [5120, 8192] 0..3 0
+mtp.N.attn.wq_a.weight [1280, 5120] 0..3 0
+mtp.N.attn.wq_b.weight [32768, 1280] 0..3 0
+mtp.N.attn_norm.weight [5120] 0..3 0
+mtp.N.confidence_head.proj.weight [1, 5376] 2..3 0
+mtp.N.ffn.experts.E.w1.weight [2304, 5120] 0..3 128
+mtp.N.ffn.experts.E.w2.weight [5120, 2304] 0..3 128
+mtp.N.ffn.experts.E.w3.weight [2304, 5120] 0..3 128
+mtp.N.ffn.gate.bias [128] 0..3 0
+mtp.N.ffn.gate.bias_vl [128] 0..3 0
+mtp.N.ffn.gate.weight [128, 5120] 0..3 0
+mtp.N.ffn.shared_experts.w1.weight [2304, 5120] 0..3 0
+mtp.N.ffn.shared_experts.w2.weight [5120, 2304] 0..3 0
+mtp.N.ffn.shared_experts.w3.weight [2304, 5120] 0..3 0
+mtp.N.ffn_norm.weight [5120] 0..3 0
+mtp.N.hc_attn_base [24] 0..3 0
+mtp.N.hc_attn_fn [24, 20480] 0..3 0
+mtp.N.hc_attn_scale [3] 0..3 0
+mtp.N.hc_ffn_base [24] 0..3 0
+mtp.N.hc_ffn_fn [24, 20480] 0..3 0
+mtp.N.hc_ffn_scale [3] 0..3 0
+mtp.N.main_norm.weight [5120] 0..1 0
+mtp.N.main_proj.weight [5120, 15360] 0..1 0
+mtp.N.markov_head.embed.weight [129280, 256] 2..3 0
+mtp.N.markov_head.head.weight [129280, 256] 2..3 0
+mtp.N.norm.weight [5120] 2..3 0
+norm.weight [5120]  0
+vision.blocks.N.attn.wo.bias [1024] 0..32 0
+vision.blocks.N.attn.wo.weight [1024, 1024] 0..32 0
+vision.blocks.N.attn.wqkv.bias [3072] 0..32 0
+vision.blocks.N.attn.wqkv.weight [3072, 1024] 0..32 0
+vision.blocks.N.mlp.w1.weight [5632, 1024] 0..32 0
+vision.blocks.N.mlp.w2.weight [1024, 2816] 0..32 0
+vision.blocks.N.norm1.weight [1024] 0..32 0
+vision.blocks.N.norm2.weight [1024] 0..32 0
+vision.norm.weight [1024]  0
+vision.patch_embed.proj.bias [1024]  0
+vision.patch_embed.proj.weight [1024, 588]  0

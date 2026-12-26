@@ -19,7 +19,7 @@ use inference_nn::{
         HybridCacheConfig, HybridLayerType, KvCache, RecurrentLayerConfig, RecurrentStateSpec,
     },
     layers::{Activation, RmsNorm, contains_tensor_or_uqff, embedding_with_legacy_tied_uqff},
-    mhc::{HyperConnection, HyperHead, unweighted_rms_norm},
+    mhc::{HyperConnection, HyperHead, collapse, unweighted_rms_norm},
     model::{
         BuildOn, IsqModel, LayerSite, ModelForwardContext, NormalLoadingMetadata, NormalModel,
         OuterWeights, RunLayer, StackStream, one_by_one, unchanged,
@@ -34,6 +34,9 @@ use inference_nn::{
 };
 use inference_quant::{Mxfp4TensorNames, QuantMethod, QuantizedConfig, Shard, ShardedVarBuilder};
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
+
+use crate::deepseek_v41::{Handed, Rows, SharedCompressor, V41Config};
+use crate::deepseek_v41_engram::{Engram, EngramHash};
 
 const DEFAULT_VOCAB_SIZE: usize = 129_280;
 const DEFAULT_HIDDEN_SIZE: usize = 4096;
@@ -191,6 +194,12 @@ pub struct DeepseekV4Config {
     pub mtp: bool,
     #[serde(default, rename = "_inference_mtp_checkpoint")]
     pub mtp_checkpoint: Option<String>,
+    /// Where the config was read from, for what a model reads beside its weights.
+    #[serde(default, rename = "_inference_checkpoint_dir")]
+    pub checkpoint_dir: Option<String>,
+    /// What only a V4.1 config has.
+    #[serde(rename = "_v41")]
+    pub v41: Option<V41Config>,
     /// The tokens a DSpark drafter in the checkpoint (`mtp.*`) drafts at once.
     pub dspark_block_size: Option<usize>,
     pub dspark_noise_token_id: Option<u32>,
@@ -278,6 +287,9 @@ impl DeepseekV4Config {
     }
 
     pub fn resolved_layer_kinds(&self) -> Result<Vec<Dsv4LayerKind>> {
+        if self.v41.is_some() {
+            return self.v41_layer_kinds();
+        }
         let n = self.num_hidden_layers;
         let csa_rate = self.csa_rate();
         let hca_rate = self.hca_rate();
@@ -545,7 +557,13 @@ impl Dsv4Rotary {
     }
 
     // Interleaved RoPE on trailing `rope_dim` channels of `[B, H, S, D]`.
-    fn apply_4d(&self, x: &Tensor, cos: &Tensor, sin: &Tensor, conjugate: bool) -> Result<Tensor> {
+    pub(crate) fn apply_4d(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        conjugate: bool,
+    ) -> Result<Tensor> {
         let (b, h, s, d) = x.dims4()?;
         let rd = self.rope_dim;
         let half = rd / 2;
@@ -577,7 +595,7 @@ impl Dsv4Rotary {
     }
 
     // Interleaved RoPE on trailing `rope_dim` channels of `[S, D]` with `positions` `[S]`.
-    fn apply_2d(&self, x: &Tensor, positions: &Tensor) -> Result<Tensor> {
+    pub(crate) fn apply_2d(&self, x: &Tensor, positions: &Tensor) -> Result<Tensor> {
         let (s, d) = x.dims2()?;
         let (cos, sin) = self.cos_sin(&positions.unsqueeze(0)?)?;
         self.apply_4d(&x.reshape((1, 1, s, d))?, &cos, &sin, false)?
@@ -1289,6 +1307,7 @@ pub(crate) enum LayerCompressor {
     Sliding,
     Hca(HcaCompressor),
     Csa(CsaCompressor),
+    Shared(SharedCompressor),
 }
 
 pub(crate) struct Dsv4LayerRollbackEntry {
@@ -1307,6 +1326,7 @@ pub(crate) struct DeepseekV4Attention {
     o_groups: usize,
     scaling: f64,
     use_compress_rope: bool,
+    unit_queries: bool,
     q_a_proj: Arc<dyn QuantMethod>,
     q_a_norm: RmsNorm,
     q_b_proj: Arc<dyn QuantMethod>,
@@ -1391,9 +1411,18 @@ impl DeepseekV4Attention {
                 vb_attn.pp("compressor"),
                 naming,
             )?),
-            Dsv4LayerKind::Csa { compress_rate } => {
-                LayerCompressor::Csa(CsaCompressor::load(cfg, compress_rate, &vb_attn, naming)?)
-            }
+            Dsv4LayerKind::Csa { compress_rate } => match &cfg.v41 {
+                Some(v41) => LayerCompressor::Shared(SharedCompressor::load(
+                    cfg,
+                    v41,
+                    layer_idx,
+                    compress_rate,
+                    &vb_attn,
+                )?),
+                None => {
+                    LayerCompressor::Csa(CsaCompressor::load(cfg, compress_rate, &vb_attn, naming)?)
+                }
+            },
         };
         #[allow(clippy::cast_precision_loss)]
         let scaling = (cfg.head_dim as f64).powf(-0.5);
@@ -1405,6 +1434,7 @@ impl DeepseekV4Attention {
             o_groups: cfg.o_groups,
             scaling,
             use_compress_rope: !matches!(kind, Dsv4LayerKind::Sliding),
+            unit_queries: cfg.v41.is_none(),
             q_a_proj,
             q_a_norm,
             q_b_proj,
@@ -1434,6 +1464,7 @@ impl DeepseekV4Attention {
                 hca.add_residual(&uvb.pp("compressor"), naming, with_projections)
             }
             LayerCompressor::Csa(csa) => csa.add_residual(uvb, naming, with_projections),
+            LayerCompressor::Shared(shared) => shared.add_residual(uvb, with_projections),
         }
         if with_projections {
             add_layer(&uvb.pp(names.q_a), &self.q_a_proj);
@@ -1457,6 +1488,7 @@ impl DeepseekV4Attention {
         paged_meta: Option<&PagedAttentionInputMetadata>,
         image_spans: Option<&[Vec<Dsv4ImageSpan>]>,
         mut rollback: Option<&mut Vec<Dsv4LayerRollbackEntry>>,
+        handed: &mut [Handed],
     ) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
         let device = x.device();
@@ -1644,6 +1676,34 @@ impl DeepseekV4Attention {
                         compress_rotary,
                     )?
                 }
+                LayerCompressor::Shared(shared) => {
+                    let pool = pool_holder.as_deref_mut().ok_or_else(|| {
+                        inference_tensor::Error::msg("a compressing layer has no compressor pool")
+                    })?;
+                    let slot = slots[bi];
+                    let state = pool.layer_state_mut(slot, self.layer_idx)?;
+                    if let Some(entries) = rollback.as_deref_mut().filter(|_| shared.is_source()) {
+                        entries.push(Dsv4LayerRollbackEntry {
+                            batch_idx: bi,
+                            layer_idx: self.layer_idx,
+                            slot,
+                            pre_state: state.clone(),
+                            x_seq: x_seq.clone(),
+                        });
+                    }
+                    let Dsv4LayerState::Csa { main, indexer } = state else {
+                        inference_tensor::bail!("expected CSA state at layer {}", self.layer_idx);
+                    };
+                    let rows = Rows {
+                        xs: &x_seq,
+                        low_rank: &q_res_seq,
+                        past,
+                        rotary: compress_rotary,
+                        cos: &cos_seq,
+                        sin: &sin_seq,
+                    };
+                    shared.attend(&rows, main, indexer, &mut handed[bi])?
+                }
             };
 
             let spans_for_bi = image_spans
@@ -1725,7 +1785,10 @@ impl DeepseekV4Attention {
             .forward(&q_residual)?
             .reshape((b, s, self.num_heads, self.head_dim))?
             .transpose(1, 2)?;
-        let q = unweighted_rms_norm(&q, self.rms_norm_eps)?;
+        let q = match self.unit_queries {
+            true => unweighted_rms_norm(&q, self.rms_norm_eps)?,
+            false => q,
+        };
         Ok((rotary.apply_4d(&q, cos, sin, false)?, q_residual))
     }
 
@@ -2021,7 +2084,7 @@ fn load_ape(
     }
 }
 
-fn softmax_dim1_f32(x: &Tensor) -> Result<Tensor> {
+pub(crate) fn softmax_dim1_f32(x: &Tensor) -> Result<Tensor> {
     let x_f32 = if x.dtype() == DType::F32 {
         x.clone()
     } else {
@@ -2030,7 +2093,7 @@ fn softmax_dim1_f32(x: &Tensor) -> Result<Tensor> {
     inference_tensor::nn::ops::softmax(&x_f32, 1)
 }
 
-fn positions_tensor(
+pub(crate) fn positions_tensor(
     first_pos: usize,
     stride: usize,
     count: usize,
@@ -2397,6 +2460,16 @@ pub(crate) fn into_streams(embeds: &Tensor, streams: usize) -> Result<Tensor> {
         .contiguous()
 }
 
+/// F32 weights that take the first of a chunk's streams alone.
+pub(crate) fn first_stream(shape: (usize, usize, usize), device: &Device) -> Result<Tensor> {
+    let (batch, tokens, streams) = shape;
+    let mut weights = vec![0f32; streams];
+    weights[0] = 1.;
+    Tensor::from_vec(weights, (1, 1, streams), device)?
+        .broadcast_as((batch, tokens, streams))?
+        .contiguous()
+}
+
 pub(crate) struct DeepseekV4Layer {
     pub(crate) attn_hc: HyperConnection,
     pub(crate) ffn_hc: HyperConnection,
@@ -2404,6 +2477,7 @@ pub(crate) struct DeepseekV4Layer {
     pub(crate) post_attention_layernorm: RmsNorm,
     pub(crate) self_attn: DeepseekV4Attention,
     pub(crate) mlp: DeepseekV4SparseMoe,
+    engram: Option<Engram>,
 }
 
 // a layer's weights where they go, and what else it is built from
@@ -2560,6 +2634,13 @@ impl DeepseekV4Layer {
             naming,
             paged_attn,
         )?;
+        let engram_vb = vb_l_q.pp("engram");
+        let engram = Engram::load(
+            cfg,
+            layer_idx,
+            &engram_vb,
+            &vb_l_nm.pp("engram").set_device(Device::Cpu),
+        )?;
         let mlp = DeepseekV4SparseMoe::load(
             cfg,
             is_hash,
@@ -2577,21 +2658,30 @@ impl DeepseekV4Layer {
             post_attention_layernorm,
             self_attn,
             mlp,
+            engram,
         })
     }
 
-    // the residual streams `(batch, tokens, streams, hidden)`
+    /// The residual streams `(batch, tokens, streams, hidden)`. V4.1 collapses them for each block by the weights the
+    /// block before it made, `carried`, where V4 has each block use its own.
     pub(crate) fn forward(
         &self,
         streams: &Tensor,
+        mut carried: Option<&mut Tensor>,
         input_ids_flat: &Tensor,
         image_mask: Option<&Tensor>,
         attend: impl FnOnce(&DeepseekV4Attention, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
-        let (collapsed, attn_mix) = self.attn_hc.pre_collapse(streams)?;
+        let mut weights = |made: Tensor| match carried.as_deref_mut() {
+            Some(carried) => std::mem::replace(carried, made),
+            None => made,
+        };
+        let (made, attn_mix) = self.attn_hc.mixes(streams)?;
+        let collapsed = collapse(streams, &weights(made))?;
         let attn_out = attend(&self.self_attn, &self.input_layernorm.forward(&collapsed)?)?;
         let streams = self.attn_hc.post_merge(&attn_out, streams, &attn_mix)?;
-        let (collapsed, ffn_mix) = self.ffn_hc.pre_collapse(&streams)?;
+        let (made, ffn_mix) = self.ffn_hc.mixes(&streams)?;
+        let collapsed = collapse(&streams, &weights(made))?;
         let normed = self.post_attention_layernorm.forward(&collapsed)?;
         let mlp_out = self.mlp.forward(&normed, input_ids_flat, image_mask)?;
         self.ffn_hc.post_merge(&mlp_out, &streams, &ffn_mix)
@@ -2617,7 +2707,7 @@ impl DeepseekV4Layer {
             let mut pool =
                 inference_nn::kv_cache::Dsv4CompressorPool::new(kinds.clone(), run.batch);
             let (offsets, slots) = (vec![0; run.batch], (0..run.batch).collect::<Vec<_>>());
-            layer.forward(xs, &ids, None, |attn, xn| {
+            layer.forward(xs, None, &ids, None, |attn, xn| {
                 attn.forward(
                     xn,
                     &offsets,
@@ -2630,6 +2720,7 @@ impl DeepseekV4Layer {
                     None,
                     None,
                     None,
+                    &mut [],
                 )
             })
         }))
@@ -2651,6 +2742,9 @@ impl DeepseekV4Layer {
             .add_residual(&uvb.pp(naming.attn_name()), naming, with_projections);
         self.mlp
             .add_residual(&uvb.pp(naming.mlp_name()), naming, with_projections);
+        if let Some(engram) = &self.engram {
+            engram.add_residual(&uvb.pp("engram"), with_projections);
+        }
     }
 }
 
@@ -2678,8 +2772,10 @@ pub struct DeepseekV4 {
     naming: Naming,
     embed_tokens: Arc<dyn QuantMethod>,
     pub(crate) layers: Vec<DeepseekV4Layer>,
-    pub(crate) hc_head: HyperHead,
+    // none in V4.1, whose last layer makes the weights
+    pub(crate) hc_head: Option<HyperHead>,
     pub(crate) norm: RmsNorm,
+    engram_hash: Option<EngramHash>,
     pub(crate) lm_head: Arc<dyn QuantMethod>,
     main_rotaries: Vec<Dsv4Rotary>,
     pub(crate) compress_rotaries: Vec<Dsv4Rotary>,
@@ -2730,25 +2826,22 @@ impl DeepseekV4 {
             cfg.rms_norm_eps,
             mapper.set_nm_device(vb_root.pp("norm"), false),
         )?;
-        let hc_head = if naming.upstream {
-            HyperHead::load(
-                cfg.hidden_size,
-                cfg.hc_mult,
-                cfg.hc_eps,
-                cfg.rms_norm_eps,
-                &mapper.set_nm_device(vb_root.clone(), false),
-                Some("hc_head"),
-            )?
-        } else {
-            HyperHead::load(
-                cfg.hidden_size,
-                cfg.hc_mult,
-                cfg.hc_eps,
-                cfg.rms_norm_eps,
-                &mapper.set_nm_device(vb_root.pp("hc_head"), false),
-                None,
-            )?
+        let (vb_head, head_prefix) = match naming.upstream {
+            true => (vb_root.clone(), Some("hc_head")),
+            false => (vb_root.pp("hc_head"), None),
         };
+        let hc_head = match cfg.v41.is_some() {
+            true => None,
+            false => Some(HyperHead::load(
+                cfg.hidden_size,
+                cfg.hc_mult,
+                cfg.hc_eps,
+                cfg.rms_norm_eps,
+                &mapper.set_nm_device(vb_head, false),
+                head_prefix,
+            )?),
+        };
+        let engram_hash = cfg.has_engram().then(|| EngramHash::new(cfg)).transpose()?;
         let lm_head = if cfg.tie_word_embeddings {
             embed_tokens.clone()
         } else {
@@ -2763,6 +2856,11 @@ impl DeepseekV4 {
         let layer_kinds = cfg.resolved_layer_kinds()?;
         let vb_layers = vb_root.pp("layers");
         let streamed = crate::decoder::layers_streamed();
+        if streamed && hc_head.is_none() {
+            inference_tensor::bail!(
+                "DeepSeek V4.1's layers read one another's compressed keys, so they don't run one at a time"
+            );
+        }
         let loaded = if streamed { 0 } else { layer_kinds.len() };
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let mut main_rotaries = Vec::with_capacity(cfg.num_hidden_layers);
@@ -2850,8 +2948,7 @@ impl DeepseekV4 {
         .with_dsv4_compressor(layer_kinds);
 
         let (hc_mult, stream_head) = (cfg.hc_mult, hc_head.clone());
-        let stream = streamed.then(|| {
-            let hc_head = stream_head;
+        let stream = stream_head.filter(|_| streamed).map(|hc_head| {
             let (norm, build_spec) = (norm.clone(), cfg.clone());
             StackStream {
                 units: one_by_one(cfg.num_hidden_layers),
@@ -2894,6 +2991,7 @@ impl DeepseekV4 {
             layers,
             hc_head,
             norm,
+            engram_hash,
             lm_head,
             main_rotaries,
             compress_rotaries,
@@ -2975,6 +3073,20 @@ impl DeepseekV4 {
 
         let input_ids_flat = input_ids.reshape((b * s,))?;
         let mut hidden_streams = into_streams(&embeds, self.hc_mult)?;
+        let mut carried = match &self.hc_head {
+            Some(_) => None,
+            None => Some(first_stream((b, s, self.hc_mult), &self.device)?),
+        };
+        let mut handed = vec![Handed::default(); b];
+        // an image's tokens see one another both ways in V4 alone
+        let image_spans = image_spans.filter(|_| carried.is_none());
+        let window = match (&self.engram_hash, ctx.token_window()) {
+            (None, _) => None,
+            (Some(hash), Some(window)) => Some((hash, window)),
+            (Some(_), None) => {
+                inference_tensor::bail!("Engram reads the tokens before a chunk, and got none")
+            }
+        };
 
         let tapped = self
             .dspark
@@ -2986,6 +3098,17 @@ impl DeepseekV4 {
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             hidden_streams = self.mapper.map(hidden_streams, layer_idx)?;
+            if let Some(carried) = &mut carried {
+                *carried = carried.to_device(hidden_streams.device())?;
+            }
+            if let Some((engram, (hash, window))) = layer.engram.as_ref().zip(window) {
+                hidden_streams = engram.forward(&hidden_streams, hash, window)?;
+            }
+            // V4.1's drafter reads what goes into a layer
+            let taps_here = tapped.is_some_and(|dspark| dspark.taps(layer_idx));
+            if taps_here && carried.is_some() {
+                taps.push(hidden_streams.mean(2)?.to_device(&self.device)?);
+            }
             let (kv_cache, dsv4_pool) = cache.attention_and_dsv4_mut(layer_idx);
             let (layer_paged_kv, layer_paged_meta) = match &paged {
                 Some((caches, meta)) => (caches.get(layer_idx), Some(*meta)),
@@ -3004,10 +3127,17 @@ impl DeepseekV4 {
                     layer_paged_meta,
                     image_spans,
                     rollback_entries.as_mut(),
+                    &mut handed,
                 )
             };
-            hidden_streams = layer.forward(&hidden_streams, &input_ids_flat, image_mask, attend)?;
-            if tapped.is_some_and(|dspark| dspark.taps(layer_idx)) {
+            hidden_streams = layer.forward(
+                &hidden_streams,
+                carried.as_mut(),
+                &input_ids_flat,
+                image_mask,
+                attend,
+            )?;
+            if taps_here && carried.is_none() {
                 taps.push(hidden_streams.mean(2)?.to_device(&self.device)?);
             }
         }
@@ -3029,7 +3159,11 @@ impl DeepseekV4 {
                 seqlen_offsets,
             });
         }
-        let collapsed = self.hc_head.forward(&hidden_streams)?;
+        let collapsed = match (&self.hc_head, &carried) {
+            (Some(head), _) => head.forward(&hidden_streams)?,
+            (None, Some(weights)) => collapse(&hidden_streams, &weights.to_device(&self.device)?)?,
+            (None, None) => unreachable!("V4.1 carries its weights"),
+        };
         let x = self.norm.forward(&collapsed)?;
         let x = ctx.logits(&x)?;
         ctx.lm_head(&*self.lm_head, &x)
@@ -3044,7 +3178,9 @@ impl DeepseekV4 {
         let root = uvb.pp(if naming.upstream { "" } else { "model" });
         root.pp(naming.embed_name()).add(&self.embed_tokens);
         root.pp("norm").add(&self.norm);
-        add_hyper_head(&self.hc_head, &root, naming);
+        if let Some(head) = &self.hc_head {
+            add_hyper_head(head, &root, naming);
+        }
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             layer.add_residual(&root.pp("layers").pp(layer_idx), naming, with_projections);
         }
@@ -3079,6 +3215,10 @@ impl NormalModel for DeepseekV4 {
     fn forward(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
         let embeds = self.embed(input_ids)?;
         self.forward_embeds(embeds, input_ids, None, None, ctx)
+    }
+
+    fn token_window(&self) -> Option<usize> {
+        self.engram_hash.as_ref().map(EngramHash::preceding)
     }
 
     fn cache(&self) -> &EitherCache {

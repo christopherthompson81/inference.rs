@@ -4,6 +4,7 @@ use inference_json::FromJson;
 use inference_nn::serde_default_fn;
 
 use crate::deepseek_v4::DeepseekV4Config;
+use crate::deepseek_v41::in_v4_form;
 
 const DEFAULT_VISION_N_LAYERS: usize = 32;
 const DEFAULT_VISION_DIM: usize = 1024;
@@ -16,6 +17,8 @@ const DEFAULT_VISION_MAX_N_TOKEN: usize = 384;
 const DEFAULT_VISION_MIN_PIXELS: usize = 147_456;
 const DEFAULT_VISION_MAX_WH_RATIO: usize = 8;
 pub const VISION_RMS_NORM_EPS: f64 = 1e-6;
+const IMAGE_PLACEHOLDER: &str = "<image>";
+const RASTER_PLACEHOLDER: &str = "<\u{ff5c}deepseek_image\u{ff5c}>";
 
 serde_default_fn!(usize, default_vision_n_layers, DEFAULT_VISION_N_LAYERS);
 serde_default_fn!(usize, default_vision_dim, DEFAULT_VISION_DIM);
@@ -66,6 +69,9 @@ pub struct DeepseekV4VisionConfig {
     #[serde(default = "default_vision_rms_norm_eps")]
     pub vision_rms_norm_eps: f64,
     pub hidden_size: usize,
+    /// V4.1 has an image's rows one after another, with nothing before them; V4 has them in pairs, aligned and padded.
+    #[serde(default)]
+    pub raster: bool,
 }
 
 impl DeepseekV4VisionConfig {
@@ -91,11 +97,25 @@ pub struct Config {
 impl Config {
     pub fn parse(config: &str) -> anyhow::Result<Self> {
         let text = DeepseekV4Config::from_json(config)?;
-        let value: serde_json::Value = serde_json::from_str(config)?;
-        let vision = DeepseekV4VisionConfig::from_json(&value)?;
+        let mut vision = DeepseekV4VisionConfig::from_json(&in_v4_form(config)?)?;
+        vision.raster = text.v41.is_some();
         if text.vision_n_layers == 0 {
             anyhow::bail!("DeepSeek-V4 vision loader requires `vision_n_layers > 0`");
         }
         Ok(Self { text, vision })
+    }
+
+    /// What stands for an image in a prompt's text.
+    pub fn image_placeholder(&self) -> &'static str {
+        match self.vision.raster {
+            true => RASTER_PLACEHOLDER,
+            false => IMAGE_PLACEHOLDER,
+        }
+    }
+
+    /// The token at every position of an image.
+    pub fn image_token(&self) -> u32 {
+        let v41 = self.text.v41.as_ref();
+        v41.and_then(|v41| v41.engram.image_token_id).unwrap_or(0)
     }
 }

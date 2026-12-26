@@ -801,6 +801,32 @@ const DEEPSEEK4_BLOCK_ROLES: [(&str, &str); 36] = [
     ),
 ];
 
+// where V4.1's tensors differ from V4's
+const DEEPSEEK41_BLOCK_ROLES: [(&str, &str); 9] = [
+    (
+        "attn_compressor_kv.weight",
+        "self_attn.compressor.wkv.weight",
+    ),
+    (
+        "attn_compressor_gate.weight",
+        "self_attn.compressor.wgate.weight",
+    ),
+    (
+        "attn_compressor_norm.weight",
+        "self_attn.compressor.norm.weight",
+    ),
+    ("indexer.attn_k.weight", "self_attn.indexer.wk.weight"),
+    ("indexer.k_norm.weight", "self_attn.indexer.k_norm.weight"),
+    ("indexer.attn_q_b.weight", "self_attn.indexer.wq_b.weight"),
+    (
+        "indexer.proj.weight",
+        "self_attn.indexer.weights_proj.weight",
+    ),
+    ("engram_kv.weight", "engram.wkv.weight"),
+    ("engram_gate.weight", "engram.gate"),
+];
+const NGRAM_TABLES: &str = "per_layer_token_embd.weight";
+
 const DEEPSEEK4_NEXTN_ROLES: [(&str, &str); 9] = [
     ("nextn.eh_proj.weight", "eh_proj.weight"),
     ("nextn.enorm.weight", "enorm.weight"),
@@ -823,7 +849,21 @@ fn deepseek4_bindings(
         &format!("{}.nextn_predict_layers", architecture.as_str()),
     )?
     .unwrap_or(0);
+    let own_roles: &[(&str, &str)] = match architecture {
+        CanonicalGgufArchitecture::DeepSeek41 => &DEEPSEEK41_BLOCK_ROLES,
+        _ => &[],
+    };
     let mut bindings = GgufBindingMap::new();
+    // one tensor with every layer's rows, one layer after another
+    if archive.tensors().contains_key(NGRAM_TABLES) {
+        let layers = format!("{}.ple.layers", architecture.as_str());
+        for layer in super::qwen_multimodal_bindings::metadata_usize_values(archive, &layers)? {
+            bindings.insert(
+                format!("model.layers.{layer}.engram.embed.weight"),
+                GgufTensorBinding::tensor(NGRAM_TABLES),
+            );
+        }
+    }
     for (source, native) in DEEPSEEK4_ROOT {
         if archive.tensors().contains_key(source) {
             bindings.insert(native.to_string(), GgufTensorBinding::tensor(source));
@@ -840,8 +880,9 @@ fn deepseek4_bindings(
             continue;
         };
         if layer < block_count {
-            if let Some((_, target_suffix)) = DEEPSEEK4_BLOCK_ROLES
+            if let Some((_, target_suffix)) = own_roles
                 .iter()
+                .chain(&DEEPSEEK4_BLOCK_ROLES)
                 .find(|(gguf_suffix, _)| *gguf_suffix == suffix)
             {
                 bindings.insert(

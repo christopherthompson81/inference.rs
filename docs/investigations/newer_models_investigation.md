@@ -88,7 +88,7 @@ HunyuanOCR itself on an RTX 3090, a page of drawn text read with and without its
 Raw: the same 64 tokens both times, which are the text drawn. 39 of 175 drafts taken, 627 against 325 tokens/s, 4.6
 against 4.4 GB of VRAM.
 
-## Run 8 - 2026-12-26 01:40
+## Run 8 - 2026-12-26 01:41
 
 The DSpark drafter that knows the answer again, with the tokens printed and the statistics read twice, half a second
 apart.
@@ -98,3 +98,65 @@ Raw: 4 rounds and 15 drafts taken, then 5 rounds and 18. The last round's statis
 say as well.
 
 Implication: the test foresees the rounds from the second step on, without the last, and holds the drafter to that count.
+
+## Run 9 - 2026-12-26 02:10
+
+`cargo nextest run ... -E 'test(/^deepseek_v41_tiny::/)'` with the goldens written anew, after three runs from 01:50 on
+that ended in the reference script (its n-gram rows come out in bf16; its gate skips a norm when one expert is taken,
+which no released config asks for).
+
+Question: does DeepSeek V4.1 run as its published `inference/model.py`?
+
+Raw: the drafter drafts as published (8.1e-6), from its checkpoint and from llama.cpp's GGUF, and a UQFF reads back to
+the bit, once E8M0 scales could be saved at all: that panicked. The model itself is 1.2 off on the CPU, 7.1 on CUDA and
+4.4 with images. The GGUF does not load.
+
+## Run 10 - 2026-12-26 02:12
+
+The same prompt with the inputs, keys and scores of the three indexers written out on both sides, then those of the
+first Engram layer.
+
+Raw: layer 1's inputs differ by up to 7e-4 everywhere, and at one row the sixth and seventh best keys are 6e-5 apart, so
+that row picks another key and everything after goes its own way. The difference starts in the n-gram rows read, 1e-3
+off: the script had handed the published code the table's decoded values, which it rounded to bf16 once more.
+
+Implication: the script hands over the table as stored. The CPU is then within 5.8e-6, with sparse picks.
+
+## Run 11 - 2026-12-26 02:17
+
+CUDA with the same values unpacked: dense picks, then sparse ones, and the picks of both devices side by side.
+
+Raw: dense within 5.7e-6, sparse 1.2 off by the third token. The scores agree in the first indexer and nowhere after. A
+row that can reach fewer keys than it may pick is filled up by CUDA's top-k with key 0 and a score of 0, not minus
+infinity, so such rows saw a key that lies ahead of them.
+
+Implication: what a row reaches is read from the scores. The same kernel holds a row of scores in a block's shared
+memory, 5 bytes to a key, with nothing that stops a row too long for it.
+
+With the images it was the test: its chat template printed the message's parts as a list. The reference also rounds
+pixels to bf16, which is undone there, as it is 1.4e-2 of the answer.
+
+## Run 12 - 2026-12-26 02:25
+
+`cuda_topk_ranks_every_row` with rows of 20,000 scores.
+
+Raw: all values 0, no error: the kernel did not run. DeepSeek V4 picks its compressed keys with the same call, so beyond
+about 9,800 of them (39,000 tokens at 4 to a key) its picks on CUDA must be whatever the buffer held. Not run on V4.
+
+Implication: rows longer than 8,192 are sorted. The case passes.
+
+## Run 13 - 2026-12-26 02:26
+
+All of it again with the goldens as written, then without writing them.
+
+Raw: 5.8e-6 on the CPU, paged and not, and from the GGUF, with the published config beside it and without; 6.9e-6 on CUDA
+with the values unpacked, 1.6e-2 from the packed files, whose kernels round activations. Drafting changes no answer.
+
+## Run 14 - 2026-12-26 02:36
+
+The images from llama.cpp's pair of GGUF files as well.
+
+Raw: within 1.5e-6 of the published logits from either source, over 6 tokens and two images, one of them shrunk.
+
+Not measured: the released weights (510 GB). Their names and shapes are those of Run 4. Hy4-flash was not started: it is
+the port of its own that Run 1 describes.

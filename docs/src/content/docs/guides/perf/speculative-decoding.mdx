@@ -68,7 +68,7 @@ let model = inference::ModelBuilder::new("google/gemma-4-E4B-it")
 | MTP | Qwen3.5 (dense and MoE), Qwen3.8, Qwen3.8-Flash-Next | Built into the checkpoint (`--mtp`), or a GGUF head file | Supported with paged attention |
 | MTP | ERNIE 4.5 MoE | Built into the checkpoint (`--mtp`) | Supported with paged attention |
 | MTP | Ling 3.0, 3.1 and 3.2, text and VL | Built into the checkpoint (`--mtp`) | Supported with paged attention |
-| DSpark | DeepSeek V4 | Built into the checkpoint (`--mtp`), or beside it (`--mtp-checkpoint`) | Supported with paged attention |
+| DSpark | DeepSeek V4 and V4.1 | Built into the checkpoint (`--mtp`), or beside it (`--mtp-checkpoint`) | Supported with paged attention |
 | DFlash | HunyuanOCR | The checkpoint's `dflash/` directory (`--mtp-model`) | Supported with paged attention |
 | DFlash / DFlash 2 / DSpark / DSpine | Qwen3.5, Qwen3.8, Qwen3.8-Flash-Next, Inkling 2 (DFlash 2) | DFlash, DSpark and DSpine draft checkpoints (`--mtp-model`) | Supported with paged attention |
 | EAGLE-3 | Llama, Qwen3 (dense and MoE) and the other models on the shared decoder, Qwen3.5 / Qwen3.6, gpt-oss, Gemma 4 | EAGLE-3 draft checkpoints (`--mtp-model`) | Supported with paged attention on CUDA |
@@ -223,9 +223,9 @@ target's blocks, so a cache hit needs no replay. These drafters don't use CUDA g
 DSpark drafter accepts 2.9-3.0 tokens per step on coding and review prompts against DFlash 2's 3.5, at about the
 same step time, so DFlash 2 stays the better choice where one exists.
 
-## DSpark (DeepSeek V4)
+## DSpark (DeepSeek V4 and V4.1)
 
-`DeepSeek-V4-Flash-DSpark`, `DeepSeek-V4-Pro-DSpark` and later V4 releases hold a DSpark drafter under `mtp.*`, where
+`DeepSeek-V4-Flash-DSpark`, `DeepSeek-V4-Pro-DSpark` and later V4 and V4.1 releases hold a DSpark drafter under `mtp.*`, where
 earlier ones hold one MTP layer. `--mtp` loads whichever the checkpoint has:
 
 ```bash

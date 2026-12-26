@@ -20,13 +20,9 @@ use inference_tensor::{Device, Tensor};
 use tokenizers::Tokenizer;
 
 use super::{
-    DeepSeekV4VlArgs, ImageBlockInput, ImageBlockPlacement,
-    config::Config,
-    preprocess::{dsv4_block_layout, lead_pad_for_pos, preprocess_image},
+    DeepSeekV4VlArgs, ImageBlockInput, ImageBlockPlacement, config::Config,
+    preprocess::preprocess_image,
 };
-
-pub const IMAGE_PLACEHOLDER: &str = "<image>";
-const PLACEHOLDER_TOKEN_ID: u32 = 0;
 
 struct PreprocessedImage {
     patches: Tensor,
@@ -95,7 +91,7 @@ impl DeepSeekV4VlInputsProcessor {
         if seq.multimodal().has_changed_prompt {
             let mut placements = Vec::with_capacity(processed.images.len());
             for (feat, img) in seq.mm_features().iter().zip(&processed.images) {
-                let lead_pad = lead_pad_for_pos(feat.offset);
+                let lead_pad = self.config.vision.lead_pad(feat.offset);
                 placements.push(ImageBlockPlacement {
                     block_start: feat.offset,
                     block_len: feat.length,
@@ -111,10 +107,11 @@ impl DeepSeekV4VlInputsProcessor {
         }
 
         let prompt = seq.get_initial_prompt();
-        let placeholders = prompt.matches(IMAGE_PLACEHOLDER).count();
+        let placeholder = self.config.image_placeholder();
+        let placeholders = prompt.matches(placeholder).count();
         if placeholders != processed.images.len() {
             return Err(InputsProcessorValidationError(format!(
-                "The number of `{IMAGE_PLACEHOLDER}` placeholders ({placeholders}) must match the number of images ({})",
+                "The number of `{placeholder}` placeholders ({placeholders}) must match the number of images ({})",
                 processed.images.len()
             ))
             .into());
@@ -124,7 +121,7 @@ impl DeepSeekV4VlInputsProcessor {
         let mut ranges = Vec::with_capacity(processed.images.len());
         let mut hashes = Vec::with_capacity(processed.images.len());
         let mut placements = Vec::with_capacity(processed.images.len());
-        let mut parts = prompt.split(IMAGE_PLACEHOLDER);
+        let mut parts = prompt.split(placeholder);
         if let Some(first) = parts.next()
             && !first.is_empty()
         {
@@ -133,14 +130,15 @@ impl DeepSeekV4VlInputsProcessor {
         }
         for (img, seg) in processed.images.iter().zip(parts) {
             let block_start = ids.len();
-            let lead_pad = lead_pad_for_pos(block_start);
-            let layout = dsv4_block_layout(img.n_llm_w, img.n_llm_h, lead_pad);
-            ids.resize(ids.len() + layout.n_out, PLACEHOLDER_TOKEN_ID);
-            ranges.push((block_start, layout.n_out));
+            let lead_pad = self.config.vision.lead_pad(block_start);
+            let vision = &self.config.vision;
+            let block_len = vision.block_len(img.n_llm_w, img.n_llm_h, lead_pad);
+            ids.resize(ids.len() + block_len, self.config.image_token());
+            ranges.push((block_start, block_len));
             hashes.push(img.hash.unwrap_or(0));
             placements.push(ImageBlockPlacement {
                 block_start,
-                block_len: layout.n_out,
+                block_len,
                 lead_pad,
                 n_vit_h: img.n_vit_h,
                 n_vit_w: img.n_vit_w,

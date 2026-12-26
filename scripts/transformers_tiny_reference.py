@@ -686,7 +686,7 @@ MXFP4_GROUP = 32
 MXFP4_VALUES = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 
 
-def _dequantize_deepseek_v4(raw: dict) -> dict:
+def _dequantize_deepseek_v4(raw: dict, block: int = FP8_BLOCK) -> dict:
     """The FP8 and MXFP4 weights of DeepSeek's V4 files in F32, as llama.cpp's converter reads them."""
     values = torch.tensor(MXFP4_VALUES + [-v for v in MXFP4_VALUES])
     out = {}
@@ -706,7 +706,9 @@ def _dequantize_deepseek_v4(raw: dict) -> dict:
             scale = scale.repeat_interleave(MXFP4_GROUP, 1)
         else:
             value = value.float()
-            scale = scale.repeat_interleave(FP8_BLOCK, 0).repeat_interleave(FP8_BLOCK, 1)
+            # an n-gram table's rows have scales of their own
+            high = 1 if scale.shape[0] == value.shape[0] else block
+            scale = scale.repeat_interleave(high, 0).repeat_interleave(block, 1)
         out[name] = value * scale[: value.shape[0], : value.shape[1]]
     return out
 
@@ -727,8 +729,10 @@ def _deepseek_kernels():
 
     def sparse_attn(q, kv, sink, picked, scale):
         rows = torch.gather(kv.unsqueeze(1).expand(-1, q.shape[1], -1, -1), 2,
-                            picked.long().unsqueeze(-1).expand(-1, -1, -1, kv.shape[-1]))
+                            picked.long().clamp_min(0).unsqueeze(-1).expand(-1, -1, -1, kv.shape[-1]))
         scores = torch.einsum("bshd,bskd->bshk", q, rows) * scale
+        # V4.1 pads what a row attends to with -1
+        scores = scores.masked_fill((picked < 0).unsqueeze(2), -torch.inf)
         scores = torch.cat([scores, sink.view(1, 1, -1, 1).expand(*scores.shape[:3], 1)], -1).softmax(-1)
         return torch.einsum("bshk,bskd->bshd", scores[..., :-1], rows)
 
@@ -744,7 +748,7 @@ def _deepseek_kernels():
         return biased(0, streams, 0).sigmoid() + eps, 2 * biased(streams, streams, 1).sigmoid(), comb
 
     kernel.sparse_attn, kernel.hc_split_sinkhorn = sparse_attn, hc_split_sinkhorn
-    kernel.act_quant = kernel.fp4_act_quant = lambda *args: None
+    kernel.act_quant = kernel.fp4_act_quant = lambda *args, **kwargs: None
     kernel.fp8_gemm = kernel.fp4_gemm = None
     return kernel
 
@@ -779,7 +783,10 @@ def run_deepseek_v4_dspark(payload: dict) -> dict:
     # the drafter's embedding and head are the model's
     missing = [name for name in left.missing_keys if not re.fullmatch(r"mtp\.\d+\.(embed|head)\.weight", name)]
     assert not left.unexpected_keys and not missing, left
-    model = model.float()
+    return _dspark_drafts(model.float(), payload)
+
+
+def _dspark_drafts(model, payload: dict) -> dict:
     tapped = load_file(payload["tapped"])
     sequences = []
     for name, first in zip(sorted(tapped), payload["first_rows"]):
@@ -791,6 +798,115 @@ def run_deepseek_v4_dspark(payload: dict) -> dict:
             drafts.append({"tokens": tokens[0, 1:].tolist(), "logits": logits[0].tolist()})
         sequences.append(drafts)
     return {"sequences": sequences}
+
+
+def _deepseek_v41(ckpt_dir: str):
+    """DeepSeek V4.1 by the `inference/model.py` of its repository (MIT), whose directory $DEEPSEEK_V41_INFERENCE names,
+    giving the logits of every position."""
+    from tokenizers import Tokenizer
+
+    sys.modules["kernel"] = _deepseek_kernels()
+    sys.path.insert(0, os.environ["DEEPSEEK_V41_INFERENCE"])
+    import model as published
+
+    class TokenMap:
+        backend_tokenizer = Tokenizer.from_file(f"{ckpt_dir}/tokenizer.json")
+
+        def __len__(self):
+            return self.backend_tokenizer.get_vocab_size()
+
+    config = json.load(open(f"{ckpt_dir}/config.json"))
+    text, rope = config["text_config"], config["text_config"]["rope_scaling"]
+    vision = {}
+    if "vision_config" in config:
+        tower = config["vision_config"]
+        vision = dict(
+            vision_n_layers=tower["num_hidden_layers"], vision_dim=tower["hidden_size"],
+            vision_n_heads=tower["num_attention_heads"], vision_inter_dim=tower["intermediate_size"],
+            vision_patch_size=tower["patch_size"], vision_rope_theta=tower["rope_theta"],
+            vision_downsample_ratio=tower["downsample_ratio"], vision_max_n_token=tower["max_image_tokens"],
+            vision_min_pixels=tower["min_pixels"], vision_max_wh_ratio=tower["max_wh_ratio"],
+        )
+    args = published.ModelArgs(
+        max_batch_size=1, max_seq_len=text["max_position_embeddings"], temperature=0, dtype="bf16", expert_dtype=None,
+        vocab_size=text["vocab_size"], dim=text["hidden_size"], moe_inter_dim=text["moe_intermediate_size"],
+        n_layers=text["num_hidden_layers"], n_mtp_layers=text["num_nextn_predict_layers"],
+        n_heads=text["num_attention_heads"], n_routed_experts=text["n_routed_experts"],
+        n_activated_experts=text["num_experts_per_tok"], route_scale=text["routed_scaling_factor"],
+        swiglu_limit=text["swiglu_limit"], q_lora_rank=text["q_lora_rank"], head_dim=text["head_dim"],
+        rope_head_dim=text["qk_rope_head_dim"], norm_eps=text["rms_norm_eps"], o_groups=text["o_groups"],
+        o_lora_rank=text["o_lora_rank"], window_size=text["sliding_window"],
+        compress_ratios=tuple(text["compress_ratios"]), kv_source_layers=tuple(text["kv_source_layer_ids"]),
+        index_source_layers=tuple(text["index_source_layer_ids"]), compress_rope_theta=text["compress_rope_theta"],
+        original_seq_len=rope["original_max_position_embeddings"], rope_theta=text["rope_theta"],
+        rope_factor=rope["factor"], beta_fast=rope["beta_fast"], beta_slow=rope["beta_slow"],
+        index_n_heads=text["index_n_heads"], index_head_dim=text["index_head_dim"], index_topk=text["index_topk"],
+        candidate_source_layer=text["candidate_source_layer_id"], candidate_topk_blocks=text["candidate_topk_blocks"],
+        candidate_block_size=text["candidate_block_size"], hc_mult=text["hc_mult"],
+        hc_sinkhorn_iters=text["hc_sinkhorn_iters"], hc_eps=text["hc_eps"],
+        engram_layer_ids=tuple(text["engram_layer_ids"]), engram_num_embeddings=tuple(text["engram_num_embeddings"]),
+        engram_max_ngram_size=text["engram_max_ngram_size"], engram_vocab_size=text["engram_vocab_size"],
+        engram_n_heads=text["engram_n_heads"], engram_head_dim=text["engram_head_dim"],
+        engram_pad_id=text["engram_pad_token_id"], engram_compressed_vocab_size=text["engram_compressed_vocab_size"],
+        image_token_id=config["image_token_id"], dspark_block_size=text["dspark_block_size"],
+        dspark_noise_token_id=text["dspark_noise_token_id"],
+        dspark_target_layer_ids=tuple(text["dspark_target_layer_ids"]), dspark_markov_rank=text["dspark_markov_rank"],
+        dspark_n_routed_experts=text["dspark_n_routed_experts"],
+        dspark_n_activated_experts=text["dspark_num_experts_per_tok"], **vision,
+    )
+    model = published.Transformer(args, TokenMap())
+    raw = load_file(f"{ckpt_dir}/model.safetensors")
+    weights = _dequantize_deepseek_v4(raw, config["quantization_config"]["weight_block_size"][0])
+    for name in [name for name in weights if name.endswith(".engram.embed.weight")]:
+        # looked up as stored
+        weights[name] = raw[name]
+        weights[name.replace("weight", "scale")] = raw[name.replace("weight", "scale")]
+    left = model.load_state_dict(weights, strict=False)
+    # the drafter's embedding and head are the model's
+    missing = [name for name in left.missing_keys if not re.fullmatch(r"mtp\.\d+\.(embed|head)\.weight", name)]
+    assert not left.unexpected_keys and not missing, left
+    every_row = published.ParallelHead.forward
+    published.ParallelHead.forward = lambda head, x, full_logits=True: every_row(head, x, full_logits=True)
+    lookup = published.ParallelEngramEmbedding.forward
+    published.ParallelEngramEmbedding.forward = lambda table, indices: lookup(table, indices).float()
+    return model.float(), args, TokenMap.backend_tokenizer
+
+
+def run_deepseek_v41(payload: dict) -> dict:
+    """Logits of a prompt and of cached greedy steps, of token ids or of a text with images."""
+    model, args, tokenizer = _deepseek_v41(payload["ckpt_dir"])
+    ids, types, images = payload.get("prompt"), None, None
+    if ids is None:
+        from image_processor import TEXT, ImageInput, image_token_types, load_image
+
+        ids, types, images = [], [], []
+        parts = payload["text"].split(payload["placeholder"])
+        for at, part in enumerate(parts):
+            encoded = tokenizer.encode(part, add_special_tokens=False).ids
+            ids += encoded
+            types += [TEXT] * len(encoded)
+            if at + 1 < len(parts):
+                patches, vit_h, vit_w, llm_h, llm_w = load_image({"url": payload["images"][at]}, args)
+                spans = image_token_types(llm_h, llm_w)
+                # bf16 rounds the pixels, which are 8 bits
+                patches = ((patches.float() + 1) * 127.5).round() / 127.5 - 1
+                images.append(ImageInput(len(ids), patches, vit_h, vit_w, spans))
+                ids += [args.image_token_id] * spans.numel()
+                types += spans.tolist()
+        types, images = torch.tensor([types]), [images]
+    rows, tokens, logits, past = payload["prompt_rows"], [], [], 0
+    given = torch.tensor([ids])
+    for _ in range(payload["decode_steps"]):
+        _, out, _ = model(given, past, images, types)
+        past += given.shape[1]
+        logits.extend([round(x, 6) for x in row] for row in out[0, -rows:].tolist())
+        tokens.append(int(out[0, -1].argmax()))
+        given, images, types = torch.tensor([[tokens[-1]]]), None, None
+    return {"tokens": tokens, "logits": logits}
+
+
+def run_deepseek_v41_dspark(payload: dict) -> dict:
+    return _dspark_drafts(_deepseek_v41(payload["ckpt_dir"])[0], payload)
 
 
 def _gemma3_ids(chat: dict, image_token: int, image_tokens: int) -> list:
@@ -859,6 +975,8 @@ HANDLERS = {
     "blockwise_fp8": run_blockwise_fp8,
     "deepseek_v4": run_deepseek_v4,
     "deepseek_v4_dspark": run_deepseek_v4_dspark,
+    "deepseek_v41": run_deepseek_v41,
+    "deepseek_v41_dspark": run_deepseek_v41_dspark,
     "glm4v": run_glm4v,
     "glm5_next": run_glm5_next,
     "glm5_next_vl": run_glm5_next_vl,

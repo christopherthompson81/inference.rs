@@ -1876,17 +1876,28 @@ fn insert_xielu(
     Ok(())
 }
 
-/// An external config with what only the GGUF's metadata holds: Apertus's activations, tensors in its checkpoint.
+const V41_TOKEN_MAP: &str = "deepseek41.engram.token_map";
+const V41_TOKEN_MAP_FIELD: &str = "_engram_token_map";
+
+/// An external config with what only the GGUF's metadata holds: Apertus's activations, tensors in its checkpoint, and
+/// DeepSeek V4.1's token map, made from its tokenizer.
 pub fn add_metadata_fields(
     loader: &NormalLoaderType,
     config: String,
     metadata: &HashMap<String, GgufValue>,
 ) -> anyhow::Result<String> {
-    if !matches!(loader, NormalLoaderType::Apertus) {
+    let token_map = metadata.get(V41_TOKEN_MAP).and_then(values_usize);
+    let apertus = matches!(loader, NormalLoaderType::Apertus);
+    if !apertus && token_map.is_none() {
         return Ok(config);
     }
     let mut fields: JsonMap<String, JsonValue> = serde_json::from_str(&config)?;
-    insert_xielu(&mut fields, metadata)?;
+    if apertus {
+        insert_xielu(&mut fields, metadata)?;
+    }
+    if let Some(token_map) = token_map {
+        fields.insert(V41_TOKEN_MAP_FIELD.into(), json!(token_map));
+    }
     Ok(serde_json::to_string(&fields)?)
 }
 
@@ -3142,7 +3153,74 @@ fn build_deepseek_v4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
         "num_nextn_predict_layers".into(),
         json!(num_nextn_predict_layers),
     );
+    if let Some(sources) = metadata.optional_usize_values("attention.kv_source_layers")? {
+        config.insert("_v41".into(), deepseek_v41_extras(metadata, sources)?);
+    }
     Ok(JsonValue::Object(config))
+}
+
+/// What only V4.1 has, as its config names it: the compressed keys layers share, and its n-gram tables.
+fn deepseek_v41_extras(
+    metadata: &MetadataView<'_>,
+    kv_sources: Vec<usize>,
+) -> SynthesisResult<JsonValue> {
+    const IMAGE_TOKEN: &str = "<\u{ff5c}deepseek_image\u{ff5c}>";
+    let mut extras = JsonMap::new();
+    extras.insert("kv_source_layer_ids".into(), json!(kv_sources));
+    extras.insert(
+        "index_source_layer_ids".into(),
+        json!(metadata.required_usize_values("attention.indexer.source_layers")?),
+    );
+    for (theirs, ours) in [
+        ("candidate_source_layer", "candidate_source_layer_id"),
+        ("candidate_top_k_blocks", "candidate_topk_blocks"),
+        ("candidate_block_size", "candidate_block_size"),
+    ] {
+        if let Some(value) = metadata.optional_usize(&format!("attention.indexer.{theirs}"))? {
+            extras.insert(ours.into(), json!(value));
+        }
+    }
+    if let Some(GgufValue::Array(tokens)) = metadata.metadata.get("tokenizer.ggml.tokens") {
+        let image = tokens
+            .iter()
+            .position(|token| matches!(token, GgufValue::String(token) if token == IMAGE_TOKEN));
+        extras.insert("image_token_id".into(), json!(image));
+    }
+    if let Some(layers) = metadata.optional_usize_values("ple.layers")? {
+        let ngram = metadata.required_usize("ple.ngram_size")?;
+        let heads = metadata.required_usize("ple.heads_per_ngram")?;
+        let sizes = metadata.required_usize_values("ple.head_vocab_sizes")?;
+        let token_map = metadata.required_usize_values("engram.token_map")?;
+        let per_layer = (ngram.saturating_sub(1) * heads).max(1);
+        let rows = sizes
+            .chunks(per_layer)
+            .map(|heads| heads.iter().sum::<usize>())
+            .collect::<Vec<_>>();
+        for (key, value) in [
+            ("engram_layer_ids", json!(layers)),
+            ("engram_num_embeddings", json!(rows)),
+            ("engram_max_ngram_size", json!(ngram)),
+            // the primes are counted up from here, and the first of them is as good a start
+            ("engram_vocab_size", json!(sizes.first())),
+            ("engram_n_heads", json!(heads)),
+            (
+                "engram_head_dim",
+                json!(metadata.required_usize("embedding_length_per_layer_input")?),
+            ),
+            (
+                "engram_pad_token_id",
+                json!(metadata.required_usize("engram.pad_token_id")?),
+            ),
+            (
+                "engram_compressed_vocab_size",
+                json!(token_map.iter().max().map_or(0, |last| last + 1)),
+            ),
+            (V41_TOKEN_MAP_FIELD, json!(token_map)),
+        ] {
+            extras.insert(key.into(), value);
+        }
+    }
+    Ok(JsonValue::Object(extras))
 }
 
 /// llama.cpp's converter multiplies the latents' scales into their norms, so the config turns them off.

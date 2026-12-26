@@ -88,6 +88,15 @@ impl HcLinear {
     }
 }
 
+/// `streams: [B, S, hc_mult, D]` summed by the F32 `weights: [B, S, hc_mult]`.
+pub fn collapse(streams: &Tensor, weights: &Tensor) -> Result<Tensor> {
+    weights
+        .unsqueeze(D::Minus1)?
+        .broadcast_mul(&streams.to_dtype(DType::F32)?)?
+        .sum(2)?
+        .to_dtype(streams.dtype())
+}
+
 /// Mixing weights produced by [`HyperConnection::pre_collapse`] and consumed by [`HyperConnection::post_merge`].
 pub struct HyperConnectionMix {
     pub post: Tensor,
@@ -189,6 +198,12 @@ impl HyperConnection {
 
     /// Collapse `hidden_streams` `[B, S, hc_mult, D]` into `[B, S, D]` and return `(collapsed, mix)`.
     pub fn pre_collapse(&self, hidden_streams: &Tensor) -> Result<(Tensor, HyperConnectionMix)> {
+        let (pre, mix) = self.mixes(hidden_streams)?;
+        Ok((collapse(hidden_streams, &pre)?, mix))
+    }
+
+    /// The weights `[B, S, hc_mult]` that collapse `hidden_streams`, and how the block's output merges into them.
+    pub fn mixes(&self, hidden_streams: &Tensor) -> Result<(Tensor, HyperConnectionMix)> {
         let (b, s, hc, d) = hidden_streams.dims4()?;
         if hc != self.hc_mult {
             inference_tensor::bail!(
@@ -196,7 +211,6 @@ impl HyperConnection {
                 self.hc_mult
             );
         }
-        let dtype = hidden_streams.dtype();
         let flat = hidden_streams.reshape((b, s, hc * d))?;
         let flat_norm = unweighted_rms_norm_f32(&flat, self.rms_norm_eps)?;
         let mixes = self.fn_proj.forward_f32(&flat_norm)?;
@@ -238,18 +252,7 @@ impl HyperConnection {
             }
         };
 
-        let streams_f32 = if dtype == DType::F32 {
-            hidden_streams.clone()
-        } else {
-            hidden_streams.to_dtype(DType::F32)?
-        };
-        let collapsed = pre
-            .unsqueeze(D::Minus1)?
-            .broadcast_mul(&streams_f32)?
-            .sum(2)?
-            .to_dtype(dtype)?;
-
-        Ok((collapsed, HyperConnectionMix { post, comb }))
+        Ok((pre, HyperConnectionMix { post, comb }))
     }
 
     /// Merge block output `[B, S, D]` back into `[B, S, hc_mult, D]` streams using `comb.T @ residual`, in their dtype.

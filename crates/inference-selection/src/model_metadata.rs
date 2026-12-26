@@ -172,7 +172,7 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("deepseek-ai/DeepSeek-V3.2-Exp")],
             },
             Self::DeepSeekV4 => ArchMetadata {
-                families: &["DeepSeek-V4"],
+                families: &["DeepSeek-V4", "DeepSeek-V4.1 (text)"],
                 modalities: m,
                 examples: &[
                     ex!("deepseek-ai/DeepSeek-V4-Flash", "DeepSeek-V4-Flash"),
@@ -727,9 +727,12 @@ impl SupportedArch for MultimodalLoaderType {
                 examples: &[ex!("ibm-granite/granite-vision-4.1-4b")],
             },
             Self::DeepSeekV4Vl => ArchMetadata {
-                families: &["DeepSeek-V4 Vision"],
+                families: &["DeepSeek-V4 Vision", "DeepSeek-V4.1"],
                 modalities: &[Text, Vision],
-                examples: &[ex!("deepseek-ai/DeepSeek-V4-Flash-Vision-Exp")],
+                examples: &[
+                    ex!("deepseek-ai/DeepSeek-V4-Flash-Vision-Exp"),
+                    ex!("deepseek-ai/DeepSeek-V4.1-Flash"),
+                ],
             },
             Self::KimiK3Vl => ArchMetadata {
                 families: &["Kimi-K3"],

@@ -128,7 +128,10 @@ pub(crate) fn prepare_model_config(
 ) -> Result<String> {
     let config = match prepared.map(|source| source.config.as_str()) {
         Some(config) => config.to_string(),
-        None => super::loaders::load_model_config(config_filename, !from_uqff)?,
+        None => super::loaders::with_checkpoint_dir(
+            super::loaders::load_model_config(config_filename, !from_uqff)?,
+            config_filename,
+        )?,
     };
     let config = if from_uqff {
         super::isq::sanitize_quantized_weight_source_config(&config)?

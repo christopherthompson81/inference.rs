@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use inference_nn::{
     layers::{RmsNorm, contains_tensor_or_uqff, embedding},
-    mhc::HyperHead,
+    mhc::{HyperHead, collapse},
     speculative::{
         SpeculativePrefillCtx, SpeculativeProposal, SpeculativeProposalBatch,
         SpeculativeProposeBatchCtx, proposer::sample_draft_rows,
@@ -20,11 +20,14 @@ use inference_tensor::{DType, Device, Module, Result, Tensor};
 
 use crate::deepseek_v4::{
     DeepseekV4, DeepseekV4Config, DeepseekV4Layer, Dsv4RopeSpec, Dsv4Rotary, Naming,
-    add_hyper_head, add_layer, into_streams,
+    add_hyper_head, add_layer, first_stream, into_streams,
 };
 use crate::deepseek_v4_mtp::DrafterSite;
+use crate::deepseek_v41::in_v4_form;
 
 const DEFAULT_MARKOV_RANK: usize = 256;
+// the Markov head's two matrices, in V4 and in V4.1
+const MARKOV_NAMES: [[&str; 2]; 2] = [["markov_w1", "markov_w2"], ["embed", "head"]];
 
 #[derive(Clone, Debug, inference_json::FromJson)]
 pub(crate) struct DsparkConfig {
@@ -32,6 +35,9 @@ pub(crate) struct DsparkConfig {
     pub(crate) dspark_noise_token_id: Option<u32>,
     pub(crate) dspark_target_layer_ids: Option<Vec<usize>>,
     pub(crate) dspark_markov_rank: Option<usize>,
+    // where the drafter has fewer than its target
+    pub(crate) dspark_n_routed_experts: Option<usize>,
+    pub(crate) dspark_num_experts_per_tok: Option<usize>,
 }
 
 impl DsparkConfig {
@@ -42,13 +48,18 @@ impl DsparkConfig {
             let config = std::fs::read_to_string(&path).map_err(|e| {
                 inference_tensor::Error::msg(format!("DSpark config {}: {e}", path.display()))
             })?;
-            return serde_json::from_str(&config).map_err(inference_tensor::Error::wrap);
+            return in_v4_form(&config)
+                .and_then(serde_json::from_value)
+                .map_err(inference_tensor::Error::wrap);
         }
+        let v41 = cfg.v41.as_ref();
         Ok(Self {
             dspark_block_size: cfg.dspark_block_size,
             dspark_noise_token_id: cfg.dspark_noise_token_id,
             dspark_target_layer_ids: cfg.dspark_target_layer_ids.clone(),
             dspark_markov_rank: cfg.dspark_markov_rank,
+            dspark_n_routed_experts: v41.and_then(|v41| v41.dspark_n_routed_experts),
+            dspark_num_experts_per_tok: v41.and_then(|v41| v41.dspark_num_experts_per_tok),
         })
     }
 }
@@ -77,7 +88,8 @@ pub struct DsparkDrafter {
     main_proj: Arc<dyn QuantMethod>,
     main_norm: RmsNorm,
     stages: Vec<DeepseekV4Layer>,
-    hc_head: HyperHead,
+    // none in V4.1, whose last stage makes the weights
+    hc_head: Option<HyperHead>,
     norm: RmsNorm,
     markov_embed: Arc<dyn QuantMethod>,
     markov_head: Arc<dyn QuantMethod>,
@@ -124,6 +136,16 @@ impl DsparkDrafter {
                 cfg.num_hidden_layers
             );
         }
+        let cfg = &DeepseekV4Config {
+            n_routed_experts: config
+                .dspark_n_routed_experts
+                .unwrap_or(cfg.n_routed_experts),
+            num_experts_per_tok: config
+                .dspark_num_experts_per_tok
+                .unwrap_or(cfg.num_experts_per_tok),
+            ..cfg.clone()
+        };
+        let [markov_embed, markov_head] = MARKOV_NAMES[usize::from(cfg.v41.is_some())];
         let vb = vb.pp("mtp");
         let naming = Naming {
             upstream: contains_tensor_or_uqff(&vb.pp(0), "attn.wq_a.weight"),
@@ -155,26 +177,29 @@ impl DsparkDrafter {
                     DeepseekV4Layer::load_drafting(cfg, naming, vb, layer_idx, site, loading_isq)
                 })
                 .collect::<Result<_>>()?,
-            hc_head: HyperHead::load(
-                cfg.hidden_size,
-                cfg.hc_mult,
-                cfg.hc_eps,
-                cfg.rms_norm_eps,
-                &plain(last),
-                Some("hc_head"),
-            )?,
+            hc_head: match cfg.v41 {
+                Some(_) => None,
+                None => Some(HyperHead::load(
+                    cfg.hidden_size,
+                    cfg.hc_mult,
+                    cfg.hc_eps,
+                    cfg.rms_norm_eps,
+                    &plain(last),
+                    Some("hc_head"),
+                )?),
+            },
             norm: norm(plain(last).pp("norm"))?,
             markov_embed: embedding(
                 cfg.vocab_size,
                 rank,
-                markov.pp("markov_w1"),
+                markov.pp(markov_embed),
                 &cfg.quantization_config,
             )?,
             markov_head: inference_quant::linear_no_bias(
                 rank,
                 cfg.vocab_size,
                 &None,
-                markov.pp("markov_w2"),
+                markov.pp(markov_head),
             )?,
             naming,
             rotary: Dsv4Rotary::new(
@@ -206,11 +231,14 @@ impl DsparkDrafter {
             layer.add_residual(&m.pp(stage), self.naming, with_projections);
         }
         let last = m.pp(self.stages.len() - 1);
-        add_hyper_head(&self.hc_head, &last, Naming { upstream: true });
+        if let Some(head) = &self.hc_head {
+            add_hyper_head(head, &last, Naming { upstream: true });
+        }
         last.pp("norm").add(&self.norm);
         let markov = last.pp("markov_head");
-        add_layer(&markov.pp("markov_w1"), &self.markov_embed);
-        add_layer(&markov.pp("markov_w2"), &self.markov_head);
+        let [embed, head] = MARKOV_NAMES[usize::from(self.hc_head.is_none())];
+        add_layer(&markov.pp(embed), &self.markov_embed);
+        add_layer(&markov.pp(head), &self.markov_head);
     }
 
     pub(crate) fn block_size(&self) -> usize {
@@ -288,6 +316,10 @@ impl DsparkDrafter {
         let ids = Tensor::from_vec(ids, (batch, block), &self.device)?;
         let embeds = embed(&ids)?.to_device(&self.device)?.to_dtype(self.dtype)?;
         let mut streams = into_streams(&embeds, self.hc_mult)?;
+        let mut carried = match &self.hc_head {
+            Some(_) => None,
+            None => Some(first_stream((batch, block, self.hc_mult), &self.device)?),
+        };
 
         let contexts = self.contexts.lock().expect("DSpark contexts poisoned");
         let contexts = seq_ids
@@ -306,11 +338,15 @@ impl DsparkDrafter {
                 .map(|context| &context.keys[stage])
                 .collect::<Vec<_>>();
             debug_assert!(keys.iter().all(|keys| keys.dims()[1] == self.head_dim));
-            streams = layer.forward(&streams, &ids, None, |attention, xs| {
+            streams = layer.forward(&streams, carried.as_mut(), &ids, None, |attention, xs| {
                 attention.forward_block(xs, &starts, &keys, &self.rotary)
             })?;
         }
-        self.norm.forward(&self.hc_head.forward(&streams)?)
+        self.norm.forward(&match (&self.hc_head, &carried) {
+            (Some(head), _) => head.forward(&streams)?,
+            (None, Some(weights)) => collapse(&streams, weights)?,
+            (None, None) => unreachable!("V4.1 carries its weights"),
+        })
     }
 
     /// `[batch, vocab]` added to the logits of the token after each of `tokens`.

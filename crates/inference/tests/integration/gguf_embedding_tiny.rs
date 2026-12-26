@@ -241,7 +241,7 @@ fn llama_cpp_permute(weight: &Tensor, heads: usize) -> anyhow::Result<Tensor> {
         .reshape((rows, cols))?)
 }
 
-fn tokens_by_id(tokenizer_json: &Path) -> anyhow::Result<Vec<gguf_file::Value>> {
+pub(crate) fn tokens_by_id(tokenizer_json: &Path) -> anyhow::Result<Vec<gguf_file::Value>> {
     let tokenizer: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(tokenizer_json)?)?;
     let mut by_id = BTreeMap::new();
