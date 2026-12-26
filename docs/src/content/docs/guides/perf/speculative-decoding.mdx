@@ -261,8 +261,10 @@ inference serve --format gguf -m Qwen/Qwen3-8B-GGUF -f Qwen3-8B-Q4_K_M.gguf \
 
 The drafter's layer keeps its K/V in the target's paged cache, so EAGLE-3 needs paged attention on CUDA.
 `--mtp-n-predict` defaults to the drafter's recorded proposal length, else 3. `--mtp-draft-isq` quantizes the
-drafter's linears; its bf16 weights are read on every draft. The drafter shares the target's token embedding, so a
-drafter wider than its target (one that ships its own embedding) is refused at load.
+drafter's linears and its own token embedding, if it reads one; its bf16 weights are read on every draft. A drafter
+normally shares the target's token embedding, and a copy it ships is dropped. One trained with its own embedding reads
+that: the config's `embed_requires_grad` says so, or the shipped table differs from the target's, or the drafter is
+not as wide as the target ([yuhuili/EAGLE3-LLaMA3.3-Instruct-70B](https://huggingface.co/yuhuili/EAGLE3-LLaMA3.3-Instruct-70B)).
 
 On an RTX 3090 with Qwen3-8B Q4_K_M and [RedHatAI/Qwen3-8B-speculator.eagle3](https://huggingface.co/RedHatAI/Qwen3-8B-speculator.eagle3)
 at 3 drafts, sampled chat with Qwen3's recommended settings (temperature 0.7, top-p 0.8, top-k 20) decoded at 209-257
@@ -336,5 +338,7 @@ The target and assistant configs must match where the implementation requires it
 MTP remains exact: accepted output is verified by the target model before it is emitted. Throughput gain depends on how many proposed tokens the target accepts and on the cost of the target verification pass.
 
 MTP supports batched generation and constrained decoding.
+
+Drafting needs PagedAttention for the target. On CUDA it also drafts for a model whose layers are split between the GPU and the CPU (`--device-layers`, a topology, or automatic mapping), with the CPU layers' K/V in host memory and decode graphs off. The load fails, naming the CPU layers, for a split model with latent attention (MLA: DeepSeek V3, GLM-5, Kimi) or a sparse attention's indexer, and for any split on Metal: fit every layer on the GPU, or load without the drafter. For a MoE that does not fit, [expert offload](/guides/perf/moe-expert-offload/) keeps every layer on the GPU and drafts too.
 
 MTP is configured at launch time only (CLI flags, the Python engine spec or the Rust model builder). There is no per-request HTTP field to toggle it; load the server with the assistant attached and every request uses it.

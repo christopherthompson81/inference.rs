@@ -1601,7 +1601,9 @@ impl PagedAttention {
         if ctx.sdpa_params.chunk.is_some() && !tensors.attention_mask.is_custom() {
             inference_tensor::bail!("chunked prefill over the paged cache runs only on fattn");
         }
+        // the limit is the GPU's, which a CPU layer's gather takes nothing of
         if matches!(prefill_plan, PrefixPrefillPlan::GatherSdpa)
+            && !device.is_cpu()
             && let Some(limit) = ctx.input_metadata.prefix_gather_workspace_limit
         {
             let v_head_dim = tensors.value.dims().last().copied().ok_or_else(|| {
@@ -2176,9 +2178,13 @@ impl PagedAttention {
                 tensors.attention_mask,
             );
         }
-        // a Vulkan device takes its own paged decode, a sliding window included (the plan is for CUDA's and Metal's
-        // kernels)
-        if key_cache_ref.device().is_vulkan() && !ctx.keeps_prompt {
+        // a Vulkan device takes its own paged decode, a sliding window included, and so does a CPU layer beside a CUDA GPU
+        // without one (the plan is for CUDA's and Metal's kernels)
+        let cpu_beside_cuda = cfg!(all(feature = "cuda", target_family = "unix"))
+            && key_cache_ref.device().is_cpu()
+            && ctx.sdpa_params.sliding_window.is_none()
+            && ctx.sdpa_params.chunk.is_none();
+        if (key_cache_ref.device().is_vulkan() || cpu_beside_cuda) && !ctx.keeps_prompt {
             return self.run_standard_paged_decode(
                 ctx,
                 &query,

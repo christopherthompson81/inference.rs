@@ -402,6 +402,7 @@ impl Qwen3_5TextModel {
                 hidden_size: self.cfg.hidden_size,
                 num_layers: self.layer_types.len(),
                 vocab_size: self.vocab_size,
+                token_embedding: &**self.token_embedding(),
                 cache_config: &*self.paged_kv_config(),
                 mapper: &*self.mapper,
                 device: &self.device,

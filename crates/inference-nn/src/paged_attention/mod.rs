@@ -336,6 +336,11 @@ impl PagedAttentionConfig {
         })
     }
 
+    /// Whether a drafter reads this cache.
+    pub fn drafts(&self) -> bool {
+        self.speculative_query_rows > 1
+    }
+
     pub fn with_speculative_query_rows(mut self, rows: usize) -> Self {
         self.speculative_query_rows = rows.max(1);
         self
@@ -772,7 +777,10 @@ fn sized_cache_config(
         );
     }
     let kv_on_host = kv_on_host && maps_host_kv(device);
-    let on_host = |idx: usize| layer_kv_is_on_host(config, device, kv_on_host, idx);
+    let on_cpu = |idx: usize| {
+        !device.is_cpu() && matches!(layer_devices.get(idx), Some(Some(layer)) if layer.is_cpu())
+    };
+    let on_host = |idx: usize| on_cpu(idx) || layer_kv_is_on_host(config, device, kv_on_host, idx);
     // a sliding group's layers keep their windows in a pool of their own, sized apart (one device, K/V on it)
     let one_device = layer_devices
         .iter()
@@ -875,6 +883,10 @@ fn sized_cache_config(
     let mut cache_devices = Vec::new();
     for layer_device in layer_devices {
         let candidate = layer_device.as_ref().unwrap_or(device);
+        // the host's share bounds CPU layers beside a GPU
+        if candidate.is_cpu() && !device.is_cpu() {
+            continue;
+        }
         if cache_devices
             .iter()
             .all(|existing: &&Device| existing.location() != candidate.location())

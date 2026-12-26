@@ -1039,6 +1039,7 @@ impl crate::speculative::SpeculativeTargetMixin for Model {
                 hidden_size: self.cfg.hidden_size,
                 num_layers: self.layers.len(),
                 vocab_size: self.cfg.vocab_size,
+                token_embedding: &*self.embed_tokens,
                 cache_config: &*self.model_config(),
                 mapper: &*self.mapper,
                 device: &self.device,

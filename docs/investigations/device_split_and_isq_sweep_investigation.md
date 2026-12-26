@@ -168,3 +168,50 @@ waits for the queue, which has to be warmed up first.
 The sweeps beside their neighbours again (173 tests, 6 times): the three sweeps pass every time. `batches_tiny` on CUDA
 fails in 3 of 6, always mimo_v2_fp8's paged stream, 1.2e-3 off where 1e-3 is allowed. That case beside a prefix sweep:
 33 of 86 runs on this branch, 29 of 75 on the commit it starts from. Not from these changes, and not looked into here.
+
+## Run 17 - 2026-12-25 21:25
+
+What would it take to draft when layers are split between a GPU and the CPU? Read, not run.
+
+- Drafting over the normal cache: every proposer and the verify step take the paged cache (`SpeculativeKvCache` has no
+  other variant), so each needs a second path with rollback. About a week or more. Not this.
+- Keeping PagedAttention: the cache engine already allocates each layer's K/V on the layer's device, a CUDA build's paged
+  kernels already send CPU tensors to the CPU's own, and a Vulkan build already runs such a split. No new kernels. About a
+  day: the check that drops PagedAttention, the cache's size (CPU layers counted against host memory, not VRAM), and
+  decode graphs, which cannot hold a CPU layer.
+- A Metal build has no CPU paged kernels: there the load goes on failing, naming the CPU layers.
+
+Kept to loads with a drafter: whether the paged cache or the normal one is faster for a split without one is unmeasured.
+
+## Run 18 - 2026-12-25 21:46 to 22:05
+
+Tiny Llama with an EAGLE-3 drafter and tiny Qwen3.5 with its MTP head, half their layers on the CPU, PagedAttention kept.
+Both fail on the first request:
+
+- EAGLE-3 joins the target's taps, f32 from a CPU layer and bf16 from the GPU's. Cast to the drafter's dtype.
+- Qwen3.5: "prompt KV gather requires 177876 bytes, exceeding its preflight workspace limit of 90038 bytes". The limit is
+  the VRAM set aside for the GPU's gathers, and the CPU layer's was held to it. It no longer is.
+
+The CPU layers also decoded by gathering their whole K/V each step; they now take the CPU's paged decode.
+
+## Run 19 - 2026-12-25 22:07 to 22:12
+
+Every tiny model split both ways with PagedAttention kept (a temporary switch, no drafter): 138 of the 168 checked models
+answer as on one device. 55 faults in the rest, all errors rather than wrong answers, of two kinds:
+
+- MLA (DeepSeek V3, GLM-5, Kimi, Ling 3, MiniCPM3, Mistral 4, ...): a CUDA build plans the latent cache for the whole model,
+  which only CUDA's MLA kernels read ("unexpected rank, expected: 5, got: 3").
+- Sparse attention's indexer keys (Qwen4, GLM-5 Next, MiniMax-M3, Hy4): written by a CUDA kernel alone ("key must be a cuda
+  tensor", "unexpected rank, expected: 3, got: 4").
+
+A drafter for either is refused with an error that names the CPU layers. Serving them needs a per-device cache layout and
+CPU indexer writes in CUDA builds: not done.
+
+With the decode graphs' check for CPU layers taken out, answers stay right: the capture fails and the engine goes on
+without graphs, so the check saves the failed captures and their warnings.
+
+## Run 20 - 2026-12-25 22:41
+
+With the fixes of Run 18: the EAGLE-3 drafter (CPU layers first and last) and Qwen3.5's MTP head draft for a split model,
+and their greedy tokens and logprobs are plain decoding's on the same split. Without PagedAttention kept, both loads fail as
+before. Speed is not measured, and automatic mapping was not run: no tiny model spills by itself.

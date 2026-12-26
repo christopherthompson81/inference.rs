@@ -302,6 +302,33 @@ pub struct DecoderPipeline {
 }
 
 impl DecoderPipeline {
+    fn layers_on_cuda(&self) -> bool {
+        let devices = self.core.mapper.get_unique_devices();
+        devices.iter().all(Device::is_cuda)
+    }
+
+    // layers on the CPU beside a GPU without a paged cache in this build, or whose cache only CUDA kernels serve: MLA's
+    // latents, a sparse attention's indexer keys
+    fn cpu_layers_rule_out_drafting(&self) -> bool {
+        let Some(config) = self.core.metadata.model_metadata.as_deref() else {
+            return false;
+        };
+        let devices = self.core.mapper.get_unique_devices();
+        if self.model.device().is_cpu()
+            || inference_nn::utils::paged_attn_supported_on(&Device::Cpu)
+            || !devices.iter().any(Device::is_cpu)
+        {
+            return false;
+        }
+        self.core.metadata.cache_engine.is_none()
+            || (0..config.num_layers()).any(|layer| {
+                let layout = config.kv_cache_layout_for_layer(layer);
+                let latents = matches!(layout, crate::paged_attention::KvCacheLayout::Mla { .. });
+                latents
+                    || config.layer_has_paged_kv_cache(layer) && !config.layer_is_attended(layer)
+            })
+    }
+
     // how many tokens before each chunk the model reads from the token window
     fn token_window_preceding(&self) -> Option<usize> {
         match &self.model {
@@ -1046,6 +1073,7 @@ impl DecoderPipeline {
             return Ok(None);
         }
         if !self.model.supports_decode_graphs(model_specific_args)
+            || !self.layers_on_cuda()
             || !cuda_decode_graph_supported_for_model(self.core.metadata.model_metadata.as_deref())
         {
             record_cuda_graph_dispatch(
@@ -1243,6 +1271,7 @@ impl DecoderPipeline {
         let device = self.device();
         if !cuda_decode_graphs_enabled()
             || !device.is_cuda()
+            || !self.layers_on_cuda()
             || !self.model.supports_decode_graphs(None)
             || !cuda_decode_graph_supported_for_model(self.core.metadata.model_metadata.as_deref())
         {
@@ -1680,12 +1709,7 @@ impl Pipeline for DecoderPipeline {
             && (!self.model.has_speculative_proposer()
                 || self.model.supports_speculative_packed_prefill())
             && self.model.device().is_cuda()
-            && self
-                .core
-                .mapper
-                .get_unique_devices()
-                .iter()
-                .all(Device::is_cuda)
+            && self.layers_on_cuda()
             && crate::using_flash_attn()
             && crate::attention::flash_backend_supports_sdpa(
                 self.model.config().k_head_dim,
@@ -2090,6 +2114,15 @@ impl Pipeline for DecoderPipeline {
     ) -> inference_tensor::Result<()> {
         if self.core.dynamic_lora.is_some() {
             inference_tensor::bail!("dynamic LoRA does not support speculative decoding");
+        }
+        if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
+            && self.cpu_layers_rule_out_drafting()
+        {
+            inference_tensor::bail!(
+                "speculative decoding needs PagedAttention, which this build does not run for this model's layers on the \
+                 CPU. Fit every layer on the GPU (on CUDA, `--moe-expert-cache` keeps a MoE's experts in host memory) or \
+                 load without the drafter."
+            );
         }
         if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
             && self.get_metadata().cache_engine.is_none()

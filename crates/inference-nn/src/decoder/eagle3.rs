@@ -19,7 +19,7 @@ use crate::{
     attention::AttentionMask,
     device_map::DeviceMapper,
     kv_cache::KvCache,
-    layers::{Activation, Llama3RopeConfig},
+    layers::{Activation, Llama3RopeConfig, contains_tensor_or_weight_source, embedding},
     model::ModelForwardContext,
     paged_attention::{
         AttentionImplementation, AuxiliaryPagedLayers, ModelConfigLike, PagedAttention,
@@ -56,8 +56,13 @@ const FC_INPUT_NORM: &str = "input_norm";
 const FINAL_NORM: &str = "norm";
 const LM_HEAD: &str = "lm_head";
 const D2T: &str = "d2t";
-// tensors the drafter ships but never reads: its copy of the target's embedding, and the target-to-draft id mask
-const UNREAD: &[&str] = &["embed_tokens.weight", "t2d"];
+const EMBED_TOKENS: &str = "embed_tokens";
+const EMBED_TOKENS_WEIGHT: &str = "embed_tokens.weight";
+// the target-to-draft id mask, which nothing reads
+const T2D: &str = "t2d";
+// a shipped embedding this close to the target's (relative L2) is its copy: the target's may be rounded to 4 bits
+const COPIED_EMBEDDING_TOLERANCE: f32 = 0.1;
+const COMPARED_EMBEDDING_ROWS: usize = 4096;
 // the speculators library's proposal length, when the drafter names none
 const DEFAULT_DRAFTS: usize = 3;
 const DEFAULT_ROPE_THETA: f64 = 10_000.0;
@@ -65,12 +70,13 @@ const DEFAULT_ROPE_THETA: f64 = 10_000.0;
 const GGUF_EXTENSION: &str = "gguf";
 const GGUF_ARCHITECTURE: &str = "eagle3";
 const GGUF_DRAFT_HEAD: &str = "output.weight";
-// our name for each tensor, llama.cpp's for it; its token embedding (the target's copy) stays unread
+// our name for each tensor, llama.cpp's for it
 const GGUF_TENSORS: &[(&str, &str)] = &[
     ("fc.weight", "fc.weight"),
     ("input_norm.weight", "enc.output_norm.weight"),
     ("norm.weight", "output_norm.weight"),
     ("lm_head.weight", GGUF_DRAFT_HEAD),
+    (EMBED_TOKENS_WEIGHT, "token_embd.weight"),
     ("layers.0.input_layernorm.weight", "blk.0.attn_norm.weight"),
     ("layers.0.hidden_norm.weight", "blk.0.attn_norm_2.weight"),
     (
@@ -129,6 +135,8 @@ pub struct Eagle3Config {
     norm_before_fc: bool,
     norm_output: bool,
     n_predict: Option<usize>,
+    // whether its token embedding was trained (`embed_requires_grad`) or is the target's, where the config says
+    trained_embedding: Option<bool>,
     // a llama.cpp GGUF drafter: its file, its q/k rows in llama.cpp's adjacent-pair RoPE order
     gguf: Option<std::path::PathBuf>,
 }
@@ -238,6 +246,7 @@ impl Eagle3Config {
             norm_before_fc: flag(raw, "norm_before_fc"),
             norm_output: flag(raw, "norm_output"),
             n_predict,
+            trained_embedding: raw.get("embed_requires_grad").and_then(Value::as_bool),
             gguf: None,
         }))
     }
@@ -300,6 +309,7 @@ impl Eagle3Config {
             norm_before_fc: flag("norm_before_fc"),
             norm_output: false,
             n_predict: None,
+            trained_embedding: None,
             gguf: Some(path.to_path_buf()),
         }))
     }
@@ -316,6 +326,11 @@ impl Eagle3Config {
             gathers_kept_cells: false,
             pooled_ratio: 0,
         }
+    }
+
+    // whether the config alone says its token embedding is the target's
+    fn shares_embedding(&self, target: &Eagle3Target<'_>) -> bool {
+        self.hidden_size == target.hidden_size && self.trained_embedding == Some(false)
     }
 
     /// The draft depth the checkpoint was tuned for, when it records one.
@@ -428,6 +443,7 @@ pub struct Eagle3Target<'a> {
     pub hidden_size: usize,
     pub num_layers: usize,
     pub vocab_size: usize,
+    pub token_embedding: &'a dyn QuantMethod,
     /// The target's paged cache: the drafter's layer comes after all of its, a built-in head's and indexers' included.
     pub cache_config: &'a dyn ModelConfigLike,
     pub mapper: &'a dyn DeviceMapper,
@@ -508,6 +524,7 @@ pub struct Eagle3Drafter {
     fc: Arc<dyn QuantMethod>,
     fc_input: FcInput,
     taps: [usize; EAGLE3_TAPS],
+    dtype: DType,
 }
 
 impl Eagle3Drafter {
@@ -518,8 +535,13 @@ impl Eagle3Drafter {
 
     /// `fc(concat(taps))`, `[.., 3 * target hidden]` to the drafter's hidden.
     pub fn fuse(&self, taps: &[Tensor]) -> Result<Tensor> {
+        // a layer on the CPU beside a GPU's computes in f32
+        let taps = taps
+            .iter()
+            .map(|tap| tap.to_dtype(self.dtype))
+            .collect::<Result<Vec<_>>>()?;
         let fused = match &self.fc_input {
-            FcInput::Raw => Tensor::cat(taps, D::Minus1)?,
+            FcInput::Raw => Tensor::cat(&taps, D::Minus1)?,
             FcInput::PerTap(norms) => {
                 let normed = taps
                     .iter()
@@ -528,7 +550,7 @@ impl Eagle3Drafter {
                     .collect::<Result<Vec<_>>>()?;
                 Tensor::cat(&normed, D::Minus1)?
             }
-            FcInput::Concat(norm) => norm.forward(&Tensor::cat(taps, D::Minus1)?)?,
+            FcInput::Concat(norm) => norm.forward(&Tensor::cat(&taps, D::Minus1)?)?,
         };
         self.fc.forward(&fused)
     }
@@ -602,13 +624,6 @@ impl Eagle3Drafter {
     }
 
     pub fn load(dir: &Path, cfg: &Eagle3Config, target: Eagle3Target<'_>) -> Result<Self> {
-        if cfg.hidden_size != target.hidden_size {
-            inference_tensor::bail!(
-                "the EAGLE-3 drafter's hidden size {} is not the target's {}: it would need its own embedding",
-                cfg.hidden_size,
-                target.hidden_size
-            );
-        }
         if let Some(width) = cfg.target_hidden_size
             && width != target.hidden_size
         {
@@ -628,8 +643,15 @@ impl Eagle3Drafter {
         let taps = cfg.tap_layers(target.num_layers)?;
         let vb = match &cfg.gguf {
             Some(path) => gguf_var_builder(path, target.device, target.dtype)?,
-            None => checkpoint_var_builder(dir, target.device, target.dtype)?,
+            None => {
+                let unread = match cfg.shares_embedding(&target) {
+                    true => &[T2D, EMBED_TOKENS_WEIGHT][..],
+                    false => &[T2D],
+                };
+                checkpoint_var_builder(dir, target.device, target.dtype, unread)?
+            }
         };
+        let embeddings = own_embedding(&vb, cfg, &target)?;
         let kv_layer_idx = target.cache_config.num_layers();
         let spec = DecoderSpec {
             vocab_size: target.vocab_size,
@@ -758,18 +780,81 @@ impl Eagle3Drafter {
             kv_layer_idx,
             device: target.device.clone(),
             dtype: target.dtype,
-        });
+        })
+        .with_embeddings(embeddings);
         Ok(Self {
             head: Eagle3Head(head),
             fc,
             fc_input,
             taps,
+            dtype: target.dtype,
         })
     }
 }
 
+/// The drafter's own token embedding, or `None` where it drafts from the target's: it ships none, or a copy of that.
+fn own_embedding(
+    vb: &ShardedVarBuilder,
+    cfg: &Eagle3Config,
+    target: &Eagle3Target<'_>,
+) -> Result<Option<Arc<dyn QuantMethod>>> {
+    let same_width = cfg.hidden_size == target.hidden_size;
+    let shipped = contains_tensor_or_weight_source(vb, EMBED_TOKENS_WEIGHT);
+    if !shipped && !same_width {
+        inference_tensor::bail!(
+            "the EAGLE-3 drafter's hidden size {} is not the target's {}, and it ships no token embedding of its own",
+            cfg.hidden_size,
+            target.hidden_size
+        );
+    }
+    if !shipped || cfg.shares_embedding(target) {
+        return Ok(None);
+    }
+    let own = embedding(
+        target.vocab_size,
+        cfg.hidden_size,
+        vb.pp(EMBED_TOKENS),
+        &None,
+    )?;
+    if same_width
+        && cfg.trained_embedding.is_none()
+        && copies_embedding(&*own, target.token_embedding, target)?
+    {
+        return Ok(None);
+    }
+    tracing::info!("The EAGLE-3 drafter reads its own token embedding");
+    at_isq(own, target.isq, target.device).map(Some)
+}
+
+fn copies_embedding(
+    own: &dyn QuantMethod,
+    theirs: &dyn QuantMethod,
+    target: &Eagle3Target<'_>,
+) -> Result<bool> {
+    let rows = target.vocab_size.min(COMPARED_EMBEDDING_ROWS);
+    #[allow(clippy::cast_possible_truncation)]
+    let ids = (0..rows)
+        .map(|row| (row * target.vocab_size / rows) as u32)
+        .collect::<Vec<_>>();
+    let ids = Tensor::from_vec(ids, (1, rows), target.device)?;
+    let read = |table: &dyn QuantMethod| {
+        table
+            .embedding_forward(&ids, DType::F32)?
+            .to_device(target.device)
+    };
+    let theirs = read(theirs)?;
+    let squared = |xs: &Tensor| xs.sqr()?.sum_all()?.to_scalar::<f32>();
+    let off = squared(&(read(own)? - &theirs)?)?;
+    Ok(off <= COPIED_EMBEDDING_TOLERANCE.powi(2) * squared(&theirs)?)
+}
+
 // a checkpoint directory's safetensors or pickled weights
-fn checkpoint_var_builder(dir: &Path, device: &Device, dtype: DType) -> Result<ShardedVarBuilder> {
+fn checkpoint_var_builder(
+    dir: &Path,
+    device: &Device,
+    dtype: DType,
+    unread: &'static [&'static str],
+) -> Result<ShardedVarBuilder> {
     let mut paths = fs::read_dir(dir)
         .map_err(msg)?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
@@ -790,7 +875,7 @@ fn checkpoint_var_builder(dir: &Path, device: &Device, dtype: DType) -> Result<S
         Vec::new(),
         true,
         None,
-        |name| !UNREAD.contains(&name.as_str()),
+        |name| !unread.contains(&name.as_str()),
         Arc::new(|_| DeviceForLoadTensor::Base),
     )
 }
@@ -943,5 +1028,85 @@ mod tests {
         cfg["eagle_config"] = serde_json::json!({"eagle_aux_hidden_state_layer_ids": [3, 3, 35]});
         let parsed = Eagle3Config::parse(&cfg).unwrap().unwrap();
         assert!(parsed.tap_layers(40).is_err());
+    }
+
+    const TABLE: (usize, usize) = (64, 8);
+
+    // whether a drafter `hidden` wide that ships `table` drafts from it beside a target whose embedding is `target`
+    fn reads_its_own(
+        target: &Tensor,
+        table: Option<&Tensor>,
+        hidden: usize,
+        trained: Option<bool>,
+    ) -> Result<bool> {
+        let dir = tempfile::tempdir()?;
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert(T2D.to_string(), Tensor::zeros(1, DType::F32, &Device::Cpu)?);
+        if let Some(table) = table {
+            tensors.insert(EMBED_TOKENS_WEIGHT.to_string(), table.clone());
+        }
+        inference_tensor::safetensors::save(&tensors, dir.path().join("model.safetensors"))?;
+        let cfg = serde_json::json!({
+            "architectures": ["Eagle3LlamaForCausalLM"], "hidden_size": hidden, "intermediate_size": 16,
+            "num_attention_heads": 2, "max_position_embeddings": 128, "embed_requires_grad": trained
+        });
+        let cfg = Eagle3Config::parse(&cfg)?.unwrap();
+        let embedding =
+            inference_quant::UnquantLinear::new(inference_quant::QuantMethodConfig::Unquantized(
+                inference_tensor::nn::Linear::new(target.clone(), None),
+            ))?;
+        let target = Eagle3Target {
+            hidden_size: TABLE.1,
+            num_layers: 4,
+            vocab_size: TABLE.0,
+            token_embedding: &embedding,
+            cache_config: &crate::paged_attention::ModelConfigMetadata {
+                max_seq_len: 128,
+                num_layers: 4,
+                hidden_size: TABLE.1,
+                num_kv_heads: 2,
+                num_attn_heads: 2,
+                sliding_window: None,
+                k_head_dim: 4,
+                v_head_dim: 4,
+                kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+            },
+            mapper: &crate::device_map::DummyDeviceMapper {
+                nm_device: Device::Cpu,
+            },
+            device: &Device::Cpu,
+            dtype: DType::F32,
+            isq: None,
+        };
+        let vb = checkpoint_var_builder(dir.path(), &Device::Cpu, DType::F32, &[])?;
+        Ok(own_embedding(&vb, &cfg, &target)?.is_some())
+    }
+
+    #[test]
+    fn a_drafter_reads_its_own_embedding_unless_it_copies_the_targets() -> Result<()> {
+        let random = |hidden: usize| Tensor::randn(0f32, 1f32, (TABLE.0, hidden), &Device::Cpu);
+        let target = random(TABLE.1)?;
+        let rounded = (&target + (random(TABLE.1)? * 0.05)?)?;
+        let trained = (&target + (random(TABLE.1)? * 0.5)?)?;
+        let narrow = random(TABLE.1 / 2)?;
+        for (table, hidden, flag, own) in [
+            (None, TABLE.1, None, false),
+            (Some(&target), TABLE.1, None, false),
+            (Some(&rounded), TABLE.1, None, false),
+            (Some(&trained), TABLE.1, None, true),
+            (Some(&trained), TABLE.1, Some(false), false),
+            (Some(&rounded), TABLE.1, Some(true), true),
+            (Some(&narrow), TABLE.1 / 2, None, true),
+            (Some(&narrow), TABLE.1 / 2, Some(false), true),
+        ] {
+            assert_eq!(
+                reads_its_own(&target, table, hidden, flag)?,
+                own,
+                "{hidden} wide, flag {flag:?}"
+            );
+        }
+        let missing = reads_its_own(&target, None, TABLE.1 / 2, None).unwrap_err();
+        assert!(missing.to_string().contains("no token embedding"));
+        Ok(())
     }
 }
