@@ -14,6 +14,8 @@ use inference::{
 use inference_models_gemma::loaders::EmbeddingGemma2Loader;
 use inference_nn::loaders::DeviceMappedModelLoader;
 use inference_quant::PackFactor;
+#[cfg(feature = "metal")]
+use inference_tensor::Tensor;
 use inference_tensor::{DType, Device};
 use serde_json::{Value, json};
 
@@ -47,8 +49,9 @@ const CUDA_TOL: f32 = 5e-3;
 const VULKAN_TOL: f32 = 5e-3;
 // a wrong config must move some component by this much for the fixture to count as able to see it
 const VISIBLE: f32 = 0.02;
-const Q8_MIN_COSINE: f32 = 0.99;
+const ROUNDED_MIN_COSINE: f32 = 0.99;
 const COPIES: usize = 4;
+const METAL: &str = "metal:0";
 // between the items of clips and those of images
 const SHORT_CONTEXT: usize = 100;
 const PUBLISHED_ENV: &str = "INFERENCE_TEST_EMBEDDING_GEMMA2";
@@ -135,6 +138,65 @@ pub(crate) fn checkpoint(edit: &Value) -> anyhow::Result<tempfile::TempDir> {
     Ok(dir)
 }
 
+/// The fixture's checkpoint with random attention of the published head widths, which Metal's fused kernels take.
+#[cfg(feature = "metal")]
+fn published_widths_checkpoint() -> anyhow::Result<tempfile::TempDir> {
+    use rand::{SeedableRng, rngs::StdRng};
+    use rand_distr::{Distribution, Normal};
+
+    // the fixture's and the published widths
+    const SLIDING: [usize; 2] = [8, 256];
+    const FULL: [usize; 2] = [16, 512];
+    const VISION: [usize; 2] = [16, 64];
+    const STD: f32 = 0.15;
+    const SEED: u64 = 1688;
+    let full = json!({"head_dim": FULL[1], "num_key_value_heads": 1});
+    let dir = checkpoint(&json!({
+        "head_dim": SLIDING[1],
+        "per_layer_config": {"01": full, "02": full},
+    }))?;
+    let path = dir.path().join("config.json");
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    for key in ["head_dim", "global_head_dim"] {
+        config["vision_config"][key] = json!(VISION[1]);
+    }
+    std::fs::write(path, config.to_string())?;
+
+    let path = dir.path().join("model.safetensors");
+    let mut weights = inference_tensor::safetensors::load(&path, &Device::Cpu)?;
+    let mut names: Vec<_> = weights.keys().cloned().collect();
+    names.sort();
+    let mut rng = StdRng::seed_from_u64(SEED);
+    for name in names {
+        let [fixture, published] = match name.split_once(".self_attn.") {
+            Some((layer, _)) if layer.starts_with("vision_tower.") => VISION,
+            Some(("language_model.layers.0", _)) => SLIDING,
+            Some((layer, _)) if layer.starts_with("language_model.") => FULL,
+            _ => continue,
+        };
+        let widen = published / fixture;
+        let weight = &weights[&name];
+        let mut dims = weight.dims().to_vec();
+        // the output projection reads the heads, the others write them
+        let heads = usize::from(name.contains(".o_proj."));
+        dims[heads] *= widen;
+        // the scores of wider queries and keys stay in the fixture's range, or the softmax magnifies rounding
+        let (mean, std) = if name.contains("_norm.") {
+            let scale = (widen as f32).sqrt().recip();
+            (scale, scale * STD)
+        } else {
+            (0., STD)
+        };
+        let normal = Normal::new(mean, std)?;
+        let count = dims.iter().product();
+        let values: Vec<f32> = (0..count).map(|_| normal.sample(&mut rng)).collect();
+        let wide = Tensor::from_vec(values, dims, &Device::Cpu)?.to_dtype(weight.dtype())?;
+        weights.insert(name, wide);
+    }
+    inference_tensor::safetensors::save(&weights, path)?;
+    Ok(dir)
+}
+
 fn builder(dir: &Path, device: Option<&str>) -> EmbeddingModelBuilder {
     let builder = EmbeddingModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::F32);
     match device {
@@ -188,17 +250,34 @@ async fn difference(
     Ok(worst.max(together))
 }
 
-fn places() -> Vec<(Option<&'static str>, f32)> {
-    let mut places = vec![(None, TOL)];
+/// A device to load on in F32, with how far the fixture's and the published weights' embeddings may be off there.
+struct Place {
+    device: Option<&'static str>,
+    tolerance: f32,
+    published: f32,
+}
+
+fn places() -> Vec<Place> {
+    let place = |device, tolerance, published| Place {
+        device,
+        tolerance,
+        published,
+    };
+    let mut places = vec![place(None, TOL, PUBLISHED_TOL)];
     if cfg!(feature = "cuda") && Device::new_cuda(0).is_ok() {
-        places.push((Some("cuda:0"), CUDA_TOL));
+        places.push(place(Some("cuda:0"), CUDA_TOL, PUBLISHED_CUDA_TOL));
+    }
+    // its kernels keep f32, so it is held to the CPU's tolerances
+    if cfg!(feature = "metal") && Device::new_metal(0).is_ok() {
+        places.push(place(Some(METAL), TOL, PUBLISHED_TOL));
     }
     places
 }
 
 #[tokio::test]
 async fn items_embed_as_the_reference() -> anyhow::Result<()> {
-    embed_as_the_reference(places()).await
+    let places = places().into_iter();
+    embed_as_the_reference(places.map(|p| (p.device, p.tolerance)).collect()).await
 }
 
 #[cfg(feature = "vulkan")]
@@ -298,6 +377,7 @@ async fn a_request_mixes_texts_and_items_of_parts() -> anyhow::Result<()> {
         let data = BASE64_STANDARD.encode(std::fs::read(fixture.join(name))?);
         anyhow::Ok(format!("data:{mime};base64,{data}"))
     };
+    let cases: Vec<_> = cases.iter().cycle().take(COPIES * cases.len()).collect();
     let mut request = EmbeddingRequestBuilder::new();
     for case in &cases {
         if let Some(text) = case.text() {
@@ -313,15 +393,25 @@ async fn a_request_mixes_texts_and_items_of_parts() -> anyhow::Result<()> {
         });
         request = request.add_parts(parts.collect::<anyhow::Result<Vec<_>>>()?);
     }
-    let model = load_gguf(fixture, GGUF, Some(PROJECTOR), None).await?;
-    let response = model.generate_embeddings(request.build()?).await?;
-    assert_eq!(response.data.len(), cases.len());
-    for (ours, case) in response.data.iter().zip(&cases) {
-        let EmbeddingVector::Float(ours) = &ours.embedding else {
-            anyhow::bail!("not floats");
-        };
-        let off = max_abs_diff(ours, &case.embedding);
-        anyhow::ensure!(off < TOL, "{} tokens: off by {off}", case.tokens);
+    let request = request.build()?;
+    for Place {
+        device, tolerance, ..
+    } in places()
+    {
+        let model = load_gguf(fixture, GGUF, Some(PROJECTOR), device).await?;
+        let response = model.generate_embeddings(request.clone()).await?;
+        assert_eq!(response.data.len(), cases.len());
+        for (ours, case) in response.data.iter().zip(&cases) {
+            let EmbeddingVector::Float(ours) = &ours.embedding else {
+                anyhow::bail!("not floats");
+            };
+            let off = max_abs_diff(ours, &case.embedding);
+            anyhow::ensure!(
+                off < tolerance,
+                "{} tokens on {device:?}: off by {off}",
+                case.tokens
+            );
+        }
     }
     Ok(())
 }
@@ -379,19 +469,118 @@ async fn a_wrong_config_shows_in_the_texts() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Pictures of one size, and clips of one length, whose items differ in nothing but the media.
+#[tokio::test]
+async fn other_media_of_the_same_size_embed_apart() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURE);
+    let picture = |name: &str| anyhow::Ok(EmbeddingPart::Image(image::open(fixture.join(name))?));
+    let clip = |name: &str| AudioInput::from_bytes(&std::fs::read(fixture.join(name))?);
+    let short = clip("short.wav")?;
+    let mut long = clip("long.wav")?;
+    long.samples.truncate(short.samples.len());
+    let pairs = [
+        [picture("wide.png")?, picture("clear.png")?],
+        [short, long].map(EmbeddingPart::Audio),
+    ];
+    let dir = checkpoint(&json!({}))?;
+    for Place { device, .. } in places() {
+        let model = builder(dir.path(), device).build().await?;
+        for [one, other] in pairs.clone() {
+            let one = model.embed_parts(vec![one]).await?;
+            let apart = max_abs_diff(&one, &model.embed_parts(vec![other]).await?);
+            eprintln!("{device:?}: apart by {apart:.2e}");
+            anyhow::ensure!(apart > VISIBLE, "{device:?}: apart by only {apart}");
+        }
+    }
+    Ok(())
+}
+
+/// Every size takes other attention shapes, up to a full image budget and the 30 seconds kept of a clip. In F32, and
+/// in the dtype an unset one picks.
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn inputs_of_any_size_embed_on_metal_as_on_the_cpu() -> anyhow::Result<()> {
+    const PICTURES: [(u32, u32); 5] = [(1, 1), (17, 13), (8, 2000), (2000, 8), (1900, 1100)];
+    const RATE: u32 = 16000;
+    const CLIP_LENGTHS: [usize; 4] = [400, 5000, 80000, 600_000];
+    if Device::new_metal(0).is_err() {
+        eprintln!("skipping: no Metal device");
+        return Ok(());
+    }
+    let word = EmbeddingPart::Text("hello".to_string());
+    let mut media = vec![("a word".to_string(), word)];
+    for (width, height) in PICTURES {
+        let picture = image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([x * 7 + y, y * 5, x ^ y].map(|level| level.to_le_bytes()[0]))
+        });
+        let name = format!("{width}x{height}");
+        media.push((name, EmbeddingPart::Image(picture.into())));
+    }
+    for length in CLIP_LENGTHS {
+        let sweep = |i: usize| 0.3 * (i as f32 * 0.05 * (1. + i as f32 / 5e4)).sin();
+        let clip = AudioInput {
+            samples: (0..length).map(sweep).collect(),
+            sample_rate: RATE,
+            channels: 1,
+        };
+        media.push((format!("{length} samples"), EmbeddingPart::Audio(clip)));
+    }
+    for dir in [checkpoint(&json!({}))?, published_widths_checkpoint()?] {
+        let cpu = builder(dir.path(), None).build().await?;
+        let load = || builder(dir.path(), Some(METAL));
+        let metal = load().build().await?;
+        let rounded = load().with_dtype(ModelDType::Auto).build().await?;
+        for (name, part) in media.clone() {
+            let expected = cpu.embed_parts(vec![part.clone()]).await?;
+            let off = max_abs_diff(&metal.embed_parts(vec![part.clone()]).await?, &expected);
+            let cosine = cosine(&rounded.embed_parts(vec![part]).await?, &expected);
+            eprintln!("{name}: off by {off:.2e}, cosine {cosine} rounded");
+            anyhow::ensure!(off < TOL, "{name}: off by {off}");
+            anyhow::ensure!(cosine > ROUNDED_MIN_COSINE, "{name}: cosine {cosine}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_quantized_encoder_embeds_close_to_the_reference() -> anyhow::Result<()> {
-    let fixture = Path::new(FIXTURE);
     let dir = checkpoint(&json!({}))?;
-    let model = builder(dir.path(), None)
-        .with_isq(IsqType::Q8_0)
-        .build()
-        .await?;
+    let model = builder(dir.path(), None).with_isq(IsqType::Q8_0);
+    embeds_close_to_the_reference(&model.build().await?).await
+}
+
+/// In the dtype an unset one picks there, bf16, and quantized.
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn a_rounded_encoder_embeds_close_to_the_reference_on_metal() -> anyhow::Result<()> {
+    if Device::new_metal(0).is_err() {
+        eprintln!("skipping: no Metal device");
+        return Ok(());
+    }
+    let dir = checkpoint(&json!({}))?;
+    let load = || builder(dir.path(), Some(METAL));
+    for rounded in [
+        load().with_dtype(ModelDType::Auto),
+        load().with_isq(IsqType::Q8_0),
+    ] {
+        embeds_close_to_the_reference(&rounded.build().await?).await?;
+    }
+    Ok(())
+}
+
+/// The cosine of two embeddings, which are unit vectors.
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+async fn embeds_close_to_the_reference(model: &Model) -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURE);
     for case in &golden(fixture)? {
         let ours = model.embed_parts(case.load(fixture)?).await?;
-        let cosine: f32 = ours.iter().zip(&case.embedding).map(|(a, b)| a * b).sum();
+        let cosine = cosine(&ours, &case.embedding);
+        eprintln!("  {} tokens: cosine {cosine}", case.tokens);
         anyhow::ensure!(
-            cosine > Q8_MIN_COSINE,
+            cosine > ROUNDED_MIN_COSINE,
             "{} tokens: cosine {cosine}",
             case.tokens
         );
@@ -476,14 +665,14 @@ where
     };
     let golden_dir = Path::new(&golden_dir);
     let cases = golden(golden_dir)?;
-    for ((device, _), tolerance) in places()
-        .into_iter()
-        .zip([PUBLISHED_TOL, PUBLISHED_CUDA_TOL])
+    for Place {
+        device, published, ..
+    } in places()
     {
         let model = build(PathBuf::from(&weights), device).await?;
         eprintln!("published weights on {device:?}");
         let off = difference(&model, golden_dir, &cases, 1).await?;
-        anyhow::ensure!(off < tolerance, "{device:?}: off by {off}");
+        anyhow::ensure!(off < published, "{device:?}: off by {off}");
     }
     Ok(())
 }

@@ -758,6 +758,8 @@ impl Sdpa {
             && can_use_mask
             && metal_supports_mask
             && !(head_dim == 512 && seq_len > 8)
+            && (seq_len == 1
+                || inference_tensor::nn::ops::metal_full_sdpa_fits(head_dim, q.dtype()))
         {
             let mask = match mask {
                 Some(mask) => Some(mask.broadcast_as(tgt_mask_shape)?),
@@ -1791,6 +1793,56 @@ mod tests {
             .to_device(&Device::Cpu)
         };
         assert_close(&run(&metal)?, &run(&Device::Cpu)?)
+    }
+
+    // The full kernel's F32 tiles outgrow threadgroup memory past 128, where the eager path takes over
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_f32_attention_matches_cpu_at_every_head_width() -> CandleResult<()> {
+        const HEADS: usize = 4;
+        let metal = Device::new_metal(0)?;
+        for head_dim in [32, 64, 72, 80, 96, 128, 256, 512] {
+            let params = SdpaParams {
+                n_kv_groups: 2,
+                softcap: None,
+                softmax_scale: 1.0 / (head_dim as f32).sqrt(),
+                sliding_window: None,
+                sinks: None,
+                chunk: None,
+            };
+            for seq_len in [3, 40] {
+                let states =
+                    |heads| Tensor::randn(0f32, 1f32, (2, heads, seq_len, head_dim), &Device::Cpu);
+                let (q, k, v) = (states(HEADS)?, states(HEADS / 2)?, states(HEADS / 2)?);
+                let window = eager_attention_mask(
+                    seq_len,
+                    seq_len,
+                    true,
+                    Some(2),
+                    DType::F32,
+                    &Device::Cpu,
+                )?;
+                for mask in [None, window] {
+                    let run = |device: &Device| -> CandleResult<Tensor> {
+                        let mask = mask
+                            .as_ref()
+                            .map(|mask| mask.to_device(device))
+                            .transpose()?;
+                        Sdpa.run_attention_noflash(
+                            &q.to_device(device)?,
+                            &k.to_device(device)?,
+                            &v.to_device(device)?,
+                            mask.as_ref(),
+                            &params,
+                            false,
+                        )?
+                        .to_device(&Device::Cpu)
+                    };
+                    assert_close(&run(&metal)?, &run(&Device::Cpu)?)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
