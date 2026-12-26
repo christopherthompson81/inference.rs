@@ -1560,6 +1560,93 @@ def kolibri_model(checkpoint):
     return model.eval()
 
 
+# two full layers without rotation before the sliding ones, and one after
+FLINT = IDS | {
+    "architectures": ["FlintForCausalLM"], "attention_bias": False, "attention_dropout": 0.0, "decoder_sparse_step": 1,
+    "head_dim": 16, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 96,
+    "layer_types": [FULL, FULL, SLIDING, SLIDING, FULL], "max_position_embeddings": 512, "mlp_only_layers": [0, 1],
+    "model_type": "flint", "moe_intermediate_size": 24, "no_rope_layer_indices": [0, 1, 4], "norm_topk_prob": True,
+    "num_attention_heads": 4, "num_experts": 6, "num_experts_per_tok": 2, "num_hidden_layers": 5,
+    "num_key_value_heads": 2, "output_router_logits": False, "rms_norm_eps": 1e-06, "rope_theta": 10000.0,
+    "router_aux_loss_coef": 0.0005, "router_score_function": "sigmoid", "shared_expert_intermediate_size": 48,
+    "sliding_window": 6, "softmax_type": "learnable", "tie_word_embeddings": False, "torch_dtype": "bfloat16",
+    "use_cache": True, "use_sliding_window": True,
+}
+
+
+def flint_weights(c):
+    hidden, heads, tensors = c["hidden_size"], c["num_attention_heads"], model_ends(c)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        tensors |= norms(p, hidden, PRE_NORMS)
+        tensors |= split_attention(f"{p}.self_attn", hidden, heads, c["num_key_value_heads"], c["head_dim"])
+        tensors[f"{p}.self_attn.softmax_offset"] = rand(heads, std=1.0)
+        if layer in c["mlp_only_layers"]:
+            tensors |= gated_mlp(f"{p}.mlp", hidden, c["intermediate_size"])
+            continue
+        tensors |= linears(f"{p}.mlp", {"gate": (c["num_experts"], hidden)}, std=0.5)
+        for e in range(c["num_experts"]):
+            tensors |= gated_mlp(f"{p}.mlp.experts.{e}", hidden, c["moe_intermediate_size"])
+        tensors |= gated_mlp(f"{p}.mlp.shared_expert", hidden, c["shared_expert_intermediate_size"])
+    return tensors
+
+
+def flint_model(checkpoint):
+    """The model card's layers: the published code is a GPU server's. llama.cpp has to agree with them."""
+    c = json.loads((checkpoint / "config.json").read_text())
+    weights = {name: weight.float() for name, weight in load_file(checkpoint / "model.safetensors").items()}
+    heads, head, silu = c["num_attention_heads"], c["head_dim"], torch.nn.functional.silu
+
+    def rms(xs, name):
+        return xs * (xs.square().mean(-1, keepdim=True) + c["rms_norm_eps"]).rsqrt() * weights[f"{name}.weight"]
+
+    def linear(xs, name):
+        return xs @ weights[f"{name}.weight"].T
+
+    def mlp(xs, name):
+        return linear(silu(linear(xs, f"{name}.gate_proj")) * linear(xs, f"{name}.up_proj"), f"{name}.down_proj")
+
+    def rotated(xs):
+        angles = torch.outer(torch.arange(len(xs)), c["rope_theta"] ** (-torch.arange(0, head, 2) / head))
+        cos, sin = (angles.cos().repeat(1, 2)[:, None], angles.sin().repeat(1, 2)[:, None])
+        first, second = xs.chunk(2, -1)
+        return xs * cos + torch.cat([-second, first], -1) * sin
+
+    def attention(xs, p, layer):
+        q, k, v = (linear(xs, f"{p}.{part}_proj").view(len(xs), -1, head) for part in "qkv")
+        q, k = rms(q, f"{p}.q_norm"), rms(k, f"{p}.k_norm")
+        if layer not in c["no_rope_layer_indices"]:
+            q, k = rotated(q), rotated(k)
+        k, v = (t.repeat_interleave(heads // t.shape[1], 1) for t in (k, v))
+        behind = torch.arange(len(xs))[:, None] - torch.arange(len(xs))
+        window = c["sliding_window"] if c["layer_types"][layer] == SLIDING else len(xs)
+        scores = torch.einsum("qhd,khd->hqk", q, k) / head**0.5
+        scores = scores.masked_fill((behind < 0) | (behind >= window), float("-inf"))
+        sink = weights[f"{p}.softmax_offset"][:, None, None].expand(-1, len(xs), 1)
+        shares = torch.cat([scores, sink], -1).softmax(-1)[..., :-1]
+        return linear(torch.einsum("hqk,khd->qhd", shares, v).flatten(1), f"{p}.o_proj")
+
+    def experts(xs, p):
+        shares, chosen = torch.topk(linear(xs, f"{p}.gate").sigmoid(), c["num_experts_per_tok"])
+        outs = torch.stack([mlp(xs, f"{p}.experts.{e}") for e in range(c["num_experts"])], 1)
+        outs = outs.gather(1, chosen[..., None].expand(-1, -1, xs.shape[-1]))
+        return (outs * (shares / shares.sum(-1, keepdim=True))[..., None]).sum(1) + mlp(xs, f"{p}.shared_expert")
+
+    def forward(input_ids, past_key_values=None, use_cache=False):
+        ids = input_ids[0] if past_key_values is None else torch.cat([past_key_values, input_ids[0]])
+        xs = weights["model.embed_tokens.weight"][ids]
+        for layer in range(c["num_hidden_layers"]):
+            p = f"model.layers.{layer}"
+            xs = xs + attention(rms(xs, f"{p}.input_layernorm"), f"{p}.self_attn", layer)
+            feed_forward = mlp if layer in c["mlp_only_layers"] else experts
+            xs = xs + feed_forward(rms(xs, f"{p}.post_attention_layernorm"), f"{p}.mlp")
+        logits = linear(rms(xs, "model.norm"), "lm_head")[None, -input_ids.shape[1]:]
+        return types.SimpleNamespace(logits=logits, past_key_values=ids)
+
+    return forward
+
+
+# the window's layers rotate by a base of their own, unscaled, where the published ones share it
 def k2_auto_map():
     return {"AutoConfig": "configuration_k2_horizon.K2HorizonConfig", "AutoModel": "modeling_k2_horizon.K2HorizonModel",
             "AutoModelForCausalLM": "modeling_k2_horizon.K2HorizonForCausalLM"}
@@ -2262,6 +2349,7 @@ CASES = {
     "dots3": (DOTS3, lambda c: dots3_weights(c) | dots3_mtp_weights(c), dots3_model, "qwen2"),
     "afmoe": (AFMOE, afmoe_weights, transformers_model, "afmoe"),
     "kolibri": (KOLIBRI, kolibri_weights, kolibri_model, "llama-bpe"),
+    "flint": (FLINT, flint_weights, flint_model, "flint"),
     "laguna": (LAGUNA, laguna_weights, transformers_model, "laguna"),
     "laguna_m": (LAGUNA_M, laguna_weights, transformers_model, "laguna"),
     "k2_horizon": (K2_HORIZON, k2_horizon_weights, remote_model, "k2-horizon"),
@@ -2306,8 +2394,8 @@ LLAMA_CPP_DROPS_MTP = {"hy4", "dots3"}
 RAW_CONFIG = {"dots3", "step3p5", "mimo_v2_flash"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
-CLEAR_ROUTES = {"cohere2_moe", "dots3", "afmoe", "kolibri", "laguna", "laguna_m", "k2_horizon_moe", "k2_horizon_mova",
-                "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8", "qwen3_moe_fp8",
+CLEAR_ROUTES = {"cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "laguna", "laguna_m", "k2_horizon_moe",
+                "k2_horizon_mova", "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8", "qwen3_moe_fp8",
                 "qwen3_moe_modelopt_fp8",
                 "hy3", "hy4", "step3p5", "ling", "ling2", "sarvam_mla", "ling3", "ling3_flash", "ling3_fp8",
                 "mimo_v2_flash", "mimo_v2", "mimo_v2_fp8"}

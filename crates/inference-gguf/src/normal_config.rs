@@ -1,8 +1,8 @@
 mod routed_decoders;
 
 use self::routed_decoders::{
-    build_afmoe_family, build_bailing_moe, build_bailing_moe_v3, build_grovemoe, build_k2_horizon,
-    build_smallthinker, build_spark2_5,
+    build_afmoe_family, build_bailing_moe, build_bailing_moe_v3, build_flint, build_grovemoe,
+    build_k2_horizon, build_smallthinker, build_spark2_5,
 };
 use super::normal_registry::{
     CanonicalGgufArchitecture, GGUF_LOADER_COUNT, GgufDescriptor, schema_for,
@@ -361,6 +361,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     NormalConfigBuilder {
         loader: NormalLoaderType::GroveMoe,
         build: build_grovemoe,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Flint,
+        build: build_flint,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::K2Horizon,
@@ -6227,7 +6231,7 @@ mod tests {
             apertus, arcee, chameleon, llada, llama, minicpm, mistral, mixtral, nanbeige, smollm3,
         };
         pub use inference_models_other::{
-            afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4,
+            afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4, flint,
             gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maple,
             mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo3, seed_oss,
             smallthinker, spark2_5, starcoder2, step3p5, t5,
@@ -6333,6 +6337,7 @@ mod tests {
                 | NormalLoaderType::Qwen2Moe
                 | NormalLoaderType::Qwen3Moe
                 | NormalLoaderType::GroveMoe
+                | NormalLoaderType::Flint
                 | NormalLoaderType::LladaMoe
                 | NormalLoaderType::Rnd1
                 | NormalLoaderType::GptOss
@@ -6488,6 +6493,25 @@ mod tests {
                 architecture,
                 "attention.sliding_window_pattern",
                 4,
+            );
+        }
+        if matches!(loader, NormalLoaderType::Flint) {
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 513);
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.sliding_window_pattern",
+                4,
+            );
+            metadata.insert(
+                format!("{}.attention.rope_pattern", architecture.as_str()),
+                GgufValue::Array(vec![GgufValue::Bool(true); LAYER_COUNT]),
+            );
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "expert_shared_feed_forward_length",
+                128,
             );
         }
         if matches!(loader, NormalLoaderType::GroveMoe) {
@@ -7247,6 +7271,9 @@ mod tests {
             ),
             NormalLoaderType::GroveMoe => {
                 assert_deserializes(loader, config, models::grove_moe::GroveMoeConfig::from_json)
+            }
+            NormalLoaderType::Flint => {
+                assert_deserializes(loader, config, models::flint::FlintConfig::from_json)
             }
             NormalLoaderType::K2Horizon => assert_deserializes(
                 loader,

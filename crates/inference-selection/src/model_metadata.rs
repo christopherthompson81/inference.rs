@@ -611,6 +611,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("inclusionAI/GroveMoE-Inst")],
             },
+            Self::Flint => ArchMetadata {
+                families: &["Flint"],
+                modalities: m,
+                examples: &[ex!("RecursiveSI/flint")],
+            },
             Self::K2Horizon => ArchMetadata {
                 families: &["K2 Horizon"],
                 modalities: m,

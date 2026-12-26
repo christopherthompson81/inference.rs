@@ -13,7 +13,7 @@ import socket
 import subprocess
 import time
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -47,6 +47,8 @@ class Heads:
     steps: int = STEPS
     # whether the norms of the two inputs start apart, so that a swap of them shows
     uneven_inputs: bool = False
+    # the projection's and the input norms' names, where they are not DeepSeek's
+    names: dict = field(default_factory=dict)
 
 
 def answer(greedy, model, prompts, stops, tokens_known):
@@ -56,6 +58,10 @@ def answer(greedy, model, prompts, stops, tokens_known):
         leads = [row[0] - row[1] for row in torch.tensor(rows[-ANSWER:]).topk(2).values]
         if min(leads) > LEAD and not set(tokens) & stops and max(tokens) < tokens_known:
             return prompt, tokens
+
+
+def stored_name(heads, layer, i, part):
+    return f"{heads.name.format(layer, i)}.{heads.names.get(part, part)}.weight"
 
 
 def fitted(heads, layers, first, model, tensors, tokens, prompt_len, run_block, new_norm):
@@ -82,15 +88,14 @@ def fitted(heads, layers, first, model, tensors, tokens, prompt_len, run_block, 
 
     parts = []
     for i in range(len(layers)):
-        name = heads.name.format(first + i, i)
-        part = {"eh_proj": tensors[f"{name}.eh_proj.weight"]}
-        part |= {norm: tensors[f"{name}.{norm}.weight"] for norm in ["enorm", "hnorm", heads.final_norm]}
+        part = {key: tensors[stored_name(heads, first + i, i, key)]
+                for key in ["eh_proj", "enorm", "hnorm", heads.final_norm]}
         # uneven, so that its two sides differ
         part[heads.final_norm] = part[heads.final_norm] + 0.7 * torch.randn(hidden)
         for norm in ["enorm", "hnorm"] if heads.uneven_inputs else []:
             part[norm] = part[norm] + 0.7 * torch.randn(hidden)
         if heads.output:
-            part[heads.output] = tensors[f"{name}.{heads.output}.weight"]
+            part[heads.output] = tensors[stored_name(heads, first + i, i, heads.output)]
         parts.append({key: value.float().clone().requires_grad_() for key, value in part.items()})
 
     def normed(weight, xs):
@@ -165,7 +170,7 @@ def fitted(heads, layers, first, model, tensors, tokens, prompt_len, run_block, 
                  for name, mistake in mistakes.items()}
     print(f"MTP drafts lead by {lead:.3g} at least, loss {loss:.3g}; with a mistake one trails: {wrong}")
     assert lead > DRAFT_LEAD and max(wrong.values()) < -DRAFT_LEAD
-    return {f"{heads.name.format(first + i, i)}.{key}.weight": value
+    return {stored_name(heads, first + i, i, key): value
             for i, part in enumerate(stored) for key, value in part.items()}
 
 

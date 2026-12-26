@@ -21,6 +21,12 @@ const GGUF_END_TOKENS: &[&str] = &[
     "tokenizer.ggml.eom_token_id",
 ];
 
+// a Flint reply stops at the next turn's role, which its GGUFs do not list beside EOS; llama.cpp goes by the split's name
+const GGUF_PRE_TOKENIZER: &str = "tokenizer.ggml.pre";
+const GGUF_TOKENS: &str = "tokenizer.ggml.tokens";
+const FLINT_PRE_TOKENIZER: &str = "flint";
+const FLINT_TURN_ENDS: &[&str] = &["<|user|>", "<|observation|>"];
+
 const SUPPORTED_ALTERNATE_EOS: &[&str] = &[
     "<|im_end|>",       // Handle ChatML case
     "<end_of_turn>",    // Handle Gemma2 chat case
@@ -247,6 +253,17 @@ impl GenerationConfig {
                 ends.push(id);
             }
         }
+        let text_key = |key: &str| metadata.get(key).and_then(|value| value.to_string().ok());
+        if text_key(GGUF_PRE_TOKENIZER).is_some_and(|pre| pre == FLINT_PRE_TOKENIZER)
+            && let Some(Ok(tokens)) = metadata.get(GGUF_TOKENS).map(|tokens| tokens.to_vec())
+        {
+            let turn_end = |token: &inference_tensor::quantized::gguf_file::Value| {
+                let token = token.to_string();
+                token.is_ok_and(|token| FLINT_TURN_ENDS.contains(&token.as_str()))
+            };
+            let ids = (0u32..).zip(tokens).filter(|(_, token)| turn_end(token));
+            ends.extend(ids.map(|(id, _)| id));
+        }
         let conf = GenerationConfig {
             eos_token_id: (!ends.is_empty()).then_some(Either::Right(ends)),
             ..conf
@@ -343,6 +360,42 @@ mod tests {
         let conf = GenerationConfig::from_gguf_metadata(&ends).unwrap();
         assert_eq!(conf.eos_token_id, Some(either::Either::Right(vec![7, 9])));
         assert!(conf.generation_defaults().is_none());
+
+        let texts = |texts: &[&str]| {
+            Value::Array(
+                texts
+                    .iter()
+                    .map(|text| Value::String((*text).into()))
+                    .collect(),
+            )
+        };
+        let mut flint = std::collections::HashMap::from([
+            ("tokenizer.ggml.eos_token_id".to_string(), Value::U32(0)),
+            (
+                "tokenizer.ggml.pre".to_string(),
+                Value::String("flint".into()),
+            ),
+            (
+                "tokenizer.ggml.tokens".to_string(),
+                texts(&[
+                    "<|end_of_text|>",
+                    "<|user|>",
+                    "<|assistant|>",
+                    "<|observation|>",
+                ]),
+            ),
+        ]);
+        let ends = |metadata: &_| {
+            GenerationConfig::from_gguf_metadata(metadata)
+                .unwrap()
+                .eos_token_id
+        };
+        assert_eq!(ends(&flint), Some(either::Either::Right(vec![0, 1, 3])));
+        flint.insert(
+            "tokenizer.ggml.pre".to_string(),
+            Value::String("glm4".into()),
+        );
+        assert_eq!(ends(&flint), Some(either::Either::Right(vec![0])));
 
         let none = std::collections::HashMap::from([(
             "general.name".to_string(),

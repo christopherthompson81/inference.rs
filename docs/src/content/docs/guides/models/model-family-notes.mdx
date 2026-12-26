@@ -188,6 +188,10 @@ EXAONE 4.5 (`Exaone4_5_ForConditionalGeneration`, e.g. `LGAI-EXAONE/EXAONE-4.5-3
 
 K-EXAONE (`ExaoneMoeForCausalLM`, e.g. `LGAI-EXAONE/K-EXAONE-236B-A23B`) loads the same way (safetensors or llama.cpp's `exaone-moe` GGUFs): EXAONE 4's attention in pre-norm layers over 128 experts with sigmoid routing and a shared expert. At 236B it needs its experts in host memory on one GPU (`--moe-expert-cache`). `--mtp` drafts with its MTP layer.
 
+## Flint
+
+Flint (`FlintForCausalLM`, e.g. `RecursiveSI/flint`) loads from safetensors or llama.cpp's `flint` GGUFs: sliding-window layers beside NoPE global ones, a learned attention sink on every head, and experts with sigmoid routing beside a shared one.
+
 ## T5
 
 T5 v1.0 and v1.1, FLAN-T5, mT5 and UMT5 (`T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, e.g. `google/flan-t5-small`) load through auto-detection, from safetensors or a PyTorch `.bin`, with `tokenizer.json` or the `spiece.model` some of them have alone. These are encoder-decoders: the prompt goes to the encoder and the reply is the decoder's. They have no chat template, so use `/v1/completions`. The usage counts one prompt token more than the text has, the decoder's start token.

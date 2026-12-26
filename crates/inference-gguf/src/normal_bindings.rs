@@ -1679,6 +1679,9 @@ fn bind_block_tensor(
         "attn_sinks" if matches!(loader, NormalLoaderType::MimoV2) => {
             Some(format!("{p}.self_attn.attention_sink_bias"))
         }
+        "attn_sinks" if matches!(loader, NormalLoaderType::Flint) => {
+            Some(format!("{p}.self_attn.softmax_offset"))
+        }
         "attn_sinks" => Some(format!("{p}.self_attn.sinks")),
         "hc_attn_fn" | "hc_attn_base" | "hc_attn_scale"
             if matches!(loader, NormalLoaderType::Hy4) =>
@@ -1722,6 +1725,7 @@ fn bind_block_tensor(
                 format!("{p}.feed_forward.expert_bias")
             }
             NormalLoaderType::Ernie4_5Moe => format!("{p}.mlp.moe_statics.e_score_correction_bias"),
+            NormalLoaderType::Flint => format!("{p}.mlp.gate.expert_bias"),
             NormalLoaderType::ExaoneMoe => format!("{p}.mlp.e_score_correction_bias"),
             NormalLoaderType::Hy3 => format!("{p}.mlp.expert_bias"),
             NormalLoaderType::Step3p5 => format!("{p}.moe.router_bias"),
@@ -2400,7 +2404,9 @@ fn shared_expert_target(
     let module = match loader {
         NormalLoaderType::GLM4Moe | NormalLoaderType::GLM4MoeLite => "shared_experts",
         NormalLoaderType::HunYuanMoEV1 | NormalLoaderType::Hy3 => "shared_mlp",
-        NormalLoaderType::Qwen2Moe | NormalLoaderType::Qwen3Next => "shared_expert",
+        NormalLoaderType::Qwen2Moe | NormalLoaderType::Qwen3Next | NormalLoaderType::Flint => {
+            "shared_expert"
+        }
         _ => "shared_experts",
     };
     format!("{p}.mlp.{module}.{projection}_proj.{suffix}")

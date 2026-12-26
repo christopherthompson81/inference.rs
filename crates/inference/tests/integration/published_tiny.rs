@@ -535,6 +535,7 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "dots3",
         "afmoe",
         "kolibri",
+        "flint",
         "laguna",
         "k2_horizon_moe",
         "k2_horizon_mova",
@@ -1008,6 +1009,24 @@ async fn kolibri() -> anyhow::Result<()> {
             json!({"rope_theta": 10_000.0}),
             json!({"norm_topk_prob": true}),
             json!({"sliding_window": 9}),
+            json!({"layer_types": vec!["sliding_attention"; 5]}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn flint() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "flint",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"norm_topk_prob": false}),
+            json!({"router_score_function": "softmax"}),
+            json!({"sliding_window": 9}),
+            json!({"no_rope_layer_indices": [0, 1]}),
             json!({"layer_types": vec!["sliding_attention"; 5]}),
         ],
     })

@@ -465,6 +465,13 @@ macro_rules! normal_loader_table {
                 loader: GroveMoeLoader,
                 feature: "models-qwen",
             },
+            Flint {
+                cli: "flint",
+                hf: "FlintForCausalLM",
+                model_type: "flint",
+                loader: FlintLoader,
+                feature: "models-other",
+            },
             K2Horizon {
                 cli: "k2_horizon",
                 hf: "K2HorizonForCausalLM",

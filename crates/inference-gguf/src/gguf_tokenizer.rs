@@ -82,6 +82,12 @@ const AFMOE_REGEXES: &[&str] = &[
 // Laguna's tokenizer.json starts a piece at each run of newlines, then splits as Qwen2
 const LAGUNA_REGEXES: &[&str] = &[r"(?:\r?\n)+(?:[^\r\n]|\r(?!\n))*", QWEN2_REGEX];
 const K2_HORIZON_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}\x{200c}\x{200d}]+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+// DeepSeek V3's split with GPT-4o's case-split words in place of its own
+const FLINT_REGEXES: &[&str] = &[
+    "\\p{N}{1,3}",
+    DEEPSEEK_V3_CJK,
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
 const SPARK2_5_REGEXES: &[&str] = &[
     r"\p{N}",
     DEEPSEEK_V3_CJK,
@@ -860,6 +866,12 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         "falcon" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Falcon,
             regexes: FALCON_REGEXES,
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
+        "flint" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::DeepSeekV3,
+            regexes: FLINT_REGEXES,
             ignore_merges: false,
             normalize_nfc: false,
         },

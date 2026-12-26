@@ -322,6 +322,7 @@ fn block_bytes(
     for heads in [heads, kv_heads] {
         elems -= hidden * heads * spec.head_dim / pack - hidden * heads * spec.value_width() / pack;
     }
+    elems += spec.sinks.map_or(0, |_| heads);
     let mut f32_elems = 0;
     if let Some(gate) = spec.output_gate {
         let width = match gate.per_head {

@@ -1,5 +1,5 @@
-//! Kolibri, Laguna, Ling 3, MiMo V2 and Spark X2.5 HF-to-GGUF converters matching llama.cpp's
-//! `conversion/{bienenelfe1,laguna,bailingmoe3,mimo,spark2_5}.py`.
+//! Kolibri, Laguna, Flint, Ling 3, MiMo V2 and Spark X2.5 HF-to-GGUF converters matching llama.cpp's
+//! `conversion/{bienenelfe1,laguna,flint,bailingmoe3,mimo,spark2_5}.py`.
 
 use std::collections::BTreeMap;
 
@@ -21,6 +21,7 @@ const FILE_TYPE_MXFP4_MOE: usize = 38;
 const EXPERT_GATING_SIGMOID: usize = 2;
 const LAGUNA_TURN_END: &str = "</assistant>";
 const MIMO_MTP_PREFIX: &str = "model.mtp.layers.";
+const EXPERT_BIAS: &str = "mlp.gate.expert_bias";
 const MIMO_NORM_EPS: f64 = 1e-5;
 const LAYERS_PREFIX: &str = "model.layers.";
 const FULL: &str = "full_attention";
@@ -53,6 +54,7 @@ const BLOCK_TENSORS: &[(&str, &str)] = &[
     ("self_attn.q_norm.weight", "attn_q_norm.weight"),
     ("self_attn.k_norm.weight", "attn_k_norm.weight"),
     ("self_attn.attention_sink_bias", "attn_sinks.weight"),
+    ("self_attn.softmax_offset", "attn_sinks.weight"),
     ("attention.q_proj.weight", "attn_q.weight"),
     ("attention.k_proj.weight", "attn_k.weight"),
     ("attention.v_proj.weight", "attn_v.weight"),
@@ -79,7 +81,7 @@ const BLOCK_TENSORS: &[(&str, &str)] = &[
     ("mlp.down_proj.weight", "ffn_down.weight"),
     ("mlp.gate.weight", "ffn_gate_inp.weight"),
     ("mlp.gate.e_score_correction_bias", "exp_probs_b.bias"),
-    ("mlp.gate.expert_bias", "exp_probs_b.bias"),
+    (EXPERT_BIAS, "exp_probs_b.bias"),
     ("mlp.experts.e_score_correction_bias", "exp_probs_b.bias"),
     ("moe.router.expert_bias", "exp_probs_b.bias"),
     (
@@ -115,6 +117,7 @@ const EXPERT_TENSORS: [(&str, &str); 3] = [
 pub(super) enum GatedFamily {
     Kolibri,
     Laguna,
+    Flint,
     Ling3,
     MimoV2,
     Spark25,
@@ -125,6 +128,7 @@ impl GatedFamily {
         match self {
             Self::Kolibri => "bienenelfe1",
             Self::Laguna => "laguna",
+            Self::Flint => "flint",
             Self::Ling3 => "bailingmoe3",
             Self::MimoV2 => "mimo2",
             Self::Spark25 => "spark2_5",
@@ -173,6 +177,7 @@ pub(super) fn convert(
     match family {
         GatedFamily::Kolibri => decoder.kolibri(&mut w)?,
         GatedFamily::Laguna => decoder.laguna(&mut w)?,
+        GatedFamily::Flint => decoder.flint(&mut w)?,
         GatedFamily::Ling3 => decoder.ling3(&mut w)?,
         GatedFamily::MimoV2 => decoder.mimo(&mut w)?,
         GatedFamily::Spark25 => decoder.spark(&mut w)?,
@@ -254,6 +259,14 @@ impl Decoder<'_> {
             .transpose()
     }
 
+    fn indices(&self, key: &str) -> Result<Vec<usize>> {
+        let values = self.hp.get(key);
+        let values = values.as_ref().and_then(Json::as_array);
+        values
+            .and_then(|values| values.iter().map(count).collect())
+            .with_context(|| format!("the config has no list of layers as `{key}`"))
+    }
+
     fn sliding_layers(&self) -> Result<Vec<bool>> {
         let types = self
             .array("layer_types", self.layers)?
@@ -296,6 +309,31 @@ impl Decoder<'_> {
         let sliding = self.sliding_layers()?;
         w.bool_array(self.key("attention.sliding_window_pattern"), &sliding);
         w.u32(self.key("expert_gating_func"), EXPERT_GATING_SIGMOID)
+    }
+
+    fn flint(&self, w: &mut MetadataWriter) -> Result<()> {
+        let hp = &self.hp;
+        let moe = hp.count("moe_intermediate_size")?;
+        w.u32(self.key("expert_feed_forward_length"), moe)?;
+        let shared = hp.count("shared_expert_intermediate_size")?;
+        w.u32(self.key("expert_shared_feed_forward_length"), shared)?;
+        let dense = self.indices("mlp_only_layers")?;
+        anyhow::ensure!(
+            dense.iter().copied().eq(0..dense.len()),
+            "Flint's GGUF layout has its dense layers first, the config {dense:?}"
+        );
+        w.u32(self.key("leading_dense_block_count"), dense.len())?;
+        w.u32(self.key("expert_shared_count"), shared / moe)?;
+        w.bool(self.key("expert_weights_norm"), self.norm_topk());
+        w.f32(self.key("expert_weights_scale"), 1.0);
+        let window = hp.count("sliding_window")?;
+        w.u32(self.key("attention.sliding_window"), window)?;
+        let sliding = self.sliding_layers()?;
+        w.bool_array(self.key("attention.sliding_window_pattern"), &sliding);
+        let no_rope = self.indices("no_rope_layer_indices")?;
+        let rotates: Vec<_> = (0..self.layers).map(|i| !no_rope.contains(&i)).collect();
+        w.bool_array(self.key("attention.rope_pattern"), &rotates);
+        Ok(())
     }
 
     /// The width of each layer's attention gate, whose type the config has to state consistently.
@@ -609,6 +647,12 @@ impl Decoder<'_> {
             if let Some((expert, projection)) = expert(suffix) {
                 let held = experts.entry((layer, projection)).or_default();
                 held.insert(expert, source.clone());
+                continue;
+            }
+            if suffix == EXPERT_BIAS
+                && self.family == GatedFamily::Flint
+                && self.hp.get("router_expert_bias") != Some(Json::Bool(true))
+            {
                 continue;
             }
             if suffix.ends_with(".weight_scale") && self.mxfp4_experts()? {
